@@ -5,7 +5,7 @@ use thiserror::Error;
 
 pub const PRODUCTION_PUBLISH_KEY_ID: &str = "kytrix-pub-2026-01";
 pub const PRODUCTION_PUBLISH_PUBKEY_HEX: &str =
-    "0257c9862e8b9abec92c25506dc309d185c8dd420a1b74c13928476ce85e5566bc";
+    "022b9340868c111198dff353383513bfc06f9b692cc9282f7e47ecd0ae88c266df";
 
 #[derive(Clone, Debug)]
 pub struct TrustedPublishKey {
