@@ -6,7 +6,7 @@ use std::{
 
 use thiserror::Error;
 
-use crate::{audit, coverage, dxil, perf_gate};
+use crate::{audit, coverage, dxil, perf_gate, spv};
 
 #[derive(Clone, Debug, Default)]
 pub struct VerifyOptions {
@@ -15,6 +15,7 @@ pub struct VerifyOptions {
     pub full_perf: bool,
     pub base: Option<String>,
     pub skip_dxil: bool,
+    pub skip_spv: bool,
 }
 
 #[derive(Debug, Error)]
@@ -35,6 +36,8 @@ pub enum VerifyError {
     PerfGate(#[from] perf_gate::PerfGateError),
     #[error(transparent)]
     Dxil(#[from] dxil::DxilError),
+    #[error(transparent)]
+    Spv(#[from] spv::SpvError),
 }
 
 pub fn run(root: &Path, options: &VerifyOptions) -> Result<(), VerifyError> {
@@ -86,17 +89,31 @@ pub fn run(root: &Path, options: &VerifyOptions) -> Result<(), VerifyError> {
     perf_gate::run(root, &perf_opts)?;
 
     #[cfg(target_os = "windows")]
-    if !options.skip_dxil {
-        println!("==> [7/7] cargo xtask verify-dxil");
-        dxil::run(root)?;
-    } else {
-        println!("==> [7/7] verify-dxil skipped (--skip-dxil)");
+    {
+        let _ = options.skip_spv;
+        if !options.skip_dxil {
+            println!("==> [7/7] cargo xtask verify-dxil");
+            dxil::run(root)?;
+        } else {
+            println!("==> [7/7] verify-dxil skipped (--skip-dxil)");
+        }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
     {
         let _ = options.skip_dxil;
-        println!("==> [7/7] verify-dxil skipped (non-Windows host)");
+        if !options.skip_spv {
+            println!("==> [7/7] cargo xtask verify-spv");
+            spv::run(root)?;
+        } else {
+            println!("==> [7/7] verify-spv skipped (--skip-spv)");
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (options.skip_dxil, options.skip_spv);
+        println!("==> [7/7] verify-dxil / verify-spv skipped (non-Windows/non-Linux host)");
     }
 
     println!("[PASS] verify completed all checks");

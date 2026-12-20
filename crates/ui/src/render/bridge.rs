@@ -105,71 +105,6 @@ macro_rules! impl_platform_renderer {
             }
         }
     };
-    ($ty:ty, resize_unit) => {
-        impl PlatformRenderer for $ty {
-            fn new_headless_native(w: u32, h: u32, mode: BackendMode) -> Result<Self, RenderError> {
-                Self::new_headless(w, h, mode)
-            }
-            fn backend_name_native(&self) -> &'static str {
-                self.backend_name()
-            }
-            fn completed_fence_native(&self) -> u64 {
-                self.completed_fence()
-            }
-            fn render_frame_native(
-                &mut self,
-                packet: &FramePacket<'_>,
-                atlas: &dyn AtlasSource,
-            ) -> Result<RenderStats, RenderError> {
-                self.render_frame(packet, atlas)
-            }
-            fn render_first_frame_native(
-                &mut self,
-                packet: &FramePacket<'_>,
-                atlas: &dyn AtlasSource,
-            ) -> Result<RenderStats, RenderError> {
-                self.render_first_frame(packet, atlas)
-            }
-            fn render_motion_only_native(
-                &mut self,
-                packet: &FramePacket<'_>,
-                atlas: &dyn AtlasSource,
-            ) -> Result<RenderStats, RenderError> {
-                self.render_motion_only(packet, atlas)
-            }
-            fn set_frame_damage_native(&mut self, damage: RenderDamage) {
-                self.set_frame_damage(damage);
-            }
-            fn set_in_modal_loop_native(&mut self, in_modal: bool) {
-                self.set_in_modal_loop(in_modal);
-            }
-            fn will_reconfigure_on_resize_native(&self, width: u32, height: u32) -> bool {
-                self.will_reconfigure_on_resize(width, height)
-            }
-            fn resize_native(&mut self, width: u32, height: u32) -> Result<(), RenderError> {
-                self.resize(width, height);
-                Ok(())
-            }
-            fn trim_idle_resources_native(&mut self) -> Result<(), RenderError> {
-                self.trim_idle_resources()
-            }
-            fn last_gpu_time_us_native(&self) -> f64 {
-                self.last_gpu_time_us()
-            }
-            fn readback_native(&mut self) -> Result<RgbaImage, RenderError> {
-                self.readback()
-            }
-            fn batch_rebuilds_native(&self) -> u64 {
-                self.batch_rebuilds()
-            }
-            fn kawase_pass_count_native(&self) -> u64 {
-                self.kawase_pass_count()
-            }
-            fn gpu_telemetry_native(&self) -> GpuTelemetry {
-                self.gpu_telemetry()
-            }
-        }
-    };
 }
 
 #[cfg(target_os = "windows")]
@@ -186,8 +121,8 @@ impl_platform_renderer!(
 
 #[cfg(target_os = "linux")]
 impl_platform_renderer!(
-    platform_desktop_render::linux::renderer::WgpuRenderer,
-    resize_unit
+    platform_desktop_render::linux::renderer::VulkanRenderer,
+    resize_ok
 );
 
 pub struct NativeRenderer<R>(pub R);

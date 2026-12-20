@@ -115,13 +115,12 @@ pub(crate) fn run_native_desktop<D: WindowDelegate>(
             &mut host,
             &mut |size, scale| {
                 let (pw, ph) = phys_dims_for(size, scale);
-                platform_desktop_render::linux::renderer::WgpuRenderer::new_for_wayland_handles(
+                platform_desktop_render::linux::renderer::VulkanRenderer::new_for_wayland_handles(
                     surf.display_ptr,
                     surf.surface_ptr,
                     pw,
                     ph,
                     BackendMode::Auto,
-                    true,
                 )
                 .map(NativeRenderer)
             },

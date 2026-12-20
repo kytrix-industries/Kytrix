@@ -5,8 +5,10 @@ pub(crate) const SURFACE_CAPACITY_QUANTUM: u32 = 512;
 #[cfg(any(test, target_os = "windows"))]
 pub(crate) const SURFACE_CAPACITY_HEADROOM: u32 = 256;
 pub(crate) const AUX_TARGET_QUANTUM: u32 = 512;
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
 pub(crate) const MAX_IN_FLIGHT_FRAMES: usize = 2;
+#[cfg(target_os = "linux")]
+pub(crate) const MAX_IN_FLIGHT_FRAMES: usize = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BackendMode {

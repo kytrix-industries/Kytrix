@@ -65,6 +65,7 @@ accesskit_unix = { version = "0.24.1", default-features = false, features = ["to
 accesskit_windows = "0.35.2"
 ahash = { version = "0.8.12", features = ["serde"] }
 arc-swap = "1.9.5"
+ash = { version = "0.38.0", default-features = false, features = ["loaded", "std"] }
 base64 = "0.23.1"
 bindgen = "0.73.2"
 bitcode = "0.6.9"
@@ -253,12 +254,10 @@ p256 = "0.14.0"
 parking_lot = "0.13.0"
 parley = { version = "0.12.0", features = ["complex-scripts"] }
 percent-encoding = "2.3.2"
-pollster = "1.0.3"
 prost = "0.14.5"
 proptest = "1.12.0"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 rand = "0.10.3"
-raw-window-handle = "0.6.2"
 reqwest = { version = "0.13.5", default-features = false }
 rodio = { version = "0.23.0", default-features = false }
 resvg = { version = "0.46.0", default-features = false }
@@ -299,11 +298,6 @@ wayland-protocols = { version = "0.32.13", features = [
     "client",
     "staging",
     "unstable",
-] }
-wgpu = { version = "31.0.1", default-features = false, features = [
-    "std",
-    "vulkan",
-    "wgsl",
 ] }
 windows = "0.62.2"
 xkbcommon = { version = "0.9.0", default-features = false, features = ["wayland"] }

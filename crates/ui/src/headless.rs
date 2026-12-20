@@ -33,7 +33,7 @@ pub(crate) type HeadlessRenderer =
     NativeRenderer<platform_desktop_render::macos::renderer::MetalRenderer>;
 #[cfg(target_os = "linux")]
 pub(crate) type HeadlessRenderer =
-    NativeRenderer<platform_desktop_render::linux::renderer::WgpuRenderer>;
+    NativeRenderer<platform_desktop_render::linux::renderer::VulkanRenderer>;
 
 pub type GpuTelemetry = platform_desktop_render::packet::GpuTelemetry;
 pub type RenderStats = platform_desktop_render::packet::RenderStats;

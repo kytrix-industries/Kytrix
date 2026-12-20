@@ -13,6 +13,9 @@ mod dxil_tests;
 mod perf_gate;
 #[cfg(test)]
 mod perf_gate_tests;
+mod spv;
+#[cfg(test)]
+mod spv_tests;
 mod verify;
 #[cfg(test)]
 mod verify_tests;
@@ -69,6 +72,11 @@ fn run_cli(args: Vec<String>) -> Result<ExitCode, CliError> {
 
         "verify-dxil" => {
             run_verify_dxil(args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+
+        "verify-spv" => {
+            run_verify_spv(args)?;
             Ok(ExitCode::SUCCESS)
         }
 
@@ -232,6 +240,7 @@ fn parse_verify_options(
                 opts.base = Some(ref_name);
             }
             "--skip-dxil" => opts.skip_dxil = true,
+            "--skip-spv" => opts.skip_spv = true,
             other => return Err(CliError::UnexpectedArgument(other.to_owned())),
         }
     }
@@ -251,6 +260,15 @@ fn run_verify_dxil(mut args: impl Iterator<Item = String>) -> Result<(), CliErro
     }
     let root = repository_root()?;
     dxil::run(&root)?;
+    Ok(())
+}
+
+fn run_verify_spv(mut args: impl Iterator<Item = String>) -> Result<(), CliError> {
+    if let Some(extra) = args.next() {
+        return Err(CliError::UnexpectedArgument(extra));
+    }
+    let root = repository_root()?;
+    spv::run(&root)?;
     Ok(())
 }
 
@@ -296,10 +314,11 @@ fn print_usage() {
         "  cargo xtask bump-version <major|minor|patch>\n",
         "  cargo xtask coverage [--group foundation|data|platform|ui | --crate <name> | --changed [--base <ref>]]\n",
         "  cargo xtask perf-gate [--profile perf-gate|release] [--package <pkg>]... [--changed [--base <ref>]] [--rounds <n>] [--baseline <path>] [--save-baseline <path>] [--max-regression-pct <pct>]\n",
-        "  cargo xtask verify [--fast] [--baseline <path>] [--full-perf] [--base <ref>] [--skip-dxil]\n",
+        "  cargo xtask verify [--fast] [--baseline <path>] [--full-perf] [--base <ref>] [--skip-dxil] [--skip-spv]\n",
         "  cargo xtask verify-dxil\n",
+        "  cargo xtask verify-spv\n",
         "\n",
-        "audit runs all 14 zero-allowlist UI, OS SDK boundary, workspace feature, FFI shell, and test hygiene checks.\n",
+        "audit runs all 16 zero-allowlist UI, OS SDK boundary, workspace feature, FFI shell, and test hygiene checks.\n",
         "\n",
         "bump-version bumps [workspace.package] version in Cargo.toml and the top-level\n",
         "version in Packager.toml, and creates release_notes/vX.Y.Z/en.md and zh-CN.md\n",
@@ -313,21 +332,24 @@ fn print_usage() {
         "optional baseline regression comparisons.\n",
         "\n",
         "verify orchestrates fmt, audit, clippy, workspace tests, coverage, perf-gate,\n",
-        "and verify-dxil.\n",
+        "verify-dxil (Windows), and verify-spv (Linux).\n",
         "\n",
         "verify-dxil recompiles all 17 D3D12 HLSL entry points via dxc.exe and compares\n",
         "each output byte-for-byte against the committed .dxil files.\n",
+        "\n",
+        "verify-spv recompiles all 17 Linux Vulkan GLSL shaders via glslangValidator,\n",
+        "validates with spirv-val --target-env vulkan1.3, and verifies entry-point/bytecode parity.\n",
     ));
 }
 
 #[derive(Debug, Error)]
 enum CliError {
     #[error(
-        "missing command (expected `audit`, `bump-version`, `coverage`, `perf-gate`, `verify`, or `verify-dxil`)"
+        "missing command (expected `audit`, `bump-version`, `coverage`, `perf-gate`, `verify`, `verify-dxil`, or `verify-spv`)"
     )]
     MissingCommand,
     #[error(
-        "unknown command `{0}` (expected `audit`, `bump-version`, `coverage`, `perf-gate`, `verify`, or `verify-dxil`)"
+        "unknown command `{0}` (expected `audit`, `bump-version`, `coverage`, `perf-gate`, `verify`, `verify-dxil`, or `verify-spv`)"
     )]
     UnknownCommand(String),
     #[error("missing version bump kind (expected `major`, `minor`, or `patch`)")]
@@ -358,4 +380,6 @@ enum CliError {
     Verify(#[from] verify::VerifyError),
     #[error(transparent)]
     Dxil(#[from] dxil::DxilError),
+    #[error(transparent)]
+    Spv(#[from] spv::SpvError),
 }

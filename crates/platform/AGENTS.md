@@ -12,12 +12,12 @@
   * `platform_font`（`crates/platform/font`）：系统核心字体路径解析（`SystemFontLocator`）与 DirectWrite/CoreText 实现。
 * **2 个重型 OS crate**（不抽跨平台 HAL Trait，提供显式分平台模块与零拷贝 POD/句柄契约）：
   * `platform_desktop_window`（`crates/platform/desktop_window`）：Win32 / AppKit / Wayland 原生窗口、事件循环、无边框 Chrome、IME、AccessKit、光标与测试隐身守卫（`Win32StealthGuard` / `MacOsStealthGuard`）。
-  * `platform_desktop_render`（`crates/platform/desktop_render`）：D3D12+DComp / Metal / WGPU 渲染后端、着色器（HLSL/DXIL/Metal/WGSL）与零拷贝 `FramePacket` / `AtlasSource` 契约。
+  * `platform_desktop_render`（`crates/platform/desktop_render`）：D3D12+DComp / Metal / Vulkan（`ash`）渲染后端、着色器（HLSL/DXIL/Metal/GLSL+SPIR-V）与零拷贝 `FramePacket` / `AtlasSource` 契约。
 
 铁律约束：
 * **零跨平台互依赖**：7 个 `crates/platform/*` crate 之间**零依赖**，且对 `foundation/*`、`data/*`、`ui`、`kytrix` **零依赖**。
 * **零 `[features]`**：全部 7 个 `crates/platform/*/Cargo.toml` 必须声明 `[lints] workspace = true` 且严禁任何 `[features]` 段（由 `cargo xtask audit` `ui-and-platform-no-features` 强制校验）。
-* **`os-sdk-boundary` 铁律**：全仓除 `crates/platform/*`（以及 `crates/ai/llama_sys` 与 `xtask`）外，严禁任何 crate 依赖 `windows`、`objc2*`、`core-foundation*`、`block2`、`dispatch2`、`wayland-*`、`calloop*`、`xkbcommon`、`accesskit_{windows,macos,unix}`、`keyring`、`wgpu`、`raw-window-handle`、`pollster` 或 `libc`（由 `cargo xtask audit` `os-sdk-boundary` 零白名单校验）。
+* **`os-sdk-boundary` 铁律**：全仓除 `crates/platform/*`（以及 `crates/ai/llama_sys` 与 `xtask`）外，严禁任何 crate 依赖 `windows`、`objc2*`、`core-foundation*`、`block2`、`dispatch2`、`wayland-*`、`calloop*`、`xkbcommon`、`accesskit_{windows,macos,unix}`、`keyring`、`wgpu`、`raw-window-handle`、`pollster`、`ash` 或 `libc`（由 `cargo xtask audit` `os-sdk-boundary` 零白名单校验）。
 
 ## 2. Humble FFI Shell（`*_ffi.rs`）、覆盖率与测试分层
 
@@ -34,9 +34,11 @@
 
 * **Win32/DComp 不变式**（`win32-dcomp-invariants`）：禁止 `WS_EX_NOREDIRECTIONBITMAP`、禁止 `desktop_render/src/windows/dcomp.rs` 使用 `IDCompositionRectangleClip` / `SetClip`、禁止 `desktop_window/src/windows/window.rs` 调用 `DwmFlush`。
 * **macOS/Metal 不变式**（`macos-metal-invariants`）：禁止在 `desktop_{window,render}/Cargo.toml` 及 `macos` 模块中使用 `wgpu`、`raw-window-handle`、`pollster`、`CVDisplayLink`、`presentDrawable_atTime`、`presentAtTime`。
-* **零注释与 DXIL 一致性**：所有 `.rs` 文件与 `crates/platform/desktop_render/src/macos/shaders/*.metal` 严禁任何注释（`zero-comments`）；修改 `desktop_render/src/windows/shaders/` 下的 HLSL/DXIL 时，Windows 下必须通过 `cargo xtask verify-dxil`。
+* **Linux/Vulkan 不变式**（`linux-vulkan-invariants`）：全仓 `Cargo.toml` 与 `crates/platform/desktop_{window,render}` / `crates/ui` 生产源码严禁 `wgpu`、`raw-window-handle`、`pollster`、`gpu-allocator`、`vk-mem`、`vk_mem`；Linux 渲染仅允许在 `desktop_render` 内使用薄绑定 `ash` 与 Wayland 表面句柄。
+* **零注释与 DXIL/SPIR-V 一致性**：所有 `.rs` 文件、`crates/platform/desktop_render/src/macos/shaders/*.metal` 与 `crates/platform/desktop_render/src/linux/shaders/*.{glsl,vert,frag}` 严禁任何注释（`zero-comments`）；修改 `desktop_render/src/windows/shaders/` 下的 HLSL/DXIL 时，Windows 下必须通过 `cargo xtask verify-dxil`；修改 `desktop_render/src/linux/shaders/` 下的 GLSL/SPIR-V 时，Linux 下必须通过 `cargo xtask verify-spv`。
 * **专属验收命令**：
   * `cargo xtask audit`
   * `cargo xtask coverage --group platform`
   * `cargo test -p platform_keyring -p platform_proxy -p platform_process -p platform_clipboard -p platform_font -p platform_desktop_window -p platform_desktop_render`（macOS 下附加 `-- --test-threads=1`）
   * Windows 下另须通过 `cargo xtask verify-dxil`
+  * Linux 下另须通过 `cargo xtask verify-spv`

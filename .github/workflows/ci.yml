@@ -71,7 +71,7 @@ jobs:
             protobuf-compiler pkg-config \
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
             libasound2-dev libfreetype-dev libfontconfig1-dev \
-            cmake libclang-dev mesa-vulkan-drivers vulkan-tools sway
+            cmake libclang-dev mesa-vulkan-drivers vulkan-tools sway glslang-tools spirv-tools
           for lib in /usr/lib/llvm-*/lib/libclang.so; do
             if [ -e "$lib" ]; then
               echo "LIBCLANG_PATH=$(dirname "$lib")" >> "$GITHUB_ENV"
@@ -147,7 +147,7 @@ jobs:
             protobuf-compiler pkg-config \
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
             libasound2-dev libfreetype-dev libfontconfig1-dev \
-            cmake libclang-dev mesa-vulkan-drivers vulkan-tools sway
+            cmake libclang-dev mesa-vulkan-drivers vulkan-tools sway glslang-tools spirv-tools
           for lib in /usr/lib/llvm-*/lib/libclang.so; do
             if [ -e "$lib" ]; then
               echo "LIBCLANG_PATH=$(dirname "$lib")" >> "$GITHUB_ENV"
@@ -217,7 +217,7 @@ jobs:
             protobuf-compiler pkg-config \
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
             libasound2-dev libfreetype-dev libfontconfig1-dev \
-            cmake libclang-dev mesa-vulkan-drivers vulkan-tools sway
+            cmake libclang-dev mesa-vulkan-drivers vulkan-tools sway glslang-tools spirv-tools
           for lib in /usr/lib/llvm-*/lib/libclang.so; do
             if [ -e "$lib" ]; then
               echo "LIBCLANG_PATH=$(dirname "$lib")" >> "$GITHUB_ENV"
@@ -254,7 +254,7 @@ jobs:
           workspaces: "."
           key: ci-${{ matrix.job }}-perf
 
-      - name: Performance redline gate (perf-gate profile, all 9 packages)
+      - name: Performance redline gate (perf-gate profile, all 11 packages)
         env:
           AWS_LC_SYS_PREBUILT_NASM: ${{ matrix.job == 'windows-x64' && '1' || '0' }}
         run: cargo xtask perf-gate
@@ -262,6 +262,10 @@ jobs:
       - name: Verify D3D12 HLSL DXIL bytecode (windows)
         if: startsWith(matrix.os, 'windows')
         run: cargo xtask verify-dxil
+
+      - name: Verify Linux Vulkan SPIR-V shaders (linux)
+        if: startsWith(matrix.os, 'ubuntu')
+        run: cargo xtask verify-spv
 
   release-perf-check:
     name: release-perf-check (${{ matrix.job }})
@@ -291,7 +295,7 @@ jobs:
             protobuf-compiler pkg-config \
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
             libasound2-dev libfreetype-dev libfontconfig1-dev \
-            cmake libclang-dev mesa-vulkan-drivers vulkan-tools sway
+            cmake libclang-dev mesa-vulkan-drivers vulkan-tools sway glslang-tools spirv-tools
           for lib in /usr/lib/llvm-*/lib/libclang.so; do
             if [ -e "$lib" ]; then
               echo "LIBCLANG_PATH=$(dirname "$lib")" >> "$GITHUB_ENV"

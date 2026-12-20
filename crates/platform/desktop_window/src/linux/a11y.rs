@@ -82,7 +82,7 @@ impl LinuxA11yAdapter {
         self.adapter.update_window_focus_state(focused);
     }
 
-    pub fn sync_callbacks(&mut self, mut cbs: A11ySyncCallbacks<'_>) {
+    pub fn sync_callbacks(&mut self, cbs: A11ySyncCallbacks<'_>) {
         let active = self.activated.load(Ordering::SeqCst);
         if !active {
             if (cbs.is_active)() {

@@ -191,6 +191,10 @@ fn main() {
     };
 
     let _isolation = ui::headless::HostIsolationGuard::enter();
+    DesktopApp::prewarm_gpu();
+
+    let prev_xdg = std::env::var_os("XDG_RUNTIME_DIR");
+    let prev_wayland = std::env::var_os("WAYLAND_DISPLAY");
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let mut sway = Command::new("sway")
@@ -275,7 +279,7 @@ fn main() {
         ..WindowConfig::default()
     };
     let res = DesktopApp::run(
-        cfg,
+        cfg.clone(),
         LinuxDesktopTestDelegate {
             ticks: 0,
             cmds: Vec::new(),
@@ -284,6 +288,21 @@ fn main() {
     let _ = sway.kill();
     let _ = sway.wait();
     res.expect("linux desktop run");
+
+    if let (Some(xdg), Some(wd)) = (prev_xdg, prev_wayland) {
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", xdg);
+            std::env::set_var("WAYLAND_DISPLAY", wd);
+        }
+        DesktopApp::run(
+            cfg,
+            LinuxDesktopTestDelegate {
+                ticks: 0,
+                cmds: Vec::new(),
+            },
+        )
+        .expect("linux live wayland desktop run");
+    }
 }
 
 #[cfg(target_os = "macos")]

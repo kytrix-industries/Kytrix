@@ -1008,5 +1008,17 @@ fn main() {
         headless.trim_idle_resources(dense_win).expect("trim dense");
     }
 
+    #[cfg(target_os = "linux")]
+    {
+        let warm_iters = if cfg!(debug_assertions) { 2 } else { 7 };
+        suite.measure_probe_us("vulkan_warm_pipeline_cache_init_us", 50_000.0, || {
+            ui::perf::bench_vulkan_warm_pipeline_cache_init_us(warm_iters)
+        });
+        let rb_iters = if cfg!(debug_assertions) { 2 } else { 7 };
+        suite.measure_probe_us("vulkan_first_frame_with_readback_us", 100_000.0, || {
+            ui::perf::bench_vulkan_first_frame_with_readback_us(rb_iters)
+        });
+    }
+
     suite.finish();
 }

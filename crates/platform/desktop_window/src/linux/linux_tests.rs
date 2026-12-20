@@ -344,7 +344,7 @@ fn linux_a11y_adapter_and_wayland_state_dispatch() {
     state.on_surface_scale(0);
     state.on_surface_scale(2);
     assert_eq!(state.scale(), 2.0);
-    let max_bytes = (2u32).to_ne_bytes();
+    let max_bytes = (1u32).to_ne_bytes();
     state.on_toplevel_configure(800, 600, &max_bytes);
     assert!(state.is_maximized());
     assert_eq!(state.size(), SizeF::new(800.0, 600.0));

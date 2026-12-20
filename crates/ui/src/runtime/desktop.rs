@@ -53,6 +53,8 @@ impl DesktopApp {
         platform_desktop_render::windows::bootstrap::prewarm_default_d3d12();
         #[cfg(target_os = "macos")]
         platform_desktop_render::macos::bootstrap::prewarm_default_metal();
+        #[cfg(target_os = "linux")]
+        platform_desktop_render::linux::bootstrap::prewarm_default_vulkan();
     }
 
     pub fn run<D: WindowDelegate>(

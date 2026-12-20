@@ -17,7 +17,7 @@ fn minimal_clean_workspace() -> TempDir {
     write_file(
         dir.path(),
         "Cargo.toml",
-        "[workspace]\nmembers = [\"crates/ui\", \"crates/widget\"]\n[workspace.dependencies]\nwgpu = { version = \"1.0\", features = [\"vulkan\"] }\n",
+        "[workspace]\nmembers = [\"crates/ui\", \"crates/widget\"]\n[workspace.dependencies]\nthiserror = \"2.0\"\n",
     );
     write_file(
         dir.path(),
@@ -35,7 +35,7 @@ fn minimal_clean_workspace() -> TempDir {
 }
 
 #[test]
-fn clean_workspace_passes_all_fifteen_checks() {
+fn clean_workspace_passes_all_sixteen_checks() {
     let dir = minimal_clean_workspace();
     audit::run(dir.path()).expect("clean workspace passes audit");
 }
@@ -138,8 +138,18 @@ fn zero_comments_check_catches_rs_and_metal_comments_but_allows_strings_and_subm
         "crates/platform/desktop_render/src/macos/shaders/quad.metal",
         "// metal comment\nvertex void v() {}\n",
     );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_render/src/linux/shaders/quad.vert",
+        "#version 450\n// glsl line comment\nvoid main() {}\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_render/src/linux/shaders/common.glsl",
+        "/* glsl block comment */\nvec4 f() { return vec4(0.0); }\n",
+    );
     let err = audit::run(dir.path()).expect_err("comments must fail");
-    assert!(matches!(err, AuditError::Violations { violations: 3 }));
+    assert!(matches!(err, AuditError::Violations { violations: 5 }));
 }
 
 #[test]
@@ -409,12 +419,12 @@ fn ui_and_platform_no_features_svg_assets_win32_and_macos_invariants_reject_forb
     write_file(
         dir.path(),
         "crates/platform/desktop_window/Cargo.toml",
-        "[package]\nname = \"platform_desktop_window\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\ndefault = []\n[dependencies]\nwgpu = \"1.0\"\n",
+        "[package]\nname = \"platform_desktop_window\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\ndefault = []\n",
     );
     write_file(
         dir.path(),
         "crates/platform/desktop_render/Cargo.toml",
-        "[package]\nname = \"platform_desktop_render\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features.metal]\n[target.'cfg(target_os = \"macos\")'.dependencies]\npollster = \"1.0\"\n",
+        "[package]\nname = \"platform_desktop_render\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features.metal]\n",
     );
     write_file(
         dir.path(),
@@ -447,7 +457,39 @@ fn ui_and_platform_no_features_svg_assets_win32_and_macos_invariants_reject_forb
         "pub fn mac_win() { let _ = CVDisplayLink; }\n",
     );
     let err = audit::run(dir.path()).expect_err("ui/platform/svg invariants must fail");
-    assert!(matches!(err, AuditError::Violations { violations: 14 }));
+    assert!(matches!(err, AuditError::Violations { violations: 12 }));
+}
+
+#[test]
+fn linux_vulkan_invariants_reject_wgpu_and_external_allocators_in_manifests_and_sources() {
+    let dir = minimal_clean_workspace();
+    write_file(
+        dir.path(),
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/ui\", \"crates/widget\"]\n[workspace.dependencies]\nwgpu = \"31.0\"\ngpu-allocator = \"0.27\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_render/Cargo.toml",
+        "[package]\nname = \"platform_desktop_render\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[target.'cfg(target_os = \"linux\")'.dependencies]\nash = \"0.38\"\npollster = \"1.0\"\nraw-window-handle = \"0.6\"\nvk-mem = \"0.3\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_render/src/linux/renderer.rs",
+        "pub fn bad_linux() { let _ = (WgpuRenderer, gpu_allocator, vk_mem, \"raw-window-handle\"); }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_render/src/linux/vulkan_tests.rs",
+        "pub fn ok_in_test() { let _ = (wgpu, WgpuRenderer, pollster); }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/ui/src/lib.rs",
+        "pub fn bad_ui() { let _ = raw_window_handle; }\n",
+    );
+    let err = audit::run(dir.path()).expect_err("linux vulkan invariants must fail");
+    assert!(matches!(err, AuditError::Violations { violations: 10 }));
 }
 
 #[test]
@@ -488,9 +530,7 @@ fn os_sdk_boundary_forbids_os_sdks_outside_platform_and_llama_sys() {
             "[target.'cfg(target_os = \"macos\")'.dependencies]\n",
             "block2 = \"0.6\"\n",
             "[target.'cfg(target_os = \"linux\")'.dependencies]\n",
-            "pollster = \"1.0\"\n",
-            "raw-window-handle = \"0.6\"\n",
-            "wgpu = \"31.0\"\n",
+            "ash = \"0.38.0+1.3.281\"\n",
         ),
     );
     write_file(
@@ -550,7 +590,7 @@ fn os_sdk_boundary_forbids_os_sdks_outside_platform_and_llama_sys() {
     write_file(
         dir.path(),
         "crates/widget/Cargo.toml",
-        "[package]\nname = \"widget\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nwgpu = \"1.0\"\nraw-window-handle = \"0.6\"\npollster = \"1.0\"\n",
+        "[package]\nname = \"widget\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nash = \"0.38\"\n",
     );
     write_file(
         dir.path(),
@@ -558,7 +598,7 @@ fn os_sdk_boundary_forbids_os_sdks_outside_platform_and_llama_sys() {
         "[package]\nname = \"xtask\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nobjc2 = \"0.6\"\n",
     );
     let err = audit::run(dir.path()).expect_err("upper crates and xtask must reject OS SDK deps");
-    assert!(matches!(err, AuditError::Violations { violations: 12 }));
+    assert!(matches!(err, AuditError::Violations { violations: 10 }));
 }
 
 #[test]
@@ -628,16 +668,16 @@ fn font_pipeline_invariants_passes_valid_code_and_skips_tests() {
     );
     write_file(
         dir.path(),
-        "crates/platform/desktop_render/src/linux/wgpu_pass.rs",
+        "crates/platform/desktop_render/src/linux/renderer.rs",
         concat!(
-            "pub fn fmt(kind: AtlasKind) -> TextureFormat {\n",
+            "pub fn fmt(kind: AtlasKind) -> vk::Format {\n",
             "    let a = if kind == AtlasKind::Mask {\n",
-            "        TextureFormat::R8Unorm\n",
+            "        vk::Format::R8_UNORM\n",
             "    } else {\n",
-            "        TextureFormat::Rgba8UnormSrgb\n",
+            "        vk::Format::R8G8B8A8_SRGB\n",
             "    };\n",
             "    let _ = AtlasPageRef { kind: AtlasKind::Mask, size: 8, epoch: 1, revision: 1, pixels: &[] };\n",
-            "    let _ = TextureFormat::Rgba8Unorm;\n",
+            "    let _ = vk::Format::R8G8B8A8_UNORM;\n",
             "    a\n",
             "}\n",
         ),
@@ -645,7 +685,7 @@ fn font_pipeline_invariants_passes_valid_code_and_skips_tests() {
     write_file(
         dir.path(),
         "crates/platform/desktop_render/src/render_tests.rs",
-        "pub fn test_helper(kind: AtlasKind) -> TextureFormat { match kind { AtlasKind::Mask => TextureFormat::Rgba8Unorm, AtlasKind::Color => TextureFormat::Rgba8UnormSrgb } }\n",
+        "pub fn test_helper(kind: AtlasKind) -> vk::Format { match kind { AtlasKind::Mask => vk::Format::R8G8B8A8_UNORM, AtlasKind::Color => vk::Format::R8G8B8A8_SRGB } }\n",
     );
     write_file(
         dir.path(),
@@ -719,19 +759,25 @@ fn font_pipeline_invariants_rejects_all_four_sub_rules() {
     );
     write_file(
         dir.path(),
-        "crates/platform/desktop_render/src/linux/wgpu_pass.rs",
+        "crates/platform/desktop_render/src/linux/renderer.rs",
         concat!(
-            "pub fn bad_linux_a(kind: AtlasKind) -> TextureFormat {\n",
+            "pub fn bad_linux_a(kind: AtlasKind) -> vk::Format {\n",
             "    match kind {\n",
-            "        AtlasKind::Mask => TextureFormat::Rgba8Unorm,\n",
-            "        AtlasKind::Color => TextureFormat::Rgba8UnormSrgb,\n",
+            "        AtlasKind::Mask => vk::Format::R8G8B8A8_UNORM,\n",
+            "        AtlasKind::Color => vk::Format::R8G8B8A8_SRGB,\n",
             "    }\n",
             "}\n",
-            "pub fn bad_linux_b(kind: AtlasKind) -> TextureFormat {\n",
+            "pub fn bad_linux_b(kind: AtlasKind) -> vk::Format {\n",
             "    if kind == AtlasKind::Mask {\n",
-            "        TextureFormat::Rgba8UnormSrgb\n",
+            "        vk::Format::R8G8B8A8_SRGB\n",
             "    } else {\n",
-            "        TextureFormat::Rgba8UnormSrgb\n",
+            "        vk::Format::R8G8B8A8_SRGB\n",
+            "    }\n",
+            "}\n",
+            "pub fn bad_linux_c(kind: AtlasKind) -> Format {\n",
+            "    match kind {\n",
+            "        AtlasKind::Mask => Format::R8G8B8A8_UNORM,\n",
+            "        AtlasKind::Color => Format::R8G8B8A8_SRGB,\n",
             "    }\n",
             "}\n",
         ),
@@ -743,7 +789,7 @@ fn font_pipeline_invariants_rejects_all_four_sub_rules() {
     );
 
     let err = audit::run(dir.path()).expect_err("all 4 font pipeline sub-rules must fail");
-    assert!(matches!(err, AuditError::Violations { violations: 13 }));
+    assert!(matches!(err, AuditError::Violations { violations: 14 }));
 }
 
 #[test]

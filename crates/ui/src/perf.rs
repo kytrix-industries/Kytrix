@@ -384,3 +384,13 @@ pub fn bench_mac_fonts_targeted_load_us(iters: usize) -> f64 {
     samples.sort();
     samples[samples.len() / 2].as_secs_f64() * 1_000_000.0
 }
+
+#[cfg(target_os = "linux")]
+pub fn bench_vulkan_warm_pipeline_cache_init_us(iters: usize) -> f64 {
+    platform_desktop_render::linux::perf::bench_vulkan_warm_pipeline_cache_init_us(iters)
+}
+
+#[cfg(target_os = "linux")]
+pub fn bench_vulkan_first_frame_with_readback_us(iters: usize) -> f64 {
+    platform_desktop_render::linux::perf::bench_vulkan_first_frame_with_readback_us(iters)
+}

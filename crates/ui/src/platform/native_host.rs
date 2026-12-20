@@ -20,9 +20,13 @@ use platform_desktop_window::{
 #[cfg(target_os = "windows")]
 use platform_desktop_window::{types::Win32SurfaceHandle, windows::window::Win32Host};
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use crate::error::EngineError;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use crate::platform::cursor_assets::cursor_rasterizer;
 use crate::{
     app::Window,
-    error::{EngineError, PlatformError},
+    error::PlatformError,
     event::{EditorImeSnapshot, InputKind},
     math::{LogicalSize, ScaleFactor},
     platform::{
@@ -30,7 +34,6 @@ use crate::{
             cursor_to_platform, ime_snapshot_to_platform, scale_from_platform, size_from_platform,
             window_event_to_input,
         },
-        cursor_assets::cursor_rasterizer,
         host::open_external_url,
         types::{ChromeLayout, Clipboard, PlatformHost},
     },

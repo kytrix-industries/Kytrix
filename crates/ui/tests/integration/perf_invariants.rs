@@ -94,6 +94,14 @@ fn dashboard_800_and_steady_state_invariants() {
                 .backend_name
                 .eq_ignore_ascii_case("wgpu")
     );
+    #[cfg(target_os = "linux")]
+    assert!(
+        init_out.render_stats.backend_name.starts_with("Vulkan")
+            && !init_out
+                .render_stats
+                .backend_name
+                .eq_ignore_ascii_case("wgpu")
+    );
     let dashboard_800_draw_calls = init_out.render_stats.draw_calls as u64;
     assert!(
         dashboard_800_draw_calls > 0 && dashboard_800_draw_calls <= 16,
@@ -116,7 +124,7 @@ fn dashboard_800_and_steady_state_invariants() {
         glyph_atlas_steady_upload_bytes, 0,
         "glyph_atlas_steady_upload_bytes"
     );
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     assert_eq!(
         glyph_atlas_steady_upload_bytes, 0,
         "steady_state_full_atlas_uploads"

@@ -405,6 +405,7 @@ const FORBIDDEN_OS_SDK_CRATES: &[&str] = &[
     "wgpu",
     "raw-window-handle",
     "pollster",
+    "ash",
     "libc",
 ];
 
@@ -416,6 +417,7 @@ pub fn run(root: &Path) -> Result<(), AuditError> {
     check_ui_and_platform_no_features(root, &mut violations)?;
     check_win32_dcomp_invariants(root, &mut violations)?;
     check_macos_metal_invariants(root, &mut violations)?;
+    check_linux_vulkan_invariants(root, &mut violations)?;
     check_workspace_no_test_features(root, &mut violations)?;
     check_os_sdk_boundary(root, &mut violations)?;
     check_no_prod_verify_fns(root, &mut violations)?;
@@ -435,7 +437,7 @@ pub fn run(root: &Path) -> Result<(), AuditError> {
     });
 
     if violations.is_empty() {
-        println!("[PASS] audit: 0 violation(s) across all 15 zero-allowlist checks");
+        println!("[PASS] audit: 0 violation(s) across all 16 zero-allowlist checks");
         return Ok(());
     }
 
@@ -603,6 +605,32 @@ fn check_workspace_zero_comments_and_svgs(
         )?;
         metal_files.sort();
         for path in metal_files {
+            let content = read_utf8(&path)?;
+            let lexed = lex_rust(&content);
+            for comment in &lexed.comments {
+                let kind_str = match comment.kind {
+                    CommentKind::Line => "`//` line comment",
+                    CommentKind::Block => "`/* ... */` block comment",
+                };
+                violations.push(Violation {
+                    check: "zero-comments",
+                    path: path.clone(),
+                    line: comment.line,
+                    col: comment.col,
+                    detail: format!("forbidden {kind_str}"),
+                });
+            }
+        }
+    }
+
+    let linux_shaders_dir = root.join("crates/platform/desktop_render/src/linux/shaders");
+    if linux_shaders_dir.is_dir() {
+        let mut glsl_files = Vec::new();
+        for ext in ["glsl", "vert", "frag"] {
+            collect_files_with_ext(&linux_shaders_dir, ext, &skip_target_dir, &mut glsl_files)?;
+        }
+        glsl_files.sort();
+        for path in glsl_files {
             let content = read_utf8(&path)?;
             let lexed = lex_rust(&content);
             for comment in &lexed.comments {
@@ -850,6 +878,126 @@ fn check_macos_metal_invariants(
                         col: tok.col,
                         detail: format!("forbidden `{id}` reference in macOS native/Metal layer"),
                     });
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+const LINUX_VULKAN_FORBIDDEN_TOML_CRATES: &[&str] = &[
+    "wgpu",
+    "raw-window-handle",
+    "raw_window_handle",
+    "pollster",
+    "gpu-allocator",
+    "gpu_allocator",
+    "vk-mem",
+    "vk_mem",
+];
+
+const LINUX_VULKAN_FORBIDDEN_IDENTS: &[&str] = &[
+    "wgpu",
+    "WgpuRenderer",
+    "raw_window_handle",
+    "pollster",
+    "gpu_allocator",
+    "vk_mem",
+];
+
+const LINUX_VULKAN_FORBIDDEN_STRINGS: &[&str] = &[
+    "wgpu",
+    "raw-window-handle",
+    "raw_window_handle",
+    "pollster",
+    "gpu-allocator",
+    "gpu_allocator",
+    "vk-mem",
+    "vk_mem",
+];
+
+fn check_linux_vulkan_invariants(
+    root: &Path,
+    violations: &mut Vec<Violation>,
+) -> Result<(), AuditError> {
+    let mut manifests = Vec::new();
+    let root_manifest = root.join("Cargo.toml");
+    if root_manifest.is_file() {
+        manifests.push(root_manifest);
+    }
+    manifests.extend(collect_workspace_manifests(root)?);
+
+    for manifest in manifests {
+        let content = read_utf8(&manifest)?;
+        for (idx, raw_line) in content.lines().enumerate() {
+            let code = strip_toml_line_comment(raw_line).trim();
+            if code.is_empty() {
+                continue;
+            }
+            for banned in LINUX_VULKAN_FORBIDDEN_TOML_CRATES {
+                if contains_word(code, banned) {
+                    violations.push(Violation {
+                        check: "linux-vulkan-invariants",
+                        path: manifest.clone(),
+                        line: idx + 1,
+                        col: 1,
+                        detail: format!("forbidden `{banned}` reference in `Cargo.toml`"),
+                    });
+                }
+            }
+        }
+    }
+
+    for rel_dir in [
+        "crates/platform/desktop_window/src",
+        "crates/platform/desktop_render/src",
+        "crates/ui/src",
+    ] {
+        let dir = root.join(rel_dir);
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut rs_files = Vec::new();
+        collect_rs_files(&dir, &skip_target_dir, &mut rs_files)?;
+        rs_files.sort();
+        for path in rs_files {
+            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if file_name.ends_with("_tests.rs") || file_name == "tests.rs" {
+                continue;
+            }
+            let content = read_utf8(&path)?;
+            let lexed = lex_rust(&content);
+            let prod_tokens = strip_cfg_test_items(&lexed.tokens);
+            for tok in &prod_tokens {
+                match &tok.kind {
+                    TokenKind::Ident(id)
+                        if LINUX_VULKAN_FORBIDDEN_IDENTS.contains(&id.as_str()) =>
+                    {
+                        violations.push(Violation {
+                            check: "linux-vulkan-invariants",
+                            path: path.clone(),
+                            line: tok.line,
+                            col: tok.col,
+                            detail: format!("forbidden `{id}` reference in `{rel_dir}`"),
+                        });
+                    }
+                    TokenKind::StringLit(lit) => {
+                        for banned in LINUX_VULKAN_FORBIDDEN_STRINGS {
+                            if contains_word(lit, banned) {
+                                violations.push(Violation {
+                                    check: "linux-vulkan-invariants",
+                                    path: path.clone(),
+                                    line: tok.line,
+                                    col: tok.col,
+                                    detail: format!(
+                                        "forbidden `{banned}` string literal in `{rel_dir}`"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -2301,19 +2449,39 @@ const MASK_ATLAS_FORBIDDEN_FORMATS: &[(&str, &[PatternAtom])] = &[
         ],
     ),
     (
-        "TextureFormat::Rgba8Unorm",
+        "vk::Format::R8G8B8A8_UNORM",
         &[
-            PatternAtom::Ident("TextureFormat"),
+            PatternAtom::Ident("vk"),
             PatternAtom::ColonColon,
-            PatternAtom::Ident("Rgba8Unorm"),
+            PatternAtom::Ident("Format"),
+            PatternAtom::ColonColon,
+            PatternAtom::Ident("R8G8B8A8_UNORM"),
         ],
     ),
     (
-        "TextureFormat::Rgba8UnormSrgb",
+        "vk::Format::R8G8B8A8_SRGB",
         &[
-            PatternAtom::Ident("TextureFormat"),
+            PatternAtom::Ident("vk"),
             PatternAtom::ColonColon,
-            PatternAtom::Ident("Rgba8UnormSrgb"),
+            PatternAtom::Ident("Format"),
+            PatternAtom::ColonColon,
+            PatternAtom::Ident("R8G8B8A8_SRGB"),
+        ],
+    ),
+    (
+        "Format::R8G8B8A8_UNORM",
+        &[
+            PatternAtom::Ident("Format"),
+            PatternAtom::ColonColon,
+            PatternAtom::Ident("R8G8B8A8_UNORM"),
+        ],
+    ),
+    (
+        "Format::R8G8B8A8_SRGB",
+        &[
+            PatternAtom::Ident("Format"),
+            PatternAtom::ColonColon,
+            PatternAtom::Ident("R8G8B8A8_SRGB"),
         ],
     ),
 ];
@@ -2488,6 +2656,13 @@ fn scan_mask_atlas_format_mapping(path: &Path, tokens: &[Token], violations: &mu
         let arm_tokens = &tokens[body_start..body_end];
         for k in 0..arm_tokens.len() {
             for (label, fmt_atoms) in MASK_ATLAS_FORBIDDEN_FORMATS {
+                if label.starts_with("Format::")
+                    && k >= 2
+                    && matches!(&arm_tokens[k - 2].kind, TokenKind::Ident(id) if id == "vk")
+                    && matches!(arm_tokens[k - 1].kind, TokenKind::ColonColon)
+                {
+                    continue;
+                }
                 if matches_pattern(&arm_tokens[k..], fmt_atoms) {
                     let tok = &arm_tokens[k];
                     violations.push(Violation {
@@ -2496,7 +2671,7 @@ fn scan_mask_atlas_format_mapping(path: &Path, tokens: &[Token], violations: &mu
                         line: tok.line,
                         col: tok.col,
                         detail: format!(
-                            "forbidden `AtlasKind::Mask` mapping to RGBA8 format `{label}` (must use R8Unorm / DXGI_FORMAT_R8_UNORM)"
+                            "forbidden `AtlasKind::Mask` mapping to RGBA8 format `{label}` (must use R8Unorm / DXGI_FORMAT_R8_UNORM / vk::Format::R8_UNORM)"
                         ),
                     });
                 }

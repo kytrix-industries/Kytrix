@@ -564,6 +564,21 @@ fn validate_and_evaluate_report_enforce_profile_schema_cross_profile_rejection_a
         Err(PerfGateError::InvalidReport(_))
     ));
 
+    let mut wgpu_linux = parsed.clone();
+    wgpu_linux.os = "linux".to_owned();
+    wgpu_linux.backend = "WGPU".to_owned();
+    assert!(matches!(
+        validate_report(&wgpu_linux),
+        Err(PerfGateError::InvalidReport(_))
+    ));
+
+    for valid_vulkan in ["Vulkan(Hardware)", "Vulkan(Software)"] {
+        let mut vk_report = parsed.clone();
+        vk_report.os = "linux".to_owned();
+        vk_report.backend = valid_vulkan.to_owned();
+        validate_report(&vk_report).expect("native vulkan backend valid");
+    }
+
     let mut empty_metrics = parsed.clone();
     empty_metrics.metrics.clear();
     assert!(matches!(

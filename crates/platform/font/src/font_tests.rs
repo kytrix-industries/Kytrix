@@ -867,7 +867,7 @@ fn linux_font_locator_and_rasterizer_contract() {
             .is_empty()
     );
 
-    let mut rasterizer = LinuxGlyphRasterizer::default();
+    let mut rasterizer = LinuxGlyphRasterizer;
     let mut alpha = Vec::new();
     let dummy = [1u8; 32];
     let req = GlyphRasterRequest {

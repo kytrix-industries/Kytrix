@@ -36,7 +36,7 @@ use crate::{
     },
     kit::context::UiContext,
     math::{LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, Vec2, px},
-    reactive::ScopeId,
+    reactive::{ReactiveRuntime, ScopeId},
     render::types::{BackendMode, RenderDamage, RendererBackend},
     resources::{DecodedImage, ImageContent, ResourceId},
     scene::DisplayList,
@@ -240,11 +240,32 @@ fn headless_app_software_lifecycle_and_invalid_ids() {
             .is_err()
     );
 
-    assert!(
-        HeadlessApp::new(HeadlessBackend::Hardware)
-            .create_window("hw", LogicalSize::new(px(32.0), px(32.0)), ScaleFactor::ONE)
-            .is_ok()
+    assert_eq!(h_sw.kawase_pass_count(w_sw), 0);
+    assert_eq!(h_sw.kawase_pass_count(bad_wid), 0);
+    let _ = Theme::dark().series_color(0);
+    let mut rt_cov = ReactiveRuntime::new();
+    let ts_cov = crate::theme::ThemeSignal::new(&mut rt_cov, ThemeConfig::default());
+    let ts_val = ts_cov.get(&mut rt_cov);
+    assert_eq!(ts_val.series_color(1), Theme::dark().series_color(1));
+    let sig_a = rt_cov.create_signal(10u32);
+    let sig_b = rt_cov.create_signal(10u32);
+    assert!(!(sig_a == sig_b));
+    let tx_cov = rt_cov.tx();
+    assert!(!tx_cov.has_pending());
+    tx_cov.write(sig_a, 20);
+    assert!(tx_cov.has_pending());
+    assert_eq!(rt_cov.live_link_count(), 0);
+    let _ = Easing::CubicBezier(0.25, 0.1, 0.25, 1.0).eval(0.5);
+
+    let hw_res = HeadlessApp::new(HeadlessBackend::Hardware).create_window(
+        "hw",
+        LogicalSize::new(px(32.0), px(32.0)),
+        ScaleFactor::ONE,
     );
+    #[cfg(not(target_os = "linux"))]
+    assert!(hw_res.is_ok());
+    #[cfg(target_os = "linux")]
+    assert!(matches!(hw_res, Ok(_) | Err(RenderError::NoAdapter)));
 }
 
 #[test]

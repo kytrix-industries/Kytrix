@@ -6,7 +6,7 @@
 * 单元测试必须放在外置 `src/**/_tests.rs` 文件中（通过 `#[cfg(test)] mod *_tests;` 或 `#[cfg(all(test, target_os = "..."))] mod *_tests;` 声明），禁止内联 `mod tests { ... }`、禁止在生产源码中定义无 `#[cfg(test)]` 门控的 `pub fn verify_*`、禁止在 `crates/ui/Cargo.toml` 中引入任何 `[features]`（无 `default`、无任何测试 feature，由 `cargo xtask audit` `ui-and-platform-no-features` 强制校验）。
 * `crates/ui` 必须保持**零 OS SDK 依赖**与**零 `*_ffi.rs`**（由 `cargo xtask audit` `os-sdk-boundary` 与 `ffi-shell-bounds` 强制约束）：所有系统进程拉起、剪贴板、系统字体定位、原生窗口/IME/A11y 与 GPU 渲染后端分别委托至 `platform_process`、`platform_clipboard`、`platform_font`、`platform_desktop_window` 与 `platform_desktop_render`；`crates/ui` 仅保留纯 Rust 桥接层（`platform/{convert,cursor_assets,native_host,host}.rs`、`render/bridge.rs`、`text/fonts.rs`），禁止留下不可达死分支、无用 `#[derive(...)]`、刷分测试或静默吞错。
 * 外部集成测试收拢至单一 `crates/ui/tests/integration/main.rs`（含 46 项零抖动结构不变量）与纯 `ui::DesktopApp` 端到端探针 `crates/ui/tests/desktop_platform.rs`（`harness = false`，零 `objc2`/`windows` 引用），仅可调用公开门面（`ui::{headless,perf,app,kit,controls,finance,theme,runtime,text,math,style,color}`）。
-* 延迟红线基准置于 `crates/ui/benches/perf_gate.rs`（`[[bench]] name = "perf_gate" harness = false`），共享 `ui::perf::PerfSuite` 与 5 个委托至 `platform_*` 的内部探针。
+* 延迟红线基准置于 `crates/ui/benches/perf_gate.rs`（`[[bench]] name = "perf_gate" harness = false`），共享 `ui::perf::PerfSuite` 与 7 个委托至 `platform_*` 的内部探针。
 * 验收命令：`cargo xtask audit`、`cargo xtask coverage --crate ui` 与 `cargo xtask perf-gate --package ui`。
 
 ## 2. UI 设计系统宪法唯一所有权
@@ -25,8 +25,8 @@
 
 ## 4. Headless 与性能门禁
 
-* `ui::headless` 是零特征门控的纯无头渲染引擎（仅包含 `HeadlessApp`、`HeadlessBackend`、快照/像素回读与 `HostIsolationGuard`，不含任何 `verify_*` 测试函数），通过 `render/bridge.rs` 驱动 `platform_desktop_render` 在 Windows（D3D12 WARP / Headless）、macOS（Metal Headless）与 Linux（WGPU Headless）上执行，覆盖绘制（`DisplayList`/几何/像素 ROI 采样）、动画（虚拟时钟、`motion-only` 零重排/零合批重建）、IME（Preedit/Clause/Caret 坐标/Commit/Cancel）与双向 A11y（AccessKit `TreeUpdate` 增量投影 + `ActionRequest` 回流）。
-* `ui::perf` 集中提供 `PerfSuite` 与 5 个委托至 `platform_*` 的内部探针；46 项零抖动结构不变量随 `cargo test -p ui` 运行（`tests/integration/perf_invariants.rs` 与 `tests/integration/macos_metal.rs`），28 项延迟红线指标由 `crates/ui/benches/perf_gate.rs` 与 `cargo xtask perf-gate` 承担（支持 `[profile.perf-gate]` 与 `--profile release`，默认 5% 回归门禁）。
+* `ui::headless` 是零特征门控的纯无头渲染引擎（仅包含 `HeadlessApp`、`HeadlessBackend`、快照/像素回读与 `HostIsolationGuard`，不含任何 `verify_*` 测试函数），通过 `render/bridge.rs` 驱动 `platform_desktop_render` 在 Windows（D3D12 WARP / Headless）、macOS（Metal Headless）与 Linux（Vulkan Headless）上执行，覆盖绘制（`DisplayList`/几何/像素 ROI 采样）、动画（虚拟时钟、`motion-only` 零重排/零合批重建）、IME（Preedit/Clause/Caret 坐标/Commit/Cancel）与双向 A11y（AccessKit `TreeUpdate` 增量投影 + `ActionRequest` 回流）。
+* `ui::perf` 集中提供 `PerfSuite` 与 7 个委托至 `platform_*` 的内部探针；46 项零抖动结构不变量随 `cargo test -p ui` 运行（`tests/integration/perf_invariants.rs` 与 `tests/integration/macos_metal.rs`），延迟红线指标（Windows/Linux 24 项、macOS 29 项）由 `crates/ui/benches/perf_gate.rs` 与 `cargo xtask perf-gate` 承担（支持 `[profile.perf-gate]` 与 `--profile release`，默认 5% 回归门禁）。
 
 ## 5. 架构封装与代码规范
 

@@ -1,6 +1,9 @@
+pub mod bootstrap;
+pub mod device;
+pub mod memory;
+pub mod perf;
+pub mod pipeline;
+pub mod presenter;
 pub mod renderer;
-pub mod surface;
-pub mod wgpu_pass;
-
 #[cfg(test)]
-mod wgpu_tests;
+mod vulkan_tests;

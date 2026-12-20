@@ -1563,6 +1563,10 @@ fn platform_convert_cursor_assets_fonts_and_native_host_coverage() {
     };
     use platform_font::api::{CoreFontSpec, GenericFontRole, SystemFontLocator};
 
+    #[cfg(not(target_os = "linux"))]
+    use crate::platform::cursor_assets::{
+        cursor_rasterizer, linear_premul_rgba_to_srgb_premul_rgba,
+    };
     use crate::{
         event::ScrollDelta,
         math::LogicalRect,
@@ -1573,7 +1577,6 @@ fn platform_convert_cursor_assets_fonts_and_native_host_coverage() {
                 size_from_platform, size_to_platform, window_config_to_platform,
                 window_event_to_input,
             },
-            cursor_assets::{cursor_rasterizer, linear_premul_rgba_to_srgb_premul_rgba},
             native_host::{ClipboardBridge, build_a11y_sync},
         },
         text::fonts::{
@@ -1757,39 +1760,143 @@ fn platform_convert_cursor_assets_fonts_and_native_host_coverage() {
         assert_eq!(window_event_to_input(ev), expected);
     }
 
-    let rast = cursor_rasterizer();
-    for kind in [CursorKind::Default, CursorKind::Pointer, CursorKind::Text] {
-        assert!(rast(kind, 32).is_none());
+    #[cfg(not(target_os = "linux"))]
+    {
+        let rast = cursor_rasterizer();
+        for kind in [CursorKind::Default, CursorKind::Pointer, CursorKind::Text] {
+            assert!(rast(kind, 32).is_none());
+        }
+        for kind in [
+            CursorKind::Grab,
+            CursorKind::Grabbing,
+            CursorKind::ResizeNwse,
+            CursorKind::ResizeNesw,
+            CursorKind::ResizeNs,
+            CursorKind::ResizeEw,
+            CursorKind::Crosshair,
+            CursorKind::Move,
+            CursorKind::NotAllowed,
+            CursorKind::RowResize,
+        ] {
+            let bmp = rast(kind, 32).expect("custom cursor bitmap");
+            assert_eq!(bmp.width, 32);
+            assert_eq!(bmp.height, 32);
+            assert_eq!(bmp.rgba_premul.len(), 32 * 32 * 4);
+        }
+        let src_px = [0u8, 0, 0, 0, 128, 64, 32, 255, 64, 32, 16, 128];
+        let mut dst_px = [0u8; 12];
+        linear_premul_rgba_to_srgb_premul_rgba(&src_px, &mut dst_px);
+        assert_eq!(&dst_px[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&dst_px[4..8], &[128, 64, 32, 255]);
+        assert_eq!(dst_px[11], 128);
     }
-    for kind in [
-        CursorKind::Grab,
-        CursorKind::Grabbing,
-        CursorKind::ResizeNwse,
-        CursorKind::ResizeNesw,
-        CursorKind::ResizeNs,
-        CursorKind::ResizeEw,
-        CursorKind::Crosshair,
-        CursorKind::Move,
-        CursorKind::NotAllowed,
-        CursorKind::RowResize,
-    ] {
-        let bmp = rast(kind, 32).expect("custom cursor bitmap");
-        assert_eq!(bmp.width, 32);
-        assert_eq!(bmp.height, 32);
-        assert_eq!(bmp.rgba_premul.len(), 32 * 32 * 4);
-    }
-    let src_px = [0u8, 0, 0, 0, 128, 64, 32, 255, 64, 32, 16, 128];
-    let mut dst_px = [0u8; 12];
-    linear_premul_rgba_to_srgb_premul_rgba(&src_px, &mut dst_px);
-    assert_eq!(&dst_px[0..4], &[0, 0, 0, 0]);
-    assert_eq!(&dst_px[4..8], &[128, 64, 32, 255]);
-    assert_eq!(dst_px[11], 128);
 
     assert!(build_targeted_font_context_from_paths(&[], &[]).is_none());
     assert!(
         build_targeted_font_context_from_paths(&[PathBuf::from("__nonexistent_font__.ttf")], &[])
             .is_none()
     );
+    {
+        use std::io::Write;
+        let push_u16 = |b: &mut Vec<u8>, v: u16| b.extend_from_slice(&v.to_be_bytes());
+        let push_u32 = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_be_bytes());
+        let mut cmap = Vec::new();
+        push_u16(&mut cmap, 0);
+        push_u16(&mut cmap, 1);
+        push_u16(&mut cmap, 3);
+        push_u16(&mut cmap, 1);
+        push_u32(&mut cmap, 12);
+        push_u16(&mut cmap, 4);
+        push_u16(&mut cmap, 38);
+        push_u16(&mut cmap, 0);
+        push_u16(&mut cmap, 6);
+        push_u16(&mut cmap, 4);
+        push_u16(&mut cmap, 1);
+        push_u16(&mut cmap, 2);
+        for v in [0x0020u16, 0x0041, 0xFFFF, 0, 0x0020, 0x0041, 0xFFFF] {
+            push_u16(&mut cmap, v);
+        }
+        for v in [(-0x20i16 + 1) as u16, (-0x41i16 + 1) as u16, 1u16, 0, 0, 0] {
+            push_u16(&mut cmap, v);
+        }
+        let mut head = vec![0u8; 56];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+        hhea[34..36].copy_from_slice(&2u16.to_be_bytes());
+        let mut hmtx = Vec::new();
+        for _ in 0..2 {
+            push_u16(&mut hmtx, 500);
+            push_u16(&mut hmtx, 0);
+        }
+        let mut maxp = vec![0u8; 8];
+        maxp[0..4].copy_from_slice(&0x0000_5000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&2u16.to_be_bytes());
+        let mut os2 = vec![0u8; 78];
+        os2[4..6].copy_from_slice(&400u16.to_be_bytes());
+        os2[6..8].copy_from_slice(&5u16.to_be_bytes());
+        let fam_utf16: Vec<u8> = "KytrixTestFont"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        let mut name_tbl = Vec::new();
+        push_u16(&mut name_tbl, 0);
+        push_u16(&mut name_tbl, 1);
+        push_u16(&mut name_tbl, 18);
+        push_u16(&mut name_tbl, 3);
+        push_u16(&mut name_tbl, 1);
+        push_u16(&mut name_tbl, 0x0409);
+        push_u16(&mut name_tbl, 1);
+        push_u16(&mut name_tbl, fam_utf16.len() as u16);
+        push_u16(&mut name_tbl, 0);
+        name_tbl.extend_from_slice(&fam_utf16);
+        let tables: [(&[u8; 4], &[u8]); 7] = [
+            (b"OS/2", &os2),
+            (b"cmap", &cmap),
+            (b"head", &head),
+            (b"hhea", &hhea),
+            (b"hmtx", &hmtx),
+            (b"maxp", &maxp),
+            (b"name", &name_tbl),
+        ];
+        let mut ttf = Vec::new();
+        push_u32(&mut ttf, 0x0001_0000);
+        push_u16(&mut ttf, tables.len() as u16);
+        push_u16(&mut ttf, 64);
+        push_u16(&mut ttf, 2);
+        push_u16(&mut ttf, 48);
+        let mut off = 12u32 + (tables.len() as u32) * 16;
+        for (tag, data) in tables {
+            ttf.extend_from_slice(tag);
+            push_u32(&mut ttf, 0);
+            push_u32(&mut ttf, off);
+            push_u32(&mut ttf, data.len() as u32);
+            off += ((data.len() + 3) & !3) as u32;
+        }
+        for (_, data) in tables {
+            ttf.extend_from_slice(data);
+            while ttf.len() % 4 != 0 {
+                ttf.push(0);
+            }
+        }
+        let mut tmp_font = tempfile::NamedTempFile::new().expect("temp ttf");
+        tmp_font.write_all(&ttf).expect("write ttf");
+        let fc = build_targeted_font_context_from_paths(
+            &[tmp_font.path().to_path_buf()],
+            &[
+                (GenericFontRole::SansSerif, &["KytrixTestFont"]),
+                (GenericFontRole::SystemUi, &["KytrixTestFont"]),
+                (GenericFontRole::Monospace, &["KytrixTestFont"]),
+                (GenericFontRole::Emoji, &["KytrixTestFont"]),
+                (GenericFontRole::SansSerif, &["__MissingFamily__"]),
+            ],
+        );
+        assert!(fc.is_some());
+    }
     struct EmptyLocator;
     impl SystemFontLocator for EmptyLocator {
         fn core_spec(&self) -> CoreFontSpec {

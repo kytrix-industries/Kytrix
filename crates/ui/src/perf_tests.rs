@@ -211,3 +211,12 @@ fn macos_perf_probes_return_positive_samples() {
     assert!(readback_us.is_finite() && readback_us >= 0.0);
     assert!(fonts_us.is_finite() && fonts_us >= 0.0);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_perf_probes_return_positive_samples() {
+    let cache_us = crate::perf::bench_vulkan_warm_pipeline_cache_init_us(1);
+    let readback_us = crate::perf::bench_vulkan_first_frame_with_readback_us(1);
+    assert!(cache_us.is_finite() && cache_us >= 0.0);
+    assert!(readback_us.is_finite() && readback_us >= 0.0);
+}

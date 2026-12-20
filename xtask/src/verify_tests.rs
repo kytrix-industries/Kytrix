@@ -9,6 +9,7 @@ use crate::{
     dxil::DxilError,
     parse_verify_options,
     perf_gate::PerfGateError,
+    spv::SpvError,
     verify::{self, VerifyError, VerifyOptions},
 };
 
@@ -20,11 +21,13 @@ fn verify_options_default_and_cli_parsing_cover_all_flags() {
     assert!(!defaults.full_perf);
     assert!(defaults.base.is_none());
     assert!(!defaults.skip_dxil);
+    assert!(!defaults.skip_spv);
 
     let parsed_default = parse_verify_options(Vec::<String>::new().into_iter()).expect("empty");
     assert!(!parsed_default.fast);
     assert!(!parsed_default.full_perf);
     assert!(!parsed_default.skip_dxil);
+    assert!(!parsed_default.skip_spv);
     assert!(parsed_default.baseline.is_none());
     assert!(parsed_default.base.is_none());
 
@@ -37,6 +40,7 @@ fn verify_options_default_and_cli_parsing_cover_all_flags() {
             "--base",
             "origin/main",
             "--skip-dxil",
+            "--skip-spv",
         ]
         .into_iter()
         .map(str::to_owned),
@@ -50,6 +54,7 @@ fn verify_options_default_and_cli_parsing_cover_all_flags() {
     assert!(parsed_all.full_perf);
     assert_eq!(parsed_all.base.as_deref(), Some("origin/main"));
     assert!(parsed_all.skip_dxil);
+    assert!(parsed_all.skip_spv);
 
     assert!(matches!(
         parse_verify_options(["--baseline"].into_iter().map(str::to_owned)),
@@ -85,6 +90,13 @@ fn verify_error_conversions_and_display_messages_are_distinct() {
     .into();
     assert!(matches!(from_dxil, VerifyError::Dxil(_)));
     assert!(from_dxil.to_string().contains("dxc.exe"));
+
+    let from_spv: VerifyError = SpvError::ToolNotFound {
+        tool: "glslangValidator",
+    }
+    .into();
+    assert!(matches!(from_spv, VerifyError::Spv(_)));
+    assert!(from_spv.to_string().contains("glslangValidator"));
 }
 
 #[test]
