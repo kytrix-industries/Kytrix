@@ -629,8 +629,8 @@ fn error_variants_display_and_source() {
             true,
         ),
         (
-            ConfigError::TooManyPinnedMarkets { actual: 5, max: 4 },
-            "maximum 4",
+            ConfigError::TooManyPinnedMarkets { actual: 6, max: 5 },
+            "maximum 5",
             false,
         ),
         (
@@ -2268,7 +2268,7 @@ fn config_hub_longbridge_credentials_generation_isolation() {
 
 #[test]
 fn pinned_markets_defaults_validation_and_hub_isolation() {
-    assert_eq!(MAX_PINNED_MARKETS, 4);
+    assert_eq!(MAX_PINNED_MARKETS, 5);
     assert_eq!(DEFAULT_PINNED_MARKETS, ["XNYS", "XLON", "XSHG", "FX"]);
     let defaults = default_pinned_markets();
     assert_eq!(defaults, ["XNYS", "XLON", "XSHG", "FX"]);
@@ -2301,6 +2301,13 @@ fn pinned_markets_defaults_validation_and_hub_isolation() {
             SmolStr::new_static("XSHG"),
         ],
         defaults.clone(),
+        vec![
+            SmolStr::new_static("XNYS"),
+            SmolStr::new_static("XLON"),
+            SmolStr::new_static("XSHG"),
+            SmolStr::new_static("FX"),
+            SmolStr::new_static("XNAS"),
+        ],
     ] {
         assert!(validate_pinned_markets(&valid).is_ok());
     }
@@ -2311,9 +2318,10 @@ fn pinned_markets_defaults_validation_and_hub_isolation() {
             SmolStr::new_static("XLON"),
             SmolStr::new_static("XSHG"),
             SmolStr::new_static("FX"),
+            SmolStr::new_static("XNAS"),
             SmolStr::new_static("XCME"),
         ]),
-        Err(ConfigError::TooManyPinnedMarkets { actual: 5, max: 4 })
+        Err(ConfigError::TooManyPinnedMarkets { actual: 6, max: 5 })
     ));
     assert!(matches!(
         validate_pinned_markets(&[

@@ -8,14 +8,17 @@ use std::{
     time::Duration,
 };
 
-use config::hub::{NetworkSnapshot, PinnedMarketsSnapshot};
+use config::{
+    hub::{NetworkSnapshot, PinnedMarketsSnapshot},
+    schema::MAX_PINNED_MARKETS,
+};
 use data_core::ws_metrics::WsConnectionMetrics;
 use i18n::{locale::Locale, translate::Translate};
 use jiff::Timestamp;
 use kytrix_model::{
     calendar::{
         MarketCalendarState, MarketEvalSnapshot, MarketSessionKind, PinnedMarketEval,
-        format_utc_clock,
+        PinnedMarketEvalVec, format_utc_clock,
     },
     ports::MarketCalendarSource,
 };
@@ -35,7 +38,6 @@ use ui::{
         context::UiContext,
         icon::{Icon, IconName},
         interactive::{attach_button_motion, wire_click_handler},
-        surface::StatusBeacon,
     },
     math::{LogicalEdges, px},
     runtime::types::Dispatcher,
@@ -51,7 +53,7 @@ use crate::chrome::{
         aggregate_bar_venues, brand_icon_for_venue, health_color, venue_chip_health,
     },
     sessions_popover::{
-        SessionsPopover, SessionsPopoverAction, SessionsPopoverInput, session_dot_color,
+        SessionsPopover, SessionsPopoverAction, SessionsPopoverInput, session_status_color,
     },
 };
 
@@ -73,25 +75,22 @@ struct LeftSlotStructureKey {
     theme: ThemeConfig,
     locale: Locale,
     calendar_gen: u64,
-    pinned_key: SmallVec<[usize; 4]>,
+    pinned_key: SmallVec<[usize; MAX_PINNED_MARKETS]>,
 }
 
-struct PinnedChipNodes {
-    chip_node: NodeId,
-    beacon_node: NodeId,
+struct PinnedMarketItemNodes {
+    item_node: NodeId,
+    mic: SmolStr,
+    mic_node: NodeId,
     status_node: NodeId,
     last_status: MarketSessionKind,
 }
 
-struct CollapsedTriggerNodes {
-    button_node: NodeId,
-    icon_node: NodeId,
-}
-
 struct LeftSlotNodes {
     structure: LeftSlotStructureKey,
-    collapsed: Option<CollapsedTriggerNodes>,
-    chips: SmallVec<[PinnedChipNodes; 4]>,
+    collapsed_icon: Option<NodeId>,
+    items: SmallVec<[PinnedMarketItemNodes; MAX_PINNED_MARKETS]>,
+    dividers: SmallVec<[NodeId; MAX_PINNED_MARKETS - 1]>,
     last_open: bool,
 }
 
@@ -176,10 +175,14 @@ pub struct StatusBar {
     cached_venues: [VenueBarSummary; VenueId::ALL.len()],
     cached_calendar: Arc<MarketCalendarState>,
     cached_pinned: Arc<PinnedMarketsSnapshot>,
-    pinned_scratch: SmallVec<[PinnedMarketEval; 4]>,
+    pinned_scratch: PinnedMarketEvalVec,
     all_markets_scratch: Vec<MarketEvalSnapshot>,
     next_pinned_transition_sec: Arc<AtomicI64>,
     last_eval_sec: i64,
+    last_all_eval_sec: i64,
+    next_all_transition_sec: i64,
+    last_all_eval_calendar_gen: u64,
+    all_eval_gen: u64,
     market_ws_gen: u64,
     kytrix_ws_gen: u64,
     venue_states_gen: u64,
@@ -237,11 +240,30 @@ impl StatusBar {
             row,
             LayoutStyle::default()
                 .row()
+                .height(px(18.0))
+                .padding(LogicalEdges::xy(px(6.0), px(0.0)))
                 .align_center()
                 .gap(theme.spacing.xs, px(0.0))
                 .flex_shrink(0.0),
-            VisualStyle::default(),
+            VisualStyle::default().with_radius(theme.radius.base),
         );
+        ctx.set_cursor(left_slot, Cursor::Pointer);
+        ctx.set_focusable(left_slot, FocusPolicy::TabStop);
+        ctx.set_a11y(
+            left_slot,
+            accesskit::Role::Button,
+            SmolStr::new_static("Global Markets"),
+            None,
+        );
+        attach_button_motion(&mut ctx, left_slot, Color::TRANSPARENT, None, false);
+        let sess_toggle_ref = Rc::clone(&active_popover);
+        wire_click_handler(&mut ctx, left_slot, false, move || {
+            let next = match sess_toggle_ref.get() {
+                ActivePopover::Sessions => ActivePopover::None,
+                _ => ActivePopover::Sessions,
+            };
+            sess_toggle_ref.set(next);
+        });
         let right_slot = ctx.mount_box(
             row,
             LayoutStyle::default()
@@ -301,7 +323,7 @@ impl StatusBar {
         let cached_calendar = market_calendar.current();
         let cached_pinned = pinned_markets_rx.borrow().clone();
         let init_now = clock();
-        let mut init_scratch = SmallVec::new();
+        let mut init_scratch = PinnedMarketEvalVec::new();
         let init_next_ts = cached_calendar
             .calendar
             .evaluate_pinned_into(&cached_pinned.mics, init_now, &mut init_scratch)
@@ -317,7 +339,7 @@ impl StatusBar {
         let mut pin_rx = pinned_markets_rx.clone();
         let mut bg_cal = cal_rx.borrow_and_update().clone();
         let mut bg_pin = pin_rx.borrow_and_update().clone();
-        let mut bg_scratch = SmallVec::<[PinnedMarketEval; 4]>::new();
+        let mut bg_scratch = PinnedMarketEvalVec::new();
         let mut last_bg_sec = init_now.as_second();
         runtime.spawn(async move {
             let mut cal_open = true;
@@ -475,10 +497,14 @@ impl StatusBar {
             cached_venues,
             cached_calendar,
             cached_pinned,
-            pinned_scratch: SmallVec::new(),
+            pinned_scratch: PinnedMarketEvalVec::new(),
             all_markets_scratch: Vec::new(),
             next_pinned_transition_sec,
             last_eval_sec: i64::MIN,
+            last_all_eval_sec: i64::MIN,
+            next_all_transition_sec: i64::MIN,
+            last_all_eval_calendar_gen: 0,
+            all_eval_gen: 0,
             market_ws_gen: 1,
             kytrix_ws_gen: 1,
             venue_states_gen: 1,
@@ -560,21 +586,18 @@ impl StatusBar {
                 && n.structure.locale == tr.locale()
                 && n.structure.calendar_gen == self.cached_calendar.generation
                 && n.last_open == sessions_open
-                && n.collapsed
-                    .as_ref()
-                    .is_none_or(|c| window.is_alive(c.button_node) && window.is_alive(c.icon_node))
-                && n.chips.iter().all(|c| {
-                    window.is_alive(c.chip_node)
-                        && window.is_alive(c.beacon_node)
-                        && window.is_alive(c.status_node)
+                && n.collapsed_icon.is_none_or(|ic| window.is_alive(ic))
+                && n.items.iter().all(|item| {
+                    window.is_alive(item.item_node)
+                        && window.is_alive(item.mic_node)
+                        && window.is_alive(item.status_node)
                 })
+                && n.dividers.iter().all(|&div| window.is_alive(div))
         });
         let next_ts = self.next_pinned_transition_sec.load(Ordering::Relaxed);
         let can_skip_session_eval = !first_sync
             && !calendar_changed
             && !pinned_changed
-            && !sessions_open
-            && self.last_popover != ActivePopover::Sessions
             && now_sec >= self.last_eval_sec
             && now_sec < next_ts
             && left_alive_matching;
@@ -621,17 +644,16 @@ impl StatusBar {
         open: bool,
     ) -> bool {
         let left_alive = self.left_nodes.as_ref().is_some_and(|n| {
-            n.collapsed
-                .as_ref()
-                .is_none_or(|c| window.is_alive(c.button_node) && window.is_alive(c.icon_node))
-                && n.chips.iter().all(|c| {
-                    window.is_alive(c.chip_node)
-                        && window.is_alive(c.beacon_node)
-                        && window.is_alive(c.status_node)
+            n.collapsed_icon.is_none_or(|ic| window.is_alive(ic))
+                && n.items.iter().all(|item| {
+                    window.is_alive(item.item_node)
+                        && window.is_alive(item.mic_node)
+                        && window.is_alive(item.status_node)
                 })
+                && n.dividers.iter().all(|&div| window.is_alive(div))
         });
 
-        let pinned_key: SmallVec<[usize; 4]> =
+        let pinned_key: SmallVec<[usize; MAX_PINNED_MARKETS]> =
             self.pinned_scratch.iter().map(|e| e.market_idx).collect();
         let structure = LeftSlotStructureKey {
             theme: theme.config,
@@ -648,11 +670,12 @@ impl StatusBar {
 
         if can_patch_in_place {
             let mut mutated = false;
+            let left_slot = self.left_slot;
             let nodes = self.left_nodes.as_mut().expect("alive left slot nodes");
 
             if open != nodes.last_open {
-                if let Some(collapsed) = &nodes.collapsed {
-                    apply_slot_button_visual(window, collapsed.button_node, theme, open);
+                apply_slot_button_visual(window, left_slot, theme, open);
+                if let Some(icon_node) = nodes.collapsed_icon {
                     let ic_color = if open {
                         theme.palette.text_primary
                     } else {
@@ -661,31 +684,18 @@ impl StatusBar {
                     Icon::new(IconName::Calendar)
                         .size(IconSize::Xs.px())
                         .color(ic_color)
-                        .update_node(window, collapsed.icon_node, ic_color);
-                }
-                for chip in &nodes.chips {
-                    apply_slot_button_visual(window, chip.chip_node, theme, open);
+                        .update_node(window, icon_node, ic_color);
                 }
                 nodes.last_open = open;
                 mutated = true;
             }
 
-            for (eval, chip) in self.pinned_scratch.iter().zip(nodes.chips.iter_mut()) {
-                if eval.status != chip.last_status {
-                    let (dot_color, glow) = session_dot_color(eval.status, theme);
-                    StatusBeacon::new(dot_color)
-                        .diameter(px(7.0))
-                        .radius(2.3)
-                        .glow_scale(if glow { 0.60 } else { 0.0 })
-                        .update_node(window, theme, chip.beacon_node);
-                    let status_color = if eval.status == MarketSessionKind::Closed {
-                        theme.palette.text_muted
-                    } else {
-                        dot_color
-                    };
-                    let _ = window.set_text(chip.status_node, tr.text(eval.status.i18n_key()));
-                    window.set_text_color(chip.status_node, status_color);
-                    chip.last_status = eval.status;
+            for (eval, item) in self.pinned_scratch.iter().zip(nodes.items.iter_mut()) {
+                if eval.status != item.last_status {
+                    let status_color = session_status_color(eval.status, theme);
+                    let _ = window.set_text(item.status_node, tr.text(eval.status.i18n_key()));
+                    window.set_text_color(item.status_node, status_color);
+                    item.last_status = eval.status;
                     mutated = true;
                 }
             }
@@ -693,40 +703,65 @@ impl StatusBar {
             return mutated;
         }
 
+        apply_slot_button_visual(window, self.left_slot, theme, open);
         let mut ctx = UiContext::new(window, Arc::clone(theme));
         ctx.set_visual_style(self.root, VisualStyle::default());
         ctx.clear_children(self.left_slot);
 
-        let mut collapsed = None;
-        let mut chips = SmallVec::new();
+        let mut collapsed_icon = None;
+        let mut items = SmallVec::new();
+        let mut dividers = SmallVec::new();
 
         if self.pinned_scratch.is_empty() {
-            collapsed = Some(mount_collapsed_sessions_trigger(
-                &mut ctx,
+            ctx.window.set_a11y_label(
                 self.left_slot,
-                theme,
-                open,
-                tr,
-                &self.active_popover,
-            ));
+                tr.text("shell.market_hours.collapsed_trigger_a11y"),
+            );
+            ctx.window
+                .set_tooltip(self.left_slot, Some(tr.text("shell.market_hours.title")));
+            let ic_color = if open {
+                theme.palette.text_primary
+            } else {
+                theme.palette.text_secondary
+            };
+            let icon_node = Icon::new(IconName::Calendar)
+                .size(IconSize::Xs.px())
+                .color(ic_color)
+                .mount(&mut ctx, self.left_slot);
+            ctx.window.set_pointer_transparent(icon_node, true);
+            collapsed_icon = Some(icon_node);
         } else {
-            for eval in &self.pinned_scratch {
-                chips.push(mount_pinned_chip(
+            ctx.window
+                .set_a11y_label(self.left_slot, tr.text("shell.market_hours.title"));
+            ctx.window.set_tooltip(self.left_slot, None);
+            for (idx, eval) in self.pinned_scratch.iter().enumerate() {
+                if idx > 0 {
+                    let div = ctx.mount_box(
+                        self.left_slot,
+                        LayoutStyle::default()
+                            .width(px(1.0))
+                            .height(px(10.0))
+                            .flex_shrink(0.0),
+                        VisualStyle::default().with_background(theme.palette.divider),
+                    );
+                    ctx.window.set_pointer_transparent(div, true);
+                    dividers.push(div);
+                }
+                items.push(mount_pinned_market_item(
                     &mut ctx,
                     self.left_slot,
                     theme,
                     eval,
-                    open,
                     tr,
-                    &self.active_popover,
                 ));
             }
         }
 
         self.left_nodes = Some(LeftSlotNodes {
             structure,
-            collapsed,
-            chips,
+            collapsed_icon,
+            items,
+            dividers,
             last_open: open,
         });
         true
@@ -993,6 +1028,33 @@ impl StatusBar {
         self.sessions_popover.degraded_notice_node()
     }
 
+    pub fn sessions_pinned_count_badge_node(&self) -> Option<NodeId> {
+        self.sessions_popover.pinned_count_badge_node()
+    }
+
+    pub fn sessions_market_row_node(&self, mic: &str) -> Option<NodeId> {
+        self.sessions_popover.market_row_node(mic)
+    }
+
+    pub fn left_slot_item_nodes(&self) -> Vec<(SmolStr, NodeId)> {
+        self.left_nodes.as_ref().map_or_else(Vec::new, |n| {
+            n.items
+                .iter()
+                .map(|i| (i.mic.clone(), i.item_node))
+                .collect()
+        })
+    }
+
+    pub fn left_slot_divider_nodes(&self) -> Vec<NodeId> {
+        self.left_nodes
+            .as_ref()
+            .map_or_else(Vec::new, |n| n.dividers.iter().copied().collect())
+    }
+
+    pub fn left_slot_collapsed_icon_node(&self) -> Option<NodeId> {
+        self.left_nodes.as_ref().and_then(|n| n.collapsed_icon)
+    }
+
     pub fn toggle_sessions_popover(&mut self) {
         let next = match self.active_popover.get() {
             ActivePopover::Sessions => ActivePopover::None,
@@ -1101,9 +1163,33 @@ impl StatusBar {
         match popover {
             ActivePopover::None => dirty,
             ActivePopover::Sessions => {
-                self.cached_calendar
-                    .calendar
-                    .evaluate_all_into(now, &mut self.all_markets_scratch);
+                let now_sec = now.as_second();
+                let calendar_gen = self.cached_calendar.generation;
+                let same_sec_reuse = now_sec == self.last_all_eval_sec
+                    && self.last_all_eval_calendar_gen == calendar_gen
+                    && !changed_kind
+                    && !self.all_markets_scratch.is_empty();
+                let intra_minute_reuse = now_sec > self.last_all_eval_sec
+                    && now_sec.div_euclid(60) == self.last_all_eval_sec.div_euclid(60)
+                    && self.last_all_eval_sec.rem_euclid(60) > 0
+                    && now_sec < self.next_all_transition_sec
+                    && self.last_all_eval_calendar_gen == calendar_gen
+                    && !changed_kind
+                    && !self.all_markets_scratch.is_empty();
+                if !(same_sec_reuse || intra_minute_reuse) {
+                    self.cached_calendar
+                        .calendar
+                        .evaluate_all_into(now, &mut self.all_markets_scratch);
+                    self.last_all_eval_sec = now_sec;
+                    self.next_all_transition_sec = self
+                        .all_markets_scratch
+                        .iter()
+                        .filter_map(|s| s.next_transition_ts)
+                        .min()
+                        .unwrap_or(i64::MAX);
+                    self.last_all_eval_calendar_gen = calendar_gen;
+                    self.all_eval_gen = self.all_eval_gen.wrapping_add(1).max(1);
+                }
                 let utc_clock = format_utc_clock(now);
                 let active_ref = Rc::clone(&self.active_popover);
                 let input = SessionsPopoverInput {
@@ -1111,6 +1197,8 @@ impl StatusBar {
                     snapshots: self.all_markets_scratch.as_slice(),
                     utc_clock: utc_clock.as_str(),
                     pinned_mics: self.cached_pinned.mics.as_ref(),
+                    pinned_gen: self.cached_pinned.generation,
+                    eval_gen: self.all_eval_gen,
                     tr,
                     animate_enter: changed_kind,
                 };
@@ -1249,162 +1337,55 @@ fn mount_venue_ws_chip(
     }
 }
 
-fn mount_collapsed_sessions_trigger(
-    ctx: &mut UiContext<'_>,
-    parent: NodeId,
-    theme: &Theme,
-    open: bool,
-    tr: &Translate,
-    popover_state: &Rc<Cell<ActivePopover>>,
-) -> CollapsedTriggerNodes {
-    let p = theme.palette;
-    let rest_bg = if open {
-        p.accent_soft
-    } else {
-        Color::TRANSPARENT
-    };
-    let visual = if open {
-        VisualStyle::default()
-            .with_background(rest_bg)
-            .with_radius(theme.radius.base)
-    } else {
-        VisualStyle::default().with_radius(theme.radius.base)
-    };
-    let button_node = ctx.mount_box(
-        parent,
-        LayoutStyle::default()
-            .row()
-            .height(px(18.0))
-            .padding(LogicalEdges::xy(px(6.0), px(0.0)))
-            .align_center()
-            .justify_center()
-            .flex_shrink(0.0),
-        visual,
-    );
-    ctx.set_cursor(button_node, Cursor::Pointer);
-    ctx.set_focusable(button_node, FocusPolicy::TabStop);
-    ctx.set_a11y(
-        button_node,
-        accesskit::Role::Button,
-        tr.text("shell.market_hours.collapsed_trigger_a11y"),
-        None,
-    );
-    ctx.window
-        .set_tooltip(button_node, Some(tr.text("shell.market_hours.title")));
-    attach_button_motion(ctx, button_node, rest_bg, None, false);
-    let state_ref = Rc::clone(popover_state);
-    wire_click_handler(ctx, button_node, false, move || {
-        let next = match state_ref.get() {
-            ActivePopover::Sessions => ActivePopover::None,
-            _ => ActivePopover::Sessions,
-        };
-        state_ref.set(next);
-    });
-
-    let ic_color = if open {
-        p.text_primary
-    } else {
-        p.text_secondary
-    };
-    let icon_node = Icon::new(IconName::Calendar)
-        .size(IconSize::Xs.px())
-        .color(ic_color)
-        .mount(ctx, button_node);
-    ctx.window.set_pointer_transparent(icon_node, true);
-
-    CollapsedTriggerNodes {
-        button_node,
-        icon_node,
-    }
-}
-
-fn mount_pinned_chip(
+fn mount_pinned_market_item(
     ctx: &mut UiContext<'_>,
     parent: NodeId,
     theme: &Theme,
     eval: &PinnedMarketEval,
-    open: bool,
     tr: &Translate,
-    popover_state: &Rc<Cell<ActivePopover>>,
-) -> PinnedChipNodes {
-    let is_zh = tr.locale() == Locale::ZhCn;
+) -> PinnedMarketItemNodes {
     let p = theme.palette;
-    let rest_bg = if open {
-        p.accent_soft
-    } else {
-        Color::TRANSPARENT
-    };
-    let visual = if open {
-        VisualStyle::default()
-            .with_background(rest_bg)
-            .with_radius(theme.radius.base)
-    } else {
-        VisualStyle::default().with_radius(theme.radius.base)
-    };
-    let chip_node = ctx.mount_box(
+    let item_node = ctx.mount_box(
         parent,
         LayoutStyle::default()
             .row()
             .height(px(18.0))
-            .padding(LogicalEdges::xy(px(6.0), px(0.0)))
+            .padding(LogicalEdges::xy(px(2.0), px(0.0)))
             .align_center()
             .gap(theme.spacing.xs, px(0.0))
             .flex_shrink(0.0),
-        visual,
+        VisualStyle::default(),
     );
-    ctx.set_cursor(chip_node, Cursor::Pointer);
-    ctx.set_focusable(chip_node, FocusPolicy::TabStop);
-    let label_text = SmolStr::new(eval.short_label.pick(is_zh));
-    ctx.set_a11y(chip_node, accesskit::Role::Button, label_text.clone(), None);
-    attach_button_motion(ctx, chip_node, rest_bg, None, false);
-    let state_ref = Rc::clone(popover_state);
-    wire_click_handler(ctx, chip_node, false, move || {
-        let next = match state_ref.get() {
-            ActivePopover::Sessions => ActivePopover::None,
-            _ => ActivePopover::Sessions,
-        };
-        state_ref.set(next);
-    });
+    ctx.window.set_pointer_transparent(item_node, true);
 
-    let (dot_color, glow) = session_dot_color(eval.status, theme);
-    let beacon_node = StatusBeacon::new(dot_color)
-        .diameter(px(7.0))
-        .radius(2.3)
-        .glow_scale(if glow { 0.60 } else { 0.0 })
-        .mount(ctx, chip_node);
-    ctx.window.set_pointer_transparent(beacon_node, true);
-
-    let label_style = theme
+    let mic_style = theme
         .text_style(TextRole::CompactLabel, p.text_primary)
         .with_weight(600)
         .with_wrap(TextWrap::NoWrap);
-    let label_node = ctx.mount_text_styled(
-        chip_node,
-        label_text,
-        label_style,
+    let mic_node = ctx.mount_text_styled(
+        item_node,
+        eval.mic.clone(),
+        mic_style,
         LayoutStyle::default().flex_shrink(0.0),
     );
-    ctx.window.set_pointer_transparent(label_node, true);
+    ctx.window.set_pointer_transparent(mic_node, true);
 
-    let status_color = if eval.status == MarketSessionKind::Closed {
-        p.text_muted
-    } else {
-        dot_color
-    };
+    let status_color = session_status_color(eval.status, theme);
     let status_style = theme
         .text_style(TextRole::CompactLabel, status_color)
         .with_wrap(TextWrap::NoWrap);
     let status_node = ctx.mount_text_styled(
-        chip_node,
+        item_node,
         tr.text(eval.status.i18n_key()),
         status_style,
         LayoutStyle::default().flex_shrink(0.0),
     );
     ctx.window.set_pointer_transparent(status_node, true);
 
-    PinnedChipNodes {
-        chip_node,
-        beacon_node,
+    PinnedMarketItemNodes {
+        item_node,
+        mic: eval.mic.clone(),
+        mic_node,
         status_node,
         last_status: eval.status,
     }

@@ -12,6 +12,28 @@ pub const MARKET_CALENDAR_SCHEMA_VERSION: u32 = 1;
 pub const MAX_MARKETS: usize = 64;
 pub const MAX_LOOKAHEAD_DAYS: i32 = 14;
 pub const MAX_COMPILED_WINDOWS: usize = u16::MAX as usize;
+pub const PINNED_EVAL_INLINE_CAP: usize = 5;
+
+pub type PinnedMarketEvalVec = SmallVec<[PinnedMarketEval; PINNED_EVAL_INLINE_CAP]>;
+
+pub const fn market_name_i18n_key(mic: &str) -> Option<&'static str> {
+    match mic.as_bytes() {
+        b"XNYS" => Some("shell.market_hours.market_xnys"),
+        b"XNAS" => Some("shell.market_hours.market_xnas"),
+        b"XLON" => Some("shell.market_hours.market_xlon"),
+        b"XETR" => Some("shell.market_hours.market_xetr"),
+        b"XPAR" => Some("shell.market_hours.market_xpar"),
+        b"XTKS" => Some("shell.market_hours.market_xtks"),
+        b"XHKG" => Some("shell.market_hours.market_xhkg"),
+        b"XSHG" => Some("shell.market_hours.market_xshg"),
+        b"XSES" => Some("shell.market_hours.market_xses"),
+        b"XKRX" => Some("shell.market_hours.market_xkrx"),
+        b"XASX" => Some("shell.market_hours.market_xasx"),
+        b"XCME" => Some("shell.market_hours.market_xcme"),
+        b"FX" => Some("shell.market_hours.market_fx"),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -149,8 +171,6 @@ pub struct DayOverride {
 pub struct MarketCalendarEntry {
     pub mic: SmolStr,
     pub group: MarketGroup,
-    pub short_label: LocalizedLabel,
-    pub name: LocalizedLabel,
     pub timezone: SmolStr,
     pub schedule: WeeklySchedule,
     pub overrides: Vec<DayOverride>,
@@ -215,8 +235,6 @@ struct CompiledOverride {
 pub struct CompiledMarket {
     pub mic: SmolStr,
     pub group: MarketGroup,
-    pub short_label: LocalizedLabel,
-    pub name: LocalizedLabel,
     timezone: TimeZone,
     weekday_ranges: [WindowRange; 7],
     override_range: WindowRange,
@@ -227,8 +245,6 @@ pub struct MarketEvalSnapshot {
     pub market_idx: usize,
     pub mic: SmolStr,
     pub group: MarketGroup,
-    pub short_label: LocalizedLabel,
-    pub name: LocalizedLabel,
     pub status: MarketSessionKind,
     pub local_hour: u8,
     pub local_minute: u8,
@@ -245,7 +261,6 @@ pub struct MarketEvalSnapshot {
 pub struct PinnedMarketEval {
     pub market_idx: usize,
     pub mic: SmolStr,
-    pub short_label: LocalizedLabel,
     pub status: MarketSessionKind,
     pub next_transition_ts: Option<i64>,
     pub override_kind: Option<DayOverrideKind>,
@@ -386,8 +401,6 @@ impl CompiledMarketCalendar {
             markets.push(CompiledMarket {
                 mic: entry.mic,
                 group: entry.group,
-                short_label: entry.short_label,
-                name: entry.name,
                 timezone,
                 weekday_ranges,
                 override_range,
@@ -450,8 +463,6 @@ impl CompiledMarketCalendar {
             market_idx,
             mic: market.mic.clone(),
             group: market.group,
-            short_label: market.short_label.clone(),
-            name: market.name.clone(),
             status: core.status,
             local_hour,
             local_minute,
@@ -477,7 +488,7 @@ impl CompiledMarketCalendar {
         &self,
         pinned: &[SmolStr],
         now: Timestamp,
-        out: &mut SmallVec<[PinnedMarketEval; 4]>,
+        out: &mut PinnedMarketEvalVec,
     ) -> Option<i64> {
         out.clear();
         let mut min_next: Option<i64> = None;
@@ -496,7 +507,6 @@ impl CompiledMarketCalendar {
             out.push(PinnedMarketEval {
                 market_idx,
                 mic: market.mic.clone(),
-                short_label: market.short_label.clone(),
                 status: core.status,
                 next_transition_ts: core.next_transition_ts,
                 override_kind: core.day_override.map(|o| o.kind),
@@ -1054,97 +1064,103 @@ fn build_canonical_document(
     let fx_fri = [win(MarketSessionKind::Open, 0, 1020)];
     let fx_sun = [win(MarketSessionKind::Open, 1020, 1440)];
 
+    let xnys_schedule = WeeklySchedule {
+        mon: xnys_weekday.to_vec(),
+        tue: xnys_weekday.to_vec(),
+        wed: xnys_weekday.to_vec(),
+        thu: xnys_weekday.to_vec(),
+        fri: xnys_fri.to_vec(),
+        sat: Vec::new(),
+        sun: xnys_sun.to_vec(),
+    };
+    let xnys_overrides = if with_test_overrides {
+        vec![
+            ov(
+                "2026-01-01",
+                DayOverrideKind::Holiday,
+                "New Year's Day",
+                "元旦",
+                vec![win(MarketSessionKind::Overnight, 1260, 1440)],
+            ),
+            ov(
+                "2026-01-18",
+                DayOverrideKind::Holiday,
+                "MLK Eve Overnight Closed",
+                "马丁路德金纪念日前夜休市",
+                Vec::new(),
+            ),
+            ov(
+                "2026-01-19",
+                DayOverrideKind::Holiday,
+                "Martin Luther King Jr. Day",
+                "马丁路德金纪念日",
+                vec![win(MarketSessionKind::Overnight, 1260, 1440)],
+            ),
+            ov(
+                "2026-07-02",
+                DayOverrideKind::SpecialHours,
+                "Independence Day Eve",
+                "独立日前夜",
+                xnys_fri.to_vec(),
+            ),
+            ov(
+                "2026-07-03",
+                DayOverrideKind::Holiday,
+                "Independence Day (Observed)",
+                "独立日补休",
+                Vec::new(),
+            ),
+            ov(
+                "2026-11-26",
+                DayOverrideKind::Holiday,
+                "Thanksgiving Day",
+                "感恩节",
+                vec![win(MarketSessionKind::Overnight, 1260, 1440)],
+            ),
+            ov(
+                "2026-11-27",
+                DayOverrideKind::EarlyClose,
+                "Day After Thanksgiving",
+                "感恩节次日提前休市",
+                xnys_half_fri,
+            ),
+            ov(
+                "2026-12-24",
+                DayOverrideKind::EarlyClose,
+                "Christmas Eve",
+                "平安夜提前休市",
+                xnys_half_day,
+            ),
+            ov(
+                "2026-12-25",
+                DayOverrideKind::Holiday,
+                "Christmas Day",
+                "圣诞节",
+                Vec::new(),
+            ),
+        ]
+    } else {
+        Vec::new()
+    };
+
     let markets = vec![
         MarketCalendarEntry {
             mic: SmolStr::new_static("XNYS"),
             group: MarketGroup::Americas,
-            short_label: label("US", "美股"),
-            name: label("NYSE / NASDAQ", "纽交所 / 纳斯达克"),
             timezone: SmolStr::new_static("America/New_York"),
-            schedule: WeeklySchedule {
-                mon: xnys_weekday.to_vec(),
-                tue: xnys_weekday.to_vec(),
-                wed: xnys_weekday.to_vec(),
-                thu: xnys_weekday.to_vec(),
-                fri: xnys_fri.to_vec(),
-                sat: Vec::new(),
-                sun: xnys_sun.to_vec(),
-            },
-            overrides: if with_test_overrides {
-                vec![
-                    ov(
-                        "2026-01-01",
-                        DayOverrideKind::Holiday,
-                        "New Year's Day",
-                        "元旦",
-                        vec![win(MarketSessionKind::Overnight, 1260, 1440)],
-                    ),
-                    ov(
-                        "2026-01-18",
-                        DayOverrideKind::Holiday,
-                        "MLK Eve Overnight Closed",
-                        "马丁路德金纪念日前夜休市",
-                        Vec::new(),
-                    ),
-                    ov(
-                        "2026-01-19",
-                        DayOverrideKind::Holiday,
-                        "Martin Luther King Jr. Day",
-                        "马丁路德金纪念日",
-                        vec![win(MarketSessionKind::Overnight, 1260, 1440)],
-                    ),
-                    ov(
-                        "2026-07-02",
-                        DayOverrideKind::SpecialHours,
-                        "Independence Day Eve",
-                        "独立日前夜",
-                        xnys_fri.to_vec(),
-                    ),
-                    ov(
-                        "2026-07-03",
-                        DayOverrideKind::Holiday,
-                        "Independence Day (Observed)",
-                        "独立日补休",
-                        Vec::new(),
-                    ),
-                    ov(
-                        "2026-11-26",
-                        DayOverrideKind::Holiday,
-                        "Thanksgiving Day",
-                        "感恩节",
-                        vec![win(MarketSessionKind::Overnight, 1260, 1440)],
-                    ),
-                    ov(
-                        "2026-11-27",
-                        DayOverrideKind::EarlyClose,
-                        "Day After Thanksgiving",
-                        "感恩节次日提前休市",
-                        xnys_half_fri,
-                    ),
-                    ov(
-                        "2026-12-24",
-                        DayOverrideKind::EarlyClose,
-                        "Christmas Eve",
-                        "平安夜提前休市",
-                        xnys_half_day,
-                    ),
-                    ov(
-                        "2026-12-25",
-                        DayOverrideKind::Holiday,
-                        "Christmas Day",
-                        "圣诞节",
-                        Vec::new(),
-                    ),
-                ]
-            } else {
-                Vec::new()
-            },
+            schedule: xnys_schedule.clone(),
+            overrides: xnys_overrides.clone(),
+        },
+        MarketCalendarEntry {
+            mic: SmolStr::new_static("XNAS"),
+            group: MarketGroup::Americas,
+            timezone: SmolStr::new_static("America/New_York"),
+            schedule: xnys_schedule,
+            overrides: xnys_overrides,
         },
         MarketCalendarEntry {
             mic: SmolStr::new_static("XLON"),
             group: MarketGroup::Europe,
-            short_label: label("LSE", "英股"),
-            name: label("London Stock Exchange", "伦敦证券交易所"),
             timezone: SmolStr::new_static("Europe/London"),
             schedule: weekday_uniform(&xlon_day),
             overrides: if with_test_overrides {
@@ -1185,8 +1201,6 @@ fn build_canonical_document(
         MarketCalendarEntry {
             mic: SmolStr::new_static("XETR"),
             group: MarketGroup::Europe,
-            short_label: label("XETRA", "德股"),
-            name: label("Deutsche Börse Xetra", "法兰克福 XETRA"),
             timezone: SmolStr::new_static("Europe/Berlin"),
             schedule: weekday_uniform(&xetr_day),
             overrides: if with_test_overrides {
@@ -1227,8 +1241,6 @@ fn build_canonical_document(
         MarketCalendarEntry {
             mic: SmolStr::new_static("XPAR"),
             group: MarketGroup::Europe,
-            short_label: label("EPA", "法股"),
-            name: label("Euronext Paris", "泛欧巴黎"),
             timezone: SmolStr::new_static("Europe/Paris"),
             schedule: weekday_uniform(&xpar_day),
             overrides: if with_test_overrides {
@@ -1269,8 +1281,6 @@ fn build_canonical_document(
         MarketCalendarEntry {
             mic: SmolStr::new_static("XTKS"),
             group: MarketGroup::AsiaPacific,
-            short_label: label("TSE", "日股"),
-            name: label("Tokyo Stock Exchange", "东京证券交易所"),
             timezone: SmolStr::new_static("Asia/Tokyo"),
             schedule: weekday_uniform(&xtks_day),
             overrides: if with_test_overrides {
@@ -1311,8 +1321,6 @@ fn build_canonical_document(
         MarketCalendarEntry {
             mic: SmolStr::new_static("XHKG"),
             group: MarketGroup::AsiaPacific,
-            short_label: label("HK", "港股"),
-            name: label("Hong Kong Exchange", "香港交易所"),
             timezone: SmolStr::new_static("Asia/Hong_Kong"),
             schedule: weekday_uniform(&xhkg_day),
             overrides: if with_test_overrides {
@@ -1353,8 +1361,6 @@ fn build_canonical_document(
         MarketCalendarEntry {
             mic: SmolStr::new_static("XSHG"),
             group: MarketGroup::AsiaPacific,
-            short_label: label("CN", "A股"),
-            name: label("SSE / SZSE", "沪深 A 股"),
             timezone: SmolStr::new_static("Asia/Shanghai"),
             schedule: weekday_uniform(&xshg_day),
             overrides: if with_test_overrides {
@@ -1409,8 +1415,6 @@ fn build_canonical_document(
         MarketCalendarEntry {
             mic: SmolStr::new_static("XSES"),
             group: MarketGroup::AsiaPacific,
-            short_label: label("SGX", "新股"),
-            name: label("Singapore Exchange", "新加坡交易所"),
             timezone: SmolStr::new_static("Asia/Singapore"),
             schedule: weekday_uniform(&xses_day),
             overrides: if with_test_overrides {
@@ -1451,8 +1455,6 @@ fn build_canonical_document(
         MarketCalendarEntry {
             mic: SmolStr::new_static("XKRX"),
             group: MarketGroup::AsiaPacific,
-            short_label: label("KRX", "韩股"),
-            name: label("Korea Exchange", "韩国交易所"),
             timezone: SmolStr::new_static("Asia/Seoul"),
             schedule: weekday_uniform(&xkrx_day),
             overrides: if with_test_overrides {
@@ -1479,8 +1481,6 @@ fn build_canonical_document(
         MarketCalendarEntry {
             mic: SmolStr::new_static("XASX"),
             group: MarketGroup::AsiaPacific,
-            short_label: label("ASX", "澳股"),
-            name: label("Australian Securities Exchange", "澳大利亚证券交易所"),
             timezone: SmolStr::new_static("Australia/Sydney"),
             schedule: weekday_uniform(&xasx_day),
             overrides: if with_test_overrides {
@@ -1521,8 +1521,6 @@ fn build_canonical_document(
         MarketCalendarEntry {
             mic: SmolStr::new_static("XCME"),
             group: MarketGroup::DerivativesFx,
-            short_label: label("CME", "期指"),
-            name: label("CME Equity Futures", "CME 美指期货"),
             timezone: SmolStr::new_static("America/New_York"),
             schedule: WeeklySchedule {
                 mon: xcme_weekday.to_vec(),
@@ -1557,8 +1555,6 @@ fn build_canonical_document(
         MarketCalendarEntry {
             mic: SmolStr::new_static("FX"),
             group: MarketGroup::DerivativesFx,
-            short_label: label("FX", "外汇"),
-            name: label("Global Forex", "全球外汇"),
             timezone: SmolStr::new_static("America/New_York"),
             schedule: WeeklySchedule {
                 mon: fx_weekday.to_vec(),

@@ -1068,3 +1068,121 @@ fn slider_boundary_cases_min_eq_max_negative_fractional_cancel_and_mid_drag_disa
     assert!((fill_before[1] - fill_after[1] - 20.0).abs() < 0.5);
     let _ = sl_scroll.set_value(app.window_mut(wid).expect("w"), 80.0, &theme);
 }
+
+#[test]
+fn badge_leading_icon_mount_and_in_place_updates() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "badge-leading-icon",
+            LogicalSize::new(px(320.0), px(120.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let p = theme.palette;
+    let (mut pin_badge, plain_badge) = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().row().gap(px(8.0), px(0.0)));
+        let pin_badge = Badge::new("4/5")
+            .leading_icon(IconName::Pin)
+            .tone(BadgeTone::Neutral)
+            .tabular(true)
+            .mount(&mut ctx, root);
+        let plain_badge = Badge::new("PLAIN")
+            .tone(BadgeTone::Neutral)
+            .tabular(false)
+            .mount(&mut ctx, root);
+        (pin_badge, plain_badge)
+    };
+    let _ = app.step_window(wid, 16.0).expect("init");
+
+    assert_eq!(plain_badge.icon_node(), None);
+    let ic_node = pin_badge.icon_node().expect("pin icon node");
+    let label_node = {
+        let w = app.window(wid).expect("w");
+        assert!(w.is_alive(ic_node));
+        assert!(w.is_pointer_transparent(ic_node));
+        let ic_rect = w.node_rect(ic_node).expect("ic rect");
+        assert_eq!(ic_rect.size.width.0, 12.0);
+        assert_eq!(ic_rect.size.height.0, 12.0);
+        let children = w.children(pin_badge.root());
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0], ic_node);
+        let label_node = children[1];
+        assert_eq!(w.text(label_node), Some("4/5"));
+        assert_eq!(
+            w.visual_style(pin_badge.root()).expect("vis0").background,
+            p.control
+        );
+        let img0 = w.image_content(ic_node).expect("img0");
+        assert_eq!(img0.resource_id, IconName::Pin.resource_id());
+        assert_eq!(img0.tint, p.text_secondary);
+        assert_eq!(w.text_content(label_node).expect("tc0").version, 1);
+        label_node
+    };
+
+    let img_ptr_before = std::sync::Arc::clone(
+        &app.window(wid)
+            .expect("w")
+            .image_content(ic_node)
+            .expect("img")
+            .image,
+    );
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        pin_badge.set_content(w, "5/5", BadgeTone::Neutral, &theme);
+        assert_eq!(pin_badge.tone(), BadgeTone::Neutral);
+        assert_eq!(pin_badge.icon_node(), Some(ic_node));
+        assert_eq!(w.text(label_node), Some("5/5"));
+        let tc1 = w.text_content(label_node).expect("tc1");
+        assert_eq!(tc1.version, 2);
+        assert_eq!(
+            tc1.style_override.as_ref().expect("style1").color,
+            p.text_secondary
+        );
+        assert_eq!(
+            w.visual_style(pin_badge.root()).expect("vis1").background,
+            p.control
+        );
+        let img1 = w.image_content(ic_node).expect("img1");
+        assert_eq!(img1.tint, p.text_secondary);
+        assert!(std::sync::Arc::ptr_eq(&img_ptr_before, &img1.image));
+    }
+    let _ = app.step_window(wid, 16.0).expect("same tone text update");
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        pin_badge.set_content(w, "5/5", BadgeTone::Neutral, &theme);
+        assert_eq!(w.text_content(label_node).expect("tc_noop").version, 2);
+    }
+    let noop_frame = app.step_window(wid, 16.0).expect("same tone same text");
+    assert!(!noop_frame.did_layout);
+    assert!(!noop_frame.did_paint);
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        pin_badge.set_content(w, "OPEN", BadgeTone::Success, &theme);
+        assert_eq!(pin_badge.tone(), BadgeTone::Success);
+        assert_eq!(pin_badge.icon_node(), Some(ic_node));
+        assert_eq!(w.text(label_node), Some("OPEN"));
+        assert_eq!(
+            w.visual_style(pin_badge.root()).expect("vis2").background,
+            p.success_soft
+        );
+        let img2 = w.image_content(ic_node).expect("img2");
+        assert_eq!(img2.resource_id, IconName::Pin.resource_id());
+        assert_eq!(img2.tint, p.success);
+        let tc2 = w.text_content(label_node).expect("tc2");
+        assert_eq!(
+            tc2.style_override.as_ref().expect("style2").color,
+            p.success
+        );
+
+        w.remove_node(pin_badge.root());
+        pin_badge.set_content(w, "DEAD", BadgeTone::Danger, &theme);
+        assert_eq!(pin_badge.tone(), BadgeTone::Success);
+    }
+}

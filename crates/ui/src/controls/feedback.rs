@@ -60,6 +60,7 @@ fn badge_text_style(theme: &Theme, fg: Color, tabular: bool) -> crate::text::sha
 pub struct BadgeHandle {
     root: NodeId,
     dot_node: Option<NodeId>,
+    icon_node: Option<(NodeId, IconName)>,
     label_node: NodeId,
     tabular: bool,
     tone: BadgeTone,
@@ -68,6 +69,13 @@ pub struct BadgeHandle {
 impl BadgeHandle {
     pub const fn root(&self) -> NodeId {
         self.root
+    }
+
+    pub const fn icon_node(&self) -> Option<NodeId> {
+        match self.icon_node {
+            Some((node, _)) => Some(node),
+            None => None,
+        }
     }
 
     pub const fn tone(&self) -> BadgeTone {
@@ -94,17 +102,21 @@ impl BadgeHandle {
         if !window.is_alive(self.root) {
             return;
         }
-        let (fg, bg) = badge_colors(theme, tone);
         let tone_changed = self.tone != tone;
-        self.tone = tone;
         if tone_changed {
+            self.tone = tone;
+            let (fg, bg) = badge_colors(theme, tone);
             let _ = window.set_visual_style(self.root, bg_vis(bg, theme.radius.base));
             if let Some(dot) = self.dot_node {
                 let _ = window.set_visual_style(dot, bg_vis(fg, theme.radius.pill));
             }
-        }
-        let _ = window.set_text(self.label_node, next_text);
-        if tone_changed {
+            if let Some((ic_node, ic)) = self.icon_node {
+                Icon::new(ic)
+                    .icon_size(IconSize::Xs)
+                    .color(fg)
+                    .update_node(window, ic_node, fg);
+            }
+            let _ = window.set_text(self.label_node, next_text);
             let mut c = window
                 .text_content(self.label_node)
                 .cloned()
@@ -112,6 +124,8 @@ impl BadgeHandle {
             c.style_override = Some(badge_text_style(theme, fg, self.tabular));
             c.version = c.version.wrapping_add(1);
             window.set_text_content(self.label_node, c);
+        } else {
+            let _ = window.set_text(self.label_node, next_text);
         }
     }
 }
@@ -120,12 +134,14 @@ widget_struct! {
     pub struct Badge {
         tone: BadgeTone = BadgeTone::Neutral,
         live_dot: bool = false,
+        leading_icon: Option<IconName> = None,
         tabular: bool = true,
     }
     new(label: impl Into<SmolStr> => label: SmolStr = label.into())
     setters {
         const tone: BadgeTone;
         const live_dot: bool;
+        const_some leading_icon: IconName;
         const tabular: bool;
     }
 }
@@ -150,6 +166,14 @@ impl Badge {
                 ctx.theme.radius.pill,
             )
         });
+        let icon_node = self.leading_icon.map(|ic| {
+            let ic_node = Icon::new(ic)
+                .icon_size(IconSize::Xs)
+                .color(fg)
+                .mount(ctx, node);
+            ctx.set_pointer_transparent(ic_node);
+            (ic_node, ic)
+        });
         let label_node = ctx.text_plain(
             node,
             self.label.clone(),
@@ -158,6 +182,7 @@ impl Badge {
         BadgeHandle {
             root: node,
             dot_node,
+            icon_node,
             label_node,
             tabular: self.tabular,
             tone: self.tone,

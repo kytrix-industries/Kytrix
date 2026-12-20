@@ -3,7 +3,6 @@ use std::{collections::HashSet, sync::Arc};
 use data_core::time::UnixMillis;
 use jiff::Timestamp;
 use proptest::prelude::*;
-use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
@@ -11,9 +10,9 @@ use crate::{
         CalendarCompileError, CalendarCoverage, CalendarSourceTier, CompiledMarketCalendar,
         DayOverride, DayOverrideKind, LocalizedLabel, MAX_COMPILED_WINDOWS, MAX_LOOKAHEAD_DAYS,
         MAX_MARKETS, MarketCalendarDocument, MarketCalendarEntry, MarketCalendarState, MarketGroup,
-        MarketSessionKind, PinnedMarketEval, SessionWindow, WeeklySchedule,
-        fallback_default_calendar, format_countdown_seconds, format_local_hhmm, format_utc_clock,
-        test_default_calendar,
+        MarketSessionKind, PINNED_EVAL_INLINE_CAP, PinnedMarketEvalVec, SessionWindow,
+        WeeklySchedule, fallback_default_calendar, format_countdown_seconds, format_local_hhmm,
+        format_utc_clock, market_name_i18n_key, test_default_calendar,
     },
     memory::InMemoryKytrixHub,
     ports::MarketCalendarSource,
@@ -39,14 +38,6 @@ fn sample_entry(mic: &str, tz: &str) -> MarketCalendarEntry {
     MarketCalendarEntry {
         mic: SmolStr::new(mic),
         group: MarketGroup::Americas,
-        short_label: LocalizedLabel {
-            en: SmolStr::new(mic),
-            zh: SmolStr::new(mic),
-        },
-        name: LocalizedLabel {
-            en: SmolStr::new(mic),
-            zh: SmolStr::new(mic),
-        },
         timezone: SmolStr::new(tz),
         schedule: WeeklySchedule {
             mon: vec![SessionWindow {
@@ -171,43 +162,141 @@ fn formatting_helpers_match_contract() {
 }
 
 #[test]
-fn fallback_and_test_calendars_cover_12_markets_and_coverage_bounds() {
+fn fallback_and_test_calendars_cover_13_markets_and_coverage_bounds() {
     let fallback = fallback_default_calendar();
     let test_cal = test_default_calendar();
 
     assert_eq!(fallback.revision(), 0);
     assert_eq!(fallback.generated_at_ms(), 0);
-    assert_eq!(fallback.market_count(), 12);
-    assert_eq!(fallback.markets().len(), 12);
+    assert_eq!(fallback.market_count(), 13);
+    assert_eq!(fallback.markets().len(), 13);
     assert_eq!(test_cal.revision(), 1);
-    assert_eq!(test_cal.market_count(), 12);
+    assert_eq!(test_cal.market_count(), 13);
     assert_eq!(test_cal.coverage_bounds(), (20_089, 21_549));
 
     let expected_mics = [
-        "XNYS", "XLON", "XETR", "XPAR", "XTKS", "XHKG", "XSHG", "XSES", "XKRX", "XASX", "XCME",
-        "FX",
+        "XNYS", "XNAS", "XLON", "XETR", "XPAR", "XTKS", "XHKG", "XSHG", "XSES", "XKRX", "XASX",
+        "XCME", "FX",
     ];
     for (idx, mic) in expected_mics.iter().enumerate() {
         assert_eq!(test_cal.market_index(mic), Some(idx));
         assert_eq!(fallback.market_index(mic), Some(idx));
     }
     assert_eq!(test_cal.market_index("UNKNOWN"), None);
+    assert_eq!(test_cal.markets()[1].mic.as_str(), "XNAS");
+    assert_eq!(test_cal.markets()[1].group, MarketGroup::Americas);
 
     let now_summer = ts("2026-07-15T14:30:00Z");
     let mut snaps = Vec::new();
     fallback.evaluate_all_into(now_summer, &mut snaps);
-    assert_eq!(snaps.len(), 12);
+    assert_eq!(snaps.len(), 13);
     assert!(snaps.iter().all(|s| s.is_estimated));
 
     test_cal.evaluate_all_into(now_summer, &mut snaps);
-    assert_eq!(snaps.len(), 12);
+    assert_eq!(snaps.len(), 13);
     assert!(snaps.iter().all(|s| !s.is_estimated));
+
+    for check_ts in [
+        "2026-07-15T14:30:00Z",
+        "2026-01-19T15:00:00Z",
+        "2026-11-27T17:30:00Z",
+        "2026-12-24T19:00:00Z",
+    ] {
+        let now = ts(check_ts);
+        let xnys_snap = test_cal.evaluate_market(0, now);
+        let xnas_snap = test_cal.evaluate_market(1, now);
+        assert_eq!(xnas_snap.status, xnys_snap.status);
+        assert_eq!(xnas_snap.local_hour, xnys_snap.local_hour);
+        assert_eq!(xnas_snap.local_minute, xnys_snap.local_minute);
+        assert_eq!(xnas_snap.tz_abbr, xnys_snap.tz_abbr);
+        assert_eq!(xnas_snap.next_status, xnys_snap.next_status);
+        assert_eq!(xnas_snap.next_transition_ts, xnys_snap.next_transition_ts);
+        assert_eq!(xnas_snap.override_kind, xnys_snap.override_kind);
+        assert_eq!(xnas_snap.override_reason, xnys_snap.override_reason);
+    }
 
     test_cal.evaluate_all_into(ts("2024-12-30T12:00:00Z"), &mut snaps);
     assert!(snaps.iter().all(|s| s.is_estimated));
 
     test_cal.evaluate_all_into(ts("2029-01-02T12:00:00Z"), &mut snaps);
     assert!(snaps.iter().all(|s| s.is_estimated));
+}
+
+#[test]
+fn market_name_i18n_key_covers_all_13_mics_and_unknown_returns_none() {
+    let expected_mics = [
+        "XNYS", "XNAS", "XLON", "XETR", "XPAR", "XTKS", "XHKG", "XSHG", "XSES", "XKRX", "XASX",
+        "XCME", "FX",
+    ];
+    let mut keys = HashSet::new();
+    for mic in expected_mics {
+        let key = market_name_i18n_key(mic).expect("known MIC must have i18n key");
+        assert!(key.starts_with("shell.market_hours.market_"));
+        assert!(keys.insert(key));
+    }
+    assert_eq!(keys.len(), 13);
+
+    for unknown in ["", "UNKNOWN", "xnys", "XNY", "XNYS1"] {
+        assert_eq!(market_name_i18n_key(unknown), None);
+    }
+}
+
+#[test]
+fn calendar_document_deserializes_legacy_and_slim_json_formats() {
+    let legacy_json = r#"{
+        "schema_version": 1,
+        "generated_at_ms": 1735689600000,
+        "coverage": { "from": "2026-01-01", "to": "2026-12-31" },
+        "markets": [{
+            "mic": "XNYS",
+            "group": "americas",
+            "short_label": { "en": "US", "zh": "美股" },
+            "name": { "en": "NYSE", "zh": "纽交所" },
+            "timezone": "America/New_York",
+            "schedule": {
+                "mon": [{ "kind": "open", "start_min": 570, "end_min": 960 }],
+                "tue": [],
+                "wed": [],
+                "thu": [],
+                "fri": [],
+                "sat": [],
+                "sun": []
+            },
+            "overrides": []
+        }]
+    }"#;
+    let slim_json = r#"{
+        "schema_version": 1,
+        "generated_at_ms": 1735689600000,
+        "coverage": { "from": "2026-01-01", "to": "2026-12-31" },
+        "markets": [{
+            "mic": "XNYS",
+            "group": "americas",
+            "timezone": "America/New_York",
+            "schedule": {
+                "mon": [{ "kind": "open", "start_min": 570, "end_min": 960 }],
+                "tue": [],
+                "wed": [],
+                "thu": [],
+                "fri": [],
+                "sat": [],
+                "sun": []
+            },
+            "overrides": []
+        }]
+    }"#;
+
+    let legacy_doc: MarketCalendarDocument = serde_json::from_str(legacy_json).unwrap();
+    let slim_doc: MarketCalendarDocument = serde_json::from_str(slim_json).unwrap();
+    assert_eq!(legacy_doc, slim_doc);
+
+    let legacy_cal = CompiledMarketCalendar::compile(1, legacy_doc).unwrap();
+    let slim_cal = CompiledMarketCalendar::compile(1, slim_doc).unwrap();
+    let now = ts("2026-07-13T14:30:00Z");
+    assert_eq!(
+        legacy_cal.evaluate_market(0, now),
+        slim_cal.evaluate_market(0, now)
+    );
 }
 
 #[test]
@@ -395,14 +484,6 @@ fn dst_spring_forward_and_fall_back_transitions() {
     let fall_back_entry = MarketCalendarEntry {
         mic: SmolStr::new_static("DSTTEST"),
         group: MarketGroup::Americas,
-        short_label: LocalizedLabel {
-            en: SmolStr::new_static("DST"),
-            zh: SmolStr::new_static("DST"),
-        },
-        name: LocalizedLabel {
-            en: SmolStr::new_static("DST Test"),
-            zh: SmolStr::new_static("DST Test"),
-        },
         timezone: SmolStr::new_static("America/New_York"),
         schedule: WeeklySchedule {
             sun: vec![
@@ -446,14 +527,6 @@ fn dst_spring_forward_and_fall_back_transitions() {
     let spring_gap_entry = MarketCalendarEntry {
         mic: SmolStr::new_static("GAPTEST"),
         group: MarketGroup::Americas,
-        short_label: LocalizedLabel {
-            en: SmolStr::new_static("GAP"),
-            zh: SmolStr::new_static("GAP"),
-        },
-        name: LocalizedLabel {
-            en: SmolStr::new_static("Gap Test"),
-            zh: SmolStr::new_static("Gap Test"),
-        },
         timezone: SmolStr::new_static("America/New_York"),
         schedule: WeeklySchedule {
             sun: vec![
@@ -489,12 +562,14 @@ fn dst_spring_forward_and_fall_back_transitions() {
 
 #[test]
 fn pinned_evaluation_and_lookahead_edge_cases() {
+    assert_eq!(PINNED_EVAL_INLINE_CAP, 5);
     let cal = test_default_calendar();
-    let mut out: SmallVec<[PinnedMarketEval; 4]> = SmallVec::new();
+    let mut out: PinnedMarketEvalVec = PinnedMarketEvalVec::new();
 
     let min_empty = cal.evaluate_pinned_into(&[], ts("2026-07-15T14:30:00Z"), &mut out);
     assert_eq!(min_empty, None);
     assert!(out.is_empty());
+    assert!(!out.spilled());
 
     let pinned = vec![
         SmolStr::new_static("UNKNOWN"),
@@ -505,6 +580,7 @@ fn pinned_evaluation_and_lookahead_edge_cases() {
     ];
     let min_ts = cal.evaluate_pinned_into(&pinned, ts("2026-07-15T14:30:00Z"), &mut out);
     assert_eq!(out.len(), 4);
+    assert!(!out.spilled());
     assert_eq!(out[0].mic.as_str(), "XNYS");
     assert_eq!(out[0].status, MarketSessionKind::Open);
     assert_eq!(out[1].mic.as_str(), "XLON");
@@ -515,17 +591,23 @@ fn pinned_evaluation_and_lookahead_edge_cases() {
     assert_eq!(out[3].status, MarketSessionKind::Open);
     assert_eq!(min_ts, Some(ts("2026-07-15T15:30:00Z").as_second()));
 
+    let pinned_5 = vec![
+        SmolStr::new_static("XNYS"),
+        SmolStr::new_static("XLON"),
+        SmolStr::new_static("XSHG"),
+        SmolStr::new_static("XHKG"),
+        SmolStr::new_static("FX"),
+    ];
+    let min_5_ts = cal.evaluate_pinned_into(&pinned_5, ts("2026-07-15T14:30:00Z"), &mut out);
+    assert_eq!(out.len(), 5);
+    assert!(!out.spilled());
+    assert_eq!(out[3].mic.as_str(), "XHKG");
+    assert_eq!(out[3].status, MarketSessionKind::Closed);
+    assert_eq!(min_5_ts, Some(ts("2026-07-15T15:30:00Z").as_second()));
+
     let full_24_7 = MarketCalendarEntry {
         mic: SmolStr::new_static("ALLOPEN"),
         group: MarketGroup::DerivativesFx,
-        short_label: LocalizedLabel {
-            en: SmolStr::new_static("247"),
-            zh: SmolStr::new_static("247"),
-        },
-        name: LocalizedLabel {
-            en: SmolStr::new_static("24x7"),
-            zh: SmolStr::new_static("24x7"),
-        },
         timezone: SmolStr::new_static("UTC"),
         schedule: WeeklySchedule {
             mon: vec![SessionWindow {
@@ -585,7 +667,7 @@ fn pinned_evaluation_and_lookahead_edge_cases() {
             .next_transition_ts,
         None
     );
-    let mut edge_out = SmallVec::new();
+    let mut edge_out = PinnedMarketEvalVec::new();
     assert_eq!(
         edge_cal.evaluate_pinned_into(
             &[SmolStr::new_static("ALLOPEN")],
@@ -830,7 +912,7 @@ fn in_memory_kytrix_hub_market_calendar_source_contract() {
     assert_eq!(init.generation, 1);
     assert_eq!(init.source_tier, CalendarSourceTier::EmbeddedBaseline);
     assert!(!init.syncing);
-    assert_eq!(init.calendar.market_count(), 12);
+    assert_eq!(init.calendar.market_count(), 13);
     assert_eq!(hub.calendar_refresh_calls(), 0);
 
     hub.refresh_now();
@@ -906,7 +988,7 @@ fn arb_day_windows() -> impl Strategy<Value = Vec<SessionWindow>> {
 proptest! {
     #[test]
     fn canonical_calendar_transition_boundary_invariant(
-        market_idx in 0usize..12,
+        market_idx in 0usize..13,
         ts_sec in 1_735_689_600i64..1_861_920_000i64,
     ) {
         let cal = test_default_calendar();

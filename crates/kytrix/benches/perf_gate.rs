@@ -15,8 +15,11 @@ use std::{
 use audio::{hub::AudioHub, types::AudioPolicyConfig};
 use bytes::Bytes;
 use config::{
-    hub::{ConfigHub, VenuesSnapshot},
-    schema::{AppConfig, NamedProxyConfig, ProxyProtocol, ProxyRoute, VenueSettings},
+    hub::{ConfigHub, NetworkSnapshot, PinnedMarketsSnapshot, VenuesSnapshot},
+    schema::{
+        AppConfig, DEFAULT_PINNED_MARKETS, NamedProxyConfig, NetworkSettings, ProxyProtocol,
+        ProxyRoute, VenueSettings,
+    },
     secret::{InMemorySecretStore, SecretStore},
 };
 use data_core::{
@@ -43,6 +46,7 @@ use kytrix::{
         services::{ROUTE_BINANCE, ShellServices},
         shell::ShellApp,
     },
+    chrome::statusbar::{STATUSBAR_HEIGHT, StatusBar, StatusBarSources},
     selector::{prediction::PredictionSelector, trading::TradingSelector},
     updater::{
         controller::UpdaterController,
@@ -99,9 +103,11 @@ use transport::{
 };
 use ui::{
     headless::{HeadlessApp, HeadlessBackend},
+    kit::context::UiContext,
     math::{LogicalSize, px},
     perf::PerfSuite,
     runtime::types::Dispatcher,
+    style::{LayoutStyle, VisualStyle},
     theme::Theme,
 };
 use url::Url;
@@ -1409,6 +1415,176 @@ fn main() {
 
     bench_shell.shell.shutdown();
     drop(bench_shell);
+
+    let sb_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("sb rt");
+    let sb_market = Arc::new(InMemoryMarketHub::new());
+    let sb_kytrix = Arc::new(InMemoryKytrixHub::new());
+    let (_sb_mws_tx, sb_mws_rx) = watch::channel(Arc::from(Vec::<WsConnectionMetrics>::new()));
+    let (_sb_kws_tx, sb_kws_rx) = watch::channel(None);
+    let (_sb_net_tx, sb_net_rx) = watch::channel(Arc::new(NetworkSnapshot {
+        settings: NetworkSettings::default(),
+        generation: 1,
+    }));
+    let pin_4_mics: Arc<[SmolStr]> = Arc::from(
+        DEFAULT_PINNED_MARKETS
+            .into_iter()
+            .map(SmolStr::new_static)
+            .collect::<Vec<_>>(),
+    );
+    let pin_5_mics: Arc<[SmolStr]> = Arc::from(vec![
+        SmolStr::new_static("XNYS"),
+        SmolStr::new_static("XLON"),
+        SmolStr::new_static("XSHG"),
+        SmolStr::new_static("XHKG"),
+        SmolStr::new_static("FX"),
+    ]);
+    let pin_4_init = Arc::new(PinnedMarketsSnapshot {
+        mics: Arc::clone(&pin_4_mics),
+        generation: 1,
+    });
+    let pin_5_snap = Arc::new(PinnedMarketsSnapshot {
+        mics: Arc::clone(&pin_5_mics),
+        generation: 2,
+    });
+    let pin_4_snap = Arc::new(PinnedMarketsSnapshot {
+        mics: Arc::clone(&pin_4_mics),
+        generation: 3,
+    });
+    let (sb_pin_tx, sb_pin_rx) = watch::channel(pin_4_init);
+    let sb_ts_a: Timestamp = "2026-07-15T04:15:00Z".parse().expect("ts_a");
+    let sb_ts_b: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts_b");
+    let sb_clock_sec = Arc::new(AtomicI64::new(sb_ts_b.as_second()));
+    let sb_clock_reader = Arc::clone(&sb_clock_sec);
+
+    let mut sb_headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let sb_win_id = sb_headless
+        .create_window(
+            "Kytrix StatusBar Perf Gate",
+            LogicalSize::new(px(1440.0), px(820.0)),
+            ui::math::ScaleFactor::ONE,
+        )
+        .expect("sb win");
+    let mut sb_bar = {
+        let win = sb_headless.window_mut(sb_win_id).expect("sb win");
+        let root = win.root();
+        let _ = win.set_layout_style(root, LayoutStyle::default().column().fill());
+        let mut ctx = UiContext::new(win, Arc::clone(&theme));
+        let _spacer = ctx.mount_box(
+            root,
+            LayoutStyle::default().column().flex_grow(1.0),
+            VisualStyle::default(),
+        );
+        let bar_slot = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .height(px(STATUSBAR_HEIGHT))
+                .flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+        drop(ctx);
+        StatusBar::mount(
+            win,
+            bar_slot,
+            &theme,
+            StatusBarSources {
+                runtime: sb_rt.handle().clone(),
+                dispatcher: Dispatcher::new(),
+                market_ws_rx: sb_mws_rx,
+                kytrix_ws_rx: sb_kws_rx,
+                venue_states_rx: sb_market.subscribe_states(),
+                venue_directory: Arc::clone(&sb_market) as Arc<dyn VenueDirectory>,
+                network_rx: sb_net_rx,
+                market_calendar: Arc::clone(&sb_kytrix) as Arc<dyn MarketCalendarSource>,
+                pinned_markets_rx: sb_pin_rx,
+                clock: Arc::new(move || {
+                    Timestamp::from_second(sb_clock_reader.load(Ordering::Relaxed)).expect("ts")
+                }),
+            },
+        )
+    };
+
+    sb_bar.toggle_sessions_popover();
+    {
+        let win = sb_headless.window_mut(sb_win_id).expect("sb win");
+        let _ = sb_bar.sync(win, &theme, &tr);
+    }
+    for _ in 0..32 {
+        let out = sb_headless.step_window(sb_win_id, 16.6).expect("sb step");
+        if out.idle {
+            break;
+        }
+    }
+    assert!(sb_bar.sessions_popover_open());
+    assert_eq!(sb_bar.left_slot_item_nodes().len(), 4);
+
+    let mut pin_toggle = false;
+    suite.measure_batched_us(
+        "kytrix_sessions_popover_pin_toggle_patch_us",
+        10,
+        81,
+        40.0,
+        || {
+            pin_toggle = !pin_toggle;
+            let next_pin = if pin_toggle {
+                Arc::clone(&pin_5_snap)
+            } else {
+                Arc::clone(&pin_4_snap)
+            };
+            let _ = sb_pin_tx.send(next_pin);
+            let win = sb_headless.window_mut(sb_win_id).expect("sb win");
+            let dirty = sb_bar.sync(win, &theme, &tr);
+            black_box(dirty);
+        },
+    );
+
+    sb_bar.close_popovers();
+    let pin_5_steady = Arc::new(PinnedMarketsSnapshot {
+        mics: Arc::clone(&pin_5_mics),
+        generation: 4,
+    });
+    let _ = sb_pin_tx.send(pin_5_steady);
+    {
+        let win = sb_headless.window_mut(sb_win_id).expect("sb win");
+        let _ = sb_bar.sync(win, &theme, &tr);
+    }
+    for _ in 0..32 {
+        let out = sb_headless.step_window(sb_win_id, 16.6).expect("sb step");
+        if out.idle {
+            break;
+        }
+    }
+    assert!(!sb_bar.sessions_popover_open());
+    assert_eq!(sb_bar.left_slot_item_nodes().len(), 5);
+
+    let mut status_toggle = false;
+    suite.measure_batched_us(
+        "kytrix_statusbar_left_slot_5_pinned_status_patch_us",
+        10,
+        81,
+        25.0,
+        || {
+            status_toggle = !status_toggle;
+            let next_sec = if status_toggle {
+                sb_ts_a.as_second()
+            } else {
+                sb_ts_b.as_second()
+            };
+            sb_clock_sec.store(next_sec, Ordering::Relaxed);
+            let win = sb_headless.window_mut(sb_win_id).expect("sb win");
+            let dirty = sb_bar.sync(win, &theme, &tr);
+            black_box(dirty);
+        },
+    );
+
+    drop(sb_bar);
+    drop(sb_headless);
+    drop(sb_rt);
 
     let mut shell_12 = BenchShell::new(make_12pane_workspace(), |market| {
         for v in VenueId::ALL {

@@ -1906,11 +1906,24 @@ shell:
     override_ad_hoc_halt: Halted
     pin_tooltip: Pin to status bar
     unpin_tooltip: Unpin from status bar
-    pin_limit_tooltip: Maximum 4 pinned markets
+    pin_limit_tooltip: Maximum 5 pinned markets
     refresh_tooltip: Refresh calendar
     degraded_notice: Offline schedule · holidays may be outdated
     collapsed_trigger_a11y: Global market sessions
     pin_save_failed: Failed to save pinned markets
+    market_xnys: New York Stock Exchange
+    market_xnas: Nasdaq Stock Market
+    market_xlon: London Stock Exchange
+    market_xetr: Deutsche Börse Xetra
+    market_xpar: Euronext Paris
+    market_xtks: Tokyo Stock Exchange
+    market_xhkg: Hong Kong Exchange
+    market_xshg: Shanghai Stock Exchange
+    market_xses: Singapore Exchange
+    market_xkrx: Korea Exchange
+    market_xasx: Australian Securities Exchange
+    market_xcme: Chicago Mercantile Exchange
+    market_fx: Global Forex
   ws_status:
     title: Active WebSocket Connections
     connected: Connected

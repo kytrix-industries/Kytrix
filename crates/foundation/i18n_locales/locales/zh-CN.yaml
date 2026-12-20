@@ -1904,11 +1904,24 @@ shell:
     override_ad_hoc_halt: 临时停盘
     pin_tooltip: 置顶到底栏
     unpin_tooltip: 从底栏取消置顶
-    pin_limit_tooltip: 最多置顶 4 个市场
+    pin_limit_tooltip: 最多置顶 5 个市场
     refresh_tooltip: 刷新交易日历
     degraded_notice: 离线估算 · 未校验最新节假日
     collapsed_trigger_a11y: 全球市场交易时段
     pin_save_failed: 保存置顶市场失败
+    market_xnys: 纽约证券交易所
+    market_xnas: 纳斯达克证券交易所
+    market_xlon: 伦敦证券交易所
+    market_xetr: 德意志交易所 Xetra
+    market_xpar: 泛欧巴黎交易所
+    market_xtks: 东京证券交易所
+    market_xhkg: 香港交易所
+    market_xshg: 上海证券交易所
+    market_xses: 新加坡交易所
+    market_xkrx: 韩国交易所
+    market_xasx: 澳大利亚证券交易所
+    market_xcme: 芝加哥商品交易所
+    market_fx: 全球外汇
   ws_status:
     title: 活跃 WebSocket 连接延迟
     connected: 已连接

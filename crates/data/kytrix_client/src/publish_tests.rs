@@ -181,13 +181,13 @@ fn embedded_baseline_opens_and_compiles_with_production_keyring() {
     )
     .expect("embedded baseline opens");
     assert_eq!(opened.key_id.as_str(), PRODUCTION_PUBLISH_KEY_ID);
-    assert_eq!(opened.revision, 2026122001);
-    assert_eq!(opened.payload.markets.len(), 12);
+    assert_eq!(opened.revision, 2026122002);
+    assert_eq!(opened.payload.markets.len(), 13);
 
     let compiled = CompiledMarketCalendar::compile(opened.revision, opened.payload)
         .expect("embedded baseline compiles");
-    assert_eq!(compiled.revision(), 2026122001);
-    assert_eq!(compiled.market_count(), 12);
+    assert_eq!(compiled.revision(), 2026122002);
+    assert_eq!(compiled.market_count(), 13);
     assert!(compiled.market_index("XNYS").is_some());
     assert!(compiled.market_index("FX").is_some());
 }
@@ -574,7 +574,7 @@ fn store_l1_cache_remote_fresh_same_revision_304_and_generation_invariant() {
         let initial = store.current();
         assert_eq!(initial.generation, 1);
         assert_eq!(initial.source_tier, CalendarSourceTier::EmbeddedBaseline);
-        assert_eq!(initial.calendar.revision(), 2026122001);
+        assert_eq!(initial.calendar.revision(), 2026122002);
 
         let mut rx = store.subscribe();
         let mut saw_disk = false;
@@ -720,7 +720,7 @@ fn store_purges_corrupt_l1_handles_same_rev_l1_and_recovers_from_errors() {
                 1,
                 CALENDAR_ARTIFACT_PATH,
                 "test-key",
-                2026122001,
+                2026122002,
                 &same_rev_payload,
             );
             st.calendar_responses.push_back(FakeHttpReply {
@@ -734,7 +734,7 @@ fn store_purges_corrupt_l1_handles_same_rev_l1_and_recovers_from_errors() {
                 1,
                 CALENDAR_ARTIFACT_PATH,
                 "test-key",
-                2026122002,
+                2026122003,
                 r#"{"coverage":{"from":"2026-12-13","to":"2027-12-20"},"generated_at_ms":1,"markets":[],"schema_version":1}"#,
             );
             st.calendar_responses.push_back(FakeHttpReply {

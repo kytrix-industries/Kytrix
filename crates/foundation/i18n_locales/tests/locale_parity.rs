@@ -384,6 +384,19 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         "shell.market_hours.degraded_notice",
         "shell.market_hours.collapsed_trigger_a11y",
         "shell.market_hours.pin_save_failed",
+        "shell.market_hours.market_xnys",
+        "shell.market_hours.market_xnas",
+        "shell.market_hours.market_xlon",
+        "shell.market_hours.market_xetr",
+        "shell.market_hours.market_xpar",
+        "shell.market_hours.market_xtks",
+        "shell.market_hours.market_xhkg",
+        "shell.market_hours.market_xshg",
+        "shell.market_hours.market_xses",
+        "shell.market_hours.market_xkrx",
+        "shell.market_hours.market_xasx",
+        "shell.market_hours.market_xcme",
+        "shell.market_hours.market_fx",
         "settings_ui.sound.alerts_volume",
         "settings_ui.sound.description",
         "settings_ui.sound.master_volume",
@@ -422,6 +435,41 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
             );
         }
     }
+
+    assert_eq!(
+        catalog
+            .try_text(Locale::En, "shell.market_hours.market_xhkg")
+            .as_deref(),
+        Some("Hong Kong Exchange")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::ZhCn, "shell.market_hours.market_xhkg")
+            .as_deref(),
+        Some("香港交易所")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::En, "shell.market_hours.market_xnas")
+            .as_deref(),
+        Some("Nasdaq Stock Market")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::ZhCn, "shell.market_hours.market_xnas")
+            .as_deref(),
+        Some("纳斯达克证券交易所")
+    );
+    let pin_limit_en = catalog
+        .try_text(Locale::En, "shell.market_hours.pin_limit_tooltip")
+        .expect("en pin_limit_tooltip");
+    assert_eq!(pin_limit_en.as_str(), "Maximum 5 pinned markets");
+    assert!(pin_limit_en.contains('5'));
+    let pin_limit_zh = catalog
+        .try_text(Locale::ZhCn, "shell.market_hours.pin_limit_tooltip")
+        .expect("zh pin_limit_tooltip");
+    assert_eq!(pin_limit_zh.as_str(), "最多置顶 5 个市场");
+    assert!(pin_limit_zh.contains('5'));
 
     assert_eq!(
         catalog

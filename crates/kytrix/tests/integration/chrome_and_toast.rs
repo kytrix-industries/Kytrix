@@ -13,15 +13,116 @@ use kytrix::{
     },
     settings::search::SettingsPageId,
 };
+use kytrix_model::calendar::{
+    CalendarCoverage, CalendarSourceTier, CompiledMarketCalendar, MarketCalendarDocument,
+    MarketCalendarEntry, MarketCalendarState, MarketGroup, MarketSessionKind,
+    PINNED_EVAL_INLINE_CAP, SessionWindow, WeeklySchedule, test_default_calendar,
+};
 use smol_str::SmolStr;
 use ui::{
+    app::Window,
+    color::Color,
     event::{KeyCode, Modifiers},
     kit::icon::IconName,
     math::{LogicalPoint, px},
     style::Clip,
+    tree::{FocusPolicy, NodeId},
 };
 
 use crate::harness::{TestHarness, assert_color_close, find_node_by_a11y_label};
+
+const _: () = assert!(PINNED_EVAL_INLINE_CAP == MAX_PINNED_MARKETS);
+
+fn subtree_chart_count(win: &Window, root: NodeId) -> usize {
+    let mut stack = vec![root];
+    let mut count = 0usize;
+    while let Some(node) = stack.pop() {
+        if win.chart_content(node).is_some() {
+            count += 1;
+        }
+        stack.extend(win.children(node));
+    }
+    count
+}
+
+fn set_locale(h: &mut TestHarness, locale: Locale) {
+    h.shell
+        .services()
+        .config
+        .update(|cfg: &mut AppConfig| {
+            cfg.locale = locale;
+            Ok(())
+        })
+        .expect("set locale");
+    h.sync_config();
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+}
+
+fn expected_status_colors(
+    status: MarketSessionKind,
+    theme: &ui::theme::Theme,
+) -> (Color, Color, Color) {
+    let p = &theme.palette;
+    match status {
+        MarketSessionKind::Open => (p.success, p.success, p.success_soft),
+        MarketSessionKind::Pre | MarketSessionKind::Post | MarketSessionKind::Overnight => {
+            (p.info, p.info, p.info_soft)
+        }
+        MarketSessionKind::Lunch => (p.warning, p.warning, p.warning_soft),
+        MarketSessionKind::Closed => (p.text_muted, p.text_secondary, p.control),
+    }
+}
+
+fn assert_status_semantics(
+    h: &TestHarness,
+    theme: &ui::theme::Theme,
+    mic: &str,
+    status: MarketSessionKind,
+) {
+    let win = h.headless.window(h.win_id).expect("win");
+    let (exp_bar_fg, exp_badge_fg, exp_badge_bg) = expected_status_colors(status, theme);
+
+    let (_, item_node) = h
+        .shell
+        .statusbar()
+        .left_slot_item_nodes()
+        .into_iter()
+        .find(|(m, _)| m.as_str() == mic)
+        .expect("pinned left_slot item");
+    let item_children = win.children(item_node);
+    assert_eq!(item_children.len(), 2);
+    let status_node = item_children[1];
+    let status_color = win
+        .text_content(status_node)
+        .and_then(|c| c.style_override.as_ref())
+        .map(|s| s.color)
+        .expect("left_slot status color");
+    assert_color_close(status_color, exp_bar_fg);
+
+    let row_node = h
+        .shell
+        .statusbar()
+        .sessions_market_row_node(mic)
+        .expect("sessions row");
+    let top = win.children(row_node)[0];
+    let top_right = win.children(top)[1];
+    let status_badge = win.children(top_right)[0];
+    assert_color_close(
+        win.visual_style(status_badge)
+            .expect("status badge vis")
+            .background,
+        exp_badge_bg,
+    );
+    let badge_label = win.children(status_badge)[0];
+    let badge_fg = win
+        .text_content(badge_label)
+        .and_then(|c| c.style_override.as_ref())
+        .map(|s| s.color)
+        .expect("status badge text color");
+    assert_color_close(badge_fg, exp_badge_fg);
+}
 
 #[test]
 fn market_calendar_statusbar_pinned_chips_and_sessions_popover() {
@@ -29,58 +130,186 @@ fn market_calendar_statusbar_pinned_chips_and_sessions_popover() {
     let mut h = TestHarness::build(false, None, christmas_eve);
     h.resize(1280.0, 960.0);
 
+    let theme = {
+        let (_, reactive) = h
+            .headless
+            .window_and_reactive_mut(h.win_id)
+            .expect("window");
+        h.shell.host().current_theme(reactive)
+    };
+    let palette = theme.palette;
+    let radius_base = theme.radius.base;
+
     let left_slot = h.shell.statusbar().left_slot_node();
     {
         let win = h.headless.window(h.win_id).expect("win");
-        assert_eq!(win.children(left_slot).len(), 4);
+        assert_eq!(win.a11y_role(left_slot), Some(accesskit::Role::Button));
+        assert_eq!(win.focus_policy(left_slot), FocusPolicy::TabStop);
+        let left_vis = win.visual_style(left_slot).expect("left_slot vis");
+        assert!(left_vis.background.is_transparent());
+        assert_eq!(left_vis.corner_radius.top_left, radius_base);
+        let left_rect = win
+            .node_geometry(left_slot)
+            .expect("left_slot geom")
+            .world_rect;
+        assert!((left_rect.size.height.0 - 18.0).abs() <= 0.5);
+
+        assert_eq!(subtree_chart_count(win, left_slot), 0);
+        assert!(
+            h.shell
+                .statusbar()
+                .left_slot_collapsed_icon_node()
+                .is_none()
+        );
+
+        let items = h.shell.statusbar().left_slot_item_nodes();
+        assert_eq!(
+            items.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(),
+            vec!["XNYS", "XLON", "XSHG", "FX"]
+        );
+        let first_rect = win
+            .node_geometry(items[0].1)
+            .expect("first item geom")
+            .world_rect;
+        let last_rect = win
+            .node_geometry(items[3].1)
+            .expect("last item geom")
+            .world_rect;
+        assert!(((first_rect.origin.x.0 - left_rect.origin.x.0) - 6.0).abs() <= 0.5);
+        assert!(
+            (((left_rect.origin.x.0 + left_rect.size.width.0)
+                - (last_rect.origin.x.0 + last_rect.size.width.0))
+                - 6.0)
+                .abs()
+                <= 0.5
+        );
+        let dividers = h.shell.statusbar().left_slot_divider_nodes();
+        assert_eq!(dividers.len(), 3);
+        assert_eq!(win.children(left_slot).len(), 7);
+
+        for div in dividers {
+            assert!(win.is_pointer_transparent(div));
+            let dv = win.visual_style(div).expect("div vis");
+            assert_color_close(dv.background, palette.divider);
+            let dr = win.node_geometry(div).expect("div geom").world_rect;
+            assert!((dr.size.width.0 - 1.0).abs() <= 0.5);
+            assert!((dr.size.height.0 - 10.0).abs() <= 0.5);
+        }
+
+        for (_, item_node) in &items {
+            assert!(win.is_pointer_transparent(*item_node));
+            assert!(
+                win.visual_style(*item_node)
+                    .expect("item vis")
+                    .background
+                    .is_transparent()
+            );
+            for ch in win.children(*item_node) {
+                assert!(win.is_pointer_transparent(ch));
+                assert!(
+                    win.visual_style(ch)
+                        .expect("text vis")
+                        .background
+                        .is_transparent()
+                );
+            }
+        }
+
         let texts = h.collect_subtree_texts(left_slot);
-        for expected in ["US", "LSE", "CN", "FX"] {
+        for expected in ["XNYS", "XLON", "XSHG", "FX"] {
             assert!(
                 texts.iter().any(|(_, t)| t.as_str() == expected),
-                "expected default English pinned chip `{expected}`, got {texts:?}"
+                "expected MIC `{expected}` in English left_slot, got {texts:?}"
+            );
+        }
+        for legacy in ["US", "LSE", "CN"] {
+            assert!(
+                !texts.iter().any(|(_, t)| t.as_str() == legacy),
+                "legacy short label `{legacy}` must not appear in left_slot: {texts:?}"
             );
         }
     }
 
-    h.shell
-        .services()
-        .config
-        .update(|cfg: &mut AppConfig| {
-            cfg.locale = Locale::ZhCn;
-            Ok(())
-        })
-        .expect("set zh locale");
-    h.sync_config();
-    h.step_ms(16.0);
+    set_locale(&mut h, Locale::ZhCn);
     {
         let win = h.headless.window(h.win_id).expect("win");
-        assert_eq!(win.children(left_slot).len(), 4);
+        assert_eq!(win.children(left_slot).len(), 7);
         let texts = h.collect_subtree_texts(left_slot);
-        for expected in ["美股", "英股", "A股", "外汇"] {
+        for expected in ["XNYS", "XLON", "XSHG", "FX"] {
             assert!(
                 texts.iter().any(|(_, t)| t.as_str() == expected),
-                "expected default Chinese pinned chip `{expected}`, got {texts:?}"
+                "expected MIC `{expected}` in Chinese left_slot, got {texts:?}"
+            );
+        }
+        for legacy in ["美股", "英股", "A股", "外汇"] {
+            assert!(
+                !texts.iter().any(|(_, t)| t.as_str() == legacy),
+                "legacy short label `{legacy}` must not appear in Chinese left_slot: {texts:?}"
             );
         }
     }
 
-    h.shell
-        .services()
-        .config
-        .update(|cfg: &mut AppConfig| {
-            cfg.locale = Locale::En;
-            Ok(())
-        })
-        .expect("restore en locale");
-    h.sync_config();
-    h.step_ms(16.0);
+    set_locale(&mut h, Locale::En);
 
-    let first_chip = h
-        .headless
-        .window(h.win_id)
-        .expect("win")
-        .children(left_slot)[0];
-    h.click_node(first_chip);
+    let first_item_center = {
+        let items = h.shell.statusbar().left_slot_item_nodes();
+        h.node_center(items[0].1)
+    };
+    h.move_pointer(first_item_center);
+    for _ in 0..16 {
+        h.step_ms(16.0);
+    }
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        assert!(win.is_hovered(left_slot));
+        let hover_fill = win
+            .node_motion(left_slot)
+            .fill
+            .expect("unified left_slot hover fill");
+        assert_color_close(hover_fill, palette.hover_veil);
+        for (_, item_node) in h.shell.statusbar().left_slot_item_nodes() {
+            assert!(
+                win.visual_style(item_node)
+                    .expect("item hover vis")
+                    .background
+                    .is_transparent()
+            );
+        }
+    }
+
+    let last_item_center = {
+        let items = h.shell.statusbar().left_slot_item_nodes();
+        h.node_center(items[3].1)
+    };
+    h.click_point(last_item_center);
+    for _ in 0..12 {
+        h.step_ms(16.0);
+    }
+    assert!(h.shell.statusbar().sessions_popover_open());
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        assert_color_close(
+            win.visual_style(left_slot).expect("open vis").background,
+            palette.accent_soft,
+        );
+    }
+
+    h.click_point(last_item_center);
+    for _ in 0..12 {
+        h.step_ms(16.0);
+    }
+    assert!(!h.shell.statusbar().sessions_popover_open());
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        assert!(
+            win.visual_style(left_slot)
+                .expect("closed vis")
+                .background
+                .is_transparent()
+        );
+    }
+
+    h.click_point(first_item_center);
     for _ in 0..12 {
         h.step_ms(16.0);
     }
@@ -92,12 +321,49 @@ fn market_calendar_statusbar_pinned_chips_and_sessions_popover() {
         .expect("sessions popover card");
     {
         let win = h.headless.window(h.win_id).expect("win");
+        assert_eq!(subtree_chart_count(win, card), 0);
         let card_rect = win.node_geometry(card).expect("card geom").world_rect;
         assert!(
             (card_rect.size.width.0 - SESSIONS_POPOVER_WIDTH).abs() < 1.0,
             "unexpected SessionsPopover width: {}",
             card_rect.size.width.0
         );
+        assert!((SESSIONS_POPOVER_WIDTH - 420.0).abs() < f32::EPSILON);
+
+        let count_badge = h
+            .shell
+            .statusbar()
+            .sessions_pinned_count_badge_node()
+            .expect("pinned count badge");
+        assert_color_close(
+            win.visual_style(count_badge)
+                .expect("count badge vis")
+                .background,
+            palette.control,
+        );
+        let badge_children = win.children(count_badge);
+        assert_eq!(badge_children.len(), 2);
+        assert_eq!(
+            win.image_content(badge_children[0])
+                .expect("pin badge icon")
+                .resource_id,
+            IconName::Pin.resource_id()
+        );
+        assert_eq!(
+            win.text_content(badge_children[1])
+                .expect("pin badge text")
+                .text
+                .as_str(),
+            "4/5"
+        );
+        assert_color_close(
+            win.text_content(badge_children[1])
+                .and_then(|c| c.style_override.as_ref())
+                .map(|s| s.color)
+                .expect("pin badge text color"),
+            palette.text_secondary,
+        );
+
         let texts = h.collect_subtree_texts(card);
         for group in ["Americas", "Europe", "Asia-Pacific", "Futures & FX"] {
             assert!(
@@ -105,29 +371,80 @@ fn market_calendar_statusbar_pinned_chips_and_sessions_popover() {
                 "missing group `{group}`"
             );
         }
-        for market_name in [
-            "NYSE / NASDAQ",
-            "London Stock Exchange",
-            "Deutsche Börse Xetra",
-            "Euronext Paris",
-            "Tokyo Stock Exchange",
-            "Hong Kong Exchange",
-            "SSE / SZSE",
-            "Singapore Exchange",
-            "Korea Exchange",
-            "Australian Securities Exchange",
-            "CME Equity Futures",
-            "Global Forex",
-        ] {
-            assert!(
-                texts.iter().any(|(_, t)| t.as_str() == market_name),
-                "missing market `{market_name}`"
+        let expected_en = [
+            ("XNYS", "New York Stock Exchange"),
+            ("XNAS", "Nasdaq Stock Market"),
+            ("XLON", "London Stock Exchange"),
+            ("XETR", "Deutsche Börse Xetra"),
+            ("XPAR", "Euronext Paris"),
+            ("XTKS", "Tokyo Stock Exchange"),
+            ("XHKG", "Hong Kong Exchange"),
+            ("XSHG", "Shanghai Stock Exchange"),
+            ("XSES", "Singapore Exchange"),
+            ("XKRX", "Korea Exchange"),
+            ("XASX", "Australian Securities Exchange"),
+            ("XCME", "Chicago Mercantile Exchange"),
+            ("FX", "Global Forex"),
+        ];
+        for (mic, full_name) in expected_en {
+            let row = h
+                .shell
+                .statusbar()
+                .sessions_market_row_node(mic)
+                .expect("market row");
+            let top = win.children(row)[0];
+            let top_left = win.children(top)[0];
+            let tl_children = win.children(top_left);
+            assert_eq!(
+                tl_children.len(),
+                2,
+                "expected MIC badge + full name for {mic}"
+            );
+            let mic_badge = tl_children[0];
+            assert_color_close(
+                win.visual_style(mic_badge)
+                    .expect("mic badge vis")
+                    .background,
+                palette.control,
+            );
+            assert_eq!(
+                win.text_content(win.children(mic_badge)[0])
+                    .expect("mic text")
+                    .text
+                    .as_str(),
+                mic
+            );
+            assert_eq!(
+                win.text_content(tl_children[1])
+                    .expect("full name text")
+                    .text
+                    .as_str(),
+                full_name
             );
         }
-        assert!(
-            texts.iter().any(|(_, t)| t.as_str() == "Early Close"),
-            "expected Early Close override badge on 2026-12-24"
+
+        let xnys_row = h
+            .shell
+            .statusbar()
+            .sessions_market_row_node("XNYS")
+            .expect("xnys row");
+        let xnys_bottom = win.children(xnys_row)[1];
+        let xnys_bottom_left = win.children(xnys_bottom)[0];
+        let bl_children = win.children(xnys_bottom_left);
+        assert_eq!(bl_children.len(), 2);
+        let override_slot = bl_children[1];
+        let override_children = win.children(override_slot);
+        assert_eq!(override_children.len(), 1);
+        let override_badge = override_children[0];
+        assert_eq!(
+            win.text_content(win.children(override_badge)[0])
+                .expect("override badge label")
+                .text
+                .as_str(),
+            "Early Close"
         );
+        assert_eq!(win.tooltip(override_badge), Some("Christmas Eve"));
+
         assert!(
             texts.iter().any(|(_, t)| t.as_str() == "Holiday"),
             "expected Holiday override badge on 2026-12-24"
@@ -138,6 +455,76 @@ fn market_calendar_statusbar_pinned_chips_and_sessions_popover() {
                 .sessions_degraded_notice_node()
                 .is_none()
         );
+    }
+
+    set_locale(&mut h, Locale::ZhCn);
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        let expected_zh = [
+            ("XNYS", "纽约证券交易所"),
+            ("XNAS", "纳斯达克证券交易所"),
+            ("XLON", "伦敦证券交易所"),
+            ("XETR", "德意志交易所 Xetra"),
+            ("XPAR", "泛欧巴黎交易所"),
+            ("XTKS", "东京证券交易所"),
+            ("XHKG", "香港交易所"),
+            ("XSHG", "上海证券交易所"),
+            ("XSES", "新加坡交易所"),
+            ("XKRX", "韩国交易所"),
+            ("XASX", "澳大利亚证券交易所"),
+            ("XCME", "芝加哥商品交易所"),
+            ("FX", "全球外汇"),
+        ];
+        for (mic, full_name) in expected_zh {
+            let row = h
+                .shell
+                .statusbar()
+                .sessions_market_row_node(mic)
+                .expect("market row zh");
+            let top = win.children(row)[0];
+            let top_left = win.children(top)[0];
+            let tl_children = win.children(top_left);
+            assert_eq!(tl_children.len(), 2);
+            assert_eq!(
+                win.text_content(tl_children[1])
+                    .expect("full name zh")
+                    .text
+                    .as_str(),
+                full_name
+            );
+        }
+    }
+    set_locale(&mut h, Locale::En);
+
+    for (mic, exp_icon, exp_tip) in [
+        ("XNYS", IconName::PinSlash, "Unpin from status bar"),
+        ("XNAS", IconName::Pin, "Pin to status bar"),
+    ] {
+        let btn = h
+            .shell
+            .statusbar()
+            .sessions_pin_button_node(mic)
+            .expect("pin button");
+        {
+            let win = h.headless.window(h.win_id).expect("win");
+            assert_eq!(win.focus_policy(btn), FocusPolicy::TabStop);
+            assert!((win.visual_style(btn).expect("btn vis").opacity - 1.0).abs() < 0.01);
+            assert_eq!(win.tooltip(btn), Some(exp_tip));
+            let icon_node = win.children(btn)[0];
+            let img = win.image_content(icon_node).expect("pin icon");
+            assert_eq!(img.resource_id, exp_icon.resource_id());
+            assert_color_close(img.tint, palette.text_secondary);
+        }
+        let center = h.node_center(btn);
+        h.move_pointer(center);
+        for _ in 0..16 {
+            h.step_ms(16.0);
+        }
+        let win = h.headless.window(h.win_id).expect("win");
+        assert!(win.is_hovered(btn));
+        let icon_node = win.children(btn)[0];
+        let hover_fill = win.node_motion(icon_node).fill.expect("pin hover fill");
+        assert_color_close(hover_fill, palette.text_primary);
     }
 
     for mic in ["XNYS", "XLON", "XSHG", "FX"] {
@@ -158,22 +545,54 @@ fn market_calendar_statusbar_pinned_chips_and_sessions_popover() {
             .is_empty()
     );
 
-    let collapsed_btn = {
+    {
         let win = h.headless.window(h.win_id).expect("win");
+        assert_eq!(subtree_chart_count(win, left_slot), 0);
+        assert!(h.shell.statusbar().left_slot_divider_nodes().is_empty());
+        assert!(h.shell.statusbar().left_slot_item_nodes().is_empty());
         let children = win.children(left_slot);
         assert_eq!(children.len(), 1);
-        let btn = children[0];
-        assert_eq!(win.a11y_label(btn), Some("Global market sessions"));
-        let has_calendar_icon = win.children(btn).iter().any(|&ch| {
-            win.image_content(ch)
-                .is_some_and(|img| img.resource_id == IconName::Calendar.resource_id())
-        });
-        assert!(
-            has_calendar_icon,
-            "collapsed trigger must use IconName::Calendar"
+        let icon_node = h
+            .shell
+            .statusbar()
+            .left_slot_collapsed_icon_node()
+            .expect("collapsed calendar icon");
+        assert_eq!(children[0], icon_node);
+        assert!(win.is_pointer_transparent(icon_node));
+        assert_eq!(win.a11y_label(left_slot), Some("Global market sessions"));
+        assert_eq!(win.tooltip(left_slot), Some("Global Markets"));
+        let icon_img = win.image_content(icon_node).expect("calendar icon image");
+        assert_eq!(icon_img.resource_id, IconName::Calendar.resource_id());
+        let icon_rect = win.node_geometry(icon_node).expect("icon geom").world_rect;
+        assert!((icon_rect.size.width.0 - 12.0).abs() <= 0.5);
+        assert!((icon_rect.size.height.0 - 12.0).abs() <= 0.5);
+
+        let count_badge = h
+            .shell
+            .statusbar()
+            .sessions_pinned_count_badge_node()
+            .expect("count badge at 0");
+        assert_eq!(
+            win.text_content(win.children(count_badge)[1])
+                .expect("0/5 text")
+                .text
+                .as_str(),
+            "0/5"
         );
-        btn
-    };
+        for mic in ["XNYS", "XNAS"] {
+            let btn = h
+                .shell
+                .statusbar()
+                .sessions_pin_button_node(mic)
+                .expect("0/5 pin button");
+            assert_eq!(win.focus_policy(btn), FocusPolicy::TabStop);
+            let icon_node = win.children(btn)[0];
+            assert_eq!(
+                win.image_content(icon_node).expect("icon").resource_id,
+                IconName::Pin.resource_id()
+            );
+        }
+    }
 
     h.key_down(KeyCode::Escape, Modifiers::default());
     for _ in 0..12 {
@@ -181,13 +600,19 @@ fn market_calendar_statusbar_pinned_chips_and_sessions_popover() {
     }
     assert!(!h.shell.statusbar().sessions_popover_open());
 
-    h.click_node(collapsed_btn);
+    h.click_node(left_slot);
     for _ in 0..12 {
         h.step_ms(16.0);
     }
     assert!(h.shell.statusbar().sessions_popover_open());
 
-    for mic in ["XNYS", "XLON", "XTKS", "XHKG"] {
+    let badge_before_5th = h
+        .shell
+        .statusbar()
+        .sessions_pinned_count_badge_node()
+        .expect("count badge");
+
+    for mic in ["XNYS", "XLON", "XTKS", "XHKG", "FX"] {
         let pin_btn = h
             .shell
             .statusbar()
@@ -200,18 +625,75 @@ fn market_calendar_statusbar_pinned_chips_and_sessions_popover() {
         h.shell.services().config.current().pinned_markets.len(),
         MAX_PINNED_MARKETS
     );
+    assert_eq!(MAX_PINNED_MARKETS, 5);
 
-    let fifth_pin = h
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        assert_eq!(
+            h.shell.statusbar().sessions_pinned_count_badge_node(),
+            Some(badge_before_5th)
+        );
+        assert_color_close(
+            win.visual_style(badge_before_5th)
+                .expect("5/5 badge vis")
+                .background,
+            palette.control,
+        );
+        assert_eq!(
+            win.text_content(win.children(badge_before_5th)[1])
+                .expect("5/5 badge text")
+                .text
+                .as_str(),
+            "5/5"
+        );
+        assert_eq!(h.shell.statusbar().left_slot_item_nodes().len(), 5);
+        assert_eq!(h.shell.statusbar().left_slot_divider_nodes().len(), 4);
+        assert_eq!(win.children(left_slot).len(), 9);
+    }
+
+    let xnys_pin = h
+        .shell
+        .statusbar()
+        .sessions_pin_button_node("XNYS")
+        .expect("pinned button at 5/5");
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        assert_eq!(win.focus_policy(xnys_pin), FocusPolicy::TabStop);
+        assert_eq!(
+            win.image_content(win.children(xnys_pin)[0])
+                .expect("pinned icon")
+                .resource_id,
+            IconName::PinSlash.resource_id()
+        );
+    }
+
+    let sixth_pin = h
         .shell
         .statusbar()
         .sessions_pin_button_node("XSHG")
-        .expect("5th pin button");
+        .expect("6th pin button");
+    let sixth_center = h.node_center(sixth_pin);
+    h.move_pointer(sixth_center);
+    for _ in 0..16 {
+        h.step_ms(16.0);
+    }
     {
         let win = h.headless.window(h.win_id).expect("win");
-        assert_eq!(win.tooltip(fifth_pin), Some("Maximum 4 pinned markets"));
-        assert_eq!(win.a11y_label(fifth_pin), Some("Maximum 4 pinned markets"));
+        assert_eq!(win.focus_policy(sixth_pin), FocusPolicy::None);
+        assert!((win.visual_style(sixth_pin).expect("disabled vis").opacity - 0.50).abs() < 0.01);
+        assert!(!win.is_hovered(sixth_pin));
+        let sixth_icon = win.children(sixth_pin)[0];
+        assert_eq!(
+            win.image_content(sixth_icon)
+                .expect("disabled pin icon")
+                .resource_id,
+            IconName::Pin.resource_id()
+        );
+        assert!(win.node_motion(sixth_icon).fill.is_none());
+        assert_eq!(win.tooltip(sixth_pin), Some("Maximum 5 pinned markets"));
+        assert_eq!(win.a11y_label(sixth_pin), Some("Maximum 5 pinned markets"));
     }
-    h.click_node(fifth_pin);
+    h.click_node(sixth_pin);
     h.step_ms(16.0);
     assert_eq!(
         h.shell.services().config.current().pinned_markets.len(),
@@ -226,6 +708,116 @@ fn market_calendar_statusbar_pinned_chips_and_sessions_popover() {
             .iter()
             .any(|m| m.as_str() == "XSHG")
     );
+
+    h.shell
+        .services()
+        .config
+        .update(|cfg: &mut AppConfig| {
+            cfg.pinned_markets = ["XNYS", "XLON", "XSHG", "FX"]
+                .into_iter()
+                .map(SmolStr::new_static)
+                .collect();
+            Ok(())
+        })
+        .expect("restore default 4 pins");
+    for (ts_iso, checks) in [
+        (
+            "2026-07-15T04:00:00Z",
+            [
+                ("XNYS", MarketSessionKind::Overnight),
+                ("XLON", MarketSessionKind::Closed),
+                ("XSHG", MarketSessionKind::Lunch),
+                ("FX", MarketSessionKind::Open),
+            ]
+            .as_slice(),
+        ),
+        (
+            "2026-07-15T12:00:00Z",
+            [("XNYS", MarketSessionKind::Pre)].as_slice(),
+        ),
+        (
+            "2026-07-15T21:00:00Z",
+            [("XNYS", MarketSessionKind::Post)].as_slice(),
+        ),
+    ] {
+        h.set_clock(ts_iso.parse().expect("ts"));
+        h.step_ms(16.0);
+        for &(mic, status) in checks {
+            assert_status_semantics(&h, &theme, mic, status);
+        }
+    }
+
+    let custom_doc = MarketCalendarDocument {
+        schema_version: 1,
+        generated_at_ms: 1_735_689_600_000,
+        coverage: CalendarCoverage {
+            from: SmolStr::new_static("2025-01-01"),
+            to: SmolStr::new_static("2028-12-31"),
+        },
+        markets: vec![MarketCalendarEntry {
+            mic: SmolStr::new_static("XUNK"),
+            group: MarketGroup::Americas,
+            timezone: SmolStr::new_static("UTC"),
+            schedule: WeeklySchedule {
+                mon: vec![SessionWindow {
+                    kind: MarketSessionKind::Open,
+                    start_min: 0,
+                    end_min: 1440,
+                }],
+                tue: vec![],
+                wed: vec![],
+                thu: vec![],
+                fri: vec![],
+                sat: vec![],
+                sun: vec![],
+            },
+            overrides: vec![],
+        }],
+    };
+    let custom_cal = Arc::new(CompiledMarketCalendar::compile(99, custom_doc).expect("custom cal"));
+    h.kytrix.set_market_calendar(MarketCalendarState {
+        calendar: custom_cal,
+        generation: 99,
+        source_tier: CalendarSourceTier::RemoteFresh,
+        syncing: false,
+        last_synced_at_ms: None,
+        last_error: None,
+    });
+    h.step_ms(16.0);
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        let row = h
+            .shell
+            .statusbar()
+            .sessions_market_row_node("XUNK")
+            .expect("unknown mic row");
+        let top = win.children(row)[0];
+        let top_left = win.children(top)[0];
+        let tl_children = win.children(top_left);
+        assert_eq!(
+            tl_children.len(),
+            1,
+            "unknown MIC must mount only MIC badge without extra text node"
+        );
+        let mic_badge = tl_children[0];
+        assert_eq!(
+            win.text_content(win.children(mic_badge)[0])
+                .expect("unknown mic badge text")
+                .text
+                .as_str(),
+            "XUNK"
+        );
+    }
+
+    h.kytrix.set_market_calendar(MarketCalendarState {
+        calendar: test_default_calendar(),
+        generation: 100,
+        source_tier: CalendarSourceTier::EmbeddedBaseline,
+        syncing: false,
+        last_synced_at_ms: None,
+        last_error: None,
+    });
+    h.step_ms(16.0);
 
     let refresh_before = h.kytrix.calendar_refresh_calls();
     let refresh_btn = h

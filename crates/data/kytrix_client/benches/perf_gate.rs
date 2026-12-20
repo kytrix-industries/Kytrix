@@ -21,7 +21,7 @@ use kytrix_client::{
     },
 };
 use kytrix_model::{
-    calendar::{CompiledMarketCalendar, MarketCalendarDocument},
+    calendar::{CompiledMarketCalendar, MarketCalendarDocument, PinnedMarketEvalVec},
     domains::{ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate},
 };
 use smol_str::SmolStr;
@@ -783,6 +783,30 @@ fn main() {
                 &mut pinned_out,
             );
             black_box((next_ts, &pinned_out));
+        },
+    );
+
+    let pinned_5_mics = [
+        SmolStr::new_static("XNYS"),
+        SmolStr::new_static("XLON"),
+        SmolStr::new_static("XSHG"),
+        SmolStr::new_static("XHKG"),
+        SmolStr::new_static("FX"),
+    ];
+    let mut pinned_5_out = PinnedMarketEvalVec::new();
+    let _ = compiled_cal.evaluate_pinned_into(&pinned_5_mics, eval_now, &mut pinned_5_out);
+    suite.measure_batched_us(
+        "kytrix_calendar_eval_5_pinned_fast_path_us",
+        64,
+        48,
+        5.0,
+        || {
+            let next_ts = compiled_cal.evaluate_pinned_into(
+                black_box(&pinned_5_mics),
+                black_box(eval_now),
+                &mut pinned_5_out,
+            );
+            black_box((next_ts, &pinned_5_out));
         },
     );
 

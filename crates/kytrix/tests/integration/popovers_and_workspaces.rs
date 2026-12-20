@@ -367,7 +367,11 @@ fn titlebar_and_popovers_survive_clock_ticks_ws_updates_and_cross_second_clicks(
         .expect("win")
         .children(h.shell.statusbar().left_slot_node())
         .to_vec();
-    assert_eq!(sb_left_children0.len(), 4);
+    let sb_left_items0 = h.shell.statusbar().left_slot_item_nodes();
+    let sb_left_divs0 = h.shell.statusbar().left_slot_divider_nodes();
+    assert_eq!(sb_left_items0.len(), 4);
+    assert_eq!(sb_left_divs0.len(), 3);
+    assert_eq!(sb_left_children0.len(), 7);
 
     let send_ws = |h: &TestHarness, rtt_ms: u32| {
         let updated_at = UnixMillis::new(1_784_125_800_000 + i64::from(rtt_ms) * 1000).expect("ts");
@@ -410,6 +414,8 @@ fn titlebar_and_popovers_survive_clock_ticks_ws_updates_and_cross_second_clicks(
         assert_eq!(h.shell.titlebar().minimize_button_node(), Some(min_btn0));
         assert_eq!(h.shell.titlebar().maximize_button_node(), Some(max_btn0));
         assert_eq!(h.shell.titlebar().close_button_node(), Some(close_btn0));
+        assert_eq!(h.shell.statusbar().left_slot_item_nodes(), sb_left_items0);
+        assert_eq!(h.shell.statusbar().left_slot_divider_nodes(), sb_left_divs0);
         assert_eq!(
             h.headless
                 .window(h.win_id)

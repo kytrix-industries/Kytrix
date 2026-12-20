@@ -8,7 +8,7 @@ use config::schema::MAX_PINNED_MARKETS;
 use i18n::{locale::Locale, translate::Translate};
 use kytrix_model::calendar::{
     DayOverrideKind, LocalizedLabel, MarketCalendarState, MarketEvalSnapshot, MarketGroup,
-    MarketSessionKind, format_countdown_seconds, format_local_hhmm,
+    MarketSessionKind, format_countdown_seconds, format_local_hhmm, market_name_i18n_key,
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
@@ -21,11 +21,7 @@ use ui::{
         overlay::{Popover, PopoverHandle},
     },
     interaction::{PopupAlign, PopupPlacement, PopupSide},
-    kit::{
-        context::UiContext,
-        icon::IconName,
-        surface::{Separator, StatusBeacon},
-    },
+    kit::{context::UiContext, icon::IconName, surface::Separator},
     math::{LogicalEdges, LogicalRect, px},
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
@@ -33,7 +29,7 @@ use ui::{
     tree::NodeId,
 };
 
-pub const SESSIONS_POPOVER_WIDTH: f32 = 364.0;
+pub const SESSIONS_POPOVER_WIDTH: f32 = 420.0;
 const STATUSBAR_INSET_X_PX: f32 = 4.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,14 +43,16 @@ pub struct SessionsPopoverInput<'a> {
     pub snapshots: &'a [MarketEvalSnapshot],
     pub utc_clock: &'a str,
     pub pinned_mics: &'a [SmolStr],
+    pub pinned_gen: u64,
+    pub eval_gen: u64,
     pub tr: &'a Translate,
     pub animate_enter: bool,
 }
 
 struct MarketRowNodes {
+    row_node: NodeId,
     snap_idx: usize,
     mic: SmolStr,
-    beacon_node: NodeId,
     status_badge: BadgeHandle,
     override_slot: NodeId,
     override_badge: Option<BadgeHandle>,
@@ -78,6 +76,10 @@ struct SessionsPopoverBody {
     locale: Locale,
     calendar_gen: u64,
     last_viewport_h: i32,
+    header_pin_count_badge: BadgeHandle,
+    last_pinned_count: usize,
+    last_pinned_gen: u64,
+    last_eval_gen: u64,
     utc_node: NodeId,
     last_utc_clock: SmolStr,
     refresh_btn: IconButtonHandle,
@@ -145,6 +147,16 @@ impl SessionsPopover {
         self.body
             .as_ref()
             .and_then(|b| b.last_any_estimated.then_some(b.degraded_notice_node))
+    }
+
+    pub fn pinned_count_badge_node(&self) -> Option<NodeId> {
+        self.body.as_ref().map(|b| b.header_pin_count_badge.root())
+    }
+
+    pub fn market_row_node(&self, mic: &str) -> Option<NodeId> {
+        self.body
+            .as_ref()
+            .and_then(|b| b.rows.iter().find(|r| r.mic == mic).map(|r| r.row_node))
     }
 
     pub fn dismiss(&mut self, window: &mut Window) -> bool {
@@ -281,6 +293,19 @@ impl SessionsPopover {
 
         let body = self.body.as_mut().expect("alive body");
 
+        if input.eval_gen == body.last_eval_gen
+            && input.pinned_gen == body.last_pinned_gen
+            && input.calendar_state.syncing == body.last_syncing
+            && viewport_h == body.last_viewport_h
+        {
+            if input.utc_clock != body.last_utc_clock {
+                let _ = window.set_text(body.utc_node, input.utc_clock);
+                body.last_utc_clock = SmolStr::new(input.utc_clock);
+                dirty = true;
+            }
+            return dirty;
+        }
+
         if body.last_viewport_h != viewport_h {
             let max_body_h = (viewport_h as f32 - 140.0).max(220.0);
             let _ = window.set_layout_style(
@@ -321,42 +346,78 @@ impl SessionsPopover {
         }
 
         let pin_limit_reached = input.pinned_mics.len() >= MAX_PINNED_MARKETS;
-        let mut any_estimated = false;
+        let eval_changed = input.eval_gen != body.last_eval_gen;
+        let pinned_changed = input.pinned_gen != body.last_pinned_gen;
 
-        for row in &mut body.rows {
-            let Some(snap) = resolve_snapshot(input.snapshots, row.snap_idx, &row.mic) else {
-                continue;
-            };
-            if snap.is_estimated {
-                any_estimated = true;
-            }
-            if patch_market_row(
-                window,
-                theme,
-                row,
-                snap,
-                input.pinned_mics,
-                pin_limit_reached,
-                input.tr,
-            ) {
+        if pinned_changed || eval_changed {
+            let pinned_count = input.pinned_mics.len();
+            if pinned_count != body.last_pinned_count {
+                body.header_pin_count_badge.set_content(
+                    window,
+                    format_smolstr!("{pinned_count}/{MAX_PINNED_MARKETS}"),
+                    BadgeTone::Neutral,
+                    theme,
+                );
+                body.last_pinned_count = pinned_count;
                 dirty = true;
             }
         }
 
-        if any_estimated != body.last_any_estimated {
-            let _ = window.set_layout_style(
-                body.degraded_slot,
-                if any_estimated {
-                    LayoutStyle::default()
-                        .row()
-                        .width_percent(1.0)
-                        .align_center()
-                } else {
-                    LayoutStyle::default().display_none()
-                },
-            );
-            body.last_any_estimated = any_estimated;
-            dirty = true;
+        if !eval_changed && pinned_changed {
+            for row in &mut body.rows {
+                if patch_row_pin_button(
+                    window,
+                    theme,
+                    row,
+                    input.pinned_mics,
+                    pin_limit_reached,
+                    input.tr,
+                ) {
+                    dirty = true;
+                }
+            }
+            body.last_pinned_gen = input.pinned_gen;
+        } else if eval_changed {
+            let mut any_estimated = false;
+
+            for row in &mut body.rows {
+                let Some(snap) = resolve_snapshot(input.snapshots, row.snap_idx, &row.mic) else {
+                    continue;
+                };
+                if snap.is_estimated {
+                    any_estimated = true;
+                }
+                if patch_market_row(
+                    window,
+                    theme,
+                    row,
+                    snap,
+                    input.pinned_mics,
+                    pin_limit_reached,
+                    input.tr,
+                ) {
+                    dirty = true;
+                }
+            }
+
+            if any_estimated != body.last_any_estimated {
+                let _ = window.set_layout_style(
+                    body.degraded_slot,
+                    if any_estimated {
+                        LayoutStyle::default()
+                            .row()
+                            .width_percent(1.0)
+                            .align_center()
+                    } else {
+                        LayoutStyle::default().display_none()
+                    },
+                );
+                body.last_any_estimated = any_estimated;
+                dirty = true;
+            }
+
+            body.last_eval_gen = input.eval_gen;
+            body.last_pinned_gen = input.pinned_gen;
         }
 
         dirty
@@ -376,6 +437,29 @@ fn resolve_snapshot<'a>(
     snapshots.iter().find(|s| s.mic == *mic)
 }
 
+fn patch_row_pin_button(
+    window: &mut Window,
+    theme: &Arc<Theme>,
+    row: &mut MarketRowNodes,
+    pinned_mics: &[SmolStr],
+    pin_limit_reached: bool,
+    tr: &Translate,
+) -> bool {
+    let pinned = pinned_mics.contains(&row.mic);
+    let pin_disabled = !pinned && pin_limit_reached;
+    if pinned == row.last_pinned && pin_disabled == row.last_pin_disabled {
+        return false;
+    }
+    let (icon, tip) = pin_button_spec(pinned, pin_disabled, tr);
+    row.pin_btn.set_icon(window, icon, theme);
+    row.pin_btn.set_disabled(window, pin_disabled, theme);
+    window.set_tooltip(row.pin_btn.button(), Some(tip.clone()));
+    window.set_a11y_label(row.pin_btn.button(), tip);
+    row.last_pinned = pinned;
+    row.last_pin_disabled = pin_disabled;
+    true
+}
+
 fn patch_market_row(
     window: &mut Window,
     theme: &Arc<Theme>,
@@ -389,12 +473,6 @@ fn patch_market_row(
     let mut mutated = false;
 
     if snap.status != row.last_status {
-        let (dot_color, glow) = session_dot_color(snap.status, theme);
-        StatusBeacon::new(dot_color)
-            .diameter(px(7.0))
-            .radius(2.3)
-            .glow_scale(if glow { 0.60 } else { 0.0 })
-            .update_node(window, theme, row.beacon_node);
         row.status_badge.set_content(
             window,
             tr.text(snap.status.i18n_key()),
@@ -486,17 +564,7 @@ fn patch_market_row(
         row.last_countdown_key = next_cd_key;
     }
 
-    let pinned = pinned_mics.contains(&row.mic);
-    let pin_disabled = !pinned && pin_limit_reached;
-    if pinned != row.last_pinned || pin_disabled != row.last_pin_disabled {
-        let (icon, tip) = pin_button_spec(pinned, pin_disabled, tr);
-        row.pin_btn.set_icon(window, icon, theme);
-        row.pin_btn.set_active(window, pinned, theme);
-        row.pin_btn.set_disabled(window, pin_disabled, theme);
-        window.set_tooltip(row.pin_btn.button(), Some(tip.clone()));
-        window.set_a11y_label(row.pin_btn.button(), tip);
-        row.last_pinned = pinned;
-        row.last_pin_disabled = pin_disabled;
+    if patch_row_pin_button(window, theme, row, pinned_mics, pin_limit_reached, tr) {
         mutated = true;
     }
 
@@ -526,17 +594,33 @@ fn mount_sessions_popover_body(
             .flex_shrink(0.0),
         VisualStyle::default(),
     );
+    let header_left = ctx.mount_box(
+        header,
+        LayoutStyle::default()
+            .row()
+            .align_center()
+            .gap(sp.xs, px(0.0))
+            .flex_grow(1.0)
+            .min_width(px(0.0)),
+        VisualStyle::default(),
+    );
     let title_style = theme
         .text_style(TextRole::SectionTitle, p.text_primary)
         .with_wrap(TextWrap::NoWrap)
         .with_overflow(TextOverflow::Ellipsis)
         .with_max_lines(Some(1));
     ctx.mount_text_styled(
-        header,
+        header_left,
         tr.text("shell.market_hours.title"),
         title_style,
         LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
     );
+    let pinned_count = input.pinned_mics.len();
+    let header_pin_count_badge = Badge::new(format_smolstr!("{pinned_count}/{MAX_PINNED_MARKETS}"))
+        .leading_icon(IconName::Pin)
+        .tone(BadgeTone::Neutral)
+        .tabular(true)
+        .mount(ctx, header_left);
 
     let header_right = ctx.mount_box(
         header,
@@ -670,6 +754,10 @@ fn mount_sessions_popover_body(
         locale: tr.locale(),
         calendar_gen: input.calendar_state.generation,
         last_viewport_h: viewport_h,
+        header_pin_count_badge,
+        last_pinned_count: pinned_count,
+        last_pinned_gen: input.pinned_gen,
+        last_eval_gen: input.eval_gen,
         utc_node,
         last_utc_clock: SmolStr::new(input.utc_clock),
         refresh_btn,
@@ -729,48 +817,24 @@ fn mount_market_row(
         VisualStyle::default(),
     );
 
-    let (dot_color, glow) = session_dot_color(snap.status, &theme);
-    let beacon_node = StatusBeacon::new(dot_color)
-        .diameter(px(7.0))
-        .radius(2.3)
-        .glow_scale(if glow { 0.60 } else { 0.0 })
+    Badge::new(snap.mic.clone())
+        .tone(BadgeTone::Neutral)
+        .tabular(false)
         .mount(ctx, top_left);
 
-    let name_style = theme
-        .text_style(TextRole::ControlLabel, p.text_primary)
-        .with_wrap(TextWrap::NoWrap)
-        .with_overflow(TextOverflow::Ellipsis)
-        .with_max_lines(Some(1));
-    ctx.mount_text_styled(
-        top_left,
-        SmolStr::new(snap.name.pick(is_zh)),
-        name_style,
-        LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
-    );
-
-    let (override_slot, override_badge) = if let Some(kind) = snap.override_kind {
-        let slot = ctx.mount_box(
+    if let Some(name_key) = market_name_i18n_key(snap.mic.as_str()) {
+        let name_style = theme
+            .text_style(TextRole::ControlLabel, p.text_primary)
+            .with_wrap(TextWrap::NoWrap)
+            .with_overflow(TextOverflow::Ellipsis)
+            .with_max_lines(Some(1));
+        ctx.mount_text_styled(
             top_left,
-            LayoutStyle::default().row().align_center().flex_shrink(0.0),
-            VisualStyle::default(),
+            tr.text(name_key),
+            name_style,
+            LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
         );
-        let badge = Badge::new(tr.text(kind.i18n_key()))
-            .tone(override_badge_tone(kind))
-            .mount(ctx, slot);
-        let tip = snap
-            .override_reason
-            .as_ref()
-            .map(|r| SmolStr::new(r.pick(is_zh)));
-        ctx.window.set_tooltip(badge.root(), tip);
-        (slot, Some(badge))
-    } else {
-        let slot = ctx.mount_box(
-            top_left,
-            LayoutStyle::default().display_none(),
-            VisualStyle::default(),
-        );
-        (slot, None)
-    };
+    }
 
     let top_right = ctx.mount_box(
         top,
@@ -794,7 +858,6 @@ fn mount_market_row(
     let pin_btn = IconButton::new(pin_icon, pin_tip.clone())
         .size(ControlSize::Xs)
         .style(IconButtonStyle::TintOnly)
-        .active(pinned)
         .disabled(pin_disabled)
         .tooltip(pin_tip)
         .mount_with(ctx, top_right, move || {
@@ -814,15 +877,50 @@ fn mount_market_row(
         VisualStyle::default(),
     );
 
+    let bottom_left = ctx.mount_box(
+        bottom,
+        LayoutStyle::default()
+            .row()
+            .align_center()
+            .gap(sp.xs, px(0.0))
+            .flex_shrink(1.0)
+            .min_width(px(0.0)),
+        VisualStyle::default(),
+    );
+
     let local_time_style = theme
         .text_style(TextRole::NumericCompact, p.text_secondary)
         .with_wrap(TextWrap::NoWrap);
     let local_time_node = ctx.mount_text_styled(
-        bottom,
+        bottom_left,
         format_local_time_tz(snap),
         local_time_style,
         LayoutStyle::default().flex_shrink(0.0),
     );
+
+    let (override_slot, override_badge) = if let Some(kind) = snap.override_kind {
+        let slot = ctx.mount_box(
+            bottom_left,
+            LayoutStyle::default().row().align_center().flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+        let badge = Badge::new(tr.text(kind.i18n_key()))
+            .tone(override_badge_tone(kind))
+            .mount(ctx, slot);
+        let tip = snap
+            .override_reason
+            .as_ref()
+            .map(|r| SmolStr::new(r.pick(is_zh)));
+        ctx.window.set_tooltip(badge.root(), tip);
+        (slot, Some(badge))
+    } else {
+        let slot = ctx.mount_box(
+            bottom_left,
+            LayoutStyle::default().display_none(),
+            VisualStyle::default(),
+        );
+        (slot, None)
+    };
 
     let countdown_key_val = countdown_key(snap);
     let countdown_text = format_row_countdown(snap, tr);
@@ -842,9 +940,9 @@ fn mount_market_row(
     );
 
     MarketRowNodes {
+        row_node: row,
         snap_idx,
         mic: snap.mic.clone(),
-        beacon_node,
         status_badge,
         override_slot,
         override_badge,
@@ -866,17 +964,17 @@ fn mount_market_row(
 
 fn pin_button_spec(pinned: bool, pin_disabled: bool, tr: &Translate) -> (IconName, SmolStr) {
     if pinned {
-        (IconName::Pin, tr.text("shell.market_hours.unpin_tooltip"))
-    } else if pin_disabled {
         (
             IconName::PinSlash,
+            tr.text("shell.market_hours.unpin_tooltip"),
+        )
+    } else if pin_disabled {
+        (
+            IconName::Pin,
             tr.text("shell.market_hours.pin_limit_tooltip"),
         )
     } else {
-        (
-            IconName::PinSlash,
-            tr.text("shell.market_hours.pin_tooltip"),
-        )
+        (IconName::Pin, tr.text("shell.market_hours.pin_tooltip"))
     }
 }
 
@@ -899,25 +997,23 @@ fn format_row_countdown(snap: &MarketEvalSnapshot, tr: &Translate) -> SmolStr {
     tr.format(next_status.next_i18n_key(), &[("time", &time_str)])
 }
 
-pub fn session_dot_color(status: MarketSessionKind, theme: &Theme) -> (Color, bool) {
+pub fn session_status_color(status: MarketSessionKind, theme: &Theme) -> Color {
     let p = theme.palette;
     match status {
-        MarketSessionKind::Open => (p.success, true),
-        MarketSessionKind::Pre
-        | MarketSessionKind::Post
-        | MarketSessionKind::Overnight
-        | MarketSessionKind::Lunch => (p.warning, true),
-        MarketSessionKind::Closed => (p.text_muted, false),
+        MarketSessionKind::Open => p.success,
+        MarketSessionKind::Pre | MarketSessionKind::Post | MarketSessionKind::Overnight => p.info,
+        MarketSessionKind::Lunch => p.warning,
+        MarketSessionKind::Closed => p.text_muted,
     }
 }
 
 const fn session_badge_tone(status: MarketSessionKind) -> BadgeTone {
     match status {
         MarketSessionKind::Open => BadgeTone::Success,
-        MarketSessionKind::Pre
-        | MarketSessionKind::Post
-        | MarketSessionKind::Overnight
-        | MarketSessionKind::Lunch => BadgeTone::Warning,
+        MarketSessionKind::Pre | MarketSessionKind::Post | MarketSessionKind::Overnight => {
+            BadgeTone::Info
+        }
+        MarketSessionKind::Lunch => BadgeTone::Warning,
         MarketSessionKind::Closed => BadgeTone::Neutral,
     }
 }

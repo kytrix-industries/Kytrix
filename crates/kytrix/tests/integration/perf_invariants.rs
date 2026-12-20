@@ -3220,6 +3220,32 @@ fn kytrix_sessions_popover_1hz_tick_and_minute_rollover_zero_node_churn_and_scro
         .statusbar()
         .sessions_utc_node()
         .expect("sessions utc node");
+    let badge0 = h
+        .shell
+        .statusbar()
+        .sessions_pinned_count_badge_node()
+        .expect("sessions pinned count badge");
+
+    let all_mics = [
+        "XNYS", "XNAS", "XLON", "XETR", "XPAR", "XTKS", "XHKG", "XSHG", "XSES", "XKRX", "XASX",
+        "XCME", "FX",
+    ];
+    let rows0: Vec<_> = all_mics
+        .iter()
+        .map(|mic| {
+            (
+                *mic,
+                h.shell
+                    .statusbar()
+                    .sessions_market_row_node(mic)
+                    .expect("row node"),
+                h.shell
+                    .statusbar()
+                    .sessions_pin_button_node(mic)
+                    .expect("pin btn node"),
+            )
+        })
+        .collect();
 
     let scrolled = {
         let win = h.headless.window_mut(h.win_id).expect("win");
@@ -3233,39 +3259,88 @@ fn kytrix_sessions_popover_1hz_tick_and_minute_rollover_zero_node_churn_and_scro
     let scroll0 = h.headless.window(h.win_id).expect("win").scroll_offset(vp0);
     assert!(scroll0.y.0 > 10.0);
 
+    let subtree_node_count = |win: &ui::app::Window, root: ui::tree::NodeId| -> usize {
+        let mut stack = vec![root];
+        let mut count = 0usize;
+        while let Some(node) = stack.pop() {
+            count += 1;
+            stack.extend(win.children(node));
+        }
+        count
+    };
+
     let baseline_nodes = h.headless.window(h.win_id).expect("win").live_node_count();
+    let baseline_card_nodes = subtree_node_count(h.headless.window(h.win_id).expect("win"), card0);
+
+    let assert_identity_preserved =
+        |h: &TestHarness, expected_utc: &str, expected_badge: &str, expected_total_nodes: usize| {
+            let win = h.headless.window(h.win_id).expect("win");
+            assert_eq!(h.shell.statusbar().active_card_node(), Some(card0));
+            assert_eq!(h.shell.statusbar().sessions_scroll_viewport(), Some(vp0));
+            assert_eq!(h.shell.statusbar().sessions_utc_node(), Some(utc0));
+            assert_eq!(
+                h.shell.statusbar().sessions_pinned_count_badge_node(),
+                Some(badge0)
+            );
+            for &(mic, row_id, pin_id) in &rows0 {
+                assert_eq!(
+                    h.shell.statusbar().sessions_market_row_node(mic),
+                    Some(row_id)
+                );
+                assert_eq!(
+                    h.shell.statusbar().sessions_pin_button_node(mic),
+                    Some(pin_id)
+                );
+            }
+            assert_eq!(win.scroll_offset(vp0), scroll0);
+            assert_eq!(subtree_node_count(win, card0), baseline_card_nodes);
+            assert_eq!(win.live_node_count(), expected_total_nodes);
+            assert_eq!(
+                win.text_content(utc0).expect("utc text").text.as_str(),
+                expected_utc
+            );
+            assert_eq!(
+                win.text_content(win.children(badge0)[1])
+                    .expect("badge text")
+                    .text
+                    .as_str(),
+                expected_badge
+            );
+        };
 
     for sec in 51..=59 {
         let ts: Timestamp = format!("2026-07-15T13:29:{sec:02}Z").parse().expect("ts");
         h.set_clock(ts);
         h.step_ms(16.0);
-        let win = h.headless.window(h.win_id).expect("win");
-        assert_eq!(h.shell.statusbar().active_card_node(), Some(card0));
-        assert_eq!(h.shell.statusbar().sessions_scroll_viewport(), Some(vp0));
-        assert_eq!(h.shell.statusbar().sessions_utc_node(), Some(utc0));
-        assert_eq!(win.scroll_offset(vp0), scroll0);
-        assert_eq!(win.live_node_count(), baseline_nodes);
-        assert_eq!(
-            win.text_content(utc0).expect("utc text").text.as_str(),
-            format!("UTC 13:29:{sec:02}")
+        assert_identity_preserved(&h, &format!("UTC 13:29:{sec:02}"), "4/5", baseline_nodes);
+    }
+
+    for (min, sec) in [(30, 0), (30, 1), (31, 0), (31, 1), (32, 0), (33, 0)] {
+        let ts: Timestamp = format!("2026-07-15T13:{min:02}:{sec:02}Z")
+            .parse()
+            .expect("ts");
+        h.set_clock(ts);
+        h.step_ms(16.0);
+        assert_identity_preserved(
+            &h,
+            &format!("UTC 13:{min:02}:{sec:02}"),
+            "4/5",
+            baseline_nodes,
         );
     }
 
-    for min in 30..=35 {
-        let ts: Timestamp = format!("2026-07-15T13:{min:02}:00Z").parse().expect("ts");
-        h.set_clock(ts);
-        h.step_ms(16.0);
-        let win = h.headless.window(h.win_id).expect("win");
-        assert_eq!(h.shell.statusbar().active_card_node(), Some(card0));
-        assert_eq!(h.shell.statusbar().sessions_scroll_viewport(), Some(vp0));
-        assert_eq!(h.shell.statusbar().sessions_utc_node(), Some(utc0));
-        assert_eq!(win.scroll_offset(vp0), scroll0);
-        assert_eq!(win.live_node_count(), baseline_nodes);
-        assert_eq!(
-            win.text_content(utc0).expect("utc text").text.as_str(),
-            format!("UTC 13:{min:02}:00")
-        );
-    }
+    let xhkg_pin = h
+        .shell
+        .statusbar()
+        .sessions_pin_button_node("XHKG")
+        .expect("xhkg pin");
+    h.click_node(xhkg_pin);
+    h.step_ms(16.0);
+    assert_identity_preserved(&h, "UTC 13:33:00", "5/5", baseline_nodes + 4);
+
+    h.click_node(xhkg_pin);
+    h.step_ms(16.0);
+    assert_identity_preserved(&h, "UTC 13:33:00", "4/5", baseline_nodes);
 
     for _ in 0..80 {
         h.step_ms(16.6);
@@ -3287,13 +3362,13 @@ fn kytrix_sessions_popover_1hz_tick_and_minute_rollover_zero_node_churn_and_scro
 }
 
 #[test]
-fn kytrix_statusbar_pinned_markets_0_to_4_and_closed_zero_dom_mutations() {
+fn kytrix_statusbar_pinned_markets_0_to_5_and_closed_zero_dom_mutations() {
     let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
     let mut h = TestHarness::build(false, None, fixed);
     h.resize(1280.0, 720.0);
 
     let left_slot = h.shell.statusbar().left_slot_node();
-    let counts: [&[&str]; 9] = [
+    let counts: [&[&str]; 10] = [
         &["XNYS", "XLON", "XSHG", "FX"],
         &["XNYS", "XLON", "XSHG"],
         &["XNYS", "XLON"],
@@ -3303,6 +3378,7 @@ fn kytrix_statusbar_pinned_markets_0_to_4_and_closed_zero_dom_mutations() {
         &["XNYS", "XLON"],
         &["XNYS", "XLON", "XSHG"],
         &["XNYS", "XLON", "XSHG", "FX"],
+        &["XNYS", "XLON", "XSHG", "XHKG", "FX"],
     ];
 
     for mics in counts {
@@ -3317,11 +3393,38 @@ fn kytrix_statusbar_pinned_markets_0_to_4_and_closed_zero_dom_mutations() {
         h.step_ms(16.0);
         let win = h.headless.window(h.win_id).expect("win");
         let children = win.children(left_slot);
+        let items = h.shell.statusbar().left_slot_item_nodes();
+        let divs = h.shell.statusbar().left_slot_divider_nodes();
+        let mut stack = vec![left_slot];
+        let mut chart_count = 0usize;
+        while let Some(node) = stack.pop() {
+            if win.chart_content(node).is_some() {
+                chart_count += 1;
+            }
+            stack.extend(win.children(node));
+        }
+        assert_eq!(chart_count, 0);
         if mics.is_empty() {
+            assert!(items.is_empty());
+            assert!(divs.is_empty());
+            assert!(
+                h.shell
+                    .statusbar()
+                    .left_slot_collapsed_icon_node()
+                    .is_some()
+            );
             assert_eq!(children.len(), 1);
-            assert_eq!(win.a11y_label(children[0]), Some("Global market sessions"));
+            assert_eq!(win.a11y_label(left_slot), Some("Global market sessions"));
         } else {
-            assert_eq!(children.len(), mics.len());
+            assert_eq!(items.len(), mics.len());
+            assert_eq!(divs.len(), mics.len().saturating_sub(1));
+            assert!(
+                h.shell
+                    .statusbar()
+                    .left_slot_collapsed_icon_node()
+                    .is_none()
+            );
+            assert_eq!(children.len(), mics.len() * 2 - 1);
         }
     }
 
@@ -3366,6 +3469,34 @@ fn kytrix_statusbar_pinned_markets_0_to_4_and_closed_zero_dom_mutations() {
 fn kytrix_sessions_popover_no_text_overlap_en_and_zh() {
     let christmas_eve: Timestamp = "2026-12-24T14:30:00Z".parse().expect("ts");
     let mut h = TestHarness::build(false, None, christmas_eve);
+    h.shell
+        .services()
+        .config
+        .update(|cfg: &mut AppConfig| {
+            cfg.pinned_markets = ["XNYS", "XLON", "XSHG", "XHKG", "FX"]
+                .into_iter()
+                .map(SmolStr::new_static)
+                .collect();
+            Ok(())
+        })
+        .expect("set 5 pinned markets");
+    h.step_ms(16.0);
+
+    let english_names = [
+        ("XNYS", "New York Stock Exchange"),
+        ("XNAS", "Nasdaq Stock Market"),
+        ("XLON", "London Stock Exchange"),
+        ("XETR", "Deutsche Börse Xetra"),
+        ("XPAR", "Euronext Paris"),
+        ("XTKS", "Tokyo Stock Exchange"),
+        ("XHKG", "Hong Kong Exchange"),
+        ("XSHG", "Shanghai Stock Exchange"),
+        ("XSES", "Singapore Exchange"),
+        ("XKRX", "Korea Exchange"),
+        ("XASX", "Australian Securities Exchange"),
+        ("XCME", "Chicago Mercantile Exchange"),
+        ("FX", "Global Forex"),
+    ];
 
     for (w, height) in [(1024.0, 640.0), (1280.0, 800.0)] {
         h.resize(w, height);
@@ -3386,7 +3517,45 @@ fn kytrix_sessions_popover_no_text_overlap_en_and_zh() {
                 h.step_ms(16.0);
             }
             assert!(h.shell.statusbar().sessions_popover_open());
-            assert_no_visible_text_overlap(h.headless.window(h.win_id).expect("win"));
+            {
+                let win = h.headless.window(h.win_id).expect("win");
+                assert_no_visible_text_overlap(win);
+                if locale == Locale::En {
+                    let card = h
+                        .shell
+                        .statusbar()
+                        .active_card_node()
+                        .expect("sessions card");
+                    let card_rect = win.node_geometry(card).expect("card geom").world_rect;
+                    for (mic, expected_name) in english_names {
+                        let row = h
+                            .shell
+                            .statusbar()
+                            .sessions_market_row_node(mic)
+                            .expect("market row");
+                        let top = win.children(row)[0];
+                        let top_left = win.children(top)[0];
+                        let name_node = win.children(top_left)[1];
+                        assert_eq!(
+                            win.text_content(name_node)
+                                .expect("name text")
+                                .text
+                                .as_str(),
+                            expected_name
+                        );
+                        let name_rect = win.node_geometry(name_node).expect("name geom").world_rect;
+                        let tl_rect = win.node_geometry(top_left).expect("tl geom").world_rect;
+                        assert!(
+                            name_rect.size.width.0 > 1.0
+                                && name_rect.origin.x.0 + name_rect.size.width.0
+                                    <= tl_rect.origin.x.0 + tl_rect.size.width.0 + 0.5
+                                && name_rect.origin.x.0 + name_rect.size.width.0
+                                    <= card_rect.origin.x.0 + card_rect.size.width.0 + 0.5,
+                            "market `{mic}` name `{expected_name}` clipped or overflowed: name={name_rect:?}, tl={tl_rect:?}"
+                        );
+                    }
+                }
+            }
 
             assert!(h.key_down(KeyCode::Escape, Modifiers::default()));
             for _ in 0..12 {

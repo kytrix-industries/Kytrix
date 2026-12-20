@@ -295,7 +295,7 @@ pub struct TranslationSettings {
     pub download_site: DownloadSite,
 }
 
-pub const MAX_PINNED_MARKETS: usize = 4;
+pub const MAX_PINNED_MARKETS: usize = 5;
 pub const DEFAULT_PINNED_MARKETS: [&str; 4] = ["XNYS", "XLON", "XSHG", "FX"];
 
 pub fn default_pinned_markets() -> Vec<SmolStr> {
