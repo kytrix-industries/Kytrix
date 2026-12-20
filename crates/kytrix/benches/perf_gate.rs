@@ -6,7 +6,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -50,7 +50,7 @@ use kytrix::{
 };
 use kytrix_model::{
     memory::InMemoryKytrixHub,
-    ports::{KytrixAuthService, KytrixDataSource, MediaStore},
+    ports::{KytrixAuthService, KytrixDataSource, MarketCalendarSource, MediaStore},
 };
 use market_model::{
     error::{MarketError, VenueLoadState},
@@ -749,6 +749,7 @@ struct BenchShell {
     market: Arc<InMemoryMarketHub>,
     market_ws_tx: watch::Sender<Arc<[WsConnectionMetrics]>>,
     kytrix_ws_tx: watch::Sender<Option<WsConnectionMetrics>>,
+    clock_sec: Arc<AtomicI64>,
 }
 
 impl BenchShell {
@@ -812,10 +813,14 @@ impl BenchShell {
             watch::channel(Arc::from(Vec::<WsConnectionMetrics>::new()));
         let (kytrix_ws_tx, kytrix_ws_metrics) = watch::channel(None);
         let clock_ts: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+        let clock_sec = Arc::new(AtomicI64::new(clock_ts.as_second()));
+        let clock_reader = Arc::clone(&clock_sec);
 
         let services = ShellServices {
             runtime: handle,
-            clock: Arc::new(move || clock_ts),
+            clock: Arc::new(move || {
+                Timestamp::from_second(clock_reader.load(Ordering::Relaxed)).expect("ts")
+            }),
             local_time_zone: TimeZone::UTC,
             config,
             config_recovery,
@@ -829,6 +834,7 @@ impl BenchShell {
             auth: Arc::clone(&kytrix) as Arc<dyn KytrixAuthService>,
             kytrix_data: Arc::clone(&kytrix) as Arc<dyn KytrixDataSource>,
             media_store: Arc::clone(&kytrix) as Arc<dyn MediaStore>,
+            market_calendar: Arc::clone(&kytrix) as Arc<dyn MarketCalendarSource>,
             downloads,
             updater,
             ai_translator,
@@ -862,6 +868,7 @@ impl BenchShell {
             market,
             market_ws_tx,
             kytrix_ws_tx,
+            clock_sec,
         }
     }
 
@@ -1092,6 +1099,114 @@ fn main() {
         },
     );
     assert!(bench_shell.shell.statusbar().connection_popover_open());
+    bench_shell.shell.statusbar_mut().close_popovers();
+    {
+        let win = bench_shell
+            .headless
+            .window_mut(bench_shell.win_id)
+            .expect("win");
+        let _ = bench_shell.shell.statusbar_mut().sync(win, &theme, &tr);
+    }
+    bench_shell.pump_idle();
+
+    let sessions_rounds = if cfg!(debug_assertions) { 3 } else { 15 };
+    suite.measure_probe_us("kytrix_sessions_popover_open_sync_us", 350.0, || {
+        let mut samples = Vec::with_capacity(sessions_rounds);
+        for r in 0..sessions_rounds {
+            bench_shell.shell.statusbar_mut().close_popovers();
+            {
+                let win = bench_shell
+                    .headless
+                    .window_mut(bench_shell.win_id)
+                    .expect("win");
+                let _ = bench_shell.shell.statusbar_mut().sync(win, &theme, &tr);
+            }
+            for _ in 0..16 {
+                let _ = bench_shell.headless.step_window(bench_shell.win_id, 20.0);
+            }
+            let t0 = Instant::now();
+            bench_shell.shell.statusbar_mut().toggle_sessions_popover();
+            let dirty = {
+                let win = bench_shell
+                    .headless
+                    .window_mut(bench_shell.win_id)
+                    .expect("win");
+                bench_shell.shell.statusbar_mut().sync(win, &theme, &tr)
+            };
+            let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+            black_box(dirty);
+            if r >= 2 || sessions_rounds <= 3 {
+                samples.push(elapsed_us);
+            }
+        }
+        bench_shell.shell.statusbar_mut().close_popovers();
+        {
+            let win = bench_shell
+                .headless
+                .window_mut(bench_shell.win_id)
+                .expect("win");
+            let _ = bench_shell.shell.statusbar_mut().sync(win, &theme, &tr);
+        }
+        bench_shell.pump_idle();
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    });
+
+    bench_shell.shell.statusbar_mut().toggle_sessions_popover();
+    {
+        let win = bench_shell
+            .headless
+            .window_mut(bench_shell.win_id)
+            .expect("win");
+        let _ = bench_shell.shell.statusbar_mut().sync(win, &theme, &tr);
+    }
+    bench_shell.pump_idle();
+    assert!(bench_shell.shell.statusbar().sessions_popover_open());
+
+    let base_clock_sec = bench_shell.clock_sec.load(Ordering::Relaxed);
+    let mut tick_sec_offset = 0i64;
+    suite.measure_batched_us(
+        "kytrix_sessions_popover_open_1hz_tick_us",
+        10,
+        81,
+        20.0,
+        || {
+            tick_sec_offset = (tick_sec_offset + 1) % 50;
+            bench_shell
+                .clock_sec
+                .store(base_clock_sec + tick_sec_offset, Ordering::Relaxed);
+            let win = bench_shell
+                .headless
+                .window_mut(bench_shell.win_id)
+                .expect("win");
+            let dirty = bench_shell.shell.statusbar_mut().sync(win, &theme, &tr);
+            black_box(dirty);
+        },
+    );
+
+    let mut rollover_min_idx = 0i64;
+    suite.measure_batched_us(
+        "kytrix_sessions_popover_minute_rollover_patch_us",
+        10,
+        81,
+        60.0,
+        || {
+            rollover_min_idx = (rollover_min_idx + 1) % 30;
+            bench_shell
+                .clock_sec
+                .store(base_clock_sec + rollover_min_idx * 60, Ordering::Relaxed);
+            let win = bench_shell
+                .headless
+                .window_mut(bench_shell.win_id)
+                .expect("win");
+            let dirty = bench_shell.shell.statusbar_mut().sync(win, &theme, &tr);
+            black_box(dirty);
+        },
+    );
+
+    bench_shell
+        .clock_sec
+        .store(base_clock_sec, Ordering::Relaxed);
     bench_shell.shell.statusbar_mut().close_popovers();
     {
         let win = bench_shell

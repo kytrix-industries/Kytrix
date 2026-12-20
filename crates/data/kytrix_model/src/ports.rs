@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use bytes::Bytes;
 use data_core::{download::BoxFuture, stream::DataStream};
 use smol_str::SmolStr;
@@ -5,6 +7,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    calendar::MarketCalendarState,
     domains::{
         CalendarDate, CryptoEtfSnapshot, EconomicCalendarDetail, EconomicCalendarRange,
         EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexQuote, MarketIndicesCatalog,
@@ -114,4 +117,10 @@ pub trait MediaStore: Send + Sync {
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Bytes, KytrixError>>;
     fn evict<'a>(&'a self, url: &'a str) -> BoxFuture<'a, ()>;
+}
+
+pub trait MarketCalendarSource: Send + Sync {
+    fn current(&self) -> Arc<MarketCalendarState>;
+    fn subscribe(&self) -> watch::Receiver<Arc<MarketCalendarState>>;
+    fn refresh_now(&self);
 }

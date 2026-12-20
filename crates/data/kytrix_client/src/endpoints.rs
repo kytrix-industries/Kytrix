@@ -17,6 +17,7 @@ pub struct KytrixEndpoints {
     pub account_origin: Url,
     pub api_origin: Url,
     pub ws_url: Url,
+    pub static_origin: Url,
 }
 
 impl KytrixEndpoints {
@@ -31,7 +32,13 @@ impl KytrixEndpoints {
         let account = std::env::var("KYTRIX_ACCOUNT_ORIGIN").ok();
         let api = std::env::var("KYTRIX_API_ORIGIN").ok();
         let ws = std::env::var("KYTRIX_WS_URL").ok();
-        Self::development_with_overrides(account.as_deref(), api.as_deref(), ws.as_deref())
+        let static_origin = std::env::var("KYTRIX_STATIC_ORIGIN").ok();
+        Self::development_with_overrides(
+            account.as_deref(),
+            api.as_deref(),
+            ws.as_deref(),
+            static_origin.as_deref(),
+        )
     }
 
     pub fn production_defaults() -> Self {
@@ -40,6 +47,8 @@ impl KytrixEndpoints {
                 .expect("valid production account origin"),
             api_origin: Url::parse("https://api.kytrix.xyz").expect("valid production api origin"),
             ws_url: Url::parse("wss://api.kytrix.xyz/ws").expect("valid production ws url"),
+            static_origin: Url::parse("https://static.kytrix.xyz")
+                .expect("valid production static origin"),
         }
     }
 
@@ -47,12 +56,20 @@ impl KytrixEndpoints {
         account_origin: Option<&str>,
         api_origin: Option<&str>,
         ws_url: Option<&str>,
+        static_origin: Option<&str>,
     ) -> Self {
         Self {
             account_origin: parse_override_url(account_origin, "http://localhost:8080"),
             api_origin: parse_override_url(api_origin, "http://localhost:8080"),
             ws_url: parse_override_url(ws_url, "ws://localhost:8080/ws"),
+            static_origin: parse_override_url(static_origin, "http://localhost:8080"),
         }
+    }
+
+    pub fn market_calendar_url(&self) -> Url {
+        self.static_origin
+            .join("/calendar/v1/calendar.json")
+            .expect("valid market calendar url")
     }
 
     pub fn account_portal_url(&self) -> &str {

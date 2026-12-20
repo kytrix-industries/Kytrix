@@ -295,7 +295,43 @@ pub struct TranslationSettings {
     pub download_site: DownloadSite,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub const MAX_PINNED_MARKETS: usize = 4;
+pub const DEFAULT_PINNED_MARKETS: [&str; 4] = ["XNYS", "XLON", "XSHG", "FX"];
+
+pub fn default_pinned_markets() -> Vec<SmolStr> {
+    DEFAULT_PINNED_MARKETS
+        .into_iter()
+        .map(SmolStr::new_static)
+        .collect()
+}
+
+pub fn is_valid_market_mic(mic: &str) -> bool {
+    !mic.is_empty()
+        && mic.len() <= 16
+        && mic
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+pub fn validate_pinned_markets(mics: &[SmolStr]) -> Result<(), ConfigError> {
+    if mics.len() > MAX_PINNED_MARKETS {
+        return Err(ConfigError::TooManyPinnedMarkets {
+            actual: mics.len(),
+            max: MAX_PINNED_MARKETS,
+        });
+    }
+    for (idx, mic) in mics.iter().enumerate() {
+        if !is_valid_market_mic(mic.as_str()) {
+            return Err(ConfigError::InvalidMarketMic { mic: mic.clone() });
+        }
+        if mics[..idx].iter().any(|prev| prev == mic) {
+            return Err(ConfigError::DuplicatePinnedMarket { mic: mic.clone() });
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub market_color_scheme: MarketColorScheme,
@@ -307,4 +343,31 @@ pub struct AppConfig {
     pub network: NetworkSettings,
     pub venues: VenueSettings,
     pub translation: TranslationSettings,
+    #[serde(default = "default_pinned_markets")]
+    pub pinned_markets: Vec<SmolStr>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            market_color_scheme: MarketColorScheme::default(),
+            reduce_motion: false,
+            locale: Locale::default(),
+            data_time_zone: DataTimeZone::default(),
+            account: None,
+            avatar: None,
+            network: NetworkSettings::default(),
+            venues: VenueSettings::default(),
+            translation: TranslationSettings::default(),
+            pinned_markets: default_pinned_markets(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.network.validate()?;
+        validate_pinned_markets(&self.pinned_markets)?;
+        Ok(())
+    }
 }

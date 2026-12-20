@@ -5,7 +5,12 @@ use std::{
 };
 
 use data_core::time::UnixMillis;
+use jiff::Timestamp;
 use kytrix_client::{
+    publish::{
+        envelope::{CALENDAR_ARTIFACT_PATH, open_signed_envelope},
+        keyring::PublishKeyring,
+    },
     wire::{
         codec::{decode_server_frame_with, encode_client_frame_into, encode_server_frame_into},
         schema as wire,
@@ -15,7 +20,10 @@ use kytrix_client::{
         replay_cache::ReplayCache,
     },
 };
-use kytrix_model::domains::{ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate};
+use kytrix_model::{
+    calendar::{CompiledMarketCalendar, MarketCalendarDocument},
+    domains::{ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate},
+};
 use smol_str::SmolStr;
 
 struct PerfMetric {
@@ -717,6 +725,64 @@ fn main() {
             };
             let model = decode_economic_calendar_detail(detail).unwrap();
             black_box(model);
+        },
+    );
+
+    let baseline_bytes = include_bytes!("../assets/market_calendar_baseline.json");
+    let keyring = PublishKeyring::production_default();
+    suite.measure_batched_us(
+        "kytrix_publish_p256_open_calendar_envelope_us",
+        16,
+        32,
+        600.0,
+        || {
+            let opened = open_signed_envelope::<MarketCalendarDocument>(
+                black_box(baseline_bytes),
+                CALENDAR_ARTIFACT_PATH,
+                0,
+                black_box(&keyring),
+            )
+            .unwrap();
+            black_box(opened);
+        },
+    );
+
+    let opened_cal = open_signed_envelope::<MarketCalendarDocument>(
+        baseline_bytes,
+        CALENDAR_ARTIFACT_PATH,
+        0,
+        &keyring,
+    )
+    .unwrap();
+    let compiled_cal = CompiledMarketCalendar::compile(opened_cal.revision, opened_cal.payload)
+        .expect("baseline calendar compiles");
+    let eval_now = Timestamp::from_second(1_797_782_400).unwrap();
+    let mut eval_all_out = Vec::with_capacity(compiled_cal.market_count());
+    suite.measure_batched_us("kytrix_calendar_eval_12_markets_us", 64, 48, 15.0, || {
+        compiled_cal.evaluate_all_into(black_box(eval_now), &mut eval_all_out);
+        black_box(&eval_all_out);
+    });
+
+    let pinned_mics = [
+        SmolStr::new_static("XNYS"),
+        SmolStr::new_static("XLON"),
+        SmolStr::new_static("XSHG"),
+        SmolStr::new_static("FX"),
+    ];
+    let mut pinned_out = Default::default();
+    let _ = compiled_cal.evaluate_pinned_into(&pinned_mics, eval_now, &mut pinned_out);
+    suite.measure_batched_us(
+        "kytrix_calendar_eval_4_pinned_fast_path_us",
+        64,
+        48,
+        5.0,
+        || {
+            let next_ts = compiled_cal.evaluate_pinned_into(
+                black_box(&pinned_mics),
+                black_box(eval_now),
+                &mut pinned_out,
+            );
+            black_box((next_ts, &pinned_out));
         },
     );
 

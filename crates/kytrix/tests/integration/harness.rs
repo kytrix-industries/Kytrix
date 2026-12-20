@@ -30,7 +30,7 @@ use kytrix::{
 };
 use kytrix_model::{
     memory::InMemoryKytrixHub,
-    ports::{KytrixAuthService, KytrixDataSource, MediaStore},
+    ports::{KytrixAuthService, KytrixDataSource, MarketCalendarSource, MediaStore},
 };
 use market_model::{
     error::{MarketError, VenueLoadState},
@@ -464,6 +464,7 @@ impl TestHarness {
             auth: Arc::clone(&kytrix) as Arc<dyn KytrixAuthService>,
             kytrix_data: Arc::clone(&kytrix) as Arc<dyn KytrixDataSource>,
             media_store: Arc::clone(&kytrix) as Arc<dyn MediaStore>,
+            market_calendar: Arc::clone(&kytrix) as Arc<dyn MarketCalendarSource>,
             downloads: Arc::clone(&downloads) as Arc<dyn DownloadManager>,
             updater,
             ai_translator,

@@ -272,7 +272,7 @@ serde-saphyr = { version = "2.1.1", default-features = false, features = [
     "deserialize",
     "serde_derived_types",
 ] }
-serde_json = "1.0.154"
+serde_json = { version = "1.0.154", features = ["raw_value"] }
 sha1 = "0.11.0"
 sha2 = "0.11.1"
 skrifa = "0.44.0"

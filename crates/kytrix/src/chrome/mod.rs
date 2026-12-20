@@ -1,6 +1,7 @@
 pub mod backdrop;
 pub mod connection_center;
 pub mod credentials_modal;
+pub mod sessions_popover;
 pub mod statusbar;
 pub mod titlebar;
 pub mod workspace_popover;

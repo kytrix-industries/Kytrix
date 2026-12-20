@@ -143,6 +143,8 @@ pub struct FakeServerState {
     pub default_expires_in: u64,
     pub token_responses: VecDeque<FakeHttpReply>,
     pub handoff_responses: VecDeque<FakeHttpReply>,
+    pub calendar_responses: VecDeque<FakeHttpReply>,
+    pub calendar_if_none_match: Vec<Option<String>>,
     pub media_routes: AHashMap<SmolStr, FakeHttpReply>,
     pub revoke_requests: Vec<SmolStr>,
     pub token_requests: Vec<RecordedHttpRequest>,
@@ -166,6 +168,8 @@ impl Default for FakeServerState {
             default_expires_in: 600,
             token_responses: VecDeque::new(),
             handoff_responses: VecDeque::new(),
+            calendar_responses: VecDeque::new(),
+            calendar_if_none_match: Vec::new(),
             media_routes: AHashMap::new(),
             revoke_requests: Vec::new(),
             token_requests: Vec::new(),
@@ -379,6 +383,8 @@ impl FakeKytrixServer {
             api_origin: Url::parse(&format!("http://{}", self.http_addr))
                 .expect("valid fake api origin"),
             ws_url: Url::parse(&format!("ws://{}/ws", self.ws_addr)).expect("valid fake ws url"),
+            static_origin: Url::parse(&format!("http://{}", self.http_addr))
+                .expect("valid fake static origin"),
         }
     }
 
@@ -443,6 +449,11 @@ async fn handle_http(
         .get(http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+    let if_none_match = req
+        .headers()
+        .get(http::header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let body = collect_body(req.into_body()).await;
 
     let reply = match path.as_str() {
@@ -492,6 +503,17 @@ async fn handle_http(
                 };
                 let json = serde_json::to_vec(&payload).expect("valid handoff json");
                 FakeHttpReply::ok_json(json)
+            }
+        }
+        "/calendar/v1/calendar.json" => {
+            let mut st = state.lock();
+            st.calendar_if_none_match.push(if_none_match);
+            if let Some(scripted) = st.calendar_responses.pop_front() {
+                scripted
+            } else if let Some(mapped) = st.media_routes.get(path.as_str()).cloned() {
+                mapped
+            } else {
+                FakeHttpReply::status_body(StatusCode::NOT_FOUND, Bytes::new())
             }
         }
         other => {

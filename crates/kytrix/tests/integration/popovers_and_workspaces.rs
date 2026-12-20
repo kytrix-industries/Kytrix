@@ -367,7 +367,7 @@ fn titlebar_and_popovers_survive_clock_ticks_ws_updates_and_cross_second_clicks(
         .expect("win")
         .children(h.shell.statusbar().left_slot_node())
         .to_vec();
-    assert_eq!(sb_left_children0.len(), 3);
+    assert_eq!(sb_left_children0.len(), 4);
 
     let send_ws = |h: &TestHarness, rtt_ms: u32| {
         let updated_at = UnixMillis::new(1_784_125_800_000 + i64::from(rtt_ms) * 1000).expect("ts");

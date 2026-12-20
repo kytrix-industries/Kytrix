@@ -2070,6 +2070,7 @@ impl LoopbackKytrixServer {
             account_origin: Url::parse(&format!("http://{}", self.http_addr)).expect("url"),
             api_origin: Url::parse(&format!("http://{}/", self.http_addr)).expect("url"),
             ws_url: Url::parse(&format!("ws://{}/ws", self.ws_addr)).expect("url"),
+            static_origin: Url::parse(&format!("http://{}", self.http_addr)).expect("url"),
         }
     }
 
@@ -3190,4 +3191,208 @@ fn kytrix_proxy_and_venue_isolation_zero_collateral_invariants() {
         kytrix_srv.shutdown();
         let _ = sync_handle.await;
     });
+}
+
+#[test]
+fn kytrix_sessions_popover_1hz_tick_and_minute_rollover_zero_node_churn_and_scroll_preserved() {
+    let fixed: Timestamp = "2026-07-15T13:29:50Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+    h.resize(1024.0, 640.0);
+
+    h.shell.statusbar_mut().toggle_sessions_popover();
+    for _ in 0..16 {
+        h.step_ms(16.0);
+    }
+    assert!(h.shell.statusbar().sessions_popover_open());
+
+    let card0 = h
+        .shell
+        .statusbar()
+        .active_card_node()
+        .expect("sessions card");
+    let vp0 = h
+        .shell
+        .statusbar()
+        .sessions_scroll_viewport()
+        .expect("sessions scroll viewport");
+    let utc0 = h
+        .shell
+        .statusbar()
+        .sessions_utc_node()
+        .expect("sessions utc node");
+
+    let scrolled = {
+        let win = h.headless.window_mut(h.win_id).expect("win");
+        win.set_scroll_offset(vp0, LogicalPoint::new(px(0.0), px(80.0)))
+    };
+    assert!(
+        scrolled,
+        "sessions scroll viewport must be scrollable at 1024x640"
+    );
+    h.step_ms(16.0);
+    let scroll0 = h.headless.window(h.win_id).expect("win").scroll_offset(vp0);
+    assert!(scroll0.y.0 > 10.0);
+
+    let baseline_nodes = h.headless.window(h.win_id).expect("win").live_node_count();
+
+    for sec in 51..=59 {
+        let ts: Timestamp = format!("2026-07-15T13:29:{sec:02}Z").parse().expect("ts");
+        h.set_clock(ts);
+        h.step_ms(16.0);
+        let win = h.headless.window(h.win_id).expect("win");
+        assert_eq!(h.shell.statusbar().active_card_node(), Some(card0));
+        assert_eq!(h.shell.statusbar().sessions_scroll_viewport(), Some(vp0));
+        assert_eq!(h.shell.statusbar().sessions_utc_node(), Some(utc0));
+        assert_eq!(win.scroll_offset(vp0), scroll0);
+        assert_eq!(win.live_node_count(), baseline_nodes);
+        assert_eq!(
+            win.text_content(utc0).expect("utc text").text.as_str(),
+            format!("UTC 13:29:{sec:02}")
+        );
+    }
+
+    for min in 30..=35 {
+        let ts: Timestamp = format!("2026-07-15T13:{min:02}:00Z").parse().expect("ts");
+        h.set_clock(ts);
+        h.step_ms(16.0);
+        let win = h.headless.window(h.win_id).expect("win");
+        assert_eq!(h.shell.statusbar().active_card_node(), Some(card0));
+        assert_eq!(h.shell.statusbar().sessions_scroll_viewport(), Some(vp0));
+        assert_eq!(h.shell.statusbar().sessions_utc_node(), Some(utc0));
+        assert_eq!(win.scroll_offset(vp0), scroll0);
+        assert_eq!(win.live_node_count(), baseline_nodes);
+        assert_eq!(
+            win.text_content(utc0).expect("utc text").text.as_str(),
+            format!("UTC 13:{min:02}:00")
+        );
+    }
+
+    for _ in 0..80 {
+        h.step_ms(16.6);
+    }
+    let steady_rebuilds = h.headless.batch_rebuilds(h.win_id);
+    for _ in 0..16 {
+        let out = {
+            let (win, reactive) = h
+                .headless
+                .window_and_reactive_mut(h.win_id)
+                .expect("window");
+            let _ = h.shell.tick_frame(win, reactive, 0.0166);
+            h.headless.step_window(h.win_id, 16.6).expect("step")
+        };
+        assert!(out.idle);
+        assert!(!out.did_layout && !out.did_paint);
+    }
+    assert_eq!(h.headless.batch_rebuilds(h.win_id), steady_rebuilds);
+}
+
+#[test]
+fn kytrix_statusbar_pinned_markets_0_to_4_and_closed_zero_dom_mutations() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+    h.resize(1280.0, 720.0);
+
+    let left_slot = h.shell.statusbar().left_slot_node();
+    let counts: [&[&str]; 9] = [
+        &["XNYS", "XLON", "XSHG", "FX"],
+        &["XNYS", "XLON", "XSHG"],
+        &["XNYS", "XLON"],
+        &["XNYS"],
+        &[],
+        &["XNYS"],
+        &["XNYS", "XLON"],
+        &["XNYS", "XLON", "XSHG"],
+        &["XNYS", "XLON", "XSHG", "FX"],
+    ];
+
+    for mics in counts {
+        h.shell
+            .services()
+            .config
+            .update(|cfg: &mut AppConfig| {
+                cfg.pinned_markets = mics.iter().map(|m| SmolStr::new_static(m)).collect();
+                Ok(())
+            })
+            .expect("update pinned markets");
+        h.step_ms(16.0);
+        let win = h.headless.window(h.win_id).expect("win");
+        let children = win.children(left_slot);
+        if mics.is_empty() {
+            assert_eq!(children.len(), 1);
+            assert_eq!(win.a11y_label(children[0]), Some("Global market sessions"));
+        } else {
+            assert_eq!(children.len(), mics.len());
+        }
+    }
+
+    for _ in 0..8 {
+        h.step_ms(16.0);
+    }
+    assert!(!h.shell.statusbar().sessions_popover_open());
+
+    let theme = h.shell.host().current_theme(h.headless.reactive());
+    let tr = h.shell.host().language.translate().clone();
+    let left_children_before = h
+        .headless
+        .window(h.win_id)
+        .expect("win")
+        .children(left_slot)
+        .to_vec();
+    let nodes_before = h.headless.window(h.win_id).expect("win").live_node_count();
+    let rebuilds_before = h.headless.batch_rebuilds(h.win_id);
+
+    for sec in 1..=20 {
+        let ts: Timestamp = format!("2026-07-15T14:30:{sec:02}Z").parse().expect("ts");
+        h.set_clock(ts);
+        let dirty = {
+            let win = h.headless.window_mut(h.win_id).expect("win");
+            h.shell.statusbar_mut().sync(win, &theme, &tr)
+        };
+        assert!(
+            !dirty,
+            "closed sessions popover inside same window sec={sec} must produce zero DOM mutations"
+        );
+        let out = h.headless.step_window(h.win_id, 16.0).expect("step");
+        assert!(!out.did_layout && !out.did_paint);
+    }
+
+    let win = h.headless.window(h.win_id).expect("win");
+    assert_eq!(win.children(left_slot), left_children_before.as_slice());
+    assert_eq!(win.live_node_count(), nodes_before);
+    assert_eq!(h.headless.batch_rebuilds(h.win_id), rebuilds_before);
+}
+
+#[test]
+fn kytrix_sessions_popover_no_text_overlap_en_and_zh() {
+    let christmas_eve: Timestamp = "2026-12-24T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, christmas_eve);
+
+    for (w, height) in [(1024.0, 640.0), (1280.0, 800.0)] {
+        h.resize(w, height);
+        for locale in [Locale::En, Locale::ZhCn] {
+            h.shell
+                .services()
+                .config
+                .update(|cfg: &mut AppConfig| {
+                    cfg.locale = locale;
+                    Ok(())
+                })
+                .expect("set locale");
+            h.sync_config();
+            h.step_ms(16.0);
+
+            h.shell.statusbar_mut().toggle_sessions_popover();
+            for _ in 0..12 {
+                h.step_ms(16.0);
+            }
+            assert!(h.shell.statusbar().sessions_popover_open());
+            assert_no_visible_text_overlap(h.headless.window(h.win_id).expect("win"));
+
+            assert!(h.key_down(KeyCode::Escape, Modifiers::default()));
+            for _ in 0..12 {
+                h.step_ms(16.0);
+            }
+            assert!(!h.shell.statusbar().sessions_popover_open());
+        }
+    }
 }

@@ -24,11 +24,16 @@ fn production_endpoints_match_expected_urls() {
     );
     assert_eq!(ep.ws_url.as_str(), "wss://api.kytrix.xyz/ws");
     assert_eq!(ep.ws_dpop_htu().as_str(), "https://api.kytrix.xyz/ws");
+    assert_eq!(ep.static_origin.as_str(), "https://static.kytrix.xyz/");
+    assert_eq!(
+        ep.market_calendar_url().as_str(),
+        "https://static.kytrix.xyz/calendar/v1/calendar.json"
+    );
 }
 
 #[test]
 fn development_endpoints_use_localhost_defaults_and_honor_overrides() {
-    let dev = KytrixEndpoints::development_with_overrides(None, None, None);
+    let dev = KytrixEndpoints::development_with_overrides(None, None, None, None);
     assert_eq!(dev.account_portal_url(), "http://localhost:8080");
     assert_eq!(
         dev.oauth_token_url().as_str(),
@@ -48,11 +53,16 @@ fn development_endpoints_use_localhost_defaults_and_honor_overrides() {
     );
     assert_eq!(dev.ws_url.as_str(), "ws://localhost:8080/ws");
     assert_eq!(dev.ws_dpop_htu().as_str(), "http://localhost:8080/ws");
+    assert_eq!(
+        dev.market_calendar_url().as_str(),
+        "http://localhost:8080/calendar/v1/calendar.json"
+    );
 
     let overridden = KytrixEndpoints::development_with_overrides(
         Some("https://portal.dev.local:9443"),
         Some("https://api.dev.local:9443"),
         Some("wss://api.dev.local:9443/ws"),
+        Some("https://static.dev.local:9443"),
     );
     assert_eq!(
         overridden.account_portal_url(),
@@ -66,9 +76,17 @@ fn development_endpoints_use_localhost_defaults_and_honor_overrides() {
         overridden.ws_dpop_htu().as_str(),
         "https://api.dev.local:9443/ws"
     );
+    assert_eq!(
+        overridden.market_calendar_url().as_str(),
+        "https://static.dev.local:9443/calendar/v1/calendar.json"
+    );
 
-    let fallback =
-        KytrixEndpoints::development_with_overrides(Some("   "), Some("not-a-valid-url"), Some(""));
+    let fallback = KytrixEndpoints::development_with_overrides(
+        Some("   "),
+        Some("not-a-valid-url"),
+        Some(""),
+        Some("not-a-url"),
+    );
     assert_eq!(fallback, dev);
 }
 

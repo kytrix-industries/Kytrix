@@ -1,3 +1,8 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
 use ahash::AHashMap;
 use bytes::Bytes;
 use data_core::{
@@ -11,6 +16,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    calendar::{CalendarSourceTier, MarketCalendarState, test_default_calendar},
     domains::{
         CalendarDate, CryptoEtfSnapshot, DEFAULT_CALENDAR_HISTORY_LIMIT, EconomicCalendarDetail,
         EconomicCalendarRange, EconomicCalendarSnapshot, FearAndGreedSnapshot,
@@ -20,7 +26,9 @@ use crate::{
         XSelectionStatus, XUserProfile, compare_calendar_events, compare_wallet_selections,
     },
     error::{KytrixError, MutationOutcome},
-    ports::{KytrixAuthService, KytrixDataSource, LoginCompletion, MediaStore},
+    ports::{
+        KytrixAuthService, KytrixDataSource, LoginCompletion, MarketCalendarSource, MediaStore,
+    },
     session::{
         AccountIdentity, AuthSessionState, LinkedIdentity, LoginFlowStarted, OAuthProvider,
         PlanCode, SessionEntitlements,
@@ -96,6 +104,8 @@ pub struct InMemoryKytrixHub {
     portal_url: SmolStr,
     session_tx: watch::Sender<AuthSessionState>,
     entitlements_tx: watch::Sender<Option<SessionEntitlements>>,
+    calendar_tx: watch::Sender<Arc<MarketCalendarState>>,
+    calendar_refresh_calls: AtomicUsize,
     pub state: RwLock<InMemoryKytrixState>,
 }
 
@@ -109,10 +119,20 @@ impl InMemoryKytrixHub {
     pub fn new() -> Self {
         let (session_tx, _) = watch::channel(AuthSessionState::SignedOut);
         let (entitlements_tx, _) = watch::channel(None);
+        let (calendar_tx, _) = watch::channel(Arc::new(MarketCalendarState {
+            calendar: test_default_calendar(),
+            generation: 1,
+            source_tier: CalendarSourceTier::EmbeddedBaseline,
+            syncing: false,
+            last_synced_at_ms: None,
+            last_error: None,
+        }));
         Self {
             portal_url: SmolStr::new_static("https://account.kytrix.xyz"),
             session_tx,
             entitlements_tx,
+            calendar_tx,
+            calendar_refresh_calls: AtomicUsize::new(0),
             state: RwLock::new(InMemoryKytrixState::default()),
         }
     }
@@ -123,6 +143,26 @@ impl InMemoryKytrixHub {
 
     pub fn set_entitlements(&self, entitlements: Option<SessionEntitlements>) {
         let _ = self.entitlements_tx.send_replace(entitlements);
+    }
+
+    pub fn set_market_calendar(&self, mut state: MarketCalendarState) {
+        let current = self.calendar_tx.borrow();
+        let next_generation = if !Arc::ptr_eq(&current.calendar, &state.calendar) {
+            if state.generation > current.generation {
+                state.generation
+            } else {
+                current.generation + 1
+            }
+        } else {
+            current.generation
+        };
+        drop(current);
+        state.generation = next_generation;
+        let _ = self.calendar_tx.send_replace(Arc::new(state));
+    }
+
+    pub fn calendar_refresh_calls(&self) -> usize {
+        self.calendar_refresh_calls.load(Ordering::Acquire)
     }
 }
 
@@ -577,5 +617,19 @@ impl MediaStore for InMemoryKytrixHub {
     fn evict<'a>(&'a self, url: &'a str) -> BoxFuture<'a, ()> {
         self.state.write().media.remove(url);
         Box::pin(async {})
+    }
+}
+
+impl MarketCalendarSource for InMemoryKytrixHub {
+    fn current(&self) -> Arc<MarketCalendarState> {
+        Arc::clone(&self.calendar_tx.borrow())
+    }
+
+    fn subscribe(&self) -> watch::Receiver<Arc<MarketCalendarState>> {
+        self.calendar_tx.subscribe()
+    }
+
+    fn refresh_now(&self) {
+        self.calendar_refresh_calls.fetch_add(1, Ordering::AcqRel);
     }
 }

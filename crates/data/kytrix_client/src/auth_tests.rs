@@ -968,6 +968,7 @@ fn auth_client_restore_replay_barrier_and_error_recovery() {
             account_origin: Url::parse(&format!("http://{dead_addr}")).unwrap(),
             api_origin: Url::parse(&format!("http://{dead_addr}/")).unwrap(),
             ws_url: Url::parse(&format!("ws://{dead_addr}/ws")).unwrap(),
+            static_origin: Url::parse(&format!("http://{dead_addr}")).unwrap(),
         };
         let key = DpopKey::generate();
         let mem_sec = Arc::new(ScriptedSecretStore::new());
@@ -1018,6 +1019,7 @@ fn auth_client_restore_replay_barrier_and_error_recovery() {
             account_origin: Url::parse(&format!("http://{raw_addr}")).unwrap(),
             api_origin: Url::parse(&format!("http://{raw_addr}/")).unwrap(),
             ws_url: Url::parse(&format!("ws://{raw_addr}/ws")).unwrap(),
+            static_origin: Url::parse(&format!("http://{raw_addr}")).unwrap(),
         };
         let raw_sec = Arc::new(InMemorySecretStore::new());
         raw_sec
@@ -1080,6 +1082,7 @@ fn auth_client_restore_replay_barrier_and_error_recovery() {
             account_origin: Url::parse(&format!("http://{trunc_addr}")).unwrap(),
             api_origin: Url::parse(&format!("http://{trunc_addr}/")).unwrap(),
             ws_url: Url::parse(&format!("ws://{trunc_addr}/ws")).unwrap(),
+            static_origin: Url::parse(&format!("http://{trunc_addr}")).unwrap(),
         };
         let trunc_login_auth = AuthClient::new(
             trunc_ep.clone(),
@@ -1111,6 +1114,7 @@ fn auth_client_restore_replay_barrier_and_error_recovery() {
             account_origin: server.endpoints().account_origin,
             api_origin: Url::parse(&format!("http://{dead_handoff_addr}/")).unwrap(),
             ws_url: server.endpoints().ws_url,
+            static_origin: server.endpoints().static_origin,
         };
         let dead_handoff_auth = AuthClient::new(
             dead_handoff_ep,
@@ -1150,6 +1154,7 @@ fn auth_client_restore_replay_barrier_and_error_recovery() {
             account_origin: server.endpoints().account_origin,
             api_origin: Url::parse(&format!("http://{trunc_handoff_addr}/")).unwrap(),
             ws_url: server.endpoints().ws_url,
+            static_origin: server.endpoints().static_origin,
         };
         let trunc_handoff_auth = AuthClient::new(
             trunc_handoff_ep,
@@ -1175,6 +1180,7 @@ fn auth_client_restore_replay_barrier_and_error_recovery() {
             account_origin: Url::parse(&format!("http://{abort_addr}")).unwrap(),
             api_origin: Url::parse(&format!("http://{abort_addr}/")).unwrap(),
             ws_url: Url::parse(&format!("ws://{abort_addr}/ws")).unwrap(),
+            static_origin: Url::parse(&format!("http://{abort_addr}")).unwrap(),
         };
         let abort_sec = Arc::new(InMemorySecretStore::new());
         abort_sec

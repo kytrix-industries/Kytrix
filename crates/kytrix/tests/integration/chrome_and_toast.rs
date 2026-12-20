@@ -1,20 +1,22 @@
 use std::sync::{Arc, atomic::Ordering};
 
-use config::schema::{AppConfig, NamedProxyConfig, ProxyProtocol};
+use config::schema::{AppConfig, MAX_PINNED_MARKETS, NamedProxyConfig, ProxyProtocol};
+use i18n::locale::Locale;
 use jiff::{Timestamp, tz::TimeZone};
 use kytrix::{
     app::shell::WORKSPACE_INSET_X_PX,
     chrome::{
         backdrop::{FROST_EDGE_HEIGHT_PX, evaluate_circadian_backdrop},
+        sessions_popover::SESSIONS_POPOVER_WIDTH,
         statusbar::{STATUSBAR_HEIGHT, STATUSBAR_INSET_X_PX},
         titlebar::{TITLEBAR_HEIGHT, TITLEBAR_INSET_X_PX, TITLEBAR_TRIGGER_HEIGHT},
     },
-    market_hours::{EquityRegion, MarketSessionStatus, evaluate_global_sessions, format_countdown},
     settings::search::SettingsPageId,
 };
 use smol_str::SmolStr;
 use ui::{
     event::{KeyCode, Modifiers},
+    kit::icon::IconName,
     math::{LogicalPoint, px},
     style::Clip,
 };
@@ -22,58 +24,239 @@ use ui::{
 use crate::harness::{TestHarness, assert_color_close, find_node_by_a11y_label};
 
 #[test]
-fn market_hours_global_sessions_cover_all_states_and_dst() {
-    let us_open_summer: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
-    let snap = evaluate_global_sessions(us_open_summer);
-    assert_eq!(snap.americas.region, EquityRegion::Americas);
-    assert_eq!(snap.americas.status, MarketSessionStatus::Open);
-    assert_eq!(snap.americas.tz_abbr.as_str(), "EDT");
-    assert_eq!(snap.europe.region, EquityRegion::Europe);
-    assert_eq!(snap.europe.status, MarketSessionStatus::Open);
-    assert_eq!(snap.europe.tz_abbr.as_str(), "BST");
-    assert_eq!(snap.asia.region, EquityRegion::Asia);
-    assert_eq!(snap.asia.status, MarketSessionStatus::Closed);
-    assert_eq!(snap.utc_clock.as_str(), "UTC 14:30:00");
+fn market_calendar_statusbar_pinned_chips_and_sessions_popover() {
+    let christmas_eve: Timestamp = "2026-12-24T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, christmas_eve);
+    h.resize(1280.0, 960.0);
 
-    let us_pre_winter: Timestamp = "2026-01-14T12:00:00Z".parse().expect("ts");
-    let snap_w = evaluate_global_sessions(us_pre_winter);
-    assert_eq!(snap_w.americas.status, MarketSessionStatus::Pre);
-    assert_eq!(snap_w.americas.tz_abbr.as_str(), "EST");
-    assert_eq!(snap_w.europe.status, MarketSessionStatus::Open);
-    assert_eq!(snap_w.europe.tz_abbr.as_str(), "GMT");
+    let left_slot = h.shell.statusbar().left_slot_node();
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        assert_eq!(win.children(left_slot).len(), 4);
+        let texts = h.collect_subtree_texts(left_slot);
+        for expected in ["US", "LSE", "CN", "FX"] {
+            assert!(
+                texts.iter().any(|(_, t)| t.as_str() == expected),
+                "expected default English pinned chip `{expected}`, got {texts:?}"
+            );
+        }
+    }
 
-    let us_post: Timestamp = "2026-07-15T21:15:00Z".parse().expect("ts");
-    assert_eq!(
-        evaluate_global_sessions(us_post).americas.status,
-        MarketSessionStatus::Post
+    h.shell
+        .services()
+        .config
+        .update(|cfg: &mut AppConfig| {
+            cfg.locale = Locale::ZhCn;
+            Ok(())
+        })
+        .expect("set zh locale");
+    h.sync_config();
+    h.step_ms(16.0);
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        assert_eq!(win.children(left_slot).len(), 4);
+        let texts = h.collect_subtree_texts(left_slot);
+        for expected in ["美股", "英股", "A股", "外汇"] {
+            assert!(
+                texts.iter().any(|(_, t)| t.as_str() == expected),
+                "expected default Chinese pinned chip `{expected}`, got {texts:?}"
+            );
+        }
+    }
+
+    h.shell
+        .services()
+        .config
+        .update(|cfg: &mut AppConfig| {
+            cfg.locale = Locale::En;
+            Ok(())
+        })
+        .expect("restore en locale");
+    h.sync_config();
+    h.step_ms(16.0);
+
+    let first_chip = h
+        .headless
+        .window(h.win_id)
+        .expect("win")
+        .children(left_slot)[0];
+    h.click_node(first_chip);
+    for _ in 0..12 {
+        h.step_ms(16.0);
+    }
+    assert!(h.shell.statusbar().sessions_popover_open());
+    let card = h
+        .shell
+        .statusbar()
+        .active_card_node()
+        .expect("sessions popover card");
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        let card_rect = win.node_geometry(card).expect("card geom").world_rect;
+        assert!(
+            (card_rect.size.width.0 - SESSIONS_POPOVER_WIDTH).abs() < 1.0,
+            "unexpected SessionsPopover width: {}",
+            card_rect.size.width.0
+        );
+        let texts = h.collect_subtree_texts(card);
+        for group in ["Americas", "Europe", "Asia-Pacific", "Futures & FX"] {
+            assert!(
+                texts.iter().any(|(_, t)| t.as_str() == group),
+                "missing group `{group}`"
+            );
+        }
+        for market_name in [
+            "NYSE / NASDAQ",
+            "London Stock Exchange",
+            "Deutsche Börse Xetra",
+            "Euronext Paris",
+            "Tokyo Stock Exchange",
+            "Hong Kong Exchange",
+            "SSE / SZSE",
+            "Singapore Exchange",
+            "Korea Exchange",
+            "Australian Securities Exchange",
+            "CME Equity Futures",
+            "Global Forex",
+        ] {
+            assert!(
+                texts.iter().any(|(_, t)| t.as_str() == market_name),
+                "missing market `{market_name}`"
+            );
+        }
+        assert!(
+            texts.iter().any(|(_, t)| t.as_str() == "Early Close"),
+            "expected Early Close override badge on 2026-12-24"
+        );
+        assert!(
+            texts.iter().any(|(_, t)| t.as_str() == "Holiday"),
+            "expected Holiday override badge on 2026-12-24"
+        );
+        assert!(
+            h.shell
+                .statusbar()
+                .sessions_degraded_notice_node()
+                .is_none()
+        );
+    }
+
+    for mic in ["XNYS", "XLON", "XSHG", "FX"] {
+        let pin_btn = h
+            .shell
+            .statusbar()
+            .sessions_pin_button_node(mic)
+            .expect("pin button");
+        h.click_node(pin_btn);
+        h.step_ms(16.0);
+    }
+    assert!(
+        h.shell
+            .services()
+            .config
+            .current()
+            .pinned_markets
+            .is_empty()
     );
 
-    let us_overnight: Timestamp = "2026-07-16T02:00:00Z".parse().expect("ts");
+    let collapsed_btn = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let children = win.children(left_slot);
+        assert_eq!(children.len(), 1);
+        let btn = children[0];
+        assert_eq!(win.a11y_label(btn), Some("Global market sessions"));
+        let has_calendar_icon = win.children(btn).iter().any(|&ch| {
+            win.image_content(ch)
+                .is_some_and(|img| img.resource_id == IconName::Calendar.resource_id())
+        });
+        assert!(
+            has_calendar_icon,
+            "collapsed trigger must use IconName::Calendar"
+        );
+        btn
+    };
+
+    h.key_down(KeyCode::Escape, Modifiers::default());
+    for _ in 0..12 {
+        h.step_ms(16.0);
+    }
+    assert!(!h.shell.statusbar().sessions_popover_open());
+
+    h.click_node(collapsed_btn);
+    for _ in 0..12 {
+        h.step_ms(16.0);
+    }
+    assert!(h.shell.statusbar().sessions_popover_open());
+
+    for mic in ["XNYS", "XLON", "XTKS", "XHKG"] {
+        let pin_btn = h
+            .shell
+            .statusbar()
+            .sessions_pin_button_node(mic)
+            .expect("pin button");
+        h.click_node(pin_btn);
+        h.step_ms(16.0);
+    }
     assert_eq!(
-        evaluate_global_sessions(us_overnight).americas.status,
-        MarketSessionStatus::Overnight
+        h.shell.services().config.current().pinned_markets.len(),
+        MAX_PINNED_MARKETS
     );
 
-    let saturday: Timestamp = "2026-07-18T14:00:00Z".parse().expect("ts");
-    let sat = evaluate_global_sessions(saturday);
-    assert_eq!(sat.americas.status, MarketSessionStatus::Closed);
-    assert_eq!(sat.europe.status, MarketSessionStatus::Closed);
-    assert_eq!(sat.asia.status, MarketSessionStatus::Closed);
-
-    let asia_open: Timestamp = "2026-07-15T02:15:00Z".parse().expect("ts");
+    let fifth_pin = h
+        .shell
+        .statusbar()
+        .sessions_pin_button_node("XSHG")
+        .expect("5th pin button");
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        assert_eq!(win.tooltip(fifth_pin), Some("Maximum 4 pinned markets"));
+        assert_eq!(win.a11y_label(fifth_pin), Some("Maximum 4 pinned markets"));
+    }
+    h.click_node(fifth_pin);
+    h.step_ms(16.0);
     assert_eq!(
-        evaluate_global_sessions(asia_open).asia.status,
-        MarketSessionStatus::Open
+        h.shell.services().config.current().pinned_markets.len(),
+        MAX_PINNED_MARKETS
+    );
+    assert!(
+        !h.shell
+            .services()
+            .config
+            .current()
+            .pinned_markets
+            .iter()
+            .any(|m| m.as_str() == "XSHG")
     );
 
-    let asia_lunch: Timestamp = "2026-07-15T04:15:00Z".parse().expect("ts");
-    assert_eq!(
-        evaluate_global_sessions(asia_lunch).asia.status,
-        MarketSessionStatus::Lunch
-    );
+    let refresh_before = h.kytrix.calendar_refresh_calls();
+    let refresh_btn = h
+        .shell
+        .statusbar()
+        .sessions_refresh_button_node()
+        .expect("refresh button");
+    h.click_node(refresh_btn);
+    h.step_ms(16.0);
+    assert_eq!(h.kytrix.calendar_refresh_calls(), refresh_before + 1);
 
-    assert_eq!(format_countdown(45).as_str(), "45m");
-    assert_eq!(format_countdown(135).as_str(), "2h 15m");
+    let past_coverage: Timestamp = "2029-01-05T14:30:00Z".parse().expect("ts");
+    h.set_clock(past_coverage);
+    h.step_ms(16.0);
+    let notice_node = h
+        .shell
+        .statusbar()
+        .sessions_degraded_notice_node()
+        .expect("degraded notice must appear past coverage.to");
+    let notice_text = h
+        .headless
+        .window(h.win_id)
+        .expect("win")
+        .text_content(notice_node)
+        .expect("degraded notice text")
+        .text
+        .clone();
+    assert_eq!(
+        notice_text.as_str(),
+        "Offline schedule · holidays may be outdated"
+    );
 }
 
 #[test]

@@ -39,6 +39,12 @@ pub enum ConfigError {
     ProxyInUse { name: SmolStr, reference: SmolStr },
     #[error("secret error: {0}")]
     Secret(#[from] SecretError),
+    #[error("too many pinned markets ({actual}, maximum {max})")]
+    TooManyPinnedMarkets { actual: usize, max: usize },
+    #[error("duplicate pinned market `{mic}`")]
+    DuplicatePinnedMarket { mic: SmolStr },
+    #[error("invalid market MIC `{mic}`")]
+    InvalidMarketMic { mic: SmolStr },
     #[error("debounced store is closed")]
     Closed,
 }

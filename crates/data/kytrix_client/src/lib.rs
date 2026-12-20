@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod endpoints;
 pub mod media;
+pub mod publish;
 pub mod wire;
 pub mod ws;
 
@@ -14,6 +15,8 @@ mod endpoints_tests;
 mod fake_server_tests;
 #[cfg(test)]
 mod media_tests;
+#[cfg(test)]
+mod publish_tests;
 #[cfg(test)]
 mod replay_cache_tests;
 #[cfg(test)]

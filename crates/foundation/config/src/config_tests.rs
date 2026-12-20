@@ -24,12 +24,14 @@ use zeroize::Zeroizing;
 
 use crate::{
     error::{ConfigError, SecretError},
-    hub::{ConfigHub, NetworkSnapshot, VenuesSnapshot},
+    hub::{ConfigHub, NetworkSnapshot, PinnedMarketsSnapshot, VenuesSnapshot},
     paths::{self, cache_dir, config_dir, config_file, default_models_dir, workspaces_file},
     schema::{
-        AccountMeta, AppConfig, BinanceSpotHttpOrigin, BinanceSpotWsOrigin, DataTimeZone,
-        DownloadSite, LinkedAccountMeta, LongbridgeRegion, MarketColorScheme, NamedProxyConfig,
-        NetworkSettings, OkxRegion, ProxyProtocol, ProxyRoute, TranslationSettings, VenueSettings,
+        AccountMeta, AppConfig, BinanceSpotHttpOrigin, BinanceSpotWsOrigin, DEFAULT_PINNED_MARKETS,
+        DataTimeZone, DownloadSite, LinkedAccountMeta, LongbridgeRegion, MAX_PINNED_MARKETS,
+        MarketColorScheme, NamedProxyConfig, NetworkSettings, OkxRegion, ProxyProtocol, ProxyRoute,
+        TranslationSettings, VenueSettings, default_pinned_markets, is_valid_market_mic,
+        validate_pinned_markets,
     },
     secret::{
         DEFAULT_KEYRING_SERVICE, InMemorySecretStore, KeyringSecretStore, MAX_SECRET_BYTES,
@@ -442,6 +444,14 @@ fn arb_translation_settings() -> impl Strategy<Value = TranslationSettings> {
         )
 }
 
+fn arb_pinned_markets() -> impl Strategy<Value = Vec<SmolStr>> {
+    prop::collection::btree_set(
+        "[A-Z0-9]{1,16}".prop_map(SmolStr::new),
+        0..=MAX_PINNED_MARKETS,
+    )
+    .prop_map(|set| set.into_iter().collect())
+}
+
 fn arb_app_config() -> impl Strategy<Value = AppConfig> {
     (
         arb_market_color_scheme(),
@@ -453,6 +463,7 @@ fn arb_app_config() -> impl Strategy<Value = AppConfig> {
         arb_network_settings(),
         arb_venue_settings(),
         arb_translation_settings(),
+        arb_pinned_markets(),
     )
         .prop_map(
             |(
@@ -465,6 +476,7 @@ fn arb_app_config() -> impl Strategy<Value = AppConfig> {
                 network,
                 venues,
                 translation,
+                pinned_markets,
             )| AppConfig {
                 market_color_scheme,
                 reduce_motion,
@@ -475,6 +487,7 @@ fn arb_app_config() -> impl Strategy<Value = AppConfig> {
                 network,
                 venues,
                 translation,
+                pinned_markets,
             },
         )
 }
@@ -575,6 +588,25 @@ fn error_variants_display_and_source() {
             }),
             "5000",
             true,
+        ),
+        (
+            ConfigError::TooManyPinnedMarkets { actual: 5, max: 4 },
+            "maximum 4",
+            false,
+        ),
+        (
+            ConfigError::DuplicatePinnedMarket {
+                mic: SmolStr::new_static("XNYS"),
+            },
+            "XNYS",
+            false,
+        ),
+        (
+            ConfigError::InvalidMarketMic {
+                mic: SmolStr::new_static("bad-mic"),
+            },
+            "bad-mic",
+            false,
         ),
         (ConfigError::Closed, "closed", false),
     ];
@@ -825,6 +857,7 @@ fn schema_time_zone_and_enum_variants_roundtrip() {
             selected_model_id: Some(SmolStr::new_static("qwen")),
             download_site: DownloadSite::ModelScope,
         },
+        pinned_markets: vec![SmolStr::new_static("XNYS"), SmolStr::new_static("FX")],
     };
     full.network
         .upsert_proxy(SmolStr::new_static("corp-1_a.b"), proxy)
@@ -1219,12 +1252,19 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
     let mut cfg_rx = hub.subscribe_config();
     let mut net_rx = hub.subscribe_network();
     let mut venues_rx = hub.subscribe_venues();
+    let pinned_rx = hub.subscribe_pinned_markets();
 
     let init_net: NetworkSnapshot = (**net_rx.borrow()).clone();
     assert_eq!(init_net.generation, 1);
     let init_venues: VenuesSnapshot = (**venues_rx.borrow()).clone();
     assert_eq!(init_venues.generation, 1);
     assert_eq!(init_venues.longbridge_credentials_generation, 1);
+    let init_pinned: PinnedMarketsSnapshot = (**pinned_rx.borrow()).clone();
+    assert_eq!(init_pinned.generation, 1);
+    assert_eq!(
+        init_pinned.mics.as_ref(),
+        default_pinned_markets().as_slice()
+    );
 
     let updated = hub
         .update(|cfg| {
@@ -1238,6 +1278,7 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
     assert!(cfg_rx.borrow_and_update().reduce_motion);
     assert!(!net_rx.has_changed().unwrap());
     assert!(!venues_rx.has_changed().unwrap());
+    assert!(!pinned_rx.has_changed().unwrap());
     assert_eq!(dir_entry_names(&hub_dir), vec!["config.json".to_owned()]);
 
     hub.update(|cfg| {
@@ -1379,12 +1420,14 @@ fn config_hub_concurrent_readers_and_writers() {
             scope.spawn(move || {
                 let net_rx = reader_hub.subscribe_network();
                 let venues_rx = reader_hub.subscribe_venues();
+                let pinned_rx = reader_hub.subscribe_pinned_markets();
                 let mut last_net_gen = 0u64;
                 let mut last_venues_gen = 0u64;
                 let mut last_lb_cred_gen = 0u64;
+                let mut last_pinned_gen = 0u64;
                 while !reader_done.load(Ordering::Acquire) {
                     let snapshot = reader_hub.current();
-                    assert!(snapshot.network.validate().is_ok());
+                    assert!(snapshot.validate().is_ok());
 
                     let net_gen = net_rx.borrow().generation;
                     assert!(net_gen >= last_net_gen);
@@ -1395,6 +1438,10 @@ fn config_hub_concurrent_readers_and_writers() {
                     assert!(venues_snap.longbridge_credentials_generation >= last_lb_cred_gen);
                     last_venues_gen = venues_snap.generation;
                     last_lb_cred_gen = venues_snap.longbridge_credentials_generation;
+
+                    let pinned_gen = pinned_rx.borrow().generation;
+                    assert!(pinned_gen >= last_pinned_gen);
+                    last_pinned_gen = pinned_gen;
                     std::thread::yield_now();
                 }
             });
@@ -1742,10 +1789,50 @@ proptest! {
 
     #[test]
     fn proptest_app_config_json_roundtrip(cfg in arb_app_config()) {
-        prop_assert!(cfg.network.validate().is_ok());
+        prop_assert!(cfg.validate().is_ok());
         let json = serde_json::to_string_pretty(&cfg).unwrap();
         let decoded: AppConfig = serde_json::from_str(&json).unwrap();
         prop_assert_eq!(decoded, cfg);
+    }
+
+    #[test]
+    fn proptest_pinned_markets_validation_boundaries(
+        mics in prop::collection::vec("[A-Za-z0-9_.-]{0,20}", 0..7)
+    ) {
+        let smol_mics: Vec<SmolStr> = mics.iter().map(SmolStr::new).collect();
+        let res = validate_pinned_markets(&smol_mics);
+        if smol_mics.len() > MAX_PINNED_MARKETS {
+            let is_too_many = matches!(
+                res,
+                Err(ConfigError::TooManyPinnedMarkets { actual, max })
+                    if actual == smol_mics.len() && max == MAX_PINNED_MARKETS
+            );
+            prop_assert!(is_too_many);
+        } else {
+            let mut expected_err = None;
+            for (idx, mic) in smol_mics.iter().enumerate() {
+                if !is_valid_market_mic(mic.as_str()) {
+                    expected_err = Some("invalid");
+                    break;
+                }
+                if smol_mics[..idx].iter().any(|prev| prev == mic) {
+                    expected_err = Some("duplicate");
+                    break;
+                }
+            }
+            match expected_err {
+                None => prop_assert!(res.is_ok()),
+                Some("invalid") => {
+                    let is_invalid = matches!(res, Err(ConfigError::InvalidMarketMic { .. }));
+                    prop_assert!(is_invalid);
+                }
+                Some("duplicate") => {
+                    let is_dup = matches!(res, Err(ConfigError::DuplicatePinnedMarket { .. }));
+                    prop_assert!(is_dup);
+                }
+                _ => unreachable!(),
+            }
+        }
     }
 
     #[test]
@@ -1863,4 +1950,160 @@ fn config_hub_longbridge_credentials_generation_isolation() {
     assert_eq!(net_snap.generation, 2);
     assert_eq!(net_snap.settings, NetworkSettings::default());
     assert!(!venues_rx.has_changed().unwrap());
+}
+
+#[test]
+fn pinned_markets_defaults_validation_and_hub_isolation() {
+    assert_eq!(MAX_PINNED_MARKETS, 4);
+    assert_eq!(DEFAULT_PINNED_MARKETS, ["XNYS", "XLON", "XSHG", "FX"]);
+    let defaults = default_pinned_markets();
+    assert_eq!(defaults, ["XNYS", "XLON", "XSHG", "FX"]);
+    assert_eq!(AppConfig::default().pinned_markets, defaults);
+
+    let from_empty_obj: AppConfig = serde_json::from_str("{}").unwrap();
+    assert_eq!(from_empty_obj, AppConfig::default());
+    assert_eq!(from_empty_obj.pinned_markets, defaults);
+
+    let from_explicit_empty: AppConfig = serde_json::from_str(r#"{"pinned_markets":[]}"#).unwrap();
+    assert!(from_explicit_empty.pinned_markets.is_empty());
+    assert!(from_explicit_empty.validate().is_ok());
+
+    assert!(is_valid_market_mic("A"));
+    assert!(is_valid_market_mic("XNYS"));
+    assert!(is_valid_market_mic("M123456789012345"));
+    assert!(!is_valid_market_mic(""));
+    assert!(!is_valid_market_mic("M1234567890123456"));
+    assert!(!is_valid_market_mic("xnys"));
+    assert!(!is_valid_market_mic("US-EQ"));
+    assert!(!is_valid_market_mic("FX "));
+
+    for valid in [
+        vec![],
+        vec![SmolStr::new_static("XNYS")],
+        vec![SmolStr::new_static("XNYS"), SmolStr::new_static("FX")],
+        vec![
+            SmolStr::new_static("XNYS"),
+            SmolStr::new_static("XLON"),
+            SmolStr::new_static("XSHG"),
+        ],
+        defaults.clone(),
+    ] {
+        assert!(validate_pinned_markets(&valid).is_ok());
+    }
+
+    assert!(matches!(
+        validate_pinned_markets(&[
+            SmolStr::new_static("XNYS"),
+            SmolStr::new_static("XLON"),
+            SmolStr::new_static("XSHG"),
+            SmolStr::new_static("FX"),
+            SmolStr::new_static("XCME"),
+        ]),
+        Err(ConfigError::TooManyPinnedMarkets { actual: 5, max: 4 })
+    ));
+    assert!(matches!(
+        validate_pinned_markets(&[
+            SmolStr::new_static("XNYS"),
+            SmolStr::new_static("XNYS"),
+        ]),
+        Err(ConfigError::DuplicatePinnedMarket { mic }) if mic == "XNYS"
+    ));
+    for bad in ["", "xnys", "bad-mic", "TOO_LONG_MIC_12345"] {
+        assert!(matches!(
+            validate_pinned_markets(&[SmolStr::new(bad)]),
+            Err(ConfigError::InvalidMarketMic { mic }) if mic == bad
+        ));
+    }
+
+    let mut invalid_cfg = AppConfig {
+        pinned_markets: vec![SmolStr::new_static("bad")],
+        ..AppConfig::default()
+    };
+    assert!(matches!(
+        invalid_cfg.validate(),
+        Err(ConfigError::InvalidMarketMic { .. })
+    ));
+    invalid_cfg.pinned_markets = defaults.clone();
+    invalid_cfg.network.default_route = ProxyRoute::Named {
+        name: SmolStr::new_static("missing"),
+    };
+    assert!(matches!(
+        invalid_cfg.validate(),
+        Err(ConfigError::UnknownProxy { .. })
+    ));
+
+    let dir = TempDir::new().unwrap();
+    let bad_disk_path = dir.path().join("bad_pinned.json");
+    let bad_disk_cfg = AppConfig {
+        pinned_markets: vec![SmolStr::new_static("XNYS"), SmolStr::new_static("XNYS")],
+        ..AppConfig::default()
+    };
+    save_atomic(&bad_disk_path, &bad_disk_cfg).unwrap();
+    assert!(matches!(
+        ConfigHub::open_at(bad_disk_path, Arc::new(InMemorySecretStore::new())),
+        Err(ConfigError::DuplicatePinnedMarket { mic }) if mic == "XNYS"
+    ));
+
+    let hub_path = dir.path().join("pinned_hub.json");
+    let (hub, _) = ConfigHub::open_at(hub_path, Arc::new(InMemorySecretStore::new())).unwrap();
+    let mut pinned_rx = hub.subscribe_pinned_markets();
+    let mut net_rx = hub.subscribe_network();
+    assert_eq!(pinned_rx.borrow().generation, 1);
+    assert_eq!(pinned_rx.borrow().mics.as_ref(), defaults.as_slice());
+
+    hub.update(|cfg| {
+        cfg.locale = Locale::ZhCn;
+        cfg.network.default_route = ProxyRoute::System;
+        Ok(())
+    })
+    .unwrap();
+    assert!(net_rx.has_changed().unwrap());
+    let _ = net_rx.borrow_and_update();
+    assert!(!pinned_rx.has_changed().unwrap());
+    assert_eq!(pinned_rx.borrow().generation, 1);
+
+    hub.update(|cfg| {
+        cfg.pinned_markets = defaults.clone();
+        Ok(())
+    })
+    .unwrap();
+    assert!(!pinned_rx.has_changed().unwrap());
+    assert_eq!(pinned_rx.borrow().generation, 1);
+
+    hub.update(|cfg| {
+        cfg.pinned_markets = vec![SmolStr::new_static("XCME"), SmolStr::new_static("XHKG")];
+        Ok(())
+    })
+    .unwrap();
+    assert!(pinned_rx.has_changed().unwrap());
+    let snap = pinned_rx.borrow_and_update().clone();
+    assert_eq!(snap.generation, 2);
+    assert_eq!(
+        snap.mics.as_ref(),
+        [SmolStr::new_static("XCME"), SmolStr::new_static("XHKG")]
+    );
+    assert!(!net_rx.has_changed().unwrap());
+
+    assert!(matches!(
+        hub.update(|cfg| {
+            cfg.pinned_markets.push(SmolStr::new_static("bad-mic"));
+            Ok(())
+        }),
+        Err(ConfigError::InvalidMarketMic { .. })
+    ));
+    assert!(!pinned_rx.has_changed().unwrap());
+    assert_eq!(
+        hub.current().pinned_markets,
+        [SmolStr::new_static("XCME"), SmolStr::new_static("XHKG")]
+    );
+
+    hub.update(|cfg| {
+        cfg.pinned_markets.clear();
+        Ok(())
+    })
+    .unwrap();
+    assert!(pinned_rx.has_changed().unwrap());
+    let empty_snap = pinned_rx.borrow_and_update().clone();
+    assert_eq!(empty_snap.generation, 3);
+    assert!(empty_snap.mics.is_empty());
 }

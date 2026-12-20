@@ -3665,6 +3665,8 @@ const BANNED_LEGACY_PROTOCOL_SYMBOLS: &[&str] = &[
     "ethereum_wallet_monitoring",
     "solana_wallet_monitoring",
     "coin_market_cap_fear_and_greed_index",
+    "evaluate_global_sessions",
+    "EquityRegion",
 ];
 
 const PUSH_UPGRADED_WIDGET_SRC_DIRS: &[&str] = &[

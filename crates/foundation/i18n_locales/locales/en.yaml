@@ -1867,19 +1867,34 @@ prediction_selector:
 
 shell:
   market_hours:
-    americas: US
-    europe: EU
-    asia: ASIA
+    title: Global Markets
+    group_americas: Americas
+    group_europe: Europe
+    group_asia_pacific: Asia-Pacific
+    group_derivatives_fx: Futures & FX
     pre: Pre
     open: Open
     lunch: Lunch
     post: Post
     overnight: Overnight
     closed: Closed
-    title: Global Equity Sessions
-    nyse_nasdaq: Americas · NYSE / NASDAQ
-    lse_xetra: Europe · LSE / XETRA
-    tse_hkex_sse: Asia · TSE / HKEX / SSE
+    next_pre: "Pre in %{time}"
+    next_open: "Opens in %{time}"
+    next_lunch: "Lunch in %{time}"
+    next_post: "Post in %{time}"
+    next_overnight: "Overnight in %{time}"
+    next_closed: "Closes in %{time}"
+    override_holiday: Holiday
+    override_early_close: Early Close
+    override_special_hours: Special Hours
+    override_ad_hoc_halt: Halted
+    pin_tooltip: Pin to status bar
+    unpin_tooltip: Unpin from status bar
+    pin_limit_tooltip: Maximum 4 pinned markets
+    refresh_tooltip: Refresh calendar
+    degraded_notice: Offline schedule · holidays may be outdated
+    collapsed_trigger_a11y: Global market sessions
+    pin_save_failed: Failed to save pinned markets
   ws_status:
     title: Active WebSocket Connections
     connected: Connected

@@ -263,6 +263,12 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         "window.account.authorized_wallet",
         "error.kytrix.financial_index_topic_limit",
         "error.kytrix.server_index_limit",
+        "shell.market_hours.americas",
+        "shell.market_hours.europe",
+        "shell.market_hours.asia",
+        "shell.market_hours.nyse_nasdaq",
+        "shell.market_hours.lse_xetra",
+        "shell.market_hours.tse_hkex_sse",
     ] {
         assert!(
             catalog.try_text(Locale::En, removed_key).is_none(),
@@ -356,6 +362,28 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         "widget.common.select_event",
         "shell.credentials.longbridge_title",
         "shell.credentials.save_and_connect",
+        "shell.market_hours.title",
+        "shell.market_hours.group_americas",
+        "shell.market_hours.group_europe",
+        "shell.market_hours.group_asia_pacific",
+        "shell.market_hours.group_derivatives_fx",
+        "shell.market_hours.pre",
+        "shell.market_hours.open",
+        "shell.market_hours.lunch",
+        "shell.market_hours.post",
+        "shell.market_hours.overnight",
+        "shell.market_hours.closed",
+        "shell.market_hours.override_holiday",
+        "shell.market_hours.override_early_close",
+        "shell.market_hours.override_special_hours",
+        "shell.market_hours.override_ad_hoc_halt",
+        "shell.market_hours.pin_tooltip",
+        "shell.market_hours.unpin_tooltip",
+        "shell.market_hours.pin_limit_tooltip",
+        "shell.market_hours.refresh_tooltip",
+        "shell.market_hours.degraded_notice",
+        "shell.market_hours.collapsed_trigger_a11y",
+        "shell.market_hours.pin_save_failed",
     ] {
         for locale in Locale::ALL {
             assert!(
@@ -409,6 +437,12 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         ("widget.common.venue_disconnected_title", "venue", "Binance"),
         ("widget.common.venue_disconnected_desc", "venue", "Binance"),
         ("widget.common.connect_venue", "venue", "Binance"),
+        ("shell.market_hours.next_pre", "time", "12m"),
+        ("shell.market_hours.next_open", "time", "12m"),
+        ("shell.market_hours.next_lunch", "time", "12m"),
+        ("shell.market_hours.next_post", "time", "12m"),
+        ("shell.market_hours.next_overnight", "time", "12m"),
+        ("shell.market_hours.next_closed", "time", "12m"),
     ] {
         for locale in Locale::ALL {
             let formatted = catalog

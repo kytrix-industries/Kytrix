@@ -8,7 +8,10 @@ use std::{
     time::Duration,
 };
 
-use config::{hub::VenuesSnapshot, schema::AppConfig};
+use config::{
+    hub::VenuesSnapshot,
+    schema::{AppConfig, MAX_PINNED_MARKETS},
+};
 use data_core::download::DownloadTask;
 use i18n::{locale::Locale, translate::Translate};
 use kytrix_model::session::{AuthSessionState, SessionEntitlements};
@@ -54,6 +57,7 @@ use crate::{
         backdrop::CircadianBackdropController,
         connection_center::ConnectionCenterAction,
         credentials_modal::{CredentialsModalEvent, LongbridgeCredentialsModal},
+        sessions_popover::SessionsPopoverAction,
         statusbar::{STATUSBAR_HEIGHT, StatusBar, StatusBarSources},
         titlebar::{TITLEBAR_HEIGHT, TitleBar, TitleBarAction, TitleBarState},
         workspace_popover::{WorkspacePopover, WorkspacePopoverAction, WorkspacePopoverInput},
@@ -316,6 +320,8 @@ impl ShellApp {
                     venue_states_rx: services.venue_directory.subscribe_states(),
                     venue_directory: Arc::clone(&services.venue_directory),
                     network_rx: services.config.subscribe_network(),
+                    market_calendar: Arc::clone(&services.market_calendar),
+                    pinned_markets_rx: services.config.subscribe_pinned_markets(),
                     clock: Arc::clone(&services.clock),
                 },
             );
@@ -816,6 +822,26 @@ impl ShellApp {
             }
         }
 
+        for action in self.statusbar.drain_session_actions() {
+            match action {
+                SessionsPopoverAction::TogglePin(mic) => {
+                    if let Err(err) = self.services.config.update(|cfg: &mut AppConfig| {
+                        toggle_pinned_market(&mut cfg.pinned_markets, mic.as_str())
+                    }) {
+                        let item = ToastItem::new(
+                            ToastTone::Danger,
+                            tr.text("shell.market_hours.pin_save_failed"),
+                        )
+                        .detail(SmolStr::new(err.to_string()));
+                        self.toast_host.push(window, item, &theme);
+                    }
+                }
+                SessionsPopoverAction::RefreshCalendar => {
+                    self.services.market_calendar.refresh_now();
+                }
+            }
+        }
+
         let venue_reqs: Vec<VenueHostRequest> =
             self.venue_requests.borrow_mut().drain(..).collect();
         for req in venue_reqs {
@@ -1258,6 +1284,18 @@ impl ShellApp {
                 .block_on(t.shutdown(Duration::from_secs(2)));
         }
     }
+}
+
+fn toggle_pinned_market(
+    pinned: &mut Vec<SmolStr>,
+    mic: &str,
+) -> Result<(), config::error::ConfigError> {
+    if let Some(pos) = pinned.iter().position(|m| m.as_str() == mic) {
+        pinned.remove(pos);
+    } else if pinned.len() < MAX_PINNED_MARKETS {
+        pinned.push(SmolStr::new(mic));
+    }
+    Ok(())
 }
 
 fn digit_shortcut_index(code: KeyCode) -> Option<usize> {

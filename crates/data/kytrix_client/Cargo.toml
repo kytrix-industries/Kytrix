@@ -19,6 +19,7 @@ const-hex.workspace = true
 data_core.workspace = true
 futures.workspace = true
 http.workspace = true
+jiff.workspace = true
 kytrix_model.workspace = true
 log.workspace = true
 p256.workspace = true

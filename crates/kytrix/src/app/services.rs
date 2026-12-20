@@ -17,9 +17,10 @@ use kytrix_client::{
     auth::service::AuthClient,
     endpoints::{KytrixEndpoints, ROUTE_ACCOUNT, ROUTE_KYTRIX},
     media::XMediaStore,
+    publish::calendar::MarketCalendarStore,
     ws::client::KytrixClient,
 };
-use kytrix_model::ports::{KytrixAuthService, KytrixDataSource, MediaStore};
+use kytrix_model::ports::{KytrixAuthService, KytrixDataSource, MarketCalendarSource, MediaStore};
 use market_model::{
     ports::{CatalogReader, HyperliquidWalletSource, MarketDataSource, VenueDirectory},
     venue::VenueId,
@@ -72,6 +73,7 @@ pub struct ShellServices {
     pub auth: Arc<dyn KytrixAuthService>,
     pub kytrix_data: Arc<dyn KytrixDataSource>,
     pub media_store: Arc<dyn MediaStore>,
+    pub market_calendar: Arc<dyn MarketCalendarSource>,
     pub downloads: Arc<dyn DownloadManager>,
     pub updater: Arc<UpdaterController>,
     pub ai_translator: Arc<SwappableLocalTranslator>,
@@ -137,11 +139,16 @@ pub fn build_production_services(
     let kytrix_client = Arc::new(KytrixClient::new(
         Arc::clone(&auth_client),
         Arc::clone(&transport),
-        endpoints,
+        endpoints.clone(),
         runtime.clone(),
     ));
     let kytrix_ws_metrics = kytrix_client.subscribe_ws_metrics();
     let media_store: Arc<dyn MediaStore> = Arc::new(XMediaStore::new(Arc::clone(&transport)));
+    let market_calendar: Arc<dyn MarketCalendarSource> = Arc::new(MarketCalendarStore::new(
+        endpoints,
+        Arc::clone(&transport),
+        runtime.clone(),
+    ));
 
     let downloads: Arc<dyn DownloadManager> = Arc::new(DownloadProvider::new(
         runtime.clone(),
@@ -184,6 +191,7 @@ pub fn build_production_services(
         auth: auth_client as Arc<dyn KytrixAuthService>,
         kytrix_data: kytrix_client as Arc<dyn KytrixDataSource>,
         media_store,
+        market_calendar,
         downloads,
         updater,
         ai_translator,

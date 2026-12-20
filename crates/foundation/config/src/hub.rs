@@ -6,6 +6,7 @@ use std::{
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
+use smol_str::SmolStr;
 use tokio::sync::watch;
 
 use crate::{
@@ -28,10 +29,17 @@ pub struct VenuesSnapshot {
     pub longbridge_credentials_generation: u64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PinnedMarketsSnapshot {
+    pub mics: Arc<[SmolStr]>,
+    pub generation: u64,
+}
+
 struct HubWriteState {
     network_generation: u64,
     venues_generation: u64,
     longbridge_credentials_generation: u64,
+    pinned_markets_generation: u64,
 }
 
 pub struct ConfigHub {
@@ -41,6 +49,7 @@ pub struct ConfigHub {
     config_tx: watch::Sender<Arc<AppConfig>>,
     network_tx: watch::Sender<Arc<NetworkSnapshot>>,
     venues_tx: watch::Sender<Arc<VenuesSnapshot>>,
+    pinned_markets_tx: watch::Sender<Arc<PinnedMarketsSnapshot>>,
     secrets: Arc<dyn SecretStore>,
 }
 
@@ -50,7 +59,7 @@ impl ConfigHub {
         secrets: Arc<dyn SecretStore>,
     ) -> Result<(Self, Option<RecoveryInfo>), ConfigError> {
         let (config, recovery) = load_or_recover::<AppConfig>(&path)?;
-        config.network.validate()?;
+        config.validate()?;
 
         let shared = Arc::new(config);
         let initial_network = Arc::new(NetworkSnapshot {
@@ -62,10 +71,15 @@ impl ConfigHub {
             generation: 1,
             longbridge_credentials_generation: 1,
         });
+        let initial_pinned_markets = Arc::new(PinnedMarketsSnapshot {
+            mics: Arc::from(shared.pinned_markets.as_slice()),
+            generation: 1,
+        });
 
         let (config_tx, _) = watch::channel(Arc::clone(&shared));
         let (network_tx, _) = watch::channel(initial_network);
         let (venues_tx, _) = watch::channel(initial_venues);
+        let (pinned_markets_tx, _) = watch::channel(initial_pinned_markets);
 
         let hub = Self {
             path,
@@ -74,10 +88,12 @@ impl ConfigHub {
                 network_generation: 1,
                 venues_generation: 1,
                 longbridge_credentials_generation: 1,
+                pinned_markets_generation: 1,
             }),
             config_tx,
             network_tx,
             venues_tx,
+            pinned_markets_tx,
             secrets,
         };
         Ok((hub, recovery))
@@ -103,11 +119,12 @@ impl ConfigHub {
         let previous = self.current.load_full();
         let mut candidate = (*previous).clone();
         mutate(&mut candidate)?;
-        candidate.network.validate()?;
+        candidate.validate()?;
         save_atomic(&self.path, &candidate)?;
 
         let network_changed = candidate.network != previous.network;
         let venues_changed = candidate.venues != previous.venues;
+        let pinned_markets_changed = candidate.pinned_markets != previous.pinned_markets;
         let next = Arc::new(candidate);
         self.current.store(Arc::clone(&next));
         let _ = self.config_tx.send(Arc::clone(&next));
@@ -133,6 +150,15 @@ impl ConfigHub {
                 longbridge_credentials_generation: state.longbridge_credentials_generation,
             });
             let _ = self.venues_tx.send(snapshot);
+        }
+
+        if pinned_markets_changed {
+            state.pinned_markets_generation += 1;
+            let snapshot = Arc::new(PinnedMarketsSnapshot {
+                mics: Arc::from(next.pinned_markets.as_slice()),
+                generation: state.pinned_markets_generation,
+            });
+            let _ = self.pinned_markets_tx.send(snapshot);
         }
 
         Ok(next)
@@ -174,6 +200,10 @@ impl ConfigHub {
 
     pub fn subscribe_venues(&self) -> watch::Receiver<Arc<VenuesSnapshot>> {
         self.venues_tx.subscribe()
+    }
+
+    pub fn subscribe_pinned_markets(&self) -> watch::Receiver<Arc<PinnedMarketsSnapshot>> {
+        self.pinned_markets_tx.subscribe()
     }
 
     pub fn secrets(&self) -> &Arc<dyn SecretStore> {

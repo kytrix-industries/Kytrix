@@ -1865,19 +1865,34 @@ prediction_selector:
 
 shell:
   market_hours:
-    americas: 美股
-    europe: 欧股
-    asia: 亚太
+    title: 全球市场
+    group_americas: 美洲
+    group_europe: 欧洲
+    group_asia_pacific: 亚太
+    group_derivatives_fx: 期货与外汇
     pre: 盘前
     open: 盘中
     lunch: 午休
     post: 盘后
     overnight: 夜盘
     closed: 休市
-    title: 全球主要股市交易时段
-    nyse_nasdaq: 美洲 · NYSE / NASDAQ
-    lse_xetra: 欧洲 · LSE / XETRA
-    tse_hkex_sse: 亚洲 · TSE / HKEX / SSE
+    next_pre: "距盘前 %{time}"
+    next_open: "距开盘 %{time}"
+    next_lunch: "距午休 %{time}"
+    next_post: "距盘后 %{time}"
+    next_overnight: "距夜盘 %{time}"
+    next_closed: "距休市 %{time}"
+    override_holiday: 休市
+    override_early_close: 提前休市
+    override_special_hours: 特殊时段
+    override_ad_hoc_halt: 临时停盘
+    pin_tooltip: 置顶到底栏
+    unpin_tooltip: 从底栏取消置顶
+    pin_limit_tooltip: 最多置顶 4 个市场
+    refresh_tooltip: 刷新交易日历
+    degraded_notice: 离线估算 · 未校验最新节假日
+    collapsed_trigger_a11y: 全球市场交易时段
+    pin_save_failed: 保存置顶市场失败
   ws_status:
     title: 活跃 WebSocket 连接延迟
     connected: 已连接
