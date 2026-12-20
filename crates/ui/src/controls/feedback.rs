@@ -51,8 +51,23 @@ fn badge_colors(theme: &Theme, tone: BadgeTone) -> (Color, Color) {
     }
 }
 
-fn badge_text_style(theme: &Theme, fg: Color, tabular: bool) -> crate::text::shaper::TextStyle {
-    let ts = theme.text_style(TextRole::CompactLabel, fg);
+fn badge_text_style(
+    theme: &Theme,
+    fg: Color,
+    tabular: bool,
+    mono: bool,
+) -> crate::text::shaper::TextStyle {
+    let mut ts = theme.text_style(
+        if mono {
+            TextRole::NumericCompact
+        } else {
+            TextRole::CompactLabel
+        },
+        fg,
+    );
+    if mono {
+        ts = ts.with_weight(500);
+    }
     if tabular { ts.tabular() } else { ts }
 }
 
@@ -63,6 +78,7 @@ pub struct BadgeHandle {
     icon_node: Option<(NodeId, IconName)>,
     label_node: NodeId,
     tabular: bool,
+    mono: bool,
     tone: BadgeTone,
 }
 
@@ -121,7 +137,7 @@ impl BadgeHandle {
                 .text_content(self.label_node)
                 .cloned()
                 .expect("badge label");
-            c.style_override = Some(badge_text_style(theme, fg, self.tabular));
+            c.style_override = Some(badge_text_style(theme, fg, self.tabular, self.mono));
             c.version = c.version.wrapping_add(1);
             window.set_text_content(self.label_node, c);
         } else {
@@ -136,6 +152,7 @@ widget_struct! {
         live_dot: bool = false,
         leading_icon: Option<IconName> = None,
         tabular: bool = true,
+        mono: bool = false,
     }
     new(label: impl Into<SmolStr> => label: SmolStr = label.into())
     setters {
@@ -143,6 +160,7 @@ widget_struct! {
         const live_dot: bool;
         const_some leading_icon: IconName;
         const tabular: bool;
+        const mono: bool;
     }
 }
 
@@ -177,7 +195,7 @@ impl Badge {
         let label_node = ctx.text_plain(
             node,
             self.label.clone(),
-            badge_text_style(&ctx.theme, fg, self.tabular),
+            badge_text_style(&ctx.theme, fg, self.tabular, self.mono),
         );
         BadgeHandle {
             root: node,
@@ -185,6 +203,7 @@ impl Badge {
             icon_node,
             label_node,
             tabular: self.tabular,
+            mono: self.mono,
             tone: self.tone,
         }
     }

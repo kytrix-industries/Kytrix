@@ -1359,7 +1359,7 @@ fn mount_pinned_market_item(
     ctx.window.set_pointer_transparent(item_node, true);
 
     let mic_style = theme
-        .text_style(TextRole::CompactLabel, p.text_primary)
+        .text_style(TextRole::NumericCompact, p.text_primary)
         .with_weight(600)
         .with_wrap(TextWrap::NoWrap);
     let mic_node = ctx.mount_text_styled(

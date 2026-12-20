@@ -819,7 +819,7 @@ fn mount_market_row(
 
     Badge::new(snap.mic.clone())
         .tone(BadgeTone::Neutral)
-        .tabular(false)
+        .mono(true)
         .mount(ctx, top_left);
 
     if let Some(name_key) = market_name_i18n_key(snap.mic.as_str()) {

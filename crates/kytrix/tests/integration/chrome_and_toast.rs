@@ -25,7 +25,7 @@ use ui::{
     event::{KeyCode, Modifiers},
     kit::icon::IconName,
     math::{LogicalPoint, px},
-    style::Clip,
+    style::{Clip, FontFamilyRole},
     tree::{FocusPolicy, NodeId},
 };
 
@@ -213,6 +213,13 @@ fn market_calendar_statusbar_pinned_chips_and_sessions_popover() {
                         .is_transparent()
                 );
             }
+            let mic_node = win.children(*item_node)[0];
+            assert_eq!(
+                win.text_content(mic_node)
+                    .and_then(|c| c.style_override.as_ref())
+                    .map(|s| s.family_role),
+                Some(FontFamilyRole::Mono)
+            );
         }
 
         let texts = h.collect_subtree_texts(left_slot);
@@ -407,12 +414,12 @@ fn market_calendar_statusbar_pinned_chips_and_sessions_popover() {
                     .background,
                 palette.control,
             );
+            let mic_badge_label = win.children(mic_badge)[0];
+            let mic_tc = win.text_content(mic_badge_label).expect("mic text");
+            assert_eq!(mic_tc.text.as_str(), mic);
             assert_eq!(
-                win.text_content(win.children(mic_badge)[0])
-                    .expect("mic text")
-                    .text
-                    .as_str(),
-                mic
+                mic_tc.style_override.as_ref().map(|s| s.family_role),
+                Some(FontFamilyRole::Mono)
             );
             assert_eq!(
                 win.text_content(tl_children[1])

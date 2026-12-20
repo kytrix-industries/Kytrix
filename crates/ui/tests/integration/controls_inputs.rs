@@ -35,7 +35,7 @@ use ui::{
         surface::CanvasRoot,
     },
     math::{LogicalEdges, LogicalPoint, LogicalSize, ScaleFactor, px},
-    style::LayoutStyle,
+    style::{FontFamilyRole, LayoutStyle},
     theme::{ControlSize, MarketColorScheme, Theme, ThemeConfig},
     tree::ScrollAxes,
 };
@@ -1081,7 +1081,7 @@ fn badge_leading_icon_mount_and_in_place_updates() {
         .expect("win");
     let theme = Theme::dark();
     let p = theme.palette;
-    let (mut pin_badge, plain_badge) = {
+    let (mut pin_badge, plain_badge, mut mono_badge) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
         let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().row().gap(px(8.0), px(0.0)));
@@ -1094,7 +1094,11 @@ fn badge_leading_icon_mount_and_in_place_updates() {
             .tone(BadgeTone::Neutral)
             .tabular(false)
             .mount(&mut ctx, root);
-        (pin_badge, plain_badge)
+        let mono_badge = Badge::new("XNYS")
+            .tone(BadgeTone::Neutral)
+            .mono(true)
+            .mount(&mut ctx, root);
+        (pin_badge, plain_badge, mono_badge)
     };
     let _ = app.step_window(wid, 16.0).expect("init");
 
@@ -1184,5 +1188,21 @@ fn badge_leading_icon_mount_and_in_place_updates() {
         w.remove_node(pin_badge.root());
         pin_badge.set_content(w, "DEAD", BadgeTone::Danger, &theme);
         assert_eq!(pin_badge.tone(), BadgeTone::Success);
+
+        let mono_label = w.children(mono_badge.root())[0];
+        let mono_style0 = w
+            .text_content(mono_label)
+            .and_then(|c| c.style_override.as_ref())
+            .expect("mono badge style");
+        assert_eq!(mono_style0.family_role, FontFamilyRole::Mono);
+        assert_eq!(mono_style0.font_weight, 500);
+        mono_badge.set_content(w, "XNAS", BadgeTone::Info, &theme);
+        let mono_style1 = w
+            .text_content(mono_label)
+            .and_then(|c| c.style_override.as_ref())
+            .expect("mono badge style after tone update");
+        assert_eq!(mono_style1.family_role, FontFamilyRole::Mono);
+        assert_eq!(mono_style1.font_weight, 500);
+        assert_eq!(mono_style1.color, p.info);
     }
 }
