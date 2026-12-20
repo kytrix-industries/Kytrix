@@ -1,0 +1,1477 @@
+use std::collections::{BTreeMap, HashSet};
+
+use data_core::time::UnixMillis;
+use i18n::{locale::Locale, translate::Translate};
+use kytrix_model::{
+    domains::{
+        CalendarDate, CryptoEtfSnapshot, EtfAsset as ModelEtfAsset, EtfAssetTable, EtfFlowRow,
+    },
+    error::KytrixError,
+};
+use proptest::prelude::*;
+use smol_str::SmolStr;
+use time::{Date, Duration, Month, UtcOffset};
+use ui::{chart::ChartLayer, reactive::ReactiveRuntime, theme::Theme};
+use widget::{
+    contract::Widget,
+    descriptor::{InstrumentRole, WidgetCategory},
+    persistence::{
+        VersionedWidgetConfig, WidgetConfig, WidgetConfigSchemaVersion, decode_or_default,
+    },
+    services::LanguageState,
+};
+use widget_crypto_etf::{
+    analytics::{
+        BarIssuerBreakdown, EtfProjection, IssuerLeaderboardRow, LedgerSummaryStats, ResampledBar,
+        StreakSummary, build_issuer_rows, compute_ledger_summary,
+    },
+    config::{
+        CryptoEtfConfig, EtfBarMode, EtfGranularity, EtfMaPeriod, EtfView, EtfWindow,
+        IssuerSortColumn, IssuerSortSpec,
+    },
+    model::{
+        EtfAsset, EtfAssetMatrix, EtfError, EtfParseError, EtfSnapshot, MAX_ETF_DAYS_PER_ASSET,
+        MAX_ETF_TICKERS, all_tickers_mask, format_axis_tick, format_header_date, format_money,
+        format_month_date, format_short_date, format_signed_money, format_updated_time,
+        format_week_range, format_win_rate, strip_paragraph_markup,
+    },
+    scene::{
+        EtfSceneScratch, FlowBaseSceneInput, FlowHoverInput, IssuersBaseSceneInput,
+        build_flow_base_scene, build_issuers_base_scene, evaluate_flow_hover,
+    },
+    viewport::{DEFAULT_VISIBLE_BARS, EtfViewport, MIN_VISIBLE_BARS, VisibleRange},
+    widget::CryptoEtfWidget,
+};
+
+fn cal(year: i16, month: u8, day: u8) -> CalendarDate {
+    CalendarDate { year, month, day }
+}
+
+fn calendar_date(date: Date) -> CalendarDate {
+    CalendarDate {
+        year: date.year() as i16,
+        month: u8::from(date.month()),
+        day: date.day(),
+    }
+}
+
+fn make_lang() -> LanguageState {
+    let mut reactive = ReactiveRuntime::new();
+    let store = i18n_locales::catalog::embedded();
+    let translate = Translate::new(store, Locale::En);
+    LanguageState::new(&mut reactive, translate)
+}
+
+fn build_sample_snapshot() -> CryptoEtfSnapshot {
+    let mut btc_rows = Vec::with_capacity(40);
+    let start_julian = Date::from_calendar_date(2026, Month::February, 4)
+        .expect("start date")
+        .to_julian_day();
+    for offset in 0..40_i32 {
+        let date = calendar_date(Date::from_julian_day(start_julian + offset).expect("day date"));
+        let row = if offset == 39 {
+            EtfFlowRow {
+                date,
+                values: vec![Some(120.5), Some(-45.2)],
+                total: Some(75.3),
+            }
+        } else if offset == 0 {
+            EtfFlowRow {
+                date,
+                values: vec![Some(1_000.0), None],
+                total: Some(1_000.0),
+            }
+        } else if offset % 3 == 0 {
+            EtfFlowRow {
+                date,
+                values: vec![Some(50.0), Some(-80.0)],
+                total: Some(-30.0),
+            }
+        } else {
+            EtfFlowRow {
+                date,
+                values: vec![Some(40.0), Some(10.0)],
+                total: Some(50.0),
+            }
+        };
+        btc_rows.push(row);
+    }
+
+    let eth_rows = vec![
+        EtfFlowRow {
+            date: cal(2026, 3, 11),
+            values: vec![Some(210.0), Some(40.0)],
+            total: Some(250.0),
+        },
+        EtfFlowRow {
+            date: cal(2026, 3, 15),
+            values: vec![Some(-80.5), Some(20.0)],
+            total: Some(-60.5),
+        },
+    ];
+
+    let hype_rows = vec![EtfFlowRow {
+        date: cal(2026, 3, 15),
+        values: vec![Some(12.5)],
+        total: Some(12.5),
+    }];
+
+    CryptoEtfSnapshot {
+        assets: vec![
+            EtfAssetTable {
+                asset: ModelEtfAsset::Btc,
+                tickers: vec![SmolStr::new_static("IBIT"), SmolStr::new_static("FBTC")],
+                rows: btc_rows,
+            },
+            EtfAssetTable {
+                asset: ModelEtfAsset::Eth,
+                tickers: vec![SmolStr::new_static("ETHA"), SmolStr::new_static("FETH")],
+                rows: eth_rows,
+            },
+            EtfAssetTable {
+                asset: ModelEtfAsset::Hype,
+                tickers: vec![SmolStr::new_static("BHYP")],
+                rows: hype_rows,
+            },
+        ],
+        updated_at_ms: UnixMillis::new(1_773_532_800_000).expect("valid ts"),
+    }
+}
+
+#[test]
+fn descriptor_config_v1_and_error_codes() {
+    assert_eq!(CryptoEtfWidget::DESCRIPTOR.id.as_str(), "kytrix.crypto_etf");
+    assert_eq!(
+        CryptoEtfWidget::DESCRIPTOR.display_name_key,
+        "widget.names.crypto_etf"
+    );
+    assert_eq!(
+        CryptoEtfWidget::DESCRIPTOR.description_key,
+        Some("widget.descriptions.crypto_etf")
+    );
+    assert_eq!(CryptoEtfWidget::DESCRIPTOR.category, WidgetCategory::Macro);
+    assert_eq!(
+        CryptoEtfWidget::DESCRIPTOR.instrument_role,
+        InstrumentRole::None
+    );
+    assert_eq!(
+        CryptoEtfConfig::SCHEMA_VERSION,
+        WidgetConfigSchemaVersion::V1
+    );
+
+    let custom_cfg = CryptoEtfConfig {
+        asset: EtfAsset::Eth,
+        view: EtfView::Issuers,
+        selected_funds: vec![SmolStr::new_static("ETHA")],
+        granularity: EtfGranularity::Weekly,
+        window: EtfWindow::Days180,
+        bar_mode: EtfBarMode::Stacked,
+        show_cumulative: false,
+        ma_period: EtfMaPeriod::Days7,
+        issuer_sort: IssuerSortSpec {
+            column: IssuerSortColumn::Window,
+            descending: false,
+        },
+    };
+    let encoded = VersionedWidgetConfig::encode(&custom_cfg).expect("encode config");
+    assert_eq!(encoded.schema_version, WidgetConfigSchemaVersion::V1);
+    assert_eq!(encoded.decode::<CryptoEtfConfig>(), Some(custom_cfg));
+
+    let empty_payload = serde_json::from_str::<CryptoEtfConfig>("{}").expect("empty object");
+    assert_eq!(empty_payload, CryptoEtfConfig::default());
+    assert!(empty_payload.show_cumulative);
+    assert_eq!(empty_payload.window, EtfWindow::Days90);
+    assert_eq!(
+        empty_payload.issuer_sort,
+        IssuerSortSpec {
+            column: IssuerSortColumn::Cumulative,
+            descending: true,
+        }
+    );
+
+    let malformed = serde_json::from_str::<VersionedWidgetConfig>(
+        r#"{"schema_version":1,"payload":"corrupt"}"#,
+    )
+    .expect("envelope parse");
+    assert_eq!(malformed.decode::<CryptoEtfConfig>(), None);
+    assert_eq!(
+        decode_or_default::<CryptoEtfConfig>(Some(malformed)),
+        CryptoEtfConfig::default()
+    );
+
+    let lang = make_lang();
+    let too_many_tickers = EtfParseError::TooManyTickers {
+        asset: EtfAsset::Btc,
+        maximum: MAX_ETF_TICKERS,
+    };
+    assert_eq!(too_many_tickers.code(), "too_many_tickers");
+    assert!(
+        too_many_tickers
+            .localized_message(&lang)
+            .contains("64-ticker")
+    );
+    assert_eq!(EtfError::Unavailable.code(), "unavailable");
+    assert_eq!(EtfError::EntitlementRequired.code(), "entitlement_required");
+    assert!(EtfError::from(KytrixError::EntitlementRequired).is_entitlement_required());
+
+    assert_eq!(
+        strip_paragraph_markup("<p align=\"center\">Sign in required.</p>"),
+        "Sign in required."
+    );
+}
+
+#[test]
+fn parsing_rejects_boundary_violations() {
+    let base_day = Date::from_calendar_date(2025, Month::January, 1).expect("base date");
+
+    let tickers_65: Vec<SmolStr> = (0..65).map(|i| SmolStr::new(format!("F{i:02}"))).collect();
+    let too_many_tickers = CryptoEtfSnapshot {
+        assets: vec![EtfAssetTable {
+            asset: ModelEtfAsset::Btc,
+            tickers: tickers_65,
+            rows: vec![EtfFlowRow {
+                date: calendar_date(base_day),
+                values: vec![Some(1.0); 65],
+                total: Some(65.0),
+            }],
+        }],
+        updated_at_ms: UnixMillis::ZERO,
+    };
+    assert!(matches!(
+        EtfSnapshot::from_model(too_many_tickers),
+        Err(EtfParseError::TooManyTickers {
+            asset: EtfAsset::Btc,
+            maximum: 64
+        })
+    ));
+
+    let tickers_64: Vec<SmolStr> = (0..64).map(|i| SmolStr::new(format!("F{i:02}"))).collect();
+    let exact_64 = CryptoEtfSnapshot {
+        assets: vec![EtfAssetTable {
+            asset: ModelEtfAsset::Btc,
+            tickers: tickers_64,
+            rows: vec![EtfFlowRow {
+                date: calendar_date(base_day),
+                values: vec![Some(1.0); 64],
+                total: Some(64.0),
+            }],
+        }],
+        updated_at_ms: UnixMillis::ZERO,
+    };
+    let parsed_64 = EtfSnapshot::from_model(exact_64).expect("64 tickers allowed");
+    let mat_64 = parsed_64.matrix(EtfAsset::Btc);
+    assert_eq!(mat_64.ticker_count(), 64);
+    assert_eq!(mat_64.all_tickers_mask(), u64::MAX);
+
+    let too_many_rows_vec: Vec<EtfFlowRow> = (0..=MAX_ETF_DAYS_PER_ASSET)
+        .map(|i| EtfFlowRow {
+            date: calendar_date(base_day + Duration::days(i as i64)),
+            values: vec![Some(1.0)],
+            total: Some(1.0),
+        })
+        .collect();
+    let too_many_rows = CryptoEtfSnapshot {
+        assets: vec![EtfAssetTable {
+            asset: ModelEtfAsset::Btc,
+            tickers: vec![SmolStr::new_static("IBIT")],
+            rows: too_many_rows_vec,
+        }],
+        updated_at_ms: UnixMillis::ZERO,
+    };
+    assert!(matches!(
+        EtfSnapshot::from_model(too_many_rows),
+        Err(EtfParseError::TooManyRows {
+            asset: EtfAsset::Btc,
+            maximum: 16_384
+        })
+    ));
+
+    let duplicate_date = CryptoEtfSnapshot {
+        assets: vec![EtfAssetTable {
+            asset: ModelEtfAsset::Btc,
+            tickers: vec![SmolStr::new_static("IBIT")],
+            rows: vec![
+                EtfFlowRow {
+                    date: cal(2026, 3, 2),
+                    values: vec![Some(10.0)],
+                    total: Some(10.0),
+                },
+                EtfFlowRow {
+                    date: cal(2026, 3, 1),
+                    values: vec![Some(20.0)],
+                    total: Some(20.0),
+                },
+                EtfFlowRow {
+                    date: cal(2026, 3, 2),
+                    values: vec![Some(30.0)],
+                    total: Some(30.0),
+                },
+            ],
+        }],
+        updated_at_ms: UnixMillis::ZERO,
+    };
+    assert!(matches!(
+        EtfSnapshot::from_model(duplicate_date),
+        Err(EtfParseError::DuplicateDate {
+            asset: EtfAsset::Btc,
+            ..
+        })
+    ));
+
+    let invalid_date = CryptoEtfSnapshot {
+        assets: vec![EtfAssetTable {
+            asset: ModelEtfAsset::Btc,
+            tickers: vec![SmolStr::new_static("IBIT")],
+            rows: vec![EtfFlowRow {
+                date: cal(2026, 2, 30),
+                values: vec![Some(10.0)],
+                total: Some(10.0),
+            }],
+        }],
+        updated_at_ms: UnixMillis::ZERO,
+    };
+    assert!(matches!(
+        EtfSnapshot::from_model(invalid_date),
+        Err(EtfParseError::InvalidDate {
+            asset: EtfAsset::Btc,
+            ..
+        })
+    ));
+
+    let column_mismatch = CryptoEtfSnapshot {
+        assets: vec![EtfAssetTable {
+            asset: ModelEtfAsset::Sol,
+            tickers: vec![SmolStr::new_static("BSOL"), SmolStr::new_static("FSOL")],
+            rows: vec![EtfFlowRow {
+                date: cal(2026, 3, 15),
+                values: vec![Some(5.0)],
+                total: Some(5.0),
+            }],
+        }],
+        updated_at_ms: UnixMillis::ZERO,
+    };
+    assert!(matches!(
+        EtfSnapshot::from_model(column_mismatch),
+        Err(EtfParseError::ColumnMismatch {
+            asset: EtfAsset::Sol,
+            ..
+        })
+    ));
+
+    let nan_val = CryptoEtfSnapshot {
+        assets: vec![EtfAssetTable {
+            asset: ModelEtfAsset::Eth,
+            tickers: vec![SmolStr::new_static("ETHA")],
+            rows: vec![EtfFlowRow {
+                date: cal(2026, 3, 15),
+                values: vec![Some(f64::NAN)],
+                total: None,
+            }],
+        }],
+        updated_at_ms: UnixMillis::ZERO,
+    };
+    assert!(matches!(
+        EtfSnapshot::from_model(nan_val),
+        Err(EtfParseError::NonFiniteTotal {
+            asset: EtfAsset::Eth,
+            ..
+        })
+    ));
+
+    let sum_overflow = CryptoEtfSnapshot {
+        assets: vec![EtfAssetTable {
+            asset: ModelEtfAsset::Btc,
+            tickers: vec![SmolStr::new_static("IBIT"), SmolStr::new_static("FBTC")],
+            rows: vec![EtfFlowRow {
+                date: cal(2026, 3, 15),
+                values: vec![Some(1e308), Some(1e308)],
+                total: None,
+            }],
+        }],
+        updated_at_ms: UnixMillis::ZERO,
+    };
+    assert!(matches!(
+        EtfSnapshot::from_model(sum_overflow),
+        Err(EtfParseError::NonFiniteTotal {
+            asset: EtfAsset::Btc,
+            ..
+        })
+    ));
+
+    let non_finite_explicit_total = CryptoEtfSnapshot {
+        assets: vec![EtfAssetTable {
+            asset: ModelEtfAsset::Btc,
+            tickers: vec![SmolStr::new_static("IBIT")],
+            rows: vec![EtfFlowRow {
+                date: cal(2026, 3, 15),
+                values: vec![Some(10.0)],
+                total: Some(f64::INFINITY),
+            }],
+        }],
+        updated_at_ms: UnixMillis::ZERO,
+    };
+    assert!(matches!(
+        EtfSnapshot::from_model(non_finite_explicit_total),
+        Err(EtfParseError::NonFiniteTotal {
+            asset: EtfAsset::Btc,
+            ..
+        })
+    ));
+
+    let cumulative_overflow = CryptoEtfSnapshot {
+        assets: vec![EtfAssetTable {
+            asset: ModelEtfAsset::Btc,
+            tickers: vec![SmolStr::new_static("IBIT")],
+            rows: vec![
+                EtfFlowRow {
+                    date: cal(2026, 3, 14),
+                    values: vec![Some(1e308)],
+                    total: Some(1e308),
+                },
+                EtfFlowRow {
+                    date: cal(2026, 3, 15),
+                    values: vec![Some(1e308)],
+                    total: Some(1e308),
+                },
+            ],
+        }],
+        updated_at_ms: UnixMillis::ZERO,
+    };
+    assert!(matches!(
+        EtfSnapshot::from_model(cumulative_overflow),
+        Err(EtfParseError::NonFiniteAssets {
+            asset: EtfAsset::Btc,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn parsing_out_of_order_equivalence_ghost_pruning_total_only_and_single_day() {
+    let ordered = build_sample_snapshot();
+    let mut unordered = ordered.clone();
+    unordered.assets[0].rows.reverse();
+    unordered.assets[1].rows.swap(0, 1);
+
+    let snap_ordered = EtfSnapshot::from_model(ordered).expect("ordered snapshot");
+    let snap_unordered = EtfSnapshot::from_model(unordered).expect("unordered snapshot");
+    assert_eq!(snap_ordered, snap_unordered);
+
+    let btc = snap_ordered.matrix(EtfAsset::Btc);
+    assert_eq!(btc.day_count(), 40);
+    assert_eq!(
+        btc.tickers.as_ref(),
+        &[SmolStr::new_static("IBIT"), SmolStr::new_static("FBTC")]
+    );
+    assert!(snap_ordered.matrix(EtfAsset::Sol).is_empty());
+
+    let hype = snap_ordered.matrix(EtfAsset::Hype);
+    assert_eq!(hype.day_count(), 1);
+    assert_eq!(hype.ticker_count(), 1);
+    for gran in EtfGranularity::ALL {
+        let proj = EtfProjection::build(&hype, hype.all_tickers_mask(), gran);
+        assert_eq!(proj.bars.len(), 1);
+        assert!((proj.bars[0].net_flow - 12.5).abs() < 1e-12);
+        assert!((proj.bars[0].cum_flow - 12.5).abs() < 1e-12);
+        assert_eq!(proj.streak.days, 1);
+        assert_eq!(proj.streak.direction, 1);
+        assert_eq!(proj.partial_disclosure, None);
+    }
+
+    let ghost_snapshot = CryptoEtfSnapshot {
+        assets: vec![
+            EtfAssetTable {
+                asset: ModelEtfAsset::Btc,
+                tickers: vec![
+                    SmolStr::new_static("GHOST1"),
+                    SmolStr::new_static("IBIT"),
+                    SmolStr::new_static("GHOST2"),
+                    SmolStr::new_static("FBTC"),
+                ],
+                rows: vec![
+                    EtfFlowRow {
+                        date: cal(2026, 3, 10),
+                        values: vec![None, Some(10.0), None, None],
+                        total: Some(10.0),
+                    },
+                    EtfFlowRow {
+                        date: cal(2026, 3, 11),
+                        values: vec![None, None, None, Some(25.0)],
+                        total: Some(25.0),
+                    },
+                    EtfFlowRow {
+                        date: cal(2026, 3, 12),
+                        values: vec![None, None, None, None],
+                        total: Some(42.5),
+                    },
+                ],
+            },
+            EtfAssetTable {
+                asset: ModelEtfAsset::Eth,
+                tickers: vec![
+                    SmolStr::new_static("EMPTY_A"),
+                    SmolStr::new_static("EMPTY_B"),
+                ],
+                rows: vec![EtfFlowRow {
+                    date: cal(2026, 3, 12),
+                    values: vec![None, None],
+                    total: None,
+                }],
+            },
+        ],
+        updated_at_ms: UnixMillis::ZERO,
+    };
+    let parsed_ghost = EtfSnapshot::from_model(ghost_snapshot).expect("ghost snapshot");
+    let mat_btc = parsed_ghost.matrix(EtfAsset::Btc);
+    assert_eq!(
+        mat_btc.tickers.as_ref(),
+        &[SmolStr::new_static("IBIT"), SmolStr::new_static("FBTC")]
+    );
+    assert_eq!(mat_btc.day_total_present.as_ref(), &[true, true, true]);
+    assert!((mat_btc.day_totals[2] - 42.5).abs() < 1e-12);
+
+    let proj_all =
+        EtfProjection::build(&mat_btc, mat_btc.all_tickers_mask(), EtfGranularity::Daily);
+    assert!(proj_all.bars[2].has_any_present);
+    assert!((proj_all.bars[2].net_flow - 42.5).abs() < 1e-12);
+    assert_eq!(proj_all.latest_flow, Some(42.5));
+
+    let proj_ibit = EtfProjection::build(&mat_btc, 1u64, EtfGranularity::Daily);
+    assert!(!proj_ibit.bars[2].has_any_present);
+    assert_eq!(proj_ibit.bars[2].net_flow, 0.0);
+    assert_eq!(proj_ibit.latest_flow, None);
+
+    let mat_eth = parsed_ghost.matrix(EtfAsset::Eth);
+    assert_eq!(
+        mat_eth.tickers.as_ref(),
+        &[
+            SmolStr::new_static("EMPTY_A"),
+            SmolStr::new_static("EMPTY_B")
+        ]
+    );
+    assert_eq!(mat_eth.day_total_present.as_ref(), &[false]);
+}
+
+type GenRow = (Date, Vec<Option<f64>>, Option<f64>);
+type MatrixOracleInput = (
+    Vec<GenRow>,
+    u64,
+    EtfGranularity,
+    usize,
+    usize,
+    IssuerSortSpec,
+);
+
+fn oracle_check_projection(
+    rows: &[GenRow],
+    selected_mask: u64,
+    granularity: EtfGranularity,
+    range_start_raw: usize,
+    range_end_raw: usize,
+    sort_spec: IssuerSortSpec,
+) -> Result<(), TestCaseError> {
+    let f = rows[0].1.len();
+    let tickers: Vec<SmolStr> = (0..f).map(|i| SmolStr::new(format!("T{i:02}"))).collect();
+    let model_rows: Vec<EtfFlowRow> = rows
+        .iter()
+        .map(|(d, vals, tot)| EtfFlowRow {
+            date: calendar_date(*d),
+            values: vals.clone(),
+            total: *tot,
+        })
+        .collect();
+    let snap = CryptoEtfSnapshot {
+        assets: vec![EtfAssetTable {
+            asset: ModelEtfAsset::Btc,
+            tickers,
+            rows: model_rows,
+        }],
+        updated_at_ms: UnixMillis::new(1_773_532_800_000).expect("ts"),
+    };
+    let parsed = EtfSnapshot::from_model(snap).expect("valid generated snapshot");
+    let matrix = parsed.matrix(EtfAsset::Btc);
+
+    let mut active_raw_cols = Vec::new();
+    for ti in 0..f {
+        if rows.iter().any(|(_, vals, _)| vals[ti].is_some()) {
+            active_raw_cols.push(ti);
+        }
+    }
+    if active_raw_cols.is_empty() {
+        active_raw_cols.extend(0..f);
+    }
+    let af = active_raw_cols.len();
+    let all_mask = all_tickers_mask(af);
+    let eff_mask = (selected_mask & all_mask).max(1);
+    let is_all = eff_mask == all_mask;
+
+    let proj = EtfProjection::build(&matrix, eff_mask, granularity);
+    let d = rows.len();
+
+    let mut naive_daily_flows = Vec::with_capacity(d);
+    let mut naive_daily_present = Vec::with_capacity(d);
+    let mut naive_daily_masks = Vec::with_capacity(d);
+
+    for (day_idx, (_, vals, tot)) in rows.iter().enumerate() {
+        let mut day_mask = 0u64;
+        let mut all_sum = 0.0f64;
+        let mut any_all = false;
+        let mut sel_sum = 0.0f64;
+        let mut any_sel = false;
+        for (active_i, &raw_i) in active_raw_cols.iter().enumerate() {
+            if let Some(v) = vals[raw_i] {
+                day_mask |= 1u64 << active_i;
+                any_all = true;
+                all_sum += v;
+                if (eff_mask & (1u64 << active_i)) != 0 {
+                    any_sel = true;
+                    sel_sum += v;
+                }
+            }
+        }
+        naive_daily_masks.push(day_mask);
+        if is_all {
+            naive_daily_flows.push(tot.unwrap_or(all_sum));
+            naive_daily_present.push(tot.is_some() || any_all);
+        } else {
+            naive_daily_flows.push(if any_sel { sel_sum } else { 0.0 });
+            naive_daily_present.push(any_sel);
+        }
+        prop_assert!((proj.daily_flows[day_idx] - naive_daily_flows[day_idx]).abs() < 1e-9);
+    }
+
+    let mut naive_cum = Vec::with_capacity(d);
+    let mut acc = 0.0f64;
+    for i in 0..d {
+        acc += naive_daily_flows[i];
+        naive_cum.push(acc);
+        prop_assert!((proj.daily_cum[i] - naive_cum[i]).abs() < 1e-9);
+    }
+    prop_assert!((proj.inception_cum - naive_cum[d - 1]).abs() < 1e-9);
+
+    for (i, (&ma7, &ma30)) in proj
+        .daily_ma7
+        .iter()
+        .zip(proj.daily_ma30.iter())
+        .enumerate()
+    {
+        if i + 1 < 7 {
+            prop_assert!(ma7.is_nan());
+        } else {
+            let expected: f64 = naive_daily_flows[i + 1 - 7..=i].iter().sum::<f64>() / 7.0;
+            prop_assert!((ma7 - expected).abs() < 1e-9);
+        }
+        if i + 1 < 30 {
+            prop_assert!(ma30.is_nan());
+        } else {
+            let expected: f64 = naive_daily_flows[i + 1 - 30..=i].iter().sum::<f64>() / 30.0;
+            prop_assert!((ma30 - expected).abs() < 1e-9);
+        }
+    }
+
+    let expected_streak = {
+        let last = d - 1;
+        if !naive_daily_present[last] || naive_daily_flows[last] == 0.0 {
+            StreakSummary::default()
+        } else {
+            let dir: i8 = if naive_daily_flows[last] > 0.0 { 1 } else { -1 };
+            let mut days = 0u32;
+            let mut cum = 0.0f64;
+            for i in (0..=last).rev() {
+                if !naive_daily_present[i] {
+                    break;
+                }
+                let fl = naive_daily_flows[i];
+                if (dir > 0 && fl > 0.0) || (dir < 0 && fl < 0.0) {
+                    days += 1;
+                    cum += fl;
+                } else {
+                    break;
+                }
+            }
+            StreakSummary {
+                days,
+                cumulative_flow: cum,
+                direction: dir,
+            }
+        }
+    };
+    prop_assert_eq!(proj.streak.days, expected_streak.days);
+    prop_assert_eq!(proj.streak.direction, expected_streak.direction);
+    prop_assert!((proj.streak.cumulative_flow - expected_streak.cumulative_flow).abs() < 1e-9);
+
+    let recent_start = d.saturating_sub(5);
+    let mut recent_mask = 0u64;
+    for &m in &naive_daily_masks[recent_start..] {
+        recent_mask |= m;
+    }
+    let latest_mask = naive_daily_masks[d - 1];
+    let exp_reported = (latest_mask & recent_mask).count_ones();
+    let exp_expected = recent_mask.count_ones();
+    let exp_partial = if exp_expected > 0 && (latest_mask & recent_mask) != recent_mask {
+        Some((exp_reported, exp_expected))
+    } else {
+        None
+    };
+    prop_assert_eq!(proj.partial_disclosure, exp_partial);
+    prop_assert_eq!(proj.active_counts(), (exp_reported, exp_expected));
+
+    let group_key = |date: Date| -> i32 {
+        match granularity {
+            EtfGranularity::Daily => date.to_julian_day(),
+            EtfGranularity::Weekly => {
+                let (y, w, _) = date.to_iso_week_date();
+                (y << 6) | i32::from(w)
+            }
+            EtfGranularity::Monthly => (date.year() << 4) | i32::from(u8::from(date.month())),
+        }
+    };
+    let mut naive_bars: Vec<ResampledBar> = Vec::new();
+    let mut start = 0usize;
+    while start < d {
+        let key = group_key(rows[start].0);
+        let mut end = start + 1;
+        while end < d && group_key(rows[end].0) == key {
+            end += 1;
+        }
+        let net: f64 = naive_daily_flows[start..end].iter().sum();
+        let any_p = naive_daily_present[start..end].iter().any(|&p| p);
+        naive_bars.push(ResampledBar {
+            start_day: start,
+            end_day: end,
+            start_date: rows[start].0,
+            end_date: rows[end - 1].0,
+            net_flow: net,
+            cum_flow: naive_cum[end - 1],
+            ma7: if granularity == EtfGranularity::Daily {
+                proj.daily_ma7[end - 1]
+            } else {
+                f64::NAN
+            },
+            ma30: if granularity == EtfGranularity::Daily {
+                proj.daily_ma30[end - 1]
+            } else {
+                f64::NAN
+            },
+            has_any_present: any_p,
+        });
+        start = end;
+    }
+
+    prop_assert_eq!(proj.bars.len(), naive_bars.len());
+    for (b_idx, (got, exp)) in proj.bars.iter().zip(&naive_bars).enumerate() {
+        prop_assert_eq!(got.start_day, exp.start_day);
+        prop_assert_eq!(got.end_day, exp.end_day);
+        prop_assert_eq!(got.start_date, exp.start_date);
+        prop_assert_eq!(got.end_date, exp.end_date);
+        prop_assert_eq!(got.has_any_present, exp.has_any_present);
+        prop_assert!((got.net_flow - exp.net_flow).abs() < 1e-9);
+        prop_assert!((got.cum_flow - exp.cum_flow).abs() < 1e-9);
+        if granularity == EtfGranularity::Daily {
+            if exp.ma7.is_nan() {
+                prop_assert!(got.ma7.is_nan());
+            } else {
+                prop_assert!((got.ma7 - exp.ma7).abs() < 1e-9);
+            }
+            if exp.ma30.is_nan() {
+                prop_assert!(got.ma30.is_nan());
+            } else {
+                prop_assert!((got.ma30 - exp.ma30).abs() < 1e-9);
+            }
+        } else {
+            prop_assert!(got.ma7.is_nan());
+            prop_assert!(got.ma30.is_nan());
+        }
+
+        let bd: BarIssuerBreakdown = proj.bar_breakdown(b_idx, &matrix);
+        let mut present_contribs = Vec::new();
+        let mut unreported = 0u32;
+        for (active_i, &raw_i) in active_raw_cols.iter().enumerate() {
+            if (eff_mask & (1u64 << active_i)) == 0 {
+                continue;
+            }
+            let mut sum = 0.0f64;
+            let mut any_cell = false;
+            for row in &rows[got.start_day..got.end_day] {
+                if let Some(v) = row.1[raw_i] {
+                    sum += v;
+                    any_cell = true;
+                }
+            }
+            if any_cell {
+                present_contribs.push((active_i as u8, sum));
+            } else {
+                unreported += 1;
+            }
+        }
+        prop_assert_eq!(bd.unreported_count, unreported);
+        present_contribs
+            .sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()).then_with(|| a.0.cmp(&b.0)));
+        if present_contribs.len() <= 5 {
+            prop_assert_eq!(usize::from(bd.len), present_contribs.len());
+            for (i, &(ti, fl)) in present_contribs.iter().enumerate() {
+                prop_assert_eq!(bd.entries()[i].ticker_idx, Some(ti));
+                prop_assert!((bd.entries()[i].flow - fl).abs() < 1e-9);
+            }
+        } else {
+            prop_assert_eq!(bd.len, 6);
+            for (i, &(ti, fl)) in present_contribs.iter().take(5).enumerate() {
+                prop_assert_eq!(bd.entries()[i].ticker_idx, Some(ti));
+                prop_assert!((bd.entries()[i].flow - fl).abs() < 1e-9);
+            }
+            let others_sum: f64 = present_contribs[5..].iter().map(|&(_, fl)| fl).sum();
+            prop_assert_eq!(bd.entries()[5].ticker_idx, None);
+            prop_assert!((bd.entries()[5].flow - others_sum).abs() < 1e-9);
+        }
+    }
+
+    let b_len = proj.bars.len();
+    let rs = range_start_raw % b_len;
+    let re = ((range_end_raw % b_len) + 1).max(rs + 1);
+    let summary = proj.window_summary(VisibleRange { start: rs, end: re });
+    let naive_win_tot: f64 = naive_bars[rs..re].iter().map(|b| b.net_flow).sum();
+    let naive_win_avg = naive_win_tot / ((re - rs) as f64);
+    prop_assert_eq!(summary.bar_count, re - rs);
+    prop_assert!((summary.total_flow - naive_win_tot).abs() < 1e-9);
+    prop_assert!((summary.avg_flow - naive_win_avg).abs() < 1e-9);
+
+    let day_s = summary.start_day;
+    let day_e = summary.end_day;
+    let mut issuer_rows: Vec<IssuerLeaderboardRow> = Vec::new();
+    build_issuer_rows(&matrix, &proj, day_s, day_e, sort_spec, &mut issuer_rows);
+    prop_assert_eq!(issuer_rows.len(), af);
+    for r in &issuer_rows {
+        let raw_i = active_raw_cols[r.ticker_idx];
+        let naive_win: f64 = rows[day_s..day_e]
+            .iter()
+            .filter_map(|(_, vals, _)| vals[raw_i])
+            .sum();
+        let naive_inc: f64 = rows.iter().filter_map(|(_, vals, _)| vals[raw_i]).sum();
+        prop_assert!((r.window_flow - naive_win).abs() < 1e-9);
+        prop_assert!((r.inception_cum - naive_inc).abs() < 1e-9);
+        prop_assert!(
+            (matrix.ticker_window_flow(r.ticker_idx, day_s, day_e) - naive_win).abs() < 1e-9
+        );
+        prop_assert!((matrix.ticker_inception_cum(r.ticker_idx) - naive_inc).abs() < 1e-9);
+        match (r.latest_flow, rows[d - 1].1[raw_i]) {
+            (Some(a), Some(b)) => prop_assert!((a - b).abs() < 1e-9),
+            (None, None) => {}
+            _ => prop_assert!(false, "latest_flow mismatch"),
+        }
+    }
+
+    let mut ledger_summary = LedgerSummaryStats::default();
+    compute_ledger_summary(&matrix, &proj, rs, re, &mut ledger_summary);
+    let mut naive_tot_sum = 0.0f64;
+    let mut naive_tot_cnt = 0u32;
+    let mut naive_tot_max: Option<f64> = None;
+    let mut naive_tot_min: Option<f64> = None;
+    for bar in &naive_bars[rs..re] {
+        if bar.has_any_present {
+            naive_tot_sum += bar.net_flow;
+            naive_tot_cnt += 1;
+            naive_tot_max = Some(naive_tot_max.map_or(bar.net_flow, |m| m.max(bar.net_flow)));
+            naive_tot_min = Some(naive_tot_min.map_or(bar.net_flow, |m| m.min(bar.net_flow)));
+        }
+    }
+    prop_assert_eq!(ledger_summary.total_col.count, naive_tot_cnt);
+    prop_assert!((ledger_summary.total_col.total - naive_tot_sum).abs() < 1e-9);
+    if naive_tot_cnt > 0 {
+        prop_assert!(
+            (ledger_summary.total_col.avg.unwrap() - naive_tot_sum / f64::from(naive_tot_cnt))
+                .abs()
+                < 1e-9
+        );
+        prop_assert!((ledger_summary.total_col.max.unwrap() - naive_tot_max.unwrap()).abs() < 1e-9);
+        prop_assert!((ledger_summary.total_col.min.unwrap() - naive_tot_min.unwrap()).abs() < 1e-9);
+    } else {
+        prop_assert_eq!(ledger_summary.total_col.avg, None);
+        prop_assert_eq!(ledger_summary.total_col.max, None);
+        prop_assert_eq!(ledger_summary.total_col.min, None);
+    }
+
+    for (active_i, &raw_i) in active_raw_cols.iter().enumerate() {
+        let mut col_sum = 0.0f64;
+        let mut col_cnt = 0u32;
+        let mut col_max: Option<f64> = None;
+        let mut col_min: Option<f64> = None;
+        for bar in &naive_bars[rs..re] {
+            let mut bar_sum = 0.0f64;
+            let mut any_cell = false;
+            for row in &rows[bar.start_day..bar.end_day] {
+                if let Some(v) = row.1[raw_i] {
+                    bar_sum += v;
+                    any_cell = true;
+                }
+            }
+            if any_cell {
+                col_sum += bar_sum;
+                col_cnt += 1;
+                col_max = Some(col_max.map_or(bar_sum, |m| m.max(bar_sum)));
+                col_min = Some(col_min.map_or(bar_sum, |m| m.min(bar_sum)));
+            }
+        }
+        let got = &ledger_summary.ticker_cols[active_i];
+        prop_assert_eq!(got.count, col_cnt);
+        prop_assert!((got.total - col_sum).abs() < 1e-9);
+        if col_cnt > 0 {
+            prop_assert!((got.avg.unwrap() - col_sum / f64::from(col_cnt)).abs() < 1e-9);
+            prop_assert!((got.max.unwrap() - col_max.unwrap()).abs() < 1e-9);
+            prop_assert!((got.min.unwrap() - col_min.unwrap()).abs() < 1e-9);
+        } else {
+            prop_assert_eq!(got.avg, None);
+            prop_assert_eq!(got.max, None);
+            prop_assert_eq!(got.min, None);
+        }
+    }
+
+    Ok(())
+}
+
+fn arb_etf_matrix_input() -> impl Strategy<Value = MatrixOracleInput> {
+    (1usize..=8, 1usize..=75).prop_flat_map(|(f, d)| {
+        let cell = prop_oneof![
+            2 => Just(None),
+            1 => Just(Some(0.0f64)),
+            7 => (-50000i64..=50000i64).prop_map(|c| Some(c as f64 / 100.0)),
+        ];
+        let row_strat = (
+            prop::collection::vec(cell, f),
+            prop_oneof![
+                7 => Just(None),
+                3 => (-100000i64..=100000i64).prop_map(|c| Some(c as f64 / 100.0)),
+            ],
+        );
+        let rows_strat = prop::collection::vec(row_strat, d).prop_map(|raw_rows| {
+            let start = Date::from_calendar_date(2025, Month::November, 15).expect("start");
+            raw_rows
+                .into_iter()
+                .enumerate()
+                .map(|(i, (vals, tot))| (start + Duration::days(i as i64), vals, tot))
+                .collect::<Vec<_>>()
+        });
+        let mask_strat = 1u64..=((1u64 << f) - 1);
+        let gran_strat = prop_oneof![
+            Just(EtfGranularity::Daily),
+            Just(EtfGranularity::Weekly),
+            Just(EtfGranularity::Monthly),
+        ];
+        let sort_strat = (0usize..5, any::<bool>()).prop_map(|(col_i, desc)| IssuerSortSpec {
+            column: IssuerSortColumn::ALL[col_i],
+            descending: desc,
+        });
+        (
+            rows_strat,
+            mask_strat,
+            gran_strat,
+            0usize..100,
+            0usize..100,
+            sort_strat,
+        )
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn prop_projection_matches_naive_oracle(
+        (rows, selected_mask, granularity, rs, re, sort_spec) in arb_etf_matrix_input()
+    ) {
+        oracle_check_projection(&rows, selected_mask, granularity, rs, re, sort_spec)?;
+    }
+
+    #[test]
+    fn prop_config_v1_roundtrip_and_sanitize(
+        asset_idx in 0usize..4,
+        view_idx in 0usize..3,
+        gran_idx in 0usize..3,
+        win_idx in 0usize..6,
+        mode_idx in 0usize..2,
+        ma_idx in 0usize..3,
+        sort_col_idx in 0usize..5,
+        sort_desc in any::<bool>(),
+        show_cum in any::<bool>(),
+        selected_funds in prop::collection::vec(
+            prop_oneof![
+                Just(SmolStr::new_static("IBIT")),
+                Just(SmolStr::new_static("FBTC")),
+                Just(SmolStr::new_static("ETHA")),
+                Just(SmolStr::new_static("FETH")),
+                Just(SmolStr::new_static("BHYP")),
+                Just(SmolStr::new_static("STALE")),
+                "[A-Z]{3,5}".prop_map(SmolStr::new),
+            ],
+            0..6,
+        ),
+    ) {
+        let cfg = CryptoEtfConfig {
+            asset: EtfAsset::ALL[asset_idx],
+            view: EtfView::ALL[view_idx],
+            selected_funds,
+            granularity: EtfGranularity::ALL[gran_idx],
+            window: EtfWindow::ALL[win_idx],
+            bar_mode: EtfBarMode::ALL[mode_idx],
+            show_cumulative: show_cum,
+            ma_period: EtfMaPeriod::ALL[ma_idx],
+            issuer_sort: IssuerSortSpec {
+                column: IssuerSortColumn::ALL[sort_col_idx],
+                descending: sort_desc,
+            },
+        };
+        let encoded = VersionedWidgetConfig::encode(&cfg).expect("encode");
+        prop_assert_eq!(encoded.schema_version, WidgetConfigSchemaVersion::V1);
+        let decoded = encoded.decode::<CryptoEtfConfig>();
+        prop_assert_eq!(decoded.as_ref(), Some(&cfg));
+
+        let parsed = EtfSnapshot::from_model(build_sample_snapshot()).expect("parse sample");
+        let matrix: EtfAssetMatrix = (*parsed.matrix(cfg.asset)).clone();
+        let mut sanitized = cfg.clone();
+        let changed = sanitized.sanitize_for_asset(&matrix);
+
+        let mut seen = HashSet::new();
+        for f in &sanitized.selected_funds {
+            prop_assert!(matrix.ticker_index(f.as_str()).is_some());
+            prop_assert!(seen.insert(f.clone()));
+        }
+        if matrix.ticker_count() > 0 {
+            prop_assert!(sanitized.selected_funds.len() < matrix.ticker_count());
+        }
+
+        let mut valid_dedup = Vec::new();
+        let mut seen_orig = HashSet::new();
+        for f in &cfg.selected_funds {
+            if matrix.ticker_index(f.as_str()).is_some() && seen_orig.insert(f.clone()) {
+                valid_dedup.push(f.clone());
+            }
+        }
+        if matrix.ticker_count() > 0 && valid_dedup.len() >= matrix.ticker_count() {
+            prop_assert!(sanitized.selected_funds.is_empty());
+            prop_assert_eq!(sanitized.selected_mask(&matrix), matrix.all_tickers_mask());
+        } else {
+            prop_assert_eq!(&sanitized.selected_funds, &valid_dedup);
+        }
+        prop_assert_eq!(changed, sanitized.selected_funds != cfg.selected_funds);
+    }
+
+    #[test]
+    fn prop_viewport_invariants(
+        len in 1usize..400,
+        plot_width in 280.0f32..1400.0,
+        anchor_frac in 0.15f32..0.85,
+        zoom_factor in 0.65f64..1.45,
+        pan_dx in -800.0f32..800.0,
+        win_idx in 0usize..6,
+        center_raw in 0usize..400,
+    ) {
+        let start = Date::from_calendar_date(2024, Month::January, 1).expect("start");
+        let bars: Vec<ResampledBar> = (0..len)
+            .map(|i| {
+                let d = start + Duration::days(i as i64);
+                ResampledBar {
+                    start_day: i,
+                    end_day: i + 1,
+                    start_date: d,
+                    end_date: d,
+                    net_flow: 10.0,
+                    cum_flow: (i as f64 + 1.0) * 10.0,
+                    ma7: f64::NAN,
+                    ma30: f64::NAN,
+                    has_any_present: true,
+                }
+            })
+            .collect();
+
+        let mut preset_vp = EtfViewport::default();
+        preset_vp.apply_window_preset(EtfWindow::ALL[win_idx], &bars);
+        prop_assert!(!preset_vp.custom_zoom);
+        prop_assert_eq!(preset_vp.right_offset, 0.0);
+        prop_assert!(preset_vp.is_following_latest());
+        let eff = preset_vp.effective_visible_bars(len);
+        prop_assert!(eff >= 1.0 && eff <= len as f64);
+        if len < 90 && EtfWindow::ALL[win_idx] == EtfWindow::All {
+            prop_assert!((eff - len as f64).abs() < 1e-9);
+        }
+
+        let plot_left = 8.0f32;
+        if len >= 40 {
+            let mut vp = EtfViewport {
+                visible_bars: (len as f64 * 0.4).max(MIN_VISIBLE_BARS),
+                right_offset: (len as f64 * 0.25).max(1.0),
+                custom_zoom: true,
+            };
+            vp.clamp(len);
+            let local_x = plot_left + plot_width * anchor_frac;
+            let before_proj = vp.x_projection(len, plot_left, plot_width);
+            let slot_before = before_proj.x_to_slot_f64(local_x);
+            let max_right = (len as f64 - MIN_VISIBLE_BARS).max(0.0);
+            if vp.zoom_at(local_x, plot_left, plot_width, len, zoom_factor)
+                && vp.right_offset > 0.1
+                && vp.right_offset < max_right - 0.1
+                && vp.visible_bars > MIN_VISIBLE_BARS + 0.1
+                && vp.visible_bars < len as f64 - 0.1
+            {
+                let after_proj = vp.x_projection(len, plot_left, plot_width);
+                let slot_after = after_proj.x_to_slot_f64(local_x);
+                prop_assert!((slot_before - slot_after).abs() < 1e-3);
+            }
+        }
+
+        let mut pan_vp = EtfViewport {
+            visible_bars: DEFAULT_VISIBLE_BARS.min(len as f64).max(1.0),
+            right_offset: 0.0,
+            custom_zoom: false,
+        };
+        pan_vp.pan_by_px(0.0, pan_dx, plot_width, len);
+        let eff_min = if !pan_vp.custom_zoom && pan_vp.visible_bars < MIN_VISIBLE_BARS {
+            1.0f64.min(len as f64)
+        } else {
+            (len as f64).clamp(1.0, MIN_VISIBLE_BARS)
+        };
+        let max_right = (len as f64 - eff_min).max(0.0);
+        prop_assert!(pan_vp.right_offset >= 0.0 && pan_vp.right_offset <= max_right + 1e-9);
+
+        let target_idx = center_raw % len;
+        let mut center_vp = EtfViewport::default();
+        center_vp.apply_window_preset(EtfWindow::Days30, &bars);
+        center_vp.center_on_bar(target_idx, len);
+        let vis = center_vp
+            .x_projection(len, plot_left, plot_width)
+            .visible_range(len);
+        prop_assert!(target_idx >= vis.start && target_idx < vis.end);
+
+        let old_dates: Vec<Date> = bars.iter().map(|b| b.end_date).collect();
+        let mut new_dates = old_dates.clone();
+        new_dates.push(start + Duration::days(len as i64));
+        new_dates.push(start + Duration::days(len as i64 + 1));
+
+        let mut follow_vp = EtfViewport::default();
+        follow_vp.reconcile_after_snapshot(&old_dates, &new_dates);
+        prop_assert_eq!(follow_vp.right_offset, 0.0);
+
+        if len >= 20 {
+            let mut hist_vp = EtfViewport {
+                visible_bars: 15.0,
+                right_offset: (len / 2) as f64,
+                custom_zoom: true,
+            };
+            let old_anchor = (len - 1) - (hist_vp.right_offset.round() as usize);
+            let expected_date = old_dates[old_anchor];
+            hist_vp.reconcile_after_snapshot(&old_dates, &new_dates);
+            let new_anchor = ((new_dates.len() - 1) as f64 - hist_vp.right_offset)
+                .round()
+                .clamp(0.0, (new_dates.len() - 1) as f64) as usize;
+            prop_assert_eq!(new_dates[new_anchor], expected_date);
+        }
+    }
+
+    #[test]
+    fn prop_formatting_invariants(
+        raw_cents in 1i64..20_000_000_000,
+        negative in any::<bool>(),
+    ) {
+        let magnitude = raw_cents as f64 / 100.0;
+        let value = if negative { -magnitude } else { magnitude };
+        let money = format_money(value);
+        let signed = format_signed_money(value);
+        if value.abs() >= 1_000_000.0 {
+            prop_assert!(money.ends_with('T'));
+        } else if value.abs() >= 1_000.0 {
+            prop_assert!(money.ends_with('B'));
+        } else {
+            prop_assert!(money.ends_with('M'));
+        }
+        if value > 0.0 {
+            prop_assert!(money.starts_with('$'));
+            prop_assert!(signed.starts_with("+$"));
+        } else {
+            prop_assert!(money.starts_with("-$"));
+            prop_assert!(signed.starts_with("-$"));
+        }
+    }
+}
+
+#[test]
+fn formatting_edge_cases_and_timezones() {
+    assert_eq!(format_money(0.0), "$0.00M");
+    assert_eq!(format_money(-0.0), "$0.00M");
+    assert_eq!(format_signed_money(0.0), "$0.00M");
+    assert_eq!(format_money(f64::NAN), "--");
+    assert_eq!(format_money(f64::INFINITY), "--");
+    assert_eq!(format_signed_money(f64::NEG_INFINITY), "--");
+    assert_eq!(format_money(950.5), "$950.50M");
+    assert_eq!(format_money(1_250.0), "$1.25B");
+    assert_eq!(format_money(-2_500_000.0), "-$2.50T");
+
+    let d1 = Date::from_calendar_date(2026, Month::March, 15).expect("d1");
+    let d2 = Date::from_calendar_date(2026, Month::March, 21).expect("d2");
+    assert_eq!(format_header_date(d1), "2026-03-15");
+    assert_eq!(format_short_date(d1), "03-15");
+    assert_eq!(format_month_date(d1), "2026-03");
+    assert_eq!(format_week_range(d1, d2), "03-15..03-21");
+    assert_eq!(format_win_rate(0, 0), "--");
+    assert_eq!(format_win_rate(3, 4), "75.0%");
+    assert_eq!(format_axis_tick(15_000.0, 5_000.0), "15B");
+    assert_eq!(format_axis_tick(1_500_000.0, 500_000.0), "1.5T");
+    assert_eq!(
+        format_updated_time(1_773_532_800_000, UtcOffset::UTC),
+        "2026-03-15 00:00"
+    );
+    assert_eq!(
+        format_updated_time(
+            1_773_532_800_000,
+            UtcOffset::from_hms(8, 0, 0).expect("utc+8")
+        ),
+        "2026-03-15 08:00"
+    );
+    let _ = BTreeMap::<Date, usize>::new();
+}
+
+#[test]
+fn protocol_max_64x16384_stack_limit_and_scene_bar_bound() {
+    assert!(std::mem::size_of::<CryptoEtfWidget>() < 4096);
+
+    let tickers: Vec<SmolStr> = (0..MAX_ETF_TICKERS)
+        .map(|i| SmolStr::new(format!("T{i:02}")))
+        .collect();
+    let base_day = Date::from_calendar_date(1980, Month::January, 1).expect("base date");
+    let mut rows = Vec::with_capacity(MAX_ETF_DAYS_PER_ASSET);
+    for d in 0..MAX_ETF_DAYS_PER_ASSET {
+        let mut vals = Vec::with_capacity(MAX_ETF_TICKERS);
+        let mut total = 0.0f64;
+        for f in 0..MAX_ETF_TICKERS {
+            let v = if (d + f) % 2 == 0 {
+                (f as f64) + 1.0
+            } else {
+                -((f as f64) + 0.5)
+            };
+            total += v;
+            vals.push(Some(v));
+        }
+        rows.push(EtfFlowRow {
+            date: calendar_date(base_day + Duration::days(d as i64)),
+            values: vals,
+            total: Some(total),
+        });
+    }
+    let snap = CryptoEtfSnapshot {
+        assets: vec![EtfAssetTable {
+            asset: ModelEtfAsset::Btc,
+            tickers: tickers.clone(),
+            rows,
+        }],
+        updated_at_ms: UnixMillis::new(1_773_532_800_000).expect("ts"),
+    };
+
+    let parsed = EtfSnapshot::from_model(snap).expect("max 64x16384 snapshot");
+    let matrix = parsed.matrix(EtfAsset::Btc);
+    assert_eq!(matrix.ticker_count(), 64);
+    assert_eq!(matrix.day_count(), 16_384);
+    assert_eq!(matrix.all_tickers_mask(), u64::MAX);
+    assert_eq!(all_tickers_mask(64), u64::MAX);
+
+    let mut cfg_all = CryptoEtfConfig {
+        selected_funds: tickers.clone(),
+        ..CryptoEtfConfig::default()
+    };
+    assert!(cfg_all.sanitize_for_asset(&matrix));
+    assert!(cfg_all.selected_funds.is_empty());
+    assert_eq!(cfg_all.selected_mask(&matrix), u64::MAX);
+
+    let mut cfg_63 = CryptoEtfConfig {
+        selected_funds: tickers[..63].to_vec(),
+        ..CryptoEtfConfig::default()
+    };
+    assert!(!cfg_63.sanitize_for_asset(&matrix));
+    assert_eq!(cfg_63.selected_mask(&matrix), u64::MAX ^ (1u64 << 63));
+
+    let cfg_last = CryptoEtfConfig {
+        selected_funds: vec![tickers[63].clone()],
+        ..CryptoEtfConfig::default()
+    };
+    assert_eq!(cfg_last.selected_mask(&matrix), 1u64 << 63);
+
+    let proj_daily = EtfProjection::build(&matrix, u64::MAX, EtfGranularity::Daily);
+    assert_eq!(proj_daily.bars.len(), 16_384);
+    assert_eq!(proj_daily.selected_count, 64);
+
+    let proj_last = EtfProjection::build(&matrix, 1u64 << 63, EtfGranularity::Daily);
+    assert_eq!(proj_last.selected_count, 1);
+    assert_eq!(proj_last.top5[0], Some(63));
+
+    let bd = proj_daily.bar_breakdown(16_383, &matrix);
+    assert_eq!(bd.len, 6);
+    assert_eq!(bd.entries()[5].ticker_idx, None);
+    assert_eq!(bd.unreported_count, 0);
+
+    let mut ledger_summary = LedgerSummaryStats::default();
+    compute_ledger_summary(&matrix, &proj_daily, 0, 16_384, &mut ledger_summary);
+    assert_eq!(ledger_summary.total_col.count, 16_384);
+    assert_eq!(ledger_summary.ticker_cols.len(), 64);
+    assert_eq!(ledger_summary.ticker_cols[63].count, 16_384);
+
+    let mut issuer_rows = Vec::new();
+    build_issuer_rows(
+        &matrix,
+        &proj_daily,
+        0,
+        16_384,
+        IssuerSortSpec::default(),
+        &mut issuer_rows,
+    );
+    assert_eq!(issuer_rows.len(), 64);
+
+    let theme = Theme::dark();
+    let lang = make_lang();
+    let mut scratch = EtfSceneScratch::default();
+    let vp = EtfViewport {
+        visible_bars: 500.0,
+        right_offset: 0.0,
+        custom_zoom: true,
+    };
+    let scene = build_flow_base_scene(
+        FlowBaseSceneInput {
+            matrix: &matrix,
+            proj: &proj_daily,
+            viewport: &vp,
+            bar_mode: EtfBarMode::Stacked,
+            show_cumulative: true,
+            ma_period: EtfMaPeriod::Off,
+            canvas_w: 1200.0,
+            canvas_h: 500.0,
+            theme: &theme,
+            lang: &lang,
+        },
+        &mut scratch,
+    );
+    let visible_bars = scene.visible.end - scene.visible.start;
+    let bar_count = scene
+        .content
+        .layers
+        .iter()
+        .filter_map(|layer| match layer {
+            ChartLayer::Bars(bars) => Some(bars.len()),
+            _ => None,
+        })
+        .sum::<usize>();
+    assert!(bar_count <= visible_bars * 12);
+}
+
+#[test]
+fn single_day_total_only_and_negative_zero_scene_edge_cases() {
+    assert_eq!(format_money(-0.0), "$0.00M");
+    assert_eq!(format_signed_money(-0.0), "$0.00M");
+    assert_eq!(format_axis_tick(-0.0, 1.0), "0");
+
+    let snap = CryptoEtfSnapshot {
+        assets: vec![
+            EtfAssetTable {
+                asset: ModelEtfAsset::Hype,
+                tickers: vec![SmolStr::new_static("BHYP")],
+                rows: vec![EtfFlowRow {
+                    date: cal(2026, 3, 15),
+                    values: vec![Some(12.5)],
+                    total: Some(12.5),
+                }],
+            },
+            EtfAssetTable {
+                asset: ModelEtfAsset::Sol,
+                tickers: vec![SmolStr::new_static("BSOL"), SmolStr::new_static("FSOL")],
+                rows: vec![EtfFlowRow {
+                    date: cal(2026, 3, 15),
+                    values: vec![None, None],
+                    total: Some(55.5),
+                }],
+            },
+        ],
+        updated_at_ms: UnixMillis::new(1_773_532_800_000).expect("ts"),
+    };
+    let parsed = EtfSnapshot::from_model(snap).expect("parse edge snapshot");
+    let theme = Theme::dark();
+    let lang = make_lang();
+    let mut scratch = EtfSceneScratch::default();
+
+    let hype = parsed.matrix(EtfAsset::Hype);
+    let hype_proj = EtfProjection::build(&hype, hype.all_tickers_mask(), EtfGranularity::Daily);
+    let mut hype_vp = EtfViewport::default();
+    hype_vp.apply_window_preset(EtfWindow::Days90, &hype_proj.bars);
+    let flow_single = build_flow_base_scene(
+        FlowBaseSceneInput {
+            matrix: &hype,
+            proj: &hype_proj,
+            viewport: &hype_vp,
+            bar_mode: EtfBarMode::Stacked,
+            show_cumulative: true,
+            ma_period: EtfMaPeriod::Days7,
+            canvas_w: 800.0,
+            canvas_h: 400.0,
+            theme: &theme,
+            lang: &lang,
+        },
+        &mut scratch,
+    );
+    assert!(
+        flow_single
+            .content
+            .layers
+            .iter()
+            .any(|l| matches!(l, ChartLayer::Bars(b) if b.len() == 1))
+    );
+    assert!(flow_single.content.layers.iter().any(
+        |l| matches!(l, ChartLayer::Discs(d) if d.len() == 1 && (d[0].radius - 3.0).abs() < 1e-6)
+    ));
+
+    let issuers_single = build_issuers_base_scene(
+        IssuersBaseSceneInput {
+            matrix: &hype,
+            proj: &hype_proj,
+            day_start: 0,
+            day_end: 1,
+            canvas_w: 800.0,
+            canvas_h: 300.0,
+            theme: &theme,
+            lang: &lang,
+        },
+        &mut scratch,
+    );
+    assert!(issuers_single.content.layers.iter().any(
+        |l| matches!(l, ChartLayer::Discs(d) if d.len() == 1 && (d[0].radius - 3.0).abs() < 1e-6)
+    ));
+
+    let sol = parsed.matrix(EtfAsset::Sol);
+    let sol_proj = EtfProjection::build(&sol, sol.all_tickers_mask(), EtfGranularity::Daily);
+    assert!(sol_proj.bars[0].has_any_present);
+    assert!((sol_proj.bars[0].net_flow - 55.5).abs() < 1e-12);
+    let sol_bd = sol_proj.bar_breakdown(0, &sol);
+    assert_eq!(sol_bd.len, 0);
+    assert_eq!(sol_bd.unreported_count, 2);
+
+    let mut sol_vp = EtfViewport::default();
+    sol_vp.apply_window_preset(EtfWindow::Days90, &sol_proj.bars);
+    let sol_base = build_flow_base_scene(
+        FlowBaseSceneInput {
+            matrix: &sol,
+            proj: &sol_proj,
+            viewport: &sol_vp,
+            bar_mode: EtfBarMode::Stacked,
+            show_cumulative: true,
+            ma_period: EtfMaPeriod::Off,
+            canvas_w: 800.0,
+            canvas_h: 400.0,
+            theme: &theme,
+            lang: &lang,
+        },
+        &mut scratch,
+    );
+    let hover = evaluate_flow_hover(FlowHoverInput {
+        matrix: &sol,
+        proj: &sol_proj,
+        base: &sol_base,
+        local_pos: Some((sol_base.proj.index_to_x(0), 200.0)),
+        pinned_bar: None,
+        theme: &theme,
+        lang: &lang,
+    })
+    .expect("hover on total-only row");
+    assert_eq!(hover.breakdown.expect("breakdown").unreported_count, 2);
+}

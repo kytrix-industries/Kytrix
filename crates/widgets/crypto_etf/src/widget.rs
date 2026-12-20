@@ -1,13 +1,15 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 
 use i18n::locale::Locale;
 use kytrix_model::ports::KytrixDataSource;
 use smol_str::SmolStr;
+use time::{Date, UtcOffset};
 use ui::{
-    kit::{context::UiContext, icon::IconName},
-    math::{LogicalPoint, LogicalSize},
-    theme::MarketColorScheme,
-    tree::NodeId,
+    kit::icon::IconName, math::LogicalSize, style::Cursor, theme::MarketColorScheme, tree::NodeId,
 };
 use widget::{
     contract::{Widget, WidgetContext, WidgetInit},
@@ -19,48 +21,266 @@ use widget::{
 };
 
 use crate::{
-    chart::{ChartBuildInput, build_etf_chart, make_plot_rect, resolve_hover_index},
-    config::CryptoEtfConfig,
-    model::{
-        EtfDataset, EtfError, EtfFundSelection, EtfSnapshot, EtfWarm, empty_data_notice,
-        logged_out_notice,
+    analytics::{
+        EtfProjection, IssuerLeaderboardRow, LedgerSummaryStats, build_issuer_rows,
+        compute_ledger_summary,
+    },
+    config::{CryptoEtfConfig, EtfGranularity, EtfMaPeriod, EtfView},
+    model::{EtfAssetMatrix, EtfError, EtfSnapshot, EtfWarm, empty_data_notice, logged_out_notice},
+    scene::{
+        EtfSceneScratch, FlowBaseScene, FlowBaseSceneInput, FlowHoverInput, IssuersBaseScene,
+        IssuersBaseSceneInput, IssuersHoverInput,
     },
     service::{EtfStreamEvent, EtfStreamService},
-    ui::{
-        BodyShell, ControlsRenderInput, NARROW_BREAKPOINT_PX, UiAction, UiActionQueue,
-        apply_shell_theme, clear_children_and_layout_cache, estimate_plot_size, mount_body_shell,
-        render_chart_full, render_chart_hover_only, render_controls, render_empty_asset_body,
-        render_kpi_strip,
+    view::{
+        flow_view::FlowHoverSyncArgs,
+        issuers_view::ISSUERS_SUBTAB_BREAKPOINT_H_PX,
+        ledger_view::LEDGER_SUMMARY_COLLAPSE_H_PX,
+        shell::{
+            ASSET_SELECT_BREAKPOINT_W_PX, EtfShellView, GRANULARITY_SELECT_BREAKPOINT_W_PX,
+            KPI_WRAP_BREAKPOINT_W_PX, KpiSyncState, SHORT_KPI_BREAKPOINT_H_PX,
+            STACK_BTN_BREAKPOINT_W_PX, ToolbarSyncState, ViewAction,
+        },
     },
+    viewport::{EtfViewport, VisibleRange, window_preset_bar_range},
 };
 
+thread_local! {
+    static FLOW_BASE_BUILD_COUNTER: Cell<u64> = const { Cell::new(0) };
+    static FLOW_HOVER_UPDATE_COUNTER: Cell<u64> = const { Cell::new(0) };
+    static ISSUERS_BASE_BUILD_COUNTER: Cell<u64> = const { Cell::new(0) };
+    static LEDGER_FULL_REBUILD_COUNTER: Cell<u64> = const { Cell::new(0) };
+}
+
+pub fn flow_base_scene_builds_total() -> u64 {
+    FLOW_BASE_BUILD_COUNTER.with(Cell::get)
+}
+
+pub fn flow_hover_updates_total() -> u64 {
+    FLOW_HOVER_UPDATE_COUNTER.with(Cell::get)
+}
+
+pub fn issuers_base_builds_total() -> u64 {
+    ISSUERS_BASE_BUILD_COUNTER.with(Cell::get)
+}
+
+pub fn ledger_full_rebuilds_total() -> u64 {
+    LEDGER_FULL_REBUILD_COUNTER.with(Cell::get)
+}
+
+pub fn toolbar_rebuilds_total() -> u64 {
+    crate::view::shell::TOOLBAR_REBUILD_COUNTER.with(Cell::get)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DirtyFlags(u16);
+
+impl DirtyFlags {
+    const PROJECTION: Self = Self(1 << 0);
+    const CONTROLS: Self = Self(1 << 1);
+    const KPI: Self = Self(1 << 2);
+    const FLOW_BASE: Self = Self(1 << 3);
+    const FLOW_HOVER: Self = Self(1 << 4);
+    const ISSUERS_BASE: Self = Self(1 << 5);
+    const ISSUERS_HOVER: Self = Self(1 << 6);
+    const ISSUERS_TABLE: Self = Self(1 << 7);
+    const LEDGER_HEADER_SUMMARY: Self = Self(1 << 8);
+    const LEDGER_ROWS: Self = Self(1 << 9);
+    const STATUS: Self = Self(1 << 10);
+
+    const fn all() -> Self {
+        Self((1 << 11) - 1)
+    }
+
+    const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    fn remove(&mut self, other: Self) {
+        self.0 &= !other.0;
+    }
+
+    const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DragState {
+    Pan {
+        start_screen_x: f32,
+        start_right_offset: f64,
+    },
+    XAxisZoom {
+        start_screen_x: f32,
+        start_visible_bars: f64,
+    },
+}
+
 pub struct CryptoEtfWidget {
-    body_slot: NodeId,
     header_slot: NodeId,
-    shell: BodyShell,
+    body_slot: NodeId,
+    view: EtfShellView,
     data_source: Option<Arc<dyn KytrixDataSource>>,
     service: Option<EtfStreamService>,
-    actions: UiActionQueue,
     account_id: Option<SmolStr>,
     last_account_gen: u64,
     last_language: Locale,
     last_market_scheme: MarketColorScheme,
-    last_viewport: LogicalSize,
-    last_plot_size: LogicalSize,
+    last_time_zone: UtcOffset,
+    last_pane_size: (f32, f32),
+    last_flow_plot_size: LogicalSize,
+    last_issuers_plot_size: LogicalSize,
+
     config: CryptoEtfConfig,
     snapshot: Option<Arc<EtfSnapshot>>,
-    hovered_index: Option<usize>,
-    hover_local_y: Option<f32>,
+    projection: Option<EtfProjection>,
+    viewport: EtfViewport,
+    viewport_initialized: bool,
+
+    scratch: EtfSceneScratch,
+    last_flow_base: Option<FlowBaseScene>,
+    last_issuers_base: Option<IssuersBaseScene>,
+    issuer_rows_scratch: Vec<IssuerLeaderboardRow>,
+    ledger_summary_scratch: LedgerSummaryStats,
+
+    flow_hover_local: Option<(f32, f32)>,
+    pinned_highlight_bar: Option<usize>,
+    issuers_hover_local: Option<(f32, f32)>,
+    drag_state: Option<DragState>,
+
     subscribed: bool,
     error: Option<EtfError>,
-    controls_dirty: bool,
-    kpi_dirty: bool,
-    chart_dirty: bool,
-    hover_only_dirty: bool,
-    status_dirty: bool,
+    pending_dirty: DirtyFlags,
+    actions_scratch: Vec<ViewAction>,
+
+    flow_base_builds: u64,
+    flow_hover_updates: u64,
+    issuers_base_builds: u64,
+    ledger_full_rebuilds: u64,
 }
 
 impl CryptoEtfWidget {
+    pub const fn toolbar_node(&self) -> NodeId {
+        self.view.toolbar_node()
+    }
+
+    pub const fn kpi_strip_node(&self) -> NodeId {
+        self.view.kpi_strip_node()
+    }
+
+    pub const fn kpi_card_nodes(&self) -> [NodeId; 4] {
+        self.view.kpi_card_nodes()
+    }
+
+    pub const fn empty_asset_slot(&self) -> NodeId {
+        self.view.empty_asset_slot()
+    }
+
+    pub fn flow_base_chart_node(&self) -> NodeId {
+        self.view.flow().base_chart_node()
+    }
+
+    pub fn flow_hover_chart_node(&self) -> NodeId {
+        self.view.flow().hover_chart_node()
+    }
+
+    pub fn flow_plot_canvas_box(&self) -> NodeId {
+        self.view.flow().plot_canvas_box()
+    }
+
+    pub fn flow_x_axis_row(&self) -> NodeId {
+        self.view.flow().x_axis_row()
+    }
+
+    pub fn flow_jump_latest_node(&self) -> NodeId {
+        self.view.flow().jump_latest_node()
+    }
+
+    pub fn flow_right_axis_col_node(&self) -> NodeId {
+        self.view.flow().right_axis_col_node()
+    }
+
+    pub fn flow_hover_card_root(&self) -> NodeId {
+        self.view.flow().hover_card_root()
+    }
+
+    pub fn is_flow_hover_card_visible(&self) -> bool {
+        self.view.flow().is_hover_card_visible()
+    }
+
+    pub fn issuers_base_chart_node(&self) -> NodeId {
+        self.view.issuers().base_chart_node()
+    }
+
+    pub fn issuers_hover_chart_node(&self) -> NodeId {
+        self.view.issuers().hover_chart_node()
+    }
+
+    pub fn ledger_rows_viewport(&self) -> NodeId {
+        self.view.ledger().rows_viewport()
+    }
+
+    pub const fn flow_base_builds(&self) -> u64 {
+        self.flow_base_builds
+    }
+
+    pub const fn flow_hover_updates(&self) -> u64 {
+        self.flow_hover_updates
+    }
+
+    pub const fn issuers_base_builds(&self) -> u64 {
+        self.issuers_base_builds
+    }
+
+    pub const fn ledger_full_rebuilds(&self) -> u64 {
+        self.ledger_full_rebuilds
+    }
+
+    pub const fn toolbar_rebuilds(&self) -> u64 {
+        self.view.toolbar_rebuilds()
+    }
+
+    pub const fn viewport(&self) -> EtfViewport {
+        self.viewport
+    }
+
+    pub fn visible_range(&self) -> VisibleRange {
+        if !self.pending_dirty.contains(DirtyFlags::FLOW_BASE)
+            && let Some(base) = &self.last_flow_base
+        {
+            return base.visible;
+        }
+        let Some(proj) = &self.projection else {
+            return VisibleRange { start: 0, end: 0 };
+        };
+        let plot = crate::scene::make_plot_rect(
+            self.last_flow_plot_size.width.value(),
+            self.last_flow_plot_size.height.value(),
+        );
+        self.viewport
+            .x_projection(proj.bars.len(), plot.x, plot.width)
+            .visible_range(proj.bars.len())
+    }
+
+    pub fn projection(&self) -> Option<&EtfProjection> {
+        self.projection.as_ref()
+    }
+
+    pub fn current_matrix(&self) -> Option<Arc<EtfAssetMatrix>> {
+        self.snapshot
+            .as_ref()
+            .map(|snap| snap.matrix(self.config.asset))
+    }
+
+    pub fn ledger_scroll(&self) -> (f32, f32) {
+        (self.view.ledger().scroll_x(), self.view.ledger().scroll_y())
+    }
+
     fn ensure_service(&mut self, ctx: &WidgetContext<'_>) -> bool {
         if self.data_source.is_none() {
             self.data_source = ctx.host.service::<dyn KytrixDataSource>();
@@ -77,14 +297,12 @@ impl CryptoEtfWidget {
         self.service.is_some()
     }
 
-    fn current_dataset(&self) -> Option<Arc<EtfDataset>> {
-        self.snapshot
-            .as_ref()
-            .map(|snap| snap.dataset(self.config.asset))
-    }
-
     fn has_any_data(&self) -> bool {
         self.snapshot.as_ref().is_some_and(|snap| !snap.is_empty())
+    }
+
+    fn current_asset_has_data(&self) -> bool {
+        self.current_matrix().is_some_and(|m| !m.is_empty())
     }
 
     fn current_status(&self, lang: &LanguageState) -> (WidgetStatusState, bool) {
@@ -109,8 +327,10 @@ impl CryptoEtfWidget {
     }
 
     fn start_for_current_account(&mut self, ctx: &mut WidgetContext<'_>) {
-        self.hovered_index = None;
-        self.hover_local_y = None;
+        self.release_active_drag(ctx);
+        self.flow_hover_local = None;
+        self.pinned_highlight_bar = None;
+        self.issuers_hover_local = None;
 
         if let Some(service) = self.service.as_mut() {
             service.stop();
@@ -120,13 +340,16 @@ impl CryptoEtfWidget {
 
         if self.account_id.is_none() {
             self.snapshot = None;
-            self.mark_all_dirty();
+            self.projection = None;
+            self.last_flow_base = None;
+            self.last_issuers_base = None;
+            self.pending_dirty = DirtyFlags::all();
             return;
         }
 
         if !self.ensure_service(ctx) {
             self.error = Some(EtfError::Unavailable);
-            self.mark_all_dirty();
+            self.pending_dirty = DirtyFlags::all();
             return;
         }
 
@@ -134,15 +357,36 @@ impl CryptoEtfWidget {
             service.start();
         }
 
-        self.mark_all_dirty();
+        self.pending_dirty = DirtyFlags::all();
     }
 
-    fn mark_all_dirty(&mut self) {
-        self.controls_dirty = true;
-        self.kpi_dirty = true;
-        self.chart_dirty = true;
-        self.status_dirty = true;
-        self.hover_only_dirty = false;
+    fn release_active_drag(&mut self, ctx: &mut WidgetContext<'_>) {
+        match self.drag_state.take() {
+            Some(DragState::Pan { .. }) => {
+                ctx.ui
+                    .window
+                    .release_pointer(self.view.flow().plot_canvas_box());
+            }
+            Some(DragState::XAxisZoom { .. }) => {
+                ctx.ui.window.release_pointer(self.view.flow().x_axis_row());
+            }
+            None => {}
+        }
+    }
+
+    fn rebuild_projection(&mut self) {
+        self.last_flow_base = None;
+        self.last_issuers_base = None;
+        let Some(matrix) = self.current_matrix() else {
+            self.projection = None;
+            return;
+        };
+        if matrix.is_empty() {
+            self.projection = None;
+            return;
+        }
+        let mask = self.config.selected_mask(&matrix);
+        self.projection = Some(EtfProjection::build(&matrix, mask, self.config.granularity));
     }
 
     fn drain_service_events(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -154,7 +398,7 @@ impl CryptoEtfWidget {
             match event {
                 EtfStreamEvent::Connecting => {
                     self.subscribed = false;
-                    self.status_dirty = true;
+                    self.pending_dirty.insert(DirtyFlags::STATUS);
                 }
                 EtfStreamEvent::Active => {
                     self.subscribed = true;
@@ -165,249 +409,913 @@ impl CryptoEtfWidget {
                     {
                         self.error = None;
                     }
-                    self.status_dirty = true;
+                    self.pending_dirty.insert(DirtyFlags::STATUS);
                 }
                 EtfStreamEvent::Loaded(snapshot) => {
                     let changed = self
                         .snapshot
                         .as_ref()
                         .is_none_or(|prev| prev.as_ref() != snapshot.as_ref());
-                    let dataset = snapshot.dataset(self.config.asset);
-                    if self.config.sanitize_for_dataset(&dataset) {
+                    let old_end_dates: Vec<Date> = self
+                        .projection
+                        .as_ref()
+                        .map(|p| p.bars.iter().map(|b| b.end_date).collect())
+                        .unwrap_or_default();
+
+                    let matrix = snapshot.matrix(self.config.asset);
+                    if self.config.sanitize_for_asset(&matrix) {
                         ctx.mark_config_dirty();
                     }
                     self.snapshot = Some(snapshot);
                     self.error = None;
                     if changed {
-                        self.hovered_index = None;
-                        self.hover_local_y = None;
-                        self.controls_dirty = true;
-                        self.kpi_dirty = true;
-                        self.chart_dirty = true;
+                        self.flow_hover_local = None;
+                        self.pinned_highlight_bar = None;
+                        self.issuers_hover_local = None;
+                        self.rebuild_projection();
+                        if let Some(proj) = &self.projection {
+                            if !old_end_dates.is_empty() {
+                                let new_end_dates: Vec<Date> =
+                                    proj.bars.iter().map(|b| b.end_date).collect();
+                                self.viewport
+                                    .reconcile_after_snapshot(&old_end_dates, &new_end_dates);
+                            } else if !self.viewport_initialized {
+                                self.viewport
+                                    .apply_window_preset(self.config.window, &proj.bars);
+                                self.viewport_initialized = true;
+                            } else {
+                                self.viewport.clamp(proj.bars.len());
+                            }
+                        }
+                        self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                        self.pending_dirty.insert(DirtyFlags::KPI);
+                        self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
+                        self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+                        self.pending_dirty.insert(DirtyFlags::ISSUERS_BASE);
+                        self.pending_dirty.insert(DirtyFlags::ISSUERS_HOVER);
+                        self.pending_dirty.insert(DirtyFlags::ISSUERS_TABLE);
+                        self.pending_dirty.insert(DirtyFlags::LEDGER_HEADER_SUMMARY);
+                        self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
+                        self.pending_dirty.remove(DirtyFlags::PROJECTION);
                     }
-                    self.status_dirty = true;
+                    self.pending_dirty.insert(DirtyFlags::STATUS);
                 }
                 EtfStreamEvent::Failed(error) => {
                     self.subscribed = false;
                     if error.is_entitlement_required() && self.snapshot.take().is_some() {
-                        self.hovered_index = None;
-                        self.hover_local_y = None;
-                        self.controls_dirty = true;
-                        self.kpi_dirty = true;
-                        self.chart_dirty = true;
+                        self.flow_hover_local = None;
+                        self.pinned_highlight_bar = None;
+                        self.issuers_hover_local = None;
+                        self.projection = None;
+                        self.last_flow_base = None;
+                        self.last_issuers_base = None;
+                        self.pending_dirty.insert(DirtyFlags::all());
                     }
                     self.error = Some(error);
-                    self.status_dirty = true;
+                    self.pending_dirty.insert(DirtyFlags::STATUS);
                 }
             }
         }
-    }
-
-    fn actual_plot_size(&self, ui: &UiContext<'_>) -> Option<LogicalSize> {
-        let geom = ui.window.node_geometry(self.shell.plot_canvas_box)?;
-        let w = geom.world_rect.size.width.value();
-        let h = geom.world_rect.size.height.value();
-        (w > 10.0 && h > 10.0).then_some(geom.world_rect.size)
-    }
-
-    fn effective_plot_size(&self, ui: &UiContext<'_>) -> LogicalSize {
-        if let Some(actual) = self.actual_plot_size(ui) {
-            return actual;
-        }
-        estimate_plot_size(ui.window.viewport(), self.config.fund.is_all())
-    }
-
-    fn to_canvas_local(
-        &self,
-        ui: &UiContext<'_>,
-        screen: LogicalPoint,
-    ) -> Option<(f32, f32, LogicalSize)> {
-        let geom = ui.window.node_geometry(self.shell.plot_canvas_box)?;
-        let rect = geom.world_rect;
-        if rect.size.width.value() <= 10.0 || rect.size.height.value() <= 10.0 {
-            return None;
-        }
-        let lx = screen.x.value() - rect.origin.x.value();
-        let ly = screen.y.value() - rect.origin.y.value();
-        Some((lx, ly, rect.size))
     }
 
     fn handle_actions(&mut self, ctx: &mut WidgetContext<'_>) {
-        let actions: Vec<UiAction> = std::mem::take(&mut *self.actions.borrow_mut());
-        for action in actions {
+        self.actions_scratch.clear();
+        self.view.drain_actions(&mut self.actions_scratch);
+        let mut actions = std::mem::take(&mut self.actions_scratch);
+
+        for action in actions.drain(..) {
             match action {
-                UiAction::SelectAsset(asset) => {
-                    if asset != self.config.asset {
-                        self.config.asset = asset;
-                        self.config.fund = EtfFundSelection::All;
-                        self.hovered_index = None;
-                        self.hover_local_y = None;
+                ViewAction::SelectView(next_view) => {
+                    if self.config.view != next_view {
+                        self.release_active_drag(ctx);
+                        self.config.view = next_view;
                         ctx.mark_config_dirty();
-                        self.controls_dirty = true;
-                        self.kpi_dirty = true;
-                        self.chart_dirty = true;
-                    }
-                }
-                UiAction::SelectFund(idx) => {
-                    let next_fund = if idx == 0 {
-                        EtfFundSelection::All
-                    } else {
-                        self.current_dataset()
-                            .and_then(|ds| ds.funds.get(idx - 1).cloned())
-                            .map_or(EtfFundSelection::All, EtfFundSelection::Named)
-                    };
-                    if next_fund != self.config.fund {
-                        self.config.fund = next_fund;
-                        self.hovered_index = None;
-                        self.hover_local_y = None;
-                        ctx.mark_config_dirty();
-                        self.kpi_dirty = true;
-                        self.chart_dirty = true;
-                    }
-                    self.controls_dirty = true;
-                }
-                UiAction::SelectWindow(idx) => {
-                    if let Some(&window) = crate::model::EtfWindow::ALL.get(idx)
-                        && window != self.config.window
-                    {
-                        self.config.window = window;
-                        self.hovered_index = None;
-                        self.hover_local_y = None;
-                        ctx.mark_config_dirty();
-                        self.kpi_dirty = true;
-                        self.chart_dirty = true;
-                    }
-                    self.controls_dirty = true;
-                }
-                UiAction::PointerMove(screen_pos) => {
-                    if self.has_any_data()
-                        && let Some(dataset) = self.current_dataset()
-                        && !dataset.is_empty()
-                        && let Some((lx, ly, size)) = self.to_canvas_local(&ctx.ui, screen_pos)
-                    {
-                        let plot = make_plot_rect(size.width.value(), size.height.value());
-                        let next_hover =
-                            resolve_hover_index(&dataset, self.config.window, plot, lx);
-                        let y_changed = self
-                            .hover_local_y
-                            .is_none_or(|prev| (prev - ly).abs() > 2.0);
-                        if next_hover != self.hovered_index || (next_hover.is_some() && y_changed) {
-                            let idx_changed = next_hover != self.hovered_index;
-                            self.hovered_index = next_hover;
-                            self.hover_local_y = next_hover.map(|_| ly);
-                            if idx_changed {
-                                self.kpi_dirty = true;
+                        self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                        self.pending_dirty.insert(DirtyFlags::KPI);
+                        match next_view {
+                            EtfView::Flow => {
+                                self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
+                                self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
                             }
-                            self.hover_only_dirty = true;
+                            EtfView::Issuers => {
+                                self.pending_dirty.insert(DirtyFlags::ISSUERS_BASE);
+                                self.pending_dirty.insert(DirtyFlags::ISSUERS_HOVER);
+                                self.pending_dirty.insert(DirtyFlags::ISSUERS_TABLE);
+                            }
+                            EtfView::Ledger => {
+                                self.pending_dirty.insert(DirtyFlags::LEDGER_HEADER_SUMMARY);
+                                self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
+                            }
                         }
                     }
                 }
-                UiAction::PointerLeave => {
-                    if self.hovered_index.take().is_some() {
-                        self.hover_local_y = None;
-                        self.kpi_dirty = true;
-                        self.hover_only_dirty = true;
+                ViewAction::SelectAsset(next_asset) => {
+                    if self.config.asset != next_asset {
+                        self.release_active_drag(ctx);
+                        self.config.asset = next_asset;
+                        self.config.selected_funds.clear();
+                        self.flow_hover_local = None;
+                        self.pinned_highlight_bar = None;
+                        self.issuers_hover_local = None;
+                        self.view.issuers_mut().reset_scroll();
+                        self.view.ledger_mut().reset_scroll();
+                        ctx.mark_config_dirty();
+                        self.rebuild_projection();
+                        if let Some(proj) = &self.projection {
+                            self.viewport
+                                .apply_window_preset(self.config.window, &proj.bars);
+                            self.viewport_initialized = true;
+                        }
+                        self.pending_dirty.insert(DirtyFlags::all());
+                        self.pending_dirty.remove(DirtyFlags::PROJECTION);
+                        self.pending_dirty.remove(DirtyFlags::STATUS);
+                    }
+                }
+                ViewAction::SelectSelectedFunds(mut funds) => {
+                    if let Some(matrix) = self.current_matrix() {
+                        self.config.selected_funds = std::mem::take(&mut funds);
+                        self.config.sanitize_for_asset(&matrix);
+                        self.pinned_highlight_bar = None;
+                        ctx.mark_config_dirty();
+                        self.pending_dirty.insert(DirtyFlags::PROJECTION);
+                        self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                    }
+                }
+                ViewAction::SelectGranularity(next_gran) => {
+                    if self.config.granularity != next_gran {
+                        self.release_active_drag(ctx);
+                        self.config.granularity = next_gran;
+                        self.flow_hover_local = None;
+                        self.pinned_highlight_bar = None;
+                        self.view.ledger_mut().reset_scroll();
+                        ctx.mark_config_dirty();
+                        self.rebuild_projection();
+                        if let Some(proj) = &self.projection {
+                            self.viewport
+                                .apply_window_preset(self.config.window, &proj.bars);
+                        }
+                        self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                        self.pending_dirty.insert(DirtyFlags::KPI);
+                        self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
+                        self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+                        self.pending_dirty.insert(DirtyFlags::ISSUERS_BASE);
+                        self.pending_dirty.insert(DirtyFlags::ISSUERS_HOVER);
+                        self.pending_dirty.insert(DirtyFlags::ISSUERS_TABLE);
+                        self.pending_dirty.insert(DirtyFlags::LEDGER_HEADER_SUMMARY);
+                        self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
+                        self.pending_dirty.remove(DirtyFlags::PROJECTION);
+                    }
+                }
+                ViewAction::SelectWindow(next_window) => {
+                    if self.config.window != next_window {
+                        self.config.window = next_window;
+                        self.pinned_highlight_bar = None;
+                        ctx.mark_config_dirty();
+                    }
+                    if let Some(proj) = &self.projection {
+                        self.viewport
+                            .apply_window_preset(self.config.window, &proj.bars);
+                        self.viewport_initialized = true;
+                    }
+                    self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                    self.pending_dirty.insert(DirtyFlags::KPI);
+                    self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
+                    self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+                    self.pending_dirty.insert(DirtyFlags::ISSUERS_BASE);
+                    self.pending_dirty.insert(DirtyFlags::ISSUERS_HOVER);
+                    self.pending_dirty.insert(DirtyFlags::ISSUERS_TABLE);
+                    self.pending_dirty.insert(DirtyFlags::LEDGER_HEADER_SUMMARY);
+                }
+                ViewAction::ToggleBarMode => {
+                    self.config.bar_mode = match self.config.bar_mode {
+                        crate::config::EtfBarMode::Net => crate::config::EtfBarMode::Stacked,
+                        crate::config::EtfBarMode::Stacked => crate::config::EtfBarMode::Net,
+                    };
+                    ctx.mark_config_dirty();
+                    self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                    self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
+                    self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+                }
+                ViewAction::SetBarMode(mode) => {
+                    if self.config.bar_mode != mode {
+                        self.config.bar_mode = mode;
+                        ctx.mark_config_dirty();
+                        self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                        self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
+                        self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+                    }
+                }
+                ViewAction::ToggleShowCumulative => {
+                    self.config.show_cumulative = !self.config.show_cumulative;
+                    ctx.mark_config_dirty();
+                    self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                    self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
+                    self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+                }
+                ViewAction::SetMaPeriod(ma) => {
+                    if self.config.ma_period != ma {
+                        self.config.ma_period = ma;
+                        ctx.mark_config_dirty();
+                        self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                        if self.config.granularity == EtfGranularity::Daily {
+                            self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
+                            self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+                        }
+                    }
+                }
+                ViewAction::ToggleLayersPopover => {
+                    self.view.toggle_layers_popover(
+                        &mut ctx.ui,
+                        &ctx.host.language,
+                        self.config.bar_mode,
+                        self.config.show_cumulative,
+                        self.config.ma_period,
+                        self.config.granularity,
+                    );
+                }
+                ViewAction::LayersPopoverDismissed => {
+                    self.view
+                        .on_layers_popover_dismissed(ctx.ui.window, &ctx.ui.theme);
+                }
+                ViewAction::JumpToLatest => {
+                    self.pinned_highlight_bar = None;
+                    if !self.viewport.is_following_latest() {
+                        self.viewport.jump_to_latest();
+                        self.pending_dirty.insert(DirtyFlags::KPI);
+                        self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
+                        self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+                    }
+                }
+                ViewAction::FlowPointerMove(screen_pos) => {
+                    if let Some(DragState::Pan {
+                        start_screen_x,
+                        start_right_offset,
+                    }) = self.drag_state
+                    {
+                        let dx = screen_pos.x.value() - start_screen_x;
+                        let plot = crate::scene::make_plot_rect(
+                            self.last_flow_plot_size.width.value(),
+                            self.last_flow_plot_size.height.value(),
+                        );
+                        let len = self.projection.as_ref().map_or(0, |p| p.bars.len());
+                        if self
+                            .viewport
+                            .pan_by_px(start_right_offset, dx, plot.width, len)
+                        {
+                            self.pending_dirty.insert(DirtyFlags::KPI);
+                            self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
+                            self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+                        }
+                    } else if self.current_asset_has_data()
+                        && let Some(local) =
+                            self.view.flow().to_canvas_local(ctx.ui.window, screen_pos)
+                    {
+                        self.pinned_highlight_bar = None;
+                        if self.flow_hover_local != Some(local) {
+                            self.flow_hover_local = Some(local);
+                            self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+                        }
+                    }
+                }
+                ViewAction::FlowPointerLeave => {
+                    if self.drag_state.is_none() && self.flow_hover_local.take().is_some() {
+                        self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+                    }
+                }
+                ViewAction::FlowPointerDown(screen_pos) => {
+                    if self.current_asset_has_data() {
+                        self.pinned_highlight_bar = None;
+                        self.drag_state = Some(DragState::Pan {
+                            start_screen_x: screen_pos.x.value(),
+                            start_right_offset: self.viewport.right_offset,
+                        });
+                        ctx.ui.window.capture_pointer_with_cursor(
+                            self.view.flow().plot_canvas_box(),
+                            Cursor::Grabbing,
+                        );
+                        if self.flow_hover_local.take().is_some() {
+                            self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+                        }
+                    }
+                }
+                ViewAction::FlowPointerUp => {
+                    if matches!(self.drag_state, Some(DragState::Pan { .. })) {
+                        self.drag_state = None;
+                        ctx.ui
+                            .window
+                            .release_pointer(self.view.flow().plot_canvas_box());
+                        self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+                    }
+                }
+                ViewAction::FlowWheel {
+                    position,
+                    delta_x,
+                    delta_y,
+                } => {
+                    if let Some(proj) = &self.projection {
+                        self.pinned_highlight_bar = None;
+                        let delta = if delta_y.abs() >= delta_x.abs() {
+                            delta_y
+                        } else {
+                            delta_x
+                        };
+                        if delta.abs() > 1e-4 {
+                            let factor = if delta < 0.0 { 1.0 / 1.15 } else { 1.15 };
+                            let plot = crate::scene::make_plot_rect(
+                                self.last_flow_plot_size.width.value(),
+                                self.last_flow_plot_size.height.value(),
+                            );
+                            let local_x = self
+                                .view
+                                .flow()
+                                .to_canvas_local(ctx.ui.window, position)
+                                .map_or(plot.x + plot.width * 0.5, |(x, _)| x);
+                            if self.viewport.zoom_at(
+                                local_x,
+                                plot.x,
+                                plot.width,
+                                proj.bars.len(),
+                                factor,
+                            ) {
+                                self.pending_dirty.insert(DirtyFlags::KPI);
+                                self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
+                                self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+                            }
+                        }
+                    }
+                }
+                ViewAction::FlowXAxisPointerDown {
+                    position,
+                    click_count,
+                } => {
+                    if let Some(proj) = &self.projection {
+                        self.pinned_highlight_bar = None;
+                        if click_count >= 2 {
+                            self.viewport
+                                .reset_to_preset(self.config.window, &proj.bars);
+                            self.pending_dirty.insert(DirtyFlags::KPI);
+                            self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
+                            self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+                        } else {
+                            self.drag_state = Some(DragState::XAxisZoom {
+                                start_screen_x: position.x.value(),
+                                start_visible_bars: self.viewport.visible_bars,
+                            });
+                            ctx.ui.window.capture_pointer_with_cursor(
+                                self.view.flow().x_axis_row(),
+                                Cursor::ResizeEw,
+                            );
+                            if self.flow_hover_local.take().is_some() {
+                                self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+                            }
+                        }
+                    }
+                }
+                ViewAction::FlowXAxisPointerMove(position) => {
+                    if let Some(DragState::XAxisZoom {
+                        start_screen_x,
+                        start_visible_bars,
+                    }) = self.drag_state
+                    {
+                        let len = self.projection.as_ref().map_or(0, |p| p.bars.len());
+                        let plot = crate::scene::make_plot_rect(
+                            self.last_flow_plot_size.width.value(),
+                            self.last_flow_plot_size.height.value(),
+                        );
+                        if self.viewport.zoom_from_xaxis_drag(
+                            start_visible_bars,
+                            start_screen_x,
+                            position.x.value(),
+                            plot.width,
+                            len,
+                        ) {
+                            self.pending_dirty.insert(DirtyFlags::KPI);
+                            self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
+                            self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+                        }
+                    }
+                }
+                ViewAction::FlowXAxisPointerUp => {
+                    if matches!(self.drag_state, Some(DragState::XAxisZoom { .. })) {
+                        self.drag_state = None;
+                        ctx.ui.window.release_pointer(self.view.flow().x_axis_row());
+                    }
+                }
+                ViewAction::IssuersSubtab(idx) => {
+                    let (_, pane_h) = self.last_pane_size;
+                    self.view
+                        .issuers_mut()
+                        .set_subtab(ctx.ui.window, idx, &ctx.ui.theme, pane_h);
+                    if idx == 1 {
+                        self.pending_dirty.insert(DirtyFlags::ISSUERS_BASE);
+                        self.pending_dirty.insert(DirtyFlags::ISSUERS_HOVER);
+                    } else {
+                        self.pending_dirty.insert(DirtyFlags::ISSUERS_TABLE);
+                    }
+                }
+                ViewAction::IssuersSort(col) => {
+                    if self.config.issuer_sort.column == col {
+                        self.config.issuer_sort.descending = !self.config.issuer_sort.descending;
+                    } else {
+                        self.config.issuer_sort.column = col;
+                        self.config.issuer_sort.descending =
+                            col != crate::config::IssuerSortColumn::Ticker;
+                    }
+                    ctx.mark_config_dirty();
+                    self.pending_dirty.insert(DirtyFlags::ISSUERS_TABLE);
+                }
+                ViewAction::IssuersToggleTicker(ticker_idx) => {
+                    if let Some(matrix) = self.current_matrix()
+                        && ticker_idx < matrix.ticker_count()
+                        && matrix.ticker_count() > 1
+                    {
+                        let mut mask = self.config.selected_mask(&matrix);
+                        let bit = 1u64 << ticker_idx;
+                        if (mask & bit) != 0 {
+                            let next_mask = mask & !bit;
+                            if next_mask == 0 {
+                                continue;
+                            }
+                            mask = next_mask;
+                        } else {
+                            mask |= bit;
+                        }
+                        self.config.selected_funds.clear();
+                        let all_mask = matrix.all_tickers_mask();
+                        if mask != all_mask {
+                            for ti in 0..matrix.ticker_count() {
+                                if (mask & (1u64 << ti)) != 0 {
+                                    self.config.selected_funds.push(matrix.tickers[ti].clone());
+                                }
+                            }
+                        }
+                        ctx.mark_config_dirty();
+                        self.pending_dirty.insert(DirtyFlags::PROJECTION);
+                        self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                    }
+                }
+                ViewAction::FocusIssuerInFlow(ticker_idx) => {
+                    if let Some(matrix) = self.current_matrix()
+                        && let Some(ticker) = matrix.tickers.get(ticker_idx)
+                    {
+                        self.release_active_drag(ctx);
+                        if matrix.ticker_count() > 1 {
+                            self.config.selected_funds = vec![ticker.clone()];
+                        } else {
+                            self.config.selected_funds.clear();
+                        }
+                        self.config.view = EtfView::Flow;
+                        self.pinned_highlight_bar = None;
+                        self.flow_hover_local = None;
+                        ctx.mark_config_dirty();
+                        self.pending_dirty.insert(DirtyFlags::PROJECTION);
+                        self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                    }
+                }
+                ViewAction::IssuersScrollDelta(delta_y) => {
+                    if self.view.issuers_mut().scroll_by(ctx.ui.window, delta_y) {
+                        self.pending_dirty.insert(DirtyFlags::ISSUERS_TABLE);
+                    }
+                }
+                ViewAction::IssuersScrollTo(next_y) => {
+                    if self.view.issuers_mut().set_scroll_y(ctx.ui.window, next_y) {
+                        self.pending_dirty.insert(DirtyFlags::ISSUERS_TABLE);
+                    }
+                }
+                ViewAction::IssuersPlotPointerMove(screen_pos) => {
+                    if self.current_asset_has_data()
+                        && let Some(local) = self
+                            .view
+                            .issuers()
+                            .to_canvas_local(ctx.ui.window, screen_pos)
+                        && self.issuers_hover_local != Some(local)
+                    {
+                        self.issuers_hover_local = Some(local);
+                        self.pending_dirty.insert(DirtyFlags::ISSUERS_HOVER);
+                    }
+                }
+                ViewAction::IssuersPlotPointerLeave => {
+                    if self.issuers_hover_local.take().is_some() {
+                        self.pending_dirty.insert(DirtyFlags::ISSUERS_HOVER);
+                    }
+                }
+                ViewAction::LedgerScrollDelta {
+                    delta_x,
+                    delta_y,
+                    shift,
+                } => {
+                    let (xc, yc) =
+                        self.view
+                            .ledger_mut()
+                            .scroll_by(ctx.ui.window, delta_x, delta_y, shift);
+                    if xc {
+                        self.pending_dirty.insert(DirtyFlags::LEDGER_HEADER_SUMMARY);
+                        self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
+                    } else if yc {
+                        self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
+                    }
+                }
+                ViewAction::LedgerScrollYTo(next_y) => {
+                    if self.view.ledger_mut().set_scroll_y(ctx.ui.window, next_y) {
+                        self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
+                    }
+                }
+                ViewAction::LedgerScrollXTo(next_x) => {
+                    if self.view.ledger_mut().set_scroll_x(ctx.ui.window, next_x) {
+                        self.pending_dirty.insert(DirtyFlags::LEDGER_HEADER_SUMMARY);
+                        self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
+                    }
+                }
+                ViewAction::JumpToLedgerBar(bar_idx) => {
+                    let len = self.projection.as_ref().map_or(0, |p| p.bars.len());
+                    if len > 0 {
+                        self.release_active_drag(ctx);
+                        self.config.view = EtfView::Flow;
+                        self.viewport.center_on_bar(bar_idx, len);
+                        self.pinned_highlight_bar = Some(bar_idx.min(len - 1));
+                        self.flow_hover_local = None;
+                        ctx.mark_config_dirty();
+                        self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                        self.pending_dirty.insert(DirtyFlags::KPI);
+                        self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
+                        self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
                     }
                 }
             }
         }
+        self.actions_scratch = actions;
     }
 
-    fn flush_ui(&mut self, ctx: &mut WidgetContext<'_>) {
-        if self.status_dirty {
-            let (status, has_content) = self.current_status(&ctx.host.language);
-            ctx.set_status(status, has_content);
-            self.status_dirty = false;
+    fn flow_visible_range(&self, proj: &EtfProjection) -> VisibleRange {
+        if !self.pending_dirty.contains(DirtyFlags::FLOW_BASE)
+            && let Some(base) = &self.last_flow_base
+            && base.visible.end > base.visible.start
+        {
+            return base.visible;
         }
+        let plot = crate::scene::make_plot_rect(
+            self.last_flow_plot_size.width.value(),
+            self.last_flow_plot_size.height.value(),
+        );
+        self.viewport
+            .x_projection(proj.bars.len(), plot.x, plot.width)
+            .visible_range(proj.bars.len())
+    }
 
-        let is_narrow = ctx.ui.window.viewport().width.value() < NARROW_BREAKPOINT_PX;
-
-        if self.controls_dirty {
-            let available_funds: Arc<[SmolStr]> = self
-                .current_dataset()
-                .map_or_else(|| Arc::from([]), |ds| Arc::clone(&ds.funds));
-            render_controls(
-                &mut ctx.ui,
-                self.shell.controls_bar,
-                ControlsRenderInput {
-                    asset: self.config.asset,
-                    fund: &self.config.fund,
-                    available_funds: available_funds.as_ref(),
-                    window: self.config.window,
-                    is_narrow,
-                    selectors_disabled: !self.has_any_data(),
-                    actions: &self.actions,
-                    dispatcher: &ctx.host.dispatcher,
-                    lang: &ctx.host.language,
-                },
-            );
-            self.controls_dirty = false;
+    fn active_day_range(&self, proj: &EtfProjection) -> (usize, usize) {
+        if proj.bars.is_empty() {
+            return (0, 0);
         }
+        let range = if self.config.view == EtfView::Flow || self.viewport.custom_zoom {
+            self.flow_visible_range(proj)
+        } else {
+            window_preset_bar_range(self.config.window, &proj.bars)
+        };
+        if range.end <= range.start {
+            return (0, 0);
+        }
+        let start_day = proj.bars[range.start].start_day;
+        let end_day = proj.bars[range.end - 1].end_day;
+        (start_day, end_day)
+    }
 
-        if !self.has_any_data() {
-            self.kpi_dirty = false;
-            self.chart_dirty = false;
-            self.hover_only_dirty = false;
+    fn flush_dirty(&mut self, ctx: &mut WidgetContext<'_>) {
+        if self.pending_dirty.is_empty() {
             return;
         }
 
-        let Some(dataset) = self.current_dataset() else {
+        if self.pending_dirty.contains(DirtyFlags::STATUS) {
+            let (status, has_content) = self.current_status(&ctx.host.language);
+            ctx.set_status(status, has_content);
+            self.pending_dirty.remove(DirtyFlags::STATUS);
+        }
+
+        if self.pending_dirty.contains(DirtyFlags::PROJECTION) {
+            self.rebuild_projection();
+            if let Some(proj) = &self.projection {
+                self.viewport.clamp(proj.bars.len());
+            }
+            self.pending_dirty.insert(DirtyFlags::KPI);
+            self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
+            self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+            self.pending_dirty.insert(DirtyFlags::ISSUERS_BASE);
+            self.pending_dirty.insert(DirtyFlags::ISSUERS_HOVER);
+            self.pending_dirty.insert(DirtyFlags::ISSUERS_TABLE);
+            self.pending_dirty.insert(DirtyFlags::LEDGER_HEADER_SUMMARY);
+            self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
+            self.pending_dirty.remove(DirtyFlags::PROJECTION);
+        }
+
+        let (pane_w, pane_h) = self.last_pane_size;
+        let has_any = self.has_any_data();
+        let has_asset = self.current_asset_has_data();
+        let active_view = self.config.view;
+
+        if self.pending_dirty.contains(DirtyFlags::CONTROLS) {
+            let tickers: Arc<[SmolStr]> = self
+                .current_matrix()
+                .map_or_else(|| Arc::from([]), |m| Arc::clone(&m.tickers));
+            self.view.sync_toolbar(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                &ctx.host.language,
+                ToolbarSyncState {
+                    asset: self.config.asset,
+                    view: active_view,
+                    tickers: &tickers,
+                    selected_funds: &self.config.selected_funds,
+                    granularity: self.config.granularity,
+                    window: self.config.window,
+                    bar_mode: self.config.bar_mode,
+                    show_cumulative: self.config.show_cumulative,
+                    ma_period: self.config.ma_period,
+                    disabled: !has_any,
+                    pane_w,
+                },
+            );
+            if has_any {
+                self.view.set_active_view_stack(
+                    ctx.ui.window,
+                    &ctx.ui.theme,
+                    has_asset,
+                    active_view,
+                );
+                if active_view == EtfView::Issuers {
+                    self.view
+                        .issuers_mut()
+                        .sync_responsive(ctx.ui.window, pane_h);
+                }
+            } else {
+                self.view.hide_all_content(ctx.ui.window, &ctx.ui.theme);
+            }
+            self.pending_dirty.remove(DirtyFlags::CONTROLS);
+        }
+
+        if !has_any || !has_asset {
+            self.last_flow_base = None;
+            self.last_issuers_base = None;
+            if has_any && !has_asset {
+                self.view
+                    .flow_mut()
+                    .clear_surface(ctx.ui.window, &ctx.ui.theme);
+                self.view.issuers_mut().clear_chart_surface(ctx.ui.window);
+            }
+            self.pending_dirty.remove(DirtyFlags::KPI);
+            self.pending_dirty.remove(DirtyFlags::FLOW_BASE);
+            self.pending_dirty.remove(DirtyFlags::FLOW_HOVER);
+            self.pending_dirty.remove(DirtyFlags::ISSUERS_BASE);
+            self.pending_dirty.remove(DirtyFlags::ISSUERS_HOVER);
+            self.pending_dirty.remove(DirtyFlags::ISSUERS_TABLE);
+            self.pending_dirty.remove(DirtyFlags::LEDGER_HEADER_SUMMARY);
+            self.pending_dirty.remove(DirtyFlags::LEDGER_ROWS);
+            return;
+        }
+
+        let Some(matrix) = self.current_matrix() else {
+            return;
+        };
+        if self.projection.is_none() {
+            self.rebuild_projection();
+        }
+        let Some(proj) = self.projection.as_ref() else {
             return;
         };
 
-        if dataset.is_empty() {
-            if self.chart_dirty || self.kpi_dirty {
-                render_empty_asset_body(&mut ctx.ui, &self.shell, &ctx.host.language);
-                self.kpi_dirty = false;
-                self.chart_dirty = false;
-                self.hover_only_dirty = false;
-            }
-            return;
+        if active_view == EtfView::Flow && self.pending_dirty.contains(DirtyFlags::FLOW_BASE) {
+            let plot_size = self
+                .view
+                .flow()
+                .measure_plot_size(ctx.ui.window)
+                .unwrap_or_else(|| {
+                    self.view
+                        .flow()
+                        .estimate_plot_size(ctx.ui.window, self.config.show_cumulative)
+                });
+            self.last_flow_plot_size = plot_size;
+            let eff_ma = if self.config.granularity == EtfGranularity::Daily {
+                self.config.ma_period
+            } else {
+                EtfMaPeriod::Off
+            };
+            let base = crate::scene::build_flow_base_scene(
+                FlowBaseSceneInput {
+                    matrix: &matrix,
+                    proj,
+                    viewport: &self.viewport,
+                    bar_mode: self.config.bar_mode,
+                    show_cumulative: self.config.show_cumulative,
+                    ma_period: eff_ma,
+                    canvas_w: plot_size.width.value(),
+                    canvas_h: plot_size.height.value(),
+                    theme: &ctx.ui.theme,
+                    lang: &ctx.host.language,
+                },
+                &mut self.scratch,
+            );
+            self.flow_base_builds = self.flow_base_builds.wrapping_add(1);
+            FLOW_BASE_BUILD_COUNTER.with(|c| c.set(c.get().wrapping_add(1)));
+            let show_jump = !self.viewport.is_following_latest();
+            self.view.flow_mut().sync_base_scene(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                &base,
+                plot_size.width.value(),
+                plot_size.height.value(),
+                show_jump,
+            );
+            self.last_flow_base = Some(base);
+            self.pending_dirty.remove(DirtyFlags::FLOW_BASE);
+            self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
         }
 
-        if self.chart_dirty || self.kpi_dirty || self.hover_only_dirty {
-            let plot_size = self.effective_plot_size(&ctx.ui);
-            self.last_plot_size = plot_size;
-            let canvas_w = plot_size.width.value();
-            let canvas_h = plot_size.height.value();
-            let built = build_etf_chart(ChartBuildInput {
-                dataset: &dataset,
-                fund: &self.config.fund,
-                window: self.config.window,
-                canvas_w,
-                canvas_h,
-                hovered_index: self.hovered_index,
-                hover_local_y: self.hover_local_y,
-                theme: &ctx.ui.theme,
-                lang: &ctx.host.language,
-            });
+        if self.pending_dirty.contains(DirtyFlags::KPI) {
+            let win_range = if active_view == EtfView::Flow || self.viewport.custom_zoom {
+                self.flow_visible_range(proj)
+            } else {
+                window_preset_bar_range(self.config.window, &proj.bars)
+            };
+            let window_summary = proj.window_summary(win_range);
+            let updated_at_ms = self.snapshot.as_ref().map_or(0, |s| s.timestamp);
+            self.view.sync_kpi_strip(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                &ctx.host.language,
+                KpiSyncState {
+                    proj,
+                    window_summary,
+                    updated_at_ms,
+                    time_zone: self.last_time_zone,
+                    pane_w,
+                    pane_h,
+                },
+            );
+            self.pending_dirty.remove(DirtyFlags::KPI);
+        }
 
-            if self.kpi_dirty {
-                render_kpi_strip(
-                    &mut ctx.ui,
-                    self.shell.kpi_strip,
-                    built.kpi.as_ref(),
-                    is_narrow,
-                    &ctx.host.language,
-                );
-                self.kpi_dirty = false;
+        match active_view {
+            EtfView::Flow => {
+                if self.pending_dirty.contains(DirtyFlags::FLOW_HOVER) {
+                    if let Some(base) = &self.last_flow_base {
+                        let hover = crate::scene::evaluate_flow_hover(FlowHoverInput {
+                            matrix: &matrix,
+                            proj,
+                            base,
+                            local_pos: self.flow_hover_local,
+                            pinned_bar: self.pinned_highlight_bar,
+                            theme: &ctx.ui.theme,
+                            lang: &ctx.host.language,
+                        });
+                        let canvas_w = self.last_flow_plot_size.width.value();
+                        let canvas_h = self.last_flow_plot_size.height.value();
+                        self.view.flow_mut().sync_hover_frame(
+                            ctx.ui.window,
+                            &ctx.ui.theme,
+                            &ctx.host.language,
+                            FlowHoverSyncArgs {
+                                matrix: Some(&matrix),
+                                granularity: self.config.granularity,
+                                bars: &proj.bars,
+                                hover: hover.as_ref(),
+                                rest_hud: Some(&base.rest_hud),
+                                canvas_w,
+                                canvas_h,
+                            },
+                        );
+                        self.flow_hover_updates = self.flow_hover_updates.wrapping_add(1);
+                        FLOW_HOVER_UPDATE_COUNTER.with(|c| c.set(c.get().wrapping_add(1)));
+                    }
+                    self.pending_dirty.remove(DirtyFlags::FLOW_HOVER);
+                }
             }
+            EtfView::Issuers => {
+                self.view
+                    .issuers_mut()
+                    .sync_responsive(ctx.ui.window, pane_h);
+                let (day_start, day_end) = self.active_day_range(proj);
+                let chart_visible = pane_h >= ISSUERS_SUBTAB_BREAKPOINT_H_PX
+                    || self.view.issuers().active_subtab() == 1;
+                let table_visible = pane_h >= ISSUERS_SUBTAB_BREAKPOINT_H_PX
+                    || self.view.issuers().active_subtab() == 0;
 
-            if self.chart_dirty {
-                render_chart_full(
-                    &mut ctx.ui,
-                    &self.shell,
-                    &built,
-                    canvas_w,
-                    canvas_h,
-                    is_narrow,
-                    &ctx.host.language,
-                );
-                self.chart_dirty = false;
-                self.hover_only_dirty = false;
-            } else if self.hover_only_dirty {
-                render_chart_hover_only(&mut ctx.ui, &self.shell, &built, canvas_w, canvas_h);
-                self.hover_only_dirty = false;
+                if chart_visible && self.pending_dirty.contains(DirtyFlags::ISSUERS_BASE) {
+                    let plot_size = self
+                        .view
+                        .issuers()
+                        .measure_plot_size(ctx.ui.window)
+                        .unwrap_or_else(|| self.view.issuers().estimate_plot_size(ctx.ui.window));
+                    self.last_issuers_plot_size = plot_size;
+                    let base = crate::scene::build_issuers_base_scene(
+                        IssuersBaseSceneInput {
+                            matrix: &matrix,
+                            proj,
+                            day_start,
+                            day_end,
+                            canvas_w: plot_size.width.value(),
+                            canvas_h: plot_size.height.value(),
+                            theme: &ctx.ui.theme,
+                            lang: &ctx.host.language,
+                        },
+                        &mut self.scratch,
+                    );
+                    self.issuers_base_builds = self.issuers_base_builds.wrapping_add(1);
+                    ISSUERS_BASE_BUILD_COUNTER.with(|c| c.set(c.get().wrapping_add(1)));
+                    self.view.issuers_mut().sync_base_scene(
+                        ctx.ui.window,
+                        &ctx.ui.theme,
+                        &base,
+                        plot_size.width.value(),
+                        plot_size.height.value(),
+                    );
+                    self.last_issuers_base = Some(base);
+                    self.pending_dirty.remove(DirtyFlags::ISSUERS_BASE);
+                    self.pending_dirty.insert(DirtyFlags::ISSUERS_HOVER);
+                }
+
+                if chart_visible && self.pending_dirty.contains(DirtyFlags::ISSUERS_HOVER) {
+                    if let Some(base) = &self.last_issuers_base {
+                        let hover = self.issuers_hover_local.and_then(|(lx, ly)| {
+                            crate::scene::evaluate_issuers_hover(IssuersHoverInput {
+                                matrix: &matrix,
+                                proj,
+                                base,
+                                local_x: lx,
+                                local_y: ly,
+                                theme: &ctx.ui.theme,
+                            })
+                        });
+                        let canvas_w = self.last_issuers_plot_size.width.value();
+                        let canvas_h = self.last_issuers_plot_size.height.value();
+                        self.view.issuers_mut().sync_hover_frame(
+                            ctx.ui.window,
+                            &ctx.ui.theme,
+                            hover.as_ref(),
+                            Some(&base.rest_hud),
+                            canvas_w,
+                            canvas_h,
+                        );
+                    }
+                    self.pending_dirty.remove(DirtyFlags::ISSUERS_HOVER);
+                }
+
+                if table_visible && self.pending_dirty.contains(DirtyFlags::ISSUERS_TABLE) {
+                    build_issuer_rows(
+                        &matrix,
+                        proj,
+                        day_start,
+                        day_end,
+                        self.config.issuer_sort,
+                        &mut self.issuer_rows_scratch,
+                    );
+                    self.view.issuers_mut().sync_table(
+                        ctx.ui.window,
+                        &ctx.ui.theme,
+                        &matrix,
+                        &self.issuer_rows_scratch,
+                        self.config.issuer_sort,
+                        pane_w,
+                    );
+                    self.pending_dirty.remove(DirtyFlags::ISSUERS_TABLE);
+                }
+            }
+            EtfView::Ledger => {
+                let need_header = self
+                    .pending_dirty
+                    .contains(DirtyFlags::LEDGER_HEADER_SUMMARY);
+                let need_rows = self.pending_dirty.contains(DirtyFlags::LEDGER_ROWS);
+                if need_header || need_rows {
+                    let sum_range = window_preset_bar_range(self.config.window, &proj.bars);
+                    compute_ledger_summary(
+                        &matrix,
+                        proj,
+                        sum_range.start,
+                        sum_range.end,
+                        &mut self.ledger_summary_scratch,
+                    );
+                    if need_header {
+                        self.view.ledger_mut().sync_header_and_summary(
+                            ctx.ui.window,
+                            &ctx.ui.theme,
+                            &ctx.host.language,
+                            &matrix,
+                            proj,
+                            &self.ledger_summary_scratch,
+                            pane_h,
+                        );
+                        self.pending_dirty.remove(DirtyFlags::LEDGER_HEADER_SUMMARY);
+                    }
+                    if need_rows {
+                        self.view.ledger_mut().sync_rows(
+                            ctx.ui.window,
+                            &ctx.ui.theme,
+                            &matrix,
+                            proj,
+                            &self.ledger_summary_scratch,
+                        );
+                        self.ledger_full_rebuilds = self.ledger_full_rebuilds.wrapping_add(1);
+                        LEDGER_FULL_REBUILD_COUNTER.with(|c| c.set(c.get().wrapping_add(1)));
+                        self.pending_dirty.remove(DirtyFlags::LEDGER_ROWS);
+                    }
+                }
             }
         }
     }
@@ -432,66 +1340,73 @@ impl Widget for CryptoEtfWidget {
         let last_account_gen = ctx.host.account.generation();
         let last_language = ctx.host.language.current();
         let last_market_scheme = ctx.ui.theme.config.market_scheme;
-        let last_viewport = ctx.ui.window.viewport();
+        let last_time_zone = ctx.host.current_time_zone(ctx.reactive);
 
-        let actions: UiActionQueue = Rc::new(RefCell::new(Vec::new()));
-        let shell = mount_body_shell(
-            &mut ctx.ui,
+        let actions = Rc::new(RefCell::new(Vec::with_capacity(24)));
+        let view = EtfShellView::mount(
+            init.header_slot,
             init.body_slot,
-            &actions,
-            &ctx.host.dispatcher,
+            &mut ctx.ui,
             &ctx.host.language,
+            actions,
         );
-
+        let last_pane_size = view.measure_pane_size(ctx.ui.window);
         let matching_warm = init
             .warm
             .filter(|warm| account_id.as_ref() == Some(&warm.account_id));
-        let (mut config, warm_snapshot) = match matching_warm {
-            Some(warm) => (
-                CryptoEtfConfig {
-                    asset: warm.asset,
-                    fund: warm.fund,
-                    window: warm.window,
-                },
-                Some(warm.snapshot),
-            ),
-            None => (init.config, None),
+        let (mut config, warm_snapshot, viewport, viewport_initialized) = match matching_warm {
+            Some(warm) => (warm.config, Some(warm.snapshot), warm.viewport, true),
+            None => (init.config, None, EtfViewport::default(), false),
         };
         if let Some(snap) = &warm_snapshot {
-            let ds = snap.dataset(config.asset);
-            config.sanitize_for_dataset(&ds);
+            let mat = snap.matrix(config.asset);
+            config.sanitize_for_asset(&mat);
         }
-
-        let initial_plot_size = estimate_plot_size(last_viewport, config.fund.is_all());
+        let last_flow_plot_size = view
+            .flow()
+            .estimate_plot_size(ctx.ui.window, config.show_cumulative);
+        let last_issuers_plot_size = view.issuers().estimate_plot_size(ctx.ui.window);
 
         let mut widget = Self {
-            body_slot: init.body_slot,
             header_slot: init.header_slot,
-            shell,
+            body_slot: init.body_slot,
+            view,
             data_source: None,
             service: None,
-            actions,
             account_id,
             last_account_gen,
             last_language,
             last_market_scheme,
-            last_viewport,
-            last_plot_size: initial_plot_size,
+            last_time_zone,
+            last_pane_size,
+            last_flow_plot_size,
+            last_issuers_plot_size,
             config,
             snapshot: warm_snapshot,
-            hovered_index: None,
-            hover_local_y: None,
+            projection: None,
+            viewport,
+            viewport_initialized,
+            scratch: EtfSceneScratch::default(),
+            last_flow_base: None,
+            last_issuers_base: None,
+            issuer_rows_scratch: Vec::with_capacity(32),
+            ledger_summary_scratch: LedgerSummaryStats::default(),
+            flow_hover_local: None,
+            pinned_highlight_bar: None,
+            issuers_hover_local: None,
+            drag_state: None,
             subscribed: false,
             error: None,
-            controls_dirty: true,
-            kpi_dirty: true,
-            chart_dirty: true,
-            hover_only_dirty: false,
-            status_dirty: true,
+            pending_dirty: DirtyFlags::all(),
+            actions_scratch: Vec::with_capacity(24),
+            flow_base_builds: 0,
+            flow_hover_updates: 0,
+            issuers_base_builds: 0,
+            ledger_full_rebuilds: 0,
         };
 
         widget.start_for_current_account(ctx);
-        widget.flush_ui(ctx);
+        widget.flush_dirty(ctx);
         widget
     }
 
@@ -503,6 +1418,7 @@ impl Widget for CryptoEtfWidget {
             if next_account != self.account_id {
                 self.account_id = next_account;
                 self.snapshot = None;
+                self.projection = None;
                 self.start_for_current_account(ctx);
             }
         }
@@ -514,54 +1430,139 @@ impl Widget for CryptoEtfWidget {
         let current_lang = ctx.host.language.current();
         let current_scheme = ctx.ui.theme.config.market_scheme;
         if current_lang != self.last_language || current_scheme != self.last_market_scheme {
-            self.last_language = current_lang;
-            self.last_market_scheme = current_scheme;
-            apply_shell_theme(&mut ctx.ui, &self.shell, &ctx.host.language);
-            self.mark_all_dirty();
+            self.on_theme_or_locale(ctx);
+        }
+
+        let tz = ctx.host.current_time_zone(ctx.reactive);
+        if tz != self.last_time_zone {
+            self.last_time_zone = tz;
+            self.pending_dirty.insert(DirtyFlags::KPI);
         }
 
         self.drain_service_events(ctx);
         self.handle_actions(ctx);
 
-        let viewport = ctx.ui.window.viewport();
-        if viewport != self.last_viewport {
-            let was_narrow = self.last_viewport.width.value() < NARROW_BREAKPOINT_PX;
-            let is_narrow = viewport.width.value() < NARROW_BREAKPOINT_PX;
-            self.last_viewport = viewport;
-            if was_narrow != is_narrow {
-                self.controls_dirty = true;
-                self.kpi_dirty = true;
+        let pane_size = self.view.measure_pane_size(ctx.ui.window);
+        if (pane_size.0 - self.last_pane_size.0).abs() > 0.5
+            || (pane_size.1 - self.last_pane_size.1).abs() > 0.5
+        {
+            let prev = self.last_pane_size;
+            self.last_pane_size = pane_size;
+            let crossed_toolbar = (prev.0 < ASSET_SELECT_BREAKPOINT_W_PX)
+                != (pane_size.0 < ASSET_SELECT_BREAKPOINT_W_PX)
+                || (prev.0 < GRANULARITY_SELECT_BREAKPOINT_W_PX)
+                    != (pane_size.0 < GRANULARITY_SELECT_BREAKPOINT_W_PX)
+                || (prev.0 < STACK_BTN_BREAKPOINT_W_PX)
+                    != (pane_size.0 < STACK_BTN_BREAKPOINT_W_PX);
+            let crossed_kpi = (prev.0 < KPI_WRAP_BREAKPOINT_W_PX)
+                != (pane_size.0 < KPI_WRAP_BREAKPOINT_W_PX)
+                || (prev.1 < SHORT_KPI_BREAKPOINT_H_PX)
+                    != (pane_size.1 < SHORT_KPI_BREAKPOINT_H_PX);
+            if crossed_toolbar {
+                self.pending_dirty.insert(DirtyFlags::CONTROLS);
+            }
+            if crossed_kpi {
+                self.pending_dirty.insert(DirtyFlags::KPI);
             }
             if self.has_any_data() {
-                self.chart_dirty = true;
+                self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
+                self.pending_dirty.insert(DirtyFlags::ISSUERS_BASE);
+                self.pending_dirty.insert(DirtyFlags::ISSUERS_TABLE);
+                if (prev.1 < LEDGER_SUMMARY_COLLAPSE_H_PX)
+                    != (pane_size.1 < LEDGER_SUMMARY_COLLAPSE_H_PX)
+                    || (pane_size.0 - prev.0).abs() > 0.5
+                {
+                    self.pending_dirty.insert(DirtyFlags::LEDGER_HEADER_SUMMARY);
+                }
+                self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
+                if (prev.1 < ISSUERS_SUBTAB_BREAKPOINT_H_PX)
+                    != (pane_size.1 < ISSUERS_SUBTAB_BREAKPOINT_H_PX)
+                    && self.config.view == EtfView::Issuers
+                {
+                    self.view
+                        .issuers_mut()
+                        .sync_responsive(ctx.ui.window, pane_size.1);
+                }
             }
         }
 
-        if self.has_any_data()
-            && let Some(actual) = self.actual_plot_size(&ctx.ui)
-        {
-            let dw = (actual.width.value() - self.last_plot_size.width.value()).abs();
-            let dh = (actual.height.value() - self.last_plot_size.height.value()).abs();
-            if dw > 0.5 || dh > 0.5 {
-                self.last_plot_size = actual;
-                self.chart_dirty = true;
+        if self.current_asset_has_data() {
+            match self.config.view {
+                EtfView::Flow => {
+                    if let Some(actual) = self.view.flow().measure_plot_size(ctx.ui.window) {
+                        let dw =
+                            (actual.width.value() - self.last_flow_plot_size.width.value()).abs();
+                        let dh =
+                            (actual.height.value() - self.last_flow_plot_size.height.value()).abs();
+                        if dw > 0.5 || dh > 0.5 {
+                            self.last_flow_plot_size = actual;
+                            self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
+                            self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+                        }
+                    }
+                }
+                EtfView::Issuers => {
+                    if let Some(actual) = self.view.issuers().measure_plot_size(ctx.ui.window) {
+                        let dw = (actual.width.value() - self.last_issuers_plot_size.width.value())
+                            .abs();
+                        let dh = (actual.height.value()
+                            - self.last_issuers_plot_size.height.value())
+                        .abs();
+                        if dw > 0.5 || dh > 0.5 {
+                            self.last_issuers_plot_size = actual;
+                            self.pending_dirty.insert(DirtyFlags::ISSUERS_BASE);
+                            self.pending_dirty.insert(DirtyFlags::ISSUERS_HOVER);
+                        }
+                    }
+                }
+                EtfView::Ledger => {}
             }
         }
 
-        self.flush_ui(ctx);
+        self.flush_dirty(ctx);
     }
 
     fn retry(&mut self, ctx: &mut WidgetContext<'_>) {
         self.start_for_current_account(ctx);
-        self.flush_ui(ctx);
+        self.flush_dirty(ctx);
     }
 
     fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
         self.last_language = ctx.host.language.current();
         self.last_market_scheme = ctx.ui.theme.config.market_scheme;
-        apply_shell_theme(&mut ctx.ui, &self.shell, &ctx.host.language);
-        self.mark_all_dirty();
-        self.flush_ui(ctx);
+        self.last_time_zone = ctx.host.current_time_zone(ctx.reactive);
+        let tickers: Arc<[SmolStr]> = self
+            .current_matrix()
+            .map_or_else(|| Arc::from([]), |m| Arc::clone(&m.tickers));
+        let pane_w = self.last_pane_size.0;
+        let has_any = self.has_any_data();
+        self.view.apply_theme_or_locale(
+            &mut ctx.ui,
+            &ctx.host.language,
+            ToolbarSyncState {
+                asset: self.config.asset,
+                view: self.config.view,
+                tickers: &tickers,
+                selected_funds: &self.config.selected_funds,
+                granularity: self.config.granularity,
+                window: self.config.window,
+                bar_mode: self.config.bar_mode,
+                show_cumulative: self.config.show_cumulative,
+                ma_period: self.config.ma_period,
+                disabled: !has_any,
+                pane_w,
+            },
+        );
+        self.pending_dirty.insert(DirtyFlags::STATUS);
+        self.pending_dirty.insert(DirtyFlags::KPI);
+        self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
+        self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+        self.pending_dirty.insert(DirtyFlags::ISSUERS_BASE);
+        self.pending_dirty.insert(DirtyFlags::ISSUERS_HOVER);
+        self.pending_dirty.insert(DirtyFlags::ISSUERS_TABLE);
+        self.pending_dirty.insert(DirtyFlags::LEDGER_HEADER_SUMMARY);
+        self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
+        self.flush_dirty(ctx);
     }
 
     fn config(&self) -> Self::Config {
@@ -574,17 +1575,21 @@ impl Widget for CryptoEtfWidget {
         Some(EtfWarm {
             account_id,
             snapshot,
-            asset: self.config.asset,
-            fund: self.config.fund.clone(),
-            window: self.config.window,
+            config: self.config.clone(),
+            viewport: self.viewport,
         })
     }
 
     fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.release_active_drag(ctx);
         if let Some(service) = self.service.as_mut() {
             service.shutdown();
         }
-        clear_children_and_layout_cache(&mut ctx.ui, self.header_slot);
-        clear_children_and_layout_cache(&mut ctx.ui, self.body_slot);
+        self.view.unmount(ctx.ui.window);
+        ctx.ui.clear_children(self.header_slot);
+        ctx.ui.clear_children(self.body_slot);
+        let root = ctx.ui.root();
+        ctx.ui.window.mark_layout_dirty(root);
+        ctx.ui.window.mark_scene_dirty();
     }
 }

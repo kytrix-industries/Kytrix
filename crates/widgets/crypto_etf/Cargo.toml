@@ -19,9 +19,14 @@ ui = { workspace = true }
 widget.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 i18n_locales.workspace = true
 proptest.workspace = true
 serde_json.workspace = true
+
+[[bench]]
+name = "perf_gate"
+harness = false
 
 [lints]
 workspace = true

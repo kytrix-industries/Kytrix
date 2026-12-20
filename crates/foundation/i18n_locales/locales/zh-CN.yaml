@@ -101,6 +101,7 @@ error:
     stream_unavailable: ETF 数据流不可用
     timeout: ETF 请求在 %{seconds} 秒后超时
     too_many_rows: ETF 数据超过 %{maximum} 个交易日的历史上限
+    too_many_tickers: ETF 数据超过 %{maximum} 只基金的上限
   display:
     display_unavailable: 显示不可用
     generation_mismatch: '该操作针对 %{expected}，但实际读取到 %{actual}'
@@ -662,23 +663,65 @@ widget:
   crypto_etf:
     all: 全部
     asset: ETF 币种
+    bar_mode: 柱图模式
     chart: ETF 图表
+    col_cumulative: 累计
+    col_fund: 基金
+    col_latest: 最新
+    col_total: 合计
+    col_win_rate: 流入占比
+    col_window: 窗口
+    cumulative_axis: 累计净流入 (M)
+    cumulative_net_flow: 累计净流入
     date: 日期
-    day_net_flow: 当日净流量（百万）
-    day_net_inflow: 当日净流入（百万）
-    day_net_outflow: 当日净流出（百万）
-    days: '%{count} 天'
-    flow_axis: 当日净流入/流出（百万）
+    disclosure_complete: 全部 %{count} 只活跃基金已披露
+    disclosure_partial: 已披露 %{reported}/%{expected} 只活跃基金
+    flow_axis: 净流向 (M)
     fund: ETF 基金
-    logged_out: <p align="center">需要注册/登陆后才可以使用</p>
-    net_assets_axis: 总净资产（百万）
+    granularity: 周期粒度
+    granularity_1d: 日
+    granularity_1m: 月
+    granularity_1w: 周
+    issuers_chart: 累计对比
+    issuers_leaderboard: 排行
+    jump_to_latest: 回到最新
+    latest_flow: 最新净流
+    layers: 图表图层
+    logged_out: '<p align="center">需要注册/登陆后才可以使用</p>'
+    ma_30d: 30日均线
+    ma_7d: 7日均线
+    ma_daily_only: 仅日频可用
+    ma_off: 关闭
+    mode_net: 净流
+    mode_stacked: 堆叠
+    moving_average: 滚动均线
     net_flow: '%{name} 净流量'
     net_inflow: '%{name} 净流入'
     net_outflow: '%{name} 净流出'
-    refresh_now: 立即刷新 ETF 数据
+    others: 其他
+    partial_badge: '部分披露 %{reported}/%{expected}'
+    period_avg: '均值 %{value}'
+    streak: 连续动量
+    streak_flat: 持平
+    streak_inflow: '连续净流入 %{count} 日'
+    streak_outflow: '连续净流出 %{count} 日'
+    summary_avg: 均值
+    summary_max: 最大
+    summary_min: 最小
+    summary_total: 合计
     time_window: ETF 时间范围
-    total_net_assets: 总净资产
+    unreported_count: '%{count} 未披露'
+    updated_at: '更新于 %{time}'
     value: '%{label}：%{value}'
+    view_flow: 走势
+    view_issuers: 发行商
+    view_ledger: 台账
+    window_180d: 180天
+    window_1y: 1年
+    window_30d: 30天
+    window_90d: 90天
+    window_all: 全部
+    window_ytd: 年初至今
   empty:
     choose: 从部件库中选择
     hint: 从部件库中选择一个部件以填充当前面板。

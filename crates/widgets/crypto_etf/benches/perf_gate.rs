@@ -1,0 +1,467 @@
+use std::{hint::black_box, sync::Arc, time::Duration};
+
+use data_core::time::UnixMillis;
+use i18n::{locale::Locale, translate::Translate};
+use kytrix_model::{
+    domains::{
+        CalendarDate, CryptoEtfSnapshot, EtfAsset as ModelEtfAsset, EtfAssetTable, EtfFlowRow,
+    },
+    memory::InMemoryKytrixHub,
+    ports::KytrixDataSource,
+    session::{PlanCode, PlanFeatures, SessionEntitlements},
+};
+use smol_str::SmolStr;
+use time::{Date, Month};
+use ui::{
+    event::{InputKind, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
+    headless::HeadlessBackend,
+    math::{LogicalPoint, LogicalSize, px},
+    perf::PerfSuite,
+    reactive::ReactiveRuntime,
+    theme::Theme,
+};
+use widget::{
+    contract::Widget,
+    headless::{assertions::find_node_by_a11y, harness::WidgetHarness},
+    persistence::{
+        PaneContentSpec, PaneId, PaneSpec, VersionedWidgetConfig, WORKSPACES_SCHEMA_VERSION,
+        WorkspaceEntry, WorkspaceId, WorkspaceLayout, WorkspacesDocument,
+    },
+    registry::WidgetRegistry,
+    services::LanguageState,
+};
+use widget_crypto_etf::{
+    analytics::EtfProjection,
+    config::{CryptoEtfConfig, EtfBarMode, EtfGranularity, EtfMaPeriod, EtfWindow},
+    model::{EtfAsset, EtfSnapshot},
+    scene::{
+        EtfSceneScratch, FlowBaseSceneInput, IssuersBaseSceneInput, build_flow_base_scene,
+        build_issuers_base_scene,
+    },
+    viewport::EtfViewport,
+    widget::CryptoEtfWidget,
+};
+
+const TICKERS_16: [&str; 16] = [
+    "IBIT", "FBTC", "BITB", "ARKB", "BTCO", "EZBC", "BRRR", "HODL", "BTCW", "GBTC", "BTC", "DEFI",
+    "BETH", "XBTF", "OBTC", "YBTC",
+];
+
+fn make_model_etf_1000x16() -> CryptoEtfSnapshot {
+    let start_julian = Date::from_calendar_date(2023, Month::January, 2)
+        .expect("start date")
+        .to_julian_day();
+    let mut rows = Vec::with_capacity(1_000);
+    for day in 0..1_000_i32 {
+        let d = Date::from_julian_day(start_julian + day).expect("day date");
+        let date = CalendarDate {
+            year: d.year() as i16,
+            month: u8::from(d.month()),
+            day: d.day(),
+        };
+        let mut values = Vec::with_capacity(16);
+        let mut total = 0.0f64;
+        for ti in 0..16usize {
+            let missing = day < 995 && ((day as usize * 7 + ti * 13) % 29 == 0);
+            if missing {
+                values.push(None);
+            } else {
+                let wave = ((day as f64) * 0.13 + (ti as f64) * 0.71).sin();
+                let bias = (16 - ti) as f64 * 2.5 - 12.0;
+                let v = wave * 95.0 + bias;
+                total += v;
+                values.push(Some(v));
+            }
+        }
+        rows.push(EtfFlowRow {
+            date,
+            values,
+            total: Some(total),
+        });
+    }
+
+    let tickers = TICKERS_16.iter().map(|&s| SmolStr::new_static(s)).collect();
+
+    CryptoEtfSnapshot {
+        assets: vec![EtfAssetTable {
+            asset: ModelEtfAsset::Btc,
+            tickers,
+            rows,
+        }],
+        updated_at_ms: UnixMillis::new(1_773_532_800_000).expect("valid ts"),
+    }
+}
+
+fn click_rect_center(harness: &mut WidgetHarness, rect: ui::math::LogicalRect) {
+    let pt = LogicalPoint::new(
+        px(rect.origin.x.value() + rect.size.width.value() * 0.5),
+        px(rect.origin.y.value() + rect.size.height.value() * 0.5),
+    );
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerDown {
+            position: pt,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerUp {
+            position: pt,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = harness.pump_frame(16.6);
+}
+
+fn main() {
+    std::thread::Builder::new()
+        .name("perf-gate".to_owned())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run_perf_gate)
+        .expect("spawn perf-gate thread")
+        .join()
+        .expect("perf-gate thread");
+}
+
+fn run_perf_gate() {
+    PerfSuite::spin_warmup_cpu();
+
+    let raw_snapshot = make_model_etf_1000x16();
+    let parsed_snapshot = EtfSnapshot::from_model(raw_snapshot.clone()).expect("parsed snapshot");
+    let matrix = parsed_snapshot.matrix(EtfAsset::Btc);
+    let all_mask = matrix.all_tickers_mask();
+    let daily_proj = EtfProjection::build(&matrix, all_mask, EtfGranularity::Daily);
+
+    let mut vp_500 = EtfViewport {
+        visible_bars: 500.0,
+        right_offset: 0.0,
+        custom_zoom: true,
+    };
+    vp_500.clamp(daily_proj.bars.len());
+
+    let theme = Theme::dark();
+    let mut reactive = ReactiveRuntime::new();
+    let lang = LanguageState::new(
+        &mut reactive,
+        Translate::new(i18n_locales::catalog::embedded(), Locale::En),
+    );
+    let mut scratch = EtfSceneScratch::default();
+
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.state.write().etf = Ok(Some(raw_snapshot.clone()));
+    hub.set_entitlements(Some(SessionEntitlements {
+        revision: 1,
+        plan: PlanCode::Pro,
+        features: PlanFeatures {
+            crypto_etf: true,
+            ..PlanFeatures::default()
+        },
+        next_change_at: None,
+    }));
+
+    let mut registry = WidgetRegistry::new();
+    registry
+        .register_widget::<CryptoEtfWidget>()
+        .expect("register crypto_etf");
+
+    let cfg = CryptoEtfConfig {
+        asset: EtfAsset::Btc,
+        window: EtfWindow::Days90,
+        bar_mode: EtfBarMode::Stacked,
+        show_cumulative: true,
+        ma_period: EtfMaPeriod::Days7,
+        ..CryptoEtfConfig::default()
+    };
+    let pane_id = PaneId::generate();
+    let pane = PaneSpec {
+        id: pane_id.clone(),
+        content: PaneContentSpec::Widget {
+            widget_id: SmolStr::new(CryptoEtfWidget::DESCRIPTOR.id.as_str()),
+            config: Some(VersionedWidgetConfig::encode(&cfg).expect("encode cfg")),
+        },
+        follow_group: None,
+    };
+    let ws_id = WorkspaceId::generate();
+    let doc = WorkspacesDocument {
+        schema_version: WORKSPACES_SCHEMA_VERSION,
+        active: Some(ws_id.clone()),
+        entries: vec![WorkspaceEntry {
+            id: ws_id,
+            name: SmolStr::new_static("PerfCryptoEtf"),
+            layout: WorkspaceLayout::Pane { pane },
+        }],
+        widget_defaults: Default::default(),
+    };
+
+    let hub_setup = Arc::clone(&hub);
+    let mut harness = WidgetHarness::for_workspace(
+        i18n_locales::catalog::embedded(),
+        registry,
+        doc,
+        LogicalSize::new(px(1280.0), px(800.0)),
+        HeadlessBackend::Auto,
+        move |_, services, host| {
+            services
+                .insert::<dyn KytrixDataSource>(Arc::clone(&hub_setup) as Arc<dyn KytrixDataSource>);
+            host.account.set(Some(SmolStr::new_static("perf-user")));
+        },
+    );
+
+    harness.pump_until(Duration::from_secs(5), |h| {
+        h.manager
+            .stage()
+            .pane_widget_ref::<CryptoEtfWidget>(&pane_id)
+            .is_some_and(|w| w.projection().is_some())
+    });
+    let _ = harness.readback();
+    harness.pump_until_idle(60);
+    let backend_name = harness.window().last_render_stats().backend_name;
+
+    let mut suite = PerfSuite::new(backend_name);
+
+    suite.measure_batched_us("crypto_etf_ingest_1000x16_us", 10, 51, 250.0, || {
+        let snap = EtfSnapshot::from_model(raw_snapshot.clone()).expect("ingest");
+        black_box(snap.matrices[0].day_count());
+    });
+
+    suite.measure_batched_us("crypto_etf_project_1000x16_daily_us", 10, 51, 150.0, || {
+        let proj = EtfProjection::build(&matrix, all_mask, EtfGranularity::Daily);
+        black_box(proj.bars.len());
+    });
+
+    suite.measure_batched_us(
+        "crypto_etf_project_1000x16_weekly_us",
+        10,
+        51,
+        180.0,
+        || {
+            let proj = EtfProjection::build(&matrix, all_mask, EtfGranularity::Weekly);
+            black_box(proj.bars.len());
+        },
+    );
+
+    suite.measure_batched_us(
+        "crypto_etf_scene_flow_stacked_500_us",
+        10,
+        51,
+        350.0,
+        || {
+            let scene = build_flow_base_scene(
+                FlowBaseSceneInput {
+                    matrix: &matrix,
+                    proj: &daily_proj,
+                    viewport: &vp_500,
+                    bar_mode: EtfBarMode::Stacked,
+                    show_cumulative: true,
+                    ma_period: EtfMaPeriod::Days7,
+                    canvas_w: 1100.0,
+                    canvas_h: 560.0,
+                    theme: &theme,
+                    lang: &lang,
+                },
+                &mut scratch,
+            );
+            black_box(scene.visible.end);
+        },
+    );
+
+    suite.measure_batched_us(
+        "crypto_etf_scene_issuers_multiline_500_us",
+        10,
+        51,
+        250.0,
+        || {
+            let scene = build_issuers_base_scene(
+                IssuersBaseSceneInput {
+                    matrix: &matrix,
+                    proj: &daily_proj,
+                    day_start: 500,
+                    day_end: 1_000,
+                    canvas_w: 1100.0,
+                    canvas_h: 320.0,
+                    theme: &theme,
+                    lang: &lang,
+                },
+                &mut scratch,
+            );
+            black_box(scene.day_end);
+        },
+    );
+
+    let flow_canvas = find_node_by_a11y(harness.window(), accesskit::Role::Canvas, "ETF chart")
+        .expect("flow canvas");
+    harness.hover(
+        flow_canvas.x + flow_canvas.width * 0.5,
+        flow_canvas.y + flow_canvas.height * 0.5,
+    );
+    harness.pump_until_idle(20);
+
+    let mut h_step = 0usize;
+    suite.measure_us("crypto_etf_flow_hover_frame_us", 5, 25, 4_000.0, || {
+        h_step += 1;
+        let x =
+            flow_canvas.x + 40.0 + ((h_step * 23) as f32 % (flow_canvas.width - 80.0).max(40.0));
+        let y =
+            flow_canvas.y + 30.0 + ((h_step * 17) as f32 % (flow_canvas.height - 60.0).max(30.0));
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(x), px(y)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        black_box(out.did_layout);
+    });
+
+    harness.hover(4.0, 4.0);
+    harness.pump_until_idle(30);
+
+    let mut zp_step = 0usize;
+    suite.measure_us("crypto_etf_flow_zoom_pan_frame_us", 3, 15, 6_000.0, || {
+        zp_step += 1;
+        let dy = if zp_step.is_multiple_of(2) {
+            -120.0
+        } else {
+            120.0
+        };
+        harness.wheel_px(
+            flow_canvas.x + flow_canvas.width * 0.5,
+            flow_canvas.y + flow_canvas.height * 0.5,
+            0.0,
+            dy,
+            Modifiers::empty(),
+        );
+        if zp_step.is_multiple_of(3) {
+            let start = LogicalPoint::new(
+                px(flow_canvas.x + flow_canvas.width * 0.4),
+                px(flow_canvas.y + flow_canvas.height * 0.5),
+            );
+            let next = LogicalPoint::new(
+                px(flow_canvas.x + flow_canvas.width * 0.55),
+                px(flow_canvas.y + flow_canvas.height * 0.5),
+            );
+            harness.headless.inject_input(
+                harness.win,
+                InputKind::PointerDown {
+                    position: start,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            harness.headless.inject_input(
+                harness.win,
+                InputKind::PointerMove {
+                    position: next,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            harness.headless.inject_input(
+                harness.win,
+                InputKind::PointerUp {
+                    position: next,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let out = harness.pump_frame(16.6);
+            black_box(out.did_layout);
+        }
+    });
+
+    harness.hover(4.0, 4.0);
+    harness.pump_until_idle(30);
+
+    let flow_tab =
+        find_node_by_a11y(harness.window(), accesskit::Role::Tab, "Flow").expect("Flow tab");
+    let issuers_tab =
+        find_node_by_a11y(harness.window(), accesskit::Role::Tab, "Issuers").expect("Issuers tab");
+    let ledger_tab =
+        find_node_by_a11y(harness.window(), accesskit::Role::Tab, "Ledger").expect("Ledger tab");
+    let tab_rects = [
+        harness.rect_of(issuers_tab.id),
+        harness.rect_of(ledger_tab.id),
+        harness.rect_of(flow_tab.id),
+    ];
+    let mut tab_step = 0usize;
+    suite.measure_us("crypto_etf_view_switch_frame_us", 3, 18, 5_000.0, || {
+        let r = tab_rects[tab_step % 3];
+        tab_step += 1;
+        click_rect_center(&mut harness, r);
+    });
+
+    harness.click_a11y(accesskit::Role::Tab, "Issuers");
+    harness.pump_until_idle(30);
+
+    let col_cum = find_node_by_a11y(
+        harness.window(),
+        accesskit::Role::ColumnHeader,
+        "Cumulative",
+    )
+    .expect("Cumulative header");
+    let col_win = find_node_by_a11y(harness.window(), accesskit::Role::ColumnHeader, "Window")
+        .expect("Window header");
+    let col_latest = find_node_by_a11y(harness.window(), accesskit::Role::ColumnHeader, "Latest")
+        .expect("Latest header");
+    let col_win_rate = find_node_by_a11y(harness.window(), accesskit::Role::ColumnHeader, "Win %")
+        .expect("Win % header");
+    let col_fund = find_node_by_a11y(harness.window(), accesskit::Role::ColumnHeader, "Fund")
+        .expect("Fund header");
+    let sort_rects = [
+        harness.rect_of(col_win.id),
+        harness.rect_of(col_latest.id),
+        harness.rect_of(col_win_rate.id),
+        harness.rect_of(col_fund.id),
+        harness.rect_of(col_cum.id),
+    ];
+    let mut sort_step = 0usize;
+    suite.measure_us("crypto_etf_issuers_sort_frame_us", 3, 20, 4_000.0, || {
+        let r = sort_rects[sort_step % sort_rects.len()];
+        sort_step += 1;
+        click_rect_center(&mut harness, r);
+    });
+
+    harness.click_a11y(accesskit::Role::Tab, "Ledger");
+    harness.pump_until_idle(30);
+
+    let ledger_table = find_node_by_a11y(harness.window(), accesskit::Role::Table, "Ledger")
+        .expect("Ledger table");
+    let scroll_pos = LogicalPoint::new(
+        px(ledger_table.x + ledger_table.width * 0.5),
+        px(ledger_table.y + ledger_table.height * 0.5),
+    );
+    let mut scroll_step = 0usize;
+    suite.measure_us("crypto_etf_ledger_scroll_frame_us", 3, 20, 4_000.0, || {
+        scroll_step += 1;
+        let dy = if (scroll_step / 4).is_multiple_of(2) {
+            120.0
+        } else {
+            -120.0
+        };
+        let dx = if scroll_step.is_multiple_of(3) {
+            if (scroll_step / 6).is_multiple_of(2) {
+                78.0
+            } else {
+                -78.0
+            }
+        } else {
+            0.0
+        };
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::Scroll {
+                position: scroll_pos,
+                delta: ScrollDelta::Pixels(LogicalPoint::new(px(dx), px(dy))),
+                phase: ScrollPhase::Update,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        black_box(out.did_layout);
+    });
+
+    suite.finish();
+}

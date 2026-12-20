@@ -101,6 +101,7 @@ error:
     stream_unavailable: The ETF data stream is unavailable
     timeout: The ETF request timed out after %{seconds} seconds
     too_many_rows: The ETF answer exceeds the %{maximum}-day history limit
+    too_many_tickers: The ETF answer exceeds the %{maximum}-ticker limit
   display:
     display_unavailable: Display unavailable
     generation_mismatch: The operation was made for %{expected} but read %{actual}
@@ -662,23 +663,65 @@ widget:
   crypto_etf:
     all: All
     asset: ETF asset
+    bar_mode: Bar mode
     chart: ETF chart
+    col_cumulative: Cumulative
+    col_fund: Fund
+    col_latest: Latest
+    col_total: Total
+    col_win_rate: Win %
+    col_window: Window
+    cumulative_axis: Cumulative (M)
+    cumulative_net_flow: Cumulative net flow
     date: Date
-    day_net_flow: Daily net flow (M)
-    day_net_inflow: Daily net inflow (M)
-    day_net_outflow: Daily net outflow (M)
-    days: '%{count} days'
-    flow_axis: Daily net inflow/outflow (M)
+    disclosure_complete: All %{count} active funds reported
+    disclosure_partial: '%{reported} of %{expected} active funds reported'
+    flow_axis: Net flow (M)
     fund: ETF fund
-    logged_out: <p align="center">You need to register or log in to use this feature.</p>
-    net_assets_axis: Total net assets (M)
+    granularity: Granularity
+    granularity_1d: 1D
+    granularity_1m: 1M
+    granularity_1w: 1W
+    issuers_chart: Cumulative comparison
+    issuers_leaderboard: Leaderboard
+    jump_to_latest: Latest
+    latest_flow: Latest flow
+    layers: Chart layers
+    logged_out: '<p align="center">You need to register or log in to use this feature.</p>'
+    ma_30d: 30D MA
+    ma_7d: 7D MA
+    ma_daily_only: Daily granularity only
+    ma_off: 'Off'
+    mode_net: Net
+    mode_stacked: Stacked
+    moving_average: Moving average
     net_flow: '%{name} net flow'
     net_inflow: '%{name} net inflow'
     net_outflow: '%{name} net outflow'
-    refresh_now: Refresh ETF data now
+    others: Others
+    partial_badge: 'Partial %{reported}/%{expected}'
+    period_avg: 'Avg %{value}'
+    streak: Streak
+    streak_flat: Neutral
+    streak_inflow: '%{count}D inflow'
+    streak_outflow: '%{count}D outflow'
+    summary_avg: Avg
+    summary_max: Max
+    summary_min: Min
+    summary_total: Total
     time_window: ETF time window
-    total_net_assets: Total net assets
+    unreported_count: '%{count} unreported'
+    updated_at: 'Updated %{time}'
     value: '%{label}: %{value}'
+    view_flow: Flow
+    view_issuers: Issuers
+    view_ledger: Ledger
+    window_180d: 180D
+    window_1y: 1Y
+    window_30d: 30D
+    window_90d: 90D
+    window_all: ALL
+    window_ytd: YTD
   empty:
     choose: Choose from Gallery
     hint: Select a widget from the gallery to populate this pane.

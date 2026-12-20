@@ -1,0 +1,998 @@
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+use smol_str::SmolStr;
+use ui::{
+    animation::PropertyKind,
+    app::Window,
+    color::Color,
+    controls::scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
+    event::{KeyCode, Modifiers},
+    interaction::{EventPhase, Propagation, RoutedEvent},
+    kit::{context::UiContext, interactive::attach_row_motion},
+    math::{LogicalEdges, px},
+    style::{Cursor, LayoutStyle, VisualStyle},
+    text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
+    theme::{SurfaceRole, TextRole, Theme},
+    tree::{FocusPolicy, NodeId},
+};
+use widget::services::LanguageState;
+
+use crate::{
+    analytics::{EtfProjection, LedgerSummaryStats},
+    model::{EtfAssetMatrix, format_signed_money},
+    scene::{flow_value_color, format_bar_period_label},
+    view::shell::ViewAction,
+};
+
+pub const LEDGER_ROW_POOL: usize = 44;
+pub const LEDGER_COL_POOL: usize = 20;
+pub const LEDGER_ROW_HEIGHT_PX: f32 = 24.0;
+pub const LEDGER_DATE_WIDTH_PX: f32 = 96.0;
+pub const LEDGER_TOTAL_WIDTH_PX: f32 = 88.0;
+pub const LEDGER_COL_WIDTH_PX: f32 = 78.0;
+pub const LEDGER_FROZEN_WIDTH_PX: f32 = LEDGER_DATE_WIDTH_PX + LEDGER_TOTAL_WIDTH_PX + 1.0;
+pub const LEDGER_SUMMARY_COLLAPSE_H_PX: f32 = 320.0;
+
+#[derive(Clone, Copy)]
+struct LedgerCellDom {
+    box_node: NodeId,
+    text_node: NodeId,
+}
+
+struct LedgerCellState {
+    dom: LedgerCellDom,
+    active: bool,
+    last_text: SmolStr,
+    last_fg: Option<Color>,
+    last_bg: Option<Color>,
+}
+
+struct LedgerRowDom {
+    root: NodeId,
+    date_text: NodeId,
+    total_box: NodeId,
+    total_text: NodeId,
+    col_divider: NodeId,
+    cols_inner: NodeId,
+    cells: Box<[LedgerCellState]>,
+    bound_bar: Rc<Cell<Option<usize>>>,
+    active: bool,
+    last_date: SmolStr,
+    last_total_text: SmolStr,
+    last_total_fg: Option<Color>,
+    last_total_bg: Option<Color>,
+}
+
+pub struct LedgerView {
+    root: NodeId,
+    header_date_text: NodeId,
+    header_total_text: NodeId,
+    header_col_divider: NodeId,
+    header_cols_inner: NodeId,
+    header_cells: Box<[LedgerCellState]>,
+    header_divider: NodeId,
+
+    summary_rows: Box<[LedgerRowDom]>,
+    summary_divider: NodeId,
+
+    rows_viewport: NodeId,
+    rows_inner: NodeId,
+    rows: Box<[LedgerRowDom]>,
+    v_scrollbar: OverlayScrollbarHandle,
+    h_scrollbar: OverlayScrollbarHandle,
+
+    scroll_x: f32,
+    scroll_y: f32,
+    total_bars: usize,
+    visible_tickers: Vec<usize>,
+    last_summary_collapsed: Option<bool>,
+}
+
+impl LedgerView {
+    pub fn mount(
+        parent: NodeId,
+        ctx: &mut UiContext<'_>,
+        lang: &LanguageState,
+        actions: &Rc<RefCell<Vec<ViewAction>>>,
+    ) -> Self {
+        let theme = ctx.theme.clone();
+        let p = theme.palette;
+
+        let root = ctx.mount_box(
+            parent,
+            LayoutStyle::default().display_none(),
+            VisualStyle::default(),
+        );
+
+        let header_row = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .height(px(LEDGER_ROW_HEIGHT_PX))
+                .flex_shrink(0.0)
+                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
+                .align_center()
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+
+        let hdr_start_ts = header_text_style(&theme, p.text_muted, TextAlign::Start);
+        let hdr_end_ts = header_text_style(&theme, p.text_muted, TextAlign::End);
+        let header_date_text = ctx.mount_text_styled(
+            header_row,
+            lang.text("widget.crypto_etf.date"),
+            hdr_start_ts,
+            LayoutStyle::default()
+                .width(px(LEDGER_DATE_WIDTH_PX))
+                .flex_shrink(0.0),
+        );
+        let header_total_text = ctx.mount_text_styled(
+            header_row,
+            lang.text("widget.crypto_etf.col_total"),
+            hdr_end_ts.clone(),
+            LayoutStyle::default()
+                .width(px(LEDGER_TOTAL_WIDTH_PX))
+                .padding(LogicalEdges::xy(px(6.0), px(0.0)))
+                .flex_shrink(0.0),
+        );
+        let header_col_divider = ctx.mount_box(
+            header_row,
+            LayoutStyle::default()
+                .width(px(1.0))
+                .height_percent(1.0)
+                .flex_shrink(0.0),
+            VisualStyle::default().with_background(p.divider),
+        );
+        let header_right_clip = ctx.mount_box(
+            header_row,
+            LayoutStyle::default()
+                .row()
+                .flex_grow(1.0)
+                .height_percent(1.0)
+                .min_width(px(0.0))
+                .relative()
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        let header_cols_inner = ctx.mount_box(
+            header_right_clip,
+            LayoutStyle::default()
+                .row()
+                .absolute()
+                .inset_xy(px(0.0), px(0.0))
+                .height_percent(1.0),
+            VisualStyle::default(),
+        );
+        let header_cells: Box<[LedgerCellState]> = (0..LEDGER_COL_POOL)
+            .map(|_| {
+                let box_node = ctx.mount_box(
+                    header_cols_inner,
+                    LayoutStyle::default().display_none(),
+                    VisualStyle::default(),
+                );
+                let text_node = ctx.mount_text_styled(
+                    box_node,
+                    "",
+                    hdr_end_ts.clone(),
+                    LayoutStyle::default().width_percent(1.0),
+                );
+                LedgerCellState {
+                    dom: LedgerCellDom {
+                        box_node,
+                        text_node,
+                    },
+                    active: false,
+                    last_text: SmolStr::new_static(""),
+                    last_fg: None,
+                    last_bg: None,
+                }
+            })
+            .collect();
+
+        let header_divider = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .width_percent(1.0)
+                .height(px(1.0))
+                .flex_shrink(0.0),
+            VisualStyle::default().with_background(p.divider),
+        );
+
+        let summary_box = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .flex_shrink(0.0)
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        let summary_rows: Box<[LedgerRowDom]> = (0..4)
+            .map(|_| mount_ledger_row(ctx, summary_box, false, actions))
+            .collect();
+
+        let summary_divider = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .width_percent(1.0)
+                .height(px(1.0))
+                .flex_shrink(0.0),
+            VisualStyle::default().with_background(p.divider),
+        );
+
+        let rows_viewport = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .column()
+                .flex_grow(1.0)
+                .width_percent(1.0)
+                .min_size(px(0.0), px(0.0))
+                .relative()
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        ctx.set_a11y(
+            rows_viewport,
+            accesskit::Role::Table,
+            lang.text("widget.crypto_etf.view_ledger"),
+            None,
+        );
+
+        let rows_inner = ctx.mount_box(
+            rows_viewport,
+            LayoutStyle::default()
+                .column()
+                .absolute()
+                .inset_xy(px(0.0), px(0.0))
+                .width_percent(1.0),
+            VisualStyle::default(),
+        );
+        let rows: Box<[LedgerRowDom]> = (0..LEDGER_ROW_POOL)
+            .map(|_| mount_ledger_row(ctx, rows_inner, true, actions))
+            .collect();
+
+        let q_v = Rc::clone(actions);
+        let v_scrollbar = OverlayScrollbar::vertical().corner_clearance(6.0).mount(
+            ctx,
+            rows_viewport,
+            move |next_y| {
+                q_v.borrow_mut().push(ViewAction::LedgerScrollYTo(next_y));
+            },
+        );
+        let q_h = Rc::clone(actions);
+        let h_scrollbar = OverlayScrollbar::horizontal().corner_clearance(6.0).mount(
+            ctx,
+            rows_viewport,
+            move |next_x| {
+                q_h.borrow_mut().push(ViewAction::LedgerScrollXTo(next_x));
+            },
+        );
+
+        wire_ledger_wheel(ctx, rows_viewport, Rc::clone(actions));
+
+        Self {
+            root,
+            header_date_text,
+            header_total_text,
+            header_col_divider,
+            header_cols_inner,
+            header_cells,
+            header_divider,
+            summary_rows,
+            summary_divider,
+            rows_viewport,
+            rows_inner,
+            rows,
+            v_scrollbar,
+            h_scrollbar,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            total_bars: 0,
+            visible_tickers: Vec::with_capacity(64),
+            last_summary_collapsed: None,
+        }
+    }
+
+    pub const fn root(&self) -> NodeId {
+        self.root
+    }
+
+    pub const fn rows_viewport(&self) -> NodeId {
+        self.rows_viewport
+    }
+
+    pub fn scroll_x(&self) -> f32 {
+        self.scroll_x
+    }
+
+    pub fn scroll_y(&self) -> f32 {
+        self.scroll_y
+    }
+
+    pub fn set_visible(&self, window: &mut Window, visible: bool) {
+        let layout = if visible {
+            LayoutStyle::default()
+                .column()
+                .flex_grow(1.0)
+                .width_percent(1.0)
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden()
+        } else {
+            LayoutStyle::default().display_none()
+        };
+        let _ = window.set_layout_style(self.root, layout);
+    }
+
+    pub fn reset_scroll(&mut self) {
+        self.scroll_x = 0.0;
+        self.scroll_y = 0.0;
+    }
+
+    pub fn scroll_by(
+        &mut self,
+        window: &mut Window,
+        delta_x: f32,
+        delta_y: f32,
+        shift: bool,
+    ) -> (bool, bool) {
+        let (dx, dy) = if shift && delta_y != 0.0 && delta_x == 0.0 {
+            (delta_y, 0.0)
+        } else {
+            (delta_x, delta_y)
+        };
+        let (vp_w, vp_h) = self.right_viewport_size(window);
+        let max_x = ((self.visible_tickers.len() as f32) * LEDGER_COL_WIDTH_PX - vp_w).max(0.0);
+        let max_y = ((self.total_bars as f32) * LEDGER_ROW_HEIGHT_PX - vp_h).max(0.0);
+
+        let mut x_changed = false;
+        let mut y_changed = false;
+        if dx.is_finite() && dx != 0.0 {
+            let next_x = (self.scroll_x + dx).clamp(0.0, max_x);
+            if (next_x - self.scroll_x).abs() > 0.25 {
+                self.scroll_x = next_x;
+                x_changed = true;
+            }
+        }
+        if dy.is_finite() && dy != 0.0 {
+            let next_y = (self.scroll_y + dy).clamp(0.0, max_y);
+            if (next_y - self.scroll_y).abs() > 0.25 {
+                self.scroll_y = next_y;
+                y_changed = true;
+            }
+        }
+        (x_changed, y_changed)
+    }
+
+    pub fn set_scroll_x(&mut self, window: &mut Window, next_x: f32) -> bool {
+        let (vp_w, _) = self.right_viewport_size(window);
+        let max_x = ((self.visible_tickers.len() as f32) * LEDGER_COL_WIDTH_PX - vp_w).max(0.0);
+        let clamped = if next_x.is_finite() {
+            next_x.clamp(0.0, max_x)
+        } else {
+            0.0
+        };
+        if (clamped - self.scroll_x).abs() > 0.25 {
+            self.scroll_x = clamped;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_scroll_y(&mut self, window: &mut Window, next_y: f32) -> bool {
+        let (_, vp_h) = self.right_viewport_size(window);
+        let max_y = ((self.total_bars as f32) * LEDGER_ROW_HEIGHT_PX - vp_h).max(0.0);
+        let clamped = if next_y.is_finite() {
+            next_y.clamp(0.0, max_y)
+        } else {
+            0.0
+        };
+        if (clamped - self.scroll_y).abs() > 0.25 {
+            self.scroll_y = clamped;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn apply_theme_or_locale(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        lang: &LanguageState,
+        locale_changed: bool,
+    ) {
+        let p = theme.palette;
+        let div_vis = VisualStyle::default().with_background(p.divider);
+        let _ = window.set_visual_style(self.header_col_divider, div_vis.clone());
+        let _ = window.set_visual_style(self.header_divider, div_vis.clone());
+        let _ = window.set_visual_style(self.summary_divider, div_vis.clone());
+
+        window.set_text_color(self.header_date_text, p.text_muted);
+        window.set_text_color(self.header_total_text, p.text_muted);
+        for cell in &mut self.header_cells {
+            cell.last_fg = None;
+            cell.last_bg = None;
+            window.set_text_color(cell.dom.text_node, p.text_muted);
+        }
+
+        for row in self.summary_rows.iter_mut().chain(self.rows.iter_mut()) {
+            let _ = window.set_visual_style(row.col_divider, div_vis.clone());
+            row.last_total_fg = None;
+            row.last_total_bg = None;
+            window.set_text_color(row.date_text, p.text_secondary);
+            for cell in &mut row.cells {
+                cell.last_fg = None;
+                cell.last_bg = None;
+            }
+        }
+
+        self.v_scrollbar.sync_theme(window, theme);
+        self.h_scrollbar.sync_theme(window, theme);
+
+        if locale_changed {
+            window.set_text(self.header_date_text, lang.text("widget.crypto_etf.date"));
+            window.set_text(
+                self.header_total_text,
+                lang.text("widget.crypto_etf.col_total"),
+            );
+            window.set_a11y_label(
+                self.rows_viewport,
+                lang.text("widget.crypto_etf.view_ledger"),
+            );
+        }
+    }
+
+    pub fn sync_header_and_summary(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        lang: &LanguageState,
+        matrix: &EtfAssetMatrix,
+        proj: &EtfProjection,
+        summary: &LedgerSummaryStats,
+        pane_h: f32,
+    ) {
+        self.rebuild_visible_tickers(matrix, proj.selected_mask);
+        let (vp_w, _) = self.right_viewport_size(window);
+        let total_cols_w = (self.visible_tickers.len() as f32) * LEDGER_COL_WIDTH_PX;
+        let max_x = (total_cols_w - vp_w).max(0.0);
+        if self.scroll_x > max_x {
+            self.scroll_x = max_x;
+        }
+        self.h_scrollbar
+            .sync(window, vp_w, total_cols_w, self.scroll_x);
+
+        let col_start = (self.scroll_x / LEDGER_COL_WIDTH_PX).floor().max(0.0) as usize;
+        let sub_x = -(self.scroll_x % LEDGER_COL_WIDTH_PX);
+        window.set_motion_scalar(self.header_cols_inner, PropertyKind::TranslateX, sub_x);
+
+        for (slot, cell) in self.header_cells.iter_mut().enumerate() {
+            let vis_col = col_start + slot;
+            if let Some(&ti) = self.visible_tickers.get(vis_col) {
+                if !cell.active {
+                    cell.active = true;
+                    let _ = window.set_layout_style(cell.dom.box_node, ledger_cell_layout());
+                }
+                let ticker = &matrix.tickers[ti];
+                if cell.last_text != *ticker {
+                    cell.last_text = ticker.clone();
+                    window.set_text_paint_only(cell.dom.text_node, ticker.clone());
+                }
+            } else if cell.active {
+                cell.active = false;
+                cell.last_text = SmolStr::new_static("");
+                let _ = window
+                    .set_layout_style(cell.dom.box_node, LayoutStyle::default().display_none());
+            }
+        }
+
+        let collapsed = pane_h < LEDGER_SUMMARY_COLLAPSE_H_PX;
+        self.last_summary_collapsed = Some(collapsed);
+        let labels = [
+            lang.text("widget.crypto_etf.summary_total"),
+            lang.text("widget.crypto_etf.summary_avg"),
+            lang.text("widget.crypto_etf.summary_max"),
+            lang.text("widget.crypto_etf.summary_min"),
+        ];
+
+        for (row_idx, row_dom) in self.summary_rows.iter_mut().enumerate() {
+            if collapsed && row_idx > 0 {
+                if row_dom.active {
+                    row_dom.active = false;
+                    let _ = window
+                        .set_layout_style(row_dom.root, LayoutStyle::default().display_none());
+                }
+                continue;
+            }
+            if !row_dom.active {
+                row_dom.active = true;
+                let _ = window.set_layout_style(row_dom.root, ledger_row_layout());
+            }
+            let lbl = &labels[row_idx];
+            if row_dom.last_date != *lbl {
+                row_dom.last_date = lbl.clone();
+                window.set_text_paint_only(row_dom.date_text, lbl.clone());
+            }
+            window.set_motion_scalar(row_dom.cols_inner, PropertyKind::TranslateX, sub_x);
+
+            let total_opt = summary_value(&summary.total_col, row_idx);
+            sync_summary_total_cell(window, theme, row_dom, total_opt);
+
+            for (slot, cell) in row_dom.cells.iter_mut().enumerate() {
+                let vis_col = col_start + slot;
+                if let Some(&ti) = self.visible_tickers.get(vis_col) {
+                    let val_opt = summary
+                        .ticker_cols
+                        .get(ti)
+                        .and_then(|c| summary_value(c, row_idx));
+                    sync_cell_value(window, theme, cell, val_opt, 0.0);
+                } else if cell.active {
+                    cell.active = false;
+                    cell.last_text = SmolStr::new_static("");
+                    let _ = window
+                        .set_layout_style(cell.dom.box_node, LayoutStyle::default().display_none());
+                }
+            }
+        }
+    }
+
+    pub fn sync_rows(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        matrix: &EtfAssetMatrix,
+        proj: &EtfProjection,
+        summary: &LedgerSummaryStats,
+    ) {
+        self.rebuild_visible_tickers(matrix, proj.selected_mask);
+        let f = matrix.ticker_count();
+        let len = proj.bars.len();
+        self.total_bars = len;
+
+        let (vp_w, vp_h) = self.right_viewport_size(window);
+        let total_cols_w = (self.visible_tickers.len() as f32) * LEDGER_COL_WIDTH_PX;
+        let max_x = (total_cols_w - vp_w).max(0.0);
+        if self.scroll_x > max_x {
+            self.scroll_x = max_x;
+        }
+        let content_h = (len as f32) * LEDGER_ROW_HEIGHT_PX;
+        let max_y = (content_h - vp_h).max(0.0);
+        if self.scroll_y > max_y {
+            self.scroll_y = max_y;
+        }
+
+        self.h_scrollbar
+            .sync(window, vp_w, total_cols_w, self.scroll_x);
+        self.v_scrollbar
+            .sync(window, vp_h, content_h, self.scroll_y);
+
+        let col_start = (self.scroll_x / LEDGER_COL_WIDTH_PX).floor().max(0.0) as usize;
+        let sub_x = -(self.scroll_x % LEDGER_COL_WIDTH_PX);
+        let row_start = (self.scroll_y / LEDGER_ROW_HEIGHT_PX).floor().max(0.0) as usize;
+        let sub_y = -(self.scroll_y % LEDGER_ROW_HEIGHT_PX);
+        window.set_motion_scalar(self.rows_inner, PropertyKind::TranslateY, sub_y);
+
+        let total_max_abs = summary.total_col.max_abs;
+
+        for (slot_idx, row_dom) in self.rows.iter_mut().enumerate() {
+            let rev_idx = row_start + slot_idx;
+            if rev_idx >= len {
+                if row_dom.active {
+                    row_dom.active = false;
+                    row_dom.bound_bar.set(None);
+                    let _ = window
+                        .set_layout_style(row_dom.root, LayoutStyle::default().display_none());
+                }
+                continue;
+            }
+            let bar_idx = len - 1 - rev_idx;
+            let bar = &proj.bars[bar_idx];
+
+            if !row_dom.active {
+                row_dom.active = true;
+                let _ = window.set_layout_style(row_dom.root, ledger_row_layout());
+            }
+            row_dom.bound_bar.set(Some(bar_idx));
+            window.set_motion_scalar(row_dom.cols_inner, PropertyKind::TranslateX, sub_x);
+
+            let date_str = format_bar_period_label(proj.granularity, bar.start_date, bar.end_date);
+            if row_dom.last_date != date_str {
+                row_dom.last_date = date_str.clone();
+                window.set_text_paint_only(row_dom.date_text, date_str);
+            }
+
+            let total_opt = bar.has_any_present.then_some(bar.net_flow);
+            sync_data_total_cell(window, theme, row_dom, total_opt, total_max_abs);
+
+            for (col_slot, cell) in row_dom.cells.iter_mut().enumerate() {
+                let vis_col = col_start + col_slot;
+                if let Some(&ti) = self.visible_tickers.get(vis_col) {
+                    let val_opt = proj.bar_flow_for_ticker(bar_idx, ti, f);
+                    let col_max_abs = summary.ticker_cols.get(ti).map_or(0.0, |c| c.max_abs);
+                    sync_cell_value(window, theme, cell, val_opt, col_max_abs);
+                } else if cell.active {
+                    cell.active = false;
+                    cell.last_text = SmolStr::new_static("");
+                    let _ = window
+                        .set_layout_style(cell.dom.box_node, LayoutStyle::default().display_none());
+                }
+            }
+        }
+    }
+
+    fn rebuild_visible_tickers(&mut self, matrix: &EtfAssetMatrix, selected_mask: u64) {
+        self.visible_tickers.clear();
+        let f = matrix.ticker_count();
+        for ti in 0..f {
+            if (selected_mask & (1u64 << ti)) != 0 {
+                self.visible_tickers.push(ti);
+            }
+        }
+    }
+
+    fn right_viewport_size(&self, window: &Window) -> (f32, f32) {
+        let geom = window.node_geometry(self.rows_viewport);
+        let total_w = geom
+            .as_ref()
+            .map(|g| g.world_rect.size.width.value())
+            .filter(|w| *w > 1.0)
+            .unwrap_or_else(|| window.viewport().width.value());
+        let vp_h = geom
+            .as_ref()
+            .map(|g| g.world_rect.size.height.value())
+            .filter(|h| *h > 1.0)
+            .unwrap_or(240.0);
+        let right_w = (total_w - 16.0 - LEDGER_FROZEN_WIDTH_PX).max(1.0);
+        (right_w, vp_h)
+    }
+}
+
+fn mount_ledger_row(
+    ctx: &mut UiContext<'_>,
+    parent: NodeId,
+    clickable: bool,
+    actions: &Rc<RefCell<Vec<ViewAction>>>,
+) -> LedgerRowDom {
+    let theme = ctx.theme.clone();
+    let p = theme.palette;
+    let bound_bar: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
+
+    let row = if clickable {
+        let n = ctx.mount_surface(
+            parent,
+            SurfaceRole::FlatRow,
+            LayoutStyle::default().display_none(),
+        );
+        ctx.set_a11y(n, accesskit::Role::Row, SmolStr::new_static(""), None);
+        ctx.set_focusable(n, FocusPolicy::TabStop);
+        ctx.set_cursor(n, Cursor::Pointer);
+        attach_row_motion(ctx, n, Color::TRANSPARENT, false);
+        let q = Rc::clone(actions);
+        let b = Rc::clone(&bound_bar);
+        for phase in [EventPhase::Target, EventPhase::Bubble] {
+            let q_cb = Rc::clone(&q);
+            let b_cb = Rc::clone(&b);
+            ctx.window.on_event(n, phase, move |ev, _| {
+                if is_activate(&ev.event) {
+                    if let Some(bar_idx) = b_cb.get() {
+                        q_cb.borrow_mut().push(ViewAction::JumpToLedgerBar(bar_idx));
+                    }
+                    Propagation::Stop
+                } else {
+                    Propagation::Continue
+                }
+            });
+        }
+        n
+    } else {
+        ctx.mount_box(
+            parent,
+            LayoutStyle::default().display_none(),
+            VisualStyle::default(),
+        )
+    };
+
+    let mut date_ts = compact_numeric_style(&theme, p.text_secondary, TextAlign::Start);
+    date_ts.overflow = TextOverflow::Ellipsis;
+    date_ts.max_lines = Some(1);
+    let date_text = ctx.mount_text_styled(
+        row,
+        "",
+        date_ts,
+        LayoutStyle::default()
+            .width(px(LEDGER_DATE_WIDTH_PX))
+            .flex_shrink(0.0),
+    );
+    ctx.window.set_pointer_transparent(date_text, true);
+
+    let total_box = ctx.mount_box(
+        row,
+        LayoutStyle::default()
+            .row()
+            .width(px(LEDGER_TOTAL_WIDTH_PX))
+            .height_percent(1.0)
+            .padding(LogicalEdges::xy(px(6.0), px(0.0)))
+            .align_center()
+            .flex_shrink(0.0),
+        VisualStyle::default(),
+    );
+    ctx.window.set_pointer_transparent(total_box, true);
+    let num_end_ts = compact_numeric_style(&theme, p.text_primary, TextAlign::End);
+    let total_text = ctx.mount_text_styled(
+        total_box,
+        "",
+        num_end_ts.clone(),
+        LayoutStyle::default().width_percent(1.0),
+    );
+    ctx.window.set_pointer_transparent(total_text, true);
+
+    let col_divider = ctx.mount_box(
+        row,
+        LayoutStyle::default()
+            .width(px(1.0))
+            .height_percent(1.0)
+            .flex_shrink(0.0),
+        VisualStyle::default().with_background(p.divider),
+    );
+    ctx.window.set_pointer_transparent(col_divider, true);
+
+    let right_clip = ctx.mount_box(
+        row,
+        LayoutStyle::default()
+            .row()
+            .flex_grow(1.0)
+            .height_percent(1.0)
+            .min_width(px(0.0))
+            .relative()
+            .overflow_hidden(),
+        VisualStyle::default(),
+    );
+    ctx.window.set_pointer_transparent(right_clip, true);
+
+    let cols_inner = ctx.mount_box(
+        right_clip,
+        LayoutStyle::default()
+            .row()
+            .absolute()
+            .inset_xy(px(0.0), px(0.0))
+            .height_percent(1.0),
+        VisualStyle::default(),
+    );
+    ctx.window.set_pointer_transparent(cols_inner, true);
+
+    let cells: Box<[LedgerCellState]> = (0..LEDGER_COL_POOL)
+        .map(|_| {
+            let box_node = ctx.mount_box(
+                cols_inner,
+                LayoutStyle::default().display_none(),
+                VisualStyle::default(),
+            );
+            ctx.window.set_pointer_transparent(box_node, true);
+            let text_node = ctx.mount_text_styled(
+                box_node,
+                "",
+                num_end_ts.clone(),
+                LayoutStyle::default().width_percent(1.0),
+            );
+            ctx.window.set_pointer_transparent(text_node, true);
+            LedgerCellState {
+                dom: LedgerCellDom {
+                    box_node,
+                    text_node,
+                },
+                active: false,
+                last_text: SmolStr::new_static(""),
+                last_fg: None,
+                last_bg: None,
+            }
+        })
+        .collect();
+
+    LedgerRowDom {
+        root: row,
+        date_text,
+        total_box,
+        total_text,
+        col_divider,
+        cols_inner,
+        cells,
+        bound_bar,
+        active: false,
+        last_date: SmolStr::new_static(""),
+        last_total_text: SmolStr::new_static(""),
+        last_total_fg: None,
+        last_total_bg: None,
+    }
+}
+
+fn wire_ledger_wheel(
+    ctx: &mut UiContext<'_>,
+    viewport: NodeId,
+    actions: Rc<RefCell<Vec<ViewAction>>>,
+) {
+    for phase in [EventPhase::Target, EventPhase::Bubble] {
+        let q = Rc::clone(&actions);
+        ctx.window.on_event(viewport, phase, move |ev, _| {
+            if let RoutedEvent::Scroll {
+                delta_x,
+                delta_y,
+                modifiers,
+                ..
+            } = ev.event
+                && (delta_x != 0.0 || delta_y != 0.0)
+            {
+                q.borrow_mut().push(ViewAction::LedgerScrollDelta {
+                    delta_x,
+                    delta_y,
+                    shift: modifiers.contains(Modifiers::SHIFT),
+                });
+                return Propagation::Stop;
+            }
+            Propagation::Continue
+        });
+    }
+}
+
+fn summary_value(col: &crate::analytics::LedgerColumnSummary, row_idx: usize) -> Option<f64> {
+    match row_idx {
+        0 => (col.count > 0).then_some(col.total),
+        1 => col.avg,
+        2 => col.max,
+        3 => col.min,
+        _ => None,
+    }
+}
+
+fn sync_summary_total_cell(
+    window: &mut Window,
+    theme: &Theme,
+    row_dom: &mut LedgerRowDom,
+    val_opt: Option<f64>,
+) {
+    let (txt, fg) = format_cell_text_color(val_opt, theme);
+    if row_dom.last_total_text != txt {
+        row_dom.last_total_text = txt.clone();
+        window.set_text_paint_only(row_dom.total_text, txt);
+    }
+    if row_dom.last_total_fg != Some(fg) {
+        row_dom.last_total_fg = Some(fg);
+        window.set_text_color(row_dom.total_text, fg);
+    }
+    if row_dom.last_total_bg != Some(Color::TRANSPARENT) {
+        row_dom.last_total_bg = Some(Color::TRANSPARENT);
+        let _ = window.set_visual_style(row_dom.total_box, VisualStyle::default());
+    }
+}
+
+fn sync_data_total_cell(
+    window: &mut Window,
+    theme: &Theme,
+    row_dom: &mut LedgerRowDom,
+    val_opt: Option<f64>,
+    max_abs: f64,
+) {
+    let (txt, fg) = format_cell_text_color(val_opt, theme);
+    let bg = heatmap_bg(val_opt, max_abs, theme);
+    if row_dom.last_total_text != txt {
+        row_dom.last_total_text = txt.clone();
+        window.set_text_paint_only(row_dom.total_text, txt);
+    }
+    if row_dom.last_total_fg != Some(fg) {
+        row_dom.last_total_fg = Some(fg);
+        window.set_text_color(row_dom.total_text, fg);
+    }
+    if row_dom.last_total_bg != Some(bg) {
+        row_dom.last_total_bg = Some(bg);
+        let _ = window.set_visual_style(
+            row_dom.total_box,
+            VisualStyle::default().with_background(bg),
+        );
+    }
+}
+
+fn sync_cell_value(
+    window: &mut Window,
+    theme: &Theme,
+    cell: &mut LedgerCellState,
+    val_opt: Option<f64>,
+    col_max_abs: f64,
+) {
+    if !cell.active {
+        cell.active = true;
+        let _ = window.set_layout_style(cell.dom.box_node, ledger_cell_layout());
+    }
+    let (txt, fg) = format_cell_text_color(val_opt, theme);
+    let bg = heatmap_bg(val_opt, col_max_abs, theme);
+    if cell.last_text != txt {
+        cell.last_text = txt.clone();
+        window.set_text_paint_only(cell.dom.text_node, txt);
+    }
+    if cell.last_fg != Some(fg) {
+        cell.last_fg = Some(fg);
+        window.set_text_color(cell.dom.text_node, fg);
+    }
+    if cell.last_bg != Some(bg) {
+        cell.last_bg = Some(bg);
+        let _ = window.set_visual_style(
+            cell.dom.box_node,
+            VisualStyle::default().with_background(bg),
+        );
+    }
+}
+
+fn format_cell_text_color(val_opt: Option<f64>, theme: &Theme) -> (SmolStr, Color) {
+    match val_opt {
+        Some(0.0) => (SmolStr::new_static("$0.00M"), theme.palette.text_secondary),
+        Some(v) => (format_signed_money(v), flow_value_color(v, theme)),
+        None => (SmolStr::new_static("--"), theme.palette.text_muted),
+    }
+}
+
+fn heatmap_bg(val_opt: Option<f64>, col_max_abs: f64, theme: &Theme) -> Color {
+    let Some(v) = val_opt else {
+        return Color::TRANSPARENT;
+    };
+    if v == 0.0 || col_max_abs <= 0.0 {
+        return Color::TRANSPARENT;
+    }
+    let intensity = (v.abs() / col_max_abs).sqrt().clamp(0.0, 1.0) as f32;
+    theme
+        .market_color(v > 0.0)
+        .with_opacity(0.04 + 0.18 * intensity)
+}
+
+#[inline]
+fn is_activate(ev: &RoutedEvent) -> bool {
+    matches!(
+        ev,
+        RoutedEvent::Click { .. }
+            | RoutedEvent::KeyDown {
+                key: KeyCode::Enter | KeyCode::Space,
+                repeat: false,
+                ..
+            }
+    )
+}
+
+fn ledger_row_layout() -> LayoutStyle {
+    LayoutStyle::default()
+        .row()
+        .width_percent(1.0)
+        .height(px(LEDGER_ROW_HEIGHT_PX))
+        .flex_shrink(0.0)
+        .padding(LogicalEdges::xy(px(8.0), px(0.0)))
+        .align_center()
+        .overflow_hidden()
+}
+
+fn ledger_cell_layout() -> LayoutStyle {
+    LayoutStyle::default()
+        .row()
+        .width(px(LEDGER_COL_WIDTH_PX))
+        .height_percent(1.0)
+        .padding(LogicalEdges::xy(px(6.0), px(0.0)))
+        .align_center()
+        .flex_shrink(0.0)
+}
+
+fn header_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {
+    let mut ts = theme.text_style(TextRole::Meta, color);
+    ts.align = align;
+    ts.wrap = TextWrap::NoWrap;
+    ts.overflow = TextOverflow::Ellipsis;
+    ts.max_lines = Some(1);
+    ts
+}
+
+fn compact_numeric_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {
+    let mut ts = theme.text_style(TextRole::NumericCompact, color);
+    ts.align = align;
+    ts.tabular_nums = true;
+    ts.wrap = TextWrap::NoWrap;
+    ts
+}

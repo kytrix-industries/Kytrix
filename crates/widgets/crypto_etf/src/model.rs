@@ -1,8 +1,4 @@
-use std::{
-    collections::{BTreeMap, btree_map::Entry},
-    fmt,
-    sync::Arc,
-};
+use std::{fmt, sync::Arc};
 
 use data_core::{error::LocalizedError as _, stream::StreamCloseReason};
 use i18n::t;
@@ -13,14 +9,17 @@ use kytrix_model::{
 use serde::{Deserialize, Serialize};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
-use time::{Date, Month};
+use time::{Date, Month, OffsetDateTime, UtcOffset};
 use ui::kit::icon::IconName;
 use widget::{
     services::LanguageState,
     status::{FailureSpec, LocalizedText, NoticeSpec},
 };
 
+use crate::{config::CryptoEtfConfig, viewport::EtfViewport};
+
 pub const MAX_ETF_DAYS_PER_ASSET: usize = 16_384;
+pub const MAX_ETF_TICKERS: usize = 64;
 
 const NOT_A_READING: SmolStr = SmolStr::new_static("--");
 
@@ -46,6 +45,16 @@ impl EtfAsset {
             ModelEtfAsset::Eth => Self::Eth,
             ModelEtfAsset::Sol => Self::Sol,
             ModelEtfAsset::Hype => Self::Hype,
+        }
+    }
+
+    pub const fn from_index(idx: usize) -> Option<Self> {
+        match idx {
+            0 => Some(Self::Btc),
+            1 => Some(Self::Eth),
+            2 => Some(Self::Sol),
+            3 => Some(Self::Hype),
+            _ => None,
         }
     }
 
@@ -77,181 +86,191 @@ impl EtfAsset {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
-pub enum EtfWindow {
-    #[default]
-    #[serde(rename = "days_30")]
-    Days30,
-    #[serde(rename = "days_90")]
-    Days90,
-    #[serde(rename = "days_180")]
-    Days180,
-    #[serde(rename = "days_360")]
-    Days360,
-    #[serde(rename = "all")]
-    All,
-}
-
-impl EtfWindow {
-    pub const ALL: [Self; 5] = [
-        Self::Days30,
-        Self::Days90,
-        Self::Days180,
-        Self::Days360,
-        Self::All,
-    ];
-
-    pub const fn day_limit(self) -> Option<usize> {
-        match self {
-            Self::Days30 => Some(30),
-            Self::Days90 => Some(90),
-            Self::Days180 => Some(180),
-            Self::Days360 => Some(360),
-            Self::All => None,
-        }
-    }
-
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::Days30 => "days_30",
-            Self::Days90 => "days_90",
-            Self::Days180 => "days_180",
-            Self::Days360 => "days_360",
-            Self::All => "all",
-        }
-    }
-
-    pub fn localized_label(self, lang: &LanguageState) -> SmolStr {
-        match self.day_limit() {
-            Some(count) => t!(lang.translate(), "widget.crypto_etf.days", count = count),
-            None => lang.text("widget.crypto_etf.all"),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
-pub enum EtfFundSelection {
-    #[default]
-    #[serde(rename = "all")]
-    All,
-    #[serde(rename = "named")]
-    Named(SmolStr),
-}
-
-impl EtfFundSelection {
-    pub fn localized_label(&self, lang: &LanguageState) -> SmolStr {
-        match self {
-            Self::All => lang.text("widget.crypto_etf.all"),
-            Self::Named(ticker) => ticker.clone(),
-        }
-    }
-
-    pub const fn is_all(&self) -> bool {
-        matches!(self, Self::All)
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
-pub struct EtfDay {
-    pub date: Date,
-    pub fund_flows: Arc<[Option<f64>]>,
-    pub total_flow: f64,
-    pub net_assets: f64,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct EtfDataset {
+pub struct EtfAssetMatrix {
     pub asset: EtfAsset,
-    pub funds: Arc<[SmolStr]>,
-    pub days: Arc<[EtfDay]>,
+    pub tickers: Arc<[SmolStr]>,
+    pub dates: Box<[Date]>,
+    pub iso_week_keys: Box<[i32]>,
+    pub month_keys: Box<[i32]>,
+    pub day_totals: Box<[f64]>,
+    pub day_total_present: Box<[bool]>,
+    pub day_present_masks: Box<[u64]>,
+    pub flows_row_major: Box<[f64]>,
+    pub ticker_cum_col_major: Box<[f64]>,
+    pub ticker_abs_flow_sum: Box<[f64]>,
+    pub ticker_positive_days: Box<[u32]>,
+    pub ticker_present_days: Box<[u32]>,
+    pub recent_active_mask: u64,
 }
 
-impl EtfDataset {
+impl EtfAssetMatrix {
     pub fn empty(asset: EtfAsset) -> Self {
         Self {
             asset,
-            funds: Arc::from([]),
-            days: Arc::from([]),
+            tickers: Arc::from([]),
+            dates: Box::from([]),
+            iso_week_keys: Box::from([]),
+            month_keys: Box::from([]),
+            day_totals: Box::from([]),
+            day_total_present: Box::from([]),
+            day_present_masks: Box::from([]),
+            flows_row_major: Box::from([]),
+            ticker_cum_col_major: Box::from([]),
+            ticker_abs_flow_sum: Box::from([]),
+            ticker_positive_days: Box::from([]),
+            ticker_present_days: Box::from([]),
+            recent_active_mask: 0,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.days.is_empty()
+        self.dates.is_empty()
     }
 
-    pub fn days_for_window(&self, window: EtfWindow) -> &[EtfDay] {
-        let start = window
-            .day_limit()
-            .map_or(0, |limit| self.days.len().saturating_sub(limit));
-        &self.days[start..]
+    pub fn day_count(&self) -> usize {
+        self.dates.len()
     }
 
-    pub fn fund_index(&self, name: &str) -> Option<usize> {
-        self.funds.iter().position(|fund| fund == name)
+    pub fn ticker_count(&self) -> usize {
+        self.tickers.len()
     }
 
-    pub fn flow_for(&self, day: &EtfDay, selection: &EtfFundSelection) -> Option<f64> {
-        match selection {
-            EtfFundSelection::All => Some(day.total_flow),
-            EtfFundSelection::Named(name) => self
-                .fund_index(name.as_str())
-                .and_then(|idx| day.fund_flows.get(idx).copied().flatten()),
+    pub fn ticker_index(&self, name: &str) -> Option<usize> {
+        self.tickers.iter().position(|ticker| ticker == name)
+    }
+
+    pub fn all_tickers_mask(&self) -> u64 {
+        all_tickers_mask(self.tickers.len())
+    }
+
+    pub fn flow(&self, day: usize, ticker: usize) -> Option<f64> {
+        let f = self.tickers.len();
+        if day >= self.dates.len() || ticker >= f {
+            return None;
         }
+        if (self.day_present_masks[day] & (1u64 << ticker)) == 0 {
+            None
+        } else {
+            Some(self.flows_row_major[day * f + ticker])
+        }
+    }
+
+    pub fn ticker_cum_slice(&self, ticker: usize) -> &[f64] {
+        let d = self.dates.len();
+        if ticker >= self.tickers.len() || d == 0 {
+            return &[];
+        }
+        let start = ticker * d;
+        &self.ticker_cum_col_major[start..start + d]
+    }
+
+    pub fn ticker_window_flow(&self, ticker: usize, day_start: usize, day_end: usize) -> f64 {
+        let d = self.dates.len();
+        if d == 0 || ticker >= self.tickers.len() {
+            return 0.0;
+        }
+        let s = day_start.min(d);
+        let e = day_end.clamp(s, d);
+        if s >= e {
+            return 0.0;
+        }
+        let col = self.ticker_cum_slice(ticker);
+        let end_val = col[e - 1];
+        let start_val = if s == 0 { 0.0 } else { col[s - 1] };
+        end_val - start_val
+    }
+
+    pub fn ticker_inception_cum(&self, ticker: usize) -> f64 {
+        let d = self.dates.len();
+        if d == 0 || ticker >= self.tickers.len() {
+            return 0.0;
+        }
+        self.ticker_cum_col_major[ticker * d + (d - 1)]
+    }
+}
+
+pub const fn all_tickers_mask(ticker_count: usize) -> u64 {
+    if ticker_count == 0 {
+        0
+    } else if ticker_count >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << ticker_count) - 1
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct EtfSnapshot {
-    pub datasets: [Arc<EtfDataset>; 4],
+    pub matrices: [Arc<EtfAssetMatrix>; 4],
     pub timestamp: i64,
 }
 
 impl EtfSnapshot {
-    pub fn dataset(&self, asset: EtfAsset) -> Arc<EtfDataset> {
-        Arc::clone(&self.datasets[asset.index()])
+    pub fn matrix(&self, asset: EtfAsset) -> Arc<EtfAssetMatrix> {
+        Arc::clone(&self.matrices[asset.index()])
     }
 
     pub fn is_empty(&self) -> bool {
-        self.datasets.iter().all(|ds| ds.is_empty())
+        self.matrices.iter().all(|m| m.is_empty())
     }
 
     pub fn from_model(data: CryptoEtfSnapshot) -> Result<Self, EtfParseError> {
-        let mut datasets = [
-            Arc::new(EtfDataset::empty(EtfAsset::Btc)),
-            Arc::new(EtfDataset::empty(EtfAsset::Eth)),
-            Arc::new(EtfDataset::empty(EtfAsset::Sol)),
-            Arc::new(EtfDataset::empty(EtfAsset::Hype)),
+        let mut matrices = [
+            Arc::new(EtfAssetMatrix::empty(EtfAsset::Btc)),
+            Arc::new(EtfAssetMatrix::empty(EtfAsset::Eth)),
+            Arc::new(EtfAssetMatrix::empty(EtfAsset::Sol)),
+            Arc::new(EtfAssetMatrix::empty(EtfAsset::Hype)),
         ];
 
         for table in data.assets {
             let asset = EtfAsset::from_model(table.asset);
-            if table.rows.len() > MAX_ETF_DAYS_PER_ASSET {
+            let raw_f = table.tickers.len();
+            if raw_f > MAX_ETF_TICKERS {
+                return Err(EtfParseError::TooManyTickers {
+                    asset,
+                    maximum: MAX_ETF_TICKERS,
+                });
+            }
+            let d = table.rows.len();
+            if d > MAX_ETF_DAYS_PER_ASSET {
                 return Err(EtfParseError::TooManyRows {
                     asset,
                     maximum: MAX_ETF_DAYS_PER_ASSET,
                 });
             }
-            if table.rows.is_empty() {
-                datasets[asset.index()] = Arc::new(EtfDataset::empty(asset));
+            if d == 0 {
+                matrices[asset.index()] = Arc::new(EtfAssetMatrix::empty(asset));
                 continue;
             }
 
-            let ticker_count = table.tickers.len();
-            let mut present_mask = vec![false; ticker_count];
-            let mut parsed_days: BTreeMap<Date, (Vec<Option<f64>>, f64)> = BTreeMap::new();
+            let mut parsed_dates = Vec::with_capacity(d);
+            let mut row_totals = Vec::with_capacity(d);
+            let mut row_total_present = Vec::with_capacity(d);
+            let mut is_ascending = true;
+            let mut raw_present_mask = 0u64;
 
-            for row in table.rows {
+            for row in &table.rows {
                 let date = parse_calendar_date(asset, row.date)?;
-                if row.values.len() != ticker_count {
+                if row.values.len() != raw_f {
                     return Err(EtfParseError::ColumnMismatch { asset, date });
                 }
+                if let Some(&prev) = parsed_dates.last()
+                    && date <= prev
+                {
+                    is_ascending = false;
+                }
+                parsed_dates.push(date);
+
                 let mut computed_sum = 0.0f64;
-                for (idx, &val) in row.values.iter().enumerate() {
+                let mut any_ticker_present = false;
+                for (ti, &val) in row.values.iter().enumerate() {
                     if let Some(v) = val {
                         if !v.is_finite() {
                             return Err(EtfParseError::NonFiniteTotal { asset, date });
                         }
-                        present_mask[idx] = true;
+                        raw_present_mask |= 1u64 << ti;
+                        any_ticker_present = true;
                         computed_sum += v;
                         if !computed_sum.is_finite() {
                             return Err(EtfParseError::NonFiniteTotal { asset, date });
@@ -267,53 +286,142 @@ impl EtfSnapshot {
                     }
                     None => computed_sum,
                 };
-                match parsed_days.entry(date) {
-                    Entry::Occupied(_) => return Err(EtfParseError::DuplicateDate { asset, date }),
-                    Entry::Vacant(entry) => {
-                        entry.insert((row.values, total_flow));
+                row_totals.push(total_flow);
+                row_total_present.push(row.total.is_some() || any_ticker_present);
+            }
+
+            let mut order: Vec<usize> = Vec::new();
+            if !is_ascending {
+                order.extend(0..d);
+                order.sort_unstable_by_key(|&idx| parsed_dates[idx]);
+                for pair in order.windows(2) {
+                    if parsed_dates[pair[0]] == parsed_dates[pair[1]] {
+                        return Err(EtfParseError::DuplicateDate {
+                            asset,
+                            date: parsed_dates[pair[0]],
+                        });
                     }
                 }
             }
 
-            let any_present = present_mask.iter().any(|&present| present);
-            let mut active_indices = Vec::with_capacity(ticker_count);
-            let mut funds = Vec::with_capacity(ticker_count);
+            let keep_all_ghosts = raw_present_mask == 0;
+            let mut active_indices = Vec::with_capacity(raw_f);
+            let mut tickers = Vec::with_capacity(raw_f);
             for (idx, ticker) in table.tickers.into_iter().enumerate() {
-                if !any_present || present_mask[idx] {
+                if keep_all_ghosts || (raw_present_mask & (1u64 << idx)) != 0 {
                     active_indices.push(idx);
-                    funds.push(ticker);
+                    tickers.push(ticker);
                 }
             }
+            let f = active_indices.len();
+            let dense_no_ghosts =
+                f == raw_f && active_indices.iter().enumerate().all(|(i, &j)| i == j);
 
-            let mut cumulative = 0.0f64;
-            let mut days = Vec::with_capacity(parsed_days.len());
-            for (date, (values, total_flow)) in parsed_days {
-                cumulative += total_flow;
-                if !cumulative.is_finite() {
+            let (dates, day_totals, day_total_present) = if is_ascending {
+                (parsed_dates, row_totals, row_total_present)
+            } else {
+                let mut sorted_dates = Vec::with_capacity(d);
+                let mut sorted_totals = Vec::with_capacity(d);
+                let mut sorted_present = Vec::with_capacity(d);
+                for &src_idx in &order {
+                    sorted_dates.push(parsed_dates[src_idx]);
+                    sorted_totals.push(row_totals[src_idx]);
+                    sorted_present.push(row_total_present[src_idx]);
+                }
+                (sorted_dates, sorted_totals, sorted_present)
+            };
+            let mut iso_week_keys = Vec::with_capacity(d);
+            let mut month_keys = Vec::with_capacity(d);
+            let mut day_present_masks = Vec::with_capacity(d);
+            let mut flows_row_major = vec![0.0f64; d * f];
+            let mut ticker_cum_col_major = vec![0.0f64; f * d];
+            let mut ticker_abs_flow_sum = vec![0.0f64; f];
+            let mut ticker_positive_days = vec![0u32; f];
+            let mut ticker_present_days = vec![0u32; f];
+            let mut running_ticker_cum = vec![0.0f64; f];
+            let mut running_total_cum = 0.0f64;
+
+            for out_d in 0..d {
+                let src_idx = if is_ascending { out_d } else { order[out_d] };
+                let row = &table.rows[src_idx];
+                let date = dates[out_d];
+                let total_flow = day_totals[out_d];
+
+                running_total_cum += total_flow;
+                if !running_total_cum.is_finite() {
                     return Err(EtfParseError::NonFiniteAssets { asset, date });
                 }
-                let fund_flows: Arc<[Option<f64>]> = active_indices
-                    .iter()
-                    .map(|&idx| values[idx])
-                    .collect::<Vec<_>>()
-                    .into();
-                days.push(EtfDay {
-                    date,
-                    fund_flows,
-                    total_flow,
-                    net_assets: cumulative,
-                });
+
+                let (iso_year, iso_week, _) = date.to_iso_week_date();
+                iso_week_keys.push((iso_year << 6) | i32::from(iso_week));
+                month_keys.push((date.year() << 4) | i32::from(u8::from(date.month())));
+
+                let mut day_mask = 0u64;
+                let row_offset = out_d * f;
+                if dense_no_ghosts {
+                    for (active_f, &val) in row.values.iter().enumerate() {
+                        if let Some(v) = val {
+                            flows_row_major[row_offset + active_f] = v;
+                            day_mask |= 1u64 << active_f;
+                            ticker_abs_flow_sum[active_f] += v.abs();
+                            if v > 0.0 {
+                                ticker_positive_days[active_f] += 1;
+                            }
+                            ticker_present_days[active_f] += 1;
+                            running_ticker_cum[active_f] += v;
+                            if !running_ticker_cum[active_f].is_finite() {
+                                return Err(EtfParseError::NonFiniteAssets { asset, date });
+                            }
+                        }
+                        ticker_cum_col_major[active_f * d + out_d] = running_ticker_cum[active_f];
+                    }
+                } else {
+                    for (active_f, &raw_ti) in active_indices.iter().enumerate() {
+                        if let Some(v) = row.values[raw_ti] {
+                            flows_row_major[row_offset + active_f] = v;
+                            day_mask |= 1u64 << active_f;
+                            ticker_abs_flow_sum[active_f] += v.abs();
+                            if v > 0.0 {
+                                ticker_positive_days[active_f] += 1;
+                            }
+                            ticker_present_days[active_f] += 1;
+                            running_ticker_cum[active_f] += v;
+                            if !running_ticker_cum[active_f].is_finite() {
+                                return Err(EtfParseError::NonFiniteAssets { asset, date });
+                            }
+                        }
+                        ticker_cum_col_major[active_f * d + out_d] = running_ticker_cum[active_f];
+                    }
+                }
+                day_present_masks.push(day_mask);
             }
 
-            datasets[asset.index()] = Arc::new(EtfDataset {
+            let recent_start = d.saturating_sub(5);
+            let mut recent_active_mask = 0u64;
+            for &m in &day_present_masks[recent_start..] {
+                recent_active_mask |= m;
+            }
+
+            matrices[asset.index()] = Arc::new(EtfAssetMatrix {
                 asset,
-                funds: funds.into(),
-                days: days.into(),
+                tickers: tickers.into(),
+                dates: dates.into_boxed_slice(),
+                iso_week_keys: iso_week_keys.into_boxed_slice(),
+                month_keys: month_keys.into_boxed_slice(),
+                day_totals: day_totals.into_boxed_slice(),
+                day_total_present: day_total_present.into_boxed_slice(),
+                day_present_masks: day_present_masks.into_boxed_slice(),
+                flows_row_major: flows_row_major.into_boxed_slice(),
+                ticker_cum_col_major: ticker_cum_col_major.into_boxed_slice(),
+                ticker_abs_flow_sum: ticker_abs_flow_sum.into_boxed_slice(),
+                ticker_positive_days: ticker_positive_days.into_boxed_slice(),
+                ticker_present_days: ticker_present_days.into_boxed_slice(),
+                recent_active_mask,
             });
         }
 
         Ok(Self {
-            datasets,
+            matrices,
             timestamp: data.updated_at_ms.as_i64(),
         })
     }
@@ -332,9 +440,8 @@ fn parse_calendar_date(asset: EtfAsset, date: CalendarDate) -> Result<Date, EtfP
 pub struct EtfWarm {
     pub account_id: SmolStr,
     pub snapshot: Arc<EtfSnapshot>,
-    pub asset: EtfAsset,
-    pub fund: EtfFundSelection,
-    pub window: EtfWindow,
+    pub config: CryptoEtfConfig,
+    pub viewport: EtfViewport,
 }
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
@@ -345,6 +452,8 @@ pub enum EtfParseError {
     DuplicateDate { asset: EtfAsset, date: Date },
     #[error("{asset:?} ETF response exceeds {maximum}-day limit")]
     TooManyRows { asset: EtfAsset, maximum: usize },
+    #[error("{asset:?} ETF response exceeds {maximum}-ticker limit")]
+    TooManyTickers { asset: EtfAsset, maximum: usize },
     #[error("{asset:?} ETF row column count mismatch on `{date}`")]
     ColumnMismatch { asset: EtfAsset, date: Date },
     #[error("{asset:?} ETF total flow became non-finite on `{date}`")]
@@ -359,6 +468,7 @@ impl EtfParseError {
             Self::InvalidDate { .. } => "invalid_date",
             Self::DuplicateDate { .. } => "duplicate_date",
             Self::TooManyRows { .. } => "too_many_rows",
+            Self::TooManyTickers { .. } => "too_many_tickers",
             Self::ColumnMismatch { .. } => "column_mismatch",
             Self::NonFiniteTotal { .. } | Self::NonFiniteAssets { .. } => "non_finite",
         }
@@ -377,6 +487,9 @@ impl EtfParseError {
             ),
             Self::TooManyRows { maximum, .. } => {
                 t!(tr, "error.crypto_etf.too_many_rows", maximum = maximum)
+            }
+            Self::TooManyTickers { maximum, .. } => {
+                t!(tr, "error.crypto_etf.too_many_tickers", maximum = maximum)
             }
             Self::ColumnMismatch { .. } => lang.text("error.kytrix.invalid_argument"),
             Self::NonFiniteTotal { .. } | Self::NonFiniteAssets { .. } => {
@@ -508,13 +621,14 @@ pub fn format_money(millions: f64) -> SmolStr {
     if !millions.is_finite() {
         return NOT_A_READING;
     }
-    let abs = millions.abs();
+    let clean = if millions == 0.0 { 0.0 } else { millions };
+    let abs = clean.abs();
     let (scaled, suffix) = if abs >= 1_000_000.0 {
-        (millions / 1_000_000.0, "T")
+        (clean / 1_000_000.0, "T")
     } else if abs >= 1_000.0 {
-        (millions / 1_000.0, "B")
+        (clean / 1_000.0, "B")
     } else {
-        (millions, "M")
+        (clean, "M")
     };
     if scaled < 0.0 {
         format_smolstr!("-${:.2}{}", scaled.abs(), suffix)
@@ -580,6 +694,65 @@ pub fn format_header_date(date: Date) -> SmolStr {
 
 pub fn format_short_date(date: Date) -> SmolStr {
     format_smolstr!("{:02}-{:02}", u8::from(date.month()), date.day())
+}
+
+pub fn format_month_date(date: Date) -> SmolStr {
+    format_smolstr!("{:04}-{:02}", date.year(), u8::from(date.month()))
+}
+
+pub fn format_week_range(start: Date, end: Date) -> SmolStr {
+    format_smolstr!(
+        "{:02}-{:02}..{:02}-{:02}",
+        u8::from(start.month()),
+        start.day(),
+        u8::from(end.month()),
+        end.day()
+    )
+}
+
+pub fn format_win_rate(pos: u32, present: u32) -> SmolStr {
+    if present == 0 {
+        return NOT_A_READING;
+    }
+    let pct = (f64::from(pos) * 100.0) / f64::from(present);
+    format_smolstr!("{pct:.1}%")
+}
+
+pub fn format_updated_time(ts_ms: i64, offset: UtcOffset) -> SmolStr {
+    let Some(dt) = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ts_ms) * 1_000_000)
+        .ok()
+        .and_then(|utc| utc.checked_to_offset(offset))
+    else {
+        return NOT_A_READING;
+    };
+    let year = dt.year();
+    if !(0..=9999).contains(&year) {
+        return NOT_A_READING;
+    }
+    let y = year as u16;
+    let month = u8::from(dt.month());
+    let day = dt.day();
+    let hour = dt.hour();
+    let minute = dt.minute();
+    let buf = [
+        b'0' + (y / 1000) as u8,
+        b'0' + ((y / 100) % 10) as u8,
+        b'0' + ((y / 10) % 10) as u8,
+        b'0' + (y % 10) as u8,
+        b'-',
+        b'0' + month / 10,
+        b'0' + month % 10,
+        b'-',
+        b'0' + day / 10,
+        b'0' + day % 10,
+        b' ',
+        b'0' + hour / 10,
+        b'0' + hour % 10,
+        b':',
+        b'0' + minute / 10,
+        b'0' + minute % 10,
+    ];
+    SmolStr::new(std::str::from_utf8(&buf).unwrap_or("--"))
 }
 
 pub fn flow_caption(lang: &LanguageState, value: f64, name: &str) -> SmolStr {

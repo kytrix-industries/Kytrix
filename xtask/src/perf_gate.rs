@@ -14,7 +14,7 @@ use crate::workspace::{self, WorkspaceError, WorkspaceGraph};
 const JSON_PREFIX: &str = "PERF_GATE_JSON:";
 const DEFAULT_BASELINE_ROUNDS: usize = 7;
 const MIN_REGRESSION_DELTA_US: f64 = 5.0;
-pub(crate) const PERF_GATE_PACKAGES: [&str; 11] = [
+pub(crate) const PERF_GATE_PACKAGES: [&str; 12] = [
     "ui",
     "widget",
     "widget_candlestick",
@@ -24,6 +24,7 @@ pub(crate) const PERF_GATE_PACKAGES: [&str; 11] = [
     "widget_liquidations",
     "widget_perpetual_metrics",
     "widget_volume_heatmap",
+    "widget_crypto_etf",
     "kytrix",
     "kytrix_client",
 ];
