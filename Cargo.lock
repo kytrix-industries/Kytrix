@@ -478,6 +478,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "audio"
+version = "0.0.3"
+dependencies = [
+ "arc-swap",
+ "crossbeam-queue",
+ "log",
+ "parking_lot 0.13.0",
+ "platform_audio",
+ "proptest",
+ "smol_str",
+ "symphonia",
+ "thiserror",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1023,7 +1038,7 @@ dependencies = [
  "serde_json",
  "smol_str",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror",
  "time",
  "tokio",
  "url",
@@ -1069,50 +1084,6 @@ name = "core_detect"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
-
-[[package]]
-name = "coreaudio-rs"
-version = "0.14.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d5d7dca3ebcf65a035582c9ad4385371a9d9ee6537474d2a278f4e1e475bb58"
-dependencies = [
- "bitflags 2.13.2",
- "libc",
- "objc2-audio-toolbox",
- "objc2-core-audio",
- "objc2-core-audio-types",
- "objc2-core-foundation",
-]
-
-[[package]]
-name = "cpal"
-version = "0.18.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f02e8d0327b42d3e2e4ab2119af397344eb9fc54a34bf0ddeaa1277af8681f1"
-dependencies = [
- "alsa",
- "block2 0.6.2",
- "coreaudio-rs",
- "dasp_sample",
- "jni",
- "js-sys",
- "libc",
- "mach2",
- "ndk",
- "ndk-context",
- "num-derive",
- "num-traits",
- "objc2 0.6.5",
- "objc2-audio-toolbox",
- "objc2-avf-audio",
- "objc2-core-audio",
- "objc2-core-audio-types",
- "objc2-core-foundation",
- "objc2-foundation 0.3.2",
- "web-sys",
- "windows",
- "windows-core",
-]
 
 [[package]]
 name = "cpubits"
@@ -1268,12 +1239,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dasp_sample"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c87e182de0887fd5361989c677c4e8f5000cd9491d6d563161a8f3a5519fc7f"
-
-[[package]]
 name = "data-encoding"
 version = "2.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1298,7 +1263,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
  "tokio-util",
  "url",
@@ -2090,12 +2055,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hound"
-version = "3.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62adaabb884c94955b19907d60019f4e145d091c75345379e70d1ee696f7854f"
-
-[[package]]
 name = "http"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2222,7 +2181,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -2571,10 +2530,10 @@ dependencies = [
  "cfg-if",
  "combine",
  "jni-macros",
- "jni-sys 0.4.1",
+ "jni-sys",
  "log",
  "simd_cesu8",
- "thiserror 2.0.21",
+ "thiserror",
  "walkdir",
  "windows-link",
 ]
@@ -2590,15 +2549,6 @@ dependencies = [
  "rustc_version",
  "simd_cesu8",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "jni-sys"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41a652e1f9b6e0275df1f15b32661cf0d4b78d4d87ddec5e0c3c20f097433258"
-dependencies = [
- "jni-sys 0.4.1",
 ]
 
 [[package]]
@@ -2718,6 +2668,7 @@ version = "0.0.3"
 dependencies = [
  "accesskit",
  "ahash",
+ "audio",
  "bitcode",
  "bytes",
  "config",
@@ -2743,6 +2694,7 @@ dependencies = [
  "market_runtime",
  "nucleo",
  "parking_lot 0.13.0",
+ "platform_audio",
  "platform_process",
  "resvg",
  "semver",
@@ -2750,7 +2702,7 @@ dependencies = [
  "smallvec",
  "smol_str",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror",
  "time",
  "tokio",
  "tokio-util",
@@ -2800,7 +2752,7 @@ dependencies = [
  "sha2",
  "smol_str",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
  "tokio-util",
  "transport",
@@ -2824,7 +2776,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
  "tokio-util",
 ]
@@ -2907,7 +2859,7 @@ dependencies = [
  "serde_json",
  "smol_str",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
  "tokio-util",
  "url",
@@ -3006,12 +2958,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mach2"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
-
-[[package]]
 name = "market_model"
 version = "0.0.3"
 dependencies = [
@@ -3022,7 +2968,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
 ]
 
@@ -3135,35 +3081,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
-name = "ndk"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3f42e7bbe13d351b6bead8286a43aac9534b82bd3cc43e47037f012ebfd62d4"
-dependencies = [
- "bitflags 2.13.2",
- "jni-sys 0.3.1",
- "log",
- "ndk-sys",
- "num_enum",
- "thiserror 1.0.69",
-]
-
-[[package]]
-name = "ndk-context"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
-
-[[package]]
-name = "ndk-sys"
-version = "0.6.0+11769913"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee6cda3051665f1fb8d9e08fc35c96d5a244fb1be711a03b71118828afc9a873"
-dependencies = [
- "jni-sys 0.3.1",
-]
-
-[[package]]
 name = "nom"
 version = "7.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3249,17 +3166,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
 
 [[package]]
-name = "num-derive"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed3955f1a9c7c0c15e092f9c887db08b1fc683305fdf6eb6684f22555355e202"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "num-integer"
 version = "0.1.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3297,28 +3203,6 @@ checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
  "libm",
-]
-
-[[package]]
-name = "num_enum"
-version = "0.7.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d0bca838442ec211fa11de3a8b0e0e8f3a4522575b5c4c06ed722e005036f26"
-dependencies = [
- "num_enum_derive",
- "rustversion",
-]
-
-[[package]]
-name = "num_enum_derive"
-version = "0.7.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "680998035259dcfcafe653688bf2aa6d3e2dc05e98be6ab46afb089dc84f1df8"
-dependencies = [
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -3390,22 +3274,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6948501a91121d6399b79abaa33a8aa4ea7857fe019f341b8c23ad6e81b79b08"
 dependencies = [
  "bitflags 2.13.2",
- "libc",
  "objc2 0.6.5",
- "objc2-core-audio",
  "objc2-core-audio-types",
- "objc2-core-foundation",
- "objc2-foundation 0.3.2",
-]
-
-[[package]]
-name = "objc2-avf-audio"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13a380031deed8e99db00065c45937da434ca987c034e13b87e4441f9e4090be"
-dependencies = [
- "bitflags 2.13.2",
- "objc2 0.6.5",
  "objc2-foundation 0.3.2",
 ]
 
@@ -3426,11 +3296,7 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1eebcea8b0dbff5f7c8504f3107c68fc061a3eb44932051c8cf8a68d969c3b2"
 dependencies = [
- "dispatch2",
- "objc2 0.6.5",
- "objc2-core-audio-types",
  "objc2-core-foundation",
- "objc2-foundation 0.3.2",
 ]
 
 [[package]]
@@ -3934,6 +3800,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
+name = "platform_audio"
+version = "0.0.3"
+dependencies = [
+ "alsa",
+ "libc",
+ "log",
+ "objc2-audio-toolbox",
+ "objc2-core-audio",
+ "objc2-core-audio-types",
+ "parking_lot 0.13.0",
+ "thiserror",
+ "windows",
+]
+
+[[package]]
 name = "platform_clipboard"
 version = "0.0.3"
 dependencies = [
@@ -3941,7 +3822,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot 0.13.0",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
  "windows",
 ]
 
@@ -3967,7 +3848,7 @@ dependencies = [
  "smallvec",
  "smol_str",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror",
  "wayland-client",
  "wayland-protocols",
  "windows",
@@ -3995,7 +3876,7 @@ dependencies = [
  "smallvec",
  "smol_str",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror",
  "wayland-client",
  "wayland-protocols",
  "windows",
@@ -4019,7 +3900,7 @@ version = "0.0.3"
 dependencies = [
  "keyring",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
  "zeroize",
 ]
 
@@ -4028,7 +3909,7 @@ name = "platform_process"
 version = "0.0.3"
 dependencies = [
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -4278,7 +4159,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "socket2",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
  "tracing",
  "web-time",
@@ -4301,7 +4182,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.21",
+ "thiserror",
  "tinyvec",
  "tracing",
  "web-time",
@@ -4492,7 +4373,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -4649,19 +4530,6 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "rodio"
-version = "0.23.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36e3ee0a5ca418bac59a15d5506e498ab138359edbb67257a6b8a3b93d411f39"
-dependencies = [
- "cpal",
- "dasp_sample",
- "hound",
- "num-rational",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -5221,6 +5089,65 @@ dependencies = [
 ]
 
 [[package]]
+name = "symphonia"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5773a4c030a19d9bfaa090f49746ff35c75dfddfa700df7a5939d5e076a57039"
+dependencies = [
+ "lazy_static",
+ "symphonia-bundle-flac",
+ "symphonia-core",
+ "symphonia-metadata",
+]
+
+[[package]]
+name = "symphonia-bundle-flac"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c91565e180aea25d9b80a910c546802526ffd0072d0b8974e3ebe59b686c9976"
+dependencies = [
+ "log",
+ "symphonia-core",
+ "symphonia-metadata",
+ "symphonia-utils-xiph",
+]
+
+[[package]]
+name = "symphonia-core"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ea00cc4f79b7f6bb7ff87eddc065a1066f3a43fe1875979056672c9ef948c2af"
+dependencies = [
+ "arrayvec",
+ "bitflags 1.3.2",
+ "bytemuck",
+ "lazy_static",
+ "log",
+]
+
+[[package]]
+name = "symphonia-metadata"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "36306ff42b9ffe6e5afc99d49e121e0bd62fe79b9db7b9681d48e29fa19e6b16"
+dependencies = [
+ "encoding_rs",
+ "lazy_static",
+ "log",
+ "symphonia-core",
+]
+
+[[package]]
+name = "symphonia-utils-xiph"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee27c85ab799a338446b68eec77abf42e1a6f1bb490656e121c6e27bfbab9f16"
+dependencies = [
+ "symphonia-core",
+ "symphonia-metadata",
+]
+
+[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5287,31 +5214,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "1.0.69"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52"
-dependencies = [
- "thiserror-impl 1.0.69",
-]
-
-[[package]]
-name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
 dependencies = [
- "thiserror-impl 2.0.21",
-]
-
-[[package]]
-name = "thiserror-impl"
-version = "1.0.69"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
+ "thiserror-impl",
 ]
 
 [[package]]
@@ -5616,7 +5523,7 @@ dependencies = [
  "rustls-pki-types",
  "rustls-platform-verifier",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -5679,7 +5586,7 @@ dependencies = [
  "swash",
  "taffy",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror",
  "unicode-segmentation",
  "usvg",
  "zeno",
@@ -6192,6 +6099,7 @@ version = "0.0.3"
 dependencies = [
  "accesskit",
  "ahash",
+ "audio",
  "bytes",
  "i18n",
  "i18n_locales",
@@ -6199,13 +6107,14 @@ dependencies = [
  "log",
  "market_model",
  "parking_lot 0.13.0",
+ "platform_audio",
  "proptest",
  "serde",
  "serde_json",
  "smallvec",
  "smol_str",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror",
  "time",
  "tokio",
  "tokio-util",
@@ -6252,7 +6161,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
  "time",
  "tokio",
  "tokio-util",
@@ -6266,18 +6175,19 @@ version = "0.0.3"
 dependencies = [
  "accesskit",
  "ahash",
+ "audio",
  "data_core",
  "i18n",
  "i18n_locales",
  "kytrix_model",
  "log",
+ "platform_audio",
  "proptest",
- "rodio",
  "serde",
  "serde_json",
  "smallvec",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
  "time",
  "tokio",
  "tokio-util",
@@ -6299,7 +6209,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
  "time",
  "tokio",
  "tokio-util",
@@ -6320,7 +6230,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
  "time",
  "tokio",
  "tokio-util",
@@ -6344,7 +6254,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
  "time",
  "tokio",
  "tokio-util",
@@ -6358,6 +6268,8 @@ version = "0.0.3"
 dependencies = [
  "accesskit",
  "ahash",
+ "arc-swap",
+ "audio",
  "criterion",
  "data_core",
  "futures",
@@ -6367,13 +6279,13 @@ dependencies = [
  "market_model",
  "nucleo",
  "parking_lot 0.13.0",
+ "platform_audio",
  "proptest",
- "rodio",
  "rust_decimal",
  "serde",
  "serde_json",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
  "time",
  "tokio",
  "tokio-util",
@@ -6395,7 +6307,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
  "tokio-util",
  "ui",
@@ -6420,7 +6332,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
  "time",
  "tokio",
  "tokio-util",
@@ -6433,18 +6345,19 @@ name = "widget_news"
 version = "0.0.3"
 dependencies = [
  "accesskit",
+ "audio",
  "bytes",
  "data_core",
  "i18n",
  "i18n_locales",
  "kytrix_model",
  "log",
+ "platform_audio",
  "proptest",
- "rodio",
  "serde",
  "serde_json",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
  "time",
  "tokio",
  "tokio-util",
@@ -6470,7 +6383,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
  "time",
  "tokio",
  "tokio-util",
@@ -6491,7 +6404,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
  "time",
  "tokio",
  "tokio-util",
@@ -6513,7 +6426,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
  "time",
  "tokio",
  "tokio-util",
@@ -6535,7 +6448,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
  "time",
  "tokio",
  "tokio-util",
@@ -6548,12 +6461,14 @@ name = "widget_registry"
 version = "0.0.3"
 dependencies = [
  "accesskit",
+ "audio",
  "data_core",
  "i18n",
  "i18n_locales",
  "image",
  "kytrix_model",
  "market_model",
+ "platform_audio",
  "serde_json",
  "smol_str",
  "time",
@@ -6596,7 +6511,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
  "time",
  "tokio",
  "tokio-util",
@@ -6618,7 +6533,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
  "time",
  "tokio",
  "tokio-util",
@@ -6645,7 +6560,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
  "time",
  "tokio",
  "tokio-util",
@@ -6670,7 +6585,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
  "time",
  "tokio",
  "tokio-util",
@@ -6694,7 +6609,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
  "time",
  "tokio",
  "tokio-util",
@@ -7012,7 +6927,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -7038,7 +6953,7 @@ dependencies = [
  "rand 0.8.8",
  "reqwest",
  "sha1 0.10.7",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
  "tokio-util",
  "url",

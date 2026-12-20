@@ -11,7 +11,7 @@ use tokio::sync::watch;
 
 use crate::{
     error::ConfigError,
-    schema::{AppConfig, NetworkSettings, VenueSettings},
+    schema::{AppConfig, AudioSettings, NetworkSettings, VenueSettings},
     secret::SecretStore,
     storage::{RecoveryInfo, load_or_recover, save_atomic},
 };
@@ -35,11 +35,18 @@ pub struct PinnedMarketsSnapshot {
     pub generation: u64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AudioSnapshot {
+    pub settings: AudioSettings,
+    pub generation: u64,
+}
+
 struct HubWriteState {
     network_generation: u64,
     venues_generation: u64,
     longbridge_credentials_generation: u64,
     pinned_markets_generation: u64,
+    audio_generation: u64,
 }
 
 pub struct ConfigHub {
@@ -50,6 +57,7 @@ pub struct ConfigHub {
     network_tx: watch::Sender<Arc<NetworkSnapshot>>,
     venues_tx: watch::Sender<Arc<VenuesSnapshot>>,
     pinned_markets_tx: watch::Sender<Arc<PinnedMarketsSnapshot>>,
+    audio_tx: watch::Sender<Arc<AudioSnapshot>>,
     secrets: Arc<dyn SecretStore>,
 }
 
@@ -75,11 +83,16 @@ impl ConfigHub {
             mics: Arc::from(shared.pinned_markets.as_slice()),
             generation: 1,
         });
+        let initial_audio = Arc::new(AudioSnapshot {
+            settings: shared.audio.clone(),
+            generation: 1,
+        });
 
         let (config_tx, _) = watch::channel(Arc::clone(&shared));
         let (network_tx, _) = watch::channel(initial_network);
         let (venues_tx, _) = watch::channel(initial_venues);
         let (pinned_markets_tx, _) = watch::channel(initial_pinned_markets);
+        let (audio_tx, _) = watch::channel(initial_audio);
 
         let hub = Self {
             path,
@@ -89,11 +102,13 @@ impl ConfigHub {
                 venues_generation: 1,
                 longbridge_credentials_generation: 1,
                 pinned_markets_generation: 1,
+                audio_generation: 1,
             }),
             config_tx,
             network_tx,
             venues_tx,
             pinned_markets_tx,
+            audio_tx,
             secrets,
         };
         Ok((hub, recovery))
@@ -125,6 +140,7 @@ impl ConfigHub {
         let network_changed = candidate.network != previous.network;
         let venues_changed = candidate.venues != previous.venues;
         let pinned_markets_changed = candidate.pinned_markets != previous.pinned_markets;
+        let audio_changed = candidate.audio != previous.audio;
         let next = Arc::new(candidate);
         self.current.store(Arc::clone(&next));
         let _ = self.config_tx.send(Arc::clone(&next));
@@ -159,6 +175,15 @@ impl ConfigHub {
                 generation: state.pinned_markets_generation,
             });
             let _ = self.pinned_markets_tx.send(snapshot);
+        }
+
+        if audio_changed {
+            state.audio_generation += 1;
+            let snapshot = Arc::new(AudioSnapshot {
+                settings: next.audio.clone(),
+                generation: state.audio_generation,
+            });
+            let _ = self.audio_tx.send(snapshot);
         }
 
         Ok(next)
@@ -204,6 +229,10 @@ impl ConfigHub {
 
     pub fn subscribe_pinned_markets(&self) -> watch::Receiver<Arc<PinnedMarketsSnapshot>> {
         self.pinned_markets_tx.subscribe()
+    }
+
+    pub fn subscribe_audio(&self) -> watch::Receiver<Arc<AudioSnapshot>> {
+        self.audio_tx.subscribe()
     }
 
     pub fn secrets(&self) -> &Arc<dyn SecretStore> {

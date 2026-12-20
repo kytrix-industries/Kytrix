@@ -87,6 +87,7 @@ define_icons! {
         Plug => "plug", PlugsConnected => "plugs-connected",
         WifiSlash => "wifi-slash", Network => "network",
         LinkBreak => "link-break", ArrowClockwise => "arrow-clockwise",
+        ArrowCounterClockwise => "arrow-counter-clockwise",
     }
     chart {
         ChartCandles => "candles",

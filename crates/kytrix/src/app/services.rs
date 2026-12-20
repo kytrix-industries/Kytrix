@@ -1,9 +1,12 @@
 use std::{path::PathBuf, sync::Arc};
 
 use ahash::AHashMap;
+use audio::{hub::AudioHub, types::AudioPolicyConfig};
 use config::{
     hub::ConfigHub,
-    schema::{AppConfig, MarketColorScheme, NetworkSettings, ProxyProtocol, ProxyRoute},
+    schema::{
+        AppConfig, AudioSettings, MarketColorScheme, NetworkSettings, ProxyProtocol, ProxyRoute,
+    },
     secret::{KeyringSecretStore, SecretKey, SecretStore},
     storage::RecoveryInfo,
 };
@@ -26,6 +29,8 @@ use market_model::{
     venue::VenueId,
 };
 use market_runtime::{adapter::VenueAdapter, hub::MarketHub, ws_pool::ReconnectPolicy};
+use parking_lot as _;
+use platform_audio::{api::NullAudioBackend, native::NativeAudioBackend};
 use semver::Version;
 use smol_str::SmolStr;
 use tokio::{runtime::Handle, sync::watch};
@@ -77,6 +82,7 @@ pub struct ShellServices {
     pub downloads: Arc<dyn DownloadManager>,
     pub updater: Arc<UpdaterController>,
     pub ai_translator: Arc<SwappableLocalTranslator>,
+    pub audio: Arc<AudioHub>,
     pub market_ws_metrics: watch::Receiver<Arc<[WsConnectionMetrics]>>,
     pub kytrix_ws_metrics: watch::Receiver<Option<WsConnectionMetrics>>,
 }
@@ -169,6 +175,28 @@ pub fn build_production_services(
         installer,
     );
     let ai_translator = SwappableLocalTranslator::new(runtime.clone());
+    let initial_audio_policy = audio_policy_from_settings(&config.current().audio);
+    let audio_hub = match AudioHub::new(
+        Arc::new(NativeAudioBackend::new()),
+        Vec::new(),
+        initial_audio_policy.clone(),
+    ) {
+        Ok(hub) => hub,
+        Err(err) => {
+            log::warn!("failed to initialize native audio hub: {err}; falling back to null");
+            AudioHub::new(Arc::new(NullAudioBackend), Vec::new(), initial_audio_policy)
+                .expect("null audio hub")
+        }
+    };
+    let audio = Arc::new(audio_hub);
+    let audio_sync = Arc::clone(&audio);
+    let mut audio_rx = config.subscribe_audio();
+    runtime.spawn(async move {
+        while audio_rx.changed().await.is_ok() {
+            let snap = audio_rx.borrow_and_update().clone();
+            audio_sync.apply_policy(&audio_policy_from_settings(&snap.settings));
+        }
+    });
 
     let auth_restore = Arc::clone(&auth_client);
     runtime.spawn(async move {
@@ -195,6 +223,7 @@ pub fn build_production_services(
         downloads,
         updater,
         ai_translator,
+        audio,
         market_ws_metrics,
         kytrix_ws_metrics,
     })
@@ -255,6 +284,16 @@ fn resolve_rule(
                 }),
             }
         }
+    }
+}
+
+pub fn audio_policy_from_settings(settings: &AudioSettings) -> AudioPolicyConfig {
+    AudioPolicyConfig {
+        muted: settings.muted,
+        master_volume: settings.master_volume,
+        alerts_volume: settings.alerts_volume,
+        ui_volume: settings.ui_volume,
+        cue_overrides: settings.cue_overrides.clone(),
     }
 }
 

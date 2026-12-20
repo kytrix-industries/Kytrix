@@ -333,6 +333,50 @@ pub fn validate_pinned_markets(mics: &[SmolStr]) -> Result<(), ConfigError> {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct AudioSettings {
+    pub muted: bool,
+    pub master_volume: u8,
+    pub alerts_volume: u8,
+    pub ui_volume: u8,
+    pub cue_overrides: BTreeMap<SmolStr, SmolStr>,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self {
+            muted: false,
+            master_volume: 100,
+            alerts_volume: 100,
+            ui_volume: 100,
+            cue_overrides: BTreeMap::new(),
+        }
+    }
+}
+
+impl AudioSettings {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        for (field, value) in [
+            ("master_volume", self.master_volume),
+            ("alerts_volume", self.alerts_volume),
+            ("ui_volume", self.ui_volume),
+        ] {
+            if value > 100 {
+                return Err(ConfigError::InvalidAudioVolume { field, value });
+            }
+        }
+        for (cue_id, preset_id) in &self.cue_overrides {
+            if cue_id.trim().is_empty() || preset_id.trim().is_empty() {
+                return Err(ConfigError::InvalidAudioCueOverride {
+                    cue_id: cue_id.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub market_color_scheme: MarketColorScheme,
     pub reduce_motion: bool,
@@ -345,6 +389,7 @@ pub struct AppConfig {
     pub translation: TranslationSettings,
     #[serde(default = "default_pinned_markets")]
     pub pinned_markets: Vec<SmolStr>,
+    pub audio: AudioSettings,
 }
 
 impl Default for AppConfig {
@@ -360,6 +405,7 @@ impl Default for AppConfig {
             venues: VenueSettings::default(),
             translation: TranslationSettings::default(),
             pinned_markets: default_pinned_markets(),
+            audio: AudioSettings::default(),
         }
     }
 }
@@ -368,6 +414,7 @@ impl AppConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.network.validate()?;
         validate_pinned_markets(&self.pinned_markets)?;
+        self.audio.validate()?;
         Ok(())
     }
 }

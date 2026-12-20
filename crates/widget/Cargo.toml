@@ -7,6 +7,7 @@ edition.workspace = true
 [dependencies]
 accesskit.workspace = true
 ahash.workspace = true
+audio.workspace = true
 bytes.workspace = true
 i18n.workspace = true
 log.workspace = true
@@ -27,6 +28,7 @@ uuid.workspace = true
 [dev-dependencies]
 i18n_locales.workspace = true
 image.workspace = true
+platform_audio.workspace = true
 proptest.workspace = true
 
 [[bench]]

@@ -1,29 +1,59 @@
-#[cfg(feature = "audio")]
-use std::{
-    error::Error,
-    num::NonZero,
-    sync::{
-        OnceLock,
-        mpsc::{self, Receiver, SyncSender},
-    },
-    thread,
-};
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
-use market_model::market::PositionSide;
-#[cfg(feature = "audio")]
-use rodio::{buffer::SamplesBuffer, stream::DeviceSinkBuilder};
+use ahash::{AHashMap, AHashSet};
+use audio::{
+    catalog::{PRESET_LIQ_LONG, PRESET_LIQ_LONG_WHALE, PRESET_LIQ_SHORT, PRESET_LIQ_SHORT_WHALE},
+    types::{AudioBus, AudioPriority, SoundCueId},
+};
+use data_core::decimal::Decimal;
+use market_model::{
+    instrument::{ListingKey, QuantityKind},
+    market::{ForceOrder, PositionSide},
+    venue::VenueMask,
+};
+use smol_str::SmolStr;
+use widget::descriptor::SoundCueDescriptor;
 
-use crate::engine::LiquidationTier;
+use crate::engine::{LiquidationTier, is_valid_liquidation, normalize_quantities};
 
 pub const NORMAL_SOUND_THROTTLE: Duration = Duration::from_millis(600);
 pub const WHALE_SOUND_THROTTLE: Duration = Duration::from_millis(300);
 
-#[cfg(feature = "audio")]
-const DEVICE_THREAD_NAME: &str = "force-order-audio";
+pub const CUE_SHORT_LIQ: SoundCueId = SoundCueId::new("audio.cue.liq_short");
+pub const CUE_LONG_LIQ: SoundCueId = SoundCueId::new("audio.cue.liq_long");
+pub const CUE_SHORT_WHALE: SoundCueId = SoundCueId::new("audio.cue.liq_short_whale");
+pub const CUE_LONG_WHALE: SoundCueId = SoundCueId::new("audio.cue.liq_long_whale");
+
+pub const LIQUIDATIONS_SOUND_CUES: &[SoundCueDescriptor] = &[
+    SoundCueDescriptor {
+        cue_id: CUE_SHORT_LIQ,
+        label_key: "audio.cue.liq_short",
+        default_preset: PRESET_LIQ_SHORT,
+        bus: AudioBus::Alerts,
+        priority: AudioPriority::Normal,
+    },
+    SoundCueDescriptor {
+        cue_id: CUE_LONG_LIQ,
+        label_key: "audio.cue.liq_long",
+        default_preset: PRESET_LIQ_LONG,
+        bus: AudioBus::Alerts,
+        priority: AudioPriority::Normal,
+    },
+    SoundCueDescriptor {
+        cue_id: CUE_SHORT_WHALE,
+        label_key: "audio.cue.liq_short_whale",
+        default_preset: PRESET_LIQ_SHORT_WHALE,
+        bus: AudioBus::Alerts,
+        priority: AudioPriority::Critical,
+    },
+    SoundCueDescriptor {
+        cue_id: CUE_LONG_WHALE,
+        label_key: "audio.cue.liq_long_whale",
+        default_preset: PRESET_LIQ_LONG_WHALE,
+        bus: AudioBus::Alerts,
+        priority: AudioPriority::Critical,
+    },
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AlertToneKind {
@@ -35,7 +65,10 @@ pub enum AlertToneKind {
 
 impl AlertToneKind {
     pub const fn from_order(side: PositionSide, tier: LiquidationTier) -> Self {
-        let is_whale = matches!(tier, LiquidationTier::Whale);
+        Self::from_side_whale(side, matches!(tier, LiquidationTier::Whale))
+    }
+
+    pub const fn from_side_whale(side: PositionSide, is_whale: bool) -> Self {
         match (side, is_whale) {
             (PositionSide::Short, true) => Self::ShortWhale,
             (PositionSide::Short, false) => Self::ShortLiquidated,
@@ -51,177 +84,83 @@ impl AlertToneKind {
     pub const fn is_short_liq(self) -> bool {
         matches!(self, Self::ShortLiquidated | Self::ShortWhale)
     }
-}
 
-pub trait LiquidationsSoundPlayer: Send + Sync {
-    fn play(&self, tone: AlertToneKind);
-}
-
-#[derive(Clone)]
-pub struct LiquidationsSoundPlayerHandle(Arc<dyn LiquidationsSoundPlayer>);
-
-impl LiquidationsSoundPlayerHandle {
-    pub fn new<P: LiquidationsSoundPlayer + 'static>(player: P) -> Self {
-        Self(Arc::new(player))
-    }
-
-    pub fn from_arc(player: Arc<dyn LiquidationsSoundPlayer>) -> Self {
-        Self(player)
-    }
-
-    pub fn play(&self, tone: AlertToneKind) {
-        self.0.play(tone);
+    pub const fn cue_id(self) -> SoundCueId {
+        match self {
+            Self::ShortLiquidated => CUE_SHORT_LIQ,
+            Self::LongLiquidated => CUE_LONG_LIQ,
+            Self::ShortWhale => CUE_SHORT_WHALE,
+            Self::LongWhale => CUE_LONG_WHALE,
+        }
     }
 }
 
-impl LiquidationsSoundPlayer for LiquidationsSoundPlayerHandle {
-    fn play(&self, tone: AlertToneKind) {
-        self.0.play(tone);
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListingAudioMeta {
+    pub quantity_kind: QuantityKind,
+    pub contract_size: Decimal,
+    pub is_inverse: bool,
+    pub base_symbol: SmolStr,
 }
 
-pub struct DefaultLiquidationsSoundPlayer {
-    #[cfg(feature = "audio")]
-    requests: OnceLock<SyncSender<AlertToneKind>>,
+#[derive(Clone, Debug)]
+pub struct LiquidationAudioFilter {
+    pub audio_enabled: bool,
+    pub min_notional_usd: f64,
+    pub audio_min_notional_usd: f64,
+    pub side_filter: Option<PositionSide>,
+    pub venue_mask: VenueMask,
+    pub selected_symbols: AHashSet<SmolStr>,
+    pub listing_meta: AHashMap<ListingKey, ListingAudioMeta>,
 }
 
-impl Default for DefaultLiquidationsSoundPlayer {
+impl Default for LiquidationAudioFilter {
     fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DefaultLiquidationsSoundPlayer {
-    pub const fn new() -> Self {
         Self {
-            #[cfg(feature = "audio")]
-            requests: OnceLock::new(),
+            audio_enabled: false,
+            min_notional_usd: 0.0,
+            audio_min_notional_usd: 0.0,
+            side_filter: None,
+            venue_mask: VenueMask::ALL,
+            selected_symbols: AHashSet::new(),
+            listing_meta: AHashMap::new(),
         }
     }
 }
 
-#[cfg(feature = "audio")]
-impl LiquidationsSoundPlayer for DefaultLiquidationsSoundPlayer {
-    fn play(&self, tone: AlertToneKind) {
-        let sender = self.requests.get_or_init(|| {
-            let (tx, rx) = mpsc::sync_channel(4);
-            if let Err(error) = thread::Builder::new()
-                .name(DEVICE_THREAD_NAME.to_owned())
-                .spawn(move || serve_audio(rx))
-            {
-                log::warn!("liquidations audio thread could not spawn: {error}");
-            }
-            tx
-        });
-        let _ = sender.try_send(tone);
-    }
-}
-
-#[cfg(not(feature = "audio"))]
-impl LiquidationsSoundPlayer for DefaultLiquidationsSoundPlayer {
-    fn play(&self, _tone: AlertToneKind) {}
-}
-
-#[cfg(feature = "audio")]
-struct AudioDevice {
-    sink: rodio::MixerDeviceSink,
-    channels: rodio::ChannelCount,
-    sample_rate: rodio::SampleRate,
-    short_normal: Vec<f32>,
-    long_normal: Vec<f32>,
-    short_whale: Vec<f32>,
-    long_whale: Vec<f32>,
-}
-
-#[cfg(feature = "audio")]
-impl AudioDevice {
-    fn play(&self, tone: AlertToneKind) {
-        let samples = match tone {
-            AlertToneKind::ShortLiquidated => &self.short_normal,
-            AlertToneKind::LongLiquidated => &self.long_normal,
-            AlertToneKind::ShortWhale => &self.short_whale,
-            AlertToneKind::LongWhale => &self.long_whale,
-        };
-        self.sink.mixer().add(SamplesBuffer::new(
-            self.channels,
-            self.sample_rate,
-            samples.clone(),
-        ));
-    }
-}
-
-#[cfg(feature = "audio")]
-fn serve_audio(requests: Receiver<AlertToneKind>) {
-    let device = match open_device() {
-        Ok(device) => device,
-        Err(error) => {
-            log::warn!("liquidations audio unavailable: {error}");
-            return;
+impl LiquidationAudioFilter {
+    pub fn matches_notional(&self, order: &ForceOrder) -> Option<f64> {
+        if !self.audio_enabled || !is_valid_liquidation(order) {
+            return None;
         }
-    };
-    while let Ok(tone) = requests.recv() {
-        device.play(tone);
+        if let Some(side) = self.side_filter
+            && order.position_side != side
+        {
+            return None;
+        }
+        if !self.venue_mask.contains(order.listing.route.venue) {
+            return None;
+        }
+        let meta = self.listing_meta.get(&order.listing)?;
+        if !self.selected_symbols.is_empty() && !self.selected_symbols.contains(&meta.base_symbol) {
+            return None;
+        }
+        let (_, notional, notional_f64) = normalize_quantities(
+            order.price,
+            order.quantity,
+            meta.quantity_kind,
+            Some(meta.contract_size),
+            meta.is_inverse,
+        );
+        if notional <= Decimal::ZERO
+            || !notional_f64.is_finite()
+            || notional_f64 < self.min_notional_usd
+            || notional_f64 < self.audio_min_notional_usd
+        {
+            return None;
+        }
+        Some(notional_f64)
     }
-}
-
-#[cfg(feature = "audio")]
-fn open_device() -> Result<AudioDevice, Box<dyn Error>> {
-    let mut sink = DeviceSinkBuilder::open_default_sink()?;
-    sink.log_on_drop(false);
-    let (channels, sample_rate, short_normal) =
-        synthesize_tone_samples(AlertToneKind::ShortLiquidated);
-    let (_, _, long_normal) = synthesize_tone_samples(AlertToneKind::LongLiquidated);
-    let (_, _, short_whale) = synthesize_tone_samples(AlertToneKind::ShortWhale);
-    let (_, _, long_whale) = synthesize_tone_samples(AlertToneKind::LongWhale);
-    Ok(AudioDevice {
-        sink,
-        channels,
-        sample_rate,
-        short_normal,
-        long_normal,
-        short_whale,
-        long_whale,
-    })
-}
-
-#[cfg(feature = "audio")]
-pub fn synthesize_tone_samples(
-    tone: AlertToneKind,
-) -> (rodio::ChannelCount, rodio::SampleRate, Vec<f32>) {
-    const SAMPLE_RATE: u32 = 44_100;
-    let (duration_ms, f1, f2, gain, harmonic) = match tone {
-        AlertToneKind::ShortLiquidated => (145u32, 880.0_f32, 1_174.66_f32, 0.14_f32, 0.0_f32),
-        AlertToneKind::LongLiquidated => (155u32, 523.25_f32, 392.00_f32, 0.15_f32, 0.0_f32),
-        AlertToneKind::ShortWhale => (220u32, 880.0_f32, 1_318.51_f32, 0.19_f32, 0.35_f32),
-        AlertToneKind::LongWhale => (230u32, 440.0_f32, 293.66_f32, 0.20_f32, 0.40_f32),
-    };
-    let frames = ((SAMPLE_RATE * duration_ms) / 1_000) as usize;
-    let mut samples = Vec::with_capacity(frames * 2);
-    let tau = std::f32::consts::TAU;
-    for frame in 0..frames {
-        let t = frame as f32 / SAMPLE_RATE as f32;
-        let attack = (t / 0.004).min(1.0);
-        let decay_a = (-t * 20.0).exp();
-        let tone_a = (tau * f1 * t).sin() * decay_a;
-        let tone_b = if t >= 0.050 {
-            let tb = t - 0.050;
-            let attack_b = (tb / 0.004).min(1.0);
-            (tau * f2 * tb).sin() * (-tb * 18.0).exp() * attack_b * 0.85
-        } else {
-            0.0
-        };
-        let shimmer = if harmonic > 0.0 {
-            (tau * (f2 * 1.5) * t).sin() * (-t * 14.0).exp() * harmonic
-        } else {
-            0.0
-        };
-        let sample = ((tone_a + tone_b + shimmer) * attack * gain).clamp(-1.0, 1.0);
-        samples.push(sample);
-        samples.push(sample);
-    }
-    let channels = NonZero::new(2u16).expect("non-zero stereo channel count");
-    let rate = NonZero::new(SAMPLE_RATE).expect("non-zero sample rate");
-    (channels, rate, samples)
 }
 
 #[derive(Clone, Copy, Debug, Default)]

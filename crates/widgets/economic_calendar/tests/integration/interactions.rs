@@ -26,11 +26,12 @@ use widget_economic_calendar::{
         PINNED_EVENT_EXPIRY_GRACE_MS, PreReleaseLeadTime,
     },
     engine::DisplayRow,
+    sound::{CUE_CALENDAR_LIVE_RELEASE, CUE_CALENDAR_PRE_RELEASE},
 };
 
 use crate::fixtures::{
-    EventBuilder, FakeSoundPlayer, default_now_ms, default_today, entitled_session,
-    make_calendar_harness, make_detail, metric, push_live_snapshot, seed_detail, seed_range,
+    EventBuilder, default_now_ms, default_today, entitled_session, make_calendar_harness,
+    make_detail, make_test_audio_hub, metric, push_live_snapshot, seed_detail, seed_range,
     setup_hub, ts, wait_until_loaded, week_bounds, widget_ref,
 };
 
@@ -166,7 +167,7 @@ fn auth_entitlement_disconnect_and_reconnect_flow() {
     let hub = setup_hub(Some(snap));
     hub.set_entitlements(Some(entitled_session(false)));
     let clock = Arc::new(ManualCalendarClock::new(now));
-    let sound = Arc::new(FakeSoundPlayer::new());
+    let sound = make_test_audio_hub();
 
     let mut h = make_calendar_harness(
         Arc::clone(&hub),
@@ -260,7 +261,7 @@ fn default_this_week_now_anchor_and_jump_pill() {
         updated_at_ms: now,
     }));
     let clock = Arc::new(ManualCalendarClock::new(now));
-    let sound = Arc::new(FakeSoundPlayer::new());
+    let sound = make_test_audio_hub();
 
     let mut h = make_calendar_harness(
         hub,
@@ -330,7 +331,7 @@ fn all_day_pinned_top_sticky_header_past_dimming_and_imminent_badge() {
         updated_at_ms: now,
     }));
     let clock = Arc::new(ManualCalendarClock::new(now));
-    let sound = Arc::new(FakeSoundPlayer::new());
+    let sound = make_test_audio_hub();
 
     let mut h = make_calendar_harness(
         hub,
@@ -467,7 +468,7 @@ fn next_up_priority_and_click_jump() {
         make_detail("ev_low_pin", Some("ser_pinned_low"), today, 12),
     );
     let clock = Arc::new(ManualCalendarClock::new(now));
-    let sound = Arc::new(FakeSoundPlayer::new());
+    let sound = make_test_audio_hub();
 
     let mut h = make_calendar_harness(
         hub,
@@ -540,7 +541,7 @@ fn filter_popover_regions_multicombobox_search_and_config_persistence() {
         updated_at_ms: now,
     }));
     let clock = Arc::new(ManualCalendarClock::new(now));
-    let sound = Arc::new(FakeSoundPlayer::new());
+    let sound = make_test_audio_hub();
 
     let mut h = make_calendar_harness(
         Arc::clone(&hub),
@@ -664,7 +665,7 @@ fn range_rpc_cache_back_to_this_week_and_background_live() {
     let hub = setup_hub(Some(live_snap));
     seed_range(&hub, hist_from, hist_to, hist_events, now);
     let clock = Arc::new(ManualCalendarClock::new(now));
-    let sound = Arc::new(FakeSoundPlayer::new());
+    let sound = make_test_audio_hub();
 
     let mut h = make_calendar_harness(
         Arc::clone(&hub),
@@ -790,7 +791,7 @@ fn beat_miss_market_scheme_neutral_and_revised_previous() {
         make_detail("ev_beat", Some("ser_ev_beat"), today, 10),
     );
     let clock = Arc::new(ManualCalendarClock::new(now));
-    let sound = Arc::new(FakeSoundPlayer::new());
+    let sound = make_test_audio_hub();
 
     let mut h = make_calendar_harness(
         hub,
@@ -872,7 +873,7 @@ fn wide_docked_vs_narrow_modal_inspector_chart_and_open_url() {
     );
 
     let clock = Arc::new(ManualCalendarClock::new(now));
-    let sound = Arc::new(FakeSoundPlayer::new());
+    let sound = make_test_audio_hub();
     let mut h = make_calendar_harness(
         Arc::clone(&hub),
         clock,
@@ -979,7 +980,7 @@ fn pin_series_vs_event_id_and_30d_expiry() {
         updated_at_ms: now,
     }));
     let clock = Arc::new(ManualCalendarClock::new(now));
-    let sound = Arc::new(FakeSoundPlayer::new());
+    let sound = make_test_audio_hub();
 
     let mut h = make_calendar_harness(
         hub,
@@ -1056,7 +1057,7 @@ fn alert_scope_lead_on_release_mute_and_same_minute_batch() {
         updated_at_ms: now,
     }));
     let clock = Arc::new(ManualCalendarClock::new(now));
-    let sound = Arc::new(FakeSoundPlayer::new());
+    let sound = make_test_audio_hub();
 
     let mut h = make_calendar_harness(
         Arc::clone(&hub),
@@ -1068,7 +1069,7 @@ fn alert_scope_lead_on_release_mute_and_same_minute_batch() {
     );
     wait_until_loaded(&mut h);
     assert_eq!(h.spy.toasts().len(), 0);
-    assert_eq!(sound.total_count(), 0);
+    assert_eq!(sound.recorded_cues().len(), 0);
 
     let alert_btn = widget_ref(&h).view().alert_btn_node();
     h.click_node(alert_btn);
@@ -1090,11 +1091,11 @@ fn alert_scope_lead_on_release_mute_and_same_minute_batch() {
     clock.advance_ms(30_000);
     h.pump_frame(16.6);
     h.pump_until_idle(40);
-    assert_eq!(sound.pre_release_count(), 1);
+    assert_eq!(sound.count_cue(CUE_CALENDAR_PRE_RELEASE.as_str()), 1);
     assert_eq!(h.spy.toasts().len(), 1);
 
     h.spy.clear_toasts();
-    sound.clear();
+    sound.clear_recorded_cues();
     clock.advance_ms(1_500);
 
     let mut released = base_events;
@@ -1117,7 +1118,7 @@ fn alert_scope_lead_on_release_mute_and_same_minute_batch() {
 
     assert_eq!(h.spy.toasts().len(), 1);
     assert!(h.spy.toasts()[0].title.contains("5"));
-    assert_eq!(sound.live_release_count(), 1);
+    assert_eq!(sound.count_cue(CUE_CALENDAR_LIVE_RELEASE.as_str()), 1);
 
     let mute_btn = widget_ref(&h).view().mute_btn_node();
     h.click_node(mute_btn);
@@ -1159,7 +1160,7 @@ fn context_menu_actions_and_clipboard() {
         make_detail("ev_us", Some("ser_ev_us"), today, 6),
     );
     let clock = Arc::new(ManualCalendarClock::new(now));
-    let sound = Arc::new(FakeSoundPlayer::new());
+    let sound = make_test_audio_hub();
 
     let mut h = make_calendar_harness(
         hub,
@@ -1241,7 +1242,7 @@ fn dehydrate_rehydrate_timezone_locale_and_theme() {
         make_detail("ev_late", Some("ser_fomc"), today, 12),
     );
     let clock = Arc::new(ManualCalendarClock::new(now));
-    let sound = Arc::new(FakeSoundPlayer::new());
+    let sound = make_test_audio_hub();
 
     let mut h = make_calendar_harness(
         hub,
@@ -1340,7 +1341,7 @@ fn two_loaded_snapshots_in_one_tick_preserve_all_release_alerts() {
         updated_at_ms: now,
     }));
     let clock = Arc::new(ManualCalendarClock::new(now));
-    let sound = Arc::new(FakeSoundPlayer::new());
+    let sound = make_test_audio_hub();
     let mut h = make_calendar_harness(
         Arc::clone(&hub),
         clock,
@@ -1351,7 +1352,7 @@ fn two_loaded_snapshots_in_one_tick_preserve_all_release_alerts() {
     );
     wait_until_loaded(&mut h);
     h.spy.clear_toasts();
-    sound.clear();
+    sound.clear_recorded_cues();
 
     events[0].actual = Some(metric("3.5%", Some(3.5), Some("%")));
     push_live_snapshot(
@@ -1424,7 +1425,7 @@ fn live_push_during_history_after_ttl_expiry_does_not_refetch_or_reset_scroll() 
     }));
     seed_range(&hub, hist_from, hist_to, hist_events, now);
     let clock = Arc::new(ManualCalendarClock::new(now));
-    let sound = Arc::new(FakeSoundPlayer::new());
+    let sound = make_test_audio_hub();
     let mut h = make_calendar_harness(
         Arc::clone(&hub),
         Arc::clone(&clock),
@@ -1520,7 +1521,7 @@ fn closed_inspector_does_not_refetch_detail_on_live_print() {
         make_detail("ev_cache", Some("ser_pce"), today, 12),
     );
     let clock = Arc::new(ManualCalendarClock::new(now));
-    let sound = Arc::new(FakeSoundPlayer::new());
+    let sound = make_test_audio_hub();
     let mut h = make_calendar_harness(
         Arc::clone(&hub),
         clock,
@@ -1589,7 +1590,7 @@ fn alert_scope_all_matched_respects_pinned_only_filter() {
         updated_at_ms: now,
     }));
     let clock = Arc::new(ManualCalendarClock::new(now));
-    let sound = Arc::new(FakeSoundPlayer::new());
+    let sound = make_test_audio_hub();
     let mut cfg = EconomicCalendarConfig {
         pinned_only: true,
         pinned_series: vec![SmolStr::new_static("ser_pinned")],
@@ -1607,7 +1608,7 @@ fn alert_scope_all_matched_respects_pinned_only_filter() {
     );
     wait_until_loaded(&mut h);
     h.spy.clear_toasts();
-    sound.clear();
+    sound.clear_recorded_cues();
 
     events[0].actual = Some(metric("3.5%", Some(3.5), Some("%")));
     push_live_snapshot(
@@ -1635,7 +1636,7 @@ fn alert_scope_all_matched_respects_pinned_only_filter() {
         "unpinned event fired alert under AlertScope::AllMatched + pinned_only=true: {:?}",
         h.spy.toasts()
     );
-    assert_eq!(sound.total_count(), 0);
+    assert_eq!(sound.recorded_cues().len(), 0);
 }
 
 #[test]
@@ -1657,7 +1658,7 @@ fn narrow_row_displays_event_reference_with_name() {
         updated_at_ms: now,
     }));
     let clock = Arc::new(ManualCalendarClock::new(now));
-    let sound = Arc::new(FakeSoundPlayer::new());
+    let sound = make_test_audio_hub();
     let mut h = make_calendar_harness(
         Arc::clone(&hub),
         clock,
@@ -1697,7 +1698,7 @@ fn docked_inspector_chart_rebuilds_geometry_on_panel_resize() {
         make_detail("ev_cpi", Some("ser_cpi"), today, 12),
     );
     let clock = Arc::new(ManualCalendarClock::new(now));
-    let sound = Arc::new(FakeSoundPlayer::new());
+    let sound = make_test_audio_hub();
     let mut h = make_calendar_harness(
         Arc::clone(&hub),
         clock,

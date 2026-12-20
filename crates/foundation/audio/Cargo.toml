@@ -1,0 +1,28 @@
+[package]
+name = "audio"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+crossbeam-queue.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+platform_audio.workspace = true
+smol_str.workspace = true
+symphonia.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[[bench]]
+name = "perf_gate"
+harness = false
+
+[[example]]
+name = "latency_probe"

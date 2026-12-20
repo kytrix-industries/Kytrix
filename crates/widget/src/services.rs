@@ -10,6 +10,7 @@ use std::{
 };
 
 use ahash::AHashMap;
+use audio::hub::AudioHub;
 use i18n::{locale::Locale, translate::Translate};
 use market_model::{
     error::VenueLoadState,
@@ -469,6 +470,10 @@ impl WidgetHost {
 
     pub fn service<T: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.services.get::<T>()
+    }
+
+    pub fn audio(&self) -> Option<Arc<AudioHub>> {
+        self.services.get::<AudioHub>()
     }
 
     pub fn open_url(&self, url: &str) {

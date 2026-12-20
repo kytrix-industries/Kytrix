@@ -1262,6 +1262,10 @@ impl LiquidationsEngine {
         &self.available_venues
     }
 
+    pub(crate) fn listings(&self) -> &[InternedListing] {
+        &self.listings
+    }
+
     pub fn available_symbols_iter(&self, mask: VenueMask) -> impl Iterator<Item = &SmolStr> + '_ {
         self.catalog_symbols
             .iter()
@@ -1784,12 +1788,14 @@ pub fn is_valid_liquidation(order: &ForceOrder) -> bool {
     order.price > Decimal::ZERO && order.quantity > Decimal::ZERO
 }
 
-pub fn normalize_order_quantities(
+pub(crate) fn normalize_quantities(
     price: Decimal,
     raw_qty: Decimal,
-    listing: &InternedListing,
+    quantity_kind: QuantityKind,
+    contract_size: Option<Decimal>,
+    is_inverse: bool,
 ) -> (Decimal, Decimal, f64) {
-    let (base_qty, notional) = match listing.quantity_kind {
+    let (base_qty, notional) = match quantity_kind {
         QuantityKind::BaseUnits | QuantityKind::OutcomeShares => {
             (raw_qty, price.saturating_mul(raw_qty))
         }
@@ -1802,9 +1808,9 @@ pub fn normalize_order_quantities(
             (base, raw_qty)
         }
         QuantityKind::Contracts => {
-            let ct_val = listing.contract_size.unwrap_or(Decimal::ONE);
+            let ct_val = contract_size.unwrap_or(Decimal::ONE);
             let scaled = raw_qty.saturating_mul(ct_val);
-            if listing.is_inverse {
+            if is_inverse {
                 let base = if price > Decimal::ZERO {
                     scaled.checked_div(price).unwrap_or(Decimal::ZERO)
                 } else {
@@ -1818,6 +1824,20 @@ pub fn normalize_order_quantities(
     };
     let notional_f64 = notional.to_f64().unwrap_or(0.0).max(0.0);
     (base_qty, notional, notional_f64)
+}
+
+pub fn normalize_order_quantities(
+    price: Decimal,
+    raw_qty: Decimal,
+    listing: &InternedListing,
+) -> (Decimal, Decimal, f64) {
+    normalize_quantities(
+        price,
+        raw_qty,
+        listing.quantity_kind,
+        listing.contract_size,
+        listing.is_inverse,
+    )
 }
 
 fn same_symbol_set(current: &AHashSet<SmolStr>, next: &[SmolStr]) -> bool {

@@ -1,5 +1,12 @@
 use std::{collections::BTreeSet, fs, path::Path};
 
+use audio::{
+    catalog::{
+        PRESET_CRYSTAL_PING, PRESET_LIQ_LONG, PRESET_LIQ_LONG_WHALE, PRESET_LIQ_SHORT,
+        PRESET_LIQ_SHORT_WHALE, PRESET_NEWS_CHIME, PRESET_SONAR_PULSE, preset_index,
+    },
+    types::{AudioBus, AudioPriority},
+};
 use i18n::locale::Locale;
 use smol_str::SmolStr;
 use ui::{
@@ -25,6 +32,13 @@ use widget::{
         WorkspacesDocument,
     },
 };
+use widget_economic_calendar::sound::{
+    CUE_CALENDAR_LIVE_RELEASE, CUE_CALENDAR_PRE_RELEASE, ECONOMIC_CALENDAR_SOUND_CUES,
+};
+use widget_liquidations::sound::{
+    CUE_LONG_LIQ, CUE_LONG_WHALE, CUE_SHORT_LIQ, CUE_SHORT_WHALE, LIQUIDATIONS_SOUND_CUES,
+};
+use widget_news::sound::{CUE_NEWS_ALERT, NEWS_SOUND_CUES};
 use widget_registry::catalogue::build_registry;
 
 const PERPETUAL_METRICS_IDS: [&str; 5] = [
@@ -626,4 +640,80 @@ fn all_23_real_widgets_gallery_transform_sections_two_column_geometry_and_commit
     assert_no_visible_text_overlap(h.window());
 
     let _ = br;
+}
+
+#[test]
+fn alerting_widgets_expose_expected_sound_cues_with_valid_presets_and_translations() {
+    let registry = build_registry().expect("catalogue builds cleanly");
+    let i18n = i18n_locales::catalog::embedded();
+
+    let news_desc = registry
+        .get_by_str("kytrix.news")
+        .expect("news widget registered")
+        .descriptor();
+    assert_eq!(news_desc.sound_cues, NEWS_SOUND_CUES);
+    assert_eq!(news_desc.sound_cues.len(), 1);
+    assert_eq!(news_desc.sound_cues[0].cue_id, CUE_NEWS_ALERT);
+    assert_eq!(news_desc.sound_cues[0].default_preset, PRESET_NEWS_CHIME);
+    assert_eq!(news_desc.sound_cues[0].bus, AudioBus::Alerts);
+    assert_eq!(news_desc.sound_cues[0].priority, AudioPriority::High);
+
+    let liq_desc = registry
+        .get_by_str("kytrix.liquidations")
+        .expect("liquidations widget registered")
+        .descriptor();
+    assert_eq!(liq_desc.sound_cues, LIQUIDATIONS_SOUND_CUES);
+    assert_eq!(liq_desc.sound_cues.len(), 4);
+    assert_eq!(liq_desc.sound_cues[0].cue_id, CUE_SHORT_LIQ);
+    assert_eq!(liq_desc.sound_cues[0].default_preset, PRESET_LIQ_SHORT);
+    assert_eq!(liq_desc.sound_cues[1].cue_id, CUE_LONG_LIQ);
+    assert_eq!(liq_desc.sound_cues[1].default_preset, PRESET_LIQ_LONG);
+    assert_eq!(liq_desc.sound_cues[2].cue_id, CUE_SHORT_WHALE);
+    assert_eq!(
+        liq_desc.sound_cues[2].default_preset,
+        PRESET_LIQ_SHORT_WHALE
+    );
+    assert_eq!(liq_desc.sound_cues[3].cue_id, CUE_LONG_WHALE);
+    assert_eq!(liq_desc.sound_cues[3].default_preset, PRESET_LIQ_LONG_WHALE);
+
+    let cal_desc = registry
+        .get_by_str("kytrix.economic_calendar")
+        .expect("economic_calendar widget registered")
+        .descriptor();
+    assert_eq!(cal_desc.sound_cues, ECONOMIC_CALENDAR_SOUND_CUES);
+    assert_eq!(cal_desc.sound_cues.len(), 2);
+    assert_eq!(cal_desc.sound_cues[0].cue_id, CUE_CALENDAR_PRE_RELEASE);
+    assert_eq!(cal_desc.sound_cues[0].default_preset, PRESET_SONAR_PULSE);
+    assert_eq!(cal_desc.sound_cues[0].bus, AudioBus::Alerts);
+    assert_eq!(cal_desc.sound_cues[0].priority, AudioPriority::Normal);
+    assert_eq!(cal_desc.sound_cues[1].cue_id, CUE_CALENDAR_LIVE_RELEASE);
+    assert_eq!(cal_desc.sound_cues[1].default_preset, PRESET_CRYSTAL_PING);
+    assert_eq!(cal_desc.sound_cues[1].bus, AudioBus::Alerts);
+    assert_eq!(cal_desc.sound_cues[1].priority, AudioPriority::High);
+
+    let mut cue_count = 0usize;
+    for reg in registry.iter() {
+        let desc = reg.descriptor();
+        for cue in desc.sound_cues {
+            cue_count += 1;
+            assert!(
+                preset_index(cue.default_preset).is_some(),
+                "{} cue `{}` has unknown default preset `{}`",
+                desc.id,
+                cue.cue_id.as_str(),
+                cue.default_preset.as_str()
+            );
+            for lang in [Locale::En, Locale::ZhCn] {
+                let translated = i18n.try_text(lang, cue.label_key);
+                assert!(
+                    translated.is_some_and(|s| !s.trim().is_empty()),
+                    "{} cue `{}` missing translation for `{}` in {lang:?}",
+                    desc.id,
+                    cue.cue_id.as_str(),
+                    cue.label_key
+                );
+            }
+        }
+    }
+    assert_eq!(cue_count, 7);
 }

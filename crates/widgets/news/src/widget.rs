@@ -1,4 +1,11 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use i18n::locale::Locale;
 use kytrix_model::ports::KytrixDataSource;
@@ -19,7 +26,7 @@ use crate::{
     config::NewsConfig,
     model::{NewsError, NewsFeed, NewsSnapshot, NewsWarm, sign_in_notice},
     service::{NewsStreamEvent, NewsStreamService},
-    sound::{DefaultNewsSoundPlayer, NewsSoundPlayer, NewsSoundPlayerHandle, SoundThrottle},
+    sound::NEWS_SOUND_CUES,
     ui::{
         BodyRenderInput, UiAction, UiActionQueue, clear_children_and_layout_cache, render_body,
         render_toolbar,
@@ -30,11 +37,9 @@ pub struct NewsWidget {
     body_slot: NodeId,
     header_slot: NodeId,
     config: NewsConfig,
+    sound_enabled: Arc<AtomicBool>,
     source: Option<Arc<dyn KytrixDataSource>>,
     service: Option<NewsStreamService>,
-    sound_handle: Option<Arc<NewsSoundPlayerHandle>>,
-    default_sound: DefaultNewsSoundPlayer,
-    throttle: SoundThrottle,
     actions: UiActionQueue,
     account_id: Option<SmolStr>,
     last_account_gen: u64,
@@ -66,20 +71,11 @@ impl NewsWidget {
                 Arc::clone(source),
                 ctx.host.runtime.clone(),
                 ctx.host.dispatcher.clone(),
+                ctx.host.audio(),
+                Arc::clone(&self.sound_enabled),
             ));
         }
         self.service.is_some()
-    }
-
-    fn play_notification_sound(&mut self, ctx: &WidgetContext<'_>) {
-        if self.sound_handle.is_none() {
-            self.sound_handle = ctx.host.service::<NewsSoundPlayerHandle>();
-        }
-        if let Some(handle) = &self.sound_handle {
-            handle.play();
-        } else {
-            self.default_sound.play();
-        }
     }
 
     fn clear_feed(&mut self) {
@@ -163,7 +159,7 @@ impl NewsWidget {
         self.body_dirty = true;
     }
 
-    fn apply_snapshot(&mut self, snapshot: NewsSnapshot, ctx: &WidgetContext<'_>) {
+    fn apply_snapshot(&mut self, snapshot: NewsSnapshot) {
         if snapshot.from_snapshot || !self.has_initial_snapshot {
             let _ = self.feed.replace_from_snapshot(&snapshot);
             if snapshot.from_snapshot || !self.feed.is_empty() {
@@ -180,15 +176,12 @@ impl NewsWidget {
                 self.scroll_y = 0.0;
             }
             self.pending_flash_item_id = self.feed.lead_id();
-            if self.config.sound && self.throttle.allows(Instant::now()) {
-                self.play_notification_sound(ctx);
-            }
         }
         self.body_dirty = true;
         self.status_dirty = true;
     }
 
-    fn drain_service_events(&mut self, ctx: &WidgetContext<'_>) {
+    fn drain_service_events(&mut self) {
         let (entitlements, events, latest_snapshot) = {
             let Some(service) = self.service.as_mut() else {
                 return;
@@ -251,7 +244,7 @@ impl NewsWidget {
                 .as_ref()
                 .is_none_or(|err| !err.is_entitlement_required())
         {
-            self.apply_snapshot(snapshot, ctx);
+            self.apply_snapshot(snapshot);
         }
     }
 
@@ -283,6 +276,8 @@ impl NewsWidget {
         match action {
             UiAction::ToggleSound => {
                 self.config.sound = !self.config.sound;
+                self.sound_enabled
+                    .store(self.config.sound, Ordering::Release);
                 ctx.mark_config_dirty();
                 self.toolbar_dirty = true;
             }
@@ -364,14 +359,14 @@ impl Widget for NewsWidget {
     )
     .with_description("widget.descriptions.news")
     .with_instrument_role(InstrumentRole::None)
-    .with_min_size(260.0, 200.0);
+    .with_min_size(260.0, 200.0)
+    .with_sound_cues(NEWS_SOUND_CUES);
 
     fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
         let account_id = ctx.host.account.current();
         let last_account_gen = ctx.host.account.generation();
         let last_language = ctx.host.language.current();
         let last_time_zone = ctx.host.current_time_zone(ctx.reactive);
-        let sound_handle = ctx.host.service::<NewsSoundPlayerHandle>();
         let fallback_viewport = [
             ctx.ui.window.viewport().width.value().max(260.0),
             (ctx.ui.window.viewport().height.value() - 40.0).max(200.0),
@@ -392,15 +387,14 @@ impl Widget for NewsWidget {
         };
 
         let header_slot = mount_trailing_header(&mut ctx.ui, init.header_slot);
+        let sound_enabled = Arc::new(AtomicBool::new(init.config.sound));
         let mut widget = Self {
             body_slot: init.body_slot,
             header_slot,
             config: init.config,
+            sound_enabled,
             source: None,
             service: None,
-            sound_handle,
-            default_sound: DefaultNewsSoundPlayer::new(),
-            throttle: SoundThrottle::new(),
             actions: Rc::new(RefCell::new(Vec::new())),
             account_id,
             last_account_gen,
@@ -455,7 +449,7 @@ impl Widget for NewsWidget {
         }
 
         self.sync_viewport(ctx);
-        self.drain_service_events(ctx);
+        self.drain_service_events();
 
         let actions: Vec<UiAction> = std::mem::take(&mut *self.actions.borrow_mut());
         for action in actions {

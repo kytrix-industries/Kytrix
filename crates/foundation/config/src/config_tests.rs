@@ -24,14 +24,14 @@ use zeroize::Zeroizing;
 
 use crate::{
     error::{ConfigError, SecretError},
-    hub::{ConfigHub, NetworkSnapshot, PinnedMarketsSnapshot, VenuesSnapshot},
+    hub::{AudioSnapshot, ConfigHub, NetworkSnapshot, PinnedMarketsSnapshot, VenuesSnapshot},
     paths::{self, cache_dir, config_dir, config_file, default_models_dir, workspaces_file},
     schema::{
-        AccountMeta, AppConfig, BinanceSpotHttpOrigin, BinanceSpotWsOrigin, DEFAULT_PINNED_MARKETS,
-        DataTimeZone, DownloadSite, LinkedAccountMeta, LongbridgeRegion, MAX_PINNED_MARKETS,
-        MarketColorScheme, NamedProxyConfig, NetworkSettings, OkxRegion, ProxyProtocol, ProxyRoute,
-        TranslationSettings, VenueSettings, default_pinned_markets, is_valid_market_mic,
-        validate_pinned_markets,
+        AccountMeta, AppConfig, AudioSettings, BinanceSpotHttpOrigin, BinanceSpotWsOrigin,
+        DEFAULT_PINNED_MARKETS, DataTimeZone, DownloadSite, LinkedAccountMeta, LongbridgeRegion,
+        MAX_PINNED_MARKETS, MarketColorScheme, NamedProxyConfig, NetworkSettings, OkxRegion,
+        ProxyProtocol, ProxyRoute, TranslationSettings, VenueSettings, default_pinned_markets,
+        is_valid_market_mic, validate_pinned_markets,
     },
     secret::{
         DEFAULT_KEYRING_SERVICE, InMemorySecretStore, KeyringSecretStore, MAX_SECRET_BYTES,
@@ -452,6 +452,29 @@ fn arb_pinned_markets() -> impl Strategy<Value = Vec<SmolStr>> {
     .prop_map(|set| set.into_iter().collect())
 }
 
+fn arb_audio_settings() -> impl Strategy<Value = AudioSettings> {
+    (
+        any::<bool>(),
+        0u8..=100u8,
+        0u8..=100u8,
+        0u8..=100u8,
+        prop::collection::btree_map(
+            "[a-z0-9._-]{1,24}".prop_map(SmolStr::new),
+            "[a-z0-9_-]{1,24}".prop_map(SmolStr::new),
+            0..4,
+        ),
+    )
+        .prop_map(
+            |(muted, master_volume, alerts_volume, ui_volume, cue_overrides)| AudioSettings {
+                muted,
+                master_volume,
+                alerts_volume,
+                ui_volume,
+                cue_overrides,
+            },
+        )
+}
+
 fn arb_app_config() -> impl Strategy<Value = AppConfig> {
     (
         arb_market_color_scheme(),
@@ -464,6 +487,7 @@ fn arb_app_config() -> impl Strategy<Value = AppConfig> {
         arb_venue_settings(),
         arb_translation_settings(),
         arb_pinned_markets(),
+        arb_audio_settings(),
     )
         .prop_map(
             |(
@@ -477,6 +501,7 @@ fn arb_app_config() -> impl Strategy<Value = AppConfig> {
                 venues,
                 translation,
                 pinned_markets,
+                audio,
             )| AppConfig {
                 market_color_scheme,
                 reduce_motion,
@@ -488,6 +513,7 @@ fn arb_app_config() -> impl Strategy<Value = AppConfig> {
                 venues,
                 translation,
                 pinned_markets,
+                audio,
             },
         )
 }
@@ -579,6 +605,21 @@ fn error_variants_display_and_source() {
                 reference: SmolStr::new_static("default_route"),
             },
             "default_route",
+            false,
+        ),
+        (
+            ConfigError::InvalidAudioVolume {
+                field: "master_volume",
+                value: 101,
+            },
+            "101",
+            false,
+        ),
+        (
+            ConfigError::InvalidAudioCueOverride {
+                cue_id: SmolStr::new_static("news.alert"),
+            },
+            "news.alert",
             false,
         ),
         (
@@ -858,6 +899,16 @@ fn schema_time_zone_and_enum_variants_roundtrip() {
             download_site: DownloadSite::ModelScope,
         },
         pinned_markets: vec![SmolStr::new_static("XNYS"), SmolStr::new_static("FX")],
+        audio: AudioSettings {
+            muted: true,
+            master_volume: 85,
+            alerts_volume: 70,
+            ui_volume: 60,
+            cue_overrides: BTreeMap::from([(
+                SmolStr::new_static("news.alert"),
+                SmolStr::new_static("crystal_ping"),
+            )]),
+        },
     };
     full.network
         .upsert_proxy(SmolStr::new_static("corp-1_a.b"), proxy)
@@ -990,6 +1041,110 @@ fn network_settings_validation_and_mutation_boundaries() {
         invalid_override.validate(),
         Err(ConfigError::UnknownProxy { .. })
     ));
+}
+
+#[test]
+fn audio_settings_serde_backward_compatibility_and_validation() {
+    let default_audio = AudioSettings::default();
+    assert!(!default_audio.muted);
+    assert_eq!(default_audio.master_volume, 100);
+    assert_eq!(default_audio.alerts_volume, 100);
+    assert_eq!(default_audio.ui_volume, 100);
+    assert!(default_audio.cue_overrides.is_empty());
+    assert!(default_audio.validate().is_ok());
+
+    let legacy_cfg: AppConfig =
+        serde_json::from_str(r#"{"reduce_motion":true,"locale":"zh-CN"}"#).unwrap();
+    assert!(legacy_cfg.reduce_motion);
+    assert_eq!(legacy_cfg.locale, Locale::ZhCn);
+    assert_eq!(legacy_cfg.audio, AudioSettings::default());
+
+    let empty_audio: AudioSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(empty_audio, AudioSettings::default());
+
+    let partial_audio: AudioSettings = serde_json::from_str(r#"{"muted":true}"#).unwrap();
+    assert!(partial_audio.muted);
+    assert_eq!(partial_audio.master_volume, 100);
+    assert_eq!(partial_audio.alerts_volume, 100);
+    assert_eq!(partial_audio.ui_volume, 100);
+    assert!(partial_audio.cue_overrides.is_empty());
+
+    let boundary_ok = AudioSettings {
+        muted: false,
+        master_volume: 100,
+        alerts_volume: 0,
+        ui_volume: 100,
+        cue_overrides: BTreeMap::from([(
+            SmolStr::new_static("news.alert"),
+            SmolStr::new_static("news_chime"),
+        )]),
+    };
+    assert!(boundary_ok.validate().is_ok());
+    let json = serde_json::to_string(&boundary_ok).unwrap();
+    assert_eq!(
+        serde_json::from_str::<AudioSettings>(&json).unwrap(),
+        boundary_ok
+    );
+
+    for bad_val in [101u8, 255u8] {
+        let bad_master = AudioSettings {
+            master_volume: bad_val,
+            ..AudioSettings::default()
+        };
+        assert!(matches!(
+            bad_master.validate(),
+            Err(ConfigError::InvalidAudioVolume {
+                field: "master_volume",
+                value,
+            }) if value == bad_val
+        ));
+
+        let bad_alerts = AudioSettings {
+            alerts_volume: bad_val,
+            ..AudioSettings::default()
+        };
+        assert!(matches!(
+            bad_alerts.validate(),
+            Err(ConfigError::InvalidAudioVolume {
+                field: "alerts_volume",
+                value,
+            }) if value == bad_val
+        ));
+
+        let bad_ui = AudioSettings {
+            ui_volume: bad_val,
+            ..AudioSettings::default()
+        };
+        assert!(matches!(
+            bad_ui.validate(),
+            Err(ConfigError::InvalidAudioVolume {
+                field: "ui_volume",
+                value,
+            }) if value == bad_val
+        ));
+    }
+
+    for invalid_key in ["", "   ", "\t\n"] {
+        let mut settings = AudioSettings::default();
+        settings
+            .cue_overrides
+            .insert(SmolStr::new(invalid_key), SmolStr::new_static("news_chime"));
+        assert!(matches!(
+            settings.validate(),
+            Err(ConfigError::InvalidAudioCueOverride { cue_id }) if cue_id == invalid_key
+        ));
+    }
+
+    for invalid_val in ["", "   ", "\r\n"] {
+        let mut settings = AudioSettings::default();
+        settings
+            .cue_overrides
+            .insert(SmolStr::new_static("news.alert"), SmolStr::new(invalid_val));
+        assert!(matches!(
+            settings.validate(),
+            Err(ConfigError::InvalidAudioCueOverride { cue_id }) if cue_id == "news.alert"
+        ));
+    }
 }
 
 #[test]
@@ -1253,6 +1408,7 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
     let mut net_rx = hub.subscribe_network();
     let mut venues_rx = hub.subscribe_venues();
     let pinned_rx = hub.subscribe_pinned_markets();
+    let mut audio_rx = hub.subscribe_audio();
 
     let init_net: NetworkSnapshot = (**net_rx.borrow()).clone();
     assert_eq!(init_net.generation, 1);
@@ -1265,6 +1421,9 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
         init_pinned.mics.as_ref(),
         default_pinned_markets().as_slice()
     );
+    let init_audio: AudioSnapshot = (**audio_rx.borrow()).clone();
+    assert_eq!(init_audio.generation, 1);
+    assert_eq!(init_audio.settings, AudioSettings::default());
 
     let updated = hub
         .update(|cfg| {
@@ -1279,6 +1438,7 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
     assert!(!net_rx.has_changed().unwrap());
     assert!(!venues_rx.has_changed().unwrap());
     assert!(!pinned_rx.has_changed().unwrap());
+    assert!(!audio_rx.has_changed().unwrap());
     assert_eq!(dir_entry_names(&hub_dir), vec!["config.json".to_owned()]);
 
     hub.update(|cfg| {
@@ -1300,6 +1460,7 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
         }
     );
     assert!(!venues_rx.has_changed().unwrap());
+    assert!(!audio_rx.has_changed().unwrap());
 
     hub.update(|cfg| {
         cfg.venues.okx_region = OkxRegion::Europe;
@@ -1309,11 +1470,38 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
     .unwrap();
     assert!(!net_rx.has_changed().unwrap());
     assert!(venues_rx.has_changed().unwrap());
+    assert!(!audio_rx.has_changed().unwrap());
     let venues_snap = venues_rx.borrow_and_update().clone();
     assert_eq!(venues_snap.generation, 2);
     assert_eq!(venues_snap.longbridge_credentials_generation, 2);
     assert_eq!(venues_snap.settings.okx_region, OkxRegion::Europe);
     assert!(venues_snap.settings.longbridge_has_credentials);
+
+    hub.update(|cfg| {
+        cfg.audio.muted = true;
+        cfg.audio.master_volume = 80;
+        cfg.audio.cue_overrides.insert(
+            SmolStr::new_static("news.alert"),
+            SmolStr::new_static("crystal_ping"),
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert!(!net_rx.has_changed().unwrap());
+    assert!(!venues_rx.has_changed().unwrap());
+    assert!(audio_rx.has_changed().unwrap());
+    let audio_snap = audio_rx.borrow_and_update().clone();
+    assert_eq!(audio_snap.generation, 2);
+    assert!(audio_snap.settings.muted);
+    assert_eq!(audio_snap.settings.master_volume, 80);
+    assert_eq!(
+        audio_snap
+            .settings
+            .cue_overrides
+            .get("news.alert")
+            .map(SmolStr::as_str),
+        Some("crystal_ping")
+    );
 
     let bumped = hub.bump_longbridge_credentials();
     assert_eq!(bumped, 3);
@@ -1352,6 +1540,31 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
     assert!(!net_rx.has_changed().unwrap());
     assert_eq!(dir_entry_names(&hub_dir), vec!["config.json".to_owned()]);
 
+    assert!(matches!(
+        hub.update(|cfg| {
+            cfg.audio.master_volume = 101;
+            Ok(())
+        }),
+        Err(ConfigError::InvalidAudioVolume {
+            field: "master_volume",
+            value: 101,
+        })
+    ));
+    assert_eq!(hub.current(), before_err);
+    assert!(!audio_rx.has_changed().unwrap());
+
+    assert!(matches!(
+        hub.update(|cfg| {
+            cfg.audio
+                .cue_overrides
+                .insert(SmolStr::new_static("news.alert"), SmolStr::new_static(" "));
+            Ok(())
+        }),
+        Err(ConfigError::InvalidAudioCueOverride { cue_id }) if cue_id == "news.alert"
+    ));
+    assert_eq!(hub.current(), before_err);
+    assert!(!audio_rx.has_changed().unwrap());
+
     let (reopened, recovery) = ConfigHub::open_at(path.clone(), Arc::clone(&secrets)).unwrap();
     assert!(recovery.is_none());
     assert_eq!(*reopened.current(), *before_err);
@@ -1381,6 +1594,18 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
     assert!(matches!(
         ConfigHub::open_at(invalid_net_path, Arc::clone(&secrets)),
         Err(ConfigError::UnknownProxy { .. })
+    ));
+
+    let invalid_audio_path = dir.path().join("invalid_audio.json");
+    let mut bad_audio_cfg = AppConfig::default();
+    bad_audio_cfg.audio.ui_volume = 150;
+    save_atomic(&invalid_audio_path, &bad_audio_cfg).unwrap();
+    assert!(matches!(
+        ConfigHub::open_at(invalid_audio_path, Arc::clone(&secrets)),
+        Err(ConfigError::InvalidAudioVolume {
+            field: "ui_volume",
+            value: 150,
+        })
     ));
 
     let corrupt_hub_dir = dir.path().join("corrupt_hub");
@@ -1421,10 +1646,12 @@ fn config_hub_concurrent_readers_and_writers() {
                 let net_rx = reader_hub.subscribe_network();
                 let venues_rx = reader_hub.subscribe_venues();
                 let pinned_rx = reader_hub.subscribe_pinned_markets();
+                let audio_rx = reader_hub.subscribe_audio();
                 let mut last_net_gen = 0u64;
                 let mut last_venues_gen = 0u64;
                 let mut last_lb_cred_gen = 0u64;
                 let mut last_pinned_gen = 0u64;
+                let mut last_audio_gen = 0u64;
                 while !reader_done.load(Ordering::Acquire) {
                     let snapshot = reader_hub.current();
                     assert!(snapshot.validate().is_ok());
@@ -1442,6 +1669,11 @@ fn config_hub_concurrent_readers_and_writers() {
                     let pinned_gen = pinned_rx.borrow().generation;
                     assert!(pinned_gen >= last_pinned_gen);
                     last_pinned_gen = pinned_gen;
+
+                    let audio_snap = audio_rx.borrow().clone();
+                    assert!(audio_snap.generation >= last_audio_gen);
+                    assert!(audio_snap.settings.validate().is_ok());
+                    last_audio_gen = audio_snap.generation;
                     std::thread::yield_now();
                 }
             });
@@ -1456,6 +1688,8 @@ fn config_hub_concurrent_readers_and_writers() {
                 cfg.network.upsert_proxy(name.clone(), proxy)?;
                 cfg.network.default_route = ProxyRoute::Named { name };
                 cfg.venues.longbridge_has_credentials = step % 3 == 0;
+                cfg.audio.master_volume = (step % 101) as u8;
+                cfg.audio.muted = step % 4 == 0;
                 Ok(())
             })
             .unwrap();
@@ -1833,6 +2067,82 @@ proptest! {
                 _ => unreachable!(),
             }
         }
+    }
+
+    #[test]
+    fn proptest_audio_settings_volume_bounds(
+        muted in any::<bool>(),
+        master_volume in any::<u8>(),
+        alerts_volume in any::<u8>(),
+        ui_volume in any::<u8>(),
+    ) {
+        let settings = AudioSettings {
+            muted,
+            master_volume,
+            alerts_volume,
+            ui_volume,
+            cue_overrides: BTreeMap::new(),
+        };
+        let res = settings.validate();
+        if master_volume > 100 {
+            let is_master_err = matches!(
+                res,
+                Err(ConfigError::InvalidAudioVolume {
+                    field: "master_volume",
+                    value,
+                }) if value == master_volume
+            );
+            prop_assert!(is_master_err);
+        } else if alerts_volume > 100 {
+            let is_alerts_err = matches!(
+                res,
+                Err(ConfigError::InvalidAudioVolume {
+                    field: "alerts_volume",
+                    value,
+                }) if value == alerts_volume
+            );
+            prop_assert!(is_alerts_err);
+        } else if ui_volume > 100 {
+            let is_ui_err = matches!(
+                res,
+                Err(ConfigError::InvalidAudioVolume {
+                    field: "ui_volume",
+                    value,
+                }) if value == ui_volume
+            );
+            prop_assert!(is_ui_err);
+        } else {
+            prop_assert!(res.is_ok());
+        }
+    }
+
+    #[test]
+    fn proptest_audio_settings_cue_override_validation(
+        cue_id in "[ \\t\\na-z0-9._-]{0,16}",
+        preset_id in "[ \\t\\na-z0-9_-]{0,16}",
+    ) {
+        let mut settings = AudioSettings::default();
+        settings
+            .cue_overrides
+            .insert(SmolStr::new(&cue_id), SmolStr::new(&preset_id));
+        let expected_valid = !cue_id.trim().is_empty() && !preset_id.trim().is_empty();
+        let res = settings.validate();
+        prop_assert_eq!(res.is_ok(), expected_valid);
+        if !expected_valid {
+            let is_cue_err = matches!(
+                res,
+                Err(ConfigError::InvalidAudioCueOverride { cue_id: err_cue }) if err_cue == cue_id
+            );
+            prop_assert!(is_cue_err);
+        }
+    }
+
+    #[test]
+    fn proptest_audio_settings_json_roundtrip(audio in arb_audio_settings()) {
+        prop_assert!(audio.validate().is_ok());
+        let json = serde_json::to_string(&audio).unwrap();
+        let decoded: AudioSettings = serde_json::from_str(&json).unwrap();
+        prop_assert_eq!(decoded, audio);
     }
 
     #[test]

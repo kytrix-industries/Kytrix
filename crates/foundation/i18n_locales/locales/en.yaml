@@ -1705,6 +1705,20 @@ settings_ui:
     translation:
       title: Translation
   appearance:
+    audio:
+      alerts_volume: Alert sounds
+      description: Configure audio alerts, interface feedback, and output volume
+      master_volume: Master volume
+      mute: Mute all sounds
+      mute_description: Silence all widget alerts and interface sound effects
+      muted_status: Muted
+      preview_tooltip: Preview sound
+      reset_all: Reset All
+      reset_default_tooltip: Reset to default
+      title: Sound & Volume
+      ui_volume: Interface sounds
+      widget_sounds_description: Customize the sound preset for each widget notification cue
+      widget_sounds_title: Widget Sound Effects
     language: Language
     language_description: Choose the display language
     language_en: English
@@ -2034,3 +2048,24 @@ shell:
     resume: Resume
     downloading: "Downloading %{percent}% (%{speed})"
     paused: "Paused %{percent}%"
+
+audio:
+  cue:
+    calendar_live_release: Live Data Release
+    calendar_pre_release: Pre-Release Countdown
+    liq_long: Long Liquidation
+    liq_long_whale: Long Whale Liquidation
+    liq_short: Short Liquidation
+    liq_short_whale: Short Whale Liquidation
+    news_alert: Breaking News Alert
+  preset:
+    crystal_ping: Crystal Ping
+    deep_gong: Deep Gong
+    glass_drop: Glass Drop
+    liq_long: Long Liquidation
+    liq_long_whale: Long Whale Alert
+    liq_short: Short Liquidation
+    liq_short_whale: Short Whale Alert
+    marimba_double: Marimba Double
+    news_chime: News Chime
+    sonar_pulse: Sonar Pulse

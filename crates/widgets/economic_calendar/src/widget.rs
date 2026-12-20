@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use audio::hub::AudioHub;
 use data_core::time::UnixMillis;
 use i18n::locale::Locale;
 use kytrix_model::{
@@ -34,7 +35,7 @@ use crate::{
     format::format_clipboard_summary,
     inspector::{InspectorAction, ModalInspectorDom},
     service::{CalendarRpcOutput, CalendarService, CalendarStreamEvent, EconomicCalendarError},
-    sound::{CalendarSoundPlayer, CalendarTone, RodioCalendarSoundPlayer},
+    sound::{CalendarTone, ECONOMIC_CALENDAR_SOUND_CUES},
     view::{
         CalRenderCounters, EconomicCalendarView, INSPECTOR_DOCK_BREAKPOINT_PX, ViewAction,
         bump_detail_fetch, bump_range_fetch, cal_render_counters, reset_cal_render_counters,
@@ -69,7 +70,7 @@ pub struct EconomicCalendarWidget {
     alert_engine: AlertEngine,
     flash_tracker: CalendarFlashTracker,
     clock: Arc<dyn CalendarClock>,
-    sound: Arc<dyn CalendarSoundPlayer>,
+    audio: Option<Arc<AudioHub>>,
     data_source: Option<Arc<dyn KytrixDataSource>>,
     service: Option<CalendarService>,
     account_id: Option<SmolStr>,
@@ -681,9 +682,8 @@ impl EconomicCalendarWidget {
     }
 
     fn play_sound_tone(&self, tone: CalendarTone) {
-        match tone {
-            CalendarTone::PreRelease => self.sound.play_pre_release(),
-            CalendarTone::LiveRelease => self.sound.play_live_release(),
+        if let Some(audio) = &self.audio {
+            let _ = audio.play_cue(tone.cue_id().as_str());
         }
     }
 
@@ -1576,17 +1576,15 @@ impl Widget for EconomicCalendarWidget {
         EconomicCalendarConfig::SCHEMA_VERSION,
     )
     .with_description("widget.descriptions.economic_calendar")
-    .with_min_size(320.0, 200.0);
+    .with_min_size(320.0, 200.0)
+    .with_sound_cues(ECONOMIC_CALENDAR_SOUND_CUES);
 
     fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
         let clock: Arc<dyn CalendarClock> = ctx
             .host
             .service::<dyn CalendarClock>()
             .unwrap_or_else(|| Arc::new(SystemCalendarClock));
-        let sound: Arc<dyn CalendarSoundPlayer> = ctx
-            .host
-            .service::<dyn CalendarSoundPlayer>()
-            .unwrap_or_else(|| Arc::new(RodioCalendarSoundPlayer::new()));
+        let audio = ctx.host.audio();
 
         let account_id = ctx.host.account.current();
         let last_account_gen = ctx.host.account.generation();
@@ -1674,7 +1672,7 @@ impl Widget for EconomicCalendarWidget {
             alert_engine: AlertEngine::new(),
             flash_tracker: CalendarFlashTracker::new(),
             clock,
-            sound,
+            audio,
             data_source: None,
             service: None,
             account_id,

@@ -1,6 +1,6 @@
 use std::{cell::Cell, hint::black_box, rc::Rc, sync::Arc, time::Instant};
 
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 use ui::{
     animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
     app::{App, Window},
@@ -11,8 +11,9 @@ use ui::{
         navigation::ScrollArea,
         scrollbar::OverlayScrollbar,
         select::{MultiCombobox, SelectOption},
+        slider::Slider,
     },
-    event::{InputKind, KeyCode, Modifiers, ScrollDelta, ScrollPhase},
+    event::{InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     finance::{
         data_grid::{DataGrid, DataGridModel, DataGridRowKind, GridColumn},
         numeric::NumericText,
@@ -694,6 +695,77 @@ fn main() {
         headless
             .trim_idle_resources(bl_win)
             .expect("trim bl resources");
+    }
+
+    {
+        let sl_win = headless
+            .create_window(
+                "perf-slider-drag",
+                LogicalSize::new(px(640.0), px(360.0)),
+                ScaleFactor::ONE,
+            )
+            .expect("slider perf window");
+        let slider = {
+            let w = headless.window_mut(sl_win).expect("w");
+            let mut ctx = UiContext::new(w, Theme::dark());
+            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            Slider::new(0.0, 100.0, 25.0)
+                .step(1.0)
+                .width(px(280.0))
+                .label("Master")
+                .value_text(|v| format_smolstr!("{v:.0}%"))
+                .mount_with(&mut ctx, root, |v| {
+                    black_box(v);
+                })
+        };
+        let _ = headless.step_window(sl_win, 16.0).expect("slider init");
+        let track_r = headless
+            .window(sl_win)
+            .expect("w")
+            .node_screen_rect(slider.track());
+        let hit_r = headless
+            .window(sl_win)
+            .expect("w")
+            .node_screen_rect(slider.hit_node());
+        let y = hit_r.center().y.0;
+        let x0 = track_r.origin.x.0 + 4.0;
+        let span = (track_r.size.width.0 - 8.0).max(1.0);
+        headless.inject_input(
+            sl_win,
+            InputKind::PointerDown {
+                position: LogicalPoint::new(px(x0), px(y)),
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let _ = headless.step_window(sl_win, 16.0).expect("slider down");
+        let mut drag_seq = 0u64;
+        suite.measure_us("ui_slider_drag_step_us", 3, 25, 10_000.0, || {
+            drag_seq = drag_seq.wrapping_add(1);
+            let frac = ((drag_seq % 97) as f32) / 96.0;
+            headless.inject_input(
+                sl_win,
+                InputKind::PointerMove {
+                    position: LogicalPoint::new(px(x0 + span * frac), px(y)),
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let o = headless
+                .step_window(sl_win, 16.0)
+                .expect("slider drag step");
+            black_box(o.did_paint);
+        });
+        headless.inject_input(
+            sl_win,
+            InputKind::PointerUp {
+                position: LogicalPoint::new(px(x0), px(y)),
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        headless
+            .trim_idle_resources(sl_win)
+            .expect("trim slider resources");
     }
 
     suite.measure_us("font_targeted_first_shape_us", 1, 15, 5_000.0, || {

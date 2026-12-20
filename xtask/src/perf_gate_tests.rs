@@ -40,10 +40,11 @@ fn sample_report(profile: &str, metrics: Vec<PerfMetricSample>) -> PerfGateRepor
 }
 
 #[test]
-fn perf_gate_packages_includes_all_thirteen_crates() {
+fn perf_gate_packages_includes_all_fourteen_crates() {
     assert_eq!(
         PERF_GATE_PACKAGES,
         [
+            "audio",
             "ui",
             "widget",
             "widget_candlestick",

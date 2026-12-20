@@ -1,6 +1,9 @@
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 
 use ahash::{AHashMap, AHashSet};
+use arc_swap::ArcSwap;
+use audio::hub::AudioHub;
+use data_core::decimal::Decimal;
 use i18n::t;
 use market_model::{
     instrument::{ListingKey, QuantityKind},
@@ -45,10 +48,7 @@ use crate::{
         format_order_base_qty, format_order_price, format_raw_contracts, format_route_failures,
         format_time_ms, format_usd_notional_exact,
     },
-    sound::{
-        AlertToneKind, CascadeSoundThrottle, DefaultLiquidationsSoundPlayer,
-        LiquidationsSoundPlayer, LiquidationsSoundPlayerHandle,
-    },
+    sound::{LIQUIDATIONS_SOUND_CUES, LiquidationAudioFilter, ListingAudioMeta},
     stream::{LiquidationsError, LiquidationsStreamEvent, LiquidationsStreamService},
     symbol_picker::{SymbolPickerAction, SymbolPickerModal},
     view::{
@@ -82,9 +82,8 @@ pub struct LiquidationsWidget {
     catalog: Option<Arc<dyn CatalogReader>>,
     market: Option<Arc<dyn MarketDataSource>>,
     service: Option<LiquidationsStreamService>,
-    sound_handle: Option<Arc<LiquidationsSoundPlayerHandle>>,
-    default_sound: DefaultLiquidationsSoundPlayer,
-    sound_throttle: CascadeSoundThrottle,
+    audio: Option<Arc<AudioHub>>,
+    audio_filter: Arc<ArcSwap<LiquidationAudioFilter>>,
     routes: AHashMap<VenueRoute, TrackedRoute>,
     has_loaded_routes: bool,
     has_catalog_entries: bool,
@@ -356,8 +355,9 @@ impl LiquidationsWidget {
         if self.market.is_none() {
             self.market = ctx.host.service::<dyn MarketDataSource>();
         }
-        if self.sound_handle.is_none() {
-            self.sound_handle = ctx.host.service::<LiquidationsSoundPlayerHandle>();
+        let had_audio = self.audio.is_some();
+        if self.audio.is_none() {
+            self.audio = ctx.host.audio();
         }
         if self.service.is_none()
             && let Some(market) = &self.market
@@ -366,8 +366,20 @@ impl LiquidationsWidget {
                 Arc::clone(market),
                 ctx.host.runtime.clone(),
                 ctx.host.dispatcher.clone(),
+                self.audio.clone(),
+                Arc::clone(&self.audio_filter),
             ));
+        } else if !had_audio
+            && self.audio.is_some()
+            && let Some(service) = &self.service
+        {
+            service.set_audio(self.audio.clone());
         }
+    }
+
+    fn sync_audio_filter(&self) {
+        self.audio_filter
+            .store(Arc::new(build_audio_filter(&self.config, &self.engine)));
     }
 
     fn reconcile_catalog(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -384,6 +396,7 @@ impl LiquidationsWidget {
 
         let snapshot = catalog.snapshot();
         let _ = self.engine.reconcile_catalog(&snapshot);
+        self.sync_audio_filter();
         let discovered = discover_force_order_routes(&snapshot);
         self.has_loaded_routes = !discovered.is_empty();
         self.has_catalog_entries = discovered
@@ -890,41 +903,6 @@ impl LiquidationsWidget {
         }
     }
 
-    fn maybe_play_batch_audio(&mut self) {
-        if !self.config.audio_enabled || self.audio_candidates_scratch.is_empty() {
-            return;
-        }
-        let min_usd = self.config.audio_min_notional.threshold_f64();
-        let mut best: Option<AudioCandidate> = None;
-        for &cand in &self.audio_candidates_scratch {
-            if cand.notional_f64 < min_usd {
-                continue;
-            }
-            let replace = match best {
-                None => true,
-                Some(prev) => {
-                    cand.tier > prev.tier
-                        || (cand.tier == prev.tier && cand.notional_f64 > prev.notional_f64)
-                }
-            };
-            if replace {
-                best = Some(cand);
-            }
-        }
-        let Some(chosen) = best else {
-            return;
-        };
-        let tone = AlertToneKind::from_order(chosen.position_side, chosen.tier);
-        let now = Instant::now();
-        if self.sound_throttle.allows(now, tone) {
-            if let Some(handle) = &self.sound_handle {
-                handle.play(tone);
-            } else {
-                self.default_sound.play(tone);
-            }
-        }
-    }
-
     fn drain_stream_batch(&mut self, frame_s: f64) -> (bool, bool, bool) {
         let Some(service) = self.service.as_mut() else {
             return (false, false, false);
@@ -986,7 +964,6 @@ impl LiquidationsWidget {
             &mut self.flash_candidates_scratch,
             &mut self.audio_candidates_scratch,
         );
-        self.maybe_play_batch_audio();
 
         if outcome.changed {
             let p_cap = self.last_primary_cap.max(1);
@@ -1038,7 +1015,8 @@ impl Widget for LiquidationsWidget {
     )
     .with_description("widget.descriptions.liquidations")
     .with_instrument_role(InstrumentRole::None)
-    .with_min_size(320.0, 220.0);
+    .with_min_size(320.0, 220.0)
+    .with_sound_cues(LIQUIDATIONS_SOUND_CUES);
 
     fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
         let mut config = init.config;
@@ -1061,12 +1039,15 @@ impl Widget for LiquidationsWidget {
 
         let catalog = ctx.host.service::<dyn CatalogReader>();
         let market = ctx.host.service::<dyn MarketDataSource>();
-        let sound_handle = ctx.host.service::<LiquidationsSoundPlayerHandle>();
+        let audio = ctx.host.audio();
+        let audio_filter = Arc::new(ArcSwap::from_pointee(build_audio_filter(&config, &engine)));
         let service = market.as_ref().map(|source| {
             LiquidationsStreamService::new(
                 Arc::clone(source),
                 ctx.host.runtime.clone(),
                 ctx.host.dispatcher.clone(),
+                audio.clone(),
+                Arc::clone(&audio_filter),
             )
         });
 
@@ -1092,9 +1073,8 @@ impl Widget for LiquidationsWidget {
             catalog,
             market,
             service,
-            sound_handle,
-            default_sound: DefaultLiquidationsSoundPlayer::new(),
-            sound_throttle: CascadeSoundThrottle::new(),
+            audio,
+            audio_filter,
             routes: AHashMap::with_capacity(4),
             has_loaded_routes: false,
             has_catalog_entries: false,
@@ -1136,7 +1116,7 @@ impl Widget for LiquidationsWidget {
 
     fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
         let mut catalog_dirty = false;
-        if self.catalog.is_none() || self.market.is_none() || self.sound_handle.is_none() {
+        if self.catalog.is_none() || self.market.is_none() || self.audio.is_none() {
             let had_core = self.catalog.is_some() && self.market.is_some();
             self.ensure_services(ctx);
             if !had_core && self.catalog.is_some() && self.market.is_some() {
@@ -1230,6 +1210,7 @@ impl Widget for LiquidationsWidget {
                                 self.flash.clear_gates();
                                 body_dirty = true;
                             }
+                            self.sync_audio_filter();
                             filter_bar_dirty = true;
                         }
                         hover_dirty = true;
@@ -1253,6 +1234,7 @@ impl Widget for LiquidationsWidget {
                     if self.config.display_mode != mode {
                         self.config.display_mode = mode;
                         ctx.mark_config_dirty();
+                        self.sync_audio_filter();
                         self.reset_all_scrolls();
                         self.flash.clear_gates();
                         self.context_menu_target = None;
@@ -1285,7 +1267,10 @@ impl Widget for LiquidationsWidget {
                 }
                 ViewAction::ToggleAudioEnabled => {
                     self.config.audio_enabled = !self.config.audio_enabled;
-                    self.sound_throttle.reset();
+                    self.sync_audio_filter();
+                    if let Some(service) = &self.service {
+                        service.reset_audio_throttle();
+                    }
                     ctx.mark_config_dirty();
                     self.view.sync_audio_button(
                         ctx.ui.window,
@@ -1304,6 +1289,7 @@ impl Widget for LiquidationsWidget {
                 ViewAction::SelectAudioThreshold(threshold) => {
                     if self.config.audio_min_notional != threshold {
                         self.config.audio_min_notional = threshold;
+                        self.sync_audio_filter();
                         ctx.mark_config_dirty();
                     }
                     self.view.sync_open_audio_popup(
@@ -1371,6 +1357,7 @@ impl Widget for LiquidationsWidget {
                             body_dirty = true;
                         }
                         let _ = self.sync_surface_status(ctx);
+                        self.sync_audio_filter();
                         filter_bar_dirty = true;
                     }
                     self.sync_open_filter_popover(ctx);
@@ -1385,6 +1372,7 @@ impl Widget for LiquidationsWidget {
                             &self.config.selected_symbols,
                             self.config.min_notional,
                         );
+                        self.sync_audio_filter();
                         self.reset_all_scrolls();
                         self.flash.clear_gates();
                         self.sync_open_filter_popover(ctx);
@@ -1403,6 +1391,7 @@ impl Widget for LiquidationsWidget {
                             &self.config.selected_symbols,
                             self.config.min_notional,
                         );
+                        self.sync_audio_filter();
                         self.reset_all_scrolls();
                         self.flash.clear_gates();
                         self.sync_open_filter_popover(ctx);
@@ -1422,6 +1411,7 @@ impl Widget for LiquidationsWidget {
                             &self.config.selected_symbols,
                             self.config.min_notional,
                         );
+                        self.sync_audio_filter();
                         self.reset_all_scrolls();
                         self.flash.clear_gates();
                         self.sync_open_filter_popover(ctx);
@@ -1598,6 +1588,7 @@ impl Widget for LiquidationsWidget {
                             &self.config.selected_symbols,
                             self.config.min_notional,
                         );
+                        self.sync_audio_filter();
                         self.reset_all_scrolls();
                         self.flash.clear_gates();
                         filter_bar_dirty = true;
@@ -1622,6 +1613,7 @@ impl Widget for LiquidationsWidget {
                             &self.config.selected_symbols,
                             self.config.min_notional,
                         );
+                        self.sync_audio_filter();
                         self.reset_all_scrolls();
                         self.flash.clear_gates();
                         filter_bar_dirty = true;
@@ -1646,6 +1638,7 @@ impl Widget for LiquidationsWidget {
                         self.config.min_notional = MinNotionalFilter::All;
                         ctx.mark_config_dirty();
                         let _ = self.engine.apply_filters(&[], &[], MinNotionalFilter::All);
+                        self.sync_audio_filter();
                         self.reset_all_scrolls();
                         self.flash.clear_gates();
                         filter_bar_dirty = true;
@@ -1828,6 +1821,40 @@ impl Widget for LiquidationsWidget {
         self.hover_card.unmount(ctx.ui.window);
         ctx.ui.clear_children(self.header_slot);
         ctx.ui.clear_children(self.body_slot);
+    }
+}
+
+fn build_audio_filter(
+    config: &LiquidationsConfig,
+    engine: &LiquidationsEngine,
+) -> LiquidationAudioFilter {
+    let mut selected_symbols = AHashSet::with_capacity(config.selected_symbols.len());
+    for sym in &config.selected_symbols {
+        let trimmed = sym.trim();
+        if !trimmed.is_empty() {
+            selected_symbols.insert(SmolStr::new(trimmed));
+        }
+    }
+    let mut listing_meta = AHashMap::with_capacity(engine.listings().len());
+    for listing in engine.listings() {
+        listing_meta.insert(
+            listing.key.clone(),
+            ListingAudioMeta {
+                quantity_kind: listing.quantity_kind,
+                contract_size: listing.contract_size.unwrap_or(Decimal::ONE),
+                is_inverse: listing.is_inverse,
+                base_symbol: listing.unified_symbol.clone(),
+            },
+        );
+    }
+    LiquidationAudioFilter {
+        audio_enabled: config.audio_enabled,
+        min_notional_usd: config.min_notional.threshold_f64(),
+        audio_min_notional_usd: config.audio_min_notional.threshold_f64(),
+        side_filter: config.display_mode.side_filter(),
+        venue_mask: effective_filter_mask(&config.selected_venues),
+        selected_symbols,
+        listing_meta,
     }
 }
 

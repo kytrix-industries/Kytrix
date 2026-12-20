@@ -1,6 +1,8 @@
-use std::{collections::VecDeque, sync::Arc};
+use std::{collections::VecDeque, sync::Arc, time::Instant};
 
 use ahash::{AHashMap, AHashSet};
+use arc_swap::ArcSwap;
+use audio::hub::AudioHub;
 use data_core::{
     error::LocalizedError as _,
     stream::{StreamCloseReason, StreamEvent, StreamState},
@@ -21,7 +23,11 @@ use widget::{
     status::{FailureSpec, LocalizedText},
 };
 
-use crate::format::{route_display_label, venue_display_name};
+use crate::{
+    engine::WHALE_FIXED_USD,
+    format::{route_display_label, venue_display_name},
+    sound::{AlertToneKind, CascadeSoundThrottle, LiquidationAudioFilter},
+};
 
 const CHANNEL_CAPACITY: usize = 2_048;
 const PER_ROUTE_QUEUE_CAPACITY: usize = 128;
@@ -129,12 +135,19 @@ enum StreamCommand {
     StopRoute {
         route: VenueRoute,
     },
+    SetAudio(Option<Arc<AudioHub>>),
+    ResetAudioThrottle,
 }
 
 struct RouteReceiver {
     route: VenueRoute,
     generation: u64,
     rx: mpsc::Receiver<RouteWorkerMessage>,
+}
+
+struct ActiveRouteWorker {
+    generation: u64,
+    cancel: CancellationToken,
 }
 
 pub struct LiquidationsStreamService {
@@ -144,14 +157,27 @@ pub struct LiquidationsStreamService {
 }
 
 impl LiquidationsStreamService {
-    pub fn new(market: Arc<dyn MarketDataSource>, runtime: Handle, dispatcher: Dispatcher) -> Self {
+    pub fn new(
+        market: Arc<dyn MarketDataSource>,
+        runtime: Handle,
+        dispatcher: Dispatcher,
+        audio: Option<Arc<AudioHub>>,
+        audio_filter: Arc<ArcSwap<LiquidationAudioFilter>>,
+    ) -> Self {
         let channel = WidgetChannel::new(CHANNEL_CAPACITY, dispatcher);
         let sender = channel.sender();
         let (commands, command_rx) = mpsc::unbounded_channel();
         let root_token = CancellationToken::new();
         let supervisor_token = root_token.clone();
 
-        runtime.spawn(run_supervisor(market, command_rx, sender, supervisor_token));
+        runtime.spawn(run_supervisor(
+            market,
+            command_rx,
+            sender,
+            audio,
+            audio_filter,
+            supervisor_token,
+        ));
 
         Self {
             channel,
@@ -179,6 +205,14 @@ impl LiquidationsStreamService {
         });
     }
 
+    pub fn set_audio(&self, audio: Option<Arc<AudioHub>>) {
+        let _ = self.commands.send(StreamCommand::SetAudio(audio));
+    }
+
+    pub fn reset_audio_throttle(&self) {
+        let _ = self.commands.send(StreamCommand::ResetAudioThrottle);
+    }
+
     pub fn drain_events(&mut self, out: &mut Vec<LiquidationsStreamEvent>) {
         out.clear();
         out.extend(self.channel.drain_events());
@@ -200,11 +234,14 @@ async fn run_supervisor(
     market: Arc<dyn MarketDataSource>,
     mut command_rx: mpsc::UnboundedReceiver<StreamCommand>,
     sender: ChannelSender<LiquidationsStreamEvent>,
+    mut audio: Option<Arc<AudioHub>>,
+    audio_filter: Arc<ArcSwap<LiquidationAudioFilter>>,
     root_token: CancellationToken,
 ) {
-    let mut workers: AHashMap<VenueRoute, CancellationToken> = AHashMap::with_capacity(4);
+    let mut workers: AHashMap<VenueRoute, ActiveRouteWorker> = AHashMap::with_capacity(4);
     let mut queues: VecDeque<RouteReceiver> = VecDeque::with_capacity(4);
     let mut join_set: JoinSet<()> = JoinSet::new();
+    let mut audio_throttle = CascadeSoundThrottle::new();
 
     loop {
         tokio::select! {
@@ -223,7 +260,13 @@ async fn run_supervisor(
                         stop_worker(&mut workers, &mut queues, &route);
                         let token = root_token.child_token();
                         let (tx, rx) = mpsc::channel(PER_ROUTE_QUEUE_CAPACITY);
-                        workers.insert(route.clone(), token.clone());
+                        workers.insert(
+                            route.clone(),
+                            ActiveRouteWorker {
+                                generation,
+                                cancel: token.clone(),
+                            },
+                        );
                         queues.push_back(RouteReceiver {
                             route: route.clone(),
                             generation,
@@ -237,6 +280,12 @@ async fn run_supervisor(
                     Some(StreamCommand::StopRoute { route }) => {
                         stop_worker(&mut workers, &mut queues, &route);
                     }
+                    Some(StreamCommand::SetAudio(next_audio)) => {
+                        audio = next_audio;
+                    }
+                    Some(StreamCommand::ResetAudioThrottle) => {
+                        audio_throttle.reset();
+                    }
                     None => {
                         cancel_all_workers(&mut workers, &mut queues, &mut join_set).await;
                         break;
@@ -248,15 +297,34 @@ async fn run_supervisor(
                 let Some(msg) = maybe_msg else {
                     continue;
                 };
+                if !workers
+                    .get(&route)
+                    .is_some_and(|worker| worker.generation == generation)
+                {
+                    continue;
+                }
                 let event = match msg {
                     RouteWorkerMessage::Connected => {
                         LiquidationsStreamEvent::RouteConnected { route, generation }
                     }
-                    RouteWorkerMessage::Order(order) => LiquidationsStreamEvent::Order {
-                        route,
-                        generation,
-                        order,
-                    },
+                    RouteWorkerMessage::Order(order) => {
+                        if let Some(audio_hub) = &audio {
+                            let filter = audio_filter.load();
+                            if let Some(notional_usd) = filter.matches_notional(&order) {
+                                let is_whale = notional_usd >= WHALE_FIXED_USD;
+                                let tone =
+                                    AlertToneKind::from_side_whale(order.position_side, is_whale);
+                                if audio_throttle.allows(Instant::now(), tone) {
+                                    let _ = audio_hub.play_cue(tone.cue_id().as_str());
+                                }
+                            }
+                        }
+                        LiquidationsStreamEvent::Order {
+                            route,
+                            generation,
+                            order,
+                        }
+                    }
                     RouteWorkerMessage::Failed(error) => {
                         workers.remove(&route);
                         LiquidationsStreamEvent::RouteFailed {
@@ -276,23 +344,23 @@ async fn run_supervisor(
 }
 
 fn stop_worker(
-    workers: &mut AHashMap<VenueRoute, CancellationToken>,
+    workers: &mut AHashMap<VenueRoute, ActiveRouteWorker>,
     queues: &mut VecDeque<RouteReceiver>,
     route: &VenueRoute,
 ) {
     if let Some(prev) = workers.remove(route) {
-        prev.cancel();
+        prev.cancel.cancel();
     }
     queues.retain(|entry| &entry.route != route);
 }
 
 async fn cancel_all_workers(
-    workers: &mut AHashMap<VenueRoute, CancellationToken>,
+    workers: &mut AHashMap<VenueRoute, ActiveRouteWorker>,
     queues: &mut VecDeque<RouteReceiver>,
     join_set: &mut JoinSet<()>,
 ) {
-    for (_, token) in workers.drain() {
-        token.cancel();
+    for (_, worker) in workers.drain() {
+        worker.cancel.cancel();
     }
     queues.clear();
     join_set.abort_all();

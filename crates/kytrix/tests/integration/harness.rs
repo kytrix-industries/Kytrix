@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use audio::hub::AudioHub;
 use config::{
     error::SecretError,
     hub::ConfigHub,
@@ -22,7 +23,11 @@ use data_core::{
 };
 use jiff::{Timestamp, tz::TimeZone};
 use kytrix::{
-    app::{ai_runtime::SwappableLocalTranslator, services::ShellServices, shell::ShellApp},
+    app::{
+        ai_runtime::SwappableLocalTranslator,
+        services::{ShellServices, audio_policy_from_settings},
+        shell::ShellApp,
+    },
     updater::{
         controller::UpdaterController,
         install::{InstallError, InstallerBackend},
@@ -40,6 +45,7 @@ use market_model::{
     venue::{CapabilityId, CapabilitySet, VenueId, VenueRoute},
 };
 use parking_lot::Mutex;
+use platform_audio::api::{AudioOutputBackend, MemoryAudioBackend, MemoryAudioController};
 use semver::Version;
 use smol_str::{SmolStr, format_smolstr};
 use tempfile::TempDir;
@@ -319,6 +325,7 @@ pub struct TestHarness {
     pub secrets: Arc<FaultySecretStore>,
     pub downloads: Arc<FakeDownloadManager>,
     pub installer: Arc<FakeInstallerBackend>,
+    pub audio: MemoryAudioController,
     pub market_ws_tx: watch::Sender<Arc<[data_core::ws_metrics::WsConnectionMetrics]>>,
     pub kytrix_ws_tx: watch::Sender<Option<data_core::ws_metrics::WsConnectionMetrics>>,
     clock: Arc<Mutex<Timestamp>>,
@@ -436,6 +443,25 @@ impl TestHarness {
             Arc::clone(&installer) as Arc<dyn InstallerBackend>,
         );
         let ai_translator = SwappableLocalTranslator::new(handle.clone());
+        let audio_backend = Arc::new(MemoryAudioBackend::new());
+        let audio_ctrl = audio_backend.controller();
+        let audio = Arc::new(
+            AudioHub::new(
+                audio_backend as Arc<dyn AudioOutputBackend>,
+                Vec::new(),
+                audio_policy_from_settings(&config.current().audio),
+            )
+            .expect("audio hub")
+            .with_cue_recording(),
+        );
+        let audio_sync = Arc::clone(&audio);
+        let mut audio_rx = config.subscribe_audio();
+        handle.spawn(async move {
+            while audio_rx.changed().await.is_ok() {
+                let snap = audio_rx.borrow_and_update().clone();
+                audio_sync.apply_policy(&audio_policy_from_settings(&snap.settings));
+            }
+        });
         let (market_ws_tx, market_ws_metrics) = watch::channel(Arc::from(Vec::<
             data_core::ws_metrics::WsConnectionMetrics,
         >::new()));
@@ -468,6 +494,7 @@ impl TestHarness {
             downloads: Arc::clone(&downloads) as Arc<dyn DownloadManager>,
             updater,
             ai_translator,
+            audio,
             market_ws_metrics,
             kytrix_ws_metrics,
         };
@@ -499,6 +526,7 @@ impl TestHarness {
             secrets,
             downloads,
             installer,
+            audio: audio_ctrl,
             market_ws_tx,
             kytrix_ws_tx,
             clock,

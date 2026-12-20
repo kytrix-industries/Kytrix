@@ -21,18 +21,22 @@ use kytrix_model::session::{
     AccountIdentity, AuthSessionState, LinkedIdentity, OAuthProvider, PlanCode, PlanFeatures,
     SessionEntitlements,
 };
+use platform_audio::api::RenderStatus;
 use semver::Version;
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 use transport::proxy::router::{ProxyRule, RouteKey};
 use ui::{
-    math::{LogicalSize, ScaleFactor, px},
+    event::KeyCode,
+    math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     theme::MarketColorScheme as KitMarketColorScheme,
-    tree::NodeId,
+    tree::{FocusPolicy, NodeId},
 };
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::harness::{TestHarness, find_visible_button_by_text, is_descendant};
+use crate::harness::{
+    TestHarness, find_node_by_a11y_label, find_visible_button_by_text, is_descendant,
+};
 
 #[test]
 fn settings_search_live_theme_proxy_venues_and_account() {
@@ -972,4 +976,648 @@ fn password_only_proxy_save_bumps_network_secrets_and_propagates_to_router() {
         }
         other => panic!("expected http proxy, got {other:?}"),
     }
+}
+
+fn scroll_detail_node_into_view(h: &mut TestHarness, target: NodeId) {
+    let detail_pane = settings_detail_pane(h);
+    let scroll_vp = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let scroll_outer = win.children(detail_pane)[0];
+        win.first_child(scroll_outer).expect("body scroll")
+    };
+    let (vp_top, vp_bot, tgt_top, tgt_bot, cur_y) = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let vp_rect = win.node_screen_rect(scroll_vp);
+        let tgt_rect = win.node_screen_rect(target);
+        (
+            vp_rect.origin.y.0,
+            vp_rect.origin.y.0 + vp_rect.size.height.0,
+            tgt_rect.origin.y.0,
+            tgt_rect.origin.y.0 + tgt_rect.size.height.0,
+            win.scroll_offset(scroll_vp).y.0,
+        )
+    };
+    let next_y = if tgt_bot > vp_bot - 8.0 {
+        (cur_y + (tgt_bot - vp_bot) + 24.0).max(0.0)
+    } else if tgt_top < vp_top + 8.0 {
+        (cur_y - (vp_top - tgt_top) - 24.0).max(0.0)
+    } else {
+        cur_y
+    };
+    if (next_y - cur_y).abs() > 0.5 {
+        let win = h.headless.window_mut(h.win_id).expect("win");
+        let _ = win.set_scroll_offset(scroll_vp, LogicalPoint::new(px(0.0), px(next_y)));
+        h.step_ms(16.0);
+    }
+}
+
+fn click_screen_node(h: &mut TestHarness, node: NodeId) {
+    let r = h
+        .headless
+        .window(h.win_id)
+        .expect("win")
+        .node_screen_rect(node);
+    h.click_point(LogicalPoint::new(
+        px(r.origin.x.0 + r.size.width.0 * 0.5),
+        px(r.origin.y.0 + r.size.height.0 * 0.5),
+    ));
+}
+
+fn find_visible_node_by_role_and_label(
+    win: &ui::app::Window,
+    root: NodeId,
+    role: accesskit::Role,
+    label: &str,
+) -> Option<NodeId> {
+    widget::headless::assertions::dom_nodes(win)
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && n.a11y_role == Some(role)
+                && n.a11y_label.as_deref() == Some(label)
+                && is_descendant(win, n.id, root)
+        })
+        .map(|n| n.id)
+}
+
+fn select_cue_preset_via_ui(
+    h: &mut TestHarness,
+    modal_id: NodeId,
+    current_label: &str,
+    target_label: &str,
+) {
+    let select_node = {
+        let win = h.headless.window(h.win_id).expect("win");
+        find_visible_interactive_by_label(win, modal_id, current_label).expect("cue select")
+    };
+    scroll_detail_node_into_view(h, select_node);
+    click_screen_node(h, select_node);
+    h.step_ms(16.0);
+
+    let opt_node = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let popup = win.top_popup_root().expect("select popup");
+        find_visible_interactive_by_label(win, popup, target_label).expect("preset option")
+    };
+    click_screen_node(h, opt_node);
+    h.step_ms(16.0);
+    h.step_ms(16.0);
+}
+
+#[test]
+fn audio_settings_search_en_and_zh() {
+    let store = i18n_locales::catalog::embedded();
+    let tr_en = Translate::new(Arc::clone(&store), Locale::En);
+    let tr_zh = Translate::new(store, Locale::ZhCn);
+
+    for kw in [
+        "sound", "audio", "volume", "mute", "alert", "chime", "preset",
+    ] {
+        let hits = filter_nav_items(kw, &tr_en);
+        assert!(
+            hits.contains(&SettingsPageId::Appearance),
+            "EN keyword `{kw}` must match Appearance"
+        );
+    }
+
+    for kw in ["声音", "音效", "音量", "静音", "提示音", "恢复默认"] {
+        let hits = filter_nav_items(kw, &tr_zh);
+        assert!(
+            hits.contains(&SettingsPageId::Appearance),
+            "ZH keyword `{kw}` must match Appearance"
+        );
+    }
+}
+
+#[test]
+fn audio_settings_controls_volume_preview_commit_and_mute() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+    h.resize(1280.0, 900.0);
+
+    assert!(h.shell.host().audio().is_some());
+    assert!(h.shell.services().audio.play_cue("news.alert"));
+    assert!(h.shell.services().audio.play_cue("audio.cue.liq_short"));
+    assert!(
+        h.shell
+            .services()
+            .audio
+            .play_cue("economic_calendar.pre_release")
+    );
+    h.shell.services().audio.clear_recorded_cues();
+    let _ = h.audio.pump_frames(2048);
+
+    h.shell
+        .settings_modal_mut()
+        .open(SettingsPageId::Appearance);
+    h.step_ms(16.0);
+    h.step_ms(16.0);
+
+    let store = i18n_locales::catalog::embedded();
+    let tr_en = Translate::new(store, Locale::En);
+    let modal_id = h.shell.settings_modal().active_modal_node().expect("modal");
+    let modal_texts: Vec<SmolStr> = h
+        .collect_subtree_texts(modal_id)
+        .into_iter()
+        .map(|(_, t)| t)
+        .collect();
+
+    for expected_key in [
+        "settings_ui.appearance.audio.title",
+        "settings_ui.appearance.audio.mute",
+        "settings_ui.appearance.audio.master_volume",
+        "settings_ui.appearance.audio.alerts_volume",
+        "settings_ui.appearance.audio.ui_volume",
+        "settings_ui.appearance.audio.widget_sounds_title",
+        "settings_ui.appearance.audio.reset_all",
+        "widget.names.news",
+        "widget.names.liquidations",
+        "widget.names.economic_calendar",
+        "audio.cue.news_alert",
+        "audio.cue.liq_short",
+        "audio.cue.liq_long",
+        "audio.cue.liq_short_whale",
+        "audio.cue.liq_long_whale",
+        "audio.cue.calendar_pre_release",
+        "audio.cue.calendar_live_release",
+    ] {
+        let expected = tr_en.text(expected_key);
+        assert!(
+            modal_texts.iter().any(|t| t == &expected),
+            "missing appearance audio text `{expected}` ({expected_key})"
+        );
+    }
+
+    let reset_all_label = tr_en.text("settings_ui.appearance.audio.reset_all");
+    let reset_all_btn = {
+        let win = h.headless.window(h.win_id).expect("win");
+        find_visible_button_by_text(win, modal_id, reset_all_label.as_str()).expect("reset all")
+    };
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .focus_policy(reset_all_btn),
+        FocusPolicy::None
+    );
+
+    let mute_label = tr_en.text("settings_ui.appearance.audio.mute");
+    let master_label = tr_en.text("settings_ui.appearance.audio.master_volume");
+    let alerts_label = tr_en.text("settings_ui.appearance.audio.alerts_volume");
+    let ui_label = tr_en.text("settings_ui.appearance.audio.ui_volume");
+
+    let (mute_switch, master_slider, alerts_slider, ui_slider) = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let ms = find_node_by_a11y_label(win, modal_id, mute_label.as_str()).expect("mute switch");
+        let m_sl = find_visible_node_by_role_and_label(
+            win,
+            modal_id,
+            accesskit::Role::Slider,
+            master_label.as_str(),
+        )
+        .expect("master slider");
+        let a_sl = find_visible_node_by_role_and_label(
+            win,
+            modal_id,
+            accesskit::Role::Slider,
+            alerts_label.as_str(),
+        )
+        .expect("alerts slider");
+        let u_sl = find_visible_node_by_role_and_label(
+            win,
+            modal_id,
+            accesskit::Role::Slider,
+            ui_label.as_str(),
+        )
+        .expect("ui slider");
+        (ms, m_sl, a_sl, u_sl)
+    };
+
+    for sl in [master_slider, alerts_slider, ui_slider] {
+        assert_eq!(
+            h.headless.window(h.win_id).expect("win").focus_policy(sl),
+            FocusPolicy::TabStop
+        );
+    }
+
+    scroll_detail_node_into_view(&mut h, master_slider);
+    let master_rect = h
+        .headless
+        .window(h.win_id)
+        .expect("win")
+        .node_screen_rect(master_slider);
+    let cy = master_rect.origin.y.0 + master_rect.size.height.0 * 0.5;
+    let drag_x_quarter = master_rect.origin.x.0 + master_rect.size.width.0 * 0.25;
+    let drag_x_zero = master_rect.origin.x.0 + 1.0;
+    let drag_x_half = master_rect.origin.x.0 + master_rect.size.width.0 * 0.50;
+
+    h.move_pointer(LogicalPoint::new(px(drag_x_quarter), px(cy)));
+    h.pointer_down(LogicalPoint::new(px(drag_x_quarter), px(cy)));
+    h.step_ms(16.0);
+    h.step_ms(16.0);
+
+    assert_eq!(
+        h.shell.services().config.current().audio.master_volume,
+        100,
+        "preview drag must not commit to ConfigHub before PointerUp"
+    );
+    let preview_val = h
+        .headless
+        .window(h.win_id)
+        .expect("win")
+        .a11y_value(master_slider)
+        .map(str::to_owned);
+    assert_ne!(
+        preview_val.as_deref(),
+        Some("100%"),
+        "slider must not snap back to ConfigHub value during active drag"
+    );
+
+    h.shell
+        .services()
+        .config
+        .update(|cfg: &mut AppConfig| {
+            cfg.audio.ui_volume = 55;
+            Ok(())
+        })
+        .expect("update unrelated ui_volume mid-drag");
+    h.sync_config();
+    h.step_ms(16.0);
+    let preview_val_after_sync = h
+        .headless
+        .window(h.win_id)
+        .expect("win")
+        .a11y_value(master_slider)
+        .map(str::to_owned);
+    assert_eq!(
+        preview_val_after_sync, preview_val,
+        "AppearanceView::sync must not snap dragging slider back during external ConfigHub sync"
+    );
+    let ui_val_after_sync = h
+        .headless
+        .window(h.win_id)
+        .expect("win")
+        .a11y_value(ui_slider)
+        .map(str::to_owned);
+    assert_eq!(ui_val_after_sync.as_deref(), Some("55%"));
+    h.shell
+        .services()
+        .config
+        .update(|cfg: &mut AppConfig| {
+            cfg.audio.ui_volume = 100;
+            Ok(())
+        })
+        .expect("restore ui_volume");
+    h.sync_config();
+    h.step_ms(16.0);
+
+    h.move_pointer(LogicalPoint::new(px(drag_x_zero), px(cy)));
+    h.step_ms(16.0);
+    assert_eq!(
+        h.shell.services().config.current().audio.master_volume,
+        100,
+        "dragging to 0% must still stay in preview mode until PointerUp"
+    );
+    assert!(h.shell.services().audio.play_cue("news.alert"));
+    let mut last_samples = Vec::new();
+    for _ in 0..24 {
+        let (samples, _) = h.audio.pump_frames(128);
+        last_samples = samples;
+    }
+    let zero_peak = last_samples
+        .iter()
+        .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+    assert!(
+        zero_peak < 1e-4,
+        "expected live preview at 0% volume to silence rendered output, peak={zero_peak}"
+    );
+
+    h.move_pointer(LogicalPoint::new(px(drag_x_half), px(cy)));
+    h.pointer_up(LogicalPoint::new(px(drag_x_half), px(cy)));
+    h.step_ms(16.0);
+    h.step_ms(16.0);
+
+    let committed_master = h.shell.services().config.current().audio.master_volume;
+    assert!(
+        (40..=60).contains(&committed_master),
+        "expected committed master_volume near 50, got {committed_master}"
+    );
+    assert_eq!(h.shell.services().config.current().audio.alerts_volume, 100);
+    assert_eq!(h.shell.services().config.current().audio.ui_volume, 100);
+
+    {
+        let win = h.headless.window_mut(h.win_id).expect("win");
+        assert!(win.focus_node(alerts_slider, true));
+    }
+    h.key_down(KeyCode::PageDown, Default::default());
+    h.step_ms(16.0);
+    assert_eq!(h.shell.services().config.current().audio.alerts_volume, 90);
+    assert_eq!(
+        h.shell.services().config.current().audio.master_volume,
+        committed_master
+    );
+    assert_eq!(h.shell.services().config.current().audio.ui_volume, 100);
+
+    scroll_detail_node_into_view(&mut h, mute_switch);
+    let stops_before = h.audio.stop_count();
+    click_screen_node(&mut h, mute_switch);
+    h.step_ms(16.0);
+    h.step_ms(16.0);
+
+    assert!(h.shell.services().config.current().audio.muted);
+    assert!(h.shell.services().audio.telemetry().suspended_muted);
+    assert!(!h.shell.services().audio.play_cue("news.alert"));
+    h.wait_until(Duration::from_secs(2), |h| {
+        h.audio.stop_count() > stops_before
+    });
+    for sl in [master_slider, alerts_slider, ui_slider] {
+        assert_eq!(
+            h.headless.window(h.win_id).expect("win").focus_policy(sl),
+            FocusPolicy::None,
+            "volume sliders must be disabled while muted"
+        );
+    }
+
+    let starts_before = h.audio.start_count();
+    click_screen_node(&mut h, mute_switch);
+    h.step_ms(16.0);
+    h.step_ms(16.0);
+
+    assert!(!h.shell.services().config.current().audio.muted);
+    assert!(!h.shell.services().audio.telemetry().suspended_muted);
+    assert!(h.shell.services().audio.play_cue("news.alert"));
+    h.wait_until(Duration::from_secs(2), |h| {
+        h.audio.start_count() > starts_before
+    });
+    for sl in [master_slider, alerts_slider, ui_slider] {
+        assert_eq!(
+            h.headless.window(h.win_id).expect("win").focus_policy(sl),
+            FocusPolicy::TabStop,
+            "volume sliders must re-enable on unmute"
+        );
+    }
+}
+
+#[test]
+fn audio_settings_cue_presets_preview_reset_and_reset_all() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+    h.resize(1280.0, 900.0);
+
+    h.shell
+        .settings_modal_mut()
+        .open(SettingsPageId::Appearance);
+    h.step_ms(16.0);
+    h.step_ms(16.0);
+
+    let store = i18n_locales::catalog::embedded();
+    let tr_en = Translate::new(store, Locale::En);
+    let modal_id = h.shell.settings_modal().active_modal_node().expect("modal");
+
+    let preview_tip = tr_en.text("settings_ui.appearance.audio.preview_tooltip");
+    let reset_tip = tr_en.text("settings_ui.appearance.audio.reset_default_tooltip");
+    let reset_all_label = tr_en.text("settings_ui.appearance.audio.reset_all");
+    let news_cue_label = tr_en.text("audio.cue.news_alert");
+    let cal_pre_label = tr_en.text("audio.cue.calendar_pre_release");
+
+    let news_preview_a11y = format_smolstr!("{preview_tip}: {news_cue_label}");
+    let news_reset_a11y = format_smolstr!("{reset_tip}: {news_cue_label}");
+    let cal_pre_reset_a11y = format_smolstr!("{reset_tip}: {cal_pre_label}");
+
+    let (news_preview_btn, news_reset_btn, cal_pre_reset_btn, reset_all_btn) = {
+        let win = h.headless.window(h.win_id).expect("win");
+        (
+            find_node_by_a11y_label(win, modal_id, news_preview_a11y.as_str())
+                .expect("news preview btn"),
+            find_node_by_a11y_label(win, modal_id, news_reset_a11y.as_str())
+                .expect("news reset btn"),
+            find_node_by_a11y_label(win, modal_id, cal_pre_reset_a11y.as_str())
+                .expect("cal pre reset btn"),
+            find_visible_button_by_text(win, modal_id, reset_all_label.as_str())
+                .expect("reset all btn"),
+        )
+    };
+
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .focus_policy(news_reset_btn),
+        FocusPolicy::None
+    );
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .focus_policy(reset_all_btn),
+        FocusPolicy::None
+    );
+
+    h.shell.services().audio.clear_recorded_cues();
+    let _ = h.audio.pump_frames(2048);
+
+    scroll_detail_node_into_view(&mut h, news_preview_btn);
+    click_screen_node(&mut h, news_preview_btn);
+    h.step_ms(16.0);
+
+    assert_eq!(h.shell.services().audio.count_cue("news.alert"), 1);
+    let (samples, status) = h.audio.pump_frames(256);
+    assert_eq!(status, RenderStatus::Active);
+    assert!(samples.iter().any(|s| s.abs() > 1e-4));
+    let _ = h.audio.pump_frames(2048);
+
+    let news_chime_label = tr_en.text("audio.preset.news_chime");
+    let deep_gong_label = tr_en.text("audio.preset.deep_gong");
+    let sonar_pulse_label = tr_en.text("audio.preset.sonar_pulse");
+    let glass_drop_label = tr_en.text("audio.preset.glass_drop");
+
+    select_cue_preset_via_ui(
+        &mut h,
+        modal_id,
+        news_chime_label.as_str(),
+        deep_gong_label.as_str(),
+    );
+
+    assert_eq!(h.shell.settings_modal().active_modal_node(), Some(modal_id));
+    assert_eq!(
+        h.shell
+            .services()
+            .config
+            .current()
+            .audio
+            .cue_overrides
+            .get("news.alert")
+            .map(SmolStr::as_str),
+        Some("deep_gong")
+    );
+    assert_eq!(h.shell.services().audio.count_cue("news.alert"), 2);
+    let (override_samples, override_status) = h.audio.pump_frames(256);
+    assert_eq!(override_status, RenderStatus::Active);
+    assert!(override_samples.iter().any(|s| s.abs() > 1e-4));
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .focus_policy(news_reset_btn),
+        FocusPolicy::TabStop
+    );
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .focus_policy(reset_all_btn),
+        FocusPolicy::TabStop
+    );
+
+    select_cue_preset_via_ui(
+        &mut h,
+        modal_id,
+        deep_gong_label.as_str(),
+        news_chime_label.as_str(),
+    );
+    assert!(
+        h.shell
+            .services()
+            .config
+            .current()
+            .audio
+            .cue_overrides
+            .is_empty(),
+        "selecting cue's default preset must remove override"
+    );
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .focus_policy(news_reset_btn),
+        FocusPolicy::None
+    );
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .focus_policy(reset_all_btn),
+        FocusPolicy::None
+    );
+
+    select_cue_preset_via_ui(
+        &mut h,
+        modal_id,
+        news_chime_label.as_str(),
+        deep_gong_label.as_str(),
+    );
+    select_cue_preset_via_ui(
+        &mut h,
+        modal_id,
+        sonar_pulse_label.as_str(),
+        glass_drop_label.as_str(),
+    );
+    assert_eq!(
+        h.shell
+            .services()
+            .config
+            .current()
+            .audio
+            .cue_overrides
+            .len(),
+        2
+    );
+
+    scroll_detail_node_into_view(&mut h, news_reset_btn);
+    click_screen_node(&mut h, news_reset_btn);
+    h.step_ms(16.0);
+    h.step_ms(16.0);
+
+    {
+        let cfg = h.shell.services().config.current();
+        assert!(!cfg.audio.cue_overrides.contains_key("news.alert"));
+        assert_eq!(
+            cfg.audio
+                .cue_overrides
+                .get("economic_calendar.pre_release")
+                .map(SmolStr::as_str),
+            Some("glass_drop")
+        );
+    }
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .focus_policy(news_reset_btn),
+        FocusPolicy::None
+    );
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .focus_policy(cal_pre_reset_btn),
+        FocusPolicy::TabStop
+    );
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .focus_policy(reset_all_btn),
+        FocusPolicy::TabStop
+    );
+
+    scroll_detail_node_into_view(&mut h, reset_all_btn);
+    click_screen_node(&mut h, reset_all_btn);
+    h.step_ms(16.0);
+    h.step_ms(16.0);
+
+    assert!(
+        h.shell
+            .services()
+            .config
+            .current()
+            .audio
+            .cue_overrides
+            .is_empty()
+    );
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .focus_policy(cal_pre_reset_btn),
+        FocusPolicy::None
+    );
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .focus_policy(reset_all_btn),
+        FocusPolicy::None
+    );
+
+    select_cue_preset_via_ui(
+        &mut h,
+        modal_id,
+        sonar_pulse_label.as_str(),
+        glass_drop_label.as_str(),
+    );
+    assert_eq!(
+        h.shell
+            .services()
+            .config
+            .current()
+            .audio
+            .cue_overrides
+            .get("economic_calendar.pre_release")
+            .map(SmolStr::as_str),
+        Some("glass_drop")
+    );
+
+    h = h.restart_with(|_| {});
+    assert_eq!(
+        h.shell
+            .services()
+            .config
+            .current()
+            .audio
+            .cue_overrides
+            .get("economic_calendar.pre_release")
+            .map(SmolStr::as_str),
+        Some("glass_drop")
+    );
 }

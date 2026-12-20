@@ -19,6 +19,7 @@ use ui::{
         overlay::{ConfirmDialog, HoverCard, ModalPreset, ModalShell, Popover},
         pane::{FloatingCanvasToolbar, PaneFooter, PaneHeader, PaneToolbar},
         select::{Combobox, MultiCombobox, MultiSelect, Select, SelectOption},
+        slider::Slider,
         tabs::{TabBar, TabItem},
         toggle::{CheckState, Checkbox, RadioCard, RadioGroup, RadioOption, Switch},
         tooltip::Tooltip,
@@ -655,6 +656,18 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
             .mount_with(&mut ctx, sw_r, || {});
         Kbd::new("Ctrl+K").mount(&mut ctx, sw_r);
         Kbd::new("Esc").mount(&mut ctx, sw_r);
+
+        let sl_r = row_wrap(&mut ctx, sec_sel, sp.sm.0, sp.xs.0);
+        Slider::new(0.0, 100.0, 72.0)
+            .width(px(210.0))
+            .label("Volume")
+            .value_text(|v| format_smolstr!("{v:.0}%"))
+            .mount(&mut ctx, sl_r);
+        Slider::new(0.0, 100.0, 35.0)
+            .size(ControlSize::Xs)
+            .width(px(140.0))
+            .disabled(true)
+            .mount(&mut ctx, sl_r);
 
         let rad_r = row_wrap(&mut ctx, sec_sel, sp.md.0, sp.xs.0);
         RadioGroup::new(

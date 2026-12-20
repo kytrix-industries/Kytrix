@@ -4,6 +4,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use audio::{
+    catalog::preset_index,
+    hub::AudioHub,
+    types::{AudioPolicyConfig, CueRoute},
+};
 use data_core::time::UnixMillis;
 use kytrix_model::{
     domains::{
@@ -14,6 +19,7 @@ use kytrix_model::{
     ports::KytrixDataSource,
     session::{PlanCode, PlanFeatures, SessionEntitlements},
 };
+use platform_audio::api::NullAudioBackend;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
@@ -35,7 +41,7 @@ use widget_economic_calendar::{
     clock::{CalendarClock, ManualCalendarClock, add_days_clamped, event_utc_ms},
     config::{CategoryMask, EconomicCalendarConfig, HistoryPeriod, ImportanceMask},
     engine::{CalendarDataset, CalendarEngine, RowHeights},
-    sound::{CalendarSoundPlayer, SilentCalendarSoundPlayer},
+    sound::ECONOMIC_CALENDAR_SOUND_CUES,
     widget::EconomicCalendarWidget,
 };
 
@@ -243,7 +249,27 @@ fn make_perf_harness(
         }],
         widget_defaults: Default::default(),
     };
-    let sound: Arc<dyn CalendarSoundPlayer> = Arc::new(SilentCalendarSoundPlayer);
+    let initial_cues = ECONOMIC_CALENDAR_SOUND_CUES
+        .iter()
+        .map(|desc| {
+            (
+                desc.cue_id,
+                CueRoute {
+                    preset_idx: preset_index(desc.default_preset).expect("valid audio preset"),
+                    bus: desc.bus,
+                    priority: desc.priority,
+                },
+            )
+        })
+        .collect();
+    let audio = Arc::new(
+        AudioHub::new(
+            Arc::new(NullAudioBackend),
+            initial_cues,
+            AudioPolicyConfig::default(),
+        )
+        .expect("audio hub"),
+    );
     let harness = WidgetHarness::for_workspace(
         i18n_locales::catalog::embedded(),
         registry,
@@ -254,7 +280,7 @@ fn make_perf_harness(
             host.account.set(Some(SmolStr::new_static("perf_acct")));
             services.insert::<dyn KytrixDataSource>(Arc::clone(&hub) as Arc<dyn KytrixDataSource>);
             services.insert::<dyn CalendarClock>(Arc::clone(&clock) as Arc<dyn CalendarClock>);
-            services.insert::<dyn CalendarSoundPlayer>(sound);
+            services.insert(audio);
         },
     );
     (harness, pane_id)

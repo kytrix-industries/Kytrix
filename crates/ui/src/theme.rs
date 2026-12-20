@@ -181,6 +181,10 @@ default_tokens!(ControlGeometryTokens {
     switch_height: LogicalPx = px(16.0),
     switch_thumb: LogicalPx = px(12.0),
     switch_inset: LogicalPx = px(2.0),
+    slider_track_height: LogicalPx = px(4.0),
+    slider_thumb_size: LogicalPx = px(14.0),
+    slider_thumb_size_xs: LogicalPx = px(12.0),
+    slider_hit_height: LogicalPx = px(24.0),
 });
 
 const fn timed(duration_s: f64, easing: Easing) -> TransitionCurve {

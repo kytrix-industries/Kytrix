@@ -1,5 +1,6 @@
 use std::{cell::Cell, rc::Rc};
 
+use smol_str::format_smolstr;
 use ui::{
     color::Color,
     controls::{
@@ -11,12 +12,14 @@ use ui::{
             AlertBanner, AlertTone, Badge, BadgeTone, BrandLoader, ProgressBar, RatioBar, Spinner,
         },
         forms::{FormField, Kbd, SectionCard, SettingRow},
+        navigation::ScrollArea,
         pane::{FloatingCanvasToolbar, PaneFooter, PaneHeader, PaneToolbar},
+        slider::Slider,
         tabs::{TabBar, TabItem},
         toggle::{CheckState, Checkbox, RadioCard, RadioGroup, RadioOption, Switch},
     },
     error::NodeError,
-    event::{KeyCode, Modifiers},
+    event::{InputKind, KeyCode, Modifiers, PointerButton},
     finance::{
         metric::{FeedStatus, FeedStatusPill},
         mode_glyph::{MarketModeGlyph, MarketModeGlyphKind},
@@ -24,16 +27,17 @@ use ui::{
     headless::{HeadlessApp, HeadlessBackend},
     kit::{
         context::UiContext,
-        icon::IconName,
+        icon::{Icon, IconName},
         interactive::{
             OverlayDirection, OverlayTransition, attach_input_motion, attach_row_motion,
             wire_click_handler,
         },
         surface::CanvasRoot,
     },
-    math::{LogicalEdges, LogicalSize, ScaleFactor, px},
+    math::{LogicalEdges, LogicalPoint, LogicalSize, ScaleFactor, px},
     style::LayoutStyle,
     theme::{ControlSize, MarketColorScheme, Theme, ThemeConfig},
+    tree::ScrollAxes,
 };
 
 #[test]
@@ -591,4 +595,476 @@ fn kbd_handle_updates_active_keys_and_theme_in_place() {
         w.remove_node(handle.node());
         handle.refresh_theme(w, &theme);
     }
+}
+
+#[test]
+fn slider_pointer_drag_keyboard_a11y_scroll_and_handle_updates() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "slider-controls",
+            LogicalSize::new(px(640.0), px(480.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let last_change = Rc::new(Cell::new(-1.0f32));
+    let last_commit = Rc::new(Cell::new(-1.0f32));
+    let change_count = Rc::new(Cell::new(0u32));
+    let commit_count = Rc::new(Cell::new(0u32));
+
+    let (mut sl_main, mut sl_xs, sl_cont, sl_dis, mut sl_scroll, scroll_vp) = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default().column().gap(px(0.0), px(8.0)),
+        );
+
+        let lc = Rc::clone(&last_change);
+        let lcm = Rc::clone(&last_commit);
+        let cc = Rc::clone(&change_count);
+        let cmc = Rc::clone(&commit_count);
+        let sl_main = Slider::new(0.0, 100.0, 20.0)
+            .step(5.0)
+            .page_step(20.0)
+            .size(ControlSize::Sm)
+            .width(px(280.0))
+            .label("Master")
+            .value_text(|v| format_smolstr!("{v:.0}%"))
+            .mount_with_commit(
+                &mut ctx,
+                root,
+                move |v| {
+                    lc.set(v);
+                    cc.set(cc.get() + 1);
+                },
+                move |v| {
+                    lcm.set(v);
+                    cmc.set(cmc.get() + 1);
+                },
+            );
+
+        let sl_xs = Slider::new(100.0, 0.0, 150.0)
+            .size(ControlSize::Xs)
+            .mount_with(&mut ctx, root, |_| {});
+
+        let sl_cont = Slider::new(f32::NAN, f32::INFINITY, f32::NAN)
+            .step(0.0)
+            .page_step(-1.0)
+            .size(ControlSize::Md)
+            .width(px(200.0))
+            .mount(&mut ctx, root);
+
+        let sl_dis = Slider::new(0.0, 100.0, 40.0)
+            .width(px(200.0))
+            .disabled(true)
+            .mount_with_commit(&mut ctx, root, |_| {}, |_| {});
+
+        let sa = ScrollArea::new()
+            .layout(LayoutStyle::default().size(px(240.0), px(80.0)))
+            .axes(ScrollAxes::Vertical)
+            .mount(&mut ctx, root);
+        let vp = sa.viewport();
+        let sl_scroll = Slider::new(0.0, 100.0, 50.0)
+            .width(px(200.0))
+            .value_text(|v| format_smolstr!("{v:.0}%"))
+            .mount(&mut ctx, vp);
+        ctx.mount_box(
+            vp,
+            LayoutStyle::default()
+                .width_percent(1.0)
+                .height(px(300.0))
+                .flex_shrink(0.0),
+            Default::default(),
+        );
+
+        Icon::new(IconName::ArrowCounterClockwise)
+            .size(px(16.0))
+            .mount(&mut ctx, root);
+
+        (sl_main, sl_xs, sl_cont, sl_dis, sl_scroll, vp)
+    };
+
+    let _ = app.step_window(wid, 16.0).expect("init");
+    assert_eq!(sl_main.value(), 20.0);
+    assert_eq!(sl_xs.value(), 100.0);
+    assert_eq!(sl_cont.value(), 0.0);
+    assert!(sl_dis.disabled());
+    assert!(!sl_main.is_dragging());
+
+    let track_r = app
+        .window(wid)
+        .expect("w")
+        .node_screen_rect(sl_main.track());
+    let hit_r = app
+        .window(wid)
+        .expect("w")
+        .node_screen_rect(sl_main.hit_node());
+    assert!(track_r.size.width.0 > 100.0);
+    assert_eq!(hit_r.size.height.0, theme.control_geom.slider_hit_height.0);
+    assert_eq!(
+        track_r.size.height.0,
+        theme.control_geom.slider_track_height.0
+    );
+
+    {
+        let w = app.window(wid).expect("w");
+        assert_eq!(
+            w.a11y_role(sl_main.hit_node()),
+            Some(accesskit::Role::Slider)
+        );
+        assert_eq!(w.a11y_label(sl_main.hit_node()), Some("Master"));
+        assert_eq!(w.a11y_value(sl_main.hit_node()), Some("20%"));
+        let dump = ui::headless::dump_dom_nodes(w);
+        let hit_dump = dump
+            .iter()
+            .find(|n| n.id == sl_main.hit_node())
+            .expect("hit dump");
+        assert_eq!(hit_dump.a11y_numeric, Some((20.0, 0.0, 100.0)));
+    }
+
+    let mid_x = track_r.origin.x.0 + track_r.size.width.0 * 0.5;
+    let mid_y = hit_r.center().y.0;
+    app.inject_input(
+        wid,
+        InputKind::PointerDown {
+            position: LogicalPoint::new(px(mid_x), px(mid_y)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 16.0).expect("down");
+    assert!(sl_main.is_dragging());
+    assert_eq!(sl_main.value(), 50.0);
+    assert_eq!(last_change.get(), 50.0);
+    assert_eq!(commit_count.get(), 0);
+    assert!(!app.focus_visible(wid));
+
+    let three_quarter_x = track_r.origin.x.0 + track_r.size.width.0 * 0.75;
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(three_quarter_x), px(mid_y + 40.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 16.0).expect("drag move");
+    assert!(sl_main.is_dragging());
+    assert!((sl_main.value() - 75.0).abs() <= 5.0);
+
+    app.inject_input(
+        wid,
+        InputKind::PointerUp {
+            position: LogicalPoint::new(px(three_quarter_x), px(mid_y + 40.0)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 16.0).expect("up");
+    assert!(!sl_main.is_dragging());
+    assert_eq!(commit_count.get(), 1);
+    assert_eq!(last_commit.get(), sl_main.value());
+
+    app.inject_input(
+        wid,
+        InputKind::PointerDown {
+            position: LogicalPoint::new(px(track_r.origin.x.0), px(mid_y)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert!(sl_main.is_dragging());
+    app.inject_input(wid, InputKind::PointerCancel);
+    let _ = app.step_window(wid, 16.0).expect("cancel");
+    assert!(!sl_main.is_dragging());
+    assert_eq!(sl_main.value(), 0.0);
+    assert_eq!(commit_count.get(), 2);
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(w.focus_node(sl_main.hit_node(), true));
+    }
+    assert!(app.focus_visible(wid));
+
+    app.key_tap(wid, KeyCode::ArrowRight, Modifiers::empty());
+    assert_eq!(sl_main.value(), 5.0);
+    app.key_tap(wid, KeyCode::ArrowUp, Modifiers::empty());
+    assert_eq!(sl_main.value(), 10.0);
+    app.key_tap(wid, KeyCode::PageUp, Modifiers::empty());
+    assert_eq!(sl_main.value(), 30.0);
+    app.key_tap(wid, KeyCode::ArrowDown, Modifiers::empty());
+    assert_eq!(sl_main.value(), 25.0);
+    app.key_tap(wid, KeyCode::ArrowLeft, Modifiers::empty());
+    assert_eq!(sl_main.value(), 20.0);
+    app.key_tap(wid, KeyCode::PageDown, Modifiers::empty());
+    assert_eq!(sl_main.value(), 0.0);
+    let commits_at_min = commit_count.get();
+    app.key_tap(wid, KeyCode::ArrowLeft, Modifiers::empty());
+    assert_eq!(sl_main.value(), 0.0);
+    assert_eq!(commit_count.get(), commits_at_min);
+    app.key_tap(wid, KeyCode::End, Modifiers::empty());
+    assert_eq!(sl_main.value(), 100.0);
+    app.key_tap(wid, KeyCode::Home, Modifiers::empty());
+    assert_eq!(sl_main.value(), 0.0);
+    app.key_tap(wid, KeyCode::KeyA, Modifiers::empty());
+
+    let dis_r = app
+        .window(wid)
+        .expect("w")
+        .node_screen_rect(sl_dis.hit_node());
+    app.click(wid, dis_r.center().x.0, dis_r.center().y.0);
+    let _ = app.step_window(wid, 16.0).expect("disabled click");
+    assert_eq!(sl_dis.value(), 40.0);
+
+    let thumb_before = app
+        .window(wid)
+        .expect("w")
+        .node_motion(sl_scroll.thumb())
+        .rect_override()
+        .expect("scroll thumb rect");
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(w.set_scroll_offset(scroll_vp, LogicalPoint::new(px(0.0), px(24.0))));
+    }
+    let _ = app.step_window(wid, 16.0).expect("scroll sync");
+    let thumb_after = app
+        .window(wid)
+        .expect("w")
+        .node_motion(sl_scroll.thumb())
+        .rect_override()
+        .expect("scroll thumb rect after");
+    assert!((thumb_before[1] - thumb_after[1] - 24.0).abs() < 0.5);
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        let ch_before = change_count.get();
+        assert!(sl_main.set_value(w, 65.0, &theme));
+        assert!(!sl_main.set_value(w, 65.0, &theme));
+        assert_eq!(sl_main.value(), 65.0);
+        assert_eq!(change_count.get(), ch_before);
+        assert!(sl_main.set_disabled(w, true, &theme));
+        assert!(!sl_main.set_disabled(w, true, &theme));
+        assert!(sl_main.disabled());
+        assert!(sl_main.set_disabled(w, false, &theme));
+        assert!(!sl_main.disabled());
+        let _ = (sl_xs.fill(), sl_scroll.set_value(w, 25.0, &theme));
+
+        w.remove_node(sl_xs.root());
+        assert!(!sl_xs.set_value(w, 10.0, &theme));
+        assert!(!sl_xs.set_disabled(w, true, &theme));
+    }
+}
+
+#[test]
+fn slider_boundary_cases_min_eq_max_negative_fractional_cancel_and_mid_drag_disable() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "slider-boundaries",
+            LogicalSize::new(px(640.0), px(480.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let change_count = Rc::new(Cell::new(0u32));
+    let commit_count = Rc::new(Cell::new(0u32));
+
+    let (mut sl_eq, mut sl_neg, sl_frac, mut sl_mid_dis, mut sl_scroll, scroll_vp) = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default().column().gap(px(0.0), px(8.0)),
+        );
+
+        let sl_eq = Slider::new(50.0, 50.0, 25.0)
+            .width(px(180.0))
+            .mount_with_commit(&mut ctx, root, |_| {}, |_| {});
+
+        let sl_neg = Slider::new(-10.0, 5.0, -0.5)
+            .step(0.5)
+            .page_step(2.0)
+            .width(px(180.0))
+            .mount(&mut ctx, root);
+
+        let sl_frac = Slider::new(0.0, 1.0, 0.25)
+            .step(0.05)
+            .page_step(0.2)
+            .width(px(180.0))
+            .mount(&mut ctx, root);
+
+        let cc = Rc::clone(&change_count);
+        let cmc = Rc::clone(&commit_count);
+        let sl_mid_dis = Slider::new(0.0, 100.0, 20.0)
+            .step(1.0)
+            .width(px(180.0))
+            .mount_with_commit(
+                &mut ctx,
+                root,
+                move |_| cc.set(cc.get() + 1),
+                move |_| cmc.set(cmc.get() + 1),
+            );
+
+        let sa = ScrollArea::new()
+            .layout(LayoutStyle::default().size(px(240.0), px(80.0)))
+            .axes(ScrollAxes::Vertical)
+            .mount(&mut ctx, root);
+        let vp = sa.viewport();
+        let sl_scroll = Slider::new(0.0, 100.0, 60.0)
+            .width(px(200.0))
+            .mount(&mut ctx, vp);
+        ctx.mount_box(
+            vp,
+            LayoutStyle::default()
+                .width_percent(1.0)
+                .height(px(300.0))
+                .flex_shrink(0.0),
+            Default::default(),
+        );
+
+        (sl_eq, sl_neg, sl_frac, sl_mid_dis, sl_scroll, vp)
+    };
+
+    let _ = app.step_window(wid, 16.0).expect("init");
+    assert_eq!(sl_eq.value(), 50.0);
+    assert_eq!(sl_neg.value(), -0.5);
+    assert!((sl_frac.value() - 0.25).abs() < 1e-6);
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(!sl_eq.set_value(w, 100.0, &theme));
+        assert_eq!(sl_eq.value(), 50.0);
+        assert!(w.focus_node(sl_eq.hit_node(), true));
+    }
+    app.key_tap(wid, KeyCode::ArrowRight, Modifiers::empty());
+    app.key_tap(wid, KeyCode::PageUp, Modifiers::empty());
+    app.key_tap(wid, KeyCode::End, Modifiers::empty());
+    assert_eq!(sl_eq.value(), 50.0);
+
+    let eq_r = app
+        .window(wid)
+        .expect("w")
+        .node_screen_rect(sl_eq.hit_node());
+    app.inject_input(
+        wid,
+        InputKind::PointerDown {
+            position: LogicalPoint::new(px(eq_r.origin.x.0 + 10.0), px(eq_r.center().y.0)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert!(sl_eq.is_dragging());
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(eq_r.origin.x.0 + 900.0), px(eq_r.center().y.0 + 400.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(sl_eq.value(), 50.0);
+    app.inject_input(wid, InputKind::PointerCancel);
+    assert!(!sl_eq.is_dragging());
+    assert_eq!(sl_eq.value(), 50.0);
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(w.focus_node(sl_neg.hit_node(), true));
+    }
+    app.key_tap(wid, KeyCode::ArrowRight, Modifiers::empty());
+    assert_eq!(sl_neg.value().to_bits(), 0.0f32.to_bits());
+    app.key_tap(wid, KeyCode::ArrowLeft, Modifiers::empty());
+    assert_eq!(sl_neg.value(), -0.5);
+    app.key_tap(wid, KeyCode::PageDown, Modifiers::empty());
+    assert_eq!(sl_neg.value(), -2.5);
+    app.key_tap(wid, KeyCode::Home, Modifiers::empty());
+    assert_eq!(sl_neg.value(), -10.0);
+    app.key_tap(wid, KeyCode::End, Modifiers::empty());
+    assert_eq!(sl_neg.value(), 5.0);
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(sl_neg.set_value(w, -99.0, &theme));
+        assert_eq!(sl_neg.value(), -10.0);
+        assert!(sl_neg.set_value(w, 99.0, &theme));
+        assert_eq!(sl_neg.value(), 5.0);
+    }
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(w.focus_node(sl_frac.hit_node(), true));
+    }
+    app.key_tap(wid, KeyCode::ArrowRight, Modifiers::empty());
+    assert!((sl_frac.value() - 0.30).abs() < 1e-5);
+    app.key_tap(wid, KeyCode::PageUp, Modifiers::empty());
+    assert!((sl_frac.value() - 0.50).abs() < 1e-5);
+    app.key_tap(wid, KeyCode::PageDown, Modifiers::empty());
+    assert!((sl_frac.value() - 0.30).abs() < 1e-5);
+
+    let mid_r = app
+        .window(wid)
+        .expect("w")
+        .node_screen_rect(sl_mid_dis.track());
+    let mid_y = app
+        .window(wid)
+        .expect("w")
+        .node_screen_rect(sl_mid_dis.hit_node())
+        .center()
+        .y
+        .0;
+    app.inject_input(
+        wid,
+        InputKind::PointerDown {
+            position: LogicalPoint::new(px(mid_r.origin.x.0 + mid_r.size.width.0 * 0.5), px(mid_y)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert!(sl_mid_dis.is_dragging());
+    let val_before_disable = sl_mid_dis.value();
+    let ch_before_disable = change_count.get();
+    let cmt_before_disable = commit_count.get();
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(sl_mid_dis.set_disabled(w, true, &theme));
+    }
+    assert!(!sl_mid_dis.is_dragging());
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(mid_r.origin.x.0 + mid_r.size.width.0), px(mid_y)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.inject_input(
+        wid,
+        InputKind::PointerUp {
+            position: LogicalPoint::new(px(mid_r.origin.x.0 + mid_r.size.width.0), px(mid_y)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 16.0).expect("disabled mid-drag up");
+    assert_eq!(sl_mid_dis.value(), val_before_disable);
+    assert_eq!(change_count.get(), ch_before_disable);
+    assert_eq!(commit_count.get(), cmt_before_disable);
+
+    let fill_before = app
+        .window(wid)
+        .expect("w")
+        .node_motion(sl_scroll.fill())
+        .rect_override()
+        .expect("scroll fill rect");
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(w.set_scroll_offset(scroll_vp, LogicalPoint::new(px(0.0), px(20.0))));
+    }
+    let _ = app.step_window(wid, 16.0).expect("scroll fill sync");
+    let fill_after = app
+        .window(wid)
+        .expect("w")
+        .node_motion(sl_scroll.fill())
+        .rect_override()
+        .expect("scroll fill rect after");
+    assert!((fill_before[1] - fill_after[1] - 20.0).abs() < 0.5);
+    let _ = sl_scroll.set_value(app.window_mut(wid).expect("w"), 80.0, &theme);
 }

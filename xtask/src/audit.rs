@@ -407,6 +407,8 @@ const FORBIDDEN_OS_SDK_CRATES: &[&str] = &[
     "pollster",
     "ash",
     "libc",
+    "alsa",
+    "libloading",
 ];
 
 pub fn run(root: &Path) -> Result<(), AuditError> {
@@ -426,6 +428,7 @@ pub fn run(root: &Path) -> Result<(), AuditError> {
     check_single_integration_entry(root, &mut violations)?;
     check_font_pipeline_invariants(root, &mut violations)?;
     check_kytrix_protocol_alignment(root, &mut violations)?;
+    check_audio_pipeline_invariants(root, &mut violations)?;
 
     violations.sort_by(|a, b| {
         a.check
@@ -437,7 +440,7 @@ pub fn run(root: &Path) -> Result<(), AuditError> {
     });
 
     if violations.is_empty() {
-        println!("[PASS] audit: 0 violation(s) across all 16 zero-allowlist checks");
+        println!("[PASS] audit: 0 violation(s) across all 17 zero-allowlist checks");
         return Ok(());
     }
 
@@ -3898,6 +3901,195 @@ fn check_kytrix_protocol_alignment(
                             "forbidden `REFRESH_INTERVAL` in push-upgraded widget `{rel_dir}`"
                         ),
                     });
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+const AUDIO_FORBIDDEN_TOML_CRATES: &[&str] =
+    &["rodio", "cpal", "hound", "kira", "firewheel", "oddio"];
+
+const AUDIO_BANNED_EXTENSIONS: &[&str] = &["wav", "mp3", "ogg", "opus", "aac", "m4a"];
+
+const BANNED_LEGACY_AUDIO_SYMBOLS: &[&str] = &[
+    "NewsSoundPlayer",
+    "DefaultNewsSoundPlayer",
+    "LiquidationsSoundPlayer",
+    "DefaultLiquidationsSoundPlayer",
+    "CalendarSoundPlayer",
+    "RodioCalendarSoundPlayer",
+    "synthesize_chime_samples",
+    "synthesize_tone_samples",
+    "decode_wav_samples",
+];
+
+fn has_path_extension(value: &str, ext: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    lower
+        .strip_suffix(ext)
+        .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn check_audio_pipeline_invariants(
+    root: &Path,
+    violations: &mut Vec<Violation>,
+) -> Result<(), AuditError> {
+    let mut manifests = Vec::new();
+    let root_manifest = root.join("Cargo.toml");
+    if root_manifest.is_file() {
+        manifests.push(root_manifest);
+    }
+    manifests.extend(collect_workspace_manifests(root)?);
+
+    for manifest in manifests {
+        let content = read_utf8(&manifest)?;
+        for (idx, raw_line) in content.lines().enumerate() {
+            let code = strip_toml_line_comment(raw_line).trim();
+            if code.is_empty() {
+                continue;
+            }
+            for banned in AUDIO_FORBIDDEN_TOML_CRATES {
+                if contains_word(code, banned) {
+                    violations.push(Violation {
+                        check: "audio-pipeline-invariants",
+                        path: manifest.clone(),
+                        line: idx + 1,
+                        col: 1,
+                        detail: format!("forbidden `{banned}` reference in `Cargo.toml`"),
+                    });
+                }
+            }
+        }
+    }
+
+    let mut feature_manifests = vec![
+        root.join("crates/widget_registry/Cargo.toml"),
+        root.join("crates/kytrix/Cargo.toml"),
+    ];
+    let widgets_dir = root.join("crates/widgets");
+    if widgets_dir.is_dir() {
+        for entry in read_dir_sorted(&widgets_dir)? {
+            if entry.is_dir() {
+                feature_manifests.push(entry.join("Cargo.toml"));
+            }
+        }
+    }
+    for manifest in feature_manifests {
+        if !manifest.is_file() {
+            continue;
+        }
+        let content = read_utf8(&manifest)?;
+        let mut section = TomlSection::Other;
+        let mut brace_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        for (idx, raw_line) in content.lines().enumerate() {
+            let code = strip_toml_line_comment(raw_line).trim();
+            if code.is_empty() {
+                continue;
+            }
+            if brace_depth == 0
+                && bracket_depth == 0
+                && let Some(inner) = parse_toml_table_header(code)
+            {
+                section = classify_toml_section(inner);
+                if let TomlSection::FeaturesSub(sub_key) = &section
+                    && sub_key == "audio"
+                {
+                    violations.push(Violation {
+                        check: "audio-pipeline-invariants",
+                        path: manifest.clone(),
+                        line: idx + 1,
+                        col: 1,
+                        detail: "forbidden `[features.audio]` feature definition".to_owned(),
+                    });
+                }
+                continue;
+            }
+            if matches!(section, TomlSection::Features)
+                && brace_depth == 0
+                && bracket_depth == 0
+                && let Some((key, rest)) = parse_toml_table_key(code)
+                && rest.trim_start().starts_with('=')
+                && key == "audio"
+            {
+                violations.push(Violation {
+                    check: "audio-pipeline-invariants",
+                    path: manifest.clone(),
+                    line: idx + 1,
+                    col: 1,
+                    detail: "forbidden `audio` feature in `[features]`".to_owned(),
+                });
+            }
+            update_toml_depths(code, &mut brace_depth, &mut bracket_depth);
+        }
+    }
+
+    let crates_dir = root.join("crates");
+    if crates_dir.is_dir() {
+        let catalog_rs = root.join("crates/foundation/audio/src/catalog.rs");
+        let mut rs_files = Vec::new();
+        collect_rs_files(
+            &crates_dir,
+            &|p| skip_target_dir(p) || is_excluded_submodule(root, p),
+            &mut rs_files,
+        )?;
+        rs_files.sort();
+        for path in rs_files {
+            let content = read_utf8(&path)?;
+            let lexed = lex_rust(&content);
+
+            for_each_include_macro(&lexed.tokens, |macro_tok, args| {
+                if !matches!(&macro_tok.kind, TokenKind::Ident(id) if id == "include_bytes") {
+                    return;
+                }
+                for tok in args {
+                    if let TokenKind::StringLit(lit) = &tok.kind {
+                        if has_path_extension(lit, "flac") && path != catalog_rs {
+                            violations.push(Violation {
+                                check: "audio-pipeline-invariants",
+                                path: path.clone(),
+                                line: macro_tok.line,
+                                col: macro_tok.col,
+                                detail: "forbidden `.flac` `include_bytes!` outside `crates/foundation/audio/src/catalog.rs`".to_owned(),
+                            });
+                        }
+                        for ext in AUDIO_BANNED_EXTENSIONS {
+                            if has_path_extension(lit, ext) {
+                                violations.push(Violation {
+                                    check: "audio-pipeline-invariants",
+                                    path: path.clone(),
+                                    line: macro_tok.line,
+                                    col: macro_tok.col,
+                                    detail: format!(
+                                        "forbidden `.{ext}` `include_bytes!` in `crates/`"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            });
+
+            if is_under_crate_src(root, &path) {
+                let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if file_name != "tests.rs" && !file_name.ends_with("_tests.rs") {
+                    let prod_tokens = strip_cfg_test_items(&lexed.tokens);
+                    for tok in &prod_tokens {
+                        if let TokenKind::Ident(id) = &tok.kind
+                            && BANNED_LEGACY_AUDIO_SYMBOLS.contains(&id.as_str())
+                        {
+                            violations.push(Violation {
+                                check: "audio-pipeline-invariants",
+                                path: path.clone(),
+                                line: tok.line,
+                                col: tok.col,
+                                detail: format!("forbidden legacy audio symbol `{id}`"),
+                            });
+                        }
+                    }
                 }
             }
         }

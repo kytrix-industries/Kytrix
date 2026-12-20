@@ -51,7 +51,7 @@ use widget::{
 use crate::{
     app::{
         ai_runtime::AiModelRuntimeState,
-        services::{ShellServices, theme_config_from_app_config},
+        services::{ShellServices, audio_policy_from_settings, theme_config_from_app_config},
     },
     chrome::{
         backdrop::CircadianBackdropController,
@@ -236,6 +236,27 @@ impl ShellApp {
         });
 
         let registry = widget_registry::catalogue::build_registry().expect("widget registry");
+        let mut sound_cues = Vec::new();
+        for reg in registry.iter() {
+            for cue in reg.descriptor().sound_cues {
+                if let Some(preset_idx) = audio::catalog::preset_index(cue.default_preset) {
+                    sound_cues.push((
+                        cue.cue_id,
+                        audio::types::CueRoute {
+                            preset_idx,
+                            bus: cue.bus,
+                            priority: cue.priority,
+                        },
+                    ));
+                }
+            }
+        }
+        services.audio.register_cues(&sound_cues);
+        services
+            .audio
+            .apply_policy(&audio_policy_from_settings(&initial_cfg.audio));
+        host.services
+            .insert::<audio::hub::AudioHub>(Arc::clone(&services.audio));
         let default_ws_name = match initial_cfg.locale {
             Locale::En => "Workspace 1",
             Locale::ZhCn => "工作区 1",
@@ -916,6 +937,7 @@ impl ShellApp {
 
         let settings_ctx = SettingsContext {
             services: &self.services,
+            registry: &self.registry,
             updater: &self.services.updater,
             updater_phase: &updater_phase,
             auth_state: &auth_state,
@@ -1039,6 +1061,7 @@ impl ShellApp {
 
         let settings_ctx_render = SettingsContext {
             services: &self.services,
+            registry: &self.registry,
             updater: &self.services.updater,
             updater_phase: &updater_phase,
             auth_state: &auth_state,

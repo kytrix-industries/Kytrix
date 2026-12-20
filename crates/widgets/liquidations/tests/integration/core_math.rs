@@ -1,6 +1,14 @@
 use std::{sync::Arc, time::Duration};
 
 use ahash::{AHashMap, AHashSet};
+use audio::{
+    catalog::{
+        PRESET_LIQ_LONG, PRESET_LIQ_LONG_WHALE, PRESET_LIQ_SHORT, PRESET_LIQ_SHORT_WHALE,
+        preset_index,
+    },
+    hub::AudioHub,
+    types::{AudioBus, AudioPolicyConfig, AudioPriority, CueRoute, SoundCueId},
+};
 use data_core::{
     decimal::{Decimal, parse_decimal},
     download::BoxFuture,
@@ -30,6 +38,7 @@ use market_model::{
     },
 };
 use parking_lot::Mutex;
+use platform_audio::api::MemoryAudioBackend;
 use proptest::prelude::*;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
@@ -62,9 +71,9 @@ use widget_liquidations::{
         format_usd_notional_compact, format_usd_notional_exact,
     },
     sound::{
-        AlertToneKind, CascadeSoundThrottle, DefaultLiquidationsSoundPlayer,
-        LiquidationsSoundPlayer, LiquidationsSoundPlayerHandle, NORMAL_SOUND_THROTTLE,
-        WHALE_SOUND_THROTTLE,
+        AlertToneKind, CUE_LONG_LIQ, CUE_LONG_WHALE, CUE_SHORT_LIQ, CUE_SHORT_WHALE,
+        CascadeSoundThrottle, LIQUIDATIONS_SOUND_CUES, LiquidationAudioFilter, ListingAudioMeta,
+        NORMAL_SOUND_THROTTLE, WHALE_SOUND_THROTTLE,
     },
     symbol_picker::{SymbolPickerModel, SymbolPickerSide},
     widget::LiquidationsWidget,
@@ -91,25 +100,28 @@ pub(crate) fn sym(s: &str) -> SmolStr {
     SmolStr::new(s)
 }
 
-#[derive(Default)]
-pub(crate) struct SpySoundPlayer {
-    played: Mutex<Vec<AlertToneKind>>,
-}
-
-impl SpySoundPlayer {
-    pub(crate) fn snapshot(&self) -> Vec<AlertToneKind> {
-        self.played.lock().clone()
-    }
-
-    pub(crate) fn clear(&self) {
-        self.played.lock().clear();
-    }
-}
-
-impl LiquidationsSoundPlayer for SpySoundPlayer {
-    fn play(&self, tone: AlertToneKind) {
-        self.played.lock().push(tone);
-    }
+pub(crate) fn make_recording_audio_hub() -> Arc<AudioHub> {
+    let cues: Vec<(SoundCueId, CueRoute)> = LIQUIDATIONS_SOUND_CUES
+        .iter()
+        .map(|desc| {
+            (
+                desc.cue_id,
+                CueRoute {
+                    preset_idx: preset_index(desc.default_preset).expect("valid preset"),
+                    bus: desc.bus,
+                    priority: desc.priority,
+                },
+            )
+        })
+        .collect();
+    let hub = AudioHub::new(
+        Arc::new(MemoryAudioBackend::default()),
+        cues,
+        AudioPolicyConfig::default(),
+    )
+    .expect("memory audio hub")
+    .with_cue_recording();
+    Arc::new(hub)
 }
 
 pub(crate) struct FakeLiquidationsRig {
@@ -600,7 +612,7 @@ pub(crate) fn hyperliquid_perp_listing(coin: &str) -> ListingInfo {
 
 pub(crate) fn make_harness(
     rig: Arc<FakeLiquidationsRig>,
-    sound: Option<Arc<SpySoundPlayer>>,
+    audio: Option<Arc<AudioHub>>,
     config: LiquidationsConfig,
     size: (f32, f32),
 ) -> WidgetHarness {
@@ -637,10 +649,8 @@ pub(crate) fn make_harness(
         move |_, services, _| {
             services.insert::<dyn CatalogReader>(Arc::clone(&rig) as Arc<dyn CatalogReader>);
             services.insert::<dyn MarketDataSource>(Arc::clone(&rig) as Arc<dyn MarketDataSource>);
-            if let Some(spy) = &sound {
-                services.insert(Arc::new(LiquidationsSoundPlayerHandle::from_arc(
-                    Arc::clone(spy) as Arc<dyn LiquidationsSoundPlayer>,
-                )));
+            if let Some(hub) = &audio {
+                services.insert(Arc::clone(hub));
             }
         },
     )
@@ -864,8 +874,105 @@ fn formatting_and_sound_throttle_helpers_behave_accurately() {
         AlertToneKind::LongLiquidated
     ));
 
-    let default_player = DefaultLiquidationsSoundPlayer::new();
-    let _ = &default_player as &dyn LiquidationsSoundPlayer;
+    assert_eq!(AlertToneKind::ShortLiquidated.cue_id(), CUE_SHORT_LIQ);
+    assert_eq!(AlertToneKind::LongLiquidated.cue_id(), CUE_LONG_LIQ);
+    assert_eq!(AlertToneKind::ShortWhale.cue_id(), CUE_SHORT_WHALE);
+    assert_eq!(AlertToneKind::LongWhale.cue_id(), CUE_LONG_WHALE);
+    assert_eq!(LIQUIDATIONS_SOUND_CUES.len(), 4);
+    assert_eq!(LIQUIDATIONS_SOUND_CUES[0].cue_id, CUE_SHORT_LIQ);
+    assert_eq!(LIQUIDATIONS_SOUND_CUES[0].label_key, "audio.cue.liq_short");
+    assert_eq!(LIQUIDATIONS_SOUND_CUES[0].default_preset, PRESET_LIQ_SHORT);
+    assert_eq!(LIQUIDATIONS_SOUND_CUES[0].bus, AudioBus::Alerts);
+    assert_eq!(LIQUIDATIONS_SOUND_CUES[0].priority, AudioPriority::Normal);
+    assert_eq!(LIQUIDATIONS_SOUND_CUES[1].cue_id, CUE_LONG_LIQ);
+    assert_eq!(LIQUIDATIONS_SOUND_CUES[1].label_key, "audio.cue.liq_long");
+    assert_eq!(LIQUIDATIONS_SOUND_CUES[1].default_preset, PRESET_LIQ_LONG);
+    assert_eq!(LIQUIDATIONS_SOUND_CUES[1].bus, AudioBus::Alerts);
+    assert_eq!(LIQUIDATIONS_SOUND_CUES[1].priority, AudioPriority::Normal);
+    assert_eq!(LIQUIDATIONS_SOUND_CUES[2].cue_id, CUE_SHORT_WHALE);
+    assert_eq!(
+        LIQUIDATIONS_SOUND_CUES[2].label_key,
+        "audio.cue.liq_short_whale"
+    );
+    assert_eq!(
+        LIQUIDATIONS_SOUND_CUES[2].default_preset,
+        PRESET_LIQ_SHORT_WHALE
+    );
+    assert_eq!(LIQUIDATIONS_SOUND_CUES[2].bus, AudioBus::Alerts);
+    assert_eq!(LIQUIDATIONS_SOUND_CUES[2].priority, AudioPriority::Critical);
+    assert_eq!(LIQUIDATIONS_SOUND_CUES[3].cue_id, CUE_LONG_WHALE);
+    assert_eq!(
+        LIQUIDATIONS_SOUND_CUES[3].label_key,
+        "audio.cue.liq_long_whale"
+    );
+    assert_eq!(
+        LIQUIDATIONS_SOUND_CUES[3].default_preset,
+        PRESET_LIQ_LONG_WHALE
+    );
+    assert_eq!(LIQUIDATIONS_SOUND_CUES[3].bus, AudioBus::Alerts);
+    assert_eq!(LIQUIDATIONS_SOUND_CUES[3].priority, AudioPriority::Critical);
+
+    let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    let okx_inv = okx_inverse_swap_listing("BTC-USD-SWAP", "BTC", "USD", "0.1", "1", "100");
+    let mut listing_meta = AHashMap::new();
+    listing_meta.insert(
+        bin_btc.key.clone(),
+        ListingAudioMeta {
+            quantity_kind: bin_btc.quantity_kind,
+            contract_size: Decimal::ONE,
+            is_inverse: false,
+            base_symbol: bin_btc.unified_symbol(),
+        },
+    );
+    listing_meta.insert(
+        okx_inv.key.clone(),
+        ListingAudioMeta {
+            quantity_kind: okx_inv.quantity_kind,
+            contract_size: dec("100"),
+            is_inverse: true,
+            base_symbol: okx_inv.unified_symbol(),
+        },
+    );
+    let mut filter = LiquidationAudioFilter {
+        audio_enabled: true,
+        min_notional_usd: 10_000.0,
+        audio_min_notional_usd: 100_000.0,
+        side_filter: None,
+        venue_mask: VenueMask::ALL,
+        selected_symbols: AHashSet::new(),
+        listing_meta,
+    };
+    let btc_order = ForceOrder {
+        listing: bin_btc.key,
+        position_side: PositionSide::Short,
+        price: dec("60000"),
+        quantity: dec("2.0"),
+        timestamp: t,
+    };
+    assert_eq!(filter.matches_notional(&btc_order), Some(120_000.0));
+    let inv_order = ForceOrder {
+        listing: okx_inv.key,
+        position_side: PositionSide::Long,
+        price: dec("67500"),
+        quantity: dec("1350"),
+        timestamp: t,
+    };
+    assert_eq!(filter.matches_notional(&inv_order), Some(135_000.0));
+    filter.side_filter = Some(PositionSide::Short);
+    assert_eq!(filter.matches_notional(&inv_order), None);
+    filter.side_filter = None;
+    filter.venue_mask = VenueMask::single(VenueId::Binance);
+    assert_eq!(filter.matches_notional(&inv_order), None);
+    filter.venue_mask = VenueMask::ALL;
+    filter.selected_symbols.insert(sym("BTC/USD:BTC"));
+    assert_eq!(filter.matches_notional(&btc_order), None);
+    assert_eq!(filter.matches_notional(&inv_order), Some(135_000.0));
+    filter.selected_symbols.clear();
+    filter.min_notional_usd = 500_000.0;
+    assert_eq!(filter.matches_notional(&btc_order), None);
+    filter.min_notional_usd = 0.0;
+    filter.audio_enabled = false;
+    assert_eq!(filter.matches_notional(&btc_order), None);
 }
 
 #[test]
@@ -877,6 +984,10 @@ fn config_roundtrip_and_descriptor_contract() {
     assert_eq!(
         LiquidationsWidget::DESCRIPTOR.min_size,
         LogicalSize::new(px(320.0), px(220.0))
+    );
+    assert_eq!(
+        LiquidationsWidget::DESCRIPTOR.sound_cues,
+        LIQUIDATIONS_SOUND_CUES
     );
 
     let default_cfg = LiquidationsConfig::default();

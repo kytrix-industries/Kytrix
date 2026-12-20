@@ -37,6 +37,10 @@ pub enum ConfigError {
     UnknownProxy { name: SmolStr },
     #[error("proxy `{name}` is still referenced by {reference}")]
     ProxyInUse { name: SmolStr, reference: SmolStr },
+    #[error("invalid audio volume for `{field}`: {value} (must be in 0..=100)")]
+    InvalidAudioVolume { field: &'static str, value: u8 },
+    #[error("invalid audio cue override for `{cue_id}`")]
+    InvalidAudioCueOverride { cue_id: SmolStr },
     #[error("secret error: {0}")]
     Secret(#[from] SecretError),
     #[error("too many pinned markets ({actual}, maximum {max})")]

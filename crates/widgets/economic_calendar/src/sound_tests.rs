@@ -1,50 +1,49 @@
-use std::{
-    sync::atomic::{AtomicUsize, Ordering},
-    time::{Duration, Instant},
+use std::time::{Duration, Instant};
+
+use audio::{
+    catalog::{PRESET_CRYSTAL_PING, PRESET_SONAR_PULSE},
+    types::{AudioBus, AudioPriority},
 };
 
-use super::sound::*;
+use super::sound::{
+    CUE_CALENDAR_LIVE_RELEASE, CUE_CALENDAR_PRE_RELEASE, CalendarSoundThrottle, CalendarTone,
+    ECONOMIC_CALENDAR_SOUND_CUES,
+};
 
-struct CountingPlayer {
-    pre: AtomicUsize,
-    live: AtomicUsize,
-}
-
-impl CountingPlayer {
-    fn new() -> Self {
-        Self {
-            pre: AtomicUsize::new(0),
-            live: AtomicUsize::new(0),
-        }
-    }
-}
-
-impl CalendarSoundPlayer for CountingPlayer {
-    fn play_pre_release(&self) {
-        self.pre.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn play_live_release(&self) {
-        self.live.fetch_add(1, Ordering::Relaxed);
-    }
+#[test]
+fn calendar_tones_map_to_expected_cue_ids() {
+    assert_eq!(CalendarTone::PreRelease.cue_id(), CUE_CALENDAR_PRE_RELEASE);
+    assert_eq!(
+        CalendarTone::LiveRelease.cue_id(),
+        CUE_CALENDAR_LIVE_RELEASE
+    );
+    assert_eq!(
+        CalendarTone::PreRelease.cue_id().as_str(),
+        "economic_calendar.pre_release"
+    );
+    assert_eq!(
+        CalendarTone::LiveRelease.cue_id().as_str(),
+        "economic_calendar.live_release"
+    );
 }
 
 #[test]
-fn handles_and_rodio_player_never_panic_without_audio_device() {
-    let silent = CalendarSoundPlayerHandle::new(SilentCalendarSoundPlayer);
-    silent.play(CalendarTone::PreRelease);
-    silent.play(CalendarTone::LiveRelease);
+fn sound_cues_descriptor_table_matches_contract() {
+    assert_eq!(ECONOMIC_CALENDAR_SOUND_CUES.len(), 2);
 
-    let counter = std::sync::Arc::new(CountingPlayer::new());
-    let handle = CalendarSoundPlayerHandle::from_arc(counter.clone());
-    handle.play_pre_release();
-    handle.play_live_release();
-    assert_eq!(counter.pre.load(Ordering::Relaxed), 1);
-    assert_eq!(counter.live.load(Ordering::Relaxed), 1);
+    let pre = ECONOMIC_CALENDAR_SOUND_CUES[0];
+    assert_eq!(pre.cue_id, CUE_CALENDAR_PRE_RELEASE);
+    assert_eq!(pre.label_key, "audio.cue.calendar_pre_release");
+    assert_eq!(pre.default_preset, PRESET_SONAR_PULSE);
+    assert_eq!(pre.bus, AudioBus::Alerts);
+    assert_eq!(pre.priority, AudioPriority::Normal);
 
-    let rodio_player = RodioCalendarSoundPlayer::new();
-    rodio_player.play_pre_release();
-    rodio_player.play_live_release();
+    let live = ECONOMIC_CALENDAR_SOUND_CUES[1];
+    assert_eq!(live.cue_id, CUE_CALENDAR_LIVE_RELEASE);
+    assert_eq!(live.label_key, "audio.cue.calendar_live_release");
+    assert_eq!(live.default_preset, PRESET_CRYSTAL_PING);
+    assert_eq!(live.bus, AudioBus::Alerts);
+    assert_eq!(live.priority, AudioPriority::High);
 }
 
 #[test]
@@ -59,21 +58,4 @@ fn throttle_enforces_800ms_cooldown() {
     assert!(throttle.allows_ms(1_000));
     assert!(!throttle.allows_ms(1_799));
     assert!(throttle.allows_ms(1_800));
-}
-
-#[cfg(feature = "audio")]
-#[test]
-fn synthesized_chimes_have_valid_stereo_pcm() {
-    for tone in [CalendarTone::PreRelease, CalendarTone::LiveRelease] {
-        let (channels, sample_rate, samples) = synthesize_chime_samples(tone);
-        assert_eq!(channels.get(), 2);
-        assert_eq!(sample_rate.get(), 44_100);
-        assert!(!samples.is_empty());
-        assert_eq!(samples.len() % 2, 0);
-        assert!(
-            samples
-                .iter()
-                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
-        );
-    }
 }

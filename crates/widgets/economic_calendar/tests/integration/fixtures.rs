@@ -1,11 +1,10 @@
-use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
+use audio::{
+    catalog::preset_index,
+    hub::AudioHub,
+    types::{AudioPolicyConfig, CueRoute},
+};
 use data_core::time::UnixMillis;
 use kytrix_model::{
     domains::{
@@ -17,6 +16,7 @@ use kytrix_model::{
     ports::KytrixDataSource,
     session::{PlanCode, PlanFeatures, SessionEntitlements},
 };
+use platform_audio::api::MemoryAudioBackend;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     headless::HeadlessBackend,
@@ -34,7 +34,7 @@ use widget::{
 use widget_economic_calendar::{
     clock::{CalendarClock, ManualCalendarClock, add_days_clamped, event_utc_ms},
     config::EconomicCalendarConfig,
-    sound::{CalendarSoundPlayer, CalendarTone},
+    sound::ECONOMIC_CALENDAR_SOUND_CUES,
     widget::EconomicCalendarWidget,
 };
 
@@ -54,62 +54,29 @@ pub fn metric(display: &str, numeric: Option<f64>, unit: Option<&str>) -> Calend
     }
 }
 
-pub struct FakeSoundPlayer {
-    pre_release_count: AtomicU64,
-    live_release_count: AtomicU64,
-    tones: Mutex<Vec<CalendarTone>>,
-}
-
-impl Default for FakeSoundPlayer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl FakeSoundPlayer {
-    pub fn new() -> Self {
-        Self {
-            pre_release_count: AtomicU64::new(0),
-            live_release_count: AtomicU64::new(0),
-            tones: Mutex::new(Vec::new()),
-        }
-    }
-
-    pub fn pre_release_count(&self) -> u64 {
-        self.pre_release_count.load(Ordering::Acquire)
-    }
-
-    pub fn live_release_count(&self) -> u64 {
-        self.live_release_count.load(Ordering::Acquire)
-    }
-
-    pub fn total_count(&self) -> u64 {
-        self.pre_release_count() + self.live_release_count()
-    }
-
-    pub fn clear(&self) {
-        self.pre_release_count.store(0, Ordering::Release);
-        self.live_release_count.store(0, Ordering::Release);
-        self.tones.lock().expect("tones lock").clear();
-    }
-}
-
-impl CalendarSoundPlayer for FakeSoundPlayer {
-    fn play_pre_release(&self) {
-        self.pre_release_count.fetch_add(1, Ordering::AcqRel);
-        self.tones
-            .lock()
-            .expect("tones lock")
-            .push(CalendarTone::PreRelease);
-    }
-
-    fn play_live_release(&self) {
-        self.live_release_count.fetch_add(1, Ordering::AcqRel);
-        self.tones
-            .lock()
-            .expect("tones lock")
-            .push(CalendarTone::LiveRelease);
-    }
+pub fn make_test_audio_hub() -> Arc<AudioHub> {
+    let initial_cues = ECONOMIC_CALENDAR_SOUND_CUES
+        .iter()
+        .map(|desc| {
+            (
+                desc.cue_id,
+                CueRoute {
+                    preset_idx: preset_index(desc.default_preset).expect("valid audio preset"),
+                    bus: desc.bus,
+                    priority: desc.priority,
+                },
+            )
+        })
+        .collect();
+    Arc::new(
+        AudioHub::new(
+            Arc::new(MemoryAudioBackend::default()),
+            initial_cues,
+            AudioPolicyConfig::default(),
+        )
+        .expect("audio hub")
+        .with_cue_recording(),
+    )
 }
 
 pub fn entitled_session(enabled: bool) -> SessionEntitlements {
@@ -408,7 +375,7 @@ pub fn seed_detail(hub: &InMemoryKytrixHub, key: &str, detail: EconomicCalendarD
 pub fn make_calendar_harness(
     hub: Arc<InMemoryKytrixHub>,
     clock: Arc<ManualCalendarClock>,
-    sound: Arc<FakeSoundPlayer>,
+    audio: Arc<AudioHub>,
     config: EconomicCalendarConfig,
     size: (f32, f32),
     account_id: Option<&str>,
@@ -448,9 +415,7 @@ pub fn make_calendar_harness(
             host.account.set(acct);
             services.insert::<dyn KytrixDataSource>(Arc::clone(&hub) as Arc<dyn KytrixDataSource>);
             services.insert::<dyn CalendarClock>(Arc::clone(&clock) as Arc<dyn CalendarClock>);
-            services.insert::<dyn CalendarSoundPlayer>(
-                Arc::clone(&sound) as Arc<dyn CalendarSoundPlayer>
-            );
+            services.insert(audio);
         },
     )
 }

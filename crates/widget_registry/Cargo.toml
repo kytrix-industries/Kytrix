@@ -4,14 +4,6 @@ version.workspace = true
 publish.workspace = true
 edition.workspace = true
 
-[features]
-default = ["audio"]
-audio = [
-    "widget_news/audio",
-    "widget_liquidations/audio",
-    "widget_economic_calendar/audio",
-]
-
 [dependencies]
 widget = { workspace = true }
 
@@ -37,12 +29,14 @@ widget_x_feed = { workspace = true }
 
 [dev-dependencies]
 accesskit = { workspace = true }
+audio.workspace = true
 data_core = { workspace = true }
 i18n = { workspace = true }
 i18n_locales = { workspace = true }
 image = { workspace = true }
 kytrix_model.workspace = true
 market_model.workspace = true
+platform_audio.workspace = true
 serde_json = { workspace = true }
 smol_str = { workspace = true }
 time = { workspace = true }

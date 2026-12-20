@@ -36,14 +36,14 @@ use widget_liquidations::{
     config::{LiquidationsConfig, LiquidationsDisplayMode, MinNotionalFilter, StatsTimeWindow},
     engine::StreamLane,
     format::format_time_sec,
-    sound::AlertToneKind,
+    sound::{CUE_LONG_WHALE, CUE_SHORT_LIQ, CUE_SHORT_WHALE},
     view::{HOVER_CARD_WIDTH_PX, UnifiedWidthTier, filter_control_height},
     widget::LiquidationsWidget,
 };
 
 use crate::core_math::{
-    FakeLiquidationsRig, SpySoundPlayer, binance_perp_listing, binance_spot_listing, make_harness,
-    okx_inverse_swap_listing, okx_linear_swap_listing, sym, ts,
+    FakeLiquidationsRig, binance_perp_listing, binance_spot_listing, make_harness,
+    make_recording_audio_hub, okx_inverse_swap_listing, okx_linear_swap_listing, sym, ts,
 };
 
 fn widget_ref(h: &WidgetHarness) -> &LiquidationsWidget {
@@ -1554,10 +1554,10 @@ fn audio_alerts_respect_toggle_threshold_filters_and_side_tones() {
     rig.load_binance(vec![bin_btc.clone()]);
     rig.load_okx(vec![okx_sol.clone()]);
 
-    let sound = Arc::new(SpySoundPlayer::default());
+    let audio = make_recording_audio_hub();
     let mut h = make_harness(
         Arc::clone(&rig),
-        Some(Arc::clone(&sound)),
+        Some(Arc::clone(&audio)),
         LiquidationsConfig::default(),
         (520.0, 480.0),
     );
@@ -1577,7 +1577,7 @@ fn audio_alerts_respect_toggle_threshold_filters_and_side_tones() {
         harness.visible_texts().iter().any(|t| t.contains("$1.00M"))
     });
     h.pump_until_idle(80);
-    assert!(sound.snapshot().is_empty());
+    assert!(audio.recorded_cues().is_empty());
 
     let header_children = h.window().children(widget_ref(&h).header_slot_node());
     let audio_btn = widget_ref(&h).audio_btn_node();
@@ -1645,7 +1645,7 @@ fn audio_alerts_respect_toggle_threshold_filters_and_side_tones() {
             .iter()
             .any(|t| t.contains("$50.00K"))
     });
-    assert!(sound.snapshot().is_empty());
+    assert!(audio.recorded_cues().is_empty());
 
     rig.push_force_order(
         &rig.binance_perp_route,
@@ -1655,8 +1655,13 @@ fn audio_alerts_respect_toggle_threshold_filters_and_side_tones() {
         "3.000",
         1_700_000_003_000,
     );
-    h.pump_until(Duration::from_secs(3), |_| !sound.snapshot().is_empty());
-    assert_eq!(sound.snapshot(), vec![AlertToneKind::ShortLiquidated]);
+    h.pump_until(Duration::from_secs(3), |_| {
+        !audio.recorded_cues().is_empty()
+    });
+    assert_eq!(
+        audio.recorded_cues(),
+        vec![SmolStr::new_static(CUE_SHORT_LIQ.as_str())]
+    );
 
     rig.push_force_order(
         &rig.binance_perp_route,
@@ -1666,13 +1671,16 @@ fn audio_alerts_respect_toggle_threshold_filters_and_side_tones() {
         "6.000",
         1_700_000_004_000,
     );
-    h.pump_until(Duration::from_secs(3), |_| sound.snapshot().len() == 2);
+    h.pump_until(Duration::from_secs(3), |_| audio.recorded_cues().len() == 2);
     assert_eq!(
-        sound.snapshot(),
-        vec![AlertToneKind::ShortLiquidated, AlertToneKind::LongWhale]
+        audio.recorded_cues(),
+        vec![
+            SmolStr::new_static(CUE_SHORT_LIQ.as_str()),
+            SmolStr::new_static(CUE_LONG_WHALE.as_str()),
+        ]
     );
 
-    sound.clear();
+    audio.clear_recorded_cues();
     h.pump_until_idle(80);
     let audio_btn2 = widget_ref(&h).audio_btn_node();
     h.click_node(audio_btn2);
@@ -1700,7 +1708,7 @@ fn audio_alerts_respect_toggle_threshold_filters_and_side_tones() {
             .iter()
             .any(|t| t.contains("$200.00K"))
     });
-    assert!(sound.snapshot().is_empty());
+    assert!(audio.recorded_cues().is_empty());
 
     open_filter_popover(&mut h);
     let venue_sel = widget_ref(&h)
@@ -1725,7 +1733,158 @@ fn audio_alerts_respect_toggle_threshold_filters_and_side_tones() {
     );
     std::thread::sleep(Duration::from_millis(30));
     h.pump_frames(6, 16.6);
-    assert!(sound.snapshot().is_empty());
+    assert!(audio.recorded_cues().is_empty());
+
+    let longs_btn = widget_ref(&h).mode_button_node(LiquidationsDisplayMode::LongsOnly);
+    h.click_node(longs_btn);
+    h.pump_until_idle(40);
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_btc.key,
+        PositionSide::Short,
+        "100000.0",
+        "7.000",
+        1_700_000_006_000,
+    );
+    std::thread::sleep(Duration::from_millis(30));
+    h.pump_frames(6, 16.6);
+    assert!(audio.recorded_cues().is_empty());
+}
+
+#[test]
+fn live_whale_liquidation_fires_cue_in_tokio_worker_before_harness_tick() {
+    let rig = Arc::new(FakeLiquidationsRig::new());
+    let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    rig.load_binance(vec![bin_btc.clone()]);
+
+    let audio = make_recording_audio_hub();
+    let mut h = make_harness(
+        Arc::clone(&rig),
+        Some(Arc::clone(&audio)),
+        LiquidationsConfig {
+            audio_enabled: true,
+            ..LiquidationsConfig::default()
+        },
+        (520.0, 480.0),
+    );
+    h.pump_until(Duration::from_secs(3), |_| {
+        rig.has_channel(&rig.binance_perp_route)
+    });
+    h.pump_until_idle(40);
+    assert!(audio.recorded_cues().is_empty());
+
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_btc.key,
+        PositionSide::Short,
+        "100000.0",
+        "6.000",
+        1_700_000_001_000,
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while audio.count_cue(CUE_SHORT_WHALE.as_str()) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for CUE_SHORT_WHALE in Tokio worker before UI tick"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        audio.recorded_cues(),
+        vec![SmolStr::new_static(CUE_SHORT_WHALE.as_str())]
+    );
+
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("$600.00K"))
+    });
+    h.pump_until_idle(80);
+    assert_eq!(audio.count_cue(CUE_SHORT_WHALE.as_str()), 1);
+}
+
+#[test]
+fn tokio_worker_inverse_and_contract_sized_orders_match_engine_notional_and_whale_cutoff() {
+    let rig = Arc::new(FakeLiquidationsRig::new());
+    let okx_inv = okx_inverse_swap_listing("BTC-USD-SWAP", "BTC", "USD", "0.1", "1", "100");
+    let okx_lin = okx_linear_swap_listing("ETH-USDT-SWAP", "ETH", "USDT", "0.01", "1", "0.1");
+    rig.load_okx(vec![okx_inv.clone(), okx_lin.clone()]);
+
+    let audio = make_recording_audio_hub();
+    let mut h = make_harness(
+        Arc::clone(&rig),
+        Some(Arc::clone(&audio)),
+        LiquidationsConfig {
+            audio_enabled: true,
+            audio_min_notional: widget_liquidations::config::AudioMinNotional::N100K,
+            ..LiquidationsConfig::default()
+        },
+        (760.0, 520.0),
+    );
+    h.pump_until(Duration::from_secs(3), |_| {
+        rig.has_channel(&rig.okx_swap_route)
+    });
+    h.pump_until_idle(40);
+    assert!(audio.recorded_cues().is_empty());
+
+    rig.push_force_order(
+        &rig.okx_swap_route,
+        &okx_inv.key,
+        PositionSide::Short,
+        "60000.0",
+        "999",
+        1_700_000_001_000,
+    );
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(audio.recorded_cues().is_empty());
+
+    rig.push_force_order(
+        &rig.okx_swap_route,
+        &okx_inv.key,
+        PositionSide::Short,
+        "60000.0",
+        "5000",
+        1_700_000_002_000,
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while audio.count_cue(CUE_SHORT_WHALE.as_str()) == 0 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    rig.push_force_order(
+        &rig.okx_swap_route,
+        &okx_lin.key,
+        PositionSide::Long,
+        "3000.00",
+        "500",
+        1_700_000_003_000,
+    );
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(3);
+    while audio.recorded_cues().len() < 2 {
+        assert!(std::time::Instant::now() < deadline2);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        audio.recorded_cues(),
+        vec![
+            SmolStr::new_static(CUE_SHORT_WHALE.as_str()),
+            SmolStr::new_static(widget_liquidations::sound::CUE_LONG_LIQ.as_str()),
+        ]
+    );
+
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("$150.00K"))
+    });
+    h.pump_until_idle(60);
+    assert_contains_text(h.window(), "$99.90K");
+    assert_contains_text(h.window(), "$500.00K");
+    assert_contains_text(h.window(), "$150.00K");
 }
 
 #[test]

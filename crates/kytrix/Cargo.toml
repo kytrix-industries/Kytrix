@@ -5,10 +5,9 @@ publish.workspace = true
 edition.workspace = true
 
 [features]
-default = ["ai", "audio"]
+default = ["ai"]
 production = ["kytrix_client/production"]
 ai = ["dep:local_ai"]
-audio = ["widget_registry/audio"]
 
 [[bin]]
 name="Kytrix"
@@ -18,6 +17,7 @@ path="src/main.rs"
 [dependencies]
 accesskit = { workspace = true }
 ahash = { workspace = true }
+audio.workspace = true
 bytes = { workspace = true }
 config = { workspace = true }
 data_core = { workspace = true }
@@ -35,6 +35,7 @@ market_model = { workspace = true }
 market_runtime = { workspace = true }
 nucleo = { workspace = true }
 parking_lot = { workspace = true }
+platform_audio.workspace = true
 platform_process = { workspace = true }
 resvg = { workspace = true }
 semver = { workspace = true }

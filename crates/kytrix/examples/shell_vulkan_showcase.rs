@@ -5,6 +5,7 @@ use std::{
     time::Duration,
 };
 
+use audio::{hub::AudioHub, types::AudioPolicyConfig};
 use config::{
     hub::ConfigHub,
     secret::{InMemorySecretStore, SecretStore},
@@ -54,6 +55,7 @@ use market_model::{
         OKX_SWAP, POLYMARKET_PREDICT, ScopeDescriptor, VenueId, VenueRoute,
     },
 };
+use platform_audio::api::NullAudioBackend;
 use semver::Version;
 use smol_str::SmolStr;
 use tempfile::TempDir;
@@ -696,6 +698,14 @@ fn main() {
         installer,
     );
     let ai_translator = SwappableLocalTranslator::new(handle.clone());
+    let audio = Arc::new(
+        AudioHub::new(
+            Arc::new(NullAudioBackend),
+            Vec::new(),
+            AudioPolicyConfig::default(),
+        )
+        .expect("audio hub"),
+    );
 
     let updated_at = ts(1_784_125_800_000);
     let (_market_ws_tx, market_ws_metrics) = watch::channel(Arc::from(vec![
@@ -762,6 +772,7 @@ fn main() {
         downloads,
         updater,
         ai_translator,
+        audio,
         market_ws_metrics,
         kytrix_ws_metrics,
     };

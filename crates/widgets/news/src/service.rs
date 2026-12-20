@@ -1,5 +1,12 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
+use audio::hub::AudioHub;
 use data_core::stream::{StreamCloseReason, StreamEvent, StreamState};
 use kytrix_model::{domains::NewsEvent, ports::KytrixDataSource};
 use tokio::{runtime::Handle, time::Instant as TokioInstant};
@@ -7,7 +14,10 @@ use tokio_util::sync::CancellationToken;
 use ui::runtime::types::Dispatcher;
 use widget::async_bridge::{ChannelSender, StreamScope, WidgetChannel};
 
-use crate::model::{MAX_NEWS_ITEMS, NewsError, NewsFeed, NewsItem, NewsSnapshot};
+use crate::{
+    model::{MAX_NEWS_ITEMS, NewsError, NewsFeed, NewsItem, NewsSnapshot},
+    sound::{CUE_NEWS_ALERT, SoundThrottle},
+};
 
 const STREAM_EVENT_CAPACITY: usize = 32;
 const ENTITLEMENT_EVENT_CAPACITY: usize = 16;
@@ -28,15 +38,25 @@ pub enum NewsStreamEvent {
 
 pub struct NewsStreamService {
     source: Arc<dyn KytrixDataSource>,
+    audio: Option<Arc<AudioHub>>,
+    sound_enabled: Arc<AtomicBool>,
     scope: StreamScope<StreamSlot>,
     channel: WidgetChannel<NewsStreamEvent, (), NewsSnapshot>,
     entitlements_channel: WidgetChannel<bool, (), ()>,
 }
 
 impl NewsStreamService {
-    pub fn new(source: Arc<dyn KytrixDataSource>, runtime: Handle, dispatcher: Dispatcher) -> Self {
+    pub fn new(
+        source: Arc<dyn KytrixDataSource>,
+        runtime: Handle,
+        dispatcher: Dispatcher,
+        audio: Option<Arc<AudioHub>>,
+        sound_enabled: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             source,
+            audio,
+            sound_enabled,
             scope: StreamScope::new(runtime),
             channel: WidgetChannel::new(STREAM_EVENT_CAPACITY, dispatcher.clone()),
             entitlements_channel: WidgetChannel::new(ENTITLEMENT_EVENT_CAPACITY, dispatcher),
@@ -69,9 +89,11 @@ impl NewsStreamService {
         let epoch = self.channel.advance_epoch();
         let sender = self.channel.sender_for_epoch(epoch);
         let source = Arc::clone(&self.source);
+        let audio = self.audio.clone();
+        let sound_enabled = Arc::clone(&self.sound_enabled);
         self.scope
             .start_or_replace(StreamSlot::News, move |_epoch, token| async move {
-                run_stream(source, seed_items, sender, token).await;
+                run_stream(source, seed_items, sender, audio, sound_enabled, token).await;
             });
     }
 
@@ -141,10 +163,29 @@ async fn run_entitlements_watch(
     }
 }
 
+fn maybe_play_live_alert(
+    audio: Option<&AudioHub>,
+    sound_enabled: &AtomicBool,
+    throttle: &mut SoundThrottle,
+    prev_lead: Option<u64>,
+    next_lead: Option<u64>,
+) {
+    if next_lead.is_some()
+        && next_lead != prev_lead
+        && sound_enabled.load(Ordering::Acquire)
+        && let Some(hub) = audio
+        && throttle.allows(Instant::now())
+    {
+        hub.play_cue(CUE_NEWS_ALERT.as_str());
+    }
+}
+
 async fn run_stream(
     source: Arc<dyn KytrixDataSource>,
     seed_items: Vec<NewsItem>,
     sender: ChannelSender<NewsStreamEvent, (), NewsSnapshot>,
+    audio: Option<Arc<AudioHub>>,
+    sound_enabled: Arc<AtomicBool>,
     token: CancellationToken,
 ) {
     if sender
@@ -175,6 +216,7 @@ async fn run_stream(
     let mut initial_batch_flushed = !feed.is_empty();
     let mut burst_deadline: Option<TokioInstant> = None;
     let mut published_active = false;
+    let mut throttle = SoundThrottle::new();
 
     if !handle_stream_state(stream.state(), &sender, &mut published_active).await {
         return;
@@ -209,8 +251,19 @@ async fn run_stream(
                                 initial_batch_flushed = true;
                             }
                             Some(StreamEvent::Item(NewsEvent::Item(item))) => {
+                                let prev_lead = feed.lead_id();
                                 if feed.push(item) {
-                                    if feed.len() >= MAX_NEWS_ITEMS {
+                                    if initial_batch_flushed {
+                                        maybe_play_live_alert(
+                                            audio.as_deref(),
+                                            &sound_enabled,
+                                            &mut throttle,
+                                            prev_lead,
+                                            feed.lead_id(),
+                                        );
+                                        sender.publish_latest((), feed.snapshot(false));
+                                        burst_deadline = None;
+                                    } else if feed.len() >= MAX_NEWS_ITEMS {
                                         sender.publish_latest((), feed.snapshot(false));
                                         burst_deadline = None;
                                         initial_batch_flushed = true;
@@ -255,6 +308,7 @@ async fn run_stream(
                                 initial_batch_flushed = true;
                             }
                             Some(StreamEvent::Item(NewsEvent::Item(item))) => {
+                                let prev_lead = feed.lead_id();
                                 if !feed.push(item) {
                                     continue;
                                 }
@@ -266,6 +320,13 @@ async fn run_stream(
                                         burst_deadline = Some(TokioInstant::now() + INITIAL_BURST_COALESCE);
                                     }
                                 } else {
+                                    maybe_play_live_alert(
+                                        audio.as_deref(),
+                                        &sound_enabled,
+                                        &mut throttle,
+                                        prev_lead,
+                                        feed.lead_id(),
+                                    );
                                     sender.publish_latest((), feed.snapshot(false));
                                 }
                             }

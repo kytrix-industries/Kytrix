@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use audio::{hub::AudioHub, types::AudioPolicyConfig};
 use bytes::Bytes;
 use config::{
     hub::{ConfigHub, VenuesSnapshot},
@@ -80,6 +81,7 @@ use market_runtime::{
     ws_pool::{ReconnectPolicy, WsConnKey, WsConnectionPool},
 };
 use parking_lot::Mutex;
+use platform_audio::api::NullAudioBackend;
 use semver::Version;
 use smol_str::{SmolStr, format_smolstr};
 use tempfile::TempDir;
@@ -809,6 +811,14 @@ impl BenchShell {
             installer,
         );
         let ai_translator = SwappableLocalTranslator::new(handle.clone());
+        let audio = Arc::new(
+            AudioHub::new(
+                Arc::new(NullAudioBackend),
+                Vec::new(),
+                AudioPolicyConfig::default(),
+            )
+            .expect("audio hub"),
+        );
         let (market_ws_tx, market_ws_metrics) =
             watch::channel(Arc::from(Vec::<WsConnectionMetrics>::new()));
         let (kytrix_ws_tx, kytrix_ws_metrics) = watch::channel(None);
@@ -838,6 +848,7 @@ impl BenchShell {
             downloads,
             updater,
             ai_translator,
+            audio,
             market_ws_metrics,
             kytrix_ws_metrics,
         };

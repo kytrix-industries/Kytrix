@@ -1,5 +1,6 @@
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
+use smol_str::format_smolstr;
 use ui::{
     color::Color,
     controls::{
@@ -7,6 +8,7 @@ use ui::{
         navigation::ScrollArea,
         scrollbar::OverlayScrollbar,
         select::{Combobox, MultiCombobox, MultiSelect, SelectOption},
+        slider::Slider,
     },
     event::{InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     headless::{HeadlessApp, HeadlessBackend},
@@ -1098,4 +1100,151 @@ fn fast_shaper_ascii_and_cjk_hit_invariant() {
             assert_eq!(colored.lines.len(), 1);
         }
     }
+}
+
+#[test]
+fn slider_drag_zero_layout_and_zero_node_churn_invariant() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "inv-slider-drag",
+            LogicalSize::new(px(640.0), px(360.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("slider inv window");
+
+    let layout_passes = Rc::new(Cell::new(0u64));
+    let changes = Rc::new(Cell::new(0u64));
+    let commits = Rc::new(Cell::new(0u64));
+    let mut slider = {
+        let w = headless.window_mut(win).expect("w");
+        let mut ctx = UiContext::new(w, Theme::dark());
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let lp = Rc::clone(&layout_passes);
+        ctx.window.on_layout_change(root, move |_, _| {
+            lp.set(lp.get() + 1);
+        });
+        let ch = Rc::clone(&changes);
+        let cm = Rc::clone(&commits);
+        Slider::new(0.0, 100.0, 25.0)
+            .step(1.0)
+            .width(px(280.0))
+            .label("Volume")
+            .value_text(|v| format_smolstr!("{v:.0}%"))
+            .mount_with_commit(
+                &mut ctx,
+                root,
+                move |_| ch.set(ch.get() + 1),
+                move |_| cm.set(cm.get() + 1),
+            )
+    };
+    let _ = headless.step_window(win, 16.0).expect("slider init");
+    let _ = headless.step_window(win, 16.0).expect("slider settle");
+
+    let base_live = headless.window(win).expect("w").live_node_count();
+    let layouts_before = layout_passes.get();
+    let track_r = headless
+        .window(win)
+        .expect("w")
+        .node_screen_rect(slider.track());
+    let hit_r = headless
+        .window(win)
+        .expect("w")
+        .node_screen_rect(slider.hit_node());
+
+    let mut drag_layout_runs = 0u64;
+    let mut max_live_churn = 0usize;
+    let start_x = track_r.origin.x.0 + 4.0;
+    let end_x = track_r.origin.x.0 + track_r.size.width.0 - 4.0;
+    let y = hit_r.center().y.0;
+
+    headless.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: LogicalPoint::new(px(start_x), px(y)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let down_out = headless.step_window(win, 16.0).expect("slider down");
+    if down_out.did_layout {
+        drag_layout_runs += 1;
+    }
+    max_live_churn = max_live_churn.max(
+        headless
+            .window(win)
+            .expect("w")
+            .live_node_count()
+            .abs_diff(base_live),
+    );
+
+    for i in 1..=24 {
+        let t = i as f32 / 24.0;
+        let x = start_x + (end_x - start_x) * t;
+        headless.inject_input(
+            win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(x), px(y)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let step_out = headless.step_window(win, 16.0).expect("slider move");
+        if step_out.did_layout {
+            drag_layout_runs += 1;
+        }
+        max_live_churn = max_live_churn.max(
+            headless
+                .window(win)
+                .expect("w")
+                .live_node_count()
+                .abs_diff(base_live),
+        );
+    }
+
+    headless.inject_input(
+        win,
+        InputKind::PointerUp {
+            position: LogicalPoint::new(px(end_x), px(y)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let up_out = headless.step_window(win, 16.0).expect("slider up");
+    if up_out.did_layout {
+        drag_layout_runs += 1;
+    }
+    max_live_churn = max_live_churn.max(
+        headless
+            .window(win)
+            .expect("w")
+            .live_node_count()
+            .abs_diff(base_live),
+    );
+
+    let theme = Theme::dark();
+    {
+        let w = headless.window_mut(win).expect("w");
+        assert!(slider.set_value(w, 42.0, &theme));
+    }
+    let set_out = headless.step_window(win, 16.0).expect("slider set_value");
+    if set_out.did_layout {
+        drag_layout_runs += 1;
+    }
+    max_live_churn = max_live_churn.max(
+        headless
+            .window(win)
+            .expect("w")
+            .live_node_count()
+            .abs_diff(base_live),
+    );
+
+    assert_eq!(drag_layout_runs, 0, "slider_drag_layout_runs");
+    assert_eq!(
+        layout_passes.get(),
+        layouts_before,
+        "slider_drag_observer_layout_passes"
+    );
+    assert_eq!(max_live_churn, 0, "slider_drag_live_node_churn");
+    assert!(changes.get() >= 10);
+    assert_eq!(commits.get(), 1);
 }

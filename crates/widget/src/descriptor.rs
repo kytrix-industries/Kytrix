@@ -1,3 +1,4 @@
+use audio::types::{AudioBus, AudioPriority, SoundCueId, SoundPresetId};
 use market_model::{
     instrument::InstrumentKind,
     venue::{CapabilityId, VenueId},
@@ -141,6 +142,15 @@ impl InstrumentRole {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SoundCueDescriptor {
+    pub cue_id: SoundCueId,
+    pub label_key: &'static str,
+    pub default_preset: SoundPresetId,
+    pub bus: AudioBus,
+    pub priority: AudioPriority,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct WidgetDescriptor {
     pub id: WidgetId,
@@ -151,6 +161,7 @@ pub struct WidgetDescriptor {
     pub config_schema_version: WidgetConfigSchemaVersion,
     pub instrument_role: InstrumentRole,
     pub min_size: LogicalSize,
+    pub sound_cues: &'static [SoundCueDescriptor],
 }
 
 impl WidgetDescriptor {
@@ -170,6 +181,7 @@ impl WidgetDescriptor {
             config_schema_version,
             instrument_role: InstrumentRole::None,
             min_size: LogicalSize::new(px(DEFAULT_PANE_MIN_WIDTH), px(DEFAULT_PANE_MIN_HEIGHT)),
+            sound_cues: &[],
         }
     }
 
@@ -185,6 +197,11 @@ impl WidgetDescriptor {
 
     pub const fn with_min_size(mut self, width: f32, height: f32) -> Self {
         self.min_size = LogicalSize::new(px(width), px(height));
+        self
+    }
+
+    pub const fn with_sound_cues(mut self, sound_cues: &'static [SoundCueDescriptor]) -> Self {
+        self.sound_cues = sound_cues;
         self
     }
 }

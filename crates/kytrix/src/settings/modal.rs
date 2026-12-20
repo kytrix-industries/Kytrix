@@ -34,6 +34,7 @@ use ui::{
     theme::{ControlSize, MarketColorScheme, SurfaceRole, TextRole, Theme},
     tree::{FocusPolicy, NodeId},
 };
+use widget::registry::WidgetRegistry;
 use zeroize::Zeroizing;
 
 use super::{about, account, ai_models, appearance, network, search, venues};
@@ -67,6 +68,7 @@ pub enum SettingsEvent {
 
 pub struct SettingsContext<'a> {
     pub services: &'a ShellServices,
+    pub registry: &'a WidgetRegistry,
     pub updater: &'a UpdaterController,
     pub updater_phase: &'a UpdaterPhase,
     pub auth_state: &'a AuthSessionState,

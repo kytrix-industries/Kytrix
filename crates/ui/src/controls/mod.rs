@@ -9,6 +9,7 @@ pub mod overlay;
 pub mod pane;
 pub mod scrollbar;
 pub mod select;
+pub mod slider;
 pub mod tabs;
 pub mod toggle;
 pub mod tooltip;

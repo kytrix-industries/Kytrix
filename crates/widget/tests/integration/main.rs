@@ -1,3 +1,4 @@
+mod audio_and_descriptors;
 mod gallery_transform;
 mod pane_layout_and_dnd;
 mod pane_lifecycle_and_drag;

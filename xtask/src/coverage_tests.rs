@@ -166,12 +166,14 @@ fn coverage_group_and_baseline_crate_dir_match_expected_universe() {
     assert!(is_baseline_crate_dir("crates/platform/desktop_window"));
     assert!(is_baseline_crate_dir("crates/platform/desktop_render"));
     assert!(is_baseline_crate_dir("crates/foundation/i18n"));
+    assert!(is_baseline_crate_dir("crates/foundation/audio"));
     assert!(is_baseline_crate_dir("crates/data/market_model"));
     assert!(!is_baseline_crate_dir("crates/platform/keyring"));
     assert!(!is_baseline_crate_dir("crates/platform/proxy"));
     assert!(!is_baseline_crate_dir("crates/platform/process"));
     assert!(!is_baseline_crate_dir("crates/platform/clipboard"));
     assert!(!is_baseline_crate_dir("crates/platform/font"));
+    assert!(!is_baseline_crate_dir("crates/platform/audio"));
     assert!(!is_baseline_crate_dir("crates/widget"));
     assert!(!is_baseline_crate_dir("crates/kytrix"));
     assert!(!is_baseline_crate_dir("crates/ai/local_ai"));

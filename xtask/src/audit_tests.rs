@@ -35,7 +35,7 @@ fn minimal_clean_workspace() -> TempDir {
 }
 
 #[test]
-fn clean_workspace_passes_all_sixteen_checks() {
+fn clean_workspace_passes_all_seventeen_checks() {
     let dir = minimal_clean_workspace();
     audit::run(dir.path()).expect("clean workspace passes audit");
 }
@@ -540,6 +540,11 @@ fn os_sdk_boundary_forbids_os_sdks_outside_platform_and_llama_sys() {
     );
     write_file(
         dir.path(),
+        "crates/platform/audio/Cargo.toml",
+        "[package]\nname = \"platform_audio\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[target.'cfg(target_os = \"linux\")'.dependencies]\nalsa = \"0.11\"\nlibc = \"0.2\"\n",
+    );
+    write_file(
+        dir.path(),
         "crates/ai/llama_sys/Cargo.toml",
         "[package]\nname = \"llama_sys\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nlibc = \"0.2\"\n",
     );
@@ -594,11 +599,16 @@ fn os_sdk_boundary_forbids_os_sdks_outside_platform_and_llama_sys() {
     );
     write_file(
         dir.path(),
+        "crates/foundation/audio/Cargo.toml",
+        "[package]\nname = \"audio\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nalsa = \"0.11\"\nlibloading = \"0.8\"\n",
+    );
+    write_file(
+        dir.path(),
         "xtask/Cargo.toml",
         "[package]\nname = \"xtask\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nobjc2 = \"0.6\"\n",
     );
     let err = audit::run(dir.path()).expect_err("upper crates and xtask must reject OS SDK deps");
-    assert!(matches!(err, AuditError::Violations { violations: 10 }));
+    assert!(matches!(err, AuditError::Violations { violations: 12 }));
 }
 
 #[test]
@@ -967,4 +977,115 @@ fn kytrix_protocol_alignment_rejects_legacy_crates_symbols_endpoints_and_polling
 
     let err = audit::run(dir.path()).expect_err("all protocol alignment violations must fail");
     assert!(matches!(err, AuditError::Violations { violations: 29 }));
+}
+
+#[test]
+fn audio_pipeline_invariants_allows_valid_catalog_and_test_only_legacy_symbols() {
+    let dir = minimal_clean_workspace();
+    write_file(
+        dir.path(),
+        "crates/foundation/audio/Cargo.toml",
+        "[package]\nname = \"audio\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nsymphonia = { version = \"0.5.5\", default-features = false, features = [\"flac\"] }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/foundation/audio/src/catalog.rs",
+        concat!(
+            "pub const CHIME: &[u8] = include_bytes!(\"../assets/news_chime.flac\");\n",
+            "#[cfg(test)]\n",
+            "fn test_only_legacy() {\n",
+            "    let _ = (NewsSoundPlayer, DefaultNewsSoundPlayer, LiquidationsSoundPlayer);\n",
+            "    let _ = (DefaultLiquidationsSoundPlayer, CalendarSoundPlayer, RodioCalendarSoundPlayer);\n",
+            "    let _ = (synthesize_chime_samples, synthesize_tone_samples, decode_wav_samples);\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/foundation/audio/src/audio_tests.rs",
+        "pub fn test_helper() { let _ = (NewsSoundPlayer, decode_wav_samples); }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/widgets/news/Cargo.toml",
+        "[package]\nname = \"widget_news\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\naudio = { workspace = true }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/widgets/news/src/lib.rs",
+        "pub fn ok() {}\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/widgets/news/tests/integration.rs",
+        "#[test]\nfn ok() { let _ = (NewsSoundPlayer, synthesize_chime_samples); }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/widget_registry/Cargo.toml",
+        "[package]\nname = \"widget_registry\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\ndefault = []\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/kytrix/Cargo.toml",
+        "[package]\nname = \"kytrix\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\ndefault = [\"ai\"]\nai = []\n",
+    );
+
+    audit::run(dir.path()).expect("valid catalog flac include and test-only symbols pass");
+}
+
+#[test]
+fn audio_pipeline_invariants_rejects_banned_crates_features_includes_and_legacy_symbols() {
+    let dir = minimal_clean_workspace();
+    write_file(
+        dir.path(),
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/ui\", \"crates/widget\"]\n[workspace.dependencies]\nrodio = \"0.23.0\"\ncpal = \"0.15\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/foundation/audio/Cargo.toml",
+        "[package]\nname = \"audio\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nhound = \"3.5\"\nkira = \"0.9\"\nfirewheel = \"0.4\"\noddio = \"0.8\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/foundation/audio/src/catalog.rs",
+        "pub const BAD_WAV: &[u8] = include_bytes!(\"../assets/chime.wav\");\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/widgets/news/Cargo.toml",
+        "[package]\nname = \"widget_news\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\naudio = []\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/widget_registry/Cargo.toml",
+        "[package]\nname = \"widget_registry\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features.audio]\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/kytrix/Cargo.toml",
+        "[package]\nname = \"kytrix\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\ndefault = []\naudio = [\"widget_registry/audio\"]\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/widgets/news/src/sound.rs",
+        concat!(
+            "pub const BAD_FLAC: &[u8] = include_bytes!(\"../assets/bad.flac\");\n",
+            "pub const BAD_MP3: &[u8] = include_bytes!(\"../assets/bad.mp3\");\n",
+            "pub const BAD_OGG: &[u8] = include_bytes!(\"../assets/bad.ogg\");\n",
+            "pub const BAD_OPUS: &[u8] = include_bytes!(\"../assets/bad.opus\");\n",
+            "pub const BAD_AAC: &[u8] = include_bytes!(\"../assets/bad.aac\");\n",
+            "pub const BAD_M4A: &[u8] = include_bytes!(\"../assets/bad.m4a\");\n",
+            "pub fn legacy() {\n",
+            "    let _ = (NewsSoundPlayer, DefaultNewsSoundPlayer);\n",
+            "    let _ = (LiquidationsSoundPlayer, DefaultLiquidationsSoundPlayer);\n",
+            "    let _ = (CalendarSoundPlayer, RodioCalendarSoundPlayer);\n",
+            "    let _ = (synthesize_chime_samples, synthesize_tone_samples, decode_wav_samples);\n",
+            "}\n",
+        ),
+    );
+
+    let err = audit::run(dir.path()).expect_err("all audio pipeline violations must fail");
+    assert!(matches!(err, AuditError::Violations { violations: 25 }));
 }

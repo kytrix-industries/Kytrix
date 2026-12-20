@@ -9,10 +9,12 @@ members = [
     "crates/platform/font",
     "crates/platform/desktop_window",
     "crates/platform/desktop_render",
+    "crates/platform/audio",
     "crates/foundation/i18n",
     "crates/foundation/i18n_locales",
     "crates/foundation/transport",
     "crates/foundation/config",
+    "crates/foundation/audio",
     "crates/data/data_core",
     "crates/data/market_model",
     "crates/data/kytrix_model",
@@ -64,6 +66,7 @@ accesskit_macos = "0.27.2"
 accesskit_unix = { version = "0.24.1", default-features = false, features = ["tokio"] }
 accesskit_windows = "0.35.2"
 ahash = { version = "0.8.12", features = ["serde"] }
+alsa = "0.11.0"
 arc-swap = "1.9.5"
 ash = { version = "0.38.0", default-features = false, features = ["loaded", "std"] }
 base64 = "0.23.1"
@@ -78,6 +81,7 @@ calloop = "0.14.5"
 calloop-wayland-source = "0.4.1"
 const-hex = "1.19.3"
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+crossbeam-queue = "0.3.14"
 dicebear-core = "10.7.0"
 dicebear-styles = { version = "10.6.0", default-features = false }
 dirs = "7.0.0"
@@ -102,6 +106,7 @@ image = { version = "0.25.10", default-features = false, features = [
 ] }
 jiff = "0.2.42"
 keyring = "4.2.0"
+libc = "0.2.191"
 llama_sys = { path = "crates/ai/llama_sys", default-features = false }
 local_ai = { path = "crates/ai/local_ai" }
 log = "0.4.35"
@@ -148,6 +153,21 @@ objc2-app-kit = { version = "0.3.2", features = [
     "NSWorkspace",
     "objc2-core-foundation",
     "objc2-core-graphics",
+] }
+objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "AUComponent",
+    "AudioComponent",
+    "AudioOutputUnit",
+    "AudioUnitProperties",
+] }
+objc2-core-audio = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "AudioHardware",
+] }
+objc2-core-audio-types = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CoreAudioBaseTypes",
 ] }
 objc2-core-foundation = { version = "0.3.2", features = [
     "std",
@@ -259,7 +279,6 @@ proptest = "1.12.0"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 rand = "0.10.3"
 reqwest = { version = "0.13.5", default-features = false }
-rodio = { version = "0.23.0", default-features = false }
 resvg = { version = "0.46.0", default-features = false }
 rust_decimal = { version = "1.43.0", features = ["serde", "std", "serde-with-str"] }
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
@@ -279,6 +298,7 @@ skrifa = "0.44.0"
 smallvec = "1.16.5"
 smol_str = "0.3.7"
 swash = "0.2.10"
+symphonia = { version = "0.5.5", default-features = false, features = ["flac"] }
 taffy = { version = "0.16.1", default-features = false, features = [
     "std",
     "flexbox",
@@ -314,10 +334,12 @@ platform_clipboard = { path = "crates/platform/clipboard" }
 platform_font = { path = "crates/platform/font" }
 platform_desktop_window = { path = "crates/platform/desktop_window" }
 platform_desktop_render = { path = "crates/platform/desktop_render" }
+platform_audio = { path = "crates/platform/audio" }
 i18n = { path = "crates/foundation/i18n" }
 i18n_locales = { path = "crates/foundation/i18n_locales" }
 transport = { path = "crates/foundation/transport" }
 config = { path = "crates/foundation/config" }
+audio = { path = "crates/foundation/audio" }
 data_core = { path = "crates/data/data_core" }
 market_model = { path = "crates/data/market_model" }
 kytrix_model = { path = "crates/data/kytrix_model" }
@@ -330,7 +352,7 @@ venue_polymarket = { path = "crates/data/venues/polymarket" }
 kytrix_client = { path = "crates/data/kytrix_client" }
 download = { path = "crates/data/download" }
 widget = { path = "crates/widget" }
-widget_registry = { path = "crates/widget_registry", default-features = false }
+widget_registry = { path = "crates/widget_registry" }
 widget_candlestick = { path = "crates/widgets/candlestick" }
 widget_crypto_etf = { path = "crates/widgets/crypto_etf" }
 widget_economic_calendar = { path = "crates/widgets/economic_calendar" }

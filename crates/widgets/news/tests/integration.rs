@@ -1,11 +1,16 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
+use audio::{
+    catalog::{PRESET_NEWS_CHIME, preset_index},
+    hub::AudioHub,
+    types::{AudioBus, AudioPolicyConfig, AudioPriority, CueRoute, SoundCueId},
+};
 use data_core::{
     download::BoxFuture,
     error::LocalizedError as _,
@@ -26,6 +31,7 @@ use kytrix_model::{
     ports::KytrixDataSource,
     session::{PlanCode, PlanFeatures, SessionEntitlements},
 };
+use platform_audio::api::MemoryAudioBackend;
 use proptest::prelude::*;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
@@ -62,30 +68,47 @@ use widget_news::{
         MAX_NEWS_ITEMS, NewsCategory, NewsError, NewsFeed, extract_first_url, format_timestamp,
         strip_paragraph_markup,
     },
-    sound::{
-        DefaultNewsSoundPlayer, NewsSoundPlayer, NewsSoundPlayerHandle, SOUND_THROTTLE_INTERVAL,
-        SoundThrottle,
-    },
+    sound::{CUE_NEWS_ALERT, NEWS_SOUND_CUES, SOUND_THROTTLE_INTERVAL, SoundThrottle},
     ui::sound_toggle_icon,
     widget::NewsWidget,
 };
 
 const BASE_TIMESTAMP_MS: i64 = 1_700_000_000_000;
 
-#[derive(Default)]
-struct SpySoundPlayer {
-    plays: AtomicUsize,
+fn build_test_audio_hub() -> Arc<AudioHub> {
+    let backend = Arc::new(MemoryAudioBackend::default());
+    let cues: Vec<(SoundCueId, CueRoute)> = NEWS_SOUND_CUES
+        .iter()
+        .map(|cue| {
+            (
+                cue.cue_id,
+                CueRoute {
+                    preset_idx: preset_index(cue.default_preset).expect("builtin preset"),
+                    bus: cue.bus,
+                    priority: cue.priority,
+                },
+            )
+        })
+        .collect();
+    Arc::new(
+        AudioHub::new(backend, cues, AudioPolicyConfig::default())
+            .expect("init test audio hub")
+            .with_cue_recording(),
+    )
 }
 
-impl SpySoundPlayer {
-    fn count(&self) -> usize {
-        self.plays.load(Ordering::SeqCst)
-    }
-}
-
-impl NewsSoundPlayer for SpySoundPlayer {
-    fn play(&self) {
-        self.plays.fetch_add(1, Ordering::SeqCst);
+fn wait_for_cue_count(audio: &AudioHub, expected: usize) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if audio.count_cue(CUE_NEWS_ALERT.as_str()) >= expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for cue count {expected}; recorded: {:?}",
+            audio.recorded_cues()
+        );
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -323,10 +346,14 @@ impl KytrixDataSource for TestSource {
 struct TestRig {
     source: Arc<TestSource>,
     user_id: SmolStr,
-    sound: Arc<SpySoundPlayer>,
+    audio: Arc<AudioHub>,
 }
 
 impl TestRig {
+    fn alert_count(&self) -> usize {
+        self.audio.count_cue(CUE_NEWS_ALERT.as_str())
+    }
+
     fn set_subscribe_error(&self, error: Option<KytrixError>) {
         self.source.set_subscribe_error(error);
     }
@@ -374,19 +401,17 @@ fn spawn_widget_harness(
         move |_rt, services, host| {
             let source = Arc::new(TestSource::new(subscribe_error));
             let user_id = SmolStr::new_static("news-test-user");
-            let sound = Arc::new(SpySoundPlayer::default());
+            let audio = build_test_audio_hub();
             services
                 .insert::<dyn KytrixDataSource>(Arc::clone(&source) as Arc<dyn KytrixDataSource>);
-            services.insert(Arc::new(NewsSoundPlayerHandle::from_arc(
-                Arc::clone(&sound) as Arc<dyn NewsSoundPlayer>,
-            )));
+            services.insert(Arc::clone(&audio));
             if signed_in {
                 host.account.set(Some(user_id.clone()));
             }
             *rig_init.lock().expect("rig slot") = Some(TestRig {
                 source,
                 user_id,
-                sound,
+                audio,
             });
         },
     );
@@ -428,6 +453,14 @@ fn descriptor_config_model_throttle_timestamp_and_audio_invariants() {
     );
     assert_eq!(NewsWidget::DESCRIPTOR.icon, IconName::Bell);
     assert_eq!(NewsWidget::DESCRIPTOR.instrument_role, InstrumentRole::None);
+    assert_eq!(NewsWidget::DESCRIPTOR.sound_cues, NEWS_SOUND_CUES);
+    assert_eq!(NEWS_SOUND_CUES.len(), 1);
+    assert_eq!(NEWS_SOUND_CUES[0].cue_id, CUE_NEWS_ALERT);
+    assert_eq!(CUE_NEWS_ALERT.as_str(), "news.alert");
+    assert_eq!(NEWS_SOUND_CUES[0].label_key, "audio.cue.news_alert");
+    assert_eq!(NEWS_SOUND_CUES[0].default_preset, PRESET_NEWS_CHIME);
+    assert_eq!(NEWS_SOUND_CUES[0].bus, AudioBus::Alerts);
+    assert_eq!(NEWS_SOUND_CUES[0].priority, AudioPriority::High);
 
     let default_cfg = NewsConfig::default();
     assert!(default_cfg.sound);
@@ -463,9 +496,6 @@ fn descriptor_config_model_throttle_timestamp_and_audio_invariants() {
     assert!(throttle.allows(started + Duration::from_secs(10)));
     throttle.reset();
     assert!(throttle.allows(started));
-
-    let default_player = DefaultNewsSoundPlayer::new();
-    let _ = &default_player as &dyn NewsSoundPlayer;
 
     let mut feed = NewsFeed::new();
     for ts in 0..(MAX_NEWS_ITEMS as i64 + 10) {
@@ -563,16 +593,6 @@ fn descriptor_config_model_throttle_timestamp_and_audio_invariants() {
     );
     assert_eq!(NewsError::Unavailable.code(), "unavailable");
     let _ = Theme::dark();
-
-    #[cfg(feature = "audio")]
-    {
-        let (channels, sample_rate, samples) = widget_news::sound::synthesize_chime_samples();
-        assert_eq!(channels.get(), 2);
-        assert_eq!(sample_rate.get(), 44_100);
-        assert!(!samples.is_empty());
-        assert!(samples.iter().all(|s| s.is_finite()));
-        assert!(widget_news::sound::decode_wav_samples(b"invalid wav").is_err());
-    }
 }
 
 proptest! {
@@ -626,12 +646,12 @@ fn signed_out_sign_in_silent_initial_snapshot_categories_timezone_and_link_open(
     );
     assert_not_contains_text(harness.window(), "<p");
     assert_no_visible_text_overlap(harness.window());
-    assert_eq!(rig.sound.count(), 0);
+    assert_eq!(rig.alert_count(), 0);
     assert!(harness.pump_until_idle(60).idle);
 
     harness.set_account(Some(rig.user_id.as_str()));
     wait_for_empty_active(&mut harness);
-    assert_eq!(rig.sound.count(), 0);
+    assert_eq!(rig.alert_count(), 0);
 
     let snap_1 = rig.make_item(
         BASE_TIMESTAMP_MS,
@@ -667,7 +687,7 @@ fn signed_out_sign_in_silent_initial_snapshot_categories_timezone_and_link_open(
             && texts.iter().any(|t| t.contains("Trade Summit Statement"))
     });
 
-    assert_eq!(rig.sound.count(), 0);
+    assert_eq!(rig.alert_count(), 0);
     assert_contains_text(harness.window(), "General");
     assert_contains_text(harness.window(), "Crypto");
     assert_contains_text(harness.window(), "Political");
@@ -765,7 +785,7 @@ fn live_sound_throttle_mute_toggle_fifty_item_cap_and_virtual_wheel_scroll() {
             .iter()
             .any(|t| t.contains("Initial Seed Headline"))
     });
-    assert_eq!(rig.sound.count(), 0);
+    assert_eq!(rig.alert_count(), 0);
     assert!(harness.pump_until_idle(60).idle);
 
     let region =
@@ -781,12 +801,17 @@ fn live_sound_throttle_mute_toggle_fifty_item_cap_and_virtual_wheel_scroll() {
         Some("Breaking Live Alert One"),
         "First live pushed news item triggers chime.",
     );
+    wait_for_cue_count(&rig.audio, 1);
+    assert_eq!(
+        rig.audio.recorded_cues(),
+        vec![SmolStr::new_static(CUE_NEWS_ALERT.as_str())]
+    );
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
             .iter()
             .any(|t| t.contains("Breaking Live Alert One"))
     });
-    assert_eq!(rig.sound.count(), 1);
+    assert_eq!(rig.alert_count(), 1);
 
     rig.push_news(
         BASE_TIMESTAMP_MS - 10_000,
@@ -799,7 +824,7 @@ fn live_sound_throttle_mute_toggle_fifty_item_cap_and_virtual_wheel_scroll() {
             .iter()
             .any(|t| t.contains("Older Backfill Entry"))
     });
-    assert_eq!(rig.sound.count(), 1);
+    assert_eq!(rig.alert_count(), 1);
 
     rig.push_news(
         BASE_TIMESTAMP_MS + 20_000,
@@ -812,7 +837,7 @@ fn live_sound_throttle_mute_toggle_fifty_item_cap_and_virtual_wheel_scroll() {
             .iter()
             .any(|t| t.contains("Breaking Live Alert Two"))
     });
-    assert_eq!(rig.sound.count(), 1);
+    assert_eq!(rig.alert_count(), 1);
     assert!(harness.pump_until_idle(90).idle);
 
     let img_after_live = harness.readback();
@@ -893,7 +918,7 @@ fn live_sound_throttle_mute_toggle_fifty_item_cap_and_virtual_wheel_scroll() {
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t.contains("Feed Item 55"))
     });
-    assert_eq!(rig.sound.count(), 1);
+    assert_eq!(rig.alert_count(), 1);
 
     let newest = find_node_by_text(harness.window(), "Feed Item 55").expect("newest item 55");
     let second_newest =
@@ -988,7 +1013,7 @@ fn muted_config_suppresses_live_sound_until_unmuted() {
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t.contains("Muted Seed"))
     });
-    assert_eq!(rig.sound.count(), 0);
+    assert_eq!(rig.alert_count(), 0);
 
     rig.push_news(
         BASE_TIMESTAMP_MS + 10_000,
@@ -1001,7 +1026,7 @@ fn muted_config_suppresses_live_sound_until_unmuted() {
             .iter()
             .any(|t| t.contains("Muted Live Item"))
     });
-    assert_eq!(rig.sound.count(), 0);
+    assert_eq!(rig.alert_count(), 0);
 
     harness.click_a11y(accesskit::Role::Button, "Unmute notification sound");
     assert_has_a11y_role(
@@ -1017,12 +1042,13 @@ fn muted_config_suppresses_live_sound_until_unmuted() {
         Some("Unmuted Live Item"),
         "Chimes after unmuting.",
     );
+    wait_for_cue_count(&rig.audio, 1);
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
             .iter()
             .any(|t| t.contains("Unmuted Live Item"))
     });
-    assert_eq!(rig.sound.count(), 1);
+    assert_eq!(rig.alert_count(), 1);
     assert!(harness.pump_until_idle(5).idle);
 }
 
@@ -1168,17 +1194,15 @@ fn warm_cache_frame_one_restore_theme_resize_and_standard_ui_gates() {
         move |_rt, services, host| {
             let source = Arc::new(TestSource::new(None));
             let user_id = SmolStr::new_static("news-test-user");
-            let sound = Arc::new(SpySoundPlayer::default());
+            let audio = build_test_audio_hub();
             services
                 .insert::<dyn KytrixDataSource>(Arc::clone(&source) as Arc<dyn KytrixDataSource>);
-            services.insert(Arc::new(NewsSoundPlayerHandle::from_arc(
-                Arc::clone(&sound) as Arc<dyn NewsSoundPlayer>,
-            )));
+            services.insert(Arc::clone(&audio));
             host.account.set(Some(user_id.clone()));
             *rig_init.lock().expect("rig slot") = Some(TestRig {
                 source,
                 user_id,
-                sound,
+                audio,
             });
         },
     );
@@ -1206,7 +1230,7 @@ fn warm_cache_frame_one_restore_theme_resize_and_standard_ui_gates() {
             .iter()
             .any(|t| t.contains("Warm Cached Crypto Story"))
     });
-    assert_eq!(rig.sound.count(), 0);
+    assert_eq!(rig.alert_count(), 0);
     assert!(harness.pump_until_idle(60).idle);
 
     {
@@ -1241,7 +1265,7 @@ fn warm_cache_frame_one_restore_theme_resize_and_standard_ui_gates() {
     harness.pump_frame(16.6);
     assert_contains_text(harness.window(), "Warm Cached Crypto Story");
     assert_contains_text(harness.window(), "Warm Cached General Story");
-    assert_eq!(rig.sound.count(), 0);
+    assert_eq!(rig.alert_count(), 0);
 
     let pane_node = harness
         .manager
