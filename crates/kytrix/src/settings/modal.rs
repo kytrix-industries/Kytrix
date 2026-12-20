@@ -37,7 +37,7 @@ use ui::{
 use widget::registry::WidgetRegistry;
 use zeroize::Zeroizing;
 
-use super::{about, account, ai_models, appearance, network, search, venues};
+use super::{about, account, ai_models, appearance, network, search, sound, venues};
 use crate::{
     app::{ai_runtime::AiModelRuntimeState, services::ShellServices},
     settings::search::{SETTINGS_NAV_ITEMS, SettingsPageId, SettingsSection},
@@ -123,6 +123,7 @@ pub(super) enum SettingsAction {
     BlurField(FocusedField),
     DismissSubModal,
     Appearance(appearance::AppearanceAction),
+    Sound(sound::SoundAction),
     Ai(ai_models::AiAction),
     Network(network::NetworkAction),
     Venue(venues::VenueAction),
@@ -229,6 +230,7 @@ enum DynamicPageKey {
 
 enum ActivePageView {
     Appearance(appearance::AppearanceView),
+    Sound(sound::SoundView),
     About(about::AboutView),
     Dynamic {
         page: SettingsPageId,
@@ -471,6 +473,11 @@ impl SettingsModal {
                 }
                 SettingsAction::Appearance(act) => {
                     if let Err(message) = appearance::apply_action(act, ctx, &mut events) {
+                        push_save_error(ctx.tr, message, &mut events);
+                    }
+                }
+                SettingsAction::Sound(act) => {
+                    if let Err(message) = sound::apply_action(act, ctx, &mut events) {
                         push_save_error(ctx.tr, message, &mut events);
                     }
                 }
@@ -1012,6 +1019,21 @@ impl SettingsModal {
                     sh.active_view = Some(ActivePageView::Appearance(view));
                 }
             }
+            SettingsPageId::Sound => {
+                if let Some(ActivePageView::Sound(v)) =
+                    self.shell.as_mut().and_then(|s| s.active_view.as_mut())
+                {
+                    v.sync(window, cfg, theme);
+                    return;
+                }
+                reset_body_scroll(window, body_scroll);
+                clear_node_children(window, body_inner);
+                let mut ui = UiContext::new(window, Arc::clone(theme));
+                let view = sound::mount_sound(&mut ui, body_inner, cfg, ctx, &self.actions);
+                if let Some(sh) = self.shell.as_mut() {
+                    sh.active_view = Some(ActivePageView::Sound(view));
+                }
+            }
             SettingsPageId::About => {
                 if let Some(ActivePageView::About(v)) =
                     self.shell.as_mut().and_then(|s| s.active_view.as_mut())
@@ -1110,7 +1132,9 @@ impl SettingsModal {
                                 &self.actions,
                             );
                         }
-                        SettingsPageId::Appearance | SettingsPageId::About => {}
+                        SettingsPageId::Appearance
+                        | SettingsPageId::Sound
+                        | SettingsPageId::About => {}
                     }
                 }
                 self.focus_nodes
@@ -1163,7 +1187,7 @@ impl SettingsModal {
                 avatar: cfg.avatar.clone(),
                 rev: self.acc_rev,
             },
-            SettingsPageId::Appearance | SettingsPageId::About => {
+            SettingsPageId::Appearance | SettingsPageId::Sound | SettingsPageId::About => {
                 DynamicPageKey::TimeZone(cfg.data_time_zone)
             }
         }
@@ -1690,6 +1714,7 @@ fn sidebar_section_label(section: SettingsSection, tr: &Translate) -> SmolStr {
 fn nav_icon_for(page: SettingsPageId) -> IconName {
     match page {
         SettingsPageId::Appearance => IconName::Sliders,
+        SettingsPageId::Sound => IconName::Equalizer,
         SettingsPageId::TimeZone => IconName::Clock,
         SettingsPageId::AiTranslation => IconName::Terminal,
         SettingsPageId::ProxyServers => IconName::Globe,

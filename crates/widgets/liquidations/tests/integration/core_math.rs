@@ -2,12 +2,9 @@ use std::{sync::Arc, time::Duration};
 
 use ahash::{AHashMap, AHashSet};
 use audio::{
-    catalog::{
-        PRESET_LIQ_LONG, PRESET_LIQ_LONG_WHALE, PRESET_LIQ_SHORT, PRESET_LIQ_SHORT_WHALE,
-        preset_index,
-    },
+    catalog::{DEFAULT_PRESET, preset_index},
     hub::AudioHub,
-    types::{AudioBus, AudioPolicyConfig, AudioPriority, CueRoute, SoundCueId},
+    types::{AudioPolicyConfig, AudioPriority, CueRoute, SoundCueId},
 };
 use data_core::{
     decimal::{Decimal, parse_decimal},
@@ -108,7 +105,6 @@ pub(crate) fn make_recording_audio_hub() -> Arc<AudioHub> {
                 desc.cue_id,
                 CueRoute {
                     preset_idx: preset_index(desc.default_preset).expect("valid preset"),
-                    bus: desc.bus,
                     priority: desc.priority,
                 },
             )
@@ -881,35 +877,29 @@ fn formatting_and_sound_throttle_helpers_behave_accurately() {
     assert_eq!(LIQUIDATIONS_SOUND_CUES.len(), 4);
     assert_eq!(LIQUIDATIONS_SOUND_CUES[0].cue_id, CUE_SHORT_LIQ);
     assert_eq!(LIQUIDATIONS_SOUND_CUES[0].label_key, "audio.cue.liq_short");
-    assert_eq!(LIQUIDATIONS_SOUND_CUES[0].default_preset, PRESET_LIQ_SHORT);
-    assert_eq!(LIQUIDATIONS_SOUND_CUES[0].bus, AudioBus::Alerts);
+    assert_eq!(LIQUIDATIONS_SOUND_CUES[0].default_preset, DEFAULT_PRESET);
+    assert!(preset_index(LIQUIDATIONS_SOUND_CUES[0].default_preset).is_some());
     assert_eq!(LIQUIDATIONS_SOUND_CUES[0].priority, AudioPriority::Normal);
     assert_eq!(LIQUIDATIONS_SOUND_CUES[1].cue_id, CUE_LONG_LIQ);
     assert_eq!(LIQUIDATIONS_SOUND_CUES[1].label_key, "audio.cue.liq_long");
-    assert_eq!(LIQUIDATIONS_SOUND_CUES[1].default_preset, PRESET_LIQ_LONG);
-    assert_eq!(LIQUIDATIONS_SOUND_CUES[1].bus, AudioBus::Alerts);
+    assert_eq!(LIQUIDATIONS_SOUND_CUES[1].default_preset, DEFAULT_PRESET);
+    assert!(preset_index(LIQUIDATIONS_SOUND_CUES[1].default_preset).is_some());
     assert_eq!(LIQUIDATIONS_SOUND_CUES[1].priority, AudioPriority::Normal);
     assert_eq!(LIQUIDATIONS_SOUND_CUES[2].cue_id, CUE_SHORT_WHALE);
     assert_eq!(
         LIQUIDATIONS_SOUND_CUES[2].label_key,
         "audio.cue.liq_short_whale"
     );
-    assert_eq!(
-        LIQUIDATIONS_SOUND_CUES[2].default_preset,
-        PRESET_LIQ_SHORT_WHALE
-    );
-    assert_eq!(LIQUIDATIONS_SOUND_CUES[2].bus, AudioBus::Alerts);
+    assert_eq!(LIQUIDATIONS_SOUND_CUES[2].default_preset, DEFAULT_PRESET);
+    assert!(preset_index(LIQUIDATIONS_SOUND_CUES[2].default_preset).is_some());
     assert_eq!(LIQUIDATIONS_SOUND_CUES[2].priority, AudioPriority::Critical);
     assert_eq!(LIQUIDATIONS_SOUND_CUES[3].cue_id, CUE_LONG_WHALE);
     assert_eq!(
         LIQUIDATIONS_SOUND_CUES[3].label_key,
         "audio.cue.liq_long_whale"
     );
-    assert_eq!(
-        LIQUIDATIONS_SOUND_CUES[3].default_preset,
-        PRESET_LIQ_LONG_WHALE
-    );
-    assert_eq!(LIQUIDATIONS_SOUND_CUES[3].bus, AudioBus::Alerts);
+    assert_eq!(LIQUIDATIONS_SOUND_CUES[3].default_preset, DEFAULT_PRESET);
+    assert!(preset_index(LIQUIDATIONS_SOUND_CUES[3].default_preset).is_some());
     assert_eq!(LIQUIDATIONS_SOUND_CUES[3].priority, AudioPriority::Critical);
 
     let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");

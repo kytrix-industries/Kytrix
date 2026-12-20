@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use audio::{
-    catalog::PRESET_NEWS_CHIME,
-    types::{AudioBus, AudioPriority, SoundCueId},
+    catalog::DEFAULT_PRESET,
+    types::{AudioPriority, SoundCueId},
 };
 use widget::descriptor::SoundCueDescriptor;
 
@@ -13,8 +13,7 @@ pub const CUE_NEWS_ALERT: SoundCueId = SoundCueId::new("news.alert");
 pub const NEWS_SOUND_CUES: &[SoundCueDescriptor] = &[SoundCueDescriptor {
     cue_id: CUE_NEWS_ALERT,
     label_key: "audio.cue.news_alert",
-    default_preset: PRESET_NEWS_CHIME,
-    bus: AudioBus::Alerts,
+    default_preset: DEFAULT_PRESET,
     priority: AudioPriority::High,
 }];
 

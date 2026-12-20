@@ -71,7 +71,6 @@ fn build_showcase_audio_hub(registry: &WidgetRegistry) -> Arc<AudioHub> {
                     cue.cue_id,
                     CueRoute {
                         preset_idx,
-                        bus: cue.bus,
                         priority: cue.priority,
                     },
                 ));

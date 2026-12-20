@@ -62,7 +62,6 @@ pub fn make_test_audio_hub() -> Arc<AudioHub> {
                 desc.cue_id,
                 CueRoute {
                     preset_idx: preset_index(desc.default_preset).expect("valid audio preset"),
-                    bus: desc.bus,
                     priority: desc.priority,
                 },
             )

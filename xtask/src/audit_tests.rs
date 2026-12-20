@@ -989,21 +989,37 @@ fn audio_pipeline_invariants_allows_valid_catalog_and_test_only_legacy_symbols()
     );
     write_file(
         dir.path(),
+        "crates/foundation/audio/build.rs",
+        concat!(
+            "use std::fmt::Write as _;\n",
+            "fn main() {\n",
+            "    let mut code = String::new();\n",
+            "    let _ = writeln!(\n",
+            "        code,\n",
+            "        \"        flac_bytes: include_bytes!(concat!(env!(\\\"CARGO_MANIFEST_DIR\\\"), \\\"/assets/{}\\\")),\",\n",
+            "        \"ChatCadence.flac\"\n",
+            "    );\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        dir.path(),
         "crates/foundation/audio/src/catalog.rs",
         concat!(
-            "pub const CHIME: &[u8] = include_bytes!(\"../assets/news_chime.flac\");\n",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/generated_presets.rs\"));\n",
             "#[cfg(test)]\n",
             "fn test_only_legacy() {\n",
             "    let _ = (NewsSoundPlayer, DefaultNewsSoundPlayer, LiquidationsSoundPlayer);\n",
             "    let _ = (DefaultLiquidationsSoundPlayer, CalendarSoundPlayer, RodioCalendarSoundPlayer);\n",
             "    let _ = (synthesize_chime_samples, synthesize_tone_samples, decode_wav_samples);\n",
+            "    let _ = (AudioBus, ui_volume);\n",
             "}\n",
         ),
     );
     write_file(
         dir.path(),
         "crates/foundation/audio/src/audio_tests.rs",
-        "pub fn test_helper() { let _ = (NewsSoundPlayer, decode_wav_samples); }\n",
+        "pub fn test_helper() { let _ = (NewsSoundPlayer, decode_wav_samples, AudioBus, ui_volume); }\n",
     );
     write_file(
         dir.path(),
@@ -1018,7 +1034,7 @@ fn audio_pipeline_invariants_allows_valid_catalog_and_test_only_legacy_symbols()
     write_file(
         dir.path(),
         "crates/widgets/news/tests/integration.rs",
-        "#[test]\nfn ok() { let _ = (NewsSoundPlayer, synthesize_chime_samples); }\n",
+        "#[test]\nfn ok() { let _ = (NewsSoundPlayer, synthesize_chime_samples, AudioBus, ui_volume); }\n",
     );
     write_file(
         dir.path(),
@@ -1031,7 +1047,7 @@ fn audio_pipeline_invariants_allows_valid_catalog_and_test_only_legacy_symbols()
         "[package]\nname = \"kytrix\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\ndefault = [\"ai\"]\nai = []\n",
     );
 
-    audit::run(dir.path()).expect("valid catalog flac include and test-only symbols pass");
+    audit::run(dir.path()).expect("valid catalog codegen, build.rs, and test-only symbols pass");
 }
 
 #[test]
@@ -1050,7 +1066,10 @@ fn audio_pipeline_invariants_rejects_banned_crates_features_includes_and_legacy_
     write_file(
         dir.path(),
         "crates/foundation/audio/src/catalog.rs",
-        "pub const BAD_WAV: &[u8] = include_bytes!(\"../assets/chime.wav\");\n",
+        concat!(
+            "pub const BAD_FLAC: &[u8] = include_bytes!(\"../assets/bad.flac\");\n",
+            "pub const BAD_WAV: &[u8] = include_bytes!(\"../assets/chime.wav\");\n",
+        ),
     );
     write_file(
         dir.path(),
@@ -1082,10 +1101,52 @@ fn audio_pipeline_invariants_rejects_banned_crates_features_includes_and_legacy_
             "    let _ = (LiquidationsSoundPlayer, DefaultLiquidationsSoundPlayer);\n",
             "    let _ = (CalendarSoundPlayer, RodioCalendarSoundPlayer);\n",
             "    let _ = (synthesize_chime_samples, synthesize_tone_samples, decode_wav_samples);\n",
+            "    let _ = (AudioBus::Alerts, ui_volume);\n",
             "}\n",
         ),
     );
 
     let err = audit::run(dir.path()).expect_err("all audio pipeline violations must fail");
-    assert!(matches!(err, AuditError::Violations { violations: 25 }));
+    assert!(matches!(err, AuditError::Violations { violations: 30 }));
+}
+
+#[test]
+fn audio_pipeline_invariants_rejects_missing_build_rs_and_missing_generated_include() {
+    let dir = minimal_clean_workspace();
+    write_file(
+        dir.path(),
+        "crates/foundation/audio/Cargo.toml",
+        "[package]\nname = \"audio\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/foundation/audio/src/catalog.rs",
+        "include!(concat!(env!(\"OUT_DIR\"), \"/generated_presets.rs\"));\n",
+    );
+    let err = audit::run(dir.path()).expect_err("missing build.rs must fail");
+    assert!(matches!(err, AuditError::Violations { violations: 1 }));
+
+    write_file(
+        dir.path(),
+        "crates/foundation/audio/build.rs",
+        "fn main() {}\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/foundation/audio/src/catalog.rs",
+        concat!(
+            "#[cfg(test)]\n",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/generated_presets.rs\"));\n",
+            "pub fn empty() {}\n",
+        ),
+    );
+    let err = audit::run(dir.path()).expect_err("missing prod generated_presets include must fail");
+    assert!(matches!(err, AuditError::Violations { violations: 1 }));
+
+    write_file(
+        dir.path(),
+        "crates/foundation/audio/src/catalog.rs",
+        "include!(concat!(env!(\"OUT_DIR\"), \"/generated_presets.rs\"));\n",
+    );
+    audit::run(dir.path()).expect("present build.rs and prod generated_presets include pass");
 }

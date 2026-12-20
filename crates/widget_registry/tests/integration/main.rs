@@ -1,11 +1,8 @@
 use std::{collections::BTreeSet, fs, path::Path};
 
 use audio::{
-    catalog::{
-        PRESET_CRYSTAL_PING, PRESET_LIQ_LONG, PRESET_LIQ_LONG_WHALE, PRESET_LIQ_SHORT,
-        PRESET_LIQ_SHORT_WHALE, PRESET_NEWS_CHIME, PRESET_SONAR_PULSE, preset_index,
-    },
-    types::{AudioBus, AudioPriority},
+    catalog::{DEFAULT_PRESET, preset_index},
+    types::AudioPriority,
 };
 use i18n::locale::Locale;
 use smol_str::SmolStr;
@@ -654,8 +651,7 @@ fn alerting_widgets_expose_expected_sound_cues_with_valid_presets_and_translatio
     assert_eq!(news_desc.sound_cues, NEWS_SOUND_CUES);
     assert_eq!(news_desc.sound_cues.len(), 1);
     assert_eq!(news_desc.sound_cues[0].cue_id, CUE_NEWS_ALERT);
-    assert_eq!(news_desc.sound_cues[0].default_preset, PRESET_NEWS_CHIME);
-    assert_eq!(news_desc.sound_cues[0].bus, AudioBus::Alerts);
+    assert_eq!(news_desc.sound_cues[0].default_preset, DEFAULT_PRESET);
     assert_eq!(news_desc.sound_cues[0].priority, AudioPriority::High);
 
     let liq_desc = registry
@@ -665,16 +661,13 @@ fn alerting_widgets_expose_expected_sound_cues_with_valid_presets_and_translatio
     assert_eq!(liq_desc.sound_cues, LIQUIDATIONS_SOUND_CUES);
     assert_eq!(liq_desc.sound_cues.len(), 4);
     assert_eq!(liq_desc.sound_cues[0].cue_id, CUE_SHORT_LIQ);
-    assert_eq!(liq_desc.sound_cues[0].default_preset, PRESET_LIQ_SHORT);
+    assert_eq!(liq_desc.sound_cues[0].default_preset, DEFAULT_PRESET);
     assert_eq!(liq_desc.sound_cues[1].cue_id, CUE_LONG_LIQ);
-    assert_eq!(liq_desc.sound_cues[1].default_preset, PRESET_LIQ_LONG);
+    assert_eq!(liq_desc.sound_cues[1].default_preset, DEFAULT_PRESET);
     assert_eq!(liq_desc.sound_cues[2].cue_id, CUE_SHORT_WHALE);
-    assert_eq!(
-        liq_desc.sound_cues[2].default_preset,
-        PRESET_LIQ_SHORT_WHALE
-    );
+    assert_eq!(liq_desc.sound_cues[2].default_preset, DEFAULT_PRESET);
     assert_eq!(liq_desc.sound_cues[3].cue_id, CUE_LONG_WHALE);
-    assert_eq!(liq_desc.sound_cues[3].default_preset, PRESET_LIQ_LONG_WHALE);
+    assert_eq!(liq_desc.sound_cues[3].default_preset, DEFAULT_PRESET);
 
     let cal_desc = registry
         .get_by_str("kytrix.economic_calendar")
@@ -683,12 +676,10 @@ fn alerting_widgets_expose_expected_sound_cues_with_valid_presets_and_translatio
     assert_eq!(cal_desc.sound_cues, ECONOMIC_CALENDAR_SOUND_CUES);
     assert_eq!(cal_desc.sound_cues.len(), 2);
     assert_eq!(cal_desc.sound_cues[0].cue_id, CUE_CALENDAR_PRE_RELEASE);
-    assert_eq!(cal_desc.sound_cues[0].default_preset, PRESET_SONAR_PULSE);
-    assert_eq!(cal_desc.sound_cues[0].bus, AudioBus::Alerts);
+    assert_eq!(cal_desc.sound_cues[0].default_preset, DEFAULT_PRESET);
     assert_eq!(cal_desc.sound_cues[0].priority, AudioPriority::Normal);
     assert_eq!(cal_desc.sound_cues[1].cue_id, CUE_CALENDAR_LIVE_RELEASE);
-    assert_eq!(cal_desc.sound_cues[1].default_preset, PRESET_CRYSTAL_PING);
-    assert_eq!(cal_desc.sound_cues[1].bus, AudioBus::Alerts);
+    assert_eq!(cal_desc.sound_cues[1].default_preset, DEFAULT_PRESET);
     assert_eq!(cal_desc.sound_cues[1].priority, AudioPriority::High);
 
     let mut cue_count = 0usize;

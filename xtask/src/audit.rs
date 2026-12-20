@@ -3924,7 +3924,70 @@ const BANNED_LEGACY_AUDIO_SYMBOLS: &[&str] = &[
     "synthesize_chime_samples",
     "synthesize_tone_samples",
     "decode_wav_samples",
+    "AudioBus",
+    "ui_volume",
 ];
+
+fn trim_trailing_comma(tokens: &[Token]) -> &[Token] {
+    match tokens.last() {
+        Some(Token {
+            kind: TokenKind::Comma,
+            ..
+        }) => &tokens[..tokens.len() - 1],
+        _ => tokens,
+    }
+}
+
+fn is_out_dir_generated_presets_concat(tokens: &[Token]) -> bool {
+    let args = trim_trailing_comma(tokens);
+    if args.len() < 5
+        || !matches!(&args[0].kind, TokenKind::Ident(id) if id == "concat")
+        || !matches!(args[1].kind, TokenKind::Bang)
+        || !matches!(args[2].kind, TokenKind::LParen)
+        || find_matching_paren(args, 2) != Some(args.len() - 1)
+    {
+        return false;
+    }
+    let inner = trim_trailing_comma(&args[3..args.len() - 1]);
+    let parts = split_top_level_commas(inner);
+    if parts.len() != 2 {
+        return false;
+    }
+    let is_env_out_dir = matches!(
+        trim_trailing_comma(parts[0]),
+        [
+            Token { kind: TokenKind::Ident(env_id), .. },
+            Token { kind: TokenKind::Bang, .. },
+            Token { kind: TokenKind::LParen, .. },
+            Token { kind: TokenKind::StringLit(var_name), .. },
+            Token { kind: TokenKind::RParen, .. },
+        ] if env_id == "env" && var_name == "OUT_DIR"
+    );
+    let is_generated_presets_path = matches!(
+        parts[1],
+        [Token { kind: TokenKind::StringLit(path), .. }] if path == "/generated_presets.rs"
+    );
+    is_env_out_dir && is_generated_presets_path
+}
+
+fn has_generated_presets_include(tokens: &[Token]) -> bool {
+    let mut idx = 0usize;
+    while idx + 2 < tokens.len() {
+        if matches!(&tokens[idx].kind, TokenKind::Ident(id) if id == "include")
+            && matches!(tokens[idx + 1].kind, TokenKind::Bang)
+            && matches!(tokens[idx + 2].kind, TokenKind::LParen)
+            && let Some(end) = find_matching_paren(tokens, idx + 2)
+        {
+            if is_out_dir_generated_presets_concat(&tokens[idx + 3..end]) {
+                return true;
+            }
+            idx = end + 1;
+            continue;
+        }
+        idx += 1;
+    }
+    false
+}
 
 fn has_path_extension(value: &str, ext: &str) -> bool {
     let lower = value.to_ascii_lowercase();
@@ -4030,6 +4093,7 @@ fn check_audio_pipeline_invariants(
     let crates_dir = root.join("crates");
     if crates_dir.is_dir() {
         let catalog_rs = root.join("crates/foundation/audio/src/catalog.rs");
+        let audio_build_rs = root.join("crates/foundation/audio/build.rs");
         let mut rs_files = Vec::new();
         collect_rs_files(
             &crates_dir,
@@ -4047,13 +4111,13 @@ fn check_audio_pipeline_invariants(
                 }
                 for tok in args {
                     if let TokenKind::StringLit(lit) = &tok.kind {
-                        if has_path_extension(lit, "flac") && path != catalog_rs {
+                        if has_path_extension(lit, "flac") {
                             violations.push(Violation {
                                 check: "audio-pipeline-invariants",
                                 path: path.clone(),
                                 line: macro_tok.line,
                                 col: macro_tok.col,
-                                detail: "forbidden `.flac` `include_bytes!` outside `crates/foundation/audio/src/catalog.rs`".to_owned(),
+                                detail: "forbidden manual `.flac` `include_bytes!` in `crates/` (use `crates/foundation/audio/build.rs` codegen)".to_owned(),
                             });
                         }
                         for ext in AUDIO_BANNED_EXTENSIONS {
@@ -4072,6 +4136,30 @@ fn check_audio_pipeline_invariants(
                     }
                 }
             });
+
+            if path == catalog_rs {
+                if !audio_build_rs.is_file() {
+                    violations.push(Violation {
+                        check: "audio-pipeline-invariants",
+                        path: audio_build_rs.clone(),
+                        line: 1,
+                        col: 1,
+                        detail:
+                            "missing `crates/foundation/audio/build.rs` for dynamic preset codegen"
+                                .to_owned(),
+                    });
+                }
+                let prod_tokens = strip_cfg_test_items(&lexed.tokens);
+                if !has_generated_presets_include(&prod_tokens) {
+                    violations.push(Violation {
+                        check: "audio-pipeline-invariants",
+                        path: path.clone(),
+                        line: 1,
+                        col: 1,
+                        detail: "missing `include!(concat!(env!(\"OUT_DIR\"), \"/generated_presets.rs\"))` in `crates/foundation/audio/src/catalog.rs`".to_owned(),
+                    });
+                }
+            }
 
             if is_under_crate_src(root, &path) {
                 let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");

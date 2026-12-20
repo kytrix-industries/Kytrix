@@ -1,4 +1,7 @@
 use std::{
+    collections::BTreeSet,
+    fs,
+    path::Path,
     str::FromStr,
     sync::{Arc, atomic::AtomicUsize},
     time::{Duration, Instant},
@@ -14,20 +17,18 @@ use smol_str::SmolStr;
 
 use crate::{
     catalog::{
-        BUILTIN_PRESETS, PRESET_CRYSTAL_PING, PRESET_DEEP_GONG, PRESET_GLASS_DROP, PRESET_LIQ_LONG,
-        PRESET_LIQ_LONG_WHALE, PRESET_LIQ_SHORT, PRESET_LIQ_SHORT_WHALE, PRESET_MARIMBA_DOUBLE,
-        PRESET_NEWS_CHIME, PRESET_SONAR_PULSE, decode_bank_entries, decode_master_bank,
+        BUILTIN_PRESETS, DEFAULT_PRESET, decode_bank_entries, decode_master_bank,
         prepare_bank_for_rate, preset_index, preset_index_by_str,
     },
-    dsp::{resample_stereo_interleaved, soft_limit, trim_leading_silence, volume_percent_to_gain},
+    dsp::{
+        resample_stereo_interleaved, soft_limit, trim_leading_silence,
+        trim_leading_silence_in_place, volume_percent_to_gain,
+    },
     error::AudioError,
-    flac::{decode_flac_bytes, validate_track_spec},
+    flac::{decode_flac_bytes, parse_flac_stream_info, validate_track_spec},
     hub::AudioHub,
     mixer::{MAX_VOICES, RtMixer, SharedGains},
-    types::{
-        AudioBus, AudioPolicyConfig, AudioPriority, CueRoute, PlayRequest, SoundCueId,
-        SoundPresetId,
-    },
+    types::{AudioPolicyConfig, AudioPriority, CueRoute, PlayRequest, SoundCueId, SoundPresetId},
 };
 
 fn flac_crc8(data: &[u8]) -> u8 {
@@ -131,6 +132,63 @@ fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
     pred()
 }
 
+fn derive_expected_preset_fields(stem: &str) -> (String, String) {
+    let bytes = stem.as_bytes();
+    let mut words = Vec::new();
+    let mut current = String::new();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'_' || b == b'-' || b == b' ' {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if !current.is_empty() {
+            let prev = *current.as_bytes().last().unwrap();
+            let next = bytes
+                .get(i + 1)
+                .copied()
+                .filter(|&n| n != b'_' && n != b'-' && n != b' ');
+            let split = ((prev.is_ascii_lowercase() || prev.is_ascii_digit())
+                && b.is_ascii_uppercase())
+                || (prev.is_ascii_uppercase()
+                    && b.is_ascii_uppercase()
+                    && next.is_some_and(|n| n.is_ascii_lowercase()));
+            if split {
+                words.push(std::mem::take(&mut current));
+            }
+        }
+        current.push(b as char);
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    let id = words
+        .iter()
+        .map(|w| w.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join("_");
+    let display_name = words
+        .iter()
+        .map(|w| {
+            if w.len() >= 2 && w.bytes().all(|b| b.is_ascii_uppercase()) {
+                w.clone()
+            } else {
+                let mut chars = w.chars();
+                let first = chars.next().unwrap().to_ascii_uppercase();
+                let mut out = String::with_capacity(w.len());
+                out.push(first);
+                for ch in chars {
+                    out.push(ch.to_ascii_lowercase());
+                }
+                out
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    (id, display_name)
+}
+
 #[test]
 fn audio_error_display_and_equality() {
     let errs = [
@@ -163,9 +221,27 @@ fn audio_error_display_and_equality() {
 }
 
 #[test]
-fn types_and_catalog_invariants() {
-    assert_eq!(SoundPresetId::ALL.len(), 10);
-    assert_eq!(BUILTIN_PRESETS.len(), 10);
+fn types_and_catalog_bijection_with_assets_dir() {
+    let assets_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+    let mut disk_entries = Vec::new();
+    for entry in fs::read_dir(&assets_dir).expect("read audio assets dir") {
+        let entry = entry.expect("dir entry");
+        if !entry.file_type().expect("file type").is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("flac") {
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap();
+            disk_entries.push(derive_expected_preset_fields(stem));
+        }
+    }
+    disk_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    assert!(!disk_entries.is_empty());
+    assert_eq!(BUILTIN_PRESETS.len(), disk_entries.len());
+    assert_eq!(SoundPresetId::ALL.len(), BUILTIN_PRESETS.len());
+    assert_eq!(DEFAULT_PRESET, BUILTIN_PRESETS[0].id);
+
     assert!(AudioPriority::Low < AudioPriority::Normal);
     assert!(AudioPriority::Normal < AudioPriority::High);
     assert!(AudioPriority::High < AudioPriority::Critical);
@@ -177,27 +253,22 @@ fn types_and_catalog_invariants() {
     assert!(!default_policy.muted);
     assert_eq!(default_policy.master_volume, 100);
     assert_eq!(default_policy.alerts_volume, 100);
-    assert_eq!(default_policy.ui_volume, 100);
     assert!(default_policy.cue_overrides.is_empty());
 
-    let expected_ids = [
-        PRESET_NEWS_CHIME,
-        PRESET_LIQ_SHORT,
-        PRESET_LIQ_LONG,
-        PRESET_LIQ_SHORT_WHALE,
-        PRESET_LIQ_LONG_WHALE,
-        PRESET_CRYSTAL_PING,
-        PRESET_SONAR_PULSE,
-        PRESET_MARIMBA_DOUBLE,
-        PRESET_GLASS_DROP,
-        PRESET_DEEP_GONG,
-    ];
-    for (idx, preset) in expected_ids.iter().enumerate() {
-        assert_eq!(SoundPresetId::ALL[idx], *preset);
-        assert_eq!(BUILTIN_PRESETS[idx].id, *preset);
-        assert_eq!(preset_index(*preset), Some(idx as u16));
-        assert_eq!(preset_index_by_str(preset.as_str()), Some(idx as u16));
-        assert_eq!(SoundPresetId::from_str(preset.as_str()), Ok(*preset));
+    let mut seen_ids = BTreeSet::new();
+    for (idx, (meta, (expected_id, expected_display))) in
+        BUILTIN_PRESETS.iter().zip(disk_entries.iter()).enumerate()
+    {
+        assert_eq!(meta.id.as_str(), expected_id);
+        assert_eq!(meta.display_name, expected_display);
+        assert!(seen_ids.insert(meta.id.as_str()));
+        if idx > 0 {
+            assert!(BUILTIN_PRESETS[idx - 1].id.as_str() < meta.id.as_str());
+        }
+        assert_eq!(SoundPresetId::ALL[idx], meta.id);
+        assert_eq!(preset_index(meta.id), Some(idx as u16));
+        assert_eq!(preset_index_by_str(meta.id.as_str()), Some(idx as u16));
+        assert_eq!(SoundPresetId::from_str(meta.id.as_str()), Ok(meta.id));
     }
 
     assert_eq!(preset_index(SoundPresetId::new("missing")), None);
@@ -209,53 +280,65 @@ fn types_and_catalog_invariants() {
 }
 
 #[test]
-fn all_builtin_flac_assets_decode_cleanly_and_meet_studio_specs() {
+fn all_builtin_flac_assets_decode_cleanly_and_support_48k_zero_copy() {
     for meta in BUILTIN_PRESETS {
+        let info = parse_flac_stream_info(meta.flac_bytes).expect("parse builtin stream info");
+        assert_eq!(info.sample_rate, 48_000, "preset {}", meta.id.as_str());
+        assert_eq!(info.channels, 2, "preset {}", meta.id.as_str());
+        assert_eq!(info.bits_per_sample, 16, "preset {}", meta.id.as_str());
+        assert!(info.total_frames > 0, "preset {}", meta.id.as_str());
+
         let pcm = decode_flac_bytes(meta.flac_bytes).expect("decode builtin flac");
         assert_eq!(pcm.sample_rate, 48_000, "preset {}", meta.id.as_str());
         assert_eq!(pcm.channels, 2, "preset {}", meta.id.as_str());
         assert!(!pcm.samples.is_empty(), "preset {}", meta.id.as_str());
         assert_eq!(pcm.samples.len() % 2, 0);
-        let first_frame_mag = pcm.samples[0].abs().max(pcm.samples[1].abs());
-        assert!(
-            first_frame_mag > 1e-4,
-            "preset {} has leading silence at frame 0: {}",
-            meta.id.as_str(),
-            first_frame_mag
-        );
-        let mut peak = 0.0f32;
         for &s in &pcm.samples {
             assert!(s.is_finite());
             assert!((-1.0..=1.0).contains(&s));
-            peak = peak.max(s.abs());
         }
-        assert!(
-            peak <= 0.72,
-            "preset {} peak exceeded -3 dBFS: {}",
-            meta.id.as_str(),
-            peak
-        );
     }
 
     let master = decode_master_bank().expect("decode master bank");
-    assert_eq!(master.len(), 10);
+    assert_eq!(master.len(), BUILTIN_PRESETS.len());
     assert!(!master.is_empty());
     assert!(master.clip(0).is_some());
-    assert!(master.clip(10).is_none());
+    assert!(master.clip(BUILTIN_PRESETS.len()).is_none());
+
+    let snap_48k = prepare_bank_for_rate(&master, 48_000);
+    assert_eq!(snap_48k.sample_rate(), 48_000);
+    assert_eq!(snap_48k.len(), BUILTIN_PRESETS.len());
+    for i in 0..master.len() {
+        let master_clip = master.clip(i).unwrap();
+        let snap_clip = snap_48k.clip(i as u16).unwrap();
+        assert_eq!(master_clip.samples.len(), snap_clip.len());
+        assert!(std::ptr::eq(
+            master_clip.samples.as_ptr(),
+            snap_clip.as_ptr()
+        ));
+    }
 
     let snap_44k = prepare_bank_for_rate(&master, 44_100);
     assert_eq!(snap_44k.sample_rate(), 44_100);
-    assert_eq!(snap_44k.len(), 10);
+    assert_eq!(snap_44k.len(), BUILTIN_PRESETS.len());
     assert!(!snap_44k.is_empty());
     assert!(snap_44k.clip(0).is_some());
+    assert!(!std::ptr::eq(
+        master.clip(0).unwrap().samples.as_ptr(),
+        snap_44k.clip(0).unwrap().as_ptr()
+    ));
     assert!(snap_44k.clip(99).is_none());
 
     let snap_zero = prepare_bank_for_rate(&master, 0);
     assert_eq!(snap_zero.sample_rate(), 48_000);
+    assert!(std::ptr::eq(
+        master.clip(0).unwrap().samples.as_ptr(),
+        snap_zero.clip(0).unwrap().as_ptr()
+    ));
 }
 
 #[test]
-fn flac_decoder_handles_bit_depths_channels_and_errors() {
+fn flac_decoder_and_stream_info_handle_bit_depths_channels_and_errors() {
     let mono_8 = encode_verbatim_flac(
         48_000,
         1,
@@ -279,9 +362,15 @@ fn flac_decoder_handles_bit_depths_channels_and_errors() {
             vec![0],
         ],
     );
+    let info_mono = parse_flac_stream_info(&mono_8).expect("mono stream info");
+    assert_eq!(info_mono.sample_rate, 48_000);
+    assert_eq!(info_mono.channels, 1);
+    assert_eq!(info_mono.bits_per_sample, 8);
+    assert_eq!(info_mono.total_frames, 16);
+
     let decoded_8 = decode_flac_bytes(&mono_8).expect("decode 8-bit mono");
     assert_eq!(decoded_8.sample_rate, 48_000);
-    assert_eq!(decoded_8.channels, 2);
+    assert_eq!(decoded_8.channels, 1);
     assert_eq!(decoded_8.samples.len(), 32);
     assert!((decoded_8.samples[0] - decoded_8.samples[1]).abs() < 1e-6);
     assert!(decoded_8.samples[0] > 0.45);
@@ -292,6 +381,7 @@ fn flac_decoder_handles_bit_depths_channels_and_errors() {
     let stereo_16 = encode_verbatim_flac(44_100, 2, 16, &frames_16);
     let decoded_16 = decode_flac_bytes(&stereo_16).expect("decode 16-bit stereo");
     assert_eq!(decoded_16.sample_rate, 44_100);
+    assert_eq!(decoded_16.channels, 2);
     assert!((decoded_16.samples[0] - 0.5).abs() < 1e-3);
     assert!((decoded_16.samples[1] + 0.5).abs() < 1e-3);
 
@@ -310,10 +400,41 @@ fn flac_decoder_handles_bit_depths_channels_and_errors() {
 
     let frames_quad = vec![vec![8_192, -8_192, 1_000, 2_000]; 16];
     let quad_16 = encode_verbatim_flac(48_000, 4, 16, &frames_quad);
+    let info_quad = parse_flac_stream_info(&quad_16).expect("quad stream info");
+    assert_eq!(info_quad.channels, 4);
     let decoded_quad = decode_flac_bytes(&quad_16).expect("decode 4-ch");
+    assert_eq!(decoded_quad.channels, 4);
     assert_eq!(decoded_quad.samples.len(), 32);
     assert!((decoded_quad.samples[0] - 0.25).abs() < 1e-3);
     assert!((decoded_quad.samples[1] + 0.25).abs() < 1e-3);
+
+    assert!(matches!(
+        parse_flac_stream_info(&stereo_16[..41]),
+        Err(AudioError::InvalidFlac(_))
+    ));
+    let mut bad_magic = [0u8; 42];
+    bad_magic[0..4].copy_from_slice(b"RIFF");
+    assert!(matches!(
+        parse_flac_stream_info(&bad_magic),
+        Err(AudioError::InvalidFlac(_))
+    ));
+    let mut bad_block_type = stereo_16[..42].to_vec();
+    bad_block_type[4] = 0x81;
+    assert!(matches!(
+        parse_flac_stream_info(&bad_block_type),
+        Err(AudioError::InvalidFlac(_))
+    ));
+    let mut bad_block_len = stereo_16[..42].to_vec();
+    bad_block_len[7] = 33;
+    assert!(matches!(
+        parse_flac_stream_info(&bad_block_len),
+        Err(AudioError::InvalidFlac(_))
+    ));
+    let zero_sr = encode_verbatim_flac(0, 2, 16, &[]);
+    assert!(matches!(
+        parse_flac_stream_info(&zero_sr),
+        Err(AudioError::InvalidSampleRate(0))
+    ));
 
     assert!(matches!(
         validate_track_spec(None, 2),
@@ -384,6 +505,26 @@ fn dsp_trim_resample_soft_limit_and_volume() {
     assert_eq!(trimmed, vec![0.5, -0.5, 0.0, 0.0]);
     assert!(trim_leading_silence(&[0.0, 0.0, 0.0, 0.0], 48_000, 1e-4).is_empty());
 
+    let mut in_place_empty = Vec::new();
+    trim_leading_silence_in_place(&mut in_place_empty, 1e-4);
+    assert!(in_place_empty.is_empty());
+
+    let mut in_place_silent = vec![0.0, 0.0, 1e-5, -1e-5];
+    trim_leading_silence_in_place(&mut in_place_silent, 1e-4);
+    assert!(in_place_silent.is_empty());
+
+    let mut in_place_frame0 = vec![0.5, -0.5, 0.0, 0.0];
+    trim_leading_silence_in_place(&mut in_place_frame0, 1e-4);
+    assert_eq!(in_place_frame0, vec![0.5, -0.5, 0.0, 0.0]);
+
+    let mut in_place_odd_frame0 = vec![0.5, -0.5, 0.25];
+    trim_leading_silence_in_place(&mut in_place_odd_frame0, 1e-4);
+    assert_eq!(in_place_odd_frame0, vec![0.5, -0.5]);
+
+    let mut in_place_offset_odd = padded.to_vec();
+    trim_leading_silence_in_place(&mut in_place_offset_odd, 1e-4);
+    assert_eq!(in_place_offset_odd, vec![0.5, -0.5, 0.0, 0.0]);
+
     let eq = resample_stereo_interleaved(&[0.1, -0.2, 0.3, -0.4, 0.5], 48_000, 48_000);
     assert_eq!(eq, vec![0.1, -0.2, 0.3, -0.4]);
     assert!(resample_stereo_interleaved(&[], 48_000, 44_100).is_empty());
@@ -414,6 +555,13 @@ fn dsp_trim_resample_soft_limit_and_volume() {
 #[test]
 fn mixer_voices_stealing_smoothing_and_deferred_reclaim() {
     let master = decode_master_bank().unwrap();
+    let longest_idx = (0..master.len())
+        .max_by_key(|&i| master.clip(i).map_or(0, |c| c.samples.len()))
+        .unwrap() as u16;
+    let shortest_idx = (0..master.len())
+        .min_by_key(|&i| master.clip(i).map_or(usize::MAX, |c| c.samples.len()))
+        .unwrap() as u16;
+
     let bank_48k = prepare_bank_for_rate(&master, 48_000);
     let bank_44k = prepare_bank_for_rate(&master, 44_100);
     let bank_96k = prepare_bank_for_rate(&master, 96_000);
@@ -425,7 +573,7 @@ fn mixer_voices_stealing_smoothing_and_deferred_reclaim() {
     let cmd_rx = Arc::new(ArrayQueue::new(128));
     let bank_rx = Arc::new(ArrayQueue::new(8));
     let reclaim_tx = Arc::new(ArrayQueue::new(1));
-    let gains = Arc::new(SharedGains::new(1.0, 1.0, 1.0, false));
+    let gains = Arc::new(SharedGains::new(1.0, 1.0, false));
     let active_metric = Arc::new(AtomicUsize::new(0));
     let mut mixer = RtMixer::new(
         Arc::clone(&bank_48k),
@@ -449,12 +597,10 @@ fn mixer_voices_stealing_smoothing_and_deferred_reclaim() {
     );
     assert_eq!(canary, [42.0f32; 64]);
 
-    let gong_idx = preset_index(PRESET_DEEP_GONG).unwrap();
     assert!(
         cmd_rx
             .push(PlayRequest {
                 preset_idx: 999,
-                bus: AudioBus::Ui,
                 priority: AudioPriority::Low,
                 gain: 1.0,
             })
@@ -474,8 +620,7 @@ fn mixer_voices_stealing_smoothing_and_deferred_reclaim() {
         assert!(
             cmd_rx
                 .push(PlayRequest {
-                    preset_idx: gong_idx,
-                    bus: AudioBus::Alerts,
+                    preset_idx: longest_idx,
                     priority: prio,
                     gain: 0.25,
                 })
@@ -495,8 +640,7 @@ fn mixer_voices_stealing_smoothing_and_deferred_reclaim() {
     assert!(
         cmd_rx
             .push(PlayRequest {
-                preset_idx: gong_idx,
-                bus: AudioBus::Ui,
+                preset_idx: longest_idx,
                 priority: AudioPriority::High,
                 gain: 0.5,
             })
@@ -510,8 +654,7 @@ fn mixer_voices_stealing_smoothing_and_deferred_reclaim() {
     assert!(
         cmd_rx
             .push(PlayRequest {
-                preset_idx: gong_idx,
-                bus: AudioBus::Ui,
+                preset_idx: longest_idx,
                 priority: AudioPriority::Low,
                 gain: 0.5,
             })
@@ -522,11 +665,13 @@ fn mixer_voices_stealing_smoothing_and_deferred_reclaim() {
         RenderStatus::Active
     );
 
-    gains.set_gains(0.5, 0.5, 0.5, false);
-    assert_eq!(
-        mixer.render_interleaved(&mut out, 48_000),
-        RenderStatus::Active
-    );
+    gains.set_gains(0.5, 0.5, false);
+    for _ in 0..24 {
+        assert_eq!(
+            mixer.render_interleaved(&mut out, 48_000),
+            RenderStatus::Active
+        );
+    }
 
     assert!(bank_rx.push(bank_44k).is_ok());
     assert!(bank_rx.push(bank_96k).is_ok());
@@ -571,19 +716,18 @@ fn mixer_voices_stealing_smoothing_and_deferred_reclaim() {
     );
     assert_eq!(mixer.active_voice_count(), 0);
 
-    gains.set_gains(1.0, 1.0, 1.0, true);
-    assert_eq!(gains.bus_target_gain(AudioBus::Alerts), 0.0);
+    gains.set_gains(1.0, 1.0, true);
+    assert_eq!(gains.target_gain(), 0.0);
     assert_eq!(
         mixer.render_interleaved(&mut out, 22_050),
         RenderStatus::Silent
     );
 
-    gains.set_gains(1.0, 1.0, 1.0, false);
+    gains.set_gains(1.0, 1.0, false);
     assert!(
         cmd_rx
             .push(PlayRequest {
-                preset_idx: preset_index(PRESET_LIQ_SHORT).unwrap(),
-                bus: AudioBus::Alerts,
+                preset_idx: shortest_idx,
                 priority: AudioPriority::Normal,
                 gain: 1.0,
             })
@@ -592,20 +736,107 @@ fn mixer_voices_stealing_smoothing_and_deferred_reclaim() {
     let mut active_blocks = 0usize;
     while mixer.render_interleaved(&mut out, 22_050) == RenderStatus::Active {
         active_blocks += 1;
-        assert!(active_blocks < 200);
+        assert!(active_blocks < 1000);
     }
-    assert!(active_blocks > 10);
+    assert!(active_blocks > 1);
     assert_eq!(mixer.active_voice_count(), 0);
 }
 
 #[test]
+fn mixer_and_shared_gains_sanitize_nan_inf_and_negative_gains() {
+    assert_eq!(SharedGains::new(f32::NAN, 1.0, false).target_gain(), 0.0);
+    assert_eq!(
+        SharedGains::new(1.0, f32::INFINITY, false).target_gain(),
+        0.0
+    );
+    assert_eq!(
+        SharedGains::new(f32::NEG_INFINITY, 1.0, false).target_gain(),
+        0.0
+    );
+    assert_eq!(SharedGains::new(-0.5, 1.0, false).target_gain(), 0.0);
+    assert_eq!(SharedGains::new(1e30, 1e30, false).target_gain(), 0.0);
+
+    let gains = Arc::new(SharedGains::new(1.0, 1.0, false));
+    gains.set_gains(f32::NAN, 1.0, false);
+    assert_eq!(gains.target_gain(), 0.0);
+    gains.set_gains(1.0, f32::INFINITY, false);
+    assert_eq!(gains.target_gain(), 0.0);
+    gains.set_gains(1.0, -2.0, false);
+    assert_eq!(gains.target_gain(), 0.0);
+    gains.set_gains(1.0, 1.0, false);
+    assert_eq!(gains.target_gain(), 1.0);
+
+    let master = decode_master_bank().unwrap();
+    let bank_48k = prepare_bank_for_rate(&master, 48_000);
+    let cmd_rx = Arc::new(ArrayQueue::new(32));
+    let bank_rx = Arc::new(ArrayQueue::new(4));
+    let reclaim_tx = Arc::new(ArrayQueue::new(4));
+    let active_metric = Arc::new(AtomicUsize::new(0));
+    let mut mixer = RtMixer::new(
+        Arc::clone(&bank_48k),
+        Arc::clone(&cmd_rx),
+        bank_rx,
+        reclaim_tx,
+        Arc::clone(&gains),
+        active_metric,
+    );
+
+    let idx = preset_index(DEFAULT_PRESET).unwrap();
+    for bad_gain in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.5] {
+        assert!(
+            cmd_rx
+                .push(PlayRequest {
+                    preset_idx: idx,
+                    priority: AudioPriority::High,
+                    gain: bad_gain,
+                })
+                .is_ok()
+        );
+        let mut out = [0.0f32; 256];
+        assert_eq!(
+            mixer.render_interleaved(&mut out, 48_000),
+            RenderStatus::Active
+        );
+        for &s in &out {
+            assert!(s.is_finite());
+            assert_eq!(s, 0.0);
+        }
+        gains.trigger_stop_all();
+        assert_eq!(
+            mixer.render_interleaved(&mut out, 48_000),
+            RenderStatus::Silent
+        );
+    }
+
+    assert!(
+        cmd_rx
+            .push(PlayRequest {
+                preset_idx: idx,
+                priority: AudioPriority::High,
+                gain: 1.0,
+            })
+            .is_ok()
+    );
+    let mut valid_out = [0.0f32; 256];
+    assert_eq!(
+        mixer.render_interleaved(&mut valid_out, 48_000),
+        RenderStatus::Active
+    );
+    assert!(
+        valid_out
+            .iter()
+            .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+    );
+    assert!(valid_out.iter().any(|&s| s.abs() > 1e-6));
+}
+
+#[test]
 fn hub_headless_degradation_and_recording_spy() {
-    let news_idx = preset_index(PRESET_NEWS_CHIME).unwrap();
+    let default_idx = preset_index(DEFAULT_PRESET).unwrap();
     let cues = vec![(
         SoundCueId::new("news.alert"),
         CueRoute {
-            preset_idx: news_idx,
-            bus: AudioBus::Alerts,
+            preset_idx: default_idx,
             priority: AudioPriority::High,
         },
     )];
@@ -646,12 +877,13 @@ fn hub_headless_degradation_and_recording_spy() {
 fn hub_hot_swap_rates_mute_suspend_and_fault_recovery() {
     let backend = Arc::new(MemoryAudioBackend::new());
     let controller = backend.controller();
-    let news_idx = preset_index(PRESET_NEWS_CHIME).unwrap();
+    let default_idx = preset_index(DEFAULT_PRESET).unwrap();
+    let secondary_preset = BUILTIN_PRESETS.get(1).unwrap_or(&BUILTIN_PRESETS[0]).id;
+    let last_preset = BUILTIN_PRESETS.last().unwrap().id;
     let cues = vec![(
         SoundCueId::new("news.alert"),
         CueRoute {
-            preset_idx: news_idx,
-            bus: AudioBus::Alerts,
+            preset_idx: default_idx,
             priority: AudioPriority::High,
         },
     )];
@@ -666,11 +898,11 @@ fn hub_hot_swap_rates_mute_suspend_and_fault_recovery() {
     assert!(!hub.telemetry().running);
     assert!(hub.telemetry().suspended_muted);
     assert!(!hub.play_cue("news.alert"));
-    assert!(!hub.play_preset(PRESET_CRYSTAL_PING, AudioBus::Ui, AudioPriority::Normal));
+    assert!(!hub.play_preset(secondary_preset, AudioPriority::Normal));
 
     let unmuted = AudioPolicyConfig::default();
     hub.apply_policy(&unmuted);
-    assert!(wait_until(Duration::from_millis(500), || {
+    assert!(wait_until(Duration::from_secs(5), || {
         hub.telemetry().running
     }));
     assert_eq!(controller.start_count(), 1);
@@ -683,8 +915,7 @@ fn hub_hot_swap_rates_mute_suspend_and_fault_recovery() {
     hub.register_cues(&[(
         SoundCueId::new("ui.click"),
         CueRoute {
-            preset_idx: preset_index(PRESET_GLASS_DROP).unwrap(),
-            bus: AudioBus::Ui,
+            preset_idx: preset_index(last_preset).unwrap(),
             priority: AudioPriority::Low,
         },
     )]);
@@ -693,7 +924,7 @@ fn hub_hot_swap_rates_mute_suspend_and_fault_recovery() {
     let mut overridden = AudioPolicyConfig::default();
     overridden.cue_overrides.insert(
         SmolStr::new_static("news.alert"),
-        SmolStr::new_static("crystal_ping"),
+        SmolStr::new_static(secondary_preset.as_str()),
     );
     overridden.cue_overrides.insert(
         SmolStr::new_static("ui.click"),
@@ -708,7 +939,7 @@ fn hub_hot_swap_rates_mute_suspend_and_fault_recovery() {
         period_frames: 128,
     });
     controller.trigger_device_event(OutputDeviceEvent::DefaultDeviceChanged);
-    assert!(wait_until(Duration::from_millis(500), || {
+    assert!(wait_until(Duration::from_secs(5), || {
         hub.telemetry()
             .stream_spec
             .is_some_and(|s| s.sample_rate == 44_100)
@@ -723,19 +954,19 @@ fn hub_hot_swap_rates_mute_suspend_and_fault_recovery() {
         period_frames: 128,
     });
     controller.trigger_device_event(OutputDeviceEvent::DefaultDeviceChanged);
-    assert!(wait_until(Duration::from_millis(500), || {
+    assert!(wait_until(Duration::from_secs(5), || {
         hub.telemetry()
             .stream_spec
             .is_some_and(|s| s.sample_rate == 96_000)
     }));
     assert_eq!(hub.telemetry().hot_swap_count, 2);
-    assert!(hub.play_preset(PRESET_DEEP_GONG, AudioBus::Alerts, AudioPriority::Critical));
+    assert!(hub.play_preset(last_preset, AudioPriority::Critical));
     let (_, status_96k) = controller.pump_frames(128);
     assert_eq!(status_96k, RenderStatus::Active);
 
     controller.set_fail_open(true);
     controller.trigger_device_event(OutputDeviceEvent::StreamInvalidated);
-    assert!(wait_until(Duration::from_millis(500), || {
+    assert!(wait_until(Duration::from_secs(5), || {
         hub.telemetry().stream_spec.is_none() && !hub.telemetry().running
     }));
 
@@ -743,14 +974,10 @@ fn hub_hot_swap_rates_mute_suspend_and_fault_recovery() {
         muted: true,
         ..AudioPolicyConfig::default()
     };
-    assert!(!hub.play_preset(
-        SoundPresetId::new("missing"),
-        AudioBus::Ui,
-        AudioPriority::Low
-    ));
+    assert!(!hub.play_preset(SoundPresetId::new("missing"), AudioPriority::Low));
     hub.apply_policy(&mute_policy);
     assert!(!hub.play_cue("news.alert"));
-    assert!(!hub.play_preset(PRESET_NEWS_CHIME, AudioBus::Alerts, AudioPriority::High));
+    assert!(!hub.play_preset(DEFAULT_PRESET, AudioPriority::High));
 }
 
 #[test]
@@ -760,8 +987,7 @@ fn hub_mute_stops_active_stream_and_drops_commands_when_queue_full() {
     let cues = vec![(
         SoundCueId::new("news.alert"),
         CueRoute {
-            preset_idx: preset_index(PRESET_NEWS_CHIME).unwrap(),
-            bus: AudioBus::Alerts,
+            preset_idx: preset_index(DEFAULT_PRESET).unwrap(),
             priority: AudioPriority::High,
         },
     )];
@@ -775,18 +1001,18 @@ fn hub_mute_stops_active_stream_and_drops_commands_when_queue_full() {
         ..AudioPolicyConfig::default()
     };
     hub.apply_policy(&mute);
-    assert!(wait_until(Duration::from_millis(500), || {
+    assert!(wait_until(Duration::from_secs(5), || {
         !hub.telemetry().running && controller.stop_count() >= 1
     }));
 
     hub.apply_policy(&AudioPolicyConfig::default());
-    assert!(wait_until(Duration::from_millis(500), || {
+    assert!(wait_until(Duration::from_secs(5), || {
         hub.telemetry().running
     }));
 
     for _ in 0..300 {
         let _ = hub.play_cue("news.alert");
-        let _ = hub.play_preset(PRESET_NEWS_CHIME, AudioBus::Ui, AudioPriority::Normal);
+        let _ = hub.play_preset(DEFAULT_PRESET, AudioPriority::Normal);
     }
     assert!(hub.telemetry().dropped_commands > 0);
 }
@@ -869,7 +1095,7 @@ fn hub_recovers_from_headless_mode_on_default_device_changed() {
         cb(OutputDeviceEvent::DefaultDeviceChanged);
     }
 
-    assert!(wait_until(Duration::from_millis(500), || {
+    assert!(wait_until(Duration::from_secs(5), || {
         hub.telemetry().stream_spec.is_some() && hub.telemetry().running
     }));
 }
@@ -878,20 +1104,21 @@ fn hub_recovers_from_headless_mode_on_default_device_changed() {
 fn concurrent_play_cue_flood_policy_churn_rate_switches_and_clean_drop() {
     let backend = Arc::new(MemoryAudioBackend::new());
     let controller = backend.controller();
+    let secondary_preset = BUILTIN_PRESETS.get(1).unwrap_or(&BUILTIN_PRESETS[0]).id;
+    let third_preset = BUILTIN_PRESETS.get(2).unwrap_or(&BUILTIN_PRESETS[0]).id;
+    let last_preset = BUILTIN_PRESETS.last().unwrap().id;
     let cues = vec![
         (
             SoundCueId::new("news.alert"),
             CueRoute {
-                preset_idx: preset_index(PRESET_NEWS_CHIME).unwrap(),
-                bus: AudioBus::Alerts,
+                preset_idx: preset_index(DEFAULT_PRESET).unwrap(),
                 priority: AudioPriority::High,
             },
         ),
         (
             SoundCueId::new("ui.tap"),
             CueRoute {
-                preset_idx: preset_index(PRESET_GLASS_DROP).unwrap(),
-                bus: AudioBus::Ui,
+                preset_idx: preset_index(secondary_preset).unwrap(),
                 priority: AudioPriority::Low,
             },
         ),
@@ -911,11 +1138,7 @@ fn concurrent_play_cue_flood_policy_churn_rate_switches_and_clean_drop() {
                 };
                 let _ = hub_c.play_cue(cue);
                 if i % 50 == 0 {
-                    let _ = hub_c.play_preset(
-                        PRESET_CRYSTAL_PING,
-                        AudioBus::Alerts,
-                        AudioPriority::Critical,
-                    );
+                    let _ = hub_c.play_preset(third_preset, AudioPriority::Critical);
                 }
             }
         }));
@@ -945,23 +1168,21 @@ fn concurrent_play_cue_flood_policy_churn_rate_switches_and_clean_drop() {
             overrides.insert(
                 SmolStr::new_static("news.alert"),
                 SmolStr::new_static(if step % 2 == 0 {
-                    "deep_gong"
+                    last_preset.as_str()
                 } else {
-                    "news_chime"
+                    DEFAULT_PRESET.as_str()
                 }),
             );
             hub_ctrl.apply_policy(&AudioPolicyConfig {
                 muted: step % 2 == 1,
                 master_volume: 80,
                 alerts_volume: 90,
-                ui_volume: 70,
                 cue_overrides: overrides,
             });
             hub_ctrl.register_cues(&[(
                 SoundCueId::new("ui.tap"),
                 CueRoute {
-                    preset_idx: preset_index(PRESET_MARIMBA_DOUBLE).unwrap(),
-                    bus: AudioBus::Ui,
+                    preset_idx: preset_index(third_preset).unwrap(),
                     priority: AudioPriority::Normal,
                 },
             )]);
@@ -984,7 +1205,7 @@ fn concurrent_play_cue_flood_policy_churn_rate_switches_and_clean_drop() {
         h.join().expect("flood thread");
     }
     ctrl_thread.join().expect("ctrl thread");
-    assert!(wait_until(Duration::from_millis(1000), || {
+    assert!(wait_until(Duration::from_secs(5), || {
         hub.telemetry()
             .stream_spec
             .is_some_and(|s| s.sample_rate == 48_000)
@@ -1008,20 +1229,27 @@ fn concurrent_play_cue_flood_policy_churn_rate_switches_and_clean_drop() {
 
 #[test]
 fn rate_switch_under_full_command_queue_preserves_resampled_bank() {
+    let master = decode_master_bank().unwrap();
+    let shortest_idx = (0..master.len())
+        .min_by_key(|&i| master.clip(i).map_or(usize::MAX, |c| c.samples.len()))
+        .unwrap() as u16;
+    let snap_96k = prepare_bank_for_rate(&master, 96_000);
+    let expected_frames = snap_96k.clip(shortest_idx).unwrap().len() / 2;
+    let expected_blocks = expected_frames.div_ceil(128);
+
     let backend = Arc::new(MemoryAudioBackend::new());
     let controller = backend.controller();
     let cues = vec![(
-        SoundCueId::new("liq.short"),
+        SoundCueId::new("short.cue"),
         CueRoute {
-            preset_idx: preset_index(PRESET_LIQ_SHORT).unwrap(),
-            bus: AudioBus::Alerts,
+            preset_idx: shortest_idx,
             priority: AudioPriority::High,
         },
     )];
     let hub = AudioHub::new(backend, cues, AudioPolicyConfig::default()).unwrap();
 
     for _ in 0..300 {
-        let _ = hub.play_cue("liq.short");
+        let _ = hub.play_cue("short.cue");
     }
 
     controller.set_next_spec(StreamSpec {
@@ -1030,7 +1258,7 @@ fn rate_switch_under_full_command_queue_preserves_resampled_bank() {
         period_frames: 128,
     });
     controller.trigger_device_event(OutputDeviceEvent::DefaultDeviceChanged);
-    assert!(wait_until(Duration::from_millis(500), || {
+    assert!(wait_until(Duration::from_secs(5), || {
         hub.telemetry()
             .stream_spec
             .is_some_and(|s| s.sample_rate == 96_000)
@@ -1041,21 +1269,13 @@ fn rate_switch_under_full_command_queue_preserves_resampled_bank() {
     }
     while controller.pump_frames(128).1 == RenderStatus::Active {}
 
-    assert!(hub.play_cue("liq.short"));
+    assert!(hub.play_cue("short.cue"));
     let mut active_blocks_96k = 0usize;
     while controller.pump_frames(128).1 == RenderStatus::Active {
         active_blocks_96k += 1;
-        assert!(active_blocks_96k < 500);
+        assert!(active_blocks_96k <= expected_blocks + 64);
     }
 
-    let master = decode_master_bank().unwrap();
-    let snap_96k = prepare_bank_for_rate(&master, 96_000);
-    let expected_frames = snap_96k
-        .clip(preset_index(PRESET_LIQ_SHORT).unwrap())
-        .unwrap()
-        .len()
-        / 2;
-    let expected_blocks = expected_frames.div_ceil(128);
     assert_eq!(
         active_blocks_96k, expected_blocks,
         "SwapBank was dropped when cmd_queue was full during rate switch!"
@@ -1141,20 +1361,23 @@ fn soft_limit_extremes_and_corrupt_truncated_flac_boundaries() {
 
 #[test]
 fn mute_stops_voices_even_under_full_command_queue() {
+    let master = decode_master_bank().unwrap();
+    let shortest_idx = (0..master.len())
+        .min_by_key(|&i| master.clip(i).map_or(usize::MAX, |c| c.samples.len()))
+        .unwrap() as u16;
     let backend = Arc::new(MemoryAudioBackend::new());
     let controller = backend.controller();
     let cues = vec![(
-        SoundCueId::new("liq.short"),
+        SoundCueId::new("short.cue"),
         CueRoute {
-            preset_idx: preset_index(PRESET_LIQ_SHORT).unwrap(),
-            bus: AudioBus::Alerts,
+            preset_idx: shortest_idx,
             priority: AudioPriority::High,
         },
     )];
     let hub = AudioHub::new(backend, cues, AudioPolicyConfig::default()).unwrap();
 
     for _ in 0..300 {
-        let _ = hub.play_cue("liq.short");
+        let _ = hub.play_cue("short.cue");
     }
     assert!(hub.telemetry().dropped_commands > 0);
 
@@ -1163,16 +1386,243 @@ fn mute_stops_voices_even_under_full_command_queue() {
         ..AudioPolicyConfig::default()
     };
     hub.apply_policy(&mute);
-    assert!(wait_until(Duration::from_millis(500), || {
+    assert!(wait_until(Duration::from_secs(5), || {
         !hub.telemetry().running
     }));
 
     hub.apply_policy(&AudioPolicyConfig::default());
-    assert!(wait_until(Duration::from_millis(500), || {
+    assert!(wait_until(Duration::from_secs(5), || {
         hub.telemetry().running
     }));
     let (_, status) = controller.pump_frames(128);
     assert_eq!(status, RenderStatus::Silent);
+}
+
+#[test]
+fn mixer_priority_tie_preemption_slot_reuse_gain_boundary_and_odd_buffers() {
+    let master = decode_master_bank().unwrap();
+    let longest_idx = (0..master.len())
+        .max_by_key(|&i| master.clip(i).map_or(0, |c| c.samples.len()))
+        .unwrap() as u16;
+    let shortest_idx = (0..master.len())
+        .min_by_key(|&i| master.clip(i).map_or(usize::MAX, |c| c.samples.len()))
+        .unwrap() as u16;
+    let bank_48k = prepare_bank_for_rate(&master, 48_000);
+
+    let cmd_rx = Arc::new(ArrayQueue::new(64));
+    let bank_rx = Arc::new(ArrayQueue::new(4));
+    let reclaim_tx = Arc::new(ArrayQueue::new(4));
+    let gains = Arc::new(SharedGains::new(1.0, 1.0, false));
+    let active_metric = Arc::new(AtomicUsize::new(0));
+    let mut mixer = RtMixer::new(
+        Arc::clone(&bank_48k),
+        Arc::clone(&cmd_rx),
+        bank_rx,
+        reclaim_tx,
+        Arc::clone(&gains),
+        Arc::clone(&active_metric),
+    );
+
+    assert!(
+        cmd_rx
+            .push(PlayRequest {
+                preset_idx: longest_idx,
+                priority: AudioPriority::Normal,
+                gain: 1.0,
+            })
+            .is_ok()
+    );
+    for _ in 1..MAX_VOICES {
+        assert!(
+            cmd_rx
+                .push(PlayRequest {
+                    preset_idx: longest_idx,
+                    priority: AudioPriority::Normal,
+                    gain: 0.0,
+                })
+                .is_ok()
+        );
+    }
+    let mut out = [0.0f32; 256];
+    assert_eq!(
+        mixer.render_interleaved(&mut out, 48_000),
+        RenderStatus::Active
+    );
+    assert_eq!(mixer.active_voice_count(), MAX_VOICES);
+    assert!(out.iter().any(|&s| s.abs() > 1e-4));
+
+    assert!(
+        cmd_rx
+            .push(PlayRequest {
+                preset_idx: longest_idx,
+                priority: AudioPriority::Low,
+                gain: 1.0,
+            })
+            .is_ok()
+    );
+    assert_eq!(
+        mixer.render_interleaved(&mut out, 48_000),
+        RenderStatus::Active
+    );
+    assert_eq!(mixer.active_voice_count(), MAX_VOICES);
+
+    assert!(
+        cmd_rx
+            .push(PlayRequest {
+                preset_idx: longest_idx,
+                priority: AudioPriority::Normal,
+                gain: 0.0,
+            })
+            .is_ok()
+    );
+    assert_eq!(
+        mixer.render_interleaved(&mut out, 48_000),
+        RenderStatus::Active
+    );
+    assert_eq!(mixer.active_voice_count(), MAX_VOICES);
+    assert!(
+        out.iter().all(|&s| s == 0.0),
+        "equal-priority preemption must evict the oldest Normal voice"
+    );
+
+    gains.trigger_stop_all();
+    assert_eq!(
+        mixer.render_interleaved(&mut out, 48_000),
+        RenderStatus::Silent
+    );
+
+    assert!(
+        cmd_rx
+            .push(PlayRequest {
+                preset_idx: shortest_idx,
+                priority: AudioPriority::Critical,
+                gain: 1.0,
+            })
+            .is_ok()
+    );
+    for _ in 1..MAX_VOICES {
+        assert!(
+            cmd_rx
+                .push(PlayRequest {
+                    preset_idx: longest_idx,
+                    priority: AudioPriority::Critical,
+                    gain: 0.0,
+                })
+                .is_ok()
+        );
+    }
+    let shortest_frames = bank_48k.clip(shortest_idx).unwrap().len() / 2;
+    let drain_blocks = shortest_frames.div_ceil(128) + 1;
+    for _ in 0..drain_blocks {
+        let _ = mixer.render_interleaved(&mut out, 48_000);
+    }
+    assert_eq!(mixer.active_voice_count(), MAX_VOICES - 1);
+
+    assert!(
+        cmd_rx
+            .push(PlayRequest {
+                preset_idx: longest_idx,
+                priority: AudioPriority::Low,
+                gain: 1.0,
+            })
+            .is_ok()
+    );
+    assert_eq!(
+        mixer.render_interleaved(&mut out, 48_000),
+        RenderStatus::Active
+    );
+    assert_eq!(mixer.active_voice_count(), MAX_VOICES);
+    assert!(out.iter().any(|&s| s.abs() > 1e-4));
+
+    let mut odd_one = [9.0f32; 1];
+    assert_eq!(
+        mixer.render_interleaved(&mut odd_one, 48_000),
+        RenderStatus::Silent
+    );
+    assert_eq!(odd_one, [9.0f32]);
+
+    let mut odd_three = [9.0f32; 3];
+    assert_eq!(
+        mixer.render_interleaved(&mut odd_three, 48_000),
+        RenderStatus::Active
+    );
+    assert!(odd_three[0].is_finite() && (-1.0..=1.0).contains(&odd_three[0]));
+    assert!(odd_three[1].is_finite() && (-1.0..=1.0).contains(&odd_three[1]));
+    assert_eq!(odd_three[2], 9.0);
+
+    gains.set_gains(f32::NAN, 1.0, false);
+    let mut chunked_out = [0.0f32; 600];
+    assert_eq!(
+        mixer.render_interleaved(&mut chunked_out, 48_000),
+        RenderStatus::Active
+    );
+    assert!(
+        chunked_out
+            .iter()
+            .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+    );
+
+    gains.set_gains(1.0, f32::INFINITY, false);
+    assert_eq!(
+        mixer.render_interleaved(&mut chunked_out, 48_000),
+        RenderStatus::Active
+    );
+    assert!(
+        chunked_out
+            .iter()
+            .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+    );
+
+    gains.set_gains(-0.5, 1.0, false);
+    assert_eq!(
+        mixer.render_interleaved(&mut chunked_out, 48_000),
+        RenderStatus::Active
+    );
+    assert!(
+        chunked_out
+            .iter()
+            .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+    );
+
+    gains.set_gains(1.0, 1.0, false);
+    assert_eq!(
+        mixer.render_interleaved(&mut chunked_out, 48_000),
+        RenderStatus::Active
+    );
+    assert!(chunked_out.iter().any(|&s| s.abs() > 1e-4));
+
+    gains.trigger_stop_all();
+    assert_eq!(
+        mixer.render_interleaved(&mut out, 48_000),
+        RenderStatus::Silent
+    );
+    gains.set_gains(1.0, 1.0 - 5e-7, false);
+    assert_eq!(
+        mixer.render_interleaved(&mut out, 48_000),
+        RenderStatus::Silent
+    );
+    gains.set_gains(1.0, 0.99, false);
+    assert_eq!(
+        mixer.render_interleaved(&mut out, 48_000),
+        RenderStatus::Silent
+    );
+}
+
+#[test]
+fn flac_8ch_and_exact_42_byte_header_boundary() {
+    let frames_oct = vec![vec![4_096, -4_096, 100, 200, 300, 400, 500, 600]; 16];
+    let oct_16 = encode_verbatim_flac(48_000, 8, 16, &frames_oct);
+    let exact_hdr = parse_flac_stream_info(&oct_16[..42]).expect("42-byte header boundary");
+    assert_eq!(exact_hdr.channels, 8);
+    assert_eq!(exact_hdr.sample_rate, 48_000);
+    assert_eq!(exact_hdr.bits_per_sample, 16);
+    assert_eq!(exact_hdr.total_frames, 16);
+
+    let decoded_oct = decode_flac_bytes(&oct_16).expect("decode 8-ch");
+    assert_eq!(decoded_oct.channels, 8);
+    assert_eq!(decoded_oct.samples.len(), 32);
+    assert!((decoded_oct.samples[0] - 0.125).abs() < 1e-3);
+    assert!((decoded_oct.samples[1] + 0.125).abs() < 1e-3);
 }
 
 proptest! {

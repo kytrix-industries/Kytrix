@@ -9,36 +9,47 @@ use platform_audio::api::RenderStatus;
 use crate::{
     catalog::SoundBankSnapshot,
     dsp::soft_limit,
-    types::{AudioBus, AudioPriority, PlayRequest},
+    types::{AudioPriority, PlayRequest},
 };
 
 pub const MAX_VOICES: usize = 32;
 const DEFERRED_RECLAIM_SLOTS: usize = 4;
 const RENDER_CHUNK_FRAMES: usize = 128;
 
+#[inline]
+fn sanitize_gain(gain: f32) -> f32 {
+    if gain.is_finite() { gain.max(0.0) } else { 0.0 }
+}
+
+#[inline]
+fn compute_effective_gain(master: f32, alerts: f32, muted: bool) -> f32 {
+    if muted {
+        0.0
+    } else {
+        sanitize_gain(sanitize_gain(master) * sanitize_gain(alerts))
+    }
+}
+
 pub struct SharedGains {
-    master_gain: AtomicU32,
-    alerts_gain: AtomicU32,
-    ui_gain: AtomicU32,
+    effective_gain: AtomicU32,
     muted: AtomicBool,
     stop_generation: AtomicU64,
 }
 
 impl SharedGains {
-    pub fn new(master: f32, alerts: f32, ui: f32, muted: bool) -> Self {
+    pub fn new(master: f32, alerts: f32, muted: bool) -> Self {
+        let effective = compute_effective_gain(master, alerts, muted);
         Self {
-            master_gain: AtomicU32::new(master.to_bits()),
-            alerts_gain: AtomicU32::new(alerts.to_bits()),
-            ui_gain: AtomicU32::new(ui.to_bits()),
+            effective_gain: AtomicU32::new(effective.to_bits()),
             muted: AtomicBool::new(muted),
             stop_generation: AtomicU64::new(0),
         }
     }
 
-    pub fn set_gains(&self, master: f32, alerts: f32, ui: f32, muted: bool) {
-        self.master_gain.store(master.to_bits(), Ordering::Release);
-        self.alerts_gain.store(alerts.to_bits(), Ordering::Release);
-        self.ui_gain.store(ui.to_bits(), Ordering::Release);
+    pub fn set_gains(&self, master: f32, alerts: f32, muted: bool) {
+        let effective = compute_effective_gain(master, alerts, muted);
+        self.effective_gain
+            .store(effective.to_bits(), Ordering::Release);
         self.muted.store(muted, Ordering::Release);
     }
 
@@ -54,24 +65,14 @@ impl SharedGains {
         self.stop_generation.load(Ordering::Acquire)
     }
 
-    pub fn bus_target_gain(&self, bus: AudioBus) -> f32 {
-        if self.is_muted() {
-            return 0.0;
-        }
-        let master = f32::from_bits(self.master_gain.load(Ordering::Acquire));
-        let bus_gain = match bus {
-            AudioBus::Alerts => f32::from_bits(self.alerts_gain.load(Ordering::Acquire)),
-            AudioBus::Ui => f32::from_bits(self.ui_gain.load(Ordering::Acquire)),
-        };
-        master * bus_gain
+    pub fn target_gain(&self) -> f32 {
+        f32::from_bits(self.effective_gain.load(Ordering::Acquire))
     }
 }
 
 #[derive(Clone, Copy)]
 struct VoiceSlot {
-    active: bool,
     preset_idx: u16,
-    bus: AudioBus,
     priority: AudioPriority,
     gain: f32,
     frame_pos: usize,
@@ -81,9 +82,7 @@ struct VoiceSlot {
 impl VoiceSlot {
     const fn empty() -> Self {
         Self {
-            active: false,
             preset_idx: 0,
-            bus: AudioBus::Alerts,
             priority: AudioPriority::Low,
             gain: 0.0,
             frame_pos: 0,
@@ -102,9 +101,9 @@ pub struct RtMixer {
     shared_gains: Arc<SharedGains>,
     last_stop_generation: u64,
     voices: [VoiceSlot; MAX_VOICES],
+    active_mask: u32,
     next_age: u64,
-    smoothed_alerts_gain: f32,
-    smoothed_ui_gain: f32,
+    smoothed_gain: f32,
     active_voices_metric: Arc<AtomicUsize>,
 }
 
@@ -117,8 +116,7 @@ impl RtMixer {
         shared_gains: Arc<SharedGains>,
         active_voices_metric: Arc<AtomicUsize>,
     ) -> Self {
-        let smoothed_alerts_gain = shared_gains.bus_target_gain(AudioBus::Alerts);
-        let smoothed_ui_gain = shared_gains.bus_target_gain(AudioBus::Ui);
+        let smoothed_gain = shared_gains.target_gain();
         let last_stop_generation = shared_gains.stop_generation();
         Self {
             active_bank: initial_bank,
@@ -130,9 +128,9 @@ impl RtMixer {
             shared_gains,
             last_stop_generation,
             voices: [VoiceSlot::empty(); MAX_VOICES],
+            active_mask: 0,
             next_age: 0,
-            smoothed_alerts_gain,
-            smoothed_ui_gain,
+            smoothed_gain,
             active_voices_metric,
         }
     }
@@ -147,23 +145,18 @@ impl RtMixer {
             return RenderStatus::Silent;
         }
 
-        let target_alerts = self.shared_gains.bus_target_gain(AudioBus::Alerts);
-        let target_ui = self.shared_gains.bus_target_gain(AudioBus::Ui);
-        let alerts_converged = (target_alerts - self.smoothed_alerts_gain).abs() <= 1e-6;
-        let ui_converged = (target_ui - self.smoothed_ui_gain).abs() <= 1e-6;
+        let target_gain = self.shared_gains.target_gain();
+        let converged = (target_gain - self.smoothed_gain).abs() <= 1e-6;
         let current_stop_gen = self.shared_gains.stop_generation();
         let stop_requested = current_stop_gen != self.last_stop_generation;
 
-        let active_before = self.active_voice_count();
         if self.cmd_rx.is_empty()
             && self.bank_rx.is_empty()
             && !stop_requested
-            && active_before == 0
-            && alerts_converged
-            && ui_converged
+            && self.active_mask == 0
+            && converged
         {
-            self.smoothed_alerts_gain = target_alerts;
-            self.smoothed_ui_gain = target_ui;
+            self.smoothed_gain = target_gain;
             self.active_voices_metric.store(0, Ordering::Relaxed);
             return RenderStatus::Silent;
         }
@@ -174,9 +167,7 @@ impl RtMixer {
 
         if stop_requested {
             while self.cmd_rx.pop().is_some() {}
-            for slot in &mut self.voices {
-                slot.active = false;
-            }
+            self.active_mask = 0;
             self.last_stop_generation = current_stop_gen;
         } else {
             while let Some(req) = self.cmd_rx.pop() {
@@ -184,13 +175,9 @@ impl RtMixer {
             }
         }
 
-        let active_after = self.active_voice_count();
         let alpha = smoothing_alpha(sample_rate);
-        if active_after == 0 {
-            self.smoothed_alerts_gain =
-                advance_gain_block(self.smoothed_alerts_gain, target_alerts, alpha, frames);
-            self.smoothed_ui_gain =
-                advance_gain_block(self.smoothed_ui_gain, target_ui, alpha, frames);
+        if self.active_mask == 0 {
+            self.smoothed_gain = advance_gain_block(self.smoothed_gain, target_gain, alpha, frames);
             self.active_voices_metric.store(0, Ordering::Relaxed);
             return RenderStatus::Silent;
         }
@@ -201,52 +188,59 @@ impl RtMixer {
         let mut frame_offset = 0usize;
         while frame_offset < frames {
             let chunk_frames = (frames - frame_offset).min(RENDER_CHUNK_FRAMES);
-            let mut alerts_env = [0.0f32; RENDER_CHUNK_FRAMES];
-            let mut ui_env = [0.0f32; RENDER_CHUNK_FRAMES];
-            fill_gain_envelope(
-                &mut alerts_env[..chunk_frames],
-                &mut self.smoothed_alerts_gain,
-                target_alerts,
-                alpha,
-            );
-            fill_gain_envelope(
-                &mut ui_env[..chunk_frames],
-                &mut self.smoothed_ui_gain,
-                target_ui,
-                alpha,
-            );
+            let steady_state = (target_gain - self.smoothed_gain).abs() <= 1e-6;
+            let mut env = [0.0f32; RENDER_CHUNK_FRAMES];
+            if steady_state {
+                self.smoothed_gain = target_gain;
+            } else {
+                fill_gain_envelope(
+                    &mut env[..chunk_frames],
+                    &mut self.smoothed_gain,
+                    target_gain,
+                    alpha,
+                );
+            }
 
             let out_chunk = &mut out_stereo[frame_offset * 2..(frame_offset + chunk_frames) * 2];
 
-            for slot in &mut self.voices {
-                if !slot.active {
-                    continue;
-                }
+            let mut mask = self.active_mask;
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let slot = &mut self.voices[idx];
                 let Some(clip) = self.active_bank.clip(slot.preset_idx) else {
-                    slot.active = false;
+                    self.active_mask &= !(1u32 << idx);
                     continue;
                 };
                 let clip_frames = clip.len() / 2;
                 if slot.frame_pos >= clip_frames {
-                    slot.active = false;
+                    self.active_mask &= !(1u32 << idx);
                     continue;
                 }
                 let avail = clip_frames - slot.frame_pos;
                 let mix_frames = chunk_frames.min(avail);
-                let src = &clip[slot.frame_pos * 2..(slot.frame_pos + mix_frames) * 2];
-                let env = match slot.bus {
-                    AudioBus::Alerts => &alerts_env[..mix_frames],
-                    AudioBus::Ui => &ui_env[..mix_frames],
-                };
-                let voice_gain = slot.gain;
-                for i in 0..mix_frames {
-                    let g = voice_gain * env[i];
-                    out_chunk[i * 2] += src[i * 2] * g;
-                    out_chunk[i * 2 + 1] += src[i * 2 + 1] * g;
+                let mix_samples = mix_frames * 2;
+                let src = &clip[slot.frame_pos * 2..slot.frame_pos * 2 + mix_samples];
+                if steady_state {
+                    let g = slot.gain * target_gain;
+                    for (dst, &s) in out_chunk[..mix_samples].iter_mut().zip(src) {
+                        *dst += s * g;
+                    }
+                } else {
+                    let voice_gain = slot.gain;
+                    let out_pairs = out_chunk[..mix_samples].as_chunks_mut::<2>().0;
+                    let src_pairs = src.as_chunks::<2>().0;
+                    for ((out_pair, src_pair), &env_g) in
+                        out_pairs.iter_mut().zip(src_pairs).zip(&env[..mix_frames])
+                    {
+                        let g = voice_gain * env_g;
+                        out_pair[0] += src_pair[0] * g;
+                        out_pair[1] += src_pair[1] * g;
+                    }
                 }
                 slot.frame_pos += mix_frames;
                 if slot.frame_pos >= clip_frames {
-                    slot.active = false;
+                    self.active_mask &= !(1u32 << idx);
                 }
             }
 
@@ -263,7 +257,7 @@ impl RtMixer {
     }
 
     pub fn active_voice_count(&self) -> usize {
-        self.voices.iter().filter(|slot| slot.active).count()
+        self.active_mask.count_ones() as usize
     }
 
     pub fn bank_sample_rate(&self) -> u32 {
@@ -278,11 +272,13 @@ impl RtMixer {
         let old_rate = self.active_bank.sample_rate().max(1);
         let new_rate = new_bank.sample_rate().max(1);
         if old_rate != new_rate {
-            for slot in &mut self.voices {
-                if slot.active {
-                    slot.frame_pos = ((slot.frame_pos as u64 * u64::from(new_rate))
-                        / u64::from(old_rate)) as usize;
-                }
+            let mut mask = self.active_mask;
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let slot = &mut self.voices[idx];
+                slot.frame_pos =
+                    ((slot.frame_pos as u64 * u64::from(new_rate)) / u64::from(old_rate)) as usize;
             }
         }
         let old_bank = std::mem::replace(&mut self.active_bank, new_bank);
@@ -297,8 +293,8 @@ impl RtMixer {
             return;
         }
 
-        let target_idx = if let Some(free_idx) = self.voices.iter().position(|slot| !slot.active) {
-            free_idx
+        let target_idx = if self.active_mask != u32::MAX {
+            (!self.active_mask).trailing_zeros() as usize
         } else {
             let mut victim_idx = None;
             let mut oldest_age = u64::MAX;
@@ -316,14 +312,13 @@ impl RtMixer {
 
         self.next_age += 1;
         self.voices[target_idx] = VoiceSlot {
-            active: true,
             preset_idx: req.preset_idx,
-            bus: req.bus,
             priority: req.priority,
-            gain: req.gain.max(0.0),
+            gain: sanitize_gain(req.gain),
             frame_pos: 0,
             age: self.next_age,
         };
+        self.active_mask |= 1u32 << target_idx;
     }
 
     fn push_reclaim(&mut self, bank: Arc<SoundBankSnapshot>) {
@@ -377,11 +372,6 @@ fn advance_gain_block(current: f32, target: f32, alpha: f32, frames: usize) -> f
 
 #[inline]
 fn fill_gain_envelope(out: &mut [f32], current: &mut f32, target: f32, alpha: f32) {
-    if (target - *current).abs() <= 1e-6 {
-        *current = target;
-        out.fill(target);
-        return;
-    }
     let mut g = *current;
     for slot in out {
         g += (target - g) * alpha;

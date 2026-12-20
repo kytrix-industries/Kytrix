@@ -7,9 +7,9 @@ use std::{
 };
 
 use audio::{
-    catalog::{PRESET_NEWS_CHIME, preset_index},
+    catalog::{DEFAULT_PRESET, preset_index},
     hub::AudioHub,
-    types::{AudioBus, AudioPolicyConfig, AudioPriority, CueRoute, SoundCueId},
+    types::{AudioPolicyConfig, AudioPriority, CueRoute, SoundCueId},
 };
 use data_core::{
     download::BoxFuture,
@@ -84,7 +84,6 @@ fn build_test_audio_hub() -> Arc<AudioHub> {
                 cue.cue_id,
                 CueRoute {
                     preset_idx: preset_index(cue.default_preset).expect("builtin preset"),
-                    bus: cue.bus,
                     priority: cue.priority,
                 },
             )
@@ -458,8 +457,8 @@ fn descriptor_config_model_throttle_timestamp_and_audio_invariants() {
     assert_eq!(NEWS_SOUND_CUES[0].cue_id, CUE_NEWS_ALERT);
     assert_eq!(CUE_NEWS_ALERT.as_str(), "news.alert");
     assert_eq!(NEWS_SOUND_CUES[0].label_key, "audio.cue.news_alert");
-    assert_eq!(NEWS_SOUND_CUES[0].default_preset, PRESET_NEWS_CHIME);
-    assert_eq!(NEWS_SOUND_CUES[0].bus, AudioBus::Alerts);
+    assert_eq!(NEWS_SOUND_CUES[0].default_preset, DEFAULT_PRESET);
+    assert!(preset_index(NEWS_SOUND_CUES[0].default_preset).is_some());
     assert_eq!(NEWS_SOUND_CUES[0].priority, AudioPriority::High);
 
     let default_cfg = NewsConfig::default();

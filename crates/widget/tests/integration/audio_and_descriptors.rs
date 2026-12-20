@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use audio::{
-    catalog::{PRESET_CRYSTAL_PING, PRESET_NEWS_CHIME, preset_index},
+    catalog::{BUILTIN_PRESETS, DEFAULT_PRESET, preset_index},
     hub::AudioHub,
-    types::{AudioBus, AudioPolicyConfig, AudioPriority, CueRoute, SoundCueId},
+    types::{AudioPolicyConfig, AudioPriority, CueRoute, SoundCueId},
 };
 use i18n::{locale::Locale, translate::Translate};
 use platform_audio::api::{MemoryAudioBackend, NullAudioBackend};
@@ -27,15 +27,13 @@ const TEST_SOUND_CUES: &[SoundCueDescriptor] = &[
     SoundCueDescriptor {
         cue_id: TEST_CUE_ALERT,
         label_key: "audio.cue.test_alert",
-        default_preset: PRESET_NEWS_CHIME,
-        bus: AudioBus::Alerts,
+        default_preset: DEFAULT_PRESET,
         priority: AudioPriority::High,
     },
     SoundCueDescriptor {
         cue_id: TEST_CUE_PING,
         label_key: "audio.cue.test_ping",
-        default_preset: PRESET_CRYSTAL_PING,
-        bus: AudioBus::Ui,
+        default_preset: BUILTIN_PRESETS[BUILTIN_PRESETS.len() - 1].id,
         priority: AudioPriority::Normal,
     },
 ];
@@ -59,14 +57,11 @@ fn widget_descriptor_sound_cues_defaults_to_empty_and_preserves_metadata() {
         configured_desc.sound_cues[0].label_key,
         "audio.cue.test_alert"
     );
-    assert_eq!(
-        configured_desc.sound_cues[0].default_preset,
-        PRESET_NEWS_CHIME
-    );
-    assert_eq!(configured_desc.sound_cues[0].bus, AudioBus::Alerts);
+    assert_eq!(configured_desc.sound_cues[0].default_preset, DEFAULT_PRESET);
+    assert!(preset_index(configured_desc.sound_cues[0].default_preset).is_some());
     assert_eq!(configured_desc.sound_cues[0].priority, AudioPriority::High);
     assert_eq!(configured_desc.sound_cues[1].cue_id, TEST_CUE_PING);
-    assert_eq!(configured_desc.sound_cues[1].bus, AudioBus::Ui);
+    assert!(preset_index(configured_desc.sound_cues[1].default_preset).is_some());
     assert_eq!(
         configured_desc.sound_cues[1].priority,
         AudioPriority::Normal
@@ -107,8 +102,7 @@ fn widget_host_audio_returns_inserted_hub() {
 
     let mem_backend = Arc::new(MemoryAudioBackend::new());
     let cue_route = CueRoute {
-        preset_idx: preset_index(PRESET_NEWS_CHIME).expect("preset idx"),
-        bus: AudioBus::Alerts,
+        preset_idx: preset_index(DEFAULT_PRESET).expect("preset idx"),
         priority: AudioPriority::High,
     };
     let mem_hub = Arc::new(

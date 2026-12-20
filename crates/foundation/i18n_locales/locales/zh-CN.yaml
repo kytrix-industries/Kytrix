@@ -1705,20 +1705,6 @@ settings_ui:
     translation:
       title: 翻译
   appearance:
-    audio:
-      alerts_volume: 提醒音效
-      description: 配置提醒音效、界面反馈与输出音量
-      master_volume: 主音量
-      mute: 全部静音
-      mute_description: 静音所有部件提醒与界面提示音
-      muted_status: 已静音
-      preview_tooltip: 试听音效
-      reset_all: 全部恢复默认
-      reset_default_tooltip: 恢复默认
-      title: 声音与音量
-      ui_volume: 界面音效
-      widget_sounds_description: 自定义各部件通知事件的提示音预设
-      widget_sounds_title: 部件提示音
     language: 语言
     language_description: 选择显示的语言
     language_en: English
@@ -1844,6 +1830,22 @@ settings_ui:
     title: 设置保存失败
   search:
     placeholder: 搜索设置
+  sound:
+    alerts_volume: 提醒音效
+    description: 配置提醒音量、静音行为与各部件提示音预设
+    master_volume: 主音量
+    mute: 全部静音
+    mute_description: 静音所有部件的提醒音效
+    muted_status: 已静音
+    nav_title: 声音
+    no_matching_preset: 未找到匹配的音效预设
+    preview_tooltip: 试听音效
+    reset_all: 全部恢复默认
+    reset_default_tooltip: 恢复默认
+    search_preset_placeholder: 搜索音效预设…
+    title: 声音与音量
+    widget_sounds_description: 自定义各部件通知事件的提示音预设
+    widget_sounds_title: 部件提示音
   title: 设置
 startup:
   config_reset_message: <p align="center">配置文件受损，已重新初始化为默认配置。原文件已备份为 %{file}。</p>
@@ -2056,14 +2058,3 @@ audio:
     liq_short: 爆空强平
     liq_short_whale: 巨鲸爆空
     news_alert: 快讯提醒
-  preset:
-    crystal_ping: 水晶清响
-    deep_gong: 深沉铜锣
-    glass_drop: 清脆水滴
-    liq_long: 爆多提示音
-    liq_long_whale: 巨鲸爆多警报
-    liq_short: 爆空提示音
-    liq_short_whale: 巨鲸爆空警报
-    marimba_double: 马林巴双音
-    news_chime: 新闻铃音
-    sonar_pulse: 声呐脉冲

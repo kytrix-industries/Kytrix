@@ -88,6 +88,7 @@ define_icons! {
         WifiSlash => "wifi-slash", Network => "network",
         LinkBreak => "link-break", ArrowClockwise => "arrow-clockwise",
         ArrowCounterClockwise => "arrow-counter-clockwise",
+        Equalizer => "equalizer",
     }
     chart {
         ChartCandles => "candles",

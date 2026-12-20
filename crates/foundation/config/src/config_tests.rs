@@ -457,7 +457,6 @@ fn arb_audio_settings() -> impl Strategy<Value = AudioSettings> {
         any::<bool>(),
         0u8..=100u8,
         0u8..=100u8,
-        0u8..=100u8,
         prop::collection::btree_map(
             "[a-z0-9._-]{1,24}".prop_map(SmolStr::new),
             "[a-z0-9_-]{1,24}".prop_map(SmolStr::new),
@@ -465,11 +464,10 @@ fn arb_audio_settings() -> impl Strategy<Value = AudioSettings> {
         ),
     )
         .prop_map(
-            |(muted, master_volume, alerts_volume, ui_volume, cue_overrides)| AudioSettings {
+            |(muted, master_volume, alerts_volume, cue_overrides)| AudioSettings {
                 muted,
                 master_volume,
                 alerts_volume,
-                ui_volume,
                 cue_overrides,
             },
         )
@@ -903,7 +901,6 @@ fn schema_time_zone_and_enum_variants_roundtrip() {
             muted: true,
             master_volume: 85,
             alerts_volume: 70,
-            ui_volume: 60,
             cue_overrides: BTreeMap::from([(
                 SmolStr::new_static("news.alert"),
                 SmolStr::new_static("crystal_ping"),
@@ -1049,7 +1046,6 @@ fn audio_settings_serde_backward_compatibility_and_validation() {
     assert!(!default_audio.muted);
     assert_eq!(default_audio.master_volume, 100);
     assert_eq!(default_audio.alerts_volume, 100);
-    assert_eq!(default_audio.ui_volume, 100);
     assert!(default_audio.cue_overrides.is_empty());
     assert!(default_audio.validate().is_ok());
 
@@ -1066,14 +1062,12 @@ fn audio_settings_serde_backward_compatibility_and_validation() {
     assert!(partial_audio.muted);
     assert_eq!(partial_audio.master_volume, 100);
     assert_eq!(partial_audio.alerts_volume, 100);
-    assert_eq!(partial_audio.ui_volume, 100);
     assert!(partial_audio.cue_overrides.is_empty());
 
     let boundary_ok = AudioSettings {
         muted: false,
         master_volume: 100,
         alerts_volume: 0,
-        ui_volume: 100,
         cue_overrides: BTreeMap::from([(
             SmolStr::new_static("news.alert"),
             SmolStr::new_static("news_chime"),
@@ -1110,18 +1104,6 @@ fn audio_settings_serde_backward_compatibility_and_validation() {
                 value,
             }) if value == bad_val
         ));
-
-        let bad_ui = AudioSettings {
-            ui_volume: bad_val,
-            ..AudioSettings::default()
-        };
-        assert!(matches!(
-            bad_ui.validate(),
-            Err(ConfigError::InvalidAudioVolume {
-                field: "ui_volume",
-                value,
-            }) if value == bad_val
-        ));
     }
 
     for invalid_key in ["", "   ", "\t\n"] {
@@ -1145,6 +1127,39 @@ fn audio_settings_serde_backward_compatibility_and_validation() {
             Err(ConfigError::InvalidAudioCueOverride { cue_id }) if cue_id == "news.alert"
         ));
     }
+}
+
+#[test]
+fn audio_settings_ignores_legacy_ui_volume_on_roundtrip() {
+    let legacy_audio_json = r#"{"muted":false,"master_volume":80,"alerts_volume":65,"ui_volume":50,"cue_overrides":{}}"#;
+    let decoded: AudioSettings = serde_json::from_str(legacy_audio_json).unwrap();
+    assert!(!decoded.muted);
+    assert_eq!(decoded.master_volume, 80);
+    assert_eq!(decoded.alerts_volume, 65);
+    assert!(decoded.cue_overrides.is_empty());
+    assert!(decoded.validate().is_ok());
+    let reserialized = serde_json::to_string(&decoded).unwrap();
+    assert!(!reserialized.contains("ui_volume"));
+
+    let legacy_cfg_json = r#"{"audio":{"master_volume":75,"alerts_volume":40,"ui_volume":50,"legacy_extra":{"nested":[1,2]}},"unknown_top_level":true}"#;
+    let decoded_cfg: AppConfig = serde_json::from_str(legacy_cfg_json).unwrap();
+    assert_eq!(decoded_cfg.audio.master_volume, 75);
+    assert_eq!(decoded_cfg.audio.alerts_volume, 40);
+    assert!(decoded_cfg.validate().is_ok());
+    let reserialized_cfg = serde_json::to_string(&decoded_cfg).unwrap();
+    assert!(!reserialized_cfg.contains("ui_volume"));
+    assert!(!reserialized_cfg.contains("legacy_extra"));
+    assert!(!reserialized_cfg.contains("unknown_top_level"));
+
+    let legacy_out_of_range: AudioSettings =
+        serde_json::from_str(r#"{"master_volume":101,"alerts_volume":50,"ui_volume":50}"#).unwrap();
+    assert!(matches!(
+        legacy_out_of_range.validate(),
+        Err(ConfigError::InvalidAudioVolume {
+            field: "master_volume",
+            value: 101,
+        })
+    ));
 }
 
 #[test]
@@ -1598,12 +1613,12 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
 
     let invalid_audio_path = dir.path().join("invalid_audio.json");
     let mut bad_audio_cfg = AppConfig::default();
-    bad_audio_cfg.audio.ui_volume = 150;
+    bad_audio_cfg.audio.alerts_volume = 150;
     save_atomic(&invalid_audio_path, &bad_audio_cfg).unwrap();
     assert!(matches!(
         ConfigHub::open_at(invalid_audio_path, Arc::clone(&secrets)),
         Err(ConfigError::InvalidAudioVolume {
-            field: "ui_volume",
+            field: "alerts_volume",
             value: 150,
         })
     ));
@@ -2074,13 +2089,11 @@ proptest! {
         muted in any::<bool>(),
         master_volume in any::<u8>(),
         alerts_volume in any::<u8>(),
-        ui_volume in any::<u8>(),
     ) {
         let settings = AudioSettings {
             muted,
             master_volume,
             alerts_volume,
-            ui_volume,
             cue_overrides: BTreeMap::new(),
         };
         let res = settings.validate();
@@ -2102,15 +2115,6 @@ proptest! {
                 }) if value == alerts_volume
             );
             prop_assert!(is_alerts_err);
-        } else if ui_volume > 100 {
-            let is_ui_err = matches!(
-                res,
-                Err(ConfigError::InvalidAudioVolume {
-                    field: "ui_volume",
-                    value,
-                }) if value == ui_volume
-            );
-            prop_assert!(is_ui_err);
         } else {
             prop_assert!(res.is_ok());
         }

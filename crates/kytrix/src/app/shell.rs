@@ -244,7 +244,6 @@ impl ShellApp {
                         cue.cue_id,
                         audio::types::CueRoute {
                             preset_idx,
-                            bus: cue.bus,
                             priority: cue.priority,
                         },
                     ));

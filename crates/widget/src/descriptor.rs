@@ -1,4 +1,4 @@
-use audio::types::{AudioBus, AudioPriority, SoundCueId, SoundPresetId};
+use audio::types::{AudioPriority, SoundCueId, SoundPresetId};
 use market_model::{
     instrument::InstrumentKind,
     venue::{CapabilityId, VenueId},
@@ -147,7 +147,6 @@ pub struct SoundCueDescriptor {
     pub cue_id: SoundCueId,
     pub label_key: &'static str,
     pub default_preset: SoundPresetId,
-    pub bus: AudioBus,
     pub priority: AudioPriority,
 }
 

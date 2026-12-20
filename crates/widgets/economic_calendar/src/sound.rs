@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use audio::{
-    catalog::{PRESET_CRYSTAL_PING, PRESET_SONAR_PULSE},
-    types::{AudioBus, AudioPriority, SoundCueId},
+    catalog::DEFAULT_PRESET,
+    types::{AudioPriority, SoundCueId},
 };
 use widget::descriptor::SoundCueDescriptor;
 
@@ -16,15 +16,13 @@ pub const ECONOMIC_CALENDAR_SOUND_CUES: &[SoundCueDescriptor] = &[
     SoundCueDescriptor {
         cue_id: CUE_CALENDAR_PRE_RELEASE,
         label_key: "audio.cue.calendar_pre_release",
-        default_preset: PRESET_SONAR_PULSE,
-        bus: AudioBus::Alerts,
+        default_preset: DEFAULT_PRESET,
         priority: AudioPriority::Normal,
     },
     SoundCueDescriptor {
         cue_id: CUE_CALENDAR_LIVE_RELEASE,
         label_key: "audio.cue.calendar_live_release",
-        default_preset: PRESET_CRYSTAL_PING,
-        bus: AudioBus::Alerts,
+        default_preset: DEFAULT_PRESET,
         priority: AudioPriority::High,
     },
 ];

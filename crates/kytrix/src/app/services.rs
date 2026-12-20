@@ -292,7 +292,6 @@ pub fn audio_policy_from_settings(settings: &AudioSettings) -> AudioPolicyConfig
         muted: settings.muted,
         master_volume: settings.master_volume,
         alerts_volume: settings.alerts_volume,
-        ui_volume: settings.ui_volume,
         cue_overrides: settings.cue_overrides.clone(),
     }
 }

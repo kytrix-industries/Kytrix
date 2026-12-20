@@ -256,7 +256,6 @@ fn make_perf_harness(
                 desc.cue_id,
                 CueRoute {
                     preset_idx: preset_index(desc.default_preset).expect("valid audio preset"),
-                    bus: desc.bus,
                     priority: desc.priority,
                 },
             )

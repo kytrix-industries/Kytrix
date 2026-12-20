@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use ahash::{AHashMap, AHashSet};
 use audio::{
-    catalog::{PRESET_LIQ_LONG, PRESET_LIQ_LONG_WHALE, PRESET_LIQ_SHORT, PRESET_LIQ_SHORT_WHALE},
-    types::{AudioBus, AudioPriority, SoundCueId},
+    catalog::DEFAULT_PRESET,
+    types::{AudioPriority, SoundCueId},
 };
 use data_core::decimal::Decimal;
 use market_model::{
@@ -28,29 +28,25 @@ pub const LIQUIDATIONS_SOUND_CUES: &[SoundCueDescriptor] = &[
     SoundCueDescriptor {
         cue_id: CUE_SHORT_LIQ,
         label_key: "audio.cue.liq_short",
-        default_preset: PRESET_LIQ_SHORT,
-        bus: AudioBus::Alerts,
+        default_preset: DEFAULT_PRESET,
         priority: AudioPriority::Normal,
     },
     SoundCueDescriptor {
         cue_id: CUE_LONG_LIQ,
         label_key: "audio.cue.liq_long",
-        default_preset: PRESET_LIQ_LONG,
-        bus: AudioBus::Alerts,
+        default_preset: DEFAULT_PRESET,
         priority: AudioPriority::Normal,
     },
     SoundCueDescriptor {
         cue_id: CUE_SHORT_WHALE,
         label_key: "audio.cue.liq_short_whale",
-        default_preset: PRESET_LIQ_SHORT_WHALE,
-        bus: AudioBus::Alerts,
+        default_preset: DEFAULT_PRESET,
         priority: AudioPriority::Critical,
     },
     SoundCueDescriptor {
         cue_id: CUE_LONG_WHALE,
         label_key: "audio.cue.liq_long_whale",
-        default_preset: PRESET_LIQ_LONG_WHALE,
-        bus: AudioBus::Alerts,
+        default_preset: DEFAULT_PRESET,
         priority: AudioPriority::Critical,
     },
 ];

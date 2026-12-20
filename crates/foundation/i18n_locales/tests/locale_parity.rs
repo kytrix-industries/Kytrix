@@ -384,11 +384,41 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         "shell.market_hours.degraded_notice",
         "shell.market_hours.collapsed_trigger_a11y",
         "shell.market_hours.pin_save_failed",
+        "settings_ui.sound.alerts_volume",
+        "settings_ui.sound.description",
+        "settings_ui.sound.master_volume",
+        "settings_ui.sound.mute",
+        "settings_ui.sound.mute_description",
+        "settings_ui.sound.muted_status",
+        "settings_ui.sound.nav_title",
+        "settings_ui.sound.no_matching_preset",
+        "settings_ui.sound.preview_tooltip",
+        "settings_ui.sound.reset_all",
+        "settings_ui.sound.reset_default_tooltip",
+        "settings_ui.sound.search_preset_placeholder",
+        "settings_ui.sound.title",
+        "settings_ui.sound.widget_sounds_description",
+        "settings_ui.sound.widget_sounds_title",
     ] {
         for locale in Locale::ALL {
+            let text = catalog
+                .try_text(locale, static_key)
+                .unwrap_or_else(|| panic!("missing static key `{static_key}` in {locale:?}"));
             assert!(
-                catalog.try_text(locale, static_key).is_some(),
-                "missing static key `{static_key}` in {locale:?}"
+                !text.trim().is_empty(),
+                "empty static key `{static_key}` in {locale:?}"
+            );
+        }
+    }
+
+    for locale in Locale::ALL {
+        for key in catalog.keys(locale) {
+            let key_str = key.as_str();
+            assert!(
+                !key_str.starts_with("audio.preset.")
+                    && !key_str.starts_with("settings_ui.appearance.audio.")
+                    && key_str != "settings_ui.sound.ui_volume",
+                "obsolete audio key still present in {locale:?}: `{key_str}`"
             );
         }
     }

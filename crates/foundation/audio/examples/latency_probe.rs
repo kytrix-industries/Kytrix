@@ -1,27 +1,26 @@
 use std::sync::Arc;
 
 use audio::{
-    catalog::{PRESET_CRYSTAL_PING, PRESET_NEWS_CHIME, preset_index},
+    catalog::{BUILTIN_PRESETS, DEFAULT_PRESET, preset_index},
     hub::AudioHub,
-    types::{AudioBus, AudioPolicyConfig, AudioPriority, CueRoute, SoundCueId},
+    types::{AudioPolicyConfig, AudioPriority, CueRoute, SoundCueId},
 };
 use platform_audio::native::NativeAudioBackend;
 
 fn main() {
+    let second_preset = BUILTIN_PRESETS.get(1).unwrap_or(&BUILTIN_PRESETS[0]).id;
     let cues = vec![
         (
-            SoundCueId::new("probe.news"),
+            SoundCueId::new("probe.default"),
             CueRoute {
-                preset_idx: preset_index(PRESET_NEWS_CHIME).unwrap_or(0),
-                bus: AudioBus::Alerts,
+                preset_idx: preset_index(DEFAULT_PRESET).unwrap_or(0),
                 priority: AudioPriority::High,
             },
         ),
         (
-            SoundCueId::new("probe.crystal"),
+            SoundCueId::new("probe.secondary"),
             CueRoute {
-                preset_idx: preset_index(PRESET_CRYSTAL_PING).unwrap_or(0),
-                bus: AudioBus::Ui,
+                preset_idx: preset_index(second_preset).unwrap_or(0),
                 priority: AudioPriority::Normal,
             },
         ),
@@ -39,6 +38,6 @@ fn main() {
         "backend={} spec={:?} running={} muted={}",
         telemetry.backend_name, telemetry.stream_spec, telemetry.running, telemetry.suspended_muted
     );
-    let triggered = hub.play_cue("probe.news");
-    println!("play_cue(probe.news)={triggered}");
+    let triggered = hub.play_cue("probe.default");
+    println!("play_cue(probe.default)={triggered}");
 }

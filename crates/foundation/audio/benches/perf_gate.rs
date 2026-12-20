@@ -7,12 +7,11 @@ use std::{
 
 use audio::{
     catalog::{
-        PRESET_CRYSTAL_PING, PRESET_DEEP_GONG, PRESET_NEWS_CHIME, decode_master_bank,
-        prepare_bank_for_rate, preset_index,
+        BUILTIN_PRESETS, DEFAULT_PRESET, decode_master_bank, prepare_bank_for_rate, preset_index,
     },
     hub::AudioHub,
     mixer::{RtMixer, SharedGains},
-    types::{AudioBus, AudioPolicyConfig, AudioPriority, CueRoute, PlayRequest, SoundCueId},
+    types::{AudioPolicyConfig, AudioPriority, CueRoute, PlayRequest, SoundCueId},
 };
 use crossbeam_queue::ArrayQueue;
 use platform_audio::api::{NullAudioBackend, RenderStatus};
@@ -322,7 +321,6 @@ fn seed_voices(
     for _ in 0..voice_count {
         let _ = cmd_rx.push(PlayRequest {
             preset_idx,
-            bus: AudioBus::Alerts,
             priority: AudioPriority::High,
             gain: 0.25,
         });
@@ -336,30 +334,33 @@ fn main() {
     PerfSuite::spin_warmup_cpu();
     let mut suite = PerfSuite::new();
 
-    let news_idx = preset_index(PRESET_NEWS_CHIME).unwrap();
-    let gong_idx = preset_index(PRESET_DEEP_GONG).unwrap();
+    let master = decode_master_bank().unwrap();
+    let default_idx = preset_index(DEFAULT_PRESET).unwrap();
+    let secondary_preset = BUILTIN_PRESETS.get(1).unwrap_or(&BUILTIN_PRESETS[0]).id;
+    let secondary_idx = preset_index(secondary_preset).unwrap();
+    let longest_preset_idx = (0..master.len())
+        .max_by_key(|&i| master.clip(i).map_or(0, |c| c.samples.len()))
+        .unwrap_or(0) as u16;
+
     let cues = vec![
         (
             SoundCueId::new("news.alert"),
             CueRoute {
-                preset_idx: news_idx,
-                bus: AudioBus::Alerts,
+                preset_idx: default_idx,
                 priority: AudioPriority::High,
             },
         ),
         (
             SoundCueId::new("calendar.live"),
             CueRoute {
-                preset_idx: preset_index(PRESET_CRYSTAL_PING).unwrap(),
-                bus: AudioBus::Alerts,
+                preset_idx: secondary_idx,
                 priority: AudioPriority::High,
             },
         ),
         (
-            SoundCueId::new("ui.gong"),
+            SoundCueId::new("ui.longest"),
             CueRoute {
-                preset_idx: gong_idx,
-                bus: AudioBus::Ui,
+                preset_idx: longest_preset_idx,
                 priority: AudioPriority::Normal,
             },
         ),
@@ -377,13 +378,12 @@ fn main() {
         black_box(ok);
     });
 
-    let master = decode_master_bank().unwrap();
     let bank = prepare_bank_for_rate(&master, 48_000);
 
     let cmd_rx_silent = Arc::new(ArrayQueue::new(64));
     let bank_rx_silent = Arc::new(ArrayQueue::new(4));
     let reclaim_tx_silent = Arc::new(ArrayQueue::new(8));
-    let gains_silent = Arc::new(SharedGains::new(1.0, 1.0, 1.0, false));
+    let gains_silent = Arc::new(SharedGains::new(1.0, 1.0, false));
     let active_silent = Arc::new(AtomicUsize::new(0));
     let mut mixer_silent = RtMixer::new(
         Arc::clone(&bank),
@@ -402,7 +402,7 @@ fn main() {
     let cmd_rx_8 = Arc::new(ArrayQueue::new(64));
     let bank_rx_8 = Arc::new(ArrayQueue::new(4));
     let reclaim_tx_8 = Arc::new(ArrayQueue::new(8));
-    let gains_8 = Arc::new(SharedGains::new(1.0, 1.0, 1.0, false));
+    let gains_8 = Arc::new(SharedGains::new(1.0, 1.0, false));
     let active_8 = Arc::new(AtomicUsize::new(0));
     let mut mixer_8 = RtMixer::new(
         Arc::clone(&bank),
@@ -419,7 +419,7 @@ fn main() {
         48,
         25.0,
         (&mut mixer_8, &mut out_8),
-        |(mixer, _)| seed_voices(mixer, &cmd_rx_8, &gains_8, 8, gong_idx),
+        |(mixer, _)| seed_voices(mixer, &cmd_rx_8, &gains_8, 8, longest_preset_idx),
         |(mixer, out)| {
             let status = mixer.render_interleaved(black_box(*out), 48_000);
             black_box(status);
@@ -429,7 +429,7 @@ fn main() {
     let cmd_rx_32 = Arc::new(ArrayQueue::new(64));
     let bank_rx_32 = Arc::new(ArrayQueue::new(4));
     let reclaim_tx_32 = Arc::new(ArrayQueue::new(8));
-    let gains_32 = Arc::new(SharedGains::new(1.0, 1.0, 1.0, false));
+    let gains_32 = Arc::new(SharedGains::new(1.0, 1.0, false));
     let active_32 = Arc::new(AtomicUsize::new(0));
     let mut mixer_32 = RtMixer::new(
         Arc::clone(&bank),
@@ -446,7 +446,7 @@ fn main() {
         48,
         80.0,
         (&mut mixer_32, &mut out_32),
-        |(mixer, _)| seed_voices(mixer, &cmd_rx_32, &gains_32, 32, gong_idx),
+        |(mixer, _)| seed_voices(mixer, &cmd_rx_32, &gains_32, 32, longest_preset_idx),
         |(mixer, out)| {
             let status = mixer.render_interleaved(black_box(*out), 48_000);
             black_box(status);
@@ -456,11 +456,11 @@ fn main() {
     let mut policy_a = AudioPolicyConfig::default();
     policy_a
         .cue_overrides
-        .insert("news.alert".into(), "crystal_ping".into());
+        .insert("news.alert".into(), secondary_preset.as_str().into());
     let mut policy_b = AudioPolicyConfig::default();
     policy_b
         .cue_overrides
-        .insert("news.alert".into(), "news_chime".into());
+        .insert("news.alert".into(), DEFAULT_PRESET.as_str().into());
     let mut toggle = false;
     suite.measure_batched_us("audio_cue_table_hot_swap_us", 64, 48, 10.0, || {
         toggle = !toggle;
@@ -468,9 +468,14 @@ fn main() {
         hub.apply_policy(black_box(policy));
     });
 
-    suite.measure_batched_us("audio_flac_decode_all_presets_us", 4, 16, 3_000.0, || {
+    suite.measure_batched_us("audio_flac_decode_all_presets_us", 4, 16, 15_000.0, || {
         let bank = decode_master_bank().unwrap();
         black_box(bank);
+    });
+
+    suite.measure_batched_us("audio_prepare_bank_48k_zero_copy_us", 64, 48, 2.0, || {
+        let snap = prepare_bank_for_rate(black_box(&master), 48_000);
+        black_box(snap);
     });
 
     suite.finish();

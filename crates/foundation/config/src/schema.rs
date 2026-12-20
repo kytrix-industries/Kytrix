@@ -337,7 +337,6 @@ pub struct AudioSettings {
     pub muted: bool,
     pub master_volume: u8,
     pub alerts_volume: u8,
-    pub ui_volume: u8,
     pub cue_overrides: BTreeMap<SmolStr, SmolStr>,
 }
 
@@ -347,7 +346,6 @@ impl Default for AudioSettings {
             muted: false,
             master_volume: 100,
             alerts_volume: 100,
-            ui_volume: 100,
             cue_overrides: BTreeMap::new(),
         }
     }
@@ -358,7 +356,6 @@ impl AudioSettings {
         for (field, value) in [
             ("master_volume", self.master_volume),
             ("alerts_volume", self.alerts_volume),
-            ("ui_volume", self.ui_volume),
         ] {
             if value > 100 {
                 return Err(ConfigError::InvalidAudioVolume { field, value });

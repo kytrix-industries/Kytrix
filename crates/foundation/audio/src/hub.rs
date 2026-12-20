@@ -22,8 +22,8 @@ use crate::{
     error::AudioError,
     mixer::{RtMixer, SharedGains},
     types::{
-        AudioBus, AudioPolicyConfig, AudioPriority, AudioTelemetry, CueRoute, PlayRequest,
-        SoundCueId, SoundPresetId,
+        AudioPolicyConfig, AudioPriority, AudioTelemetry, CueRoute, PlayRequest, SoundCueId,
+        SoundPresetId,
     },
 };
 
@@ -166,7 +166,6 @@ impl AudioHub {
         let shared_gains = Arc::new(SharedGains::new(
             volume_percent_to_gain(initial_policy.master_volume),
             volume_percent_to_gain(initial_policy.alerts_volume),
-            volume_percent_to_gain(initial_policy.ui_volume),
             initial_policy.muted,
         ));
         let cmd_queue = Arc::new(ArrayQueue::new(COMMAND_QUEUE_CAPACITY));
@@ -274,7 +273,6 @@ impl AudioHub {
         }
         let req = PlayRequest {
             preset_idx: route.preset_idx,
-            bus: route.bus,
             priority: route.priority,
             gain: 1.0,
         };
@@ -285,12 +283,7 @@ impl AudioHub {
         true
     }
 
-    pub fn play_preset(
-        &self,
-        preset_id: SoundPresetId,
-        bus: AudioBus,
-        priority: AudioPriority,
-    ) -> bool {
+    pub fn play_preset(&self, preset_id: SoundPresetId, priority: AudioPriority) -> bool {
         if self.shared_gains.is_muted() {
             return false;
         }
@@ -299,7 +292,6 @@ impl AudioHub {
         };
         let req = PlayRequest {
             preset_idx,
-            bus,
             priority,
             gain: 1.0,
         };
@@ -315,7 +307,6 @@ impl AudioHub {
         self.shared_gains.set_gains(
             volume_percent_to_gain(policy.master_volume),
             volume_percent_to_gain(policy.alerts_volume),
-            volume_percent_to_gain(policy.ui_volume),
             policy.muted,
         );
 

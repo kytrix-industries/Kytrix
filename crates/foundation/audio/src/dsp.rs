@@ -1,15 +1,36 @@
 use std::f64::consts::PI;
 
-pub fn trim_leading_silence(samples_stereo: &[f32], _sample_rate: u32, threshold: f32) -> Vec<f32> {
+fn first_audible_sample_offset(samples_stereo: &[f32], threshold: f32) -> Option<usize> {
     let thr = threshold.max(0.0);
     let usable = (samples_stereo.len() / 2) * 2;
     let slice = &samples_stereo[..usable];
     for (frame_idx, pair) in slice.as_chunks::<2>().0.iter().enumerate() {
         if pair[0].abs() > thr || pair[1].abs() > thr {
-            return slice[frame_idx * 2..].to_vec();
+            return Some(frame_idx * 2);
         }
     }
-    Vec::new()
+    None
+}
+
+pub fn trim_leading_silence(samples_stereo: &[f32], _sample_rate: u32, threshold: f32) -> Vec<f32> {
+    let usable = (samples_stereo.len() / 2) * 2;
+    match first_audible_sample_offset(&samples_stereo[..usable], threshold) {
+        Some(offset) => samples_stereo[offset..usable].to_vec(),
+        None => Vec::new(),
+    }
+}
+
+pub fn trim_leading_silence_in_place(samples_stereo: &mut Vec<f32>, threshold: f32) {
+    let usable = (samples_stereo.len() / 2) * 2;
+    match first_audible_sample_offset(&samples_stereo[..usable], threshold) {
+        Some(offset) => {
+            if offset > 0 {
+                samples_stereo.copy_within(offset..usable, 0);
+            }
+            samples_stereo.truncate(usable - offset);
+        }
+        None => samples_stereo.clear(),
+    }
 }
 
 pub fn resample_stereo_interleaved(src: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {

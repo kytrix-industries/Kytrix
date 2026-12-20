@@ -5,4 +5,5 @@ pub mod appearance;
 pub mod modal;
 pub mod network;
 pub mod search;
+pub mod sound;
 pub mod venues;

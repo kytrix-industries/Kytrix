@@ -13,6 +13,7 @@ pub enum SettingsSection {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum SettingsPageId {
     Appearance,
+    Sound,
     TimeZone,
     AiTranslation,
     ProxyServers,
@@ -32,14 +33,22 @@ pub struct SettingsNavItem {
     pub keywords: &'static str,
 }
 
-pub const SETTINGS_NAV_ITEMS: [SettingsNavItem; 7] = [
+pub const SETTINGS_NAV_ITEMS: [SettingsNavItem; 8] = [
     SettingsNavItem {
         id: SettingsPageId::Appearance,
         section: SettingsSection::General,
         title_key: "settings_ui.appearance.title",
         fallback_en: "Appearance",
         fallback_zh: "外观与界面",
-        keywords: "appearance theme language market color green red asia international reduce motion sound audio volume mute alert chime preset 声音 音效 音量 静音 提示音 恢复默认 外观 主题 语言 涨跌 颜色 动效",
+        keywords: "appearance theme language market color green red asia international reduce motion 外观 主题 语言 涨跌 颜色 动效",
+    },
+    SettingsNavItem {
+        id: SettingsPageId::Sound,
+        section: SettingsSection::General,
+        title_key: "settings_ui.sound.nav_title",
+        fallback_en: "Sound",
+        fallback_zh: "声音",
+        keywords: "sound audio volume mute alert chime preset 声音 音效 音量 静音 提示音 恢复默认",
     },
     SettingsNavItem {
         id: SettingsPageId::TimeZone,

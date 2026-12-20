@@ -3,101 +3,36 @@ use std::sync::Arc;
 #[cfg(test)]
 use crate::flac::decode_flac_bytes;
 use crate::{
-    dsp::{resample_stereo_interleaved, trim_leading_silence},
+    dsp::{resample_stereo_interleaved, trim_leading_silence_in_place},
     error::AudioError,
     flac::decode_flac_static,
     types::SoundPresetId,
 };
 
-pub const PRESET_NEWS_CHIME: SoundPresetId = SoundPresetId::new("news_chime");
-pub const PRESET_LIQ_SHORT: SoundPresetId = SoundPresetId::new("liq_short");
-pub const PRESET_LIQ_LONG: SoundPresetId = SoundPresetId::new("liq_long");
-pub const PRESET_LIQ_SHORT_WHALE: SoundPresetId = SoundPresetId::new("liq_short_whale");
-pub const PRESET_LIQ_LONG_WHALE: SoundPresetId = SoundPresetId::new("liq_long_whale");
-pub const PRESET_CRYSTAL_PING: SoundPresetId = SoundPresetId::new("crystal_ping");
-pub const PRESET_SONAR_PULSE: SoundPresetId = SoundPresetId::new("sonar_pulse");
-pub const PRESET_MARIMBA_DOUBLE: SoundPresetId = SoundPresetId::new("marimba_double");
-pub const PRESET_GLASS_DROP: SoundPresetId = SoundPresetId::new("glass_drop");
-pub const PRESET_DEEP_GONG: SoundPresetId = SoundPresetId::new("deep_gong");
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PresetMeta {
     pub id: SoundPresetId,
-    pub label_key: &'static str,
+    pub display_name: &'static str,
     pub flac_bytes: &'static [u8],
 }
 
-pub const BUILTIN_PRESETS: &[PresetMeta] = &[
-    PresetMeta {
-        id: PRESET_NEWS_CHIME,
-        label_key: "audio.preset.news_chime",
-        flac_bytes: include_bytes!("../assets/news_chime.flac"),
-    },
-    PresetMeta {
-        id: PRESET_LIQ_SHORT,
-        label_key: "audio.preset.liq_short",
-        flac_bytes: include_bytes!("../assets/liq_short.flac"),
-    },
-    PresetMeta {
-        id: PRESET_LIQ_LONG,
-        label_key: "audio.preset.liq_long",
-        flac_bytes: include_bytes!("../assets/liq_long.flac"),
-    },
-    PresetMeta {
-        id: PRESET_LIQ_SHORT_WHALE,
-        label_key: "audio.preset.liq_short_whale",
-        flac_bytes: include_bytes!("../assets/liq_short_whale.flac"),
-    },
-    PresetMeta {
-        id: PRESET_LIQ_LONG_WHALE,
-        label_key: "audio.preset.liq_long_whale",
-        flac_bytes: include_bytes!("../assets/liq_long_whale.flac"),
-    },
-    PresetMeta {
-        id: PRESET_CRYSTAL_PING,
-        label_key: "audio.preset.crystal_ping",
-        flac_bytes: include_bytes!("../assets/crystal_ping.flac"),
-    },
-    PresetMeta {
-        id: PRESET_SONAR_PULSE,
-        label_key: "audio.preset.sonar_pulse",
-        flac_bytes: include_bytes!("../assets/sonar_pulse.flac"),
-    },
-    PresetMeta {
-        id: PRESET_MARIMBA_DOUBLE,
-        label_key: "audio.preset.marimba_double",
-        flac_bytes: include_bytes!("../assets/marimba_double.flac"),
-    },
-    PresetMeta {
-        id: PRESET_GLASS_DROP,
-        label_key: "audio.preset.glass_drop",
-        flac_bytes: include_bytes!("../assets/glass_drop.flac"),
-    },
-    PresetMeta {
-        id: PRESET_DEEP_GONG,
-        label_key: "audio.preset.deep_gong",
-        flac_bytes: include_bytes!("../assets/deep_gong.flac"),
-    },
-];
+include!(concat!(env!("OUT_DIR"), "/generated_presets.rs"));
 
 pub fn preset_index(id: SoundPresetId) -> Option<u16> {
-    BUILTIN_PRESETS
-        .iter()
-        .position(|meta| meta.id == id)
-        .map(|idx| idx as u16)
+    preset_index_by_str(id.as_str())
 }
 
 pub fn preset_index_by_str(id: &str) -> Option<u16> {
     BUILTIN_PRESETS
-        .iter()
-        .position(|meta| meta.id.as_str() == id)
+        .binary_search_by(|meta| meta.id.as_str().cmp(id))
+        .ok()
         .map(|idx| idx as u16)
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MasterClip {
     pub sample_rate: u32,
-    pub samples: Vec<f32>,
+    pub samples: Arc<[f32]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -122,7 +57,7 @@ impl MasterSoundBank {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SoundBankSnapshot {
     sample_rate: u32,
-    clips: Vec<Vec<f32>>,
+    clips: Box<[Arc<[f32]>]>,
 }
 
 impl SoundBankSnapshot {
@@ -139,7 +74,7 @@ impl SoundBankSnapshot {
     }
 
     pub fn clip(&self, preset_idx: u16) -> Option<&[f32]> {
-        self.clips.get(usize::from(preset_idx)).map(Vec::as_slice)
+        self.clips.get(usize::from(preset_idx)).map(Arc::as_ref)
     }
 }
 
@@ -160,19 +95,14 @@ pub(crate) fn decode_bank_entries(entries: &[&[u8]]) -> Result<MasterSoundBank, 
     Ok(MasterSoundBank { clips })
 }
 
-fn decode_clip_trimmed(pcm: crate::flac::DecodedPcm) -> Result<MasterClip, AudioError> {
-    let samples =
-        if pcm.samples.len() >= 2 && (pcm.samples[0].abs() > 1e-4 || pcm.samples[1].abs() > 1e-4) {
-            pcm.samples
-        } else {
-            trim_leading_silence(&pcm.samples, pcm.sample_rate, 1e-4)
-        };
-    if samples.is_empty() {
+fn decode_clip_trimmed(mut pcm: crate::flac::DecodedPcm) -> Result<MasterClip, AudioError> {
+    trim_leading_silence_in_place(&mut pcm.samples, 1e-4);
+    if pcm.samples.is_empty() {
         return Err(AudioError::EmptyAudio);
     }
     Ok(MasterClip {
         sample_rate: pcm.sample_rate,
-        samples,
+        samples: Arc::from(pcm.samples),
     })
 }
 
@@ -185,7 +115,17 @@ pub fn prepare_bank_for_rate(master: &MasterSoundBank, target_rate: u32) -> Arc<
     let clips = master
         .clips
         .iter()
-        .map(|clip| resample_stereo_interleaved(&clip.samples, clip.sample_rate, effective_rate))
+        .map(|clip| {
+            if clip.sample_rate == effective_rate {
+                Arc::clone(&clip.samples)
+            } else {
+                Arc::from(resample_stereo_interleaved(
+                    &clip.samples,
+                    clip.sample_rate,
+                    effective_rate,
+                ))
+            }
+        })
         .collect();
     Arc::new(SoundBankSnapshot {
         sample_rate: effective_rate,
