@@ -43,11 +43,12 @@ use kytrix_client::{
     auth::service::AuthClient,
     endpoints::{KytrixEndpoints, ROUTE_KEY_ACCOUNT, ROUTE_KEY_KYTRIX},
     wire::schema::{
-        AccountIdentity as WireAccountIdentity, ClientFrame, ClientRequest,
-        LinkedIdentity as WireLinkedIdentity, NewsEvent as WireNewsEvent, NewsItem as WireNewsItem,
-        NewsKind as WireNewsKind, NewsSource as WireNewsSource, OAuthProvider as WireOAuthProvider,
-        PlanCode as WirePlanCode, PlanFeatures as WirePlanFeatures, PushEvent, ResponsePayload,
-        ServerFrame, SessionState as WireSessionState, XPostsBatch,
+        AccountIdentity as WireAccountIdentity, ClientFrame, ClientRequest, EconomicCalendarDetail,
+        EconomicCalendarRange, LinkedIdentity as WireLinkedIdentity, NewsEvent as WireNewsEvent,
+        NewsItem as WireNewsItem, NewsKind as WireNewsKind, NewsSource as WireNewsSource,
+        OAuthProvider as WireOAuthProvider, PlanCode as WirePlanCode,
+        PlanFeatures as WirePlanFeatures, PushEvent, ResponsePayload, ServerFrame,
+        SessionState as WireSessionState, XPostsBatch,
     },
     ws::client::KytrixClient,
 };
@@ -2000,6 +2001,28 @@ impl LoopbackKytrixServer {
                                                                             | ClientRequest::AddWalletSelection { .. }
                                                                             | ClientRequest::RemoveWalletSelection { .. } => {
                                                                                 ResponsePayload::WalletSelections(Vec::new())
+                                                                            }
+                                                                            ClientRequest::GetEconomicCalendarRange { from, to } => {
+                                                                                ResponsePayload::EconomicCalendarRange(EconomicCalendarRange {
+                                                                                    from,
+                                                                                    to,
+                                                                                    events: Vec::new(),
+                                                                                    fetched_at_ms: 1,
+                                                                                })
+                                                                            }
+                                                                            ClientRequest::GetEconomicCalendarDetail {
+                                                                                event_id,
+                                                                                series_id,
+                                                                                ..
+                                                                            } => {
+                                                                                ResponsePayload::EconomicCalendarDetail(EconomicCalendarDetail {
+                                                                                    event_id,
+                                                                                    series_id,
+                                                                                    description: None,
+                                                                                    source: None,
+                                                                                    source_url: None,
+                                                                                    history: Vec::new(),
+                                                                                })
                                                                             }
                                                                             ClientRequest::Reauthenticate { .. } => {
                                                                                 ResponsePayload::Ack

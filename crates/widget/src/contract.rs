@@ -3,6 +3,7 @@ use std::{any::Any, cell::RefCell, rc::Rc};
 use market_model::{instrument::InstrumentSelection, venue::VenueMask};
 use smol_str::SmolStr;
 use ui::{
+    controls::feedback::ToastItem,
     kit::{context::UiContext, icon::IconName},
     math::LogicalPoint,
     reactive::{ReactiveRuntime, ScopeId},
@@ -128,6 +129,10 @@ impl<'a> WidgetContext<'a> {
 
     pub fn request_venue_action(&self, request: VenueHostRequest) {
         self.host.request_venue_action(request);
+    }
+
+    pub fn push_toast(&self, item: ToastItem) {
+        self.host.push_toast(item);
     }
 }
 

@@ -12,10 +12,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     domains::{
-        CryptoEtfSnapshot, EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexQuote,
+        CalendarDate, CryptoEtfSnapshot, DEFAULT_CALENDAR_HISTORY_LIMIT, EconomicCalendarDetail,
+        EconomicCalendarRange, EconomicCalendarSnapshot, FearAndGreedSnapshot,
+        MAX_CALENDAR_HISTORY_LIMIT, MAX_CALENDAR_RANGE_DAYS, MarketIndexQuote,
         MarketIndicesCatalog, NewsEvent, PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate,
         WalletChain, WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch, XSelection,
-        XSelectionStatus, XUserProfile, compare_wallet_selections,
+        XSelectionStatus, XUserProfile, compare_calendar_events, compare_wallet_selections,
     },
     error::{KytrixError, MutationOutcome},
     ports::{KytrixAuthService, KytrixDataSource, LoginCompletion, MediaStore},
@@ -30,6 +32,11 @@ pub struct InMemoryKytrixState {
     pub etf: Result<Option<CryptoEtfSnapshot>, KytrixError>,
     pub market_indices_catalog: Result<Option<MarketIndicesCatalog>, KytrixError>,
     pub calendar: Result<Option<EconomicCalendarSnapshot>, KytrixError>,
+    pub calendar_ranges:
+        AHashMap<(CalendarDate, CalendarDate), Result<EconomicCalendarRange, KytrixError>>,
+    pub calendar_details: AHashMap<SmolStr, Result<EconomicCalendarDetail, KytrixError>>,
+    pub calendar_range_calls: Vec<(CalendarDate, CalendarDate)>,
+    pub calendar_detail_calls: Vec<(SmolStr, Option<SmolStr>, Option<u16>)>,
     pub fear_and_greed: Result<Option<FearAndGreedSnapshot>, KytrixError>,
     pub pizza: Result<Option<PentagonPizzaIndexSnapshot>, KytrixError>,
     pub eth_selections: Result<Vec<WalletSelection>, KytrixError>,
@@ -58,6 +65,10 @@ impl Default for InMemoryKytrixState {
             etf: Ok(None),
             market_indices_catalog: Ok(None),
             calendar: Ok(None),
+            calendar_ranges: AHashMap::new(),
+            calendar_details: AHashMap::new(),
+            calendar_range_calls: Vec::new(),
+            calendar_detail_calls: Vec::new(),
             fear_and_greed: Ok(None),
             pizza: Ok(None),
             eth_selections: Ok(Vec::new()),
@@ -228,6 +239,127 @@ impl KytrixDataSource for InMemoryKytrixHub {
             ..
         } = &mut *st;
         let res = subscribe_snapshot_stream(calendar, calendar_producers);
+        Box::pin(async move { res })
+    }
+
+    fn fetch_economic_calendar_range(
+        &self,
+        from: CalendarDate,
+        to: CalendarDate,
+    ) -> BoxFuture<'_, Result<EconomicCalendarRange, KytrixError>> {
+        let res = (|| {
+            let mut st = self.state.write();
+            st.calendar_range_calls.push((from, to));
+            if !from.is_valid() {
+                return Err(KytrixError::InvalidArgument {
+                    reason: SmolStr::new_static("invalid calendar range start date"),
+                });
+            }
+            if !to.is_valid() {
+                return Err(KytrixError::InvalidArgument {
+                    reason: SmolStr::new_static("invalid calendar range end date"),
+                });
+            }
+            if from > to {
+                return Err(KytrixError::InvalidArgument {
+                    reason: SmolStr::new_static("calendar range start must not exceed end"),
+                });
+            }
+            if from
+                .days_until(to)
+                .is_none_or(|days| days > MAX_CALENDAR_RANGE_DAYS)
+            {
+                return Err(KytrixError::InvalidArgument {
+                    reason: SmolStr::new_static("calendar range exceeds maximum 93 days"),
+                });
+            }
+            if let Some(entry) = st.calendar_ranges.get(&(from, to)) {
+                return entry.clone();
+            }
+            match &st.calendar {
+                Err(err) => Err(err.clone()),
+                Ok(Some(snapshot)) => {
+                    let mut events: Vec<_> = snapshot
+                        .events
+                        .iter()
+                        .filter(|ev| ev.date >= from && ev.date <= to)
+                        .cloned()
+                        .collect();
+                    events.sort_by(compare_calendar_events);
+                    Ok(EconomicCalendarRange {
+                        from,
+                        to,
+                        events,
+                        fetched_at_ms: snapshot.updated_at_ms,
+                    })
+                }
+                Ok(None) => Ok(EconomicCalendarRange {
+                    from,
+                    to,
+                    events: Vec::new(),
+                    fetched_at_ms: UnixMillis::ZERO,
+                }),
+            }
+        })();
+        Box::pin(async move { res })
+    }
+
+    fn fetch_economic_calendar_detail(
+        &self,
+        event_id: SmolStr,
+        series_id: Option<SmolStr>,
+        history_limit: Option<u16>,
+    ) -> BoxFuture<'_, Result<EconomicCalendarDetail, KytrixError>> {
+        let res = (|| {
+            let mut st = self.state.write();
+            st.calendar_detail_calls
+                .push((event_id.clone(), series_id.clone(), history_limit));
+            let trimmed_event_id = event_id.trim();
+            if trimmed_event_id.is_empty()
+                || trimmed_event_id.len() > 128
+                || trimmed_event_id.chars().any(char::is_control)
+            {
+                return Err(KytrixError::InvalidArgument {
+                    reason: SmolStr::new_static("invalid calendar event_id"),
+                });
+            }
+            let trimmed_series_id = match &series_id {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty()
+                        || trimmed.len() > 128
+                        || trimmed.chars().any(char::is_control)
+                    {
+                        return Err(KytrixError::InvalidArgument {
+                            reason: SmolStr::new_static("invalid calendar series_id"),
+                        });
+                    }
+                    Some(trimmed)
+                }
+                None => None,
+            };
+            if let Some(limit) = history_limit
+                && (limit == 0 || limit > MAX_CALENDAR_HISTORY_LIMIT)
+            {
+                return Err(KytrixError::InvalidArgument {
+                    reason: SmolStr::new_static("invalid calendar history_limit"),
+                });
+            }
+            let found = st
+                .calendar_details
+                .get(trimmed_event_id)
+                .or_else(|| trimmed_series_id.and_then(|sid| st.calendar_details.get(sid)))
+                .cloned();
+            match found {
+                Some(Ok(mut detail)) => {
+                    let cap = usize::from(history_limit.unwrap_or(DEFAULT_CALENDAR_HISTORY_LIMIT));
+                    detail.history.truncate(cap);
+                    Ok(detail)
+                }
+                Some(Err(err)) => Err(err),
+                None => Err(KytrixError::NotFound),
+            }
+        })();
         Box::pin(async move { res })
     }
 

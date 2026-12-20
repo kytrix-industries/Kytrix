@@ -1,31 +1,172 @@
-use std::sync::Arc;
+use std::{fmt, sync::Arc, time::Duration};
 
-use data_core::stream::{StreamCloseReason, StreamEvent, StreamState};
-use kytrix_model::{ports::KytrixDataSource, session::SessionEntitlements};
-use tokio::{runtime::Handle, sync::watch};
+use data_core::{
+    error::LocalizedError as _,
+    stream::{StreamCloseReason, StreamEvent, StreamState},
+};
+use kytrix_model::{
+    domains::{
+        CalendarDate, EconomicCalendarDetail, EconomicCalendarRange, EconomicCalendarSnapshot,
+    },
+    error::KytrixError,
+    ports::KytrixDataSource,
+    session::SessionEntitlements,
+};
+use smol_str::{SmolStr, format_smolstr};
+use thiserror::Error;
+use tokio::{runtime::Handle, sync::watch, time::MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use ui::runtime::types::Dispatcher;
-use widget::async_bridge::{ChannelSender, StreamScope, WidgetChannel};
-
-use crate::model::{CalendarSnapshot, EconomicCalendarError};
+use widget::{
+    async_bridge::{ChannelSender, KeyedRpcRunner, RpcCompletion, StreamScope, WidgetChannel},
+    services::LanguageState,
+    status::{FailureSpec, LocalizedText},
+};
 
 const STREAM_EVENT_CAPACITY: usize = 32;
+const COUNTDOWN_EVENT_CAPACITY: usize = 4;
+const COUNTDOWN_TICK_STEP: Duration = Duration::from_secs(1);
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum ServiceSlot {
+    LiveStream,
+    CountdownTimer,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum CalendarRpcSlot {
+    Range,
+    Detail,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CalendarRpcOutput {
+    Range {
+        from: CalendarDate,
+        to: CalendarDate,
+        result: Result<Arc<EconomicCalendarRange>, KytrixError>,
+    },
+    Detail {
+        event_id: SmolStr,
+        series_id: Option<SmolStr>,
+        result: Result<Arc<EconomicCalendarDetail>, KytrixError>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum CalendarStreamEvent {
     Connecting,
     Active,
-    Loaded(Arc<CalendarSnapshot>),
+    Loaded(Arc<EconomicCalendarSnapshot>),
     Failed(EconomicCalendarError),
 }
 
-pub struct CalendarStreamService {
-    data_source: Arc<dyn KytrixDataSource>,
-    scope: StreamScope<()>,
-    channel: WidgetChannel<CalendarStreamEvent, (), ()>,
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub enum EconomicCalendarError {
+    #[error("the current account is not entitled to the economic calendar")]
+    EntitlementRequired,
+    #[error("the economic calendar service is unavailable")]
+    Unavailable,
+    #[error("the economic calendar request failed: {0}")]
+    Service(KytrixError),
+    #[error("the economic calendar stream closed: {0:?}")]
+    StreamClosed(StreamCloseReason),
 }
 
-impl CalendarStreamService {
+impl From<KytrixError> for EconomicCalendarError {
+    fn from(error: KytrixError) -> Self {
+        match error {
+            KytrixError::EntitlementRequired => Self::EntitlementRequired,
+            other => Self::Service(other),
+        }
+    }
+}
+
+impl From<StreamCloseReason> for EconomicCalendarError {
+    fn from(reason: StreamCloseReason) -> Self {
+        match reason {
+            StreamCloseReason::Authentication => Self::Service(KytrixError::Authentication),
+            StreamCloseReason::EntitlementRequired => Self::EntitlementRequired,
+            other => Self::StreamClosed(other),
+        }
+    }
+}
+
+impl EconomicCalendarError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::EntitlementRequired => "entitlement_required",
+            Self::Unavailable => "unavailable",
+            Self::StreamClosed(reason) => {
+                let key = reason.i18n_key();
+                key.strip_prefix("error.stream.").unwrap_or(key)
+            }
+            Self::Service(service) => {
+                let key = service.i18n_key();
+                key.strip_prefix("error.kytrix.").unwrap_or(key)
+            }
+        }
+    }
+
+    pub const fn is_entitlement_required(&self) -> bool {
+        matches!(
+            self,
+            Self::EntitlementRequired | Self::Service(KytrixError::EntitlementRequired)
+        )
+    }
+
+    pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
+        match self {
+            Self::EntitlementRequired => {
+                localize_kytrix_error(&KytrixError::EntitlementRequired, lang)
+            }
+            Self::Unavailable => lang.text("error.economic_calendar.stream_unavailable"),
+            Self::StreamClosed(reason) => lang.text(reason.i18n_key()),
+            Self::Service(service) => localize_kytrix_error(service, lang),
+        }
+    }
+
+    pub fn to_failure_spec(&self, lang: &LanguageState) -> FailureSpec {
+        FailureSpec::new(
+            SmolStr::new_static(self.code()),
+            LocalizedText::literal(self.localized_message(lang)),
+        )
+    }
+}
+
+fn localize_kytrix_error(error: &KytrixError, lang: &LanguageState) -> SmolStr {
+    let key = error.i18n_key();
+    let detail: &dyn fmt::Display = match error {
+        KytrixError::Network { reason }
+        | KytrixError::Protocol { reason }
+        | KytrixError::InvalidArgument { reason } => reason,
+        other => other,
+    };
+    let args: &[(&str, &dyn fmt::Display)] = &[("detail", detail)];
+    let translate = lang.translate();
+    if let Some(text) = translate.try_format(key, args) {
+        return text;
+    }
+    if let Some(suffix) = key.strip_prefix("error.kytrix.") {
+        let server_key = format_smolstr!("error.kytrix.server_{suffix}");
+        if let Some(text) = translate.try_format(server_key.as_str(), args) {
+            return text;
+        }
+    }
+    lang.text(key)
+}
+
+pub struct CalendarService {
+    data_source: Arc<dyn KytrixDataSource>,
+    scope: StreamScope<ServiceSlot>,
+    rpc: KeyedRpcRunner<CalendarRpcSlot, CalendarRpcOutput>,
+    stream_channel: WidgetChannel<CalendarStreamEvent, (), ()>,
+    timer_channel: WidgetChannel<(), (), ()>,
+    in_flight_detail: Option<(SmolStr, Option<SmolStr>)>,
+    countdown_active: bool,
+}
+
+impl CalendarService {
     pub fn new(
         data_source: Arc<dyn KytrixDataSource>,
         runtime: Handle,
@@ -33,33 +174,166 @@ impl CalendarStreamService {
     ) -> Self {
         Self {
             data_source,
-            scope: StreamScope::new(runtime),
-            channel: WidgetChannel::new(STREAM_EVENT_CAPACITY, dispatcher),
+            scope: StreamScope::new(runtime.clone()),
+            rpc: KeyedRpcRunner::new(runtime, dispatcher.clone()),
+            stream_channel: WidgetChannel::new(STREAM_EVENT_CAPACITY, dispatcher.clone()),
+            timer_channel: WidgetChannel::new(COUNTDOWN_EVENT_CAPACITY, dispatcher),
+            in_flight_detail: None,
+            countdown_active: false,
         }
     }
 
-    pub fn start(&mut self) {
-        self.stop();
-        let epoch = self.channel.advance_epoch();
-        let sender = self.channel.sender_for_epoch(epoch);
+    pub fn start_live_stream(&mut self) {
+        self.stop_live_stream();
+        let epoch = self.stream_channel.advance_epoch();
+        let sender = self.stream_channel.sender_for_epoch(epoch);
         let data_source = Arc::clone(&self.data_source);
         self.scope
-            .start_or_replace((), move |_epoch, token| async move {
+            .start_or_replace(ServiceSlot::LiveStream, move |_epoch, token| async move {
                 run_stream_loop(data_source, sender, token).await;
             });
     }
 
-    pub fn stop(&mut self) {
-        self.scope.stop_all();
-        let _ = self.channel.advance_epoch();
+    pub fn stop_live_stream(&mut self) {
+        self.scope.stop(&ServiceSlot::LiveStream);
+        let _ = self.stream_channel.advance_epoch();
     }
 
-    pub fn drain_events(&mut self) -> Vec<CalendarStreamEvent> {
-        self.channel.drain_events()
+    pub fn set_countdown_wake_active(&mut self, active: bool) {
+        if active == self.countdown_active {
+            if active && !self.scope.is_active(&ServiceSlot::CountdownTimer) {
+                self.start_countdown_timer();
+            }
+            return;
+        }
+        self.countdown_active = active;
+        if active {
+            self.start_countdown_timer();
+        } else {
+            self.scope.stop(&ServiceSlot::CountdownTimer);
+            let _ = self.timer_channel.advance_epoch();
+        }
+    }
+
+    pub fn is_countdown_wake_active(&mut self) -> bool {
+        self.countdown_active && self.scope.is_active(&ServiceSlot::CountdownTimer)
+    }
+
+    pub fn request_range(&mut self, from: CalendarDate, to: CalendarDate) {
+        let data_source = Arc::clone(&self.data_source);
+        self.rpc
+            .call(CalendarRpcSlot::Range, move |token| async move {
+                let result = tokio::select! {
+                    biased;
+                    () = token.cancelled() => Err(KytrixError::Cancelled),
+                    res = data_source.fetch_economic_calendar_range(from, to) => res.map(Arc::new),
+                };
+                CalendarRpcOutput::Range { from, to, result }
+            });
+    }
+
+    pub fn cancel_range(&mut self) -> bool {
+        self.rpc.cancel_slot(&CalendarRpcSlot::Range)
+    }
+
+    pub fn request_detail(
+        &mut self,
+        event_id: SmolStr,
+        series_id: Option<SmolStr>,
+        history_limit: Option<u16>,
+        force: bool,
+    ) -> bool {
+        let key = (event_id.clone(), series_id.clone());
+        if !force
+            && self.rpc.is_in_flight(&CalendarRpcSlot::Detail)
+            && self.in_flight_detail.as_ref() == Some(&key)
+        {
+            return false;
+        }
+        self.in_flight_detail = Some(key);
+        let data_source = Arc::clone(&self.data_source);
+        self.rpc
+            .call(CalendarRpcSlot::Detail, move |token| async move {
+                let req_event_id = event_id.clone();
+                let req_series_id = series_id.clone();
+                let result = tokio::select! {
+                    biased;
+                    () = token.cancelled() => Err(KytrixError::Cancelled),
+                    res = data_source.fetch_economic_calendar_detail(
+                        req_event_id,
+                        req_series_id,
+                        history_limit,
+                    ) => res.map(Arc::new),
+                };
+                CalendarRpcOutput::Detail {
+                    event_id,
+                    series_id,
+                    result,
+                }
+            });
+        true
+    }
+
+    pub fn cancel_detail(&mut self) -> bool {
+        self.in_flight_detail = None;
+        self.rpc.cancel_slot(&CalendarRpcSlot::Detail)
+    }
+
+    pub fn is_range_in_flight(&self) -> bool {
+        self.rpc.is_in_flight(&CalendarRpcSlot::Range)
+    }
+
+    pub fn is_detail_in_flight(&self) -> bool {
+        self.rpc.is_in_flight(&CalendarRpcSlot::Detail)
+    }
+
+    pub fn drain_stream_events(&mut self) -> Vec<CalendarStreamEvent> {
+        self.stream_channel.drain_events()
+    }
+
+    pub fn drain_rpc_results(&mut self) -> Vec<RpcCompletion<CalendarRpcSlot, CalendarRpcOutput>> {
+        let out = self.rpc.drain();
+        for item in &out {
+            if item.slot == CalendarRpcSlot::Detail {
+                self.in_flight_detail = None;
+            }
+        }
+        out
+    }
+
+    pub fn drain_countdown_ticks(&mut self) -> usize {
+        self.timer_channel.drain_events().len()
+    }
+
+    pub fn stop_all(&mut self) {
+        self.countdown_active = false;
+        self.in_flight_detail = None;
+        self.rpc.cancel_all();
+        self.scope.stop_all();
+        let _ = self.stream_channel.advance_epoch();
+        let _ = self.timer_channel.advance_epoch();
     }
 
     pub fn shutdown(&mut self) {
-        self.stop();
+        self.stop_all();
+    }
+
+    fn start_countdown_timer(&mut self) {
+        let epoch = self.timer_channel.advance_epoch();
+        let sender = self.timer_channel.sender_for_epoch(epoch);
+        self.scope.start_or_replace(
+            ServiceSlot::CountdownTimer,
+            move |_epoch, token| async move {
+                run_countdown_timer(sender, token).await;
+            },
+        );
+    }
+}
+
+impl Drop for CalendarService {
+    fn drop(&mut self) {
+        self.rpc.cancel_all();
+        self.scope.stop_all();
     }
 }
 
@@ -67,6 +341,25 @@ fn entitlement_allowed(rx: &watch::Receiver<Option<SessionEntitlements>>) -> boo
     rx.borrow()
         .as_ref()
         .is_none_or(|ent| ent.features.economic_calendar)
+}
+
+async fn run_countdown_timer(sender: ChannelSender<(), (), ()>, token: CancellationToken) {
+    let mut interval = tokio::time::interval(COUNTDOWN_TICK_STEP);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    interval.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            () = token.cancelled() => return,
+            _ = interval.tick() => {
+                if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) =
+                    sender.try_send_event(())
+                {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 async fn run_stream_loop(
@@ -169,28 +462,13 @@ async fn run_stream_loop(
                         Some(StreamEvent::GapDetected) => {
                             break;
                         }
-                        Some(StreamEvent::Item(raw)) => {
-                            match CalendarSnapshot::from_model(raw) {
-                                Ok(parsed) => {
-                                    if sender
-                                        .send_event(CalendarStreamEvent::Loaded(Arc::new(parsed)))
-                                        .await
-                                        .is_err()
-                                    {
-                                        return;
-                                    }
-                                }
-                                Err(err) => {
-                                    if sender
-                                        .send_event(CalendarStreamEvent::Failed(
-                                            EconomicCalendarError::Parse(err),
-                                        ))
-                                        .await
-                                        .is_err()
-                                    {
-                                        return;
-                                    }
-                                }
+                        Some(StreamEvent::Item(snapshot)) => {
+                            if sender
+                                .send_event(CalendarStreamEvent::Loaded(Arc::new(snapshot)))
+                                .await
+                                .is_err()
+                            {
+                                return;
                             }
                         }
                     }

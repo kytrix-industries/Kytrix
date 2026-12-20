@@ -12,15 +12,17 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     domains::{
-        CalendarDate, CalendarEvent, CalendarImportance, CryptoEtfSnapshot,
-        EconomicCalendarSnapshot, EtfAsset, EtfAssetTable, EtfFlowRow, FearAndGreedPoint,
-        FearAndGreedSnapshot, LocalizedLabel, MAX_X_SEARCH_PROFILES, MAX_X_SELECTIONS,
-        MarketIndexCategory, MarketIndexDefinition, MarketIndexQuote, MarketIndicesCatalog,
-        NewsEvent, NewsItem, NewsKind, NewsSource, PentagonPizzaIndexSnapshot, ShippingArea,
-        ShippingPosition, ShippingShip, ShippingUpdate, WalletChain, WalletSelection,
-        WalletTransfer, XFeedEvent, XMedia, XPost, XPostContent, XPostReference, XPostsBatch,
-        XRepostedPost, XSelection, XSelectionStatus, XTextSegment, XUserProfile,
-        compare_wallet_selections,
+        CalendarCategory, CalendarDate, CalendarEvent, CalendarHistoryPoint, CalendarImportance,
+        CalendarMetricValue, CalendarPolarity, CryptoEtfSnapshot, DEFAULT_CALENDAR_HISTORY_LIMIT,
+        EconomicCalendarDetail, EconomicCalendarRange, EconomicCalendarSnapshot, EtfAsset,
+        EtfAssetTable, EtfFlowRow, FearAndGreedPoint, FearAndGreedSnapshot, LocalizedLabel,
+        MAX_CALENDAR_HISTORY_LIMIT, MAX_CALENDAR_RANGE_DAYS, MAX_X_SEARCH_PROFILES,
+        MAX_X_SELECTIONS, MarketIndexCategory, MarketIndexDefinition, MarketIndexQuote,
+        MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, NewsSource,
+        PentagonPizzaIndexSnapshot, ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate,
+        WalletChain, WalletSelection, WalletTransfer, XFeedEvent, XMedia, XPost, XPostContent,
+        XPostReference, XPostsBatch, XRepostedPost, XSelection, XSelectionStatus, XTextSegment,
+        XUserProfile, compare_calendar_events, compare_wallet_selections,
     },
     error::{KytrixError, MutationOutcome, MutationUnknown},
     memory::{InMemoryKytrixHub, InMemoryKytrixState},
@@ -371,24 +373,223 @@ fn domain_models_news_indices_etf_calendar_and_shipping() {
     .into_iter()
     .collect();
     assert_eq!(imp_set.len(), 4);
+    assert_eq!(
+        CalendarImportance::default(),
+        CalendarImportance::Unspecified
+    );
+
+    assert_eq!(
+        CalendarDate::default(),
+        CalendarDate {
+            year: 1970,
+            month: 1,
+            day: 1
+        }
+    );
+    assert!(CalendarDate::default().is_valid());
+    assert!(
+        CalendarDate {
+            year: 2024,
+            month: 2,
+            day: 29
+        }
+        .is_valid()
+    );
+    assert!(
+        CalendarDate {
+            year: 2000,
+            month: 2,
+            day: 29
+        }
+        .is_valid()
+    );
+    assert!(
+        !CalendarDate {
+            year: 2026,
+            month: 2,
+            day: 29
+        }
+        .is_valid()
+    );
+    assert!(
+        !CalendarDate {
+            year: 2100,
+            month: 2,
+            day: 29
+        }
+        .is_valid()
+    );
+    assert!(
+        !CalendarDate {
+            year: 1969,
+            month: 12,
+            day: 31
+        }
+        .is_valid()
+    );
+    assert!(
+        !CalendarDate {
+            year: 2101,
+            month: 1,
+            day: 1
+        }
+        .is_valid()
+    );
+    assert!(
+        !CalendarDate {
+            year: 2026,
+            month: 0,
+            day: 1
+        }
+        .is_valid()
+    );
+    assert!(
+        !CalendarDate {
+            year: 2026,
+            month: 13,
+            day: 1
+        }
+        .is_valid()
+    );
+    assert!(
+        !CalendarDate {
+            year: 2026,
+            month: 4,
+            day: 31
+        }
+        .is_valid()
+    );
+    assert_eq!(
+        CalendarDate {
+            year: 2026,
+            month: 1,
+            day: 1
+        }
+        .days_until(CalendarDate {
+            year: 2026,
+            month: 4,
+            day: 4
+        }),
+        Some(93)
+    );
+    assert_eq!(
+        CalendarDate {
+            year: 2026,
+            month: 2,
+            day: 29
+        }
+        .days_until(date),
+        None
+    );
+    assert_eq!(
+        date.days_until(CalendarDate {
+            year: 2026,
+            month: 2,
+            day: 29
+        }),
+        None
+    );
+
+    let cat_set: HashSet<CalendarCategory> = CalendarCategory::ALL.into_iter().collect();
+    assert_eq!(cat_set.len(), 14);
+    assert_eq!(CalendarCategory::default(), CalendarCategory::Unspecified);
+    for cat in CalendarCategory::ALL {
+        let json = serde_json::to_string(&cat).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CalendarCategory>(&json).unwrap(),
+            cat
+        );
+    }
+
+    let pol_set: HashSet<CalendarPolarity> = CalendarPolarity::ALL.into_iter().collect();
+    assert_eq!(pol_set.len(), 3);
+    assert_eq!(CalendarPolarity::default(), CalendarPolarity::Neutral);
+    for pol in CalendarPolarity::ALL {
+        let json = serde_json::to_string(&pol).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CalendarPolarity>(&json).unwrap(),
+            pol
+        );
+    }
+
+    let metric = |display: &str, numeric: f64, unit: &str| CalendarMetricValue {
+        display: SmolStr::new(display),
+        numeric: Some(numeric),
+        unit: Some(SmolStr::new(unit)),
+    };
 
     let cal_ev = CalendarEvent {
+        event_id: SmolStr::new_static("ev-cpi-1"),
+        series_id: Some(SmolStr::new_static("us-cpi-yoy")),
         date,
         seconds_of_day: Some(3600),
         country_code: SmolStr::new_static("US"),
+        currency: Some(SmolStr::new_static("USD")),
+        category: CalendarCategory::Inflation,
         name: SmolStr::new_static("CPI"),
         importance: CalendarImportance::High,
         reference: Some(SmolStr::new_static("Nov")),
-        actual: Some(SmolStr::new_static("2.7%")),
-        forecast: Some(SmolStr::new_static("2.6%")),
-        previous: Some(SmolStr::new_static("2.5%")),
+        actual: Some(metric("2.7%", 2.7, "%")),
+        forecast: Some(metric("2.6%", 2.6, "%")),
+        previous: Some(metric("2.5%", 2.5, "%")),
+        revised_previous: Some(metric("2.4%", 2.4, "%")),
+        polarity: CalendarPolarity::HigherIsStronger,
     };
+    let cal_all_day = CalendarEvent {
+        event_id: SmolStr::new_static("ev-holiday-1"),
+        series_id: None,
+        date,
+        seconds_of_day: None,
+        country_code: SmolStr::new_static("JP"),
+        currency: None,
+        category: CalendarCategory::Holiday,
+        name: SmolStr::new_static("Bank Holiday"),
+        importance: CalendarImportance::Low,
+        reference: None,
+        actual: None,
+        forecast: None,
+        previous: None,
+        revised_previous: None,
+        polarity: CalendarPolarity::Neutral,
+    };
+    assert_eq!(
+        compare_calendar_events(&cal_all_day, &cal_ev),
+        Ordering::Less
+    );
     let cal = EconomicCalendarSnapshot {
-        events: vec![cal_ev],
+        window_start: date,
+        window_end: date,
+        events: vec![cal_ev.clone()],
         updated_at_ms: UnixMillis::ZERO,
     };
     assert!(EconomicCalendarSnapshot::default().events.is_empty());
     assert_eq!(cal.events.len(), 1);
+
+    let cal_range = EconomicCalendarRange {
+        from: date,
+        to: date,
+        events: vec![cal_ev],
+        fetched_at_ms: UnixMillis::ZERO,
+    };
+    assert_eq!(cal_range.events.len(), 1);
+    assert!(EconomicCalendarRange::default().events.is_empty());
+
+    let cal_detail = EconomicCalendarDetail {
+        event_id: SmolStr::new_static("ev-cpi-1"),
+        series_id: Some(SmolStr::new_static("us-cpi-yoy")),
+        description: Some(SmolStr::new_static("Consumer Price Index")),
+        source: Some(SmolStr::new_static("BLS")),
+        source_url: Some(SmolStr::new_static("https://www.bls.gov/cpi/")),
+        history: vec![CalendarHistoryPoint {
+            date,
+            reference: Some(SmolStr::new_static("Nov")),
+            actual: Some(metric("2.7%", 2.7, "%")),
+            forecast: Some(metric("2.6%", 2.6, "%")),
+            previous: Some(metric("2.5%", 2.5, "%")),
+        }],
+    };
+    assert_eq!(cal_detail.history.len(), 1);
+    assert!(EconomicCalendarDetail::default().history.is_empty());
 
     let fg = FearAndGreedSnapshot {
         current: 70,
@@ -660,6 +861,8 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
             indices: Vec::new(),
         }));
         st.calendar = Ok(Some(EconomicCalendarSnapshot {
+            window_start: CalendarDate::default(),
+            window_end: CalendarDate::default(),
             events: Vec::new(),
             updated_at_ms: UnixMillis::new(200).unwrap(),
         }));
@@ -698,6 +901,8 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
     assert_eq!(
         block_on(cal_stream.recv()),
         Some(StreamEvent::Item(EconomicCalendarSnapshot {
+            window_start: CalendarDate::default(),
+            window_end: CalendarDate::default(),
             events: Vec::new(),
             updated_at_ms: UnixMillis::new(200).unwrap(),
         }))
@@ -1022,6 +1227,243 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
         Err(KytrixError::NotFound)
     );
     let _ = InMemoryKytrixState::default();
+}
+
+#[test]
+fn in_memory_kytrix_hub_calendar_range_detail_and_guards() {
+    let hub = InMemoryKytrixHub::new();
+    let d1 = CalendarDate {
+        year: 2026,
+        month: 3,
+        day: 18,
+    };
+    let d2 = CalendarDate {
+        year: 2026,
+        month: 3,
+        day: 19,
+    };
+    let d3 = CalendarDate {
+        year: 2026,
+        month: 3,
+        day: 20,
+    };
+
+    assert_eq!(
+        block_on(hub.fetch_economic_calendar_range(d1, d2)).unwrap(),
+        EconomicCalendarRange {
+            from: d1,
+            to: d2,
+            events: Vec::new(),
+            fetched_at_ms: UnixMillis::ZERO,
+        }
+    );
+
+    let ev_timed = CalendarEvent {
+        event_id: SmolStr::new_static("ev-1"),
+        series_id: Some(SmolStr::new_static("s-1")),
+        date: d2,
+        seconds_of_day: Some(45_000),
+        country_code: SmolStr::new_static("US"),
+        currency: Some(SmolStr::new_static("USD")),
+        category: CalendarCategory::Inflation,
+        name: SmolStr::new_static("CPI"),
+        importance: CalendarImportance::High,
+        reference: None,
+        actual: None,
+        forecast: None,
+        previous: None,
+        revised_previous: None,
+        polarity: CalendarPolarity::HigherIsStronger,
+    };
+    let ev_all_day = CalendarEvent {
+        event_id: SmolStr::new_static("ev-2"),
+        series_id: None,
+        date: d2,
+        seconds_of_day: None,
+        country_code: SmolStr::new_static("JP"),
+        currency: Some(SmolStr::new_static("JPY")),
+        category: CalendarCategory::Holiday,
+        name: SmolStr::new_static("Holiday"),
+        importance: CalendarImportance::Low,
+        reference: None,
+        actual: None,
+        forecast: None,
+        previous: None,
+        revised_previous: None,
+        polarity: CalendarPolarity::Neutral,
+    };
+    let ev_outside = CalendarEvent {
+        event_id: SmolStr::new_static("ev-3"),
+        date: d3,
+        ..ev_timed.clone()
+    };
+
+    {
+        let mut st = hub.state.write();
+        st.calendar = Ok(Some(EconomicCalendarSnapshot {
+            window_start: d1,
+            window_end: d3,
+            events: vec![ev_timed.clone(), ev_all_day, ev_outside],
+            updated_at_ms: UnixMillis::new(500).unwrap(),
+        }));
+        st.calendar_ranges.insert(
+            (d1, d1),
+            Ok(EconomicCalendarRange {
+                from: d1,
+                to: d1,
+                events: vec![ev_timed],
+                fetched_at_ms: UnixMillis::new(900).unwrap(),
+            }),
+        );
+        let history: Vec<_> = (1..=45)
+            .map(|idx| CalendarHistoryPoint {
+                date: CalendarDate {
+                    year: 2026,
+                    month: 1,
+                    day: ((idx % 28) + 1) as u8,
+                },
+                reference: None,
+                actual: None,
+                forecast: None,
+                previous: None,
+            })
+            .collect();
+        st.calendar_details.insert(
+            SmolStr::new_static("ev-1"),
+            Ok(EconomicCalendarDetail {
+                event_id: SmolStr::new_static("ev-1"),
+                series_id: Some(SmolStr::new_static("s-1")),
+                description: Some(SmolStr::new_static("desc")),
+                source: Some(SmolStr::new_static("BLS")),
+                source_url: Some(SmolStr::new_static("https://www.bls.gov")),
+                history: history.clone(),
+            }),
+        );
+        st.calendar_details.insert(
+            SmolStr::new_static("s-series-only"),
+            Ok(EconomicCalendarDetail {
+                event_id: SmolStr::new_static("ev-other"),
+                series_id: Some(SmolStr::new_static("s-series-only")),
+                description: None,
+                source: None,
+                source_url: None,
+                history,
+            }),
+        );
+        st.calendar_details
+            .insert(SmolStr::new_static("ev-err"), Err(KytrixError::Timeout));
+    }
+
+    let sliced = block_on(hub.fetch_economic_calendar_range(d1, d2)).unwrap();
+    assert_eq!(sliced.events.len(), 2);
+    assert_eq!(sliced.events[0].event_id, "ev-2");
+    assert_eq!(sliced.events[1].event_id, "ev-1");
+
+    let exact = block_on(hub.fetch_economic_calendar_range(d1, d1)).unwrap();
+    assert_eq!(exact.fetched_at_ms.as_i64(), 900);
+
+    let bad_from = CalendarDate {
+        year: 2026,
+        month: 2,
+        day: 29,
+    };
+    let bad_to = CalendarDate {
+        year: 2026,
+        month: 4,
+        day: 31,
+    };
+    assert!(matches!(
+        block_on(hub.fetch_economic_calendar_range(bad_from, d2)),
+        Err(KytrixError::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        block_on(hub.fetch_economic_calendar_range(d1, bad_to)),
+        Err(KytrixError::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        block_on(hub.fetch_economic_calendar_range(d3, d1)),
+        Err(KytrixError::InvalidArgument { .. })
+    ));
+    let start_94 = CalendarDate {
+        year: 2026,
+        month: 1,
+        day: 1,
+    };
+    let end_94 = CalendarDate {
+        year: 2026,
+        month: 4,
+        day: 5,
+    };
+    assert_eq!(
+        start_94.days_until(end_94),
+        Some(MAX_CALENDAR_RANGE_DAYS + 1)
+    );
+    assert!(matches!(
+        block_on(hub.fetch_economic_calendar_range(start_94, end_94)),
+        Err(KytrixError::InvalidArgument { .. })
+    ));
+
+    let detail_default =
+        block_on(hub.fetch_economic_calendar_detail(SmolStr::new_static("ev-1"), None, None))
+            .unwrap();
+    assert_eq!(
+        detail_default.history.len(),
+        usize::from(DEFAULT_CALENDAR_HISTORY_LIMIT)
+    );
+
+    let detail_by_series = block_on(hub.fetch_economic_calendar_detail(
+        SmolStr::new_static("missing-ev"),
+        Some(SmolStr::new_static("s-series-only")),
+        Some(10),
+    ))
+    .unwrap();
+    assert_eq!(detail_by_series.history.len(), 10);
+
+    assert_eq!(
+        block_on(
+            hub.fetch_economic_calendar_detail(SmolStr::new_static("missing-ev"), None, None,)
+        ),
+        Err(KytrixError::NotFound)
+    );
+    assert_eq!(
+        block_on(hub.fetch_economic_calendar_detail(SmolStr::new_static("ev-err"), None, None,)),
+        Err(KytrixError::Timeout)
+    );
+    assert!(matches!(
+        block_on(hub.fetch_economic_calendar_detail(SmolStr::new_static("   "), None, None,)),
+        Err(KytrixError::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        block_on(hub.fetch_economic_calendar_detail(
+            SmolStr::new_static("ev-1"),
+            Some(SmolStr::new_static("\n")),
+            None,
+        )),
+        Err(KytrixError::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        block_on(hub.fetch_economic_calendar_detail(SmolStr::new_static("ev-1"), None, Some(0),)),
+        Err(KytrixError::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        block_on(hub.fetch_economic_calendar_detail(
+            SmolStr::new_static("ev-1"),
+            None,
+            Some(MAX_CALENDAR_HISTORY_LIMIT + 1),
+        )),
+        Err(KytrixError::InvalidArgument { .. })
+    ));
+
+    {
+        let mut st = hub.state.write();
+        st.calendar = Err(KytrixError::UpstreamUnavailable);
+        assert_eq!(st.calendar_range_calls.len(), 7);
+        assert_eq!(st.calendar_detail_calls.len(), 8);
+    }
+    assert_eq!(
+        block_on(hub.fetch_economic_calendar_range(d1, d2)),
+        Err(KytrixError::UpstreamUnavailable)
+    );
 }
 
 #[test]

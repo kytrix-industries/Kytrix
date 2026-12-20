@@ -52,12 +52,12 @@ fn catalogue_registers_all_23_active_widgets_and_matches_crates_on_disk() {
 
     for reg in registry.iter() {
         let desc = reg.descriptor();
-        assert_eq!(
-            desc.config_schema_version,
-            WidgetConfigSchemaVersion::V1,
-            "{}",
-            desc.id
-        );
+        let expected_schema = if desc.id.as_str() == "kytrix.economic_calendar" {
+            WidgetConfigSchemaVersion::new(2)
+        } else {
+            WidgetConfigSchemaVersion::V1
+        };
+        assert_eq!(desc.config_schema_version, expected_schema, "{}", desc.id);
         match desc.instrument_role {
             InstrumentRole::Follow(spec) => {
                 tabbed_count += 1;

@@ -31,6 +31,18 @@ pub const MAX_X_MEDIA_DIMENSION: u32 = 16_384;
 pub const MAX_X_MEDIA_PIXELS: u64 = 100_000_000;
 pub const MAX_NEWS_SNAPSHOT: usize = 50;
 pub const MAX_CALENDAR_EVENTS: usize = 4_096;
+pub const MAX_CALENDAR_RANGE_DAYS: i64 = 93;
+pub const MAX_CALENDAR_HISTORY_LIMIT: u16 = 60;
+pub const DEFAULT_CALENDAR_HISTORY_LIMIT: u16 = 36;
+pub const MAX_CALENDAR_ID_LEN: usize = 128;
+pub const MAX_CALENDAR_NAME_LEN: usize = 256;
+pub const MAX_CALENDAR_COUNTRY_LEN: usize = 16;
+pub const MAX_CALENDAR_CURRENCY_LEN: usize = 8;
+pub const MAX_CALENDAR_METRIC_LEN: usize = 64;
+pub const MAX_CALENDAR_UNIT_LEN: usize = 24;
+pub const MAX_CALENDAR_REF_LEN: usize = 64;
+pub const MAX_CALENDAR_SOURCE_LEN: usize = 128;
+pub const MAX_CALENDAR_DESC_LEN: usize = 4_096;
 pub const MAX_ETF_ASSETS: usize = 16;
 pub const MAX_ETF_TICKERS: usize = 64;
 pub const MAX_ETF_ROWS: usize = 16_384;
@@ -319,6 +331,38 @@ impl ClientFrame {
             | ClientRequest::RemoveWalletSelection { address, .. } => {
                 validate_trimmed_non_empty_no_ctrl(address, MAX_WALLET_ADDRESS_LEN, "address")
             }
+            ClientRequest::GetEconomicCalendarRange { from, to } => {
+                validate_calendar_date(*from).map_err(|_| WireError::InvalidField("from"))?;
+                validate_calendar_date(*to).map_err(|_| WireError::InvalidField("to"))?;
+                if from > to {
+                    return Err(WireError::InvalidField("to"));
+                }
+                if calendar_days_between(*from, *to)
+                    .is_none_or(|days| days > MAX_CALENDAR_RANGE_DAYS)
+                {
+                    return Err(WireError::LimitExceeded("range"));
+                }
+                Ok(())
+            }
+            ClientRequest::GetEconomicCalendarDetail {
+                event_id,
+                series_id,
+                history_limit,
+            } => {
+                validate_trimmed_non_empty_no_ctrl(event_id, MAX_CALENDAR_ID_LEN, "event_id")?;
+                if let Some(sid) = series_id {
+                    validate_trimmed_non_empty_no_ctrl(sid, MAX_CALENDAR_ID_LEN, "series_id")?;
+                }
+                if let Some(lim) = history_limit {
+                    if *lim == 0 {
+                        return Err(WireError::InvalidField("history_limit"));
+                    }
+                    if *lim > MAX_CALENDAR_HISTORY_LIMIT {
+                        return Err(WireError::LimitExceeded("history_limit"));
+                    }
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -357,6 +401,15 @@ pub enum ClientRequest {
         chain: WalletChain,
         address: String,
     },
+    GetEconomicCalendarRange {
+        from: CalendarDate,
+        to: CalendarDate,
+    },
+    GetEconomicCalendarDetail {
+        event_id: String,
+        series_id: Option<String>,
+        history_limit: Option<u16>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, bitcode::Encode, bitcode::Decode)]
@@ -370,6 +423,8 @@ pub enum ResponsePayload {
     XPosts(XPostsBatch),
     XSelections(Vec<XSelection>),
     WalletSelections(Vec<WalletSelection>),
+    EconomicCalendarRange(EconomicCalendarRange),
+    EconomicCalendarDetail(EconomicCalendarDetail),
 }
 
 #[derive(Clone, Debug, PartialEq, bitcode::Encode, bitcode::Decode)]
@@ -570,23 +625,114 @@ pub enum CalendarImportance {
     High,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    bitcode::Encode,
+    bitcode::Decode,
+    Serialize,
+    Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CalendarCategory {
+    Unspecified,
+    CentralBank,
+    Inflation,
+    Employment,
+    Growth,
+    Manufacturing,
+    Consumer,
+    Trade,
+    Housing,
+    Bonds,
+    Confidence,
+    Speech,
+    Holiday,
+    Other,
+}
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    bitcode::Encode,
+    bitcode::Decode,
+    Serialize,
+    Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CalendarPolarity {
+    Neutral,
+    HigherIsStronger,
+    LowerIsStronger,
+}
+
+#[derive(Clone, Debug, PartialEq, bitcode::Encode, bitcode::Decode)]
+pub struct CalendarMetricValue {
+    pub display: String,
+    pub numeric: Option<f64>,
+    pub unit: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, bitcode::Encode, bitcode::Decode)]
 pub struct CalendarEvent {
+    pub event_id: String,
+    pub series_id: Option<String>,
     pub date: CalendarDate,
     pub seconds_of_day: Option<u32>,
     pub country_code: String,
+    pub currency: Option<String>,
+    pub category: CalendarCategory,
     pub name: String,
     pub importance: CalendarImportance,
     pub reference: Option<String>,
-    pub actual: Option<String>,
-    pub forecast: Option<String>,
-    pub previous: Option<String>,
+    pub actual: Option<CalendarMetricValue>,
+    pub forecast: Option<CalendarMetricValue>,
+    pub previous: Option<CalendarMetricValue>,
+    pub revised_previous: Option<CalendarMetricValue>,
+    pub polarity: CalendarPolarity,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, Debug, PartialEq, bitcode::Encode, bitcode::Decode)]
 pub struct EconomicCalendarSnapshot {
+    pub window_start: CalendarDate,
+    pub window_end: CalendarDate,
     pub events: Vec<CalendarEvent>,
     pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, bitcode::Encode, bitcode::Decode)]
+pub struct EconomicCalendarRange {
+    pub from: CalendarDate,
+    pub to: CalendarDate,
+    pub events: Vec<CalendarEvent>,
+    pub fetched_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, bitcode::Encode, bitcode::Decode)]
+pub struct CalendarHistoryPoint {
+    pub date: CalendarDate,
+    pub reference: Option<String>,
+    pub actual: Option<CalendarMetricValue>,
+    pub forecast: Option<CalendarMetricValue>,
+    pub previous: Option<CalendarMetricValue>,
+}
+
+#[derive(Clone, Debug, PartialEq, bitcode::Encode, bitcode::Decode)]
+pub struct EconomicCalendarDetail {
+    pub event_id: String,
+    pub series_id: Option<String>,
+    pub description: Option<String>,
+    pub source: Option<String>,
+    pub source_url: Option<String>,
+    pub history: Vec<CalendarHistoryPoint>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, bitcode::Encode, bitcode::Decode)]
@@ -873,6 +1019,12 @@ pub fn validate_server_frame_bounds(frame: &ServerFrame) -> Result<(), WireError
                     }
                     Ok(())
                 }
+                ResponsePayload::EconomicCalendarRange(range) => {
+                    validate_economic_calendar_range(range)
+                }
+                ResponsePayload::EconomicCalendarDetail(detail) => {
+                    validate_economic_calendar_detail(detail)
+                }
             }
         }
         ServerFrame::Push(push) => validate_push_event(push),
@@ -912,6 +1064,14 @@ fn validate_topic(topic: &Topic) -> Result<(), WireError> {
     Ok(())
 }
 
+fn has_control_char(value: &str) -> bool {
+    if value.is_ascii() {
+        value.bytes().any(|b| b < 0x20 || b == 0x7f)
+    } else {
+        value.chars().any(char::is_control)
+    }
+}
+
 fn validate_bounded_no_ctrl(
     value: &str,
     min_len: usize,
@@ -921,7 +1081,7 @@ fn validate_bounded_no_ctrl(
     if value.len() > max_len {
         return Err(WireError::LimitExceeded(field));
     }
-    if value.len() < min_len || value.chars().any(char::is_control) {
+    if value.len() < min_len || has_control_char(value) {
         return Err(WireError::InvalidField(field));
     }
     Ok(())
@@ -935,7 +1095,7 @@ fn validate_trimmed_non_empty_no_ctrl(
     if value.len() > max_len {
         return Err(WireError::LimitExceeded(field));
     }
-    if value.trim().is_empty() || value.chars().any(char::is_control) {
+    if value.trim().is_empty() || has_control_char(value) {
         return Err(WireError::InvalidField(field));
     }
     Ok(())
@@ -963,9 +1123,180 @@ fn validate_snowflake_id(id: u64, field: &'static str) -> Result<(), WireError> 
     Ok(())
 }
 
+pub fn is_valid_calendar_date(date: CalendarDate) -> bool {
+    if !(1970..=2100).contains(&date.year) || !(1..=12).contains(&date.month) {
+        return false;
+    }
+    let is_leap = (date.year % 4 == 0 && date.year % 100 != 0) || date.year % 400 == 0;
+    let max_day = match date.month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return false,
+    };
+    (1..=max_day).contains(&date.day)
+}
+
+pub fn calendar_days_between(from: CalendarDate, to: CalendarDate) -> Option<i64> {
+    if !is_valid_calendar_date(from) || !is_valid_calendar_date(to) {
+        return None;
+    }
+    let to_days = |date: CalendarDate| -> i64 {
+        let mut y = i64::from(date.year);
+        let m = i64::from(date.month);
+        let d = i64::from(date.day);
+        if m <= 2 {
+            y -= 1;
+        }
+        let era = y.div_euclid(400);
+        let yoe = y.rem_euclid(400);
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468
+    };
+    Some(to_days(to) - to_days(from))
+}
+
 fn validate_calendar_date(date: CalendarDate) -> Result<(), WireError> {
-    if !(1..=12).contains(&date.month) || !(1..=31).contains(&date.day) {
+    if !is_valid_calendar_date(date) {
         return Err(WireError::InvalidField("date"));
+    }
+    Ok(())
+}
+
+fn validate_calendar_metric_value(val: &CalendarMetricValue) -> Result<(), WireError> {
+    validate_trimmed_non_empty_no_ctrl(&val.display, MAX_CALENDAR_METRIC_LEN, "display")?;
+    if val.numeric.is_some_and(|n| !n.is_finite()) {
+        return Err(WireError::InvalidField("numeric"));
+    }
+    if let Some(unit) = &val.unit {
+        validate_trimmed_non_empty_no_ctrl(unit, MAX_CALENDAR_UNIT_LEN, "unit")?;
+    }
+    Ok(())
+}
+
+fn validate_calendar_event(event: &CalendarEvent) -> Result<(), WireError> {
+    validate_trimmed_non_empty_no_ctrl(&event.event_id, MAX_CALENDAR_ID_LEN, "event_id")?;
+    if let Some(sid) = &event.series_id {
+        validate_trimmed_non_empty_no_ctrl(sid, MAX_CALENDAR_ID_LEN, "series_id")?;
+    }
+    validate_calendar_date(event.date)?;
+    if event.seconds_of_day.is_some_and(|s| s >= 86_400) {
+        return Err(WireError::InvalidField("seconds_of_day"));
+    }
+    validate_trimmed_non_empty_no_ctrl(
+        &event.country_code,
+        MAX_CALENDAR_COUNTRY_LEN,
+        "country_code",
+    )?;
+    if let Some(cur) = &event.currency {
+        if cur.len() > MAX_CALENDAR_CURRENCY_LEN {
+            return Err(WireError::LimitExceeded("currency"));
+        }
+        if cur.len() < 2 || !cur.bytes().all(|b| b.is_ascii_uppercase()) {
+            return Err(WireError::InvalidField("currency"));
+        }
+    }
+    validate_trimmed_non_empty_no_ctrl(&event.name, MAX_CALENDAR_NAME_LEN, "name")?;
+    if let Some(reference) = &event.reference {
+        validate_bounded_no_ctrl(reference, 1, MAX_CALENDAR_REF_LEN, "reference")?;
+    }
+    if let Some(actual) = &event.actual {
+        validate_calendar_metric_value(actual)?;
+    }
+    if let Some(forecast) = &event.forecast {
+        validate_calendar_metric_value(forecast)?;
+    }
+    if let Some(previous) = &event.previous {
+        validate_calendar_metric_value(previous)?;
+    }
+    if let Some(revised_previous) = &event.revised_previous {
+        validate_calendar_metric_value(revised_previous)?;
+    }
+    Ok(())
+}
+
+fn validate_economic_calendar_snapshot(snap: &EconomicCalendarSnapshot) -> Result<(), WireError> {
+    if snap.events.len() > MAX_CALENDAR_EVENTS {
+        return Err(WireError::LimitExceeded("events"));
+    }
+    validate_calendar_date(snap.window_start)?;
+    validate_calendar_date(snap.window_end)?;
+    if snap.window_start > snap.window_end {
+        return Err(WireError::InvalidField("window_end"));
+    }
+    if snap.updated_at_ms <= 0 {
+        return Err(WireError::InvalidField("updated_at_ms"));
+    }
+    for event in &snap.events {
+        validate_calendar_event(event)?;
+    }
+    Ok(())
+}
+
+fn validate_economic_calendar_range(range: &EconomicCalendarRange) -> Result<(), WireError> {
+    if range.events.len() > MAX_CALENDAR_EVENTS {
+        return Err(WireError::LimitExceeded("events"));
+    }
+    validate_calendar_date(range.from)?;
+    validate_calendar_date(range.to)?;
+    if range.from > range.to {
+        return Err(WireError::InvalidField("to"));
+    }
+    if calendar_days_between(range.from, range.to).is_none_or(|d| d > MAX_CALENDAR_RANGE_DAYS) {
+        return Err(WireError::LimitExceeded("range"));
+    }
+    if range.fetched_at_ms <= 0 {
+        return Err(WireError::InvalidField("fetched_at_ms"));
+    }
+    for event in &range.events {
+        validate_calendar_event(event)?;
+    }
+    Ok(())
+}
+
+fn validate_economic_calendar_detail(detail: &EconomicCalendarDetail) -> Result<(), WireError> {
+    validate_trimmed_non_empty_no_ctrl(&detail.event_id, MAX_CALENDAR_ID_LEN, "event_id")?;
+    if let Some(sid) = &detail.series_id {
+        validate_trimmed_non_empty_no_ctrl(sid, MAX_CALENDAR_ID_LEN, "series_id")?;
+    }
+    if let Some(desc) = &detail.description {
+        validate_bounded_no_ctrl(desc, 1, MAX_CALENDAR_DESC_LEN, "description")?;
+    }
+    if let Some(src) = &detail.source {
+        validate_trimmed_non_empty_no_ctrl(src, MAX_CALENDAR_SOURCE_LEN, "source")?;
+    }
+    if let Some(url) = &detail.source_url {
+        if url.len() > MAX_URL_LEN {
+            return Err(WireError::LimitExceeded("source_url"));
+        }
+        if !crate::ws::codec::validate_http_or_https_url(url) {
+            return Err(WireError::InvalidField("source_url"));
+        }
+    }
+    if detail.history.len() > usize::from(MAX_CALENDAR_HISTORY_LIMIT) {
+        return Err(WireError::LimitExceeded("history"));
+    }
+    for pt in &detail.history {
+        validate_calendar_date(pt.date)?;
+        if let Some(reference) = &pt.reference {
+            validate_bounded_no_ctrl(reference, 1, MAX_CALENDAR_REF_LEN, "reference")?;
+        }
+        if let Some(actual) = &pt.actual {
+            validate_calendar_metric_value(actual)?;
+        }
+        if let Some(forecast) = &pt.forecast {
+            validate_calendar_metric_value(forecast)?;
+        }
+        if let Some(previous) = &pt.previous {
+            validate_calendar_metric_value(previous)?;
+        }
     }
     Ok(())
 }
@@ -1164,27 +1495,7 @@ fn validate_push_event(push: &PushEvent) -> Result<(), WireError> {
             }
             Ok(())
         }
-        PushEvent::EconomicCalendar(snap) => {
-            if snap.events.len() > MAX_CALENDAR_EVENTS {
-                return Err(WireError::LimitExceeded("events"));
-            }
-            if snap.updated_at_ms <= 0 {
-                return Err(WireError::InvalidField("updated_at_ms"));
-            }
-            for event in &snap.events {
-                validate_calendar_date(event.date)?;
-                if event.seconds_of_day.is_some_and(|s| s >= 86_400) {
-                    return Err(WireError::InvalidField("seconds_of_day"));
-                }
-                if event.country_code.is_empty() {
-                    return Err(WireError::InvalidField("country_code"));
-                }
-                if event.name.is_empty() {
-                    return Err(WireError::InvalidField("name"));
-                }
-            }
-            Ok(())
-        }
+        PushEvent::EconomicCalendar(snap) => validate_economic_calendar_snapshot(snap),
         PushEvent::FearAndGreed(snap) => {
             if snap.current > 100 {
                 return Err(WireError::InvalidField("current"));

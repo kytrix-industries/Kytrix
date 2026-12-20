@@ -728,18 +728,126 @@ widget:
     title: 空白面板
   economic_calendar:
     actual: 实际
+    alert_scope: 提醒范围
+    alerts: 提醒设置
     all: 全部
+    all_categories: 全部分类
+    all_countries: 全部国家
+    all_day: 全天
+    americas: 美洲
+    apply: 应用
+    asia_pacific: 亚太
+    back_to_this_week: 返回本周
+    batch_toast_detail: '%{lead} · %{top}'
+    batch_toast_title: '%{count} 条经济数据提醒'
+    category: 分类
+    category_level:
+      bonds: 债券拍卖
+      central_bank: 央行利率
+      confidence: 情绪信心
+      consumer: 消费零售
+      employment: 就业
+      growth: 经济增长
+      holiday: 休市
+      housing: 房地产
+      inflation: 通胀
+      manufacturing: 制造业与 PMI
+      other: 其他
+      speech: 讲话与会议
+      trade: 贸易
+      unspecified: 未分类
+    clear_all_filters: 清除全部筛选
+    copy_summary: 复制摘要
     country: 国家
+    country_name:
+      ae: 阿联酋
+      ar: 阿根廷
+      at: 奥地利
+      au: 澳大利亚
+      be: 比利时
+      br: 巴西
+      ca: 加拿大
+      ch: 瑞士
+      cl: 智利
+      cn: 中国
+      co: 哥伦比亚
+      cz: 捷克
+      de: 德国
+      es: 西班牙
+      eu: 欧元区
+      fr: 法国
+      gb: 英国
+      hk: 中国香港
+      hu: 匈牙利
+      id: 印度尼西亚
+      ie: 爱尔兰
+      il: 以色列
+      in: 印度
+      it: 意大利
+      jp: 日本
+      kr: 韩国
+      mx: 墨西哥
+      my: 马来西亚
+      nl: 荷兰
+      "no": 挪威
+      nz: 新西兰
+      pe: 秘鲁
+      ph: 菲律宾
+      pl: 波兰
+      pt: 葡萄牙
+      ru: 俄罗斯
+      sa: 沙特阿拉伯
+      se: 瑞典
+      sg: 新加坡
+      th: 泰国
+      tr: 土耳其
+      tw: 中国台湾
+      uk: 英国
+      us: 美国
+      za: 南非
+    currency: 货币
+    custom: 自定义区间
+    date: 日期
+    date_placeholder: YYYY-MM-DD
+    date_range: 日期区间
+    day_header_count: '%{date} (%{count})'
     day_label: '%{year}年%{month}%{day}日 %{weekday}'
+    description: 指标说明
+    detail_unavailable: 事件详情暂不可用
+    elapsed_ago: '%{duration}前已公布'
+    empty_no_matches: 无匹配的经济事件
+    empty_snapshot: 当前时间范围内暂无经济事件
+    entitlement_required: 当前订阅方案不包含财经日历权限
+    europe: 欧洲
+    events_count: '%{matched} / %{total} 条事件'
+    events_total: '%{total} 条事件'
     filter_choice: '%{filter}：%{value}'
+    filters: 筛选
+    filters_count: '筛选 (%{count})'
     forecast: 预期
+    from: 开始日期
+    g7: G7
+    high_importance: 高重要度
+    historical_range: 历史区间
     importance: 重要性
     importance_level:
       high: 高
       low: 低
       medium: 中
       unspecified: 未指定
+    in_countdown: '%{duration}后公布'
+    invalid_range: 日期区间无效（格式需为 YYYY-MM-DD，起始不晚于结束，最多 93 天）
+    jump_to_now: 回到现在
+    lead_15m: 15 分钟
+    lead_1m: 1 分钟
+    lead_5m: 5 分钟
+    lead_off: 关闭
+    lead_time: 提前预警
+    loading_detail: 正在加载详情...
+    loading_range: 正在加载区间数据...
+    local_time: '本地 %{time}'
     logged_out: <p align="center">需要注册或登录后才能使用该功能。</p>
+    major_economies: 主要经济体
     month:
       april: 4月
       august: 8月
@@ -753,10 +861,53 @@ widget:
       november: 11月
       october: 10月
       september: 9月
+    mute: 静音
     name: 名称
+    next_period: 下一周期
+    next_up: 下一焦点
+    next_week: 下周
+    no_history: 暂无历史序列数据
+    no_upcoming: 暂无待公布事件
+    now: 现在
+    on_release: 公布瞬间提醒
+    only_this_category: '仅看该分类：%{category}'
+    only_this_country: '仅看该国家：%{country}'
+    open_source: 打开官方来源
+    past_releases: 往期数据
+    period_1y: 1年
+    period_3y: 3年
+    period_all: 全部
+    pin_event: 关注
+    pinned_only: 仅看已关注
+    prev_period: 上一周期
     previous: 前值
+    reference: 周期
     refresh: 刷新
     reset: 重置
+    reset_filters: 重置全部
+    revised_from: '初值修正自 %{initial}'
+    scope_all_matched: 全部筛选匹配
+    scope_high_and_pinned: 高重要度与已关注
+    scope_pinned_only: 仅已关注
+    search_placeholder: 搜索事件、国家、货币...
+    sound_alerts: 声音提醒
+    source: 发布机构
+    surprise: 偏差 Δ
+    synced: '已同步 %{time}'
+    this_week: 本周
+    to: 结束日期
+    toast_alerts: 弹窗通知
+    toast_pre_release_title: '即将公布：%{name}'
+    toast_release_detail: '实际 %{actual} · 预期 %{forecast}'
+    toast_release_title: '已公布：%{name}'
+    today: 今日
+    tomorrow: 明日
+    unmute: 取消静音
+    unpin_event: 取消关注
+    upcoming_only: 仅看待公布
+    us_only: 仅美国
+    utc_time: 'UTC %{time}'
+    view_details: 查看详情与历史图表
     weekday:
       friday: 星期五
       monday: 星期一
@@ -765,6 +916,7 @@ widget:
       thursday: 星期四
       tuesday: 星期二
       wednesday: 星期三
+    yesterday: 昨日
   liquidations:
     audio_disable: 声音关闭
     audio_enable: 声音开启

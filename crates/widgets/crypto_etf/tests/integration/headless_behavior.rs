@@ -7,10 +7,11 @@ use data_core::{download::BoxFuture, stream::DataStream, time::UnixMillis};
 use i18n::locale::Locale;
 use kytrix_model::{
     domains::{
-        CalendarDate, CryptoEtfSnapshot, EconomicCalendarSnapshot, EtfAsset as ModelEtfAsset,
-        EtfAssetTable, EtfFlowRow, FearAndGreedSnapshot, MarketIndexQuote, MarketIndicesCatalog,
-        NewsEvent, PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate, WalletChain,
-        WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch, XSelection, XUserProfile,
+        CalendarDate, CryptoEtfSnapshot, EconomicCalendarDetail, EconomicCalendarRange,
+        EconomicCalendarSnapshot, EtfAsset as ModelEtfAsset, EtfAssetTable, EtfFlowRow,
+        FearAndGreedSnapshot, MarketIndexQuote, MarketIndicesCatalog, NewsEvent,
+        PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate, WalletChain, WalletSelection,
+        WalletTransfer, XFeedEvent, XPostsBatch, XSelection, XUserProfile,
     },
     error::{KytrixError, MutationOutcome},
     memory::InMemoryKytrixHub,
@@ -358,6 +359,24 @@ impl KytrixDataSource for GatedHub {
         &self,
     ) -> BoxFuture<'_, Result<DataStream<EconomicCalendarSnapshot>, KytrixError>> {
         self.hub.subscribe_economic_calendar()
+    }
+
+    fn fetch_economic_calendar_range(
+        &self,
+        from: CalendarDate,
+        to: CalendarDate,
+    ) -> BoxFuture<'_, Result<EconomicCalendarRange, KytrixError>> {
+        self.hub.fetch_economic_calendar_range(from, to)
+    }
+
+    fn fetch_economic_calendar_detail(
+        &self,
+        event_id: SmolStr,
+        series_id: Option<SmolStr>,
+        history_limit: Option<u16>,
+    ) -> BoxFuture<'_, Result<EconomicCalendarDetail, KytrixError>> {
+        self.hub
+            .fetch_economic_calendar_detail(event_id, series_id, history_limit)
     }
 
     fn subscribe_fear_and_greed(

@@ -2,7 +2,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use kytrix_model::{
-    domains::{ShippingArea, WalletChain, WalletSelection, XPostsBatch, XSelection, XUserProfile},
+    domains::{
+        CalendarDate, EconomicCalendarDetail, EconomicCalendarRange, ShippingArea, WalletChain,
+        WalletSelection, XPostsBatch, XSelection, XUserProfile,
+    },
     error::{KytrixError, MutationOutcome, MutationUnknown},
 };
 use smol_str::SmolStr;
@@ -12,8 +15,9 @@ use zeroize::Zeroizing;
 use crate::{
     wire::{codec::encode_client_frame_into, schema as wire},
     ws::codec::{
-        decode_error_code, decode_topic, decode_topic_error, decode_wallet_selections,
-        decode_x_posts_batch, decode_x_selections, decode_x_user_profiles, encode_topic,
+        decode_economic_calendar_detail, decode_economic_calendar_range, decode_error_code,
+        decode_topic, decode_topic_error, decode_wallet_selections, decode_x_posts_batch,
+        decode_x_selections, decode_x_user_profiles, encode_calendar_date, encode_topic,
         encode_wallet_chain, protocol_err,
     },
 };
@@ -168,6 +172,17 @@ pub(crate) enum ExternalRpc {
         Option<u16>,
         oneshot::Sender<Result<XPostsBatch, KytrixError>>,
     ),
+    GetEconomicCalendarRange {
+        from: CalendarDate,
+        to: CalendarDate,
+        reply: oneshot::Sender<Result<EconomicCalendarRange, KytrixError>>,
+    },
+    GetEconomicCalendarDetail {
+        event_id: SmolStr,
+        series_id: Option<SmolStr>,
+        history_limit: Option<u16>,
+        reply: oneshot::Sender<Result<EconomicCalendarDetail, KytrixError>>,
+    },
 }
 
 impl ExternalRpc {
@@ -219,6 +234,26 @@ impl ExternalRpc {
                 wire::ClientRequest::GetXPosts { x_user_id, limit },
                 ExternalWaiter::GetXPosts(tx),
             ),
+            Self::GetEconomicCalendarRange { from, to, reply } => (
+                wire::ClientRequest::GetEconomicCalendarRange {
+                    from: encode_calendar_date(from),
+                    to: encode_calendar_date(to),
+                },
+                ExternalWaiter::GetEconomicCalendarRange(reply),
+            ),
+            Self::GetEconomicCalendarDetail {
+                event_id,
+                series_id,
+                history_limit,
+                reply,
+            } => (
+                wire::ClientRequest::GetEconomicCalendarDetail {
+                    event_id: event_id.to_string(),
+                    series_id: series_id.map(|s| s.to_string()),
+                    history_limit,
+                },
+                ExternalWaiter::GetEconomicCalendarDetail(reply),
+            ),
         };
         let bytes = encode_client_request(id, req, buf)?;
         Ok((bytes, waiter))
@@ -236,6 +271,12 @@ impl ExternalRpc {
             Self::AddXSelection(_, tx) => ExternalWaiter::AddXSelection(tx),
             Self::RemoveXSelection(_, tx) => ExternalWaiter::RemoveXSelection(tx),
             Self::GetXPosts(_, _, tx) => ExternalWaiter::GetXPosts(tx),
+            Self::GetEconomicCalendarRange { reply, .. } => {
+                ExternalWaiter::GetEconomicCalendarRange(reply)
+            }
+            Self::GetEconomicCalendarDetail { reply, .. } => {
+                ExternalWaiter::GetEconomicCalendarDetail(reply)
+            }
         };
         waiter.fail(failure);
     }
@@ -259,6 +300,8 @@ pub(crate) enum ExternalWaiter {
     AddXSelection(oneshot::Sender<MutationOutcome<Vec<XSelection>>>),
     RemoveXSelection(oneshot::Sender<MutationOutcome<Vec<XSelection>>>),
     GetXPosts(oneshot::Sender<Result<XPostsBatch, KytrixError>>),
+    GetEconomicCalendarRange(oneshot::Sender<Result<EconomicCalendarRange, KytrixError>>),
+    GetEconomicCalendarDetail(oneshot::Sender<Result<EconomicCalendarDetail, KytrixError>>),
 }
 
 impl ExternalWaiter {
@@ -286,6 +329,12 @@ impl ExternalWaiter {
                 let _ = tx.send(failure.into_mutation_outcome());
             }
             Self::GetXPosts(tx) => {
+                let _ = tx.send(Err(failure.into_kytrix_error()));
+            }
+            Self::GetEconomicCalendarRange(tx) => {
+                let _ = tx.send(Err(failure.into_kytrix_error()));
+            }
+            Self::GetEconomicCalendarDetail(tx) => {
                 let _ = tx.send(Err(failure.into_kytrix_error()));
             }
         }
@@ -348,6 +397,18 @@ impl ExternalWaiter {
             }
             (Self::GetXPosts(tx), wire::ResponsePayload::XPosts(batch)) => {
                 let _ = tx.send(decode_x_posts_batch(batch));
+            }
+            (
+                Self::GetEconomicCalendarRange(tx),
+                wire::ResponsePayload::EconomicCalendarRange(range),
+            ) => {
+                let _ = tx.send(decode_economic_calendar_range(range));
+            }
+            (
+                Self::GetEconomicCalendarDetail(tx),
+                wire::ResponsePayload::EconomicCalendarDetail(detail),
+            ) => {
+                let _ = tx.send(decode_economic_calendar_detail(detail));
             }
             (waiter, _) => {
                 waiter.fail(RpcFailure::Unknown(MutationUnknown::Protocol));

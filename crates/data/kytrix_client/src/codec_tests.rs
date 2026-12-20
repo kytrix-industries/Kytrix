@@ -1,8 +1,9 @@
 use data_core::{address::SolanaAddress, time::UnixMillis};
 use kytrix_model::{
     domains::{
-        CalendarDate, CalendarImportance, EtfAsset, NewsEvent, NewsKind, NewsSource, ShippingArea,
-        WalletChain, XFeedEvent, XMedia, XPostReference, XSelectionStatus,
+        CalendarCategory, CalendarDate, CalendarImportance, CalendarPolarity, EtfAsset, NewsEvent,
+        NewsKind, NewsSource, ShippingArea, WalletChain, XFeedEvent, XMedia, XPostReference,
+        XSelectionStatus,
     },
     error::{KytrixError, MutationOutcome, MutationUnknown},
     session::{OAuthProvider, PlanCode},
@@ -15,22 +16,26 @@ use zeroize::Zeroizing;
 use crate::{
     wire::{
         codec::encode_server_frame_into,
-        schema::{self as wire, MAX_SERVER_WS_FRAME_BYTES, MAX_X_POSTS_LIMIT},
+        schema::{
+            self as wire, MAX_CALENDAR_HISTORY_LIMIT, MAX_SERVER_WS_FRAME_BYTES, MAX_X_POSTS_LIMIT,
+        },
     },
     ws::{
         codec::{
             DecodedAuthChallenge, DecodedPushEvent, MAX_X_MEDIA_DIMENSION, decode_auth_challenge,
-            decode_crypto_etf, decode_economic_calendar, decode_error_code, decode_fear_and_greed,
-            decode_market_index_quote, decode_market_indices_catalog, decode_news_event,
-            decode_news_item, decode_pentagon_pizza_index, decode_push_event, decode_server_frame,
-            decode_session_state, decode_shipping_area, decode_shipping_update, decode_topic,
-            decode_topic_error, decode_wallet_selections, decode_wallet_transfer,
-            decode_x_feed_event, decode_x_post, decode_x_posts_batch, decode_x_selections,
-            decode_x_user_profile, decode_x_user_profiles, encode_shipping_area, encode_topic,
-            is_canonical_solana_address, normalize_wallet_address, validate_decimal_uint_bound,
-            validate_http_or_https_url, validate_https_url, validate_index_code,
-            validate_media_dims, validate_x_posts_limit, validate_x_search_query,
-            validate_x_user_id_num,
+            decode_calendar_event, decode_crypto_etf, decode_economic_calendar,
+            decode_economic_calendar_detail, decode_economic_calendar_range, decode_error_code,
+            decode_fear_and_greed, decode_market_index_quote, decode_market_indices_catalog,
+            decode_news_event, decode_news_item, decode_pentagon_pizza_index, decode_push_event,
+            decode_server_frame, decode_session_state, decode_shipping_area,
+            decode_shipping_update, decode_topic, decode_topic_error, decode_wallet_selections,
+            decode_wallet_transfer, decode_x_feed_event, decode_x_post, decode_x_posts_batch,
+            decode_x_selections, decode_x_user_profile, decode_x_user_profiles,
+            encode_shipping_area, encode_topic, is_canonical_solana_address,
+            normalize_wallet_address, validate_calendar_detail_args, validate_calendar_range,
+            validate_decimal_uint_bound, validate_http_or_https_url, validate_https_url,
+            validate_index_code, validate_media_dims, validate_x_posts_limit,
+            validate_x_search_query, validate_x_user_id_num,
         },
         protocol::{
             DEFAULT_MAX_PENDING_RPCS, DEFAULT_STREAM_CAPACITY, ExternalRpc, KytrixClientConfig,
@@ -474,23 +479,96 @@ fn domain_push_events_and_validation() {
         .is_err()
     );
 
+    let cal_date = wire::CalendarDate {
+        year: 2026,
+        month: 12,
+        day: 19,
+    };
+    let wire_metric = |display: &str, numeric: Option<f64>| wire::CalendarMetricValue {
+        display: display.to_owned(),
+        numeric,
+        unit: Some("%".to_owned()),
+    };
+    let sample_cal_event =
+        |cat: wire::CalendarCategory, pol: wire::CalendarPolarity| wire::CalendarEvent {
+            event_id: "ev-cpi-1".to_owned(),
+            series_id: Some("us-cpi".to_owned()),
+            date: cal_date,
+            seconds_of_day: Some(45_000),
+            country_code: "US".to_owned(),
+            currency: Some("USD".to_owned()),
+            category: cat,
+            name: "CPI".to_owned(),
+            importance: wire::CalendarImportance::High,
+            reference: Some("Nov".to_owned()),
+            actual: Some(wire_metric("3.1%", Some(3.1))),
+            forecast: Some(wire_metric("3.0%", Some(3.0))),
+            previous: Some(wire_metric("2.9%", Some(2.9))),
+            revised_previous: Some(wire_metric("2.8%", Some(2.8))),
+            polarity: pol,
+        };
     let cal = decode_push_event(wire::PushEvent::EconomicCalendar(
         wire::EconomicCalendarSnapshot {
-            events: vec![wire::CalendarEvent {
-                date: wire::CalendarDate {
-                    year: 2026,
-                    month: 12,
-                    day: 19,
-                },
-                seconds_of_day: Some(45_000),
-                country_code: "US".to_owned(),
-                name: "CPI".to_owned(),
-                importance: wire::CalendarImportance::High,
-                reference: Some("Nov".to_owned()),
-                actual: Some("3.1%".to_owned()),
-                forecast: Some("3.0%".to_owned()),
-                previous: Some("2.9%".to_owned()),
-            }],
+            window_start: cal_date,
+            window_end: cal_date,
+            events: vec![
+                sample_cal_event(
+                    wire::CalendarCategory::Unspecified,
+                    wire::CalendarPolarity::Neutral,
+                ),
+                sample_cal_event(
+                    wire::CalendarCategory::CentralBank,
+                    wire::CalendarPolarity::HigherIsStronger,
+                ),
+                sample_cal_event(
+                    wire::CalendarCategory::Inflation,
+                    wire::CalendarPolarity::LowerIsStronger,
+                ),
+                sample_cal_event(
+                    wire::CalendarCategory::Employment,
+                    wire::CalendarPolarity::Neutral,
+                ),
+                sample_cal_event(
+                    wire::CalendarCategory::Growth,
+                    wire::CalendarPolarity::Neutral,
+                ),
+                sample_cal_event(
+                    wire::CalendarCategory::Manufacturing,
+                    wire::CalendarPolarity::Neutral,
+                ),
+                sample_cal_event(
+                    wire::CalendarCategory::Consumer,
+                    wire::CalendarPolarity::Neutral,
+                ),
+                sample_cal_event(
+                    wire::CalendarCategory::Trade,
+                    wire::CalendarPolarity::Neutral,
+                ),
+                sample_cal_event(
+                    wire::CalendarCategory::Housing,
+                    wire::CalendarPolarity::Neutral,
+                ),
+                sample_cal_event(
+                    wire::CalendarCategory::Bonds,
+                    wire::CalendarPolarity::Neutral,
+                ),
+                sample_cal_event(
+                    wire::CalendarCategory::Confidence,
+                    wire::CalendarPolarity::Neutral,
+                ),
+                sample_cal_event(
+                    wire::CalendarCategory::Speech,
+                    wire::CalendarPolarity::Neutral,
+                ),
+                sample_cal_event(
+                    wire::CalendarCategory::Holiday,
+                    wire::CalendarPolarity::Neutral,
+                ),
+                sample_cal_event(
+                    wire::CalendarCategory::Other,
+                    wire::CalendarPolarity::Neutral,
+                ),
+            ],
             updated_at_ms: 1_700_000_000_000,
         },
     ))
@@ -498,11 +576,287 @@ fn domain_push_events_and_validation() {
     let DecodedPushEvent::EconomicCalendar(cal) = cal else {
         panic!("expected calendar");
     };
+    assert_eq!(cal.events.len(), 14);
     assert_eq!(cal.events[0].importance, CalendarImportance::High);
+    assert_eq!(cal.events[1].category, CalendarCategory::CentralBank);
+    assert_eq!(cal.events[2].polarity, CalendarPolarity::LowerIsStronger);
     assert!(
         decode_economic_calendar(wire::EconomicCalendarSnapshot {
+            window_start: cal_date,
+            window_end: cal_date,
             events: Vec::new(),
             updated_at_ms: -5,
+        })
+        .is_err()
+    );
+    assert!(
+        decode_economic_calendar(wire::EconomicCalendarSnapshot {
+            window_start: cal_date,
+            window_end: wire::CalendarDate {
+                year: 2026,
+                month: 12,
+                day: 18,
+            },
+            events: Vec::new(),
+            updated_at_ms: 1_700_000_000_000,
+        })
+        .is_err()
+    );
+
+    let mut bad_cal_ev = sample_cal_event(
+        wire::CalendarCategory::Inflation,
+        wire::CalendarPolarity::Neutral,
+    );
+    bad_cal_ev.actual = Some(wire_metric("3.1%", Some(f64::NAN)));
+    assert!(decode_calendar_event(bad_cal_ev).is_err());
+
+    let mut bad_cal_cur = sample_cal_event(
+        wire::CalendarCategory::Inflation,
+        wire::CalendarPolarity::Neutral,
+    );
+    bad_cal_cur.currency = Some("usd".to_owned());
+    assert!(decode_calendar_event(bad_cal_cur).is_err());
+
+    let mut bad_cal_id = sample_cal_event(
+        wire::CalendarCategory::Inflation,
+        wire::CalendarPolarity::Neutral,
+    );
+    bad_cal_id.event_id = "  ".to_owned();
+    assert!(decode_calendar_event(bad_cal_id).is_err());
+
+    let mut bad_cal_sid = sample_cal_event(
+        wire::CalendarCategory::Inflation,
+        wire::CalendarPolarity::Neutral,
+    );
+    bad_cal_sid.series_id = Some("\n".to_owned());
+    assert!(decode_calendar_event(bad_cal_sid).is_err());
+
+    let mut bad_cal_date = sample_cal_event(
+        wire::CalendarCategory::Inflation,
+        wire::CalendarPolarity::Neutral,
+    );
+    bad_cal_date.date = wire::CalendarDate {
+        year: 2026,
+        month: 2,
+        day: 29,
+    };
+    assert!(decode_calendar_event(bad_cal_date).is_err());
+
+    let mut bad_cal_sec = sample_cal_event(
+        wire::CalendarCategory::Inflation,
+        wire::CalendarPolarity::Neutral,
+    );
+    bad_cal_sec.seconds_of_day = Some(86_400);
+    assert!(decode_calendar_event(bad_cal_sec).is_err());
+
+    let mut bad_cal_cc = sample_cal_event(
+        wire::CalendarCategory::Inflation,
+        wire::CalendarPolarity::Neutral,
+    );
+    bad_cal_cc.country_code = String::new();
+    assert!(decode_calendar_event(bad_cal_cc).is_err());
+
+    let mut bad_cal_name = sample_cal_event(
+        wire::CalendarCategory::Inflation,
+        wire::CalendarPolarity::Neutral,
+    );
+    bad_cal_name.name = String::new();
+    assert!(decode_calendar_event(bad_cal_name).is_err());
+
+    let mut bad_cal_non_ascii_ctrl = sample_cal_event(
+        wire::CalendarCategory::Inflation,
+        wire::CalendarPolarity::Neutral,
+    );
+    bad_cal_non_ascii_ctrl.name = "通胀\u{0007}".to_owned();
+    assert!(decode_calendar_event(bad_cal_non_ascii_ctrl).is_err());
+
+    let mut bad_cal_ref = sample_cal_event(
+        wire::CalendarCategory::Inflation,
+        wire::CalendarPolarity::Neutral,
+    );
+    bad_cal_ref.reference = Some(String::new());
+    assert!(decode_calendar_event(bad_cal_ref).is_err());
+
+    let mut bad_cal_disp = sample_cal_event(
+        wire::CalendarCategory::Inflation,
+        wire::CalendarPolarity::Neutral,
+    );
+    bad_cal_disp.forecast = Some(wire_metric("  ", Some(1.0)));
+    assert!(decode_calendar_event(bad_cal_disp).is_err());
+
+    let mut bad_cal_unit = sample_cal_event(
+        wire::CalendarCategory::Inflation,
+        wire::CalendarPolarity::Neutral,
+    );
+    bad_cal_unit.previous = Some(wire::CalendarMetricValue {
+        display: "1.0".to_owned(),
+        numeric: Some(1.0),
+        unit: Some(" ".to_owned()),
+    });
+    assert!(decode_calendar_event(bad_cal_unit).is_err());
+
+    let decoded_range = decode_economic_calendar_range(wire::EconomicCalendarRange {
+        from: cal_date,
+        to: cal_date,
+        events: vec![sample_cal_event(
+            wire::CalendarCategory::Inflation,
+            wire::CalendarPolarity::LowerIsStronger,
+        )],
+        fetched_at_ms: 1_700_000_000_000,
+    })
+    .unwrap();
+    assert_eq!(decoded_range.events.len(), 1);
+    assert!(
+        decode_economic_calendar_range(wire::EconomicCalendarRange {
+            from: wire::CalendarDate {
+                year: 2026,
+                month: 1,
+                day: 1,
+            },
+            to: wire::CalendarDate {
+                year: 2026,
+                month: 4,
+                day: 5,
+            },
+            events: Vec::new(),
+            fetched_at_ms: 1_700_000_000_000,
+        })
+        .is_err()
+    );
+
+    let decoded_detail = decode_economic_calendar_detail(wire::EconomicCalendarDetail {
+        event_id: "ev-cpi-1".to_owned(),
+        series_id: Some("us-cpi".to_owned()),
+        description: Some("Consumer Price Index".to_owned()),
+        source: Some("BLS".to_owned()),
+        source_url: Some("https://www.bls.gov/cpi/@latest".to_owned()),
+        history: vec![wire::CalendarHistoryPoint {
+            date: cal_date,
+            reference: Some("Nov".to_owned()),
+            actual: Some(wire_metric("3.1%", Some(3.1))),
+            forecast: None,
+            previous: None,
+        }],
+    })
+    .unwrap();
+    assert_eq!(decoded_detail.history.len(), 1);
+    for bad_url in [
+        "javascript:alert(1)",
+        " https://example.com/a",
+        "https://example.com/a ",
+        "https://@example.com/a",
+    ] {
+        assert!(
+            decode_economic_calendar_detail(wire::EconomicCalendarDetail {
+                event_id: "ev-1".to_owned(),
+                series_id: None,
+                description: None,
+                source: None,
+                source_url: Some(bad_url.to_owned()),
+                history: Vec::new(),
+            })
+            .is_err()
+        );
+    }
+    assert!(
+        decode_economic_calendar_detail(wire::EconomicCalendarDetail {
+            event_id: "  ".to_owned(),
+            series_id: None,
+            description: None,
+            source: None,
+            source_url: None,
+            history: Vec::new(),
+        })
+        .is_err()
+    );
+    assert!(
+        decode_economic_calendar_detail(wire::EconomicCalendarDetail {
+            event_id: "ev-1".to_owned(),
+            series_id: Some(String::new()),
+            description: None,
+            source: None,
+            source_url: None,
+            history: Vec::new(),
+        })
+        .is_err()
+    );
+    assert!(
+        decode_economic_calendar_detail(wire::EconomicCalendarDetail {
+            event_id: "ev-1".to_owned(),
+            series_id: None,
+            description: Some(String::new()),
+            source: None,
+            source_url: None,
+            history: Vec::new(),
+        })
+        .is_err()
+    );
+    assert!(
+        decode_economic_calendar_detail(wire::EconomicCalendarDetail {
+            event_id: "ev-1".to_owned(),
+            series_id: None,
+            description: None,
+            source: Some(" ".to_owned()),
+            source_url: None,
+            history: Vec::new(),
+        })
+        .is_err()
+    );
+    assert!(
+        decode_economic_calendar_detail(wire::EconomicCalendarDetail {
+            event_id: "ev-1".to_owned(),
+            series_id: None,
+            description: None,
+            source: None,
+            source_url: None,
+            history: vec![
+                wire::CalendarHistoryPoint {
+                    date: cal_date,
+                    reference: None,
+                    actual: None,
+                    forecast: None,
+                    previous: None,
+                };
+                usize::from(MAX_CALENDAR_HISTORY_LIMIT) + 1
+            ],
+        })
+        .is_err()
+    );
+    assert!(
+        decode_economic_calendar_detail(wire::EconomicCalendarDetail {
+            event_id: "ev-1".to_owned(),
+            series_id: None,
+            description: None,
+            source: None,
+            source_url: None,
+            history: vec![wire::CalendarHistoryPoint {
+                date: wire::CalendarDate {
+                    year: 2026,
+                    month: 2,
+                    day: 29,
+                },
+                reference: None,
+                actual: None,
+                forecast: None,
+                previous: None,
+            }],
+        })
+        .is_err()
+    );
+    assert!(
+        decode_economic_calendar_detail(wire::EconomicCalendarDetail {
+            event_id: "ev-1".to_owned(),
+            series_id: None,
+            description: None,
+            source: None,
+            source_url: None,
+            history: vec![wire::CalendarHistoryPoint {
+                date: cal_date,
+                reference: Some(String::new()),
+                actual: None,
+                forecast: None,
+                previous: None,
+            }],
         })
         .is_err()
     );
@@ -850,6 +1204,10 @@ fn validators_and_rpc_waiter_paths() {
     assert!(!validate_https_url("https://user@example.com/a"));
     assert!(!validate_https_url("not a url"));
     assert!(validate_http_or_https_url("http://example.com/a"));
+    assert!(validate_http_or_https_url("https://example.com/@user"));
+    assert!(!validate_http_or_https_url(" https://example.com/a"));
+    assert!(!validate_http_or_https_url("https://example.com/a "));
+    assert!(!validate_http_or_https_url("https://@example.com/a"));
     assert!(!validate_http_or_https_url(&format!(
         "https://example.com/{}",
         "a".repeat(2100)
@@ -964,6 +1322,119 @@ fn validators_and_rpc_waiter_paths() {
     let (tx, rx) = oneshot::channel();
     ExternalRpc::GetXPosts(Some(10), Some(20), tx).fail(RpcFailure::Rejected(KytrixError::Closed));
     assert_eq!(rx.blocking_recv().unwrap(), Err(KytrixError::Closed));
+
+    let d1 = CalendarDate {
+        year: 2026,
+        month: 3,
+        day: 1,
+    };
+    let d2 = CalendarDate {
+        year: 2026,
+        month: 3,
+        day: 7,
+    };
+    assert!(validate_calendar_range(d1, d2).is_ok());
+    assert!(
+        validate_calendar_range(
+            CalendarDate {
+                year: 2026,
+                month: 2,
+                day: 29,
+            },
+            d2
+        )
+        .is_err()
+    );
+    assert!(validate_calendar_range(d2, d1).is_err());
+    assert!(
+        validate_calendar_range(
+            CalendarDate {
+                year: 2026,
+                month: 1,
+                day: 1,
+            },
+            CalendarDate {
+                year: 2026,
+                month: 4,
+                day: 5,
+            }
+        )
+        .is_err()
+    );
+
+    assert!(validate_calendar_detail_args(" ev-1 ", Some(" ser-1 "), Some(36)).is_ok());
+    assert!(validate_calendar_detail_args("   ", None, None).is_err());
+    assert!(validate_calendar_detail_args("ev-1", Some("  "), None).is_err());
+    assert!(validate_calendar_detail_args("ev-1", None, Some(0)).is_err());
+    assert!(
+        validate_calendar_detail_args("ev-1", None, Some(MAX_CALENDAR_HISTORY_LIMIT + 1)).is_err()
+    );
+
+    let (tx, rx) = oneshot::channel();
+    ExternalRpc::GetEconomicCalendarRange {
+        from: d1,
+        to: d2,
+        reply: tx,
+    }
+    .fail(RpcFailure::Rejected(KytrixError::Timeout));
+    assert_eq!(rx.blocking_recv().unwrap(), Err(KytrixError::Timeout));
+
+    let (tx, rx) = oneshot::channel();
+    let (_, w) = ExternalRpc::GetEconomicCalendarRange {
+        from: d1,
+        to: d2,
+        reply: tx,
+    }
+    .into_wire_and_waiter(5, &mut buf)
+    .unwrap();
+    w.resolve(Ok(wire::ResponsePayload::EconomicCalendarRange(
+        wire::EconomicCalendarRange {
+            from: wire::CalendarDate {
+                year: 2026,
+                month: 3,
+                day: 1,
+            },
+            to: wire::CalendarDate {
+                year: 2026,
+                month: 3,
+                day: 7,
+            },
+            events: Vec::new(),
+            fetched_at_ms: 1_700_000_000_000,
+        },
+    )));
+    assert_eq!(rx.blocking_recv().unwrap().unwrap().from, d1);
+
+    let (tx, rx) = oneshot::channel();
+    ExternalRpc::GetEconomicCalendarDetail {
+        event_id: SmolStr::new_static("ev-1"),
+        series_id: Some(SmolStr::new_static("ser-1")),
+        history_limit: Some(12),
+        reply: tx,
+    }
+    .fail(RpcFailure::Rejected(KytrixError::NotFound));
+    assert_eq!(rx.blocking_recv().unwrap(), Err(KytrixError::NotFound));
+
+    let (tx, rx) = oneshot::channel();
+    let (_, w) = ExternalRpc::GetEconomicCalendarDetail {
+        event_id: SmolStr::new_static("ev-1"),
+        series_id: None,
+        history_limit: None,
+        reply: tx,
+    }
+    .into_wire_and_waiter(6, &mut buf)
+    .unwrap();
+    w.resolve(Ok(wire::ResponsePayload::EconomicCalendarDetail(
+        wire::EconomicCalendarDetail {
+            event_id: "ev-1".to_owned(),
+            series_id: None,
+            description: None,
+            source: None,
+            source_url: None,
+            history: Vec::new(),
+        },
+    )));
+    assert_eq!(rx.blocking_recv().unwrap().unwrap().event_id, "ev-1");
 }
 
 proptest! {

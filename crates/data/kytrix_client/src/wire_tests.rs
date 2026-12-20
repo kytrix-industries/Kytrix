@@ -6,11 +6,16 @@ use crate::wire::{
         encode_server_frame_into,
     },
     schema::{
-        AccountIdentity, CalendarDate, CalendarEvent, CalendarImportance, ClientFrame,
-        ClientRequest, CryptoEtfSnapshot, DisconnectReason, EconomicCalendarSnapshot, ErrorCode,
-        EtfAsset, EtfAssetTable, EtfFlowRow, FearAndGreedPoint, FearAndGreedSnapshot,
-        LinkedIdentity, LocalizedLabel, MAX_AMOUNT_STR_LEN, MAX_AUTH_TOKEN_LEN,
-        MAX_CALENDAR_EVENTS, MAX_CLIENT_WS_FRAME_BYTES, MAX_DISPLAY_HANDLE_LEN,
+        AccountIdentity, CalendarCategory, CalendarDate, CalendarEvent, CalendarHistoryPoint,
+        CalendarImportance, CalendarMetricValue, CalendarPolarity, ClientFrame, ClientRequest,
+        CryptoEtfSnapshot, DisconnectReason, EconomicCalendarDetail, EconomicCalendarRange,
+        EconomicCalendarSnapshot, ErrorCode, EtfAsset, EtfAssetTable, EtfFlowRow,
+        FearAndGreedPoint, FearAndGreedSnapshot, LinkedIdentity, LocalizedLabel,
+        MAX_AMOUNT_STR_LEN, MAX_AUTH_TOKEN_LEN, MAX_CALENDAR_COUNTRY_LEN,
+        MAX_CALENDAR_CURRENCY_LEN, MAX_CALENDAR_DESC_LEN, MAX_CALENDAR_EVENTS,
+        MAX_CALENDAR_HISTORY_LIMIT, MAX_CALENDAR_ID_LEN, MAX_CALENDAR_METRIC_LEN,
+        MAX_CALENDAR_NAME_LEN, MAX_CALENDAR_REF_LEN, MAX_CALENDAR_SOURCE_LEN,
+        MAX_CALENDAR_UNIT_LEN, MAX_CLIENT_WS_FRAME_BYTES, MAX_DISPLAY_HANDLE_LEN,
         MAX_DISPLAY_NAME_LEN, MAX_ETF_ASSETS, MAX_ETF_ROWS, MAX_ETF_TICKERS, MAX_EVENT_ID_LEN,
         MAX_INDEX_CATEGORIES, MAX_INDEX_DEFINITIONS, MAX_LINKED_IDENTITIES, MAX_NEWS_CHANNEL_LEN,
         MAX_NEWS_CONTENT_LEN, MAX_NEWS_ID_LEN, MAX_NEWS_SNAPSHOT, MAX_NEWS_TITLE_LEN,
@@ -26,7 +31,7 @@ use crate::wire::{
         ShippingPosition, ShippingShip, ShippingUpdate, Topic, WalletChain, WalletSelection,
         WalletTransfer, WireError, XFeedEvent, XMedia, XPost, XPostContent, XPostReference,
         XPostsBatch, XRepostedPost, XSelection, XSelectionStatus, XTextSegment, XUserProfile,
-        validate_server_frame_bounds,
+        is_valid_calendar_date, validate_server_frame_bounds,
     },
 };
 
@@ -83,6 +88,59 @@ fn valid_news_item() -> NewsItem {
         content: "Body".to_owned(),
         url: Some("https://t.me/chan/1".to_owned()),
         published_at_ms: 1_750_000_000_000,
+    }
+}
+
+fn valid_calendar_metric() -> CalendarMetricValue {
+    CalendarMetricValue {
+        display: "2.8%".to_owned(),
+        numeric: Some(2.8),
+        unit: Some("%".to_owned()),
+    }
+}
+
+fn valid_calendar_event() -> CalendarEvent {
+    CalendarEvent {
+        event_id: "ev-cpi-1".to_owned(),
+        series_id: Some("us-cpi".to_owned()),
+        date: CalendarDate {
+            year: 2026,
+            month: 12,
+            day: 19,
+        },
+        seconds_of_day: Some(45_000),
+        country_code: "US".to_owned(),
+        currency: Some("USD".to_owned()),
+        category: CalendarCategory::Inflation,
+        name: "Core CPI".to_owned(),
+        importance: CalendarImportance::High,
+        reference: Some("Nov".to_owned()),
+        actual: Some(valid_calendar_metric()),
+        forecast: Some(valid_calendar_metric()),
+        previous: Some(valid_calendar_metric()),
+        revised_previous: None,
+        polarity: CalendarPolarity::LowerIsStronger,
+    }
+}
+
+fn valid_calendar_detail() -> EconomicCalendarDetail {
+    EconomicCalendarDetail {
+        event_id: "ev-cpi-1".to_owned(),
+        series_id: Some("us-cpi".to_owned()),
+        description: Some("Consumer Price Index".to_owned()),
+        source: Some("BLS".to_owned()),
+        source_url: Some("https://www.bls.gov/cpi/".to_owned()),
+        history: vec![CalendarHistoryPoint {
+            date: CalendarDate {
+                year: 2026,
+                month: 11,
+                day: 15,
+            },
+            reference: Some("Oct".to_owned()),
+            actual: Some(valid_calendar_metric()),
+            forecast: Some(valid_calendar_metric()),
+            previous: Some(valid_calendar_metric()),
+        }],
     }
 }
 
@@ -356,6 +414,136 @@ fn client_and_server_codec_validation_dedup_and_size_checks() {
         }
         .validate_bounds(),
         Err(WireError::LimitExceeded("address"))
+    );
+
+    let d1 = CalendarDate {
+        year: 2026,
+        month: 1,
+        day: 1,
+    };
+    let d93 = CalendarDate {
+        year: 2026,
+        month: 4,
+        day: 4,
+    };
+    let d94 = CalendarDate {
+        year: 2026,
+        month: 4,
+        day: 5,
+    };
+    assert!(
+        ClientFrame {
+            id: 1,
+            request: ClientRequest::GetEconomicCalendarRange { from: d1, to: d93 },
+        }
+        .validate_bounds()
+        .is_ok()
+    );
+    assert_eq!(
+        ClientFrame {
+            id: 1,
+            request: ClientRequest::GetEconomicCalendarRange {
+                from: CalendarDate {
+                    year: 2026,
+                    month: 2,
+                    day: 29
+                },
+                to: d93,
+            },
+        }
+        .validate_bounds(),
+        Err(WireError::InvalidField("from"))
+    );
+    assert_eq!(
+        ClientFrame {
+            id: 1,
+            request: ClientRequest::GetEconomicCalendarRange {
+                from: d1,
+                to: CalendarDate {
+                    year: 2026,
+                    month: 4,
+                    day: 31
+                },
+            },
+        }
+        .validate_bounds(),
+        Err(WireError::InvalidField("to"))
+    );
+    assert_eq!(
+        ClientFrame {
+            id: 1,
+            request: ClientRequest::GetEconomicCalendarRange { from: d93, to: d1 },
+        }
+        .validate_bounds(),
+        Err(WireError::InvalidField("to"))
+    );
+    assert_eq!(
+        ClientFrame {
+            id: 1,
+            request: ClientRequest::GetEconomicCalendarRange { from: d1, to: d94 },
+        }
+        .validate_bounds(),
+        Err(WireError::LimitExceeded("range"))
+    );
+    assert!(
+        ClientFrame {
+            id: 1,
+            request: ClientRequest::GetEconomicCalendarDetail {
+                event_id: "ev-1".to_owned(),
+                series_id: Some("ser-1".to_owned()),
+                history_limit: Some(MAX_CALENDAR_HISTORY_LIMIT),
+            },
+        }
+        .validate_bounds()
+        .is_ok()
+    );
+    assert_eq!(
+        ClientFrame {
+            id: 1,
+            request: ClientRequest::GetEconomicCalendarDetail {
+                event_id: "   ".to_owned(),
+                series_id: None,
+                history_limit: None,
+            },
+        }
+        .validate_bounds(),
+        Err(WireError::InvalidField("event_id"))
+    );
+    assert_eq!(
+        ClientFrame {
+            id: 1,
+            request: ClientRequest::GetEconomicCalendarDetail {
+                event_id: "ev-1".to_owned(),
+                series_id: Some("s".repeat(MAX_CALENDAR_ID_LEN + 1)),
+                history_limit: None,
+            },
+        }
+        .validate_bounds(),
+        Err(WireError::LimitExceeded("series_id"))
+    );
+    assert_eq!(
+        ClientFrame {
+            id: 1,
+            request: ClientRequest::GetEconomicCalendarDetail {
+                event_id: "ev-1".to_owned(),
+                series_id: None,
+                history_limit: Some(0),
+            },
+        }
+        .validate_bounds(),
+        Err(WireError::InvalidField("history_limit"))
+    );
+    assert_eq!(
+        ClientFrame {
+            id: 1,
+            request: ClientRequest::GetEconomicCalendarDetail {
+                event_id: "ev-1".to_owned(),
+                series_id: None,
+                history_limit: Some(MAX_CALENDAR_HISTORY_LIMIT + 1),
+            },
+        }
+        .validate_bounds(),
+        Err(WireError::LimitExceeded("history_limit"))
     );
 
     let oversized_client = vec![0u8; MAX_CLIENT_WS_FRAME_BYTES + 1];
@@ -895,100 +1083,331 @@ fn push_event_bounds_cover_all_ten_domains() {
         Err(WireError::InvalidField("total"))
     );
 
+    let cal_date = CalendarDate {
+        year: 2026,
+        month: 12,
+        day: 19,
+    };
     assert_eq!(
         validate_server_frame_bounds(&ServerFrame::Push(PushEvent::EconomicCalendar(
             EconomicCalendarSnapshot {
-                events: vec![
-                    CalendarEvent {
-                        date: CalendarDate {
-                            year: 2026,
-                            month: 12,
-                            day: 19,
-                        },
-                        seconds_of_day: None,
-                        country_code: "US".to_owned(),
-                        name: "CPI".to_owned(),
-                        importance: CalendarImportance::High,
-                        reference: None,
-                        actual: None,
-                        forecast: None,
-                        previous: None,
-                    };
-                    MAX_CALENDAR_EVENTS + 1
-                ],
+                window_start: cal_date,
+                window_end: cal_date,
+                events: vec![valid_calendar_event(); MAX_CALENDAR_EVENTS + 1],
                 updated_at_ms: 1,
             }
         ))),
         Err(WireError::LimitExceeded("events"))
     );
+    let mut bad_ev = valid_calendar_event();
+    bad_ev.seconds_of_day = Some(86_400);
     assert_eq!(
         validate_server_frame_bounds(&ServerFrame::Push(PushEvent::EconomicCalendar(
             EconomicCalendarSnapshot {
-                events: vec![CalendarEvent {
-                    date: CalendarDate {
-                        year: 2026,
-                        month: 12,
-                        day: 19,
-                    },
-                    seconds_of_day: Some(86_400),
-                    country_code: "US".to_owned(),
-                    name: "CPI".to_owned(),
-                    importance: CalendarImportance::High,
-                    reference: None,
-                    actual: None,
-                    forecast: None,
-                    previous: None,
-                }],
+                window_start: cal_date,
+                window_end: cal_date,
+                events: vec![bad_ev],
                 updated_at_ms: 1,
             }
         ))),
         Err(WireError::InvalidField("seconds_of_day"))
     );
+    let mut bad_ev = valid_calendar_event();
+    bad_ev.country_code.clear();
     assert_eq!(
         validate_server_frame_bounds(&ServerFrame::Push(PushEvent::EconomicCalendar(
             EconomicCalendarSnapshot {
-                events: vec![CalendarEvent {
-                    date: CalendarDate {
-                        year: 2026,
-                        month: 12,
-                        day: 19,
-                    },
-                    seconds_of_day: None,
-                    country_code: String::new(),
-                    name: "CPI".to_owned(),
-                    importance: CalendarImportance::High,
-                    reference: None,
-                    actual: None,
-                    forecast: None,
-                    previous: None,
-                }],
+                window_start: cal_date,
+                window_end: cal_date,
+                events: vec![bad_ev],
                 updated_at_ms: 1,
             }
         ))),
         Err(WireError::InvalidField("country_code"))
     );
+    let mut bad_ev = valid_calendar_event();
+    bad_ev.name.clear();
     assert_eq!(
         validate_server_frame_bounds(&ServerFrame::Push(PushEvent::EconomicCalendar(
             EconomicCalendarSnapshot {
-                events: vec![CalendarEvent {
-                    date: CalendarDate {
-                        year: 2026,
-                        month: 12,
-                        day: 19,
-                    },
-                    seconds_of_day: None,
-                    country_code: "US".to_owned(),
-                    name: String::new(),
-                    importance: CalendarImportance::High,
-                    reference: None,
-                    actual: None,
-                    forecast: None,
-                    previous: None,
-                }],
+                window_start: cal_date,
+                window_end: cal_date,
+                events: vec![bad_ev],
                 updated_at_ms: 1,
             }
         ))),
         Err(WireError::InvalidField("name"))
+    );
+    let mut bad_ev = valid_calendar_event();
+    bad_ev.event_id = "e".repeat(MAX_CALENDAR_ID_LEN + 1);
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::EconomicCalendar(
+            EconomicCalendarSnapshot {
+                window_start: cal_date,
+                window_end: cal_date,
+                events: vec![bad_ev],
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::LimitExceeded("event_id"))
+    );
+    let mut bad_ev = valid_calendar_event();
+    bad_ev.currency = Some("usd".to_owned());
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::EconomicCalendar(
+            EconomicCalendarSnapshot {
+                window_start: cal_date,
+                window_end: cal_date,
+                events: vec![bad_ev],
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::InvalidField("currency"))
+    );
+    let mut bad_ev = valid_calendar_event();
+    bad_ev.currency = Some("U".repeat(MAX_CALENDAR_CURRENCY_LEN + 1));
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::EconomicCalendar(
+            EconomicCalendarSnapshot {
+                window_start: cal_date,
+                window_end: cal_date,
+                events: vec![bad_ev],
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::LimitExceeded("currency"))
+    );
+    let mut bad_ev = valid_calendar_event();
+    bad_ev.country_code = "C".repeat(MAX_CALENDAR_COUNTRY_LEN + 1);
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::EconomicCalendar(
+            EconomicCalendarSnapshot {
+                window_start: cal_date,
+                window_end: cal_date,
+                events: vec![bad_ev],
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::LimitExceeded("country_code"))
+    );
+    let mut bad_ev = valid_calendar_event();
+    bad_ev.name = "美国通胀\u{0007}".to_owned();
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::EconomicCalendar(
+            EconomicCalendarSnapshot {
+                window_start: cal_date,
+                window_end: cal_date,
+                events: vec![bad_ev],
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::InvalidField("name"))
+    );
+    let mut bad_ev = valid_calendar_event();
+    bad_ev.name = "N".repeat(MAX_CALENDAR_NAME_LEN + 1);
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::EconomicCalendar(
+            EconomicCalendarSnapshot {
+                window_start: cal_date,
+                window_end: cal_date,
+                events: vec![bad_ev],
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::LimitExceeded("name"))
+    );
+    let mut bad_ev = valid_calendar_event();
+    bad_ev.reference = Some("R".repeat(MAX_CALENDAR_REF_LEN + 1));
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::EconomicCalendar(
+            EconomicCalendarSnapshot {
+                window_start: cal_date,
+                window_end: cal_date,
+                events: vec![bad_ev],
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::LimitExceeded("reference"))
+    );
+    let mut bad_ev = valid_calendar_event();
+    bad_ev.actual = Some(CalendarMetricValue {
+        display: "2.8%".to_owned(),
+        numeric: Some(f64::NAN),
+        unit: None,
+    });
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::EconomicCalendar(
+            EconomicCalendarSnapshot {
+                window_start: cal_date,
+                window_end: cal_date,
+                events: vec![bad_ev],
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::InvalidField("numeric"))
+    );
+    let mut bad_ev = valid_calendar_event();
+    bad_ev.forecast = Some(CalendarMetricValue {
+        display: "D".repeat(MAX_CALENDAR_METRIC_LEN + 1),
+        numeric: None,
+        unit: None,
+    });
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::EconomicCalendar(
+            EconomicCalendarSnapshot {
+                window_start: cal_date,
+                window_end: cal_date,
+                events: vec![bad_ev],
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::LimitExceeded("display"))
+    );
+    let mut bad_ev = valid_calendar_event();
+    bad_ev.revised_previous = Some(CalendarMetricValue {
+        display: "2.5%".to_owned(),
+        numeric: Some(2.5),
+        unit: Some("U".repeat(MAX_CALENDAR_UNIT_LEN + 1)),
+    });
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::EconomicCalendar(
+            EconomicCalendarSnapshot {
+                window_start: cal_date,
+                window_end: cal_date,
+                events: vec![bad_ev],
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::LimitExceeded("unit"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::EconomicCalendar(
+            EconomicCalendarSnapshot {
+                window_start: cal_date,
+                window_end: CalendarDate {
+                    year: 2026,
+                    month: 12,
+                    day: 18
+                },
+                events: vec![],
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::InvalidField("window_end"))
+    );
+
+    assert!(
+        validate_server_frame_bounds(&ServerFrame::Response {
+            id: 20,
+            result: Ok(ResponsePayload::EconomicCalendarRange(
+                EconomicCalendarRange {
+                    from: cal_date,
+                    to: cal_date,
+                    events: vec![valid_calendar_event()],
+                    fetched_at_ms: 1,
+                }
+            )),
+        })
+        .is_ok()
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Response {
+            id: 20,
+            result: Ok(ResponsePayload::EconomicCalendarRange(
+                EconomicCalendarRange {
+                    from: CalendarDate {
+                        year: 2026,
+                        month: 1,
+                        day: 1
+                    },
+                    to: CalendarDate {
+                        year: 2026,
+                        month: 4,
+                        day: 5
+                    },
+                    events: vec![],
+                    fetched_at_ms: 1,
+                }
+            )),
+        }),
+        Err(WireError::LimitExceeded("range"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Response {
+            id: 20,
+            result: Ok(ResponsePayload::EconomicCalendarRange(
+                EconomicCalendarRange {
+                    from: cal_date,
+                    to: cal_date,
+                    events: vec![],
+                    fetched_at_ms: 0,
+                }
+            )),
+        }),
+        Err(WireError::InvalidField("fetched_at_ms"))
+    );
+
+    assert!(
+        validate_server_frame_bounds(&ServerFrame::Response {
+            id: 21,
+            result: Ok(ResponsePayload::EconomicCalendarDetail(
+                valid_calendar_detail()
+            )),
+        })
+        .is_ok()
+    );
+    for bad_url in [
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "https://user:pass@example.com/cpi",
+        "ftp://example.com/cpi",
+    ] {
+        let mut bad_detail = valid_calendar_detail();
+        bad_detail.source_url = Some(bad_url.to_owned());
+        assert_eq!(
+            validate_server_frame_bounds(&ServerFrame::Response {
+                id: 21,
+                result: Ok(ResponsePayload::EconomicCalendarDetail(bad_detail)),
+            }),
+            Err(WireError::InvalidField("source_url"))
+        );
+    }
+    let mut bad_detail = valid_calendar_detail();
+    bad_detail.source_url = Some(format!("https://example.com/{}", "a".repeat(MAX_URL_LEN)));
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Response {
+            id: 21,
+            result: Ok(ResponsePayload::EconomicCalendarDetail(bad_detail)),
+        }),
+        Err(WireError::LimitExceeded("source_url"))
+    );
+    let mut bad_detail = valid_calendar_detail();
+    bad_detail.description = Some("d".repeat(MAX_CALENDAR_DESC_LEN + 1));
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Response {
+            id: 21,
+            result: Ok(ResponsePayload::EconomicCalendarDetail(bad_detail)),
+        }),
+        Err(WireError::LimitExceeded("description"))
+    );
+    let mut bad_detail = valid_calendar_detail();
+    bad_detail.source = Some("s".repeat(MAX_CALENDAR_SOURCE_LEN + 1));
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Response {
+            id: 21,
+            result: Ok(ResponsePayload::EconomicCalendarDetail(bad_detail)),
+        }),
+        Err(WireError::LimitExceeded("source"))
+    );
+    let mut bad_detail = valid_calendar_detail();
+    let sample_pt = bad_detail.history[0].clone();
+    bad_detail.history = vec![sample_pt; usize::from(MAX_CALENDAR_HISTORY_LIMIT) + 1];
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Response {
+            id: 21,
+            result: Ok(ResponsePayload::EconomicCalendarDetail(bad_detail)),
+        }),
+        Err(WireError::LimitExceeded("history"))
     );
 
     assert_eq!(
@@ -1545,30 +1964,42 @@ fn push_event_bounds_cover_all_ten_domains() {
     assert_eq!(
         validate_server_frame_bounds(&ServerFrame::Push(PushEvent::EconomicCalendar(
             EconomicCalendarSnapshot {
+                window_start: CalendarDate {
+                    year: 2026,
+                    month: 1,
+                    day: 1,
+                },
+                window_end: CalendarDate {
+                    year: 2026,
+                    month: 1,
+                    day: 1,
+                },
                 events: vec![],
                 updated_at_ms: 0,
             }
         ))),
         Err(WireError::InvalidField("updated_at_ms"))
     );
+    let mut bad_date_ev = valid_calendar_event();
+    bad_date_ev.date = CalendarDate {
+        year: 2026,
+        month: 0,
+        day: 1,
+    };
     assert_eq!(
         validate_server_frame_bounds(&ServerFrame::Push(PushEvent::EconomicCalendar(
             EconomicCalendarSnapshot {
-                events: vec![CalendarEvent {
-                    date: CalendarDate {
-                        year: 2026,
-                        month: 0,
-                        day: 1,
-                    },
-                    seconds_of_day: None,
-                    country_code: "US".to_owned(),
-                    name: "CPI".to_owned(),
-                    importance: CalendarImportance::Low,
-                    reference: None,
-                    actual: None,
-                    forecast: None,
-                    previous: None,
-                }],
+                window_start: CalendarDate {
+                    year: 2026,
+                    month: 1,
+                    day: 1,
+                },
+                window_end: CalendarDate {
+                    year: 2026,
+                    month: 1,
+                    day: 1,
+                },
+                events: vec![bad_date_ev],
                 updated_at_ms: 1,
             }
         ))),
@@ -1896,24 +2327,53 @@ fn push_event_bounds_cover_all_ten_domains() {
         assets: vec![],
         updated_at_ms: 1,
     });
-    assert_truncated_prefixes(&CalendarEvent {
-        date: CalendarDate {
+    assert_truncated_prefixes(&valid_calendar_metric());
+    assert_truncated_prefixes(&valid_calendar_event());
+    assert_truncated_prefixes(&EconomicCalendarSnapshot {
+        window_start: CalendarDate {
             year: 2026,
             month: 12,
             day: 19,
         },
-        seconds_of_day: Some(10),
-        country_code: "US".to_owned(),
-        name: "CPI".to_owned(),
-        importance: CalendarImportance::High,
-        reference: Some("r".to_owned()),
-        actual: Some("a".to_owned()),
-        forecast: Some("f".to_owned()),
-        previous: Some("p".to_owned()),
-    });
-    assert_truncated_prefixes(&EconomicCalendarSnapshot {
+        window_end: CalendarDate {
+            year: 2026,
+            month: 12,
+            day: 25,
+        },
         events: vec![],
         updated_at_ms: 1,
+    });
+    assert_truncated_prefixes(&EconomicCalendarRange {
+        from: CalendarDate {
+            year: 2026,
+            month: 12,
+            day: 1,
+        },
+        to: CalendarDate {
+            year: 2026,
+            month: 12,
+            day: 7,
+        },
+        events: vec![valid_calendar_event()],
+        fetched_at_ms: 1,
+    });
+    assert_truncated_prefixes(&valid_calendar_detail());
+    assert_truncated_prefixes(&ClientRequest::GetEconomicCalendarRange {
+        from: CalendarDate {
+            year: 2026,
+            month: 12,
+            day: 1,
+        },
+        to: CalendarDate {
+            year: 2026,
+            month: 12,
+            day: 7,
+        },
+    });
+    assert_truncated_prefixes(&ClientRequest::GetEconomicCalendarDetail {
+        event_id: "ev-1".to_owned(),
+        series_id: Some("ser-1".to_owned()),
+        history_limit: Some(36),
     });
     assert_truncated_prefixes(&FearAndGreedPoint {
         date: CalendarDate {
@@ -2025,6 +2485,8 @@ fn push_event_bounds_cover_all_ten_domains() {
     assert!(buf.decode::<NewsSource>(&[]).is_err());
     assert!(buf.decode::<EtfAsset>(&[]).is_err());
     assert!(buf.decode::<CalendarImportance>(&[]).is_err());
+    assert!(buf.decode::<CalendarCategory>(&[]).is_err());
+    assert!(buf.decode::<CalendarPolarity>(&[]).is_err());
     assert!(buf.decode::<XSelectionStatus>(&[]).is_err());
 }
 
@@ -2076,10 +2538,11 @@ proptest! {
 
     #[test]
     fn fear_and_greed_bounds_match_contract(score in 0u8..=150u8, month in 0u8..=15u8, day in 0u8..=35u8) {
+        let date = CalendarDate { year: 2026, month, day };
         let frame = ServerFrame::Push(PushEvent::FearAndGreed(FearAndGreedSnapshot {
             current: score,
             yesterday: Some(FearAndGreedPoint {
-                date: CalendarDate { year: 2026, month, day },
+                date,
                 score,
             }),
             last_week: None,
@@ -2089,7 +2552,15 @@ proptest! {
             yearly_low: None,
             updated_at_ms: 1_750_000_000_000,
         }));
-        let valid = score <= 100 && (1..=12).contains(&month) && (1..=31).contains(&day);
+        let valid = score <= 100 && is_valid_calendar_date(date);
         prop_assert_eq!(validate_server_frame_bounds(&frame).is_ok(), valid);
+    }
+
+    #[test]
+    fn calendar_date_leap_year_and_range_span_contract(year in 1968i16..=2102i16, day in 28u8..=30u8) {
+        let feb = CalendarDate { year, month: 2, day };
+        let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+        let expected = (1970..=2100).contains(&year) && (day == 28 || (day == 29 && is_leap));
+        prop_assert_eq!(is_valid_calendar_date(feb), expected);
     }
 }

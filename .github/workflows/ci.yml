@@ -254,7 +254,7 @@ jobs:
           workspaces: "."
           key: ci-${{ matrix.job }}-perf
 
-      - name: Performance redline gate (perf-gate profile, all 12 packages)
+      - name: Performance redline gate (perf-gate profile, all 13 packages)
         env:
           AWS_LC_SYS_PREBUILT_NASM: ${{ matrix.job == 'windows-x64' && '1' || '0' }}
         run: cargo xtask perf-gate

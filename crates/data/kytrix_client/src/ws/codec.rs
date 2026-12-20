@@ -4,14 +4,15 @@ use data_core::{
 };
 use kytrix_model::{
     domains::{
-        CalendarDate, CalendarEvent, CalendarImportance, CryptoEtfSnapshot,
-        EconomicCalendarSnapshot, EtfAsset, EtfAssetTable, EtfFlowRow, FearAndGreedPoint,
-        FearAndGreedSnapshot, LocalizedLabel, MarketIndexCategory, MarketIndexDefinition,
-        MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, NewsSource,
-        PentagonPizzaIndexSnapshot, ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate,
-        WalletChain, WalletSelection, WalletTransfer, XFeedEvent, XMedia, XPost, XPostContent,
-        XPostReference, XPostsBatch, XRepostedPost, XSelection, XSelectionStatus, XTextSegment,
-        XUserProfile, compare_wallet_selections,
+        CalendarCategory, CalendarDate, CalendarEvent, CalendarHistoryPoint, CalendarImportance,
+        CalendarMetricValue, CalendarPolarity, CryptoEtfSnapshot, EconomicCalendarDetail,
+        EconomicCalendarRange, EconomicCalendarSnapshot, EtfAsset, EtfAssetTable, EtfFlowRow,
+        FearAndGreedPoint, FearAndGreedSnapshot, LocalizedLabel, MarketIndexCategory,
+        MarketIndexDefinition, MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem,
+        NewsKind, NewsSource, PentagonPizzaIndexSnapshot, ShippingArea, ShippingPosition,
+        ShippingShip, ShippingUpdate, WalletChain, WalletSelection, WalletTransfer, XFeedEvent,
+        XMedia, XPost, XPostContent, XPostReference, XPostsBatch, XRepostedPost, XSelection,
+        XSelectionStatus, XTextSegment, XUserProfile, compare_wallet_selections,
     },
     error::{KytrixError, MutationUnknown},
     session::{
@@ -26,8 +27,12 @@ use crate::{
     wire::{
         codec::decode_server_frame_with,
         schema::{
-            self as wire, MAX_NONCE_LEN, MAX_TOPIC_CODE_LEN, MAX_X_POSTS_LIMIT,
-            MAX_X_SEARCH_QUERY_LEN, WireError,
+            self as wire, MAX_CALENDAR_COUNTRY_LEN, MAX_CALENDAR_CURRENCY_LEN,
+            MAX_CALENDAR_DESC_LEN, MAX_CALENDAR_HISTORY_LIMIT, MAX_CALENDAR_ID_LEN,
+            MAX_CALENDAR_METRIC_LEN, MAX_CALENDAR_NAME_LEN, MAX_CALENDAR_RANGE_DAYS,
+            MAX_CALENDAR_REF_LEN, MAX_CALENDAR_SOURCE_LEN, MAX_CALENDAR_UNIT_LEN, MAX_NONCE_LEN,
+            MAX_TOPIC_CODE_LEN, MAX_X_POSTS_LIMIT, MAX_X_SEARCH_QUERY_LEN, WireError,
+            calendar_days_between, is_valid_calendar_date,
         },
     },
     ws::protocol::{RpcFailure, SubscriptionTopic},
@@ -304,6 +309,14 @@ fn decode_calendar_date(date: wire::CalendarDate) -> CalendarDate {
     }
 }
 
+pub(crate) fn encode_calendar_date(date: CalendarDate) -> wire::CalendarDate {
+    wire::CalendarDate {
+        year: date.year,
+        month: date.month,
+        day: date.day,
+    }
+}
+
 fn decode_localized_label(label: wire::LocalizedLabel) -> LocalizedLabel {
     LocalizedLabel {
         en: SmolStr::new(label.en),
@@ -442,31 +455,244 @@ pub fn decode_crypto_etf(
     })
 }
 
+fn decode_calendar_category(category: wire::CalendarCategory) -> CalendarCategory {
+    match category {
+        wire::CalendarCategory::Unspecified => CalendarCategory::Unspecified,
+        wire::CalendarCategory::CentralBank => CalendarCategory::CentralBank,
+        wire::CalendarCategory::Inflation => CalendarCategory::Inflation,
+        wire::CalendarCategory::Employment => CalendarCategory::Employment,
+        wire::CalendarCategory::Growth => CalendarCategory::Growth,
+        wire::CalendarCategory::Manufacturing => CalendarCategory::Manufacturing,
+        wire::CalendarCategory::Consumer => CalendarCategory::Consumer,
+        wire::CalendarCategory::Trade => CalendarCategory::Trade,
+        wire::CalendarCategory::Housing => CalendarCategory::Housing,
+        wire::CalendarCategory::Bonds => CalendarCategory::Bonds,
+        wire::CalendarCategory::Confidence => CalendarCategory::Confidence,
+        wire::CalendarCategory::Speech => CalendarCategory::Speech,
+        wire::CalendarCategory::Holiday => CalendarCategory::Holiday,
+        wire::CalendarCategory::Other => CalendarCategory::Other,
+    }
+}
+
+fn decode_calendar_importance(importance: wire::CalendarImportance) -> CalendarImportance {
+    match importance {
+        wire::CalendarImportance::Unspecified => CalendarImportance::Unspecified,
+        wire::CalendarImportance::Low => CalendarImportance::Low,
+        wire::CalendarImportance::Medium => CalendarImportance::Medium,
+        wire::CalendarImportance::High => CalendarImportance::High,
+    }
+}
+
+fn decode_calendar_polarity(polarity: wire::CalendarPolarity) -> CalendarPolarity {
+    match polarity {
+        wire::CalendarPolarity::Neutral => CalendarPolarity::Neutral,
+        wire::CalendarPolarity::HigherIsStronger => CalendarPolarity::HigherIsStronger,
+        wire::CalendarPolarity::LowerIsStronger => CalendarPolarity::LowerIsStronger,
+    }
+}
+
+fn has_control_char(value: &str) -> bool {
+    if value.is_ascii() {
+        value.bytes().any(|b| b < 0x20 || b == 0x7f)
+    } else {
+        value.chars().any(char::is_control)
+    }
+}
+
+fn decode_calendar_metric_value(
+    metric: wire::CalendarMetricValue,
+) -> Result<CalendarMetricValue, KytrixError> {
+    if metric.display.len() > MAX_CALENDAR_METRIC_LEN
+        || metric.display.trim().is_empty()
+        || has_control_char(&metric.display)
+    {
+        return Err(protocol_err("invalid calendar metric display"));
+    }
+    if metric.numeric.is_some_and(|n| !n.is_finite()) {
+        return Err(protocol_err("non-finite calendar metric numeric"));
+    }
+    if let Some(unit) = &metric.unit
+        && (unit.len() > MAX_CALENDAR_UNIT_LEN || unit.trim().is_empty() || has_control_char(unit))
+    {
+        return Err(protocol_err("invalid calendar metric unit"));
+    }
+    Ok(CalendarMetricValue {
+        display: SmolStr::new(metric.display),
+        numeric: metric.numeric,
+        unit: metric.unit.map(SmolStr::new),
+    })
+}
+
+pub fn decode_calendar_event(ev: wire::CalendarEvent) -> Result<CalendarEvent, KytrixError> {
+    if ev.event_id.len() > MAX_CALENDAR_ID_LEN
+        || ev.event_id.trim().is_empty()
+        || has_control_char(&ev.event_id)
+    {
+        return Err(protocol_err("invalid calendar event_id"));
+    }
+    if let Some(sid) = &ev.series_id
+        && (sid.len() > MAX_CALENDAR_ID_LEN || sid.trim().is_empty() || has_control_char(sid))
+    {
+        return Err(protocol_err("invalid calendar series_id"));
+    }
+    if !is_valid_calendar_date(ev.date) {
+        return Err(protocol_err("invalid calendar event date"));
+    }
+    if ev.seconds_of_day.is_some_and(|s| s >= 86_400) {
+        return Err(protocol_err("invalid calendar seconds_of_day"));
+    }
+    if ev.country_code.len() > MAX_CALENDAR_COUNTRY_LEN
+        || ev.country_code.trim().is_empty()
+        || has_control_char(&ev.country_code)
+    {
+        return Err(protocol_err("invalid calendar country_code"));
+    }
+    if let Some(cur) = &ev.currency
+        && (!(2..=MAX_CALENDAR_CURRENCY_LEN).contains(&cur.len())
+            || !cur.bytes().all(|b| b.is_ascii_uppercase()))
+    {
+        return Err(protocol_err("invalid calendar currency"));
+    }
+    if ev.name.len() > MAX_CALENDAR_NAME_LEN
+        || ev.name.trim().is_empty()
+        || has_control_char(&ev.name)
+    {
+        return Err(protocol_err("invalid calendar event name"));
+    }
+    if let Some(r) = &ev.reference
+        && (r.is_empty() || r.len() > MAX_CALENDAR_REF_LEN || has_control_char(r))
+    {
+        return Err(protocol_err("invalid calendar reference"));
+    }
+    Ok(CalendarEvent {
+        event_id: SmolStr::new(ev.event_id),
+        series_id: ev.series_id.map(SmolStr::new),
+        date: decode_calendar_date(ev.date),
+        seconds_of_day: ev.seconds_of_day,
+        country_code: SmolStr::new(ev.country_code),
+        currency: ev.currency.map(SmolStr::new),
+        category: decode_calendar_category(ev.category),
+        name: SmolStr::new(ev.name),
+        importance: decode_calendar_importance(ev.importance),
+        reference: ev.reference.map(SmolStr::new),
+        actual: ev.actual.map(decode_calendar_metric_value).transpose()?,
+        forecast: ev.forecast.map(decode_calendar_metric_value).transpose()?,
+        previous: ev.previous.map(decode_calendar_metric_value).transpose()?,
+        revised_previous: ev
+            .revised_previous
+            .map(decode_calendar_metric_value)
+            .transpose()?,
+        polarity: decode_calendar_polarity(ev.polarity),
+    })
+}
+
 pub fn decode_economic_calendar(
     snapshot: wire::EconomicCalendarSnapshot,
 ) -> Result<EconomicCalendarSnapshot, KytrixError> {
+    if !is_valid_calendar_date(snapshot.window_start)
+        || !is_valid_calendar_date(snapshot.window_end)
+        || snapshot.window_start > snapshot.window_end
+    {
+        return Err(protocol_err("invalid economic calendar window"));
+    }
     let mut events = Vec::with_capacity(snapshot.events.len());
     for ev in snapshot.events {
-        events.push(CalendarEvent {
-            date: decode_calendar_date(ev.date),
-            seconds_of_day: ev.seconds_of_day,
-            country_code: SmolStr::new(ev.country_code),
-            name: SmolStr::new(ev.name),
-            importance: match ev.importance {
-                wire::CalendarImportance::Unspecified => CalendarImportance::Unspecified,
-                wire::CalendarImportance::Low => CalendarImportance::Low,
-                wire::CalendarImportance::Medium => CalendarImportance::Medium,
-                wire::CalendarImportance::High => CalendarImportance::High,
-            },
-            reference: ev.reference.map(SmolStr::new),
-            actual: ev.actual.map(SmolStr::new),
-            forecast: ev.forecast.map(SmolStr::new),
-            previous: ev.previous.map(SmolStr::new),
-        });
+        events.push(decode_calendar_event(ev)?);
     }
     Ok(EconomicCalendarSnapshot {
+        window_start: decode_calendar_date(snapshot.window_start),
+        window_end: decode_calendar_date(snapshot.window_end),
         events,
         updated_at_ms: decode_timestamp(snapshot.updated_at_ms)?,
+    })
+}
+
+pub fn decode_economic_calendar_range(
+    range: wire::EconomicCalendarRange,
+) -> Result<EconomicCalendarRange, KytrixError> {
+    if !is_valid_calendar_date(range.from)
+        || !is_valid_calendar_date(range.to)
+        || range.from > range.to
+        || calendar_days_between(range.from, range.to)
+            .is_none_or(|days| days > MAX_CALENDAR_RANGE_DAYS)
+    {
+        return Err(protocol_err("invalid economic calendar range"));
+    }
+    let mut events = Vec::with_capacity(range.events.len());
+    for ev in range.events {
+        events.push(decode_calendar_event(ev)?);
+    }
+    Ok(EconomicCalendarRange {
+        from: decode_calendar_date(range.from),
+        to: decode_calendar_date(range.to),
+        events,
+        fetched_at_ms: decode_timestamp(range.fetched_at_ms)?,
+    })
+}
+
+pub fn decode_economic_calendar_detail(
+    detail: wire::EconomicCalendarDetail,
+) -> Result<EconomicCalendarDetail, KytrixError> {
+    if detail.event_id.len() > MAX_CALENDAR_ID_LEN
+        || detail.event_id.trim().is_empty()
+        || detail.event_id.chars().any(char::is_control)
+    {
+        return Err(protocol_err("invalid calendar detail event_id"));
+    }
+    if let Some(sid) = &detail.series_id
+        && (sid.len() > MAX_CALENDAR_ID_LEN
+            || sid.trim().is_empty()
+            || sid.chars().any(char::is_control))
+    {
+        return Err(protocol_err("invalid calendar detail series_id"));
+    }
+    if let Some(desc) = &detail.description
+        && (desc.is_empty()
+            || desc.len() > MAX_CALENDAR_DESC_LEN
+            || desc.chars().any(char::is_control))
+    {
+        return Err(protocol_err("invalid calendar detail description"));
+    }
+    if let Some(src) = &detail.source
+        && (src.len() > MAX_CALENDAR_SOURCE_LEN
+            || src.trim().is_empty()
+            || src.chars().any(char::is_control))
+    {
+        return Err(protocol_err("invalid calendar detail source"));
+    }
+    if let Some(url) = &detail.source_url
+        && !validate_http_or_https_url(url)
+    {
+        return Err(protocol_err("invalid calendar detail source_url"));
+    }
+    if detail.history.len() > usize::from(MAX_CALENDAR_HISTORY_LIMIT) {
+        return Err(protocol_err("calendar detail history exceeds limit"));
+    }
+    let mut history = Vec::with_capacity(detail.history.len());
+    for pt in detail.history {
+        if !is_valid_calendar_date(pt.date) {
+            return Err(protocol_err("invalid calendar history date"));
+        }
+        if let Some(r) = &pt.reference
+            && (r.is_empty() || r.len() > MAX_CALENDAR_REF_LEN || r.chars().any(char::is_control))
+        {
+            return Err(protocol_err("invalid calendar history reference"));
+        }
+        history.push(CalendarHistoryPoint {
+            date: decode_calendar_date(pt.date),
+            reference: pt.reference.map(SmolStr::new),
+            actual: pt.actual.map(decode_calendar_metric_value).transpose()?,
+            forecast: pt.forecast.map(decode_calendar_metric_value).transpose()?,
+            previous: pt.previous.map(decode_calendar_metric_value).transpose()?,
+        });
+    }
+    Ok(EconomicCalendarDetail {
+        event_id: SmolStr::new(detail.event_id),
+        series_id: detail.series_id.map(SmolStr::new),
+        description: detail.description.map(SmolStr::new),
+        source: detail.source.map(SmolStr::new),
+        source_url: detail.source_url.map(SmolStr::new),
+        history,
     })
 }
 
@@ -838,6 +1064,58 @@ pub fn validate_x_posts_limit(limit: Option<u16>) -> Result<Option<u16>, KytrixE
     }
 }
 
+pub fn validate_calendar_range(from: CalendarDate, to: CalendarDate) -> Result<(), KytrixError> {
+    let w_from = encode_calendar_date(from);
+    let w_to = encode_calendar_date(to);
+    if !is_valid_calendar_date(w_from) || !is_valid_calendar_date(w_to) {
+        return Err(invalid_arg("invalid calendar date"));
+    }
+    if from > to {
+        return Err(invalid_arg("calendar range start must not exceed end"));
+    }
+    if calendar_days_between(w_from, w_to).is_none_or(|days| days > MAX_CALENDAR_RANGE_DAYS) {
+        return Err(invalid_arg("calendar range exceeds maximum 93 days"));
+    }
+    Ok(())
+}
+
+pub fn validate_calendar_detail_args(
+    event_id: &str,
+    series_id: Option<&str>,
+    history_limit: Option<u16>,
+) -> Result<(SmolStr, Option<SmolStr>, Option<u16>), KytrixError> {
+    let trimmed_event_id = event_id.trim();
+    if trimmed_event_id.is_empty()
+        || trimmed_event_id.len() > MAX_CALENDAR_ID_LEN
+        || trimmed_event_id.chars().any(char::is_control)
+    {
+        return Err(invalid_arg("invalid calendar event_id"));
+    }
+    let validated_series_id = match series_id {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > MAX_CALENDAR_ID_LEN
+                || trimmed.chars().any(char::is_control)
+            {
+                return Err(invalid_arg("invalid calendar series_id"));
+            }
+            Some(SmolStr::new(trimmed))
+        }
+        None => None,
+    };
+    if let Some(lim) = history_limit
+        && (lim == 0 || lim > MAX_CALENDAR_HISTORY_LIMIT)
+    {
+        return Err(invalid_arg("invalid calendar history_limit"));
+    }
+    Ok((
+        SmolStr::new(trimmed_event_id),
+        validated_series_id,
+        history_limit,
+    ))
+}
+
 pub fn normalize_wallet_address(chain: WalletChain, raw: &str) -> Result<SmolStr, KytrixError> {
     match chain {
         WalletChain::Ethereum => EvmAddress::parse_case_insensitive(raw)
@@ -920,7 +1198,15 @@ pub fn validate_https_url(raw: &str) -> bool {
 }
 
 pub(crate) fn validate_http_or_https_url(raw: &str) -> bool {
-    if raw.len() > MAX_X_MEDIA_URL_BYTES {
+    if raw.len() > MAX_X_MEDIA_URL_BYTES || raw.chars().any(char::is_control) || raw != raw.trim() {
+        return false;
+    }
+    let after_scheme = raw
+        .split_once(':')
+        .map_or("", |(_, rest)| rest)
+        .trim_start_matches('/');
+    let raw_authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if raw_authority.contains('@') {
         return false;
     }
     let Ok(url) = Url::parse(raw) else {

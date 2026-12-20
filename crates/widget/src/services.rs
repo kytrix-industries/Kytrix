@@ -22,6 +22,7 @@ use smol_str::SmolStr;
 use time::UtcOffset;
 use tokio::runtime::Handle;
 use ui::{
+    controls::feedback::ToastItem,
     reactive::{ReactiveRuntime, Signal},
     runtime::types::Dispatcher,
     theme::{Theme, ThemeSignal},
@@ -241,6 +242,7 @@ pub type InstrumentPickerOpener =
     Rc<dyn Fn(InstrumentPickerRequest, InstrumentPickedCallback) -> PickerHandle>;
 pub type OpenUrlFn = Arc<dyn Fn(&str) + Send + Sync>;
 pub type SetClipboardFn = Arc<dyn Fn(&str) + Send + Sync>;
+pub type PushToastFn = Arc<dyn Fn(ToastItem) + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VenueHostRequest {
@@ -386,6 +388,7 @@ impl VenueStateTracker {
 pub struct HostActions {
     pub open_url: OpenUrlFn,
     pub set_clipboard: SetClipboardFn,
+    pub push_toast: PushToastFn,
     pub open_instrument_picker: RefCell<Option<InstrumentPickerOpener>>,
     pub request_venue_action: RefCell<Option<VenueActionRequester>>,
 }
@@ -395,6 +398,7 @@ impl Default for HostActions {
         Self {
             open_url: Arc::new(|_| {}),
             set_clipboard: Arc::new(|_| {}),
+            push_toast: Arc::new(|_| {}),
             open_instrument_picker: RefCell::new(None),
             request_venue_action: RefCell::new(None),
         }
@@ -475,12 +479,20 @@ impl WidgetHost {
         (self.actions.set_clipboard)(text);
     }
 
+    pub fn push_toast(&self, item: ToastItem) {
+        (self.actions.push_toast)(item);
+    }
+
     pub fn set_open_url(&mut self, handler: impl Fn(&str) + Send + Sync + 'static) {
         self.actions.open_url = Arc::new(handler);
     }
 
     pub fn set_clipboard_handler(&mut self, handler: impl Fn(&str) + Send + Sync + 'static) {
         self.actions.set_clipboard = Arc::new(handler);
+    }
+
+    pub fn set_push_toast_handler(&mut self, handler: impl Fn(ToastItem) + Send + Sync + 'static) {
+        self.actions.push_toast = Arc::new(handler);
     }
 
     pub fn set_instrument_picker(

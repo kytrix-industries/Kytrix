@@ -4,14 +4,86 @@ use data_core::time::UnixMillis;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
+pub const MAX_CALENDAR_RANGE_DAYS: i64 = 93;
+pub const MAX_CALENDAR_HISTORY_LIMIT: u16 = 60;
+pub const DEFAULT_CALENDAR_HISTORY_LIMIT: u16 = 36;
 pub const MAX_X_SEARCH_PROFILES: usize = 10;
 pub const MAX_X_SELECTIONS: usize = 5_000;
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct CalendarDate {
     pub year: i16,
     pub month: u8,
     pub day: u8,
+}
+
+impl Default for CalendarDate {
+    fn default() -> Self {
+        Self {
+            year: 1970,
+            month: 1,
+            day: 1,
+        }
+    }
+}
+
+impl CalendarDate {
+    pub const fn is_leap_year(year: i16) -> bool {
+        (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    }
+
+    pub const fn days_in_month(year: i16, month: u8) -> u8 {
+        match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 => {
+                if Self::is_leap_year(year) {
+                    29
+                } else {
+                    28
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    pub const fn is_valid(self) -> bool {
+        if self.year < 1970 || self.year > 2100 {
+            return false;
+        }
+        if self.month < 1 || self.month > 12 {
+            return false;
+        }
+        let max_day = Self::days_in_month(self.year, self.month);
+        self.day >= 1 && self.day <= max_day
+    }
+
+    pub const fn to_epoch_days(self) -> Option<i64> {
+        if !self.is_valid() {
+            return None;
+        }
+        let mut y = self.year as i64;
+        let m = self.month as i64;
+        let d = self.day as i64;
+        if m <= 2 {
+            y -= 1;
+        }
+        let era = y.div_euclid(400);
+        let yoe = y.rem_euclid(400);
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        Some(era * 146_097 + doe - 719_468)
+    }
+
+    pub const fn days_until(self, other: Self) -> Option<i64> {
+        let Some(a) = self.to_epoch_days() else {
+            return None;
+        };
+        let Some(b) = other.to_epoch_days() else {
+            return None;
+        };
+        Some(b - a)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -117,31 +189,140 @@ pub struct CryptoEtfSnapshot {
     pub updated_at_ms: UnixMillis,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(
+    Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum CalendarImportance {
+    #[default]
     Unspecified,
     Low,
     Medium,
     High,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalendarCategory {
+    #[default]
+    Unspecified,
+    CentralBank,
+    Inflation,
+    Employment,
+    Growth,
+    Manufacturing,
+    Consumer,
+    Trade,
+    Housing,
+    Bonds,
+    Confidence,
+    Speech,
+    Holiday,
+    Other,
+}
+
+impl CalendarCategory {
+    pub const ALL: [Self; 14] = [
+        Self::Unspecified,
+        Self::CentralBank,
+        Self::Inflation,
+        Self::Employment,
+        Self::Growth,
+        Self::Manufacturing,
+        Self::Consumer,
+        Self::Trade,
+        Self::Housing,
+        Self::Bonds,
+        Self::Confidence,
+        Self::Speech,
+        Self::Holiday,
+        Self::Other,
+    ];
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalendarPolarity {
+    #[default]
+    Neutral,
+    HigherIsStronger,
+    LowerIsStronger,
+}
+
+impl CalendarPolarity {
+    pub const ALL: [Self; 3] = [Self::Neutral, Self::HigherIsStronger, Self::LowerIsStronger];
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CalendarMetricValue {
+    pub display: SmolStr,
+    pub numeric: Option<f64>,
+    pub unit: Option<SmolStr>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CalendarEvent {
+    pub event_id: SmolStr,
+    pub series_id: Option<SmolStr>,
     pub date: CalendarDate,
     pub seconds_of_day: Option<u32>,
     pub country_code: SmolStr,
+    pub currency: Option<SmolStr>,
+    pub category: CalendarCategory,
     pub name: SmolStr,
     pub importance: CalendarImportance,
     pub reference: Option<SmolStr>,
-    pub actual: Option<SmolStr>,
-    pub forecast: Option<SmolStr>,
-    pub previous: Option<SmolStr>,
+    pub actual: Option<CalendarMetricValue>,
+    pub forecast: Option<CalendarMetricValue>,
+    pub previous: Option<CalendarMetricValue>,
+    pub revised_previous: Option<CalendarMetricValue>,
+    pub polarity: CalendarPolarity,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub fn compare_calendar_events(a: &CalendarEvent, b: &CalendarEvent) -> Ordering {
+    a.date
+        .cmp(&b.date)
+        .then_with(|| a.seconds_of_day.is_some().cmp(&b.seconds_of_day.is_some()))
+        .then_with(|| a.seconds_of_day.cmp(&b.seconds_of_day))
+        .then_with(|| b.importance.cmp(&a.importance))
+        .then_with(|| a.country_code.cmp(&b.country_code))
+        .then_with(|| a.name.cmp(&b.name))
+        .then_with(|| a.event_id.cmp(&b.event_id))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EconomicCalendarSnapshot {
+    pub window_start: CalendarDate,
+    pub window_end: CalendarDate,
     pub events: Vec<CalendarEvent>,
     pub updated_at_ms: UnixMillis,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EconomicCalendarRange {
+    pub from: CalendarDate,
+    pub to: CalendarDate,
+    pub events: Vec<CalendarEvent>,
+    pub fetched_at_ms: UnixMillis,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CalendarHistoryPoint {
+    pub date: CalendarDate,
+    pub reference: Option<SmolStr>,
+    pub actual: Option<CalendarMetricValue>,
+    pub forecast: Option<CalendarMetricValue>,
+    pub previous: Option<CalendarMetricValue>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EconomicCalendarDetail {
+    pub event_id: SmolStr,
+    pub series_id: Option<SmolStr>,
+    pub description: Option<SmolStr>,
+    pub source: Option<SmolStr>,
+    pub source_url: Option<SmolStr>,
+    pub history: Vec<CalendarHistoryPoint>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

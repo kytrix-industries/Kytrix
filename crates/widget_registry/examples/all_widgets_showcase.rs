@@ -11,10 +11,11 @@ use data_core::{
 use i18n::locale::Locale;
 use kytrix_model::{
     domains::{
-        CalendarDate, CalendarEvent, CalendarImportance, CryptoEtfSnapshot,
-        EconomicCalendarSnapshot, EtfAsset, EtfAssetTable, EtfFlowRow, FearAndGreedPoint,
-        FearAndGreedSnapshot, NewsEvent, NewsItem, NewsKind, NewsSource,
-        PentagonPizzaIndexSnapshot, ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate,
+        CalendarCategory, CalendarDate, CalendarEvent, CalendarImportance, CalendarMetricValue,
+        CalendarPolarity, CryptoEtfSnapshot, EconomicCalendarSnapshot, EtfAsset, EtfAssetTable,
+        EtfFlowRow, FearAndGreedPoint, FearAndGreedSnapshot, NewsEvent, NewsItem, NewsKind,
+        NewsSource, PentagonPizzaIndexSnapshot, ShippingArea, ShippingPosition, ShippingShip,
+        ShippingUpdate,
     },
     memory::InMemoryKytrixHub,
     ports::{KytrixDataSource, MediaStore},
@@ -540,8 +541,16 @@ fn configure_intel_hub(hub: &InMemoryKytrixHub) {
         });
     }
 
+    let metric =
+        |display: &'static str, numeric: f64, unit: Option<&'static str>| CalendarMetricValue {
+            display: SmolStr::new_static(display),
+            numeric: Some(numeric),
+            unit: unit.map(SmolStr::new_static),
+        };
     let cal_events = vec![
         CalendarEvent {
+            event_id: SmolStr::new_static("showcase-claims-20260319"),
+            series_id: Some(SmolStr::new_static("us-jobless-claims")),
             date: CalendarDate {
                 year: 2026,
                 month: 3,
@@ -549,14 +558,20 @@ fn configure_intel_hub(hub: &InMemoryKytrixHub) {
             },
             seconds_of_day: Some(12 * 3600 + 30 * 60),
             country_code: SmolStr::new_static("US"),
+            currency: Some(SmolStr::new_static("USD")),
+            category: CalendarCategory::Employment,
             name: SmolStr::new_static("Initial Jobless Claims"),
             importance: CalendarImportance::High,
             reference: Some(SmolStr::new_static("W/E Mar 14")),
-            actual: Some(SmolStr::new_static("215K")),
-            forecast: Some(SmolStr::new_static("220K")),
-            previous: Some(SmolStr::new_static("222K")),
+            actual: Some(metric("215K", 215.0, Some("K"))),
+            forecast: Some(metric("220K", 220.0, Some("K"))),
+            previous: Some(metric("222K", 222.0, Some("K"))),
+            revised_previous: None,
+            polarity: CalendarPolarity::LowerIsStronger,
         },
         CalendarEvent {
+            event_id: SmolStr::new_static("showcase-philly-20260319"),
+            series_id: Some(SmolStr::new_static("us-philly-fed")),
             date: CalendarDate {
                 year: 2026,
                 month: 3,
@@ -564,14 +579,20 @@ fn configure_intel_hub(hub: &InMemoryKytrixHub) {
             },
             seconds_of_day: Some(14 * 3600),
             country_code: SmolStr::new_static("US"),
+            currency: Some(SmolStr::new_static("USD")),
+            category: CalendarCategory::Manufacturing,
             name: SmolStr::new_static("Philadelphia Fed Manufacturing Index"),
             importance: CalendarImportance::Medium,
             reference: Some(SmolStr::new_static("Mar")),
-            actual: Some(SmolStr::new_static("12.5")),
-            forecast: Some(SmolStr::new_static("8.5")),
-            previous: Some(SmolStr::new_static("18.1")),
+            actual: Some(metric("12.5", 12.5, None)),
+            forecast: Some(metric("8.5", 8.5, None)),
+            previous: Some(metric("18.1", 18.1, None)),
+            revised_previous: None,
+            polarity: CalendarPolarity::HigherIsStronger,
         },
         CalendarEvent {
+            event_id: SmolStr::new_static("showcase-fomc-20260319"),
+            series_id: Some(SmolStr::new_static("us-fomc-rate")),
             date: CalendarDate {
                 year: 2026,
                 month: 3,
@@ -579,14 +600,20 @@ fn configure_intel_hub(hub: &InMemoryKytrixHub) {
             },
             seconds_of_day: Some(18 * 3600),
             country_code: SmolStr::new_static("US"),
+            currency: Some(SmolStr::new_static("USD")),
+            category: CalendarCategory::CentralBank,
             name: SmolStr::new_static("FOMC Rate Decision"),
             importance: CalendarImportance::High,
             reference: Some(SmolStr::new_static("Q1")),
-            actual: Some(SmolStr::new_static("4.50%")),
-            forecast: Some(SmolStr::new_static("4.50%")),
-            previous: Some(SmolStr::new_static("4.50%")),
+            actual: Some(metric("4.50%", 4.50, Some("%"))),
+            forecast: Some(metric("4.50%", 4.50, Some("%"))),
+            previous: Some(metric("4.50%", 4.50, Some("%"))),
+            revised_previous: None,
+            polarity: CalendarPolarity::Neutral,
         },
         CalendarEvent {
+            event_id: SmolStr::new_static("showcase-uk-retail-20260320"),
+            series_id: Some(SmolStr::new_static("uk-retail-sales-yoy")),
             date: CalendarDate {
                 year: 2026,
                 month: 3,
@@ -594,14 +621,20 @@ fn configure_intel_hub(hub: &InMemoryKytrixHub) {
             },
             seconds_of_day: Some(7 * 3600),
             country_code: SmolStr::new_static("UK"),
+            currency: Some(SmolStr::new_static("GBP")),
+            category: CalendarCategory::Consumer,
             name: SmolStr::new_static("Retail Sales YoY"),
             importance: CalendarImportance::Medium,
             reference: Some(SmolStr::new_static("Feb")),
             actual: None,
-            forecast: Some(SmolStr::new_static("0.5%")),
-            previous: Some(SmolStr::new_static("1.0%")),
+            forecast: Some(metric("0.5%", 0.5, Some("%"))),
+            previous: Some(metric("1.0%", 1.0, Some("%"))),
+            revised_previous: None,
+            polarity: CalendarPolarity::HigherIsStronger,
         },
         CalendarEvent {
+            event_id: SmolStr::new_static("showcase-eu-cpi-20260320"),
+            series_id: Some(SmolStr::new_static("eu-cpi-final-yoy")),
             date: CalendarDate {
                 year: 2026,
                 month: 3,
@@ -609,12 +642,16 @@ fn configure_intel_hub(hub: &InMemoryKytrixHub) {
             },
             seconds_of_day: Some(10 * 3600),
             country_code: SmolStr::new_static("EU"),
+            currency: Some(SmolStr::new_static("EUR")),
+            category: CalendarCategory::Inflation,
             name: SmolStr::new_static("Eurozone CPI Final YoY"),
             importance: CalendarImportance::High,
             reference: Some(SmolStr::new_static("Feb")),
             actual: None,
-            forecast: Some(SmolStr::new_static("2.3%")),
-            previous: Some(SmolStr::new_static("2.3%")),
+            forecast: Some(metric("2.3%", 2.3, Some("%"))),
+            previous: Some(metric("2.3%", 2.3, Some("%"))),
+            revised_previous: None,
+            polarity: CalendarPolarity::LowerIsStronger,
         },
     ];
 
@@ -685,6 +722,16 @@ fn configure_intel_hub(hub: &InMemoryKytrixHub) {
         updated_at_ms: ts(1_773_900_000_000),
     }));
     st.calendar = Ok(Some(EconomicCalendarSnapshot {
+        window_start: CalendarDate {
+            year: 2026,
+            month: 3,
+            day: 16,
+        },
+        window_end: CalendarDate {
+            year: 2026,
+            month: 3,
+            day: 22,
+        },
         events: cal_events,
         updated_at_ms: ts(1_773_900_000_000),
     }));

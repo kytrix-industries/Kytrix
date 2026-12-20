@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 use market_model::instrument::InstrumentSelection;
 use parking_lot::Mutex;
 use smol_str::SmolStr;
+use ui::controls::feedback::ToastItem;
 
 use crate::{
     persistence::WorkspacesDocument,
@@ -17,6 +18,7 @@ pub struct HostSpy {
     auto_pick_queue: Mutex<VecDeque<InstrumentSelection>>,
     saved_documents: Mutex<Vec<WorkspacesDocument>>,
     venue_requests: Mutex<Vec<VenueHostRequest>>,
+    toasts: Mutex<Vec<ToastItem>>,
 }
 
 impl HostSpy {
@@ -86,5 +88,17 @@ impl HostSpy {
 
     pub fn clear_venue_requests(&self) {
         self.venue_requests.lock().clear();
+    }
+
+    pub fn record_toast(&self, item: ToastItem) {
+        self.toasts.lock().push(item);
+    }
+
+    pub fn toasts(&self) -> Vec<ToastItem> {
+        self.toasts.lock().clone()
+    }
+
+    pub fn clear_toasts(&self) {
+        self.toasts.lock().clear();
     }
 }

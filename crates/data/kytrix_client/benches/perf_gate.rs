@@ -10,7 +10,10 @@ use kytrix_client::{
         codec::{decode_server_frame_with, encode_client_frame_into, encode_server_frame_into},
         schema as wire,
     },
-    ws::replay_cache::ReplayCache,
+    ws::{
+        codec::{decode_economic_calendar, decode_economic_calendar_detail},
+        replay_cache::ReplayCache,
+    },
 };
 use kytrix_model::domains::{ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate};
 use smol_str::SmolStr;
@@ -364,6 +367,135 @@ fn make_wire_crypto_etf_full() -> wire::CryptoEtfSnapshot {
     }
 }
 
+fn make_wire_calendar_4k() -> wire::EconomicCalendarSnapshot {
+    let countries = ["US", "EU", "UK", "JP", "CN", "CA", "AU", "DE"];
+    let currencies = ["USD", "EUR", "GBP", "JPY", "CNY", "CAD", "AUD", "EUR"];
+    let categories = [
+        wire::CalendarCategory::Inflation,
+        wire::CalendarCategory::Employment,
+        wire::CalendarCategory::CentralBank,
+        wire::CalendarCategory::Growth,
+        wire::CalendarCategory::Manufacturing,
+        wire::CalendarCategory::Consumer,
+        wire::CalendarCategory::Trade,
+        wire::CalendarCategory::Housing,
+    ];
+    let importances = [
+        wire::CalendarImportance::High,
+        wire::CalendarImportance::Medium,
+        wire::CalendarImportance::Low,
+        wire::CalendarImportance::Unspecified,
+    ];
+    let polarities = [
+        wire::CalendarPolarity::HigherIsStronger,
+        wire::CalendarPolarity::LowerIsStronger,
+        wire::CalendarPolarity::Neutral,
+    ];
+    let events = (0..4_096usize)
+        .map(|i| {
+            let idx = i % countries.len();
+            let val = 2.0 + ((i % 50) as f64) * 0.1;
+            wire::CalendarEvent {
+                event_id: format!("ev-{i:04}"),
+                series_id: Some(format!("ser-{:03}", i % 256)),
+                date: wire::CalendarDate {
+                    year: 2026,
+                    month: ((i % 12) + 1) as u8,
+                    day: ((i % 28) + 1) as u8,
+                },
+                seconds_of_day: if i % 19 == 0 {
+                    None
+                } else {
+                    Some(((i * 300) % 86_400) as u32)
+                },
+                country_code: countries[idx].to_owned(),
+                currency: Some(currencies[idx].to_owned()),
+                category: categories[i % categories.len()],
+                name: format!("Macro Indicator Release #{i:04}"),
+                importance: importances[i % importances.len()],
+                reference: Some("Mar".to_owned()),
+                actual: Some(wire::CalendarMetricValue {
+                    display: format!("{val:.1}%"),
+                    numeric: Some(val),
+                    unit: Some("%".to_owned()),
+                }),
+                forecast: Some(wire::CalendarMetricValue {
+                    display: format!("{:.1}%", val - 0.1),
+                    numeric: Some(val - 0.1),
+                    unit: Some("%".to_owned()),
+                }),
+                previous: Some(wire::CalendarMetricValue {
+                    display: format!("{:.1}%", val - 0.2),
+                    numeric: Some(val - 0.2),
+                    unit: Some("%".to_owned()),
+                }),
+                revised_previous: Some(wire::CalendarMetricValue {
+                    display: format!("{:.1}%", val - 0.3),
+                    numeric: Some(val - 0.3),
+                    unit: Some("%".to_owned()),
+                }),
+                polarity: polarities[i % polarities.len()],
+            }
+        })
+        .collect();
+
+    wire::EconomicCalendarSnapshot {
+        window_start: wire::CalendarDate {
+            year: 2026,
+            month: 1,
+            day: 1,
+        },
+        window_end: wire::CalendarDate {
+            year: 2026,
+            month: 12,
+            day: 31,
+        },
+        events,
+        updated_at_ms: 1_750_000_000_000,
+    }
+}
+
+fn make_wire_calendar_detail_60() -> wire::EconomicCalendarDetail {
+    let history = (0..60usize)
+        .map(|i| {
+            let val = 2.0 + ((i % 20) as f64) * 0.1;
+            wire::CalendarHistoryPoint {
+                date: wire::CalendarDate {
+                    year: 2022 + (i / 12) as i16,
+                    month: ((i % 12) + 1) as u8,
+                    day: 15,
+                },
+                reference: Some(format!("M{i:02}")),
+                actual: Some(wire::CalendarMetricValue {
+                    display: format!("{val:.1}%"),
+                    numeric: Some(val),
+                    unit: Some("%".to_owned()),
+                }),
+                forecast: Some(wire::CalendarMetricValue {
+                    display: format!("{:.1}%", val - 0.1),
+                    numeric: Some(val - 0.1),
+                    unit: Some("%".to_owned()),
+                }),
+                previous: Some(wire::CalendarMetricValue {
+                    display: format!("{:.1}%", val - 0.2),
+                    numeric: Some(val - 0.2),
+                    unit: Some("%".to_owned()),
+                }),
+            }
+        })
+        .collect();
+    wire::EconomicCalendarDetail {
+        event_id: "ev-us-cpi-0001".to_owned(),
+        series_id: Some("us-cpi-yoy".to_owned()),
+        description: Some(
+            "Consumer Price Index year-over-year change across urban consumers.".to_owned(),
+        ),
+        source: Some("U.S. Bureau of Labor Statistics".to_owned()),
+        source_url: Some("https://www.bls.gov/cpi/".to_owned()),
+        history,
+    }
+}
+
 fn main() {
     PerfSuite::spin_warmup_cpu();
     let mut suite = PerfSuite::new();
@@ -540,6 +672,51 @@ fn main() {
             seq += 1;
             delta.seq = seq;
             cache.apply_shipping(black_box(&delta)).unwrap();
+        },
+    );
+
+    let cal_4k_frame =
+        wire::ServerFrame::Push(wire::PushEvent::EconomicCalendar(make_wire_calendar_4k()));
+    let cal_4k_bytes = encode_server_frame_into(&cal_4k_frame, &mut prep_buf);
+    suite.measure_batched_us(
+        "kytrix_wire_decode_economic_calendar_4k_us",
+        16,
+        24,
+        7_000.0,
+        || {
+            let decoded = decode_server_frame_with(black_box(&cal_4k_bytes), &mut dec_buf).unwrap();
+            let wire::ServerFrame::Push(wire::PushEvent::EconomicCalendar(snap)) = decoded else {
+                panic!("expected calendar snapshot");
+            };
+            let model = decode_economic_calendar(snap).unwrap();
+            black_box(model);
+        },
+    );
+
+    let cal_detail_frame = wire::ServerFrame::Response {
+        id: 8,
+        result: Ok(wire::ResponsePayload::EconomicCalendarDetail(
+            make_wire_calendar_detail_60(),
+        )),
+    };
+    let cal_detail_bytes = encode_server_frame_into(&cal_detail_frame, &mut prep_buf);
+    suite.measure_batched_us(
+        "kytrix_wire_decode_economic_calendar_detail_60_us",
+        64,
+        48,
+        50.0,
+        || {
+            let decoded =
+                decode_server_frame_with(black_box(&cal_detail_bytes), &mut dec_buf).unwrap();
+            let wire::ServerFrame::Response {
+                result: Ok(wire::ResponsePayload::EconomicCalendarDetail(detail)),
+                ..
+            } = decoded
+            else {
+                panic!("expected calendar detail");
+            };
+            let model = decode_economic_calendar_detail(detail).unwrap();
+            black_box(model);
         },
     );
 

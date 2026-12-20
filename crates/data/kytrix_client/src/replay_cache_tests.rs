@@ -228,6 +228,8 @@ fn replay_cache_caches_all_domains_caps_news_and_retains_active_topics() {
     cache
         .apply_push(&DecodedPushEvent::EconomicCalendar(
             EconomicCalendarSnapshot {
+                window_start: CalendarDate::default(),
+                window_end: CalendarDate::default(),
                 events: vec![],
                 updated_at_ms: ts(1000),
             },

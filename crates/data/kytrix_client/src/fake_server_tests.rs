@@ -726,6 +726,84 @@ pub fn default_ws_action(req: wire::ClientFrame) -> WsAction {
                 }],
             }))
         }
+        wire::ClientRequest::GetEconomicCalendarRange { from, to } => Ok(
+            wire::ResponsePayload::EconomicCalendarRange(wire::EconomicCalendarRange {
+                from,
+                to,
+                events: vec![wire::CalendarEvent {
+                    event_id: "ev-range-1".to_owned(),
+                    series_id: Some("us-cpi-yoy".to_owned()),
+                    date: from,
+                    seconds_of_day: Some(45_000),
+                    country_code: "US".to_owned(),
+                    currency: Some("USD".to_owned()),
+                    category: wire::CalendarCategory::Inflation,
+                    name: "CPI YoY".to_owned(),
+                    importance: wire::CalendarImportance::High,
+                    reference: Some("Feb".to_owned()),
+                    actual: Some(wire::CalendarMetricValue {
+                        display: "2.8%".to_owned(),
+                        numeric: Some(2.8),
+                        unit: Some("%".to_owned()),
+                    }),
+                    forecast: Some(wire::CalendarMetricValue {
+                        display: "2.9%".to_owned(),
+                        numeric: Some(2.9),
+                        unit: Some("%".to_owned()),
+                    }),
+                    previous: Some(wire::CalendarMetricValue {
+                        display: "3.0%".to_owned(),
+                        numeric: Some(3.0),
+                        unit: Some("%".to_owned()),
+                    }),
+                    revised_previous: None,
+                    polarity: wire::CalendarPolarity::LowerIsStronger,
+                }],
+                fetched_at_ms: 1_700_000_000_000,
+            }),
+        ),
+        wire::ClientRequest::GetEconomicCalendarDetail {
+            event_id,
+            series_id,
+            history_limit,
+        } => {
+            let count = usize::from(history_limit.unwrap_or(2).min(2));
+            let history = (0..count)
+                .map(|i| wire::CalendarHistoryPoint {
+                    date: wire::CalendarDate {
+                        year: 2026,
+                        month: (i as u8) + 1,
+                        day: 15,
+                    },
+                    reference: Some("Jan".to_owned()),
+                    actual: Some(wire::CalendarMetricValue {
+                        display: "2.8%".to_owned(),
+                        numeric: Some(2.8),
+                        unit: Some("%".to_owned()),
+                    }),
+                    forecast: Some(wire::CalendarMetricValue {
+                        display: "2.9%".to_owned(),
+                        numeric: Some(2.9),
+                        unit: Some("%".to_owned()),
+                    }),
+                    previous: Some(wire::CalendarMetricValue {
+                        display: "3.0%".to_owned(),
+                        numeric: Some(3.0),
+                        unit: Some("%".to_owned()),
+                    }),
+                })
+                .collect();
+            Ok(wire::ResponsePayload::EconomicCalendarDetail(
+                wire::EconomicCalendarDetail {
+                    event_id,
+                    series_id,
+                    description: Some("Consumer Price Index".to_owned()),
+                    source: Some("BLS".to_owned()),
+                    source_url: Some("https://www.bls.gov/cpi/".to_owned()),
+                    history,
+                },
+            ))
+        }
     };
     WsAction::Reply(payload)
 }

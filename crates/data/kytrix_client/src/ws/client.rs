@@ -8,10 +8,10 @@ use data_core::{
 };
 use kytrix_model::{
     domains::{
-        CryptoEtfSnapshot, EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexQuote,
-        MarketIndicesCatalog, NewsEvent, PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate,
-        WalletChain, WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch, XSelection,
-        XUserProfile,
+        CalendarDate, CryptoEtfSnapshot, EconomicCalendarDetail, EconomicCalendarRange,
+        EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexQuote, MarketIndicesCatalog,
+        NewsEvent, PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate, WalletChain,
+        WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch, XSelection, XUserProfile,
     },
     error::{KytrixError, MutationOutcome},
     ports::KytrixDataSource,
@@ -33,7 +33,8 @@ use crate::{
     endpoints::KytrixEndpoints,
     ws::{
         codec::{
-            invalid_arg, normalize_wallet_address, validate_index_code, validate_x_posts_limit,
+            invalid_arg, normalize_wallet_address, validate_calendar_detail_args,
+            validate_calendar_range, validate_index_code, validate_x_posts_limit,
             validate_x_search_query, validate_x_user_id_num,
         },
         protocol::{ExternalRpc, KytrixClientConfig},
@@ -236,6 +237,40 @@ impl KytrixDataSource for KytrixClient {
             self.send_subscribe(SubscribeRequest::EconomicCalendar(producer))
                 .await?;
             Ok(stream)
+        })
+    }
+
+    fn fetch_economic_calendar_range(
+        &self,
+        from: CalendarDate,
+        to: CalendarDate,
+    ) -> BoxFuture<'_, Result<EconomicCalendarRange, KytrixError>> {
+        Box::pin(async move {
+            validate_calendar_range(from, to)?;
+            self.send_read(move |reply| ExternalRpc::GetEconomicCalendarRange { from, to, reply })
+                .await
+        })
+    }
+
+    fn fetch_economic_calendar_detail(
+        &self,
+        event_id: SmolStr,
+        series_id: Option<SmolStr>,
+        history_limit: Option<u16>,
+    ) -> BoxFuture<'_, Result<EconomicCalendarDetail, KytrixError>> {
+        Box::pin(async move {
+            let (event_id, series_id, history_limit) = validate_calendar_detail_args(
+                event_id.as_str(),
+                series_id.as_deref(),
+                history_limit,
+            )?;
+            self.send_read(move |reply| ExternalRpc::GetEconomicCalendarDetail {
+                event_id,
+                series_id,
+                history_limit,
+                reply,
+            })
+            .await
         })
     }
 

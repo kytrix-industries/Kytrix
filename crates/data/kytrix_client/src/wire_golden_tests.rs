@@ -4,16 +4,18 @@ use crate::wire::{
         encode_server_frame_into,
     },
     schema::{
-        AccountIdentity, CalendarDate, CalendarEvent, CalendarImportance, ClientFrame,
-        ClientRequest, CryptoEtfSnapshot, DisconnectReason, EconomicCalendarSnapshot, ErrorCode,
-        EtfAsset, EtfAssetTable, EtfFlowRow, FearAndGreedPoint, FearAndGreedSnapshot,
-        LinkedIdentity, LocalizedLabel, MarketIndexCategory, MarketIndexDefinition,
-        MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, NewsSource,
-        OAuthProvider, PentagonPizzaIndexSnapshot, PlanCode, PlanFeatures, PushEvent,
-        RejectedTopic, ResponsePayload, ServerFrame, SessionState, ShippingArea, ShippingPosition,
-        ShippingShip, ShippingUpdate, Topic, WalletChain, WalletSelection, WalletTransfer,
-        XFeedEvent, XMedia, XPost, XPostContent, XPostReference, XPostsBatch, XRepostedPost,
-        XSelection, XSelectionStatus, XTextSegment, XUserProfile, validate_server_frame_bounds,
+        AccountIdentity, CalendarCategory, CalendarDate, CalendarEvent, CalendarHistoryPoint,
+        CalendarImportance, CalendarMetricValue, CalendarPolarity, ClientFrame, ClientRequest,
+        CryptoEtfSnapshot, DisconnectReason, EconomicCalendarDetail, EconomicCalendarRange,
+        EconomicCalendarSnapshot, ErrorCode, EtfAsset, EtfAssetTable, EtfFlowRow,
+        FearAndGreedPoint, FearAndGreedSnapshot, LinkedIdentity, LocalizedLabel,
+        MarketIndexCategory, MarketIndexDefinition, MarketIndexQuote, MarketIndicesCatalog,
+        NewsEvent, NewsItem, NewsKind, NewsSource, OAuthProvider, PentagonPizzaIndexSnapshot,
+        PlanCode, PlanFeatures, PushEvent, RejectedTopic, ResponsePayload, ServerFrame,
+        SessionState, ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate, Topic,
+        WalletChain, WalletSelection, WalletTransfer, XFeedEvent, XMedia, XPost, XPostContent,
+        XPostReference, XPostsBatch, XRepostedPost, XSelection, XSelectionStatus, XTextSegment,
+        XUserProfile, validate_server_frame_bounds,
     },
 };
 
@@ -242,6 +244,37 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
             },
             expected_hex: "040d09012b536f3131313131313131313131313131313131313131313131313131313131313131313131313131313132",
         },
+        GoldenCase::Client {
+            name: "client_get_economic_calendar_range",
+            frame: ClientFrame {
+                id: 14,
+                request: ClientRequest::GetEconomicCalendarRange {
+                    from: CalendarDate {
+                        year: 2026,
+                        month: 12,
+                        day: 14,
+                    },
+                    to: CalendarDate {
+                        year: 2026,
+                        month: 12,
+                        day: 20,
+                    },
+                },
+            },
+            expected_hex: "040e0aea070c0eea070c14",
+        },
+        GoldenCase::Client {
+            name: "client_get_economic_calendar_detail",
+            frame: ClientFrame {
+                id: 15,
+                request: ClientRequest::GetEconomicCalendarDetail {
+                    event_id: "ev-us-pce-20261219".to_owned(),
+                    series_id: Some("us-core-pce".to_owned()),
+                    history_limit: Some(36),
+                },
+            },
+            expected_hex: "040f0b1265762d75732d7063652d3230323631323139010b75732d636f72652d706365012400",
+        },
         GoldenCase::Server {
             name: "server_session_state_free_providers_1",
             frame: ServerFrame::SessionState(SessionState {
@@ -416,6 +449,100 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
                 }])),
             },
             expected_hex: "0104060005012a3078303030303030303030303030303030303030303030303030303030303030303030303030646561640000dc207497010000",
+        },
+        GoldenCase::Server {
+            name: "server_response_economic_calendar_range",
+            frame: ServerFrame::Response {
+                id: 7,
+                result: Ok(ResponsePayload::EconomicCalendarRange(
+                    EconomicCalendarRange {
+                        from: CalendarDate {
+                            year: 2026,
+                            month: 12,
+                            day: 14,
+                        },
+                        to: CalendarDate {
+                            year: 2026,
+                            month: 12,
+                            day: 20,
+                        },
+                        events: vec![CalendarEvent {
+                            event_id: "ev-us-pce-20261219".to_owned(),
+                            series_id: Some("us-core-pce".to_owned()),
+                            date: CalendarDate {
+                                year: 2026,
+                                month: 12,
+                                day: 19,
+                            },
+                            seconds_of_day: Some(45_000),
+                            country_code: "US".to_owned(),
+                            currency: Some("USD".to_owned()),
+                            category: CalendarCategory::Inflation,
+                            name: "Core PCE".to_owned(),
+                            importance: CalendarImportance::High,
+                            reference: Some("Nov".to_owned()),
+                            actual: Some(CalendarMetricValue {
+                                display: "2.8%".to_owned(),
+                                numeric: Some(2.8),
+                                unit: Some("%".to_owned()),
+                            }),
+                            forecast: Some(CalendarMetricValue {
+                                display: "2.9%".to_owned(),
+                                numeric: Some(2.9),
+                                unit: Some("%".to_owned()),
+                            }),
+                            previous: Some(CalendarMetricValue {
+                                display: "2.8%".to_owned(),
+                                numeric: Some(2.8),
+                                unit: Some("%".to_owned()),
+                            }),
+                            revised_previous: None,
+                            polarity: CalendarPolarity::LowerIsStronger,
+                        }],
+                        fetched_at_ms: 1_750_000_004_500,
+                    },
+                )),
+            },
+            expected_hex: "0104070006ea070c0eea070c14011265762d75732d7063652d3230323631323139010b75732d636f72652d706365ea070c130102c8af02555301035553440208436f7265205043450301034e6f760104322e3825010066666666666606400101250104322e3925010033333333333307400101250104322e38250100666666666666064001012500020094ed207497010000",
+        },
+        GoldenCase::Server {
+            name: "server_response_economic_calendar_detail",
+            frame: ServerFrame::Response {
+                id: 8,
+                result: Ok(ResponsePayload::EconomicCalendarDetail(
+                    EconomicCalendarDetail {
+                        event_id: "ev-us-pce-20261219".to_owned(),
+                        series_id: Some("us-core-pce".to_owned()),
+                        description: Some("Personal Consumption Expenditures".to_owned()),
+                        source: Some("BEA".to_owned()),
+                        source_url: Some("https://www.bea.gov".to_owned()),
+                        history: vec![CalendarHistoryPoint {
+                            date: CalendarDate {
+                                year: 2026,
+                                month: 11,
+                                day: 27,
+                            },
+                            reference: Some("Oct".to_owned()),
+                            actual: Some(CalendarMetricValue {
+                                display: "2.8%".to_owned(),
+                                numeric: Some(2.8),
+                                unit: Some("%".to_owned()),
+                            }),
+                            forecast: Some(CalendarMetricValue {
+                                display: "2.8%".to_owned(),
+                                numeric: Some(2.8),
+                                unit: Some("%".to_owned()),
+                            }),
+                            previous: Some(CalendarMetricValue {
+                                display: "2.7%".to_owned(),
+                                numeric: Some(2.7),
+                                unit: Some("%".to_owned()),
+                            }),
+                        }],
+                    },
+                )),
+            },
+            expected_hex: "01040800071265762d75732d7063652d3230323631323139010b75732d636f72652d7063650121506572736f6e616c20436f6e73756d7074696f6e20457870656e646974757265730103424541011368747470733a2f2f7777772e6265612e676f7601ea070b1b01034f63740104322e3825010066666666666606400101250104322e3825010066666666666606400101250104322e372501009a99999999990540010125",
         },
     ];
 
@@ -627,8 +754,20 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
         GoldenCase::Server {
             name: "push_economic_calendar",
             frame: ServerFrame::Push(PushEvent::EconomicCalendar(EconomicCalendarSnapshot {
+                window_start: CalendarDate {
+                    year: 2026,
+                    month: 12,
+                    day: 14,
+                },
+                window_end: CalendarDate {
+                    year: 2026,
+                    month: 12,
+                    day: 20,
+                },
                 events: vec![
                     CalendarEvent {
+                        event_id: "ev-eu-ecb-20261219".to_owned(),
+                        series_id: None,
                         date: CalendarDate {
                             year: 2026,
                             month: 12,
@@ -636,14 +775,20 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
                         },
                         seconds_of_day: None,
                         country_code: "EU".to_owned(),
+                        currency: Some("EUR".to_owned()),
+                        category: CalendarCategory::CentralBank,
                         name: "ECB Bulletin".to_owned(),
                         importance: CalendarImportance::Unspecified,
                         reference: None,
                         actual: None,
                         forecast: None,
                         previous: None,
+                        revised_previous: None,
+                        polarity: CalendarPolarity::Neutral,
                     },
                     CalendarEvent {
+                        event_id: "ev-us-pce-20261219".to_owned(),
+                        series_id: Some("us-core-pce".to_owned()),
                         date: CalendarDate {
                             year: 2026,
                             month: 12,
@@ -651,17 +796,37 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
                         },
                         seconds_of_day: Some(45_000),
                         country_code: "US".to_owned(),
+                        currency: Some("USD".to_owned()),
+                        category: CalendarCategory::Inflation,
                         name: "Core PCE".to_owned(),
                         importance: CalendarImportance::High,
                         reference: Some("Nov".to_owned()),
-                        actual: Some("2.8%".to_owned()),
-                        forecast: Some("2.9%".to_owned()),
-                        previous: Some("2.8%".to_owned()),
+                        actual: Some(CalendarMetricValue {
+                            display: "2.8%".to_owned(),
+                            numeric: Some(2.8),
+                            unit: Some("%".to_owned()),
+                        }),
+                        forecast: Some(CalendarMetricValue {
+                            display: "2.9%".to_owned(),
+                            numeric: Some(2.9),
+                            unit: Some("%".to_owned()),
+                        }),
+                        previous: Some(CalendarMetricValue {
+                            display: "2.8%".to_owned(),
+                            numeric: Some(2.8),
+                            unit: Some("%".to_owned()),
+                        }),
+                        revised_previous: Some(CalendarMetricValue {
+                            display: "2.7%".to_owned(),
+                            numeric: Some(2.7),
+                            unit: Some("%".to_owned()),
+                        }),
+                        polarity: CalendarPolarity::LowerIsStronger,
                     },
                 ],
                 updated_at_ms: 1_750_000_004_000,
             })),
-            expected_hex: "02040200ea07ea070c0c13130202c8af0202455555530c084543422042756c6c6574696e436f7265205043450c02034e6f760204322e38250204322e39250204322e382500a0eb207497010000",
+            expected_hex: "0204ea070c0eea070c1402121265762d65752d6563622d323032363132313965762d75732d7063652d3230323631323139020b75732d636f72652d70636500ea07ea070c0c13130202c8af020245555553030303455552555344210c084543422042756c6c6574696e436f7265205043450c02034e6f760204322e3825010066666666666606400101250204322e3925010033333333333307400101250204322e3825010066666666666606400101250204322e372501009a999999999905400101250600a0eb207497010000",
         },
         GoldenCase::Server {
             name: "push_fear_and_greed_zero",
@@ -829,7 +994,7 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
 #[test]
 fn golden_v1_vectors_match_byte_for_byte_and_round_trip() {
     let cases = golden_v1_cases();
-    assert_eq!(cases.len(), 56);
+    assert_eq!(cases.len(), 60);
     let mut buf = bitcode::Buffer::new();
 
     for case in cases {

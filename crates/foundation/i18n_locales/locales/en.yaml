@@ -728,18 +728,126 @@ widget:
     title: Empty Pane
   economic_calendar:
     actual: Actual
+    alert_scope: Alert scope
+    alerts: Alerts
     all: ALL
+    all_categories: All categories
+    all_countries: All countries
+    all_day: All day
+    americas: Americas
+    apply: Apply
+    asia_pacific: Asia-Pacific
+    back_to_this_week: Back to This Week
+    batch_toast_detail: '%{lead} · %{top}'
+    batch_toast_title: '%{count} Economic Releases'
+    category: Category
+    category_level:
+      bonds: Bonds
+      central_bank: Central Bank
+      confidence: Confidence
+      consumer: Consumer
+      employment: Employment
+      growth: Growth
+      holiday: Holiday
+      housing: Housing
+      inflation: Inflation
+      manufacturing: Manufacturing
+      other: Other
+      speech: Speech
+      trade: Trade
+      unspecified: Unspecified
+    clear_all_filters: Clear all filters
+    copy_summary: Copy summary
     country: Country
+    country_name:
+      ae: United Arab Emirates
+      ar: Argentina
+      at: Austria
+      au: Australia
+      be: Belgium
+      br: Brazil
+      ca: Canada
+      ch: Switzerland
+      cl: Chile
+      cn: China
+      co: Colombia
+      cz: Czech Republic
+      de: Germany
+      es: Spain
+      eu: Eurozone
+      fr: France
+      gb: United Kingdom
+      hk: Hong Kong
+      hu: Hungary
+      id: Indonesia
+      ie: Ireland
+      il: Israel
+      in: India
+      it: Italy
+      jp: Japan
+      kr: South Korea
+      mx: Mexico
+      my: Malaysia
+      nl: Netherlands
+      "no": Norway
+      nz: New Zealand
+      pe: Peru
+      ph: Philippines
+      pl: Poland
+      pt: Portugal
+      ru: Russia
+      sa: Saudi Arabia
+      se: Sweden
+      sg: Singapore
+      th: Thailand
+      tr: Turkey
+      tw: Taiwan
+      uk: United Kingdom
+      us: United States
+      za: South Africa
+    currency: Currency
+    custom: Custom range
+    date: Date
+    date_placeholder: YYYY-MM-DD
+    date_range: Date range
+    day_header_count: '%{date} (%{count})'
     day_label: '%{weekday}, %{month} %{day}, %{year}'
+    description: Description
+    detail_unavailable: Event details temporarily unavailable
+    elapsed_ago: '%{duration} ago'
+    empty_no_matches: No matching economic events
+    empty_snapshot: No economic events in this range
+    entitlement_required: Economic calendar access requires an active subscription
+    europe: Europe
+    events_count: '%{matched} / %{total} events'
+    events_total: '%{total} events'
     filter_choice: '%{filter}: %{value}'
+    filters: Filters
+    filters_count: 'Filters (%{count})'
     forecast: Forecast
+    from: From
+    g7: G7
+    high_importance: High
+    historical_range: Historical range
     importance: Importance
     importance_level:
       high: High
       low: Low
       medium: Medium
       unspecified: Unspecified
+    in_countdown: 'In %{duration}'
+    invalid_range: Invalid date range (YYYY-MM-DD, start <= end, max 93 days)
+    jump_to_now: Jump to NOW
+    lead_15m: 15 min
+    lead_1m: 1 min
+    lead_5m: 5 min
+    lead_off: 'Off'
+    lead_time: Pre-release lead time
+    loading_detail: Loading details...
+    loading_range: Loading range...
+    local_time: 'Local %{time}'
     logged_out: <p align="center">You need to register or log in to use this feature.</p>
+    major_economies: Major economies
     month:
       april: April
       august: August
@@ -753,10 +861,53 @@ widget:
       november: November
       october: October
       september: September
+    mute: Mute alerts
     name: Name
+    next_period: Next period
+    next_up: NEXT
+    next_week: Next week
+    no_history: No historical series available
+    no_upcoming: No upcoming events
+    now: NOW
+    on_release: Alert on release
+    only_this_category: 'Only category: %{category}'
+    only_this_country: 'Only country: %{country}'
+    open_source: Open official source
+    past_releases: Past releases
+    period_1y: 1Y
+    period_3y: 3Y
+    period_all: All
+    pin_event: Pin
+    pinned_only: Pinned
+    prev_period: Previous period
     previous: Previous
+    reference: Period
     refresh: Refresh
     reset: Reset
+    reset_filters: Reset all
+    revised_from: 'Revised from %{initial}'
+    scope_all_matched: All matching filters
+    scope_high_and_pinned: High importance & pinned
+    scope_pinned_only: Pinned only
+    search_placeholder: Search events, country, currency...
+    sound_alerts: Sound alerts
+    source: Source
+    surprise: Surprise
+    synced: 'Synced %{time}'
+    this_week: This week
+    to: To
+    toast_alerts: Toast notifications
+    toast_pre_release_title: 'Upcoming: %{name}'
+    toast_release_detail: 'Actual %{actual} · Forecast %{forecast}'
+    toast_release_title: 'Released: %{name}'
+    today: Today
+    tomorrow: Tomorrow
+    unmute: Unmute alerts
+    unpin_event: Unpin
+    upcoming_only: Upcoming only
+    us_only: US only
+    utc_time: 'UTC %{time}'
+    view_details: View details & chart
     weekday:
       friday: Friday
       monday: Monday
@@ -765,6 +916,7 @@ widget:
       thursday: Thursday
       tuesday: Tuesday
       wednesday: Wednesday
+    yesterday: Yesterday
   liquidations:
     audio_disable: Sound off
     audio_enable: Sound on

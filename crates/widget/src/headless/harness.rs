@@ -129,6 +129,8 @@ impl WidgetHarness {
         });
         let spy_venue = Arc::clone(&spy);
         host.set_venue_action_handler(move |req| spy_venue.record_venue_request(req));
+        let spy_toast = Arc::clone(&spy);
+        host.set_push_toast_handler(move |item| spy_toast.record_toast(item));
 
         let services = Arc::clone(&host.services);
         setup_services(runtime.handle(), &services, &mut host);

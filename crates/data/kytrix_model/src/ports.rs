@@ -6,10 +6,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     domains::{
-        CryptoEtfSnapshot, EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexQuote,
-        MarketIndicesCatalog, NewsEvent, PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate,
-        WalletChain, WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch, XSelection,
-        XUserProfile,
+        CalendarDate, CryptoEtfSnapshot, EconomicCalendarDetail, EconomicCalendarRange,
+        EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexQuote, MarketIndicesCatalog,
+        NewsEvent, PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate, WalletChain,
+        WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch, XSelection, XUserProfile,
     },
     error::{KytrixError, MutationOutcome},
     session::{AccountIdentity, AuthSessionState, LoginFlowStarted, SessionEntitlements},
@@ -43,6 +43,17 @@ pub trait KytrixDataSource: Send + Sync {
     fn subscribe_economic_calendar(
         &self,
     ) -> BoxFuture<'_, Result<DataStream<EconomicCalendarSnapshot>, KytrixError>>;
+    fn fetch_economic_calendar_range(
+        &self,
+        from: CalendarDate,
+        to: CalendarDate,
+    ) -> BoxFuture<'_, Result<EconomicCalendarRange, KytrixError>>;
+    fn fetch_economic_calendar_detail(
+        &self,
+        event_id: SmolStr,
+        series_id: Option<SmolStr>,
+        history_limit: Option<u16>,
+    ) -> BoxFuture<'_, Result<EconomicCalendarDetail, KytrixError>>;
     fn subscribe_fear_and_greed(
         &self,
     ) -> BoxFuture<'_, Result<DataStream<FearAndGreedSnapshot>, KytrixError>>;

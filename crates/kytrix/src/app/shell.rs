@@ -90,6 +90,7 @@ struct PendingPickerRequest {
 
 type PendingPickerQueue = Rc<RefCell<Vec<PendingPickerRequest>>>;
 type PendingCommandQueue = Arc<parking_lot::Mutex<Vec<ShellHostCommand>>>;
+type PendingToastQueue = Arc<parking_lot::Mutex<Vec<ToastItem>>>;
 type PendingVenueRequestQueue = Rc<RefCell<Vec<VenueHostRequest>>>;
 
 pub struct ShellApp {
@@ -114,6 +115,7 @@ pub struct ShellApp {
     workspace_slot_node: NodeId,
     pending_pickers: PendingPickerQueue,
     pending_commands: PendingCommandQueue,
+    pending_widget_toasts: PendingToastQueue,
     venue_requests: PendingVenueRequestQueue,
     venue_states_rx: watch::Receiver<Arc<[(VenueId, VenueLoadState)]>>,
     venues_cfg_rx: watch::Receiver<Arc<VenuesSnapshot>>,
@@ -197,6 +199,15 @@ impl ShellApp {
             cmd_clip
                 .lock()
                 .push(ShellHostCommand::CopyClipboard(SmolStr::new(text)));
+        });
+
+        let pending_widget_toasts: PendingToastQueue =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let toast_q = Arc::clone(&pending_widget_toasts);
+        let toast_wake = host.dispatcher.clone();
+        host.set_push_toast_handler(move |item| {
+            toast_q.lock().push(item);
+            toast_wake.wake();
         });
 
         let pending_pickers: PendingPickerQueue = Rc::new(RefCell::new(Vec::new()));
@@ -364,6 +375,7 @@ impl ShellApp {
             workspace_slot_node,
             pending_pickers,
             pending_commands,
+            pending_widget_toasts,
             venue_requests,
             venue_states_rx,
             venues_cfg_rx,
@@ -1049,6 +1061,10 @@ impl ShellApp {
             &tr_now,
         );
 
+        let queued_toasts: Vec<ToastItem> = self.pending_widget_toasts.lock().drain(..).collect();
+        for item in queued_toasts {
+            self.toast_host.push(window, item, &theme);
+        }
         self.toast_host.tick(window, window.clock_s(), &theme);
 
         self.manager.is_animating(window)

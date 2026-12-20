@@ -15,7 +15,7 @@ use data_core::{
     ws_metrics::{WsConnectionState, WsMetricKind},
 };
 use kytrix_model::{
-    domains::{NewsEvent, ShippingArea, WalletChain, XFeedEvent},
+    domains::{CalendarDate, NewsEvent, ShippingArea, WalletChain, XFeedEvent},
     error::{KytrixError, MutationOutcome},
     ports::{KytrixAuthService, KytrixDataSource},
     session::{AuthSessionState, LinkedIdentity, OAuthProvider, PlanCode},
@@ -359,6 +359,66 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
             client.subscribe_market_indices(Vec::new()).await,
             Err(KytrixError::InvalidArgument { .. })
         ));
+        let cal_from = CalendarDate {
+            year: 2026,
+            month: 3,
+            day: 16,
+        };
+        let cal_to = CalendarDate {
+            year: 2026,
+            month: 3,
+            day: 22,
+        };
+        let cal_range = client
+            .fetch_economic_calendar_range(cal_from, cal_to)
+            .await
+            .expect("calendar range rpc");
+        assert_eq!(cal_range.from, cal_from);
+        assert_eq!(cal_range.to, cal_to);
+        assert_eq!(cal_range.events.len(), 1);
+        assert!(matches!(
+            client.fetch_economic_calendar_range(cal_to, cal_from).await,
+            Err(KytrixError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            client
+                .fetch_economic_calendar_range(
+                    CalendarDate {
+                        year: 2026,
+                        month: 1,
+                        day: 1
+                    },
+                    CalendarDate {
+                        year: 2026,
+                        month: 4,
+                        day: 5
+                    },
+                )
+                .await,
+            Err(KytrixError::InvalidArgument { .. })
+        ));
+        let cal_detail = client
+            .fetch_economic_calendar_detail(
+                SmolStr::new_static("ev-range-1"),
+                Some(SmolStr::new_static("us-cpi-yoy")),
+                Some(2),
+            )
+            .await
+            .expect("calendar detail rpc");
+        assert_eq!(cal_detail.event_id, "ev-range-1");
+        assert_eq!(cal_detail.history.len(), 2);
+        assert!(matches!(
+            client
+                .fetch_economic_calendar_detail(SmolStr::new_static("  "), None, None)
+                .await,
+            Err(KytrixError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            client
+                .fetch_economic_calendar_detail(SmolStr::new_static("ev-1"), None, Some(0))
+                .await,
+            Err(KytrixError::InvalidArgument { .. })
+        ));
 
         let mut etf_stream = client.subscribe_crypto_etf().await.expect("sub etf");
         let mut cat_stream = client
@@ -405,6 +465,16 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
         ));
         server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::EconomicCalendar(
             wire::EconomicCalendarSnapshot {
+                window_start: wire::CalendarDate {
+                    year: 2026,
+                    month: 3,
+                    day: 16,
+                },
+                window_end: wire::CalendarDate {
+                    year: 2026,
+                    month: 3,
+                    day: 22,
+                },
                 events: vec![],
                 updated_at_ms: 1_700_000_000_000,
             },
