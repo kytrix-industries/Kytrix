@@ -19,22 +19,25 @@ use crate::wire::{
         MAX_CALENDAR_UNIT_LEN, MAX_CLIENT_WS_FRAME_BYTES, MAX_CNN_INDICATOR_POINTS,
         MAX_CNN_INDICATORS, MAX_DISPLAY_HANDLE_LEN, MAX_DISPLAY_NAME_LEN, MAX_ETF_ASSETS,
         MAX_ETF_ROWS, MAX_ETF_TICKERS, MAX_EVENT_ID_LEN, MAX_FEAR_AND_GREED_HISTORY_POINTS,
-        MAX_FEAR_AND_GREED_SCORE_BPS, MAX_INDEX_CATEGORIES, MAX_INDEX_DEFINITIONS,
-        MAX_LINKED_IDENTITIES, MAX_NEWS_CHANNEL_LEN, MAX_NEWS_CONTENT_LEN, MAX_NEWS_ID_LEN,
-        MAX_NEWS_SNAPSHOT, MAX_NEWS_TITLE_LEN, MAX_NONCE_LEN, MAX_SERVER_WS_FRAME_BYTES,
-        MAX_SHIPPING_HEADING_DEG, MAX_SHIPPING_POSITIONS, MAX_SHIPPING_REMOVED, MAX_SHIPPING_SHIPS,
-        MAX_SUBSCRIPTION_TOPICS, MAX_TOKEN_SYMBOL_LEN, MAX_TOPIC_CODE_LEN, MAX_TX_HASH_LEN,
-        MAX_URL_LEN, MAX_USER_ID_LEN, MAX_WALLET_ADDRESS_LEN, MAX_WALLET_SELECTIONS,
-        MAX_WALLET_TOKEN_DECIMALS, MAX_X_DESCRIPTION_LEN, MAX_X_MEDIA_DIMENSION, MAX_X_MEDIA_ITEMS,
-        MAX_X_MEDIA_PIXELS, MAX_X_POSTS, MAX_X_POSTS_LIMIT, MAX_X_PROFILES, MAX_X_SEARCH_QUERY_LEN,
-        MAX_X_SELECTIONS, MAX_X_TEXT_SEGMENTS, MAX_X_USERNAME_LEN, MarketIndexCategory,
-        MarketIndexDefinition, MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem,
-        NewsKind, NewsSource, OAuthProvider, PentagonPizzaIndexSnapshot, PlanCode, PlanFeatures,
-        PushEvent, RejectedTopic, ResponsePayload, ServerFrame, SessionState, ShippingArea,
-        ShippingPosition, ShippingShip, ShippingUpdate, Topic, UsStocksFearAndGreedSeries,
-        WalletAssetKind, WalletChain, WalletSelection, WalletTransfer, WalletTxKind, WireError,
-        XFeedEvent, XMedia, XPost, XPostContent, XPostReference, XPostsBatch, XRepostedPost,
-        XSelection, XSelectionStatus, XTextSegment, XUserProfile, is_valid_calendar_date,
+        MAX_FEAR_AND_GREED_SCORE_BPS, MAX_INDEX_CATEGORIES, MAX_INDEX_CURRENCY_LEN,
+        MAX_INDEX_DEFINITIONS, MAX_INDEX_INTRADAY_POINTS, MAX_INDEX_MARKET_ID_LEN,
+        MAX_INDEX_PRICE_DECIMALS, MAX_LINKED_IDENTITIES, MAX_NEWS_CHANNEL_LEN,
+        MAX_NEWS_CONTENT_LEN, MAX_NEWS_ID_LEN, MAX_NEWS_SNAPSHOT, MAX_NEWS_TITLE_LEN,
+        MAX_NONCE_LEN, MAX_SERVER_WS_FRAME_BYTES, MAX_SHIPPING_HEADING_DEG, MAX_SHIPPING_POSITIONS,
+        MAX_SHIPPING_REMOVED, MAX_SHIPPING_SHIPS, MAX_SUBSCRIPTION_TOPICS, MAX_TOKEN_SYMBOL_LEN,
+        MAX_TOPIC_CODE_LEN, MAX_TX_HASH_LEN, MAX_URL_LEN, MAX_USER_ID_LEN, MAX_WALLET_ADDRESS_LEN,
+        MAX_WALLET_SELECTIONS, MAX_WALLET_TOKEN_DECIMALS, MAX_X_DESCRIPTION_LEN,
+        MAX_X_MEDIA_DIMENSION, MAX_X_MEDIA_ITEMS, MAX_X_MEDIA_PIXELS, MAX_X_POSTS,
+        MAX_X_POSTS_LIMIT, MAX_X_PROFILES, MAX_X_SEARCH_QUERY_LEN, MAX_X_SELECTIONS,
+        MAX_X_TEXT_SEGMENTS, MAX_X_USERNAME_LEN, MarketIndexAssetClass, MarketIndexCategory,
+        MarketIndexDefinition, MarketIndexIntradayPoint, MarketIndexIntradaySeries,
+        MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, NewsSource,
+        OAuthProvider, PentagonPizzaIndexSnapshot, PlanCode, PlanFeatures, PushEvent,
+        RejectedTopic, ResponsePayload, ServerFrame, SessionState, ShippingArea, ShippingPosition,
+        ShippingShip, ShippingUpdate, Topic, UsStocksFearAndGreedSeries, WalletAssetKind,
+        WalletChain, WalletSelection, WalletTransfer, WalletTxKind, WireError, XFeedEvent, XMedia,
+        XPost, XPostContent, XPostReference, XPostsBatch, XRepostedPost, XSelection,
+        XSelectionStatus, XTextSegment, XUserProfile, is_valid_calendar_date,
         validate_fear_and_greed_snapshot, validate_server_frame_bounds,
     },
 };
@@ -195,6 +198,19 @@ fn enum_helpers_parse_format_and_display() {
         assert_eq!(NewsKind::parse(&format!(" {s} ")), Some(kind));
     }
     assert_eq!(NewsKind::parse("sports"), None);
+
+    assert_eq!(MarketIndexAssetClass::ALL.len(), 7);
+    assert_eq!(
+        MarketIndexAssetClass::default(),
+        MarketIndexAssetClass::EquityIndex
+    );
+    for ac in MarketIndexAssetClass::ALL {
+        let s = ac.as_str();
+        assert_eq!(ac.to_string(), s);
+        assert_eq!(MarketIndexAssetClass::parse(s), Some(ac));
+        assert_eq!(MarketIndexAssetClass::parse(&format!("  {s}  ")), Some(ac));
+    }
+    assert_eq!(MarketIndexAssetClass::parse("other_invalid"), None);
 }
 
 #[test]
@@ -908,6 +924,11 @@ fn push_event_bounds_cover_all_ten_domains() {
                             en: "S&P".to_owned(),
                             zh: "标普".to_owned(),
                         },
+                        asset_class: MarketIndexAssetClass::EquityIndex,
+                        price_decimals: 2,
+                        market_id: Some("XNYS".to_owned()),
+                        currency: Some("USD".to_owned()),
+                        featured: true,
                     };
                     MAX_INDEX_DEFINITIONS + 1
                 ],
@@ -2277,10 +2298,175 @@ fn push_event_bounds_cover_all_ten_domains() {
                         en: "a".to_owned(),
                         zh: "a".to_owned(),
                     },
+                    asset_class: MarketIndexAssetClass::EquityIndex,
+                    price_decimals: 2,
+                    market_id: None,
+                    currency: None,
+                    featured: false,
                 }],
             }
         ))),
         Err(WireError::InvalidField("category"))
+    );
+    let valid_def = MarketIndexDefinition {
+        code: "SPX".to_owned(),
+        category: "us".to_owned(),
+        name: LocalizedLabel {
+            en: "S&P 500".to_owned(),
+            zh: "标普500".to_owned(),
+        },
+        asset_class: MarketIndexAssetClass::EquityIndex,
+        price_decimals: 2,
+        market_id: Some("XNYS".to_owned()),
+        currency: Some("USD".to_owned()),
+        featured: true,
+    };
+    let mut bad_def = valid_def.clone();
+    bad_def.price_decimals = MAX_INDEX_PRICE_DECIMALS + 1;
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::MarketIndicesCatalog(
+            MarketIndicesCatalog {
+                revision: 1,
+                categories: vec![],
+                indices: vec![bad_def],
+            }
+        ))),
+        Err(WireError::LimitExceeded("price_decimals"))
+    );
+    let mut bad_def = valid_def.clone();
+    bad_def.market_id = Some("X".repeat(MAX_INDEX_MARKET_ID_LEN + 1));
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::MarketIndicesCatalog(
+            MarketIndicesCatalog {
+                revision: 1,
+                categories: vec![],
+                indices: vec![bad_def],
+            }
+        ))),
+        Err(WireError::LimitExceeded("market_id"))
+    );
+    let mut bad_def = valid_def.clone();
+    bad_def.market_id = Some("xnys".to_owned());
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::MarketIndicesCatalog(
+            MarketIndicesCatalog {
+                revision: 1,
+                categories: vec![],
+                indices: vec![bad_def],
+            }
+        ))),
+        Err(WireError::InvalidField("market_id"))
+    );
+    let mut bad_def = valid_def.clone();
+    bad_def.currency = Some("U".repeat(MAX_INDEX_CURRENCY_LEN + 1));
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::MarketIndicesCatalog(
+            MarketIndicesCatalog {
+                revision: 1,
+                categories: vec![],
+                indices: vec![bad_def],
+            }
+        ))),
+        Err(WireError::LimitExceeded("currency"))
+    );
+    let mut bad_def = valid_def;
+    bad_def.currency = Some("U".to_owned());
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::MarketIndicesCatalog(
+            MarketIndicesCatalog {
+                revision: 1,
+                categories: vec![],
+                indices: vec![bad_def],
+            }
+        ))),
+        Err(WireError::InvalidField("currency"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::MarketIndexIntraday(
+            MarketIndexIntradaySeries {
+                code: "BAD CODE".to_owned(),
+                prev_close_price: 100.0,
+                is_previous_session: false,
+                points: vec![],
+            }
+        ))),
+        Err(WireError::InvalidField("code"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::MarketIndexIntraday(
+            MarketIndexIntradaySeries {
+                code: "SPX".to_owned(),
+                prev_close_price: f64::NAN,
+                is_previous_session: false,
+                points: vec![],
+            }
+        ))),
+        Err(WireError::InvalidField("prev_close_price"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::MarketIndexIntraday(
+            MarketIndexIntradaySeries {
+                code: "SPX".to_owned(),
+                prev_close_price: 100.0,
+                is_previous_session: false,
+                points: vec![
+                    MarketIndexIntradayPoint {
+                        timestamp_ms: 1_000,
+                        price: 100.0,
+                    };
+                    MAX_INDEX_INTRADAY_POINTS + 1
+                ],
+            }
+        ))),
+        Err(WireError::LimitExceeded("points"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::MarketIndexIntraday(
+            MarketIndexIntradaySeries {
+                code: "SPX".to_owned(),
+                prev_close_price: 100.0,
+                is_previous_session: false,
+                points: vec![MarketIndexIntradayPoint {
+                    timestamp_ms: 0,
+                    price: 100.0,
+                }],
+            }
+        ))),
+        Err(WireError::InvalidField("timestamp_ms"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::MarketIndexIntraday(
+            MarketIndexIntradaySeries {
+                code: "SPX".to_owned(),
+                prev_close_price: 100.0,
+                is_previous_session: false,
+                points: vec![
+                    MarketIndexIntradayPoint {
+                        timestamp_ms: 2_000,
+                        price: 100.0,
+                    },
+                    MarketIndexIntradayPoint {
+                        timestamp_ms: 1_000,
+                        price: 101.0,
+                    },
+                ],
+            }
+        ))),
+        Err(WireError::InvalidField("timestamp_ms"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::MarketIndexIntraday(
+            MarketIndexIntradaySeries {
+                code: "SPX".to_owned(),
+                prev_close_price: 100.0,
+                is_previous_session: false,
+                points: vec![MarketIndexIntradayPoint {
+                    timestamp_ms: 1_000,
+                    price: f64::INFINITY,
+                }],
+            }
+        ))),
+        Err(WireError::InvalidField("price"))
     );
     assert_eq!(
         validate_server_frame_bounds(&ServerFrame::Push(PushEvent::MarketIndexQuote(
@@ -2770,6 +2956,24 @@ fn push_event_bounds_cover_all_ten_domains() {
             en: "S&P".to_owned(),
             zh: "标普".to_owned(),
         },
+        asset_class: MarketIndexAssetClass::EquityIndex,
+        price_decimals: 2,
+        market_id: Some("XNYS".to_owned()),
+        currency: Some("USD".to_owned()),
+        featured: true,
+    });
+    assert_truncated_prefixes(&MarketIndexIntradayPoint {
+        timestamp_ms: 1_750_000_000_000,
+        price: 5800.5,
+    });
+    assert_truncated_prefixes(&MarketIndexIntradaySeries {
+        code: "SPX".to_owned(),
+        prev_close_price: 5790.0,
+        is_previous_session: false,
+        points: vec![MarketIndexIntradayPoint {
+            timestamp_ms: 1_750_000_000_000,
+            price: 5800.5,
+        }],
     });
     assert_truncated_prefixes(&MarketIndicesCatalog {
         revision: 1,
@@ -2996,6 +3200,7 @@ fn push_event_bounds_cover_all_ten_domains() {
     assert!(buf.decode::<CalendarPolarity>(&[]).is_err());
     assert!(buf.decode::<XSelectionStatus>(&[]).is_err());
     assert!(buf.decode::<CnnIndicatorKind>(&[]).is_err());
+    assert!(buf.decode::<MarketIndexAssetClass>(&[]).is_err());
 }
 
 proptest! {
@@ -3150,6 +3355,32 @@ proptest! {
             validate_server_frame_bounds(&frame).is_ok(),
             valid_addr && valid_dec && valid_usd
         );
+    }
+
+    #[test]
+    fn market_index_intraday_bounds_match_contract(
+        len in 0usize..=245usize,
+        monotonic in any::<bool>(),
+    ) {
+        let capped_len = len.min(MAX_INDEX_INTRADAY_POINTS + 2);
+        let points: Vec<MarketIndexIntradayPoint> = (0..capped_len)
+            .map(|i| MarketIndexIntradayPoint {
+                timestamp_ms: if monotonic || i == 0 {
+                    1_750_000_000_000 + (i as i64) * 60_000
+                } else {
+                    1_750_000_000_000 - (i as i64) * 60_000
+                },
+                price: 100.0 + (i as f64) * 0.25,
+            })
+            .collect();
+        let frame = ServerFrame::Push(PushEvent::MarketIndexIntraday(MarketIndexIntradaySeries {
+            code: "SPX".to_owned(),
+            prev_close_price: 100.0,
+            is_previous_session: false,
+            points,
+        }));
+        let valid = capped_len <= MAX_INDEX_INTRADAY_POINTS && (monotonic || capped_len <= 1);
+        prop_assert_eq!(validate_server_frame_bounds(&frame).is_ok(), valid);
     }
 }
 
@@ -3496,4 +3727,117 @@ fn fear_and_greed_validation_rejects_all_negative_boundaries() {
         decode_server_frame_with(&encoded_bad, &mut buf),
         Err(WireError::InvalidField("updated_at_ms"))
     );
+}
+
+#[test]
+fn crafted_malformed_bitcode_market_indices_frames_rejected_without_panic() {
+    let valid_def = |price_decimals: u8, currency: &str, market_id: &str| MarketIndexDefinition {
+        code: "SPX".to_owned(),
+        category: "us".to_owned(),
+        name: LocalizedLabel {
+            en: "S&P 500".to_owned(),
+            zh: "标普500".to_owned(),
+        },
+        asset_class: MarketIndexAssetClass::EquityIndex,
+        price_decimals,
+        market_id: Some(market_id.to_owned()),
+        currency: Some(currency.to_owned()),
+        featured: true,
+    };
+    let catalog_frame = |def: MarketIndexDefinition| {
+        ServerFrame::Push(PushEvent::MarketIndicesCatalog(MarketIndicesCatalog {
+            revision: 1,
+            categories: vec![MarketIndexCategory {
+                code: "us".to_owned(),
+                name: LocalizedLabel {
+                    en: "US".to_owned(),
+                    zh: "美股".to_owned(),
+                },
+            }],
+            indices: vec![def],
+        }))
+    };
+
+    let malformed_frames = vec![
+        catalog_frame(valid_def(7, "USD", "US_NYSE")),
+        catalog_frame(valid_def(2, "usd", "US_NYSE")),
+        catalog_frame(valid_def(2, "USD", "us_nyse")),
+        ServerFrame::Push(PushEvent::MarketIndexIntraday(MarketIndexIntradaySeries {
+            code: "SPX".to_owned(),
+            prev_close_price: 5000.0,
+            is_previous_session: false,
+            points: (0..241)
+                .map(|i| MarketIndexIntradayPoint {
+                    timestamp_ms: 1_750_000_000_000 + (i as i64) * 60_000,
+                    price: 5000.0 + i as f64,
+                })
+                .collect(),
+        })),
+        ServerFrame::Push(PushEvent::MarketIndexIntraday(MarketIndexIntradaySeries {
+            code: "SPX".to_owned(),
+            prev_close_price: 5000.0,
+            is_previous_session: false,
+            points: vec![
+                MarketIndexIntradayPoint {
+                    timestamp_ms: 1_750_000_120_000,
+                    price: 5001.0,
+                },
+                MarketIndexIntradayPoint {
+                    timestamp_ms: 1_750_000_060_000,
+                    price: 5000.5,
+                },
+            ],
+        })),
+        ServerFrame::Push(PushEvent::MarketIndexIntraday(MarketIndexIntradaySeries {
+            code: "SPX".to_owned(),
+            prev_close_price: f64::NAN,
+            is_previous_session: false,
+            points: vec![MarketIndexIntradayPoint {
+                timestamp_ms: 1_750_000_000_000,
+                price: 5000.0,
+            }],
+        })),
+        ServerFrame::Push(PushEvent::MarketIndexIntraday(MarketIndexIntradaySeries {
+            code: "SPX".to_owned(),
+            prev_close_price: 5000.0,
+            is_previous_session: false,
+            points: vec![MarketIndexIntradayPoint {
+                timestamp_ms: 1_750_000_000_000,
+                price: f64::INFINITY,
+            }],
+        })),
+        ServerFrame::Push(PushEvent::MarketIndexQuote(MarketIndexQuote {
+            code: "SPX".to_owned(),
+            last_price: f64::NAN,
+            open_price: 5000.0,
+            high_price: 5010.0,
+            low_price: 4990.0,
+            prev_close_price: 5000.0,
+            change_pct: 0.0,
+            is_trading: true,
+            timestamp_ms: 1_750_000_000_000,
+        })),
+        ServerFrame::Push(PushEvent::MarketIndexQuote(MarketIndexQuote {
+            code: "SPX".to_owned(),
+            last_price: 5005.0,
+            open_price: f64::NEG_INFINITY,
+            high_price: 5010.0,
+            low_price: 4990.0,
+            prev_close_price: 5000.0,
+            change_pct: 0.1,
+            is_trading: true,
+            timestamp_ms: 1_750_000_000_000,
+        })),
+    ];
+
+    let mut scratch = bitcode::Buffer::new();
+    for frame in &malformed_frames {
+        let encoded = encode_server_frame_into(frame, &mut scratch);
+        assert!(decode_server_frame_with(&encoded, &mut scratch).is_err());
+        if encoded.len() > 2 {
+            assert!(decode_server_frame_with(&encoded[..encoded.len() / 2], &mut scratch).is_err());
+        }
+    }
+    assert!(decode_server_frame_with(&[], &mut scratch).is_err());
+    assert!(decode_server_frame_with(&[0xff, 0xff, 0xff, 0xff], &mut scratch).is_err());
 }

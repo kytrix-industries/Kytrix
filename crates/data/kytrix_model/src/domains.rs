@@ -1,4 +1,4 @@
-use std::cmp::Ordering;
+use std::{cmp::Ordering, fmt};
 
 use data_core::time::UnixMillis;
 use serde::{Deserialize, Serialize};
@@ -9,6 +9,10 @@ pub const MAX_CALENDAR_HISTORY_LIMIT: u16 = 60;
 pub const DEFAULT_CALENDAR_HISTORY_LIMIT: u16 = 36;
 pub const MAX_X_SEARCH_PROFILES: usize = 10;
 pub const MAX_X_SELECTIONS: usize = 5_000;
+pub const MAX_INDEX_INTRADAY_POINTS: usize = 240;
+pub const MAX_INDEX_PRICE_DECIMALS: u8 = 6;
+pub const MAX_INDEX_MARKET_ID_LEN: usize = 16;
+pub const MAX_INDEX_CURRENCY_LEN: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct CalendarDate {
@@ -128,6 +132,63 @@ pub struct LocalizedLabel {
     pub zh: SmolStr,
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarketIndexAssetClass {
+    #[default]
+    EquityIndex = 0,
+    Forex = 1,
+    BondYield = 2,
+    Commodity = 3,
+    Volatility = 4,
+    Crypto = 5,
+    Other = 6,
+}
+
+impl MarketIndexAssetClass {
+    pub const ALL: [Self; 7] = [
+        Self::EquityIndex,
+        Self::Forex,
+        Self::BondYield,
+        Self::Commodity,
+        Self::Volatility,
+        Self::Crypto,
+        Self::Other,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EquityIndex => "equity_index",
+            Self::Forex => "forex",
+            Self::BondYield => "bond_yield",
+            Self::Commodity => "commodity",
+            Self::Volatility => "volatility",
+            Self::Crypto => "crypto",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "equity_index" => Some(Self::EquityIndex),
+            "forex" => Some(Self::Forex),
+            "bond_yield" => Some(Self::BondYield),
+            "commodity" => Some(Self::Commodity),
+            "volatility" => Some(Self::Volatility),
+            "crypto" => Some(Self::Crypto),
+            "other" => Some(Self::Other),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for MarketIndexAssetClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MarketIndexCategory {
     pub code: SmolStr,
@@ -139,6 +200,11 @@ pub struct MarketIndexDefinition {
     pub code: SmolStr,
     pub category: SmolStr,
     pub name: LocalizedLabel,
+    pub asset_class: MarketIndexAssetClass,
+    pub price_decimals: u8,
+    pub market_id: Option<SmolStr>,
+    pub currency: Option<SmolStr>,
+    pub featured: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -159,6 +225,26 @@ pub struct MarketIndexQuote {
     pub change_pct: f64,
     pub is_trading: bool,
     pub timestamp_ms: UnixMillis,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MarketIndexIntradayPoint {
+    pub timestamp_ms: UnixMillis,
+    pub price: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MarketIndexIntradaySeries {
+    pub code: SmolStr,
+    pub prev_close_price: f64,
+    pub is_previous_session: bool,
+    pub points: Vec<MarketIndexIntradayPoint>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum MarketIndexEvent {
+    Quote(MarketIndexQuote),
+    Intraday(MarketIndexIntradaySeries),
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

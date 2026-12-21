@@ -9,10 +9,13 @@ accesskit.workspace = true
 ahash.workspace = true
 data_core.workspace = true
 i18n.workspace = true
+jiff.workspace = true
 kytrix_model.workspace = true
 serde.workspace = true
+smallvec.workspace = true
 smol_str = { workspace = true, features = ["serde"] }
 thiserror.workspace = true
+time.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 ui = { workspace = true }
@@ -22,6 +25,11 @@ widget.workspace = true
 i18n_locales.workspace = true
 proptest.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "perf_gate"
+harness = false

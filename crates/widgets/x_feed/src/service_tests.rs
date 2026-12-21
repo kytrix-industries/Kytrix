@@ -160,7 +160,7 @@ impl KytrixDataSource for MockDataSource {
     fn subscribe_market_indices(
         &self,
         _codes: Vec<SmolStr>,
-    ) -> BoxFuture<'_, Result<DataStream<kytrix_model::domains::MarketIndexQuote>, KytrixError>>
+    ) -> BoxFuture<'_, Result<DataStream<kytrix_model::domains::MarketIndexEvent>, KytrixError>>
     {
         Box::pin(async { Err(KytrixError::Closed) })
     }

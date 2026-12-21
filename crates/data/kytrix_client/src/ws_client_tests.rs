@@ -16,8 +16,8 @@ use data_core::{
 };
 use kytrix_model::{
     domains::{
-        CalendarDate, NewsEvent, ShippingArea, WalletAssetKind, WalletChain, WalletTxKind,
-        XFeedEvent,
+        CalendarDate, MarketIndexEvent, NewsEvent, ShippingArea, WalletAssetKind, WalletChain,
+        WalletTxKind, XFeedEvent,
     },
     error::{KytrixError, MutationOutcome},
     ports::{KytrixAuthService, KytrixDataSource},
@@ -530,6 +530,17 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
                 published_at_ms: 1_700_000_000_000,
             }),
         )));
+        server.push_server_frame(wire::ServerFrame::Push(
+            wire::PushEvent::MarketIndexIntraday(wire::MarketIndexIntradaySeries {
+                code: "SPX".to_owned(),
+                prev_close_price: 5085.0,
+                is_previous_session: false,
+                points: vec![wire::MarketIndexIntradayPoint {
+                    timestamp_ms: 1_700_000_000_000,
+                    price: 5100.25,
+                }],
+            }),
+        ));
         server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::MarketIndexQuote(
             wire::MarketIndexQuote {
                 code: "SPX".to_owned(),
@@ -617,7 +628,14 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
             next_item(&mut news_stream).await,
             NewsEvent::Item(_)
         ));
-        assert_eq!(next_item(&mut idx_stream).await.code.as_str(), "SPX");
+        assert!(matches!(
+            next_item(&mut idx_stream).await,
+            MarketIndexEvent::Intraday(ref s) if s.code.as_str() == "SPX"
+        ));
+        assert!(matches!(
+            next_item(&mut idx_stream).await,
+            MarketIndexEvent::Quote(ref q) if q.code.as_str() == "SPX"
+        ));
         assert_eq!(next_item(&mut ship_stream).await.seq, 1);
         let eth_item = next_item(&mut eth_tx_stream).await;
         assert_eq!(eth_item.token_symbol.as_str(), "ETH");
@@ -683,7 +701,14 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
             panic!("expected replayed news snapshot");
         };
         assert_eq!(replayed_news.len(), 1);
-        assert_eq!(next_item(&mut idx_replay).await.code.as_str(), "SPX");
+        assert!(matches!(
+            next_item(&mut idx_replay).await,
+            MarketIndexEvent::Intraday(ref s) if s.code.as_str() == "SPX"
+        ));
+        assert!(matches!(
+            next_item(&mut idx_replay).await,
+            MarketIndexEvent::Quote(ref q) if q.code.as_str() == "SPX"
+        ));
         assert!(next_item(&mut ship_replay).await.keyframe);
 
         drop((
@@ -2296,5 +2321,116 @@ fn ws_client_inflight_dial_abort_and_post_dial_route_race() {
             Err(KytrixError::Network { .. })
         ));
         failing_client.shutdown();
+    });
+}
+
+#[test]
+fn ws_client_256_symbol_replay_plus_live_tick_burst_without_backpressure_gap() {
+    test_rt().block_on(async {
+        let server = FakeKytrixServer::start(test_handle()).await;
+        server.state().lock().ws_send_session_state_on_connect = Some(sample_session_state(
+            "99999999-2222-3333-4444-555555555555",
+            "Replay Burst",
+            wire::PlanCode::Pro,
+        ));
+        let transport = plaintext_transport();
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let auth = Arc::new(AuthClient::new(
+            server.endpoints(),
+            Arc::clone(&transport),
+            secrets,
+            test_handle(),
+        ));
+        sign_in(&auth).await;
+        let client = KytrixClient::with_config(
+            Arc::clone(&auth),
+            Arc::clone(&transport),
+            server.endpoints(),
+            test_handle(),
+            KytrixClientConfig::default(),
+        );
+
+        let codes: Vec<SmolStr> = (0..256)
+            .map(|i| SmolStr::new(format!("IDX_{i:04}")))
+            .collect();
+        let mut sub_1 = client
+            .subscribe_market_indices(codes.clone())
+            .await
+            .expect("subscribe 256 symbols");
+
+        for chunk in codes.chunks(32) {
+            for code in chunk {
+                server.push_server_frame(wire::ServerFrame::Push(
+                    wire::PushEvent::MarketIndexIntraday(wire::MarketIndexIntradaySeries {
+                        code: code.to_string(),
+                        prev_close_price: 100.0,
+                        is_previous_session: false,
+                        points: vec![wire::MarketIndexIntradayPoint {
+                            timestamp_ms: 1_750_000_000_000,
+                            price: 101.0,
+                        }],
+                    }),
+                ));
+                server.push_server_frame(wire::ServerFrame::Push(
+                    wire::PushEvent::MarketIndexQuote(wire::MarketIndexQuote {
+                        code: code.to_string(),
+                        last_price: 101.0,
+                        open_price: 100.5,
+                        high_price: 102.0,
+                        low_price: 99.5,
+                        prev_close_price: 100.0,
+                        change_pct: 1.0,
+                        is_trading: true,
+                        timestamp_ms: 1_750_000_060_000,
+                    }),
+                ));
+            }
+            for _ in 0..(chunk.len() * 2) {
+                let _ = next_item(&mut sub_1).await;
+            }
+        }
+
+        let mut sub_2 = client
+            .subscribe_market_indices(codes.clone())
+            .await
+            .expect("second 256-symbol subscriber receives replay");
+
+        for (burst_i, code) in codes.iter().take(8).enumerate() {
+            server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::MarketIndexQuote(
+                wire::MarketIndexQuote {
+                    code: code.to_string(),
+                    last_price: 200.0 + burst_i as f64,
+                    open_price: 100.5 + burst_i as f64,
+                    high_price: 200.0 + burst_i as f64,
+                    low_price: 99.5 + burst_i as f64,
+                    prev_close_price: 100.0 + burst_i as f64,
+                    change_pct: 100.0,
+                    is_trading: true,
+                    timestamp_ms: 1_750_000_120_000,
+                },
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let mut items_2 = 0usize;
+        let mut gaps_2 = 0usize;
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(120), sub_2.recv()).await
+        {
+            match ev {
+                StreamEvent::Item(_) => items_2 += 1,
+                StreamEvent::GapDetected => gaps_2 += 1,
+                StreamEvent::Status(_) => {}
+            }
+            if items_2 == 520 {
+                break;
+            }
+        }
+        assert_eq!(gaps_2, 0, "replay + live burst triggered BackpressureGap");
+        assert_eq!(items_2, 520);
+
+        drop(sub_2);
+        drop(sub_1);
+        client.shutdown();
     });
 }

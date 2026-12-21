@@ -1,24 +1,29 @@
-use std::{fmt, sync::Arc};
+use std::{collections::VecDeque, fmt, sync::Arc};
 
 use ahash::{AHashMap, AHashSet};
 use data_core::{error::LocalizedError as _, stream::StreamCloseReason, time::UnixMillis};
 use i18n::{locale::Locale, t};
 use kytrix_model::{
+    calendar::{CompiledMarketCalendar, DayOverrideKind, MarketSessionKind},
     domains::{
-        LocalizedLabel, MarketIndexQuote as ModelMarketIndexQuote,
+        LocalizedLabel, MAX_INDEX_CURRENCY_LEN, MAX_INDEX_INTRADAY_POINTS, MAX_INDEX_MARKET_ID_LEN,
+        MAX_INDEX_PRICE_DECIMALS, MarketIndexAssetClass, MarketIndexIntradayPoint,
+        MarketIndexIntradaySeries, MarketIndexQuote as ModelMarketIndexQuote,
         MarketIndicesCatalog as ModelMarketIndicesCatalog,
     },
     error::KytrixError,
     session::SessionEntitlements,
 };
 use serde::{Deserialize, Deserializer, Serialize};
-use smol_str::{SmolStr, format_smolstr};
+use smol_str::SmolStr;
 use thiserror::Error;
 use ui::kit::icon::IconName;
 use widget::{
     services::LanguageState,
     status::{FailureSpec, LocalizedText, NoticeSpec},
 };
+
+use crate::clock::now_timestamp;
 
 pub const MAX_SELECTED_INDICES: usize = 256;
 pub const MAX_MANIFEST_CATEGORIES: usize = 256;
@@ -40,8 +45,10 @@ impl MarketIndexTopic {
     }
 
     pub fn from_code(code: &str) -> Option<Self> {
-        (!code.is_empty() && code.trim() == code && code.chars().count() <= MAX_CODE_CHARS)
-            .then(|| Self(SmolStr::new(code)))
+        (!code.is_empty()
+            && code.len() <= MAX_CODE_CHARS
+            && code.bytes().all(|b| b.is_ascii_graphic()))
+        .then(|| Self(SmolStr::new(code)))
     }
 }
 
@@ -53,7 +60,7 @@ impl<'de> Deserialize<'de> for MarketIndexTopic {
         let code = SmolStr::deserialize(deserializer)?;
         Self::from_code(code.as_str()).ok_or_else(|| {
             serde::de::Error::custom(
-                "index code must be 1 to 64 characters without surrounding whitespace",
+                "index code must be 1 to 64 ASCII graphic characters without whitespace",
             )
         })
     }
@@ -114,6 +121,8 @@ pub enum MarketIndicesInvalidReason {
     UnknownCategory { index: SmolStr, category: SmolStr },
     #[error("a name must be 1 to {MAX_NAME_CHARS} characters without surrounding whitespace")]
     NameFormat,
+    #[error("invalid index metadata for {code}")]
+    InvalidMetadata { code: SmolStr },
 }
 
 impl MarketIndicesInvalidReason {
@@ -124,13 +133,16 @@ impl MarketIndicesInvalidReason {
             Self::DuplicateMarketIndex { .. } => "duplicate_index",
             Self::UnknownCategory { .. } => "unknown_category",
             Self::NameFormat => "name_format",
+            Self::InvalidMetadata { .. } => "invalid_metadata",
         }
     }
 
     pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
         let translate = lang.translate();
         match self {
-            Self::InvalidCode => lang.text("error.market_indices.invalid_code"),
+            Self::InvalidCode | Self::InvalidMetadata { .. } => {
+                lang.text("error.market_indices.invalid_code")
+            }
             Self::DuplicateCategory { code } => t!(
                 translate,
                 "error.market_indices.duplicate_category",
@@ -305,6 +317,11 @@ pub struct MarketIndexCategory {
 pub struct MarketIndexDescriptor {
     pub index: SelectedMarketIndex,
     pub category: SmolStr,
+    pub asset_class: MarketIndexAssetClass,
+    pub price_decimals: u8,
+    pub market_id: Option<SmolStr>,
+    pub currency: Option<SmolStr>,
+    pub featured: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -315,66 +332,90 @@ pub struct MarketIndicesCatalog {
 }
 
 impl MarketIndicesCatalog {
-    pub fn category_of(&self, topic: &MarketIndexTopic) -> Option<&str> {
+    pub fn descriptor_of(&self, topic: &MarketIndexTopic) -> Option<&MarketIndexDescriptor> {
         self.indices
             .iter()
             .find(|descriptor| &descriptor.index.topic == topic)
+    }
+
+    pub fn category_of(&self, topic: &MarketIndexTopic) -> Option<&str> {
+        self.descriptor_of(topic)
             .map(|descriptor| descriptor.category.as_str())
     }
 
-    pub fn descriptors_for(
-        &self,
-        category: Option<&SmolStr>,
-        filter: Option<&str>,
-    ) -> Vec<MarketIndexDescriptor> {
-        let Some(category) = category else {
-            return Vec::new();
-        };
-        let normalized_filter = filter
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_lowercase);
-        let mut matches = Vec::with_capacity(self.indices.len());
-        for descriptor in self.indices.iter() {
-            if &descriptor.category != category {
-                continue;
+    pub fn category_name_of(&self, code: &str, locale: Locale) -> Option<&str> {
+        self.categories
+            .iter()
+            .find(|c| c.code.as_str() == code)
+            .map(|c| c.name.get(locale))
+    }
+
+    pub fn featured_indices(&self, limit: usize) -> Vec<SelectedMarketIndex> {
+        let mut out = Vec::with_capacity(limit.min(self.indices.len()));
+        for desc in self.indices.iter() {
+            if desc.featured {
+                out.push(desc.index.clone());
+                if out.len() >= limit {
+                    return out;
+                }
             }
-            if let Some(needle) = normalized_filter.as_deref()
-                && !matches_filter(descriptor, needle)
-            {
-                continue;
-            }
-            matches.push(descriptor.clone());
         }
-        matches
+        if out.is_empty() {
+            for desc in self.indices.iter().take(limit) {
+                out.push(desc.index.clone());
+            }
+        }
+        out
     }
 
     pub fn selected_count_in_category(
         &self,
-        category: &SmolStr,
+        category: &str,
         selected: &AHashSet<MarketIndexTopic>,
     ) -> usize {
         self.indices
             .iter()
             .filter(|descriptor| {
-                &descriptor.category == category && selected.contains(&descriptor.index.topic)
+                descriptor.category.as_str() == category
+                    && selected.contains(&descriptor.index.topic)
             })
             .count()
     }
 }
 
-fn matches_filter(descriptor: &MarketIndexDescriptor, needle: &str) -> bool {
-    let index = &descriptor.index;
-    [
-        index.topic.code(),
-        index.name.en.as_str(),
-        index.name.zh.as_str(),
-    ]
-    .into_iter()
-    .any(|field| field.to_lowercase().contains(needle))
+pub fn descriptor_matches_query(
+    descriptor: &MarketIndexDescriptor,
+    cat_name: Option<&MarketIndexCategory>,
+    needle_lower: &str,
+) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let idx = &descriptor.index;
+    if contains_ascii_or_unicode_icase(idx.topic.code(), needle_lower)
+        || contains_ascii_or_unicode_icase(idx.name.en.as_str(), needle_lower)
+        || contains_ascii_or_unicode_icase(idx.name.zh.as_str(), needle_lower)
+        || contains_ascii_or_unicode_icase(descriptor.category.as_str(), needle_lower)
+    {
+        return true;
+    }
+    if let Some(cat) = cat_name {
+        return contains_ascii_or_unicode_icase(cat.name.en.as_str(), needle_lower)
+            || contains_ascii_or_unicode_icase(cat.name.zh.as_str(), needle_lower);
+    }
+    false
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+fn contains_ascii_or_unicode_icase(haystack: &str, needle_lower: &str) -> bool {
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle_lower.as_bytes();
+        return hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum MarketIndexDirection {
     Down,
     Flat,
@@ -394,32 +435,125 @@ pub struct MarketIndexQuote {
 }
 
 impl MarketIndexQuote {
-    pub fn change(self) -> f64 {
-        let baseline = if self.prev_close_price > 0.0 {
-            self.prev_close_price
-        } else if self.open_price > 0.0 {
-            self.open_price
-        } else {
+    pub fn baseline_price(self, asset_class: MarketIndexAssetClass) -> Option<f64> {
+        match asset_class {
+            MarketIndexAssetClass::BondYield => {
+                if self.prev_close_price.is_finite() {
+                    Some(self.prev_close_price)
+                } else if self.open_price.is_finite() {
+                    Some(self.open_price)
+                } else {
+                    None
+                }
+            }
+            _ => {
+                if self.prev_close_price.is_finite() && self.prev_close_price > 0.0 {
+                    Some(self.prev_close_price)
+                } else if self.open_price.is_finite() && self.open_price > 0.0 {
+                    Some(self.open_price)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub fn change(self, asset_class: MarketIndexAssetClass) -> f64 {
+        let Some(baseline) = self.baseline_price(asset_class) else {
             return 0.0;
         };
-        self.last_price - baseline
+        let delta = self.last_price - baseline;
+        if delta.is_finite() { delta } else { 0.0 }
+    }
+
+    pub fn bond_yield_bps(self) -> Option<f64> {
+        let baseline = self.baseline_price(MarketIndexAssetClass::BondYield)?;
+        let bps = (self.last_price - baseline) * 100.0;
+        bps.is_finite().then_some(bps)
     }
 
     pub fn change_percent(self) -> Option<f64> {
         (self.change_pct.is_finite()
-            && (self.prev_close_price > 0.0 || self.open_price > 0.0 || self.change_pct != 0.0))
+            && (self.prev_close_price != 0.0 || self.open_price != 0.0 || self.change_pct != 0.0))
             .then_some(self.change_pct)
     }
 
-    pub fn direction(self) -> MarketIndexDirection {
-        let delta = self.change();
-        if delta < 0.0 {
+    pub fn open_gap(self, asset_class: MarketIndexAssetClass) -> Option<f64> {
+        let prev_ok = match asset_class {
+            MarketIndexAssetClass::BondYield => {
+                self.prev_close_price.is_finite() && self.open_price.is_finite()
+            }
+            _ => {
+                self.prev_close_price.is_finite()
+                    && self.prev_close_price > 0.0
+                    && self.open_price.is_finite()
+                    && self.open_price > 0.0
+            }
+        };
+        prev_ok.then_some(self.open_price - self.prev_close_price)
+    }
+
+    pub fn open_gap_percent(self, asset_class: MarketIndexAssetClass) -> Option<f64> {
+        let gap = self.open_gap(asset_class)?;
+        let denom = self.prev_close_price.abs();
+        (denom > 1e-12).then_some((gap / denom) * 100.0)
+    }
+
+    pub fn intraday_amplitude_pct(self, asset_class: MarketIndexAssetClass) -> Option<f64> {
+        if !(self.high_price.is_finite() && self.low_price.is_finite())
+            || self.high_price < self.low_price
+        {
+            return None;
+        }
+        let span = self.high_price - self.low_price;
+        match asset_class {
+            MarketIndexAssetClass::BondYield => Some(span * 100.0),
+            _ => {
+                let baseline = self.baseline_price(asset_class)?;
+                let denom = baseline.abs();
+                (denom > 1e-12).then_some((span / denom) * 100.0)
+            }
+        }
+    }
+
+    pub fn range_position(self) -> Option<f64> {
+        if !(self.high_price.is_finite()
+            && self.low_price.is_finite()
+            && self.last_price.is_finite())
+        {
+            return None;
+        }
+        let span = self.high_price - self.low_price;
+        if !(span.is_finite() && span > 1e-12) {
+            return Some(0.5);
+        }
+        Some(((self.last_price - self.low_price) / span).clamp(0.0, 1.0))
+    }
+
+    pub fn prev_close_range_position(self) -> Option<f64> {
+        if !(self.high_price.is_finite()
+            && self.low_price.is_finite()
+            && self.prev_close_price.is_finite())
+        {
+            return None;
+        }
+        let span = self.high_price - self.low_price;
+        if !(span.is_finite() && span > 1e-12) {
+            return None;
+        }
+        let pos = (self.prev_close_price - self.low_price) / span;
+        (0.0..=1.0).contains(&pos).then_some(pos)
+    }
+
+    pub fn direction(self, asset_class: MarketIndexAssetClass) -> MarketIndexDirection {
+        let delta = self.change(asset_class);
+        if delta < -1e-12 {
             MarketIndexDirection::Down
-        } else if delta > 0.0 {
+        } else if delta > 1e-12 {
             MarketIndexDirection::Up
-        } else if self.change_pct < 0.0 {
+        } else if self.change_pct < -1e-9 {
             MarketIndexDirection::Down
-        } else if self.change_pct > 0.0 {
+        } else if self.change_pct > 1e-9 {
             MarketIndexDirection::Up
         } else {
             MarketIndexDirection::Flat
@@ -449,12 +583,316 @@ impl MarketIndexQuote {
     }
 }
 
+pub const fn intraday_bucket_duration_ms(asset_class: MarketIndexAssetClass) -> i64 {
+    match asset_class {
+        MarketIndexAssetClass::EquityIndex
+        | MarketIndexAssetClass::Volatility
+        | MarketIndexAssetClass::Other => 120_000,
+        MarketIndexAssetClass::Forex
+        | MarketIndexAssetClass::BondYield
+        | MarketIndexAssetClass::Commodity
+        | MarketIndexAssetClass::Crypto => 300_000,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct IntradayBuffer {
+    pub prev_close_price: f64,
+    pub is_previous_session: bool,
+    pub asset_class: MarketIndexAssetClass,
+    points: VecDeque<MarketIndexIntradayPoint>,
+    min_price: f64,
+    max_price: f64,
+    version: u64,
+}
+
+impl Default for IntradayBuffer {
+    fn default() -> Self {
+        Self::new(MarketIndexAssetClass::EquityIndex)
+    }
+}
+
+impl IntradayBuffer {
+    pub fn new(asset_class: MarketIndexAssetClass) -> Self {
+        Self {
+            prev_close_price: 0.0,
+            is_previous_session: false,
+            asset_class,
+            points: VecDeque::new(),
+            min_price: f64::INFINITY,
+            max_price: f64::NEG_INFINITY,
+            version: 0,
+        }
+    }
+
+    pub fn points(&self) -> &VecDeque<MarketIndexIntradayPoint> {
+        &self.points
+    }
+
+    pub fn len(&self) -> usize {
+        self.points.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+
+    pub const fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub fn min_max(&self) -> Option<(f64, f64)> {
+        if self.points.is_empty() || !self.min_price.is_finite() || !self.max_price.is_finite() {
+            None
+        } else {
+            Some((self.min_price, self.max_price))
+        }
+    }
+
+    pub fn apply_series(
+        &mut self,
+        series: &MarketIndexIntradaySeries,
+        asset_class: MarketIndexAssetClass,
+    ) {
+        self.asset_class = asset_class;
+        self.prev_close_price = if series.prev_close_price.is_finite() {
+            series.prev_close_price
+        } else {
+            0.0
+        };
+        self.is_previous_session = series.is_previous_session;
+        self.points.clear();
+        let start = series
+            .points
+            .len()
+            .saturating_sub(MAX_INDEX_INTRADAY_POINTS);
+        for pt in &series.points[start..] {
+            if pt.price.is_finite() && pt.timestamp_ms.as_i64() > 0 {
+                self.points.push_back(*pt);
+            }
+        }
+        self.recompute_extrema();
+        self.version = self.version.wrapping_add(1);
+    }
+
+    pub fn ingest_quote(
+        &mut self,
+        quote: &MarketIndexQuote,
+        asset_class: MarketIndexAssetClass,
+    ) -> bool {
+        if !quote.last_price.is_finite() || quote.timestamp.as_i64() <= 0 {
+            return false;
+        }
+        self.asset_class = asset_class;
+        let bucket_ms = intraday_bucket_duration_ms(asset_class);
+        let raw_ts = quote.timestamp.as_i64();
+        let bucket_raw = (raw_ts / bucket_ms) * bucket_ms;
+        let Some(bucket_ts) = UnixMillis::new(bucket_raw.max(1)) else {
+            return false;
+        };
+        let point = MarketIndexIntradayPoint {
+            timestamp_ms: bucket_ts,
+            price: quote.last_price,
+        };
+
+        let rollover = quote.is_trading
+            && !self.points.is_empty()
+            && quote.prev_close_price.is_finite()
+            && (quote.prev_close_price - self.prev_close_price).abs() > 1e-9;
+
+        if rollover {
+            self.points.clear();
+            self.prev_close_price = quote.prev_close_price;
+            self.is_previous_session = false;
+            self.points.push_back(point);
+            self.min_price = point.price;
+            self.max_price = point.price;
+            self.version = self.version.wrapping_add(1);
+            return true;
+        }
+
+        if quote.is_trading {
+            self.is_previous_session = false;
+            if quote.prev_close_price.is_finite()
+                && (self.points.is_empty() || self.prev_close_price == 0.0)
+            {
+                self.prev_close_price = quote.prev_close_price;
+            }
+            if let Some(back) = self.points.back_mut() {
+                let back_ms = back.timestamp_ms.as_i64();
+                if bucket_ts.as_i64() == back_ms {
+                    if (back.price - point.price).abs() <= f64::EPSILON {
+                        return false;
+                    }
+                    let old_price = back.price;
+                    back.price = point.price;
+                    if (old_price - self.min_price).abs() <= f64::EPSILON
+                        || (old_price - self.max_price).abs() <= f64::EPSILON
+                    {
+                        self.recompute_extrema();
+                    } else {
+                        self.min_price = self.min_price.min(point.price);
+                        self.max_price = self.max_price.max(point.price);
+                    }
+                    self.version = self.version.wrapping_add(1);
+                    return true;
+                }
+                if bucket_ts.as_i64() < back_ms {
+                    return false;
+                }
+            }
+            if self.points.len() >= MAX_INDEX_INTRADAY_POINTS
+                && let Some(evicted) = self.points.pop_front()
+                && ((evicted.price - self.min_price).abs() <= f64::EPSILON
+                    || (evicted.price - self.max_price).abs() <= f64::EPSILON)
+            {
+                self.points.push_back(point);
+                self.recompute_extrema();
+                self.version = self.version.wrapping_add(1);
+                return true;
+            }
+            self.points.push_back(point);
+            if self.points.len() == 1 {
+                self.min_price = point.price;
+                self.max_price = point.price;
+            } else {
+                self.min_price = self.min_price.min(point.price);
+                self.max_price = self.max_price.max(point.price);
+            }
+            self.version = self.version.wrapping_add(1);
+            return true;
+        }
+
+        if self.points.is_empty() {
+            if quote.prev_close_price.is_finite() {
+                self.prev_close_price = quote.prev_close_price;
+            }
+            self.is_previous_session = true;
+            self.points.push_back(MarketIndexIntradayPoint {
+                timestamp_ms: quote.timestamp,
+                price: quote.last_price,
+            });
+            self.min_price = quote.last_price;
+            self.max_price = quote.last_price;
+            self.version = self.version.wrapping_add(1);
+            return true;
+        }
+
+        if !self.is_previous_session {
+            self.is_previous_session = true;
+            self.version = self.version.wrapping_add(1);
+            return true;
+        }
+        false
+    }
+
+    pub fn to_wire_series(&self, code: &str) -> MarketIndexIntradaySeries {
+        MarketIndexIntradaySeries {
+            code: SmolStr::new(code),
+            prev_close_price: self.prev_close_price,
+            is_previous_session: self.is_previous_session,
+            points: self.points.iter().copied().collect(),
+        }
+    }
+
+    fn recompute_extrema(&mut self) {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for pt in &self.points {
+            if pt.price < lo {
+                lo = pt.price;
+            }
+            if pt.price > hi {
+                hi = pt.price;
+            }
+        }
+        self.min_price = lo;
+        self.max_price = hi;
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedSessionState {
+    pub session_kind: MarketSessionKind,
+    pub is_open_like: bool,
+    pub next_status: Option<MarketSessionKind>,
+    pub seconds_until_next: Option<u64>,
+    pub override_kind: Option<DayOverrideKind>,
+    pub override_reason: Option<LocalizedLabel>,
+    pub local_hhmm: Option<(u8, u8)>,
+    pub tz_abbr: Option<SmolStr>,
+    pub has_calendar: bool,
+}
+
+impl ResolvedSessionState {
+    pub fn from_quote_only(is_trading: bool) -> Self {
+        Self {
+            session_kind: if is_trading {
+                MarketSessionKind::Open
+            } else {
+                MarketSessionKind::Closed
+            },
+            is_open_like: is_trading,
+            next_status: None,
+            seconds_until_next: None,
+            override_kind: None,
+            override_reason: None,
+            local_hhmm: None,
+            tz_abbr: None,
+            has_calendar: false,
+        }
+    }
+}
+
+pub fn resolve_session_state(
+    calendar: Option<&CompiledMarketCalendar>,
+    market_id: Option<&str>,
+    quote_is_trading: Option<bool>,
+    now_ms: UnixMillis,
+) -> ResolvedSessionState {
+    let fallback_trading = quote_is_trading.unwrap_or(false);
+    let Some(cal) = calendar else {
+        return ResolvedSessionState::from_quote_only(fallback_trading);
+    };
+    let Some(mic) = market_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ResolvedSessionState::from_quote_only(fallback_trading);
+    };
+    let Some(market_idx) = cal.market_index(mic) else {
+        return ResolvedSessionState::from_quote_only(fallback_trading);
+    };
+
+    let eval = cal.evaluate_market(market_idx, now_timestamp(now_ms));
+    let session_kind = if quote_is_trading == Some(true) && eval.status == MarketSessionKind::Closed
+    {
+        MarketSessionKind::Open
+    } else {
+        eval.status
+    };
+    let is_open_like =
+        quote_is_trading == Some(true) || !matches!(eval.status, MarketSessionKind::Closed);
+
+    ResolvedSessionState {
+        session_kind,
+        is_open_like,
+        next_status: eval.next_status,
+        seconds_until_next: eval.seconds_until_next,
+        override_kind: eval.override_kind,
+        override_reason: eval
+            .override_reason
+            .map(|r| LocalizedLabel { en: r.en, zh: r.zh }),
+        local_hhmm: Some((eval.local_hour, eval.local_minute)),
+        tz_abbr: Some(eval.tz_abbr),
+        has_calendar: true,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarketIndicesWarm {
     pub account_id: SmolStr,
     pub catalog: Option<MarketIndicesCatalog>,
     pub limit: Option<u32>,
     pub quotes: AHashMap<MarketIndexTopic, MarketIndexQuote>,
+    pub intraday: AHashMap<MarketIndexTopic, MarketIndexIntradaySeries>,
     pub selection_topics: Vec<MarketIndexTopic>,
 }
 
@@ -509,12 +947,43 @@ pub fn prepare_catalog(
                 },
             ));
         }
+        if index.price_decimals > MAX_INDEX_PRICE_DECIMALS {
+            return Err(MarketIndicesDataError::Invalid(
+                MarketIndicesInvalidReason::InvalidMetadata {
+                    code: topic.as_smol_str().clone(),
+                },
+            ));
+        }
+        if let Some(ref mic) = index.market_id
+            && !is_valid_market_id(mic.as_str())
+        {
+            return Err(MarketIndicesDataError::Invalid(
+                MarketIndicesInvalidReason::InvalidMetadata {
+                    code: topic.as_smol_str().clone(),
+                },
+            ));
+        }
+        if let Some(ref ccy) = index.currency
+            && !is_valid_currency(ccy.as_str())
+        {
+            return Err(MarketIndicesDataError::Invalid(
+                MarketIndicesInvalidReason::InvalidMetadata {
+                    code: topic.as_smol_str().clone(),
+                },
+            ));
+        }
+
         indices.push(MarketIndexDescriptor {
             index: SelectedMarketIndex {
                 topic,
                 name: parse_name(index.name)?,
             },
             category,
+            asset_class: index.asset_class,
+            price_decimals: index.price_decimals,
+            market_id: index.market_id,
+            currency: index.currency,
+            featured: index.featured,
         });
     }
 
@@ -523,6 +992,18 @@ pub fn prepare_catalog(
         categories: categories.into(),
         indices: indices.into(),
     })
+}
+
+fn is_valid_market_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= MAX_INDEX_MARKET_ID_LEN
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+fn is_valid_currency(raw: &str) -> bool {
+    (2..=MAX_INDEX_CURRENCY_LEN).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_uppercase())
 }
 
 pub fn normalize_selection(
@@ -576,194 +1057,36 @@ pub const fn extract_session_limit(state: &SessionEntitlements) -> u32 {
     state.features.market_indices
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum QuoteAssetClass {
-    FxNonJpy,
-    FxJpy,
-    Yield,
-    Crypto,
-    Standard,
-}
-
-fn classify_asset(code: &str, category: Option<&str>) -> QuoteAssetClass {
-    let upper_code = code.to_ascii_uppercase();
-    if let Some(cat) = category {
-        let lower_cat = cat.to_ascii_lowercase();
-        if lower_cat.contains("fx") || lower_cat.contains("forex") || lower_cat.contains("currenc")
-        {
-            return if upper_code.contains("JPY") {
-                QuoteAssetClass::FxJpy
-            } else {
-                QuoteAssetClass::FxNonJpy
-            };
-        }
-        if lower_cat.contains("yield")
-            || lower_cat.contains("bond")
-            || lower_cat.contains("rate")
-            || lower_cat.contains("treasury")
-            || lower_cat.contains("fixed_income")
-        {
-            return QuoteAssetClass::Yield;
-        }
-        if lower_cat.contains("crypto") {
-            return QuoteAssetClass::Crypto;
-        }
-    }
-
-    if is_fx_code(&upper_code) {
-        return if upper_code.contains("JPY") {
-            QuoteAssetClass::FxJpy
-        } else {
-            QuoteAssetClass::FxNonJpy
-        };
-    }
-    if is_yield_code(&upper_code) {
-        return QuoteAssetClass::Yield;
-    }
-    QuoteAssetClass::Standard
-}
-
-fn is_fx_code(upper: &str) -> bool {
-    let clean: String = upper.chars().filter(char::is_ascii_alphabetic).collect();
-    if clean.len() != 6 {
-        return false;
-    }
-    const CURRENCIES: [&str; 12] = [
-        "USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD", "CNH", "CNY", "HKD", "SGD",
-    ];
-    let (base, quote) = clean.split_at(3);
-    CURRENCIES.contains(&base) && CURRENCIES.contains(&quote)
-}
-
-fn is_yield_code(upper: &str) -> bool {
-    if matches!(upper, "TNX" | "TYX" | "FVX" | "IRX") {
-        return true;
-    }
-    let has_tenor_suffix = upper.ends_with("Y") || upper.ends_with("YR");
-    let has_digit = upper.bytes().any(|b| b.is_ascii_digit());
-    has_tenor_suffix
-        && has_digit
-        && (upper.starts_with("US")
-            || upper.starts_with("DE")
-            || upper.starts_with("UK")
-            || upper.starts_with("GB")
-            || upper.starts_with("JP")
-            || upper.starts_with("CN")
-            || upper.starts_with("FR"))
-}
-
-fn inferred_precision(value: f64, min_decimals: usize, max_decimals: usize) -> usize {
-    if !value.is_finite() {
-        return min_decimals;
-    }
-    let scale = 10_f64.powi(max_decimals as i32);
-    let rounded = (value.abs() * scale).round() as u64;
-    let mut decimals = max_decimals;
-    let mut rem = rounded;
-    while decimals > min_decimals && rem.is_multiple_of(10) {
-        rem /= 10;
-        decimals -= 1;
-    }
-    decimals
-}
-
-pub fn price_decimals(code: &str, category: Option<&str>, value: f64) -> usize {
-    match classify_asset(code, category) {
-        QuoteAssetClass::FxNonJpy => 4,
-        QuoteAssetClass::FxJpy => 3,
-        QuoteAssetClass::Yield => inferred_precision(value, 3, 4),
-        QuoteAssetClass::Crypto => {
-            let abs_val = value.abs();
-            if abs_val > 0.0 && abs_val < 1.0 {
-                4
-            } else if abs_val > 0.0 && abs_val < 10.0 {
-                3
-            } else {
-                2
-            }
-        }
-        QuoteAssetClass::Standard => {
-            if value.abs() < 20.0 {
-                inferred_precision(value, 2, 4)
-            } else {
-                2
-            }
-        }
-    }
-}
-
-pub fn format_price(code: &str, category: Option<&str>, value: f64) -> SmolStr {
-    if !value.is_finite() {
-        return SmolStr::new_static("--");
-    }
-    let decimals = price_decimals(code, category, value);
-    let normalized = if value.abs() < 0.5 * 10_f64.powi(-(decimals as i32)) {
-        0.0
-    } else {
-        value
-    };
-    format_smolstr!("{normalized:.decimals$}")
-}
-
-pub fn format_signed_change(
-    code: &str,
-    category: Option<&str>,
-    quote: MarketIndexQuote,
-) -> SmolStr {
-    let delta = quote.change();
-    if !delta.is_finite() {
-        return SmolStr::new_static("--");
-    }
-    let decimals = price_decimals(code, category, quote.last_price)
-        .max(inferred_precision(delta, 2, 4))
-        .min(4);
-    let threshold = 0.5 * 10_f64.powi(-(decimals as i32));
-    if delta.abs() < threshold {
-        return format_smolstr!("{:.decimals$}", 0.0);
-    }
-    if delta > 0.0 {
-        format_smolstr!("+{delta:.decimals$}")
-    } else {
-        format_smolstr!("{delta:.decimals$}")
-    }
-}
-
-pub fn format_percent(percent: Option<f64>) -> SmolStr {
-    match percent {
-        Some(value) if value.is_finite() => {
-            if value.abs() < 0.005 {
-                SmolStr::new_static("0.00%")
-            } else if value > 0.0 {
-                format_smolstr!("+{value:.2}%")
-            } else {
-                format_smolstr!("{value:.2}%")
-            }
-        }
-        _ => SmolStr::new_static("--"),
-    }
-}
-
-pub fn strip_paragraph_markup(raw: &str) -> SmolStr {
-    let trimmed = raw.trim();
-    let without_open = trimmed
-        .strip_prefix("<p align=\"center\">")
-        .or_else(|| trimmed.strip_prefix("<p>"))
-        .unwrap_or(trimmed);
-    let without_close = without_open.strip_suffix("</p>").unwrap_or(without_open);
-    SmolStr::new(without_close.trim())
-}
+pub const ACTION_ADD_FEATURED: u16 = 1;
+pub const ACTION_OPEN_SELECTOR: u16 = 2;
 
 pub fn logged_out_notice(lang: &LanguageState) -> NoticeSpec {
-    let clean = strip_paragraph_markup(lang.text("widget.market_indices.logged_out").as_str());
-    NoticeSpec::new(LocalizedText::literal(clean)).with_icon(Some(IconName::Lock))
+    NoticeSpec::new(LocalizedText::literal(
+        lang.text("widget.market_indices.logged_out"),
+    ))
+    .with_icon(Some(IconName::Lock))
 }
 
-pub fn empty_selection_notice(lang: &LanguageState) -> NoticeSpec {
-    let clean = strip_paragraph_markup(
-        lang.text("widget.market_indices.select_at_least_one")
-            .as_str(),
-    );
-    NoticeSpec::new(LocalizedText::literal(clean)).with_icon(Some(IconName::Activity))
+pub fn empty_selection_notice(lang: &LanguageState, has_catalog_entries: bool) -> NoticeSpec {
+    let base = NoticeSpec::new(LocalizedText::literal(
+        lang.text("widget.market_indices.select_at_least_one"),
+    ))
+    .with_icon(Some(IconName::Activity));
+    if has_catalog_entries {
+        base.with_primary_action(
+            ACTION_ADD_FEATURED,
+            LocalizedText::key("widget.market_indices.add_featured_cta"),
+        )
+        .with_secondary_action(
+            ACTION_OPEN_SELECTOR,
+            LocalizedText::key("widget.market_indices.choose"),
+        )
+    } else {
+        base.with_primary_action(
+            ACTION_OPEN_SELECTOR,
+            LocalizedText::key("widget.market_indices.choose"),
+        )
+    }
 }
 
 fn validate_code(code: &str) -> Result<SmolStr, MarketIndicesDataError> {

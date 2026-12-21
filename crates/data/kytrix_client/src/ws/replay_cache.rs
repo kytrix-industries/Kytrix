@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, VecDeque};
 use ahash::{AHashMap, AHashSet};
 use data_core::time::UnixMillis;
 use kytrix_model::domains::{
-    CryptoEtfSnapshot, EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexQuote,
-    MarketIndicesCatalog, NewsEvent, NewsItem, PentagonPizzaIndexSnapshot, ShippingArea,
-    ShippingPosition, ShippingShip, ShippingUpdate,
+    CryptoEtfSnapshot, EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexIntradaySeries,
+    MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem, PentagonPizzaIndexSnapshot,
+    ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate,
 };
 use smol_str::SmolStr;
 
@@ -120,6 +120,7 @@ impl ShippingAreaState {
 pub struct ReplayCache {
     news: Option<VecDeque<NewsItem>>,
     market_indices_catalog: Option<MarketIndicesCatalog>,
+    market_index_intraday: AHashMap<SmolStr, MarketIndexIntradaySeries>,
     market_index_quotes: AHashMap<SmolStr, MarketIndexQuote>,
     crypto_etf: Option<CryptoEtfSnapshot>,
     economic_calendar: Option<EconomicCalendarSnapshot>,
@@ -142,6 +143,10 @@ impl ReplayCache {
             DecodedPushEvent::MarketIndexQuote(quote) => {
                 self.market_index_quotes
                     .insert(quote.code.clone(), quote.clone());
+            }
+            DecodedPushEvent::MarketIndexIntraday(series) => {
+                self.market_index_intraday
+                    .insert(series.code.clone(), series.clone());
             }
             DecodedPushEvent::CryptoEtf(snapshot) => {
                 self.crypto_etf = Some(snapshot.clone());
@@ -218,6 +223,10 @@ impl ReplayCache {
         self.market_index_quotes.get(code)
     }
 
+    pub fn market_index_intraday(&self, code: &str) -> Option<&MarketIndexIntradaySeries> {
+        self.market_index_intraday.get(code)
+    }
+
     pub fn crypto_etf(&self) -> Option<&CryptoEtfSnapshot> {
         self.crypto_etf.as_ref()
     }
@@ -259,6 +268,8 @@ impl ReplayCache {
         if !active.contains(&SubscriptionTopic::PentagonPizzaIndex) {
             self.pentagon_pizza_index = None;
         }
+        self.market_index_intraday
+            .retain(|code, _| active.contains(&SubscriptionTopic::MarketIndex(code.clone())));
         self.market_index_quotes
             .retain(|code, _| active.contains(&SubscriptionTopic::MarketIndex(code.clone())));
         self.shipping_areas
@@ -268,6 +279,7 @@ impl ReplayCache {
     pub fn clear(&mut self) {
         self.news = None;
         self.market_indices_catalog = None;
+        self.market_index_intraday.clear();
         self.market_index_quotes.clear();
         self.crypto_etf = None;
         self.economic_calendar = None;

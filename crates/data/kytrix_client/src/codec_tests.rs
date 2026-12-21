@@ -2,8 +2,9 @@ use data_core::{address::SolanaAddress, time::UnixMillis};
 use kytrix_model::{
     domains::{
         CalendarCategory, CalendarDate, CalendarImportance, CalendarPolarity, CnnIndicatorKind,
-        EtfAsset, NewsEvent, NewsKind, NewsSource, ShippingArea, WalletAssetKind, WalletChain,
-        WalletTxKind, XFeedEvent, XMedia, XPostReference, XSelectionStatus,
+        EtfAsset, MarketIndexAssetClass, NewsEvent, NewsKind, NewsSource, ShippingArea,
+        WalletAssetKind, WalletChain, WalletTxKind, XFeedEvent, XMedia, XPostReference,
+        XSelectionStatus,
     },
     error::{KytrixError, MutationOutcome, MutationUnknown},
     session::{OAuthProvider, PlanCode},
@@ -25,16 +26,16 @@ use crate::{
             DecodedAuthChallenge, DecodedPushEvent, MAX_X_MEDIA_DIMENSION, decode_auth_challenge,
             decode_calendar_event, decode_crypto_etf, decode_economic_calendar,
             decode_economic_calendar_detail, decode_economic_calendar_range, decode_error_code,
-            decode_fear_and_greed, decode_market_index_quote, decode_market_indices_catalog,
-            decode_news_event, decode_news_item, decode_pentagon_pizza_index, decode_push_event,
-            decode_server_frame, decode_session_state, decode_shipping_area,
-            decode_shipping_update, decode_topic, decode_topic_error, decode_wallet_selections,
-            decode_wallet_transfer, decode_x_feed_event, decode_x_post, decode_x_posts_batch,
-            decode_x_selections, decode_x_user_profile, decode_x_user_profiles,
-            encode_shipping_area, encode_topic, is_canonical_solana_address,
-            normalize_wallet_address, validate_calendar_detail_args, validate_calendar_range,
-            validate_decimal_uint_bound, validate_http_or_https_url, validate_https_url,
-            validate_index_code, validate_media_dims, validate_x_posts_limit,
+            decode_fear_and_greed, decode_market_index_asset_class, decode_market_index_intraday,
+            decode_market_index_quote, decode_market_indices_catalog, decode_news_event,
+            decode_news_item, decode_pentagon_pizza_index, decode_push_event, decode_server_frame,
+            decode_session_state, decode_shipping_area, decode_shipping_update, decode_topic,
+            decode_topic_error, decode_wallet_selections, decode_wallet_transfer,
+            decode_x_feed_event, decode_x_post, decode_x_posts_batch, decode_x_selections,
+            decode_x_user_profile, decode_x_user_profiles, encode_shipping_area, encode_topic,
+            is_canonical_solana_address, normalize_wallet_address, validate_calendar_detail_args,
+            validate_calendar_range, validate_decimal_uint_bound, validate_http_or_https_url,
+            validate_https_url, validate_index_code, validate_media_dims, validate_x_posts_limit,
             validate_x_search_query, validate_x_user_id_num,
         },
         protocol::{
@@ -85,6 +86,7 @@ fn sample_wire_content(post_id: u64, x_user_id: u64) -> wire::XPostContent {
 fn protocol_config_ids_and_error_codes() {
     let cfg = KytrixClientConfig::default();
     assert_eq!(cfg.max_pending_rpcs, DEFAULT_MAX_PENDING_RPCS);
+    assert_eq!(DEFAULT_STREAM_CAPACITY, 2048);
     assert_eq!(cfg.stream_capacity, DEFAULT_STREAM_CAPACITY);
 
     let mut id_gen = RequestIdGen::new();
@@ -345,11 +347,32 @@ fn domain_push_events_and_validation() {
                     en: "S&P 500".to_owned(),
                     zh: "标普500".to_owned(),
                 },
+                asset_class: wire::MarketIndexAssetClass::EquityIndex,
+                price_decimals: 2,
+                market_id: Some("XNYS".to_owned()),
+                currency: Some("USD".to_owned()),
+                featured: true,
             }],
         },
     ))
     .unwrap();
-    assert!(matches!(cat, DecodedPushEvent::MarketIndicesCatalog(_)));
+    let DecodedPushEvent::MarketIndicesCatalog(decoded_cat) = cat else {
+        panic!("expected catalog");
+    };
+    assert_eq!(
+        decoded_cat.indices[0].asset_class,
+        MarketIndexAssetClass::EquityIndex
+    );
+    assert_eq!(decoded_cat.indices[0].price_decimals, 2);
+    assert_eq!(decoded_cat.indices[0].market_id.as_deref(), Some("XNYS"));
+    assert_eq!(decoded_cat.indices[0].currency.as_deref(), Some("USD"));
+    assert!(decoded_cat.indices[0].featured);
+
+    for wire_ac in wire::MarketIndexAssetClass::ALL {
+        let model_ac = decode_market_index_asset_class(wire_ac);
+        assert_eq!(model_ac.as_str(), wire_ac.as_str());
+    }
+
     assert!(
         decode_market_indices_catalog(wire::MarketIndicesCatalog {
             revision: 1,
@@ -361,6 +384,136 @@ fn domain_push_events_and_validation() {
                     en: "x".to_owned(),
                     zh: "x".to_owned(),
                 },
+                asset_class: wire::MarketIndexAssetClass::Other,
+                price_decimals: 2,
+                market_id: None,
+                currency: None,
+                featured: false,
+            }],
+        })
+        .is_err()
+    );
+    assert!(
+        decode_market_indices_catalog(wire::MarketIndicesCatalog {
+            revision: 1,
+            categories: Vec::new(),
+            indices: vec![wire::MarketIndexDefinition {
+                code: "SPX".to_owned(),
+                category: "us".to_owned(),
+                name: wire::LocalizedLabel {
+                    en: "x".to_owned(),
+                    zh: "x".to_owned(),
+                },
+                asset_class: wire::MarketIndexAssetClass::EquityIndex,
+                price_decimals: 7,
+                market_id: None,
+                currency: None,
+                featured: false,
+            }],
+        })
+        .is_err()
+    );
+    assert!(
+        decode_market_indices_catalog(wire::MarketIndicesCatalog {
+            revision: 1,
+            categories: Vec::new(),
+            indices: vec![wire::MarketIndexDefinition {
+                code: "SPX".to_owned(),
+                category: "us".to_owned(),
+                name: wire::LocalizedLabel {
+                    en: "x".to_owned(),
+                    zh: "x".to_owned(),
+                },
+                asset_class: wire::MarketIndexAssetClass::EquityIndex,
+                price_decimals: 2,
+                market_id: Some("bad!".to_owned()),
+                currency: None,
+                featured: false,
+            }],
+        })
+        .is_err()
+    );
+    assert!(
+        decode_market_indices_catalog(wire::MarketIndicesCatalog {
+            revision: 1,
+            categories: Vec::new(),
+            indices: vec![wire::MarketIndexDefinition {
+                code: "SPX".to_owned(),
+                category: "us".to_owned(),
+                name: wire::LocalizedLabel {
+                    en: "x".to_owned(),
+                    zh: "x".to_owned(),
+                },
+                asset_class: wire::MarketIndexAssetClass::EquityIndex,
+                price_decimals: 2,
+                market_id: None,
+                currency: Some("usd".to_owned()),
+                featured: false,
+            }],
+        })
+        .is_err()
+    );
+
+    let intraday = decode_push_event(wire::PushEvent::MarketIndexIntraday(
+        wire::MarketIndexIntradaySeries {
+            code: "US10Y".to_owned(),
+            prev_close_price: 4.25,
+            is_previous_session: true,
+            points: vec![
+                wire::MarketIndexIntradayPoint {
+                    timestamp_ms: 1_750_000_000_000,
+                    price: 4.26,
+                },
+                wire::MarketIndexIntradayPoint {
+                    timestamp_ms: 1_750_000_300_000,
+                    price: 4.28,
+                },
+            ],
+        },
+    ))
+    .unwrap();
+    let DecodedPushEvent::MarketIndexIntraday(decoded_intraday) = intraday else {
+        panic!("expected intraday");
+    };
+    assert_eq!(decoded_intraday.code.as_str(), "US10Y");
+    assert!(decoded_intraday.is_previous_session);
+    assert_eq!(decoded_intraday.points.len(), 2);
+
+    assert!(
+        decode_market_index_intraday(wire::MarketIndexIntradaySeries {
+            code: "SPX".to_owned(),
+            prev_close_price: f64::NAN,
+            is_previous_session: false,
+            points: vec![],
+        })
+        .is_err()
+    );
+    assert!(
+        decode_market_index_intraday(wire::MarketIndexIntradaySeries {
+            code: "SPX".to_owned(),
+            prev_close_price: 100.0,
+            is_previous_session: false,
+            points: vec![
+                wire::MarketIndexIntradayPoint {
+                    timestamp_ms: 2_000,
+                    price: 100.0,
+                },
+                wire::MarketIndexIntradayPoint {
+                    timestamp_ms: 1_000,
+                    price: 101.0,
+                },
+            ],
+        })
+        .is_err()
+    );
+    assert!(
+        decode_market_index_intraday(wire::MarketIndexIntradaySeries {
+            code: "SPX".to_owned(),
+            prev_close_price: 100.0,
+            is_previous_session: false,
+            points: vec![wire::MarketIndexIntradayPoint {
+                timestamp_ms: 1_000,
+                price: f64::NEG_INFINITY,
             }],
         })
         .is_err()

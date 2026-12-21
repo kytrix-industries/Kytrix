@@ -11,7 +11,7 @@ use data_core::{
 use http::{HeaderMap, HeaderName, HeaderValue, header::AUTHORIZATION};
 use kytrix_model::{
     domains::{
-        CryptoEtfSnapshot, EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexQuote,
+        CryptoEtfSnapshot, EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexEvent,
         MarketIndicesCatalog, NewsEvent, PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate,
         WalletChain, WalletTransfer, XFeedEvent,
     },
@@ -66,7 +66,7 @@ pub(crate) enum SubscribeRequest {
     News(StreamProducer<NewsEvent>),
     MarketIndices {
         codes: Vec<SmolStr>,
-        producer: StreamProducer<MarketIndexQuote>,
+        producer: StreamProducer<MarketIndexEvent>,
     },
     Shipping {
         area: ShippingArea,
@@ -245,7 +245,7 @@ struct Subscribers {
     fear_and_greed: AHashMap<u64, StreamProducer<FearAndGreedSnapshot>>,
     pentagon_pizza_index: AHashMap<u64, StreamProducer<PentagonPizzaIndexSnapshot>>,
     news: AHashMap<u64, StreamProducer<NewsEvent>>,
-    market_indices: AHashMap<u64, (AHashSet<SmolStr>, StreamProducer<MarketIndexQuote>)>,
+    market_indices: AHashMap<u64, (AHashSet<SmolStr>, StreamProducer<MarketIndexEvent>)>,
     shipping: AHashMap<ShippingArea, AHashMap<u64, StreamProducer<ShippingUpdate>>>,
     eth_wallet: AHashMap<u64, StreamProducer<WalletTransfer>>,
     sol_wallet: AHashMap<u64, StreamProducer<WalletTransfer>>,
@@ -490,8 +490,11 @@ impl Subscribers {
         }
         if let Some((codes, producer)) = self.market_indices.get(&id) {
             for code in codes {
+                if let Some(series) = cache.market_index_intraday(code.as_str()) {
+                    let _ = producer.try_push(MarketIndexEvent::Intraday(series.clone()));
+                }
                 if let Some(quote) = cache.market_index_quote(code.as_str()) {
-                    let _ = producer.try_push(quote.clone());
+                    let _ = producer.try_push(MarketIndexEvent::Quote(quote.clone()));
                 }
             }
         }
@@ -725,7 +728,14 @@ impl Subscribers {
             DecodedPushEvent::MarketIndexQuote(quote) => {
                 for (codes, producer) in self.market_indices.values() {
                     if codes.contains(&quote.code) {
-                        let _ = producer.try_push(quote.clone());
+                        let _ = producer.try_push(MarketIndexEvent::Quote(quote.clone()));
+                    }
+                }
+            }
+            DecodedPushEvent::MarketIndexIntraday(series) => {
+                for (codes, producer) in self.market_indices.values() {
+                    if codes.contains(&series.code) {
+                        let _ = producer.try_push(MarketIndexEvent::Intraday(series.clone()));
                     }
                 }
             }

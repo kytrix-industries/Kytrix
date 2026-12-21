@@ -31,7 +31,7 @@ pub const DEFAULT_RECONNECT_MAX: Duration = Duration::from_secs(8);
 pub const DEFAULT_AUTH_RETRY_DELAY: Duration = Duration::from_secs(5);
 pub const DEFAULT_AUTH_GRACE_PERIOD: Duration = Duration::from_secs(15);
 pub const DEFAULT_MAX_PENDING_RPCS: usize = 32;
-pub const DEFAULT_STREAM_CAPACITY: usize = 128;
+pub const DEFAULT_STREAM_CAPACITY: usize = 2048;
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum SubscriptionTopic {

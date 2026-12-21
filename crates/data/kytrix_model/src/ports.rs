@@ -10,7 +10,7 @@ use crate::{
     calendar::MarketCalendarState,
     domains::{
         CalendarDate, CryptoEtfSnapshot, EconomicCalendarDetail, EconomicCalendarRange,
-        EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexQuote, MarketIndicesCatalog,
+        EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexEvent, MarketIndicesCatalog,
         NewsEvent, PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate, WalletChain,
         WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch, XSelection, XUserProfile,
     },
@@ -68,7 +68,7 @@ pub trait KytrixDataSource: Send + Sync {
     fn subscribe_market_indices(
         &self,
         codes: Vec<SmolStr>,
-    ) -> BoxFuture<'_, Result<DataStream<MarketIndexQuote>, KytrixError>>;
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndexEvent>, KytrixError>>;
     fn subscribe_shipping_chokepoint(
         &self,
         area: ShippingArea,

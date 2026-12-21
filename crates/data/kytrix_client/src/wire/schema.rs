@@ -48,6 +48,10 @@ pub const MAX_ETF_TICKERS: usize = 64;
 pub const MAX_ETF_ROWS: usize = 16_384;
 pub const MAX_INDEX_CATEGORIES: usize = 256;
 pub const MAX_INDEX_DEFINITIONS: usize = 4_096;
+pub const MAX_INDEX_INTRADAY_POINTS: usize = 240;
+pub const MAX_INDEX_PRICE_DECIMALS: u8 = 6;
+pub const MAX_INDEX_MARKET_ID_LEN: usize = 16;
+pub const MAX_INDEX_CURRENCY_LEN: usize = 8;
 pub const MAX_SHIPPING_SHIPS: usize = 8_192;
 pub const MAX_SHIPPING_POSITIONS: usize = 8_192;
 pub const MAX_SHIPPING_REMOVED: usize = 8_192;
@@ -444,6 +448,7 @@ pub enum PushEvent {
     ShippingChokepoints(ShippingUpdate),
     WalletTransfer(WalletTransfer),
     XFeed(XFeedEvent),
+    MarketIndexIntraday(MarketIndexIntradaySeries),
 }
 
 #[derive(Clone, Debug, PartialEq, bitcode::Encode, bitcode::Decode)]
@@ -555,11 +560,85 @@ pub struct MarketIndexCategory {
     pub name: LocalizedLabel,
 }
 
+#[repr(u8)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Eq,
+    PartialEq,
+    Hash,
+    bitcode::Encode,
+    bitcode::Decode,
+    Serialize,
+    Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MarketIndexAssetClass {
+    #[default]
+    EquityIndex = 0,
+    Forex = 1,
+    BondYield = 2,
+    Commodity = 3,
+    Volatility = 4,
+    Crypto = 5,
+    Other = 6,
+}
+
+impl MarketIndexAssetClass {
+    pub const ALL: [Self; 7] = [
+        Self::EquityIndex,
+        Self::Forex,
+        Self::BondYield,
+        Self::Commodity,
+        Self::Volatility,
+        Self::Crypto,
+        Self::Other,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EquityIndex => "equity_index",
+            Self::Forex => "forex",
+            Self::BondYield => "bond_yield",
+            Self::Commodity => "commodity",
+            Self::Volatility => "volatility",
+            Self::Crypto => "crypto",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "equity_index" => Some(Self::EquityIndex),
+            "forex" => Some(Self::Forex),
+            "bond_yield" => Some(Self::BondYield),
+            "commodity" => Some(Self::Commodity),
+            "volatility" => Some(Self::Volatility),
+            "crypto" => Some(Self::Crypto),
+            "other" => Some(Self::Other),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for MarketIndexAssetClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, bitcode::Encode, bitcode::Decode)]
 pub struct MarketIndexDefinition {
     pub code: String,
     pub category: String,
     pub name: LocalizedLabel,
+    pub asset_class: MarketIndexAssetClass,
+    pub price_decimals: u8,
+    pub market_id: Option<String>,
+    pub currency: Option<String>,
+    pub featured: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, bitcode::Encode, bitcode::Decode)]
@@ -580,6 +659,20 @@ pub struct MarketIndexQuote {
     pub change_pct: f64,
     pub is_trading: bool,
     pub timestamp_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, bitcode::Encode, bitcode::Decode)]
+pub struct MarketIndexIntradayPoint {
+    pub timestamp_ms: i64,
+    pub price: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, bitcode::Encode, bitcode::Decode)]
+pub struct MarketIndexIntradaySeries {
+    pub code: String,
+    pub prev_close_price: f64,
+    pub is_previous_session: bool,
+    pub points: Vec<MarketIndexIntradayPoint>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, bitcode::Encode, bitcode::Decode)]
@@ -1145,14 +1238,19 @@ pub(crate) fn deduplicate_topics(topics: &mut Vec<Topic>) {
     topics.retain(|topic| seen.insert(topic.clone()));
 }
 
+fn validate_index_code(code: &str, field: &'static str) -> Result<(), WireError> {
+    if code.len() > MAX_TOPIC_CODE_LEN {
+        return Err(WireError::LimitExceeded(field));
+    }
+    if code.is_empty() || !code.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(WireError::InvalidField(field));
+    }
+    Ok(())
+}
+
 fn validate_topic(topic: &Topic) -> Result<(), WireError> {
     if let Topic::MarketIndex(code) = topic {
-        if code.len() > MAX_TOPIC_CODE_LEN {
-            return Err(WireError::LimitExceeded("topic"));
-        }
-        if code.is_empty() || code.trim() != code || code.chars().any(char::is_control) {
-            return Err(WireError::InvalidField("topic"));
-        }
+        validate_index_code(code, "topic")?;
     }
     Ok(())
 }
@@ -1604,16 +1702,43 @@ fn validate_push_event(push: &PushEvent) -> Result<(), WireError> {
                 return Err(WireError::LimitExceeded("indices"));
             }
             for cat in &catalog.categories {
-                validate_bounded_len(&cat.code, 1, MAX_TOPIC_CODE_LEN, "code")?;
+                validate_trimmed_non_empty_no_ctrl(&cat.code, MAX_TOPIC_CODE_LEN, "code")?;
+                validate_trimmed_non_empty_no_ctrl(&cat.name.en, 256, "name_en")?;
+                validate_trimmed_non_empty_no_ctrl(&cat.name.zh, 256, "name_zh")?;
             }
             for idx in &catalog.indices {
-                validate_bounded_len(&idx.code, 1, MAX_TOPIC_CODE_LEN, "code")?;
-                validate_bounded_len(&idx.category, 1, MAX_TOPIC_CODE_LEN, "category")?;
+                validate_index_code(&idx.code, "code")?;
+                validate_trimmed_non_empty_no_ctrl(&idx.category, MAX_TOPIC_CODE_LEN, "category")?;
+                validate_trimmed_non_empty_no_ctrl(&idx.name.en, 256, "name_en")?;
+                validate_trimmed_non_empty_no_ctrl(&idx.name.zh, 256, "name_zh")?;
+                if idx.price_decimals > MAX_INDEX_PRICE_DECIMALS {
+                    return Err(WireError::LimitExceeded("price_decimals"));
+                }
+                if let Some(mic) = &idx.market_id {
+                    if mic.len() > MAX_INDEX_MARKET_ID_LEN {
+                        return Err(WireError::LimitExceeded("market_id"));
+                    }
+                    if mic.is_empty()
+                        || !mic
+                            .bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                    {
+                        return Err(WireError::InvalidField("market_id"));
+                    }
+                }
+                if let Some(ccy) = &idx.currency {
+                    if ccy.len() > MAX_INDEX_CURRENCY_LEN {
+                        return Err(WireError::LimitExceeded("currency"));
+                    }
+                    if ccy.len() < 2 || !ccy.bytes().all(|b| b.is_ascii_uppercase()) {
+                        return Err(WireError::InvalidField("currency"));
+                    }
+                }
             }
             Ok(())
         }
         PushEvent::MarketIndexQuote(quote) => {
-            validate_bounded_len(&quote.code, 1, MAX_TOPIC_CODE_LEN, "code")?;
+            validate_index_code(&quote.code, "code")?;
             if !(quote.last_price.is_finite()
                 && quote.open_price.is_finite()
                 && quote.high_price.is_finite()
@@ -1625,6 +1750,26 @@ fn validate_push_event(push: &PushEvent) -> Result<(), WireError> {
             }
             if quote.timestamp_ms <= 0 {
                 return Err(WireError::InvalidField("timestamp_ms"));
+            }
+            Ok(())
+        }
+        PushEvent::MarketIndexIntraday(series) => {
+            validate_index_code(&series.code, "code")?;
+            if !series.prev_close_price.is_finite() {
+                return Err(WireError::InvalidField("prev_close_price"));
+            }
+            if series.points.len() > MAX_INDEX_INTRADAY_POINTS {
+                return Err(WireError::LimitExceeded("points"));
+            }
+            let mut prev_ts = 0i64;
+            for pt in &series.points {
+                if pt.timestamp_ms <= 0 || pt.timestamp_ms < prev_ts {
+                    return Err(WireError::InvalidField("timestamp_ms"));
+                }
+                if !pt.price.is_finite() {
+                    return Err(WireError::InvalidField("price"));
+                }
+                prev_ts = pt.timestamp_ms;
             }
             Ok(())
         }

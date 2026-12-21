@@ -1,10 +1,15 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use ahash::{AHashMap, AHashSet};
 use data_core::stream::{StreamCloseReason, StreamEvent, StreamState};
-use kytrix_model::{ports::KytrixDataSource, session::SessionEntitlements};
+use kytrix_model::{
+    calendar::MarketCalendarState,
+    domains::{MarketIndexEvent, MarketIndexIntradaySeries},
+    ports::{KytrixDataSource, MarketCalendarSource},
+    session::SessionEntitlements,
+};
 use smol_str::SmolStr;
-use tokio::{runtime::Handle, sync::watch};
+use tokio::{runtime::Handle, sync::watch, time::MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use ui::runtime::types::Dispatcher;
 use widget::async_bridge::{ChannelSender, StreamScope, WidgetChannel};
@@ -14,9 +19,13 @@ use crate::model::{
     MarketIndicesError, extract_session_limit, prepare_catalog,
 };
 
+const SESSION_EVENT_CAPACITY: usize = 16;
+const CALENDAR_EVENT_CAPACITY: usize = 8;
 const CATALOG_EVENT_CAPACITY: usize = 16;
 const QUOTE_EVENT_CAPACITY: usize = 32;
-const SESSION_EVENT_CAPACITY: usize = 16;
+const INTRADAY_EVENT_CAPACITY: usize = 512;
+const COUNTDOWN_EVENT_CAPACITY: usize = 4;
+const COUNTDOWN_TICK_STEP: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CatalogStreamEvent {
@@ -39,32 +48,63 @@ pub enum QuoteStreamEvent {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum StreamSlot {
     Session,
+    Calendar,
     Catalog,
     Quotes,
+    CountdownTimer,
 }
 
 pub struct MarketIndicesService {
     source: Arc<dyn KytrixDataSource>,
+    calendar_source: Option<Arc<dyn MarketCalendarSource>>,
     streams: StreamScope<StreamSlot>,
+    session_channel: WidgetChannel<Option<u32>, (), ()>,
+    calendar_channel: WidgetChannel<Arc<MarketCalendarState>, (), ()>,
     catalog_channel: WidgetChannel<CatalogStreamEvent, (), ()>,
     quote_channel: WidgetChannel<QuoteStreamEvent, MarketIndexTopic, MarketIndexQuote>,
-    session_channel: WidgetChannel<Option<u32>, (), ()>,
+    intraday_channel: WidgetChannel<MarketIndexIntradaySeries, (), ()>,
+    timer_channel: WidgetChannel<(), (), ()>,
+    countdown_active: bool,
 }
 
 impl MarketIndicesService {
-    pub fn new(source: Arc<dyn KytrixDataSource>, runtime: Handle, dispatcher: Dispatcher) -> Self {
+    pub fn new(
+        source: Arc<dyn KytrixDataSource>,
+        calendar_source: Option<Arc<dyn MarketCalendarSource>>,
+        runtime: Handle,
+        dispatcher: Dispatcher,
+    ) -> Self {
         Self {
             source,
+            calendar_source,
             streams: StreamScope::new(runtime),
+            session_channel: WidgetChannel::new(SESSION_EVENT_CAPACITY, dispatcher.clone()),
+            calendar_channel: WidgetChannel::new(CALENDAR_EVENT_CAPACITY, dispatcher.clone()),
             catalog_channel: WidgetChannel::new(CATALOG_EVENT_CAPACITY, dispatcher.clone()),
             quote_channel: WidgetChannel::new(QUOTE_EVENT_CAPACITY, dispatcher.clone()),
-            session_channel: WidgetChannel::new(SESSION_EVENT_CAPACITY, dispatcher),
+            intraday_channel: WidgetChannel::new(INTRADAY_EVENT_CAPACITY, dispatcher.clone()),
+            timer_channel: WidgetChannel::new(COUNTDOWN_EVENT_CAPACITY, dispatcher),
+            countdown_active: false,
+        }
+    }
+
+    pub fn set_calendar_source(&mut self, calendar_source: Option<Arc<dyn MarketCalendarSource>>) {
+        self.calendar_source = calendar_source;
+        if self.calendar_source.is_some() {
+            self.start_calendar_watch();
+        } else {
+            self.streams.stop(&StreamSlot::Calendar);
+            let _ = self.calendar_channel.advance_epoch();
         }
     }
 
     pub fn current_session_limit(&self) -> Option<u32> {
         let rx = self.source.subscribe_entitlements();
         read_session_limit(&rx)
+    }
+
+    pub fn current_calendar(&self) -> Option<Arc<MarketCalendarState>> {
+        self.calendar_source.as_ref().map(|src| src.current())
     }
 
     pub fn start_session_watch(&mut self) {
@@ -77,6 +117,21 @@ impl MarketIndicesService {
         self.streams
             .start_or_replace(StreamSlot::Session, move |_epoch, token| async move {
                 run_session_watch(source, sender, token).await;
+            });
+    }
+
+    pub fn start_calendar_watch(&mut self) {
+        let Some(cal_src) = self.calendar_source.as_ref().map(Arc::clone) else {
+            return;
+        };
+        if self.streams.is_active(&StreamSlot::Calendar) {
+            return;
+        }
+        let epoch = self.calendar_channel.advance_epoch();
+        let sender = self.calendar_channel.sender_for_epoch(epoch);
+        self.streams
+            .start_or_replace(StreamSlot::Calendar, move |_epoch, token| async move {
+                run_calendar_watch(cal_src, sender, token).await;
             });
     }
 
@@ -105,29 +160,64 @@ impl MarketIndicesService {
         if topics.is_empty() || topics.len() > MAX_SELECTED_INDICES {
             return;
         }
-        let epoch = self.quote_channel.advance_epoch();
-        let sender = self.quote_channel.sender_for_epoch(epoch);
+        let quote_epoch = self.quote_channel.advance_epoch();
+        let quote_sender = self.quote_channel.sender_for_epoch(quote_epoch);
+        let intraday_epoch = self.intraday_channel.advance_epoch();
+        let intraday_sender = self.intraday_channel.sender_for_epoch(intraday_epoch);
         let source = Arc::clone(&self.source);
         self.streams
             .start_or_replace(StreamSlot::Quotes, move |_epoch, token| async move {
-                run_quote_stream(source, topics, sender, token).await;
+                run_quote_stream(source, topics, quote_sender, intraday_sender, token).await;
             });
     }
 
     pub fn stop_quotes(&mut self) {
         self.streams.stop(&StreamSlot::Quotes);
         let _ = self.quote_channel.advance_epoch();
+        let _ = self.intraday_channel.advance_epoch();
     }
 
     pub fn is_quotes_active(&mut self) -> bool {
         self.streams.is_active(&StreamSlot::Quotes)
     }
 
+    pub fn set_countdown_wake_active(&mut self, active: bool) {
+        if active == self.countdown_active {
+            if active && !self.streams.is_active(&StreamSlot::CountdownTimer) {
+                self.start_countdown_timer();
+            }
+            return;
+        }
+        self.countdown_active = active;
+        if active {
+            self.start_countdown_timer();
+        } else {
+            self.streams.stop(&StreamSlot::CountdownTimer);
+            let _ = self.timer_channel.advance_epoch();
+        }
+    }
+
+    pub fn is_countdown_wake_active(&mut self) -> bool {
+        self.countdown_active && self.streams.is_active(&StreamSlot::CountdownTimer)
+    }
+
     pub fn stop_all(&mut self) {
+        self.countdown_active = false;
         self.streams.stop_all();
+        let _ = self.session_channel.advance_epoch();
+        let _ = self.calendar_channel.advance_epoch();
         let _ = self.catalog_channel.advance_epoch();
         let _ = self.quote_channel.advance_epoch();
-        let _ = self.session_channel.advance_epoch();
+        let _ = self.intraday_channel.advance_epoch();
+        let _ = self.timer_channel.advance_epoch();
+    }
+
+    pub fn drain_session_limits(&mut self) -> Vec<Option<u32>> {
+        self.session_channel.drain_events()
+    }
+
+    pub fn drain_calendar_updates(&mut self) -> Vec<Arc<MarketCalendarState>> {
+        self.calendar_channel.drain_events()
     }
 
     pub fn drain_catalog_events(&mut self) -> Vec<CatalogStreamEvent> {
@@ -142,12 +232,33 @@ impl MarketIndicesService {
         self.quote_channel.take_latest()
     }
 
-    pub fn drain_session_limits(&mut self) -> Vec<Option<u32>> {
-        self.session_channel.drain_events()
+    pub fn drain_intraday_series(&mut self) -> Vec<MarketIndexIntradaySeries> {
+        self.intraday_channel.drain_events()
+    }
+
+    pub fn drain_countdown_ticks(&mut self) -> usize {
+        self.timer_channel.drain_events().len()
     }
 
     pub fn shutdown(&mut self) {
         self.stop_all();
+    }
+
+    fn start_countdown_timer(&mut self) {
+        let epoch = self.timer_channel.advance_epoch();
+        let sender = self.timer_channel.sender_for_epoch(epoch);
+        self.streams.start_or_replace(
+            StreamSlot::CountdownTimer,
+            move |_epoch, token| async move {
+                run_countdown_timer(sender, token).await;
+            },
+        );
+    }
+}
+
+impl Drop for MarketIndicesService {
+    fn drop(&mut self) {
+        self.streams.stop_all();
     }
 }
 
@@ -180,6 +291,52 @@ async fn run_session_watch(
                     if sender.send_event(next).await.is_err() {
                         return;
                     }
+                }
+            }
+        }
+    }
+}
+
+async fn run_calendar_watch(
+    source: Arc<dyn MarketCalendarSource>,
+    sender: ChannelSender<Arc<MarketCalendarState>, (), ()>,
+    token: CancellationToken,
+) {
+    let mut rx = source.subscribe();
+    let current = Arc::clone(&*rx.borrow_and_update());
+    if sender.send_event(current).await.is_err() {
+        return;
+    }
+    loop {
+        tokio::select! {
+            biased;
+            () = token.cancelled() => return,
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let next = Arc::clone(&*rx.borrow_and_update());
+                if sender.send_event(next).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn run_countdown_timer(sender: ChannelSender<(), (), ()>, token: CancellationToken) {
+    let mut interval = tokio::time::interval(COUNTDOWN_TICK_STEP);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    interval.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            () = token.cancelled() => return,
+            _ = interval.tick() => {
+                if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) =
+                    sender.try_send_event(())
+                {
+                    return;
                 }
             }
         }
@@ -323,10 +480,11 @@ async fn handle_catalog_stream_state(
 async fn run_quote_stream(
     source: Arc<dyn KytrixDataSource>,
     topics: Arc<[MarketIndexTopic]>,
-    sender: ChannelSender<QuoteStreamEvent, MarketIndexTopic, MarketIndexQuote>,
+    quote_sender: ChannelSender<QuoteStreamEvent, MarketIndexTopic, MarketIndexQuote>,
+    intraday_sender: ChannelSender<MarketIndexIntradaySeries, (), ()>,
     token: CancellationToken,
 ) {
-    if sender
+    if quote_sender
         .send_event(QuoteStreamEvent::Connecting)
         .await
         .is_err()
@@ -350,7 +508,9 @@ async fn run_quote_stream(
         Err(error) => {
             let limit = read_session_limit(&session_rx);
             let mapped = MarketIndicesError::from_service(error, limit);
-            let _ = sender.send_event(QuoteStreamEvent::Failed(mapped)).await;
+            let _ = quote_sender
+                .send_event(QuoteStreamEvent::Failed(mapped))
+                .await;
             return;
         }
     };
@@ -363,7 +523,7 @@ async fn run_quote_stream(
         AHashMap::with_capacity(topics.len());
     let mut published_active = false;
 
-    if !handle_quote_stream_state(stream.state(), &sender, &mut published_active).await {
+    if !handle_quote_stream_state(stream.state(), &quote_sender, &mut published_active).await {
         return;
     }
 
@@ -378,7 +538,7 @@ async fn run_quote_stream(
                             StreamState::Closed(reason) => reason,
                             _ => StreamCloseReason::Disconnected,
                         };
-                        let _ = sender
+                        let _ = quote_sender
                             .send_event(QuoteStreamEvent::Failed(
                                 MarketIndicesError::from_stream_closed(reason),
                             ))
@@ -386,14 +546,14 @@ async fn run_quote_stream(
                         return;
                     }
                     Some(StreamEvent::Status(state)) => {
-                        if !handle_quote_stream_state(state, &sender, &mut published_active).await {
+                        if !handle_quote_stream_state(state, &quote_sender, &mut published_active).await {
                             return;
                         }
                     }
                     Some(StreamEvent::GapDetected) => {
                         last_quotes.clear();
                     }
-                    Some(StreamEvent::Item(tick)) => {
+                    Some(StreamEvent::Item(MarketIndexEvent::Quote(tick))) => {
                         let Some(topic) = MarketIndexTopic::from_code(tick.code.as_str()) else {
                             continue;
                         };
@@ -409,7 +569,18 @@ async fn run_quote_stream(
                             _ => {}
                         }
                         last_quotes.insert(topic.clone(), quote);
-                        sender.publish_latest(topic, quote);
+                        quote_sender.publish_latest(topic, quote);
+                    }
+                    Some(StreamEvent::Item(MarketIndexEvent::Intraday(series))) => {
+                        let Some(topic) = MarketIndexTopic::from_code(series.code.as_str()) else {
+                            continue;
+                        };
+                        if !membership.contains(&topic) {
+                            continue;
+                        }
+                        if intraday_sender.send_event(series).await.is_err() {
+                            return;
+                        }
                     }
                 }
             }

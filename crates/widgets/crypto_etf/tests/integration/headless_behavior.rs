@@ -9,7 +9,7 @@ use kytrix_model::{
     domains::{
         CalendarDate, CryptoEtfSnapshot, EconomicCalendarDetail, EconomicCalendarRange,
         EconomicCalendarSnapshot, EtfAsset as ModelEtfAsset, EtfAssetTable, EtfFlowRow,
-        FearAndGreedSnapshot, MarketIndexQuote, MarketIndicesCatalog, NewsEvent,
+        FearAndGreedSnapshot, MarketIndexEvent, MarketIndicesCatalog, NewsEvent,
         PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate, WalletChain, WalletSelection,
         WalletTransfer, XFeedEvent, XPostsBatch, XSelection, XUserProfile,
     },
@@ -398,7 +398,7 @@ impl KytrixDataSource for GatedHub {
     fn subscribe_market_indices(
         &self,
         codes: Vec<SmolStr>,
-    ) -> BoxFuture<'_, Result<DataStream<MarketIndexQuote>, KytrixError>> {
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndexEvent>, KytrixError>> {
         self.hub.subscribe_market_indices(codes)
     }
 

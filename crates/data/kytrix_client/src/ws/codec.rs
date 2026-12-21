@@ -8,8 +8,9 @@ use kytrix_model::{
         CalendarMetricValue, CalendarPolarity, CnnIndicatorKind, CnnIndicatorPoint,
         CnnIndicatorSeries, CryptoEtfSnapshot, CryptoFearAndGreedSeries, EconomicCalendarDetail,
         EconomicCalendarRange, EconomicCalendarSnapshot, EtfAsset, EtfAssetTable, EtfFlowRow,
-        FearAndGreedHistoryPoint, FearAndGreedSnapshot, LocalizedLabel, MarketIndexCategory,
-        MarketIndexDefinition, MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem,
+        FearAndGreedHistoryPoint, FearAndGreedSnapshot, LocalizedLabel, MarketIndexAssetClass,
+        MarketIndexCategory, MarketIndexDefinition, MarketIndexIntradayPoint,
+        MarketIndexIntradaySeries, MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem,
         NewsKind, NewsSource, PentagonPizzaIndexSnapshot, ShippingArea, ShippingPosition,
         ShippingShip, ShippingUpdate, UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain,
         WalletSelection, WalletTransfer, WalletTxKind, XFeedEvent, XMedia, XPost, XPostContent,
@@ -33,9 +34,10 @@ use crate::{
             MAX_CALENDAR_DESC_LEN, MAX_CALENDAR_HISTORY_LIMIT, MAX_CALENDAR_ID_LEN,
             MAX_CALENDAR_METRIC_LEN, MAX_CALENDAR_NAME_LEN, MAX_CALENDAR_RANGE_DAYS,
             MAX_CALENDAR_REF_LEN, MAX_CALENDAR_SOURCE_LEN, MAX_CALENDAR_UNIT_LEN, MAX_EVENT_ID_LEN,
-            MAX_NONCE_LEN, MAX_TOKEN_SYMBOL_LEN, MAX_TOPIC_CODE_LEN, MAX_TX_HASH_LEN,
-            MAX_WALLET_TOKEN_DECIMALS, MAX_X_POSTS_LIMIT, MAX_X_SEARCH_QUERY_LEN, WireError,
-            calendar_days_between, is_valid_calendar_date,
+            MAX_INDEX_CURRENCY_LEN, MAX_INDEX_INTRADAY_POINTS, MAX_INDEX_MARKET_ID_LEN,
+            MAX_INDEX_PRICE_DECIMALS, MAX_NONCE_LEN, MAX_TOKEN_SYMBOL_LEN, MAX_TOPIC_CODE_LEN,
+            MAX_TX_HASH_LEN, MAX_WALLET_TOKEN_DECIMALS, MAX_X_POSTS_LIMIT, MAX_X_SEARCH_QUERY_LEN,
+            WireError, calendar_days_between, is_valid_calendar_date,
         },
     },
     ws::protocol::{RpcFailure, SubscriptionTopic},
@@ -68,6 +70,7 @@ pub enum DecodedPushEvent {
     ShippingChokepoints(ShippingUpdate),
     WalletTransfer(WalletTransfer),
     XFeed(XFeedEvent),
+    MarketIndexIntraday(MarketIndexIntradaySeries),
 }
 
 pub(crate) fn protocol_err(reason: &'static str) -> KytrixError {
@@ -297,6 +300,9 @@ pub fn decode_push_event(event: wire::PushEvent) -> Result<DecodedPushEvent, Kyt
             decode_wallet_transfer(wt).map(DecodedPushEvent::WalletTransfer)
         }
         wire::PushEvent::XFeed(x) => decode_x_feed_event(x).map(DecodedPushEvent::XFeed),
+        wire::PushEvent::MarketIndexIntraday(series) => {
+            decode_market_index_intraday(series).map(DecodedPushEvent::MarketIndexIntraday)
+        }
     }
 }
 
@@ -365,11 +371,40 @@ pub fn decode_news_item(item: wire::NewsItem) -> Result<NewsItem, KytrixError> {
     })
 }
 
+pub fn decode_market_index_asset_class(
+    asset_class: wire::MarketIndexAssetClass,
+) -> MarketIndexAssetClass {
+    match asset_class {
+        wire::MarketIndexAssetClass::EquityIndex => MarketIndexAssetClass::EquityIndex,
+        wire::MarketIndexAssetClass::Forex => MarketIndexAssetClass::Forex,
+        wire::MarketIndexAssetClass::BondYield => MarketIndexAssetClass::BondYield,
+        wire::MarketIndexAssetClass::Commodity => MarketIndexAssetClass::Commodity,
+        wire::MarketIndexAssetClass::Volatility => MarketIndexAssetClass::Volatility,
+        wire::MarketIndexAssetClass::Crypto => MarketIndexAssetClass::Crypto,
+        wire::MarketIndexAssetClass::Other => MarketIndexAssetClass::Other,
+    }
+}
+
 pub fn decode_market_indices_catalog(
     catalog: wire::MarketIndicesCatalog,
 ) -> Result<MarketIndicesCatalog, KytrixError> {
     let mut categories = Vec::with_capacity(catalog.categories.len());
     for cat in catalog.categories {
+        if cat.code.len() > MAX_TOPIC_CODE_LEN
+            || cat.code.trim().is_empty()
+            || has_control_char(&cat.code)
+        {
+            return Err(protocol_err("invalid catalog category code"));
+        }
+        if cat.name.en.len() > MAX_CALENDAR_NAME_LEN
+            || cat.name.en.trim().is_empty()
+            || has_control_char(&cat.name.en)
+            || cat.name.zh.len() > MAX_CALENDAR_NAME_LEN
+            || cat.name.zh.trim().is_empty()
+            || has_control_char(&cat.name.zh)
+        {
+            return Err(protocol_err("invalid catalog category name"));
+        }
         categories.push(MarketIndexCategory {
             code: SmolStr::new(cat.code),
             name: decode_localized_label(cat.name),
@@ -379,16 +414,98 @@ pub fn decode_market_indices_catalog(
     for def in catalog.indices {
         let code =
             validate_index_code(&def.code).map_err(|_| protocol_err("invalid catalog code"))?;
+        if def.category.len() > MAX_TOPIC_CODE_LEN
+            || def.category.trim().is_empty()
+            || has_control_char(&def.category)
+        {
+            return Err(protocol_err("invalid catalog index category"));
+        }
+        if def.name.en.len() > MAX_CALENDAR_NAME_LEN
+            || def.name.en.trim().is_empty()
+            || has_control_char(&def.name.en)
+            || def.name.zh.len() > MAX_CALENDAR_NAME_LEN
+            || def.name.zh.trim().is_empty()
+            || has_control_char(&def.name.zh)
+        {
+            return Err(protocol_err("invalid catalog index name"));
+        }
+        if def.price_decimals > MAX_INDEX_PRICE_DECIMALS {
+            return Err(protocol_err("invalid catalog price_decimals"));
+        }
+        let market_id = match def.market_id {
+            Some(mic) => {
+                if mic.is_empty()
+                    || mic.len() > MAX_INDEX_MARKET_ID_LEN
+                    || !mic
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                {
+                    return Err(protocol_err("invalid catalog market_id"));
+                }
+                Some(SmolStr::new(mic))
+            }
+            None => None,
+        };
+        let currency = match def.currency {
+            Some(ccy) => {
+                if !(2..=MAX_INDEX_CURRENCY_LEN).contains(&ccy.len())
+                    || !ccy.bytes().all(|b| b.is_ascii_uppercase())
+                {
+                    return Err(protocol_err("invalid catalog currency"));
+                }
+                Some(SmolStr::new(ccy))
+            }
+            None => None,
+        };
         indices.push(MarketIndexDefinition {
             code,
             category: SmolStr::new(def.category),
             name: decode_localized_label(def.name),
+            asset_class: decode_market_index_asset_class(def.asset_class),
+            price_decimals: def.price_decimals,
+            market_id,
+            currency,
+            featured: def.featured,
         });
     }
     Ok(MarketIndicesCatalog {
         revision: catalog.revision,
         categories,
         indices,
+    })
+}
+
+pub fn decode_market_index_intraday(
+    series: wire::MarketIndexIntradaySeries,
+) -> Result<MarketIndexIntradaySeries, KytrixError> {
+    let code =
+        validate_index_code(&series.code).map_err(|_| protocol_err("invalid intraday code"))?;
+    if !series.prev_close_price.is_finite() {
+        return Err(protocol_err("non-finite intraday prev_close_price"));
+    }
+    if series.points.len() > MAX_INDEX_INTRADAY_POINTS {
+        return Err(protocol_err("intraday points exceed limit"));
+    }
+    let mut points = Vec::with_capacity(series.points.len());
+    let mut prev_ts = 0i64;
+    for pt in series.points {
+        if pt.timestamp_ms <= 0 || pt.timestamp_ms < prev_ts {
+            return Err(protocol_err("invalid intraday point timestamp"));
+        }
+        if !pt.price.is_finite() {
+            return Err(protocol_err("non-finite intraday point price"));
+        }
+        prev_ts = pt.timestamp_ms;
+        points.push(MarketIndexIntradayPoint {
+            timestamp_ms: decode_timestamp(pt.timestamp_ms)?,
+            price: pt.price,
+        });
+    }
+    Ok(MarketIndexIntradaySeries {
+        code,
+        prev_close_price: series.prev_close_price,
+        is_previous_session: series.is_previous_session,
+        points,
     })
 }
 

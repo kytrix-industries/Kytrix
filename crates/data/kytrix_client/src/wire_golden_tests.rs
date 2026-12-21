@@ -10,14 +10,15 @@ use crate::wire::{
         CryptoFearAndGreedSeries, DisconnectReason, EconomicCalendarDetail, EconomicCalendarRange,
         EconomicCalendarSnapshot, ErrorCode, EtfAsset, EtfAssetTable, EtfFlowRow,
         FearAndGreedHistoryPoint, FearAndGreedSnapshot, LinkedIdentity, LocalizedLabel,
-        MarketIndexCategory, MarketIndexDefinition, MarketIndexQuote, MarketIndicesCatalog,
-        NewsEvent, NewsItem, NewsKind, NewsSource, OAuthProvider, PentagonPizzaIndexSnapshot,
-        PlanCode, PlanFeatures, PushEvent, RejectedTopic, ResponsePayload, ServerFrame,
-        SessionState, ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate, Topic,
-        UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain, WalletSelection, WalletTransfer,
-        WalletTxKind, XFeedEvent, XMedia, XPost, XPostContent, XPostReference, XPostsBatch,
-        XRepostedPost, XSelection, XSelectionStatus, XTextSegment, XUserProfile,
-        validate_server_frame_bounds,
+        MarketIndexAssetClass, MarketIndexCategory, MarketIndexDefinition,
+        MarketIndexIntradayPoint, MarketIndexIntradaySeries, MarketIndexQuote,
+        MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, NewsSource, OAuthProvider,
+        PentagonPizzaIndexSnapshot, PlanCode, PlanFeatures, PushEvent, RejectedTopic,
+        ResponsePayload, ServerFrame, SessionState, ShippingArea, ShippingPosition, ShippingShip,
+        ShippingUpdate, Topic, UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain,
+        WalletSelection, WalletTransfer, WalletTxKind, XFeedEvent, XMedia, XPost, XPostContent,
+        XPostReference, XPostsBatch, XRepostedPost, XSelection, XSelectionStatus, XTextSegment,
+        XUserProfile, validate_server_frame_bounds,
     },
 };
 
@@ -697,9 +698,14 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
                         en: "S&P 500".to_owned(),
                         zh: "标普500".to_owned(),
                     },
+                    asset_class: MarketIndexAssetClass::EquityIndex,
+                    price_decimals: 2,
+                    market_id: Some("XNYS".to_owned()),
+                    currency: Some("USD".to_owned()),
+                    featured: true,
                 }],
             })),
-            expected_hex: "020106070102757302555306e7be8ee882a10103535058027573075326502035303009e6a087e699ae353030",
+            expected_hex: "020106070102757302555306e7be8ee882a10103535058027573075326502035303009e6a087e699ae35303000020104584e5953010355534401",
         },
         GoldenCase::Server {
             name: "push_market_index_quote",
@@ -1236,6 +1242,25 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
             })),
             expected_hex: "020901042c010000dc20749701000002d5ae981102080b4c6f6f6b206174206578616d706c652e636f6d021368747470733a2f2f6578616d706c652e636f6d03151d68747470733a2f2f63646e2e6578616d706c652e636f6d2f312e6a70670280070238041d68747470733a2f2f63646e2e6578616d706c652e636f6d2f762e6d70341d68747470733a2f2f63646e2e6578616d706c652e636f6d2f742e6a706702000502d0021d68747470733a2f2f63646e2e6578616d706c652e636f6d2f672e6d70341d68747470733a2f2f63646e2e6578616d706c652e636f6d2f672e6a706702e001026801010006c80000dc207497010000022d62a20202080b4c6f6f6b206174206578616d706c652e636f6d021368747470733a2f2f6578616d706c652e636f6d03151d68747470733a2f2f63646e2e6578616d706c652e636f6d2f312e6a70670280070238041d68747470733a2f2f63646e2e6578616d706c652e636f6d2f762e6d70341d68747470733a2f2f63646e2e6578616d706c652e636f6d2f742e6a706702000502d0021d68747470733a2f2f63646e2e6578616d706c652e636f6d2f672e6d70341d68747470733a2f2f63646e2e6578616d706c652e636f6d2f672e6a706702e0010268010106640000dc20749701000002d5ae981102080b4c6f6f6b206174206578616d706c652e636f6d021368747470733a2f2f6578616d706c652e636f6d03151d68747470733a2f2f63646e2e6578616d706c652e636f6d2f312e6a70670280070238041d68747470733a2f2f63646e2e6578616d706c652e636f6d2f762e6d70341d68747470733a2f2f63646e2e6578616d706c652e636f6d2f742e6a706702000502d0021d68747470733a2f2f63646e2e6578616d706c652e636f6d2f672e6d70341d68747470733a2f2f63646e2e6578616d706c652e636f6d2f672e6a706702e0010268010202d5ae98112d62a2020708766974616c696b656c6f6e6d75736b0f10766974616c696b20646973706c6179656c6f6e6d75736b20646973706c6179232468747470733a2f2f63646e2e6578616d706c652e636f6d2f766974616c696b2e706e6768747470733a2f2f63646e2e6578616d706c652e636f6d2f656c6f6e6d75736b2e706e67030603030e0e4d6163726f20262063727970746f4d6163726f20262063727970746f040429042906787800",
         },
+        GoldenCase::Server {
+            name: "server_push_market_index_intraday",
+            frame: ServerFrame::Push(PushEvent::MarketIndexIntraday(MarketIndexIntradaySeries {
+                code: "SPX".to_owned(),
+                prev_close_price: 5820.0,
+                is_previous_session: false,
+                points: vec![
+                    MarketIndexIntradayPoint {
+                        timestamp_ms: 1_750_000_080_000,
+                        price: 5835.25,
+                    },
+                    MarketIndexIntradayPoint {
+                        timestamp_ms: 1_750_000_200_000,
+                        price: 5842.5,
+                    },
+                ],
+            })),
+            expected_hex: "020a03535058000000000000bcb640000200801422749701000040e9237497010000000000000040cbb6400000000080d2b640",
+        },
     ]);
 
     cases
@@ -1244,7 +1269,7 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
 #[test]
 fn golden_v1_vectors_match_byte_for_byte_and_round_trip() {
     let cases = golden_v1_cases();
-    assert_eq!(cases.len(), 64);
+    assert_eq!(cases.len(), 65);
     let mut buf = bitcode::Buffer::new();
 
     for case in cases {

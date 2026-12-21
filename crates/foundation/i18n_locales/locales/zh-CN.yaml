@@ -1494,22 +1494,189 @@ widget:
     wallet_tags_placeholder: 逗号分隔标签（如 whale, fund）
     withdrawable: 可提余额
   market_indices:
+    add_featured_cta: 一键添加核心宏观指数
+    asset_class: 资产类别
+    asset_classes:
+      bond_yield: 国债收益率
+      commodity: 大宗商品
+      crypto: 加密货币
+      equity_index: 股指
+      forex: 外汇
+      other: 其他
+      volatility: 波动率
+    bps_unit: bps
+    bps_value: '%{value} bps'
+    calendar_offline: 离线估算
+    calendar_reason: '原因：%{reason}'
+    category: 分类
+    category_all: 全部分类
+    category_choice: '分类：%{value}'
+    category_label: 分类
     change: 涨跌
     change_percent: 涨跌幅
     choose: 选择指数
+    collapse_all: 全部折叠
+    compare: 对比
+    compare_axis_clock: 时钟轴
+    compare_axis_label: 时间轴
+    compare_axis_progress: 交易进度
+    compare_baseline_zero: 0% 昨收基准
+    compare_bond_unit_badge: 国债收益率悬浮显示 bps
+    compare_empty: 暂无可对比的盘中分时数据
+    compare_limit_reached: '最多可同时对比 %{max} 条曲线'
+    compare_movers_title: 涨跌排行（点击切换叠加）
+    compare_title: 盘中归一化走势对比
+    context:
+      add_compare: 加入对比图
+      copy_code: 复制代码
+      copy_summary: 复制报价摘要
+      inspect: 检视详情
+      pin: 置顶
+      remove: 移除指数
+      remove_compare: 移出对比图
+      unpin: 取消置顶
+    countdown:
+      next_closed: '距休市 %{time}'
+      next_lunch: '距午休 %{time}'
+      next_open: '距开盘 %{time}'
+      next_overnight: '距夜盘 %{time}'
+      next_post: '距盘后 %{time}'
+      next_pre: '距盘前 %{time}'
+    currency: 币种
+    empty_no_matches: 当前筛选条件下没有匹配的指数
+    expand_all: 全部展开
+    filter_all: 全部
+    filter_closed: 休市
+    filter_direction: 涨跌
+    filter_down: 下跌
+    filter_open: 开市
+    filter_status: 开休市
+    filter_up: 上涨
+    filters: 筛选
+    filters_count: '筛选 (%{count})'
+    footer:
+      active_quota: '%{active}/%{limit} 活跃'
+      advancing: '%{count} 涨'
+      breadth_a11y: '市场广度：%{up} 涨、%{flat} 平、%{down} 跌'
+      compare_count: '%{count}/%{max} 对比'
+      declining: '%{count} 跌'
+      open_markets: '%{open}/%{total} 开市'
+      top_gainer: '领涨：%{code} %{change}'
+      top_loser: '领跌：%{code} %{change}'
+      unchanged: '%{count} 平'
+      updated_at: '更新于 %{time}'
     grid: 网格
+    group_by_category: 按分类分组
+    heatmap: 热力图
+    heatmap_sizing_equal: 等权
+    heatmap_sizing_label: 面积模式
+    heatmap_sizing_move: 异动加权
+    high: 最高
+    high_low: 高 / 低
+    hover:
+      amplitude: 日内振幅
+      currency: 计价币种
+      high: 最高
+      low: 最低
+      open: 开盘
+      open_gap: 开盘缺口
+      prev_close: 昨收
+      range_pos: 区间分位
+      session: 交易时段
+      updated: 更新时间
     index: 指数
+    inspector:
+      cell_amplitude: 日内振幅
+      cell_change: 涨跌额
+      cell_change_pct: 涨跌幅
+      cell_high: 日内最高
+      cell_last: 最新价
+      cell_low: 日内最低
+      cell_open: 开盘价
+      cell_open_gap: 开盘缺口
+      cell_prev_close: 昨收价
+      cell_range_pos: 区间分位
+      close: 关闭详情
+      copied_toast: '已复制 %{code}'
+      intraday_chart: 盘中分时走势
+      nav_hint: ↑ / ↓ 切换指数
+      next_index: 下一个指数
+      no_intraday: 等待盘中分时数据
+      prev_index: 上一个指数
+      title: 指数详情检视
+    intraday_amplitude: 日内振幅
     latest: 最新
-    logged_out: <p align="center">需要注册/登陆后才可以使用</p>
+    loading_quote: 正在加载行情...
+    logged_out: 请登录后查看全球市场指数。
+    low: 最低
+    market_calendar: 交易日历
     market_closed: 休市
-    select_at_least_one: <p align="center">请选择至少一个指数</p>
+    market_open: 交易中
+    open: 开盘
+    open_gap: 开盘缺口
+    prev_close: 昨收
+    previous_session_badge: 末次交易日
+    quota_adjust_action: 调整选择
+    quota_banner_desc: 当前仅置顶与靠前的指数接收实时推送。
+    quota_banner_title: '有 %{overflow} 个指数超出当前套餐限额（%{limit} 个）'
+    quota_overflow_badge: 超额未订阅
+    quota_trim_action: '一键裁剪至 %{limit} 个'
+    range: 日内区间
+    range_position: 区间分位
+    reset_filters: 重置筛选
+    search_placeholder: 筛选指数...
+    select_at_least_one: 请选择市场指数以开始追踪全球宏观行情。
     selector:
+      cancel: 取消
+      clear_all: 清空全部
+      clear_category: 清空当前分类
+      confirm: 确定
       empty: 暂无可用指数
-      filter_placeholder: 筛选指数
+      empty_filtered: 没有匹配的指数
+      empty_selected: 暂未选择任何指数
+      featured_badge: 精选
+      filter_placeholder: 全局搜索指数代码或名称...
       load_failed: 无法加载指数清单
       loading: 正在加载指数清单...
+      quota_full: 已达到订阅限额
+      search_selected_placeholder: 筛选已选指数...
+      select_category: 全选当前分类
       selection_count: '已添加/限额：%{current}/%{limit}'
+      title: 选择市场指数
+      virtual_all: 全部
+      virtual_featured: 精选
+      virtual_selected: 已选
+    session_override:
+      ad_hoc_halt: 临时停盘
+      early_close: 提前休市
+      holiday: 节假日休市
+      special_hours: 特殊时段
+    session_state:
+      closed: 休市
+      lunch: 午休
+      open: 交易中
+      overnight: 夜盘
+      post: 盘后
+      pre: 盘前
+    sort:
+      asc: 升序
+      change: 涨跌
+      change_percent: 涨跌幅
+      click_to_sort: 点击排序
+      current_prefix: '排序：'
+      desc: 降序
+      drag_reorder: 拖拽排序
+      label: 排序
+      latest: 最新
+      manual: 手动
+      name: 名称
+      status: 状态
+      updated_at: 更新时间
+    sparkline: 分时
     table: 表格
+    toolbar_overflow: 更多操作
+    updated_at: 更新时间
+    yield_unit: '%'
   market_trades:
     aggregate_short: 聚合
     aggregate_tooltip: 合并 50ms 内连续同价同向成交

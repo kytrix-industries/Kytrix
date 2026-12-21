@@ -9,7 +9,7 @@ use data_core::{
 use kytrix_model::{
     domains::{
         CalendarDate, CryptoEtfSnapshot, EconomicCalendarDetail, EconomicCalendarRange,
-        EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexQuote, MarketIndicesCatalog,
+        EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexEvent, MarketIndicesCatalog,
         NewsEvent, PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate, WalletChain,
         WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch, XSelection, XUserProfile,
     },
@@ -308,7 +308,7 @@ impl KytrixDataSource for KytrixClient {
     fn subscribe_market_indices(
         &self,
         codes: Vec<SmolStr>,
-    ) -> BoxFuture<'_, Result<DataStream<MarketIndexQuote>, KytrixError>> {
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndexEvent>, KytrixError>> {
         Box::pin(async move {
             if codes.is_empty() {
                 return Err(invalid_arg(

@@ -191,6 +191,10 @@ impl ShellApp {
         host.services
             .insert::<dyn kytrix_model::ports::MediaStore>(Arc::clone(&services.media_store));
         host.services
+            .insert::<dyn kytrix_model::ports::MarketCalendarSource>(Arc::clone(
+                &services.market_calendar,
+            ));
+        host.services
             .insert::<dyn data_core::download::LocalTranslationService>(Arc::clone(
                 &services.ai_translator,
             )

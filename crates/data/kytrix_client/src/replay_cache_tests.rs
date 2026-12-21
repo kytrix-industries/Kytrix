@@ -3,9 +3,9 @@ use data_core::time::UnixMillis;
 use kytrix_model::domains::{
     CalendarDate, CnnIndicatorKind, CnnIndicatorPoint, CnnIndicatorSeries, CryptoEtfSnapshot,
     CryptoFearAndGreedSeries, EconomicCalendarSnapshot, FearAndGreedHistoryPoint,
-    FearAndGreedSnapshot, MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind,
-    NewsSource, PentagonPizzaIndexSnapshot, ShippingArea, ShippingPosition, ShippingShip,
-    ShippingUpdate, UsStocksFearAndGreedSeries,
+    FearAndGreedSnapshot, MarketIndexIntradayPoint, MarketIndexIntradaySeries, MarketIndexQuote,
+    MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, NewsSource, PentagonPizzaIndexSnapshot,
+    ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate, UsStocksFearAndGreedSeries,
 };
 use proptest::prelude::*;
 use smol_str::SmolStr;
@@ -179,6 +179,7 @@ fn replay_cache_caches_all_domains_caps_news_and_retains_active_topics() {
     assert!(cache.fear_and_greed().is_none());
     assert!(cache.pentagon_pizza_index().is_none());
     assert!(cache.market_index_quote("SPX").is_none());
+    assert!(cache.market_index_intraday("SPX").is_none());
     assert!(cache.shipping_keyframe(ShippingArea::Hormuz).is_none());
 
     let initial_items: Vec<NewsItem> = (0..25)
@@ -284,6 +285,32 @@ fn replay_cache_caches_all_domains_caps_news_and_retains_active_topics() {
         ))
         .unwrap();
     cache
+        .apply_push(&DecodedPushEvent::MarketIndexIntraday(
+            MarketIndexIntradaySeries {
+                code: SmolStr::new_static("SPX"),
+                prev_close_price: 4995.0,
+                is_previous_session: false,
+                points: vec![MarketIndexIntradayPoint {
+                    timestamp_ms: ts(900),
+                    price: 5000.0,
+                }],
+            },
+        ))
+        .unwrap();
+    cache
+        .apply_push(&DecodedPushEvent::MarketIndexIntraday(
+            MarketIndexIntradaySeries {
+                code: SmolStr::new_static("NDX"),
+                prev_close_price: 17995.0,
+                is_previous_session: true,
+                points: vec![MarketIndexIntradayPoint {
+                    timestamp_ms: ts(900),
+                    price: 18000.0,
+                }],
+            },
+        ))
+        .unwrap();
+    cache
         .apply_push(&DecodedPushEvent::MarketIndexQuote(MarketIndexQuote {
             code: SmolStr::new_static("SPX"),
             last_price: 5000.0,
@@ -295,6 +322,32 @@ fn replay_cache_caches_all_domains_caps_news_and_retains_active_topics() {
             is_trading: true,
             timestamp_ms: ts(1000),
         }))
+        .unwrap();
+    cache
+        .apply_push(&DecodedPushEvent::MarketIndexIntraday(
+            MarketIndexIntradaySeries {
+                code: SmolStr::new_static("SPX"),
+                prev_close_price: 4995.0,
+                is_previous_session: false,
+                points: vec![MarketIndexIntradayPoint {
+                    timestamp_ms: ts(900),
+                    price: 5000.0,
+                }],
+            },
+        ))
+        .unwrap();
+    cache
+        .apply_push(&DecodedPushEvent::MarketIndexIntraday(
+            MarketIndexIntradaySeries {
+                code: SmolStr::new_static("NDX"),
+                prev_close_price: 17995.0,
+                is_previous_session: true,
+                points: vec![MarketIndexIntradayPoint {
+                    timestamp_ms: ts(900),
+                    price: 18000.0,
+                }],
+            },
+        ))
         .unwrap();
     cache
         .apply_push(&DecodedPushEvent::MarketIndexQuote(MarketIndexQuote {
@@ -348,6 +401,7 @@ fn replay_cache_caches_all_domains_caps_news_and_retains_active_topics() {
     );
     assert_eq!(cache.pentagon_pizza_index().unwrap().defcon_level, 4);
     assert!(cache.market_index_quote("SPX").is_some());
+    assert!(cache.market_index_intraday("SPX").is_some());
     assert!(cache.shipping_keyframe(ShippingArea::Hormuz).is_some());
 
     let _ = CalendarDate {
@@ -363,7 +417,9 @@ fn replay_cache_caches_all_domains_caps_news_and_retains_active_topics() {
 
     assert!(cache.crypto_etf().is_some());
     assert!(cache.market_index_quote("SPX").is_some());
+    assert!(cache.market_index_intraday("SPX").is_some());
     assert!(cache.market_index_quote("NDX").is_none());
+    assert!(cache.market_index_intraday("NDX").is_none());
     assert!(cache.replay_news().is_none());
     assert!(cache.market_indices_catalog().is_none());
     assert!(cache.economic_calendar().is_none());
@@ -374,6 +430,7 @@ fn replay_cache_caches_all_domains_caps_news_and_retains_active_topics() {
     cache.clear();
     assert!(cache.crypto_etf().is_none());
     assert!(cache.market_index_quote("SPX").is_none());
+    assert!(cache.market_index_intraday("SPX").is_none());
 }
 
 proptest! {

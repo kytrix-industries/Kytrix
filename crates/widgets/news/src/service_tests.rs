@@ -10,7 +10,7 @@ use i18n_locales::catalog::embedded;
 use kytrix_model::{
     domains::{
         CalendarDate, CryptoEtfSnapshot, EconomicCalendarDetail, EconomicCalendarRange,
-        EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexQuote, MarketIndicesCatalog,
+        EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexEvent, MarketIndicesCatalog,
         NewsEvent, NewsItem, NewsKind, NewsSource, PentagonPizzaIndexSnapshot, ShippingArea,
         ShippingUpdate, WalletChain, WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch,
         XSelection, XUserProfile,
@@ -113,7 +113,7 @@ impl KytrixDataSource for MockKytrixSource {
     fn subscribe_market_indices(
         &self,
         _codes: Vec<SmolStr>,
-    ) -> BoxFuture<'_, Result<DataStream<MarketIndexQuote>, KytrixError>> {
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndexEvent>, KytrixError>> {
         Box::pin(async { Err(KytrixError::UpstreamUnavailable) })
     }
 

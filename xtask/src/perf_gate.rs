@@ -14,7 +14,7 @@ use crate::workspace::{self, WorkspaceError, WorkspaceGraph};
 const JSON_PREFIX: &str = "PERF_GATE_JSON:";
 const DEFAULT_BASELINE_ROUNDS: usize = 7;
 const MIN_REGRESSION_DELTA_US: f64 = 5.0;
-pub(crate) const PERF_GATE_PACKAGES: [&str; 20] = [
+pub(crate) const PERF_GATE_PACKAGES: [&str; 21] = [
     "audio",
     "ui",
     "widget",
@@ -30,6 +30,7 @@ pub(crate) const PERF_GATE_PACKAGES: [&str; 20] = [
     "widget_economic_calendar",
     "widget_fear_and_greed",
     "widget_hyperliquid_wallet",
+    "widget_market_indices",
     "widget_news",
     "widget_prediction_market",
     "widget_x_feed",

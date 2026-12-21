@@ -77,6 +77,7 @@ fn catalogue_registers_all_22_active_widgets_and_matches_crates_on_disk() {
             "kytrix.economic_calendar"
                 | "kytrix.fear_and_greed"
                 | "kytrix.hyperliquid_wallet"
+                | "kytrix.market_indices"
                 | "kytrix.news"
                 | "kytrix.x_feed"
         ) {

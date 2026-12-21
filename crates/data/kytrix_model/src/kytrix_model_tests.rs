@@ -18,13 +18,15 @@ use crate::{
         DEFAULT_CALENDAR_HISTORY_LIMIT, EconomicCalendarDetail, EconomicCalendarRange,
         EconomicCalendarSnapshot, EtfAsset, EtfAssetTable, EtfFlowRow, FearAndGreedHistoryPoint,
         FearAndGreedSnapshot, LocalizedLabel, MAX_CALENDAR_HISTORY_LIMIT, MAX_CALENDAR_RANGE_DAYS,
-        MAX_X_SEARCH_PROFILES, MAX_X_SELECTIONS, MarketIndexCategory, MarketIndexDefinition,
-        MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, NewsSource,
-        PentagonPizzaIndexSnapshot, ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate,
-        UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain, WalletSelection, WalletTransfer,
-        WalletTxKind, XFeedEvent, XMedia, XPost, XPostContent, XPostReference, XPostsBatch,
-        XRepostedPost, XSelection, XSelectionStatus, XTextSegment, XUserProfile,
-        compare_calendar_events, compare_wallet_selections,
+        MAX_INDEX_CURRENCY_LEN, MAX_INDEX_INTRADAY_POINTS, MAX_INDEX_MARKET_ID_LEN,
+        MAX_INDEX_PRICE_DECIMALS, MAX_X_SEARCH_PROFILES, MAX_X_SELECTIONS, MarketIndexAssetClass,
+        MarketIndexCategory, MarketIndexDefinition, MarketIndexEvent, MarketIndexIntradayPoint,
+        MarketIndexIntradaySeries, MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem,
+        NewsKind, NewsSource, PentagonPizzaIndexSnapshot, ShippingArea, ShippingPosition,
+        ShippingShip, ShippingUpdate, UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain,
+        WalletSelection, WalletTransfer, WalletTxKind, XFeedEvent, XMedia, XPost, XPostContent,
+        XPostReference, XPostsBatch, XRepostedPost, XSelection, XSelectionStatus, XTextSegment,
+        XUserProfile, compare_calendar_events, compare_wallet_selections,
     },
     error::{KytrixError, MutationOutcome, MutationUnknown},
     memory::{InMemoryKytrixHub, InMemoryKytrixState},
@@ -310,6 +312,35 @@ fn domain_models_news_indices_etf_calendar_and_shipping() {
         label
     );
 
+    assert_eq!(MAX_INDEX_INTRADAY_POINTS, 240);
+    assert_eq!(MAX_INDEX_PRICE_DECIMALS, 6);
+    assert_eq!(MAX_INDEX_MARKET_ID_LEN, 16);
+    assert_eq!(MAX_INDEX_CURRENCY_LEN, 8);
+
+    let mut ac_set = HashSet::new();
+    for ac in MarketIndexAssetClass::ALL {
+        assert!(!ac.as_str().is_empty());
+        assert_eq!(ac.to_string(), ac.as_str());
+        assert_eq!(MarketIndexAssetClass::parse(ac.as_str()), Some(ac));
+        assert_eq!(
+            MarketIndexAssetClass::parse(&format!("  {}  ", ac.as_str())),
+            Some(ac)
+        );
+        let json = serde_json::to_string(&ac).unwrap();
+        assert_eq!(json.trim_matches('"'), ac.as_str());
+        assert_eq!(
+            serde_json::from_str::<MarketIndexAssetClass>(&json).unwrap(),
+            ac
+        );
+        assert!(ac_set.insert(ac));
+    }
+    assert_eq!(ac_set.len(), 7);
+    assert_eq!(
+        MarketIndexAssetClass::default(),
+        MarketIndexAssetClass::EquityIndex
+    );
+    assert_eq!(MarketIndexAssetClass::parse("unknown"), None);
+
     let cat = MarketIndexCategory {
         code: SmolStr::new_static("us"),
         name: label.clone(),
@@ -318,6 +349,11 @@ fn domain_models_news_indices_etf_calendar_and_shipping() {
         code: SmolStr::new_static("SPX"),
         category: SmolStr::new_static("us"),
         name: label,
+        asset_class: MarketIndexAssetClass::EquityIndex,
+        price_decimals: 2,
+        market_id: Some(SmolStr::new_static("XNYS")),
+        currency: Some(SmolStr::new_static("USD")),
+        featured: true,
     };
     let catalog = MarketIndicesCatalog {
         revision: 1,
@@ -338,7 +374,19 @@ fn domain_models_news_indices_etf_calendar_and_shipping() {
         is_trading: true,
         timestamp_ms: UnixMillis::ZERO,
     };
-    assert!(quote.is_trading);
+    let index_intraday = MarketIndexIntradaySeries {
+        code: SmolStr::new_static("SPX"),
+        prev_close_price: 4995.0,
+        is_previous_session: false,
+        points: vec![MarketIndexIntradayPoint {
+            timestamp_ms: UnixMillis::ZERO,
+            price: 5000.25,
+        }],
+    };
+    assert_ne!(
+        MarketIndexEvent::Quote(quote),
+        MarketIndexEvent::Intraday(index_intraday)
+    );
 
     let date = CalendarDate {
         year: 2026,
@@ -1334,7 +1382,7 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
     {
         let st = hub.state.read();
         st.news_producers[0].try_push(news_event.clone());
-        st.index_producers[0].try_push(index_quote.clone());
+        st.index_producers[0].try_push(MarketIndexEvent::Quote(index_quote.clone()));
         st.shipping_producers[0].try_push(ship_update.clone());
         st.eth_producers[0].try_push(eth_transfer.clone());
         st.sol_producers[0].try_push(sol_transfer.clone());
@@ -1347,7 +1395,7 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
     );
     assert_eq!(
         block_on(index_stream.recv()),
-        Some(StreamEvent::Item(index_quote))
+        Some(StreamEvent::Item(MarketIndexEvent::Quote(index_quote)))
     );
     assert_eq!(
         block_on(ship_stream.recv()),
@@ -1750,5 +1798,105 @@ fn in_memory_kytrix_hub_concurrent_readers_writers_and_stream_backpressure() {
                 other => panic!("expected news item {i}, got {other:?}"),
             }
         }
+    });
+}
+
+#[test]
+fn in_memory_kytrix_hub_market_index_replay_and_publish_helpers() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let hub = InMemoryKytrixHub::new();
+
+        let codes: Vec<SmolStr> = (0..256)
+            .map(|i| SmolStr::new(format!("IDX{i:03}")))
+            .collect();
+        for (i, code) in codes.iter().enumerate() {
+            let ts = UnixMillis::new(1_750_000_000_000 + (i as i64) * 1_000).unwrap();
+            hub.publish_market_index_quote(MarketIndexQuote {
+                code: code.clone(),
+                last_price: 100.0 + (i as f64),
+                open_price: 100.0,
+                high_price: 101.0 + (i as f64),
+                low_price: 99.0,
+                prev_close_price: 100.0,
+                change_pct: 0.5,
+                is_trading: true,
+                timestamp_ms: ts,
+            });
+            hub.publish_market_index_intraday(MarketIndexIntradaySeries {
+                code: code.clone(),
+                prev_close_price: 100.0,
+                is_previous_session: false,
+                points: vec![MarketIndexIntradayPoint {
+                    timestamp_ms: ts,
+                    price: 100.0 + (i as f64),
+                }],
+            });
+        }
+
+        let mut dup_codes = vec![codes[0].clone()];
+        dup_codes.extend(codes.iter().cloned());
+        let mut full_stream = hub.subscribe_market_indices(dup_codes).await.unwrap();
+        for code in &codes {
+            let first = full_stream.recv().await;
+            assert!(
+                matches!(
+                    first,
+                    Some(StreamEvent::Item(MarketIndexEvent::Intraday(ref s))) if s.code == *code
+                ),
+                "expected Intraday first for {code}, got {first:?}"
+            );
+            let second = full_stream.recv().await;
+            assert!(
+                matches!(
+                    second,
+                    Some(StreamEvent::Item(MarketIndexEvent::Quote(ref q))) if q.code == *code
+                ),
+                "expected Quote second for {code}, got {second:?}"
+            );
+        }
+
+        let dead_stream = hub
+            .subscribe_market_indices(vec![SmolStr::new_static("IDX000")])
+            .await
+            .unwrap();
+        drop(dead_stream);
+
+        let live_intraday = MarketIndexIntradaySeries {
+            code: SmolStr::new_static("IDX000"),
+            prev_close_price: 100.0,
+            is_previous_session: true,
+            points: vec![MarketIndexIntradayPoint {
+                timestamp_ms: UnixMillis::new(1_750_000_999_000).unwrap(),
+                price: 105.0,
+            }],
+        };
+        let live_quote = MarketIndexQuote {
+            code: SmolStr::new_static("IDX000"),
+            last_price: 105.0,
+            open_price: 100.0,
+            high_price: 106.0,
+            low_price: 99.5,
+            prev_close_price: 100.0,
+            change_pct: 5.0,
+            is_trading: false,
+            timestamp_ms: UnixMillis::new(1_750_000_999_000).unwrap(),
+        };
+        hub.publish_market_index_intraday(live_intraday.clone());
+        hub.publish_market_index_quote(live_quote.clone());
+
+        assert_eq!(
+            full_stream.recv().await,
+            Some(StreamEvent::Item(MarketIndexEvent::Intraday(live_intraday)))
+        );
+        assert_eq!(
+            full_stream.recv().await,
+            Some(StreamEvent::Item(MarketIndexEvent::Quote(live_quote)))
+        );
+        assert_eq!(hub.state.read().index_producers.len(), 1);
     });
 }

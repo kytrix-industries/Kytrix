@@ -3,7 +3,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use bytes::Bytes;
 use data_core::{
     download::BoxFuture,
@@ -20,10 +20,11 @@ use crate::{
     domains::{
         CalendarDate, CryptoEtfSnapshot, DEFAULT_CALENDAR_HISTORY_LIMIT, EconomicCalendarDetail,
         EconomicCalendarRange, EconomicCalendarSnapshot, FearAndGreedSnapshot,
-        MAX_CALENDAR_HISTORY_LIMIT, MAX_CALENDAR_RANGE_DAYS, MarketIndexQuote,
-        MarketIndicesCatalog, NewsEvent, PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate,
-        WalletChain, WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch, XSelection,
-        XSelectionStatus, XUserProfile, compare_calendar_events, compare_wallet_selections,
+        MAX_CALENDAR_HISTORY_LIMIT, MAX_CALENDAR_RANGE_DAYS, MarketIndexEvent,
+        MarketIndexIntradaySeries, MarketIndexQuote, MarketIndicesCatalog, NewsEvent,
+        PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate, WalletChain, WalletSelection,
+        WalletTransfer, XFeedEvent, XPostsBatch, XSelection, XSelectionStatus, XUserProfile,
+        compare_calendar_events, compare_wallet_selections,
     },
     error::{KytrixError, MutationOutcome},
     ports::{
@@ -53,13 +54,15 @@ pub struct InMemoryKytrixState {
     pub x_search: Result<Vec<XUserProfile>, KytrixError>,
     pub x_posts: Result<XPostsBatch, KytrixError>,
     pub media: AHashMap<SmolStr, Bytes>,
+    pub index_intraday: AHashMap<SmolStr, MarketIndexIntradaySeries>,
+    pub index_quotes: AHashMap<SmolStr, MarketIndexQuote>,
     pub etf_producers: Vec<StreamProducer<CryptoEtfSnapshot>>,
     pub market_indices_catalog_producers: Vec<StreamProducer<MarketIndicesCatalog>>,
     pub calendar_producers: Vec<StreamProducer<EconomicCalendarSnapshot>>,
     pub fear_and_greed_producers: Vec<StreamProducer<FearAndGreedSnapshot>>,
     pub pizza_producers: Vec<StreamProducer<PentagonPizzaIndexSnapshot>>,
     pub news_producers: Vec<StreamProducer<NewsEvent>>,
-    pub index_producers: Vec<StreamProducer<MarketIndexQuote>>,
+    pub index_producers: Vec<StreamProducer<MarketIndexEvent>>,
     pub shipping_producers: Vec<StreamProducer<ShippingUpdate>>,
     pub eth_producers: Vec<StreamProducer<WalletTransfer>>,
     pub sol_producers: Vec<StreamProducer<WalletTransfer>>,
@@ -85,6 +88,8 @@ impl Default for InMemoryKytrixState {
             x_search: Ok(Vec::new()),
             x_posts: Ok(XPostsBatch::default()),
             media: AHashMap::new(),
+            index_intraday: AHashMap::new(),
+            index_quotes: AHashMap::new(),
             etf_producers: Vec::new(),
             market_indices_catalog_producers: Vec::new(),
             calendar_producers: Vec::new(),
@@ -163,6 +168,31 @@ impl InMemoryKytrixHub {
 
     pub fn calendar_refresh_calls(&self) -> usize {
         self.calendar_refresh_calls.load(Ordering::Acquire)
+    }
+
+    pub fn publish_market_index_quote(&self, quote: MarketIndexQuote) {
+        let mut st = self.state.write();
+        st.index_quotes.insert(quote.code.clone(), quote.clone());
+        let event = MarketIndexEvent::Quote(quote);
+        st.index_producers.retain(|producer| {
+            !producer.is_closed() && {
+                let _ = producer.try_push(event.clone());
+                true
+            }
+        });
+    }
+
+    pub fn publish_market_index_intraday(&self, series: MarketIndexIntradaySeries) {
+        let mut st = self.state.write();
+        st.index_intraday
+            .insert(series.code.clone(), series.clone());
+        let event = MarketIndexEvent::Intraday(series);
+        st.index_producers.retain(|producer| {
+            !producer.is_closed() && {
+                let _ = producer.try_push(event.clone());
+                true
+            }
+        });
     }
 }
 
@@ -437,10 +467,23 @@ impl KytrixDataSource for InMemoryKytrixHub {
 
     fn subscribe_market_indices(
         &self,
-        _codes: Vec<SmolStr>,
-    ) -> BoxFuture<'_, Result<DataStream<MarketIndexQuote>, KytrixError>> {
-        let (prod, stream) = data_stream_channel(64);
-        self.state.write().index_producers.push(prod);
+        codes: Vec<SmolStr>,
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndexEvent>, KytrixError>> {
+        let mut st = self.state.write();
+        let (prod, stream) = data_stream_channel(2048);
+        let mut seen = AHashSet::with_capacity(codes.len());
+        for code in codes {
+            if !seen.insert(code.clone()) {
+                continue;
+            }
+            if let Some(series) = st.index_intraday.get(&code) {
+                let _ = prod.try_push(MarketIndexEvent::Intraday(series.clone()));
+            }
+            if let Some(quote) = st.index_quotes.get(&code) {
+                let _ = prod.try_push(MarketIndexEvent::Quote(quote.clone()));
+            }
+        }
+        st.index_producers.push(prod);
         Box::pin(async move { Ok(stream) })
     }
 

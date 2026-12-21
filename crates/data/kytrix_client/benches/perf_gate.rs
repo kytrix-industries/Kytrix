@@ -579,6 +579,58 @@ fn make_wire_fear_and_greed_dual_market() -> wire::FearAndGreedSnapshot {
     }
 }
 
+fn make_wire_market_indices_catalog_256() -> wire::MarketIndicesCatalog {
+    let classes = wire::MarketIndexAssetClass::ALL;
+    let categories = (0..12usize)
+        .map(|i| wire::MarketIndexCategory {
+            code: format!("cat_{i:02}"),
+            name: wire::LocalizedLabel {
+                en: format!("Category {i}"),
+                zh: format!("分类 {i}"),
+            },
+        })
+        .collect();
+    let indices = (0..256usize)
+        .map(|i| wire::MarketIndexDefinition {
+            code: format!("IDX{i:03}"),
+            category: format!("cat_{:02}", i % 12),
+            name: wire::LocalizedLabel {
+                en: format!("Global Market Index {i}"),
+                zh: format!("全球市场指数 {i}"),
+            },
+            asset_class: classes[i % classes.len()],
+            price_decimals: (i % 5) as u8,
+            market_id: if i % 4 == 0 {
+                None
+            } else {
+                Some("XNYS".to_owned())
+            },
+            currency: Some("USD".to_owned()),
+            featured: i < 12,
+        })
+        .collect();
+    wire::MarketIndicesCatalog {
+        revision: 42,
+        categories,
+        indices,
+    }
+}
+
+fn make_wire_market_index_intraday_240() -> wire::MarketIndexIntradaySeries {
+    let points = (0..wire::MAX_INDEX_INTRADAY_POINTS)
+        .map(|i| wire::MarketIndexIntradayPoint {
+            timestamp_ms: 1_750_000_000_000 + (i as i64) * 120_000,
+            price: 5800.0 + ((i % 40) as f64) * 0.75,
+        })
+        .collect();
+    wire::MarketIndexIntradaySeries {
+        code: "SPX".to_owned(),
+        prev_close_price: 5810.0,
+        is_previous_session: false,
+        points,
+    }
+}
+
 fn main() {
     PerfSuite::spin_warmup_cpu();
     let mut suite = PerfSuite::new();
@@ -825,6 +877,38 @@ fn main() {
             };
             let model = decode_fear_and_greed(snap).unwrap();
             black_box(model);
+        },
+    );
+
+    let catalog_256_frame = wire::ServerFrame::Push(wire::PushEvent::MarketIndicesCatalog(
+        make_wire_market_indices_catalog_256(),
+    ));
+    let catalog_256_bytes = encode_server_frame_into(&catalog_256_frame, &mut prep_buf);
+    suite.measure_batched_us(
+        "kytrix_wire_decode_market_indices_catalog_256_us",
+        32,
+        32,
+        350.0,
+        || {
+            let decoded =
+                decode_server_frame_with(black_box(&catalog_256_bytes), &mut dec_buf).unwrap();
+            black_box(decoded);
+        },
+    );
+
+    let intraday_240_frame = wire::ServerFrame::Push(wire::PushEvent::MarketIndexIntraday(
+        make_wire_market_index_intraday_240(),
+    ));
+    let intraday_240_bytes = encode_server_frame_into(&intraday_240_frame, &mut prep_buf);
+    suite.measure_batched_us(
+        "kytrix_wire_decode_market_index_intraday_240_us",
+        64,
+        48,
+        60.0,
+        || {
+            let decoded =
+                decode_server_frame_with(black_box(&intraday_240_bytes), &mut dec_buf).unwrap();
+            black_box(decoded);
         },
     );
 
