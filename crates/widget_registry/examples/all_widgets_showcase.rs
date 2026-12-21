@@ -17,10 +17,11 @@ use i18n::locale::Locale;
 use kytrix_model::{
     domains::{
         CalendarCategory, CalendarDate, CalendarEvent, CalendarImportance, CalendarMetricValue,
-        CalendarPolarity, CryptoEtfSnapshot, EconomicCalendarSnapshot, EtfAsset, EtfAssetTable,
-        EtfFlowRow, FearAndGreedPoint, FearAndGreedSnapshot, NewsEvent, NewsItem, NewsKind,
-        NewsSource, PentagonPizzaIndexSnapshot, ShippingArea, ShippingPosition, ShippingShip,
-        ShippingUpdate,
+        CalendarPolarity, CnnIndicatorKind, CnnIndicatorPoint, CnnIndicatorSeries,
+        CryptoEtfSnapshot, CryptoFearAndGreedSeries, EconomicCalendarSnapshot, EtfAsset,
+        EtfAssetTable, EtfFlowRow, FearAndGreedHistoryPoint, FearAndGreedSnapshot, NewsEvent,
+        NewsItem, NewsKind, NewsSource, PentagonPizzaIndexSnapshot, ShippingArea, ShippingPosition,
+        ShippingShip, ShippingUpdate, UsStocksFearAndGreedSeries,
     },
     memory::InMemoryKytrixHub,
     ports::{KytrixDataSource, MediaStore},
@@ -680,6 +681,105 @@ fn configure_intel_hub(hub: &InMemoryKytrixHub) {
         },
     ];
 
+    let fng_start = Date::from_calendar_date(2025, Month::March, 1)
+        .expect("date")
+        .to_julian_day();
+    let fng_end = Date::from_calendar_date(2026, Month::March, 19)
+        .expect("date")
+        .to_julian_day();
+    let fng_days = fng_end - fng_start;
+    let mut crypto_history = Vec::with_capacity((fng_days + 1) as usize);
+    let mut us_history = Vec::with_capacity((fng_days + 1) as usize);
+    for offset in 0..=fng_days {
+        let d = Date::from_julian_day(fng_start + offset).expect("day");
+        let date = CalendarDate {
+            year: d.year() as i16,
+            month: d.month() as u8,
+            day: d.day(),
+        };
+        let wave =
+            ((offset as f64) * 0.08).sin() * 1_600.0 + ((offset as f64) * 0.025).cos() * 800.0;
+        let crypto_score = match (date.year, date.month, date.day) {
+            (2026, 3, 19) => 7_200,
+            (2026, 3, 18) => 6_800,
+            (2026, 3, 12) => 6_100,
+            (2026, 2, 19) => 5_400,
+            (2025, 3, 19) => 4_800,
+            (2026, 1, 18) => 8_400,
+            (2025, 9, 7) => 2_600,
+            _ => (5_200.0 + wave).clamp(2_700.0, 8_300.0).round() as u16,
+        };
+        crypto_history.push(FearAndGreedHistoryPoint {
+            date,
+            score_bps: crypto_score,
+        });
+        let wd = d.weekday();
+        if wd != time::Weekday::Saturday && wd != time::Weekday::Sunday {
+            let us_score = match (date.year, date.month, date.day) {
+                (2026, 3, 19) => 5_840,
+                (2026, 3, 18) => 5_510,
+                (2026, 3, 12) => 4_920,
+                (2026, 2, 19) => 4_650,
+                (2025, 3, 19) => 3_920,
+                _ => (5_000.0 + wave * 0.85).clamp(2_200.0, 7_900.0).round() as u16,
+            };
+            us_history.push(FearAndGreedHistoryPoint {
+                date,
+                score_bps: us_score,
+            });
+        }
+    }
+    let cnn_start = Date::from_calendar_date(2025, Month::September, 1)
+        .expect("date")
+        .to_julian_day();
+    let cnn_indicators: Vec<CnnIndicatorSeries> = CnnIndicatorKind::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(k_idx, kind)| {
+            let mut ind_history = Vec::with_capacity(140);
+            for offset in 0..=(fng_end - cnn_start) {
+                let d = Date::from_julian_day(cnn_start + offset).expect("day");
+                let wd = d.weekday();
+                if wd == time::Weekday::Saturday || wd == time::Weekday::Sunday {
+                    continue;
+                }
+                let t = offset as f64;
+                let (value, reference) = match kind {
+                    CnnIndicatorKind::MarketMomentumSp500 => (
+                        5_620.0 + (t * 0.06).sin() * 140.0 + t * 1.4,
+                        Some(5_540.0 + t * 1.15),
+                    ),
+                    CnnIndicatorKind::StockPriceStrength => (1.8 + (t * 0.09).sin() * 2.4, None),
+                    CnnIndicatorKind::StockPriceBreadth => (4.2 + (t * 0.07).cos() * 3.1, None),
+                    CnnIndicatorKind::PutCallOptions => (0.78 + (t * 0.11).sin() * 0.18, None),
+                    CnnIndicatorKind::MarketVolatilityVix => (
+                        17.4 + (t * 0.08).cos() * 3.6,
+                        Some(18.2 + (t * 0.03).sin() * 1.2),
+                    ),
+                    CnnIndicatorKind::SafeHavenDemand => (1.6 + (t * 0.06).sin() * 2.2, None),
+                    CnnIndicatorKind::JunkBondDemand => (1.95 + (t * 0.05).cos() * 0.45, None),
+                };
+                ind_history.push(CnnIndicatorPoint {
+                    date: CalendarDate {
+                        year: d.year() as i16,
+                        month: d.month() as u8,
+                        day: d.day(),
+                    },
+                    value,
+                    reference,
+                });
+            }
+            let latest_value = ind_history.last().map(|pt| pt.value);
+            CnnIndicatorSeries {
+                kind,
+                current_score_bps: 4_800 + (k_idx as u16) * 420,
+                latest_value,
+                history: ind_history,
+                updated_at_ms: ts(1_773_900_000_000),
+            }
+        })
+        .collect();
+
     let mut st = hub.state.write();
     st.etf = Ok(Some(CryptoEtfSnapshot {
         assets: vec![EtfAssetTable {
@@ -690,54 +790,16 @@ fn configure_intel_hub(hub: &InMemoryKytrixHub) {
         updated_at_ms: ts(1_773_900_000_000),
     }));
     st.fear_and_greed = Ok(Some(FearAndGreedSnapshot {
-        current: 72,
-        yesterday: Some(FearAndGreedPoint {
-            date: CalendarDate {
-                year: 2026,
-                month: 3,
-                day: 18,
-            },
-            score: 68,
+        crypto: Some(CryptoFearAndGreedSeries {
+            current_score_bps: 7_200,
+            history: crypto_history,
+            updated_at_ms: ts(1_773_900_000_000),
         }),
-        last_week: Some(FearAndGreedPoint {
-            date: CalendarDate {
-                year: 2026,
-                month: 3,
-                day: 12,
-            },
-            score: 61,
-        }),
-        last_month: Some(FearAndGreedPoint {
-            date: CalendarDate {
-                year: 2026,
-                month: 2,
-                day: 19,
-            },
-            score: 54,
-        }),
-        last_year: Some(FearAndGreedPoint {
-            date: CalendarDate {
-                year: 2025,
-                month: 3,
-                day: 19,
-            },
-            score: 48,
-        }),
-        yearly_high: Some(FearAndGreedPoint {
-            date: CalendarDate {
-                year: 2026,
-                month: 1,
-                day: 18,
-            },
-            score: 84,
-        }),
-        yearly_low: Some(FearAndGreedPoint {
-            date: CalendarDate {
-                year: 2025,
-                month: 9,
-                day: 7,
-            },
-            score: 26,
+        us_stocks: Some(UsStocksFearAndGreedSeries {
+            current_score_bps: 5_840,
+            history: us_history,
+            indicators: cnn_indicators,
+            updated_at_ms: ts(1_773_900_000_000),
         }),
         updated_at_ms: ts(1_773_900_000_000),
     }));
@@ -931,7 +993,7 @@ fn push_intel_streams(hub: &InMemoryKytrixHub) {
     }
     if let Ok(Some(fg)) = &st.fear_and_greed {
         for producer in &st.fear_and_greed_producers {
-            let _ = producer.try_push(*fg);
+            let _ = producer.try_push(fg.clone());
         }
     }
     if let Ok(Some(pizza)) = &st.pizza {

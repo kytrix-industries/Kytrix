@@ -481,13 +481,30 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
         )));
         server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::FearAndGreed(
             wire::FearAndGreedSnapshot {
-                current: 62,
-                yesterday: None,
-                last_week: None,
-                last_month: None,
-                last_year: None,
-                yearly_high: None,
-                yearly_low: None,
+                crypto: Some(wire::CryptoFearAndGreedSeries {
+                    current_score_bps: 6200,
+                    history: vec![wire::FearAndGreedHistoryPoint {
+                        date: wire::CalendarDate {
+                            year: 2026,
+                            month: 3,
+                            day: 22,
+                        },
+                        score_bps: 6200,
+                    }],
+                    updated_at_ms: 1_700_000_000_000,
+                }),
+                us_stocks: Some(wire::UsStocksFearAndGreedSeries {
+                    current_score_bps: 4850,
+                    history: vec![],
+                    indicators: vec![wire::CnnIndicatorSeries {
+                        kind: wire::CnnIndicatorKind::MarketMomentumSp500,
+                        current_score_bps: 5100,
+                        latest_value: Some(5900.0),
+                        history: vec![],
+                        updated_at_ms: 1_700_000_000_000,
+                    }],
+                    updated_at_ms: 1_700_000_000_000,
+                }),
                 updated_at_ms: 1_700_000_000_000,
             },
         )));
@@ -579,7 +596,9 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
             next_item(&mut cal_stream).await.updated_at_ms.as_i64(),
             1_700_000_000_000
         );
-        assert_eq!(next_item(&mut fg_stream).await.current, 62);
+        let fg_item = next_item(&mut fg_stream).await;
+        assert_eq!(fg_item.crypto.as_ref().unwrap().current_score_bps, 6200);
+        assert_eq!(fg_item.us_stocks.as_ref().unwrap().current_score_bps, 4850);
         assert_eq!(next_item(&mut pizza_stream).await.defcon_level, 3);
         assert!(matches!(
             next_item(&mut news_stream).await,
@@ -632,7 +651,12 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
             next_item(&mut cal_replay).await.updated_at_ms.as_i64(),
             1_700_000_000_000
         );
-        assert_eq!(next_item(&mut fg_replay).await.current, 62);
+        let fg_replayed = next_item(&mut fg_replay).await;
+        assert_eq!(fg_replayed.crypto.as_ref().unwrap().current_score_bps, 6200);
+        assert_eq!(
+            fg_replayed.us_stocks.as_ref().unwrap().current_score_bps,
+            4850
+        );
         assert_eq!(next_item(&mut pizza_replay).await.defcon_level, 3);
         let NewsEvent::Snapshot(replayed_news) = next_item(&mut news_replay).await else {
             panic!("expected replayed news snapshot");

@@ -476,7 +476,7 @@ impl Subscribers {
         if let Some(producer) = self.fear_and_greed.get(&id)
             && let Some(snapshot) = cache.fear_and_greed()
         {
-            let _ = producer.try_push(*snapshot);
+            let _ = producer.try_push(snapshot.clone());
         }
         if let Some(producer) = self.pentagon_pizza_index.get(&id)
             && let Some(snapshot) = cache.pentagon_pizza_index()
@@ -741,7 +741,7 @@ impl Subscribers {
             }
             DecodedPushEvent::FearAndGreed(snapshot) => {
                 for producer in self.fear_and_greed.values() {
-                    let _ = producer.try_push(snapshot);
+                    let _ = producer.try_push(snapshot.clone());
                 }
             }
             DecodedPushEvent::PentagonPizzaIndex(snapshot) => {

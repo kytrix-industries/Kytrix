@@ -6,11 +6,14 @@ edition.workspace = true
 
 [dependencies]
 accesskit.workspace = true
+ahash.workspace = true
 data_core.workspace = true
 i18n.workspace = true
 kytrix_model.workspace = true
+market_model.workspace = true
+rust_decimal.workspace = true
 serde.workspace = true
-smol_str.workspace = true
+smol_str = { workspace = true, features = ["serde"] }
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
@@ -19,9 +22,14 @@ ui = { workspace = true }
 widget.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 i18n_locales.workspace = true
 proptest.workspace = true
 serde_json.workspace = true
+
+[[bench]]
+name = "perf_gate"
+harness = false
 
 [lints]
 workspace = true

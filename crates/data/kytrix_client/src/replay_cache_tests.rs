@@ -1,9 +1,11 @@
 use ahash::AHashSet;
 use data_core::time::UnixMillis;
 use kytrix_model::domains::{
-    CalendarDate, CryptoEtfSnapshot, EconomicCalendarSnapshot, FearAndGreedSnapshot,
-    MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, NewsSource,
-    PentagonPizzaIndexSnapshot, ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate,
+    CalendarDate, CnnIndicatorKind, CnnIndicatorPoint, CnnIndicatorSeries, CryptoEtfSnapshot,
+    CryptoFearAndGreedSeries, EconomicCalendarSnapshot, FearAndGreedHistoryPoint,
+    FearAndGreedSnapshot, MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind,
+    NewsSource, PentagonPizzaIndexSnapshot, ShippingArea, ShippingPosition, ShippingShip,
+    ShippingUpdate, UsStocksFearAndGreedSeries,
 };
 use proptest::prelude::*;
 use smol_str::SmolStr;
@@ -237,13 +239,38 @@ fn replay_cache_caches_all_domains_caps_news_and_retains_active_topics() {
         .unwrap();
     cache
         .apply_push(&DecodedPushEvent::FearAndGreed(FearAndGreedSnapshot {
-            current: 50,
-            yesterday: None,
-            last_week: None,
-            last_month: None,
-            last_year: None,
-            yearly_high: None,
-            yearly_low: None,
+            crypto: Some(CryptoFearAndGreedSeries {
+                current_score_bps: 5000,
+                history: vec![FearAndGreedHistoryPoint {
+                    date: CalendarDate {
+                        year: 2026,
+                        month: 12,
+                        day: 19,
+                    },
+                    score_bps: 5000,
+                }],
+                updated_at_ms: ts(1000),
+            }),
+            us_stocks: Some(UsStocksFearAndGreedSeries {
+                current_score_bps: 4800,
+                history: vec![],
+                indicators: vec![CnnIndicatorSeries {
+                    kind: CnnIndicatorKind::MarketMomentumSp500,
+                    current_score_bps: 5100,
+                    latest_value: Some(5900.0),
+                    history: vec![CnnIndicatorPoint {
+                        date: CalendarDate {
+                            year: 2026,
+                            month: 12,
+                            day: 19,
+                        },
+                        value: 5900.0,
+                        reference: Some(5800.0),
+                    }],
+                    updated_at_ms: ts(1000),
+                }],
+                updated_at_ms: ts(1000),
+            }),
             updated_at_ms: ts(1000),
         }))
         .unwrap();
@@ -299,7 +326,26 @@ fn replay_cache_caches_all_domains_caps_news_and_retains_active_topics() {
     assert!(cache.crypto_etf().is_some());
     assert_eq!(cache.market_indices_catalog().unwrap().revision, 4);
     assert!(cache.economic_calendar().is_some());
-    assert_eq!(cache.fear_and_greed().unwrap().current, 50);
+    assert_eq!(
+        cache
+            .fear_and_greed()
+            .unwrap()
+            .crypto
+            .as_ref()
+            .unwrap()
+            .current_score_bps,
+        5000
+    );
+    assert_eq!(
+        cache
+            .fear_and_greed()
+            .unwrap()
+            .us_stocks
+            .as_ref()
+            .unwrap()
+            .current_score_bps,
+        4800
+    );
     assert_eq!(cache.pentagon_pizza_index().unwrap().defcon_level, 4);
     assert!(cache.market_index_quote("SPX").is_some());
     assert!(cache.shipping_keyframe(ShippingArea::Hormuz).is_some());

@@ -6,16 +6,17 @@ use crate::wire::{
     schema::{
         AccountIdentity, CalendarCategory, CalendarDate, CalendarEvent, CalendarHistoryPoint,
         CalendarImportance, CalendarMetricValue, CalendarPolarity, ClientFrame, ClientRequest,
-        CryptoEtfSnapshot, DisconnectReason, EconomicCalendarDetail, EconomicCalendarRange,
+        CnnIndicatorKind, CnnIndicatorPoint, CnnIndicatorSeries, CryptoEtfSnapshot,
+        CryptoFearAndGreedSeries, DisconnectReason, EconomicCalendarDetail, EconomicCalendarRange,
         EconomicCalendarSnapshot, ErrorCode, EtfAsset, EtfAssetTable, EtfFlowRow,
-        FearAndGreedPoint, FearAndGreedSnapshot, LinkedIdentity, LocalizedLabel,
+        FearAndGreedHistoryPoint, FearAndGreedSnapshot, LinkedIdentity, LocalizedLabel,
         MarketIndexCategory, MarketIndexDefinition, MarketIndexQuote, MarketIndicesCatalog,
         NewsEvent, NewsItem, NewsKind, NewsSource, OAuthProvider, PentagonPizzaIndexSnapshot,
         PlanCode, PlanFeatures, PushEvent, RejectedTopic, ResponsePayload, ServerFrame,
         SessionState, ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate, Topic,
-        WalletChain, WalletSelection, WalletTransfer, XFeedEvent, XMedia, XPost, XPostContent,
-        XPostReference, XPostsBatch, XRepostedPost, XSelection, XSelectionStatus, XTextSegment,
-        XUserProfile, validate_server_frame_bounds,
+        UsStocksFearAndGreedSeries, WalletChain, WalletSelection, WalletTransfer, XFeedEvent,
+        XMedia, XPost, XPostContent, XPostReference, XPostsBatch, XRepostedPost, XSelection,
+        XSelectionStatus, XTextSegment, XUserProfile, validate_server_frame_bounds,
     },
 };
 
@@ -829,74 +830,274 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
             expected_hex: "0204ea070c0eea070c1402121265762d65752d6563622d323032363132313965762d75732d7063652d3230323631323139020b75732d636f72652d70636500ea07ea070c0c13130202c8af020245555553030303455552555344210c084543422042756c6c6574696e436f7265205043450c02034e6f760204322e3825010066666666666606400101250204322e3925010033333333333307400101250204322e3825010066666666666606400101250204322e372501009a999999999905400101250600a0eb207497010000",
         },
         GoldenCase::Server {
-            name: "push_fear_and_greed_zero",
+            name: "push_fear_and_greed_empty",
             frame: ServerFrame::Push(PushEvent::FearAndGreed(FearAndGreedSnapshot {
-                current: 0,
-                yesterday: None,
-                last_week: None,
-                last_month: None,
-                last_year: None,
-                yearly_high: None,
-                yearly_low: None,
+                crypto: None,
+                us_stocks: None,
                 updated_at_ms: 1_750_000_005_000,
             })),
-            expected_hex: "0205000000000000000088ef207497010000",
+            expected_hex: "020500000088ef207497010000",
         },
         GoldenCase::Server {
-            name: "push_fear_and_greed_100",
+            name: "push_fear_and_greed_crypto_only",
             frame: ServerFrame::Push(PushEvent::FearAndGreed(FearAndGreedSnapshot {
-                current: 100,
-                yesterday: Some(FearAndGreedPoint {
-                    date: CalendarDate {
-                        year: 2026,
-                        month: 12,
-                        day: 18,
-                    },
-                    score: 95,
+                crypto: Some(CryptoFearAndGreedSeries {
+                    current_score_bps: 6425,
+                    history: vec![
+                        FearAndGreedHistoryPoint {
+                            date: CalendarDate {
+                                year: 2026,
+                                month: 12,
+                                day: 18,
+                            },
+                            score_bps: 6100,
+                        },
+                        FearAndGreedHistoryPoint {
+                            date: CalendarDate {
+                                year: 2026,
+                                month: 12,
+                                day: 19,
+                            },
+                            score_bps: 6425,
+                        },
+                    ],
+                    updated_at_ms: 1_750_000_006_000,
                 }),
-                last_week: Some(FearAndGreedPoint {
-                    date: CalendarDate {
-                        year: 2026,
-                        month: 12,
-                        day: 12,
-                    },
-                    score: 80,
-                }),
-                last_month: Some(FearAndGreedPoint {
-                    date: CalendarDate {
-                        year: 2026,
-                        month: 11,
-                        day: 19,
-                    },
-                    score: 60,
-                }),
-                last_year: Some(FearAndGreedPoint {
-                    date: CalendarDate {
-                        year: 2025,
-                        month: 12,
-                        day: 19,
-                    },
-                    score: 40,
-                }),
-                yearly_high: Some(FearAndGreedPoint {
-                    date: CalendarDate {
-                        year: 2026,
-                        month: 12,
-                        day: 19,
-                    },
-                    score: 100,
-                }),
-                yearly_low: Some(FearAndGreedPoint {
-                    date: CalendarDate {
-                        year: 2026,
-                        month: 3,
-                        day: 1,
-                    },
-                    score: 12,
-                }),
+                us_stocks: None,
                 updated_at_ms: 1_750_000_006_000,
             })),
-            expected_hex: "02056401ea070c125f01ea070c0c5001ea070b133c01e9070c132801ea070c136401ea0703010c0070f3207497010000",
+            expected_hex: "02050119190200ea07ea070c0c121300d41719190070f3207497010000000070f3207497010000",
+        },
+        GoldenCase::Server {
+            name: "push_fear_and_greed_us_stocks_only",
+            frame: ServerFrame::Push(PushEvent::FearAndGreed(FearAndGreedSnapshot {
+                crypto: None,
+                us_stocks: Some(UsStocksFearAndGreedSeries {
+                    current_score_bps: 4850,
+                    history: vec![
+                        FearAndGreedHistoryPoint {
+                            date: CalendarDate {
+                                year: 2026,
+                                month: 12,
+                                day: 18,
+                            },
+                            score_bps: 4510,
+                        },
+                        FearAndGreedHistoryPoint {
+                            date: CalendarDate {
+                                year: 2026,
+                                month: 12,
+                                day: 19,
+                            },
+                            score_bps: 4850,
+                        },
+                    ],
+                    indicators: vec![
+                        CnnIndicatorSeries {
+                            kind: CnnIndicatorKind::MarketMomentumSp500,
+                            current_score_bps: 5200,
+                            latest_value: Some(5980.25),
+                            history: vec![CnnIndicatorPoint {
+                                date: CalendarDate {
+                                    year: 2026,
+                                    month: 12,
+                                    day: 19,
+                                },
+                                value: 5980.25,
+                                reference: Some(5810.5),
+                            }],
+                            updated_at_ms: 1_750_000_007_000,
+                        },
+                        CnnIndicatorSeries {
+                            kind: CnnIndicatorKind::StockPriceStrength,
+                            current_score_bps: 4900,
+                            latest_value: Some(1.25),
+                            history: vec![CnnIndicatorPoint {
+                                date: CalendarDate {
+                                    year: 2026,
+                                    month: 12,
+                                    day: 19,
+                                },
+                                value: 1.25,
+                                reference: None,
+                            }],
+                            updated_at_ms: 1_750_000_007_000,
+                        },
+                        CnnIndicatorSeries {
+                            kind: CnnIndicatorKind::StockPriceBreadth,
+                            current_score_bps: 4700,
+                            latest_value: Some(820.0),
+                            history: vec![],
+                            updated_at_ms: 1_750_000_007_000,
+                        },
+                        CnnIndicatorSeries {
+                            kind: CnnIndicatorKind::PutCallOptions,
+                            current_score_bps: 4300,
+                            latest_value: Some(0.88),
+                            history: vec![],
+                            updated_at_ms: 1_750_000_007_000,
+                        },
+                        CnnIndicatorSeries {
+                            kind: CnnIndicatorKind::MarketVolatilityVix,
+                            current_score_bps: 5100,
+                            latest_value: Some(18.4),
+                            history: vec![CnnIndicatorPoint {
+                                date: CalendarDate {
+                                    year: 2026,
+                                    month: 12,
+                                    day: 19,
+                                },
+                                value: 18.4,
+                                reference: Some(17.9),
+                            }],
+                            updated_at_ms: 1_750_000_007_000,
+                        },
+                        CnnIndicatorSeries {
+                            kind: CnnIndicatorKind::SafeHavenDemand,
+                            current_score_bps: 4600,
+                            latest_value: Some(-0.75),
+                            history: vec![],
+                            updated_at_ms: 1_750_000_007_000,
+                        },
+                        CnnIndicatorSeries {
+                            kind: CnnIndicatorKind::JunkBondDemand,
+                            current_score_bps: 5150,
+                            latest_value: None,
+                            history: vec![],
+                            updated_at_ms: 1_750_000_007_000,
+                        },
+                    ],
+                    updated_at_ms: 1_750_000_007_000,
+                }),
+                updated_at_ms: 1_750_000_007_000,
+            })),
+            expected_hex: "02050001f2120200ea07ea070c0c1213009e11f212071032540600501424135c12cc10ec13f8111e143f0000000000405cb740000000000000f43f0000000000a08940295c8fc2f528ec3f6666666666663240000000000000e8bf0a1300ea07ea07ea0702cc0c001313130000000000405cb740000000000000f43f666666666666324005000000000080b2b6406666666666e631400558f72074970100000a000058f72074970100000058f7207497010000",
+        },
+        GoldenCase::Server {
+            name: "push_fear_and_greed_dual_market_full",
+            frame: ServerFrame::Push(PushEvent::FearAndGreed(FearAndGreedSnapshot {
+                crypto: Some(CryptoFearAndGreedSeries {
+                    current_score_bps: 7450,
+                    history: vec![
+                        FearAndGreedHistoryPoint {
+                            date: CalendarDate {
+                                year: 2026,
+                                month: 12,
+                                day: 18,
+                            },
+                            score_bps: 7100,
+                        },
+                        FearAndGreedHistoryPoint {
+                            date: CalendarDate {
+                                year: 2026,
+                                month: 12,
+                                day: 19,
+                            },
+                            score_bps: 7450,
+                        },
+                    ],
+                    updated_at_ms: 1_750_000_008_000,
+                }),
+                us_stocks: Some(UsStocksFearAndGreedSeries {
+                    current_score_bps: 4850,
+                    history: vec![
+                        FearAndGreedHistoryPoint {
+                            date: CalendarDate {
+                                year: 2026,
+                                month: 12,
+                                day: 18,
+                            },
+                            score_bps: 4510,
+                        },
+                        FearAndGreedHistoryPoint {
+                            date: CalendarDate {
+                                year: 2026,
+                                month: 12,
+                                day: 19,
+                            },
+                            score_bps: 4850,
+                        },
+                    ],
+                    indicators: vec![
+                        CnnIndicatorSeries {
+                            kind: CnnIndicatorKind::MarketMomentumSp500,
+                            current_score_bps: 5200,
+                            latest_value: Some(5980.25),
+                            history: vec![CnnIndicatorPoint {
+                                date: CalendarDate {
+                                    year: 2026,
+                                    month: 12,
+                                    day: 19,
+                                },
+                                value: 5980.25,
+                                reference: Some(5810.5),
+                            }],
+                            updated_at_ms: 1_750_000_008_000,
+                        },
+                        CnnIndicatorSeries {
+                            kind: CnnIndicatorKind::StockPriceStrength,
+                            current_score_bps: 4900,
+                            latest_value: Some(1.25),
+                            history: vec![CnnIndicatorPoint {
+                                date: CalendarDate {
+                                    year: 2026,
+                                    month: 12,
+                                    day: 19,
+                                },
+                                value: 1.25,
+                                reference: None,
+                            }],
+                            updated_at_ms: 1_750_000_008_000,
+                        },
+                        CnnIndicatorSeries {
+                            kind: CnnIndicatorKind::StockPriceBreadth,
+                            current_score_bps: 4700,
+                            latest_value: Some(820.0),
+                            history: vec![],
+                            updated_at_ms: 1_750_000_008_000,
+                        },
+                        CnnIndicatorSeries {
+                            kind: CnnIndicatorKind::PutCallOptions,
+                            current_score_bps: 4300,
+                            latest_value: Some(0.88),
+                            history: vec![],
+                            updated_at_ms: 1_750_000_008_000,
+                        },
+                        CnnIndicatorSeries {
+                            kind: CnnIndicatorKind::MarketVolatilityVix,
+                            current_score_bps: 5100,
+                            latest_value: Some(18.4),
+                            history: vec![CnnIndicatorPoint {
+                                date: CalendarDate {
+                                    year: 2026,
+                                    month: 12,
+                                    day: 19,
+                                },
+                                value: 18.4,
+                                reference: Some(17.9),
+                            }],
+                            updated_at_ms: 1_750_000_008_000,
+                        },
+                        CnnIndicatorSeries {
+                            kind: CnnIndicatorKind::SafeHavenDemand,
+                            current_score_bps: 4600,
+                            latest_value: Some(-0.75),
+                            history: vec![],
+                            updated_at_ms: 1_750_000_008_000,
+                        },
+                        CnnIndicatorSeries {
+                            kind: CnnIndicatorKind::JunkBondDemand,
+                            current_score_bps: 5150,
+                            latest_value: None,
+                            history: vec![],
+                            updated_at_ms: 1_750_000_008_000,
+                        },
+                    ],
+                    updated_at_ms: 1_750_000_008_000,
+                }),
+                updated_at_ms: 1_750_000_008_000,
+            })),
+            expected_hex: "0205011a1d0200ea07ea070c0c121300bc1b1a1d0040fb20749701000001f2120200ea07ea070c0c1213009e11f212071032540600501424135c12cc10ec13f8111e143f0000000000405cb740000000000000f43f0000000000a08940295c8fc2f528ec3f6666666666663240000000000000e8bf0a1300ea07ea07ea0702cc0c001313130000000000405cb740000000000000f43f666666666666324005000000000080b2b6406666666666e631400540fb2074970100000a000040fb2074970100000040fb207497010000",
         },
         GoldenCase::Server {
             name: "push_pentagon_pizza_index",
@@ -994,7 +1195,7 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
 #[test]
 fn golden_v1_vectors_match_byte_for_byte_and_round_trip() {
     let cases = golden_v1_cases();
-    assert_eq!(cases.len(), 60);
+    assert_eq!(cases.len(), 62);
     let mut buf = bitcode::Buffer::new();
 
     for case in cases {

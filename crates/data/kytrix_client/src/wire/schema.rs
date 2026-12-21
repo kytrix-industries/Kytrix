@@ -62,6 +62,10 @@ pub const MAX_EVENT_ID_LEN: usize = 512;
 pub const MAX_TX_HASH_LEN: usize = 128;
 pub const MAX_TOKEN_SYMBOL_LEN: usize = 64;
 pub const MAX_AMOUNT_STR_LEN: usize = 128;
+pub const MAX_FEAR_AND_GREED_SCORE_BPS: u16 = 10_000;
+pub const MAX_FEAR_AND_GREED_HISTORY_POINTS: usize = 5_000;
+pub const MAX_CNN_INDICATORS: usize = 7;
+pub const MAX_CNN_INDICATOR_POINTS: usize = 400;
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum WireError {
@@ -735,21 +739,61 @@ pub struct EconomicCalendarDetail {
     pub history: Vec<CalendarHistoryPoint>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, bitcode::Encode, bitcode::Decode)]
-pub struct FearAndGreedPoint {
-    pub date: CalendarDate,
-    pub score: u8,
+#[repr(u8)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, bitcode::Encode, bitcode::Decode,
+)]
+pub enum CnnIndicatorKind {
+    MarketMomentumSp500 = 0,
+    StockPriceStrength = 1,
+    StockPriceBreadth = 2,
+    PutCallOptions = 3,
+    MarketVolatilityVix = 4,
+    SafeHavenDemand = 5,
+    JunkBondDemand = 6,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, bitcode::Encode, bitcode::Decode)]
+pub struct FearAndGreedHistoryPoint {
+    pub date: CalendarDate,
+    pub score_bps: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, bitcode::Encode, bitcode::Decode)]
+pub struct CryptoFearAndGreedSeries {
+    pub current_score_bps: u16,
+    pub history: Vec<FearAndGreedHistoryPoint>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, bitcode::Encode, bitcode::Decode)]
+pub struct CnnIndicatorPoint {
+    pub date: CalendarDate,
+    pub value: f64,
+    pub reference: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, bitcode::Encode, bitcode::Decode)]
+pub struct CnnIndicatorSeries {
+    pub kind: CnnIndicatorKind,
+    pub current_score_bps: u16,
+    pub latest_value: Option<f64>,
+    pub history: Vec<CnnIndicatorPoint>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, bitcode::Encode, bitcode::Decode)]
+pub struct UsStocksFearAndGreedSeries {
+    pub current_score_bps: u16,
+    pub history: Vec<FearAndGreedHistoryPoint>,
+    pub indicators: Vec<CnnIndicatorSeries>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, bitcode::Encode, bitcode::Decode)]
 pub struct FearAndGreedSnapshot {
-    pub current: u8,
-    pub yesterday: Option<FearAndGreedPoint>,
-    pub last_week: Option<FearAndGreedPoint>,
-    pub last_month: Option<FearAndGreedPoint>,
-    pub last_year: Option<FearAndGreedPoint>,
-    pub yearly_high: Option<FearAndGreedPoint>,
-    pub yearly_low: Option<FearAndGreedPoint>,
+    pub crypto: Option<CryptoFearAndGreedSeries>,
+    pub us_stocks: Option<UsStocksFearAndGreedSeries>,
     pub updated_at_ms: i64,
 }
 
@@ -1301,6 +1345,79 @@ fn validate_economic_calendar_detail(detail: &EconomicCalendarDetail) -> Result<
     Ok(())
 }
 
+pub fn validate_fear_and_greed_snapshot(snap: &FearAndGreedSnapshot) -> Result<(), WireError> {
+    if snap.updated_at_ms <= 0 {
+        return Err(WireError::InvalidField("updated_at_ms"));
+    }
+    if let Some(crypto) = &snap.crypto {
+        if crypto.current_score_bps > MAX_FEAR_AND_GREED_SCORE_BPS {
+            return Err(WireError::InvalidField("current_score_bps"));
+        }
+        if crypto.updated_at_ms <= 0 {
+            return Err(WireError::InvalidField("updated_at_ms"));
+        }
+        if crypto.history.len() > MAX_FEAR_AND_GREED_HISTORY_POINTS {
+            return Err(WireError::LimitExceeded("history"));
+        }
+        for p in &crypto.history {
+            validate_calendar_date(p.date)?;
+            if p.score_bps > MAX_FEAR_AND_GREED_SCORE_BPS {
+                return Err(WireError::InvalidField("score_bps"));
+            }
+        }
+    }
+    if let Some(us) = &snap.us_stocks {
+        if us.current_score_bps > MAX_FEAR_AND_GREED_SCORE_BPS {
+            return Err(WireError::InvalidField("current_score_bps"));
+        }
+        if us.updated_at_ms <= 0 {
+            return Err(WireError::InvalidField("updated_at_ms"));
+        }
+        if us.history.len() > MAX_FEAR_AND_GREED_HISTORY_POINTS {
+            return Err(WireError::LimitExceeded("history"));
+        }
+        for p in &us.history {
+            validate_calendar_date(p.date)?;
+            if p.score_bps > MAX_FEAR_AND_GREED_SCORE_BPS {
+                return Err(WireError::InvalidField("score_bps"));
+            }
+        }
+        if us.indicators.len() > MAX_CNN_INDICATORS {
+            return Err(WireError::LimitExceeded("indicators"));
+        }
+        let mut seen_mask: u8 = 0;
+        for ind in &us.indicators {
+            let bit = 1u8 << (ind.kind as u8);
+            if (seen_mask & bit) != 0 {
+                return Err(WireError::InvalidField("kind"));
+            }
+            seen_mask |= bit;
+            if ind.current_score_bps > MAX_FEAR_AND_GREED_SCORE_BPS {
+                return Err(WireError::InvalidField("current_score_bps"));
+            }
+            if !ind.latest_value.is_none_or(f64::is_finite) {
+                return Err(WireError::InvalidField("latest_value"));
+            }
+            if ind.history.len() > MAX_CNN_INDICATOR_POINTS {
+                return Err(WireError::LimitExceeded("history"));
+            }
+            if ind.updated_at_ms <= 0 {
+                return Err(WireError::InvalidField("updated_at_ms"));
+            }
+            for pt in &ind.history {
+                validate_calendar_date(pt.date)?;
+                if !pt.value.is_finite() {
+                    return Err(WireError::InvalidField("value"));
+                }
+                if !pt.reference.is_none_or(f64::is_finite) {
+                    return Err(WireError::InvalidField("reference"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_news_item(item: &NewsItem) -> Result<(), WireError> {
     validate_bounded_len(&item.id, 1, MAX_NEWS_ID_LEN, "id")?;
     if let Some(channel) = &item.channel {
@@ -1496,31 +1613,7 @@ fn validate_push_event(push: &PushEvent) -> Result<(), WireError> {
             Ok(())
         }
         PushEvent::EconomicCalendar(snap) => validate_economic_calendar_snapshot(snap),
-        PushEvent::FearAndGreed(snap) => {
-            if snap.current > 100 {
-                return Err(WireError::InvalidField("current"));
-            }
-            if snap.updated_at_ms <= 0 {
-                return Err(WireError::InvalidField("updated_at_ms"));
-            }
-            for pt in [
-                snap.yesterday,
-                snap.last_week,
-                snap.last_month,
-                snap.last_year,
-                snap.yearly_high,
-                snap.yearly_low,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                validate_calendar_date(pt.date)?;
-                if pt.score > 100 {
-                    return Err(WireError::InvalidField("score"));
-                }
-            }
-            Ok(())
-        }
+        PushEvent::FearAndGreed(snap) => validate_fear_and_greed_snapshot(snap),
         PushEvent::PentagonPizzaIndex(snap) => {
             if !(1..=5).contains(&snap.defcon_level) {
                 return Err(WireError::InvalidField("defcon_level"));

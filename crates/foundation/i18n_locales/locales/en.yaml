@@ -642,8 +642,32 @@ widget:
     venue_disconnected_desc: "Connect %{venue} to resume live market data."
     venue_disconnected_title: "%{venue} Disconnected"
   fear_and_greed:
-    info_history: 'Each row is the reading the index service took on its own calendar day: yesterday is the day before, last week is 7 days ago, last month is the same day of the previous calendar month, and last year is the same day a year ago. The data is recorded by UTC day. A dash is shown when the previous calendar month or last year has no such day, or when there is no reading on or before it.'
-    info_yearly: The index service takes the highest and the lowest reading from the past 365 calendar days (not including today), and shows the day each one happened on with the market sentiment level recorded then.
+    connecting: Connecting
+    empty:
+      body: Waiting for upstream sentiment snapshot for this market.
+      crypto_title: Crypto sentiment unavailable
+      us_title: US Stocks sentiment unavailable
+    factor_breadth_desc: McClellan Volume Summation Index measuring advancing vs declining volume.
+    factor_breadth_name: Stock Price Breadth
+    factor_junk_bond_desc: Yield spread between junk bonds and investment-grade corporate bonds.
+    factor_junk_bond_name: Junk Bond Demand
+    factor_momentum_desc: S&P 500 relative to its 125-day moving average.
+    factor_momentum_name: Market Momentum
+    factor_put_call_desc: 5-day average CBOE put/call volume ratio.
+    factor_put_call_name: Put & Call Options
+    factor_safe_haven_desc: 20-day return spread between US equities and Treasuries.
+    factor_safe_haven_name: Safe Haven Demand
+    factor_strength_desc: Net new 52-week highs vs lows on the NYSE.
+    factor_strength_name: Stock Price Strength
+    factor_vix_desc: CBOE VIX relative to its 50-day moving average.
+    factor_vix_name: Market Volatility
+    factors:
+      score: Score
+    freshness_days: "%{value}d ago"
+    freshness_hours: "%{value}h ago"
+    freshness_live: Live
+    freshness_minutes: "%{value}m ago"
+    info_history: Historical Values
     last_month: Last Month
     last_week: Last Week
     last_year: Last Year
@@ -654,11 +678,54 @@ widget:
       greed: Greed
       neutral: Neutral
     logged_out: <p align="center">You need to register or log in to use this feature.</p>
-    refresh: Refresh
-    title: Historical Values
+    market_crypto: Crypto
+    market_us_stocks: US Stocks
+    method:
+      crypto_body: Measures crypto market sentiment from price momentum, volatility, derivatives, market composition, and CoinMarketCap proprietary signals (0–100).
+      crypto_title: Crypto Fear & Greed (CoinMarketCap)
+      us_body: Composite of 7 US equity sentiment indicators updated on US trading days (0–100), including S&P 500 momentum, breadth, put/call, VIX, safe haven, and junk bonds.
+      us_title: US Stocks Fear & Greed (CNN)
+    overlay:
+      auto_default: Auto Default
+      cross_market: Cross-Market Compare
+      ma7: 7D Moving Avg
+      ma30: 30D Moving Avg
+      price: Price Overlay
+      price_failed: Price overlay unavailable for this symbol.
+      price_loading: Loading price
+      price_scale: Price Scale
+      price_unavailable: Connect Binance, OKX, Hyperliquid, or Longbridge to load price data.
+      symbol_empty: No matching symbols
+      symbol_placeholder: Select symbol...
+      symbol_search: Search symbols...
+      zone_bands: Sentiment Zones
+    range_1y: 1Y
+    range_30d: 30D
+    range_90d: 90D
+    range_all: ALL
+    ref_ma125: 125D MA
+    ref_ma50: 50D MA
+    scale:
+      linear: Linear
+      log: Log
+    stats:
+      mean: Mean
+      percentile: Percentile
+      streak: Streak
+    tab:
+      crypto: Crypto (CMC)
+      us_stocks: US Stocks (CNN)
+    toolbar:
+      jump_latest: Latest
+      layers: Layers
+      methodology: Methodology
+      more: More
+    view_factors: 7 Factors
+    view_overview: Overview
+    vs_yesterday: vs Yesterday
     yearly_extremes: Yearly High and Low
-    yearly_high: 'Yearly High (%{date})'
-    yearly_low: 'Yearly Low (%{date})'
+    yearly_high: Yearly High
+    yearly_low: Yearly Low
     yesterday: Yesterday
   crypto_etf:
     all: All
@@ -1621,7 +1688,7 @@ widget:
     crypto_etf: Daily net flows for BTC, ETH, SOL and HYPE spot ETFs
     economic_calendar: Calendar of macro economic events
     ethereum_wallet: Monitor Ethereum wallet activity
-    fear_and_greed: CoinMarketCap crypto fear and greed index
+    fear_and_greed: Dual-market fear and greed sentiment index (Crypto CMC & US Stocks CNN)
     hyperliquid_wallet: Monitor Hyperliquid wallet activity
     liquidations: Live liquidation orders across Binance and OKX
     long_short_account_ratio: Perpetual long and short account ratio
@@ -2503,7 +2570,7 @@ shell:
         desc: Maximum monitored Ethereum wallet addresses
         name: Ethereum Wallet
       fear_and_greed:
-        desc: Crypto market sentiment index and historical extremes
+        desc: Crypto and US stocks sentiment index, 7 CNN factors, and historical extremes
         name: Fear & Greed Index
       market_indices:
         desc: Maximum simultaneous market index subscriptions

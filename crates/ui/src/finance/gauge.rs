@@ -3,52 +3,193 @@ use std::f32::consts::PI;
 use smol_str::{SmolStr, format_smolstr};
 
 use crate::{
+    animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
     app::Window,
-    chart::{ChartContent, ChartLayer, ColoredMesh, ColoredVertex, DiscInstance},
+    chart::{ChartContent, ChartLayer, ColoredMesh, ColoredVertex, DiscInstance, PolylineLayer},
     color::Color,
     kit::context::{UiContext, col_g, ls},
     math::{LogicalEdges, LogicalPoint, LogicalPx, px},
+    style::LayoutStyle,
     theme::{TextRole, Theme},
     tree::NodeId,
 };
 
-fn build_gauge_chart(
-    width: LogicalPx,
-    height: LogicalPx,
-    score: u8,
-    band_colors: [Color; 5],
-    theme: &Theme,
-) -> ChartContent {
-    let mut content = ChartContent::default();
+pub const DEFAULT_BAND_THRESHOLDS: [u8; 4] = [20, 40, 60, 80];
+
+const MIN_GAUGE_WIDTH: f32 = 96.0;
+const MIN_GAUGE_HEIGHT: f32 = 72.0;
+const BAND_CAP_INSET_RAD: f32 = 0.0225;
+const NEEDLE_ANIM_DURATION_S: f64 = 0.28;
+
+fn sanitize_score(score: f32) -> f32 {
+    if score.is_finite() {
+        score.clamp(0.0, 100.0)
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_yesterday(score: Option<f32>) -> Option<f32> {
+    score.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0))
+}
+
+fn sanitize_thresholds(raw: [u8; 4]) -> [u8; 4] {
+    let t0 = raw[0].min(100);
+    let t1 = raw[1].clamp(t0, 100);
+    let t2 = raw[2].clamp(t1, 100);
+    let t3 = raw[3].clamp(t2, 100);
+    [t0, t1, t2, t3]
+}
+
+fn sanitize_dim(v: LogicalPx) -> LogicalPx {
+    if v.value().is_finite() {
+        px(v.value().max(0.0))
+    } else {
+        px(0.0)
+    }
+}
+
+fn opt_f32_changed(a: Option<f32>, b: Option<f32>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => (x - y).abs() > 1e-4,
+        (None, None) => false,
+        _ => true,
+    }
+}
+
+pub fn band_index_for_score(score: f32, thresholds: [u8; 4]) -> usize {
+    let s = sanitize_score(score);
+    let [t0, t1, t2, t3] = sanitize_thresholds(thresholds);
+    if s < f32::from(t0) {
+        0
+    } else if s < f32::from(t1) {
+        1
+    } else if s < f32::from(t2) {
+        2
+    } else if s < f32::from(t3) {
+        3
+    } else {
+        4
+    }
+}
+
+fn score_to_angle_rad(score: f32) -> f32 {
+    PI * (sanitize_score(score) / 100.0)
+}
+
+fn rounded_score_u8(score: f32) -> u8 {
+    sanitize_score(score).round().clamp(0.0, 100.0) as u8
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GaugeGeom {
+    cx: f32,
+    cy: f32,
+    outer_r: f32,
+    inner_r: f32,
+    mid_r: f32,
+    cap_r: f32,
+    dot_r: f32,
+    needle_half: f32,
+}
+
+fn compute_geom(width: LogicalPx, height: LogicalPx) -> Option<GaugeGeom> {
     let (w, h) = (width.value(), height.value());
-    if !(w >= 96.0 && h >= 72.0) {
-        return content;
+    if !(w.is_finite() && h.is_finite() && w >= MIN_GAUGE_WIDTH && h >= MIN_GAUGE_HEIGHT) {
+        return None;
     }
     let (cx, cy) = (w * 0.5, h * 0.80);
     let outer_r = (w * 0.42).min(h * 0.68).max(24.0);
     let thick = (outer_r * 0.16).clamp(6.0, 14.0);
     let inner_r = (outer_r - thick).max(8.0);
-    let (mid_r, cap_r, band_span, steps) =
-        ((inner_r + outer_r) * 0.5, thick * 0.5, PI / 5.0, 16usize);
-    let mut vertices = Vec::with_capacity(5 * (steps + 1) * 2);
-    let mut indices = Vec::with_capacity(5 * steps * 6);
-    let mut discs = Vec::with_capacity(12);
-    for (i, &col) in band_colors.iter().enumerate() {
-        let (a0, a1) = (
-            PI + i as f32 * band_span + 0.0225,
-            PI + (i + 1) as f32 * band_span - 0.0225,
-        );
+    let mid_r = (inner_r + outer_r) * 0.5;
+    let cap_r = thick * 0.5;
+    let dot_r = (thick * 0.66).clamp(4.0, 9.0);
+    let needle_half = outer_r + dot_r + 16.0;
+    Some(GaugeGeom {
+        cx,
+        cy,
+        outer_r,
+        inner_r,
+        mid_r,
+        cap_r,
+        dot_r,
+        needle_half,
+    })
+}
+
+fn host_layout(width: LogicalPx, height: LogicalPx) -> LayoutStyle {
+    ls().column()
+        .relative()
+        .size(width, height)
+        .align_center()
+        .justify_end()
+        .overflow_hidden()
+}
+
+fn arc_layout(width: LogicalPx, height: LogicalPx) -> LayoutStyle {
+    let base = ls().absolute().inset_all(px(0.0)).size(width, height);
+    if compute_geom(width, height).is_some() {
+        base
+    } else {
+        base.display_none()
+    }
+}
+
+fn needle_layout(width: LogicalPx, height: LogicalPx) -> LayoutStyle {
+    match compute_geom(width, height) {
+        Some(g) => ls()
+            .absolute()
+            .inset_xy(px(g.cx - g.needle_half), px(g.cy - g.needle_half))
+            .size(px(g.needle_half * 2.0), px(g.needle_half * 2.0)),
+        None => ls()
+            .absolute()
+            .inset_all(px(0.0))
+            .size(px(0.0), px(0.0))
+            .display_none(),
+    }
+}
+
+fn build_arc_chart(
+    width: LogicalPx,
+    height: LogicalPx,
+    thresholds: [u8; 4],
+    yesterday_score: Option<f32>,
+    band_colors: [Color; 5],
+    theme: &Theme,
+) -> ChartContent {
+    let mut content = ChartContent::default();
+    let Some(g) = compute_geom(width, height) else {
+        return content;
+    };
+    let [t0, t1, t2, t3] = sanitize_thresholds(thresholds);
+    let spans = [(0, t0), (t0, t1), (t1, t2), (t2, t3), (t3, 100)];
+    let mut vertices = Vec::with_capacity(5 * 25 * 2);
+    let mut indices = Vec::with_capacity(5 * 24 * 6);
+    let mut discs = Vec::with_capacity(10);
+
+    for (i, &(b0, b1)) in spans.iter().enumerate() {
+        if b1 <= b0 {
+            continue;
+        }
+        let raw_a0 = PI + PI * (f32::from(b0) / 100.0);
+        let raw_a1 = PI + PI * (f32::from(b1) / 100.0);
+        let span_rad = raw_a1 - raw_a0;
+        let inset = BAND_CAP_INSET_RAD.min(span_rad * 0.4);
+        let (a0, a1) = (raw_a0 + inset, raw_a1 - inset);
+        let steps = (((a1 - a0) / (PI / 5.0)) * 16.0).round().clamp(4.0, 32.0) as usize;
+        let col = band_colors[i];
         let v_base = vertices.len() as u32;
         for s in 0..=steps {
             let (sa, ca) = (a0 + (a1 - a0) * (s as f32 / steps as f32)).sin_cos();
             vertices.push(ColoredVertex::new(
-                cx + inner_r * ca,
-                cy + inner_r * sa,
+                g.cx + g.inner_r * ca,
+                g.cy + g.inner_r * sa,
                 col,
             ));
             vertices.push(ColoredVertex::new(
-                cx + outer_r * ca,
-                cy + outer_r * sa,
+                g.cx + g.outer_r * ca,
+                g.cy + g.outer_r * sa,
                 col,
             ));
         }
@@ -59,42 +200,143 @@ fn build_gauge_chart(
         for a in [a0, a1] {
             let (sa, ca) = a.sin_cos();
             discs.push(DiscInstance::new(
-                LogicalPoint::new(px(cx + mid_r * ca), px(cy + mid_r * sa)),
-                cap_r,
+                LogicalPoint::new(px(g.cx + g.mid_r * ca), px(g.cy + g.mid_r * sa)),
+                g.cap_r,
                 col,
             ));
         }
     }
-    let (st, ct) = (PI + PI * (score.min(100) as f32 / 100.0)).sin_cos();
-    let dot_pt = LogicalPoint::new(px(cx + mid_r * ct), px(cy + mid_r * st));
-    let dot_r = (thick * 0.66).clamp(4.0, 9.0);
-    let p = &theme.palette;
-    discs.push(DiscInstance::new(
-        dot_pt,
-        (dot_r + 3.0).clamp(6.0, 14.0),
-        p.canvas,
-    ));
-    discs.push(
-        DiscInstance::new(dot_pt, dot_r, p.text_primary)
-            .with_glow(p.glow.beacon_width, p.glow.beacon_alpha),
-    );
+
     content
         .layers
         .push(ChartLayer::Mesh(ColoredMesh { vertices, indices }));
     content.layers.push(ChartLayer::Discs(discs));
+
+    if let Some(y) = sanitize_yesterday(yesterday_score) {
+        let ya = PI + PI * (y / 100.0);
+        let (sa, ca) = ya.sin_cos();
+        let tick_inner = (g.inner_r - 2.5).max(4.0);
+        let tick_outer = g.outer_r + 2.5;
+        let p0 = LogicalPoint::new(px(g.cx + tick_inner * ca), px(g.cy + tick_inner * sa));
+        let p1 = LogicalPoint::new(px(g.cx + tick_outer * ca), px(g.cy + tick_outer * sa));
+        content.layers.push(ChartLayer::Polyline(PolylineLayer::new(
+            vec![p0, p1],
+            px(3.5),
+            theme.palette.canvas.with_opacity(0.85),
+        )));
+        content.layers.push(ChartLayer::Polyline(PolylineLayer::new(
+            vec![p0, p1],
+            px(1.75),
+            theme.palette.text_secondary,
+        )));
+    }
+
     content
 }
 
-#[derive(Clone, Copy, Debug)]
+fn build_needle_chart(width: LogicalPx, height: LogicalPx, theme: &Theme) -> ChartContent {
+    let mut content = ChartContent::default();
+    let Some(g) = compute_geom(width, height) else {
+        return content;
+    };
+    let p = &theme.palette;
+    let dot_pt = LogicalPoint::new(px(g.needle_half - g.mid_r), px(g.needle_half));
+    let discs = vec![
+        DiscInstance::new(dot_pt, (g.dot_r + 3.0).clamp(6.0, 14.0), p.canvas),
+        DiscInstance::new(dot_pt, g.dot_r, p.text_primary)
+            .with_glow(p.glow.beacon_width, p.glow.beacon_alpha),
+    ];
+    content.layers.push(ChartLayer::Discs(discs));
+    content
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GaugePaletteSnapshot {
+    sentiment_scale: [Color; 5],
+    canvas: Color,
+    text_primary: Color,
+    text_secondary: Color,
+    beacon_width: f32,
+    beacon_alpha: f32,
+}
+
+impl GaugePaletteSnapshot {
+    fn from_theme(theme: &Theme, custom_band_colors: Option<[Color; 5]>) -> Self {
+        let p = &theme.palette;
+        Self {
+            sentiment_scale: custom_band_colors.unwrap_or(p.sentiment_scale),
+            canvas: p.canvas,
+            text_primary: p.text_primary,
+            text_secondary: p.text_secondary,
+            beacon_width: p.glow.beacon_width,
+            beacon_alpha: p.glow.beacon_alpha,
+        }
+    }
+
+    fn arc_differs(&self, other: &Self) -> bool {
+        self.sentiment_scale != other.sentiment_scale
+            || self.canvas != other.canvas
+            || self.text_secondary != other.text_secondary
+    }
+
+    fn needle_differs(&self, other: &Self) -> bool {
+        self.canvas != other.canvas
+            || self.text_primary != other.text_primary
+            || (self.beacon_width - other.beacon_width).abs() > 1e-4
+            || (self.beacon_alpha - other.beacon_alpha).abs() > 1e-4
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArcGaugeState {
+    pub score: f32,
+    pub label: SmolStr,
+    pub yesterday_score: Option<f32>,
+    pub band_thresholds: [u8; 4],
+}
+
+impl ArcGaugeState {
+    pub fn new(score: f32, label: impl Into<SmolStr>) -> Self {
+        Self {
+            score: sanitize_score(score),
+            label: label.into(),
+            yesterday_score: None,
+            band_thresholds: DEFAULT_BAND_THRESHOLDS,
+        }
+    }
+
+    pub const fn yesterday_score(mut self, yesterday_score: Option<f32>) -> Self {
+        self.yesterday_score = yesterday_score;
+        self
+    }
+
+    pub const fn band_thresholds(mut self, band_thresholds: [u8; 4]) -> Self {
+        self.band_thresholds = band_thresholds;
+        self
+    }
+
+    fn sanitized(self) -> Self {
+        Self {
+            score: sanitize_score(self.score),
+            label: self.label,
+            yesterday_score: sanitize_yesterday(self.yesterday_score),
+            band_thresholds: sanitize_thresholds(self.band_thresholds),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct ArcGaugeHandle {
     root: NodeId,
-    chart_node: Option<NodeId>,
+    arc_node: NodeId,
+    needle_node: NodeId,
     score_node: NodeId,
     label_node: NodeId,
     width: LogicalPx,
     height: LogicalPx,
-    band_colors: [Color; 5],
-    score: u8,
+    state: ArcGaugeState,
+    custom_band_colors: Option<[Color; 5]>,
+    palette: GaugePaletteSnapshot,
 }
 
 impl ArcGaugeHandle {
@@ -102,95 +344,287 @@ impl ArcGaugeHandle {
         self.root
     }
 
-    pub fn set_score(
-        &mut self,
-        window: &mut Window,
-        score: u8,
-        label: impl Into<SmolStr>,
-        theme: &Theme,
-    ) -> bool {
-        self.set_score_inner(window, score, label.into(), theme)
+    pub const fn arc_node(&self) -> NodeId {
+        self.arc_node
     }
 
-    fn set_score_inner(
-        &mut self,
-        window: &mut Window,
-        score: u8,
-        label: SmolStr,
-        theme: &Theme,
-    ) -> bool {
-        let next = score.min(100);
+    pub const fn needle_node(&self) -> NodeId {
+        self.needle_node
+    }
+
+    pub const fn score_node(&self) -> NodeId {
+        self.score_node
+    }
+
+    pub const fn label_node(&self) -> NodeId {
+        self.label_node
+    }
+
+    pub const fn state(&self) -> &ArcGaugeState {
+        &self.state
+    }
+
+    pub const fn width(&self) -> LogicalPx {
+        self.width
+    }
+
+    pub const fn height(&self) -> LogicalPx {
+        self.height
+    }
+
+    pub fn set_state(&mut self, window: &mut Window, state: ArcGaugeState, theme: &Theme) -> bool {
         if !window.is_alive(self.root) {
             return false;
         }
-        let changed = self.score != next;
-        self.score = next;
-        if let Some(cn) = self.chart_node
-            && changed
-            && window.is_alive(cn)
+        let next = state.sanitized();
+        let pal = GaugePaletteSnapshot::from_theme(theme, self.custom_band_colors);
+        let score_changed = (self.state.score - next.score).abs() > 1e-4;
+        let label_changed = self.state.label != next.label;
+        let yesterday_changed = opt_f32_changed(self.state.yesterday_score, next.yesterday_score);
+        let thresholds_changed = self.state.band_thresholds != next.band_thresholds;
+        let arc_pal_changed = self.palette.arc_differs(&pal);
+        let needle_pal_changed = self.palette.needle_differs(&pal);
+        let text_pal_changed = self.palette.text_primary != pal.text_primary;
+        let scale_changed = self.palette.sentiment_scale != pal.sentiment_scale;
+
+        if !score_changed
+            && !label_changed
+            && !yesterday_changed
+            && !thresholds_changed
+            && !arc_pal_changed
+            && !needle_pal_changed
+            && !text_pal_changed
+        {
+            return false;
+        }
+
+        let prev_band = band_index_for_score(self.state.score, self.state.band_thresholds);
+        let next_band = band_index_for_score(next.score, next.band_thresholds);
+
+        if (yesterday_changed || thresholds_changed || arc_pal_changed)
+            && window.is_alive(self.arc_node)
         {
             window.set_chart(
-                cn,
-                build_gauge_chart(self.width, self.height, next, self.band_colors, theme),
+                self.arc_node,
+                build_arc_chart(
+                    self.width,
+                    self.height,
+                    next.band_thresholds,
+                    next.yesterday_score,
+                    pal.sentiment_scale,
+                    theme,
+                ),
             );
         }
-        let _ = window.set_text(self.score_node, format_smolstr!("{next}"));
-        let lbl_col = self.band_colors[((next as usize) / 20).min(4)];
-        let txt_chg = window.set_text(self.label_node, label);
-        let mut c = window
-            .text_content(self.label_node)
-            .cloned()
-            .expect("gauge label");
-        c.style_override = Some(theme.text_style(TextRole::ControlLabel, lbl_col));
-        c.version = c.version.wrapping_add(1);
-        window.set_text_content(self.label_node, c);
-        changed || txt_chg
+
+        if needle_pal_changed && window.is_alive(self.needle_node) {
+            window.set_chart(
+                self.needle_node,
+                build_needle_chart(self.width, self.height, theme),
+            );
+        }
+
+        if score_changed {
+            let target_rad = score_to_angle_rad(next.score);
+            let reduce = window.reduce_motion() || theme.config.reduce_motion;
+            if reduce {
+                window.set_motion_scalar(self.needle_node, PropertyKind::Rotate, target_rad);
+            } else {
+                let from_rad = window.node_motion(self.needle_node).rotate_rad;
+                if (from_rad - target_rad).abs() > 1e-5 {
+                    window.animate_scalar(
+                        Some(self.needle_node),
+                        PropertyKind::Rotate,
+                        from_rad,
+                        target_rad,
+                        TransitionCurve::Timed {
+                            duration_s: NEEDLE_ANIM_DURATION_S,
+                            easing: Easing::EaseOut,
+                            repeat: RepeatMode::Once,
+                        },
+                        0.0,
+                    );
+                } else {
+                    window.set_motion_scalar(self.needle_node, PropertyKind::Rotate, target_rad);
+                }
+            }
+            let _ = window.set_text(
+                self.score_node,
+                format_smolstr!("{}", rounded_score_u8(next.score)),
+            );
+        }
+
+        if text_pal_changed {
+            window.set_text_color(self.score_node, pal.text_primary);
+        }
+
+        if label_changed {
+            let _ = window.set_text(self.label_node, next.label.clone());
+        }
+
+        if prev_band != next_band || scale_changed {
+            window.set_text_color(self.label_node, pal.sentiment_scale[next_band]);
+        }
+
+        self.state = next;
+        self.palette = pal;
+        true
+    }
+
+    pub fn set_size(
+        &mut self,
+        window: &mut Window,
+        width: LogicalPx,
+        height: LogicalPx,
+        theme: &Theme,
+    ) -> bool {
+        if !window.is_alive(self.root) {
+            return false;
+        }
+        let next_w = sanitize_dim(width);
+        let next_h = sanitize_dim(height);
+        let pal = GaugePaletteSnapshot::from_theme(theme, self.custom_band_colors);
+        let size_changed = (self.width.value() - next_w.value()).abs() > 1e-3
+            || (self.height.value() - next_h.value()).abs() > 1e-3;
+
+        if !size_changed && self.palette == pal {
+            return false;
+        }
+
+        self.width = next_w;
+        self.height = next_h;
+
+        if size_changed {
+            let _ = window.set_layout_style(self.root, host_layout(next_w, next_h));
+            if window.is_alive(self.arc_node) {
+                let _ = window.set_layout_style(self.arc_node, arc_layout(next_w, next_h));
+            }
+            if window.is_alive(self.needle_node) {
+                let _ = window.set_layout_style(self.needle_node, needle_layout(next_w, next_h));
+            }
+        }
+
+        if (size_changed || self.palette.arc_differs(&pal)) && window.is_alive(self.arc_node) {
+            window.set_chart(
+                self.arc_node,
+                build_arc_chart(
+                    next_w,
+                    next_h,
+                    self.state.band_thresholds,
+                    self.state.yesterday_score,
+                    pal.sentiment_scale,
+                    theme,
+                ),
+            );
+        }
+
+        if (size_changed || self.palette.needle_differs(&pal)) && window.is_alive(self.needle_node)
+        {
+            window.set_chart(self.needle_node, build_needle_chart(next_w, next_h, theme));
+        }
+
+        if self.palette.text_primary != pal.text_primary {
+            window.set_text_color(self.score_node, pal.text_primary);
+        }
+
+        if self.palette.sentiment_scale != pal.sentiment_scale {
+            let band_idx = band_index_for_score(self.state.score, self.state.band_thresholds);
+            window.set_text_color(self.label_node, pal.sentiment_scale[band_idx]);
+        }
+
+        self.palette = pal;
+        true
     }
 }
 
-widget_struct! {
-    pub struct ArcGauge {}
-    new(
-        score: u8 => score: u8 = score.min(100),
-        label: impl Into<SmolStr> => label: SmolStr = label.into(),
-        width: LogicalPx => width: LogicalPx = width,
-        height: LogicalPx => height: LogicalPx = height,
-        band_colors: [Color; 5] => band_colors: [Color; 5] = band_colors,
-    )
-    setters {}
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArcGauge {
+    pub score: f32,
+    pub label: SmolStr,
+    pub width: LogicalPx,
+    pub height: LogicalPx,
+    pub yesterday_score: Option<f32>,
+    pub band_thresholds: [u8; 4],
+    pub band_colors: Option<[Color; 5]>,
 }
 
 impl ArcGauge {
-    pub fn build_chart(&self, ctx: &UiContext<'_>) -> ChartContent {
-        build_gauge_chart(
-            self.width,
-            self.height,
-            self.score,
-            self.band_colors,
-            &ctx.theme,
-        )
+    pub fn new(score: f32, label: impl Into<SmolStr>, width: LogicalPx, height: LogicalPx) -> Self {
+        Self {
+            score: sanitize_score(score),
+            label: label.into(),
+            width: sanitize_dim(width),
+            height: sanitize_dim(height),
+            yesterday_score: None,
+            band_thresholds: DEFAULT_BAND_THRESHOLDS,
+            band_colors: None,
+        }
+    }
+
+    pub fn from_state(state: ArcGaugeState, width: LogicalPx, height: LogicalPx) -> Self {
+        let s = state.sanitized();
+        Self {
+            score: s.score,
+            label: s.label,
+            width: sanitize_dim(width),
+            height: sanitize_dim(height),
+            yesterday_score: s.yesterday_score,
+            band_thresholds: s.band_thresholds,
+            band_colors: None,
+        }
+    }
+
+    pub const fn yesterday_score(mut self, yesterday_score: Option<f32>) -> Self {
+        self.yesterday_score = yesterday_score;
+        self
+    }
+
+    pub const fn band_thresholds(mut self, band_thresholds: [u8; 4]) -> Self {
+        self.band_thresholds = band_thresholds;
+        self
+    }
+
+    pub const fn band_colors(mut self, band_colors: [Color; 5]) -> Self {
+        self.band_colors = Some(band_colors);
+        self
     }
 
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> ArcGaugeHandle {
-        let host = ctx.mount_box_plain(
-            parent,
-            ls().column()
-                .relative()
-                .size(self.width, self.height)
-                .align_center()
-                .justify_end()
-                .overflow_hidden(),
+        let width = sanitize_dim(self.width);
+        let height = sanitize_dim(self.height);
+        let state = ArcGaugeState {
+            score: self.score,
+            label: self.label.clone(),
+            yesterday_score: self.yesterday_score,
+            band_thresholds: self.band_thresholds,
+        }
+        .sanitized();
+        let palette = GaugePaletteSnapshot::from_theme(&ctx.theme, self.band_colors);
+
+        let host = ctx.mount_box_plain(parent, host_layout(width, height));
+
+        let arc_chart = build_arc_chart(
+            width,
+            height,
+            state.band_thresholds,
+            state.yesterday_score,
+            palette.sentiment_scale,
+            &ctx.theme,
         );
-        let chart_node = (self.width.value() >= 96.0 && self.height.value() >= 72.0).then(|| {
-            let chart = self.build_chart(ctx);
-            ctx.mount_chart(
-                host,
-                chart,
-                ls().absolute()
-                    .inset_all(px(0.0))
-                    .size(self.width, self.height),
-            )
-        });
+        let arc_node = ctx.mount_chart(host, arc_chart, arc_layout(width, height));
+        ctx.set_pointer_transparent(arc_node);
+        ctx.set_a11y_hidden(arc_node, true);
+
+        let needle_chart = build_needle_chart(width, height, &ctx.theme);
+        let needle_node = ctx.mount_chart(host, needle_chart, needle_layout(width, height));
+        ctx.set_pointer_transparent(needle_node);
+        ctx.set_a11y_hidden(needle_node, true);
+        ctx.window.set_motion_scalar(
+            needle_node,
+            PropertyKind::Rotate,
+            score_to_angle_rad(state.score),
+        );
+
         let readout = ctx.mount_box_plain(
             host,
             col_g(2.0)
@@ -199,25 +633,29 @@ impl ArcGauge {
         );
         let score_node = ctx.text(
             readout,
-            format_smolstr!("{}", self.score),
+            format_smolstr!("{}", rounded_score_u8(state.score)),
             TextRole::DisplayKpi,
             ctx.theme.palette.text_primary,
         );
+        let band_idx = band_index_for_score(state.score, state.band_thresholds);
         let label_node = ctx.text(
             readout,
-            self.label.clone(),
+            state.label.clone(),
             TextRole::ControlLabel,
-            self.band_colors[((self.score as usize) / 20).min(4)],
+            palette.sentiment_scale[band_idx],
         );
+
         ArcGaugeHandle {
             root: host,
-            chart_node,
+            arc_node,
+            needle_node,
             score_node,
             label_node,
-            width: self.width,
-            height: self.height,
-            band_colors: self.band_colors,
-            score: self.score,
+            width,
+            height,
+            state,
+            custom_band_colors: self.band_colors,
+            palette,
         }
     }
 }

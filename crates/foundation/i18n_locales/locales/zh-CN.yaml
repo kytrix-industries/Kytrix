@@ -642,8 +642,32 @@ widget:
     venue_disconnected_desc: "连接 %{venue} 以恢复行情与数据。"
     venue_disconnected_title: "%{venue} 未连接"
   fear_and_greed:
-    info_history: 每行由指数服务按对应日历日给出：昨天取前一天、上周取 7 天前、上月取上一个日历月的同一天、去年取去年同一天。数据按 UTC 日记录。若上月或去年没有这一天，或该日及之前没有数据，显示横线。
-    info_yearly: 由指数服务在过去 365 个日历日（不含今天）的记录中取最高与最低，并显示其发生日期与当时的市场情绪档位。
+    connecting: 连接中
+    empty:
+      body: 正在等待该市场的上游情绪快照。
+      crypto_title: 暂无加密货币情绪数据
+      us_title: 暂无美股情绪数据
+    factor_breadth_desc: 麦克莱伦成交量汇总指标，衡量上涨与下跌成交量广度。
+    factor_breadth_name: 股价广度
+    factor_junk_bond_desc: 高收益垃圾债与投资级公司债之间的收益率利差。
+    factor_junk_bond_name: 垃圾债需求
+    factor_momentum_desc: 标普 500 指数相对于其 125 日移动平均线的偏离度。
+    factor_momentum_name: 市场动量
+    factor_put_call_desc: CBOE 期权 5 日平均看跌/看涨成交量比率。
+    factor_put_call_name: 看跌/看涨期权比
+    factor_safe_haven_desc: 美股与美国国债近 20 个交易日收益率差值。
+    factor_safe_haven_name: 避险需求
+    factor_strength_desc: 纽交所创 52 周新高与新低股票数量净占比。
+    factor_strength_name: 股价强度
+    factor_vix_desc: CBOE 恐慌指数 VIX 相对于其 50 日移动平均线的水平。
+    factor_vix_name: 市场波动率
+    factors:
+      score: 评分
+    freshness_days: "%{value} 天前"
+    freshness_hours: "%{value} 小时前"
+    freshness_live: 实时
+    freshness_minutes: "%{value} 分钟前"
+    info_history: 历史数据
     last_month: 上月
     last_week: 上周
     last_year: 去年
@@ -654,11 +678,54 @@ widget:
       greed: 贪婪
       neutral: 中性
     logged_out: <p align="center">需要注册/登陆后才可以使用</p>
-    refresh: 刷新
-    title: 历史数据
+    market_crypto: 加密货币
+    market_us_stocks: 美股
+    method:
+      crypto_body: 基于价格动量、波动率、衍生品、市场结构与 CoinMarketCap 专有信号衡量加密市场情绪（0–100）。
+      crypto_title: 加密货币恐惧与贪婪指数 (CoinMarketCap)
+      us_body: 由 7 项美股情绪因子在交易日合成（0–100），涵盖标普500动量、市场广度、看跌/看涨期权比、VIX、避险需求与垃圾债利差。
+      us_title: 美股恐惧与贪婪指数 (CNN)
+    overlay:
+      auto_default: 自动默认
+      cross_market: 跨市场对比
+      ma7: 7日均线
+      ma30: 30日均线
+      price: 价格叠加
+      price_failed: 该标的的价格叠加暂不可用。
+      price_loading: 加载价格中
+      price_scale: 价格刻度
+      price_unavailable: 连接 Binance、OKX、Hyperliquid 或长桥后可加载价格数据。
+      symbol_empty: 无匹配标的
+      symbol_placeholder: 选择标的...
+      symbol_search: 搜索标的...
+      zone_bands: 情绪分区
+    range_1y: 1年
+    range_30d: 30天
+    range_90d: 90天
+    range_all: 全部
+    ref_ma125: 125日均线
+    ref_ma50: 50日均线
+    scale:
+      linear: 线性
+      log: 对数
+    stats:
+      mean: 均值
+      percentile: 分位
+      streak: 连续天数
+    tab:
+      crypto: 加密货币 (CMC)
+      us_stocks: 美股 (CNN)
+    toolbar:
+      jump_latest: 最新
+      layers: 图层
+      methodology: 方法论
+      more: 更多
+    view_factors: 7 大因子
+    view_overview: 概览
+    vs_yesterday: 较昨日
     yearly_extremes: 年度最高与最低值
-    yearly_high: 年度最高值（%{date}）
-    yearly_low: 年度最低值（%{date}）
+    yearly_high: 年度最高值
+    yearly_low: 年度最低值
     yesterday: 昨天
   crypto_etf:
     all: 全部
@@ -1621,7 +1688,7 @@ widget:
     crypto_etf: BTC/ETH/SOL/HYPE 现货 ETF 的每日净流向
     economic_calendar: 宏观经济与财经事件日历
     ethereum_wallet: 监控 Ethereum 钱包活动
-    fear_and_greed: CoinMarketCap 加密货币恐惧贪婪指数
+    fear_and_greed: 加密货币 (CMC) 与美股 (CNN) 双市场恐惧贪婪情绪指数
     hyperliquid_wallet: 监控 Hyperliquid 钱包活动
     liquidations: Binance 与 OKX 的实时强平订单
     long_short_account_ratio: 永续合约多空账户比
@@ -2501,7 +2568,7 @@ shell:
         desc: 可监控的 Ethereum 钱包地址数量上限
         name: Ethereum 钱包
       fear_and_greed:
-        desc: 加密货币市场情绪指数与历史极值
+        desc: 加密货币与美股市场情绪指数、CNN 七大因子与历史极值
         name: 恐惧贪婪指数
       market_indices:
         desc: 可同时订阅的市场指数数量上限

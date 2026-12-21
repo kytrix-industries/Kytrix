@@ -325,21 +325,86 @@ pub struct EconomicCalendarDetail {
     pub history: Vec<CalendarHistoryPoint>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FearAndGreedPoint {
-    pub date: CalendarDate,
-    pub score: u8,
+#[derive(
+    Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CnnIndicatorKind {
+    #[default]
+    MarketMomentumSp500,
+    StockPriceStrength,
+    StockPriceBreadth,
+    PutCallOptions,
+    MarketVolatilityVix,
+    SafeHavenDemand,
+    JunkBondDemand,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+impl CnnIndicatorKind {
+    pub const ALL: [Self; 7] = [
+        Self::MarketMomentumSp500,
+        Self::StockPriceStrength,
+        Self::StockPriceBreadth,
+        Self::PutCallOptions,
+        Self::MarketVolatilityVix,
+        Self::SafeHavenDemand,
+        Self::JunkBondDemand,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::MarketMomentumSp500 => 0,
+            Self::StockPriceStrength => 1,
+            Self::StockPriceBreadth => 2,
+            Self::PutCallOptions => 3,
+            Self::MarketVolatilityVix => 4,
+            Self::SafeHavenDemand => 5,
+            Self::JunkBondDemand => 6,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FearAndGreedHistoryPoint {
+    pub date: CalendarDate,
+    pub score_bps: u16,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CryptoFearAndGreedSeries {
+    pub current_score_bps: u16,
+    pub history: Vec<FearAndGreedHistoryPoint>,
+    pub updated_at_ms: UnixMillis,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CnnIndicatorPoint {
+    pub date: CalendarDate,
+    pub value: f64,
+    pub reference: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CnnIndicatorSeries {
+    pub kind: CnnIndicatorKind,
+    pub current_score_bps: u16,
+    pub latest_value: Option<f64>,
+    pub history: Vec<CnnIndicatorPoint>,
+    pub updated_at_ms: UnixMillis,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UsStocksFearAndGreedSeries {
+    pub current_score_bps: u16,
+    pub history: Vec<FearAndGreedHistoryPoint>,
+    pub indicators: Vec<CnnIndicatorSeries>,
+    pub updated_at_ms: UnixMillis,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FearAndGreedSnapshot {
-    pub current: u8,
-    pub yesterday: Option<FearAndGreedPoint>,
-    pub last_week: Option<FearAndGreedPoint>,
-    pub last_month: Option<FearAndGreedPoint>,
-    pub last_year: Option<FearAndGreedPoint>,
-    pub yearly_high: Option<FearAndGreedPoint>,
-    pub yearly_low: Option<FearAndGreedPoint>,
+    pub crypto: Option<CryptoFearAndGreedSeries>,
+    pub us_stocks: Option<UsStocksFearAndGreedSeries>,
     pub updated_at_ms: UnixMillis,
 }
 

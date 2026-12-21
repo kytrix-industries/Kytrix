@@ -150,7 +150,7 @@ impl ReplayCache {
                 self.economic_calendar = Some(snapshot.clone());
             }
             DecodedPushEvent::FearAndGreed(snapshot) => {
-                self.fear_and_greed = Some(*snapshot);
+                self.fear_and_greed = Some(snapshot.clone());
             }
             DecodedPushEvent::PentagonPizzaIndex(snapshot) => {
                 self.pentagon_pizza_index = Some(*snapshot);

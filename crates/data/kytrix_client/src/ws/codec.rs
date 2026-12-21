@@ -5,14 +5,16 @@ use data_core::{
 use kytrix_model::{
     domains::{
         CalendarCategory, CalendarDate, CalendarEvent, CalendarHistoryPoint, CalendarImportance,
-        CalendarMetricValue, CalendarPolarity, CryptoEtfSnapshot, EconomicCalendarDetail,
+        CalendarMetricValue, CalendarPolarity, CnnIndicatorKind, CnnIndicatorPoint,
+        CnnIndicatorSeries, CryptoEtfSnapshot, CryptoFearAndGreedSeries, EconomicCalendarDetail,
         EconomicCalendarRange, EconomicCalendarSnapshot, EtfAsset, EtfAssetTable, EtfFlowRow,
-        FearAndGreedPoint, FearAndGreedSnapshot, LocalizedLabel, MarketIndexCategory,
+        FearAndGreedHistoryPoint, FearAndGreedSnapshot, LocalizedLabel, MarketIndexCategory,
         MarketIndexDefinition, MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem,
         NewsKind, NewsSource, PentagonPizzaIndexSnapshot, ShippingArea, ShippingPosition,
-        ShippingShip, ShippingUpdate, WalletChain, WalletSelection, WalletTransfer, XFeedEvent,
-        XMedia, XPost, XPostContent, XPostReference, XPostsBatch, XRepostedPost, XSelection,
-        XSelectionStatus, XTextSegment, XUserProfile, compare_wallet_selections,
+        ShippingShip, ShippingUpdate, UsStocksFearAndGreedSeries, WalletChain, WalletSelection,
+        WalletTransfer, XFeedEvent, XMedia, XPost, XPostContent, XPostReference, XPostsBatch,
+        XRepostedPost, XSelection, XSelectionStatus, XTextSegment, XUserProfile,
+        compare_wallet_selections,
     },
     error::{KytrixError, MutationUnknown},
     session::{
@@ -696,21 +698,74 @@ pub fn decode_economic_calendar_detail(
     })
 }
 
+fn decode_cnn_indicator_kind(kind: wire::CnnIndicatorKind) -> CnnIndicatorKind {
+    match kind {
+        wire::CnnIndicatorKind::MarketMomentumSp500 => CnnIndicatorKind::MarketMomentumSp500,
+        wire::CnnIndicatorKind::StockPriceStrength => CnnIndicatorKind::StockPriceStrength,
+        wire::CnnIndicatorKind::StockPriceBreadth => CnnIndicatorKind::StockPriceBreadth,
+        wire::CnnIndicatorKind::PutCallOptions => CnnIndicatorKind::PutCallOptions,
+        wire::CnnIndicatorKind::MarketVolatilityVix => CnnIndicatorKind::MarketVolatilityVix,
+        wire::CnnIndicatorKind::SafeHavenDemand => CnnIndicatorKind::SafeHavenDemand,
+        wire::CnnIndicatorKind::JunkBondDemand => CnnIndicatorKind::JunkBondDemand,
+    }
+}
+
+fn decode_fear_and_greed_history(
+    points: Vec<wire::FearAndGreedHistoryPoint>,
+) -> Vec<FearAndGreedHistoryPoint> {
+    points
+        .into_iter()
+        .map(|pt| FearAndGreedHistoryPoint {
+            date: decode_calendar_date(pt.date),
+            score_bps: pt.score_bps,
+        })
+        .collect()
+}
+
 pub fn decode_fear_and_greed(
     snapshot: wire::FearAndGreedSnapshot,
 ) -> Result<FearAndGreedSnapshot, KytrixError> {
-    let map_point = |pt: wire::FearAndGreedPoint| FearAndGreedPoint {
-        date: decode_calendar_date(pt.date),
-        score: pt.score,
+    let crypto = match snapshot.crypto {
+        Some(c) => Some(CryptoFearAndGreedSeries {
+            current_score_bps: c.current_score_bps,
+            history: decode_fear_and_greed_history(c.history),
+            updated_at_ms: decode_timestamp(c.updated_at_ms)?,
+        }),
+        None => None,
+    };
+    let us_stocks = match snapshot.us_stocks {
+        Some(us) => {
+            let mut indicators = Vec::with_capacity(us.indicators.len());
+            for ind in us.indicators {
+                let history = ind
+                    .history
+                    .into_iter()
+                    .map(|pt| CnnIndicatorPoint {
+                        date: decode_calendar_date(pt.date),
+                        value: pt.value,
+                        reference: pt.reference,
+                    })
+                    .collect();
+                indicators.push(CnnIndicatorSeries {
+                    kind: decode_cnn_indicator_kind(ind.kind),
+                    current_score_bps: ind.current_score_bps,
+                    latest_value: ind.latest_value,
+                    history,
+                    updated_at_ms: decode_timestamp(ind.updated_at_ms)?,
+                });
+            }
+            Some(UsStocksFearAndGreedSeries {
+                current_score_bps: us.current_score_bps,
+                history: decode_fear_and_greed_history(us.history),
+                indicators,
+                updated_at_ms: decode_timestamp(us.updated_at_ms)?,
+            })
+        }
+        None => None,
     };
     Ok(FearAndGreedSnapshot {
-        current: snapshot.current,
-        yesterday: snapshot.yesterday.map(map_point),
-        last_week: snapshot.last_week.map(map_point),
-        last_month: snapshot.last_month.map(map_point),
-        last_year: snapshot.last_year.map(map_point),
-        yearly_high: snapshot.yearly_high.map(map_point),
-        yearly_low: snapshot.yearly_low.map(map_point),
+        crypto,
+        us_stocks,
         updated_at_ms: decode_timestamp(snapshot.updated_at_ms)?,
     })
 }

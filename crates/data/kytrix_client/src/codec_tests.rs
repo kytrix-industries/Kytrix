@@ -1,9 +1,9 @@
 use data_core::{address::SolanaAddress, time::UnixMillis};
 use kytrix_model::{
     domains::{
-        CalendarCategory, CalendarDate, CalendarImportance, CalendarPolarity, EtfAsset, NewsEvent,
-        NewsKind, NewsSource, ShippingArea, WalletChain, XFeedEvent, XMedia, XPostReference,
-        XSelectionStatus,
+        CalendarCategory, CalendarDate, CalendarImportance, CalendarPolarity, CnnIndicatorKind,
+        EtfAsset, NewsEvent, NewsKind, NewsSource, ShippingArea, WalletChain, XFeedEvent, XMedia,
+        XPostReference, XSelectionStatus,
     },
     error::{KytrixError, MutationOutcome, MutationUnknown},
     session::{OAuthProvider, PlanCode},
@@ -862,34 +862,151 @@ fn domain_push_events_and_validation() {
     );
 
     let fg = decode_push_event(wire::PushEvent::FearAndGreed(wire::FearAndGreedSnapshot {
-        current: 55,
-        yesterday: Some(wire::FearAndGreedPoint {
-            date: wire::CalendarDate {
-                year: 2026,
-                month: 12,
-                day: 18,
-            },
-            score: 52,
+        crypto: Some(wire::CryptoFearAndGreedSeries {
+            current_score_bps: 5500,
+            history: vec![wire::FearAndGreedHistoryPoint {
+                date: wire::CalendarDate {
+                    year: 2026,
+                    month: 12,
+                    day: 18,
+                },
+                score_bps: 5200,
+            }],
+            updated_at_ms: 1_700_000_000_000,
         }),
-        last_week: None,
-        last_month: None,
-        last_year: None,
-        yearly_high: None,
-        yearly_low: None,
+        us_stocks: Some(wire::UsStocksFearAndGreedSeries {
+            current_score_bps: 4800,
+            history: vec![wire::FearAndGreedHistoryPoint {
+                date: wire::CalendarDate {
+                    year: 2026,
+                    month: 12,
+                    day: 18,
+                },
+                score_bps: 4700,
+            }],
+            indicators: vec![
+                wire::CnnIndicatorSeries {
+                    kind: wire::CnnIndicatorKind::MarketMomentumSp500,
+                    current_score_bps: 5100,
+                    latest_value: Some(5900.0),
+                    history: vec![wire::CnnIndicatorPoint {
+                        date: wire::CalendarDate {
+                            year: 2026,
+                            month: 12,
+                            day: 18,
+                        },
+                        value: 5900.0,
+                        reference: Some(5800.0),
+                    }],
+                    updated_at_ms: 1_700_000_000_000,
+                },
+                wire::CnnIndicatorSeries {
+                    kind: wire::CnnIndicatorKind::StockPriceStrength,
+                    current_score_bps: 4900,
+                    latest_value: Some(1.1),
+                    history: vec![],
+                    updated_at_ms: 1_700_000_000_000,
+                },
+                wire::CnnIndicatorSeries {
+                    kind: wire::CnnIndicatorKind::StockPriceBreadth,
+                    current_score_bps: 4700,
+                    latest_value: None,
+                    history: vec![],
+                    updated_at_ms: 1_700_000_000_000,
+                },
+                wire::CnnIndicatorSeries {
+                    kind: wire::CnnIndicatorKind::PutCallOptions,
+                    current_score_bps: 4300,
+                    latest_value: Some(0.9),
+                    history: vec![],
+                    updated_at_ms: 1_700_000_000_000,
+                },
+                wire::CnnIndicatorSeries {
+                    kind: wire::CnnIndicatorKind::MarketVolatilityVix,
+                    current_score_bps: 5200,
+                    latest_value: Some(18.5),
+                    history: vec![],
+                    updated_at_ms: 1_700_000_000_000,
+                },
+                wire::CnnIndicatorSeries {
+                    kind: wire::CnnIndicatorKind::SafeHavenDemand,
+                    current_score_bps: 4600,
+                    latest_value: Some(-0.5),
+                    history: vec![],
+                    updated_at_ms: 1_700_000_000_000,
+                },
+                wire::CnnIndicatorSeries {
+                    kind: wire::CnnIndicatorKind::JunkBondDemand,
+                    current_score_bps: 5300,
+                    latest_value: Some(1.8),
+                    history: vec![],
+                    updated_at_ms: 1_700_000_000_000,
+                },
+            ],
+            updated_at_ms: 1_700_000_000_000,
+        }),
         updated_at_ms: 1_700_000_000_000,
     }))
     .unwrap();
-    assert!(matches!(fg, DecodedPushEvent::FearAndGreed(_)));
+    let DecodedPushEvent::FearAndGreed(decoded_fg) = fg else {
+        panic!("expected fear and greed");
+    };
+    assert_eq!(decoded_fg.crypto.as_ref().unwrap().current_score_bps, 5500);
+    let us_fg = decoded_fg.us_stocks.as_ref().unwrap();
+    assert_eq!(us_fg.indicators.len(), 7);
+    assert_eq!(
+        us_fg.indicators.iter().map(|i| i.kind).collect::<Vec<_>>(),
+        CnnIndicatorKind::ALL
+    );
     assert!(
         decode_fear_and_greed(wire::FearAndGreedSnapshot {
-            current: 0,
-            yesterday: None,
-            last_week: None,
-            last_month: None,
-            last_year: None,
-            yearly_high: None,
-            yearly_low: None,
+            crypto: None,
+            us_stocks: None,
             updated_at_ms: -1,
+        })
+        .is_err()
+    );
+    assert!(
+        decode_fear_and_greed(wire::FearAndGreedSnapshot {
+            crypto: Some(wire::CryptoFearAndGreedSeries {
+                current_score_bps: 5000,
+                history: vec![],
+                updated_at_ms: -1,
+            }),
+            us_stocks: None,
+            updated_at_ms: 1_700_000_000_000,
+        })
+        .is_err()
+    );
+    assert!(
+        decode_fear_and_greed(wire::FearAndGreedSnapshot {
+            crypto: None,
+            us_stocks: Some(wire::UsStocksFearAndGreedSeries {
+                current_score_bps: 5000,
+                history: vec![],
+                indicators: vec![],
+                updated_at_ms: -1,
+            }),
+            updated_at_ms: 1_700_000_000_000,
+        })
+        .is_err()
+    );
+    assert!(
+        decode_fear_and_greed(wire::FearAndGreedSnapshot {
+            crypto: None,
+            us_stocks: Some(wire::UsStocksFearAndGreedSeries {
+                current_score_bps: 5000,
+                history: vec![],
+                indicators: vec![wire::CnnIndicatorSeries {
+                    kind: wire::CnnIndicatorKind::MarketMomentumSp500,
+                    current_score_bps: 5000,
+                    latest_value: None,
+                    history: vec![],
+                    updated_at_ms: -1,
+                }],
+                updated_at_ms: 1_700_000_000_000,
+            }),
+            updated_at_ms: 1_700_000_000_000,
         })
         .is_err()
     );

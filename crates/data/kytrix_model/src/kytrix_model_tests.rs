@@ -13,16 +13,18 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     domains::{
         CalendarCategory, CalendarDate, CalendarEvent, CalendarHistoryPoint, CalendarImportance,
-        CalendarMetricValue, CalendarPolarity, CryptoEtfSnapshot, DEFAULT_CALENDAR_HISTORY_LIMIT,
-        EconomicCalendarDetail, EconomicCalendarRange, EconomicCalendarSnapshot, EtfAsset,
-        EtfAssetTable, EtfFlowRow, FearAndGreedPoint, FearAndGreedSnapshot, LocalizedLabel,
-        MAX_CALENDAR_HISTORY_LIMIT, MAX_CALENDAR_RANGE_DAYS, MAX_X_SEARCH_PROFILES,
-        MAX_X_SELECTIONS, MarketIndexCategory, MarketIndexDefinition, MarketIndexQuote,
-        MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, NewsSource,
+        CalendarMetricValue, CalendarPolarity, CnnIndicatorKind, CnnIndicatorPoint,
+        CnnIndicatorSeries, CryptoEtfSnapshot, CryptoFearAndGreedSeries,
+        DEFAULT_CALENDAR_HISTORY_LIMIT, EconomicCalendarDetail, EconomicCalendarRange,
+        EconomicCalendarSnapshot, EtfAsset, EtfAssetTable, EtfFlowRow, FearAndGreedHistoryPoint,
+        FearAndGreedSnapshot, LocalizedLabel, MAX_CALENDAR_HISTORY_LIMIT, MAX_CALENDAR_RANGE_DAYS,
+        MAX_X_SEARCH_PROFILES, MAX_X_SELECTIONS, MarketIndexCategory, MarketIndexDefinition,
+        MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, NewsSource,
         PentagonPizzaIndexSnapshot, ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate,
-        WalletChain, WalletSelection, WalletTransfer, XFeedEvent, XMedia, XPost, XPostContent,
-        XPostReference, XPostsBatch, XRepostedPost, XSelection, XSelectionStatus, XTextSegment,
-        XUserProfile, compare_calendar_events, compare_wallet_selections,
+        UsStocksFearAndGreedSeries, WalletChain, WalletSelection, WalletTransfer, XFeedEvent,
+        XMedia, XPost, XPostContent, XPostReference, XPostsBatch, XRepostedPost, XSelection,
+        XSelectionStatus, XTextSegment, XUserProfile, compare_calendar_events,
+        compare_wallet_selections,
     },
     error::{KytrixError, MutationOutcome, MutationUnknown},
     memory::{InMemoryKytrixHub, InMemoryKytrixState},
@@ -591,18 +593,59 @@ fn domain_models_news_indices_etf_calendar_and_shipping() {
     assert_eq!(cal_detail.history.len(), 1);
     assert!(EconomicCalendarDetail::default().history.is_empty());
 
+    let mut kind_set = HashSet::new();
+    for (idx, kind) in CnnIndicatorKind::ALL.into_iter().enumerate() {
+        assert_eq!(kind.index(), idx);
+        let json = serde_json::to_string(&kind).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CnnIndicatorKind>(&json).unwrap(),
+            kind
+        );
+        assert!(kind_set.insert(kind));
+    }
+    assert_eq!(kind_set.len(), 7);
+    assert_eq!(
+        CnnIndicatorKind::default(),
+        CnnIndicatorKind::MarketMomentumSp500
+    );
+
     let fg = FearAndGreedSnapshot {
-        current: 70,
-        yesterday: Some(FearAndGreedPoint { date, score: 65 }),
-        last_week: None,
-        last_month: None,
-        last_year: None,
-        yearly_high: None,
-        yearly_low: None,
+        crypto: Some(CryptoFearAndGreedSeries {
+            current_score_bps: 7025,
+            history: vec![FearAndGreedHistoryPoint {
+                date,
+                score_bps: 6500,
+            }],
+            updated_at_ms: UnixMillis::ZERO,
+        }),
+        us_stocks: Some(UsStocksFearAndGreedSeries {
+            current_score_bps: 4850,
+            history: vec![FearAndGreedHistoryPoint {
+                date,
+                score_bps: 4600,
+            }],
+            indicators: vec![CnnIndicatorSeries {
+                kind: CnnIndicatorKind::MarketMomentumSp500,
+                current_score_bps: 5200,
+                latest_value: Some(5900.0),
+                history: vec![CnnIndicatorPoint {
+                    date,
+                    value: 5900.0,
+                    reference: Some(5750.0),
+                }],
+                updated_at_ms: UnixMillis::ZERO,
+            }],
+            updated_at_ms: UnixMillis::ZERO,
+        }),
         updated_at_ms: UnixMillis::ZERO,
     };
-    assert_eq!(FearAndGreedSnapshot::default().current, 0);
-    assert_eq!(fg.current, 70);
+    let default_fg = FearAndGreedSnapshot::default();
+    assert!(default_fg.crypto.is_none());
+    assert!(default_fg.us_stocks.is_none());
+    assert_eq!(CryptoFearAndGreedSeries::default().current_score_bps, 0);
+    assert_eq!(UsStocksFearAndGreedSeries::default().current_score_bps, 0);
+    assert_eq!(fg.crypto.as_ref().unwrap().current_score_bps, 7025);
+    assert_eq!(fg.us_stocks.as_ref().unwrap().indicators.len(), 1);
 
     let pizza = PentagonPizzaIndexSnapshot::default();
     assert_eq!(pizza.defcon_level, 0);
@@ -867,8 +910,13 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
             updated_at_ms: UnixMillis::new(200).unwrap(),
         }));
         st.fear_and_greed = Ok(Some(FearAndGreedSnapshot {
-            current: 55,
-            ..FearAndGreedSnapshot::default()
+            crypto: Some(CryptoFearAndGreedSeries {
+                current_score_bps: 5500,
+                history: Vec::new(),
+                updated_at_ms: UnixMillis::new(250).unwrap(),
+            }),
+            us_stocks: None,
+            updated_at_ms: UnixMillis::new(250).unwrap(),
         }));
         st.pizza = Ok(Some(PentagonPizzaIndexSnapshot {
             defcon_level: 3,
@@ -910,9 +958,45 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
     assert_eq!(
         block_on(fg_stream.recv()),
         Some(StreamEvent::Item(FearAndGreedSnapshot {
-            current: 55,
-            ..FearAndGreedSnapshot::default()
+            crypto: Some(CryptoFearAndGreedSeries {
+                current_score_bps: 5500,
+                history: Vec::new(),
+                updated_at_ms: UnixMillis::new(250).unwrap(),
+            }),
+            us_stocks: None,
+            updated_at_ms: UnixMillis::new(250).unwrap(),
         }))
+    );
+    let pushed_fg = FearAndGreedSnapshot {
+        crypto: Some(CryptoFearAndGreedSeries {
+            current_score_bps: 6100,
+            history: vec![FearAndGreedHistoryPoint {
+                date: CalendarDate::default(),
+                score_bps: 6100,
+            }],
+            updated_at_ms: UnixMillis::new(350).unwrap(),
+        }),
+        us_stocks: Some(UsStocksFearAndGreedSeries {
+            current_score_bps: 4200,
+            history: Vec::new(),
+            indicators: vec![CnnIndicatorSeries {
+                kind: CnnIndicatorKind::MarketVolatilityVix,
+                current_score_bps: 4100,
+                latest_value: Some(19.5),
+                history: Vec::new(),
+                updated_at_ms: UnixMillis::new(350).unwrap(),
+            }],
+            updated_at_ms: UnixMillis::new(350).unwrap(),
+        }),
+        updated_at_ms: UnixMillis::new(350).unwrap(),
+    };
+    {
+        let st = hub.state.read();
+        st.fear_and_greed_producers[0].try_push(pushed_fg.clone());
+    }
+    assert_eq!(
+        block_on(fg_stream.recv()),
+        Some(StreamEvent::Item(pushed_fg))
     );
     assert_eq!(
         block_on(pizza_stream.recv()),

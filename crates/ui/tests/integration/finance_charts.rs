@@ -9,7 +9,7 @@ use ui::{
     finance::{
         data_grid::{DataGrid, DataGridModel, DataGridRowKind, GridColumn},
         depth_bar::{DepthRow, DepthSide},
-        gauge::ArcGauge,
+        gauge::{ArcGauge, ArcGaugeState, DEFAULT_BAND_THRESHOLDS, band_index_for_score},
         numeric::NumericText,
         plot_frame::{
             PlotRect, PlotTooltipLine, PlotTooltipPlacement, compute_nice_scale,
@@ -159,22 +159,10 @@ fn data_grid_50k_arc_gauge_depth_row_numeric_text_and_treemap_pool() {
         );
         assert!(rows.len() <= 24);
 
-        let gauge = ArcGauge::new(
-            72,
-            "Health",
-            px(160.0),
-            px(100.0),
-            theme.palette.sentiment_scale,
-        )
-        .mount(&mut ctx, root);
-        let _small_gauge = ArcGauge::new(
-            120,
-            "Small",
-            px(40.0),
-            px(40.0),
-            theme.palette.sentiment_scale,
-        )
-        .mount(&mut ctx, root);
+        let gauge = ArcGauge::new(72.0, "Health", px(160.0), px(100.0))
+            .yesterday_score(Some(68.0))
+            .mount(&mut ctx, root);
+        let _small_gauge = ArcGauge::new(120.0, "Small", px(40.0), px(40.0)).mount(&mut ctx, root);
         let depth_bid = DepthRow::new("98,400.0", "1.25", "123K", 0.45, DepthSide::Bid)
             .flash(true)
             .mount_with(&mut ctx, root, || {});
@@ -240,7 +228,7 @@ fn data_grid_50k_arc_gauge_depth_row_numeric_text_and_treemap_pool() {
     let _ = app.step_window(wid, 16.0).expect("idle check");
     {
         let w = app.window_mut(wid).expect("w");
-        gauge.set_score(w, 85, "Health", &theme);
+        gauge.set_state(w, ArcGaugeState::new(85.0, "Health"), &theme);
         grid.sync_theme(w, &theme);
         pool.set_visible(w, false);
         pool.set_visible(w, true);
@@ -382,4 +370,246 @@ fn chart_candles_hollow_ohlc_discs_mesh_dash_and_active_glows() {
     let out = app.step_window(wid, 16.0).expect("chart render");
     assert!(out.render_stats.chart_triangles > 0);
     let _ = TessellatedChart::default();
+}
+
+#[test]
+fn arc_gauge_bands_yesterday_motion_and_resize() {
+    assert_eq!(band_index_for_score(0.0, DEFAULT_BAND_THRESHOLDS), 0);
+    assert_eq!(band_index_for_score(19.9, DEFAULT_BAND_THRESHOLDS), 0);
+    assert_eq!(band_index_for_score(20.0, DEFAULT_BAND_THRESHOLDS), 1);
+    assert_eq!(band_index_for_score(39.9, DEFAULT_BAND_THRESHOLDS), 1);
+    assert_eq!(band_index_for_score(40.0, DEFAULT_BAND_THRESHOLDS), 2);
+    assert_eq!(band_index_for_score(59.9, DEFAULT_BAND_THRESHOLDS), 2);
+    assert_eq!(band_index_for_score(60.0, DEFAULT_BAND_THRESHOLDS), 3);
+    assert_eq!(band_index_for_score(79.9, DEFAULT_BAND_THRESHOLDS), 3);
+    assert_eq!(band_index_for_score(80.0, DEFAULT_BAND_THRESHOLDS), 4);
+    assert_eq!(band_index_for_score(100.0, DEFAULT_BAND_THRESHOLDS), 4);
+    assert_eq!(band_index_for_score(f32::NAN, DEFAULT_BAND_THRESHOLDS), 0);
+
+    let cnn = [25, 45, 56, 76];
+    assert_eq!(band_index_for_score(24.9, cnn), 0);
+    assert_eq!(band_index_for_score(25.0, cnn), 1);
+    assert_eq!(band_index_for_score(45.0, cnn), 2);
+    assert_eq!(band_index_for_score(55.9, cnn), 2);
+    assert_eq!(band_index_for_score(56.0, cnn), 3);
+    assert_eq!(band_index_for_score(75.9, cnn), 3);
+    assert_eq!(band_index_for_score(76.0, cnn), 4);
+
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "gauge",
+            LogicalSize::new(px(360.0), px(260.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let mut theme = Theme::dark();
+
+    let (mut gauge, root, arc_id, needle_id, score_id, label_id) = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, theme.clone());
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let initial = ArcGaugeState::new(35.2, "Fear")
+            .yesterday_score(Some(52.0))
+            .band_thresholds(cnn);
+        let handle = ArcGauge::from_state(initial, px(220.0), px(140.0)).mount(&mut ctx, root);
+        let ids = (
+            handle.root(),
+            handle.arc_node(),
+            handle.needle_node(),
+            handle.score_node(),
+            handle.label_node(),
+        );
+        (handle, ids.0, ids.1, ids.2, ids.3, ids.4)
+    };
+
+    assert_eq!(gauge.width(), px(220.0));
+    assert_eq!(gauge.height(), px(140.0));
+    assert_eq!(gauge.state().band_thresholds, cnn);
+    assert_eq!(gauge.state().yesterday_score, Some(52.0));
+
+    let _ = app.step_window(wid, 16.0).expect("initial gauge frame");
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        let same = ArcGaugeState::new(35.2, "Fear")
+            .yesterday_score(Some(52.0))
+            .band_thresholds(cnn);
+        assert!(!gauge.set_state(w, same, &theme));
+        assert!(!gauge.set_size(w, px(220.0), px(140.0), &theme));
+
+        let updated = ArcGaugeState::new(82.4, "Extreme Greed")
+            .yesterday_score(Some(71.0))
+            .band_thresholds(DEFAULT_BAND_THRESHOLDS);
+        assert!(gauge.set_state(w, updated, &theme));
+        assert_eq!(gauge.arc_node(), arc_id);
+        assert_eq!(gauge.needle_node(), needle_id);
+        assert_eq!(gauge.score_node(), score_id);
+        assert_eq!(gauge.label_node(), label_id);
+        assert_eq!(w.text(score_id), Some("82"));
+        assert_eq!(w.text(label_id), Some("Extreme Greed"));
+    }
+
+    let _ = app.step_window(wid, 16.0).expect("mid animation");
+    let mid_rot = app
+        .window(wid)
+        .expect("w")
+        .node_motion(needle_id)
+        .rotate_rad;
+    let _ = app.step_window(wid, 300.0).expect("end animation");
+    let end_rot = app
+        .window(wid)
+        .expect("w")
+        .node_motion(needle_id)
+        .rotate_rad;
+    assert!(end_rot >= mid_rot);
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        std::sync::Arc::make_mut(&mut theme).config.reduce_motion = true;
+        let snapped = ArcGaugeState::new(12.0, "Extreme Fear").band_thresholds([80, 10, 90, 95]);
+        assert!(gauge.set_state(w, snapped, &theme));
+        let rot = w.node_motion(needle_id).rotate_rad;
+        assert!((rot - std::f32::consts::PI * 0.12).abs() < 1e-4);
+        assert_eq!(gauge.state().band_thresholds, [80, 80, 90, 95]);
+
+        assert!(gauge.set_size(w, px(280.0), px(170.0), &theme));
+        assert_eq!(gauge.width(), px(280.0));
+        assert_eq!(gauge.height(), px(170.0));
+
+        assert!(gauge.set_size(w, px(-5.0), px(f32::NAN), &theme));
+        assert_eq!(gauge.width(), px(0.0));
+        assert_eq!(gauge.height(), px(0.0));
+
+        let mut recolored = theme.clone();
+        let recolored_mut = std::sync::Arc::make_mut(&mut recolored);
+        recolored_mut.palette.text_primary = Color::hex(0xFFFFFF);
+        recolored_mut.palette.sentiment_scale[0] = Color::hex(0xFF0000);
+        assert!(gauge.set_size(w, gauge.width(), gauge.height(), &recolored));
+        assert!(
+            gauge.set_state(
+                w,
+                ArcGaugeState::new(12.0, "Extreme Fear")
+                    .band_thresholds([80, 80, 90, 95])
+                    .yesterday_score(None),
+                &theme,
+            )
+        );
+
+        w.remove_node(root);
+        assert!(!gauge.set_state(w, ArcGaugeState::new(50.0, "Neutral"), &theme));
+        assert!(!gauge.set_size(w, px(200.0), px(120.0), &theme));
+    }
+}
+
+#[test]
+fn arc_gauge_extreme_inputs_tiny_resize_and_reduce_motion_toggle() {
+    assert_eq!(band_index_for_score(-5.0, DEFAULT_BAND_THRESHOLDS), 0);
+    assert_eq!(band_index_for_score(105.0, DEFAULT_BAND_THRESHOLDS), 4);
+    assert_eq!(
+        band_index_for_score(f32::INFINITY, DEFAULT_BAND_THRESHOLDS),
+        0
+    );
+    assert_eq!(band_index_for_score(0.0, [0, 0, 0, 0]), 4);
+    assert_eq!(band_index_for_score(100.0, [100, 100, 100, 100]), 4);
+    assert_eq!(band_index_for_score(20.0, [20, 21, 60, 80]), 1);
+
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "gauge-edge",
+            LogicalSize::new(px(360.0), px(260.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let mut theme = Theme::dark();
+
+    let mut gauge = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, theme.clone());
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let raw_state = ArcGaugeState {
+            score: f32::NAN,
+            label: "Edge".into(),
+            yesterday_score: Some(150.0),
+            band_thresholds: [0, 0, 0, 0],
+        };
+        let handle = ArcGauge::from_state(raw_state, px(0.0), px(0.0)).mount(&mut ctx, root);
+        assert_eq!(handle.state().score, 0.0);
+        assert_eq!(handle.state().yesterday_score, Some(100.0));
+        assert_eq!(handle.state().band_thresholds, [0, 0, 0, 0]);
+        assert_eq!(w.text(handle.score_node()), Some("0"));
+        handle
+    };
+    let _ = app.step_window(wid, 16.0).expect("zero size step");
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(gauge.set_state(
+            w,
+            ArcGaugeState {
+                score: 105.0,
+                label: "High".into(),
+                yesterday_score: Some(-10.0),
+                band_thresholds: [255, 255, 255, 255],
+            },
+            &theme,
+        ));
+        assert_eq!(gauge.state().score, 100.0);
+        assert_eq!(gauge.state().yesterday_score, Some(0.0));
+        assert_eq!(gauge.state().band_thresholds, [100, 100, 100, 100]);
+        assert_eq!(w.text(gauge.score_node()), Some("100"));
+
+        assert!(gauge.set_size(w, px(95.9), px(71.9), &theme));
+        assert!(gauge.set_size(w, px(176.0), px(116.0), &theme));
+        assert!(gauge.set_state(
+            w,
+            ArcGaugeState::new(-5.0, "Neg").band_thresholds([20, 21, 60, 80]),
+            &theme,
+        ));
+        assert_eq!(gauge.state().score, 0.0);
+        assert_eq!(w.text(gauge.score_node()), Some("0"));
+    }
+
+    let _ = app.step_window(wid, 16.0).expect("anim start");
+    {
+        let w = app.window_mut(wid).expect("w");
+        std::sync::Arc::make_mut(&mut theme).config.reduce_motion = true;
+        assert!(gauge.set_state(
+            w,
+            ArcGaugeState::new(75.0, "Greed").band_thresholds([20, 40, 60, 80]),
+            &theme,
+        ));
+        let target_rot = std::f32::consts::PI * 0.75;
+        let rot_now = w.node_motion(gauge.needle_node()).rotate_rad;
+        assert!((rot_now - target_rot).abs() < 1e-4);
+    }
+    let _ = app.step_window(wid, 100.0).expect("after snap");
+    let rot_after = app
+        .window(wid)
+        .expect("w")
+        .node_motion(gauge.needle_node())
+        .rotate_rad;
+    assert!((rot_after - std::f32::consts::PI * 0.75).abs() < 1e-4);
+
+    let custom_bands = [
+        theme.palette.success,
+        theme.palette.severity_scale[0],
+        theme.palette.severity_scale[1],
+        theme.palette.severity_scale[2],
+        theme.palette.severity_scale[3],
+    ];
+    let mut custom_gauge = {
+        let w = app.window_mut(wid).expect("w");
+        let root = w.root();
+        let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
+        ArcGauge::new(10.0, "Low Risk", px(140.0), px(90.0))
+            .band_colors(custom_bands)
+            .mount(&mut ctx, root)
+    };
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(custom_gauge.set_state(w, ArcGaugeState::new(88.0, "High Risk"), &theme));
+        assert_eq!(w.text(custom_gauge.score_node()), Some("88"));
+    }
 }

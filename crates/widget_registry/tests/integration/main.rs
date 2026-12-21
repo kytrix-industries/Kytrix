@@ -71,6 +71,7 @@ fn catalogue_registers_all_23_active_widgets_and_matches_crates_on_disk() {
         let expected_schema = if matches!(
             desc.id.as_str(),
             "kytrix.economic_calendar"
+                | "kytrix.fear_and_greed"
                 | "kytrix.hyperliquid_wallet"
                 | "kytrix.news"
                 | "kytrix.x_feed"

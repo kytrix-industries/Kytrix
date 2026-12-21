@@ -16,7 +16,7 @@ use kytrix_client::{
         schema as wire,
     },
     ws::{
-        codec::{decode_economic_calendar, decode_economic_calendar_detail},
+        codec::{decode_economic_calendar, decode_economic_calendar_detail, decode_fear_and_greed},
         replay_cache::ReplayCache,
     },
 };
@@ -504,6 +504,78 @@ fn make_wire_calendar_detail_60() -> wire::EconomicCalendarDetail {
     }
 }
 
+fn make_wire_fear_and_greed_dual_market() -> wire::FearAndGreedSnapshot {
+    let base_day = 18_000i64;
+    let date_at = |offset: usize| -> wire::CalendarDate {
+        let total = base_day + offset as i64;
+        let year = 1970 + (total / 365) as i16;
+        let rem = (total % 365) as u32;
+        let month = ((rem / 28) % 12 + 1) as u8;
+        let day = ((rem % 28) + 1) as u8;
+        wire::CalendarDate { year, month, day }
+    };
+    let crypto_history = (0..1_500usize)
+        .map(|i| wire::FearAndGreedHistoryPoint {
+            date: date_at(i),
+            score_bps: ((i * 37) % 10_001) as u16,
+        })
+        .collect();
+    let us_history = (0..3_000usize)
+        .map(|i| wire::FearAndGreedHistoryPoint {
+            date: date_at(i),
+            score_bps: ((i * 53) % 10_001) as u16,
+        })
+        .collect();
+    let all_kinds = [
+        wire::CnnIndicatorKind::MarketMomentumSp500,
+        wire::CnnIndicatorKind::StockPriceStrength,
+        wire::CnnIndicatorKind::StockPriceBreadth,
+        wire::CnnIndicatorKind::PutCallOptions,
+        wire::CnnIndicatorKind::MarketVolatilityVix,
+        wire::CnnIndicatorKind::SafeHavenDemand,
+        wire::CnnIndicatorKind::JunkBondDemand,
+    ];
+    let indicators = all_kinds
+        .into_iter()
+        .enumerate()
+        .map(|(k_idx, kind)| {
+            let has_ref = matches!(
+                kind,
+                wire::CnnIndicatorKind::MarketMomentumSp500
+                    | wire::CnnIndicatorKind::MarketVolatilityVix
+            );
+            let history = (0..260usize)
+                .map(|i| wire::CnnIndicatorPoint {
+                    date: date_at(i),
+                    value: 10.0 + (k_idx as f64) + (i as f64) * 0.25,
+                    reference: has_ref.then_some(9.5 + (k_idx as f64) + (i as f64) * 0.22),
+                })
+                .collect();
+            wire::CnnIndicatorSeries {
+                kind,
+                current_score_bps: 4_500 + (k_idx as u16) * 200,
+                latest_value: Some(42.5 + k_idx as f64),
+                history,
+                updated_at_ms: 1_750_000_000_000,
+            }
+        })
+        .collect();
+    wire::FearAndGreedSnapshot {
+        crypto: Some(wire::CryptoFearAndGreedSeries {
+            current_score_bps: 6_425,
+            history: crypto_history,
+            updated_at_ms: 1_750_000_000_000,
+        }),
+        us_stocks: Some(wire::UsStocksFearAndGreedSeries {
+            current_score_bps: 4_850,
+            history: us_history,
+            indicators,
+            updated_at_ms: 1_750_000_000_000,
+        }),
+        updated_at_ms: 1_750_000_000_000,
+    }
+}
+
 fn main() {
     PerfSuite::spin_warmup_cpu();
     let mut suite = PerfSuite::new();
@@ -724,6 +796,31 @@ fn main() {
                 panic!("expected calendar detail");
             };
             let model = decode_economic_calendar_detail(detail).unwrap();
+            black_box(model);
+        },
+    );
+
+    let fng_dual_frame = wire::ServerFrame::Push(wire::PushEvent::FearAndGreed(
+        make_wire_fear_and_greed_dual_market(),
+    ));
+    let fng_dual_bytes = encode_server_frame_into(&fng_dual_frame, &mut prep_buf);
+    assert!(
+        fng_dual_bytes.len() <= 131_072,
+        "fear and greed wire size {} exceeds 131072",
+        fng_dual_bytes.len()
+    );
+    suite.measure_batched_us(
+        "kytrix_wire_decode_fear_and_greed_dual_market_us",
+        16,
+        32,
+        2_000.0,
+        || {
+            let decoded =
+                decode_server_frame_with(black_box(&fng_dual_bytes), &mut dec_buf).unwrap();
+            let wire::ServerFrame::Push(wire::PushEvent::FearAndGreed(snap)) = decoded else {
+                panic!("expected fear and greed snapshot");
+            };
+            let model = decode_fear_and_greed(snap).unwrap();
             black_box(model);
         },
     );

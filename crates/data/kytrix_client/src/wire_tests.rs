@@ -8,30 +8,34 @@ use crate::wire::{
     schema::{
         AccountIdentity, CalendarCategory, CalendarDate, CalendarEvent, CalendarHistoryPoint,
         CalendarImportance, CalendarMetricValue, CalendarPolarity, ClientFrame, ClientRequest,
-        CryptoEtfSnapshot, DisconnectReason, EconomicCalendarDetail, EconomicCalendarRange,
+        CnnIndicatorKind, CnnIndicatorPoint, CnnIndicatorSeries, CryptoEtfSnapshot,
+        CryptoFearAndGreedSeries, DisconnectReason, EconomicCalendarDetail, EconomicCalendarRange,
         EconomicCalendarSnapshot, ErrorCode, EtfAsset, EtfAssetTable, EtfFlowRow,
-        FearAndGreedPoint, FearAndGreedSnapshot, LinkedIdentity, LocalizedLabel,
+        FearAndGreedHistoryPoint, FearAndGreedSnapshot, LinkedIdentity, LocalizedLabel,
         MAX_AMOUNT_STR_LEN, MAX_AUTH_TOKEN_LEN, MAX_CALENDAR_COUNTRY_LEN,
         MAX_CALENDAR_CURRENCY_LEN, MAX_CALENDAR_DESC_LEN, MAX_CALENDAR_EVENTS,
         MAX_CALENDAR_HISTORY_LIMIT, MAX_CALENDAR_ID_LEN, MAX_CALENDAR_METRIC_LEN,
         MAX_CALENDAR_NAME_LEN, MAX_CALENDAR_REF_LEN, MAX_CALENDAR_SOURCE_LEN,
-        MAX_CALENDAR_UNIT_LEN, MAX_CLIENT_WS_FRAME_BYTES, MAX_DISPLAY_HANDLE_LEN,
-        MAX_DISPLAY_NAME_LEN, MAX_ETF_ASSETS, MAX_ETF_ROWS, MAX_ETF_TICKERS, MAX_EVENT_ID_LEN,
-        MAX_INDEX_CATEGORIES, MAX_INDEX_DEFINITIONS, MAX_LINKED_IDENTITIES, MAX_NEWS_CHANNEL_LEN,
-        MAX_NEWS_CONTENT_LEN, MAX_NEWS_ID_LEN, MAX_NEWS_SNAPSHOT, MAX_NEWS_TITLE_LEN,
-        MAX_NONCE_LEN, MAX_SERVER_WS_FRAME_BYTES, MAX_SHIPPING_HEADING_DEG, MAX_SHIPPING_POSITIONS,
-        MAX_SHIPPING_REMOVED, MAX_SHIPPING_SHIPS, MAX_SUBSCRIPTION_TOPICS, MAX_TOKEN_SYMBOL_LEN,
-        MAX_TOPIC_CODE_LEN, MAX_TX_HASH_LEN, MAX_URL_LEN, MAX_USER_ID_LEN, MAX_WALLET_ADDRESS_LEN,
-        MAX_WALLET_SELECTIONS, MAX_X_DESCRIPTION_LEN, MAX_X_MEDIA_DIMENSION, MAX_X_MEDIA_ITEMS,
-        MAX_X_MEDIA_PIXELS, MAX_X_POSTS, MAX_X_POSTS_LIMIT, MAX_X_PROFILES, MAX_X_SEARCH_QUERY_LEN,
-        MAX_X_SELECTIONS, MAX_X_TEXT_SEGMENTS, MAX_X_USERNAME_LEN, MarketIndexCategory,
-        MarketIndexDefinition, MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem,
-        NewsKind, NewsSource, OAuthProvider, PentagonPizzaIndexSnapshot, PlanCode, PlanFeatures,
-        PushEvent, RejectedTopic, ResponsePayload, ServerFrame, SessionState, ShippingArea,
-        ShippingPosition, ShippingShip, ShippingUpdate, Topic, WalletChain, WalletSelection,
-        WalletTransfer, WireError, XFeedEvent, XMedia, XPost, XPostContent, XPostReference,
-        XPostsBatch, XRepostedPost, XSelection, XSelectionStatus, XTextSegment, XUserProfile,
-        is_valid_calendar_date, validate_server_frame_bounds,
+        MAX_CALENDAR_UNIT_LEN, MAX_CLIENT_WS_FRAME_BYTES, MAX_CNN_INDICATOR_POINTS,
+        MAX_CNN_INDICATORS, MAX_DISPLAY_HANDLE_LEN, MAX_DISPLAY_NAME_LEN, MAX_ETF_ASSETS,
+        MAX_ETF_ROWS, MAX_ETF_TICKERS, MAX_EVENT_ID_LEN, MAX_FEAR_AND_GREED_HISTORY_POINTS,
+        MAX_FEAR_AND_GREED_SCORE_BPS, MAX_INDEX_CATEGORIES, MAX_INDEX_DEFINITIONS,
+        MAX_LINKED_IDENTITIES, MAX_NEWS_CHANNEL_LEN, MAX_NEWS_CONTENT_LEN, MAX_NEWS_ID_LEN,
+        MAX_NEWS_SNAPSHOT, MAX_NEWS_TITLE_LEN, MAX_NONCE_LEN, MAX_SERVER_WS_FRAME_BYTES,
+        MAX_SHIPPING_HEADING_DEG, MAX_SHIPPING_POSITIONS, MAX_SHIPPING_REMOVED, MAX_SHIPPING_SHIPS,
+        MAX_SUBSCRIPTION_TOPICS, MAX_TOKEN_SYMBOL_LEN, MAX_TOPIC_CODE_LEN, MAX_TX_HASH_LEN,
+        MAX_URL_LEN, MAX_USER_ID_LEN, MAX_WALLET_ADDRESS_LEN, MAX_WALLET_SELECTIONS,
+        MAX_X_DESCRIPTION_LEN, MAX_X_MEDIA_DIMENSION, MAX_X_MEDIA_ITEMS, MAX_X_MEDIA_PIXELS,
+        MAX_X_POSTS, MAX_X_POSTS_LIMIT, MAX_X_PROFILES, MAX_X_SEARCH_QUERY_LEN, MAX_X_SELECTIONS,
+        MAX_X_TEXT_SEGMENTS, MAX_X_USERNAME_LEN, MarketIndexCategory, MarketIndexDefinition,
+        MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, NewsSource,
+        OAuthProvider, PentagonPizzaIndexSnapshot, PlanCode, PlanFeatures, PushEvent,
+        RejectedTopic, ResponsePayload, ServerFrame, SessionState, ShippingArea, ShippingPosition,
+        ShippingShip, ShippingUpdate, Topic, UsStocksFearAndGreedSeries, WalletChain,
+        WalletSelection, WalletTransfer, WireError, XFeedEvent, XMedia, XPost, XPostContent,
+        XPostReference, XPostsBatch, XRepostedPost, XSelection, XSelectionStatus, XTextSegment,
+        XUserProfile, is_valid_calendar_date, validate_fear_and_greed_snapshot,
+        validate_server_frame_bounds,
     },
 };
 
@@ -1410,42 +1414,364 @@ fn push_event_bounds_cover_all_ten_domains() {
         Err(WireError::LimitExceeded("history"))
     );
 
-    assert_eq!(
+    let valid_fng_date = CalendarDate {
+        year: 2026,
+        month: 12,
+        day: 18,
+    };
+    let valid_fng_pt = FearAndGreedHistoryPoint {
+        date: valid_fng_date,
+        score_bps: 5_000,
+    };
+    let valid_cnn_ind = |kind: CnnIndicatorKind| CnnIndicatorSeries {
+        kind,
+        current_score_bps: 5_100,
+        latest_value: Some(12.5),
+        history: vec![CnnIndicatorPoint {
+            date: valid_fng_date,
+            value: 12.5,
+            reference: Some(11.0),
+        }],
+        updated_at_ms: 1,
+    };
+    let valid_crypto = || CryptoFearAndGreedSeries {
+        current_score_bps: 5_000,
+        history: vec![valid_fng_pt],
+        updated_at_ms: 1,
+    };
+    let valid_us = || UsStocksFearAndGreedSeries {
+        current_score_bps: 5_000,
+        history: vec![valid_fng_pt],
+        indicators: vec![valid_cnn_ind(CnnIndicatorKind::MarketMomentumSp500)],
+        updated_at_ms: 1,
+    };
+
+    assert!(
         validate_server_frame_bounds(&ServerFrame::Push(PushEvent::FearAndGreed(
             FearAndGreedSnapshot {
-                current: 101,
-                yesterday: None,
-                last_week: None,
-                last_month: None,
-                last_year: None,
-                yearly_high: None,
-                yearly_low: None,
+                crypto: None,
+                us_stocks: None,
                 updated_at_ms: 1,
             }
-        ))),
-        Err(WireError::InvalidField("current"))
+        )))
+        .is_ok()
     );
     assert_eq!(
         validate_server_frame_bounds(&ServerFrame::Push(PushEvent::FearAndGreed(
             FearAndGreedSnapshot {
-                current: 50,
-                yesterday: Some(FearAndGreedPoint {
-                    date: CalendarDate {
-                        year: 2026,
-                        month: 12,
-                        day: 18,
-                    },
-                    score: 101,
+                crypto: Some(CryptoFearAndGreedSeries {
+                    current_score_bps: MAX_FEAR_AND_GREED_SCORE_BPS + 1,
+                    ..valid_crypto()
                 }),
-                last_week: None,
-                last_month: None,
-                last_year: None,
-                yearly_high: None,
-                yearly_low: None,
+                us_stocks: None,
                 updated_at_ms: 1,
             }
         ))),
-        Err(WireError::InvalidField("score"))
+        Err(WireError::InvalidField("current_score_bps"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::FearAndGreed(
+            FearAndGreedSnapshot {
+                crypto: Some(CryptoFearAndGreedSeries {
+                    updated_at_ms: 0,
+                    ..valid_crypto()
+                }),
+                us_stocks: None,
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::InvalidField("updated_at_ms"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::FearAndGreed(
+            FearAndGreedSnapshot {
+                crypto: Some(CryptoFearAndGreedSeries {
+                    history: vec![valid_fng_pt; MAX_FEAR_AND_GREED_HISTORY_POINTS + 1],
+                    ..valid_crypto()
+                }),
+                us_stocks: None,
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::LimitExceeded("history"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::FearAndGreed(
+            FearAndGreedSnapshot {
+                crypto: Some(CryptoFearAndGreedSeries {
+                    history: vec![FearAndGreedHistoryPoint {
+                        date: CalendarDate {
+                            year: 2026,
+                            month: 2,
+                            day: 29,
+                        },
+                        score_bps: 5_000,
+                    }],
+                    ..valid_crypto()
+                }),
+                us_stocks: None,
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::InvalidField("date"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::FearAndGreed(
+            FearAndGreedSnapshot {
+                crypto: Some(CryptoFearAndGreedSeries {
+                    history: vec![FearAndGreedHistoryPoint {
+                        date: valid_fng_date,
+                        score_bps: MAX_FEAR_AND_GREED_SCORE_BPS + 1,
+                    }],
+                    ..valid_crypto()
+                }),
+                us_stocks: None,
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::InvalidField("score_bps"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::FearAndGreed(
+            FearAndGreedSnapshot {
+                crypto: None,
+                us_stocks: Some(UsStocksFearAndGreedSeries {
+                    current_score_bps: MAX_FEAR_AND_GREED_SCORE_BPS + 1,
+                    ..valid_us()
+                }),
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::InvalidField("current_score_bps"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::FearAndGreed(
+            FearAndGreedSnapshot {
+                crypto: None,
+                us_stocks: Some(UsStocksFearAndGreedSeries {
+                    updated_at_ms: 0,
+                    ..valid_us()
+                }),
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::InvalidField("updated_at_ms"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::FearAndGreed(
+            FearAndGreedSnapshot {
+                crypto: None,
+                us_stocks: Some(UsStocksFearAndGreedSeries {
+                    history: vec![valid_fng_pt; MAX_FEAR_AND_GREED_HISTORY_POINTS + 1],
+                    ..valid_us()
+                }),
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::LimitExceeded("history"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::FearAndGreed(
+            FearAndGreedSnapshot {
+                crypto: None,
+                us_stocks: Some(UsStocksFearAndGreedSeries {
+                    history: vec![FearAndGreedHistoryPoint {
+                        date: CalendarDate {
+                            year: 2026,
+                            month: 2,
+                            day: 29,
+                        },
+                        score_bps: 5_000,
+                    }],
+                    ..valid_us()
+                }),
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::InvalidField("date"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::FearAndGreed(
+            FearAndGreedSnapshot {
+                crypto: None,
+                us_stocks: Some(UsStocksFearAndGreedSeries {
+                    history: vec![FearAndGreedHistoryPoint {
+                        date: valid_fng_date,
+                        score_bps: MAX_FEAR_AND_GREED_SCORE_BPS + 1,
+                    }],
+                    ..valid_us()
+                }),
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::InvalidField("score_bps"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::FearAndGreed(
+            FearAndGreedSnapshot {
+                crypto: None,
+                us_stocks: Some(UsStocksFearAndGreedSeries {
+                    indicators: vec![
+                        valid_cnn_ind(CnnIndicatorKind::MarketMomentumSp500);
+                        MAX_CNN_INDICATORS + 1
+                    ],
+                    ..valid_us()
+                }),
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::LimitExceeded("indicators"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::FearAndGreed(
+            FearAndGreedSnapshot {
+                crypto: None,
+                us_stocks: Some(UsStocksFearAndGreedSeries {
+                    indicators: vec![
+                        valid_cnn_ind(CnnIndicatorKind::PutCallOptions),
+                        valid_cnn_ind(CnnIndicatorKind::PutCallOptions),
+                    ],
+                    ..valid_us()
+                }),
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::InvalidField("kind"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::FearAndGreed(
+            FearAndGreedSnapshot {
+                crypto: None,
+                us_stocks: Some(UsStocksFearAndGreedSeries {
+                    indicators: vec![CnnIndicatorSeries {
+                        current_score_bps: MAX_FEAR_AND_GREED_SCORE_BPS + 1,
+                        ..valid_cnn_ind(CnnIndicatorKind::MarketMomentumSp500)
+                    }],
+                    ..valid_us()
+                }),
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::InvalidField("current_score_bps"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::FearAndGreed(
+            FearAndGreedSnapshot {
+                crypto: None,
+                us_stocks: Some(UsStocksFearAndGreedSeries {
+                    indicators: vec![CnnIndicatorSeries {
+                        latest_value: Some(f64::NAN),
+                        ..valid_cnn_ind(CnnIndicatorKind::MarketMomentumSp500)
+                    }],
+                    ..valid_us()
+                }),
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::InvalidField("latest_value"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::FearAndGreed(
+            FearAndGreedSnapshot {
+                crypto: None,
+                us_stocks: Some(UsStocksFearAndGreedSeries {
+                    indicators: vec![CnnIndicatorSeries {
+                        history: vec![
+                            CnnIndicatorPoint {
+                                date: valid_fng_date,
+                                value: 1.0,
+                                reference: None,
+                            };
+                            MAX_CNN_INDICATOR_POINTS + 1
+                        ],
+                        ..valid_cnn_ind(CnnIndicatorKind::MarketMomentumSp500)
+                    }],
+                    ..valid_us()
+                }),
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::LimitExceeded("history"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::FearAndGreed(
+            FearAndGreedSnapshot {
+                crypto: None,
+                us_stocks: Some(UsStocksFearAndGreedSeries {
+                    indicators: vec![CnnIndicatorSeries {
+                        updated_at_ms: 0,
+                        ..valid_cnn_ind(CnnIndicatorKind::MarketMomentumSp500)
+                    }],
+                    ..valid_us()
+                }),
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::InvalidField("updated_at_ms"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::FearAndGreed(
+            FearAndGreedSnapshot {
+                crypto: None,
+                us_stocks: Some(UsStocksFearAndGreedSeries {
+                    indicators: vec![CnnIndicatorSeries {
+                        history: vec![CnnIndicatorPoint {
+                            date: CalendarDate {
+                                year: 2026,
+                                month: 13,
+                                day: 1,
+                            },
+                            value: 1.0,
+                            reference: None,
+                        }],
+                        ..valid_cnn_ind(CnnIndicatorKind::MarketMomentumSp500)
+                    }],
+                    ..valid_us()
+                }),
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::InvalidField("date"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::FearAndGreed(
+            FearAndGreedSnapshot {
+                crypto: None,
+                us_stocks: Some(UsStocksFearAndGreedSeries {
+                    indicators: vec![CnnIndicatorSeries {
+                        history: vec![CnnIndicatorPoint {
+                            date: valid_fng_date,
+                            value: f64::INFINITY,
+                            reference: None,
+                        }],
+                        ..valid_cnn_ind(CnnIndicatorKind::MarketMomentumSp500)
+                    }],
+                    ..valid_us()
+                }),
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::InvalidField("value"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::FearAndGreed(
+            FearAndGreedSnapshot {
+                crypto: None,
+                us_stocks: Some(UsStocksFearAndGreedSeries {
+                    indicators: vec![CnnIndicatorSeries {
+                        history: vec![CnnIndicatorPoint {
+                            date: valid_fng_date,
+                            value: 1.0,
+                            reference: Some(f64::NEG_INFINITY),
+                        }],
+                        ..valid_cnn_ind(CnnIndicatorKind::MarketMomentumSp500)
+                    }],
+                    ..valid_us()
+                }),
+                updated_at_ms: 1,
+            }
+        ))),
+        Err(WireError::InvalidField("reference"))
     );
 
     assert_eq!(
@@ -2008,13 +2334,8 @@ fn push_event_bounds_cover_all_ten_domains() {
     assert_eq!(
         validate_server_frame_bounds(&ServerFrame::Push(PushEvent::FearAndGreed(
             FearAndGreedSnapshot {
-                current: 50,
-                yesterday: None,
-                last_week: None,
-                last_month: None,
-                last_year: None,
-                yearly_high: None,
-                yearly_low: None,
+                crypto: None,
+                us_stocks: None,
                 updated_at_ms: 0,
             }
         ))),
@@ -2375,22 +2696,44 @@ fn push_event_bounds_cover_all_ten_domains() {
         series_id: Some("ser-1".to_owned()),
         history_limit: Some(36),
     });
-    assert_truncated_prefixes(&FearAndGreedPoint {
+    assert_truncated_prefixes(&FearAndGreedHistoryPoint {
         date: CalendarDate {
             year: 2026,
             month: 12,
             day: 19,
         },
-        score: 50,
+        score_bps: 5_000,
+    });
+    assert_truncated_prefixes(&CryptoFearAndGreedSeries {
+        current_score_bps: 5_000,
+        history: vec![],
+        updated_at_ms: 1,
+    });
+    assert_truncated_prefixes(&CnnIndicatorPoint {
+        date: CalendarDate {
+            year: 2026,
+            month: 12,
+            day: 19,
+        },
+        value: 1.5,
+        reference: Some(1.0),
+    });
+    assert_truncated_prefixes(&CnnIndicatorSeries {
+        kind: CnnIndicatorKind::MarketMomentumSp500,
+        current_score_bps: 5_000,
+        latest_value: Some(1.5),
+        history: vec![],
+        updated_at_ms: 1,
+    });
+    assert_truncated_prefixes(&UsStocksFearAndGreedSeries {
+        current_score_bps: 5_000,
+        history: vec![],
+        indicators: vec![],
+        updated_at_ms: 1,
     });
     assert_truncated_prefixes(&FearAndGreedSnapshot {
-        current: 50,
-        yesterday: None,
-        last_week: None,
-        last_month: None,
-        last_year: None,
-        yearly_high: None,
-        yearly_low: None,
+        crypto: None,
+        us_stocks: None,
         updated_at_ms: 1,
     });
     assert_truncated_prefixes(&PentagonPizzaIndexSnapshot {
@@ -2488,6 +2831,7 @@ fn push_event_bounds_cover_all_ten_domains() {
     assert!(buf.decode::<CalendarCategory>(&[]).is_err());
     assert!(buf.decode::<CalendarPolarity>(&[]).is_err());
     assert!(buf.decode::<XSelectionStatus>(&[]).is_err());
+    assert!(buf.decode::<CnnIndicatorKind>(&[]).is_err());
 }
 
 proptest! {
@@ -2537,23 +2881,71 @@ proptest! {
     }
 
     #[test]
-    fn fear_and_greed_bounds_match_contract(score in 0u8..=150u8, month in 0u8..=15u8, day in 0u8..=35u8) {
+    fn fear_and_greed_bounds_match_contract(
+        score_bps in 0u16..=15_000u16,
+        month in 0u8..=15u8,
+        day in 0u8..=35u8,
+        updated_at_ms in -1i64..=10i64,
+        dup_kind in any::<bool>(),
+        nan_value in any::<bool>(),
+    ) {
         let date = CalendarDate { year: 2026, month, day };
-        let frame = ServerFrame::Push(PushEvent::FearAndGreed(FearAndGreedSnapshot {
-            current: score,
-            yesterday: Some(FearAndGreedPoint {
-                date,
-                score,
+        let second_kind = if dup_kind {
+            CnnIndicatorKind::MarketMomentumSp500
+        } else {
+            CnnIndicatorKind::StockPriceStrength
+        };
+        let pt_value = if nan_value { f64::NAN } else { 12.5 };
+        let snap = FearAndGreedSnapshot {
+            crypto: Some(CryptoFearAndGreedSeries {
+                current_score_bps: score_bps,
+                history: vec![FearAndGreedHistoryPoint { date, score_bps }],
+                updated_at_ms: updated_at_ms.max(1),
             }),
-            last_week: None,
-            last_month: None,
-            last_year: None,
-            yearly_high: None,
-            yearly_low: None,
-            updated_at_ms: 1_750_000_000_000,
-        }));
-        let valid = score <= 100 && is_valid_calendar_date(date);
+            us_stocks: Some(UsStocksFearAndGreedSeries {
+                current_score_bps: score_bps.min(MAX_FEAR_AND_GREED_SCORE_BPS),
+                history: vec![FearAndGreedHistoryPoint {
+                    date: CalendarDate { year: 2026, month: 12, day: 19 },
+                    score_bps: score_bps.min(MAX_FEAR_AND_GREED_SCORE_BPS),
+                }],
+                indicators: vec![
+                    CnnIndicatorSeries {
+                        kind: CnnIndicatorKind::MarketMomentumSp500,
+                        current_score_bps: 5_000,
+                        latest_value: Some(100.0),
+                        history: vec![CnnIndicatorPoint {
+                            date: CalendarDate { year: 2026, month: 12, day: 19 },
+                            value: pt_value,
+                            reference: Some(95.0),
+                        }],
+                        updated_at_ms: 1,
+                    },
+                    CnnIndicatorSeries {
+                        kind: second_kind,
+                        current_score_bps: 5_000,
+                        latest_value: None,
+                        history: vec![],
+                        updated_at_ms: 1,
+                    },
+                ],
+                updated_at_ms: 1,
+            }),
+            updated_at_ms,
+        };
+        let valid = updated_at_ms > 0
+            && score_bps <= MAX_FEAR_AND_GREED_SCORE_BPS
+            && is_valid_calendar_date(date)
+            && !dup_kind
+            && !nan_value;
+        prop_assert_eq!(validate_fear_and_greed_snapshot(&snap).is_ok(), valid);
+        let frame = ServerFrame::Push(PushEvent::FearAndGreed(snap));
         prop_assert_eq!(validate_server_frame_bounds(&frame).is_ok(), valid);
+        if valid {
+            let mut buf = bitcode::Buffer::new();
+            let encoded = encode_server_frame_into(&frame, &mut buf);
+            let decoded = decode_server_frame_with(&encoded, &mut buf).unwrap();
+            prop_assert_eq!(decoded, frame);
+        }
     }
 
     #[test]
@@ -2563,4 +2955,200 @@ proptest! {
         let expected = (1970..=2100).contains(&year) && (day == 28 || (day == 29 && is_leap));
         prop_assert_eq!(is_valid_calendar_date(feb), expected);
     }
+}
+
+#[test]
+fn fear_and_greed_validation_rejects_all_negative_boundaries() {
+    let valid_date = CalendarDate {
+        year: 2026,
+        month: 12,
+        day: 19,
+    };
+    let make_crypto = |score: u16, updated_at_ms: i64, len: usize| CryptoFearAndGreedSeries {
+        current_score_bps: score,
+        history: vec![
+            FearAndGreedHistoryPoint {
+                date: valid_date,
+                score_bps: 5_000,
+            };
+            len
+        ],
+        updated_at_ms,
+    };
+    let make_ind = |kind: CnnIndicatorKind, len: usize| CnnIndicatorSeries {
+        kind,
+        current_score_bps: 5_000,
+        latest_value: Some(100.0),
+        history: vec![
+            CnnIndicatorPoint {
+                date: valid_date,
+                value: 100.0,
+                reference: Some(95.0),
+            };
+            len
+        ],
+        updated_at_ms: 1,
+    };
+
+    assert_eq!(
+        validate_fear_and_greed_snapshot(&FearAndGreedSnapshot {
+            crypto: None,
+            us_stocks: None,
+            updated_at_ms: 0,
+        }),
+        Err(WireError::InvalidField("updated_at_ms"))
+    );
+    assert_eq!(
+        validate_fear_and_greed_snapshot(&FearAndGreedSnapshot {
+            crypto: Some(make_crypto(5_000, 0, 0)),
+            us_stocks: None,
+            updated_at_ms: 1,
+        }),
+        Err(WireError::InvalidField("updated_at_ms"))
+    );
+    assert_eq!(
+        validate_fear_and_greed_snapshot(&FearAndGreedSnapshot {
+            crypto: Some(make_crypto(5_000, 1, MAX_FEAR_AND_GREED_HISTORY_POINTS + 1)),
+            us_stocks: None,
+            updated_at_ms: 1,
+        }),
+        Err(WireError::LimitExceeded("history"))
+    );
+    assert_eq!(
+        validate_fear_and_greed_snapshot(&FearAndGreedSnapshot {
+            crypto: None,
+            us_stocks: Some(UsStocksFearAndGreedSeries {
+                current_score_bps: 5_000,
+                history: vec![],
+                indicators: vec![],
+                updated_at_ms: 0,
+            }),
+            updated_at_ms: 1,
+        }),
+        Err(WireError::InvalidField("updated_at_ms"))
+    );
+    assert_eq!(
+        validate_fear_and_greed_snapshot(&FearAndGreedSnapshot {
+            crypto: None,
+            us_stocks: Some(UsStocksFearAndGreedSeries {
+                current_score_bps: 5_000,
+                history: vec![
+                    FearAndGreedHistoryPoint {
+                        date: valid_date,
+                        score_bps: 5_000,
+                    };
+                    MAX_FEAR_AND_GREED_HISTORY_POINTS + 1
+                ],
+                indicators: vec![],
+                updated_at_ms: 1,
+            }),
+            updated_at_ms: 1,
+        }),
+        Err(WireError::LimitExceeded("history"))
+    );
+    assert_eq!(
+        validate_fear_and_greed_snapshot(&FearAndGreedSnapshot {
+            crypto: None,
+            us_stocks: Some(UsStocksFearAndGreedSeries {
+                current_score_bps: 5_000,
+                history: vec![],
+                indicators: vec![
+                    make_ind(CnnIndicatorKind::MarketMomentumSp500, 0),
+                    make_ind(CnnIndicatorKind::StockPriceStrength, 0),
+                    make_ind(CnnIndicatorKind::StockPriceBreadth, 0),
+                    make_ind(CnnIndicatorKind::PutCallOptions, 0),
+                    make_ind(CnnIndicatorKind::MarketVolatilityVix, 0),
+                    make_ind(CnnIndicatorKind::SafeHavenDemand, 0),
+                    make_ind(CnnIndicatorKind::JunkBondDemand, 0),
+                    make_ind(CnnIndicatorKind::MarketMomentumSp500, 0),
+                ],
+                updated_at_ms: 1,
+            }),
+            updated_at_ms: 1,
+        }),
+        Err(WireError::LimitExceeded("indicators"))
+    );
+    assert_eq!(
+        validate_fear_and_greed_snapshot(&FearAndGreedSnapshot {
+            crypto: None,
+            us_stocks: Some(UsStocksFearAndGreedSeries {
+                current_score_bps: 5_000,
+                history: vec![],
+                indicators: vec![
+                    make_ind(CnnIndicatorKind::MarketMomentumSp500, 0),
+                    make_ind(CnnIndicatorKind::MarketMomentumSp500, 0),
+                ],
+                updated_at_ms: 1,
+            }),
+            updated_at_ms: 1,
+        }),
+        Err(WireError::InvalidField("kind"))
+    );
+    let mut bad_latest = make_ind(CnnIndicatorKind::MarketMomentumSp500, 0);
+    bad_latest.latest_value = Some(f64::NAN);
+    assert_eq!(
+        validate_fear_and_greed_snapshot(&FearAndGreedSnapshot {
+            crypto: None,
+            us_stocks: Some(UsStocksFearAndGreedSeries {
+                current_score_bps: 5_000,
+                history: vec![],
+                indicators: vec![bad_latest],
+                updated_at_ms: 1,
+            }),
+            updated_at_ms: 1,
+        }),
+        Err(WireError::InvalidField("latest_value"))
+    );
+    assert_eq!(
+        validate_fear_and_greed_snapshot(&FearAndGreedSnapshot {
+            crypto: None,
+            us_stocks: Some(UsStocksFearAndGreedSeries {
+                current_score_bps: 5_000,
+                history: vec![],
+                indicators: vec![make_ind(
+                    CnnIndicatorKind::MarketMomentumSp500,
+                    MAX_CNN_INDICATOR_POINTS + 1
+                )],
+                updated_at_ms: 1,
+            }),
+            updated_at_ms: 1,
+        }),
+        Err(WireError::LimitExceeded("history"))
+    );
+    let mut bad_ref = make_ind(CnnIndicatorKind::MarketMomentumSp500, 1);
+    bad_ref.history[0].reference = Some(f64::NAN);
+    assert_eq!(
+        validate_fear_and_greed_snapshot(&FearAndGreedSnapshot {
+            crypto: None,
+            us_stocks: Some(UsStocksFearAndGreedSeries {
+                current_score_bps: 5_000,
+                history: vec![],
+                indicators: vec![bad_ref],
+                updated_at_ms: 1,
+            }),
+            updated_at_ms: 1,
+        }),
+        Err(WireError::InvalidField("reference"))
+    );
+
+    let mut bad_ind_ts = make_ind(CnnIndicatorKind::MarketMomentumSp500, 0);
+    bad_ind_ts.updated_at_ms = 0;
+    let mut buf = bitcode::Buffer::new();
+    let encoded_bad = encode_server_frame_into(
+        &ServerFrame::Push(PushEvent::FearAndGreed(FearAndGreedSnapshot {
+            crypto: None,
+            us_stocks: Some(UsStocksFearAndGreedSeries {
+                current_score_bps: 5_000,
+                history: vec![],
+                indicators: vec![bad_ind_ts],
+                updated_at_ms: 1,
+            }),
+            updated_at_ms: 1,
+        })),
+        &mut buf,
+    );
+    assert_eq!(
+        decode_server_frame_with(&encoded_bad, &mut buf),
+        Err(WireError::InvalidField("updated_at_ms"))
+    );
 }

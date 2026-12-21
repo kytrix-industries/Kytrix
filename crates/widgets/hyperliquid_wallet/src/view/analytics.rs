@@ -20,7 +20,7 @@ use ui::{
     },
     event::PointerButton,
     finance::{
-        gauge::{ArcGauge, ArcGaugeHandle},
+        gauge::{ArcGauge, ArcGaugeHandle, ArcGaugeState},
         plot_frame::PlotTooltipLine,
         treemap::{TreemapItem, TreemapPool},
     },
@@ -639,12 +639,12 @@ impl AnalyticsView {
             p.severity_scale[3],
         ];
         let margin_gauge = ArcGauge::new(
-            0,
+            0.0,
             lang.text("widget.hyperliquid_wallet.margin_health"),
             px(116.0),
             px(76.0),
-            gauge_bands,
         )
+        .band_colors(gauge_bands)
         .mount(ctx, gauge_col);
         let ls_bar = GpuRatioBar::mount(ctx, gauge_col, 4.0);
         let ls_label = ctx.mount_text_styled(
@@ -1730,10 +1730,12 @@ impl AnalyticsView {
 
         if locale_changed || self.last_gauge_sig != Some((risk_score, risk_tier)) {
             self.last_gauge_sig = Some((risk_score, risk_tier));
-            self.margin_gauge.set_score(
+            self.margin_gauge.set_state(
                 ctx.window,
-                risk_score,
-                lang.text("widget.hyperliquid_wallet.margin_risk_score"),
+                ArcGaugeState::new(
+                    f32::from(risk_score),
+                    lang.text("widget.hyperliquid_wallet.margin_risk_score"),
+                ),
                 &theme,
             );
         }
