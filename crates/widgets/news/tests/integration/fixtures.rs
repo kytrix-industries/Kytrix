@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use ahash::AHashMap;
 use audio::{
     catalog::preset_index,
     hub::AudioHub,
@@ -26,9 +27,11 @@ use smol_str::{SmolStr, format_smolstr};
 use tokio::sync::watch;
 use ui::{
     app::Window,
-    event::{InputKind, Modifiers, PointerButton},
-    headless::HeadlessBackend,
+    event::{InputKind, KeyCode, Modifiers, PointerButton},
+    headless::{DomDumpNode, HeadlessBackend, dump_dom_nodes, node_text_style},
     math::{LogicalPoint, LogicalSize, px},
+    style::Clip,
+    text::shaper::TextShaper,
     tree::NodeId,
 };
 use widget::{
@@ -430,6 +433,45 @@ pub fn click_text_in_subtree(h: &mut WidgetHarness, root: NodeId, needle: &str) 
     h.pump_frames(6, 16.6);
 }
 
+pub fn node_by_a11y_label(h: &WidgetHarness, label_needle: &str) -> NodeId {
+    h.dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && n.a11y_label
+                    .as_deref()
+                    .is_some_and(|l| l.contains(label_needle))
+        })
+        .unwrap_or_else(|| panic!("no visible a11y node containing {label_needle:?}"))
+        .id
+}
+
+pub fn open_settings_popover(h: &mut WidgetHarness) -> NodeId {
+    let view = widget_ref(h).view().expect("view");
+    if let Some(panel) = view.settings_popover_panel() {
+        return panel;
+    }
+    let btn = view.settings_trigger_node();
+    h.click_node(btn);
+    h.pump_until_idle(60);
+    widget_ref(h)
+        .view()
+        .expect("view")
+        .settings_popover_panel()
+        .expect("settings popover open")
+}
+
+pub fn close_settings_popover(h: &mut WidgetHarness) {
+    if widget_ref(h)
+        .view()
+        .and_then(|v| v.settings_popover_panel())
+        .is_some()
+    {
+        h.key_tap(KeyCode::Escape, Modifiers::empty());
+        h.pump_until_idle(60);
+    }
+}
+
 pub fn find_slot_for_wire(h: &WidgetHarness, wire_id: &str) -> Option<usize> {
     let view = widget_ref(h).view()?;
     (0..view.row_slot_count()).find(|&idx| view.row_slot_wire_id(idx).as_deref() == Some(wire_id))
@@ -475,7 +517,7 @@ pub fn slot_visual_center(h: &WidgetHarness, slot_idx: usize) -> (f32, f32) {
 pub fn click_slot_visual(h: &mut WidgetHarness, slot_idx: usize) {
     let (sx, sy) = slot_visual_center(h, slot_idx);
     h.click(sx, sy);
-    h.pump_until_idle(40);
+    h.pump_until_idle(160);
 }
 
 pub fn right_click_slot(h: &mut WidgetHarness, slot_idx: usize) {
@@ -512,5 +554,273 @@ pub fn wheel_feed_down(h: &mut WidgetHarness, steps: usize, step_dy: f32) {
     let (sx, sy) = slot_visual_center(h, slot);
     for _ in 0..steps {
         h.wheel_px(sx, sy, 0.0, step_dy, Modifiers::empty());
+    }
+}
+
+fn painted_unclipped_rect(window: &Window, node: NodeId) -> [f32; 4] {
+    let geom = window.node_geometry(node).expect("node geometry");
+    let wr = geom.world_rect;
+    let mut tx = 0.0f32;
+    let mut ty = 0.0f32;
+    let mut sx = 0.0f32;
+    let mut sy = 0.0f32;
+    let mut cur = Some(node);
+    let mut is_self = true;
+    while let Some(anc) = cur {
+        let m = window.node_motion(anc);
+        tx += m.translate.x;
+        ty += m.translate.y;
+        if !is_self {
+            let off = window.scroll_offset(anc);
+            sx += off.x.0;
+            sy += off.y.0;
+        }
+        is_self = false;
+        cur = window.parent(anc);
+    }
+    let x0 = wr.origin.x.value() + tx - sx;
+    let y0 = wr.origin.y.value() + ty - sy;
+    [
+        x0,
+        y0,
+        x0 + wr.size.width.value(),
+        y0 + wr.size.height.value(),
+    ]
+}
+
+fn painted_clipped_rect(window: &Window, node: NodeId) -> Option<[f32; 4]> {
+    let mut r = painted_unclipped_rect(window, node);
+    let mut cur = window.parent(node);
+    while let Some(anc) = cur {
+        if let Some(ls) = window.layout_style(anc)
+            && matches!(ls.clip, Clip::Bounds | Clip::Rounded(_))
+        {
+            let cr = painted_unclipped_rect(window, anc);
+            r[0] = r[0].max(cr[0]);
+            r[1] = r[1].max(cr[1]);
+            r[2] = r[2].min(cr[2]);
+            r[3] = r[3].min(cr[3]);
+        }
+        cur = window.parent(anc);
+    }
+    ((r[2] - r[0]) > 1.0 && (r[3] - r[1]) > 1.0).then_some(r)
+}
+
+fn is_motion_visible(window: &Window, mut node: NodeId) -> bool {
+    loop {
+        if window
+            .node_motion(node)
+            .opacity
+            .is_some_and(|op| op <= 0.001)
+        {
+            return false;
+        }
+        let Some(parent) = window.parent(node) else {
+            return true;
+        };
+        node = parent;
+    }
+}
+
+fn layer_partition(
+    window: &Window,
+    node_map: &AHashMap<NodeId, DomDumpNode>,
+    portal_children: &[NodeId],
+    node: NodeId,
+) -> (usize, i32) {
+    let portal_idx = portal_children
+        .iter()
+        .position(|&pc| is_descendant(window, node, pc))
+        .map_or(0, |idx| idx + 1);
+    let mut max_z = 0i32;
+    let mut cur = Some(node);
+    while let Some(id) = cur {
+        if let Some(dn) = node_map.get(&id) {
+            max_z = max_z.max(dn.z_index);
+            cur = dn.parent;
+        } else {
+            break;
+        }
+    }
+    (portal_idx, max_z)
+}
+
+pub fn find_scroll_viewport(window: &Window, root: NodeId) -> Option<NodeId> {
+    if window.scroll_viewport(root).height.0 > 0.5
+        || window.scroll_content_size(root).height.0 > 0.5
+    {
+        return Some(root);
+    }
+    for child in window.children(root) {
+        if let Some(found) = find_scroll_viewport(window, child) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+pub fn assert_no_painted_text_overflow_or_overlap(h: &WidgetHarness) {
+    let window = h.window();
+    let all_nodes = dump_dom_nodes(window);
+    let node_map: AHashMap<NodeId, DomDumpNode> =
+        all_nodes.iter().map(|n| (n.id, n.clone())).collect();
+    let portal_children = window.children(window.portal_root());
+    let active_portal_layer = if portal_children.is_empty() {
+        None
+    } else {
+        Some(portal_children.len())
+    };
+
+    let mut shaper = TextShaper::new();
+    shaper.set_locale(window.locale());
+
+    let mut visible_texts: Vec<(NodeId, String, (usize, i32), [f32; 4])> = Vec::new();
+    for dn in &all_nodes {
+        if !dn.visible || dn.kind != "Text" || !is_motion_visible(window, dn.id) {
+            continue;
+        }
+        let Some(tc) = window.text_content(dn.id) else {
+            continue;
+        };
+        if tc.text.trim().is_empty() {
+            continue;
+        }
+        let Some(geom) = window.node_geometry(dn.id) else {
+            continue;
+        };
+        let Some(clipped) = painted_clipped_rect(window, dn.id) else {
+            continue;
+        };
+        let local_w = geom.local_rect.size.width.0;
+        let local_h = geom.local_rect.size.height.0;
+        assert!(
+            local_w > 1.0 && local_h > 1.0,
+            "squished non-empty visible text node {:?} ({:?}): local_w={local_w:.2} local_h={local_h:.2}",
+            dn.id,
+            tc.text
+        );
+        let style = node_text_style(window, dn.id).expect("text style");
+        let max_w = Some(local_w.max(1.0) + 0.01);
+        let shaped = shaper.shape(&tc.text, &tc.spans, &style, max_w);
+        assert!(
+            shaped.height <= local_h + 1.0,
+            "painted text height overflow on {:?} ({:?}): shaped.height={:.2} > local_h={:.2} (local_w={:.2})",
+            dn.id,
+            tc.text,
+            shaped.height,
+            local_h,
+            local_w
+        );
+        let part = layer_partition(window, &node_map, &portal_children, dn.id);
+        visible_texts.push((dn.id, tc.text.to_string(), part, clipped));
+    }
+
+    for i in 0..visible_texts.len() {
+        for j in (i + 1)..visible_texts.len() {
+            let (id_a, txt_a, part_a, ra) = &visible_texts[i];
+            let (id_b, txt_b, part_b, rb) = &visible_texts[j];
+            if part_a != part_b {
+                continue;
+            }
+            if let Some(top_portal) = active_portal_layer
+                && part_a.0 != 0
+                && part_a.0 != top_portal
+            {
+                continue;
+            }
+            let ox = ra[2].min(rb[2]) - ra[0].max(rb[0]);
+            let oy = ra[3].min(rb[3]) - ra[1].max(rb[1]);
+            assert!(
+                ox <= 1.0 || oy <= 1.0,
+                "overlapping painted texts in layer {:?}: {:?} ({id_a:?} [{:.1},{:.1},{:.1},{:.1}]) vs {:?} ({id_b:?} [{:.1},{:.1},{:.1},{:.1}]) ox={:.2} oy={:.2}",
+                part_a,
+                txt_a,
+                ra[0],
+                ra[1],
+                ra[2],
+                ra[3],
+                txt_b,
+                rb[0],
+                rb[1],
+                rb[2],
+                rb[3],
+                ox,
+                oy
+            );
+        }
+    }
+
+    let widget = widget_ref(h);
+    if let Some(view) = widget.view() {
+        for slot_idx in 0..view.row_slot_count() {
+            let Some(slot_root) = view.row_slot_root(slot_idx) else {
+                continue;
+            };
+            let Some(slot_dn) = node_map.get(&slot_root) else {
+                continue;
+            };
+            if !slot_dn.visible || !is_motion_visible(window, slot_root) {
+                continue;
+            }
+            let slot_rect = painted_unclipped_rect(window, slot_root);
+            for (tid, txt, _, _) in &visible_texts {
+                if !is_descendant(window, *tid, slot_root) {
+                    continue;
+                }
+                let tr = painted_unclipped_rect(window, *tid);
+                assert!(
+                    tr[1] >= slot_rect[1] - 0.5 && tr[3] <= slot_rect[3] + 0.5,
+                    "slot {slot_idx} text {txt:?} escaped vertical slot bounds [{:.1}, {:.1}]: [{:.1}, {:.1}]",
+                    slot_rect[1],
+                    slot_rect[3],
+                    tr[1],
+                    tr[3]
+                );
+            }
+        }
+
+        if widget.inspector_open() {
+            let insp_root = if view.modal_inspector_open() {
+                view.modal_panel_node()
+            } else if view.docked_inspector_open() {
+                Some(view.inspector_slot_node())
+            } else {
+                None
+            };
+            if let Some(insp_node) = insp_root
+                && let Some(vp) = find_scroll_viewport(window, insp_node)
+                && let Some(&content_col) = window.children(vp).first()
+            {
+                let mut child_rects = Vec::new();
+                for child in window.children(content_col) {
+                    if let Some(dn) = node_map.get(&child)
+                        && dn.visible
+                        && is_motion_visible(window, child)
+                    {
+                        child_rects.push((child, painted_unclipped_rect(window, child)));
+                    }
+                }
+                let mut cumulative_h = 0.0f32;
+                for (idx, (cid, r)) in child_rects.iter().enumerate() {
+                    cumulative_h += (r[3] - r[1]).max(0.0);
+                    if idx > 0 {
+                        let (prev_id, prev_r) = &child_rects[idx - 1];
+                        assert!(
+                            prev_r[3] <= r[1] + 0.5,
+                            "inspector children overlap or out-of-order: {prev_id:?} bottom={:.2} > {cid:?} top={:.2}",
+                            prev_r[3],
+                            r[1]
+                        );
+                    }
+                }
+                let content_sz = window.scroll_content_size(vp);
+                assert!(
+                    content_sz.height.0 + 0.5 >= cumulative_h,
+                    "inspector scroll_content_size height {:.2} < cumulative child height {:.2}",
+                    content_sz.height.0,
+                    cumulative_h
+                );
+            }
+        }
     }
 }

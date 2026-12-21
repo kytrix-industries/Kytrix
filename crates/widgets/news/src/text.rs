@@ -1,18 +1,26 @@
 use i18n::locale::Locale;
-use kytrix_model::domains::NewsSource;
-use smallvec::SmallVec;
 use smol_str::SmolStr;
 use ui::{
     color::Color,
+    math::clamp_f32,
     text::shaper::TextSpan,
     theme::{TextRole, Theme},
 };
 
-use crate::config::{
-    MAX_EXCLUDED_KEYWORDS, MAX_KEYWORD_LEN, MAX_WATCH_KEYWORDS, NewsConfig, NewsViewMode,
-};
+use crate::config::NewsViewMode;
 
-pub const MAX_EXTRACTED_URLS: usize = 6;
+pub const DAY_HEADER_HEIGHT_PX: f32 = 28.0;
+pub const ROW_PAD_X_PX: f32 = 8.0;
+pub const ROW_PAD_Y_PX: f32 = 6.0;
+pub const ROW_V_GAP_PX: f32 = 4.0;
+pub const HEADLINE_GAP_PX: f32 = 6.0;
+pub const BADGE_HEIGHT_PX: f32 = 18.0;
+pub const META_ROW_HEIGHT_PX: f32 = 16.0;
+pub const ROW_DIVIDER_PX: f32 = 1.0;
+pub const HEADLINES_ITEM_HEIGHT_PX: f32 = 52.0;
+pub const OVERSCAN_ROWS: usize = 6;
+pub const FEED_BODY_MIN_HEIGHT_PX: f32 = 17.0;
+pub const MIN_TEXT_AVAIL_WIDTH_PX: f32 = 40.0;
 
 const fn is_cjk_char(ch: char) -> bool {
     matches!(
@@ -26,247 +34,6 @@ const fn is_cjk_char(ch: char) -> bool {
 
 const fn is_latin_letter(ch: char) -> bool {
     ch.is_ascii_alphabetic() || matches!(ch, '\u{00C0}'..='\u{024F}')
-}
-
-fn is_valid_url_candidate(candidate: &str) -> bool {
-    let rest = candidate
-        .strip_prefix("https://")
-        .or_else(|| candidate.strip_prefix("http://"));
-    let Some(rest) = rest else {
-        return false;
-    };
-    if rest.len() < 3 || rest.starts_with('/') || rest.starts_with('.') || rest.starts_with('?') {
-        return false;
-    }
-    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let host = &rest[..host_end];
-    !host.is_empty() && host.contains('.') && !host.starts_with('.') && !host.ends_with('.')
-}
-
-fn clean_url_candidate(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim_start_matches(['(', '[', '<', '"', '\'']);
-    let candidate =
-        trimmed.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '>', '"', '\'']);
-    is_valid_url_candidate(candidate).then_some(candidate)
-}
-
-pub fn extract_all_urls(primary_url: Option<&str>, content: &str) -> SmallVec<[SmolStr; 2]> {
-    let mut urls: SmallVec<[SmolStr; 2]> = SmallVec::new();
-    if let Some(primary) = primary_url
-        && let Some(clean) = clean_url_candidate(primary.trim())
-    {
-        urls.push(SmolStr::new(clean));
-    }
-
-    let mut cursor = 0usize;
-    let bytes = content.as_bytes();
-    while cursor < content.len() && urls.len() < MAX_EXTRACTED_URLS {
-        let Some(rel) = content[cursor..].find("http") else {
-            break;
-        };
-        let start = cursor + rel;
-        let slice = &content[start..];
-        let is_http = slice.starts_with("http://") || slice.starts_with("https://");
-        if !is_http {
-            cursor = start + 4;
-            continue;
-        }
-        let mut end = start;
-        while end < bytes.len() {
-            let b = bytes[end];
-            if b.is_ascii_whitespace()
-                || b.is_ascii_control()
-                || matches!(b, b'<' | b'>' | b'"' | b'\'' | b'[' | b']' | b'{' | b'}')
-            {
-                break;
-            }
-            end += 1;
-        }
-        let token = &content[start..end];
-        if let Some(clean) = clean_url_candidate(token)
-            && !urls.iter().any(|existing| existing.as_str() == clean)
-        {
-            urls.push(SmolStr::new(clean));
-        }
-        cursor = end.max(start + 4);
-    }
-
-    urls
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct ByteMask([u64; 4]);
-
-impl ByteMask {
-    const EMPTY: Self = Self([0; 4]);
-
-    fn insert(&mut self, byte: u8) {
-        let word = usize::from(byte >> 6);
-        let bit = u32::from(byte & 63);
-        self.0[word] |= 1u64 << bit;
-    }
-
-    const fn contains(self, byte: u8) -> bool {
-        let word = (byte >> 6) as usize;
-        let bit = (byte & 63) as u32;
-        (self.0[word] & (1u64 << bit)) != 0
-    }
-
-    const fn intersects(self, other: Self) -> bool {
-        (self.0[0] & other.0[0]) != 0
-            || (self.0[1] & other.0[1]) != 0
-            || (self.0[2] & other.0[2]) != 0
-            || (self.0[3] & other.0[3]) != 0
-    }
-
-    fn from_bytes(bytes: &[u8]) -> Self {
-        let mut mask = Self::EMPTY;
-        for &b in bytes {
-            mask.insert(b);
-        }
-        mask
-    }
-}
-
-fn sanitize_rule_list(raw: &[SmolStr], max_items: usize) -> (Vec<SmolStr>, ByteMask) {
-    let mut out = Vec::with_capacity(raw.len().min(max_items));
-    let mut mask = ByteMask::EMPTY;
-    for entry in raw {
-        let trimmed = entry.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let lowered = fold_lowercase(trimmed);
-        let end = lowered
-            .char_indices()
-            .nth(MAX_KEYWORD_LEN)
-            .map_or(lowered.len(), |(idx, _)| idx);
-        let bounded = lowered[..end].trim();
-        if bounded.is_empty()
-            || out
-                .iter()
-                .any(|existing: &SmolStr| existing.as_str() == bounded)
-        {
-            continue;
-        }
-        mask.insert(bounded.as_bytes()[0]);
-        out.push(SmolStr::new(bounded));
-        if out.len() >= max_items {
-            break;
-        }
-    }
-    (out, mask)
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct CompiledKeywordRules {
-    watch: Vec<SmolStr>,
-    excluded: Vec<SmolStr>,
-    watch_first_bytes: ByteMask,
-    excluded_first_bytes: ByteMask,
-}
-
-impl CompiledKeywordRules {
-    pub fn compile(watch_keywords: &[SmolStr], excluded_keywords: &[SmolStr]) -> Self {
-        let (watch, watch_first_bytes) = sanitize_rule_list(watch_keywords, MAX_WATCH_KEYWORDS);
-        let (excluded, excluded_first_bytes) =
-            sanitize_rule_list(excluded_keywords, MAX_EXCLUDED_KEYWORDS);
-        Self {
-            watch,
-            excluded,
-            watch_first_bytes,
-            excluded_first_bytes,
-        }
-    }
-
-    pub fn from_config(config: &NewsConfig) -> Self {
-        Self::compile(&config.watch_keywords, &config.excluded_keywords)
-    }
-
-    pub fn watch_keywords(&self) -> &[SmolStr] {
-        &self.watch
-    }
-
-    pub fn excluded_keywords(&self) -> &[SmolStr] {
-        &self.excluded
-    }
-
-    pub fn is_excluded(&self, title_and_body_lower: &str) -> bool {
-        if self.excluded.is_empty() || title_and_body_lower.is_empty() {
-            return false;
-        }
-        let hay_mask = ByteMask::from_bytes(title_and_body_lower.as_bytes());
-        if !hay_mask.intersects(self.excluded_first_bytes) {
-            return false;
-        }
-        for kw in &self.excluded {
-            if hay_mask.contains(kw.as_bytes()[0]) && title_and_body_lower.contains(kw.as_str()) {
-                return true;
-            }
-        }
-        false
-    }
-
-    pub fn matched_watch_keywords(&self, title_and_body_lower: &str) -> SmallVec<[SmolStr; 3]> {
-        let mut matched = SmallVec::new();
-        if self.watch.is_empty() || title_and_body_lower.is_empty() {
-            return matched;
-        }
-        let hay_mask = ByteMask::from_bytes(title_and_body_lower.as_bytes());
-        if !hay_mask.intersects(self.watch_first_bytes) {
-            return matched;
-        }
-        for kw in &self.watch {
-            if hay_mask.contains(kw.as_bytes()[0]) && title_and_body_lower.contains(kw.as_str()) {
-                matched.push(kw.clone());
-            }
-        }
-        matched
-    }
-}
-
-fn contains_ascii_ci_word(text: &str, needle_lower: &[u8], require_right_boundary: bool) -> bool {
-    let bytes = text.as_bytes();
-    let n = needle_lower.len();
-    if bytes.len() < n {
-        return false;
-    }
-    let mut i = 0usize;
-    while i + n <= bytes.len() {
-        let left_ok = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'-');
-        if left_ok
-            && bytes[i..i + n]
-                .iter()
-                .zip(needle_lower.iter())
-                .all(|(&a, &b)| a.to_ascii_lowercase() == b)
-        {
-            let right_ok = !require_right_boundary
-                || i + n == bytes.len()
-                || (!bytes[i + n].is_ascii_alphanumeric() && bytes[i + n] != b'-');
-            if right_ok {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-fn has_breaking_text_marker(text: &str) -> bool {
-    contains_ascii_ci_word(text, b"breaking", true)
-        || contains_ascii_ci_word(text, b"urgent", true)
-        || contains_ascii_ci_word(text, b"just in", true)
-        || contains_ascii_ci_word(text, b"alert:", false)
-}
-
-pub fn detect_breaking_marker(title: Option<&str>, body: &str, source: NewsSource) -> bool {
-    if source == NewsSource::FinancialJuice
-        && (title.is_some_and(|t| t.trim_start().starts_with('*'))
-            || body.trim_start().starts_with('*'))
-    {
-        return true;
-    }
-    title.is_some_and(has_breaking_text_marker) || has_breaking_text_marker(body)
 }
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -589,19 +356,6 @@ pub fn text_translation_flags(title: Option<&str>, content: &str) -> (bool, bool
     (needs_en, needs_zh)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HighlightKind {
-    Search,
-    Watch,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct HighlightSpan {
-    pub start: usize,
-    pub end: usize,
-    pub kind: HighlightKind,
-}
-
 fn collect_folded_matches(
     folded: &str,
     orig_starts: &[usize],
@@ -717,14 +471,12 @@ fn fold_needle(raw: &str) -> String {
     fold_lowercase(raw.trim())
 }
 
-pub fn compute_highlight_ranges(
+pub fn compute_search_highlight_ranges(
     text: &str,
     search_needle_lower: &str,
-    watch_keywords_lower: &[SmolStr],
-) -> Vec<HighlightSpan> {
+) -> Vec<(usize, usize)> {
     let search_clean = fold_needle(search_needle_lower);
-    let has_watch = watch_keywords_lower.iter().any(|k| !k.trim().is_empty());
-    if text.is_empty() || (search_clean.is_empty() && !has_watch) {
+    if text.is_empty() || search_clean.is_empty() {
         return Vec::new();
     }
 
@@ -743,92 +495,29 @@ pub fn compute_highlight_ranges(
         );
     }
 
-    let mut search_ranges = Vec::new();
-    if !search_clean.is_empty() {
-        collect_folded_matches(
-            &folded,
-            &orig_starts,
-            &orig_ends,
-            search_clean.as_str(),
-            &mut search_ranges,
-        );
-        merge_intervals(&mut search_ranges);
-    }
-
-    let mut watch_ranges = Vec::new();
-    for kw in watch_keywords_lower {
-        let kw_lower = fold_needle(kw.as_str());
-        if kw_lower.is_empty() {
-            continue;
-        }
-        collect_folded_matches(
-            &folded,
-            &orig_starts,
-            &orig_ends,
-            kw_lower.as_str(),
-            &mut watch_ranges,
-        );
-    }
-    merge_intervals(&mut watch_ranges);
-
-    let mut spans = Vec::with_capacity(search_ranges.len() + watch_ranges.len());
-    for &(s, e) in &search_ranges {
-        spans.push(HighlightSpan {
-            start: s,
-            end: e,
-            kind: HighlightKind::Search,
-        });
-    }
-
-    for (mut ws, we) in watch_ranges {
-        for &(ss, se) in &search_ranges {
-            if se <= ws {
-                continue;
-            }
-            if ss >= we {
-                break;
-            }
-            if ws < ss {
-                spans.push(HighlightSpan {
-                    start: ws,
-                    end: ss,
-                    kind: HighlightKind::Watch,
-                });
-            }
-            ws = ws.max(se);
-            if ws >= we {
-                break;
-            }
-        }
-        if ws < we {
-            spans.push(HighlightSpan {
-                start: ws,
-                end: we,
-                kind: HighlightKind::Watch,
-            });
-        }
-    }
-
-    spans.sort_unstable_by_key(|s| (s.start, s.end));
-    spans
+    let mut ranges = Vec::new();
+    collect_folded_matches(
+        &folded,
+        &orig_starts,
+        &orig_ends,
+        search_clean.as_str(),
+        &mut ranges,
+    );
+    merge_intervals(&mut ranges);
+    ranges
 }
 
-pub fn build_highlight_spans(
+pub fn build_search_highlight_spans(
     text: &str,
     search_needle_lower: &str,
-    watch_keywords_lower: &[SmolStr],
     search_color: Color,
-    watch_color: Color,
 ) -> Vec<TextSpan> {
-    compute_highlight_ranges(text, search_needle_lower, watch_keywords_lower)
+    compute_search_highlight_ranges(text, search_needle_lower)
         .into_iter()
-        .map(|span| TextSpan {
-            start: span.start,
-            end: span.end,
-            color: Some(match span.kind {
-                HighlightKind::Search => search_color,
-                HighlightKind::Watch => watch_color,
-            }),
+        .map(|(start, end)| TextSpan {
+            start,
+            end,
+            color: Some(search_color),
             font_weight: None,
             font_slant: None,
             underline: None,
@@ -839,18 +528,82 @@ pub fn build_highlight_spans(
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum RowShapeKey {
     DayHeader,
-    Item {
-        mode: NewsViewMode,
-        title_lines: u8,
-        body_lines: u8,
-        has_footer: bool,
+    HeadlinesItem,
+    FeedItem {
+        has_title: bool,
+        primary_h_px: u16,
+        body_h_px: u16,
     },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RowShapeSpec {
-    pub key: RowShapeKey,
-    pub height_px: f32,
+pub struct ExactRowMetrics {
+    pub shape: RowShapeKey,
+    pub primary_h: f32,
+    pub body_h: f32,
+    pub total_h: f32,
+}
+
+pub const fn day_header_metrics() -> ExactRowMetrics {
+    ExactRowMetrics {
+        shape: RowShapeKey::DayHeader,
+        primary_h: 0.0,
+        body_h: 0.0,
+        total_h: DAY_HEADER_HEIGHT_PX,
+    }
+}
+
+pub const fn headlines_row_metrics() -> ExactRowMetrics {
+    ExactRowMetrics {
+        shape: RowShapeKey::HeadlinesItem,
+        primary_h: BADGE_HEIGHT_PX,
+        body_h: 0.0,
+        total_h: HEADLINES_ITEM_HEIGHT_PX,
+    }
+}
+
+pub fn feed_row_metrics(has_title: bool, raw_primary_h: f32, raw_body_h: f32) -> ExactRowMetrics {
+    let primary_h = if raw_primary_h.is_finite() {
+        raw_primary_h.ceil().max(BADGE_HEIGHT_PX)
+    } else {
+        BADGE_HEIGHT_PX
+    };
+    let body_h = if has_title {
+        if raw_body_h.is_finite() {
+            raw_body_h.ceil().max(FEED_BODY_MIN_HEIGHT_PX)
+        } else {
+            FEED_BODY_MIN_HEIGHT_PX
+        }
+    } else {
+        0.0
+    };
+    let total_h = if has_title {
+        2.0 * ROW_PAD_Y_PX
+            + primary_h
+            + ROW_V_GAP_PX
+            + body_h
+            + ROW_V_GAP_PX
+            + META_ROW_HEIGHT_PX
+            + ROW_DIVIDER_PX
+    } else {
+        2.0 * ROW_PAD_Y_PX + primary_h + ROW_V_GAP_PX + META_ROW_HEIGHT_PX + ROW_DIVIDER_PX
+    };
+    let primary_h_px = clamp_f32(primary_h, BADGE_HEIGHT_PX, f32::from(u16::MAX)) as u16;
+    let body_h_px = if has_title {
+        clamp_f32(body_h, FEED_BODY_MIN_HEIGHT_PX, f32::from(u16::MAX)) as u16
+    } else {
+        0
+    };
+    ExactRowMetrics {
+        shape: RowShapeKey::FeedItem {
+            has_title,
+            primary_h_px,
+            body_h_px,
+        },
+        primary_h,
+        body_h,
+        total_h,
+    }
 }
 
 fn char_width_estimate(ch: char, font_size_px: f32) -> f32 {
@@ -870,7 +623,12 @@ fn estimate_wrapped_lines(text: &str, font_size_px: f32, avail_width_px: f32) ->
     if trimmed.is_empty() {
         return 0;
     }
-    let width_budget = avail_width_px.max(font_size_px * 4.0);
+    let clean_w = if avail_width_px.is_finite() {
+        avail_width_px
+    } else {
+        MIN_TEXT_AVAIL_WIDTH_PX
+    };
+    let width_budget = clean_w.max(font_size_px * 4.0);
     let space_w = font_size_px * 0.30;
     let mut lines = 1usize;
     let mut line_w = 0.0_f32;
@@ -882,10 +640,15 @@ fn estimate_wrapped_lines(text: &str, font_size_px: f32, avail_width_px: f32) ->
         }
         let mut first_word = true;
         for word in raw_line.split_whitespace() {
-            let mut word_w = 0.0_f32;
-            for ch in word.chars() {
-                word_w += char_width_estimate(ch, font_size_px);
-            }
+            let word_w = if word.is_ascii() {
+                word.len() as f32 * (font_size_px * 0.58)
+            } else {
+                let mut acc = 0.0_f32;
+                for ch in word.chars() {
+                    acc += char_width_estimate(ch, font_size_px);
+                }
+                acc
+            };
             if !first_word {
                 if line_w + space_w + word_w <= width_budget {
                     line_w += space_w + word_w;
@@ -897,6 +660,16 @@ fn estimate_wrapped_lines(text: &str, font_size_px: f32, avail_width_px: f32) ->
             first_word = false;
             if word_w <= width_budget {
                 line_w = word_w;
+            } else if word.is_ascii() {
+                let cw = font_size_px * 0.58;
+                for _ in 0..word.len() {
+                    if line_w + cw > width_budget && line_w > 0.0 {
+                        lines += 1;
+                        line_w = cw;
+                    } else {
+                        line_w += cw;
+                    }
+                }
             } else {
                 for ch in word.chars() {
                     let cw = char_width_estimate(ch, font_size_px);
@@ -914,96 +687,90 @@ fn estimate_wrapped_lines(text: &str, font_size_px: f32, avail_width_px: f32) ->
     u8::try_from(lines).unwrap_or(u8::MAX)
 }
 
-pub fn day_header_shape(theme: &Theme) -> RowShapeSpec {
-    RowShapeSpec {
-        key: RowShapeKey::DayHeader,
-        height_px: theme.chrome.row_height.0,
-    }
-}
-
-pub fn day_header_shape_for_mode(mode: NewsViewMode, width_px: f32, theme: &Theme) -> RowShapeSpec {
+pub fn estimate_row_shape_with_metrics(
+    mode: NewsViewMode,
+    feed_w: f32,
+    badge_width_px: f32,
+    title: Option<&str>,
+    body: &str,
+    title_fs: f32,
+    title_lh: f32,
+    body_fs: f32,
+    body_lh: f32,
+) -> ExactRowMetrics {
     match mode {
-        NewsViewMode::Feed => day_header_shape(theme),
-        NewsViewMode::Headlines => RowShapeSpec {
-            key: RowShapeKey::DayHeader,
-            height_px: estimate_row_shape(
-                NewsViewMode::Headlines,
-                width_px,
-                None,
-                "X",
-                false,
-                theme,
-            )
-            .height_px,
-        },
+        NewsViewMode::Headlines => headlines_row_metrics(),
+        NewsViewMode::Feed => {
+            let clean_w = if feed_w.is_finite() && feed_w > 0.0 {
+                feed_w
+            } else {
+                320.0
+            };
+            let clean_badge_w = if badge_width_px.is_finite() && badge_width_px >= 0.0 {
+                badge_width_px
+            } else {
+                44.0
+            };
+            let line1_avail_w = (clean_w - 2.0 * ROW_PAD_X_PX - clean_badge_w - HEADLINE_GAP_PX)
+                .max(MIN_TEXT_AVAIL_WIDTH_PX);
+            let body_avail_w = (clean_w - 2.0 * ROW_PAD_X_PX).max(MIN_TEXT_AVAIL_WIDTH_PX);
+
+            let clean_title = title.map(str::trim).filter(|t| !t.is_empty());
+            let body_line_px = body_fs * body_lh;
+
+            if let Some(t) = clean_title {
+                let title_line_px = title_fs * title_lh;
+                let title_lines = estimate_wrapped_lines(t, title_fs, line1_avail_w).clamp(1, 2);
+                let body_lines = estimate_wrapped_lines(body, body_fs, body_avail_w).clamp(1, 4);
+                let primary_h = (f32::from(title_lines) * title_line_px)
+                    .ceil()
+                    .max(BADGE_HEIGHT_PX);
+                let body_h = (f32::from(body_lines) * body_line_px)
+                    .ceil()
+                    .max(FEED_BODY_MIN_HEIGHT_PX);
+                feed_row_metrics(true, primary_h, body_h)
+            } else {
+                let body_lines = estimate_wrapped_lines(body, body_fs, line1_avail_w).clamp(1, 4);
+                let primary_h = (f32::from(body_lines) * body_line_px)
+                    .ceil()
+                    .max(BADGE_HEIGHT_PX);
+                feed_row_metrics(false, primary_h, 0.0)
+            }
+        }
     }
 }
 
 pub fn estimate_row_shape(
     mode: NewsViewMode,
-    width_px: f32,
+    feed_w: f32,
+    badge_width_px: f32,
     title: Option<&str>,
     body: &str,
-    has_footer: bool,
     theme: &Theme,
-) -> RowShapeSpec {
+) -> ExactRowMetrics {
+    if mode == NewsViewMode::Headlines {
+        return headlines_row_metrics();
+    }
     let title_ts = theme.text_style(TextRole::PanelTitle, theme.palette.text_primary);
     let body_ts = theme.text_style(TextRole::Body, theme.palette.text_primary);
-    let meta_ts = theme.text_style(TextRole::Meta, theme.palette.text_secondary);
+    estimate_row_shape_with_metrics(
+        mode,
+        feed_w,
+        badge_width_px,
+        title,
+        body,
+        title_ts.font_size.0,
+        title_ts.line_height,
+        body_ts.font_size.0,
+        body_ts.line_height,
+    )
+}
 
-    let title_lh = title_ts.font_size.0 * title_ts.line_height;
-    let body_lh = body_ts.font_size.0 * body_ts.line_height;
-    let meta_lh = meta_ts.font_size.0 * meta_ts.line_height;
-    let header_h = meta_lh.max(theme.chrome.control_xs.0);
-
-    match mode {
-        NewsViewMode::Headlines => {
-            let pad_y = theme.spacing.xs.0 * 2.0;
-            let gap = theme.spacing.xxs.0;
-            let height_px = (pad_y + header_h + gap + body_lh).ceil();
-            RowShapeSpec {
-                key: RowShapeKey::Item {
-                    mode: NewsViewMode::Headlines,
-                    title_lines: 0,
-                    body_lines: 1,
-                    has_footer: false,
-                },
-                height_px,
-            }
-        }
-        NewsViewMode::Feed => {
-            let avail_w = (width_px - theme.spacing.lg.0 * 2.0 - theme.spacing.sm.0).max(120.0);
-            let title_lines = title
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .map_or(0, |t| {
-                    estimate_wrapped_lines(t, title_ts.font_size.0, avail_w).clamp(1, 2)
-                });
-            let body_lines = estimate_wrapped_lines(body, body_ts.font_size.0, avail_w).clamp(1, 4);
-            let pad_y = theme.spacing.sm.0 * 2.0;
-            let title_block = if title_lines > 0 {
-                f32::from(title_lines) * title_lh + theme.spacing.xxs.0
-            } else {
-                0.0
-            };
-            let body_block = f32::from(body_lines) * body_lh;
-            let footer_block = if has_footer {
-                theme.spacing.xs.0 + meta_lh.max(18.0)
-            } else {
-                0.0
-            };
-            let height_px =
-                (pad_y + header_h + theme.spacing.xs.0 + title_block + body_block + footer_block)
-                    .ceil();
-            RowShapeSpec {
-                key: RowShapeKey::Item {
-                    mode: NewsViewMode::Feed,
-                    title_lines,
-                    body_lines,
-                    has_footer,
-                },
-                height_px,
-            }
-        }
+pub fn normalize_search_lower(raw: &str) -> SmolStr {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        SmolStr::default()
+    } else {
+        SmolStr::new(fold_lowercase(trimmed))
     }
 }

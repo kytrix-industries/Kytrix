@@ -1,29 +1,16 @@
 use ahash::AHashMap;
 use smol_str::SmolStr;
+use ui::math::clamp_f64;
 
 pub const NEWS_FLASH_DURATION_S: f64 = 1.6;
 pub const NEWS_FLASH_PEAK_OPACITY: f32 = 0.28;
 const MAX_TRACKED_FLASHES: usize = 256;
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum NewsFlashKind {
-    Standard,
-    Priority,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NewsSlotFlashAction {
-    TriggerFresh {
-        kind: NewsFlashKind,
-        peak_opacity: f32,
-        duration_s: f64,
-    },
+    TriggerFresh { peak_opacity: f32, duration_s: f64 },
     KeepRunning,
-    TransferRemaining {
-        kind: NewsFlashKind,
-        from_opacity: f32,
-        remaining_s: f64,
-    },
+    TransferRemaining { from_opacity: f32, remaining_s: f64 },
     EnsureOff,
 }
 
@@ -33,17 +20,19 @@ struct FlashGate {
     duration_s: f64,
     active_until_s: f64,
     peak_opacity: f32,
-    kind: NewsFlashKind,
     trigger_seq: u64,
 }
 
 impl FlashGate {
     fn opacity_at(self, now_s: f64) -> f32 {
-        if self.duration_s <= 0.0 || now_s >= self.active_until_s {
+        if !(self.duration_s.is_finite() && self.duration_s > 0.0)
+            || !now_s.is_finite()
+            || now_s >= self.active_until_s
+        {
             return 0.0;
         }
         let elapsed = (now_s - self.start_s).max(0.0);
-        let t = (elapsed / self.duration_s).clamp(0.0, 1.0) as f32;
+        let t = clamp_f64(elapsed / self.duration_s, 0.0, 1.0) as f32;
         let remain = 1.0 - t;
         self.peak_opacity * remain * remain * remain
     }
@@ -66,13 +55,7 @@ impl NewsFlashTracker {
         self.gates.clear();
     }
 
-    pub fn trigger(
-        &mut self,
-        wire_id: SmolStr,
-        kind: NewsFlashKind,
-        now_s: f64,
-        reduce_motion: bool,
-    ) {
+    pub fn trigger(&mut self, wire_id: SmolStr, now_s: f64, reduce_motion: bool) {
         if reduce_motion || !now_s.is_finite() {
             if reduce_motion {
                 self.gates.clear();
@@ -88,7 +71,6 @@ impl NewsFlashTracker {
                 duration_s: NEWS_FLASH_DURATION_S,
                 active_until_s: now_s + NEWS_FLASH_DURATION_S,
                 peak_opacity: NEWS_FLASH_PEAK_OPACITY,
-                kind,
                 trigger_seq: self.seq,
             },
         );
@@ -104,16 +86,6 @@ impl NewsFlashTracker {
         self.gates
             .get(wire_id)
             .map_or(0.0, |gate| gate.opacity_at(now_s))
-    }
-
-    pub fn kind(&self, wire_id: &str, now_s: f64, reduce_motion: bool) -> Option<NewsFlashKind> {
-        if reduce_motion || !now_s.is_finite() {
-            return None;
-        }
-        self.gates
-            .get(wire_id)
-            .filter(|gate| now_s < gate.active_until_s)
-            .map(|gate| gate.kind)
     }
 
     pub fn has_active(&self, now_s: f64, reduce_motion: bool) -> bool {
@@ -148,8 +120,10 @@ impl NewsFlashTracker {
     ) {
         out_actions.clear();
 
-        if reduce_motion {
-            self.gates.clear();
+        if reduce_motion || !now_s.is_finite() {
+            if reduce_motion {
+                self.gates.clear();
+            }
             self.last_reconciled_seq = self.seq;
             out_actions.resize(visible_wire_ids.len(), NewsSlotFlashAction::EnsureOff);
             return;
@@ -170,7 +144,6 @@ impl NewsFlashTracker {
                 Some(gate) if now_s < gate.active_until_s => {
                     if gate.trigger_seq > prev_reconciled {
                         out_actions.push(NewsSlotFlashAction::TriggerFresh {
-                            kind: gate.kind,
                             peak_opacity: gate.peak_opacity,
                             duration_s: gate.duration_s,
                         });
@@ -179,7 +152,6 @@ impl NewsFlashTracker {
                     } else {
                         let remaining_s = (gate.active_until_s - now_s).max(0.0);
                         out_actions.push(NewsSlotFlashAction::TransferRemaining {
-                            kind: gate.kind,
                             from_opacity: gate.opacity_at(now_s),
                             remaining_s,
                         });

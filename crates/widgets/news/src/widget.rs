@@ -12,34 +12,33 @@ use time::UtcOffset;
 use ui::{
     controls::feedback::{ToastItem, ToastTone},
     kit::icon::IconName,
+    math::clamp_f32,
     tree::NodeId,
 };
 use widget::{
     contract::{Widget, WidgetContext, WidgetInit},
     descriptor::{InstrumentRole, WidgetCategory, WidgetDescriptor},
-    header::mount_trailing_header,
     identity::WidgetId,
     persistence::WidgetConfig,
     status::{LocalizedText, NoticeSpec, WidgetStatusState},
 };
 
 use crate::{
-    alerts::NewsAlertEngine,
-    clock::{NewsClock, SystemNewsClock, next_relative_bucket_boundary_ms},
-    config::{DEFAULT_SPLITTER_RATIO, NewsConfig, NewsWarm, clamp_splitter_ratio},
+    alerts::{NewsAlertBatch, NewsAlertEngine},
+    clock::{NewsClock, SystemNewsClock, format_full_timestamp, next_relative_bucket_boundary_ms},
+    config::{NewsConfig, NewsWarm},
     engine::{DisplayRow, IndexedNewsItem, NewsEngine},
-    flash::{NewsFlashKind, NewsFlashTracker},
+    flash::NewsFlashTracker,
     inspector::{
-        INSPECTOR_DOCK_BREAKPOINT_PX, InspectorAction, InspectorRenderData, format_copy_payload,
+        INSPECTOR_DOCK_BREAKPOINT_PX, InspectorAction, InspectorPresentation, InspectorRenderData,
+        format_copy_payload,
     },
     service::{NewsError, NewsService, NewsStreamMessage},
-    sound::{NEWS_SOUND_CUES, NewsSoundThrottle},
-    text::CompiledKeywordRules,
+    sound::{CUE_NEWS_ALERT, NEWS_SOUND_CUES, NewsSoundThrottle},
+    text::normalize_search_lower,
     translation::{NewsTranslationController, TranslationEntryState},
-    view::{NewsUiAction, NewsViewDom},
+    view::{EmptyViewKind, NewsUiAction, NewsViewDom},
 };
-
-const MAX_PENDING_PAUSED_FLASHES: usize = 64;
 
 pub struct NewsWidget {
     body_slot: NodeId,
@@ -51,14 +50,13 @@ pub struct NewsWidget {
     sound_throttle: NewsSoundThrottle,
     flash_tracker: NewsFlashTracker,
     translations: NewsTranslationController,
-    keyword_rules: CompiledKeywordRules,
     clock: Arc<dyn NewsClock>,
     zone: UtcOffset,
     locale: Locale,
     search_query: SmolStr,
-    search_query_lower: String,
+    search_needle_lower: SmolStr,
     selected_wire_id: Option<SmolStr>,
-    inspector_open: bool,
+    presentation: InspectorPresentation,
     scroll_y: f32,
     active_account_id: Option<SmolStr>,
     last_account_gen: u64,
@@ -69,16 +67,18 @@ pub struct NewsWidget {
     manual_translation_ids: AHashSet<SmolStr>,
     deferred_manual_ids: AHashSet<SmolStr>,
     active_auto_batch_ids: Vec<SmolStr>,
-    pending_paused_flashes: Vec<(SmolStr, NewsFlashKind)>,
     had_active_flash: bool,
-    pending_warm_inspector_open: bool,
+    pending_warm_dock_open: bool,
     next_rel_tick_ms: Option<i64>,
-    last_viewport_width: f32,
+    last_panel_width: f32,
+    last_feed_width: f32,
     last_viewport_height: f32,
+    last_scale_milli: u32,
     projection_dirty: bool,
-    toolbar_dirty: bool,
+    header_dirty: bool,
     feed_dirty: bool,
     inspector_dirty: bool,
+    force_inspector_rebuild: bool,
     popover_dirty: bool,
     status_dirty: bool,
     pending_actions: Rc<RefCell<Vec<NewsUiAction>>>,
@@ -96,7 +96,6 @@ impl NewsWidget {
         self.service.stop_all();
         self.engine.clear();
         self.flash_tracker.clear();
-        self.pending_paused_flashes.clear();
         self.had_active_flash = false;
         self.alerts.reset();
         self.sound_throttle.reset();
@@ -104,26 +103,26 @@ impl NewsWidget {
         self.manual_translation_ids.clear();
         self.deferred_manual_ids.clear();
         self.active_auto_batch_ids.clear();
-        self.pending_warm_inspector_open = false;
+        self.pending_warm_dock_open = false;
         self.selected_wire_id = None;
-        self.inspector_open = false;
+        self.presentation = InspectorPresentation::Closed;
         self.search_query = SmolStr::default();
-        self.search_query_lower.clear();
+        self.search_needle_lower = SmolStr::default();
         self.scroll_y = 0.0;
         self.last_synced_ms = None;
         self.last_error = None;
         self.entitled = None;
         self.next_rel_tick_ms = None;
         self.projection_dirty = true;
-        self.toolbar_dirty = true;
+        self.header_dirty = true;
         self.feed_dirty = true;
         self.inspector_dirty = true;
         self.popover_dirty = true;
         self.status_dirty = true;
 
         if let Some(view) = &mut self.view {
-            view.close_popovers(ctx.ui.window);
-            view.invalidate_slot_contents();
+            view.close_all_overlays(ctx.ui.window);
+            view.invalidate_slot_bindings();
         }
 
         self.start_backend_streams(ctx);
@@ -143,7 +142,7 @@ impl NewsWidget {
     }
 
     fn current_scroll_anchor(&self) -> Option<(SmolStr, f32)> {
-        if self.scroll_y <= 0.5 || self.engine.rows.is_empty() {
+        if !(self.scroll_y.is_finite() && self.scroll_y > 0.5) || self.engine.rows.is_empty() {
             return None;
         }
         let idx = self
@@ -151,20 +150,7 @@ impl NewsWidget {
             .row_offsets
             .partition_point(|&offset| offset <= self.scroll_y);
         for candidate in idx..self.engine.rows.len() {
-            if let DisplayRow::Item { wire_id, .. } = &self.engine.rows[candidate] {
-                let rel_offset = self
-                    .engine
-                    .row_offsets
-                    .get(candidate)
-                    .copied()
-                    .unwrap_or(self.scroll_y)
-                    - self.scroll_y;
-                return Some((wire_id.clone(), rel_offset));
-            }
-        }
-        let back_end = idx.min(self.engine.rows.len());
-        for candidate in (0..back_end).rev() {
-            if let DisplayRow::Item { wire_id, .. } = &self.engine.rows[candidate] {
+            if let DisplayRow::Item { wire_id } = &self.engine.rows[candidate] {
                 let rel_offset = self
                     .engine
                     .row_offsets
@@ -178,447 +164,143 @@ impl NewsWidget {
         None
     }
 
-    fn process_ui_actions(&mut self, ctx: &mut WidgetContext<'_>) -> bool {
-        let actions: Vec<NewsUiAction> = {
-            let mut q = self.pending_actions.borrow_mut();
-            if q.is_empty() {
-                return false;
-            }
-            std::mem::take(&mut *q)
-        };
-
-        let tr = ctx.host.language.translate();
-
-        for action in actions {
-            match action {
-                NewsUiAction::QuickCategory(cat) => {
-                    let mask = cat.to_mask();
-                    if self.config.categories != mask {
-                        self.config.categories = mask;
-                        self.projection_dirty = true;
-                        self.toolbar_dirty = true;
-                        self.popover_dirty = true;
-                        ctx.mark_config_dirty();
-                    }
-                }
-                NewsUiAction::SearchChanged(q) => {
-                    if self.search_query != q {
-                        self.search_query_lower = q.trim().to_lowercase();
-                        self.search_query = q;
-                        self.projection_dirty = true;
-                        self.toolbar_dirty = true;
-                        self.inspector_dirty = true;
-                        if let Some(view) = &mut self.view {
-                            view.invalidate_slot_contents();
-                        }
-                    }
-                }
-                NewsUiAction::ViewModeChanged(mode) => {
-                    if self.config.view_mode != mode {
-                        self.config.view_mode = mode;
-                        self.projection_dirty = true;
-                        self.toolbar_dirty = true;
-                        ctx.mark_config_dirty();
-                    }
-                }
-                NewsUiAction::TogglePause => {
-                    let next_paused = !self.engine.paused;
-                    self.set_paused_state(next_paused, ctx);
-                }
-                NewsUiAction::ToggleAutoTranslate => {
-                    self.config.auto_translate = !self.config.auto_translate;
-                    if !self.config.auto_translate {
-                        self.service.cancel_translation_batch();
-                        self.active_auto_batch_ids.clear();
-                        self.translations.invalidate_generation();
-                        for wire_id in self.manual_translation_ids.iter().cloned() {
-                            if self.translation_status.is_ready() {
-                                self.translations.enqueue_manual(wire_id, self.locale);
-                            }
-                        }
-                        self.projection_dirty = true;
-                    }
-                    self.toolbar_dirty = true;
-                    self.feed_dirty = true;
-                    self.inspector_dirty = true;
-                    if let Some(view) = &mut self.view {
-                        view.invalidate_slot_contents();
-                    }
-                    ctx.mark_config_dirty();
-                }
-                NewsUiAction::ToggleFilterPopover => {
-                    let channels = self.engine.channel_registry.active_channels();
-                    if let Some(view) = &mut self.view {
-                        view.toggle_filter_popover(&mut ctx.ui, tr, &channels, &self.config);
-                        self.toolbar_dirty = true;
-                    }
-                }
-                NewsUiAction::ToggleAlertsPopover => {
-                    if let Some(view) = &mut self.view {
-                        view.toggle_alerts_popover(&mut ctx.ui, tr, &self.config);
-                        self.toolbar_dirty = true;
-                    }
-                }
-                NewsUiAction::ToggleCategoryFlag(kind) => {
-                    self.config.categories = self.config.categories.toggle(kind);
-                    self.projection_dirty = true;
-                    self.toolbar_dirty = true;
-                    self.popover_dirty = true;
-                    ctx.mark_config_dirty();
-                }
-                NewsUiAction::ToggleSourceFlag(source) => {
-                    self.config.sources = self.config.sources.toggle(source);
-                    self.projection_dirty = true;
-                    self.toolbar_dirty = true;
-                    self.popover_dirty = true;
-                    ctx.mark_config_dirty();
-                }
-                NewsUiAction::SetSelectedChannels(channels) => {
-                    self.config.selected_channels = channels;
-                    self.config.normalize();
-                    self.projection_dirty = true;
-                    self.toolbar_dirty = true;
-                    self.popover_dirty = true;
-                    ctx.mark_config_dirty();
-                }
-                NewsUiAction::ToggleOnlyBookmarked => {
-                    self.config.only_bookmarked = !self.config.only_bookmarked;
-                    self.projection_dirty = true;
-                    self.toolbar_dirty = true;
-                    self.popover_dirty = true;
-                    ctx.mark_config_dirty();
-                }
-                NewsUiAction::ToggleOnlyPriority => {
-                    self.config.only_priority = !self.config.only_priority;
-                    self.projection_dirty = true;
-                    self.toolbar_dirty = true;
-                    self.popover_dirty = true;
-                    ctx.mark_config_dirty();
-                }
-                NewsUiAction::ToggleDedupEnabled => {
-                    self.config.dedup_enabled = !self.config.dedup_enabled;
-                    self.projection_dirty = true;
-                    self.toolbar_dirty = true;
-                    self.popover_dirty = true;
-                    ctx.mark_config_dirty();
-                }
-                NewsUiAction::UnblockChannel(ch) => {
-                    if self.config.unblock_channel(ch.as_str()) {
-                        self.projection_dirty = true;
-                        self.toolbar_dirty = true;
-                        self.popover_dirty = true;
-                        ctx.mark_config_dirty();
-                    }
-                }
-                NewsUiAction::AddExcludedKeyword(kw) => {
-                    if self.config.add_excluded_keyword(kw.as_str()) {
-                        self.keyword_rules = CompiledKeywordRules::from_config(&self.config);
-                        self.projection_dirty = true;
-                        self.toolbar_dirty = true;
-                        ctx.mark_config_dirty();
-                    }
-                    self.popover_dirty = true;
-                }
-                NewsUiAction::RemoveExcludedKeyword(kw) => {
-                    if self.config.remove_excluded_keyword(kw.as_str()) {
-                        self.keyword_rules = CompiledKeywordRules::from_config(&self.config);
-                        self.projection_dirty = true;
-                        self.toolbar_dirty = true;
-                        self.popover_dirty = true;
-                        ctx.mark_config_dirty();
-                    }
-                }
-                NewsUiAction::ResetFilters => {
-                    self.config.reset_filters();
-                    self.keyword_rules = CompiledKeywordRules::from_config(&self.config);
-                    self.projection_dirty = true;
-                    self.toolbar_dirty = true;
-                    self.popover_dirty = true;
-                    if let Some(view) = &mut self.view {
-                        view.invalidate_slot_contents();
-                    }
-                    ctx.mark_config_dirty();
-                }
-                NewsUiAction::ToggleSoundEnabled => {
-                    self.config.alerts.sound_enabled = !self.config.alerts.sound_enabled;
-                    self.popover_dirty = true;
-                    ctx.mark_config_dirty();
-                }
-                NewsUiAction::ToggleToastEnabled => {
-                    self.config.alerts.toast_enabled = !self.config.alerts.toast_enabled;
-                    self.popover_dirty = true;
-                    ctx.mark_config_dirty();
-                }
-                NewsUiAction::SetAlertScope(scope) => {
-                    self.config.alerts.scope = scope;
-                    self.popover_dirty = true;
-                    ctx.mark_config_dirty();
-                }
-                NewsUiAction::ToggleBreakingEnabled => {
-                    self.config.alerts.breaking_enabled = !self.config.alerts.breaking_enabled;
-                    self.projection_dirty = true;
-                    self.feed_dirty = true;
-                    self.inspector_dirty = true;
-                    self.popover_dirty = true;
-                    if let Some(view) = &mut self.view {
-                        view.invalidate_slot_contents();
-                    }
-                    ctx.mark_config_dirty();
-                }
-                NewsUiAction::AddWatchKeyword(kw) => {
-                    if self.config.add_watch_keyword(kw.as_str()) {
-                        self.keyword_rules = CompiledKeywordRules::from_config(&self.config);
-                        self.feed_dirty = true;
-                        self.inspector_dirty = true;
-                        if let Some(view) = &mut self.view {
-                            view.invalidate_slot_contents();
-                        }
-                        ctx.mark_config_dirty();
-                    }
-                    self.popover_dirty = true;
-                }
-                NewsUiAction::RemoveWatchKeyword(kw) => {
-                    if self.config.remove_watch_keyword(kw.as_str()) {
-                        self.keyword_rules = CompiledKeywordRules::from_config(&self.config);
-                        self.feed_dirty = true;
-                        self.inspector_dirty = true;
-                        self.popover_dirty = true;
-                        if let Some(view) = &mut self.view {
-                            view.invalidate_slot_contents();
-                        }
-                        ctx.mark_config_dirty();
-                    }
-                }
-                NewsUiAction::SelectRow(wire_id) | NewsUiAction::OpenRowDetail(wire_id) => {
-                    let was_open = self.inspector_open;
-                    self.selected_wire_id = Some(wire_id);
-                    self.inspector_open = true;
-                    if !was_open && self.last_viewport_width >= INSPECTOR_DOCK_BREAKPOINT_PX {
-                        self.projection_dirty = true;
-                    }
-                    self.feed_dirty = true;
-                    self.inspector_dirty = true;
-                }
-                NewsUiAction::ToggleBookmark(wire_id) => {
-                    self.engine.toggle_bookmark(wire_id.as_str());
-                    if self.config.only_bookmarked {
-                        self.projection_dirty = true;
-                    }
-                    self.feed_dirty = true;
-                    self.inspector_dirty = true;
-                }
-                NewsUiAction::ToggleRowTranslation(wire_id) => {
-                    self.handle_translate_or_toggle(wire_id);
-                }
-                NewsUiAction::CopyRow(wire_id) => {
-                    self.copy_wire_to_clipboard(ctx, tr, wire_id.as_str());
-                }
-                NewsUiAction::OpenRowUrl(url) => {
-                    ctx.host.open_url(url.as_str());
-                }
-                NewsUiAction::BlockChannel(ch) => {
-                    if self.config.block_channel(ch.as_str()) {
-                        if let Some(selected_id) = self.selected_wire_id.as_deref()
-                            && self.engine.get_by_id(selected_id).is_some_and(|it| {
-                                it.raw.channel.as_deref().is_some_and(|item_ch| {
-                                    item_ch.eq_ignore_ascii_case(ch.as_str())
-                                })
-                            })
-                        {
-                            self.selected_wire_id = None;
-                            self.inspector_open = false;
-                            self.inspector_dirty = true;
-                        }
-                        self.projection_dirty = true;
-                        self.toolbar_dirty = true;
-                        self.popover_dirty = true;
-                        let msg = tr.format(
-                            "widget.news.channel_blocked_toast",
-                            &[("channel", &ch.as_str())],
-                        );
-                        ctx.host.push_toast(ToastItem::new(ToastTone::Info, msg));
-                        ctx.mark_config_dirty();
-                    }
-                }
-                NewsUiAction::JumpToNew => {
-                    if self.engine.paused {
-                        self.set_paused_state(false, ctx);
-                    }
-                    self.scroll_y = 0.0;
-                    self.engine.clear_unseen_above();
-                    self.feed_dirty = true;
-                }
-                NewsUiAction::ScrollTo(y) => {
-                    self.set_scroll_y(y, ctx.ui.window);
-                }
-                NewsUiAction::ScrollDelta(delta) => {
-                    self.set_scroll_y(self.scroll_y + delta, ctx.ui.window);
-                }
-                NewsUiAction::DragSplitter(ratio) => {
-                    self.config.splitter_ratio = clamp_splitter_ratio(ratio);
-                    self.projection_dirty = true;
-                    self.inspector_dirty = true;
-                }
-                NewsUiAction::CommitSplitter(ratio) => {
-                    self.config.splitter_ratio = clamp_splitter_ratio(ratio);
-                    self.projection_dirty = true;
-                    self.inspector_dirty = true;
-                    ctx.mark_config_dirty();
-                }
-                NewsUiAction::ResetSplitter => {
-                    self.config.splitter_ratio = DEFAULT_SPLITTER_RATIO;
-                    self.projection_dirty = true;
-                    self.inspector_dirty = true;
-                    ctx.mark_config_dirty();
-                }
-                NewsUiAction::KeyArrowUp => {
-                    self.move_selection(-1, ctx.ui.window);
-                }
-                NewsUiAction::KeyArrowDown => {
-                    self.move_selection(1, ctx.ui.window);
-                }
-                NewsUiAction::KeyEnter => {
-                    if self.selected_wire_id.is_none() {
-                        self.selected_wire_id = self.first_visible_item_id();
-                    }
-                    if self.selected_wire_id.is_some() {
-                        let was_open = self.inspector_open;
-                        self.inspector_open = true;
-                        if !was_open && self.last_viewport_width >= INSPECTOR_DOCK_BREAKPOINT_PX {
-                            self.projection_dirty = true;
-                        }
-                        self.feed_dirty = true;
-                        self.inspector_dirty = true;
-                    }
-                }
-                NewsUiAction::KeyEscape => {
-                    if let Some(view) = &mut self.view
-                        && (view.filter_popover_open() || view.alerts_popover_open())
-                    {
-                        view.close_popovers(ctx.ui.window);
-                        self.toolbar_dirty = true;
-                    } else if self.inspector_open {
-                        self.inspector_open = false;
-                        if self.last_viewport_width >= INSPECTOR_DOCK_BREAKPOINT_PX {
-                            self.projection_dirty = true;
-                        }
-                        self.inspector_dirty = true;
-                    } else if !self.search_query.is_empty() {
-                        self.search_query = SmolStr::default();
-                        self.search_query_lower.clear();
-                        self.projection_dirty = true;
-                        self.toolbar_dirty = true;
-                        if let Some(view) = &mut self.view {
-                            view.invalidate_slot_contents();
-                        }
-                    }
-                }
-                NewsUiAction::FocusSearch => {
-                    if let Some(view) = &self.view {
-                        view.focus_search(ctx.ui.window);
-                    }
-                }
-                NewsUiAction::ContextMenu { wire_id, position } => {
-                    if let Some(item) = self.engine.get_by_id(wire_id.as_str())
-                        && let Some(view) = &self.view
-                    {
-                        let is_bookmarked = self.engine.is_bookmarked(wire_id.as_str());
-                        let url = item.urls.first().cloned();
-                        let channel = item.raw.channel.clone();
-                        let tr_state = self.translations.state_for(wire_id.as_str(), self.locale);
-                        let is_translated_showing =
-                            matches!(tr_state, TranslationEntryState::Ready(_))
-                                && !self.translations.is_showing_original(wire_id.as_str());
-                        view.open_row_context_menu(
-                            &mut ctx.ui,
-                            position,
-                            wire_id,
-                            is_bookmarked,
-                            url.is_some(),
-                            url,
-                            channel,
-                            is_translated_showing,
-                            tr,
-                        );
-                    }
-                }
-                NewsUiAction::Inspector(act) => match act {
-                    InspectorAction::Prev => self.move_selection(-1, ctx.ui.window),
-                    InspectorAction::Next => self.move_selection(1, ctx.ui.window),
-                    InspectorAction::ToggleBookmark(id) => {
-                        self.engine.toggle_bookmark(id.as_str());
-                        if self.config.only_bookmarked {
-                            self.projection_dirty = true;
-                        }
-                        self.feed_dirty = true;
-                        self.inspector_dirty = true;
-                    }
-                    InspectorAction::TranslateOrToggle(id) => {
-                        self.handle_translate_or_toggle(id);
-                    }
-                    InspectorAction::Copy(id) => {
-                        self.copy_wire_to_clipboard(ctx, tr, id.as_str());
-                    }
-                    InspectorAction::OpenUrl(url) => {
-                        ctx.host.open_url(url.as_str());
-                    }
-                    InspectorAction::Close => {
-                        if self.inspector_open {
-                            self.inspector_open = false;
-                            if self.last_viewport_width >= INSPECTOR_DOCK_BREAKPOINT_PX {
-                                self.projection_dirty = true;
-                            }
-                            self.inspector_dirty = true;
-                        }
-                    }
-                },
-            }
+    fn effective_panel_w(&self, window: &ui::app::Window) -> f32 {
+        let measured = self.view.as_ref().map_or(0.0, |v| v.panel_width(window));
+        if measured.is_finite() && measured > 1.0 {
+            measured
+        } else {
+            self.last_panel_width
         }
-        true
     }
 
-    fn set_paused_state(&mut self, paused: bool, ctx: &WidgetContext<'_>) {
-        if paused {
-            self.engine.set_paused(true);
-            self.toolbar_dirty = true;
+    fn effective_feed_w(&self, window: &ui::app::Window, presentation_changed: bool) -> f32 {
+        let panel_w = self.effective_panel_w(window);
+        let expected = self.view.as_ref().map_or(panel_w, |v| {
+            v.compute_expected_feed_w(panel_w, self.presentation)
+        });
+        let actual = self
+            .view
+            .as_ref()
+            .map_or(0.0, |v| v.rows_viewport_size(window).0);
+        if !presentation_changed && actual.is_finite() && actual > 1.0 {
+            actual
+        } else if expected.is_finite() && expected > 1.0 {
+            expected
+        } else {
+            self.last_feed_width.max(240.0)
+        }
+    }
+
+    fn effective_vp_h(&self, window: &ui::app::Window) -> f32 {
+        let actual = self
+            .view
+            .as_ref()
+            .map_or(0.0, |v| v.rows_viewport_size(window).1);
+        if actual.is_finite() && actual > 1.0 {
+            actual
+        } else {
+            self.last_viewport_height.max(0.0)
+        }
+    }
+
+    fn set_scroll_y(&mut self, raw_y: f32, window: &ui::app::Window) {
+        let vp_h = self.effective_vp_h(window);
+        let max_scroll = (self.engine.total_height - vp_h).max(0.0);
+        let safe_y = if raw_y.is_finite() { raw_y } else { 0.0 };
+        let clamped = clamp_f32(safe_y, 0.0, max_scroll);
+        if (clamped - self.scroll_y).abs() > 0.01 {
+            self.scroll_y = clamped;
+            if self.scroll_y <= 1.0 {
+                self.engine.clear_unseen_above();
+            }
             self.feed_dirty = true;
+        }
+    }
+
+    fn ensure_row_visible(&mut self, wire_id: &str, window: &ui::app::Window) {
+        let Some(idx) = self
+            .engine
+            .rows
+            .iter()
+            .position(|r| matches!(r, DisplayRow::Item { wire_id: id } if id == wire_id))
+        else {
+            return;
+        };
+        let top = self.engine.row_offsets[idx];
+        let bottom = top + self.engine.row_heights[idx];
+        let vp_h = self.effective_vp_h(window);
+        if vp_h <= 1.0 {
             return;
         }
-        self.engine.set_paused(false);
-        let outcome = self.engine.flush_paused(self.zone, &self.keyword_rules);
-        if !outcome.inserted_wire_ids.is_empty() {
-            let was_scrolled = self.scroll_y > 1.0;
-            let anchor = self.current_scroll_anchor();
-            self.apply_projection_rebuild(ctx);
-            if was_scrolled {
-                self.engine.update_unseen_above_for_arrivals(
-                    &outcome.inserted_wire_ids,
-                    anchor.as_ref().map(|(id, _)| id.as_str()),
-                );
-            }
-            let now_s = ctx.ui.window.clock_s();
-            let reduce_motion = ctx.ui.window.reduce_motion();
-            for (wire_id, kind) in self.pending_paused_flashes.drain(..) {
-                if outcome.inserted_wire_ids.iter().any(|id| id == &wire_id) {
-                    self.flash_tracker
-                        .trigger(wire_id, kind, now_s, reduce_motion);
+        if top < self.scroll_y {
+            self.set_scroll_y(top, window);
+        } else if bottom > self.scroll_y + vp_h {
+            self.set_scroll_y(bottom - vp_h, window);
+        }
+    }
+
+    fn step_selection(&mut self, delta: isize, window: &ui::app::Window) {
+        let items: Vec<SmolStr> = self
+            .engine
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                DisplayRow::Item { wire_id } => Some(wire_id.clone()),
+                DisplayRow::DayHeader { .. } => None,
+            })
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        let next_idx = match self
+            .selected_wire_id
+            .as_deref()
+            .and_then(|cur| items.iter().position(|id| id.as_str() == cur))
+        {
+            Some(cur_idx) => {
+                if delta >= 0 {
+                    (cur_idx + delta as usize).min(items.len() - 1)
+                } else {
+                    cur_idx.saturating_sub((-delta) as usize)
                 }
             }
-        } else {
-            self.pending_paused_flashes.clear();
-        }
-        self.toolbar_dirty = true;
+            None => 0,
+        };
+        let next_id = items[next_idx].clone();
+        self.selected_wire_id = Some(next_id.clone());
+        self.ensure_row_visible(next_id.as_str(), window);
         self.feed_dirty = true;
+        if self.presentation != InspectorPresentation::Closed {
+            self.inspector_dirty = true;
+        }
+    }
+
+    fn open_detail_for(&mut self, wire_id: SmolStr, window: &ui::app::Window) {
+        let panel_w = self.effective_panel_w(window);
+        let target_pres = if panel_w >= INSPECTOR_DOCK_BREAKPOINT_PX {
+            InspectorPresentation::Docked
+        } else {
+            InspectorPresentation::Modal
+        };
+        let pres_changed = self.presentation != target_pres;
+        self.selected_wire_id = Some(wire_id);
+        self.presentation = target_pres;
+        self.inspector_dirty = true;
+        self.feed_dirty = true;
+        if pres_changed {
+            self.projection_dirty = true;
+        }
     }
 
     fn handle_translate_or_toggle(&mut self, wire_id: SmolStr) {
         match self.translations.state_for(wire_id.as_str(), self.locale) {
             TranslationEntryState::Ready(_) => {
                 self.translations.toggle_show_original(wire_id.as_str());
+                self.projection_dirty = true;
                 self.feed_dirty = true;
                 self.inspector_dirty = true;
                 if let Some(view) = &mut self.view {
-                    view.invalidate_slot_contents();
+                    view.invalidate_slot_bindings();
                 }
             }
             TranslationEntryState::Pending => {}
@@ -632,7 +314,7 @@ impl NewsWidget {
                 self.feed_dirty = true;
                 self.inspector_dirty = true;
                 if let Some(view) = &mut self.view {
-                    view.invalidate_slot_contents();
+                    view.invalidate_slot_bindings();
                 }
             }
         }
@@ -640,7 +322,7 @@ impl NewsWidget {
 
     fn copy_wire_to_clipboard(&self, ctx: &mut WidgetContext<'_>, tr: &Translate, wire_id: &str) {
         if let Some(item) = self.engine.get_by_id(wire_id) {
-            let payload = format_copy_payload(item, tr);
+            let payload = format_copy_payload(item.raw.title.as_deref(), &item.raw.content);
             ctx.host.set_clipboard(&payload);
             ctx.host.push_toast(ToastItem::new(
                 ToastTone::Success,
@@ -649,103 +331,214 @@ impl NewsWidget {
         }
     }
 
-    fn set_scroll_y(&mut self, raw_y: f32, window: &ui::app::Window) {
-        let max_scroll = if let Some(view) = &self.view {
-            let (_, vp_h) = view.feed_viewport_size(window);
-            (self.engine.total_height - vp_h).max(0.0)
-        } else {
-            self.engine.total_height.max(0.0)
-        };
-        let safe_y = if raw_y.is_finite() { raw_y } else { 0.0 };
-        let clamped = safe_y.clamp(0.0, max_scroll);
-        if (clamped - self.scroll_y).abs() > 0.01 {
-            self.scroll_y = clamped;
-            if clamped <= 1.0 && self.engine.unseen_above_count > 0 {
-                self.engine.clear_unseen_above();
-            }
-            self.feed_dirty = true;
-        }
-    }
+    fn process_ui_actions(&mut self, ctx: &mut WidgetContext<'_>) -> bool {
+        let actions: Vec<NewsUiAction> = self.pending_actions.borrow_mut().drain(..).collect();
+        let mut any = false;
 
-    fn first_visible_item_id(&self) -> Option<SmolStr> {
-        self.engine.rows.iter().find_map(|r| match r {
-            DisplayRow::Item { wire_id, .. } => Some(wire_id.clone()),
-            DisplayRow::DayHeader { .. } => None,
-        })
-    }
-
-    fn move_selection(&mut self, delta: isize, window: &ui::app::Window) {
-        let item_rows: Vec<(usize, &SmolStr)> = self
-            .engine
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, r)| match r {
-                DisplayRow::Item { wire_id, .. } => Some((idx, wire_id)),
-                DisplayRow::DayHeader { .. } => None,
-            })
-            .collect();
-        if item_rows.is_empty() {
-            return;
-        }
-        let next_pos = match self.selected_wire_id.as_deref() {
-            Some(cur) => match item_rows.iter().position(|(_, id)| id.as_str() == cur) {
-                Some(pos) => {
-                    let target = (pos as isize + delta).clamp(0, item_rows.len() as isize - 1);
-                    target as usize
-                }
-                None => 0,
-            },
-            None => 0,
-        };
-        let (row_idx, wire_id) = item_rows[next_pos];
-        let next_id = wire_id.clone();
-        if self.selected_wire_id.as_ref() != Some(&next_id) {
-            self.selected_wire_id = Some(next_id);
-            self.feed_dirty = true;
+        if let Some(view) = &mut self.view
+            && view.check_external_modal_dismiss(ctx.ui.window)
+            && self.presentation == InspectorPresentation::Modal
+        {
+            self.presentation = InspectorPresentation::Closed;
             self.inspector_dirty = true;
-            self.ensure_row_visible(row_idx, window);
+            any = true;
         }
-    }
 
-    fn ensure_row_visible(&mut self, row_idx: usize, window: &ui::app::Window) {
-        let Some(view) = &self.view else {
-            return;
-        };
-        let (_, vp_h) = view.feed_viewport_size(window);
-        let row_top = self.engine.row_offsets.get(row_idx).copied().unwrap_or(0.0);
-        let row_h = self.engine.row_heights.get(row_idx).copied().unwrap_or(0.0);
-        let row_bottom = row_top + row_h;
-        if row_top < self.scroll_y {
-            self.set_scroll_y(row_top, window);
-        } else if row_bottom > self.scroll_y + vp_h {
-            self.set_scroll_y(row_bottom - vp_h, window);
+        if actions.is_empty() {
+            return any;
         }
-    }
+        any = true;
 
-    fn prev_next_flags(&self) -> (bool, bool) {
-        let Some(selected) = self.selected_wire_id.as_deref() else {
-            return (false, false);
-        };
-        let mut seen_selected = false;
-        let mut has_prev = false;
-        let mut has_next = false;
-        for row in &self.engine.rows {
-            if let DisplayRow::Item { wire_id, .. } = row {
-                if wire_id.as_str() == selected {
-                    seen_selected = true;
-                } else if !seen_selected {
-                    has_prev = true;
-                } else {
-                    has_next = true;
-                    break;
+        let tr = ctx.host.language.translate();
+
+        for action in actions {
+            match action {
+                NewsUiAction::SearchChanged(next) => {
+                    if self.search_query != next {
+                        self.search_query = next.clone();
+                        self.search_needle_lower = normalize_search_lower(next.as_str());
+                        self.projection_dirty = true;
+                        self.header_dirty = true;
+                        self.feed_dirty = true;
+                        self.inspector_dirty = true;
+                    }
+                }
+                NewsUiAction::ToggleSettingsPopover => {
+                    if let Some(view) = &mut self.view {
+                        view.toggle_settings_popover(
+                            ctx.ui.window,
+                            &ctx.ui.theme,
+                            tr,
+                            &self.config,
+                        );
+                    }
+                    self.header_dirty = true;
+                }
+                NewsUiAction::SettingsPopoverDismissed(pid) => {
+                    if let Some(view) = &mut self.view {
+                        view.on_settings_popover_dismissed(pid);
+                    }
+                    self.header_dirty = true;
+                }
+                NewsUiAction::ViewModeChanged(mode) => {
+                    if self.config.view_mode != mode {
+                        self.config.view_mode = mode;
+                        self.engine.clear_exact_heights();
+                        self.projection_dirty = true;
+                        self.feed_dirty = true;
+                        self.popover_dirty = true;
+                        ctx.mark_config_dirty();
+                    }
+                }
+                NewsUiAction::ToggleCategoryFlag(kind) => {
+                    self.config.categories = self.config.categories.toggle(kind);
+                    self.projection_dirty = true;
+                    self.header_dirty = true;
+                    self.feed_dirty = true;
+                    self.popover_dirty = true;
+                    ctx.mark_config_dirty();
+                }
+                NewsUiAction::ToggleSoundEnabled => {
+                    self.config.alerts.sound_enabled = !self.config.alerts.sound_enabled;
+                    self.popover_dirty = true;
+                    ctx.mark_config_dirty();
+                }
+                NewsUiAction::ToggleToastEnabled => {
+                    self.config.alerts.toast_enabled = !self.config.alerts.toast_enabled;
+                    self.popover_dirty = true;
+                    ctx.mark_config_dirty();
+                }
+                NewsUiAction::ToggleAutoTranslate => {
+                    self.config.auto_translate = !self.config.auto_translate;
+                    self.popover_dirty = true;
+                    self.feed_dirty = true;
+                    ctx.mark_config_dirty();
+                }
+                NewsUiAction::SelectRow(wire_id) => {
+                    self.selected_wire_id = Some(wire_id);
+                    self.feed_dirty = true;
+                    if self.presentation != InspectorPresentation::Closed {
+                        self.inspector_dirty = true;
+                    }
+                }
+                NewsUiAction::OpenRowDetail(wire_id) => {
+                    self.open_detail_for(wire_id, ctx.ui.window);
+                }
+                NewsUiAction::ToggleRowTranslation(wire_id) => {
+                    self.handle_translate_or_toggle(wire_id);
+                }
+                NewsUiAction::CopyRow(wire_id) => {
+                    self.copy_wire_to_clipboard(ctx, tr, wire_id.as_str());
+                }
+                NewsUiAction::JumpToNew => {
+                    self.engine.clear_unseen_above();
+                    self.set_scroll_y(0.0, ctx.ui.window);
+                    self.feed_dirty = true;
+                }
+                NewsUiAction::ScrollTo(offset) => {
+                    self.set_scroll_y(offset, ctx.ui.window);
+                }
+                NewsUiAction::ScrollDelta(delta) => {
+                    self.set_scroll_y(self.scroll_y + delta, ctx.ui.window);
+                }
+                NewsUiAction::KeyArrowUp => {
+                    self.step_selection(-1, ctx.ui.window);
+                }
+                NewsUiAction::KeyArrowDown => {
+                    self.step_selection(1, ctx.ui.window);
+                }
+                NewsUiAction::KeyEnter => {
+                    if let Some(wid) = self.selected_wire_id.clone() {
+                        self.open_detail_for(wid, ctx.ui.window);
+                    }
+                }
+                NewsUiAction::KeyEscape => {
+                    let search_focused = self
+                        .view
+                        .as_ref()
+                        .is_some_and(|v| v.is_search_focused(ctx.ui.window));
+                    if search_focused {
+                        if !self.search_query.is_empty() {
+                            self.search_query = SmolStr::default();
+                            self.search_needle_lower = SmolStr::default();
+                            self.projection_dirty = true;
+                            self.header_dirty = true;
+                            self.feed_dirty = true;
+                            self.inspector_dirty = true;
+                        } else if let Some(view) = &self.view {
+                            view.focus_body(ctx.ui.window);
+                        }
+                    } else if self.presentation == InspectorPresentation::Docked {
+                        self.presentation = InspectorPresentation::Closed;
+                        self.projection_dirty = true;
+                        self.inspector_dirty = true;
+                        self.feed_dirty = true;
+                    } else if !self.search_query.is_empty() {
+                        self.search_query = SmolStr::default();
+                        self.search_needle_lower = SmolStr::default();
+                        self.projection_dirty = true;
+                        self.header_dirty = true;
+                        self.feed_dirty = true;
+                        self.inspector_dirty = true;
+                    }
+                }
+                NewsUiAction::FocusSearch => {
+                    if let Some(view) = &self.view {
+                        view.focus_search(ctx.ui.window);
+                    }
+                }
+                NewsUiAction::ContextMenu { wire_id, pos } => {
+                    self.selected_wire_id = Some(wire_id.clone());
+                    self.feed_dirty = true;
+                    let tr_state = self.translations.state_for(wire_id.as_str(), self.locale);
+                    let show_tr = !self.translations.is_showing_original(wire_id.as_str());
+                    if let Some(view) = &mut self.view {
+                        view.open_context_menu(
+                            ctx.ui.window,
+                            &ctx.ui.theme,
+                            tr,
+                            wire_id,
+                            pos,
+                            &tr_state,
+                            show_tr,
+                        );
+                    }
+                }
+                NewsUiAction::ContextMenuClosed(pid) => {
+                    if let Some(view) = &mut self.view {
+                        view.on_context_menu_closed(pid);
+                    }
+                }
+                NewsUiAction::Inspector(insp_action) => match insp_action {
+                    InspectorAction::TranslateOrToggle(wid) => {
+                        self.handle_translate_or_toggle(wid);
+                    }
+                    InspectorAction::Copy(wid) => {
+                        self.copy_wire_to_clipboard(ctx, tr, wid.as_str());
+                    }
+                    InspectorAction::Close => {
+                        let was_docked = self.presentation == InspectorPresentation::Docked;
+                        if self.presentation != InspectorPresentation::Closed {
+                            self.presentation = InspectorPresentation::Closed;
+                            self.inspector_dirty = true;
+                            self.feed_dirty = true;
+                            if was_docked {
+                                self.projection_dirty = true;
+                            }
+                        }
+                    }
+                },
+                NewsUiAction::UpgradePlans => {
+                    if let Some(source) = ctx.host.service::<dyn KytrixDataSource>() {
+                        ctx.host.open_url(source.account_portal_url());
+                    }
                 }
             }
         }
-        (has_prev, has_next)
+        any
     }
 
-    fn drain_streams(&mut self, ctx: &mut WidgetContext<'_>, now_ms: i64) -> bool {
+    fn drain_streams(&mut self, ctx: &mut WidgetContext<'_>, now_ms: UnixMillis) -> bool {
         let mut any = false;
 
         for ent in self.service.drain_entitlements() {
@@ -780,8 +573,7 @@ impl NewsWidget {
                     self.status_dirty = true;
                 }
                 NewsStreamMessage::Snapshot(items) => {
-                    self.engine
-                        .ingest_snapshot(items, self.zone, &self.keyword_rules);
+                    self.engine.ingest_snapshot(items, self.zone);
                     let baseline: Vec<&str> = self
                         .engine
                         .items
@@ -789,11 +581,10 @@ impl NewsWidget {
                         .map(|it| it.wire_id.as_str())
                         .collect();
                     self.alerts.seed_baseline(baseline);
-                    self.last_synced_ms = Some(now_ms);
+                    self.last_synced_ms = Some(now_ms.as_i64());
                     self.last_error = None;
                     self.projection_dirty = true;
                     self.feed_dirty = true;
-                    self.popover_dirty = true;
                     self.status_dirty = true;
                 }
                 NewsStreamMessage::LiveBatch(items) => {
@@ -825,7 +616,7 @@ impl NewsWidget {
                         self.projection_dirty = true;
                     }
                     if let Some(view) = &mut self.view {
-                        view.invalidate_slot_contents();
+                        view.invalidate_slot_bindings();
                     }
                 }
                 self.inspector_dirty = true;
@@ -848,7 +639,7 @@ impl NewsWidget {
                 self.feed_dirty = true;
                 self.inspector_dirty = true;
                 if let Some(view) = &mut self.view {
-                    view.invalidate_slot_contents();
+                    view.invalidate_slot_bindings();
                 }
             }
         }
@@ -860,44 +651,23 @@ impl NewsWidget {
         &mut self,
         ctx: &mut WidgetContext<'_>,
         items: Vec<NewsItem>,
-        now_ms: i64,
+        now_ms: UnixMillis,
     ) {
-        self.last_synced_ms = Some(now_ms);
+        self.last_synced_ms = Some(now_ms.as_i64());
         let tr = ctx.host.language.translate();
-
-        if self.engine.paused {
-            let staged = self
-                .engine
-                .stage_paused(items, self.zone, &self.keyword_rules);
-            let refs: Vec<&IndexedNewsItem> = staged.iter().collect();
-            let mut batch =
-                self.alerts
-                    .evaluate_live_batch(&refs, &self.config, &self.keyword_rules, tr);
-            for flash in batch.flash_items.drain(..) {
-                if self.pending_paused_flashes.len() >= MAX_PENDING_PAUSED_FLASHES {
-                    self.pending_paused_flashes.remove(0);
-                }
-                self.pending_paused_flashes.push(flash);
-            }
-            self.dispatch_alerts(ctx, batch, now_ms);
-            self.feed_dirty = true;
-            return;
-        }
-
         let was_scrolled = self.scroll_y > 1.0;
         let anchor = self.current_scroll_anchor();
-        let outcome = self
-            .engine
-            .ingest_live(items, self.zone, &self.keyword_rules);
+        let outcome = self.engine.ingest_live(items, self.zone);
         if !outcome.inserted_wire_ids.is_empty() {
-            self.apply_projection_rebuild(ctx);
+            self.apply_projection_rebuild(ctx, false);
             if was_scrolled {
                 self.engine.update_unseen_above_for_arrivals(
                     &outcome.inserted_wire_ids,
                     anchor.as_ref().map(|(id, _)| id.as_str()),
                 );
             }
-            self.popover_dirty = true;
+            self.feed_dirty = true;
+            self.status_dirty = true;
         } else {
             self.feed_dirty = true;
         }
@@ -907,29 +677,21 @@ impl NewsWidget {
             .iter()
             .filter_map(|id| self.engine.get_by_id(id.as_str()))
             .collect();
-        let batch = self
-            .alerts
-            .evaluate_live_batch(&refs, &self.config, &self.keyword_rules, tr);
-        self.dispatch_alerts(ctx, batch, now_ms);
+        let batch = self.alerts.evaluate_live_batch(&refs, &self.config, tr);
+        self.dispatch_alerts(ctx, batch, now_ms.as_i64());
     }
 
-    fn dispatch_alerts(
-        &mut self,
-        ctx: &mut WidgetContext<'_>,
-        batch: crate::alerts::NewsAlertBatch,
-        now_ms: i64,
-    ) {
+    fn dispatch_alerts(&mut self, ctx: &mut WidgetContext<'_>, batch: NewsAlertBatch, now_ms: i64) {
         let now_s = ctx.ui.window.clock_s();
-        let reduce_motion = ctx.ui.window.reduce_motion();
-        for (wire_id, kind) in batch.flash_items {
-            self.flash_tracker
-                .trigger(wire_id, kind, now_s, reduce_motion);
+        let reduce_motion = ctx.ui.theme.config.reduce_motion || ctx.ui.window.reduce_motion();
+        for wire_id in batch.flash_ids {
+            self.flash_tracker.trigger(wire_id, now_s, reduce_motion);
         }
-        if let Some(tone) = batch.highest_tone
-            && self.sound_throttle.allow_and_record(tone, now_ms)
+        if batch.should_play_sound
+            && self.sound_throttle.allow_and_record(now_ms)
             && let Some(audio) = ctx.host.audio()
         {
-            audio.play_cue(tone.cue_id().as_str());
+            audio.play_cue(CUE_NEWS_ALERT.as_str());
         }
         if let Some(toast) = batch.toast {
             ctx.host.push_toast(toast);
@@ -945,16 +707,14 @@ impl NewsWidget {
         };
         let translator: Arc<dyn LocalTranslator> = tr_svc;
 
-        if self.config.auto_translate
-            && let Some(view) = &self.view
-        {
-            let (_, vp_h) = view.feed_viewport_size(ctx.ui.window);
+        if self.config.auto_translate {
+            let vp_h = self.effective_vp_h(ctx.ui.window);
             let visible = self.engine.visible_window(self.scroll_y, vp_h, 0);
             let locale = self.locale;
             let mut visible_set = AHashSet::new();
             let visible_ids: Vec<(SmolStr, bool)> = visible
                 .filter_map(|idx| match self.engine.rows.get(idx) {
-                    Some(DisplayRow::Item { wire_id, .. }) => {
+                    Some(DisplayRow::Item { wire_id }) => {
                         visible_set.insert(wire_id.clone());
                         let item = self.engine.get_by_id(wire_id.as_str())?;
                         let needs = match locale {
@@ -981,7 +741,7 @@ impl NewsWidget {
                     self.translations.enqueue_manual(wire_id, locale);
                 }
                 if let Some(view) = &mut self.view {
-                    view.invalidate_slot_contents();
+                    view.invalidate_slot_bindings();
                 }
                 self.projection_dirty = true;
             }
@@ -1008,91 +768,118 @@ impl NewsWidget {
             }
             self.service.start_translation_batch(translator, req);
             if let Some(view) = &mut self.view {
-                view.invalidate_slot_contents();
+                view.invalidate_slot_bindings();
             }
-            self.apply_projection_rebuild(ctx);
+            self.apply_projection_rebuild(ctx, false);
         } else if self.projection_dirty {
-            self.apply_projection_rebuild(ctx);
+            self.apply_projection_rebuild(ctx, false);
         }
     }
 
-    fn apply_projection_rebuild(&mut self, ctx: &WidgetContext<'_>) {
-        let container_w = self.view.as_ref().map_or(self.last_viewport_width, |v| {
-            v.container_width(ctx.ui.window)
-        });
-        let feed_w = if self.inspector_open && container_w >= INSPECTOR_DOCK_BREAKPOINT_PX {
-            (container_w * clamp_splitter_ratio(self.config.splitter_ratio))
-                .round()
-                .max(180.0)
-        } else {
-            container_w.max(240.0)
-        };
+    fn apply_projection_rebuild(&mut self, ctx: &WidgetContext<'_>, presentation_changed: bool) {
+        let mut feed_w = self.effective_feed_w(ctx.ui.window, presentation_changed);
+        let vp_h = self.effective_vp_h(ctx.ui.window);
+        let badge_w = self.view.as_ref().map_or(48.0, |v| v.badge_width_px());
         let anchor = self.current_scroll_anchor();
-        let adjusted_scroll = self.engine.rebuild_projection(
+
+        let adjusted = self.engine.rebuild_projection(
             &self.config,
-            self.search_query_lower.as_str(),
+            self.search_query.as_str(),
             feed_w,
-            self.zone,
+            badge_w,
             &self.translations,
             &ctx.ui.theme,
             anchor.as_ref().map(|(id, off)| (id.as_str(), *off)),
             self.locale,
         );
-        if let Some(next_y) = adjusted_scroll {
+        if let Some(next_y) = adjusted {
             self.scroll_y = next_y;
         }
-        let max_scroll = if let Some(view) = &self.view {
-            let (_, vp_h) = view.feed_viewport_size(ctx.ui.window);
-            (self.engine.total_height - vp_h).max(0.0)
-        } else {
-            self.engine.total_height.max(0.0)
-        };
-        let safe_y = if self.scroll_y.is_finite() {
-            self.scroll_y
-        } else {
-            0.0
-        };
-        self.scroll_y = safe_y.clamp(0.0, max_scroll);
+
         if let Some(selected_id) = self.selected_wire_id.as_deref()
-            && !self.engine.rows.iter().any(|r| {
-                matches!(r, DisplayRow::Item { wire_id, .. } if wire_id.as_str() == selected_id)
-            })
+            && !self
+                .engine
+                .rows
+                .iter()
+                .any(|r| matches!(r, DisplayRow::Item { wire_id } if wire_id == selected_id))
         {
+            let was_docked = self.presentation == InspectorPresentation::Docked;
             self.selected_wire_id = None;
-            self.inspector_open = false;
+            self.presentation = InspectorPresentation::Closed;
+            self.inspector_dirty = true;
+            if was_docked {
+                feed_w = self.effective_feed_w(ctx.ui.window, true);
+                let _ = self.engine.rebuild_projection(
+                    &self.config,
+                    self.search_query.as_str(),
+                    feed_w,
+                    badge_w,
+                    &self.translations,
+                    &ctx.ui.theme,
+                    None,
+                    self.locale,
+                );
+            }
         }
+
         if let Some(view) = &mut self.view {
-            view.invalidate_window();
+            view.mark_window_dirty();
+            view.shape_visible_and_reconcile(
+                &mut self.engine,
+                &self.config,
+                &self.translations,
+                &ctx.ui.theme,
+                self.locale,
+                feed_w,
+                vp_h,
+                ctx.ui.window.scale().value(),
+                &mut self.scroll_y,
+            );
+        } else {
+            let max_scroll = (self.engine.total_height - vp_h).max(0.0);
+            self.scroll_y = clamp_f32(self.scroll_y, 0.0, max_scroll);
         }
+
+        self.last_feed_width = feed_w;
         self.projection_dirty = false;
         self.feed_dirty = true;
-        if self.inspector_open {
-            self.inspector_dirty = true;
-        }
     }
 
-    fn recompute_relative_tick(&mut self, now_ms: i64, window: &ui::app::Window) {
-        let Some(view) = &self.view else {
-            self.next_rel_tick_ms = None;
-            return;
-        };
-        let now_unix = UnixMillis::new(now_ms).unwrap_or(UnixMillis::ZERO);
-        let (_, vp_h) = view.feed_viewport_size(window);
-        let visible = self.engine.visible_window(self.scroll_y, vp_h, 0);
+    fn recompute_relative_tick(&mut self, now_ms: UnixMillis, window: &ui::app::Window) {
+        let vp_h = self.effective_vp_h(window);
+        let vis = self.engine.visible_window(self.scroll_y, vp_h, 0);
         let mut earliest: Option<i64> = None;
-        for row_idx in visible {
-            if let Some(DisplayRow::Item { wire_id, .. }) = self.engine.rows.get(row_idx)
-                && let Some(item) = self.engine.get_by_id(wire_id.as_str())
-                && let Some(next) =
-                    next_relative_bucket_boundary_ms(item.raw.published_at_ms, now_unix)
+        for idx in vis {
+            let DisplayRow::Item { ref wire_id } = self.engine.rows[idx] else {
+                continue;
+            };
+            let Some(item) = self.engine.get_by_id(wire_id.as_str()) else {
+                continue;
+            };
+            if let Some(boundary) =
+                next_relative_bucket_boundary_ms(item.raw.published_at_ms, now_ms)
             {
-                earliest = Some(match earliest {
-                    Some(cur) => cur.min(next),
-                    None => next,
-                });
+                earliest = Some(earliest.map_or(boundary, |cur| cur.min(boundary)));
             }
         }
         self.next_rel_tick_ms = earliest;
+    }
+
+    fn current_empty_kind(&self) -> EmptyViewKind {
+        if self.active_account_id.is_none() || self.entitled == Some(false) {
+            return EmptyViewKind::None;
+        }
+        if self.engine.items.is_empty() {
+            if self.last_synced_ms.is_some() {
+                EmptyViewKind::EmptyFeed
+            } else {
+                EmptyViewKind::None
+            }
+        } else if self.engine.rows.is_empty() {
+            EmptyViewKind::EmptyFiltered
+        } else {
+            EmptyViewKind::None
+        }
     }
 
     fn current_status(&self, ctx: &WidgetContext<'_>) -> (WidgetStatusState, bool) {
@@ -1112,18 +899,10 @@ impl NewsWidget {
                 has_content,
             );
         }
-        if !self.engine.items.is_empty() {
+        if !self.engine.items.is_empty() || self.last_synced_ms.is_some() {
             return (WidgetStatusState::Ready, true);
         }
         (WidgetStatusState::Connecting, false)
-    }
-
-    fn is_item_priority(&self, item: &IndexedNewsItem) -> bool {
-        (self.config.alerts.breaking_enabled && item.is_breaking)
-            || !self
-                .keyword_rules
-                .matched_watch_keywords(item.search_haystack_lower.as_str())
-                .is_empty()
     }
 
     pub const fn engine(&self) -> &NewsEngine {
@@ -1150,8 +929,12 @@ impl NewsWidget {
         self.selected_wire_id.as_deref()
     }
 
+    pub const fn presentation(&self) -> InspectorPresentation {
+        self.presentation
+    }
+
     pub const fn inspector_open(&self) -> bool {
-        self.inspector_open
+        !matches!(self.presentation, InspectorPresentation::Closed)
     }
 
     pub const fn view(&self) -> Option<&NewsViewDom> {
@@ -1182,17 +965,22 @@ impl Widget for NewsWidget {
     fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
         let mut config = init.config;
         config.normalize();
-        let keyword_rules = CompiledKeywordRules::from_config(&config);
         let zone = ctx.host.current_time_zone(ctx.reactive);
         let locale = ctx.host.language.current();
         let active_account_id = ctx.host.account.current();
         let last_account_gen = ctx.host.account.generation();
-        let header_slot = mount_trailing_header(&mut ctx.ui, init.header_slot);
         let runtime = ctx.host.runtime.clone();
+        let raw_scale = ctx.ui.window.scale().value();
+        let initial_scale = if raw_scale.is_finite() {
+            raw_scale.max(0.5)
+        } else {
+            1.0
+        };
+        let last_scale_milli = (initial_scale * 1000.0).round() as u32;
 
         let mut widget = Self {
             body_slot: init.body_slot,
-            header_slot,
+            header_slot: init.header_slot,
             config,
             engine: NewsEngine::new(),
             service: NewsService::new(runtime),
@@ -1200,14 +988,13 @@ impl Widget for NewsWidget {
             sound_throttle: NewsSoundThrottle::new(),
             flash_tracker: NewsFlashTracker::new(),
             translations: NewsTranslationController::new(),
-            keyword_rules,
             clock: Arc::new(SystemNewsClock),
             zone,
             locale,
             search_query: SmolStr::default(),
-            search_query_lower: String::new(),
+            search_needle_lower: SmolStr::default(),
             selected_wire_id: None,
-            inspector_open: false,
+            presentation: InspectorPresentation::Closed,
             scroll_y: 0.0,
             active_account_id: active_account_id.clone(),
             last_account_gen,
@@ -1218,16 +1005,18 @@ impl Widget for NewsWidget {
             manual_translation_ids: AHashSet::new(),
             deferred_manual_ids: AHashSet::new(),
             active_auto_batch_ids: Vec::new(),
-            pending_paused_flashes: Vec::new(),
             had_active_flash: false,
-            pending_warm_inspector_open: false,
+            pending_warm_dock_open: false,
             next_rel_tick_ms: None,
-            last_viewport_width: 0.0,
+            last_panel_width: 0.0,
+            last_feed_width: 0.0,
             last_viewport_height: 0.0,
+            last_scale_milli,
             projection_dirty: true,
-            toolbar_dirty: true,
+            header_dirty: true,
             feed_dirty: true,
             inspector_dirty: true,
+            force_inspector_rebuild: false,
             popover_dirty: false,
             status_dirty: true,
             pending_actions: Rc::new(RefCell::new(Vec::new())),
@@ -1240,21 +1029,18 @@ impl Widget for NewsWidget {
             && Some(warm.account_id.as_str()) == active_account_id.as_deref()
         {
             warm.normalize();
-            widget.engine.hydrate_warm(
-                &warm,
-                active_account_id.as_deref(),
-                widget.zone,
-                &widget.keyword_rules,
-            );
+            widget
+                .engine
+                .hydrate_warm(&warm, active_account_id.as_deref(), widget.zone);
             widget.selected_wire_id = warm.selected_wire_id;
             widget.scroll_y = if warm.scroll_y.is_finite() {
                 warm.scroll_y.max(0.0)
             } else {
                 0.0
             };
-            widget.search_query_lower = warm.search_query.trim().to_lowercase();
+            widget.search_needle_lower = normalize_search_lower(warm.search_query.as_str());
             widget.search_query = warm.search_query;
-            widget.pending_warm_inspector_open = widget.selected_wire_id.is_some();
+            widget.pending_warm_dock_open = widget.selected_wire_id.is_some();
             let baseline: Vec<&str> = widget
                 .engine
                 .items
@@ -1266,20 +1052,30 @@ impl Widget for NewsWidget {
 
         let actions = Rc::clone(&widget.pending_actions);
         let wake = ctx.host.dispatcher.clone();
-        let on_action: Rc<dyn Fn(NewsUiAction)> = Rc::new(move |action| {
+        let on_action = move |action| {
             actions.borrow_mut().push(action);
             wake.wake();
-        });
+        };
 
         let tr = ctx.host.language.translate();
-        let view = NewsViewDom::mount(&mut ctx.ui, init.body_slot, tr, on_action);
-        widget.last_viewport_width = view.container_width(ctx.ui.window);
-        widget.last_viewport_height = view.feed_viewport_size(ctx.ui.window).1;
-        if widget.pending_warm_inspector_open
-            && widget.last_viewport_width >= INSPECTOR_DOCK_BREAKPOINT_PX
-        {
-            widget.inspector_open = true;
-            widget.pending_warm_inspector_open = false;
+        let view = NewsViewDom::mount(
+            &mut ctx.ui,
+            init.header_slot,
+            init.body_slot,
+            locale,
+            tr,
+            on_action,
+        );
+        let panel_w = view.panel_width(ctx.ui.window);
+        let (feed_w, vp_h) = view.rows_viewport_size(ctx.ui.window);
+        widget.last_panel_width = panel_w;
+        widget.last_feed_width = feed_w;
+        widget.last_viewport_height = vp_h;
+        if widget.pending_warm_dock_open && panel_w > 1.0 {
+            widget.pending_warm_dock_open = false;
+            if panel_w >= INSPECTOR_DOCK_BREAKPOINT_PX && widget.selected_wire_id.is_some() {
+                widget.presentation = InspectorPresentation::Docked;
+            }
         }
         widget.view = Some(view);
 
@@ -1288,9 +1084,9 @@ impl Widget for NewsWidget {
     }
 
     fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
-        let now_ms = self.clock.now_ms().as_i64();
+        let now_ms = self.clock.now_ms();
         let now_s = ctx.ui.window.clock_s();
-        let reduce_motion = ctx.ui.window.reduce_motion();
+        let reduce_motion = ctx.ui.theme.config.reduce_motion || ctx.ui.window.reduce_motion();
 
         let account_gen = ctx.host.account.generation();
         if account_gen != self.last_account_gen {
@@ -1303,34 +1099,78 @@ impl Widget for NewsWidget {
         }
 
         let drained_streams = self.drain_streams(ctx, now_ms);
+        let prev_presentation = self.presentation;
         let processed_ui = self.process_ui_actions(ctx);
 
-        let (container_w, vp_h) =
-            self.view
-                .as_ref()
-                .map_or((self.last_viewport_width, self.last_viewport_height), |v| {
-                    (
-                        v.container_width(ctx.ui.window),
-                        v.feed_viewport_size(ctx.ui.window).1,
-                    )
-                });
-        if self.pending_warm_inspector_open && container_w > 1.0 {
-            self.pending_warm_inspector_open = false;
-            if container_w >= INSPECTOR_DOCK_BREAKPOINT_PX && self.selected_wire_id.is_some() {
-                self.inspector_open = true;
+        let (panel_w, actual_feed_w, vp_h) = self.view.as_ref().map_or(
+            (
+                self.last_panel_width,
+                self.last_feed_width,
+                self.last_viewport_height,
+            ),
+            |v| {
+                let pw = v.panel_width(ctx.ui.window);
+                let (fw, vh) = v.rows_viewport_size(ctx.ui.window);
+                (pw, fw, vh)
+            },
+        );
+
+        if self.pending_warm_dock_open && panel_w > 1.0 {
+            self.pending_warm_dock_open = false;
+            if panel_w >= INSPECTOR_DOCK_BREAKPOINT_PX && self.selected_wire_id.is_some() {
+                self.presentation = InspectorPresentation::Docked;
                 self.projection_dirty = true;
                 self.inspector_dirty = true;
             }
         }
-        if (container_w - self.last_viewport_width).abs() > 0.5 {
-            self.last_viewport_width = container_w;
-            self.toolbar_dirty = true;
+
+        if panel_w > 1.0 && panel_w < INSPECTOR_DOCK_BREAKPOINT_PX {
+            if self.presentation == InspectorPresentation::Docked {
+                self.presentation = InspectorPresentation::Closed;
+                self.projection_dirty = true;
+                self.inspector_dirty = true;
+            }
+        } else if panel_w >= INSPECTOR_DOCK_BREAKPOINT_PX
+            && self.presentation == InspectorPresentation::Modal
+        {
+            self.presentation = InspectorPresentation::Docked;
             self.projection_dirty = true;
             self.inspector_dirty = true;
         }
-        if (vp_h - self.last_viewport_height).abs() > 0.5 {
+
+        let presentation_changed = self.presentation != prev_presentation;
+        if panel_w > 1.0 && (panel_w - self.last_panel_width).abs() > 0.5 {
+            self.last_panel_width = panel_w;
+            self.header_dirty = true;
+            self.projection_dirty = true;
+            self.inspector_dirty = true;
+        }
+        if !presentation_changed
+            && actual_feed_w > 1.0
+            && (actual_feed_w - self.last_feed_width).abs() > 0.5
+        {
+            self.last_feed_width = actual_feed_w;
+            self.projection_dirty = true;
+        }
+        if vp_h > 1.0 && (vp_h - self.last_viewport_height).abs() > 0.5 {
             self.last_viewport_height = vp_h;
-            self.set_scroll_y(self.scroll_y, ctx.ui.window);
+            self.feed_dirty = true;
+        }
+        let raw_scale = ctx.ui.window.scale().value();
+        let cur_scale = if raw_scale.is_finite() {
+            raw_scale.max(0.5)
+        } else {
+            1.0
+        };
+        let scale_milli = (cur_scale * 1000.0).round() as u32;
+        if scale_milli != self.last_scale_milli {
+            self.last_scale_milli = scale_milli;
+            self.engine.clear_exact_heights();
+            self.projection_dirty = true;
+            self.feed_dirty = true;
+            if let Some(view) = &mut self.view {
+                view.mark_window_dirty();
+            }
         }
 
         let flash_active = self.flash_tracker.has_active(now_s, reduce_motion);
@@ -1341,7 +1181,7 @@ impl Widget for NewsWidget {
 
         let mut rel_tick_due = false;
         if let Some(tick_ms) = self.next_rel_tick_ms
-            && now_ms >= tick_ms
+            && now_ms.as_i64() >= tick_ms
         {
             rel_tick_due = true;
             self.next_rel_tick_ms = None;
@@ -1349,43 +1189,19 @@ impl Widget for NewsWidget {
 
         if !drained_streams
             && !processed_ui
+            && !presentation_changed
             && !self.projection_dirty
-            && !self.toolbar_dirty
+            && !self.header_dirty
             && !self.feed_dirty
             && !self.inspector_dirty
             && !self.popover_dirty
             && !self.status_dirty
         {
             if rel_tick_due {
-                let tr = ctx.host.language.translate();
-                if let Some(view) = &mut self.view {
-                    let _ = view.sync_visible_relative_times(
-                        ctx.ui.window,
-                        &self.engine,
-                        self.scroll_y,
-                        now_ms,
-                        self.zone,
-                        tr,
-                    );
-                }
-                self.recompute_relative_tick(now_ms, ctx.ui.window);
+                self.feed_dirty = true;
+            } else {
+                return;
             }
-            return;
-        }
-
-        if rel_tick_due && !self.feed_dirty {
-            let tr = ctx.host.language.translate();
-            if let Some(view) = &mut self.view {
-                let _ = view.sync_visible_relative_times(
-                    ctx.ui.window,
-                    &self.engine,
-                    self.scroll_y,
-                    now_ms,
-                    self.zone,
-                    tr,
-                );
-            }
-            self.recompute_relative_tick(now_ms, ctx.ui.window);
         }
 
         if self.status_dirty {
@@ -1397,99 +1213,125 @@ impl Widget for NewsWidget {
         let tr = ctx.host.language.translate();
 
         if self.projection_dirty {
-            self.apply_projection_rebuild(ctx);
+            self.apply_projection_rebuild(ctx, presentation_changed);
         }
 
         self.schedule_translations(ctx);
 
-        if self.toolbar_dirty
+        if self.header_dirty
             && let Some(view) = &mut self.view
         {
-            view.sync_toolbar(
+            view.sync_header(
                 ctx.ui.window,
                 &ctx.ui.theme,
-                container_w,
-                &self.config,
-                self.search_query.as_str(),
-                self.engine.paused,
                 tr,
+                self.search_query.as_str(),
+                !self.config.categories.is_all(),
+                false,
             );
-            self.toolbar_dirty = false;
+            self.header_dirty = false;
         }
 
         if self.popover_dirty
             && let Some(view) = &mut self.view
         {
-            let channels = self.engine.channel_registry.active_channels();
-            view.sync_open_popovers(ctx.ui.window, &ctx.ui.theme, &self.config, &channels);
+            view.sync_settings_popover(ctx.ui.window, &ctx.ui.theme, &self.config);
             self.popover_dirty = false;
         }
 
-        if self.feed_dirty {
-            if let Some(view) = &mut self.view {
-                view.sync_feed(
-                    &mut ctx.ui,
-                    &self.engine,
-                    &mut self.flash_tracker,
-                    &self.translations,
-                    &self.config,
-                    &self.keyword_rules,
-                    self.search_query_lower.as_str(),
-                    self.selected_wire_id.as_deref(),
-                    self.scroll_y,
-                    now_ms,
-                    self.zone,
-                    self.locale,
-                    tr,
-                );
-            }
-            self.recompute_relative_tick(now_ms, ctx.ui.window);
-            self.feed_dirty = false;
-        }
-
         if self.inspector_dirty {
-            let (has_prev, has_next) = self.prev_next_flags();
-            let selected_item = if self.inspector_open {
+            let pres = self.presentation;
+            let eff_panel_w = self.effective_panel_w(ctx.ui.window);
+            let selected_item = if pres != InspectorPresentation::Closed {
                 self.selected_wire_id
                     .as_deref()
                     .and_then(|id| self.engine.get_by_id(id))
             } else {
                 None
             };
-            let splitter_ratio = self.config.splitter_ratio;
+            let force_rebuild = self.force_inspector_rebuild;
+            self.force_inspector_rebuild = false;
             if let Some(item) = selected_item {
-                let is_priority = self.is_item_priority(item);
-                let cluster = self.engine.cluster_for(item.wire_id.as_str());
-                let is_bookmarked = self.engine.is_bookmarked(item.wire_id.as_str());
                 let tr_state = self
                     .translations
                     .state_for(item.wire_id.as_str(), self.locale);
-                let show_original = self.translations.is_showing_original(item.wire_id.as_str());
-                let manual_requested = self.manual_translation_ids.contains(&item.wire_id);
+                let show_translated = !self.translations.is_showing_original(item.wire_id.as_str());
+                let time_label = format_full_timestamp(item.raw.published_at_ms, self.zone);
+                let model_missing = !self.translation_status.is_ready()
+                    && !matches!(self.translation_status, LocalTranslationStatus::Loading)
+                    && (self.manual_translation_ids.contains(&item.wire_id)
+                        || !matches!(tr_state, TranslationEntryState::Idle));
+                let data = InspectorRenderData {
+                    item,
+                    time_label,
+                    tr_state,
+                    show_translated,
+                    is_modal: pres == InspectorPresentation::Modal,
+                    search_needle_lower: self.search_needle_lower.as_str(),
+                    model_missing,
+                };
                 if let Some(view) = &mut self.view {
-                    let data = InspectorRenderData {
-                        item,
-                        is_priority,
-                        cluster,
-                        is_bookmarked,
-                        has_prev,
-                        has_next,
-                        translation_state: tr_state,
-                        show_original,
-                        translation_status: self.translation_status,
-                        manual_translation_requested: manual_requested,
-                        search_query_lower: self.search_query_lower.as_str(),
-                        watch_keywords: self.keyword_rules.watch_keywords(),
-                        zone: self.zone,
-                        locale: self.locale,
+                    view.sync_presentation_and_inspector(
+                        ctx.ui.window,
+                        &ctx.ui.theme,
                         tr,
-                    };
-                    view.sync_inspector(&mut ctx.ui, container_w, splitter_ratio, Some(data), tr);
+                        pres,
+                        eff_panel_w,
+                        Some(data),
+                        force_rebuild,
+                    );
                 }
             } else if let Some(view) = &mut self.view {
-                view.sync_inspector(&mut ctx.ui, container_w, splitter_ratio, None, tr);
+                view.sync_presentation_and_inspector(
+                    ctx.ui.window,
+                    &ctx.ui.theme,
+                    tr,
+                    InspectorPresentation::Closed,
+                    eff_panel_w,
+                    None,
+                    force_rebuild,
+                );
             }
             self.inspector_dirty = false;
+        }
+
+        if self.feed_dirty {
+            let empty_kind = self.current_empty_kind();
+            let feed_w = self.effective_feed_w(ctx.ui.window, presentation_changed);
+            let vp_h = self.effective_vp_h(ctx.ui.window);
+            if let Some(view) = &mut self.view {
+                view.shape_visible_and_reconcile(
+                    &mut self.engine,
+                    &self.config,
+                    &self.translations,
+                    &ctx.ui.theme,
+                    self.locale,
+                    feed_w,
+                    vp_h,
+                    ctx.ui.window.scale().value(),
+                    &mut self.scroll_y,
+                );
+                view.sync_feed_view(
+                    ctx.ui.window,
+                    &ctx.ui.theme,
+                    self.locale,
+                    tr,
+                    &self.engine,
+                    &self.config,
+                    &self.translations,
+                    &mut self.flash_tracker,
+                    self.selected_wire_id.as_deref(),
+                    self.search_query.as_str(),
+                    self.scroll_y,
+                    vp_h,
+                    now_ms,
+                    self.zone,
+                    empty_kind,
+                    self.engine.unseen_above_count,
+                );
+            }
+            self.recompute_relative_tick(now_ms, ctx.ui.window);
+            self.feed_dirty = false;
         }
     }
 
@@ -1519,21 +1361,40 @@ impl Widget for NewsWidget {
             self.engine.regroup_timezone(next_zone);
             self.projection_dirty = true;
         }
-        if next_locale != self.locale {
+        let locale_changed = next_locale != self.locale;
+        if locale_changed {
             self.locale = next_locale;
             self.service.cancel_translation_batch();
             self.active_auto_batch_ids.clear();
             self.translations.invalidate_generation();
             self.projection_dirty = true;
         }
-        self.toolbar_dirty = true;
+        let tr = ctx.host.language.translate();
+        if let Some(view) = &mut self.view {
+            let badge_or_loc_changed =
+                view.refresh_theme_and_locale(ctx.ui.window, &ctx.ui.theme, self.locale, tr);
+            if badge_or_loc_changed {
+                self.projection_dirty = true;
+            }
+            view.invalidate_slot_bindings();
+            if view.settings_popover_panel().is_some() {
+                view.close_settings_popover(ctx.ui.window);
+            }
+            view.sync_header(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                tr,
+                self.search_query.as_str(),
+                !self.config.categories.is_all(),
+                locale_changed,
+            );
+        }
+        self.header_dirty = true;
         self.feed_dirty = true;
         self.inspector_dirty = true;
+        self.force_inspector_rebuild = true;
         self.popover_dirty = true;
         self.status_dirty = true;
-        if let Some(view) = &mut self.view {
-            view.invalidate_slot_contents();
-        }
     }
 
     fn config(&self) -> Self::Config {
@@ -1555,7 +1416,7 @@ impl Widget for NewsWidget {
 
     fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
         if let Some(view) = &mut self.view {
-            view.close_popovers(ctx.ui.window);
+            view.close_all_overlays(ctx.ui.window);
         }
         self.service.stop_all();
         self.view = None;

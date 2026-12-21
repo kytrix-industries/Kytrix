@@ -1,124 +1,202 @@
 use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
+    cell::Cell,
+    rc::{Rc, Weak},
+    sync::Arc,
 };
 
-use data_core::download::LocalTranslationStatus;
-use i18n::{locale::Locale, translate::Translate};
-use kytrix_model::domains::{NewsKind, NewsSource};
-use smol_str::{SmolStr, format_smolstr};
-use time::UtcOffset;
+use i18n::translate::Translate;
+use kytrix_model::domains::NewsKind;
+use smol_str::SmolStr;
 use ui::{
+    app::Window,
     controls::{
-        button::{IconButton, IconButtonHandle, IconButtonStyle},
-        feedback::{AlertBanner, AlertTone, Badge, BadgeTone, Spinner},
-        navigation::ScrollArea,
+        button::{ButtonTone, IconButton, IconButtonHandle, IconButtonStyle},
+        feedback::{
+            AlertBanner, AlertBannerHandle, AlertTone, Badge, BadgeHandle, BadgeTone, Spinner,
+        },
+        forms::SectionCard,
+        navigation::{ScrollArea, ScrollAreaHandle},
         overlay::{ModalHandle, ModalPreset, ModalShell},
     },
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        interactive::wire_click_handler,
-        surface::Separator,
-    },
-    math::{CornerRadii, LogicalEdges, px},
+    kit::{context::UiContext, icon::IconName, surface::Separator},
+    math::{LogicalEdges, LogicalPoint, clamp_f32, px},
     style::{LayoutStyle, VisualStyle},
-    text::shaper::{TextContent, TextSpan, TextStyle},
-    theme::{ControlSize, IconSize, SurfaceRole, TextRole},
+    text::shaper::{TextContent, TextOverflow, TextWrap},
+    theme::{ControlSize, TextRole, Theme},
     tree::{NodeId, ScrollAxes},
 };
 
 use crate::{
-    clock::format_full_timestamp,
-    engine::{DedupCluster, IndexedNewsItem},
-    text::{MAX_EXTRACTED_URLS, build_highlight_spans},
-    translation::TranslationEntryState,
+    engine::IndexedNewsItem,
+    text::build_search_highlight_spans,
+    translation::{TranslatedNews, TranslationEntryState},
 };
 
-pub const INSPECTOR_DOCK_BREAKPOINT_PX: f32 = 760.0;
-const MODAL_INSPECTOR_WIDTH_PX: f32 = 560.0;
-const MAX_CLUSTER_SOURCE_ROWS: usize = 8;
+pub const INSPECTOR_DOCK_BREAKPOINT_PX: f32 = 560.0;
+pub const DOCK_FEED_MIN_WIDTH_PX: f32 = 320.0;
+pub const DOCK_INSPECTOR_MIN_WIDTH_PX: f32 = 240.0;
+pub const DOCK_INSPECTOR_MAX_WIDTH_PX: f32 = 440.0;
+pub const DOCK_DIVIDER_PX: f32 = 1.0;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+pub fn compute_dock_width(panel_w: f32) -> f32 {
+    if !panel_w.is_finite() {
+        return DOCK_INSPECTOR_MIN_WIDTH_PX;
+    }
+    let upper =
+        (panel_w - DOCK_FEED_MIN_WIDTH_PX - DOCK_DIVIDER_PX).max(DOCK_INSPECTOR_MIN_WIDTH_PX);
+    clamp_f32(
+        (panel_w * 0.38).round(),
+        DOCK_INSPECTOR_MIN_WIDTH_PX,
+        DOCK_INSPECTOR_MAX_WIDTH_PX,
+    )
+    .min(upper)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InspectorPresentation {
+    #[default]
+    Closed,
+    Docked,
+    Modal,
+}
+
+#[derive(Clone, Debug)]
 pub enum InspectorAction {
-    Prev,
-    Next,
-    ToggleBookmark(SmolStr),
     TranslateOrToggle(SmolStr),
     Copy(SmolStr),
-    OpenUrl(SmolStr),
     Close,
 }
 
 pub struct InspectorRenderData<'a> {
     pub item: &'a IndexedNewsItem,
-    pub is_priority: bool,
-    pub cluster: Option<&'a DedupCluster>,
-    pub is_bookmarked: bool,
-    pub has_prev: bool,
-    pub has_next: bool,
-    pub translation_state: TranslationEntryState,
-    pub show_original: bool,
-    pub translation_status: LocalTranslationStatus,
-    pub manual_translation_requested: bool,
-    pub search_query_lower: &'a str,
-    pub watch_keywords: &'a [SmolStr],
-    pub zone: UtcOffset,
-    pub locale: Locale,
-    pub tr: &'a Translate,
+    pub time_label: SmolStr,
+    pub tr_state: TranslationEntryState,
+    pub show_translated: bool,
+    pub is_modal: bool,
+    pub search_needle_lower: &'a str,
+    pub model_missing: bool,
 }
 
-struct SharedInspectorBindings {
-    current_wire_id: RefCell<Option<SmolStr>>,
-    urls: RefCell<[SmolStr; MAX_EXTRACTED_URLS]>,
-    has_prev: Cell<bool>,
-    has_next: Cell<bool>,
+pub fn format_copy_payload(title: Option<&str>, content: &str) -> String {
+    match title.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => format!("{t}\n\n{content}"),
+        None => content.to_owned(),
+    }
 }
 
-struct UrlRowSlot {
-    row: NodeId,
-    label: NodeId,
+fn ls() -> LayoutStyle {
+    LayoutStyle::default()
 }
 
-struct ClusterSourceSlot {
-    row: NodeId,
-    delta_label: NodeId,
-    source_label: NodeId,
-    text_label: NodeId,
+fn col_w(gap: f32) -> LayoutStyle {
+    ls().column().gap(px(0.0), px(gap)).width_percent(1.0)
+}
+
+fn row_c(gap: f32) -> LayoutStyle {
+    ls().row().align_center().gap(px(gap), px(0.0))
+}
+
+fn row_w(gap: f32) -> LayoutStyle {
+    ls().row().gap(px(gap), px(0.0)).width_percent(1.0)
+}
+
+fn mount_box_plain(ui: &mut UiContext<'_>, parent: NodeId, layout: LayoutStyle) -> NodeId {
+    ui.mount_box(parent, layout, VisualStyle::default())
+}
+
+fn mount_text_content(
+    ui: &mut UiContext<'_>,
+    parent: NodeId,
+    content: TextContent,
+    layout: LayoutStyle,
+) -> NodeId {
+    let style = content.style_override.clone().unwrap_or_default();
+    let node = ui.mount_text_styled(parent, content.text.clone(), style, layout);
+    ui.window.set_text_content(node, content);
+    node
+}
+
+fn kind_badge_spec(kind: NewsKind, tr: &Translate) -> (SmolStr, BadgeTone) {
+    match kind {
+        NewsKind::General => (tr.text("widget.news.general"), BadgeTone::Neutral),
+        NewsKind::Crypto => (tr.text("widget.news.crypto"), BadgeTone::Accent),
+        NewsKind::Political => (tr.text("widget.news.political"), BadgeTone::Info),
+    }
+}
+
+fn set_highlighted_text(
+    window: &mut Window,
+    node: NodeId,
+    text: &str,
+    needle_lower: &str,
+    highlight_color: ui::color::Color,
+) {
+    let mut content = window
+        .text_content(node)
+        .cloned()
+        .unwrap_or_else(|| TextContent::plain(SmolStr::new_static("")));
+    content.text = SmolStr::new(text);
+    content.spans = build_search_highlight_spans(text, needle_lower, highlight_color);
+    content.version = content.version.wrapping_add(1);
+    window.set_text_content(node, content);
+}
+
+fn set_node_visible(window: &mut Window, node: NodeId, visible: bool, layout: fn() -> LayoutStyle) {
+    let next = if visible {
+        layout()
+    } else {
+        ls().display_none()
+    };
+    let _ = window.set_layout_style(node, next);
+}
+
+fn tr_header_layout() -> LayoutStyle {
+    row_c(4.0).width_percent(1.0).justify_between()
+}
+
+fn tr_spinner_layout() -> LayoutStyle {
+    row_c(0.0).flex_shrink(0.0)
+}
+
+fn tr_body_layout() -> LayoutStyle {
+    ls().width_percent(1.0).min_width(px(0.0))
+}
+
+fn tr_sep_layout() -> LayoutStyle {
+    ls().width_percent(1.0).height(px(1.0)).flex_shrink(0.0)
+}
+
+fn tr_meta_layout() -> LayoutStyle {
+    ls().width_percent(1.0).min_width(px(0.0))
+}
+
+fn tr_banner_layout() -> LayoutStyle {
+    row_c(8.0)
+        .width_percent(1.0)
+        .padding(LogicalEdges::xy(px(12.0), px(8.0)))
 }
 
 pub struct NewsInspectorBodyDom {
-    pub root: NodeId,
-    prev_btn: IconButtonHandle,
-    next_btn: IconButtonHandle,
-    bookmark_btn: IconButtonHandle,
+    root: NodeId,
+    scroll_area: ScrollAreaHandle,
+    title_text: NodeId,
     translate_btn: IconButtonHandle,
     copy_btn: IconButtonHandle,
     close_btn: IconButtonHandle,
-    badge_general: NodeId,
-    badge_crypto: NodeId,
-    badge_political: NodeId,
-    badge_priority: NodeId,
-    badge_breaking: NodeId,
-    meta_source: NodeId,
-    meta_time: NodeId,
-    title_text: NodeId,
+    category_badge: BadgeHandle,
+    time_text: NodeId,
     body_text: NodeId,
     translation_card: NodeId,
-    translation_header_label: NodeId,
-    translation_spinner: NodeId,
-    translated_text: NodeId,
-    translation_error_text: NodeId,
-    original_header_label: NodeId,
-    original_text: NodeId,
-    model_missing_banner: NodeId,
-    urls_section: NodeId,
-    urls_heading: NodeId,
-    url_slots: Vec<UrlRowSlot>,
-    cluster_section: NodeId,
-    cluster_heading: NodeId,
-    cluster_slots: Vec<ClusterSourceSlot>,
-    bindings: Rc<SharedInspectorBindings>,
+    tr_header_row: NodeId,
+    tr_status_label: NodeId,
+    tr_spinner_slot: NodeId,
+    tr_text: NodeId,
+    tr_sep: NodeId,
+    tr_orig_label: NodeId,
+    tr_orig_text: NodeId,
+    model_banner: AlertBannerHandle,
+    rendered_wire_id: Option<SmolStr>,
+    active_wire_id: Rc<std::cell::RefCell<SmolStr>>,
 }
 
 impl NewsInspectorBodyDom {
@@ -126,766 +204,473 @@ impl NewsInspectorBodyDom {
         ui: &mut UiContext<'_>,
         parent: NodeId,
         tr: &Translate,
-        on_action: Rc<dyn Fn(InspectorAction)>,
+        is_modal: bool,
+        emit: &Rc<dyn Fn(InspectorAction)>,
     ) -> Self {
-        let bindings = Rc::new(SharedInspectorBindings {
-            current_wire_id: RefCell::new(None),
-            urls: RefCell::new(std::array::from_fn(|_| SmolStr::default())),
-            has_prev: Cell::new(false),
-            has_next: Cell::new(false),
-        });
+        let p = ui.theme.palette;
+        let sp = ui.theme.spacing;
+        let active_wire_id = Rc::new(std::cell::RefCell::new(SmolStr::new_static("")));
 
-        let root = ui.mount_surface(
+        let root = mount_box_plain(
+            ui,
             parent,
-            SurfaceRole::Canvas,
-            LayoutStyle::default()
-                .column()
-                .fill()
-                .min_size(px(0.0), px(0.0))
+            col_w(0.0)
+                .width_percent(1.0)
+                .flex_grow(1.0)
+                .min_height(px(0.0))
                 .overflow_hidden(),
         );
-
-        let header = ui.mount_surface(
-            root,
-            SurfaceRole::GlassPanel,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .justify_between()
-                .width_percent(1.0)
-                .padding(LogicalEdges::xy(ui.theme.spacing.sm, ui.theme.spacing.xs))
-                .flex_shrink(0.0),
-        );
-        let _header_sep = Separator::horizontal().mount(ui, root);
-
-        let left_nav = ui.mount_box(
-            header,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .gap(ui.theme.spacing.xxs, ui.theme.spacing.xxs),
-            VisualStyle::default(),
-        );
-        let right_actions = ui.mount_box(
-            header,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .gap(ui.theme.spacing.xxs, ui.theme.spacing.xxs),
-            VisualStyle::default(),
-        );
-
-        let prev_bindings = Rc::clone(&bindings);
-        let prev_cb = Rc::clone(&on_action);
-        let prev_label = tr.text("widget.news.prev_item");
-        let prev_btn = IconButton::new(IconName::ChevronUp, prev_label.clone())
-            .size(ControlSize::Xs)
-            .style(IconButtonStyle::TintOnly)
-            .tooltip(prev_label)
-            .mount_with(ui, left_nav, move || {
-                if prev_bindings.has_prev.get() {
-                    prev_cb(InspectorAction::Prev);
-                }
-            });
-
-        let next_bindings = Rc::clone(&bindings);
-        let next_cb = Rc::clone(&on_action);
-        let next_label = tr.text("widget.news.next_item");
-        let next_btn = IconButton::new(IconName::ChevronDown, next_label.clone())
-            .size(ControlSize::Xs)
-            .style(IconButtonStyle::TintOnly)
-            .tooltip(next_label)
-            .mount_with(ui, left_nav, move || {
-                if next_bindings.has_next.get() {
-                    next_cb(InspectorAction::Next);
-                }
-            });
-
-        let bm_bindings = Rc::clone(&bindings);
-        let bm_cb = Rc::clone(&on_action);
-        let bm_label = tr.text("widget.news.bookmark_add");
-        let bookmark_btn = IconButton::new(IconName::Star, bm_label.clone())
-            .size(ControlSize::Xs)
-            .style(IconButtonStyle::TintOnly)
-            .tooltip(bm_label)
-            .mount_with(ui, right_actions, move || {
-                if let Some(wire_id) = bm_bindings.current_wire_id.borrow().clone() {
-                    bm_cb(InspectorAction::ToggleBookmark(wire_id));
-                }
-            });
-
-        let tr_bindings = Rc::clone(&bindings);
-        let tr_cb = Rc::clone(&on_action);
-        let tr_label = tr.text("widget.news.translate_action");
-        let translate_btn = IconButton::new(IconName::Translate, tr_label.clone())
-            .size(ControlSize::Xs)
-            .style(IconButtonStyle::TintOnly)
-            .tooltip(tr_label)
-            .mount_with(ui, right_actions, move || {
-                if let Some(wire_id) = tr_bindings.current_wire_id.borrow().clone() {
-                    tr_cb(InspectorAction::TranslateOrToggle(wire_id));
-                }
-            });
-
-        let cp_bindings = Rc::clone(&bindings);
-        let cp_cb = Rc::clone(&on_action);
-        let cp_label = tr.text("widget.news.copy_content");
-        let copy_btn = IconButton::new(IconName::Copy, cp_label.clone())
-            .size(ControlSize::Xs)
-            .style(IconButtonStyle::TintOnly)
-            .tooltip(cp_label)
-            .mount_with(ui, right_actions, move || {
-                if let Some(wire_id) = cp_bindings.current_wire_id.borrow().clone() {
-                    cp_cb(InspectorAction::Copy(wire_id));
-                }
-            });
-
-        let close_cb = Rc::clone(&on_action);
-        let close_label = tr.text("widget.news.close");
-        let close_btn = IconButton::new(IconName::Close, close_label.clone())
-            .size(ControlSize::Xs)
-            .style(IconButtonStyle::TintOnly)
-            .tooltip(close_label)
-            .mount_with(ui, right_actions, move || {
-                close_cb(InspectorAction::Close);
-            });
-
-        let scroll_handle = ScrollArea::new()
+        let scroll_area = ScrollArea::new()
             .axes(ScrollAxes::Vertical)
             .layout(
-                LayoutStyle::default()
+                ls().width_percent(1.0)
                     .flex_grow(1.0)
-                    .width_percent(1.0)
+                    .flex_shrink(1.0)
                     .min_height(px(0.0)),
             )
             .mount(ui, root);
 
-        let content_col = ui.mount_box(
-            scroll_handle.viewport(),
-            LayoutStyle::default()
-                .column()
-                .width_percent(1.0)
-                .padding(LogicalEdges::all(ui.theme.spacing.md))
-                .gap(ui.theme.spacing.sm, ui.theme.spacing.sm),
-            VisualStyle::default(),
+        let content_col = mount_box_plain(
+            ui,
+            scroll_area.viewport(),
+            col_w(sp.sm.0).padding(LogicalEdges::all(sp.sm)),
         );
 
-        let meta_row = ui.mount_box(
-            content_col,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .justify_between()
-                .width_percent(1.0)
-                .gap(ui.theme.spacing.xs, ui.theme.spacing.xs),
-            VisualStyle::default(),
-        );
-
-        let badges_row = ui.mount_box(
-            meta_row,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .gap(ui.theme.spacing.xs, ui.theme.spacing.xs)
-                .flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-
-        let badge_general = Badge::new(tr.text("widget.news.general"))
-            .tone(BadgeTone::Neutral)
-            .mount(ui, badges_row)
-            .root();
-        let badge_crypto = Badge::new(tr.text("widget.news.crypto"))
-            .tone(BadgeTone::Accent)
-            .mount(ui, badges_row)
-            .root();
-        let badge_political = Badge::new(tr.text("widget.news.political"))
-            .tone(BadgeTone::Info)
-            .mount(ui, badges_row)
-            .root();
-        let badge_priority = Badge::new(tr.text("widget.news.priority_badge"))
-            .tone(BadgeTone::Warning)
-            .mount(ui, badges_row)
-            .root();
-        let badge_breaking = Badge::new(tr.text("widget.news.breaking_badge"))
-            .tone(BadgeTone::Danger)
-            .mount(ui, badges_row)
-            .root();
-
-        let meta_time = ui.mount_text_styled(
-            meta_row,
-            "",
+        let hdr_top = mount_box_plain(ui, content_col, row_w(sp.sm.0).justify_between());
+        let mut title_tc = TextContent::plain(SmolStr::new_static(""));
+        title_tc.style_override = Some(
             ui.theme
-                .text_style(TextRole::Meta, ui.theme.palette.text_muted)
-                .tabular(),
-            LayoutStyle::default(),
+                .text_style(TextRole::SectionTitle, p.text_primary)
+                .with_wrap(TextWrap::Word)
+                .with_overflow(TextOverflow::Clip),
         );
-        let meta_source = ui.mount_text(
+        let title_text = mount_text_content(
+            ui,
+            hdr_top,
+            title_tc,
+            ls().flex_grow(1.0).min_width(px(0.0)),
+        );
+
+        let actions_row = mount_box_plain(ui, hdr_top, row_c(sp.xxs.0).flex_shrink(0.0));
+        let wid_tr = Rc::clone(&active_wire_id);
+        let emit_tr = Rc::clone(emit);
+        let tr_lbl = tr.text("widget.news.translate_action");
+        let translate_btn = IconButton::new(IconName::Translate, tr_lbl.clone())
+            .style(IconButtonStyle::Surface)
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Xs)
+            .tooltip(tr_lbl)
+            .mount_with(ui, actions_row, move || {
+                let wid = wid_tr.borrow().clone();
+                if !wid.is_empty() {
+                    emit_tr(InspectorAction::TranslateOrToggle(wid));
+                }
+            });
+
+        let wid_cp = Rc::clone(&active_wire_id);
+        let emit_cp = Rc::clone(emit);
+        let cp_lbl = tr.text("widget.news.copy_content");
+        let copy_btn = IconButton::new(IconName::Copy, cp_lbl.clone())
+            .style(IconButtonStyle::Surface)
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Xs)
+            .tooltip(cp_lbl)
+            .mount_with(ui, actions_row, move || {
+                let wid = wid_cp.borrow().clone();
+                if !wid.is_empty() {
+                    emit_cp(InspectorAction::Copy(wid));
+                }
+            });
+
+        let emit_cl = Rc::clone(emit);
+        let close_lbl = tr.text("widget.news.close");
+        let close_btn = IconButton::new(IconName::Close, close_lbl.clone())
+            .style(IconButtonStyle::TintOnly)
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Xs)
+            .tooltip(close_lbl)
+            .mount_with(ui, actions_row, move || {
+                emit_cl(InspectorAction::Close);
+            });
+        if is_modal {
+            let _ = ui
+                .window
+                .set_layout_style(close_btn.root(), ls().display_none());
+        }
+
+        let meta_row = mount_box_plain(
+            ui,
             content_col,
+            row_c(sp.sm.0).width_percent(1.0).overflow_hidden(),
+        );
+        let category_badge = Badge::new(tr.text("widget.news.general"))
+            .tone(BadgeTone::Neutral)
+            .mount(ui, meta_row);
+        let mut time_tc = TextContent::plain(SmolStr::new_static(""));
+        time_tc.style_override = Some(
+            ui.theme
+                .text_style(TextRole::NumericCompact, p.text_secondary)
+                .tabular()
+                .with_wrap(TextWrap::NoWrap)
+                .with_overflow(TextOverflow::Ellipsis),
+        );
+        let time_text = mount_text_content(
+            ui,
+            meta_row,
+            time_tc,
+            ls().flex_grow(1.0).flex_shrink(1.0).min_width(px(0.0)),
+        );
+
+        let body_card = SectionCard::new()
+            .padding(LogicalEdges::all(sp.sm))
+            .gap(sp.xs)
+            .mount(ui, content_col);
+        let mut body_tc = TextContent::plain(SmolStr::new_static(""));
+        body_tc.style_override = Some(
+            ui.theme
+                .text_style(TextRole::Body, p.text_primary)
+                .with_wrap(TextWrap::Word)
+                .with_overflow(TextOverflow::Clip),
+        );
+        let body_text = mount_text_content(ui, body_card, body_tc, tr_body_layout());
+
+        let translation_card = SectionCard::new()
+            .padding(LogicalEdges::all(sp.sm))
+            .gap(sp.xs)
+            .mount(ui, content_col);
+        let tr_header_row = mount_box_plain(ui, translation_card, tr_header_layout());
+        let tr_status_label = ui.mount_text(
+            tr_header_row,
             "",
             TextRole::Meta,
-            ui.theme.palette.text_secondary,
-            LayoutStyle::default(),
+            p.text_secondary,
+            ls().flex_grow(1.0).min_width(px(0.0)),
         );
-        let title_text = ui.mount_text(
-            content_col,
-            "",
-            TextRole::SectionTitle,
-            ui.theme.palette.text_primary,
-            LayoutStyle::default().width_percent(1.0).min_width(px(0.0)),
-        );
-        let body_text = ui.mount_text(
-            content_col,
-            "",
-            TextRole::Body,
-            ui.theme.palette.text_primary,
-            LayoutStyle::default().width_percent(1.0).min_width(px(0.0)),
-        );
+        let tr_spinner_slot = mount_box_plain(ui, tr_header_row, ls().display_none());
+        let _ = Spinner::new(px(12.0)).mount(ui, tr_spinner_slot);
 
-        let translation_card = ui.mount_surface(
-            content_col,
-            SurfaceRole::SectionCard,
-            LayoutStyle::default()
-                .column()
-                .display_none()
-                .width_percent(1.0)
-                .padding(LogicalEdges::all(ui.theme.spacing.sm))
-                .gap(ui.theme.spacing.xs, ui.theme.spacing.xs),
+        let mut tr_tc = TextContent::plain(SmolStr::new_static(""));
+        tr_tc.style_override = Some(
+            ui.theme
+                .text_style(TextRole::Body, p.text_primary)
+                .with_wrap(TextWrap::Word)
+                .with_overflow(TextOverflow::Clip),
         );
-
-        let translation_header_row = ui.mount_box(
-            translation_card,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .gap(ui.theme.spacing.xs, ui.theme.spacing.xs),
-            VisualStyle::default(),
-        );
-        let translation_header_label = ui.mount_text(
-            translation_header_row,
-            tr.text("widget.news.translate_bilingual_translated"),
-            TextRole::ControlLabel,
-            ui.theme.palette.accent,
-            LayoutStyle::default(),
-        );
-        let translation_spinner = Spinner::new(IconSize::Xs.px()).mount(ui, translation_header_row);
-
-        let translated_text = ui.mount_text(
-            translation_card,
-            "",
-            TextRole::Body,
-            ui.theme.palette.text_primary,
-            LayoutStyle::default().width_percent(1.0).min_width(px(0.0)),
-        );
-        let translation_error_text = ui.mount_text(
-            translation_card,
-            "",
-            TextRole::Meta,
-            ui.theme.palette.danger,
-            LayoutStyle::default(),
-        );
-        let original_header_label = ui.mount_text(
+        let tr_text = mount_text_content(ui, translation_card, tr_tc, tr_body_layout());
+        let tr_sep = Separator::horizontal().mount(ui, translation_card);
+        let tr_orig_label = ui.mount_text(
             translation_card,
             tr.text("widget.news.translate_bilingual_original"),
-            TextRole::ControlLabel,
-            ui.theme.palette.text_muted,
-            LayoutStyle::default(),
+            TextRole::Meta,
+            p.text_muted,
+            tr_meta_layout(),
         );
-        let original_text = ui.mount_text(
-            translation_card,
-            "",
-            TextRole::Body,
-            ui.theme.palette.text_secondary,
-            LayoutStyle::default().width_percent(1.0).min_width(px(0.0)),
+        let mut orig_tc = TextContent::plain(SmolStr::new_static(""));
+        orig_tc.style_override = Some(
+            ui.theme
+                .text_style(TextRole::Body, p.text_secondary)
+                .with_wrap(TextWrap::Word)
+                .with_overflow(TextOverflow::Clip),
         );
-
-        let model_missing_banner = AlertBanner::new(
+        let tr_orig_text = mount_text_content(ui, translation_card, orig_tc, tr_body_layout());
+        let model_banner = AlertBanner::new(
             tr.text("widget.news.translate_model_missing_title"),
             AlertTone::Warning,
         )
         .detail(tr.text("widget.news.translate_model_missing_hint"))
-        .mount(ui, translation_card)
-        .root();
-
-        let urls_section = ui.mount_box(
-            content_col,
-            LayoutStyle::default()
-                .column()
-                .display_none()
-                .width_percent(1.0)
-                .gap(ui.theme.spacing.xs, ui.theme.spacing.xs),
-            VisualStyle::default(),
-        );
-        let urls_heading = ui.mount_text(
-            urls_section,
-            tr.text("widget.news.links_section"),
-            TextRole::ControlLabel,
-            ui.theme.palette.text_muted,
-            LayoutStyle::default(),
-        );
-
-        let mut url_slots = Vec::with_capacity(MAX_EXTRACTED_URLS);
-        for idx in 0..MAX_EXTRACTED_URLS {
-            let row = ui.mount_box(
-                urls_section,
-                LayoutStyle::default()
-                    .row()
-                    .align_center()
-                    .display_none()
-                    .width_percent(1.0)
-                    .gap(ui.theme.spacing.xs, ui.theme.spacing.xs),
-                VisualStyle::default(),
-            );
-            let _ = Icon::new(IconName::ExternalLink)
-                .size(IconSize::Xs.px())
-                .color(ui.theme.palette.accent)
-                .mount(ui, row);
-            let label = ui.mount_text(
-                row,
-                "",
-                TextRole::Meta,
-                ui.theme.palette.accent,
-                LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
-            );
-            let row_bindings = Rc::clone(&bindings);
-            let row_cb = Rc::clone(&on_action);
-            wire_click_handler(ui, row, false, move || {
-                let url = row_bindings.urls.borrow()[idx].clone();
-                if !url.is_empty() {
-                    row_cb(InspectorAction::OpenUrl(url));
-                }
-            });
-            url_slots.push(UrlRowSlot { row, label });
-        }
-
-        let cluster_section = ui.mount_surface(
-            content_col,
-            SurfaceRole::SectionCard,
-            LayoutStyle::default()
-                .column()
-                .display_none()
-                .width_percent(1.0)
-                .padding(LogicalEdges::all(ui.theme.spacing.sm))
-                .gap(ui.theme.spacing.xs, ui.theme.spacing.xs),
-        );
-        let cluster_heading = ui.mount_text(
-            cluster_section,
-            tr.text("widget.news.cluster_sources_title"),
-            TextRole::ControlLabel,
-            ui.theme.palette.text_muted,
-            LayoutStyle::default(),
-        );
-
-        let mut cluster_slots = Vec::with_capacity(MAX_CLUSTER_SOURCE_ROWS);
-        for _ in 0..MAX_CLUSTER_SOURCE_ROWS {
-            let row = ui.mount_box(
-                cluster_section,
-                LayoutStyle::default()
-                    .column()
-                    .display_none()
-                    .width_percent(1.0)
-                    .padding(LogicalEdges::xy(px(0.0), ui.theme.spacing.xxs))
-                    .gap(ui.theme.spacing.xxs, ui.theme.spacing.xxs),
-                VisualStyle {
-                    corner_radius: CornerRadii::all(ui.theme.radius.base),
-                    ..VisualStyle::default()
-                },
-            );
-            let _sep = Separator::horizontal().mount(ui, row);
-            let top = ui.mount_box(
-                row,
-                LayoutStyle::default()
-                    .row()
-                    .align_center()
-                    .justify_between()
-                    .width_percent(1.0)
-                    .gap(ui.theme.spacing.xs, ui.theme.spacing.xs),
-                VisualStyle::default(),
-            );
-            let source_label = ui.mount_text(
-                top,
-                "",
-                TextRole::ControlLabel,
-                ui.theme.palette.text_secondary,
-                LayoutStyle::default(),
-            );
-            let delta_label = ui.mount_text_styled(
-                top,
-                "",
-                ui.theme
-                    .text_style(TextRole::Meta, ui.theme.palette.accent)
-                    .tabular(),
-                LayoutStyle::default(),
-            );
-            let text_label = ui.mount_text(
-                row,
-                "",
-                TextRole::Meta,
-                ui.theme.palette.text_muted,
-                LayoutStyle::default().width_percent(1.0).min_width(px(0.0)),
-            );
-            cluster_slots.push(ClusterSourceSlot {
-                row,
-                delta_label,
-                source_label,
-                text_label,
-            });
-        }
+        .mount(ui, translation_card);
+        let _ = ui
+            .window
+            .set_layout_style(translation_card, ls().display_none());
 
         Self {
             root,
-            prev_btn,
-            next_btn,
-            bookmark_btn,
+            scroll_area,
+            title_text,
             translate_btn,
             copy_btn,
             close_btn,
-            badge_general,
-            badge_crypto,
-            badge_political,
-            badge_priority,
-            badge_breaking,
-            meta_source,
-            meta_time,
-            title_text,
+            category_badge,
+            time_text,
             body_text,
             translation_card,
-            translation_header_label,
-            translation_spinner,
-            translated_text,
-            translation_error_text,
-            original_header_label,
-            original_text,
-            model_missing_banner,
-            urls_section,
-            urls_heading,
-            url_slots,
-            cluster_section,
-            cluster_heading,
-            cluster_slots,
-            bindings,
+            tr_header_row,
+            tr_status_label,
+            tr_spinner_slot,
+            tr_text,
+            tr_sep,
+            tr_orig_label,
+            tr_orig_text,
+            model_banner,
+            rendered_wire_id: None,
+            active_wire_id,
         }
     }
 
-    pub fn sync(&mut self, ui: &mut UiContext<'_>, data: &InspectorRenderData<'_>) {
-        let item = data.item;
-        let tr = data.tr;
+    pub fn root(&self) -> NodeId {
+        self.root
+    }
 
-        *self.bindings.current_wire_id.borrow_mut() = Some(item.wire_id.clone());
-        self.bindings.has_prev.set(data.has_prev);
-        self.bindings.has_next.set(data.has_next);
+    pub fn sync_theme(&self, window: &mut Window, theme: &Theme) {
+        self.scroll_area.sync_theme(window, theme);
+    }
 
-        self.prev_btn
-            .set_disabled(ui.window, !data.has_prev, &ui.theme);
-        self.next_btn
-            .set_disabled(ui.window, !data.has_next, &ui.theme);
-        self.bookmark_btn
-            .set_active(ui.window, data.is_bookmarked, &ui.theme);
-        ui.window.set_tooltip(
-            self.bookmark_btn.root(),
-            Some(if data.is_bookmarked {
-                tr.text("widget.news.bookmark_remove")
-            } else {
-                tr.text("widget.news.bookmark_add")
-            }),
-        );
-        ui.window.set_tooltip(
-            self.translate_btn.root(),
-            Some(match &data.translation_state {
-                TranslationEntryState::Ready(_) if data.show_original => {
-                    tr.text("widget.news.translate_show_translated")
-                }
-                TranslationEntryState::Ready(_) => tr.text("widget.news.translate_show_original"),
-                _ => tr.text("widget.news.translate_action"),
-            }),
-        );
-        ui.window.set_tooltip(
-            self.copy_btn.root(),
-            Some(tr.text("widget.news.copy_content")),
-        );
-        ui.window
-            .set_tooltip(self.close_btn.root(), Some(tr.text("widget.news.close")));
-
-        set_node_visible(ui, self.badge_general, item.raw.kind == NewsKind::General);
-        set_node_visible(ui, self.badge_crypto, item.raw.kind == NewsKind::Crypto);
-        set_node_visible(
-            ui,
-            self.badge_political,
-            item.raw.kind == NewsKind::Political,
-        );
-        set_node_visible(ui, self.badge_priority, data.is_priority);
-        set_node_visible(ui, self.badge_breaking, item.is_breaking);
-
-        let full_time = format_full_timestamp(item.raw.published_at_ms, data.zone);
-        ui.window.set_text_paint_only(self.meta_time, full_time);
-
-        let src_label = format_source_channel(item.raw.source, item.raw.channel.as_deref(), tr);
-        ui.window.set_text_paint_only(self.meta_source, src_label);
-
-        let search_color = ui.theme.palette.accent;
-        let watch_color = ui.theme.palette.warning;
-
-        if let Some(title) = &item.raw.title {
-            set_node_visible(ui, self.title_text, true);
-            let spans = build_highlight_spans(
-                title.as_str(),
-                data.search_query_lower,
-                data.watch_keywords,
-                search_color,
-                watch_color,
-            );
-            let style = ui
-                .theme
-                .text_style(TextRole::SectionTitle, ui.theme.palette.text_primary);
-            apply_highlighted_text(ui, self.title_text, title.as_str(), spans, style);
-        } else {
-            set_node_visible(ui, self.title_text, false);
+    pub fn sync(
+        &mut self,
+        window: &mut Window,
+        theme: &Arc<Theme>,
+        tr: &Translate,
+        data: &InspectorRenderData<'_>,
+    ) {
+        let wid = &data.item.wire_id;
+        if self.rendered_wire_id.as_ref() != Some(wid) {
+            self.rendered_wire_id = Some(wid.clone());
+            *self.active_wire_id.borrow_mut() = wid.clone();
+            window.set_scroll_offset(self.scroll_area.viewport(), LogicalPoint::ZERO);
         }
 
-        let body_spans = build_highlight_spans(
-            item.raw.content.as_str(),
-            data.search_query_lower,
-            data.watch_keywords,
-            search_color,
-            watch_color,
+        let p = theme.palette;
+        let sp = theme.spacing;
+
+        let title_str = data.item.raw.title.as_deref().unwrap_or("");
+        set_highlighted_text(
+            window,
+            self.title_text,
+            title_str,
+            data.search_needle_lower,
+            p.accent,
         );
-        let body_style = ui
-            .theme
-            .text_style(TextRole::Body, ui.theme.palette.text_primary);
-        apply_highlighted_text(
-            ui,
+
+        let (cat_label, cat_tone) = kind_badge_spec(data.item.raw.kind, tr);
+        self.category_badge
+            .set_content(window, cat_label, cat_tone, theme);
+        let _ = window.set_text(self.time_text, data.time_label.clone());
+
+        set_highlighted_text(
+            window,
             self.body_text,
-            item.raw.content.as_str(),
-            body_spans,
-            body_style,
+            &data.item.raw.content,
+            data.search_needle_lower,
+            p.accent,
         );
 
-        let show_missing_banner = data.manual_translation_requested
-            && matches!(
-                data.translation_status,
-                LocalTranslationStatus::ModelNotLoaded | LocalTranslationStatus::Unavailable
-            );
-        let show_translation_card =
-            show_missing_banner || !matches!(data.translation_state, TranslationEntryState::Idle);
-        set_node_visible(ui, self.translation_card, show_translation_card);
-
-        if show_translation_card {
-            ui.window.set_text_paint_only(
-                self.translation_header_label,
-                tr.text("widget.news.translate_bilingual_translated"),
-            );
-            ui.window.set_text_paint_only(
-                self.original_header_label,
-                tr.text("widget.news.translate_bilingual_original"),
-            );
-
-            let orig_combined =
-                combine_title_and_body(item.raw.title.as_deref(), item.raw.content.as_str());
-            ui.window
-                .set_text_paint_only(self.original_text, orig_combined);
-
-            match &data.translation_state {
-                TranslationEntryState::Pending => {
-                    set_node_visible(ui, self.translation_spinner, true);
-                    set_node_visible(ui, self.translated_text, true);
-                    set_node_visible(ui, self.translation_error_text, false);
-                    ui.window.set_text_paint_only(
-                        self.translated_text,
-                        tr.text("widget.news.translate_pending"),
-                    );
-                }
-                TranslationEntryState::Ready(translated) => {
-                    set_node_visible(ui, self.translation_spinner, false);
-                    set_node_visible(ui, self.translated_text, true);
-                    set_node_visible(ui, self.translation_error_text, false);
-                    let tr_combined = combine_title_and_body(
-                        translated.title.as_deref(),
-                        translated.content.as_str(),
-                    );
-                    ui.window
-                        .set_text_paint_only(self.translated_text, tr_combined);
-                }
-                TranslationEntryState::Failed(err) => {
-                    set_node_visible(ui, self.translation_spinner, false);
-                    set_node_visible(ui, self.translated_text, false);
-                    set_node_visible(ui, self.translation_error_text, true);
-                    ui.window.set_text_paint_only(
-                        self.translation_error_text,
-                        format!("{}: {err}", tr.text("widget.news.translate_failed")),
-                    );
-                }
-                TranslationEntryState::Idle => {
-                    set_node_visible(ui, self.translation_spinner, false);
-                    set_node_visible(ui, self.translated_text, false);
-                    set_node_visible(ui, self.translation_error_text, false);
-                }
-            }
-
-            set_node_visible(ui, self.model_missing_banner, show_missing_banner);
+        let copy_lbl = tr.text("widget.news.copy_content");
+        window.set_a11y_label(self.copy_btn.root(), copy_lbl.clone());
+        window.set_tooltip(self.copy_btn.root(), Some(copy_lbl));
+        if !data.is_modal {
+            let close_lbl = tr.text("widget.news.close");
+            window.set_a11y_label(self.close_btn.root(), close_lbl.clone());
+            window.set_tooltip(self.close_btn.root(), Some(close_lbl));
         }
 
-        ui.window
-            .set_text_paint_only(self.urls_heading, tr.text("widget.news.links_section"));
-        {
-            let mut stored_urls = self.bindings.urls.borrow_mut();
-            for (idx, slot) in self.url_slots.iter().enumerate() {
-                if let Some(url) = item.urls.get(idx) {
-                    stored_urls[idx] = url.clone();
-                    set_node_visible(ui, slot.row, true);
-                    ui.window.set_text_paint_only(slot.label, url.as_str());
+        match &data.tr_state {
+            TranslationEntryState::Ready(_) => {
+                self.translate_btn.set_loading(window, false, theme);
+                self.translate_btn
+                    .set_active(window, data.show_translated, theme);
+                let lbl = if data.show_translated {
+                    tr.text("widget.news.translate_show_original")
                 } else {
-                    stored_urls[idx] = SmolStr::default();
-                    set_node_visible(ui, slot.row, false);
-                }
+                    tr.text("widget.news.translate_show_translated")
+                };
+                window.set_a11y_label(self.translate_btn.root(), lbl.clone());
+                window.set_tooltip(self.translate_btn.root(), Some(lbl));
+            }
+            TranslationEntryState::Pending => {
+                self.translate_btn.set_active(window, false, theme);
+                self.translate_btn.set_loading(window, true, theme);
+                let lbl = tr.text("widget.news.translate_pending");
+                window.set_a11y_label(self.translate_btn.root(), lbl.clone());
+                window.set_tooltip(self.translate_btn.root(), Some(lbl));
+            }
+            TranslationEntryState::Idle | TranslationEntryState::Failed(_) => {
+                self.translate_btn.set_loading(window, false, theme);
+                self.translate_btn.set_active(window, false, theme);
+                let lbl = tr.text("widget.news.translate_action");
+                window.set_a11y_label(self.translate_btn.root(), lbl.clone());
+                window.set_tooltip(self.translate_btn.root(), Some(lbl));
             }
         }
-        set_node_visible(ui, self.urls_section, !item.urls.is_empty());
 
-        let show_cluster = data.cluster.is_some_and(|c| c.sources.len() > 1);
-        set_node_visible(ui, self.cluster_section, show_cluster);
-        if let Some(cluster) = data.cluster.filter(|c| c.sources.len() > 1) {
-            ui.window.set_text_paint_only(
-                self.cluster_heading,
-                tr.text("widget.news.cluster_sources_title"),
-            );
-            for (idx, slot) in self.cluster_slots.iter().enumerate() {
-                if let Some(src) = cluster.sources.get(idx) {
-                    set_node_visible(ui, slot.row, true);
-                    let src_name = format_source_channel(src.source, src.channel.as_deref(), tr);
-                    ui.window.set_text_paint_only(slot.source_label, src_name);
-                    let delta = if src.delta_ms <= 0 {
-                        tr.text("widget.news.cluster_first_source").to_string()
-                    } else {
-                        let sec = format!("{:.1}", src.delta_ms as f64 / 1000.0);
-                        tr.format("widget.news.cluster_delta_ms", &[("sec", &sec)])
-                            .to_string()
-                    };
-                    ui.window.set_text_paint_only(slot.delta_label, delta);
-                    ui.window
-                        .set_text_paint_only(slot.text_label, src.original_text.as_str());
-                } else {
-                    set_node_visible(ui, slot.row, false);
-                }
+        let show_tr_card =
+            !matches!(data.tr_state, TranslationEntryState::Idle) || data.model_missing;
+        if !show_tr_card {
+            let _ = window.set_layout_style(self.translation_card, ls().display_none());
+            return;
+        }
+
+        let _ = window.set_layout_style(
+            self.translation_card,
+            col_w(sp.xs.0).padding(LogicalEdges::all(sp.sm)),
+        );
+
+        match &data.tr_state {
+            TranslationEntryState::Ready(TranslatedNews { title, content }) => {
+                set_node_visible(window, self.tr_header_row, true, tr_header_layout);
+                set_node_visible(window, self.tr_spinner_slot, false, tr_spinner_layout);
+                let _ = window.set_text(
+                    self.tr_status_label,
+                    tr.text("widget.news.translate_bilingual_translated"),
+                );
+
+                let translated_full = format_copy_payload(title.as_deref(), content);
+                set_node_visible(window, self.tr_text, true, tr_body_layout);
+                let _ = window.set_text(self.tr_text, translated_full);
+
+                set_node_visible(window, self.tr_sep, true, tr_sep_layout);
+                set_node_visible(window, self.tr_orig_label, true, tr_meta_layout);
+                let _ = window.set_text(
+                    self.tr_orig_label,
+                    tr.text("widget.news.translate_bilingual_original"),
+                );
+                let orig_full =
+                    format_copy_payload(data.item.raw.title.as_deref(), &data.item.raw.content);
+                set_node_visible(window, self.tr_orig_text, true, tr_body_layout);
+                let _ = window.set_text(self.tr_orig_text, orig_full);
             }
+            TranslationEntryState::Pending => {
+                set_node_visible(window, self.tr_header_row, true, tr_header_layout);
+                set_node_visible(window, self.tr_spinner_slot, true, tr_spinner_layout);
+                let _ = window.set_text(
+                    self.tr_status_label,
+                    tr.text("widget.news.translate_pending"),
+                );
+                set_node_visible(window, self.tr_text, false, tr_body_layout);
+                set_node_visible(window, self.tr_sep, false, tr_sep_layout);
+                set_node_visible(window, self.tr_orig_label, false, tr_meta_layout);
+                set_node_visible(window, self.tr_orig_text, false, tr_body_layout);
+            }
+            TranslationEntryState::Failed(_) => {
+                set_node_visible(window, self.tr_header_row, true, tr_header_layout);
+                set_node_visible(window, self.tr_spinner_slot, false, tr_spinner_layout);
+                let _ = window.set_text(
+                    self.tr_status_label,
+                    tr.text("widget.news.translate_failed"),
+                );
+                set_node_visible(window, self.tr_text, false, tr_body_layout);
+                set_node_visible(window, self.tr_sep, false, tr_sep_layout);
+                set_node_visible(window, self.tr_orig_label, false, tr_meta_layout);
+                set_node_visible(window, self.tr_orig_text, false, tr_body_layout);
+            }
+            TranslationEntryState::Idle => {
+                set_node_visible(window, self.tr_header_row, false, tr_header_layout);
+                set_node_visible(window, self.tr_spinner_slot, false, tr_spinner_layout);
+                set_node_visible(window, self.tr_text, false, tr_body_layout);
+                set_node_visible(window, self.tr_sep, false, tr_sep_layout);
+                set_node_visible(window, self.tr_orig_label, false, tr_meta_layout);
+                set_node_visible(window, self.tr_orig_text, false, tr_body_layout);
+            }
+        }
+
+        if data.model_missing {
+            set_node_visible(window, self.model_banner.root(), true, tr_banner_layout);
+            self.model_banner.set_content(
+                window,
+                AlertTone::Warning,
+                tr.text("widget.news.translate_model_missing_title"),
+                Some(tr.text("widget.news.translate_model_missing_hint")),
+                theme,
+            );
+        } else {
+            set_node_visible(window, self.model_banner.root(), false, tr_banner_layout);
         }
     }
 }
 
 pub struct NewsModalInspectorDom {
-    pub modal_host: ModalHandle,
-    pub body: NewsInspectorBodyDom,
+    modal: ModalHandle,
+    body: NewsInspectorBodyDom,
     dismissed: Rc<Cell<bool>>,
-    ignore_dismiss: Rc<Cell<bool>>,
+    suppress_close: Rc<Cell<bool>>,
 }
 
 impl NewsModalInspectorDom {
-    pub fn open(
+    pub fn mount(
         ui: &mut UiContext<'_>,
         tr: &Translate,
-        on_action: Rc<dyn Fn(InspectorAction)>,
-        on_dismiss: Rc<dyn Fn()>,
+        emit: &Rc<dyn Fn(InspectorAction)>,
+        on_modal_dismiss: impl Fn() + 'static,
     ) -> Self {
         let dismissed = Rc::new(Cell::new(false));
-        let ignore_dismiss = Rc::new(Cell::new(false));
-        let d_flag = Rc::clone(&dismissed);
-        let i_flag = Rc::clone(&ignore_dismiss);
-        let close_on_dismiss = Rc::clone(&on_dismiss);
-        let max_h = (ui.window.viewport().height.0 - 48.0).max(320.0);
-        let modal_host = ModalShell::new(tr.text("widget.news.inspector_title"))
+        let suppress_close = Rc::new(Cell::new(false));
+        let dismissed_cb = Rc::clone(&dismissed);
+        let suppress_cb = Rc::clone(&suppress_close);
+        let dismiss_weak: Weak<dyn Fn(InspectorAction)> = Rc::downgrade(emit);
+        let modal = ModalShell::new(tr.text("widget.news.inspector_title"))
             .preset(ModalPreset::Form)
-            .width(px(MODAL_INSPECTOR_WIDTH_PX))
-            .max_height(px(max_h))
+            .width(px(560.0))
             .dismissible(true)
             .mount(
                 ui,
-                Some(Box::new(move |_, _| {
-                    d_flag.set(true);
-                    if !i_flag.get() {
-                        close_on_dismiss();
+                Some(Box::new(move |_pid, _win| {
+                    dismissed_cb.set(true);
+                    if !suppress_cb.get() {
+                        on_modal_dismiss();
+                        if let Some(cb) = dismiss_weak.upgrade() {
+                            cb(InspectorAction::Close);
+                        }
                     }
                 })),
             );
-
-        let body = NewsInspectorBodyDom::mount(ui, modal_host.body(), tr, on_action);
-        Self {
-            modal_host,
+        let _ = ui
+            .window
+            .set_layout_style(modal.body(), col_w(0.0).flex_grow(1.0).min_height(px(0.0)));
+        let body = NewsInspectorBodyDom::mount(ui, modal.body(), tr, true, emit);
+        let dom = Self {
+            modal,
             body,
             dismissed,
-            ignore_dismiss,
+            suppress_close,
+        };
+        dom.sync_viewport_bounds(ui.window);
+        dom
+    }
+
+    pub fn panel(&self) -> NodeId {
+        self.modal.panel()
+    }
+
+    pub fn is_externally_dismissed(&self, window: &Window) -> bool {
+        self.dismissed.get() || !window.is_alive(self.modal.panel())
+    }
+
+    pub fn sync_viewport_bounds(&self, window: &mut Window) {
+        if !window.is_alive(self.modal.panel()) {
+            return;
         }
+        let vp = window.viewport();
+        let max_w = (vp.width.0 - 24.0).max(160.0);
+        let max_h = (vp.height.0 - 48.0).max(160.0);
+        let w = clamp_f32(560.0, 160.0, max_w);
+        let _ = window.set_layout_style(
+            self.modal.panel(),
+            ls().column()
+                .width(px(w))
+                .max_size(px(w), px(max_h))
+                .overflow_hidden(),
+        );
     }
 
-    pub fn is_externally_dismissed(&self, ui: &UiContext<'_>) -> bool {
-        self.dismissed.get() || !ui.window.is_alive(self.modal_host.scrim())
+    pub fn sync_theme(&self, window: &mut Window, theme: &Theme) {
+        self.body.sync_theme(window, theme);
     }
 
-    pub fn sync(&mut self, ui: &mut UiContext<'_>, data: &InspectorRenderData<'_>) {
-        self.body.sync(ui, data);
+    pub fn sync(
+        &mut self,
+        window: &mut Window,
+        theme: &Arc<Theme>,
+        tr: &Translate,
+        data: &InspectorRenderData<'_>,
+    ) {
+        self.sync_viewport_bounds(window);
+        self.body.sync(window, theme, tr, data);
     }
 
-    pub fn close(self, ui: &mut UiContext<'_>) {
-        self.ignore_dismiss.set(true);
-        ui.window.close_overlay_immediately(self.modal_host.id());
-        ui.window.mark_scene_dirty();
-    }
-}
-
-pub fn format_source_channel(source: NewsSource, channel: Option<&str>, tr: &Translate) -> String {
-    let source_name = match source {
-        NewsSource::Telegram => tr.text("widget.news.source_telegram"),
-        NewsSource::FinancialJuice => tr.text("widget.news.source_financial_juice"),
-    };
-    match channel {
-        Some(ch) if !ch.trim().is_empty() => format!("{source_name} · {ch}"),
-        _ => source_name.to_string(),
-    }
-}
-
-pub fn format_copy_payload(item: &IndexedNewsItem, tr: &Translate) -> String {
-    let source_line = format_source_channel(item.raw.source, item.raw.channel.as_deref(), tr);
-    match &item.raw.title {
-        Some(title) if !title.trim().is_empty() => {
-            format!(
-                "[{source_line}] {}\n{}",
-                title.as_str(),
-                item.raw.content.as_str()
-            )
+    pub fn close(self, window: &mut Window) {
+        self.suppress_close.set(true);
+        if !self.dismissed.get() {
+            self.dismissed.set(true);
+            window.close_overlay_immediately(self.modal.id());
         }
-        _ => format!("[{source_line}] {}", item.raw.content.as_str()),
-    }
-}
-
-fn combine_title_and_body(title: Option<&str>, body: &str) -> SmolStr {
-    match title {
-        Some(t) if !t.trim().is_empty() => format_smolstr!("{t}\n{body}"),
-        _ => SmolStr::new(body),
-    }
-}
-
-fn apply_highlighted_text(
-    ui: &mut UiContext<'_>,
-    node: NodeId,
-    text: &str,
-    spans: Vec<TextSpan>,
-    style: TextStyle,
-) {
-    if spans.is_empty() {
-        ui.window.set_text_paint_only(node, text);
-    } else {
-        let mut content = TextContent::styled(text, style);
-        content.spans = spans;
-        ui.window.set_text_content_paint_only(node, content);
-    }
-}
-
-fn set_node_visible(ui: &mut UiContext<'_>, node: NodeId, visible: bool) {
-    let mut style = ui.window.layout_style(node).unwrap_or_default();
-    if style.is_display_none() == visible {
-        if visible {
-            style.taffy.display = LayoutStyle::default().taffy.display;
-        } else {
-            style = style.display_none();
-        }
-        let _ = ui.window.set_layout_style(node, style);
     }
 }

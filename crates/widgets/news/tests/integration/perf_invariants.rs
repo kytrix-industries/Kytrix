@@ -8,19 +8,21 @@ use ui::{
     event::{InputKind, KeyCode, Modifiers, ScrollDelta, ScrollPhase},
     math::{LogicalPoint, px},
 };
-use widget::headless::{assertions::assert_no_visible_text_overlap, harness::WidgetHarness};
+use widget::headless::harness::WidgetHarness;
 use widget_news::{
     clock::{ManualNewsClock, NewsClock},
     config::{NewsConfig, NewsViewMode},
     engine::MAX_SESSION_ITEMS,
-    view::{ToolbarTier, news_render_counters, reset_news_render_counters},
+    view::{news_render_counters, reset_news_render_counters},
 };
 
 use crate::fixtures::{
-    MockLocalTranslationService, NewsItemBuilder, click_slot_visual, default_now_ms,
-    first_visible_item_slot, make_1k_news, make_news_harness, make_test_audio_hub, push_news_item,
-    push_news_snapshot, right_click_slot, setup_hub, slot_visual_center, slot_visual_rect,
-    wait_for_items, wait_for_subscription, wheel_feed_down, widget_ref,
+    MockLocalTranslationService, NewsItemBuilder, assert_no_painted_text_overflow_or_overlap,
+    click_slot_visual, click_text_in_subtree, close_settings_popover, default_now_ms,
+    find_slot_for_wire, first_visible_item_slot, make_1k_news, make_news_harness,
+    make_test_audio_hub, open_settings_popover, push_news_item, push_news_snapshot,
+    right_click_slot, setup_hub, slot_visual_center, slot_visual_rect, wait_for_items,
+    wait_for_subscription, wheel_feed_down, widget_ref,
 };
 
 fn build_1k_harness(
@@ -76,24 +78,21 @@ fn idle_10_frames_zero_layout_zero_paint() {
 }
 
 #[test]
-fn wide_screen_draw_calls_within_budget() {
+fn wide_and_narrow_draw_calls_within_budget() {
     let (mut h, _, _, _) = build_1k_harness((960.0, 700.0), NewsViewMode::Feed, None);
     h.pump_until_idle(40);
-    let draw_calls = h.window().last_render_stats().draw_calls;
+    let wide_dc = h.window().last_render_stats().draw_calls;
     assert!(
-        draw_calls > 0 && draw_calls <= 40,
-        "wide draw_calls={draw_calls} limit=40"
+        wide_dc > 0 && wide_dc <= 36,
+        "wide draw_calls={wide_dc} limit=36"
     );
-}
 
-#[test]
-fn narrow_screen_draw_calls_within_budget() {
-    let (mut h, _, _, _) = build_1k_harness((320.0, 680.0), NewsViewMode::Feed, None);
+    h.resize(320.0, 680.0);
     h.pump_until_idle(40);
-    let draw_calls = h.window().last_render_stats().draw_calls;
+    let narrow_dc = h.window().last_render_stats().draw_calls;
     assert!(
-        draw_calls > 0 && draw_calls <= 36,
-        "narrow draw_calls={draw_calls} limit=36"
+        narrow_dc > 0 && narrow_dc <= 32,
+        "narrow draw_calls={narrow_dc} limit=32"
     );
 }
 
@@ -157,7 +156,7 @@ fn feed_sub_row_scroll_100pct_motion_only() {
 }
 
 #[test]
-fn feed_1k_full_sweep_zero_node_churn_bounded_pool() {
+fn feed_1k_full_sweep_zero_node_churn_and_zero_overlap() {
     let (mut h, _, _, _) = build_1k_harness((960.0, 700.0), NewsViewMode::Feed, None);
     reset_news_render_counters();
     let base_nodes = h.dom_nodes().len();
@@ -168,48 +167,46 @@ fn feed_1k_full_sweep_zero_node_churn_bounded_pool() {
     for step in 0..24 {
         let dy = if step < 12 { 320.0 } else { -320.0 };
         wheel_feed_down(&mut h, 1, dy);
+        h.pump_until_idle(60);
         max_delta = max_delta.max(h.dom_nodes().len().abs_diff(base_nodes));
         assert_eq!(
             widget_ref(&h).view().expect("view").row_slot_count(),
             pool_len
         );
+        assert_no_painted_text_overflow_or_overlap(&h);
     }
     assert_eq!(max_delta, 0);
     assert_eq!(news_render_counters().slot_pool_rebuilds, 0);
 }
 
 #[test]
-fn sticky_day_header_push_zero_layout_zero_rebuild() {
+fn sticky_day_header_push_zero_layout_zero_paint() {
     let (mut h, _, _, _) = build_1k_harness((960.0, 700.0), NewsViewMode::Feed, None);
     let second_header_y = {
         let eng = widget_ref(&h).engine();
         let row_idx = eng.day_headers[1].0;
         eng.row_offsets[row_idx]
     };
-    let target_y = (second_header_y - 12.0).max(0.0);
-    let cur_y = widget_ref(&h).scroll_y();
-    let delta = target_y - cur_y;
-
+    let enter_push_y = (second_header_y - 16.0).max(0.0);
     let slot = first_visible_item_slot(&h);
     let (sx, sy) = slot_visual_center(&h, slot);
-    let scroll_to_approach = delta - 120.0;
-    h.wheel_px(sx, sy, 0.0, scroll_to_approach, Modifiers::empty());
+    h.wheel_px(sx, sy, 0.0, enter_push_y, Modifiers::empty());
     h.pump_until_idle(60);
 
     reset_news_render_counters();
     let base_nodes = h.dom_nodes().len();
-    let remaining = target_y - widget_ref(&h).scroll_y();
     h.headless.inject_input(
         h.win,
         InputKind::Scroll {
             position: LogicalPoint::new(px(sx), px(sy)),
-            delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(remaining))),
+            delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(4.0))),
             phase: ScrollPhase::Update,
             modifiers: Modifiers::empty(),
         },
     );
     let out = h.pump_frame(16.6);
     assert!(!out.did_layout, "sticky push triggered layout");
+    assert!(!out.did_paint, "sticky push triggered paint");
     assert_eq!(h.dom_nodes().len(), base_nodes);
     assert_eq!(news_render_counters().sticky_header_rebuilds, 0);
     let sticky_state = widget_ref(&h)
@@ -220,43 +217,50 @@ fn sticky_day_header_push_zero_layout_zero_rebuild() {
 }
 
 #[test]
-fn paused_50_live_arrivals_zero_row_updates() {
-    let (mut h, hub, clock, _) = build_1k_harness((960.0, 700.0), NewsViewMode::Feed, None);
-    let pause_btn = h
-        .dom_nodes()
-        .into_iter()
-        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Pause live stream"))
-        .expect("pause btn")
-        .id;
-    h.click_node(pause_btn);
-    h.pump_until_idle(20);
-    assert!(widget_ref(&h).engine().paused);
+fn row_hover_sweep_zero_layout_zero_paint() {
+    let (mut h, _, _, _) = build_1k_harness((960.0, 700.0), NewsViewMode::Feed, None);
+    h.pump_until_idle(40);
+    let view = widget_ref(&h).view().expect("view");
+    let vp = h.rect_of(view.rows_viewport());
+    let vp_top = vp.origin.y.value();
+    let vp_bottom = vp_top + vp.size.height.value();
+
+    let mut targets = Vec::new();
+    for idx in 0..view.row_slot_count() {
+        if view.row_slot_wire_id(idx).is_none() {
+            continue;
+        }
+        let (x, y, w, ht) = slot_visual_rect(&h, idx);
+        let cy = y + ht * 0.5;
+        if cy > vp_top + 32.0 && cy < vp_bottom - 4.0 {
+            targets.push((x + w * 0.5, cy));
+        }
+    }
+    assert!(targets.len() >= 3);
 
     reset_news_render_counters();
-    let base_ms = clock.now_ms().as_i64();
-    for i in 0..50i64 {
-        push_news_item(
-            &hub,
-            NewsItemBuilder::new(
-                &format!("paused_50_{i}"),
-                base_ms + (i + 1) * 100,
-                &format!("Paused arrival {i}"),
-            )
-            .build(),
+    let base_nodes = h.dom_nodes().len();
+    for &(tx, ty) in &targets {
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(tx), px(ty)),
+                modifiers: Modifiers::empty(),
+            },
         );
+        let out = h.pump_frame(16.6);
+        assert!(!out.did_layout, "row hover triggered layout");
+        assert!(!out.did_paint, "row hover triggered paint");
+        assert_eq!(h.dom_nodes().len(), base_nodes);
     }
-    h.pump_until(Duration::from_secs(3), |harness| {
-        widget_ref(harness).engine().paused_staging.len() == 50
-    });
-    h.pump_until_idle(40);
-
     let counters = news_render_counters();
-    assert_eq!(counters.slot_content_updates, 0);
+    assert_eq!(counters.header_rebuilds, 0);
+    assert_eq!(counters.slot_pool_rebuilds, 0);
     assert_eq!(counters.slot_layout_mutations, 0);
 }
 
 #[test]
-fn scroll_anchor_lock_live_arrival_zero_jump_zero_node_delta() {
+fn scroll_anchor_lock_live_arrival_zero_jump() {
     let (mut h, hub, clock, _) = build_1k_harness((960.0, 700.0), NewsViewMode::Feed, None);
     wheel_feed_down(&mut h, 4, 150.0);
     h.pump_until_idle(60);
@@ -285,45 +289,12 @@ fn scroll_anchor_lock_live_arrival_zero_jump_zero_node_delta() {
 
     assert_eq!(h.dom_nodes().len(), base_nodes);
     assert!(widget_ref(&h).scroll_y() > scroll_before);
-    let after_slot =
-        find_slot_for_wire_opt(&h, anchor_wire.as_str()).expect("anchor still visible");
+    let after_slot = find_slot_for_wire(&h, anchor_wire.as_str()).expect("anchor still visible");
     let (_, anchor_y_after, _, _) = slot_visual_rect(&h, after_slot);
-    assert!((anchor_y_after - anchor_y_before).abs() < 1.0);
-}
-
-fn find_slot_for_wire_opt(h: &WidgetHarness, wire_id: &str) -> Option<usize> {
-    let view = widget_ref(h).view()?;
-    (0..view.row_slot_count()).find(|&idx| view.row_slot_wire_id(idx).as_deref() == Some(wire_id))
-}
-
-#[test]
-fn top_20_live_prepend_zero_node_delta_zero_pool_rebuild() {
-    let (mut h, hub, clock, _) = build_1k_harness((960.0, 700.0), NewsViewMode::Feed, None);
-    reset_news_render_counters();
-    let base_nodes = h.dom_nodes().len();
-    let base_ms = clock.now_ms().as_i64();
-
-    for i in 0..20i64 {
-        push_news_item(
-            &hub,
-            NewsItemBuilder::new(
-                &format!("top20_{i}"),
-                base_ms + (i + 1) * 500,
-                &format!("Top live item {i}"),
-            )
-            .build(),
-        );
-    }
-    h.pump_until(Duration::from_secs(3), |harness| {
-        widget_ref(harness).engine().get_by_id("top20_19").is_some()
-    });
-    clock.advance_ms(2_000);
-    h.pump_until_idle(140);
-
-    let counters = news_render_counters();
-    assert_eq!(h.dom_nodes().len(), base_nodes);
-    assert_eq!(counters.toolbar_rebuilds, 0);
-    assert_eq!(counters.slot_pool_rebuilds, 0);
+    assert!(
+        (anchor_y_after - anchor_y_before).abs() < 0.05,
+        "anchor jumped from {anchor_y_before} to {anchor_y_after}"
+    );
 }
 
 #[test]
@@ -368,16 +339,11 @@ fn relative_clock_1hz_tick_zero_layout_and_parked_paint() {
 }
 
 #[test]
-fn search_keystrokes_zero_toolbar_zero_pool_rebuild() {
+fn search_and_category_filter_zero_header_zero_pool_rebuild() {
     let (mut h, _, _, _) = build_1k_harness((960.0, 700.0), NewsViewMode::Feed, None);
     reset_news_render_counters();
 
-    let search_input = h
-        .dom_nodes()
-        .into_iter()
-        .find(|n| n.visible && h.window().editor_text(n.id).is_some())
-        .expect("search input")
-        .id;
+    let search_input = widget_ref(&h).view().expect("view").header_search_node();
     h.click_node(search_input);
     h.pump_frames(2, 16.6);
     for ch in ["b", "i", "t", "c", "o", "i", "n"] {
@@ -385,29 +351,26 @@ fn search_keystrokes_zero_toolbar_zero_pool_rebuild() {
         h.pump_frame(16.6);
     }
     h.pump_until_idle(20);
-
-    let counters = news_render_counters();
-    assert_eq!(counters.toolbar_rebuilds, 0);
-    assert_eq!(counters.slot_pool_rebuilds, 0);
-}
-
-#[test]
-fn filter_toggle_zero_toolbar_zero_pool_rebuild() {
-    let (mut h, _, _, _) = build_1k_harness((960.0, 700.0), NewsViewMode::Feed, None);
-    reset_news_render_counters();
-
-    for label in ["Crypto", "Political", "All"] {
-        h.click_text(label);
-        h.pump_until_idle(20);
+    {
+        let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        win.set_editor_text_undoable(search_input, "", true);
     }
+    h.pump_until_idle(20);
+
+    let pop = open_settings_popover(&mut h);
+    click_text_in_subtree(&mut h, pop, "Crypto");
+    click_text_in_subtree(&mut h, pop, "Political");
+    click_text_in_subtree(&mut h, pop, "Crypto");
+    click_text_in_subtree(&mut h, pop, "Political");
+    close_settings_popover(&mut h);
 
     let counters = news_render_counters();
-    assert_eq!(counters.toolbar_rebuilds, 0);
+    assert_eq!(counters.header_rebuilds, 0);
     assert_eq!(counters.slot_pool_rebuilds, 0);
 }
 
 #[test]
-fn flash_decay_zero_node_delta_and_respects_reduce_motion() {
+fn flash_decay_zero_layout_zero_paint_and_reduce_motion() {
     let (mut h, hub, clock, _) = build_1k_harness((960.0, 700.0), NewsViewMode::Feed, None);
     let base_nodes = h.dom_nodes().len();
 
@@ -452,7 +415,7 @@ fn flash_decay_zero_node_delta_and_respects_reduce_motion() {
 }
 
 #[test]
-fn docked_inspector_arrow_nav_zero_inspector_rebuild() {
+fn docked_inspector_arrow_nav_zero_inspector_rebuild_zero_overlap() {
     let (mut h, _, _, _) = build_1k_harness((980.0, 720.0), NewsViewMode::Feed, None);
     let slot = first_visible_item_slot(&h);
     click_slot_visual(&mut h, slot);
@@ -470,87 +433,9 @@ fn docked_inspector_arrow_nav_zero_inspector_rebuild() {
         h.key_tap(KeyCode::ArrowDown, Modifiers::empty());
         h.pump_until_idle(60);
         assert_eq!(h.dom_nodes().len(), base_nodes);
+        assert_no_painted_text_overflow_or_overlap(&h);
     }
     assert_eq!(news_render_counters().inspector_rebuilds, 0);
-}
-
-#[test]
-fn async_translation_arrival_zero_pool_zero_toolbar_rebuild() {
-    let translator = Arc::new(MockLocalTranslationService::new(
-        LocalTranslationStatus::Ready,
-    ));
-    let (mut h, _, _, _) = build_1k_harness(
-        (960.0, 700.0),
-        NewsViewMode::Feed,
-        Some(Arc::clone(&translator)),
-    );
-    h.set_language(Locale::ZhCn);
-    h.pump_until_idle(20);
-
-    reset_news_render_counters();
-    let auto_tr_btn = h
-        .dom_nodes()
-        .into_iter()
-        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Auto-translate"))
-        .expect("auto translate btn")
-        .id;
-    h.click_node(auto_tr_btn);
-    h.pump_until(Duration::from_secs(3), |_| translator.calls() > 0);
-    h.pump_until_idle(40);
-
-    let counters = news_render_counters();
-    assert_eq!(counters.slot_pool_rebuilds, 0);
-    assert_eq!(counters.toolbar_rebuilds, 0);
-}
-
-#[test]
-fn stale_translation_generation_dropped_zero_paint() {
-    let translator = Arc::new(MockLocalTranslationService::new(
-        LocalTranslationStatus::Ready,
-    ));
-    translator.set_delay(Some(Duration::from_millis(200)));
-    let (mut h, _, _, _) = build_1k_harness(
-        (960.0, 700.0),
-        NewsViewMode::Feed,
-        Some(Arc::clone(&translator)),
-    );
-    h.set_language(Locale::ZhCn);
-    h.pump_until_idle(20);
-
-    let auto_tr_btn = h
-        .dom_nodes()
-        .into_iter()
-        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Auto-translate"))
-        .expect("auto translate btn")
-        .id;
-    h.click_node(auto_tr_btn);
-    h.pump_until(Duration::from_secs(3), |_| translator.calls() > 0);
-
-    h.set_language(Locale::En);
-    h.pump_until_idle(20);
-    reset_news_render_counters();
-
-    std::thread::sleep(Duration::from_millis(250));
-    let out = h.pump_frame(16.6);
-    assert!(!out.did_paint);
-    assert_eq!(news_render_counters().slot_content_updates, 0);
-}
-
-#[test]
-fn width_tier_resize_zero_text_overlap() {
-    let (mut h, _, _, _) = build_1k_harness((920.0, 700.0), NewsViewMode::Feed, None);
-    let mut tier = None;
-    for &(w, expected) in &[
-        (320.0, ToolbarTier::Narrow),
-        (560.0, ToolbarTier::Medium),
-        (920.0, ToolbarTier::Wide),
-    ] {
-        tier = Some(ToolbarTier::resolve(w, tier));
-        assert_eq!(tier, Some(expected));
-        h.resize(w, 700.0);
-        h.pump_until_idle(40);
-        assert_no_visible_text_overlap(h.window());
-    }
 }
 
 #[test]
@@ -559,11 +444,10 @@ fn overlays_open_close_5x_zero_node_leak() {
     let base_nodes = h.dom_nodes().len();
     assert_eq!(h.window().open_overlay_count(), 0);
 
-    let filter_btn = widget_ref(&h).view().expect("view").filter_trigger_node();
-    let alerts_btn = widget_ref(&h).view().expect("view").alerts_trigger_node();
+    let settings_btn = widget_ref(&h).view().expect("view").settings_trigger_node();
 
     for iter in 0..5 {
-        h.click_node(filter_btn);
+        h.click_node(settings_btn);
         h.pump_until_idle(30);
         assert!(h.window().open_overlay_count() >= 1);
         h.key_tap(KeyCode::Escape, Modifiers::empty());
@@ -572,19 +456,7 @@ fn overlays_open_close_5x_zero_node_leak() {
         assert_eq!(
             h.dom_nodes().len(),
             base_nodes,
-            "filter popover leaked nodes at iter {iter}"
-        );
-
-        h.click_node(alerts_btn);
-        h.pump_until_idle(30);
-        assert!(h.window().open_overlay_count() >= 1);
-        h.key_tap(KeyCode::Escape, Modifiers::empty());
-        h.pump_until_idle(30);
-        assert_eq!(h.window().open_overlay_count(), 0);
-        assert_eq!(
-            h.dom_nodes().len(),
-            base_nodes,
-            "alerts popover leaked nodes at iter {iter}"
+            "settings popover leaked nodes at iter {iter}"
         );
 
         let slot = first_visible_item_slot(&h);
@@ -618,6 +490,53 @@ fn overlays_open_close_5x_zero_node_leak() {
 }
 
 #[test]
+fn async_translation_and_stale_generation_drop() {
+    let translator = Arc::new(MockLocalTranslationService::new(
+        LocalTranslationStatus::Ready,
+    ));
+    let (mut h, hub, clock, _) = build_1k_harness(
+        (960.0, 700.0),
+        NewsViewMode::Feed,
+        Some(Arc::clone(&translator)),
+    );
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(20);
+
+    reset_news_render_counters();
+    let pop = open_settings_popover(&mut h);
+    click_text_in_subtree(&mut h, pop, "自动翻译");
+    close_settings_popover(&mut h);
+    h.pump_until(Duration::from_secs(3), |_| translator.calls() > 0);
+    h.pump_until_idle(40);
+
+    let counters = news_render_counters();
+    assert_eq!(counters.slot_pool_rebuilds, 0);
+    assert_eq!(counters.header_rebuilds, 0);
+
+    translator.reset_calls();
+    translator.set_delay(Some(Duration::from_millis(200)));
+    push_news_item(
+        &hub,
+        NewsItemBuilder::new(
+            "stale_en_live",
+            clock.now_ms().as_i64() + 1_000,
+            "Federal Reserve announces new liquidity standing facility",
+        )
+        .build(),
+    );
+    h.pump_until(Duration::from_secs(3), |_| translator.calls() > 0);
+
+    h.set_language(Locale::En);
+    h.pump_frames(2, 16.6);
+    reset_news_render_counters();
+
+    std::thread::sleep(Duration::from_millis(250));
+    let out = h.pump_frame(16.6);
+    assert!(!out.did_paint);
+    assert_eq!(news_render_counters().slot_content_updates, 0);
+}
+
+#[test]
 fn burst_20_live_alerts_coalesce_to_single_toast_and_unmount_cancels() {
     let (mut h, hub, clock, _) = build_1k_harness((960.0, 700.0), NewsViewMode::Feed, None);
     h.spy.clear_toasts();
@@ -645,10 +564,7 @@ fn burst_20_live_alerts_coalesce_to_single_toast_and_unmount_cancels() {
         h.spy.toasts().len()
     );
 
-    let filter_btn = widget_ref(&h).view().expect("view").filter_trigger_node();
-    h.click_node(filter_btn);
-    h.pump_until_idle(20);
-
+    let _ = open_settings_popover(&mut h);
     let empty_ws = {
         let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
         h.manager

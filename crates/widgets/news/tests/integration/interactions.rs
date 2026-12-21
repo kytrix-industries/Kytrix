@@ -3,60 +3,45 @@ use std::{sync::Arc, time::Duration};
 use data_core::download::LocalTranslationStatus;
 use i18n::locale::Locale;
 use kytrix_model::domains::{NewsKind, NewsSource};
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 use ui::{
-    event::{KeyCode, Modifiers},
+    app::LocalLayer,
+    color::Color,
+    controls::feedback::ToastTone,
+    event::{InputKind, KeyCode, Modifiers},
     kit::icon::IconName,
-    tree::NodeId,
+    math::{LogicalPoint, LogicalSize, ScaleFactor, px},
+    style::Cursor,
+    theme::{Theme, blend_over},
 };
 use widget::{
     contract::Widget,
     descriptor::InstrumentRole,
-    headless::assertions::{
-        assert_contains_text, assert_no_visible_text_overlap, assert_not_contains_text,
-    },
+    headless::assertions::{assert_contains_text, assert_not_contains_text},
     persistence::{
         VersionedWidgetConfig, WidgetConfig, WidgetConfigSchemaVersion, decode_or_default,
     },
 };
 use widget_news::{
-    clock::ManualNewsClock,
-    config::{CategoryMask, NewsAlertScope, NewsConfig, NewsViewMode, SourceMask, WARM_MAX_ITEMS},
-    engine::{DisplayRow, MAX_SESSION_ITEMS},
-    sound::{CUE_NEWS_ALERT, CUE_NEWS_PRIORITY, PRIORITY_COOLDOWN_MS, STANDARD_COOLDOWN_MS},
-    text::MAX_EXTRACTED_URLS,
+    clock::{MILLIS_PER_DAY, ManualNewsClock},
+    config::{CategoryMask, NewsAlertConfig, NewsConfig, NewsViewMode, NewsWarm, WARM_MAX_ITEMS},
+    engine::{DisplayRow, MAX_SESSION_ITEMS, NewsEngine, quantize_width_px},
+    inspector::{InspectorPresentation, compute_dock_width, format_copy_payload},
+    sound::{CUE_NEWS_ALERT, STANDARD_COOLDOWN_MS},
+    text::{DAY_HEADER_HEIGHT_PX, estimate_row_shape_with_metrics},
     translation::TranslationEntryState,
     widget::NewsWidget,
 };
 
 use crate::fixtures::{
-    MockLocalTranslationService, NewsItemBuilder, click_slot_visual, click_text_in_subtree,
-    default_now_ms, entitled_session, find_slot_for_wire, first_visible_item_slot, is_descendant,
-    make_1k_news, make_news_harness, make_test_audio_hub, push_news_item, push_news_snapshot,
-    right_click_slot, setup_hub, slot_visual_rect, wait_for_items, wait_for_subscription,
-    wheel_feed_down, widget_ref,
+    MockLocalTranslationService, NewsItemBuilder, assert_no_painted_text_overflow_or_overlap,
+    click_slot_visual, click_text_in_subtree, close_settings_popover, default_now_ms,
+    entitled_session, find_scroll_viewport, find_slot_for_wire, first_visible_item_slot,
+    is_descendant, make_1k_news, make_news_harness, make_test_audio_hub, node_by_a11y_label,
+    node_visual_center, open_settings_popover, push_news_item, push_news_snapshot,
+    right_click_slot, setup_hub, slot_visual_center, slot_visual_rect, wait_for_items,
+    wait_for_subscription, wheel_feed_down, widget_ref,
 };
-
-fn node_by_a11y_label(h: &widget::headless::harness::WidgetHarness, label_needle: &str) -> NodeId {
-    h.dom_nodes()
-        .into_iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_label
-                    .as_deref()
-                    .is_some_and(|l| l.contains(label_needle))
-        })
-        .unwrap_or_else(|| panic!("no visible a11y node containing {label_needle:?}"))
-        .id
-}
-
-fn active_popover_root(h: &widget::headless::harness::WidgetHarness) -> NodeId {
-    let portal = h.window().portal_root();
-    *h.window()
-        .children(portal)
-        .last()
-        .expect("open overlay in portal")
-}
 
 #[test]
 fn account_waiting_entitlement_denial_and_retry_flow() {
@@ -104,6 +89,7 @@ fn account_waiting_entitlement_denial_and_retry_flow() {
     );
     wait_for_items(&mut h, 1);
     assert_contains_text(h.window(), "Initial market dispatch");
+    assert_no_painted_text_overflow_or_overlap(&h);
 
     hub.state.write().news_producers.clear();
     h.pump_until(Duration::from_secs(3), |harness| {
@@ -122,6 +108,8 @@ fn account_waiting_entitlement_denial_and_retry_flow() {
             .iter()
             .any(|t| t.contains("Reconnected dispatch"))
     });
+    h.pump_until_idle(40);
+    assert_no_painted_text_overflow_or_overlap(&h);
 }
 
 #[test]
@@ -159,6 +147,7 @@ fn snapshot_live_1k_cap_day_grouping_warm_roundtrip_and_account_purge() {
             >= 2
     );
     assert_contains_text(h.window(), "Today");
+    assert_no_painted_text_overflow_or_overlap(&h);
 
     for extra in 0..5i64 {
         push_news_item(
@@ -181,24 +170,9 @@ fn snapshot_live_1k_cap_day_grouping_warm_roundtrip_and_account_purge() {
 
     let top_slot = find_slot_for_wire(&h, "live_4").expect("top slot");
     click_slot_visual(&mut h, top_slot);
-    let top_root = widget_ref(&h)
-        .view()
-        .expect("view")
-        .row_slot_root(top_slot)
-        .expect("top root");
-    let bm_node = h
-        .dom_nodes()
-        .into_iter()
-        .find(|n| {
-            n.visible
-                && is_descendant(h.window(), n.id, top_root)
-                && n.a11y_label.as_deref() == Some("bookmark")
-        })
-        .expect("bookmark btn")
-        .id;
-    h.click_node(bm_node);
-    h.pump_until_idle(20);
-    assert!(widget_ref(&h).engine().is_bookmarked("live_4"));
+    assert_eq!(widget_ref(&h).selected_wire_id(), Some("live_4"));
+    assert!(widget_ref(&h).view().expect("view").docked_inspector_open());
+    assert_no_painted_text_overflow_or_overlap(&h);
 
     let initial_ws = h.manager.entries()[0].id.clone();
     let other_ws = {
@@ -220,7 +194,8 @@ fn snapshot_live_1k_cap_day_grouping_warm_roundtrip_and_account_purge() {
     h.primary_pane = h.manager.stage().pane_ids()[0].clone();
     wait_for_items(&mut h, WARM_MAX_ITEMS);
     assert_eq!(widget_ref(&h).engine().items.len(), WARM_MAX_ITEMS);
-    assert!(widget_ref(&h).engine().is_bookmarked("live_4"));
+    assert_eq!(widget_ref(&h).selected_wire_id(), Some("live_4"));
+    assert_no_painted_text_overflow_or_overlap(&h);
 
     h.set_account(Some("acct_b"));
     h.pump_until(Duration::from_secs(2), |harness| {
@@ -230,14 +205,13 @@ fn snapshot_live_1k_cap_day_grouping_warm_roundtrip_and_account_purge() {
         h.pump_frame(16.6);
     }
     assert!(widget_ref(&h).engine().items.is_empty());
-    assert!(widget_ref(&h).engine().bookmarked_ids.is_empty());
-    assert!(!widget_ref(&h).engine().is_bookmarked("live_4"));
+    assert_eq!(widget_ref(&h).selected_wire_id(), None);
     assert_eq!(widget_ref(&h).scroll_y(), 0.0);
     assert_not_contains_text(h.window(), "Live extra headline 4");
 }
 
 #[test]
-fn scroll_anchor_lock_pause_queue_and_jump_pill() {
+fn scroll_anchor_lock_and_jump_pill() {
     let now = default_now_ms();
     let hub = setup_hub();
     let clock = Arc::new(ManualNewsClock::new(now));
@@ -281,6 +255,9 @@ fn scroll_anchor_lock_pause_queue_and_jump_pill() {
         .expect("anchor wire");
     let (_, anchor_y_before, _, _) = slot_visual_rect(&h, anchor_slot);
 
+    audio.clear_recorded_cues();
+    h.spy.clear_toasts();
+    clock.advance_ms(STANDARD_COOLDOWN_MS + 500);
     for k in 0..3i64 {
         push_news_item(
             &hub,
@@ -306,6 +283,10 @@ fn scroll_anchor_lock_pause_queue_and_jump_pill() {
         "reading row jumped from {anchor_y_before} to {anchor_y_after}"
     );
     assert_contains_text(h.window(), "3 new");
+    assert_eq!(audio.count_cue(CUE_NEWS_ALERT.as_str()), 1);
+    assert_eq!(h.spy.toasts().len(), 1);
+    assert_eq!(h.spy.toasts()[0].tone, ToastTone::Info);
+    assert!(h.spy.toasts()[0].detail.is_some());
 
     let jump_pill = widget_ref(&h).view().expect("view").jump_pill_node();
     h.click_node(jump_pill);
@@ -313,48 +294,11 @@ fn scroll_anchor_lock_pause_queue_and_jump_pill() {
     assert_eq!(widget_ref(&h).scroll_y(), 0.0);
     assert_eq!(widget_ref(&h).engine().unseen_above_count, 0);
     assert_contains_text(h.window(), "Fresh live bulletin 2");
-
-    audio.clear_recorded_cues();
-    h.spy.clear_toasts();
-    let pause_btn = node_by_a11y_label(&h, "Pause live stream");
-    h.click_node(pause_btn);
-    h.pump_until_idle(20);
-    assert!(widget_ref(&h).engine().paused);
-
-    for p in 0..4i64 {
-        push_news_item(
-            &hub,
-            NewsItemBuilder::new(
-                &format!("paused_{p}"),
-                now.as_i64() + 10_000 + p * 1_000,
-                if p == 0 {
-                    "[BREAKING] Paused priority alert"
-                } else {
-                    "Paused queued story"
-                },
-            )
-            .build(),
-        );
-    }
-    h.pump_until(Duration::from_secs(3), |harness| {
-        widget_ref(harness).engine().paused_staging.len() == 4
-    });
-    h.pump_until_idle(140);
-    assert_contains_text(h.window(), "Paused · 4 pending");
-    assert_eq!(audio.count_cue(CUE_NEWS_PRIORITY.as_str()), 1);
-    assert_eq!(h.spy.toasts().len(), 1);
-    assert!(h.spy.toasts()[0].detail.is_some());
-
-    h.click_node(jump_pill);
-    clock.advance_ms(2_000);
-    h.pump_until_idle(140);
-    assert!(!widget_ref(&h).engine().paused);
-    assert!(widget_ref(&h).engine().paused_staging.is_empty());
-    assert!(widget_ref(&h).engine().get_by_id("paused_3").is_some());
+    assert_no_painted_text_overflow_or_overlap(&h);
 }
 
 #[test]
-fn cross_source_dedup_clustering_and_toggle() {
+fn silent_cross_source_dedup_clustering_without_cluster_ui() {
     let now = default_now_ms();
     let hub = setup_hub();
     let clock = Arc::new(ManualNewsClock::new(now));
@@ -392,257 +336,22 @@ fn cross_source_dedup_clustering_and_toggle() {
     wait_for_items(&mut h, 2);
 
     assert_eq!(widget_ref(&h).engine().matched_count, 1);
-    assert_contains_text(h.window(), "+1");
+    assert_eq!(widget_ref(&h).engine().cluster_len_for("tg_dup"), 2);
+    assert_eq!(
+        widget_ref(&h).engine().cluster_head_for("fj_dup"),
+        Some("tg_dup")
+    );
+    assert_not_contains_text(h.window(), "+1");
 
     let slot = find_slot_for_wire(&h, "tg_dup").expect("clustered head slot");
     click_slot_visual(&mut h, slot);
     assert!(widget_ref(&h).inspector_open());
-    assert_contains_text(h.window(), "Cross-source coverage");
-    assert_contains_text(h.window(), "First reported");
-    assert_contains_text(h.window(), "+2.5s");
-
-    let filter_btn = widget_ref(&h).view().expect("view").filter_trigger_node();
-    h.click_node(filter_btn);
-    h.pump_until_idle(20);
-    let pop = active_popover_root(&h);
-    click_text_in_subtree(&mut h, pop, "Merge duplicate stories");
-    assert!(!widget_ref(&h).config_ref().dedup_enabled);
-    assert_eq!(widget_ref(&h).engine().matched_count, 2);
-}
-
-#[test]
-fn dual_popovers_filters_blacklist_and_alerts_watch() {
-    let now = default_now_ms();
-    let hub = setup_hub();
-    let clock = Arc::new(ManualNewsClock::new(now));
-    let audio = make_test_audio_hub();
-
-    let mut h = make_news_harness(
-        Arc::clone(&hub),
-        Arc::clone(&clock),
-        Arc::clone(&audio),
-        None,
-        NewsConfig::default(),
-        (1000.0, 720.0),
-        Some("acct_1"),
-    );
-    wait_for_subscription(&mut h, &hub, 1);
-
-    push_news_snapshot(
-        &hub,
-        vec![
-            NewsItemBuilder::new("g1", now.as_i64() - 10_000, "General macro note")
-                .kind(NewsKind::General)
-                .source(NewsSource::Telegram)
-                .channel(Some("MacroDesk"))
-                .build(),
-            NewsItemBuilder::new("c1", now.as_i64() - 9_000, "Bitcoin ETF flow update")
-                .kind(NewsKind::Crypto)
-                .source(NewsSource::FinancialJuice)
-                .channel(Some("CryptoWire"))
-                .build(),
-            NewsItemBuilder::new("s1", now.as_i64() - 8_000, "Sponsored giveaway post")
-                .kind(NewsKind::Political)
-                .source(NewsSource::Telegram)
-                .channel(Some("SpamChan"))
-                .build(),
-        ],
-    );
-    wait_for_items(&mut h, 3);
-    assert_eq!(audio.recorded_cues().len(), 0);
-    assert!(h.spy.toasts().is_empty());
-
-    let filter_btn = widget_ref(&h).view().expect("view").filter_trigger_node();
-    h.click_node(filter_btn);
-    h.pump_until_idle(20);
-    let fpop = active_popover_root(&h);
-
-    click_text_in_subtree(&mut h, fpop, "Crypto");
-    assert_eq!(
-        widget_ref(&h).config_ref().categories,
-        CategoryMask::ALL.without(NewsKind::Crypto)
-    );
-    assert_not_contains_text(h.window(), "Bitcoin ETF flow update");
-
-    click_text_in_subtree(&mut h, fpop, "Crypto");
-    click_text_in_subtree(&mut h, fpop, "FinancialJuice");
-    assert_eq!(widget_ref(&h).config_ref().sources, SourceMask::TELEGRAM);
-    click_text_in_subtree(&mut h, fpop, "FinancialJuice");
-
-    click_text_in_subtree(&mut h, fpop, "All channels");
-    h.pump_until_idle(20);
-    h.click_text("MacroDesk");
-    h.pump_until_idle(20);
-    assert_eq!(
-        widget_ref(&h).config_ref().selected_channels,
-        vec![SmolStr::new_static("macrodesk")]
-    );
-    h.key_tap(KeyCode::Escape, Modifiers::empty());
-    h.pump_until_idle(60);
-
-    assert!(widget_ref(&h).view().expect("view").filter_popover_open());
-    let fpop_rect = h.rect_of(fpop);
-    h.wheel_px(
-        fpop_rect.origin.x.value() + fpop_rect.size.width.value() * 0.5,
-        fpop_rect.origin.y.value() + fpop_rect.size.height.value() * 0.5,
-        0.0,
-        600.0,
-        Modifiers::empty(),
-    );
-    h.pump_until_idle(60);
-    click_text_in_subtree(&mut h, fpop, "Reset filters");
-    assert_eq!(widget_ref(&h).config_ref().active_filter_count(), 0);
-
-    let excl_input = h
-        .dom_nodes()
-        .into_iter()
-        .find(|n| {
-            n.visible
-                && is_descendant(h.window(), n.id, fpop)
-                && h.window().editor_text(n.id).is_some()
-        })
-        .expect("excluded keyword input")
-        .id;
-    {
-        let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
-        win.set_editor_text_undoable(excl_input, "sponsored", true);
-    }
-    h.pump_until_idle(10);
-    click_text_in_subtree(&mut h, fpop, "Add");
-    assert_eq!(
-        widget_ref(&h).config_ref().excluded_keywords,
-        vec![SmolStr::new_static("sponsored")]
-    );
-    assert_eq!(h.window().editor_text(excl_input).as_deref(), Some(""));
-    assert_not_contains_text(h.window(), "Sponsored giveaway post");
-
-    h.key_tap(KeyCode::Escape, Modifiers::empty());
-    h.pump_until_idle(60);
-
-    let c1_slot = find_slot_for_wire(&h, "c1").expect("c1 slot");
-    right_click_slot(&mut h, c1_slot);
-    h.click_text("Block this channel");
-    h.pump_until_idle(30);
-    assert!(
-        widget_ref(&h)
-            .config_ref()
-            .blocked_channels
-            .contains(&SmolStr::new_static("cryptowire"))
-    );
-    assert_not_contains_text(h.window(), "Bitcoin ETF flow update");
-
-    h.click_node(filter_btn);
-    h.pump_until_idle(20);
-    let fpop2 = active_popover_root(&h);
-    let fpop2_rect = h.rect_of(fpop2);
-    h.wheel_px(
-        fpop2_rect.origin.x.value() + fpop2_rect.size.width.value() * 0.5,
-        fpop2_rect.origin.y.value() + fpop2_rect.size.height.value() * 0.5,
-        0.0,
-        600.0,
-        Modifiers::empty(),
-    );
-    h.pump_until_idle(60);
-    click_text_in_subtree(&mut h, fpop2, "Reset filters");
-    assert_eq!(widget_ref(&h).config_ref().active_filter_count(), 0);
-    h.key_tap(KeyCode::Escape, Modifiers::empty());
-    h.pump_until_idle(60);
-
-    let alerts_btn = widget_ref(&h).view().expect("view").alerts_trigger_node();
-    h.click_node(alerts_btn);
-    h.pump_until_idle(20);
-    let apop = active_popover_root(&h);
-    click_text_in_subtree(&mut h, apop, "Priority only");
-    assert_eq!(
-        widget_ref(&h).config_ref().alerts.scope,
-        NewsAlertScope::PriorityOnly
-    );
-
-    let watch_input = h
-        .dom_nodes()
-        .into_iter()
-        .find(|n| {
-            n.visible
-                && is_descendant(h.window(), n.id, apop)
-                && h.window().editor_text(n.id).is_some()
-        })
-        .expect("watch keyword input")
-        .id;
-    {
-        let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
-        win.set_editor_text_undoable(watch_input, "fomc", true);
-    }
-    h.pump_until_idle(10);
-    click_text_in_subtree(&mut h, apop, "Add");
-    assert_eq!(
-        widget_ref(&h).config_ref().watch_keywords,
-        vec![SmolStr::new_static("fomc")]
-    );
-    assert_eq!(h.window().editor_text(watch_input).as_deref(), Some(""));
-    h.key_tap(KeyCode::Escape, Modifiers::empty());
-    h.pump_until_idle(60);
-
-    h.spy.clear_toasts();
-    audio.clear_recorded_cues();
-
-    push_news_item(
-        &hub,
-        NewsItemBuilder::new("std_ignored", now.as_i64() + 1_000, "Routine market note").build(),
-    );
-    clock.advance_ms(2_000);
-    h.pump_until(Duration::from_secs(3), |harness| {
-        widget_ref(harness)
-            .engine()
-            .get_by_id("std_ignored")
-            .is_some()
-    });
-    h.pump_until_idle(140);
-    assert_eq!(audio.recorded_cues().len(), 0);
-    assert_eq!(h.spy.toasts().len(), 0);
-
-    push_news_item(
-        &hub,
-        NewsItemBuilder::new("prio_1", now.as_i64() + 3_000, "FOMC statement released").build(),
-    );
-    clock.advance_ms(PRIORITY_COOLDOWN_MS + 2_000);
-    h.pump_until(Duration::from_secs(3), |harness| {
-        !harness.spy.toasts().is_empty()
-    });
-    h.pump_until_idle(140);
-    assert_eq!(audio.count_cue(CUE_NEWS_PRIORITY.as_str()), 1);
-    assert_eq!(h.spy.toasts().len(), 1);
-    assert!(h.spy.toasts()[0].title.contains("FOMC"));
-
-    h.click_node(alerts_btn);
-    h.pump_until_idle(20);
-    let apop2 = active_popover_root(&h);
-    click_text_in_subtree(&mut h, apop2, "All matching filters");
-    h.key_tap(KeyCode::Escape, Modifiers::empty());
-    h.pump_until_idle(60);
-
-    h.spy.clear_toasts();
-    audio.clear_recorded_cues();
-    clock.advance_ms(STANDARD_COOLDOWN_MS + 500);
-    for b in 0..3i64 {
-        push_news_item(
-            &hub,
-            NewsItemBuilder::new(
-                &format!("burst_{b}"),
-                now.as_i64() + 10_000 + b * 100,
-                &format!("Coalesced standard story {b}"),
-            )
-            .build(),
-        );
-    }
-    clock.advance_ms(2_000);
-    h.pump_until(Duration::from_secs(3), |harness| {
-        !harness.spy.toasts().is_empty()
-    });
-    h.pump_until_idle(140);
-    assert_eq!(audio.count_cue(CUE_NEWS_ALERT.as_str()), 1);
-    assert_eq!(h.spy.toasts().len(), 1);
-    assert!(h.spy.toasts()[0].detail.is_some());
-    assert!(h.spy.toasts()[0].title.contains('3'));
+    assert_not_contains_text(h.window(), "Cross-source");
+    assert_not_contains_text(h.window(), "First reported");
+    assert_not_contains_text(h.window(), "+2.5s");
+    assert_not_contains_text(h.window(), "AlphaWire");
+    assert_not_contains_text(h.window(), "FinancialJuice");
+    assert_no_painted_text_overflow_or_overlap(&h);
 }
 
 #[test]
@@ -697,6 +406,7 @@ fn local_ai_translation_ui_locale_skip_bilingual_cancel_and_passive_no_model() {
     h.pump_until_idle(20);
     assert_contains_text(h.window(), "Local AI model not loaded");
     assert_contains_text(h.window(), "Settings → AI → Translation");
+    assert_no_painted_text_overflow_or_overlap(&h);
 
     translator.set_status(LocalTranslationStatus::Ready);
     h.pump_until(Duration::from_secs(3), |harness| {
@@ -718,8 +428,10 @@ fn local_ai_translation_ui_locale_skip_bilingual_cancel_and_passive_no_model() {
     h.pump_until_idle(20);
     translator.reset_calls();
 
-    let auto_tr_btn = node_by_a11y_label(&h, "Auto-translate");
-    h.click_node(auto_tr_btn);
+    let pop = open_settings_popover(&mut h);
+    click_text_in_subtree(&mut h, pop, "自动翻译");
+    close_settings_popover(&mut h);
+
     h.pump_until(Duration::from_secs(3), |harness| {
         matches!(
             widget_ref(harness)
@@ -743,6 +455,9 @@ fn local_ai_translation_ui_locale_skip_bilingual_cancel_and_passive_no_model() {
         h.window(),
         "[TR:zh] Federal Reserve holds interest rates unchanged",
     );
+    assert_contains_text(h.window(), "译文");
+    assert_contains_text(h.window(), "原文");
+    assert_no_painted_text_overflow_or_overlap(&h);
 
     let tr_badge = h
         .dom_nodes()
@@ -750,15 +465,15 @@ fn local_ai_translation_ui_locale_skip_bilingual_cancel_and_passive_no_model() {
         .find(|n| n.visible && n.text.as_deref() == Some("译"))
         .expect("译 badge")
         .id;
-    h.click_node(tr_badge);
-    h.pump_until_idle(20);
+    let tr_btn = h.window().parent(tr_badge).expect("tr toggle btn");
+    let (bx, by) = node_visual_center(&h, tr_btn);
+    h.click(bx, by);
+    h.pump_until_idle(40);
     assert!(widget_ref(&h).translations().is_showing_original("en_1"));
-    h.click_node(tr_badge);
-    h.pump_until_idle(20);
+    let (bx2, by2) = node_visual_center(&h, tr_btn);
+    h.click(bx2, by2);
+    h.pump_until_idle(40);
     assert!(!widget_ref(&h).translations().is_showing_original("en_1"));
-
-    assert_contains_text(h.window(), "译文");
-    assert_contains_text(h.window(), "原文");
 
     translator.set_delay(Some(Duration::from_millis(250)));
     push_news_item(
@@ -788,118 +503,6 @@ fn local_ai_translation_ui_locale_skip_bilingual_cancel_and_passive_no_model() {
 }
 
 #[test]
-fn responsive_modes_docked_vs_modal_inspector_urls_keyboard_and_ui_gates() {
-    let now = default_now_ms();
-    let hub = setup_hub();
-    let clock = Arc::new(ManualNewsClock::new(now));
-    let audio = make_test_audio_hub();
-
-    let item_urls = NewsItemBuilder::new(
-        "u1",
-        now.as_i64() - 5_000,
-        "Links https://a.example.com/1 https://b.example.com/2 https://c.example.com/3 https://d.example.com/4 https://e.example.com/5 https://f.example.com/6 https://g.example.com/7",
-    )
-    .title(Some("Multi-link story"))
-    .url(Some("https://primary.example.com/0"))
-    .build();
-    let item_two = NewsItemBuilder::new("u2", now.as_i64() - 10_000, "Second story for arrows")
-        .title(Some("Second story"))
-        .build();
-
-    let mut h = make_news_harness(
-        Arc::clone(&hub),
-        clock,
-        audio,
-        None,
-        NewsConfig::default(),
-        (920.0, 680.0),
-        Some("acct_1"),
-    );
-    wait_for_subscription(&mut h, &hub, 1);
-    push_news_snapshot(&hub, vec![item_urls, item_two]);
-    wait_for_items(&mut h, 2);
-
-    assert_eq!(
-        widget_ref(&h)
-            .engine()
-            .get_by_id("u1")
-            .expect("u1")
-            .urls
-            .len(),
-        MAX_EXTRACTED_URLS
-    );
-
-    h.click_text("Headlines");
-    h.pump_until_idle(20);
-    assert_eq!(
-        widget_ref(&h).config_ref().view_mode,
-        NewsViewMode::Headlines
-    );
-    assert_no_visible_text_overlap(h.window());
-
-    h.click_text("Feed");
-    h.pump_until_idle(20);
-    assert_eq!(widget_ref(&h).config_ref().view_mode, NewsViewMode::Feed);
-
-    let root = widget_ref(&h).view().expect("view").body_root();
-    {
-        let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
-        let _ = win.focus_node(root, false);
-    }
-    h.key_tap(KeyCode::Slash, Modifiers::empty());
-    h.pump_until_idle(10);
-    assert_ne!(h.window().focused_node(), Some(root));
-
-    {
-        let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
-        let _ = win.focus_node(root, false);
-    }
-    h.key_tap(KeyCode::Enter, Modifiers::empty());
-    h.pump_until_idle(20);
-    assert!(widget_ref(&h).inspector_open());
-    assert!(widget_ref(&h).view().expect("view").docked_inspector_open());
-    assert_eq!(widget_ref(&h).selected_wire_id(), Some("u1"));
-
-    h.click_text("https://primary.example.com/0");
-    h.pump_until_idle(10);
-    assert_eq!(
-        h.spy.open_urls(),
-        vec![SmolStr::new_static("https://primary.example.com/0")]
-    );
-
-    {
-        let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
-        let _ = win.focus_node(root, false);
-    }
-    h.key_tap(KeyCode::ArrowDown, Modifiers::empty());
-    h.pump_until_idle(20);
-    assert_eq!(widget_ref(&h).selected_wire_id(), Some("u2"));
-
-    h.key_tap(KeyCode::ArrowUp, Modifiers::empty());
-    h.pump_until_idle(20);
-    assert_eq!(widget_ref(&h).selected_wire_id(), Some("u1"));
-
-    h.resize(560.0, 680.0);
-    h.pump_until_idle(20);
-    assert!(widget_ref(&h).view().expect("view").modal_inspector_open());
-    assert!(!widget_ref(&h).view().expect("view").docked_inspector_open());
-    assert_no_visible_text_overlap(h.window());
-
-    h.key_tap(KeyCode::Escape, Modifiers::empty());
-    h.pump_until_idle(60);
-    assert!(!widget_ref(&h).inspector_open());
-    assert!(!widget_ref(&h).view().expect("view").modal_inspector_open());
-
-    for (w, h_px) in [(320.0, 680.0), (560.0, 680.0), (920.0, 680.0)] {
-        h.resize(w, h_px);
-        h.pump_until_idle(20);
-        assert_no_visible_text_overlap(h.window());
-    }
-
-    h.run_standard_ui_gates();
-}
-
-#[test]
 fn explicit_non_goals_enforced() {
     assert_eq!(NewsWidget::DESCRIPTOR.instrument_role, InstrumentRole::None);
     assert_eq!(NewsWidget::DESCRIPTOR.icon, IconName::Bell);
@@ -907,17 +510,29 @@ fn explicit_non_goals_enforced() {
         NewsWidget::DESCRIPTOR.description_key,
         Some("widget.descriptions.news")
     );
+    assert_eq!(
+        NewsConfig::SCHEMA_VERSION,
+        WidgetConfigSchemaVersion::new(3)
+    );
 
     let legacy_v1 = VersionedWidgetConfig {
         schema_version: WidgetConfigSchemaVersion::V1,
-        payload: r#"{"sound":false}"#.to_owned(),
+        payload: r#"{"view_mode":"headlines"}"#.to_owned(),
     };
     assert!(legacy_v1.decode::<NewsConfig>().is_none());
-    let decoded_v2 = decode_or_default::<NewsConfig>(Some(legacy_v1));
-    assert_eq!(decoded_v2, NewsConfig::default());
     assert_eq!(
-        NewsConfig::SCHEMA_VERSION,
-        WidgetConfigSchemaVersion::new(2)
+        decode_or_default::<NewsConfig>(Some(legacy_v1)),
+        NewsConfig::default()
+    );
+
+    let legacy_v2 = VersionedWidgetConfig {
+        schema_version: WidgetConfigSchemaVersion::new(2),
+        payload: r#"{"view_mode":"headlines","sources":1}"#.to_owned(),
+    };
+    assert!(legacy_v2.decode::<NewsConfig>().is_none());
+    assert_eq!(
+        decode_or_default::<NewsConfig>(Some(legacy_v2)),
+        NewsConfig::default()
     );
 
     let now = default_now_ms();
@@ -944,29 +559,19 @@ fn explicit_non_goals_enforced() {
     );
     wait_for_items(&mut h, 1);
 
-    let slot = find_slot_for_wire(&h, "ng1").expect("ng1 slot");
-    click_slot_visual(&mut h, slot);
-    let slot_root = widget_ref(&h)
-        .view()
-        .expect("view")
-        .row_slot_root(slot)
-        .expect("slot root");
-    let bm_node = h
-        .dom_nodes()
-        .into_iter()
-        .find(|n| {
-            n.visible
-                && is_descendant(h.window(), n.id, slot_root)
-                && n.a11y_label.as_deref() == Some("bookmark")
-        })
-        .expect("bookmark btn")
-        .id;
-    h.click_node(bm_node);
-    h.pump_until_idle(20);
-    assert!(widget_ref(&h).engine().is_bookmarked("ng1"));
-
     let encoded = VersionedWidgetConfig::encode(&widget_ref(&h).config()).expect("encode");
     for forbidden in [
+        "sources",
+        "selected_channels",
+        "blocked_channels",
+        "watch_keywords",
+        "excluded_keywords",
+        "only_bookmarked",
+        "only_priority",
+        "dedup_enabled",
+        "splitter_ratio",
+        "scope",
+        "breaking_enabled",
         "bookmarked_ids",
         "paused",
         "search_query",
@@ -977,7 +582,7 @@ fn explicit_non_goals_enforced() {
     ] {
         assert!(
             !encoded.payload.contains(forbidden),
-            "config JSON leaked non-goal key {forbidden:?}: {}",
+            "config JSON leaked legacy/non-goal key {forbidden:?}: {}",
             encoded.payload
         );
     }
@@ -999,14 +604,13 @@ fn explicit_non_goals_enforced() {
         h.key_tap(key, Modifiers::empty());
     }
     h.pump_until_idle(20);
-    assert!(!widget_ref(&h).engine().paused);
-    assert!(widget_ref(&h).engine().is_bookmarked("ng1"));
+    assert!(!widget_ref(&h).inspector_open());
     assert!(h.spy.clipboard().is_empty());
     assert!(h.spy.open_urls().is_empty());
 }
 
 #[test]
-fn gate2_regressions_long_body_clamp_warm_breaking_and_account_bleed() {
+fn gate2_regressions_long_body_clamp_warm_and_account_bleed() {
     let now = default_now_ms();
     let hub = setup_hub();
     let clock = Arc::new(ManualNewsClock::new(now));
@@ -1053,6 +657,7 @@ fn gate2_regressions_long_body_clamp_warm_breaking_and_account_bleed() {
         now.as_i64() - 2_000,
         "[BREAKING] Central bank surprises with emergency facility",
     )
+    .kind(NewsKind::Crypto)
     .channel(Some("AlphaWire"))
     .build();
     snapshot[999] = NewsItemBuilder::new(
@@ -1066,11 +671,11 @@ fn gate2_regressions_long_body_clamp_warm_breaking_and_account_bleed() {
     wait_for_items(&mut h, MAX_SESSION_ITEMS);
 
     assert_contains_text(h.window(), "Central bank policy divergence");
-    assert_no_visible_text_overlap(h.window());
+    assert_no_painted_text_overflow_or_overlap(&h);
 
     h.resize(320.0, 680.0);
     h.pump_until_idle(40);
-    assert_no_visible_text_overlap(h.window());
+    assert_no_painted_text_overflow_or_overlap(&h);
 
     h.resize(920.0, 680.0);
     h.pump_until_idle(40);
@@ -1107,37 +712,17 @@ fn gate2_regressions_long_body_clamp_warm_breaking_and_account_bleed() {
     h.key_tap(KeyCode::Escape, Modifiers::empty());
     h.pump_until_idle(40);
 
-    let filter_btn = widget_ref(&h).view().expect("view").filter_trigger_node();
-    h.click_node(filter_btn);
-    h.pump_until_idle(20);
-    let fpop = active_popover_root(&h);
-    click_text_in_subtree(&mut h, fpop, "Priority only");
-    assert!(widget_ref(&h).config_ref().only_priority);
-    assert_contains_text(h.window(), "emergency facility");
-    h.key_tap(KeyCode::Escape, Modifiers::empty());
-    h.pump_until_idle(20);
-
-    let alerts_btn = widget_ref(&h).view().expect("view").alerts_trigger_node();
-    h.click_node(alerts_btn);
-    h.pump_until_idle(20);
-    let apop = active_popover_root(&h);
-    click_text_in_subtree(&mut h, apop, "Breaking marker alerts");
-    assert!(!widget_ref(&h).config_ref().alerts.breaking_enabled);
+    let pop = open_settings_popover(&mut h);
+    click_text_in_subtree(&mut h, pop, "Crypto");
+    assert_eq!(
+        widget_ref(&h).config_ref().categories,
+        CategoryMask::ALL.without(NewsKind::Crypto)
+    );
     assert_not_contains_text(h.window(), "emergency facility");
-    assert!(widget_ref(&h).engine().rows.is_empty());
-
-    click_text_in_subtree(&mut h, apop, "Breaking marker alerts");
-    assert!(widget_ref(&h).config_ref().alerts.breaking_enabled);
+    click_text_in_subtree(&mut h, pop, "Crypto");
+    assert_eq!(widget_ref(&h).config_ref().categories, CategoryMask::ALL);
     assert_contains_text(h.window(), "emergency facility");
-    h.key_tap(KeyCode::Escape, Modifiers::empty());
-    h.pump_until_idle(20);
-
-    h.click_node(filter_btn);
-    h.pump_until_idle(20);
-    let fpop2 = active_popover_root(&h);
-    click_text_in_subtree(&mut h, fpop2, "Priority only");
-    h.key_tap(KeyCode::Escape, Modifiers::empty());
-    h.pump_until_idle(20);
+    close_settings_popover(&mut h);
 
     let mut deep_snap = make_1k_news(now);
     deep_snap[999] = NewsItemBuilder::new(
@@ -1148,16 +733,11 @@ fn gate2_regressions_long_body_clamp_warm_breaking_and_account_bleed() {
     .build();
     push_news_snapshot(&hub, deep_snap);
     wait_for_items(&mut h, MAX_SESSION_ITEMS);
-    crate::fixtures::wheel_feed_down(&mut h, 14, 240.0);
+    wheel_feed_down(&mut h, 14, 240.0);
     h.pump_until_idle(60);
     assert!(widget_ref(&h).scroll_y() > 500.0);
 
-    let search_node = h
-        .dom_nodes()
-        .into_iter()
-        .find(|n| n.visible && h.window().editor_text(n.id).is_some())
-        .expect("search input")
-        .id;
+    let search_node = widget_ref(&h).view().expect("view").header_search_node();
     {
         let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
         win.set_editor_text_undoable(search_node, "needle_xyz_999", true);
@@ -1172,11 +752,18 @@ fn gate2_regressions_long_body_clamp_warm_breaking_and_account_bleed() {
         win.set_editor_text_undoable(search_node, "", true);
     }
     h.pump_until_idle(40);
-    crate::fixtures::wheel_feed_down(&mut h, 14, 240.0);
+    wheel_feed_down(&mut h, 14, 240.0);
     h.pump_until_idle(60);
-    h.click_text("Headlines");
-    h.pump_until_idle(60);
+
+    let pop_vm = open_settings_popover(&mut h);
+    click_text_in_subtree(&mut h, pop_vm, "Headlines only");
+    close_settings_popover(&mut h);
+    assert_eq!(
+        widget_ref(&h).config_ref().view_mode,
+        NewsViewMode::Headlines
+    );
     assert!(!h.visible_texts().is_empty());
+    assert_no_painted_text_overflow_or_overlap(&h);
 
     push_news_item(
         &hub,
@@ -1203,4 +790,1429 @@ fn gate2_regressions_long_body_clamp_warm_breaking_and_account_bleed() {
         h.pump_frame(16.6);
     }
     assert!(widget_ref(&h).engine().items.is_empty());
+}
+
+#[test]
+fn pane_header_layout_no_toolbar_and_faders_popover() {
+    let now = default_now_ms();
+    let hub = setup_hub();
+    let clock = Arc::new(ManualNewsClock::new(now));
+    let audio = make_test_audio_hub();
+
+    let mut h = make_news_harness(
+        Arc::clone(&hub),
+        clock,
+        audio,
+        None,
+        NewsConfig::default(),
+        (960.0, 680.0),
+        Some("acct_1"),
+    );
+    wait_for_subscription(&mut h, &hub, 1);
+    push_news_snapshot(
+        &hub,
+        vec![NewsItemBuilder::new("hdr_1", now.as_i64() - 5_000, "Header layout check").build()],
+    );
+    wait_for_items(&mut h, 1);
+
+    let view = widget_ref(&h).view().expect("view");
+    let body_root = view.body_root();
+    let search_root = view.header_search_root();
+    let settings_btn = view.settings_trigger_node();
+
+    assert!(!is_descendant(h.window(), search_root, body_root));
+    assert!(!is_descendant(h.window(), settings_btn, body_root));
+
+    let search_parent = h.window().parent(search_root).expect("search wrap");
+    let slot = h.window().parent(search_parent).expect("trailing slot");
+    assert_eq!(h.window().children(slot), vec![search_parent, settings_btn]);
+
+    let sr = h.rect_of(search_root);
+    let br = h.rect_of(settings_btn);
+    assert!(sr.origin.x.value() + sr.size.width.value() <= br.origin.x.value() + 1.0);
+    let s_cy = sr.origin.y.value() + sr.size.height.value() * 0.5;
+    let b_cy = br.origin.y.value() + br.size.height.value() * 0.5;
+    assert!((s_cy - b_cy).abs() < 2.0);
+
+    let body_texts: Vec<String> = h
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| n.visible && is_descendant(h.window(), n.id, body_root))
+        .filter_map(|n| n.text)
+        .collect();
+    for removed in ["All", "Filter", "Alerts", "Pause", "Headlines", "Feed"] {
+        assert!(
+            !body_texts.iter().any(|t| t == removed),
+            "unexpected toolbar label {removed:?} inside body: {body_texts:?}"
+        );
+    }
+
+    assert_eq!(
+        h.dom_nodes()
+            .into_iter()
+            .find(|n| n.id == settings_btn)
+            .and_then(|n| n.a11y_expanded),
+        Some(false)
+    );
+    assert_no_painted_text_overflow_or_overlap(&h);
+
+    let pop = open_settings_popover(&mut h);
+    assert!(h.window().is_alive(pop));
+    assert_eq!(
+        h.dom_nodes()
+            .into_iter()
+            .find(|n| n.id == settings_btn)
+            .and_then(|n| n.a11y_expanded),
+        Some(true)
+    );
+    assert_no_painted_text_overflow_or_overlap(&h);
+
+    close_settings_popover(&mut h);
+    assert!(
+        widget_ref(&h)
+            .view()
+            .expect("view")
+            .settings_popover_panel()
+            .is_none()
+    );
+}
+
+#[test]
+fn settings_popover_controls_order_and_persistence() {
+    let now = default_now_ms();
+    let hub = setup_hub();
+    let clock = Arc::new(ManualNewsClock::new(now));
+    let audio = make_test_audio_hub();
+
+    let mut h = make_news_harness(
+        Arc::clone(&hub),
+        Arc::clone(&clock),
+        Arc::clone(&audio),
+        None,
+        NewsConfig::default(),
+        (960.0, 680.0),
+        Some("acct_1"),
+    );
+    wait_for_subscription(&mut h, &hub, 1);
+    push_news_snapshot(
+        &hub,
+        vec![
+            NewsItemBuilder::new("cfg_g", now.as_i64() - 10_000, "General item")
+                .kind(NewsKind::General)
+                .build(),
+            NewsItemBuilder::new("cfg_c", now.as_i64() - 5_000, "Crypto item")
+                .kind(NewsKind::Crypto)
+                .build(),
+        ],
+    );
+    wait_for_items(&mut h, 2);
+
+    let pop = open_settings_popover(&mut h);
+    let ordered_labels = [
+        "View mode",
+        "Headlines only",
+        "Title & content",
+        "Categories",
+        "General",
+        "Crypto",
+        "Political",
+        "Alerts",
+        "Sound alerts",
+        "Toast notifications",
+        "Translation",
+        "Auto-translate",
+    ];
+    let mut prev_y = f32::NEG_INFINITY;
+    for label in ordered_labels {
+        let node = h
+            .dom_nodes()
+            .into_iter()
+            .find(|n| {
+                n.visible
+                    && is_descendant(h.window(), n.id, pop)
+                    && n.text.as_deref() == Some(label)
+            })
+            .unwrap_or_else(|| panic!("missing popover label {label:?}"));
+        let (_, cy) = node_visual_center(&h, node.id);
+        assert!(
+            cy >= prev_y,
+            "control {label:?} out of vertical order: cy={cy:.1} < prev_y={prev_y:.1}"
+        );
+        prev_y = cy;
+    }
+
+    click_text_in_subtree(&mut h, pop, "Headlines only");
+    click_text_in_subtree(&mut h, pop, "Crypto");
+    click_text_in_subtree(&mut h, pop, "Sound alerts");
+    click_text_in_subtree(&mut h, pop, "Toast notifications");
+    click_text_in_subtree(&mut h, pop, "Auto-translate");
+    assert_no_painted_text_overflow_or_overlap(&h);
+
+    let expected_cfg = NewsConfig {
+        view_mode: NewsViewMode::Headlines,
+        categories: CategoryMask::ALL.without(NewsKind::Crypto),
+        auto_translate: true,
+        alerts: NewsAlertConfig {
+            sound_enabled: false,
+            toast_enabled: false,
+        },
+    };
+    assert_eq!(widget_ref(&h).config_ref(), &expected_cfg);
+    assert_not_contains_text(h.window(), "Crypto item");
+
+    let encoded = VersionedWidgetConfig::encode(&widget_ref(&h).config()).expect("encode v3");
+    assert_eq!(encoded.schema_version, WidgetConfigSchemaVersion::new(3));
+    let decoded = decode_or_default::<NewsConfig>(Some(encoded));
+    assert_eq!(decoded, expected_cfg);
+
+    close_settings_popover(&mut h);
+
+    audio.clear_recorded_cues();
+    h.spy.clear_toasts();
+    push_news_item(
+        &hub,
+        NewsItemBuilder::new("cfg_live", now.as_i64() + 5_000, "Silent live general item")
+            .kind(NewsKind::General)
+            .build(),
+    );
+    wait_for_items(&mut h, 3);
+    assert!(audio.recorded_cues().is_empty());
+    assert!(h.spy.toasts().is_empty());
+
+    h.resize(420.0, 280.0);
+    h.pump_until_idle(30);
+    let short_pop = open_settings_popover(&mut h);
+    assert!(find_scroll_viewport(h.window(), short_pop).is_some());
+    assert_no_painted_text_overflow_or_overlap(&h);
+    close_settings_popover(&mut h);
+}
+
+#[test]
+fn removed_concepts_absent_from_dom_search_context_menu_and_copy() {
+    let now = default_now_ms();
+    let hub = setup_hub();
+    let clock = Arc::new(ManualNewsClock::new(now));
+    let audio = make_test_audio_hub();
+
+    let mut h = make_news_harness(
+        Arc::clone(&hub),
+        clock,
+        audio,
+        None,
+        NewsConfig::default(),
+        (980.0, 680.0),
+        Some("acct_1"),
+    );
+    wait_for_subscription(&mut h, &hub, 1);
+
+    let item = NewsItemBuilder::new(
+        "rem_1",
+        now.as_i64() - 5_000,
+        "[BREAKING] Central bank keeps rates steady https://inline-link.example.com/2",
+    )
+    .kind(NewsKind::Political)
+    .source(NewsSource::FinancialJuice)
+    .channel(Some("SecretAlphaChannel"))
+    .title(Some("Policy decision"))
+    .url(Some("https://hidden-link.example.com/1"))
+    .build();
+    push_news_snapshot(&hub, vec![item]);
+    wait_for_items(&mut h, 1);
+
+    for forbidden in [
+        "SecretAlphaChannel",
+        "FinancialJuice",
+        "Telegram",
+        "Bookmark",
+        "Pause",
+        "Priority",
+        "Cross-source",
+        "Open link",
+        "Previous",
+        "Next",
+    ] {
+        assert_not_contains_text(h.window(), forbidden);
+    }
+
+    let search_node = widget_ref(&h).view().expect("view").header_search_node();
+    {
+        let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        win.set_editor_text_undoable(search_node, "SecretAlphaChannel", true);
+    }
+    h.pump_until_idle(30);
+    assert_eq!(widget_ref(&h).engine().matched_count, 0);
+
+    {
+        let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        win.set_editor_text_undoable(search_node, "FinancialJuice", true);
+    }
+    h.pump_until_idle(30);
+    assert_eq!(widget_ref(&h).engine().matched_count, 0);
+
+    {
+        let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        win.set_editor_text_undoable(search_node, "Policy", true);
+    }
+    h.pump_until_idle(30);
+    assert_eq!(widget_ref(&h).engine().matched_count, 1);
+
+    {
+        let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        win.set_editor_text_undoable(search_node, "", true);
+    }
+    h.pump_until_idle(30);
+
+    let slot = find_slot_for_wire(&h, "rem_1").expect("rem_1 slot");
+    right_click_slot(&mut h, slot);
+    let menu_root = *h
+        .window()
+        .children(h.window().portal_root())
+        .last()
+        .expect("context menu open");
+    let menu_texts: Vec<String> = h
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| n.visible && is_descendant(h.window(), n.id, menu_root))
+        .filter_map(|n| n.text)
+        .filter(|t| !t.trim().is_empty())
+        .collect();
+    assert_eq!(
+        menu_texts,
+        vec![
+            "Open detail".to_owned(),
+            "Copy content".to_owned(),
+            "Translate".to_owned(),
+        ]
+    );
+    assert_no_painted_text_overflow_or_overlap(&h);
+
+    h.spy.clear_clipboard();
+    click_text_in_subtree(&mut h, menu_root, "Copy content");
+    h.pump_until_idle(20);
+    let expected_copy = format_copy_payload(
+        Some("Policy decision"),
+        "[BREAKING] Central bank keeps rates steady https://inline-link.example.com/2",
+    );
+    assert_eq!(h.spy.clipboard(), vec![SmolStr::new(expected_copy)]);
+}
+
+#[test]
+fn list_item_variants_badge_always_visible_and_bottom_left_time() {
+    let now = default_now_ms();
+    let hub = setup_hub();
+    let clock = Arc::new(ManualNewsClock::new(now));
+    let audio = make_test_audio_hub();
+
+    let mut h = make_news_harness(
+        Arc::clone(&hub),
+        clock,
+        audio,
+        None,
+        NewsConfig::default(),
+        (920.0, 680.0),
+        Some("acct_1"),
+    );
+    wait_for_subscription(&mut h, &hub, 1);
+
+    let items = vec![
+        NewsItemBuilder::new(
+            "var_a",
+            now.as_i64() - 1_000,
+            "Variant A distinct body text",
+        )
+        .kind(NewsKind::General)
+        .title(Some("Variant A Title"))
+        .build(),
+        NewsItemBuilder::new("var_b", now.as_i64() - 2_000, "Same text both")
+            .kind(NewsKind::Crypto)
+            .title(Some("Same text both"))
+            .build(),
+        NewsItemBuilder::new(
+            "var_c",
+            now.as_i64() - 3_000,
+            "Titleless long dispatch content that wraps cleanly across lines in feed mode",
+        )
+        .kind(NewsKind::Political)
+        .title(None)
+        .build(),
+    ];
+    push_news_snapshot(&hub, items);
+    wait_for_items(&mut h, 3);
+
+    for (wid, expected_badge, expected_occurrences) in [
+        ("var_a", "General", 1usize),
+        ("var_b", "Crypto", 2usize),
+        ("var_c", "Political", 1usize),
+    ] {
+        let slot_idx = find_slot_for_wire(&h, wid).expect("slot");
+        let slot_root = widget_ref(&h)
+            .view()
+            .expect("view")
+            .row_slot_root(slot_idx)
+            .expect("slot root");
+        let slot_texts: Vec<_> = h
+            .dom_nodes()
+            .into_iter()
+            .filter(|n| {
+                n.visible
+                    && n.kind == "Text"
+                    && is_descendant(h.window(), n.id, slot_root)
+                    && n.text.as_deref().is_some_and(|t| !t.is_empty())
+            })
+            .collect();
+
+        if wid == "var_b" {
+            let same_count = slot_texts
+                .iter()
+                .filter(|n| n.text.as_deref() == Some("Same text both"))
+                .count();
+            assert_eq!(same_count, expected_occurrences);
+        }
+
+        let badge = slot_texts
+            .iter()
+            .find(|n| n.text.as_deref() == Some(expected_badge))
+            .expect("category badge visible");
+        let time_node = slot_texts
+            .iter()
+            .find(|n| n.text.as_deref().is_some_and(|t| t.contains("just now")))
+            .expect("time label visible");
+        let (_, _, badge_w, _) = (
+            badge.x,
+            badge.y,
+            h.rect_of(h.window().parent(badge.id).unwrap())
+                .size
+                .width
+                .value(),
+            badge.height,
+        );
+        assert!(badge_w >= 40.0);
+        let badge_box_x = h
+            .rect_of(h.window().parent(badge.id).unwrap())
+            .origin
+            .x
+            .value();
+        assert!(
+            (time_node.x - badge_box_x).abs() <= 1.0,
+            "time_label should be bottom-left aligned with badge: time_x={} badge_x={}",
+            time_node.x,
+            badge_box_x
+        );
+        assert!(time_node.y > badge.y);
+        assert!(time_node.height <= 16.5);
+    }
+    assert_no_painted_text_overflow_or_overlap(&h);
+
+    let pop = open_settings_popover(&mut h);
+    click_text_in_subtree(&mut h, pop, "Headlines only");
+    close_settings_popover(&mut h);
+    assert_no_painted_text_overflow_or_overlap(&h);
+
+    for (wid, expected_badge) in [
+        ("var_a", "General"),
+        ("var_b", "Crypto"),
+        ("var_c", "Political"),
+    ] {
+        let slot_idx = find_slot_for_wire(&h, wid).expect("slot");
+        let slot_root = widget_ref(&h)
+            .view()
+            .expect("view")
+            .row_slot_root(slot_idx)
+            .expect("slot root");
+        let has_badge = h.dom_nodes().into_iter().any(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, slot_root)
+                && n.text.as_deref() == Some(expected_badge)
+        });
+        assert!(has_badge, "missing badge {expected_badge} in Headlines");
+    }
+}
+
+#[test]
+fn sticky_day_header_matches_economic_calendar_visual_and_push() {
+    let now = default_now_ms();
+    let hub = setup_hub();
+    let clock = Arc::new(ManualNewsClock::new(now));
+    let audio = make_test_audio_hub();
+
+    let mut items = Vec::new();
+    for i in 0..20i64 {
+        items.push(
+            NewsItemBuilder::new(
+                &format!("td_{i:02}"),
+                now.as_i64() - (i + 1) * 10_000,
+                &format!("Today dispatch {i:02}"),
+            )
+            .build(),
+        );
+    }
+    for i in 0..20i64 {
+        items.push(
+            NewsItemBuilder::new(
+                &format!("yd_{i:02}"),
+                now.as_i64() - MILLIS_PER_DAY - (i + 1) * 10_000,
+                &format!("Yesterday dispatch {i:02}"),
+            )
+            .build(),
+        );
+    }
+    for i in 0..10i64 {
+        items.push(
+            NewsItemBuilder::new(
+                &format!("old_{i:02}"),
+                now.as_i64() - 3 * MILLIS_PER_DAY - (i + 1) * 10_000,
+                &format!("Historical dispatch {i:02}"),
+            )
+            .build(),
+        );
+    }
+
+    let mut h = make_news_harness(
+        Arc::clone(&hub),
+        Arc::clone(&clock),
+        audio,
+        None,
+        NewsConfig::default(),
+        (920.0, 560.0),
+        Some("acct_1"),
+    );
+    wait_for_subscription(&mut h, &hub, 1);
+    push_news_snapshot(&hub, items);
+    wait_for_items(&mut h, 50);
+
+    let sticky_node = widget_ref(&h).view().expect("view").sticky_header_node();
+    let sticky_rect = h.rect_of(sticky_node);
+    assert!((sticky_rect.size.height.value() - DAY_HEADER_HEIGHT_PX).abs() < 0.5);
+
+    let dark = Theme::dark();
+    let expected_bg = blend_over(dark.palette.glass_panel, dark.palette.canvas);
+    let sticky_vis = h.window().visual_style(sticky_node).expect("sticky vis");
+    assert_eq!(sticky_vis.background, expected_bg);
+    assert!((sticky_vis.opacity - 1.0).abs() < 0.01);
+
+    let sticky_dn = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| n.id == sticky_node)
+        .expect("sticky dom node");
+    assert_eq!(sticky_dn.z_index, LocalLayer::Raised as i32);
+
+    let sticky_label_id = h.window().children(sticky_node)[0];
+    let sticky_txt = h.window().text(sticky_label_id).expect("sticky text");
+    assert!(sticky_txt.starts_with("Today · "), "got: {sticky_txt}");
+    assert!(sticky_txt.ends_with("(20)"), "got: {sticky_txt}");
+
+    push_news_item(
+        &hub,
+        NewsItemBuilder::new("td_live", now.as_i64() + 1_000, "Live today dispatch").build(),
+    );
+    wait_for_items(&mut h, 51);
+    let updated_sticky = h.window().text(sticky_label_id).expect("sticky text");
+    assert!(updated_sticky.ends_with("(21)"), "got: {updated_sticky}");
+
+    let second_header_y = {
+        let eng = widget_ref(&h).engine();
+        let idx = eng.day_headers[1].0;
+        eng.row_offsets[idx]
+    };
+    let push_target_y = (second_header_y - 14.0).max(0.0);
+    let slot = first_visible_item_slot(&h);
+    let (sx, sy) = slot_visual_center(&h, slot);
+    h.wheel_px(sx, sy, 0.0, push_target_y, Modifiers::empty());
+    h.pump_until_idle(160);
+
+    let cur_y = widget_ref(&h).scroll_y();
+    let sticky_state = widget_ref(&h)
+        .engine()
+        .sticky_day_header_at(cur_y)
+        .expect("sticky state");
+    assert!(sticky_state.push_y < -0.5);
+    let motion_ty = h.window().node_motion(sticky_node).translate.y;
+    assert!((motion_ty - sticky_state.push_y).abs() < 0.2);
+    assert_no_painted_text_overflow_or_overlap(&h);
+
+    let past_yesterday_y = second_header_y + 40.0 - cur_y;
+    h.wheel_px(sx, sy, 0.0, past_yesterday_y, Modifiers::empty());
+    h.pump_until_idle(160);
+    let yest_txt = h.window().text(sticky_label_id).expect("sticky text");
+    assert!(yest_txt.starts_with("Yesterday · "), "got: {yest_txt}");
+    assert!(yest_txt.ends_with("(20)"), "got: {yest_txt}");
+
+    let third_header_y = {
+        let eng = widget_ref(&h).engine();
+        let idx = eng.day_headers[2].0;
+        eng.row_offsets[idx]
+    };
+    let to_old = third_header_y + 40.0 - widget_ref(&h).scroll_y();
+    h.wheel_px(sx, sy, 0.0, to_old, Modifiers::empty());
+    h.pump_until_idle(160);
+    let old_txt = h.window().text(sticky_label_id).expect("sticky text");
+    assert!(!old_txt.contains("Today"));
+    assert!(!old_txt.contains("Yesterday"));
+    assert!(old_txt.ends_with("(10)"), "got: {old_txt}");
+    assert_no_painted_text_overflow_or_overlap(&h);
+}
+
+#[test]
+fn row_hover_cursor_and_flat_row_state_style() {
+    let now = default_now_ms();
+    let hub = setup_hub();
+    let clock = Arc::new(ManualNewsClock::new(now));
+    let audio = make_test_audio_hub();
+
+    let mut items = Vec::new();
+    for i in 0..8i64 {
+        items.push(
+            NewsItemBuilder::new(
+                &format!("hov_t_{i}"),
+                now.as_i64() - (i + 1) * 10_000,
+                &format!("Hover today item {i}"),
+            )
+            .build(),
+        );
+    }
+    for i in 0..8i64 {
+        items.push(
+            NewsItemBuilder::new(
+                &format!("hov_y_{i}"),
+                now.as_i64() - MILLIS_PER_DAY - (i + 1) * 10_000,
+                &format!("Hover yesterday item {i}"),
+            )
+            .build(),
+        );
+    }
+
+    let mut h = make_news_harness(
+        Arc::clone(&hub),
+        clock,
+        audio,
+        None,
+        NewsConfig::default(),
+        (920.0, 680.0),
+        Some("acct_1"),
+    );
+    wait_for_subscription(&mut h, &hub, 1);
+    push_news_snapshot(&hub, items);
+    wait_for_items(&mut h, 16);
+
+    let p = Theme::dark().palette;
+    let item_slot = find_slot_for_wire(&h, "hov_t_0").expect("hov_t_0 slot");
+    let item_root = widget_ref(&h)
+        .view()
+        .expect("view")
+        .row_slot_root(item_slot)
+        .expect("slot root");
+    let (ix, iy) = slot_visual_center(&h, item_slot);
+
+    let move_out = h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(ix), px(iy)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_until_idle(20);
+    assert_eq!(move_out.cursor, Cursor::Pointer);
+
+    let st_unselected = h.window().state_style(item_root).expect("item state style");
+    assert_eq!(st_unselected.rest.fill, Some(Color::TRANSPARENT));
+    assert_eq!(
+        st_unselected.hover.as_ref().and_then(|s| s.fill),
+        Some(p.hover_veil)
+    );
+    assert_eq!(
+        st_unselected.pressed.as_ref().and_then(|s| s.fill),
+        Some(p.active_veil)
+    );
+
+    click_slot_visual(&mut h, item_slot);
+    assert_eq!(widget_ref(&h).selected_wire_id(), Some("hov_t_0"));
+    let st_selected = h
+        .window()
+        .state_style(item_root)
+        .expect("selected state style");
+    assert_eq!(st_selected.rest.fill, Some(p.accent_soft));
+    assert_eq!(
+        st_selected.hover.as_ref().and_then(|s| s.fill),
+        Some(p.accent_soft_hover)
+    );
+    assert_eq!(
+        st_selected.pressed.as_ref().and_then(|s| s.fill),
+        Some(p.accent_soft_press)
+    );
+
+    let view = widget_ref(&h).view().expect("view");
+    let hdr_slot = (0..view.row_slot_count())
+        .find(|&idx| {
+            view.row_slot_wire_id(idx).is_none()
+                && matches!(
+                    view.row_slot_key(idx),
+                    Some(widget_news::engine::RowSlotKey::DayHeader(_))
+                )
+                && slot_visual_rect(&h, idx).1
+                    > h.rect_of(view.rows_viewport()).origin.y.value() + 30.0
+        })
+        .expect("visible non-sticky day header slot");
+    let hdr_root = view.row_slot_root(hdr_slot).expect("hdr root");
+    let (hx, hy) = slot_visual_center(&h, hdr_slot);
+    let hdr_out = h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(hx), px(hy)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_until_idle(20);
+    assert_eq!(hdr_out.cursor, Cursor::Default);
+    let hdr_st = h.window().state_style(hdr_root).expect("hdr state style");
+    assert!(hdr_st.hover.is_none());
+    assert!(hdr_st.pressed.is_none());
+}
+
+#[test]
+fn inspector_appearance_scrollbar_margin_parity_and_no_links() {
+    let now = default_now_ms();
+    let hub = setup_hub();
+    let clock = Arc::new(ManualNewsClock::new(now));
+    let audio = make_test_audio_hub();
+
+    let long_content = "Central bank briefing paragraph covering liquidity operations, https://example.com/a, rate guidance, and sovereign curve dynamics. ".repeat(14);
+    let items = vec![
+        NewsItemBuilder::new("insp_1", now.as_i64() - 1_000, &long_content)
+            .title(Some("Long Briefing"))
+            .kind(NewsKind::Crypto)
+            .channel(Some("HiddenWire"))
+            .url(Some("https://example.com/hidden"))
+            .build(),
+        NewsItemBuilder::new("insp_2", now.as_i64() - 2_000, "Second concise item")
+            .title(Some("Second Briefing"))
+            .kind(NewsKind::General)
+            .build(),
+    ];
+
+    let mut h = make_news_harness(
+        Arc::clone(&hub),
+        clock,
+        audio,
+        None,
+        NewsConfig::default(),
+        (960.0, 520.0),
+        Some("acct_1"),
+    );
+    wait_for_subscription(&mut h, &hub, 1);
+    push_news_snapshot(&hub, items);
+    wait_for_items(&mut h, 2);
+
+    let slot = find_slot_for_wire(&h, "insp_1").expect("insp_1 slot");
+    click_slot_visual(&mut h, slot);
+    let view = widget_ref(&h).view().expect("view");
+    assert!(view.docked_inspector_open());
+
+    let insp_slot = view.inspector_slot_node();
+    let insp_body_root = h.window().children(insp_slot)[0];
+    let body_vis = h.window().visual_style(insp_body_root).expect("vis");
+    assert!(body_vis.background.is_transparent());
+    assert_eq!(h.window().children(insp_body_root).len(), 1);
+
+    let divider_rect = h.rect_of(view.dock_divider_node());
+    let vp_rect = h.rect_of(view.rows_viewport());
+    assert!((divider_rect.size.width.value() - 1.0).abs() < 0.1);
+    assert!(
+        ((vp_rect.origin.x.value() + vp_rect.size.width.value()) - divider_rect.origin.x.value())
+            .abs()
+            <= 0.5
+    );
+
+    assert_contains_text(h.window(), "Long Briefing");
+    let insp_tr_btn = node_by_a11y_label(&h, "Translate");
+    let insp_copy_btn = node_by_a11y_label(&h, "Copy content");
+    assert_eq!(
+        h.window().a11y_role(insp_tr_btn),
+        Some(accesskit::Role::Button)
+    );
+    assert_eq!(
+        h.window().a11y_role(insp_copy_btn),
+        Some(accesskit::Role::Button)
+    );
+    assert_not_contains_text(h.window(), "HiddenWire");
+    assert_not_contains_text(h.window(), "https://example.com/hidden");
+    assert_not_contains_text(h.window(), "Previous");
+    assert_not_contains_text(h.window(), "Next");
+    assert_no_painted_text_overflow_or_overlap(&h);
+
+    let insp_vp = find_scroll_viewport(h.window(), insp_slot).expect("inspector scroll viewport");
+    let insp_vp_rect = h.rect_of(insp_vp);
+    h.wheel_px(
+        insp_vp_rect.origin.x.value() + insp_vp_rect.size.width.value() * 0.5,
+        insp_vp_rect.origin.y.value() + insp_vp_rect.size.height.value() * 0.5,
+        0.0,
+        160.0,
+        Modifiers::empty(),
+    );
+    h.pump_until_idle(60);
+    assert!(h.window().scroll_offset(insp_vp).y.0 > 10.0);
+
+    let body_root = widget_ref(&h).view().expect("view").body_root();
+    {
+        let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        let _ = win.focus_node(body_root, false);
+    }
+    assert_eq!(widget_ref(&h).engine().matched_count, 2);
+    assert_eq!(h.window().focused_node(), Some(body_root));
+    h.key_tap(KeyCode::ArrowDown, Modifiers::empty());
+    h.pump_until_idle(30);
+    assert_eq!(widget_ref(&h).selected_wire_id(), Some("insp_2"));
+    assert_eq!(h.window().scroll_offset(insp_vp).y.0, 0.0);
+    assert_no_painted_text_overflow_or_overlap(&h);
+}
+
+#[test]
+fn inspector_presentation_resize_shrink_to_close_and_narrow_modal() {
+    let now = default_now_ms();
+    let hub = setup_hub();
+    let clock = Arc::new(ManualNewsClock::new(now));
+    let audio = make_test_audio_hub();
+
+    let mut h = make_news_harness(
+        Arc::clone(&hub),
+        clock,
+        audio,
+        None,
+        NewsConfig::default(),
+        (960.0, 700.0),
+        Some("acct_1"),
+    );
+    wait_for_subscription(&mut h, &hub, 1);
+    push_news_snapshot(
+        &hub,
+        vec![
+            NewsItemBuilder::new("p1", now.as_i64() - 1_000, "Presentation test dispatch")
+                .title(Some("Presentation Title"))
+                .build(),
+        ],
+    );
+    wait_for_items(&mut h, 1);
+
+    for &(w, expected_w) in &[(560.0, 240.0), (720.0, 274.0), (1200.0, 440.0)] {
+        let computed = compute_dock_width(w);
+        assert!((computed - expected_w).abs() < 1.0);
+        assert!(w - computed - 1.0 >= 319.0);
+    }
+
+    let slot = find_slot_for_wire(&h, "p1").expect("p1 slot");
+    click_slot_visual(&mut h, slot);
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Docked);
+    assert!(widget_ref(&h).view().expect("view").docked_inspector_open());
+
+    h.resize(550.0, 680.0);
+    h.pump_until_idle(30);
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Closed);
+    assert!(!widget_ref(&h).view().expect("view").modal_inspector_open());
+    assert_eq!(widget_ref(&h).selected_wire_id(), Some("p1"));
+    assert_no_painted_text_overflow_or_overlap(&h);
+
+    h.resize(960.0, 680.0);
+    h.pump_until_idle(30);
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Closed);
+    assert_no_painted_text_overflow_or_overlap(&h);
+
+    for &(nw, nh) in &[(360.0, 600.0), (260.0, 480.0)] {
+        h.resize(nw, nh);
+        h.pump_until_idle(30);
+        let narrow_slot = find_slot_for_wire(&h, "p1").expect("p1 slot narrow");
+        click_slot_visual(&mut h, narrow_slot);
+        assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Modal);
+        let modal_node = widget_ref(&h)
+            .view()
+            .expect("view")
+            .modal_panel_node()
+            .expect("modal panel");
+        let mr = h.rect_of(modal_node);
+        assert!(
+            mr.size.width.value() <= nw - 24.0 + 1.0,
+            "modal width {:.1} overflowed viewport {nw:.1}",
+            mr.size.width.value()
+        );
+        assert_no_painted_text_overflow_or_overlap(&h);
+
+        if nw >= 350.0 {
+            h.resize(960.0, 680.0);
+            h.pump_until_idle(60);
+            h.pump_frame(16.6);
+            assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Docked);
+            assert_no_painted_text_overflow_or_overlap(&h);
+        }
+
+        let body_root = widget_ref(&h).view().expect("view").body_root();
+        {
+            let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
+            let _ = win.focus_node(body_root, false);
+        }
+        h.key_tap(KeyCode::Escape, Modifiers::empty());
+        h.pump_until_idle(30);
+        assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Closed);
+    }
+
+    h.resize(560.0, 680.0);
+    h.pump_until_idle(30);
+    let narrow_dock_slot = find_slot_for_wire(&h, "p1").expect("p1 560 slot");
+    click_slot_visual(&mut h, narrow_dock_slot);
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Docked);
+    let insp_slot = widget_ref(&h).view().expect("view").inspector_slot_node();
+    let title_node = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, insp_slot)
+                && n.text
+                    .as_deref()
+                    .is_some_and(|t| t.contains("Presentation Title"))
+        })
+        .expect("inspector title at 560px")
+        .id;
+    assert!(
+        h.rect_of(title_node).size.width.value() > 40.0,
+        "inspector title width too narrow at 560px: {:?}",
+        h.rect_of(title_node)
+    );
+    assert_no_painted_text_overflow_or_overlap(&h);
+
+    h.resize(960.0, 680.0);
+    h.pump_until_idle(30);
+    let wide_slot = find_slot_for_wire(&h, "p1").expect("p1 wide slot");
+    click_slot_visual(&mut h, wide_slot);
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Docked);
+
+    let search_node = widget_ref(&h).view().expect("view").header_search_node();
+    h.click_node(search_node);
+    h.pump_until_idle(10);
+    h.type_text("Presentation");
+    h.pump_until_idle(20);
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Docked);
+    let _ = open_settings_popover(&mut h);
+
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(20);
+    assert!(
+        widget_ref(&h)
+            .view()
+            .expect("view")
+            .settings_popover_panel()
+            .is_none()
+    );
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Docked);
+
+    h.click_node(search_node);
+    h.pump_until_idle(10);
+    h.key_tap(KeyCode::Slash, Modifiers::empty());
+    h.pump_until_idle(10);
+    assert_eq!(h.window().focused_node(), Some(search_node));
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(20);
+    assert_eq!(h.window().editor_text(search_node).as_deref(), Some(""));
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Docked);
+
+    h.type_text("USD/JPY");
+    h.pump_until_idle(20);
+    assert!(h.window().editor_text(search_node).unwrap().contains('/'));
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Closed);
+
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(20);
+    assert_eq!(h.window().editor_text(search_node).as_deref(), Some(""));
+    let reopened_slot = find_slot_for_wire(&h, "p1").expect("p1 reopened slot");
+    click_slot_visual(&mut h, reopened_slot);
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Docked);
+
+    let body_root = widget_ref(&h).view().expect("view").body_root();
+    {
+        let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        let _ = win.focus_node(body_root, false);
+    }
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(20);
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Closed);
+
+    h.key_tap(KeyCode::Slash, Modifiers::empty());
+    h.pump_until_idle(10);
+    assert_eq!(h.window().focused_node(), Some(search_node));
+}
+
+#[test]
+fn cjk_latin_mixed_stress_scroll_zero_overlap() {
+    let now = default_now_ms();
+    let hub = setup_hub();
+    let clock = Arc::new(ManualNewsClock::new(now));
+    let audio = make_test_audio_hub();
+
+    let mut items = Vec::with_capacity(60);
+    for i in 0..60i64 {
+        let day_shift = (i / 20) * MILLIS_PER_DAY;
+        let ts_ms = now.as_i64() - day_shift - (i + 1) * 15_000;
+        let kind = match i % 3 {
+            0 => NewsKind::General,
+            1 => NewsKind::Crypto,
+            _ => NewsKind::Political,
+        };
+        let (title, content) = match i % 4 {
+            0 => (
+                Some(format_smolstr!(
+                    "美联储 FOMC 第{i}号纪要：Core PCE 与流动性操作路径分析"
+                )),
+                format_smolstr!(
+                    "Federal Reserve policymakers discussed Treasury liquidity conditions and CJK/Latin mixed headline wrapping #item_{i}."
+                ),
+            ),
+            1 => (
+                Some(format_smolstr!(
+                    "重复标题与正文混合测试条目 #{i:02} BTC ETF 净流入"
+                )),
+                format_smolstr!("重复标题与正文混合测试条目 #{i:02} BTC ETF 净流入"),
+            ),
+            2 => (
+                None,
+                format_smolstr!(
+                    "无标题长文本混合压测条目 #{i:02}：European Central Bank signals cautious stance while Bitcoin spot ETF inflows accelerate across Asia-Pacific desks."
+                ),
+            ),
+            _ => (
+                Some(format_smolstr!("Macro Pulse #{i:02}")),
+                format_smolstr!(
+                    "日本央行植田和男表示将密切关注汇率波动对通胀的影响，同时评估全球美债收益率上行压力。"
+                ),
+            ),
+        };
+        items.push(
+            NewsItemBuilder::new(&format!("mix_{i:02}"), ts_ms, &content)
+                .kind(kind)
+                .title(title.as_deref())
+                .build(),
+        );
+    }
+
+    let mut h = make_news_harness(
+        Arc::clone(&hub),
+        clock,
+        audio,
+        None,
+        NewsConfig::default(),
+        (980.0, 700.0),
+        Some("acct_1"),
+    );
+    wait_for_subscription(&mut h, &hub, 1);
+    push_news_snapshot(&hub, items);
+    wait_for_items(&mut h, 60);
+
+    for locale in [Locale::En, Locale::ZhCn] {
+        h.set_language(locale);
+        h.pump_until_idle(60);
+
+        for mode_label in ["Title & content", "Headlines only"] {
+            let target_lbl = match (locale, mode_label) {
+                (Locale::ZhCn, "Title & content") => "标题与内容",
+                (Locale::ZhCn, "Headlines only") => "仅标题",
+                (_, other) => other,
+            };
+            let pop = open_settings_popover(&mut h);
+            click_text_in_subtree(&mut h, pop, target_lbl);
+            close_settings_popover(&mut h);
+
+            for &(w, ht) in &[(980.0, 700.0), (560.0, 680.0), (320.0, 600.0)] {
+                h.resize(w, ht);
+                h.pump_until_idle(160);
+                assert_no_painted_text_overflow_or_overlap(&h);
+
+                for _ in 0..5 {
+                    wheel_feed_down(&mut h, 1, 220.0);
+                    h.pump_until_idle(160);
+                    assert_no_painted_text_overflow_or_overlap(&h);
+                }
+
+                let slot = first_visible_item_slot(&h);
+                click_slot_visual(&mut h, slot);
+                assert_no_painted_text_overflow_or_overlap(&h);
+
+                h.key_tap(KeyCode::Escape, Modifiers::empty());
+                h.pump_until_idle(160);
+
+                for _ in 0..5 {
+                    wheel_feed_down(&mut h, 1, -240.0);
+                    h.pump_until_idle(160);
+                }
+                assert_no_painted_text_overflow_or_overlap(&h);
+            }
+        }
+    }
+}
+
+#[test]
+fn gate2_probe_empty_categories_and_v2_legacy_reset() {
+    let legacy_v2_full = VersionedWidgetConfig {
+        schema_version: WidgetConfigSchemaVersion::new(2),
+        payload: r#"{"view_mode":"headlines","sources":3,"selected_channels":["AlphaWire"],"blocked_channels":["Spam"],"watch_keywords":["btc"],"excluded_keywords":["spam"],"only_bookmarked":true,"only_priority":true,"dedup_enabled":false,"splitter_ratio":0.42,"alerts":{"sound_enabled":false,"toast_enabled":false,"scope":"all","breaking_enabled":true}}"#.to_owned(),
+    };
+    assert!(legacy_v2_full.decode::<NewsConfig>().is_none());
+    assert_eq!(
+        decode_or_default::<NewsConfig>(Some(legacy_v2_full)),
+        NewsConfig::default()
+    );
+
+    let now = default_now_ms();
+    let hub = setup_hub();
+    let clock = Arc::new(ManualNewsClock::new(now));
+    let audio = make_test_audio_hub();
+    let mut h = make_news_harness(
+        Arc::clone(&hub),
+        clock,
+        audio,
+        None,
+        NewsConfig::default(),
+        (960.0, 680.0),
+        Some("acct_1"),
+    );
+    wait_for_subscription(&mut h, &hub, 1);
+    push_news_snapshot(
+        &hub,
+        vec![
+            NewsItemBuilder::new("ec_1", now.as_i64() - 1_000, "General headline")
+                .kind(NewsKind::General)
+                .build(),
+            NewsItemBuilder::new("ec_2", now.as_i64() - 2_000, "Crypto headline")
+                .kind(NewsKind::Crypto)
+                .build(),
+            NewsItemBuilder::new("ec_3", now.as_i64() - 3_000, "Political headline")
+                .kind(NewsKind::Political)
+                .build(),
+        ],
+    );
+    wait_for_items(&mut h, 3);
+
+    let top_slot = find_slot_for_wire(&h, "ec_1").expect("ec_1 slot");
+    click_slot_visual(&mut h, top_slot);
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Docked);
+
+    let pop = open_settings_popover(&mut h);
+    click_text_in_subtree(&mut h, pop, "General");
+    click_text_in_subtree(&mut h, pop, "Crypto");
+    click_text_in_subtree(&mut h, pop, "Political");
+    close_settings_popover(&mut h);
+
+    assert_eq!(widget_ref(&h).config_ref().categories, CategoryMask::EMPTY);
+    assert_eq!(widget_ref(&h).engine().matched_count, 0);
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Closed);
+    assert_eq!(widget_ref(&h).selected_wire_id(), None);
+    assert_contains_text(h.window(), "No matching news items");
+    assert_no_painted_text_overflow_or_overlap(&h);
+
+    let faders_btn = widget_ref(&h).view().expect("view").settings_trigger_node();
+    let p = Theme::dark().palette;
+    let faders_st = h.window().state_style(faders_btn).expect("faders style");
+    assert_eq!(faders_st.rest.fill, Some(p.accent_soft));
+
+    let body_root = widget_ref(&h).view().expect("view").body_root();
+    {
+        let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        let _ = win.focus_node(body_root, false);
+    }
+    h.key_tap(KeyCode::ArrowDown, Modifiers::empty());
+    h.key_tap(KeyCode::ArrowUp, Modifiers::empty());
+    h.key_tap(KeyCode::Enter, Modifiers::empty());
+    h.pump_until_idle(20);
+    assert_eq!(widget_ref(&h).selected_wire_id(), None);
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Closed);
+
+    let pop2 = open_settings_popover(&mut h);
+    click_text_in_subtree(&mut h, pop2, "Crypto");
+    close_settings_popover(&mut h);
+    assert_eq!(widget_ref(&h).config_ref().categories, CategoryMask::CRYPTO);
+    assert_eq!(widget_ref(&h).engine().matched_count, 1);
+    assert_contains_text(h.window(), "Crypto headline");
+    assert_no_painted_text_overflow_or_overlap(&h);
+}
+
+#[test]
+fn gate2_probe_dpi_extreme_viewports_and_popover_thresholds() {
+    let now = default_now_ms();
+    let hub = setup_hub();
+    let clock = Arc::new(ManualNewsClock::new(now));
+    let audio = make_test_audio_hub();
+    let mut h = make_news_harness(
+        Arc::clone(&hub),
+        clock,
+        audio,
+        None,
+        NewsConfig::default(),
+        (960.0, 680.0),
+        Some("acct_1"),
+    );
+    wait_for_subscription(&mut h, &hub, 1);
+
+    let mut items = make_1k_news(now);
+    items[0] = NewsItemBuilder::new(
+        "dpi_edge",
+        now.as_i64() - 100,
+        "Quantitative tightening liquidity absorption across sovereign Treasury auctions and cross-currency basis swap desks",
+    )
+    .title(Some("Federal Reserve emergency liquidity operations update and rate trajectory guidance"))
+    .kind(NewsKind::Crypto)
+    .build();
+    push_news_snapshot(&hub, items);
+    wait_for_items(&mut h, MAX_SESSION_ITEMS);
+
+    for dpi in [1.0_f32, 1.25, 1.5, 2.0] {
+        for &(w, ht) in &[
+            (280.0_f32, 240.0_f32),
+            (320.0, 300.0),
+            (360.0, 345.0),
+            (559.0, 600.0),
+            (560.0, 600.0),
+            (920.0, 680.0),
+        ] {
+            h.headless.resize_window(
+                h.win,
+                LogicalSize::new(px(w), px(ht)),
+                ScaleFactor::new(dpi),
+            );
+            h.pump_until_idle(80);
+            assert_no_painted_text_overflow_or_overlap(&h);
+
+            let slot = first_visible_item_slot(&h);
+            click_slot_visual(&mut h, slot);
+            let panel_w = widget_ref(&h).view().expect("view").panel_width(h.window());
+            if panel_w >= 560.0 {
+                assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Docked);
+            } else {
+                assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Modal);
+            }
+            assert_no_painted_text_overflow_or_overlap(&h);
+
+            h.key_tap(KeyCode::Escape, Modifiers::empty());
+            h.pump_until_idle(60);
+            assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Closed);
+
+            let pop = open_settings_popover(&mut h);
+            if ht < 340.0 {
+                assert!(
+                    find_scroll_viewport(h.window(), pop).is_some(),
+                    "expected ScrollArea at {w}x{ht} dpi={dpi}"
+                );
+            }
+            assert_no_painted_text_overflow_or_overlap(&h);
+            close_settings_popover(&mut h);
+        }
+    }
+}
+
+#[test]
+fn gate2_probe_context_menu_external_dismiss_and_reopen() {
+    let now = default_now_ms();
+    let hub = setup_hub();
+    let clock = Arc::new(ManualNewsClock::new(now));
+    let audio = make_test_audio_hub();
+    let mut h = make_news_harness(
+        Arc::clone(&hub),
+        clock,
+        audio,
+        None,
+        NewsConfig::default(),
+        (960.0, 680.0),
+        Some("acct_1"),
+    );
+    wait_for_subscription(&mut h, &hub, 1);
+    push_news_snapshot(
+        &hub,
+        vec![
+            NewsItemBuilder::new("cm_1", now.as_i64() - 1_000, "First context menu item")
+                .title(Some("Title One"))
+                .build(),
+            NewsItemBuilder::new("cm_2", now.as_i64() - 2_000, "Second context menu item")
+                .title(Some("Title Two"))
+                .build(),
+            NewsItemBuilder::new("cm_3", now.as_i64() - 3_000, "Third context menu item")
+                .title(Some("Title Three"))
+                .build(),
+        ],
+    );
+    wait_for_items(&mut h, 3);
+
+    let slot1 = find_slot_for_wire(&h, "cm_1").expect("cm_1");
+    right_click_slot(&mut h, slot1);
+    assert!(h.window().open_overlay_count() >= 1);
+    assert_no_painted_text_overflow_or_overlap(&h);
+
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_frame(16.6);
+
+    let slot2 = find_slot_for_wire(&h, "cm_2").expect("cm_2");
+    right_click_slot(&mut h, slot2);
+    assert!(h.window().open_overlay_count() >= 1);
+    assert_no_painted_text_overflow_or_overlap(&h);
+    let menu_root_2 = *h
+        .window()
+        .children(h.window().portal_root())
+        .last()
+        .expect("menu 2");
+    h.spy.clear_clipboard();
+    click_text_in_subtree(&mut h, menu_root_2, "Copy content");
+    h.pump_until_idle(60);
+    assert_eq!(
+        h.spy.clipboard(),
+        vec![SmolStr::new(format_copy_payload(
+            Some("Title Two"),
+            "Second context menu item"
+        ))]
+    );
+
+    let slot1_again = find_slot_for_wire(&h, "cm_1").expect("cm_1 again");
+    right_click_slot(&mut h, slot1_again);
+    assert!(h.window().open_overlay_count() >= 1);
+    h.click(10.0, 10.0);
+    h.pump_frame(16.6);
+
+    let slot3 = find_slot_for_wire(&h, "cm_3").expect("cm_3");
+    right_click_slot(&mut h, slot3);
+    assert!(h.window().open_overlay_count() >= 1);
+    assert_no_painted_text_overflow_or_overlap(&h);
+    let menu_root_3 = *h
+        .window()
+        .children(h.window().portal_root())
+        .last()
+        .expect("menu 3");
+    click_text_in_subtree(&mut h, menu_root_3, "Open detail");
+    h.pump_until_idle(60);
+    assert_eq!(widget_ref(&h).selected_wire_id(), Some("cm_3"));
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Docked);
+    assert_no_painted_text_overflow_or_overlap(&h);
+}
+
+#[test]
+fn gate2_probe_degenerate_inputs_long_unspaced_tokens_and_unmount_leaks() {
+    assert_eq!(quantize_width_px(0.0), 1);
+    assert_eq!(quantize_width_px(-50.0), 1);
+    assert_eq!(quantize_width_px(f32::NAN), 1);
+    assert_eq!(quantize_width_px(f32::INFINITY), 1);
+
+    let theme = Theme::dark();
+    let mut engine = NewsEngine::new();
+    let tr = widget_news::translation::NewsTranslationController::new();
+    for bad_w in [0.0_f32, -100.0, f32::NAN, f32::INFINITY] {
+        let est = estimate_row_shape_with_metrics(
+            NewsViewMode::Feed,
+            bad_w,
+            f32::NAN,
+            Some("   "),
+            "   \n\t ",
+            13.0,
+            1.35,
+            13.0,
+            1.35,
+        );
+        assert!(est.total_h.is_finite() && est.total_h > 0.0);
+        let vis = engine.visible_window(f32::NAN, f32::INFINITY, 6);
+        assert_eq!(vis, 0..0);
+        assert!(engine.sticky_day_header_at(f32::NEG_INFINITY).is_none());
+        let _ = engine.rebuild_projection(
+            &NewsConfig::default(),
+            "",
+            bad_w,
+            48.0,
+            &tr,
+            &theme,
+            None,
+            Locale::En,
+        );
+    }
+
+    let mut warm = NewsWarm {
+        account_id: SmolStr::new_static("acct_1"),
+        items: vec![NewsItemBuilder::new("w_nan", 1_750_000_000_000, "Warm body").build()],
+        selected_wire_id: None,
+        scroll_y: f32::NAN,
+        search_query: SmolStr::default(),
+    };
+    warm.normalize();
+    assert_eq!(warm.scroll_y, 0.0);
+
+    let now = default_now_ms();
+    let hub = setup_hub();
+    let clock = Arc::new(ManualNewsClock::new(now));
+    let audio = make_test_audio_hub();
+    let mut h = make_news_harness(
+        Arc::clone(&hub),
+        Arc::clone(&clock),
+        audio,
+        None,
+        NewsConfig::default(),
+        (960.0, 680.0),
+        Some("acct_1"),
+    );
+    wait_for_subscription(&mut h, &hub, 1);
+
+    let long_url = format!("https://example.com/{}", "a".repeat(220));
+    let long_token = "SUPERLONGUNSPACEDTOKEN0123456789".repeat(12);
+    push_news_snapshot(
+        &hub,
+        vec![
+            NewsItemBuilder::new("deg_ws", now.as_i64() - 1_000, "   \n\t   ")
+                .title(Some("   "))
+                .build(),
+            NewsItemBuilder::new("deg_empty", now.as_i64() - 2_000, "")
+                .title(None)
+                .build(),
+            NewsItemBuilder::new("deg_url", now.as_i64() - 3_000, &long_url)
+                .title(Some(&long_token))
+                .build(),
+        ],
+    );
+    wait_for_items(&mut h, 3);
+    assert_no_painted_text_overflow_or_overlap(&h);
+
+    let url_slot = find_slot_for_wire(&h, "deg_url").expect("deg_url");
+    click_slot_visual(&mut h, url_slot);
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Docked);
+    assert_no_painted_text_overflow_or_overlap(&h);
+
+    h.resize(280.0, 480.0);
+    h.pump_until_idle(60);
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Closed);
+    assert_no_painted_text_overflow_or_overlap(&h);
+
+    let url_slot_narrow = find_slot_for_wire(&h, "deg_url").expect("deg_url narrow");
+    click_slot_visual(&mut h, url_slot_narrow);
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Modal);
+    assert_no_painted_text_overflow_or_overlap(&h);
+
+    for i in 0..30i64 {
+        push_news_item(
+            &hub,
+            NewsItemBuilder::new(
+                &format!("burst_deg_{i}"),
+                now.as_i64() + (i + 1) * 500,
+                &format!("Burst item {i} with rapid scroll and resize"),
+            )
+            .build(),
+        );
+    }
+    h.resize(900.0, 620.0);
+    h.pump_until_idle(60);
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Docked);
+    assert_no_painted_text_overflow_or_overlap(&h);
+
+    wheel_feed_down(&mut h, 4, 180.0);
+    h.pump_until_idle(60);
+    assert_no_painted_text_overflow_or_overlap(&h);
+
+    let _ = open_settings_popover(&mut h);
+    let empty_ws = {
+        let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        h.manager
+            .add_workspace("EmptyClean", window, reactive, &h.registry, &h.host)
+            .expect("empty ws")
+    };
+    let _ = empty_ws;
+    h.pump_until_idle(60);
+    assert_eq!(h.window().open_overlay_count(), 0);
+    assert!(h.window().children(h.window().portal_root()).is_empty());
+    assert!(!h.window().has_active_animations());
 }

@@ -22,6 +22,7 @@ use crate::{
         bridge::NativeRenderer,
         types::{BackendMode, RendererBackend},
     },
+    text::shaper::TextStyle,
     tree::{NodeId, NodeKind, WindowId},
 };
 
@@ -94,6 +95,15 @@ pub fn dump_dom_nodes(window: &Window) -> Vec<DomDumpNode> {
     let mut out = Vec::new();
     collect_node(window, window.root(), None, 0, true, &mut out);
     out
+}
+
+pub fn node_text_style(window: &Window, node: NodeId) -> Option<TextStyle> {
+    matches!(window.tree().kind(node), Some(NodeKind::Text(_))).then(|| {
+        let ov = window
+            .text_content(node)
+            .and_then(|c| c.style_override.as_ref());
+        Window::text_style_for(window.tree(), ov, node)
+    })
 }
 
 fn collect_node(

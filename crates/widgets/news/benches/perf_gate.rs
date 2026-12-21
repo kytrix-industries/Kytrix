@@ -21,12 +21,14 @@ use platform_audio::api::NullAudioBackend;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
+    app::Window,
     color::Color,
-    event::{InputKind, KeyCode, Modifiers, ScrollDelta, ScrollPhase},
+    event::{InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     headless::HeadlessBackend,
     math::{LogicalPoint, LogicalSize, px},
     perf::PerfSuite,
     theme::Theme,
+    tree::NodeId,
 };
 use widget::{
     contract::Widget,
@@ -40,10 +42,10 @@ use widget::{
 use widget_news::{
     alerts::NewsAlertEngine,
     clock::{ManualNewsClock, NewsClock},
-    config::{CategoryMask, NewsConfig, NewsViewMode, SourceMask},
+    config::{CategoryMask, NewsConfig, NewsViewMode},
     engine::NewsEngine,
     sound::NEWS_SOUND_CUES,
-    text::{CompiledKeywordRules, build_highlight_spans},
+    text::build_search_highlight_spans,
     translation::NewsTranslationController,
     widget::NewsWidget,
 };
@@ -200,6 +202,46 @@ fn widget_ref<'a>(h: &'a WidgetHarness, pane_id: &PaneId) -> &'a NewsWidget {
         .expect("news widget")
 }
 
+fn is_descendant(window: &Window, mut node: NodeId, ancestor: NodeId) -> bool {
+    loop {
+        if node == ancestor {
+            return true;
+        }
+        let Some(parent) = window.parent(node) else {
+            return false;
+        };
+        node = parent;
+    }
+}
+
+fn select_view_mode_via_popover(h: &mut WidgetHarness, pane_id: &PaneId, option_label: &str) {
+    let settings_btn = widget_ref(h, pane_id)
+        .view()
+        .expect("view")
+        .settings_trigger_node();
+    h.click_node(settings_btn);
+    h.pump_until_idle(160);
+    let pop = widget_ref(h, pane_id)
+        .view()
+        .expect("view")
+        .settings_popover_panel()
+        .expect("settings popover");
+    let target = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, pop)
+                && n.text.as_deref() == Some(option_label)
+        })
+        .unwrap_or_else(|| panic!("missing popover option {option_label:?}"))
+        .id;
+    h.click_node(target);
+    h.pump_until_idle(160);
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(160);
+}
+
 fn viewport_center(h: &WidgetHarness, pane_id: &PaneId) -> LogicalPoint {
     let view = widget_ref(h, pane_id).view().expect("view");
     let r = h.rect_of(view.rows_viewport());
@@ -231,6 +273,34 @@ fn first_visible_slot_center(h: &WidgetHarness, pane_id: &PaneId) -> LogicalPoin
         }
     }
     viewport_center(h, pane_id)
+}
+
+fn visible_slot_hover_targets(h: &WidgetHarness, pane_id: &PaneId) -> Vec<LogicalPoint> {
+    let view = widget_ref(h, pane_id).view().expect("view");
+    let vp_rect = h.rect_of(view.rows_viewport());
+    let vp_top = vp_rect.origin.y.value();
+    let vp_bottom = vp_top + vp_rect.size.height.value();
+    let layer_ty = h.window().node_motion(view.rows_layer()).translate.y;
+    let mut targets = Vec::new();
+    for idx in 0..view.row_slot_count() {
+        if view.row_slot_wire_id(idx).is_none() {
+            continue;
+        }
+        let Some(root) = view.row_slot_root(idx) else {
+            continue;
+        };
+        let slot_ty = h.window().node_motion(root).translate.y;
+        let r = h.rect_of(root);
+        let top = r.origin.y.value() + layer_ty + slot_ty;
+        let cy = top + r.size.height.value() * 0.5;
+        if cy > vp_top + 32.0 && cy < vp_bottom - 4.0 {
+            targets.push(LogicalPoint::new(
+                px(r.origin.x.value() + r.size.width.value() * 0.5),
+                px(cy),
+            ));
+        }
+    }
+    targets
 }
 
 fn main() {
@@ -265,18 +335,16 @@ fn main() {
         let theme = Theme::dark();
         let tr = Translate::new(i18n_locales::catalog::embedded(), Locale::En);
         let default_cfg = NewsConfig::default();
-        let rules = CompiledKeywordRules::from_config(&default_cfg);
         let translations = NewsTranslationController::new();
 
         let mut snap_engine = NewsEngine::new();
         suite.measure_batched_us("news_ingest_1k_snapshot_us", 2, 15, 4_200.0, || {
-            let out =
-                snap_engine.ingest_snapshot(black_box(items_1k.clone()), UtcOffset::UTC, &rules);
+            let out = snap_engine.ingest_snapshot(black_box(items_1k.clone()), UtcOffset::UTC);
             black_box(out.total_items);
         });
 
         let mut live_engine = NewsEngine::new();
-        let _ = live_engine.ingest_snapshot(items_1k.clone(), UtcOffset::UTC, &rules);
+        let _ = live_engine.ingest_snapshot(items_1k.clone(), UtcOffset::UTC);
         let mut alert_engine = NewsAlertEngine::new();
         alert_engine.seed_baseline(live_engine.items.iter().map(|i| i.wire_id.as_str()));
         let mut live_seq = 0i64;
@@ -297,34 +365,28 @@ fn main() {
                     url: None,
                     published_at_ms: ts(now_ms.as_i64() + live_seq * 1_000),
                 };
-                let out = live_engine.ingest_live(vec![item], UtcOffset::UTC, &rules);
+                let out = live_engine.ingest_live(vec![item], UtcOffset::UTC);
                 let refs: Vec<_> = out
                     .inserted_wire_ids
                     .iter()
                     .filter_map(|id| live_engine.get_by_id(id.as_str()))
                     .collect();
-                let batch = alert_engine.evaluate_live_batch(&refs, &default_cfg, &rules, &tr);
-                black_box(batch.flash_items.len());
+                let batch = alert_engine.evaluate_live_batch(&refs, &default_cfg, &tr);
+                black_box(batch.flash_ids.len());
             },
         );
 
         let mut dedup_engine = NewsEngine::new();
-        let _ = dedup_engine.ingest_snapshot(items_1k.clone(), UtcOffset::UTC, &rules);
+        let _ = dedup_engine.ingest_snapshot(items_1k.clone(), UtcOffset::UTC);
         suite.measure_batched_us("news_dedup_recluster_1k_us", 2, 15, 800.0, || {
             let clusters = dedup_engine.recluster_dedup();
             black_box(clusters);
         });
 
         let mut filter_engine = NewsEngine::new();
-        let _ = filter_engine.ingest_snapshot(items_1k.clone(), UtcOffset::UTC, &rules);
+        let _ = filter_engine.ingest_snapshot(items_1k.clone(), UtcOffset::UTC);
         let filter_cfg = NewsConfig {
             categories: CategoryMask::CRYPTO.with(NewsKind::General),
-            sources: SourceMask::TELEGRAM,
-            selected_channels: vec![
-                SmolStr::new_static("alphawire"),
-                SmolStr::new_static("blockdesk"),
-            ],
-            only_priority: true,
             ..NewsConfig::default()
         };
         let mut f_toggle = false;
@@ -335,7 +397,7 @@ fn main() {
                 black_box(cfg),
                 "",
                 720.0,
-                UtcOffset::UTC,
+                48.0,
                 &translations,
                 &theme,
                 None,
@@ -345,7 +407,6 @@ fn main() {
         });
 
         let queries = ["federal", "bitcoin", "treasury", ""];
-        let watch = [SmolStr::new_static("fomc"), SmolStr::new_static("etf")];
         let mut q_idx = 0usize;
         suite.measure_batched_us("news_search_1k_keyword_and_spans_us", 5, 31, 350.0, || {
             let q = queries[q_idx % queries.len()];
@@ -354,7 +415,7 @@ fn main() {
                 &default_cfg,
                 black_box(q),
                 720.0,
-                UtcOffset::UTC,
+                48.0,
                 &translations,
                 &theme,
                 None,
@@ -362,21 +423,15 @@ fn main() {
             );
             let mut span_count = 0usize;
             for item in filter_engine.items.iter().take(20) {
-                let spans = build_highlight_spans(
-                    item.raw.content.as_str(),
-                    q,
-                    &watch,
-                    Color::WHITE,
-                    Color::WHITE,
-                );
+                let spans =
+                    build_search_highlight_spans(item.raw.content.as_str(), q, Color::WHITE);
                 span_count += spans.len();
             }
             black_box(span_count);
         });
     }
 
-    harness.click_text("Headlines");
-    harness.pump_until_idle(60);
+    select_view_mode_via_popover(&mut harness, &pane_id, "Headlines only");
     assert_eq!(
         widget_ref(&harness, &pane_id).config_ref().view_mode,
         NewsViewMode::Headlines
@@ -409,8 +464,7 @@ fn main() {
         black_box(out.did_layout);
     });
 
-    harness.click_text("Feed");
-    harness.pump_until_idle(60);
+    select_view_mode_via_popover(&mut harness, &pane_id, "Title & content");
     assert_eq!(
         widget_ref(&harness, &pane_id).config_ref().view_mode,
         NewsViewMode::Feed
@@ -652,6 +706,111 @@ fn main() {
             .key_tap(harness.win, code, Modifiers::empty());
         let out = harness.pump_frame(16.6);
         black_box(out.did_paint);
+    });
+
+    harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    harness.pump_until_idle(60);
+
+    let hover_targets = visible_slot_hover_targets(&harness, &pane_id);
+    assert!(!hover_targets.is_empty());
+    let mut hover_idx = 0usize;
+    suite.measure_us("news_row_hover_sweep_frame_us", 3, 21, 250.0, || {
+        let pos = hover_targets[hover_idx % hover_targets.len()];
+        hover_idx += 1;
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerMove {
+                position: pos,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        black_box(out.did_paint);
+    });
+
+    let second_header_y = {
+        let eng = widget_ref(&harness, &pane_id).engine();
+        let row_idx = eng.day_headers[1].0;
+        eng.row_offsets[row_idx]
+    };
+    let push_entry_delta =
+        (second_header_y - 16.0 - widget_ref(&harness, &pane_id).scroll_y()).max(0.0);
+    let vp_pos = viewport_center(&harness, &pane_id);
+    harness.wheel_px(
+        vp_pos.x.value(),
+        vp_pos.y.value(),
+        0.0,
+        push_entry_delta,
+        Modifiers::empty(),
+    );
+    harness.pump_until_idle(60);
+    let mut push_dir = false;
+    suite.measure_us("news_sticky_day_push_frame_us", 3, 21, 350.0, || {
+        push_dir = !push_dir;
+        let dy = if push_dir { 4.0 } else { -4.0 };
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::Scroll {
+                position: vp_pos,
+                delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(dy))),
+                phase: ScrollPhase::Update,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        black_box(out.did_paint);
+    });
+    harness.pump_until_idle(60);
+
+    let settings_btn = widget_ref(&harness, &pane_id)
+        .view()
+        .expect("view")
+        .settings_trigger_node();
+    let s_rect = harness.rect_of(settings_btn);
+    let s_pos = LogicalPoint::new(
+        px(s_rect.origin.x.value() + s_rect.size.width.value() * 0.5),
+        px(s_rect.origin.y.value() + s_rect.size.height.value() * 0.5),
+    );
+    suite.measure_probe_us("news_settings_popover_toggle_frame_us", 1_200.0, || {
+        let iters = if cfg!(debug_assertions) { 3 } else { 15 };
+        let mut samples = Vec::with_capacity(iters);
+        for round in 0..(2 + iters) {
+            harness.headless.inject_input(
+                harness.win,
+                InputKind::PointerMove {
+                    position: s_pos,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            harness.headless.inject_input(
+                harness.win,
+                InputKind::PointerDown {
+                    position: s_pos,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            harness.headless.inject_input(
+                harness.win,
+                InputKind::PointerUp {
+                    position: s_pos,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let t0 = Instant::now();
+            let out = harness.pump_frame(16.6);
+            let elapsed = t0.elapsed();
+            black_box(out.did_layout);
+            if round >= 2 {
+                samples.push(elapsed.as_secs_f64() * 1_000_000.0);
+            }
+            harness.pump_until_idle(30);
+            harness.key_tap(KeyCode::Escape, Modifiers::empty());
+            harness.pump_until_idle(30);
+        }
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
     });
 
     suite.finish();

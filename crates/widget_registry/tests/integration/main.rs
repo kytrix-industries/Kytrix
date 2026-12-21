@@ -43,7 +43,7 @@ use widget_hyperliquid_wallet::sound::{
 use widget_liquidations::sound::{
     CUE_LONG_LIQ, CUE_LONG_WHALE, CUE_SHORT_LIQ, CUE_SHORT_WHALE, LIQUIDATIONS_SOUND_CUES,
 };
-use widget_news::sound::{CUE_NEWS_ALERT, CUE_NEWS_PRIORITY, NEWS_SOUND_CUES};
+use widget_news::sound::{CUE_NEWS_ALERT, NEWS_SOUND_CUES};
 use widget_registry::catalogue::build_registry;
 use widget_x_feed::sound::{CUE_X_FEED_POST, CUE_X_FEED_PRIORITY, X_FEED_SOUND_CUES};
 
@@ -72,13 +72,14 @@ fn catalogue_registers_all_22_active_widgets_and_matches_crates_on_disk() {
 
     for reg in registry.iter() {
         let desc = reg.descriptor();
-        let expected_schema = if matches!(
+        let expected_schema = if desc.id.as_str() == "kytrix.news" {
+            WidgetConfigSchemaVersion::new(3)
+        } else if matches!(
             desc.id.as_str(),
             "kytrix.economic_calendar"
                 | "kytrix.fear_and_greed"
                 | "kytrix.hyperliquid_wallet"
                 | "kytrix.market_indices"
-                | "kytrix.news"
                 | "kytrix.x_feed"
         ) {
             WidgetConfigSchemaVersion::new(2)
@@ -665,13 +666,10 @@ fn alerting_widgets_expose_expected_sound_cues_with_valid_presets_and_translatio
         .expect("news widget registered")
         .descriptor();
     assert_eq!(news_desc.sound_cues, NEWS_SOUND_CUES);
-    assert_eq!(news_desc.sound_cues.len(), 2);
+    assert_eq!(news_desc.sound_cues.len(), 1);
     assert_eq!(news_desc.sound_cues[0].cue_id, CUE_NEWS_ALERT);
     assert_eq!(news_desc.sound_cues[0].default_preset, DEFAULT_PRESET);
     assert_eq!(news_desc.sound_cues[0].priority, AudioPriority::Normal);
-    assert_eq!(news_desc.sound_cues[1].cue_id, CUE_NEWS_PRIORITY);
-    assert_eq!(news_desc.sound_cues[1].default_preset, DEFAULT_PRESET);
-    assert_eq!(news_desc.sound_cues[1].priority, AudioPriority::High);
 
     let liq_desc = registry
         .get_by_str("kytrix.liquidations")
@@ -773,5 +771,5 @@ fn alerting_widgets_expose_expected_sound_cues_with_valid_presets_and_translatio
             }
         }
     }
-    assert_eq!(cue_count, 18);
+    assert_eq!(cue_count, 17);
 }

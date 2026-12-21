@@ -19,7 +19,7 @@ use crate::{
     color::{Color, nth_root, pow_u32},
     event::{ImeClause, ImeClauseKind, ImeEvent, ImePreedit, InputKind, KeyCode, Modifiers},
     finance::treemap::compute_treemap_layout,
-    headless::HeadlessRenderer,
+    headless::{HeadlessRenderer, node_text_style},
     kit::{
         context::UiContext,
         icon::{Icon, IconName, IconRasterCache},
@@ -2227,6 +2227,7 @@ fn resource_manager_image_decoding_icc_exif_svg_and_lru_eviction() {
         IconName::StarFill,
         IconName::Translate,
         IconName::Prohibit,
+        IconName::Faders,
     ] {
         assert_eq!(IconName::from_resource_id(icon.resource_id()), Some(icon));
         assert!(icon.svg_source().contains("<svg"));
@@ -3445,4 +3446,80 @@ fn sanitize_input_separates_lines_and_strips_other_control_chars() {
     let mut ed = TextEditor::default();
     assert!(ed.insert_text("0x1111\r\nSo2222\n0x3333", 1));
     assert_eq!(ed.text(), "0x1111 So2222 0x3333");
+}
+
+#[test]
+fn headless_node_text_style_resolves_override_inherited_and_non_text() {
+    let mut win = Window::new(
+        WindowId::new(1, 0),
+        "text-style",
+        LogicalSize::new(px(320.0), px(200.0)),
+        ScaleFactor::ONE,
+    );
+    let root = win.root();
+    assert!(node_text_style(&win, NodeId::new(999, 1, 0)).is_none());
+    assert!(node_text_style(&win, root).is_none());
+
+    let theme = Theme::dark();
+    let container = {
+        let mut ctx = UiContext::new(&mut win, Arc::clone(&theme));
+        ctx.mount_box_plain(root, LayoutStyle::default().size(px(200.0), px(80.0)))
+    };
+    let _ = win.set_inherited_patch(
+        container,
+        InheritedPatch {
+            foreground: InheritValue::Value(theme.palette.accent),
+            font_size: InheritValue::Value(px(17.0)),
+            font_weight: InheritValue::Value(600),
+            font_family_role: InheritValue::Value(FontFamilyRole::Mono),
+            ..Default::default()
+        },
+    );
+    let inherited_txt = win
+        .create_text(
+            container,
+            UiContext::alloc_text_id(),
+            LayoutStyle::default(),
+            VisualStyle::default(),
+            TextContent::plain("inherited"),
+        )
+        .expect("inherited text");
+    let custom_style = theme
+        .text_style(crate::theme::TextRole::PanelTitle, theme.palette.info)
+        .tabular();
+    let override_txt = {
+        let mut ctx = UiContext::new(&mut win, Arc::clone(&theme));
+        ctx.mount_text_styled(
+            container,
+            "override",
+            custom_style.clone(),
+            LayoutStyle::default(),
+        )
+    };
+    let removed_txt = win
+        .create_text(
+            container,
+            UiContext::alloc_text_id(),
+            LayoutStyle::default(),
+            VisualStyle::default(),
+            TextContent::plain("removed"),
+        )
+        .expect("removed text");
+    let mut shaper = TextShaper::new();
+    let mut atlas = GlyphAtlas::new(256, 2);
+    let mut renderer = HeadlessRenderer::new_headless(320, 200, BackendMode::Software).expect("sw");
+    let _ = win.step_frame(0.0, 0.016, &mut shaper, &mut atlas, &mut renderer);
+
+    let inherited_resolved = node_text_style(&win, inherited_txt).expect("inherited style");
+    assert_eq!(inherited_resolved.color, theme.palette.accent);
+    assert_eq!(inherited_resolved.font_size, px(17.0));
+    assert_eq!(inherited_resolved.font_weight, 600);
+    assert_eq!(inherited_resolved.family_role, FontFamilyRole::Mono);
+
+    let override_resolved = node_text_style(&win, override_txt).expect("override style");
+    assert_eq!(override_resolved, custom_style);
+
+    assert!(node_text_style(&win, container).is_none());
+    win.remove_node(removed_txt);
+    assert!(node_text_style(&win, removed_txt).is_none());
 }

@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use data_core::time::UnixMillis;
 use i18n::{t, translate::Translate};
 use smol_str::{SmolStr, format_smolstr};
-use time::{Date, Duration, Month, OffsetDateTime, UtcOffset};
+use time::{Date, Duration, Month, OffsetDateTime, UtcOffset, Weekday};
 
 pub const MILLIS_PER_SECOND: i64 = 1_000;
 pub const MILLIS_PER_MINUTE: i64 = 60_000;
@@ -86,16 +86,86 @@ pub fn yesterday_of(date: LocalDate) -> Option<LocalDate> {
     Some((prev.year(), u8::from(prev.month()), prev.day()))
 }
 
-pub fn format_day_header(date: LocalDate, today: LocalDate, tr: &Translate) -> SmolStr {
-    if date == today {
-        let label = tr.text("widget.news.today");
-        format_smolstr!("{label} · {:04}-{:02}-{:02}", date.0, date.1, date.2)
-    } else if yesterday_of(today) == Some(date) {
-        let label = tr.text("widget.news.yesterday");
-        format_smolstr!("{label} · {:04}-{:02}-{:02}", date.0, date.1, date.2)
-    } else {
-        format_smolstr!("{:04}-{:02}-{:02}", date.0, date.1, date.2)
+pub const fn month_key(month: u8) -> &'static str {
+    match month {
+        1 => "widget.news.month.january",
+        2 => "widget.news.month.february",
+        3 => "widget.news.month.march",
+        4 => "widget.news.month.april",
+        5 => "widget.news.month.may",
+        6 => "widget.news.month.june",
+        7 => "widget.news.month.july",
+        8 => "widget.news.month.august",
+        9 => "widget.news.month.september",
+        10 => "widget.news.month.october",
+        11 => "widget.news.month.november",
+        12 => "widget.news.month.december",
+        _ => "widget.news.month.january",
     }
+}
+
+pub const fn weekday_key(weekday: Weekday) -> &'static str {
+    match weekday {
+        Weekday::Monday => "widget.news.weekday.monday",
+        Weekday::Tuesday => "widget.news.weekday.tuesday",
+        Weekday::Wednesday => "widget.news.weekday.wednesday",
+        Weekday::Thursday => "widget.news.weekday.thursday",
+        Weekday::Friday => "widget.news.weekday.friday",
+        Weekday::Saturday => "widget.news.weekday.saturday",
+        Weekday::Sunday => "widget.news.weekday.sunday",
+    }
+}
+
+fn local_date_to_time_date(date: LocalDate) -> Option<Date> {
+    let month = Month::try_from(date.1).ok()?;
+    Date::from_calendar_date(date.0, month, date.2).ok()
+}
+
+pub fn format_day_label(date: LocalDate, today: LocalDate, tr: &Translate) -> SmolStr {
+    let base = match local_date_to_time_date(date) {
+        Some(d) => {
+            let weekday = tr.text(weekday_key(d.weekday()));
+            let month = tr.text(month_key(date.1));
+            t!(
+                tr,
+                "widget.news.day_label",
+                weekday = weekday,
+                month = month,
+                day = date.2,
+                year = date.0
+            )
+        }
+        None => format_smolstr!("{:04}-{:02}-{:02}", date.0, date.1, date.2),
+    };
+    let rel_key = if date == today {
+        Some("widget.news.today")
+    } else if yesterday_of(today) == Some(date) {
+        Some("widget.news.yesterday")
+    } else {
+        None
+    };
+    match rel_key {
+        Some(key) => {
+            let rel = tr.text(key);
+            format_smolstr!("{rel} · {base}")
+        }
+        None => base,
+    }
+}
+
+pub fn format_day_header(
+    date: LocalDate,
+    today: LocalDate,
+    count: usize,
+    tr: &Translate,
+) -> SmolStr {
+    let label = format_day_label(date, today, tr);
+    t!(
+        tr,
+        "widget.news.day_header_count",
+        date = label,
+        count = count
+    )
 }
 
 pub fn format_relative_age(ts: UnixMillis, now: UnixMillis, tr: &Translate) -> SmolStr {
@@ -132,7 +202,7 @@ pub fn format_smart_time_cached(
         let rel = format_relative_age(ts, now, tr);
         format_smolstr!("{h:02}:{m:02}:{s:02} · {rel}")
     } else {
-        format_smolstr!("{:02}-{:02} {h:02}:{m:02}", date.1, date.2)
+        format_smolstr!("{:02}-{:02} {h:02}:{m:02}:{s:02}", date.1, date.2)
     }
 }
 

@@ -5,20 +5,11 @@ use super::flash::*;
 #[test]
 fn cubic_decay_runs_over_1600ms_and_prunes_expired() {
     let mut tracker = NewsFlashTracker::new();
-    tracker.trigger(
-        SmolStr::new_static("w1"),
-        NewsFlashKind::Priority,
-        10.0,
-        false,
-    );
+    tracker.trigger(SmolStr::new_static("w1"), 10.0, false);
 
     assert!(tracker.has_active(10.0, false));
     assert_eq!(tracker.active_count(10.0), 1);
     assert_eq!(tracker.triggers_total(), 1);
-    assert_eq!(
-        tracker.kind("w1", 10.0, false),
-        Some(NewsFlashKind::Priority)
-    );
 
     let i0 = tracker.intensity("w1", 10.0, false);
     assert!((i0 - NEWS_FLASH_PEAK_OPACITY).abs() < 1e-6);
@@ -34,48 +25,32 @@ fn cubic_decay_runs_over_1600ms_and_prunes_expired() {
 }
 
 #[test]
-fn reduce_motion_zeroes_intensity_and_clears_active_gates() {
+fn reduce_motion_and_non_finite_time_zero_intensity_and_clear_gates() {
     let mut tracker = NewsFlashTracker::new();
-    tracker.trigger(
-        SmolStr::new_static("w1"),
-        NewsFlashKind::Standard,
-        5.0,
-        false,
-    );
+    tracker.trigger(SmolStr::new_static("w1"), 5.0, false);
     assert!(tracker.has_active(5.1, false));
     assert_eq!(tracker.intensity("w1", 5.1, true), 0.0);
+    assert_eq!(tracker.intensity("w1", f64::NAN, false), 0.0);
     assert!(!tracker.has_active(5.1, true));
-    assert_eq!(tracker.kind("w1", 5.1, true), None);
+    assert!(!tracker.has_active(f64::NAN, false));
 
     let mut actions = Vec::new();
     tracker.reconcile_slots(&[Some("w1")], &[None], 5.1, true, &mut actions);
     assert_eq!(actions, vec![NewsSlotFlashAction::EnsureOff]);
     assert_eq!(tracker.active_count(5.1), 0);
 
-    tracker.trigger(
-        SmolStr::new_static("w2"),
-        NewsFlashKind::Priority,
-        6.0,
-        true,
-    );
+    tracker.trigger(SmolStr::new_static("w2"), 6.0, true);
+    assert!(!tracker.has_active(6.0, false));
+
+    tracker.trigger(SmolStr::new_static("w3"), f64::NAN, false);
     assert!(!tracker.has_active(6.0, false));
 }
 
 #[test]
 fn reconcile_slots_handles_fresh_keep_transfer_and_clear() {
     let mut tracker = NewsFlashTracker::new();
-    tracker.trigger(
-        SmolStr::new_static("w1"),
-        NewsFlashKind::Priority,
-        1.0,
-        false,
-    );
-    tracker.trigger(
-        SmolStr::new_static("w2"),
-        NewsFlashKind::Standard,
-        1.0,
-        false,
-    );
+    tracker.trigger(SmolStr::new_static("w1"), 1.0, false);
+    tracker.trigger(SmolStr::new_static("w2"), 1.0, false);
 
     let mut actions = Vec::new();
     tracker.reconcile_slots(
@@ -88,16 +63,14 @@ fn reconcile_slots_handles_fresh_keep_transfer_and_clear() {
     assert!(matches!(
         actions[0],
         NewsSlotFlashAction::TriggerFresh {
-            kind: NewsFlashKind::Priority,
-            ..
-        }
+            peak_opacity,
+            duration_s,
+        } if (peak_opacity - NEWS_FLASH_PEAK_OPACITY).abs() < 1e-6
+            && (duration_s - NEWS_FLASH_DURATION_S).abs() < 1e-6
     ));
     assert!(matches!(
         actions[1],
-        NewsSlotFlashAction::TriggerFresh {
-            kind: NewsFlashKind::Standard,
-            ..
-        }
+        NewsSlotFlashAction::TriggerFresh { .. }
     ));
     assert_eq!(actions[2], NewsSlotFlashAction::EnsureOff);
 
@@ -129,11 +102,9 @@ fn reconcile_slots_handles_fresh_keep_transfer_and_clear() {
     );
     match actions[0] {
         NewsSlotFlashAction::TransferRemaining {
-            kind,
             from_opacity,
             remaining_s,
         } => {
-            assert_eq!(kind, NewsFlashKind::Standard);
             assert!(from_opacity > 0.0 && from_opacity < NEWS_FLASH_PEAK_OPACITY);
             assert!((remaining_s - 0.8).abs() < 1e-6);
         }

@@ -8,8 +8,8 @@ use ui::theme::Theme;
 
 use super::engine::*;
 use crate::{
-    config::{NewsConfig, NewsViewMode, WARM_MAX_ITEMS},
-    text::{CompiledKeywordRules, RowShapeKey},
+    config::{CategoryMask, NewsConfig, NewsViewMode, WARM_MAX_ITEMS},
+    text::{DAY_HEADER_HEIGHT_PX, HEADLINES_ITEM_HEIGHT_PX, RowShapeKey, feed_row_metrics},
     translation::NewsTranslationController,
 };
 
@@ -35,9 +35,8 @@ fn make_news(
 }
 
 #[test]
-fn snapshot_and_live_ingest_sort_evict_and_cleanup_registries() {
+fn snapshot_and_live_ingest_sort_and_evict_at_1000_cap() {
     let mut engine = NewsEngine::new();
-    let rules = CompiledKeywordRules::default();
     let base_ts = 1_750_000_000_000_i64;
 
     let initial: Vec<NewsItem> = (0..1_000)
@@ -47,19 +46,17 @@ fn snapshot_and_live_ingest_sort_evict_and_cleanup_registries() {
                 base_ts + i * 1_000,
                 NewsKind::General,
                 NewsSource::Telegram,
-                Some(if i < 10 { "OldChannel" } else { "MainChan" }),
+                Some("MainChan"),
                 None,
                 &format!("Headline {i}"),
             )
         })
         .collect();
 
-    let snap_out = engine.ingest_snapshot(initial, UtcOffset::UTC, &rules);
+    let snap_out = engine.ingest_snapshot(initial, UtcOffset::UTC);
     assert_eq!(snap_out.total_items, MAX_SESSION_ITEMS);
     assert_eq!(engine.items[0].wire_id, "w_999");
     assert_eq!(engine.items[999].wire_id, "w_0");
-    let old_cid = engine.channel_registry.id_for("oldchannel").expect("old");
-    assert_eq!(engine.channel_registry.count_of(old_cid), 10);
 
     let extra: Vec<NewsItem> = (1_000..1_010)
         .map(|i| {
@@ -70,14 +67,13 @@ fn snapshot_and_live_ingest_sort_evict_and_cleanup_registries() {
                 NewsSource::FinancialJuice,
                 Some("MainChan"),
                 None,
-                &format!("Breaking {i}"),
+                &format!("Story {i}"),
             )
         })
         .collect();
-    let live_out = engine.ingest_live(extra, UtcOffset::UTC, &rules);
+    let live_out = engine.ingest_live(extra, UtcOffset::UTC);
     assert_eq!(live_out.total_items, MAX_SESSION_ITEMS);
     assert_eq!(live_out.evicted_wire_ids.len(), 10);
-    assert_eq!(engine.channel_registry.count_of(old_cid), 0);
     for i in 0..10 {
         assert!(engine.get_by_id(&format!("w_{i}")).is_none());
     }
@@ -85,9 +81,8 @@ fn snapshot_and_live_ingest_sort_evict_and_cleanup_registries() {
 }
 
 #[test]
-fn cross_source_dedup_clustering_and_eviction_promotion_work() {
+fn silent_dedup_hides_duplicates_and_search_excludes_source_and_channel() {
     let mut engine = NewsEngine::new();
-    let rules = CompiledKeywordRules::default();
     let theme = Theme::dark();
     let tr = NewsTranslationController::new();
     let t0 = 1_750_000_000_000_i64;
@@ -110,87 +105,70 @@ fn cross_source_dedup_clustering_and_eviction_promotion_work() {
         Some("Federal Reserve holds benchmark rate steady at 5.25%"),
         "*Policymakers unanimously voted to maintain the current target range today.",
     );
+    let item_pol = make_news(
+        "pol_1",
+        t0 + 5_000,
+        NewsKind::Political,
+        NewsSource::Telegram,
+        Some("SecretChannelName"),
+        Some("Senate committee schedules hearing"),
+        "Lawmakers will discuss banking supervision next week.",
+    );
 
-    let _ = engine.ingest_snapshot(vec![item_tg, item_fj], UtcOffset::UTC, &rules);
-    let cluster = engine.cluster_for("tg_1").expect("cluster");
-    assert_eq!(cluster.head_wire_id, "tg_1");
-    assert_eq!(cluster.sources.len(), 2);
-    assert_eq!(cluster.sources[0].delta_ms, 0);
-    assert_eq!(cluster.sources[1].delta_ms, 1_800);
+    let _ = engine.ingest_snapshot(vec![item_tg, item_fj, item_pol], UtcOffset::UTC);
+    assert_eq!(engine.cluster_head_for("tg_1"), Some("tg_1"));
+    assert_eq!(engine.cluster_head_for("fj_1"), Some("tg_1"));
+    assert_eq!(engine.cluster_len_for("tg_1"), 2);
 
     let mut cfg = NewsConfig::default();
-    let _ = engine.rebuild_projection(
-        &cfg,
-        "",
-        800.0,
-        UtcOffset::UTC,
-        &tr,
-        &theme,
-        None,
-        Locale::En,
-    );
-    assert_eq!(engine.matched_count, 1);
-    assert!(matches!(
-        engine.rows[1],
-        DisplayRow::Item {
-            cluster_count: 2,
-            ..
-        }
-    ));
-
-    cfg.dedup_enabled = false;
-    let _ = engine.rebuild_projection(
-        &cfg,
-        "",
-        800.0,
-        UtcOffset::UTC,
-        &tr,
-        &theme,
-        None,
-        Locale::En,
-    );
+    let _ = engine.rebuild_projection(&cfg, "", 800.0, 48.0, &tr, &theme, None, Locale::En);
     assert_eq!(engine.matched_count, 2);
-}
+    assert!(matches!(
+        engine.rows[0],
+        DisplayRow::DayHeader { count: 2, .. }
+    ));
+    assert!(matches!(engine.rows[1], DisplayRow::Item { ref wire_id } if wire_id == "pol_1"));
+    assert!(matches!(engine.rows[2], DisplayRow::Item { ref wire_id } if wire_id == "tg_1"));
 
-#[test]
-fn stage_paused_caps_at_1000_and_flush_paused_ingests_cleanly() {
-    let mut engine = NewsEngine::new();
-    let rules = CompiledKeywordRules::default();
-    let t0 = 1_750_000_000_000_i64;
-
-    engine.set_paused(true);
-    let batch: Vec<NewsItem> = (0..1_050)
-        .map(|i| {
-            make_news(
-                &format!("p_{i}"),
-                t0 + i * 100,
-                NewsKind::Crypto,
-                NewsSource::Telegram,
-                None,
-                None,
-                &format!("Paused story {i}"),
-            )
-        })
-        .collect();
-    let staged = engine.stage_paused(batch, UtcOffset::UTC, &rules);
-    assert_eq!(staged.len(), 1_050);
-    assert_eq!(engine.paused_staging.len(), MAX_PAUSED_STAGING);
-    assert_eq!(engine.items.len(), 0);
-    assert_eq!(
-        engine.paused_staging.front().expect("front").wire_id,
-        "p_50"
+    let _ = engine.rebuild_projection(
+        &cfg,
+        "SecretChannelName",
+        800.0,
+        48.0,
+        &tr,
+        &theme,
+        None,
+        Locale::En,
     );
+    assert_eq!(engine.matched_count, 0);
 
-    let outcome = engine.flush_paused(UtcOffset::UTC, &rules);
-    assert!(!engine.paused);
-    assert_eq!(outcome.total_items, MAX_SESSION_ITEMS);
-    assert_eq!(engine.paused_staging.len(), 0);
+    let _ = engine.rebuild_projection(&cfg, "Telegram", 800.0, 48.0, &tr, &theme, None, Locale::En);
+    assert_eq!(engine.matched_count, 0);
+
+    let _ = engine.rebuild_projection(
+        &cfg,
+        "FinancialJuice",
+        800.0,
+        48.0,
+        &tr,
+        &theme,
+        None,
+        Locale::En,
+    );
+    assert_eq!(engine.matched_count, 0);
+
+    let _ = engine.rebuild_projection(&cfg, "Senate", 800.0, 48.0, &tr, &theme, None, Locale::En);
+    assert_eq!(engine.matched_count, 1);
+
+    cfg.categories = CategoryMask::GENERAL;
+    let _ = engine.rebuild_projection(&cfg, "", 800.0, 48.0, &tr, &theme, None, Locale::En);
+    assert_eq!(engine.matched_count, 1);
+    assert!(matches!(engine.rows[1], DisplayRow::Item { ref wire_id } if wire_id == "tg_1"));
 }
 
 #[test]
-fn scroll_anchor_lock_sticky_headers_and_warm_roundtrip_work() {
+fn scroll_anchor_lock_sticky_headers_count_and_warm_roundtrip_work() {
     let mut engine = NewsEngine::new();
-    let rules = CompiledKeywordRules::default();
     let theme = Theme::dark();
     let tr = NewsTranslationController::new();
     let cfg = NewsConfig::default();
@@ -228,23 +206,13 @@ fn scroll_anchor_lock_sticky_headers_and_warm_roundtrip_work() {
             ),
         ],
         UtcOffset::UTC,
-        &rules,
     );
 
-    let _ = engine.rebuild_projection(
-        &cfg,
-        "",
-        700.0,
-        UtcOffset::UTC,
-        &tr,
-        &theme,
-        None,
-        Locale::En,
-    );
+    let _ = engine.rebuild_projection(&cfg, "", 700.0, 48.0, &tr, &theme, None, Locale::En);
     let anchor_row_idx = engine
         .rows
         .iter()
-        .position(|r| matches!(r, DisplayRow::Item { wire_id, .. } if wire_id == "d2_anchor"))
+        .position(|r| matches!(r, DisplayRow::Item { wire_id } if wire_id == "d2_anchor"))
         .expect("anchor");
     let prev_anchor_y = engine.row_offsets[anchor_row_idx];
 
@@ -259,14 +227,13 @@ fn scroll_anchor_lock_sticky_headers_and_warm_roundtrip_work() {
             "Inserted below anchor",
         )],
         UtcOffset::UTC,
-        &rules,
     );
     let delta_below = engine
         .rebuild_projection(
             &cfg,
             "",
             700.0,
-            UtcOffset::UTC,
+            48.0,
             &tr,
             &theme,
             Some(("d2_anchor", prev_anchor_y)),
@@ -291,14 +258,13 @@ fn scroll_anchor_lock_sticky_headers_and_warm_roundtrip_work() {
             "Inserted above anchor",
         )],
         UtcOffset::UTC,
-        &rules,
     );
     let delta_above = engine
         .rebuild_projection(
             &cfg,
             "",
             700.0,
-            UtcOffset::UTC,
+            48.0,
             &tr,
             &theme,
             Some(("d2_anchor", prev_anchor_y)),
@@ -316,10 +282,9 @@ fn scroll_anchor_lock_sticky_headers_and_warm_roundtrip_work() {
     let push_scroll = engine.row_offsets[d1_hdr_idx] - 10.0;
     let sticky = engine.sticky_day_header_at(push_scroll).expect("sticky");
     assert_eq!(sticky.date, engine.day_headers[0].1);
+    assert_eq!(sticky.count, 4);
     assert!((sticky.push_y - (-18.0)).abs() < 1e-4);
 
-    assert!(engine.toggle_bookmark("d2_anchor"));
-    assert!(engine.is_bookmarked("d2_anchor"));
     let warm = engine.dehydrate_warm(
         SmolStr::new_static("acct_1"),
         Some(SmolStr::new_static("d2_anchor")),
@@ -327,434 +292,176 @@ fn scroll_anchor_lock_sticky_headers_and_warm_roundtrip_work() {
         SmolStr::new_static("anchor"),
     );
     assert!(warm.items.len() <= WARM_MAX_ITEMS);
-    assert_eq!(warm.bookmarked_ids, vec![SmolStr::new_static("d2_anchor")]);
+    assert_eq!(warm.selected_wire_id.as_deref(), Some("d2_anchor"));
 
     let mut restored = NewsEngine::new();
-    assert!(!restored.hydrate_warm(&warm, Some("acct_2"), UtcOffset::UTC, &rules));
-    assert!(restored.hydrate_warm(&warm, Some("acct_1"), UtcOffset::UTC, &rules));
-    assert!(restored.is_bookmarked("d2_anchor"));
+    assert!(!restored.hydrate_warm(&warm, Some("acct_2"), UtcOffset::UTC));
+    assert!(restored.hydrate_warm(&warm, Some("acct_1"), UtcOffset::UTC));
     assert_eq!(restored.items.len(), engine.items.len());
 
     restored.clear();
     assert!(restored.items.is_empty());
-    assert!(restored.bookmarked_ids.is_empty());
 }
 
 #[test]
-fn translation_pending_and_ready_enable_row_footer() {
+fn headlines_mode_uses_exact_fixed_heights_and_exact_cache_is_bounded() {
     let mut engine = NewsEngine::new();
-    let rules = CompiledKeywordRules::default();
     let theme = Theme::dark();
-    let cfg = NewsConfig::default();
-    let mut tr = NewsTranslationController::new();
+    let tr = NewsTranslationController::new();
+    let cfg = NewsConfig {
+        view_mode: NewsViewMode::Headlines,
+        ..NewsConfig::default()
+    };
 
     let _ = engine.ingest_snapshot(
         vec![make_news(
-            "plain_1",
+            "h1",
+            1_750_000_000_000,
+            NewsKind::Crypto,
+            NewsSource::Telegram,
+            None,
+            Some("Headline Title"),
+            "Body text that does not alter headlines row height",
+        )],
+        UtcOffset::UTC,
+    );
+    let _ = engine.rebuild_projection(&cfg, "", 600.0, 48.0, &tr, &theme, None, Locale::En);
+    assert_eq!(
+        engine.row_heights,
+        vec![DAY_HEADER_HEIGHT_PX, HEADLINES_ITEM_HEIGHT_PX]
+    );
+    assert_eq!(
+        engine.row_shapes,
+        vec![RowShapeKey::DayHeader, RowShapeKey::HeadlinesItem]
+    );
+
+    let sample_metrics = feed_row_metrics(true, 30.0, 34.0);
+    let h1_key = exact_height_key(SmolStr::new_static("h1"), 480.0, 0, Locale::En);
+    engine.cache_exact_height(h1_key, sample_metrics);
+    {
+        let h1_item = engine.get_by_id("h1").expect("h1");
+        assert_eq!(
+            engine.lookup_exact_height(h1_item, 480.0, 0, Locale::En),
+            Some(sample_metrics)
+        );
+        assert_eq!(
+            engine.lookup_exact_height(h1_item, 320.0, 0, Locale::En),
+            None
+        );
+        assert_eq!(
+            engine.lookup_exact_height(h1_item, 480.0, 1, Locale::En),
+            None
+        );
+    }
+
+    let feed_cfg = NewsConfig::default();
+    let _ = engine.rebuild_projection(&feed_cfg, "", 480.0, 48.0, &tr, &theme, None, Locale::En);
+    assert_eq!(engine.row_heights[1], sample_metrics.total_h);
+
+    engine.clear_exact_heights();
+    {
+        let h1_item = engine.get_by_id("h1").expect("h1");
+        assert_eq!(
+            engine.lookup_exact_height(h1_item, 480.0, 0, Locale::En),
+            None
+        );
+    }
+
+    for i in 0..(MAX_EXACT_HEIGHT_CACHE + 128) {
+        let key = exact_height_key(SmolStr::new(format!("ghost_{i}")), 480.0, 0, Locale::En);
+        engine.cache_exact_height(key, sample_metrics);
+    }
+    assert!(engine.exact_heights.len() <= MAX_EXACT_HEIGHT_CACHE);
+}
+
+#[test]
+fn l2_exact_heights_cache_hits_across_width_and_translation_toggles() {
+    let mut engine = NewsEngine::new();
+    let theme = Theme::dark();
+    let mut tr = NewsTranslationController::new();
+    let cfg = NewsConfig::default();
+
+    let _ = engine.ingest_snapshot(
+        vec![make_news(
+            "w1",
             1_750_000_000_000,
             NewsKind::General,
             NewsSource::Telegram,
-            Some("Wire"),
             None,
-            "Plain headline without urls or special marker",
+            Some("Macro headline"),
+            "Federal Reserve rate decision body",
         )],
         UtcOffset::UTC,
-        &rules,
     );
 
-    let _ = engine.rebuild_projection(
-        &cfg,
-        "",
-        700.0,
-        UtcOffset::UTC,
-        &tr,
-        &theme,
-        None,
-        Locale::ZhCn,
-    );
-    assert!(matches!(
-        engine.row_shapes[1],
-        RowShapeKey::Item {
-            has_footer: false,
-            ..
-        }
-    ));
+    let closed_orig = feed_row_metrics(true, 22.0, 24.0);
+    let docked_orig = feed_row_metrics(true, 36.0, 42.0);
+    let closed_tr = feed_row_metrics(true, 28.0, 30.0);
 
-    tr.enqueue_manual(SmolStr::new_static("plain_1"), Locale::ZhCn);
+    engine.cache_exact_height(
+        exact_height_key(SmolStr::new_static("w1"), 900.0, 0, Locale::En),
+        closed_orig,
+    );
+    engine.cache_exact_height(
+        exact_height_key(SmolStr::new_static("w1"), 560.0, 0, Locale::En),
+        docked_orig,
+    );
+    engine.cache_exact_height(
+        exact_height_key(SmolStr::new_static("w1"), 900.0, 1, Locale::En),
+        closed_tr,
+    );
+
+    {
+        let item = engine.get_by_id("w1").expect("w1");
+        assert_eq!(
+            engine.lookup_exact_height(item, 900.0, 0, Locale::En),
+            Some(closed_orig)
+        );
+        assert_eq!(
+            engine.lookup_exact_height(item, 560.0, 0, Locale::En),
+            Some(docked_orig)
+        );
+        assert_eq!(
+            engine.lookup_exact_height(item, 900.0, 1, Locale::En),
+            Some(closed_tr)
+        );
+    }
+
+    let _ = engine.rebuild_projection(&cfg, "", 900.0, 48.0, &tr, &theme, None, Locale::En);
+    assert_eq!(engine.row_heights[1], closed_orig.total_h);
+
+    let _ = engine.rebuild_projection(&cfg, "", 560.0, 48.0, &tr, &theme, None, Locale::En);
+    assert_eq!(engine.row_heights[1], docked_orig.total_h);
+
+    tr.enqueue_manual(SmolStr::new_static("w1"), Locale::En);
     let batch = tr
-        .take_next_batch(Locale::ZhCn, |id| {
+        .take_next_batch(Locale::En, |id| {
             engine
                 .get_by_id(id)
                 .map(|it| (it.raw.title.clone(), it.raw.content.clone()))
         })
         .expect("batch");
-    let _ = engine.rebuild_projection(
-        &cfg,
-        "",
-        700.0,
-        UtcOffset::UTC,
-        &tr,
-        &theme,
-        None,
-        Locale::ZhCn,
-    );
-    assert!(matches!(
-        engine.row_shapes[1],
-        RowShapeKey::Item {
-            has_footer: true,
-            ..
-        }
-    ));
-
     assert!(tr.apply_batch_result(
         batch.generation,
-        Locale::ZhCn,
+        Locale::En,
         &batch.wire_ids,
-        Ok(vec![(
-            SmolStr::new_static("plain_1:c"),
-            "普通新闻标题".to_owned()
-        )]),
-    ));
-    let _ = engine.rebuild_projection(
-        &cfg,
-        "",
-        700.0,
-        UtcOffset::UTC,
-        &tr,
-        &theme,
-        None,
-        Locale::ZhCn,
-    );
-    assert!(matches!(
-        engine.row_shapes[1],
-        RowShapeKey::Item {
-            has_footer: true,
-            ..
-        }
+        Ok(vec![
+            (SmolStr::new_static("w1:t"), "Translated title".to_owned()),
+            (SmolStr::new_static("w1:c"), "Translated body".to_owned()),
+        ]),
     ));
 
-    tr.set_show_original("plain_1", true);
-    let _ = engine.rebuild_projection(
-        &cfg,
-        "",
-        700.0,
-        UtcOffset::UTC,
-        &tr,
-        &theme,
-        None,
-        Locale::ZhCn,
-    );
-    assert!(matches!(
-        engine.row_shapes[1],
-        RowShapeKey::Item {
-            has_footer: true,
-            ..
-        }
-    ));
-}
+    let _ = engine.rebuild_projection(&cfg, "", 900.0, 48.0, &tr, &theme, None, Locale::En);
+    assert_eq!(engine.row_heights[1], closed_tr.total_h);
 
-#[test]
-fn insert_raw_batch_and_flush_paused_preserve_all_newer_items_at_capacity() {
-    let mut engine = NewsEngine::new();
-    let rules = CompiledKeywordRules::default();
-
-    let initial: Vec<NewsItem> = (1_000_i64..2_000)
-        .map(|ts| {
-            make_news(
-                &format!("id_{ts}"),
-                ts,
-                NewsKind::General,
-                NewsSource::Telegram,
-                Some("Wire"),
-                None,
-                &format!("Story {ts}"),
-            )
-        })
-        .collect();
-    let _ = engine.ingest_snapshot(initial, UtcOffset::UTC, &rules);
-    assert_eq!(engine.items.len(), MAX_SESSION_ITEMS);
-
-    let out = engine.ingest_live(
-        vec![
-            make_news(
-                "id_2010",
-                2_010,
-                NewsKind::General,
-                NewsSource::Telegram,
-                Some("Wire"),
-                None,
-                "Story 2010",
-            ),
-            make_news(
-                "id_2005",
-                2_005,
-                NewsKind::General,
-                NewsSource::Telegram,
-                Some("Wire"),
-                None,
-                "Story 2005",
-            ),
-        ],
-        UtcOffset::UTC,
-        &rules,
-    );
-    assert_eq!(out.total_items, MAX_SESSION_ITEMS);
-    assert!(engine.get_by_id("id_2010").is_some());
-    assert!(engine.get_by_id("id_2005").is_some());
-    assert!(engine.get_by_id("id_1000").is_none());
-    assert!(engine.get_by_id("id_1001").is_none());
-
-    engine.set_paused(true);
-    let _ = engine.stage_paused(
-        vec![
-            make_news(
-                "id_2030",
-                2_030,
-                NewsKind::General,
-                NewsSource::Telegram,
-                Some("Wire"),
-                None,
-                "Story 2030",
-            ),
-            make_news(
-                "id_2025",
-                2_025,
-                NewsKind::General,
-                NewsSource::Telegram,
-                Some("Wire"),
-                None,
-                "Story 2025",
-            ),
-        ],
-        UtcOffset::UTC,
-        &rules,
-    );
-    let flush_out = engine.flush_paused(UtcOffset::UTC, &rules);
-    assert_eq!(flush_out.total_items, MAX_SESSION_ITEMS);
-    assert!(engine.get_by_id("id_2030").is_some());
-    assert!(engine.get_by_id("id_2025").is_some());
-    assert!(engine.get_by_id("id_1002").is_none());
-    assert!(engine.get_by_id("id_1003").is_none());
-}
-
-#[test]
-fn only_priority_filter_respects_breaking_enabled_flag() {
-    let mut engine = NewsEngine::new();
-    let theme = Theme::dark();
-    let tr = NewsTranslationController::new();
-    let mut cfg = NewsConfig {
-        only_priority: true,
-        watch_keywords: vec![SmolStr::new_static("fomc")],
-        ..NewsConfig::default()
-    };
-    cfg.alerts.breaking_enabled = false;
-    cfg.normalize();
-    let rules = CompiledKeywordRules::from_config(&cfg);
-
-    let _ = engine.ingest_snapshot(
-        vec![
-            make_news(
-                "brk_no_watch",
-                1_750_000_001_000,
-                NewsKind::General,
-                NewsSource::Telegram,
-                Some("Wire"),
-                Some("[BREAKING] Surprise speech"),
-                "Central bank remarks",
-            ),
-            make_news(
-                "watch_hit",
-                1_750_000_002_000,
-                NewsKind::General,
-                NewsSource::Telegram,
-                Some("Wire"),
-                None,
-                "FOMC statement due",
-            ),
-        ],
-        UtcOffset::UTC,
-        &rules,
-    );
-
-    let _ = engine.rebuild_projection(
-        &cfg,
-        "",
-        700.0,
-        UtcOffset::UTC,
-        &tr,
-        &theme,
-        None,
-        Locale::En,
-    );
-    assert_eq!(engine.matched_count, 1);
-    assert!(engine.get_by_id("watch_hit").is_some());
-    assert!(
-        !engine.rows.iter().any(
-            |row| matches!(row, DisplayRow::Item { wire_id, .. } if wire_id == "brk_no_watch")
-        )
-    );
-
-    cfg.alerts.breaking_enabled = true;
-    let _ = engine.rebuild_projection(
-        &cfg,
-        "",
-        700.0,
-        UtcOffset::UTC,
-        &tr,
-        &theme,
-        None,
-        Locale::En,
-    );
-    assert_eq!(engine.matched_count, 2);
-}
-
-proptest! {
-    #[test]
-    fn prop_ring_cap_1000_keeps_sorted_newest_first_and_consistent_indices(
-        timestamps in prop::collection::vec(1_700_000_000_000_i64..1_800_000_000_000_i64, 1..1_150)
-    ) {
-        let mut engine = NewsEngine::new();
-        let rules = CompiledKeywordRules::default();
-        let items: Vec<NewsItem> = timestamps
-            .into_iter()
-            .enumerate()
-            .map(|(i, ts)| {
-                make_news(
-                    &format!("prop_{i}"),
-                    ts,
-                    NewsKind::General,
-                    NewsSource::Telegram,
-                    Some(if i % 2 == 0 { "ChanA" } else { "ChanB" }),
-                    None,
-                    &format!("Unique payload number {i} for prop test"),
-                )
-            })
-            .collect();
-        let _ = engine.ingest_live(items, UtcOffset::UTC, &rules);
-        prop_assert!(engine.items.len() <= MAX_SESSION_ITEMS);
-        prop_assert_eq!(engine.id_index.len(), engine.items.len());
-        for w in engine.items.windows(2) {
-            prop_assert!(w[0].raw.published_at_ms >= w[1].raw.published_at_ms);
-        }
-        for (idx, it) in engine.items.iter().enumerate() {
-            prop_assert_eq!(engine.id_index.get(it.wire_id.as_str()), Some(&idx));
-        }
-    }
-
-    #[test]
-    fn prop_visible_window_sticky_header_and_anchor_delta_invariants(
-        count in 5_usize..45,
-        scroll_y in 0.0_f32..1_500.0_f32,
-        vp_h in 120.0_f32..600.0_f32,
-    ) {
-        let mut engine = NewsEngine::new();
-        let rules = CompiledKeywordRules::default();
-        let theme = Theme::dark();
-        let tr = NewsTranslationController::new();
-        let cfg = NewsConfig {
-            view_mode: NewsViewMode::Feed,
-            ..NewsConfig::default()
-        };
-        let t0 = 1_750_000_000_000_i64;
-
-        let items: Vec<NewsItem> = (0..count)
-            .map(|i| {
-                make_news(
-                    &format!("r_{i}"),
-                    t0 + (i as i64) * 3_600_000,
-                    NewsKind::General,
-                    NewsSource::Telegram,
-                    Some("Wire"),
-                    None,
-                    &format!("Item {i} distinctive message text"),
-                )
-            })
-            .collect();
-        let _ = engine.ingest_snapshot(items, UtcOffset::UTC, &rules);
-        let _ = engine.rebuild_projection(&cfg, "", 600.0, UtcOffset::UTC, &tr, &theme, None, Locale::En);
-
-        let vis = engine.visible_window(scroll_y, vp_h, 1);
-        prop_assert!(vis.start <= vis.end);
-        prop_assert!(vis.end <= engine.rows.len());
-        for idx in 0..engine.rows.len() {
-            let top = engine.row_offsets[idx];
-            let bot = top + engine.row_heights[idx];
-            if bot > scroll_y && top < scroll_y + vp_h {
-                prop_assert!(vis.contains(&idx));
-            }
-        }
-        if let Some(sticky) = engine.sticky_day_header_at(scroll_y) {
-            prop_assert!(sticky.push_y <= 0.0);
-        }
-
-        let anchor_id = format!("r_{}", count / 2);
-        let anchor_row = engine
-            .rows
-            .iter()
-            .position(|r| matches!(r, DisplayRow::Item { wire_id, .. } if wire_id == &anchor_id))
-            .expect("anchor");
-        let prev_y = engine.row_offsets[anchor_row];
-        let _ = engine.ingest_live(
-            vec![make_news(
-                "new_below",
-                t0 - 1_000,
-                NewsKind::General,
-                NewsSource::Telegram,
-                Some("Wire"),
-                None,
-                "Below anchor",
-            )],
-            UtcOffset::UTC,
-            &rules,
-        );
-        let delta_below = engine
-            .rebuild_projection(
-                &cfg,
-                "",
-                600.0,
-                UtcOffset::UTC,
-                &tr,
-                &theme,
-                Some((anchor_id.as_str(), prev_y)),
-                Locale::En,
-            )
-            .expect("delta");
-        prop_assert_eq!(delta_below, 0.0);
-
-        let _ = engine.ingest_live(
-            vec![make_news(
-                "new_above",
-                t0 + (count as i64 + 2) * 3_600_000,
-                NewsKind::General,
-                NewsSource::Telegram,
-                Some("Wire"),
-                None,
-                "Above anchor",
-            )],
-            UtcOffset::UTC,
-            &rules,
-        );
-        let delta_above = engine
-            .rebuild_projection(
-                &cfg,
-                "",
-                600.0,
-                UtcOffset::UTC,
-                &tr,
-                &theme,
-                Some((anchor_id.as_str(), prev_y)),
-                Locale::En,
-            )
-            .expect("delta");
-        prop_assert!(delta_above > 0.0);
-    }
+    tr.set_show_original("w1", true);
+    let _ = engine.rebuild_projection(&cfg, "", 900.0, 48.0, &tr, &theme, None, Locale::En);
+    assert_eq!(engine.row_heights[1], closed_orig.total_h);
 }
 
 #[test]
 fn recluster_dedup_rebuilds_clusters_deterministically() {
     let mut engine = NewsEngine::new();
-    let cfg = NewsConfig::default();
-    let rules = CompiledKeywordRules::from_config(&cfg);
     let base = 1_750_000_000_000_i64;
     let _ = engine.ingest_snapshot(
         vec![
@@ -787,23 +494,18 @@ fn recluster_dedup_rebuilds_clusters_deterministically() {
             ),
         ],
         UtcOffset::UTC,
-        &rules,
     );
     let count = engine.recluster_dedup();
     assert_eq!(count, 2);
-    let cluster = engine.cluster_for("d1").expect("cluster");
-    assert_eq!(cluster.sources.len(), 2);
-    assert_eq!(cluster.head_wire_id.as_str(), "d1");
+    assert_eq!(engine.cluster_len_for("d1"), 2);
+    assert_eq!(engine.cluster_head_for("d1"), Some("d1"));
+    assert_eq!(engine.cluster_head_for("d2"), Some("d1"));
 }
 
 #[test]
 fn sticky_day_header_handles_negative_and_nan_row_heights() {
     let mut engine = NewsEngine::new();
-    let cfg = NewsConfig {
-        view_mode: NewsViewMode::Feed,
-        ..NewsConfig::default()
-    };
-    let rules = CompiledKeywordRules::from_config(&cfg);
+    let cfg = NewsConfig::default();
     let theme = Theme::dark();
     let tr = NewsTranslationController::new();
     let day1 = 1_750_000_000_000_i64;
@@ -830,18 +532,8 @@ fn sticky_day_header_handles_negative_and_nan_row_heights() {
             ),
         ],
         UtcOffset::UTC,
-        &rules,
     );
-    let _ = engine.rebuild_projection(
-        &cfg,
-        "",
-        600.0,
-        UtcOffset::UTC,
-        &tr,
-        &theme,
-        None,
-        Locale::En,
-    );
+    let _ = engine.rebuild_projection(&cfg, "", 600.0, 48.0, &tr, &theme, None, Locale::En);
     assert!(engine.day_headers.len() >= 2);
     let h0_row = engine.day_headers[0].0;
     let h1_y = engine.row_offsets[engine.day_headers[1].0];
@@ -856,5 +548,199 @@ fn sticky_day_header_handles_negative_and_nan_row_heights() {
             .sticky_day_header_at(h1_y + 5.0)
             .expect("sticky header past");
         assert!(sticky_past.push_y.is_finite());
+    }
+}
+
+proptest! {
+    #[test]
+    fn prop_ring_cap_1000_keeps_sorted_newest_first_and_consistent_indices(
+        timestamps in prop::collection::vec(1_700_000_000_000_i64..1_800_000_000_000_i64, 1..1_150)
+    ) {
+        let mut engine = NewsEngine::new();
+        let items: Vec<NewsItem> = timestamps
+            .into_iter()
+            .enumerate()
+            .map(|(i, ts)| {
+                make_news(
+                    &format!("prop_{i}"),
+                    ts,
+                    NewsKind::General,
+                    NewsSource::Telegram,
+                    Some(if i % 2 == 0 { "ChanA" } else { "ChanB" }),
+                    None,
+                    &format!("Unique payload number {i} for prop test"),
+                )
+            })
+            .collect();
+        let _ = engine.ingest_live(items, UtcOffset::UTC);
+        prop_assert!(engine.items.len() <= MAX_SESSION_ITEMS);
+        prop_assert_eq!(engine.id_index.len(), engine.items.len());
+        for w in engine.items.windows(2) {
+            prop_assert!(w[0].raw.published_at_ms >= w[1].raw.published_at_ms);
+        }
+        for (idx, it) in engine.items.iter().enumerate() {
+            prop_assert_eq!(engine.id_index.get(it.wire_id.as_str()), Some(&idx));
+        }
+    }
+
+    #[test]
+    fn prop_reconcile_visible_heights_preserves_prefix_sum_and_zero_jump_scroll_delta(
+        count in 6_usize..32,
+        updates_raw in prop::collection::vec((0_usize..40, 20.0_f32..140.0_f32), 0..16),
+        first_vis_raw in 0_usize..40,
+    ) {
+        let mut engine = NewsEngine::new();
+        let theme = Theme::dark();
+        let tr = NewsTranslationController::new();
+        let cfg = NewsConfig::default();
+        let t0 = 1_750_000_000_000_i64;
+        let items: Vec<NewsItem> = (0..count)
+            .map(|i| {
+                make_news(
+                    &format!("h_{i}"),
+                    t0 + (i as i64) * 60_000,
+                    NewsKind::General,
+                    NewsSource::Telegram,
+                    None,
+                    Some(&format!("Title {i}")),
+                    &format!("Distinct body content for item {i}"),
+                )
+            })
+            .collect();
+        let _ = engine.ingest_snapshot(items, UtcOffset::UTC);
+        let _ = engine.rebuild_projection(&cfg, "", 520.0, 48.0, &tr, &theme, None, Locale::En);
+
+        let first_vis = first_vis_raw.min(engine.rows.len().saturating_sub(1));
+        let prev_first_vis_y = engine.row_offsets[first_vis];
+
+        let updates: Vec<(usize, _)> = updates_raw
+            .into_iter()
+            .filter_map(|(idx, raw_h)| {
+                let row = engine.rows.get(idx)?;
+                if matches!(row, DisplayRow::Item { .. }) {
+                    Some((idx, feed_row_metrics(true, raw_h, 34.0)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let scroll_delta = engine.reconcile_visible_heights(&updates, first_vis);
+        prop_assert!(scroll_delta.is_finite());
+
+        let new_first_vis_y = engine.row_offsets[first_vis];
+        prop_assert!(((new_first_vis_y - prev_first_vis_y) - scroll_delta).abs() < 0.01);
+
+        prop_assert_eq!(engine.row_offsets[0], 0.0);
+        for i in 0..engine.row_offsets.len().saturating_sub(1) {
+            let expected = engine.row_offsets[i] + engine.row_heights[i];
+            prop_assert!((engine.row_offsets[i + 1] - expected).abs() < 0.01);
+        }
+        let last = engine.row_offsets.len() - 1;
+        let expected_total = engine.row_offsets[last] + engine.row_heights[last];
+        prop_assert!((engine.total_height - expected_total).abs() < 0.01);
+    }
+
+    #[test]
+    fn prop_visible_window_sticky_header_and_anchor_delta_invariants(
+        count in 5_usize..45,
+        scroll_y in 0.0_f32..1_500.0_f32,
+        vp_h in 120.0_f32..600.0_f32,
+    ) {
+        let mut engine = NewsEngine::new();
+        let theme = Theme::dark();
+        let tr = NewsTranslationController::new();
+        let cfg = NewsConfig::default();
+        let t0 = 1_750_000_000_000_i64;
+
+        let items: Vec<NewsItem> = (0..count)
+            .map(|i| {
+                make_news(
+                    &format!("r_{i}"),
+                    t0 + (i as i64) * 3_600_000,
+                    NewsKind::General,
+                    NewsSource::Telegram,
+                    Some("Wire"),
+                    None,
+                    &format!("Item {i} distinctive message text"),
+                )
+            })
+            .collect();
+        let _ = engine.ingest_snapshot(items, UtcOffset::UTC);
+        let _ = engine.rebuild_projection(&cfg, "", 600.0, 48.0, &tr, &theme, None, Locale::En);
+
+        let vis = engine.visible_window(scroll_y, vp_h, 1);
+        prop_assert!(vis.start <= vis.end);
+        prop_assert!(vis.end <= engine.rows.len());
+        for idx in 0..engine.rows.len() {
+            let top = engine.row_offsets[idx];
+            let bot = top + engine.row_heights[idx];
+            if bot > scroll_y && top < scroll_y + vp_h {
+                prop_assert!(vis.contains(&idx));
+            }
+        }
+        if let Some(sticky) = engine.sticky_day_header_at(scroll_y) {
+            prop_assert!(sticky.push_y <= 0.0);
+            prop_assert!(sticky.count >= 1);
+        }
+
+        let anchor_id = format!("r_{}", count / 2);
+        let anchor_row = engine
+            .rows
+            .iter()
+            .position(|r| matches!(r, DisplayRow::Item { wire_id } if wire_id == &anchor_id))
+            .expect("anchor");
+        let prev_y = engine.row_offsets[anchor_row];
+        let _ = engine.ingest_live(
+            vec![make_news(
+                "new_below",
+                t0 - 1_000,
+                NewsKind::General,
+                NewsSource::Telegram,
+                Some("Wire"),
+                None,
+                "Below anchor",
+            )],
+            UtcOffset::UTC,
+        );
+        let delta_below = engine
+            .rebuild_projection(
+                &cfg,
+                "",
+                600.0,
+                48.0,
+                &tr,
+                &theme,
+                Some((anchor_id.as_str(), prev_y)),
+                Locale::En,
+            )
+            .expect("delta");
+        prop_assert_eq!(delta_below, 0.0);
+
+        let _ = engine.ingest_live(
+            vec![make_news(
+                "new_above",
+                t0 + (count as i64 + 2) * 3_600_000,
+                NewsKind::General,
+                NewsSource::Telegram,
+                Some("Wire"),
+                None,
+                "Above anchor",
+            )],
+            UtcOffset::UTC,
+        );
+        let delta_above = engine
+            .rebuild_projection(
+                &cfg,
+                "",
+                600.0,
+                48.0,
+                &tr,
+                &theme,
+                Some((anchor_id.as_str(), prev_y)),
+                Locale::En,
+            )
+            .expect("delta");
+        prop_assert!(delta_above > 0.0);
     }
 }
