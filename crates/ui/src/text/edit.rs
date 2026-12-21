@@ -282,13 +282,27 @@ impl ImeSession {
 }
 
 pub fn sanitize_input(raw: &str) -> String {
-    raw.chars()
-        .filter_map(|c| {
-            (c == '\t')
-                .then_some(' ')
-                .or_else(|| (!c.is_control()).then_some(c))
-        })
-        .collect()
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_cr = false;
+    for c in raw.chars() {
+        if c == '\r' {
+            out.push(' ');
+            prev_cr = true;
+        } else if c == '\n' {
+            if !prev_cr {
+                out.push(' ');
+            }
+            prev_cr = false;
+        } else {
+            prev_cr = false;
+            if c == '\t' {
+                out.push(' ');
+            } else if !c.is_control() {
+                out.push(c);
+            }
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

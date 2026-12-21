@@ -73,11 +73,13 @@ impl Separator {
             LayoutStyle::default()
                 .width_percent(1.0)
                 .height(px(1.0))
+                .flex_shrink(0.0)
                 .margin(LogicalEdges::xy(px(0.0), self.margin))
         } else {
             LayoutStyle::default()
                 .width(px(1.0))
                 .height_percent(1.0)
+                .flex_shrink(0.0)
                 .margin(LogicalEdges::xy(self.margin, px(0.0)))
         };
         ctx.mount_box(

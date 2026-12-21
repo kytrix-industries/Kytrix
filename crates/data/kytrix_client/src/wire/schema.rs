@@ -66,6 +66,7 @@ pub const MAX_FEAR_AND_GREED_SCORE_BPS: u16 = 10_000;
 pub const MAX_FEAR_AND_GREED_HISTORY_POINTS: usize = 5_000;
 pub const MAX_CNN_INDICATORS: usize = 7;
 pub const MAX_CNN_INDICATOR_POINTS: usize = 400;
+pub const MAX_WALLET_TOKEN_DECIMALS: u8 = 36;
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum WireError {
@@ -846,7 +847,50 @@ pub struct WalletSelection {
     pub created_at_ms: i64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    bitcode::Encode,
+    bitcode::Decode,
+    Serialize,
+    Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum WalletAssetKind {
+    Native,
+    Erc20,
+    Spl,
+    Internal,
+    Unknown,
+}
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    bitcode::Encode,
+    bitcode::Decode,
+    Serialize,
+    Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum WalletTxKind {
+    Transfer,
+    Swap,
+    Mint,
+    Burn,
+    Contract,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, bitcode::Encode, bitcode::Decode)]
 pub struct WalletTransfer {
     pub chain: WalletChain,
     pub event_id: String,
@@ -855,6 +899,11 @@ pub struct WalletTransfer {
     pub to_address: Option<String>,
     pub amount: String,
     pub token_symbol: String,
+    pub token_address: Option<String>,
+    pub token_decimals: Option<u8>,
+    pub asset_kind: WalletAssetKind,
+    pub tx_kind: WalletTxKind,
+    pub usd_value: Option<f64>,
     pub timestamp_ms: i64,
 }
 
@@ -1674,20 +1723,35 @@ fn validate_push_event(push: &PushEvent) -> Result<(), WireError> {
             Ok(())
         }
         PushEvent::WalletTransfer(transfer) => {
-            validate_bounded_len(&transfer.event_id, 1, MAX_EVENT_ID_LEN, "event_id")?;
-            validate_bounded_len(&transfer.tx_hash, 1, MAX_TX_HASH_LEN, "tx_hash")?;
-            validate_bounded_len(
+            validate_bounded_no_ctrl(&transfer.event_id, 1, MAX_EVENT_ID_LEN, "event_id")?;
+            validate_bounded_no_ctrl(&transfer.tx_hash, 1, MAX_TX_HASH_LEN, "tx_hash")?;
+            validate_bounded_no_ctrl(
                 &transfer.token_symbol,
                 1,
                 MAX_TOKEN_SYMBOL_LEN,
                 "token_symbol",
             )?;
-            validate_bounded_len(&transfer.amount, 1, MAX_AMOUNT_STR_LEN, "amount")?;
+            validate_bounded_no_ctrl(&transfer.amount, 1, MAX_AMOUNT_STR_LEN, "amount")?;
             if let Some(addr) = &transfer.from_address {
-                validate_bounded_len(addr, 0, MAX_WALLET_ADDRESS_LEN, "from_address")?;
+                validate_bounded_no_ctrl(addr, 0, MAX_WALLET_ADDRESS_LEN, "from_address")?;
             }
             if let Some(addr) = &transfer.to_address {
-                validate_bounded_len(addr, 0, MAX_WALLET_ADDRESS_LEN, "to_address")?;
+                validate_bounded_no_ctrl(addr, 0, MAX_WALLET_ADDRESS_LEN, "to_address")?;
+            }
+            if let Some(addr) = &transfer.token_address {
+                validate_bounded_no_ctrl(addr, 1, MAX_WALLET_ADDRESS_LEN, "token_address")?;
+            }
+            if transfer
+                .token_decimals
+                .is_some_and(|d| d > MAX_WALLET_TOKEN_DECIMALS)
+            {
+                return Err(WireError::LimitExceeded("token_decimals"));
+            }
+            if transfer
+                .usd_value
+                .is_some_and(|v| !(v.is_finite() && v >= 0.0))
+            {
+                return Err(WireError::InvalidField("usd_value"));
             }
             if transfer.timestamp_ms <= 0 {
                 return Err(WireError::InvalidField("timestamp_ms"));

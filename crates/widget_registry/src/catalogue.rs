@@ -22,8 +22,7 @@ pub fn build_registry() -> Result<WidgetRegistry, WidgetRegistryError> {
     registry.register_widget::<widget_prediction_market::widget::PredictionMarketWidget>()?;
     registry.register_widget::<widget_economic_calendar::widget::EconomicCalendarWidget>()?;
 
-    registry.register_widget::<widget_ethereum_wallet::widget::EthereumWalletWidget>()?;
-    registry.register_widget::<widget_solana_wallet::widget::SolanaWalletWidget>()?;
+    registry.register_widget::<widget_crypto_wallets::widget::CryptoWalletsWidget>()?;
     registry.register_widget::<widget_hyperliquid_wallet::widget::HyperliquidWalletWidget>()?;
 
     registry.register_widget::<widget_news::widget::NewsWidget>()?;

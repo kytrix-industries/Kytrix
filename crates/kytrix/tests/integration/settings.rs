@@ -1241,6 +1241,10 @@ fn settings_general_nav_order_and_appearance_sound_separation() {
             "audio.cue.liq_long_whale",
             "audio.cue.calendar_pre_release",
             "audio.cue.calendar_live_release",
+            "audio.cue.wallet_in",
+            "audio.cue.wallet_out",
+            "audio.cue.wallet_in_whale",
+            "audio.cue.wallet_out_whale",
         ] {
             let forbidden = tr.text(forbidden_key);
             assert!(
@@ -1278,6 +1282,7 @@ fn settings_general_nav_order_and_appearance_sound_separation() {
             "widget.names.news",
             "widget.names.liquidations",
             "widget.names.economic_calendar",
+            "widget.names.crypto_wallets",
             "audio.cue.news_alert",
             "audio.cue.liq_short",
             "audio.cue.liq_long",
@@ -1285,6 +1290,10 @@ fn settings_general_nav_order_and_appearance_sound_separation() {
             "audio.cue.liq_long_whale",
             "audio.cue.calendar_pre_release",
             "audio.cue.calendar_live_release",
+            "audio.cue.wallet_in",
+            "audio.cue.wallet_out",
+            "audio.cue.wallet_in_whale",
+            "audio.cue.wallet_out_whale",
         ] {
             let expected = tr.text(expected_key);
             assert!(
@@ -1390,6 +1399,7 @@ fn audio_settings_controls_volume_preview_commit_and_mute() {
         "widget.names.news",
         "widget.names.liquidations",
         "widget.names.economic_calendar",
+        "widget.names.crypto_wallets",
         "widget.names.x_feed",
         "audio.cue.news_alert",
         "audio.cue.liq_short",
@@ -1398,6 +1408,10 @@ fn audio_settings_controls_volume_preview_commit_and_mute() {
         "audio.cue.liq_long_whale",
         "audio.cue.calendar_pre_release",
         "audio.cue.calendar_live_release",
+        "audio.cue.wallet_in",
+        "audio.cue.wallet_out",
+        "audio.cue.wallet_in_whale",
+        "audio.cue.wallet_out_whale",
         "audio.cue.x_feed_post",
         "audio.cue.x_feed_priority",
     ] {

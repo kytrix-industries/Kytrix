@@ -29,6 +29,10 @@ use widget::{
         WorkspacesDocument,
     },
 };
+use widget_crypto_wallets::sound::{
+    CRYPTO_WALLETS_SOUND_CUES, CUE_WALLET_IN, CUE_WALLET_IN_WHALE, CUE_WALLET_OUT,
+    CUE_WALLET_OUT_WHALE, PRESET_DESK_CHAT, PRESET_VAULT_SEAL, PRESET_WIRE_FLASH, PRESET_WIRE_PING,
+};
 use widget_economic_calendar::sound::{
     CUE_CALENDAR_LIVE_RELEASE, CUE_CALENDAR_PRE_RELEASE, ECONOMIC_CALENDAR_SOUND_CUES,
 };
@@ -52,9 +56,9 @@ const PERPETUAL_METRICS_IDS: [&str; 5] = [
 ];
 
 #[test]
-fn catalogue_registers_all_23_active_widgets_and_matches_crates_on_disk() {
+fn catalogue_registers_all_22_active_widgets_and_matches_crates_on_disk() {
     let registry = build_registry().expect("catalogue builds cleanly");
-    assert_eq!(registry.len(), 23);
+    assert_eq!(registry.len(), 22);
     assert!(
         registry
             .get(&WidgetId::new_static("kytrix.empty"))
@@ -110,13 +114,13 @@ fn catalogue_registers_all_23_active_widgets_and_matches_crates_on_disk() {
 
     assert_eq!(tabbed_count, 9);
     assert_eq!(publish_only_count, 1);
-    assert_eq!(none_count, 13);
-    assert_eq!(registered_crates.len(), 19);
+    assert_eq!(none_count, 12);
+    assert_eq!(registered_crates.len(), 18);
 
     assert_eq!(registry.by_category(WidgetCategory::Market).len(), 6);
     assert_eq!(registry.by_category(WidgetCategory::Derivatives).len(), 5);
     assert_eq!(registry.by_category(WidgetCategory::Macro).len(), 5);
-    assert_eq!(registry.by_category(WidgetCategory::Wallets).len(), 3);
+    assert_eq!(registry.by_category(WidgetCategory::Wallets).len(), 2);
     assert_eq!(registry.by_category(WidgetCategory::Intelligence).len(), 4);
 
     let widgets_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -139,13 +143,13 @@ fn catalogue_registers_all_23_active_widgets_and_matches_crates_on_disk() {
 }
 
 #[test]
-fn default_config_codec_round_trips_for_all_23_registered_widgets() {
+fn default_config_codec_round_trips_for_all_22_registered_widgets() {
     let ids: Vec<WidgetId> = build_registry()
         .expect("catalogue")
         .iter()
         .map(|reg| reg.descriptor().id.clone())
         .collect();
-    assert_eq!(ids.len(), 23);
+    assert_eq!(ids.len(), 22);
 
     for id in ids {
         let registry = build_registry().expect("catalogue");
@@ -241,13 +245,13 @@ fn every_registered_widget_translates_in_all_embedded_languages() {
 }
 
 #[test]
-fn all_23_widgets_mount_render_switch_theme_and_locale_and_settle_idle_headlessly() {
+fn all_22_widgets_mount_render_switch_theme_and_locale_and_settle_idle_headlessly() {
     let ids: Vec<WidgetId> = build_registry()
         .expect("catalogue")
         .iter()
         .map(|reg| reg.descriptor().id.clone())
         .collect();
-    assert_eq!(ids.len(), 23);
+    assert_eq!(ids.len(), 22);
 
     for id in ids {
         let registry = build_registry().expect("catalogue");
@@ -334,7 +338,7 @@ fn plain_widgets_omit_default_chrome_title_and_split_headers_preserve_left_right
             (desc.id.clone(), desc.display_name_key)
         })
         .collect();
-    assert_eq!(plain_entries.len(), 13);
+    assert_eq!(plain_entries.len(), 12);
 
     let collect_subtree_texts = |w: &ui::app::Window, root: ui::tree::NodeId| -> Vec<String> {
         let mut out = Vec::new();
@@ -489,7 +493,7 @@ fn quad_real_workspace() -> (WorkspacesDocument, PaneId, PaneId) {
 }
 
 #[test]
-fn all_23_real_widgets_gallery_transform_sections_two_column_geometry_and_commit() {
+fn all_22_real_widgets_gallery_transform_sections_two_column_geometry_and_commit() {
     let (doc, tl, br) = quad_real_workspace();
     let mut h = WidgetHarness::for_workspace(
         i18n_locales::catalog::embedded(),
@@ -517,8 +521,8 @@ fn all_23_real_widgets_gallery_transform_sections_two_column_geometry_and_commit
     h.pump_frames(18, 20.0);
     let open = h.manager.gallery_state(&h.registry);
     assert_eq!(open.phase, GalleryPhase::Open);
-    assert_eq!(open.visible_widget_count, 23);
-    assert_eq!(open.total_widget_count, 23);
+    assert_eq!(open.visible_widget_count, 22);
+    assert_eq!(open.total_widget_count, 22);
     h.pump_until_idle(10);
     assert_no_visible_text_overlap(h.window());
     assert_has_a11y_role(h.window(), accesskit::Role::ScrollView, "Widget Gallery");
@@ -562,7 +566,7 @@ fn all_23_real_widgets_gallery_transform_sections_two_column_geometry_and_commit
         ("Market & Execution (6)", 6usize),
         ("Perpetual & Derivatives Analytics (5)", 5),
         ("Macro, Sentiment & Flows (5)", 5),
-        ("On-Chain Wallets (3)", 3),
+        ("On-Chain Wallets (2)", 2),
         ("Intelligence & Live Feeds (4)", 4),
     ];
     for (pill_label, expected) in shelf_checks {
@@ -574,11 +578,11 @@ fn all_23_real_widgets_gallery_transform_sections_two_column_geometry_and_commit
             "pill {pill_label} count mismatch"
         );
     }
-    h.click_a11y(accesskit::Role::Button, "All (23)");
+    h.click_a11y(accesskit::Role::Button, "All (22)");
     h.pump_frames(2, 16.0);
     assert_eq!(
         h.manager.gallery_state(&h.registry).visible_widget_count,
-        23
+        22
     );
 
     h.click_a11y(
@@ -592,7 +596,7 @@ fn all_23_real_widgets_gallery_transform_sections_two_column_geometry_and_commit
     h.pump_frames(2, 16.0);
     assert_eq!(
         h.manager.gallery_state(&h.registry).visible_widget_count,
-        23
+        22
     );
 
     let en_open = h.readback();
@@ -725,6 +729,25 @@ fn alerting_widgets_expose_expected_sound_cues_with_valid_presets_and_translatio
     assert_eq!(x_feed_desc.sound_cues[1].default_preset, DEFAULT_PRESET);
     assert_eq!(x_feed_desc.sound_cues[1].priority, AudioPriority::High);
 
+    let cw_desc = registry
+        .get_by_str("kytrix.crypto_wallets")
+        .expect("crypto_wallets widget registered")
+        .descriptor();
+    assert_eq!(cw_desc.sound_cues, CRYPTO_WALLETS_SOUND_CUES);
+    assert_eq!(cw_desc.sound_cues.len(), 4);
+    assert_eq!(cw_desc.sound_cues[0].cue_id, CUE_WALLET_IN);
+    assert_eq!(cw_desc.sound_cues[0].default_preset, PRESET_WIRE_PING);
+    assert_eq!(cw_desc.sound_cues[0].priority, AudioPriority::Normal);
+    assert_eq!(cw_desc.sound_cues[1].cue_id, CUE_WALLET_OUT);
+    assert_eq!(cw_desc.sound_cues[1].default_preset, PRESET_DESK_CHAT);
+    assert_eq!(cw_desc.sound_cues[1].priority, AudioPriority::Normal);
+    assert_eq!(cw_desc.sound_cues[2].cue_id, CUE_WALLET_IN_WHALE);
+    assert_eq!(cw_desc.sound_cues[2].default_preset, PRESET_WIRE_FLASH);
+    assert_eq!(cw_desc.sound_cues[2].priority, AudioPriority::High);
+    assert_eq!(cw_desc.sound_cues[3].cue_id, CUE_WALLET_OUT_WHALE);
+    assert_eq!(cw_desc.sound_cues[3].default_preset, PRESET_VAULT_SEAL);
+    assert_eq!(cw_desc.sound_cues[3].priority, AudioPriority::High);
+
     let mut cue_count = 0usize;
     for reg in registry.iter() {
         let desc = reg.descriptor();
@@ -749,5 +772,5 @@ fn alerting_widgets_expose_expected_sound_cues_with_valid_presets_and_translatio
             }
         }
     }
-    assert_eq!(cue_count, 14);
+    assert_eq!(cue_count, 18);
 }

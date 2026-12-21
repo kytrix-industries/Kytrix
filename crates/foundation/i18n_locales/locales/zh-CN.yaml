@@ -487,26 +487,23 @@ error:
     stream_unavailable: 成交量热力图数据流不可用
     timeout: 成交量热力图请求在 %{seconds} 秒后超时
     too_many_tickers: '%{route} 返回了 %{count} 条 ticker，超过热力图可用的 %{limit} 条上限'
-  ethereum_wallet:
-    account_changed: Ethereum 钱包账户会话已变更
-    closed: Ethereum 钱包账户会话已关闭
-    invalid_response: Ethereum 钱包 API 返回了无效数据
-    network: Ethereum 钱包 API 请求失败：%{detail}
-    not_ready: Ethereum 钱包监控尚未就绪
-    protocol: Ethereum 钱包 API 协议错误：%{detail}
-    response_too_large: Ethereum 钱包 API 响应过大
-    server: Ethereum 钱包 API 返回 HTTP %{status}
-    timeout: Ethereum 钱包 API 请求超时
-  solana_wallet:
-    account_changed: Solana 钱包账户会话已变更
-    closed: Solana 钱包账户会话已关闭
-    invalid_response: Solana 钱包 API 返回了无效数据
-    network: Solana 钱包 API 请求失败：%{detail}
-    not_ready: Solana 钱包监控尚未就绪
-    protocol: Solana 钱包 API 协议错误：%{detail}
-    response_too_large: Solana 钱包 API 响应过大
-    server: Solana 钱包 API 返回 HTTP %{status}
-    timeout: Solana 钱包 API 请求超时
+  crypto_wallets:
+    account_changed: 钱包 API 账户会话已变更
+    authentication_failed: 登录状态已失效，请重新登录
+    closed: 钱包 API 账户会话已关闭
+    conflict: 该钱包地址已在监控列表中
+    invalid_address: 钱包地址无效
+    invalid_response: 钱包 API 返回了无效数据
+    load_failed: 无法加载监控钱包地址
+    network: 钱包 API 请求失败：%{detail}
+    not_found: 未找到该钱包地址
+    not_ready: 钱包监控尚未就绪
+    protocol: 钱包 API 协议错误：%{detail}
+    quota_exceeded: 当前链的钱包监控额度已满
+    response_too_large: 钱包 API 响应过大
+    server: 钱包 API 返回 HTTP %{status}
+    timeout: 钱包 API 请求超时
+    unavailable: 钱包监控尚未配置或暂不可用
   watchlist:
     capacity: 自选列表最多只能关注 %{maximum} 个标的
     duplicate_entry: 该标的已在自选列表中
@@ -1686,8 +1683,8 @@ widget:
   descriptions:
     candlestick: 多资产、跨市场覆盖的强大图表
     crypto_etf: BTC/ETH/SOL/HYPE 现货 ETF 的每日净流向
+    crypto_wallets: 实时监控 Ethereum 与 Solana 钱包链上动态
     economic_calendar: 宏观经济与财经事件日历
-    ethereum_wallet: 监控 Ethereum 钱包活动
     fear_and_greed: 加密货币 (CMC) 与美股 (CNN) 双市场恐惧贪婪情绪指数
     hyperliquid_wallet: 监控 Hyperliquid 钱包活动
     liquidations: Binance 与 OKX 的实时强平订单
@@ -1700,7 +1697,6 @@ widget:
     pentagon_pizza_index: 五角大楼附近6家知名披萨店的订购趋势
     prediction_market: Polymarket、Kalshi 与 Hyperliquid 的预测市场行情数据
     shipping_chokepoints: 战略航运咽喉要道的实时 AIS 船舶位置
-    solana_wallet: 监控 Solana 钱包活动
     taker_volume: 永续合约主动买入与卖出量
     top_trader_account_ratio: 大户账户的多空比
     top_trader_position_ratio: 大户持仓的多空比
@@ -1710,9 +1706,9 @@ widget:
   names:
     candlestick: K线图
     crypto_etf: 加密货币 ETF 资金流
+    crypto_wallets: 加密货币钱包
     economic_calendar: 财经日历
     empty: 空白
-    ethereum_wallet: Ethereum 钱包
     fear_and_greed: 恐惧贪婪指数
     hyperliquid_wallet: Hyperliquid 钱包
     liquidations: 强平订单
@@ -1725,7 +1721,6 @@ widget:
     pentagon_pizza_index: 五角大楼披萨指数
     prediction_market: 预测市场
     shipping_chokepoints: 全球关键航道
-    solana_wallet: Solana 钱包
     taker_volume: 主动买卖量
     top_trader_account_ratio: 大户账户多空比
     top_trader_position_ratio: 大户持仓多空比
@@ -2012,54 +2007,114 @@ widget:
     choose_venue: 选择市场
     refresh_now: 立即刷新成交量热力图
     select_markets_prompt: 请至少选择一个市场
-  ethereum_wallet:
-    add_address: 添加钱包地址
+  crypto_wallets:
+    active_filters_badge: '筛选 (%{count})'
+    add_addresses: 添加钱包
     add_success: 钱包地址添加成功
-    address_placeholder: Ethereum 地址
-    authentication_failed: 登录状态已失效，请重新登录
-    conflict: 地址已存在或当前额度已满
-    delete_address: 删除当前钱包
-    dialog_title: 监控 Ethereum 地址
+    alias_placeholder: 可选别名
+    alias_save: 保存
+    all_chains: 全部
+    asset_erc20: ERC-20
+    asset_internal: 内部转账
+    asset_kind_label: 资产类型
+    asset_native: 原生代币
+    asset_spl: SPL
+    asset_unknown: 未知
+    badge_large: 大额
+    badge_whale: 巨鲸
+    batch_summary: '已添加 %{added}，跳过 %{skipped}，无效 %{invalid}'
+    chain_eth: ETH
+    chain_sol: SOL
+    copied_toast: 已复制到剪贴板
+    ctx_add_counterparty: 添加对端地址到监控
+    ctx_clear_filters: 清除全部筛选
+    ctx_copy_from: 复制转出地址
+    ctx_copy_to: 复制接收地址
+    ctx_copy_token: 复制代币合约
+    ctx_copy_tx: 复制交易哈希
+    ctx_filter_address: 按该地址筛选
+    ctx_filter_token: '仅看 %{symbol}'
+    ctx_open_token: '在 %{explorer} 查看代币'
+    ctx_open_tx: '在 %{explorer} 打开交易'
+    ctx_set_alias: 设置钱包别名
+    delete_address: 删除钱包
+    detected_eth: ETH
+    detected_sol: SOL
+    dialog_title: 管理监控钱包
+    dir_all: 全部
+    dir_in: 转入
+    dir_out: 转出
+    dir_self: 自转
+    dominance_meter: 流入与流出金额占比
     empty_addresses: <p align="center">暂无监控钱包地址</p>
-    from: 从
-    inconsistent_selections: 服务端确认的钱包地址无法并入当前地址列表
-    invalid_address: Ethereum 钱包地址无效
-    load_failed: 无法加载钱包地址
-    loading_addresses: 正在加载钱包地址
-    logged_out: <p align="center">需要注册/登陆后才可以使用</p>
-    manage: 管理监控钱包地址
-    monitored_addresses: '已选择地址：%{current}/%{limit}'
-    not_found: 未找到该 Ethereum 钱包地址
-    refresh: 刷新钱包地址
+    eth_explorer: Ethereum 浏览器
+    explorer_arkham: Arkham
+    explorer_birdeye: Birdeye
+    explorer_blockscout: Blockscout
+    explorer_debank: DeBank
+    explorer_etherscan: Etherscan
+    explorer_gmgn: GMGN
+    explorer_solscan: Solscan
+    filter_button: 筛选
+    from: 转出方
+    hide_dust_spam: 隐藏粉尘与垃圾空投 (<$1)
+    invalid_line: '第 %{line} 行：无效地址'
+    jump_to_latest: '回到最新 (+%{count})'
+    large_usd: 大额标记阈值 (USD)
+    loading_addresses: 正在加载钱包地址…
+    logged_out: <p align="center">需要注册或登录后才可以使用该功能。</p>
+    manage_wallets: 管理钱包
+    min_audio_usd: 声音触发阈值 (USD)
+    min_toast_usd: 弹窗触发阈值 (USD)
+    min_usd_100: $100+
+    min_usd_100k: $100K+
+    min_usd_10k: $10K+
+    min_usd_1k: $1K+
+    min_usd_1m: $1M+
+    min_usd_all: 全部
+    min_usd_label: 最小金额
+    no_matching_transfers: 暂无符合筛选条件的链上转账
+    partial_chain_unavailable: '%{chain} 监控当前不可用'
+    paste_placeholder: 粘贴 Ethereum (0x...) 或 Solana 地址（支持多行或逗号分隔）
+    quota_eth: 'ETH：%{current}/%{limit}'
+    quota_sol: 'SOL：%{current}/%{limit}'
+    reset_filters: 重置全部
     scroll_transfers: 垂直滚动钱包转账
+    search_placeholder: 搜索哈希、地址、代币… (Ctrl+F)
+    sol_explorer: Solana 浏览器
+    sound_alerts: 声音提醒
     stream_unavailable: 钱包转账推送未连接
-    to: 至
-    transfer: '%{amount} 转账，时间 %{time}'
-    unavailable: Ethereum 钱包监控尚未配置或暂不可用
-  solana_wallet:
-    add_address: 添加钱包地址
-    add_success: 钱包地址添加成功
-    address_placeholder: Solana 地址
-    authentication_failed: 登录状态已失效，请重新登录
-    conflict: 地址已存在或当前额度已满
-    delete_address: 删除当前钱包
-    dialog_title: 监控 Solana 地址
-    empty_addresses: <p align="center">暂无监控钱包地址</p>
-    from: 从
-    inconsistent_selections: 服务端确认的钱包地址无法并入当前地址列表
-    invalid_address: Solana 钱包地址无效
-    load_failed: 无法加载钱包地址
-    loading_addresses: 正在加载钱包地址
-    logged_out: <p align="center">需要注册/登陆后才可以使用</p>
-    manage: 管理监控钱包地址
-    monitored_addresses: '已选择地址：%{current}/%{limit}'
-    not_found: 未找到该 Solana 钱包地址
-    refresh: 刷新钱包地址
-    scroll_transfers: 垂直滚动钱包转账
-    stream_unavailable: 钱包转账推送未连接
-    to: 至
-    transfer: '%{amount} 转账，时间 %{time}'
-    unavailable: Solana 钱包监控尚未配置或暂不可用
+    summary_in: '流入 %{value}'
+    summary_net: '净流 %{value}'
+    summary_out: '流出 %{value}'
+    summary_txs: '%{count} 笔'
+    summary_whales: '%{count} 巨鲸'
+    to: 接收方
+    toast_alerts: 弹窗通知
+    toast_batch_detail: '%{lead} · %{count} 笔转账'
+    toast_batch_title: '%{count} 笔大额/巨鲸链上转账'
+    token: 代币
+    token_filter_label: 代币
+    transfer_a11y: '%{amount} %{symbol} 转账，时间 %{time}'
+    tx_burn: 销毁
+    tx_contract: 合约调用
+    tx_hash: 交易哈希
+    tx_kind_label: 交易类型
+    tx_mint: 铸造
+    tx_swap: 兑换
+    tx_transfer: 转账
+    tx_unknown: 未知
+    unavailable: 钱包监控尚未配置或暂不可用
+    unit_price: 参考单价
+    unpriced: 暂无报价
+    usd_value: 美元估值
+    view_plans: 查看订阅方案
+    wallet_filter_label: 钱包
+    whale_usd: 巨鲸标记阈值 (USD)
+    window_15m: 15m
+    window_1h: 1h
+    window_24h: 24h
+    window_4h: 4h
   tab:
     new: 新标签页
   watchlist:
@@ -2679,5 +2734,9 @@ audio:
     liq_short_whale: 巨鲸爆空
     news_alert: 快讯提醒
     news_priority: 重点快讯提醒
+    wallet_in: 钱包转入
+    wallet_in_whale: 巨鲸转入
+    wallet_out: 钱包转出
+    wallet_out_whale: 巨鲸转出
     x_feed_post: 普通新动态
     x_feed_priority: 高优 VIP/关键词动态

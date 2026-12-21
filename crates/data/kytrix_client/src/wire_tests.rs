@@ -25,17 +25,17 @@ use crate::wire::{
         MAX_SHIPPING_HEADING_DEG, MAX_SHIPPING_POSITIONS, MAX_SHIPPING_REMOVED, MAX_SHIPPING_SHIPS,
         MAX_SUBSCRIPTION_TOPICS, MAX_TOKEN_SYMBOL_LEN, MAX_TOPIC_CODE_LEN, MAX_TX_HASH_LEN,
         MAX_URL_LEN, MAX_USER_ID_LEN, MAX_WALLET_ADDRESS_LEN, MAX_WALLET_SELECTIONS,
-        MAX_X_DESCRIPTION_LEN, MAX_X_MEDIA_DIMENSION, MAX_X_MEDIA_ITEMS, MAX_X_MEDIA_PIXELS,
-        MAX_X_POSTS, MAX_X_POSTS_LIMIT, MAX_X_PROFILES, MAX_X_SEARCH_QUERY_LEN, MAX_X_SELECTIONS,
-        MAX_X_TEXT_SEGMENTS, MAX_X_USERNAME_LEN, MarketIndexCategory, MarketIndexDefinition,
-        MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, NewsSource,
-        OAuthProvider, PentagonPizzaIndexSnapshot, PlanCode, PlanFeatures, PushEvent,
-        RejectedTopic, ResponsePayload, ServerFrame, SessionState, ShippingArea, ShippingPosition,
-        ShippingShip, ShippingUpdate, Topic, UsStocksFearAndGreedSeries, WalletChain,
-        WalletSelection, WalletTransfer, WireError, XFeedEvent, XMedia, XPost, XPostContent,
-        XPostReference, XPostsBatch, XRepostedPost, XSelection, XSelectionStatus, XTextSegment,
-        XUserProfile, is_valid_calendar_date, validate_fear_and_greed_snapshot,
-        validate_server_frame_bounds,
+        MAX_WALLET_TOKEN_DECIMALS, MAX_X_DESCRIPTION_LEN, MAX_X_MEDIA_DIMENSION, MAX_X_MEDIA_ITEMS,
+        MAX_X_MEDIA_PIXELS, MAX_X_POSTS, MAX_X_POSTS_LIMIT, MAX_X_PROFILES, MAX_X_SEARCH_QUERY_LEN,
+        MAX_X_SELECTIONS, MAX_X_TEXT_SEGMENTS, MAX_X_USERNAME_LEN, MarketIndexCategory,
+        MarketIndexDefinition, MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem,
+        NewsKind, NewsSource, OAuthProvider, PentagonPizzaIndexSnapshot, PlanCode, PlanFeatures,
+        PushEvent, RejectedTopic, ResponsePayload, ServerFrame, SessionState, ShippingArea,
+        ShippingPosition, ShippingShip, ShippingUpdate, Topic, UsStocksFearAndGreedSeries,
+        WalletAssetKind, WalletChain, WalletSelection, WalletTransfer, WalletTxKind, WireError,
+        XFeedEvent, XMedia, XPost, XPostContent, XPostReference, XPostsBatch, XRepostedPost,
+        XSelection, XSelectionStatus, XTextSegment, XUserProfile, is_valid_calendar_date,
+        validate_fear_and_greed_snapshot, validate_server_frame_bounds,
     },
 };
 
@@ -1921,6 +1921,11 @@ fn push_event_bounds_cover_all_ten_domains() {
                 to_address: None,
                 amount: "1".to_owned(),
                 token_symbol: "USDC".to_owned(),
+                token_address: None,
+                token_decimals: Some(6),
+                asset_kind: WalletAssetKind::Erc20,
+                tx_kind: WalletTxKind::Transfer,
+                usd_value: Some(1.0),
                 timestamp_ms: 1,
             }
         ))),
@@ -1936,6 +1941,11 @@ fn push_event_bounds_cover_all_ten_domains() {
                 to_address: None,
                 amount: "1".to_owned(),
                 token_symbol: "USDC".to_owned(),
+                token_address: None,
+                token_decimals: Some(6),
+                asset_kind: WalletAssetKind::Erc20,
+                tx_kind: WalletTxKind::Transfer,
+                usd_value: Some(1.0),
                 timestamp_ms: 1,
             }
         ))),
@@ -1951,6 +1961,11 @@ fn push_event_bounds_cover_all_ten_domains() {
                 to_address: None,
                 amount: "1".to_owned(),
                 token_symbol: "T".repeat(MAX_TOKEN_SYMBOL_LEN + 1),
+                token_address: None,
+                token_decimals: Some(6),
+                asset_kind: WalletAssetKind::Erc20,
+                tx_kind: WalletTxKind::Transfer,
+                usd_value: Some(1.0),
                 timestamp_ms: 1,
             }
         ))),
@@ -1966,6 +1981,11 @@ fn push_event_bounds_cover_all_ten_domains() {
                 to_address: None,
                 amount: "9".repeat(MAX_AMOUNT_STR_LEN + 1),
                 token_symbol: "USDC".to_owned(),
+                token_address: None,
+                token_decimals: Some(6),
+                asset_kind: WalletAssetKind::Erc20,
+                tx_kind: WalletTxKind::Transfer,
+                usd_value: Some(1.0),
                 timestamp_ms: 1,
             }
         ))),
@@ -2399,6 +2419,11 @@ fn push_event_bounds_cover_all_ten_domains() {
                 to_address: None,
                 amount: "1".to_owned(),
                 token_symbol: "USDC".to_owned(),
+                token_address: None,
+                token_decimals: None,
+                asset_kind: WalletAssetKind::Erc20,
+                tx_kind: WalletTxKind::Transfer,
+                usd_value: None,
                 timestamp_ms: 1,
             }
         ))),
@@ -2414,6 +2439,11 @@ fn push_event_bounds_cover_all_ten_domains() {
                 to_address: Some("b".repeat(MAX_WALLET_ADDRESS_LEN + 1)),
                 amount: "1".to_owned(),
                 token_symbol: "USDC".to_owned(),
+                token_address: None,
+                token_decimals: None,
+                asset_kind: WalletAssetKind::Erc20,
+                tx_kind: WalletTxKind::Transfer,
+                usd_value: None,
                 timestamp_ms: 1,
             }
         ))),
@@ -2429,6 +2459,133 @@ fn push_event_bounds_cover_all_ten_domains() {
                 to_address: None,
                 amount: "1".to_owned(),
                 token_symbol: "USDC".to_owned(),
+                token_address: Some(String::new()),
+                token_decimals: None,
+                asset_kind: WalletAssetKind::Erc20,
+                tx_kind: WalletTxKind::Transfer,
+                usd_value: None,
+                timestamp_ms: 1,
+            }
+        ))),
+        Err(WireError::InvalidField("token_address"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::WalletTransfer(
+            WalletTransfer {
+                chain: WalletChain::Ethereum,
+                event_id: "e".to_owned(),
+                tx_hash: "0x1".to_owned(),
+                from_address: None,
+                to_address: None,
+                amount: "1".to_owned(),
+                token_symbol: "USDC".to_owned(),
+                token_address: Some("0x123\n".to_owned()),
+                token_decimals: None,
+                asset_kind: WalletAssetKind::Erc20,
+                tx_kind: WalletTxKind::Transfer,
+                usd_value: None,
+                timestamp_ms: 1,
+            }
+        ))),
+        Err(WireError::InvalidField("token_address"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::WalletTransfer(
+            WalletTransfer {
+                chain: WalletChain::Ethereum,
+                event_id: "e".to_owned(),
+                tx_hash: "0x1".to_owned(),
+                from_address: None,
+                to_address: None,
+                amount: "1".to_owned(),
+                token_symbol: "USDC".to_owned(),
+                token_address: Some("c".repeat(MAX_WALLET_ADDRESS_LEN + 1)),
+                token_decimals: None,
+                asset_kind: WalletAssetKind::Erc20,
+                tx_kind: WalletTxKind::Transfer,
+                usd_value: None,
+                timestamp_ms: 1,
+            }
+        ))),
+        Err(WireError::LimitExceeded("token_address"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::WalletTransfer(
+            WalletTransfer {
+                chain: WalletChain::Ethereum,
+                event_id: "e".to_owned(),
+                tx_hash: "0x1".to_owned(),
+                from_address: None,
+                to_address: None,
+                amount: "1".to_owned(),
+                token_symbol: "USDC".to_owned(),
+                token_address: Some("0x1".to_owned()),
+                token_decimals: Some(MAX_WALLET_TOKEN_DECIMALS + 1),
+                asset_kind: WalletAssetKind::Erc20,
+                tx_kind: WalletTxKind::Transfer,
+                usd_value: None,
+                timestamp_ms: 1,
+            }
+        ))),
+        Err(WireError::LimitExceeded("token_decimals"))
+    );
+    for bad_usd in [-0.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(
+            validate_server_frame_bounds(&ServerFrame::Push(PushEvent::WalletTransfer(
+                WalletTransfer {
+                    chain: WalletChain::Ethereum,
+                    event_id: "e".to_owned(),
+                    tx_hash: "0x1".to_owned(),
+                    from_address: None,
+                    to_address: None,
+                    amount: "1".to_owned(),
+                    token_symbol: "USDC".to_owned(),
+                    token_address: Some("0x1".to_owned()),
+                    token_decimals: Some(MAX_WALLET_TOKEN_DECIMALS),
+                    asset_kind: WalletAssetKind::Erc20,
+                    tx_kind: WalletTxKind::Transfer,
+                    usd_value: Some(bad_usd),
+                    timestamp_ms: 1,
+                }
+            ))),
+            Err(WireError::InvalidField("usd_value"))
+        );
+    }
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::WalletTransfer(
+            WalletTransfer {
+                chain: WalletChain::Ethereum,
+                event_id: "e\x07".to_owned(),
+                tx_hash: "0x1".to_owned(),
+                from_address: None,
+                to_address: None,
+                amount: "1".to_owned(),
+                token_symbol: "USDC".to_owned(),
+                token_address: None,
+                token_decimals: None,
+                asset_kind: WalletAssetKind::Native,
+                tx_kind: WalletTxKind::Transfer,
+                usd_value: Some(0.0),
+                timestamp_ms: 1,
+            }
+        ))),
+        Err(WireError::InvalidField("event_id"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::WalletTransfer(
+            WalletTransfer {
+                chain: WalletChain::Ethereum,
+                event_id: "e".to_owned(),
+                tx_hash: "0x1".to_owned(),
+                from_address: None,
+                to_address: None,
+                amount: "1".to_owned(),
+                token_symbol: "USDC".to_owned(),
+                token_address: None,
+                token_decimals: None,
+                asset_kind: WalletAssetKind::Unknown,
+                tx_kind: WalletTxKind::Contract,
+                usd_value: Some(0.0),
                 timestamp_ms: 0,
             }
         ))),
@@ -2783,6 +2940,11 @@ fn push_event_bounds_cover_all_ten_domains() {
         to_address: Some("t".to_owned()),
         amount: "1".to_owned(),
         token_symbol: "ETH".to_owned(),
+        token_address: Some("0xa0b8".to_owned()),
+        token_decimals: Some(18),
+        asset_kind: WalletAssetKind::Erc20,
+        tx_kind: WalletTxKind::Swap,
+        usd_value: Some(42.5),
         timestamp_ms: 1,
     });
     assert_truncated_prefixes(&valid_profile());
@@ -2821,6 +2983,8 @@ fn push_event_bounds_cover_all_ten_domains() {
     assert!(buf.decode::<PlanCode>(&[]).is_err());
     assert!(buf.decode::<OAuthProvider>(&[]).is_err());
     assert!(buf.decode::<WalletChain>(&[]).is_err());
+    assert!(buf.decode::<WalletAssetKind>(&[]).is_err());
+    assert!(buf.decode::<WalletTxKind>(&[]).is_err());
     assert!(buf.decode::<Topic>(&[]).is_err());
     assert!(buf.decode::<ErrorCode>(&[]).is_err());
     assert!(buf.decode::<DisconnectReason>(&[]).is_err());
@@ -2954,6 +3118,187 @@ proptest! {
         let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
         let expected = (1970..=2100).contains(&year) && (day == 28 || (day == 29 && is_leap));
         prop_assert_eq!(is_valid_calendar_date(feb), expected);
+    }
+
+    #[test]
+    fn wallet_transfer_bounds_match_contract(
+        decimals in proptest::option::of(0u8..=60u8),
+        usd_opt in proptest::option::of(-100.0f64..1_000_000.0f64),
+        token_addr in proptest::option::of("[a-zA-Z0-9]{0,140}"),
+    ) {
+        let frame = ServerFrame::Push(PushEvent::WalletTransfer(WalletTransfer {
+            chain: WalletChain::Ethereum,
+            event_id: "evt-prop".to_owned(),
+            tx_hash: "0xprop".to_owned(),
+            from_address: None,
+            to_address: None,
+            amount: "1.0".to_owned(),
+            token_symbol: "ETH".to_owned(),
+            token_address: token_addr.clone(),
+            token_decimals: decimals,
+            asset_kind: WalletAssetKind::Erc20,
+            tx_kind: WalletTxKind::Swap,
+            usd_value: usd_opt,
+            timestamp_ms: 1_750_000_000_000,
+        }));
+        let valid_addr = token_addr
+            .as_deref()
+            .is_none_or(|a| (1..=MAX_WALLET_ADDRESS_LEN).contains(&a.len()));
+        let valid_dec = decimals.is_none_or(|d| d <= MAX_WALLET_TOKEN_DECIMALS);
+        let valid_usd = usd_opt.is_none_or(|v| v.is_finite() && v >= 0.0);
+        prop_assert_eq!(
+            validate_server_frame_bounds(&frame).is_ok(),
+            valid_addr && valid_dec && valid_usd
+        );
+    }
+}
+
+#[test]
+fn wallet_transfer_wire_boundary_and_corruption_matrix() {
+    let base_eth = WalletTransfer {
+        chain: WalletChain::Ethereum,
+        event_id: "evt-eth-boundary".to_owned(),
+        tx_hash: "0xabc123".to_owned(),
+        from_address: Some("0x1111111111111111111111111111111111111111".to_owned()),
+        to_address: Some("0x2222222222222222222222222222222222222222".to_owned()),
+        amount: "100.5".to_owned(),
+        token_symbol: "USDC".to_owned(),
+        token_address: Some("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48".to_owned()),
+        token_decimals: Some(6),
+        asset_kind: WalletAssetKind::Erc20,
+        tx_kind: WalletTxKind::Swap,
+        usd_value: Some(100.5),
+        timestamp_ms: 1_750_000_000_000,
+    };
+
+    for dec in [None, Some(0), Some(MAX_WALLET_TOKEN_DECIMALS)] {
+        let mut wt = base_eth.clone();
+        wt.token_decimals = dec;
+        assert!(
+            validate_server_frame_bounds(&ServerFrame::Push(PushEvent::WalletTransfer(wt))).is_ok()
+        );
+    }
+    for dec in [MAX_WALLET_TOKEN_DECIMALS + 1, u8::MAX] {
+        let mut wt = base_eth.clone();
+        wt.token_decimals = Some(dec);
+        assert_eq!(
+            validate_server_frame_bounds(&ServerFrame::Push(PushEvent::WalletTransfer(wt))),
+            Err(WireError::LimitExceeded("token_decimals"))
+        );
+    }
+
+    for usd in [
+        None,
+        Some(0.0),
+        Some(-0.0),
+        Some(f64::MIN_POSITIVE),
+        Some(f64::MAX),
+    ] {
+        let mut wt = base_eth.clone();
+        wt.usd_value = usd;
+        assert!(
+            validate_server_frame_bounds(&ServerFrame::Push(PushEvent::WalletTransfer(wt))).is_ok()
+        );
+    }
+    for bad_usd in [
+        -1e-308_f64,
+        -f64::MIN_POSITIVE,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        let mut wt = base_eth.clone();
+        wt.usd_value = Some(bad_usd);
+        assert_eq!(
+            validate_server_frame_bounds(&ServerFrame::Push(PushEvent::WalletTransfer(wt))),
+            Err(WireError::InvalidField("usd_value"))
+        );
+    }
+
+    for ctrl in ["\n", "\x07", "\0", "\u{0085}"] {
+        let mut wt = base_eth.clone();
+        wt.event_id = format!("ev{ctrl}1");
+        assert_eq!(
+            validate_server_frame_bounds(&ServerFrame::Push(PushEvent::WalletTransfer(wt))),
+            Err(WireError::InvalidField("event_id"))
+        );
+
+        let mut wt = base_eth.clone();
+        wt.tx_hash = format!("0x1{ctrl}");
+        assert_eq!(
+            validate_server_frame_bounds(&ServerFrame::Push(PushEvent::WalletTransfer(wt))),
+            Err(WireError::InvalidField("tx_hash"))
+        );
+
+        let mut wt = base_eth.clone();
+        wt.token_symbol = format!("TOK{ctrl}");
+        assert_eq!(
+            validate_server_frame_bounds(&ServerFrame::Push(PushEvent::WalletTransfer(wt))),
+            Err(WireError::InvalidField("token_symbol"))
+        );
+
+        let mut wt = base_eth.clone();
+        wt.amount = format!("1{ctrl}");
+        assert_eq!(
+            validate_server_frame_bounds(&ServerFrame::Push(PushEvent::WalletTransfer(wt))),
+            Err(WireError::InvalidField("amount"))
+        );
+
+        let mut wt = base_eth.clone();
+        wt.from_address = Some(format!("0x111{ctrl}"));
+        assert_eq!(
+            validate_server_frame_bounds(&ServerFrame::Push(PushEvent::WalletTransfer(wt))),
+            Err(WireError::InvalidField("from_address"))
+        );
+
+        let mut wt = base_eth.clone();
+        wt.to_address = Some(format!("0x222{ctrl}"));
+        assert_eq!(
+            validate_server_frame_bounds(&ServerFrame::Push(PushEvent::WalletTransfer(wt))),
+            Err(WireError::InvalidField("to_address"))
+        );
+
+        let mut wt = base_eth.clone();
+        wt.token_address = Some(format!("0x333{ctrl}"));
+        assert_eq!(
+            validate_server_frame_bounds(&ServerFrame::Push(PushEvent::WalletTransfer(wt))),
+            Err(WireError::InvalidField("token_address"))
+        );
+    }
+
+    let base_sol = WalletTransfer {
+        chain: WalletChain::Solana,
+        event_id: "evt-sol-boundary".to_owned(),
+        tx_hash: "5xyz987".to_owned(),
+        from_address: Some("So11111111111111111111111111111111111111112".to_owned()),
+        to_address: None,
+        amount: "42.0".to_owned(),
+        token_symbol: "USDC".to_owned(),
+        token_address: Some("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v".to_owned()),
+        token_decimals: Some(6),
+        asset_kind: WalletAssetKind::Spl,
+        tx_kind: WalletTxKind::Mint,
+        usd_value: Some(42.0),
+        timestamp_ms: 1_750_000_000_001,
+    };
+
+    let mut buf = bitcode::Buffer::new();
+    for transfer in [base_eth, base_sol] {
+        let frame = ServerFrame::Push(PushEvent::WalletTransfer(transfer));
+        let encoded = encode_server_frame_into(&frame, &mut buf);
+        for len in 0..encoded.len() {
+            assert_eq!(
+                decode_server_frame_with(&encoded[..len], &mut buf),
+                Err(WireError::DecodeFailed)
+            );
+        }
+        for idx in 0..encoded.len() {
+            for mask in [0xff_u8, 0x80_u8, 0x01_u8] {
+                let mut mutated = encoded.to_vec();
+                mutated[idx] ^= mask;
+                let _ = decode_server_frame_with(&mutated, &mut buf);
+            }
+        }
     }
 }
 

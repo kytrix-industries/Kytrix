@@ -40,7 +40,7 @@ use crate::{
     },
     text::{
         atlas::{AtlasKind, GlyphAtlas, GlyphKey, SkrifaGlyphRasterizer},
-        edit::{TextBuffer, TextEditor},
+        edit::{TextBuffer, TextEditor, sanitize_input},
         shaper::{
             CaretAffinity, FastFont, FastFontSpec, FastShaperTable, TextContent, TextShaper,
             TextSpan, TextStore, TextStyle, TextWrap, as_glyph_run, compute_box_metrics,
@@ -3430,4 +3430,18 @@ fn atlas_inverted_fvar_bounds_and_treemap_and_layout_nan_guards() {
     let geom = tree.geometry(child).expect("child geometry");
     assert!(geom.world_rect.is_finite());
     assert!(geom.physical_rect.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn sanitize_input_separates_lines_and_strips_other_control_chars() {
+    assert_eq!(sanitize_input("0xAa\nSo11"), "0xAa So11");
+    assert_eq!(sanitize_input("0xAa\r\nSo11"), "0xAa So11");
+    assert_eq!(sanitize_input("0xAa\rSo11"), "0xAa So11");
+    assert_eq!(sanitize_input("0xAa\tSo11"), "0xAa So11");
+    assert_eq!(sanitize_input("a\r\n\r\nb"), "a  b");
+    assert_eq!(sanitize_input("a\x00\x1f\r\tb\n\rc"), "a  b  c");
+
+    let mut ed = TextEditor::default();
+    assert!(ed.insert_text("0x1111\r\nSo2222\n0x3333", 1));
+    assert_eq!(ed.text(), "0x1111 So2222 0x3333");
 }

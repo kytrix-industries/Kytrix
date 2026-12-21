@@ -100,9 +100,9 @@ impl_mock_widget!(
 );
 impl_mock_widget!(
     5,
-    "kytrix.ethereum_wallet",
-    "widget.names.ethereum_wallet",
-    "widget.descriptions.ethereum_wallet",
+    "kytrix.crypto_wallets",
+    "widget.names.crypto_wallets",
+    "widget.descriptions.crypto_wallets",
     WidgetCategory::Wallets,
     IconName::Wallet,
     InstrumentRole::None
@@ -282,7 +282,7 @@ fn container_transform_expands_from_exact_pane_rect_and_commits_new_widget_on_co
         );
     }
 
-    h.click_a11y(accesskit::Role::Button, "Ethereum Wallet");
+    h.click_a11y(accesskit::Role::Button, "Crypto Wallets");
     h.pump_frame(16.0);
     let closing_early = h.manager.gallery_state(&h.registry);
     assert_eq!(closing_early.phase, GalleryPhase::Closing);
@@ -312,7 +312,7 @@ fn container_transform_expands_from_exact_pane_rect_and_commits_new_widget_on_co
             .stage()
             .pane_widget_ref::<MockWidget<5>>(&br)
             .is_some(),
-        "br pane should now hold the newly selected Ethereum Wallet widget"
+        "br pane should now hold the newly selected Crypto Wallets widget"
     );
     let br_container_after = h.manager.stage().pane_container(&br).expect("br after");
     let br_rect_after = h.rect_of(br_container_after);

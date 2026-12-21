@@ -474,7 +474,59 @@ pub fn compare_wallet_selections(a: &WalletSelection, b: &WalletSelection) -> Or
         .then_with(|| a.address.cmp(&b.address))
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[repr(u8)]
+#[serde(rename_all = "snake_case")]
+pub enum WalletAssetKind {
+    Native = 0,
+    Erc20 = 1,
+    Spl = 2,
+    Internal = 3,
+    Unknown = 4,
+}
+
+impl WalletAssetKind {
+    pub const ALL: [Self; 5] = [
+        Self::Native,
+        Self::Erc20,
+        Self::Spl,
+        Self::Internal,
+        Self::Unknown,
+    ];
+
+    pub const fn bit(self) -> u8 {
+        1 << (self as u8)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[repr(u8)]
+#[serde(rename_all = "snake_case")]
+pub enum WalletTxKind {
+    Transfer = 0,
+    Swap = 1,
+    Mint = 2,
+    Burn = 3,
+    Contract = 4,
+    Unknown = 5,
+}
+
+impl WalletTxKind {
+    pub const ALL: [Self; 6] = [
+        Self::Transfer,
+        Self::Swap,
+        Self::Mint,
+        Self::Burn,
+        Self::Contract,
+        Self::Unknown,
+    ];
+
+    pub const fn bit(self) -> u8 {
+        1 << (self as u8)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct WalletTransfer {
     pub chain: WalletChain,
     pub event_id: SmolStr,
@@ -483,6 +535,11 @@ pub struct WalletTransfer {
     pub to_address: Option<SmolStr>,
     pub amount: SmolStr,
     pub token_symbol: SmolStr,
+    pub token_address: Option<SmolStr>,
+    pub token_decimals: Option<u8>,
+    pub asset_kind: WalletAssetKind,
+    pub tx_kind: WalletTxKind,
+    pub usd_value: Option<f64>,
     pub timestamp_ms: UnixMillis,
 }
 

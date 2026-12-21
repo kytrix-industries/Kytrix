@@ -16,7 +16,10 @@ use kytrix_client::{
         schema as wire,
     },
     ws::{
-        codec::{decode_economic_calendar, decode_economic_calendar_detail, decode_fear_and_greed},
+        codec::{
+            decode_economic_calendar, decode_economic_calendar_detail, decode_fear_and_greed,
+            decode_wallet_transfer,
+        },
         replay_cache::ReplayCache,
     },
 };
@@ -904,6 +907,73 @@ fn main() {
                 &mut pinned_5_out,
             );
             black_box((next_ts, &pinned_5_out));
+        },
+    );
+
+    let wallet_eth_frame =
+        wire::ServerFrame::Push(wire::PushEvent::WalletTransfer(wire::WalletTransfer {
+            chain: wire::WalletChain::Ethereum,
+            event_id: "evt-eth-bench-1".to_owned(),
+            tx_hash: "0xabcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+                .to_owned(),
+            from_address: Some("0x1111111111111111111111111111111111111111".to_owned()),
+            to_address: Some("0x2222222222222222222222222222222222222222".to_owned()),
+            amount: "1250.75".to_owned(),
+            token_symbol: "USDC".to_owned(),
+            token_address: Some("0xA0B86991C6218B36C1D19D4A2E9EB0CE3606EB48".to_owned()),
+            token_decimals: Some(6),
+            asset_kind: wire::WalletAssetKind::Erc20,
+            tx_kind: wire::WalletTxKind::Swap,
+            usd_value: Some(1_250.75),
+            timestamp_ms: 1_750_000_011_000,
+        }));
+    let wallet_eth_bytes = encode_server_frame_into(&wallet_eth_frame, &mut prep_buf);
+    suite.measure_batched_us(
+        "kytrix_wire_decode_wallet_transfer_eth_us",
+        64,
+        48,
+        8.0,
+        || {
+            let decoded =
+                decode_server_frame_with(black_box(&wallet_eth_bytes), &mut dec_buf).unwrap();
+            let wire::ServerFrame::Push(wire::PushEvent::WalletTransfer(wt)) = decoded else {
+                panic!("expected eth wallet transfer");
+            };
+            let model = decode_wallet_transfer(wt).unwrap();
+            black_box(model);
+        },
+    );
+
+    let wallet_sol_frame =
+        wire::ServerFrame::Push(wire::PushEvent::WalletTransfer(wire::WalletTransfer {
+            chain: wire::WalletChain::Solana,
+            event_id: "evt-sol-bench-1".to_owned(),
+            tx_hash: "4mint789abcdefghijk1234567890".to_owned(),
+            from_address: Some("So11111111111111111111111111111111111111112".to_owned()),
+            to_address: Some("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v".to_owned()),
+            amount: "500.0".to_owned(),
+            token_symbol: "USDC".to_owned(),
+            token_address: Some("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v".to_owned()),
+            token_decimals: Some(6),
+            asset_kind: wire::WalletAssetKind::Spl,
+            tx_kind: wire::WalletTxKind::Mint,
+            usd_value: Some(500.0),
+            timestamp_ms: 1_750_000_012_000,
+        }));
+    let wallet_sol_bytes = encode_server_frame_into(&wallet_sol_frame, &mut prep_buf);
+    suite.measure_batched_us(
+        "kytrix_wire_decode_wallet_transfer_sol_us",
+        64,
+        48,
+        8.0,
+        || {
+            let decoded =
+                decode_server_frame_with(black_box(&wallet_sol_bytes), &mut dec_buf).unwrap();
+            let wire::ServerFrame::Push(wire::PushEvent::WalletTransfer(wt)) = decoded else {
+                panic!("expected sol wallet transfer");
+            };
+            let model = decode_wallet_transfer(wt).unwrap();
+            black_box(model);
         },
     );
 

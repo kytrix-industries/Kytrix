@@ -1,0 +1,138 @@
+use kytrix_model::domains::WalletChain;
+
+use crate::{
+    config::{EthExplorer, SolExplorer},
+    explorer::{address_url, row_primary_url, token_url, tx_explorer_label_key, tx_url},
+};
+
+#[test]
+fn tx_url_falls_back_from_profile_explorers_to_block_explorers() {
+    assert_eq!(
+        tx_url(
+            EthExplorer::DeBank,
+            SolExplorer::Solscan,
+            WalletChain::Ethereum,
+            "0xabc"
+        )
+        .as_str(),
+        "https://etherscan.io/tx/0xabc"
+    );
+    assert_eq!(
+        tx_explorer_label_key(
+            EthExplorer::DeBank,
+            SolExplorer::Solscan,
+            WalletChain::Ethereum
+        ),
+        "widget.crypto_wallets.explorer_etherscan"
+    );
+    assert_eq!(
+        tx_url(
+            EthExplorer::Etherscan,
+            SolExplorer::Birdeye,
+            WalletChain::Solana,
+            "sig123"
+        )
+        .as_str(),
+        "https://solscan.io/tx/sig123"
+    );
+    assert_eq!(
+        tx_url(
+            EthExplorer::Etherscan,
+            SolExplorer::Gmgn,
+            WalletChain::Solana,
+            "sig123"
+        )
+        .as_str(),
+        "https://solscan.io/tx/sig123"
+    );
+    assert_eq!(
+        tx_explorer_label_key(
+            EthExplorer::Etherscan,
+            SolExplorer::Gmgn,
+            WalletChain::Solana
+        ),
+        "widget.crypto_wallets.explorer_solscan"
+    );
+}
+
+#[test]
+fn row_primary_url_opens_profile_for_debank_birdeye_gmgn() {
+    assert_eq!(
+        row_primary_url(
+            EthExplorer::DeBank,
+            SolExplorer::Solscan,
+            WalletChain::Ethereum,
+            Some("0x1111"),
+            "0xtx"
+        )
+        .as_str(),
+        "https://debank.com/profile/0x1111"
+    );
+    assert_eq!(
+        row_primary_url(
+            EthExplorer::Etherscan,
+            SolExplorer::Birdeye,
+            WalletChain::Solana,
+            Some("SolAddr"),
+            "SolTx"
+        )
+        .as_str(),
+        "https://birdeye.so/profile/SolAddr?chain=solana"
+    );
+    assert_eq!(
+        row_primary_url(
+            EthExplorer::Etherscan,
+            SolExplorer::Gmgn,
+            WalletChain::Solana,
+            Some("SolAddr"),
+            "SolTx"
+        )
+        .as_str(),
+        "https://gmgn.ai/sol/address/SolAddr"
+    );
+    assert_eq!(
+        row_primary_url(
+            EthExplorer::Blockscout,
+            SolExplorer::Arkham,
+            WalletChain::Ethereum,
+            Some("0x1111"),
+            "0xtx"
+        )
+        .as_str(),
+        "https://eth.blockscout.com/tx/0xtx"
+    );
+}
+
+#[test]
+fn address_and_token_urls_cover_all_explorers() {
+    assert_eq!(
+        address_url(
+            EthExplorer::Arkham,
+            SolExplorer::Solscan,
+            WalletChain::Ethereum,
+            "0x1"
+        )
+        .as_str(),
+        "https://intel.arkm.com/explorer/address/0x1"
+    );
+    assert_eq!(
+        token_url(
+            EthExplorer::Etherscan,
+            SolExplorer::Solscan,
+            WalletChain::Ethereum,
+            "0xusdc"
+        )
+        .as_str(),
+        "https://etherscan.io/token/0xusdc"
+    );
+    assert_eq!(
+        token_url(
+            EthExplorer::Etherscan,
+            SolExplorer::Gmgn,
+            WalletChain::Solana,
+            "EPjFW"
+        )
+        .as_str(),
+        "https://gmgn.ai/sol/token/EPjFW"
+    );
+}

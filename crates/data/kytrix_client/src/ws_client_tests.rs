@@ -15,7 +15,10 @@ use data_core::{
     ws_metrics::{WsConnectionState, WsMetricKind},
 };
 use kytrix_model::{
-    domains::{CalendarDate, NewsEvent, ShippingArea, WalletChain, XFeedEvent},
+    domains::{
+        CalendarDate, NewsEvent, ShippingArea, WalletAssetKind, WalletChain, WalletTxKind,
+        XFeedEvent,
+    },
     error::{KytrixError, MutationOutcome},
     ports::{KytrixAuthService, KytrixDataSource},
     session::{AuthSessionState, LinkedIdentity, OAuthProvider, PlanCode},
@@ -568,6 +571,11 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
                 to_address: None,
                 amount: "1.5".to_owned(),
                 token_symbol: "ETH".to_owned(),
+                token_address: Some("0xA0B86991C6218B36C1D19D4A2E9EB0CE3606EB48".to_owned()),
+                token_decimals: Some(18),
+                asset_kind: wire::WalletAssetKind::Erc20,
+                tx_kind: wire::WalletTxKind::Swap,
+                usd_value: Some(3_000.0),
                 timestamp_ms: 1_700_000_000_000,
             },
         )));
@@ -580,6 +588,11 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
                 to_address: None,
                 amount: "2".to_owned(),
                 token_symbol: "SOL".to_owned(),
+                token_address: None,
+                token_decimals: Some(9),
+                asset_kind: wire::WalletAssetKind::Native,
+                tx_kind: wire::WalletTxKind::Transfer,
+                usd_value: None,
                 timestamp_ms: 1_700_000_000_000,
             },
         )));
@@ -606,14 +619,22 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
         ));
         assert_eq!(next_item(&mut idx_stream).await.code.as_str(), "SPX");
         assert_eq!(next_item(&mut ship_stream).await.seq, 1);
+        let eth_item = next_item(&mut eth_tx_stream).await;
+        assert_eq!(eth_item.token_symbol.as_str(), "ETH");
         assert_eq!(
-            next_item(&mut eth_tx_stream).await.token_symbol.as_str(),
-            "ETH"
+            eth_item.token_address.as_deref(),
+            Some("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48")
         );
-        assert_eq!(
-            next_item(&mut sol_tx_stream).await.token_symbol.as_str(),
-            "SOL"
-        );
+        assert_eq!(eth_item.token_decimals, Some(18));
+        assert_eq!(eth_item.asset_kind, WalletAssetKind::Erc20);
+        assert_eq!(eth_item.tx_kind, WalletTxKind::Swap);
+        assert_eq!(eth_item.usd_value, Some(3_000.0));
+        let sol_item = next_item(&mut sol_tx_stream).await;
+        assert_eq!(sol_item.token_symbol.as_str(), "SOL");
+        assert_eq!(sol_item.token_decimals, Some(9));
+        assert_eq!(sol_item.asset_kind, WalletAssetKind::Native);
+        assert_eq!(sol_item.tx_kind, WalletTxKind::Transfer);
+        assert_eq!(sol_item.usd_value, None);
         assert!(matches!(
             next_item(&mut x_stream).await,
             XFeedEvent::Profile(_)

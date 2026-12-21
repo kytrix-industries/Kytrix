@@ -14,9 +14,10 @@ use crate::wire::{
         NewsEvent, NewsItem, NewsKind, NewsSource, OAuthProvider, PentagonPizzaIndexSnapshot,
         PlanCode, PlanFeatures, PushEvent, RejectedTopic, ResponsePayload, ServerFrame,
         SessionState, ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate, Topic,
-        UsStocksFearAndGreedSeries, WalletChain, WalletSelection, WalletTransfer, XFeedEvent,
-        XMedia, XPost, XPostContent, XPostReference, XPostsBatch, XRepostedPost, XSelection,
-        XSelectionStatus, XTextSegment, XUserProfile, validate_server_frame_bounds,
+        UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain, WalletSelection, WalletTransfer,
+        WalletTxKind, XFeedEvent, XMedia, XPost, XPostContent, XPostReference, XPostsBatch,
+        XRepostedPost, XSelection, XSelectionStatus, XTextSegment, XUserProfile,
+        validate_server_frame_bounds,
     },
 };
 
@@ -1149,10 +1150,15 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
                 from_address: None,
                 to_address: Some("0x000000000000000000000000000000000000dead".to_owned()),
                 amount: "1000.5".to_owned(),
-                token_symbol: "USDC".to_owned(),
+                token_symbol: "ETH".to_owned(),
+                token_address: None,
+                token_decimals: Some(18),
+                asset_kind: WalletAssetKind::Native,
+                tx_kind: WalletTxKind::Transfer,
+                usd_value: None,
                 timestamp_ms: 1_750_000_009_000,
             })),
-            expected_hex: "020800096576742d6574682d3108307861626331323300012a30783030303030303030303030303030303030303030303030303030303030303030303030306465616406313030302e3504555344430028ff207497010000",
+            expected_hex: "020800096576742d6574682d3108307861626331323300012a30783030303030303030303030303030303030303030303030303030303030303030303030306465616406313030302e35034554480001120000000028ff207497010000",
         },
         GoldenCase::Server {
             name: "push_wallet_transfer_sol",
@@ -1164,9 +1170,52 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
                 to_address: None,
                 amount: "42.0".to_owned(),
                 token_symbol: "SOL".to_owned(),
+                token_address: None,
+                token_decimals: Some(9),
+                asset_kind: WalletAssetKind::Native,
+                tx_kind: WalletTxKind::Transfer,
+                usd_value: Some(6300.0),
                 timestamp_ms: 1_750_000_010_000,
             })),
-            expected_hex: "020801096576742d736f6c2d31073578797a393837012b536f3131313131313131313131313131313131313131313131313131313131313131313131313131313132000434322e3003534f4c001003217497010000",
+            expected_hex: "020801096576742d736f6c2d31073578797a393837012b536f3131313131313131313131313131313131313131313131313131313131313131313131313131313132000434322e3003534f4c0001090000010000000000009cb840001003217497010000",
+        },
+        GoldenCase::Server {
+            name: "push_wallet_transfer_eth_erc20_swap",
+            frame: ServerFrame::Push(PushEvent::WalletTransfer(WalletTransfer {
+                chain: WalletChain::Ethereum,
+                event_id: "evt-eth-swap-1".to_owned(),
+                tx_hash: "0xdef456".to_owned(),
+                from_address: Some("0x1111111111111111111111111111111111111111".to_owned()),
+                to_address: Some("0x2222222222222222222222222222222222222222".to_owned()),
+                amount: "1250.75".to_owned(),
+                token_symbol: "USDC".to_owned(),
+                token_address: Some("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48".to_owned()),
+                token_decimals: Some(6),
+                asset_kind: WalletAssetKind::Erc20,
+                tx_kind: WalletTxKind::Swap,
+                usd_value: Some(1250.75),
+                timestamp_ms: 1_750_000_011_000,
+            })),
+            expected_hex: "0208000e6576742d6574682d737761702d31083078646566343536012a307831313131313131313131313131313131313131313131313131313131313131313131313131313131012a30783232323232323232323232323232323232323232323232323232323232323232323232323232323207313235302e37350455534443012a30786130623836393931633632313862333663316431396434613265396562306365333630366562343801060101010000000000008b934000f806217497010000",
+        },
+        GoldenCase::Server {
+            name: "push_wallet_transfer_sol_spl_mint",
+            frame: ServerFrame::Push(PushEvent::WalletTransfer(WalletTransfer {
+                chain: WalletChain::Solana,
+                event_id: "evt-sol-mint-1".to_owned(),
+                tx_hash: "4mint789".to_owned(),
+                from_address: None,
+                to_address: Some("So11111111111111111111111111111111111111112".to_owned()),
+                amount: "500.0".to_owned(),
+                token_symbol: "USDC".to_owned(),
+                token_address: Some("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v".to_owned()),
+                token_decimals: Some(6),
+                asset_kind: WalletAssetKind::Spl,
+                tx_kind: WalletTxKind::Mint,
+                usd_value: None,
+                timestamp_ms: 1_750_000_012_000,
+            })),
+            expected_hex: "0208010e6576742d736f6c2d6d696e742d3108346d696e7437383900012b536f3131313131313131313131313131313131313131313131313131313131313131313131313131313132053530302e300455534443012c45506a465764643541756671535371654d32714e31787a7962617043384734774547476b5a77795444743176010602020000e00a217497010000",
         },
         GoldenCase::Server {
             name: "push_x_feed_profile",
@@ -1195,7 +1244,7 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
 #[test]
 fn golden_v1_vectors_match_byte_for_byte_and_round_trip() {
     let cases = golden_v1_cases();
-    assert_eq!(cases.len(), 62);
+    assert_eq!(cases.len(), 64);
     let mut buf = bitcode::Buffer::new();
 
     for case in cases {

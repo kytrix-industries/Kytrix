@@ -11,10 +11,10 @@ use kytrix_model::{
         FearAndGreedHistoryPoint, FearAndGreedSnapshot, LocalizedLabel, MarketIndexCategory,
         MarketIndexDefinition, MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem,
         NewsKind, NewsSource, PentagonPizzaIndexSnapshot, ShippingArea, ShippingPosition,
-        ShippingShip, ShippingUpdate, UsStocksFearAndGreedSeries, WalletChain, WalletSelection,
-        WalletTransfer, XFeedEvent, XMedia, XPost, XPostContent, XPostReference, XPostsBatch,
-        XRepostedPost, XSelection, XSelectionStatus, XTextSegment, XUserProfile,
-        compare_wallet_selections,
+        ShippingShip, ShippingUpdate, UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain,
+        WalletSelection, WalletTransfer, WalletTxKind, XFeedEvent, XMedia, XPost, XPostContent,
+        XPostReference, XPostsBatch, XRepostedPost, XSelection, XSelectionStatus, XTextSegment,
+        XUserProfile, compare_wallet_selections,
     },
     error::{KytrixError, MutationUnknown},
     session::{
@@ -32,8 +32,9 @@ use crate::{
             self as wire, MAX_CALENDAR_COUNTRY_LEN, MAX_CALENDAR_CURRENCY_LEN,
             MAX_CALENDAR_DESC_LEN, MAX_CALENDAR_HISTORY_LIMIT, MAX_CALENDAR_ID_LEN,
             MAX_CALENDAR_METRIC_LEN, MAX_CALENDAR_NAME_LEN, MAX_CALENDAR_RANGE_DAYS,
-            MAX_CALENDAR_REF_LEN, MAX_CALENDAR_SOURCE_LEN, MAX_CALENDAR_UNIT_LEN, MAX_NONCE_LEN,
-            MAX_TOPIC_CODE_LEN, MAX_X_POSTS_LIMIT, MAX_X_SEARCH_QUERY_LEN, WireError,
+            MAX_CALENDAR_REF_LEN, MAX_CALENDAR_SOURCE_LEN, MAX_CALENDAR_UNIT_LEN, MAX_EVENT_ID_LEN,
+            MAX_NONCE_LEN, MAX_TOKEN_SYMBOL_LEN, MAX_TOPIC_CODE_LEN, MAX_TX_HASH_LEN,
+            MAX_WALLET_TOKEN_DECIMALS, MAX_X_POSTS_LIMIT, MAX_X_SEARCH_QUERY_LEN, WireError,
             calendar_days_between, is_valid_calendar_date,
         },
     },
@@ -863,9 +864,14 @@ pub fn decode_wallet_selections(
 
 fn normalize_server_wallet_address(chain: WalletChain, raw: &str) -> Result<SmolStr, KytrixError> {
     match chain {
-        WalletChain::Ethereum => EvmAddress::parse_case_insensitive(raw)
-            .map(|addr| addr.to_hex())
-            .map_err(|_| protocol_err("invalid ethereum address in server payload")),
+        WalletChain::Ethereum => {
+            if raw.trim() != raw {
+                return Err(protocol_err("invalid ethereum address in server payload"));
+            }
+            EvmAddress::parse_case_insensitive(raw)
+                .map(|addr| addr.to_hex())
+                .map_err(|_| protocol_err("invalid ethereum address in server payload"))
+        }
         WalletChain::Solana => {
             if !is_canonical_solana_address(raw) {
                 return Err(protocol_err("invalid solana address in server payload"));
@@ -875,9 +881,55 @@ fn normalize_server_wallet_address(chain: WalletChain, raw: &str) -> Result<Smol
     }
 }
 
+fn validate_wallet_text_field(
+    value: &str,
+    max_len: usize,
+    reason: &'static str,
+) -> Result<(), KytrixError> {
+    if value.is_empty() || value.len() > max_len || has_control_char(value) {
+        return Err(protocol_err(reason));
+    }
+    Ok(())
+}
+
+fn decode_wallet_asset_kind(kind: wire::WalletAssetKind) -> WalletAssetKind {
+    match kind {
+        wire::WalletAssetKind::Native => WalletAssetKind::Native,
+        wire::WalletAssetKind::Erc20 => WalletAssetKind::Erc20,
+        wire::WalletAssetKind::Spl => WalletAssetKind::Spl,
+        wire::WalletAssetKind::Internal => WalletAssetKind::Internal,
+        wire::WalletAssetKind::Unknown => WalletAssetKind::Unknown,
+    }
+}
+
+fn decode_wallet_tx_kind(kind: wire::WalletTxKind) -> WalletTxKind {
+    match kind {
+        wire::WalletTxKind::Transfer => WalletTxKind::Transfer,
+        wire::WalletTxKind::Swap => WalletTxKind::Swap,
+        wire::WalletTxKind::Mint => WalletTxKind::Mint,
+        wire::WalletTxKind::Burn => WalletTxKind::Burn,
+        wire::WalletTxKind::Contract => WalletTxKind::Contract,
+        wire::WalletTxKind::Unknown => WalletTxKind::Unknown,
+    }
+}
+
 pub fn decode_wallet_transfer(
     transfer: wire::WalletTransfer,
 ) -> Result<WalletTransfer, KytrixError> {
+    validate_wallet_text_field(
+        &transfer.event_id,
+        MAX_EVENT_ID_LEN,
+        "invalid wallet event_id",
+    )?;
+    validate_wallet_text_field(&transfer.tx_hash, MAX_TX_HASH_LEN, "invalid wallet tx_hash")?;
+    validate_wallet_text_field(
+        &transfer.token_symbol,
+        MAX_TOKEN_SYMBOL_LEN,
+        "invalid wallet token_symbol",
+    )?;
+    if transfer.timestamp_ms <= 0 {
+        return Err(protocol_err("invalid wallet timestamp_ms"));
+    }
     let chain = decode_wallet_chain(transfer.chain);
     let from_address = match transfer.from_address {
         Some(addr) => Some(normalize_server_wallet_address(chain, &addr)?),
@@ -894,6 +946,22 @@ pub fn decode_wallet_transfer(
     if !validate_decimal_uint_bound(&transfer.amount, max_int) {
         return Err(protocol_err("invalid wallet transfer amount"));
     }
+    let token_address = match transfer.token_address {
+        Some(addr) => Some(normalize_server_wallet_address(chain, &addr)?),
+        None => None,
+    };
+    if transfer
+        .token_decimals
+        .is_some_and(|d| d > MAX_WALLET_TOKEN_DECIMALS)
+    {
+        return Err(protocol_err("invalid wallet token_decimals"));
+    }
+    if transfer
+        .usd_value
+        .is_some_and(|v| !(v.is_finite() && v >= 0.0))
+    {
+        return Err(protocol_err("invalid wallet usd_value"));
+    }
     Ok(WalletTransfer {
         chain,
         event_id: SmolStr::new(transfer.event_id),
@@ -902,6 +970,11 @@ pub fn decode_wallet_transfer(
         to_address,
         amount: SmolStr::new(transfer.amount),
         token_symbol: SmolStr::new(transfer.token_symbol),
+        token_address,
+        token_decimals: transfer.token_decimals,
+        asset_kind: decode_wallet_asset_kind(transfer.asset_kind),
+        tx_kind: decode_wallet_tx_kind(transfer.tx_kind),
+        usd_value: transfer.usd_value,
         timestamp_ms: decode_timestamp(transfer.timestamp_ms)?,
     })
 }
@@ -1187,9 +1260,7 @@ pub fn normalize_wallet_address(chain: WalletChain, raw: &str) -> Result<SmolStr
 }
 
 pub fn is_canonical_solana_address(raw: &str) -> bool {
-    SolanaAddress::parse(raw)
-        .ok()
-        .is_some_and(|addr| addr.to_base58().as_str() == raw)
+    SolanaAddress::parse(raw).is_ok()
 }
 
 pub fn validate_decimal_uint_bound(raw: &str, max_int: &str) -> bool {

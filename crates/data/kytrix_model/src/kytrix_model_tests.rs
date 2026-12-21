@@ -21,10 +21,10 @@ use crate::{
         MAX_X_SEARCH_PROFILES, MAX_X_SELECTIONS, MarketIndexCategory, MarketIndexDefinition,
         MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, NewsSource,
         PentagonPizzaIndexSnapshot, ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate,
-        UsStocksFearAndGreedSeries, WalletChain, WalletSelection, WalletTransfer, XFeedEvent,
-        XMedia, XPost, XPostContent, XPostReference, XPostsBatch, XRepostedPost, XSelection,
-        XSelectionStatus, XTextSegment, XUserProfile, compare_calendar_events,
-        compare_wallet_selections,
+        UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain, WalletSelection, WalletTransfer,
+        WalletTxKind, XFeedEvent, XMedia, XPost, XPostContent, XPostReference, XPostsBatch,
+        XRepostedPost, XSelection, XSelectionStatus, XTextSegment, XUserProfile,
+        compare_calendar_events, compare_wallet_selections,
     },
     error::{KytrixError, MutationOutcome, MutationUnknown},
     memory::{InMemoryKytrixHub, InMemoryKytrixState},
@@ -705,6 +705,47 @@ fn wallet_ordering_and_x_curated_feed_models() {
     assert_eq!(compare_wallet_selections(&ws1, &ws2), Ordering::Less);
     assert_eq!(compare_wallet_selections(&ws3, &ws1), Ordering::Less);
 
+    let mut ak_bits = 0u8;
+    let mut ak_set = HashSet::new();
+    for (idx, ak) in WalletAssetKind::ALL.into_iter().enumerate() {
+        assert_eq!(ak.bit(), 1u8 << idx);
+        ak_bits |= ak.bit();
+        assert!(ak_set.insert(ak));
+        let json = serde_json::to_string(&ak).unwrap();
+        assert_eq!(serde_json::from_str::<WalletAssetKind>(&json).unwrap(), ak);
+    }
+    assert_eq!(ak_set.len(), 5);
+    assert_eq!(ak_bits, 0b0001_1111);
+    assert!(WalletAssetKind::Native < WalletAssetKind::Erc20);
+    assert!(WalletAssetKind::Erc20 < WalletAssetKind::Spl);
+    assert!(WalletAssetKind::Spl < WalletAssetKind::Internal);
+    assert!(WalletAssetKind::Internal < WalletAssetKind::Unknown);
+    assert_eq!(
+        serde_json::to_string(&WalletAssetKind::Erc20).unwrap(),
+        "\"erc20\""
+    );
+
+    let mut tk_bits = 0u8;
+    let mut tk_set = HashSet::new();
+    for (idx, tk) in WalletTxKind::ALL.into_iter().enumerate() {
+        assert_eq!(tk.bit(), 1u8 << idx);
+        tk_bits |= tk.bit();
+        assert!(tk_set.insert(tk));
+        let json = serde_json::to_string(&tk).unwrap();
+        assert_eq!(serde_json::from_str::<WalletTxKind>(&json).unwrap(), tk);
+    }
+    assert_eq!(tk_set.len(), 6);
+    assert_eq!(tk_bits, 0b0011_1111);
+    assert!(WalletTxKind::Transfer < WalletTxKind::Swap);
+    assert!(WalletTxKind::Swap < WalletTxKind::Mint);
+    assert!(WalletTxKind::Mint < WalletTxKind::Burn);
+    assert!(WalletTxKind::Burn < WalletTxKind::Contract);
+    assert!(WalletTxKind::Contract < WalletTxKind::Unknown);
+    assert_eq!(
+        serde_json::to_string(&WalletTxKind::Contract).unwrap(),
+        "\"contract\""
+    );
+
     let transfer = WalletTransfer {
         chain: WalletChain::Ethereum,
         event_id: SmolStr::new_static("ev1"),
@@ -713,9 +754,26 @@ fn wallet_ordering_and_x_curated_feed_models() {
         to_address: Some(SmolStr::new_static("0xb")),
         amount: SmolStr::new_static("1.5"),
         token_symbol: SmolStr::new_static("ETH"),
+        token_address: Some(SmolStr::new_static(
+            "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        )),
+        token_decimals: Some(18),
+        asset_kind: WalletAssetKind::Native,
+        tx_kind: WalletTxKind::Transfer,
+        usd_value: Some(3_750.5),
         timestamp_ms: UnixMillis::ZERO,
     };
+    let transfer_clone = transfer.clone();
+    assert_eq!(transfer, transfer_clone);
     assert_eq!(transfer.token_symbol, "ETH");
+    assert_eq!(transfer.token_decimals, Some(18));
+    assert_eq!(transfer.asset_kind, WalletAssetKind::Native);
+    assert_eq!(transfer.tx_kind, WalletTxKind::Transfer);
+    assert_eq!(transfer.usd_value, Some(3_750.5));
+    assert!(transfer.token_address.is_some());
+    let mut different_transfer = transfer.clone();
+    different_transfer.usd_value = None;
+    assert_ne!(transfer, different_transfer);
 
     let x_statuses: HashSet<XSelectionStatus> = [
         XSelectionStatus::Pending,
@@ -1237,6 +1295,11 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
         to_address: Some(SmolStr::new_static("0x2")),
         amount: SmolStr::new_static("1"),
         token_symbol: SmolStr::new_static("ETH"),
+        token_address: None,
+        token_decimals: Some(18),
+        asset_kind: WalletAssetKind::Native,
+        tx_kind: WalletTxKind::Transfer,
+        usd_value: Some(2_500.0),
         timestamp_ms: UnixMillis::ZERO,
     };
     let sol_transfer = WalletTransfer {
@@ -1247,6 +1310,11 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
         to_address: Some(SmolStr::new_static("So2")),
         amount: SmolStr::new_static("2"),
         token_symbol: SmolStr::new_static("SOL"),
+        token_address: None,
+        token_decimals: Some(9),
+        asset_kind: WalletAssetKind::Native,
+        tx_kind: WalletTxKind::Transfer,
+        usd_value: None,
         timestamp_ms: UnixMillis::ZERO,
     };
     let x_event = XFeedEvent::Post {

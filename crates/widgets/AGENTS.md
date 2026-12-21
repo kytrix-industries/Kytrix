@@ -2,7 +2,7 @@
 
 ## 1. 宪法遵循义务
 
-`crates/widgets/*`（全部 19 个业务 Widget crate）必须完全基于 `crates/ui` 与 `crates/widget` 构建，严格遵循 `docs/ui/00-constitution.md` 至 `docs/ui/05-shell-and-panes.md`：
+`crates/widgets/*`（全部 18 个业务 Widget crate）必须完全基于 `crates/ui` 与 `crates/widget` 构建，严格遵循 `docs/ui/00-constitution.md` 至 `docs/ui/05-shell-and-panes.md`：
 
 * **零裸视觉定义**：生产代码（`src/**`）严禁出现裸 `Color::hex(` / `Color::rgb8(` / `Color::rgba8(` / `Color::srgb(` / `Color::from_linear(`、裸字体覆盖（`.font_size =`、`.with_size(`、`.font_family =`、`TextStyle::default()`）或裸圆角像素（`.with_radius(px(`、`CornerRadii::all(px(`、`CornerRadii::new(px(`）。
 * **语义色彩与排版**：
@@ -21,6 +21,6 @@
 * 零注释：所有 `.rs` 文件严禁任何注释或被注释代码。
 * 图标一律使用 `ui::kit::icon::IconName`（来自 Phosphor Regular / chart / branding），禁止在 Widget crate 中直接引入 `.svg`。
 * 测试与性能门禁规范：
-  * 全部 Widget 测试使用 `widget::headless::WidgetHarness` 与 `kytrix_model::memory::InMemoryKytrixHub` / `market_model::memory::InMemoryMarketHub`（禁止引入任何测试专用 feature）；每 crate 最多 1 个集成测试入口（14 个性能门禁 Widget 为 `tests/integration/main.rs`，其余 5 个 Widget 为 `tests/integration.rs`），白盒单测置入外置 `src/*_tests.rs`。
-  * 14 个热路径 Widget（`candlestick`、`order_book`、`market_trades`、`watchlist`、`liquidations`、`perpetual_metrics`、`volume_heatmap`、`crypto_etf`、`economic_calendar`、`fear_and_greed`、`hyperliquid_wallet`、`news`、`prediction_market`、`x_feed`）的 223 项零抖动结构不变量随 `cargo test` 运行（渲染计数使用 `thread_local! { Cell<u64> }` 避免并发竞争），141 项延迟红线由 `benches/perf_gate.rs`（基于 `ui::perf::PerfSuite`）与 `cargo xtask perf-gate` 校验。
+  * 全部 Widget 测试使用 `widget::headless::WidgetHarness` 与 `kytrix_model::memory::InMemoryKytrixHub` / `market_model::memory::InMemoryMarketHub`（禁止引入任何测试专用 feature）；每 crate 最多 1 个集成测试入口（15 个性能门禁 Widget 为 `tests/integration/main.rs`，其余 3 个 Widget 为 `tests/integration.rs`），白盒单测置入外置 `src/*_tests.rs`。
+  * 15 个热路径 Widget（`candlestick`、`order_book`、`market_trades`、`watchlist`、`liquidations`、`perpetual_metrics`、`volume_heatmap`、`crypto_etf`、`crypto_wallets`、`economic_calendar`、`fear_and_greed`、`hyperliquid_wallet`、`news`、`prediction_market`、`x_feed`）的 243 项零抖动结构不变量随 `cargo test` 运行（渲染计数使用 `thread_local! { Cell<u64> }` 避免并发竞争），153 项延迟红线由 `benches/perf_gate.rs`（基于 `ui::perf::PerfSuite`）与 `cargo xtask perf-gate` 校验。
 * 除根目录 `AGENTS.md` 全局验收标准外，变更须通过 `cargo xtask audit` 与对应 crate 的 `cargo test` / `cargo xtask perf-gate`。

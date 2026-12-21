@@ -487,26 +487,23 @@ error:
     stream_unavailable: The volume heatmap stream is not available
     timeout: The volume heatmap did not answer within %{seconds} seconds
     too_many_tickers: 'The %{route} ticker answer contains %{count} entries, which is more than the %{limit} a heatmap is built from'
-  ethereum_wallet:
-    account_changed: The Ethereum wallet API account session changed
-    closed: The Ethereum wallet API account session is closed
-    invalid_response: The Ethereum wallet API returned invalid data
-    network: 'The Ethereum wallet API request failed: %{detail}'
-    not_ready: Ethereum wallet monitoring is not ready
-    protocol: 'Ethereum wallet API protocol error: %{detail}'
-    response_too_large: The Ethereum wallet API response is too large
-    server: The Ethereum wallet API returned HTTP %{status}
-    timeout: The Ethereum wallet API request timed out
-  solana_wallet:
-    account_changed: The Solana wallet API account session changed
-    closed: The Solana wallet API account session is closed
-    invalid_response: The Solana wallet API returned invalid data
-    network: 'The Solana wallet API request failed: %{detail}'
-    not_ready: Solana wallet monitoring is not ready
-    protocol: 'Solana wallet API protocol error: %{detail}'
-    response_too_large: The Solana wallet API response is too large
-    server: The Solana wallet API returned HTTP %{status}
-    timeout: The Solana wallet API request timed out
+  crypto_wallets:
+    account_changed: The wallet API account session changed
+    authentication_failed: Your login has expired. Please log in again
+    closed: The wallet API account session is closed
+    conflict: This wallet address is already monitored
+    invalid_address: The wallet address is invalid
+    invalid_response: The wallet API returned invalid data
+    load_failed: Could not load monitored wallet addresses
+    network: 'The wallet API request failed: %{detail}'
+    not_found: The wallet address was not found
+    not_ready: Wallet monitoring is not ready
+    protocol: 'Wallet API protocol error: %{detail}'
+    quota_exceeded: Your wallet monitoring quota for this chain is full
+    response_too_large: The wallet API response is too large
+    server: The wallet API returned HTTP %{status}
+    timeout: The wallet API request timed out
+    unavailable: Wallet monitoring is not configured or is unavailable
   watchlist:
     capacity: The watchlist already follows %{maximum} instruments
     duplicate_entry: The instrument is already in the watchlist
@@ -1686,8 +1683,8 @@ widget:
   descriptions:
     candlestick: Powerful multi-asset charts with cross-market coverage
     crypto_etf: Daily net flows for BTC, ETH, SOL and HYPE spot ETFs
+    crypto_wallets: Monitor Ethereum and Solana wallet activity in real time
     economic_calendar: Calendar of macro economic events
-    ethereum_wallet: Monitor Ethereum wallet activity
     fear_and_greed: Dual-market fear and greed sentiment index (Crypto CMC & US Stocks CNN)
     hyperliquid_wallet: Monitor Hyperliquid wallet activity
     liquidations: Live liquidation orders across Binance and OKX
@@ -1700,7 +1697,6 @@ widget:
     pentagon_pizza_index: Order trends at six well-known pizza shops near the Pentagon
     prediction_market: Prediction markets data from Polymarket, Kalshi, and Hyperliquid
     shipping_chokepoints: Live AIS vessel positions across strategic shipping chokepoints
-    solana_wallet: Monitor Solana wallet activity
     taker_volume: Perpetual taker buy and sell volume
     top_trader_account_ratio: Top traders' long and short account ratio
     top_trader_position_ratio: Top traders' long and short position ratio
@@ -1710,9 +1706,9 @@ widget:
   names:
     candlestick: Candlestick Chart
     crypto_etf: Crypto ETF Flows
+    crypto_wallets: Crypto Wallets
     economic_calendar: Economic Calendar
     empty: Empty
-    ethereum_wallet: Ethereum Wallet
     fear_and_greed: Fear & Greed Index
     hyperliquid_wallet: Hyperliquid Wallet
     liquidations: Liquidations
@@ -1725,7 +1721,6 @@ widget:
     pentagon_pizza_index: Pentagon Pizza Index
     prediction_market: Prediction Market
     shipping_chokepoints: Shipping Chokepoints
-    solana_wallet: Solana Wallet
     taker_volume: Taker Buy/Sell Volume
     top_trader_account_ratio: Top Trader Account Ratio
     top_trader_position_ratio: Top Trader Position Ratio
@@ -2012,54 +2007,114 @@ widget:
     choose_venue: Select markets
     refresh_now: Refresh the volume heatmap now
     select_markets_prompt: Select at least one market
-  ethereum_wallet:
-    add_address: Add wallet address
+  crypto_wallets:
+    active_filters_badge: 'Filters (%{count})'
+    add_addresses: Add Wallets
     add_success: Wallet address added successfully
-    address_placeholder: Ethereum address
-    authentication_failed: Your login has expired. Please log in again.
-    conflict: The address already exists or the current quota is full
-    delete_address: Delete current wallet
-    dialog_title: Monitored Ethereum addresses
+    alias_placeholder: Optional alias
+    alias_save: Save
+    all_chains: All
+    asset_erc20: ERC-20
+    asset_internal: Internal
+    asset_kind_label: Asset type
+    asset_native: Native
+    asset_spl: SPL
+    asset_unknown: Unknown
+    badge_large: Large
+    badge_whale: Whale
+    batch_summary: 'Added %{added}, skipped %{skipped}, invalid %{invalid}'
+    chain_eth: ETH
+    chain_sol: SOL
+    copied_toast: Copied to clipboard
+    ctx_add_counterparty: Monitor Counterparty Address
+    ctx_clear_filters: Clear All Filters
+    ctx_copy_from: Copy From Address
+    ctx_copy_to: Copy To Address
+    ctx_copy_token: Copy Token Address
+    ctx_copy_tx: Copy Tx Hash
+    ctx_filter_address: Filter by Address
+    ctx_filter_token: 'Filter by %{symbol}'
+    ctx_open_token: 'Open Token in %{explorer}'
+    ctx_open_tx: 'Open Transaction in %{explorer}'
+    ctx_set_alias: Set Wallet Alias
+    delete_address: Delete wallet
+    detected_eth: ETH
+    detected_sol: SOL
+    dialog_title: Manage Monitored Wallets
+    dir_all: All
+    dir_in: IN
+    dir_out: OUT
+    dir_self: SELF
+    dominance_meter: Inflow vs outflow dominance
     empty_addresses: <p align="center">No monitored wallet addresses</p>
+    eth_explorer: Ethereum Explorer
+    explorer_arkham: Arkham
+    explorer_birdeye: Birdeye
+    explorer_blockscout: Blockscout
+    explorer_debank: DeBank
+    explorer_etherscan: Etherscan
+    explorer_gmgn: GMGN
+    explorer_solscan: Solscan
+    filter_button: Filters
     from: From
-    inconsistent_selections: The confirmed wallet address does not fit the list it was added to
-    invalid_address: The Ethereum wallet address is invalid
-    load_failed: Could not load wallet addresses
-    loading_addresses: Loading wallet addresses
+    hide_dust_spam: Hide dust & spam (<$1)
+    invalid_line: 'Line %{line}: invalid address'
+    jump_to_latest: 'Latest (+%{count})'
+    large_usd: Large transfer (USD)
+    loading_addresses: Loading wallet addresses...
     logged_out: <p align="center">You need to register or log in to use this feature.</p>
-    manage: Manage monitored wallet addresses
-    monitored_addresses: 'Selected addresses: %{current}/%{limit}'
-    not_found: The Ethereum wallet address was not found
-    refresh: Refresh wallet addresses
+    manage_wallets: Manage
+    min_audio_usd: Min sound (USD)
+    min_toast_usd: Min toast (USD)
+    min_usd_100: $100+
+    min_usd_100k: $100K+
+    min_usd_10k: $10K+
+    min_usd_1k: $1K+
+    min_usd_1m: $1M+
+    min_usd_all: All
+    min_usd_label: Min USD
+    no_matching_transfers: No matching wallet transfers
+    partial_chain_unavailable: '%{chain} monitoring is unavailable'
+    paste_placeholder: Paste Ethereum (0x...) or Solana addresses (one per line or comma-separated)
+    quota_eth: 'ETH: %{current}/%{limit}'
+    quota_sol: 'SOL: %{current}/%{limit}'
+    reset_filters: Reset all
     scroll_transfers: Scroll wallet transfers
+    search_placeholder: Search tx, address, token... (Ctrl+F)
+    sol_explorer: Solana Explorer
+    sound_alerts: Sound alerts
     stream_unavailable: The wallet transfer stream is not connected
+    summary_in: 'IN %{value}'
+    summary_net: 'NET %{value}'
+    summary_out: 'OUT %{value}'
+    summary_txs: '%{count} txs'
+    summary_whales: '%{count} whales'
     to: To
-    transfer: '%{amount} transfer at %{time}'
-    unavailable: Ethereum wallet monitoring is not configured or is unavailable
-  solana_wallet:
-    add_address: Add wallet address
-    add_success: Wallet address added successfully
-    address_placeholder: Solana address
-    authentication_failed: Your login has expired. Please log in again.
-    conflict: The address already exists or the current quota is full
-    delete_address: Delete current wallet
-    dialog_title: Monitored Solana addresses
-    empty_addresses: <p align="center">No monitored wallet addresses</p>
-    from: From
-    inconsistent_selections: The confirmed wallet address does not fit the list it was added to
-    invalid_address: The Solana wallet address is invalid
-    load_failed: Could not load wallet addresses
-    loading_addresses: Loading wallet addresses
-    logged_out: <p align="center">You need to register or log in to use this feature.</p>
-    manage: Manage monitored wallet addresses
-    monitored_addresses: 'Selected addresses: %{current}/%{limit}'
-    not_found: The Solana wallet address was not found
-    refresh: Refresh wallet addresses
-    scroll_transfers: Scroll wallet transfers
-    stream_unavailable: The wallet transfer stream is not connected
-    to: To
-    transfer: '%{amount} transfer at %{time}'
-    unavailable: Solana wallet monitoring is not configured or is unavailable
+    toast_alerts: Toast notifications
+    toast_batch_detail: '%{lead} · %{count} transfers'
+    toast_batch_title: '%{count} Whale/Large Wallet Transfers'
+    token: Token
+    token_filter_label: Token
+    transfer_a11y: '%{amount} %{symbol} transfer at %{time}'
+    tx_burn: Burn
+    tx_contract: Contract
+    tx_hash: Tx Hash
+    tx_kind_label: Tx type
+    tx_mint: Mint
+    tx_swap: Swap
+    tx_transfer: Transfer
+    tx_unknown: Unknown
+    unavailable: Wallet monitoring is not configured or is unavailable
+    unit_price: Unit Price
+    unpriced: Unpriced
+    usd_value: USD Value
+    view_plans: View plans
+    wallet_filter_label: Wallets
+    whale_usd: Whale transfer (USD)
+    window_15m: 15m
+    window_1h: 1h
+    window_24h: 24h
+    window_4h: 4h
   tab:
     new: New tab
   watchlist:
@@ -2681,5 +2736,9 @@ audio:
     liq_short_whale: Short Whale Liquidation
     news_alert: Breaking News Alert
     news_priority: Priority Breaking News
+    wallet_in: Wallet Inflow
+    wallet_in_whale: Whale Inflow
+    wallet_out: Wallet Outflow
+    wallet_out_whale: Whale Outflow
     x_feed_post: New X Post
     x_feed_priority: Priority X Alert

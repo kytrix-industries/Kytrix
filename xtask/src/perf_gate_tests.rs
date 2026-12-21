@@ -40,7 +40,7 @@ fn sample_report(profile: &str, metrics: Vec<PerfMetricSample>) -> PerfGateRepor
 }
 
 #[test]
-fn perf_gate_packages_includes_all_nineteen_crates() {
+fn perf_gate_packages_includes_all_twenty_crates() {
     assert_eq!(
         PERF_GATE_PACKAGES,
         [
@@ -55,6 +55,7 @@ fn perf_gate_packages_includes_all_nineteen_crates() {
             "widget_perpetual_metrics",
             "widget_volume_heatmap",
             "widget_crypto_etf",
+            "widget_crypto_wallets",
             "widget_economic_calendar",
             "widget_fear_and_greed",
             "widget_hyperliquid_wallet",

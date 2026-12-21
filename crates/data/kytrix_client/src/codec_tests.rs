@@ -2,8 +2,8 @@ use data_core::{address::SolanaAddress, time::UnixMillis};
 use kytrix_model::{
     domains::{
         CalendarCategory, CalendarDate, CalendarImportance, CalendarPolarity, CnnIndicatorKind,
-        EtfAsset, NewsEvent, NewsKind, NewsSource, ShippingArea, WalletChain, XFeedEvent, XMedia,
-        XPostReference, XSelectionStatus,
+        EtfAsset, NewsEvent, NewsKind, NewsSource, ShippingArea, WalletAssetKind, WalletChain,
+        WalletTxKind, XFeedEvent, XMedia, XPostReference, XSelectionStatus,
     },
     error::{KytrixError, MutationOutcome, MutationUnknown},
     session::{OAuthProvider, PlanCode},
@@ -1115,23 +1115,176 @@ fn wallet_and_x_decoders() {
         to_address: Some(sol.clone()),
         amount: "12.5".to_owned(),
         token_symbol: "SOL".to_owned(),
+        token_address: Some(sol.clone()),
+        token_decimals: Some(9),
+        asset_kind: wire::WalletAssetKind::Spl,
+        tx_kind: wire::WalletTxKind::Swap,
+        usd_value: Some(1_875.0),
         timestamp_ms: 1_700_000_000_000,
     }))
     .unwrap();
-    assert!(matches!(wt, DecodedPushEvent::WalletTransfer(_)));
+    let DecodedPushEvent::WalletTransfer(decoded_sol_wt) = wt else {
+        panic!("expected wallet transfer");
+    };
+    assert_eq!(decoded_sol_wt.token_address.as_deref(), Some(sol.as_str()));
+    assert_eq!(decoded_sol_wt.token_decimals, Some(9));
+    assert_eq!(decoded_sol_wt.asset_kind, WalletAssetKind::Spl);
+    assert_eq!(decoded_sol_wt.tx_kind, WalletTxKind::Swap);
+    assert_eq!(decoded_sol_wt.usd_value, Some(1_875.0));
+
+    let eth_wt = decode_wallet_transfer(wire::WalletTransfer {
+        chain: wire::WalletChain::Ethereum,
+        event_id: "ev-eth-upper".to_owned(),
+        tx_hash: "0xabc".to_owned(),
+        from_address: Some(evm.to_uppercase()),
+        to_address: None,
+        amount: "2.5".to_owned(),
+        token_symbol: "USDC".to_owned(),
+        token_address: Some("0xA0B86991C6218B36C1D19D4A2E9EB0CE3606EB48".to_owned()),
+        token_decimals: Some(wire::MAX_WALLET_TOKEN_DECIMALS),
+        asset_kind: wire::WalletAssetKind::Erc20,
+        tx_kind: wire::WalletTxKind::Mint,
+        usd_value: Some(0.0),
+        timestamp_ms: 1_700_000_000_000,
+    })
+    .unwrap();
+    assert_eq!(
+        eth_wt.token_address.as_deref(),
+        Some("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48")
+    );
+    assert_eq!(eth_wt.token_decimals, Some(wire::MAX_WALLET_TOKEN_DECIMALS));
+    assert_eq!(eth_wt.asset_kind, WalletAssetKind::Erc20);
+    assert_eq!(eth_wt.tx_kind, WalletTxKind::Mint);
+    assert_eq!(eth_wt.usd_value, Some(0.0));
+
+    for (w_ak, m_ak) in [
+        (wire::WalletAssetKind::Native, WalletAssetKind::Native),
+        (wire::WalletAssetKind::Erc20, WalletAssetKind::Erc20),
+        (wire::WalletAssetKind::Spl, WalletAssetKind::Spl),
+        (wire::WalletAssetKind::Internal, WalletAssetKind::Internal),
+        (wire::WalletAssetKind::Unknown, WalletAssetKind::Unknown),
+    ] {
+        for (w_tk, m_tk) in [
+            (wire::WalletTxKind::Transfer, WalletTxKind::Transfer),
+            (wire::WalletTxKind::Swap, WalletTxKind::Swap),
+            (wire::WalletTxKind::Mint, WalletTxKind::Mint),
+            (wire::WalletTxKind::Burn, WalletTxKind::Burn),
+            (wire::WalletTxKind::Contract, WalletTxKind::Contract),
+            (wire::WalletTxKind::Unknown, WalletTxKind::Unknown),
+        ] {
+            let decoded = decode_wallet_transfer(wire::WalletTransfer {
+                chain: wire::WalletChain::Ethereum,
+                event_id: "ev-kind".to_owned(),
+                tx_hash: "0x1".to_owned(),
+                from_address: None,
+                to_address: None,
+                amount: "1".to_owned(),
+                token_symbol: "ETH".to_owned(),
+                token_address: None,
+                token_decimals: None,
+                asset_kind: w_ak,
+                tx_kind: w_tk,
+                usd_value: None,
+                timestamp_ms: 1_000,
+            })
+            .unwrap();
+            assert_eq!(decoded.asset_kind, m_ak);
+            assert_eq!(decoded.tx_kind, m_tk);
+        }
+    }
+
     assert!(
         decode_wallet_transfer(wire::WalletTransfer {
             chain: wire::WalletChain::Ethereum,
             event_id: "ev-bad".to_owned(),
             tx_hash: "0x1".to_owned(),
             from_address: Some("bad-addr".to_owned()),
-            to_address: Some(evm),
+            to_address: Some(evm.clone()),
             amount: "1".to_owned(),
             token_symbol: "ETH".to_owned(),
+            token_address: None,
+            token_decimals: Some(18),
+            asset_kind: wire::WalletAssetKind::Native,
+            tx_kind: wire::WalletTxKind::Transfer,
+            usd_value: None,
             timestamp_ms: 1000,
         })
         .is_err()
     );
+    assert!(
+        decode_wallet_transfer(wire::WalletTransfer {
+            chain: wire::WalletChain::Ethereum,
+            event_id: "ev-bad-tok".to_owned(),
+            tx_hash: "0x1".to_owned(),
+            from_address: Some(evm.clone()),
+            to_address: None,
+            amount: "1".to_owned(),
+            token_symbol: "USDC".to_owned(),
+            token_address: Some(sol.clone()),
+            token_decimals: Some(6),
+            asset_kind: wire::WalletAssetKind::Erc20,
+            tx_kind: wire::WalletTxKind::Transfer,
+            usd_value: None,
+            timestamp_ms: 1000,
+        })
+        .is_err()
+    );
+    assert!(
+        decode_wallet_transfer(wire::WalletTransfer {
+            chain: wire::WalletChain::Solana,
+            event_id: "ev-bad-sol-tok".to_owned(),
+            tx_hash: "sig".to_owned(),
+            from_address: None,
+            to_address: None,
+            amount: "1".to_owned(),
+            token_symbol: "USDC".to_owned(),
+            token_address: Some(evm),
+            token_decimals: Some(6),
+            asset_kind: wire::WalletAssetKind::Spl,
+            tx_kind: wire::WalletTxKind::Transfer,
+            usd_value: None,
+            timestamp_ms: 1000,
+        })
+        .is_err()
+    );
+    assert!(
+        decode_wallet_transfer(wire::WalletTransfer {
+            chain: wire::WalletChain::Ethereum,
+            event_id: "ev-bad-dec".to_owned(),
+            tx_hash: "0x1".to_owned(),
+            from_address: None,
+            to_address: None,
+            amount: "1".to_owned(),
+            token_symbol: "USDC".to_owned(),
+            token_address: None,
+            token_decimals: Some(wire::MAX_WALLET_TOKEN_DECIMALS + 1),
+            asset_kind: wire::WalletAssetKind::Erc20,
+            tx_kind: wire::WalletTxKind::Transfer,
+            usd_value: None,
+            timestamp_ms: 1000,
+        })
+        .is_err()
+    );
+    for bad_usd in [-0.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(
+            decode_wallet_transfer(wire::WalletTransfer {
+                chain: wire::WalletChain::Ethereum,
+                event_id: "ev-bad-usd".to_owned(),
+                tx_hash: "0x1".to_owned(),
+                from_address: None,
+                to_address: None,
+                amount: "1".to_owned(),
+                token_symbol: "USDC".to_owned(),
+                token_address: None,
+                token_decimals: Some(6),
+                asset_kind: wire::WalletAssetKind::Erc20,
+                tx_kind: wire::WalletTxKind::Transfer,
+                usd_value: Some(bad_usd),
+                timestamp_ms: 1000,
+            })
+            .is_err()
+        );
+    }
     assert!(
         decode_wallet_transfer(wire::WalletTransfer {
             chain: wire::WalletChain::Solana,
@@ -1141,6 +1294,11 @@ fn wallet_and_x_decoders() {
             to_address: None,
             amount: "99999999999999999999999999".to_owned(),
             token_symbol: "SOL".to_owned(),
+            token_address: None,
+            token_decimals: Some(9),
+            asset_kind: wire::WalletAssetKind::Native,
+            tx_kind: wire::WalletTxKind::Transfer,
+            usd_value: None,
             timestamp_ms: 1000,
         })
         .is_err()
@@ -1591,5 +1749,255 @@ proptest! {
         let decoded = decode_shipping_update(update).unwrap();
         prop_assert_eq!(decoded.positions[0].lat_microdeg, lat);
         prop_assert_eq!(decoded.positions[0].lon_microdeg, lon);
+    }
+
+    #[test]
+    fn proptest_wallet_transfer_decoder_bounds(
+        decimals in proptest::option::of(0u8..=60u8),
+        usd_val in proptest::option::of(-100.0f64..100_000.0f64),
+        raw_eth_hex in "[0-9a-fA-F]{40}",
+    ) {
+        let token_addr = format!("0x{raw_eth_hex}");
+        let res = decode_wallet_transfer(wire::WalletTransfer {
+            chain: wire::WalletChain::Ethereum,
+            event_id: "ev-prop".to_owned(),
+            tx_hash: "0xprop".to_owned(),
+            from_address: None,
+            to_address: None,
+            amount: "1.25".to_owned(),
+            token_symbol: "USDC".to_owned(),
+            token_address: Some(token_addr.clone()),
+            token_decimals: decimals,
+            asset_kind: wire::WalletAssetKind::Erc20,
+            tx_kind: wire::WalletTxKind::Swap,
+            usd_value: usd_val,
+            timestamp_ms: 1_700_000_000_000,
+        });
+        let valid = decimals.is_none_or(|d| d <= wire::MAX_WALLET_TOKEN_DECIMALS)
+            && usd_val.is_none_or(|v| v.is_finite() && v >= 0.0);
+        prop_assert_eq!(res.is_ok(), valid);
+        if let Ok(decoded) = res {
+            let expected = token_addr.to_ascii_lowercase();
+            prop_assert_eq!(decoded.token_address.as_deref(), Some(expected.as_str()));
+        }
+    }
+}
+
+#[test]
+fn wallet_transfer_decoder_edge_boundaries_and_bitcode_corruption() {
+    let base_eth = wire::WalletTransfer {
+        chain: wire::WalletChain::Ethereum,
+        event_id: "evt-eth-edge".to_owned(),
+        tx_hash: "0xabc123".to_owned(),
+        from_address: Some(valid_evm()),
+        to_address: Some(valid_evm().to_uppercase()),
+        amount: "1.5".to_owned(),
+        token_symbol: "USDC".to_owned(),
+        token_address: Some("0xA0b86991C6218b36c1d19D4a2e9Eb0cE3606eB48".to_owned()),
+        token_decimals: Some(6),
+        asset_kind: wire::WalletAssetKind::Erc20,
+        tx_kind: wire::WalletTxKind::Swap,
+        usd_value: Some(1.5),
+        timestamp_ms: 1_750_000_000_000,
+    };
+
+    let decoded_mixed = decode_wallet_transfer(base_eth.clone()).unwrap();
+    assert_eq!(
+        decoded_mixed.token_address.as_deref(),
+        Some("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48")
+    );
+    let mut upper_prefix = base_eth.clone();
+    upper_prefix.token_address = Some("0XA0B86991C6218B36C1D19D4A2E9EB0CE3606EB48".to_owned());
+    assert_eq!(
+        decode_wallet_transfer(upper_prefix)
+            .unwrap()
+            .token_address
+            .as_deref(),
+        Some("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48")
+    );
+
+    for bad_evm in [
+        "",
+        "a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb4",
+        "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48a",
+        "0xzzzz6991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "0xA0b86991C6218b36c1d19D4a2e9Eb0cE3606eB48!",
+        " 0xA0b86991C6218b36c1d19D4a2e9Eb0cE3606eB48 ",
+        "\n0xA0b86991C6218b36c1d19D4a2e9Eb0cE3606eB48\t",
+    ] {
+        let mut wt = base_eth.clone();
+        wt.token_address = Some(bad_evm.to_owned());
+        assert!(decode_wallet_transfer(wt).is_err(), "{bad_evm}");
+    }
+
+    for ws_evm in [
+        " 0xA0b86991C6218b36c1d19D4a2e9Eb0cE3606eB48 ",
+        "\n0xA0b86991C6218b36c1d19D4a2e9Eb0cE3606eB48\t",
+    ] {
+        assert!(
+            decode_wallet_selections(
+                WalletChain::Ethereum,
+                vec![wire::WalletSelection {
+                    address: ws_evm.to_owned(),
+                    created_at_ms: 1000,
+                }],
+            )
+            .is_err()
+        );
+        let mut wt_from = base_eth.clone();
+        wt_from.from_address = Some(ws_evm.to_owned());
+        assert!(decode_wallet_transfer(wt_from).is_err());
+        let mut wt_to = base_eth.clone();
+        wt_to.to_address = Some(ws_evm.to_owned());
+        assert!(decode_wallet_transfer(wt_to).is_err());
+    }
+
+    for bad_ts in [0, -1, i64::MIN] {
+        let mut wt = base_eth.clone();
+        wt.timestamp_ms = bad_ts;
+        assert!(decode_wallet_transfer(wt).is_err());
+    }
+
+    for bad_id in ["", "e\n1", &"e".repeat(wire::MAX_EVENT_ID_LEN + 1)] {
+        let mut wt = base_eth.clone();
+        wt.event_id = bad_id.to_owned();
+        assert!(decode_wallet_transfer(wt).is_err());
+    }
+    for bad_hash in ["", "0x1\t", &"h".repeat(wire::MAX_TX_HASH_LEN + 1)] {
+        let mut wt = base_eth.clone();
+        wt.tx_hash = bad_hash.to_owned();
+        assert!(decode_wallet_transfer(wt).is_err());
+    }
+    for bad_sym in ["", "ETH\0", &"S".repeat(wire::MAX_TOKEN_SYMBOL_LEN + 1)] {
+        let mut wt = base_eth.clone();
+        wt.token_symbol = bad_sym.to_owned();
+        assert!(decode_wallet_transfer(wt).is_err());
+    }
+
+    let base_sol = wire::WalletTransfer {
+        chain: wire::WalletChain::Solana,
+        event_id: "evt-sol-edge".to_owned(),
+        tx_hash: "5sig".to_owned(),
+        from_address: Some(valid_sol()),
+        to_address: None,
+        amount: "10.0".to_owned(),
+        token_symbol: "USDC".to_owned(),
+        token_address: Some("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v".to_owned()),
+        token_decimals: Some(6),
+        asset_kind: wire::WalletAssetKind::Spl,
+        tx_kind: wire::WalletTxKind::Transfer,
+        usd_value: Some(10.0),
+        timestamp_ms: 1_750_000_000_000,
+    };
+
+    for valid_sol_addr in [
+        "11111111111111111111111111111111".to_owned(),
+        "So11111111111111111111111111111111111111112".to_owned(),
+        "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v".to_owned(),
+    ] {
+        let mut wt = base_sol.clone();
+        wt.token_address = Some(valid_sol_addr.clone());
+        assert_eq!(
+            decode_wallet_transfer(wt).unwrap().token_address.as_deref(),
+            Some(valid_sol_addr.as_str())
+        );
+    }
+
+    let bytes_31 = bs58::encode([7u8; 31]).into_string();
+    let bytes_33 = bs58::encode([7u8; 33]).into_string();
+    let padded_leading_one = format!("1{}", valid_sol());
+    let over_44 = "JEKNVnkbo3jma5nREBBJCDoXFVeKkD56V3xKrvRmWxFG1".to_owned();
+    let padded_ws_sol = format!(" {} ", valid_sol());
+    for bad_sol in [
+        "",
+        "1111111111111111111111111111111",
+        "111111111111111111111111111111111",
+        bytes_31.as_str(),
+        bytes_33.as_str(),
+        padded_leading_one.as_str(),
+        over_44.as_str(),
+        padded_ws_sol.as_str(),
+        "0oIl1111111111111111111111111111111111111111",
+    ] {
+        let mut wt = base_sol.clone();
+        wt.token_address = Some(bad_sol.to_owned());
+        assert!(decode_wallet_transfer(wt).is_err(), "{bad_sol}");
+    }
+
+    for dec in [None, Some(0), Some(wire::MAX_WALLET_TOKEN_DECIMALS)] {
+        let mut wt = base_eth.clone();
+        wt.token_decimals = dec;
+        assert_eq!(decode_wallet_transfer(wt).unwrap().token_decimals, dec);
+    }
+    for bad_dec in [wire::MAX_WALLET_TOKEN_DECIMALS + 1, u8::MAX] {
+        let mut wt = base_eth.clone();
+        wt.token_decimals = Some(bad_dec);
+        assert!(decode_wallet_transfer(wt).is_err());
+    }
+
+    for usd in [
+        None,
+        Some(0.0),
+        Some(-0.0),
+        Some(f64::MIN_POSITIVE),
+        Some(f64::MAX),
+    ] {
+        let mut wt = base_eth.clone();
+        wt.usd_value = usd;
+        let decoded = decode_wallet_transfer(wt).unwrap();
+        assert_eq!(decoded.usd_value.map(f64::to_bits), usd.map(f64::to_bits));
+    }
+    for bad_usd in [
+        -1e-308_f64,
+        -f64::MIN_POSITIVE,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        let mut wt = base_eth.clone();
+        wt.usd_value = Some(bad_usd);
+        assert!(decode_wallet_transfer(wt).is_err());
+    }
+
+    let mut buf = bitcode::Buffer::new();
+    for ctrl in ["\n", "\x07", "\0", "\u{0085}"] {
+        for field in 0..7 {
+            let mut wt = base_eth.clone();
+            match field {
+                0 => wt.event_id = format!("ev{ctrl}1"),
+                1 => wt.tx_hash = format!("0x1{ctrl}"),
+                2 => wt.token_symbol = format!("USDC{ctrl}"),
+                3 => wt.amount = format!("1{ctrl}"),
+                4 => wt.from_address = Some(format!("{}{ctrl}", valid_evm())),
+                5 => wt.to_address = Some(format!("{ctrl}{}", valid_evm())),
+                _ => wt.token_address = Some(format!("{}{ctrl}", valid_evm())),
+            }
+            let bytes = encode_server_frame_into(
+                &wire::ServerFrame::Push(wire::PushEvent::WalletTransfer(wt)),
+                &mut buf,
+            );
+            assert!(decode_server_frame(&bytes, &mut buf).is_err());
+        }
+    }
+
+    for wt in [base_eth, base_sol] {
+        let bytes = encode_server_frame_into(
+            &wire::ServerFrame::Push(wire::PushEvent::WalletTransfer(wt)),
+            &mut buf,
+        );
+        for len in 0..bytes.len() {
+            let res = decode_server_frame(&bytes[..len], &mut buf);
+            assert!(res.is_err());
+        }
+        for idx in 0..bytes.len() {
+            for mask in [0xff_u8, 0x80_u8, 0x01_u8] {
+                let mut mutated = bytes.to_vec();
+                mutated[idx] ^= mask;
+                if let Ok(wire::ServerFrame::Push(ev)) = decode_server_frame(&mutated, &mut buf) {
+                    let _ = decode_push_event(ev);
+                }
+            }
+        }
     }
 }

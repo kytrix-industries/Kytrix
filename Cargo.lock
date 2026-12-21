@@ -6212,6 +6212,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "widget_crypto_wallets"
+version = "0.0.3"
+dependencies = [
+ "accesskit",
+ "ahash",
+ "audio",
+ "data_core",
+ "i18n",
+ "i18n_locales",
+ "kytrix_model",
+ "log",
+ "parking_lot 0.13.0",
+ "platform_audio",
+ "proptest",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "smol_str",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-util",
+ "ui",
+ "widget",
+]
+
+[[package]]
 name = "widget_economic_calendar"
 version = "0.0.3"
 dependencies = [
@@ -6228,28 +6255,6 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
- "smol_str",
- "thiserror",
- "time",
- "tokio",
- "tokio-util",
- "ui",
- "widget",
-]
-
-[[package]]
-name = "widget_ethereum_wallet"
-version = "0.0.3"
-dependencies = [
- "accesskit",
- "ahash",
- "data_core",
- "i18n",
- "i18n_locales",
- "kytrix_model",
- "proptest",
- "serde",
- "serde_json",
  "smol_str",
  "thiserror",
  "time",
@@ -6534,8 +6539,8 @@ dependencies = [
  "widget",
  "widget_candlestick",
  "widget_crypto_etf",
+ "widget_crypto_wallets",
  "widget_economic_calendar",
- "widget_ethereum_wallet",
  "widget_fear_and_greed",
  "widget_hyperliquid_wallet",
  "widget_liquidations",
@@ -6547,7 +6552,6 @@ dependencies = [
  "widget_perpetual_metrics",
  "widget_prediction_market",
  "widget_shipping_chokepoints",
- "widget_solana_wallet",
  "widget_volume_heatmap",
  "widget_watchlist",
  "widget_x_feed",
@@ -6564,28 +6568,6 @@ dependencies = [
  "i18n_locales",
  "kytrix_model",
  "lyon",
- "proptest",
- "serde",
- "serde_json",
- "smol_str",
- "thiserror",
- "time",
- "tokio",
- "tokio-util",
- "ui",
- "widget",
-]
-
-[[package]]
-name = "widget_solana_wallet"
-version = "0.0.3"
-dependencies = [
- "accesskit",
- "ahash",
- "data_core",
- "i18n",
- "i18n_locales",
- "kytrix_model",
  "proptest",
  "serde",
  "serde_json",

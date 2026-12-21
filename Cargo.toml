@@ -33,8 +33,8 @@ members = [
     "crates/widget_registry",
     "crates/widgets/candlestick",
     "crates/widgets/crypto_etf",
+    "crates/widgets/crypto_wallets",
     "crates/widgets/economic_calendar",
-    "crates/widgets/ethereum_wallet",
     "crates/widgets/fear_and_greed",
     "crates/widgets/hyperliquid_wallet",
     "crates/widgets/liquidations",
@@ -46,7 +46,6 @@ members = [
     "crates/widgets/perpetual_metrics",
     "crates/widgets/prediction_market",
     "crates/widgets/shipping_chokepoints",
-    "crates/widgets/solana_wallet",
     "crates/widgets/volume_heatmap",
     "crates/widgets/watchlist",
     "crates/widgets/x_feed",
@@ -361,8 +360,8 @@ widget = { path = "crates/widget" }
 widget_registry = { path = "crates/widget_registry" }
 widget_candlestick = { path = "crates/widgets/candlestick" }
 widget_crypto_etf = { path = "crates/widgets/crypto_etf" }
+widget_crypto_wallets = { path = "crates/widgets/crypto_wallets" }
 widget_economic_calendar = { path = "crates/widgets/economic_calendar" }
-widget_ethereum_wallet = { path = "crates/widgets/ethereum_wallet" }
 widget_fear_and_greed = { path = "crates/widgets/fear_and_greed" }
 widget_hyperliquid_wallet = { path = "crates/widgets/hyperliquid_wallet" }
 widget_liquidations = { path = "crates/widgets/liquidations" }
@@ -374,7 +373,6 @@ widget_pentagon_pizza_index = { path = "crates/widgets/pentagon_pizza_index" }
 widget_perpetual_metrics = { path = "crates/widgets/perpetual_metrics" }
 widget_prediction_market = { path = "crates/widgets/prediction_market" }
 widget_shipping_chokepoints = { path = "crates/widgets/shipping_chokepoints" }
-widget_solana_wallet = { path = "crates/widgets/solana_wallet" }
 widget_volume_heatmap = { path = "crates/widgets/volume_heatmap" }
 widget_watchlist = { path = "crates/widgets/watchlist" }
 widget_x_feed = { path = "crates/widgets/x_feed" }
