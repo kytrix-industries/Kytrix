@@ -6,10 +6,10 @@ use crate::{
     app::Window,
     color::Color,
     kit::context::UiContext,
-    math::{LogicalPx, ScaleFactor, px},
+    math::{LogicalPx, ScaleFactor, clamp_f32, px},
     resources::{DecodedImage, ImageContent, ImageFit, ParsedSvg, ResourceId},
     style::LayoutStyle,
-    theme::{IconSize, clamp_f32},
+    theme::IconSize,
     tree::NodeId,
 };
 

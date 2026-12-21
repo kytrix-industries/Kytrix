@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::{
     animation::{Easing, RepeatMode, TransitionCurve},
     color::Color,
-    math::{LogicalPoint, LogicalPx, Vec2, px},
+    math::{LogicalPoint, LogicalPx, Vec2, fin_f32, px},
     reactive::{ReactiveRuntime, Signal},
     style::{
         AmbientSpotlight, CanvasBackdrop, FocusRingStyle, FontFamilyRole, GradientKind,
@@ -19,16 +19,8 @@ pub const MODAL_BACKDROP_BLUR_PX: f32 = 36.0;
 pub const FROST_EDGE_HEIGHT_PX: f32 = 160.0;
 pub const BACKDROP_QUANTIZE_SECS: i64 = 15;
 
-#[allow(clippy::manual_clamp)]
-pub(crate) fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
-    v.max(lo).min(hi)
-}
-#[allow(clippy::manual_clamp)]
-pub(crate) fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
-    v.max(lo).min(hi)
-}
 pub(crate) fn clamp01(v: f32) -> f32 {
-    clamp_f32(v, 0.0, 1.0)
+    fin_f32(v, 0.0).clamp(0.0, 1.0)
 }
 
 macro_rules! pub_struct {

@@ -376,6 +376,19 @@ fn macos_chrome_double_click_drag_region_and_traffic_light_layout() {
         compute_centered_delta_x(7.0, 54.0, 7.0, 61.0, 62.0, 7.0, 2.0),
         1.0
     );
+    let ulp_delta = compute_centered_delta_x(12.2, 66.4, 12.2, 78.6, 66.4, 12.2, 2.0);
+    assert!(ulp_delta.is_finite());
+    let inf_delta =
+        compute_centered_delta_x(7.0, 54.0, 7.0, f64::INFINITY, f64::INFINITY, 7.0, 2.0);
+    assert!(inf_delta.is_finite());
+    let inf_origin_y = compute_centered_origin_y(
+        NSRect::new(NSPoint::new(7.0, 6.0), NSSize::new(15.0, f64::INFINITY)),
+        NSRect::new(NSPoint::new(7.0, 6.0), NSSize::new(15.0, 14.0)),
+        20.0,
+        f64::INFINITY,
+        2.0,
+    );
+    assert!(inf_origin_y.is_finite());
     assert_eq!(
         compute_centered_origin_y(
             NSRect::new(NSPoint::new(7.0, 6.0), NSSize::new(14.0, 18.0)),

@@ -1247,6 +1247,24 @@ fn vulkan_presenter_selection_recovery_and_swapchain_fallbacks() {
         compute_swapchain_extent(&caps_zero, (2560, 480)).map(|e| (e.width, e.height)),
         Some((1920, 480))
     );
+    assert_eq!(
+        compute_swapchain_extent(
+            &vk::SurfaceCapabilitiesKHR {
+                min_image_extent: vk::Extent2D {
+                    width: 800,
+                    height: 600,
+                },
+                max_image_extent: vk::Extent2D {
+                    width: 400,
+                    height: 300,
+                },
+                ..caps_zero
+            },
+            (500, 500),
+        )
+        .map(|e| (e.width, e.height)),
+        Some((800, 600))
+    );
 
     assert!(
         compute_swapchain_usage(
@@ -1269,6 +1287,14 @@ fn vulkan_presenter_selection_recovery_and_swapchain_fallbacks() {
             ..caps_zero
         }),
         4
+    );
+    assert_eq!(
+        compute_min_image_count(&vk::SurfaceCapabilitiesKHR {
+            min_image_count: 5,
+            max_image_count: 2,
+            ..caps_zero
+        }),
+        5
     );
 
     assert_eq!(classify_acquire_result(Ok((2, true))), Ok(Some((2, true))));

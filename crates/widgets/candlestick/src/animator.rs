@@ -1,3 +1,5 @@
+use ui::math::clamp_f64;
+
 use crate::store::CandlePoint;
 
 const OMEGA: f64 = 40.0;
@@ -76,19 +78,25 @@ impl MonotoneCritDamp {
         }
         let (cur_pos, cur_vel, _) = self.eval_pos_vel(t_now);
         let d0 = cur_pos - nt;
-        if d0.abs() <= CHANGE_EPS * scale {
+        if !d0.is_finite() || d0.abs() <= CHANGE_EPS * scale {
             self.snap(nt, t_now);
             return true;
         }
+        let cur_vel = if cur_vel.is_finite() { cur_vel } else { 0.0 };
         let v0 = if d0 > 0.0 {
-            cur_vel.clamp(-OMEGA * d0, 0.0)
+            clamp_f64(cur_vel, -OMEGA * d0, 0.0)
         } else {
-            cur_vel.clamp(0.0, -OMEGA * d0)
+            clamp_f64(cur_vel, 0.0, -OMEGA * d0)
         };
+        let c2 = v0 + OMEGA * d0;
+        if !c2.is_finite() {
+            self.snap(nt, t_now);
+            return true;
+        }
         self.target = nt;
         self.start_s = t_now;
         self.c1 = d0;
-        self.c2 = v0 + OMEGA * d0;
+        self.c2 = c2;
         self.init_dist = d0.abs();
         self.settled = false;
         true

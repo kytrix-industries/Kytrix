@@ -2420,3 +2420,51 @@ fn sash_resize_compact_typography_fallback_in_narrow_pane() {
     fx.pointer_up(narrow_pt, Modifiers::empty());
     fx.pump_idle();
 }
+
+#[test]
+fn sash_drag_session_handles_non_finite_extents_and_bounds() {
+    let cases = [
+        (
+            LogicalSize::new(px(400.0), px(300.0)),
+            (f32::NAN, f32::NAN),
+            LogicalPoint::new(px(200.0), px(150.0)),
+        ),
+        (
+            LogicalSize::new(px(400.0), px(300.0)),
+            (f32::INFINITY, f32::NEG_INFINITY),
+            LogicalPoint::new(px(200.0), px(150.0)),
+        ),
+        (
+            LogicalSize::new(px(f32::NAN), px(f32::INFINITY)),
+            (120.0, 120.0),
+            LogicalPoint::new(px(100.0), px(100.0)),
+        ),
+        (
+            LogicalSize::new(px(f32::INFINITY), px(300.0)),
+            (f32::INFINITY, 120.0),
+            LogicalPoint::new(px(100.0), px(100.0)),
+        ),
+    ];
+
+    for (container_size, min_extents, start_pos) in cases {
+        let mut session = SashDragSession::new(
+            SplitId::next(),
+            SplitOrientation::Horizontal,
+            SplitRatio::HALF,
+            start_pos,
+            container_size,
+            min_extents,
+            true,
+        );
+        for cur in [
+            LogicalPoint::new(px(250.0), px(150.0)),
+            LogicalPoint::new(px(f32::NAN), px(150.0)),
+            LogicalPoint::new(px(f32::INFINITY), px(150.0)),
+            LogicalPoint::new(px(f32::NEG_INFINITY), px(150.0)),
+        ] {
+            let outcome = session.solve(cur, true);
+            assert!(outcome.ratio.bps() >= SplitRatio::MIN_BPS);
+            assert!(outcome.ratio.bps() <= SplitRatio::MAX_BPS);
+        }
+    }
+}

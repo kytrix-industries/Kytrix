@@ -795,3 +795,66 @@ fn recluster_dedup_rebuilds_clusters_deterministically() {
     assert_eq!(cluster.sources.len(), 2);
     assert_eq!(cluster.head_wire_id.as_str(), "d1");
 }
+
+#[test]
+fn sticky_day_header_handles_negative_and_nan_row_heights() {
+    let mut engine = NewsEngine::new();
+    let cfg = NewsConfig {
+        view_mode: NewsViewMode::Feed,
+        ..NewsConfig::default()
+    };
+    let rules = CompiledKeywordRules::from_config(&cfg);
+    let theme = Theme::dark();
+    let tr = NewsTranslationController::new();
+    let day1 = 1_750_000_000_000_i64;
+    let day2 = day1 + 86_400_000;
+    let _ = engine.ingest_snapshot(
+        vec![
+            make_news(
+                "n_day1",
+                day1,
+                NewsKind::General,
+                NewsSource::Telegram,
+                Some("Wire"),
+                None,
+                "Day one headline",
+            ),
+            make_news(
+                "n_day2",
+                day2,
+                NewsKind::General,
+                NewsSource::Telegram,
+                Some("Wire"),
+                None,
+                "Day two headline",
+            ),
+        ],
+        UtcOffset::UTC,
+        &rules,
+    );
+    let _ = engine.rebuild_projection(
+        &cfg,
+        "",
+        600.0,
+        UtcOffset::UTC,
+        &tr,
+        &theme,
+        None,
+        Locale::En,
+    );
+    assert!(engine.day_headers.len() >= 2);
+    let h0_row = engine.day_headers[0].0;
+    let h1_y = engine.row_offsets[engine.day_headers[1].0];
+
+    for bad_h in [-28.0_f32, f32::NAN, f32::NEG_INFINITY] {
+        engine.row_heights[h0_row] = bad_h;
+        let sticky = engine
+            .sticky_day_header_at((h1_y - 10.0).max(0.0))
+            .expect("sticky header");
+        assert!(sticky.push_y.is_finite());
+        let sticky_past = engine
+            .sticky_day_header_at(h1_y + 5.0)
+            .expect("sticky header past");
+        assert!(sticky_past.push_y.is_finite());
+    }
+}

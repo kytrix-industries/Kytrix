@@ -8,6 +8,7 @@ use kytrix_model::domains::{
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
+use ui::math::clamp_f32;
 
 use crate::{
     clock::{event_utc_ms, local_date_and_hhmm, local_today},
@@ -1142,15 +1143,20 @@ impl CalendarEngine {
         }
         let owner_idx = *self.day_owner_of_row.get(first)? as usize;
         let owner = *self.day_headers.get(owner_idx)?;
-        let header_h = self
+        let raw_header_h = self
             .row_heights
             .get(owner.row_index)
             .copied()
             .unwrap_or(28.0);
+        let header_h = if raw_header_h.is_finite() {
+            raw_header_h.max(0.0)
+        } else {
+            0.0
+        };
         let push_up_offset_y = if let Some(next_header) = self.day_headers.get(owner_idx + 1) {
             let next_top_rel = self.row_offsets[next_header.row_index] - clamped;
             if next_top_rel < header_h {
-                (next_top_rel - header_h).clamp(-header_h, 0.0)
+                clamp_f32(next_top_rel - header_h, -header_h, 0.0)
             } else {
                 0.0
             }

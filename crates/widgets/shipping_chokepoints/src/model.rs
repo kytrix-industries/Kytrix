@@ -9,7 +9,7 @@ use kytrix_model::{
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset};
-use ui::kit::icon::IconName;
+use ui::{kit::icon::IconName, math::clamp_f32};
 use widget::{
     services::LanguageState,
     status::{FailureSpec, LocalizedText, NoticeSpec},
@@ -519,10 +519,10 @@ pub fn map_center() -> [f32; 2] {
 
 fn clamp_center(center: f32, half: f32, low: f32, high: f32) -> f32 {
     let (low_edge, high_edge) = (low + half, high - half);
-    if low_edge >= high_edge {
+    if !low_edge.is_finite() || !high_edge.is_finite() || low_edge >= high_edge {
         (low + high) / 2.0
     } else {
-        center.clamp(low_edge, high_edge)
+        clamp_f32(center, low_edge, high_edge)
     }
 }
 

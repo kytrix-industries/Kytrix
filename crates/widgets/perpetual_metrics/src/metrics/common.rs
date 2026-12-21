@@ -5,7 +5,7 @@ use ui::{
     chart::{BarInstance, ChartContent, ColoredVertex, DiscInstance, PolylineLayer},
     color::Color,
     finance::plot_frame::{NiceScale, PlotRect, compute_nice_scale},
-    math::{LogicalPoint, px},
+    math::{LogicalPoint, clamp_f32, px},
     theme::Theme,
 };
 use widget::services::LanguageState;
@@ -515,7 +515,13 @@ pub fn evaluate_hover(
     let hovered_index = input.base.proj.x_to_index(input.local_x, len)?;
     let snapped_x = input.base.proj.index_to_x(hovered_index);
     let plot = input.base.plot;
-    let crosshair_y = input.local_y.clamp(plot.y, plot.y + plot.height);
+    let draw_top = if plot.y.is_finite() { plot.y } else { 0.0 };
+    let draw_bottom = if plot.height.is_finite() {
+        (draw_top + plot.height).max(draw_top)
+    } else {
+        draw_top
+    };
+    let crosshair_y = clamp_f32(input.local_y, draw_top, draw_bottom);
 
     match (input.store, input.mode, input.base.aux) {
         (

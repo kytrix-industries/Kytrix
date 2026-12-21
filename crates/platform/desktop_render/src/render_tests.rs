@@ -6,9 +6,10 @@ use smol_str::SmolStr;
 use crate::{
     capacity::{
         AUX_TARGET_QUANTUM, BackendMode, BufferDamage, DamageTracker, SURFACE_CAPACITY_QUANTUM,
-        clamp_u32_rect, expand_u32_rect_for_f32, quantize_aux_capacity, quantize_surface_capacity,
-        rect_u32_overlaps_f32_padded, rects_overlap_padded, select_adapter_mode,
-        should_trim_capacity, surface_err, union_u32_rect, uv_subregion_params,
+        clamp_atlas_used_height, clamp_u32_rect, expand_u32_rect_for_f32, quantize_aux_capacity,
+        quantize_surface_capacity, rect_u32_overlaps_f32_padded, rects_overlap_padded,
+        select_adapter_mode, should_trim_capacity, surface_err, union_u32_rect,
+        uv_subregion_params,
     },
     color::{linear_to_srgb_u8, nth_root, pow_u32, premultiply_linear_srgba8, srgb_u8_to_linear},
     error::RenderError,
@@ -578,4 +579,11 @@ fn batch_plan_rebuilds_merges_and_flushes_overlaps() {
     assert_eq!(plan.quads.len(), 2);
     assert_eq!(GpuMotionSlot::default(), GpuMotionSlot::IDENTITY);
     let _ = Arc::new(TessellatedChart::default());
+
+    assert_eq!(clamp_atlas_used_height(None, 0), 0);
+    assert_eq!(clamp_atlas_used_height(Some(12), 0), 0);
+    assert_eq!(clamp_atlas_used_height(Some(0), 64), 1);
+    assert_eq!(clamp_atlas_used_height(Some(32), 64), 32);
+    assert_eq!(clamp_atlas_used_height(Some(128), 64), 64);
+    assert_eq!(clamp_atlas_used_height(None, 64), 64);
 }

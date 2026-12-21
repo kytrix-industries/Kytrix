@@ -14,6 +14,7 @@ use proptest::prelude::*;
 use time::UtcOffset;
 use ui::{
     color::Color,
+    finance::plot_frame::PlotRect,
     math::{LogicalPoint, px},
     reactive::ReactiveRuntime,
     theme::Theme,
@@ -28,7 +29,10 @@ use widget_perpetual_metrics::{
         RatioViewMode, StatisticsViewMode, TIMEFRAMES, TakerVolumeTabConfig, TakerVolumeViewMode,
     },
     metrics::{
-        common::{BaseSceneInput, MetricAux, MetricMode, SceneScratch, build_base_scene},
+        common::{
+            BaseSceneInput, HoverEvalInput, MetricAux, MetricMode, SceneScratch, build_base_scene,
+            evaluate_hover,
+        },
         long_short_ratio::build_equilibrium_split_mesh,
         open_interest::effective_unit,
     },
@@ -553,5 +557,70 @@ proptest! {
             let slot_after = after_proj.x_to_slot_f64(local_x);
             prop_assert!((slot_before - slot_after).abs() < 1e-4);
         }
+    }
+}
+
+#[test]
+fn regression_hover_handles_negative_and_nan_plot_rect() {
+    let pts = vec![
+        OpenInterestPoint {
+            timestamp: ts(1_700_000_000_000),
+            quantity: dec(100.0),
+            notional: Some(dec(5_000_000.0)),
+        },
+        OpenInterestPoint {
+            timestamp: ts(1_700_000_300_000),
+            quantity: dec(125.0),
+            notional: Some(dec(6_250_000.0)),
+        },
+    ];
+    let store = normalize_open_interest(pts).expect("oi");
+    let theme = Theme::dark();
+    let lang = make_lang();
+    let mut scratch = SceneScratch::default();
+    let mut vp = StatsViewport::default();
+    vp.clamp(store.len());
+    let mut base = build_base_scene(
+        BaseSceneInput {
+            metric: MetricKind::OpenInterest,
+            mode: MetricMode::OpenInterest(OpenInterestUnit::Coin),
+            store: &store,
+            prices: None,
+            meta: None,
+            viewport: &vp,
+            show_price_overlay: false,
+            canvas_w: 800.0,
+            canvas_h: 400.0,
+            time_zone: UtcOffset::UTC,
+            theme: &theme,
+            lang: &lang,
+        },
+        &mut scratch,
+    );
+    let x0 = base.proj.index_to_x(0);
+
+    for bad_plot in [
+        PlotRect::new(8.0, 24.0, 600.0, -40.0),
+        PlotRect::new(8.0, f32::NAN, 600.0, f32::NAN),
+    ] {
+        base.plot = bad_plot;
+        let frame = evaluate_hover(
+            HoverEvalInput {
+                metric: MetricKind::OpenInterest,
+                mode: MetricMode::OpenInterest(OpenInterestUnit::Coin),
+                store: &store,
+                prices: None,
+                meta: None,
+                base: &base,
+                local_x: x0,
+                local_y: 80.0,
+                time_zone: UtcOffset::UTC,
+                theme: &theme,
+                lang: &lang,
+            },
+            &mut scratch,
+        )
+        .expect("oi hover");
+        assert!(frame.crosshair_y.is_finite());
     }
 }

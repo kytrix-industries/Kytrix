@@ -29,7 +29,7 @@ use ui::{
         interactive::wire_click_handler,
     },
     math::{
-        CornerRadii, LogicalEdges, LogicalPoint, LogicalRect, px, scale_logical_length,
+        CornerRadii, LogicalEdges, LogicalPoint, LogicalRect, clamp_f32, px, scale_logical_length,
         snap_hairline_px,
     },
     style::{Clip, Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
@@ -1723,15 +1723,15 @@ impl WatchlistView {
         let track_rect = window.node_screen_rect(self.breadth_track);
         let tw = track_rect.size.width.value();
         let th = track_rect.size.height.value();
-        if tw <= 1.0 || th <= 1.0 {
+        if !tw.is_finite() || tw <= 1.0 || !th.is_finite() || th <= 1.0 {
             window.set_motion_scalar(self.breadth_up_bar, PropertyKind::Opacity, 0.0);
             window.set_motion_scalar(self.breadth_down_bar, PropertyKind::Opacity, 0.0);
             self.breadth_initialized = false;
             return;
         }
         let (up_r, _flat_r, down_r) = stats.ratios();
-        let up_w = (tw * up_r).clamp(0.0, tw);
-        let down_w = (tw * down_r).clamp(0.0, tw);
+        let up_w = clamp_f32(tw * up_r, 0.0, tw);
+        let down_w = clamp_f32(tw * down_r, 0.0, tw);
         let down_x = track_rect.origin.x.value() + (tw - down_w);
         let y = track_rect.origin.y.value();
         let reduce_motion = theme.config.reduce_motion || window.reduce_motion();

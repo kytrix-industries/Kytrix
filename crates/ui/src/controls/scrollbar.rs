@@ -7,7 +7,7 @@ use crate::{
     event::PointerButton,
     interaction::{EventPhase, Propagation, RoutedEvent},
     kit::context::{UiContext, ls},
-    math::{LogicalPoint, LogicalPx, LogicalRect, px},
+    math::{LogicalPoint, LogicalPx, LogicalRect, fin_f32, px},
     style::{Cursor, VisualStyle},
     theme::Theme,
     tree::NodeId,
@@ -130,9 +130,15 @@ impl ScrollbarRuntime {
                 self.host_rect.origin.y.0 + self.host_rect.size.height.0,
             ),
         };
-        let track = (main_span - EDGE_INSET_PX * 2.0 - self.corner_clearance).max(1.0);
-        let rest_len = ((self.viewport_len / self.content_len.max(self.viewport_len)) * track)
-            .clamp(REST_MIN_LEN_PX.min(track), track);
+        let main_start = fin_f32(main_start, 0.0);
+        let far_edge = fin_f32(far_edge, 0.0);
+        let track =
+            (fin_f32(main_span, 0.0) - EDGE_INSET_PX * 2.0 - fin_f32(self.corner_clearance, 0.0))
+                .max(1.0);
+        let vp = fin_f32(self.viewport_len, 0.0).max(0.0);
+        let ct = fin_f32(self.content_len, vp).max(vp);
+        let min_len = REST_MIN_LEN_PX.min(track);
+        let rest_len = fin_f32((vp / ct) * track, min_len).clamp(min_len, track);
         let exp_len = (rest_len + EXPAND_LEN_EACH_END_PX * 2.0)
             .max(EXPANDED_MIN_LEN_PX.min(track))
             .min(track);
@@ -141,19 +147,18 @@ impl ScrollbarRuntime {
 
     fn compute_rects(&self) -> ([f32; 4], [f32; 4], [f32; 4]) {
         let (main_start, far_edge, track, rest_len, exp_len) = self.track_and_exp_len();
-        let max_off = (self.content_len - self.viewport_len).max(1.0);
-        let raw_frac = (self.offset / max_off).clamp(0.0, 1.0);
+        let max_off = (fin_f32(self.content_len, 0.0) - fin_f32(self.viewport_len, 0.0)).max(1.0);
+        let raw_frac = fin_f32(fin_f32(self.offset, 0.0) / max_off, 0.0).clamp(0.0, 1.0);
         let frac = if self.reversed {
             1.0 - raw_frac
         } else {
             raw_frac
         };
-        let rest_pos = main_start + EDGE_INSET_PX + frac * (track - rest_len);
+        let lo = main_start + EDGE_INSET_PX;
+        let rest_pos = lo + frac * (track - rest_len).max(0.0);
         let center = rest_pos + rest_len * 0.5;
-        let exp_pos = (center - exp_len * 0.5).clamp(
-            main_start + EDGE_INSET_PX,
-            main_start + EDGE_INSET_PX + track - exp_len,
-        );
+        let hi = (lo + (track - exp_len).max(0.0)).max(lo);
+        let exp_pos = fin_f32(center - exp_len * 0.5, lo).clamp(lo, hi);
         let pack = |pos: f32, len: f32, thickness: f32, inset: f32| match self.axis {
             ScrollbarAxis::Vertical => [far_edge - inset - thickness, pos, thickness, len],
             ScrollbarAxis::Horizontal => [pos, far_edge - inset - thickness, len, thickness],
@@ -168,10 +173,14 @@ impl ScrollbarRuntime {
     fn drag_next_offset(&self, pos: LogicalPoint) -> f32 {
         let (_, _, track, _, exp_len) = self.track_and_exp_len();
         let usable = (track - exp_len).max(1.0);
-        let max_off = (self.content_len - self.viewport_len).max(0.0);
-        let delta = self.axis_pos(pos) - self.drag_start_pos;
+        let max_off = (fin_f32(self.content_len, 0.0) - fin_f32(self.viewport_len, 0.0)).max(0.0);
+        let delta = fin_f32(self.axis_pos(pos) - self.drag_start_pos, 0.0);
         let signed_delta = if self.reversed { -delta } else { delta };
-        (self.drag_start_off + signed_delta * (max_off / usable)).clamp(0.0, max_off)
+        fin_f32(
+            fin_f32(self.drag_start_off, 0.0) + signed_delta * (max_off / usable),
+            0.0,
+        )
+        .clamp(0.0, max_off)
     }
 
     fn sync_values(&mut self, win: &mut Window, viewport_len: f32, content_len: f32, offset: f32) {

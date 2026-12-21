@@ -10,7 +10,7 @@ use crate::{
         context::{UiContext, bg_vis, ls, row_c},
         interactive::st_bg,
     },
-    math::{LogicalPx, px},
+    math::{LogicalPx, clamp_f32, px},
     style::{Cursor, InheritValue, InheritedPatch, NodeStateStyle, VisualStyle},
     text::shaper::{TextAlign, TextWrap},
     theme::{ControlSize, TextRole, Theme},
@@ -44,12 +44,12 @@ fn sanitize_page_step(page_step: f32, step: Option<f32>, min: f32, max: f32) -> 
 }
 
 fn sanitize_value(raw: f32, min: f32, max: f32, step: Option<f32>) -> f32 {
-    let v = if raw.is_finite() { raw } else { min };
-    let clamped = v.clamp(min, max);
+    let (min, max) = sanitize_bounds(min, max);
+    let clamped = clamp_f32(raw, min, max);
     let snapped = match step {
         Some(s) => {
             let n = ((clamped - min) / s).round();
-            (min + n * s).clamp(min, max)
+            clamp_f32(min + n * s, min, max)
         }
         None => clamped,
     };

@@ -2,7 +2,7 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     chart::{BarInstance, ChartContent, ColoredMesh, DiscInstance, PolylineLayer},
     finance::plot_frame::{PlotRect, compute_nice_scale, push_horizontal_grid},
-    math::{LogicalPoint, px},
+    math::{LogicalPoint, clamp_f32, px},
 };
 
 use super::common::{
@@ -29,10 +29,15 @@ pub const fn effective_unit(requested: OpenInterestUnit, has_notional: bool) -> 
 }
 
 fn sub_bands(plot: PlotRect) -> (f32, f32, f32, f32) {
-    let main_top = plot.y;
-    let main_bottom = (plot.y + plot.height * 0.72).max(main_top + 4.0);
-    let delta_top = plot.y + plot.height * 0.78;
-    let delta_bottom = (plot.y + plot.height - 2.0).max(delta_top + 2.0);
+    let main_top = if plot.y.is_finite() { plot.y } else { 0.0 };
+    let plot_h = if plot.height.is_finite() {
+        plot.height.max(0.0)
+    } else {
+        0.0
+    };
+    let main_bottom = (main_top + plot_h * 0.72).max(main_top + 4.0);
+    let delta_top = main_top + plot_h * 0.78;
+    let delta_bottom = (main_top + plot_h - 2.0).max(delta_top + 2.0);
     (main_top, main_bottom, delta_top, delta_bottom)
 }
 
@@ -333,7 +338,7 @@ pub fn evaluate_hover(
                 .with_glow(glow.beacon_width, glow.beacon_alpha),
             );
         }
-        let clamped_y = crosshair_y.clamp(main_top, main_bottom);
+        let clamped_y = clamp_f32(crosshair_y, main_top, main_bottom);
         let p_val = y_to_value_band(
             clamped_y,
             left.scale.min,
@@ -366,7 +371,7 @@ pub fn evaluate_hover(
             theme.market_color(d_val >= 0.0),
         )
     } else {
-        let clamped_y = crosshair_y.clamp(main_top, main_bottom);
+        let clamped_y = clamp_f32(crosshair_y, main_top, main_bottom);
         let oi_val = y_to_value_band(
             clamped_y,
             base.right_axis.scale.min,

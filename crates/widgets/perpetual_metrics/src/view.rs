@@ -21,7 +21,7 @@ use ui::{
     event::PointerButton,
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
     kit::{context::UiContext, icon::IconName},
-    math::{LogicalEdges, LogicalPoint, LogicalSize, px},
+    math::{LogicalEdges, LogicalPoint, LogicalSize, clamp_f32, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextContent, TextStyle, TextWrap},
     theme::{ControlSize, SurfaceRole, TextRole, Theme, blend_over},
@@ -1918,6 +1918,11 @@ fn snap_physical(logical: f32, dpr: f32) -> f32 {
 
 #[inline]
 fn snap_clamped_physical(logical: f32, max_logical: f32, dpr: f32) -> f32 {
-    let max_phys = (max_logical.max(0.0) * dpr).floor();
-    (logical * dpr + 0.5).floor().clamp(0.0, max_phys) / dpr
+    let dpr = if dpr.is_finite() && dpr > 0.0 {
+        dpr
+    } else {
+        1.0
+    };
+    let max_phys = (max_logical.max(0.0) * dpr).floor().max(0.0);
+    clamp_f32((logical * dpr + 0.5).floor(), 0.0, max_phys) / dpr
 }

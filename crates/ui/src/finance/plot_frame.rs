@@ -5,8 +5,8 @@ use crate::{
     chart::{ChartContent, ChartLayer, PolylineLayer},
     color::Color,
     kit::context::{UiContext, col_g, row_c},
-    math::{LogicalEdges, LogicalPoint, px},
-    theme::{OverlaySurfaceRole, TextRole, clamp_f32, clamp_f64},
+    math::{LogicalEdges, LogicalPoint, clamp_f32, clamp_f64, px},
+    theme::{OverlaySurfaceRole, TextRole},
     tree::NodeId,
 };
 

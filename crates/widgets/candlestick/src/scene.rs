@@ -6,7 +6,7 @@ use ui::{
         ActiveBarGlow, ActiveBarGlowShape, BarInstance, ChartContent, DiscInstance, PolylineLayer,
     },
     color::Color,
-    math::{LogicalPoint, px},
+    math::{LogicalPoint, clamp_f32, px},
     theme::{Theme, relative_luminance},
 };
 
@@ -538,16 +538,16 @@ pub fn evaluate_crosshair(
     price_decimals: usize,
 ) -> Option<CrosshairOutput> {
     let len = store.len();
-    if len == 0 || plot_w <= 1.0 || pane_h <= 1.0 {
+    if len == 0 || !plot_w.is_finite() || plot_w <= 1.0 || !pane_h.is_finite() || pane_h <= 1.0 {
         return None;
     }
-    let lx = hover_local.x.value().clamp(0.0, plot_w);
-    let ly = hover_local.y.value().clamp(0.0, pane_h);
+    let lx = clamp_f32(hover_local.x.value(), 0.0, plot_w);
+    let ly = clamp_f32(hover_local.y.value(), 0.0, pane_h);
     let proj = viewport.x_projection(len, plot_w);
     let snapped_bar_slot = proj.x_to_slot(lx);
     let snapped_index = (snapped_bar_slot >= 0 && (snapped_bar_slot as usize) < len)
         .then_some(snapped_bar_slot as usize);
-    let snapped_x = proj.slot_to_x(snapped_bar_slot).clamp(0.0, plot_w);
+    let snapped_x = clamp_f32(proj.slot_to_x(snapped_bar_slot), 0.0, plot_w);
     let ts = slot_timestamp(
         store.timestamps(),
         snapped_bar_slot,

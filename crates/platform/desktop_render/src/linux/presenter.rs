@@ -107,20 +107,12 @@ pub(crate) fn compute_swapchain_extent(
     {
         return None;
     }
-    let w = requested
-        .0
-        .clamp(
-            caps.min_image_extent.width.max(1),
-            caps.max_image_extent.width,
-        )
-        .min(MAX_SURFACE_DIM);
-    let h = requested
-        .1
-        .clamp(
-            caps.min_image_extent.height.max(1),
-            caps.max_image_extent.height,
-        )
-        .min(MAX_SURFACE_DIM);
+    let min_w = caps.min_image_extent.width.max(1);
+    let max_w = caps.max_image_extent.width.max(min_w);
+    let w = requested.0.clamp(min_w, max_w).min(MAX_SURFACE_DIM);
+    let min_h = caps.min_image_extent.height.max(1);
+    let max_h = caps.max_image_extent.height.max(min_h);
+    let h = requested.1.clamp(min_h, max_h).min(MAX_SURFACE_DIM);
     Some(vk::Extent2D {
         width: w,
         height: h,
@@ -134,7 +126,8 @@ pub(crate) fn compute_swapchain_usage(supported: vk::ImageUsageFlags) -> vk::Ima
 
 pub(crate) fn compute_min_image_count(caps: &vk::SurfaceCapabilitiesKHR) -> u32 {
     if caps.max_image_count > 0 {
-        3u32.clamp(caps.min_image_count, caps.max_image_count)
+        let hi = caps.max_image_count.max(caps.min_image_count);
+        3u32.clamp(caps.min_image_count, hi)
     } else {
         3u32.max(caps.min_image_count)
     }

@@ -25,9 +25,9 @@ use windows::Win32::{
 
 use crate::{
     capacity::{
-        AUX_TARGET_QUANTUM, BackendMode, DamageTracker, clamp_u32_rect, expand_u32_rect_for_f32,
-        quantize_aux_capacity, rect_u32_overlaps_f32_padded, rects_overlap_padded,
-        should_trim_capacity, surface_err, uv_subregion_params,
+        AUX_TARGET_QUANTUM, BackendMode, DamageTracker, clamp_atlas_used_height, clamp_u32_rect,
+        expand_u32_rect_for_f32, quantize_aux_capacity, rect_u32_overlaps_f32_padded,
+        rects_overlap_padded, should_trim_capacity, surface_err, uv_subregion_params,
     },
     color::{linear_to_srgb_u8, srgb_u8_to_linear},
     error::RenderError,
@@ -1007,36 +1007,40 @@ impl D3d12Renderer {
             }
             let p = &mut self.atlas_pages[idx];
             if need_new || p.epoch != ep || (!inc_ok && p.rev != rev) {
-                let used_h = atlas.page_used_height(idx as u16).unwrap_or(s).clamp(1, s);
-                let bpp = kind.bytes_per_pixel();
-                let slice_len = used_h as usize * s as usize * bpp;
-                let frame_slot = &mut self.ring.slots[slot];
-                let (src, fp) = frame_slot.upload.alloc_tex_upload(
-                    &self.ctx.device,
-                    &self.tracker,
-                    &mut frame_slot.retired,
-                    s as u32,
-                    used_h as u32,
-                    bpp,
-                    fmt,
-                    &px[..slice_len],
-                )?;
-                if !need_new {
+                let used_h = clamp_atlas_used_height(atlas.page_used_height(idx as u16), s);
+                if used_h > 0 {
+                    let bpp = kind.bytes_per_pixel();
+                    let slice_len = used_h as usize * s as usize * bpp;
+                    let frame_slot = &mut self.ring.slots[slot];
+                    let (src, fp) = frame_slot.upload.alloc_tex_upload(
+                        &self.ctx.device,
+                        &self.tracker,
+                        &mut frame_slot.retired,
+                        s as u32,
+                        used_h as u32,
+                        bpp,
+                        fmt,
+                        &px[..slice_len],
+                    )?;
+                    if !need_new {
+                        transition_resource(
+                            &cmd,
+                            &p.tex.resource,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        );
+                    }
+                    copy_upload_to_texture(&cmd, &p.tex.resource, 0, 0, &src, fp);
+                    uploaded += slice_len as u64;
+                }
+                if used_h > 0 || need_new {
                     transition_resource(
                         &cmd,
                         &p.tex.resource,
-                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                         D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                     );
                 }
-                copy_upload_to_texture(&cmd, &p.tex.resource, 0, 0, &src, fp);
-                transition_resource(
-                    &cmd,
-                    &p.tex.resource,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                );
-                uploaded += slice_len as u64;
                 p.epoch = ep;
                 *full = true;
             }

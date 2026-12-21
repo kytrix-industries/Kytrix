@@ -12,7 +12,7 @@ use crate::{
     color::Color,
     interaction::{EventPhase, Propagation, RoutedEvent},
     kit::context::{UiContext, ls},
-    math::{LogicalEdges, LogicalRect, LogicalSize, nn_f32, px},
+    math::{LogicalEdges, LogicalRect, LogicalSize, clamp_f32, nn_f32, px},
     style::{Cursor, FontFamilyRole, LayoutStyle, VisualStyle},
     text::shaper::{TextContent, TextOverflow, TextStyle, TextWrap, UnitGlyphMetrics},
     theme::Theme,
@@ -64,6 +64,7 @@ fn squarify_worst(row_sum: f64, a_max: f64, a_min: f64, s: f64) -> f64 {
     ((s2 * a_max) / sum2.max(f64::MIN_POSITIVE)).max(sum2 / (s2 * a_min).max(f64::MIN_POSITIVE))
 }
 
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn push_treemap_tile(
     index: usize,
@@ -71,18 +72,15 @@ fn push_treemap_tile(
     ty: f64,
     tw: f64,
     th: f64,
-    bounds: LogicalRect,
+    clip: [f32; 4],
     gutter: f32,
     out: &mut Vec<TreemapLayoutRect>,
 ) {
-    let bx0 = bounds.origin.x.0;
-    let by0 = bounds.origin.y.0;
-    let bx1 = bounds.right().0;
-    let by1 = bounds.bottom().0;
-    let x0 = (tx as f32).clamp(bx0, bx1);
-    let x1 = ((tx + tw) as f32).clamp(x0, bx1);
-    let y0 = (ty as f32).clamp(by0, by1);
-    let y1 = ((ty + th) as f32).clamp(y0, by1);
+    let [bx0, by0, bx1, by1] = clip;
+    let x0 = clamp_f32(tx as f32, bx0, bx1);
+    let x1 = clamp_f32((tx + tw) as f32, x0, bx1);
+    let y0 = clamp_f32(ty as f32, by0, by1);
+    let y1 = clamp_f32((ty + th) as f32, y0, by1);
     let bw = (x1 - x0).max(0.0);
     let bh = (y1 - y0).max(0.0);
     let (gx, gy) = (
@@ -137,6 +135,12 @@ pub fn compute_treemap_layout_into(
     }
     out.reserve(items.len());
     let g = nn_f32(gutter);
+    let clip = [
+        bounds.origin.x.0,
+        bounds.origin.y.0,
+        bounds.right().0,
+        bounds.bottom().0,
+    ];
     let mut rx = f64::from(bounds.origin.x.0);
     let mut ry = f64::from(bounds.origin.y.0);
     let mut rw = f64::from(bounds.size.width.0);
@@ -147,7 +151,7 @@ pub fn compute_treemap_layout_into(
     while start < n {
         if rw <= 0.0 || rh <= 0.0 || rem_weight <= 0.0 {
             for &(idx, _) in &items[start..] {
-                push_treemap_tile(idx, rx, ry, 0.0, 0.0, bounds, g, out);
+                push_treemap_tile(idx, rx, ry, 0.0, 0.0, clip, g, out);
             }
             break;
         }
@@ -194,7 +198,7 @@ pub fn compute_treemap_layout_into(
                 } else {
                     (rh * (wk / row_w_sum)).clamp(0.0, (row_end_y - cy).max(0.0))
                 };
-                push_treemap_tile(orig_idx, rx, cy, strip_w, tile_h, bounds, g, out);
+                push_treemap_tile(orig_idx, rx, cy, strip_w, tile_h, clip, g, out);
                 cy += tile_h;
             }
             rx += strip_w;
@@ -209,7 +213,7 @@ pub fn compute_treemap_layout_into(
                 } else {
                     (rw * (wk / row_w_sum)).clamp(0.0, (row_end_x - cx).max(0.0))
                 };
-                push_treemap_tile(orig_idx, cx, ry, tile_w, strip_h, bounds, g, out);
+                push_treemap_tile(orig_idx, cx, ry, tile_w, strip_h, clip, g, out);
                 cx += tile_w;
             }
             ry += strip_h;

@@ -105,6 +105,14 @@ pub(crate) fn union_u32_rect(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
     [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
 }
 
+pub(crate) fn clamp_atlas_used_height(used_height: Option<u16>, page_size: u16) -> u16 {
+    if page_size == 0 {
+        0
+    } else {
+        used_height.unwrap_or(page_size).clamp(1, page_size)
+    }
+}
+
 pub(crate) fn clamp_u32_rect(r: [u32; 4], bounds: (u32, u32)) -> Option<[u32; 4]> {
     let (bw, bh) = (bounds.0.max(1), bounds.1.max(1));
     let x0 = r[0].min(bw);

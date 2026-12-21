@@ -19,6 +19,8 @@ use crate::{
     controls::{
         button::{SegmentedControl, SegmentedOption},
         navigation::ScrollArea,
+        scrollbar::OverlayScrollbar,
+        slider::Slider,
         tabs::{
             animate_underline_tab_indicator, underline_tab_container_layout,
             underline_tab_indicator_layout, underline_tab_indicator_visual,
@@ -2430,4 +2432,125 @@ fn window_pointer_capture_routes_key_events_and_respects_modal_gate() {
     assert_eq!(gated_capture.target, Some(modal_capture));
     assert_eq!(w.focused_node(), Some(modal_focusable));
     assert!(w.close_overlay_immediately(modal_id));
+}
+
+#[test]
+fn scrollbar_dpi_ulp_rounding_slider_bounds_and_restore_scroll_nan_regression() {
+    let mut app = App::new();
+    let theme = Theme::from_config(ThemeConfig::default());
+    let win_id = app.create_window(
+        "clamp-reg",
+        LogicalSize::new(px(800.0), px(600.0)),
+        ScaleFactor::new(1.25),
+    );
+    let mut shaper = TextShaper::new();
+    let mut atlas = GlyphAtlas::new(512, 2);
+
+    let (sb_dpi, sb_frac, sb_horiz, sb_rev, mut slider_h, scroll_vp, editor_node) = {
+        let w = app.window_mut(win_id).expect("window");
+        let root = w.root();
+        let host_dpi = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(0.0), px(48.0))
+                    .size(px(200.0), px(252.8)),
+                VisualStyle::default(),
+            )
+            .expect("host_dpi");
+        let host_frac = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(220.0), px(200.0))
+                    .size(px(200.0), px(71.3)),
+                VisualStyle::default(),
+            )
+            .expect("host_frac");
+        let host_h = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(48.0), px(340.0))
+                    .size(px(252.8), px(80.0)),
+                VisualStyle::default(),
+            )
+            .expect("host_h");
+        let scroll_vp = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(440.0), px(40.0))
+                    .size(px(160.0), px(120.0)),
+                VisualStyle::default(),
+            )
+            .expect("scroll_vp");
+        w.enable_scroll(scroll_vp, ScrollAxes::Both);
+        let editor_node = w
+            .create_text(
+                scroll_vp,
+                UiContext::alloc_text_id(),
+                LayoutStyle::default().size(px(120.0), px(24.0)),
+                VisualStyle::default(),
+                TextContent::plain("abc"),
+            )
+            .expect("editor_node");
+        w.insert_editor(editor_node, TextEditor::with_text("abc"));
+        w.set_focus_policy(editor_node, FocusPolicy::TabStop);
+        let _ = w.focus_node(editor_node, true);
+
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let sb_dpi = OverlayScrollbar::vertical().mount(&mut ctx, host_dpi, |_| {});
+        let sb_frac = OverlayScrollbar::vertical().mount(&mut ctx, host_frac, |_| {});
+        let sb_horiz = OverlayScrollbar::horizontal().mount(&mut ctx, host_h, |_| {});
+        let sb_rev = OverlayScrollbar::vertical()
+            .reversed(true)
+            .mount(&mut ctx, host_dpi, |_| {});
+        let slider_h = Slider::new(100.0, 10.0, f32::NAN)
+            .step(2.5)
+            .mount(&mut ctx, root);
+        (
+            sb_dpi,
+            sb_frac,
+            sb_horiz,
+            sb_rev,
+            slider_h,
+            scroll_vp,
+            editor_node,
+        )
+    };
+
+    let w = app.window_mut(win_id).expect("window");
+    w.flush_layout(&mut shaper);
+    sb_dpi.sync(w, 252.8, 264.0, 0.0);
+    sb_dpi.sync(w, 252.8, 264.0, 5.0);
+    sb_dpi.sync(w, f32::NAN, f32::INFINITY, f32::NAN);
+    sb_frac.sync(w, 71.3, 80.0, 2.0);
+    sb_horiz.sync(w, 252.8, 264.0, 4.0);
+    sb_rev.sync(w, 252.8, 264.0, 5.0);
+
+    assert!(slider_h.value().is_finite());
+    assert!(slider_h.value() >= 10.0 && slider_h.value() <= 100.0);
+    let _ = slider_h.set_value(w, f32::NAN, &theme);
+    assert!(slider_h.value().is_finite());
+    let _ = slider_h.set_value(w, f32::INFINITY, &theme);
+    assert!(slider_h.value().is_finite());
+
+    w.restore_scroll_offset(
+        scroll_vp,
+        LogicalPoint::new(px(f32::NAN), px(f32::INFINITY)),
+    );
+    assert_eq!(w.scroll_offset(scroll_vp), LogicalPoint::ZERO);
+    w.restore_scroll_offset(scroll_vp, LogicalPoint::new(px(-5.0), px(12.0)));
+    assert_eq!(
+        w.scroll_offset(scroll_vp),
+        LogicalPoint::new(px(0.0), px(12.0))
+    );
+    let mut skip = MockSkipRenderer;
+    let _ = w.step_frame(0.0, 0.016, &mut shaper, &mut atlas, &mut skip);
+    assert_eq!(w.focused_node(), Some(editor_node));
 }

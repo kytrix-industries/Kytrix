@@ -2859,3 +2859,80 @@ fn scene_all_five_chart_styles_semantics_glow_and_fast_path_equivalence() {
         }
     }
 }
+
+#[test]
+fn regression_live_bar_animator_retarget_extreme_and_nan_never_panics() {
+    let mut anim = LiveBarAnimator::default();
+    let ts = 1_700_000_000_000_i64;
+    let bar = |open, high, low, close| CandlePoint {
+        timestamp: ts,
+        open,
+        high,
+        low,
+        close,
+        volume: 10.0,
+    };
+
+    anim.start_new_bar(bar(1e307, 1e308, -1e308, 1e308), 0.0, false);
+    let _ = anim.retarget(bar(1e307, 1e308, -1e308, -1e308), 0.01, false);
+    let _ = anim.retarget(bar(1e307, 1e308, -1e308, 1e308), 0.02, false);
+    let _ = anim.retarget(
+        bar(100.0, f64::NAN, f64::NEG_INFINITY, f64::INFINITY),
+        0.03,
+        false,
+    );
+    let vis = anim.sample(bar(100.0, 105.0, 95.0, 102.0), 0.04, false);
+    assert!(vis.open.is_finite());
+    assert!(vis.high.is_finite());
+    assert!(vis.low.is_finite());
+    assert!(vis.close.is_finite());
+}
+
+#[test]
+fn regression_evaluate_crosshair_rejects_nan_dimensions() {
+    let mut store = CandleStore::default();
+    store.seed_points(vec![CandlePoint {
+        timestamp: 1_700_000_000_000,
+        open: 100.0,
+        high: 110.0,
+        low: 90.0,
+        close: 105.0,
+        volume: 50.0,
+    }]);
+    let vp = ChartViewport::default();
+    let transform = YTransform::new(PriceScaleMode::Linear, 90.0, 110.0, 100.0, 0.0, 100.0, true);
+    let hover = LogicalPoint::new(px(40.0), px(40.0));
+
+    assert!(
+        evaluate_crosshair(
+            0,
+            PaneId::Main,
+            hover,
+            f32::NAN,
+            100.0,
+            &store,
+            &vp,
+            &transform,
+            TimeFrame::Hour1,
+            UtcOffset::UTC,
+            2,
+        )
+        .is_none()
+    );
+    assert!(
+        evaluate_crosshair(
+            0,
+            PaneId::Main,
+            hover,
+            400.0,
+            f32::NAN,
+            &store,
+            &vp,
+            &transform,
+            TimeFrame::Hour1,
+            UtcOffset::UTC,
+            2,
+        )
+        .is_none()
+    );
+}

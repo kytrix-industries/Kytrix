@@ -11,7 +11,9 @@ use kytrix_model::{
 use proptest::prelude::*;
 use smol_str::SmolStr;
 use time::{Date, Duration, Month, UtcOffset};
-use ui::{chart::ChartLayer, reactive::ReactiveRuntime, theme::Theme};
+use ui::{
+    chart::ChartLayer, finance::plot_frame::PlotRect, reactive::ReactiveRuntime, theme::Theme,
+};
 use widget::{
     contract::Widget,
     descriptor::{InstrumentRole, WidgetCategory},
@@ -37,7 +39,8 @@ use widget_crypto_etf::{
     },
     scene::{
         EtfSceneScratch, FlowBaseSceneInput, FlowHoverInput, IssuersBaseSceneInput,
-        build_flow_base_scene, build_issuers_base_scene, evaluate_flow_hover,
+        IssuersHoverInput, build_flow_base_scene, build_issuers_base_scene, evaluate_flow_hover,
+        evaluate_issuers_hover,
     },
     viewport::{DEFAULT_VISIBLE_BARS, EtfViewport, MIN_VISIBLE_BARS, VisibleRange},
     widget::CryptoEtfWidget,
@@ -1474,4 +1477,77 @@ fn single_day_total_only_and_negative_zero_scene_edge_cases() {
     })
     .expect("hover on total-only row");
     assert_eq!(hover.breakdown.expect("breakdown").unreported_count, 2);
+}
+
+#[test]
+fn regression_hover_handles_negative_and_nan_plot_rect() {
+    let parsed = EtfSnapshot::from_model(build_sample_snapshot()).expect("sample snapshot");
+    let btc = parsed.matrix(EtfAsset::Btc);
+    let proj = EtfProjection::build(&btc, btc.all_tickers_mask(), EtfGranularity::Daily);
+    let mut vp = EtfViewport::default();
+    vp.apply_window_preset(EtfWindow::Days90, &proj.bars);
+    let theme = Theme::dark();
+    let lang = make_lang();
+    let mut scratch = EtfSceneScratch::default();
+
+    let mut flow_base = build_flow_base_scene(
+        FlowBaseSceneInput {
+            matrix: &btc,
+            proj: &proj,
+            viewport: &vp,
+            bar_mode: EtfBarMode::Net,
+            show_cumulative: true,
+            ma_period: EtfMaPeriod::Off,
+            canvas_w: 800.0,
+            canvas_h: 400.0,
+            theme: &theme,
+            lang: &lang,
+        },
+        &mut scratch,
+    );
+    let mut issuers_base = build_issuers_base_scene(
+        IssuersBaseSceneInput {
+            matrix: &btc,
+            proj: &proj,
+            day_start: 0,
+            day_end: btc.day_count(),
+            canvas_w: 800.0,
+            canvas_h: 400.0,
+            theme: &theme,
+            lang: &lang,
+        },
+        &mut scratch,
+    );
+    let fx = flow_base.proj.index_to_x(0);
+    let ix = issuers_base.proj.index_to_x(0);
+
+    for bad_plot in [
+        PlotRect::new(8.0, 24.0, 600.0, -40.0),
+        PlotRect::new(8.0, f32::NAN, 600.0, f32::NAN),
+    ] {
+        flow_base.plot = bad_plot;
+        let fh = evaluate_flow_hover(FlowHoverInput {
+            matrix: &btc,
+            proj: &proj,
+            base: &flow_base,
+            local_pos: Some((fx, 100.0)),
+            pinned_bar: None,
+            theme: &theme,
+            lang: &lang,
+        })
+        .expect("flow hover");
+        assert!(fh.crosshair_y.is_finite());
+
+        issuers_base.plot = bad_plot;
+        let ih = evaluate_issuers_hover(IssuersHoverInput {
+            matrix: &btc,
+            proj: &proj,
+            base: &issuers_base,
+            local_x: ix,
+            local_y: 100.0,
+            theme: &theme,
+        })
+        .expect("issuers hover");
+        assert!(ih.crosshair_y.is_finite());
+    }
 }

@@ -1006,9 +1006,9 @@ impl Painter<'_> {
                     cr
                 };
                 let cw = snap_hairline_px(1.5, dpr);
-                let cx = (tdr[0] + cr.origin.x.0 * dpr)
-                    .round()
-                    .clamp(dr[0], (dr[0] + dr[2] - cw).max(dr[0]));
+                let lo = fin_f32(dr[0], 0.0);
+                let hi = (lo + nn_f32(dr[2]) - cw).max(lo);
+                let cx = fin_f32((tdr[0] + cr.origin.x.0 * dpr).round(), lo).clamp(lo, hi);
                 self.emit_solid(
                     [cx, sl_y, cw, sl_h],
                     [0.5 * dpr; 4],

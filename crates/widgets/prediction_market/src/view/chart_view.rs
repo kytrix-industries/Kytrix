@@ -9,7 +9,7 @@ use ui::{
     event::{Modifiers, PointerButton},
     interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{context::UiContext, icon::IconName},
-    math::{LogicalEdges, LogicalPoint, LogicalRect, px},
+    math::{LogicalEdges, LogicalPoint, LogicalRect, clamp_f32, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     theme::{ControlSize, SurfaceRole, TextRole, Theme},
     tree::NodeId,
@@ -636,17 +636,40 @@ impl ChartView {
                 }
             }
             let est_w = 190.0f32;
-            let est_h = (28.0 + (hover.curve_readouts.len() as f32) * 18.0).min(self.last_plot.h);
-            let rx = if x_h + 14.0 + est_w <= self.last_plot.right() {
+            let plot_left = if self.last_plot.left().is_finite() {
+                self.last_plot.left()
+            } else {
+                0.0
+            };
+            let plot_right = if self.last_plot.right().is_finite() {
+                self.last_plot.right().max(plot_left)
+            } else {
+                plot_left
+            };
+            let plot_top = if self.last_plot.top().is_finite() {
+                self.last_plot.top()
+            } else {
+                0.0
+            };
+            let plot_bottom = if self.last_plot.bottom().is_finite() {
+                self.last_plot.bottom().max(plot_top)
+            } else {
+                plot_top
+            };
+            let plot_h = (plot_bottom - plot_top).max(0.0);
+            let est_h = (28.0 + (hover.curve_readouts.len() as f32) * 18.0).min(plot_h);
+            let min_x = plot_left + 6.0;
+            let max_x = (plot_right - est_w).max(min_x);
+            let raw_rx = if x_h + 14.0 + est_w <= plot_right {
                 x_h + 14.0
             } else {
-                (x_h - est_w - 14.0).max(self.last_plot.left() + 6.0)
+                x_h - est_w - 14.0
             };
-            let y_h = hover.hover_y.unwrap_or(self.last_plot.top() + 8.0);
-            let ry = (y_h + 10.0).clamp(
-                self.last_plot.top() + 6.0,
-                (self.last_plot.bottom() - est_h - 6.0).max(6.0),
-            );
+            let rx = clamp_f32(raw_rx, min_x, max_x);
+            let y_h = hover.hover_y.unwrap_or(plot_top + 8.0);
+            let min_y = plot_top + 6.0;
+            let max_y = (plot_bottom - est_h - 6.0).max(min_y);
+            let ry = clamp_f32(y_h + 10.0, min_y, max_y);
             window.set_motion_scalar(self.readout_box, PropertyKind::TranslateX, rx);
             window.set_motion_scalar(self.readout_box, PropertyKind::TranslateY, ry);
             window.set_motion_scalar(self.readout_box, PropertyKind::Opacity, 1.0);

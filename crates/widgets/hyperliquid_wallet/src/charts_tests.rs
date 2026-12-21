@@ -14,7 +14,9 @@ use market_model::{
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui::{chart::ChartLayer, reactive::ReactiveRuntime, theme::Theme};
+use ui::{
+    chart::ChartLayer, finance::plot_frame::PlotRect, reactive::ReactiveRuntime, theme::Theme,
+};
 use widget::services::LanguageState;
 
 use super::{
@@ -25,9 +27,9 @@ use super::{
     charts::{
         EquityChartMode, SceneScratch, TimelineHoverParams, build_coin_pnl_base,
         build_coin_pnl_hover, build_daily_pnl_base, build_daily_pnl_hover, build_drawdown_base,
-        build_drawdown_hover, build_equity_pnl_base, build_equity_pnl_hover,
-        build_exposure_treemap_items, build_sparkline, build_timeline_base, build_timeline_hover,
-        timeline_hit_bucket,
+        build_drawdown_hover, build_drawdown_hover_at_index, build_equity_pnl_base,
+        build_equity_pnl_hover, build_exposure_treemap_items, build_sparkline, build_timeline_base,
+        build_timeline_hover, timeline_hit_bucket,
     },
     config::{PortfolioRange, PortfolioScope, TimelineMetric, TimelineWindow},
     format::PRIVACY_MASK,
@@ -350,4 +352,152 @@ fn daily_coin_timeline_and_treemap_charts_build_and_mask() {
     assert_eq!(tree.len(), 2);
     assert_eq!(tree[0].title, "BTC/USDC:USDC");
     assert_eq!(tree[0].subtitle, "+40.00%");
+}
+
+#[test]
+fn hover_builders_handle_negative_and_nan_plot_rects() {
+    let theme = Theme::dark();
+    let lang = en_lang();
+    let mut scratch = SceneScratch::default();
+    let pf = sample_portfolio();
+    let analytics = compute_portfolio_analytics(&pf, PortfolioRange::Week, PortfolioScope::Total);
+    let mut eq_base = build_equity_pnl_base(
+        &analytics,
+        EquityChartMode::Equity,
+        400.0,
+        160.0,
+        UtcOffset::UTC,
+        false,
+        &theme,
+        &lang,
+        &mut scratch,
+    );
+    let mut dd_base = build_drawdown_base(
+        &analytics,
+        400.0,
+        160.0,
+        UtcOffset::UTC,
+        &theme,
+        &lang,
+        &mut scratch,
+    );
+    let daily_bars = vec![
+        DailyPnlBar {
+            day_start_ms: 1_700_000_000_000,
+            realized_pnl: Decimal::from(120),
+            fill_count: 3,
+            volume_usd: Decimal::from(5_000),
+        },
+        DailyPnlBar {
+            day_start_ms: 1_700_086_400_000,
+            realized_pnl: Decimal::from(-40),
+            fill_count: 1,
+            volume_usd: Decimal::from(2_000),
+        },
+    ];
+    let mut daily_base = build_daily_pnl_base(
+        &daily_bars,
+        400.0,
+        160.0,
+        UtcOffset::UTC,
+        false,
+        &theme,
+        &lang,
+        &mut scratch,
+    );
+    let now = 1_700_200_000_000_i64;
+    let fill = HyperliquidUserFill {
+        address: EvmAddress::from_bytes([1; 20]),
+        listing: ListingKey::new(
+            VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP),
+            "BTC/USDC:USDC",
+        ),
+        tid: 1,
+        oid: 1,
+        hash: SmolStr::new_static("0x1"),
+        timestamp: UnixMillis::new(now - 10_000).expect("ts"),
+        side: TradeSide::Buy,
+        quantity: Decimal::from(2),
+        price: Decimal::from(50_000),
+        start_position: Decimal::from(-1),
+        closed_pnl: Decimal::from(250),
+        fee: Decimal::from(5),
+        fee_token: SmolStr::new_static("USDC"),
+        crossed: true,
+        liquidation: false,
+        direction: Some(HyperliquidFillDirection::ShortToLong),
+    };
+    let tl = build_execution_timeline(&[fill], TimelineWindow::H6, now, 12);
+    let mut tl_base = build_timeline_base(
+        &tl,
+        TimelineMetric::Notional,
+        400.0,
+        160.0,
+        UtcOffset::UTC,
+        false,
+        &theme,
+        &mut scratch,
+    );
+
+    for bad_plot in [
+        PlotRect::new(8.0, 20.0, 200.0, -50.0),
+        PlotRect::new(8.0, f32::NAN, 200.0, f32::NAN),
+    ] {
+        eq_base.plot = bad_plot;
+        let eq_h = build_equity_pnl_hover(
+            &analytics,
+            EquityChartMode::Equity,
+            &eq_base,
+            100.0,
+            50.0,
+            UtcOffset::UTC,
+            false,
+            &theme,
+            &lang,
+        )
+        .expect("eq hover");
+        assert!(eq_h.crosshair_y.is_finite());
+
+        dd_base.plot = bad_plot;
+        let dd_h = build_drawdown_hover_at_index(
+            &analytics,
+            &dd_base,
+            0,
+            50.0,
+            UtcOffset::UTC,
+            &theme,
+            &lang,
+        )
+        .expect("dd hover");
+        assert!(dd_h.crosshair_y.is_finite());
+
+        daily_base.plot = bad_plot;
+        let daily_h = build_daily_pnl_hover(
+            &daily_bars,
+            &daily_base,
+            100.0,
+            50.0,
+            UtcOffset::UTC,
+            false,
+            &theme,
+            &lang,
+        )
+        .expect("daily hover");
+        assert!(daily_h.crosshair_y.is_finite());
+
+        tl_base.plot = bad_plot;
+        let tl_h = build_timeline_hover(TimelineHoverParams {
+            timeline: &tl,
+            metric: TimelineMetric::Notional,
+            base: &tl_base,
+            local_x: 100.0,
+            local_y: 50.0,
+            time_zone: UtcOffset::UTC,
+            privacy_mode: false,
+            theme: &theme,
+            lang: &lang,
+        })
+        .expect("tl hover");
+        assert!(tl_h.crosshair_y.is_finite());
+    }
 }

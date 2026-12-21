@@ -1,6 +1,7 @@
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use bytes::Bytes;
+use proptest::prelude::*;
 use smol_str::SmolStr;
 
 use crate::{
@@ -17,6 +18,7 @@ use crate::{
     },
     color::{Color, nth_root, pow_u32},
     event::{ImeClause, ImeClauseKind, ImeEvent, ImePreedit, InputKind, KeyCode, Modifiers},
+    finance::treemap::compute_treemap_layout,
     headless::HeadlessRenderer,
     kit::{
         context::UiContext,
@@ -25,8 +27,8 @@ use crate::{
     },
     layout::{LayoutStore, scale_taffy_style, snap_centered_icon_px},
     math::{
-        Affine2D, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, ScaleFactor, Vec2, px,
-        snap_box_edges,
+        Affine2D, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, ScaleFactor, Vec2, clamp_f32,
+        clamp_f64, px, snap_box_edges,
     },
     reactive::{EffectId, GenSlab, ReactiveRuntime},
     render::types::BackendMode,
@@ -2583,6 +2585,15 @@ fn animation_chart_and_scene_remaining_branches() {
 }
 
 fn build_var_glyf_ttf(with_colr: bool) -> Vec<u8> {
+    build_var_glyf_ttf_with_fvar(with_colr, 100, 400, 900)
+}
+
+fn build_var_glyf_ttf_with_fvar(
+    with_colr: bool,
+    fvar_min: u32,
+    fvar_def: u32,
+    fvar_max: u32,
+) -> Vec<u8> {
     let push_u16 = |b: &mut Vec<u8>, v: u16| b.extend_from_slice(&v.to_be_bytes());
     let push_i16 = |b: &mut Vec<u8>, v: i16| b.extend_from_slice(&v.to_be_bytes());
     let push_u32 = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_be_bytes());
@@ -2669,9 +2680,9 @@ fn build_var_glyf_ttf(with_colr: bool) -> Vec<u8> {
     push_u16(&mut fvar, 0);
     push_u16(&mut fvar, 0);
     fvar.extend_from_slice(b"wght");
-    push_u32(&mut fvar, 100 << 16);
-    push_u32(&mut fvar, 400 << 16);
-    push_u32(&mut fvar, 900 << 16);
+    push_u32(&mut fvar, fvar_min << 16);
+    push_u32(&mut fvar, fvar_def << 16);
+    push_u32(&mut fvar, fvar_max << 16);
     push_u16(&mut fvar, 0);
     push_u16(&mut fvar, 257);
 
@@ -3279,4 +3290,144 @@ fn latin_cap_mid_px_cache_and_fallback_coverage() {
         .latin_cap_mid_px(&run.font_data, run.font_key, 18.0, 0.0, false, true, &[], 0)
         .expect("fixed stub mid");
     assert!(mid_fixed.is_finite());
+}
+
+#[test]
+fn safe_clamp_f32_and_f64_edge_cases() {
+    assert_eq!(clamp_f32(5.0, 0.0, 10.0), 5.0);
+    assert_eq!(clamp_f32(-2.0, 0.0, 10.0), 0.0);
+    assert_eq!(clamp_f32(12.0, 0.0, 10.0), 10.0);
+    assert_eq!(clamp_f32(5.0, 10.0, 2.0), 10.0);
+    assert_eq!(clamp_f32(f32::NAN, 3.0, 9.0), 3.0);
+    assert_eq!(clamp_f32(f32::NAN, f32::NAN, 9.0), 9.0);
+    assert_eq!(clamp_f32(f32::NAN, f32::NAN, f32::NAN), 0.0);
+    assert_eq!(clamp_f32(5.0, f32::NAN, 9.0), 5.0);
+    assert_eq!(clamp_f32(15.0, f32::NAN, 9.0), 9.0);
+    assert_eq!(clamp_f32(5.0, 3.0, f32::NAN), 5.0);
+    assert_eq!(clamp_f32(1.0, 3.0, f32::NAN), 3.0);
+    assert_eq!(clamp_f32(f32::INFINITY, 2.0, 8.0), 8.0);
+    assert_eq!(clamp_f32(f32::NEG_INFINITY, 2.0, 8.0), 2.0);
+    assert_eq!(clamp_f32(f32::INFINITY, 2.0, f32::INFINITY), 2.0);
+    assert_eq!(clamp_f32(5.0, f32::INFINITY, f32::INFINITY), 5.0);
+    assert_eq!(clamp_f32(f32::INFINITY, f32::INFINITY, f32::INFINITY), 0.0);
+
+    assert_eq!(clamp_f64(5.0, 0.0, 10.0), 5.0);
+    assert_eq!(clamp_f64(-2.0, 0.0, 10.0), 0.0);
+    assert_eq!(clamp_f64(12.0, 0.0, 10.0), 10.0);
+    assert_eq!(clamp_f64(5.0, 10.0, 2.0), 10.0);
+    assert_eq!(clamp_f64(f64::NAN, 3.0, 9.0), 3.0);
+    assert_eq!(clamp_f64(f64::NAN, f64::NAN, 9.0), 9.0);
+    assert_eq!(clamp_f64(f64::NAN, f64::NAN, f64::NAN), 0.0);
+    assert_eq!(clamp_f64(5.0, f64::NAN, 9.0), 5.0);
+    assert_eq!(clamp_f64(15.0, f64::NAN, 9.0), 9.0);
+    assert_eq!(clamp_f64(5.0, 3.0, f64::NAN), 5.0);
+    assert_eq!(clamp_f64(1.0, 3.0, f64::NAN), 3.0);
+    assert_eq!(clamp_f64(f64::INFINITY, 2.0, 8.0), 8.0);
+    assert_eq!(clamp_f64(f64::NEG_INFINITY, 2.0, 8.0), 2.0);
+    assert_eq!(clamp_f64(f64::INFINITY, 2.0, f64::INFINITY), 2.0);
+    assert_eq!(clamp_f64(5.0, f64::INFINITY, f64::INFINITY), 5.0);
+    assert_eq!(clamp_f64(f64::INFINITY, f64::INFINITY, f64::INFINITY), 0.0);
+}
+
+proptest! {
+    #[test]
+    fn clamp_f32_never_panics_and_returns_finite(
+        v in prop::num::f32::ANY,
+        lo in prop::num::f32::ANY,
+        hi in prop::num::f32::ANY,
+    ) {
+        let out = clamp_f32(v, lo, hi);
+        prop_assert!(out.is_finite());
+        if lo.is_finite() && hi.is_finite() {
+            if lo > hi {
+                prop_assert_eq!(out, lo);
+            } else {
+                prop_assert!(out >= lo && out <= hi);
+            }
+        }
+    }
+
+    #[test]
+    fn clamp_f64_never_panics_and_returns_finite(
+        v in prop::num::f64::ANY,
+        lo in prop::num::f64::ANY,
+        hi in prop::num::f64::ANY,
+    ) {
+        let out = clamp_f64(v, lo, hi);
+        prop_assert!(out.is_finite());
+        if lo.is_finite() && hi.is_finite() {
+            if lo > hi {
+                prop_assert_eq!(out, lo);
+            } else {
+                prop_assert!(out >= lo && out <= hi);
+            }
+        }
+    }
+}
+
+#[test]
+fn atlas_inverted_fvar_bounds_and_treemap_and_layout_nan_guards() {
+    let inverted_ttf = build_var_glyf_ttf_with_fvar(false, 700, 400, 200);
+    let inv_fd = parley::FontData {
+        data: parley::fontique::Blob::new(Arc::new(inverted_ttf)),
+        index: 0,
+    };
+    let inv_key = (inv_fd.data.id(), 0);
+    let mut atlas = GlyphAtlas::with_rasterizer(
+        256,
+        2,
+        Box::new(StubRasterizer {
+            mode: StubRasterMode::Fixed(6, 8),
+            seen_axes: Vec::new(),
+            calls: 0,
+        }),
+    );
+    for coord in [-8192i16, 8192i16] {
+        let key = GlyphKey::new(inv_key, 1, 16.0, 0, 0.0, false, true, &[coord]);
+        let entry = atlas.get_or_rasterize(&inv_fd, key, &[coord], 0);
+        assert!(entry.is_some());
+    }
+
+    let tm_ok = compute_treemap_layout(
+        &[10.0, 5.0, 2.0, f64::NAN, f64::INFINITY, -1.0],
+        LogicalRect::new(px(10.0), px(20.0), px(200.0), px(100.0)),
+        2.0,
+    );
+    assert_eq!(tm_ok.len(), 3);
+    assert!(tm_ok.iter().all(|r| r.rect.is_finite()));
+    assert!(
+        compute_treemap_layout(
+            &[10.0],
+            LogicalRect::new(px(f32::NAN), px(0.0), px(100.0), px(100.0)),
+            2.0,
+        )
+        .is_empty()
+    );
+
+    let mut tree = DomTree::new(WindowId::new(1, 0));
+    let root = tree.root();
+    let child = tree
+        .create_node(
+            root,
+            NodeKind::Box,
+            Rc::new(
+                LayoutStyle::default()
+                    .width(px(f32::NAN))
+                    .height(px(f32::INFINITY)),
+            ),
+            Arc::new(VisualStyle::default()),
+        )
+        .expect("nan child");
+    let mut scroll = ScrollStore::default();
+    let mut layout = LayoutStore::default();
+    layout.compute(
+        &mut tree,
+        &mut scroll,
+        LogicalSize::new(px(300.0), px(200.0)),
+        ScaleFactor::ONE,
+        |_, _, _, _, _| LogicalSize::ZERO,
+    );
+    let geom = tree.geometry(child).expect("child geometry");
+    assert!(geom.world_rect.is_finite());
+    assert!(geom.physical_rect.iter().all(|v| v.is_finite()));
 }

@@ -8,9 +8,14 @@ use market_model::{
     venue::{POLYMARKET_PREDICT, VenueId, VenueRoute},
 };
 use smol_str::SmolStr;
+use ui::{
+    color::Color,
+    math::{LogicalPoint, px},
+};
 use widget_prediction_market::{
     config::{PredictionMarketTabConfig, ProbabilityScaleMode, SubPanelTab},
     math::{BookLevelF64, YRange, compute_vwap_slippage, map_prob_to_y, y_to_prob},
+    scene::{PillCandidate, resolve_pill_collisions},
     store::OutcomesIndex,
     view::actions::ViewAction,
     widget::PredictionMarketWidget,
@@ -211,5 +216,78 @@ fn regression_book_hover_projection_clears_on_sub_panel_tab_switch_or_collapse()
             w.viewport().book_hover_price.is_none(),
             "switching away from Book tab must clear book_hover_price projection"
         );
+    }
+}
+
+#[test]
+fn regression_short_plot_hover_many_curves_does_not_panic() {
+    let event = make_multi_outcome_event("ev-short-hover-reg", 8);
+    let source = MockPredictionSource::new(event, 60);
+    let mut harness = mount_prediction_harness(
+        source,
+        None,
+        PredictionMarketTabConfig::default(),
+        Some(make_selection("ev-short-hover-reg")),
+        (320.0, 220.0),
+    );
+    harness.pump_until(Duration::from_secs(3), |h| {
+        let w = h
+            .manager
+            .stage()
+            .pane_widget_ref::<PredictionMarketWidget>(&h.primary_pane)
+            .unwrap();
+        !w.outcomes().rows.is_empty() && w.series().curves.len() >= 6
+    });
+    harness.pump_frames(3, 16.6);
+
+    for (x, y) in [(12.0, 12.0), (80.0, 24.0), (160.0, 36.0), (240.0, 42.0)] {
+        {
+            let w = harness
+                .manager
+                .stage()
+                .pane_widget_ref::<PredictionMarketWidget>(&harness.primary_pane)
+                .unwrap();
+            w.push_action(ViewAction::ChartPointerMove(LogicalPoint::new(
+                px(x),
+                px(y),
+            )));
+        }
+        harness.pump_frames(2, 16.6);
+    }
+
+    {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<PredictionMarketWidget>(&harness.primary_pane)
+            .unwrap();
+        assert!(w.viewport().hover_pos.is_some());
+    }
+}
+
+#[test]
+fn regression_resolve_pill_collisions_handles_nan_and_inverted_bounds() {
+    let mut items = vec![
+        PillCandidate {
+            curve_idx: 0,
+            y_raw: 20.0,
+            y_placed: 20.0,
+            prob: 0.6,
+            color: Color::WHITE,
+        },
+        PillCandidate {
+            curve_idx: 1,
+            y_raw: f32::NAN,
+            y_placed: 0.0,
+            prob: 0.4,
+            color: Color::WHITE,
+        },
+    ];
+    resolve_pill_collisions(&mut items, f32::NAN, 100.0);
+    resolve_pill_collisions(&mut items, 0.0, f32::NAN);
+    resolve_pill_collisions(&mut items, f32::INFINITY, 100.0);
+    resolve_pill_collisions(&mut items, 100.0, 10.0);
+    for item in &items {
+        assert!(item.y_placed.is_finite());
     }
 }

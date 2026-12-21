@@ -28,7 +28,10 @@ use swash::{
     zeno::{Angle, Format, Transform, Vector},
 };
 
-use crate::{math::fin_f32, text::shaper::FontKey};
+use crate::{
+    math::{clamp_f32, fin_f32},
+    text::shaper::FontKey,
+};
 
 #[inline]
 fn hash_coords(coords: &[i16]) -> u64 {
@@ -453,10 +456,12 @@ fn normalized_to_user_axes(
         let min_v = axis.min_value().to_f64() as f32;
         let def_v = axis.default_value().to_f64() as f32;
         let max_v = axis.max_value().to_f64() as f32;
+        let lo_v = min_v.min(def_v);
+        let hi_v = max_v.max(def_v);
         let user_v = if fvar_norm < 0.0 {
-            (def_v + fvar_norm * (def_v - min_v)).clamp(min_v, def_v)
+            clamp_f32(def_v + fvar_norm * (def_v - lo_v), lo_v, def_v)
         } else if fvar_norm > 0.0 {
-            (def_v + fvar_norm * (max_v - def_v)).clamp(def_v, max_v)
+            clamp_f32(def_v + fvar_norm * (hi_v - def_v), def_v, hi_v)
         } else {
             def_v
         };

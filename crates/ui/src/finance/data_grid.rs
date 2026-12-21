@@ -11,10 +11,10 @@ use crate::{
         interactive::{attach_row_motion, wire_click_handler, wire_scroll_bubble},
         surface::Separator,
     },
-    math::{LogicalEdges, LogicalPx, px},
+    math::{LogicalEdges, LogicalPx, clamp_f32, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::TextAlign,
-    theme::{SurfaceRole, TextRole, Theme, clamp_f32},
+    theme::{SurfaceRole, TextRole, Theme},
     tree::{FocusPolicy, NodeId, VirtualListState},
 };
 

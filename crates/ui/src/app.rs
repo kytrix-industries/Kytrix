@@ -24,7 +24,7 @@ use crate::{
         sync_hover_from_hitboxes,
     },
     layout::LayoutStore,
-    math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
+    math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, nn_f32, px},
     platform::types::Clipboard,
     reactive::{GenSlab, ReactiveRuntime, ScopeId},
     render::types::{RenderDamage, RendererBackend},
@@ -922,7 +922,7 @@ impl Window {
     }
     pub fn restore_scroll_offset(&mut self, node: NodeId, offset: LogicalPoint) {
         if let Some(st) = self.scroll.get_mut(node) {
-            st.offset = offset;
+            st.offset = LogicalPoint::new(px(nn_f32(offset.x.0)), px(nn_f32(offset.y.0)));
             self.scroll.mark_mutated(node);
             self.tree
                 .mark_dirty(node, DirtyFlags::PAINT | DirtyFlags::A11Y);

@@ -3744,3 +3744,37 @@ fn d3d12_pso_bank_concurrent_try_get_waits_for_split_bg() {
     }
     assert_ne!(seen_tmps[0], seen_tmps[1]);
 }
+
+#[test]
+fn d3d12_sync_atlas_handles_zero_size_page_without_panicking() {
+    let mut renderer =
+        D3d12Renderer::new_headless(64, 64, BackendMode::Software).expect("warp d3d12");
+    let mut atlas = TestAtlas::new(64, 2);
+    atlas.pages.push(TestAtlasPage {
+        kind: AtlasKind::Mask,
+        size: 0,
+        used_height: 0,
+        allocator: AtlasAllocator::new(size2(1, 1)),
+        epoch: 1,
+        revision: 1,
+        pixels: Vec::new(),
+    });
+    atlas.next_seq = 1;
+    let pkt = FramePacket {
+        viewport_px: [64, 64],
+        generation: 1,
+        ..FramePacket::empty()
+    };
+    let stats1 = renderer
+        .render_frame(&pkt, &atlas)
+        .expect("zero-size new atlas page");
+    assert_eq!(stats1.atlas_upload_bytes, 0);
+
+    atlas.pages[0].epoch = 2;
+    atlas.pages[0].revision = 2;
+    atlas.next_seq = 2;
+    let stats2 = renderer
+        .render_frame(&pkt, &atlas)
+        .expect("zero-size updated atlas page");
+    assert_eq!(stats2.atlas_upload_bytes, 0);
+}

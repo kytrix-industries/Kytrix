@@ -698,3 +698,72 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn sticky_day_header_handles_negative_and_nan_row_heights() {
+    let d1 = CalendarDate {
+        year: 2026,
+        month: 5,
+        day: 10,
+    };
+    let d2 = CalendarDate {
+        year: 2026,
+        month: 5,
+        day: 11,
+    };
+    let now_ms = UnixMillis::new(event_utc_ms(d1, Some(43_200)).expect("ms")).expect("ts");
+    let mut engine = CalendarEngine::new();
+    engine.ingest_live_snapshot(
+        &EconomicCalendarSnapshot {
+            window_start: d1,
+            window_end: d2,
+            events: vec![
+                make_event(
+                    "ev_1",
+                    d1,
+                    Some(36_000),
+                    "US",
+                    CalendarImportance::High,
+                    CalendarCategory::Growth,
+                    "Day 1 Event",
+                ),
+                make_event(
+                    "ev_2",
+                    d2,
+                    Some(36_000),
+                    "US",
+                    CalendarImportance::High,
+                    CalendarCategory::Growth,
+                    "Day 2 Event",
+                ),
+            ],
+            updated_at_ms: now_ms,
+        },
+        UtcOffset::UTC,
+        None,
+    );
+    engine.rebuild_view(
+        &EconomicCalendarConfig::default(),
+        "",
+        d1,
+        d2,
+        UtcOffset::UTC,
+        now_ms,
+        RowHeights::UNIFORM,
+    );
+    assert!(engine.day_headers.len() >= 2);
+    let h0_row = engine.day_headers[0].row_index;
+    let h1_y = engine.row_offsets[engine.day_headers[1].row_index];
+
+    for bad_h in [-28.0_f32, f32::NAN, f32::NEG_INFINITY] {
+        engine.row_heights[h0_row] = bad_h;
+        let sticky = engine
+            .sticky_day_header_at((h1_y - 10.0).max(0.0))
+            .expect("sticky header");
+        assert!(sticky.push_up_offset_y.is_finite());
+        let sticky_past = engine
+            .sticky_day_header_at(h1_y + 5.0)
+            .expect("sticky header past");
+        assert!(sticky_past.push_up_offset_y.is_finite());
+    }
+}

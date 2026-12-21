@@ -3,7 +3,7 @@ use time::{OffsetDateTime, UtcOffset};
 use ui::{
     chart::{ChartContent, ColoredMesh, ColoredVertex, DiscInstance, PolylineLayer},
     color::Color,
-    math::{LogicalPoint, px},
+    math::{LogicalPoint, clamp_f32, px},
     theme::{Theme, relative_luminance},
 };
 
@@ -156,7 +156,7 @@ pub struct DepthHoverOutput {
 }
 
 pub fn resolve_pill_collisions(items: &mut [PillCandidate], top: f32, bottom: f32) {
-    if items.is_empty() {
+    if items.is_empty() || !top.is_finite() || !bottom.is_finite() {
         return;
     }
     let half = PILL_HEIGHT * 0.5;
@@ -165,7 +165,7 @@ pub fn resolve_pill_collisions(items: &mut [PillCandidate], top: f32, bottom: f3
     items.sort_by(|a, b| a.y_raw.total_cmp(&b.y_raw));
 
     for item in items.iter_mut() {
-        item.y_placed = item.y_raw.clamp(lo, hi);
+        item.y_placed = clamp_f32(item.y_raw, lo, hi);
     }
     if items.len() == 1 {
         return;
@@ -208,7 +208,7 @@ pub fn resolve_pill_collisions(items: &mut [PillCandidate], top: f32, bottom: f3
     }
 
     for item in items.iter_mut() {
-        item.y_placed = item.y_placed.clamp(lo, hi);
+        item.y_placed = clamp_f32(item.y_placed, lo, hi);
     }
 }
 

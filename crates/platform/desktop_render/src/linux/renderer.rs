@@ -11,9 +11,9 @@ use smallvec::SmallVec;
 
 use crate::{
     capacity::{
-        AUX_TARGET_QUANTUM, BackendMode, DamageTracker, clamp_u32_rect, expand_u32_rect_for_f32,
-        quantize_aux_capacity, readback_err, rect_u32_overlaps_f32_padded, rects_overlap_padded,
-        should_trim_capacity, union_u32_rect, uv_subregion_params,
+        AUX_TARGET_QUANTUM, BackendMode, DamageTracker, clamp_atlas_used_height, clamp_u32_rect,
+        expand_u32_rect_for_f32, quantize_aux_capacity, readback_err, rect_u32_overlaps_f32_padded,
+        rects_overlap_padded, should_trim_capacity, union_u32_rect, uv_subregion_params,
     },
     color::{linear_to_srgb_u8, srgb_u8_to_linear},
     error::RenderError,
@@ -1924,35 +1924,37 @@ impl VulkanRenderer {
                 }
                 let p = &mut self.atlas_pages[idx];
                 if need_new || p.epoch != ep || (!inc_ok && p.rev != rev) {
-                    let used_h = atlas.page_used_height(idx as u16).unwrap_or(s).clamp(1, s);
-                    let bpp = kind.bytes_per_pixel();
-                    let slice_len = used_h as usize * s as usize * bpp;
-                    let frame_slot = &mut self.ring.slots[slot];
-                    let (src_buf, src_offset, bytes_per_row, _) =
-                        frame_slot.upload.alloc_tex_upload(
-                            &self.ctx.device,
-                            &self.ctx.mem_props,
-                            &self.tracker,
-                            &mut frame_slot.retired_buffers,
-                            s as u32,
-                            used_h as u32,
-                            bpp,
-                            &px[..slice_len],
-                            offset_align,
-                            row_pitch_align,
-                        )?;
-                    uploads.push(PendingTexUpload {
-                        dst: p.tex.image,
-                        dst_x: 0,
-                        dst_y: 0,
-                        width: s as u32,
-                        height: used_h as u32,
-                        bytes_per_pixel: bpp,
-                        src_buf,
-                        src_offset,
-                        bytes_per_row,
-                    });
-                    uploaded += slice_len as u64;
+                    let used_h = clamp_atlas_used_height(atlas.page_used_height(idx as u16), s);
+                    if used_h > 0 {
+                        let bpp = kind.bytes_per_pixel();
+                        let slice_len = used_h as usize * s as usize * bpp;
+                        let frame_slot = &mut self.ring.slots[slot];
+                        let (src_buf, src_offset, bytes_per_row, _) =
+                            frame_slot.upload.alloc_tex_upload(
+                                &self.ctx.device,
+                                &self.ctx.mem_props,
+                                &self.tracker,
+                                &mut frame_slot.retired_buffers,
+                                s as u32,
+                                used_h as u32,
+                                bpp,
+                                &px[..slice_len],
+                                offset_align,
+                                row_pitch_align,
+                            )?;
+                        uploads.push(PendingTexUpload {
+                            dst: p.tex.image,
+                            dst_x: 0,
+                            dst_y: 0,
+                            width: s as u32,
+                            height: used_h as u32,
+                            bytes_per_pixel: bpp,
+                            src_buf,
+                            src_offset,
+                            bytes_per_row,
+                        });
+                        uploaded += slice_len as u64;
+                    }
                     p.epoch = ep;
                     *full = true;
                 }

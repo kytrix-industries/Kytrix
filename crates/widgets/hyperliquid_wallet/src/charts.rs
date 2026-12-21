@@ -11,7 +11,7 @@ use ui::{
         },
         treemap::{TreemapItem, TreemapTone},
     },
-    math::{LogicalPoint, px},
+    math::{LogicalPoint, clamp_f32, px},
     theme::Theme,
 };
 use widget::services::LanguageState;
@@ -197,6 +197,16 @@ pub fn make_plot_rect(canvas_w: f32, canvas_h: f32) -> PlotRect {
     let w = (canvas_w - PLOT_PAD_X * 2.0).max(20.0);
     let h = (canvas_h - PLOT_PAD_TOP - PLOT_PAD_BOTTOM).max(20.0);
     PlotRect::new(PLOT_PAD_X, PLOT_PAD_TOP, w, h)
+}
+
+fn clamp_plot_y(plot: PlotRect, y: f32) -> f32 {
+    let lo = if plot.y.is_finite() { plot.y } else { 0.0 };
+    let hi = if plot.height.is_finite() {
+        (lo + plot.height).max(lo)
+    } else {
+        lo
+    };
+    clamp_f32(y, lo, hi)
 }
 
 fn padded_scale(min_v: f64, max_v: f64, clamp_non_neg: bool) -> NiceScale {
@@ -497,7 +507,7 @@ pub fn build_equity_pnl_hover(
     }
     let idx = base.plot.x_to_index(local_x, series.len())?;
     let snapped_x = base.plot.index_to_x(idx, series.len());
-    let crosshair_y = local_y.clamp(base.plot.y, base.plot.y + base.plot.height);
+    let crosshair_y = clamp_plot_y(base.plot, local_y);
 
     let pt = series[idx];
     let pt_y = base
@@ -795,9 +805,19 @@ pub fn build_drawdown_hover_at_index(
     let pt = *points.get(idx)?;
     let snapped_x = base.plot.index_to_x(idx, points.len());
     let crosshair_y = if local_y.is_finite() {
-        local_y.clamp(base.plot.y, base.plot.y + base.plot.height)
+        clamp_plot_y(base.plot, local_y)
     } else {
-        base.plot.y + base.plot.height * 0.5
+        let lo = if base.plot.y.is_finite() {
+            base.plot.y
+        } else {
+            0.0
+        };
+        let h = if base.plot.height.is_finite() {
+            base.plot.height.max(0.0)
+        } else {
+            0.0
+        };
+        lo + h * 0.5
     };
     let pt_y = base
         .plot
@@ -1053,7 +1073,7 @@ pub fn build_daily_pnl_hover(
     let idx = base.plot.x_to_index(local_x, bars.len())?;
     let bar = &bars[idx];
     let snapped_x = base.plot.index_to_x(idx, bars.len());
-    let crosshair_y = local_y.clamp(base.plot.y, base.plot.y + base.plot.height);
+    let crosshair_y = clamp_plot_y(base.plot, local_y);
 
     let val = decimal_to_f64(bar.realized_pnl);
     let zero_y = base.plot.value_to_y(0.0, base.scale.min, base.scale.max);
@@ -1501,7 +1521,7 @@ pub fn build_timeline_hover(params: TimelineHoverParams<'_>) -> Option<SeriesHov
     let idx = base.plot.x_to_index(local_x, base.buckets.len())?;
     let b = timeline.buckets.get(idx)?;
     let geom = base.buckets.get(idx)?;
-    let crosshair_y = local_y.clamp(base.plot.y, base.plot.y + base.plot.height);
+    let crosshair_y = clamp_plot_y(base.plot, local_y);
 
     let v = bucket_metric_value(b, metric);
     let y = base.plot.value_to_y(v, base.scale.min, base.scale.max);

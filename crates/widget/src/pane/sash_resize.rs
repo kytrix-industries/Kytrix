@@ -5,7 +5,7 @@ use ui::{
     app::{LocalLayer, Window},
     controls::forms::{Kbd, KbdHandle},
     kit::context::UiContext,
-    math::{LogicalEdges, LogicalPoint, LogicalSize, px},
+    math::{LogicalEdges, LogicalPoint, LogicalSize, clamp_f32, px},
     style::{InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextWrap},
     theme::{TextRole, blend_over},
@@ -137,8 +137,26 @@ impl SashDragSession {
         min_extents: (f32, f32),
         snap_enabled: bool,
     ) -> Self {
-        let container_width = container_size.width.value().max(0.0);
-        let container_height = container_size.height.value().max(0.0);
+        let container_width = if container_size.width.value().is_finite() {
+            container_size.width.value().max(0.0)
+        } else {
+            0.0
+        };
+        let container_height = if container_size.height.value().is_finite() {
+            container_size.height.value().max(0.0)
+        } else {
+            0.0
+        };
+        let head_min = if min_extents.0.is_finite() {
+            min_extents.0.max(0.0)
+        } else {
+            0.0
+        };
+        let tail_min = if min_extents.1.is_finite() {
+            min_extents.1.max(0.0)
+        } else {
+            0.0
+        };
         let container_extent = match orientation {
             SplitOrientation::Horizontal => (container_width - SASH_THICKNESS_PX).max(0.0),
             SplitOrientation::Vertical => (container_height - SASH_THICKNESS_PX).max(0.0),
@@ -146,8 +164,8 @@ impl SashDragSession {
         let (inv_extent, min_r, max_r, enter_bps, exit_bps, reachable_mask) =
             if container_extent > 1.0 {
                 let inv = 1.0 / container_extent;
-                let min_r = (min_extents.0 * inv).clamp(0.05, 0.48);
-                let max_r = (1.0 - min_extents.1 * inv).clamp(0.52, 0.95);
+                let min_r = clamp_f32(head_min * inv, 0.05, 0.48);
+                let max_r = clamp_f32(1.0 - tail_min * inv, 0.52, 0.95).max(min_r);
                 let min_bps = SplitRatio::clamped(min_r).bps();
                 let max_bps = SplitRatio::clamped(max_r).bps();
                 let mut enter_bps = [0u16; 5];
@@ -178,8 +196,8 @@ impl SashDragSession {
             container_width,
             container_height,
             container_extent,
-            head_min: min_extents.0,
-            tail_min: min_extents.1,
+            head_min,
+            tail_min,
             snapped_stop: None,
             snap_enabled,
             orig_r: original_ratio.get(),
@@ -232,9 +250,13 @@ impl SashDragSession {
             SplitOrientation::Vertical => current_pos.y.value() - self.start_pos.y.value(),
         };
         let raw = if delta.is_finite() {
-            (self.orig_r + delta * self.inv_extent).clamp(self.min_r, self.max_r)
+            clamp_f32(
+                self.orig_r + delta * self.inv_extent,
+                self.min_r,
+                self.max_r,
+            )
         } else {
-            self.orig_r.clamp(self.min_r, self.max_r)
+            clamp_f32(self.orig_r, self.min_r, self.max_r)
         };
         let raw_bps =
             ((raw * 10_000.0 + 0.5) as u16).clamp(SplitRatio::MIN_BPS, SplitRatio::MAX_BPS);

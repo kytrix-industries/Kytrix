@@ -1304,3 +1304,29 @@ fn missing_connector_reports_unavailable_and_recovers_on_retry() {
     assert_no_visible_text_overlap(harness.window());
     assert!(harness.pump_until_idle(60).idle);
 }
+
+#[test]
+fn camera_clamped_handles_nan_and_non_finite_inputs() {
+    let valid_vp = [800.0_f32, 600.0_f32];
+    let nan_cam = Camera {
+        center: [f32::NAN, f32::INFINITY],
+        zoom: f32::NAN,
+    };
+    let clamped = nan_cam.clamped(valid_vp);
+    assert!(clamped.center[0].is_finite() && clamped.center[1].is_finite());
+
+    let bad_vps = [
+        [f32::NAN, 600.0],
+        [800.0, f32::NAN],
+        [f32::INFINITY, f32::INFINITY],
+        [-100.0, 0.0],
+    ];
+    for vp in bad_vps {
+        let c = Camera::default().clamped(vp);
+        assert!(c.center[0].is_finite() && c.center[1].is_finite());
+        let p = Camera::default().panned([f32::NAN, 10.0], vp);
+        assert!(p.center[0].is_finite() && p.center[1].is_finite());
+        let z = Camera::default().zoomed_at([100.0, 100.0], f32::NAN, vp);
+        assert!(z.center[0].is_finite() && z.center[1].is_finite());
+    }
+}

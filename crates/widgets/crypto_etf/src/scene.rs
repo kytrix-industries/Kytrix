@@ -7,7 +7,7 @@ use ui::{
     },
     color::Color,
     finance::plot_frame::{NiceScale, PlotRect, compute_nice_scale, push_horizontal_grid},
-    math::{LogicalPoint, px},
+    math::{LogicalPoint, clamp_f32, px},
     theme::Theme,
 };
 use widget::services::LanguageState;
@@ -720,8 +720,12 @@ pub fn evaluate_flow_hover(input: FlowHoverInput<'_>) -> Option<FlowHoverFrame> 
 
     let bar = &input.proj.bars[bar_index];
     let plot = base.plot;
-    let draw_top = plot.y;
-    let draw_bottom = plot.y + plot.height;
+    let draw_top = if plot.y.is_finite() { plot.y } else { 0.0 };
+    let draw_bottom = if plot.height.is_finite() {
+        (draw_top + plot.height).max(draw_top)
+    } else {
+        draw_top
+    };
     let snapped_x = base.proj.index_to_x(bar_index);
     let theme = input.theme;
     let glow = theme.palette.glow;
@@ -734,7 +738,7 @@ pub fn evaluate_flow_hover(input: FlowHoverInput<'_>) -> Option<FlowHoverFrame> 
         draw_top,
         draw_bottom,
     );
-    let crosshair_y = local_y.map_or(flow_y, |ly| ly.clamp(draw_top, draw_bottom));
+    let crosshair_y = local_y.map_or(flow_y, |ly| clamp_f32(ly, draw_top, draw_bottom));
 
     let mut hover_content = ChartContent::new();
     let bar_w = (base.proj.step_px as f32 * 0.66).clamp(2.0, 18.0);
@@ -1127,9 +1131,13 @@ pub fn evaluate_issuers_hover(input: IssuersHoverInput<'_>) -> Option<IssuersHov
     let day_index = base.day_start + rel_idx;
     let snapped_x = base.proj.index_to_x(rel_idx);
     let plot = base.plot;
-    let draw_top = plot.y;
-    let draw_bottom = plot.y + plot.height;
-    let crosshair_y = input.local_y.clamp(draw_top, draw_bottom);
+    let draw_top = if plot.y.is_finite() { plot.y } else { 0.0 };
+    let draw_bottom = if plot.height.is_finite() {
+        (draw_top + plot.height).max(draw_top)
+    } else {
+        draw_top
+    };
+    let crosshair_y = clamp_f32(input.local_y, draw_top, draw_bottom);
     let theme = input.theme;
     let glow = theme.palette.glow;
     let scale = &base.right_axis.scale;

@@ -69,8 +69,12 @@ pub(crate) fn compute_centered_origin_y(
     let s = scale.max(1.0);
     let raw = target_mid_y - align_mid_offset;
     let snapped = (raw * s).round() / s;
-    if parent_height >= frame.size.height {
-        snapped.clamp(0.0, parent_height - frame.size.height)
+    if parent_height.is_finite()
+        && frame.size.height.is_finite()
+        && parent_height >= frame.size.height
+    {
+        let max_y = (parent_height - frame.size.height).max(0.0);
+        snapped.clamp(0.0, max_y)
     } else {
         snapped
     }
@@ -122,8 +126,14 @@ pub(crate) fn compute_centered_delta_x(
     let target_min_x = ((inset_left - group_width) * 0.5 * s).round() / s;
     let raw_delta = target_min_x - cur_align_min_x;
     let movable_w = max_movable_right - min_movable_x;
-    if parent_width >= movable_w {
-        raw_delta.clamp(-min_movable_x, parent_width - max_movable_right)
+    if parent_width.is_finite()
+        && min_movable_x.is_finite()
+        && max_movable_right.is_finite()
+        && parent_width >= movable_w
+    {
+        let lo = -min_movable_x;
+        let hi = (parent_width - max_movable_right).max(lo);
+        raw_delta.clamp(lo, hi)
     } else {
         raw_delta
     }

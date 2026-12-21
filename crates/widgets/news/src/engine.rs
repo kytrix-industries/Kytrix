@@ -7,7 +7,7 @@ use kytrix_model::domains::{NewsItem, NewsSource};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui::theme::Theme;
+use ui::{math::clamp_f32, theme::Theme};
 
 use crate::{
     clock::{LocalDate, local_date_and_hms},
@@ -776,12 +776,17 @@ impl NewsEngine {
             .partition_point(|&(row_idx, _)| self.row_offsets[row_idx] <= y);
         let active_idx = pos.saturating_sub(1);
         let (cur_row_idx, cur_date) = self.day_headers[active_idx];
-        let cur_h = self.row_heights[cur_row_idx];
+        let raw_cur_h = self.row_heights[cur_row_idx];
+        let cur_h = if raw_cur_h.is_finite() {
+            raw_cur_h.max(0.0)
+        } else {
+            0.0
+        };
         let push_y = if let Some(&(next_row_idx, _)) = self.day_headers.get(active_idx + 1) {
             let next_y = self.row_offsets[next_row_idx];
             let gap = next_y - y;
             if gap < cur_h {
-                (gap - cur_h).clamp(-cur_h, 0.0)
+                clamp_f32(gap - cur_h, -cur_h, 0.0)
             } else {
                 0.0
             }

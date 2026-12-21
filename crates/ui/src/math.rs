@@ -37,8 +37,60 @@ pub(crate) fn fin_f32(v: f32, fb: f32) -> f32 {
     if v.is_finite() { v } else { fb }
 }
 #[inline(always)]
+pub(crate) fn fin_f64(v: f64, fb: f64) -> f64 {
+    if v.is_finite() { v } else { fb }
+}
+#[inline(always)]
 pub(crate) fn nn_f32(v: f32) -> f32 {
     if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+#[cold]
+#[inline(never)]
+fn clamp_f32_non_finite(v: f32, min: f32, max: f32) -> f32 {
+    let lo = fin_f32(min, f32::NEG_INFINITY);
+    let hi = fin_f32(max, f32::INFINITY).max(lo);
+    let fallback = if lo.is_finite() {
+        lo
+    } else if hi.is_finite() {
+        hi
+    } else {
+        0.0
+    };
+    fin_f32(v, fallback).clamp(lo, hi)
+}
+#[cold]
+#[inline(never)]
+fn clamp_f64_non_finite(v: f64, min: f64, max: f64) -> f64 {
+    let lo = fin_f64(min, f64::NEG_INFINITY);
+    let hi = fin_f64(max, f64::INFINITY).max(lo);
+    let fallback = if lo.is_finite() {
+        lo
+    } else if hi.is_finite() {
+        hi
+    } else {
+        0.0
+    };
+    fin_f64(v, fallback).clamp(lo, hi)
+}
+#[inline(always)]
+pub fn clamp_f32(v: f32, min: f32, max: f32) -> f32 {
+    if min <= max {
+        let x = v.clamp(min, max);
+        if x.is_finite() {
+            return x;
+        }
+    }
+    clamp_f32_non_finite(v, min, max)
+}
+#[inline(always)]
+pub fn clamp_f64(v: f64, min: f64, max: f64) -> f64 {
+    if min <= max {
+        let x = v.clamp(min, max);
+        if x.is_finite() {
+            return x;
+        }
+    }
+    clamp_f64_non_finite(v, min, max)
 }
 
 impl LogicalPx {

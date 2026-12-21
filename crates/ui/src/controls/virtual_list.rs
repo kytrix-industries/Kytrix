@@ -10,9 +10,9 @@ use crate::{
         interactive::wire_scroll_bubble,
         surface::{EmptyState, Separator},
     },
-    math::{LogicalPx, px},
+    math::{LogicalPx, clamp_f32, px},
     style::{LayoutStyle, VisualStyle},
-    theme::{Theme, clamp_f32},
+    theme::Theme,
     tree::{NodeId, VirtualListState},
 };
 
