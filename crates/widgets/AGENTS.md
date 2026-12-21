@@ -21,6 +21,6 @@
 * 零注释：所有 `.rs` 文件严禁任何注释或被注释代码。
 * 图标一律使用 `ui::kit::icon::IconName`（来自 Phosphor Regular / chart / branding），禁止在 Widget crate 中直接引入 `.svg`。
 * 测试与性能门禁规范：
-  * 全部 Widget 测试使用 `widget::headless::WidgetHarness` 与 `kytrix_model::memory::InMemoryKytrixHub` / `market_model::memory::InMemoryMarketHub`（禁止引入任何测试专用 feature）；每 crate 最多 1 个集成测试入口（10 个性能门禁 Widget 为 `tests/integration/main.rs`，其余 9 个 Widget 为 `tests/integration.rs`），白盒单测置入外置 `src/*_tests.rs`。
-  * 10 个热路径 Widget（`candlestick`、`order_book`、`market_trades`、`watchlist`、`liquidations`、`perpetual_metrics`、`volume_heatmap`、`crypto_etf`、`economic_calendar`、`news`）的 162 项零抖动结构不变量随 `cargo test` 运行（渲染计数使用 `thread_local! { Cell<u64> }` 避免并发竞争），95 项延迟红线由 `benches/perf_gate.rs`（基于 `ui::perf::PerfSuite`）与 `cargo xtask perf-gate` 校验。
+  * 全部 Widget 测试使用 `widget::headless::WidgetHarness` 与 `kytrix_model::memory::InMemoryKytrixHub` / `market_model::memory::InMemoryMarketHub`（禁止引入任何测试专用 feature）；每 crate 最多 1 个集成测试入口（11 个性能门禁 Widget 为 `tests/integration/main.rs`，其余 8 个 Widget 为 `tests/integration.rs`），白盒单测置入外置 `src/*_tests.rs`。
+  * 11 个热路径 Widget（`candlestick`、`order_book`、`market_trades`、`watchlist`、`liquidations`、`perpetual_metrics`、`volume_heatmap`、`crypto_etf`、`economic_calendar`、`hyperliquid_wallet`、`news`）的 178 项零抖动结构不变量随 `cargo test` 运行（渲染计数使用 `thread_local! { Cell<u64> }` 避免并发竞争），107 项延迟红线由 `benches/perf_gate.rs`（基于 `ui::perf::PerfSuite`）与 `cargo xtask perf-gate` 校验。
 * 除根目录 `AGENTS.md` 全局验收标准外，变更须通过 `cargo xtask audit` 与对应 crate 的 `cargo test` / `cargo xtask perf-gate`。

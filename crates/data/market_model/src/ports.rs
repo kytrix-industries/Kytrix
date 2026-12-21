@@ -6,9 +6,10 @@ use tokio::sync::watch;
 use crate::{
     error::{MarketError, VenueLoadState},
     hyperliquid::{
-        HyperliquidHistoricalOrder, HyperliquidLedgerEvent, HyperliquidOpenOrder,
-        HyperliquidPerpetualState, HyperliquidSpotPair, HyperliquidSpotState, HyperliquidUserFill,
-        HyperliquidWalletUpdate,
+        HyperliquidFundingEvent, HyperliquidHistoricalOrder, HyperliquidLedgerEvent,
+        HyperliquidOpenOrder, HyperliquidPerpetualState, HyperliquidPortfolio, HyperliquidSpotPair,
+        HyperliquidSpotState, HyperliquidTwapSliceFill, HyperliquidUserFill,
+        HyperliquidVaultEquity, HyperliquidWalletUpdate,
     },
     instrument::{CatalogSnapshot, ListingKey},
     market::{
@@ -159,7 +160,7 @@ pub trait HyperliquidWalletSource: Send + Sync {
     ) -> BoxFuture<'_, Result<Vec<HyperliquidSpotPair>, MarketError>>;
     fn open_orders(
         &self,
-        route: VenueRoute,
+        routes: Vec<VenueRoute>,
         address: EvmAddress,
     ) -> BoxFuture<'_, Result<Vec<HyperliquidOpenOrder>, MarketError>>;
     fn historical_orders(
@@ -186,12 +187,59 @@ pub trait HyperliquidWalletSource: Send + Sync {
         address: EvmAddress,
         start: UnixMillis,
     ) -> BoxFuture<'_, Result<Vec<HyperliquidLedgerEvent>, MarketError>>;
+    fn user_portfolio(
+        &self,
+        routes: Vec<VenueRoute>,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<HyperliquidPortfolio, MarketError>>;
+    fn user_funding(
+        &self,
+        routes: Vec<VenueRoute>,
+        address: EvmAddress,
+        start: UnixMillis,
+        end: UnixMillis,
+    ) -> BoxFuture<'_, Result<Vec<HyperliquidFundingEvent>, MarketError>>;
+    fn user_vault_equities(
+        &self,
+        routes: Vec<VenueRoute>,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<Vec<HyperliquidVaultEquity>, MarketError>>;
+    fn user_twap_slice_fills(
+        &self,
+        routes: Vec<VenueRoute>,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<Vec<HyperliquidTwapSliceFill>, MarketError>>;
+    fn subscribe_clearinghouse_state(
+        &self,
+        routes: Vec<VenueRoute>,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>>;
+    fn subscribe_spot_state(
+        &self,
+        routes: Vec<VenueRoute>,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>>;
+    fn subscribe_open_orders(
+        &self,
+        routes: Vec<VenueRoute>,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>>;
     fn subscribe_user_fills(
         &self,
         routes: Vec<VenueRoute>,
         address: EvmAddress,
     ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>>;
     fn subscribe_user_ledger(
+        &self,
+        routes: Vec<VenueRoute>,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>>;
+    fn subscribe_user_fundings(
+        &self,
+        routes: Vec<VenueRoute>,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>>;
+    fn subscribe_user_twap_slice_fills(
         &self,
         routes: Vec<VenueRoute>,
         address: EvmAddress,

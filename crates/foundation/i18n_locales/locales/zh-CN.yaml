@@ -1091,82 +1091,344 @@ widget:
     view_plans: 查看订阅方案
   hyperliquid_wallet:
     add: 添加监控地址
+    add_wallet: 添加钱包
+    adl: ADL 自动减仓
     age_days: '%{value} 天前'
     age_hours: '%{value} 小时前'
     age_minutes: '%{value} 分钟前'
     age_seconds: '%{value} 秒前'
+    alerts_button: 告警
+    alerts_enabled: 开启全局告警
+    alerts_enabled_hint: 对实时触发的大额或风险事件弹出通知并播放提示音（默认关闭）
+    alerts_event_large_fill: 大额开平仓
+    alerts_event_large_transfer: 大额充提与资金划转
+    alerts_event_liquidation: 强平 / ADL 事件
+    alerts_event_position_flip: 反手操作
+    alerts_events_heading: 触发事件类型
+    alerts_min_notional: 最小触发金额 (USD)
+    alerts_title: 实时告警设置
+    alerts_wallet_toggle: 启用该钱包告警
+    alpha_avg_loss: 平均亏损
+    alpha_avg_win: 平均盈利
+    alpha_fees: 手续费
+    alpha_funding_pnl: 资金费收益
+    alpha_long_pnl: 多头盈亏
+    alpha_net_pnl: 净盈亏
+    alpha_profile: 交易员 Alpha 画像
+    alpha_profit_factor: 盈亏比
+    alpha_realized_pnl: 已实现盈亏
+    alpha_short_pnl: 空头盈亏
+    alpha_win_rate: 胜率
+    alpha_wins_losses: '%{wins}胜 / %{losses}负'
     already_monitored: 地址已在监控列表中
     asset: 资产
     asset_share: 资产份额
     auto_deleveraged: 自动减仓
+    available: 可用
+    avg_entry: 成本均价
     back: 返回总览
     buy: 买入
+    cancel_edit: 取消
+    chart_click_filter_fills: 点击柱子筛选对应成交
+    chart_coin_pnl: 分币种盈亏归因
+    chart_daily_pnl: 日度已实现盈亏
+    chart_drawdown: 水下回撤曲线
+    chart_equity_pnl: 净值与累计盈亏
+    chart_execution_timeline: 操作时间轴
+    chart_exposure_allocation: 仓位敞口与资产分布
+    chart_hover_date: 日期
+    chart_hover_drawdown: 回撤
+    chart_hover_equity: 净值
+    chart_hover_fills: 成交笔数
+    chart_hover_pnl: 累计盈亏
+    chart_mode_equity: 净值曲线
+    chart_mode_pnl: 累计盈亏
+    chart_mode_timeline: 操作时间轴
+    chart_no_data: 该时间窗内暂无图表数据
+    clear_filters: 清除筛选
+    clear_time_filter: 清除时段筛选
     close_long: 平多
     close_short: 平空
+    closed_pnl: 平仓盈亏
     coin: 币种
     collateral: 抵押品
+    copied_address: 已复制地址
+    copy_address: 复制地址
+    copy_coin: 复制币种
+    copy_tx_hash: 复制交易哈希
+    ctx_clear_coin_filter: 清除币种筛选
+    ctx_copy_address: 复制钱包地址
+    ctx_copy_coin: 复制 %{coin}
+    ctx_copy_tx: 复制交易哈希
+    ctx_filter_coin: 仅看 %{coin}
+    ctx_open_address: 在 %{explorer} 打开钱包
+    ctx_open_tx: 在 %{explorer} 打开交易
+    ctx_view_wallet: 查看钱包详情
+    description: 监控 Hyperliquid 钱包持仓、绩效分析与实时异动
     detail_tabs: 钱包详情
+    dex: DEX
+    dex_core: Core
+    direction: 方向
+    edit_wallet: 编辑钱包
+    effective_leverage: 有效杠杆
     empty_addresses: <p align="center">暂无监控钱包，请在部件工具栏中添加监控地址。</p>
+    empty_fills: 该时间窗内暂无成交记录
+    empty_filtered_wallets: 当前分组标签下暂无匹配钱包
+    empty_funding: 该时间窗内暂无资金费流水
+    empty_historical_orders: 该时间窗内暂无历史委托
     empty_monitored: 还没有监控钱包
+    empty_open_orders: 暂无当前挂单
+    empty_perps: 暂无永续合约持仓
+    empty_spot: 暂无现货持仓
+    empty_transfers: 该时间窗内暂无存取款或划转记录
+    empty_twap: 暂无 TWAP 拆单成交
+    empty_vaults: 暂无金库权益
     entry: 入场均价
+    equity_share: 净值占比
     error_codec: 处理 %{market} 钱包数据失败（%{operation}）
     error_dex_read: 读取 %{dex} 的 %{market} 钱包数据失败：%{cause}
+    error_fetch_failed: '同步失败：%{cause}'
     error_listing_missing: 本次读取涉及的某条挂牌不在 %{route} 的 %{market} 钱包行情目录中
+    error_rate_limited: 触发 Hyperliquid 请求限流，正在重试...
     error_route_mismatch: '%{route} 的 %{market} 钱包行情目录与本次抓取的市场不一致'
     error_stream_closed: '%{market} 钱包事件流已关闭'
     error_subscription_buffer_full: '%{operation} 的 %{market} 钱包订阅缓冲区已达到 %{capacity} 条上限'
     error_subscription_closed: '%{market} 钱包订阅已关闭'
+    explorer: 区块浏览器
+    explorer_hyperliquid: Hyperliquid 浏览器
+    explorer_hypurrscan: HypurrScan
     fee: 费用
+    fee_token: 手续费币种
+    feed_cat_all: 全部事件
+    feed_cat_fills: 成交与仓位
+    feed_cat_liq_flips: 强平与反手
+    feed_cat_transfers: 资金划转
+    feed_count: '%{count} 条异动'
+    feed_empty: 暂无符合筛选条件的实时异动
+    feed_filter_all_wallets: 全部钱包
+    feed_filter_category: 事件类型
+    feed_filter_wallet: 钱包
+    feed_min_notional: 最小金额
+    feed_title: 跨钱包实时异动流
+    feed_waiting: 等待实时成交与资金变动...
+    filter_all_dexes: 全部 DEX
+    filter_all_tags: 全部标签
+    filter_dex: DEX
+    filter_tag: 分组标签
     funding: 资金费用
+    funding_rate: 费率
+    funding_since_open: 累计资金费
+    gross_notional: 总敞口
+    hash: 交易哈希
+    hide_dust: 隐藏尘埃 (<$1)
+    history_24h: 24H
+    history_30d: 30D
+    history_7d: 7D
+    history_90d: 90D
+    history_window: 历史范围
+    hold: 冻结
+    increase_long: 加仓多
+    increase_short: 加仓空
     invalid_address: 地址无效
     kind: 类型
+    ledger_account_transfer: 永续 ↔ 现货划转
+    ledger_deposit: 充值
+    ledger_liquidation: 强平
+    ledger_spot_transfer: 现货划转
+    ledger_subaccount_transfer: 子账户划转
+    ledger_transfer: 内部划转
+    ledger_vault_deposit: 金库存入
+    ledger_vault_withdraw: 金库取出
+    ledger_withdraw: 提现
+    leverage: 杠杆
+    leverage_fmt: '%{value}x'
+    limit_banner: 已达到 %{limit} 个监控钱包上限
     limit_reached: 已达到监控上限
+    liq_distance: 距强平
     liquidated: 已强平
     liquidation: 强平价
+    loading_history: 正在加载历史数据...
+    loading_wallet: 正在同步钱包状态...
+    locked_until: 解锁倒计时
     long: 多
+    long_notional: 多头
+    long_short_ratio: 多空敞口
     long_to_short: 多转空
+    maint_margin: 维持保证金
+    maint_risk: 保证金风险
     manage_addresses: 管理监控地址
+    manage_wallets: 管理钱包
     margin: 保证金
+    margin_health: 保证金健康度
+    margin_mode_cross: 全仓
+    margin_mode_isolated: 逐仓
+    margin_risk_high: 高危
+    margin_risk_low: 安全
+    margin_risk_medium: 偏高
+    margin_risk_score: 风险评分
+    margin_usage: 保证金使用率
     mark: 标记价格
+    max_drawdown: 最大回撤
     monitored_count: '已监控/监控上限 %{current}/%{limit}'
+    move_down: 下移
+    move_up: 上移
+    nav_live_feed: 实时异动流
+    nav_overview: 全部总览
+    nav_wallet_detail: 钱包详情
+    net_exposure: 净敞口
+    open_address_explorer: 在 %{explorer} 中查看地址
+    open_in_explorer: 在 %{explorer} 中打开
     open_long: 开多
     open_short: 开空
+    open_tx_explorer: 在 %{explorer} 中查看交易
+    order_id: 委托 ID
+    order_type: 订单类型
+    order_type_limit: 限价
+    order_type_market: 市价
+    order_type_stop: 止损
+    order_type_tp: 止盈
+    orig_quantity: 原始数量
+    period_pnl: 周期盈亏
+    period_roi: 收益率
+    period_volume: 周期成交量
+    perp_equity: 永续净值
     perpetual_value: 永续合约持仓价值
     placeholder: 钱包地址
     position: 仓位
     position_value: 持仓价值
+    price: 价格
+    privacy_hide: 隐藏资产金额（隐私模式）
+    privacy_masked: '••••'
+    privacy_show: 显示资产金额
     quantity: 数量
+    range_24h: 24H
+    range_30d: 30D
+    range_7d: 7D
+    range_all: 全部
+    range_label: 时间窗
     realized_pnl: 已实现盈亏
+    reduce_long: 减仓多
     reduce_only: 仅减仓
+    reduce_short: 减仓空
     refresh: 刷新当前页
+    refresh_all: 刷新全部
     remove_address: 删除监控地址 %{address}
     retry_failed: 重试 %{value} 个失败钱包
     retry_failed_one: 重试 %{value} 个失败钱包
+    roe: ROE%
+    save_wallet: 保存
+    scope_perp: 仅永续
+    scope_total: 全账户
     scroll_addresses: 滚动监控地址
     scroll_rows: 滚动钱包数据行
+    search_coin: 搜索币种...
     sell: 卖出
+    share: 占比%
     short: 空
+    short_notional: 空头
     short_to_long: 空转多
     side: 方向
+    sidebar_toggle: 切换侧边栏
+    sidebar_wallets: 监控钱包
+    size: 数量
+    sort_asc: 升序
+    sort_by: 排序
+    sort_desc: 降序
+    sort_equity: 总净值
+    sort_manual: 手动顺序
+    sort_period_pnl: 周期盈亏
+    sort_upnl: 未实现盈亏
     spot: 现货
+    spot_buy: 现货买入
+    spot_equity: 现货价值
+    spot_sell: 现货卖出
+    spot_upnl: 现货未实现盈亏
     spot_value: 现货持仓价值
+    start_position: 成交前仓位
     status: 状态
+    status_canceled: 已撤单
+    status_degraded: 同步异常
+    status_filled: 已成交
+    status_live: 实时同步
+    status_margin_canceled: 保证金不足撤单
+    status_open: 挂单中
+    status_reconnecting: 正在重连...
+    status_rejected: 已拒绝
+    status_triggered: 已触发
+    subtab_funding: 资金费用
+    subtab_historical_orders: 历史委托
+    subtab_open_orders: 当前挂单
+    subtab_perps: 永续持仓
+    subtab_spot: 现货持仓
+    subtab_transfers: 存取款与转账
+    subtab_twap: TWAP
+    subtab_vaults: 金库权益
+    switch_wallet: 切换钱包
+    tab_analytics: 概览分析
+    tab_fills: 成交
     tab_historical_orders: 历史委托
-    tab_ledger: 存取款与转账
+    tab_ledger: 资金
     tab_open_orders: 挂单
+    tab_orders: 委托
     tab_perpetual: 永续合约持仓
+    tab_positions: 持仓
     tab_spot: 现货持仓
     tab_trades: 最近成交
+    time: 时间
+    timeline_24h: 24H
+    timeline_6h: 6H
+    timeline_7d: 7D
+    timeline_bucket_filtered: '筛选时段: %{range}'
     timeline_end: 现在
     timeline_loading: 正在加载近期成交
     timeline_marker: '%{side}标记，%{value} 笔成交'
     timeline_marker_one: '%{side}标记，%{value} 笔成交'
+    timeline_metric: 指标
+    timeline_metric_count: 成交笔数
+    timeline_metric_notional: 名义成交额
+    timeline_metric_realized_pnl: 已实现盈亏
     timeline_start: 6小时前
     timeline_title: '操作时间轴：'
+    title: Hyperliquid 钱包
+    toast_large_fill_body: 名义金额 %{notional} · 成交价 %{price}
+    toast_large_fill_title: '%{wallet}：%{direction} %{coin}'
+    toast_large_transfer_body: '%{amount} %{asset} (%{notional})'
+    toast_large_transfer_title: '%{wallet}：%{kind}'
+    toast_liquidation_body: 名义金额 %{notional} · 价格 %{price}
+    toast_liquidation_title: '%{wallet}：%{direction} %{coin}'
+    toast_position_flip_body: '%{direction} · 名义金额 %{notional}'
+    toast_position_flip_title: '%{wallet}：反手 %{coin}'
+    total: 总数量
+    total_equity: 总净值
     trigger_price: 触发价格
+    twap_id: TWAP ID
     unknown: 未知
     unrealized_pnl: 未实现盈亏
+    update_wallet: 更新钱包
+    usd_value: USD 价值
     value: 价值
+    vault: 金库
+    vault_equity: 金库权益
+    vault_lock_days: '%{days}天 %{hours}小时'
+    vault_lock_hours: '%{hours}小时 %{minutes}分'
+    vault_lock_minutes: '%{minutes}分'
+    vault_unlocked: 已解锁
+    view_details: 查看详情
+    waiting_venue_desc: 请先连接 Hyperliquid 市场数据源，以监控钱包持仓与实时异动。
+    waiting_venue_title: Hyperliquid 未连接
+    wallet: 钱包
+    wallet_address_label: EVM 地址
+    wallet_alerts_label: 开启告警
+    wallet_alias_label: 别名
+    wallet_alias_placeholder: 可选别名（最多 24 字符）
+    wallet_color_label: 颜色标记
+    wallet_count: '%{count} 个钱包'
+    wallet_count_one: '%{count} 个钱包'
+    wallet_note_label: 备注
+    wallet_note_placeholder: 可选备注或策略说明
+    wallet_tags_label: 分组标签
+    wallet_tags_placeholder: 逗号分隔标签（如 whale, fund）
+    withdrawable: 可提余额
   market_indices:
     change: 涨跌
     change_percent: 涨跌幅
@@ -2148,6 +2410,9 @@ audio:
   cue:
     calendar_live_release: 数据公布提醒
     calendar_pre_release: 发布前预警
+    hyperliquid_wallet_large_fill: 钱包大额成交
+    hyperliquid_wallet_large_transfer: 钱包大额划转
+    hyperliquid_wallet_liquidation: 钱包强平事件
     liq_long: 爆多强平
     liq_long_whale: 巨鲸爆多
     liq_short: 爆空强平

@@ -32,6 +32,10 @@ use widget::{
 use widget_economic_calendar::sound::{
     CUE_CALENDAR_LIVE_RELEASE, CUE_CALENDAR_PRE_RELEASE, ECONOMIC_CALENDAR_SOUND_CUES,
 };
+use widget_hyperliquid_wallet::sound::{
+    CUE_WALLET_LARGE_FILL, CUE_WALLET_LARGE_TRANSFER, CUE_WALLET_LIQUIDATION,
+    HYPERLIQUID_WALLET_SOUND_CUES, PRESET_CLEARING_GONG, PRESET_CRITICAL_GUARD, PRESET_FILL_STAMP,
+};
 use widget_liquidations::sound::{
     CUE_LONG_LIQ, CUE_LONG_WHALE, CUE_SHORT_LIQ, CUE_SHORT_WHALE, LIQUIDATIONS_SOUND_CUES,
 };
@@ -63,12 +67,14 @@ fn catalogue_registers_all_23_active_widgets_and_matches_crates_on_disk() {
 
     for reg in registry.iter() {
         let desc = reg.descriptor();
-        let expected_schema =
-            if matches!(desc.id.as_str(), "kytrix.economic_calendar" | "kytrix.news") {
-                WidgetConfigSchemaVersion::new(2)
-            } else {
-                WidgetConfigSchemaVersion::V1
-            };
+        let expected_schema = if matches!(
+            desc.id.as_str(),
+            "kytrix.economic_calendar" | "kytrix.hyperliquid_wallet" | "kytrix.news"
+        ) {
+            WidgetConfigSchemaVersion::new(2)
+        } else {
+            WidgetConfigSchemaVersion::V1
+        };
         assert_eq!(desc.config_schema_version, expected_schema, "{}", desc.id);
         match desc.instrument_role {
             InstrumentRole::Follow(spec) => {
@@ -686,6 +692,22 @@ fn alerting_widgets_expose_expected_sound_cues_with_valid_presets_and_translatio
     assert_eq!(cal_desc.sound_cues[1].default_preset, DEFAULT_PRESET);
     assert_eq!(cal_desc.sound_cues[1].priority, AudioPriority::High);
 
+    let hl_desc = registry
+        .get_by_str("kytrix.hyperliquid_wallet")
+        .expect("hyperliquid_wallet widget registered")
+        .descriptor();
+    assert_eq!(hl_desc.sound_cues, HYPERLIQUID_WALLET_SOUND_CUES);
+    assert_eq!(hl_desc.sound_cues.len(), 3);
+    assert_eq!(hl_desc.sound_cues[0].cue_id, CUE_WALLET_LARGE_FILL);
+    assert_eq!(hl_desc.sound_cues[0].default_preset, PRESET_FILL_STAMP);
+    assert_eq!(hl_desc.sound_cues[0].priority, AudioPriority::High);
+    assert_eq!(hl_desc.sound_cues[1].cue_id, CUE_WALLET_LIQUIDATION);
+    assert_eq!(hl_desc.sound_cues[1].default_preset, PRESET_CRITICAL_GUARD);
+    assert_eq!(hl_desc.sound_cues[1].priority, AudioPriority::Critical);
+    assert_eq!(hl_desc.sound_cues[2].cue_id, CUE_WALLET_LARGE_TRANSFER);
+    assert_eq!(hl_desc.sound_cues[2].default_preset, PRESET_CLEARING_GONG);
+    assert_eq!(hl_desc.sound_cues[2].priority, AudioPriority::Normal);
+
     let mut cue_count = 0usize;
     for reg in registry.iter() {
         let desc = reg.descriptor();
@@ -710,5 +732,5 @@ fn alerting_widgets_expose_expected_sound_cues_with_valid_presets_and_translatio
             }
         }
     }
-    assert_eq!(cue_count, 8);
+    assert_eq!(cue_count, 11);
 }

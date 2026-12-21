@@ -19,7 +19,9 @@ pub const HYPERLIQUID_MAX_ORDER_BOOK_DEPTH: u16 = 20;
 pub const HYPERLIQUID_MAX_CANDLE_LIMIT: usize = 5_000;
 pub const HYPERLIQUID_MAX_PERP_DEXS: usize = 16;
 pub const HYPERLIQUID_MAX_FAST_CTX_BYTES: usize = 16 * 1024 * 1024;
-pub const HYPERLIQUID_MAX_FILLS_WINDOW_MS: i64 = 6 * 60 * 60 * 1000;
+pub const HYPERLIQUID_MAX_FILLS_WINDOW_MS: i64 = 90 * 24 * 60 * 60 * 1_000;
+pub const HYPERLIQUID_MAX_PAGINATED_BATCH: usize = 2_000;
+pub const HYPERLIQUID_MAX_PAGINATION_PAGES: usize = 64;
 
 pub const HL_BASE_CAPS: CapabilitySet = CapabilitySet::EMPTY
     .with(CapabilityId::Candlesticks)

@@ -1091,82 +1091,344 @@ widget:
     view_plans: View plans
   hyperliquid_wallet:
     add: Add monitored address
+    add_wallet: Add wallet
+    adl: ADL
     age_days: '%{value}d ago'
     age_hours: '%{value}h ago'
     age_minutes: '%{value}min ago'
     age_seconds: '%{value}s ago'
+    alerts_button: Alerts
+    alerts_enabled: Enable alerts
+    alerts_enabled_hint: Show toast notifications and play sound cues for live events (off by default)
+    alerts_event_large_fill: Large fills (Open / Close)
+    alerts_event_large_transfer: Large deposits, withdrawals & transfers
+    alerts_event_liquidation: Liquidations & ADL
+    alerts_event_position_flip: Position flips (Long ↔ Short)
+    alerts_events_heading: Trigger events
+    alerts_min_notional: Min notional (USD)
+    alerts_title: Live alerts
+    alerts_wallet_toggle: Enable alerts for this wallet
+    alpha_avg_loss: Avg loss
+    alpha_avg_win: Avg win
+    alpha_fees: Fees
+    alpha_funding_pnl: Funding PnL
+    alpha_long_pnl: Long PnL
+    alpha_net_pnl: Net PnL
+    alpha_profile: Trader Alpha profile
+    alpha_profit_factor: Profit factor
+    alpha_realized_pnl: Realized PnL
+    alpha_short_pnl: Short PnL
+    alpha_win_rate: Win rate
+    alpha_wins_losses: '%{wins}W / %{losses}L'
     already_monitored: Address is already monitored
     asset: Asset
     asset_share: Asset share
     auto_deleveraged: Auto-Deleveraged
+    available: Available
+    avg_entry: Avg entry
     back: Back to overview
     buy: Buy
+    cancel_edit: Cancel
+    chart_click_filter_fills: Click bar to filter fills
+    chart_coin_pnl: Per-coin PnL attribution
+    chart_daily_pnl: Daily realized PnL
+    chart_drawdown: Underwater drawdown
+    chart_equity_pnl: Equity & cumulative PnL
+    chart_execution_timeline: Execution timeline
+    chart_exposure_allocation: Exposure & asset allocation
+    chart_hover_date: Date
+    chart_hover_drawdown: Drawdown
+    chart_hover_equity: Equity
+    chart_hover_fills: Fills
+    chart_hover_pnl: Cum. PnL
+    chart_mode_equity: Equity curve
+    chart_mode_pnl: Cumulative PnL
+    chart_mode_timeline: Activity timeline
+    chart_no_data: No chart data in this range
+    clear_filters: Clear filters
+    clear_time_filter: Clear time filter
     close_long: Close Long
     close_short: Close Short
+    closed_pnl: Closed PnL
     coin: Coin
     collateral: Collateral
+    copied_address: Address copied
+    copy_address: Copy address
+    copy_coin: Copy coin
+    copy_tx_hash: Copy Tx hash
+    ctx_clear_coin_filter: Clear coin filter
+    ctx_copy_address: Copy wallet address
+    ctx_copy_coin: Copy %{coin}
+    ctx_copy_tx: Copy Tx hash
+    ctx_filter_coin: 'Filter by %{coin}'
+    ctx_open_address: Open wallet in %{explorer}
+    ctx_open_tx: Open Tx in %{explorer}
+    ctx_view_wallet: Open wallet detail
+    description: Monitor Hyperliquid wallets, positions, analytics, and live activity
     detail_tabs: Wallet details
+    dex: DEX
+    dex_core: Core
+    direction: Direction
+    edit_wallet: Edit wallet
+    effective_leverage: Eff. leverage
     empty_addresses: <p align="center">No monitored wallets yet — add a wallet address in the widget toolbar.</p>
+    empty_fills: No fills in window
+    empty_filtered_wallets: No wallets match the active tag filter
+    empty_funding: No funding payments in window
+    empty_historical_orders: No historical orders in window
     empty_monitored: No monitored wallets yet.
+    empty_open_orders: No open orders
+    empty_perps: No open perpetual positions
+    empty_spot: No spot balances
+    empty_transfers: No deposits, withdrawals, or transfers in window
+    empty_twap: No TWAP slice fills
+    empty_vaults: No vault deposits
     entry: Entry price
+    equity_share: Equity Share
     error_codec: Invalid %{market} wallet data while attempting to %{operation}
     error_dex_read: 'Reading the %{market} wallet data for %{dex} failed: %{cause}'
+    error_fetch_failed: 'Sync failed: %{cause}'
     error_listing_missing: The %{market} wallet market catalog of %{route} is missing a listing this reading carries
+    error_rate_limited: Hyperliquid rate limit hit, retrying...
     error_route_mismatch: The %{market} wallet market catalog of %{route} does not describe the market it was fetched for
     error_stream_closed: '%{market} wallet event stream closed'
     error_subscription_buffer_full: The %{market} wallet subscription buffer for %{operation} reached its %{capacity}-event limit
     error_subscription_closed: '%{market} wallet subscription closed'
+    explorer: Explorer
+    explorer_hyperliquid: Hyperliquid Explorer
+    explorer_hypurrscan: HypurrScan
     fee: Fee
+    fee_token: Fee token
+    feed_cat_all: All events
+    feed_cat_fills: Fills & positions
+    feed_cat_liq_flips: Liquidations & flips
+    feed_cat_transfers: Transfers
+    feed_count: '%{count} events'
+    feed_empty: No live activity matching filters
+    feed_filter_all_wallets: All wallets
+    feed_filter_category: Event type
+    feed_filter_wallet: Wallet
+    feed_min_notional: Min USD
+    feed_title: Cross-wallet live activity
+    feed_waiting: Waiting for live fills and ledger updates...
+    filter_all_dexes: All DEXes
+    filter_all_tags: All tags
+    filter_dex: DEX
+    filter_tag: Tag
     funding: Funding fee
+    funding_rate: Rate
+    funding_since_open: Funding
+    gross_notional: Gross notional
+    hash: Tx hash
+    hide_dust: Hide dust (<$1)
+    history_24h: 24H
+    history_30d: 30D
+    history_7d: 7D
+    history_90d: 90D
+    history_window: History window
+    hold: Hold
+    increase_long: Add Long
+    increase_short: Add Short
     invalid_address: Invalid address
     kind: Type
+    ledger_account_transfer: Perp ↔ Spot
+    ledger_deposit: Deposit
+    ledger_liquidation: Liquidation
+    ledger_spot_transfer: Spot transfer
+    ledger_subaccount_transfer: Subaccount transfer
+    ledger_transfer: Transfer
+    ledger_vault_deposit: Vault deposit
+    ledger_vault_withdraw: Vault withdraw
+    ledger_withdraw: Withdraw
+    leverage: Leverage
+    leverage_fmt: '%{value}x'
+    limit_banner: Maximum of %{limit} monitored wallets reached
     limit_reached: Monitoring limit reached
+    liq_distance: Liq dist.
     liquidated: Liquidated
     liquidation: Liquidation price
+    loading_history: Loading historical data...
+    loading_wallet: Syncing wallet state...
+    locked_until: Unlock
     long: Long
+    long_notional: Long
+    long_short_ratio: Long / Short
     long_to_short: Long > Short
+    maint_margin: Maint. margin
+    maint_risk: Margin risk
     manage_addresses: Manage monitored addresses
+    manage_wallets: Manage wallets
     margin: Margin
+    margin_health: Margin health
+    margin_mode_cross: Cross
+    margin_mode_isolated: Isolated
+    margin_risk_high: Critical
+    margin_risk_low: Healthy
+    margin_risk_medium: Elevated
+    margin_risk_score: Risk score
+    margin_usage: Margin usage
     mark: Mark price
+    max_drawdown: Max drawdown
     monitored_count: 'Monitored/limit %{current}/%{limit}'
+    move_down: Move down
+    move_up: Move up
+    nav_live_feed: Live activity
+    nav_overview: All wallets
+    nav_wallet_detail: Wallet detail
+    net_exposure: Net exposure
+    open_address_explorer: View address on %{explorer}
+    open_in_explorer: Open in %{explorer}
     open_long: Open Long
     open_short: Open Short
+    open_tx_explorer: View Tx on %{explorer}
+    order_id: Order ID
+    order_type: Order type
+    order_type_limit: Limit
+    order_type_market: Market
+    order_type_stop: Stop
+    order_type_tp: Take profit
+    orig_quantity: Orig. size
+    period_pnl: Period PnL
+    period_roi: ROI
+    period_volume: Volume
+    perp_equity: Perp equity
     perpetual_value: Perpetual value
     placeholder: Wallet Address
     position: Position
     position_value: Position value
+    price: Price
+    privacy_hide: Hide balances (Privacy mode)
+    privacy_masked: '••••'
+    privacy_show: Show balances
     quantity: Quantity
+    range_24h: 24H
+    range_30d: 30D
+    range_7d: 7D
+    range_all: All
+    range_label: Timeframe
     realized_pnl: Realized PnL
+    reduce_long: Reduce Long
     reduce_only: Reduce only
+    reduce_short: Reduce Short
     refresh: Refresh current tab
+    refresh_all: Refresh all
     remove_address: Remove monitored address %{address}
     retry_failed: Retry %{value} failed wallets
     retry_failed_one: Retry %{value} failed wallet
+    roe: ROE%
+    save_wallet: Save
+    scope_perp: Perp only
+    scope_total: Total account
     scroll_addresses: Scroll monitored addresses
     scroll_rows: Scroll wallet data rows
+    search_coin: Filter coin...
     sell: Sell
+    share: Share%
     short: Short
+    short_notional: Short
     short_to_long: Short > Long
     side: Side
+    sidebar_toggle: Toggle sidebar
+    sidebar_wallets: Monitored wallets
+    size: Size
+    sort_asc: Ascending
+    sort_by: Sort
+    sort_desc: Descending
+    sort_equity: Total equity
+    sort_manual: Manual order
+    sort_period_pnl: Period PnL
+    sort_upnl: Unrealized PnL
     spot: Spot
+    spot_buy: Spot Buy
+    spot_equity: Spot value
+    spot_sell: Spot Sell
+    spot_upnl: Spot uPnL
     spot_value: Spot value
+    start_position: Start pos
     status: Status
+    status_canceled: Canceled
+    status_degraded: Sync degraded
+    status_filled: Filled
+    status_live: Live
+    status_margin_canceled: Margin canceled
+    status_open: Open
+    status_reconnecting: Reconnecting...
+    status_rejected: Rejected
+    status_triggered: Triggered
+    subtab_funding: Funding
+    subtab_historical_orders: Historical
+    subtab_open_orders: Open
+    subtab_perps: Perps
+    subtab_spot: Spot
+    subtab_transfers: Transfers
+    subtab_twap: TWAP
+    subtab_vaults: Vaults
+    switch_wallet: Switch wallet
+    tab_analytics: Analytics
+    tab_fills: Fills
     tab_historical_orders: Historical Orders
-    tab_ledger: Deposits, Withdrawals & Transfers
+    tab_ledger: Ledger
     tab_open_orders: Open orders
+    tab_orders: Orders
     tab_perpetual: Perpetual positions
+    tab_positions: Positions
     tab_spot: Spot positions
     tab_trades: Recent trades
+    time: Time
+    timeline_24h: 24H
+    timeline_6h: 6H
+    timeline_7d: 7D
+    timeline_bucket_filtered: 'Window: %{range}'
     timeline_end: NOW
     timeline_loading: Loading recent fills
     timeline_marker: '%{side} marker, %{value} fills'
     timeline_marker_one: '%{side} marker, %{value} fill'
+    timeline_metric: Metric
+    timeline_metric_count: Fill count
+    timeline_metric_notional: Notional
+    timeline_metric_realized_pnl: Realized PnL
     timeline_start: 6H ago
     timeline_title: 'Activity timeline:'
+    title: Hyperliquid Wallet
+    toast_large_fill_body: Notional %{notional} at %{price}
+    toast_large_fill_title: '%{wallet}: %{direction} %{coin}'
+    toast_large_transfer_body: '%{amount} %{asset} (%{notional})'
+    toast_large_transfer_title: '%{wallet}: %{kind}'
+    toast_liquidation_body: Notional %{notional} at %{price}
+    toast_liquidation_title: '%{wallet}: %{direction} %{coin}'
+    toast_position_flip_body: '%{direction} · Notional %{notional}'
+    toast_position_flip_title: '%{wallet}: Flipped %{coin}'
+    total: Total
+    total_equity: Total equity
     trigger_price: Trigger price
+    twap_id: TWAP ID
     unknown: Unknown
     unrealized_pnl: Unrealized PnL
+    update_wallet: Update wallet
+    usd_value: USD value
     value: Value
+    vault: Vault
+    vault_equity: Vault equity
+    vault_lock_days: '%{days}d %{hours}h'
+    vault_lock_hours: '%{hours}h %{minutes}m'
+    vault_lock_minutes: '%{minutes}m'
+    vault_unlocked: Unlocked
+    view_details: View details
+    waiting_venue_desc: Connect the Hyperliquid market venue to monitor wallet positions and live activity.
+    waiting_venue_title: Hyperliquid Not Connected
+    wallet: Wallet
+    wallet_address_label: EVM address
+    wallet_alerts_label: Alerts
+    wallet_alias_label: Alias
+    wallet_alias_placeholder: Optional label (max 24 chars)
+    wallet_color_label: Tag color
+    wallet_count: '%{count} wallets'
+    wallet_count_one: '%{count} wallet'
+    wallet_note_label: Note
+    wallet_note_placeholder: Optional strategy or trader note
+    wallet_tags_label: Tags
+    wallet_tags_placeholder: Comma-separated tags (e.g. whale, fund)
+    withdrawable: Withdrawable
   market_indices:
     change: Change
     change_percent: Change %
@@ -2150,6 +2412,9 @@ audio:
   cue:
     calendar_live_release: Live Data Release
     calendar_pre_release: Pre-Release Countdown
+    hyperliquid_wallet_large_fill: Wallet Large Fill
+    hyperliquid_wallet_large_transfer: Wallet Large Transfer
+    hyperliquid_wallet_liquidation: Wallet Liquidation
     liq_long: Long Liquidation
     liq_long_whale: Long Whale Liquidation
     liq_short: Short Liquidation

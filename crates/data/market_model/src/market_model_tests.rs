@@ -13,11 +13,14 @@ use smol_str::SmolStr;
 use crate::{
     error::{MarketError, VenueLoadState},
     hyperliquid::{
-        HyperliquidAssetContext, HyperliquidFillDirection, HyperliquidHistoricalOrder,
-        HyperliquidLedgerEvent, HyperliquidOpenOrder, HyperliquidOrderKind,
-        HyperliquidPerpetualPosition, HyperliquidPerpetualState, HyperliquidSpotBalance,
-        HyperliquidSpotPair, HyperliquidSpotState, HyperliquidTransferDirection,
-        HyperliquidUserFill, HyperliquidWalletUpdate,
+        HyperliquidAssetContext, HyperliquidDexClearinghouseState, HyperliquidFillDirection,
+        HyperliquidFundingEvent, HyperliquidHistoricalOrder, HyperliquidLedgerEvent,
+        HyperliquidLeverage, HyperliquidMarginMode, HyperliquidMarginSummary, HyperliquidOpenOrder,
+        HyperliquidOrderKind, HyperliquidPerpetualPosition, HyperliquidPerpetualState,
+        HyperliquidPortfolio, HyperliquidPortfolioPeriod, HyperliquidPortfolioPoint,
+        HyperliquidPortfolioSeries, HyperliquidSpotBalance, HyperliquidSpotPair,
+        HyperliquidSpotState, HyperliquidTransferDirection, HyperliquidTwapSliceFill,
+        HyperliquidUserFill, HyperliquidVaultEquity, HyperliquidWalletUpdate,
     },
     instrument::{
         CatalogSnapshot, ContractDate, Instrument, InstrumentKind, InstrumentSelection,
@@ -1570,6 +1573,7 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
 fn in_memory_market_hub_hyperliquid_wallet_source() {
     let hub = InMemoryMarketHub::new();
     let addr = EvmAddress::from_bytes([7u8; 20]);
+    let vault_addr = EvmAddress::from_bytes([9u8; 20]);
     let spot_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT);
     let perp_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
     let key = ListingKey::new(perp_route.clone(), "BTC/USDC:USDC");
@@ -1584,7 +1588,7 @@ fn in_memory_market_hub_hyperliquid_wallet_source() {
     );
     assert_eq!(block_on(hub.spot_pairs(spot_route.clone())), Ok(Vec::new()));
     assert_eq!(
-        block_on(hub.open_orders(perp_route.clone(), addr)),
+        block_on(hub.open_orders(vec![perp_route.clone()], addr)),
         Ok(Vec::new())
     );
     assert_eq!(
@@ -1608,26 +1612,74 @@ fn in_memory_market_hub_hyperliquid_wallet_source() {
         block_on(hub.user_ledger(vec![perp_route.clone()], addr, UnixMillis::ZERO)),
         Ok(Vec::new())
     );
+    assert_eq!(
+        block_on(hub.user_portfolio(vec![perp_route.clone()], addr)),
+        Ok(HyperliquidPortfolio::default())
+    );
+    assert_eq!(
+        block_on(hub.user_funding(
+            vec![perp_route.clone()],
+            addr,
+            UnixMillis::ZERO,
+            UnixMillis::ZERO
+        )),
+        Ok(Vec::new())
+    );
+    assert_eq!(
+        block_on(hub.user_vault_equities(vec![perp_route.clone()], addr)),
+        Ok(Vec::new())
+    );
+    assert_eq!(
+        block_on(hub.user_twap_slice_fills(vec![perp_route.clone()], addr)),
+        Ok(Vec::new())
+    );
 
     let spot_state = HyperliquidSpotState {
         balances: vec![HyperliquidSpotBalance {
             asset: SmolStr::new_static("USDC"),
             total: Decimal::TEN,
             hold: Decimal::ONE,
+            entry_ntl: Some(Decimal::TEN),
         }],
     };
+    let margin_summary = HyperliquidMarginSummary {
+        account_value: Decimal::new(1000, 0),
+        total_ntl_pos: Decimal::new(500, 0),
+        total_raw_usd: Decimal::new(500, 0),
+        total_margin_used: Decimal::new(100, 0),
+    };
+    let pos = HyperliquidPerpetualPosition {
+        listing: key.clone(),
+        dex: Some(SmolStr::new_static("xyz")),
+        size: Decimal::ONE,
+        side: PositionSide::Long,
+        entry_price: Some(Decimal::TEN),
+        mark_price: Some(Decimal::TEN),
+        liquidation_price: None,
+        position_value: Some(Decimal::TEN),
+        unrealized_pnl: Decimal::ZERO,
+        margin: Some(Decimal::ONE),
+        funding_since_open: Decimal::ZERO,
+        leverage: Some(HyperliquidLeverage {
+            mode: HyperliquidMarginMode::Cross,
+            value: 10,
+        }),
+        return_on_equity: Some(Decimal::new(25, 2)),
+        max_leverage: Some(50),
+    };
     let perp_state = HyperliquidPerpetualState {
-        positions: vec![HyperliquidPerpetualPosition {
-            listing: key.clone(),
-            size: Decimal::ONE,
-            side: PositionSide::Long,
-            entry_price: Some(Decimal::TEN),
-            mark_price: Some(Decimal::TEN),
-            liquidation_price: None,
-            position_value: Some(Decimal::TEN),
-            unrealized_pnl: Decimal::ZERO,
-            margin: Some(Decimal::ONE),
-            funding_since_open: Decimal::ZERO,
+        margin_summary,
+        cross_margin_summary: margin_summary,
+        cross_maintenance_margin_used: Decimal::new(50, 0),
+        withdrawable: Decimal::new(900, 0),
+        positions: vec![pos.clone()],
+        dex_states: vec![HyperliquidDexClearinghouseState {
+            dex: SmolStr::new_static("xyz"),
+            margin_summary,
+            cross_margin_summary: margin_summary,
+            cross_maintenance_margin_used: Decimal::new(20, 0),
+            withdrawable: Decimal::new(80, 0),
+            positions: vec![pos],
         }],
     };
     let spot_pair = HyperliquidSpotPair {
@@ -1636,12 +1688,16 @@ fn in_memory_market_hub_hyperliquid_wallet_source() {
     };
     let open_order = HyperliquidOpenOrder {
         listing: key.clone(),
+        dex: Some(SmolStr::new_static("xyz")),
         order_id: 1,
         side: TradeSide::Buy,
         quantity: Decimal::ONE,
+        orig_quantity: Some(Decimal::TWO),
         price: Decimal::TEN,
         kind: HyperliquidOrderKind::Limit,
         reduce_only: false,
+        is_trigger: false,
+        is_position_tpsl: false,
         timestamp: UnixMillis::ZERO,
     };
     let hist_order = HyperliquidHistoricalOrder {
@@ -1659,6 +1715,8 @@ fn in_memory_market_hub_hyperliquid_wallet_source() {
         address: addr,
         listing: key.clone(),
         tid: 10,
+        oid: 42,
+        hash: SmolStr::new_static("0xfill"),
         timestamp: UnixMillis::ZERO,
         side: TradeSide::Buy,
         quantity: Decimal::ONE,
@@ -1667,6 +1725,7 @@ fn in_memory_market_hub_hyperliquid_wallet_source() {
         closed_pnl: Decimal::ZERO,
         fee: Decimal::ZERO,
         fee_token: SmolStr::new_static("USDC"),
+        crossed: true,
         liquidation: false,
         direction: Some(HyperliquidFillDirection::OpenLong),
     };
@@ -1679,6 +1738,38 @@ fn in_memory_market_hub_hyperliquid_wallet_source() {
         value: Some(Decimal::TEN),
         transfer_direction: Some(HyperliquidTransferDirection::Incoming),
         timestamp: UnixMillis::ZERO,
+    };
+    let portfolio = HyperliquidPortfolio {
+        periods: vec![HyperliquidPortfolioSeries {
+            period: HyperliquidPortfolioPeriod::Week,
+            account_value_history: vec![HyperliquidPortfolioPoint {
+                timestamp: UnixMillis::ZERO,
+                value: Decimal::new(1000, 0),
+            }],
+            pnl_history: vec![HyperliquidPortfolioPoint {
+                timestamp: UnixMillis::ZERO,
+                value: Decimal::new(50, 0),
+            }],
+            volume: Decimal::new(25000, 0),
+        }],
+    };
+    let funding_event = HyperliquidFundingEvent {
+        address: addr,
+        listing: key.clone(),
+        timestamp: UnixMillis::ZERO,
+        hash: SmolStr::new_static("0xfund"),
+        usdc: Decimal::new(-125, 2),
+        position_size: Decimal::ONE,
+        funding_rate: Decimal::new(1, 4),
+    };
+    let vault_equity = HyperliquidVaultEquity {
+        vault_address: vault_addr,
+        equity: Decimal::new(500, 0),
+        locked_until: Some(UnixMillis::new(1_700_000_000_000).unwrap()),
+    };
+    let twap_fill = HyperliquidTwapSliceFill {
+        twap_id: 99,
+        fill: user_fill.clone(),
     };
     let asset_ctx = HyperliquidAssetContext {
         listing: key,
@@ -1697,20 +1788,24 @@ fn in_memory_market_hub_hyperliquid_wallet_source() {
         st.hl_user_fills.insert(addr, Ok(vec![user_fill.clone()]));
         st.hl_user_ledger
             .insert(addr, Ok(vec![ledger_event.clone()]));
+        st.hl_portfolios.insert(addr, Ok(portfolio.clone()));
+        st.hl_fundings.insert(addr, Ok(vec![funding_event.clone()]));
+        st.hl_vault_equities.insert(addr, Ok(vec![vault_equity]));
+        st.hl_twap_fills.insert(addr, Ok(vec![twap_fill.clone()]));
     }
 
     assert_eq!(
         block_on(hub.spot_state(spot_route.clone(), addr)),
-        Ok(spot_state)
+        Ok(spot_state.clone())
     );
     assert_eq!(
         block_on(hub.perpetual_state(perp_route.clone(), addr)),
-        Ok(perp_state)
+        Ok(perp_state.clone())
     );
     assert_eq!(block_on(hub.spot_pairs(spot_route)), Ok(vec![spot_pair]));
     assert_eq!(
-        block_on(hub.open_orders(perp_route.clone(), addr)),
-        Ok(vec![open_order])
+        block_on(hub.open_orders(vec![perp_route.clone()], addr)),
+        Ok(vec![open_order.clone()])
     );
     assert_eq!(
         block_on(hub.historical_orders(vec![perp_route.clone()], addr)),
@@ -1733,13 +1828,69 @@ fn in_memory_market_hub_hyperliquid_wallet_source() {
         block_on(hub.user_ledger(vec![perp_route.clone()], addr, UnixMillis::ZERO)),
         Ok(vec![ledger_event.clone()])
     );
+    assert_eq!(
+        block_on(hub.user_portfolio(vec![perp_route.clone()], addr)),
+        Ok(portfolio)
+    );
+    assert_eq!(
+        block_on(hub.user_funding(
+            vec![perp_route.clone()],
+            addr,
+            UnixMillis::ZERO,
+            UnixMillis::ZERO
+        )),
+        Ok(vec![funding_event.clone()])
+    );
+    assert_eq!(
+        block_on(hub.user_vault_equities(vec![perp_route.clone()], addr)),
+        Ok(vec![vault_equity])
+    );
+    assert_eq!(
+        block_on(hub.user_twap_slice_fills(vec![perp_route.clone()], addr)),
+        Ok(vec![twap_fill.clone()])
+    );
 
+    let mut ch_stream =
+        block_on(hub.subscribe_clearinghouse_state(vec![perp_route.clone()], addr)).unwrap();
+    let mut spot_stream =
+        block_on(hub.subscribe_spot_state(vec![perp_route.clone()], addr)).unwrap();
+    let mut orders_stream =
+        block_on(hub.subscribe_open_orders(vec![perp_route.clone()], addr)).unwrap();
     let mut fills_stream =
         block_on(hub.subscribe_user_fills(vec![perp_route.clone()], addr)).unwrap();
     let mut ledger_stream =
         block_on(hub.subscribe_user_ledger(vec![perp_route.clone()], addr)).unwrap();
+    let mut fundings_stream =
+        block_on(hub.subscribe_user_fundings(vec![perp_route.clone()], addr)).unwrap();
+    let mut twap_stream =
+        block_on(hub.subscribe_user_twap_slice_fills(vec![perp_route.clone()], addr)).unwrap();
     let mut ctx_stream = block_on(hub.subscribe_fast_contexts(vec![perp_route])).unwrap();
 
+    let counts = hub.hl_sub_counts();
+    assert_eq!(counts.clearinghouse.created, 1);
+    assert_eq!(counts.clearinghouse.active, 1);
+    assert_eq!(counts.spot.active, 1);
+    assert_eq!(counts.open_orders.active, 1);
+    assert_eq!(counts.user_fills.active, 1);
+    assert_eq!(counts.user_ledger.active, 1);
+    assert_eq!(counts.user_fundings.active, 1);
+    assert_eq!(counts.user_twap_slice_fills.active, 1);
+    assert_eq!(counts.fast_ctx.active, 1);
+
+    let u_ch = HyperliquidWalletUpdate::ClearinghouseState {
+        address: addr,
+        state: perp_state,
+    };
+    let u_spot = HyperliquidWalletUpdate::SpotState {
+        address: addr,
+        state: spot_state,
+    };
+    let u_orders = HyperliquidWalletUpdate::OpenOrders {
+        address: addr,
+        dex: Some(SmolStr::new_static("xyz")),
+        is_snapshot: true,
+        orders: vec![open_order],
+    };
     let u1 = HyperliquidWalletUpdate::UserFills {
         is_snapshot: true,
         fills: vec![user_fill],
@@ -1748,20 +1899,63 @@ fn in_memory_market_hub_hyperliquid_wallet_source() {
         is_snapshot: false,
         events: vec![ledger_event],
     };
+    let u_fund = HyperliquidWalletUpdate::UserFundings {
+        is_snapshot: true,
+        events: vec![funding_event],
+    };
+    let u_twap = HyperliquidWalletUpdate::UserTwapSliceFills {
+        is_snapshot: false,
+        fills: vec![twap_fill],
+    };
     let u3 = HyperliquidWalletUpdate::FastAssetContexts {
-        contexts: vec![asset_ctx],
+        contexts: Arc::from([asset_ctx]),
     };
 
     {
         let st = hub.state.read();
-        st.hl_producers[0].try_push(u1.clone());
-        st.hl_producers[1].try_push(u2.clone());
-        st.hl_producers[2].try_push(u3.clone());
+        st.hl_clearinghouse_producers[0].try_push(u_ch.clone());
+        st.hl_spot_producers[0].try_push(u_spot.clone());
+        st.hl_open_orders_producers[0].try_push(u_orders.clone());
+        st.hl_user_fills_producers[0].try_push(u1.clone());
+        st.hl_user_ledger_producers[0].try_push(u2.clone());
+        st.hl_user_fundings_producers[0].try_push(u_fund.clone());
+        st.hl_user_twap_slice_fills_producers[0].try_push(u_twap.clone());
+        st.hl_fast_ctx_producers[0].try_push(u3.clone());
     }
 
+    assert_eq!(block_on(ch_stream.recv()), Some(StreamEvent::Item(u_ch)));
+    assert_eq!(
+        block_on(spot_stream.recv()),
+        Some(StreamEvent::Item(u_spot))
+    );
+    assert_eq!(
+        block_on(orders_stream.recv()),
+        Some(StreamEvent::Item(u_orders))
+    );
     assert_eq!(block_on(fills_stream.recv()), Some(StreamEvent::Item(u1)));
     assert_eq!(block_on(ledger_stream.recv()), Some(StreamEvent::Item(u2)));
+    assert_eq!(
+        block_on(fundings_stream.recv()),
+        Some(StreamEvent::Item(u_fund))
+    );
+    assert_eq!(
+        block_on(twap_stream.recv()),
+        Some(StreamEvent::Item(u_twap))
+    );
     assert_eq!(block_on(ctx_stream.recv()), Some(StreamEvent::Item(u3)));
+
+    drop(orders_stream);
+    drop(fundings_stream);
+    drop(twap_stream);
+    drop(ctx_stream);
+    let after_drop = hub.hl_sub_counts();
+    assert_eq!(after_drop.open_orders.created, 1);
+    assert_eq!(after_drop.open_orders.active, 0);
+    assert_eq!(after_drop.user_fundings.active, 0);
+    assert_eq!(after_drop.user_twap_slice_fills.active, 0);
+    assert_eq!(after_drop.fast_ctx.active, 0);
+    assert_eq!(after_drop.clearinghouse.active, 1);
+
     let _ = InMemoryMarketState::default();
 }
 

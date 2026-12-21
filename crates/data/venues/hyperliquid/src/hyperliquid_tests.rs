@@ -30,8 +30,8 @@ use hyper_util::rt::TokioIo;
 use market_model::{
     error::MarketError,
     hyperliquid::{
-        HyperliquidFillDirection, HyperliquidOrderKind, HyperliquidTransferDirection,
-        HyperliquidWalletUpdate,
+        HyperliquidFillDirection, HyperliquidMarginMode, HyperliquidOrderKind,
+        HyperliquidPortfolioPeriod, HyperliquidTransferDirection, HyperliquidWalletUpdate,
     },
     instrument::{InstrumentKind, ListingKey, ListingStatus, QuantityKind},
     market::{Adjustment, CandleQuery, PositionSide, TimeFrame, TradeSide},
@@ -73,14 +73,17 @@ use crate::{
     },
     client::{map_transport_error, register_ws_sub},
     config::{
-        DEFAULT_HTTP_URL, DEFAULT_WS_URL, HYPERLIQUID_MAX_ORDER_BOOK_DEPTH,
-        HYPERLIQUID_OUTCOME_CORE, HyperliquidEndpoints, RateLimitConfig,
-        is_valid_outcome_venue_name, is_valid_perp_dex_name, parse_route, timeframe_step_ms,
-        timeframe_to_hl,
+        DEFAULT_HTTP_URL, DEFAULT_WS_URL, HYPERLIQUID_MAX_FILLS_WINDOW_MS,
+        HYPERLIQUID_MAX_ORDER_BOOK_DEPTH, HYPERLIQUID_OUTCOME_CORE, HyperliquidEndpoints,
+        RateLimitConfig, is_valid_outcome_venue_name, is_valid_perp_dex_name, parse_route,
+        timeframe_step_ms, timeframe_to_hl,
     },
     rate_limit::RateLimiter,
-    wallet::parse_fill_direction,
-    wire::{InfoTypeReq, WireDecimal, WireTradeSide, decode_fast_asset_ctxs, decode_ws_channel},
+    wallet::{advance_cursor, parse_fill_direction, resolve_dex_coin},
+    wire::{
+        InfoTypeReq, WireDecimal, WireTradeSide, WsChannelHeader, decode_fast_asset_ctxs,
+        decode_ws_channel, extract_ws_channel, matches_ws_channel,
+    },
 };
 
 fn build_venue_ctx(reconnect: ReconnectPolicy) -> VenueContext {
@@ -1313,7 +1316,7 @@ async fn catalog_stage_and_endpoint_error_propagation() {
     assert!(adapter.spot_pairs(&ctx, bad_route.clone()).await.is_err());
     assert!(
         adapter
-            .open_orders(&ctx, bad_route.clone(), user)
+            .open_orders(&ctx, vec![bad_route.clone()], user)
             .await
             .is_err()
     );
@@ -1449,7 +1452,7 @@ async fn catalog_stage_and_endpoint_error_propagation() {
     assert!(adapter.spot_pairs(&ctx, spot_route.clone()).await.is_err());
     assert!(
         adapter
-            .open_orders(&ctx, perp_route.clone(), user)
+            .open_orders(&ctx, vec![perp_route.clone()], user)
             .await
             .is_err()
     );
@@ -2362,14 +2365,35 @@ async fn wallet_rest_endpoints_and_funding_since_open() {
     assert!(adapter.spot_pairs(&ctx, perp_route.clone()).await.is_err());
 
     let core_orders = adapter
-        .open_orders(&ctx, perp_route.clone(), user)
+        .open_orders(&ctx, vec![perp_route.clone()], user)
         .await
         .unwrap();
     assert_eq!(core_orders.len(), 1);
     assert_eq!(core_orders[0].kind, HyperliquidOrderKind::Limit);
 
+    let combined_orders = adapter
+        .open_orders(
+            &ctx,
+            vec![perp_route.clone(), spot_route.clone(), dex_route.clone()],
+            user,
+        )
+        .await
+        .unwrap();
+    assert_eq!(combined_orders.len(), 7);
+    assert!(
+        combined_orders
+            .iter()
+            .any(|o| o.listing.symbol.as_str() == "HYPE/USDC" && o.dex.is_none())
+    );
+    assert!(
+        combined_orders
+            .iter()
+            .any(|o| o.listing.symbol.as_str() == "NVDA/USDC:USDC"
+                && o.dex.as_deref() == Some("xyz"))
+    );
+
     let dex_orders = adapter
-        .open_orders(&ctx, dex_route.clone(), user)
+        .open_orders(&ctx, vec![dex_route.clone()], user)
         .await
         .unwrap();
     assert_eq!(dex_orders.len(), 5);
@@ -2394,7 +2418,13 @@ async fn wallet_rest_endpoints_and_funding_since_open() {
     let other_addr = EvmAddress::parse(other).unwrap();
     assert!(
         adapter
-            .open_orders(&ctx, perp_route.clone(), other_addr)
+            .open_orders(&ctx, vec![perp_route.clone()], other_addr)
+            .await
+            .is_err()
+    );
+    assert!(
+        adapter
+            .open_orders(&ctx, vec![out_route.clone()], user)
             .await
             .is_err()
     );
@@ -2473,7 +2503,7 @@ async fn wallet_rest_endpoints_and_funding_since_open() {
                 vec![perp_route.clone()],
                 user,
                 UnixMillis::new(0).unwrap(),
-                UnixMillis::new(7 * 3_600_000).unwrap(),
+                UnixMillis::new(HYPERLIQUID_MAX_FILLS_WINDOW_MS + 1).unwrap(),
             )
             .await
             .is_err()
@@ -3008,7 +3038,719 @@ async fn disconnect_clears_catalog_caches_and_allows_reload() {
     );
 }
 
+#[tokio::test]
+async fn wallet_extended_rest_endpoints_and_2k_pagination() {
+    let user = EvmAddress::parse("0x1111111111111111111111111111111111111111").unwrap();
+    let vault = "0x3333333333333333333333333333333333333333";
+    let bad_vault = EvmAddress::parse("0x4444444444444444444444444444444444444444").unwrap();
+    let bad_vault_hex = bad_vault.to_hex();
+
+    let addr = spawn_http_server(move |req| {
+        if let Some(body) = mock_catalog_response(&req) {
+            return (StatusCode::OK, None, body);
+        }
+        let kind = req.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let req_user = req.get("user").and_then(|v| v.as_str()).unwrap_or("");
+        let start_time = req.get("startTime").and_then(|v| v.as_i64()).unwrap_or(0);
+        let body = match kind {
+            "spotClearinghouseState" => serde_json::json!({
+                "balances": [
+                    { "coin": "HYPE", "total": "10.0", "hold": "2.0", "entryNtl": "200.0" }
+                ]
+            })
+            .to_string(),
+            "clearinghouseState" => serde_json::json!({
+                "marginSummary": { "accountValue": "5000.0", "totalNtlPos": "10000.0", "totalRawUsd": "4000.0", "totalMarginUsed": "1000.0" },
+                "crossMarginSummary": { "accountValue": "4900.0", "totalNtlPos": "9000.0", "totalRawUsd": "3900.0", "totalMarginUsed": "900.0" },
+                "crossMaintenanceMarginUsed": "250.0",
+                "withdrawable": "4000.0",
+                "assetPositions": [
+                    {
+                        "position": {
+                            "coin": "BTC",
+                            "szi": "0.5",
+                            "entryPx": "60000.0",
+                            "positionValue": "34000.0",
+                            "unrealizedPnl": "4000.0",
+                            "returnOnEquity": "0.25",
+                            "liquidationPx": "50000.0",
+                            "marginUsed": "3400.0",
+                            "maxLeverage": 50,
+                            "leverage": { "type": "cross", "value": 20 }
+                        }
+                    },
+                    {
+                        "position": {
+                            "coin": "kPEPE",
+                            "szi": "-100.0",
+                            "unrealizedPnl": "10.0",
+                            "leverage": { "type": "isolated", "value": 5 }
+                        }
+                    }
+                ]
+            })
+            .to_string(),
+            "portfolio" => serde_json::json!([
+                ["day", { "accountValueHistory": [[1_700_000_000_000i64, "1000.0"]], "pnlHistory": [[1_700_000_000_000i64, "10.0"]], "vlm": "5000.0" }],
+                ["week", { "accountValueHistory": [], "pnlHistory": [], "vlm": "10000.0" }],
+                ["month", { "accountValueHistory": [], "pnlHistory": [] }],
+                ["allTime", { "accountValueHistory": [], "pnlHistory": [], "vlm": "99999.0" }],
+                ["perpDay", { "accountValueHistory": [], "pnlHistory": [], "vlm": "1.0" }],
+                ["perpWeek", { "accountValueHistory": [], "pnlHistory": [], "vlm": "2.0" }],
+                ["perpMonth", { "accountValueHistory": [], "pnlHistory": [], "vlm": "3.0" }],
+                ["perpAllTime", { "accountValueHistory": [], "pnlHistory": [], "vlm": "4.0" }],
+                ["futureUnknownPeriod", { "accountValueHistory": [], "pnlHistory": [] }]
+            ])
+            .to_string(),
+            "userVaultEquities" => {
+                if req_user == bad_vault_hex.as_str() {
+                    serde_json::json!([
+                        { "vaultAddress": "not-an-evm-addr", "equity": "10.0" }
+                    ])
+                    .to_string()
+                } else {
+                    serde_json::json!([
+                        { "vaultAddress": vault, "equity": "1234.5", "lockedUntilTimestamp": 1_700_500_000_000i64 },
+                        { "vaultAddress": vault, "equity": "50.0" }
+                    ])
+                    .to_string()
+                }
+            }
+            "userTwapSliceFills" => serde_json::json!([
+                {
+                    "twapId": 77,
+                    "fill": {
+                        "coin": "BTC", "px": "67000.0", "sz": "0.1", "side": "B",
+                        "time": 1_700_000_100_000i64, "startPosition": "0.0", "dir": "Open Long",
+                        "closedPnl": "0.0", "hash": "0xtwap", "oid": 88, "crossed": true,
+                        "fee": "0.5", "feeToken": "USDC", "tid": 700
+                    }
+                },
+                {
+                    "twapId": 78,
+                    "fill": {
+                        "coin": "@999", "px": "1.0", "sz": "1.0", "side": "B",
+                        "time": 1_700_000_100_000i64, "startPosition": "0.0", "closedPnl": "0.0",
+                        "fee": "0.0", "tid": 701
+                    }
+                }
+            ])
+            .to_string(),
+            "userFillsByTime" => {
+                if start_time < 1_700_000_002_000 {
+                    let batch: Vec<serde_json::Value> = (0..2_000)
+                        .map(|i| {
+                            serde_json::json!({
+                                "coin": "BTC", "px": "67000.0", "sz": "0.01", "side": "B",
+                                "time": 1_700_000_000_000i64 + i as i64, "startPosition": "0.0",
+                                "closedPnl": "0.0", "hash": "0xf", "oid": i as u64, "crossed": false,
+                                "fee": "0.01", "feeToken": "USDC", "tid": i as u64
+                            })
+                        })
+                        .collect();
+                    serde_json::to_string(&batch).unwrap()
+                } else {
+                    serde_json::json!([
+                        {
+                            "coin": "BTC", "px": "67500.0", "sz": "0.02", "side": "A",
+                            "time": 1_700_000_002_500i64, "startPosition": "0.01",
+                            "closedPnl": "5.0", "hash": "0xf2", "oid": 2001, "crossed": true,
+                            "fee": "0.02", "feeToken": "USDC", "tid": 2000
+                        }
+                    ])
+                    .to_string()
+                }
+            }
+            "userFunding" => {
+                if start_time == 1_700_000_000_000 {
+                    let batch: Vec<serde_json::Value> = (0..2_000)
+                        .map(|_| {
+                            serde_json::json!({
+                                "time": 1_700_000_000_000i64,
+                                "hash": "0xfund_dup",
+                                "delta": { "type": "funding", "coin": "BTC", "usdc": "-0.1", "szi": "1.0", "fundingRate": "0.0001" }
+                            })
+                        })
+                        .collect();
+                    serde_json::to_string(&batch).unwrap()
+                } else {
+                    serde_json::json!([
+                        {
+                            "time": 1_700_000_000_001i64,
+                            "hash": "0xfund2",
+                            "delta": { "type": "funding", "coin": "BTC", "usdc": "0.5", "szi": "1.0", "fundingRate": "-0.0002" }
+                        },
+                        {
+                            "time": 1_700_000_000_002i64,
+                            "hash": "0xfund_skip",
+                            "delta": { "type": "funding", "coin": "@999", "usdc": "0.1", "szi": "1.0", "fundingRate": "0.0" }
+                        }
+                    ])
+                    .to_string()
+                }
+            }
+            "userNonFundingLedgerUpdates" => {
+                if start_time < 1_700_000_001_999 {
+                    let batch: Vec<serde_json::Value> = (0..2_000)
+                        .map(|i| {
+                            serde_json::json!({
+                                "time": 1_700_000_000_000i64 + i as i64,
+                                "hash": format!("0xl{i}"),
+                                "delta": { "type": "deposit", "usdc": "1.0" }
+                            })
+                        })
+                        .collect();
+                    serde_json::to_string(&batch).unwrap()
+                } else {
+                    serde_json::json!([
+                        {
+                            "time": 1_700_000_002_100i64,
+                            "hash": "0xl_last",
+                            "delta": { "type": "withdraw", "usdc": "2.0" }
+                        }
+                    ])
+                    .to_string()
+                }
+            }
+            _ => "[]".to_owned(),
+        };
+        (StatusCode::OK, None, body)
+    })
+    .await;
+
+    let ctx = build_venue_ctx(ReconnectPolicy::default());
+    let adapter = HyperliquidAdapter::with_config(
+        HyperliquidEndpoints {
+            info_url: SmolStr::new(format!("http://{addr}/info")),
+            ws_url: SmolStr::new_static("ws://127.0.0.1:1/ws"),
+            heartbeat_interval: Duration::from_secs(20),
+        },
+        fast_rate_limit(),
+    );
+    adapter
+        .load_catalog(&ctx, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    let spot_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT);
+    let perp_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
+
+    let spot_st = adapter.spot_state(&ctx, spot_route, user).await.unwrap();
+    assert_eq!(spot_st.balances[0].entry_ntl, Some(Decimal::new(2000, 1)));
+
+    let perp_st = adapter
+        .perpetual_state(&ctx, perp_route.clone(), user)
+        .await
+        .unwrap();
+    assert_eq!(perp_st.margin_summary.account_value, Decimal::new(50000, 1));
+    assert_eq!(
+        perp_st.cross_margin_summary.account_value,
+        Decimal::new(49000, 1)
+    );
+    assert_eq!(perp_st.cross_maintenance_margin_used, Decimal::new(2500, 1));
+    assert_eq!(perp_st.withdrawable, Decimal::new(40000, 1));
+    assert_eq!(perp_st.positions.len(), 2);
+    assert_eq!(
+        perp_st.positions[0].leverage.unwrap().mode,
+        HyperliquidMarginMode::Cross
+    );
+    assert_eq!(perp_st.positions[0].leverage.unwrap().value, 20);
+    assert_eq!(perp_st.positions[0].max_leverage, Some(50));
+    assert_eq!(
+        perp_st.positions[0].return_on_equity,
+        Some(Decimal::new(25, 2))
+    );
+    assert_eq!(
+        perp_st.positions[1].leverage.unwrap().mode,
+        HyperliquidMarginMode::Isolated
+    );
+
+    let portfolio = adapter
+        .user_portfolio(&ctx, vec![perp_route.clone()], user)
+        .await
+        .unwrap();
+    assert_eq!(portfolio.periods.len(), 8);
+    assert_eq!(portfolio.periods[0].period, HyperliquidPortfolioPeriod::Day);
+    assert_eq!(portfolio.periods[2].volume, Decimal::ZERO);
+    assert_eq!(
+        portfolio.periods[7].period,
+        HyperliquidPortfolioPeriod::PerpAllTime
+    );
+
+    let vaults = adapter
+        .user_vault_equities(&ctx, vec![perp_route.clone()], user)
+        .await
+        .unwrap();
+    assert_eq!(vaults.len(), 2);
+    assert!(vaults[0].locked_until.is_some());
+    assert!(vaults[1].locked_until.is_none());
+    assert!(matches!(
+        adapter
+            .user_vault_equities(&ctx, vec![perp_route.clone()], bad_vault)
+            .await
+            .unwrap_err(),
+        MarketError::Protocol { .. }
+    ));
+
+    let twap = adapter
+        .user_twap_slice_fills(&ctx, vec![perp_route.clone()], user)
+        .await
+        .unwrap();
+    assert_eq!(twap.len(), 1);
+    assert_eq!(twap[0].twap_id, 77);
+    assert_eq!(twap[0].fill.oid, 88);
+    assert_eq!(twap[0].fill.hash.as_str(), "0xtwap");
+    assert!(twap[0].fill.crossed);
+
+    let paginated_fills = adapter
+        .user_fills_by_time(
+            &ctx,
+            vec![perp_route.clone()],
+            user,
+            UnixMillis::new(1_700_000_000_000).unwrap(),
+            UnixMillis::new(1_700_000_010_000).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(paginated_fills.len(), 2_001);
+
+    let paginated_fundings = adapter
+        .user_funding(
+            &ctx,
+            vec![perp_route.clone()],
+            user,
+            UnixMillis::new(1_700_000_000_000).unwrap(),
+            UnixMillis::new(1_700_000_010_000).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(paginated_fundings.len(), 2);
+    assert!(
+        adapter
+            .user_funding(
+                &ctx,
+                vec![perp_route.clone()],
+                user,
+                UnixMillis::new(2000).unwrap(),
+                UnixMillis::new(1000).unwrap(),
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        adapter
+            .user_funding(
+                &ctx,
+                vec![perp_route.clone()],
+                user,
+                UnixMillis::new(0).unwrap(),
+                UnixMillis::new(HYPERLIQUID_MAX_FILLS_WINDOW_MS + 1).unwrap(),
+            )
+            .await
+            .is_err()
+    );
+
+    let paginated_ledger = adapter
+        .user_ledger(
+            &ctx,
+            vec![perp_route],
+            user,
+            UnixMillis::new(1_700_000_000_000).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(paginated_ledger.len(), 2_001);
+}
+
+#[tokio::test]
+async fn wallet_extended_ws_channels_all_dexs_spot_orders_fundings_twap() {
+    let http_addr = spawn_http_server(|req| {
+        if let Some(body) = mock_catalog_response(&req) {
+            return (StatusCode::OK, None, body);
+        }
+        (StatusCode::OK, None, "[]".to_owned())
+    })
+    .await;
+    let ws = spawn_mock_ws_server().await;
+
+    let ctx = build_venue_ctx(ReconnectPolicy {
+        initial_delay: Duration::from_millis(15),
+        max_delay: Duration::from_millis(30),
+        max_attempts: Some(3),
+    });
+    let adapter = HyperliquidAdapter::with_config(
+        HyperliquidEndpoints {
+            info_url: SmolStr::new(format!("http://{http_addr}/info")),
+            ws_url: SmolStr::new(format!("ws://{}/ws", ws.addr)),
+            heartbeat_interval: Duration::from_secs(10),
+        },
+        fast_rate_limit(),
+    );
+    adapter
+        .load_catalog(&ctx, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    let perp_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
+    let spot_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT);
+    let dex_route = VenueRoute::new_static(VenueId::Hyperliquid, "perp-dex/xyz");
+    let out_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_OUTCOME_CORE);
+    let user = EvmAddress::parse("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+    let other_user = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    assert!(
+        adapter
+            .subscribe_open_orders(&ctx, vec![out_route], user)
+            .await
+            .is_err()
+    );
+
+    let all_routes = vec![perp_route, spot_route, dex_route];
+    let mut ch_s = adapter
+        .subscribe_clearinghouse_state(&ctx, all_routes.clone(), user)
+        .await
+        .unwrap();
+    let mut spot_s = adapter
+        .subscribe_spot_state(&ctx, all_routes.clone(), user)
+        .await
+        .unwrap();
+    let mut orders_s = adapter
+        .subscribe_open_orders(&ctx, all_routes.clone(), user)
+        .await
+        .unwrap();
+    let mut fundings_s = adapter
+        .subscribe_user_fundings(&ctx, all_routes.clone(), user)
+        .await
+        .unwrap();
+    let mut twap_s = adapter
+        .subscribe_user_twap_slice_fills(&ctx, all_routes, user)
+        .await
+        .unwrap();
+
+    let _ = ws.tx.send(MockWsCmd::Text(
+        serde_json::json!({
+            "channel": "allDexsClearinghouseState",
+            "data": { "user": other_user, "clearinghouseStates": [] }
+        })
+        .to_string(),
+    ));
+    let _ = ws.tx.send(MockWsCmd::Text(
+        serde_json::json!({
+            "channel": "allDexsClearinghouseState",
+            "data": {
+                "user": user.to_hex().as_str(),
+                "clearinghouseStates": [
+                    ["", {
+                        "marginSummary": { "accountValue": "10000.0", "totalNtlPos": "5000.0", "totalRawUsd": "5000.0", "totalMarginUsed": "500.0" },
+                        "crossMarginSummary": { "accountValue": "10000.0", "totalNtlPos": "5000.0", "totalRawUsd": "5000.0", "totalMarginUsed": "500.0" },
+                        "crossMaintenanceMarginUsed": "100.0",
+                        "withdrawable": "9500.0",
+                        "assetPositions": [
+                            { "position": { "coin": "BTC", "szi": "0.1", "unrealizedPnl": "50.0", "leverage": { "type": "unknownMode", "value": 3 } } }
+                        ]
+                    }],
+                    ["xyz", {
+                        "marginSummary": { "accountValue": "2000.0", "totalNtlPos": "1000.0", "totalRawUsd": "1000.0", "totalMarginUsed": "200.0" },
+                        "crossMarginSummary": { "accountValue": "2000.0", "totalNtlPos": "1000.0", "totalRawUsd": "1000.0", "totalMarginUsed": "200.0" },
+                        "crossMaintenanceMarginUsed": "40.0",
+                        "withdrawable": "1800.0",
+                        "assetPositions": [
+                            { "position": { "coin": "NVDA", "szi": "-2.0", "unrealizedPnl": "20.0" } },
+                            { "position": { "coin": "BTC", "szi": "1.0", "unrealizedPnl": "15.0" } }
+                        ]
+                    }]
+                ]
+            }
+        })
+        .to_string(),
+    ));
+    let xyz_route = VenueRoute::new_static(VenueId::Hyperliquid, "perp-dex/xyz");
+    let core_perp_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
+    match next_item(&mut ch_s).await {
+        HyperliquidWalletUpdate::ClearinghouseState { address, state } => {
+            assert_eq!(address, user);
+            assert_eq!(state.margin_summary.account_value, Decimal::new(100000, 1));
+            assert_eq!(state.withdrawable, Decimal::new(95000, 1));
+            assert_eq!(state.dex_states.len(), 1);
+            assert_eq!(state.dex_states[0].dex.as_str(), "xyz");
+            assert_eq!(state.dex_states[0].positions.len(), 2);
+            assert_eq!(state.dex_states[0].positions[0].listing.route, xyz_route);
+            assert_eq!(state.dex_states[0].positions[1].listing.route, xyz_route);
+            assert_eq!(state.positions.len(), 3);
+            assert!(state.positions[0].dex.is_none());
+            assert_eq!(state.positions[0].listing.route, core_perp_route);
+            assert!(state.positions[0].leverage.is_none());
+            assert_eq!(state.positions[1].dex.as_deref(), Some("xyz"));
+            assert_eq!(state.positions[1].listing.route, xyz_route);
+            assert_eq!(state.positions[1].listing.symbol.as_str(), "NVDA/USDC:USDC");
+            assert_eq!(state.positions[2].dex.as_deref(), Some("xyz"));
+            assert_eq!(state.positions[2].listing.route, xyz_route);
+            assert_eq!(state.positions[2].listing.symbol.as_str(), "BTC/USDC:USDC");
+        }
+        other => panic!("unexpected update: {other:?}"),
+    }
+
+    let cat_idx = CatalogIndex::default();
+    assert_eq!(
+        resolve_dex_coin(
+            &cat_idx,
+            "BTC",
+            Some("xyz"),
+            std::slice::from_ref(&core_perp_route)
+        ),
+        None
+    );
+    assert_eq!(
+        resolve_dex_coin(
+            &cat_idx,
+            "BTC",
+            Some("xyz"),
+            &[core_perp_route, xyz_route.clone()]
+        ),
+        Some(ListingKey::new(xyz_route, "BTC/USDC:USDC"))
+    );
+    assert_eq!(advance_cursor(100, Some(50)), Some(101));
+    assert_eq!(advance_cursor(100, Some(100)), Some(101));
+    assert_eq!(advance_cursor(100, Some(150)), Some(150));
+    assert_eq!(advance_cursor(100, None), None);
+
+    let _ = ws.tx.send(MockWsCmd::Text(
+        serde_json::json!({
+            "channel": "spotState",
+            "data": { "user": other_user, "spotState": { "balances": [] } }
+        })
+        .to_string(),
+    ));
+    let _ = ws.tx.send(MockWsCmd::Text(
+        serde_json::json!({
+            "channel": "spotState",
+            "data": { "user": user.to_hex().as_str() }
+        })
+        .to_string(),
+    ));
+    let _ = ws.tx.send(MockWsCmd::Text(
+        serde_json::json!({
+            "channel": "spotState",
+            "data": {
+                "user": user.to_hex().as_str(),
+                "spotState": {
+                    "balances": [
+                        { "coin": "HYPE", "total": "5.0", "hold": "1.0", "entryNtl": "100.0" }
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    ));
+    match next_item(&mut spot_s).await {
+        HyperliquidWalletUpdate::SpotState { address, state } => {
+            assert_eq!(address, user);
+            assert_eq!(state.balances.len(), 1);
+            assert_eq!(state.balances[0].entry_ntl, Some(Decimal::new(1000, 1)));
+        }
+        other => panic!("unexpected update: {other:?}"),
+    }
+
+    let _ = ws.tx.send(MockWsCmd::Text(
+        serde_json::json!({
+            "channel": "spotState",
+            "data": {
+                "balances": [
+                    { "coin": "USDC", "total": "500.0", "hold": "0.0" }
+                ]
+            }
+        })
+        .to_string(),
+    ));
+    match next_item(&mut spot_s).await {
+        HyperliquidWalletUpdate::SpotState { state, .. } => {
+            assert_eq!(state.balances[0].asset.as_str(), "USDC");
+            assert_eq!(state.balances[0].entry_ntl, None);
+        }
+        other => panic!("unexpected update: {other:?}"),
+    }
+
+    let _ = ws.tx.send(MockWsCmd::Text(
+        serde_json::json!({
+            "channel": "openOrders",
+            "data": {
+                "isSnapshot": true,
+                "user": user.to_hex().as_str(),
+                "dex": "xyz",
+                "openOrders": [
+                    {
+                        "coin": "NVDA", "side": "B", "limitPx": "140.0", "sz": "2.0", "origSz": "3.0",
+                        "oid": 500, "timestamp": 1_700_000_000_000i64, "orderType": "Limit",
+                        "reduceOnly": false, "isTrigger": true, "isPositionTpsl": true
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    ));
+    match next_item(&mut orders_s).await {
+        HyperliquidWalletUpdate::OpenOrders {
+            address,
+            dex,
+            is_snapshot,
+            orders,
+        } => {
+            assert_eq!(address, user);
+            assert_eq!(dex.as_deref(), Some("xyz"));
+            assert!(is_snapshot);
+            assert_eq!(orders.len(), 1);
+            assert_eq!(orders[0].orig_quantity, Some(Decimal::new(30, 1)));
+            assert!(orders[0].is_trigger);
+            assert!(orders[0].is_position_tpsl);
+        }
+        other => panic!("unexpected update: {other:?}"),
+    }
+
+    let _ = ws.tx.send(MockWsCmd::Text(
+        serde_json::json!({
+            "channel": "openOrders",
+            "data": { "user": user.to_hex().as_str(), "orders": [] }
+        })
+        .to_string(),
+    ));
+    match next_item(&mut orders_s).await {
+        HyperliquidWalletUpdate::OpenOrders { orders, .. } => {
+            assert!(orders.is_empty());
+        }
+        other => panic!("unexpected update: {other:?}"),
+    }
+
+    let _ = ws.tx.send(MockWsCmd::Text(
+        serde_json::json!({
+            "channel": "userFundings",
+            "data": {
+                "isSnapshot": false,
+                "user": user.to_hex().as_str(),
+                "fundings": [
+                    {
+                        "time": 1_700_000_000_000i64,
+                        "hash": "0xflat",
+                        "coin": "BTC",
+                        "usdc": "-1.25",
+                        "szi": "0.5",
+                        "fundingRate": "0.0001"
+                    },
+                    {
+                        "time": 1_700_000_001_000i64,
+                        "hash": "0xnest",
+                        "delta": { "type": "funding", "coin": "BTC", "usdc": "0.75", "szi": "0.5", "fundingRate": "-0.0001" }
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    ));
+    match next_item(&mut fundings_s).await {
+        HyperliquidWalletUpdate::UserFundings {
+            is_snapshot,
+            events,
+        } => {
+            assert!(!is_snapshot);
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].hash.as_str(), "0xflat");
+            assert_eq!(events[1].hash.as_str(), "0xnest");
+        }
+        other => panic!("unexpected update: {other:?}"),
+    }
+
+    let _ = ws.tx.send(MockWsCmd::Text(
+        serde_json::json!({
+            "channel": "userTwapSliceFills",
+            "data": {
+                "isSnapshot": true,
+                "user": user.to_hex().as_str(),
+                "twapSliceFills": [
+                    {
+                        "twapId": 12,
+                        "fill": {
+                            "coin": "BTC", "px": "68000.0", "sz": "0.05", "side": "B",
+                            "time": 1_700_000_000_000i64, "startPosition": "0.0", "closedPnl": "0.0",
+                            "hash": "0xt", "oid": 33, "crossed": false, "fee": "0.1", "feeToken": "USDC", "tid": 900
+                        }
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    ));
+    match next_item(&mut twap_s).await {
+        HyperliquidWalletUpdate::UserTwapSliceFills { is_snapshot, fills } => {
+            assert!(is_snapshot);
+            assert_eq!(fills.len(), 1);
+            assert_eq!(fills[0].twap_id, 12);
+        }
+        other => panic!("unexpected update: {other:?}"),
+    }
+
+    assert_eq!(extract_ws_channel(r#"{"channel":"bad" "x":1}"#), None);
+    assert_eq!(extract_ws_channel(r#"{"channel":"unterminated"#), None);
+    assert_eq!(extract_ws_channel(r#"{"channel":123}"#), None);
+    assert_eq!(extract_ws_channel(r#"not-an-object"#), None);
+    assert_eq!(extract_ws_channel(r#"{"channel":"ok\n"}"#), None);
+
+    let _ = ws.tx.send(MockWsCmd::Close);
+    let mut saw_gap = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !saw_gap {
+        if let Ok(Some(StreamEvent::GapDetected)) =
+            tokio::time::timeout(Duration::from_millis(300), orders_s.recv()).await
+        {
+            saw_gap = true;
+        }
+    }
+    assert!(saw_gap);
+
+    drop(ch_s);
+    drop(spot_s);
+    drop(orders_s);
+    drop(fundings_s);
+    drop(twap_s);
+    ctx.ws_pool.close_all();
+}
+
 proptest! {
+    #[test]
+    fn prop_extract_ws_channel_matches_serde_json(
+        ws_before in "[ \t\n\r]{0,3}",
+        ws_after_brace in "[ \t\n\r]{0,3}",
+        ws_before_colon in "[ \t\n\r]{0,2}",
+        ws_after_colon in "[ \t\n\r]{0,2}",
+        ws_after_val in "[ \t\n\r]{0,2}",
+        channel in "[A-Za-z0-9_]{1,20}",
+        channel_first in any::<bool>(),
+        escaped in any::<bool>(),
+        extra_val in any::<i64>(),
+    ) {
+        let ch_json_str = if escaped {
+            format!(r#""a\"b\\{}""#, channel)
+        } else {
+            format!(r#""{channel}""#)
+        };
+        let payload = if channel_first {
+            format!(
+                "{ws_before}{{{ws_after_brace}\"channel\"{ws_before_colon}:{ws_after_colon}{ch_json_str}{ws_after_val},\"data\":{extra_val}}}"
+            )
+        } else {
+            format!(
+                "{ws_before}{{{ws_after_brace}\"data\":{extra_val},\"channel\"{ws_before_colon}:{ws_after_colon}{ch_json_str}{ws_after_val}}}"
+            )
+        };
+        let parsed: WsChannelHeader = serde_json::from_str(&payload).unwrap();
+        let expected_match = [parsed.channel.as_str()];
+        prop_assert!(matches_ws_channel(&payload, &expected_match));
+        prop_assert!(!matches_ws_channel(&payload, &["__never_matches__"]));
+        if channel_first && !escaped {
+            prop_assert_eq!(extract_ws_channel(&payload), Some(channel.as_str()));
+        } else {
+            prop_assert_eq!(extract_ws_channel(&payload), None);
+        }
+    }
+
     #[test]
     fn prop_wire_decimal_and_compact_utc_invariants(
         mantissa in -10_000_000_000i64..=10_000_000_000i64,

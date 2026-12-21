@@ -18,9 +18,10 @@ use data_core::{
 use market_model::{
     error::{MarketError, VenueLoadState},
     hyperliquid::{
-        HyperliquidHistoricalOrder, HyperliquidLedgerEvent, HyperliquidOpenOrder,
-        HyperliquidPerpetualState, HyperliquidSpotPair, HyperliquidSpotState, HyperliquidUserFill,
-        HyperliquidWalletUpdate,
+        HyperliquidFundingEvent, HyperliquidHistoricalOrder, HyperliquidLedgerEvent,
+        HyperliquidOpenOrder, HyperliquidPerpetualState, HyperliquidPortfolio, HyperliquidSpotPair,
+        HyperliquidSpotState, HyperliquidTwapSliceFill, HyperliquidUserFill,
+        HyperliquidVaultEquity, HyperliquidWalletUpdate,
     },
     instrument::{CatalogSnapshot, ListingKey},
     market::{
@@ -990,12 +991,12 @@ impl HyperliquidWalletSource for MarketHub {
 
     fn open_orders(
         &self,
-        route: VenueRoute,
+        routes: Vec<VenueRoute>,
         address: EvmAddress,
     ) -> BoxFuture<'_, Result<Vec<HyperliquidOpenOrder>, MarketError>> {
         Box::pin(async move {
-            let hl = self.hl_wallet_for(&route)?;
-            hl.open_orders(&self.shared.ctx, route, address).await
+            let hl = self.hl_wallet_for_routes(&routes)?;
+            hl.open_orders(&self.shared.ctx, routes, address).await
         })
     }
 
@@ -1051,6 +1052,91 @@ impl HyperliquidWalletSource for MarketHub {
         })
     }
 
+    fn user_portfolio(
+        &self,
+        routes: Vec<VenueRoute>,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<HyperliquidPortfolio, MarketError>> {
+        Box::pin(async move {
+            let hl = self.hl_wallet_for_routes(&routes)?;
+            hl.user_portfolio(&self.shared.ctx, routes, address).await
+        })
+    }
+
+    fn user_funding(
+        &self,
+        routes: Vec<VenueRoute>,
+        address: EvmAddress,
+        start: UnixMillis,
+        end: UnixMillis,
+    ) -> BoxFuture<'_, Result<Vec<HyperliquidFundingEvent>, MarketError>> {
+        Box::pin(async move {
+            let hl = self.hl_wallet_for_routes(&routes)?;
+            hl.user_funding(&self.shared.ctx, routes, address, start, end)
+                .await
+        })
+    }
+
+    fn user_vault_equities(
+        &self,
+        routes: Vec<VenueRoute>,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<Vec<HyperliquidVaultEquity>, MarketError>> {
+        Box::pin(async move {
+            let hl = self.hl_wallet_for_routes(&routes)?;
+            hl.user_vault_equities(&self.shared.ctx, routes, address)
+                .await
+        })
+    }
+
+    fn user_twap_slice_fills(
+        &self,
+        routes: Vec<VenueRoute>,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<Vec<HyperliquidTwapSliceFill>, MarketError>> {
+        Box::pin(async move {
+            let hl = self.hl_wallet_for_routes(&routes)?;
+            hl.user_twap_slice_fills(&self.shared.ctx, routes, address)
+                .await
+        })
+    }
+
+    fn subscribe_clearinghouse_state(
+        &self,
+        routes: Vec<VenueRoute>,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
+        Box::pin(async move {
+            let hl = self.hl_wallet_for_routes(&routes)?;
+            hl.subscribe_clearinghouse_state(&self.shared.ctx, routes, address)
+                .await
+        })
+    }
+
+    fn subscribe_spot_state(
+        &self,
+        routes: Vec<VenueRoute>,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
+        Box::pin(async move {
+            let hl = self.hl_wallet_for_routes(&routes)?;
+            hl.subscribe_spot_state(&self.shared.ctx, routes, address)
+                .await
+        })
+    }
+
+    fn subscribe_open_orders(
+        &self,
+        routes: Vec<VenueRoute>,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
+        Box::pin(async move {
+            let hl = self.hl_wallet_for_routes(&routes)?;
+            hl.subscribe_open_orders(&self.shared.ctx, routes, address)
+                .await
+        })
+    }
+
     fn subscribe_user_fills(
         &self,
         routes: Vec<VenueRoute>,
@@ -1071,6 +1157,30 @@ impl HyperliquidWalletSource for MarketHub {
         Box::pin(async move {
             let hl = self.hl_wallet_for_routes(&routes)?;
             hl.subscribe_user_ledger(&self.shared.ctx, routes, address)
+                .await
+        })
+    }
+
+    fn subscribe_user_fundings(
+        &self,
+        routes: Vec<VenueRoute>,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
+        Box::pin(async move {
+            let hl = self.hl_wallet_for_routes(&routes)?;
+            hl.subscribe_user_fundings(&self.shared.ctx, routes, address)
+                .await
+        })
+    }
+
+    fn subscribe_user_twap_slice_fills(
+        &self,
+        routes: Vec<VenueRoute>,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
+        Box::pin(async move {
+            let hl = self.hl_wallet_for_routes(&routes)?;
+            hl.subscribe_user_twap_slice_fills(&self.shared.ctx, routes, address)
                 .await
         })
     }
