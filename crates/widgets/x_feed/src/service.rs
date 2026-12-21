@@ -1,18 +1,22 @@
-use std::{collections::VecDeque, sync::Arc};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use ahash::{AHashMap, AHashSet};
-use data_core::stream::{StreamCloseReason, StreamEvent, StreamState};
+use data_core::{
+    download::{LocalTranslationService, LocalTranslationStatus},
+    stream::{StreamCloseReason, StreamEvent, StreamState},
+};
 use kytrix_model::{
     domains::{XFeedEvent, XPostsBatch, XSelection, XUserProfile},
     error::{KytrixError, MutationOutcome},
     ports::{KytrixDataSource, MediaStore},
     session::SessionEntitlements,
 };
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 use tokio::{
     runtime::Handle,
     sync::{mpsc, watch},
     task::{Id as TaskId, JoinSet},
+    time::MissedTickBehavior,
 };
 use tokio_util::sync::CancellationToken;
 use ui::{
@@ -24,20 +28,32 @@ use widget::async_bridge::{
 };
 
 use crate::{
+    engine::{HISTORY_FETCH_LIMIT, SelectionData, XFeedError, extract_entitlement_quota},
     media::{DecodedMediaAsset, XMediaError, fetch_and_decode, plausible_media_url},
-    model::{MAX_TWEETS, SelectionData, XFeedError, extract_entitlement_quota},
 };
 
 const TIMELINE_EVENT_CAPACITY: usize = 256;
 const ENTITLEMENTS_EVENT_CAPACITY: usize = 16;
 const MEDIA_EVENT_CAPACITY: usize = 256;
+const AVAILABILITY_EVENT_CAPACITY: usize = 16;
+const TRANSLATION_EVENT_CAPACITY: usize = 128;
+const CLOCK_EVENT_CAPACITY: usize = 4;
 const MEDIA_CONCURRENCY: usize = 4;
+pub const TRANSLATION_AUTO_QUEUE_CAP: usize = 16;
+pub const TRANSLATION_BATCH_SIZE: usize = 4;
+pub const TRANSLATION_TIMEOUT: Duration = Duration::from_secs(20);
+pub const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
+pub const RELATIVE_CLOCK_STEP: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum StreamSlot {
+pub enum StreamSlot {
     Entitlements,
     Timeline,
     Media,
+    TranslatorAvailability,
+    Translation,
+    RelativeClock,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -45,12 +61,14 @@ pub enum XRpcSlot {
     FetchSelections,
     SearchUsers,
     MutateSelection,
+    FetchUserPosts,
 }
 
 pub enum XRpcOutput {
     Selections(Result<SelectionData, KytrixError>),
     SearchUsers {
         query: SmolStr,
+        search_seq: u64,
         result: Result<Arc<[XUserProfile]>, KytrixError>,
     },
     Added {
@@ -61,6 +79,10 @@ pub enum XRpcOutput {
     Deleted {
         x_user_id: u64,
         outcome: MutationOutcome<Vec<XSelection>>,
+    },
+    UserPosts {
+        x_user_id: u64,
+        result: Result<XPostsBatch, KytrixError>,
     },
 }
 
@@ -94,16 +116,50 @@ enum MediaCommand {
     Retry(SmolStr),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TranslationRequest {
+    pub tweet_id: u64,
+    pub target_lang: SmolStr,
+    pub main_text: String,
+    pub quote_text: Option<String>,
+    pub manual: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TranslationUpdate {
+    Started {
+        tweet_id: u64,
+        target_lang: SmolStr,
+    },
+    Ready {
+        tweet_id: u64,
+        target_lang: SmolStr,
+        main: SmolStr,
+        quote: Option<SmolStr>,
+    },
+    Failed {
+        tweet_id: u64,
+        target_lang: SmolStr,
+        reason: SmolStr,
+    },
+}
+
 pub struct XService {
     source: Arc<dyn KytrixDataSource>,
     media_store: Option<Arc<dyn MediaStore>>,
+    translator: Option<Arc<dyn LocalTranslationService>>,
     runtime: Handle,
     streams: StreamScope<StreamSlot>,
     rpc: KeyedRpcRunner<XRpcSlot, XRpcOutput>,
     timeline_channel: WidgetChannel<TimelineEvent, (), ()>,
     entitlements_channel: WidgetChannel<Option<EntitlementSnapshot>, (), ()>,
     media_channel: WidgetChannel<MediaUpdate, (), ()>,
+    availability_channel: WidgetChannel<LocalTranslationStatus, (), ()>,
+    translation_channel: WidgetChannel<TranslationUpdate, (), ()>,
+    clock_channel: WidgetChannel<(), (), ()>,
     media_tx: Option<mpsc::UnboundedSender<MediaCommand>>,
+    translation_tx: Option<mpsc::UnboundedSender<TranslationRequest>>,
+    relative_clock_active: bool,
 }
 
 impl XService {
@@ -116,6 +172,7 @@ impl XService {
         Self {
             source,
             media_store,
+            translator: None,
             runtime: runtime.clone(),
             streams: StreamScope::new(runtime.clone()),
             rpc: KeyedRpcRunner::new(runtime, dispatcher.clone()),
@@ -124,15 +181,99 @@ impl XService {
                 ENTITLEMENTS_EVENT_CAPACITY,
                 dispatcher.clone(),
             ),
-            media_channel: WidgetChannel::new(MEDIA_EVENT_CAPACITY, dispatcher),
+            media_channel: WidgetChannel::new(MEDIA_EVENT_CAPACITY, dispatcher.clone()),
+            availability_channel: WidgetChannel::new(
+                AVAILABILITY_EVENT_CAPACITY,
+                dispatcher.clone(),
+            ),
+            translation_channel: WidgetChannel::new(TRANSLATION_EVENT_CAPACITY, dispatcher.clone()),
+            clock_channel: WidgetChannel::new(CLOCK_EVENT_CAPACITY, dispatcher),
             media_tx: None,
+            translation_tx: None,
+            relative_clock_active: false,
         }
     }
 
     pub fn set_media_store(&mut self, media_store: Arc<dyn MediaStore>) {
         self.media_store = Some(media_store);
+        self.stop_media();
+    }
+
+    pub fn stop_media(&mut self) {
         self.streams.stop(&StreamSlot::Media);
         self.media_tx = None;
+        let _ = self.media_channel.advance_epoch();
+    }
+
+    pub fn set_translator(&mut self, translator: Option<Arc<dyn LocalTranslationService>>) {
+        let same = match (&self.translator, &translator) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        self.translator = translator;
+        self.cancel_translations();
+        self.streams.stop(&StreamSlot::TranslatorAvailability);
+        let _ = self.availability_channel.advance_epoch();
+    }
+
+    pub fn current_translator_availability(&self) -> LocalTranslationStatus {
+        self.translator
+            .as_ref()
+            .map_or(LocalTranslationStatus::Unavailable, |tr| tr.status())
+    }
+
+    pub fn start_translator_watch(&mut self) {
+        if self.streams.is_active(&StreamSlot::TranslatorAvailability) {
+            return;
+        }
+        let Some(translator) = self.translator.clone() else {
+            return;
+        };
+        let epoch = self.availability_channel.advance_epoch();
+        let sender = self.availability_channel.sender_for_epoch(epoch);
+        self.streams.start_or_replace(
+            StreamSlot::TranslatorAvailability,
+            move |_epoch, token| async move {
+                run_availability_watch(translator, sender, token).await;
+            },
+        );
+    }
+
+    pub fn ensure_translation_worker(&mut self) -> bool {
+        if self.streams.is_active(&StreamSlot::Translation) && self.translation_tx.is_some() {
+            return true;
+        }
+        let Some(translator) = self.translator.clone() else {
+            return false;
+        };
+        let epoch = self.translation_channel.advance_epoch();
+        let sender = self.translation_channel.sender_for_epoch(epoch);
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.translation_tx = Some(tx);
+        self.streams
+            .start_or_replace(StreamSlot::Translation, move |_epoch, token| async move {
+                run_translation_worker(translator, rx, sender, token).await;
+            });
+        true
+    }
+
+    pub fn request_translation(&mut self, request: TranslationRequest) -> bool {
+        if !self.ensure_translation_worker() {
+            return false;
+        }
+        self.translation_tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(request).is_ok())
+    }
+
+    pub fn cancel_translations(&mut self) {
+        self.streams.stop(&StreamSlot::Translation);
+        self.translation_tx = None;
+        let _ = self.translation_channel.advance_epoch();
     }
 
     pub fn current_entitlements(&self) -> Option<EntitlementSnapshot> {
@@ -177,8 +318,7 @@ impl XService {
         }
         self.ensure_media_worker();
         if let Some(tx) = self.media_tx.as_ref() {
-            let _ = tx.send(MediaCommand::Ensure(url));
-            true
+            tx.send(MediaCommand::Ensure(url)).is_ok()
         } else {
             false
         }
@@ -190,8 +330,7 @@ impl XService {
         }
         self.ensure_media_worker();
         if let Some(tx) = self.media_tx.as_ref() {
-            let _ = tx.send(MediaCommand::Retry(url));
-            true
+            tx.send(MediaCommand::Retry(url)).is_ok()
         } else {
             false
         }
@@ -214,6 +353,35 @@ impl XService {
         let _ = self.timeline_channel.advance_epoch();
     }
 
+    pub fn set_relative_clock_active(&mut self, active: bool) {
+        if active == self.relative_clock_active {
+            if active && !self.streams.is_active(&StreamSlot::RelativeClock) {
+                self.start_relative_clock();
+            }
+            return;
+        }
+        self.relative_clock_active = active;
+        if active {
+            self.start_relative_clock();
+        } else {
+            self.streams.stop(&StreamSlot::RelativeClock);
+            let _ = self.clock_channel.advance_epoch();
+        }
+    }
+
+    pub fn is_relative_clock_active(&mut self) -> bool {
+        self.relative_clock_active && self.streams.is_active(&StreamSlot::RelativeClock)
+    }
+
+    fn start_relative_clock(&mut self) {
+        let epoch = self.clock_channel.advance_epoch();
+        let sender = self.clock_channel.sender_for_epoch(epoch);
+        self.streams
+            .start_or_replace(StreamSlot::RelativeClock, move |_epoch, token| async move {
+                run_relative_clock_timer(sender, token).await;
+            });
+    }
+
     pub fn fetch_selections(&mut self) {
         let source = Arc::clone(&self.source);
         self.rpc
@@ -227,11 +395,24 @@ impl XService {
             });
     }
 
+    pub fn fetch_posts_for_user(&mut self, x_user_id: u64) {
+        let source = Arc::clone(&self.source);
+        self.rpc
+            .call(XRpcSlot::FetchUserPosts, move |token| async move {
+                let result = tokio::select! {
+                    biased;
+                    () = token.cancelled() => Err(KytrixError::Cancelled),
+                    result = source.fetch_x_posts(Some(x_user_id), Some(HISTORY_FETCH_LIMIT)) => result,
+                };
+                XRpcOutput::UserPosts { x_user_id, result }
+            });
+    }
+
     pub fn cancel_selections_fetch(&mut self) {
         self.rpc.cancel_slot(&XRpcSlot::FetchSelections);
     }
 
-    pub fn search_users(&mut self, query: SmolStr) {
+    pub fn search_users(&mut self, query: SmolStr, search_seq: u64) {
         let source = Arc::clone(&self.source);
         self.rpc
             .call(XRpcSlot::SearchUsers, move |token| async move {
@@ -241,7 +422,11 @@ impl XService {
                     () = token.cancelled() => Err(KytrixError::Cancelled),
                     result = source.search_x_users(search_query) => result.map(Arc::from),
                 };
-                XRpcOutput::SearchUsers { query, result }
+                XRpcOutput::SearchUsers {
+                    query,
+                    search_seq,
+                    result,
+                }
             });
     }
 
@@ -276,12 +461,17 @@ impl XService {
     }
 
     pub fn stop_all(&mut self) {
+        self.relative_clock_active = false;
         self.rpc.cancel_all();
         self.streams.stop_all();
         self.media_tx = None;
+        self.translation_tx = None;
         let _ = self.timeline_channel.advance_epoch();
         let _ = self.entitlements_channel.advance_epoch();
         let _ = self.media_channel.advance_epoch();
+        let _ = self.availability_channel.advance_epoch();
+        let _ = self.translation_channel.advance_epoch();
+        let _ = self.clock_channel.advance_epoch();
     }
 
     pub fn drain_stream_events(&mut self) -> Vec<TimelineEvent> {
@@ -300,8 +490,27 @@ impl XService {
         self.media_channel.drain_events()
     }
 
+    pub fn drain_availability_updates(&mut self) -> Vec<LocalTranslationStatus> {
+        self.availability_channel.drain_events()
+    }
+
+    pub fn drain_translation_updates(&mut self) -> Vec<TranslationUpdate> {
+        self.translation_channel.drain_events()
+    }
+
+    pub fn drain_relative_clock_ticks(&mut self) -> usize {
+        self.clock_channel.drain_events().len()
+    }
+
     pub fn shutdown(&mut self) {
         self.stop_all();
+    }
+}
+
+impl Drop for XService {
+    fn drop(&mut self) {
+        self.rpc.cancel_all();
+        self.streams.stop_all();
     }
 }
 
@@ -312,6 +521,33 @@ fn read_entitlement_snapshot(
         revision: state.revision,
         quota: extract_entitlement_quota(state),
     })
+}
+
+fn entitlement_allowed(rx: &watch::Receiver<Option<SessionEntitlements>>) -> bool {
+    rx.borrow()
+        .as_ref()
+        .is_none_or(|ent| ent.features.x_feed > 0)
+}
+
+const fn is_terminal_kytrix_error(error: &KytrixError) -> bool {
+    matches!(
+        error,
+        KytrixError::NotSignedIn
+            | KytrixError::EntitlementRequired
+            | KytrixError::AccountChanged
+            | KytrixError::Authentication
+            | KytrixError::Cancelled
+    )
+}
+
+const fn is_terminal_close_reason(reason: StreamCloseReason) -> bool {
+    matches!(
+        reason,
+        StreamCloseReason::Authentication
+            | StreamCloseReason::EntitlementRequired
+            | StreamCloseReason::Cancelled
+            | StreamCloseReason::Completed
+    )
 }
 
 async fn run_entitlements_watch(
@@ -353,149 +589,318 @@ async fn run_entitlements_watch(
     }
 }
 
+async fn run_availability_watch(
+    translator: Arc<dyn LocalTranslationService>,
+    sender: ChannelSender<LocalTranslationStatus, (), ()>,
+    token: CancellationToken,
+) {
+    let mut rx = translator.subscribe_status();
+    let mut last = *rx.borrow_and_update();
+    if sender.send_event(last).await.is_err() {
+        return;
+    }
+    loop {
+        tokio::select! {
+            biased;
+            () = token.cancelled() => return,
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    tokio::select! {
+                        biased;
+                        () = token.cancelled() => return,
+                        () = std::future::pending::<()>() => return,
+                    }
+                }
+                let next = *rx.borrow_and_update();
+                if next != last {
+                    last = next;
+                    if sender.send_event(next).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run_relative_clock_timer(sender: ChannelSender<(), (), ()>, token: CancellationToken) {
+    let mut interval = tokio::time::interval(RELATIVE_CLOCK_STEP);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    interval.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            () = token.cancelled() => return,
+            _ = interval.tick() => {
+                if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) =
+                    sender.try_send_event(())
+                {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 async fn run_timeline_stream(
     source: Arc<dyn KytrixDataSource>,
     sender: ChannelSender<TimelineEvent, (), ()>,
     token: CancellationToken,
 ) {
-    if sender.send_event(TimelineEvent::Connecting).await.is_err() {
-        return;
-    }
+    let mut ent_rx = source.subscribe_entitlements();
+    let mut backoff = INITIAL_BACKOFF;
 
-    let subscription_result = tokio::select! {
-        biased;
-        () = token.cancelled() => return,
-        result = source.subscribe_x() => result,
-    };
-    let mut stream = match subscription_result {
-        Ok(stream) => stream,
-        Err(error) => {
-            let _ = sender
-                .send_event(TimelineEvent::Failed(XFeedError::Service(error)))
-                .await;
-            return;
-        }
-    };
-
-    if sender.send_event(TimelineEvent::Subscribed).await.is_err() {
-        return;
-    }
-
-    let history_limit = Some(MAX_TWEETS as u16);
-    let history_result = tokio::select! {
-        biased;
-        () = token.cancelled() => return,
-        result = source.fetch_x_posts(None, history_limit) => result,
-    };
-    match history_result {
-        Ok(batch) => {
+    loop {
+        if !entitlement_allowed(&ent_rx) {
             if sender
-                .send_event(TimelineEvent::History(batch))
+                .send_event(TimelineEvent::Failed(XFeedError::Service(
+                    KytrixError::EntitlementRequired,
+                )))
                 .await
                 .is_err()
             {
                 return;
             }
-        }
-        Err(error) => {
-            let _ = sender
-                .send_event(TimelineEvent::Failed(XFeedError::Service(error)))
-                .await;
-            return;
-        }
-    }
-
-    let mut published_active = false;
-    if !handle_stream_state(stream.state(), &sender, &mut published_active).await {
-        return;
-    }
-
-    loop {
-        let received = tokio::select! {
-            biased;
-            () = token.cancelled() => return,
-            event = stream.recv() => event,
-        };
-        match received {
-            Some(StreamEvent::Item(item)) => {
-                if !published_active {
-                    published_active = true;
-                    if sender.send_event(TimelineEvent::Active).await.is_err() {
-                        return;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = token.cancelled() => return,
+                    changed = ent_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        if entitlement_allowed(&ent_rx) {
+                            backoff = INITIAL_BACKOFF;
+                            break;
+                        }
                     }
                 }
-                if sender.send_event(TimelineEvent::Event(item)).await.is_err() {
+            }
+        }
+
+        if sender.send_event(TimelineEvent::Connecting).await.is_err() {
+            return;
+        }
+
+        let subscription_result = tokio::select! {
+            biased;
+            () = token.cancelled() => return,
+            result = source.subscribe_x() => result,
+        };
+        let mut stream = match subscription_result {
+            Ok(stream) => stream,
+            Err(error) => {
+                let terminal = is_terminal_kytrix_error(&error);
+                if sender
+                    .send_event(TimelineEvent::Failed(XFeedError::Service(error)))
+                    .await
+                    .is_err()
+                    || terminal
+                {
+                    return;
+                }
+                if !wait_reconnect_backoff(&mut backoff, &token).await {
+                    return;
+                }
+                continue;
+            }
+        };
+
+        if sender.send_event(TimelineEvent::Subscribed).await.is_err() {
+            return;
+        }
+
+        let history_limit = Some(HISTORY_FETCH_LIMIT);
+        let history_result = tokio::select! {
+            biased;
+            () = token.cancelled() => return,
+            result = source.fetch_x_posts(None, history_limit) => result,
+        };
+        match history_result {
+            Ok(batch) => {
+                if sender
+                    .send_event(TimelineEvent::History(batch))
+                    .await
+                    .is_err()
+                {
                     return;
                 }
             }
-            Some(StreamEvent::GapDetected) => {
-                let resync_result = tokio::select! {
-                    biased;
-                    () = token.cancelled() => return,
-                    result = source.fetch_x_posts(None, history_limit) => result,
-                };
-                match resync_result {
-                    Ok(batch) => {
-                        if sender
-                            .send_event(TimelineEvent::History(batch))
-                            .await
-                            .is_err()
-                        {
+            Err(error) => {
+                let terminal = is_terminal_kytrix_error(&error);
+                if sender
+                    .send_event(TimelineEvent::Failed(XFeedError::Service(error)))
+                    .await
+                    .is_err()
+                    || terminal
+                {
+                    return;
+                }
+                if !wait_reconnect_backoff(&mut backoff, &token).await {
+                    return;
+                }
+                continue;
+            }
+        }
+
+        let mut published_active = false;
+        let mut should_reconnect = false;
+        match handle_stream_state(stream.state(), &sender, &mut published_active).await {
+            StreamStateAction::Continue => {
+                if published_active {
+                    backoff = INITIAL_BACKOFF;
+                }
+            }
+            StreamStateAction::Reconnect => should_reconnect = true,
+            StreamStateAction::Stop => return,
+        }
+
+        while !should_reconnect {
+            let received = tokio::select! {
+                biased;
+                () = token.cancelled() => return,
+                changed = ent_rx.changed() => {
+                    if changed.is_ok() && !entitlement_allowed(&ent_rx) {
+                        break;
+                    }
+                    continue;
+                }
+                event = stream.recv() => event,
+            };
+            match received {
+                Some(StreamEvent::Item(item)) => {
+                    backoff = INITIAL_BACKOFF;
+                    if !published_active {
+                        published_active = true;
+                        if sender.send_event(TimelineEvent::Active).await.is_err() {
                             return;
                         }
                     }
-                    Err(error) => {
-                        let _ = sender
-                            .send_event(TimelineEvent::Failed(XFeedError::Service(error)))
-                            .await;
+                    if sender.send_event(TimelineEvent::Event(item)).await.is_err() {
                         return;
                     }
                 }
-            }
-            Some(StreamEvent::Status(state)) => {
-                if !handle_stream_state(state, &sender, &mut published_active).await {
-                    return;
+                Some(StreamEvent::GapDetected) => {
+                    let resync_result = tokio::select! {
+                        biased;
+                        () = token.cancelled() => return,
+                        result = source.fetch_x_posts(None, history_limit) => result,
+                    };
+                    match resync_result {
+                        Ok(batch) => {
+                            if sender
+                                .send_event(TimelineEvent::History(batch))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(error) => {
+                            let terminal = is_terminal_kytrix_error(&error);
+                            if sender
+                                .send_event(TimelineEvent::Failed(XFeedError::Service(error)))
+                                .await
+                                .is_err()
+                                || terminal
+                            {
+                                return;
+                            }
+                            should_reconnect = true;
+                        }
+                    }
+                }
+                Some(StreamEvent::Status(state)) => {
+                    match handle_stream_state(state, &sender, &mut published_active).await {
+                        StreamStateAction::Continue => {
+                            if published_active {
+                                backoff = INITIAL_BACKOFF;
+                            }
+                        }
+                        StreamStateAction::Reconnect => should_reconnect = true,
+                        StreamStateAction::Stop => return,
+                    }
+                }
+                None => {
+                    let reason = match stream.state() {
+                        StreamState::Closed(reason) => reason,
+                        _ => StreamCloseReason::Disconnected,
+                    };
+                    let terminal = is_terminal_close_reason(reason);
+                    if sender
+                        .send_event(TimelineEvent::Failed(XFeedError::StreamClosed(reason)))
+                        .await
+                        .is_err()
+                        || terminal
+                    {
+                        return;
+                    }
+                    should_reconnect = true;
                 }
             }
-            None => {
-                let reason = match stream.state() {
-                    StreamState::Closed(reason) => reason,
-                    _ => StreamCloseReason::Disconnected,
-                };
-                let _ = sender
-                    .send_event(TimelineEvent::Failed(XFeedError::StreamClosed(reason)))
-                    .await;
-                return;
-            }
+        }
+
+        if !entitlement_allowed(&ent_rx) {
+            continue;
+        }
+        if !wait_reconnect_backoff(&mut backoff, &token).await {
+            return;
         }
     }
+}
+
+async fn wait_reconnect_backoff(backoff: &mut Duration, token: &CancellationToken) -> bool {
+    let wait = *backoff;
+    *backoff = (*backoff * 2).min(MAX_BACKOFF);
+    tokio::select! {
+        biased;
+        () = token.cancelled() => false,
+        () = tokio::time::sleep(wait) => true,
+    }
+}
+
+enum StreamStateAction {
+    Continue,
+    Reconnect,
+    Stop,
 }
 
 async fn handle_stream_state(
     state: StreamState,
     sender: &ChannelSender<TimelineEvent, (), ()>,
     published_active: &mut bool,
-) -> bool {
+) -> StreamStateAction {
     match state {
         StreamState::Connecting | StreamState::Reconnecting { .. } | StreamState::Resyncing => {
             if *published_active {
                 *published_active = false;
-                return sender.send_event(TimelineEvent::Connecting).await.is_ok();
+                if sender.send_event(TimelineEvent::Connecting).await.is_err() {
+                    return StreamStateAction::Stop;
+                }
             }
-            true
+            StreamStateAction::Continue
         }
         StreamState::Live => {
             if !*published_active {
                 *published_active = true;
-                return sender.send_event(TimelineEvent::Active).await.is_ok();
+                if sender.send_event(TimelineEvent::Active).await.is_err() {
+                    return StreamStateAction::Stop;
+                }
             }
-            true
+            StreamStateAction::Continue
         }
         StreamState::Closed(reason) => {
-            let _ = sender
+            let terminal = is_terminal_close_reason(reason);
+            if sender
                 .send_event(TimelineEvent::Failed(XFeedError::StreamClosed(reason)))
-                .await;
-            false
+                .await
+                .is_err()
+                || terminal
+            {
+                StreamStateAction::Stop
+            } else {
+                StreamStateAction::Reconnect
+            }
         }
     }
 }
@@ -511,8 +916,7 @@ async fn run_media_worker(
     let mut queued: AHashSet<SmolStr> = AHashSet::with_capacity(64);
     let mut active_tasks: AHashMap<TaskId, SmolStr> = AHashMap::with_capacity(MEDIA_CONCURRENCY);
     let mut active_urls: AHashSet<SmolStr> = AHashSet::with_capacity(MEDIA_CONCURRENCY);
-    let mut done: AHashSet<SmolStr> = AHashSet::with_capacity(128);
-    let mut failed: AHashSet<SmolStr> = AHashSet::with_capacity(32);
+    let mut retry_active: AHashSet<SmolStr> = AHashSet::with_capacity(MEDIA_CONCURRENCY);
     let mut join_set: JoinSet<(SmolStr, Result<DecodedMediaAsset, XMediaError>)> = JoinSet::new();
 
     loop {
@@ -551,11 +955,7 @@ async fn run_media_worker(
                 };
                 match cmd {
                     MediaCommand::Ensure(url) => {
-                        if done.contains(&url)
-                            || failed.contains(&url)
-                            || active_urls.contains(&url)
-                            || queued.contains(&url)
-                        {
+                        if active_urls.contains(&url) || queued.contains(&url) {
                             continue;
                         }
                         queued.insert(url.clone());
@@ -566,9 +966,8 @@ async fn run_media_worker(
                         }
                     }
                     MediaCommand::Retry(url) => {
-                        failed.remove(&url);
-                        done.remove(&url);
                         if active_urls.contains(&url) {
+                            retry_active.insert(url);
                             continue;
                         }
                         if queued.remove(&url) {
@@ -591,9 +990,20 @@ async fn run_media_worker(
                     Ok((task_id, (url, result))) => {
                         active_tasks.remove(&task_id);
                         active_urls.remove(&url);
+                        if retry_active.remove(&url) {
+                            if queued.remove(&url) {
+                                pending.retain(|(existing, _)| existing != &url);
+                            }
+                            queued.insert(url.clone());
+                            pending.push_front((url.clone(), true));
+                            if sender.send_event(MediaUpdate::Loading(url)).await.is_err() {
+                                join_set.abort_all();
+                                return;
+                            }
+                            continue;
+                        }
                         match result {
                             Ok(asset) => {
-                                done.insert(url.clone());
                                 let update = MediaUpdate::Ready {
                                     url,
                                     resource_id: asset.resource_id,
@@ -606,7 +1016,6 @@ async fn run_media_worker(
                             }
                             Err(XMediaError::Cancelled) => {}
                             Err(_) => {
-                                failed.insert(url.clone());
                                 if sender.send_event(MediaUpdate::Failed(url)).await.is_err() {
                                     join_set.abort_all();
                                     return;
@@ -618,12 +1027,237 @@ async fn run_media_worker(
                         let task_id = join_error.id();
                         if let Some(url) = active_tasks.remove(&task_id) {
                             active_urls.remove(&url);
-                            failed.insert(url.clone());
-                            let _ = sender.send_event(MediaUpdate::Failed(url)).await;
+                            if retry_active.remove(&url) {
+                                if !queued.contains(&url) {
+                                    queued.insert(url.clone());
+                                    pending.push_front((url.clone(), true));
+                                }
+                                let _ = sender.send_event(MediaUpdate::Loading(url)).await;
+                            } else {
+                                let _ = sender.send_event(MediaUpdate::Failed(url)).await;
+                            }
                         }
                     }
                 }
             }
         }
     }
+}
+
+async fn run_translation_worker(
+    translator: Arc<dyn LocalTranslationService>,
+    mut rx: mpsc::UnboundedReceiver<TranslationRequest>,
+    sender: ChannelSender<TranslationUpdate, (), ()>,
+    token: CancellationToken,
+) {
+    let mut manual_queue: VecDeque<TranslationRequest> = VecDeque::new();
+    let mut auto_queue: VecDeque<TranslationRequest> =
+        VecDeque::with_capacity(TRANSLATION_AUTO_QUEUE_CAP);
+
+    loop {
+        if manual_queue.is_empty() && auto_queue.is_empty() {
+            let first = tokio::select! {
+                biased;
+                () = token.cancelled() => return,
+                msg = rx.recv() => msg,
+            };
+            let Some(req) = first else {
+                return;
+            };
+            enqueue_translation_request(&mut manual_queue, &mut auto_queue, req);
+            while let Ok(more) = rx.try_recv() {
+                enqueue_translation_request(&mut manual_queue, &mut auto_queue, more);
+            }
+        }
+
+        let Some(batch) = pop_translation_batch(&mut manual_queue, &mut auto_queue) else {
+            continue;
+        };
+        let target_lang = batch[0].target_lang.clone();
+        let mut items: Vec<(SmolStr, String)> = Vec::with_capacity(batch.len() * 2);
+
+        for req in &batch {
+            if sender
+                .send_event(TranslationUpdate::Started {
+                    tweet_id: req.tweet_id,
+                    target_lang: req.target_lang.clone(),
+                })
+                .await
+                .is_err()
+            {
+                return;
+            }
+            if !req.main_text.trim().is_empty() {
+                items.push((format_smolstr!("{}:m", req.tweet_id), req.main_text.clone()));
+            }
+            if let Some(quote) = req.quote_text.as_ref()
+                && !quote.trim().is_empty()
+            {
+                items.push((format_smolstr!("{}:q", req.tweet_id), quote.clone()));
+            }
+        }
+
+        if items.is_empty() {
+            for req in batch {
+                if sender
+                    .send_event(TranslationUpdate::Ready {
+                        tweet_id: req.tweet_id,
+                        target_lang: req.target_lang,
+                        main: SmolStr::new_static(""),
+                        quote: req.quote_text.map(|_| SmolStr::new_static("")),
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            continue;
+        }
+
+        let translate_fut = translator.translate_batch(target_lang.as_str(), items);
+        let result = tokio::select! {
+            biased;
+            () = token.cancelled() => return,
+            timed = tokio::time::timeout(TRANSLATION_TIMEOUT, translate_fut) => timed,
+        };
+
+        while let Ok(more) = rx.try_recv() {
+            enqueue_translation_request(&mut manual_queue, &mut auto_queue, more);
+        }
+
+        match result {
+            Ok(Ok(pairs)) => {
+                let mut translated_map: AHashMap<SmolStr, SmolStr> =
+                    AHashMap::with_capacity(pairs.len());
+                for (k, v) in pairs {
+                    translated_map.insert(k, SmolStr::new(v));
+                }
+                for req in batch {
+                    let main_key = format_smolstr!("{}:m", req.tweet_id);
+                    let quote_key = format_smolstr!("{}:q", req.tweet_id);
+                    let main_out = if req.main_text.trim().is_empty() {
+                        Some(SmolStr::new_static(""))
+                    } else {
+                        translated_map.remove(&main_key)
+                    };
+                    let quote_out = match req.quote_text {
+                        None => None,
+                        Some(ref q) if q.trim().is_empty() => Some(SmolStr::new_static("")),
+                        Some(_) => translated_map.remove(&quote_key),
+                    };
+                    let update = match main_out {
+                        Some(main) => TranslationUpdate::Ready {
+                            tweet_id: req.tweet_id,
+                            target_lang: req.target_lang,
+                            main,
+                            quote: quote_out,
+                        },
+                        None => TranslationUpdate::Failed {
+                            tweet_id: req.tweet_id,
+                            target_lang: req.target_lang,
+                            reason: SmolStr::new_static("missing translation"),
+                        },
+                    };
+                    if sender.send_event(update).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            Ok(Err(reason)) => {
+                for req in batch {
+                    if sender
+                        .send_event(TranslationUpdate::Failed {
+                            tweet_id: req.tweet_id,
+                            target_lang: req.target_lang,
+                            reason: reason.clone(),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            Err(_) => {
+                for req in batch {
+                    if sender
+                        .send_event(TranslationUpdate::Failed {
+                            tweet_id: req.tweet_id,
+                            target_lang: req.target_lang,
+                            reason: SmolStr::new_static("timeout"),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn enqueue_translation_request(
+    manual_queue: &mut VecDeque<TranslationRequest>,
+    auto_queue: &mut VecDeque<TranslationRequest>,
+    req: TranslationRequest,
+) {
+    if req.manual {
+        auto_queue
+            .retain(|item| !(item.tweet_id == req.tweet_id && item.target_lang == req.target_lang));
+        if manual_queue
+            .iter()
+            .any(|item| item.tweet_id == req.tweet_id && item.target_lang == req.target_lang)
+        {
+            return;
+        }
+        manual_queue.push_back(req);
+        return;
+    }
+
+    if manual_queue
+        .iter()
+        .any(|item| item.tweet_id == req.tweet_id && item.target_lang == req.target_lang)
+        || auto_queue
+            .iter()
+            .any(|item| item.tweet_id == req.tweet_id && item.target_lang == req.target_lang)
+    {
+        return;
+    }
+    while auto_queue.len() >= TRANSLATION_AUTO_QUEUE_CAP {
+        auto_queue.pop_front();
+    }
+    auto_queue.push_back(req);
+}
+
+fn pop_translation_batch(
+    manual_queue: &mut VecDeque<TranslationRequest>,
+    auto_queue: &mut VecDeque<TranslationRequest>,
+) -> Option<Vec<TranslationRequest>> {
+    let source_queue = if !manual_queue.is_empty() {
+        manual_queue
+    } else if !auto_queue.is_empty() {
+        auto_queue
+    } else {
+        return None;
+    };
+
+    let first = source_queue.pop_front()?;
+    let target_lang = first.target_lang.clone();
+    let mut batch = Vec::with_capacity(TRANSLATION_BATCH_SIZE);
+    batch.push(first);
+
+    while batch.len() < TRANSLATION_BATCH_SIZE {
+        let Some(next) = source_queue.front() else {
+            break;
+        };
+        if next.target_lang != target_lang {
+            break;
+        }
+        if let Some(item) = source_queue.pop_front() {
+            batch.push(item);
+        }
+    }
+    Some(batch)
 }

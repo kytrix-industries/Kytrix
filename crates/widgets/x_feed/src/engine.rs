@@ -1,0 +1,1797 @@
+use std::{cmp::Ordering, collections::VecDeque, ops::Range, sync::Arc};
+
+use ahash::{AHashMap, AHashSet};
+use i18n::t;
+use kytrix_model::{
+    domains::{
+        XFeedEvent, XMedia, XPost, XPostContent, XPostReference, XPostsBatch, XRepostedPost,
+        XSelection, XSelectionStatus, XTextSegment, XUserProfile,
+    },
+    error::{KytrixError, MutationUnknown},
+    session::SessionEntitlements,
+};
+use smol_str::{SmolStr, format_smolstr};
+use thiserror::Error;
+use ui::{
+    text::shaper::{TextShaper, TextWrap},
+    theme::{TextRole, Theme},
+};
+use widget::services::LanguageState;
+
+use crate::{
+    config::{FeedLayoutMode, MediaDisplayMode, XFeedConfig},
+    flash::FlashTier,
+    media::{MAX_MEDIA_URLS, push_plausible_url},
+    translate::{TranslationCache, TranslationEntry, TranslationStatus},
+};
+
+pub const MAX_TWEETS: usize = 500;
+pub const HISTORY_FETCH_LIMIT: u16 = 100;
+pub const MAX_TWEET_AUTHORS: usize = 3;
+pub const MAX_SEARCH_QUERY_BYTES: usize = 100;
+pub const AVATAR_SIZE_PX: f32 = 36.0;
+pub const COMPACT_AVATAR_SIZE_PX: f32 = 28.0;
+pub const QUOTE_AVATAR_SIZE_PX: f32 = 22.0;
+pub const NARROW_CARD_BREAKPOINT_PX: f32 = 420.0;
+const MAX_HEIGHT_CACHE_ENTRIES: usize = 4_096;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuthorProfile {
+    pub x_user_id: u64,
+    pub username: SmolStr,
+    pub display_name: SmolStr,
+    pub avatar_url: SmolStr,
+    pub verified: bool,
+    pub revision: u64,
+    pub description: SmolStr,
+    pub followers_count: u64,
+    pub following_count: u64,
+    pub protected: bool,
+    pub username_lower: SmolStr,
+    pub display_name_lower: SmolStr,
+    pub is_fallback: bool,
+}
+
+impl From<XUserProfile> for AuthorProfile {
+    fn from(profile: XUserProfile) -> Self {
+        let username_lower = SmolStr::new(profile.username.to_lowercase());
+        let display_name_lower = SmolStr::new(profile.display_name.to_lowercase());
+        Self {
+            x_user_id: profile.x_user_id,
+            username: profile.username,
+            display_name: profile.display_name,
+            avatar_url: profile.avatar_url,
+            verified: profile.verified,
+            revision: profile.revision,
+            description: profile.description,
+            followers_count: profile.followers_count,
+            following_count: profile.following_count,
+            protected: profile.protected,
+            username_lower,
+            display_name_lower,
+            is_fallback: false,
+        }
+    }
+}
+
+impl AuthorProfile {
+    pub fn fallback(x_user_id: u64) -> Self {
+        let username = format_smolstr!("user_{x_user_id}");
+        let display_name = format_smolstr!("@{x_user_id}");
+        let username_lower = SmolStr::new(username.to_lowercase());
+        let display_name_lower = SmolStr::new(display_name.to_lowercase());
+        Self {
+            x_user_id,
+            username,
+            display_name,
+            avatar_url: SmolStr::new_static(""),
+            verified: false,
+            revision: 0,
+            description: SmolStr::new_static(""),
+            followers_count: 0,
+            following_count: 0,
+            protected: false,
+            username_lower,
+            display_name_lower,
+            is_fallback: true,
+        }
+    }
+
+    pub fn permalink(&self, post_id: u64) -> SmolStr {
+        if self.is_fallback || self.username.is_empty() {
+            format_smolstr!("https://x.com/i/web/status/{post_id}")
+        } else {
+            format_smolstr!("https://x.com/{}/status/{post_id}", self.username)
+        }
+    }
+}
+
+pub fn tweet_url(username: &str, tweet_id: u64) -> SmolStr {
+    let trimmed = username.trim();
+    if trimmed.is_empty() {
+        format_smolstr!("https://x.com/i/web/status/{tweet_id}")
+    } else {
+        format_smolstr!("https://x.com/{trimmed}/status/{tweet_id}")
+    }
+}
+
+pub fn is_safe_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
+    let rest = if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    !authority.is_empty() && !authority.contains('@')
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TweetMediaKind {
+    Image,
+    Video,
+    Gif,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TweetMediaItem {
+    pub kind: TweetMediaKind,
+    pub preview_url: SmolStr,
+    pub action_url: Option<SmolStr>,
+    pub width: u32,
+    pub height: u32,
+    pub poster_only: bool,
+}
+
+impl TweetMediaItem {
+    pub fn aspect_ratio(&self) -> f32 {
+        if self.width == 0 || self.height == 0 {
+            16.0 / 9.0
+        } else {
+            (self.width as f32 / self.height as f32).clamp(0.5, 2.5)
+        }
+    }
+}
+
+impl From<XMedia> for TweetMediaItem {
+    fn from(media: XMedia) -> Self {
+        match media {
+            XMedia::Image {
+                image_url,
+                width,
+                height,
+            } => Self {
+                kind: TweetMediaKind::Image,
+                preview_url: image_url,
+                action_url: None,
+                width,
+                height,
+                poster_only: false,
+            },
+            XMedia::Video {
+                playback_url,
+                thumbnail_url,
+                width,
+                height,
+            } => Self {
+                kind: TweetMediaKind::Video,
+                preview_url: thumbnail_url,
+                action_url: (!playback_url.trim().is_empty()).then_some(playback_url),
+                width,
+                height,
+                poster_only: false,
+            },
+            XMedia::Gif {
+                animation_url,
+                image_url,
+                width,
+                height,
+            } => {
+                let poster_only =
+                    animation_url != image_url && !is_animated_image_url(image_url.as_str());
+                Self {
+                    kind: TweetMediaKind::Gif,
+                    preview_url: image_url,
+                    action_url: (!animation_url.trim().is_empty()).then_some(animation_url),
+                    width,
+                    height,
+                    poster_only,
+                }
+            }
+        }
+    }
+}
+
+fn is_animated_image_url(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    let path = lower.split(['?', '#']).next().unwrap_or_default();
+    path.ends_with(".gif")
+        || path.ends_with(".webp")
+        || lower.split_once('?').is_some_and(|(_, query)| {
+            query
+                .split('&')
+                .any(|field| matches!(field.split_once('='), Some(("format", "gif" | "webp"))))
+        })
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TweetTextLink {
+    pub range: Range<usize>,
+    pub url: SmolStr,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TweetText {
+    pub text: SmolStr,
+    pub links: Arc<[TweetTextLink]>,
+}
+
+impl TweetText {
+    pub fn from_segments(segments: Vec<XTextSegment>) -> Self {
+        let capacity = segments.iter().map(|segment| segment.text.len()).sum();
+        let mut text = String::with_capacity(capacity);
+        let mut links = Vec::with_capacity(segments.len());
+        for segment in segments {
+            let start = text.len();
+            text.push_str(segment.text.as_str());
+            if let Some(url) = segment.url {
+                links.push(TweetTextLink {
+                    range: start..text.len(),
+                    url,
+                });
+            }
+        }
+        Self {
+            text: SmolStr::new(text),
+            links: links.into(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TweetReferenceItem {
+    Repost(Arc<TweetItem>),
+    Quote(Arc<TweetItem>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TweetItem {
+    pub tweet_id: u64,
+    pub timestamp: i64,
+    pub x_user_id: u64,
+    pub text: TweetText,
+    pub reference: Option<TweetReferenceItem>,
+    pub media: Arc<[TweetMediaItem]>,
+}
+
+impl TweetItem {
+    pub fn displayed(&self) -> (&Self, bool) {
+        match self.reference.as_ref() {
+            Some(TweetReferenceItem::Repost(inner)) => (inner, true),
+            Some(TweetReferenceItem::Quote(_)) | None => (self, false),
+        }
+    }
+
+    pub fn quoted(&self) -> Option<&Arc<Self>> {
+        match self.reference.as_ref() {
+            Some(TweetReferenceItem::Quote(quoted)) => Some(quoted),
+            Some(TweetReferenceItem::Repost(_)) | None => None,
+        }
+    }
+}
+
+impl From<XPostContent> for TweetItem {
+    fn from(content: XPostContent) -> Self {
+        Self {
+            tweet_id: content.post_id,
+            timestamp: content.timestamp_ms.as_i64(),
+            x_user_id: content.x_user_id,
+            text: TweetText::from_segments(content.text_segments),
+            media: content
+                .media
+                .into_iter()
+                .map(TweetMediaItem::from)
+                .collect::<Vec<_>>()
+                .into(),
+            reference: None,
+        }
+    }
+}
+
+impl From<XPost> for TweetItem {
+    fn from(post: XPost) -> Self {
+        let mut item = Self::from(post.content);
+        item.reference = post.reference.map(|reference| match reference {
+            XPostReference::Repost(XRepostedPost { content, quote }) => {
+                let mut inner = Self::from(content);
+                inner.reference = quote.map(|q| TweetReferenceItem::Quote(Arc::new(Self::from(q))));
+                TweetReferenceItem::Repost(Arc::new(inner))
+            }
+            XPostReference::Quote(quoted) => {
+                TweetReferenceItem::Quote(Arc::new(Self::from(quoted)))
+            }
+        });
+        item
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IndexedTweet {
+    pub raw: Arc<TweetItem>,
+    pub outer_post_id: u64,
+    pub primary_post_id: u64,
+    pub outer_user_id: u64,
+    pub primary_user_id: u64,
+    pub quote_post_id: Option<u64>,
+    pub quote_user_id: Option<u64>,
+    pub is_repost: bool,
+    pub has_quote: bool,
+    pub has_media: bool,
+    pub main_text_lower: SmolStr,
+    pub quote_text_lower: SmolStr,
+}
+
+impl IndexedTweet {
+    pub fn from_post(post: XPost) -> Self {
+        Self::from_item(Arc::new(TweetItem::from(post)))
+    }
+
+    pub fn from_item(raw: Arc<TweetItem>) -> Self {
+        let (displayed, is_repost) = raw.displayed();
+        let quoted = displayed.quoted();
+        let has_quote = quoted.is_some();
+        let has_media = !displayed.media.is_empty() || quoted.is_some_and(|q| !q.media.is_empty());
+        let main_text_lower = SmolStr::new(displayed.text.text.to_lowercase());
+        let quote_text_lower = quoted.map_or_else(
+            || SmolStr::new_static(""),
+            |q| SmolStr::new(q.text.text.to_lowercase()),
+        );
+        Self {
+            outer_post_id: raw.tweet_id,
+            primary_post_id: displayed.tweet_id,
+            outer_user_id: raw.x_user_id,
+            primary_user_id: displayed.x_user_id,
+            quote_post_id: quoted.map(|q| q.tweet_id),
+            quote_user_id: quoted.map(|q| q.x_user_id),
+            is_repost,
+            has_quote,
+            has_media,
+            main_text_lower,
+            quote_text_lower,
+            raw,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SpanKind {
+    Link,
+    Highlight,
+    LinkAndHighlight,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StyledTextRange {
+    pub start: usize,
+    pub end: usize,
+    pub kind: SpanKind,
+    pub url: Option<SmolStr>,
+}
+
+pub fn find_highlight_ranges(text: &str, needles_lower: &[SmolStr]) -> Vec<Range<usize>> {
+    if text.is_empty() || needles_lower.is_empty() {
+        return Vec::new();
+    }
+
+    if text.is_ascii() && needles_lower.iter().all(|n| n.is_ascii()) {
+        let lower_bytes: Vec<u8> = text.bytes().map(|b| b.to_ascii_lowercase()).collect();
+        let mut ranges = Vec::new();
+        for needle in needles_lower {
+            let n = needle.as_bytes();
+            if n.is_empty() || n.len() > lower_bytes.len() {
+                continue;
+            }
+            let mut offset = 0usize;
+            while offset + n.len() <= lower_bytes.len() {
+                if let Some(pos) = lower_bytes[offset..].windows(n.len()).position(|w| w == n) {
+                    let start = offset + pos;
+                    let end = start + n.len();
+                    ranges.push(start..end);
+                    offset = end;
+                } else {
+                    break;
+                }
+            }
+        }
+        return normalize_ranges(ranges);
+    }
+
+    let mut lower_buf = String::with_capacity(text.len());
+    let mut char_map: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(text.chars().count());
+    for (orig_start, ch) in text.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        let lower_start = lower_buf.len();
+        for lch in ch.to_lowercase() {
+            lower_buf.push(lch);
+        }
+        let lower_end = lower_buf.len();
+        char_map.push((lower_start, lower_end, orig_start, orig_end));
+    }
+
+    let mut ranges = Vec::new();
+    for needle in needles_lower {
+        let n = needle.as_str();
+        if n.is_empty() || n.len() > lower_buf.len() {
+            continue;
+        }
+        let mut offset = 0usize;
+        while offset + n.len() <= lower_buf.len() {
+            if let Some(rel) = lower_buf[offset..].find(n) {
+                let m_start = offset + rel;
+                let m_end = m_start + n.len();
+                if let Some(orig_range) = map_lower_span_to_orig(&char_map, m_start, m_end) {
+                    ranges.push(orig_range);
+                }
+                offset = lower_buf.ceil_char_boundary(m_end);
+            } else {
+                break;
+            }
+        }
+    }
+    normalize_ranges(ranges)
+}
+
+fn map_lower_span_to_orig(
+    char_map: &[(usize, usize, usize, usize)],
+    m_start: usize,
+    m_end: usize,
+) -> Option<Range<usize>> {
+    if m_start >= m_end || char_map.is_empty() {
+        return None;
+    }
+    let first_idx = char_map.partition_point(|&(_, lower_end, _, _)| lower_end <= m_start);
+    let last_idx = char_map.partition_point(|&(lower_start, _, _, _)| lower_start < m_end);
+    let first = char_map.get(first_idx)?;
+    let last = char_map.get(last_idx.saturating_sub(1))?;
+    let orig_start = first.2;
+    let orig_end = last.3;
+    (orig_start < orig_end).then_some(orig_start..orig_end)
+}
+
+fn normalize_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    if ranges.is_empty() {
+        return ranges;
+    }
+    ranges.sort_unstable_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        if r.start >= r.end {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && r.start <= last.end
+        {
+            last.end = last.end.max(r.end);
+            continue;
+        }
+        merged.push(r);
+    }
+    merged
+}
+
+pub fn merge_links_and_highlights(
+    text: &str,
+    links: &[TweetTextLink],
+    highlights: &[Range<usize>],
+) -> Vec<StyledTextRange> {
+    let text_len = text.len();
+    if text_len == 0 || (links.is_empty() && highlights.is_empty()) {
+        return Vec::new();
+    }
+
+    let mut clean_links: Vec<(usize, usize, &SmolStr)> = Vec::with_capacity(links.len());
+    for link in links {
+        let s = text.floor_char_boundary(link.range.start.min(text_len));
+        let e = text.ceil_char_boundary(link.range.end.min(text_len));
+        if s < e {
+            clean_links.push((s, e, &link.url));
+        }
+    }
+
+    let mut clean_highlights: Vec<(usize, usize)> = Vec::with_capacity(highlights.len());
+    for hl in highlights {
+        let s = text.floor_char_boundary(hl.start.min(text_len));
+        let e = text.ceil_char_boundary(hl.end.min(text_len));
+        if s < e {
+            clean_highlights.push((s, e));
+        }
+    }
+
+    if clean_links.is_empty() && clean_highlights.is_empty() {
+        return Vec::new();
+    }
+
+    let mut boundaries: Vec<usize> =
+        Vec::with_capacity((clean_links.len() + clean_highlights.len()) * 2);
+    for (s, e, _) in &clean_links {
+        boundaries.push(*s);
+        boundaries.push(*e);
+    }
+    for (s, e) in &clean_highlights {
+        boundaries.push(*s);
+        boundaries.push(*e);
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+
+    let mut out: Vec<StyledTextRange> = Vec::with_capacity(boundaries.len());
+    for win in boundaries.windows(2) {
+        let a = win[0];
+        let b = win[1];
+        if a >= b {
+            continue;
+        }
+        let url = clean_links
+            .iter()
+            .find(|&&(ls, le, _)| ls <= a && b <= le)
+            .map(|&(_, _, u)| u.clone());
+        let is_hl = clean_highlights.iter().any(|&(hs, he)| hs <= a && b <= he);
+        let kind = match (url.is_some(), is_hl) {
+            (true, true) => SpanKind::LinkAndHighlight,
+            (true, false) => SpanKind::Link,
+            (false, true) => SpanKind::Highlight,
+            (false, false) => continue,
+        };
+        if let Some(prev) = out.last_mut()
+            && prev.end == a
+            && prev.kind == kind
+            && prev.url == url
+        {
+            prev.end = b;
+        } else {
+            out.push(StyledTextRange {
+                start: a,
+                end: b,
+                kind,
+                url,
+            });
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CompiledFilter {
+    pub account_scope_all: bool,
+    pub scoped_accounts: AHashSet<u64>,
+    pub vip_accounts: AHashSet<u64>,
+    pub muted_accounts: AHashSet<u64>,
+    pub show_reposts: bool,
+    pub show_quotes: bool,
+    pub media_only: bool,
+    pub vip_only: bool,
+    pub highlight_needles: Vec<SmolStr>,
+    pub discard_needles: Vec<SmolStr>,
+    pub match_highlight_only: bool,
+    pub search_needle: SmolStr,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TweetMatchInfo {
+    pub is_vip: bool,
+    pub has_keyword_hit: bool,
+}
+
+impl TweetMatchInfo {
+    pub const fn is_priority(self) -> bool {
+        self.is_vip || self.has_keyword_hit
+    }
+
+    pub const fn flash_tier(self) -> FlashTier {
+        if self.is_priority() {
+            FlashTier::Priority
+        } else {
+            FlashTier::Normal
+        }
+    }
+}
+
+impl CompiledFilter {
+    pub fn from_config(config: &XFeedConfig, search_query: &str) -> Self {
+        let (account_scope_all, scoped_accounts) = match &config.account_scope {
+            crate::config::AccountScope::All => (true, AHashSet::new()),
+            crate::config::AccountScope::Selected(ids) => {
+                (false, ids.iter().copied().collect::<AHashSet<u64>>())
+            }
+        };
+        let vip_accounts = config.vip_accounts.iter().copied().collect();
+        let muted_accounts = config.muted_accounts.iter().copied().collect();
+        let highlight_needles = config
+            .highlight_keywords
+            .iter()
+            .map(|k| SmolStr::new(k.trim().to_lowercase()))
+            .filter(|k| !k.is_empty())
+            .collect();
+        let discard_needles = config
+            .discard_keywords
+            .iter()
+            .map(|k| SmolStr::new(k.trim().to_lowercase()))
+            .filter(|k| !k.is_empty())
+            .collect();
+        let search_needle = SmolStr::new(search_query.trim().to_lowercase());
+        Self {
+            account_scope_all,
+            scoped_accounts,
+            vip_accounts,
+            muted_accounts,
+            show_reposts: config.content_mask.show_reposts(),
+            show_quotes: config.content_mask.show_quotes(),
+            media_only: config.content_mask.media_only(),
+            vip_only: config.content_mask.vip_only(),
+            highlight_needles,
+            discard_needles,
+            match_highlight_only: config.match_highlight_only,
+            search_needle,
+        }
+    }
+
+    pub fn evaluate_tweet(
+        &self,
+        tweet: &IndexedTweet,
+        profiles: &AHashMap<u64, AuthorProfile>,
+    ) -> Option<TweetMatchInfo> {
+        if !self.account_scope_all
+            && !self.scoped_accounts.contains(&tweet.outer_user_id)
+            && !self.scoped_accounts.contains(&tweet.primary_user_id)
+        {
+            return None;
+        }
+
+        if self.muted_accounts.contains(&tweet.outer_user_id)
+            || self.muted_accounts.contains(&tweet.primary_user_id)
+        {
+            return None;
+        }
+
+        if !self.show_reposts && tweet.is_repost {
+            return None;
+        }
+        if !self.show_quotes && tweet.has_quote {
+            return None;
+        }
+        if self.media_only && !tweet.has_media {
+            return None;
+        }
+
+        let is_vip = self.vip_accounts.contains(&tweet.primary_user_id)
+            || self.vip_accounts.contains(&tweet.outer_user_id);
+        if self.vip_only && !is_vip {
+            return None;
+        }
+
+        let primary_profile = profiles.get(&tweet.primary_user_id);
+        let outer_profile = (tweet.outer_user_id != tweet.primary_user_id)
+            .then(|| profiles.get(&tweet.outer_user_id))
+            .flatten();
+        let quote_profile = tweet.quote_user_id.and_then(|qid| profiles.get(&qid));
+
+        if !self.discard_needles.is_empty()
+            && any_needle_matches(
+                &self.discard_needles,
+                tweet,
+                primary_profile,
+                outer_profile,
+                quote_profile,
+            )
+        {
+            return None;
+        }
+
+        let has_keyword_hit = !self.highlight_needles.is_empty()
+            && any_needle_matches(
+                &self.highlight_needles,
+                tweet,
+                primary_profile,
+                outer_profile,
+                quote_profile,
+            );
+        if self.match_highlight_only && !self.highlight_needles.is_empty() && !has_keyword_hit {
+            return None;
+        }
+
+        if !self.search_needle.is_empty()
+            && !search_matches(
+                self.search_needle.as_str(),
+                tweet,
+                primary_profile,
+                outer_profile,
+                quote_profile,
+            )
+        {
+            return None;
+        }
+
+        Some(TweetMatchInfo {
+            is_vip,
+            has_keyword_hit,
+        })
+    }
+}
+
+fn any_needle_matches(
+    needles: &[SmolStr],
+    tweet: &IndexedTweet,
+    primary_profile: Option<&AuthorProfile>,
+    outer_profile: Option<&AuthorProfile>,
+    quote_profile: Option<&AuthorProfile>,
+) -> bool {
+    needles.iter().any(|needle| {
+        let n = needle.as_str();
+        tweet.main_text_lower.contains(n)
+            || tweet.quote_text_lower.contains(n)
+            || profile_contains(primary_profile, n)
+            || profile_contains(outer_profile, n)
+            || profile_contains(quote_profile, n)
+    })
+}
+
+fn search_matches(
+    needle: &str,
+    tweet: &IndexedTweet,
+    primary_profile: Option<&AuthorProfile>,
+    outer_profile: Option<&AuthorProfile>,
+    quote_profile: Option<&AuthorProfile>,
+) -> bool {
+    if tweet.main_text_lower.contains(needle)
+        || tweet.quote_text_lower.contains(needle)
+        || profile_contains(primary_profile, needle)
+        || profile_contains(outer_profile, needle)
+        || profile_contains(quote_profile, needle)
+    {
+        return true;
+    }
+    let (displayed, _) = tweet.raw.displayed();
+    if displayed
+        .text
+        .links
+        .iter()
+        .any(|link| link.url.to_lowercase().contains(needle))
+    {
+        return true;
+    }
+    displayed.quoted().is_some_and(|quoted| {
+        quoted
+            .text
+            .links
+            .iter()
+            .any(|link| link.url.to_lowercase().contains(needle))
+    })
+}
+
+fn profile_contains(profile: Option<&AuthorProfile>, needle: &str) -> bool {
+    profile
+        .is_some_and(|p| p.username_lower.contains(needle) || p.display_name_lower.contains(needle))
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PendingUnread {
+    pub pending_ids: VecDeque<u64>,
+    seen_ids: AHashSet<u64>,
+    pub total: usize,
+    pub priority_count: usize,
+}
+
+impl PendingUnread {
+    pub fn push(&mut self, tweet_id: u64, is_priority: bool) {
+        if !self.seen_ids.insert(tweet_id) {
+            return;
+        }
+        self.pending_ids.push_back(tweet_id);
+        self.total += 1;
+        if is_priority {
+            self.priority_count += 1;
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.pending_ids.clear();
+        self.seen_ids.clear();
+        self.total = 0;
+        self.priority_count = 0;
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VisibleRow {
+    pub tweet_id: u64,
+    pub match_info: TweetMatchInfo,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct RowHeightKey {
+    pub tweet_id: u64,
+    pub width_q2: u16,
+    pub layout_mode: FeedLayoutMode,
+    pub media_display: MediaDisplayMode,
+    pub trans_rev: u32,
+    pub is_priority: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RowHeightTable {
+    cache: AHashMap<RowHeightKey, f32>,
+    pub row_heights: Vec<f32>,
+    pub row_offsets: Vec<f32>,
+    pub total_height: f32,
+}
+
+impl RowHeightTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn width_q2(width: f32) -> u16 {
+        if !width.is_finite() {
+            return 0;
+        }
+        (width.clamp(0.0, 16_000.0) * 4.0).round() as u16
+    }
+
+    pub fn clear(&mut self) {
+        self.cache.clear();
+        self.row_heights.clear();
+        self.row_offsets.clear();
+        self.total_height = 0.0;
+    }
+
+    pub fn clear_layout_vectors(&mut self) {
+        self.row_heights.clear();
+        self.row_offsets.clear();
+        self.total_height = 0.0;
+    }
+
+    pub fn cache_len(&self) -> usize {
+        self.cache.len()
+    }
+
+    pub fn rebuild_heights(
+        &mut self,
+        rows: &[VisibleRow],
+        posts: &AHashMap<u64, Arc<IndexedTweet>>,
+        width: f32,
+        layout_mode: FeedLayoutMode,
+        media_display: MediaDisplayMode,
+        translations: &TranslationCache,
+        shaper: &mut TextShaper,
+        theme: &Theme,
+    ) {
+        self.row_heights.clear();
+        self.row_offsets.clear();
+        self.row_heights.reserve(rows.len());
+        self.row_offsets.reserve(rows.len());
+
+        let width_q2 = Self::width_q2(width);
+        let mut cursor_y = 0.0_f32;
+
+        for row in rows {
+            let tweet = posts.get(&row.tweet_id);
+            let translation = tweet.and_then(|t| translations.peek_current(t.primary_post_id));
+            let trans_rev = translation.map_or(0, |entry| entry.revision);
+            let is_priority = row.match_info.is_priority();
+            let key = RowHeightKey {
+                tweet_id: row.tweet_id,
+                width_q2,
+                layout_mode,
+                media_display,
+                trans_rev,
+                is_priority,
+            };
+            let h = if let Some(&cached) = self.cache.get(&key) {
+                cached
+            } else {
+                let measured = tweet.map_or(68.0, |tweet| {
+                    measure_row_height(
+                        tweet,
+                        width,
+                        is_priority,
+                        layout_mode,
+                        media_display,
+                        translation,
+                        shaper,
+                        theme,
+                    )
+                });
+                if self.cache.len() >= MAX_HEIGHT_CACHE_ENTRIES {
+                    self.cache.clear();
+                }
+                self.cache.insert(key, measured);
+                measured
+            };
+            self.row_offsets.push(cursor_y);
+            self.row_heights.push(h);
+            cursor_y += h;
+        }
+        self.total_height = cursor_y;
+    }
+
+    pub fn visible_range(&self, scroll_y: f32, viewport_h: f32, overscan: usize) -> Range<usize> {
+        let n = self.row_heights.len();
+        if n == 0 {
+            return 0..0;
+        }
+        let clamped_scroll = if scroll_y.is_finite() {
+            scroll_y.max(0.0)
+        } else {
+            0.0
+        };
+        let mut first = self
+            .row_offsets
+            .partition_point(|&y| y <= clamped_scroll)
+            .saturating_sub(1);
+        if first < n && self.row_offsets[first] + self.row_heights[first] <= clamped_scroll {
+            first += 1;
+        }
+        let end_y = clamped_scroll + viewport_h.max(0.0);
+        let last_excl = self.row_offsets.partition_point(|&y| y < end_y);
+        first.saturating_sub(overscan)..last_excl.saturating_add(overscan).min(n)
+    }
+
+    pub fn update_single_row_height(&mut self, row_idx: usize, new_h: f32) -> f32 {
+        let Some(old_h) = self.row_heights.get_mut(row_idx) else {
+            return 0.0;
+        };
+        let sanitized = if new_h.is_finite() {
+            new_h.max(24.0)
+        } else {
+            *old_h
+        };
+        let delta_h = sanitized - *old_h;
+        if delta_h.abs() < 1e-4 {
+            return 0.0;
+        }
+        *old_h = sanitized;
+        for offset in self.row_offsets.iter_mut().skip(row_idx + 1) {
+            *offset += delta_h;
+        }
+        self.total_height = (self.total_height + delta_h).max(0.0);
+        delta_h
+    }
+}
+
+pub fn measure_row_height(
+    tweet: &IndexedTweet,
+    width: f32,
+    _is_priority: bool,
+    layout_mode: FeedLayoutMode,
+    media_display: MediaDisplayMode,
+    translation: Option<&TranslationEntry>,
+    shaper: &mut TextShaper,
+    theme: &Theme,
+) -> f32 {
+    let avail_w = width.max(220.0);
+    let (displayed, reposted) = tweet.raw.displayed();
+    let mut body_style = theme.text_style(TextRole::Body, theme.palette.text_primary);
+    body_style.wrap = TextWrap::Word;
+
+    match layout_mode {
+        FeedLayoutMode::CompactWire => {
+            let text_w = (avail_w - 32.0).max(140.0);
+            let mut wire_style = body_style.clone();
+            wire_style.max_lines = Some(2);
+            let text_h = if displayed.text.is_empty() {
+                0.0
+            } else {
+                shaper
+                    .shape(displayed.text.text.as_str(), &[], &wire_style, Some(text_w))
+                    .height
+            };
+            let trans_h = measure_translation_height(translation, text_w, shaper, theme);
+            let badges_h = if reposted || tweet.has_quote || tweet.has_media {
+                18.0
+            } else {
+                0.0
+            };
+            (12.0 + 20.0 + text_h + badges_h + trans_h + 6.0).max(46.0)
+        }
+        FeedLayoutMode::Card => {
+            let avatar_size = if avail_w < NARROW_CARD_BREAKPOINT_PX {
+                COMPACT_AVATAR_SIZE_PX
+            } else {
+                AVATAR_SIZE_PX
+            };
+            let content_w = (avail_w - avatar_size - 40.0).max(140.0);
+            let mut col_h = 20.0;
+
+            if !displayed.text.is_empty() {
+                let shaped = shaper.shape(
+                    displayed.text.text.as_str(),
+                    &[],
+                    &body_style,
+                    Some(content_w),
+                );
+                col_h += 5.0 + shaped.height;
+            }
+
+            let trans_h = measure_translation_height(translation, content_w, shaper, theme);
+            if trans_h > 0.0 {
+                col_h += 5.0 + trans_h;
+            }
+
+            if !displayed.media.is_empty() {
+                col_h +=
+                    6.0 + measure_media_block_height(displayed.media.len(), media_display, false);
+            }
+
+            if let Some(quoted) = displayed.quoted() {
+                let quote_w = (content_w - QUOTE_AVATAR_SIZE_PX - 26.0).max(100.0);
+                let mut q_h = 16.0 + 18.0;
+                if !quoted.text.is_empty() {
+                    let q_shaped =
+                        shaper.shape(quoted.text.text.as_str(), &[], &body_style, Some(quote_w));
+                    q_h += 4.0 + q_shaped.height;
+                }
+                if !quoted.media.is_empty() {
+                    q_h +=
+                        6.0 + measure_media_block_height(quoted.media.len(), media_display, true);
+                }
+                col_h += 6.0 + q_h.max(40.0);
+            }
+
+            col_h += 26.0;
+            let body_h = col_h.max(avatar_size);
+            let repost_h = if reposted { 22.0 } else { 0.0 };
+            (20.0 + repost_h + body_h + 1.0).max(68.0)
+        }
+    }
+}
+
+fn measure_translation_height(
+    translation: Option<&TranslationEntry>,
+    width: f32,
+    shaper: &mut TextShaper,
+    theme: &Theme,
+) -> f32 {
+    let Some(entry) = translation else {
+        return 0.0;
+    };
+    match &entry.status {
+        TranslationStatus::Loading | TranslationStatus::Failed(_) => 24.0,
+        TranslationStatus::Ready { main, quote } => {
+            if entry.collapsed {
+                return 22.0;
+            }
+            let mut style = theme.text_style(TextRole::Body, theme.palette.text_secondary);
+            style.wrap = TextWrap::Word;
+            let mut h = 18.0;
+            if !main.is_empty() {
+                h += shaper.shape(main.as_str(), &[], &style, Some(width)).height;
+            }
+            if let Some(q) = quote
+                && !q.is_empty()
+            {
+                h += 4.0 + shaper.shape(q.as_str(), &[], &style, Some(width)).height;
+            }
+            h + 10.0
+        }
+    }
+}
+
+fn measure_media_block_height(
+    media_count: usize,
+    media_display: MediaDisplayMode,
+    in_quote: bool,
+) -> f32 {
+    let count = media_count.min(4);
+    if count == 0 {
+        return 0.0;
+    }
+    if media_display == MediaDisplayMode::Collapsed {
+        return 24.0;
+    }
+    let base_h: f32 = if in_quote { 116.0 } else { 156.0 };
+    match count {
+        1 => base_h,
+        2 => (base_h * 0.85).max(96.0),
+        _ => {
+            let tile_h = (base_h * 0.62).max(84.0);
+            tile_h * 2.0 + 6.0
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BatchIngestOutcome {
+    pub inserted_ids: Vec<(u64, TweetMatchInfo)>,
+    pub visible_changed: bool,
+    pub profiles_changed: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct XFeedEngine {
+    pub all_posts: VecDeque<Arc<IndexedTweet>>,
+    pub post_ids: AHashSet<u64>,
+    pub posts_by_id: AHashMap<u64, Arc<IndexedTweet>>,
+    pub profiles: AHashMap<u64, AuthorProfile>,
+    pending_profiles: VecDeque<u64>,
+    pub visible_rows: Vec<VisibleRow>,
+    pub pending_unread: PendingUnread,
+    pub height_table: RowHeightTable,
+}
+
+impl Default for XFeedEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl XFeedEngine {
+    pub fn new() -> Self {
+        Self {
+            all_posts: VecDeque::with_capacity(MAX_TWEETS),
+            post_ids: AHashSet::with_capacity(MAX_TWEETS),
+            posts_by_id: AHashMap::with_capacity(MAX_TWEETS),
+            profiles: AHashMap::with_capacity(MAX_TWEETS * MAX_TWEET_AUTHORS),
+            pending_profiles: VecDeque::with_capacity(MAX_TWEET_AUTHORS),
+            visible_rows: Vec::with_capacity(MAX_TWEETS),
+            pending_unread: PendingUnread::default(),
+            height_table: RowHeightTable::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.all_posts.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.all_posts.is_empty()
+    }
+
+    pub fn visible_len(&self) -> usize {
+        self.visible_rows.len()
+    }
+
+    pub fn visible_is_empty(&self) -> bool {
+        self.visible_rows.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.all_posts.clear();
+        self.post_ids.clear();
+        self.posts_by_id.clear();
+        self.profiles.clear();
+        self.pending_profiles.clear();
+        self.visible_rows.clear();
+        self.pending_unread.clear();
+        self.height_table.clear();
+    }
+
+    pub fn from_warm(
+        tweets: Vec<Arc<TweetItem>>,
+        profiles: AHashMap<u64, AuthorProfile>,
+        filter: &CompiledFilter,
+    ) -> Self {
+        let mut engine = Self::new();
+        engine.profiles = profiles;
+        for item in tweets.into_iter().take(MAX_TWEETS) {
+            let _ = engine.push_item_ring(Arc::new(IndexedTweet::from_item(item)));
+        }
+        let _ = engine.prune_profiles();
+        engine.rebuild_visible(filter);
+        engine
+    }
+
+    pub fn to_warm_tweets(&self) -> Vec<Arc<TweetItem>> {
+        self.all_posts
+            .iter()
+            .map(|indexed| Arc::clone(&indexed.raw))
+            .collect()
+    }
+
+    pub fn profiles_clone(&self) -> AHashMap<u64, AuthorProfile> {
+        self.profiles.clone()
+    }
+
+    pub fn author(&self, x_user_id: u64) -> AuthorProfile {
+        self.profiles
+            .get(&x_user_id)
+            .cloned()
+            .unwrap_or_else(|| AuthorProfile::fallback(x_user_id))
+    }
+
+    pub fn post(&self, tweet_id: u64) -> Option<&Arc<IndexedTweet>> {
+        self.posts_by_id.get(&tweet_id)
+    }
+
+    pub fn accept_batch(
+        &mut self,
+        batch: XPostsBatch,
+        filter: &CompiledFilter,
+        is_frozen: bool,
+        live: bool,
+    ) -> BatchIngestOutcome {
+        let mut outcome = BatchIngestOutcome::default();
+
+        for profile in batch.profiles {
+            if self.upsert_profile(profile) {
+                outcome.profiles_changed = true;
+            }
+        }
+
+        let mut inserted_tweets = Vec::with_capacity(batch.posts.len());
+        let mut evicted_visible = false;
+        for post in batch.posts {
+            let indexed = Arc::new(IndexedTweet::from_post(post));
+            let (inserted, evicted_row) = self.push_item_ring(Arc::clone(&indexed));
+            if inserted {
+                inserted_tweets.push(indexed);
+            }
+            if evicted_row {
+                evicted_visible = true;
+            }
+        }
+
+        if self.prune_profiles() {
+            outcome.profiles_changed = true;
+        }
+
+        if !live {
+            if !inserted_tweets.is_empty() || outcome.profiles_changed || evicted_visible {
+                self.rebuild_visible(filter);
+                outcome.visible_changed = true;
+            }
+            for tweet in inserted_tweets {
+                if let Some(match_info) = filter.evaluate_tweet(&tweet, &self.profiles) {
+                    outcome.inserted_ids.push((tweet.outer_post_id, match_info));
+                }
+            }
+            return outcome;
+        }
+
+        if outcome.profiles_changed && !is_frozen {
+            self.rebuild_visible(filter);
+            outcome.visible_changed = true;
+        }
+
+        for tweet in inserted_tweets {
+            let Some(match_info) = filter.evaluate_tweet(&tweet, &self.profiles) else {
+                continue;
+            };
+            outcome.inserted_ids.push((tweet.outer_post_id, match_info));
+            if is_frozen {
+                self.pending_unread
+                    .push(tweet.outer_post_id, match_info.is_priority());
+            } else {
+                self.insert_visible_sorted(&tweet, match_info);
+                outcome.visible_changed = true;
+            }
+        }
+
+        if evicted_visible {
+            outcome.visible_changed = true;
+        }
+
+        if !is_frozen && !self.visible_rows.is_empty() {
+            let before_len = self.visible_rows.len();
+            self.visible_rows
+                .retain(|row| self.post_ids.contains(&row.tweet_id));
+            if self.visible_rows.len() != before_len {
+                outcome.visible_changed = true;
+            }
+        }
+
+        outcome
+    }
+
+    pub fn accept_live_event(
+        &mut self,
+        event: XFeedEvent,
+        filter: &CompiledFilter,
+        is_frozen: bool,
+    ) -> BatchIngestOutcome {
+        match event {
+            XFeedEvent::Profile(profile) => {
+                let profiles_changed = self.upsert_profile(profile);
+                let mut visible_changed = false;
+                if profiles_changed && !is_frozen {
+                    self.rebuild_visible(filter);
+                    visible_changed = true;
+                }
+                BatchIngestOutcome {
+                    inserted_ids: Vec::new(),
+                    visible_changed,
+                    profiles_changed,
+                }
+            }
+            XFeedEvent::Post { post, profiles } => self.accept_batch(
+                XPostsBatch {
+                    posts: vec![post],
+                    profiles,
+                },
+                filter,
+                is_frozen,
+                true,
+            ),
+        }
+    }
+
+    pub fn rebuild_visible(&mut self, filter: &CompiledFilter) {
+        self.visible_rows.clear();
+        self.pending_unread.clear();
+        for tweet in &self.all_posts {
+            if let Some(match_info) = filter.evaluate_tweet(tweet, &self.profiles) {
+                self.visible_rows.push(VisibleRow {
+                    tweet_id: tweet.outer_post_id,
+                    match_info,
+                });
+            }
+        }
+    }
+
+    pub fn flush_pending(&mut self, filter: &CompiledFilter) -> Vec<(u64, FlashTier)> {
+        if self.pending_unread.is_empty() {
+            return Vec::new();
+        }
+        let mut flushed = Vec::with_capacity(self.pending_unread.total);
+        let pending_ids: Vec<u64> = self.pending_unread.pending_ids.drain(..).collect();
+        self.pending_unread.clear();
+        self.rebuild_visible(filter);
+
+        let visible_map: AHashMap<u64, TweetMatchInfo> = self
+            .visible_rows
+            .iter()
+            .map(|r| (r.tweet_id, r.match_info))
+            .collect();
+        for id in pending_ids {
+            if let Some(info) = visible_map.get(&id) {
+                flushed.push((id, info.flash_tier()));
+            }
+        }
+        flushed
+    }
+
+    fn push_item_ring(&mut self, item: Arc<IndexedTweet>) -> (bool, bool) {
+        if self.post_ids.contains(&item.outer_post_id) {
+            return (false, false);
+        }
+        let insertion = self
+            .all_posts
+            .iter()
+            .position(|current| compare_tweet_desc(&item.raw, &current.raw) == Ordering::Less);
+        if self.all_posts.len() == MAX_TWEETS && insertion.is_none() {
+            return (false, false);
+        }
+        let mut evicted_from_visible = false;
+        if self.all_posts.len() == MAX_TWEETS
+            && let Some(evicted) = self.all_posts.pop_back()
+        {
+            self.post_ids.remove(&evicted.outer_post_id);
+            self.posts_by_id.remove(&evicted.outer_post_id);
+            let before_len = self.visible_rows.len();
+            self.visible_rows
+                .retain(|row| row.tweet_id != evicted.outer_post_id);
+            evicted_from_visible = self.visible_rows.len() != before_len;
+        }
+        self.post_ids.insert(item.outer_post_id);
+        self.posts_by_id
+            .insert(item.outer_post_id, Arc::clone(&item));
+        match insertion {
+            Some(index) => self.all_posts.insert(index, item),
+            None => self.all_posts.push_back(item),
+        }
+        (true, evicted_from_visible)
+    }
+
+    fn insert_visible_sorted(&mut self, tweet: &IndexedTweet, match_info: TweetMatchInfo) {
+        if let Some(existing) = self
+            .visible_rows
+            .iter_mut()
+            .find(|r| r.tweet_id == tweet.outer_post_id)
+        {
+            existing.match_info = match_info;
+            return;
+        }
+        let pos = self.visible_rows.iter().position(|row| {
+            self.posts_by_id
+                .get(&row.tweet_id)
+                .is_some_and(|other| compare_tweet_desc(&tweet.raw, &other.raw) == Ordering::Less)
+        });
+        let row = VisibleRow {
+            tweet_id: tweet.outer_post_id,
+            match_info,
+        };
+        match pos {
+            Some(idx) => self.visible_rows.insert(idx, row),
+            None => self.visible_rows.push(row),
+        }
+        self.visible_rows
+            .retain(|r| self.post_ids.contains(&r.tweet_id));
+    }
+
+    pub fn upsert_profile(&mut self, profile: XUserProfile) -> bool {
+        let x_user_id = profile.x_user_id;
+        let author = AuthorProfile::from(profile);
+        let evicted = if self
+            .all_posts
+            .iter()
+            .any(|tweet| contains_author(&tweet.raw, x_user_id))
+        {
+            if let Some(index) = self
+                .pending_profiles
+                .iter()
+                .position(|&pending| pending == x_user_id)
+            {
+                self.pending_profiles.remove(index);
+            }
+            false
+        } else {
+            self.track_pending_profile(x_user_id)
+        };
+        if let Some(current) = self.profiles.get(&x_user_id)
+            && (current == &author
+                || author.revision < current.revision
+                || (author.revision != 0 && author.revision == current.revision))
+        {
+            return evicted;
+        }
+        self.profiles.insert(x_user_id, author);
+        true
+    }
+
+    fn track_pending_profile(&mut self, x_user_id: u64) -> bool {
+        if let Some(index) = self
+            .pending_profiles
+            .iter()
+            .position(|&pending| pending == x_user_id)
+        {
+            self.pending_profiles.remove(index);
+        }
+        self.pending_profiles.push_back(x_user_id);
+        if self.pending_profiles.len() <= MAX_TWEET_AUTHORS {
+            return false;
+        }
+        let Some(evicted) = self.pending_profiles.pop_front() else {
+            return false;
+        };
+        self.profiles.remove(&evicted).is_some()
+    }
+
+    pub fn prune_profiles(&mut self) -> bool {
+        let mut visible = AHashSet::with_capacity(MAX_TWEETS * MAX_TWEET_AUTHORS);
+        for item in &self.all_posts {
+            collect_author_ids(&item.raw, &mut visible);
+        }
+        let prev = self.profiles.len();
+        self.profiles
+            .retain(|x_user_id, _| visible.contains(x_user_id));
+        self.pending_profiles.clear();
+        self.profiles.len() != prev
+    }
+
+    pub fn media_urls(&self) -> Vec<SmolStr> {
+        let mut urls = Vec::with_capacity(self.all_posts.len() * 4);
+        let mut seen = AHashSet::with_capacity(self.all_posts.len() * 4);
+        for tweet in &self.all_posts {
+            collect_media_urls(&tweet.raw, &self.profiles, &mut urls, &mut seen);
+            if urls.len() >= MAX_MEDIA_URLS {
+                break;
+            }
+        }
+        urls
+    }
+
+    pub fn active_media_urls(
+        &self,
+        selections: Option<&SelectionData>,
+        search_results: Option<&[XUserProfile]>,
+    ) -> AHashSet<SmolStr> {
+        let mut urls = self.media_urls();
+        let mut seen: AHashSet<SmolStr> = urls.iter().cloned().collect();
+        if let Some(sel) = selections {
+            for item in sel.selections() {
+                if let Some(profile) = item.profile.as_ref() {
+                    push_plausible_url(profile.avatar_url.as_str(), &mut urls, &mut seen);
+                }
+            }
+        }
+        if let Some(results) = search_results {
+            for profile in results {
+                push_plausible_url(profile.avatar_url.as_str(), &mut urls, &mut seen);
+            }
+        }
+        seen
+    }
+}
+
+fn compare_tweet_desc(a: &TweetItem, b: &TweetItem) -> Ordering {
+    b.timestamp
+        .cmp(&a.timestamp)
+        .then_with(|| b.tweet_id.cmp(&a.tweet_id))
+}
+
+fn collect_author_ids(tweet: &TweetItem, ids: &mut AHashSet<u64>) {
+    ids.insert(tweet.x_user_id);
+    if let Some(TweetReferenceItem::Repost(inner) | TweetReferenceItem::Quote(inner)) =
+        tweet.reference.as_ref()
+    {
+        collect_author_ids(inner, ids);
+    }
+}
+
+fn contains_author(tweet: &TweetItem, x_user_id: u64) -> bool {
+    if tweet.x_user_id == x_user_id {
+        return true;
+    }
+    match tweet.reference.as_ref() {
+        Some(TweetReferenceItem::Repost(inner) | TweetReferenceItem::Quote(inner)) => {
+            contains_author(inner, x_user_id)
+        }
+        None => false,
+    }
+}
+
+fn collect_media_urls(
+    tweet: &TweetItem,
+    profiles: &AHashMap<u64, AuthorProfile>,
+    urls: &mut Vec<SmolStr>,
+    seen: &mut AHashSet<SmolStr>,
+) {
+    if let Some(author) = profiles.get(&tweet.x_user_id) {
+        push_plausible_url(author.avatar_url.as_str(), urls, seen);
+    }
+    for media in tweet.media.iter() {
+        if urls.len() >= MAX_MEDIA_URLS {
+            return;
+        }
+        push_plausible_url(media.preview_url.as_str(), urls, seen);
+    }
+    if let Some(TweetReferenceItem::Repost(inner) | TweetReferenceItem::Quote(inner)) =
+        tweet.reference.as_ref()
+    {
+        collect_media_urls(inner, profiles, urls, seen);
+    }
+}
+
+pub fn valid_search_query(query: &str) -> bool {
+    let trimmed = query.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= MAX_SEARCH_QUERY_BYTES
+        && !trimmed.chars().any(char::is_control)
+}
+
+pub const fn extract_entitlement_quota(entitlements: &SessionEntitlements) -> u32 {
+    entitlements.features.x_feed
+}
+
+pub fn format_followers_following(profile: &XUserProfile, lang: &LanguageState) -> SmolStr {
+    let followers = crate::clock::format_count(profile.followers_count);
+    let following = crate::clock::format_count(profile.following_count);
+    if profile.followers_count == 1 {
+        t!(
+            lang.translate(),
+            "widget.x_feed.followers_following_one_follower",
+            followers = followers,
+            following = following
+        )
+    } else {
+        t!(
+            lang.translate(),
+            "widget.x_feed.followers_following",
+            followers = followers,
+            following = following
+        )
+    }
+}
+
+pub fn selection_status_label(status: XSelectionStatus, lang: &LanguageState) -> SmolStr {
+    match status {
+        XSelectionStatus::Active => lang.text("widget.x_feed.active"),
+        XSelectionStatus::Pending => lang.text("widget.x_feed.pending"),
+        XSelectionStatus::Paused => lang.text("widget.x_feed.paused"),
+    }
+}
+
+pub fn selection_username<'a>(
+    selection: &'a XSelection,
+    hints: &'a AHashMap<u64, SmolStr>,
+) -> Option<&'a str> {
+    match selection.profile.as_ref() {
+        Some(profile) => Some(profile.username.as_str()),
+        None => hints.get(&selection.x_user_id).map(SmolStr::as_str),
+    }
+}
+
+pub fn selection_matches_filter(
+    selection: &XSelection,
+    hints: &AHashMap<u64, SmolStr>,
+    filter: &str,
+) -> bool {
+    let query = filter.trim();
+    if query.is_empty() {
+        return true;
+    }
+    let needle = query.to_lowercase();
+    if format_smolstr!("{}", selection.x_user_id).contains(&needle) {
+        return true;
+    }
+    if let Some(profile) = selection.profile.as_ref()
+        && (profile.username.to_lowercase().contains(&needle)
+            || profile.display_name.to_lowercase().contains(&needle))
+    {
+        return true;
+    }
+    if let Some(hint) = hints.get(&selection.x_user_id)
+        && hint.to_lowercase().contains(&needle)
+    {
+        return true;
+    }
+    false
+}
+
+pub fn retain_unnamed_hints(
+    hints: &AHashMap<u64, SmolStr>,
+    selections: &[XSelection],
+) -> AHashMap<u64, SmolStr> {
+    let mut retained = AHashMap::with_capacity(hints.len());
+    for (&x_user_id, username) in hints {
+        let unnamed = selections
+            .iter()
+            .any(|selection| selection.profile.is_none() && selection.x_user_id == x_user_id);
+        if unnamed {
+            retained.insert(x_user_id, username.clone());
+        }
+    }
+    retained
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SelectionData {
+    selections: Arc<[XSelection]>,
+}
+
+impl SelectionData {
+    pub fn from_vec(selections: Vec<XSelection>) -> Self {
+        Self {
+            selections: selections.into(),
+        }
+    }
+
+    pub fn selections(&self) -> &[XSelection] {
+        &self.selections
+    }
+
+    pub fn len(&self) -> usize {
+        self.selections.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.selections.is_empty()
+    }
+
+    pub fn contains_username(&self, username: &str, hints: &AHashMap<u64, SmolStr>) -> bool {
+        self.selections.iter().any(|selection| {
+            selection_username(selection, hints)
+                .is_some_and(|name| name.eq_ignore_ascii_case(username))
+        })
+    }
+
+    pub fn contains_user_id(&self, x_user_id: u64) -> bool {
+        self.selections
+            .iter()
+            .any(|selection| selection.x_user_id == x_user_id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DialogPage {
+    #[default]
+    Monitored,
+    Add,
+}
+
+#[derive(Clone, Debug)]
+pub struct XFeedWarm {
+    pub account_id: SmolStr,
+    pub selections: Option<SelectionData>,
+    pub session_quota: Option<u32>,
+    pub tweets: Vec<Arc<TweetItem>>,
+    pub profiles: AHashMap<u64, AuthorProfile>,
+    pub scroll_y: f32,
+    pub paused: bool,
+}
+
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub enum XFeedError {
+    #[error("the X timeline stream is unavailable")]
+    Unavailable,
+    #[error("the X service failed: {0}")]
+    Service(#[from] KytrixError),
+    #[error("the X stream closed: {0:?}")]
+    StreamClosed(data_core::stream::StreamCloseReason),
+}
+
+impl XFeedError {
+    pub const fn is_entitlement_required(&self) -> bool {
+        matches!(
+            self,
+            Self::Service(KytrixError::EntitlementRequired)
+                | Self::StreamClosed(data_core::stream::StreamCloseReason::EntitlementRequired)
+        )
+    }
+
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::Service(error) => data_core::error::LocalizedError::i18n_key(error),
+            Self::StreamClosed(reason) => data_core::error::LocalizedError::i18n_key(reason),
+        }
+    }
+
+    pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
+        match self {
+            Self::Unavailable => lang.text("widget.x_feed.stream_unavailable"),
+            Self::Service(error) => lang.text(data_core::error::LocalizedError::i18n_key(error)),
+            Self::StreamClosed(reason) => {
+                lang.text(data_core::error::LocalizedError::i18n_key(reason))
+            }
+        }
+    }
+
+    pub fn to_failure_spec(&self, lang: &LanguageState) -> widget::status::FailureSpec {
+        widget::status::FailureSpec::new(
+            SmolStr::new_static(self.code()),
+            widget::status::LocalizedText::literal(self.localized_message(lang)),
+        )
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DialogError {
+    InvalidSearchQuery,
+    AlreadyMonitored,
+    ProtectedAccount,
+    QuotaFull { current: usize, limit: usize },
+    StreamUnavailable,
+    Service(KytrixError),
+    Unknown(MutationUnknown),
+}
+
+impl DialogError {
+    pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
+        match self {
+            Self::InvalidSearchQuery => lang.text("widget.x_feed.invalid_search_query"),
+            Self::AlreadyMonitored => lang.text("widget.x_feed.already_monitored"),
+            Self::ProtectedAccount => lang.text("widget.x_feed.protected_account"),
+            Self::QuotaFull { .. } => lang.text("widget.x_feed.quota_exceeded"),
+            Self::StreamUnavailable => lang.text("widget.x_feed.stream_unavailable"),
+            Self::Service(error) => lang.text(data_core::error::LocalizedError::i18n_key(error)),
+            Self::Unknown(error) => lang.text(data_core::error::LocalizedError::i18n_key(error)),
+        }
+    }
+
+    pub fn detail(&self) -> Option<SmolStr> {
+        match self {
+            Self::QuotaFull { current, limit } => Some(format_smolstr!("{current}/{limit}")),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DialogNotice {
+    Added,
+    Error(DialogError),
+}

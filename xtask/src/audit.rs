@@ -3678,6 +3678,7 @@ const PUSH_UPGRADED_WIDGET_SRC_DIRS: &[&str] = &[
     "crates/widgets/fear_and_greed/src",
     "crates/widgets/pentagon_pizza_index/src",
     "crates/widgets/market_indices/src",
+    "crates/widgets/x_feed/src",
 ];
 
 fn contains_word(haystack: &str, needle: &str) -> bool {

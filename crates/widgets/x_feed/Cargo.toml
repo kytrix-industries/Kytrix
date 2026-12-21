@@ -7,10 +7,13 @@ edition.workspace = true
 [dependencies]
 accesskit.workspace = true
 ahash.workspace = true
+audio.workspace = true
 bytes.workspace = true
 data_core.workspace = true
 i18n.workspace = true
+jiff.workspace = true
 kytrix_model.workspace = true
+log.workspace = true
 serde.workspace = true
 smol_str = { workspace = true, features = ["serde"] }
 thiserror.workspace = true
@@ -21,10 +24,16 @@ ui = { workspace = true }
 widget.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 i18n_locales.workspace = true
 image.workspace = true
+platform_audio.workspace = true
 proptest.workspace = true
 serde_json.workspace = true
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "perf_gate"
+harness = false

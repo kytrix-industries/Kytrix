@@ -41,6 +41,7 @@ use widget_liquidations::sound::{
 };
 use widget_news::sound::{CUE_NEWS_ALERT, CUE_NEWS_PRIORITY, NEWS_SOUND_CUES};
 use widget_registry::catalogue::build_registry;
+use widget_x_feed::sound::{CUE_X_FEED_POST, CUE_X_FEED_PRIORITY, X_FEED_SOUND_CUES};
 
 const PERPETUAL_METRICS_IDS: [&str; 5] = [
     "kytrix.open_interest",
@@ -69,7 +70,10 @@ fn catalogue_registers_all_23_active_widgets_and_matches_crates_on_disk() {
         let desc = reg.descriptor();
         let expected_schema = if matches!(
             desc.id.as_str(),
-            "kytrix.economic_calendar" | "kytrix.hyperliquid_wallet" | "kytrix.news"
+            "kytrix.economic_calendar"
+                | "kytrix.hyperliquid_wallet"
+                | "kytrix.news"
+                | "kytrix.x_feed"
         ) {
             WidgetConfigSchemaVersion::new(2)
         } else {
@@ -707,6 +711,19 @@ fn alerting_widgets_expose_expected_sound_cues_with_valid_presets_and_translatio
     assert_eq!(hl_desc.sound_cues[2].default_preset, PRESET_CLEARING_GONG);
     assert_eq!(hl_desc.sound_cues[2].priority, AudioPriority::Normal);
 
+    let x_feed_desc = registry
+        .get_by_str("kytrix.x_feed")
+        .expect("x_feed widget registered")
+        .descriptor();
+    assert_eq!(x_feed_desc.sound_cues, X_FEED_SOUND_CUES);
+    assert_eq!(x_feed_desc.sound_cues.len(), 2);
+    assert_eq!(x_feed_desc.sound_cues[0].cue_id, CUE_X_FEED_POST);
+    assert_eq!(x_feed_desc.sound_cues[0].default_preset, DEFAULT_PRESET);
+    assert_eq!(x_feed_desc.sound_cues[0].priority, AudioPriority::Normal);
+    assert_eq!(x_feed_desc.sound_cues[1].cue_id, CUE_X_FEED_PRIORITY);
+    assert_eq!(x_feed_desc.sound_cues[1].default_preset, DEFAULT_PRESET);
+    assert_eq!(x_feed_desc.sound_cues[1].priority, AudioPriority::High);
+
     let mut cue_count = 0usize;
     for reg in registry.iter() {
         let desc = reg.descriptor();
@@ -731,5 +748,5 @@ fn alerting_widgets_expose_expected_sound_cues_with_valid_presets_and_translatio
             }
         }
     }
-    assert_eq!(cue_count, 12);
+    assert_eq!(cue_count, 14);
 }

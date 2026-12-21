@@ -1826,45 +1826,121 @@ widget:
     volume: 成交量
   x_feed:
     account_id: 'X 用户 ID：%{id}'
+    accounts_scope: 账号范围
     active: 已激活
+    active_filters_count: '筛选 (%{count})'
     add_account: 增加新账号
+    add_keyword: 添加
     add_search_result: '添加 X 账号 @%{username}'
-    add_success: <p align="center">账号添加成功</p>
+    add_success: 账号添加成功
     age_date: '%{month}月%{day}日'
     age_full_date: '%{year}年%{month}月%{day}日'
     age_hours: '%{count}小时前'
     age_minutes: '%{count}分钟前'
     age_seconds: '%{count}秒前'
+    alert_scope: 提醒范围
+    alerts_sound: 声音提醒
+    alerts_toast: 弹窗通知
+    all_accounts: 全部监控账号
     already_monitored: 已监控
+    auto_translate: 自动翻译
     back: 回退
+    bio_empty: 暂无简介
+    confirm_delete_action: 移除
+    confirm_delete_desc: '确定将 %{account} 从监控列表中移除吗？'
+    confirm_delete_title: 移除监控账号
+    content_types: 内容类型
+    copied_toast: 已复制到剪贴板
+    ctx_copy_handle: 复制 @用户名
+    ctx_copy_link: 复制推文链接
+    ctx_copy_text: 复制正文
+    ctx_filter_author: 仅看该作者
+    ctx_mark_vip: 设为 VIP
+    ctx_mute_author: 静音该作者
+    ctx_open_x: 在 X 中打开
+    ctx_unmark_vip: 取消 VIP
+    ctx_unmute_author: 取消静音
     delete_account: '删除监控账号 %{account}'
     dialog_title: 监控的 X 账号
+    discard_keywords: 屏蔽关键词
     empty_accounts: 暂无监控账号
+    entitlement_required: 当前订阅方案不包含 X 动态权限
     error_title: 错误
     filter_placeholder: 筛选账号
+    filters: 筛选
     followers_following: '%{followers} 位关注者 · 正在关注 %{following} 人'
     followers_following_one_follower: '%{followers} 位关注者 · 正在关注 %{following} 人'
+    highlight_keywords: 高亮关键词
+    invalid_search_query: 搜索内容无效
+    keyword_placeholder: 输入关键词…
+    layout_card: 标准卡片
+    layout_wire: 紧凑快讯
+    lightbox_copy_url: 复制图片链接
+    lightbox_next: 下一张
+    lightbox_open_gif: 打开动图
+    lightbox_open_original: 打开原图
+    lightbox_open_tweet: 在 X 中查看
+    lightbox_prev: 上一张
+    lightbox_title: 媒体预览
     load_failed: 无法加载监控账号
     loading_accounts: 正在加载监控账号
-    logged_out: <p align="center">需要注册/登陆后才可以使用</p>
+    logged_out: 需要注册/登陆后才可以使用
     manage: 管理 X 监控账号
+    match_highlight_only: 仅看命中高亮词的推文
+    media_collapsed: 折叠角标
+    media_gif_badge: GIF 动图
     media_load_failed: 媒体加载失败
+    media_only: 仅含媒体
+    media_photos_badge: '%{count} 张图片'
+    media_show: 展示媒体
+    media_video_badge: 视频
     monitored_accounts: '已监控账号：%{current}/%{limit}'
+    muted_accounts: 静音账号
+    no_filtered_posts: 暂无符合当前筛选条件的推文
     no_search_results: 未找到匹配的 X 账号
+    pause_stream: 暂停实时流
     paused: 已暂停
+    paused_banner: 实时流已暂停
     pending: 等待激活
     protected: 受保护
-    refresh: 刷新监控账号
-    reposted: '%{name} 已转贴'
-    search_placeholder: 用户名
-    search_users: 搜索 X 账号
-    searching_users: 正在搜索 X 账号
-    stream_unavailable: X 推文流尚未连接
-    success_title: 成功
-    invalid_search_query: 搜索内容无效
     protected_account: 无法添加受保护的 X 账号
     quota_exceeded: 当前订阅等级的 X 账号额度已满
+    quote_badge: 引用
+    refresh: 刷新监控账号
+    repost_badge: 转贴
+    reposted: '%{name} 已转贴'
+    reset_filters: 重置筛选
+    resume_stream: 恢复实时流
+    scope_all: 全部匹配动态
+    scope_off: 关闭
+    scope_vip_keyword: 仅 VIP 与高亮关键词
+    search_placeholder: 用户名
+    search_placeholder_feed: 搜索推文内容、@用户名…
+    search_users: 搜索 X 账号
+    searching_users: 正在搜索 X 账号
+    show_original: 查看原文
+    show_quotes: 显示引用
+    show_reposts: 显示转贴
+    show_translation: 查看译文
+    stream_unavailable: X 推文流尚未连接
+    success_title: 成功
+    time_absolute: 绝对时间
+    time_relative: 相对时间
+    toast_batch_posts: '%{author} 及另外 %{count} 条新动态'
+    toast_new_post: '%{author} 发布新动态'
+    translate: 翻译
+    translating: 翻译中…
+    translation_failed: 翻译失败
+    translation_model_required: 请先在“设置 → AI → 翻译”中加载模型
+    translation_unavailable: 当前构建不支持本地翻译
     tweet: '%{author} 的推文，时间 %{time}'
+    unread_jump: '↑ %{count} 条新动态'
+    unread_jump_priority: '↑ %{count} 条新动态（%{priority} 条高优）'
+    view_and_alerts: 视图与提醒
+    view_plans: 查看订阅方案
+    vip_accounts: VIP 账号
+    vip_badge: VIP
+    vip_only: 仅看 VIP
   volume_heatmap:
     choose_venue: 选择市场
     refresh_now: 立即刷新成交量热力图
@@ -2536,3 +2612,5 @@ audio:
     liq_short_whale: 巨鲸爆空
     news_alert: 快讯提醒
     news_priority: 重点快讯提醒
+    x_feed_post: 普通新动态
+    x_feed_priority: 高优 VIP/关键词动态

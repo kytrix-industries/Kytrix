@@ -1390,6 +1390,7 @@ fn audio_settings_controls_volume_preview_commit_and_mute() {
         "widget.names.news",
         "widget.names.liquidations",
         "widget.names.economic_calendar",
+        "widget.names.x_feed",
         "audio.cue.news_alert",
         "audio.cue.liq_short",
         "audio.cue.liq_long",
@@ -1397,6 +1398,8 @@ fn audio_settings_controls_volume_preview_commit_and_mute() {
         "audio.cue.liq_long_whale",
         "audio.cue.calendar_pre_release",
         "audio.cue.calendar_live_release",
+        "audio.cue.x_feed_post",
+        "audio.cue.x_feed_priority",
     ] {
         let expected = tr_en.text(expected_key);
         assert!(

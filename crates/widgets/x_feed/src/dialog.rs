@@ -1,1217 +1,1364 @@
 use std::{
     cell::{Cell, RefCell},
+    ops::Range,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use ahash::AHashMap;
+use bytes::Bytes;
 use i18n::t;
-use kytrix_model::domains::{XSelection, XSelectionStatus, XUserProfile};
+use kytrix_model::domains::XUserProfile;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
+    animation::PropertyKind,
+    app::Window,
     controls::{
-        button::{Button, ButtonTone, IconButton},
-        feedback::{AlertBanner, AlertTone, Badge, BadgeTone, BrandLoader},
-        input::SearchInput,
-        overlay::{ModalHandle, ModalPreset, ModalShell},
-        tabs::{TabBar, TabItem},
-        virtual_list::{ScrollCallback, VirtualList, VirtualListHandle, VirtualListModel},
+        button::{Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle},
+        feedback::{
+            AlertBanner, AlertBannerHandle, AlertTone, Badge, BadgeHandle, BadgeTone, ProgressBar,
+            ProgressBarHandle,
+        },
+        input::{SearchInput, SearchInputHandle},
+        overlay::{ConfirmDialog, ModalHandle, ModalPreset, ModalShell},
+        scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
+        tabs::{TabBar, TabBarHandle, TabItem},
+        tooltip::Tooltip,
     },
-    interaction::{EventPhase, Propagation},
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        surface::{ContentBox, EmptyState},
-    },
+    interaction::{EventPhase, Propagation, RoutedEvent},
+    kit::{context::UiContext, icon::IconName, surface::Separator},
     math::{LogicalEdges, px},
-    runtime::types::Dispatcher,
-    style::{LayoutStyle, VisualStyle},
+    resources::{DecodedImage, ImageContent, ImageFit, ResourceId},
+    style::VisualStyle,
     text::shaper::{TextOverflow, TextWrap},
-    theme::{ControlSize, IconSize, SurfaceRole, TextRole},
+    theme::{ControlSize, IconSize, TextRole, Theme},
     tree::NodeId,
 };
 use widget::services::LanguageState;
 
 use crate::{
-    model::{
-        DialogError, DialogNotice, DialogPage, MediaEntry, SelectionData,
-        format_followers_following, selection_matches_filter, selection_status_label,
-        selection_username, strip_paragraph_markup,
+    engine::{
+        DialogError, DialogNotice, DialogPage, SelectionData, format_followers_following,
+        selection_matches_filter, selection_status_label, selection_username, valid_search_query,
     },
-    ui::{
-        UiAction, UiActionQueue, clear_children_and_layout_cache, clear_subtree_layout_cache,
-        render_avatar,
+    media::{MediaCache, MediaEntry},
+    service::EntitlementSnapshot,
+    view::counters::{
+        self, box_bg, col_g, ls, mount_box_plain, mount_ellipsis, mount_icon, mount_text_plain,
+        row_c, set_pointer_transparent,
     },
 };
 
-const DIALOG_ROW_HEIGHT_PX: f32 = 58.0;
-const DIALOG_AVATAR_SIZE_PX: f32 = 34.0;
+pub const DIALOG_WIDTH_PX: f32 = 580.0;
+pub const DIALOG_ROW_HEIGHT_PX: f32 = 68.0;
+pub const DIALOG_POOL_CAPACITY: usize = 16;
+const DIALOG_PLACEHOLDER_ID: ResourceId = ResourceId { 0: 0xFEFF_FFFB };
 
-pub struct DialogRenderContext<'a> {
-    pub signed_in: bool,
-    pub stream_ready: bool,
-    pub selections: Option<&'a SelectionData>,
-    pub effective_limit: Option<usize>,
-    pub hints: &'a AHashMap<u64, SmolStr>,
-    pub media: &'a AHashMap<SmolStr, MediaEntry>,
-    pub fetching: bool,
-    pub searching: bool,
-    pub mutating: bool,
-    pub load_error: Option<&'a DialogError>,
-    pub search_results: Option<&'a Arc<[XUserProfile]>>,
-    pub search_error: Option<&'a DialogError>,
-    pub actions: &'a UiActionQueue,
-    pub dispatcher: &'a Dispatcher,
-    pub lang: &'a LanguageState,
+fn dialog_placeholder() -> ImageContent {
+    static IMG: OnceLock<Arc<DecodedImage>> = OnceLock::new();
+    let img = Arc::clone(IMG.get_or_init(|| {
+        Arc::new(DecodedImage {
+            width: 1,
+            height: 1,
+            pixels: Bytes::from_static(&[0, 0, 0, 0]),
+        })
+    }));
+    ImageContent::new(DIALOG_PLACEHOLDER_ID, img).with_fit(ImageFit::Cover)
 }
 
-struct MountedDialog {
-    handle: ModalHandle,
-    active_input_node: Option<NodeId>,
-    ignore_dismiss: Rc<Cell<bool>>,
-    dismissed: Rc<Cell<bool>>,
+#[derive(Clone, Debug, PartialEq)]
+pub enum DialogAction {
+    SwitchPage(DialogPage),
+    FilterChanged(SmolStr),
+    SearchSubmitted(SmolStr, u64),
+    Refresh,
+    RequestRemove(u64, SmolStr),
+    ConfirmRemove(u64),
+    AddUser(XUserProfile),
+    OpenViewPlans,
+    ScrollTo(f32),
+    Dismissed,
 }
 
-pub struct ManageAccountsDialog {
-    page: DialogPage,
-    filter_text: SmolStr,
-    search_query: SmolStr,
-    notice: Option<DialogNotice>,
-    monitored_scroll_y: f32,
-    results_scroll_y: f32,
-    monitored_list_handle: Option<VirtualListHandle>,
-    results_list_handle: Option<VirtualListHandle>,
-    mounted: Option<MountedDialog>,
-    shell_dirty: bool,
-    body_dirty: bool,
-    list_dirty: bool,
+#[derive(Clone, Debug, PartialEq)]
+enum DialogRowModel {
+    Monitored {
+        x_user_id: u64,
+        display_name: SmolStr,
+        username: SmolStr,
+        avatar_url: Option<SmolStr>,
+        verified: bool,
+        status_label: SmolStr,
+        status_tone: BadgeTone,
+        description: SmolStr,
+        stats: SmolStr,
+    },
+    SearchResult {
+        item: XUserProfile,
+        already_monitored: bool,
+        quota_full: bool,
+        stats: SmolStr,
+    },
 }
 
-impl Default for ManageAccountsDialog {
-    fn default() -> Self {
-        Self::new()
+struct DialogRowSlotDom {
+    root: NodeId,
+    avatar_img: NodeId,
+    avatar_initials: NodeId,
+    name_node: NodeId,
+    verified_slot: NodeId,
+    protected_slot: NodeId,
+    handle_node: NodeId,
+    status_badge_slot: NodeId,
+    status_badge: BadgeHandle,
+    desc_node: NodeId,
+    stats_node: NodeId,
+    add_btn_slot: NodeId,
+    add_btn: ButtonHandle,
+    del_btn_slot: NodeId,
+    del_btn: IconButtonHandle,
+    bound_key: Option<(u64, bool)>,
+    avatar_url: Option<SmolStr>,
+    avatar_rid: Option<ResourceId>,
+}
+
+impl DialogRowSlotDom {
+    fn mount(
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        slot_idx: usize,
+        lang: &LanguageState,
+        row_action_target: &Rc<RefCell<Vec<Option<DialogRowModel>>>>,
+        actions: &Rc<RefCell<Vec<DialogAction>>>,
+    ) -> Self {
+        let p = ctx.theme.palette;
+        let sp = ctx.theme.spacing;
+        let rad = ctx.theme.radius;
+
+        let root = mount_box_plain(
+            ctx,
+            parent,
+            ls().column()
+                .width_percent(1.0)
+                .height(px(DIALOG_ROW_HEIGHT_PX))
+                .display_none(),
+        );
+        let row = mount_box_plain(
+            ctx,
+            root,
+            row_c(sp.sm.0)
+                .width_percent(1.0)
+                .flex_grow(1.0)
+                .padding(LogicalEdges::xy(sp.sm, sp.xs)),
+        );
+
+        let av_wrap = box_bg(
+            ctx,
+            row,
+            ls().size(px(40.0), px(40.0))
+                .flex_shrink(0.0)
+                .align_center()
+                .justify_center()
+                .overflow_hidden(),
+            p.control,
+            rad.pill,
+        );
+        let avatar_initials = mount_text_plain(ctx, av_wrap, "X", TextRole::Meta, p.text_secondary);
+        set_pointer_transparent(ctx, avatar_initials);
+        let avatar_img = ctx.mount_image(
+            av_wrap,
+            dialog_placeholder(),
+            ls().absolute().inset_all(px(0.0)),
+            rad.pill,
+        );
+        let _ = ctx.window.set_visual_style(
+            avatar_img,
+            VisualStyle::default()
+                .with_radius(rad.pill)
+                .with_opacity(0.0),
+        );
+
+        let col = mount_box_plain(ctx, row, col_g(2.0).flex_grow(1.0).min_width(px(0.0)));
+
+        let top_line = mount_box_plain(
+            ctx,
+            col,
+            row_c(sp.xs.0).width_percent(1.0).overflow_hidden(),
+        );
+        let mut name_style = ctx.theme.text_style(TextRole::ControlLabel, p.text_primary);
+        name_style.font_weight = 600;
+        name_style.wrap = TextWrap::NoWrap;
+        name_style.overflow = TextOverflow::Ellipsis;
+        name_style.max_lines = Some(1);
+        let name_node = ctx.mount_text_styled(
+            top_line,
+            "",
+            name_style,
+            ls().flex_shrink(1.0).min_width(px(0.0)),
+        );
+        let verified_slot = mount_box_plain(ctx, top_line, ls().flex_shrink(0.0).display_none());
+        mount_icon(
+            ctx,
+            verified_slot,
+            IconName::CheckCircle,
+            IconSize::Xs.px().0,
+            p.accent,
+        );
+        let protected_slot = mount_box_plain(ctx, top_line, ls().flex_shrink(0.0).display_none());
+        mount_icon(
+            ctx,
+            protected_slot,
+            IconName::Lock,
+            IconSize::Xs.px().0,
+            p.text_muted,
+        );
+
+        let handle_node = mount_ellipsis(
+            ctx,
+            top_line,
+            SmolStr::new_static(""),
+            TextRole::Meta,
+            p.text_secondary,
+        );
+        let status_badge_slot =
+            mount_box_plain(ctx, top_line, ls().flex_shrink(0.0).display_none());
+        let status_badge = Badge::new("")
+            .tone(BadgeTone::Neutral)
+            .mount(ctx, status_badge_slot);
+
+        let mut desc_style = ctx.theme.text_style(TextRole::Meta, p.text_secondary);
+        desc_style.wrap = TextWrap::NoWrap;
+        desc_style.overflow = TextOverflow::Ellipsis;
+        desc_style.max_lines = Some(1);
+        let desc_node = ctx.mount_text_styled(col, "", desc_style, ls().width_percent(1.0));
+
+        let mut stats_style = ctx
+            .theme
+            .text_style(TextRole::CompactLabel, p.text_muted)
+            .tabular();
+        stats_style.wrap = TextWrap::NoWrap;
+        stats_style.overflow = TextOverflow::Ellipsis;
+        stats_style.max_lines = Some(1);
+        let stats_node = ctx.mount_text_styled(col, "", stats_style, ls().width_percent(1.0));
+
+        let action_col = mount_box_plain(ctx, row, row_c(sp.xs.0).flex_shrink(0.0));
+
+        let add_btn_slot = mount_box_plain(ctx, action_col, ls().flex_shrink(0.0).display_none());
+        let tgt_add = Rc::clone(row_action_target);
+        let act_add = Rc::clone(actions);
+        let add_btn = Button::new(lang.text("widget.x_feed.add_keyword"))
+            .size(ControlSize::Xs)
+            .tone(ButtonTone::Primary)
+            .leading_icon(IconName::Plus)
+            .mount_with(ctx, add_btn_slot, move || {
+                if let Some(Some(DialogRowModel::SearchResult { item, .. })) =
+                    tgt_add.borrow().get(slot_idx)
+                {
+                    act_add
+                        .borrow_mut()
+                        .push(DialogAction::AddUser(item.clone()));
+                }
+            });
+
+        let del_btn_slot = mount_box_plain(ctx, action_col, ls().flex_shrink(0.0).display_none());
+        let tgt_del = Rc::clone(row_action_target);
+        let act_del = Rc::clone(actions);
+        let del_btn = IconButton::new(
+            IconName::Trash,
+            lang.text("widget.x_feed.confirm_delete_action"),
+        )
+        .size(ControlSize::Xs)
+        .tone(ButtonTone::Danger)
+        .mount_with(ctx, del_btn_slot, move || {
+            if let Some(Some(DialogRowModel::Monitored {
+                x_user_id,
+                username,
+                ..
+            })) = tgt_del.borrow().get(slot_idx)
+            {
+                act_del
+                    .borrow_mut()
+                    .push(DialogAction::RequestRemove(*x_user_id, username.clone()));
+            }
+        });
+
+        Separator::horizontal().mount(ctx, root);
+
+        Self {
+            root,
+            avatar_img,
+            avatar_initials,
+            name_node,
+            verified_slot,
+            protected_slot,
+            handle_node,
+            status_badge_slot,
+            status_badge,
+            desc_node,
+            stats_node,
+            add_btn_slot,
+            add_btn,
+            del_btn_slot,
+            del_btn,
+            bound_key: None,
+            avatar_url: None,
+            avatar_rid: None,
+        }
+    }
+
+    fn hide(&mut self, window: &mut Window) {
+        if self.bound_key.is_some() {
+            self.bound_key = None;
+            let _ = window.set_layout_style(self.root, ls().display_none());
+        }
+    }
+
+    fn bind(
+        &mut self,
+        window: &mut Window,
+        model: &DialogRowModel,
+        media_cache: &MediaCache,
+        mutating: bool,
+        lang: &LanguageState,
+        theme: &Theme,
+    ) {
+        let rad = theme.radius;
+        let _ = window.set_layout_style(
+            self.root,
+            ls().column()
+                .width_percent(1.0)
+                .height(px(DIALOG_ROW_HEIGHT_PX)),
+        );
+
+        match model {
+            DialogRowModel::Monitored {
+                x_user_id,
+                display_name,
+                username,
+                avatar_url,
+                verified,
+                status_label,
+                status_tone,
+                description,
+                stats,
+            } => {
+                self.bound_key = Some((*x_user_id, false));
+                let title = if display_name.is_empty() {
+                    if username.is_empty() {
+                        format_smolstr!("{x_user_id}")
+                    } else {
+                        format_smolstr!("@{username}")
+                    }
+                } else {
+                    display_name.clone()
+                };
+                let _ = window.set_text(self.name_node, title.clone());
+                let _ = window.set_text(self.avatar_initials, initials_of(title.as_str()));
+                let handle_str = if username.is_empty() {
+                    t!(
+                        lang.translate(),
+                        "widget.x_feed.account_id",
+                        id = *x_user_id
+                    )
+                } else {
+                    format_smolstr!("@{username}")
+                };
+                let _ = window.set_text(self.handle_node, handle_str);
+                let _ = window.set_layout_style(
+                    self.verified_slot,
+                    if *verified {
+                        ls().flex_shrink(0.0)
+                    } else {
+                        ls().flex_shrink(0.0).display_none()
+                    },
+                );
+                let _ = window.set_layout_style(self.protected_slot, ls().display_none());
+                let _ = window.set_layout_style(self.status_badge_slot, ls().flex_shrink(0.0));
+                self.status_badge
+                    .set_content(window, status_label.clone(), *status_tone, theme);
+
+                let desc = if description.trim().is_empty() {
+                    lang.text("widget.x_feed.bio_empty")
+                } else {
+                    description.clone()
+                };
+                let _ = window.set_text(self.desc_node, desc);
+                let _ = window.set_text(self.stats_node, stats.clone());
+
+                let _ = window.set_layout_style(self.add_btn_slot, ls().display_none());
+                let _ = window.set_layout_style(self.del_btn_slot, ls().flex_shrink(0.0));
+                let _ = self.del_btn.set_disabled(window, mutating, theme);
+
+                self.sync_avatar(window, avatar_url.clone(), media_cache, rad.pill);
+            }
+            DialogRowModel::SearchResult {
+                item,
+                already_monitored,
+                quota_full,
+                stats,
+            } => {
+                self.bound_key = Some((item.x_user_id, true));
+                let title = if item.display_name.is_empty() {
+                    format_smolstr!("@{}", item.username)
+                } else {
+                    item.display_name.clone()
+                };
+                let _ = window.set_text(self.name_node, title.clone());
+                let _ = window.set_text(self.avatar_initials, initials_of(title.as_str()));
+                let _ = window.set_text(self.handle_node, format_smolstr!("@{}", item.username));
+                let _ = window.set_layout_style(
+                    self.verified_slot,
+                    if item.verified {
+                        ls().flex_shrink(0.0)
+                    } else {
+                        ls().flex_shrink(0.0).display_none()
+                    },
+                );
+                let _ = window.set_layout_style(
+                    self.protected_slot,
+                    if item.protected {
+                        ls().flex_shrink(0.0)
+                    } else {
+                        ls().flex_shrink(0.0).display_none()
+                    },
+                );
+
+                if *already_monitored {
+                    let _ = window.set_layout_style(self.status_badge_slot, ls().flex_shrink(0.0));
+                    self.status_badge.set_content(
+                        window,
+                        lang.text("widget.x_feed.already_monitored"),
+                        BadgeTone::Success,
+                        theme,
+                    );
+                } else if item.protected {
+                    let _ = window.set_layout_style(self.status_badge_slot, ls().flex_shrink(0.0));
+                    self.status_badge.set_content(
+                        window,
+                        lang.text("widget.x_feed.protected"),
+                        BadgeTone::Warning,
+                        theme,
+                    );
+                } else {
+                    let _ = window.set_layout_style(self.status_badge_slot, ls().display_none());
+                }
+
+                let desc = if item.description.trim().is_empty() {
+                    lang.text("widget.x_feed.bio_empty")
+                } else {
+                    item.description.clone()
+                };
+                let _ = window.set_text(self.desc_node, desc);
+                let _ = window.set_text(self.stats_node, stats.clone());
+
+                let _ = window.set_layout_style(self.del_btn_slot, ls().display_none());
+                let _ = window.set_layout_style(self.add_btn_slot, ls().flex_shrink(0.0));
+                let add_disabled = mutating || *already_monitored || item.protected || *quota_full;
+                let _ = self.add_btn.set_disabled(window, add_disabled, theme);
+
+                let av_url = (!item.avatar_url.is_empty()).then(|| item.avatar_url.clone());
+                self.sync_avatar(window, av_url, media_cache, rad.pill);
+            }
+        }
+    }
+
+    fn sync_avatar(
+        &mut self,
+        window: &mut Window,
+        avatar_url: Option<SmolStr>,
+        media_cache: &MediaCache,
+        pill_radius: ui::math::LogicalPx,
+    ) {
+        let ready = avatar_url
+            .as_deref()
+            .and_then(|u| media_cache.get(u))
+            .and_then(|e| match e {
+                MediaEntry::Ready { resource_id, image } => Some((*resource_id, Arc::clone(image))),
+                _ => None,
+            });
+        let next_rid = ready.as_ref().map(|(r, _)| *r);
+        if self.avatar_url == avatar_url && self.avatar_rid == next_rid {
+            return;
+        }
+        self.avatar_url = avatar_url;
+        self.avatar_rid = next_rid;
+        if let Some((rid, img)) = ready {
+            window.set_image(
+                self.avatar_img,
+                ImageContent::new(rid, img).with_fit(ImageFit::Cover),
+            );
+            let _ = window.set_visual_style(
+                self.avatar_img,
+                VisualStyle::default()
+                    .with_radius(pill_radius)
+                    .with_opacity(1.0),
+            );
+        } else {
+            window.set_image(self.avatar_img, dialog_placeholder());
+            let _ = window.set_visual_style(
+                self.avatar_img,
+                VisualStyle::default()
+                    .with_radius(pill_radius)
+                    .with_opacity(0.0),
+            );
+        }
+    }
+
+    fn swap_media_url(
+        &mut self,
+        window: &mut Window,
+        url: &str,
+        entry: &MediaEntry,
+        theme: &Theme,
+    ) -> bool {
+        if self.bound_key.is_none() || self.avatar_url.as_deref() != Some(url) {
+            return false;
+        }
+        if let MediaEntry::Ready { resource_id, image } = entry
+            && self.avatar_rid != Some(*resource_id)
+        {
+            self.avatar_rid = Some(*resource_id);
+            window.set_image(
+                self.avatar_img,
+                ImageContent::new(*resource_id, Arc::clone(image)).with_fit(ImageFit::Cover),
+            );
+            let _ = window.set_visual_style(
+                self.avatar_img,
+                VisualStyle::default()
+                    .with_radius(theme.radius.pill)
+                    .with_opacity(1.0),
+            );
+            return true;
+        }
+        false
     }
 }
 
+pub struct ManageAccountsDialog {
+    modal: ModalHandle,
+    confirm_modal: Option<ModalHandle>,
+    prev_focus: Option<NodeId>,
+    quota_bar: ProgressBarHandle,
+    quota_badge: BadgeHandle,
+    refresh_btn: IconButtonHandle,
+    alert_wrap: NodeId,
+    alert_banner: AlertBannerHandle,
+    view_plans_slot: NodeId,
+    view_plans_btn: ButtonHandle,
+    tab_bar: TabBarHandle,
+    search_input: SearchInputHandle,
+    list_stage: NodeId,
+    rows_layer: NodeId,
+    slots: Vec<DialogRowSlotDom>,
+    scrollbar: OverlayScrollbarHandle,
+    empty_label: NodeId,
+    close_btn: ButtonHandle,
+    page: DialogPage,
+    cur_page_cell: Rc<Cell<DialogPage>>,
+    seq_cell: Rc<Cell<u64>>,
+    monitored_filter: SmolStr,
+    add_query: SmolStr,
+    search_seq: u64,
+    search_results: Vec<XUserProfile>,
+    searching: bool,
+    loading_selections: bool,
+    mutating: bool,
+    error: Option<DialogError>,
+    notice: Option<DialogNotice>,
+    scroll_y: Rc<Cell<f32>>,
+    total_rows_len: Rc<Cell<usize>>,
+    last_range: Range<usize>,
+    last_frac: f32,
+    row_models: Vec<DialogRowModel>,
+    row_action_target: Rc<RefCell<Vec<Option<DialogRowModel>>>>,
+    actions: Rc<RefCell<Vec<DialogAction>>>,
+}
+
 impl ManageAccountsDialog {
-    pub fn new() -> Self {
-        Self {
-            page: DialogPage::Monitored,
-            filter_text: SmolStr::default(),
-            search_query: SmolStr::default(),
-            notice: None,
-            monitored_scroll_y: 0.0,
-            results_scroll_y: 0.0,
-            monitored_list_handle: None,
-            results_list_handle: None,
-            mounted: None,
-            shell_dirty: true,
-            body_dirty: true,
-            list_dirty: false,
+    pub fn open(window: &mut Window, lang: &LanguageState, theme: &Arc<Theme>) -> Self {
+        counters::bump_dialog_input_rebuild();
+        let prev_focus = window.focused_node();
+        let p = theme.palette;
+        let sp = theme.spacing;
+
+        let actions: Rc<RefCell<Vec<DialogAction>>> = Rc::new(RefCell::new(Vec::new()));
+        let scroll_y = Rc::new(Cell::new(0.0f32));
+        let total_rows_len = Rc::new(Cell::new(0usize));
+        let row_action_target = Rc::new(RefCell::new(vec![None; DIALOG_POOL_CAPACITY]));
+
+        let act_dismiss = Rc::clone(&actions);
+        let mut ctx = UiContext::new(window, Arc::clone(theme));
+        let modal = ModalShell::new(lang.text("widget.x_feed.dialog_title"))
+            .preset(ModalPreset::Form)
+            .width(px(DIALOG_WIDTH_PX))
+            .max_height(px(620.0))
+            .show_footer(true)
+            .dismissible(true)
+            .mount(
+                &mut ctx,
+                Some(Box::new(move |_, _| {
+                    act_dismiss.borrow_mut().push(DialogAction::Dismissed);
+                })),
+            );
+
+        let body = modal.body();
+
+        let quota_row = mount_box_plain(
+            &mut ctx,
+            body,
+            row_c(sp.sm.0).width_percent(1.0).justify_between(),
+        );
+        let quota_left = mount_box_plain(
+            &mut ctx,
+            quota_row,
+            col_g(sp.xxs.0).flex_grow(1.0).min_width(px(0.0)),
+        );
+        let quota_badge = Badge::new("0/0")
+            .tone(BadgeTone::Neutral)
+            .tabular(true)
+            .mount(&mut ctx, quota_left);
+        let quota_bar = ProgressBar::new(0.0)
+            .tone(BadgeTone::Accent)
+            .mount(&mut ctx, quota_left);
+
+        let act_ref = Rc::clone(&actions);
+        let ref_tip = lang.text("widget.x_feed.refresh");
+        let refresh_btn = IconButton::new(IconName::Refresh, ref_tip.clone())
+            .size(ControlSize::Sm)
+            .tone(ButtonTone::Default)
+            .mount_with(&mut ctx, quota_row, move || {
+                act_ref.borrow_mut().push(DialogAction::Refresh);
+            });
+        Tooltip::plain(ref_tip).attach(&mut ctx, refresh_btn.root());
+
+        let alert_wrap = mount_box_plain(
+            &mut ctx,
+            body,
+            col_g(sp.xs.0).width_percent(1.0).display_none(),
+        );
+        let alert_banner = AlertBanner::new("", AlertTone::Warning).mount(&mut ctx, alert_wrap);
+        let view_plans_slot =
+            mount_box_plain(&mut ctx, alert_wrap, ls().flex_shrink(0.0).display_none());
+        let act_plans = Rc::clone(&actions);
+        let view_plans_btn = Button::new(lang.text("widget.x_feed.view_plans"))
+            .size(ControlSize::Xs)
+            .tone(ButtonTone::Primary)
+            .mount_with(&mut ctx, view_plans_slot, move || {
+                act_plans.borrow_mut().push(DialogAction::OpenViewPlans);
+            });
+
+        let act_tab = Rc::clone(&actions);
+        let tab_bar = TabBar::new(
+            vec![
+                TabItem::new("monitored", lang.text("widget.x_feed.dialog_title")),
+                TabItem::new("add", lang.text("widget.x_feed.add_account")),
+            ],
+            0,
+        )
+        .size(ControlSize::Sm)
+        .mount_with(&mut ctx, body, move |idx| {
+            let page = if idx == 0 {
+                DialogPage::Monitored
+            } else {
+                DialogPage::Add
+            };
+            act_tab.borrow_mut().push(DialogAction::SwitchPage(page));
+        });
+
+        let cur_page_cell = Rc::new(Cell::new(DialogPage::Monitored));
+        let seq_cell = Rc::new(Cell::new(0u64));
+        let page_edit = Rc::clone(&cur_page_cell);
+        let seq_edit = Rc::clone(&seq_cell);
+        let act_edit = Rc::clone(&actions);
+        let page_sub = Rc::clone(&cur_page_cell);
+        let seq_sub = Rc::clone(&seq_cell);
+        let act_sub = Rc::clone(&actions);
+
+        let search_input = SearchInput::new("")
+            .size(ControlSize::Sm)
+            .placeholder(lang.text("widget.x_feed.filter_placeholder"))
+            .a11y_label(lang.text("widget.x_feed.filter_placeholder"))
+            .mount_with(
+                &mut ctx,
+                body,
+                move |txt| match page_edit.get() {
+                    DialogPage::Monitored => {
+                        act_edit.borrow_mut().push(DialogAction::FilterChanged(txt));
+                    }
+                    DialogPage::Add => {
+                        let next_seq = seq_edit.get().wrapping_add(1);
+                        seq_edit.set(next_seq);
+                        act_edit
+                            .borrow_mut()
+                            .push(DialogAction::SearchSubmitted(txt, next_seq));
+                    }
+                },
+                move |txt| {
+                    if page_sub.get() == DialogPage::Add {
+                        let next_seq = seq_sub.get().wrapping_add(1);
+                        seq_sub.set(next_seq);
+                        act_sub
+                            .borrow_mut()
+                            .push(DialogAction::SearchSubmitted(txt, next_seq));
+                    }
+                },
+            );
+        let _ = ctx
+            .window
+            .set_layout_style(search_input.root(), ls().width_percent(1.0));
+
+        let list_stage = mount_box_plain(
+            &mut ctx,
+            body,
+            ls().width_percent(1.0)
+                .height(px(300.0))
+                .relative()
+                .overflow_hidden(),
+        );
+        let rows_layer = mount_box_plain(&mut ctx, list_stage, ls().column().width_percent(1.0));
+
+        let mut slots = Vec::with_capacity(DIALOG_POOL_CAPACITY);
+        for idx in 0..DIALOG_POOL_CAPACITY {
+            slots.push(DialogRowSlotDom::mount(
+                &mut ctx,
+                rows_layer,
+                idx,
+                lang,
+                &row_action_target,
+                &actions,
+            ));
         }
+
+        let act_scroll = Rc::clone(&actions);
+        let scrollbar = OverlayScrollbar::vertical().mount(&mut ctx, list_stage, move |next_y| {
+            act_scroll.borrow_mut().push(DialogAction::ScrollTo(next_y));
+        });
+
+        let empty_label = ctx.mount_text(
+            list_stage,
+            "",
+            TextRole::Body,
+            p.text_muted,
+            ls().absolute()
+                .inset_all(px(0.0))
+                .padding(LogicalEdges::all(sp.lg))
+                .display_none(),
+        );
+
+        let act_wheel = Rc::clone(&actions);
+        let sy_wheel = Rc::clone(&scroll_y);
+        let tr_wheel = Rc::clone(&total_rows_len);
+        ctx.window
+            .on_event(list_stage, EventPhase::Capture, move |ev, _| {
+                if let RoutedEvent::Scroll { delta_y, .. } = ev.event
+                    && delta_y.is_finite()
+                    && delta_y.abs() > 0.01
+                {
+                    let total_h = tr_wheel.get() as f32 * DIALOG_ROW_HEIGHT_PX;
+                    let max_s = (total_h - ev.current_rect.size.height.0).max(0.0);
+                    let next = (sy_wheel.get() + delta_y).clamp(0.0, max_s);
+                    act_wheel.borrow_mut().push(DialogAction::ScrollTo(next));
+                    return Propagation::Stop;
+                }
+                Propagation::Continue
+            });
+
+        let footer = modal.footer().expect("dialog footer");
+        let close_flag = Rc::new(Cell::new(false));
+        let cf = Rc::clone(&close_flag);
+        let close_btn = Button::new(lang.text("common.close"))
+            .size(ControlSize::Sm)
+            .tone(ButtonTone::Default)
+            .mount_with(&mut ctx, footer, move || cf.set(true));
+        let pid = modal.id();
+        let act_close = Rc::clone(&actions);
+        ctx.window
+            .on_event(close_btn.root(), EventPhase::Target, move |_, win| {
+                if close_flag.replace(false) {
+                    win.dismiss_overlay(pid);
+                    act_close.borrow_mut().push(DialogAction::Dismissed);
+                }
+                Propagation::Continue
+            });
+
+        Self {
+            modal,
+            confirm_modal: None,
+            prev_focus,
+            quota_bar,
+            quota_badge,
+            refresh_btn,
+            alert_wrap,
+            alert_banner,
+            view_plans_slot,
+            view_plans_btn,
+            tab_bar,
+            search_input,
+            list_stage,
+            rows_layer,
+            slots,
+            scrollbar,
+            empty_label,
+            close_btn,
+            page: DialogPage::Monitored,
+            cur_page_cell,
+            seq_cell,
+            monitored_filter: SmolStr::new_static(""),
+            add_query: SmolStr::new_static(""),
+            search_seq: 0,
+            search_results: Vec::new(),
+            searching: false,
+            loading_selections: false,
+            mutating: false,
+            error: None,
+            notice: None,
+            scroll_y,
+            total_rows_len,
+            last_range: 0..0,
+            last_frac: 0.0,
+            row_models: Vec::new(),
+            row_action_target,
+            actions,
+        }
+    }
+
+    pub const fn panel(&self) -> NodeId {
+        self.modal.panel()
+    }
+
+    pub const fn search_input(&self) -> &SearchInputHandle {
+        &self.search_input
     }
 
     pub const fn page(&self) -> DialogPage {
         self.page
     }
 
-    pub fn set_page(&mut self, page: DialogPage) {
-        if self.page != page {
-            self.page = page;
+    pub const fn search_seq(&self) -> u64 {
+        self.search_seq
+    }
+
+    pub const fn view_plans_button_node(&self) -> NodeId {
+        self.view_plans_btn.root()
+    }
+
+    pub const fn refresh_button_node(&self) -> NodeId {
+        self.refresh_btn.root()
+    }
+
+    pub const fn close_button_node(&self) -> NodeId {
+        self.close_btn.root()
+    }
+
+    pub const fn alert_wrap_node(&self) -> NodeId {
+        self.alert_wrap
+    }
+
+    pub fn first_row_add_button_node(&self) -> Option<NodeId> {
+        self.slots.first().map(|s| s.add_btn.root())
+    }
+
+    pub fn first_row_delete_button_node(&self) -> Option<NodeId> {
+        self.slots.first().map(|s| s.del_btn.root())
+    }
+
+    pub const fn confirm_modal(&self) -> Option<ModalHandle> {
+        self.confirm_modal
+    }
+
+    pub fn set_loading_selections(&mut self, loading: bool) {
+        self.loading_selections = loading;
+    }
+
+    pub fn set_mutating(&mut self, mutating: bool) {
+        self.mutating = mutating;
+    }
+
+    pub fn set_error(&mut self, err: Option<DialogError>) {
+        self.error = err;
+        if self.error.is_some() {
             self.notice = None;
-            self.body_dirty = true;
-        }
-    }
-
-    pub fn search_query(&self) -> &SmolStr {
-        &self.search_query
-    }
-
-    pub fn set_filter_text(&mut self, value: SmolStr) {
-        if self.filter_text != value {
-            self.filter_text = value;
-            self.monitored_scroll_y = 0.0;
-            self.body_dirty = true;
-        }
-    }
-
-    pub fn set_search_query(&mut self, value: SmolStr) {
-        if self.search_query != value {
-            self.search_query = value;
-            self.results_scroll_y = 0.0;
-            if matches!(self.notice, Some(DialogNotice::Error(_))) {
-                self.notice = None;
-            }
-            self.body_dirty = true;
         }
     }
 
     pub fn set_notice(&mut self, notice: Option<DialogNotice>) {
-        if self.notice != notice {
-            self.notice = notice;
-            self.body_dirty = true;
+        match notice {
+            Some(DialogNotice::Error(err)) => {
+                self.error = Some(err);
+                self.notice = None;
+            }
+            other => {
+                self.notice = other;
+                if self.notice.is_some() {
+                    self.error = None;
+                }
+            }
         }
     }
 
-    pub fn scroll_monitored(&mut self, delta_y: f32) {
-        if delta_y.is_finite() {
-            self.monitored_scroll_y = (self.monitored_scroll_y + delta_y).max(0.0);
-            self.list_dirty = true;
-        }
-    }
-
-    pub fn set_monitored_scroll_y(&mut self, next_y: f32) {
-        if next_y.is_finite() {
-            self.monitored_scroll_y = next_y.max(0.0);
-            self.list_dirty = true;
-        }
-    }
-
-    pub fn scroll_results(&mut self, delta_y: f32) {
-        if delta_y.is_finite() {
-            self.results_scroll_y = (self.results_scroll_y + delta_y).max(0.0);
-            self.list_dirty = true;
-        }
-    }
-
-    pub fn set_results_scroll_y(&mut self, next_y: f32) {
-        if next_y.is_finite() {
-            self.results_scroll_y = next_y.max(0.0);
-            self.list_dirty = true;
-        }
-    }
-
-    pub fn mark_body_dirty(&mut self) {
-        self.body_dirty = true;
-    }
-
-    pub fn mark_shell_dirty(&mut self) {
-        self.shell_dirty = true;
-        self.body_dirty = true;
-    }
-
-    pub fn is_externally_dismissed(&self, ctx: &UiContext<'_>) -> bool {
-        let Some(mounted) = self.mounted.as_ref() else {
-            return false;
-        };
-        mounted.dismissed.get()
-            || !ctx.window.has_open_popups()
-            || !ctx.window.is_alive(mounted.handle.scrim())
-    }
-
-    pub fn close(&mut self, ctx: &mut UiContext<'_>) {
-        self.monitored_list_handle = None;
-        self.results_list_handle = None;
-        let Some(mounted) = self.mounted.take() else {
+    pub fn set_page(&mut self, window: &mut Window, page: DialogPage, theme: &Theme) {
+        if self.page == page {
             return;
-        };
-        mounted.ignore_dismiss.set(true);
-        let scrim = mounted.handle.scrim();
-        if ctx.window.is_alive(scrim) {
-            clear_subtree_layout_cache(ctx, scrim);
         }
-        ctx.window.close_overlay_immediately(mounted.handle.id());
-        ctx.window.mark_scene_dirty();
-    }
-
-    pub fn sync_ui(&mut self, ctx: &mut UiContext<'_>, state: &DialogRenderContext<'_>) {
-        let needs_shell = self.mounted.is_none() || self.shell_dirty;
-        let mut restore_input_focus = self
-            .mounted
-            .as_ref()
-            .and_then(|mounted| mounted.active_input_node)
-            .is_some_and(|node| ctx.window.focused_node() == Some(node));
-
-        if needs_shell {
-            self.close(ctx);
-            let (win_w, _win_h) = root_window_size(ctx);
-            let dialog_w = (win_w - 40.0).clamp(360.0, 620.0);
-
-            let ignore_dismiss = Rc::new(Cell::new(false));
-            let dismiss_flag = Rc::clone(&ignore_dismiss);
-            let dismissed = Rc::new(Cell::new(false));
-            let dismissed_flag = Rc::clone(&dismissed);
-            let dismiss_actions = Rc::clone(state.actions);
-            let dismiss_wake = state.dispatcher.clone();
-
-            let handle = ModalShell::new(state.lang.text("widget.x_feed.dialog_title"))
-                .preset(ModalPreset::Form)
-                .width(px(dialog_w))
-                .show_footer(true)
-                .dismissible(true)
-                .mount(
-                    ctx,
-                    Some(Box::new(move |_, _| {
-                        dismissed_flag.set(true);
-                        if !dismiss_flag.get() {
-                            dismiss_actions
-                                .borrow_mut()
-                                .push(UiAction::CloseManageDialog);
-                            dismiss_wake.wake();
-                        }
-                    })),
-                );
-            if let Some(footer) = handle.footer() {
-                let pid = handle.id();
-                let close_flag = Rc::new(Cell::new(false));
-                let cf = Rc::clone(&close_flag);
-                let close_btn = Button::new(state.lang.text("common.close"))
-                    .tone(ButtonTone::Default)
-                    .size(ControlSize::Sm)
-                    .mount_with(ctx, footer, move || cf.set(true));
-                ctx.window
-                    .on_event(close_btn.root(), EventPhase::Target, move |_, win| {
-                        if close_flag.replace(false) {
-                            win.dismiss_overlay(pid);
-                        }
-                        Propagation::Continue
-                    });
-            }
-            clear_subtree_layout_cache(ctx, handle.scrim());
-
-            self.mounted = Some(MountedDialog {
-                handle,
-                active_input_node: None,
-                ignore_dismiss,
-                dismissed,
-            });
-            self.shell_dirty = false;
-            self.body_dirty = true;
-        }
-
-        if self.body_dirty
-            && let Some(mounted) = self.mounted.as_ref()
-        {
-            if !needs_shell {
-                restore_input_focus = mounted
-                    .active_input_node
-                    .is_some_and(|node| ctx.window.focused_node() == Some(node));
-            }
-            let body_slot = mounted.handle.body();
-            let input_node = self.render_body(ctx, body_slot, restore_input_focus, state);
-            if let Some(mounted) = self.mounted.as_mut() {
-                mounted.active_input_node = input_node;
-            }
-            if restore_input_focus && let Some(node) = input_node {
-                ctx.window.focus_node(node, false);
-            }
-            self.body_dirty = false;
-            self.list_dirty = false;
-        } else if self.list_dirty
-            && let Some(mounted) = self.mounted.as_ref()
-        {
-            let (_win_w, win_h) = root_window_size(ctx);
-            let panel_h = (win_h - 210.0).clamp(220.0, 420.0);
-            let list_h = (panel_h - 140.0).max(DIALOG_ROW_HEIGHT_PX * 2.0);
-            let synced = match self.page {
-                DialogPage::Monitored => {
-                    if let Some(data) = state.selections
-                        && let Some(handle) = self
-                            .monitored_list_handle
-                            .as_ref()
-                            .filter(|h| ctx.window.is_alive(h.root()))
-                            .cloned()
-                    {
-                        let filtered: Vec<&XSelection> = data
-                            .selections()
-                            .iter()
-                            .filter(|selection| {
-                                selection_matches_filter(
-                                    selection,
-                                    state.hints,
-                                    self.filter_text.as_str(),
-                                )
-                            })
-                            .collect();
-                        if filtered.is_empty() {
-                            false
-                        } else {
-                            let mut model = VirtualListModel::uniform(
-                                filtered.len(),
-                                px(DIALOG_ROW_HEIGHT_PX),
-                                px(list_h.max(DIALOG_ROW_HEIGHT_PX)),
-                            );
-                            model.scroll_by(self.monitored_scroll_y);
-                            self.monitored_scroll_y = model.scroll_y.value();
-                            handle.sync_theme(ctx.window, &ctx.theme);
-                            self.sync_monitored_rows(ctx, &handle, &model, &filtered, state);
-                            clear_subtree_layout_cache(ctx, mounted.handle.body());
-                            true
-                        }
-                    } else {
-                        false
-                    }
-                }
-                DialogPage::Add => {
-                    if let Some(profiles) = state.search_results
-                        && !profiles.is_empty()
-                        && let Some(handle) = self
-                            .results_list_handle
-                            .as_ref()
-                            .filter(|h| ctx.window.is_alive(h.root()))
-                            .cloned()
-                    {
-                        let mut model = VirtualListModel::uniform(
-                            profiles.len(),
-                            px(DIALOG_ROW_HEIGHT_PX),
-                            px(list_h.max(DIALOG_ROW_HEIGHT_PX)),
-                        );
-                        model.scroll_by(self.results_scroll_y);
-                        self.results_scroll_y = model.scroll_y.value();
-                        handle.sync_theme(ctx.window, &ctx.theme);
-                        self.sync_search_result_rows(ctx, &handle, &model, profiles, state);
-                        clear_subtree_layout_cache(ctx, mounted.handle.body());
-                        true
-                    } else {
-                        false
-                    }
-                }
-            };
-            if !synced {
-                let body_slot = mounted.handle.body();
-                let input_node = self.render_body(ctx, body_slot, restore_input_focus, state);
-                if let Some(mounted) = self.mounted.as_mut() {
-                    mounted.active_input_node = input_node;
-                }
-            }
-            self.list_dirty = false;
-        }
-    }
-
-    fn render_body(
-        &mut self,
-        ctx: &mut UiContext<'_>,
-        body_slot: NodeId,
-        input_focused: bool,
-        state: &DialogRenderContext<'_>,
-    ) -> Option<NodeId> {
-        self.monitored_list_handle = None;
-        self.results_list_handle = None;
-        clear_children_and_layout_cache(ctx, body_slot);
-
-        let (_win_w, win_h) = root_window_size(ctx);
-        let panel_h = (win_h - 210.0).clamp(220.0, 420.0);
-
-        let container = ctx.mount_box(
-            body_slot,
-            LayoutStyle::default()
-                .column()
-                .width_percent(1.0)
-                .height(px(panel_h))
-                .gap(px(0.0), px(8.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-
-        let top_bar = ctx.mount_box(
-            container,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .flex_shrink(0.0)
-                .align_center()
-                .justify_between()
-                .gap(px(8.0), px(0.0))
-                .min_width(px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-
-        let tab_items = vec![
-            TabItem::new("monitored", state.lang.text("widget.x_feed.dialog_title")),
-            TabItem::new("add", state.lang.text("widget.x_feed.add_account")),
-        ];
-        let active_tab = match self.page {
+        self.page = page;
+        self.cur_page_cell.set(page);
+        self.scroll_y.set(0.0);
+        self.last_range = 0..0;
+        let tab_idx = match page {
             DialogPage::Monitored => 0,
             DialogPage::Add => 1,
         };
-        let tab_queue = Rc::clone(state.actions);
-        let tab_wake = state.dispatcher.clone();
-        TabBar::new(tab_items, active_tab).mount_with(ctx, top_bar, move |idx| {
-            let page = if idx == 0 {
-                DialogPage::Monitored
-            } else {
-                DialogPage::Add
-            };
-            tab_queue
-                .borrow_mut()
-                .push(UiAction::SelectDialogPage(page));
-            tab_wake.wake();
-        });
-
-        let right_controls = ctx.mount_box(
-            top_bar,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .gap(px(6.0), px(0.0))
-                .flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-
-        let count = state.selections.map_or(0, SelectionData::len);
-        if let Some(limit) = state.effective_limit {
-            let quota_text = t!(
-                state.lang.translate(),
-                "widget.x_feed.monitored_accounts",
-                current = count,
-                limit = limit
-            );
-            let badge_value = format_smolstr!("{count}/{limit}");
-            let tone = if count >= limit {
-                BadgeTone::Warning
-            } else {
-                BadgeTone::Neutral
-            };
-            let badge = Badge::new(badge_value.clone())
-                .tone(tone)
-                .mount(ctx, right_controls)
-                .root();
-            ctx.set_a11y(
-                badge,
-                accesskit::Role::Status,
-                quota_text,
-                Some(badge_value),
-            );
-        }
-
-        let can_refresh = state.signed_in && !state.fetching && !state.mutating;
-        let refresh_queue = Rc::clone(state.actions);
-        let refresh_wake = state.dispatcher.clone();
-        IconButton::new(IconName::Refresh, state.lang.text("widget.x_feed.refresh"))
-            .tone(ButtonTone::Ghost)
-            .size(ControlSize::Xs)
-            .disabled(!can_refresh)
-            .mount_with(ctx, right_controls, move || {
-                refresh_queue.borrow_mut().push(UiAction::RefreshSelections);
-                refresh_wake.wake();
-            });
-
-        if let Some(limit) = state.effective_limit {
-            let quota_line = t!(
-                state.lang.translate(),
-                "widget.x_feed.monitored_accounts",
-                current = count,
-                limit = limit
-            );
-            let mut q_style = ctx
-                .theme
-                .text_style(TextRole::Meta, ctx.theme.palette.text_secondary)
-                .tabular();
-            q_style.wrap = TextWrap::NoWrap;
-            q_style.overflow = TextOverflow::Ellipsis;
-            q_style.max_lines = Some(1);
-            ctx.mount_text_styled(
-                container,
-                quota_line,
-                q_style,
-                LayoutStyle::default().width_percent(1.0).flex_shrink(0.0),
-            );
-        }
-
-        if let Some(notice) = &self.notice {
-            match notice {
-                DialogNotice::Added => {
-                    let msg = strip_paragraph_markup(&state.lang.text("widget.x_feed.add_success"));
-                    AlertBanner::new(msg, AlertTone::Success).mount(ctx, container);
-                }
-                DialogNotice::Error(error) => {
-                    let mut banner =
-                        AlertBanner::new(error.localized_message(state.lang), AlertTone::Danger);
-                    if let Some(detail) = error.detail() {
-                        banner = banner.detail(detail);
-                    }
-                    banner.mount(ctx, container);
-                }
-            }
-        }
-
-        let input_node = match self.page {
-            DialogPage::Monitored => {
-                self.render_monitored_page(ctx, container, panel_h, input_focused, state)
-            }
-            DialogPage::Add => self.render_add_page(ctx, container, panel_h, input_focused, state),
+        let _ = self.tab_bar.set_active(window, tab_idx, theme);
+        let text = match page {
+            DialogPage::Monitored => self.monitored_filter.as_str(),
+            DialogPage::Add => self.add_query.as_str(),
         };
-
-        clear_subtree_layout_cache(ctx, body_slot);
-        input_node
+        self.search_input.set_value(window, text, false);
     }
 
-    fn render_monitored_page(
-        &mut self,
-        ctx: &mut UiContext<'_>,
-        container: NodeId,
-        panel_h: f32,
-        input_focused: bool,
-        state: &DialogRenderContext<'_>,
-    ) -> Option<NodeId> {
-        let placeholder = state.lang.text("widget.x_feed.filter_placeholder");
-        let change_queue = Rc::clone(state.actions);
-        let change_wake = state.dispatcher.clone();
-        let filter_input_handle = SearchInput::new(self.filter_text.clone())
-            .placeholder(placeholder.clone())
-            .size(ControlSize::Sm)
-            .a11y_label(placeholder)
-            .disabled(!state.signed_in || state.selections.is_none())
-            .focused(input_focused)
-            .mount_with(
-                ctx,
-                container,
-                move |next| {
-                    change_queue
-                        .borrow_mut()
-                        .push(UiAction::SetFilterText(next));
-                    change_wake.wake();
-                },
-                |_| {},
-            );
-        let filter_input_node = filter_input_handle.text_node();
+    pub fn set_monitored_filter(&mut self, q: SmolStr) {
+        self.monitored_filter = q;
+        self.scroll_y.set(0.0);
+    }
 
-        let list_panel = ContentBox::new()
-            .layout(
-                LayoutStyle::default()
-                    .column()
-                    .flex_grow(1.0)
-                    .width_percent(1.0)
-                    .min_size(px(0.0), px(0.0))
-                    .padding(LogicalEdges::all(px(4.0)))
-                    .overflow_hidden(),
-            )
-            .mount(ctx, container);
-
-        if !state.signed_in {
-            let text = strip_paragraph_markup(&state.lang.text("widget.x_feed.logged_out"));
-            EmptyState::new(text)
-                .icon(Some(IconName::Lock))
-                .mount(ctx, list_panel);
-        } else if state.selections.is_none() && state.fetching {
-            render_centered_loading(
-                ctx,
-                list_panel,
-                state.lang.text("widget.x_feed.loading_accounts"),
-            );
-        } else if let (None, Some(error)) = (state.selections, state.load_error) {
-            render_retry_empty_state(
-                ctx,
-                list_panel,
-                state.lang.text("widget.x_feed.load_failed"),
-                error.localized_message(state.lang),
-                UiAction::RefreshSelections,
-                state,
-            );
-        } else if let Some(data) = state.selections {
-            if data.is_empty() {
-                EmptyState::new(state.lang.text("widget.x_feed.empty_accounts"))
-                    .icon(Some(IconName::Globe))
-                    .mount(ctx, list_panel);
-            } else {
-                let filtered: Vec<&XSelection> = data
-                    .selections()
-                    .iter()
-                    .filter(|selection| {
-                        selection_matches_filter(selection, state.hints, self.filter_text.as_str())
-                    })
-                    .collect();
-                if filtered.is_empty() {
-                    EmptyState::new(state.lang.text("common.no_matches"))
-                        .icon(Some(IconName::Search))
-                        .mount(ctx, list_panel);
-                } else {
-                    let list_h = (panel_h - 140.0).max(DIALOG_ROW_HEIGHT_PX * 2.0);
-                    self.render_monitored_list(ctx, list_panel, &filtered, list_h, state);
-                }
-            }
-        } else if !state.stream_ready {
-            render_centered_loading(ctx, list_panel, state.lang.text("common.connecting"));
+    pub fn begin_search(&mut self, query: SmolStr, seq: u64) -> Option<SmolStr> {
+        if seq < self.search_seq {
+            return None;
         }
-
-        Some(filter_input_node)
+        self.search_seq = seq;
+        self.seq_cell.set(seq);
+        self.add_query = query.clone();
+        self.scroll_y.set(0.0);
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            self.searching = false;
+            self.search_results.clear();
+            self.error = None;
+            return None;
+        }
+        if !valid_search_query(trimmed) {
+            self.searching = false;
+            self.search_results.clear();
+            self.error = Some(DialogError::InvalidSearchQuery);
+            return None;
+        }
+        self.error = None;
+        self.searching = true;
+        Some(trimmed.into())
     }
 
-    fn render_monitored_list(
+    pub fn apply_search_result(
         &mut self,
-        ctx: &mut UiContext<'_>,
-        list_panel: NodeId,
-        rows: &[&XSelection],
-        viewport_h: f32,
-        state: &DialogRenderContext<'_>,
+        seq: u64,
+        result: Result<Vec<XUserProfile>, DialogError>,
     ) {
-        let mut model = VirtualListModel::uniform(
-            rows.len(),
-            px(DIALOG_ROW_HEIGHT_PX),
-            px(viewport_h.max(DIALOG_ROW_HEIGHT_PX)),
-        );
-        model.scroll_by(self.monitored_scroll_y);
-        self.monitored_scroll_y = model.scroll_y.value();
-
-        let on_scroll: Option<ScrollCallback> = {
-            let queue = Rc::clone(state.actions);
-            let wake = state.dispatcher.clone();
-            Some(Rc::new(RefCell::new(move |delta_y: f32| {
-                queue
-                    .borrow_mut()
-                    .push(UiAction::ScrollDialogMonitored(delta_y));
-                wake.wake();
-            })))
-        };
-        let on_scroll_to: Option<ScrollCallback> = {
-            let queue = Rc::clone(state.actions);
-            let wake = state.dispatcher.clone();
-            Some(Rc::new(RefCell::new(move |next_y: f32| {
-                queue
-                    .borrow_mut()
-                    .push(UiAction::SetDialogMonitoredScrollY(next_y));
-                wake.wake();
-            })))
-        };
-
-        let handle = VirtualList::new(state.lang.text("widget.x_feed.dialog_title"))
-            .separators(true)
-            .mount(ctx, list_panel, on_scroll, on_scroll_to);
-        self.sync_monitored_rows(ctx, &handle, &model, rows, state);
-        self.monitored_list_handle = Some(handle);
-    }
-
-    fn sync_monitored_rows(
-        &self,
-        ctx: &mut UiContext<'_>,
-        handle: &VirtualListHandle,
-        model: &VirtualListModel,
-        rows: &[&XSelection],
-        state: &DialogRenderContext<'_>,
-    ) {
-        let delete_disabled = !state.signed_in || state.fetching || state.mutating;
-
-        handle.sync_rows(ctx, model, |ctx, slot, idx| {
-            let Some(selection) = rows.get(idx).copied() else {
-                return;
-            };
-            let (title, subtitle, avatar_url, verified) = match selection.profile.as_ref() {
-                Some(profile) => (
-                    profile.display_name.clone(),
-                    format_smolstr!("@{}", profile.username),
-                    profile.avatar_url.clone(),
-                    profile.verified,
-                ),
-                None => {
-                    let fallback_title = selection_username(selection, state.hints)
-                        .map(|name| format_smolstr!("@{name}"))
-                        .unwrap_or_else(|| {
-                            t!(
-                                state.lang.translate(),
-                                "widget.x_feed.account_id",
-                                id = selection.x_user_id
-                            )
-                        });
-                    (
-                        fallback_title,
-                        t!(
-                            state.lang.translate(),
-                            "widget.x_feed.account_id",
-                            id = selection.x_user_id
-                        ),
-                        SmolStr::new_static(""),
-                        false,
-                    )
-                }
-            };
-            ctx.set_a11y(slot, accesskit::Role::ListItem, title.clone(), None);
-
-            let row = ctx.mount_box(
-                slot,
-                LayoutStyle::default()
-                    .row()
-                    .width_percent(1.0)
-                    .height(px(DIALOG_ROW_HEIGHT_PX))
-                    .padding(LogicalEdges::xy(px(8.0), px(4.0)))
-                    .align_center()
-                    .gap(px(8.0), px(0.0))
-                    .min_width(px(0.0))
-                    .overflow_hidden(),
-                ctx.theme.surface_visual(SurfaceRole::FlatRow),
-            );
-
-            render_avatar(
-                ctx,
-                row,
-                &avatar_url,
-                title.as_str(),
-                DIALOG_AVATAR_SIZE_PX,
-                state.media,
-            );
-
-            let text_col = ctx.mount_box(
-                row,
-                LayoutStyle::default()
-                    .column()
-                    .flex_grow(1.0)
-                    .min_width(px(0.0))
-                    .flex_shrink(1.0)
-                    .gap(px(0.0), px(2.0))
-                    .overflow_hidden(),
-                VisualStyle::default(),
-            );
-
-            let title_row = ctx.mount_box(
-                text_col,
-                LayoutStyle::default()
-                    .row()
-                    .width_percent(1.0)
-                    .align_center()
-                    .gap(px(5.0), px(0.0))
-                    .min_width(px(0.0))
-                    .overflow_hidden(),
-                VisualStyle::default(),
-            );
-            let mut name_style = ctx
-                .theme
-                .text_style(TextRole::ControlLabel, ctx.theme.palette.text_primary)
-                .with_weight(600);
-            name_style.wrap = TextWrap::NoWrap;
-            name_style.overflow = TextOverflow::Ellipsis;
-            name_style.max_lines = Some(1);
-            ctx.mount_text_styled(
-                title_row,
-                title.clone(),
-                name_style,
-                LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
-            );
-            if verified {
-                Icon::new(IconName::CheckCircle)
-                    .icon_size(IconSize::Xs)
-                    .color(ctx.theme.palette.accent)
-                    .mount(ctx, title_row);
+        if seq < self.search_seq {
+            return;
+        }
+        self.searching = false;
+        match result {
+            Ok(items) => {
+                self.search_results = items;
+                self.error = None;
             }
-
-            let mut sub_style = ctx
-                .theme
-                .text_style(TextRole::Meta, ctx.theme.palette.text_muted);
-            sub_style.wrap = TextWrap::NoWrap;
-            sub_style.overflow = TextOverflow::Ellipsis;
-            sub_style.max_lines = Some(1);
-            ctx.mount_text_styled(
-                text_col,
-                subtitle,
-                sub_style,
-                LayoutStyle::default().width_percent(1.0).min_width(px(0.0)),
-            );
-
-            let status_tone = match selection.status {
-                XSelectionStatus::Active => BadgeTone::Success,
-                XSelectionStatus::Pending => BadgeTone::Warning,
-                XSelectionStatus::Paused => BadgeTone::Neutral,
-            };
-            Badge::new(selection_status_label(selection.status, state.lang))
-                .tone(status_tone)
-                .mount(ctx, row);
-
-            let account_label = selection_username(selection, state.hints)
-                .map(|name| format_smolstr!("@{name}"))
-                .unwrap_or_else(|| format_smolstr!("{}", selection.x_user_id));
-            let delete_a11y = t!(
-                state.lang.translate(),
-                "widget.x_feed.delete_account",
-                account = account_label
-            );
-            let user_id = selection.x_user_id;
-            let queue = Rc::clone(state.actions);
-            let wake = state.dispatcher.clone();
-            IconButton::new(IconName::Trash, delete_a11y)
-                .tone(ButtonTone::Danger)
-                .size(ControlSize::Xs)
-                .disabled(delete_disabled)
-                .mount_with(ctx, row, move || {
-                    queue.borrow_mut().push(UiAction::DeleteAccount(user_id));
-                    wake.wake();
-                });
-        });
+            Err(err) => {
+                self.search_results.clear();
+                self.error = Some(err);
+            }
+        }
     }
 
-    fn render_add_page(
+    pub fn set_scroll_y(&mut self, y: f32) {
+        self.scroll_y.set(y.max(0.0));
+    }
+
+    pub fn open_confirm_remove(
         &mut self,
-        ctx: &mut UiContext<'_>,
-        container: NodeId,
-        panel_h: f32,
-        input_focused: bool,
-        state: &DialogRenderContext<'_>,
-    ) -> Option<NodeId> {
-        let search_row = ctx.mount_box(
-            container,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .flex_shrink(0.0)
-                .align_center()
-                .gap(px(8.0), px(0.0))
-                .min_width(px(0.0)),
-            VisualStyle::default(),
-        );
-
-        let input_wrap = ctx.mount_box(
-            search_row,
-            LayoutStyle::default()
-                .row()
-                .flex_grow(1.0)
-                .min_width(px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-
-        let search_enabled = state.signed_in && !state.searching && !state.mutating;
-        let placeholder = state.lang.text("widget.x_feed.search_placeholder");
-        let is_invalid = matches!(
-            self.notice,
-            Some(DialogNotice::Error(DialogError::InvalidSearchQuery))
-        );
-        let change_queue = Rc::clone(state.actions);
-        let change_wake = state.dispatcher.clone();
-        let submit_queue = Rc::clone(state.actions);
-        let submit_wake = state.dispatcher.clone();
-        let query_input_handle = SearchInput::new(self.search_query.clone())
-            .placeholder(placeholder.clone())
-            .size(ControlSize::Sm)
-            .a11y_label(placeholder)
-            .disabled(!state.signed_in)
-            .invalid(is_invalid)
-            .focused(input_focused)
-            .mount_with(
-                ctx,
-                input_wrap,
-                move |next| {
-                    change_queue
-                        .borrow_mut()
-                        .push(UiAction::SetSearchQuery(next));
-                    change_wake.wake();
-                },
-                move |_| {
-                    submit_queue.borrow_mut().push(UiAction::SubmitSearch);
-                    submit_wake.wake();
-                },
-            );
-        let query_input_node = query_input_handle.text_node();
-
-        let btn_wrap = ctx.mount_box(
-            search_row,
-            LayoutStyle::default().row().flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-        let search_queue = Rc::clone(state.actions);
-        let search_wake = state.dispatcher.clone();
-        Button::new(state.lang.text("widget.x_feed.search_users"))
-            .tone(ButtonTone::Primary)
-            .size(ControlSize::Sm)
-            .leading_icon(IconName::Search)
-            .disabled(!search_enabled)
-            .mount_with(ctx, btn_wrap, move || {
-                search_queue.borrow_mut().push(UiAction::SubmitSearch);
-                search_wake.wake();
-            });
-
-        let results_panel = ContentBox::new()
-            .layout(
-                LayoutStyle::default()
-                    .column()
-                    .flex_grow(1.0)
-                    .width_percent(1.0)
-                    .min_size(px(0.0), px(0.0))
-                    .padding(LogicalEdges::all(px(4.0)))
-                    .overflow_hidden(),
-            )
-            .mount(ctx, container);
-
-        if !state.signed_in {
-            let text = strip_paragraph_markup(&state.lang.text("widget.x_feed.logged_out"));
-            EmptyState::new(text)
-                .icon(Some(IconName::Lock))
-                .mount(ctx, results_panel);
-        } else if state.searching {
-            render_centered_loading(
-                ctx,
-                results_panel,
-                state.lang.text("widget.x_feed.searching_users"),
-            );
-        } else if let Some(error) = state.search_error {
-            render_retry_empty_state(
-                ctx,
-                results_panel,
-                state.lang.text("widget.x_feed.error_title"),
-                error.localized_message(state.lang),
-                UiAction::SubmitSearch,
-                state,
-            );
-        } else if let Some(profiles) = state.search_results {
-            if profiles.is_empty() {
-                EmptyState::new(state.lang.text("widget.x_feed.no_search_results"))
-                    .icon(Some(IconName::Search))
-                    .mount(ctx, results_panel);
-            } else {
-                let list_h = (panel_h - 140.0).max(DIALOG_ROW_HEIGHT_PX * 2.0);
-                self.render_search_results(ctx, results_panel, profiles, list_h, state);
-            }
+        window: &mut Window,
+        x_user_id: u64,
+        username: &str,
+        lang: &LanguageState,
+        theme: &Arc<Theme>,
+    ) {
+        let account_label = if username.is_empty() {
+            format_smolstr!("{x_user_id}")
         } else {
-            EmptyState::new(state.lang.text("widget.x_feed.search_users"))
-                .icon(Some(IconName::Search))
-                .mount(ctx, results_panel);
-        }
-
-        Some(query_input_node)
-    }
-
-    fn render_search_results(
-        &mut self,
-        ctx: &mut UiContext<'_>,
-        results_panel: NodeId,
-        profiles: &[XUserProfile],
-        viewport_h: f32,
-        state: &DialogRenderContext<'_>,
-    ) {
-        let mut model = VirtualListModel::uniform(
-            profiles.len(),
-            px(DIALOG_ROW_HEIGHT_PX),
-            px(viewport_h.max(DIALOG_ROW_HEIGHT_PX)),
+            format_smolstr!("@{username}")
+        };
+        let desc = t!(
+            lang.translate(),
+            "widget.x_feed.confirm_delete_desc",
+            account = account_label
         );
-        model.scroll_by(self.results_scroll_y);
-        self.results_scroll_y = model.scroll_y.value();
-
-        let on_scroll: Option<ScrollCallback> = {
-            let queue = Rc::clone(state.actions);
-            let wake = state.dispatcher.clone();
-            Some(Rc::new(RefCell::new(move |delta_y: f32| {
-                queue
-                    .borrow_mut()
-                    .push(UiAction::ScrollDialogResults(delta_y));
-                wake.wake();
-            })))
-        };
-        let on_scroll_to: Option<ScrollCallback> = {
-            let queue = Rc::clone(state.actions);
-            let wake = state.dispatcher.clone();
-            Some(Rc::new(RefCell::new(move |next_y: f32| {
-                queue
-                    .borrow_mut()
-                    .push(UiAction::SetDialogResultsScrollY(next_y));
-                wake.wake();
-            })))
-        };
-
-        let handle = VirtualList::new(state.lang.text("widget.x_feed.search_users"))
-            .separators(true)
-            .mount(ctx, results_panel, on_scroll, on_scroll_to);
-        self.sync_search_result_rows(ctx, &handle, &model, profiles, state);
-        self.results_list_handle = Some(handle);
-    }
-
-    fn sync_search_result_rows(
-        &self,
-        ctx: &mut UiContext<'_>,
-        handle: &VirtualListHandle,
-        model: &VirtualListModel,
-        profiles: &[XUserProfile],
-        state: &DialogRenderContext<'_>,
-    ) {
-        let can_add = state.signed_in && !state.fetching && !state.mutating;
-
-        handle.sync_rows(ctx, model, |ctx, slot, idx| {
-            let Some(profile) = profiles.get(idx) else {
-                return;
-            };
-            ctx.set_a11y(
-                slot,
-                accesskit::Role::ListItem,
-                format_smolstr!("{} @{}", profile.display_name, profile.username),
+        let act_confirm = Rc::clone(&self.actions);
+        let mut ctx = UiContext::new(window, Arc::clone(theme));
+        let handle = ConfirmDialog::new(lang.text("widget.x_feed.confirm_delete_title"))
+            .description(desc)
+            .cancel_label(lang.text("common.cancel"))
+            .confirm_label(
+                lang.text("widget.x_feed.confirm_delete_action"),
+                ButtonTone::Danger,
+            )
+            .mount_with(
+                &mut ctx,
+                move || {
+                    act_confirm
+                        .borrow_mut()
+                        .push(DialogAction::ConfirmRemove(x_user_id));
+                },
+                || {},
                 None,
             );
+        self.confirm_modal = Some(handle);
+    }
 
-            let row = ctx.mount_box(
-                slot,
-                LayoutStyle::default()
-                    .row()
-                    .width_percent(1.0)
-                    .height(px(DIALOG_ROW_HEIGHT_PX))
-                    .padding(LogicalEdges::xy(px(8.0), px(4.0)))
-                    .align_center()
-                    .gap(px(8.0), px(0.0))
-                    .min_width(px(0.0))
-                    .overflow_hidden(),
-                ctx.theme.surface_visual(SurfaceRole::FlatRow),
-            );
+    pub fn sync(
+        &mut self,
+        window: &mut Window,
+        selections: Option<&SelectionData>,
+        hints: &AHashMap<u64, SmolStr>,
+        entitlement_and_quota: (Option<&EntitlementSnapshot>, Option<u32>),
+        media_cache: &MediaCache,
+        lang: &LanguageState,
+        theme: &Theme,
+    ) {
+        let (entitlements, session_quota) = entitlement_and_quota;
+        if let Some(cm) = self.confirm_modal
+            && !window.is_alive(cm.panel())
+        {
+            self.confirm_modal = None;
+        }
+        let sel_slice = selections.map(SelectionData::selections).unwrap_or(&[]);
+        let (limit, is_entitled) = resolve_quota_and_entitlement(entitlements, session_quota);
+        let cur = sel_slice.len();
+        let quota_full = limit > 0 && cur >= limit as usize;
 
-            render_avatar(
-                ctx,
-                row,
-                &profile.avatar_url,
-                profile.display_name.as_str(),
-                DIALOG_AVATAR_SIZE_PX,
-                state.media,
-            );
+        let quota_lbl = t!(
+            lang.translate(),
+            "widget.x_feed.monitored_accounts",
+            current = cur,
+            limit = limit
+        );
+        let q_tone = if !is_entitled || quota_full {
+            BadgeTone::Warning
+        } else {
+            BadgeTone::Neutral
+        };
+        self.quota_badge
+            .set_content(window, quota_lbl, q_tone, theme);
+        let frac = if limit == 0 {
+            0.0
+        } else {
+            (cur as f32 / limit as f32).clamp(0.0, 1.0)
+        };
+        let _ = self.quota_bar.set_value(window, frac);
+        let _ = self
+            .refresh_btn
+            .set_loading(window, self.loading_selections, theme);
 
-            let text_col = ctx.mount_box(
-                row,
-                LayoutStyle::default()
-                    .column()
-                    .flex_grow(1.0)
-                    .min_width(px(0.0))
-                    .flex_shrink(1.0)
-                    .gap(px(0.0), px(2.0))
-                    .overflow_hidden(),
-                VisualStyle::default(),
-            );
+        self.sync_banner(window, is_entitled, quota_full, lang, theme);
 
-            let top_line = ctx.mount_box(
-                text_col,
-                LayoutStyle::default()
-                    .row()
-                    .width_percent(1.0)
-                    .align_center()
-                    .gap(px(5.0), px(0.0))
-                    .min_width(px(0.0))
-                    .overflow_hidden(),
-                VisualStyle::default(),
-            );
-            let mut name_style = ctx
-                .theme
-                .text_style(TextRole::ControlLabel, ctx.theme.palette.text_primary)
-                .with_weight(600);
-            name_style.wrap = TextWrap::NoWrap;
-            name_style.overflow = TextOverflow::Ellipsis;
-            name_style.max_lines = Some(1);
-            ctx.mount_text_styled(
-                top_line,
-                profile.display_name.clone(),
-                name_style,
-                LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
-            );
-            if profile.verified {
-                Icon::new(IconName::CheckCircle)
-                    .icon_size(IconSize::Xs)
-                    .color(ctx.theme.palette.accent)
-                    .mount(ctx, top_line);
+        let search_locked = !is_entitled;
+        let _ = self.search_input.set_disabled(window, search_locked, theme);
+        let _ = self.search_input.set_loading(window, self.searching, theme);
+
+        self.rebuild_row_models(sel_slice, hints, quota_full, lang);
+        let n_rows = self.row_models.len();
+        self.total_rows_len.set(n_rows);
+
+        let stage_rect = window.node_screen_rect(self.list_stage);
+        let viewport_h = stage_rect.size.height.0.max(200.0);
+        let total_h = n_rows as f32 * DIALOG_ROW_HEIGHT_PX;
+        let max_scroll = (total_h - viewport_h).max(0.0);
+        let scroll_y = self.scroll_y.get().clamp(0.0, max_scroll);
+        self.scroll_y.set(scroll_y);
+
+        let first = (scroll_y / DIALOG_ROW_HEIGHT_PX).floor() as usize;
+        let vis_count = ((viewport_h / DIALOG_ROW_HEIGHT_PX).ceil() as usize + 2)
+            .min(DIALOG_POOL_CAPACITY)
+            .min(n_rows.saturating_sub(first));
+        let range: Range<usize> = first..(first + vis_count);
+        let frac_y = (scroll_y - (first as f32 * DIALOG_ROW_HEIGHT_PX)).max(0.0);
+
+        self.last_range = range.clone();
+        self.last_frac = frac_y;
+
+        {
+            let mut tgt = self.row_action_target.borrow_mut();
+            for item in tgt.iter_mut() {
+                *item = None;
             }
-            let mut handle_style = ctx
-                .theme
-                .text_style(TextRole::Meta, ctx.theme.palette.text_muted);
-            handle_style.wrap = TextWrap::NoWrap;
-            handle_style.overflow = TextOverflow::Ellipsis;
-            handle_style.max_lines = Some(1);
-            ctx.mount_text_styled(
-                top_line,
-                format_smolstr!("@{}", profile.username),
-                handle_style,
-                LayoutStyle::default()
-                    .flex_grow(1.0)
-                    .flex_shrink(1.0)
-                    .min_width(px(0.0)),
-            );
+            for (slot_idx, row_idx) in range.enumerate() {
+                let model = &self.row_models[row_idx];
+                tgt[slot_idx] = Some(model.clone());
+                self.slots[slot_idx].bind(window, model, media_cache, self.mutating, lang, theme);
+            }
+        }
+        for idx in vis_count..self.slots.len() {
+            self.slots[idx].hide(window);
+        }
 
-            let counts_text = format_followers_following(profile, state.lang);
-            let mut counts_style = ctx
-                .theme
-                .text_style(TextRole::Meta, ctx.theme.palette.text_secondary)
-                .tabular();
-            counts_style.wrap = TextWrap::NoWrap;
-            counts_style.overflow = TextOverflow::Ellipsis;
-            counts_style.max_lines = Some(1);
-            ctx.mount_text_styled(
-                text_col,
-                counts_text,
-                counts_style,
-                LayoutStyle::default().width_percent(1.0).min_width(px(0.0)),
-            );
+        window.set_motion_scalar(self.rows_layer, PropertyKind::TranslateY, -frac_y);
+        self.scrollbar.sync(window, viewport_h, total_h, scroll_y);
 
-            let already_monitored = state.selections.is_some_and(|data| {
-                data.contains_user_id(profile.x_user_id)
-                    || data.contains_username(profile.username.as_str(), state.hints)
-            });
-            if already_monitored {
-                Badge::new(state.lang.text("widget.x_feed.already_monitored"))
-                    .tone(BadgeTone::Accent)
-                    .mount(ctx, row);
-            } else if profile.protected {
-                Badge::new(state.lang.text("widget.x_feed.protected"))
-                    .tone(BadgeTone::Warning)
-                    .mount(ctx, row);
+        if n_rows == 0 {
+            let empty_txt = match self.page {
+                DialogPage::Monitored => {
+                    if self.loading_selections {
+                        lang.text("widget.x_feed.loading_accounts")
+                    } else if !self.monitored_filter.trim().is_empty() {
+                        lang.text("common.no_matches")
+                    } else {
+                        lang.text("widget.x_feed.empty_accounts")
+                    }
+                }
+                DialogPage::Add => {
+                    if self.searching {
+                        lang.text("widget.x_feed.searching_users")
+                    } else if !self.add_query.trim().is_empty() {
+                        lang.text("widget.x_feed.no_search_results")
+                    } else {
+                        SmolStr::new_static("")
+                    }
+                }
+            };
+            if empty_txt.is_empty() {
+                let _ = window.set_layout_style(self.empty_label, ls().display_none());
             } else {
-                let add_a11y = t!(
-                    state.lang.translate(),
-                    "widget.x_feed.add_search_result",
-                    username = profile.username
+                let _ = window.set_layout_style(
+                    self.empty_label,
+                    ls().absolute()
+                        .inset_all(px(0.0))
+                        .padding(LogicalEdges::all(theme.spacing.lg)),
                 );
-                let x_user_id = profile.x_user_id;
-                let username = profile.username.clone();
-                let queue = Rc::clone(state.actions);
-                let wake = state.dispatcher.clone();
-                IconButton::new(IconName::Plus, add_a11y)
-                    .tone(ButtonTone::Primary)
-                    .size(ControlSize::Sm)
-                    .disabled(!can_add)
-                    .mount_with(ctx, row, move || {
-                        queue.borrow_mut().push(UiAction::AddAccount {
-                            x_user_id,
-                            username: username.clone(),
-                        });
-                        wake.wake();
-                    });
+                let _ = window.set_text(self.empty_label, empty_txt);
             }
-        });
+        } else {
+            let _ = window.set_layout_style(self.empty_label, ls().display_none());
+        }
+    }
+
+    pub fn swap_media_url(
+        &mut self,
+        window: &mut Window,
+        url: &str,
+        entry: &MediaEntry,
+        theme: &Theme,
+    ) -> bool {
+        let mut any = false;
+        for slot in &mut self.slots {
+            if slot.swap_media_url(window, url, entry, theme) {
+                any = true;
+            }
+        }
+        any
+    }
+
+    pub fn drain_actions(&self) -> Vec<DialogAction> {
+        std::mem::take(&mut *self.actions.borrow_mut())
+    }
+
+    pub fn close(self, window: &mut Window) {
+        if let Some(cm) = self.confirm_modal {
+            let _ = cm.dismiss(window);
+        }
+        let _ = self.modal.dismiss(window);
+        if let Some(prev) = self.prev_focus
+            && window.is_alive(prev)
+        {
+            window.focus_node(prev, true);
+        }
+    }
+
+    pub fn restore_focus(&self, window: &mut Window) {
+        if let Some(prev) = self.prev_focus
+            && window.is_alive(prev)
+        {
+            window.focus_node(prev, true);
+        }
+    }
+
+    fn sync_banner(
+        &mut self,
+        window: &mut Window,
+        is_entitled: bool,
+        quota_full: bool,
+        lang: &LanguageState,
+        theme: &Theme,
+    ) {
+        let mut show_cta = false;
+        let banner_spec: Option<(AlertTone, SmolStr, Option<SmolStr>)> = if let Some(err) =
+            &self.error
+        {
+            show_cta = matches!(
+                err,
+                DialogError::QuotaFull { .. }
+                    | DialogError::Service(kytrix_model::error::KytrixError::EntitlementRequired)
+            );
+            Some((AlertTone::Danger, err.localized_message(lang), err.detail()))
+        } else if !is_entitled {
+            show_cta = true;
+            Some((
+                AlertTone::Warning,
+                lang.text("widget.x_feed.entitlement_required"),
+                None,
+            ))
+        } else if self.page == DialogPage::Add && quota_full {
+            show_cta = true;
+            Some((
+                AlertTone::Warning,
+                lang.text("widget.x_feed.quota_exceeded"),
+                None,
+            ))
+        } else if let Some(notice) = &self.notice {
+            match notice {
+                DialogNotice::Added => Some((
+                    AlertTone::Success,
+                    lang.text("widget.x_feed.add_success"),
+                    None,
+                )),
+                DialogNotice::Error(err) => {
+                    show_cta = matches!(
+                        err,
+                        DialogError::QuotaFull { .. }
+                            | DialogError::Service(
+                                kytrix_model::error::KytrixError::EntitlementRequired
+                            )
+                    );
+                    Some((AlertTone::Danger, err.localized_message(lang), err.detail()))
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Some((tone, msg, detail)) = banner_spec {
+            let _ = window.set_layout_style(
+                self.alert_wrap,
+                col_g(theme.spacing.xs.0).width_percent(1.0),
+            );
+            self.alert_banner
+                .set_content(window, tone, msg, detail, theme);
+            let cta_lay = if show_cta {
+                ls().flex_shrink(0.0)
+            } else {
+                ls().display_none()
+            };
+            let _ = window.set_layout_style(self.view_plans_slot, cta_lay);
+        } else {
+            let _ = window.set_layout_style(self.alert_wrap, ls().display_none());
+            let _ = window.set_layout_style(self.view_plans_slot, ls().display_none());
+        }
+    }
+
+    fn rebuild_row_models(
+        &mut self,
+        selections: &[kytrix_model::domains::XSelection],
+        hints: &AHashMap<u64, SmolStr>,
+        quota_full: bool,
+        lang: &LanguageState,
+    ) {
+        self.row_models.clear();
+        match self.page {
+            DialogPage::Monitored => {
+                let filter = self.monitored_filter.as_str();
+                for sel in selections {
+                    if !selection_matches_filter(sel, hints, filter) {
+                        continue;
+                    }
+                    let uname: SmolStr = selection_username(sel, hints).unwrap_or("").into();
+                    let dname: SmolStr = sel
+                        .profile
+                        .as_ref()
+                        .map(|p| p.display_name.clone())
+                        .unwrap_or_default();
+                    let avatar_url = sel
+                        .profile
+                        .as_ref()
+                        .filter(|p| !p.avatar_url.is_empty())
+                        .map(|p| p.avatar_url.clone());
+                    let verified = sel.profile.as_ref().is_some_and(|p| p.verified);
+                    let description: SmolStr = sel
+                        .profile
+                        .as_ref()
+                        .map(|p| p.description.clone())
+                        .unwrap_or_default();
+                    let stats = sel
+                        .profile
+                        .as_ref()
+                        .map(|p| format_followers_following(p, lang))
+                        .unwrap_or_default();
+                    let status_label = selection_status_label(sel.status, lang);
+                    let status_tone = match sel.status {
+                        kytrix_model::domains::XSelectionStatus::Active => BadgeTone::Success,
+                        kytrix_model::domains::XSelectionStatus::Pending => BadgeTone::Warning,
+                        kytrix_model::domains::XSelectionStatus::Paused => BadgeTone::Neutral,
+                    };
+                    self.row_models.push(DialogRowModel::Monitored {
+                        x_user_id: sel.x_user_id,
+                        display_name: dname,
+                        username: uname,
+                        avatar_url,
+                        verified,
+                        status_label,
+                        status_tone,
+                        description,
+                        stats,
+                    });
+                }
+            }
+            DialogPage::Add => {
+                for item in &self.search_results {
+                    let already_monitored =
+                        selections.iter().any(|s| s.x_user_id == item.x_user_id);
+                    let stats = format_followers_following(item, lang);
+                    self.row_models.push(DialogRowModel::SearchResult {
+                        item: item.clone(),
+                        already_monitored,
+                        quota_full,
+                        stats,
+                    });
+                }
+            }
+        }
     }
 }
 
-fn render_centered_loading(ctx: &mut UiContext<'_>, parent: NodeId, message: SmolStr) {
-    let box_node = ctx.mount_box(
-        parent,
-        LayoutStyle::default()
-            .column()
-            .fill()
-            .align_center()
-            .justify_center()
-            .gap(px(0.0), px(8.0)),
-        VisualStyle::default(),
-    );
-    BrandLoader::new(px(32.0)).mount(ctx, box_node);
-    ctx.mount_text(
-        box_node,
-        message,
-        TextRole::Meta,
-        ctx.theme.palette.text_muted,
-        LayoutStyle::default(),
-    );
+fn resolve_quota_and_entitlement(
+    entitlements: Option<&EntitlementSnapshot>,
+    session_quota: Option<u32>,
+) -> (u32, bool) {
+    match entitlements {
+        Some(snap) => {
+            let limit = session_quota.unwrap_or(snap.quota);
+            (limit, snap.quota > 0)
+        }
+        None => (
+            session_quota.unwrap_or(0),
+            session_quota.is_none_or(|q| q > 0),
+        ),
+    }
 }
 
-fn render_retry_empty_state(
-    ctx: &mut UiContext<'_>,
-    parent: NodeId,
-    title: SmolStr,
-    description: SmolStr,
-    action: UiAction,
-    state: &DialogRenderContext<'_>,
-) {
-    let failed_box = ctx.mount_box(
-        parent,
-        LayoutStyle::default()
-            .column()
-            .fill()
-            .align_center()
-            .justify_center()
-            .gap(px(0.0), px(8.0))
-            .padding(LogicalEdges::all(px(10.0))),
-        VisualStyle::default(),
-    );
-    EmptyState::new(title)
-        .description(description)
-        .icon(Some(IconName::AlertTriangle))
-        .mount(ctx, failed_box);
-    let queue = Rc::clone(state.actions);
-    let wake = state.dispatcher.clone();
-    Button::new(state.lang.text("common.retry"))
-        .tone(ButtonTone::Default)
-        .size(ControlSize::Sm)
-        .mount_with(ctx, failed_box, move || {
-            queue.borrow_mut().push(action.clone());
-            wake.wake();
-        });
-}
-
-fn root_window_size(ctx: &UiContext<'_>) -> (f32, f32) {
-    let vp = ctx.window.viewport();
-    (vp.width.value().max(360.0), vp.height.value().max(260.0))
+fn initials_of(name: &str) -> SmolStr {
+    let mut out = String::with_capacity(4);
+    if let Some(c1) = name.trim().chars().next() {
+        for uc in c1.to_uppercase() {
+            out.push(uc);
+        }
+    }
+    if let Some(c2) = name
+        .split_whitespace()
+        .nth(1)
+        .and_then(|w| w.chars().next())
+    {
+        for uc in c2.to_uppercase() {
+            out.push(uc);
+        }
+    }
+    if out.is_empty() {
+        SmolStr::new_static("X")
+    } else {
+        out.into()
+    }
 }

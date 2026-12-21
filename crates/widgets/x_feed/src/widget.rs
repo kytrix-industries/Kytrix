@@ -1,20 +1,19 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::sync::Arc;
 
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
+use data_core::download::{LocalTranslationService, LocalTranslationStatus};
 use i18n::locale::Locale;
 use kytrix_model::{
-    domains::{XFeedEvent, XUserProfile},
-    error::MutationOutcome,
+    domains::XSelectionStatus,
+    error::{KytrixError, MutationOutcome},
     ports::{KytrixDataSource, MediaStore},
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    controls::virtual_list::VirtualListHandle,
+    controls::feedback::{ToastItem, ToastTone},
     kit::icon::IconName,
-    math::{LogicalSize, px},
-    text::shaper::TextShaper,
-    tree::NodeId,
+    theme::Theme,
 };
 use widget::{
     contract::{Widget, WidgetContext, WidgetInit},
@@ -23,637 +22,890 @@ use widget::{
     identity::WidgetId,
     persistence::WidgetConfig,
     services::LanguageState,
-    status::WidgetStatusState,
+    status::{LocalizedText, NoticeSpec, WidgetStatusState},
 };
 
 use crate::{
-    config::XFeedConfig,
-    dialog::{DialogRenderContext, ManageAccountsDialog},
-    model::{
-        DialogError, DialogNotice, MediaEntry, SelectionData, TweetFeed, XFeedError, XFeedWarm,
-        empty_accounts_notice, logged_out_notice, push_plausible_url, retain_unnamed_hints,
-        valid_search_query,
+    alerts::{AlertCandidate, AlertEngine},
+    clock::{SystemXFeedClock, XFeedClock},
+    config::{ContentFilterMask, TimeDisplayMode, XFeedConfig},
+    dialog::{DialogAction, ManageAccountsDialog},
+    engine::{
+        CompiledFilter, DialogError, DialogNotice, DialogPage, SelectionData, XFeedEngine,
+        XFeedError, XFeedWarm, is_safe_http_url, measure_row_height, retain_unnamed_hints,
+        tweet_url,
     },
-    service::{EntitlementSnapshot, MediaUpdate, TimelineEvent, XRpcOutput, XRpcSlot, XService},
-    ui::{
-        DEFAULT_FEED_VIEWPORT_HEIGHT_PX, DEFAULT_FEED_VIEWPORT_WIDTH_PX, FeedRenderState,
-        ToolbarRenderState, UiAction, UiActionQueue, build_feed_virtual_model,
-        clear_children_and_layout_cache, estimate_tweet_row_height, render_feed, render_toolbar,
+    flash::XFeedFlashTracker,
+    lightbox::{LightboxAction, MediaLightbox},
+    media::{MediaCache, MediaEntry, plausible_media_url},
+    service::{
+        EntitlementSnapshot, MediaUpdate, TimelineEvent, TranslationRequest, TranslationUpdate,
+        XRpcOutput, XService,
+    },
+    sound::X_FEED_SOUND_CUES,
+    translate::{TranslationCache, needs_translation, target_language_for_locale},
+    view::{
+        popovers::{HoverCardTarget, PopoverAction},
+        root::{EmptyNoticeKind, ListSyncArgs, ViewAction, XFeedView},
+        slot_pool::SlotAction,
+        toolbar::ToolbarAction,
     },
 };
 
+pub const WIDGET_ID: WidgetId = WidgetId::new_static("kytrix.x_feed");
+const FROZEN_SCROLL_EPSILON_PX: f32 = 2.0;
+
 pub struct XFeedWidget {
-    body_slot: NodeId,
-    header_slot: NodeId,
-    source: Option<Arc<dyn KytrixDataSource>>,
-    media_store: Option<Arc<dyn MediaStore>>,
+    config: XFeedConfig,
+    search_query: SmolStr,
+    engine: XFeedEngine,
+    filter: CompiledFilter,
+    media_cache: MediaCache,
+    translations: TranslationCache,
+    alerts: AlertEngine,
+    flash: XFeedFlashTracker,
     service: Option<XService>,
-    actions: UiActionQueue,
-    shaper: Option<TextShaper>,
+    source: Option<Arc<dyn KytrixDataSource>>,
+    clock: Arc<dyn XFeedClock>,
+    view: XFeedView,
+    manage_dialog: Option<ManageAccountsDialog>,
+    lightbox: Option<MediaLightbox>,
     account_id: Option<SmolStr>,
     last_account_gen: u64,
+    selections: Option<SelectionData>,
+    username_hints: AHashMap<u64, SmolStr>,
+    entitlements: Option<EntitlementSnapshot>,
+    session_quota: Option<u32>,
+    translator_availability: LocalTranslationStatus,
+    paused: bool,
+    subscribed: bool,
+    error: Option<XFeedError>,
     last_language: Locale,
     last_time_zone: UtcOffset,
-    last_viewport: LogicalSize,
-    selections: Option<SelectionData>,
-    hints: AHashMap<u64, SmolStr>,
-    session_quota: Option<u32>,
-    feed: TweetFeed,
-    media: AHashMap<SmolStr, MediaEntry>,
-    flash_tweet_id: Option<u64>,
-    scroll_y: f32,
-    list_handle: Option<VirtualListHandle>,
-    viewport_width: f32,
-    viewport_height: f32,
-    stream_active: bool,
-    history_loaded: bool,
-    warm_restored: bool,
-    fetching_selections: bool,
-    searching_users: bool,
-    mutating_selections: bool,
-    error: Option<XFeedError>,
-    error_from_selections: bool,
-    dialog_load_error: Option<DialogError>,
-    search_results: Option<Arc<[XUserProfile]>>,
-    search_error: Option<DialogError>,
-    dialog: Option<ManageAccountsDialog>,
-    toolbar_dirty: bool,
-    body_dirty: bool,
+    last_measure_width: f32,
+    last_1hz_sec: i64,
+    heights_dirty: bool,
+    list_rebind_dirty: bool,
     status_dirty: bool,
 }
 
 impl XFeedWidget {
+    pub const fn view(&self) -> &XFeedView {
+        &self.view
+    }
+
+    pub fn view_mut(&mut self) -> &mut XFeedView {
+        &mut self.view
+    }
+
+    pub const fn engine(&self) -> &XFeedEngine {
+        &self.engine
+    }
+
+    pub const fn config_ref(&self) -> &XFeedConfig {
+        &self.config
+    }
+
+    pub const fn manage_dialog(&self) -> Option<&ManageAccountsDialog> {
+        self.manage_dialog.as_ref()
+    }
+
+    pub fn manage_dialog_mut(&mut self) -> Option<&mut ManageAccountsDialog> {
+        self.manage_dialog.as_mut()
+    }
+
+    pub const fn lightbox(&self) -> Option<&MediaLightbox> {
+        self.lightbox.as_ref()
+    }
+
+    pub fn lightbox_mut(&mut self) -> Option<&mut MediaLightbox> {
+        self.lightbox.as_mut()
+    }
+
+    pub const fn selections(&self) -> Option<&SelectionData> {
+        self.selections.as_ref()
+    }
+
+    pub const fn entitlements(&self) -> Option<&EntitlementSnapshot> {
+        self.entitlements.as_ref()
+    }
+
+    pub const fn paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        self.paused || self.view.scroll_y() > FROZEN_SCROLL_EPSILON_PX
+    }
+
+    pub const fn media_cache(&self) -> &MediaCache {
+        &self.media_cache
+    }
+
+    pub const fn translations(&self) -> &TranslationCache {
+        &self.translations
+    }
+
+    pub const fn alerts(&self) -> &AlertEngine {
+        &self.alerts
+    }
+
+    pub const fn flash(&self) -> &XFeedFlashTracker {
+        &self.flash
+    }
+
+    pub fn search_query(&self) -> &str {
+        self.search_query.as_str()
+    }
+
+    pub fn is_relative_clock_active(&mut self) -> bool {
+        self.service
+            .as_mut()
+            .is_some_and(XService::is_relative_clock_active)
+    }
+
+    fn selection_status_for_user(&self, x_user_id: u64) -> Option<XSelectionStatus> {
+        self.selections
+            .as_ref()?
+            .selections()
+            .iter()
+            .find(|s| s.x_user_id == x_user_id)
+            .map(|s| s.status)
+    }
+
+    fn close_transient_ui(&mut self, ctx: &mut WidgetContext<'_>) {
+        if let Some(d) = self.manage_dialog.take() {
+            d.close(ctx.ui.window);
+        }
+        if let Some(lb) = self.lightbox.take() {
+            lb.close(ctx.ui.window);
+        }
+        let _ = self.view.dismiss_popovers(ctx.ui.window, &ctx.ui.theme);
+        self.view
+            .hover_card_mut()
+            .hide(ctx.ui.window, &ctx.ui.theme);
+        self.view.set_modal_open(false);
+    }
+
+    fn current_quota_limit(&self) -> u32 {
+        self.session_quota
+            .or_else(|| self.entitlements.map(|e| e.quota))
+            .unwrap_or(0)
+    }
+
+    fn is_entitled(&self) -> bool {
+        if let Some(ent) = self.entitlements {
+            return ent.quota > 0;
+        }
+        if let Some(q) = self.session_quota {
+            return q > 0;
+        }
+        !matches!(self.error, Some(ref e) if e.is_entitlement_required())
+    }
+
     fn ensure_service(&mut self, ctx: &WidgetContext<'_>) -> bool {
         if self.source.is_none() {
             self.source = ctx.host.service::<dyn KytrixDataSource>();
         }
-        if self.media_store.is_none()
-            && let Some(store) = ctx.host.service::<dyn MediaStore>()
-        {
-            if let Some(service) = self.service.as_mut() {
-                service.set_media_store(Arc::clone(&store));
-            }
-            self.media_store = Some(store);
-        }
         if self.service.is_none()
             && let Some(source) = &self.source
         {
-            self.service = Some(XService::new(
+            let media_store = ctx.host.service::<dyn MediaStore>();
+            let mut svc = XService::new(
                 Arc::clone(source),
-                self.media_store.clone(),
+                media_store,
                 ctx.host.runtime.clone(),
                 ctx.host.dispatcher.clone(),
-            ));
+            );
+            svc.set_translator(ctx.host.service::<dyn LocalTranslationService>());
+            self.translator_availability = svc.current_translator_availability();
+            self.service = Some(svc);
         }
         self.service.is_some()
     }
 
-    fn effective_limit(&self) -> Option<usize> {
-        self.session_quota.map(|limit| limit as usize)
-    }
-
-    fn apply_entitlements(&mut self, snapshot: Option<EntitlementSnapshot>) {
-        let Some(snapshot) = snapshot else {
-            return;
-        };
-        let next = Some(snapshot.quota);
-        if self.session_quota != next {
-            self.session_quota = next;
-            self.toolbar_dirty = true;
-            if let Some(dialog) = self.dialog.as_mut() {
-                dialog.mark_body_dirty();
+    fn sync_optional_services(&mut self, ctx: &WidgetContext<'_>) {
+        if let Some(svc) = self.service.as_mut() {
+            if let Some(ms) = ctx.host.service::<dyn MediaStore>() {
+                svc.set_media_store(ms);
             }
+            let tr = ctx.host.service::<dyn LocalTranslationService>();
+            svc.set_translator(tr);
+            self.translator_availability = svc.current_translator_availability();
+            svc.start_translator_watch();
         }
-    }
-
-    fn set_selections(&mut self, data: Option<SelectionData>) {
-        if let Some(sel) = data.as_ref() {
-            self.hints = retain_unnamed_hints(&self.hints, sel.selections());
-        } else {
-            self.hints.clear();
-        }
-        self.selections = data;
-        self.ensure_media_requests();
-        self.toolbar_dirty = true;
-        self.body_dirty = true;
-        self.status_dirty = true;
-        if let Some(dialog) = self.dialog.as_mut() {
-            dialog.mark_body_dirty();
-        }
-    }
-
-    fn ensure_media_requests(&mut self) {
-        let Some(service) = self.service.as_mut() else {
-            return;
-        };
-        let mut urls = self.feed.media_urls();
-        let mut seen: AHashSet<SmolStr> = urls.iter().cloned().collect();
-        if let Some(selections) = self.selections.as_ref() {
-            for selection in selections.selections() {
-                if let Some(profile) = selection.profile.as_ref() {
-                    push_plausible_url(profile.avatar_url.as_str(), &mut urls, &mut seen);
-                }
-            }
-        }
-        if let Some(results) = self.search_results.as_ref() {
-            for profile in results.iter() {
-                push_plausible_url(profile.avatar_url.as_str(), &mut urls, &mut seen);
-            }
-        }
-        for url in urls {
-            if !self.media.contains_key(&url) {
-                let entry = if service.request_media(url.clone()) {
-                    MediaEntry::Loading
-                } else {
-                    MediaEntry::Failed
-                };
-                self.media.insert(url, entry);
-            }
-        }
-    }
-
-    fn current_status(&self, lang: &LanguageState) -> (WidgetStatusState, bool) {
-        if self.account_id.is_none() {
-            return (WidgetStatusState::Waiting(logged_out_notice(lang)), false);
-        }
-        if let Some(error) = &self.error {
-            let has_content = !error.is_entitlement_required() && !self.feed.is_empty();
-            return (
-                WidgetStatusState::Failed(error.to_failure_spec(lang)),
-                has_content,
-            );
-        }
-        if self.warm_restored || !self.feed.is_empty() {
-            return (WidgetStatusState::Ready, true);
-        }
-        if let Some(data) = &self.selections {
-            if data.is_empty() {
-                return (WidgetStatusState::Waiting(empty_accounts_notice()), false);
-            }
-            if self.stream_active || self.history_loaded {
-                return (WidgetStatusState::Ready, true);
-            }
-        } else if self.history_loaded && self.stream_active && !self.fetching_selections {
-            return (WidgetStatusState::Ready, true);
-        }
-        (WidgetStatusState::Connecting, false)
-    }
-
-    fn measured_feed_viewport(&self, ctx: &WidgetContext<'_>) -> (f32, f32) {
-        if let Some(geom) = ctx.ui.window.node_geometry(self.body_slot) {
-            let w = geom.world_rect.size.width.value();
-            let h = geom.world_rect.size.height.value();
-            if w > 40.0 && h > 24.0 {
-                return (w, h);
-            }
-        }
-        let est_w = (ctx.ui.window.viewport().width.value() - 16.0).max(240.0);
-        let est_h = (ctx.ui.window.viewport().height.value() - 48.0).max(160.0);
-        (
-            if est_w > 40.0 {
-                est_w
-            } else {
-                DEFAULT_FEED_VIEWPORT_WIDTH_PX
-            },
-            if est_h > 24.0 {
-                est_h
-            } else {
-                DEFAULT_FEED_VIEWPORT_HEIGHT_PX
-            },
-        )
     }
 
     fn clear_account_data(&mut self, ctx: &mut WidgetContext<'_>) {
-        if let Some(mut dialog) = self.dialog.take() {
-            dialog.close(&mut ctx.ui);
-        }
+        self.close_transient_ui(ctx);
+        self.engine.clear();
+        self.media_cache.clear();
+        self.translations.clear();
+        self.alerts.reset_all();
+        self.flash.clear();
         self.selections = None;
-        self.hints.clear();
+        self.username_hints.clear();
+        self.entitlements = None;
         self.session_quota = None;
-        self.feed.clear();
-        self.media.clear();
-        self.flash_tweet_id = None;
-        self.scroll_y = 0.0;
-        self.stream_active = false;
-        self.history_loaded = false;
-        self.warm_restored = false;
-        self.fetching_selections = false;
-        self.searching_users = false;
-        self.mutating_selections = false;
-        self.error = None;
-        self.error_from_selections = false;
-        self.dialog_load_error = None;
-        self.search_results = None;
-        self.search_error = None;
-        self.toolbar_dirty = true;
-        self.body_dirty = true;
-        self.status_dirty = true;
+        self.subscribed = false;
+        self.view.set_scroll_y(0.0);
+        self.view.set_selected_row_idx(None);
+        self.heights_dirty = true;
+        self.list_rebind_dirty = true;
     }
 
-    fn start_for_current_account(&mut self, ctx: &mut WidgetContext<'_>, preserve_warm: bool) {
-        if let Some(service) = self.service.as_mut() {
-            service.stop_all();
+    fn start_for_current_account(&mut self, ctx: &mut WidgetContext<'_>, keep_existing: bool) {
+        if let Some(svc) = self.service.as_mut() {
+            svc.stop_all();
         }
         self.error = None;
-        self.error_from_selections = false;
-        self.dialog_load_error = None;
-        self.search_error = None;
-        self.stream_active = false;
-        self.history_loaded = false;
-        self.fetching_selections = false;
-        self.searching_users = false;
-        self.mutating_selections = false;
-        self.flash_tweet_id = None;
+        self.subscribed = false;
 
         if self.account_id.is_none() {
             self.clear_account_data(ctx);
-            return;
-        }
-
-        if !preserve_warm {
-            self.warm_restored = false;
-            self.selections = None;
-            self.hints.clear();
-            self.feed.clear();
-            self.media.clear();
-            self.search_results = None;
-            self.scroll_y = 0.0;
-        } else {
-            self.media.clear();
-        }
-
-        if !self.ensure_service(ctx) {
-            self.error = Some(XFeedError::Unavailable);
-            self.toolbar_dirty = true;
-            self.body_dirty = true;
             self.status_dirty = true;
             return;
         }
 
-        let initial_entitlements = if let Some(service) = self.service.as_mut() {
-            service.start_entitlements_watch();
-            let snapshot = service.current_entitlements();
-            service.start_timeline();
-            snapshot
+        if !keep_existing {
+            self.clear_account_data(ctx);
+        }
+
+        if !self.ensure_service(ctx) {
+            self.error = Some(XFeedError::Unavailable);
+            self.status_dirty = true;
+            return;
+        }
+        self.sync_optional_services(ctx);
+
+        let ent = if let Some(svc) = self.service.as_mut() {
+            svc.start_entitlements_watch();
+            svc.current_entitlements()
         } else {
             None
         };
-        self.apply_entitlements(initial_entitlements);
-        if preserve_warm {
-            self.ensure_media_requests();
+        if let Some(snapshot) = ent {
+            self.entitlements = Some(snapshot);
+            if snapshot.quota == 0 {
+                self.handle_entitlement_lost(ctx);
+                return;
+            }
         }
 
-        self.toolbar_dirty = true;
-        self.body_dirty = true;
+        if let Some(svc) = self.service.as_mut() {
+            svc.fetch_selections();
+            svc.start_timeline();
+            if let Some(dialog) = self.manage_dialog.as_mut() {
+                dialog.set_loading_selections(true);
+            }
+        }
         self.status_dirty = true;
     }
 
-    fn request_fetch_selections(&mut self) {
-        if self.account_id.is_none() || self.fetching_selections || self.mutating_selections {
+    fn handle_entitlement_lost(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.close_transient_ui(ctx);
+        if let Some(svc) = self.service.as_mut() {
+            svc.stop_timeline();
+            svc.stop_media();
+            svc.cancel_selections_fetch();
+            svc.cancel_translations();
+        }
+        self.engine.clear();
+        self.media_cache.clear();
+        self.translations.clear();
+        self.alerts.reset_all();
+        self.flash.clear();
+        self.selections = None;
+        self.subscribed = false;
+        self.error = Some(XFeedError::Service(KytrixError::EntitlementRequired));
+        self.heights_dirty = true;
+        self.list_rebind_dirty = true;
+        self.status_dirty = true;
+    }
+
+    fn recompute_heights(&mut self, ctx: &WidgetContext<'_>) {
+        let (vp_w, _) = self.view.viewport_size(ctx.ui.window);
+        let width = if vp_w > 0.0 { vp_w } else { 420.0 };
+        self.last_measure_width = width;
+        self.engine.height_table.rebuild_heights(
+            &self.engine.visible_rows,
+            &self.engine.posts_by_id,
+            width,
+            self.config.layout_mode,
+            self.config.media_display,
+            &self.translations,
+            self.view.shaper_mut(),
+            &ctx.ui.theme,
+        );
+        self.heights_dirty = false;
+        self.list_rebind_dirty = true;
+    }
+
+    fn request_active_media(&mut self) {
+        let active = self
+            .engine
+            .active_media_urls(self.selections.as_ref(), None);
+        self.media_cache.retain_referenced(&active);
+        let Some(svc) = self.service.as_mut() else {
             return;
-        }
-        self.dialog_load_error = None;
-        if let Some(service) = self.service.as_mut() {
-            self.fetching_selections = true;
-            service.fetch_selections();
-        }
-        if let Some(dialog) = self.dialog.as_mut() {
-            dialog.mark_body_dirty();
+        };
+        for url in active {
+            if self.media_cache.get(url.as_str()).is_none() && svc.request_media(url.clone()) {
+                self.media_cache.insert(url, MediaEntry::Loading);
+            }
         }
     }
 
-    fn submit_search(&mut self) {
-        if self.account_id.is_none() || self.searching_users || self.mutating_selections {
-            return;
-        }
-        let Some(raw_query) = self.dialog.as_ref().map(|d| d.search_query().clone()) else {
-            return;
-        };
-        if !valid_search_query(raw_query.as_str()) {
-            if let Some(dialog) = self.dialog.as_mut() {
-                dialog.set_notice(Some(DialogNotice::Error(DialogError::InvalidSearchQuery)));
-            }
-            return;
-        }
-        let Some(service) = self.service.as_mut() else {
-            if let Some(dialog) = self.dialog.as_mut() {
-                dialog.set_notice(Some(DialogNotice::Error(DialogError::StreamUnavailable)));
-            }
-            return;
-        };
-        self.searching_users = true;
-        self.search_error = None;
-        if let Some(dialog) = self.dialog.as_mut() {
-            dialog.set_notice(None);
-            dialog.mark_body_dirty();
-        }
-        let trimmed = SmolStr::new(raw_query.trim());
-        service.search_users(trimmed);
-    }
-
-    fn submit_add_account(&mut self, x_user_id: u64, username: SmolStr) {
-        if self.account_id.is_none() || self.fetching_selections || self.mutating_selections {
-            return;
-        }
-        let Some(selections) = self.selections.as_ref() else {
-            if let Some(dialog) = self.dialog.as_mut() {
-                dialog.set_notice(Some(DialogNotice::Error(DialogError::StreamUnavailable)));
-            }
-            return;
-        };
-        if selections.contains_user_id(x_user_id)
-            || selections.contains_username(username.as_str(), &self.hints)
+    fn queue_auto_translations(&mut self) {
+        if !self.config.auto_translate
+            || self.translator_availability != LocalTranslationStatus::Ready
         {
-            if let Some(dialog) = self.dialog.as_mut() {
-                dialog.set_notice(Some(DialogNotice::Error(DialogError::AlreadyMonitored)));
-            }
             return;
         }
-        if let Some(limit) = self.effective_limit()
-            && selections.len() >= limit
-        {
-            let current = selections.len();
-            if let Some(dialog) = self.dialog.as_mut() {
-                dialog.set_notice(Some(DialogNotice::Error(DialogError::QuotaFull {
-                    current,
-                    limit,
-                })));
-            }
-            return;
-        }
-        let Some(service) = self.service.as_mut() else {
-            if let Some(dialog) = self.dialog.as_mut() {
-                dialog.set_notice(Some(DialogNotice::Error(DialogError::StreamUnavailable)));
-            }
-            return;
-        };
-        self.mutating_selections = true;
-        if let Some(dialog) = self.dialog.as_mut() {
-            dialog.set_notice(None);
-            dialog.mark_body_dirty();
-        }
-        service.add_selection(x_user_id, username);
-    }
-
-    fn submit_delete_account(&mut self, x_user_id: u64) {
-        if self.account_id.is_none() || self.fetching_selections || self.mutating_selections {
-            return;
-        }
-        let Some(service) = self.service.as_mut() else {
-            if let Some(dialog) = self.dialog.as_mut() {
-                dialog.set_notice(Some(DialogNotice::Error(DialogError::StreamUnavailable)));
-            }
-            return;
-        };
-        self.mutating_selections = true;
-        if let Some(dialog) = self.dialog.as_mut() {
-            dialog.set_notice(None);
-            dialog.mark_body_dirty();
-        }
-        service.delete_selection(x_user_id);
-    }
-
-    fn drain_service_updates(&mut self) {
-        let (entitlements, stream_events, rpc_results, media_updates) = {
-            let Some(service) = self.service.as_mut() else {
-                return;
+        let target_lang = target_language_for_locale(self.last_language);
+        let rows_count = self.engine.visible_rows.len().min(32);
+        for idx in 0..rows_count {
+            let tid = self.engine.visible_rows[idx].tweet_id;
+            let Some(tweet) = self.engine.post(tid).cloned() else {
+                continue;
             };
-            (
-                service.drain_entitlements(),
-                service.drain_stream_events(),
-                service.drain_rpc_results(),
-                service.drain_media_updates(),
-            )
-        };
+            let (displayed, _) = tweet.raw.displayed();
+            let main_txt = displayed.text.text.as_str();
+            let quote_txt = displayed.quoted().map(|q| q.text.text.as_str());
+            let need = needs_translation(main_txt, target_lang)
+                || quote_txt.is_some_and(|q| needs_translation(q, target_lang));
+            if !need {
+                continue;
+            }
+            if self
+                .translations
+                .peek_current(tweet.primary_post_id)
+                .is_some()
+            {
+                continue;
+            }
+            let req = TranslationRequest {
+                tweet_id: tweet.primary_post_id,
+                target_lang: SmolStr::new_static(target_lang),
+                main_text: main_txt.to_string(),
+                quote_text: quote_txt.map(str::to_string),
+                manual: false,
+            };
+            if self
+                .service
+                .as_mut()
+                .is_some_and(|svc| svc.request_translation(req))
+            {
+                self.translations
+                    .mark_loading(tweet.primary_post_id, target_lang);
+            }
+        }
+    }
 
-        for snapshot in entitlements {
-            self.apply_entitlements(snapshot);
+    fn request_manual_translation(&mut self, tweet_id: u64, theme: &Theme) {
+        let Some(tweet) = self.engine.post(tweet_id).cloned() else {
+            return;
+        };
+        let target_lang = target_language_for_locale(self.last_language);
+        if let Some(entry) = self.translations.peek_current(tweet.primary_post_id)
+            && matches!(
+                entry.status,
+                crate::translate::TranslationStatus::Ready { .. }
+            )
+        {
+            self.translations.toggle_collapsed(tweet.primary_post_id);
+            self.update_single_tweet_height_for_id(tweet.outer_post_id, theme);
+            return;
+        }
+        let (displayed, _) = tweet.raw.displayed();
+        let req = TranslationRequest {
+            tweet_id: tweet.primary_post_id,
+            target_lang: SmolStr::new_static(target_lang),
+            main_text: displayed.text.text.to_string(),
+            quote_text: displayed.quoted().map(|q| q.text.text.to_string()),
+            manual: true,
+        };
+        if self
+            .service
+            .as_mut()
+            .is_some_and(|svc| svc.request_translation(req))
+        {
+            self.translations
+                .mark_loading(tweet.primary_post_id, target_lang);
+            self.list_rebind_dirty = true;
+        }
+    }
+
+    fn update_single_tweet_height_for_id(&mut self, outer_post_id: u64, theme: &Theme) {
+        let Some(row_idx) = self
+            .engine
+            .visible_rows
+            .iter()
+            .position(|r| r.tweet_id == outer_post_id)
+        else {
+            return;
+        };
+        let is_priority = self.engine.visible_rows[row_idx].match_info.is_priority();
+        let Some(tweet) = self.engine.post(outer_post_id) else {
+            return;
+        };
+        let width = if self.last_measure_width > 0.0 {
+            self.last_measure_width
+        } else {
+            420.0
+        };
+        let translation = self.translations.peek_current(tweet.primary_post_id);
+        let new_h = measure_row_height(
+            tweet,
+            width,
+            is_priority,
+            self.config.layout_mode,
+            self.config.media_display,
+            translation,
+            self.view.shaper_mut(),
+            theme,
+        );
+        let delta = self
+            .engine
+            .height_table
+            .update_single_row_height(row_idx, new_h);
+        if delta.abs() > 0.01 {
+            let cur_scroll = self.view.scroll_y();
+            let row_top = self
+                .engine
+                .height_table
+                .row_offsets
+                .get(row_idx)
+                .copied()
+                .unwrap_or(0.0);
+            if row_top < cur_scroll && cur_scroll > 0.0 {
+                self.view.set_scroll_y((cur_scroll + delta).max(0.0));
+            }
+        }
+        self.list_rebind_dirty = true;
+    }
+
+    fn apply_translation_update(&mut self, upd: TranslationUpdate, ctx: &WidgetContext<'_>) {
+        let (primary_id, changed) = match upd {
+            TranslationUpdate::Started {
+                tweet_id,
+                target_lang,
+            } => (
+                tweet_id,
+                self.translations
+                    .mark_loading(tweet_id, target_lang.as_str()),
+            ),
+            TranslationUpdate::Ready {
+                tweet_id,
+                target_lang,
+                main,
+                quote,
+            } => (
+                tweet_id,
+                self.translations
+                    .finish_ready(tweet_id, target_lang.as_str(), main, quote),
+            ),
+            TranslationUpdate::Failed {
+                tweet_id,
+                target_lang,
+                reason,
+            } => (
+                tweet_id,
+                self.translations
+                    .finish_failed(tweet_id, target_lang.as_str(), reason),
+            ),
+        };
+        if !changed {
+            return;
+        }
+        let matching_rows: Vec<usize> = self
+            .engine
+            .visible_rows
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, r)| {
+                self.engine
+                    .post(r.tweet_id)
+                    .is_some_and(|t| t.primary_post_id == primary_id)
+                    .then_some(idx)
+            })
+            .collect();
+        let width = if self.last_measure_width > 0.0 {
+            self.last_measure_width
+        } else {
+            420.0
+        };
+        for row_idx in matching_rows {
+            let cur_scroll = self.view.scroll_y();
+            let tid = self.engine.visible_rows[row_idx].tweet_id;
+            let is_priority = self.engine.visible_rows[row_idx].match_info.is_priority();
+            let Some(tweet) = self.engine.post(tid) else {
+                continue;
+            };
+            let translation = self.translations.peek_current(tweet.primary_post_id);
+            let new_h = measure_row_height(
+                tweet,
+                width,
+                is_priority,
+                self.config.layout_mode,
+                self.config.media_display,
+                translation,
+                self.view.shaper_mut(),
+                &ctx.ui.theme,
+            );
+            let row_top = self
+                .engine
+                .height_table
+                .row_offsets
+                .get(row_idx)
+                .copied()
+                .unwrap_or(0.0);
+            let delta = self
+                .engine
+                .height_table
+                .update_single_row_height(row_idx, new_h);
+            if delta.abs() > 0.01 && row_top < cur_scroll && cur_scroll > 0.0 {
+                self.view.set_scroll_y((cur_scroll + delta).max(0.0));
+            }
+        }
+        self.list_rebind_dirty = true;
+    }
+
+    fn process_live_alerts(
+        &mut self,
+        inserted: &[(u64, crate::engine::TweetMatchInfo)],
+        ctx: &WidgetContext<'_>,
+    ) {
+        if inserted.is_empty() {
+            return;
+        }
+        let now_ms = self.clock.now_ms().as_i64();
+        let mut candidates = Vec::with_capacity(inserted.len());
+        for &(tid, info) in inserted {
+            if let Some(tweet) = self.engine.post(tid) {
+                let author_handle = self
+                    .engine
+                    .profiles
+                    .get(&tweet.primary_user_id)
+                    .map(|a| a.username.clone())
+                    .or_else(|| {
+                        self.selections.as_ref().and_then(|sel| {
+                            sel.selections()
+                                .iter()
+                                .find(|s| s.x_user_id == tweet.primary_user_id)
+                                .and_then(|s| s.profile.as_ref().map(|p| p.username.clone()))
+                        })
+                    })
+                    .unwrap_or_else(|| self.engine.author(tweet.primary_user_id).username);
+                candidates.push(AlertCandidate {
+                    post_id: tweet.outer_post_id,
+                    author_handle,
+                    is_vip: info.is_vip,
+                    has_keyword_hit: info.has_keyword_hit,
+                });
+            }
+        }
+        let out = self.alerts.evaluate_live(
+            &candidates,
+            &self.config.alerts,
+            now_ms,
+            ctx.host.language.translate(),
+        );
+        if let Some(toast) = out.toast {
+            ctx.push_toast(toast);
+        }
+        if let Some(tone) = out.chime
+            && let Some(audio) = ctx.host.audio()
+        {
+            audio.play_cue(tone.cue_id().as_str());
+        }
+    }
+
+    fn drain_async_inputs(&mut self, ctx: &mut WidgetContext<'_>) {
+        let mut got_entitlements = Vec::new();
+        let mut got_timeline = Vec::new();
+        let mut got_rpc = Vec::new();
+        let mut got_media = Vec::new();
+        let mut got_avail = Vec::new();
+        let mut got_translations = Vec::new();
+        let mut got_clock_ticks = 0usize;
+
+        if let Some(svc) = self.service.as_mut() {
+            got_entitlements = svc.drain_entitlements();
+            got_timeline = svc.drain_stream_events();
+            got_rpc = svc.drain_rpc_results();
+            got_media = svc.drain_media_updates();
+            got_avail = svc.drain_availability_updates();
+            got_translations = svc.drain_translation_updates();
+            got_clock_ticks = svc.drain_relative_clock_ticks();
         }
 
-        let mut need_media_scan = false;
+        for maybe_ent in got_entitlements {
+            let prev_quota = self.entitlements.map(|e| e.quota);
+            self.entitlements = maybe_ent;
+            if let Some(ent) = maybe_ent {
+                if ent.quota == 0 {
+                    self.handle_entitlement_lost(ctx);
+                } else if prev_quota == Some(0)
+                    || matches!(self.error, Some(ref e) if e.is_entitlement_required())
+                {
+                    self.start_for_current_account(ctx, false);
+                }
+            }
+        }
 
-        for event in stream_events {
-            match event {
+        let is_frozen = self.is_frozen();
+        let now_s = ctx.ui.window.clock_s();
+        let reduce_motion = ctx.ui.theme.config.reduce_motion || ctx.ui.window.reduce_motion();
+        let mut live_alert_batch = Vec::new();
+        let mut need_auto_translate = false;
+
+        for ev in got_timeline {
+            match ev {
                 TimelineEvent::Connecting => {
-                    self.stream_active = false;
                     self.status_dirty = true;
-                    if let Some(dialog) = self.dialog.as_mut() {
-                        dialog.mark_body_dirty();
-                    }
                 }
                 TimelineEvent::Subscribed => {
-                    if !self.fetching_selections {
-                        self.fetching_selections = true;
-                        self.dialog_load_error = None;
-                        if let Some(service) = self.service.as_mut() {
-                            service.fetch_selections();
-                        }
-                    }
-                    if let Some(dialog) = self.dialog.as_mut() {
-                        dialog.mark_body_dirty();
-                    }
+                    self.subscribed = true;
+                    self.error = None;
+                    self.status_dirty = true;
                 }
                 TimelineEvent::History(batch) => {
-                    self.history_loaded = true;
-                    let changed = self.feed.accept_batch(batch);
-                    if changed {
-                        need_media_scan = true;
-                        self.body_dirty = true;
+                    let outcome = self
+                        .engine
+                        .accept_batch(batch, &self.filter, is_frozen, false);
+                    let mut baseline = Vec::with_capacity(self.engine.all_posts.len());
+                    for t in &self.engine.all_posts {
+                        baseline.push(t.outer_post_id);
+                    }
+                    self.alerts.seed_baseline(baseline);
+                    if outcome.visible_changed || outcome.profiles_changed {
+                        self.heights_dirty = true;
+                        self.request_active_media();
+                        need_auto_translate = true;
                     }
                     self.status_dirty = true;
                 }
                 TimelineEvent::Active => {
-                    self.stream_active = true;
-                    if !self.error_from_selections {
-                        self.error = None;
-                    }
+                    self.subscribed = true;
+                    self.error = None;
                     self.status_dirty = true;
-                    self.body_dirty = true;
-                    if let Some(dialog) = self.dialog.as_mut() {
-                        dialog.mark_body_dirty();
-                    }
                 }
-                TimelineEvent::Event(sub_event) => match sub_event {
-                    XFeedEvent::Profile(profile) => {
-                        let changed = self.feed.upsert_profile(profile);
-                        let pruned = self.feed.prune_profiles();
-                        if changed || pruned {
-                            need_media_scan = true;
-                            self.body_dirty = true;
-                        }
-                    }
-                    XFeedEvent::Post { post, profiles } => {
-                        let post_id = post.content.post_id;
-                        let inserted = self.feed.push(post);
-                        for profile in profiles {
-                            if self.feed.upsert_profile(profile) {
-                                need_media_scan = true;
-                                self.body_dirty = true;
-                            }
-                        }
-                        let _ = self.feed.prune_profiles();
-                        if let Some(inserted_idx) = inserted {
-                            if self.scroll_y > 0.5
-                                && inserted_idx == 0
-                                && let Some(item) = self.feed.get(0)
-                            {
-                                self.scroll_y +=
-                                    estimate_tweet_row_height(item, self.viewport_width);
-                            }
-                            self.flash_tweet_id = Some(post_id);
-                            need_media_scan = true;
-                            self.body_dirty = true;
-                            self.status_dirty = true;
-                        }
-                    }
-                },
-                TimelineEvent::Failed(error) => {
-                    self.stream_active = false;
-                    if error.is_entitlement_required() {
-                        self.feed.clear();
-                        self.selections = None;
-                        self.hints.clear();
-                        self.warm_restored = false;
-                        self.fetching_selections = false;
-                        if let Some(service) = self.service.as_mut() {
-                            service.cancel_selections_fetch();
-                        }
-                    }
-                    self.error = Some(error);
-                    self.error_from_selections = false;
-                    self.toolbar_dirty = true;
-                    self.body_dirty = true;
-                    self.status_dirty = true;
-                    if let Some(dialog) = self.dialog.as_mut() {
-                        dialog.mark_body_dirty();
-                    }
-                }
-            }
-        }
-
-        for completion in rpc_results {
-            match (completion.slot, completion.result) {
-                (XRpcSlot::FetchSelections, XRpcOutput::Selections(result)) => {
-                    self.fetching_selections = false;
-                    match result {
-                        Ok(data) => {
-                            self.dialog_load_error = None;
-                            if self.error_from_selections {
-                                self.error = None;
-                                self.error_from_selections = false;
-                            }
-                            self.set_selections(Some(data));
-                        }
-                        Err(service_err) => {
-                            let dialog_err = DialogError::Service(service_err.clone());
-                            self.dialog_load_error = Some(dialog_err.clone());
-                            if let Some(dialog) = self.dialog.as_mut() {
-                                if self.selections.is_some() {
-                                    dialog.set_notice(Some(DialogNotice::Error(dialog_err)));
-                                } else {
-                                    dialog.mark_body_dirty();
+                TimelineEvent::Event(feed_ev) => {
+                    let outcome = self
+                        .engine
+                        .accept_live_event(feed_ev, &self.filter, is_frozen);
+                    if !outcome.inserted_ids.is_empty() {
+                        if let Some(sel) = self.selections.as_ref() {
+                            for &(tid, _) in &outcome.inserted_ids {
+                                if let Some(uid) = self.engine.post(tid).map(|t| t.primary_user_id)
+                                    && !self.engine.profiles.contains_key(&uid)
+                                    && let Some(p) = sel
+                                        .selections()
+                                        .iter()
+                                        .find(|s| s.x_user_id == uid)
+                                        .and_then(|s| s.profile.clone())
+                                {
+                                    self.engine.upsert_profile(p);
                                 }
                             }
-                            if self.selections.is_none() && self.error.is_none() {
-                                self.error = Some(XFeedError::Service(service_err));
-                                self.error_from_selections = true;
-                                self.status_dirty = true;
+                        }
+                        if !is_frozen {
+                            for &(tid, info) in &outcome.inserted_ids {
+                                self.flash
+                                    .trigger(tid, info.flash_tier(), now_s, reduce_motion);
                             }
                         }
+                        live_alert_batch.extend_from_slice(&outcome.inserted_ids);
+                        self.request_active_media();
+                    }
+                    if outcome.visible_changed || outcome.profiles_changed {
+                        self.heights_dirty = true;
+                        need_auto_translate = true;
                     }
                 }
-                (XRpcSlot::SearchUsers, XRpcOutput::SearchUsers { result, .. }) => {
-                    self.searching_users = false;
-                    match result {
-                        Ok(profiles) => {
-                            self.search_error = None;
-                            self.search_results = Some(profiles);
-                            need_media_scan = true;
-                        }
-                        Err(service_err) => {
-                            self.search_results = None;
-                            self.search_error = Some(DialogError::Service(service_err));
-                        }
-                    }
-                    if let Some(dialog) = self.dialog.as_mut() {
-                        dialog.mark_body_dirty();
+                TimelineEvent::Failed(err) => {
+                    if err.is_entitlement_required() {
+                        self.handle_entitlement_lost(ctx);
+                    } else {
+                        self.error = Some(err);
+                        self.status_dirty = true;
                     }
                 }
-                (
-                    XRpcSlot::MutateSelection,
-                    XRpcOutput::Added {
-                        x_user_id,
-                        username,
-                        outcome,
-                    },
-                ) => {
-                    self.mutating_selections = false;
-                    match outcome {
-                        MutationOutcome::Confirmed(selections) => {
-                            if selections
-                                .iter()
-                                .any(|sel| sel.x_user_id == x_user_id && sel.profile.is_none())
-                            {
-                                self.hints.insert(x_user_id, username);
-                            }
-                            self.set_selections(Some(SelectionData::from_vec(selections)));
-                            if let Some(dialog) = self.dialog.as_mut() {
-                                dialog.set_notice(Some(DialogNotice::Added));
-                            }
-                        }
-                        MutationOutcome::Rejected(service_err) => {
-                            if let Some(dialog) = self.dialog.as_mut() {
-                                dialog.set_notice(Some(DialogNotice::Error(DialogError::Service(
-                                    service_err,
-                                ))));
-                            }
-                        }
-                        MutationOutcome::Unknown(unknown) => {
-                            if let Some(dialog) = self.dialog.as_mut() {
-                                dialog.set_notice(Some(DialogNotice::Error(DialogError::Unknown(
-                                    unknown,
-                                ))));
-                            }
-                        }
-                    }
-                }
-                (XRpcSlot::MutateSelection, XRpcOutput::Deleted { x_user_id, outcome }) => {
-                    self.mutating_selections = false;
-                    match outcome {
-                        MutationOutcome::Confirmed(selections) => {
-                            self.hints.remove(&x_user_id);
-                            self.set_selections(Some(SelectionData::from_vec(selections)));
-                            if let Some(dialog) = self.dialog.as_mut() {
-                                dialog.set_notice(None);
-                            }
-                        }
-                        MutationOutcome::Rejected(service_err) => {
-                            if let Some(dialog) = self.dialog.as_mut() {
-                                dialog.set_notice(Some(DialogNotice::Error(DialogError::Service(
-                                    service_err,
-                                ))));
-                            }
-                        }
-                        MutationOutcome::Unknown(unknown) => {
-                            if let Some(dialog) = self.dialog.as_mut() {
-                                dialog.set_notice(Some(DialogNotice::Error(DialogError::Unknown(
-                                    unknown,
-                                ))));
-                            }
-                        }
-                    }
-                }
-                _ => {}
             }
         }
 
-        let mut media_changed = false;
-        for update in media_updates {
-            match update {
+        if !live_alert_batch.is_empty() {
+            self.process_live_alerts(&live_alert_batch, ctx);
+        }
+        if need_auto_translate {
+            self.queue_auto_translations();
+        }
+
+        for completion in got_rpc {
+            match completion.result {
+                XRpcOutput::Selections(res) => {
+                    if let Some(d) = self.manage_dialog.as_mut() {
+                        d.set_loading_selections(false);
+                    }
+                    match res {
+                        Ok(data) => {
+                            for sel in data.selections() {
+                                if let Some(profile) = sel.profile.clone() {
+                                    self.engine.upsert_profile(profile);
+                                }
+                            }
+                            self.username_hints =
+                                retain_unnamed_hints(&self.username_hints, data.selections());
+                            if self.config.reconcile_selections(data.selections()) {
+                                self.filter = CompiledFilter::from_config(
+                                    &self.config,
+                                    self.search_query.as_str(),
+                                );
+                                self.engine.rebuild_visible(&self.filter);
+                                self.heights_dirty = true;
+                                ctx.mark_config_dirty();
+                            }
+                            self.selections = Some(data);
+                            self.request_active_media();
+                        }
+                        Err(err) => {
+                            if matches!(err, KytrixError::EntitlementRequired) {
+                                self.handle_entitlement_lost(ctx);
+                            } else if let Some(d) = self.manage_dialog.as_mut() {
+                                d.set_error(Some(DialogError::Service(err)));
+                            }
+                        }
+                    }
+                }
+                XRpcOutput::SearchUsers {
+                    search_seq, result, ..
+                } => {
+                    let mapped = match result {
+                        Ok(profiles) => {
+                            if let Some(svc) = self.service.as_mut() {
+                                for p in profiles.iter() {
+                                    if !p.avatar_url.is_empty()
+                                        && plausible_media_url(p.avatar_url.as_str())
+                                        && self.media_cache.get(p.avatar_url.as_str()).is_none()
+                                        && svc.request_media(p.avatar_url.clone())
+                                    {
+                                        self.media_cache
+                                            .insert(p.avatar_url.clone(), MediaEntry::Loading);
+                                    }
+                                }
+                            }
+                            Ok(profiles.to_vec())
+                        }
+                        Err(KytrixError::EntitlementRequired) => {
+                            self.handle_entitlement_lost(ctx);
+                            Err(DialogError::Service(KytrixError::EntitlementRequired))
+                        }
+                        Err(err) => Err(DialogError::Service(err)),
+                    };
+                    if let Some(d) = self.manage_dialog.as_mut() {
+                        d.apply_search_result(search_seq, mapped);
+                    }
+                }
+                XRpcOutput::Added {
+                    x_user_id,
+                    username,
+                    outcome,
+                } => {
+                    if let Some(d) = self.manage_dialog.as_mut() {
+                        d.set_mutating(false);
+                    }
+                    match outcome {
+                        MutationOutcome::Confirmed(selections) => {
+                            if !username.is_empty() {
+                                self.username_hints.insert(x_user_id, username);
+                            }
+                            let data = SelectionData::from_vec(selections);
+                            self.username_hints =
+                                retain_unnamed_hints(&self.username_hints, data.selections());
+                            self.selections = Some(data);
+                            if let Some(d) = self.manage_dialog.as_mut() {
+                                d.set_notice(Some(DialogNotice::Added));
+                            }
+                            if let Some(svc) = self.service.as_mut() {
+                                svc.fetch_posts_for_user(x_user_id);
+                            }
+                            self.request_active_media();
+                        }
+                        MutationOutcome::Rejected(err) => {
+                            if matches!(err, KytrixError::EntitlementRequired) {
+                                self.handle_entitlement_lost(ctx);
+                            } else if let Some(d) = self.manage_dialog.as_mut() {
+                                d.set_error(Some(DialogError::Service(err)));
+                            }
+                        }
+                        MutationOutcome::Unknown(unknown) => {
+                            if let Some(d) = self.manage_dialog.as_mut() {
+                                d.set_error(Some(DialogError::Unknown(unknown)));
+                            }
+                            if let Some(svc) = self.service.as_mut() {
+                                svc.fetch_selections();
+                            }
+                        }
+                    }
+                }
+                XRpcOutput::Deleted { x_user_id, outcome } => {
+                    if let Some(d) = self.manage_dialog.as_mut() {
+                        d.set_mutating(false);
+                    }
+                    match outcome {
+                        MutationOutcome::Confirmed(selections) => {
+                            self.username_hints.remove(&x_user_id);
+                            let data = SelectionData::from_vec(selections);
+                            if self.config.reconcile_selections(data.selections()) {
+                                self.filter = CompiledFilter::from_config(
+                                    &self.config,
+                                    self.search_query.as_str(),
+                                );
+                                self.engine.rebuild_visible(&self.filter);
+                                self.heights_dirty = true;
+                                ctx.mark_config_dirty();
+                            }
+                            self.selections = Some(data);
+                            self.request_active_media();
+                        }
+                        MutationOutcome::Rejected(err) => {
+                            if matches!(err, KytrixError::EntitlementRequired) {
+                                self.handle_entitlement_lost(ctx);
+                            } else if let Some(d) = self.manage_dialog.as_mut() {
+                                d.set_error(Some(DialogError::Service(err)));
+                            }
+                        }
+                        MutationOutcome::Unknown(unknown) => {
+                            if let Some(d) = self.manage_dialog.as_mut() {
+                                d.set_error(Some(DialogError::Unknown(unknown)));
+                            }
+                            if let Some(svc) = self.service.as_mut() {
+                                svc.fetch_selections();
+                            }
+                        }
+                    }
+                }
+                XRpcOutput::UserPosts { result, .. } => {
+                    if let Ok(batch) = result {
+                        let outcome =
+                            self.engine
+                                .accept_batch(batch, &self.filter, is_frozen, false);
+                        if outcome.visible_changed || outcome.profiles_changed {
+                            self.heights_dirty = true;
+                            self.request_active_media();
+                            self.queue_auto_translations();
+                        }
+                    }
+                }
+            }
+        }
+
+        for m_upd in got_media {
+            match m_upd {
                 MediaUpdate::Loading(url) => {
-                    if !matches!(self.media.get(&url), Some(MediaEntry::Loading)) {
-                        self.media.insert(url, MediaEntry::Loading);
-                        media_changed = true;
+                    if self.media_cache.get(url.as_str()).is_none() {
+                        self.media_cache.insert(url, MediaEntry::Loading);
                     }
                 }
                 MediaUpdate::Ready {
@@ -661,283 +913,982 @@ impl XFeedWidget {
                     resource_id,
                     image,
                 } => {
-                    self.media
-                        .insert(url, MediaEntry::Ready { resource_id, image });
-                    media_changed = true;
+                    let entry = MediaEntry::Ready {
+                        resource_id,
+                        image: Arc::clone(&image),
+                    };
+                    self.media_cache.insert(url.clone(), entry.clone());
+                    let _ = self.view.swap_media_url(
+                        ctx.ui.window,
+                        url.as_str(),
+                        &entry,
+                        &ctx.ui.theme,
+                    );
+                    if let Some(d) = self.manage_dialog.as_mut() {
+                        let _ =
+                            d.swap_media_url(ctx.ui.window, url.as_str(), &entry, &ctx.ui.theme);
+                    }
+                    if let Some(lb) = self.lightbox.as_mut() {
+                        let _ = lb.swap_media_url(
+                            ctx.ui.window,
+                            url.as_str(),
+                            &entry,
+                            &self.media_cache,
+                            &ctx.host.language,
+                            &ctx.ui.theme,
+                        );
+                    }
                 }
                 MediaUpdate::Failed(url) => {
-                    self.media.insert(url, MediaEntry::Failed);
-                    media_changed = true;
+                    let entry = MediaEntry::Failed;
+                    self.media_cache.insert(url.clone(), entry.clone());
+                    let _ = self.view.swap_media_url(
+                        ctx.ui.window,
+                        url.as_str(),
+                        &entry,
+                        &ctx.ui.theme,
+                    );
+                    if let Some(lb) = self.lightbox.as_mut() {
+                        let _ = lb.swap_media_url(
+                            ctx.ui.window,
+                            url.as_str(),
+                            &entry,
+                            &self.media_cache,
+                            &ctx.host.language,
+                            &ctx.ui.theme,
+                        );
+                    }
                 }
-            }
-        }
-        if media_changed {
-            self.body_dirty = true;
-            if let Some(dialog) = self.dialog.as_mut() {
-                dialog.mark_body_dirty();
             }
         }
 
-        if need_media_scan {
-            self.ensure_media_requests();
+        for avail in got_avail {
+            if self.translator_availability != avail {
+                self.translator_availability = avail;
+                if avail == LocalTranslationStatus::Ready {
+                    self.queue_auto_translations();
+                }
+            }
+        }
+
+        for tr_upd in got_translations {
+            self.apply_translation_update(tr_upd, ctx);
+        }
+
+        let now_ms = self.clock.now_ms().as_i64();
+        let now_sec = now_ms.div_euclid(1_000);
+        let tick_due = got_clock_ticks > 0 || now_sec != self.last_1hz_sec;
+        self.last_1hz_sec = now_sec;
+        if tick_due && self.config.time_display == TimeDisplayMode::Relative {
+            let tz = ctx.host.current_time_zone(ctx.reactive);
+            self.view.sync_relative_times(
+                ctx.ui.window,
+                &self.engine,
+                now_ms,
+                tz,
+                &ctx.host.language,
+            );
         }
     }
 
-    fn apply_ui_actions(&mut self, ctx: &mut WidgetContext<'_>) {
-        let actions: Vec<UiAction> = std::mem::take(&mut *self.actions.borrow_mut());
-        if actions.is_empty() {
-            return;
+    fn process_ui_actions(&mut self, ctx: &mut WidgetContext<'_>) {
+        let pointer_actions = self.view.drain_pointer_events(ctx.ui.window, &self.engine);
+        let mut actions = self.view.drain_actions();
+        actions.extend(pointer_actions);
+
+        for act in actions {
+            self.handle_view_action(act, ctx);
         }
-        let mut next_scroll = self.scroll_y;
-        let mut scroll_requested = false;
-        for action in actions {
-            match action {
-                UiAction::OpenManageDialog => {
-                    if self.account_id.is_some() && self.dialog.is_none() {
-                        self.dialog = Some(ManageAccountsDialog::new());
-                        if self.selections.is_none() && !self.fetching_selections {
-                            self.request_fetch_selections();
+
+        if let Some(mut dialog) = self.manage_dialog.take() {
+            let alive = ctx.ui.window.is_alive(dialog.panel());
+            let d_actions = dialog.drain_actions();
+            let mut keep = alive;
+            for act in d_actions {
+                match act {
+                    DialogAction::Dismissed => {
+                        dialog.restore_focus(ctx.ui.window);
+                        keep = false;
+                    }
+                    DialogAction::SwitchPage(page) => {
+                        dialog.set_page(ctx.ui.window, page, &ctx.ui.theme);
+                    }
+                    DialogAction::FilterChanged(q) => {
+                        dialog.set_monitored_filter(q);
+                    }
+                    DialogAction::SearchSubmitted(q, seq) => {
+                        if let Some(trimmed) = dialog.begin_search(q, seq)
+                            && let Some(svc) = self.service.as_mut()
+                        {
+                            svc.search_users(trimmed, seq);
+                        }
+                    }
+                    DialogAction::Refresh => {
+                        dialog.set_loading_selections(true);
+                        if let Some(svc) = self.service.as_mut() {
+                            svc.fetch_selections();
+                        }
+                    }
+                    DialogAction::RequestRemove(uid, uname) => {
+                        dialog.open_confirm_remove(
+                            ctx.ui.window,
+                            uid,
+                            uname.as_str(),
+                            &ctx.host.language,
+                            &ctx.ui.theme,
+                        );
+                    }
+                    DialogAction::ConfirmRemove(uid) => {
+                        dialog.set_mutating(true);
+                        if let Some(svc) = self.service.as_mut() {
+                            svc.delete_selection(uid);
+                        }
+                    }
+                    DialogAction::AddUser(profile) => {
+                        dialog.set_mutating(true);
+                        if let Some(svc) = self.service.as_mut() {
+                            svc.add_selection(profile.x_user_id, profile.username);
+                        }
+                    }
+                    DialogAction::OpenViewPlans => {
+                        self.open_account_portal(ctx);
+                    }
+                    DialogAction::ScrollTo(y) => {
+                        dialog.set_scroll_y(y);
+                    }
+                }
+            }
+            if keep {
+                self.manage_dialog = Some(dialog);
+            }
+        }
+
+        if let Some(mut lb) = self.lightbox.take() {
+            let alive = ctx.ui.window.is_alive(lb.panel());
+            let lb_actions = lb.drain_actions();
+            let mut keep = alive;
+            for act in lb_actions {
+                match act {
+                    LightboxAction::Dismissed => {
+                        lb.restore_focus(ctx.ui.window);
+                        keep = false;
+                    }
+                    LightboxAction::Prev => {
+                        lb.step(
+                            ctx.ui.window,
+                            -1,
+                            &self.media_cache,
+                            &ctx.host.language,
+                            &ctx.ui.theme,
+                        );
+                    }
+                    LightboxAction::Next => {
+                        lb.step(
+                            ctx.ui.window,
+                            1,
+                            &self.media_cache,
+                            &ctx.host.language,
+                            &ctx.ui.theme,
+                        );
+                    }
+                    LightboxAction::Retry(url) => {
+                        if let Some(svc) = self.service.as_mut()
+                            && svc.retry_media(url.clone())
+                        {
+                            self.media_cache.insert(url, MediaEntry::Loading);
+                            lb.sync_current(
+                                ctx.ui.window,
+                                &self.media_cache,
+                                &ctx.host.language,
+                                &ctx.ui.theme,
+                            );
+                        }
+                    }
+                    LightboxAction::CopyUrl(url) => {
+                        ctx.host.set_clipboard(url.as_str());
+                        ctx.push_toast(ToastItem::new(
+                            ToastTone::Success,
+                            ctx.text("widget.x_feed.copied_toast"),
+                        ));
+                    }
+                    LightboxAction::OpenUrl(url) => {
+                        if is_safe_http_url(url.as_str()) {
+                            ctx.host.open_url(url.as_str());
                         }
                     }
                 }
-                UiAction::CloseManageDialog => {
-                    if let Some(mut dialog) = self.dialog.take() {
-                        dialog.close(&mut ctx.ui);
-                    }
-                    self.searching_users = false;
-                    self.search_results = None;
-                    self.search_error = None;
+            }
+            if keep {
+                self.lightbox = Some(lb);
+            }
+        }
+
+        self.view
+            .set_modal_open(self.manage_dialog.is_some() || self.lightbox.is_some());
+    }
+
+    fn handle_view_action(&mut self, action: ViewAction, ctx: &mut WidgetContext<'_>) {
+        match action {
+            ViewAction::Toolbar(ta) => match ta {
+                ToolbarAction::SearchChanged(q) => {
+                    self.search_query = q;
+                    self.apply_filter_change(ctx);
                 }
-                UiAction::SelectDialogPage(page) => {
-                    if let Some(dialog) = self.dialog.as_mut() {
-                        dialog.set_page(page);
-                    }
+                ToolbarAction::ToggleNarrowSearch => {
+                    self.view
+                        .toolbar_mut()
+                        .toggle_narrow_search(ctx.ui.window, &ctx.ui.theme);
                 }
-                UiAction::RefreshSelections => {
-                    if let Some(dialog) = self.dialog.as_mut() {
-                        dialog.set_notice(None);
-                    }
-                    self.request_fetch_selections();
+                ToolbarAction::ToggleFilterPopover => {
+                    self.view.toggle_filter_popover(
+                        ctx.ui.window,
+                        &self.config,
+                        self.selections.as_ref(),
+                        &self.username_hints,
+                        &ctx.host.language,
+                        &ctx.ui.theme,
+                    );
                 }
-                UiAction::SetFilterText(value) => {
-                    if let Some(dialog) = self.dialog.as_mut() {
-                        dialog.set_filter_text(value);
-                    }
+                ToolbarAction::ToggleViewPopover => {
+                    self.view.toggle_view_popover(
+                        ctx.ui.window,
+                        &self.config,
+                        self.translator_availability,
+                        &ctx.host.language,
+                        &ctx.ui.theme,
+                    );
                 }
-                UiAction::SetSearchQuery(value) => {
-                    if let Some(dialog) = self.dialog.as_mut() {
-                        dialog.set_search_query(value);
-                    }
-                    self.search_results = None;
-                    self.search_error = None;
+                ToolbarAction::TogglePause => {
+                    self.toggle_pause(ctx);
                 }
-                UiAction::SubmitSearch => {
-                    self.submit_search();
+                ToolbarAction::OpenManageAccounts => {
+                    self.open_manage_accounts_dialog(ctx, DialogPage::Monitored);
                 }
-                UiAction::AddAccount {
-                    x_user_id,
-                    username,
-                } => {
-                    self.submit_add_account(x_user_id, username);
-                }
-                UiAction::DeleteAccount(x_user_id) => {
-                    self.submit_delete_account(x_user_id);
-                }
-                UiAction::ScrollFeed(delta_y) => {
-                    if delta_y.is_finite() {
-                        next_scroll += delta_y;
-                        scroll_requested = true;
-                    }
-                }
-                UiAction::SetScrollY(next_y) => {
-                    if next_y.is_finite() {
-                        next_scroll = next_y;
-                        scroll_requested = true;
-                    }
-                }
-                UiAction::ScrollDialogMonitored(delta_y) => {
-                    if let Some(dialog) = self.dialog.as_mut() {
-                        dialog.scroll_monitored(delta_y);
-                    }
-                }
-                UiAction::SetDialogMonitoredScrollY(next_y) => {
-                    if let Some(dialog) = self.dialog.as_mut() {
-                        dialog.set_monitored_scroll_y(next_y);
-                    }
-                }
-                UiAction::ScrollDialogResults(delta_y) => {
-                    if let Some(dialog) = self.dialog.as_mut() {
-                        dialog.scroll_results(delta_y);
-                    }
-                }
-                UiAction::SetDialogResultsScrollY(next_y) => {
-                    if let Some(dialog) = self.dialog.as_mut() {
-                        dialog.set_results_scroll_y(next_y);
-                    }
-                }
-                UiAction::RetryMedia(url) => {
-                    let entry = if self
-                        .service
-                        .as_mut()
-                        .is_some_and(|service| service.retry_media(url.clone()))
+            },
+            ViewAction::Slot(sa) => match sa {
+                SlotAction::ToggleTranslate(slot_idx) => {
+                    if let Some(tid) = self
+                        .view
+                        .slot_pool()
+                        .bound_tweet_ids()
+                        .get(slot_idx)
+                        .copied()
+                        .flatten()
                     {
-                        MediaEntry::Loading
-                    } else {
-                        MediaEntry::Failed
-                    };
-                    self.media.insert(url, entry);
-                    self.body_dirty = true;
+                        self.request_manual_translation(tid, &ctx.ui.theme);
+                    }
                 }
-                UiAction::OpenUrl(url) => {
+                SlotAction::ToggleVip(slot_idx) => {
+                    if let Some(tid) = self
+                        .view
+                        .slot_pool()
+                        .bound_tweet_ids()
+                        .get(slot_idx)
+                        .copied()
+                        .flatten()
+                        && let Some(tweet) = self.engine.post(tid)
+                    {
+                        self.config.toggle_vip(tweet.primary_user_id);
+                        self.apply_filter_change(ctx);
+                    }
+                }
+                SlotAction::OpenPost(slot_idx) => {
+                    if let Some(tid) = self
+                        .view
+                        .slot_pool()
+                        .bound_tweet_ids()
+                        .get(slot_idx)
+                        .copied()
+                        .flatten()
+                    {
+                        self.open_post_permalink(tid, ctx);
+                    }
+                }
+                SlotAction::OpenMediaCollapsed(slot_idx) => {
+                    if let Some(tid) = self
+                        .view
+                        .slot_pool()
+                        .bound_tweet_ids()
+                        .get(slot_idx)
+                        .copied()
+                        .flatten()
+                    {
+                        self.open_media_or_video(tid, 0, ctx);
+                    }
+                }
+                SlotAction::RetryMedia(slot_idx, media_idx) => {
+                    if let Some(tid) = self
+                        .view
+                        .slot_pool()
+                        .bound_tweet_ids()
+                        .get(slot_idx)
+                        .copied()
+                        .flatten()
+                        && let Some(tweet) = self.engine.post(tid)
+                    {
+                        let (displayed, _) = tweet.raw.displayed();
+                        if let Some(item) = displayed.media.get(media_idx)
+                            && !item.preview_url.is_empty()
+                            && let Some(svc) = self.service.as_mut()
+                            && svc.retry_media(item.preview_url.clone())
+                        {
+                            self.media_cache
+                                .insert(item.preview_url.clone(), MediaEntry::Loading);
+                            self.list_rebind_dirty = true;
+                        }
+                    }
+                }
+                SlotAction::ToggleTranslationCollapse(slot_idx) => {
+                    if let Some(tid) = self
+                        .view
+                        .slot_pool()
+                        .bound_tweet_ids()
+                        .get(slot_idx)
+                        .copied()
+                        .flatten()
+                        && let Some(tweet) = self.engine.post(tid)
+                    {
+                        let primary = tweet.primary_post_id;
+                        self.translations.toggle_collapsed(primary);
+                        self.update_single_tweet_height_for_id(tid, &ctx.ui.theme);
+                    }
+                }
+                SlotAction::RetryTranslation(slot_idx) => {
+                    if let Some(tid) = self
+                        .view
+                        .slot_pool()
+                        .bound_tweet_ids()
+                        .get(slot_idx)
+                        .copied()
+                        .flatten()
+                    {
+                        self.request_manual_translation(tid, &ctx.ui.theme);
+                    }
+                }
+            },
+            ViewAction::Popover(pa) => {
+                self.handle_popover_action(pa, ctx);
+            }
+            ViewAction::ScrollTo(next_y) => {
+                let prev_y = self.view.scroll_y();
+                self.view.set_scroll_y(next_y);
+                if prev_y > FROZEN_SCROLL_EPSILON_PX
+                    && next_y <= FROZEN_SCROLL_EPSILON_PX
+                    && !self.paused
+                {
+                    self.flush_pending_to_top(ctx);
+                }
+            }
+            ViewAction::JumpToTop | ViewAction::ResumeStream => {
+                self.paused = false;
+                self.view.set_scroll_y(0.0);
+                self.flush_pending_to_top(ctx);
+            }
+            ViewAction::OpenUrl(url) => {
+                if is_safe_http_url(url.as_str()) {
                     ctx.host.open_url(url.as_str());
                 }
-                UiAction::ClickTweetText {
-                    node,
-                    position,
-                    links,
-                    fallback_url,
-                } => {
-                    let shaper = self.shaper.get_or_insert_with(TextShaper::new);
-                    let target = ctx
-                        .ui
-                        .window
-                        .text_byte_index_at(node, position, shaper)
-                        .and_then(|byte| {
-                            links
-                                .iter()
-                                .find(|link| link.range.contains(&byte))
-                                .map(|link| link.url.as_str())
-                        })
-                        .unwrap_or(fallback_url.as_str());
-                    ctx.host.open_url(target);
+            }
+            ViewAction::OpenMedia(tid, media_idx) => {
+                self.open_media_or_video(tid, media_idx, ctx);
+            }
+            ViewAction::OpenQuote(tid) => {
+                if let Some(tweet) = self.engine.post(tid) {
+                    let (displayed, _) = tweet.raw.displayed();
+                    if let Some(q) = displayed.quoted() {
+                        let q_author = self.engine.author(q.x_user_id);
+                        let url = q_author.permalink(q.tweet_id);
+                        if is_safe_http_url(url.as_str()) {
+                            ctx.host.open_url(url.as_str());
+                        }
+                    }
                 }
             }
-        }
-
-        if scroll_requested && !self.feed.is_empty() {
-            let prev = self.scroll_y;
-            let (vp_w, vp_h) = self.measured_feed_viewport(ctx);
-            self.viewport_width = vp_w;
-            self.viewport_height = vp_h;
-            let mut model = build_feed_virtual_model(&self.feed, vp_w, px(vp_h));
-            model.scroll_by(next_scroll);
-            self.scroll_y = model.scroll_y.value();
-            if (self.scroll_y - prev).abs() > 1e-3 {
-                self.body_dirty = true;
+            ViewAction::OpenPostById(tid) => {
+                self.open_post_permalink(tid, ctx);
             }
-        }
-    }
-
-    fn sync_layout_metrics(&mut self, ctx: &mut WidgetContext<'_>) {
-        let viewport = ctx.ui.window.viewport();
-        if viewport != self.last_viewport {
-            self.last_viewport = viewport;
-            self.body_dirty = true;
-            if let Some(dialog) = self.dialog.as_mut() {
-                dialog.mark_shell_dirty();
+            ViewAction::OpenContextMenu(tid, pos) => {
+                if let Some(tweet) = self.engine.post(tid) {
+                    let is_vip = self.config.vip_accounts.contains(&tweet.primary_user_id);
+                    let is_muted = self.config.muted_accounts.contains(&tweet.primary_user_id);
+                    let has_tr = self
+                        .translations
+                        .peek_current(tweet.primary_post_id)
+                        .is_some();
+                    let (displayed, _) = tweet.raw.displayed();
+                    let target_lang = target_language_for_locale(self.last_language);
+                    let can_tr = needs_translation(displayed.text.text.as_str(), target_lang);
+                    self.view.open_context_menu(
+                        ctx.ui.window,
+                        pos,
+                        tid,
+                        (is_vip, is_muted, has_tr, can_tr),
+                        &ctx.host.language,
+                        &ctx.ui.theme,
+                    );
+                }
             }
-        }
-        if let Some(geom) = ctx.ui.window.node_geometry(self.body_slot) {
-            let measured_w = geom.world_rect.size.width.value();
-            let measured_h = geom.world_rect.size.height.value();
-            if measured_w > 40.0
-                && measured_h > 24.0
-                && ((measured_w - self.viewport_width).abs() > 4.0
-                    || (measured_h - self.viewport_height).abs() > 2.0)
-            {
-                let mut prev_model = build_feed_virtual_model(
-                    &self.feed,
-                    self.viewport_width,
-                    px(self.viewport_height),
+            ViewAction::HoverAuthor(uid, anchor) => {
+                let profile = self.engine.author(uid);
+                let is_vip = self.config.vip_accounts.contains(&uid);
+                let is_muted = self.config.muted_accounts.contains(&uid);
+                let selection_status = self.selection_status_for_user(uid);
+                let lang = &ctx.host.language;
+                let mc = &self.media_cache;
+                let theme = &ctx.ui.theme;
+                self.view.hover_card_mut().show_for_author(
+                    ctx.ui.window,
+                    HoverCardTarget {
+                        profile: &profile,
+                        is_vip,
+                        is_muted,
+                        selection_status,
+                        anchor_point: Some(anchor),
+                    },
+                    mc,
+                    lang,
+                    theme,
                 );
-                prev_model.scroll_by(self.scroll_y);
-                let mut next_model =
-                    build_feed_virtual_model(&self.feed, measured_w, px(measured_h));
-                next_model.scroll_by(self.scroll_y);
-                let width_changed = (measured_w - self.viewport_width).abs() > 4.0;
-                self.viewport_width = measured_w;
-                self.viewport_height = measured_h;
-                if width_changed || prev_model.visible_range() != next_model.visible_range() {
-                    self.body_dirty = true;
+            }
+            ViewAction::HideHoverCard => {
+                if !ctx.ui.window.is_hovered(self.view.hover_card().root()) {
+                    self.view
+                        .hover_card_mut()
+                        .hide(ctx.ui.window, &ctx.ui.theme);
+                }
+            }
+            ViewAction::OpenViewPlans => {
+                self.open_account_portal(ctx);
+            }
+            ViewAction::OpenManageAccounts => {
+                self.open_manage_accounts_dialog(ctx, DialogPage::Monitored);
+            }
+            ViewAction::SelectDelta(delta) => {
+                let len = self.engine.visible_len();
+                if len == 0 {
+                    self.view.set_selected_row_idx(None);
+                } else {
+                    let cur = self.view.selected_row_idx().unwrap_or(0) as isize;
+                    let next = (cur + delta).clamp(0, len as isize - 1) as usize;
+                    self.view.set_selected_row_idx(Some(next));
+                    if let Some(&top) = self.engine.height_table.row_offsets.get(next) {
+                        let (_, vp_h) = self.view.viewport_size(ctx.ui.window);
+                        let h = self
+                            .engine
+                            .height_table
+                            .row_heights
+                            .get(next)
+                            .copied()
+                            .unwrap_or(68.0);
+                        let sy = self.view.scroll_y();
+                        if top < sy {
+                            self.view.set_scroll_y(top);
+                        } else if vp_h > 0.0 && top + h > sy + vp_h {
+                            self.view.set_scroll_y((top + h - vp_h).max(0.0));
+                        }
+                    }
+                }
+            }
+            ViewAction::OpenSelectedPost => {
+                if let Some(idx) = self.view.selected_row_idx()
+                    && let Some(row) = self.engine.visible_rows.get(idx)
+                {
+                    self.open_post_permalink(row.tweet_id, ctx);
+                }
+            }
+            ViewAction::CopySelectedPost => {
+                if let Some(idx) = self.view.selected_row_idx()
+                    && let Some(row) = self.engine.visible_rows.get(idx)
+                    && let Some(tweet) = self.engine.post(row.tweet_id)
+                {
+                    let (displayed, _) = tweet.raw.displayed();
+                    ctx.host.set_clipboard(displayed.text.text.as_str());
+                    ctx.push_toast(ToastItem::new(
+                        ToastTone::Success,
+                        ctx.text("widget.x_feed.copied_toast"),
+                    ));
+                }
+            }
+            ViewAction::TogglePause => {
+                self.toggle_pause(ctx);
+            }
+            ViewAction::FocusSearch => {
+                self.view
+                    .toolbar_mut()
+                    .focus_search(ctx.ui.window, &ctx.ui.theme);
+            }
+            ViewAction::ClearSearchOrClose => {
+                if !self.view.dismiss_popovers(ctx.ui.window, &ctx.ui.theme) {
+                    if self.view.hover_card().is_visible() {
+                        self.view
+                            .hover_card_mut()
+                            .hide(ctx.ui.window, &ctx.ui.theme);
+                    } else if !self.search_query.is_empty() {
+                        self.search_query = SmolStr::new_static("");
+                        self.apply_filter_change(ctx);
+                    }
                 }
             }
         }
     }
 
-    fn flush_ui(&mut self, ctx: &mut WidgetContext<'_>) {
-        if self.status_dirty {
-            let (status, has_content) = self.current_status(&ctx.host.language);
-            ctx.set_status(status, has_content);
-            self.status_dirty = false;
+    fn handle_popover_action(&mut self, action: PopoverAction, ctx: &mut WidgetContext<'_>) {
+        match action {
+            PopoverAction::SetAccountScope(scope) => {
+                self.config.account_scope = scope;
+                self.apply_filter_change(ctx);
+            }
+            PopoverAction::ToggleContentMask(mask) => {
+                self.config.content_mask = self.config.content_mask.toggle(mask);
+                self.apply_filter_change(ctx);
+            }
+            PopoverAction::ToggleMatchHighlightOnly => {
+                self.config.match_highlight_only = !self.config.match_highlight_only;
+                self.apply_filter_change(ctx);
+            }
+            PopoverAction::AddHighlightKeyword(kw) => {
+                if self.config.add_highlight_keyword(kw.as_str()) {
+                    if let Some(fp) = self.view.filter_popover_mut() {
+                        fp.clear_highlight_input(ctx.ui.window);
+                    }
+                    self.apply_filter_change(ctx);
+                }
+            }
+            PopoverAction::RemoveHighlightKeyword(kw) => {
+                if self.config.remove_highlight_keyword(kw.as_str()) {
+                    self.apply_filter_change(ctx);
+                }
+            }
+            PopoverAction::AddDiscardKeyword(kw) => {
+                if self.config.add_discard_keyword(kw.as_str()) {
+                    if let Some(fp) = self.view.filter_popover_mut() {
+                        fp.clear_discard_input(ctx.ui.window);
+                    }
+                    self.apply_filter_change(ctx);
+                }
+            }
+            PopoverAction::RemoveDiscardKeyword(kw) => {
+                if self.config.remove_discard_keyword(kw.as_str()) {
+                    self.apply_filter_change(ctx);
+                }
+            }
+            PopoverAction::RemoveVipAccount(uid) => {
+                self.config.vip_accounts.retain(|&id| id != uid);
+                self.apply_filter_change(ctx);
+            }
+            PopoverAction::RemoveMutedAccount(uid) => {
+                self.config.muted_accounts.retain(|&id| id != uid);
+                self.apply_filter_change(ctx);
+            }
+            PopoverAction::ResetFilters => {
+                self.config.account_scope = Default::default();
+                self.config.content_mask = ContentFilterMask::DEFAULT;
+                self.config.vip_accounts.clear();
+                self.config.muted_accounts.clear();
+                self.config.highlight_keywords.clear();
+                self.config.discard_keywords.clear();
+                self.config.match_highlight_only = false;
+                self.search_query = SmolStr::new_static("");
+                self.apply_filter_change(ctx);
+            }
+            PopoverAction::SetLayoutMode(mode) => {
+                if self.config.layout_mode != mode {
+                    self.config.layout_mode = mode;
+                    self.heights_dirty = true;
+                    ctx.mark_config_dirty();
+                }
+            }
+            PopoverAction::SetMediaDisplay(mode) => {
+                if self.config.media_display != mode {
+                    self.config.media_display = mode;
+                    self.heights_dirty = true;
+                    ctx.mark_config_dirty();
+                }
+            }
+            PopoverAction::SetTimeDisplay(mode) => {
+                if self.config.time_display != mode {
+                    self.config.time_display = mode;
+                    self.list_rebind_dirty = true;
+                    ctx.mark_config_dirty();
+                }
+            }
+            PopoverAction::ToggleAutoTranslate => {
+                self.config.auto_translate = !self.config.auto_translate;
+                ctx.mark_config_dirty();
+                if self.config.auto_translate {
+                    self.queue_auto_translations();
+                }
+            }
+            PopoverAction::ToggleSoundEnabled => {
+                self.config.alerts.sound_enabled = !self.config.alerts.sound_enabled;
+                ctx.mark_config_dirty();
+            }
+            PopoverAction::ToggleToastEnabled => {
+                self.config.alerts.toast_enabled = !self.config.alerts.toast_enabled;
+                ctx.mark_config_dirty();
+            }
+            PopoverAction::SetAlertScope(scope) => {
+                self.config.alerts.scope = scope;
+                ctx.mark_config_dirty();
+            }
+            PopoverAction::HoverToggleVip(uid) => {
+                self.config.toggle_vip(uid);
+                self.apply_filter_change(ctx);
+                let profile = self.engine.author(uid);
+                let is_vip = self.config.vip_accounts.contains(&uid);
+                let is_muted = self.config.muted_accounts.contains(&uid);
+                let selection_status = self.selection_status_for_user(uid);
+                if self.view.hover_card().is_visible() {
+                    self.view.hover_card_mut().show_for_author(
+                        ctx.ui.window,
+                        HoverCardTarget {
+                            profile: &profile,
+                            is_vip,
+                            is_muted,
+                            selection_status,
+                            anchor_point: None,
+                        },
+                        &self.media_cache,
+                        &ctx.host.language,
+                        &ctx.ui.theme,
+                    );
+                }
+            }
+            PopoverAction::HoverToggleMute(uid) => {
+                self.config.toggle_muted(uid);
+                self.view
+                    .hover_card_mut()
+                    .hide(ctx.ui.window, &ctx.ui.theme);
+                self.apply_filter_change(ctx);
+            }
+            PopoverAction::HoverFilterAuthor(uid) => {
+                self.config.set_single_author_scope(uid);
+                self.view
+                    .hover_card_mut()
+                    .hide(ctx.ui.window, &ctx.ui.theme);
+                self.apply_filter_change(ctx);
+            }
+            PopoverAction::HoverCardLeave => {
+                if !ctx.ui.window.is_hovered(self.view.hover_card().root()) {
+                    self.view
+                        .hover_card_mut()
+                        .hide(ctx.ui.window, &ctx.ui.theme);
+                }
+            }
+            PopoverAction::ContextOpenX(tid) => {
+                self.open_post_permalink(tid, ctx);
+            }
+            PopoverAction::ContextCopyText(tid) => {
+                if let Some(tweet) = self.engine.post(tid) {
+                    let (displayed, _) = tweet.raw.displayed();
+                    ctx.host.set_clipboard(displayed.text.text.as_str());
+                    ctx.push_toast(ToastItem::new(
+                        ToastTone::Success,
+                        ctx.text("widget.x_feed.copied_toast"),
+                    ));
+                }
+            }
+            PopoverAction::ContextCopyLink(tid) => {
+                if let Some(tweet) = self.engine.post(tid) {
+                    let author = self.engine.author(tweet.primary_user_id);
+                    let url = if author.is_fallback {
+                        tweet_url("", tweet.primary_post_id)
+                    } else {
+                        author.permalink(tweet.primary_post_id)
+                    };
+                    ctx.host.set_clipboard(url.as_str());
+                    ctx.push_toast(ToastItem::new(
+                        ToastTone::Success,
+                        ctx.text("widget.x_feed.copied_toast"),
+                    ));
+                }
+            }
+            PopoverAction::ContextCopyHandle(tid) => {
+                if let Some(tweet) = self.engine.post(tid) {
+                    let author = self.engine.author(tweet.primary_user_id);
+                    let handle = smol_str::format_smolstr!("@{}", author.username);
+                    ctx.host.set_clipboard(handle.as_str());
+                    ctx.push_toast(ToastItem::new(
+                        ToastTone::Success,
+                        ctx.text("widget.x_feed.copied_toast"),
+                    ));
+                }
+            }
+            PopoverAction::ContextTranslate(tid) => {
+                self.request_manual_translation(tid, &ctx.ui.theme);
+            }
+            PopoverAction::ContextFilterAuthor(tid) => {
+                if let Some(tweet) = self.engine.post(tid) {
+                    self.config.set_single_author_scope(tweet.primary_user_id);
+                    self.apply_filter_change(ctx);
+                }
+            }
+            PopoverAction::ContextToggleVip(tid) => {
+                if let Some(tweet) = self.engine.post(tid) {
+                    self.config.toggle_vip(tweet.primary_user_id);
+                    self.apply_filter_change(ctx);
+                }
+            }
+            PopoverAction::ContextToggleMute(tid) => {
+                if let Some(tweet) = self.engine.post(tid) {
+                    self.config.toggle_muted(tweet.primary_user_id);
+                    self.apply_filter_change(ctx);
+                }
+            }
         }
-        if self.toolbar_dirty {
-            render_toolbar(
-                &mut ctx.ui,
-                ToolbarRenderState {
-                    toolbar_slot: self.header_slot,
-                    signed_in: self.account_id.is_some(),
-                    monitored_count: self.selections.as_ref().map(SelectionData::len),
-                    effective_limit: self.effective_limit(),
-                    actions: &self.actions,
-                    dispatcher: &ctx.host.dispatcher,
-                    lang: &ctx.host.language,
-                },
-            );
-            self.toolbar_dirty = false;
+        if let Some(fp) = self.view.filter_popover_mut() {
+            fp.sync(ctx.ui.window, &self.config, &ctx.ui.theme);
         }
-        if self.body_dirty {
-            let time_zone = ctx.host.current_time_zone(ctx.reactive);
-            let (vp_w, vp_h) = self.measured_feed_viewport(ctx);
-            self.viewport_width = vp_w;
-            self.viewport_height = vp_h;
-            let flash_tweet = self.flash_tweet_id.take();
-            render_feed(
-                &mut ctx.ui,
-                FeedRenderState {
-                    body_slot: self.body_slot,
-                    feed: &self.feed,
-                    media: &self.media,
-                    scroll_y: &mut self.scroll_y,
-                    viewport_width: vp_w,
-                    viewport_height: px(vp_h),
-                    time_zone,
-                    flash_tweet_id: flash_tweet,
-                    list_handle: &mut self.list_handle,
-                    actions: &self.actions,
-                    dispatcher: &ctx.host.dispatcher,
-                    lang: &ctx.host.language,
-                },
-            );
-            self.body_dirty = false;
+        if let Some(vp) = self.view.view_popover_mut() {
+            vp.sync(ctx.ui.window, &self.config, &ctx.ui.theme);
         }
+    }
 
-        if let Some(dialog) = self.dialog.as_ref()
-            && dialog.is_externally_dismissed(&ctx.ui)
-            && let Some(mut dialog) = self.dialog.take()
-        {
-            dialog.close(&mut ctx.ui);
-        }
+    fn apply_filter_change(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.config.normalize();
+        self.filter = CompiledFilter::from_config(&self.config, self.search_query.as_str());
+        self.engine.rebuild_visible(&self.filter);
+        self.view.set_scroll_y(0.0);
+        self.heights_dirty = true;
+        ctx.mark_config_dirty();
+        self.queue_auto_translations();
+    }
 
-        if let Some(mut dialog) = self.dialog.take() {
-            let render_ctx = DialogRenderContext {
-                signed_in: self.account_id.is_some(),
-                stream_ready: self.stream_active || self.history_loaded,
-                selections: self.selections.as_ref(),
-                effective_limit: self.effective_limit(),
-                hints: &self.hints,
-                media: &self.media,
-                fetching: self.fetching_selections,
-                searching: self.searching_users,
-                mutating: self.mutating_selections,
-                load_error: self.dialog_load_error.as_ref(),
-                search_results: self.search_results.as_ref(),
-                search_error: self.search_error.as_ref(),
-                actions: &self.actions,
-                dispatcher: &ctx.host.dispatcher,
-                lang: &ctx.host.language,
+    fn toggle_pause(&mut self, ctx: &WidgetContext<'_>) {
+        if self.paused {
+            self.paused = false;
+            self.view.set_scroll_y(0.0);
+            self.flush_pending_to_top(ctx);
+        } else {
+            self.paused = true;
+        }
+    }
+
+    fn flush_pending_to_top(&mut self, ctx: &WidgetContext<'_>) {
+        let flushed = self.engine.flush_pending(&self.filter);
+        if !flushed.is_empty() {
+            let now_s = ctx.ui.window.clock_s();
+            let reduce_motion = ctx.ui.theme.config.reduce_motion || ctx.ui.window.reduce_motion();
+            for (tid, tier) in flushed {
+                self.flash.trigger(tid, tier, now_s, reduce_motion);
+            }
+            self.heights_dirty = true;
+            self.queue_auto_translations();
+        }
+    }
+
+    fn open_post_permalink(&self, tid: u64, ctx: &WidgetContext<'_>) {
+        if let Some(tweet) = self.engine.post(tid) {
+            let author = self.engine.author(tweet.primary_user_id);
+            let url = if author.is_fallback {
+                tweet_url("", tweet.primary_post_id)
+            } else {
+                author.permalink(tweet.primary_post_id)
             };
-            dialog.sync_ui(&mut ctx.ui, &render_ctx);
-            self.dialog = Some(dialog);
+            if is_safe_http_url(url.as_str()) {
+                ctx.host.open_url(url.as_str());
+            }
+        }
+    }
+
+    fn open_media_or_video(&mut self, tid: u64, media_idx: usize, ctx: &mut WidgetContext<'_>) {
+        let Some(tweet) = self.engine.post(tid).cloned() else {
+            return;
+        };
+        let (displayed, _) = tweet.raw.displayed();
+        let Some(item) = displayed.media.get(media_idx) else {
+            return;
+        };
+        if item.kind == crate::engine::TweetMediaKind::Video
+            && let Some(play_url) = item.action_url.as_ref()
+            && is_safe_http_url(play_url.as_str())
+        {
+            ctx.host.open_url(play_url.as_str());
+            return;
+        }
+        let author = self.engine.author(tweet.primary_user_id);
+        let t_url = if author.is_fallback {
+            tweet_url("", tweet.primary_post_id)
+        } else {
+            author.permalink(tweet.primary_post_id)
+        };
+        if let Some(prev) = self.lightbox.take() {
+            prev.close(ctx.ui.window);
+        }
+        let lb = MediaLightbox::open(
+            ctx.ui.window,
+            displayed.media.to_vec(),
+            media_idx,
+            t_url,
+            &self.media_cache,
+            &ctx.host.language,
+            &ctx.ui.theme,
+        );
+        self.lightbox = Some(lb);
+        self.view.set_modal_open(true);
+    }
+
+    fn open_manage_accounts_dialog(&mut self, ctx: &mut WidgetContext<'_>, page: DialogPage) {
+        if let Some(prev) = self.manage_dialog.take() {
+            prev.close(ctx.ui.window);
+        }
+        let mut dialog =
+            ManageAccountsDialog::open(ctx.ui.window, &ctx.host.language, &ctx.ui.theme);
+        if page != DialogPage::Monitored {
+            dialog.set_page(ctx.ui.window, page, &ctx.ui.theme);
+        }
+        if let Some(svc) = self.service.as_mut() {
+            dialog.set_loading_selections(true);
+            svc.fetch_selections();
+        }
+        dialog.sync(
+            ctx.ui.window,
+            self.selections.as_ref(),
+            &self.username_hints,
+            (self.entitlements.as_ref(), self.session_quota),
+            &self.media_cache,
+            &ctx.host.language,
+            &ctx.ui.theme,
+        );
+        self.manage_dialog = Some(dialog);
+        self.view.set_modal_open(true);
+    }
+
+    fn open_account_portal(&mut self, ctx: &WidgetContext<'_>) {
+        if let Some(source) = self
+            .source
+            .clone()
+            .or_else(|| ctx.host.service::<dyn KytrixDataSource>())
+        {
+            let url = source.account_portal_url();
+            if is_safe_http_url(url) {
+                ctx.host.open_url(url);
+            }
+        }
+    }
+
+    fn compute_empty_notice(&self) -> EmptyNoticeKind {
+        if self.account_id.is_none() {
+            return EmptyNoticeKind::SignedOut;
+        }
+        if !self.is_entitled() {
+            return EmptyNoticeKind::EntitlementRequired;
+        }
+        if self.engine.visible_is_empty() {
+            if self
+                .selections
+                .as_ref()
+                .is_some_and(SelectionData::is_empty)
+            {
+                return EmptyNoticeKind::NoSelections;
+            }
+            if !self.engine.is_empty() {
+                return EmptyNoticeKind::NoFilteredPosts;
+            }
+        }
+        EmptyNoticeKind::None
+    }
+
+    fn current_status(&self, lang: &LanguageState) -> (WidgetStatusState, bool) {
+        if self.account_id.is_none() {
+            return (
+                WidgetStatusState::Waiting(NoticeSpec::new(LocalizedText::literal(
+                    lang.text("widget.x_feed.logged_out"),
+                ))),
+                false,
+            );
+        }
+        if let Some(err) = &self.error {
+            let has_content = !self.engine.is_empty() && !err.is_entitlement_required();
+            return (
+                WidgetStatusState::Failed(err.to_failure_spec(lang)),
+                has_content,
+            );
+        }
+        if !self.engine.is_empty() || self.subscribed {
+            (WidgetStatusState::Ready, true)
+        } else {
+            (WidgetStatusState::Connecting, false)
+        }
+    }
+
+    pub fn flush_ui(&mut self, ctx: &mut WidgetContext<'_>) {
+        let (vp_w, _) = self.view.viewport_size(ctx.ui.window);
+        if vp_w > 0.0 && (vp_w - self.last_measure_width).abs() > 1.0 {
+            self.heights_dirty = true;
+        }
+        if self.heights_dirty {
+            self.recompute_heights(ctx);
+        }
+
+        let sel_count = self.selections.as_ref().map_or(0, SelectionData::len);
+        let quota_limit = self.current_quota_limit();
+        self.view.sync_toolbar(
+            ctx.ui.window,
+            &self.config,
+            self.search_query.as_str(),
+            (self.paused, sel_count, quota_limit),
+            &ctx.host.language,
+            &ctx.ui.theme,
+        );
+
+        let now_ms = self.clock.now_ms().as_i64();
+        let tz = ctx.host.current_time_zone(ctx.reactive);
+        let force_rebind = self.list_rebind_dirty;
+        self.list_rebind_dirty = false;
+
+        self.view.sync_list(
+            ctx.ui.window,
+            ListSyncArgs {
+                engine: &self.engine,
+                config: &self.config,
+                filter: &self.filter,
+                media_cache: &self.media_cache,
+                translations: &self.translations,
+                flash: &mut self.flash,
+                now_ms,
+                zone: tz,
+                lang: &ctx.host.language,
+                theme: &ctx.ui.theme,
+                force_rebind,
+            },
+        );
+
+        self.view.sync_jump_pill(
+            ctx.ui.window,
+            self.engine.pending_unread.clone(),
+            &ctx.host.language,
+            &ctx.ui.theme,
+        );
+
+        let notice = self.compute_empty_notice();
+        self.view
+            .sync_empty_notice(ctx.ui.window, notice, &ctx.host.language, &ctx.ui.theme);
+
+        self.view.sync_popovers_alive(ctx.ui.window, &ctx.ui.theme);
+
+        if let Some(d) = self.manage_dialog.as_mut() {
+            d.sync(
+                ctx.ui.window,
+                self.selections.as_ref(),
+                &self.username_hints,
+                (self.entitlements.as_ref(), self.session_quota),
+                &self.media_cache,
+                &ctx.host.language,
+                &ctx.ui.theme,
+            );
+        }
+
+        let need_clock = self.config.time_display == TimeDisplayMode::Relative
+            && !self.engine.visible_is_empty();
+        if let Some(svc) = self.service.as_mut() {
+            svc.set_relative_clock_active(need_clock);
+        }
+
+        if self.status_dirty {
+            self.status_dirty = false;
+            let (st, has_content) = self.current_status(&ctx.host.language);
+            ctx.set_status(st, has_content);
         }
     }
 }
@@ -947,180 +1898,196 @@ impl Widget for XFeedWidget {
     type Warm = XFeedWarm;
 
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
-        WidgetId::new_static("kytrix.x_feed"),
+        WIDGET_ID,
         "widget.names.x_feed",
         WidgetCategory::Intelligence,
         IconName::Globe,
         XFeedConfig::SCHEMA_VERSION,
     )
     .with_description("widget.descriptions.x_feed")
-    .with_min_size(340.0, 220.0);
+    .with_min_size(340.0, 220.0)
+    .with_sound_cues(X_FEED_SOUND_CUES);
 
     fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
+        let mut config = init.config;
+        config.normalize();
+
+        mount_trailing_header(&mut ctx.ui, init.header_slot);
+
         let account_id = ctx.host.account.current();
         let last_account_gen = ctx.host.account.generation();
-        let last_language = ctx.host.language.current();
-        let last_time_zone = ctx.host.current_time_zone(ctx.reactive);
-        let last_viewport = ctx.ui.window.viewport();
+        let clock: Arc<dyn XFeedClock> = ctx
+            .host
+            .service::<dyn XFeedClock>()
+            .unwrap_or_else(|| Arc::new(SystemXFeedClock));
 
-        let matching_warm = init
-            .warm
-            .filter(|warm| account_id.as_ref() == Some(&warm.account_id));
+        let search_query = SmolStr::new_static("");
+        let filter = CompiledFilter::from_config(&config, search_query.as_str());
+
         let mut selections = None;
         let mut session_quota = None;
-        let mut feed = TweetFeed::new();
-        let mut scroll_y = 0.0_f32;
-        let mut warm_restored = false;
-        if let Some(warm) = matching_warm {
+        let mut scroll_y = 0.0f32;
+        let mut paused = false;
+        let mut engine = XFeedEngine::new();
+
+        if let Some(warm) = init.warm
+            && account_id.as_deref() == Some(warm.account_id.as_str())
+        {
             selections = warm.selections;
             session_quota = warm.session_quota;
-            feed = TweetFeed::from_warm(warm.tweets, warm.profiles);
             scroll_y = warm.scroll_y;
-            warm_restored = true;
+            paused = warm.paused;
+            engine = XFeedEngine::from_warm(warm.tweets, warm.profiles, &filter);
+            if let Some(sel) = selections.as_ref() {
+                for item in sel.selections() {
+                    if let Some(profile) = item.profile.clone() {
+                        engine.upsert_profile(profile);
+                    }
+                }
+                if config.reconcile_selections(sel.selections()) {
+                    let next_filter = CompiledFilter::from_config(&config, search_query.as_str());
+                    engine.rebuild_visible(&next_filter);
+                    ctx.mark_config_dirty();
+                }
+            }
         }
 
-        let header_slot = mount_trailing_header(&mut ctx.ui, init.header_slot);
+        let last_language = ctx.host.language.current();
+        let last_time_zone = ctx.host.current_time_zone(ctx.reactive);
+        let translations = TranslationCache::new(
+            crate::translate::TRANSLATION_CACHE_CAPACITY,
+            target_language_for_locale(last_language),
+        );
+
+        let mut view = XFeedView::mount(&mut ctx.ui, init.body_slot, &ctx.host.language);
+        view.set_scroll_y(scroll_y);
+
+        let last_1hz_sec = clock.now_ms().as_i64().div_euclid(1_000);
         let mut widget = Self {
-            body_slot: init.body_slot,
-            header_slot,
-            source: None,
-            media_store: None,
+            config,
+            search_query,
+            engine,
+            filter,
+            media_cache: MediaCache::new(),
+            translations,
+            alerts: AlertEngine::new(),
+            flash: XFeedFlashTracker::new(),
             service: None,
-            actions: Rc::new(RefCell::new(Vec::new())),
-            shaper: None,
+            source: None,
+            clock,
+            view,
+            manage_dialog: None,
+            lightbox: None,
             account_id,
             last_account_gen,
+            selections,
+            username_hints: AHashMap::new(),
+            entitlements: None,
+            session_quota,
+            translator_availability: LocalTranslationStatus::Unavailable,
+            paused,
+            subscribed: false,
+            error: None,
             last_language,
             last_time_zone,
-            last_viewport,
-            selections,
-            hints: AHashMap::new(),
-            session_quota,
-            feed,
-            media: AHashMap::new(),
-            flash_tweet_id: None,
-            scroll_y,
-            list_handle: None,
-            viewport_width: DEFAULT_FEED_VIEWPORT_WIDTH_PX,
-            viewport_height: DEFAULT_FEED_VIEWPORT_HEIGHT_PX,
-            stream_active: false,
-            history_loaded: false,
-            warm_restored,
-            fetching_selections: false,
-            searching_users: false,
-            mutating_selections: false,
-            error: None,
-            error_from_selections: false,
-            dialog_load_error: None,
-            search_results: None,
-            search_error: None,
-            dialog: None,
-            toolbar_dirty: true,
-            body_dirty: true,
+            last_measure_width: 0.0,
+            last_1hz_sec,
+            heights_dirty: true,
+            list_rebind_dirty: true,
             status_dirty: true,
         };
 
-        widget.start_for_current_account(ctx, warm_restored);
+        let keep_existing = !widget.engine.is_empty();
+        widget.start_for_current_account(ctx, keep_existing);
         widget.flush_ui(ctx);
         widget
     }
 
     fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
-        let account_gen = ctx.host.account.generation();
-        if account_gen != self.last_account_gen {
-            self.last_account_gen = account_gen;
-            let next_account = ctx.host.account.current();
-            if next_account != self.account_id {
-                self.account_id = next_account;
-                self.start_for_current_account(ctx, false);
+        let cur_gen = ctx.host.account.generation();
+        if cur_gen != self.last_account_gen {
+            self.last_account_gen = cur_gen;
+            self.account_id = ctx.host.account.current();
+            self.start_for_current_account(ctx, false);
+        }
+
+        let cur_lang = ctx.host.language.current();
+        let cur_tz = ctx.host.current_time_zone(ctx.reactive);
+        if cur_lang != self.last_language || cur_tz != self.last_time_zone {
+            let lang_changed = cur_lang != self.last_language;
+            self.last_language = cur_lang;
+            self.last_time_zone = cur_tz;
+            if lang_changed {
+                self.translations
+                    .set_current_target_lang(target_language_for_locale(cur_lang));
+                self.queue_auto_translations();
             }
-        }
-
-        if self.source.is_none() && self.account_id.is_some() && self.ensure_service(ctx) {
-            let preserve_warm = self.warm_restored || !self.feed.is_empty();
-            self.start_for_current_account(ctx, preserve_warm);
-        }
-
-        let current_lang = ctx.host.language.current();
-        if current_lang != self.last_language {
-            self.last_language = current_lang;
-            self.list_handle = None;
-            self.toolbar_dirty = true;
-            self.body_dirty = true;
+            self.heights_dirty = true;
+            self.list_rebind_dirty = true;
             self.status_dirty = true;
-            if let Some(dialog) = self.dialog.as_mut() {
-                dialog.mark_shell_dirty();
-            }
         }
 
-        let current_tz = ctx.host.current_time_zone(ctx.reactive);
-        if current_tz != self.last_time_zone {
-            self.last_time_zone = current_tz;
-            self.body_dirty = true;
-        }
-
-        self.sync_layout_metrics(ctx);
-        self.drain_service_updates();
-        self.apply_ui_actions(ctx);
+        self.drain_async_inputs(ctx);
+        self.process_ui_actions(ctx);
         self.flush_ui(ctx);
     }
 
     fn retry(&mut self, ctx: &mut WidgetContext<'_>) {
-        self.account_id = ctx.host.account.current();
-        self.last_account_gen = ctx.host.account.generation();
-        let preserve_warm = !self.feed.is_empty();
-        self.start_for_current_account(ctx, preserve_warm);
+        if matches!(self.error, Some(ref e) if e.is_entitlement_required()) {
+            self.open_account_portal(ctx);
+            return;
+        }
+        let keep_existing = !self.engine.is_empty();
+        self.start_for_current_account(ctx, keep_existing);
         self.flush_ui(ctx);
     }
 
     fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
         let next_lang = ctx.host.language.current();
         if next_lang != self.last_language {
-            self.list_handle = None;
+            self.last_language = next_lang;
+            self.translations
+                .set_current_target_lang(target_language_for_locale(next_lang));
+            self.queue_auto_translations();
+            self.heights_dirty = true;
         }
-        self.last_language = next_lang;
         self.last_time_zone = ctx.host.current_time_zone(ctx.reactive);
-        if let Some(handle) = &self.list_handle {
-            handle.sync_theme(ctx.ui.window, &ctx.ui.theme);
-        }
-        self.toolbar_dirty = true;
-        self.body_dirty = true;
+        self.list_rebind_dirty = true;
         self.status_dirty = true;
-        if let Some(dialog) = self.dialog.as_mut() {
-            dialog.mark_shell_dirty();
-        }
         self.flush_ui(ctx);
     }
 
     fn config(&self) -> Self::Config {
-        XFeedConfig
+        self.config.clone()
     }
 
     fn dehydrate(&mut self, _ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
         let account_id = self.account_id.clone()?;
-        if self.selections.is_none() && self.feed.is_empty() {
+        if self.engine.is_empty() && self.selections.is_none() {
             return None;
         }
         Some(XFeedWarm {
             account_id,
             selections: self.selections.clone(),
             session_quota: self.session_quota,
-            tweets: self.feed.to_vec(),
-            profiles: self.feed.profiles_clone(),
-            scroll_y: self.scroll_y,
+            tweets: self.engine.to_warm_tweets(),
+            profiles: self.engine.profiles_clone(),
+            scroll_y: self.view.scroll_y(),
+            paused: self.paused,
         })
     }
 
     fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
-        if let Some(service) = self.service.as_mut() {
-            service.shutdown();
+        if let Some(svc) = self.service.as_mut() {
+            svc.shutdown();
         }
-        self.service = None;
-        self.list_handle = None;
-        if let Some(mut dialog) = self.dialog.take() {
-            dialog.close(&mut ctx.ui);
+        let _ = self.view.dismiss_popovers(ctx.ui.window, &ctx.ui.theme);
+        self.view.hover_card_mut().unmount(ctx.ui.window);
+        if let Some(d) = self.manage_dialog.take() {
+            d.close(ctx.ui.window);
         }
-        clear_children_and_layout_cache(&mut ctx.ui, self.header_slot);
-        clear_children_and_layout_cache(&mut ctx.ui, self.body_slot);
+        if let Some(lb) = self.lightbox.take() {
+            lb.close(ctx.ui.window);
+        }
     }
 }

@@ -967,6 +967,7 @@ fn kytrix_protocol_alignment_rejects_legacy_crates_symbols_endpoints_and_polling
         "fear_and_greed",
         "pentagon_pizza_index",
         "market_indices",
+        "x_feed",
     ] {
         write_file(
             dir.path(),
@@ -976,7 +977,7 @@ fn kytrix_protocol_alignment_rejects_legacy_crates_symbols_endpoints_and_polling
     }
 
     let err = audit::run(dir.path()).expect_err("all protocol alignment violations must fail");
-    assert!(matches!(err, AuditError::Violations { violations: 29 }));
+    assert!(matches!(err, AuditError::Violations { violations: 30 }));
 }
 
 #[test]

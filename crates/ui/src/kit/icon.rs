@@ -90,6 +90,7 @@ define_icons! {
         ArrowCounterClockwise => "arrow-counter-clockwise",
         Equalizer => "equalizer",
         Pause => "pause", Star => "star", Translate => "translate", Prohibit => "prohibit",
+        Image => "image", Quotes => "quotes", Rows => "rows", Cards => "cards",
     }
     chart {
         ChartCandles => "candles",
