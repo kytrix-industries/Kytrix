@@ -55,3 +55,14 @@
 * 触及对应子目录时，须在此基础上叠加执行该子目录 `AGENTS.md` 规定的专属门禁（如 `--group foundation`、`--group data`、`--crate ui`、`--group platform`）。
 * 所有验收命令必须在最后一次改动后验证通过；严禁通过新增 `#[allow(...)]`、跳过或忽略测试（`#[ignore]`）、放宽 `perf-gate` 回归阈值（`--max-regression-pct`）或人为刷分/逃避覆盖率等方式绕过失败。
 * 若因宿主环境或工具链缺失导致任一命令无法执行，必须如实报告阻塞原因，不得声称验收通过。
+
+## 8. 数值边界与热路径安全
+
+* 禁止对动态边界直接调用裸 `f32::clamp` / `f64::clamp`：
+  * 在 `crates/ui` 及上层 crate（`widget`、`widgets/*`、`kytrix`）中，凡 `min` / `max` 非编译期有序常量时，优先使用 `ui::math::{clamp_f32, clamp_f64}`，或在局部先清洗有限性并保证 `lo <= hi`。
+  * 在 `crates/platform/*` 等零 `ui` 依赖 crate 中，对浮点及 OS/驱动/字体返回的外部上下界（如 Vulkan surface extent、OpenType `fvar` 轴、atlas 尺寸）必须显式校验有限性并用 `hi = hi.max(lo)` 强制有序后再 clamp。
+* 防 IEEE-754 舍入倒挂与 `NaN` 漏判：
+  * 禁止以 `(lo + span) - len` 形式计算上界并与 `lo` 配对 clamp（多 DPI 小数缩放下 1 ULP 舍入会导致 `lo > hi` panic）；必须改写为 `lo + (span - len).max(0.0)` 并 `.max(lo)`。
+  * 数值前置早退禁止写 `if x <= threshold { return; }`（`NaN <= threshold` 为 `false` 会放行 `NaN`），必须写 `if !(x.is_finite() && x > threshold) { return; }`。
+* 热路径防御的冷热拆分：在 `perf-gate` 覆盖的帧/循环热路径中添加边界校验时，采用极简 `#[inline(always)]` 快路径（如先判 `min <= max` 再调用 `.clamp` 并检验 `is_finite()`，让 LLVM 消除 panic 分支）配合 `#[cold] #[inline(never)]` 非有限兜底，并将循环不变的边界清洗外提；禁止为此引入 `#[allow(clippy::manual_clamp)]`。
+* 跨 OS `#[cfg(target_os = "...")]` 代码修改：在单平台宿主机修改未参与当前编译的 `windows/`、`macos/`、`linux/` 模块时，须逐行核对导入、类型、可见性与对应 `*_tests.rs` 单元测试，避免破坏三端 CI。
