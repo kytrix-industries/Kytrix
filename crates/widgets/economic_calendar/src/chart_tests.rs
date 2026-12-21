@@ -69,6 +69,20 @@ fn chart_builds_dual_layers_and_caches_geometry() {
     assert_eq!(geom.points.len(), 12);
     assert!(!geom.base_content.layers.is_empty());
     assert!(geom.main_plot.height > geom.surprise_plot.height);
+    assert!(geom.main_plot.x >= 8.0);
+    assert!(geom.width - (geom.main_plot.x + geom.main_plot.width) >= 8.0);
+    assert!(!geom.left_y_ticks.is_empty() && geom.left_y_ticks.len() <= 3);
+    assert!(!geom.right_y_ticks.is_empty() && geom.right_y_ticks.len() <= 3);
+    for &(y, _) in &geom.left_y_ticks {
+        assert!(y.is_finite());
+        assert!(y >= geom.surprise_plot.y && y <= geom.surprise_plot.y + geom.surprise_plot.height);
+    }
+    for &(y, _) in &geom.right_y_ticks {
+        assert!(y.is_finite());
+        assert!(y >= geom.main_plot.y && y <= geom.main_plot.y + geom.main_plot.height);
+    }
+    assert!(geom.points[0].x >= 8.0);
+    assert!(geom.points[11].x <= geom.width - 8.0);
 
     let has_bars = geom
         .base_content
@@ -199,4 +213,102 @@ fn chart_handles_empty_single_point_and_period_slicing() {
     assert_eq!(format_axis_number(1_500_000.0).as_str(), "1.5M");
     assert_eq!(format_axis_number(25_000.0).as_str(), "25.0K");
     assert_eq!(format_axis_number(-0.0).as_str(), "0");
+}
+
+#[test]
+fn chart_dual_axis_ticks_capped_and_finite_on_edge_cases() {
+    let theme = Theme::dark();
+
+    let wide_range: Vec<CalendarHistoryPoint> = (0..10)
+        .map(|i| {
+            let a = (i as f64) * 13.7 - 27.4;
+            let f = (i as f64) * 4.1 - 8.2;
+            pt(
+                2025,
+                (i % 12) as u8 + 1,
+                10,
+                Some(a),
+                Some(f),
+                Some(f - 1.0),
+            )
+        })
+        .collect();
+    let mut g_wide = CachedChartGeometry::new();
+    assert!(g_wide.rebuild_if_needed(
+        &wide_range,
+        HistoryPeriod::All,
+        CalendarPolarity::HigherIsStronger,
+        420.0,
+        184.0,
+        &theme,
+    ));
+    assert!(!g_wide.left_y_ticks.is_empty() && g_wide.left_y_ticks.len() <= 3);
+    assert!(!g_wide.right_y_ticks.is_empty() && g_wide.right_y_ticks.len() <= 3);
+    assert!(g_wide.main_plot.x >= 8.0);
+    assert!(g_wide.surprise_plot.x >= 8.0);
+    assert!(g_wide.width - (g_wide.main_plot.x + g_wide.main_plot.width) >= 8.0);
+
+    let zero_span = vec![
+        pt(2025, 1, 10, Some(3.0), Some(3.0), Some(3.0)),
+        pt(2025, 2, 10, Some(3.0), Some(3.0), Some(3.0)),
+    ];
+    let mut g_zero = CachedChartGeometry::new();
+    assert!(g_zero.rebuild_if_needed(
+        &zero_span,
+        HistoryPeriod::All,
+        CalendarPolarity::HigherIsStronger,
+        360.0,
+        184.0,
+        &theme,
+    ));
+    assert!(g_zero.left_y_ticks.len() <= 3);
+    assert!(g_zero.right_y_ticks.len() <= 3);
+    assert!(g_zero.surprise_zero_y.is_finite());
+    for &(y, _) in g_zero.left_y_ticks.iter().chain(&g_zero.right_y_ticks) {
+        assert!(y.is_finite());
+    }
+
+    let non_finite = vec![
+        pt(
+            2025,
+            1,
+            10,
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+        ),
+        pt(2025, 2, 10, Some(f64::INFINITY), Some(f64::NAN), None),
+    ];
+    let mut g_nf = CachedChartGeometry::new();
+    assert!(g_nf.rebuild_if_needed(
+        &non_finite,
+        HistoryPeriod::All,
+        CalendarPolarity::HigherIsStronger,
+        f32::NAN,
+        10.0,
+        &theme,
+    ));
+    assert!(g_nf.width.is_finite() && g_nf.height.is_finite());
+    assert!(g_nf.surprise_zero_y.is_finite());
+    assert!(g_nf.left_y_ticks.len() <= 3);
+    assert!(g_nf.right_y_ticks.len() <= 3);
+    for pt_geom in &g_nf.points {
+        assert!(pt_geom.x.is_finite());
+    }
+
+    let mut g_tiny = CachedChartGeometry::new();
+    assert!(g_tiny.rebuild_if_needed(
+        &wide_range,
+        HistoryPeriod::All,
+        CalendarPolarity::HigherIsStronger,
+        12.0,
+        14.0,
+        &theme,
+    ));
+    assert!(g_tiny.width >= 40.0 && g_tiny.height >= 60.0);
+    assert!(g_tiny.left_y_ticks.len() <= 3);
+    assert!(g_tiny.right_y_ticks.len() <= 3);
+    for &(y, _) in g_tiny.left_y_ticks.iter().chain(&g_tiny.right_y_ticks) {
+        assert!(y.is_finite());
+    }
 }

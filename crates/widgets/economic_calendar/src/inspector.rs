@@ -1,4 +1,8 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 
 use data_core::time::UnixMillis;
 use i18n::t;
@@ -23,7 +27,8 @@ use ui::{
     },
     interaction::{EventPhase, PopupAlign, PopupId, PopupSide, Propagation, RoutedEvent},
     kit::{context::UiContext, icon::IconName, surface::Separator},
-    math::{LogicalEdges, LogicalPoint, LogicalPx, px},
+    math::{LogicalEdges, LogicalPoint, LogicalPx, clamp_f32, px},
+    runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
     theme::{ControlSize, TextRole, Theme},
@@ -43,10 +48,10 @@ use crate::{
 };
 
 const PAST_TABLE_POOL: usize = 8;
-const Y_TICK_POOL: usize = 6;
+const Y_TICK_POOL_PER_SIDE: usize = 3;
 const X_TICK_POOL: usize = 5;
 const CHART_HEIGHT_PX: f32 = 184.0;
-const Y_AXIS_COL_WIDTH_PX: f32 = 44.0;
+const Y_AXIS_COL_WIDTH_PX: f32 = 46.0;
 const X_AXIS_HEIGHT_PX: f32 = 18.0;
 const HOVER_CARD_WIDTH_PX: f32 = 216.0;
 const MODAL_WIDTH_PX: f32 = 600.0;
@@ -106,6 +111,7 @@ pub enum InspectorAction {
     OpenSourceUrl(SmolStr),
     FilterCountry(SmolStr),
     FilterCategory(CalendarCategory),
+    PlotLayoutChanged,
     ModalDismissed(PopupId),
 }
 
@@ -145,9 +151,9 @@ impl ChartHoverCardDom {
         let surprise_lbl = lang.text("widget.economic_calendar.surprise");
 
         let handle = HoverCard::new()
-            .side(PopupSide::Top)
+            .side(PopupSide::Bottom)
             .align(PopupAlign::Center)
-            .offset(8.0)
+            .offset(12.0)
             .margin(8.0)
             .width(px(HOVER_CARD_WIDTH_PX))
             .padding(LogicalEdges::all(sp.sm))
@@ -316,6 +322,7 @@ impl ChartHoverCardDom {
 pub struct InspectorBodyDom {
     scroll_area: ScrollAreaHandle,
     title_node: NodeId,
+    imp_wrap: NodeId,
     meta_text_node: NodeId,
     category_badge: BadgeHandle,
     imp_bars: [NodeId; 3],
@@ -335,11 +342,28 @@ pub struct InspectorBodyDom {
     revised_val: NodeId,
     chart_header_lbl: NodeId,
     period_seg: SegmentedControlHandle,
+    chart_legend_row: NodeId,
+    legend_surprise_swatch: NodeId,
+    legend_surprise_lbl: NodeId,
+    legend_actual_swatch: NodeId,
+    legend_actual_lbl: NodeId,
+    legend_forecast_dashes: [NodeId; 2],
+    legend_forecast_lbl: NodeId,
+    left_y_axis_col: NodeId,
+    left_y_divider: NodeId,
     plot_box: NodeId,
+    right_y_divider: NodeId,
+    right_y_axis_col: NodeId,
+    x_axis_divider: NodeId,
     base_chart_node: NodeId,
     crosshair_chart_node: NodeId,
-    y_ticks: [NodeId; Y_TICK_POOL],
+    left_y_ticks: [NodeId; Y_TICK_POOL_PER_SIDE],
+    right_y_ticks: [NodeId; Y_TICK_POOL_PER_SIDE],
     x_ticks: [NodeId; X_TICK_POOL],
+    last_left_y: [f32; Y_TICK_POOL_PER_SIDE],
+    last_right_y: [f32; Y_TICK_POOL_PER_SIDE],
+    last_x: [f32; X_TICK_POOL],
+    plot_width_hint: f32,
     chart_status_node: NodeId,
     chart_hover: ChartHoverCardDom,
     chart_geom: CachedChartGeometry,
@@ -370,6 +394,8 @@ impl InspectorBodyDom {
         lang: &LanguageState,
         show_close_btn: bool,
         period: HistoryPeriod,
+        plot_width_hint: f32,
+        dispatcher: Dispatcher,
         actions: Rc<RefCell<Vec<InspectorAction>>>,
     ) -> Self {
         let theme = ui.theme.clone();
@@ -413,12 +439,11 @@ impl InspectorBodyDom {
         let eid_pin = Rc::clone(&active_event_id);
         let q_pin = Rc::clone(&actions);
         let pin_btn = IconButton::new(
-            IconName::Pin,
+            IconName::Star,
             lang.text("widget.economic_calendar.pin_event"),
         )
         .size(ControlSize::Xs)
-        .style(IconButtonStyle::Surface)
-        .tone(ButtonTone::Default)
+        .style(IconButtonStyle::TintOnly)
         .mount_with(ui, hdr_btns, move || {
             if let Some(eid) = eid_pin.borrow().clone() {
                 q_pin.borrow_mut().push(InspectorAction::TogglePin(eid));
@@ -432,8 +457,7 @@ impl InspectorBodyDom {
             lang.text("widget.economic_calendar.copy_summary"),
         )
         .size(ControlSize::Xs)
-        .style(IconButtonStyle::Surface)
-        .tone(ButtonTone::Default)
+        .style(IconButtonStyle::TintOnly)
         .mount_with(ui, hdr_btns, move || {
             if let Some(eid) = eid_copy.borrow().clone() {
                 q_copy.borrow_mut().push(InspectorAction::CopySummary(eid));
@@ -451,13 +475,6 @@ impl InspectorBodyDom {
         });
 
         let meta_row = mount_box_plain(ui, content, row_w(sp.xs.0).align_center().wrap());
-        let meta_text_node = ui.mount_text_styled(
-            meta_row,
-            SmolStr::new_static(""),
-            compact_text_style(&theme, TextRole::Meta, p.text_secondary, TextAlign::Start),
-            ls().flex_shrink(1.0).min_width(px(0.0)),
-        );
-        let category_badge = Badge::new("").tone(BadgeTone::Neutral).mount(ui, meta_row);
         let imp_wrap = mount_box_plain(ui, meta_row, row_c(2.0).flex_shrink(0.0));
         let imp_bars = std::array::from_fn(|idx| {
             let h = match idx {
@@ -473,6 +490,13 @@ impl InspectorBodyDom {
                 theme.radius.none,
             )
         });
+        let meta_text_node = ui.mount_text_styled(
+            meta_row,
+            SmolStr::new_static(""),
+            compact_text_style(&theme, TextRole::Meta, p.text_secondary, TextAlign::Start),
+            ls().flex_shrink(1.0).min_width(px(0.0)),
+        );
+        let category_badge = Badge::new("").tone(BadgeTone::Neutral).mount(ui, meta_row);
 
         let time_row = mount_box_plain(ui, content, row_w(sp.sm.0).align_center().wrap());
         let local_time_node = ui.mount_text_styled(
@@ -595,9 +619,98 @@ impl InspectorBodyDom {
         let chart_outer = mount_box_plain(
             ui,
             chart_card,
-            col_g(2.0).width_percent(1.0).min_width(px(0.0)),
+            col_g(4.0).width_percent(1.0).min_width(px(0.0)),
         );
-        let plot_row = mount_box_plain(ui, chart_outer, row_w(4.0).height(px(CHART_HEIGHT_PX)));
+        let chart_legend_row = mount_box_plain(
+            ui,
+            chart_outer,
+            row_w(sp.sm.0).justify_between().align_center().wrap(),
+        );
+        let legend_left = mount_box_plain(ui, chart_legend_row, row_c(sp.xs.0).flex_shrink(0.0));
+        let legend_surprise_swatch = box_bg(
+            ui,
+            legend_left,
+            ls().size(px(8.0), px(8.0)).flex_shrink(0.0),
+            p.market_up,
+            theme.radius.base,
+        );
+        let legend_surprise_lbl = ui.mount_text_styled(
+            legend_left,
+            lang.text("widget.economic_calendar.chart_legend_surprise"),
+            compact_text_style(&theme, TextRole::Meta, p.text_secondary, TextAlign::Start),
+            ls(),
+        );
+
+        let legend_right = mount_box_plain(ui, chart_legend_row, row_c(sp.sm.0).flex_shrink(0.0));
+        let legend_actual_grp = mount_box_plain(ui, legend_right, row_c(sp.xs.0).flex_shrink(0.0));
+        let legend_actual_swatch = box_bg(
+            ui,
+            legend_actual_grp,
+            ls().size(px(6.0), px(6.0)).flex_shrink(0.0),
+            p.chart_series[0],
+            theme.radius.pill,
+        );
+        let legend_actual_lbl = ui.mount_text_styled(
+            legend_actual_grp,
+            lang.text("widget.economic_calendar.chart_legend_actual"),
+            compact_text_style(&theme, TextRole::Meta, p.text_secondary, TextAlign::Start),
+            ls(),
+        );
+        let legend_forecast_grp =
+            mount_box_plain(ui, legend_right, row_c(sp.xs.0).flex_shrink(0.0));
+        let legend_forecast_dash_row =
+            mount_box_plain(ui, legend_forecast_grp, row_c(2.0).flex_shrink(0.0));
+        let legend_forecast_dashes = std::array::from_fn(|_| {
+            box_bg(
+                ui,
+                legend_forecast_dash_row,
+                ls().size(px(4.0), px(1.5)).flex_shrink(0.0),
+                p.text_muted.with_opacity(0.75),
+                theme.radius.none,
+            )
+        });
+        let legend_forecast_lbl = ui.mount_text_styled(
+            legend_forecast_grp,
+            lang.text("widget.economic_calendar.chart_legend_forecast"),
+            compact_text_style(&theme, TextRole::Meta, p.text_secondary, TextAlign::Start),
+            ls(),
+        );
+
+        let plot_row = mount_box_plain(ui, chart_outer, row_w(0.0).height(px(CHART_HEIGHT_PX)));
+        let left_y_axis_col = mount_box_plain(
+            ui,
+            plot_row,
+            ls().column()
+                .width(px(Y_AXIS_COL_WIDTH_PX))
+                .height_percent(1.0)
+                .flex_shrink(0.0)
+                .relative()
+                .overflow_hidden(),
+        );
+        let left_y_ticks = std::array::from_fn(|_| {
+            let n = ui.mount_text_styled(
+                left_y_axis_col,
+                SmolStr::new_static(""),
+                compact_text_style(
+                    &theme,
+                    TextRole::NumericCompact,
+                    p.text_muted,
+                    TextAlign::End,
+                )
+                .tabular(),
+                ls().display_none(),
+            );
+            ui.window.set_pointer_transparent(n, true);
+            n
+        });
+        let left_y_divider = box_bg(
+            ui,
+            plot_row,
+            ls().width(px(1.0)).height_percent(1.0).flex_shrink(0.0),
+            p.divider,
+            theme.radius.none,
+        );
+
         let plot_box = ui.mount_box(
             plot_row,
             ls().flex_grow(1.0)
@@ -605,9 +718,7 @@ impl InspectorBodyDom {
                 .min_width(px(0.0))
                 .relative()
                 .overflow_hidden(),
-            VisualStyle::default()
-                .with_background(p.chart_canvas)
-                .with_radius(theme.radius.base),
+            VisualStyle::default(),
         );
         ui.set_cursor(plot_box, Cursor::Crosshair);
 
@@ -635,7 +746,14 @@ impl InspectorBodyDom {
         ui.set_local_layer(chart_status_node, LocalLayer::Raised);
         ui.window.set_pointer_transparent(chart_status_node, true);
 
-        let y_axis_col = mount_box_plain(
+        let right_y_divider = box_bg(
+            ui,
+            plot_row,
+            ls().width(px(1.0)).height_percent(1.0).flex_shrink(0.0),
+            p.divider,
+            theme.radius.none,
+        );
+        let right_y_axis_col = mount_box_plain(
             ui,
             plot_row,
             ls().column()
@@ -645,45 +763,95 @@ impl InspectorBodyDom {
                 .relative()
                 .overflow_hidden(),
         );
-        let y_ticks = std::array::from_fn(|_| {
+        let right_y_ticks = std::array::from_fn(|_| {
             let n = ui.mount_text_styled(
-                y_axis_col,
+                right_y_axis_col,
                 SmolStr::new_static(""),
                 compact_text_style(
                     &theme,
                     TextRole::NumericCompact,
                     p.text_muted,
                     TextAlign::Start,
-                ),
+                )
+                .tabular(),
                 ls().display_none(),
             );
             ui.window.set_pointer_transparent(n, true);
             n
         });
 
-        let x_axis_row = mount_box_plain(
+        let x_axis_divider = box_bg(
             ui,
             chart_outer,
-            ls().row()
-                .width_percent(1.0)
+            ls().width_percent(1.0).height(px(1.0)).flex_shrink(0.0),
+            p.divider,
+            theme.radius.none,
+        );
+        let x_axis_wrap = mount_box_plain(
+            ui,
+            chart_outer,
+            row_w(0.0)
                 .height(px(X_AXIS_HEIGHT_PX))
+                .flex_shrink(0.0)
+                .overflow_hidden(),
+        );
+        let _left_x_spacer = mount_box_plain(
+            ui,
+            x_axis_wrap,
+            ls().width(px(Y_AXIS_COL_WIDTH_PX + 1.0))
+                .height_percent(1.0)
+                .flex_shrink(0.0),
+        );
+        let x_axis_box = mount_box_plain(
+            ui,
+            x_axis_wrap,
+            ls().row()
+                .flex_grow(1.0)
+                .height_percent(1.0)
+                .min_width(px(0.0))
                 .relative()
                 .overflow_hidden(),
         );
         let x_ticks = std::array::from_fn(|_| {
             let n = ui.mount_text_styled(
-                x_axis_row,
+                x_axis_box,
                 SmolStr::new_static(""),
                 compact_text_style(
                     &theme,
                     TextRole::NumericCompact,
                     p.text_muted,
                     TextAlign::Center,
-                ),
+                )
+                .tabular(),
                 ls().display_none(),
             );
             ui.window.set_pointer_transparent(n, true);
             n
+        });
+        let _right_x_spacer = mount_box_plain(
+            ui,
+            x_axis_wrap,
+            ls().width(px(Y_AXIS_COL_WIDTH_PX + 1.0))
+                .height_percent(1.0)
+                .flex_shrink(0.0),
+        );
+
+        let last_reported_size = Rc::new(Cell::new((0.0_f32, 0.0_f32)));
+        let q_layout = Rc::clone(&actions);
+        ui.window.on_layout_change(plot_box, move |geom, _| {
+            let w = geom.world_rect.size.width.value();
+            let h = geom.world_rect.size.height.value();
+            if !(w.is_finite() && h.is_finite() && w > 24.0 && h > 24.0) {
+                return;
+            }
+            let (pw, ph) = last_reported_size.get();
+            if (w - pw).abs() > 0.5 || (h - ph).abs() > 0.5 {
+                last_reported_size.set((w, h));
+                q_layout
+                    .borrow_mut()
+                    .push(InspectorAction::PlotLayoutChanged);
+                dispatcher.wake();
+            }
         });
 
         let q_hover = Rc::clone(&actions);
@@ -907,9 +1075,16 @@ impl InspectorBodyDom {
                 }
             });
 
+        let plot_width_hint = if plot_width_hint.is_finite() && plot_width_hint > 24.0 {
+            plot_width_hint
+        } else {
+            320.0
+        };
+
         Self {
             scroll_area,
             title_node,
+            imp_wrap,
             meta_text_node,
             category_badge,
             imp_bars,
@@ -929,11 +1104,28 @@ impl InspectorBodyDom {
             revised_val,
             chart_header_lbl,
             period_seg,
+            chart_legend_row,
+            legend_surprise_swatch,
+            legend_surprise_lbl,
+            legend_actual_swatch,
+            legend_actual_lbl,
+            legend_forecast_dashes,
+            legend_forecast_lbl,
+            left_y_axis_col,
+            left_y_divider,
             plot_box,
+            right_y_divider,
+            right_y_axis_col,
+            x_axis_divider,
             base_chart_node,
             crosshair_chart_node,
-            y_ticks,
+            left_y_ticks,
+            right_y_ticks,
             x_ticks,
+            last_left_y: [f32::NAN; Y_TICK_POOL_PER_SIDE],
+            last_right_y: [f32::NAN; Y_TICK_POOL_PER_SIDE],
+            last_x: [f32::NAN; X_TICK_POOL],
+            plot_width_hint,
             chart_status_node,
             chart_hover,
             chart_geom: CachedChartGeometry::new(),
@@ -1020,9 +1212,9 @@ impl InspectorBodyDom {
         self.pin_btn.set_icon(
             window,
             if pinned {
-                IconName::PinSlash
+                IconName::StarFill
             } else {
-                IconName::Pin
+                IconName::Star
             },
             theme,
         );
@@ -1116,18 +1308,22 @@ impl InspectorBodyDom {
         self.period_seg
             .set_disabled(window, history.is_empty(), theme);
 
-        let plot_w = window
-            .node_geometry(self.plot_box)
+        let measured_geom = window.node_geometry(self.plot_box);
+        let plot_w = measured_geom
             .map(|g| g.world_rect.size.width.value())
-            .filter(|&w| w > 24.0)
-            .unwrap_or(320.0);
+            .filter(|&w| w.is_finite() && w > 24.0)
+            .unwrap_or(self.plot_width_hint);
+        let plot_h = measured_geom
+            .map(|g| g.world_rect.size.height.value())
+            .filter(|&h| h.is_finite() && h > 24.0)
+            .unwrap_or(CHART_HEIGHT_PX);
 
         let chart_rebuilt = self.chart_geom.rebuild_if_needed(
             history,
             period,
             event.raw.polarity,
             plot_w,
-            CHART_HEIGHT_PX,
+            plot_h,
             theme,
         );
         if chart_rebuilt {
@@ -1254,18 +1450,16 @@ impl InspectorBodyDom {
         theme: &Theme,
         screen_pos: LogicalPoint,
     ) {
-        let Some(geom) = window.node_geometry(self.plot_box) else {
+        let r = window.node_screen_rect(self.plot_box);
+        let rw = r.size.width.value();
+        let rh = r.size.height.value();
+        if !(rw.is_finite() && rh.is_finite() && rw > 1.0 && rh > 1.0) {
             self.clear_chart_hover(window, theme);
             return;
-        };
-        let r = geom.world_rect;
+        }
         let lx = screen_pos.x.value() - r.origin.x.value();
         let ly = screen_pos.y.value() - r.origin.y.value();
         let Some(idx) = self.chart_geom.hit_test(lx, ly) else {
-            self.clear_chart_hover(window, theme);
-            return;
-        };
-        let Some(point) = self.chart_geom.points.get(idx).cloned() else {
             self.clear_chart_hover(window, theme);
             return;
         };
@@ -1274,8 +1468,12 @@ impl InspectorBodyDom {
             let overlay = self.chart_geom.build_crosshair_overlay(idx, theme);
             window.set_chart(self.crosshair_chart_node, overlay);
         }
-        self.chart_hover
-            .show_point(window, theme, &point, screen_pos);
+        if let Some(point) = self.chart_geom.points.get(idx) {
+            self.chart_hover
+                .show_point(window, theme, point, screen_pos);
+        } else {
+            self.clear_chart_hover(window, theme);
+        }
     }
 
     pub fn clear_chart_hover(&mut self, window: &mut Window, theme: &Theme) {
@@ -1285,14 +1483,16 @@ impl InspectorBodyDom {
         self.chart_hover.hide(window, theme);
     }
 
-    pub fn plot_width_changed(&self, window: &Window) -> bool {
-        let plot_w = window
-            .node_geometry(self.plot_box)
-            .map(|g| g.world_rect.size.width.value())
-            .filter(|&w| w > 24.0)
-            .unwrap_or(320.0)
-            .max(40.0);
-        (plot_w - self.chart_geom.width).abs() > 0.5
+    pub fn plot_size_changed(&self, window: &Window) -> bool {
+        let Some(geom) = window.node_geometry(self.plot_box) else {
+            return false;
+        };
+        let w = geom.world_rect.size.width.value();
+        let h = geom.world_rect.size.height.value();
+        if !(w.is_finite() && h.is_finite() && w > 24.0 && h > 24.0) {
+            return false;
+        }
+        (w - self.chart_geom.width).abs() > 0.5 || (h - self.chart_geom.height).abs() > 0.5
     }
 
     pub fn apply_theme_and_locale(
@@ -1303,12 +1503,50 @@ impl InspectorBodyDom {
     ) {
         let p = theme.palette;
         self.scroll_area.sync_theme(window, theme);
-        let _ = window.set_visual_style(
-            self.plot_box,
-            VisualStyle::default()
-                .with_background(p.chart_canvas)
-                .with_radius(theme.radius.base),
+        let _ = window.set_visual_style(self.plot_box, VisualStyle::default());
+        let period_labels: Vec<SmolStr> = HistoryPeriod::ALL
+            .iter()
+            .map(|per| lang.text(per.label_key()))
+            .collect();
+        let _ = self.period_seg.set_labels(window, &period_labels);
+        self.period_seg.sync_theme(window, theme);
+
+        let _ = window.set_text(
+            self.legend_surprise_lbl,
+            lang.text("widget.economic_calendar.chart_legend_surprise"),
         );
+        let _ = window.set_text(
+            self.legend_actual_lbl,
+            lang.text("widget.economic_calendar.chart_legend_actual"),
+        );
+        let _ = window.set_text(
+            self.legend_forecast_lbl,
+            lang.text("widget.economic_calendar.chart_legend_forecast"),
+        );
+        window.set_text_color(self.legend_surprise_lbl, p.text_secondary);
+        window.set_text_color(self.legend_actual_lbl, p.text_secondary);
+        window.set_text_color(self.legend_forecast_lbl, p.text_secondary);
+        let _ = window.set_visual_style(
+            self.legend_surprise_swatch,
+            bg_vis(p.market_up, theme.radius.base),
+        );
+        let _ = window.set_visual_style(
+            self.legend_actual_swatch,
+            bg_vis(p.chart_series[0], theme.radius.pill),
+        );
+        for &dash in &self.legend_forecast_dashes {
+            let _ = window.set_visual_style(
+                dash,
+                VisualStyle::default().with_background(p.text_muted.with_opacity(0.75)),
+            );
+        }
+        for div in [
+            self.left_y_divider,
+            self.right_y_divider,
+            self.x_axis_divider,
+        ] {
+            let _ = window.set_visual_style(div, VisualStyle::default().with_background(p.divider));
+        }
         window.set_text_color(self.title_node, p.text_primary);
         window.set_text_color(self.meta_text_node, p.text_secondary);
         window.set_text_color(self.local_time_node, p.text_secondary);
@@ -1327,6 +1565,13 @@ impl InspectorBodyDom {
         window.set_text_color(self.source_label_node, p.text_muted);
         window.set_text_color(self.source_name_node, p.text_primary);
 
+        let pin_tip = if self.pin_btn.active() {
+            lang.text("widget.economic_calendar.unpin_event")
+        } else {
+            lang.text("widget.economic_calendar.pin_event")
+        };
+        window.set_tooltip(self.pin_btn.root(), Some(pin_tip.clone()));
+        window.set_a11y_label(self.pin_btn.root(), pin_tip);
         let copy_tip = lang.text("widget.economic_calendar.copy_summary");
         window.set_tooltip(self.copy_btn.root(), Some(copy_tip.clone()));
         window.set_a11y_label(self.copy_btn.root(), copy_tip);
@@ -1378,7 +1623,10 @@ impl InspectorBodyDom {
             let _ = window.set_text(*node, lang.text(key));
             window.set_text_color(*node, p.text_muted);
         }
-        for &n in &self.y_ticks {
+        for &n in &self.left_y_ticks {
+            window.set_text_color(n, p.text_muted);
+        }
+        for &n in &self.right_y_ticks {
             window.set_text_color(n, p.text_muted);
         }
         for &n in &self.x_ticks {
@@ -1440,58 +1688,160 @@ impl InspectorBodyDom {
         self.quick_category_btn.root()
     }
 
-    fn sync_chart_ticks(&self, window: &mut Window, _theme: &Theme) {
-        let mut tick_idx = 0usize;
-        for &(y, ref label) in &self.chart_geom.main_y_ticks {
-            if tick_idx >= self.y_ticks.len() {
+    pub const fn left_y_axis_node(&self) -> NodeId {
+        self.left_y_axis_col
+    }
+
+    pub const fn right_y_axis_node(&self) -> NodeId {
+        self.right_y_axis_col
+    }
+
+    pub const fn left_y_tick_nodes(&self) -> &[NodeId; Y_TICK_POOL_PER_SIDE] {
+        &self.left_y_ticks
+    }
+
+    pub const fn right_y_tick_nodes(&self) -> &[NodeId; Y_TICK_POOL_PER_SIDE] {
+        &self.right_y_ticks
+    }
+
+    pub const fn chart_legend_row_node(&self) -> NodeId {
+        self.chart_legend_row
+    }
+
+    pub const fn imp_bars_node(&self) -> NodeId {
+        self.imp_wrap
+    }
+
+    pub const fn imp_bar_nodes(&self) -> [NodeId; 3] {
+        self.imp_bars
+    }
+
+    pub const fn meta_text_node(&self) -> NodeId {
+        self.meta_text_node
+    }
+
+    pub const fn category_badge_node(&self) -> NodeId {
+        self.category_badge.root()
+    }
+
+    pub fn pin_btn_node(&self) -> NodeId {
+        self.pin_btn.root()
+    }
+
+    pub fn copy_btn_node(&self) -> NodeId {
+        self.copy_btn.root()
+    }
+
+    pub const fn chart_geom(&self) -> &CachedChartGeometry {
+        &self.chart_geom
+    }
+
+    fn sync_chart_ticks(&mut self, window: &mut Window, _theme: &Theme) {
+        let plot_w = if self.chart_geom.width.is_finite() && self.chart_geom.width > 24.0 {
+            self.chart_geom.width
+        } else {
+            self.plot_width_hint
+        };
+        let plot_h = if self.chart_geom.height.is_finite() && self.chart_geom.height > 24.0 {
+            self.chart_geom.height
+        } else {
+            CHART_HEIGHT_PX
+        };
+        let max_top = (plot_h - 14.0).max(0.0);
+
+        let mut left_idx = 0usize;
+        for &(y, ref label) in &self.chart_geom.left_y_ticks {
+            if left_idx >= self.left_y_ticks.len() {
                 break;
             }
-            let node = self.y_ticks[tick_idx];
-            let _ = window.set_layout_style(
-                node,
-                ls().absolute()
-                    .inset_xy(px(2.0), px((y - 7.0).clamp(0.0, CHART_HEIGHT_PX - 14.0)))
-                    .width(px(Y_AXIS_COL_WIDTH_PX - 2.0)),
-            );
-            let _ = window.set_text(node, label.clone());
-            tick_idx += 1;
-        }
-        for &(y, ref label) in &self.chart_geom.surprise_y_ticks {
-            if tick_idx >= self.y_ticks.len() {
-                break;
+            if !y.is_finite() {
+                continue;
             }
-            let node = self.y_ticks[tick_idx];
-            let _ = window.set_layout_style(
-                node,
-                ls().absolute()
-                    .inset_xy(px(2.0), px((y - 7.0).clamp(0.0, CHART_HEIGHT_PX - 14.0)))
-                    .width(px(Y_AXIS_COL_WIDTH_PX - 2.0)),
-            );
-            let _ = window.set_text(node, label.clone());
-            tick_idx += 1;
+            let top = clamp_f32(y - 7.0, 0.0, max_top);
+            let node = self.left_y_ticks[left_idx];
+            if !self.last_left_y[left_idx].is_finite()
+                || (self.last_left_y[left_idx] - top).abs() > 0.25
+            {
+                self.last_left_y[left_idx] = top;
+                let _ = window.set_layout_style(
+                    node,
+                    ls().absolute()
+                        .inset_xy(px(2.0), px(top))
+                        .width(px(Y_AXIS_COL_WIDTH_PX - 6.0)),
+                );
+            }
+            window.set_text_paint_only(node, label.clone());
+            left_idx += 1;
         }
-        while tick_idx < self.y_ticks.len() {
-            let _ = window.set_layout_style(self.y_ticks[tick_idx], ls().display_none());
-            tick_idx += 1;
+        while left_idx < self.left_y_ticks.len() {
+            if self.last_left_y[left_idx].is_finite() {
+                self.last_left_y[left_idx] = f32::NAN;
+                let _ = window.set_layout_style(self.left_y_ticks[left_idx], ls().display_none());
+                window.set_text_paint_only(self.left_y_ticks[left_idx], SmolStr::new_static(""));
+            }
+            left_idx += 1;
         }
 
+        let mut right_idx = 0usize;
+        for &(y, ref label) in &self.chart_geom.right_y_ticks {
+            if right_idx >= self.right_y_ticks.len() {
+                break;
+            }
+            if !y.is_finite() {
+                continue;
+            }
+            let top = clamp_f32(y - 7.0, 0.0, max_top);
+            let node = self.right_y_ticks[right_idx];
+            if !self.last_right_y[right_idx].is_finite()
+                || (self.last_right_y[right_idx] - top).abs() > 0.25
+            {
+                self.last_right_y[right_idx] = top;
+                let _ = window.set_layout_style(
+                    node,
+                    ls().absolute()
+                        .inset_xy(px(4.0), px(top))
+                        .width(px(Y_AXIS_COL_WIDTH_PX - 6.0)),
+                );
+            }
+            window.set_text_paint_only(node, label.clone());
+            right_idx += 1;
+        }
+        while right_idx < self.right_y_ticks.len() {
+            if self.last_right_y[right_idx].is_finite() {
+                self.last_right_y[right_idx] = f32::NAN;
+                let _ = window.set_layout_style(self.right_y_ticks[right_idx], ls().display_none());
+                window.set_text_paint_only(self.right_y_ticks[right_idx], SmolStr::new_static(""));
+            }
+            right_idx += 1;
+        }
+
+        let max_left = (plot_w - 72.0).max(0.0);
         let mut x_idx = 0usize;
-        let plot_w = self.chart_geom.main_plot.width.max(60.0);
         for &(x, ref label) in &self.chart_geom.x_ticks {
             if x_idx >= self.x_ticks.len() {
                 break;
             }
+            if !x.is_finite() {
+                continue;
+            }
+            let left = clamp_f32(x - 36.0, 0.0, max_left);
             let node = self.x_ticks[x_idx];
-            let left = (x - 36.0).clamp(0.0, (plot_w - 72.0).max(0.0));
-            let _ = window.set_layout_style(
-                node,
-                ls().absolute().inset_xy(px(left), px(2.0)).width(px(72.0)),
-            );
-            let _ = window.set_text(node, label.clone());
+            if !self.last_x[x_idx].is_finite() || (self.last_x[x_idx] - left).abs() > 0.25 {
+                self.last_x[x_idx] = left;
+                let _ = window.set_layout_style(
+                    node,
+                    ls().absolute().inset_xy(px(left), px(2.0)).width(px(72.0)),
+                );
+            }
+            window.set_text_paint_only(node, label.clone());
             x_idx += 1;
         }
         while x_idx < self.x_ticks.len() {
-            let _ = window.set_layout_style(self.x_ticks[x_idx], ls().display_none());
+            if self.last_x[x_idx].is_finite() {
+                self.last_x[x_idx] = f32::NAN;
+                let _ = window.set_layout_style(self.x_ticks[x_idx], ls().display_none());
+                window.set_text_paint_only(self.x_ticks[x_idx], SmolStr::new_static(""));
+            }
             x_idx += 1;
         }
     }
@@ -1549,6 +1899,14 @@ impl InspectorBodyDom {
 pub struct ModalInspectorDom {
     pub modal: ModalHandle,
     pub body: InspectorBodyDom,
+    last_modal_size: (f32, f32),
+}
+
+fn modal_bounds_for_viewport(window: &Window) -> (f32, f32) {
+    let vp = window.viewport();
+    let modal_w = clamp_f32(vp.width.0 - 32.0, 520.0, MODAL_WIDTH_PX);
+    let modal_mh = (vp.height.0 - 48.0).max(320.0);
+    (modal_w, modal_mh)
 }
 
 impl ModalInspectorDom {
@@ -1563,13 +1921,19 @@ impl ModalInspectorDom {
         period: HistoryPeriod,
         zone: UtcOffset,
         now_ms: UnixMillis,
+        dispatcher: Dispatcher,
         actions: Rc<RefCell<Vec<InspectorAction>>>,
     ) -> Self {
+        let (modal_w, modal_mh) = modal_bounds_for_viewport(ui.window);
+        let sp = ui.theme.spacing;
+        let modal_plot_width_hint =
+            (modal_w - 2.0 * (sp.md.0 + sp.sm.0 + sp.sm.0) - 2.0 * (Y_AXIS_COL_WIDTH_PX + 1.0))
+                .max(200.0);
         let q_dismiss = Rc::clone(&actions);
         let modal = ModalShell::new(event.raw.name.clone())
             .preset(ModalPreset::Form)
-            .width(px(MODAL_WIDTH_PX))
-            .max_height(px((ui.window.viewport().height.0 - 48.0).max(320.0)))
+            .width(px(modal_w))
+            .max_height(px(modal_mh))
             .animate_enter(false)
             .mount(
                 ui,
@@ -1580,7 +1944,16 @@ impl ModalInspectorDom {
                 })),
             );
 
-        let mut body = InspectorBodyDom::mount(ui, modal.body(), lang, false, period, actions);
+        let mut body = InspectorBodyDom::mount(
+            ui,
+            modal.body(),
+            lang,
+            false,
+            period,
+            modal_plot_width_hint,
+            dispatcher,
+            actions,
+        );
         let theme = ui.theme.clone();
         body.sync_event(
             ui.window,
@@ -1595,7 +1968,37 @@ impl ModalInspectorDom {
             zone,
             now_ms,
         );
-        Self { modal, body }
+        Self {
+            modal,
+            body,
+            last_modal_size: (modal_w, modal_mh),
+        }
+    }
+
+    pub fn sync_viewport(&mut self, window: &mut Window) {
+        if !window.is_alive(self.modal.panel()) {
+            return;
+        }
+        let (modal_w, modal_mh) = modal_bounds_for_viewport(window);
+        let (last_w, last_h) = self.last_modal_size;
+        if (modal_w - last_w).abs() > 0.5 || (modal_mh - last_h).abs() > 0.5 {
+            self.last_modal_size = (modal_w, modal_mh);
+            let _ = window.set_layout_style(
+                self.modal.panel(),
+                ls().column()
+                    .width(px(modal_w))
+                    .max_size(px(modal_w), px(modal_mh))
+                    .overflow_hidden(),
+            );
+        }
+    }
+
+    pub fn modal_chart_hover_root(&self) -> Option<NodeId> {
+        self.body.chart_hover_card_root()
+    }
+
+    pub fn modal_plot_box_node(&self) -> NodeId {
+        self.body.plot_box_node()
     }
 
     pub fn unmount(&mut self, window: &mut Window) {

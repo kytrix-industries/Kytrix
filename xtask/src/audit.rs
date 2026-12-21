@@ -370,6 +370,7 @@ const RAW_VERTICAL_SCROLL_AXES: &[(&str, &[PatternAtom])] = &[
 
 const ALLOWED_ICON_SVG_PREFIXES: &[&str] = &[
     "../../assets/phosphor-icons/assets/regular/",
+    "../../assets/phosphor-icons/assets/fill/",
     "../../assets/chart/",
     "../../assets/branding/",
 ];
@@ -3042,7 +3043,7 @@ fn check_icon_rs_svgs(path: &Path, tokens: &[Token], violations: &mut Vec<Violat
                 path: path.to_path_buf(),
                 line: macro_tok.line,
                 col: macro_tok.col,
-                detail: "icon.rs `include_str!`/`include_bytes!` must load only from `assets/phosphor-icons/assets/regular/`, `assets/chart/`, or `assets/branding/`".to_owned(),
+                detail: "icon.rs `include_str!`/`include_bytes!` must load only from `assets/phosphor-icons/assets/regular/`, `assets/phosphor-icons/assets/fill/`, `assets/chart/`, or `assets/branding/`".to_owned(),
             });
         }
     });

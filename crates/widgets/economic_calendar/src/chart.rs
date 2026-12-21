@@ -11,7 +11,7 @@ use ui::{
     finance::plot_frame::{
         PlotRect, compute_nice_scale, push_horizontal_grid, push_vertical_crosshair,
     },
-    math::{LogicalPoint, px},
+    math::{LogicalPoint, clamp_f32, px},
     theme::{MarketColorScheme, Theme},
 };
 
@@ -25,8 +25,8 @@ const MAIN_PLOT_RATIO: f32 = 0.65;
 const SUBPLOT_GAP_PX: f32 = 10.0;
 const PLOT_PAD_TOP_PX: f32 = 6.0;
 const PLOT_PAD_BOTTOM_PX: f32 = 4.0;
-const PLOT_PAD_LEFT_PX: f32 = 4.0;
-const PLOT_PAD_RIGHT_PX: f32 = 4.0;
+const PLOT_PAD_LEFT_PX: f32 = 8.0;
+const PLOT_PAD_RIGHT_PX: f32 = 8.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChartPointGeom {
@@ -65,8 +65,8 @@ pub struct CachedChartGeometry {
     pub surprise_zero_y: f32,
     pub base_content: ChartContent,
     pub points: Vec<ChartPointGeom>,
-    pub main_y_ticks: Vec<(f32, SmolStr)>,
-    pub surprise_y_ticks: Vec<(f32, SmolStr)>,
+    pub left_y_ticks: Vec<(f32, SmolStr)>,
+    pub right_y_ticks: Vec<(f32, SmolStr)>,
     pub x_ticks: Vec<(f32, SmolStr)>,
     pub build_count: u64,
 }
@@ -88,8 +88,8 @@ impl CachedChartGeometry {
             surprise_zero_y: 0.0,
             base_content: ChartContent::default(),
             points: Vec::new(),
-            main_y_ticks: Vec::new(),
-            surprise_y_ticks: Vec::new(),
+            left_y_ticks: Vec::new(),
+            right_y_ticks: Vec::new(),
             x_ticks: Vec::new(),
             build_count: 0,
         }
@@ -103,8 +103,8 @@ impl CachedChartGeometry {
         self.key = None;
         self.base_content = ChartContent::default();
         self.points.clear();
-        self.main_y_ticks.clear();
-        self.surprise_y_ticks.clear();
+        self.left_y_ticks.clear();
+        self.right_y_ticks.clear();
         self.x_ticks.clear();
     }
 
@@ -122,12 +122,12 @@ impl CachedChartGeometry {
         theme: &Theme,
     ) -> bool {
         let w = if width.is_finite() {
-            width.max(40.0)
+            clamp_f32(width, 40.0, 16384.0)
         } else {
             40.0
         };
         let h = if height.is_finite() {
-            height.max(60.0)
+            clamp_f32(height, 60.0, 16384.0)
         } else {
             60.0
         };
@@ -161,8 +161,8 @@ impl CachedChartGeometry {
     ) {
         self.base_content = ChartContent::default();
         self.points.clear();
-        self.main_y_ticks.clear();
-        self.surprise_y_ticks.clear();
+        self.left_y_ticks.clear();
+        self.right_y_ticks.clear();
         self.x_ticks.clear();
 
         let sliced = slice_history_by_period(history, period);
@@ -220,12 +220,19 @@ impl CachedChartGeometry {
             main_min = 0.0;
             main_max = 1.0;
         }
-        let main_scale = compute_nice_scale(main_min, main_max, 4);
-        let mut main_tick_ys = Vec::with_capacity(main_scale.ticks.len());
-        for &val in &main_scale.ticks {
-            let y = main_plot.value_to_y(val, main_scale.min, main_scale.max);
-            main_tick_ys.push(y);
-            self.main_y_ticks.push((y, format_axis_number(val)));
+        let main_scale = compute_nice_scale(main_min, main_max, 3);
+        let selected_main = select_up_to_three_ticks(&main_scale.ticks);
+        let mut main_tick_ys = Vec::with_capacity(selected_main.len());
+        for val in selected_main {
+            let y = clamp_f32(
+                main_plot.value_to_y(val, main_scale.min, main_scale.max),
+                main_plot.y,
+                main_plot.y + main_plot.height,
+            );
+            if y.is_finite() {
+                main_tick_ys.push(y);
+                self.right_y_ticks.push((y, format_axis_number(val)));
+            }
         }
 
         if (surprise_max - surprise_min).abs() < 1e-12 {
@@ -233,13 +240,24 @@ impl CachedChartGeometry {
             surprise_max = 1.0;
         }
         let surprise_scale = compute_nice_scale(surprise_min, surprise_max, 3);
-        let surprise_zero_y = surprise_plot.value_to_y(0.0, surprise_scale.min, surprise_scale.max);
+        let surprise_zero_y = clamp_f32(
+            surprise_plot.value_to_y(0.0, surprise_scale.min, surprise_scale.max),
+            surprise_plot.y,
+            surprise_plot.y + surprise_plot.height,
+        );
         self.surprise_zero_y = surprise_zero_y;
-        let mut surprise_tick_ys = Vec::with_capacity(surprise_scale.ticks.len());
-        for &val in &surprise_scale.ticks {
-            let y = surprise_plot.value_to_y(val, surprise_scale.min, surprise_scale.max);
-            surprise_tick_ys.push(y);
-            self.surprise_y_ticks.push((y, format_axis_number(val)));
+        let selected_surprise = select_up_to_three_ticks(&surprise_scale.ticks);
+        let mut surprise_tick_ys = Vec::with_capacity(selected_surprise.len());
+        for val in selected_surprise {
+            let y = clamp_f32(
+                surprise_plot.value_to_y(val, surprise_scale.min, surprise_scale.max),
+                surprise_plot.y,
+                surprise_plot.y + surprise_plot.height,
+            );
+            if y.is_finite() {
+                surprise_tick_ys.push(y);
+                self.left_y_ticks.push((y, format_axis_number(val)));
+            }
         }
 
         let p = theme.palette;
@@ -266,7 +284,7 @@ impl CachedChartGeometry {
         let mut actual_discs: Vec<DiscInstance> = Vec::with_capacity(count);
         let mut forecast_discs: Vec<DiscInstance> = Vec::with_capacity(count);
         let mut surprise_bars: Vec<BarInstance> = Vec::with_capacity(count);
-        let bar_w = ((plot_w / count.max(1) as f32) * 0.54).clamp(2.0, 14.0);
+        let bar_w = clamp_f32((plot_w / count.max(1) as f32) * 0.54, 2.0, 14.0);
 
         for (idx, pt) in sliced.iter().enumerate() {
             let x = main_plot.index_to_x(idx, count);
@@ -382,7 +400,7 @@ impl CachedChartGeometry {
             self.x_ticks
                 .push((self.points[0].x, self.points[0].date_label.clone()));
         } else if count >= 2 {
-            let max_x_ticks = (plot_w / 82.0).floor().clamp(2.0, 5.0) as usize;
+            let max_x_ticks = clamp_f32((plot_w / 82.0).floor(), 2.0, 5.0) as usize;
             let step = ((count - 1) as f32 / (max_x_ticks - 1) as f32).ceil() as usize;
             let mut idx = 0usize;
             while idx < count {
@@ -538,4 +556,11 @@ pub fn format_axis_number(val: f64) -> SmolStr {
         let trimmed = s.trim_end_matches('0').trim_end_matches('.');
         SmolStr::new(trimmed)
     }
+}
+
+fn select_up_to_three_ticks(ticks: &[f64]) -> Vec<f64> {
+    if ticks.len() <= 3 {
+        return ticks.to_vec();
+    }
+    vec![ticks[0], ticks[ticks.len() / 2], ticks[ticks.len() - 1]]
 }

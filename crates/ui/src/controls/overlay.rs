@@ -8,7 +8,7 @@ use smol_str::SmolStr;
 
 use crate::{
     animation::PropertyKind,
-    app::Window,
+    app::{PORTAL_LAYER_STRIDE, Window},
     controls::button::{Button, ButtonTone, IconButton, IconButtonStyle},
     interaction::{
         EventPhase, OverlayLayer, PopupAlign, PopupDismissHandler, PopupId, PopupKind,
@@ -101,7 +101,8 @@ impl Popover {
         let vis = ctx
             .theme
             .overlay_surface_visual(OverlaySurfaceRole::GlassFloating);
-        let root = ctx.mount_in_portal(OverlayLayer::HoverCard, lay, vis);
+        let layer = ctx.window.portal_layer_for_overlay(OverlayLayer::HoverCard);
+        let root = ctx.mount_in_portal(layer, lay, vis);
         ctx.window.set_pointer_transparent(root, true);
         ctx.set_a11y_hidden(root, true);
         ctx.window
@@ -268,6 +269,25 @@ impl PersistentHoverCardHandle {
         card_size: LogicalSize,
         theme: &Theme,
     ) {
+        let target_layer = window.portal_layer_for_overlay(OverlayLayer::HoverCard);
+        let cur_z = window.node_z_index(self.root);
+        let target_bucket = target_layer as i32;
+        let in_target_layer = cur_z >= target_bucket * PORTAL_LAYER_STRIDE
+            && cur_z < (target_bucket + 1) * PORTAL_LAYER_STRIDE;
+        let below_modal = target_layer == OverlayLayer::Modal
+            && window
+                .interaction()
+                .popups
+                .entries()
+                .iter()
+                .filter(|e| e.layer == OverlayLayer::Modal)
+                .map(|e| window.node_z_index(e.container.unwrap_or(e.root)))
+                .max()
+                .is_some_and(|mz| cur_z <= mz);
+        if !in_target_layer || below_modal {
+            let z = window.next_portal_z(target_layer);
+            window.set_z_index(self.root, z);
+        }
         let origin = PopupPlacement {
             anchor,
             side: self.side,
@@ -413,7 +433,8 @@ impl HoverCard {
         let vis = ctx
             .theme
             .overlay_surface_visual(OverlaySurfaceRole::GlassFloating);
-        let root = ctx.mount_in_portal(OverlayLayer::HoverCard, lay, vis);
+        let layer = ctx.window.portal_layer_for_overlay(OverlayLayer::HoverCard);
+        let root = ctx.mount_in_portal(layer, lay, vis);
         ctx.window.set_pointer_transparent(root, true);
         ctx.set_a11y_hidden(root, true);
         ctx.window
@@ -462,7 +483,8 @@ impl HoverCard {
         let vis = ctx
             .theme
             .overlay_surface_visual(OverlaySurfaceRole::GlassFloating);
-        let root = ctx.mount_in_portal(OverlayLayer::HoverCard, lay, vis);
+        let layer = ctx.window.portal_layer_for_overlay(OverlayLayer::HoverCard);
+        let root = ctx.mount_in_portal(layer, lay, vis);
         if self.animate_enter {
             OverlayTransition::animate_enter(ctx, root, OverlayDirection::Center);
         }

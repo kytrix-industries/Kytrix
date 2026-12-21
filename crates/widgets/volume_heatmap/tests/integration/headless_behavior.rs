@@ -96,7 +96,7 @@ fn find_hover_card_root(window: &Window) -> Option<NodeId> {
     let portal = window.portal_root();
     let dom = ui::headless::dump_dom_nodes(window);
     dom.into_iter()
-        .find(|n| n.parent == Some(portal) && (1000..2000).contains(&n.z_index))
+        .find(|n| n.parent == Some(portal) && (1_000_000..2_000_000).contains(&n.z_index))
         .map(|n| n.id)
 }
 

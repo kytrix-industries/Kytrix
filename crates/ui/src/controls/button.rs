@@ -298,6 +298,21 @@ impl ButtonHandle {
         true
     }
 
+    pub fn set_leading_icon(&mut self, window: &mut Window, icon: IconName, theme: &Theme) -> bool {
+        if !window.is_alive(self.root) {
+            return false;
+        }
+        let Some((node, prev_icon)) = self.leading_icon_node else {
+            return false;
+        };
+        if prev_icon == icon {
+            return false;
+        }
+        self.leading_icon_node = Some((node, icon));
+        self.sync_visuals(window, theme);
+        true
+    }
+
     fn sync_visuals(&self, window: &mut Window, theme: &Theme) {
         let is_blocked = self.disabled || self.loading;
         self.blocked.set(is_blocked);
@@ -1235,6 +1250,50 @@ impl SegmentedControlHandle {
             );
         }
         true
+    }
+
+    pub fn set_labels(&mut self, window: &mut Window, labels: &[SmolStr]) -> bool {
+        if !window.is_alive(self.root) {
+            return false;
+        }
+        let mut changed = false;
+        for ((&btn, &slot), lbl) in self.buttons.iter().zip(&self.slots).zip(labels.iter()) {
+            if !window.is_alive(btn) {
+                continue;
+            }
+            if window.a11y_label(btn) != Some(lbl.as_str()) {
+                window.set_a11y_label(btn, lbl.clone());
+                changed = true;
+            }
+            if let SegmentSlot::Label(node) = slot
+                && window.set_text(node, lbl.clone())
+            {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn sync_theme(&self, window: &mut Window, theme: &Theme) {
+        if !window.is_alive(self.root) {
+            return;
+        }
+        let _ = window.set_visual_style(self.root, theme.surface_visual(SurfaceRole::InputWell));
+        let dis = self.disabled.get();
+        let _ = window.set_visual_style(self.capsule, segment_capsule_visual(theme, dis));
+        let cur = self.selected.get();
+        for (idx, (&btn, &slot)) in self.buttons.iter().zip(&self.slots).enumerate() {
+            apply_segment_button(
+                window,
+                theme,
+                btn,
+                slot,
+                self.size,
+                idx == cur,
+                dis,
+                self.tabular,
+            );
+        }
     }
 }
 

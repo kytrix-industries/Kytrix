@@ -330,6 +330,20 @@ impl TextInputHandle {
         window.set_editor_text_undoable(self.text_node, value, emit)
     }
 
+    pub fn set_placeholder(
+        &self,
+        window: &mut Window,
+        placeholder: impl AsRef<str>,
+        theme: &Theme,
+    ) -> bool {
+        let ph = placeholder.as_ref();
+        let changed = window.set_editor_placeholder(self.text_node, ph, theme.palette.text_muted);
+        if !ph.is_empty() {
+            window.set_a11y_label(self.text_node, ph);
+        }
+        changed
+    }
+
     pub fn set_disabled(&mut self, window: &mut Window, disabled: bool, theme: &Theme) -> bool {
         if self.disabled == disabled || !window.is_alive(self.root) {
             return false;
@@ -526,6 +540,20 @@ impl SearchInputHandle {
         let chg = window.set_editor_text_undoable(self.text_node, value, emit);
         let _ = window.set_layout_style(self.clear_slot, clear_button_layout(!value.is_empty()));
         chg
+    }
+
+    pub fn set_placeholder(
+        &self,
+        window: &mut Window,
+        placeholder: impl AsRef<str>,
+        theme: &Theme,
+    ) -> bool {
+        let ph = placeholder.as_ref();
+        let changed = window.set_editor_placeholder(self.text_node, ph, theme.palette.text_muted);
+        if !ph.is_empty() {
+            window.set_a11y_label(self.text_node, ph);
+        }
+        changed
     }
 
     pub fn set_disabled(&mut self, window: &mut Window, disabled: bool, theme: &Theme) -> bool {

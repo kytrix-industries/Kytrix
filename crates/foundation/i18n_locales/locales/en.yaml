@@ -796,7 +796,7 @@ widget:
     alerts: Alerts
     all: ALL
     all_categories: All categories
-    all_countries: All countries
+    all_countries: All Countries/Regions
     all_day: All day
     americas: Americas
     apply: Apply
@@ -820,9 +820,12 @@ widget:
       speech: Speech
       trade: Trade
       unspecified: Unspecified
+    chart_legend_actual: Actual (Right)
+    chart_legend_forecast: Forecast (Right)
+    chart_legend_surprise: Surprise Δ (Left)
     clear_all_filters: Clear all filters
     copy_summary: Copy summary
-    country: Country
+    country: Country/Region
     country_name:
       ae: United Arab Emirates
       ar: Argentina
@@ -925,8 +928,6 @@ widget:
       november: November
       october: October
       september: September
-    mute: Mute alerts
-    name: Name
     next_period: Next period
     next_up: NEXT
     next_week: Next week
@@ -935,7 +936,7 @@ widget:
     now: NOW
     on_release: Alert on release
     only_this_category: 'Only category: %{category}'
-    only_this_country: 'Only country: %{country}'
+    only_this_country: 'Only this country/region: %{country}'
     open_source: Open official source
     past_releases: Past releases
     period_1y: 1Y
@@ -953,7 +954,7 @@ widget:
     scope_all_matched: All matching filters
     scope_high_and_pinned: High importance & pinned
     scope_pinned_only: Pinned only
-    search_placeholder: Search events, country, currency...
+    search_placeholder: Search events, countries/regions, currencies...
     sound_alerts: Sound alerts
     source: Source
     surprise: Surprise
@@ -966,7 +967,6 @@ widget:
     toast_release_title: 'Released: %{name}'
     today: Today
     tomorrow: Tomorrow
-    unmute: Unmute alerts
     unpin_event: Unpin
     upcoming_only: Upcoming only
     us_only: US only

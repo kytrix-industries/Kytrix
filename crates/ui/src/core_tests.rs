@@ -2224,6 +2224,7 @@ fn resource_manager_image_decoding_icc_exif_svg_and_lru_eviction() {
         IconName::Equalizer,
         IconName::Pause,
         IconName::Star,
+        IconName::StarFill,
         IconName::Translate,
         IconName::Prohibit,
     ] {

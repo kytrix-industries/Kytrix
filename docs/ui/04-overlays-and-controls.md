@@ -4,15 +4,17 @@
 
 ### 1.1 `OverlayPortal` & `OverlayLayer` Ordering
 
-All floating UI layers mount inside a single `Window`-owned `portal_root` managed by `OverlayPortal` and ordered strictly by semantic `OverlayLayer` (never raw `i32 z_index` values):
+All floating UI layers mount inside a single `Window`-owned `portal_root` managed by `OverlayPortal` and ordered strictly by semantic `OverlayLayer` (never raw `i32 z_index` values, allocated with `PORTAL_LAYER_STRIDE = 1_000_000` slots per layer and live-node compaction):
 
 | `OverlayLayer` (ascending) | Consumers | Backdrop / Scrim |
 | --- | --- | --- |
 | `Floating` | `Select`, `MultiSelect`, `Combobox`, `MultiCombobox`, `DropdownMenu`, `ContextMenu`, `Popover`, `FloatingCanvasToolbar` popovers | Transparent hit-catcher (`blocked = true` outside click) |
 | `HoverCard` | `HoverCard` | Non-blocking hover surface |
-| `Modal` | `ModalShell`, `ConfirmDialog` | `scrim` (`rgba(8, 8, 11, 0.64)`) + stacked `FocusTrap` |
+| `Modal` | `ModalShell`, `ConfirmDialog` (plus promoted `Floating`/`HoverCard` overlays opened while a modal is active) | `scrim` (`rgba(8, 8, 11, 0.64)`) + stacked `FocusTrap` |
 | `Toast` | `ToastHost` | Non-focus-stealing top-center stack (`top = 48px`, `320px` `column_reverse()`, max 3 items, `OverlayDirection::FromTop`) |
 | `Tooltip` | `Tooltip` | Pointer-transparent (`HitTest::None`) |
+
+**Modal-Scoped Portal Layer Promotion**: When `Window::has_open_modal()` is `true`, `Window::portal_layer_for_overlay(base)` promotes `OverlayLayer::Floating` and `OverlayLayer::HoverCard` to `OverlayLayer::Modal` so popovers, context menus, and anchored hover cards triggered from inside a modal render above the modal backdrop (`scrim` + `GlassModal`). Pre-mounted `PersistentHoverCardHandle` cards likewise re-evaluate `portal_layer_for_overlay(OverlayLayer::HoverCard)` in `present_with_anchor` (`show_anchored` / `show_at_point`) and promote their portal z-order into `OverlayLayer::Modal` before appearing.
 
 **Portal Survival & Public Portal APIs**: `Window::clear_children(window.root())` and `remove_node` preserve `portal_root` (keeping/re-mounting it as the last child of `window.root()`) so screen switches or workspace rebuilds never orphan or destroy active overlays or toasts.
 - Exposed on both `Window` and `UiContext`:
@@ -20,6 +22,8 @@ All floating UI layers mount inside a single `Window`-owned `portal_root` manage
   - `open_floating_overlay(owner, anchor_node, kind, placement, trap_focus, layout, visual, on_dismiss) -> (PopupId, NodeId)`
   - `open_modal_overlay(dismissible, scrim_color, panel_layout, panel_visual, on_dismiss) -> (PopupId, NodeId, NodeId)`
 - Exposed on `Window` (accessed via `ctx.window` when working with `UiContext`):
+  - `Window::has_open_modal(&self) -> bool`
+  - `Window::portal_layer_for_overlay(&self, base: OverlayLayer) -> OverlayLayer`
   - `Window::set_overlay_placement(id, anchor_node, placement)`
   - `Window::dismiss_overlay(id) -> bool`
   - `Window::close_overlay_immediately(id) -> bool`
@@ -105,9 +109,9 @@ Controls return or bind strongly-typed `*Handle` structs so upper crates mutate 
 
 | Family | Controls | Runtime Handle & Key Methods |
 | --- | --- | --- |
-| **Buttons** | `Button`, `IconButton` | `ButtonHandle` (`set_disabled`, `set_loading`, `set_label`, `set_tone`, `set_active`); `IconButtonHandle` (`set_disabled`, `set_loading`, `set_icon`, `set_active`, `set_tone`) |
-| **Inputs** | `TextInput`, `SearchInput`, `SecretInput`, `NumberInput` | `TextInputHandle`, `SearchInputHandle`, `SecretInputHandle` (`is_masked`, `set_masked`), `NumberInputHandle` (`value`, `numeric_value`, `set_value`, `set_numeric_value`, `set_disabled`, `set_invalid`, `set_loading`, `focus`) |
-| **Toggles & Choice** | `Checkbox`, `Switch`, `RadioGroup`, `RadioCard`, `SegmentedControl` | `CheckboxHandle` (`set_state`, `set_disabled`); `SwitchHandle` (`set_checked`, `set_disabled`); `RadioGroupHandle` (`set_selected`, `set_disabled`); `SegmentedControlHandle` (`set_selected`, `set_disabled`) |
+| **Buttons** | `Button`, `IconButton` | `ButtonHandle` (`set_disabled`, `set_loading`, `set_label`, `set_leading_icon`, `set_tone`, `set_active`); `IconButtonHandle` (`set_disabled`, `set_loading`, `set_icon`, `set_active`, `set_tone`) |
+| **Inputs** | `TextInput`, `SearchInput`, `SecretInput`, `NumberInput` | `TextInputHandle` (`set_placeholder`), `SearchInputHandle` (`set_placeholder`), `SecretInputHandle` (`is_masked`, `set_masked`), `NumberInputHandle` (`value`, `numeric_value`, `set_value`, `set_numeric_value`, `set_disabled`, `set_invalid`, `set_loading`, `focus`) |
+| **Toggles & Choice** | `Checkbox`, `Switch`, `RadioGroup`, `RadioCard`, `SegmentedControl` | `CheckboxHandle` (`set_state`, `set_disabled`); `SwitchHandle` (`set_checked`, `set_disabled`); `RadioGroupHandle` (`set_selected`, `set_disabled`); `SegmentedControlHandle` (`set_selected`, `set_disabled`, `set_labels`, `sync_theme`) |
 | **Range** | `Slider` (`ui::controls::slider`) | `SliderHandle` (`root`, `hit_node`, `track`, `fill`, `thumb`, `value`, `disabled`, `is_dragging`, `set_value`, `set_disabled`); zero-layout GPU `set_motion_rect` drag & scroll/layout sync + `set_text_paint_only` tabular value slot (`on_change` live preview, `on_commit` on pointer release / keyboard step) |
 | **Overlays & Nav** | `Select`, `MultiSelect`, `Combobox`, `MultiCombobox`, `DropdownMenu`/`ContextMenu`, `Popover`, `HoverCard`, `ModalShell`/`ConfirmDialog`, `TabBar` | `SelectHandle`, `ComboboxHandle` (`set_selected`, `set_options`, `set_disabled`, `open`, `close`); `MultiSelectHandle`, `MultiComboboxHandle` (`selected`, `set_selected`, `toggle`, `select_all`, `clear`, `set_options`, `set_disabled`, `open`, `close`); `MenuHandle` (`close`); `PopoverHandle` (`dismiss`); `HoverCardHandle` (`dismiss`); `PersistentHoverCardHandle` (`root`, `is_visible`, `show_anchored`, `hide`, `apply_theme`, `unmount`); `ModalHandle` (`dismiss`); `TabBarHandle` (`set_active`, `set_disabled`) |
 | **Feedback** | `Badge`, `AlertBanner`, `ProgressBar`, `RatioBar`, `ToastHost`, `BrandLoader`, `Spinner` | `BadgeHandle` (`set_content`), `AlertBannerHandle` (`set_content`), `ProgressBarHandle` (`set_value`), `RatioBarHandle` (`set_ratio`), `ToastHost` (`push`, `dismiss`, `tick`); use `BrandLoader` for standalone loading surfaces (`24px` Small / `32px` dialogs / `36px` panes) and `Spinner` strictly for `12–16px` inline controls (`Button`, `TextInput`, `NumberInput`, compact inline status rows) |

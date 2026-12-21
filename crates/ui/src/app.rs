@@ -71,6 +71,7 @@ pub type ScrollObserver = Box<dyn FnMut(&ScrollState, &mut Window)>;
 pub type LayoutObserver = Box<dyn FnMut(&LayoutGeometry, &mut Window)>;
 
 const PORTAL_ROOT_Z_INDEX: i32 = 100_000;
+pub(crate) const PORTAL_LAYER_STRIDE: i32 = 1_000_000;
 #[derive(Clone, Debug)]
 pub struct FramePacer {
     refresh_hz: f64,
@@ -546,6 +547,17 @@ impl Window {
             r.z_index = z;
             self.tree.mark_dirty(node, DirtyFlags::PAINT);
         }
+    }
+    pub(crate) fn node_z_index(&self, node: NodeId) -> i32 {
+        self.tree.rare(node).map_or(0, |r| r.z_index)
+    }
+    #[cfg(test)]
+    pub(crate) const fn portal_seq(&self) -> i32 {
+        self.portal_seq
+    }
+    #[cfg(test)]
+    pub(crate) fn set_portal_seq(&mut self, seq: i32) {
+        self.portal_seq = seq;
     }
     pub fn set_focus_policy(&mut self, node: NodeId, policy: FocusPolicy) {
         if let Ok(r) = self.tree.rare_mut(node) {
@@ -1083,9 +1095,42 @@ impl Window {
     pub fn hit_test(&self, point: LogicalPoint) -> Option<NodeId> {
         self.hitboxes.hit_test(point).map(|h| h.node)
     }
-    fn next_portal_z(&mut self, layer: OverlayLayer) -> i32 {
-        self.portal_seq = self.portal_seq.wrapping_add(1).clamp(1, 999);
-        (layer as i32) * 1000 + self.portal_seq
+    pub(crate) fn next_portal_z(&mut self, layer: OverlayLayer) -> i32 {
+        if self.tree.children_slice(self.portal_root).is_empty() {
+            self.portal_seq = 0;
+        }
+        let mut next_seq = self.portal_seq.saturating_add(1);
+        if next_seq >= PORTAL_LAYER_STRIDE {
+            let mut live: Vec<(i32, i32, NodeId)> = self
+                .tree
+                .children_slice(self.portal_root)
+                .iter()
+                .map(|&node| {
+                    let z = self.node_z_index(node).max(0);
+                    (z / PORTAL_LAYER_STRIDE, z % PORTAL_LAYER_STRIDE, node)
+                })
+                .collect();
+            live.sort_by_key(|&(layer_idx, seq, _)| (layer_idx, seq));
+            let count = live.len();
+            for (idx, (layer_idx, _, node)) in live.into_iter().enumerate() {
+                let new_seq = (idx as i32) + 1;
+                self.set_z_index(node, layer_idx * PORTAL_LAYER_STRIDE + new_seq);
+            }
+            next_seq = (count as i32) + 1;
+        }
+        self.portal_seq = next_seq;
+        (layer as i32) * PORTAL_LAYER_STRIDE + next_seq
+    }
+    pub fn has_open_modal(&self) -> bool {
+        self.interaction.popups.top_modal().is_some()
+    }
+    pub fn portal_layer_for_overlay(&self, base: OverlayLayer) -> OverlayLayer {
+        if self.has_open_modal() && matches!(base, OverlayLayer::Floating | OverlayLayer::HoverCard)
+        {
+            OverlayLayer::Modal
+        } else {
+            base
+        }
     }
     pub fn mount_in_portal(
         &mut self,
@@ -1093,10 +1138,10 @@ impl Window {
         layout: LayoutStyle,
         visual: VisualStyle,
     ) -> NodeId {
+        let z = self.next_portal_z(layer);
         let node = self
             .create_box(self.portal_root, layout, visual)
             .expect("portal root is live box");
-        let z = self.next_portal_z(layer);
         self.set_z_index(node, z);
         node
     }
@@ -1113,12 +1158,10 @@ impl Window {
         on_dismiss: Option<PopupDismissHandler>,
     ) -> (PopupId, NodeId) {
         dismiss_tooltip(self, false);
-        let layer = if matches!(kind, PopupKind::Modal { .. })
-            || self.interaction.popups.top_modal().is_some()
-        {
+        let layer = if matches!(kind, PopupKind::Modal { .. }) {
             OverlayLayer::Modal
         } else {
-            OverlayLayer::Floating
+            self.portal_layer_for_overlay(OverlayLayer::Floating)
         };
         let panel = self.mount_in_portal(layer, layout, visual);
         self.set_popup_root(panel, true);
@@ -1853,6 +1896,27 @@ impl Window {
         }
     }
 
+    pub fn set_editor_placeholder(
+        &mut self,
+        node: NodeId,
+        placeholder: &str,
+        color: Color,
+    ) -> bool {
+        if !self.tree.is_alive(node) {
+            return false;
+        }
+        let Some(ed) = self.editors.get_mut(&node) else {
+            return false;
+        };
+        if ed.placeholder.as_str() == placeholder && ed.placeholder_color == color {
+            return false;
+        }
+        ed.set_placeholder(placeholder, color);
+        self.sync_editor_visuals(node);
+        self.pacer.request_redraw();
+        true
+    }
+
     pub fn sync_editor_visuals(&mut self, node: NodeId) {
         let Some(e) = self.editors.get(&node) else {
             return;
@@ -2580,7 +2644,9 @@ impl Window {
             let stats = renderer.render_motion_only(&self.display_list, &self.motion, atlas);
             renderer.set_frame_damage(RenderDamage::Full);
             let stats = stats?;
-            self.last_render_stats = stats;
+            if !matches!(render_dmg, RenderDamage::Empty) {
+                self.last_render_stats = stats;
+            }
             if stats.skipped {
                 self.backdrop_dirty = bd_dirty;
                 self.motion_present_pending = refresh.changed || retry_motion;
@@ -2664,6 +2730,9 @@ impl Window {
         };
         renderer.set_frame_damage(RenderDamage::Full);
         let stats = stats?;
+        if !matches!(render_dmg, RenderDamage::Empty) {
+            self.last_render_stats = stats;
+        }
         Ok(self.finish_structural_render(
             now_s,
             did_cascade,
@@ -2746,7 +2815,6 @@ impl Window {
         frame_damage: Option<[f32; 4]>,
         stats: RenderStats,
     ) -> FrameOutcome {
-        self.last_render_stats = stats;
         if stats.skipped {
             self.scene_dirty = true;
             self.tree.dirty.full_paint = true;
@@ -2841,6 +2909,7 @@ impl Window {
         let stats = renderer.render_first_frame(&self.display_list, &self.motion, atlas);
         renderer.set_frame_damage(RenderDamage::Full);
         let stats = stats?;
+        self.last_render_stats = stats;
         Ok(self.finish_structural_render(
             now_s,
             prep.did_cascade,

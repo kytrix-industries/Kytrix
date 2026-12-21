@@ -601,7 +601,9 @@ impl Painter<'_> {
                     inherit_slot,
                 );
             }
-            NodeKind::Image(_) if on_screen => self.emit_image(node, dr, dev_r, eff_op, own_slot),
+            NodeKind::Image(_) if on_screen && (eff_op > 0.0 || has_binding || st.is_some()) => {
+                self.emit_image(node, dr, dev_r, eff_op, own_slot)
+            }
             NodeKind::Chart(_) if on_screen => {
                 let scale = self.w.scale();
                 if let Some(tess) = self

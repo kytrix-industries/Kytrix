@@ -461,6 +461,39 @@ fn ui_and_platform_no_features_svg_assets_win32_and_macos_invariants_reject_forb
 }
 
 #[test]
+fn icon_rs_svg_prefixes_allow_regular_fill_chart_branding_and_reject_disallowed() {
+    let dir = minimal_clean_workspace();
+    write_file(
+        dir.path(),
+        "crates/ui/src/kit/icon.rs",
+        concat!(
+            "macro_rules! define_icons {\n",
+            "    ($p:literal, $f:literal, $c:literal, $b:literal) => {\n",
+            "        pub const A: &str = include_str!(concat!(\"../../assets/phosphor-icons/assets/regular/\", $p, \".svg\"));\n",
+            "        pub const B: &str = include_str!(concat!(\"../../assets/phosphor-icons/assets/fill/\", $f, \".svg\"));\n",
+            "        pub const C: &str = include_str!(concat!(\"../../assets/chart/\", $c, \".svg\"));\n",
+            "        pub const D: &str = include_str!(concat!(\"../../assets/branding/\", $b, \".svg\"));\n",
+            "    };\n",
+            "}\n",
+            "pub const DIRECT_FILL: &str = include_str!(\"../../assets/phosphor-icons/assets/fill/star-fill.svg\");\n",
+        ),
+    );
+    audit::run(dir.path()).expect("regular, fill, chart, and branding icon prefixes must pass");
+
+    write_file(
+        dir.path(),
+        "crates/ui/src/kit/icon.rs",
+        concat!(
+            "pub const BAD_PREFIX: &str = include_str!(\"../../assets/phosphor-icons/assets/bold/star-bold.svg\");\n",
+            "pub const BAD_TRAVERSAL: &str = include_str!(\"../../assets/phosphor-icons/assets/fill/../bold/star-bold.svg\");\n",
+            "pub const BAD_OTHER: &str = \"../../assets/other/icon.svg\";\n",
+        ),
+    );
+    let err = audit::run(dir.path()).expect_err("disallowed icon svg prefixes must fail");
+    assert!(matches!(err, AuditError::Violations { violations: 5 }));
+}
+
+#[test]
 fn linux_vulkan_invariants_reject_wgpu_and_external_allocators_in_manifests_and_sources() {
     let dir = minimal_clean_workspace();
     write_file(

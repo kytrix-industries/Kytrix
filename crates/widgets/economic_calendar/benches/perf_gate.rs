@@ -423,11 +423,31 @@ fn main() {
 
     let slot_center = |h: &WidgetHarness| -> LogicalPoint {
         let w = widget_ref(h, &pane_id);
+        let list_r = h.rect_of(w.view().list_stage_node());
+        let list_top = list_r.origin.y.value();
+        let min_y = list_top + 32.0;
+        let max_y = (list_top + list_r.size.height.value() - 4.0).max(min_y);
+        let offset_y = w.view().list_motion_offset_y(h.window());
         let slot_idx = (0..w.view().row_slot_count())
-            .find(|&idx| w.view().row_slot_event_id(idx).is_some())
+            .find(|&idx| {
+                if w.view().row_slot_event_id(idx).is_none() {
+                    return false;
+                }
+                let Some(root) = w.view().row_slot_root(idx) else {
+                    return false;
+                };
+                let ty = h.window().node_motion(root).translate.y + offset_y;
+                let r = h.rect_of(root);
+                let cy = r.origin.y.value() + ty + r.size.height.value() * 0.5;
+                cy >= min_y && cy <= max_y
+            })
+            .or_else(|| {
+                (0..w.view().row_slot_count())
+                    .find(|&idx| w.view().row_slot_event_id(idx).is_some())
+            })
             .expect("visible event slot");
         let root = w.view().row_slot_root(slot_idx).expect("slot root");
-        let ty = h.window().node_motion(root).translate.y;
+        let ty = h.window().node_motion(root).translate.y + offset_y;
         let r = h.rect_of(root);
         LogicalPoint::new(
             px(r.origin.x.value() + r.size.width.value() * 0.5),
@@ -539,20 +559,32 @@ fn main() {
     let mut h_step = 0usize;
     suite.measure_us("econ_cal_hover_card_sweep_frame_us", 3, 21, 750.0, || {
         h_step += 1;
-        let slot_count = widget_ref(&harness, &pane_id)
-            .view()
-            .row_slot_count()
-            .max(1);
-        let target_slot = h_step % slot_count;
-        let hy = widget_ref(&harness, &pane_id)
-            .view()
-            .row_slot_root(target_slot)
-            .map(|r| {
-                harness.rect_of(r).origin.y.value()
-                    + harness.window().node_motion(r).translate.y
-                    + 14.0
+        let w = widget_ref(&harness, &pane_id);
+        let list_r = harness.rect_of(w.view().list_stage_node());
+        let list_top = list_r.origin.y.value();
+        let min_y = list_top + 32.0;
+        let max_y = (list_top + list_r.size.height.value() - 4.0).max(min_y);
+        let offset_y = w.view().list_motion_offset_y(harness.window());
+        let visible_slots: Vec<usize> = (0..w.view().row_slot_count())
+            .filter(|&idx| {
+                w.view().row_slot_root(idx).is_some_and(|root| {
+                    let ty = harness.window().node_motion(root).translate.y + offset_y;
+                    let r = harness.rect_of(root);
+                    let cy = r.origin.y.value() + ty + r.size.height.value() * 0.5;
+                    cy >= min_y && cy <= max_y
+                })
             })
-            .unwrap_or(hover_base.y.value());
+            .collect();
+        let hy = if visible_slots.is_empty() {
+            hover_base.y.value()
+        } else {
+            let target_slot = visible_slots[h_step % visible_slots.len()];
+            let r = w.view().row_slot_root(target_slot).expect("slot root");
+            harness.rect_of(r).origin.y.value()
+                + harness.window().node_motion(r).translate.y
+                + offset_y
+                + 14.0
+        };
         harness.headless.inject_input(
             harness.win,
             InputKind::PointerMove {
@@ -604,7 +636,8 @@ fn main() {
                 if first_pos.is_none()
                     && let Some(root) = w.view().row_slot_root(idx)
                 {
-                    let ty = harness.window().node_motion(root).translate.y;
+                    let ty = harness.window().node_motion(root).translate.y
+                        + w.view().list_motion_offset_y(harness.window());
                     let r = harness.rect_of(root);
                     first_pos = Some((
                         r.origin.x.value() + r.size.width.value() * 0.5,
@@ -719,6 +752,139 @@ fn main() {
         },
     );
     harness.hover(4.0, 4.0);
+    harness.pump_until_idle(180);
+
+    harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    harness.pump_until_idle(180);
+
+    {
+        let cur_y = widget_ref(&harness, &pane_id).scroll_y();
+        let next_header_y = widget_ref(&harness, &pane_id)
+            .engine()
+            .day_headers
+            .iter()
+            .map(|dh| widget_ref(&harness, &pane_id).engine().row_offsets[dh.row_index])
+            .find(|&y| y > cur_y + 40.0)
+            .expect("next day header");
+        let pre_push_y = (next_header_y - 20.0).max(0.0);
+        let pos = slot_center(&harness);
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::Scroll {
+                position: pos,
+                delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(pre_push_y - cur_y))),
+                phase: ScrollPhase::Update,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        harness.pump_until_idle(180);
+    }
+    let push_step = {
+        let w = widget_ref(&harness, &pane_id);
+        let (_, vp_h, _) = w.view().measure_list_viewport(harness.window());
+        let s = w.scroll_y();
+        let top_span = w
+            .engine()
+            .row_offsets
+            .iter()
+            .copied()
+            .find(|&off| off > s + 0.5)
+            .map_or(16.0, |off| off - s);
+        let bot_span = w
+            .engine()
+            .row_offsets
+            .iter()
+            .copied()
+            .find(|&off| off >= s + vp_h)
+            .map_or(16.0, |off| off - (s + vp_h));
+        ui::math::clamp_f32((top_span.min(bot_span) - 1.0).max(1.0), 1.0, 6.0)
+    };
+    let mut push_flip = false;
+    suite.measure_us(
+        "econ_cal_sticky_pushup_motion_only_frame_us",
+        3,
+        21,
+        250.0,
+        || {
+            push_flip = !push_flip;
+            let dy = if push_flip { push_step } else { -push_step };
+            let pos = slot_center(&harness);
+            harness.headless.inject_input(
+                harness.win,
+                InputKind::Scroll {
+                    position: pos,
+                    delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(dy))),
+                    phase: ScrollPhase::Update,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let out = harness.pump_frame(16.6);
+            black_box(out.motion_only_update);
+        },
+    );
+    harness.pump_until_idle(180);
+
+    harness.resize(680.0, 760.0);
+    harness.pump_until_idle(180);
+    let modal_click_pos = slot_center(&harness);
+    harness.click(modal_click_pos.x.value(), modal_click_pos.y.value());
+    harness.pump_until(Duration::from_secs(3), |h| {
+        widget_ref(h, &pane_id).is_modal_inspector_open()
+            && widget_ref(h, &pane_id).detail_cache_len() > 0
+    });
+    harness.pump_until_idle(180);
+
+    let modal_panel = widget_ref(&harness, &pane_id)
+        .modal_root_node()
+        .expect("modal panel");
+    let modal_plot_box = {
+        let win = harness.window();
+        let chart_node = harness
+            .dom_nodes()
+            .into_iter()
+            .find(|n| {
+                n.visible && n.kind == "Chart" && {
+                    let mut cur = Some(n.id);
+                    let mut inside = false;
+                    while let Some(c) = cur {
+                        if c == modal_panel {
+                            inside = true;
+                            break;
+                        }
+                        cur = win.parent(c);
+                    }
+                    inside
+                }
+            })
+            .expect("modal chart node")
+            .id;
+        win.parent(chart_node).expect("modal plot_box")
+    };
+    let modal_plot_rect = harness.rect_of(modal_plot_box);
+    let mut modal_scrub_step = 0usize;
+    suite.measure_us(
+        "econ_cal_modal_chart_crosshair_scrub_frame_us",
+        3,
+        21,
+        500.0,
+        || {
+            modal_scrub_step += 1;
+            let frac = ((modal_scrub_step % 20) as f32 + 0.5) / 20.0;
+            let px_x = modal_plot_rect.origin.x.value() + modal_plot_rect.size.width.value() * frac;
+            let px_y = modal_plot_rect.origin.y.value() + modal_plot_rect.size.height.value() * 0.5;
+            harness.headless.inject_input(
+                harness.win,
+                InputKind::PointerMove {
+                    position: LogicalPoint::new(px(px_x), px(px_y)),
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let out = harness.pump_frame(16.6);
+            black_box(out.did_paint);
+        },
+    );
+    harness.hover(4.0, 4.0);
+    harness.key_tap(KeyCode::Escape, Modifiers::empty());
     harness.pump_until_idle(180);
 
     suite.finish();

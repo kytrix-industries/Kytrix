@@ -10,7 +10,13 @@ use kytrix_model::{
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui::{kit::icon::IconName, math::LogicalPoint, theme::MarketColorScheme, tree::NodeId};
+use ui::{
+    kit::icon::IconName,
+    math::{LogicalPoint, clamp_f32},
+    runtime::types::Dispatcher,
+    theme::MarketColorScheme,
+    tree::NodeId,
+};
 use widget::{
     contract::{Widget, WidgetContext, WidgetInit},
     descriptor::{WidgetCategory, WidgetDescriptor},
@@ -70,6 +76,7 @@ pub struct EconomicCalendarWidget {
     alert_engine: AlertEngine,
     flash_tracker: CalendarFlashTracker,
     clock: Arc<dyn CalendarClock>,
+    dispatcher: Dispatcher,
     audio: Option<Arc<AudioHub>>,
     data_source: Option<Arc<dyn KytrixDataSource>>,
     service: Option<CalendarService>,
@@ -440,6 +447,7 @@ impl EconomicCalendarWidget {
                 self.inspector_period,
                 self.last_time_zone,
                 now_ms,
+                self.dispatcher.clone(),
                 actions,
             );
             self.modal_inspector = Some(modal);
@@ -953,7 +961,7 @@ impl EconomicCalendarWidget {
                 } else if let Some(now_idx) = self.engine.now_row_index {
                     let y = self.engine.row_offsets.get(now_idx).copied().unwrap_or(0.0);
                     let max_y = (self.engine.total_height - vp_h).max(0.0);
-                    self.scroll_y = y.clamp(0.0, max_y);
+                    self.scroll_y = clamp_f32(y, 0.0, max_y);
                 }
                 self.user_scrolled = true;
                 self.view_dirty = true;
@@ -982,7 +990,7 @@ impl EconomicCalendarWidget {
                     let (_, vp_h, _) = self.view.measure_list_viewport(ctx.ui.window);
                     let y = self.engine.row_offsets.get(row_idx).copied().unwrap_or(0.0);
                     let max_y = (self.engine.total_height - vp_h).max(0.0);
-                    self.scroll_y = (y - vp_h * 0.35).clamp(0.0, max_y);
+                    self.scroll_y = clamp_f32(y - vp_h * 0.35, 0.0, max_y);
                     self.user_scrolled = true;
                 }
                 self.open_inspector_for_selected(ctx);
@@ -991,7 +999,7 @@ impl EconomicCalendarWidget {
             ViewAction::ScrollDelta(delta_y) => {
                 let (_, vp_h, _) = self.view.measure_list_viewport(ctx.ui.window);
                 let max_y = (self.engine.total_height - vp_h).max(0.0);
-                let next_y = (self.scroll_y + delta_y).clamp(0.0, max_y);
+                let next_y = clamp_f32(self.scroll_y + delta_y, 0.0, max_y);
                 if (next_y - self.scroll_y).abs() > 0.01 {
                     self.scroll_y = next_y;
                     self.user_scrolled = true;
@@ -1003,7 +1011,7 @@ impl EconomicCalendarWidget {
             ViewAction::ScrollToY(target_y) => {
                 let (_, vp_h, _) = self.view.measure_list_viewport(ctx.ui.window);
                 let max_y = (self.engine.total_height - vp_h).max(0.0);
-                let next_y = target_y.clamp(0.0, max_y);
+                let next_y = clamp_f32(target_y, 0.0, max_y);
                 if (next_y - self.scroll_y).abs() > 0.01 {
                     self.scroll_y = next_y;
                     self.user_scrolled = true;
@@ -1157,6 +1165,17 @@ impl EconomicCalendarWidget {
                 self.config.categories = crate::config::CategoryMask::EMPTY.with(cat);
                 self.sync_filters_changed(ctx);
             }
+            InspectorAction::PlotLayoutChanged => {
+                let needs_sync = self
+                    .modal_inspector
+                    .as_ref()
+                    .is_some_and(|m| m.body.plot_size_changed(ctx.ui.window))
+                    || (self.docked_inspector_open
+                        && self.view.dock_inspector().plot_size_changed(ctx.ui.window));
+                if needs_sync {
+                    self.inspector_dirty = true;
+                }
+            }
             InspectorAction::ModalDismissed(pid) => {
                 let matches = self
                     .modal_inspector
@@ -1285,7 +1304,7 @@ impl EconomicCalendarWidget {
                 self.user_scrolled = true;
             } else if row_y + row_h > self.scroll_y + vp_h {
                 let max_y = (self.engine.total_height - vp_h).max(0.0);
-                self.scroll_y = (row_y + row_h - vp_h).clamp(0.0, max_y);
+                self.scroll_y = clamp_f32(row_y + row_h - vp_h, 0.0, max_y);
                 self.user_scrolled = true;
             }
             self.view_dirty = true;
@@ -1355,6 +1374,9 @@ impl EconomicCalendarWidget {
             self.docked_inspector_open = true;
             self.inspector_dirty = true;
         }
+        if let Some(modal) = self.modal_inspector.as_mut() {
+            modal.sync_viewport(ctx.ui.window);
+        }
 
         let tier_changed = self.view.sync_responsive(
             ctx.ui.window,
@@ -1406,7 +1428,7 @@ impl EconomicCalendarWidget {
                     self.auto_now_applied = true;
                 }
                 let max_y = (self.engine.total_height - vp_h).max(0.0);
-                self.scroll_y = self.scroll_y.clamp(0.0, max_y);
+                self.scroll_y = clamp_f32(self.scroll_y, 0.0, max_y);
             }
 
             let next_up = self.engine.next_up_event(&self.config, now_ms).cloned();
@@ -1418,7 +1440,7 @@ impl EconomicCalendarWidget {
                 now_ms,
             );
 
-            let show_jump_now = self.compute_show_jump_now(vp_h);
+            let (show_jump_now, now_above) = self.compute_show_jump_now(vp_h);
             self.view.sync_list(
                 &mut ctx.ui,
                 &ctx.host.language,
@@ -1430,6 +1452,7 @@ impl EconomicCalendarWidget {
                 self.last_time_zone,
                 now_ms,
                 show_jump_now,
+                now_above,
                 self.styles_dirty || tier_changed,
             );
 
@@ -1466,10 +1489,13 @@ impl EconomicCalendarWidget {
             self.styles_dirty = false;
         }
 
-        if self.inspector_dirty
-            || (self.docked_inspector_open
-                && self.view.dock_inspector().plot_width_changed(ctx.ui.window))
-        {
+        let dock_plot_changed = self.docked_inspector_open
+            && self.view.dock_inspector().plot_size_changed(ctx.ui.window);
+        let modal_plot_changed = self
+            .modal_inspector
+            .as_ref()
+            .is_some_and(|m| m.body.plot_size_changed(ctx.ui.window));
+        if self.inspector_dirty || dock_plot_changed || modal_plot_changed {
             self.inspector_dirty = false;
             if self.docked_inspector_open {
                 if let Some(eid) = self.selected_event_id.clone()
@@ -1515,14 +1541,16 @@ impl EconomicCalendarWidget {
         }
     }
 
-    fn compute_show_jump_now(&self, vp_h: f32) -> bool {
+    fn compute_show_jump_now(&self, vp_h: f32) -> (bool, bool) {
         let Some(now_idx) = self.engine.now_row_index else {
-            return false;
+            return (false, false);
         };
         let Some(&now_y) = self.engine.row_offsets.get(now_idx) else {
-            return false;
+            return (false, false);
         };
-        now_y < self.scroll_y || now_y > self.scroll_y + vp_h - 16.0
+        let now_above = now_y < self.scroll_y;
+        let show = now_above || now_y > self.scroll_y + vp_h - 16.0;
+        (show, now_above)
     }
 
     fn compute_empty_notice(&self, lang: &LanguageState) -> Option<SmolStr> {
@@ -1634,13 +1662,16 @@ impl Widget for EconomicCalendarWidget {
         let (active_from, active_to) =
             custom_range.unwrap_or_else(|| resolve_preset_range(config.date_preset, today));
 
+        let dispatcher = ctx.host.dispatcher.clone();
         let view = EconomicCalendarView::mount(
             init.body_slot,
+            init.header_slot,
             &mut ctx.ui,
             &ctx.host.language,
             &config,
             inspector_period,
             search_query.as_str(),
+            dispatcher.clone(),
         );
         let panel_w = view.measure_panel_width(ctx.ui.window);
         let docked_inspector_open =
@@ -1672,6 +1703,7 @@ impl Widget for EconomicCalendarWidget {
             alert_engine: AlertEngine::new(),
             flash_tracker: CalendarFlashTracker::new(),
             clock,
+            dispatcher,
             audio,
             data_source: None,
             service: None,

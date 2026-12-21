@@ -796,7 +796,7 @@ widget:
     alerts: 提醒设置
     all: 全部
     all_categories: 全部分类
-    all_countries: 全部国家
+    all_countries: 全部国家或地区
     all_day: 全天
     americas: 美洲
     apply: 应用
@@ -820,9 +820,12 @@ widget:
       speech: 讲话与会议
       trade: 贸易
       unspecified: 未分类
+    chart_legend_actual: 实际 (右轴)
+    chart_legend_forecast: 预期 (右轴)
+    chart_legend_surprise: 偏差 Δ (左轴)
     clear_all_filters: 清除全部筛选
     copy_summary: 复制摘要
-    country: 国家
+    country: 国家或地区
     country_name:
       ae: 阿联酋
       ar: 阿根廷
@@ -925,8 +928,6 @@ widget:
       november: 11月
       october: 10月
       september: 9月
-    mute: 静音
-    name: 名称
     next_period: 下一周期
     next_up: 下一焦点
     next_week: 下周
@@ -935,7 +936,7 @@ widget:
     now: 现在
     on_release: 公布瞬间提醒
     only_this_category: '仅看该分类：%{category}'
-    only_this_country: '仅看该国家：%{country}'
+    only_this_country: '仅看该国家或地区: %{country}'
     open_source: 打开官方来源
     past_releases: 往期数据
     period_1y: 1年
@@ -953,7 +954,7 @@ widget:
     scope_all_matched: 全部筛选匹配
     scope_high_and_pinned: 高重要度与已关注
     scope_pinned_only: 仅已关注
-    search_placeholder: 搜索事件、国家、货币...
+    search_placeholder: 搜索事件、国家或地区、货币...
     sound_alerts: 声音提醒
     source: 发布机构
     surprise: 偏差 Δ
@@ -966,7 +967,6 @@ widget:
     toast_release_title: '已公布：%{name}'
     today: 今日
     tomorrow: 明日
-    unmute: 取消静音
     unpin_event: 取消关注
     upcoming_only: 仅看待公布
     us_only: 仅美国

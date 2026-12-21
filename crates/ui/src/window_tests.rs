@@ -6,19 +6,22 @@ use std::{
 
 use accesskit::{Action, ActionData, ActionRequest, NodeId as A11yId, TreeId};
 use bytes::Bytes;
+use smol_str::SmolStr;
 
 use crate::{
     a11y::to_a11y_id,
     animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
     app::{
-        App, DamageState, FramePacer, LocalLayer, Window, clamp_damage, measure_leaf,
-        quantize_damage_px,
+        App, DamageState, FramePacer, LocalLayer, PORTAL_LAYER_STRIDE, Window, clamp_damage,
+        measure_leaf, quantize_damage_px,
     },
     chart::ChartContent,
     color::Color,
     controls::{
-        button::{SegmentedControl, SegmentedOption},
+        button::{Button, ButtonTone, SegmentedControl, SegmentedOption},
+        input::{SearchInput, TextInput},
         navigation::ScrollArea,
+        overlay::{HoverCard, ModalPreset, ModalShell, Popover},
         scrollbar::OverlayScrollbar,
         slider::Slider,
         tabs::{
@@ -33,10 +36,10 @@ use crate::{
         HeadlessApp, HeadlessBackend, HeadlessRenderer, RenderStats, RgbaImage, dump_dom_nodes,
     },
     interaction::{
-        EventPhase, PopupAlign, PopupId, PopupKind, PopupPlacement, PopupSide, Propagation,
-        RoutedEvent, emit_focus_diff, lca, reveal_node, route_scroll,
+        EventPhase, OverlayLayer, PopupAlign, PopupId, PopupKind, PopupPlacement, PopupSide,
+        Propagation, RoutedEvent, emit_focus_diff, lca, reveal_node, route_scroll,
     },
-    kit::context::UiContext,
+    kit::{context::UiContext, icon::IconName},
     math::{LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, Vec2, px},
     reactive::{ReactiveRuntime, ScopeId},
     render::types::{BackendMode, RenderDamage, RendererBackend},
@@ -2553,4 +2556,440 @@ fn scrollbar_dpi_ulp_rounding_slider_bounds_and_restore_scroll_nan_regression() 
     let mut skip = MockSkipRenderer;
     let _ = w.step_frame(0.0, 0.016, &mut shaper, &mut atlas, &mut skip);
     assert_eq!(w.focused_node(), Some(editor_node));
+}
+
+#[test]
+fn portal_z_stride_compaction_modal_promotion_and_runtime_control_updates() {
+    let (mut app, wid) = make_test_window();
+    let theme = Theme::from_config(ThemeConfig::default());
+    let alt_cfg = ThemeConfig {
+        market_scheme: crate::theme::MarketColorScheme::Asia,
+        ..Default::default()
+    };
+    let alt_theme = Theme::from_config(alt_cfg);
+    let mut shaper = TextShaper::new();
+
+    let w = app.window_mut(wid).expect("window");
+    assert!(!w.has_open_modal());
+    assert_eq!(
+        w.portal_layer_for_overlay(OverlayLayer::Floating),
+        OverlayLayer::Floating
+    );
+    assert_eq!(
+        w.portal_layer_for_overlay(OverlayLayer::HoverCard),
+        OverlayLayer::HoverCard
+    );
+    assert_eq!(
+        w.portal_layer_for_overlay(OverlayLayer::Toast),
+        OverlayLayer::Toast
+    );
+    assert_eq!(
+        w.portal_layer_for_overlay(OverlayLayer::Tooltip),
+        OverlayLayer::Tooltip
+    );
+
+    let p1 = w.mount_in_portal(
+        OverlayLayer::Floating,
+        LayoutStyle::default().size(px(20.0), px(20.0)),
+        VisualStyle::default(),
+    );
+    assert_eq!(w.node_z_index(p1), 1);
+    w.remove_node(p1);
+    assert!(w.children(w.portal_root()).is_empty());
+
+    let p_reset = w.mount_in_portal(
+        OverlayLayer::HoverCard,
+        LayoutStyle::default().size(px(20.0), px(20.0)),
+        VisualStyle::default(),
+    );
+    assert_eq!(w.node_z_index(p_reset), PORTAL_LAYER_STRIDE + 1);
+    w.remove_node(p_reset);
+
+    let c_float = w.mount_in_portal(
+        OverlayLayer::Floating,
+        LayoutStyle::default().size(px(10.0), px(10.0)),
+        VisualStyle::default(),
+    );
+    let c_hover_a = w.mount_in_portal(
+        OverlayLayer::HoverCard,
+        LayoutStyle::default().size(px(10.0), px(10.0)),
+        VisualStyle::default(),
+    );
+    w.set_z_index(c_float, 50);
+    w.set_z_index(c_hover_a, PORTAL_LAYER_STRIDE + 999);
+    let c_modal_a = w.mount_in_portal(
+        OverlayLayer::Modal,
+        LayoutStyle::default().size(px(10.0), px(10.0)),
+        VisualStyle::default(),
+    );
+    w.set_z_index(c_modal_a, 2 * PORTAL_LAYER_STRIDE + 42);
+    w.set_portal_seq(PORTAL_LAYER_STRIDE - 1);
+
+    let c_hover_b = w.mount_in_portal(
+        OverlayLayer::HoverCard,
+        LayoutStyle::default().size(px(10.0), px(10.0)),
+        VisualStyle::default(),
+    );
+    assert_eq!(w.node_z_index(c_float), 1);
+    assert_eq!(w.node_z_index(c_hover_a), PORTAL_LAYER_STRIDE + 2);
+    assert_eq!(w.node_z_index(c_modal_a), 2 * PORTAL_LAYER_STRIDE + 3);
+    assert_eq!(w.node_z_index(c_hover_b), PORTAL_LAYER_STRIDE + 4);
+    assert_eq!(w.portal_seq(), 4);
+
+    w.remove_node(c_float);
+    w.remove_node(c_hover_a);
+    w.remove_node(c_modal_a);
+    w.remove_node(c_hover_b);
+
+    let (
+        anchor,
+        mut pre_hover,
+        mut pre_pop,
+        mut btn_icon,
+        mut btn_plain,
+        mut seg,
+        mut icon_seg,
+        txt_in,
+        srch_in,
+    ) = {
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = ctx.root();
+        let anchor = ctx.mount_box_plain(
+            root,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(20.0), px(20.0))
+                .size(px(40.0), px(24.0)),
+        );
+        let pre_hover = HoverCard::new()
+            .animate_enter(false)
+            .mount_persistent(&mut ctx, |c, p| {
+                let _ = c.mount_box_plain(p, LayoutStyle::default().size(px(80.0), px(40.0)));
+            });
+        let pre_pop = Popover::new()
+            .animate_enter(false)
+            .mount_persistent(&mut ctx, |c, p| {
+                let _ = c.mount_box_plain(p, LayoutStyle::default().size(px(80.0), px(40.0)));
+            });
+        let btn_icon = Button::new("Pin")
+            .tone(ButtonTone::Default)
+            .leading_icon(IconName::Star)
+            .mount(&mut ctx, root);
+        let btn_plain = Button::new("Plain").mount(&mut ctx, root);
+        let seg = SegmentedControl::new(
+            vec![
+                SegmentedOption::new("d", "Day"),
+                SegmentedOption::new("w", "Week"),
+            ],
+            0,
+        )
+        .mount(&mut ctx, root);
+        let icon_seg = SegmentedControl::new(
+            vec![
+                SegmentedOption::icon("a", IconName::Star, "Star"),
+                SegmentedOption::icon("b", IconName::Bell, "Bell"),
+            ],
+            0,
+        )
+        .disabled(true)
+        .mount(&mut ctx, root);
+        let txt_in = TextInput::new("").mount(&mut ctx, root);
+        let srch_in = SearchInput::new("").mount(&mut ctx, root);
+        (
+            anchor, pre_hover, pre_pop, btn_icon, btn_plain, seg, icon_seg, txt_in, srch_in,
+        )
+    };
+    assert!(w.node_z_index(pre_hover.root()) < 2 * PORTAL_LAYER_STRIDE);
+    assert!(w.node_z_index(pre_pop.root()) < 2 * PORTAL_LAYER_STRIDE);
+
+    w.flush_layout(&mut shaper);
+
+    let (modal_handle, in_modal_hover, in_modal_pop, in_modal_anchored) = {
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let mh = ModalShell::new("Test Modal")
+            .preset(ModalPreset::Form)
+            .animate_enter(false)
+            .mount(&mut ctx, None);
+        let in_hover = HoverCard::new()
+            .animate_enter(false)
+            .mount_persistent(&mut ctx, |c, p| {
+                let _ = c.mount_box_plain(p, LayoutStyle::default().size(px(60.0), px(30.0)));
+            });
+        let in_pop =
+            Popover::new()
+                .animate_enter(false)
+                .open_anchored(&mut ctx, mh.body(), |_, _| {}, None);
+        let in_anc =
+            HoverCard::new()
+                .animate_enter(false)
+                .open_anchored(&mut ctx, mh.body(), |_, _| {});
+        (mh, in_hover, in_pop, in_anc)
+    };
+    assert!(w.has_open_modal());
+    assert_eq!(
+        w.portal_layer_for_overlay(OverlayLayer::Floating),
+        OverlayLayer::Modal
+    );
+    assert_eq!(
+        w.portal_layer_for_overlay(OverlayLayer::HoverCard),
+        OverlayLayer::Modal
+    );
+    assert_eq!(
+        w.portal_layer_for_overlay(OverlayLayer::Toast),
+        OverlayLayer::Toast
+    );
+    let scrim_z = w.node_z_index(modal_handle.scrim());
+    assert!(w.node_z_index(in_modal_hover.root()) > scrim_z);
+    assert!(w.node_z_index(in_modal_pop.panel()) > scrim_z);
+    assert!(w.node_z_index(in_modal_anchored.root()) > scrim_z);
+
+    pre_hover.show_anchored(w, anchor, &theme);
+    let promoted_z = w.node_z_index(pre_hover.root());
+    assert!(promoted_z >= 2 * PORTAL_LAYER_STRIDE);
+    assert!(promoted_z > w.node_z_index(in_modal_pop.panel()));
+
+    let seq_before_scrub = w.portal_seq();
+    pre_hover.show_at_point(w, LogicalPoint::new(px(30.0), px(30.0)), None, &theme);
+    assert_eq!(w.portal_seq(), seq_before_scrub);
+    assert_eq!(w.node_z_index(pre_hover.root()), promoted_z);
+
+    let modal_2 = {
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        ModalShell::new("Top Modal")
+            .preset(ModalPreset::Confirm)
+            .animate_enter(false)
+            .mount(&mut ctx, None)
+    };
+    let scrim2_z = w.node_z_index(modal_2.scrim());
+    assert!(scrim2_z > promoted_z);
+    pre_pop.show_at_point(
+        w,
+        LogicalPoint::new(px(40.0), px(40.0)),
+        Some(LogicalSize::new(px(90.0), px(45.0))),
+        &theme,
+    );
+    assert!(w.node_z_index(pre_pop.root()) > scrim2_z);
+
+    assert!(w.close_overlay_immediately(modal_2.id()));
+    assert!(w.close_overlay_immediately(in_modal_pop.id()));
+    assert!(w.close_overlay_immediately(modal_handle.id()));
+    assert!(!w.has_open_modal());
+
+    pre_hover.show_anchored(w, anchor, &theme);
+    let demoted_z = w.node_z_index(pre_hover.root());
+    assert!((PORTAL_LAYER_STRIDE..2 * PORTAL_LAYER_STRIDE).contains(&demoted_z));
+    pre_hover.hide(w, &theme);
+    pre_pop.unmount(w);
+    in_modal_anchored.dismiss(w, &theme);
+
+    assert!(!btn_plain.set_leading_icon(w, IconName::StarFill, &theme));
+    assert!(!btn_icon.set_leading_icon(w, IconName::Star, &theme));
+    assert!(btn_icon.set_leading_icon(w, IconName::StarFill, &theme));
+    assert!(!btn_icon.set_leading_icon(w, IconName::StarFill, &theme));
+    w.remove_node(btn_icon.root());
+    assert!(!btn_icon.set_leading_icon(w, IconName::Star, &theme));
+
+    let cap_node = w.children(seg.root())[0];
+    assert!(seg.set_labels(
+        w,
+        &[SmolStr::new_static("Today"), SmolStr::new_static("7D")]
+    ));
+    assert_eq!(w.a11y_label(seg.buttons()[0]), Some("Today"));
+    assert_eq!(w.a11y_label(seg.buttons()[1]), Some("7D"));
+    assert!(!seg.set_labels(
+        w,
+        &[SmolStr::new_static("Today"), SmolStr::new_static("7D")]
+    ));
+    w.flush_layout(&mut shaper);
+    let btn0_rect = w.node_screen_rect(seg.buttons()[0]);
+    assert_eq!(
+        w.node_motion(cap_node).rect_override(),
+        Some([
+            btn0_rect.origin.x.0,
+            btn0_rect.origin.y.0,
+            btn0_rect.size.width.0,
+            btn0_rect.size.height.0,
+        ])
+    );
+    seg.sync_theme(w, &alt_theme);
+
+    assert!(icon_seg.set_labels(
+        w,
+        &[SmolStr::new_static("Fav"), SmolStr::new_static("Alert")]
+    ));
+    assert_eq!(w.a11y_label(icon_seg.buttons()[0]), Some("Fav"));
+    icon_seg.sync_theme(w, &alt_theme);
+    w.remove_node(icon_seg.root());
+    assert!(!icon_seg.set_labels(w, &[SmolStr::new_static("X")]));
+    icon_seg.sync_theme(w, &alt_theme);
+
+    let dead_node = NodeId::new(999, 1, 0);
+    assert!(!w.set_editor_placeholder(dead_node, "x", theme.palette.text_muted));
+    assert!(!w.set_editor_placeholder(anchor, "x", theme.palette.text_muted));
+
+    assert!(txt_in.set_placeholder(w, "Filter...", &theme));
+    assert_eq!(
+        w.editor(txt_in.text_node()).map(|e| e.placeholder.as_str()),
+        Some("Filter...")
+    );
+    assert_eq!(w.a11y_label(txt_in.text_node()), Some("Filter..."));
+    assert!(!txt_in.set_placeholder(w, "Filter...", &theme));
+    assert!(w.set_editor_placeholder(txt_in.text_node(), "Filter...", Color::WHITE));
+    assert!(txt_in.set_placeholder(w, "Filter...", &theme));
+    assert!(txt_in.set_placeholder(w, "", &theme));
+    assert_eq!(w.a11y_label(txt_in.text_node()), Some("Filter..."));
+    assert!(!txt_in.set_placeholder(w, "", &theme));
+
+    assert!(srch_in.set_placeholder(w, "Search events...", &theme));
+    assert_eq!(
+        w.editor(srch_in.text_node())
+            .map(|e| e.placeholder.as_str()),
+        Some("Search events...")
+    );
+    assert_eq!(w.a11y_label(srch_in.text_node()), Some("Search events..."));
+    assert!(!srch_in.set_placeholder(w, "Search events...", &theme));
+    assert!(srch_in.set_placeholder(w, "", &theme));
+    assert_eq!(w.a11y_label(srch_in.text_node()), Some("Search events..."));
+}
+
+#[test]
+fn empty_damage_motion_and_structural_frames_preserve_last_render_stats() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = headless
+        .create_window(
+            "empty-dmg-stats",
+            LogicalSize::new(px(200.0), px(200.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("headless win");
+    let off_box = {
+        let w = headless.window_mut(wid).expect("win");
+        let root = w.root();
+        let _vis_box = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(10.0), px(10.0))
+                    .size(px(40.0), px(40.0)),
+                VisualStyle::default().with_background(Color::WHITE),
+            )
+            .expect("vis_box");
+        let off = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(400.0), px(400.0))
+                    .size(px(20.0), px(20.0)),
+                VisualStyle::default().with_background(Color::WHITE),
+            )
+            .expect("off_box");
+        w.set_motion_scalar(off, PropertyKind::Opacity, 0.8);
+        off
+    };
+
+    let init = headless.step_window(wid, 16.0).expect("init step");
+    assert!(init.did_render);
+    let base_draw_calls = init.render_stats.draw_calls;
+    assert!(base_draw_calls > 0);
+    assert_eq!(
+        headless
+            .window(wid)
+            .expect("win")
+            .last_render_stats()
+            .draw_calls,
+        base_draw_calls
+    );
+
+    headless
+        .window_mut(wid)
+        .expect("win")
+        .set_motion_scalar(off_box, PropertyKind::Opacity, 0.4);
+    let mot_empty = headless.step_window(wid, 16.0).expect("motion empty step");
+    assert!(mot_empty.motion_only_update);
+    assert_eq!(mot_empty.damage_rect, None);
+    assert_eq!(mot_empty.render_stats.draw_calls, 0);
+    assert_eq!(
+        headless
+            .window(wid)
+            .expect("win")
+            .last_render_stats()
+            .draw_calls,
+        base_draw_calls
+    );
+
+    headless
+        .window_mut(wid)
+        .expect("win")
+        .mark_paint_dirty(off_box);
+    let struct_empty = headless.step_window(wid, 16.0).expect("struct empty step");
+    assert!(!struct_empty.motion_only_update);
+    assert_eq!(struct_empty.damage_rect, None);
+    assert_eq!(struct_empty.render_stats.draw_calls, 0);
+    assert_eq!(
+        headless
+            .window(wid)
+            .expect("win")
+            .last_render_stats()
+            .draw_calls,
+        base_draw_calls
+    );
+}
+
+#[test]
+fn zero_opacity_static_image_emits_no_tex_quads() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Software);
+    let wid = headless
+        .create_window(
+            "zero-op-img",
+            LogicalSize::new(px(120.0), px(80.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("headless win");
+    let img_node = {
+        let w = headless.window_mut(wid).expect("win");
+        let root = w.root();
+        w.create_image(
+            root,
+            ImageNodeId(1),
+            LayoutStyle::default().size(px(16.0), px(16.0)),
+            VisualStyle::default().with_opacity(0.0),
+            ImageContent::new(
+                ResourceId { 0: 1 },
+                Arc::new(DecodedImage {
+                    width: 2,
+                    height: 2,
+                    pixels: Bytes::from_static(&[255; 16]),
+                }),
+            ),
+        )
+        .expect("img")
+    };
+
+    let _ = headless.step_window(wid, 16.0).expect("step hidden");
+    assert!(
+        headless
+            .window(wid)
+            .expect("win")
+            .display_list()
+            .tex_quads
+            .is_empty()
+    );
+
+    let _ = headless
+        .window_mut(wid)
+        .expect("win")
+        .set_visual_style(img_node, VisualStyle::default())
+        .expect("set vis");
+    let _ = headless.step_window(wid, 16.0).expect("step visible");
+    assert_eq!(
+        headless
+            .window(wid)
+            .expect("win")
+            .display_list()
+            .tex_quads
+            .len(),
+        1
+    );
 }

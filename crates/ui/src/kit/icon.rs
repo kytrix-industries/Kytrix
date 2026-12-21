@@ -19,6 +19,7 @@ const ICON_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 macro_rules! define_icons {
     (
         phosphor { $($p_variant:ident => $p_file:literal),* $(,)? }
+        $(phosphor_fill { $($pf_variant:ident => $pf_file:literal),* $(,)? })?
         chart { $($c_variant:ident => $c_file:literal),* $(,)? }
         branding { $($b_variant:ident => $b_file:literal),* $(,)? }
     ) => {
@@ -26,12 +27,14 @@ macro_rules! define_icons {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum IconName {
             $($p_variant,)*
+            $($($pf_variant,)*)?
             $($c_variant,)*
             $($b_variant,)*
         }
         impl IconName {
             pub const ALL: &'static [Self] = &[
                 $(Self::$p_variant,)*
+                $($(Self::$pf_variant,)*)?
                 $(Self::$c_variant,)*
                 $(Self::$b_variant,)*
             ];
@@ -47,6 +50,7 @@ macro_rules! define_icons {
             pub const fn svg_source(self) -> &'static str {
                 match self {
                     $(Self::$p_variant => include_str!(concat!("../../assets/phosphor-icons/assets/regular/", $p_file, ".svg")),)*
+                    $($(Self::$pf_variant => include_str!(concat!("../../assets/phosphor-icons/assets/fill/", $pf_file, ".svg")),)*)?
                     $(Self::$c_variant => include_str!(concat!("../../assets/chart/", $c_file, ".svg")),)*
                     $(Self::$b_variant => include_str!(concat!("../../assets/branding/", $b_file, ".svg")),)*
                 }
@@ -91,6 +95,9 @@ define_icons! {
         Equalizer => "equalizer",
         Pause => "pause", Star => "star", Translate => "translate", Prohibit => "prohibit",
         Image => "image", Quotes => "quotes", Rows => "rows", Cards => "cards",
+    }
+    phosphor_fill {
+        StarFill => "star-fill",
     }
     chart {
         ChartCandles => "candles",
