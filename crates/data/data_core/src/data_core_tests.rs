@@ -17,8 +17,9 @@ use crate::{
         parse_non_negative_decimal, parse_positive_decimal,
     },
     download::{
-        DownloadFailure, DownloadId, DownloadRequest, DownloadStatus, DownloadTask,
-        ReleaseFetchError, ReleaseFormat, ReleaseManifest,
+        BoxFuture, DownloadFailure, DownloadId, DownloadRequest, DownloadStatus, DownloadTask,
+        LocalTranslationService, LocalTranslationStatus, LocalTranslator, ReleaseFetchError,
+        ReleaseFormat, ReleaseManifest,
     },
     error::LocalizedError,
     stream::{PushOutcome, StreamCloseReason, StreamEvent, StreamState, data_stream_channel},
@@ -896,4 +897,106 @@ fn extreme_decimal_unix_millis_and_address_boundaries() {
         SolanaAddress::parse(&format!(" {all_zero_sol} ")),
         Err(AddressError::InvalidSolanaAddress)
     );
+}
+
+struct TestLocalTranslationService {
+    status_tx: tokio::sync::watch::Sender<LocalTranslationStatus>,
+    fail_translate: bool,
+}
+
+impl TestLocalTranslationService {
+    fn new(initial: LocalTranslationStatus, fail_translate: bool) -> Self {
+        let (status_tx, _) = tokio::sync::watch::channel(initial);
+        Self {
+            status_tx,
+            fail_translate,
+        }
+    }
+
+    fn set_status(&self, status: LocalTranslationStatus) {
+        let _ = self.status_tx.send(status);
+    }
+}
+
+impl LocalTranslator for TestLocalTranslationService {
+    fn translate_batch<'a>(
+        &'a self,
+        target_language: &'a str,
+        items: Vec<(SmolStr, String)>,
+    ) -> BoxFuture<'a, Result<Vec<(SmolStr, String)>, SmolStr>> {
+        let target = target_language.to_owned();
+        let fail = self.fail_translate;
+        Box::pin(async move {
+            if fail {
+                return Err(SmolStr::new_static("model not ready"));
+            }
+            Ok(items
+                .into_iter()
+                .map(|(id, text)| (id, format!("[{target}] {text}")))
+                .collect())
+        })
+    }
+}
+
+impl LocalTranslationService for TestLocalTranslationService {
+    fn status(&self) -> LocalTranslationStatus {
+        *self.status_tx.borrow()
+    }
+
+    fn subscribe_status(&self) -> tokio::sync::watch::Receiver<LocalTranslationStatus> {
+        self.status_tx.subscribe()
+    }
+}
+
+#[tokio::test]
+async fn local_translation_status_and_service_lifecycle() {
+    assert_eq!(
+        LocalTranslationStatus::default(),
+        LocalTranslationStatus::Unavailable
+    );
+    assert!(!LocalTranslationStatus::Unavailable.is_ready());
+    assert!(!LocalTranslationStatus::ModelNotLoaded.is_ready());
+    assert!(!LocalTranslationStatus::Loading.is_ready());
+    assert!(LocalTranslationStatus::Ready.is_ready());
+
+    let svc = TestLocalTranslationService::new(LocalTranslationStatus::ModelNotLoaded, false);
+    assert_eq!(svc.status(), LocalTranslationStatus::ModelNotLoaded);
+    let mut rx = svc.subscribe_status();
+    assert_eq!(*rx.borrow(), LocalTranslationStatus::ModelNotLoaded);
+
+    svc.set_status(LocalTranslationStatus::Loading);
+    rx.changed().await.unwrap();
+    assert_eq!(*rx.borrow(), LocalTranslationStatus::Loading);
+    assert_eq!(svc.status(), LocalTranslationStatus::Loading);
+    assert!(!svc.status().is_ready());
+
+    svc.set_status(LocalTranslationStatus::Ready);
+    rx.changed().await.unwrap();
+    assert_eq!(*rx.borrow(), LocalTranslationStatus::Ready);
+    assert!(svc.status().is_ready());
+
+    let batch = svc
+        .translate_batch(
+            "zh-CN",
+            vec![(SmolStr::new_static("1:t"), String::from("Breaking news"))],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        batch,
+        vec![(
+            SmolStr::new_static("1:t"),
+            String::from("[zh-CN] Breaking news")
+        )]
+    );
+
+    let failing = TestLocalTranslationService::new(LocalTranslationStatus::Unavailable, true);
+    let err = failing
+        .translate_batch(
+            "en",
+            vec![(SmolStr::new_static("2:c"), String::from("快讯"))],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.as_str(), "model not ready");
 }

@@ -188,6 +188,11 @@ impl ShellApp {
             .insert::<dyn kytrix_model::ports::KytrixDataSource>(Arc::clone(&services.kytrix_data));
         host.services
             .insert::<dyn kytrix_model::ports::MediaStore>(Arc::clone(&services.media_store));
+        host.services
+            .insert::<dyn data_core::download::LocalTranslationService>(Arc::clone(
+                &services.ai_translator,
+            )
+                as Arc<dyn data_core::download::LocalTranslationService>);
         host.venue_states
             .sync_from_directory(services.venue_directory.as_ref());
 

@@ -1,6 +1,8 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use data_core::download::{BoxFuture, LocalTranslator};
+use data_core::download::{
+    BoxFuture, LocalTranslationService, LocalTranslationStatus, LocalTranslator,
+};
 use parking_lot::RwLock;
 use smol_str::SmolStr;
 use thiserror::Error;
@@ -26,19 +28,30 @@ pub enum AiRuntimeError {
     LoadFailed { reason: SmolStr },
 }
 
+const fn initial_unloaded_status() -> LocalTranslationStatus {
+    if cfg!(ai_translation) {
+        LocalTranslationStatus::ModelNotLoaded
+    } else {
+        LocalTranslationStatus::Unavailable
+    }
+}
+
 pub struct SwappableLocalTranslator {
     runtime: Handle,
     inner: RwLock<Option<(SmolStr, Arc<dyn LocalTranslator>)>>,
     state_tx: watch::Sender<AiModelRuntimeState>,
+    status_tx: watch::Sender<LocalTranslationStatus>,
 }
 
 impl SwappableLocalTranslator {
     pub fn new(runtime: Handle) -> Arc<Self> {
         let (state_tx, _) = watch::channel(AiModelRuntimeState::Unloaded);
+        let (status_tx, _) = watch::channel(initial_unloaded_status());
         Arc::new(Self {
             runtime,
             inner: RwLock::new(None),
             state_tx,
+            status_tx,
         })
     }
 
@@ -59,6 +72,7 @@ impl SwappableLocalTranslator {
         let _ = self
             .state_tx
             .send_replace(AiModelRuntimeState::Loaded(model_id));
+        let _ = self.status_tx.send_replace(LocalTranslationStatus::Ready);
     }
 
     pub fn loaded_model_id(&self) -> Option<SmolStr> {
@@ -69,22 +83,38 @@ impl SwappableLocalTranslator {
         let _ = self
             .state_tx
             .send_replace(AiModelRuntimeState::Loading(model_id.clone()));
+        let _ = self.status_tx.send_replace(LocalTranslationStatus::Loading);
         #[cfg(ai_translation)]
         {
-            let engine = local_ai::engine::LlamaEngine::load(
+            let engine = match local_ai::engine::LlamaEngine::load(
                 path,
                 local_ai::engine::LlamaModelConfig::default(),
             )
             .await
-            .map_err(|err| AiRuntimeError::LoadFailed {
-                reason: SmolStr::new(err.to_string()),
-            })?;
+            {
+                Ok(engine) => engine,
+                Err(err) => {
+                    let reason = SmolStr::new(err.to_string());
+                    let _ = self.state_tx.send_replace(AiModelRuntimeState::Failed {
+                        model_id,
+                        reason: reason.clone(),
+                    });
+                    let next_status = if self.inner.read().is_some() {
+                        LocalTranslationStatus::Ready
+                    } else {
+                        LocalTranslationStatus::ModelNotLoaded
+                    };
+                    let _ = self.status_tx.send_replace(next_status);
+                    return Err(AiRuntimeError::LoadFailed { reason });
+                }
+            };
             let loaded: Arc<dyn LocalTranslator> =
                 Arc::new(local_ai::translator::HyMt2Translator::new(engine));
             *self.inner.write() = Some((model_id.clone(), loaded));
             let _ = self
                 .state_tx
                 .send_replace(AiModelRuntimeState::Loaded(model_id));
+            let _ = self.status_tx.send_replace(LocalTranslationStatus::Ready);
             Ok(())
         }
         #[cfg(not(ai_translation))]
@@ -94,6 +124,9 @@ impl SwappableLocalTranslator {
                 model_id,
                 reason: SmolStr::new_static("local AI disabled"),
             });
+            let _ = self
+                .status_tx
+                .send_replace(LocalTranslationStatus::Unavailable);
             Err(AiRuntimeError::Unavailable)
         }
     }
@@ -101,6 +134,7 @@ impl SwappableLocalTranslator {
     pub async fn unload_with_timeout(&self) -> Result<(), AiRuntimeError> {
         let taken = self.inner.write().take();
         let _ = self.state_tx.send_replace(AiModelRuntimeState::Unloaded);
+        let _ = self.status_tx.send_replace(initial_unloaded_status());
         if let Some((_, backend)) = taken {
             let drop_task = self.runtime.spawn_blocking(move || drop(backend));
             tokio::time::timeout(UNLOAD_TIMEOUT, drop_task)
@@ -109,6 +143,16 @@ impl SwappableLocalTranslator {
                 .map_err(|_| AiRuntimeError::UnloadTimeout)?;
         }
         Ok(())
+    }
+}
+
+impl LocalTranslationService for SwappableLocalTranslator {
+    fn status(&self) -> LocalTranslationStatus {
+        *self.status_tx.borrow()
+    }
+
+    fn subscribe_status(&self) -> watch::Receiver<LocalTranslationStatus> {
+        self.status_tx.subscribe()
     }
 }
 

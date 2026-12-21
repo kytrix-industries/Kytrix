@@ -198,3 +198,23 @@ pub trait LocalTranslator: Send + Sync {
         items: Vec<(SmolStr, String)>,
     ) -> BoxFuture<'a, Result<Vec<(SmolStr, String)>, SmolStr>>;
 }
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LocalTranslationStatus {
+    #[default]
+    Unavailable,
+    ModelNotLoaded,
+    Loading,
+    Ready,
+}
+
+impl LocalTranslationStatus {
+    pub const fn is_ready(self) -> bool {
+        matches!(self, Self::Ready)
+    }
+}
+
+pub trait LocalTranslationService: LocalTranslator {
+    fn status(&self) -> LocalTranslationStatus;
+    fn subscribe_status(&self) -> watch::Receiver<LocalTranslationStatus>;
+}

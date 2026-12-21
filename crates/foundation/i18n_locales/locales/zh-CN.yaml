@@ -1308,15 +1308,97 @@ widget:
     watchlist: 自选列表
     x_feed: X（Twitter）动态
   news:
+    active_filters_count: '筛选 (%{count})'
+    alert_scope_all: 全部匹配新闻
+    alert_scope_label: 提醒范围
+    alert_scope_priority: 仅重点快讯
+    alerts_popover_title: 提醒与盯盘
+    auto_translate: 自动翻译
+    block_channel: 屏蔽该频道
+    blocked_channels: 已屏蔽频道
+    blocked_channels_empty: 暂无已屏蔽频道
+    bookmark_add: 收藏
+    bookmark_remove: 取消收藏
+    breaking_badge: 突发
+    breaking_enabled: 突发标记提醒
+    categories_label: 新闻分类
+    category_all: 全部
+    channel_blocked_toast: '已屏蔽频道：%{channel}'
+    channels_label: 频道
+    channels_placeholder: 全部频道
+    close: 关闭
+    cluster_delta_ms: '+%{sec}s'
+    cluster_first_source: 首发来源
+    cluster_plus_sources: '+%{count}'
+    cluster_sources_title: 多源报道对比
+    copied_toast: 已复制到剪贴板
+    copy_content: 复制内容
     crypto: 加密货币
+    dedup_enabled: 合并跨源重复快讯
     disable_sound: 禁止提示音
+    empty_feed: 等待实时快讯...
+    empty_filtered: 暂无匹配的快讯
     enable_sound: 播放提示音
+    exact_time: 精确时间
+    excluded_keywords: 屏蔽关键词
+    excluded_keywords_placeholder: 输入屏蔽关键词...
+    filter_popover_title: 筛选与降噪
     general: 综合
+    inspector_title: 快讯详情
     item: '%{category}新闻，时间 %{time}'
+    items_count: '%{matched} / %{total}'
+    items_total: '%{total} 条快讯'
+    jump_new_items: '%{count} 条新消息'
+    keyword_add: 添加
+    keyword_remove: 移除
+    links_section: 相关链接
     logged_out: <p align="center">需要注册/登陆后才可以使用</p>
+    next_item: 下一条
+    only_bookmarked: 仅看已收藏
+    only_priority: 仅看重点快讯
+    open_detail: 查看详情
+    open_link: 打开链接
+    pause_feed: 暂停实时流
+    paused_pending: '已暂停 · %{count} 条待刷新'
     political: 政治
+    prev_item: 上一条
+    priority_badge: 重点
+    rel_days: '%{n}天'
+    rel_hours: '%{n}小时'
+    rel_just_now: 刚刚
+    rel_minutes: '%{n}分'
+    rel_seconds: '%{n}秒'
+    reset_filters: 重置筛选
+    resume_feed: 恢复实时流
     scroll_vertical: 垂直滚动新闻列表
+    search_placeholder: 搜索快讯、频道... (/)
+    sound_enabled: 声音提醒
+    source_financial_juice: FinancialJuice
+    source_telegram: Telegram
+    sources_label: 信息源
+    synced: '已同步 %{time}'
+    toast_enabled: 弹窗通知
+    toast_priority_batch: '%{count} 条重点快讯提醒'
+    toast_priority_single: '重点快讯：%{title}'
+    toast_standard_batch: '%{count} 条新快讯'
+    today: 今天
+    translate_action: 翻译
+    translate_bilingual_original: 原文
+    translate_bilingual_translated: 译文
+    translate_failed: 翻译失败
+    translate_model_missing_hint: 请前往 设置 → AI → 翻译 下载并选择本地翻译模型。
+    translate_model_missing_title: 未加载本地 AI 翻译模型
+    translate_original_badge: 译
+    translate_pending: 翻译中...
+    translate_show_original: 查看原文
+    translate_show_translated: 查看译文
+    translate_unavailable: 本地 AI 翻译不可用
+    view_feed: 信息流
+    view_headlines: 标题
     view_plans: 查看订阅方案
+    watch_keywords: 盯盘关键词
+    watch_keywords_placeholder: 输入盯盘关键词...
+    yesterday: 昨天
   order_book:
     amount_with_unit: 数量（%{unit}）
     avg_price: 均价
@@ -2071,3 +2153,4 @@ audio:
     liq_short: 爆空强平
     liq_short_whale: 巨鲸爆空
     news_alert: 快讯提醒
+    news_priority: 重点快讯提醒

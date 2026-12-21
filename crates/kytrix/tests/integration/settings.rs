@@ -7,11 +7,17 @@ use config::{
     },
     secret::{SecretKey, SecretStore},
 };
-use data_core::download::{DownloadManager, ReleaseFormat, ReleaseManifest, ReleasePlatformAsset};
+use data_core::download::{
+    BoxFuture, DownloadManager, LocalTranslationService, LocalTranslationStatus, LocalTranslator,
+    ReleaseFormat, ReleaseManifest, ReleasePlatformAsset,
+};
 use i18n::{locale::Locale, translate::Translate};
 use jiff::Timestamp;
 use kytrix::{
-    app::services::build_proxy_table,
+    app::{
+        ai_runtime::{AiModelRuntimeState, SwappableLocalTranslator},
+        services::build_proxy_table,
+    },
     settings::{
         account::{generate_gaze_avatar_svg, rasterize_svg_rgba},
         search::{
@@ -1963,4 +1969,89 @@ fn audio_settings_cue_presets_preview_reset_and_reset_all() {
             .map(SmolStr::as_str),
         Some(target_b.id.as_str())
     );
+}
+
+struct StubLocalTranslator;
+
+impl LocalTranslator for StubLocalTranslator {
+    fn translate_batch<'a>(
+        &'a self,
+        _target_language: &'a str,
+        items: Vec<(SmolStr, String)>,
+    ) -> BoxFuture<'a, Result<Vec<(SmolStr, String)>, SmolStr>> {
+        Box::pin(async move { Ok(items) })
+    }
+}
+
+#[test]
+fn local_translation_service_is_mounted_and_tracks_runtime_status() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let h = TestHarness::build(false, None, fixed);
+
+    let svc = h
+        .shell
+        .host()
+        .service::<dyn LocalTranslationService>()
+        .expect("LocalTranslationService mounted on host");
+    let expected_unloaded = if SwappableLocalTranslator::is_build_supported() {
+        LocalTranslationStatus::ModelNotLoaded
+    } else {
+        LocalTranslationStatus::Unavailable
+    };
+    assert_eq!(svc.status(), expected_unloaded);
+
+    let mut status_rx = svc.subscribe_status();
+    assert_eq!(*status_rx.borrow_and_update(), expected_unloaded);
+
+    h.shell.services().ai_translator.set_custom_backend(
+        SmolStr::new_static("stub-model"),
+        Arc::new(StubLocalTranslator),
+    );
+    assert_eq!(svc.status(), LocalTranslationStatus::Ready);
+    assert!(status_rx.has_changed().unwrap_or(false));
+    assert_eq!(
+        *status_rx.borrow_and_update(),
+        LocalTranslationStatus::Ready
+    );
+
+    h.rt.block_on(async {
+        h.shell
+            .services()
+            .ai_translator
+            .unload_with_timeout()
+            .await
+            .expect("unload");
+    });
+    assert_eq!(svc.status(), expected_unloaded);
+    assert!(status_rx.has_changed().unwrap_or(false));
+    assert_eq!(*status_rx.borrow_and_update(), expected_unloaded);
+
+    let missing_path = std::env::temp_dir().join("kytrix-nonexistent-model-m4.gguf");
+    let load_res = h.rt.block_on(
+        h.shell
+            .services()
+            .ai_translator
+            .load_model(SmolStr::new_static("missing-model"), missing_path.clone()),
+    );
+    assert!(load_res.is_err());
+    assert!(matches!(
+        h.shell.services().ai_translator.state(),
+        AiModelRuntimeState::Failed { .. }
+    ));
+    assert_eq!(svc.status(), expected_unloaded);
+
+    if SwappableLocalTranslator::is_build_supported() {
+        h.shell.services().ai_translator.set_custom_backend(
+            SmolStr::new_static("stub-model"),
+            Arc::new(StubLocalTranslator),
+        );
+        let err_with_loaded = h.rt.block_on(
+            h.shell
+                .services()
+                .ai_translator
+                .load_model(SmolStr::new_static("missing-model"), missing_path),
+        );
+        assert!(err_with_loaded.is_err());
+        assert_eq!(svc.status(), LocalTranslationStatus::Ready);
+    }
 }

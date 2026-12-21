@@ -6345,8 +6345,8 @@ name = "widget_news"
 version = "0.0.3"
 dependencies = [
  "accesskit",
+ "ahash",
  "audio",
- "bytes",
  "data_core",
  "i18n",
  "i18n_locales",
@@ -6356,6 +6356,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "smallvec",
  "smol_str",
  "thiserror",
  "time",

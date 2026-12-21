@@ -1,6 +1,31 @@
+pub mod alerts;
+pub mod clock;
 pub mod config;
-pub mod model;
+pub mod engine;
+pub mod flash;
+pub mod inspector;
 pub mod service;
 pub mod sound;
-pub mod ui;
+pub mod text;
+pub mod translation;
+pub mod view;
 pub mod widget;
+
+#[cfg(test)]
+mod alerts_tests;
+#[cfg(test)]
+mod clock_tests;
+#[cfg(test)]
+mod config_tests;
+#[cfg(test)]
+mod engine_tests;
+#[cfg(test)]
+mod flash_tests;
+#[cfg(test)]
+mod service_tests;
+#[cfg(test)]
+mod sound_tests;
+#[cfg(test)]
+mod text_tests;
+#[cfg(test)]
+mod translation_tests;

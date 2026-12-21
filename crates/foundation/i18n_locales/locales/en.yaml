@@ -1308,15 +1308,97 @@ widget:
     watchlist: Watchlist
     x_feed: X Feed
   news:
+    active_filters_count: 'Filters (%{count})'
+    alert_scope_all: All matching filters
+    alert_scope_label: Alert scope
+    alert_scope_priority: Priority only
+    alerts_popover_title: Alerts & Watch
+    auto_translate: Auto-translate
+    block_channel: Block this channel
+    blocked_channels: Blocked channels
+    blocked_channels_empty: No blocked channels
+    bookmark_add: Bookmark
+    bookmark_remove: Remove bookmark
+    breaking_badge: BREAKING
+    breaking_enabled: Breaking marker alerts
+    categories_label: Categories
+    category_all: All
+    channel_blocked_toast: 'Blocked channel: %{channel}'
+    channels_label: Channels
+    channels_placeholder: All channels
+    close: Close
+    cluster_delta_ms: '+%{sec}s'
+    cluster_first_source: First reported
+    cluster_plus_sources: '+%{count}'
+    cluster_sources_title: Cross-source coverage
+    copied_toast: Copied to clipboard
+    copy_content: Copy content
     crypto: Crypto
+    dedup_enabled: Merge duplicate stories
     disable_sound: Mute notification sound
+    empty_feed: Waiting for live news...
+    empty_filtered: No matching news items
     enable_sound: Unmute notification sound
+    exact_time: Exact time
+    excluded_keywords: Excluded keywords
+    excluded_keywords_placeholder: Add excluded keyword...
+    filter_popover_title: Filters & Noise
     general: General
+    inspector_title: News Detail
     item: '%{category} news at %{time}'
+    items_count: '%{matched} / %{total}'
+    items_total: '%{total} items'
+    jump_new_items: '%{count} new'
+    keyword_add: Add
+    keyword_remove: Remove
+    links_section: Links
     logged_out: <p align="center">You need to register or log in to use this feature.</p>
+    next_item: Next item
+    only_bookmarked: Bookmarked only
+    only_priority: Priority only
+    open_detail: Open detail
+    open_link: Open link
+    pause_feed: Pause live stream
+    paused_pending: 'Paused · %{count} pending'
     political: Political
+    prev_item: Previous item
+    priority_badge: Priority
+    rel_days: '%{n}d'
+    rel_hours: '%{n}h'
+    rel_just_now: just now
+    rel_minutes: '%{n}m'
+    rel_seconds: '%{n}s'
+    reset_filters: Reset filters
+    resume_feed: Resume live stream
     scroll_vertical: Scroll the news feed vertically
+    search_placeholder: Search news, channels... (/)
+    sound_enabled: Sound alerts
+    source_financial_juice: FinancialJuice
+    source_telegram: Telegram
+    sources_label: Sources
+    synced: 'Synced %{time}'
+    toast_enabled: Toast notifications
+    toast_priority_batch: '%{count} priority news alerts'
+    toast_priority_single: 'Priority: %{title}'
+    toast_standard_batch: '%{count} new items'
+    today: Today
+    translate_action: Translate
+    translate_bilingual_original: Original
+    translate_bilingual_translated: Translation
+    translate_failed: Translation failed
+    translate_model_missing_hint: Download and select a translation model in Settings → AI → Translation.
+    translate_model_missing_title: Local AI model not loaded
+    translate_original_badge: 译
+    translate_pending: Translating...
+    translate_show_original: Show original
+    translate_show_translated: Show translation
+    translate_unavailable: Local AI translation is unavailable
+    view_feed: Feed
+    view_headlines: Headlines
     view_plans: View plans
+    watch_keywords: Watch keywords
+    watch_keywords_placeholder: Add watch keyword...
+    yesterday: Yesterday
   order_book:
     amount_with_unit: Amount (%{unit})
     avg_price: Avg price
@@ -2073,3 +2155,4 @@ audio:
     liq_short: Short Liquidation
     liq_short_whale: Short Whale Liquidation
     news_alert: Breaking News Alert
+    news_priority: Priority Breaking News

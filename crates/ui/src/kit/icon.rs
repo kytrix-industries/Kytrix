@@ -89,6 +89,7 @@ define_icons! {
         LinkBreak => "link-break", ArrowClockwise => "arrow-clockwise",
         ArrowCounterClockwise => "arrow-counter-clockwise",
         Equalizer => "equalizer",
+        Pause => "pause", Star => "star", Translate => "translate", Prohibit => "prohibit",
     }
     chart {
         ChartCandles => "candles",
