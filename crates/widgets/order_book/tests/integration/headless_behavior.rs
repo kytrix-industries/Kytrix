@@ -29,7 +29,7 @@ use market_model::{
     prediction::{
         PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
         PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
-        PredictionSeries,
+        PredictionSeries, PredictionTrade,
     },
     venue::{
         BINANCE_SPOT, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP, LONGBRIDGE_US, OKX_SWAP,
@@ -307,6 +307,25 @@ impl MarketDataSource for MockOrderBookHub {
         leg: PredictionLegRef,
     ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionOrderBookUpdate>>, MarketError>> {
         self.inner.subscribe_prediction_order_book(event, legs, leg)
+    }
+
+    fn prediction_trades(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<PredictionTrade>, MarketError>> {
+        self.inner.prediction_trades(event, legs, leg, limit)
+    }
+
+    fn subscribe_prediction_trades(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionTrade>>, MarketError>> {
+        self.inner.subscribe_prediction_trades(event, legs, leg)
     }
 }
 

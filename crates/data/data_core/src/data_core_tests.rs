@@ -1000,3 +1000,38 @@ async fn local_translation_status_and_service_lifecycle() {
         .unwrap_err();
     assert_eq!(err.as_str(), "model not ready");
 }
+
+struct DefaultLocalTranslatorMock;
+
+impl LocalTranslator for DefaultLocalTranslatorMock {
+    fn translate_batch<'a>(
+        &'a self,
+        target_language: &'a str,
+        items: Vec<(SmolStr, String)>,
+    ) -> BoxFuture<'a, Result<Vec<(SmolStr, String)>, SmolStr>> {
+        Box::pin(async move {
+            Ok(items
+                .into_iter()
+                .map(|(id, text)| (id, format!("{target_language}:{text}")))
+                .collect())
+        })
+    }
+}
+
+#[tokio::test]
+async fn local_translator_default_methods_return_true() {
+    let translator = DefaultLocalTranslatorMock;
+    assert!(translator.is_build_supported());
+    assert!(translator.is_model_loaded());
+    let translated = translator
+        .translate_batch(
+            "zh-CN",
+            vec![(SmolStr::new_static("k1"), "Hello".to_owned())],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        translated,
+        vec![(SmolStr::new_static("k1"), "zh-CN:Hello".to_owned())]
+    );
+}

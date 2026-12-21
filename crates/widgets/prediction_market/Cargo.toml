@@ -7,9 +7,11 @@ edition.workspace = true
 [dependencies]
 accesskit.workspace = true
 ahash.workspace = true
+audio.workspace = true
 data_core.workspace = true
 i18n.workspace = true
 market_model.workspace = true
+rust_decimal.workspace = true
 serde = { workspace = true, features = ["derive"] }
 smol_str.workspace = true
 thiserror.workspace = true
@@ -20,10 +22,17 @@ ui = { workspace = true }
 widget.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 i18n_locales.workspace = true
+platform_audio.workspace = true
 proptest.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+venue_kalshi.workspace = true
+
+[[bench]]
+name = "perf_gate"
+harness = false
 
 [lints]
 workspace = true

@@ -3,19 +3,22 @@ use data_core::{
     decimal::{Decimal, parse_decimal},
     download::BoxFuture,
     stream::DataStream,
+    time::UnixMillis,
 };
 use market_model::{
     error::MarketError,
     prediction::{
         PredictionCategory, PredictionEventCard, PredictionEventDetail, PredictionEventRef,
         PredictionEventsPage, PredictionEventsQuery, PredictionLeg, PredictionLegRef,
-        PredictionMarket, PredictionMarketRef, PredictionOptionSummary, PredictionOrderBook,
-        PredictionOrderBookUpdate, PredictionPricePoint, PredictionRange, PredictionSeries,
+        PredictionMarket, PredictionMarketRef, PredictionMarketStatus, PredictionOptionSummary,
+        PredictionOrderBook, PredictionOrderBookUpdate, PredictionPricePoint, PredictionRange,
+        PredictionSeries, PredictionTrade,
     },
     venue::VenueId,
 };
 use market_runtime::adapter::{PredictionAdapter, VenueContext};
 use smol_str::{SmolStr, format_smolstr};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     adapter::HyperliquidAdapter,
@@ -30,7 +33,7 @@ use crate::{
     wire::{
         CandleSnapshotInner, CandleSnapshotReq, InfoCoinReq, InfoTypeReq, WireAssetCtx, WireCandle,
         WireL2Book, WireOutcome, WireOutcomeMeta, WireOutcomeQuestion, WireOutcomeTemplates,
-        WireSpotMeta, WsAllMidsData, WsCoinSub, WsSimpleSub, decode_ws_channel,
+        WireSpotMeta, WireTrade, WsAllMidsData, WsCoinSub, WsSimpleSub, decode_ws_channel,
     },
 };
 
@@ -52,42 +55,10 @@ impl PredictionAdapter for HyperliquidAdapter {
                 });
             }
             let cancel = ctx.transport.lifecycle().token();
-            let outcome_meta: WireOutcomeMeta = self
-                .client()
-                .post_info(
-                    ctx,
-                    &InfoTypeReq {
-                        kind: "outcomeMeta",
-                    },
-                    WEIGHT_HEAVY,
-                    &cancel,
-                )
-                .await?;
-            let outcome_templates: WireOutcomeTemplates = self
-                .client()
-                .post_info(
-                    ctx,
-                    &InfoTypeReq {
-                        kind: "outcomeTemplates",
-                    },
-                    WEIGHT_HEAVY,
-                    &cancel,
-                )
-                .await?;
-            let (_, spot_ctxs): (WireSpotMeta, Vec<WireAssetCtx>) = self
-                .client()
-                .post_info(
-                    ctx,
-                    &InfoTypeReq {
-                        kind: "spotMetaAndAssetCtxs",
-                    },
-                    WEIGHT_HEAVY,
-                    &cancel,
-                )
-                .await?;
+            let (outcome_meta, outcome_templates, pricing) =
+                fetch_outcome_bundle(self, ctx, &cancel).await?;
 
             let templates = build_template_map(&outcome_templates);
-            let pricing = build_outcome_pricing(&spot_ctxs);
             let mut outcome_by_id: AHashMap<u64, &WireOutcome> =
                 AHashMap::with_capacity(outcome_meta.outcomes.len());
             for o in &outcome_meta.outcomes {
@@ -176,28 +147,8 @@ impl PredictionAdapter for HyperliquidAdapter {
         Box::pin(async move {
             let _ = parse_route(&event.route)?;
             let cancel = ctx.transport.lifecycle().token();
-            let outcome_meta: WireOutcomeMeta = self
-                .client()
-                .post_info(
-                    ctx,
-                    &InfoTypeReq {
-                        kind: "outcomeMeta",
-                    },
-                    WEIGHT_HEAVY,
-                    &cancel,
-                )
-                .await?;
-            let outcome_templates: WireOutcomeTemplates = self
-                .client()
-                .post_info(
-                    ctx,
-                    &InfoTypeReq {
-                        kind: "outcomeTemplates",
-                    },
-                    WEIGHT_HEAVY,
-                    &cancel,
-                )
-                .await?;
+            let (outcome_meta, outcome_templates, pricing) =
+                fetch_outcome_bundle(self, ctx, &cancel).await?;
             let templates = build_template_map(&outcome_templates);
             let mut outcome_by_id: AHashMap<u64, &WireOutcome> =
                 AHashMap::with_capacity(outcome_meta.outcomes.len());
@@ -218,7 +169,13 @@ impl PredictionAdapter for HyperliquidAdapter {
                     .ok_or_else(|| MarketError::InvalidRequest {
                         reason: SmolStr::new_static("prediction question not found"),
                     })?;
-                return Ok(build_question_detail(event, q, &outcome_by_id, &templates));
+                return Ok(build_question_detail(
+                    event,
+                    q,
+                    &outcome_by_id,
+                    &templates,
+                    &pricing,
+                ));
             }
             if let Some(raw_oid) = event.event_id.as_str().strip_prefix("o:") {
                 let oid = raw_oid
@@ -231,7 +188,7 @@ impl PredictionAdapter for HyperliquidAdapter {
                         reason: SmolStr::new_static("prediction outcome not found"),
                     }
                 })?;
-                return Ok(build_standalone_detail(event, o, &templates));
+                return Ok(build_standalone_detail(event, o, &templates, &pricing));
             }
             Err(MarketError::InvalidRequest {
                 reason: SmolStr::new_static("unknown hyperliquid prediction event id format"),
@@ -410,6 +367,154 @@ impl PredictionAdapter for HyperliquidAdapter {
                 .await
         })
     }
+
+    fn prediction_trades<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        event: PredictionEventRef,
+        _legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<PredictionTrade>, MarketError>> {
+        Box::pin(async move {
+            let _ = parse_route(&event.route)?;
+            let _ = parse_route(&leg.market.event.route)?;
+            let coin = leg_to_outcome_coin(&leg)?;
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let cancel = ctx.transport.lifecycle().token();
+            let raw: Vec<WireTrade> = self
+                .client()
+                .post_info(
+                    ctx,
+                    &InfoCoinReq {
+                        kind: "recentTrades",
+                        coin: coin.as_str(),
+                    },
+                    WEIGHT_HEAVY,
+                    &cancel,
+                )
+                .await?;
+            Ok(raw
+                .iter()
+                .take(limit)
+                .map(|trade| convert_prediction_trade(trade, leg.clone()))
+                .collect())
+        })
+    }
+
+    fn subscribe_prediction_trades<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        event: PredictionEventRef,
+        _legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'a, Result<DataStream<Vec<PredictionTrade>>, MarketError>> {
+        Box::pin(async move {
+            let _ = parse_route(&event.route)?;
+            let _ = parse_route(&leg.market.event.route)?;
+            let coin = leg_to_outcome_coin(&leg)?;
+            let sub = WsCoinSub {
+                kind: "trades",
+                coin: coin.as_str(),
+            };
+            let target_coin = coin.clone();
+            self.client()
+                .subscribe_ws(
+                    ctx,
+                    sub,
+                    (target_coin, leg),
+                    noop_gap,
+                    |text, (target_coin, leg), producer| {
+                        let Some(data) = decode_ws_channel::<Vec<WireTrade>>(text, &["trades"])
+                        else {
+                            return;
+                        };
+                        let trades: Vec<PredictionTrade> = data
+                            .iter()
+                            .filter(|item| item.coin == *target_coin)
+                            .map(|item| convert_prediction_trade(item, leg.clone()))
+                            .collect();
+                        if !trades.is_empty() {
+                            let _ = producer.try_push(trades);
+                        }
+                    },
+                )
+                .await
+        })
+    }
+}
+
+async fn fetch_outcome_bundle(
+    adapter: &HyperliquidAdapter,
+    ctx: &VenueContext,
+    cancel: &CancellationToken,
+) -> Result<
+    (
+        WireOutcomeMeta,
+        WireOutcomeTemplates,
+        AHashMap<SmolStr, OutcomePricing>,
+    ),
+    MarketError,
+> {
+    let outcome_meta: WireOutcomeMeta = adapter
+        .client()
+        .post_info(
+            ctx,
+            &InfoTypeReq {
+                kind: "outcomeMeta",
+            },
+            WEIGHT_HEAVY,
+            cancel,
+        )
+        .await?;
+    let outcome_templates: WireOutcomeTemplates = adapter
+        .client()
+        .post_info(
+            ctx,
+            &InfoTypeReq {
+                kind: "outcomeTemplates",
+            },
+            WEIGHT_HEAVY,
+            cancel,
+        )
+        .await?;
+    let (_, spot_ctxs): (WireSpotMeta, Vec<WireAssetCtx>) = adapter
+        .client()
+        .post_info(
+            ctx,
+            &InfoTypeReq {
+                kind: "spotMetaAndAssetCtxs",
+            },
+            WEIGHT_HEAVY,
+            cancel,
+        )
+        .await?;
+    Ok((
+        outcome_meta,
+        outcome_templates,
+        build_outcome_pricing(&spot_ctxs),
+    ))
+}
+
+fn convert_prediction_trade(raw: &WireTrade, leg: PredictionLegRef) -> PredictionTrade {
+    let price = raw.px.0;
+    let size = raw.sz.0;
+    PredictionTrade {
+        trade_id: format_smolstr!("{}", raw.tid),
+        leg,
+        price,
+        size,
+        notional: price.checked_mul(size).unwrap_or(Decimal::ZERO),
+        side: raw.side.into_trade_side(),
+        timestamp: raw.time,
+    }
+}
+
+fn non_empty_smolstr(raw: &str) -> Option<SmolStr> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| SmolStr::new(trimmed))
 }
 
 fn leg_to_outcome_coin(leg: &PredictionLegRef) -> Result<SmolStr, MarketError> {
@@ -554,6 +659,8 @@ fn build_outcome_market(
     event: &PredictionEventRef,
     outcome: &WireOutcome,
     templates: &AHashMap<SmolStr, SmolStr>,
+    pricing: &AHashMap<SmolStr, OutcomePricing>,
+    fallback_end_time: Option<UnixMillis>,
     open: bool,
     headline: bool,
 ) -> PredictionMarket {
@@ -565,23 +672,56 @@ fn build_outcome_market(
     };
     let side_labels = outcome_side_labels(outcome, &kv);
     let mut legs = Vec::with_capacity(side_labels.len());
+    let mut total_volume = Decimal::ZERO;
+    let mut has_volume = false;
     for (idx, side_label) in side_labels.into_iter().enumerate() {
+        let leg_id = format_smolstr!("{}", outcome.outcome * 10 + idx as u64);
+        let coin = format_smolstr!("#{leg_id}");
+        let entry = pricing.get(&coin);
+        if let Some(v) = entry.and_then(|p| p.volume) {
+            total_volume += v;
+            has_volume = true;
+        }
         legs.push(PredictionLeg {
             leg: PredictionLegRef {
                 market: market_ref.clone(),
-                leg_id: format_smolstr!("{}", outcome.outcome * 10 + idx as u64),
+                leg_id,
             },
             label: side_label,
+            probability: entry.and_then(|p| p.probability),
         });
     }
     let default_leg = legs.first().map(|l| l.leg.clone());
+    let status = if open {
+        PredictionMarketStatus::Open
+    } else {
+        PredictionMarketStatus::Resolved
+    };
+    let resolved_outcome = if open {
+        None
+    } else {
+        legs.iter()
+            .find(|l| l.probability == Some(Decimal::ONE))
+            .map(|l| l.label.clone())
+    };
+    let volume = has_volume.then_some(total_volume);
+    let description = non_empty_smolstr(outcome.description.as_str());
+    let end_time = extract_end_time(&kv).or(fallback_end_time);
     PredictionMarket {
         market: market_ref,
         label,
         group_key: SmolStr::new_static("outcomes"),
         group_label: SmolStr::new_static("Outcomes"),
         open,
+        status,
+        resolved_outcome,
         headline,
+        volume,
+        volume_24h: volume,
+        liquidity: None,
+        end_time,
+        description,
+        condition_id: None,
         legs,
         default_leg,
     }
@@ -591,13 +731,21 @@ fn build_standalone_detail(
     event: PredictionEventRef,
     outcome: &WireOutcome,
     templates: &AHashMap<SmolStr, SmolStr>,
+    pricing: &AHashMap<SmolStr, OutcomePricing>,
 ) -> PredictionEventDetail {
     let kv = parse_kv_description(outcome.description.as_str());
     let title = resolve_outcome_title(outcome.name.as_str(), &kv, templates);
-    let market = build_outcome_market(&event, outcome, templates, true, true);
+    let market = build_outcome_market(&event, outcome, templates, pricing, None, true, true);
     PredictionEventDetail {
         event,
         title,
+        description: market.description.clone(),
+        resolution_source: None,
+        mutually_exclusive: None,
+        volume: market.volume,
+        volume_24h: market.volume_24h,
+        liquidity: market.liquidity,
+        end_time: market.end_time,
         markets: vec![market],
     }
 }
@@ -607,30 +755,50 @@ fn build_question_detail(
     question: &WireOutcomeQuestion,
     outcomes: &AHashMap<u64, &WireOutcome>,
     templates: &AHashMap<SmolStr, SmolStr>,
+    pricing: &AHashMap<SmolStr, OutcomePricing>,
 ) -> PredictionEventDetail {
     let kv = parse_kv_description(question.description.as_str());
     let title = resolve_outcome_title(question.name.as_str(), &kv, templates);
+    let question_end_time = extract_end_time(&kv);
     let settled: AHashSet<u64> = question.settled_named_outcomes.iter().copied().collect();
     let mut member_ids: Vec<u64> = question.named_outcomes.clone();
     if let Some(fb) = question.fallback_outcome {
         member_ids.push(fb);
     }
     let mut markets = Vec::with_capacity(member_ids.len());
+    let mut total_volume = Decimal::ZERO;
+    let mut has_volume = false;
     for (idx, id) in member_ids.into_iter().enumerate() {
         if let Some(&o) = outcomes.get(&id) {
             let is_open = !settled.contains(&id);
-            markets.push(build_outcome_market(
+            let market = build_outcome_market(
                 &event,
                 o,
                 templates,
+                pricing,
+                question_end_time,
                 is_open,
                 idx == 0,
-            ));
+            );
+            if let Some(v) = market.volume {
+                total_volume += v;
+                has_volume = true;
+            }
+            markets.push(market);
         }
     }
+    let volume = has_volume.then_some(total_volume);
+    let end_time = question_end_time.or_else(|| markets.iter().find_map(|m| m.end_time));
     PredictionEventDetail {
         event,
         title,
+        description: non_empty_smolstr(question.description.as_str()),
+        resolution_source: None,
+        mutually_exclusive: None,
+        volume,
+        volume_24h: volume,
+        liquidity: None,
+        end_time,
         markets,
     }
 }

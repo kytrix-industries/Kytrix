@@ -1,0 +1,667 @@
+use std::{cell::RefCell, rc::Rc};
+
+use smol_str::SmolStr;
+use ui::{
+    animation::PropertyKind,
+    app::{LocalLayer, Window},
+    chart::ChartContent,
+    controls::button::{Button, ButtonHandle, ButtonTone},
+    event::{Modifiers, PointerButton},
+    interaction::{EventPhase, Propagation, RoutedEvent},
+    kit::{context::UiContext, icon::IconName},
+    math::{LogicalEdges, LogicalPoint, LogicalRect, px},
+    style::{Cursor, LayoutStyle, VisualStyle},
+    theme::{ControlSize, SurfaceRole, TextRole, Theme},
+    tree::NodeId,
+};
+use widget::services::LanguageState;
+
+use crate::{
+    config::MAX_CHART_CURVES,
+    scene::{
+        AXIS_BOTTOM_HEIGHT, AXIS_RIGHT_WIDTH, BaseChartOutput, HoverOverlayOutput, PILL_HEIGHT,
+    },
+    view::actions::ViewAction,
+    viewport::PlotRect,
+};
+
+const Y_TICK_POOL: usize = 12;
+const X_TICK_POOL: usize = 8;
+
+struct RightPillDom {
+    box_node: NodeId,
+    text_node: NodeId,
+    visible: bool,
+}
+
+struct ReadoutRowDom {
+    row: NodeId,
+    dot: NodeId,
+    label: NodeId,
+    value: NodeId,
+}
+
+pub struct ChartView {
+    pub root: NodeId,
+    pub plot_box: NodeId,
+    pub base_chart_node: NodeId,
+    pub hover_chart_node: NodeId,
+    y_tick_nodes: Vec<NodeId>,
+    x_tick_nodes: Vec<NodeId>,
+    right_pills: Vec<RightPillDom>,
+    hover_y_pill: NodeId,
+    hover_y_text: NodeId,
+    hover_x_pill: NodeId,
+    hover_x_text: NodeId,
+    ruler_pill: NodeId,
+    ruler_text: NodeId,
+    readout_box: NodeId,
+    readout_ts: NodeId,
+    readout_rows: Vec<ReadoutRowDom>,
+    back_latest_btn: ButtonHandle,
+    back_latest_visible: bool,
+    pub last_rect: LogicalRect,
+    last_plot: PlotRect,
+    last_x_dragging: bool,
+}
+
+impl ChartView {
+    pub fn mount(
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        lang: &LanguageState,
+        actions: Rc<RefCell<Vec<ViewAction>>>,
+    ) -> Self {
+        let p = ctx.theme.palette;
+        let root = ctx.mount_box(
+            parent,
+            LayoutStyle::default()
+                .column()
+                .fill()
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden()
+                .relative(),
+            VisualStyle::default().with_background(p.chart_canvas),
+        );
+
+        let top_row = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .flex_grow(1.0)
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+
+        let plot_box = ctx.mount_box(
+            top_row,
+            LayoutStyle::default()
+                .flex_grow(1.0)
+                .height_percent(1.0)
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden()
+                .relative(),
+            VisualStyle::default(),
+        );
+        ctx.set_cursor(plot_box, Cursor::Crosshair);
+
+        let base_chart_node = ctx.mount_chart(
+            plot_box,
+            ChartContent::new(),
+            LayoutStyle::default().absolute().inset_xy(px(0.0), px(0.0)),
+        );
+        ctx.window.set_pointer_transparent(base_chart_node, true);
+
+        let hover_chart_node = ctx.mount_chart(
+            plot_box,
+            ChartContent::new(),
+            LayoutStyle::default().absolute().inset_xy(px(0.0), px(0.0)),
+        );
+        ctx.window.set_pointer_transparent(hover_chart_node, true);
+
+        let y_axis_box = ctx.mount_box(
+            top_row,
+            LayoutStyle::default()
+                .width(px(AXIS_RIGHT_WIDTH))
+                .height_percent(1.0)
+                .flex_shrink(0.0)
+                .overflow_hidden()
+                .relative(),
+            VisualStyle::default().with_background(p.chart_canvas),
+        );
+
+        let mut y_tick_nodes = Vec::with_capacity(Y_TICK_POOL);
+        for _ in 0..Y_TICK_POOL {
+            let n = ctx.mount_text(
+                y_axis_box,
+                SmolStr::new_static(""),
+                TextRole::NumericCompact,
+                p.text_muted,
+                LayoutStyle::default().display_none(),
+            );
+            ctx.window.set_pointer_transparent(n, true);
+            y_tick_nodes.push(n);
+        }
+
+        let mut right_pills = Vec::with_capacity(MAX_CHART_CURVES);
+        for _ in 0..MAX_CHART_CURVES {
+            let box_node = ctx.mount_box(
+                y_axis_box,
+                LayoutStyle::default().display_none(),
+                VisualStyle::default()
+                    .with_background(p.accent)
+                    .with_radius(ctx.theme.radius.base),
+            );
+            ctx.window.set_pointer_transparent(box_node, true);
+            let text_node = ctx.mount_text(
+                box_node,
+                SmolStr::new_static(""),
+                TextRole::NumericCompact,
+                p.on_accent,
+                LayoutStyle::default(),
+            );
+            ctx.window.set_pointer_transparent(text_node, true);
+            right_pills.push(RightPillDom {
+                box_node,
+                text_node,
+                visible: false,
+            });
+        }
+
+        let hover_y_pill = ctx.mount_surface(
+            y_axis_box,
+            SurfaceRole::GlassPanel,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(4.0), px(0.0))
+                .height(px(PILL_HEIGHT))
+                .padding(LogicalEdges::xy(px(5.0), px(0.0)))
+                .align_center()
+                .justify_center(),
+        );
+        ctx.window.set_pointer_transparent(hover_y_pill, true);
+        ctx.window
+            .set_motion_scalar(hover_y_pill, PropertyKind::Opacity, 0.0);
+        let hover_y_text = ctx.mount_text(
+            hover_y_pill,
+            SmolStr::new_static(""),
+            TextRole::NumericCompact,
+            p.text_primary,
+            LayoutStyle::default(),
+        );
+        ctx.window.set_pointer_transparent(hover_y_text, true);
+
+        let x_axis_box = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .width_percent(1.0)
+                .height(px(AXIS_BOTTOM_HEIGHT))
+                .flex_shrink(0.0)
+                .overflow_hidden()
+                .relative(),
+            VisualStyle::default().with_background(p.chart_canvas),
+        );
+        ctx.set_cursor(x_axis_box, Cursor::ResizeEw);
+
+        let mut x_tick_nodes = Vec::with_capacity(X_TICK_POOL);
+        for _ in 0..X_TICK_POOL {
+            let n = ctx.mount_text(
+                x_axis_box,
+                SmolStr::new_static(""),
+                TextRole::NumericCompact,
+                p.text_muted,
+                LayoutStyle::default().display_none(),
+            );
+            ctx.window.set_pointer_transparent(n, true);
+            x_tick_nodes.push(n);
+        }
+
+        let hover_x_pill = ctx.mount_surface(
+            x_axis_box,
+            SurfaceRole::GlassPanel,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(0.0), px(2.0))
+                .height(px(18.0))
+                .padding(LogicalEdges::xy(px(6.0), px(0.0)))
+                .align_center()
+                .justify_center(),
+        );
+        ctx.window.set_pointer_transparent(hover_x_pill, true);
+        ctx.window
+            .set_motion_scalar(hover_x_pill, PropertyKind::Opacity, 0.0);
+        let hover_x_text = ctx.mount_text(
+            hover_x_pill,
+            SmolStr::new_static(""),
+            TextRole::NumericCompact,
+            p.text_primary,
+            LayoutStyle::default(),
+        );
+        ctx.window.set_pointer_transparent(hover_x_text, true);
+
+        let ruler_pill = ctx.mount_surface(
+            plot_box,
+            SurfaceRole::GlassPanel,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(0.0), px(0.0))
+                .padding(LogicalEdges::xy(px(8.0), px(4.0)))
+                .align_center(),
+        );
+        ctx.window.set_pointer_transparent(ruler_pill, true);
+        ctx.window
+            .set_motion_scalar(ruler_pill, PropertyKind::Opacity, 0.0);
+        let ruler_text = ctx.mount_text(
+            ruler_pill,
+            SmolStr::new_static(""),
+            TextRole::NumericCompact,
+            p.accent,
+            LayoutStyle::default(),
+        );
+        ctx.window.set_pointer_transparent(ruler_text, true);
+
+        let readout_box = ctx.mount_surface(
+            plot_box,
+            SurfaceRole::GlassPanel,
+            LayoutStyle::default()
+                .column()
+                .absolute()
+                .inset_xy(px(0.0), px(0.0))
+                .padding(LogicalEdges::all(px(6.0)))
+                .gap(px(0.0), px(3.0)),
+        );
+        ctx.window.set_local_layer(readout_box, LocalLayer::Hud);
+        ctx.window.set_pointer_transparent(readout_box, true);
+        ctx.window
+            .set_motion_scalar(readout_box, PropertyKind::Opacity, 0.0);
+        let readout_ts = ctx.mount_text(
+            readout_box,
+            SmolStr::new_static(""),
+            TextRole::NumericCompact,
+            p.text_secondary,
+            LayoutStyle::default(),
+        );
+        ctx.window.set_pointer_transparent(readout_ts, true);
+
+        let mut readout_rows = Vec::with_capacity(MAX_CHART_CURVES);
+        for _ in 0..MAX_CHART_CURVES {
+            let row = ctx.mount_box(
+                readout_box,
+                LayoutStyle::default()
+                    .row()
+                    .align_center()
+                    .gap(px(6.0), px(0.0)),
+                VisualStyle::default(),
+            );
+            ctx.window.set_pointer_transparent(row, true);
+            ctx.window
+                .set_motion_scalar(row, PropertyKind::Opacity, 0.0);
+            let dot = ctx.mount_box(
+                row,
+                LayoutStyle::default().size(px(6.0), px(6.0)),
+                VisualStyle::default()
+                    .with_background(p.accent)
+                    .with_radius(ctx.theme.radius.pill),
+            );
+            ctx.window.set_pointer_transparent(dot, true);
+            let label = ctx.mount_text(
+                row,
+                SmolStr::new_static(""),
+                TextRole::CompactLabel,
+                p.text_secondary,
+                LayoutStyle::default().max_size(px(120.0), px(20.0)),
+            );
+            ctx.window.set_pointer_transparent(label, true);
+            let value = ctx.mount_text(
+                row,
+                SmolStr::new_static(""),
+                TextRole::NumericCompact,
+                p.text_primary,
+                LayoutStyle::default(),
+            );
+            ctx.window.set_pointer_transparent(value, true);
+            readout_rows.push(ReadoutRowDom {
+                row,
+                dot,
+                label,
+                value,
+            });
+        }
+
+        let act_latest = Rc::clone(&actions);
+        let back_latest_btn = Button::new(lang.text("widget.prediction_market.back_to_latest"))
+            .size(ControlSize::Xs)
+            .tone(ButtonTone::Default)
+            .leading_icon(IconName::CaretLineRight)
+            .mount_with(ctx, plot_box, move || {
+                act_latest.borrow_mut().push(ViewAction::BackToLatest);
+            });
+        let _ = ctx.window.set_layout_style(
+            back_latest_btn.root(),
+            LayoutStyle::default().display_none(),
+        );
+
+        let act_plot = Rc::clone(&actions);
+        ctx.window
+            .on_event(plot_box, EventPhase::Target, move |ev, win| {
+                let local_pt = |pos: LogicalPoint| {
+                    LogicalPoint::new(
+                        px(pos.x.0 - ev.current_rect.origin.x.0),
+                        px(pos.y.0 - ev.current_rect.origin.y.0),
+                    )
+                };
+                match ev.event {
+                    RoutedEvent::PointerMove { position, .. } => {
+                        act_plot
+                            .borrow_mut()
+                            .push(ViewAction::ChartPointerMove(local_pt(position)));
+                        Propagation::Continue
+                    }
+                    RoutedEvent::PointerLeave => {
+                        act_plot.borrow_mut().push(ViewAction::ChartPointerLeave);
+                        Propagation::Continue
+                    }
+                    RoutedEvent::PointerDown {
+                        position,
+                        button: PointerButton::Primary,
+                        modifiers,
+                        click_count,
+                    } => {
+                        win.capture_pointer(plot_box);
+                        act_plot.borrow_mut().push(ViewAction::ChartPointerDown {
+                            position: local_pt(position),
+                            shift: modifiers.contains(Modifiers::SHIFT),
+                            click_count,
+                        });
+                        Propagation::Stop
+                    }
+                    RoutedEvent::PointerUp {
+                        button: PointerButton::Primary,
+                        ..
+                    } => {
+                        win.release_pointer(plot_box);
+                        act_plot.borrow_mut().push(ViewAction::ChartPointerUp);
+                        Propagation::Stop
+                    }
+                    RoutedEvent::Scroll {
+                        position, delta_y, ..
+                    } => {
+                        act_plot.borrow_mut().push(ViewAction::ChartWheel {
+                            position: local_pt(position),
+                            delta_y,
+                        });
+                        Propagation::Stop
+                    }
+                    _ => Propagation::Continue,
+                }
+            });
+
+        let act_x = Rc::clone(&actions);
+        let x_dragging = Rc::new(RefCell::new(false));
+        let x_drag_flag = Rc::clone(&x_dragging);
+        ctx.window
+            .on_event(x_axis_box, EventPhase::Target, move |ev, win| {
+                let local_pt = |pos: LogicalPoint| {
+                    LogicalPoint::new(
+                        px(pos.x.0 - ev.current_rect.origin.x.0),
+                        px(pos.y.0 - ev.current_rect.origin.y.0),
+                    )
+                };
+                match ev.event {
+                    RoutedEvent::PointerDown {
+                        position,
+                        button: PointerButton::Primary,
+                        click_count,
+                        ..
+                    } => {
+                        if click_count >= 2 {
+                            act_x.borrow_mut().push(ViewAction::XAxisDoubleClick);
+                        } else {
+                            *x_drag_flag.borrow_mut() = true;
+                            win.capture_pointer(x_axis_box);
+                            act_x
+                                .borrow_mut()
+                                .push(ViewAction::XAxisDragStart(local_pt(position)));
+                        }
+                        Propagation::Stop
+                    }
+                    RoutedEvent::PointerMove { position, .. } => {
+                        if *x_drag_flag.borrow() {
+                            act_x
+                                .borrow_mut()
+                                .push(ViewAction::XAxisDragMove(local_pt(position)));
+                        }
+                        Propagation::Continue
+                    }
+                    RoutedEvent::PointerUp {
+                        button: PointerButton::Primary,
+                        ..
+                    } => {
+                        *x_drag_flag.borrow_mut() = false;
+                        win.release_pointer(x_axis_box);
+                        act_x.borrow_mut().push(ViewAction::XAxisDragEnd);
+                        Propagation::Stop
+                    }
+                    _ => Propagation::Continue,
+                }
+            });
+
+        Self {
+            root,
+            plot_box,
+            base_chart_node,
+            hover_chart_node,
+            y_tick_nodes,
+            x_tick_nodes,
+            right_pills,
+            hover_y_pill,
+            hover_y_text,
+            hover_x_pill,
+            hover_x_text,
+            ruler_pill,
+            ruler_text,
+            readout_box,
+            readout_ts,
+            readout_rows,
+            back_latest_btn,
+            back_latest_visible: false,
+            last_rect: LogicalRect::ZERO,
+            last_plot: PlotRect::default(),
+            last_x_dragging: false,
+        }
+    }
+
+    pub fn chart_bounds(&self, window: &Window) -> (f32, f32) {
+        if let Some(geom) = window.node_geometry(self.root)
+            && geom.local_rect.size.width.0 > 40.0
+            && geom.local_rect.size.height.0 > 40.0
+        {
+            return (geom.local_rect.size.width.0, geom.local_rect.size.height.0);
+        }
+        (680.0, 340.0)
+    }
+
+    pub fn sync_base(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        base: BaseChartOutput,
+        away_from_latest: bool,
+    ) {
+        self.last_plot = base.plot;
+        window.set_chart(self.base_chart_node, base.content);
+
+        for (i, node) in self.y_tick_nodes.iter().enumerate() {
+            if let Some(tick) = base.y_ticks.get(i) {
+                let _ = window.set_layout_style(
+                    *node,
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(6.0), px((tick.y - 7.0).max(0.0))),
+                );
+                window.set_text_paint_only(*node, tick.text.as_str());
+            } else {
+                let _ = window.set_layout_style(*node, LayoutStyle::default().display_none());
+            }
+        }
+
+        for (i, node) in self.x_tick_nodes.iter().enumerate() {
+            if let Some(tick) = base.x_ticks.get(i) {
+                let _ = window.set_layout_style(
+                    *node,
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px((tick.x - 18.0).max(2.0)), px(4.0)),
+                );
+                window.set_text_paint_only(*node, tick.text.as_str());
+            } else {
+                let _ = window.set_layout_style(*node, LayoutStyle::default().display_none());
+            }
+        }
+
+        for (i, pill) in self.right_pills.iter_mut().enumerate() {
+            if let Some(layout) = base.right_pills.get(i) {
+                pill.visible = true;
+                let _ = window.set_layout_style(
+                    pill.box_node,
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(4.0), px((layout.y_placed - PILL_HEIGHT * 0.5).max(0.0)))
+                        .height(px(PILL_HEIGHT))
+                        .padding(LogicalEdges::xy(px(5.0), px(0.0)))
+                        .align_center()
+                        .justify_center(),
+                );
+                let _ = window.set_visual_style(
+                    pill.box_node,
+                    VisualStyle::default()
+                        .with_background(layout.bg)
+                        .with_radius(theme.radius.base),
+                );
+                window.set_text_color(pill.text_node, layout.fg);
+                window.set_text_paint_only(pill.text_node, layout.label.as_str());
+            } else if pill.visible {
+                pill.visible = false;
+                let _ =
+                    window.set_layout_style(pill.box_node, LayoutStyle::default().display_none());
+            }
+        }
+
+        if away_from_latest != self.back_latest_visible {
+            self.back_latest_visible = away_from_latest;
+            let lay = if away_from_latest {
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_right_top(px(12.0), px(12.0))
+            } else {
+                LayoutStyle::default().display_none()
+            };
+            let _ = window.set_layout_style(self.back_latest_btn.root(), lay);
+        }
+    }
+
+    pub fn sync_hover(&mut self, window: &mut Window, theme: &Theme, hover: HoverOverlayOutput) {
+        window.set_chart(self.hover_chart_node, hover.content);
+
+        if let (Some(y), Some(prob_s)) = (hover.hover_y, hover.hover_prob_text) {
+            window.set_text_paint_only(self.hover_y_text, prob_s);
+            window.set_motion_scalar(
+                self.hover_y_pill,
+                PropertyKind::TranslateY,
+                (y - PILL_HEIGHT * 0.5).max(0.0),
+            );
+            window.set_motion_scalar(self.hover_y_pill, PropertyKind::Opacity, 1.0);
+        } else {
+            window.set_motion_scalar(self.hover_y_pill, PropertyKind::Opacity, 0.0);
+        }
+
+        if let (Some(x), Some(ts_s)) = (hover.hover_x, hover.hover_ts_text.as_ref()) {
+            window.set_text_paint_only(self.hover_x_text, ts_s.as_str());
+            window.set_motion_scalar(
+                self.hover_x_pill,
+                PropertyKind::TranslateX,
+                (x - 38.0).clamp(2.0, (self.last_plot.right() - 78.0).max(2.0)),
+            );
+            window.set_motion_scalar(self.hover_x_pill, PropertyKind::Opacity, 1.0);
+        } else {
+            window.set_motion_scalar(self.hover_x_pill, PropertyKind::Opacity, 0.0);
+        }
+
+        if let Some(ruler) = hover.ruler_readout {
+            window.set_text_paint_only(
+                self.ruler_text,
+                SmolStr::from(format!(
+                    "{} ({}, {})",
+                    ruler.delta_prob_text, ruler.delta_pct_text, ruler.delta_time_text
+                )),
+            );
+            window.set_motion_scalar(
+                self.ruler_pill,
+                PropertyKind::TranslateX,
+                (ruler.x - 54.0).clamp(4.0, (self.last_plot.right() - 140.0).max(4.0)),
+            );
+            window.set_motion_scalar(
+                self.ruler_pill,
+                PropertyKind::TranslateY,
+                (ruler.y - 28.0).clamp(4.0, (self.last_plot.bottom() - 28.0).max(4.0)),
+            );
+            window.set_motion_scalar(self.ruler_pill, PropertyKind::Opacity, 1.0);
+        } else {
+            window.set_motion_scalar(self.ruler_pill, PropertyKind::Opacity, 0.0);
+        }
+
+        if let Some(x_h) = hover.hover_x
+            && !hover.curve_readouts.is_empty()
+        {
+            if let Some(ts_s) = hover.hover_ts_text {
+                window.set_text_paint_only(self.readout_ts, ts_s);
+            }
+            for (i, row) in self.readout_rows.iter().enumerate() {
+                if let Some(item) = hover.curve_readouts.get(i) {
+                    let _ = window.set_visual_style(
+                        row.dot,
+                        VisualStyle::default()
+                            .with_background(item.color)
+                            .with_radius(theme.radius.pill),
+                    );
+                    window.set_text_paint_only(row.label, item.label.as_str());
+                    window.set_text_paint_only(row.value, item.value_text.as_str());
+                    window.set_motion_scalar(row.row, PropertyKind::Opacity, 1.0);
+                } else {
+                    window.set_text_paint_only(row.label, "");
+                    window.set_text_paint_only(row.value, "");
+                    window.set_motion_scalar(row.row, PropertyKind::Opacity, 0.0);
+                }
+            }
+            let est_w = 190.0f32;
+            let est_h = (28.0 + (hover.curve_readouts.len() as f32) * 18.0).min(self.last_plot.h);
+            let rx = if x_h + 14.0 + est_w <= self.last_plot.right() {
+                x_h + 14.0
+            } else {
+                (x_h - est_w - 14.0).max(self.last_plot.left() + 6.0)
+            };
+            let y_h = hover.hover_y.unwrap_or(self.last_plot.top() + 8.0);
+            let ry = (y_h + 10.0).clamp(
+                self.last_plot.top() + 6.0,
+                (self.last_plot.bottom() - est_h - 6.0).max(6.0),
+            );
+            window.set_motion_scalar(self.readout_box, PropertyKind::TranslateX, rx);
+            window.set_motion_scalar(self.readout_box, PropertyKind::TranslateY, ry);
+            window.set_motion_scalar(self.readout_box, PropertyKind::Opacity, 1.0);
+        } else {
+            window.set_motion_scalar(self.readout_box, PropertyKind::Opacity, 0.0);
+        }
+    }
+
+    pub fn refresh_locale(&mut self, window: &mut Window, lang: &LanguageState) {
+        let _ = self
+            .back_latest_btn
+            .set_label(window, lang.text("widget.prediction_market.back_to_latest"));
+    }
+
+    pub fn set_x_dragging(&mut self, dragging: bool) {
+        self.last_x_dragging = dragging;
+    }
+}

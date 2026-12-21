@@ -24,16 +24,23 @@ use xkbcommon::xkb;
 use super::{
     a11y::{DeferredActivation, DeferredDeactivation, LinuxA11yAdapter, QueuedActionHandler},
     event_loop::{WaylandEventLoop, init_err},
+    file_dialog::{
+        PickerOutcome, build_kdialog_args, build_zenity_args, open_file_dialog_with,
+        parse_dialog_stdout, run_picker_command,
+    },
     ime::WaylandImeState,
     window::{
         WaylandHost, WaylandState, dispatch_text_input_event, dispatch_xdg_surface_event,
         dispatch_xdg_wm_base_event, map_linux_button, map_xkb_keysym, non_null_ptr,
     },
 };
-use crate::types::{
-    A11ySyncCallbacks, ChromeLayout, CursorKind, Dispatcher, EditorImeSnapshot, ImeClauseKind,
-    ImeEvent, KeyCode, KeyState, Modifiers, PointF, PointerButton, RectF, ScrollDelta, SizeF,
-    WindowConfig, WindowEvent,
+use crate::{
+    file_dialog::OpenFileDialogSpec,
+    types::{
+        A11ySyncCallbacks, ChromeLayout, CursorKind, Dispatcher, EditorImeSnapshot, ImeClauseKind,
+        ImeEvent, KeyCode, KeyState, Modifiers, PointF, PointerButton, RectF, ScrollDelta, SizeF,
+        WindowConfig, WindowEvent,
+    },
 };
 
 fn sample_tree_update() -> TreeUpdate {
@@ -933,4 +940,95 @@ fn linux_wayland_dispatch_handlers_and_mock_host() {
     let events = state.drain_inputs();
     assert!(!events.is_empty());
     drop(d_server);
+}
+
+#[test]
+fn linux_file_dialog_args_parsing_and_backend_fallback() {
+    let empty_spec = OpenFileDialogSpec::default();
+    assert_eq!(
+        build_zenity_args(&empty_spec),
+        vec![String::from("--file-selection")]
+    );
+    assert_eq!(
+        build_kdialog_args(&empty_spec),
+        vec![String::from("--getopenfilename"), String::from(".")]
+    );
+
+    let spec = OpenFileDialogSpec::new("Import Key")
+        .with_extension("pem")
+        .with_extension("crt");
+    assert_eq!(
+        build_zenity_args(&spec),
+        vec![
+            String::from("--file-selection"),
+            String::from("--title=Import Key"),
+            String::from("--file-filter=Files (*.pem, *.crt) | *.pem *.crt"),
+        ]
+    );
+    assert_eq!(
+        build_kdialog_args(&spec),
+        vec![
+            String::from("--title"),
+            String::from("Import Key"),
+            String::from("--getopenfilename"),
+            String::from("."),
+            String::from("*.pem *.crt"),
+        ]
+    );
+
+    assert_eq!(
+        parse_dialog_stdout(b"/tmp/kalshi.pem\n"),
+        PickerOutcome::Selected(std::path::PathBuf::from("/tmp/kalshi.pem"))
+    );
+    assert_eq!(parse_dialog_stdout(b"\r\n"), PickerOutcome::Cancelled);
+
+    assert_eq!(
+        run_picker_command("__kytrix_nonexistent_file_picker__", &[]),
+        PickerOutcome::Unavailable
+    );
+    assert_eq!(
+        run_picker_command("sh", &[String::from("-c"), String::from("exit 1")]),
+        PickerOutcome::Cancelled
+    );
+    assert_eq!(
+        run_picker_command(
+            "sh",
+            &[String::from("-c"), String::from("printf '/tmp/a.pem\\n'")],
+        ),
+        PickerOutcome::Selected(std::path::PathBuf::from("/tmp/a.pem"))
+    );
+
+    let zenity_ok = open_file_dialog_with(&spec, |prog, _| {
+        assert_eq!(prog, "zenity");
+        PickerOutcome::Selected(std::path::PathBuf::from("/tmp/z.pem"))
+    });
+    assert_eq!(zenity_ok, Some(std::path::PathBuf::from("/tmp/z.pem")));
+
+    let mut calls = Vec::new();
+    let zenity_cancel = open_file_dialog_with(&spec, |prog, _| {
+        calls.push(prog.to_owned());
+        PickerOutcome::Cancelled
+    });
+    assert_eq!(zenity_cancel, None);
+    assert_eq!(calls, vec![String::from("zenity")]);
+
+    let mut fallback_calls = Vec::new();
+    let kdialog_ok = open_file_dialog_with(&spec, |prog, _| {
+        fallback_calls.push(prog.to_owned());
+        if prog == "zenity" {
+            PickerOutcome::Unavailable
+        } else {
+            PickerOutcome::Selected(std::path::PathBuf::from("/tmp/k.pem"))
+        }
+    });
+    assert_eq!(kdialog_ok, Some(std::path::PathBuf::from("/tmp/k.pem")));
+    assert_eq!(
+        fallback_calls,
+        vec![String::from("zenity"), String::from("kdialog")]
+    );
+
+    assert_eq!(
+        open_file_dialog_with(&spec, |_, _| PickerOutcome::Unavailable),
+        None
+    );
 }

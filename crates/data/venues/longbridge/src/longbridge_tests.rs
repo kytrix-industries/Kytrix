@@ -296,6 +296,7 @@ fn build_context(
         },
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
     }));
     let ctx = VenueContext {
         runtime: rt,
@@ -335,6 +336,7 @@ fn build_context_with_proxy(
         },
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
     }));
     let ctx = VenueContext {
         runtime: rt,
@@ -3990,6 +3992,7 @@ async fn adapter_session_reconnect_on_config_and_route_changes() {
         },
         generation: 2,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
     }));
     let _ = adapter.ticker(&ctx, key.clone()).await.unwrap();
     assert_eq!(ws_log.connect_count.load(Ordering::SeqCst), 2);
@@ -4164,6 +4167,7 @@ async fn adapter_disconnect_clears_session_calendar_catalog_metrics_and_blocks_s
         },
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
     }));
     let hub_adapter = Arc::new(LongbridgeAdapter::with_endpoints(endpoints.clone()));
     let hub = MarketHub::new(
@@ -4495,10 +4499,12 @@ async fn adapter_probe_target_respects_region_overrides_and_invalid_urls() {
             settings: VenueSettings {
                 longbridge_region: LongbridgeRegion::China,
                 longbridge_has_credentials: true,
+                kalshi_has_credentials: false,
                 ..VenueSettings::default()
             },
             generation: 2,
             longbridge_credentials_generation: 1,
+            kalshi_credentials_generation: 1,
         }))
         .unwrap();
     let china_target = adapter.probe_target(&ctx).unwrap();
@@ -5120,9 +5126,11 @@ async fn adapter_proxy_and_venue_isolation_preserves_session_and_streams() {
                 okx_region: config::schema::OkxRegion::UnitedStatesAustralia,
                 longbridge_region: LongbridgeRegion::Global,
                 longbridge_has_credentials: true,
+                kalshi_has_credentials: false,
             },
             generation: 2,
             longbridge_credentials_generation: 1,
+            kalshi_credentials_generation: 1,
         }))
         .unwrap();
     adapter.on_venue_config_changed(&ctx, StreamCloseReason::RouteChanged);
@@ -5304,6 +5312,7 @@ async fn adapter_region_credentials_and_inflight_dial_cancellation_matrix() {
         },
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
     }));
     let adapter = Arc::new(LongbridgeAdapter::with_endpoints(endpoints.clone()));
     let hub = MarketHub::new(
@@ -5331,10 +5340,12 @@ async fn adapter_region_credentials_and_inflight_dial_cancellation_matrix() {
             settings: VenueSettings {
                 longbridge_region: LongbridgeRegion::China,
                 longbridge_has_credentials: true,
+                kalshi_has_credentials: false,
                 ..VenueSettings::default()
             },
             generation: 2,
             longbridge_credentials_generation: 1,
+            kalshi_credentials_generation: 1,
         }))
         .unwrap();
     assert_eq!(
@@ -5365,10 +5376,12 @@ async fn adapter_region_credentials_and_inflight_dial_cancellation_matrix() {
             settings: VenueSettings {
                 longbridge_region: LongbridgeRegion::China,
                 longbridge_has_credentials: true,
+                kalshi_has_credentials: false,
                 ..VenueSettings::default()
             },
             generation: 3,
             longbridge_credentials_generation: 2,
+            kalshi_credentials_generation: 1,
         }))
         .unwrap();
     assert_eq!(
@@ -5454,10 +5467,12 @@ async fn adapter_region_credentials_and_inflight_dial_cancellation_matrix() {
             settings: VenueSettings {
                 longbridge_region: LongbridgeRegion::Global,
                 longbridge_has_credentials: true,
+                kalshi_has_credentials: false,
                 ..VenueSettings::default()
             },
             generation: 2,
             longbridge_credentials_generation: 2,
+            kalshi_credentials_generation: 1,
         }))
         .unwrap();
     dial_adapter.on_venue_config_changed(&ctx, StreamCloseReason::Authentication);
@@ -5516,10 +5531,12 @@ async fn adapter_ensure_session_mismatch_emits_route_changed_and_auth_close_reas
             settings: VenueSettings {
                 longbridge_region: LongbridgeRegion::Global,
                 longbridge_has_credentials: true,
+                kalshi_has_credentials: false,
                 ..VenueSettings::default()
             },
             generation: 2,
             longbridge_credentials_generation: 2,
+            kalshi_credentials_generation: 1,
         }))
         .unwrap();
     let _ = adapter.ticker(&ctx, key).await.unwrap();

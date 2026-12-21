@@ -34,6 +34,9 @@ pub enum VenueAction {
     OpenEditLongbridgeCredentials,
     RequestClearLongbridgeCredentials,
     ConfirmClearLongbridgeCredentials,
+    OpenEditKalshiCredentials,
+    RequestClearKalshiCredentials,
+    ConfirmClearKalshiCredentials,
 }
 
 pub(super) fn apply_action(
@@ -126,6 +129,45 @@ pub(super) fn apply_action(
                 }
                 .await;
                 let _ = tx.send(AsyncResult::LongbridgeCredentialsCleared {
+                    error: clear_result.err(),
+                });
+            });
+            Ok(())
+        }
+        VenueAction::OpenEditKalshiCredentials => {
+            events.push(SettingsEvent::OpenKalshiCredentials);
+            Ok(())
+        }
+        VenueAction::RequestClearKalshiCredentials => {
+            *sub_modal = Some(SubModal::ClearKalshiConfirm);
+            Ok(())
+        }
+        VenueAction::ConfirmClearKalshiCredentials => {
+            let secrets = Arc::clone(&ctx.services.secrets);
+            let config = Arc::clone(&ctx.services.config);
+            let tx = async_tx.clone();
+            *sub_modal = None;
+            ctx.services.runtime.spawn(async move {
+                let clear_result: Result<(), SmolStr> = async {
+                    secrets
+                        .delete(&venue_kalshi::credentials::api_key_id_secret_key())
+                        .await
+                        .map_err(|err| SmolStr::new(err.to_string()))?;
+                    secrets
+                        .delete(&venue_kalshi::credentials::rsa_private_key_secret_key())
+                        .await
+                        .map_err(|err| SmolStr::new(err.to_string()))?;
+                    config
+                        .update(|cfg| {
+                            cfg.venues.kalshi_has_credentials = false;
+                            Ok(())
+                        })
+                        .map_err(|err| SmolStr::new(err.to_string()))?;
+                    config.bump_kalshi_credentials();
+                    Ok(())
+                }
+                .await;
+                let _ = tx.send(AsyncResult::KalshiCredentialsCleared {
                     error: clear_result.err(),
                 });
             });
@@ -375,6 +417,58 @@ pub(super) fn mount_venues(
             .tone(BadgeTone::Success)
             .mount(ui, row);
     }
+
+    let kalshi_card = SectionCard::new()
+        .title(tr.text("venue.kalshi"))
+        .description(tr.text("settings_ui.market_participants.kalshi_description"))
+        .mount(ui, parent);
+    let kalshi_configured = cfg.venues.kalshi_has_credentials;
+    let kalshi_status_text = match (kalshi_configured, tr.locale()) {
+        (true, Locale::En) => SmolStr::new_static("Configured"),
+        (true, Locale::ZhCn) => SmolStr::new_static("已配置"),
+        (false, Locale::En) => SmolStr::new_static("Not configured"),
+        (false, Locale::ZhCn) => SmolStr::new_static("未配置"),
+    };
+    let (_, kalshi_cred_slot) =
+        SettingRow::new(tr.text("settings_ui.market_participants.credentials"))
+            .description(tr.text("settings_ui.market_participants.kalshi_credentials_title"))
+            .mount(ui, kalshi_card);
+    Badge::new(kalshi_status_text)
+        .tone(if kalshi_configured {
+            BadgeTone::Success
+        } else {
+            BadgeTone::Warning
+        })
+        .mount(ui, kalshi_cred_slot);
+
+    let kalshi_edit_label = if kalshi_configured {
+        tr.text("settings_ui.market_participants.kalshi_edit")
+    } else {
+        tr.text("settings_ui.market_participants.kalshi_configure")
+    };
+    let kalshi_edit_actions = actions.clone();
+    Button::new(kalshi_edit_label)
+        .tone(ButtonTone::Default)
+        .size(ControlSize::Sm)
+        .leading_icon(IconName::Lock)
+        .mount_with(ui, kalshi_cred_slot, move || {
+            push_action(
+                &kalshi_edit_actions,
+                SettingsAction::Venue(VenueAction::OpenEditKalshiCredentials),
+            );
+        });
+
+    let kalshi_clear_actions = actions.clone();
+    Button::new(tr.text("settings_ui.market_participants.kalshi_clear"))
+        .tone(ButtonTone::Danger)
+        .size(ControlSize::Sm)
+        .disabled(!kalshi_configured)
+        .mount_with(ui, kalshi_cred_slot, move || {
+            push_action(
+                &kalshi_clear_actions,
+                SettingsAction::Venue(VenueAction::RequestClearKalshiCredentials),
+            );
+        });
 }
 
 pub(super) fn mount_clear_longbridge_dialog(
@@ -403,6 +497,36 @@ pub(super) fn mount_clear_longbridge_dialog(
                 push_action(
                     &confirm_actions,
                     SettingsAction::Venue(VenueAction::ConfirmClearLongbridgeCredentials),
+                );
+            },
+            || {},
+            Some(Box::new(move |_, _| {
+                push_action(&dismiss_actions, SettingsAction::DismissSubModal);
+            })),
+        )
+}
+
+pub(super) fn mount_clear_kalshi_dialog(
+    ui: &mut UiContext<'_>,
+    ctx: &SettingsContext<'_>,
+    actions: &ActionQueue,
+) -> ModalHandle {
+    let tr = ctx.tr;
+    let confirm_actions = actions.clone();
+    let dismiss_actions = actions.clone();
+    ConfirmDialog::new(tr.text("settings_ui.market_participants.kalshi_clear_confirm_title"))
+        .description(tr.text("settings_ui.market_participants.kalshi_clear_confirm_body"))
+        .confirm_label(
+            tr.text("settings_ui.market_participants.kalshi_clear"),
+            ButtonTone::Danger,
+        )
+        .cancel_label(tr.text("common.cancel"))
+        .mount_with(
+            ui,
+            move || {
+                push_action(
+                    &confirm_actions,
+                    SettingsAction::Venue(VenueAction::ConfirmClearKalshiCredentials),
                 );
             },
             || {},

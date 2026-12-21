@@ -11,7 +11,7 @@ use config::{
     storage::RecoveryInfo,
 };
 use data_core::{
-    download::{DownloadManager, ReleaseFetcher},
+    download::{BoxFuture, DownloadManager, ReleaseFetcher},
     ws_metrics::WsConnectionMetrics,
 };
 use download::{provider::DownloadProvider, release::HttpReleaseFetcher};
@@ -31,6 +31,7 @@ use market_model::{
 use market_runtime::{adapter::VenueAdapter, hub::MarketHub, ws_pool::ReconnectPolicy};
 use parking_lot as _;
 use platform_audio::{api::NullAudioBackend, native::NativeAudioBackend};
+use platform_desktop_window::file_dialog::{OpenFileDialogSpec, open_file_dialog};
 use semver::Version;
 use smol_str::SmolStr;
 use tokio::{runtime::Handle, sync::watch};
@@ -41,6 +42,7 @@ use transport::{
 use ui::theme::{MarketColorScheme as KitMarketColorScheme, ThemeConfig};
 use venue_binance::adapter::BinanceAdapter;
 use venue_hyperliquid::adapter::HyperliquidAdapter;
+use venue_kalshi::adapter::KalshiAdapter;
 use venue_longbridge::adapter::LongbridgeAdapter;
 use venue_okx::adapter::OkxAdapter;
 use venue_polymarket::adapter::PolymarketAdapter;
@@ -59,7 +61,35 @@ pub const ROUTE_HYPERLIQUID: &str = "venue:hyperliquid";
 pub const ROUTE_LONGBRIDGE: &str = "venue:longbridge";
 pub const ROUTE_LONGBRIDGE_SYMDIR: &str = "venue:longbridge:symdir";
 pub const ROUTE_POLYMARKET: &str = "venue:polymarket";
+pub const ROUTE_KALSHI: &str = "venue:kalshi";
 pub const ROUTE_MODEL_DOWNLOAD: &str = "model_download";
+
+pub trait FilePicker: Send + Sync {
+    fn pick_open_file(&self, spec: OpenFileDialogSpec) -> BoxFuture<'_, Option<PathBuf>>;
+}
+
+pub struct DesktopFilePicker {
+    runtime: Handle,
+}
+
+impl DesktopFilePicker {
+    pub const fn new(runtime: Handle) -> Self {
+        Self { runtime }
+    }
+}
+
+impl FilePicker for DesktopFilePicker {
+    fn pick_open_file(&self, spec: OpenFileDialogSpec) -> BoxFuture<'_, Option<PathBuf>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime
+                .spawn_blocking(move || open_file_dialog(&spec))
+                .await
+                .ok()
+                .flatten()
+        })
+    }
+}
 
 #[derive(Clone)]
 pub struct ShellServices {
@@ -83,6 +113,7 @@ pub struct ShellServices {
     pub updater: Arc<UpdaterController>,
     pub ai_translator: Arc<SwappableLocalTranslator>,
     pub audio: Arc<AudioHub>,
+    pub file_picker: Arc<dyn FilePicker>,
     pub market_ws_metrics: watch::Receiver<Arc<[WsConnectionMetrics]>>,
     pub kytrix_ws_metrics: watch::Receiver<Option<WsConnectionMetrics>>,
 }
@@ -124,6 +155,7 @@ pub fn build_production_services(
         Arc::new(HyperliquidAdapter::new()),
         Arc::new(LongbridgeAdapter::new()),
         Arc::new(PolymarketAdapter::new()),
+        Arc::new(KalshiAdapter::new()),
     ];
     let market_hub = Arc::new(MarketHub::new(
         runtime.clone(),
@@ -203,6 +235,8 @@ pub fn build_production_services(
         let _ = auth_restore.restore_session().await;
     });
 
+    let file_picker: Arc<dyn FilePicker> = Arc::new(DesktopFilePicker::new(runtime.clone()));
+
     Ok(ShellServices {
         runtime,
         clock: Arc::new(Timestamp::now),
@@ -224,6 +258,7 @@ pub fn build_production_services(
         updater,
         ai_translator,
         audio,
+        file_picker,
         market_ws_metrics,
         kytrix_ws_metrics,
     })
@@ -314,6 +349,7 @@ pub fn venue_display_name(venue: VenueId, tr: &i18n::translate::Translate) -> Sm
         VenueId::Hyperliquid => "venue.hyperliquid",
         VenueId::Longbridge => "venue.longbridge",
         VenueId::Polymarket => "venue.polymarket",
+        VenueId::Kalshi => "venue.kalshi",
     };
     tr.try_text(key)
         .unwrap_or_else(|| SmolStr::new_static(venue.as_str()))

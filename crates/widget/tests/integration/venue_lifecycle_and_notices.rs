@@ -389,7 +389,9 @@ fn venue_waiting_notice_covers_all_states_and_connect_action_encoding() {
         let id = action_connect_venue(venue);
         assert_eq!(decode_connect_venue(id), Some(venue));
     }
-    for invalid in [0u16, 1, 2, 3, 15, 21, u16::MAX] {
+    assert_eq!(action_connect_venue(VenueId::Kalshi), 21);
+    assert_eq!(decode_connect_venue(21), Some(VenueId::Kalshi));
+    for invalid in [0u16, 1, 2, 3, 15, 22, u16::MAX] {
         assert_eq!(decode_connect_venue(invalid), None);
     }
 

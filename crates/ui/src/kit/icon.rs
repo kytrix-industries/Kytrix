@@ -104,6 +104,7 @@ define_icons! {
         BrandHyperliquid => "hyperliquid",
         BrandLongbridge => "longbridge",
         BrandPolymarket => "polymarket",
+        BrandKalshi => "kalshi",
     }
 }
 

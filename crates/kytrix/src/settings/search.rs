@@ -80,7 +80,7 @@ pub const SETTINGS_NAV_ITEMS: [SettingsNavItem; 8] = [
         title_key: "settings_ui.proxies.configure",
         fallback_en: "Routing Rules",
         fallback_zh: "分路由规则",
-        keywords: "proxy route direct system default override binance okx hyperliquid longbridge polymarket kytrix updates media 路由 规则 默认 系统",
+        keywords: "proxy route direct system default override binance okx hyperliquid longbridge polymarket kalshi kytrix updates media 路由 规则 默认 系统",
     },
     SettingsNavItem {
         id: SettingsPageId::MarketSources,
@@ -88,7 +88,7 @@ pub const SETTINGS_NAV_ITEMS: [SettingsNavItem; 8] = [
         title_key: "settings_ui.market_participants.title",
         fallback_en: "Market Sources",
         fallback_zh: "市场数据源",
-        keywords: "market sources venue binance okx hyperliquid longbridge polymarket endpoint region credentials app key secret token 交易所 数据源 节点 区域 凭据 长桥 币安 欧易",
+        keywords: "market sources venue binance okx hyperliquid longbridge polymarket kalshi endpoint region credentials app key secret token rsa pem 交易所 数据源 节点 区域 凭据 长桥 币安 欧易",
     },
     SettingsNavItem {
         id: SettingsPageId::About,

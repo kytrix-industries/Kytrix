@@ -56,7 +56,7 @@ use market_model::{
     prediction::{
         PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
         PredictionLegRef, PredictionMarketRef, PredictionOrderBook, PredictionOrderBookUpdate,
-        PredictionRange, PredictionSeries,
+        PredictionRange, PredictionSeries, PredictionTrade,
     },
     venue::{BINANCE_SPOT, CapabilityId, CapabilitySet, ScopeDescriptor, VenueId, VenueRoute},
 };
@@ -88,7 +88,10 @@ use crate::{
     },
     catalog::CatalogStore,
     hub::MarketHub,
-    ws_pool::{KeepaliveSpec, ReconnectPolicy, WsConnKey, WsConnectionPool, map_transport_error},
+    ws_pool::{
+        KeepaliveSpec, ReconnectPolicy, WsConnKey, WsConnectHeaders, WsConnectionPool,
+        map_transport_error,
+    },
 };
 
 struct StubSysProxy {
@@ -518,6 +521,13 @@ impl PredictionAdapter for FullStubAdapter {
             Ok(PredictionEventDetail {
                 event,
                 title: SmolStr::new_static("t"),
+                description: None,
+                resolution_source: None,
+                mutually_exclusive: None,
+                volume: None,
+                volume_24h: None,
+                liquidity: None,
+                end_time: None,
                 markets: Vec::new(),
             })
         })
@@ -571,6 +581,29 @@ impl PredictionAdapter for FullStubAdapter {
         _legs: Vec<PredictionLegRef>,
         _leg: PredictionLegRef,
     ) -> BoxFuture<'a, Result<DataStream<Vec<PredictionOrderBookUpdate>>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { Ok(data_stream_channel(4).1) })
+    }
+
+    fn prediction_trades<'a>(
+        &'a self,
+        _ctx: &'a VenueContext,
+        _event: PredictionEventRef,
+        _legs: Vec<PredictionLegRef>,
+        _leg: PredictionLegRef,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<PredictionTrade>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn subscribe_prediction_trades<'a>(
+        &'a self,
+        _ctx: &'a VenueContext,
+        _event: PredictionEventRef,
+        _legs: Vec<PredictionLegRef>,
+        _leg: PredictionLegRef,
+    ) -> BoxFuture<'a, Result<DataStream<Vec<PredictionTrade>>, MarketError>> {
         self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(data_stream_channel(4).1) })
     }
@@ -1774,6 +1807,7 @@ async fn market_hub_loading_state_machine_credentials_and_config_watch() {
         settings: VenueSettings::default(),
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
     }));
     let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
 
@@ -1927,6 +1961,7 @@ async fn market_hub_loading_state_machine_credentials_and_config_watch() {
         },
         generation: 2,
         longbridge_credentials_generation: 2,
+        kalshi_credentials_generation: 1,
     }));
     wait_cond(Duration::from_secs(3), || {
         !hub.needs_credentials(VenueId::Longbridge) && session_cred.is_closed()
@@ -1953,6 +1988,7 @@ async fn market_hub_dispatch_all_ports_and_error_paths() {
         },
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
     }));
     let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
     let binance = Arc::new(FullStubAdapter::new(VenueId::Binance, true));
@@ -2062,7 +2098,13 @@ async fn market_hub_dispatch_all_ports_and_error_paths() {
     hub.prediction_order_book(ev_ref.clone(), vec![leg_ref.clone()], leg_ref.clone())
         .await
         .unwrap();
-    hub.subscribe_prediction_order_book(ev_ref, vec![leg_ref.clone()], leg_ref)
+    hub.subscribe_prediction_order_book(ev_ref.clone(), vec![leg_ref.clone()], leg_ref.clone())
+        .await
+        .unwrap();
+    hub.prediction_trades(ev_ref.clone(), vec![leg_ref.clone()], leg_ref.clone(), 25)
+        .await
+        .unwrap();
+    hub.subscribe_prediction_trades(ev_ref, vec![leg_ref.clone()], leg_ref)
         .await
         .unwrap();
 
@@ -2207,7 +2249,17 @@ async fn market_hub_dispatch_all_ports_and_error_paths() {
             .is_err()
     );
     assert!(
-        hub.subscribe_prediction_order_book(lb_ev, vec![lb_leg.clone()], lb_leg)
+        hub.subscribe_prediction_order_book(lb_ev.clone(), vec![lb_leg.clone()], lb_leg.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        hub.prediction_trades(lb_ev.clone(), vec![lb_leg.clone()], lb_leg.clone(), 25)
+            .await
+            .is_err()
+    );
+    assert!(
+        hub.subscribe_prediction_trades(lb_ev, vec![lb_leg.clone()], lb_leg)
             .await
             .is_err()
     );
@@ -2312,6 +2364,7 @@ async fn orderbook_backpressure_gap_and_resync_recovery() {
         settings: VenueSettings::default(),
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
     }));
     let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
     let binance = Arc::new(FullStubAdapter::new(VenueId::Binance, true));
@@ -2625,6 +2678,7 @@ proptest! {
                 settings: VenueSettings::default(),
                 generation: 1,
                 longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
             }));
             let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
             let binance = Arc::new(FullStubAdapter::new(VenueId::Binance, true));
@@ -3035,7 +3089,19 @@ async fn assert_all_data_endpoints_gated(
         Some(MarketError::VenueNotLoaded(VenueId::Polymarket))
     );
     assert_eq!(
-        hub.subscribe_prediction_order_book(pm_ev, vec![pm_leg.clone()], pm_leg)
+        hub.subscribe_prediction_order_book(pm_ev.clone(), vec![pm_leg.clone()], pm_leg.clone())
+            .await
+            .err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Polymarket))
+    );
+    assert_eq!(
+        hub.prediction_trades(pm_ev.clone(), vec![pm_leg.clone()], pm_leg.clone(), 25)
+            .await
+            .err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Polymarket))
+    );
+    assert_eq!(
+        hub.subscribe_prediction_trades(pm_ev, vec![pm_leg.clone()], pm_leg)
             .await
             .err(),
         Some(MarketError::VenueNotLoaded(VenueId::Polymarket))
@@ -3172,6 +3238,7 @@ async fn market_hub_unloaded_and_disconnected_hard_gate_blocks_all_endpoints() {
         settings: VenueSettings::default(),
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
     }));
     let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
     let binance = Arc::new(FullStubAdapter::new(VenueId::Binance, true));
@@ -3276,6 +3343,7 @@ async fn ws_pool_close_venue_and_disconnect_cleanup_preserves_other_venues_and_k
         settings: VenueSettings::default(),
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
     }));
     let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
     let binance = Arc::new(FullStubAdapter::new(VenueId::Binance, true));
@@ -3598,6 +3666,7 @@ async fn market_hub_concurrent_load_and_disconnect_epoch_invalidation() {
         settings: VenueSettings::default(),
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
     }));
     let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
     let binance = Arc::new(FullStubAdapter::new(VenueId::Binance, true));
@@ -3655,6 +3724,7 @@ async fn market_hub_refresh_failure_and_cancel_preserve_loaded_state() {
         },
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
     }));
     let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
     let binance = Arc::new(FullStubAdapter::new(VenueId::Binance, true));
@@ -3710,6 +3780,7 @@ async fn market_hub_refresh_failure_and_cancel_preserve_loaded_state() {
         },
         generation: 2,
         longbridge_credentials_generation: 2,
+        kalshi_credentials_generation: 1,
     }));
     wait_cond(Duration::from_secs(3), || {
         hub.needs_credentials(VenueId::Longbridge)
@@ -3733,6 +3804,7 @@ async fn market_hub_and_catalog_store_watch_reflect_updates_without_prior_subscr
         settings: VenueSettings::default(),
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
     }));
     let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
     let binance = Arc::new(FullStubAdapter::new(VenueId::Binance, true));
@@ -3801,6 +3873,7 @@ async fn market_hub_superseded_load_does_not_overwrite_later_loaded_state() {
         settings: VenueSettings::default(),
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
     }));
     let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
     let binance = Arc::new(FullStubAdapter::new(VenueId::Binance, true));
@@ -3868,6 +3941,7 @@ async fn market_hub_and_ws_pool_concurrent_load_disconnect_cancel_refresh_storm(
         settings: VenueSettings::default(),
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
     }));
     let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
     let binance = Arc::new(FullStubAdapter::new(VenueId::Binance, true));
@@ -4610,6 +4684,7 @@ async fn market_hub_idle_probe_full_lifecycle() {
         settings: VenueSettings::default(),
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
     }));
     let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
 
@@ -4755,6 +4830,7 @@ async fn market_hub_idle_probe_full_lifecycle() {
             },
             generation: 2,
             longbridge_credentials_generation: 1,
+            kalshi_credentials_generation: 1,
         }))
         .unwrap();
     wait_cond(Duration::from_secs(3), || {
@@ -4812,6 +4888,7 @@ async fn market_hub_idle_probe_full_lifecycle() {
             },
             generation: 3,
             longbridge_credentials_generation: 1,
+            kalshi_credentials_generation: 1,
         }))
         .unwrap();
     wait_cond(Duration::from_secs(3), || {
@@ -4861,6 +4938,7 @@ async fn ws_pool_failed_or_cancelled_get_or_connect_does_not_suppress_idle_probe
         settings: VenueSettings::default(),
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
     }));
     let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
 
@@ -5028,6 +5106,7 @@ async fn market_hub_proxy_isolation_okx_live_binance_switches_system_to_direct()
         settings: VenueSettings::default(),
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
     }));
     let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
 
@@ -5225,6 +5304,7 @@ async fn market_hub_default_proxy_change_preserves_override_and_os_flip_isolates
         settings: VenueSettings::default(),
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
     }));
     let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
 
@@ -5792,6 +5872,7 @@ async fn market_hub_venues_config_field_diff_isolation_all_5_cases() {
         },
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
     };
     let (venues_tx, venues_rx) = watch::channel(Arc::new(initial_venues.clone()));
     let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
@@ -6048,6 +6129,7 @@ async fn market_hub_on_proxy_changed_hook_and_idle_probe_target_url_diff() {
         },
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
     }));
     let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
 
@@ -6407,5 +6489,548 @@ async fn ws_pool_concurrent_waiter_and_inflight_dial_vs_close_all_and_invalidate
     pool.close_all();
     assert!(s_after.is_closed());
     assert_eq!(pool.active_sessions(), 0);
+    transport.lifecycle().cancel();
+}
+
+#[tokio::test]
+async fn ws_pool_dynamic_headers_invoked_on_connect_and_every_reconnect() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let recorded_headers = Arc::new(Mutex::new(Vec::<String>::new()));
+    let drop_first = Arc::new(AtomicBool::new(true));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_headers = Arc::clone(&recorded_headers);
+    let srv_drop = Arc::clone(&drop_first);
+    rt.spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let hdrs = Arc::clone(&srv_headers);
+            let drop_flag = Arc::clone(&srv_drop);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |mut req: Request<Incoming>| {
+                            let hdrs = Arc::clone(&hdrs);
+                            let drop_flag = Arc::clone(&drop_flag);
+                            async move {
+                                let ts_val = req
+                                    .headers()
+                                    .get("x-kalshi-ts")
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_string();
+                                hdrs.lock().push(ts_val);
+                                let (resp, fut) = yawc::WebSocket::upgrade(&mut req).unwrap();
+                                tokio::spawn(async move {
+                                    let mut ws = fut.await.unwrap();
+                                    while let Some(frame) = ws.next().await {
+                                        match frame.opcode() {
+                                            OpCode::Text | OpCode::Binary | OpCode::Pong => {
+                                                let _ = ws.send(frame).await;
+                                                if drop_flag.swap(false, Ordering::SeqCst) {
+                                                    let _ = ws
+                                                        .send(Frame::close(
+                                                            yawc::close::CloseCode::Normal,
+                                                            [],
+                                                        ))
+                                                        .await;
+                                                    break;
+                                                }
+                                            }
+                                            OpCode::Ping => {}
+                                            OpCode::Close | OpCode::Continuation => break,
+                                        }
+                                    }
+                                });
+                                Ok::<_, hyper::Error>(resp)
+                            }
+                        }),
+                    )
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+
+    let (transport, _) = plaintext_transport(1);
+    let pool = Arc::new(WsConnectionPool::new(
+        rt,
+        Arc::clone(&transport),
+        ReconnectPolicy {
+            initial_delay: Duration::from_millis(15),
+            max_delay: Duration::from_millis(30),
+            max_attempts: Some(4),
+        },
+    ));
+    let cancel = CancellationToken::new();
+
+    let failing_factory = Arc::new(|| -> Result<HeaderMap, MarketError> {
+        Err(MarketError::CredentialsRequired(VenueId::Kalshi))
+    });
+    let err_res = pool
+        .get_or_connect_with_headers(
+            WsConnKey {
+                venue: VenueId::Kalshi,
+                scope: SmolStr::new_static("predict"),
+                url: SmolStr::new(format!("ws://{addr}/trade-api/ws/v2")),
+            },
+            RouteKey::new_static("venue:kalshi"),
+            WsConnectHeaders::Dynamic(failing_factory),
+            None,
+            &cancel,
+        )
+        .await;
+    assert_eq!(
+        err_res.err(),
+        Some(MarketError::CredentialsRequired(VenueId::Kalshi))
+    );
+    assert_eq!(pool.active_sessions(), 0);
+
+    let seq = Arc::new(AtomicU64::new(1000));
+    let seq_for_factory = Arc::clone(&seq);
+    let factory = Arc::new(move || -> Result<HeaderMap, MarketError> {
+        let next = seq_for_factory.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut map = HeaderMap::new();
+        map.insert(
+            "x-kalshi-ts",
+            http::HeaderValue::from_str(&next.to_string()).unwrap(),
+        );
+        Ok(map)
+    });
+
+    let session = pool
+        .get_or_connect_with_headers(
+            WsConnKey {
+                venue: VenueId::Kalshi,
+                scope: SmolStr::new_static("predict"),
+                url: SmolStr::new(format!("ws://{addr}/trade-api/ws/v2")),
+            },
+            RouteKey::new_static("venue:kalshi"),
+            WsConnectHeaders::Dynamic(factory),
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+    let mut sub = session
+        .subscribe(
+            16,
+            Some(WsMessage::Text(SmolStr::new_static("resub"))),
+            None,
+        )
+        .unwrap();
+    session
+        .send(WsMessage::Text(SmolStr::new_static("ping1")))
+        .await
+        .unwrap();
+
+    let mut saw_gap = false;
+    let mut saw_resub_echo = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline && (!saw_gap || !saw_resub_echo) {
+        if let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(500), sub.stream_mut().recv()).await
+        {
+            match ev {
+                StreamEvent::GapDetected => saw_gap = true,
+                StreamEvent::Item(WsMessage::Text(txt)) if txt == "resub" && saw_gap => {
+                    saw_resub_echo = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_gap);
+    assert!(saw_resub_echo);
+
+    let captured = recorded_headers.lock().clone();
+    assert!(captured.len() >= 2);
+    let ts_first = captured[0].parse::<u64>().unwrap();
+    let ts_second = captured[1].parse::<u64>().unwrap();
+    assert!(ts_second > ts_first);
+
+    pool.close_all();
+    transport.lifecycle().cancel();
+}
+
+#[tokio::test]
+async fn market_hub_kalshi_credentials_gating_and_config_change_invalidation() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let srv_kl = spawn_probe_test_server(
+        TestWsMode::HighRateAutoPong {
+            tick_interval: Duration::from_secs(60),
+        },
+        Duration::ZERO,
+    )
+    .await;
+    let ws_addr = spawn_ws_server(
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await;
+
+    let (transport, _) = plaintext_transport(1);
+    let mut snap = VenuesSnapshot {
+        settings: VenueSettings::default(),
+        generation: 1,
+        longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
+    };
+    let (venues_tx, venues_rx) = watch::channel(Arc::new(snap.clone()));
+    let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
+    let kalshi = Arc::new(FullStubAdapter::new(VenueId::Kalshi, true));
+    *kalshi.probe_target.lock() = Some(VenueProbeTarget {
+        route_key: RouteKey::new_static("venue:kalshi"),
+        url: Url::parse(&format!("ws://{}/ws", srv_kl.addr)).unwrap(),
+        label: SmolStr::new_static("Kalshi"),
+        short_label: SmolStr::new_static("KL"),
+    });
+
+    let hub = MarketHub::new(
+        rt,
+        Arc::clone(&transport),
+        venues_rx,
+        secrets,
+        vec![kalshi.clone()],
+        ReconnectPolicy::default(),
+    );
+
+    assert!(hub.needs_credentials(VenueId::Kalshi));
+    assert_eq!(
+        hub.load(VenueId::Kalshi).await,
+        Err(MarketError::CredentialsRequired(VenueId::Kalshi))
+    );
+    assert_eq!(
+        hub.venue_state(VenueId::Kalshi),
+        VenueLoadState::Failed(MarketError::CredentialsRequired(VenueId::Kalshi))
+    );
+
+    snap.settings.kalshi_has_credentials = true;
+    snap.kalshi_credentials_generation += 1;
+    snap.generation += 1;
+    venues_tx.send(Arc::new(snap.clone())).unwrap();
+    wait_cond(Duration::from_secs(3), || {
+        !hub.needs_credentials(VenueId::Kalshi) && !kalshi.venue_config_reasons.lock().is_empty()
+    })
+    .await;
+    assert_eq!(
+        *kalshi.venue_config_reasons.lock(),
+        vec![StreamCloseReason::Authentication]
+    );
+
+    hub.load(VenueId::Kalshi).await.unwrap();
+    assert!(hub.is_loaded(VenueId::Kalshi));
+    wait_cond(Duration::from_secs(3), || {
+        srv_kl.head_count.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+
+    let cancel = CancellationToken::new();
+    let kl_ws = hub
+        .ws_pool()
+        .get_or_connect(
+            WsConnKey {
+                venue: VenueId::Kalshi,
+                scope: SmolStr::new_static("predict"),
+                url: SmolStr::new(format!("ws://{ws_addr}/ws")),
+            },
+            RouteKey::new_static("venue:kalshi"),
+            HeaderMap::new(),
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let mut kl_sub = kl_ws.subscribe(8, None, None).unwrap();
+
+    let metrics_rx = hub.subscribe_ws_metrics();
+    wait_cond(Duration::from_secs(3), || {
+        metrics_rx
+            .borrow()
+            .iter()
+            .any(|m| m.label == "Kalshi" && m.short_label == "KL")
+    })
+    .await;
+
+    let probes_before = srv_kl.head_count.load(Ordering::SeqCst);
+    snap.kalshi_credentials_generation += 1;
+    snap.generation += 1;
+    venues_tx.send(Arc::new(snap)).unwrap();
+    wait_cond(Duration::from_secs(3), || kl_ws.is_closed()).await;
+    assert_eq!(
+        recv_close_reason(kl_sub.stream_mut(), Duration::from_secs(2)).await,
+        StreamCloseReason::Authentication
+    );
+    assert_eq!(
+        *kalshi.venue_config_reasons.lock(),
+        vec![
+            StreamCloseReason::Authentication,
+            StreamCloseReason::Authentication
+        ]
+    );
+    wait_cond(Duration::from_secs(3), || {
+        srv_kl.head_count.load(Ordering::SeqCst) > probes_before
+    })
+    .await;
+
+    transport.lifecycle().cancel();
+}
+
+#[tokio::test]
+async fn market_hub_prediction_trades_routing_and_capability_gating() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let (transport, _) = plaintext_transport(1);
+    let (_venues_tx, venues_rx) = watch::channel(Arc::new(VenuesSnapshot {
+        settings: VenueSettings {
+            kalshi_has_credentials: true,
+            ..VenueSettings::default()
+        },
+        generation: 1,
+        longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
+    }));
+    let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
+    let kalshi = Arc::new(FullStubAdapter::new(VenueId::Kalshi, true));
+    let binance = Arc::new(FullStubAdapter::new(VenueId::Binance, false));
+
+    let hub = MarketHub::new(
+        rt,
+        Arc::clone(&transport),
+        venues_rx,
+        secrets,
+        vec![kalshi.clone(), binance],
+        ReconnectPolicy::default(),
+    );
+
+    let kl_route = VenueRoute::new_static(VenueId::Kalshi, "predict");
+    let kl_event = PredictionEventRef {
+        route: kl_route,
+        event_id: SmolStr::new_static("KXBTC-26"),
+    };
+    let kl_leg = PredictionLegRef {
+        market: PredictionMarketRef {
+            event: kl_event.clone(),
+            market_id: SmolStr::new_static("KXBTC-26-T100K"),
+        },
+        leg_id: SmolStr::new_static("yes"),
+    };
+
+    assert_eq!(
+        hub.prediction_trades(kl_event.clone(), vec![kl_leg.clone()], kl_leg.clone(), 50)
+            .await
+            .err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Kalshi))
+    );
+    assert_eq!(
+        hub.subscribe_prediction_trades(kl_event.clone(), vec![kl_leg.clone()], kl_leg.clone())
+            .await
+            .err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Kalshi))
+    );
+
+    hub.load(VenueId::Kalshi).await.unwrap();
+    hub.load(VenueId::Binance).await.unwrap();
+
+    let trades = hub
+        .prediction_trades(kl_event.clone(), vec![kl_leg.clone()], kl_leg.clone(), 50)
+        .await
+        .unwrap();
+    assert!(trades.is_empty());
+    let _stream = hub
+        .subscribe_prediction_trades(kl_event, vec![kl_leg.clone()], kl_leg)
+        .await
+        .unwrap();
+    assert!(kalshi.call_count.load(Ordering::Acquire) >= 2);
+
+    let bn_route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+    let bn_event = PredictionEventRef {
+        route: bn_route,
+        event_id: SmolStr::new_static("e1"),
+    };
+    let bn_leg = PredictionLegRef {
+        market: PredictionMarketRef {
+            event: bn_event.clone(),
+            market_id: SmolStr::new_static("m1"),
+        },
+        leg_id: SmolStr::new_static("yes"),
+    };
+    assert_eq!(
+        hub.prediction_trades(bn_event, vec![bn_leg.clone()], bn_leg, 10)
+            .await
+            .err(),
+        Some(MarketError::UnsupportedCapability {
+            route: VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
+            capability: CapabilityId::PredictionTrades,
+        })
+    );
+
+    transport.lifecycle().cancel();
+}
+
+#[tokio::test]
+async fn gate2_probe_concurrent_get_or_connect_with_headers_and_kalshi_toggle() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let conns = Arc::new(AtomicU32::new(0));
+    let addr = spawn_ws_server(
+        Arc::clone(&conns),
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await;
+
+    let (transport, _) = plaintext_transport(1);
+    let pool = Arc::new(WsConnectionPool::new(
+        rt.clone(),
+        Arc::clone(&transport),
+        ReconnectPolicy::default(),
+    ));
+    let key = WsConnKey {
+        venue: VenueId::Kalshi,
+        scope: SmolStr::new_static("predict"),
+        url: SmolStr::new(format!("ws://{addr}/trade-api/ws/v2")),
+    };
+    let route_key = RouteKey::new_static("venue:kalshi");
+    let cancel = CancellationToken::new();
+
+    let factory_calls = Arc::new(AtomicU32::new(0));
+    let mut handles = Vec::with_capacity(8);
+    for _ in 0..8 {
+        let p = Arc::clone(&pool);
+        let k = key.clone();
+        let rk = route_key.clone();
+        let c = cancel.clone();
+        let fc = Arc::clone(&factory_calls);
+        handles.push(rt.spawn(async move {
+            let factory = Arc::new(move || -> Result<HeaderMap, MarketError> {
+                fc.fetch_add(1, Ordering::SeqCst);
+                Ok(HeaderMap::new())
+            });
+            p.get_or_connect_with_headers(k, rk, WsConnectHeaders::Dynamic(factory), None, &c)
+                .await
+        }));
+    }
+    let mut sessions = Vec::with_capacity(8);
+    for h in handles {
+        sessions.push(h.await.unwrap().unwrap());
+    }
+    for s in &sessions[1..] {
+        assert!(Arc::ptr_eq(&sessions[0], s));
+    }
+    assert_eq!(conns.load(Ordering::SeqCst), 1);
+    assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
+
+    pool.close_all();
+
+    let key2 = WsConnKey {
+        venue: VenueId::Kalshi,
+        scope: SmolStr::new_static("predict-fail-recover"),
+        url: SmolStr::new(format!("ws://{addr}/trade-api/ws/v2")),
+    };
+    let fail_first = pool
+        .get_or_connect_with_headers(
+            key2.clone(),
+            route_key.clone(),
+            WsConnectHeaders::Dynamic(Arc::new(|| {
+                Err(MarketError::CredentialsRequired(VenueId::Kalshi))
+            })),
+            None,
+            &cancel,
+        )
+        .await;
+    assert_eq!(
+        fail_first.err(),
+        Some(MarketError::CredentialsRequired(VenueId::Kalshi))
+    );
+    let recover_ok = pool
+        .get_or_connect_with_headers(
+            key2,
+            route_key,
+            WsConnectHeaders::Dynamic(Arc::new(|| Ok(HeaderMap::new()))),
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert!(!recover_ok.is_closed());
+    pool.close_all();
+
+    let mut snap = VenuesSnapshot {
+        settings: VenueSettings {
+            kalshi_has_credentials: true,
+            ..VenueSettings::default()
+        },
+        generation: 1,
+        longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
+    };
+    let (venues_tx, venues_rx) = watch::channel(Arc::new(snap.clone()));
+    let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
+    let kalshi = Arc::new(FullStubAdapter::new(VenueId::Kalshi, true));
+    let hub = MarketHub::new(
+        rt,
+        Arc::clone(&transport),
+        venues_rx,
+        secrets,
+        vec![kalshi.clone()],
+        ReconnectPolicy::default(),
+    );
+    assert!(!hub.needs_credentials(VenueId::Kalshi));
+    hub.load(VenueId::Kalshi).await.unwrap();
+    assert!(hub.is_loaded(VenueId::Kalshi));
+
+    let kl_ws = hub
+        .ws_pool()
+        .get_or_connect(
+            WsConnKey {
+                venue: VenueId::Kalshi,
+                scope: SmolStr::new_static("predict"),
+                url: SmolStr::new(format!("ws://{addr}/ws")),
+            },
+            RouteKey::new_static("venue:kalshi"),
+            HeaderMap::new(),
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let mut kl_sub = kl_ws.subscribe(4, None, None).unwrap();
+
+    snap.settings.kalshi_has_credentials = false;
+    snap.kalshi_credentials_generation += 1;
+    snap.generation += 1;
+    venues_tx.send(Arc::new(snap)).unwrap();
+    wait_cond(Duration::from_secs(3), || {
+        hub.needs_credentials(VenueId::Kalshi) && kl_ws.is_closed()
+    })
+    .await;
+    assert_eq!(
+        recv_close_reason(kl_sub.stream_mut(), Duration::from_secs(2)).await,
+        StreamCloseReason::Authentication
+    );
+    hub.disconnect(VenueId::Kalshi).await;
+    assert!(!hub.is_loaded(VenueId::Kalshi));
+    let kl_ev = PredictionEventRef {
+        route: VenueRoute::new_static(VenueId::Kalshi, "predict"),
+        event_id: SmolStr::new_static("EV"),
+    };
+    let kl_leg = PredictionLegRef {
+        market: PredictionMarketRef {
+            event: kl_ev.clone(),
+            market_id: SmolStr::new_static("M"),
+        },
+        leg_id: SmolStr::new_static("yes"),
+    };
+    assert_eq!(
+        hub.prediction_trades(kl_ev, vec![kl_leg.clone()], kl_leg, 10)
+            .await
+            .err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Kalshi))
+    );
     transport.lifecycle().cancel();
 }

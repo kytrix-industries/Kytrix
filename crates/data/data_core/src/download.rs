@@ -192,6 +192,14 @@ pub trait ReleaseFetcher: Send + Sync {
 }
 
 pub trait LocalTranslator: Send + Sync {
+    fn is_build_supported(&self) -> bool {
+        true
+    }
+
+    fn is_model_loaded(&self) -> bool {
+        true
+    }
+
     fn translate_batch<'a>(
         &'a self,
         target_language: &'a str,

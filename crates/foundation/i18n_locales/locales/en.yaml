@@ -1477,16 +1477,40 @@ widget:
     taker_pressure: Taker buy / sell ratio
     whale_badge: Large
   prediction_market:
+    ai_error: Translation failed
+    ai_model_unset: Select a translation model in Settings > AI
+    ai_show_original: Original
+    ai_translate: Translate
+    ai_translating: Translating…
+    ai_unavailable: Local translation unavailable
+    all_groups: All categories
+    area_fill: Area fill
+    back_to_compare: Back to Compare
+    back_to_latest: Back to Latest
+    binary_both: Yes + No
+    binary_no: 'No'
+    binary_yes: 'Yes'
     book:
-      last: 'Last: %{price}'
-      price: PRICE
-      price_grouping: Price grouping
-      resize: Resize the order book
-      shares: SHARES
       spread: 'Spread: %{spread}'
-      timed_out: The order book request timed out
-      title: Order book
-      total: TOTAL
+    book_all: All
+    book_asks: Asks
+    book_bids: Bids
+    book_imbalance: Depth Imbalance
+    book_no_book: No order book available for this market
+    book_price: Price
+    book_retry: Retry
+    book_size: Size
+    book_slippage: Slippage
+    book_total: Total
+    book_vwap: VWAP
+    chart_options: Chart options
+    condition_id: Condition ID
+    countdown_ended: Ended
+    cue:
+      whale_trade: Whale Trade
+    curve_linear: Linear
+    curve_step: Step
+    curve_style: Curve style
     date:
       am: AM
       clock: '%{hour12}:%{minute} %{meridiem}'
@@ -1494,6 +1518,19 @@ widget:
       hover: '%{month} %{day}, %{time}'
       month_year: '%{month} %{year}'
       pm: PM
+    depth_avg_price: Avg Price
+    depth_cumulative: Cumulative
+    depth_shares: Shares
+    depth_usdc: USDC
+    dock_bottom: Dock bottom
+    dock_right: Dock right
+    drilldown: Drill Down
+    event_id: Event ID
+    event_load_failed: Failed to load prediction event
+    liquidity: Liq
+    loading_event: Loading prediction event…
+    loading_series: Loading probability history…
+    midline_50: 50% midline
     month:
       april: Apr
       august: Aug
@@ -1508,6 +1545,20 @@ widget:
       october: Oct
       september: Sep
     more_lines: "+%{count} more"
+    no_outcomes: No tradable outcomes in this event
+    no_rules: No resolution rules provided.
+    no_series_data: No probability history available
+    outcomes_bind: Show in sub-panel
+    outcomes_change: 24h Chg
+    outcomes_drilldown: Inspect Yes/No
+    outcomes_liquidity: Liquidity
+    outcomes_max_curves_notice: Chart displays at most 12 outcomes simultaneously
+    outcomes_name: Outcome
+    outcomes_prob: Prob
+    outcomes_status: Status
+    outcomes_volume: Volume
+    overround_sum: Overround Σ
+    overround_tooltip: Sum of implied probabilities across mutually exclusive outcomes (100% indicates fair pricing).
     range:
       all: ALL
       day_1: 1D
@@ -1515,11 +1566,56 @@ widget:
       hour_6: 6H
       month_1: 1M
       week_1: 1W
+    range_ruler: Range ruler
+    reset_zoom: Reset zoom
+    resolution_source: Resolution source
+    resolved_outcome: Resolved outcome
+    retry: Retry
+    rules_button: Rules
+    rules_title: Market Rules & Details
+    scale_auto: Auto
+    scale_full: 0–100%
+    scale_label: Y-Axis Scale
+    scale_logit: Logit
     select_event: Select prediction event
     select_event_prompt: <p align="center">Select a prediction event</p>
     select_market: Select market
     select_market_group: Select market category
+    series_load_failed: Failed to load probability history
+    spread_guides: Bid/Ask spread guides
+    status_closed: Closed
+    status_open: Open
+    status_resolved: Resolved
+    sub_panel_collapse: Collapse sub-panel
+    sub_panel_expand: Expand sub-panel
+    tab_book: Order Book
+    tab_depth: Depth
+    tab_outcomes: Outcomes
+    tab_trades: Trades
     timeframe: Prediction market timeframe
+    trades_buy: Buy
+    trades_empty: No recent trades
+    trades_min_filter: Min Notional
+    trades_net_flow: Net Flow
+    trades_notional: Notional
+    trades_price: Price
+    trades_sell: Sell
+    trades_side: Side
+    trades_size: Size
+    trades_time: Time
+    trades_whale: Whale
+    trades_whale_sound: Whale trade alert sound
+    unit_american: US
+    unit_american_name: American Odds (US)
+    unit_cents: "¢"
+    unit_cents_name: Price (¢)
+    unit_decimal: "x"
+    unit_decimal_name: Decimal Odds (x)
+    unit_label: Odds Unit
+    unit_percent: "%"
+    unit_percent_name: Probability (%)
+    volume: Vol
+    volume_24h: 24h Vol
   descriptions:
     candlestick: Powerful multi-asset charts with cross-market coverage
     crypto_etf: Daily net flows for BTC, ETH, SOL and HYPE spot ETFs
@@ -1535,7 +1631,7 @@ widget:
     open_interest: Perpetual open interest, in the base and quote asset
     order_book: Live market order book data
     pentagon_pizza_index: Order trends at six well-known pizza shops near the Pentagon
-    prediction_market: Prediction markets data from Polymarket and Hyperliquid
+    prediction_market: Prediction markets data from Polymarket, Kalshi, and Hyperliquid
     shipping_chokepoints: Live AIS vessel positions across strategic shipping chokepoints
     solana_wallet: Monitor Solana wallet activity
     taker_volume: Perpetual taker buy and sell volume
@@ -2099,6 +2195,14 @@ settings_ui:
     http_api_endpoint: HTTP API endpoint
     http_api_endpoint_description: The endpoint the HTTP API uses
     hyperliquid_credentials_title: Hyperliquid trading credentials
+    kalshi_clear: Clear
+    kalshi_clear_confirm_body: Clear the saved Kalshi API credentials? Kalshi market data will stop loading until credentials are configured again.
+    kalshi_clear_confirm_title: Clear Kalshi credentials
+    kalshi_configure: Configure
+    kalshi_credentials_title: Kalshi API credentials
+    kalshi_description: API Key ID and RSA private key used to authenticate Kalshi prediction market requests.
+    kalshi_edit: Edit
+    kalshi_title: Kalshi API credentials
     longbridge_credentials_title: Longbridge trading credentials
     main_account_address: Main account address
     main_account_address_required: Enter a main account address
@@ -2141,6 +2245,7 @@ settings_ui:
     inherit: Follow the default proxy
     invalid_address: Enter a host name or an IP address
     invalid_port: Port must be an integer from 1 to 65535
+    kalshi_description: Proxy settings for network activity by all Kalshi APIs
     kytrix_cloud: Account and cloud services
     kytrix_cloud_description: Proxy settings for network activity by APIs related to the Kytrix account and cloud services
     kytrix_section: Kytrix
@@ -2205,6 +2310,7 @@ startup:
 venue:
   binance: Binance
   hyperliquid: Hyperliquid
+  kalshi: Kalshi
   longbridge: Longbridge
   okx: OKX
   polymarket: Polymarket
@@ -2372,7 +2478,18 @@ shell:
     status_failed: Failed
     title: Connections
   credentials:
+    import_pem: Import .pem
+    import_pem_failed: Failed to import .pem file
+    invalid_pem: Invalid RSA private key PEM
+    kalshi_subtitle: Enter your Kalshi API Key ID and RSA private key (PEM).
+    kalshi_title: Kalshi API Credentials
+    key_id: API Key ID
+    key_id_placeholder: Enter API Key ID
+    key_id_required: Enter an API Key ID
     longbridge_title: Longbridge API Credentials
+    paste_pem_placeholder: Paste RSA private key PEM or import a .pem file
+    rsa_private_key: RSA Private Key (PEM)
+    rsa_private_key_required: Enter or import an RSA private key
     save_and_connect: Save & Connect
   selector:
     all_disconnected_hint: Select a venue on the left to connect.

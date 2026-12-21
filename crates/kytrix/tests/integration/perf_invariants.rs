@@ -814,7 +814,7 @@ fn kytrix_titlebar_zero_venues_trigger_and_single_continuous_drag_spacer() {
             assert!(!label.contains("市场数据源"));
         }
         if let Some(text) = n.text.as_deref() {
-            assert!(!text.contains("0/5"));
+            assert!(!text.contains("0/6"));
             assert!(!text.contains("Market Venues"));
         }
     }
@@ -1269,6 +1269,7 @@ fn kytrix_connection_center_open_rtt_burst_zero_node_churn_and_tooltip_preserved
             m("longbridge:us", "Longbridge", "us", 6),
             m("longbridge:hk", "Longbridge", "hk", 8),
             m("polymarket:predict", "Polymarket", "predict", 7),
+            m("kalshi:predict", "Kalshi", "predict", 9),
         ]);
         let kytrix = WsConnectionMetrics {
             id: SmolStr::new_static("kytrix:ws"),

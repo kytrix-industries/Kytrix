@@ -27,11 +27,11 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use market_model::{
     error::{MarketError, VenueLoadState},
-    market::OrderBookLevel,
+    market::{OrderBookLevel, TradeSide},
     ports::{MarketDataSource, VenueDirectory},
     prediction::{
         PredictionEventRef, PredictionEventsQuery, PredictionLegRef, PredictionMarketRef,
-        PredictionOrderBookUpdate, PredictionPricePoint, PredictionRange,
+        PredictionMarketStatus, PredictionOrderBookUpdate, PredictionPricePoint, PredictionRange,
     },
     venue::{CapabilityId, POLYMARKET_PREDICT, VenueId, VenueRoute},
 };
@@ -60,11 +60,11 @@ use yawc::frame::{Frame, OpCode};
 
 use crate::{
     adapter::{
-        DEFAULT_CLOB_HTTP_ORIGIN, DEFAULT_CLOB_WS_URL, DEFAULT_GAMMA_HTTP_ORIGIN,
-        PolymarketAdapter, PolymarketEndpoints, validate_predict_route,
+        DEFAULT_CLOB_HTTP_ORIGIN, DEFAULT_CLOB_WS_URL, DEFAULT_DATA_HTTP_ORIGIN,
+        DEFAULT_GAMMA_HTTP_ORIGIN, PolymarketAdapter, PolymarketEndpoints, validate_predict_route,
     },
     categories::{all_categories, classify_tags, other_category, resolve_category_filter},
-    clob::{ClobBookLevelDto, history_window, parse_snapshot_levels},
+    clob::{ClobBookLevelDto, history_window, parse_snapshot_levels, parse_trade_side},
     gamma::GammaTagDto,
     http_client::{
         WireId, WireNumber, WireTimestamp, build_url, f64_to_decimal, map_http_status,
@@ -72,8 +72,8 @@ use crate::{
     },
     ws::{
         AssetRefTracker, WsStreamSink, attach_ws_session, decode_order_book_updates,
-        decode_series_updates, drive_ws_bridge, encode_subscribe, encode_unsubscribe,
-        midpoint_probability, parse_ws_events,
+        decode_series_updates, decode_trade_updates, drive_ws_bridge, encode_subscribe,
+        encode_unsubscribe, midpoint_probability, parse_ws_events,
     },
 };
 
@@ -112,6 +112,7 @@ fn make_ctx(reconnect: ReconnectPolicy) -> (VenueContext, Arc<TransportHub>) {
     let (_tx, venues_config) = watch::channel(Arc::new(VenuesSnapshot {
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
         settings: VenueSettings::default(),
     }));
     let secrets = Arc::new(InMemorySecretStore::default());
@@ -302,6 +303,7 @@ fn endpoints_adapter_capabilities_and_categories() {
     let defaults = PolymarketEndpoints::default();
     assert_eq!(defaults.gamma_http.as_str(), DEFAULT_GAMMA_HTTP_ORIGIN);
     assert_eq!(defaults.clob_http.as_str(), DEFAULT_CLOB_HTTP_ORIGIN);
+    assert_eq!(defaults.data_http.as_str(), DEFAULT_DATA_HTTP_ORIGIN);
     assert_eq!(defaults.clob_ws.as_str(), DEFAULT_CLOB_WS_URL);
 
     let adapter = PolymarketAdapter::default();
@@ -400,6 +402,7 @@ async fn probe_target_resolves_valid_and_rejects_invalid_ws_url() {
     let custom_adapter = PolymarketAdapter::with_endpoints(PolymarketEndpoints {
         gamma_http: SmolStr::new_static(DEFAULT_GAMMA_HTTP_ORIGIN),
         clob_http: SmolStr::new_static(DEFAULT_CLOB_HTTP_ORIGIN),
+        data_http: SmolStr::new_static(DEFAULT_DATA_HTTP_ORIGIN),
         clob_ws: SmolStr::new_static("ws://127.0.0.1:9002/ws/market"),
     });
     assert_eq!(
@@ -410,6 +413,7 @@ async fn probe_target_resolves_valid_and_rejects_invalid_ws_url() {
     let bad_adapter = PolymarketAdapter::with_endpoints(PolymarketEndpoints {
         gamma_http: SmolStr::new_static(DEFAULT_GAMMA_HTTP_ORIGIN),
         clob_http: SmolStr::new_static(DEFAULT_CLOB_HTTP_ORIGIN),
+        data_http: SmolStr::new_static(DEFAULT_DATA_HTTP_ORIGIN),
         clob_ws: SmolStr::new_static("://bad-ws-url"),
     });
     assert!(bad_adapter.probe_target(&ctx).is_none());
@@ -433,6 +437,37 @@ fn wire_primitives_url_builder_and_error_mapping() {
     assert_eq!(wt_bad.to_unix_millis(), None);
     let wt_neg: WireTimestamp = serde_json::from_str(r#"-1"#).unwrap();
     assert_eq!(wt_neg.to_unix_millis(), None);
+
+    let wt_secs_int: WireTimestamp = serde_json::from_str("1713398400").unwrap();
+    assert_eq!(
+        wt_secs_int.to_trade_unix_millis(),
+        UnixMillis::new(1_713_398_400_000)
+    );
+    let wt_secs_str: WireTimestamp = serde_json::from_str(r#""1713398400""#).unwrap();
+    assert_eq!(
+        wt_secs_str.to_trade_unix_millis(),
+        UnixMillis::new(1_713_398_400_000)
+    );
+    assert_eq!(
+        wt_str.to_trade_unix_millis(),
+        UnixMillis::new(1_713_398_400_000)
+    );
+    assert_eq!(
+        wt_int.to_trade_unix_millis(),
+        UnixMillis::new(1_713_398_400_000)
+    );
+    let wt_iso: WireTimestamp = serde_json::from_str(r#""2026-12-31T00:00:00Z""#).unwrap();
+    assert_eq!(
+        wt_iso.to_trade_unix_millis(),
+        parse_iso_timestamp("2026-12-31T00:00:00Z")
+    );
+    assert_eq!(wt_neg.to_trade_unix_millis(), None);
+    assert_eq!(wt_bad.to_trade_unix_millis(), None);
+
+    assert_eq!(parse_trade_side(Some("buy")), Some(TradeSide::Buy));
+    assert_eq!(parse_trade_side(Some(" SELL ")), Some(TradeSide::Sell));
+    assert_eq!(parse_trade_side(Some("hold")), None);
+    assert_eq!(parse_trade_side(None), None);
 
     let wid_str: WireId = serde_json::from_str(r#""ev-1""#).unwrap();
     assert_eq!(wid_str.to_smol_str().as_str(), "ev-1");
@@ -997,7 +1032,8 @@ async fn load_catalog_and_gamma_events_search_and_detail_loopback() {
     let base = format_smolstr!("http://{addr}");
     let adapter = PolymarketAdapter::with_endpoints(PolymarketEndpoints {
         gamma_http: base.clone(),
-        clob_http: base,
+        clob_http: base.clone(),
+        data_http: base,
         clob_ws: SmolStr::new_static("ws://127.0.0.1:1/ws/market"),
     });
     let (ctx, transport) = make_ctx(ReconnectPolicy::default());
@@ -1288,6 +1324,7 @@ async fn load_catalog_and_gamma_events_search_and_detail_loopback() {
     let bad_url_adapter = PolymarketAdapter::with_endpoints(PolymarketEndpoints {
         gamma_http: SmolStr::new_static("://bad"),
         clob_http: SmolStr::new_static("://bad"),
+        data_http: SmolStr::new_static("://bad"),
         clob_ws: SmolStr::new_static("ws://127.0.0.1:1/ws/market"),
     });
     assert!(matches!(
@@ -1331,6 +1368,7 @@ async fn load_catalog_and_gamma_events_search_and_detail_loopback() {
     let trunc_adapter = PolymarketAdapter::with_endpoints(PolymarketEndpoints {
         gamma_http: format_smolstr!("http://{trunc_addr}"),
         clob_http: format_smolstr!("http://{trunc_addr}"),
+        data_http: format_smolstr!("http://{trunc_addr}"),
         clob_ws: SmolStr::new_static("ws://127.0.0.1:1/ws/market"),
     });
     assert!(matches!(
@@ -1426,7 +1464,8 @@ async fn clob_batch_history_and_order_book_loopback() {
     let base = format_smolstr!("http://{addr}");
     let adapter = PolymarketAdapter::with_endpoints(PolymarketEndpoints {
         gamma_http: base.clone(),
-        clob_http: base,
+        clob_http: base.clone(),
+        data_http: base,
         clob_ws: SmolStr::new_static("ws://127.0.0.1:1/ws/market"),
     });
     let (ctx, _transport) = make_ctx(ReconnectPolicy::default());
@@ -1649,6 +1688,7 @@ async fn clob_batch_history_and_order_book_loopback() {
     let bad_clob = PolymarketAdapter::with_endpoints(PolymarketEndpoints {
         gamma_http: SmolStr::new_static("://bad"),
         clob_http: SmolStr::new_static("://bad"),
+        data_http: SmolStr::new_static("://bad"),
         clob_ws: SmolStr::new_static("ws://127.0.0.1:1/ws/market"),
     });
     assert!(matches!(
@@ -1703,6 +1743,7 @@ async fn ws_loopback_heartbeat_multiplex_reconnect_gap_and_hub_integration() {
         PolymarketAdapter::with_endpoints(PolymarketEndpoints {
             gamma_http: format_smolstr!("http://{http_addr}"),
             clob_http: format_smolstr!("http://{http_addr}"),
+            data_http: format_smolstr!("http://{http_addr}"),
             clob_ws: format_smolstr!("ws://{ws_addr}/ws/market"),
         })
         .with_heartbeat_interval(Duration::from_millis(35)),
@@ -1716,6 +1757,7 @@ async fn ws_loopback_heartbeat_multiplex_reconnect_gap_and_hub_integration() {
     let (_tx, venues_config) = watch::channel(Arc::new(VenuesSnapshot {
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
         settings: VenueSettings::default(),
     }));
     let hub = MarketHub::new(
@@ -1943,6 +1985,7 @@ async fn ws_loopback_heartbeat_multiplex_reconnect_gap_and_hub_integration() {
     let adapter_no_recon = PolymarketAdapter::with_endpoints(PolymarketEndpoints {
         gamma_http: format_smolstr!("http://{http_addr}"),
         clob_http: format_smolstr!("http://{http_addr}"),
+        data_http: format_smolstr!("http://{http_addr}"),
         clob_ws: format_smolstr!("ws://{no_recon_addr}/ws/market"),
     });
     let mut closed_stream = adapter_no_recon
@@ -1968,6 +2011,7 @@ async fn ws_loopback_heartbeat_multiplex_reconnect_gap_and_hub_integration() {
     let bad_ws_adapter = PolymarketAdapter::with_endpoints(PolymarketEndpoints {
         gamma_http: format_smolstr!("http://{http_addr}"),
         clob_http: format_smolstr!("http://{http_addr}"),
+        data_http: format_smolstr!("http://{http_addr}"),
         clob_ws: SmolStr::new_static("://bad-ws"),
     });
     assert!(matches!(
@@ -2040,6 +2084,7 @@ async fn adapter_and_hub_disconnect_resets_tracker_closes_ws_and_allows_reconnec
     let adapter = Arc::new(PolymarketAdapter::with_endpoints(PolymarketEndpoints {
         gamma_http: format_smolstr!("http://{http_addr}"),
         clob_http: format_smolstr!("http://{http_addr}"),
+        data_http: format_smolstr!("http://{http_addr}"),
         clob_ws: format_smolstr!("ws://{ws_addr}/ws/market"),
     }));
     let rt = tokio::runtime::Handle::try_current().unwrap();
@@ -2050,6 +2095,7 @@ async fn adapter_and_hub_disconnect_resets_tracker_closes_ws_and_allows_reconnec
     let (_tx, venues_config) = watch::channel(Arc::new(VenuesSnapshot {
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
         settings: VenueSettings::default(),
     }));
     let hub = MarketHub::new(
@@ -2278,6 +2324,7 @@ async fn asset_ref_tracker_rapid_disconnect_reconnect_epoch_isolation() {
     let adapter = Arc::new(PolymarketAdapter::with_endpoints(PolymarketEndpoints {
         gamma_http: format_smolstr!("http://{http_addr}"),
         clob_http: format_smolstr!("http://{http_addr}"),
+        data_http: format_smolstr!("http://{http_addr}"),
         clob_ws: format_smolstr!("ws://{ws_addr}/ws/market"),
     }));
     let rt = tokio::runtime::Handle::try_current().unwrap();
@@ -2288,6 +2335,7 @@ async fn asset_ref_tracker_rapid_disconnect_reconnect_epoch_isolation() {
     let (_tx, venues_config) = watch::channel(Arc::new(VenuesSnapshot {
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
         settings: VenueSettings::default(),
     }));
     let hub = MarketHub::new(
@@ -2358,5 +2406,746 @@ async fn asset_ref_tracker_rapid_disconnect_reconnect_epoch_isolation() {
     );
 
     hub.disconnect(VenueId::Polymarket).await;
+    transport.lifecycle().cancel();
+}
+
+#[tokio::test]
+async fn gamma_event_detail_enriched_metadata_and_resolution_status_loopback() {
+    let handler: HttpHandler = Arc::new(|path, query, _body| {
+        let q = query.as_deref().unwrap_or("");
+        match path.as_str() {
+            "/events/ev-rich" => (
+                StatusCode::OK,
+                r#"{
+                    "id": "ev-rich",
+                    "title": "US Election 2028",
+                    "description": "  Resolves based on official AP call.  ",
+                    "resolutionSource": "  https://apnews.com  ",
+                    "negRisk": true,
+                    "volume": "2500000.5",
+                    "volume24hr": 125000.25,
+                    "liquidity": "420000.75",
+                    "endDate": "2028-11-05T23:59:59Z",
+                    "markets": [
+                        {
+                            "id": "m-open",
+                            "conditionId": "0xcond_open",
+                            "groupItemTitle": "Candidate A",
+                            "description": "Candidate A wins",
+                            "version": "v1",
+                            "clobTokenIds": "[\"tok-a-yes\",\"tok-a-no\"]",
+                            "outcomes": "[\"Yes\",\"No\"]",
+                            "outcomePrices": "[\"0.63\",\"0.37\"]",
+                            "volume": "1500000",
+                            "volume24hr": "75000.5",
+                            "liquidity": "210000",
+                            "endDate": "2028-11-05T23:59:59Z",
+                            "active": true,
+                            "closed": false
+                        },
+                        {
+                            "id": "m-closed",
+                            "conditionId": "0xcond_closed",
+                            "question": "Candidate B",
+                            "description": "   ",
+                            "version": "v1",
+                            "clobTokenIds": ["tok-b-yes", "tok-b-no"],
+                            "outcomes": ["Yes", "No"],
+                            "outcomePrices": [0.25, 0.75],
+                            "umaResolutionStatus": "proposed",
+                            "active": true,
+                            "closed": true
+                        },
+                        {
+                            "id": "m-resolved",
+                            "conditionId": "0xcond_res",
+                            "groupItemTitle": "Candidate C",
+                            "version": "v1",
+                            "clobTokenIds": ["tok-c-yes", "tok-c-no"],
+                            "outcomes": ["Yes", "No"],
+                            "outcomePrices": ["0", "1.0"],
+                            "umaResolutionStatus": "Resolved",
+                            "active": true,
+                            "closed": true
+                        },
+                        {
+                            "id": "m-resolved-noprice",
+                            "conditionId": "0xcond_res_np",
+                            "groupItemTitle": "Candidate D",
+                            "version": "v1",
+                            "clobTokenIds": ["tok-d-yes", "tok-d-no"],
+                            "outcomes": ["Yes", "No"],
+                            "umaResolutionStatus": "resolved",
+                            "closed": true
+                        }
+                    ]
+                }"#
+                .to_owned(),
+            ),
+            "/events/ev-bad-prices" => (
+                StatusCode::OK,
+                r#"{"id":"ev-bad-prices","title":"BadP","markets":[{"id":"m1","version":"v1","clobTokenIds":["tok1"],"outcomePrices":"[broken"}]}"#
+                    .to_owned(),
+            ),
+            "/events/keyset" if q.contains("parent_event_id=") => {
+                (StatusCode::OK, r#"{"events":[]}"#.to_owned())
+            }
+            _ => (StatusCode::NOT_FOUND, String::new()),
+        }
+    });
+
+    let addr = spawn_http_server(handler).await;
+    let base = format_smolstr!("http://{addr}");
+    let adapter = PolymarketAdapter::with_endpoints(PolymarketEndpoints {
+        gamma_http: base.clone(),
+        clob_http: base.clone(),
+        data_http: base,
+        clob_ws: SmolStr::new_static("ws://127.0.0.1:1/ws/market"),
+    });
+    let (ctx, _transport) = make_ctx(ReconnectPolicy::default());
+
+    let detail = adapter
+        .prediction_event(&ctx, event_ref("ev-rich"))
+        .await
+        .unwrap();
+    assert_eq!(detail.title.as_str(), "US Election 2028");
+    assert_eq!(
+        detail.description.as_deref(),
+        Some("Resolves based on official AP call.")
+    );
+    assert_eq!(
+        detail.resolution_source.as_deref(),
+        Some("https://apnews.com")
+    );
+    assert_eq!(detail.mutually_exclusive, Some(true));
+    assert_eq!(detail.volume, Some(Decimal::new(25000005, 1)));
+    assert_eq!(detail.volume_24h, Some(Decimal::new(12500025, 2)));
+    assert_eq!(detail.liquidity, Some(Decimal::new(42000075, 2)));
+    assert_eq!(detail.end_time, parse_iso_timestamp("2028-11-05T23:59:59Z"));
+    assert_eq!(detail.markets.len(), 4);
+
+    let m0 = &detail.markets[0];
+    assert!(m0.open);
+    assert_eq!(m0.status, PredictionMarketStatus::Open);
+    assert_eq!(m0.resolved_outcome, None);
+    assert_eq!(m0.condition_id.as_deref(), Some("0xcond_open"));
+    assert_eq!(m0.description.as_deref(), Some("Candidate A wins"));
+    assert_eq!(m0.volume, Some(Decimal::new(1_500_000, 0)));
+    assert_eq!(m0.volume_24h, Some(Decimal::new(750_005, 1)));
+    assert_eq!(m0.liquidity, Some(Decimal::new(210_000, 0)));
+    assert_eq!(m0.end_time, parse_iso_timestamp("2028-11-05T23:59:59Z"));
+    assert_eq!(m0.legs[0].probability, Some(Decimal::new(63, 2)));
+    assert_eq!(m0.legs[1].probability, Some(Decimal::new(37, 2)));
+
+    let m1 = &detail.markets[1];
+    assert!(!m1.open);
+    assert_eq!(m1.status, PredictionMarketStatus::Closed);
+    assert_eq!(m1.resolved_outcome, None);
+    assert_eq!(m1.description, None);
+    assert_eq!(m1.condition_id.as_deref(), Some("0xcond_closed"));
+    assert_eq!(m1.legs[0].probability, Some(Decimal::new(25, 2)));
+    assert_eq!(m1.legs[1].probability, Some(Decimal::new(75, 2)));
+
+    let m2 = &detail.markets[2];
+    assert!(!m2.open);
+    assert_eq!(m2.status, PredictionMarketStatus::Resolved);
+    assert_eq!(m2.resolved_outcome.as_deref(), Some("No"));
+    assert_eq!(m2.legs[0].probability, Some(Decimal::ZERO));
+    assert_eq!(m2.legs[1].probability, Some(Decimal::ONE));
+
+    let m3 = &detail.markets[3];
+    assert!(!m3.open);
+    assert_eq!(m3.status, PredictionMarketStatus::Resolved);
+    assert_eq!(m3.resolved_outcome, None);
+
+    assert!(matches!(
+        adapter
+            .prediction_event(&ctx, event_ref("ev-bad-prices"))
+            .await,
+        Err(MarketError::Protocol { .. })
+    ));
+}
+
+#[tokio::test]
+async fn data_api_prediction_trades_loopback_and_fault_matrix() {
+    let seen_queries: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_queries);
+    let handler: HttpHandler = Arc::new(move |path, query, _body| {
+        seen_clone.lock().push((path.clone(), query.clone()));
+        let q = query.as_deref().unwrap_or("");
+        match path.as_str() {
+            "/trades" if q.contains("asset=tok-ok") => (
+                StatusCode::OK,
+                r#"[
+                    {"asset":"tok-other","conditionId":"0xabc","price":0.9,"size":10,"side":"BUY","timestamp":1713398500,"transactionHash":"0xskip1"},
+                    {"asset_id":"tok-wrong","conditionId":"0xabc","price":0.9,"size":10,"side":"BUY","timestamp":1713398500,"transactionHash":"0xskip2"},
+                    {"asset":"tok-ok","conditionId":"0xother_cond","price":0.55,"size":"100","side":"BUY","timestamp":1713398400,"transactionHash":"0xtx1"},
+                    {"asset_id":"tok-ok","price":"0.60","size":"25.5","side":"sell","timestamp":"1713398450000","id":77},
+                    {"price":0.42,"size":10,"side":"BUY","timestamp":"2026-01-01T00:00:00Z"},
+                    {"asset":"tok-ok","price":"-0.1","size":5,"side":"BUY","timestamp":1713398410,"id":"bad-neg-price"},
+                    {"asset":"tok-ok","price":"0.5","size":"0","side":"BUY","timestamp":1713398410,"id":"bad-zero-size"},
+                    {"asset":"tok-ok","price":"0.5","size":"5","side":"HOLD","timestamp":1713398410,"id":"bad-side"},
+                    {"asset":"tok-ok","price":"0.5","size":"5","side":"BUY","timestamp":"bad-ts","id":"bad-ts"},
+                    {"asset":"tok-ok","price":"79228162514264337593543950335","size":"10","side":"BUY","timestamp":1713398410,"id":"overflow"}
+                ]"#
+                .to_owned(),
+            ),
+            "/trades" if q.contains("asset=tok-cid") => (
+                StatusCode::OK,
+                r#"[
+                    {"asset":"tok-cid","conditionId":"0xdeadbeef","price":0.75,"size":20,"side":"BUY","timestamp":1713398401,"transactionHash":"0xmatch"},
+                    {"asset":"tok-cid","conditionId":"0x00000000","price":0.25,"size":20,"side":"SELL","timestamp":1713398402,"transactionHash":"0xmismatch"}
+                ]"#
+                .to_owned(),
+            ),
+            "/trades" if q.contains("asset=tok-empty") => (StatusCode::OK, "[]".to_owned()),
+            "/trades" if q.contains("asset=tok-429") => {
+                (StatusCode::TOO_MANY_REQUESTS, String::new())
+            }
+            "/trades" if q.contains("asset=tok-500") => {
+                (StatusCode::INTERNAL_SERVER_ERROR, String::new())
+            }
+            "/trades" if q.contains("asset=tok-malformed") => {
+                (StatusCode::OK, "{broken".to_owned())
+            }
+            _ => (StatusCode::NOT_FOUND, String::new()),
+        }
+    });
+
+    let addr = spawn_http_server(handler).await;
+    let base = format_smolstr!("http://{addr}");
+    let adapter = PolymarketAdapter::with_endpoints(PolymarketEndpoints {
+        gamma_http: base.clone(),
+        clob_http: base.clone(),
+        data_http: base,
+        clob_ws: SmolStr::new_static("ws://127.0.0.1:1/ws/market"),
+    });
+    let (ctx, transport) = make_ctx(ReconnectPolicy::default());
+
+    let zero_limit = adapter
+        .prediction_trades(
+            &ctx,
+            event_ref("e1"),
+            Vec::new(),
+            leg_ref("e1", "m1", "tok-ok"),
+            0,
+        )
+        .await
+        .unwrap();
+    assert!(zero_limit.is_empty());
+    assert!(seen_queries.lock().is_empty());
+
+    let trades = adapter
+        .prediction_trades(
+            &ctx,
+            event_ref("e1"),
+            Vec::new(),
+            leg_ref("e1", "m1", "tok-ok"),
+            1000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(trades.len(), 3);
+    assert_eq!(
+        trades[0].timestamp,
+        parse_iso_timestamp("2026-01-01T00:00:00Z").unwrap()
+    );
+    assert_eq!(trades[0].side, TradeSide::Buy);
+    assert_eq!(trades[0].notional, Decimal::new(42, 1));
+    assert_eq!(
+        trades[0].trade_id.as_str(),
+        format!(
+            "tok-ok:{}:0.42:10",
+            parse_iso_timestamp("2026-01-01T00:00:00Z")
+                .unwrap()
+                .as_i64()
+        )
+    );
+    assert_eq!(trades[1].trade_id.as_str(), "77");
+    assert_eq!(trades[1].side, TradeSide::Sell);
+    assert_eq!(trades[1].price, Decimal::new(60, 2));
+    assert_eq!(trades[1].size, Decimal::new(255, 1));
+    assert_eq!(trades[1].notional, Decimal::new(1530, 2));
+    assert_eq!(
+        trades[1].timestamp,
+        UnixMillis::new(1_713_398_450_000).unwrap()
+    );
+    assert_eq!(trades[2].trade_id.as_str(), "0xtx1");
+    assert_eq!(trades[2].side, TradeSide::Buy);
+    assert_eq!(trades[2].notional, Decimal::new(55, 0));
+    assert_eq!(
+        trades[2].timestamp,
+        UnixMillis::new(1_713_398_400_000).unwrap()
+    );
+
+    assert!(
+        seen_queries
+            .lock()
+            .iter()
+            .any(|(p, q)| p == "/trades" && q.as_deref() == Some("asset=tok-ok&limit=500"))
+    );
+
+    let truncated = adapter
+        .prediction_trades(
+            &ctx,
+            event_ref("e1"),
+            Vec::new(),
+            leg_ref("e1", "m1", "tok-ok"),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(truncated.len(), 2);
+    assert_eq!(truncated[0].trade_id, trades[0].trade_id);
+    assert_eq!(truncated[1].trade_id, trades[1].trade_id);
+
+    let cid_matched = adapter
+        .prediction_trades(
+            &ctx,
+            event_ref("e1"),
+            Vec::new(),
+            leg_ref("e1", "0xDEADBEEF", "tok-cid"),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cid_matched.len(), 1);
+    assert_eq!(cid_matched[0].trade_id.as_str(), "0xmatch");
+
+    let empty = adapter
+        .prediction_trades(
+            &ctx,
+            event_ref("e1"),
+            Vec::new(),
+            leg_ref("e1", "m1", "tok-empty"),
+            20,
+        )
+        .await
+        .unwrap();
+    assert!(empty.is_empty());
+
+    assert_eq!(
+        adapter
+            .prediction_trades(
+                &ctx,
+                event_ref("e1"),
+                Vec::new(),
+                leg_ref("e1", "m1", "tok-429"),
+                20,
+            )
+            .await
+            .unwrap_err(),
+        MarketError::RateLimited
+    );
+    assert!(matches!(
+        adapter
+            .prediction_trades(
+                &ctx,
+                event_ref("e1"),
+                Vec::new(),
+                leg_ref("e1", "m1", "tok-500"),
+                20,
+            )
+            .await,
+        Err(MarketError::Network {
+            retryable: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        adapter
+            .prediction_trades(
+                &ctx,
+                event_ref("e1"),
+                Vec::new(),
+                leg_ref("e1", "m1", "tok-malformed"),
+                20,
+            )
+            .await,
+        Err(MarketError::Protocol { .. })
+    ));
+    assert!(matches!(
+        adapter
+            .prediction_trades(
+                &ctx,
+                event_ref("e1"),
+                Vec::new(),
+                leg_ref("e1", "m1", "  "),
+                20,
+            )
+            .await,
+        Err(MarketError::InvalidRequest { .. })
+    ));
+    assert!(matches!(
+        adapter
+            .prediction_trades(
+                &ctx,
+                PredictionEventRef {
+                    route: VenueRoute::new_static(VenueId::Binance, "spot"),
+                    event_id: SmolStr::new_static("e1"),
+                },
+                Vec::new(),
+                leg_ref("e1", "m1", "tok-ok"),
+                20,
+            )
+            .await,
+        Err(MarketError::InvalidRequest { .. })
+    ));
+
+    let bad_data = PolymarketAdapter::with_endpoints(PolymarketEndpoints {
+        gamma_http: SmolStr::new_static("://bad"),
+        clob_http: SmolStr::new_static("://bad"),
+        data_http: SmolStr::new_static("://bad"),
+        clob_ws: SmolStr::new_static("ws://127.0.0.1:1/ws/market"),
+    });
+    assert!(matches!(
+        bad_data
+            .prediction_trades(
+                &ctx,
+                event_ref("e1"),
+                Vec::new(),
+                leg_ref("e1", "m1", "tok-ok"),
+                10,
+            )
+            .await,
+        Err(MarketError::InvalidRequest { .. })
+    ));
+
+    transport.lifecycle().cancel();
+    assert_eq!(
+        adapter
+            .prediction_trades(
+                &ctx,
+                event_ref("e1"),
+                Vec::new(),
+                leg_ref("e1", "m1", "tok-ok"),
+                10,
+            )
+            .await
+            .unwrap_err(),
+        MarketError::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn ws_trades_decoder_bridge_loopback_and_connection_reuse() {
+    let leg = leg_ref("ev-t", "m-t", "tok-t");
+    let trade_batch = r#"[
+        {"event_type":"book","asset_id":"tok-t","timestamp":"1713398400000","bids":[],"asks":[]},
+        {"event_type":"last_trade_price","asset_id":"other","timestamp":"1713398400000","price":"0.55","size":"10","side":"BUY"},
+        {"event_type":"last_trade_price","asset_id":"tok-t","price":"0.55","size":"10","side":"BUY"},
+        {"event_type":"last_trade_price","asset_id":"tok-t","timestamp":"1713398400000","price":"-0.1","size":"10","side":"BUY"},
+        {"event_type":"last_trade_price","asset_id":"tok-t","timestamp":"1713398400000","price":"0.55","size":"0","side":"BUY"},
+        {"event_type":"last_trade_price","asset_id":"tok-t","timestamp":"1713398400000","price":"0.55","size":"10","side":"UNKNOWN"},
+        {"event_type":"last_trade_price","asset_id":"tok-t","timestamp":"1713398400000","price":"79228162514264337593543950335","size":"10","side":"BUY"},
+        {"event_type":"last_trade_price","asset_id":"tok-t","timestamp":"1713398401000","price":"0.55","size":"20","side":"BUY","transaction_hash":"0xhash1"},
+        {"event_type":"last_trade_price","asset_id":"tok-t","timestamp":"1713398402000","price":"0.45","size":"12.5","side":"sell"}
+    ]"#;
+    let decoded = decode_trade_updates(trade_batch, "tok-t", &leg);
+    assert_eq!(decoded.len(), 2);
+    assert_eq!(decoded[0].trade_id.as_str(), "0xhash1");
+    assert_eq!(decoded[0].leg, leg);
+    assert_eq!(decoded[0].price, Decimal::new(55, 2));
+    assert_eq!(decoded[0].size, Decimal::new(20, 0));
+    assert_eq!(decoded[0].notional, Decimal::new(11, 0));
+    assert_eq!(decoded[0].side, TradeSide::Buy);
+    assert_eq!(
+        decoded[0].timestamp,
+        UnixMillis::new(1_713_398_401_000).unwrap()
+    );
+    assert_eq!(
+        decoded[1].trade_id.as_str(),
+        "tok-t:1713398402000:0.45:12.5"
+    );
+    assert_eq!(decoded[1].side, TradeSide::Sell);
+    assert_eq!(decoded[1].notional, Decimal::new(5625, 3));
+
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let (raw_tx, raw_rx) = data_stream_channel(8);
+    let (out_tx, mut out_rx) = data_stream_channel(8);
+    let bridge = rt.spawn(drive_ws_bridge(
+        raw_rx,
+        WsStreamSink::Trades {
+            target_asset: SmolStr::new_static("tok-t"),
+            leg: leg.clone(),
+            producer: out_tx,
+        },
+    ));
+    raw_tx.set_state(StreamState::Live);
+    assert_eq!(
+        out_rx.recv().await,
+        Some(StreamEvent::Status(StreamState::Live))
+    );
+    let _ = raw_tx.try_push(WsMessage::Binary(Bytes::from_static(b"bin")));
+    let _ = raw_tx.try_push(WsMessage::Text(SmolStr::new_static("PONG")));
+    let _ = raw_tx.try_push(WsMessage::Text(SmolStr::new_static(
+        r#"{"event_type":"last_trade_price","asset_id":"tok-t","timestamp":"1713398403000","price":"0.62","size":"50","side":"BUY","transaction_hash":"0xbridge"}"#,
+    )));
+    match out_rx.recv().await {
+        Some(StreamEvent::Item(items)) => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].trade_id.as_str(), "0xbridge");
+            assert_eq!(items[0].notional, Decimal::new(31, 0));
+        }
+        other => panic!("unexpected trade bridge event: {other:?}"),
+    }
+    raw_tx.mark_gap();
+    assert_eq!(out_rx.recv().await, Some(StreamEvent::GapDetected));
+    raw_tx.close(StreamCloseReason::Protocol);
+    assert_eq!(
+        out_rx.recv().await,
+        Some(StreamEvent::Status(StreamState::Closed(
+            StreamCloseReason::Protocol
+        )))
+    );
+    bridge.await.unwrap();
+
+    let (raw_tx_cancel, raw_rx_cancel) = data_stream_channel(4);
+    let (out_tx_cancel, out_rx_cancel) = data_stream_channel(4);
+    let bridge_cancel = rt.spawn(drive_ws_bridge(
+        raw_rx_cancel,
+        WsStreamSink::Trades {
+            target_asset: SmolStr::new_static("tok-t"),
+            leg: leg.clone(),
+            producer: out_tx_cancel,
+        },
+    ));
+    out_rx_cancel.cancel();
+    bridge_cancel.await.unwrap();
+    drop(raw_tx_cancel);
+
+    let ws_state = Arc::new(WsServerState {
+        received_texts: Mutex::new(Vec::new()),
+        connections: AtomicU32::new(0),
+        drop_after_script: 0,
+        scripts_per_conn: vec![vec![
+            r#"{"event_type":"last_trade_price","asset_id":"tok-shared","timestamp":"1713398410000","price":"0.64","size":"150","side":"BUY","transaction_hash":"0xws1"}"#.to_owned(),
+        ]],
+    });
+    let ws_addr = spawn_ws_server(Arc::clone(&ws_state)).await;
+    let http_handler: HttpHandler = Arc::new(|path, _query, _body| match path.as_str() {
+        "/events/keyset" => (StatusCode::OK, r#"{"events":[]}"#.to_owned()),
+        _ => (StatusCode::NOT_FOUND, String::new()),
+    });
+    let http_addr = spawn_http_server(http_handler).await;
+
+    let adapter = Arc::new(PolymarketAdapter::with_endpoints(PolymarketEndpoints {
+        gamma_http: format_smolstr!("http://{http_addr}"),
+        clob_http: format_smolstr!("http://{http_addr}"),
+        data_http: format_smolstr!("http://{http_addr}"),
+        clob_ws: format_smolstr!("ws://{ws_addr}/ws/market"),
+    }));
+    let transport = Arc::new(TransportHub::new(TransportPolicy {
+        allow_plaintext: true,
+        ..TransportPolicy::default()
+    }));
+    let (_tx, venues_config) = watch::channel(Arc::new(VenuesSnapshot {
+        generation: 1,
+        longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
+        settings: VenueSettings::default(),
+    }));
+    let hub = MarketHub::new(
+        rt,
+        Arc::clone(&transport),
+        venues_config,
+        Arc::new(InMemorySecretStore::default()),
+        vec![adapter],
+        ReconnectPolicy::default(),
+    );
+    hub.load(VenueId::Polymarket).await.unwrap();
+
+    let shared_leg = leg_ref("ev-shared", "m-shared", "tok-shared");
+    let series_stream = hub
+        .subscribe_prediction_series(event_ref("ev-shared"), vec![shared_leg.clone()])
+        .await
+        .unwrap();
+    let book_stream = hub
+        .subscribe_prediction_order_book(event_ref("ev-shared"), Vec::new(), shared_leg.clone())
+        .await
+        .unwrap();
+    let mut trade_stream = hub
+        .subscribe_prediction_trades(event_ref("ev-shared"), Vec::new(), shared_leg.clone())
+        .await
+        .unwrap();
+
+    let mut saw_trade = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && !saw_trade {
+        if let Ok(Some(StreamEvent::Item(trades))) =
+            tokio::time::timeout(Duration::from_millis(250), trade_stream.recv()).await
+            && let Some(t) = trades.first()
+        {
+            assert_eq!(t.trade_id.as_str(), "0xws1");
+            assert_eq!(t.leg, shared_leg);
+            assert_eq!(t.price, Decimal::new(64, 2));
+            assert_eq!(t.size, Decimal::new(150, 0));
+            assert_eq!(t.notional, Decimal::new(96, 0));
+            assert_eq!(t.side, TradeSide::Buy);
+            saw_trade = true;
+        }
+    }
+    assert!(saw_trade);
+    assert_eq!(ws_state.connections.load(Ordering::SeqCst), 1);
+
+    drop(trade_stream);
+    drop(book_stream);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        !ws_state
+            .received_texts
+            .lock()
+            .iter()
+            .any(|m| m.contains(r#""operation":"unsubscribe""#))
+    );
+
+    drop(series_stream);
+    let unsub_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < unsub_deadline {
+        if ws_state
+            .received_texts
+            .lock()
+            .iter()
+            .any(|m| m.contains(r#""operation":"unsubscribe""#))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        ws_state
+            .received_texts
+            .lock()
+            .iter()
+            .any(|m| m.contains("tok-shared"))
+    );
+
+    assert!(matches!(
+        hub.subscribe_prediction_trades(
+            event_ref("ev-shared"),
+            Vec::new(),
+            leg_ref("ev-shared", "m", " ")
+        )
+        .await,
+        Err(MarketError::InvalidRequest { .. })
+    ));
+    let bad_ws_adapter = PolymarketAdapter::with_endpoints(PolymarketEndpoints {
+        gamma_http: format_smolstr!("http://{http_addr}"),
+        clob_http: format_smolstr!("http://{http_addr}"),
+        data_http: format_smolstr!("http://{http_addr}"),
+        clob_ws: SmolStr::new_static("://bad-ws"),
+    });
+    let (ctx, _) = make_ctx(ReconnectPolicy::default());
+    assert!(matches!(
+        bad_ws_adapter
+            .subscribe_prediction_trades(&ctx, event_ref("e"), Vec::new(), shared_leg)
+            .await,
+        Err(MarketError::InvalidRequest { .. })
+    ));
+
+    hub.disconnect(VenueId::Polymarket).await;
+    transport.lifecycle().cancel();
+}
+
+proptest! {
+    #[test]
+    fn prop_ws_trade_decoder_notional_and_arbitrary_invariants(
+        price_bps in -100i64..=10_000i64,
+        size_cents in -100i64..=100_000i64,
+        buy in any::<bool>(),
+        ts in 0i64..=4_000_000_000_000i64,
+        arbitrary in ".*",
+    ) {
+        let leg = leg_ref("e", "m", "tok1");
+        let _ = decode_trade_updates(&arbitrary, "tok1", &leg);
+
+        let price = Decimal::new(price_bps, 4);
+        let size = Decimal::new(size_cents, 2);
+        let side = if buy { "BUY" } else { "SELL" };
+        let payload = format!(
+            r#"{{"event_type":"last_trade_price","asset_id":"tok1","timestamp":"{ts}","price":"{price}","size":"{size}","side":"{side}","transaction_hash":"0xprop"}}"#
+        );
+        let decoded = decode_trade_updates(&payload, "tok1", &leg);
+        if !price.is_sign_negative() && size > Decimal::ZERO {
+            prop_assert_eq!(decoded.len(), 1);
+            prop_assert_eq!(decoded[0].notional, price * size);
+            prop_assert_eq!(decoded[0].side, if buy { TradeSide::Buy } else { TradeSide::Sell });
+            prop_assert_eq!(decoded[0].trade_id.as_str(), "0xprop");
+            prop_assert_eq!(decoded[0].timestamp, UnixMillis::new(ts).unwrap());
+        } else {
+            prop_assert!(decoded.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn gate2_probe_trades_timestamp_boundaries_uppercase_cid_and_ws_zero_price() {
+    let handler: HttpHandler = Arc::new(|path, query, _body| {
+        let q = query.as_deref().unwrap_or("");
+        match path.as_str() {
+            "/trades" if q.contains("asset=tok-edge") => (
+                StatusCode::OK,
+                r#"[
+                    {"asset":"tok-edge","conditionId":"0xdeadbeef","price":"0","size":"10","side":"BUY","timestamp":0,"transactionHash":"0xzero"},
+                    {"asset":"tok-edge","conditionId":"0xdeadbeef","price":"0.5","size":"2","side":"BUY","timestamp":-1,"transactionHash":"0xneg"},
+                    {"asset":"tok-edge","conditionId":"0xdeadbeef","price":"0.5","size":"2","side":"BUY","timestamp":99999999999,"transactionHash":"0xsecbound"},
+                    {"asset":"tok-edge","conditionId":"0xdeadbeef","price":"0.5","size":"2","side":"SELL","timestamp":100000000000,"transactionHash":"0xmsbound"},
+                    {"asset":"tok-edge","conditionId":"0xdeadbeef","price":"0.5","size":"2","side":"BUY","timestamp":"2026-01-01","transactionHash":"0xdateonly"},
+                    {"asset":"tok-edge","conditionId":"0x00000000","price":"0.9","size":"5","side":"BUY","timestamp":"2026-02-01T00:00:00Z","transactionHash":"0xwrongcid"}
+                ]"#
+                .to_owned(),
+            ),
+            _ => (StatusCode::NOT_FOUND, String::new()),
+        }
+    });
+    let addr = spawn_http_server(handler).await;
+    let base = format_smolstr!("http://{addr}");
+    let adapter = PolymarketAdapter::with_endpoints(PolymarketEndpoints {
+        gamma_http: base.clone(),
+        clob_http: base.clone(),
+        data_http: base,
+        clob_ws: SmolStr::new_static("ws://127.0.0.1:1/ws/market"),
+    });
+    let (ctx, transport) = make_ctx(ReconnectPolicy::default());
+
+    let trades = adapter
+        .prediction_trades(
+            &ctx,
+            event_ref("e1"),
+            Vec::new(),
+            leg_ref("e1", "0XDEADBEEF", "tok-edge"),
+            50,
+        )
+        .await
+        .unwrap();
+    assert!(!trades.iter().any(|t| t.trade_id.as_str() == "0xneg"));
+    assert!(
+        !trades.iter().any(|t| t.trade_id.as_str() == "0xwrongcid"),
+        "uppercase 0X condition_id should still filter mismatching conditionId"
+    );
+    assert!(
+        trades
+            .iter()
+            .any(|t| t.trade_id.as_str() == "0xzero" && t.notional == Decimal::ZERO)
+    );
+    assert!(
+        trades
+            .iter()
+            .any(|t| t.trade_id.as_str() == "0xsecbound"
+                && t.timestamp.as_i64() == 99_999_999_999_000)
+    );
+    assert!(
+        trades
+            .iter()
+            .any(|t| t.trade_id.as_str() == "0xmsbound" && t.timestamp.as_i64() == 100_000_000_000)
+    );
+    assert!(trades.iter().any(|t| t.trade_id.as_str() == "0xdateonly"));
+
+    let leg = leg_ref("e1", "m1", "tok-ws");
+    let ws_zero = r#"{"event_type":"last_trade_price","asset_id":"tok-ws","timestamp":"1713398400000","price":"0","size":"10","side":"BUY","transactionHash":"0xcamel"}"#;
+    let decoded = decode_trade_updates(ws_zero, "tok-ws", &leg);
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0].trade_id.as_str(), "0xcamel");
+    assert_eq!(decoded[0].notional, Decimal::ZERO);
     transport.lifecycle().cancel();
 }

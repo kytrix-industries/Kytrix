@@ -28,7 +28,7 @@ use ui::{
 use widget::pane::chrome::venue_brand_icon;
 
 use crate::app::services::{
-    ROUTE_BINANCE, ROUTE_HYPERLIQUID, ROUTE_LONGBRIDGE, ROUTE_OKX, ROUTE_POLYMARKET,
+    ROUTE_BINANCE, ROUTE_HYPERLIQUID, ROUTE_KALSHI, ROUTE_LONGBRIDGE, ROUTE_OKX, ROUTE_POLYMARKET,
     venue_display_name,
 };
 
@@ -47,6 +47,7 @@ pub const fn venue_route_key(venue: VenueId) -> &'static str {
         VenueId::Hyperliquid => ROUTE_HYPERLIQUID,
         VenueId::Longbridge => ROUTE_LONGBRIDGE,
         VenueId::Polymarket => ROUTE_POLYMARKET,
+        VenueId::Kalshi => ROUTE_KALSHI,
     }
 }
 

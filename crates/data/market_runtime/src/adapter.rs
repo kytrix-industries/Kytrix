@@ -24,7 +24,7 @@ use market_model::{
     prediction::{
         PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
         PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
-        PredictionSeries,
+        PredictionSeries, PredictionTrade,
     },
     venue::{ScopeDescriptor, VenueId, VenueRoute},
 };
@@ -232,6 +232,23 @@ pub trait PredictionAdapter: Send + Sync {
         legs: Vec<PredictionLegRef>,
         leg: PredictionLegRef,
     ) -> BoxFuture<'a, Result<DataStream<Vec<PredictionOrderBookUpdate>>, MarketError>>;
+
+    fn prediction_trades<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<PredictionTrade>, MarketError>>;
+
+    fn subscribe_prediction_trades<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'a, Result<DataStream<Vec<PredictionTrade>>, MarketError>>;
 }
 
 pub trait HyperliquidWalletAdapter: Send + Sync {

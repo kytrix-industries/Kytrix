@@ -103,9 +103,9 @@ fn catalogue_registers_all_23_active_widgets_and_matches_crates_on_disk() {
         registered_crates.insert(crate_name);
     }
 
-    assert_eq!(tabbed_count, 8);
+    assert_eq!(tabbed_count, 9);
     assert_eq!(publish_only_count, 1);
-    assert_eq!(none_count, 14);
+    assert_eq!(none_count, 13);
     assert_eq!(registered_crates.len(), 19);
 
     assert_eq!(registry.by_category(WidgetCategory::Market).len(), 6);
@@ -319,7 +319,6 @@ fn plain_widgets_omit_default_chrome_title_and_split_headers_preserve_left_right
         "kytrix.market_indices",
         "kytrix.shipping_chokepoints",
         "kytrix.volume_heatmap",
-        "kytrix.prediction_market",
     ];
     let plain_entries: Vec<(WidgetId, &'static str)> = build_registry()
         .expect("catalogue")
@@ -330,7 +329,7 @@ fn plain_widgets_omit_default_chrome_title_and_split_headers_preserve_left_right
             (desc.id.clone(), desc.display_name_key)
         })
         .collect();
-    assert_eq!(plain_entries.len(), 14);
+    assert_eq!(plain_entries.len(), 13);
 
     let collect_subtree_texts = |w: &ui::app::Window, root: ui::tree::NodeId| -> Vec<String> {
         let mut out = Vec::new();
@@ -732,5 +731,5 @@ fn alerting_widgets_expose_expected_sound_cues_with_valid_presets_and_translatio
             }
         }
     }
-    assert_eq!(cue_count, 11);
+    assert_eq!(cue_count, 12);
 }

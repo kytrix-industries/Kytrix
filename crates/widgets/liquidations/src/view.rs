@@ -4824,6 +4824,7 @@ const fn hover_card_venue_index(venue: VenueId) -> usize {
         VenueId::Hyperliquid => 2,
         VenueId::Longbridge => 3,
         VenueId::Polymarket => 4,
+        VenueId::Kalshi => 5,
     }
 }
 

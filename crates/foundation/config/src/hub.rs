@@ -27,6 +27,7 @@ pub struct VenuesSnapshot {
     pub settings: VenueSettings,
     pub generation: u64,
     pub longbridge_credentials_generation: u64,
+    pub kalshi_credentials_generation: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -45,6 +46,7 @@ struct HubWriteState {
     network_generation: u64,
     venues_generation: u64,
     longbridge_credentials_generation: u64,
+    kalshi_credentials_generation: u64,
     pinned_markets_generation: u64,
     audio_generation: u64,
 }
@@ -78,6 +80,7 @@ impl ConfigHub {
             settings: shared.venues.clone(),
             generation: 1,
             longbridge_credentials_generation: 1,
+            kalshi_credentials_generation: 1,
         });
         let initial_pinned_markets = Arc::new(PinnedMarketsSnapshot {
             mics: Arc::from(shared.pinned_markets.as_slice()),
@@ -101,6 +104,7 @@ impl ConfigHub {
                 network_generation: 1,
                 venues_generation: 1,
                 longbridge_credentials_generation: 1,
+                kalshi_credentials_generation: 1,
                 pinned_markets_generation: 1,
                 audio_generation: 1,
             }),
@@ -160,10 +164,14 @@ impl ConfigHub {
             {
                 state.longbridge_credentials_generation += 1;
             }
+            if next.venues.kalshi_has_credentials != previous.venues.kalshi_has_credentials {
+                state.kalshi_credentials_generation += 1;
+            }
             let snapshot = Arc::new(VenuesSnapshot {
                 settings: next.venues.clone(),
                 generation: state.venues_generation,
                 longbridge_credentials_generation: state.longbridge_credentials_generation,
+                kalshi_credentials_generation: state.kalshi_credentials_generation,
             });
             let _ = self.venues_tx.send(snapshot);
         }
@@ -198,9 +206,25 @@ impl ConfigHub {
             settings: current.venues.clone(),
             generation: state.venues_generation,
             longbridge_credentials_generation: state.longbridge_credentials_generation,
+            kalshi_credentials_generation: state.kalshi_credentials_generation,
         });
         let _ = self.venues_tx.send(snapshot);
         state.longbridge_credentials_generation
+    }
+
+    pub fn bump_kalshi_credentials(&self) -> u64 {
+        let mut state = self.write_state.lock();
+        state.venues_generation += 1;
+        state.kalshi_credentials_generation += 1;
+        let current = self.current.load();
+        let snapshot = Arc::new(VenuesSnapshot {
+            settings: current.venues.clone(),
+            generation: state.venues_generation,
+            longbridge_credentials_generation: state.longbridge_credentials_generation,
+            kalshi_credentials_generation: state.kalshi_credentials_generation,
+        });
+        let _ = self.venues_tx.send(snapshot);
+        state.kalshi_credentials_generation
     }
 
     pub fn bump_network_secrets(&self) -> u64 {

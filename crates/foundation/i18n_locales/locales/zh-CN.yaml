@@ -1477,16 +1477,40 @@ widget:
     taker_pressure: 主动买卖成交占比
     whale_badge: 大单
   prediction_market:
+    ai_error: 翻译失败
+    ai_model_unset: 请先在设置 > AI 中选择翻译模型
+    ai_show_original: 原文
+    ai_translate: 翻译
+    ai_translating: 翻译中…
+    ai_unavailable: 本地翻译不可用
+    all_groups: 全部分类
+    area_fill: 面积填充
+    back_to_compare: 返回对比
+    back_to_latest: 回到最新
+    binary_both: 是 + 否
+    binary_no: 否
+    binary_yes: 是
     book:
-      last: '最新: %{price}'
-      price: 价格
-      price_grouping: 价格档位
-      resize: 调整订单簿高度
-      shares: 份额
       spread: '价差: %{spread}'
-      timed_out: 订单簿请求超时
-      title: 订单簿
-      total: 总额
+    book_all: 买卖盘
+    book_asks: 卖盘
+    book_bids: 买盘
+    book_imbalance: 盘口失衡度
+    book_no_book: 该市场暂无订单簿
+    book_price: 价格
+    book_retry: 重试
+    book_size: 数量
+    book_slippage: 滑点
+    book_total: 累计
+    book_vwap: 均价
+    chart_options: 图表选项
+    condition_id: 条件 ID
+    countdown_ended: 已截止
+    cue:
+      whale_trade: 预测市场大单
+    curve_linear: 折线
+    curve_step: 阶梯
+    curve_style: 曲线样式
     date:
       am: 上午
       clock: '%{hour24}:%{minute}'
@@ -1494,6 +1518,19 @@ widget:
       hover: '%{month}%{day}日 %{time}'
       month_year: '%{year}年%{month}'
       pm: 下午
+    depth_avg_price: 平均价格
+    depth_cumulative: 累计深度
+    depth_shares: 份额
+    depth_usdc: USDC
+    dock_bottom: 停靠底部
+    dock_right: 停靠右侧
+    drilldown: 查看明细
+    event_id: 事件 ID
+    event_load_failed: 加载预测事件失败
+    liquidity: 流动性
+    loading_event: 正在加载预测事件…
+    loading_series: 正在加载概率历史…
+    midline_50: 50% 中线
     month:
       april: 4月
       august: 8月
@@ -1508,6 +1545,20 @@ widget:
       october: 10月
       september: 9月
     more_lines: 还有 %{count} 条
+    no_outcomes: 该事件暂无可交易结果
+    no_rules: 暂无结算规则说明。
+    no_series_data: 暂无概率历史数据
+    outcomes_bind: 在副面板查看
+    outcomes_change: 24h 变化
+    outcomes_drilldown: 查看 Yes/No
+    outcomes_liquidity: 流动性
+    outcomes_max_curves_notice: 图表最多同时显示 12 条结果曲线
+    outcomes_name: 结果
+    outcomes_prob: 概率
+    outcomes_status: 状态
+    outcomes_volume: 成交量
+    overround_sum: 概率和 Σ
+    overround_tooltip: 互斥结果隐含概率之和（100% 表示理论无溢价）。
     range:
       all: ALL
       day_1: 1D
@@ -1515,11 +1566,56 @@ widget:
       hour_6: 6H
       month_1: 1M
       week_1: 1W
+    range_ruler: 区间测距尺
+    reset_zoom: 重置缩放
+    resolution_source: 结算来源
+    resolved_outcome: 结算结果
+    retry: 重试
+    rules_button: 规则
+    rules_title: 市场规则与详情
+    scale_auto: 自动
+    scale_full: 0–100%
+    scale_label: 纵轴刻度
+    scale_logit: Logit
     select_event: 选择预测事件
     select_event_prompt: <p align="center">请选择一个预测事件</p>
     select_market: 选择市场
     select_market_group: 选择市场分类
+    series_load_failed: 加载概率历史失败
+    spread_guides: 买卖价差参考线
+    status_closed: 已封盘
+    status_open: 进行中
+    status_resolved: 已结算
+    sub_panel_collapse: 收起副面板
+    sub_panel_expand: 展开副面板
+    tab_book: 订单簿
+    tab_depth: 深度图
+    tab_outcomes: 全部结果
+    tab_trades: 成交
     timeframe: 预测市场时间范围
+    trades_buy: 买入
+    trades_empty: 暂无近期成交
+    trades_min_filter: 最小金额
+    trades_net_flow: 净流向
+    trades_notional: 成交额
+    trades_price: 价格
+    trades_sell: 卖出
+    trades_side: 方向
+    trades_size: 数量
+    trades_time: 时间
+    trades_whale: 大单
+    trades_whale_sound: 大单成交提示音
+    unit_american: US
+    unit_american_name: 美式赔率 (US)
+    unit_cents: "¢"
+    unit_cents_name: 价格 (¢)
+    unit_decimal: "x"
+    unit_decimal_name: 小数赔率 (x)
+    unit_label: 赔率单位
+    unit_percent: "%"
+    unit_percent_name: 概率 (%)
+    volume: 总成交
+    volume_24h: 24h 成交
   descriptions:
     candlestick: 多资产、跨市场覆盖的强大图表
     crypto_etf: BTC/ETH/SOL/HYPE 现货 ETF 的每日净流向
@@ -1535,7 +1631,7 @@ widget:
     open_interest: 永续合约持仓量（基础资产与计价资产）
     order_book: 实时市场挂单数据
     pentagon_pizza_index: 五角大楼附近6家知名披萨店的订购趋势
-    prediction_market: Polymarket 与 Hyperliquid 的预测市场行情数据
+    prediction_market: Polymarket、Kalshi 与 Hyperliquid 的预测市场行情数据
     shipping_chokepoints: 战略航运咽喉要道的实时 AIS 船舶位置
     solana_wallet: 监控 Solana 钱包活动
     taker_volume: 永续合约主动买入与卖出量
@@ -2099,6 +2195,14 @@ settings_ui:
     http_api_endpoint: HTTP API 接入点
     http_api_endpoint_description: HTTP API 使用的接入点
     hyperliquid_credentials_title: Hyperliquid交易凭据
+    kalshi_clear: 清除
+    kalshi_clear_confirm_body: 确定清除已保存的 Kalshi API 凭据吗？在重新配置前，Kalshi 市场数据将无法加载。
+    kalshi_clear_confirm_title: 清除 Kalshi 凭据
+    kalshi_configure: 配置
+    kalshi_credentials_title: Kalshi API 凭据
+    kalshi_description: 用于 Kalshi 预测市场接口鉴权的 API Key ID 与 RSA 私钥。
+    kalshi_edit: 编辑
+    kalshi_title: Kalshi API 凭据
     longbridge_credentials_title: 长桥交易凭据
     main_account_address: 主账户地址
     main_account_address_required: 请输入主账户地址
@@ -2141,6 +2245,7 @@ settings_ui:
     inherit: 跟随默认代理
     invalid_address: 请输入主机名或 IP 地址
     invalid_port: 端口必须是 1 到 65535 之间的整数
+    kalshi_description: 所有 Kalshi API 进行网络活动时的代理设置
     kytrix_cloud: 账户与云服务
     kytrix_cloud_description: 有关 Kytrix 账户与云服务的 API 进行网络活动时的代理设置
     kytrix_section: Kytrix
@@ -2203,6 +2308,7 @@ startup:
 venue:
   binance: 币安
   hyperliquid: Hyperliquid
+  kalshi: Kalshi
   longbridge: 长桥
   okx: 欧易
   polymarket: Polymarket
@@ -2370,7 +2476,18 @@ shell:
     status_failed: 连接失败
     title: 连接中心
   credentials:
+    import_pem: 导入 .pem
+    import_pem_failed: 导入 .pem 文件失败
+    invalid_pem: 无效的 RSA 私钥 PEM
+    kalshi_subtitle: 请输入 Kalshi API Key ID 与 RSA 私钥（PEM 格式）。
+    kalshi_title: Kalshi API 凭据
+    key_id: API Key ID
+    key_id_placeholder: 请输入 API Key ID
+    key_id_required: 请输入 API Key ID
     longbridge_title: 长桥 API 凭据
+    paste_pem_placeholder: 粘贴 RSA 私钥 PEM 内容或导入 .pem 文件
+    rsa_private_key: RSA 私钥（PEM）
+    rsa_private_key_required: 请输入或导入 RSA 私钥
     save_and_connect: 保存并连接
   selector:
     all_disconnected_hint: 请在左侧选择数据源并连接。

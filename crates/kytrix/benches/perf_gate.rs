@@ -43,7 +43,7 @@ use jiff::{Timestamp, tz::TimeZone};
 use kytrix::{
     app::{
         ai_runtime::SwappableLocalTranslator,
-        services::{ROUTE_BINANCE, ShellServices},
+        services::{FilePicker, ROUTE_BINANCE, ShellServices},
         shell::ShellApp,
     },
     chrome::statusbar::{STATUSBAR_HEIGHT, StatusBar, StatusBarSources},
@@ -86,6 +86,7 @@ use market_runtime::{
 };
 use parking_lot::Mutex;
 use platform_audio::api::NullAudioBackend;
+use platform_desktop_window::file_dialog::OpenFileDialogSpec;
 use semver::Version;
 use smol_str::{SmolStr, format_smolstr};
 use tempfile::TempDir;
@@ -297,6 +298,17 @@ impl InstallerBackend for StubInstallerBackend {
 
     fn install(&self, _installer_path: &Path, _format: ReleaseFormat) -> Result<(), InstallError> {
         Ok(())
+    }
+}
+
+struct StubFilePicker;
+
+impl FilePicker for StubFilePicker {
+    fn pick_open_file(
+        &self,
+        _spec: OpenFileDialogSpec,
+    ) -> BoxFuture<'_, Option<std::path::PathBuf>> {
+        Box::pin(async { None })
     }
 }
 
@@ -855,6 +867,7 @@ impl BenchShell {
             updater,
             ai_translator,
             audio,
+            file_picker: Arc::new(StubFilePicker),
             market_ws_metrics,
             kytrix_ws_metrics,
         };
@@ -1620,6 +1633,7 @@ fn main() {
         settings: VenueSettings::default(),
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
     }));
     let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
     let (bn_scopes, bn_listings) =

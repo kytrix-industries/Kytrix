@@ -37,7 +37,7 @@ use market_model::{
     market::{Adjustment, CandleQuery, PositionSide, TimeFrame, TradeSide},
     prediction::{
         PredictionEventRef, PredictionEventsQuery, PredictionLegRef, PredictionMarketRef,
-        PredictionOrderBookUpdate, PredictionRange,
+        PredictionMarketStatus, PredictionOrderBookUpdate, PredictionRange,
     },
     venue::{CapabilityId, HYPERLIQUID_CORE_PERP, HYPERLIQUID_CORE_SPOT, VenueId, VenueRoute},
 };
@@ -73,10 +73,11 @@ use crate::{
     },
     client::{map_transport_error, register_ws_sub},
     config::{
-        DEFAULT_HTTP_URL, DEFAULT_WS_URL, HYPERLIQUID_MAX_FILLS_WINDOW_MS,
-        HYPERLIQUID_MAX_ORDER_BOOK_DEPTH, HYPERLIQUID_OUTCOME_CORE, HyperliquidEndpoints,
-        RateLimitConfig, is_valid_outcome_venue_name, is_valid_perp_dex_name, parse_route,
-        timeframe_step_ms, timeframe_to_hl,
+        DEFAULT_HTTP_URL, DEFAULT_WS_URL, HL_OUTCOME_CAPS, HL_PERP_CAPS,
+        HYPERLIQUID_MAX_FILLS_WINDOW_MS, HYPERLIQUID_MAX_ORDER_BOOK_DEPTH,
+        HYPERLIQUID_OUTCOME_CORE, HyperliquidEndpoints, RateLimitConfig,
+        is_valid_outcome_venue_name, is_valid_perp_dex_name, parse_route, timeframe_step_ms,
+        timeframe_to_hl,
     },
     rate_limit::RateLimiter,
     wallet::{advance_cursor, parse_fill_direction, resolve_dex_coin},
@@ -101,6 +102,7 @@ fn build_venue_ctx(reconnect: ReconnectPolicy) -> VenueContext {
         settings: VenueSettings::default(),
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
     }));
     VenueContext {
         runtime,
@@ -460,6 +462,13 @@ fn config_and_route_capabilities() {
     let outcome_venue = VenueRoute::new_static(VenueId::Hyperliquid, "outcome-venue/out");
     let bad_venue = VenueRoute::new_static(VenueId::Binance, "spot");
     let bad_scope = VenueRoute::new_static(VenueId::Hyperliquid, "perp-dex/INVALID");
+
+    assert!(HL_PERP_CAPS.contains(CapabilityId::PredictionEvents));
+    assert!(HL_PERP_CAPS.contains(CapabilityId::PredictionOrderBook));
+    assert!(HL_PERP_CAPS.contains(CapabilityId::PredictionTrades));
+    assert!(HL_OUTCOME_CAPS.contains(CapabilityId::PredictionEvents));
+    assert!(HL_OUTCOME_CAPS.contains(CapabilityId::PredictionOrderBook));
+    assert!(HL_OUTCOME_CAPS.contains(CapabilityId::PredictionTrades));
 
     assert_eq!(adapter.supported_timeframes(&core_perp).unwrap().len(), 14);
     assert_eq!(
@@ -1300,6 +1309,82 @@ async fn catalog_stage_and_endpoint_error_propagation() {
             .await
             .is_err()
     );
+    let bad_route_leg = PredictionLegRef {
+        market: PredictionMarketRef {
+            event: bad_event.clone(),
+            market_id: SmolStr::new_static("30011"),
+        },
+        leg_id: SmolStr::new_static("300110"),
+    };
+    assert!(
+        adapter
+            .prediction_trades(
+                &ctx,
+                bad_event.clone(),
+                vec![ok_leg.clone()],
+                ok_leg.clone(),
+                10,
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        adapter
+            .prediction_trades(
+                &ctx,
+                ok_event.clone(),
+                vec![bad_route_leg.clone()],
+                bad_route_leg.clone(),
+                10,
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        adapter
+            .prediction_trades(
+                &ctx,
+                ok_event.clone(),
+                vec![bad_leg.clone()],
+                bad_leg.clone(),
+                10,
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        adapter
+            .subscribe_prediction_trades(
+                &ctx,
+                bad_event.clone(),
+                vec![ok_leg.clone()],
+                ok_leg.clone(),
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        adapter
+            .subscribe_prediction_trades(
+                &ctx,
+                ok_event.clone(),
+                vec![bad_route_leg.clone()],
+                bad_route_leg,
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        adapter
+            .subscribe_prediction_trades(
+                &ctx,
+                ok_event.clone(),
+                vec![bad_leg.clone()],
+                bad_leg.clone(),
+            )
+            .await
+            .is_err()
+    );
 
     assert!(
         adapter
@@ -1387,7 +1472,7 @@ async fn catalog_stage_and_endpoint_error_propagation() {
                 .is_err()
         );
     }
-    for stage in ["outcomeMeta", "outcomeTemplates"] {
+    for stage in ["outcomeMeta", "outcomeTemplates", "spotMetaAndAssetCtxs"] {
         *fail_stage.lock() = SmolStr::new_static(stage);
         assert!(
             adapter
@@ -1434,6 +1519,18 @@ async fn catalog_stage_and_endpoint_error_propagation() {
     assert!(
         adapter
             .prediction_order_book(&ctx, ok_event.clone(), vec![ok_leg.clone()], ok_leg.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        adapter
+            .prediction_trades(
+                &ctx,
+                ok_event.clone(),
+                vec![ok_leg.clone()],
+                ok_leg.clone(),
+                10
+            )
             .await
             .is_err()
     );
@@ -1611,6 +1708,36 @@ async fn catalog_market_feed_and_prediction_rest_end_to_end() {
         .await
         .unwrap();
     assert_eq!(loaded.scopes.len(), 5);
+    let perp_scope = loaded
+        .scopes
+        .iter()
+        .find(|s| s.route.scope.as_str() == HYPERLIQUID_CORE_PERP)
+        .unwrap();
+    assert!(
+        perp_scope
+            .capabilities
+            .contains(CapabilityId::PredictionOrderBook)
+    );
+    assert!(
+        perp_scope
+            .capabilities
+            .contains(CapabilityId::PredictionTrades)
+    );
+    let outcome_scope = loaded
+        .scopes
+        .iter()
+        .find(|s| s.route.scope.as_str() == HYPERLIQUID_OUTCOME_CORE)
+        .unwrap();
+    assert!(
+        outcome_scope
+            .capabilities
+            .contains(CapabilityId::PredictionOrderBook)
+    );
+    assert!(
+        outcome_scope
+            .capabilities
+            .contains(CapabilityId::PredictionTrades)
+    );
     assert!(loaded.listings.iter().any(|l| {
         l.key.route.scope.as_str() == HYPERLIQUID_CORE_SPOT
             && l.key.symbol.as_str() == "HYPE/USDC"
@@ -1975,7 +2102,33 @@ async fn catalog_market_feed_and_prediction_rest_end_to_end() {
     let q_detail = adapter.prediction_event(&ctx, q_ref).await.unwrap();
     assert_eq!(q_detail.markets.len(), 3);
     assert!(q_detail.markets[0].open);
+    assert_eq!(q_detail.markets[0].status, PredictionMarketStatus::Open);
+    assert_eq!(q_detail.markets[0].resolved_outcome, None);
+    assert_eq!(
+        q_detail.markets[0].legs[0].probability,
+        Some(Decimal::new(45, 2))
+    );
+    assert_eq!(q_detail.markets[0].volume, Some(Decimal::new(1500, 0)));
+    assert_eq!(q_detail.markets[0].volume_24h, Some(Decimal::new(1500, 0)));
+    assert_eq!(
+        q_detail.markets[0].description.as_deref(),
+        Some("venueNote:group")
+    );
+    assert_eq!(
+        q_detail.markets[0].end_time,
+        parse_compact_utc("20261120-1830")
+    );
     assert!(!q_detail.markets[1].open);
+    assert_eq!(q_detail.markets[1].status, PredictionMarketStatus::Resolved);
+    assert_eq!(q_detail.markets[1].resolved_outcome, None);
+    assert_eq!(
+        q_detail.description.as_deref(),
+        Some("competition:UEFA|expiry:20261120-1830")
+    );
+    assert_eq!(q_detail.end_time, parse_compact_utc("20261120-1830"));
+    assert_eq!(q_detail.volume, Some(Decimal::new(1500, 0)));
+    assert_eq!(q_detail.volume_24h, Some(Decimal::new(1500, 0)));
+    assert_eq!(q_detail.liquidity, None);
 
     let q2_ref = PredictionEventRef {
         route: VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_OUTCOME_CORE),
@@ -1983,6 +2136,8 @@ async fn catalog_market_feed_and_prediction_rest_end_to_end() {
     };
     let q2_detail = adapter.prediction_event(&ctx, q2_ref).await.unwrap();
     assert_eq!(q2_detail.markets.len(), 1);
+    assert_eq!(q2_detail.volume, None);
+    assert_eq!(q2_detail.end_time, parse_compact_utc("20261201-1200"));
 
     let o_ref = PredictionEventRef {
         route: VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_OUTCOME_CORE),
@@ -1991,6 +2146,30 @@ async fn catalog_market_feed_and_prediction_rest_end_to_end() {
     let o_detail = adapter.prediction_event(&ctx, o_ref.clone()).await.unwrap();
     assert_eq!(o_detail.markets.len(), 1);
     assert_eq!(o_detail.markets[0].legs[0].leg.leg_id.as_str(), "300110");
+    assert_eq!(
+        o_detail.markets[0].legs[0].probability,
+        Some(Decimal::new(62, 2))
+    );
+    assert_eq!(
+        o_detail.markets[0].legs[1].probability,
+        Some(Decimal::new(39, 2))
+    );
+    assert_eq!(o_detail.markets[0].status, PredictionMarketStatus::Open);
+    assert_eq!(o_detail.markets[0].volume, Some(Decimal::new(10000, 0)));
+    assert_eq!(o_detail.markets[0].volume_24h, Some(Decimal::new(10000, 0)));
+    assert_eq!(o_detail.markets[0].liquidity, None);
+    assert_eq!(
+        o_detail.markets[0].end_time,
+        parse_compact_utc("20261110-0600")
+    );
+    assert_eq!(
+        o_detail.markets[0].description.as_deref(),
+        Some("class:priceBinary|underlying:BTC|expiry:20261110-0600|targetPrice:74456")
+    );
+    assert_eq!(o_detail.volume, Some(Decimal::new(10000, 0)));
+    assert_eq!(o_detail.volume_24h, Some(Decimal::new(10000, 0)));
+    assert_eq!(o_detail.end_time, parse_compact_utc("20261110-0600"));
+    assert_eq!(o_detail.description, o_detail.markets[0].description);
 
     for bad_id in ["q:bad", "q:9999", "o:bad", "o:9999", "x:1"] {
         assert!(
@@ -2039,11 +2218,51 @@ async fn catalog_market_feed_and_prediction_rest_end_to_end() {
     );
 
     let pred_ob = adapter
-        .prediction_order_book(&ctx, o_ref, vec![leg_ref.clone()], leg_ref)
+        .prediction_order_book(&ctx, o_ref.clone(), vec![leg_ref.clone()], leg_ref.clone())
         .await
         .unwrap();
     assert_eq!(pred_ob.tick_size, Decimal::new(1, 4));
     assert_eq!(pred_ob.bids.len(), 2);
+
+    assert!(
+        adapter
+            .prediction_trades(
+                &ctx,
+                o_ref.clone(),
+                vec![leg_ref.clone()],
+                leg_ref.clone(),
+                0
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let pred_trades_one = adapter
+        .prediction_trades(
+            &ctx,
+            o_ref.clone(),
+            vec![leg_ref.clone()],
+            leg_ref.clone(),
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pred_trades_one.len(), 1);
+    assert_eq!(pred_trades_one[0].trade_id.as_str(), "101");
+    assert_eq!(pred_trades_one[0].leg, leg_ref);
+    assert_eq!(pred_trades_one[0].side, TradeSide::Buy);
+    assert_eq!(pred_trades_one[0].price, Decimal::new(1002, 1));
+    assert_eq!(pred_trades_one[0].size, Decimal::new(15, 1));
+    assert_eq!(pred_trades_one[0].notional, Decimal::new(15030, 2));
+
+    let pred_trades = adapter
+        .prediction_trades(&ctx, o_ref, vec![leg_ref.clone()], leg_ref, 10)
+        .await
+        .unwrap();
+    assert_eq!(pred_trades.len(), 2);
+    assert_eq!(pred_trades[1].trade_id.as_str(), "102");
+    assert_eq!(pred_trades[1].side, TradeSide::Sell);
+    assert_eq!(pred_trades[1].notional, Decimal::new(2002, 1));
 }
 
 #[tokio::test]
@@ -2619,7 +2838,16 @@ async fn websocket_streams_heartbeat_fast_ctxs_tristate_and_gap_clear() {
         .await
         .unwrap();
     let mut pred_ob_s = adapter
-        .subscribe_prediction_order_book(&ctx, pred_event, vec![pred_leg.clone()], pred_leg)
+        .subscribe_prediction_order_book(
+            &ctx,
+            pred_event.clone(),
+            vec![pred_leg.clone()],
+            pred_leg.clone(),
+        )
+        .await
+        .unwrap();
+    let mut pred_trades_s = adapter
+        .subscribe_prediction_trades(&ctx, pred_event, vec![pred_leg.clone()], pred_leg.clone())
         .await
         .unwrap();
     let mut fills_s = adapter
@@ -2770,6 +2998,44 @@ async fn websocket_streams_heartbeat_fast_ctxs_tristate_and_gap_clear() {
     ));
     let pob = next_item(&mut pred_ob_s).await;
     assert!(matches!(pob[0], PredictionOrderBookUpdate::Replace { .. }));
+
+    let _ = ws.tx.send(MockWsCmd::Text(
+        serde_json::json!({
+            "channel": "trades",
+            "data": [
+                { "coin": "#999990", "side": "B", "px": "0.50", "sz": "10", "time": 1_700_000_000_550i64, "tid": 800 }
+            ]
+        })
+        .to_string(),
+    ));
+    let _ = ws.tx.send(MockWsCmd::Text(
+        serde_json::json!({
+            "channel": "trades",
+            "data": [
+                { "coin": "#999990", "side": "A", "px": "0.51", "sz": "5", "time": 1_700_000_000_560i64, "tid": 801 },
+                { "coin": "#300110", "side": "B", "px": "0.65", "sz": "20", "time": 1_700_000_000_600i64, "tid": 802 },
+                { "coin": "#300110", "side": "A", "px": "0.64", "sz": "12.5", "time": 1_700_000_000_610i64, "tid": 803 }
+            ]
+        })
+        .to_string(),
+    ));
+    let pt = next_item(&mut pred_trades_s).await;
+    assert_eq!(pt.len(), 2);
+    assert_eq!(pt[0].trade_id.as_str(), "802");
+    assert_eq!(pt[0].leg, pred_leg);
+    assert_eq!(pt[0].side, TradeSide::Buy);
+    assert_eq!(pt[0].price, Decimal::new(65, 2));
+    assert_eq!(pt[0].size, Decimal::new(20, 0));
+    assert_eq!(pt[0].notional, Decimal::new(1300, 2));
+    assert_eq!(pt[1].trade_id.as_str(), "803");
+    assert_eq!(pt[1].side, TradeSide::Sell);
+    assert_eq!(pt[1].notional, Decimal::new(8000, 3));
+    assert!(
+        ws.received
+            .lock()
+            .iter()
+            .any(|msg| msg.contains(r#""type":"trades""#) && msg.contains(r##""coin":"#300110""##))
+    );
 
     let _ = ws.tx.send(MockWsCmd::Text(
         serde_json::json!({
@@ -2935,6 +3201,7 @@ async fn websocket_streams_heartbeat_fast_ctxs_tristate_and_gap_clear() {
     drop(ticker_s);
     drop(pred_series_s);
     drop(pred_ob_s);
+    drop(pred_trades_s);
     drop(fills_s);
     drop(ledger_s);
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -3713,6 +3980,146 @@ async fn wallet_extended_ws_channels_all_dexs_spot_orders_fundings_twap() {
     ctx.ws_pool.close_all();
 }
 
+#[tokio::test]
+async fn prediction_event_resolved_outcome_and_trades_fault_matrix() {
+    let addr = spawn_http_server(|req| {
+        let kind = req.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match kind {
+            "outcomeMeta" => (
+                StatusCode::OK,
+                None,
+                serde_json::json!({
+                    "outcomes": [
+                        {
+                            "outcome": 70001,
+                            "name": "Settled Yes",
+                            "description": "",
+                            "sideSpecs": [{ "name": "Yes" }, { "name": "No" }]
+                        },
+                        {
+                            "outcome": 70002,
+                            "name": "Child With Expiry",
+                            "description": "expiry:20261215-0800",
+                            "sideSpecs": [{ "name": "Yes" }, { "name": "No" }]
+                        }
+                    ],
+                    "questions": [
+                        {
+                            "question": 701,
+                            "name": "Mixed Question",
+                            "description": "",
+                            "fallbackOutcome": null,
+                            "namedOutcomes": [70001, 70002],
+                            "settledNamedOutcomes": [70001]
+                        }
+                    ]
+                })
+                .to_string(),
+            ),
+            "outcomeTemplates" => (
+                StatusCode::OK,
+                None,
+                serde_json::json!({ "templates": [] }).to_string(),
+            ),
+            "spotMetaAndAssetCtxs" => (
+                StatusCode::OK,
+                None,
+                serde_json::json!([
+                    { "tokens": [], "universe": [] },
+                    [
+                        { "coin": "#700010", "prevDayPx": "0.50", "markPx": "0.0", "dayNtlVlm": "500" },
+                        { "coin": "#700011", "prevDayPx": "0.50", "markPx": "1.0", "dayNtlVlm": "500" },
+                        { "coin": "#700020", "prevDayPx": "0.40", "markPx": "0.42", "midPx": "0.43", "dayNtlVlm": "1200" }
+                    ]
+                ])
+                .to_string(),
+            ),
+            "recentTrades" => {
+                let coin = req.get("coin").and_then(|v| v.as_str()).unwrap_or("");
+                match coin {
+                    "#700010" => (StatusCode::BAD_REQUEST, None, String::new()),
+                    "#700011" => (StatusCode::TOO_MANY_REQUESTS, Some("0"), String::new()),
+                    _ => (StatusCode::OK, None, "not-json".to_owned()),
+                }
+            }
+            _ => (StatusCode::OK, None, "[]".to_owned()),
+        }
+    })
+    .await;
+
+    let ctx = build_venue_ctx(ReconnectPolicy::default());
+    let adapter = HyperliquidAdapter::with_config(
+        HyperliquidEndpoints {
+            info_url: SmolStr::new(format!("http://{addr}/info")),
+            ws_url: SmolStr::new_static("ws://127.0.0.1:1/ws"),
+            heartbeat_interval: Duration::from_secs(20),
+        },
+        RateLimitConfig {
+            capacity: 1000,
+            refill_interval: Duration::from_secs(1),
+            max_retries: 0,
+            base_retry_delay: Duration::from_millis(5),
+            max_retry_delay: Duration::from_millis(20),
+        },
+    );
+
+    let route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_OUTCOME_CORE);
+    let q_ref = PredictionEventRef {
+        route,
+        event_id: SmolStr::new_static("q:701"),
+    };
+    let detail = adapter.prediction_event(&ctx, q_ref.clone()).await.unwrap();
+    assert_eq!(detail.description, None);
+    assert_eq!(detail.volume, Some(Decimal::new(2200, 0)));
+    assert_eq!(detail.volume_24h, Some(Decimal::new(2200, 0)));
+    assert_eq!(detail.end_time, parse_compact_utc("20261215-0800"));
+    assert_eq!(detail.markets.len(), 2);
+
+    assert_eq!(detail.markets[0].status, PredictionMarketStatus::Resolved);
+    assert!(!detail.markets[0].open);
+    assert_eq!(detail.markets[0].resolved_outcome.as_deref(), Some("No"));
+    assert_eq!(detail.markets[0].description, None);
+    assert_eq!(detail.markets[0].legs[0].probability, Some(Decimal::ZERO));
+    assert_eq!(detail.markets[0].legs[1].probability, Some(Decimal::ONE));
+
+    assert_eq!(detail.markets[1].status, PredictionMarketStatus::Open);
+    assert_eq!(detail.markets[1].resolved_outcome, None);
+    assert_eq!(
+        detail.markets[1].end_time,
+        parse_compact_utc("20261215-0800")
+    );
+    assert_eq!(
+        detail.markets[1].legs[0].probability,
+        Some(Decimal::new(43, 2))
+    );
+
+    let leg_400 = detail.markets[0].legs[0].leg.clone();
+    let leg_429 = detail.markets[0].legs[1].leg.clone();
+    let leg_bad_json = detail.markets[1].legs[0].leg.clone();
+
+    assert!(matches!(
+        adapter
+            .prediction_trades(&ctx, q_ref.clone(), vec![leg_400.clone()], leg_400, 5)
+            .await
+            .unwrap_err(),
+        MarketError::Protocol { .. }
+    ));
+    assert_eq!(
+        adapter
+            .prediction_trades(&ctx, q_ref.clone(), vec![leg_429.clone()], leg_429, 5)
+            .await
+            .unwrap_err(),
+        MarketError::RateLimited
+    );
+    assert!(matches!(
+        adapter
+            .prediction_trades(&ctx, q_ref, vec![leg_bad_json.clone()], leg_bad_json, 5)
+            .await
+            .unwrap_err(),
+        MarketError::Protocol { .. }
+    ));
+}
+
 proptest! {
     #[test]
     fn prop_extract_ws_channel_matches_serde_json(
@@ -3831,4 +4238,104 @@ proptest! {
         let header_delay = limiter.retry_delay(attempt, Some(&header));
         prop_assert_eq!(header_delay, Duration::from_secs(retry_after_secs).min(max_delay));
     }
+}
+
+#[tokio::test]
+async fn gate2_probe_multi_outcome_vs_standalone_trades_and_overflow() {
+    let addr = spawn_http_server(|req| {
+        let kind = req.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match kind {
+            "outcomeMeta" => (
+                StatusCode::OK,
+                None,
+                serde_json::json!({
+                    "outcomes": [
+                        { "outcome": 80001, "name": "Team A", "description": "", "sideSpecs": [{ "name": "Yes" }, { "name": "No" }] },
+                        { "outcome": 80002, "name": "Standalone", "description": "expiry:20261231-2359", "sideSpecs": [{ "name": "Yes" }, { "name": "No" }] }
+                    ],
+                    "questions": [
+                        {
+                            "question": 801,
+                            "name": "Multi Winner",
+                            "description": "",
+                            "fallbackOutcome": null,
+                            "namedOutcomes": [80001],
+                            "settledNamedOutcomes": []
+                        }
+                    ]
+                })
+                .to_string(),
+            ),
+            "outcomeTemplates" => (StatusCode::OK, None, r#"{"templates":[]}"#.to_owned()),
+            "spotMetaAndAssetCtxs" => (
+                StatusCode::OK,
+                None,
+                serde_json::json!([
+                    { "tokens": [], "universe": [] },
+                    [
+                        { "coin": "#800010", "prevDayPx": "0.50", "markPx": "0.52", "midPx": "0.53", "dayNtlVlm": "500" },
+                        { "coin": "#800011", "prevDayPx": "0.50", "markPx": "0.48", "midPx": "0.47", "dayNtlVlm": "500" },
+                        { "coin": "#800020", "prevDayPx": "0.60", "markPx": "0.61", "dayNtlVlm": "200" }
+                    ]
+                ])
+                .to_string(),
+            ),
+            "recentTrades" => {
+                let coin = req.get("coin").and_then(|v| v.as_str()).unwrap_or("");
+                (
+                    StatusCode::OK,
+                    None,
+                    serde_json::json!([
+                        { "coin": coin, "side": "B", "px": "0.53", "sz": "10", "time": 1_700_000_000_000i64, "tid": 1 },
+                        { "coin": coin, "side": "A", "px": "79228162514264337593543950335", "sz": "10", "time": 1_700_000_000_100i64, "tid": 2 }
+                    ])
+                    .to_string(),
+                )
+            }
+            _ => (StatusCode::OK, None, "[]".to_owned()),
+        }
+    })
+    .await;
+
+    let ctx = build_venue_ctx(ReconnectPolicy::default());
+    let adapter = HyperliquidAdapter::with_config(
+        HyperliquidEndpoints {
+            info_url: SmolStr::new(format!("http://{addr}/info")),
+            ws_url: SmolStr::new_static("ws://127.0.0.1:1/ws"),
+            heartbeat_interval: Duration::from_secs(20),
+        },
+        fast_rate_limit(),
+    );
+
+    let route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_OUTCOME_CORE);
+    let q_ev = PredictionEventRef {
+        route: route.clone(),
+        event_id: SmolStr::new_static("q:801"),
+    };
+    let o_ev = PredictionEventRef {
+        route,
+        event_id: SmolStr::new_static("o:80002"),
+    };
+    let q_detail = adapter.prediction_event(&ctx, q_ev.clone()).await.unwrap();
+    let o_detail = adapter.prediction_event(&ctx, o_ev.clone()).await.unwrap();
+
+    assert_eq!(q_detail.markets[0].legs[1].leg.leg_id.as_str(), "800011");
+    assert_eq!(o_detail.markets[0].legs[0].leg.leg_id.as_str(), "800020");
+
+    let q_no_leg = q_detail.markets[0].legs[1].leg.clone();
+    let q_trades = adapter
+        .prediction_trades(&ctx, q_ev, vec![q_no_leg.clone()], q_no_leg, 10)
+        .await
+        .unwrap();
+    assert_eq!(q_trades.len(), 2);
+    assert_eq!(q_trades[0].notional, Decimal::new(530, 2));
+    assert_eq!(q_trades[1].notional, Decimal::ZERO);
+
+    let o_yes_leg = o_detail.markets[0].legs[0].leg.clone();
+    let o_trades = adapter
+        .prediction_trades(&ctx, o_ev, vec![o_yes_leg.clone()], o_yes_leg, 1)
+        .await
+        .unwrap();
+    assert_eq!(o_trades.len(), 1);
+    assert_eq!(o_trades[0].side, TradeSide::Buy);
 }

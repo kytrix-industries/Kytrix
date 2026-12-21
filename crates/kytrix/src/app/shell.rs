@@ -12,7 +12,7 @@ use config::{
     hub::VenuesSnapshot,
     schema::{AppConfig, MAX_PINNED_MARKETS},
 };
-use data_core::download::DownloadTask;
+use data_core::download::{DownloadTask, LocalTranslator};
 use i18n::{locale::Locale, translate::Translate};
 use kytrix_model::session::{AuthSessionState, SessionEntitlements};
 use market_model::{
@@ -57,6 +57,7 @@ use crate::{
         backdrop::CircadianBackdropController,
         connection_center::ConnectionCenterAction,
         credentials_modal::{CredentialsModalEvent, LongbridgeCredentialsModal},
+        kalshi_credentials_modal::{KalshiCredentialsModal, KalshiCredentialsModalEvent},
         sessions_popover::SessionsPopoverAction,
         statusbar::{STATUSBAR_HEIGHT, StatusBar, StatusBarSources},
         titlebar::{TITLEBAR_HEIGHT, TitleBar, TitleBarAction, TitleBarState},
@@ -110,6 +111,7 @@ pub struct ShellApp {
     settings_modal: SettingsModal,
     selector_modal: InstrumentSelectorModal,
     credentials_modal: LongbridgeCredentialsModal,
+    kalshi_credentials_modal: KalshiCredentialsModal,
     active_picker_handle: Option<(PickerHandle, Arc<AtomicBool>)>,
     updater_dialog: UpdaterDialog,
     toast_host: ToastHost,
@@ -193,6 +195,9 @@ impl ShellApp {
                 &services.ai_translator,
             )
                 as Arc<dyn data_core::download::LocalTranslationService>);
+        host.services.insert::<dyn LocalTranslator>(
+            Arc::clone(&services.ai_translator) as Arc<dyn LocalTranslator>
+        );
         host.venue_states
             .sync_from_directory(services.venue_directory.as_ref());
 
@@ -373,6 +378,8 @@ impl ShellApp {
         let selector_modal = InstrumentSelectorModal::new();
         let mut credentials_modal = LongbridgeCredentialsModal::new();
         credentials_modal.set_dispatcher(host.dispatcher.clone());
+        let mut kalshi_credentials_modal = KalshiCredentialsModal::new();
+        kalshi_credentials_modal.set_dispatcher(host.dispatcher.clone());
         let updater_dialog = UpdaterDialog::new();
 
         let venue_states_rx = services.venue_directory.subscribe_states();
@@ -397,6 +404,7 @@ impl ShellApp {
             settings_modal,
             selector_modal,
             credentials_modal,
+            kalshi_credentials_modal,
             active_picker_handle: None,
             updater_dialog,
             toast_host,
@@ -497,6 +505,14 @@ impl ShellApp {
         &mut self.credentials_modal
     }
 
+    pub fn kalshi_credentials_modal(&self) -> &KalshiCredentialsModal {
+        &self.kalshi_credentials_modal
+    }
+
+    pub fn kalshi_credentials_modal_mut(&mut self) -> &mut KalshiCredentialsModal {
+        &mut self.kalshi_credentials_modal
+    }
+
     pub const fn manually_disconnected(&self) -> VenueMask {
         self.manually_disconnected
     }
@@ -534,6 +550,7 @@ impl ShellApp {
             || self.settings_modal.is_open()
             || self.selector_modal.is_open()
             || self.credentials_modal.is_open()
+            || self.kalshi_credentials_modal.is_open()
             || self.updater_dialog.is_open()
             || self.recovery_modal.is_some()
     }
@@ -606,10 +623,13 @@ impl ShellApp {
             if self.credentials_modal.handle_escape() {
                 return true;
             }
+            if self.kalshi_credentials_modal.handle_escape() {
+                return true;
+            }
             if window.open_overlay_count() > 1 {
                 return false;
             }
-            if self.credentials_modal.is_open() {
+            if self.credentials_modal.is_open() || self.kalshi_credentials_modal.is_open() {
                 return false;
             }
             if self.recovery_modal.is_some() {
@@ -644,6 +664,7 @@ impl ShellApp {
         }
 
         if !self.credentials_modal.is_open()
+            && !self.kalshi_credentials_modal.is_open()
             && !self.settings_modal.is_open()
             && !self.updater_dialog.is_open()
             && self.selector_modal.is_open()
@@ -653,6 +674,7 @@ impl ShellApp {
         }
 
         if !self.credentials_modal.is_open()
+            && !self.kalshi_credentials_modal.is_open()
             && modifiers.primary_command()
             && code == KeyCode::Comma
         {
@@ -668,6 +690,7 @@ impl ShellApp {
 
         if modifiers.primary_command()
             && !self.credentials_modal.is_open()
+            && !self.kalshi_credentials_modal.is_open()
             && !self.settings_modal.is_open()
             && !self.selector_modal.is_open()
             && !self.updater_dialog.is_open()
@@ -832,9 +855,7 @@ impl ShellApp {
                 }
                 ConnectionCenterAction::ConfigureCredentials(venue) => {
                     self.statusbar.close_popovers();
-                    if venue == VenueId::Longbridge {
-                        self.credentials_modal.open(&self.services, true);
-                    }
+                    self.open_credentials_modal(venue, true);
                 }
                 ConnectionCenterAction::OpenNetworkSettings => {
                     self.statusbar.close_popovers();
@@ -875,9 +896,7 @@ impl ShellApp {
                     self.connect_venue(venue, false);
                 }
                 VenueHostRequest::ConfigureCredentials(venue) => {
-                    if venue == VenueId::Longbridge {
-                        self.credentials_modal.open(&self.services, true);
-                    }
+                    self.open_credentials_modal(venue, true);
                 }
                 VenueHostRequest::OpenConnectionCenter => {
                     self.workspace_popover.close();
@@ -975,6 +994,9 @@ impl ShellApp {
                 SettingsEvent::OpenLongbridgeCredentials => {
                     self.credentials_modal.open(&self.services, false);
                 }
+                SettingsEvent::OpenKalshiCredentials => {
+                    self.kalshi_credentials_modal.open(&self.services, false);
+                }
                 SettingsEvent::NotifyError { title, detail } => {
                     let mut item = ToastItem::new(ToastTone::Danger, title);
                     if let Some(d) = detail {
@@ -1005,6 +1027,28 @@ impl ShellApp {
                     self.toast_host.push(window, item, &theme);
                 }
                 CredentialsModalEvent::Closed => {}
+            }
+        }
+
+        for ev in self.kalshi_credentials_modal.drain_events() {
+            match ev {
+                KalshiCredentialsModalEvent::Saved { auto_connect } => {
+                    self.sync_venue_tracker();
+                    self.host.venue_states.bump();
+                    if auto_connect {
+                        self.manually_disconnected.remove(VenueId::Kalshi);
+                        self.auto_connect_attempted.insert(VenueId::Kalshi);
+                        self.spawn_load_venue(VenueId::Kalshi);
+                    }
+                }
+                KalshiCredentialsModalEvent::Error { title, detail } => {
+                    let mut item = ToastItem::new(ToastTone::Danger, title);
+                    if let Some(d) = detail {
+                        item = item.detail(d);
+                    }
+                    self.toast_host.push(window, item, &theme);
+                }
+                KalshiCredentialsModalEvent::Closed => {}
             }
         }
 
@@ -1089,9 +1133,7 @@ impl ShellApp {
                     self.services.venue_directory.cancel_load(venue);
                 }
                 SelectorShellRequest::ConfigureCredentials(venue) => {
-                    if venue == VenueId::Longbridge {
-                        self.credentials_modal.open(&self.services, true);
-                    }
+                    self.open_credentials_modal(venue, true);
                 }
                 SelectorShellRequest::OpenProxySettings => {
                     self.settings_modal.open(SettingsPageId::ProxyRoutes);
@@ -1103,6 +1145,8 @@ impl ShellApp {
         }
 
         self.credentials_modal
+            .sync(window, &theme, &self.services, &tr_now);
+        self.kalshi_credentials_modal
             .sync(window, &theme, &self.services, &tr_now);
 
         self.updater_dialog.rebuild(
@@ -1160,15 +1204,23 @@ impl ShellApp {
             .sync_from_snapshot(snap.as_ref(), |v| dir.needs_credentials(v));
     }
 
+    fn open_credentials_modal(&mut self, venue: VenueId, auto_connect: bool) {
+        match venue {
+            VenueId::Longbridge => self.credentials_modal.open(&self.services, auto_connect),
+            VenueId::Kalshi => self
+                .kalshi_credentials_modal
+                .open(&self.services, auto_connect),
+            _ => {}
+        }
+    }
+
     fn connect_venue(&mut self, venue: VenueId, close_popovers: bool) {
         self.manually_disconnected.remove(venue);
         if self.services.venue_directory.needs_credentials(venue) {
             if close_popovers {
                 self.statusbar.close_popovers();
             }
-            if venue == VenueId::Longbridge {
-                self.credentials_modal.open(&self.services, true);
-            }
+            self.open_credentials_modal(venue, true);
         } else {
             self.auto_connect_attempted.insert(venue);
             self.spawn_load_venue(venue);

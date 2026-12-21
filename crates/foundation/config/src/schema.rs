@@ -276,6 +276,8 @@ pub struct VenueSettings {
     pub okx_region: OkxRegion,
     pub longbridge_region: LongbridgeRegion,
     pub longbridge_has_credentials: bool,
+    #[serde(default)]
+    pub kalshi_has_credentials: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

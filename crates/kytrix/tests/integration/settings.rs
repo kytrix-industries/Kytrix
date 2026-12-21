@@ -63,6 +63,9 @@ fn settings_search_live_theme_proxy_venues_and_account() {
     assert!(filter_nav_items("动效", &tr_zh).contains(&SettingsPageId::Appearance));
     assert!(filter_nav_items("时区", &tr_zh).contains(&SettingsPageId::TimeZone));
     assert!(filter_nav_items("长桥", &tr_zh).contains(&SettingsPageId::MarketSources));
+    let kalshi_hits = filter_nav_items("kalshi", &tr_en);
+    assert!(kalshi_hits.contains(&SettingsPageId::ProxyRoutes));
+    assert!(kalshi_hits.contains(&SettingsPageId::MarketSources));
     assert!(filter_nav_items("xyz_no_match", &tr_en).is_empty());
 
     h.shell

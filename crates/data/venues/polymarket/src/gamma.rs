@@ -5,7 +5,7 @@ use market_model::{
     prediction::{
         PredictionEventCard, PredictionEventDetail, PredictionEventRef, PredictionEventsPage,
         PredictionEventsQuery, PredictionLeg, PredictionLegRef, PredictionMarket,
-        PredictionMarketRef, PredictionOptionSummary,
+        PredictionMarketRef, PredictionMarketStatus, PredictionOptionSummary,
     },
     venue::{POLYMARKET_PREDICT, VenueId, VenueRoute},
 };
@@ -87,10 +87,14 @@ impl DecimalListField {
 struct GammaMarketDto {
     #[serde(rename = "id")]
     id: WireId,
+    #[serde(default, rename = "conditionId")]
+    condition_id: Option<SmolStr>,
     #[serde(default, rename = "question")]
     question: Option<SmolStr>,
     #[serde(default, rename = "groupItemTitle")]
     group_item_title: Option<SmolStr>,
+    #[serde(default, rename = "description")]
+    description: Option<SmolStr>,
     #[serde(default, rename = "version")]
     version: Option<SmolStr>,
     #[serde(default, rename = "clobTokenIds")]
@@ -101,6 +105,16 @@ struct GammaMarketDto {
     outcomes: Option<StringListField>,
     #[serde(default, rename = "outcomePrices")]
     outcome_prices: Option<DecimalListField>,
+    #[serde(default, rename = "volume")]
+    volume: Option<WireNumber>,
+    #[serde(default, rename = "volume24hr")]
+    volume24hr: Option<WireNumber>,
+    #[serde(default, rename = "liquidity")]
+    liquidity: Option<WireNumber>,
+    #[serde(default, rename = "endDate")]
+    end_date: Option<SmolStr>,
+    #[serde(default, rename = "umaResolutionStatus")]
+    uma_resolution_status: Option<SmolStr>,
     #[serde(default, rename = "active")]
     active: Option<bool>,
     #[serde(default, rename = "closed")]
@@ -115,6 +129,12 @@ struct GammaEventDto {
     title: Option<SmolStr>,
     #[serde(default, rename = "slug")]
     slug: Option<SmolStr>,
+    #[serde(default, rename = "description")]
+    description: Option<SmolStr>,
+    #[serde(default, rename = "resolutionSource")]
+    resolution_source: Option<SmolStr>,
+    #[serde(default, rename = "negRisk")]
+    neg_risk: Option<bool>,
     #[serde(default, rename = "volume")]
     volume: Option<WireNumber>,
     #[serde(default, rename = "volume24hr")]
@@ -297,6 +317,13 @@ pub(crate) async fn fetch_event_detail(
     Ok(PredictionEventDetail {
         event,
         title: parent_title,
+        description: trimmed_non_empty(parent.description.as_deref()),
+        resolution_source: trimmed_non_empty(parent.resolution_source.as_deref()),
+        mutually_exclusive: parent.neg_risk,
+        volume: parent.volume.as_ref().and_then(WireNumber::to_decimal),
+        volume_24h: parent.volume24hr.as_ref().and_then(WireNumber::to_decimal),
+        liquidity: parent.liquidity.as_ref().and_then(WireNumber::to_decimal),
+        end_time: parent.end_date.as_deref().and_then(parse_iso_timestamp),
         markets,
     })
 }
@@ -340,8 +367,29 @@ fn market_display_label(raw: &GammaMarketDto, fallback_id: &SmolStr) -> SmolStr 
         .unwrap_or_else(|| fallback_id.clone())
 }
 
+fn trimmed_non_empty(raw: Option<&str>) -> Option<SmolStr> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(SmolStr::new)
+}
+
 fn is_market_open(raw: &GammaMarketDto) -> bool {
     raw.active.unwrap_or(true) && !raw.closed.unwrap_or(false)
+}
+
+fn resolve_market_status(raw: &GammaMarketDto) -> PredictionMarketStatus {
+    if raw
+        .uma_resolution_status
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| s.eq_ignore_ascii_case("resolved"))
+    {
+        PredictionMarketStatus::Resolved
+    } else if is_market_open(raw) {
+        PredictionMarketStatus::Open
+    } else {
+        PredictionMarketStatus::Closed
+    }
 }
 
 fn is_supported_version(version: Option<&str>) -> bool {
@@ -484,6 +532,7 @@ fn append_event_markets(
             continue;
         }
         let outcomes = parse_outcomes(raw.outcomes.as_ref())?;
+        let outcome_prices = parse_outcome_prices(raw.outcome_prices.as_ref())?;
         let market_ref = PredictionMarketRef {
             event: event.clone(),
             market_id: market_id.clone(),
@@ -506,6 +555,7 @@ fn append_event_markets(
                     leg_id: SmolStr::new(trimmed),
                 },
                 label: leg_label,
+                probability: outcome_prices.get(idx).copied().flatten(),
             });
         }
         if legs.is_empty() {
@@ -516,13 +566,30 @@ fn append_event_markets(
             .find(|l| l.label.eq_ignore_ascii_case("yes"))
             .or_else(|| legs.first())
             .map(|l| l.leg.clone());
+        let status = resolve_market_status(raw);
+        let open = status == PredictionMarketStatus::Open;
+        let resolved_outcome = if status == PredictionMarketStatus::Resolved {
+            legs.iter()
+                .find(|l| l.probability == Some(Decimal::ONE))
+                .map(|l| l.label.clone())
+        } else {
+            None
+        };
         out.push(PredictionMarket {
             market: market_ref,
             label: market_display_label(raw, &market_id),
             group_key: group_key.clone(),
             group_label: group_label.clone(),
-            open: is_market_open(raw),
+            open,
+            status,
+            resolved_outcome,
             headline,
+            volume: raw.volume.as_ref().and_then(WireNumber::to_decimal),
+            volume_24h: raw.volume24hr.as_ref().and_then(WireNumber::to_decimal),
+            liquidity: raw.liquidity.as_ref().and_then(WireNumber::to_decimal),
+            end_time: raw.end_date.as_deref().and_then(parse_iso_timestamp),
+            description: trimmed_non_empty(raw.description.as_deref()),
+            condition_id: trimmed_non_empty(raw.condition_id.as_deref()),
             legs,
             default_leg,
         });

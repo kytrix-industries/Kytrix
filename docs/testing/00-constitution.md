@@ -4,15 +4,15 @@
 
 Kytrix is a **latency-critical, multi-platform desktop financial terminal** running natively on Windows 11 (Win32 + D3D12), macOS 14+ (AppKit + Metal), and Linux (Wayland + Vulkan). Testing, coverage, static auditing, and performance regression gates are architectural invariants rather than optional afterthoughts.
 
-This constitution governs **every crate, test binary, benchmark, `xtask` orchestrator rule, Cargo profile, and CI workflow** across all 50 workspace crates (L0, L-Platform, L1–L5):
+This constitution governs **every crate, test binary, benchmark, `xtask` orchestrator rule, Cargo profile, and CI workflow** across all 51 workspace crates (L0, L-Platform, L1–L5):
 
 - **L0 Foundation (`crates/foundation/*`, 5 crates)**: `audio`, `config`, `i18n`, `i18n_locales`, `transport` (zero OS SDK dependencies, zero `*_ffi.rs`; `config` delegates to `platform_keyring`, `transport` delegates to `platform_proxy`, `audio` delegates to `platform_audio`).
 - **L-Platform OS Abstraction & Native Backends (`crates/platform/*`, 8 zero-feature leaf crates)**:
   - 6 thin OS capability crates (`platform_keyring`, `platform_proxy`, `platform_process`, `platform_clipboard`, `platform_font`, `platform_audio`; capability trait + `#[cfg(target_os = "...")]` OS modules, exempted from Scheme A coverage).
   - 2 heavy OS crates (`platform_desktop_window`, `platform_desktop_render`; explicit per-OS modules + zero-copy data contracts, covered by Scheme A).
-- **L1 Data & Protocols (`crates/data/*`, 11 crates)**: `data_core`, `market_model`, `kytrix_model`, `market_runtime`, `download`, `kytrix_client`, `venue_{binance,okx,hyperliquid,longbridge,polymarket}`.
+- **L1 Data & Protocols (`crates/data/*`, 12 crates)**: `data_core`, `market_model`, `kytrix_model`, `market_runtime`, `download`, `kytrix_client`, `venue_{binance,okx,hyperliquid,kalshi,longbridge,polymarket}`.
 - **L2 UI Engine (`crates/ui`, 1 crate)**: Core math/color/theme, layout, reactive DOM, scene/damage, text/IME (`parley` + `platform_font`), controls, finance primitives, `ui::headless`, `ui::perf`, and pure-Rust bridges delegating OS primitives, windowing, and GPU backends (Win32/D3D12, AppKit/Metal, Wayland/Vulkan) to `crates/platform/*` (zero OS SDK dependencies, zero `*_ffi.rs`).
-- **L3 Workspace & Domain Widgets (`crates/widget`, `crates/widget_registry`, `crates/widgets/*`, 21 crates)**: Pane tree, tab strip, follow groups, `widget::headless::WidgetHarness`, and all 19 financial widgets (11 perf-gated + 8 standard).
+- **L3 Workspace & Domain Widgets (`crates/widget`, `crates/widget_registry`, `crates/widgets/*`, 21 crates)**: Pane tree, tab strip, follow groups, `widget::headless::WidgetHarness`, and all 19 financial widgets (12 perf-gated + 7 standard).
 - **L4 Desktop Shell (`crates/kytrix`, 1 crate)**: `TitleBar`, `StatusBar`, `ToastHost`, workspace/connection-center popovers, unified `SplitPicker` instrument/prediction selectors, stacked credentials modal, settings, and updater.
 - **L5 Local AI & Quality Infrastructure (`crates/ai/*`, `xtask`, 3 crates)**: `llama_sys`, `local_ai`, and `xtask` quality orchestrator.
 
@@ -25,9 +25,9 @@ This constitution governs **every crate, test binary, benchmark, `xtask` orchest
 | 1 | **Zero Test Features** | Zero test-only Cargo features (enforced by `BANNED_TEST_FEATURES` in `xtask/src/audit.rs`) and zero self dev-dependencies enabling features anywhere in the workspace. Test helpers are either unconditional modules (`kytrix_model::memory`, `market_model::memory`, `widget::headless`) or private `#[cfg(test)]` modules (`kytrix_client::fake_server_tests`). | `cargo xtask audit` (`workspace-no-test-features`) |
 | 2 | **Zero Production Test Code** | Zero `pub fn verify_*` test functions in production `src/` files and zero inline `mod tests { ... }` blocks or `#![cfg(...test...)]` in production files. White-box unit tests live in out-of-line `src/**/_tests.rs` files (`#[cfg(test)] mod *_tests;`). `crates/ui/src/headless.rs` contains strictly the pure headless engine + `HostIsolationGuard`, and `crates/ui/src/perf.rs` holds `PerfSuite` + platform probes. | `cargo xtask audit` (`no-prod-verify-fns`, `src-test-module-hygiene`), `clippy::inline_modules` |
 | 3 | **Humble FFI Shell (`*_ffi.rs`)** | Unmockable OS/hardware boundary calls live exclusively in thin `*_ffi.rs` files under the single allowlisted path prefix (`crates/platform/desktop_window/src/`: `windows/window_ffi.rs`, `macos/window_ffi.rs`), each `<= 150` non-empty lines. All upper crates have zero `*_ffi.rs` and zero OS SDK dependencies (`os-sdk-boundary`), and all parsing, state transitions, validation, and error mapping stay outside `*_ffi.rs` under full coverage. | `cargo xtask audit` (`ffi-shell-bounds`, `os-sdk-boundary`), `cargo xtask coverage` |
-| 4 | **Scheme A High-Watermark Coverage** | All 19 L0/L1/L2/L-Platform baseline crates (`foundation` 5 + `data` 11 + `ui` 1 + `platform_desktop_window` 1 + `platform_desktop_render` 1) must pass Scheme A thresholds on every host platform: **Crate Lines `>= 95.00%`**, **Crate Regions `>= 90.00%`**, and **every measured file Lines `>= 90.00%`** (excluding `*_tests.rs`, `tests.rs`, and `*_ffi.rs`). The 6 thin OS capability crates (`platform_keyring`, `platform_proxy`, `platform_process`, `platform_clipboard`, `platform_font`, `platform_audio`) are exempted from Scheme A coverage. Mechanical `Functions = 100%` and `clone_val` / `format!("{:?}")` coverage padding are abolished. | `cargo xtask coverage` |
+| 4 | **Scheme A High-Watermark Coverage** | All 20 L0/L1/L2/L-Platform baseline crates (`foundation` 5 + `data` 12 + `ui` 1 + `platform_desktop_window` 1 + `platform_desktop_render` 1) must pass Scheme A thresholds on every host platform: **Crate Lines `>= 95.00%`**, **Crate Regions `>= 90.00%`**, and **every measured file Lines `>= 90.00%`** (excluding `*_tests.rs`, `tests.rs`, and `*_ffi.rs`). The 6 thin OS capability crates (`platform_keyring`, `platform_proxy`, `platform_process`, `platform_clipboard`, `platform_font`, `platform_audio`) are exempted from Scheme A coverage. Mechanical `Functions = 100%` and `clone_val` / `format!("{:?}")` coverage padding are abolished. | `cargo xtask coverage` |
 | 5 | **Single Integration Entry** | Each crate has at most **1** regular integration test binary (`tests/integration/main.rs` or `tests/integration.rs`), consolidating the workspace to 29 integration binaries. Only `[[test]]` with `harness = false` (`crates/ui/tests/desktop_platform.rs`, `crates/platform/desktop_window/tests/desktop_platform.rs`) and files declaring `#[global_allocator]` (`crates/foundation/i18n/tests/zero_alloc.rs`, `crates/foundation/transport/tests/rtt_zero_alloc.rs`, `crates/foundation/audio/tests/zero_alloc.rs`) are exempted. | `cargo xtask audit` (`single-integration-entry`) |
-| 6 | **Separation of Invariants vs Latency** | All **261 zero-jitter structural invariants** (draw-call bounds, idle-frame zero redraw, zero node churn, zero layout/paint on motion-only frames, arena/VRAM bounds) run deterministically in `cargo test` (`tests/integration/perf_invariants.rs` + `macos_metal.rs`/`metal_tests.rs`), backed by `thread_local!` render counters. All **185 latency metrics** run in 16 `[[bench]] name = "perf_gate" harness = false` targets (14 sharing `ui::perf::PerfSuite` plus pure-Rust `audio` and `kytrix_client` emitting `backend = "none"`). | `cargo test --workspace`, `cargo xtask perf-gate` |
+| 6 | **Separation of Invariants vs Latency** | All **272 zero-jitter structural invariants** (draw-call bounds, idle-frame zero redraw, zero node churn, zero layout/paint on motion-only frames, arena/VRAM bounds) run deterministically in `cargo test` (`tests/integration/perf_invariants.rs` + `macos_metal.rs`/`metal_tests.rs`), backed by `thread_local!` render counters. All **200 latency metrics** run in 17 `[[bench]] name = "perf_gate" harness = false` targets (15 sharing `ui::perf::PerfSuite` plus pure-Rust `audio` and `kytrix_client` emitting `backend = "none"`). | `cargo test --workspace`, `cargo xtask perf-gate` |
 | 7 | **Dual-Profile Performance Gate** | `[profile.perf-gate]` (`inherits = "release"`, `lto = "thin"`, `codegen-units = 16`, `strip = false`) drives fast local/PR latency gating; `[profile.release]` (`lto = "fat"`, `opt-level = 3`, `codegen-units = 1`, `panic = "abort"`, `strip = "debuginfo"`) remains untouched and runs via `--profile release` on nightly/manual checks. Cross-profile baseline comparison is forbidden; default regression threshold is `5.0%` with confidence-interval overlap checking and single-package confirmation re-run. | `Cargo.toml`, `cargo xtask perf-gate` |
 | 8 | **Property Testing & Fault Injection** | Core math, parsers, codecs, decimal/timestamp arithmetic, capability bitmaps, UTF-8/grapheme editing, orderbook delta/gap resync, and proxy/URL rules require `proptest` invariants. Network, auth, download, keyring, clipboard, and desktop host paths must be covered via deterministic in-memory or loopback HTTP/WS fault-injection matrices (`HostIsolationGuard`, `InMemorySecretStore`, `InMemoryKytrixHub`, `InMemoryMarketHub`) with zero host side effects. | `cargo test --workspace`, `cargo xtask coverage` |
 | 9 | **Zero Comments & 17-Check Static Audit** | Zero comments (`//`, `/* */`, `///`, `//!`) in any `.rs`, `.metal`, or Linux GLSL (`.glsl`, `.vert`, `.frag`) shader file (excluding external submodules `llama.cpp` and `phosphor-icons`). All 17 `cargo xtask audit` checks (including `os-sdk-boundary`, `ui-and-platform-no-features`, `font-pipeline-invariants`, `linux-vulkan-invariants`, `kytrix-protocol-alignment`, and `audio-pipeline-invariants`) operate with **zero allowlist entries**. | `cargo xtask audit` |
@@ -51,9 +51,9 @@ Every `*_ffi.rs` file must contain **only** direct OS/FFI handle calls and minim
 
 ---
 
-## 3. L0–L5 50-Crate Test, Coverage & Performance Matrix
+## 3. L0–L5 51-Crate Test, Coverage & Performance Matrix
 
-| Layer | Crate (`50` total) | Unit Tests (`src/`) | Integration Tests (`tests/` — `29` bins) | Perf Benches (`[[bench]]`) | Coverage Gate | Invariants / Metrics |
+| Layer | Crate (`51` total) | Unit Tests (`src/`) | Integration Tests (`tests/` — `29` bins) | Perf Benches (`[[bench]]`) | Coverage Gate | Invariants / Metrics |
 | --- | --- | --- | --- | --- | --- | --- |
 | **L0** | `audio` | `src/audio_tests.rs` | `tests/zero_alloc.rs` (`#[global_allocator]`) | `benches/perf_gate.rs` | Scheme A (`foundation`) | Zero heap alloc (`play_cue`/`RtMixer`) + `proptest` · **7** latency metrics |
 | **L0** | `config` | `src/config_tests.rs` | `—` | `—` | Scheme A (`foundation`) | `proptest` + `InMemorySecretStore` / `MockKeyringBackend` |
@@ -70,12 +70,13 @@ Every `*_ffi.rs` file must contain **only** direct OS/FFI handle calls and minim
 | **L-Platform** | `platform_desktop_render` | `src/render_tests.rs`, `src/windows/d3d12_tests.rs`, `src/macos/metal_tests.rs`, `src/linux/vulkan_tests.rs` | `—` | `—` | Scheme A (`platform`) | D3D12+DComp, Metal, Vulkan (`ash`) backends & 17 DXIL / 17 SPIR-V shaders |
 | **L1** | `data_core` | `src/data_core_tests.rs` | `—` | `—` | Scheme A (`data`) | `proptest` `Decimal`, `UnixMillis`, addresses |
 | **L1** | `download` | `src/download_tests.rs` | `—` | `—` | Scheme A (`data`) | Loopback Range/SHA-256/429/5xx/cancel |
-| **L1** | `kytrix_client` | `src/{fake_server,auth,codec,endpoints,media,publish,replay_cache,wire,wire_golden,ws_client}_tests.rs` | `—` | `benches/perf_gate.rs` | Scheme A (`data`) | PKCE/DPoP/WS/Media/publish/wire mock server · **11** latency metrics |
+| **L1** | `kytrix_client` | `src/{fake_server,auth,codec,endpoints,media,publish,replay_cache,wire,wire_golden,ws_client}_tests.rs` | `—` | `benches/perf_gate.rs` | Scheme A (`data`) | PKCE/DPoP/WS/Media/publish/wire mock server · **12** latency metrics |
 | **L1** | `kytrix_model` | `src/kytrix_model_tests.rs` | `—` | `—` | Scheme A (`data`) | Session/entitlements + `InMemoryKytrixHub` |
 | **L1** | `market_model` | `src/market_model_tests.rs` | `—` | `—` | Scheme A (`data`) | `CapabilitySet` `proptest` + `InMemoryMarketHub` |
 | **L1** | `market_runtime` | `src/market_runtime_tests.rs` | `—` | `—` | Scheme A (`data`) | Singleflight, `ArcSwap`, orderbook `proptest` |
 | **L1** | `venue_binance` | `src/binance_tests.rs` | `—` | `—` | Scheme A (`data`) | REST/WS codec, auth, resync, fault matrix |
 | **L1** | `venue_hyperliquid` | `src/hyperliquid_tests.rs` | `—` | `—` | Scheme A (`data`) | REST/WS, wallet, prediction, rate limit |
+| **L1** | `venue_kalshi` | `src/kalshi_tests.rs` | `—` | `—` | Scheme A (`data`) | RSA-PSS signer, PEM normalizer, fixed-point DTO, reciprocal book, fault matrix |
 | **L1** | `venue_longbridge` | `src/longbridge_tests.rs` | `—` | `—` | Scheme A (`data`) | Auth, protobuf codec, candle synth |
 | **L1** | `venue_okx` | `src/okx_tests.rs` | `—` | `—` | Scheme A (`data`) | REST/WS parser, auth, depth/gap resync |
 | **L1** | `venue_polymarket` | `src/polymarket_tests.rs` | `—` | `—` | Scheme A (`data`) | CLOB/categories/WS adapter fault matrix |
@@ -93,13 +94,14 @@ Every `*_ffi.rs` file must contain **only** direct OS/FFI handle calls and minim
 | **L3** | `widget_economic_calendar` | `src/{alerts,chart,clock,config,countries,engine,flash,format,service,sound}_tests.rs` | `tests/integration/main.rs` (`3` mods) | `benches/perf_gate.rs` | `—` | **24** invariants / **12** latency metrics |
 | **L3** | `widget_hyperliquid_wallet` | `src/{alerts,analytics,charts,config,engine,format,service,sound}_tests.rs` | `tests/integration/main.rs` (`3` mods) | `benches/perf_gate.rs` | `—` | **16** invariants / **12** latency metrics |
 | **L3** | `widget_news` | `src/{alerts,clock,config,engine,flash,service,sound,text,translation}_tests.rs` | `tests/integration/main.rs` (`3` mods) | `benches/perf_gate.rs` | `—` | **20** invariants / **12** latency metrics |
-| **L3** | `8` standard widgets (`ethereum_wallet`, `fear_and_greed`, `market_indices`, `pentagon_pizza_index`, `prediction_market`, `shipping_chokepoints`, `solana_wallet`, `x_feed`) | `—` | `tests/integration.rs` (each) | `—` | `—` | `WidgetHarness` + `run_standard_ui_gates()` |
-| **L4** | `kytrix` | `src/brand_tests.rs`, `src/chrome/titlebar_tests.rs` | `tests/integration/main.rs` (`8` test mods + `harness`) | `benches/perf_gate.rs` | `—` | **13** invariants / **19** latency metrics |
+| **L3** | `widget_prediction_market` | `—` | `tests/integration/main.rs` (`4` mods) | `benches/perf_gate.rs` | `—` | **11** invariants / **12** latency metrics |
+| **L3** | `7` standard widgets (`ethereum_wallet`, `fear_and_greed`, `market_indices`, `pentagon_pizza_index`, `shipping_chokepoints`, `solana_wallet`, `x_feed`) | `—` | `tests/integration.rs` (each) | `—` | `—` | `WidgetHarness` + `run_standard_ui_gates()` |
+| **L4** | `kytrix` | `src/brand_tests.rs`, `src/chrome/titlebar_tests.rs` | `tests/integration/main.rs` (`8` test mods + `harness`) | `benches/perf_gate.rs` | `—` | **13** invariants / **21** latency metrics |
 | **L5** | `llama_sys` | `—` | `—` | `—` | `—` | C/FFI bindgen sys crate |
 | **L5** | `local_ai` | `src/local_ai_tests.rs` | `—` | `—` | `—` | Translation pipeline, cache, errors |
 | **L5** | `xtask` | `src/{workspace,audit,coverage,perf_gate,verify,bump,dxil,spv}_tests.rs` | `—` | `—` | `—` | Quality orchestrator self-tests |
 
-**Workspace Totals**: **50** crates · **19** Scheme A coverage crates · **29** integration test binaries · **16** `perf_gate` benchmark packages · **261** structural invariants (`cargo test`) · **185** latency metrics (`cargo xtask perf-gate`).
+**Workspace Totals**: **51** crates · **20** Scheme A coverage crates · **29** integration test binaries · **17** `perf_gate` benchmark packages · **272** structural invariants (`cargo test`) · **200** latency metrics (`cargo xtask perf-gate`).
 
 ---
 
@@ -164,7 +166,7 @@ strip = "debuginfo"
 
 ### 5.1 Tier 0 — Local Fast Iteration (`cargo xtask verify --fast`)
 
-Executed during active development. Runs formatting, all 17 static `audit` checks, workspace `clippy --all-targets -- -D warnings`, full `cargo test --workspace` (including all 261 structural invariants), plus `coverage --changed` and `perf-gate --changed` computed over the reverse transitive closure of modified files (`xtask/src/workspace.rs`), and `verify-dxil` on Windows / `verify-spv` on Linux.
+Executed during active development. Runs formatting, all 17 static `audit` checks, workspace `clippy --all-targets -- -D warnings`, full `cargo test --workspace` (including all 272 structural invariants), plus `coverage --changed` and `perf-gate --changed` computed over the reverse transitive closure of modified files (`xtask/src/workspace.rs`), and `verify-dxil` on Windows / `verify-spv` on Linux.
 
 ```powershell
 cargo xtask verify --fast
@@ -204,7 +206,7 @@ GitHub Actions executes a fail-fast parallel DAG across `windows-2025` (`windows
 
 ```text
                 ┌──► clippy-and-test (Win / macOS / Linux)
-lint-and-audit ─┼──► coverage (Win / macOS / Linux, all 19 crates)
+lint-and-audit ─┼──► coverage (Win / macOS / Linux, all 20 crates)
 (ubuntu-24.04)  └──► perf-gate (Win / macOS / Linux, [profile.perf-gate] + Win verify-dxil + Linux verify-spv)
 
 release-perf-check (nightly schedule + workflow_dispatch, Win / macOS / Linux, --profile release)
@@ -212,6 +214,6 @@ release-perf-check (nightly schedule + workflow_dispatch, Win / macOS / Linux, -
 
 1. **`lint-and-audit`** (`ubuntu-24.04`): Fails fast in minutes on `cargo +nightly fmt --all -- --check` and `cargo xtask audit`.
 2. **`clippy-and-test`** (`needs: lint-and-audit`, 3-OS matrix): `cargo +nightly clippy --workspace --all-targets -- -D warnings` + `cargo test --workspace` (`-- --test-threads=1` on macOS).
-3. **`coverage`** (`needs: lint-and-audit`, 3-OS matrix): `cargo xtask coverage` across all 19 L0/L1/L2/L-Platform baseline crates under Scheme A.
-4. **`perf-gate`** (`needs: lint-and-audit`, 3-OS matrix): `cargo xtask perf-gate` across all 16 packages under `[profile.perf-gate]`, plus `cargo xtask verify-dxil` on Windows and `cargo xtask verify-spv` on Linux.
+3. **`coverage`** (`needs: lint-and-audit`, 3-OS matrix): `cargo xtask coverage` across all 20 L0/L1/L2/L-Platform baseline crates under Scheme A.
+4. **`perf-gate`** (`needs: lint-and-audit`, 3-OS matrix): `cargo xtask perf-gate` across all 17 packages under `[profile.perf-gate]`, plus `cargo xtask verify-dxil` on Windows and `cargo xtask verify-spv` on Linux.
 5. **`release-perf-check`** (`schedule` nightly + `workflow_dispatch`, 3-OS matrix): `cargo xtask perf-gate --profile release` verifying Fat-LTO production binary latency redlines.

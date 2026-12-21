@@ -26,7 +26,7 @@ use market_model::{
     prediction::{
         PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
         PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
-        PredictionSeries,
+        PredictionSeries, PredictionTrade,
     },
     venue::{BINANCE_SPOT, CapabilityId, CapabilitySet, ScopeDescriptor, VenueId, VenueRoute},
 };
@@ -280,6 +280,23 @@ impl MarketDataSource for PerfTradeHub {
         leg: PredictionLegRef,
     ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionOrderBookUpdate>>, MarketError>> {
         self.inner.subscribe_prediction_order_book(e, legs, leg)
+    }
+    fn prediction_trades(
+        &self,
+        e: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<PredictionTrade>, MarketError>> {
+        self.inner.prediction_trades(e, legs, leg, limit)
+    }
+    fn subscribe_prediction_trades(
+        &self,
+        e: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionTrade>>, MarketError>> {
+        self.inner.subscribe_prediction_trades(e, legs, leg)
     }
 }
 

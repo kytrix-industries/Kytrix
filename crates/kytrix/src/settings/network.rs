@@ -41,7 +41,7 @@ use super::modal::{
 use crate::{
     app::services::{
         ROUTE_BINANCE, ROUTE_GROUP_KYTRIX_CLOUD, ROUTE_GROUP_LONGBRIDGE, ROUTE_HYPERLIQUID,
-        ROUTE_MODEL_DOWNLOAD, ROUTE_OKX, ROUTE_POLYMARKET,
+        ROUTE_KALSHI, ROUTE_MODEL_DOWNLOAD, ROUTE_OKX, ROUTE_POLYMARKET,
     },
     updater::controller::ROUTE_UPDATER,
 };
@@ -56,6 +56,7 @@ pub enum RouteGroupId {
     Hyperliquid,
     Longbridge,
     Polymarket,
+    Kalshi,
     KytrixCloud,
     AppUpdates,
     AiModelDownloads,
@@ -70,6 +71,7 @@ impl RouteGroupId {
             Self::Hyperliquid => &[ROUTE_HYPERLIQUID],
             Self::Longbridge => ROUTE_GROUP_LONGBRIDGE,
             Self::Polymarket => &[ROUTE_POLYMARKET],
+            Self::Kalshi => &[ROUTE_KALSHI],
             Self::KytrixCloud => ROUTE_GROUP_KYTRIX_CLOUD,
             Self::AppUpdates => &[ROUTE_UPDATER],
             Self::AiModelDownloads => &[ROUTE_MODEL_DOWNLOAD],
@@ -84,6 +86,7 @@ impl RouteGroupId {
             Self::Hyperliquid => "venue.hyperliquid",
             Self::Longbridge => "venue.longbridge",
             Self::Polymarket => "venue.polymarket",
+            Self::Kalshi => "venue.kalshi",
             Self::KytrixCloud => "settings_ui.proxies.kytrix_cloud",
             Self::AppUpdates => "settings_ui.proxies.app_updates",
             Self::AiModelDownloads => "settings_ui.proxies.ai_model_downloads",
@@ -98,6 +101,7 @@ impl RouteGroupId {
             Self::Hyperliquid => "settings_ui.proxies.hyperliquid_description",
             Self::Longbridge => "settings_ui.proxies.longbridge_description",
             Self::Polymarket => "settings_ui.proxies.polymarket_description",
+            Self::Kalshi => "settings_ui.proxies.kalshi_description",
             Self::KytrixCloud => "settings_ui.proxies.kytrix_cloud_description",
             Self::AppUpdates => "settings_ui.proxies.app_updates_description",
             Self::AiModelDownloads => "settings_ui.proxies.ai_model_downloads_description",
@@ -106,12 +110,13 @@ impl RouteGroupId {
     }
 }
 
-const MARKET_ROUTE_GROUPS: [RouteGroupId; 5] = [
+const MARKET_ROUTE_GROUPS: [RouteGroupId; 6] = [
     RouteGroupId::Binance,
     RouteGroupId::Okx,
     RouteGroupId::Hyperliquid,
     RouteGroupId::Longbridge,
     RouteGroupId::Polymarket,
+    RouteGroupId::Kalshi,
 ];
 
 const KYTRIX_ROUTE_GROUPS: [RouteGroupId; 4] = [

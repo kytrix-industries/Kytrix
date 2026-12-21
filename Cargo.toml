@@ -24,6 +24,7 @@ members = [
     "crates/data/venues/hyperliquid",
     "crates/data/venues/longbridge",
     "crates/data/venues/polymarket",
+    "crates/data/venues/kalshi",
     "crates/data/kytrix_client",
     "crates/data/download",
     "crates/ai/llama_sys",
@@ -69,6 +70,7 @@ ahash = { version = "0.8.12", features = ["serde"] }
 alsa = "0.11.0"
 arc-swap = "1.9.5"
 ash = { version = "0.38.0", default-features = false, features = ["loaded", "std"] }
+aws-lc-rs = "1.19.0"
 base64 = "0.23.1"
 bindgen = "0.73.2"
 bitcode = "0.6.9"
@@ -139,9 +141,12 @@ objc2-app-kit = { version = "0.3.2", features = [
     "NSLayoutConstraint",
     "NSMenu",
     "NSMenuItem",
+    "NSOpenPanel",
+    "NSPanel",
     "NSPasteboard",
     "NSResponder",
     "NSRunningApplication",
+    "NSSavePanel",
     "NSScreen",
     "NSText",
     "NSTextInputClient",
@@ -349,6 +354,7 @@ venue_okx = { path = "crates/data/venues/okx" }
 venue_hyperliquid = { path = "crates/data/venues/hyperliquid" }
 venue_longbridge = { path = "crates/data/venues/longbridge" }
 venue_polymarket = { path = "crates/data/venues/polymarket" }
+venue_kalshi = { path = "crates/data/venues/kalshi" }
 kytrix_client = { path = "crates/data/kytrix_client" }
 download = { path = "crates/data/download" }
 widget = { path = "crates/widget" }

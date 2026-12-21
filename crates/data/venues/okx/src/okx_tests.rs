@@ -110,6 +110,7 @@ fn test_context(
         settings,
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
     }));
     let ctx = VenueContext {
         runtime,
@@ -599,6 +600,7 @@ async fn endpoints_regions_routes_timeframes_and_validators() {
                 },
                 generation: 2,
                 longbridge_credentials_generation: 1,
+                kalshi_credentials_generation: 1,
             }))
             .unwrap();
         assert_eq!(default_adapter.resolve_endpoints(&ctx), expected);
@@ -3151,6 +3153,7 @@ async fn probe_target_tracks_region_and_endpoint_override() {
                 },
                 generation: 2,
                 longbridge_credentials_generation: 1,
+                kalshi_credentials_generation: 1,
             }))
             .unwrap();
         assert_eq!(

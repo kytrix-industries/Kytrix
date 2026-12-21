@@ -1,429 +1,513 @@
-use std::{
-    collections::VecDeque,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
-use data_core::{
-    stream::{StreamEvent, StreamState},
-    time::UnixMillis,
-};
+use data_core::{download::LocalTranslator, stream::StreamEvent};
 use market_model::{
     error::MarketError,
-    ports::{CatalogReader, MarketDataSource},
+    ports::MarketDataSource,
     prediction::{
-        PredictionEventRef, PredictionLegRef, PredictionMarketRef, PredictionOrderBook,
-        PredictionOrderBookUpdate, PredictionRange, PredictionSeries,
-    },
-    venue::{CapabilityId, VenueId, VenueRoute, venues_supporting},
-};
-use tokio::time::timeout;
-use tokio_util::sync::CancellationToken;
-use widget::async_bridge::ChannelSender;
-
-use crate::{
-    book::{
-        PredictionBookState, is_missing_order_book_error, missing_order_book, update_timestamp,
-    },
-    model::{
-        PredictionBookError, PredictionMarketError, PredictionMarketSnapshot,
-        PredictionOrderBookTarget, select_market_from_event,
+        PredictionEventDetail, PredictionEventRef, PredictionLegRef, PredictionOrderBook,
+        PredictionOrderBookUpdate, PredictionSeries, PredictionTrade,
     },
 };
+use smol_str::SmolStr;
+use tokio::runtime::Handle;
+use ui::runtime::types::Dispatcher;
+use widget::async_bridge::{KeyedRpcRunner, RpcCompletion, StreamScope, WidgetChannel};
 
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-pub const LIVE_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
-pub const MAX_BUFFERED_UPDATES: usize = 2_000;
+use crate::config::{MAX_CHART_CURVES, PredictionRange};
+
+const SERIES_BATCH_INTERVAL: Duration = Duration::from_millis(100);
+const BOOK_BATCH_INTERVAL: Duration = Duration::from_millis(25);
+const TRADES_BATCH_INTERVAL: Duration = Duration::from_millis(50);
+const INITIAL_TRADES_LIMIT: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum StreamSlot {
+pub enum RpcSlot {
+    Event,
     Series,
-    OrderBook,
+    ExtraLegs,
+    Book,
+    Trades,
+    Translate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StreamKey {
+    Series,
+    Book,
+    Trades,
 }
 
 #[derive(Clone, Debug)]
-pub enum SeriesEvent {
-    Snapshot(Arc<PredictionMarketSnapshot>),
-    LiveUpdate(Arc<PredictionMarketSnapshot>),
-    Error(PredictionMarketError),
+pub struct TranslateCompletion {
+    pub event_id: SmolStr,
+    pub target_lang: SmolStr,
+    pub result: Result<Vec<(SmolStr, String)>, SmolStr>,
 }
 
 #[derive(Clone, Debug)]
-pub enum BookEvent {
-    Snapshot {
-        book: Arc<PredictionOrderBook>,
-        missing: bool,
-        live_update: bool,
-    },
-    Error(PredictionBookError),
+pub enum RpcOutput {
+    Event(
+        PredictionEventRef,
+        Result<PredictionEventDetail, MarketError>,
+    ),
+    Series(
+        PredictionEventRef,
+        PredictionRange,
+        Result<Vec<PredictionSeries>, MarketError>,
+    ),
+    ExtraLegs(
+        PredictionEventRef,
+        PredictionRange,
+        Result<Vec<PredictionSeries>, MarketError>,
+    ),
+    Book(PredictionLegRef, Result<PredictionOrderBook, MarketError>),
+    Trades(PredictionLegRef, Result<Vec<PredictionTrade>, MarketError>),
+    Translate(TranslateCompletion),
 }
 
-pub fn supported_event_venues() -> Vec<VenueId> {
-    venues_supporting(CapabilityId::PredictionEvents)
+#[derive(Clone, Debug)]
+pub enum StreamDelta {
+    Series(Vec<PredictionSeries>),
+    Book(Vec<PredictionOrderBookUpdate>),
+    Trades(Vec<PredictionTrade>),
 }
 
-pub fn supports_order_book(event: &PredictionEventRef) -> bool {
-    venues_supporting(CapabilityId::PredictionOrderBook).contains(&event.route.venue)
+pub struct PredictionService {
+    rpc: KeyedRpcRunner<RpcSlot, RpcOutput>,
+    streams: StreamScope<StreamKey>,
+    channel: WidgetChannel<StreamDelta>,
+    source: Option<Arc<dyn MarketDataSource>>,
+    translator: Option<Arc<dyn LocalTranslator>>,
+    pub active_event: Option<PredictionEventRef>,
+    pub active_range: Option<PredictionRange>,
+    pub subscribed_series_legs: Vec<PredictionLegRef>,
+    pub subscribed_book_leg: Option<PredictionLegRef>,
+    pub subscribed_trades_leg: Option<PredictionLegRef>,
 }
 
-pub fn is_route_loaded(catalog: &dyn CatalogReader, route: &VenueRoute) -> bool {
-    catalog.snapshot().is_route_loaded(route)
-}
+impl PredictionService {
+    pub fn new(
+        runtime: Handle,
+        dispatcher: Dispatcher,
+        source: Option<Arc<dyn MarketDataSource>>,
+        translator: Option<Arc<dyn LocalTranslator>>,
+    ) -> Self {
+        Self {
+            rpc: KeyedRpcRunner::new(runtime.clone(), dispatcher.clone()),
+            streams: StreamScope::new(runtime),
+            channel: WidgetChannel::new(64, dispatcher),
+            source,
+            translator,
+            active_event: None,
+            active_range: None,
+            subscribed_series_legs: Vec::new(),
+            subscribed_book_leg: None,
+            subscribed_trades_leg: None,
+        }
+    }
 
-pub async fn run_series_stream(
-    market_source: Arc<dyn MarketDataSource>,
-    event_ref: PredictionEventRef,
-    requested_market: Option<PredictionMarketRef>,
-    range: PredictionRange,
-    revisions: Arc<AtomicU64>,
-    cancel: CancellationToken,
-    sender: ChannelSender<SeriesEvent>,
-) {
-    let event_res = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return,
-        res = timeout(REQUEST_TIMEOUT, market_source.prediction_event(event_ref.clone())) => res,
-    };
-    let event = match event_res {
-        Ok(Ok(event)) => event,
-        Ok(Err(error)) => {
-            let _ = sender
-                .send_event(SeriesEvent::Error(map_market_error(error)))
-                .await;
+    pub fn set_services(
+        &mut self,
+        source: Option<Arc<dyn MarketDataSource>>,
+        translator: Option<Arc<dyn LocalTranslator>>,
+    ) {
+        self.source = source;
+        self.translator = translator;
+    }
+
+    pub fn translator(&self) -> Option<&Arc<dyn LocalTranslator>> {
+        self.translator.as_ref()
+    }
+
+    pub fn reset_for_event(&mut self, event: Option<PredictionEventRef>) {
+        self.rpc.cancel_all();
+        self.streams.stop_all();
+        let _ = self.channel.advance_epoch();
+        self.active_event = event;
+        self.active_range = None;
+        self.subscribed_series_legs.clear();
+        self.subscribed_book_leg = None;
+        self.subscribed_trades_leg = None;
+    }
+
+    pub fn request_event(&mut self, event: PredictionEventRef) {
+        self.reset_for_event(Some(event.clone()));
+        let Some(source) = self.source.clone() else {
+            return;
+        };
+        self.rpc.call(RpcSlot::Event, move |token| async move {
+            if token.is_cancelled() {
+                return RpcOutput::Event(event, Err(MarketError::Cancelled));
+            }
+            let res = source.prediction_event(event.clone()).await;
+            RpcOutput::Event(event, res)
+        });
+    }
+
+    pub fn request_series(
+        &mut self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        range: PredictionRange,
+    ) {
+        let capped: Vec<PredictionLegRef> = legs.into_iter().take(MAX_CHART_CURVES).collect();
+        self.active_event = Some(event.clone());
+        self.active_range = Some(range);
+        self.subscribed_series_legs = capped.clone();
+        self.streams.stop(&StreamKey::Series);
+
+        let Some(source) = self.source.clone() else {
+            return;
+        };
+        if capped.is_empty() {
             return;
         }
-        Err(_) => {
-            let _ = sender
-                .send_event(SeriesEvent::Error(PredictionMarketError::Timeout {
-                    seconds: REQUEST_TIMEOUT.as_secs(),
-                }))
+        let legs_for_rpc = capped.clone();
+        let event_for_rpc = event.clone();
+        self.rpc.call(RpcSlot::Series, move |token| async move {
+            if token.is_cancelled() {
+                return RpcOutput::Series(event_for_rpc, range, Err(MarketError::Cancelled));
+            }
+            let res = source
+                .prediction_series(event_for_rpc.clone(), legs_for_rpc, range.to_market_range())
                 .await;
+            RpcOutput::Series(event_for_rpc, range, res)
+        });
+
+        self.start_series_stream(event, capped);
+    }
+
+    pub fn sync_visible_legs(
+        &mut self,
+        event: &PredictionEventRef,
+        desired_legs: &[PredictionLegRef],
+        range: PredictionRange,
+    ) {
+        let capped: Vec<PredictionLegRef> = desired_legs
+            .iter()
+            .take(MAX_CHART_CURVES)
+            .cloned()
+            .collect();
+        if self.active_event.as_ref() != Some(event) || self.active_range != Some(range) {
+            self.request_series(event.clone(), capped, range);
             return;
         }
-    };
-
-    let Some(market) = select_market_from_event(&event, requested_market.as_ref()) else {
-        let _ = sender
-            .send_event(SeriesEvent::Error(PredictionMarketError::NoMarkets))
-            .await;
-        return;
-    };
-
-    let leg_refs: Vec<PredictionLegRef> = market.legs.iter().map(|leg| leg.leg.clone()).collect();
-    let sub_res = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return,
-        res = timeout(
-            REQUEST_TIMEOUT,
-            market_source.subscribe_prediction_series(event.event.clone(), leg_refs.clone()),
-        ) => res,
-    };
-    let mut subscription = match sub_res {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(error)) => {
-            let _ = sender
-                .send_event(SeriesEvent::Error(map_market_error(error)))
-                .await;
+        if self.subscribed_series_legs == capped {
             return;
         }
-        Err(_) => {
-            let _ = sender
-                .send_event(SeriesEvent::Error(PredictionMarketError::Timeout {
-                    seconds: REQUEST_TIMEOUT.as_secs(),
-                }))
-                .await;
-            return;
+
+        let added: Vec<PredictionLegRef> = capped
+            .iter()
+            .filter(|leg| !self.subscribed_series_legs.contains(leg))
+            .cloned()
+            .collect();
+        self.subscribed_series_legs = capped.clone();
+        self.streams.stop(&StreamKey::Series);
+
+        if !added.is_empty()
+            && let Some(source) = self.source.clone()
+        {
+            let ev = event.clone();
+            self.rpc.call(RpcSlot::ExtraLegs, move |token| async move {
+                if token.is_cancelled() {
+                    return RpcOutput::ExtraLegs(ev, range, Err(MarketError::Cancelled));
+                }
+                let res = source
+                    .prediction_series(ev.clone(), added, range.to_market_range())
+                    .await;
+                RpcOutput::ExtraLegs(ev, range, res)
+            });
         }
-    };
 
-    let mut buffered: VecDeque<Vec<PredictionSeries>> = VecDeque::new();
-    let fetch = timeout(
-        REQUEST_TIMEOUT,
-        market_source.prediction_series(event.event.clone(), leg_refs, range),
-    );
-    tokio::pin!(fetch);
+        if !capped.is_empty() {
+            self.start_series_stream(event.clone(), capped);
+        }
+    }
 
-    let history_res = loop {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => return,
-            res = &mut fetch => break res,
-            item = subscription.recv() => match item {
-                Some(StreamEvent::Item(series)) => {
-                    buffered.push_back(series);
-                    if buffered.len() > MAX_BUFFERED_UPDATES {
-                        buffered.pop_front();
+    fn start_series_stream(&mut self, event: PredictionEventRef, legs: Vec<PredictionLegRef>) {
+        let Some(source) = self.source.clone() else {
+            return;
+        };
+        let sender = self.channel.sender();
+        self.streams
+            .start_or_replace(StreamKey::Series, move |_epoch, token| async move {
+                let Ok(mut stream) = source.subscribe_prediction_series(event, legs).await else {
+                    return;
+                };
+                let mut pending: Vec<PredictionSeries> = Vec::new();
+                let mut ticker = tokio::time::interval(SERIES_BATCH_INTERVAL);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = token.cancelled() => {
+                            stream.cancel();
+                            break;
+                        }
+                        _ = ticker.tick() => {
+                            if !pending.is_empty() {
+                                let batch = std::mem::take(&mut pending);
+                                let _ = sender.send_event(StreamDelta::Series(batch)).await;
+                            }
+                        }
+                        item = stream.recv() => {
+                            match item {
+                                Some(StreamEvent::Item(batch)) => {
+                                    pending.extend(batch);
+                                }
+                                Some(StreamEvent::GapDetected | StreamEvent::Status(_)) => {}
+                                None => {
+                                    if !pending.is_empty() {
+                                        let batch = std::mem::take(&mut pending);
+                                        let _ = sender.send_event(StreamDelta::Series(batch)).await;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
-                Some(StreamEvent::Status(StreamState::Closed(_))) | None => {
-                    let _ = sender.send_event(SeriesEvent::Error(PredictionMarketError::Disconnected)).await;
-                    return;
-                }
-                Some(StreamEvent::GapDetected | StreamEvent::Status(_)) => {}
-            },
-        }
-    };
-
-    let history = match history_res {
-        Ok(Ok(series)) => series,
-        Ok(Err(error)) => {
-            let _ = sender
-                .send_event(SeriesEvent::Error(map_market_error(error)))
-                .await;
-            return;
-        }
-        Err(_) => {
-            let _ = sender
-                .send_event(SeriesEvent::Error(PredictionMarketError::Timeout {
-                    seconds: REQUEST_TIMEOUT.as_secs(),
-                }))
-                .await;
-            return;
-        }
-    };
-
-    let mut rev = next_revision(&revisions);
-    let mut snapshot = PredictionMarketSnapshot::from_loaded(rev, range, event, market, history);
-    for update in buffered {
-        rev = next_revision(&revisions);
-        snapshot = snapshot.with_live(update, rev);
-    }
-    if sender
-        .send_event(SeriesEvent::Snapshot(Arc::new(snapshot.clone())))
-        .await
-        .is_err()
-    {
-        return;
+            });
     }
 
-    let mut flush = tokio::time::interval(LIVE_FLUSH_INTERVAL);
-    flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    flush.tick().await;
-    let mut pending = false;
+    pub fn sync_sub_panel_streams(
+        &mut self,
+        event: &PredictionEventRef,
+        all_legs: &[PredictionLegRef],
+        focused_leg: Option<&PredictionLegRef>,
+        sub_panel_open: bool,
+    ) {
+        if !sub_panel_open {
+            self.stop_sub_panel_streams();
+            return;
+        }
+        let Some(leg) = focused_leg else {
+            self.stop_sub_panel_streams();
+            return;
+        };
 
-    loop {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => return,
-            _ = flush.tick() => {
-                if !pending {
-                    continue;
-                }
-                pending = false;
-                if sender
-                    .send_event(SeriesEvent::LiveUpdate(Arc::new(snapshot.clone())))
+        let leg_changed = self.subscribed_book_leg.as_ref() != Some(leg);
+        if leg_changed || !self.streams.is_active(&StreamKey::Book) {
+            self.request_book(event.clone(), all_legs.to_vec(), leg.clone());
+        }
+        if leg_changed || !self.streams.is_active(&StreamKey::Trades) {
+            self.request_trades(event.clone(), all_legs.to_vec(), leg.clone());
+        }
+    }
+
+    pub fn stop_sub_panel_streams(&mut self) {
+        self.rpc.cancel_slot(&RpcSlot::Book);
+        self.rpc.cancel_slot(&RpcSlot::Trades);
+        self.streams.stop(&StreamKey::Book);
+        self.streams.stop(&StreamKey::Trades);
+        self.subscribed_book_leg = None;
+        self.subscribed_trades_leg = None;
+    }
+
+    pub fn request_book(
+        &mut self,
+        event: PredictionEventRef,
+        all_legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) {
+        self.subscribed_book_leg = Some(leg.clone());
+        self.streams.stop(&StreamKey::Book);
+        let Some(source) = self.source.clone() else {
+            return;
+        };
+
+        let src_rpc = Arc::clone(&source);
+        let ev_rpc = event.clone();
+        let legs_rpc = all_legs.clone();
+        let leg_rpc = leg.clone();
+        self.rpc.call(RpcSlot::Book, move |token| async move {
+            if token.is_cancelled() {
+                return RpcOutput::Book(leg_rpc, Err(MarketError::Cancelled));
+            }
+            let res = src_rpc
+                .prediction_order_book(ev_rpc, legs_rpc, leg_rpc.clone())
+                .await;
+            RpcOutput::Book(leg_rpc, res)
+        });
+
+        let sender = self.channel.sender();
+        self.streams
+            .start_or_replace(StreamKey::Book, move |_epoch, token| async move {
+                let Ok(mut stream) = source
+                    .subscribe_prediction_order_book(event, all_legs, leg)
                     .await
-                    .is_err()
-                {
+                else {
                     return;
+                };
+                let mut pending: Vec<PredictionOrderBookUpdate> = Vec::new();
+                let mut ticker = tokio::time::interval(BOOK_BATCH_INTERVAL);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = token.cancelled() => {
+                            stream.cancel();
+                            break;
+                        }
+                        _ = ticker.tick() => {
+                            if !pending.is_empty() {
+                                let batch = std::mem::take(&mut pending);
+                                let _ = sender.send_event(StreamDelta::Book(batch)).await;
+                            }
+                        }
+                        item = stream.recv() => {
+                            match item {
+                                Some(StreamEvent::Item(batch)) => {
+                                    pending.extend(batch);
+                                }
+                                Some(StreamEvent::GapDetected | StreamEvent::Status(_)) => {}
+                                None => {
+                                    if !pending.is_empty() {
+                                        let batch = std::mem::take(&mut pending);
+                                        let _ = sender.send_event(StreamDelta::Book(batch)).await;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
+            });
+    }
+
+    pub fn request_trades(
+        &mut self,
+        event: PredictionEventRef,
+        all_legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) {
+        self.subscribed_trades_leg = Some(leg.clone());
+        self.streams.stop(&StreamKey::Trades);
+        let Some(source) = self.source.clone() else {
+            return;
+        };
+
+        let src_rpc = Arc::clone(&source);
+        let ev_rpc = event.clone();
+        let legs_rpc = all_legs.clone();
+        let leg_rpc = leg.clone();
+        self.rpc.call(RpcSlot::Trades, move |token| async move {
+            if token.is_cancelled() {
+                return RpcOutput::Trades(leg_rpc, Err(MarketError::Cancelled));
             }
-            item = subscription.recv() => match item {
-                Some(StreamEvent::Item(update)) => {
-                    rev = next_revision(&revisions);
-                    snapshot = snapshot.with_live(update, rev);
-                    pending = true;
-                }
-                Some(StreamEvent::Status(StreamState::Closed(_))) | None => {
-                    let _ = sender.send_event(SeriesEvent::Error(PredictionMarketError::Disconnected)).await;
+            let res = src_rpc
+                .prediction_trades(ev_rpc, legs_rpc, leg_rpc.clone(), INITIAL_TRADES_LIMIT)
+                .await;
+            RpcOutput::Trades(leg_rpc, res)
+        });
+
+        let sender = self.channel.sender();
+        self.streams
+            .start_or_replace(StreamKey::Trades, move |_epoch, token| async move {
+                let Ok(mut stream) = source
+                    .subscribe_prediction_trades(event, all_legs, leg)
+                    .await
+                else {
                     return;
-                }
-                Some(StreamEvent::GapDetected | StreamEvent::Status(_)) => {}
-            },
-        }
-    }
-}
-
-pub async fn run_order_book_stream(
-    market_source: Arc<dyn MarketDataSource>,
-    target: PredictionOrderBookTarget,
-    cancel: CancellationToken,
-    sender: ChannelSender<BookEvent>,
-) {
-    let sub_res = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return,
-        res = timeout(
-            REQUEST_TIMEOUT,
-            market_source.subscribe_prediction_order_book(
-                target.event.clone(),
-                target.legs.clone(),
-                target.leg.clone(),
-            ),
-        ) => res,
-    };
-    let mut subscription = match sub_res {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(error)) if is_missing_order_book_error(&error) => {
-            let _ = sender
-                .send_event(BookEvent::Snapshot {
-                    book: Arc::new(missing_order_book(&target.leg)),
-                    missing: true,
-                    live_update: false,
-                })
-                .await;
-            return;
-        }
-        Ok(Err(error)) => {
-            let _ = sender
-                .send_event(BookEvent::Error(map_book_error(error)))
-                .await;
-            return;
-        }
-        Err(_) => {
-            let _ = sender
-                .send_event(BookEvent::Error(PredictionBookError::Timeout))
-                .await;
-            return;
-        }
-    };
-
-    let mut buffered: VecDeque<Vec<PredictionOrderBookUpdate>> = VecDeque::new();
-    let fetch = timeout(
-        REQUEST_TIMEOUT,
-        market_source.prediction_order_book(
-            target.event.clone(),
-            target.legs.clone(),
-            target.leg.clone(),
-        ),
-    );
-    tokio::pin!(fetch);
-
-    let fetch_res = loop {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => return,
-            res = &mut fetch => break res,
-            item = subscription.recv() => match item {
-                Some(StreamEvent::Item(updates)) => {
-                    buffered.push_back(updates);
-                    if buffered.len() > MAX_BUFFERED_UPDATES {
-                        buffered.pop_front();
+                };
+                let mut pending: Vec<PredictionTrade> = Vec::new();
+                let mut ticker = tokio::time::interval(TRADES_BATCH_INTERVAL);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = token.cancelled() => {
+                            stream.cancel();
+                            break;
+                        }
+                        _ = ticker.tick() => {
+                            if !pending.is_empty() {
+                                let batch = std::mem::take(&mut pending);
+                                let _ = sender.send_event(StreamDelta::Trades(batch)).await;
+                            }
+                        }
+                        item = stream.recv() => {
+                            match item {
+                                Some(StreamEvent::Item(batch)) => {
+                                    pending.extend(batch);
+                                }
+                                Some(StreamEvent::GapDetected | StreamEvent::Status(_)) => {}
+                                None => {
+                                    if !pending.is_empty() {
+                                        let batch = std::mem::take(&mut pending);
+                                        let _ = sender.send_event(StreamDelta::Trades(batch)).await;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
-                Some(StreamEvent::Status(StreamState::Closed(_))) | None => {
-                    let _ = sender.send_event(BookEvent::Error(PredictionBookError::Disconnected)).await;
-                    return;
-                }
-                Some(StreamEvent::GapDetected | StreamEvent::Status(_)) => {}
-            },
-        }
-    };
+            });
+    }
 
-    let (initial_book, mut is_missing) = match fetch_res {
-        Ok(Ok(book)) => (book, false),
-        Ok(Err(error)) if is_missing_order_book_error(&error) => {
-            (missing_order_book(&target.leg), true)
+    pub fn request_translation(
+        &mut self,
+        event_id: SmolStr,
+        target_lang: SmolStr,
+        items: Vec<(SmolStr, String)>,
+    ) -> bool {
+        let Some(translator) = self.translator.clone() else {
+            return false;
+        };
+        if !translator.is_build_supported() || !translator.is_model_loaded() {
+            return false;
         }
-        Ok(Err(error)) => {
-            let _ = sender
-                .send_event(BookEvent::Error(map_book_error(error)))
-                .await;
-            return;
-        }
-        Err(_) => {
-            let _ = sender
-                .send_event(BookEvent::Error(PredictionBookError::Timeout))
-                .await;
-            return;
-        }
-    };
-
-    let page_ts = initial_book.timestamp;
-    let mut state = PredictionBookState::from_snapshot(&initial_book);
-    for batch in buffered {
-        for update in &batch {
-            let ts = update_timestamp(update);
-            let applies = match update {
-                PredictionOrderBookUpdate::Replace { .. } => {
-                    page_ts == UnixMillis::ZERO || ts > page_ts
-                }
-                PredictionOrderBookUpdate::Levels { .. }
-                | PredictionOrderBookUpdate::TickSize { .. }
-                | PredictionOrderBookUpdate::LastTrade { .. } => ts >= page_ts,
-            };
-            if applies && state.apply(update) {
-                is_missing = false;
+        self.rpc.call(RpcSlot::Translate, move |token| async move {
+            if token.is_cancelled() {
+                return RpcOutput::Translate(TranslateCompletion {
+                    event_id,
+                    target_lang,
+                    result: Err(SmolStr::new_static("cancelled")),
+                });
             }
-        }
+            let result = translator
+                .translate_batch(target_lang.as_str(), items)
+                .await;
+            RpcOutput::Translate(TranslateCompletion {
+                event_id,
+                target_lang,
+                result,
+            })
+        });
+        true
     }
 
-    if sender
-        .send_event(BookEvent::Snapshot {
-            book: Arc::new(state.snapshot(&target.leg)),
-            missing: is_missing,
-            live_update: false,
-        })
-        .await
-        .is_err()
-    {
-        return;
+    pub fn drain_rpcs(&mut self) -> Vec<RpcCompletion<RpcSlot, RpcOutput>> {
+        self.rpc.drain()
     }
 
-    loop {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => return,
-            item = subscription.recv() => match item {
-                Some(StreamEvent::Item(updates)) => {
-                    let mut accepted = false;
-                    for update in &updates {
-                        accepted |= state.apply(update);
-                    }
-                    if !accepted {
-                        continue;
-                    }
-                    is_missing = false;
-                    if sender
-                        .send_event(BookEvent::Snapshot {
-                            book: Arc::new(state.snapshot(&target.leg)),
-                            missing: false,
-                            live_update: true,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-                Some(StreamEvent::Status(StreamState::Closed(_))) | None => {
-                    if is_missing {
-                        return;
-                    }
-                    let _ = sender.send_event(BookEvent::Error(PredictionBookError::Disconnected)).await;
-                    return;
-                }
-                Some(StreamEvent::GapDetected | StreamEvent::Status(_)) => {}
-            },
-        }
+    pub fn drain_streams(&mut self) -> Vec<StreamDelta> {
+        self.channel.drain_events()
     }
-}
 
-fn next_revision(revisions: &AtomicU64) -> u64 {
-    revisions.fetch_add(1, Ordering::Relaxed).saturating_add(1)
-}
-
-fn map_market_error(error: MarketError) -> PredictionMarketError {
-    match error {
-        MarketError::VenueNotLoaded(_) => PredictionMarketError::MarketUnloaded {
-            venues: supported_event_venues(),
-        },
-        MarketError::UnsupportedCapability { .. } => PredictionMarketError::UnsupportedCapability,
-        MarketError::ServiceClosed => PredictionMarketError::ServiceUnavailable,
-        MarketError::Timeout => PredictionMarketError::Timeout {
-            seconds: REQUEST_TIMEOUT.as_secs(),
-        },
-        other => PredictionMarketError::Market(other),
+    pub fn is_series_stream_active(&self) -> bool {
+        self.streams.epoch_of(&StreamKey::Series).is_some()
     }
-}
 
-fn map_book_error(error: MarketError) -> PredictionBookError {
-    match error {
-        MarketError::Timeout => PredictionBookError::Timeout,
-        MarketError::ServiceClosed => PredictionBookError::Disconnected,
-        other => PredictionBookError::Market(other),
+    pub fn is_book_stream_active(&self) -> bool {
+        self.streams.epoch_of(&StreamKey::Book).is_some()
+    }
+
+    pub fn is_trades_stream_active(&self) -> bool {
+        self.streams.epoch_of(&StreamKey::Trades).is_some()
+    }
+
+    pub fn active_stream_count(&mut self) -> usize {
+        self.streams.active_count()
+    }
+
+    pub fn is_event_loading(&self) -> bool {
+        self.rpc.is_in_flight(&RpcSlot::Event)
+    }
+
+    pub fn is_series_loading(&self) -> bool {
+        self.rpc.is_in_flight(&RpcSlot::Series)
     }
 }

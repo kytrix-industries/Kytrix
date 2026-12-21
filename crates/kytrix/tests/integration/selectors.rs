@@ -1,11 +1,16 @@
 use std::{sync::Arc, time::Duration};
 
+use aws_lc_rs::{
+    encoding::AsDer,
+    rsa::{KeyPair as RsaKeyPair, KeySize},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use config::schema::{AppConfig, NamedProxyConfig, ProxyProtocol, ProxyRoute};
-use data_core::{decimal::parse_decimal, time::UnixMillis};
+use data_core::{decimal::parse_decimal, download::LocalTranslator, time::UnixMillis};
 use i18n::locale::Locale;
 use jiff::Timestamp;
 use kytrix::{
-    app::services::ROUTE_BINANCE,
+    app::{ai_runtime::SwappableLocalTranslator, services::ROUTE_BINANCE},
     selector::{modal::SelectorKind, trading::ActiveTarget},
     settings::search::SettingsPageId,
 };
@@ -21,8 +26,8 @@ use market_model::{
     },
     venue::{
         BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP,
-        HYPERLIQUID_CORE_SPOT, LONGBRIDGE_US, OKX_SPOT, OKX_SWAP, POLYMARKET_PREDICT,
-        ScopeDescriptor, VenueId, VenueRoute,
+        HYPERLIQUID_CORE_SPOT, KALSHI_PREDICT, LONGBRIDGE_US, OKX_SPOT, OKX_SWAP,
+        POLYMARKET_PREDICT, ScopeDescriptor, VenueId, VenueRoute,
     },
 };
 use parking_lot::Mutex;
@@ -2473,7 +2478,7 @@ fn prediction_selector_split_picker_unloaded_connect_and_inplace_3col_cards() {
             .expect("prediction selector");
         assert_eq!(
             pred.available_venues(),
-            &[VenueId::Polymarket, VenueId::Hyperliquid]
+            &[VenueId::Polymarket, VenueId::Kalshi, VenueId::Hyperliquid]
         );
         assert_eq!(pred.active_venue(), Some(VenueId::Polymarket));
         assert!(!pred.is_active_venue_loaded());
@@ -2916,4 +2921,549 @@ fn prediction_selector_stacked_settings_escape_and_connect_focuses_search() {
         Some(search_input.id),
         "PredictionSelector SearchInput must receive focus after connecting venue in-place"
     );
+}
+
+fn generate_test_rsa_2048_pkcs8_pem() -> String {
+    let kp = RsaKeyPair::generate(KeySize::Rsa2048).expect("generate rsa 2048");
+    let pkcs8_der = kp.as_der().expect("pkcs8 der");
+    let b64 = STANDARD.encode(pkcs8_der.as_ref());
+    let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(chunk).expect("utf8"));
+        pem.push('\n');
+    }
+    pem.push_str("-----END PRIVATE KEY-----");
+    pem
+}
+
+#[test]
+fn kalshi_credentials_modal_and_selector() {
+    use config::secret::SecretStore;
+
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+
+    let host_translator = h
+        .shell
+        .host()
+        .services
+        .get::<dyn LocalTranslator>()
+        .expect("LocalTranslator must be injected into WidgetHost services");
+    assert_eq!(
+        host_translator.is_build_supported(),
+        SwappableLocalTranslator::is_build_supported()
+    );
+    assert!(!host_translator.is_model_loaded());
+    h.shell.services().ai_translator.set_custom_backend(
+        SmolStr::new_static("test-hy-mt2"),
+        Arc::new(FakeLocalTranslator),
+    );
+    assert!(host_translator.is_model_loaded());
+
+    let kalshi_route = VenueRoute::new_static(VenueId::Kalshi, KALSHI_PREDICT);
+    h.market
+        .state
+        .write()
+        .credentials_needed
+        .insert(VenueId::Kalshi, true);
+    h.market.set_venue_load_fixture(
+        VenueId::Kalshi,
+        vec![ScopeDescriptor {
+            route: kalshi_route.clone(),
+            capabilities: CapabilitySet::EMPTY
+                .with(CapabilityId::PredictionEvents)
+                .with(CapabilityId::PredictionOrderBook)
+                .with(CapabilityId::PredictionTrades),
+            has_catalog: false,
+        }],
+        Vec::new(),
+    );
+    let cat_econ = PredictionCategory {
+        key: SmolStr::new_static("economics"),
+        label: SmolStr::new_static("Economics"),
+    };
+    let kalshi_ev_ref = PredictionEventRef {
+        route: kalshi_route.clone(),
+        event_id: SmolStr::new_static("KXFED-26JUL"),
+    };
+    h.market.state.write().prediction_pages.insert(
+        VenueId::Kalshi,
+        Ok(PredictionEventsPage {
+            events: vec![
+                PredictionEventCard {
+                    event: kalshi_ev_ref.clone(),
+                    title: SmolStr::new_static("Fed Decision in July 2026?"),
+                    category: cat_econ.clone(),
+                    end_time: UnixMillis::new(1_785_500_000_000),
+                    volume: Some(parse_decimal("150000").expect("dec")),
+                    liquidity: Some(parse_decimal("32000").expect("dec")),
+                    options: vec![PredictionOptionSummary {
+                        label: SmolStr::new_static("Cut 25bps"),
+                        probability: Some(parse_decimal("0.55").expect("dec")),
+                    }],
+                },
+                PredictionEventCard {
+                    event: PredictionEventRef {
+                        route: kalshi_route,
+                        event_id: SmolStr::new_static("KXCPI-26JUL"),
+                    },
+                    title: SmolStr::new_static("July CPI Above 2.5%?"),
+                    category: cat_econ.clone(),
+                    end_time: UnixMillis::new(1_785_600_000_000),
+                    volume: Some(parse_decimal("90000").expect("dec")),
+                    liquidity: Some(parse_decimal("18000").expect("dec")),
+                    options: vec![PredictionOptionSummary {
+                        label: SmolStr::new_static("Yes"),
+                        probability: Some(parse_decimal("0.42").expect("dec")),
+                    }],
+                },
+            ],
+            categories: vec![cat_econ],
+            next_cursor: None,
+        }),
+    );
+
+    let picked: Arc<Mutex<Option<InstrumentSelection>>> = Arc::new(Mutex::new(None));
+    let picked_cb = Arc::clone(&picked);
+    let _picker = h.shell.open_instrument_picker(
+        InstrumentPickerRequest {
+            pane_id: PaneId::generate(),
+            tab_id: None,
+            capability: InstrumentCapabilitySpec {
+                required_capability: CapabilityId::PredictionEvents,
+                kind_filter: InstrumentKindFilter::Kind(InstrumentKind::Outcome),
+                venue_only: None,
+            },
+            current: None,
+            purpose: InstrumentPickerPurpose::ReplaceTab,
+        },
+        Box::new(move |sel| {
+            *picked_cb.lock() = Some(sel);
+        }),
+    );
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+
+    let modal0 = h
+        .shell
+        .selector_modal()
+        .prediction()
+        .expect("pred")
+        .mounted_modal()
+        .expect("prediction modal");
+
+    let kalshi_row = {
+        let win = h.headless.window(h.win_id).expect("win");
+        dom_nodes(win)
+            .into_iter()
+            .find(|n| {
+                n.visible && is_descendant(win, n.id, modal0) && n.text.as_deref() == Some("Kalshi")
+            })
+            .and_then(|n| win.parent(n.id))
+            .expect("kalshi left row")
+    };
+    h.click_node(kalshi_row);
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+
+    {
+        let pred = h.shell.selector_modal().prediction().expect("pred");
+        assert_eq!(pred.active_venue(), Some(VenueId::Kalshi));
+        assert!(!pred.is_active_venue_loaded());
+    }
+    assert!(h.key_down(KeyCode::Enter, Modifiers::default()));
+    h.step_ms(16.0);
+    assert!(h.shell.selector_modal().is_open());
+
+    let creds_btn = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let label = h
+            .shell
+            .host()
+            .language
+            .translate()
+            .text("shell.selector.configure_credentials");
+        find_visible_button_by_text(win, modal0, label.as_str())
+            .expect("kalshi configure credentials btn")
+    };
+    h.click_node(creds_btn);
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+    assert!(h.shell.kalshi_credentials_modal().is_open());
+    assert!(h.shell.kalshi_credentials_modal().auto_connect_on_save());
+    assert!(h.shell.selector_modal().is_open());
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .open_overlay_count(),
+        2
+    );
+
+    assert!(h.key_down(KeyCode::Escape, Modifiers::default()));
+    for _ in 0..12 {
+        h.step_ms(16.0);
+    }
+    assert!(!h.shell.kalshi_credentials_modal().is_open());
+    assert!(h.shell.selector_modal().is_open());
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        let focused = win
+            .focused_node()
+            .expect("focus restored to PredictionSelector after dismissing Kalshi modal");
+        assert!(is_descendant(win, focused, modal0));
+    }
+
+    let creds_btn_2 = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let label = h
+            .shell
+            .host()
+            .language
+            .translate()
+            .text("shell.selector.configure_credentials");
+        find_visible_button_by_text(win, modal0, label.as_str())
+            .expect("kalshi configure credentials btn 2")
+    };
+    h.click_node(creds_btn_2);
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+    assert!(h.shell.kalshi_credentials_modal().is_open());
+
+    let (key_id_node, rsa_node, import_btn, save_btn, banner_node) = {
+        let k = h.shell.kalshi_credentials_modal();
+        (
+            k.key_id_node().expect("key_id_node"),
+            k.rsa_key_node().expect("rsa_key_node"),
+            k.import_pem_button_node().expect("import_pem_button_node"),
+            k.save_button_node().expect("save_button_node"),
+            k.alert_banner_node().expect("alert_banner_node"),
+        )
+    };
+    h.click_node(key_id_node);
+    h.type_text("kalshi-test-key-id");
+    h.click_node(rsa_node);
+    h.type_text("not-a-valid-pem");
+    h.step_ms(16.0);
+    h.click_node(save_btn);
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+
+    assert!(
+        h.shell.kalshi_credentials_modal().is_open(),
+        "invalid PEM must be rejected without closing modal"
+    );
+    assert!(
+        !h.shell
+            .services()
+            .config
+            .current()
+            .venues
+            .kalshi_has_credentials
+    );
+    {
+        let banner_texts: Vec<SmolStr> = h
+            .collect_subtree_texts(banner_node)
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect();
+        let expected_err = h
+            .shell
+            .host()
+            .language
+            .translate()
+            .text("shell.credentials.invalid_pem");
+        assert!(
+            banner_texts.contains(&expected_err),
+            "expected invalid PEM error in banner, got {banner_texts:?}"
+        );
+    }
+    assert!(h.rt.block_on(async {
+        h.secrets
+            .get(&venue_kalshi::credentials::api_key_id_secret_key())
+            .await
+            .expect("get key")
+            .is_none()
+    }));
+
+    let pem_dir = tempfile::TempDir::new().expect("pem tempdir");
+    let pem_path = pem_dir.path().join("kalshi-test.pem");
+    let valid_pem = generate_test_rsa_2048_pkcs8_pem();
+    std::fs::write(&pem_path, &valid_pem).expect("write pem");
+    h.file_picker.push_response(Some(pem_path));
+
+    let gen_before = h
+        .shell
+        .services()
+        .config
+        .subscribe_venues()
+        .borrow()
+        .kalshi_credentials_generation;
+
+    h.click_node(import_btn);
+    h.wait_until(Duration::from_secs(3), |h| {
+        let win = h.headless.window(h.win_id).expect("win");
+        !h.shell.kalshi_credentials_modal().is_importing()
+            && win
+                .editor_text(rsa_node)
+                .is_some_and(|t| t.contains("-----BEGIN PRIVATE KEY-----"))
+    });
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+
+    let specs = h.file_picker.specs();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(
+        specs[0].normalized_extensions(),
+        vec![SmolStr::new_static("pem"), SmolStr::new_static("key")]
+    );
+
+    h.click_node(save_btn);
+    h.wait_until(Duration::from_secs(3), |h| {
+        !h.shell.kalshi_credentials_modal().is_open()
+            && h.shell
+                .services()
+                .venue_directory
+                .is_loaded(VenueId::Kalshi)
+            && h.shell
+                .selector_modal()
+                .prediction()
+                .is_some_and(|p| p.is_active_venue_loaded() && p.cards().len() == 2)
+    });
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+
+    let venues_snap = h
+        .shell
+        .services()
+        .config
+        .subscribe_venues()
+        .borrow()
+        .clone();
+    assert!(
+        h.shell
+            .services()
+            .config
+            .current()
+            .venues
+            .kalshi_has_credentials
+    );
+    assert!(venues_snap.kalshi_credentials_generation > gen_before);
+    h.rt.block_on(async {
+        let stored_key_id = h
+            .secrets
+            .get(&venue_kalshi::credentials::api_key_id_secret_key())
+            .await
+            .expect("get key id")
+            .expect("stored key id");
+        let stored_pem = h
+            .secrets
+            .get(&venue_kalshi::credentials::rsa_private_key_secret_key())
+            .await
+            .expect("get pem")
+            .expect("stored pem");
+        assert_eq!(stored_key_id.as_str(), "kalshi-test-key-id");
+        assert_eq!(stored_pem.as_str(), valid_pem.as_str());
+    });
+
+    let modal_after = h
+        .shell
+        .selector_modal()
+        .prediction()
+        .expect("pred")
+        .mounted_modal()
+        .expect("modal after");
+    assert_eq!(
+        modal_after, modal0,
+        "Kalshi connect must transition PredictionSelector in-place from credential card to event cards"
+    );
+
+    h.shell
+        .selector_modal_mut()
+        .prediction_mut()
+        .expect("pred")
+        .select_event(kalshi_ev_ref);
+    assert!(h.key_down(KeyCode::Enter, Modifiers::default()));
+    h.step_ms(16.0);
+    assert!(!h.shell.selector_modal().is_open());
+    assert_eq!(
+        picked.lock().as_ref().map(|s| s.listing.symbol.as_str()),
+        Some("KXFED-26JUL")
+    );
+
+    h.shell
+        .settings_modal_mut()
+        .open(SettingsPageId::ProxyRoutes);
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+    let proxy_modal = h.shell.settings_modal().active_modal_node().expect("modal");
+    let proxy_texts: Vec<SmolStr> = h
+        .collect_subtree_texts(proxy_modal)
+        .into_iter()
+        .map(|(_, t)| t)
+        .collect();
+    assert!(proxy_texts.iter().any(|t| t == "Kalshi"));
+
+    h.shell
+        .settings_modal_mut()
+        .open(SettingsPageId::MarketSources);
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+    let tr = h.shell.host().language.translate().clone();
+    let edit_label = tr.text("settings_ui.market_participants.kalshi_edit");
+    let clear_label = tr.text("settings_ui.market_participants.kalshi_clear");
+    let kalshi_creds_title = tr.text("settings_ui.market_participants.kalshi_credentials_title");
+    let sources_modal = h.shell.settings_modal().active_modal_node().expect("modal");
+    let kalshi_card = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let body = win.children(sources_modal)[2];
+        let detail_pane = win.children(body)[2];
+        let scroll_outer = win.children(detail_pane)[0];
+        let body_scroll = win.first_child(scroll_outer).expect("body scroll");
+        let body_inner = win.first_child(body_scroll).expect("body inner");
+        win.children(body_inner)
+            .into_iter()
+            .find(|&card| {
+                h.collect_subtree_texts(card)
+                    .iter()
+                    .any(|(_, t)| t == &kalshi_creds_title)
+            })
+            .expect("kalshi section card")
+    };
+
+    let scroll_settings_target = |h: &mut TestHarness, target: NodeId| {
+        let scroll_vp = {
+            let win = h.headless.window(h.win_id).expect("win");
+            let modal_children = win.children(sources_modal);
+            let body = modal_children[2];
+            let detail_pane = win.children(body)[2];
+            let scroll_outer = win.children(detail_pane)[0];
+            win.first_child(scroll_outer).expect("body scroll")
+        };
+        let (vp_top, vp_bot, tgt_top, tgt_bot, cur_y) = {
+            let win = h.headless.window(h.win_id).expect("win");
+            let vp_rect = win.node_screen_rect(scroll_vp);
+            let tgt_rect = win.node_screen_rect(target);
+            (
+                vp_rect.origin.y.0,
+                vp_rect.origin.y.0 + vp_rect.size.height.0,
+                tgt_rect.origin.y.0,
+                tgt_rect.origin.y.0 + tgt_rect.size.height.0,
+                win.scroll_offset(scroll_vp).y.0,
+            )
+        };
+        let next_y = if tgt_bot > vp_bot - 8.0 {
+            (cur_y + (tgt_bot - vp_bot) + 24.0).max(0.0)
+        } else if tgt_top < vp_top + 8.0 {
+            (cur_y - (vp_top - tgt_top) - 24.0).max(0.0)
+        } else {
+            cur_y
+        };
+        if (next_y - cur_y).abs() > 0.5 {
+            let win = h.headless.window_mut(h.win_id).expect("win");
+            let _ = win.set_scroll_offset(scroll_vp, LogicalPoint::new(px(0.0), px(next_y)));
+            h.step_ms(16.0);
+        }
+        let r = h
+            .headless
+            .window(h.win_id)
+            .expect("win")
+            .node_screen_rect(target);
+        LogicalPoint::new(
+            px(r.origin.x.0 + r.size.width.0 * 0.5),
+            px(r.origin.y.0 + r.size.height.0 * 0.5),
+        )
+    };
+
+    let kalshi_edit_btn = {
+        let win = h.headless.window(h.win_id).expect("win");
+        find_visible_button_by_text(win, kalshi_card, edit_label.as_str())
+            .expect("kalshi edit credentials btn")
+    };
+    let edit_pt = scroll_settings_target(&mut h, kalshi_edit_btn);
+    h.click_point(edit_pt);
+    h.wait_until(Duration::from_secs(3), |h| {
+        h.shell.kalshi_credentials_modal().is_open()
+            && h.shell
+                .kalshi_credentials_modal()
+                .key_id_node()
+                .is_some_and(|n| {
+                    h.headless
+                        .window(h.win_id)
+                        .expect("win")
+                        .editor_text(n)
+                        .as_deref()
+                        == Some("kalshi-test-key-id")
+                })
+    });
+    assert!(h.key_down(KeyCode::Escape, Modifiers::default()));
+    for _ in 0..12 {
+        h.step_ms(16.0);
+    }
+    assert!(!h.shell.kalshi_credentials_modal().is_open());
+
+    let gen_before_clear = h
+        .shell
+        .services()
+        .config
+        .subscribe_venues()
+        .borrow()
+        .kalshi_credentials_generation;
+    let kalshi_clear_btn = {
+        let win = h.headless.window(h.win_id).expect("win");
+        find_visible_button_by_text(win, kalshi_card, clear_label.as_str())
+            .expect("kalshi clear credentials btn")
+    };
+    let clear_pt = scroll_settings_target(&mut h, kalshi_clear_btn);
+    h.click_point(clear_pt);
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+    let confirm_clear_btn = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let top = win.top_popup_root().expect("confirm clear dialog");
+        find_visible_button_by_text(win, top, clear_label.as_str())
+            .expect("confirm clear kalshi btn")
+    };
+    h.click_node(confirm_clear_btn);
+    h.wait_until(Duration::from_secs(3), |h| {
+        !h.shell
+            .services()
+            .config
+            .current()
+            .venues
+            .kalshi_has_credentials
+            && h.shell
+                .services()
+                .config
+                .subscribe_venues()
+                .borrow()
+                .kalshi_credentials_generation
+                > gen_before_clear
+    });
+    h.rt.block_on(async {
+        assert!(
+            h.secrets
+                .get(&venue_kalshi::credentials::api_key_id_secret_key())
+                .await
+                .expect("get key")
+                .is_none()
+        );
+        assert!(
+            h.secrets
+                .get(&venue_kalshi::credentials::rsa_private_key_secret_key())
+                .await
+                .expect("get pem")
+                .is_none()
+        );
+    });
 }

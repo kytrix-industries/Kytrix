@@ -408,6 +408,7 @@ fn arb_venue_settings() -> impl Strategy<Value = VenueSettings> {
             Just(LongbridgeRegion::China)
         ],
         any::<bool>(),
+        any::<bool>(),
     )
         .prop_map(
             |(
@@ -416,12 +417,14 @@ fn arb_venue_settings() -> impl Strategy<Value = VenueSettings> {
                 okx_region,
                 longbridge_region,
                 longbridge_has_credentials,
+                kalshi_has_credentials,
             )| VenueSettings {
                 binance_spot_http,
                 binance_spot_ws,
                 okx_region,
                 longbridge_region,
                 longbridge_has_credentials,
+                kalshi_has_credentials,
             },
         )
 }
@@ -837,9 +840,17 @@ fn schema_time_zone_and_enum_variants_roundtrip() {
     }
     assert!(serde_json::from_str::<LongbridgeRegion>("\"sg\"").is_err());
 
+    let default_venues = serde_json::from_str::<VenueSettings>("{}").unwrap();
+    assert_eq!(default_venues, VenueSettings::default());
+    assert!(!default_venues.kalshi_has_credentials);
+
+    let kalshi_enabled: VenueSettings =
+        serde_json::from_str(r#"{"kalshi_has_credentials":true}"#).unwrap();
+    assert!(kalshi_enabled.kalshi_has_credentials);
+    let kalshi_json = serde_json::to_string(&kalshi_enabled).unwrap();
     assert_eq!(
-        serde_json::from_str::<VenueSettings>("{}").unwrap(),
-        VenueSettings::default()
+        serde_json::from_str::<VenueSettings>(&kalshi_json).unwrap(),
+        kalshi_enabled
     );
 
     assert_eq!(DownloadSite::default(), DownloadSite::HuggingFace);
@@ -890,6 +901,7 @@ fn schema_time_zone_and_enum_variants_roundtrip() {
             okx_region: OkxRegion::UnitedStatesAustralia,
             longbridge_region: LongbridgeRegion::China,
             longbridge_has_credentials: true,
+            kalshi_has_credentials: true,
         },
         translation: TranslationSettings {
             model_directory: Some(PathBuf::from("custom_models")),
@@ -1430,6 +1442,7 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
     let init_venues: VenuesSnapshot = (**venues_rx.borrow()).clone();
     assert_eq!(init_venues.generation, 1);
     assert_eq!(init_venues.longbridge_credentials_generation, 1);
+    assert_eq!(init_venues.kalshi_credentials_generation, 1);
     let init_pinned: PinnedMarketsSnapshot = (**pinned_rx.borrow()).clone();
     assert_eq!(init_pinned.generation, 1);
     assert_eq!(
@@ -1524,6 +1537,15 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
     let bumped_snap = venues_rx.borrow_and_update().clone();
     assert_eq!(bumped_snap.generation, 3);
     assert_eq!(bumped_snap.longbridge_credentials_generation, 3);
+    assert_eq!(bumped_snap.kalshi_credentials_generation, 1);
+
+    let kalshi_bumped = hub.bump_kalshi_credentials();
+    assert_eq!(kalshi_bumped, 2);
+    assert!(venues_rx.has_changed().unwrap());
+    let kalshi_bumped_snap = venues_rx.borrow_and_update().clone();
+    assert_eq!(kalshi_bumped_snap.generation, 4);
+    assert_eq!(kalshi_bumped_snap.longbridge_credentials_generation, 3);
+    assert_eq!(kalshi_bumped_snap.kalshi_credentials_generation, 2);
 
     let net_bumped = hub.bump_network_secrets();
     assert_eq!(net_bumped, 3);
@@ -1665,6 +1687,7 @@ fn config_hub_concurrent_readers_and_writers() {
                 let mut last_net_gen = 0u64;
                 let mut last_venues_gen = 0u64;
                 let mut last_lb_cred_gen = 0u64;
+                let mut last_kalshi_cred_gen = 0u64;
                 let mut last_pinned_gen = 0u64;
                 let mut last_audio_gen = 0u64;
                 while !reader_done.load(Ordering::Acquire) {
@@ -1678,8 +1701,10 @@ fn config_hub_concurrent_readers_and_writers() {
                     let venues_snap = venues_rx.borrow().clone();
                     assert!(venues_snap.generation >= last_venues_gen);
                     assert!(venues_snap.longbridge_credentials_generation >= last_lb_cred_gen);
+                    assert!(venues_snap.kalshi_credentials_generation >= last_kalshi_cred_gen);
                     last_venues_gen = venues_snap.generation;
                     last_lb_cred_gen = venues_snap.longbridge_credentials_generation;
+                    last_kalshi_cred_gen = venues_snap.kalshi_credentials_generation;
 
                     let pinned_gen = pinned_rx.borrow().generation;
                     assert!(pinned_gen >= last_pinned_gen);
@@ -1703,12 +1728,14 @@ fn config_hub_concurrent_readers_and_writers() {
                 cfg.network.upsert_proxy(name.clone(), proxy)?;
                 cfg.network.default_route = ProxyRoute::Named { name };
                 cfg.venues.longbridge_has_credentials = step % 3 == 0;
+                cfg.venues.kalshi_has_credentials = step % 5 == 0;
                 cfg.audio.master_volume = (step % 101) as u8;
                 cfg.audio.muted = step % 4 == 0;
                 Ok(())
             })
             .unwrap();
             hub.bump_longbridge_credentials();
+            hub.bump_kalshi_credentials();
             hub.bump_network_secrets();
         }
         done.store(true, Ordering::Release);
@@ -2255,6 +2282,40 @@ fn config_hub_longbridge_credentials_generation_isolation() {
     let snap = venues_rx.borrow_and_update().clone();
     assert_eq!(snap.generation, 8);
     assert_eq!(snap.longbridge_credentials_generation, 4);
+    assert_eq!(snap.kalshi_credentials_generation, 1);
+    assert!(!net_rx.has_changed().unwrap());
+
+    hub.update(|cfg| {
+        cfg.venues.kalshi_has_credentials = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(venues_rx.has_changed().unwrap());
+    let snap = venues_rx.borrow_and_update().clone();
+    assert_eq!(snap.generation, 9);
+    assert_eq!(snap.longbridge_credentials_generation, 4);
+    assert_eq!(snap.kalshi_credentials_generation, 2);
+    assert!(snap.settings.kalshi_has_credentials);
+
+    hub.update(|cfg| {
+        cfg.venues.kalshi_has_credentials = false;
+        Ok(())
+    })
+    .unwrap();
+    assert!(venues_rx.has_changed().unwrap());
+    let snap = venues_rx.borrow_and_update().clone();
+    assert_eq!(snap.generation, 10);
+    assert_eq!(snap.longbridge_credentials_generation, 4);
+    assert_eq!(snap.kalshi_credentials_generation, 3);
+    assert!(!snap.settings.kalshi_has_credentials);
+
+    let bumped_kalshi_gen = hub.bump_kalshi_credentials();
+    assert_eq!(bumped_kalshi_gen, 4);
+    assert!(venues_rx.has_changed().unwrap());
+    let snap = venues_rx.borrow_and_update().clone();
+    assert_eq!(snap.generation, 11);
+    assert_eq!(snap.longbridge_credentials_generation, 4);
+    assert_eq!(snap.kalshi_credentials_generation, 4);
     assert!(!net_rx.has_changed().unwrap());
 
     let bumped_net_gen = hub.bump_network_secrets();

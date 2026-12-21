@@ -33,7 +33,7 @@ use market_model::{
     prediction::{
         PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
         PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
-        PredictionSeries,
+        PredictionSeries, PredictionTrade,
     },
     venue::{
         BINANCE_SPOT, CapabilityId, VenueId, VenueMask, VenueRoute, venue_requires_credentials,
@@ -303,6 +303,7 @@ impl MarketHub {
 
         let proxy_rx = transport.router().subscribe();
         let venues_rx = venues_config.clone();
+        let initial_venues = venues_rx.borrow().clone();
         let router_watch = Arc::clone(transport.router());
         let life_cancel = transport.lifecycle().token();
         let watch_handle = runtime.clone();
@@ -324,7 +325,15 @@ impl MarketHub {
 
         let weak_shared = Arc::downgrade(&shared);
         watch_handle.spawn(async move {
-            watch_config_changes(weak_shared, router_watch, proxy_rx, venues_rx, life_cancel).await;
+            watch_config_changes(
+                weak_shared,
+                router_watch,
+                proxy_rx,
+                venues_rx,
+                initial_venues,
+                life_cancel,
+            )
+            .await;
         });
 
         Self {
@@ -457,9 +466,9 @@ async fn watch_config_changes(
     router: Arc<ProxyRouter>,
     mut proxy_rx: watch::Receiver<ProxyRouterEvent>,
     mut venues_rx: watch::Receiver<Arc<VenuesSnapshot>>,
+    mut prev_venues: Arc<VenuesSnapshot>,
     cancel: CancellationToken,
 ) {
-    let mut prev_venues: Arc<VenuesSnapshot> = venues_rx.borrow().clone();
     loop {
         tokio::select! {
             biased;
@@ -531,6 +540,22 @@ async fn watch_config_changes(
                     hub.ctx.ws_pool.remove_idle_probe_metric(VenueId::Longbridge);
                     hub.spawn_idle_probe(VenueId::Longbridge, true);
                 }
+                let kalshi_creds_changed = prev_venues.settings.kalshi_has_credentials
+                    != next.settings.kalshi_has_credentials
+                    || prev_venues.kalshi_credentials_generation
+                        != next.kalshi_credentials_generation;
+                if kalshi_creds_changed {
+                    if let Some(adapter) = hub.adapters.get(&VenueId::Kalshi) {
+                        adapter.on_venue_config_changed(&hub.ctx, StreamCloseReason::Authentication);
+                    }
+                    hub.ctx.ws_pool.invalidate_venue_where(
+                        VenueId::Kalshi,
+                        StreamCloseReason::Authentication,
+                        |_| true,
+                    );
+                    hub.ctx.ws_pool.remove_idle_probe_metric(VenueId::Kalshi);
+                    hub.spawn_idle_probe(VenueId::Kalshi, true);
+                }
                 prev_venues = next;
             }
         }
@@ -566,13 +591,12 @@ impl VenueDirectory for MarketHub {
         if !venue_requires_credentials(venue) {
             return false;
         }
-        !self
-            .shared
-            .ctx
-            .venues_config
-            .borrow()
-            .settings
-            .longbridge_has_credentials
+        let snap = self.shared.ctx.venues_config.borrow();
+        match venue {
+            VenueId::Longbridge => !snap.settings.longbridge_has_credentials,
+            VenueId::Kalshi => !snap.settings.kalshi_has_credentials,
+            _ => false,
+        }
     }
 
     fn load(&self, venue: VenueId) -> BoxFuture<'_, Result<(), MarketError>> {
@@ -951,6 +975,33 @@ impl MarketDataSource for MarketHub {
         Box::pin(async move {
             let pred = self.prediction_for(&event.route, CapabilityId::PredictionOrderBook)?;
             pred.subscribe_prediction_order_book(&self.shared.ctx, event, legs, leg)
+                .await
+        })
+    }
+
+    fn prediction_trades(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<PredictionTrade>, MarketError>> {
+        Box::pin(async move {
+            let pred = self.prediction_for(&event.route, CapabilityId::PredictionTrades)?;
+            pred.prediction_trades(&self.shared.ctx, event, legs, leg, limit)
+                .await
+        })
+    }
+
+    fn subscribe_prediction_trades(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionTrade>>, MarketError>> {
+        Box::pin(async move {
+            let pred = self.prediction_for(&event.route, CapabilityId::PredictionTrades)?;
+            pred.subscribe_prediction_trades(&self.shared.ctx, event, legs, leg)
                 .await
         })
     }

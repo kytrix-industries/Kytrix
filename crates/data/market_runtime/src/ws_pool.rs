@@ -63,7 +63,7 @@ fn decode_close_reason(raw: u8) -> StreamCloseReason {
         .unwrap_or(StreamCloseReason::Cancelled)
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone)]
 pub struct KeepaliveSpec {
     pub interval: Duration,
     pub send_while_active: bool,
@@ -369,6 +369,24 @@ fn venue_metric_labels(venue: VenueId) -> (&'static str, &'static str) {
         VenueId::Hyperliquid => ("Hyperliquid", "HL"),
         VenueId::Longbridge => ("Longbridge", "LB"),
         VenueId::Polymarket => ("Polymarket", "PM"),
+        VenueId::Kalshi => ("Kalshi", "KL"),
+    }
+}
+
+pub type WsHeaderFactory = Arc<dyn Fn() -> Result<HeaderMap, MarketError> + Send + Sync>;
+
+#[derive(Clone)]
+pub enum WsConnectHeaders {
+    Static(HeaderMap),
+    Dynamic(WsHeaderFactory),
+}
+
+impl WsConnectHeaders {
+    fn resolve(&self) -> Result<HeaderMap, MarketError> {
+        match self {
+            Self::Static(headers) => Ok(headers.clone()),
+            Self::Dynamic(factory) => factory(),
+        }
     }
 }
 
@@ -524,6 +542,24 @@ impl WsConnectionPool {
         keepalive: Option<KeepaliveSpec>,
         cancel: &CancellationToken,
     ) -> Result<Arc<WsSession>, MarketError> {
+        self.get_or_connect_with_headers(
+            key,
+            route_key,
+            WsConnectHeaders::Static(headers),
+            keepalive,
+            cancel,
+        )
+        .await
+    }
+
+    pub async fn get_or_connect_with_headers(
+        &self,
+        key: WsConnKey,
+        route_key: RouteKey,
+        headers: WsConnectHeaders,
+        keepalive: Option<KeepaliveSpec>,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<WsSession>, MarketError> {
         let epoch_before = self.venue_epoch(key.venue);
         let venue_token = self.venue_token(key.venue);
         if cancel.is_cancelled() || venue_token.is_cancelled() {
@@ -596,6 +632,7 @@ impl WsConnectionPool {
                 .router()
                 .resolve(&route_key, &url)
                 .map_err(map_transport_error)?;
+            let initial_headers = headers.resolve()?;
             let dial_cancel = venue_token.child_token();
 
             let registered = {
@@ -627,7 +664,7 @@ impl WsConnectionPool {
                 self.transport.lifecycle(),
                 &route_key,
                 url.clone(),
-                headers.clone(),
+                initial_headers,
                 &dial_cancel,
             );
             let stream = tokio::select! {
@@ -876,7 +913,7 @@ struct SessionActorConfig {
     transport: Arc<TransportHub>,
     route_key: RouteKey,
     url: Url,
-    headers: HeaderMap,
+    headers: WsConnectHeaders,
     keepalive: Option<KeepaliveSpec>,
     reconnect: ReconnectPolicy,
     rtt_config: WsRttConfig,
@@ -978,18 +1015,19 @@ async fn run_session_actor(
             }
         }
 
-        if let Ok(mut new_stream) = cfg
-            .transport
-            .ws_pool()
-            .connect(
-                cfg.transport.router(),
-                cfg.transport.lifecycle(),
-                &cfg.route_key,
-                cfg.url.clone(),
-                cfg.headers.clone(),
-                &cancel,
-            )
-            .await
+        if let Ok(headers) = cfg.headers.resolve()
+            && let Ok(mut new_stream) = cfg
+                .transport
+                .ws_pool()
+                .connect(
+                    cfg.transport.router(),
+                    cfg.transport.lifecycle(),
+                    &cfg.route_key,
+                    cfg.url.clone(),
+                    headers,
+                    &cancel,
+                )
+                .await
         {
             *cfg.active_route.lock() = new_stream.route().clone();
 

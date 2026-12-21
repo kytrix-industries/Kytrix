@@ -325,6 +325,7 @@ pub const fn venue_brand_icon(venue: VenueId) -> IconName {
         VenueId::Hyperliquid => IconName::BrandHyperliquid,
         VenueId::Longbridge => IconName::BrandLongbridge,
         VenueId::Polymarket => IconName::BrandPolymarket,
+        VenueId::Kalshi => IconName::BrandKalshi,
     }
 }
 

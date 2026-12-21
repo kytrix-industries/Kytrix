@@ -31,7 +31,7 @@ use crate::{
     prediction::{
         PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
         PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
-        PredictionSeries,
+        PredictionSeries, PredictionTrade,
     },
     venue::{ScopeDescriptor, VenueId, VenueRoute},
 };
@@ -91,6 +91,7 @@ pub struct InMemoryMarketState {
         AHashMap<PredictionEventRef, Result<PredictionEventDetail, MarketError>>,
     pub prediction_series: AHashMap<PredictionEventRef, Result<Vec<PredictionSeries>, MarketError>>,
     pub prediction_books: AHashMap<PredictionLegRef, Result<PredictionOrderBook, MarketError>>,
+    pub prediction_trades: AHashMap<PredictionLegRef, Result<Vec<PredictionTrade>, MarketError>>,
     pub hl_spot_states: AHashMap<EvmAddress, Result<HyperliquidSpotState, MarketError>>,
     pub hl_perp_states: AHashMap<EvmAddress, Result<HyperliquidPerpetualState, MarketError>>,
     pub hl_spot_pairs: Vec<HyperliquidSpotPair>,
@@ -110,6 +111,7 @@ pub struct InMemoryMarketState {
     pub ticker_producers: Vec<StreamProducer<Ticker>>,
     pub pred_series_producers: Vec<StreamProducer<Vec<PredictionSeries>>>,
     pub pred_book_producers: Vec<StreamProducer<Vec<PredictionOrderBookUpdate>>>,
+    pub pred_trade_producers: Vec<StreamProducer<Vec<PredictionTrade>>>,
     pub hl_fast_ctx_producers: Vec<StreamProducer<HyperliquidWalletUpdate>>,
     pub hl_clearinghouse_producers: Vec<StreamProducer<HyperliquidWalletUpdate>>,
     pub hl_spot_producers: Vec<StreamProducer<HyperliquidWalletUpdate>>,
@@ -163,6 +165,7 @@ impl Default for InMemoryMarketState {
             prediction_details: AHashMap::new(),
             prediction_series: AHashMap::new(),
             prediction_books: AHashMap::new(),
+            prediction_trades: AHashMap::new(),
             hl_spot_states: AHashMap::new(),
             hl_perp_states: AHashMap::new(),
             hl_spot_pairs: Vec::new(),
@@ -181,6 +184,7 @@ impl Default for InMemoryMarketState {
             ticker_producers: Vec::new(),
             pred_series_producers: Vec::new(),
             pred_book_producers: Vec::new(),
+            pred_trade_producers: Vec::new(),
             hl_fast_ctx_producers: Vec::new(),
             hl_clearinghouse_producers: Vec::new(),
             hl_spot_producers: Vec::new(),
@@ -656,6 +660,13 @@ impl MarketDataSource for InMemoryMarketHub {
                 Ok(PredictionEventDetail {
                     event,
                     title: smol_str::SmolStr::new_static(""),
+                    description: None,
+                    resolution_source: None,
+                    mutually_exclusive: None,
+                    volume: None,
+                    volume_24h: None,
+                    liquidity: None,
+                    end_time: None,
                     markets: Vec::new(),
                 })
             });
@@ -712,6 +723,34 @@ impl MarketDataSource for InMemoryMarketHub {
     ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionOrderBookUpdate>>, MarketError>> {
         let (prod, stream) = data_stream_channel(64);
         self.state.write().pred_book_producers.push(prod);
+        Box::pin(async move { Ok(stream) })
+    }
+
+    fn prediction_trades(
+        &self,
+        _event: PredictionEventRef,
+        _legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+        _limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<PredictionTrade>, MarketError>> {
+        let res = self
+            .state
+            .read()
+            .prediction_trades
+            .get(&leg)
+            .cloned()
+            .unwrap_or_else(|| Ok(Vec::new()));
+        Box::pin(async move { res })
+    }
+
+    fn subscribe_prediction_trades(
+        &self,
+        _event: PredictionEventRef,
+        _legs: Vec<PredictionLegRef>,
+        _leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionTrade>>, MarketError>> {
+        let (prod, stream) = data_stream_channel(64);
+        self.state.write().pred_trade_producers.push(prod);
         Box::pin(async move { Ok(stream) })
     }
 }

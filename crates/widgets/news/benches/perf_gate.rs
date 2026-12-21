@@ -522,13 +522,6 @@ fn main() {
         samples[samples.len() / 2]
     });
 
-    let active_live_ts = widget_ref(&harness, &pane_id)
-        .engine()
-        .items
-        .first()
-        .map_or(clock.now_ms().as_i64(), |it| {
-            it.raw.published_at_ms.as_i64()
-        });
     if widget_ref(&harness, &pane_id).scroll_y() > 0.5 {
         let pos = viewport_center(&harness, &pane_id);
         harness.headless.inject_input(
@@ -542,15 +535,75 @@ fn main() {
         );
         harness.pump_until_idle(60);
     }
-    let mut rel_tick_step = 0i64;
-    suite.measure_us("news_1hz_relative_time_tick_frame_us", 3, 21, 350.0, || {
-        rel_tick_step += 1;
-        let offset_sec = 12 + rel_tick_step;
-        clock.set_ms(ts(active_live_ts + offset_sec * 1_000));
-        let out = harness.pump_frame(16.6);
-        assert!(!out.did_layout);
-        assert!(out.did_paint);
-        black_box(out.did_paint);
+    let mut rel_round_seq = 0i64;
+    suite.measure_probe_us("news_1hz_relative_time_tick_frame_us", 350.0, || {
+        rel_round_seq += 1;
+        let live_id = format_smolstr!("bench_rel_tick_{rel_round_seq}");
+        let anchor_ts = clock.now_ms().as_i64() + 1_000;
+        let live_item = NewsItem {
+            id: live_id.clone(),
+            kind: NewsKind::Crypto,
+            source: NewsSource::Telegram,
+            channel: Some(SmolStr::new_static("AlphaWire")),
+            title: Some(format_smolstr!(
+                "RelTick{rel_round_seq} Anchor{rel_round_seq} Pulse{rel_round_seq}"
+            )),
+            content: format_smolstr!(
+                "UniqueRelTick{rel_round_seq} TokenA{rel_round_seq} TokenB{rel_round_seq}"
+            ),
+            url: None,
+            published_at_ms: ts(anchor_ts),
+        };
+        {
+            let st = hub.state.read();
+            for prod in &st.news_producers {
+                let _ = prod.try_push(NewsEvent::Item(live_item.clone()));
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            harness.pump_frame(16.6);
+            if widget_ref(&harness, &pane_id)
+                .engine()
+                .items
+                .first()
+                .is_some_and(|it| it.raw.id == live_id)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            widget_ref(&harness, &pane_id)
+                .engine()
+                .items
+                .first()
+                .is_some_and(|it| it.raw.id == live_id)
+        );
+        clock.set_ms(ts(anchor_ts + 12_000));
+        harness.pump_until_idle(180);
+
+        let (warmup, iters) = if cfg!(debug_assertions) {
+            (1usize, 3usize)
+        } else {
+            (3usize, 21usize)
+        };
+        let mut samples = Vec::with_capacity(iters);
+        for step in 1..=(warmup + iters) {
+            let offset_sec = 12 + step as i64;
+            clock.set_ms(ts(anchor_ts + offset_sec * 1_000));
+            let t0 = Instant::now();
+            let out = harness.pump_frame(16.6);
+            let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+            assert!(!out.did_layout);
+            assert!(out.did_paint);
+            black_box(out.did_paint);
+            if step > warmup {
+                samples.push(elapsed_us);
+            }
+        }
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
     });
     harness.pump_until_idle(60);
 

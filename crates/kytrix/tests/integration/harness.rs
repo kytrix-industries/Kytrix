@@ -1,5 +1,6 @@
 use std::{
-    path::Path,
+    collections::VecDeque,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -25,7 +26,7 @@ use jiff::{Timestamp, tz::TimeZone};
 use kytrix::{
     app::{
         ai_runtime::SwappableLocalTranslator,
-        services::{ShellServices, audio_policy_from_settings},
+        services::{FilePicker, ShellServices, audio_policy_from_settings},
         shell::ShellApp,
     },
     updater::{
@@ -46,6 +47,7 @@ use market_model::{
 };
 use parking_lot::Mutex;
 use platform_audio::api::{AudioOutputBackend, MemoryAudioBackend, MemoryAudioController};
+use platform_desktop_window::file_dialog::OpenFileDialogSpec;
 use semver::Version;
 use smol_str::{SmolStr, format_smolstr};
 use tempfile::TempDir;
@@ -207,6 +209,36 @@ impl InstallerBackend for FakeInstallerBackend {
     }
 }
 
+pub(crate) struct FakeFilePicker {
+    responses: Mutex<VecDeque<Option<PathBuf>>>,
+    specs: Mutex<Vec<OpenFileDialogSpec>>,
+}
+
+impl FakeFilePicker {
+    pub(crate) fn new() -> Self {
+        Self {
+            responses: Mutex::new(VecDeque::new()),
+            specs: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn push_response(&self, path: Option<PathBuf>) {
+        self.responses.lock().push_back(path);
+    }
+
+    pub(crate) fn specs(&self) -> Vec<OpenFileDialogSpec> {
+        self.specs.lock().clone()
+    }
+}
+
+impl FilePicker for FakeFilePicker {
+    fn pick_open_file(&self, spec: OpenFileDialogSpec) -> BoxFuture<'_, Option<PathBuf>> {
+        self.specs.lock().push(spec);
+        let next = self.responses.lock().pop_front().flatten();
+        Box::pin(async move { next })
+    }
+}
+
 pub(crate) struct FakeLocalTranslator;
 
 impl LocalTranslator for FakeLocalTranslator {
@@ -283,7 +315,10 @@ impl VenueDirectory for HarnessVenueDirectory {
     }
 
     fn needs_credentials(&self, venue: VenueId) -> bool {
-        if venue == VenueId::Longbridge && self.config.current().venues.longbridge_has_credentials {
+        let venues = &self.config.current().venues;
+        if (venue == VenueId::Longbridge && venues.longbridge_has_credentials)
+            || (venue == VenueId::Kalshi && venues.kalshi_has_credentials)
+        {
             false
         } else {
             self.market.needs_credentials(venue)
@@ -291,12 +326,19 @@ impl VenueDirectory for HarnessVenueDirectory {
     }
 
     fn load(&self, venue: VenueId) -> BoxFuture<'_, Result<(), MarketError>> {
-        if venue == VenueId::Longbridge && self.config.current().venues.longbridge_has_credentials {
+        let venues = &self.config.current().venues;
+        if venue == VenueId::Longbridge && venues.longbridge_has_credentials {
             self.market
                 .state
                 .write()
                 .credentials_needed
                 .insert(VenueId::Longbridge, false);
+        } else if venue == VenueId::Kalshi && venues.kalshi_has_credentials {
+            self.market
+                .state
+                .write()
+                .credentials_needed
+                .insert(VenueId::Kalshi, false);
         }
         self.market.load(venue)
     }
@@ -325,6 +367,7 @@ pub struct TestHarness {
     pub secrets: Arc<FaultySecretStore>,
     pub downloads: Arc<FakeDownloadManager>,
     pub installer: Arc<FakeInstallerBackend>,
+    pub file_picker: Arc<FakeFilePicker>,
     pub audio: MemoryAudioController,
     pub market_ws_tx: watch::Sender<Arc<[data_core::ws_metrics::WsConnectionMetrics]>>,
     pub kytrix_ws_tx: watch::Sender<Option<data_core::ws_metrics::WsConnectionMetrics>>,
@@ -435,6 +478,7 @@ impl TestHarness {
         let fetcher: Arc<dyn ReleaseFetcher> =
             Arc::new(FakeReleaseFetcher::with_manifest(manifest));
         let installer = Arc::new(FakeInstallerBackend::new());
+        let file_picker = Arc::new(FakeFilePicker::new());
         let updater = UpdaterController::new(
             handle.clone(),
             Version::new(0, 0, 3),
@@ -495,6 +539,7 @@ impl TestHarness {
             updater,
             ai_translator,
             audio,
+            file_picker: Arc::clone(&file_picker) as Arc<dyn FilePicker>,
             market_ws_metrics,
             kytrix_ws_metrics,
         };
@@ -526,6 +571,7 @@ impl TestHarness {
             secrets,
             downloads,
             installer,
+            file_picker,
             audio: audio_ctrl,
             market_ws_tx,
             kytrix_ws_tx,

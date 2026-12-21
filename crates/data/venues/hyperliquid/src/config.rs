@@ -34,13 +34,16 @@ pub const HL_SPOT_CAPS: CapabilitySet = HL_BASE_CAPS.with(CapabilityId::Wallet);
 
 pub const HL_PERP_CAPS: CapabilitySet = HL_BASE_CAPS
     .with(CapabilityId::Wallet)
-    .with(CapabilityId::PredictionEvents);
+    .with(CapabilityId::PredictionEvents)
+    .with(CapabilityId::PredictionOrderBook)
+    .with(CapabilityId::PredictionTrades);
 
 pub const HL_PERP_DEX_CAPS: CapabilitySet = HL_BASE_CAPS.with(CapabilityId::Wallet);
 
 pub const HL_OUTCOME_CAPS: CapabilitySet = HL_BASE_CAPS
     .with(CapabilityId::PredictionEvents)
-    .with(CapabilityId::PredictionOrderBook);
+    .with(CapabilityId::PredictionOrderBook)
+    .with(CapabilityId::PredictionTrades);
 
 pub const SUPPORTED_TIMEFRAMES: [TimeFrame; 14] = [
     TimeFrame::Minute1,

@@ -102,6 +102,7 @@ fn make_ctx(settings: VenueSettings, reconnect: ReconnectPolicy) -> VenueContext
         settings,
         generation: 1,
         longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
     }));
     VenueContext {
         runtime,

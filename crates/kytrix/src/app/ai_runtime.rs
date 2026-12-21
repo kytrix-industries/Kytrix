@@ -157,6 +157,14 @@ impl LocalTranslationService for SwappableLocalTranslator {
 }
 
 impl LocalTranslator for SwappableLocalTranslator {
+    fn is_build_supported(&self) -> bool {
+        Self::is_build_supported()
+    }
+
+    fn is_model_loaded(&self) -> bool {
+        self.inner.read().is_some()
+    }
+
     fn translate_batch<'a>(
         &'a self,
         target_language: &'a str,

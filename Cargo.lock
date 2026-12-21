@@ -505,6 +505,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
 dependencies = [
  "aws-lc-sys",
+ "untrusted 0.7.1",
  "zeroize",
 ]
 
@@ -2669,6 +2670,8 @@ dependencies = [
  "accesskit",
  "ahash",
  "audio",
+ "aws-lc-rs",
+ "base64 0.23.1",
  "bitcode",
  "bytes",
  "config",
@@ -2695,6 +2698,7 @@ dependencies = [
  "nucleo",
  "parking_lot 0.13.0",
  "platform_audio",
+ "platform_desktop_window",
  "platform_process",
  "resvg",
  "semver",
@@ -2713,6 +2717,7 @@ dependencies = [
  "uuid",
  "venue_binance",
  "venue_hyperliquid",
+ "venue_kalshi",
  "venue_longbridge",
  "venue_okx",
  "venue_polymarket",
@@ -4528,7 +4533,7 @@ dependencies = [
  "cfg-if",
  "getrandom 0.2.17",
  "libc",
- "untrusted",
+ "untrusted 0.9.0",
  "windows-sys 0.52.0",
 ]
 
@@ -4658,7 +4663,7 @@ dependencies = [
  "aws-lc-rs",
  "ring",
  "rustls-pki-types",
- "untrusted",
+ "untrusted 0.9.0",
 ]
 
 [[package]]
@@ -5630,6 +5635,12 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "untrusted"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a156c684c91ea7d62626509bce3cb4e1d9ed5c4d978f7b4352658f96a4c26b4a"
+
+[[package]]
+name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
@@ -5764,6 +5775,37 @@ dependencies = [
  "transport",
  "url",
  "yawc",
+]
+
+[[package]]
+name = "venue_kalshi"
+version = "0.0.3"
+dependencies = [
+ "ahash",
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "bytes",
+ "config",
+ "data_core",
+ "futures",
+ "http",
+ "hyper",
+ "hyper-util",
+ "jiff 0.2.42",
+ "market_model",
+ "market_runtime",
+ "parking_lot 0.13.0",
+ "proptest",
+ "serde",
+ "serde_json",
+ "smol_str",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "transport",
+ "url",
+ "yawc",
+ "zeroize",
 ]
 
 [[package]]
@@ -6446,11 +6488,15 @@ version = "0.0.3"
 dependencies = [
  "accesskit",
  "ahash",
+ "audio",
+ "criterion",
  "data_core",
  "i18n",
  "i18n_locales",
  "market_model",
+ "platform_audio",
  "proptest",
+ "rust_decimal",
  "serde",
  "serde_json",
  "smol_str",
@@ -6459,6 +6505,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "ui",
+ "venue_kalshi",
  "widget",
 ]
 

@@ -1931,7 +1931,7 @@ fn snapshot_venue_states(
 pub fn prediction_venues(capability: InstrumentCapabilitySpec) -> Vec<VenueId> {
     let supported = venues_supporting(CapabilityId::PredictionEvents);
     let mut venues = Vec::with_capacity(supported.len());
-    for venue in [VenueId::Polymarket, VenueId::Hyperliquid] {
+    for venue in [VenueId::Polymarket, VenueId::Kalshi, VenueId::Hyperliquid] {
         if supported.contains(&venue) && capability.accepts_venue(venue) {
             venues.push(venue);
         }

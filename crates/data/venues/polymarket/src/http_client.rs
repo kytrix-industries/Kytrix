@@ -48,6 +48,30 @@ impl WireTimestamp {
         };
         UnixMillis::new(raw)
     }
+
+    pub(crate) fn to_trade_unix_millis(&self) -> Option<UnixMillis> {
+        match self {
+            Self::Str(s) => {
+                let trimmed = s.trim();
+                if let Ok(raw) = trimmed.parse::<i64>() {
+                    normalize_epoch_to_millis(raw)
+                } else {
+                    parse_iso_timestamp(trimmed)
+                }
+            }
+            Self::Int(n) => normalize_epoch_to_millis(*n),
+        }
+    }
+}
+
+fn normalize_epoch_to_millis(raw: i64) -> Option<UnixMillis> {
+    if raw < 0 {
+        None
+    } else if raw < 100_000_000_000 {
+        UnixMillis::from_secs(raw)
+    } else {
+        UnixMillis::new(raw)
+    }
 }
 
 #[derive(Deserialize)]

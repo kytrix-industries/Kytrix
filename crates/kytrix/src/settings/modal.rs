@@ -59,6 +59,7 @@ pub enum SettingsEvent {
     CopyClipboard(SmolStr),
     OpenUpdaterDialog,
     OpenLongbridgeCredentials,
+    OpenKalshiCredentials,
     NotifyError {
         title: SmolStr,
         detail: Option<SmolStr>,
@@ -145,6 +146,9 @@ pub(super) enum AsyncResult {
     LongbridgeCredentialsCleared {
         error: Option<SmolStr>,
     },
+    KalshiCredentialsCleared {
+        error: Option<SmolStr>,
+    },
     ModelDeleted {
         model_id: SmolStr,
         error: Option<SmolStr>,
@@ -167,6 +171,7 @@ pub(super) enum SubModal {
     ProxyEditor(network::ProxyEditorDraft),
     DeleteProxyConfirm { name: SmolStr },
     ClearLongbridgeConfirm,
+    ClearKalshiConfirm,
     SignInWaiting,
     SignOutConfirm,
 }
@@ -176,6 +181,7 @@ enum SubModalKind {
     ProxyEditor,
     DeleteProxyConfirm,
     ClearLongbridgeConfirm,
+    ClearKalshiConfirm,
     SignInWaiting,
     SignOutConfirm,
 }
@@ -186,6 +192,7 @@ impl SubModal {
             Self::ProxyEditor(_) => SubModalKind::ProxyEditor,
             Self::DeleteProxyConfirm { .. } => SubModalKind::DeleteProxyConfirm,
             Self::ClearLongbridgeConfirm => SubModalKind::ClearLongbridgeConfirm,
+            Self::ClearKalshiConfirm => SubModalKind::ClearKalshiConfirm,
             Self::SignInWaiting => SubModalKind::SignInWaiting,
             Self::SignOutConfirm => SubModalKind::SignOutConfirm,
         }
@@ -967,6 +974,9 @@ impl SettingsModal {
                 SubModal::ClearLongbridgeConfirm => {
                     venues::mount_clear_longbridge_dialog(&mut ui, ctx, &self.actions)
                 }
+                SubModal::ClearKalshiConfirm => {
+                    venues::mount_clear_kalshi_dialog(&mut ui, ctx, &self.actions)
+                }
                 SubModal::SignInWaiting => {
                     account::mount_sign_in_waiting_dialog(&mut ui, ctx, &self.actions)
                 }
@@ -1239,7 +1249,8 @@ impl SettingsModal {
                         push_save_error(tr, err, events);
                     }
                 }
-                AsyncResult::LongbridgeCredentialsCleared { error } => {
+                AsyncResult::LongbridgeCredentialsCleared { error }
+                | AsyncResult::KalshiCredentialsCleared { error } => {
                     self.submodal_rev = self.submodal_rev.wrapping_add(1);
                     if let Some(err) = error {
                         push_save_error(tr, err, events);

@@ -2,22 +2,23 @@ use ahash::{AHashMap, AHashSet};
 use data_core::{decimal::Decimal, time::UnixMillis};
 use market_model::{
     error::MarketError,
-    market::OrderBookLevel,
+    market::{OrderBookLevel, TradeSide},
     prediction::{
         PredictionEventRef, PredictionLegRef, PredictionOrderBook, PredictionPricePoint,
-        PredictionRange, PredictionSeries,
+        PredictionRange, PredictionSeries, PredictionTrade,
     },
 };
 use market_runtime::adapter::VenueContext;
 use serde::{Deserialize, Serialize};
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 
 use crate::{
     adapter::validate_predict_route,
-    http_client::{WireNumber, WireTimestamp, build_url, get_json, post_json},
+    http_client::{WireId, WireNumber, WireTimestamp, build_url, get_json, post_json},
 };
 
 const MAX_HISTORY_BATCH_SIZE: usize = 20;
+const MAX_TRADES_LIMIT: usize = 500;
 const SECS_HOUR_1: i64 = 3_600;
 const SECS_HOUR_6: i64 = 21_600;
 const SECS_DAY_1: i64 = 86_400;
@@ -119,6 +120,56 @@ struct ClobBookResponse {
     tick_size: Option<WireNumber>,
     #[serde(default, rename = "last_trade_price")]
     last_trade_price: Option<WireNumber>,
+}
+
+#[derive(Deserialize)]
+struct DataApiTradeDto {
+    #[serde(default, rename = "id")]
+    id: Option<WireId>,
+    #[serde(default, rename = "transactionHash")]
+    transaction_hash: Option<SmolStr>,
+    #[serde(default, rename = "asset")]
+    asset: Option<SmolStr>,
+    #[serde(default, rename = "asset_id")]
+    asset_id: Option<SmolStr>,
+    #[serde(default, rename = "conditionId")]
+    condition_id: Option<SmolStr>,
+    #[serde(default, rename = "market")]
+    market: Option<SmolStr>,
+    #[serde(default, rename = "price")]
+    price: Option<WireNumber>,
+    #[serde(default, rename = "size")]
+    size: Option<WireNumber>,
+    #[serde(default, rename = "side")]
+    side: Option<SmolStr>,
+    #[serde(default, rename = "timestamp")]
+    timestamp: Option<WireTimestamp>,
+}
+
+pub(crate) fn parse_trade_side(raw: Option<&str>) -> Option<TradeSide> {
+    let trimmed = raw?.trim();
+    if trimmed.eq_ignore_ascii_case("buy") {
+        Some(TradeSide::Buy)
+    } else if trimmed.eq_ignore_ascii_case("sell") {
+        Some(TradeSide::Sell)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn validate_leg_token<'a>(
+    event: &PredictionEventRef,
+    leg: &'a PredictionLegRef,
+) -> Result<&'a str, MarketError> {
+    validate_predict_route(&event.route)?;
+    validate_predict_route(&leg.market.event.route)?;
+    let token = leg.leg_id.trim();
+    if token.is_empty() {
+        return Err(MarketError::InvalidRequest {
+            reason: SmolStr::new_static("prediction leg id must not be empty"),
+        });
+    }
+    Ok(token)
 }
 
 pub(crate) fn parse_snapshot_levels(
@@ -226,14 +277,7 @@ pub(crate) async fn fetch_prediction_order_book(
     event: PredictionEventRef,
     leg: PredictionLegRef,
 ) -> Result<PredictionOrderBook, MarketError> {
-    validate_predict_route(&event.route)?;
-    validate_predict_route(&leg.market.event.route)?;
-    let token = leg.leg_id.trim();
-    if token.is_empty() {
-        return Err(MarketError::InvalidRequest {
-            reason: SmolStr::new_static("prediction leg id must not be empty"),
-        });
-    }
+    let token = validate_leg_token(&event, &leg)?;
 
     let url = build_url(clob_http, &["book"], &[("token_id", token)])?;
     let resp: ClobBookResponse = get_json(ctx, url, true).await?;
@@ -270,4 +314,110 @@ pub(crate) async fn fetch_prediction_order_book(
         last_trade_price,
         timestamp,
     })
+}
+
+pub(crate) async fn fetch_prediction_trades(
+    ctx: &VenueContext,
+    data_http: &str,
+    event: PredictionEventRef,
+    leg: PredictionLegRef,
+    limit: usize,
+) -> Result<Vec<PredictionTrade>, MarketError> {
+    let token = validate_leg_token(&event, &leg)?;
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let effective_limit = limit.min(MAX_TRADES_LIMIT);
+    let limit_str = format_smolstr!("{effective_limit}");
+    let url = build_url(
+        data_http,
+        &["trades"],
+        &[("asset", token), ("limit", limit_str.as_str())],
+    )?;
+    let raw: Vec<DataApiTradeDto> = get_json(ctx, url, false).await?;
+    let market_id = leg.market.market_id.trim();
+    let check_condition_id = market_id
+        .get(..2)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("0x"));
+
+    let mut trades = Vec::with_capacity(raw.len());
+    for item in raw {
+        if let Some(trade_asset) = item
+            .asset
+            .as_deref()
+            .or(item.asset_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && trade_asset != token
+        {
+            continue;
+        }
+        if check_condition_id
+            && let Some(cid) = item
+                .condition_id
+                .as_deref()
+                .or(item.market.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && !cid.eq_ignore_ascii_case(market_id)
+        {
+            continue;
+        }
+        let Some(price) = item
+            .price
+            .as_ref()
+            .and_then(WireNumber::to_decimal)
+            .filter(|p| !p.is_sign_negative())
+        else {
+            continue;
+        };
+        let Some(size) = item
+            .size
+            .as_ref()
+            .and_then(WireNumber::to_decimal)
+            .filter(|s| *s > Decimal::ZERO)
+        else {
+            continue;
+        };
+        let Some(notional) = price.checked_mul(size) else {
+            continue;
+        };
+        let Some(side) = parse_trade_side(item.side.as_deref()) else {
+            continue;
+        };
+        let Some(timestamp) = item
+            .timestamp
+            .as_ref()
+            .and_then(WireTimestamp::to_trade_unix_millis)
+        else {
+            continue;
+        };
+        let trade_id = item
+            .transaction_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(SmolStr::new)
+            .or_else(|| {
+                item.id
+                    .as_ref()
+                    .map(WireId::to_smol_str)
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| {
+                format_smolstr!("{token}:{}:{}:{}", timestamp.as_i64(), price, size)
+            });
+        trades.push(PredictionTrade {
+            trade_id,
+            leg: leg.clone(),
+            price,
+            size,
+            notional,
+            side,
+            timestamp,
+        });
+    }
+    trades.sort_by_key(|t| std::cmp::Reverse(t.timestamp));
+    trades.truncate(effective_limit);
+    Ok(trades)
 }

@@ -226,7 +226,7 @@ fn statusbar_unified_button_zero_beacons_network_summary_and_hysteresis() {
 
         let texts = subtree_texts_with_colors(win, sum);
         assert_eq!(texts.len(), 1);
-        assert_eq!(texts[0].1.as_str(), "0/5");
+        assert_eq!(texts[0].1.as_str(), "0/6");
         assert_color_close(texts[0].2.expect("summary text color"), p.text_muted);
         assert_no_visible_text_overlap(win);
     }
@@ -255,7 +255,7 @@ fn statusbar_unified_button_zero_beacons_network_summary_and_hysteresis() {
         let imgs = subtree_images(win, sum);
         assert_color_close(imgs[0].2, p.text_muted);
         let texts = subtree_texts_with_colors(win, sum);
-        assert_eq!(texts[0].1.as_str(), "0/5");
+        assert_eq!(texts[0].1.as_str(), "0/6");
         assert_color_close(texts[0].2.expect("color"), p.text_muted);
     }
 
@@ -275,7 +275,7 @@ fn statusbar_unified_button_zero_beacons_network_summary_and_hysteresis() {
         assert_eq!(imgs[0].1, IconName::Network.resource_id());
         assert_color_close(imgs[0].2, p.text_secondary);
         let texts = subtree_texts_with_colors(win, sum);
-        assert_eq!(texts[0].1.as_str(), "1/5");
+        assert_eq!(texts[0].1.as_str(), "1/6");
         assert_color_close(texts[0].2.expect("color"), p.text_secondary);
     }
 
@@ -376,8 +376,8 @@ fn statusbar_unified_button_zero_beacons_network_summary_and_hysteresis() {
             "StatusBar summary must not contain Connected/连接: {right_texts:?}"
         );
         assert!(
-            right_texts.iter().any(|(_, t, _)| t == "4/5"),
-            "missing 4/5 summary: {right_texts:?}"
+            right_texts.iter().any(|(_, t, _)| t == "4/6"),
+            "missing 4/6 summary: {right_texts:?}"
         );
         assert_no_visible_text_overlap(win);
     }
@@ -516,11 +516,18 @@ fn statusbar_unified_button_zero_beacons_network_summary_and_hysteresis() {
             WsConnectionState::Connected,
             Some(52),
         ),
+        ws_metric(
+            "kalshi:predict",
+            "Kalshi",
+            "predict",
+            WsConnectionState::Connected,
+            Some(61),
+        ),
     ];
 
     for locale in [Locale::En, Locale::ZhCn] {
         set_locale(&mut h, locale);
-        for count in [1usize, 2usize, 5usize] {
+        for count in [1usize, 2usize, 6usize] {
             h.resize(1280.0, 720.0);
             let slice: Vec<_> = all_metrics.iter().take(count).cloned().collect();
             let _ = h.market_ws_tx.send(Arc::from(slice));
@@ -630,6 +637,11 @@ fn connection_center_venue_cards_layout_all_states_icons_tooltips_and_error_bann
         .write()
         .credentials_needed
         .insert(VenueId::Longbridge, true);
+    h.market
+        .state
+        .write()
+        .credentials_needed
+        .insert(VenueId::Kalshi, true);
     h.step_ms(16.0);
 
     let theme = h.shell.host().current_theme(h.headless.reactive());
@@ -679,6 +691,8 @@ fn connection_center_venue_cards_layout_all_states_icons_tooltips_and_error_bann
             .set_venue_state(VenueId::Hyperliquid, VenueLoadState::Unloaded);
         h.market
             .set_venue_state(VenueId::Polymarket, VenueLoadState::Unloaded);
+        h.market
+            .set_venue_state(VenueId::Kalshi, VenueLoadState::Unloaded);
         h.market.set_venue_load_result(VenueId::Binance, Ok(()));
         h.market.set_venue_load_result(VenueId::Hyperliquid, Ok(()));
         let _ = h.market.take_load_calls();
@@ -952,6 +966,47 @@ fn connection_center_venue_cards_layout_all_states_icons_tooltips_and_error_bann
             h.step_ms(16.0);
         }
         assert!(!h.shell.credentials_modal().is_open());
+
+        let _card_kalshi = open_connection_center(&mut h);
+        let venue_cards_kalshi = h
+            .shell
+            .statusbar()
+            .connection_center_venue_card_nodes()
+            .expect("venue card nodes kalshi");
+        let kalshi_card = venue_cards_kalshi[VenueId::Kalshi as usize];
+        let kalshi_creds_btn = {
+            let win = h.headless.window(h.win_id).expect("win");
+            assert_badge_spec(win, kalshi_card, lbl_creds_req, p.warning, p.warning_soft);
+            assert!(
+                subtree_alert_banners(win, kalshi_card).is_empty(),
+                "Kalshi NeedsCredentials must not show Role::Alert banner"
+            );
+            let btns = subtree_buttons(win, kalshi_card);
+            assert_eq!(btns.len(), 1);
+            assert_eq!(win.a11y_label(btns[0]), Some(tip_creds));
+            assert_eq!(win.tooltip(btns[0]), Some(tip_creds));
+            assert_eq!(
+                subtree_images(win, btns[0])[0].1,
+                IconName::PencilSimpleLine.resource_id()
+            );
+            btns[0]
+        };
+        h.click_node(kalshi_creds_btn);
+        for _ in 0..6 {
+            h.step_ms(16.0);
+        }
+        assert!(h.shell.kalshi_credentials_modal().is_open());
+        assert!(h.shell.kalshi_credentials_modal().auto_connect_on_save());
+        assert!(!h.shell.statusbar().connection_popover_open());
+        {
+            let win = h.headless.window(h.win_id).expect("win");
+            assert_no_visible_text_overlap(win);
+        }
+        assert!(h.key_down(KeyCode::Escape, Modifiers::default()));
+        for _ in 0..12 {
+            h.step_ms(16.0);
+        }
+        assert!(!h.shell.kalshi_credentials_modal().is_open());
 
         let card_settings = open_connection_center(&mut h);
         let net_label = if is_zh {
@@ -1512,5 +1567,10 @@ fn connection_center_kytrix_cloud_colored_brand_layout_endpoint_and_route() {
         }
     }
 
-    let _ = venue_from_metric_id("binance:spot");
+    assert_eq!(venue_from_metric_id("binance:spot"), Some(VenueId::Binance));
+    assert_eq!(
+        venue_from_metric_id("kalshi:predict"),
+        Some(VenueId::Kalshi)
+    );
+    assert_eq!(venue_from_metric_id("kalshi"), Some(VenueId::Kalshi));
 }

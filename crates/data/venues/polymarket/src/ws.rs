@@ -14,7 +14,7 @@ use market_model::{
     market::OrderBookLevel,
     prediction::{
         PredictionEventRef, PredictionLegRef, PredictionOrderBookUpdate, PredictionPricePoint,
-        PredictionSeries,
+        PredictionSeries, PredictionTrade,
     },
     venue::{POLYMARKET_PREDICT, VenueId},
 };
@@ -24,14 +24,14 @@ use market_runtime::{
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 use transport::ws::WsMessage;
 
 use crate::{
     adapter::validate_predict_route,
-    clob::{ClobBookLevelDto, parse_snapshot_levels},
+    clob::{ClobBookLevelDto, parse_snapshot_levels, parse_trade_side, validate_leg_token},
     http_client::{POLYMARKET_ROUTE_KEY, WireNumber, WireTimestamp},
 };
 
@@ -141,6 +141,12 @@ pub(crate) struct WsEventDto {
     new_tick_size: Option<WireNumber>,
     #[serde(default, rename = "price")]
     price: Option<WireNumber>,
+    #[serde(default, rename = "size")]
+    size: Option<WireNumber>,
+    #[serde(default, rename = "side")]
+    side: Option<SmolStr>,
+    #[serde(default, rename = "transaction_hash", alias = "transactionHash")]
+    transaction_hash: Option<SmolStr>,
     #[serde(default, rename = "last_trade_price")]
     last_trade_price: Option<WireNumber>,
 }
@@ -192,6 +198,12 @@ fn non_negative_wire(field: Option<&WireNumber>) -> Option<Decimal> {
     field
         .and_then(WireNumber::to_decimal)
         .filter(|d| !d.is_sign_negative())
+}
+
+fn positive_wire(field: Option<&WireNumber>) -> Option<Decimal> {
+    field
+        .and_then(WireNumber::to_decimal)
+        .filter(|d| *d > Decimal::ZERO)
 }
 
 pub(crate) fn decode_order_book_updates(
@@ -372,6 +384,61 @@ pub(crate) fn decode_series_updates(
     out
 }
 
+pub(crate) fn decode_trade_updates(
+    text: &str,
+    target_asset: &str,
+    leg: &PredictionLegRef,
+) -> Vec<PredictionTrade> {
+    let events = parse_ws_events(text);
+    let mut trades = Vec::new();
+    for event in events {
+        if event.event_type.as_str() != "last_trade_price" {
+            continue;
+        }
+        if event.asset_id.as_deref().map(str::trim) != Some(target_asset) {
+            continue;
+        }
+        let Some(timestamp) = event
+            .timestamp
+            .as_ref()
+            .and_then(WireTimestamp::to_unix_millis)
+        else {
+            continue;
+        };
+        let Some(price) = non_negative_wire(event.price.as_ref()) else {
+            continue;
+        };
+        let Some(size) = positive_wire(event.size.as_ref()) else {
+            continue;
+        };
+        let Some(notional) = price.checked_mul(size) else {
+            continue;
+        };
+        let Some(side) = parse_trade_side(event.side.as_deref()) else {
+            continue;
+        };
+        let trade_id = event
+            .transaction_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(SmolStr::new)
+            .unwrap_or_else(|| {
+                format_smolstr!("{target_asset}:{}:{}:{}", timestamp.as_i64(), price, size)
+            });
+        trades.push(PredictionTrade {
+            trade_id,
+            leg: leg.clone(),
+            price,
+            size,
+            notional,
+            side,
+            timestamp,
+        });
+    }
+    trades
+}
+
 pub(crate) enum WsStreamSink {
     Series {
         legs: Vec<PredictionLegRef>,
@@ -382,6 +449,11 @@ pub(crate) enum WsStreamSink {
         target_asset: SmolStr,
         producer: StreamProducer<Vec<PredictionOrderBookUpdate>>,
     },
+    Trades {
+        target_asset: SmolStr,
+        leg: PredictionLegRef,
+        producer: StreamProducer<Vec<PredictionTrade>>,
+    },
 }
 
 impl WsStreamSink {
@@ -389,6 +461,7 @@ impl WsStreamSink {
         match self {
             Self::Series { producer, .. } => producer.cancel_token(),
             Self::OrderBook { producer, .. } => producer.cancel_token(),
+            Self::Trades { producer, .. } => producer.cancel_token(),
         }
     }
 
@@ -396,6 +469,7 @@ impl WsStreamSink {
         match self {
             Self::Series { producer, .. } => producer.set_state(state),
             Self::OrderBook { producer, .. } => producer.set_state(state),
+            Self::Trades { producer, .. } => producer.set_state(state),
         }
     }
 
@@ -403,6 +477,7 @@ impl WsStreamSink {
         match self {
             Self::Series { producer, .. } => producer.mark_gap(),
             Self::OrderBook { producer, .. } => producer.mark_gap(),
+            Self::Trades { producer, .. } => producer.mark_gap(),
         }
     }
 
@@ -410,6 +485,7 @@ impl WsStreamSink {
         match self {
             Self::Series { producer, .. } => producer.close(reason),
             Self::OrderBook { producer, .. } => producer.close(reason),
+            Self::Trades { producer, .. } => producer.close(reason),
         }
     }
 
@@ -430,6 +506,16 @@ impl WsStreamSink {
                 producer,
             } => {
                 let items = decode_order_book_updates(text, target_asset.as_str());
+                if !items.is_empty() {
+                    let _ = producer.try_push(items);
+                }
+            }
+            Self::Trades {
+                target_asset,
+                leg,
+                producer,
+            } => {
+                let items = decode_trade_updates(text, target_asset.as_str(), leg);
                 if !items.is_empty() {
                     let _ = producer.try_push(items);
                 }
@@ -569,19 +655,31 @@ pub(crate) async fn subscribe_order_book(
     event: PredictionEventRef,
     leg: PredictionLegRef,
 ) -> Result<DataStream<Vec<PredictionOrderBookUpdate>>, MarketError> {
-    validate_predict_route(&event.route)?;
-    validate_predict_route(&leg.market.event.route)?;
-    let token = leg.leg_id.trim();
-    if token.is_empty() {
-        return Err(MarketError::InvalidRequest {
-            reason: SmolStr::new_static("prediction leg id must not be empty"),
-        });
-    }
-    let target_asset = SmolStr::new(token);
+    let target_asset = SmolStr::new(validate_leg_token(&event, &leg)?);
     let asset_ids = vec![target_asset.clone()];
     let (producer, out_stream) = data_stream_channel(WS_STREAM_CAPACITY);
     let sink = WsStreamSink::OrderBook {
         target_asset,
+        producer,
+    };
+    open_ws_stream(ctx, ws_url, keepalive, tracker, asset_ids, sink).await?;
+    Ok(out_stream)
+}
+
+pub(crate) async fn subscribe_trades(
+    ctx: &VenueContext,
+    ws_url: SmolStr,
+    keepalive: KeepaliveSpec,
+    tracker: Arc<AssetRefTracker>,
+    event: PredictionEventRef,
+    leg: PredictionLegRef,
+) -> Result<DataStream<Vec<PredictionTrade>>, MarketError> {
+    let target_asset = SmolStr::new(validate_leg_token(&event, &leg)?);
+    let asset_ids = vec![target_asset.clone()];
+    let (producer, out_stream) = data_stream_channel(WS_STREAM_CAPACITY);
+    let sink = WsStreamSink::Trades {
+        target_asset,
+        leg,
         producer,
     };
     open_ws_stream(ctx, ws_url, keepalive, tracker, asset_ids, sink).await?;

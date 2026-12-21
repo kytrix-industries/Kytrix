@@ -93,6 +93,8 @@ pub fn venue_from_metric_id(id: &str) -> Option<VenueId> {
         Some(VenueId::Longbridge)
     } else if id == "polymarket" || id.starts_with("polymarket:") {
         Some(VenueId::Polymarket)
+    } else if id == "kalshi" || id.starts_with("kalshi:") {
+        Some(VenueId::Kalshi)
     } else {
         None
     }
@@ -105,6 +107,7 @@ pub const fn brand_icon_for_venue(venue: VenueId) -> IconName {
         VenueId::Hyperliquid => IconName::BrandHyperliquid,
         VenueId::Longbridge => IconName::BrandLongbridge,
         VenueId::Polymarket => IconName::BrandPolymarket,
+        VenueId::Kalshi => IconName::BrandKalshi,
     }
 }
 

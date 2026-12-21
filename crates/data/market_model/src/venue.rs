@@ -11,6 +11,7 @@ pub const HYPERLIQUID_CORE_SPOT: &str = "core-spot";
 pub const HYPERLIQUID_CORE_PERP: &str = "core-perp";
 pub const LONGBRIDGE_US: &str = "us";
 pub const POLYMARKET_PREDICT: &str = "predict";
+pub const KALSHI_PREDICT: &str = "predict";
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[repr(u8)]
@@ -25,15 +26,18 @@ pub enum VenueId {
     Longbridge = 3,
     #[serde(rename = "polymarket")]
     Polymarket = 4,
+    #[serde(rename = "kalshi")]
+    Kalshi = 5,
 }
 
 impl VenueId {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Binance,
         Self::Okx,
         Self::Hyperliquid,
         Self::Longbridge,
         Self::Polymarket,
+        Self::Kalshi,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -43,6 +47,7 @@ impl VenueId {
             Self::Hyperliquid => "hyperliquid",
             Self::Longbridge => "longbridge",
             Self::Polymarket => "polymarket",
+            Self::Kalshi => "kalshi",
         }
     }
 
@@ -53,6 +58,7 @@ impl VenueId {
             Self::Hyperliquid => "venue.hyperliquid",
             Self::Longbridge => "venue.longbridge",
             Self::Polymarket => "venue.polymarket",
+            Self::Kalshi => "venue.kalshi",
         }
     }
 }
@@ -268,6 +274,8 @@ pub enum CapabilityId {
     PredictionOrderBook = 12,
     #[serde(rename = "wallet")]
     Wallet = 13,
+    #[serde(rename = "prediction_trades")]
+    PredictionTrades = 14,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -336,7 +344,9 @@ const PERP_FULL_CAPS: CapabilitySet = SPOT_CORE_CAPS
 const HL_SPOT_CAPS: CapabilitySet = SPOT_CORE_CAPS.with(CapabilityId::Wallet);
 const HL_PERP_CAPS: CapabilitySet = SPOT_CORE_CAPS
     .with(CapabilityId::Wallet)
-    .with(CapabilityId::PredictionEvents);
+    .with(CapabilityId::PredictionEvents)
+    .with(CapabilityId::PredictionOrderBook)
+    .with(CapabilityId::PredictionTrades);
 
 const LB_US_CAPS: CapabilitySet = CapabilitySet::EMPTY
     .with(CapabilityId::Candlesticks)
@@ -344,7 +354,13 @@ const LB_US_CAPS: CapabilitySet = CapabilitySet::EMPTY
 
 const POLY_CAPS: CapabilitySet = CapabilitySet::EMPTY
     .with(CapabilityId::PredictionEvents)
-    .with(CapabilityId::PredictionOrderBook);
+    .with(CapabilityId::PredictionOrderBook)
+    .with(CapabilityId::PredictionTrades);
+
+const KALSHI_CAPS: CapabilitySet = CapabilitySet::EMPTY
+    .with(CapabilityId::PredictionEvents)
+    .with(CapabilityId::PredictionOrderBook)
+    .with(CapabilityId::PredictionTrades);
 
 const BINANCE_SCOPES: &[StaticScopeSpec] = &[
     StaticScopeSpec {
@@ -397,6 +413,12 @@ const POLYMARKET_SCOPES: &[StaticScopeSpec] = &[StaticScopeSpec {
     has_catalog: false,
 }];
 
+const KALSHI_SCOPES: &[StaticScopeSpec] = &[StaticScopeSpec {
+    scope: KALSHI_PREDICT,
+    capabilities: KALSHI_CAPS,
+    has_catalog: false,
+}];
+
 pub const fn supported_venues() -> &'static [VenueId] {
     &VenueId::ALL
 }
@@ -427,6 +449,11 @@ pub const fn venue_descriptor(id: VenueId) -> VenueDescriptor {
             id,
             requires_credentials_to_load: false,
             scopes: POLYMARKET_SCOPES,
+        },
+        VenueId::Kalshi => VenueDescriptor {
+            id,
+            requires_credentials_to_load: true,
+            scopes: KALSHI_SCOPES,
         },
     }
 }

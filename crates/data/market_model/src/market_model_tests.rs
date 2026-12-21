@@ -36,18 +36,19 @@ use crate::{
     prediction::{
         PredictionCategory, PredictionEventCard, PredictionEventDetail, PredictionEventRef,
         PredictionEventsPage, PredictionEventsQuery, PredictionLeg, PredictionLegRef,
-        PredictionMarket, PredictionMarketRef, PredictionOptionSummary, PredictionOrderBook,
-        PredictionOrderBookUpdate, PredictionPricePoint, PredictionRange, PredictionSeries,
+        PredictionMarket, PredictionMarketRef, PredictionMarketStatus, PredictionOptionSummary,
+        PredictionOrderBook, PredictionOrderBookUpdate, PredictionPricePoint, PredictionRange,
+        PredictionSeries, PredictionTrade,
     },
     venue::{
         BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP,
-        HYPERLIQUID_CORE_SPOT, LONGBRIDGE_US, OKX_SPOT, OKX_SWAP, POLYMARKET_PREDICT,
-        ScopeDescriptor, VenueId, VenueMask, VenueRoute, VenueScope, supported_venues,
-        venue_descriptor, venue_requires_credentials, venues_supporting,
+        HYPERLIQUID_CORE_SPOT, KALSHI_PREDICT, LONGBRIDGE_US, OKX_SPOT, OKX_SWAP,
+        POLYMARKET_PREDICT, ScopeDescriptor, VenueId, VenueMask, VenueRoute, VenueScope,
+        supported_venues, venue_descriptor, venue_requires_credentials, venues_supporting,
     },
 };
 
-const ALL_CAPABILITIES: [CapabilityId; 14] = [
+const ALL_CAPABILITIES: [CapabilityId; 15] = [
     CapabilityId::Candlesticks,
     CapabilityId::OrderBook,
     CapabilityId::MarketTrade,
@@ -62,6 +63,7 @@ const ALL_CAPABILITIES: [CapabilityId; 14] = [
     CapabilityId::PredictionEvents,
     CapabilityId::PredictionOrderBook,
     CapabilityId::Wallet,
+    CapabilityId::PredictionTrades,
 ];
 
 fn block_on<F: Future>(fut: F) -> F::Output {
@@ -130,7 +132,7 @@ fn sample_listing(
 #[test]
 fn venue_descriptors_routes_and_capabilities() {
     assert_eq!(supported_venues(), &VenueId::ALL);
-    assert_eq!(VenueId::ALL.len(), 5);
+    assert_eq!(VenueId::ALL.len(), 6);
 
     let mut venue_hashes = HashSet::new();
     for venue in VenueId::ALL {
@@ -141,24 +143,34 @@ fn venue_descriptors_routes_and_capabilities() {
         assert!(!desc.scopes.is_empty());
         assert_eq!(
             venue_requires_credentials(venue),
-            matches!(venue, VenueId::Longbridge)
+            matches!(venue, VenueId::Longbridge | VenueId::Kalshi)
         );
         let serialized = serde_json::to_string(&venue).unwrap();
         assert_eq!(serialized.trim_matches('"'), venue.as_str());
         assert_eq!(serde_json::from_str::<VenueId>(&serialized).unwrap(), venue);
         assert!(venue_hashes.insert(venue));
     }
-    assert_eq!(venue_hashes.len(), 5);
+    assert_eq!(venue_hashes.len(), 6);
     assert!(VenueId::Binance < VenueId::Okx);
     assert!(VenueId::Okx < VenueId::Hyperliquid);
     assert!(VenueId::Hyperliquid < VenueId::Longbridge);
     assert!(VenueId::Longbridge < VenueId::Polymarket);
+    assert!(VenueId::Polymarket < VenueId::Kalshi);
 
     assert!(!venue_descriptor(VenueId::Polymarket).scopes[0].has_catalog);
+    assert!(!venue_descriptor(VenueId::Kalshi).scopes[0].has_catalog);
+    assert_eq!(
+        venue_descriptor(VenueId::Kalshi).scopes[0].scope,
+        KALSHI_PREDICT
+    );
     assert!(venue_descriptor(VenueId::Binance).scopes[0].has_catalog);
     assert_eq!(
         venues_supporting(CapabilityId::PredictionOrderBook),
-        vec![VenueId::Polymarket]
+        vec![VenueId::Hyperliquid, VenueId::Polymarket, VenueId::Kalshi,]
+    );
+    assert_eq!(
+        venues_supporting(CapabilityId::PredictionTrades),
+        vec![VenueId::Hyperliquid, VenueId::Polymarket, VenueId::Kalshi,]
     );
     assert_eq!(
         venues_supporting(CapabilityId::Wallet),
@@ -175,7 +187,7 @@ fn venue_descriptors_routes_and_capabilities() {
         assert_eq!(serde_json::from_str::<CapabilityId>(&json).unwrap(), cap);
         assert!(cap_hashes.insert(cap));
     }
-    assert_eq!(cap_hashes.len(), 14);
+    assert_eq!(cap_hashes.len(), 15);
     assert!(CapabilityId::Candlesticks < CapabilityId::OrderBook);
     assert!(CapabilityId::OrderBook < CapabilityId::Wallet);
 
@@ -215,11 +227,11 @@ fn venue_descriptors_routes_and_capabilities() {
 proptest! {
     #[test]
     fn capability_set_bitmap_algebraic_laws(
-        mask_a in 0u16..(1u16 << 14),
-        mask_b in 0u16..(1u16 << 14),
-        mask_c in 0u16..(1u16 << 14),
-        cap_idx_1 in 0usize..14,
-        cap_idx_2 in 0usize..14,
+        mask_a in 0u16..(1u16 << 15),
+        mask_b in 0u16..(1u16 << 15),
+        mask_c in 0u16..(1u16 << 15),
+        cap_idx_1 in 0usize..15,
+        cap_idx_2 in 0usize..15,
     ) {
         let a = cap_set_from_mask(mask_a);
         let b = cap_set_from_mask(mask_b);
@@ -940,9 +952,29 @@ fn prediction_hyperliquid_and_error_contracts() {
         cursor: None,
         page_size: 24,
     };
+    assert_eq!(
+        PredictionMarketStatus::default(),
+        PredictionMarketStatus::Open
+    );
+    let mut status_set = HashSet::new();
+    for status in [
+        PredictionMarketStatus::Open,
+        PredictionMarketStatus::Closed,
+        PredictionMarketStatus::Resolved,
+    ] {
+        let json = serde_json::to_string(&status).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PredictionMarketStatus>(&json).unwrap(),
+            status
+        );
+        assert!(status_set.insert(status));
+    }
+    assert_eq!(status_set.len(), 3);
+
     let leg = PredictionLeg {
         leg: l_ref.clone(),
         label: SmolStr::new_static("Yes"),
+        probability: Some(Decimal::new(5, 1)),
     };
     let market = PredictionMarket {
         market: m_ref,
@@ -950,13 +982,28 @@ fn prediction_hyperliquid_and_error_contracts() {
         group_key: SmolStr::new_static("g"),
         group_label: SmolStr::new_static("G"),
         open: true,
+        status: PredictionMarketStatus::Open,
+        resolved_outcome: None,
         headline: true,
+        volume: Some(Decimal::TEN),
+        volume_24h: Some(Decimal::ONE),
+        liquidity: Some(Decimal::TWO),
+        end_time: Some(UnixMillis::ZERO),
+        description: Some(SmolStr::new_static("Desc")),
+        condition_id: Some(SmolStr::new_static("cond-1")),
         legs: vec![leg],
         default_leg: Some(l_ref.clone()),
     };
     let detail = PredictionEventDetail {
         event: ev_ref,
         title: SmolStr::new_static("T"),
+        description: Some(SmolStr::new_static("Event desc")),
+        resolution_source: Some(SmolStr::new_static("AP")),
+        mutually_exclusive: Some(true),
+        volume: Some(Decimal::TEN),
+        volume_24h: Some(Decimal::ONE),
+        liquidity: Some(Decimal::TWO),
+        end_time: Some(UnixMillis::ZERO),
         markets: vec![market],
     };
     let pt = PredictionPricePoint {
@@ -968,13 +1015,23 @@ fn prediction_hyperliquid_and_error_contracts() {
         points: vec![pt],
     };
     let pbook = PredictionOrderBook {
-        leg: l_ref,
+        leg: l_ref.clone(),
         tick_size: Decimal::new(1, 3),
         bids: Vec::new(),
         asks: Vec::new(),
         last_trade_price: None,
         timestamp: UnixMillis::ZERO,
     };
+    let ptrade = PredictionTrade {
+        trade_id: SmolStr::new_static("t1"),
+        leg: l_ref,
+        price: Decimal::new(55, 2),
+        size: Decimal::TEN,
+        notional: Decimal::new(55, 1),
+        side: TradeSide::Buy,
+        timestamp: UnixMillis::ZERO,
+    };
+    assert_eq!(ptrade.notional, Decimal::new(55, 1));
     assert_eq!(page.events.len(), 1);
     assert_eq!(query.page_size, 24);
     assert_eq!(detail.markets.len(), 1);
@@ -1135,7 +1192,7 @@ fn in_memory_market_hub_directory_and_catalog_reader() {
     }
 
     let mut states_rx = hub.subscribe_states();
-    assert_eq!(states_rx.borrow().len(), 5);
+    assert_eq!(states_rx.borrow().len(), 6);
     let mut gen_rx = hub.subscribe_generation();
     assert_eq!(*gen_rx.borrow(), 1);
     assert_eq!(hub.snapshot().generation(), 1);
@@ -1304,6 +1361,13 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
         Ok(PredictionEventDetail {
             event: event_ref.clone(),
             title: SmolStr::new_static(""),
+            description: None,
+            resolution_source: None,
+            mutually_exclusive: None,
+            volume: None,
+            volume_24h: None,
+            liquidity: None,
+            end_time: None,
             markets: Vec::new(),
         })
     );
@@ -1322,6 +1386,15 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
             leg_ref.clone(),
         )),
         Err(MarketError::NoOrderBook)
+    );
+    assert_eq!(
+        block_on(hub.prediction_trades(
+            event_ref.clone(),
+            vec![leg_ref.clone()],
+            leg_ref.clone(),
+            50,
+        )),
+        Ok(Vec::new())
     );
 
     let sample_candle = Candle {
@@ -1390,6 +1463,13 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
     let sample_detail = PredictionEventDetail {
         event: event_ref.clone(),
         title: SmolStr::new_static("Rate Cut"),
+        description: None,
+        resolution_source: None,
+        mutually_exclusive: None,
+        volume: None,
+        volume_24h: None,
+        liquidity: None,
+        end_time: None,
         markets: Vec::new(),
     };
     let sample_series = vec![PredictionSeries {
@@ -1407,6 +1487,15 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
         last_trade_price: Some(Decimal::new(5, 1)),
         timestamp: UnixMillis::ZERO,
     };
+    let sample_pred_trades = vec![PredictionTrade {
+        trade_id: SmolStr::new_static("pt-1"),
+        leg: leg_ref.clone(),
+        price: Decimal::new(55, 2),
+        size: Decimal::TEN,
+        notional: Decimal::new(55, 1),
+        side: TradeSide::Buy,
+        timestamp: UnixMillis::ZERO,
+    }];
 
     {
         let mut st = hub.state.write();
@@ -1432,6 +1521,8 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
             .insert(event_ref.clone(), Ok(sample_series.clone()));
         st.prediction_books
             .insert(leg_ref.clone(), Ok(sample_pred_book.clone()));
+        st.prediction_trades
+            .insert(leg_ref.clone(), Ok(sample_pred_trades.clone()));
     }
 
     assert_eq!(block_on(hub.candles(candle_query)), Ok(vec![sample_candle]));
@@ -1483,6 +1574,15 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
         )),
         Ok(sample_pred_book)
     );
+    assert_eq!(
+        block_on(hub.prediction_trades(
+            event_ref.clone(),
+            vec![leg_ref.clone()],
+            leg_ref.clone(),
+            50,
+        )),
+        Ok(sample_pred_trades.clone())
+    );
 
     let mut candle_stream =
         block_on(hub.subscribe_candles(key.clone(), TimeFrame::Minute1, Adjustment::None)).unwrap();
@@ -1493,8 +1593,14 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
     let mut pred_series_stream =
         block_on(hub.subscribe_prediction_series(event_ref.clone(), vec![leg_ref.clone()]))
             .unwrap();
-    let mut pred_book_stream =
-        block_on(hub.subscribe_prediction_order_book(event_ref, vec![leg_ref.clone()], leg_ref))
+    let mut pred_book_stream = block_on(hub.subscribe_prediction_order_book(
+        event_ref.clone(),
+        vec![leg_ref.clone()],
+        leg_ref.clone(),
+    ))
+    .unwrap();
+    let mut pred_trade_stream =
+        block_on(hub.subscribe_prediction_trades(event_ref, vec![leg_ref.clone()], leg_ref))
             .unwrap();
 
     let book_update = OrderBookUpdate {
@@ -1528,6 +1634,7 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
         st.ticker_producers[0].try_push(sample_ticker.clone());
         st.pred_series_producers[0].try_push(sample_series.clone());
         st.pred_book_producers[0].try_push(pred_update.clone());
+        st.pred_trade_producers[0].try_push(sample_pred_trades.clone());
     }
 
     assert_eq!(
@@ -1557,6 +1664,10 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
     assert_eq!(
         block_on(pred_book_stream.recv()),
         Some(StreamEvent::Item(pred_update))
+    );
+    assert_eq!(
+        block_on(pred_trade_stream.recv()),
+        Some(StreamEvent::Item(sample_pred_trades))
     );
 
     let prod = hub.state.write().candle_producers.pop().unwrap();
@@ -2171,7 +2282,7 @@ fn venue_mask_layout_and_basics() {
     assert_eq!(VenueMask::empty(), VenueMask::EMPTY);
     assert_eq!(VenueMask::default(), VenueMask::EMPTY);
     assert_eq!(VenueMask::ALL.len(), VenueId::ALL.len());
-    assert_eq!(VenueMask::ALL.bits(), 0b0001_1111);
+    assert_eq!(VenueMask::ALL.bits(), 0b0011_1111);
     assert_eq!(VenueMask::from_bits_truncate(u8::MAX), VenueMask::ALL);
     let ordered: Vec<VenueId> = VenueMask::ALL.iter().collect();
     assert_eq!(ordered, VenueId::ALL.to_vec());
@@ -2306,13 +2417,14 @@ fn venue_mask_boundary_duplicates_truncation_and_canonical_order() {
     assert_eq!(VenueMask::EMPTY.len(), 0);
     assert_eq!(VenueMask::EMPTY.iter().count(), 0);
 
-    assert_eq!(VenueMask::from_bits_truncate(0b1110_0000), VenueMask::EMPTY);
+    assert_eq!(VenueMask::from_bits_truncate(0b1100_0000), VenueMask::EMPTY);
     assert_eq!(
-        VenueMask::from_bits_truncate(0b1110_0101),
+        VenueMask::from_bits_truncate(0b1100_0101),
         VenueMask::from_slice(&[VenueId::Binance, VenueId::Hyperliquid])
     );
 
     let dup_reversed = VenueMask::from_slice(&[
+        VenueId::Kalshi,
         VenueId::Polymarket,
         VenueId::Binance,
         VenueId::Polymarket,

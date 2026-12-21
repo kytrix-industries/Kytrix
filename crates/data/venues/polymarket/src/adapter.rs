@@ -7,7 +7,7 @@ use market_model::{
     prediction::{
         PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
         PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
-        PredictionSeries,
+        PredictionSeries, PredictionTrade,
     },
     venue::{
         CapabilityId, POLYMARKET_PREDICT, ScopeDescriptor, VenueId, VenueRoute, venue_descriptor,
@@ -26,20 +26,25 @@ use transport::ws::WsMessage;
 use url::Url;
 
 use crate::{
-    clob::{fetch_prediction_order_book, fetch_prediction_series},
+    clob::{fetch_prediction_order_book, fetch_prediction_series, fetch_prediction_trades},
     gamma::{fetch_event_detail, fetch_events_page},
     http_client::POLYMARKET_ROUTE_KEY,
-    ws::{AssetRefTracker, WS_HEARTBEAT_INTERVAL, subscribe_order_book, subscribe_series},
+    ws::{
+        AssetRefTracker, WS_HEARTBEAT_INTERVAL, subscribe_order_book, subscribe_series,
+        subscribe_trades,
+    },
 };
 
 pub const DEFAULT_GAMMA_HTTP_ORIGIN: &str = "https://gamma-api.polymarket.com";
 pub const DEFAULT_CLOB_HTTP_ORIGIN: &str = "https://clob.polymarket.com";
+pub const DEFAULT_DATA_HTTP_ORIGIN: &str = "https://data-api.polymarket.com";
 pub const DEFAULT_CLOB_WS_URL: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/market";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PolymarketEndpoints {
     pub gamma_http: SmolStr,
     pub clob_http: SmolStr,
+    pub data_http: SmolStr,
     pub clob_ws: SmolStr,
 }
 
@@ -48,6 +53,7 @@ impl Default for PolymarketEndpoints {
         Self {
             gamma_http: SmolStr::new_static(DEFAULT_GAMMA_HTTP_ORIGIN),
             clob_http: SmolStr::new_static(DEFAULT_CLOB_HTTP_ORIGIN),
+            data_http: SmolStr::new_static(DEFAULT_DATA_HTTP_ORIGIN),
             clob_ws: SmolStr::new_static(DEFAULT_CLOB_WS_URL),
         }
     }
@@ -264,6 +270,39 @@ impl PredictionAdapter for PolymarketAdapter {
     ) -> BoxFuture<'a, Result<DataStream<Vec<PredictionOrderBookUpdate>>, MarketError>> {
         Box::pin(async move {
             subscribe_order_book(
+                ctx,
+                self.endpoints.clob_ws.clone(),
+                self.keepalive_spec(),
+                Arc::clone(&self.ws_assets),
+                event,
+                leg,
+            )
+            .await
+        })
+    }
+
+    fn prediction_trades<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        event: PredictionEventRef,
+        _legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<PredictionTrade>, MarketError>> {
+        Box::pin(async move {
+            fetch_prediction_trades(ctx, self.endpoints.data_http.as_str(), event, leg, limit).await
+        })
+    }
+
+    fn subscribe_prediction_trades<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        event: PredictionEventRef,
+        _legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'a, Result<DataStream<Vec<PredictionTrade>>, MarketError>> {
+        Box::pin(async move {
+            subscribe_trades(
                 ctx,
                 self.endpoints.clob_ws.clone(),
                 self.keepalive_spec(),

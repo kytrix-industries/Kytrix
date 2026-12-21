@@ -40,7 +40,7 @@ fn sample_report(profile: &str, metrics: Vec<PerfMetricSample>) -> PerfGateRepor
 }
 
 #[test]
-fn perf_gate_packages_includes_all_sixteen_crates() {
+fn perf_gate_packages_includes_all_seventeen_crates() {
     assert_eq!(
         PERF_GATE_PACKAGES,
         [
@@ -58,6 +58,7 @@ fn perf_gate_packages_includes_all_sixteen_crates() {
             "widget_economic_calendar",
             "widget_hyperliquid_wallet",
             "widget_news",
+            "widget_prediction_market",
             "kytrix",
             "kytrix_client",
         ]

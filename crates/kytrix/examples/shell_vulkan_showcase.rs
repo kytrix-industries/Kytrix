@@ -21,7 +21,11 @@ use data_core::{
 };
 use jiff::{Timestamp, tz::TimeZone};
 use kytrix::{
-    app::{ai_runtime::SwappableLocalTranslator, services::ShellServices, shell::ShellApp},
+    app::{
+        ai_runtime::SwappableLocalTranslator,
+        services::{FilePicker, ShellServices},
+        shell::ShellApp,
+    },
     settings::search::SettingsPageId,
     updater::{
         controller::{UpdaterController, current_platform_key},
@@ -56,6 +60,7 @@ use market_model::{
     },
 };
 use platform_audio::api::NullAudioBackend;
+use platform_desktop_window::file_dialog::OpenFileDialogSpec;
 use semver::Version;
 use smol_str::SmolStr;
 use tempfile::TempDir;
@@ -476,6 +481,14 @@ fn step_and_render(
     headless.step_window(win_id, dt_ms).expect("step window");
 }
 
+struct ShowcaseFilePicker;
+
+impl FilePicker for ShowcaseFilePicker {
+    fn pick_open_file(&self, _spec: OpenFileDialogSpec) -> BoxFuture<'_, Option<PathBuf>> {
+        Box::pin(async { None })
+    }
+}
+
 fn main() {
     let out_dir = std::env::args()
         .nth(1)
@@ -773,6 +786,7 @@ fn main() {
         updater,
         ai_translator,
         audio,
+        file_picker: Arc::new(ShowcaseFilePicker),
         market_ws_metrics,
         kytrix_ws_metrics,
     };

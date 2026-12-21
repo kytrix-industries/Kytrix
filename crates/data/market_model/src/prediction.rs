@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
 use crate::{
-    market::OrderBookLevel,
+    market::{OrderBookLevel, TradeSide},
     venue::{VenueId, VenueRoute},
 };
 
@@ -92,10 +92,22 @@ pub struct PredictionEventsPage {
     pub next_cursor: Option<SmolStr>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub enum PredictionMarketStatus {
+    #[default]
+    #[serde(rename = "open")]
+    Open,
+    #[serde(rename = "closed")]
+    Closed,
+    #[serde(rename = "resolved")]
+    Resolved,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PredictionLeg {
     pub leg: PredictionLegRef,
     pub label: SmolStr,
+    pub probability: Option<Decimal>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -105,7 +117,15 @@ pub struct PredictionMarket {
     pub group_key: SmolStr,
     pub group_label: SmolStr,
     pub open: bool,
+    pub status: PredictionMarketStatus,
+    pub resolved_outcome: Option<SmolStr>,
     pub headline: bool,
+    pub volume: Option<Decimal>,
+    pub volume_24h: Option<Decimal>,
+    pub liquidity: Option<Decimal>,
+    pub end_time: Option<UnixMillis>,
+    pub description: Option<SmolStr>,
+    pub condition_id: Option<SmolStr>,
     pub legs: Vec<PredictionLeg>,
     pub default_leg: Option<PredictionLegRef>,
 }
@@ -114,7 +134,25 @@ pub struct PredictionMarket {
 pub struct PredictionEventDetail {
     pub event: PredictionEventRef,
     pub title: SmolStr,
+    pub description: Option<SmolStr>,
+    pub resolution_source: Option<SmolStr>,
+    pub mutually_exclusive: Option<bool>,
+    pub volume: Option<Decimal>,
+    pub volume_24h: Option<Decimal>,
+    pub liquidity: Option<Decimal>,
+    pub end_time: Option<UnixMillis>,
     pub markets: Vec<PredictionMarket>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PredictionTrade {
+    pub trade_id: SmolStr,
+    pub leg: PredictionLegRef,
+    pub price: Decimal,
+    pub size: Decimal,
+    pub notional: Decimal,
+    pub side: TradeSide,
+    pub timestamp: UnixMillis,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
