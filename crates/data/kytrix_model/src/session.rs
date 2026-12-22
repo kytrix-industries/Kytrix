@@ -83,8 +83,6 @@ pub struct PlanFeatures {
     pub crypto_etf: bool,
     pub economic_calendar: bool,
     pub fear_and_greed: bool,
-    pub pentagon_pizza_index: bool,
-    pub shipping_chokepoints: bool,
     pub market_indices: u32,
     pub ethereum_wallet: u32,
     pub solana_wallet: u32,

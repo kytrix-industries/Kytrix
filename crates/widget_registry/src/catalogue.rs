@@ -27,8 +27,6 @@ pub fn build_registry() -> Result<WidgetRegistry, WidgetRegistryError> {
 
     registry.register_widget::<widget_news::widget::NewsWidget>()?;
     registry.register_widget::<widget_x_feed::widget::XFeedWidget>()?;
-    registry.register_widget::<widget_shipping_chokepoints::widget::ShippingChokepointsWidget>()?;
-    registry.register_widget::<widget_pentagon_pizza_index::widget::PentagonPizzaIndexWidget>()?;
 
     Ok(registry)
 }

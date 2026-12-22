@@ -22,8 +22,7 @@ use crate::{
         MAX_INDEX_PRICE_DECIMALS, MAX_X_SEARCH_PROFILES, MAX_X_SELECTIONS, MarketIndexAssetClass,
         MarketIndexCategory, MarketIndexDefinition, MarketIndexEvent, MarketIndexIntradayPoint,
         MarketIndexIntradaySeries, MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem,
-        NewsKind, NewsSource, PentagonPizzaIndexSnapshot, ShippingArea, ShippingPosition,
-        ShippingShip, ShippingUpdate, UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain,
+        NewsKind, NewsSource, UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain,
         WalletSelection, WalletTransfer, WalletTxKind, XFeedEvent, XMedia, XPost, XPostContent,
         XPostReference, XPostsBatch, XRepostedPost, XSelection, XSelectionStatus, XTextSegment,
         XUserProfile, compare_calendar_events, compare_wallet_selections,
@@ -180,8 +179,6 @@ fn session_identity_and_entitlement_state_machines() {
     assert!(!default_features.crypto_etf);
     assert!(!default_features.economic_calendar);
     assert!(!default_features.fear_and_greed);
-    assert!(!default_features.pentagon_pizza_index);
-    assert!(!default_features.shipping_chokepoints);
     assert_eq!(default_features.market_indices, 0);
     assert_eq!(default_features.ethereum_wallet, 0);
     assert_eq!(default_features.solana_wallet, 0);
@@ -195,8 +192,6 @@ fn session_identity_and_entitlement_state_machines() {
             crypto_etf: true,
             economic_calendar: true,
             fear_and_greed: true,
-            pentagon_pizza_index: false,
-            shipping_chokepoints: true,
             market_indices: 10,
             ethereum_wallet: 5,
             solana_wallet: 5,
@@ -268,7 +263,7 @@ proptest! {
 }
 
 #[test]
-fn domain_models_news_indices_etf_calendar_and_shipping() {
+fn domain_models_news_indices_etf_and_calendar() {
     assert_eq!(MAX_X_SEARCH_PROFILES, 10);
     assert_eq!(MAX_X_SELECTIONS, 5_000);
 
@@ -694,41 +689,6 @@ fn domain_models_news_indices_etf_calendar_and_shipping() {
     assert_eq!(UsStocksFearAndGreedSeries::default().current_score_bps, 0);
     assert_eq!(fg.crypto.as_ref().unwrap().current_score_bps, 7025);
     assert_eq!(fg.us_stocks.as_ref().unwrap().indicators.len(), 1);
-
-    let pizza = PentagonPizzaIndexSnapshot::default();
-    assert_eq!(pizza.defcon_level, 0);
-
-    let ship = ShippingShip {
-        mmsi: 1,
-        name: SmolStr::new_static("SHIP"),
-        ship_type: 70,
-        flag: Some(SmolStr::new_static("PA")),
-        destination: Some(SmolStr::new_static("PORT")),
-        imo: Some(2),
-        callsign: Some(SmolStr::new_static("CS")),
-        length_m: Some(200),
-        width_m: Some(32),
-        static_updated_at_ms: UnixMillis::ZERO,
-    };
-    let pos = ShippingPosition {
-        mmsi: 1,
-        lat_microdeg: 26_000_000,
-        lon_microdeg: 56_000_000,
-        heading: Some(90),
-        updated_at_ms: UnixMillis::ZERO,
-    };
-    let update = ShippingUpdate {
-        area: ShippingArea::Hormuz,
-        epoch: 1,
-        seq: 1,
-        base_seq: 0,
-        keyframe: true,
-        ships: vec![ship],
-        positions: vec![pos],
-        removed: Vec::new(),
-        timestamp_ms: UnixMillis::ZERO,
-    };
-    assert_eq!(update.area, ShippingArea::Hormuz);
 }
 
 #[test]
@@ -1024,18 +984,12 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
             us_stocks: None,
             updated_at_ms: UnixMillis::new(250).unwrap(),
         }));
-        st.pizza = Ok(Some(PentagonPizzaIndexSnapshot {
-            defcon_level: 3,
-            observed_at_ms: UnixMillis::new(300).unwrap(),
-            updated_at_ms: UnixMillis::new(400).unwrap(),
-        }));
     }
 
     let mut etf_stream = block_on(hub.subscribe_crypto_etf()).unwrap();
     let mut cat_stream = block_on(hub.subscribe_market_indices_catalog()).unwrap();
     let mut cal_stream = block_on(hub.subscribe_economic_calendar()).unwrap();
     let mut fg_stream = block_on(hub.subscribe_fear_and_greed()).unwrap();
-    let mut pizza_stream = block_on(hub.subscribe_pentagon_pizza_index()).unwrap();
 
     assert_eq!(
         block_on(etf_stream.recv()),
@@ -1103,14 +1057,6 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
     assert_eq!(
         block_on(fg_stream.recv()),
         Some(StreamEvent::Item(pushed_fg))
-    );
-    assert_eq!(
-        block_on(pizza_stream.recv()),
-        Some(StreamEvent::Item(PentagonPizzaIndexSnapshot {
-            defcon_level: 3,
-            observed_at_ms: UnixMillis::new(300).unwrap(),
-            updated_at_ms: UnixMillis::new(400).unwrap(),
-        }))
     );
 
     assert_eq!(
@@ -1228,7 +1174,6 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
         st.market_indices_catalog = Err(KytrixError::QuotaExceeded);
         st.calendar = Err(KytrixError::Timeout);
         st.fear_and_greed = Err(KytrixError::RateLimited);
-        st.pizza = Err(KytrixError::EntitlementRequired);
         st.eth_selections = Err(KytrixError::NotSignedIn);
         st.sol_selections = Err(KytrixError::NotSignedIn);
         st.x_selections = Err(KytrixError::NotSignedIn);
@@ -1255,10 +1200,6 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
     assert_eq!(
         block_on(hub.subscribe_fear_and_greed()).err(),
         Some(KytrixError::RateLimited)
-    );
-    assert_eq!(
-        block_on(hub.subscribe_pentagon_pizza_index()).err(),
-        Some(KytrixError::EntitlementRequired)
     );
     assert_eq!(
         block_on(hub.wallet_selections(WalletChain::Ethereum)),
@@ -1297,8 +1238,6 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
     let mut news_stream = block_on(hub.subscribe_news()).unwrap();
     let mut index_stream =
         block_on(hub.subscribe_market_indices(vec![SmolStr::new_static("SPX")])).unwrap();
-    let mut ship_stream =
-        block_on(hub.subscribe_shipping_chokepoint(ShippingArea::Hormuz)).unwrap();
     let mut eth_stream = block_on(hub.subscribe_wallet_transfers(WalletChain::Ethereum)).unwrap();
     let mut sol_stream = block_on(hub.subscribe_wallet_transfers(WalletChain::Solana)).unwrap();
     let mut x_stream = block_on(hub.subscribe_x()).unwrap();
@@ -1322,17 +1261,6 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
         prev_close_price: 5000.0,
         change_pct: 0.0,
         is_trading: true,
-        timestamp_ms: UnixMillis::ZERO,
-    };
-    let ship_update = ShippingUpdate {
-        area: ShippingArea::Hormuz,
-        epoch: 1,
-        seq: 1,
-        base_seq: 0,
-        keyframe: true,
-        ships: Vec::new(),
-        positions: Vec::new(),
-        removed: Vec::new(),
         timestamp_ms: UnixMillis::ZERO,
     };
     let eth_transfer = WalletTransfer {
@@ -1383,7 +1311,6 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
         let st = hub.state.read();
         st.news_producers[0].try_push(news_event.clone());
         st.index_producers[0].try_push(MarketIndexEvent::Quote(index_quote.clone()));
-        st.shipping_producers[0].try_push(ship_update.clone());
         st.eth_producers[0].try_push(eth_transfer.clone());
         st.sol_producers[0].try_push(sol_transfer.clone());
         st.x_producers[0].try_push(x_event.clone());
@@ -1396,10 +1323,6 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
     assert_eq!(
         block_on(index_stream.recv()),
         Some(StreamEvent::Item(MarketIndexEvent::Quote(index_quote)))
-    );
-    assert_eq!(
-        block_on(ship_stream.recv()),
-        Some(StreamEvent::Item(ship_update))
     );
     assert_eq!(
         block_on(eth_stream.recv()),

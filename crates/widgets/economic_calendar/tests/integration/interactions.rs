@@ -10,9 +10,8 @@ use kytrix_model::{
     domains::{
         CalendarCategory, CalendarDate, CalendarImportance, CalendarPolarity, CryptoEtfSnapshot,
         EconomicCalendarDetail, EconomicCalendarRange, EconomicCalendarSnapshot,
-        FearAndGreedSnapshot, MarketIndexEvent, MarketIndicesCatalog, NewsEvent,
-        PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate, WalletChain, WalletSelection,
-        WalletTransfer, XFeedEvent, XPostsBatch, XSelection, XUserProfile,
+        FearAndGreedSnapshot, MarketIndexEvent, MarketIndicesCatalog, NewsEvent, WalletChain,
+        WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch, XSelection, XUserProfile,
     },
     error::{KytrixError, MutationOutcome},
     memory::InMemoryKytrixHub,
@@ -3347,12 +3346,6 @@ impl KytrixDataSource for ControlledDetailSource {
         self.hub.subscribe_fear_and_greed()
     }
 
-    fn subscribe_pentagon_pizza_index(
-        &self,
-    ) -> BoxFuture<'_, Result<DataStream<PentagonPizzaIndexSnapshot>, KytrixError>> {
-        self.hub.subscribe_pentagon_pizza_index()
-    }
-
     fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsEvent>, KytrixError>> {
         self.hub.subscribe_news()
     }
@@ -3362,13 +3355,6 @@ impl KytrixDataSource for ControlledDetailSource {
         codes: Vec<SmolStr>,
     ) -> BoxFuture<'_, Result<DataStream<MarketIndexEvent>, KytrixError>> {
         self.hub.subscribe_market_indices(codes)
-    }
-
-    fn subscribe_shipping_chokepoint(
-        &self,
-        area: ShippingArea,
-    ) -> BoxFuture<'_, Result<DataStream<ShippingUpdate>, KytrixError>> {
-        self.hub.subscribe_shipping_chokepoint(area)
     }
 
     fn wallet_selections(

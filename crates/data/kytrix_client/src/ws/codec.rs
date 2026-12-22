@@ -11,8 +11,7 @@ use kytrix_model::{
         FearAndGreedHistoryPoint, FearAndGreedSnapshot, LocalizedLabel, MarketIndexAssetClass,
         MarketIndexCategory, MarketIndexDefinition, MarketIndexIntradayPoint,
         MarketIndexIntradaySeries, MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem,
-        NewsKind, NewsSource, PentagonPizzaIndexSnapshot, ShippingArea, ShippingPosition,
-        ShippingShip, ShippingUpdate, UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain,
+        NewsKind, NewsSource, UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain,
         WalletSelection, WalletTransfer, WalletTxKind, XFeedEvent, XMedia, XPost, XPostContent,
         XPostReference, XPostsBatch, XRepostedPost, XSelection, XSelectionStatus, XTextSegment,
         XUserProfile, compare_wallet_selections,
@@ -66,8 +65,6 @@ pub enum DecodedPushEvent {
     CryptoEtf(CryptoEtfSnapshot),
     EconomicCalendar(EconomicCalendarSnapshot),
     FearAndGreed(FearAndGreedSnapshot),
-    PentagonPizzaIndex(PentagonPizzaIndexSnapshot),
-    ShippingChokepoints(ShippingUpdate),
     WalletTransfer(WalletTransfer),
     XFeed(XFeedEvent),
     MarketIndexIntraday(MarketIndexIntradaySeries),
@@ -203,8 +200,6 @@ pub fn decode_session_state(
             crypto_etf: state.features.crypto_etf,
             economic_calendar: state.features.economic_calendar,
             fear_and_greed: state.features.fear_and_greed,
-            pentagon_pizza_index: state.features.pentagon_pizza_index,
-            shipping_chokepoints: state.features.shipping_chokepoints,
             market_indices: state.features.market_indices,
             ethereum_wallet: state.features.ethereum_wallet,
             solana_wallet: state.features.solana_wallet,
@@ -242,10 +237,6 @@ pub(crate) fn encode_topic(topic: &SubscriptionTopic) -> wire::Topic {
         SubscriptionTopic::CryptoEtf => wire::Topic::CryptoEtf,
         SubscriptionTopic::EconomicCalendar => wire::Topic::EconomicCalendar,
         SubscriptionTopic::FearAndGreed => wire::Topic::FearAndGreed,
-        SubscriptionTopic::PentagonPizzaIndex => wire::Topic::PentagonPizzaIndex,
-        SubscriptionTopic::ShippingChokepoints(area) => {
-            wire::Topic::ShippingChokepoints(encode_shipping_area(*area))
-        }
         SubscriptionTopic::EthereumWallet => wire::Topic::EthereumWallet,
         SubscriptionTopic::SolanaWallet => wire::Topic::SolanaWallet,
         SubscriptionTopic::XFeed => wire::Topic::XFeed,
@@ -264,10 +255,6 @@ pub(crate) fn decode_topic(topic: wire::Topic) -> Result<SubscriptionTopic, Kytr
         wire::Topic::CryptoEtf => Ok(SubscriptionTopic::CryptoEtf),
         wire::Topic::EconomicCalendar => Ok(SubscriptionTopic::EconomicCalendar),
         wire::Topic::FearAndGreed => Ok(SubscriptionTopic::FearAndGreed),
-        wire::Topic::PentagonPizzaIndex => Ok(SubscriptionTopic::PentagonPizzaIndex),
-        wire::Topic::ShippingChokepoints(area) => Ok(SubscriptionTopic::ShippingChokepoints(
-            decode_shipping_area(area),
-        )),
         wire::Topic::EthereumWallet => Ok(SubscriptionTopic::EthereumWallet),
         wire::Topic::SolanaWallet => Ok(SubscriptionTopic::SolanaWallet),
         wire::Topic::XFeed => Ok(SubscriptionTopic::XFeed),
@@ -289,12 +276,6 @@ pub fn decode_push_event(event: wire::PushEvent) -> Result<DecodedPushEvent, Kyt
         }
         wire::PushEvent::FearAndGreed(fg) => {
             decode_fear_and_greed(fg).map(DecodedPushEvent::FearAndGreed)
-        }
-        wire::PushEvent::PentagonPizzaIndex(pizza) => {
-            decode_pentagon_pizza_index(pizza).map(DecodedPushEvent::PentagonPizzaIndex)
-        }
-        wire::PushEvent::ShippingChokepoints(ship) => {
-            decode_shipping_update(ship).map(DecodedPushEvent::ShippingChokepoints)
         }
         wire::PushEvent::WalletTransfer(wt) => {
             decode_wallet_transfer(wt).map(DecodedPushEvent::WalletTransfer)
@@ -885,67 +866,6 @@ pub fn decode_fear_and_greed(
         crypto,
         us_stocks,
         updated_at_ms: decode_timestamp(snapshot.updated_at_ms)?,
-    })
-}
-
-pub fn decode_pentagon_pizza_index(
-    snapshot: wire::PentagonPizzaIndexSnapshot,
-) -> Result<PentagonPizzaIndexSnapshot, KytrixError> {
-    Ok(PentagonPizzaIndexSnapshot {
-        defcon_level: snapshot.defcon_level,
-        observed_at_ms: decode_timestamp(snapshot.observed_at_ms)?,
-        updated_at_ms: decode_timestamp(snapshot.updated_at_ms)?,
-    })
-}
-
-pub(crate) fn encode_shipping_area(area: ShippingArea) -> wire::ShippingArea {
-    match area {
-        ShippingArea::Hormuz => wire::ShippingArea::Hormuz,
-    }
-}
-
-pub(crate) fn decode_shipping_area(area: wire::ShippingArea) -> ShippingArea {
-    match area {
-        wire::ShippingArea::Hormuz => ShippingArea::Hormuz,
-    }
-}
-
-pub fn decode_shipping_update(update: wire::ShippingUpdate) -> Result<ShippingUpdate, KytrixError> {
-    let mut ships = Vec::with_capacity(update.ships.len());
-    for s in update.ships {
-        ships.push(ShippingShip {
-            mmsi: s.mmsi,
-            name: SmolStr::new(s.name),
-            ship_type: s.ship_type,
-            flag: s.flag.map(SmolStr::new),
-            destination: s.destination.map(SmolStr::new),
-            imo: s.imo,
-            callsign: s.callsign.map(SmolStr::new),
-            length_m: s.length_m,
-            width_m: s.width_m,
-            static_updated_at_ms: decode_timestamp(s.static_updated_at_ms)?,
-        });
-    }
-    let mut positions = Vec::with_capacity(update.positions.len());
-    for p in update.positions {
-        positions.push(ShippingPosition {
-            mmsi: p.mmsi,
-            lat_microdeg: p.lat_microdeg,
-            lon_microdeg: p.lon_microdeg,
-            heading: p.heading,
-            updated_at_ms: decode_timestamp(p.updated_at_ms)?,
-        });
-    }
-    Ok(ShippingUpdate {
-        area: decode_shipping_area(update.area),
-        epoch: update.epoch,
-        seq: update.seq,
-        base_seq: update.base_seq,
-        keyframe: update.keyframe,
-        ships,
-        positions,
-        removed: update.removed,
-        timestamp_ms: decode_timestamp(update.timestamp_ms)?,
     })
 }
 

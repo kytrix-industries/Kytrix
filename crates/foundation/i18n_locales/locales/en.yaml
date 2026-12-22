@@ -131,10 +131,6 @@ error:
     invalid_time_of_day: 'The economic calendar carried a time of day that is not one: %{seconds} seconds'
     refresh_already_waiting: An economic calendar refresh is already waiting
     stream_unavailable: The economic calendar stream is unavailable
-  shipping_chokepoints:
-    map_asset: The map could not be drawn because the packaged coastline could not be read
-    stale: Live updates have stopped
-    stale_data: No update for over 5 minutes — the data may be out of date
   market_participants:
     authentication_failed: 'Authentication for the %{venue} market participant account failed: %{cause}'
     capability_mismatch: The protocol request requires the %{expected} capability, but the request context declares %{actual}
@@ -425,11 +421,6 @@ error:
     snapshot_sync_failed: The order book could not be synchronized with the live updates
     snapshot_unavailable: The order-book snapshot is unavailable
     subscription_closed: The order-book subscription closed
-  pentagon_pizza_index:
-    busy: A Pentagon Pizza Index read is already in flight
-    missing_observation: The Pentagon Pizza Index has not observed a point yet
-    unavailable: The Pentagon Pizza Index is not connected
-    unknown_level: The Pentagon Pizza Index published a level this version cannot read (%{level})
   rpc:
     deadline: RPC request %{request_id} exceeded its deadline
     response_dropped: The response for RPC request %{request_id} was lost
@@ -530,7 +521,7 @@ widget:
     wallets: On-Chain Wallets
   category_desc:
     derivatives: Open interest, top-trader positioning, and taker flow metrics tailored for perpetual contracts.
-    intelligence: Low-latency news wire, X account streams, AIS shipping chokepoints, and alternative geo signals.
+    intelligence: Low-latency financial and crypto news wire and real-time X account streams.
     macro_flows: Global market indices, spot ETF net flows, crypto sentiment gauge, prediction markets, and calendar.
     market: Live multi-asset charts, order books, trade tapes, and liquidation streams with tabbed instrument follow.
     wallets: Track balances, perp positions, and real-time transfers across Ethereum, Solana, and Hyperliquid.
@@ -1044,115 +1035,6 @@ widget:
     window_5m: 5m
     window_all: All
     window_label: Statistics window
-  shipping_chokepoints:
-    attribution: © OpenStreetMap contributors
-    entitlement_required: This account does not include the AIS vessel feed
-    filter:
-      all: All
-      choice: 'Ship type: %{value}'
-      title: Ship type
-    hover:
-      call_sign: Call sign
-      course: Course over ground
-      destination: Destination
-      dimensions: Dimensions
-      draught: Draught
-      eta: ETA
-      flag: Flag state
-      heading: Heading
-      imo: IMO
-      mmsi: MMSI
-      nav_status: Navigation status
-      ship_name: Vessel name
-      ship_type: Vessel type
-      speed: Speed over ground
-      static_updated_at: Static data updated at
-      updated: Dynamic data updated at
-    label:
-      city:
-        abu_dhabi: Abu Dhabi
-        ajman: Ajman
-        al_ain: Al Ain
-        al_hofuf: Al Hofuf
-        al_jubayl: Al Jubayl
-        asaluyeh: Asaluyeh
-        bandar_abbas: Bandar Abbas
-        bandar_lengeh: Bandar Lengeh
-        barka: Barka
-        bushehr: Bushehr
-        chabahar: Chabahar
-        dammam: Dammam
-        doha: Doha
-        dubai: Dubai
-        fujairah: Fujairah
-        jask: Jask
-        jebel_ali: Jebel Ali
-        khasab: Khasab
-        khor_fakkan: Khor Fakkan
-        kish: Kish
-        manama: Manama
-        mesaieed: Mesaieed
-        muscat: Muscat
-        qeshm: Qeshm
-        ras_al_khaimah: Ras Al Khaimah
-        ras_laffan: Ras Laffan
-        ras_tanura: Ras Tanura
-        ruwais: Ruwais
-        sharjah: Sharjah
-        sohar: Sohar
-        sur: Sur
-      country:
-        bahrain: Bahrain
-        iran: Iran
-        oman: Oman
-        qatar: Qatar
-        uae: United Arab Emirates
-      water:
-        gulf_of_oman: Gulf of Oman
-        persian_gulf: Persian Gulf
-    legend:
-      title: Vessel types
-    nav_status:
-      "0": Under way using engine
-      "1": At anchor
-      "2": Not under command
-      "3": Restricted manoeuvrability
-      "4": Constrained by her draught
-      "5": Moored
-      "6": Aground
-      "7": Engaged in fishing
-      "8": Under way sailing
-      "9": Reserved for a future high-speed craft
-      "10": Reserved for a future wing-in-ground craft
-      "11": Towing astern
-      "12": Pushing ahead or towing alongside
-      "13": Reserved
-      "14": AIS-SART
-    ship_type:
-      anti_pollution: Anti-pollution
-      cargo: Cargo
-      dredging: Dredging / diving
-      fishing: Fishing
-      high_speed: High-speed craft
-      law_enforcement: Law enforcement
-      medical: Medical transport
-      military: Military
-      noncombatant: Noncombatant
-      other: Other
-      passenger: Passenger
-      pilot: Pilot
-      pleasure: Pleasure craft
-      port_tender: Port tender
-      sailing: Sailing
-      search_and_rescue: Search and rescue
-      tanker: Tanker
-      towing: Tug / towing
-      unknown: Unknown
-      wing_in_ground: Wing in ground
-    sign_in: <p align="center">You need to register or log in to see the vessels in the strait.</p>
-    unavailable: —
-    vessel_count_label: Vessel count
-    view_plans: View plans
   hyperliquid_wallet:
     add: Add monitored address
     add_wallet: Add wallet
@@ -1861,9 +1743,7 @@ widget:
     news: Live news updates
     open_interest: Perpetual open interest, in the base and quote asset
     order_book: Live market order book data
-    pentagon_pizza_index: Order trends at six well-known pizza shops near the Pentagon
     prediction_market: Prediction markets data from Polymarket, Kalshi, and Hyperliquid
-    shipping_chokepoints: Live AIS vessel positions across strategic shipping chokepoints
     taker_volume: Perpetual taker buy and sell volume
     top_trader_account_ratio: Top traders' long and short account ratio
     top_trader_position_ratio: Top traders' long and short position ratio
@@ -1885,9 +1765,7 @@ widget:
     news: News
     open_interest: Open Interest
     order_book: Order Book
-    pentagon_pizza_index: Pentagon Pizza Index
     prediction_market: Prediction Market
-    shipping_chokepoints: Shipping Chokepoints
     taker_volume: Taker Buy/Sell Volume
     top_trader_account_ratio: Top Trader Account Ratio
     top_trader_position_ratio: Top Trader Position Ratio
@@ -1982,16 +1860,6 @@ widget:
     sum_total: Total (%{unit})
     total_with_unit: Total (%{unit})
     visible_rows: Order book visible rows
-  pentagon_pizza_index:
-    level_1: Maximum readiness
-    level_2: Next step to maximum readiness
-    level_3: Increase in force readiness
-    level_4: Increased intelligence watch
-    level_5: Lowest state of readiness
-    level_number: 'Level %{level}'
-    logged_out: <p align="center">You need to register or log in to use this feature.</p>
-    observed_at: Observed at %{time}
-    refresh_now: Read the index now
   perpetual_metrics:
     account_ratio: Account Ratio
     amount: Amount
@@ -2777,12 +2645,6 @@ shell:
       news:
         desc: Real-time financial and crypto news wire
         name: News
-      pentagon_pizza_index:
-        desc: Geopolitical readiness activity indicator
-        name: Pentagon Pizza Index
-      shipping_chokepoints:
-        desc: Live AIS vessel tracking across strategic maritime chokepoints
-        name: Shipping Chokepoints
       solana_wallet:
         desc: Maximum monitored Solana wallet addresses
         name: Solana Wallet

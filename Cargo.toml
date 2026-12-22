@@ -42,10 +42,8 @@ members = [
     "crates/widgets/market_trades",
     "crates/widgets/news",
     "crates/widgets/order_book",
-    "crates/widgets/pentagon_pizza_index",
     "crates/widgets/perpetual_metrics",
     "crates/widgets/prediction_market",
-    "crates/widgets/shipping_chokepoints",
     "crates/widgets/volume_heatmap",
     "crates/widgets/watchlist",
     "crates/widgets/x_feed",
@@ -112,7 +110,6 @@ llama_sys = { path = "crates/ai/llama_sys", default-features = false }
 local_ai = { path = "crates/ai/local_ai" }
 log = "0.4.35"
 longbridge-proto = "5.3.0"
-lyon = "1.0.19"
 moxcms = "0.8.1"
 nucleo = "0.5.0"
 objc2 = { version = "0.6.5", features = ["std"] }
@@ -369,10 +366,8 @@ widget_market_indices = { path = "crates/widgets/market_indices" }
 widget_market_trades = { path = "crates/widgets/market_trades" }
 widget_news = { path = "crates/widgets/news" }
 widget_order_book = { path = "crates/widgets/order_book" }
-widget_pentagon_pizza_index = { path = "crates/widgets/pentagon_pizza_index" }
 widget_perpetual_metrics = { path = "crates/widgets/perpetual_metrics" }
 widget_prediction_market = { path = "crates/widgets/prediction_market" }
-widget_shipping_chokepoints = { path = "crates/widgets/shipping_chokepoints" }
 widget_volume_heatmap = { path = "crates/widgets/volume_heatmap" }
 widget_watchlist = { path = "crates/widgets/watchlist" }
 widget_x_feed = { path = "crates/widgets/x_feed" }

@@ -131,10 +131,6 @@ error:
     invalid_time_of_day: '财经日历中包含不存在的时间：%{seconds} 秒'
     refresh_already_waiting: 财经日历已有一次刷新在等待
     stream_unavailable: 财经日历数据流不可用
-  shipping_chokepoints:
-    map_asset: 内置海岸线数据无法读取，地图无法绘制
-    stale: 实时更新已停止
-    stale_data: 已经超过 5 分钟没有数据更新，数据可能已经过时
   market_participants:
     authentication_failed: '%{venue} 市场参与者账户认证失败：%{cause}'
     capability_mismatch: 协议请求需要 %{expected} 能力，但请求上下文声明的是 %{actual}
@@ -425,11 +421,6 @@ error:
     snapshot_sync_failed: 订单簿与实时增量无法同步
     snapshot_unavailable: 订单簿快照不可用
     subscription_closed: 订单簿订阅已关闭
-  pentagon_pizza_index:
-    busy: 五角大楼披萨指数已有一次读取正在进行
-    missing_observation: 五角大楼披萨指数还没有观测到任何点位
-    unavailable: 五角大楼披萨指数未连接
-    unknown_level: 五角大楼披萨指数返回了本版本无法识别的等级（%{level}）
   rpc:
     deadline: RPC 请求 %{request_id} 已超时
     response_dropped: RPC 请求 %{request_id} 的响应已丢失
@@ -530,7 +521,7 @@ widget:
     wallets: 链上钱包监控
   category_desc:
     derivatives: 聚焦永续合约持仓量、大户账户/持仓多空倾向与主动买卖力量，洞察杠杆资金结构。
-    intelligence: 低延迟财经快讯、X 社交账号实时流，以及战略航道 AIS 船舶与地缘另类情报指标。
+    intelligence: 低延迟财经与加密快讯，以及 X 社交账号实时动态流。
     macro_flows: 覆盖全球主要股债指数、现货 ETF 资金净流向、市场情绪温度计、预测市场与重要经济日程。
     market: 实时多资产 K 线、深度盘口、逐笔成交与强平动态，核心交易面板支持多标的标签页与分组跟随。
     wallets: 追踪 Ethereum、Solana 与 Hyperliquid 重点地址的资产组合、合约持仓与实时链上异动。
@@ -1044,115 +1035,6 @@ widget:
     window_5m: 5m
     window_all: 全部
     window_label: 统计时间窗
-  shipping_chokepoints:
-    attribution: © OpenStreetMap 贡献者
-    entitlement_required: 当前账户不包含 AIS 船舶数据订阅
-    filter:
-      all: 全部
-      choice: '船舶类型：%{value}'
-      title: 船舶类型
-    hover:
-      call_sign: 呼号
-      course: 对地航向
-      destination: 目的港
-      dimensions: 尺寸
-      draught: 吃水
-      eta: 预计到达
-      flag: 船旗国
-      heading: 艏向
-      imo: IMO
-      mmsi: MMSI
-      nav_status: 航行状态
-      ship_name: 船名
-      ship_type: 船型
-      speed: 对地航速
-      static_updated_at: 静态数据更新于
-      updated: 动态数据更新于
-    label:
-      city:
-        abu_dhabi: 阿布扎比
-        ajman: 阿治曼
-        al_ain: 艾因
-        al_hofuf: 胡富夫
-        al_jubayl: 朱拜勒
-        asaluyeh: 阿萨卢耶
-        bandar_abbas: 阿巴斯港
-        bandar_lengeh: 伦格港
-        barka: 巴尔卡
-        bushehr: 布什尔
-        chabahar: 恰巴哈尔
-        dammam: 达曼
-        doha: 多哈
-        dubai: 迪拜
-        fujairah: 富查伊拉
-        jask: 贾斯克
-        jebel_ali: 杰贝阿里
-        khasab: 海塞卜
-        khor_fakkan: 豪尔费坎
-        kish: 基什
-        manama: 麦纳麦
-        mesaieed: 梅塞依德
-        muscat: 马斯喀特
-        qeshm: 格什姆
-        ras_al_khaimah: 哈伊马角
-        ras_laffan: 拉斯拉凡
-        ras_tanura: 拉斯坦努拉
-        ruwais: 鲁韦斯
-        sharjah: 沙迦
-        sohar: 苏哈尔
-        sur: 苏尔
-      country:
-        bahrain: 巴林
-        iran: 伊朗
-        oman: 阿曼
-        qatar: 卡塔尔
-        uae: 阿联酋
-      water:
-        gulf_of_oman: 阿曼湾
-        persian_gulf: 波斯湾
-    legend:
-      title: 船舶类型
-    nav_status:
-      "0": 在航（机动）
-      "1": 锚泊
-      "2": 失控
-      "3": 操纵能力受限
-      "4": 吃水受限
-      "5": 系泊
-      "6": 搁浅
-      "7": 从事捕鱼
-      "8": 在航（帆船）
-      "9": 保留（高速船）
-      "10": 保留（地效翼船）
-      "11": 尾部拖带
-      "12": 顶推或旁拖
-      "13": 保留
-      "14": AIS-SART（搜救应答器）
-    ship_type:
-      anti_pollution: 防污染船
-      cargo: 货船
-      dredging: 疏浚/潜水作业
-      fishing: 渔船
-      high_speed: 高速船
-      law_enforcement: 执法船
-      medical: 医疗运输船
-      military: 军用船舶
-      noncombatant: 非战斗船
-      other: 其他船舶
-      passenger: 客船
-      pilot: 引航船
-      pleasure: 游艇
-      port_tender: 港口作业船
-      sailing: 帆船
-      search_and_rescue: 搜救船
-      tanker: 油轮
-      towing: 拖船/拖带
-      unknown: 未知
-      wing_in_ground: 地效翼船
-    sign_in: <p align="center">注册或登录后即可查看海峡内的船舶。</p>
-    unavailable: —
-    vessel_count_label: 船舶数量
-    view_plans: 查看订阅方案
   hyperliquid_wallet:
     add: 添加监控地址
     add_wallet: 添加钱包
@@ -1861,9 +1743,7 @@ widget:
     news: 实时新闻快讯
     open_interest: 永续合约持仓量（基础资产与计价资产）
     order_book: 实时市场挂单数据
-    pentagon_pizza_index: 五角大楼附近6家知名披萨店的订购趋势
     prediction_market: Polymarket、Kalshi 与 Hyperliquid 的预测市场行情数据
-    shipping_chokepoints: 战略航运咽喉要道的实时 AIS 船舶位置
     taker_volume: 永续合约主动买入与卖出量
     top_trader_account_ratio: 大户账户的多空比
     top_trader_position_ratio: 大户持仓的多空比
@@ -1885,9 +1765,7 @@ widget:
     news: 新闻
     open_interest: 持仓量
     order_book: 订单簿
-    pentagon_pizza_index: 五角大楼披萨指数
     prediction_market: 预测市场
-    shipping_chokepoints: 全球关键航道
     taker_volume: 主动买卖量
     top_trader_account_ratio: 大户账户多空比
     top_trader_position_ratio: 大户持仓多空比
@@ -1982,16 +1860,6 @@ widget:
     sum_total: 总额（%{unit}）
     total_with_unit: 累计（%{unit}）
     visible_rows: 订单簿可见行数
-  pentagon_pizza_index:
-    level_1: 最高戒备
-    level_2: 逼近最高戒备
-    level_3: 战备等级提升
-    level_4: 加强情报关注
-    level_5: 最低戒备
-    level_number: 等级 %{level}
-    logged_out: <p align="center">需要注册/登陆后才可以使用</p>
-    observed_at: 观测于 %{time}
-    refresh_now: 立即重新读取指数
   perpetual_metrics:
     account_ratio: 账户比
     amount: 数量
@@ -2775,12 +2643,6 @@ shell:
       news:
         desc: 实时财经与加密货币快讯
         name: 新闻
-      pentagon_pizza_index:
-        desc: 地缘战备动态替代指标
-        name: 五角大楼披萨指数
-      shipping_chokepoints:
-        desc: 战略航运咽喉要道的实时 AIS 船舶位置
-        name: 全球关键航道
       solana_wallet:
         desc: 可监控的 Solana 钱包地址数量上限
         name: Solana 钱包

@@ -762,7 +762,7 @@ struct FeatureSpec {
     field: FeatureField,
 }
 
-const PLAN_FEATURE_SPECS: [FeatureSpec; 10] = [
+const PLAN_FEATURE_SPECS: [FeatureSpec; 8] = [
     FeatureSpec {
         name_key: "shell.settings.features.news.name",
         desc_key: "shell.settings.features.news.desc",
@@ -787,16 +787,6 @@ const PLAN_FEATURE_SPECS: [FeatureSpec; 10] = [
         name_key: "shell.settings.features.fear_and_greed.name",
         desc_key: "shell.settings.features.fear_and_greed.desc",
         field: FeatureField::Bool(|f| f.fear_and_greed),
-    },
-    FeatureSpec {
-        name_key: "shell.settings.features.pentagon_pizza_index.name",
-        desc_key: "shell.settings.features.pentagon_pizza_index.desc",
-        field: FeatureField::Bool(|f| f.pentagon_pizza_index),
-    },
-    FeatureSpec {
-        name_key: "shell.settings.features.shipping_chokepoints.name",
-        desc_key: "shell.settings.features.shipping_chokepoints.desc",
-        field: FeatureField::Bool(|f| f.shipping_chokepoints),
     },
     FeatureSpec {
         name_key: "shell.settings.features.ethereum_wallet.name",

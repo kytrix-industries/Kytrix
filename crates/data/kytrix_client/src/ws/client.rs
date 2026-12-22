@@ -10,8 +10,8 @@ use kytrix_model::{
     domains::{
         CalendarDate, CryptoEtfSnapshot, EconomicCalendarDetail, EconomicCalendarRange,
         EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexEvent, MarketIndicesCatalog,
-        NewsEvent, PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate, WalletChain,
-        WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch, XSelection, XUserProfile,
+        NewsEvent, WalletChain, WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch,
+        XSelection, XUserProfile,
     },
     error::{KytrixError, MutationOutcome},
     ports::KytrixDataSource,
@@ -285,17 +285,6 @@ impl KytrixDataSource for KytrixClient {
         })
     }
 
-    fn subscribe_pentagon_pizza_index(
-        &self,
-    ) -> BoxFuture<'_, Result<DataStream<PentagonPizzaIndexSnapshot>, KytrixError>> {
-        Box::pin(async move {
-            let (producer, stream) = data_stream_channel(self.inner.stream_capacity);
-            self.send_subscribe(SubscribeRequest::PentagonPizzaIndex(producer))
-                .await?;
-            Ok(stream)
-        })
-    }
-
     fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsEvent>, KytrixError>> {
         Box::pin(async move {
             let (producer, stream) = data_stream_channel(self.inner.stream_capacity);
@@ -329,18 +318,6 @@ impl KytrixDataSource for KytrixClient {
                 producer,
             })
             .await?;
-            Ok(stream)
-        })
-    }
-
-    fn subscribe_shipping_chokepoint(
-        &self,
-        area: ShippingArea,
-    ) -> BoxFuture<'_, Result<DataStream<ShippingUpdate>, KytrixError>> {
-        Box::pin(async move {
-            let (producer, stream) = data_stream_channel(self.inner.stream_capacity);
-            self.send_subscribe(SubscribeRequest::Shipping { area, producer })
-                .await?;
             Ok(stream)
         })
     }

@@ -965,13 +965,12 @@ fn kytrix_protocol_alignment_rejects_legacy_crates_symbols_endpoints_and_polling
             "pub enum ShellAction { CopyWalletAddress }\n",
             "pub enum KytrixError { TopicLimitExceeded }\n",
             "pub fn err_key() -> &'static str { \"error.kytrix.financial_index_topic_limit\" }\n",
-            "pub fn legacy_names() -> [&'static str; 8] {\n",
+            "pub fn legacy_names() -> [&'static str; 7] {\n",
             "    [\n",
             "        \"entitlement_catalog\",\n",
             "        \"financial_indices\",\n",
             "        \"cryptocurrency_etf\",\n",
             "        \"financial_calendar\",\n",
-            "        \"global_shipping_chokepoint\",\n",
             "        \"ethereum_wallet_monitoring\",\n",
             "        \"solana_wallet_monitoring\",\n",
             "        \"coin_market_cap_fear_and_greed_index\",\n",
@@ -998,7 +997,6 @@ fn kytrix_protocol_alignment_rejects_legacy_crates_symbols_endpoints_and_polling
         "crypto_etf",
         "economic_calendar",
         "fear_and_greed",
-        "pentagon_pizza_index",
         "market_indices",
         "x_feed",
     ] {
@@ -1010,7 +1008,7 @@ fn kytrix_protocol_alignment_rejects_legacy_crates_symbols_endpoints_and_polling
     }
 
     let err = audit::run(dir.path()).expect_err("all protocol alignment violations must fail");
-    assert!(matches!(err, AuditError::Violations { violations: 30 }));
+    assert!(matches!(err, AuditError::Violations { violations: 28 }));
 }
 
 #[test]

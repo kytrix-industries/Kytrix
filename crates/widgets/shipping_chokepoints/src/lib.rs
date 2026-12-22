@@ -1,9 +1,0 @@
-pub mod config;
-pub mod map;
-pub mod model;
-pub mod palette;
-pub mod scene;
-pub mod service;
-pub mod ship;
-pub mod ui;
-pub mod widget;

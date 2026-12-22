@@ -21,10 +21,9 @@ use crate::{
         CalendarDate, CryptoEtfSnapshot, DEFAULT_CALENDAR_HISTORY_LIMIT, EconomicCalendarDetail,
         EconomicCalendarRange, EconomicCalendarSnapshot, FearAndGreedSnapshot,
         MAX_CALENDAR_HISTORY_LIMIT, MAX_CALENDAR_RANGE_DAYS, MarketIndexEvent,
-        MarketIndexIntradaySeries, MarketIndexQuote, MarketIndicesCatalog, NewsEvent,
-        PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate, WalletChain, WalletSelection,
-        WalletTransfer, XFeedEvent, XPostsBatch, XSelection, XSelectionStatus, XUserProfile,
-        compare_calendar_events, compare_wallet_selections,
+        MarketIndexIntradaySeries, MarketIndexQuote, MarketIndicesCatalog, NewsEvent, WalletChain,
+        WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch, XSelection, XSelectionStatus,
+        XUserProfile, compare_calendar_events, compare_wallet_selections,
     },
     error::{KytrixError, MutationOutcome},
     ports::{
@@ -47,7 +46,6 @@ pub struct InMemoryKytrixState {
     pub calendar_range_calls: Vec<(CalendarDate, CalendarDate)>,
     pub calendar_detail_calls: Vec<(SmolStr, Option<SmolStr>, Option<u16>)>,
     pub fear_and_greed: Result<Option<FearAndGreedSnapshot>, KytrixError>,
-    pub pizza: Result<Option<PentagonPizzaIndexSnapshot>, KytrixError>,
     pub eth_selections: Result<Vec<WalletSelection>, KytrixError>,
     pub sol_selections: Result<Vec<WalletSelection>, KytrixError>,
     pub x_selections: Result<Vec<XSelection>, KytrixError>,
@@ -60,10 +58,8 @@ pub struct InMemoryKytrixState {
     pub market_indices_catalog_producers: Vec<StreamProducer<MarketIndicesCatalog>>,
     pub calendar_producers: Vec<StreamProducer<EconomicCalendarSnapshot>>,
     pub fear_and_greed_producers: Vec<StreamProducer<FearAndGreedSnapshot>>,
-    pub pizza_producers: Vec<StreamProducer<PentagonPizzaIndexSnapshot>>,
     pub news_producers: Vec<StreamProducer<NewsEvent>>,
     pub index_producers: Vec<StreamProducer<MarketIndexEvent>>,
-    pub shipping_producers: Vec<StreamProducer<ShippingUpdate>>,
     pub eth_producers: Vec<StreamProducer<WalletTransfer>>,
     pub sol_producers: Vec<StreamProducer<WalletTransfer>>,
     pub x_producers: Vec<StreamProducer<XFeedEvent>>,
@@ -81,7 +77,6 @@ impl Default for InMemoryKytrixState {
             calendar_range_calls: Vec::new(),
             calendar_detail_calls: Vec::new(),
             fear_and_greed: Ok(None),
-            pizza: Ok(None),
             eth_selections: Ok(Vec::new()),
             sol_selections: Ok(Vec::new()),
             x_selections: Ok(Vec::new()),
@@ -94,10 +89,8 @@ impl Default for InMemoryKytrixState {
             market_indices_catalog_producers: Vec::new(),
             calendar_producers: Vec::new(),
             fear_and_greed_producers: Vec::new(),
-            pizza_producers: Vec::new(),
             news_producers: Vec::new(),
             index_producers: Vec::new(),
-            shipping_producers: Vec::new(),
             eth_producers: Vec::new(),
             sol_producers: Vec::new(),
             x_producers: Vec::new(),
@@ -446,19 +439,6 @@ impl KytrixDataSource for InMemoryKytrixHub {
         Box::pin(async move { res })
     }
 
-    fn subscribe_pentagon_pizza_index(
-        &self,
-    ) -> BoxFuture<'_, Result<DataStream<PentagonPizzaIndexSnapshot>, KytrixError>> {
-        let mut st = self.state.write();
-        let InMemoryKytrixState {
-            pizza,
-            pizza_producers,
-            ..
-        } = &mut *st;
-        let res = subscribe_snapshot_stream(pizza, pizza_producers);
-        Box::pin(async move { res })
-    }
-
     fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsEvent>, KytrixError>> {
         let (prod, stream) = data_stream_channel(64);
         self.state.write().news_producers.push(prod);
@@ -484,15 +464,6 @@ impl KytrixDataSource for InMemoryKytrixHub {
             }
         }
         st.index_producers.push(prod);
-        Box::pin(async move { Ok(stream) })
-    }
-
-    fn subscribe_shipping_chokepoint(
-        &self,
-        _area: ShippingArea,
-    ) -> BoxFuture<'_, Result<DataStream<ShippingUpdate>, KytrixError>> {
-        let (prod, stream) = data_stream_channel(64);
-        self.state.write().shipping_producers.push(prod);
         Box::pin(async move { Ok(stream) })
     }
 

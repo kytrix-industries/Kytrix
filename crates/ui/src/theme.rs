@@ -227,18 +227,6 @@ pub_struct!(FollowGroupPalette {
     dot: Color,
 });
 
-pub_struct!(MapScalePalette {
-    ocean: Color,
-    land: Color,
-    border: Color,
-    road: Color,
-    road_minor: Color,
-    country_label: Color,
-    city_label: Color,
-    water_label: Color,
-    vessel_highlight_base: Color,
-});
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CircadianPreset {
     pub spot_color: Color,
@@ -436,17 +424,6 @@ define_palette! { |up, down, success, warning, danger, info, accent| {
     chart_series: [Color; 6] = [h(0xE5A84B), h(0x7DA5D8), h(0xB29AF0), h(0x5CC2B6), h(0xE57A9E), h(0xA8A6A1)],
     sentiment_scale: [Color; 5] = [danger, h(0xE58E5C), warning, h(0x74C69D), success],
     severity_scale: [Color; 4] = [info, warning, h(0xE5805B), danger],
-    map_palette: MapScalePalette = MapScalePalette {
-        ocean: h(0x0B1320),
-        land: h(0x1D2430),
-        border: h(0x4E607A),
-        road: h(0x323D4E),
-        road_minor: h(0x283242),
-        country_label: Color::srgb(0.88, 0.91, 0.96, 0.78),
-        city_label: Color::srgb(0.74, 0.79, 0.86, 0.86),
-        water_label: Color::srgb(0.49, 0.63, 0.80, 0.72),
-        vessel_highlight_base: info,
-    },
     chart_canvas: Color = h(0x101216),
     media_badge_bg: Color = rgba(16, 18, 22, 0.82),
     media_badge_border: Color = w(0.14),

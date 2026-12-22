@@ -11,8 +11,8 @@ use crate::{
     domains::{
         CalendarDate, CryptoEtfSnapshot, EconomicCalendarDetail, EconomicCalendarRange,
         EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexEvent, MarketIndicesCatalog,
-        NewsEvent, PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate, WalletChain,
-        WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch, XSelection, XUserProfile,
+        NewsEvent, WalletChain, WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch,
+        XSelection, XUserProfile,
     },
     error::{KytrixError, MutationOutcome},
     session::{AccountIdentity, AuthSessionState, LoginFlowStarted, SessionEntitlements},
@@ -60,19 +60,12 @@ pub trait KytrixDataSource: Send + Sync {
     fn subscribe_fear_and_greed(
         &self,
     ) -> BoxFuture<'_, Result<DataStream<FearAndGreedSnapshot>, KytrixError>>;
-    fn subscribe_pentagon_pizza_index(
-        &self,
-    ) -> BoxFuture<'_, Result<DataStream<PentagonPizzaIndexSnapshot>, KytrixError>>;
 
     fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsEvent>, KytrixError>>;
     fn subscribe_market_indices(
         &self,
         codes: Vec<SmolStr>,
     ) -> BoxFuture<'_, Result<DataStream<MarketIndexEvent>, KytrixError>>;
-    fn subscribe_shipping_chokepoint(
-        &self,
-        area: ShippingArea,
-    ) -> BoxFuture<'_, Result<DataStream<ShippingUpdate>, KytrixError>>;
 
     fn wallet_selections(
         &self,

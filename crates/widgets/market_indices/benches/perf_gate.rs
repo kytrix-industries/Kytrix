@@ -66,8 +66,6 @@ fn entitled_session(limit: u32) -> SessionEntitlements {
             news: true,
             crypto_etf: true,
             fear_and_greed: true,
-            pentagon_pizza_index: true,
-            shipping_chokepoints: true,
             market_indices: limit,
             ethereum_wallet: 10,
             solana_wallet: 10,

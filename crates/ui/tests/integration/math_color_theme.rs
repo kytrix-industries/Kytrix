@@ -76,7 +76,6 @@ fn theme_surface_roles_radii_chrome_and_circadian_palettes() {
     assert_eq!(p.chart_series.len(), 6);
     assert_eq!(p.sentiment_scale.len(), 5);
     assert_eq!(p.severity_scale.len(), 4);
-    assert_ne!(p.map_palette.ocean, p.map_palette.land);
 
     assert_eq!(
         theme.surface_visual(SurfaceRole::Canvas).backdrop_blur.0,

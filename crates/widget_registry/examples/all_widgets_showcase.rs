@@ -20,8 +20,7 @@ use kytrix_model::{
         CalendarPolarity, CnnIndicatorKind, CnnIndicatorPoint, CnnIndicatorSeries,
         CryptoEtfSnapshot, CryptoFearAndGreedSeries, EconomicCalendarSnapshot, EtfAsset,
         EtfAssetTable, EtfFlowRow, FearAndGreedHistoryPoint, FearAndGreedSnapshot, NewsEvent,
-        NewsItem, NewsKind, NewsSource, PentagonPizzaIndexSnapshot, ShippingArea, ShippingPosition,
-        ShippingShip, ShippingUpdate, UsStocksFearAndGreedSeries,
+        NewsItem, NewsKind, NewsSource, UsStocksFearAndGreedSeries,
     },
     memory::InMemoryKytrixHub,
     ports::{KytrixDataSource, MediaStore},
@@ -803,11 +802,6 @@ fn configure_intel_hub(hub: &InMemoryKytrixHub) {
         }),
         updated_at_ms: ts(1_773_900_000_000),
     }));
-    st.pizza = Ok(Some(PentagonPizzaIndexSnapshot {
-        defcon_level: 3,
-        observed_at_ms: ts(1_773_899_400_000),
-        updated_at_ms: ts(1_773_900_000_000),
-    }));
     st.calendar = Ok(Some(EconomicCalendarSnapshot {
         window_start: CalendarDate {
             year: 2026,
@@ -825,116 +819,6 @@ fn configure_intel_hub(hub: &InMemoryKytrixHub) {
 }
 
 fn push_intel_streams(hub: &InMemoryKytrixHub) {
-    let ships = vec![
-        ShippingShip {
-            mmsi: 477_111_001,
-            name: SmolStr::new_static("PACIFIC MERIDIAN"),
-            ship_type: 80,
-            flag: Some(SmolStr::new_static("HK")),
-            destination: Some(SmolStr::new_static("FUJAIRAH")),
-            imo: Some(9_801_111),
-            callsign: Some(SmolStr::new_static("VRAA1")),
-            length_m: Some(330),
-            width_m: Some(60),
-            static_updated_at_ms: ts(1_773_900_000_000),
-        },
-        ShippingShip {
-            mmsi: 636_222_109,
-            name: SmolStr::new_static("HORMUZ VANGUARD"),
-            ship_type: 81,
-            flag: Some(SmolStr::new_static("LR")),
-            destination: Some(SmolStr::new_static("SINGAPORE")),
-            imo: Some(9_802_222),
-            callsign: Some(SmolStr::new_static("A8BB2")),
-            length_m: Some(330),
-            width_m: Some(60),
-            static_updated_at_ms: ts(1_773_900_000_000),
-        },
-        ShippingShip {
-            mmsi: 219_555_014,
-            name: SmolStr::new_static("NORDIC TRADER"),
-            ship_type: 70,
-            flag: Some(SmolStr::new_static("DK")),
-            destination: Some(SmolStr::new_static("JEBEL ALI")),
-            imo: Some(9_803_333),
-            callsign: Some(SmolStr::new_static("OZCC3")),
-            length_m: Some(230),
-            width_m: Some(36),
-            static_updated_at_ms: ts(1_773_900_000_000),
-        },
-        ShippingShip {
-            mmsi: 538_901_332,
-            name: SmolStr::new_static("ARABIAN CREST"),
-            ship_type: 82,
-            flag: Some(SmolStr::new_static("MH")),
-            destination: Some(SmolStr::new_static("RAS TANURA")),
-            imo: Some(9_804_444),
-            callsign: Some(SmolStr::new_static("V7DD4")),
-            length_m: Some(275),
-            width_m: Some(48),
-            static_updated_at_ms: ts(1_773_900_000_000),
-        },
-        ShippingShip {
-            mmsi: 353_412_777,
-            name: SmolStr::new_static("GULF EXPRESS"),
-            ship_type: 71,
-            flag: Some(SmolStr::new_static("PA")),
-            destination: Some(SmolStr::new_static("MUMBAI")),
-            imo: Some(9_805_555),
-            callsign: Some(SmolStr::new_static("3FEE5")),
-            length_m: Some(210),
-            width_m: Some(32),
-            static_updated_at_ms: ts(1_773_900_000_000),
-        },
-    ];
-    let positions = vec![
-        ShippingPosition {
-            mmsi: 477_111_001,
-            lat_microdeg: 26_420_000,
-            lon_microdeg: 56_420_000,
-            heading: Some(64),
-            updated_at_ms: ts(1_773_900_000_000),
-        },
-        ShippingPosition {
-            mmsi: 636_222_109,
-            lat_microdeg: 26_120_000,
-            lon_microdeg: 56_850_000,
-            heading: Some(132),
-            updated_at_ms: ts(1_773_900_000_000),
-        },
-        ShippingPosition {
-            mmsi: 219_555_014,
-            lat_microdeg: 26_610_000,
-            lon_microdeg: 56_180_000,
-            heading: Some(258),
-            updated_at_ms: ts(1_773_900_000_000),
-        },
-        ShippingPosition {
-            mmsi: 538_901_332,
-            lat_microdeg: 25_940_000,
-            lon_microdeg: 55_620_000,
-            heading: None,
-            updated_at_ms: ts(1_773_900_000_000),
-        },
-        ShippingPosition {
-            mmsi: 353_412_777,
-            lat_microdeg: 25_680_000,
-            lon_microdeg: 57_120_000,
-            heading: Some(315),
-            updated_at_ms: ts(1_773_900_000_000),
-        },
-    ];
-    let update = ShippingUpdate {
-        area: ShippingArea::Hormuz,
-        epoch: 1,
-        seq: 1,
-        base_seq: 0,
-        keyframe: true,
-        ships,
-        positions,
-        removed: Vec::new(),
-        timestamp_ms: ts(1_773_900_000_000),
-    };
     let news_items = vec![
         NewsItem {
             id: SmolStr::new_static("intel-news-1"),
@@ -996,14 +880,6 @@ fn push_intel_streams(hub: &InMemoryKytrixHub) {
             let _ = producer.try_push(fg.clone());
         }
     }
-    if let Ok(Some(pizza)) = &st.pizza {
-        for producer in &st.pizza_producers {
-            let _ = producer.try_push(*pizza);
-        }
-    }
-    for producer in &st.shipping_producers {
-        let _ = producer.try_push(update.clone());
-    }
     let news_snapshot = NewsEvent::Snapshot(news_items);
     for producer in &st.news_producers {
         let _ = producer.try_push(news_snapshot.clone());
@@ -1011,37 +887,25 @@ fn push_intel_streams(hub: &InMemoryKytrixHub) {
 }
 
 fn render_intel_page(out_dir: &Path) {
-    let map_pane = PaneSpec::widget("kytrix.shipping_chokepoints", None);
     let etf_pane = PaneSpec::widget("kytrix.crypto_etf", None);
     let fg_pane = PaneSpec::widget("kytrix.fear_and_greed", None);
-    let pizza_pane = PaneSpec::widget("kytrix.pentagon_pizza_index", None);
     let cal_pane = PaneSpec::widget("kytrix.economic_calendar", None);
     let news_pane = PaneSpec::widget("kytrix.news", None);
 
     let layout = WorkspaceLayout::Split {
         orientation: SplitOrientation::Horizontal,
-        ratio: SplitRatio::new(0.52).expect("ratio"),
+        ratio: SplitRatio::new(0.50).expect("ratio"),
         head: Box::new(WorkspaceLayout::Split {
             orientation: SplitOrientation::Vertical,
-            ratio: SplitRatio::new(0.56).expect("ratio"),
-            head: Box::new(WorkspaceLayout::Pane { pane: map_pane }),
-            tail: Box::new(WorkspaceLayout::Pane { pane: etf_pane }),
+            ratio: SplitRatio::new(0.50).expect("ratio"),
+            head: Box::new(WorkspaceLayout::Pane { pane: etf_pane }),
+            tail: Box::new(WorkspaceLayout::Pane { pane: fg_pane }),
         }),
         tail: Box::new(WorkspaceLayout::Split {
             orientation: SplitOrientation::Vertical,
-            ratio: SplitRatio::new(0.46).expect("ratio"),
-            head: Box::new(WorkspaceLayout::Split {
-                orientation: SplitOrientation::Horizontal,
-                ratio: SplitRatio::new(0.56).expect("ratio"),
-                head: Box::new(WorkspaceLayout::Pane { pane: fg_pane }),
-                tail: Box::new(WorkspaceLayout::Pane { pane: pizza_pane }),
-            }),
-            tail: Box::new(WorkspaceLayout::Split {
-                orientation: SplitOrientation::Horizontal,
-                ratio: SplitRatio::new(0.54).expect("ratio"),
-                head: Box::new(WorkspaceLayout::Pane { pane: cal_pane }),
-                tail: Box::new(WorkspaceLayout::Pane { pane: news_pane }),
-            }),
+            ratio: SplitRatio::new(0.50).expect("ratio"),
+            head: Box::new(WorkspaceLayout::Pane { pane: cal_pane }),
+            tail: Box::new(WorkspaceLayout::Pane { pane: news_pane }),
         }),
     };
     let ws_id = WorkspaceId::generate();
@@ -1082,8 +946,7 @@ fn render_intel_page(out_dir: &Path) {
 
     harness.pump_until(Duration::from_secs(5), |h| {
         let joined = h.visible_texts().join(" ");
-        joined.contains("DEFCON")
-            && joined.contains("72")
+        joined.contains("72")
             && joined.contains("FOMC")
             && joined.contains("IBIT")
             && joined.contains("Federal Reserve")

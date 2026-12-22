@@ -4,7 +4,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use data_core::time::UnixMillis;
 use jiff::Timestamp;
 use kytrix_client::{
     publish::{
@@ -15,18 +14,12 @@ use kytrix_client::{
         codec::{decode_server_frame_with, encode_client_frame_into, encode_server_frame_into},
         schema as wire,
     },
-    ws::{
-        codec::{
-            decode_economic_calendar, decode_economic_calendar_detail, decode_fear_and_greed,
-            decode_wallet_transfer,
-        },
-        replay_cache::ReplayCache,
+    ws::codec::{
+        decode_economic_calendar, decode_economic_calendar_detail, decode_fear_and_greed,
+        decode_wallet_transfer,
     },
 };
-use kytrix_model::{
-    calendar::{CompiledMarketCalendar, MarketCalendarDocument, PinnedMarketEvalVec},
-    domains::{ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate},
-};
+use kytrix_model::calendar::{CompiledMarketCalendar, MarketCalendarDocument, PinnedMarketEvalVec};
 use smol_str::SmolStr;
 
 struct PerfMetric {
@@ -247,31 +240,6 @@ fn push_json_escaped(out: &mut String, s: &str) {
             '\t' => out.push_str("\\t"),
             c => out.push(c),
         }
-    }
-}
-
-fn make_wire_ship(idx: u32) -> wire::ShippingShip {
-    wire::ShippingShip {
-        mmsi: 200_000_000 + idx,
-        name: format!("VESSEL-{idx:04}"),
-        ship_type: 70,
-        flag: Some("PA".to_owned()),
-        destination: Some("FUJAIRAH".to_owned()),
-        imo: Some(9_000_000 + idx),
-        callsign: Some(format!("CALL{idx:03}")),
-        length_m: Some(250),
-        width_m: Some(36),
-        static_updated_at_ms: 1_700_000_000_000,
-    }
-}
-
-fn make_wire_pos(idx: u32) -> wire::ShippingPosition {
-    wire::ShippingPosition {
-        mmsi: 200_000_000 + idx,
-        lat_microdeg: 26_000_000 + (idx as i32) * 100,
-        lon_microdeg: 56_000_000 + (idx as i32) * 100,
-        heading: Some((idx % 360) as u16),
-        updated_at_ms: 1_700_000_000_000 + (idx as i64),
     }
 }
 
@@ -645,8 +613,6 @@ fn main() {
                 wire::Topic::CryptoEtf,
                 wire::Topic::EconomicCalendar,
                 wire::Topic::FearAndGreed,
-                wire::Topic::PentagonPizzaIndex,
-                wire::Topic::ShippingChokepoints(wire::ShippingArea::Hormuz),
                 wire::Topic::EthereumWallet,
                 wire::Topic::SolanaWallet,
                 wire::Topic::XFeed,
@@ -660,56 +626,7 @@ fn main() {
     });
 
     let mut prep_buf = bitcode::Buffer::new();
-    let shipping_delta_frame =
-        wire::ServerFrame::Push(wire::PushEvent::ShippingChokepoints(wire::ShippingUpdate {
-            area: wire::ShippingArea::Hormuz,
-            epoch: 1,
-            seq: 20,
-            base_seq: 19,
-            keyframe: false,
-            ships: (0..10).map(make_wire_ship).collect(),
-            positions: (0..200).map(make_wire_pos).collect(),
-            removed: (495..500).map(|i| 200_000_000 + i).collect(),
-            timestamp_ms: 1_700_000_020_000,
-        }));
-    let shipping_delta_bytes = encode_server_frame_into(&shipping_delta_frame, &mut prep_buf);
     let mut dec_buf = bitcode::Buffer::new();
-    suite.measure_batched_us(
-        "kytrix_wire_decode_shipping_delta_200_us",
-        64,
-        48,
-        50.0,
-        || {
-            let decoded =
-                decode_server_frame_with(black_box(&shipping_delta_bytes), &mut dec_buf).unwrap();
-            black_box(decoded);
-        },
-    );
-
-    let shipping_kf_frame =
-        wire::ServerFrame::Push(wire::PushEvent::ShippingChokepoints(wire::ShippingUpdate {
-            area: wire::ShippingArea::Hormuz,
-            epoch: 1,
-            seq: 1,
-            base_seq: 0,
-            keyframe: true,
-            ships: (0..500).map(make_wire_ship).collect(),
-            positions: (0..500).map(make_wire_pos).collect(),
-            removed: Vec::new(),
-            timestamp_ms: 1_700_000_001_000,
-        }));
-    let shipping_kf_bytes = encode_server_frame_into(&shipping_kf_frame, &mut prep_buf);
-    suite.measure_batched_us(
-        "kytrix_wire_decode_shipping_keyframe_500_us",
-        32,
-        32,
-        400.0,
-        || {
-            let decoded =
-                decode_server_frame_with(black_box(&shipping_kf_bytes), &mut dec_buf).unwrap();
-            black_box(decoded);
-        },
-    );
 
     let x_posts_frame = wire::ServerFrame::Response {
         id: 7,
@@ -739,74 +656,6 @@ fn main() {
         || {
             let decoded = decode_server_frame_with(black_box(&etf_bytes), &mut dec_buf).unwrap();
             black_box(decoded);
-        },
-    );
-
-    let ts = UnixMillis::new(1_700_000_000_000).unwrap();
-    let initial_kf = ShippingUpdate {
-        area: ShippingArea::Hormuz,
-        epoch: 1,
-        seq: 1,
-        base_seq: 0,
-        keyframe: true,
-        ships: (0..500)
-            .map(|idx| ShippingShip {
-                mmsi: 200_000_000 + idx,
-                name: SmolStr::new(format!("VESSEL-{idx:04}")),
-                ship_type: 70,
-                flag: Some(SmolStr::new_static("PA")),
-                destination: Some(SmolStr::new_static("FUJAIRAH")),
-                imo: Some(9_000_000 + idx),
-                callsign: Some(SmolStr::new_static("CALL")),
-                length_m: Some(250),
-                width_m: Some(36),
-                static_updated_at_ms: ts,
-            })
-            .collect(),
-        positions: (0..500)
-            .map(|idx| ShippingPosition {
-                mmsi: 200_000_000 + idx,
-                lat_microdeg: 26_000_000 + (idx as i32) * 100,
-                lon_microdeg: 56_000_000 + (idx as i32) * 100,
-                heading: Some((idx % 360) as u16),
-                updated_at_ms: ts,
-            })
-            .collect(),
-        removed: Vec::new(),
-        timestamp_ms: ts,
-    };
-    let mut cache = ReplayCache::new();
-    cache.apply_shipping(&initial_kf).unwrap();
-    let mut delta = ShippingUpdate {
-        area: ShippingArea::Hormuz,
-        epoch: 1,
-        seq: 2,
-        base_seq: 1,
-        keyframe: false,
-        ships: Vec::new(),
-        positions: (0..200)
-            .map(|idx| ShippingPosition {
-                mmsi: 200_000_000 + idx,
-                lat_microdeg: 26_001_000 + (idx as i32) * 100,
-                lon_microdeg: 56_001_000 + (idx as i32) * 100,
-                heading: Some(((idx + 1) % 360) as u16),
-                updated_at_ms: ts,
-            })
-            .collect(),
-        removed: Vec::new(),
-        timestamp_ms: ts,
-    };
-    let mut seq = 1u64;
-    suite.measure_batched_us(
-        "kytrix_replay_cache_shipping_apply_200_us",
-        64,
-        48,
-        80.0,
-        || {
-            delta.base_seq = seq;
-            seq += 1;
-            delta.seq = seq;
-            cache.apply_shipping(black_box(&delta)).unwrap();
         },
     );
 

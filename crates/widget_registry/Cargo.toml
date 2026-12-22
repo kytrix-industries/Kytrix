@@ -18,10 +18,8 @@ widget_market_indices = { workspace = true }
 widget_market_trades = { workspace = true }
 widget_news = { workspace = true }
 widget_order_book = { workspace = true }
-widget_pentagon_pizza_index = { workspace = true }
 widget_perpetual_metrics = { workspace = true }
 widget_prediction_market = { workspace = true }
-widget_shipping_chokepoints = { workspace = true }
 widget_volume_heatmap = { workspace = true }
 widget_watchlist = { workspace = true }
 widget_x_feed = { workspace = true }

@@ -742,7 +742,7 @@ fn merge_pkg_report_treats_none_backend_as_agnostic_and_rejects_gpu_mismatch() {
     merge_pkg_report(
         &mut none_only,
         "kytrix_client_extra",
-        gpu_report("kytrix_wire_decode_shipping_delta_200_us", "none"),
+        gpu_report("kytrix_wire_decode_x_posts_batch_50_us", "none"),
     )
     .expect("none merges with none");
     assert_eq!(none_only.expect("none report").backend, "none");

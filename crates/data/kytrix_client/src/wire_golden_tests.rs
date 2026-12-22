@@ -12,13 +12,12 @@ use crate::wire::{
         FearAndGreedHistoryPoint, FearAndGreedSnapshot, LinkedIdentity, LocalizedLabel,
         MarketIndexAssetClass, MarketIndexCategory, MarketIndexDefinition,
         MarketIndexIntradayPoint, MarketIndexIntradaySeries, MarketIndexQuote,
-        MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, NewsSource, OAuthProvider,
-        PentagonPizzaIndexSnapshot, PlanCode, PlanFeatures, PushEvent, RejectedTopic,
-        ResponsePayload, ServerFrame, SessionState, ShippingArea, ShippingPosition, ShippingShip,
-        ShippingUpdate, Topic, UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain,
-        WalletSelection, WalletTransfer, WalletTxKind, XFeedEvent, XMedia, XPost, XPostContent,
-        XPostReference, XPostsBatch, XRepostedPost, XSelection, XSelectionStatus, XTextSegment,
-        XUserProfile, validate_server_frame_bounds,
+        MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, NewsSource, OAuthProvider, PlanCode,
+        PlanFeatures, PushEvent, RejectedTopic, ResponsePayload, ServerFrame, SessionState, Topic,
+        UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain, WalletSelection, WalletTransfer,
+        WalletTxKind, XFeedEvent, XMedia, XPost, XPostContent, XPostReference, XPostsBatch,
+        XRepostedPost, XSelection, XSelectionStatus, XTextSegment, XUserProfile,
+        validate_server_frame_bounds,
     },
 };
 
@@ -95,8 +94,6 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
         crypto_etf: true,
         economic_calendar: true,
         fear_and_greed: true,
-        pentagon_pizza_index: true,
-        shipping_chokepoints: true,
         market_indices: 50,
         ethereum_wallet: 100,
         solana_wallet: 100,
@@ -113,7 +110,7 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
             expected_hex: "04010000",
         },
         GoldenCase::Client {
-            name: "client_set_subscriptions_all_11_topics",
+            name: "client_set_subscriptions_all_9_topics",
             frame: ClientFrame {
                 id: 2,
                 request: ClientRequest::SetSubscriptions {
@@ -124,15 +121,13 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
                         Topic::CryptoEtf,
                         Topic::EconomicCalendar,
                         Topic::FearAndGreed,
-                        Topic::PentagonPizzaIndex,
-                        Topic::ShippingChokepoints(ShippingArea::Hormuz),
                         Topic::EthereumWallet,
                         Topic::SolanaWallet,
                         Topic::XFeed,
                     ],
                 },
             },
-            expected_hex: "0402000b10325476980a03535058",
+            expected_hex: "04020009103254760803535058",
         },
         GoldenCase::Client {
             name: "client_reauthenticate",
@@ -305,8 +300,6 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
                     crypto_etf: false,
                     economic_calendar: false,
                     fear_and_greed: true,
-                    pentagon_pizza_index: false,
-                    shipping_chokepoints: false,
                     market_indices: 5,
                     ethereum_wallet: 1,
                     solana_wallet: 1,
@@ -315,7 +308,7 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
                 next_change_at_ms: Some(1_800_000_000_000),
                 revision: 1,
             }),
-            expected_hex: "00067573725f303105416c69636500034e031105616c696365406578616d706c652e636f6d616c6963650100000100000405040104010403010000505c18a30100000601",
+            expected_hex: "00067573725f303105416c69636500034e031105616c696365406578616d706c652e636f6d616c696365010000010405040104010403010000505c18a30100000601",
         },
         GoldenCase::Server {
             name: "server_session_state_plus_providers_2",
@@ -343,7 +336,7 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
                 next_change_at_ms: None,
                 revision: 42,
             }),
-            expected_hex: "00067573725f303203426f620103cf0702840640626f62626f62233030303140626f625f7801010101010104320464046404c800062a",
+            expected_hex: "00067573725f303203426f620103cf0702840640626f62626f62233030303140626f625f780101010104320464046404c800062a",
         },
         GoldenCase::Server {
             name: "server_session_state_pro",
@@ -358,7 +351,7 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
                 next_change_at_ms: Some(1_900_000_000_000),
                 revision: 99,
             }),
-            expected_hex: "00067573725f3033054361726f6c020001010101010104320464046404c801000038d360ba0100000663",
+            expected_hex: "00067573725f3033054361726f6c02000101010104320464046404c801000038d360ba0100000663",
         },
         GoldenCase::Server {
             name: "server_auth_challenge",
@@ -388,7 +381,7 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
                     }],
                 }),
             },
-            expected_hex: "0104020001022003535058010a02",
+            expected_hex: "0104020001022003535058010802",
         },
         GoldenCase::Server {
             name: "server_response_x_users",
@@ -1107,47 +1100,6 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
             expected_hex: "0205011a1d0200ea07ea070c0c121300bc1b1a1d0040fb20749701000001f2120200ea07ea070c0c1213009e11f212071032540600501424135c12cc10ec13f8111e143f0000000000405cb740000000000000f43f0000000000a08940295c8fc2f528ec3f6666666666663240000000000000e8bf0a1300ea07ea07ea0702cc0c001313130000000000405cb740000000000000f43f666666666666324005000000000080b2b6406666666666e631400540fb2074970100000a000040fb2074970100000040fb207497010000",
         },
         GoldenCase::Server {
-            name: "push_pentagon_pizza_index",
-            frame: ServerFrame::Push(PushEvent::PentagonPizzaIndex(PentagonPizzaIndexSnapshot {
-                defcon_level: 3,
-                observed_at_ms: 1_750_000_006_500,
-                updated_at_ms: 1_750_000_007_000,
-            })),
-            expected_hex: "0206030064f52074970100000058f7207497010000",
-        },
-        GoldenCase::Server {
-            name: "push_shipping_chokepoints_delta",
-            frame: ServerFrame::Push(PushEvent::ShippingChokepoints(ShippingUpdate {
-                area: ShippingArea::Hormuz,
-                epoch: 2,
-                seq: 5,
-                base_seq: 4,
-                keyframe: false,
-                ships: vec![ShippingShip {
-                    mmsi: 211_234_567,
-                    name: "PACIFIC STAR".to_owned(),
-                    ship_type: 80,
-                    flag: Some("SG".to_owned()),
-                    destination: Some("FUJAIRAH".to_owned()),
-                    imo: Some(9_123_456),
-                    callsign: Some("9V12".to_owned()),
-                    length_m: Some(250),
-                    width_m: Some(44),
-                    static_updated_at_ms: 1_750_000_000_000,
-                }],
-                positions: vec![ShippingPosition {
-                    mmsi: 211_234_567,
-                    lat_microdeg: -25_123_456,
-                    lon_microdeg: -47_802_000,
-                    heading: None,
-                    updated_at_ms: 1_750_000_008_000,
-                }],
-                removed: vec![200_000_001],
-                timestamp_ms: 1_750_000_008_000,
-            })),
-            expected_hex: "0207060206050604000100072f970c0c5041434946494320535441525001025347010846554a4149524148010080368b0001043956313201fa00012c000000dc2074970100000100072f970c0080a580fe00709926fd000040fb207497010000010001c2eb0b0040fb207497010000",
-        },
-        GoldenCase::Server {
             name: "push_wallet_transfer_eth",
             frame: ServerFrame::Push(PushEvent::WalletTransfer(WalletTransfer {
                 chain: WalletChain::Ethereum,
@@ -1164,7 +1116,7 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
                 usd_value: None,
                 timestamp_ms: 1_750_000_009_000,
             })),
-            expected_hex: "020800096576742d6574682d3108307861626331323300012a30783030303030303030303030303030303030303030303030303030303030303030303030306465616406313030302e35034554480001120000000028ff207497010000",
+            expected_hex: "020600096576742d6574682d3108307861626331323300012a30783030303030303030303030303030303030303030303030303030303030303030303030306465616406313030302e35034554480001120000000028ff207497010000",
         },
         GoldenCase::Server {
             name: "push_wallet_transfer_sol",
@@ -1183,7 +1135,7 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
                 usd_value: Some(6300.0),
                 timestamp_ms: 1_750_000_010_000,
             })),
-            expected_hex: "020801096576742d736f6c2d31073578797a393837012b536f3131313131313131313131313131313131313131313131313131313131313131313131313131313132000434322e3003534f4c0001090000010000000000009cb840001003217497010000",
+            expected_hex: "020601096576742d736f6c2d31073578797a393837012b536f3131313131313131313131313131313131313131313131313131313131313131313131313131313132000434322e3003534f4c0001090000010000000000009cb840001003217497010000",
         },
         GoldenCase::Server {
             name: "push_wallet_transfer_eth_erc20_swap",
@@ -1202,7 +1154,7 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
                 usd_value: Some(1250.75),
                 timestamp_ms: 1_750_000_011_000,
             })),
-            expected_hex: "0208000e6576742d6574682d737761702d31083078646566343536012a307831313131313131313131313131313131313131313131313131313131313131313131313131313131012a30783232323232323232323232323232323232323232323232323232323232323232323232323232323207313235302e37350455534443012a30786130623836393931633632313862333663316431396434613265396562306365333630366562343801060101010000000000008b934000f806217497010000",
+            expected_hex: "0206000e6576742d6574682d737761702d31083078646566343536012a307831313131313131313131313131313131313131313131313131313131313131313131313131313131012a30783232323232323232323232323232323232323232323232323232323232323232323232323232323207313235302e37350455534443012a30786130623836393931633632313862333663316431396434613265396562306365333630366562343801060101010000000000008b934000f806217497010000",
         },
         GoldenCase::Server {
             name: "push_wallet_transfer_sol_spl_mint",
@@ -1221,12 +1173,12 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
                 usd_value: None,
                 timestamp_ms: 1_750_000_012_000,
             })),
-            expected_hex: "0208010e6576742d736f6c2d6d696e742d3108346d696e7437383900012b536f3131313131313131313131313131313131313131313131313131313131313131313131313131313132053530302e300455534443012c45506a465764643541756671535371654d32714e31787a7962617043384734774547476b5a77795444743176010602020000e00a217497010000",
+            expected_hex: "0206010e6576742d736f6c2d6d696e742d3108346d696e7437383900012b536f3131313131313131313131313131313131313131313131313131313131313131313131313131313132053530302e300455534443012c45506a465764643541756671535371654d32714e31787a7962617043384734774547476b5a77795444743176010602020000e00a217497010000",
         },
         GoldenCase::Server {
             name: "push_x_feed_profile",
             frame: ServerFrame::Push(PushEvent::XFeed(XFeedEvent::Profile(profile_1.clone()))),
-            expected_hex: "02090002d5ae981107766974616c696b0f766974616c696b20646973706c61792368747470733a2f2f63646e2e6578616d706c652e636f6d2f766974616c696b2e706e670106030e4d6163726f20262063727970746f040429067800",
+            expected_hex: "02070002d5ae981107766974616c696b0f766974616c696b20646973706c61792368747470733a2f2f63646e2e6578616d706c652e636f6d2f766974616c696b2e706e670106030e4d6163726f20262063727970746f040429067800",
         },
         GoldenCase::Server {
             name: "push_x_feed_post_two_layer_repost_quote",
@@ -1240,7 +1192,7 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
                 },
                 profiles: vec![profile_1, profile_2],
             })),
-            expected_hex: "020901042c010000dc20749701000002d5ae981102080b4c6f6f6b206174206578616d706c652e636f6d021368747470733a2f2f6578616d706c652e636f6d03151d68747470733a2f2f63646e2e6578616d706c652e636f6d2f312e6a70670280070238041d68747470733a2f2f63646e2e6578616d706c652e636f6d2f762e6d70341d68747470733a2f2f63646e2e6578616d706c652e636f6d2f742e6a706702000502d0021d68747470733a2f2f63646e2e6578616d706c652e636f6d2f672e6d70341d68747470733a2f2f63646e2e6578616d706c652e636f6d2f672e6a706702e001026801010006c80000dc207497010000022d62a20202080b4c6f6f6b206174206578616d706c652e636f6d021368747470733a2f2f6578616d706c652e636f6d03151d68747470733a2f2f63646e2e6578616d706c652e636f6d2f312e6a70670280070238041d68747470733a2f2f63646e2e6578616d706c652e636f6d2f762e6d70341d68747470733a2f2f63646e2e6578616d706c652e636f6d2f742e6a706702000502d0021d68747470733a2f2f63646e2e6578616d706c652e636f6d2f672e6d70341d68747470733a2f2f63646e2e6578616d706c652e636f6d2f672e6a706702e0010268010106640000dc20749701000002d5ae981102080b4c6f6f6b206174206578616d706c652e636f6d021368747470733a2f2f6578616d706c652e636f6d03151d68747470733a2f2f63646e2e6578616d706c652e636f6d2f312e6a70670280070238041d68747470733a2f2f63646e2e6578616d706c652e636f6d2f762e6d70341d68747470733a2f2f63646e2e6578616d706c652e636f6d2f742e6a706702000502d0021d68747470733a2f2f63646e2e6578616d706c652e636f6d2f672e6d70341d68747470733a2f2f63646e2e6578616d706c652e636f6d2f672e6a706702e0010268010202d5ae98112d62a2020708766974616c696b656c6f6e6d75736b0f10766974616c696b20646973706c6179656c6f6e6d75736b20646973706c6179232468747470733a2f2f63646e2e6578616d706c652e636f6d2f766974616c696b2e706e6768747470733a2f2f63646e2e6578616d706c652e636f6d2f656c6f6e6d75736b2e706e67030603030e0e4d6163726f20262063727970746f4d6163726f20262063727970746f040429042906787800",
+            expected_hex: "020701042c010000dc20749701000002d5ae981102080b4c6f6f6b206174206578616d706c652e636f6d021368747470733a2f2f6578616d706c652e636f6d03151d68747470733a2f2f63646e2e6578616d706c652e636f6d2f312e6a70670280070238041d68747470733a2f2f63646e2e6578616d706c652e636f6d2f762e6d70341d68747470733a2f2f63646e2e6578616d706c652e636f6d2f742e6a706702000502d0021d68747470733a2f2f63646e2e6578616d706c652e636f6d2f672e6d70341d68747470733a2f2f63646e2e6578616d706c652e636f6d2f672e6a706702e001026801010006c80000dc207497010000022d62a20202080b4c6f6f6b206174206578616d706c652e636f6d021368747470733a2f2f6578616d706c652e636f6d03151d68747470733a2f2f63646e2e6578616d706c652e636f6d2f312e6a70670280070238041d68747470733a2f2f63646e2e6578616d706c652e636f6d2f762e6d70341d68747470733a2f2f63646e2e6578616d706c652e636f6d2f742e6a706702000502d0021d68747470733a2f2f63646e2e6578616d706c652e636f6d2f672e6d70341d68747470733a2f2f63646e2e6578616d706c652e636f6d2f672e6a706702e0010268010106640000dc20749701000002d5ae981102080b4c6f6f6b206174206578616d706c652e636f6d021368747470733a2f2f6578616d706c652e636f6d03151d68747470733a2f2f63646e2e6578616d706c652e636f6d2f312e6a70670280070238041d68747470733a2f2f63646e2e6578616d706c652e636f6d2f762e6d70341d68747470733a2f2f63646e2e6578616d706c652e636f6d2f742e6a706702000502d0021d68747470733a2f2f63646e2e6578616d706c652e636f6d2f672e6d70341d68747470733a2f2f63646e2e6578616d706c652e636f6d2f672e6a706702e0010268010202d5ae98112d62a2020708766974616c696b656c6f6e6d75736b0f10766974616c696b20646973706c6179656c6f6e6d75736b20646973706c6179232468747470733a2f2f63646e2e6578616d706c652e636f6d2f766974616c696b2e706e6768747470733a2f2f63646e2e6578616d706c652e636f6d2f656c6f6e6d75736b2e706e67030603030e0e4d6163726f20262063727970746f4d6163726f20262063727970746f040429042906787800",
         },
         GoldenCase::Server {
             name: "server_push_market_index_intraday",
@@ -1259,7 +1211,7 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
                     },
                 ],
             })),
-            expected_hex: "020a03535058000000000000bcb640000200801422749701000040e9237497010000000000000040cbb6400000000080d2b640",
+            expected_hex: "020803535058000000000000bcb640000200801422749701000040e9237497010000000000000040cbb6400000000080d2b640",
         },
     ]);
 
@@ -1269,7 +1221,7 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
 #[test]
 fn golden_v1_vectors_match_byte_for_byte_and_round_trip() {
     let cases = golden_v1_cases();
-    assert_eq!(cases.len(), 65);
+    assert_eq!(cases.len(), 63);
     let mut buf = bitcode::Buffer::new();
 
     for case in cases {

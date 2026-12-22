@@ -3665,7 +3665,6 @@ const BANNED_LEGACY_PROTOCOL_SYMBOLS: &[&str] = &[
     "financial_indices",
     "cryptocurrency_etf",
     "financial_calendar",
-    "global_shipping_chokepoint",
     "ethereum_wallet_monitoring",
     "solana_wallet_monitoring",
     "coin_market_cap_fear_and_greed_index",
@@ -3677,7 +3676,6 @@ const PUSH_UPGRADED_WIDGET_SRC_DIRS: &[&str] = &[
     "crates/widgets/crypto_etf/src",
     "crates/widgets/economic_calendar/src",
     "crates/widgets/fear_and_greed/src",
-    "crates/widgets/pentagon_pizza_index/src",
     "crates/widgets/market_indices/src",
     "crates/widgets/x_feed/src",
 ];

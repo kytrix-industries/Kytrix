@@ -56,9 +56,9 @@ const PERPETUAL_METRICS_IDS: [&str; 5] = [
 ];
 
 #[test]
-fn catalogue_registers_all_22_active_widgets_and_matches_crates_on_disk() {
+fn catalogue_registers_all_20_active_widgets_and_matches_crates_on_disk() {
     let registry = build_registry().expect("catalogue builds cleanly");
-    assert_eq!(registry.len(), 22);
+    assert_eq!(registry.len(), 20);
     assert!(
         registry
             .get(&WidgetId::new_static("kytrix.empty"))
@@ -116,14 +116,14 @@ fn catalogue_registers_all_22_active_widgets_and_matches_crates_on_disk() {
 
     assert_eq!(tabbed_count, 9);
     assert_eq!(publish_only_count, 1);
-    assert_eq!(none_count, 12);
-    assert_eq!(registered_crates.len(), 18);
+    assert_eq!(none_count, 10);
+    assert_eq!(registered_crates.len(), 16);
 
     assert_eq!(registry.by_category(WidgetCategory::Market).len(), 6);
     assert_eq!(registry.by_category(WidgetCategory::Derivatives).len(), 5);
     assert_eq!(registry.by_category(WidgetCategory::Macro).len(), 5);
     assert_eq!(registry.by_category(WidgetCategory::Wallets).len(), 2);
-    assert_eq!(registry.by_category(WidgetCategory::Intelligence).len(), 4);
+    assert_eq!(registry.by_category(WidgetCategory::Intelligence).len(), 2);
 
     let widgets_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -145,13 +145,13 @@ fn catalogue_registers_all_22_active_widgets_and_matches_crates_on_disk() {
 }
 
 #[test]
-fn default_config_codec_round_trips_for_all_22_registered_widgets() {
+fn default_config_codec_round_trips_for_all_20_registered_widgets() {
     let ids: Vec<WidgetId> = build_registry()
         .expect("catalogue")
         .iter()
         .map(|reg| reg.descriptor().id.clone())
         .collect();
-    assert_eq!(ids.len(), 22);
+    assert_eq!(ids.len(), 20);
 
     for id in ids {
         let registry = build_registry().expect("catalogue");
@@ -247,13 +247,13 @@ fn every_registered_widget_translates_in_all_embedded_languages() {
 }
 
 #[test]
-fn all_22_widgets_mount_render_switch_theme_and_locale_and_settle_idle_headlessly() {
+fn all_20_widgets_mount_render_switch_theme_and_locale_and_settle_idle_headlessly() {
     let ids: Vec<WidgetId> = build_registry()
         .expect("catalogue")
         .iter()
         .map(|reg| reg.descriptor().id.clone())
         .collect();
-    assert_eq!(ids.len(), 22);
+    assert_eq!(ids.len(), 20);
 
     for id in ids {
         let registry = build_registry().expect("catalogue");
@@ -326,11 +326,7 @@ fn all_22_widgets_mount_render_switch_theme_and_locale_and_settle_idle_headlessl
 #[test]
 fn plain_widgets_omit_default_chrome_title_and_split_headers_preserve_left_right_geometry() {
     let i18n = i18n_locales::catalog::embedded();
-    let split_header_ids = [
-        "kytrix.market_indices",
-        "kytrix.shipping_chokepoints",
-        "kytrix.volume_heatmap",
-    ];
+    let split_header_ids = ["kytrix.market_indices", "kytrix.volume_heatmap"];
     let plain_entries: Vec<(WidgetId, &'static str)> = build_registry()
         .expect("catalogue")
         .iter()
@@ -340,7 +336,7 @@ fn plain_widgets_omit_default_chrome_title_and_split_headers_preserve_left_right
             (desc.id.clone(), desc.display_name_key)
         })
         .collect();
-    assert_eq!(plain_entries.len(), 12);
+    assert_eq!(plain_entries.len(), 10);
 
     let collect_subtree_texts = |w: &ui::app::Window, root: ui::tree::NodeId| -> Vec<String> {
         let mut out = Vec::new();
@@ -495,7 +491,7 @@ fn quad_real_workspace() -> (WorkspacesDocument, PaneId, PaneId) {
 }
 
 #[test]
-fn all_22_real_widgets_gallery_transform_sections_two_column_geometry_and_commit() {
+fn all_20_real_widgets_gallery_transform_sections_two_column_geometry_and_commit() {
     let (doc, tl, br) = quad_real_workspace();
     let mut h = WidgetHarness::for_workspace(
         i18n_locales::catalog::embedded(),
@@ -523,8 +519,8 @@ fn all_22_real_widgets_gallery_transform_sections_two_column_geometry_and_commit
     h.pump_frames(18, 20.0);
     let open = h.manager.gallery_state(&h.registry);
     assert_eq!(open.phase, GalleryPhase::Open);
-    assert_eq!(open.visible_widget_count, 22);
-    assert_eq!(open.total_widget_count, 22);
+    assert_eq!(open.visible_widget_count, 20);
+    assert_eq!(open.total_widget_count, 20);
     h.pump_until_idle(10);
     assert_no_visible_text_overlap(h.window());
     assert_has_a11y_role(h.window(), accesskit::Role::ScrollView, "Widget Gallery");
@@ -569,7 +565,7 @@ fn all_22_real_widgets_gallery_transform_sections_two_column_geometry_and_commit
         ("Perpetual & Derivatives Analytics (5)", 5),
         ("Macro, Sentiment & Flows (5)", 5),
         ("On-Chain Wallets (2)", 2),
-        ("Intelligence & Live Feeds (4)", 4),
+        ("Intelligence & Live Feeds (2)", 2),
     ];
     for (pill_label, expected) in shelf_checks {
         h.click_a11y(accesskit::Role::Button, pill_label);
@@ -580,11 +576,11 @@ fn all_22_real_widgets_gallery_transform_sections_two_column_geometry_and_commit
             "pill {pill_label} count mismatch"
         );
     }
-    h.click_a11y(accesskit::Role::Button, "All (22)");
+    h.click_a11y(accesskit::Role::Button, "All (20)");
     h.pump_frames(2, 16.0);
     assert_eq!(
         h.manager.gallery_state(&h.registry).visible_widget_count,
-        22
+        20
     );
 
     h.click_a11y(
@@ -598,7 +594,7 @@ fn all_22_real_widgets_gallery_transform_sections_two_column_geometry_and_commit
     h.pump_frames(2, 16.0);
     assert_eq!(
         h.manager.gallery_state(&h.registry).visible_widget_count,
-        22
+        20
     );
 
     let en_open = h.readback();
@@ -618,7 +614,7 @@ fn all_22_real_widgets_gallery_transform_sections_two_column_geometry_and_commit
     h.set_language(Locale::En);
     h.pump_frames(2, 16.0);
 
-    h.click_a11y(accesskit::Role::Button, "Intelligence & Live Feeds (4)");
+    h.click_a11y(accesskit::Role::Button, "Intelligence & Live Feeds (2)");
     h.pump_frames(2, 16.0);
     h.click_a11y(accesskit::Role::Button, "News");
     h.pump_frame(16.0);

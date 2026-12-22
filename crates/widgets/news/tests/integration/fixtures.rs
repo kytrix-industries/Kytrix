@@ -91,8 +91,6 @@ pub fn entitled_session(news_enabled: bool) -> SessionEntitlements {
             news: news_enabled,
             crypto_etf: true,
             fear_and_greed: true,
-            pentagon_pizza_index: true,
-            shipping_chokepoints: true,
             market_indices: 10,
             ethereum_wallet: 10,
             solana_wallet: 10,

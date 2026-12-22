@@ -16,8 +16,8 @@ use data_core::{
 };
 use kytrix_model::{
     domains::{
-        CalendarDate, MarketIndexEvent, NewsEvent, ShippingArea, WalletAssetKind, WalletChain,
-        WalletTxKind, XFeedEvent,
+        CalendarDate, MarketIndexEvent, NewsEvent, WalletAssetKind, WalletChain, WalletTxKind,
+        XFeedEvent,
     },
     error::{KytrixError, MutationOutcome},
     ports::{KytrixAuthService, KytrixDataSource},
@@ -158,8 +158,6 @@ fn sample_session_state(
             crypto_etf: true,
             economic_calendar: true,
             fear_and_greed: true,
-            pentagon_pizza_index: true,
-            shipping_chokepoints: true,
             market_indices: 10,
             ethereum_wallet: 5,
             solana_wallet: 5,
@@ -430,19 +428,11 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
             .expect("sub catalog");
         let mut cal_stream = client.subscribe_economic_calendar().await.expect("sub cal");
         let mut fg_stream = client.subscribe_fear_and_greed().await.expect("sub fg");
-        let mut pizza_stream = client
-            .subscribe_pentagon_pizza_index()
-            .await
-            .expect("sub pizza");
         let mut news_stream = client.subscribe_news().await.expect("sub news");
         let mut idx_stream = client
             .subscribe_market_indices(vec![SmolStr::new_static("SPX"), SmolStr::new_static("SPX")])
             .await
             .expect("sub idx");
-        let mut ship_stream = client
-            .subscribe_shipping_chokepoint(ShippingArea::Hormuz)
-            .await
-            .expect("sub ship");
         let mut eth_tx_stream = client
             .subscribe_wallet_transfers(WalletChain::Ethereum)
             .await
@@ -511,13 +501,6 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
                 updated_at_ms: 1_700_000_000_000,
             },
         )));
-        server.push_server_frame(wire::ServerFrame::Push(
-            wire::PushEvent::PentagonPizzaIndex(wire::PentagonPizzaIndexSnapshot {
-                defcon_level: 3,
-                observed_at_ms: 1_700_000_000_000,
-                updated_at_ms: 1_700_000_001_000,
-            }),
-        ));
         server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::News(
             wire::NewsEvent::Item(wire::NewsItem {
                 id: "n-1".to_owned(),
@@ -554,25 +537,6 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
                 timestamp_ms: 1_700_000_000_000,
             },
         )));
-        server.push_server_frame(wire::ServerFrame::Push(
-            wire::PushEvent::ShippingChokepoints(wire::ShippingUpdate {
-                area: wire::ShippingArea::Hormuz,
-                epoch: 1,
-                seq: 1,
-                base_seq: 0,
-                keyframe: true,
-                ships: vec![],
-                positions: vec![wire::ShippingPosition {
-                    mmsi: 123,
-                    lat_microdeg: 26_000_000,
-                    lon_microdeg: 56_000_000,
-                    heading: Some(90),
-                    updated_at_ms: 1_700_000_000_000,
-                }],
-                removed: vec![],
-                timestamp_ms: 1_700_000_000_000,
-            }),
-        ));
         server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::WalletTransfer(
             wire::WalletTransfer {
                 chain: wire::WalletChain::Ethereum,
@@ -623,7 +587,6 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
         let fg_item = next_item(&mut fg_stream).await;
         assert_eq!(fg_item.crypto.as_ref().unwrap().current_score_bps, 6200);
         assert_eq!(fg_item.us_stocks.as_ref().unwrap().current_score_bps, 4850);
-        assert_eq!(next_item(&mut pizza_stream).await.defcon_level, 3);
         assert!(matches!(
             next_item(&mut news_stream).await,
             NewsEvent::Item(_)
@@ -636,7 +599,6 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
             next_item(&mut idx_stream).await,
             MarketIndexEvent::Quote(ref q) if q.code.as_str() == "SPX"
         ));
-        assert_eq!(next_item(&mut ship_stream).await.seq, 1);
         let eth_item = next_item(&mut eth_tx_stream).await;
         assert_eq!(eth_item.token_symbol.as_str(), "ETH");
         assert_eq!(
@@ -668,19 +630,11 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
             .await
             .expect("cal replay");
         let mut fg_replay = client.subscribe_fear_and_greed().await.expect("fg replay");
-        let mut pizza_replay = client
-            .subscribe_pentagon_pizza_index()
-            .await
-            .expect("pizza replay");
         let mut news_replay = client.subscribe_news().await.expect("news replay");
         let mut idx_replay = client
             .subscribe_market_indices(vec![SmolStr::new_static("SPX")])
             .await
             .expect("idx replay");
-        let mut ship_replay = client
-            .subscribe_shipping_chokepoint(ShippingArea::Hormuz)
-            .await
-            .expect("ship replay");
         assert_eq!(
             next_item(&mut etf_replay).await.updated_at_ms.as_i64(),
             1_700_000_000_000
@@ -696,7 +650,6 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
             fg_replayed.us_stocks.as_ref().unwrap().current_score_bps,
             4850
         );
-        assert_eq!(next_item(&mut pizza_replay).await.defcon_level, 3);
         let NewsEvent::Snapshot(replayed_news) = next_item(&mut news_replay).await else {
             panic!("expected replayed news snapshot");
         };
@@ -709,7 +662,6 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
             next_item(&mut idx_replay).await,
             MarketIndexEvent::Quote(ref q) if q.code.as_str() == "SPX"
         ));
-        assert!(next_item(&mut ship_replay).await.keyframe);
 
         drop((
             etf_stream,
@@ -720,14 +672,10 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
             cal_replay,
             fg_stream,
             fg_replay,
-            pizza_stream,
-            pizza_replay,
             news_stream,
             news_replay,
             idx_stream,
             idx_replay,
-            ship_stream,
-            ship_replay,
             eth_tx_stream,
             sol_tx_stream,
             x_stream,
@@ -873,18 +821,10 @@ fn ws_client_partial_subscriptions_ack_and_disconnect_reasons() {
             .await
             .expect("cal sync");
         let mut fg_sync = client.subscribe_fear_and_greed().await.expect("fg sync");
-        let mut pizza_sync = client
-            .subscribe_pentagon_pizza_index()
-            .await
-            .expect("pizza sync");
         let mut idx_sync = client
             .subscribe_market_indices(vec![SmolStr::new_static("SPX")])
             .await
             .expect("idx sync");
-        let mut ship_sync = client
-            .subscribe_shipping_chokepoint(ShippingArea::Hormuz)
-            .await
-            .expect("ship sync");
         let mut eth_sync = client
             .subscribe_wallet_transfers(WalletChain::Ethereum)
             .await
@@ -949,15 +889,7 @@ fn ws_client_partial_subscriptions_ack_and_disconnect_reasons() {
             StreamCloseReason::EntitlementRequired
         );
         assert_eq!(
-            wait_for_close_reason(&mut pizza_sync).await,
-            StreamCloseReason::EntitlementRequired
-        );
-        assert_eq!(
             wait_for_close_reason(&mut idx_sync).await,
-            StreamCloseReason::EntitlementRequired
-        );
-        assert_eq!(
-            wait_for_close_reason(&mut ship_sync).await,
             StreamCloseReason::EntitlementRequired
         );
         assert_eq!(
@@ -1060,10 +992,7 @@ fn ws_client_heartbeat_reconnect_auth_challenge_and_invalidations() {
             Arc::clone(&clock),
         );
 
-        let mut ship = client
-            .subscribe_shipping_chokepoint(ShippingArea::Hormuz)
-            .await
-            .expect("sub ship");
+        let etf_keepalive = client.subscribe_crypto_etf().await.expect("sub etf");
 
         clock_val.store(1_700_000_540, Ordering::SeqCst);
         let token_reqs_before = server.state().lock().token_requests.len();
@@ -1077,39 +1006,7 @@ fn ws_client_heartbeat_reconnect_auth_challenge_and_invalidations() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(server.state().lock().token_requests.len() > token_reqs_before);
-
-        server.push_server_frame(wire::ServerFrame::Push(
-            wire::PushEvent::ShippingChokepoints(wire::ShippingUpdate {
-                area: wire::ShippingArea::Hormuz,
-                epoch: 1,
-                seq: 1,
-                base_seq: 0,
-                keyframe: true,
-                ships: vec![],
-                positions: vec![],
-                removed: vec![],
-                timestamp_ms: 1_700_000_000_000,
-            }),
-        ));
-        assert_eq!(next_item(&mut ship).await.seq, 1);
-
-        server.push_server_frame(wire::ServerFrame::Push(
-            wire::PushEvent::ShippingChokepoints(wire::ShippingUpdate {
-                area: wire::ShippingArea::Hormuz,
-                epoch: 1,
-                seq: 1,
-                base_seq: 0,
-                keyframe: false,
-                ships: vec![],
-                positions: vec![],
-                removed: vec![],
-                timestamp_ms: 1_700_000_001_000,
-            }),
-        ));
-        assert_eq!(
-            wait_for_close_reason(&mut ship).await,
-            StreamCloseReason::ResyncFailed
-        );
+        drop(etf_keepalive);
 
         let mut news = client.subscribe_news().await.expect("sub news before text");
         let conns_before_text = server.ws_connection_count();

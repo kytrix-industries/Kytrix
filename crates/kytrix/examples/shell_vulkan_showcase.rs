@@ -670,8 +670,6 @@ fn main() {
             crypto_etf: true,
             economic_calendar: true,
             fear_and_greed: true,
-            pentagon_pizza_index: true,
-            shipping_chokepoints: true,
             market_indices: 50,
             ethereum_wallet: 50,
             solana_wallet: 50,

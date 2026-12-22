@@ -3,8 +3,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use kytrix_model::{
     domains::{
-        CalendarDate, EconomicCalendarDetail, EconomicCalendarRange, ShippingArea, WalletChain,
-        WalletSelection, XPostsBatch, XSelection, XUserProfile,
+        CalendarDate, EconomicCalendarDetail, EconomicCalendarRange, WalletChain, WalletSelection,
+        XPostsBatch, XSelection, XUserProfile,
     },
     error::{KytrixError, MutationOutcome, MutationUnknown},
 };
@@ -41,8 +41,6 @@ pub enum SubscriptionTopic {
     CryptoEtf,
     EconomicCalendar,
     FearAndGreed,
-    PentagonPizzaIndex,
-    ShippingChokepoints(ShippingArea),
     EthereumWallet,
     SolanaWallet,
     XFeed,

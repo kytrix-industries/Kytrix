@@ -206,8 +206,6 @@ fn settings_search_live_theme_proxy_venues_and_account() {
             crypto_etf: true,
             economic_calendar: true,
             fear_and_greed: true,
-            pentagon_pizza_index: true,
-            shipping_chokepoints: true,
             market_indices: 25,
             ethereum_wallet: 10,
             solana_wallet: 10,

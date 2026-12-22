@@ -10,9 +10,8 @@ use kytrix_model::{
         CryptoFearAndGreedSeries, EconomicCalendarDetail, EconomicCalendarRange,
         EconomicCalendarSnapshot, FearAndGreedHistoryPoint,
         FearAndGreedSnapshot as ModelFearAndGreedSnapshot, MarketIndexEvent, MarketIndicesCatalog,
-        NewsEvent, PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate,
-        UsStocksFearAndGreedSeries, WalletChain, WalletSelection, WalletTransfer, XFeedEvent,
-        XPostsBatch, XSelection, XUserProfile,
+        NewsEvent, UsStocksFearAndGreedSeries, WalletChain, WalletSelection, WalletTransfer,
+        XFeedEvent, XPostsBatch, XSelection, XUserProfile,
     },
     error::{KytrixError, MutationOutcome},
     memory::InMemoryKytrixHub,
@@ -246,12 +245,6 @@ impl KytrixDataSource for GatedHub {
         })
     }
 
-    fn subscribe_pentagon_pizza_index(
-        &self,
-    ) -> BoxFuture<'_, Result<DataStream<PentagonPizzaIndexSnapshot>, KytrixError>> {
-        self.hub.subscribe_pentagon_pizza_index()
-    }
-
     fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsEvent>, KytrixError>> {
         self.hub.subscribe_news()
     }
@@ -261,13 +254,6 @@ impl KytrixDataSource for GatedHub {
         codes: Vec<SmolStr>,
     ) -> BoxFuture<'_, Result<DataStream<MarketIndexEvent>, KytrixError>> {
         self.hub.subscribe_market_indices(codes)
-    }
-
-    fn subscribe_shipping_chokepoint(
-        &self,
-        area: ShippingArea,
-    ) -> BoxFuture<'_, Result<DataStream<ShippingUpdate>, KytrixError>> {
-        self.hub.subscribe_shipping_chokepoint(area)
     }
 
     fn wallet_selections(

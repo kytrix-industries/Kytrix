@@ -494,54 +494,6 @@ pub struct FearAndGreedSnapshot {
     pub updated_at_ms: UnixMillis,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct PentagonPizzaIndexSnapshot {
-    pub defcon_level: u8,
-    pub observed_at_ms: UnixMillis,
-    pub updated_at_ms: UnixMillis,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum ShippingArea {
-    Hormuz,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ShippingShip {
-    pub mmsi: u32,
-    pub name: SmolStr,
-    pub ship_type: u8,
-    pub flag: Option<SmolStr>,
-    pub destination: Option<SmolStr>,
-    pub imo: Option<u32>,
-    pub callsign: Option<SmolStr>,
-    pub length_m: Option<u16>,
-    pub width_m: Option<u16>,
-    pub static_updated_at_ms: UnixMillis,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ShippingPosition {
-    pub mmsi: u32,
-    pub lat_microdeg: i32,
-    pub lon_microdeg: i32,
-    pub heading: Option<u16>,
-    pub updated_at_ms: UnixMillis,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ShippingUpdate {
-    pub area: ShippingArea,
-    pub epoch: u64,
-    pub seq: u64,
-    pub base_seq: u64,
-    pub keyframe: bool,
-    pub ships: Vec<ShippingShip>,
-    pub positions: Vec<ShippingPosition>,
-    pub removed: Vec<u32>,
-    pub timestamp_ms: UnixMillis,
-}
-
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum WalletChain {
     Ethereum,

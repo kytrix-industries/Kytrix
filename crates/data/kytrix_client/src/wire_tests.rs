@@ -23,8 +23,7 @@ use crate::wire::{
         MAX_INDEX_DEFINITIONS, MAX_INDEX_INTRADAY_POINTS, MAX_INDEX_MARKET_ID_LEN,
         MAX_INDEX_PRICE_DECIMALS, MAX_LINKED_IDENTITIES, MAX_NEWS_CHANNEL_LEN,
         MAX_NEWS_CONTENT_LEN, MAX_NEWS_ID_LEN, MAX_NEWS_SNAPSHOT, MAX_NEWS_TITLE_LEN,
-        MAX_NONCE_LEN, MAX_SERVER_WS_FRAME_BYTES, MAX_SHIPPING_HEADING_DEG, MAX_SHIPPING_POSITIONS,
-        MAX_SHIPPING_REMOVED, MAX_SHIPPING_SHIPS, MAX_SUBSCRIPTION_TOPICS, MAX_TOKEN_SYMBOL_LEN,
+        MAX_NONCE_LEN, MAX_SERVER_WS_FRAME_BYTES, MAX_SUBSCRIPTION_TOPICS, MAX_TOKEN_SYMBOL_LEN,
         MAX_TOPIC_CODE_LEN, MAX_TX_HASH_LEN, MAX_URL_LEN, MAX_USER_ID_LEN, MAX_WALLET_ADDRESS_LEN,
         MAX_WALLET_SELECTIONS, MAX_WALLET_TOKEN_DECIMALS, MAX_X_DESCRIPTION_LEN,
         MAX_X_MEDIA_DIMENSION, MAX_X_MEDIA_ITEMS, MAX_X_MEDIA_PIXELS, MAX_X_POSTS,
@@ -32,13 +31,12 @@ use crate::wire::{
         MAX_X_TEXT_SEGMENTS, MAX_X_USERNAME_LEN, MarketIndexAssetClass, MarketIndexCategory,
         MarketIndexDefinition, MarketIndexIntradayPoint, MarketIndexIntradaySeries,
         MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, NewsSource,
-        OAuthProvider, PentagonPizzaIndexSnapshot, PlanCode, PlanFeatures, PushEvent,
-        RejectedTopic, ResponsePayload, ServerFrame, SessionState, ShippingArea, ShippingPosition,
-        ShippingShip, ShippingUpdate, Topic, UsStocksFearAndGreedSeries, WalletAssetKind,
-        WalletChain, WalletSelection, WalletTransfer, WalletTxKind, WireError, XFeedEvent, XMedia,
-        XPost, XPostContent, XPostReference, XPostsBatch, XRepostedPost, XSelection,
-        XSelectionStatus, XTextSegment, XUserProfile, is_valid_calendar_date,
-        validate_fear_and_greed_snapshot, validate_server_frame_bounds,
+        OAuthProvider, PlanCode, PlanFeatures, PushEvent, RejectedTopic, ResponsePayload,
+        ServerFrame, SessionState, Topic, UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain,
+        WalletSelection, WalletTransfer, WalletTxKind, WireError, XFeedEvent, XMedia, XPost,
+        XPostContent, XPostReference, XPostsBatch, XRepostedPost, XSelection, XSelectionStatus,
+        XTextSegment, XUserProfile, is_valid_calendar_date, validate_fear_and_greed_snapshot,
+        validate_server_frame_bounds,
     },
 };
 
@@ -167,8 +165,6 @@ fn valid_session_state() -> SessionState {
             crypto_etf: true,
             economic_calendar: true,
             fear_and_greed: true,
-            pentagon_pizza_index: true,
-            shipping_chokepoints: true,
             market_indices: 10,
             ethereum_wallet: 20,
             solana_wallet: 20,
@@ -836,7 +832,7 @@ fn server_frame_bounds_validate_session_response_and_challenge() {
 }
 
 #[test]
-fn push_event_bounds_cover_all_ten_domains() {
+fn push_event_bounds_cover_all_eight_domains() {
     assert_eq!(
         validate_server_frame_bounds(&ServerFrame::Push(PushEvent::News(NewsEvent::Snapshot(
             vec![valid_news_item(); MAX_NEWS_SNAPSHOT + 1]
@@ -1796,143 +1792,6 @@ fn push_event_bounds_cover_all_ten_domains() {
     );
 
     assert_eq!(
-        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::PentagonPizzaIndex(
-            PentagonPizzaIndexSnapshot {
-                defcon_level: 0,
-                observed_at_ms: 1,
-                updated_at_ms: 1,
-            }
-        ))),
-        Err(WireError::InvalidField("defcon_level"))
-    );
-    assert_eq!(
-        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::PentagonPizzaIndex(
-            PentagonPizzaIndexSnapshot {
-                defcon_level: 6,
-                observed_at_ms: 1,
-                updated_at_ms: 1,
-            }
-        ))),
-        Err(WireError::InvalidField("defcon_level"))
-    );
-    assert_eq!(
-        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::PentagonPizzaIndex(
-            PentagonPizzaIndexSnapshot {
-                defcon_level: 3,
-                observed_at_ms: 0,
-                updated_at_ms: 1,
-            }
-        ))),
-        Err(WireError::InvalidField("observed_at_ms"))
-    );
-
-    let base_shipping = ShippingUpdate {
-        area: ShippingArea::Hormuz,
-        epoch: 1,
-        seq: 10,
-        base_seq: 0,
-        keyframe: true,
-        ships: vec![ShippingShip {
-            mmsi: 200_000_001,
-            name: "VESSEL".to_owned(),
-            ship_type: 70,
-            flag: Some("PA".to_owned()),
-            destination: None,
-            imo: None,
-            callsign: None,
-            length_m: Some(200),
-            width_m: Some(32),
-            static_updated_at_ms: 1,
-        }],
-        positions: vec![ShippingPosition {
-            mmsi: 200_000_001,
-            lat_microdeg: 26_000_000,
-            lon_microdeg: 56_000_000,
-            heading: Some(MAX_SHIPPING_HEADING_DEG),
-            updated_at_ms: 1,
-        }],
-        removed: vec![],
-        timestamp_ms: 1,
-    };
-    assert!(
-        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::ShippingChokepoints(
-            base_shipping.clone()
-        )))
-        .is_ok()
-    );
-
-    let mut bad_ship = base_shipping.clone();
-    bad_ship.ships = vec![bad_ship.ships[0].clone(); MAX_SHIPPING_SHIPS + 1];
-    assert_eq!(
-        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::ShippingChokepoints(bad_ship))),
-        Err(WireError::LimitExceeded("ships"))
-    );
-    let mut bad_ship = base_shipping.clone();
-    bad_ship.positions = vec![bad_ship.positions[0]; MAX_SHIPPING_POSITIONS + 1];
-    assert_eq!(
-        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::ShippingChokepoints(bad_ship))),
-        Err(WireError::LimitExceeded("positions"))
-    );
-    let mut bad_ship = base_shipping.clone();
-    bad_ship.removed = vec![1; MAX_SHIPPING_REMOVED + 1];
-    assert_eq!(
-        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::ShippingChokepoints(bad_ship))),
-        Err(WireError::LimitExceeded("removed"))
-    );
-    let mut bad_ship = base_shipping.clone();
-    bad_ship.removed = vec![1];
-    assert_eq!(
-        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::ShippingChokepoints(bad_ship))),
-        Err(WireError::InvalidField("removed"))
-    );
-    let mut bad_ship = base_shipping.clone();
-    bad_ship.base_seq = 1;
-    assert_eq!(
-        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::ShippingChokepoints(bad_ship))),
-        Err(WireError::InvalidField("base_seq"))
-    );
-    let mut bad_ship = base_shipping.clone();
-    bad_ship.keyframe = false;
-    bad_ship.base_seq = 10;
-    assert_eq!(
-        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::ShippingChokepoints(bad_ship))),
-        Err(WireError::InvalidField("seq"))
-    );
-    let mut bad_ship = base_shipping.clone();
-    bad_ship.positions[0].lat_microdeg = 90_000_001;
-    assert_eq!(
-        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::ShippingChokepoints(bad_ship))),
-        Err(WireError::InvalidField("lat_microdeg"))
-    );
-    let mut bad_ship = base_shipping.clone();
-    bad_ship.positions[0].lon_microdeg = -180_000_001;
-    assert_eq!(
-        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::ShippingChokepoints(bad_ship))),
-        Err(WireError::InvalidField("lon_microdeg"))
-    );
-    let mut bad_ship = base_shipping.clone();
-    bad_ship.positions[0].heading = Some(MAX_SHIPPING_HEADING_DEG + 1);
-    assert_eq!(
-        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::ShippingChokepoints(bad_ship))),
-        Err(WireError::InvalidField("heading"))
-    );
-    let mut bad_ship = base_shipping.clone();
-    bad_ship.keyframe = false;
-    bad_ship.seq = 11;
-    bad_ship.base_seq = 10;
-    bad_ship.removed = vec![0];
-    assert_eq!(
-        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::ShippingChokepoints(bad_ship))),
-        Err(WireError::InvalidField("removed"))
-    );
-    let mut bad_ship = base_shipping;
-    bad_ship.ships[0].mmsi = 0;
-    assert_eq!(
-        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::ShippingChokepoints(bad_ship))),
-        Err(WireError::InvalidField("mmsi"))
-    );
-
-    assert_eq!(
         validate_server_frame_bounds(&ServerFrame::Push(PushEvent::WalletTransfer(
             WalletTransfer {
                 chain: WalletChain::Ethereum,
@@ -2548,54 +2407,6 @@ fn push_event_bounds_cover_all_ten_domains() {
         Err(WireError::InvalidField("updated_at_ms"))
     );
     assert_eq!(
-        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::PentagonPizzaIndex(
-            PentagonPizzaIndexSnapshot {
-                defcon_level: 3,
-                observed_at_ms: 1,
-                updated_at_ms: 0,
-            }
-        ))),
-        Err(WireError::InvalidField("updated_at_ms"))
-    );
-    assert_eq!(
-        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::ShippingChokepoints(
-            ShippingUpdate {
-                area: ShippingArea::Hormuz,
-                epoch: 1,
-                seq: 1,
-                base_seq: 0,
-                keyframe: true,
-                ships: vec![],
-                positions: vec![],
-                removed: vec![],
-                timestamp_ms: 0,
-            }
-        ))),
-        Err(WireError::InvalidField("timestamp_ms"))
-    );
-    assert_eq!(
-        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::ShippingChokepoints(
-            ShippingUpdate {
-                area: ShippingArea::Hormuz,
-                epoch: 1,
-                seq: 1,
-                base_seq: 0,
-                keyframe: true,
-                ships: vec![],
-                positions: vec![ShippingPosition {
-                    mmsi: 0,
-                    lat_microdeg: 0,
-                    lon_microdeg: 0,
-                    heading: None,
-                    updated_at_ms: 1,
-                }],
-                removed: vec![],
-                timestamp_ms: 1,
-            }
-        ))),
-        Err(WireError::InvalidField("mmsi"))
-    );
-    assert_eq!(
         validate_server_frame_bounds(&ServerFrame::Push(PushEvent::WalletTransfer(
             WalletTransfer {
                 chain: WalletChain::Ethereum,
@@ -2907,9 +2718,9 @@ fn push_event_bounds_cover_all_ten_domains() {
         nonce: "n1".to_owned(),
         expires_at_ms: 100,
     });
-    assert_truncated_prefixes(&PushEvent::PentagonPizzaIndex(PentagonPizzaIndexSnapshot {
-        defcon_level: 3,
-        observed_at_ms: 10,
+    assert_truncated_prefixes(&PushEvent::FearAndGreed(FearAndGreedSnapshot {
+        crypto: None,
+        us_stocks: None,
         updated_at_ms: 20,
     }));
     assert_truncated_prefixes(&ResponsePayload::SubscriptionsAck {
@@ -3097,41 +2908,6 @@ fn push_event_bounds_cover_all_ten_domains() {
         us_stocks: None,
         updated_at_ms: 1,
     });
-    assert_truncated_prefixes(&PentagonPizzaIndexSnapshot {
-        defcon_level: 3,
-        observed_at_ms: 1,
-        updated_at_ms: 1,
-    });
-    assert_truncated_prefixes(&ShippingShip {
-        mmsi: 200_000_001,
-        name: "SHIP".to_owned(),
-        ship_type: 70,
-        flag: Some("PA".to_owned()),
-        destination: Some("ROT".to_owned()),
-        imo: Some(123),
-        callsign: Some("CS".to_owned()),
-        length_m: Some(100),
-        width_m: Some(20),
-        static_updated_at_ms: 1,
-    });
-    assert_truncated_prefixes(&ShippingPosition {
-        mmsi: 200_000_001,
-        lat_microdeg: 100,
-        lon_microdeg: 200,
-        heading: Some(90),
-        updated_at_ms: 1,
-    });
-    assert_truncated_prefixes(&ShippingUpdate {
-        area: ShippingArea::Hormuz,
-        epoch: 1,
-        seq: 2,
-        base_seq: 1,
-        keyframe: false,
-        ships: vec![],
-        positions: vec![],
-        removed: vec![1],
-        timestamp_ms: 1,
-    });
     assert_truncated_prefixes(&WalletSelection {
         address: "0x1".to_owned(),
         created_at_ms: 1,
@@ -3221,32 +2997,6 @@ proptest! {
         let bytes = encode_client_frame_into(&frame, &mut buf).unwrap();
         let decoded = decode_client_frame_with(&bytes, &mut buf).unwrap();
         prop_assert_eq!(decoded, frame);
-    }
-
-    #[test]
-    fn shipping_position_bounds_match_contract(
-        lat in -90_000_000i32..=90_000_000i32,
-        lon in -180_000_000i32..=180_000_000i32,
-        heading in prop::option::of(0u16..=MAX_SHIPPING_HEADING_DEG),
-    ) {
-        let frame = ServerFrame::Push(PushEvent::ShippingChokepoints(ShippingUpdate {
-            area: ShippingArea::Hormuz,
-            epoch: 1,
-            seq: 1,
-            base_seq: 0,
-            keyframe: true,
-            ships: vec![],
-            positions: vec![ShippingPosition {
-                mmsi: 200_000_001,
-                lat_microdeg: lat,
-                lon_microdeg: lon,
-                heading,
-                updated_at_ms: 1_750_000_000_000,
-            }],
-            removed: vec![],
-            timestamp_ms: 1_750_000_000_000,
-        }));
-        prop_assert!(validate_server_frame_bounds(&frame).is_ok());
     }
 
     #[test]

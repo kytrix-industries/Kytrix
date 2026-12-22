@@ -52,16 +52,12 @@ pub const MAX_INDEX_INTRADAY_POINTS: usize = 240;
 pub const MAX_INDEX_PRICE_DECIMALS: u8 = 6;
 pub const MAX_INDEX_MARKET_ID_LEN: usize = 16;
 pub const MAX_INDEX_CURRENCY_LEN: usize = 8;
-pub const MAX_SHIPPING_SHIPS: usize = 8_192;
-pub const MAX_SHIPPING_POSITIONS: usize = 8_192;
-pub const MAX_SHIPPING_REMOVED: usize = 8_192;
 pub const MAX_NEWS_ID_LEN: usize = 256;
 pub const MAX_NEWS_CHANNEL_LEN: usize = 128;
 pub const MAX_NEWS_TITLE_LEN: usize = 512;
 pub const MAX_NEWS_CONTENT_LEN: usize = 16_384;
 pub const MAX_X_USERNAME_LEN: usize = 32;
 pub const MAX_X_DESCRIPTION_LEN: usize = 1_024;
-pub const MAX_SHIPPING_HEADING_DEG: u16 = 359;
 pub const MAX_EVENT_ID_LEN: usize = 512;
 pub const MAX_TX_HASH_LEN: usize = 128;
 pub const MAX_TOKEN_SYMBOL_LEN: usize = 64;
@@ -159,8 +155,6 @@ pub struct PlanFeatures {
     pub crypto_etf: bool,
     pub economic_calendar: bool,
     pub fear_and_greed: bool,
-    pub pentagon_pizza_index: bool,
-    pub shipping_chokepoints: bool,
     pub market_indices: u32,
     pub ethereum_wallet: u32,
     pub solana_wallet: u32,
@@ -173,25 +167,6 @@ pub struct SessionState {
     pub features: PlanFeatures,
     pub next_change_at_ms: Option<i64>,
     pub revision: u64,
-}
-
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    bitcode::Encode,
-    bitcode::Decode,
-    Serialize,
-    Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum ShippingArea {
-    Hormuz,
 }
 
 #[derive(
@@ -247,8 +222,6 @@ pub enum Topic {
     CryptoEtf,
     EconomicCalendar,
     FearAndGreed,
-    PentagonPizzaIndex,
-    ShippingChokepoints(ShippingArea),
     EthereumWallet,
     SolanaWallet,
     XFeed,
@@ -444,8 +417,6 @@ pub enum PushEvent {
     CryptoEtf(CryptoEtfSnapshot),
     EconomicCalendar(EconomicCalendarSnapshot),
     FearAndGreed(FearAndGreedSnapshot),
-    PentagonPizzaIndex(PentagonPizzaIndexSnapshot),
-    ShippingChokepoints(ShippingUpdate),
     WalletTransfer(WalletTransfer),
     XFeed(XFeedEvent),
     MarketIndexIntraday(MarketIndexIntradaySeries),
@@ -889,49 +860,6 @@ pub struct FearAndGreedSnapshot {
     pub crypto: Option<CryptoFearAndGreedSeries>,
     pub us_stocks: Option<UsStocksFearAndGreedSeries>,
     pub updated_at_ms: i64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, bitcode::Encode, bitcode::Decode)]
-pub struct PentagonPizzaIndexSnapshot {
-    pub defcon_level: u8,
-    pub observed_at_ms: i64,
-    pub updated_at_ms: i64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, bitcode::Encode, bitcode::Decode)]
-pub struct ShippingShip {
-    pub mmsi: u32,
-    pub name: String,
-    pub ship_type: u8,
-    pub flag: Option<String>,
-    pub destination: Option<String>,
-    pub imo: Option<u32>,
-    pub callsign: Option<String>,
-    pub length_m: Option<u16>,
-    pub width_m: Option<u16>,
-    pub static_updated_at_ms: i64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, bitcode::Encode, bitcode::Decode)]
-pub struct ShippingPosition {
-    pub mmsi: u32,
-    pub lat_microdeg: i32,
-    pub lon_microdeg: i32,
-    pub heading: Option<u16>,
-    pub updated_at_ms: i64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, bitcode::Encode, bitcode::Decode)]
-pub struct ShippingUpdate {
-    pub area: ShippingArea,
-    pub epoch: u64,
-    pub seq: u64,
-    pub base_seq: u64,
-    pub keyframe: bool,
-    pub ships: Vec<ShippingShip>,
-    pub positions: Vec<ShippingPosition>,
-    pub removed: Vec<u32>,
-    pub timestamp_ms: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, bitcode::Encode, bitcode::Decode)]
@@ -1808,65 +1736,6 @@ fn validate_push_event(push: &PushEvent) -> Result<(), WireError> {
         }
         PushEvent::EconomicCalendar(snap) => validate_economic_calendar_snapshot(snap),
         PushEvent::FearAndGreed(snap) => validate_fear_and_greed_snapshot(snap),
-        PushEvent::PentagonPizzaIndex(snap) => {
-            if !(1..=5).contains(&snap.defcon_level) {
-                return Err(WireError::InvalidField("defcon_level"));
-            }
-            if snap.observed_at_ms <= 0 {
-                return Err(WireError::InvalidField("observed_at_ms"));
-            }
-            if snap.updated_at_ms <= 0 {
-                return Err(WireError::InvalidField("updated_at_ms"));
-            }
-            Ok(())
-        }
-        PushEvent::ShippingChokepoints(update) => {
-            if update.ships.len() > MAX_SHIPPING_SHIPS {
-                return Err(WireError::LimitExceeded("ships"));
-            }
-            if update.positions.len() > MAX_SHIPPING_POSITIONS {
-                return Err(WireError::LimitExceeded("positions"));
-            }
-            if update.removed.len() > MAX_SHIPPING_REMOVED {
-                return Err(WireError::LimitExceeded("removed"));
-            }
-            if update.timestamp_ms <= 0 {
-                return Err(WireError::InvalidField("timestamp_ms"));
-            }
-            if update.keyframe {
-                if !update.removed.is_empty() {
-                    return Err(WireError::InvalidField("removed"));
-                }
-                if update.base_seq != 0 {
-                    return Err(WireError::InvalidField("base_seq"));
-                }
-            } else if update.seq <= update.base_seq {
-                return Err(WireError::InvalidField("seq"));
-            }
-            for ship in &update.ships {
-                if ship.mmsi == 0 {
-                    return Err(WireError::InvalidField("mmsi"));
-                }
-            }
-            for pos in &update.positions {
-                if pos.mmsi == 0 {
-                    return Err(WireError::InvalidField("mmsi"));
-                }
-                if !(-90_000_000..=90_000_000).contains(&pos.lat_microdeg) {
-                    return Err(WireError::InvalidField("lat_microdeg"));
-                }
-                if !(-180_000_000..=180_000_000).contains(&pos.lon_microdeg) {
-                    return Err(WireError::InvalidField("lon_microdeg"));
-                }
-                if pos.heading.is_some_and(|h| h > MAX_SHIPPING_HEADING_DEG) {
-                    return Err(WireError::InvalidField("heading"));
-                }
-            }
-            if update.removed.contains(&0) {
-                return Err(WireError::InvalidField("removed"));
-            }
-            Ok(())
-        }
         PushEvent::WalletTransfer(transfer) => {
             validate_bounded_no_ctrl(&transfer.event_id, 1, MAX_EVENT_ID_LEN, "event_id")?;
             validate_bounded_no_ctrl(&transfer.tx_hash, 1, MAX_TX_HASH_LEN, "tx_hash")?;

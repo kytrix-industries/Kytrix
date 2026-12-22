@@ -142,15 +142,6 @@ impl KytrixDataSource for MockDataSource {
         Box::pin(async { Err(KytrixError::Closed) })
     }
 
-    fn subscribe_pentagon_pizza_index(
-        &self,
-    ) -> BoxFuture<
-        '_,
-        Result<DataStream<kytrix_model::domains::PentagonPizzaIndexSnapshot>, KytrixError>,
-    > {
-        Box::pin(async { Err(KytrixError::Closed) })
-    }
-
     fn subscribe_news(
         &self,
     ) -> BoxFuture<'_, Result<DataStream<kytrix_model::domains::NewsEvent>, KytrixError>> {
@@ -162,13 +153,6 @@ impl KytrixDataSource for MockDataSource {
         _codes: Vec<SmolStr>,
     ) -> BoxFuture<'_, Result<DataStream<kytrix_model::domains::MarketIndexEvent>, KytrixError>>
     {
-        Box::pin(async { Err(KytrixError::Closed) })
-    }
-
-    fn subscribe_shipping_chokepoint(
-        &self,
-        _area: kytrix_model::domains::ShippingArea,
-    ) -> BoxFuture<'_, Result<DataStream<kytrix_model::domains::ShippingUpdate>, KytrixError>> {
         Box::pin(async { Err(KytrixError::Closed) })
     }
 

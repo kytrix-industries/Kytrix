@@ -2,9 +2,8 @@ use data_core::{address::SolanaAddress, time::UnixMillis};
 use kytrix_model::{
     domains::{
         CalendarCategory, CalendarDate, CalendarImportance, CalendarPolarity, CnnIndicatorKind,
-        EtfAsset, MarketIndexAssetClass, NewsEvent, NewsKind, NewsSource, ShippingArea,
-        WalletAssetKind, WalletChain, WalletTxKind, XFeedEvent, XMedia, XPostReference,
-        XSelectionStatus,
+        EtfAsset, MarketIndexAssetClass, NewsEvent, NewsKind, NewsSource, WalletAssetKind,
+        WalletChain, WalletTxKind, XFeedEvent, XMedia, XPostReference, XSelectionStatus,
     },
     error::{KytrixError, MutationOutcome, MutationUnknown},
     session::{OAuthProvider, PlanCode},
@@ -28,11 +27,10 @@ use crate::{
             decode_economic_calendar_detail, decode_economic_calendar_range, decode_error_code,
             decode_fear_and_greed, decode_market_index_asset_class, decode_market_index_intraday,
             decode_market_index_quote, decode_market_indices_catalog, decode_news_event,
-            decode_news_item, decode_pentagon_pizza_index, decode_push_event, decode_server_frame,
-            decode_session_state, decode_shipping_area, decode_shipping_update, decode_topic,
-            decode_topic_error, decode_wallet_selections, decode_wallet_transfer,
+            decode_news_item, decode_push_event, decode_server_frame, decode_session_state,
+            decode_topic, decode_topic_error, decode_wallet_selections, decode_wallet_transfer,
             decode_x_feed_event, decode_x_post, decode_x_posts_batch, decode_x_selections,
-            decode_x_user_profile, decode_x_user_profiles, encode_shipping_area, encode_topic,
+            decode_x_user_profile, decode_x_user_profiles, encode_topic,
             is_canonical_solana_address, normalize_wallet_address, validate_calendar_detail_args,
             validate_calendar_range, validate_decimal_uint_bound, validate_http_or_https_url,
             validate_https_url, validate_index_code, validate_media_dims, validate_x_posts_limit,
@@ -225,8 +223,6 @@ fn session_state_and_topic_mappings() {
             crypto_etf: true,
             economic_calendar: true,
             fear_and_greed: true,
-            pentagon_pizza_index: true,
-            shipping_chokepoints: true,
             market_indices: 25,
             ethereum_wallet: 10,
             solana_wallet: 10,
@@ -267,8 +263,6 @@ fn session_state_and_topic_mappings() {
         SubscriptionTopic::CryptoEtf,
         SubscriptionTopic::EconomicCalendar,
         SubscriptionTopic::FearAndGreed,
-        SubscriptionTopic::PentagonPizzaIndex,
-        SubscriptionTopic::ShippingChokepoints(ShippingArea::Hormuz),
         SubscriptionTopic::EthereumWallet,
         SubscriptionTopic::SolanaWallet,
         SubscriptionTopic::XFeed,
@@ -279,10 +273,6 @@ fn session_state_and_topic_mappings() {
         assert_eq!(decoded, topic);
     }
     assert!(decode_topic(wire::Topic::MarketIndex("bad code".to_owned())).is_err());
-    assert_eq!(
-        decode_shipping_area(encode_shipping_area(ShippingArea::Hormuz)),
-        ShippingArea::Hormuz
-    );
 }
 
 #[test]
@@ -1163,69 +1153,6 @@ fn domain_push_events_and_validation() {
         })
         .is_err()
     );
-
-    let pizza = decode_push_event(wire::PushEvent::PentagonPizzaIndex(
-        wire::PentagonPizzaIndexSnapshot {
-            defcon_level: 3,
-            observed_at_ms: 1_700_000_000_000,
-            updated_at_ms: 1_700_000_001_000,
-        },
-    ))
-    .unwrap();
-    assert!(matches!(pizza, DecodedPushEvent::PentagonPizzaIndex(_)));
-    assert!(
-        decode_pentagon_pizza_index(wire::PentagonPizzaIndexSnapshot {
-            defcon_level: 3,
-            observed_at_ms: -1,
-            updated_at_ms: 1000,
-        })
-        .is_err()
-    );
-
-    let ship = decode_push_event(wire::PushEvent::ShippingChokepoints(wire::ShippingUpdate {
-        area: wire::ShippingArea::Hormuz,
-        epoch: 1,
-        seq: 1,
-        base_seq: 0,
-        keyframe: true,
-        ships: vec![wire::ShippingShip {
-            mmsi: 123_456_789,
-            name: "EVER".to_owned(),
-            ship_type: 70,
-            flag: Some("PA".to_owned()),
-            destination: Some("DXB".to_owned()),
-            imo: Some(9_000_001),
-            callsign: Some("CALL".to_owned()),
-            length_m: Some(250),
-            width_m: Some(32),
-            static_updated_at_ms: 1_700_000_000_000,
-        }],
-        positions: vec![wire::ShippingPosition {
-            mmsi: 123_456_789,
-            lat_microdeg: 26_500_000,
-            lon_microdeg: 56_200_000,
-            heading: Some(90),
-            updated_at_ms: 1_700_000_000_000,
-        }],
-        removed: Vec::new(),
-        timestamp_ms: 1_700_000_000_000,
-    }))
-    .unwrap();
-    assert!(matches!(ship, DecodedPushEvent::ShippingChokepoints(_)));
-    assert!(
-        decode_shipping_update(wire::ShippingUpdate {
-            area: wire::ShippingArea::Hormuz,
-            epoch: 1,
-            seq: 1,
-            base_seq: 0,
-            keyframe: true,
-            ships: Vec::new(),
-            positions: Vec::new(),
-            removed: Vec::new(),
-            timestamp_ms: -1,
-        })
-        .is_err()
-    );
 }
 
 #[test]
@@ -1867,12 +1794,9 @@ fn validators_and_rpc_waiter_paths() {
 
 proptest! {
     #[test]
-    fn proptest_decimal_bound_and_shipping_roundtrip(
+    fn proptest_decimal_uint_bound(
         int_val in 0u64..=10_000_000u64,
         frac in proptest::option::of("[0-9]{1,6}"),
-        mmsi in 1u32..999_999_999u32,
-        lat in -90_000_000i32..=90_000_000i32,
-        lon in -180_000_000i32..=180_000_000i32,
     ) {
         let raw = match &frac {
             Some(f) => format!("{int_val}.{f}"),
@@ -1881,27 +1805,6 @@ proptest! {
         let is_over = int_val > 5_000_000
             || (int_val == 5_000_000 && frac.as_deref().is_some_and(|f| f.bytes().any(|b| b != b'0')));
         prop_assert_eq!(validate_decimal_uint_bound(&raw, "5000000"), !is_over);
-
-        let update = wire::ShippingUpdate {
-            area: wire::ShippingArea::Hormuz,
-            epoch: 2,
-            seq: 1,
-            base_seq: 0,
-            keyframe: true,
-            ships: vec![],
-            positions: vec![wire::ShippingPosition {
-                mmsi,
-                lat_microdeg: lat,
-                lon_microdeg: lon,
-                heading: Some(180),
-                updated_at_ms: 1_700_000_000_000,
-            }],
-            removed: vec![],
-            timestamp_ms: 1_700_000_000_000,
-        };
-        let decoded = decode_shipping_update(update).unwrap();
-        prop_assert_eq!(decoded.positions[0].lat_microdeg, lat);
-        prop_assert_eq!(decoded.positions[0].lon_microdeg, lon);
     }
 
     #[test]

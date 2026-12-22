@@ -963,9 +963,8 @@ fn probe_docked_inflight_rpc_cancel_on_shrink_and_exact_800px_boundary() {
     use kytrix_model::{
         domains::{
             CryptoEtfSnapshot, EconomicCalendarDetail, EconomicCalendarRange, FearAndGreedSnapshot,
-            MarketIndexEvent, MarketIndicesCatalog, NewsEvent, PentagonPizzaIndexSnapshot,
-            ShippingArea, ShippingUpdate, WalletChain, WalletSelection, WalletTransfer, XFeedEvent,
-            XPostsBatch, XSelection, XUserProfile,
+            MarketIndexEvent, MarketIndicesCatalog, NewsEvent, WalletChain, WalletSelection,
+            WalletTransfer, XFeedEvent, XPostsBatch, XSelection, XUserProfile,
         },
         error::{KytrixError, MutationOutcome},
         ports::KytrixDataSource,
@@ -1056,14 +1055,6 @@ fn probe_docked_inflight_rpc_cancel_on_shrink_and_exact_800px_boundary() {
         > {
             self.hub.subscribe_fear_and_greed()
         }
-        fn subscribe_pentagon_pizza_index(
-            &self,
-        ) -> data_core::download::BoxFuture<
-            '_,
-            Result<data_core::stream::DataStream<PentagonPizzaIndexSnapshot>, KytrixError>,
-        > {
-            self.hub.subscribe_pentagon_pizza_index()
-        }
         fn subscribe_news(
             &self,
         ) -> data_core::download::BoxFuture<
@@ -1071,15 +1062,6 @@ fn probe_docked_inflight_rpc_cancel_on_shrink_and_exact_800px_boundary() {
             Result<data_core::stream::DataStream<NewsEvent>, KytrixError>,
         > {
             self.hub.subscribe_news()
-        }
-        fn subscribe_shipping_chokepoint(
-            &self,
-            area: ShippingArea,
-        ) -> data_core::download::BoxFuture<
-            '_,
-            Result<data_core::stream::DataStream<ShippingUpdate>, KytrixError>,
-        > {
-            self.hub.subscribe_shipping_chokepoint(area)
         }
         fn subscribe_market_indices(
             &self,

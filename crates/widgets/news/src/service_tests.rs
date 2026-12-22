@@ -11,9 +11,8 @@ use kytrix_model::{
     domains::{
         CalendarDate, CryptoEtfSnapshot, EconomicCalendarDetail, EconomicCalendarRange,
         EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexEvent, MarketIndicesCatalog,
-        NewsEvent, NewsItem, NewsKind, NewsSource, PentagonPizzaIndexSnapshot, ShippingArea,
-        ShippingUpdate, WalletChain, WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch,
-        XSelection, XUserProfile,
+        NewsEvent, NewsItem, NewsKind, NewsSource, WalletChain, WalletSelection, WalletTransfer,
+        XFeedEvent, XPostsBatch, XSelection, XUserProfile,
     },
     error::{KytrixError, MutationOutcome},
     ports::KytrixDataSource,
@@ -104,23 +103,10 @@ impl KytrixDataSource for MockKytrixSource {
         Box::pin(async { Err(KytrixError::UpstreamUnavailable) })
     }
 
-    fn subscribe_pentagon_pizza_index(
-        &self,
-    ) -> BoxFuture<'_, Result<DataStream<PentagonPizzaIndexSnapshot>, KytrixError>> {
-        Box::pin(async { Err(KytrixError::UpstreamUnavailable) })
-    }
-
     fn subscribe_market_indices(
         &self,
         _codes: Vec<SmolStr>,
     ) -> BoxFuture<'_, Result<DataStream<MarketIndexEvent>, KytrixError>> {
-        Box::pin(async { Err(KytrixError::UpstreamUnavailable) })
-    }
-
-    fn subscribe_shipping_chokepoint(
-        &self,
-        _area: ShippingArea,
-    ) -> BoxFuture<'_, Result<DataStream<ShippingUpdate>, KytrixError>> {
         Box::pin(async { Err(KytrixError::UpstreamUnavailable) })
     }
 

@@ -8,7 +8,7 @@ This constitution governs **every visual surface, typography token, grid dimensi
 
 - **`crates/ui`**: Sole owner of tokens (`Theme`, `TerminalPalette`, `CircadianTokens`, `RadiusTokens`, `SpacingTokens`, `ChromeHeights`, `MotionTokens`), materials (`SurfaceRole`, internal `OverlaySurfaceRole`), typography (`TextRole`, `FontFamilyRole`, `TextShaper`), geometry & pixel rounding (`ControlSize`, `IconSize`, `layout.rs`, `scene.rs`), `OverlayPortal`, stacked `FocusTrap`, `LocalLayer`, `ui::kit`, `ui::controls`, and `ui::finance`.
 - **`crates/widget` & `crates/widget_registry`**: Workspace pane chrome (`PaneHeader`, `PaneToolbar`, `PaneFooter`), tab strips, follow-group badges, split tree overlays, and widget contracts—consuming `ui::theme`, `ui::kit`, and `ui::controls` exclusively.
-- **`crates/widgets/*` (all 19 widget crates)**: Domain widgets consuming `ui::*` and `widget::*` tokens, controls, and overlay primitives without defining bespoke colors, font sizes, radii, or custom floating layers.
+- **`crates/widgets/*` (all 16 widget crates)**: Domain widgets consuming `ui::*` and `widget::*` tokens, controls, and overlay primitives without defining bespoke colors, font sizes, radii, or custom floating layers.
 - **`crates/kytrix`**: Desktop application shell (`TitleBar`, `StatusBar`, `ToastHost`, workspace/venue popovers, instrument selectors, settings, updater)—consuming `ui::*` and `widget::*` without bypassing the constitution.
 
 ---
@@ -19,7 +19,7 @@ This constitution governs **every visual surface, typography token, grid dimensi
 | --- | --- | --- | --- |
 | 1 | **100% Glass-Native Frosted System** | Single dark-only Glass-Native theme (`Canvas` `#16161A` + circadian ambient lighting) with 6 public borderless `SurfaceRole` tiers and 2 crate-internal `OverlaySurfaceRole` frosted glass tiers; linear-calibrated translucent white/colored glass fills replace all opaque grey control fills and decorative rest borders; warm titanium `#DDD6C7` accent. | [01-materials-and-colors.md](./01-materials-and-colors.md) |
 | 2 | **Decoupled System vs Market Semantics** | Constant system state colors (`success #3CCB8C`, `warning #E5A84B`, `danger #EF6E78`, `info #7DA5D8`) NEVER change with `MarketColorScheme`; `market_up`/`market_down` apply strictly to financial price/PnL/orderbook/candlestick direction. | [01-materials-and-colors.md](./01-materials-and-colors.md) |
-| 3 | **Centralized Domain & Viz Palettes** | `follow_groups` (9 groups), `chart_series` (6), `sentiment_scale` (5), `severity_scale` (4), `map_palette`, `chart_canvas` (`#101216`), and `media_badge_*` live inside `Theme` / `TerminalPalette`. | [01-materials-and-colors.md](./01-materials-and-colors.md) |
+| 3 | **Centralized Domain & Viz Palettes** | `follow_groups` (9 groups), `chart_series` (6), `sentiment_scale` (5), `severity_scale` (4), `chart_canvas` (`#101216`), and `media_badge_*` live inside `Theme` / `TerminalPalette`. | [01-materials-and-colors.md](./01-materials-and-colors.md) |
 | 4 | **Platform-Native Font Stacks** | Windows (`Segoe UI` / `Cascadia Mono, Consolas`), macOS (`.AppleSystemUIFont, SF Pro Text` / `SF Mono, Menlo`), Linux (`Inter, Noto Sans, Ubuntu` / `JetBrains Mono, Noto Sans Mono`) with CJK & emoji fallbacks. | [02-typography.md](./02-typography.md) |
 | 5 | **Sans vs Mono & `.tabular()` Separation** | `FontFamilyRole::{Sans, Mono}` is independent of `tabular_nums` (`.tabular()`). All UI controls use `UI Sans`; `Mono` is reserved strictly for orderbook, candlestick, quote, timestamp, address, and code values. | [02-typography.md](./02-typography.md) |
 | 6 | **11-Token `TextRole` Scale** | All text styling resolves through the 11 `TextRole` tokens (`DisplayKpi`..`Code`) via `Theme::text_style(role, color)`. Zero bare font sizes or raw font families in upper crates. | [02-typography.md](./02-typography.md) |
@@ -39,7 +39,7 @@ This constitution governs **every visual surface, typography token, grid dimensi
 ```text
 crates/kytrix          (Desktop Shell: TitleBar, StatusBar, ToastHost, Settings, Selectors, Updater)
        │
-crates/widgets/*       (19 Domain Widgets: Candlestick, OrderBook, Watchlist, Wallets, ShippingChokepoints, XFeed, ...)
+crates/widgets/*       (16 Domain Widgets: Candlestick, OrderBook, Watchlist, Wallets, XFeed, ...)
        │
 crates/widget_registry (Widget Registration & Metadata Catalog)
        │

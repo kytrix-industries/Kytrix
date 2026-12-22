@@ -35,7 +35,7 @@ Follow `docs/ui/00-constitution.md` through `docs/ui/05-shell-and-panes.md` and 
 | **Primary Accent** | `accent (#DDD6C7)`, `accent_hover (#EAE4D8)`, `accent_press (#C4BCB0)`, `accent_soft`, `accent_soft_hover`, `accent_soft_press`, `accent_border` (drag/blockquote only), `on_accent (#151311)`, `focus_ring` | Warm titanium; primary CTA, borderless active/open wash, focus stroke |
 | **System Status (Constant)** | `success (#3CCB8C)`, `warning (#E5A84B)`, `danger (#EF6E78)`, `info (#7DA5D8)` + `*_soft` | NEVER affected by `MarketColorScheme`; borderless colored glass; use `BadgeTone::Success` for connected/healthy status |
 | **Market Direction** | `market_up`, `market_up_soft`, `market_down`, `market_down_soft` | Driven by `MarketColorScheme` (`International` / `Asia`); ONLY for price/PnL/orderbook/candlestick direction |
-| **Domain & Data-Viz** | `follow_groups[0..9]`, `chart_series[0..6]`, `sentiment_scale[0..5]`, `severity_scale[0..4]`, `map_palette`, `chart_canvas (#101216)`, `media_badge_bg`, `media_badge_border` | Never hardcode `Color::hex` / `Color::rgb8` / `Color::srgb` in upper crates |
+| **Domain & Data-Viz** | `follow_groups[0..9]`, `chart_series[0..6]`, `sentiment_scale[0..5]`, `severity_scale[0..4]`, `chart_canvas (#101216)`, `media_badge_bg`, `media_badge_border` | Never hardcode `Color::hex` / `Color::rgb8` / `Color::srgb` in upper crates |
 | **Circadian Backdrop** | `theme.circadian` (`CircadianTokens`), `theme.circadian_backdrop(minute_of_day)` | Never hardcode circadian RGB/hex presets outside `crates/ui` |
 
 ---
