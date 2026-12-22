@@ -3116,3 +3116,251 @@ fn tint_only_text_and_placeholder_glyph_colors_and_cleanup() {
         .step_window(wid, 16.0)
         .expect("cleanup removed text fill");
 }
+
+#[test]
+fn non_primary_pointer_does_not_press_or_activate() {
+    use crate::kit::interactive::{attach_row_motion, is_activate, wire_click_handler};
+
+    let pt = LogicalPoint::new(px(10.0), px(10.0));
+    assert!(is_activate(&RoutedEvent::Click {
+        position: pt,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::empty(),
+        click_count: 1,
+    }));
+    assert!(!is_activate(&RoutedEvent::Click {
+        position: pt,
+        button: PointerButton::Secondary,
+        modifiers: Modifiers::empty(),
+        click_count: 1,
+    }));
+    assert!(!is_activate(&RoutedEvent::Click {
+        position: pt,
+        button: PointerButton::Middle,
+        modifiers: Modifiers::empty(),
+        click_count: 1,
+    }));
+    assert!(is_activate(&RoutedEvent::KeyDown {
+        key: KeyCode::Enter,
+        modifiers: Modifiers::empty(),
+        repeat: false,
+        text: None,
+    }));
+    assert!(is_activate(&RoutedEvent::KeyDown {
+        key: KeyCode::Space,
+        modifiers: Modifiers::empty(),
+        repeat: false,
+        text: None,
+    }));
+    assert!(!is_activate(&RoutedEvent::KeyDown {
+        key: KeyCode::Enter,
+        modifiers: Modifiers::empty(),
+        repeat: true,
+        text: None,
+    }));
+
+    let mut headless = HeadlessApp::new(HeadlessBackend::Software);
+    let theme = Theme::from_config(ThemeConfig::default());
+    let wid = headless
+        .create_window(
+            "non_primary",
+            LogicalSize::new(px(320.0), px(200.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("wid");
+
+    let row_activates = Rc::new(Cell::new(0u32));
+    let btn_activates = Rc::new(Cell::new(0u32));
+    let raw_clicks = Rc::new(Cell::new(0u32));
+    let secondary_downs = Rc::new(Cell::new(0u32));
+    let secondary_ups = Rc::new(Cell::new(0u32));
+
+    let (row, btn) = {
+        let w = headless.window_mut(wid).expect("win");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = ctx.root();
+        let row = ctx.mount_box(
+            root,
+            LayoutStyle::default().size(px(160.0), px(32.0)),
+            VisualStyle::default(),
+        );
+        attach_row_motion(&mut ctx, row, Color::TRANSPARENT, false);
+        let ra = Rc::clone(&row_activates);
+        wire_click_handler(&mut ctx, row, false, move || ra.set(ra.get() + 1));
+
+        let rc = Rc::clone(&raw_clicks);
+        let sd = Rc::clone(&secondary_downs);
+        let su = Rc::clone(&secondary_ups);
+        ctx.window.on_event(row, EventPhase::Target, move |ev, _| {
+            match ev.event {
+                RoutedEvent::Click { .. } => rc.set(rc.get() + 1),
+                RoutedEvent::PointerDown {
+                    button: PointerButton::Secondary,
+                    ..
+                } => sd.set(sd.get() + 1),
+                RoutedEvent::PointerUp {
+                    button: PointerButton::Secondary,
+                    ..
+                } => su.set(su.get() + 1),
+                _ => {}
+            }
+            Propagation::Continue
+        });
+
+        let ba = Rc::clone(&btn_activates);
+        let btn = Button::new("Act")
+            .size(ControlSize::Sm)
+            .mount_with(&mut ctx, root, move || ba.set(ba.get() + 1));
+        (row, btn)
+    };
+    let _ = headless.step_window(wid, 16.0).expect("layout");
+
+    let (row_c, btn_c) = {
+        let w = headless.window(wid).expect("win");
+        (
+            w.node_rect(row).expect("row rect").center(),
+            w.node_rect(btn.root()).expect("btn rect").center(),
+        )
+    };
+
+    for button in [PointerButton::Secondary, PointerButton::Middle] {
+        let _ = headless.inject_input(
+            wid,
+            InputKind::PointerMove {
+                position: row_c,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let _ = headless.inject_input(
+            wid,
+            InputKind::PointerDown {
+                position: row_c,
+                button,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        assert_eq!(
+            headless
+                .window(wid)
+                .expect("win")
+                .interaction()
+                .pressed_node,
+            None
+        );
+        let _ = headless.inject_input(
+            wid,
+            InputKind::PointerUp {
+                position: row_c,
+                button,
+                modifiers: Modifiers::empty(),
+            },
+        );
+    }
+    assert_eq!(secondary_downs.get(), 1);
+    assert_eq!(secondary_ups.get(), 1);
+    assert_eq!(raw_clicks.get(), 0);
+    assert_eq!(row_activates.get(), 0);
+
+    let _ = headless.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: btn_c,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = headless.inject_input(
+        wid,
+        InputKind::PointerDown {
+            position: btn_c,
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(
+        headless
+            .window(wid)
+            .expect("win")
+            .interaction()
+            .pressed_node,
+        None
+    );
+    let _ = headless.inject_input(
+        wid,
+        InputKind::PointerUp {
+            position: btn_c,
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(btn_activates.get(), 0);
+
+    let _ = headless.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: row_c,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = headless.inject_input(
+        wid,
+        InputKind::PointerDown {
+            position: row_c,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(
+        headless
+            .window(wid)
+            .expect("win")
+            .interaction()
+            .pressed_node,
+        Some(row)
+    );
+    let _ = headless.inject_input(
+        wid,
+        InputKind::PointerDown {
+            position: row_c,
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = headless.inject_input(
+        wid,
+        InputKind::PointerUp {
+            position: row_c,
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(
+        headless
+            .window(wid)
+            .expect("win")
+            .interaction()
+            .pressed_node,
+        Some(row)
+    );
+    assert_eq!(row_activates.get(), 0);
+    let _ = headless.inject_input(
+        wid,
+        InputKind::PointerUp {
+            position: row_c,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(
+        headless
+            .window(wid)
+            .expect("win")
+            .interaction()
+            .pressed_node,
+        None
+    );
+    assert_eq!(row_activates.get(), 1);
+    assert_eq!(raw_clicks.get(), 1);
+
+    headless.click(wid, btn_c.x.0, btn_c.y.0);
+    assert_eq!(btn_activates.get(), 1);
+}

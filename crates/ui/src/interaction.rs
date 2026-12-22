@@ -750,7 +750,9 @@ pub(crate) fn dispatch_window_input(win: &mut Window, input: &InputKind) -> Disp
                 .pointer_capture
                 .filter(|&n| win.tree().is_alive(n))
                 .or(hit.filter(|h| h.enabled).map(|h| h.node));
-            win.interaction_mut().pressed_node = tgt;
+            if button == PointerButton::Primary {
+                win.interaction_mut().pressed_node = tgt;
+            }
             let focused_now = tgt.is_some_and(|t| {
                 let pf = win.interaction().focus.focused();
                 let (hit_focusable, changed) = {
@@ -845,22 +847,26 @@ pub(crate) fn dispatch_window_input(win: &mut Window, input: &InputKind) -> Disp
                     },
                 )
             });
-            let pressed = win.interaction_mut().pressed_node.take();
-            let click = match (pressed, active) {
-                (Some(p), Some(t)) => lca(win.tree(), p, t).is_some_and(|n| {
-                    let click_count = win.interaction().click_count.max(1);
-                    dispatch_path(
-                        win,
-                        n,
-                        RoutedEvent::Click {
-                            position,
-                            button,
-                            modifiers,
-                            click_count,
-                        },
-                    )
-                }),
-                _ => false,
+            let click = if button == PointerButton::Primary {
+                let pressed = win.interaction_mut().pressed_node.take();
+                match (pressed, active) {
+                    (Some(p), Some(t)) => lca(win.tree(), p, t).is_some_and(|n| {
+                        let click_count = win.interaction().click_count.max(1);
+                        dispatch_path(
+                            win,
+                            n,
+                            RoutedEvent::Click {
+                                position,
+                                button,
+                                modifiers,
+                                click_count,
+                            },
+                        )
+                    }),
+                    _ => false,
+                }
+            } else {
+                false
             };
             {
                 let ie = win.interaction_mut();

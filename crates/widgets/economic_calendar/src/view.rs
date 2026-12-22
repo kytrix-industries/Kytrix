@@ -2849,6 +2849,14 @@ impl EconomicCalendarView {
         }
     }
 
+    pub fn sync_popup_dismissed(&mut self, window: &Window) {
+        if let Some(ActivePopupDom::Menu { handle }) = &self.active_popup
+            && (!window.has_open_popups() || !window.is_alive(handle.panel()))
+        {
+            self.active_popup = None;
+        }
+    }
+
     pub fn open_date_popover(
         &mut self,
         ui: &mut UiContext<'_>,

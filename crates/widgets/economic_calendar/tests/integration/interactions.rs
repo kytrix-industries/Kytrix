@@ -1244,15 +1244,22 @@ fn context_menu_actions_and_clipboard() {
 
     let us_slot = find_slot_for_event(&h, "ev_us");
     right_click_slot(&mut h, us_slot);
+    assert!(widget_ref(&h).active_popup_root().is_some());
+    assert!(!widget_ref(&h).docked_inspector_open());
+    assert!(!widget_ref(&h).is_modal_inspector_open());
+    assert_eq!(widget_ref(&h).selected_event_id(), None);
     h.click_text("Copy summary");
     h.pump_until_idle(40);
     let copied = h.spy.clipboard();
     assert_eq!(copied.len(), 1);
     assert!(copied[0].contains("[US] US CPI Core"));
     assert!(copied[0].contains("3.3%"));
+    assert!(!widget_ref(&h).docked_inspector_open());
+    assert!(!widget_ref(&h).is_modal_inspector_open());
 
     let us_slot = find_slot_for_event(&h, "ev_us");
     right_click_slot(&mut h, us_slot);
+    assert!(!widget_ref(&h).docked_inspector_open());
     h.click_text("Only this country/region: US");
     h.pump_until_idle(40);
     assert_eq!(
@@ -1271,6 +1278,7 @@ fn context_menu_actions_and_clipboard() {
 
     let us_slot = find_slot_for_event(&h, "ev_us");
     right_click_slot(&mut h, us_slot);
+    assert!(!widget_ref(&h).docked_inspector_open());
     h.click_text("Clear all filters");
     h.pump_until_idle(40);
     assert!(widget_ref(&h).config_ref().countries.is_empty());
@@ -1278,10 +1286,208 @@ fn context_menu_actions_and_clipboard() {
 
     let us_slot = find_slot_for_event(&h, "ev_us");
     right_click_slot(&mut h, us_slot);
+    assert!(!widget_ref(&h).docked_inspector_open());
     h.click_text("View details & chart");
     h.pump_until(Duration::from_secs(3), |harness| {
         widget_ref(harness).docked_inspector_open()
     });
+    assert_eq!(widget_ref(&h).selected_event_id(), Some("ev_us"));
+}
+
+#[test]
+fn right_click_row_only_opens_context_menu_without_opening_inspector() {
+    let today = default_today();
+    let now = default_now_ms(today);
+    let (ws, we) = week_bounds(today);
+
+    let events = vec![
+        EventBuilder::new("ev_us", today, Some(13 * 3_600), "US CPI Core")
+            .series(Some("ser_ev_us"))
+            .country("US", Some("USD"))
+            .category(CalendarCategory::Inflation)
+            .actual(Some(metric("3.3%", Some(3.3), Some("%"))))
+            .build(),
+        EventBuilder::new("ev_eu", today, Some(14 * 3_600), "EU GDP Flash")
+            .series(Some("ser_ev_eu"))
+            .country("EU", Some("EUR"))
+            .category(CalendarCategory::Growth)
+            .build(),
+    ];
+
+    let hub = setup_hub(Some(EconomicCalendarSnapshot {
+        window_start: ws,
+        window_end: we,
+        events,
+        updated_at_ms: now,
+    }));
+    seed_detail(
+        &hub,
+        "ser_ev_us",
+        make_detail("ev_us", Some("ser_ev_us"), today, 6),
+    );
+    seed_detail(
+        &hub,
+        "ser_ev_eu",
+        make_detail("ev_eu", Some("ser_ev_eu"), today, 6),
+    );
+    let clock = Arc::new(ManualCalendarClock::new(now));
+    let sound = make_test_audio_hub();
+
+    let mut h = make_calendar_harness(
+        hub,
+        clock,
+        sound,
+        EconomicCalendarConfig::default(),
+        (1080.0, 680.0),
+        Some("acct_1"),
+    );
+    wait_until_loaded(&mut h);
+    EconomicCalendarWidget::reset_render_counters();
+
+    let us_slot = find_slot_for_event(&h, "ev_us");
+    right_click_slot(&mut h, us_slot);
+    assert!(widget_ref(&h).active_popup_root().is_some());
+    assert_contains_text(h.window(), "View details & chart");
+    assert!(!widget_ref(&h).docked_inspector_open());
+    assert!(!widget_ref(&h).is_modal_inspector_open());
+    assert_eq!(widget_ref(&h).selected_event_id(), None);
+    assert_eq!(EconomicCalendarWidget::render_counters().detail_fetches, 0);
+
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h).active_popup_root().is_none());
+
+    let us_root = widget_ref(&h)
+        .view()
+        .row_slot_root(us_slot)
+        .expect("slot root");
+    let (ux, uy, uw, uh) = visual_rect_in_slot(&h, us_slot, us_root);
+    let hold_pos = LogicalPoint::new(px(ux + uw * 0.5), px(uy + uh * 0.5));
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: hold_pos,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: hold_pos,
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h).active_popup_root().is_some());
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerUp {
+            position: hold_pos,
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h).active_popup_root().is_some());
+    assert!(!widget_ref(&h).docked_inspector_open());
+    assert!(!widget_ref(&h).is_modal_inspector_open());
+    assert_eq!(widget_ref(&h).selected_event_id(), None);
+
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+
+    let us_pin = widget_ref(&h)
+        .view()
+        .row_slot_pin_btn(us_slot)
+        .expect("pin btn");
+    let (px_x, px_y, px_w, px_h) = visual_rect_in_slot(&h, us_slot, us_pin);
+    let pin_pos = LogicalPoint::new(px(px_x + px_w * 0.5), px(px_y + px_h * 0.5));
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: pin_pos,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: pin_pos,
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerUp {
+            position: pin_pos,
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h).active_popup_root().is_some());
+    assert!(
+        !widget_ref(&h)
+            .config_ref()
+            .is_pinned("ev_us", Some("ser_ev_us"))
+    );
+    assert!(!widget_ref(&h).docked_inspector_open());
+    assert_eq!(widget_ref(&h).selected_event_id(), None);
+
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+
+    click_slot_child_visual(&mut h, us_slot, us_root);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).docked_inspector_open()
+    });
+    assert_eq!(widget_ref(&h).selected_event_id(), Some("ev_us"));
+
+    let eu_slot = find_slot_for_event(&h, "ev_eu");
+    right_click_slot(&mut h, eu_slot);
+    assert!(widget_ref(&h).active_popup_root().is_some());
+    assert_contains_text(h.window(), "Only this country/region: EU");
+    assert!(widget_ref(&h).docked_inspector_open());
+    assert_eq!(widget_ref(&h).selected_event_id(), Some("ev_us"));
+
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+    assert!(!widget_ref(&h).docked_inspector_open());
+
+    h.resize(420.0, 680.0);
+    h.pump_until_idle(40);
+
+    let eu_narrow_slot = find_slot_for_event(&h, "ev_eu");
+    right_click_slot(&mut h, eu_narrow_slot);
+    assert!(widget_ref(&h).active_popup_root().is_some());
+    assert!(!widget_ref(&h).is_modal_inspector_open());
+    assert!(!widget_ref(&h).docked_inspector_open());
+    assert_eq!(widget_ref(&h).selected_event_id(), Some("ev_us"));
+
+    h.click_text("View details & chart");
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).is_modal_inspector_open()
+    });
+    assert_eq!(widget_ref(&h).selected_event_id(), Some("ev_eu"));
+
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+    assert!(!widget_ref(&h).is_modal_inspector_open());
+
+    let us_narrow_slot = find_slot_for_event(&h, "ev_us");
+    let us_narrow_root = widget_ref(&h)
+        .view()
+        .row_slot_root(us_narrow_slot)
+        .expect("narrow root");
+    click_slot_child_visual(&mut h, us_narrow_slot, us_narrow_root);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).is_modal_inspector_open()
+    });
+    assert_eq!(widget_ref(&h).selected_event_id(), Some("ev_us"));
 }
 
 #[test]

@@ -7,7 +7,7 @@ use crate::{
     animation::{AnimationHandle, PropertyKind, TransitionCurve},
     app::Window,
     color::Color,
-    event::KeyCode,
+    event::{KeyCode, PointerButton},
     interaction::{EventPhase, Propagation, RoutedEvent},
     kit::context::UiContext,
     math::{LogicalPoint, px},
@@ -19,12 +19,14 @@ use crate::{
 pub(crate) fn is_activate(ev: &RoutedEvent) -> bool {
     matches!(
         ev,
-        RoutedEvent::Click { .. }
-            | RoutedEvent::KeyDown {
-                key: KeyCode::Enter | KeyCode::Space,
-                repeat: false,
-                ..
-            }
+        RoutedEvent::Click {
+            button: PointerButton::Primary,
+            ..
+        } | RoutedEvent::KeyDown {
+            key: KeyCode::Enter | KeyCode::Space,
+            repeat: false,
+            ..
+        }
     )
 }
 

@@ -1785,6 +1785,7 @@ impl Widget for EconomicCalendarWidget {
             self.view.invalidate_row_hover_cache();
         }
 
+        self.view.sync_popup_dismissed(ctx.ui.window);
         self.drain_service_events(ctx);
         self.apply_actions(ctx);
         self.flush_ui(ctx);
