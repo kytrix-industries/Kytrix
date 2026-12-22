@@ -2,7 +2,7 @@
 
 ## 1. Dark-Only 100% Glass-Native Surface Stack
 
-Kytrix uses a single dark-only **Glass-Native** material hierarchy. Every panel, overlay, card, and interactive control in the application sits over dark translucent frosted glass (`Canvas` with circadian ambient lighting, `GlassPanel`, `GlassFloating`, `GlassModal`, and translucent `SectionCard`). Opaque grey control fills and decorative rest borders are permanently retired: all containers and controls are **borderless (`0px`) at rest** and distinguish hierarchy through a linear-calibrated lifted white-glass (and semantic color-glass) alpha ladder.
+Kytrix uses a single dark-only **Glass-Native** material hierarchy built on a **Hybrid Layered Frosted Glass** architecture. When OS behind-window blur is active (`frosted_backdrop`), the window clears directly to premultiplied linear `canvas_frosted` (`#16161A @ 0.64`) over zero-copy OS compositor blur (`Windows.UI.Composition` `HostBackdropBrush + D2D1GaussianBlur(28.0)`, macOS `NSVisualEffectView` `BehindWindow` / `UnderWindowBackground` / `Active`, or Wayland `ext_background_effect_manager_v1`), falling back seamlessly to opaque `#16161A @ 1.0` (`palette.canvas`) when degraded or headless. Every panel, overlay, card, and interactive control sits over this uniform frosted canvas (`GlassPanel`, `GlassFloating`, `GlassModal`, and translucent `SectionCard`). Opaque grey control fills and decorative rest borders are permanently retired: all containers and controls are **borderless (`0px`) at rest** and distinguish hierarchy through a linear-calibrated lifted white-glass (and semantic color-glass) alpha ladder.
 
 Upper crates (`widget`, `widgets/*`, `kytrix`) may only construct surfaces through public `SurfaceRole` or standard `ui::controls` wrappers. Floating glass surfaces (`GlassFloating`, `GlassModal`) are crate-internal (`pub(crate) enum OverlaySurfaceRole`) and accessible externally solely through the closed 7-type overlay suite (`Select`, `Combobox`, `DropdownMenu`/`ContextMenu`, `Popover`, `HoverCard`, `Tooltip`, `ModalShell`/`ConfirmDialog`).
 
@@ -10,8 +10,8 @@ Upper crates (`widget`, `widgets/*`, `kytrix`) may only construct surfaces throu
 
 | Role | Fill / Base (Premultiplied Linear) | Backdrop Blur | Border | Radius | Notes |
 | --- | --- | --- | --- | --- | --- |
-| `SurfaceRole::Canvas` | `#16161A` (`palette.canvas`) | None | None | `0px` (`none`) | Root clear surface + circadian radial ambient spotlight & progressive frost (`CircadianTokens`); desktop `TitleBar` (`40px`) and `StatusBar` (`24px`) sit transparently on `Canvas` via `VisualStyle::default()` |
-| `SurfaceRole::GlassPanel` | `rgba(34, 34, 42, 0.78)` (`palette.glass_panel`) | `20px` | None (`0px`) | `4px` (`radius.base`) | Workspace docked panes and primary borderless glass containers (active drag/drop highlights preserve `accent_border`) |
+| `SurfaceRole::Canvas` | `VisualStyle::default()` (clear color: `canvas_frosted` `#16161A @ 0.64` when frosted, `canvas` `#16161A @ 1.0` fallback via `Theme::resolved_canvas_color`) | None | None | `0px` (`none`) | Root clear surface over OS behind-window blur (`28px` D2D1 / `UnderWindowBackground` / Wayland blur); desktop `TitleBar` (`40px`) and `StatusBar` (`24px`) sit transparently on `Canvas` via `VisualStyle::default()` |
+| `SurfaceRole::GlassPanel` | `rgba(34, 34, 42, 0.78)` (`palette.glass_panel`) | None (`0px`) | None (`0px`) | `4px` (`radius.base`) | Workspace docked panes and primary borderless glass containers; relies on OS behind-window blur (`~0.92` effective opacity) with zero in-app Kawase passes so steady workspace ticks stay 100% partial-scissor (active drag/drop highlights preserve `accent_border`) |
 | `SurfaceRole::SectionCard` | `WHITE @ 0.007` (`palette.section_card`) | None | None (`0px`) | `4px` (`radius.base`) | Borderless translucent grouping sub-panels inside panes, settings sections, and cards (`12px` padding, `8px` gap) |
 | `SurfaceRole::InputWell` | `WHITE @ 0.012` (`palette.input_well`) | None | None (`0px` at rest) | `4px` (`radius.base`) | Borderless lifted frosted-glass surface for `TextInput`, `SearchInput`, `SecretInput`, `NumberInput`, `Combobox` search input, and `SegmentedControl` tracks (inputs render `1px` `accent`/`danger` stroke + glow strictly on `:focus-within` / `invalid`) |
 | `SurfaceRole::Control` | `WHITE @ 0.015` rest (`palette.control`, hover `WHITE @ 0.028`, press `WHITE @ 0.008`) | None | None (`0px`) | `4px` (`radius.base`) | Unified borderless frosted-glass interactive surface for `Button(Default)`, `Select`/`MultiSelect`/`Combobox`/`MultiCombobox` triggers, `TabBar` active tab, `Badge(Neutral)`, `Kbd`, and `TitleBar` triggers |
@@ -28,24 +28,11 @@ Upper crates (`widget`, `widgets/*`, `kytrix`) may only construct surfaces throu
 
 ---
 
-## 2. Circadian Ambient Backdrop (`CircadianTokens`)
+## 2. Hybrid Layered Frosted Glass (`Theme::resolved_canvas_color` & Dual-Source `P_BD_COMP`)
 
-Circadian backdrop computation is owned by `crates/ui/src/theme.rs` via `CircadianTokens` (`theme.circadian`: `{ day: CircadianPreset, evening: CircadianPreset, night: CircadianPreset, frost_edge_height: LogicalPx, quantize_secs: i64 }`) embedded on `Theme` and exposed through `Theme::circadian_backdrop(&self, minute_of_day: f32) -> CanvasBackdrop`. Upper shell code (`crates/kytrix/src/chrome/backdrop.rs`) must never define bare RGB/hex lighting constants.
-
-### 2.1 Circadian Lighting Presets
-
-| Phase | Time Window (local) | Spot Hex | Core / Glow | Falloff | Top Tint RGB + Alpha Weight |
-| --- | --- | --- | --- | --- | --- |
-| `DAY_GLACIER_BLUE` | `09:00 – 18:00` | `#4ABFFE` | `0.21` / `0.17` (`* 1.8` spot gain) | `1.25` | `rgb(200, 228, 255)`, `16/255 * 0.14` |
-| `EVENING_WARM_AMBER` | `18:00 – 24:00` | `#FE983B` | `0.19` / `0.16` (`* 1.8` spot gain) | `1.25` | `rgb(255, 214, 176)`, `15/255 * 0.14` |
-| `NIGHT_MIDNIGHT_INDIGO` | `00:00 – 09:00` | `#6278E7` | `0.11` / `0.095` (`* 1.8` spot gain) | `1.35` | `rgb(176, 188, 236)`, `11/255 * 0.14` |
-
-### 2.2 Constants & Blending
-
-- `TRANSITION_WINDOW_MIN = 30.0` (`±15.0` min smoothstep transition around `00:00`, `09:00`, `18:00`).
-- `FROST_EDGE_HEIGHT_PX = 160.0` (top and bottom progressive frost edge height).
-- `BACKDROP_QUANTIZE_SECS = 15` (timer quantization interval to avoid redundant backdrop updates).
-- `RIM_WIDTH_PX = 12.0`, `FROST_GRAIN = 0.01`, `TOP_DIFFUSION = 0.70`, `BOTTOM_ARCH = 0.54`.
+- **Canvas Clear Color**: `CANVAS_FROSTED_ALPHA = 0.64` (`palette.canvas_frosted = Color::rgba8(22, 22, 26, 163)`), with opaque fallback `palette.canvas = #16161A` (`alpha = 1.0`). `Theme::resolved_canvas_color(&self, frosted_active: bool) -> Color` selects `canvas_frosted` when `config.frosted_backdrop && host.backdrop_blur_available() && renderer.supports_translucent_surface()` is true, and `canvas` otherwise (including RDP, disabled OS transparency, macOS Reduce Transparency, unsupported Wayland/Vulkan, and Headless). Window focus loss (`WM_KILLFOCUS` / inactive window) preserves active frosted glass.
+- **Zero-Kawase Docked Panes (`SurfaceRole::GlassPanel`)**: Docked panes render in a single batched `EffectQuad` pass (`rgba(34, 34, 42, 0.78)`) with `backdrop_blur = 0.0` (0 Kawase passes, 0 offscreen copies, 0 auxiliary backdrop VRAM when no floating overlay is open).
+- **Dual-Source Blending Overlays (`P_BD_COMP`)**: `OverlaySurfaceRole::GlassFloating` (`32px` Dual-Kawase, `rgba(32, 32, 40, 0.84)`) and `OverlaySurfaceRole::GlassModal` (`36px` Dual-Kawase, `rgba(30, 30, 38, 0.88)`) composite blurred in-app content via Dual-Source Blending (`color0 = float4(rgb_premul, sa) * mask`, `color1 = float4(0, 0, 0, mask)`, `Src = ONE`, `Dst = INV_SRC1_ALPHA`, premultiplied-safe dithering `rgb <= sa`) so rounded AA corners and underlying translucent canvas alpha (`0.64`) are preserved without double-alpha compounding or dark halos.
 
 ---
 
@@ -53,12 +40,12 @@ Circadian backdrop computation is owned by `crates/ui/src/theme.rs` via `Circadi
 
 ### 3.1 Tier 1 & 2: Glass-Native Surfaces, Veils, Dividers & Shadows
 
-Because Kytrix composites in premultiplied linear RGB (`Color::to_premul_linear`), translucent `WHITE @ α` fills are calibrated in linear space so every lifted frosted step remains crisp over circadian ambient lighting while maintaining WCAG contrast (`text_primary >= 10.0`, `text_secondary` / semantic foregrounds `>= 4.5`):
+Because Kytrix composites in premultiplied linear RGB (`Color::to_premul_linear`), translucent `WHITE @ α` fills are calibrated in linear space so every lifted frosted step remains crisp over the uniform frosted obsidian canvas while maintaining WCAG contrast (`text_primary >= 10.0`, `text_secondary` / semantic foregrounds `>= 4.5`):
 
 | Token | Value (Linear Alpha / Hex) | Usage |
 | --- | --- | --- |
-| `canvas` | `#16161A` | Root window background & clear color |
-| `canvas_ambient` | `#23222A` | Fallback radial ambient gradient anchor |
+| `canvas` | `#16161A` | Opaque fallback window background & clear color (Headless / degraded OS) |
+| `canvas_frosted` | `rgba8(22, 22, 26, 163)` (`#16161A @ 0.64`) | Translucent frosted window clear tint over OS behind-window blur |
 | `glass_panel` | `rgba(34, 34, 42, 0.78)` | Borderless docked workspace panes |
 | `section_card` | `WHITE @ 0.007` | Borderless grouped settings/sub-section cards & `RadioCard` rest |
 | `input_well` | `WHITE @ 0.012` | Borderless frosted-glass input field & `SegmentedControl` track rest |

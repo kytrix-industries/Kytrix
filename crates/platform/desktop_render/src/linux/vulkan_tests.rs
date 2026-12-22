@@ -42,7 +42,8 @@ use crate::{
             bench_vulkan_warm_pipeline_cache_init_us,
         },
         pipeline::{
-            P_QUAD, PSO_COUNT, PsoBank, compile_indices_parallel_with, compute_pso_cache_digest,
+            P_BD_COMP, P_QUAD, PSO_COUNT, PsoBank, compile_graphics_pipeline,
+            compile_indices_parallel_with, compute_pso_cache_digest_with_dual_src,
             create_pso_bank_with_cache, decode_pso_cache_file, encode_pso_cache_file, hex_digest,
             pso_cache_dir_from_env, pso_cache_file_path, spv_bytes_to_words,
             write_pso_cache_atomic, write_pso_cache_atomic_with,
@@ -52,14 +53,15 @@ use crate::{
             acquire_with_recovery, choose_composite_alpha, choose_present_mode,
             choose_surface_format, classify_acquire_result, classify_present_result,
             compute_min_image_count, compute_swapchain_extent, compute_swapchain_usage,
+            presenter_is_translucent,
         },
         renderer::{VulkanRenderer, backdrop_world_rect, expand_rect_over_backdrops},
     },
     packet::{
         AtlasDirtyRectRef, AtlasKind, AtlasPageRef, AtlasSource, BackdropBlurItem, ChartDrawItem,
-        DecodedImage, EffectQuad, FramePacket, GpuAmbientBackdrop, GpuBrandLoader, GpuChartGlow,
-        GpuChartVertex, GpuClipEntry, GpuMotionSlot, RenderBatch, RenderDamage, ResourceId,
-        TessellatedChart, TexQuad, TexSource,
+        DecodedImage, EffectQuad, FramePacket, GpuBrandLoader, GpuChartGlow, GpuChartVertex,
+        GpuClipEntry, GpuMotionSlot, RenderBatch, RenderDamage, ResourceId, TessellatedChart,
+        TexQuad, TexSource,
     },
 };
 
@@ -1034,11 +1036,12 @@ fn vulkan_pso_bank_two_tier_and_disk_cache_roundtrip() {
     );
     assert_eq!(pso_cache_dir_from_env(None, None), None);
 
-    let digest = compute_pso_cache_digest(
+    let digest = compute_pso_cache_digest_with_dual_src(
         vk::Format::R8G8B8A8_SRGB,
         [1, 2, 3, 4],
         9,
         [5u8; vk::UUID_SIZE],
+        false,
     );
     assert_eq!(hex_digest(&digest).len(), 64);
     let cache_dir = tempfile::tempdir().expect("tempdir");
@@ -1204,17 +1207,48 @@ fn vulkan_presenter_selection_recovery_and_swapchain_fallbacks() {
 
     assert!(
         choose_composite_alpha(
-            vk::CompositeAlphaFlagsKHR::OPAQUE | vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED
+            vk::CompositeAlphaFlagsKHR::OPAQUE | vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+            true,
+            true,
         ) == vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED
     );
     assert!(
-        choose_composite_alpha(vk::CompositeAlphaFlagsKHR::INHERIT)
+        choose_composite_alpha(
+            vk::CompositeAlphaFlagsKHR::OPAQUE | vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+            true,
+            false,
+        ) == vk::CompositeAlphaFlagsKHR::OPAQUE
+    );
+    assert!(
+        choose_composite_alpha(
+            vk::CompositeAlphaFlagsKHR::OPAQUE | vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+            false,
+            true,
+        ) == vk::CompositeAlphaFlagsKHR::OPAQUE
+    );
+    assert!(
+        choose_composite_alpha(vk::CompositeAlphaFlagsKHR::INHERIT, true, true)
             == vk::CompositeAlphaFlagsKHR::INHERIT
     );
     assert!(
-        choose_composite_alpha(vk::CompositeAlphaFlagsKHR::empty())
+        choose_composite_alpha(vk::CompositeAlphaFlagsKHR::empty(), true, true)
             == vk::CompositeAlphaFlagsKHR::OPAQUE
     );
+    assert!(presenter_is_translucent(
+        true,
+        true,
+        vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED
+    ));
+    assert!(!presenter_is_translucent(
+        true,
+        false,
+        vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED
+    ));
+    assert!(!presenter_is_translucent(
+        true,
+        true,
+        vk::CompositeAlphaFlagsKHR::OPAQUE
+    ));
 
     let caps_zero = vk::SurfaceCapabilitiesKHR {
         min_image_count: 2,
@@ -1396,13 +1430,6 @@ fn vulkan_presenter_selection_recovery_and_swapchain_fallbacks() {
         viewport_px: [128, 96],
         clear_color_linear: hex_linear(CANVAS_BG_HEX),
         generation: 1,
-        ambient_backdrop: Some(GpuAmbientBackdrop {
-            base_color: hex_linear(CANVAS_BG_HEX),
-            spot_color: [0.1, 0.2, 0.5, 1.0],
-            spot_geom: [0.2, 0.2, 0.7, 0.7],
-            spot_curve: [0.3, 0.2, 0.5, 0.5],
-            ..GpuAmbientBackdrop::default()
-        }),
         quads: &quads,
         backdrop_blurs: &bds,
         items: &items,
@@ -1470,20 +1497,19 @@ fn vulkan_presenter_selection_recovery_and_swapchain_fallbacks() {
         .render_frame(&pkt, &atlas)
         .expect("intermediate offscreen + copy_image");
 
-    let pkt_amb_only = FramePacket {
+    let pkt_quad_only = FramePacket {
         backdrop_blurs: &[],
         items: &items[..1],
         ..pkt
     };
     let _ = renderer_blit
-        .render_frame(&pkt_amb_only, &atlas)
-        .expect("direct swapchain + shader blit ambient");
+        .render_frame(&pkt_quad_only, &atlas)
+        .expect("direct swapchain + clear");
     renderer_blit.set_frame_damage(RenderDamage::Partial([0, 0, 64, 48]));
     let _ = renderer_blit
-        .render_frame(&pkt_amb_only, &atlas)
-        .expect("partial ambient shader blit");
+        .render_frame(&pkt_quad_only, &atlas)
+        .expect("partial clear");
     let pkt_root_bd = FramePacket {
-        ambient_backdrop: None,
         items: &items[1..2],
         ..pkt
     };
@@ -1496,8 +1522,8 @@ fn vulkan_presenter_selection_recovery_and_swapchain_fallbacks() {
         .expect("root bd hit on shader blit");
     renderer_copy.set_frame_damage(RenderDamage::Partial([0, 0, 64, 48]));
     let _ = renderer_copy
-        .render_frame(&pkt_amb_only, &atlas)
-        .expect("partial ambient copy dst");
+        .render_frame(&pkt_quad_only, &atlas)
+        .expect("partial copy dst");
 
     let mut renderer_faults = VulkanRenderer::new_with_presenter(BackendMode::Auto, &mut |c| {
         let mut p = MockVulkanPresenter::new(
@@ -1805,13 +1831,6 @@ fn vulkan_renderer_all_9_pipelines_readback_caches_damage_and_faults() {
         viewport_px: [200, 180],
         clear_color_linear: hex_linear(CANVAS_BG_HEX),
         generation: 1,
-        ambient_backdrop: Some(GpuAmbientBackdrop {
-            base_color: hex_linear(CANVAS_BG_HEX),
-            spot_color: [0.1, 0.3, 0.7, 1.0],
-            spot_geom: [0.25, 0.25, 0.6, 0.6],
-            spot_curve: [0.3, 0.25, 0.5, 0.5],
-            ..GpuAmbientBackdrop::default()
-        }),
         clips: &clips,
         motion_slots: &motions,
         quads: &quads,
@@ -2131,9 +2150,16 @@ fn vulkan_wayland_surface_swapchain_and_resize() {
         ctx.surface_fn.destroy_surface(raw_surf, None);
     }
 
-    let mut renderer =
-        VulkanRenderer::new_for_wayland_handles(disp_ptr, surf_ptr, 160, 120, BackendMode::Auto)
-            .expect("wayland renderer");
+    let mut renderer = VulkanRenderer::new_for_wayland_handles(
+        disp_ptr,
+        surf_ptr,
+        160,
+        120,
+        BackendMode::Auto,
+        false,
+    )
+    .expect("wayland renderer");
+    assert!(!renderer.supports_translucent_surface());
     assert!(!renderer.will_reconfigure_on_resize(160, 120));
     assert!(renderer.will_reconfigure_on_resize(200, 150));
     renderer.set_in_modal_loop(true);
@@ -2166,12 +2192,6 @@ fn vulkan_wayland_surface_swapchain_and_resize() {
         viewport_px: [160, 120],
         clear_color_linear: hex_linear(CANVAS_BG_HEX),
         generation: 1,
-        ambient_backdrop: Some(GpuAmbientBackdrop {
-            base_color: hex_linear(CANVAS_BG_HEX),
-            spot_color: [0.1, 0.25, 0.6, 1.0],
-            spot_geom: [0.5, 0.5, 0.5, 0.5],
-            ..GpuAmbientBackdrop::default()
-        }),
         quads: &quads,
         backdrop_blurs: &bds,
         items: &items,
@@ -2205,7 +2225,7 @@ fn vulkan_wayland_surface_swapchain_and_resize() {
     let (ctx2, surf2) = acquire_shared_context_for_wayland(BackendMode::Auto, disp_ptr, surf_ptr)
         .expect("second wayland surface");
     let mut pres =
-        VulkanSwapchainPresenter::new(Arc::clone(&ctx2), surf2, 128, 96, true).expect("pres");
+        VulkanSwapchainPresenter::new(Arc::clone(&ctx2), surf2, 128, 96, true, true).expect("pres");
     assert_eq!(pres.active_dimensions(), (128, 96));
     assert!(pres.image_count() >= 1);
     assert_eq!(pres.swapchain_recreate_count(), 0);
@@ -2979,4 +2999,126 @@ fn vulkan_root_bd_hit_without_transfer_dst_and_transparent_inter_blit() {
         .render_frame(&pkt_trans_inter, &atlas)
         .expect("use_inter + !TRANSFER_DST transparent clear");
     assert!(!s_inter.skipped);
+}
+
+#[test]
+fn vulkan_frosted_translucent_clear_dual_source_partial_scissor_and_fallback() {
+    assert_eq!(PSO_COUNT, 8);
+    let frosted_bg = rgba8_premul_linear(22, 22, 26, 163);
+    let atlas = TestAtlas::new(32, 2);
+
+    let mut r = VulkanRenderer::new_headless(128, 128, BackendMode::Auto).expect("headless");
+    assert!(!r.supports_translucent_surface());
+    let pkt_clear = FramePacket {
+        viewport_px: [128, 128],
+        clear_color_linear: frosted_bg,
+        generation: 1,
+        ..FramePacket::empty()
+    };
+    let _ = r.render_frame(&pkt_clear, &atlas).expect("clear");
+    assert_eq!(r.kawase_pass_count(), 0);
+    assert_eq!(r.backdrop_copy_count(), 0);
+    assert_eq!(r.backdrop_capacity(), None);
+    let rb_clear = r.readback().expect("clear readback");
+    let px_clear = rb_clear.pixel_at(64, 64);
+    assert!(px_clear[3].abs_diff(163) <= 1);
+    assert!(px_clear[0].abs_diff(22) <= 2 && px_clear[2].abs_diff(26) <= 2);
+
+    let bds = [BackdropBlurItem {
+        rect: [24.0, 24.0, 80.0, 80.0],
+        radii: [16.0; 4],
+        blur_px: 32.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    }];
+    let bd_items = [RenderBatch::BackdropBlur(0)];
+    let pkt_bd = FramePacket {
+        viewport_px: [128, 128],
+        clear_color_linear: frosted_bg,
+        generation: 2,
+        backdrop_blurs: &bds,
+        items: &bd_items,
+        ..FramePacket::empty()
+    };
+    let _ = r.render_frame(&pkt_bd, &atlas).expect("bd comp");
+    assert!(r.kawase_pass_count() >= 2);
+    let rb_bd = r.readback().expect("bd readback");
+    let px_center = rb_bd.pixel_at(64, 64);
+    assert!(px_center[3].abs_diff(163) <= 2);
+    assert!(
+        px_center[0] <= px_center[3]
+            && px_center[1] <= px_center[3]
+            && px_center[2] <= px_center[3]
+    );
+    for d in 0..16u32 {
+        let edge_px = rb_bd.pixel_at(24 + d, 24 + d);
+        assert!(edge_px[3].abs_diff(163) <= 2 && edge_px[0] >= 18 && edge_px[2] >= 20);
+    }
+
+    let pkt_opaque = FramePacket {
+        viewport_px: [128, 128],
+        clear_color_linear: hex_linear(0x16161A),
+        generation: 3,
+        backdrop_blurs: &bds,
+        items: &bd_items,
+        ..FramePacket::empty()
+    };
+    let _ = r.render_frame(&pkt_opaque, &atlas).expect("opaque bd");
+    let rb_opaque = r.readback().expect("opaque readback");
+    assert_eq!(rb_opaque.pixel_at(64, 64)[3], 255);
+
+    let mut r_part = VulkanRenderer::new_headless(128, 128, BackendMode::Auto).expect("part");
+    let _ = r_part.render_frame(&pkt_clear, &atlas).expect("full");
+    let part_quad = [EffectQuad::solid(
+        [24.0, 24.0, 12.0, 12.0],
+        [0.0; 4],
+        rgba8_premul_linear(50, 120, 220, 255),
+        0,
+        0,
+    )];
+    let part_items = [RenderBatch::Quads { start: 0, count: 1 }];
+    for frame in 2..=6u64 {
+        let pkt_part = FramePacket {
+            viewport_px: [128, 128],
+            clear_color_linear: frosted_bg,
+            generation: frame,
+            quads: &part_quad,
+            items: &part_items,
+            ..FramePacket::empty()
+        };
+        r_part.set_frame_damage(RenderDamage::Partial([16, 16, 32, 32]));
+        let _ = r_part.render_frame(&pkt_part, &atlas).expect("partial");
+    }
+    assert!(r_part.partial_scissor_frames() >= 5);
+    let rb_part = r_part.readback().expect("partial readback");
+    assert!(rb_part.pixel_at(18, 18)[3].abs_diff(163) <= 1);
+    assert_eq!(rb_part.pixel_at(30, 30)[3], 255);
+
+    assert!(
+        choose_composite_alpha(
+            vk::CompositeAlphaFlagsKHR::OPAQUE | vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+            true,
+            false,
+        ) == vk::CompositeAlphaFlagsKHR::OPAQUE
+    );
+    assert!(!presenter_is_translucent(
+        true,
+        false,
+        vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED
+    ));
+
+    let ctx = acquire_shared_context(BackendMode::Auto).expect("vk ctx");
+    let fallback_pso = compile_graphics_pipeline(
+        &ctx.device,
+        vk::PipelineCache::null(),
+        ctx.layouts(),
+        default_headless_render_format(),
+        false,
+        P_BD_COMP,
+    )
+    .expect("non-dual-src fallback P_BD_COMP");
+    unsafe {
+        ctx.device.destroy_pipeline(fallback_pso, None);
+    }
 }

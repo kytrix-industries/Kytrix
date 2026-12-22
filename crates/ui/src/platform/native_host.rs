@@ -137,6 +137,10 @@ impl PlatformHost for Win32HostBridge {
         self.inner.uses_macos_chrome()
     }
 
+    fn backdrop_blur_available(&self) -> bool {
+        self.inner.backdrop_blur_available()
+    }
+
     fn macos_traffic_light_inset(&self) -> f32 {
         self.inner.macos_traffic_light_inset()
     }
@@ -315,6 +319,10 @@ impl PlatformHost for MacOsModalBridge<'_> {
         self.inner.uses_macos_chrome()
     }
 
+    fn backdrop_blur_available(&self) -> bool {
+        self.inner.backdrop_blur_available()
+    }
+
     fn macos_traffic_light_inset(&self) -> f32 {
         self.inner.macos_traffic_light_inset()
     }
@@ -440,6 +448,10 @@ impl PlatformHost for MacOsHostBridge {
 
     fn uses_macos_chrome(&self) -> bool {
         self.with_modal(|m| m.uses_macos_chrome())
+    }
+
+    fn backdrop_blur_available(&self) -> bool {
+        self.with_modal(|m| m.backdrop_blur_available())
     }
 
     fn macos_traffic_light_inset(&self) -> f32 {
@@ -594,6 +606,10 @@ impl PlatformHost for WaylandHostBridge {
 
     fn uses_macos_chrome(&self) -> bool {
         self.inner.uses_macos_chrome()
+    }
+
+    fn backdrop_blur_available(&self) -> bool {
+        self.inner.backdrop_blur_available()
     }
 
     fn macos_traffic_light_inset(&self) -> f32 {

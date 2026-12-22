@@ -108,10 +108,10 @@ fn multi_dpi_row_parity_hairline_and_backdrop_glass() {
         .expect("bd win");
     let glass = {
         let w = bd_app.window_mut(wid).expect("w");
+        w.set_frosted_backdrop_active(true);
         let theme = Theme::dark();
-        let bd = theme.circadian_backdrop(720.0);
-        w.set_canvas_backdrop(Some(bd));
         let mut ctx = UiContext::new(w, theme);
+        assert_eq!(ctx.window.clear_color(), ctx.theme.palette.canvas_frosted);
         let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
         for y in 0..18 {
             ctx.mount_box(
@@ -146,25 +146,28 @@ fn multi_dpi_row_parity_hairline_and_backdrop_glass() {
     let img = bd_app.readback(wid).expect("rb");
     assert_eq!((img.width, img.height), (240, 180));
 
-    let mut motion_style = Theme::dark().circadian_backdrop(720.0);
-    motion_style.frost.top_diffusion = 0.45;
     bd_app
         .window_mut(wid)
         .expect("w")
-        .set_canvas_backdrop(Some(motion_style));
+        .set_frosted_backdrop_active(false);
     let out = bd_app.step_window(wid, 16.0).expect("bd update");
     assert!(!out.did_layout);
+    assert_eq!(
+        bd_app.window(wid).expect("w").clear_color(),
+        Theme::dark().palette.canvas
+    );
     let _ = bd_app
         .window_mut(wid)
         .expect("w")
         .set_visual_style(glass, VisualStyle::default().with_opacity(0.8));
     let _ = bd_app.step_window(wid, 16.0).expect("glass update");
 
-    motion_style.frost.top_diffusion = f32::NAN;
-    bd_app
-        .window_mut(wid)
-        .expect("w")
-        .set_canvas_backdrop(Some(motion_style));
+    let _ = bd_app.window_mut(wid).expect("w").set_visual_style(
+        glass,
+        VisualStyle::default()
+            .with_opacity(0.8)
+            .with_backdrop_blur(px(f32::NAN)),
+    );
     let _ = bd_app.step_window(wid, 16.0).expect("nan sanitize");
 }
 

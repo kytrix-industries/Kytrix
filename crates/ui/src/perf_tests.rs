@@ -195,9 +195,11 @@ fn boundary_json_escaping_rounds_clamping_ci_trimming_and_non_finite_xtask_mode(
 #[cfg(target_os = "windows")]
 #[test]
 fn windows_perf_probes_return_positive_samples() {
-    let pso_us = crate::perf::bench_pso_library_load_all_9_us(1);
+    let pso_us = crate::perf::bench_pso_library_load_all_us(1);
+    let resize_us = crate::perf::bench_win32_frosted_resize_within_cap_us(1);
     let wm_us = crate::perf::bench_modal_wm_size_nonblocking_us(2);
     assert!(pso_us.is_finite() && pso_us >= 0.0);
+    assert!(resize_us.is_finite() && resize_us >= 0.0);
     assert!(wm_us.is_finite() && wm_us >= 0.0);
 }
 

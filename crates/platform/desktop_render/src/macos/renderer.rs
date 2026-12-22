@@ -47,16 +47,15 @@ use crate::{
             encode_texture_to_readback, encode_upload_to_texture, fallback_rgba8_format,
         },
         pipeline::{
-            P_AMBIENT, P_BD_COMP, P_BRAND_LOADER, P_CHART, P_CHART_GLOW, P_KAWASE_DOWN, P_LAYER,
-            P_QUAD, P_TEX, PSO_COUNT, PsoBank,
+            P_BD_COMP, P_BRAND_LOADER, P_CHART, P_CHART_GLOW, P_KAWASE_DOWN, P_LAYER, P_QUAD,
+            P_TEX, PSO_COUNT, PsoBank,
         },
         presenter::{MetalPresenter, RawDrawableTakeFn},
     },
     packet::{
         AtlasKind, AtlasSource, BackdropBlurItem, BatchPlan, EffectQuad, FramePacket,
-        GpuAmbientBackdrop, GpuBrandLoader, GpuChartGlow, GpuChartVertex, GpuClipEntry,
-        GpuMotionSlot, GpuTelemetry, RenderBatch, RenderDamage, RenderStats, ResourceId, RgbaImage,
-        TexQuad, TexSource,
+        GpuBrandLoader, GpuChartGlow, GpuChartVertex, GpuClipEntry, GpuMotionSlot, GpuTelemetry,
+        RenderBatch, RenderDamage, RenderStats, ResourceId, RgbaImage, TexQuad, TexSource,
     },
 };
 
@@ -176,19 +175,11 @@ struct BackdropSnapshotState {
     composited_rects: SmallVec<[[f32; 4]; 8]>,
 }
 
-struct AmbientCache {
-    tex: TrackedTexture,
-    cap: (u32, u32),
-    active_vp: (u32, u32),
-    params: [u8; size_of::<GpuAmbientBackdrop>()],
-}
-
 struct RootBackdropCache {
     tex: TrackedTexture,
     cap: (u32, u32),
     root_vp: (u32, u32),
     clear_bits: [u32; 4],
-    ambient: Option<[u8; size_of::<GpuAmbientBackdrop>()]>,
     bd: BackdropBlurItem,
     clip_bytes: Vec<u8>,
     prefix_quad_bytes: Vec<u8>,
@@ -212,7 +203,6 @@ fn compute_backdrop_region_hash(
     copy_rect: [u32; 4],
     root_vp: (u32, u32),
     clear_bits: [u32; 4],
-    ambient: Option<[u8; size_of::<GpuAmbientBackdrop>()]>,
     root_cache: Option<&RootBackdropCache>,
     blur_px: f32,
     aux_alloc_gen: u64,
@@ -234,12 +224,6 @@ fn compute_backdrop_region_hash(
         blur_px.to_bits(),
     ]));
     h.write_u64(aux_alloc_gen);
-    if let Some(amb) = ambient {
-        h.write_u8(1);
-        h.write(&amb);
-    } else {
-        h.write_u8(0);
-    }
     if let Some(rc) = root_cache {
         h.write_u8(1);
         h.write(bytemuck::bytes_of(&rc.bd));
@@ -967,7 +951,6 @@ pub struct MetalRenderer {
     image_keys: Vec<Option<(ResourceId, u32, u32)>>,
     frame_seq: u64,
     backdrop: Option<BackdropTargets>,
-    ambient_cache: Option<AmbientCache>,
     root_bd_cache: Option<RootBackdropCache>,
     bd_blur_cache: Vec<CachedBackdropTex>,
     layers: (u32, u32, Vec<TrackedTexture>),
@@ -1026,7 +1009,6 @@ impl MetalRenderer {
             image_keys: Vec::new(),
             frame_seq: 0,
             backdrop: None,
-            ambient_cache: None,
             root_bd_cache: None,
             bd_blur_cache: Vec::new(),
             layers: (0, 0, Vec::new()),
@@ -1163,6 +1145,7 @@ impl MetalRenderer {
         mode: BackendMode,
         display_link_attached: Option<Arc<AtomicBool>>,
         take_drawable: Option<RawDrawableTakeFn>,
+        frosted_backdrop: bool,
     ) -> Result<Self, RenderError> {
         let layer = unsafe { Retained::retain(layer_ptr.cast::<CAMetalLayer>().as_ptr()) }
             .ok_or_else(|| surface_err("null CAMetalLayer pointer"))?;
@@ -1174,6 +1157,7 @@ impl MetalRenderer {
             scale,
             display_link_attached,
             take_drawable,
+            frosted_backdrop,
         )
     }
 
@@ -1185,6 +1169,7 @@ impl MetalRenderer {
         scale: f32,
         display_link_attached: Option<Arc<AtomicBool>>,
         take_drawable: Option<RawDrawableTakeFn>,
+        frosted_backdrop: bool,
     ) -> Result<Self, RenderError> {
         Self::new_for_layer_with_ops(
             ctx,
@@ -1194,8 +1179,14 @@ impl MetalRenderer {
             scale,
             display_link_attached,
             take_drawable,
-            &mut |c, l, pw, ph, dpr, att, td| MetalPresenter::new(c, l, pw, ph, dpr, att, td),
+            &mut |c, l, pw, ph, dpr, att, td| {
+                MetalPresenter::new(c, l, pw, ph, dpr, att, td, frosted_backdrop)
+            },
         )
+    }
+
+    pub fn supports_translucent_surface(&self) -> bool {
+        self.presenter.as_ref().is_some_and(|p| p.is_translucent())
     }
 
     pub(crate) fn new_for_layer_with_ops(
@@ -1469,11 +1460,6 @@ impl MetalRenderer {
             && should_trim_capacity(bd.cap, target, AUX_TARGET_QUANTUM)
         {
             self.backdrop = None;
-        }
-        if let Some(ac) = self.ambient_cache.as_ref()
-            && should_trim_capacity(ac.cap, target, AUX_TARGET_QUANTUM)
-        {
-            self.ambient_cache = None;
         }
         self.root_bd_cache = None;
         self.bd_blur_cache.clear();
@@ -2143,9 +2129,6 @@ impl MetalRenderer {
     ) -> Result<[Option<&'a ProtocolObject<dyn MTLRenderPipelineState>>; PSO_COUNT], RenderError>
     {
         let mut mask = (1u16 << P_QUAD) | (1u16 << P_TEX);
-        if packet.ambient_backdrop.is_some() {
-            mask |= 1u16 << P_AMBIENT;
-        }
         let has_layers = batches
             .iter()
             .any(|b| matches!(b, RenderBatch::PushLayer { .. } | RenderBatch::PopLayer));
@@ -2187,9 +2170,7 @@ impl MetalRenderer {
             let t0 = Instant::now();
             let req_damage = std::mem::replace(&mut self.pending_damage, RenderDamage::Full);
             if let Some(pres) = self.presenter.as_mut() {
-                pres.set_needs_backdrop_read(
-                    !packet.backdrop_blurs.is_empty() || packet.ambient_backdrop.is_some(),
-                );
+                pres.set_needs_backdrop_read(!packet.backdrop_blurs.is_empty());
             }
             let (target_tex, target_cap, active_vp, is_swapchain) = match self.presenter.as_mut() {
                 Some(pres) => match pres.acquire() {
@@ -2245,7 +2226,7 @@ impl MetalRenderer {
                 self.batch_rebuilds += 1;
             }
             let clear_premul = packet.clear_color_linear;
-            let need_zero_clear = packet.ambient_backdrop.is_none() && clear_premul[3] < 0.999;
+            let need_zero_clear = clear_premul[3] < 0.999;
             let root_vp = (
                 packet.viewport_px[0]
                     .clamp(1, MAX_SURFACE_DIM)
@@ -2256,8 +2237,6 @@ impl MetalRenderer {
                     .min(active_vp.1)
                     .min(target_cap.1),
             );
-            let ambient_bytes: Option<[u8; size_of::<GpuAmbientBackdrop>()]> =
-                packet.ambient_backdrop.map(bytemuck::cast);
             let clear_bits = clear_premul.map(f32::to_bits);
             let root_bd_prefix =
                 find_static_root_backdrop(&self.plan.batches, &self.plan.quads, packet);
@@ -2271,7 +2250,6 @@ impl MetalRenderer {
                             .is_some_and(|c| {
                                 c.root_vp == root_vp
                                     && c.clear_bits == clear_bits
-                                    && c.ambient == ambient_bytes
                                     && c.bd == *bd_item
                                     && c.clip_bytes == *clip_bytes
                                     && c.prefix_quad_bytes.as_slice() == pq
@@ -2364,87 +2342,6 @@ impl MetalRenderer {
 
             let root_bd_blit =
                 root_bd_hit.map(|_| scissor_rect.unwrap_or([0, 0, root_vp.0, root_vp.1]));
-            let ambient_blit = if root_bd_blit.is_some() {
-                None
-            } else if let Some(amb_bytes) = ambient_bytes {
-                let cache_valid = self
-                    .ambient_cache
-                    .as_ref()
-                    .is_some_and(|c| c.active_vp == root_vp && c.params == amb_bytes);
-                if !cache_valid {
-                    let cur_cap = self.ambient_cache.as_ref().map_or((0, 0), |c| c.cap);
-                    let (cw, ch) = quantize_aux_capacity_clamped(root_vp, cur_cap);
-                    let prev = self.ambient_cache.take().map(|e| (e.tex, e.cap));
-                    let tex = self.reuse_or_create_aux_tex(slot, prev, (cw, ch))?;
-                    let (amb_buf, amb_off) = {
-                        let frame_slot = &mut self.ring.slots[slot];
-                        frame_slot.upload.write_bytes(
-                            &self.ctx.device,
-                            &self.tracker,
-                            &mut frame_slot.retired_buffers,
-                            16,
-                            &amb_bytes,
-                        )?
-                    };
-                    let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
-                    let ca = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
-                    ca.setTexture(Some(&tex.texture));
-                    ca.setLoadAction(MTLLoadAction::DontCare);
-                    ca.setStoreAction(MTLStoreAction::Store);
-                    let enc = self.acquire_encoder(
-                        || cmd_buf.renderCommandEncoderWithDescriptor(&rpd),
-                        surface_err,
-                        "failed to create metal render encoder for ambient cache",
-                    )?;
-                    let (vw, vh) = (root_vp.0.max(1), root_vp.1.max(1));
-                    let u_data = MetalUniforms {
-                        viewport: [vw as f32, vh as f32],
-                        inv_viewport: [1.0 / vw as f32, 1.0 / vh as f32],
-                        base_instance: 0,
-                        extra_idx: 0,
-                        pad0: 0,
-                        pad1: 0,
-                    };
-                    enc.setRenderPipelineState(frame_psos[P_AMBIENT].expect("ambient pso"));
-                    enc.setViewport(MTLViewport {
-                        originX: 0.0,
-                        originY: 0.0,
-                        width: f64::from(vw),
-                        height: f64::from(vh),
-                        znear: 0.0,
-                        zfar: 1.0,
-                    });
-                    enc.setScissorRect(MTLScissorRect {
-                        x: 0,
-                        y: 0,
-                        width: vw as usize,
-                        height: vh as usize,
-                    });
-                    unsafe {
-                        enc.setFragmentBytes_length_atIndex(
-                            NonNull::from(&u_data).cast(),
-                            size_of::<MetalUniforms>(),
-                            0,
-                        );
-                        enc.setFragmentBuffer_offset_atIndex(Some(&amb_buf), amb_off as usize, 3);
-                        enc.drawPrimitives_vertexStart_vertexCount(
-                            MTLPrimitiveType::Triangle,
-                            0,
-                            3,
-                        );
-                    }
-                    enc.endEncoding();
-                    self.ambient_cache = Some(AmbientCache {
-                        tex,
-                        cap: (cw, ch),
-                        active_vp: root_vp,
-                        params: amb_bytes,
-                    });
-                }
-                Some(scissor_rect.unwrap_or([0, 0, root_vp.0, root_vp.1]))
-            } else {
-                None
-            };
 
             if !(can_reuse && self.uploaded_gen == packet.generation && packet.generation != 0) {
                 self.upload_images(slot, packet, &mut pending_tex_uploads)?;
@@ -2539,7 +2436,6 @@ impl MetalRenderer {
 
             let blit_res = if !pending_buf_copies.is_empty()
                 || !pending_tex_uploads.is_empty()
-                || ambient_blit.is_some()
                 || root_bd_blit.is_some()
             {
                 match self.acquire_encoder(
@@ -2573,15 +2469,6 @@ impl MetalRenderer {
                                 up.bytes_per_image,
                             );
                         }
-                        if let Some(amb_rect) = ambient_blit {
-                            let ac_tex = &self
-                                .ambient_cache
-                                .as_ref()
-                                .expect("ambient cache")
-                                .tex
-                                .texture;
-                            encode_texture_region_copy(&blit, &target_tex, ac_tex, amb_rect);
-                        }
                         if let Some(rb_rect) = root_bd_blit {
                             let rc_tex = &self
                                 .root_bd_cache
@@ -2605,32 +2492,31 @@ impl MetalRenderer {
             self.scratch_pending_copies = pending_buf_copies;
             blit_res?;
 
-            let clear_quad_off =
-                if scissor_rect.is_some() && ambient_blit.is_none() && root_bd_blit.is_none() {
-                    if let Some([dx, dy, dw, dh]) = scissor_rect
-                        && clear_premul != [0.0; 4]
-                    {
-                        let q = EffectQuad::solid(
-                            [dx as f32, dy as f32, dw as f32, dh as f32],
-                            [0.0; 4],
-                            clear_premul,
-                            0,
-                            0,
-                        );
-                        let frame_slot = &mut self.ring.slots[slot];
-                        Some(frame_slot.upload.write_bytes(
-                            &self.ctx.device,
-                            &self.tracker,
-                            &mut frame_slot.retired_buffers,
-                            16,
-                            bytemuck::bytes_of(&q),
-                        )?)
-                    } else {
-                        None
-                    }
+            let clear_quad_off = if scissor_rect.is_some() && root_bd_blit.is_none() {
+                if let Some([dx, dy, dw, dh]) = scissor_rect
+                    && clear_premul != [0.0; 4]
+                {
+                    let q = EffectQuad::solid(
+                        [dx as f32, dy as f32, dw as f32, dh as f32],
+                        [0.0; 4],
+                        clear_premul,
+                        0,
+                        0,
+                    );
+                    let frame_slot = &mut self.ring.slots[slot];
+                    Some(frame_slot.upload.write_bytes(
+                        &self.ctx.device,
+                        &self.tracker,
+                        &mut frame_slot.retired_buffers,
+                        16,
+                        bytemuck::bytes_of(&q),
+                    )?)
                 } else {
                     None
-                };
+                }
+            } else {
+                None
+            };
             let mut layer_scissors = std::mem::take(&mut self.scratch_layer_scissors);
             if scissor_rect.is_none() && max_layer_depth > 0 {
                 compute_layer_scissors(
@@ -2646,34 +2532,31 @@ impl MetalRenderer {
             } else {
                 layer_scissors.clear();
             }
-            let clear_zero_bd = if scissor_rect.is_some()
-                && ambient_blit.is_none()
-                && root_bd_blit.is_none()
-                && clear_premul[3] < 0.999
-            {
-                let zero_u = BackdropUniform {
-                    rect: [0.0; 4],
-                    radii: [0.0; 4],
-                    texel_offset: [0.0; 2],
-                    uv_scale: [1.0, 1.0],
-                    uv_min: [0.0, 0.0],
-                    uv_max: [1.0, 1.0],
-                    clip_id: 0,
-                    motion_id: 0,
-                    pad0: 0,
-                    pad1: 0,
+            let clear_zero_bd =
+                if scissor_rect.is_some() && root_bd_blit.is_none() && clear_premul[3] < 0.999 {
+                    let zero_u = BackdropUniform {
+                        rect: [0.0; 4],
+                        radii: [0.0; 4],
+                        texel_offset: [0.0; 2],
+                        uv_scale: [1.0, 1.0],
+                        uv_min: [0.0, 0.0],
+                        uv_max: [1.0, 1.0],
+                        clip_id: 0,
+                        motion_id: 0,
+                        pad0: 0,
+                        pad1: 0,
+                    };
+                    let frame_slot = &mut self.ring.slots[slot];
+                    Some(frame_slot.upload.write_bytes(
+                        &self.ctx.device,
+                        &self.tracker,
+                        &mut frame_slot.retired_buffers,
+                        16,
+                        bytemuck::bytes_of(&zero_u),
+                    )?)
+                } else {
+                    None
                 };
-                let frame_slot = &mut self.ring.slots[slot];
-                Some(frame_slot.upload.write_bytes(
-                    &self.ctx.device,
-                    &self.tracker,
-                    &mut frame_slot.retired_buffers,
-                    16,
-                    bytemuck::bytes_of(&zero_u),
-                )?)
-            } else {
-                None
-            };
 
             let root_needs_full_clear = target_cap.0 > root_vp.0 || target_cap.1 > root_vp.1;
             let _ = root_needs_full_clear;
@@ -2812,7 +2695,7 @@ impl MetalRenderer {
                     return Ok(());
                 }
                 end_active(enc);
-                let load = if *cl || scissor_rect.is_some() || ambient_blit.is_some() {
+                let load = if *cl || scissor_rect.is_some() {
                     MTLLoadAction::Load
                 } else {
                     MTLLoadAction::Clear
@@ -2823,7 +2706,7 @@ impl MetalRenderer {
                 let mut buf3_state = None;
                 if !*cl {
                     *cl = true;
-                    if scissor_rect.is_some() && ambient_blit.is_none() {
+                    if scissor_rect.is_some() {
                         if let Some((ref zb, zoff)) = clear_zero_bd {
                             let pso = frame_psos[P_KAWASE_DOWN].expect("kawase pso");
                             bind_pso(&new_enc, &mut pso_state, P_KAWASE_DOWN, pso);
@@ -3130,7 +3013,6 @@ impl MetalRenderer {
                                         copy_rect,
                                         root_vp,
                                         clear_bits,
-                                        ambient_bytes,
                                         self.root_bd_cache.as_ref(),
                                         bd.blur_px,
                                         self.aux_alloc_gen,
@@ -3476,7 +3358,6 @@ impl MetalRenderer {
                                         cap: (rc_w, rc_h),
                                         root_vp,
                                         clear_bits,
-                                        ambient: ambient_bytes,
                                         bd: bd_item,
                                         clip_bytes: clip_bytes.clone(),
                                         prefix_quad_bytes: pq,
@@ -3782,7 +3663,7 @@ impl MetalRenderer {
                     )?;
                 }
 
-                if !cleared && ambient_blit.is_none() {
+                if !cleared {
                     ensure_root(self, &mut active_enc, &mut cleared)?;
                 }
                 Ok(())
@@ -3821,8 +3702,7 @@ impl MetalRenderer {
                 total_us,
                 self.ctx.backend_label,
             );
-            stats.draw_calls = stats.draw_calls.saturating_sub(merged_tex_draws)
-                + usize::from(packet.ambient_backdrop.is_some());
+            stats.draw_calls = stats.draw_calls.saturating_sub(merged_tex_draws);
             Ok(stats)
         })
     }

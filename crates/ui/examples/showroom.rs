@@ -181,6 +181,7 @@ fn run_interactive() -> Result<(), ui::error::EngineError> {
         resizable: true,
         borderless_chrome: false,
         dark_mode: true,
+        frosted_backdrop: true,
     };
     let delegate = ShowroomDelegate {
         theme: Theme::from_config(ThemeConfig {
@@ -230,8 +231,6 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
     let (toast_host, export, scroll_vp) = {
         let mut ctx = UiContext::new(window, Arc::clone(theme));
         let (p, sp, ch) = (ctx.theme.palette, ctx.theme.spacing, ctx.theme.chrome);
-        let backdrop = ctx.theme.circadian_backdrop(14.5 * 60.0);
-        ctx.window.set_canvas_backdrop(Some(backdrop));
 
         let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
 

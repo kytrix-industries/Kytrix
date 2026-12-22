@@ -36,7 +36,7 @@ impl ShaderSpec {
     }
 }
 
-pub const SHADER_SPECS: [ShaderSpec; 17] = [
+pub const SHADER_SPECS: [ShaderSpec; 15] = [
     ShaderSpec::new("quad.hlsl", "vs_quad", "vs_6_6", "vs_quad.dxil"),
     ShaderSpec::new("quad.hlsl", "fs_quad", "ps_6_6", "fs_quad.dxil"),
     ShaderSpec::new("tex.hlsl", "vs_tex", "vs_6_6", "vs_tex.dxil"),
@@ -80,8 +80,6 @@ pub const SHADER_SPECS: [ShaderSpec; 17] = [
         "ps_6_6",
         "fs_backdrop_composite.dxil",
     ),
-    ShaderSpec::new("ambient.hlsl", "vs_ambient", "vs_6_6", "vs_ambient.dxil"),
-    ShaderSpec::new("ambient.hlsl", "fs_ambient", "ps_6_6", "fs_ambient.dxil"),
     ShaderSpec::new(
         "brand_loader.hlsl",
         "vs_brand_loader",

@@ -67,6 +67,7 @@ pub enum InputKind {
         focused: bool,
     },
     AppearanceChanged(Appearance),
+    BackdropBlurAvailabilityChanged(bool),
     CloseRequested,
 }
 

@@ -19,8 +19,8 @@ Follow `docs/ui/00-constitution.md` through `docs/ui/05-shell-and-panes.md` and 
 ### 1.1 Surfaces
 
 - **Upper crates (`widget`, `widgets/*`, `kytrix`)** construct surfaces ONLY via the 6 public borderless Glass-Native `SurfaceRole` tiers or standard `ui::controls` (`TitleBar` `40px` and `StatusBar` `24px` sit transparently on `Canvas` via `VisualStyle::default()`):
-  - `SurfaceRole::Canvas` — `#16161A` + `Theme::circadian_backdrop(...)`
-  - `SurfaceRole::GlassPanel` — `rgba(34,34,42,0.78)`, `20px` blur, borderless (`0px` outer border), `radius.base` (`4px`) (active drag/drop highlights keep `accent_border`)
+  - `SurfaceRole::Canvas` — `VisualStyle::default()` root clear surface (`theme.resolved_canvas_color(window.frosted_backdrop_active())`: `canvas_frosted` `#16161A @ 0.64` over OS native behind-window blur, or opaque `canvas` `#16161A` fallback)
+  - `SurfaceRole::GlassPanel` — `rgba(34,34,42,0.78)`, `0px` in-app Kawase blur (relies on OS behind-window blur for `~0.92` effective opacity & 100% partial-scissor workspace ticks), borderless (`0px` outer border), `radius.base` (`4px`) (active drag/drop highlights keep `accent_border`)
   - `SurfaceRole::SectionCard` — `WHITE @ 0.007` linear, borderless (`0px`), `radius.base` (`4px`), default `12px` (`sp.md`) padding / `8px` (`sp.sm`) gap
   - `SurfaceRole::InputWell` — `WHITE @ 0.012` linear (`input_hover` `WHITE @ 0.022`), borderless (`0px`) at rest/hover, `radius.base` (`4px`) (inputs show `1px` `accent`/`danger` stroke + glow strictly on `:focus-within`/`invalid`)
   - `SurfaceRole::Control` — `WHITE @ 0.015` linear rest (`control_hover` `WHITE @ 0.028` / `control_press` `WHITE @ 0.008` / `control_elevated` `WHITE @ 0.042`), borderless (`0px`), `radius.base` (`4px`)
@@ -36,7 +36,7 @@ Follow `docs/ui/00-constitution.md` through `docs/ui/05-shell-and-panes.md` and 
 | **System Status (Constant)** | `success (#3CCB8C)`, `warning (#E5A84B)`, `danger (#EF6E78)`, `info (#7DA5D8)` + `*_soft` | NEVER affected by `MarketColorScheme`; borderless colored glass; use `BadgeTone::Success` for connected/healthy status |
 | **Market Direction** | `market_up`, `market_up_soft`, `market_down`, `market_down_soft` | Driven by `MarketColorScheme` (`International` / `Asia`); ONLY for price/PnL/orderbook/candlestick direction |
 | **Domain & Data-Viz** | `follow_groups[0..9]`, `chart_series[0..6]`, `sentiment_scale[0..5]`, `severity_scale[0..4]`, `chart_canvas (#101216)`, `media_badge_bg`, `media_badge_border` | Never hardcode `Color::hex` / `Color::rgb8` / `Color::srgb` in upper crates |
-| **Circadian Backdrop** | `theme.circadian` (`CircadianTokens`), `theme.circadian_backdrop(minute_of_day)` | Never hardcode circadian RGB/hex presets outside `crates/ui` |
+| **Frosted Canvas & Overlays** | `palette.canvas` (`#16161A`), `palette.canvas_frosted` (`#16161A @ 0.64`), `Theme::resolved_canvas_color(frosted_active)` | Zero Kawase on `GlassPanel`; `GlassFloating` (`32px`) & `GlassModal` (`36px`) use Dual-Source Blending on `P_BD_COMP`; `Circadian*` & `PANEL_BACKDROP_BLUR_PX` are permanently deleted |
 
 ---
 
@@ -137,7 +137,7 @@ Upper production crates (`widget`, `widget_registry`, `widgets/*`, `kytrix`) fai
 - `.with_radius(px(`, `CornerRadii::all(px(`, `CornerRadii::new(px(`
 - `GlassOverlay`, `open_popup`, `open_owned_popup`, `set_popup_root`, `set_focus_trap`, `set_z_index`, `.z_index(`, `mono_ts`, `Density`, `UiDensity`, `SelectTone`, `press_scale`, `border_default`, `border_subtle`, `border_glass_rim_strong`, `control_subtle`, any `hover_card.rs` in `crates/widgets/*`, `mount_dropdown_trigger`, `mount_dropdown_list`, `mount_secret_field`, `mount_save_error_dialog`
 - `always_visible`, `always_show_scrollbar`, `scrollbar_width`, and raw `.enable_scroll(..., ScrollAxes::Vertical | ScrollAxes::Both)` (`upper-raw-vertical-scroll`; `ScrollAxes::Horizontal` remains allowed)
-- Any comment in any `.rs` or `.metal` file, any test-only Cargo feature (`workspace-no-test-features`), any production `pub fn verify_*` (`no-prod-verify-fns`), any inline `#[cfg(test)] mod ... { ... }` or test outside `*_tests.rs` / `tests.rs` (`src-test-module-hygiene`), any `*_ffi.rs` outside allowlist or `> 150` non-empty lines (`ffi-shell-bounds`), `> 1` regular integration test entry per crate (`single-integration-entry`), any `[features]` in `crates/ui/Cargo.toml`, or unauthorized `.svg` includes.
+- Any comment in any `.rs`, `.metal`, or `.glsl`/`.vert`/`.frag` file, any test-only Cargo feature (`workspace-no-test-features`), any production `pub fn verify_*` (`no-prod-verify-fns`), any inline `#[cfg(test)] mod ... { ... }` or test outside `*_tests.rs` / `tests.rs` (`src-test-module-hygiene`), any `*_ffi.rs` outside allowlist or `> 150` non-empty lines (`ffi-shell-bounds`), `> 1` regular integration test entry per crate (`single-integration-entry`), any `[features]` in `crates/ui/Cargo.toml`, unauthorized `.svg` includes, or any reintroduced deprecated circadian/ambient symbol (`frosted-backdrop-invariants`).
 
 ### Required Verification Commands
 

@@ -45,6 +45,9 @@ pub(crate) trait VulkanPresenter: Send {
         acquired_suboptimal: bool,
     ) -> Result<bool, RenderError>;
     fn recreate(&mut self) -> Result<(), RenderError>;
+    fn is_translucent(&self) -> bool {
+        false
+    }
     fn swapchain_recreate_count(&self) -> u64;
     fn resize_buffers_count(&self) -> u64;
     fn current_max_latency(&self) -> u32;
@@ -82,17 +85,41 @@ pub(crate) fn choose_present_mode(
 
 pub(crate) fn choose_composite_alpha(
     supported: vk::CompositeAlphaFlagsKHR,
+    frosted_backdrop: bool,
+    supports_dual_src_blend: bool,
 ) -> vk::CompositeAlphaFlagsKHR {
+    if frosted_backdrop && supports_dual_src_blend {
+        if supported.contains(vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED) {
+            return vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED;
+        }
+        if supported.contains(vk::CompositeAlphaFlagsKHR::OPAQUE) {
+            return vk::CompositeAlphaFlagsKHR::OPAQUE;
+        }
+        if supported.contains(vk::CompositeAlphaFlagsKHR::INHERIT) {
+            return vk::CompositeAlphaFlagsKHR::INHERIT;
+        }
+        return vk::CompositeAlphaFlagsKHR::OPAQUE;
+    }
     for candidate in [
-        vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
-        vk::CompositeAlphaFlagsKHR::INHERIT,
         vk::CompositeAlphaFlagsKHR::OPAQUE,
+        vk::CompositeAlphaFlagsKHR::INHERIT,
+        vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
     ] {
         if supported.contains(candidate) {
             return candidate;
         }
     }
     vk::CompositeAlphaFlagsKHR::OPAQUE
+}
+
+pub(crate) fn presenter_is_translucent(
+    frosted_backdrop: bool,
+    supports_dual_src_blend: bool,
+    composite_alpha: vk::CompositeAlphaFlagsKHR,
+) -> bool {
+    frosted_backdrop
+        && supports_dual_src_blend
+        && composite_alpha == vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED
 }
 
 pub(crate) fn compute_swapchain_extent(
@@ -189,6 +216,7 @@ pub(crate) struct VulkanSwapchainPresenter {
     usage: vk::ImageUsageFlags,
     present_mode: vk::PresentModeKHR,
     composite_alpha: vk::CompositeAlphaFlagsKHR,
+    frosted_backdrop: bool,
     active: (u32, u32),
     extent: vk::Extent2D,
     in_modal_loop: bool,
@@ -206,6 +234,7 @@ impl VulkanSwapchainPresenter {
         width: u32,
         height: u32,
         low_lat: bool,
+        frosted_backdrop: bool,
     ) -> Result<Self, RenderError> {
         let formats = unsafe {
             ctx.surface_fn
@@ -224,7 +253,11 @@ impl VulkanSwapchainPresenter {
                 .get_physical_device_surface_capabilities(ctx.physical_device, surface)
         }
         .map_err(surface_err)?;
-        let composite_alpha = choose_composite_alpha(caps.supported_composite_alpha);
+        let composite_alpha = choose_composite_alpha(
+            caps.supported_composite_alpha,
+            frosted_backdrop,
+            ctx.supports_dual_src_blend,
+        );
         let usage = compute_swapchain_usage(caps.supported_usage_flags);
         let active = (width.min(MAX_SURFACE_DIM), height.min(MAX_SURFACE_DIM));
         let mut presenter = Self {
@@ -238,6 +271,7 @@ impl VulkanSwapchainPresenter {
             usage,
             present_mode,
             composite_alpha,
+            frosted_backdrop,
             active,
             extent: vk::Extent2D {
                 width: active.0,
@@ -295,7 +329,11 @@ impl VulkanSwapchainPresenter {
         };
         let min_image_count = compute_min_image_count(&caps);
         let usage = compute_swapchain_usage(caps.supported_usage_flags);
-        let composite_alpha = choose_composite_alpha(caps.supported_composite_alpha);
+        let composite_alpha = choose_composite_alpha(
+            caps.supported_composite_alpha,
+            self.frosted_backdrop,
+            self.ctx.supports_dual_src_blend,
+        );
         let pre_transform = if caps
             .supported_transforms
             .contains(vk::SurfaceTransformFlagsKHR::IDENTITY)
@@ -506,6 +544,14 @@ impl VulkanPresenter for VulkanSwapchainPresenter {
         self.build_swapchain()?;
         self.swapchain_recreate_count += 1;
         Ok(())
+    }
+
+    fn is_translucent(&self) -> bool {
+        presenter_is_translucent(
+            self.frosted_backdrop,
+            self.ctx.supports_dual_src_blend,
+            self.composite_alpha,
+        )
     }
 
     fn swapchain_recreate_count(&self) -> u64 {

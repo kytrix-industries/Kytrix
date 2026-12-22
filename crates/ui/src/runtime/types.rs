@@ -22,6 +22,7 @@ pub struct WindowConfig {
     pub resizable: bool,
     pub borderless_chrome: bool,
     pub dark_mode: bool,
+    pub frosted_backdrop: bool,
 }
 
 impl Default for WindowConfig {
@@ -34,6 +35,7 @@ impl Default for WindowConfig {
             resizable: true,
             borderless_chrome: false,
             dark_mode: true,
+            frosted_backdrop: false,
         }
     }
 }

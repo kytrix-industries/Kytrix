@@ -115,7 +115,12 @@ float3 srgb_to_linear(float3 c) {
     );
 }
 
-float4 fs_backdrop_composite(CompositeOut input) : SV_Target0 {
+struct DualSrcOut {
+    float4 color0 : SV_Target0;
+    float4 color1 : SV_Target1;
+};
+
+DualSrcOut fs_backdrop_composite(CompositeOut input) {
     BackdropUniform bd = load_bd();
     float cov = saturate(0.5 - sd_rounded_rect(input.local_pos, bd.rect.zw * 0.5, bd.radii));
     if (cov <= 0.0001) {
@@ -130,7 +135,11 @@ float4 fs_backdrop_composite(CompositeOut input) : SV_Target0 {
     float4 s = sample_clamped(src_tex, bd, input.screen_uv * bd.uv_scale);
     float n = frac(sin(dot(floor(input.world_pos), float2(12.9898, 78.233))) * 43758.5453) - 0.5;
     float dither = n * (0.6 / 255.0);
-    float3 srgb = saturate(linear_to_srgb(s.rgb) + float3(dither, dither, dither));
-    float3 rgb = srgb_to_linear(srgb);
-    return float4(rgb, 1.0) * mask;
+    float sa = saturate(s.a);
+    float3 srgb = saturate(linear_to_srgb(s.rgb) + float3(dither, dither, dither) * sa);
+    float3 rgb = min(srgb_to_linear(srgb), float3(sa, sa, sa));
+    DualSrcOut out_c;
+    out_c.color0 = float4(rgb, sa) * mask;
+    out_c.color1 = float4(0.0, 0.0, 0.0, mask);
+    return out_c;
 }

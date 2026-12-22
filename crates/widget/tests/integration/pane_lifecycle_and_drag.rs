@@ -19,7 +19,7 @@ use ui::{
     math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, VisualStyle},
-    theme::{PANEL_BACKDROP_BLUR_PX, ThemeConfig, ThemeSignal},
+    theme::{ThemeConfig, ThemeSignal},
     tree::WindowId,
 };
 use widget::{
@@ -2386,10 +2386,11 @@ fn split_pane_two_phase_squeeze_then_fade_scale_and_bare_canvas_gpu_readback() {
     assert!(!h.manager.is_animating(win));
     assert!(h.manager.lifecycle_state().entering_panes.is_empty());
     assert!(h.manager.lifecycle_state().active_splits.is_empty());
-    assert_eq!(
-        win.visual_style(new_node).expect("vis").backdrop_blur.0,
-        PANEL_BACKDROP_BLUR_PX
-    );
+    let new_vis = win.visual_style(new_node).expect("vis");
+    let theme = h.host.current_theme(h.headless.reactive());
+    assert_eq!(new_vis.backdrop_blur.0, 0.0);
+    assert_eq!(new_vis.background, theme.palette.glass_panel);
+    assert_eq!(new_vis.corner_radius.top_left, theme.radius.base);
     let settled_motion = win.node_motion(new_node);
     assert!(settled_motion.is_effective_identity());
     assert!((h.pane_rect(&root).size.width.value() - 598.0).abs() <= 1.5);
@@ -3680,14 +3681,15 @@ proptest! {
         let tree_ids = h.manager.stage().tree().pane_ids();
         prop_assert_eq!(tree_ids.as_slice(), ids.as_slice());
         let hidden_park = h.manager.stage().hidden_park_node();
+        let theme = h.host.current_theme(h.headless.reactive());
         for pid in &ids {
             let node = h.manager.stage().pane_container(pid).expect("container");
             prop_assert_ne!(win.parent(node), Some(hidden_park));
             prop_assert!(win.node_motion(node).is_effective_identity());
-            prop_assert_eq!(
-                win.visual_style(node).expect("vis").backdrop_blur.0,
-                PANEL_BACKDROP_BLUR_PX
-            );
+            let node_vis = win.visual_style(node).expect("vis");
+            prop_assert_eq!(node_vis.backdrop_blur.0, 0.0);
+            prop_assert_eq!(node_vis.background, theme.palette.glass_panel);
+            prop_assert_eq!(node_vis.corner_radius.top_left, theme.radius.base);
         }
 
         let expected = h.manager.stage().tree().compute_pane_rects(

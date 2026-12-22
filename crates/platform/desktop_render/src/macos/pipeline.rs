@@ -28,14 +28,13 @@ pub(crate) const P_CHART_GLOW: usize = 3;
 pub(crate) const P_LAYER: usize = 4;
 pub(crate) const P_KAWASE_DOWN: usize = 5;
 pub(crate) const P_BD_COMP: usize = 6;
-pub(crate) const P_AMBIENT: usize = 7;
-pub(crate) const P_BRAND_LOADER: usize = 8;
+pub(crate) const P_BRAND_LOADER: usize = 7;
 
-pub(crate) const PSO_COUNT: usize = 9;
-pub(crate) const TIER_A_PSOS: [usize; 5] = [P_AMBIENT, P_QUAD, P_TEX, P_KAWASE_DOWN, P_BD_COMP];
+pub(crate) const PSO_COUNT: usize = 8;
+pub(crate) const TIER_A_PSOS: [usize; 4] = [P_QUAD, P_TEX, P_KAWASE_DOWN, P_BD_COMP];
 pub(crate) const TIER_B_PSOS: [usize; 4] = [P_CHART, P_CHART_GLOW, P_LAYER, P_BRAND_LOADER];
 
-const PSO_CACHE_VERSION: u32 = 1;
+const PSO_CACHE_VERSION: u32 = 2;
 
 const COMMON_METAL: &str = include_str!("shaders/common.metal");
 const QUAD_METAL: &str = include_str!("shaders/quad.metal");
@@ -43,25 +42,54 @@ const TEX_METAL: &str = include_str!("shaders/tex.metal");
 const CHART_METAL: &str = include_str!("shaders/chart.metal");
 const CHART_GLOW_METAL: &str = include_str!("shaders/chart_glow.metal");
 const BACKDROP_METAL: &str = include_str!("shaders/backdrop.metal");
-const AMBIENT_METAL: &str = include_str!("shaders/ambient.metal");
 const BRAND_LOADER_METAL: &str = include_str!("shaders/brand_loader.metal");
 
-const PSO_SPECS: [(&str, &str, bool, bool, bool); PSO_COUNT] = [
-    ("vs_quad", "fs_quad", false, true, true),
-    ("vs_tex", "fs_tex", false, true, true),
-    ("vs_chart", "fs_chart", true, true, false),
-    ("vs_chart_glow", "fs_chart_glow", false, true, false),
-    ("vs_fullscreen", "fs_layer", false, true, true),
-    ("vs_fullscreen", "fs_kawase_down", false, false, true),
+#[derive(Clone, Copy)]
+enum BlendKind {
+    Opaque,
+    PremulOver,
+    DualSourceReplace,
+}
+
+const PSO_SPECS: [(&str, &str, bool, BlendKind, bool); PSO_COUNT] = [
+    ("vs_quad", "fs_quad", false, BlendKind::PremulOver, true),
+    ("vs_tex", "fs_tex", false, BlendKind::PremulOver, true),
+    ("vs_chart", "fs_chart", true, BlendKind::PremulOver, false),
+    (
+        "vs_chart_glow",
+        "fs_chart_glow",
+        false,
+        BlendKind::PremulOver,
+        false,
+    ),
+    (
+        "vs_fullscreen",
+        "fs_layer",
+        false,
+        BlendKind::PremulOver,
+        true,
+    ),
+    (
+        "vs_fullscreen",
+        "fs_kawase_down",
+        false,
+        BlendKind::Opaque,
+        true,
+    ),
     (
         "vs_backdrop_composite",
         "fs_backdrop_composite",
         false,
-        true,
+        BlendKind::DualSourceReplace,
         true,
     ),
-    ("vs_ambient", "fs_ambient", false, false, true),
-    ("vs_brand_loader", "fs_brand_loader", false, true, false),
+    (
+        "vs_brand_loader",
+        "fs_brand_loader",
+        false,
+        BlendKind::PremulOver,
+        false,
+    ),
 ];
 
 const PSO_LABELS: [&str; PSO_COUNT] = [
@@ -72,7 +100,6 @@ const PSO_LABELS: [&str; PSO_COUNT] = [
     "kytrix_layer",
     "kytrix_kawase_down",
     "kytrix_bd_comp",
-    "kytrix_ambient",
     "kytrix_brand_loader",
 ];
 
@@ -205,16 +232,9 @@ impl Drop for PsoBank {
 
 pub(crate) fn tier_a_source() -> String {
     let mut out = String::with_capacity(
-        COMMON_METAL.len()
-            + AMBIENT_METAL.len()
-            + QUAD_METAL.len()
-            + TEX_METAL.len()
-            + BACKDROP_METAL.len()
-            + 8,
+        COMMON_METAL.len() + QUAD_METAL.len() + TEX_METAL.len() + BACKDROP_METAL.len() + 8,
     );
     out.push_str(COMMON_METAL);
-    out.push('\n');
-    out.push_str(AMBIENT_METAL);
     out.push('\n');
     out.push_str(QUAD_METAL);
     out.push('\n');
@@ -262,7 +282,6 @@ pub(crate) fn compute_pso_cache_digest(gpu_name: &str, arch: &str, os_build: &st
         CHART_METAL,
         CHART_GLOW_METAL,
         BACKDROP_METAL,
-        AMBIENT_METAL,
         BRAND_LOADER_METAL,
     ] {
         hasher.update((src.len() as u64).to_le_bytes());
@@ -379,7 +398,7 @@ pub(crate) fn build_pipeline_descriptor(
     lib_b: Option<&ProtocolObject<dyn MTLLibrary>>,
     archive: Option<&ProtocolObject<dyn MTLBinaryArchive>>,
 ) -> Result<Retained<MTLRenderPipelineDescriptor>, RenderError> {
-    let (vs_name, fs_name, has_vb, premul, in_lib_a) = PSO_SPECS[idx];
+    let (vs_name, fs_name, has_vb, blend, in_lib_a) = PSO_SPECS[idx];
     let lib = if in_lib_a {
         lib_a
     } else {
@@ -403,16 +422,28 @@ pub(crate) fn build_pipeline_descriptor(
     let ca = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
     ca.setPixelFormat(MTLPixelFormat::BGRA8Unorm_sRGB);
     ca.setWriteMask(MTLColorWriteMask::All);
-    if premul {
-        ca.setBlendingEnabled(true);
-        ca.setSourceRGBBlendFactor(MTLBlendFactor::One);
-        ca.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-        ca.setRgbBlendOperation(MTLBlendOperation::Add);
-        ca.setSourceAlphaBlendFactor(MTLBlendFactor::One);
-        ca.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-        ca.setAlphaBlendOperation(MTLBlendOperation::Add);
-    } else {
-        ca.setBlendingEnabled(false);
+    match blend {
+        BlendKind::Opaque => {
+            ca.setBlendingEnabled(false);
+        }
+        BlendKind::PremulOver => {
+            ca.setBlendingEnabled(true);
+            ca.setSourceRGBBlendFactor(MTLBlendFactor::One);
+            ca.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+            ca.setRgbBlendOperation(MTLBlendOperation::Add);
+            ca.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+            ca.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+            ca.setAlphaBlendOperation(MTLBlendOperation::Add);
+        }
+        BlendKind::DualSourceReplace => {
+            ca.setBlendingEnabled(true);
+            ca.setSourceRGBBlendFactor(MTLBlendFactor::One);
+            ca.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSource1Alpha);
+            ca.setRgbBlendOperation(MTLBlendOperation::Add);
+            ca.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+            ca.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSource1Alpha);
+            ca.setAlphaBlendOperation(MTLBlendOperation::Add);
+        }
     }
     if let Some(arch) = archive {
         let arr = NSArray::from_slice(&[arch]);
@@ -659,5 +690,5 @@ pub(crate) fn create_all_pipelines_with(
         created.push(create_pso(&desc)?);
     }
     let mut iter = created.into_iter();
-    Ok(std::array::from_fn(|_| iter.next().expect("9 metal psos")))
+    Ok(std::array::from_fn(|_| iter.next().expect("8 metal psos")))
 }

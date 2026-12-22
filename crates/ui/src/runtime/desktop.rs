@@ -168,6 +168,7 @@ impl DesktopApp {
             host.uses_macos_chrome(),
             host.macos_traffic_light_inset(),
         );
+        let initial_frosted = config.frosted_backdrop && host.backdrop_blur_available();
 
         {
             let (window, reactive) = app.window_and_reactive_mut(win_id).expect("desktop window");
@@ -175,17 +176,28 @@ impl DesktopApp {
             window
                 .pacer_mut()
                 .set_refresh_rate_hz(host.refresh_rate_hz());
+            window.set_frosted_backdrop_active(initial_frosted);
             delegate.mount(window, reactive, &rt_ctx);
         }
 
         let start = Instant::now();
-        let prepared_first = app.prepare_first_frame(win_id, 0.0);
+        let mut prepared_first = app.prepare_first_frame(win_id, 0.0);
         let mut renderer = make_renderer(initial_size, initial_scale)?;
+        let effective_frosted = config.frosted_backdrop
+            && host.backdrop_blur_available()
+            && renderer.as_ref().supports_translucent_surface();
+        if effective_frosted != initial_frosted {
+            if let Some(window) = app.window_mut(win_id) {
+                window.set_frosted_backdrop_active(effective_frosted);
+            }
+            prepared_first = app.prepare_first_frame(win_id, 0.0);
+        }
         let mut state = DesktopRunState {
             app: &mut app,
             win_id,
             renderer: &mut renderer,
             delegate,
+            frosted_backdrop_requested: config.frosted_backdrop,
             start,
             trim_settle_delay,
             prepared_first,
@@ -274,6 +286,7 @@ struct DesktopRunState<'a, 'b> {
     win_id: WindowId,
     renderer: &'a mut ActiveRenderer<'b>,
     delegate: &'a mut dyn WindowDelegate,
+    frosted_backdrop_requested: bool,
     start: Instant,
     trim_settle_delay: Duration,
     prepared_first: Option<PreparedFirstFrame>,
@@ -314,6 +327,7 @@ impl DesktopRunState<'_, '_> {
         let host_size = host.size();
         let host_hz = host.refresh_rate_hz();
         let (final_geom, final_scale_event, final_resize_event) = {
+            let supports_translucent = self.renderer.as_ref().supports_translucent_surface();
             let (window, reactive) = self
                 .app
                 .window_and_reactive_mut(self.win_id)
@@ -336,6 +350,12 @@ impl DesktopRunState<'_, '_> {
                         if let Some((rs, _)) = final_resize_event {
                             final_resize_event = Some((rs, *scale));
                         }
+                    }
+                    InputKind::BackdropBlurAvailabilityChanged(avail) => {
+                        let effective =
+                            self.frosted_backdrop_requested && *avail && supports_translucent;
+                        window.set_frosted_backdrop_active(effective);
+                        let _ = self.delegate.handle_input(window, reactive, input);
                     }
                     InputKind::CloseRequested => {
                         close_from_input = true;

@@ -47,7 +47,7 @@ use crate::{
             resolve_cap_height,
         },
     },
-    theme::{Theme, ThemeConfig, blend_over, blend_presets, circadian_preset, wcag_contrast_ratio},
+    theme::{CANVAS_FROSTED_ALPHA, Theme, ThemeConfig, blend_over, wcag_contrast_ratio},
     tooltip::{
         TooltipContent, apply_visible_tooltip_content, dismiss_tooltip, mount_tooltip_nodes,
         refresh_active_tooltip, resolve_tooltip_content, sync_tooltip_style_change, tick_tooltip,
@@ -127,31 +127,41 @@ fn build_minimal_ttf() -> Vec<u8> {
 }
 
 #[test]
-fn color_math_and_theme_circadian_and_contrast() {
+fn color_math_and_theme_frosted_and_contrast() {
     assert_eq!(pow_u32(2.0, 0), 1.0);
     assert_eq!(pow_u32(2.0, 3), 8.0);
     assert_eq!(nth_root(0.0, 5), 0.0);
     assert!((nth_root(32.0, 5) - 2.0).abs() < 1e-4);
 
-    let p_a = circadian_preset(0x4ABFFE, 0.21, 0.17, 1.25, [200, 228, 255], 16);
-    let p_b = circadian_preset(0xFE983B, 0.19, 0.16, 1.25, [255, 214, 176], 15);
-    let b_lo = blend_presets(p_a, p_b, -0.5);
-    let b_mid = blend_presets(p_a, p_b, 0.5);
-    let b_hi = blend_presets(p_a, p_b, 1.5);
-    assert_eq!(b_lo.spot_color, p_a.spot_color);
-    assert_eq!(b_hi.spot_color, p_b.spot_color);
-    assert!(b_mid.core_intensity >= 0.0);
-
+    assert_eq!(CANVAS_FROSTED_ALPHA, 0.64);
     let theme = Theme::from_config(ThemeConfig::default());
-    for minute in [
-        12.0 * 60.0,
-        17.0 * 60.0 + 50.0,
-        18.0 * 60.0 + 10.0,
-        23.0 * 60.0,
-    ] {
-        let backdrop = theme.circadian_backdrop(minute);
-        assert!(backdrop.spotlight.core_intensity >= 0.0);
-    }
+    assert_eq!(theme.palette.canvas_frosted, Color::rgba8(22, 22, 26, 163));
+    assert_eq!(
+        theme.resolved_canvas_color(true),
+        theme.palette.canvas_frosted
+    );
+    assert_eq!(theme.resolved_canvas_color(false), theme.palette.canvas);
+    assert_eq!(
+        theme.surface_visual(crate::theme::SurfaceRole::Canvas),
+        VisualStyle::default()
+    );
+    let gp = theme.surface_visual(crate::theme::SurfaceRole::GlassPanel);
+    assert_eq!(gp.backdrop_blur.0, 0.0);
+    assert_eq!(gp.background, theme.palette.glass_panel);
+    assert_eq!(
+        theme
+            .overlay_surface_visual(crate::theme::OverlaySurfaceRole::GlassFloating)
+            .backdrop_blur
+            .0,
+        32.0
+    );
+    assert_eq!(
+        theme
+            .overlay_surface_visual(crate::theme::OverlaySurfaceRole::GlassModal)
+            .backdrop_blur
+            .0,
+        36.0
+    );
 
     assert!(wcag_contrast_ratio(Color::WHITE, Color::BLACK) > 15.0);
     assert_eq!(blend_over(Color::WHITE, Color::BLACK), Color::WHITE);

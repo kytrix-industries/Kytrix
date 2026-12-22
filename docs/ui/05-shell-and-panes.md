@@ -2,7 +2,7 @@
 
 ## 1. Desktop Application Shell (`crates/kytrix`)
 
-The desktop shell sits directly on `SurfaceRole::Canvas` (`#16161A` + `Theme::circadian_backdrop`) with transparent `TitleBar` (`40px`) and `StatusBar` (`24px`) bars (`VisualStyle::default()`, zero fill, blur, or hairline border):
+The desktop shell sits directly on `SurfaceRole::Canvas` (hardware clear color resolved via `Theme::resolved_canvas_color(window.frosted_backdrop_active())`: `canvas_frosted` `#16161A @ 0.64` over OS behind-window blur, or opaque `canvas` `#16161A` fallback) with transparent `TitleBar` (`40px`) and `StatusBar` (`24px`) bars (`VisualStyle::default()`, zero fill, blur, or hairline border):
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
@@ -76,7 +76,7 @@ The desktop shell sits directly on `SurfaceRole::Canvas` (`#16161A` + `Theme::ci
 
 ### 2.1 Standard Pane Anatomy
 
-Each docked pane renders inside borderless `SurfaceRole::GlassPanel` (`rgba(34, 34, 42, 0.78)`, `20px` blur, `0px` outer border, `radius.base 4px`; active drag/drop highlights preserve `accent_border`), using `ui::controls::pane::{PaneHeader, PaneToolbar, PaneFooter}`:
+Each docked pane renders inside borderless `SurfaceRole::GlassPanel` (`rgba(34, 34, 42, 0.78)`, `0px` in-app Kawase blur over OS native `28px` behind-window blur, `0px` outer border, `radius.base 4px`; active drag/drop highlights preserve `accent_border`), using `ui::controls::pane::{PaneHeader, PaneToolbar, PaneFooter}`:
 
 | Slot | Component | Height Token | Control Size | Purpose |
 | --- | --- | --- | --- | --- |

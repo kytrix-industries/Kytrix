@@ -15,7 +15,7 @@ use ui::{
     kit::{
         context::UiContext,
         icon::{Icon, IconName},
-        surface::CanvasRoot,
+        surface::{CanvasRoot, GlassPanel},
     },
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     resources::{DecodedImage, ResourceManager},
@@ -1247,4 +1247,85 @@ fn slider_drag_zero_layout_and_zero_node_churn_invariant() {
     assert_eq!(max_live_churn, 0, "slider_drag_live_node_churn");
     assert!(changes.get() >= 10);
     assert_eq!(commits.get(), 1);
+}
+
+#[test]
+fn frosted_workspace_zero_kawase_and_partial_scissor_invariants() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "inv-frosted-workspace",
+            LogicalSize::new(px(1280.0), px(720.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("frosted win");
+    let quote_node = {
+        let w = headless.window_mut(win).expect("w");
+        w.set_frosted_backdrop_active(true);
+        let mut ctx = UiContext::new(w, Theme::dark());
+        assert_eq!(ctx.window.clear_color(), ctx.theme.palette.canvas_frosted);
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().row().gap(px(8.0), px(8.0)));
+        let mut quote = root;
+        for p_idx in 0..4 {
+            let panel = GlassPanel::new()
+                .layout(
+                    LayoutStyle::default()
+                        .column()
+                        .width(px(300.0))
+                        .height(px(640.0))
+                        .gap(px(0.0), px(4.0)),
+                )
+                .mount(&mut ctx, root);
+            for r in 0..10 {
+                let row = ctx.mount_box(
+                    panel,
+                    LayoutStyle::default()
+                        .row()
+                        .width(px(280.0))
+                        .height(px(22.0)),
+                    VisualStyle::default(),
+                );
+                let txt = ctx.mount_text(
+                    row,
+                    "BTC-USDT 98,432.50",
+                    TextRole::Numeric,
+                    ctx.theme.palette.text_primary,
+                    LayoutStyle::default().width(px(200.0)).height(px(20.0)),
+                );
+                if p_idx == 0 && r == 0 {
+                    quote = txt;
+                }
+            }
+        }
+        quote
+    };
+    let _ = headless.step_window(win, 16.0).expect("frosted init");
+    assert_eq!(
+        headless
+            .inspect_scene(win)
+            .expect("frosted scene")
+            .backdrop_blur_count,
+        0
+    );
+    assert_eq!(headless.kawase_pass_count(win), 0);
+
+    let tel_before = headless.gpu_telemetry(win).unwrap_or_default();
+    for tick in 1..=8u64 {
+        let _ = headless.window_mut(win).expect("w").set_text_paint_only(
+            quote_node,
+            format!("BTC-USDT {:.2}", 98_400.0 + (tick % 97) as f64),
+        );
+        let out = headless.step_window(win, 16.0).expect("frosted tick");
+        assert!(!out.did_layout);
+    }
+    let tel_after = headless.gpu_telemetry(win).unwrap_or_default();
+    assert_eq!(
+        headless
+            .inspect_scene(win)
+            .expect("frosted scene")
+            .backdrop_blur_count,
+        0
+    );
+    assert_eq!(headless.kawase_pass_count(win), 0);
+    assert!(tel_after.partial_scissor_frames > tel_before.partial_scissor_frames);
 }

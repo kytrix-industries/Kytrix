@@ -18,11 +18,13 @@ use crate::{
     color::Color,
     error::{PlatformError, RenderError},
     event::{EditorImeSnapshot, InputKind, KeyCode, KeyState, Modifiers},
-    headless::{HeadlessApp, HeadlessBackend, HostIsolationGuard, RenderStats, RgbaImage},
+    headless::{
+        HeadlessApp, HeadlessBackend, HeadlessRenderer, HostIsolationGuard, RenderStats, RgbaImage,
+    },
     kit::{
         context::UiContext,
         icon::{Icon, IconName},
-        surface::CanvasRoot,
+        surface::{CanvasRoot, GlassPanel},
     },
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     platform::{
@@ -30,7 +32,7 @@ use crate::{
         types::{ChromeLayout, Clipboard, PlatformHost},
     },
     reactive::ReactiveRuntime,
-    render::types::{RenderDamage, RendererBackend},
+    render::types::{BackendMode, RenderDamage, RendererBackend},
     runtime::{
         desktop::DesktopApp,
         types::{
@@ -333,6 +335,7 @@ fn desktop_app_host_commands_modal_steps_and_timer_wake() {
         modal_steps: 0,
     };
     assert!(!host.is_in_modal_loop());
+    assert!(!host.backdrop_blur_available());
     assert!(host.pending_geometry().is_none());
     host.hold_before_input_sample(1.0, false);
     host.reveal_after_first_present();
@@ -340,6 +343,7 @@ fn desktop_app_host_commands_modal_steps_and_timer_wake() {
 
     let mut r = OkMockRenderer;
     assert!(!r.will_reconfigure_on_resize(1, 1));
+    assert!(!r.supports_translucent_surface());
     assert_eq!(r.backend_name(), "mock");
     assert_eq!(r.completed_fence(), 1);
     r.set_frame_damage(RenderDamage::Full);
@@ -1243,6 +1247,7 @@ fn deferred_renderer_startup_order_early_close_minimized_and_errors() {
         resizable: true,
         borderless_chrome: true,
         dark_mode: true,
+        frosted_backdrop: false,
     };
     let events = Rc::new(RefCell::new(Vec::new()));
     let hold_flags = Rc::new(RefCell::new(Vec::new()));
@@ -1487,6 +1492,228 @@ fn deferred_renderer_startup_order_early_close_minimized_and_errors() {
 }
 
 #[test]
+fn desktop_app_frosted_backdrop_reconciliation_and_runtime_toggle() {
+    let _isolation = HostIsolationGuard::enter();
+
+    struct FrostedHost {
+        disp: Dispatcher,
+        blur_available: bool,
+        batches: VecDeque<Vec<InputKind>>,
+    }
+    impl PlatformHost for FrostedHost {
+        fn size(&self) -> LogicalSize {
+            LogicalSize::new(px(400.0), px(300.0))
+        }
+        fn scale_factor(&self) -> ScaleFactor {
+            ScaleFactor::ONE
+        }
+        fn refresh_rate_hz(&self) -> f64 {
+            60.0
+        }
+        fn is_maximized(&self) -> bool {
+            false
+        }
+        fn is_minimized(&self) -> bool {
+            false
+        }
+        fn close_requested(&self) -> bool {
+            false
+        }
+        fn uses_macos_chrome(&self) -> bool {
+            false
+        }
+        fn backdrop_blur_available(&self) -> bool {
+            self.blur_available
+        }
+        fn dispatcher(&self) -> Dispatcher {
+            self.disp.clone()
+        }
+        fn take_clipboard(&mut self) -> Box<dyn Clipboard> {
+            Box::new(String::new())
+        }
+        fn set_clipboard_text(&mut self, _: &str) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn open_external_url(&mut self, _: &str) {}
+        fn set_title(&mut self, _: &str) {}
+        fn set_dark_mode(&mut self, _: bool) {}
+        fn set_cursor(&mut self, _: Cursor) {}
+        fn set_chrome_layout(&mut self, _: ChromeLayout) {}
+        fn sync_ime_state(&mut self, _: Option<&EditorImeSnapshot>) {}
+        fn sync_a11y(&mut self, _: &mut Window) {}
+        fn drain_inputs(&mut self) -> Vec<InputKind> {
+            self.batches.pop_front().unwrap_or_default()
+        }
+        fn drain_a11y_actions(&mut self) -> Vec<ActionRequest> {
+            Vec::new()
+        }
+        fn pump(&mut self) -> bool {
+            !self.batches.is_empty()
+        }
+        fn minimize(&mut self) {}
+        fn toggle_maximize(&mut self) {}
+        fn close(&mut self) {}
+        fn wait_for_next_frame(&mut self, _: bool, _: f64) {}
+    }
+
+    struct FrostedRenderer {
+        translucent: bool,
+        clear_colors: Rc<RefCell<Vec<Color>>>,
+    }
+    impl RendererBackend for FrostedRenderer {
+        fn backend_name(&self) -> &'static str {
+            "FrostedMock"
+        }
+        fn supports_translucent_surface(&self) -> bool {
+            self.translucent
+        }
+        fn completed_fence(&self) -> u64 {
+            1
+        }
+        fn render_frame(
+            &mut self,
+            dl: &DisplayList,
+            _: &MotionTable,
+            _: &mut GlyphAtlas,
+        ) -> Result<RenderStats, RenderError> {
+            self.clear_colors.borrow_mut().push(dl.clear_color);
+            Ok(RenderStats {
+                backend_name: "FrostedMock",
+                draw_calls: 1,
+                ..Default::default()
+            })
+        }
+        fn readback(&mut self) -> Result<RgbaImage, RenderError> {
+            Err(RenderError::NoAdapter)
+        }
+    }
+
+    struct FrostedDelegate {
+        theme: Arc<Theme>,
+        mount_frosted: Vec<bool>,
+        tick_clears: Vec<(bool, Color)>,
+    }
+    impl WindowDelegate for FrostedDelegate {
+        fn mount(&mut self, window: &mut Window, _: &mut ReactiveRuntime, _: &RuntimeContext) {
+            self.mount_frosted.push(window.frosted_backdrop_active());
+            let mut ctx = UiContext::new(window, Arc::clone(&self.theme));
+            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            GlassPanel::new().mount(&mut ctx, root);
+        }
+        fn handle_input(&mut self, _: &mut Window, _: &mut ReactiveRuntime, _: &InputKind) -> bool {
+            false
+        }
+        fn tick(&mut self, window: &mut Window, _: &mut ReactiveRuntime, _: f64) -> bool {
+            self.tick_clears
+                .push((window.frosted_backdrop_active(), window.clear_color()));
+            false
+        }
+        fn chrome_regions(&self, _: &Window) -> ChromeRegions {
+            ChromeRegions::default()
+        }
+        fn current_cursor(&self) -> Cursor {
+            Cursor::Default
+        }
+        fn set_maximized(&mut self, _: bool) {}
+        fn drain_host_commands(&mut self) -> Vec<HostCommand> {
+            Vec::new()
+        }
+        fn shutdown(&mut self) {}
+    }
+
+    let theme = Theme::dark();
+    let cfg = WindowConfig {
+        frosted_backdrop: true,
+        ..WindowConfig::default()
+    };
+
+    let mut host_ok = FrostedHost {
+        disp: Dispatcher::new(),
+        blur_available: true,
+        batches: VecDeque::from([
+            vec![InputKind::WindowFocusChanged { focused: false }],
+            vec![InputKind::BackdropBlurAvailabilityChanged(false)],
+            vec![InputKind::BackdropBlurAvailabilityChanged(true)],
+            vec![InputKind::CloseRequested],
+        ]),
+    };
+    let clears_ok = Rc::new(RefCell::new(Vec::new()));
+    let mut del_ok = FrostedDelegate {
+        theme: Arc::clone(&theme),
+        mount_frosted: Vec::new(),
+        tick_clears: Vec::new(),
+    };
+    let clears_ok_mk = Rc::clone(&clears_ok);
+    DesktopApp::run_with_deferred_renderer(
+        &mut host_ok,
+        &mut |_, _| {
+            Ok(FrostedRenderer {
+                translucent: true,
+                clear_colors: Rc::clone(&clears_ok_mk),
+            })
+        },
+        &cfg,
+        &mut del_ok,
+    )
+    .expect("frosted ok run");
+    assert_eq!(del_ok.mount_frosted, vec![true]);
+    assert_eq!(
+        del_ok.tick_clears,
+        vec![
+            (true, theme.palette.canvas_frosted),
+            (false, theme.palette.canvas),
+            (true, theme.palette.canvas_frosted),
+        ]
+    );
+    assert_eq!(
+        *clears_ok.borrow(),
+        vec![
+            theme.palette.canvas_frosted,
+            theme.palette.canvas,
+            theme.palette.canvas_frosted,
+        ]
+    );
+
+    let mut host_downgrade = FrostedHost {
+        disp: Dispatcher::new(),
+        blur_available: true,
+        batches: VecDeque::from([
+            vec![],
+            vec![InputKind::BackdropBlurAvailabilityChanged(true)],
+            vec![InputKind::CloseRequested],
+        ]),
+    };
+    let clears_dg = Rc::new(RefCell::new(Vec::new()));
+    let mut del_dg = FrostedDelegate {
+        theme: Arc::clone(&theme),
+        mount_frosted: Vec::new(),
+        tick_clears: Vec::new(),
+    };
+    let clears_dg_mk = Rc::clone(&clears_dg);
+    DesktopApp::run_with_deferred_renderer(
+        &mut host_downgrade,
+        &mut |_, _| {
+            Ok(FrostedRenderer {
+                translucent: false,
+                clear_colors: Rc::clone(&clears_dg_mk),
+            })
+        },
+        &cfg,
+        &mut del_dg,
+    )
+    .expect("frosted downgrade run");
+    assert_eq!(del_dg.mount_frosted, vec![true]);
+    assert_eq!(
+        del_dg.tick_clears,
+        vec![(false, theme.palette.canvas), (false, theme.palette.canvas)]
+    );
+    assert_eq!(clears_dg.borrow()[0], theme.palette.canvas);
+
+    let sw = HeadlessRenderer::new_headless(64, 64, BackendMode::Software).expect("sw");
+    assert!(!sw.supports_translucent_surface());
+}
+
+#[test]
 fn startup_targeted_fonts_icon_atlas_and_30_icon_batching() {
     let mut shaper = TextShaper::new();
     let style_sans = TextStyle::default();
@@ -1641,11 +1868,13 @@ fn platform_convert_cursor_assets_fonts_and_native_host_coverage() {
 
     let wcfg = WindowConfig {
         max_size: Some(LogicalSize::new(px(1600.0), px(900.0))),
+        frosted_backdrop: true,
         ..WindowConfig::default()
     };
     let pcfg = window_config_to_platform(&wcfg);
     assert_eq!(pcfg.title, wcfg.title);
     assert_eq!(pcfg.max_size, Some(SizeF::new(1600.0, 900.0)));
+    assert!(pcfg.frosted_backdrop);
 
     let pt = PointF::new(4.0, 5.0);
     let lp = LogicalPoint::new(px(4.0), px(5.0));
@@ -1754,6 +1983,14 @@ fn platform_convert_cursor_assets_fonts_and_native_host_coverage() {
         (
             WindowEvent::AppearanceChanged(Appearance::Dark),
             InputKind::AppearanceChanged(Appearance::Dark),
+        ),
+        (
+            WindowEvent::BackdropBlurAvailabilityChanged(true),
+            InputKind::BackdropBlurAvailabilityChanged(true),
+        ),
+        (
+            WindowEvent::BackdropBlurAvailabilityChanged(false),
+            InputKind::BackdropBlurAvailabilityChanged(false),
         ),
         (WindowEvent::CloseRequested, InputKind::CloseRequested),
     ] {
@@ -1949,6 +2186,7 @@ fn platform_convert_cursor_assets_fonts_and_native_host_coverage() {
         let mut bridge = crate::platform::native_host::Win32HostBridge::connect(&pcfg, false)
             .expect("win32 host bridge");
         assert!(!bridge.uses_macos_chrome());
+        let _ = bridge.backdrop_blur_available();
         assert_eq!(bridge.macos_traffic_light_inset(), 0.0);
         assert!(bridge.refresh_rate_hz() >= 24.0);
         assert!(!bridge.is_maximized());

@@ -21,7 +21,8 @@ layout(location = 0) in vec2 v_local_pos;
 layout(location = 1) in vec2 v_world_pos;
 layout(location = 2) in vec2 v_screen_uv;
 
-layout(location = 0) out vec4 frag_color;
+layout(location = 0, index = 0) out vec4 frag_color;
+layout(location = 0, index = 1) out vec4 frag_mask;
 
 float linear_to_srgb_ch(float c) {
     float x = clamp(c, 0.0, 1.0);
@@ -69,7 +70,9 @@ void main() {
     vec4 s = textureLod(src_tex, uv, 0.0);
     float n = fract(sin(dot(floor(v_world_pos), vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
     float dither = n * (0.6 / 255.0);
-    vec3 srgb = clamp(linear_to_srgb(s.rgb) + vec3(dither), vec3(0.0), vec3(1.0));
-    vec3 rgb = srgb_to_linear(srgb);
-    frag_color = vec4(rgb, 1.0) * mask;
+    float sa = clamp(s.a, 0.0, 1.0);
+    vec3 srgb = clamp(linear_to_srgb(s.rgb) + vec3(dither) * sa, vec3(0.0), vec3(1.0));
+    vec3 rgb = min(srgb_to_linear(srgb), vec3(sa));
+    frag_color = vec4(rgb, sa) * mask;
+    frag_mask = vec4(0.0, 0.0, 0.0, mask);
 }

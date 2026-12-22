@@ -125,8 +125,8 @@ impl WindowDelegate for KytrixDelegate {
     }
 }
 
-pub fn run_desktop_app(services: ShellServices) -> Result<(), EngineError> {
-    let config = WindowConfig {
+pub fn desktop_window_config() -> WindowConfig {
+    WindowConfig {
         title: String::from("Kytrix"),
         size: LogicalSize::new(px(1280.0), px(860.0)),
         min_size: Some(LogicalSize::new(px(800.0), px(600.0))),
@@ -134,9 +134,13 @@ pub fn run_desktop_app(services: ShellServices) -> Result<(), EngineError> {
         resizable: true,
         borderless_chrome: true,
         dark_mode: true,
-    };
+        frosted_backdrop: true,
+    }
+}
+
+pub fn run_desktop_app(services: ShellServices) -> Result<(), EngineError> {
     DesktopApp::run(
-        config,
+        desktop_window_config(),
         KytrixDelegate {
             services: Some(services),
             shell: None,

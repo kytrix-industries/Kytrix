@@ -4,6 +4,7 @@ use windows::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
         UI::{
+            Controls::MARGINS,
             HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
             Shell::*,
             WindowsAndMessaging::*,
@@ -34,9 +35,25 @@ fn set_dwm_attr<T>(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, val: &T) {
     }
 }
 
-pub fn configure_borderless_frame(hwnd: HWND, dark_mode: bool) {
+pub fn configure_borderless_frame(hwnd: HWND, dark_mode: bool, frosted_backdrop: bool) {
     set_dwm_attr(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND);
     apply_immersive_dark_mode(hwnd, dark_mode);
+    if frosted_backdrop {
+        configure_frosted_dwm(hwnd);
+    }
+}
+
+pub fn configure_frosted_dwm(hwnd: HWND) {
+    set_dwm_attr(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &BOOL::from(true));
+    let margins = MARGINS {
+        cxLeftWidth: -1,
+        cxRightWidth: -1,
+        cyTopHeight: -1,
+        cyBottomHeight: -1,
+    };
+    unsafe {
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+    }
 }
 
 pub fn apply_immersive_dark_mode(hwnd: HWND, dark_mode: bool) {

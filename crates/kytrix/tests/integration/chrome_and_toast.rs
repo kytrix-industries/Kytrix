@@ -2,11 +2,10 @@ use std::sync::{Arc, atomic::Ordering};
 
 use config::schema::{AppConfig, MAX_PINNED_MARKETS, NamedProxyConfig, ProxyProtocol};
 use i18n::locale::Locale;
-use jiff::{Timestamp, tz::TimeZone};
+use jiff::Timestamp;
 use kytrix::{
-    app::shell::WORKSPACE_INSET_X_PX,
+    app::{desktop::desktop_window_config, shell::WORKSPACE_INSET_X_PX},
     chrome::{
-        backdrop::{FROST_EDGE_HEIGHT_PX, evaluate_circadian_backdrop},
         sessions_popover::SESSIONS_POPOVER_WIDTH,
         statusbar::{STATUSBAR_HEIGHT, STATUSBAR_INSET_X_PX},
         titlebar::{TITLEBAR_HEIGHT, TITLEBAR_INSET_X_PX, TITLEBAR_TRIGGER_HEIGHT},
@@ -22,10 +21,11 @@ use smol_str::SmolStr;
 use ui::{
     app::Window,
     color::Color,
-    event::{KeyCode, Modifiers},
+    event::{InputKind, KeyCode, Modifiers},
     kit::icon::IconName,
     math::{LogicalPoint, px},
     style::{Clip, FontFamilyRole},
+    theme::{CANVAS_FROSTED_ALPHA, FLOATING_BACKDROP_BLUR_PX, MODAL_BACKDROP_BLUR_PX},
     tree::{FocusPolicy, NodeId},
 };
 
@@ -859,55 +859,35 @@ fn market_calendar_statusbar_pinned_chips_and_sessions_popover() {
 }
 
 #[test]
-fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
-    let tz = TimeZone::UTC;
-    let theme = ui::theme::Theme::from_config(ui::theme::ThemeConfig::default());
+fn frosted_backdrop_shell_and_zero_idle_wakeup_invariants() {
+    assert!(desktop_window_config().frosted_backdrop);
+    assert!(!ui::runtime::types::WindowConfig::default().frosted_backdrop);
+
     let ts_at = |iso: &str| iso.parse::<Timestamp>().expect("timestamp");
-
-    let night = evaluate_circadian_backdrop(ts_at("2026-06-15T03:00:00Z"), &tz, &theme);
-    let pre_day = evaluate_circadian_backdrop(ts_at("2026-06-15T08:45:00Z"), &tz, &theme);
-    let mid_day = evaluate_circadian_backdrop(ts_at("2026-06-15T09:00:00Z"), &tz, &theme);
-    let post_day = evaluate_circadian_backdrop(ts_at("2026-06-15T09:15:00Z"), &tz, &theme);
-    let day_a = evaluate_circadian_backdrop(ts_at("2026-06-15T13:00:00Z"), &tz, &theme);
-    let day_b = evaluate_circadian_backdrop(ts_at("2026-06-15T15:00:00Z"), &tz, &theme);
-    let pre_eve = evaluate_circadian_backdrop(ts_at("2026-06-15T17:45:00Z"), &tz, &theme);
-    let mid_eve = evaluate_circadian_backdrop(ts_at("2026-06-15T18:00:00Z"), &tz, &theme);
-    let eve = evaluate_circadian_backdrop(ts_at("2026-06-15T21:00:00Z"), &tz, &theme);
-    let pre_mid = evaluate_circadian_backdrop(ts_at("2026-06-15T23:45:00Z"), &tz, &theme);
-    let at_mid = evaluate_circadian_backdrop(ts_at("2026-06-16T00:00:00Z"), &tz, &theme);
-    let post_mid = evaluate_circadian_backdrop(ts_at("2026-06-16T00:15:00Z"), &tz, &theme);
-
-    assert_eq!(day_a, day_b);
-    assert_eq!(day_a, post_day);
-    assert_eq!(day_a, pre_eve);
-    assert_eq!(night, pre_day);
-    assert_eq!(night, post_mid);
-    assert_eq!(eve, pre_mid);
-    assert_eq!(day_a.frost.top_height, px(FROST_EDGE_HEIGHT_PX));
-    assert_eq!(day_a.frost.bottom_height, px(FROST_EDGE_HEIGHT_PX));
-    assert!(night.spotlight.core_intensity < day_a.spotlight.core_intensity);
-    assert!(
-        mid_day.spotlight.core_intensity > pre_day.spotlight.core_intensity
-            && mid_day.spotlight.core_intensity < post_day.spotlight.core_intensity
-    );
-    assert!(
-        at_mid.spotlight.core_intensity < pre_mid.spotlight.core_intensity
-            && at_mid.spotlight.core_intensity > post_mid.spotlight.core_intensity
-    );
-    let day_rgb = day_a.spotlight.color.to_srgb_u8();
-    let eve_rgb = eve.spotlight.color.to_srgb_u8();
-    let mid_eve_rgb = mid_eve.spotlight.color.to_srgb_u8();
-    assert!(day_rgb[2] > day_rgb[0] + 100);
-    assert!(eve_rgb[0] > eve_rgb[2] + 100);
-    assert!(mid_eve_rgb[0] > day_rgb[0] && mid_eve_rgb[0] < eve_rgb[0]);
-
     let mut h = TestHarness::build(false, None, ts_at("2026-06-15T13:00:00Z"));
     h.step_ms(16.0);
 
+    let shell_theme = {
+        let (_, reactive) = h
+            .headless
+            .window_and_reactive_mut(h.win_id)
+            .expect("window");
+        h.shell.host().current_theme(reactive)
+    };
+    assert_eq!(CANVAS_FROSTED_ALPHA, 0.64);
+    assert_eq!(FLOATING_BACKDROP_BLUR_PX, 32.0);
+    assert_eq!(MODAL_BACKDROP_BLUR_PX, 36.0);
+    assert_eq!(
+        shell_theme.tooltip_style().backdrop_blur.0,
+        FLOATING_BACKDROP_BLUR_PX
+    );
+
     {
-        let shell_theme = h.shell.host().current_theme(h.headless.reactive());
         let expected_shell_bar = ui::style::VisualStyle::default();
         let win = h.headless.window(h.win_id).expect("win");
+        assert!(!win.frosted_backdrop_active());
+        assert_eq!(win.clear_color(), shell_theme.palette.canvas);
+
         let tb_root = h.shell.titlebar().root_node();
         let sb_root = h.shell.statusbar().root_node();
         assert_eq!(
@@ -934,6 +914,9 @@ fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
         }
         let pane_node = win.children(layout_root)[0];
         let pane_vis = win.visual_style(pane_node).expect("pane vis");
+        assert_eq!(pane_vis.backdrop_blur.0, 0.0);
+        assert_eq!(pane_vis.background, shell_theme.palette.glass_panel);
+        assert_eq!(pane_vis.corner_radius.top_left, shell_theme.radius.base);
         assert!(pane_vis.shadow.is_none());
         assert!(pane_vis.gradient.is_none());
         assert_eq!(pane_vis.border.width, px(0.0));
@@ -942,6 +925,7 @@ fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
         assert_eq!(TITLEBAR_HEIGHT, 40.0);
         assert_eq!(TITLEBAR_INSET_X_PX, 4.0);
         assert_eq!(TITLEBAR_TRIGGER_HEIGHT, 32.0);
+
         let stage_rect = win
             .node_geometry(stage_node)
             .expect("stage geom")
@@ -993,41 +977,168 @@ fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
         assert!((sb_left_rect.origin.x.0 - STATUSBAR_INSET_X_PX).abs() < 1.0);
     }
 
-    let img_day = h.headless.readback(h.win_id).expect("day readback");
-    let p_day = img_day.pixel_at(512, 2);
-    assert!(
-        p_day[2] > p_day[0] + 15,
-        "transparent titlebar should expose glacier blue glow at 13:00: {p_day:?}"
+    assert_eq!(
+        h.headless
+            .inspect_scene(h.win_id)
+            .expect("scene")
+            .backdrop_blur_count,
+        0
     );
-    let b_day = img_day.pixel_at(512, 636);
-    assert!(
-        b_day[2] > b_day[0] + 15,
-        "transparent statusbar should expose glacier blue bounce at 13:00: {b_day:?}"
-    );
+    assert_eq!(h.headless.kawase_pass_count(h.win_id), 0);
 
-    h.set_clock(ts_at("2026-06-15T21:00:00Z"));
+    {
+        let win = h.headless.window_mut(h.win_id).expect("win");
+        win.set_frosted_backdrop_active(true);
+        assert_eq!(win.clear_color(), shell_theme.palette.canvas_frosted);
+    }
     h.step_ms(16.0);
-    let img_eve = h.headless.readback(h.win_id).expect("evening readback");
-    let p_eve = img_eve.pixel_at(512, 2);
-    assert!(
-        p_eve[0] > p_eve[2] + 15,
-        "transparent titlebar should shift to warm amber glow at 21:00: {p_eve:?}"
+    assert_eq!(
+        h.headless
+            .inspect_scene(h.win_id)
+            .expect("frosted scene")
+            .backdrop_blur_count,
+        0
     );
-    let b_eve = img_eve.pixel_at(512, 636);
-    assert!(
-        b_eve[0] > b_eve[2] + 15,
-        "transparent statusbar should shift to warm amber bounce at 21:00: {b_eve:?}"
-    );
+    assert_eq!(h.headless.kawase_pass_count(h.win_id), 0);
+
+    let img_frosted = h.headless.readback(h.win_id).expect("frosted readback");
+    let expected_canvas_rgb = shell_theme.palette.canvas.to_srgb_u8();
+    for (x, y) in [(512, 2), (512, 636)] {
+        let px_rgba = img_frosted.pixel_at(x, y);
+        assert!(
+            px_rgba[0].abs_diff(expected_canvas_rgb[0]) <= 2
+                && px_rgba[1].abs_diff(expected_canvas_rgb[1]) <= 2
+                && px_rgba[2].abs_diff(expected_canvas_rgb[2]) <= 2
+                && px_rgba[3].abs_diff(163) <= 2,
+            "transparent shell bar at ({x},{y}) must expose frosted canvas #16161A@0.64, got {px_rgba:?}"
+        );
+    }
+
+    {
+        let (win, reactive) = h
+            .headless
+            .window_and_reactive_mut(h.win_id)
+            .expect("window");
+        let _ = h.shell.handle_input(
+            win,
+            reactive,
+            &InputKind::WindowFocusChanged { focused: false },
+        );
+        assert!(win.frosted_backdrop_active());
+        assert_eq!(win.clear_color(), shell_theme.palette.canvas_frosted);
+
+        win.set_frosted_backdrop_active(false);
+        let _ = h.shell.handle_input(
+            win,
+            reactive,
+            &InputKind::BackdropBlurAvailabilityChanged(false),
+        );
+        assert_eq!(win.clear_color(), shell_theme.palette.canvas);
+
+        win.set_frosted_backdrop_active(true);
+        let _ = h.shell.handle_input(
+            win,
+            reactive,
+            &InputKind::BackdropBlurAvailabilityChanged(true),
+        );
+        assert_eq!(win.clear_color(), shell_theme.palette.canvas_frosted);
+    }
 
     h.sync_config();
     h.step_ms(16.0);
-    let ws_slot_vis = h
-        .headless
-        .window(h.win_id)
-        .expect("win")
-        .visual_style(h.shell.workspace_slot_node())
-        .expect("slot vis");
-    assert!(ws_slot_vis.background.is_transparent());
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        assert!(win.frosted_backdrop_active());
+        assert_eq!(win.clear_color(), shell_theme.palette.canvas_frosted);
+        let ws_slot_vis = win
+            .visual_style(h.shell.workspace_slot_node())
+            .expect("slot vis");
+        assert!(ws_slot_vis.background.is_transparent());
+    }
+
+    h.shell.workspace_popover_mut().open();
+    for _ in 0..8 {
+        h.step_ms(16.0);
+    }
+    {
+        let pop_card = h
+            .shell
+            .workspace_popover()
+            .active_card_node()
+            .expect("workspace popover card");
+        let pop_vis = h
+            .headless
+            .window(h.win_id)
+            .expect("win")
+            .visual_style(pop_card)
+            .expect("popover vis");
+        assert_eq!(pop_vis.backdrop_blur.0, FLOATING_BACKDROP_BLUR_PX);
+        assert_eq!(pop_vis.background, shell_theme.palette.glass_floating);
+        assert!(
+            h.headless
+                .inspect_scene(h.win_id)
+                .expect("popover scene")
+                .backdrop_blur_count
+                >= 1
+        );
+    }
+    h.shell.workspace_popover_mut().close();
+    for _ in 0..8 {
+        h.step_ms(16.0);
+    }
+
+    h.shell
+        .settings_modal_mut()
+        .open(SettingsPageId::Appearance);
+    for _ in 0..8 {
+        h.step_ms(16.0);
+    }
+    {
+        let modal_node = h
+            .shell
+            .settings_modal()
+            .active_modal_node()
+            .expect("settings modal node");
+        let modal_vis = h
+            .headless
+            .window(h.win_id)
+            .expect("win")
+            .visual_style(modal_node)
+            .expect("modal vis");
+        assert_eq!(modal_vis.backdrop_blur.0, MODAL_BACKDROP_BLUR_PX);
+        assert_eq!(modal_vis.background, shell_theme.palette.glass_modal);
+        assert!(
+            h.headless
+                .inspect_scene(h.win_id)
+                .expect("modal scene")
+                .backdrop_blur_count
+                >= 1
+        );
+    }
+    h.shell.settings_modal_mut().close();
+    for _ in 0..16 {
+        h.step_ms(16.0);
+    }
+
+    for ts in [
+        "2026-06-15T13:00:15Z",
+        "2026-06-15T13:00:30Z",
+        "2026-06-15T13:01:00Z",
+        "2026-06-15T13:05:00Z",
+    ] {
+        h.set_clock(ts_at(ts));
+        let ticked = {
+            let (win, reactive) = h
+                .headless
+                .window_and_reactive_mut(h.win_id)
+                .expect("window");
+            h.shell.tick_frame(win, reactive, 0.016)
+        };
+        let out = h.headless.step_window(h.win_id, 16.0).expect("idle step");
+        assert!(!ticked, "zero 15s ambient timer wakeups at {ts}");
+        assert!(out.idle, "shell must remain idle across clock advance {ts}");
+        assert!(!out.did_layout && !out.did_paint);
+    }
 }
 
 #[test]

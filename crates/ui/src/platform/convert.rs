@@ -86,6 +86,7 @@ pub(crate) fn window_config_to_platform(config: &WindowConfig) -> PlatformWindow
         resizable: config.resizable,
         borderless_chrome: config.borderless_chrome,
         dark_mode: config.dark_mode,
+        frosted_backdrop: config.frosted_backdrop,
     }
 }
 
@@ -159,6 +160,9 @@ pub(crate) fn window_event_to_input(event: WindowEvent) -> InputKind {
         },
         WindowEvent::WindowFocusChanged { focused } => InputKind::WindowFocusChanged { focused },
         WindowEvent::AppearanceChanged(app) => InputKind::AppearanceChanged(app),
+        WindowEvent::BackdropBlurAvailabilityChanged(avail) => {
+            InputKind::BackdropBlurAvailabilityChanged(avail)
+        }
         WindowEvent::CloseRequested => InputKind::CloseRequested,
     }
 }

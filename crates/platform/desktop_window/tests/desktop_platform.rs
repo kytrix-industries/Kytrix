@@ -94,8 +94,10 @@ fn main() {
     use accesskit::{Node, NodeId as AkNodeId, Role, TreeId, TreeInfo, TreeUpdate};
     use objc2::{msg_send, rc::Retained, runtime::AnyObject};
     use objc2_app_kit::{
-        NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSEvent,
-        NSEventModifierFlags, NSEventType, NSView, NSWindow,
+        NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSColor,
+        NSEvent, NSEventModifierFlags, NSEventType, NSView, NSVisualEffectBlendingMode,
+        NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWorkspace,
+        NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
     };
     use objc2_core_graphics::{CGEvent, CGScrollEventUnit};
     use objc2_foundation::{
@@ -154,6 +156,7 @@ fn main() {
         resizable: false,
         borderless_chrome: false,
         dark_mode: false,
+        frosted_backdrop: false,
     };
     let mut plain_host = MacOsHost::create(&cfg_plain).expect("create plain MacOsHost");
     plain_host.set_cursor(CursorKind::ResizeNwse);
@@ -176,6 +179,7 @@ fn main() {
         resizable: true,
         borderless_chrome: true,
         dark_mode: true,
+        frosted_backdrop: false,
     };
     let rasterizer: CursorRasterizer = Arc::new(|kind, size_px| match kind {
         CursorKind::RowResize => Some(CursorBitmap {
@@ -668,4 +672,67 @@ fn main() {
     assert!(host.close_requested());
     drop(host);
     assert!(!dl_slot.is_attached());
+
+    let frosted_cfg = WindowConfig {
+        title: String::from("kytrix-macos-frosted"),
+        size: SizeF::new(320.0, 220.0),
+        borderless_chrome: true,
+        dark_mode: true,
+        frosted_backdrop: true,
+        ..WindowConfig::default()
+    };
+    let frosted_host = MacOsHost::create(&frosted_cfg).expect("create frosted MacOsHost");
+    let frosted_handle = frosted_host.surface_handle();
+    assert!(frosted_handle.frosted_backdrop);
+    let expected_avail =
+        !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency();
+    assert_eq!(frosted_host.backdrop_blur_available(), expected_avail);
+    let frosted_win = frosted_host.window();
+    let frosted_ns_win = frosted_win.ns_window();
+    let content_view = frosted_ns_win.contentView().expect("container contentView");
+    assert!(unsafe { content_view.superview() }.is_some());
+    let subviews = content_view.subviews();
+    assert_eq!(subviews.len(), 2);
+    let sub0 = subviews.objectAtIndex(0);
+    let effect_view = sub0
+        .downcast::<NSVisualEffectView>()
+        .expect("subview 0 is NSVisualEffectView");
+    assert_eq!(
+        effect_view.blendingMode(),
+        NSVisualEffectBlendingMode::BehindWindow
+    );
+    assert_eq!(
+        effect_view.material(),
+        NSVisualEffectMaterial::UnderWindowBackground
+    );
+    assert_eq!(effect_view.state(), NSVisualEffectState::Active);
+    assert_eq!(effect_view.isHidden(), !expected_avail);
+    assert_eq!(frosted_win.metal_layer().isOpaque(), !expected_avail);
+    assert_eq!(frosted_ns_win.isOpaque(), !expected_avail);
+    if expected_avail {
+        assert_eq!(frosted_ns_win.backgroundColor(), NSColor::clearColor());
+    }
+
+    frosted_win.set_dark_mode(false);
+    frosted_win.set_dark_mode(true);
+    assert_eq!(frosted_ns_win.isOpaque(), !expected_avail);
+    if expected_avail {
+        assert_eq!(frosted_ns_win.backgroundColor(), NSColor::clearColor());
+    }
+
+    let ws_center = NSWorkspace::sharedWorkspace().notificationCenter();
+    unsafe {
+        ws_center.postNotificationName_object(
+            NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+            None,
+        );
+    }
+    assert_eq!(frosted_host.backdrop_blur_available(), expected_avail);
+    drop(frosted_host);
+    unsafe {
+        ws_center.postNotificationName_object(
+            NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+            None,
+        );
+    }
 }

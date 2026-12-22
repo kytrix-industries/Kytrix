@@ -252,6 +252,7 @@ fn kytrix_steady_idle_shell_frames_zero_layout_zero_redraw_zero_node_churn() {
 
     let baseline_nodes = h.headless.window(h.win_id).expect("win").live_node_count();
     let baseline_rebuilds = h.headless.batch_rebuilds(h.win_id);
+    let baseline_kawase = h.headless.kawase_pass_count(h.win_id);
     let mut non_idle_frames = 0u64;
     let mut layout_frames = 0u64;
     let mut paint_frames = 0u64;
@@ -290,6 +291,51 @@ fn kytrix_steady_idle_shell_frames_zero_layout_zero_redraw_zero_node_churn() {
     assert_eq!(
         batch_rebuilds, 0,
         "kytrix_steady_idle_frames_zero_batch_rebuilds"
+    );
+    assert_eq!(
+        h.headless.kawase_pass_count(h.win_id) - baseline_kawase,
+        0,
+        "kytrix_steady_idle_frames_zero_kawase_passes"
+    );
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        for pid in h.shell.manager().stage().pane_ids() {
+            let node = h
+                .shell
+                .manager()
+                .stage()
+                .pane_container(&pid)
+                .expect("pane container");
+            assert_eq!(
+                win.visual_style(node).expect("pane vis").backdrop_blur.0,
+                0.0
+            );
+        }
+    }
+
+    h.headless
+        .window_mut(h.win_id)
+        .expect("win")
+        .set_frosted_backdrop_active(true);
+    h.step_ms(16.6);
+    let frosted_kawase_before = h.headless.kawase_pass_count(h.win_id);
+    for ts in ["2026-07-15T14:30:15Z", "2026-07-15T14:31:00Z"] {
+        h.set_clock(ts.parse().expect("ts"));
+        let ticked = {
+            let (win, reactive) = h
+                .headless
+                .window_and_reactive_mut(h.win_id)
+                .expect("window");
+            h.shell.tick_frame(win, reactive, 0.0166)
+        };
+        let out = h.headless.step_window(h.win_id, 16.6).expect("step window");
+        assert!(!ticked);
+        assert!(out.idle);
+        assert!(!out.did_layout && !out.did_paint);
+    }
+    assert_eq!(
+        h.headless.kawase_pass_count(h.win_id) - frosted_kawase_before,
+        0
     );
 }
 

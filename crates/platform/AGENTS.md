@@ -33,10 +33,11 @@
 
 ## 3. 原生平台不变式与验收门禁
 
-* **Win32/DComp 不变式**（`win32-dcomp-invariants`）：禁止 `WS_EX_NOREDIRECTIONBITMAP`、禁止 `desktop_render/src/windows/dcomp.rs` 使用 `IDCompositionRectangleClip` / `SetClip`、禁止 `desktop_window/src/windows/window.rs` 调用 `DwmFlush`。
+* **Win32/DComp 不变式**（`win32-dcomp-invariants`）：要求 `desktop_window/src/windows/window.rs` 使用 `WS_EX_NOREDIRECTIONBITMAP`、要求 `desktop_window/src/windows/composition.rs` 使用 `CreateHostBackdropBrush` 与 `CLSID_D2D1GaussianBlur`；禁止 `desktop_window/src/windows/window.rs` 使用 `CreateSolidBrush` / `FillRect` / `KYTRIX_CANVAS_BG_COLORREF` / `DwmFlush`；禁止 `desktop_render/src/windows/` 使用 `WS_EX_NOREDIRECTIONBITMAP`，并禁止 `desktop_render/src/windows/dcomp.rs` 使用 `IDCompositionRectangleClip` / `SetClip`。
+* **混合分层磨砂玻璃不变式**（`frosted-backdrop-invariants`）：要求 `desktop_window/src/macos/window.rs` 使用 `NSVisualEffectView` 与 `NSVisualEffectState::Active`（失焦不退化），要求 `desktop_window/src/linux/window.rs` 绑定 `ext_background_effect_manager_v1`；全仓生产代码严禁回流已删除的昼夜氛围灯符号（`GpuAmbientBackdrop`、`P_AMBIENT`、`AmbientCache` 等）。
 * **macOS/Metal 不变式**（`macos-metal-invariants`）：禁止在 `desktop_{window,render}/Cargo.toml` 及 `macos` 模块中使用 `wgpu`、`raw-window-handle`、`pollster`、`CVDisplayLink`、`presentDrawable_atTime`、`presentAtTime`。
 * **Linux/Vulkan 不变式**（`linux-vulkan-invariants`）：全仓 `Cargo.toml` 与 `crates/platform/desktop_{window,render}` / `crates/ui` 生产源码严禁 `wgpu`、`raw-window-handle`、`pollster`、`gpu-allocator`、`vk-mem`、`vk_mem`；Linux 渲染仅允许在 `desktop_render` 内使用薄绑定 `ash` 与 Wayland 表面句柄。
-* **零注释与 DXIL/SPIR-V 一致性**：所有 `.rs` 文件、`crates/platform/desktop_render/src/macos/shaders/*.metal` 与 `crates/platform/desktop_render/src/linux/shaders/*.{glsl,vert,frag}` 严禁任何注释（`zero-comments`）；修改 `desktop_render/src/windows/shaders/` 下的 HLSL/DXIL 时，Windows 下必须通过 `cargo xtask verify-dxil`；修改 `desktop_render/src/linux/shaders/` 下的 GLSL/SPIR-V 时，Linux 下必须通过 `cargo xtask verify-spv`。
+* **零注释与 DXIL/SPIR-V 一致性**：所有 `.rs` 文件、`crates/platform/desktop_render/src/macos/shaders/*.metal` 与 `crates/platform/desktop_render/src/linux/shaders/*.{glsl,vert,frag}` 严禁任何注释（`zero-comments`）；修改 `desktop_render/src/windows/shaders/` 下的 15 个 HLSL/DXIL 时，Windows 下必须通过 `cargo xtask verify-dxil`；修改 `desktop_render/src/linux/shaders/` 下的 15 个 GLSL/SPIR-V 时，Linux 下必须通过 `cargo xtask verify-spv`。
 * **专属验收命令**：
   * `cargo xtask audit`
   * `cargo xtask coverage --group platform`

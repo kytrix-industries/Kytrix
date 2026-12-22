@@ -9,10 +9,10 @@ use ui::{
     },
     math::{CornerRadii, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     reactive::ReactiveRuntime,
-    style::FontFamilyRole,
+    style::{FontFamilyRole, VisualStyle},
     theme::{
-        ControlSize, FLOATING_BACKDROP_BLUR_PX, IconSize, MODAL_BACKDROP_BLUR_PX,
-        MarketColorScheme, PANEL_BACKDROP_BLUR_PX, SurfaceRole, TextRole, Theme, ThemeConfig,
+        CANVAS_FROSTED_ALPHA, ControlSize, FLOATING_BACKDROP_BLUR_PX, IconSize,
+        MODAL_BACKDROP_BLUR_PX, MarketColorScheme, SurfaceRole, TextRole, Theme, ThemeConfig,
         ThemeSignal, blend_over, relative_luminance, wcag_contrast_ratio,
     },
 };
@@ -70,28 +70,26 @@ fn graphite_titanium_wcag_contrast_and_decoupled_semantics() {
 }
 
 #[test]
-fn theme_surface_roles_radii_chrome_and_circadian_palettes() {
+fn theme_surface_roles_radii_chrome_and_frosted_palettes() {
     let theme = Theme::dark();
     let p = &theme.palette;
     assert_eq!(p.chart_series.len(), 6);
     assert_eq!(p.sentiment_scale.len(), 5);
     assert_eq!(p.severity_scale.len(), 4);
 
+    assert_eq!(CANVAS_FROSTED_ALPHA, 0.64);
+    assert_eq!(p.canvas_frosted, Color::rgba8(22, 22, 26, 163));
+    assert_eq!(theme.resolved_canvas_color(true), p.canvas_frosted);
+    assert_eq!(theme.resolved_canvas_color(false), p.canvas);
     assert_eq!(
-        theme.surface_visual(SurfaceRole::Canvas).backdrop_blur.0,
-        0.0
+        theme.surface_visual(SurfaceRole::Canvas),
+        VisualStyle::default()
     );
-    assert_eq!(
-        theme
-            .surface_visual(SurfaceRole::GlassPanel)
-            .backdrop_blur
-            .0,
-        PANEL_BACKDROP_BLUR_PX
-    );
-    assert_eq!(
-        theme.surface_visual(SurfaceRole::GlassPanel).border.width.0,
-        0.0
-    );
+    let panel_vis = theme.surface_visual(SurfaceRole::GlassPanel);
+    assert_eq!(panel_vis.backdrop_blur.0, 0.0);
+    assert_eq!(panel_vis.background, p.glass_panel);
+    assert_eq!(panel_vis.corner_radius, CornerRadii::all(theme.radius.base));
+    assert_eq!(panel_vis.border.width.0, 0.0);
     assert_eq!(
         theme
             .surface_visual(SurfaceRole::SectionCard)
@@ -110,6 +108,10 @@ fn theme_surface_roles_radii_chrome_and_circadian_palettes() {
     );
     assert_eq!(FLOATING_BACKDROP_BLUR_PX, 32.0);
     assert_eq!(MODAL_BACKDROP_BLUR_PX, 36.0);
+    assert_eq!(
+        theme.tooltip_style().backdrop_blur.0,
+        FLOATING_BACKDROP_BLUR_PX
+    );
     assert_eq!(
         theme
             .surface_visual(SurfaceRole::SectionCard)
@@ -136,14 +138,6 @@ fn theme_surface_roles_radii_chrome_and_circadian_palettes() {
 
     assert_eq!(theme.chrome.titlebar.0 % 4.0, 0.0);
     assert_eq!(theme.chrome.row_height.0 % 4.0, 0.0);
-
-    let day = theme.circadian_backdrop(720.0);
-    let eve = theme.circadian_backdrop(1140.0);
-    let night = theme.circadian_backdrop(60.0);
-    assert_ne!(day.spotlight.color, night.spotlight.color);
-    assert_ne!(eve.spotlight.color, night.spotlight.color);
-    let nan_blend = theme.circadian_backdrop(f32::NAN);
-    assert!(nan_blend.frost.top_rim.is_finite());
 }
 
 #[test]

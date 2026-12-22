@@ -55,19 +55,6 @@ pub struct BackdropBlurItem {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
-pub struct GpuAmbientBackdrop {
-    pub base_color: [f32; 4],
-    pub spot_color: [f32; 4],
-    pub top_tint: [f32; 4],
-    pub bottom_bounce: [f32; 4],
-    pub spot_geom: [f32; 4],
-    pub spot_curve: [f32; 4],
-    pub frost_params: [f32; 4],
-    pub rim_params: [f32; 4],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct TexQuad {
     pub rect: [f32; 4],
     pub uv: [f32; 4],
@@ -370,7 +357,6 @@ pub struct FramePacket<'a> {
     pub viewport_px: [u32; 2],
     pub clear_color_linear: [f32; 4],
     pub generation: u64,
-    pub ambient_backdrop: Option<GpuAmbientBackdrop>,
     pub clips: &'a [GpuClipEntry],
     pub quads: &'a [EffectQuad],
     pub tex_quads: &'a [TexQuad],
@@ -398,7 +384,6 @@ impl<'a> FramePacket<'a> {
             viewport_px: [1, 1],
             clear_color_linear: [0.0, 0.0, 0.0, 1.0],
             generation: 0,
-            ambient_backdrop: None,
             clips: &[],
             quads: &[],
             tex_quads: &[],

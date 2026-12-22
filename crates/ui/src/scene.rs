@@ -11,7 +11,7 @@ use crate::{
     kit::icon::{IconName, rasterize_icon},
     math::{Affine2D, CornerRadii, LogicalRect, Vec2, fin_f32, nn_f32, px, snap_hairline_px},
     resources::{DecodedImage, ImageFit, ResourceId},
-    style::{CanvasBackdrop, Clip, GradientKind, NodeStateStyle, ShadowStyle, VisualStyle},
+    style::{Clip, GradientKind, NodeStateStyle, ShadowStyle, VisualStyle},
     text::{
         atlas::{AtlasKind, GlyphAtlas, GlyphKey},
         shaper::{ShapedLine, ShapedParagraph, TextAlign, TextShaper},
@@ -22,7 +22,6 @@ use crate::{
 pub type GpuClipEntry = platform_desktop_render::packet::GpuClipEntry;
 pub type EffectQuad = platform_desktop_render::packet::EffectQuad;
 pub type BackdropBlurItem = platform_desktop_render::packet::BackdropBlurItem;
-pub type GpuAmbientBackdrop = platform_desktop_render::packet::GpuAmbientBackdrop;
 pub type TexQuad = platform_desktop_render::packet::TexQuad;
 pub type GpuBrandLoader = platform_desktop_render::packet::GpuBrandLoader;
 pub type TexSource = platform_desktop_render::packet::TexSource;
@@ -31,58 +30,11 @@ pub type RenderBatch = platform_desktop_render::packet::RenderBatch;
 #[cfg(test)]
 pub type BatchPlan = platform_desktop_render::packet::BatchPlan;
 
-pub(crate) fn ambient_backdrop_from_style(
-    backdrop: CanvasBackdrop,
-    dpr: f32,
-) -> GpuAmbientBackdrop {
-    let scale = fin_f32(dpr, 1.0).max(1.0);
-    let sp = backdrop.spotlight;
-    let fr = backdrop.frost;
-    let bounce_rgb = fr.bottom_bounce.to_premul_linear();
-    let bounce_gain = nn_f32(fr.bottom_bounce_intensity).min(4.0);
-    GpuAmbientBackdrop {
-        base_color: backdrop.base.to_premul_linear(),
-        spot_color: sp.color.to_premul_linear(),
-        top_tint: fr.top_tint.to_premul_linear(),
-        bottom_bounce: [
-            bounce_rgb[0] * bounce_gain,
-            bounce_rgb[1] * bounce_gain,
-            bounce_rgb[2] * bounce_gain,
-            nn_f32(fr.bottom_arch).min(1.0),
-        ],
-        spot_geom: [
-            fin_f32(sp.origin_norm.x, 0.5),
-            fin_f32(sp.origin_norm.y, 0.0),
-            1.0 / fin_f32(sp.spread_norm.x, 1.0).max(0.05),
-            1.0 / fin_f32(sp.spread_norm.y, 1.0).max(0.05),
-        ],
-        spot_curve: [
-            nn_f32(sp.core_intensity).min(2.0),
-            nn_f32(sp.glow_intensity).min(2.0),
-            fin_f32(sp.falloff_power, 1.6).clamp(0.25, 8.0),
-            scale,
-        ],
-        frost_params: [
-            nn_f32(fr.top_height.0) * scale,
-            nn_f32(fr.bottom_height.0) * scale,
-            nn_f32(fr.top_diffusion).min(2.0),
-            nn_f32(fr.grain).min(0.15),
-        ],
-        rim_params: [
-            nn_f32(fr.top_rim).min(2.0),
-            nn_f32(fr.bottom_rim).min(2.0),
-            fin_f32(fr.rim_width.0, 1.8).max(0.5) * scale,
-            0.0,
-        ],
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct DisplayList {
     pub generation: u64,
     pub viewport_px: [u32; 2],
     pub clear_color: Color,
-    pub ambient_backdrop: Option<GpuAmbientBackdrop>,
     pub clips: Vec<GpuClipEntry>,
     pub quads: Vec<EffectQuad>,
     pub tex_quads: Vec<TexQuad>,
@@ -105,7 +57,6 @@ impl DisplayList {
         self.generation = self.generation.wrapping_add(1).max(1);
         self.viewport_px = [vp[0].max(1), vp[1].max(1)];
         self.clear_color = clear;
-        self.ambient_backdrop = None;
         self.clips.clear();
         self.quads.clear();
         self.tex_quads.clear();
@@ -250,7 +201,6 @@ impl DisplayList {
             viewport_px: self.viewport_px,
             clear_color_linear: self.clear_color.to_premul_linear(),
             generation: self.generation,
-            ambient_backdrop: self.ambient_backdrop,
             clips: &self.clips,
             quads: &self.quads,
             tex_quads: &self.tex_quads,
@@ -313,16 +263,14 @@ pub(crate) fn paint_scene(
     gpu_fence: u64,
 ) {
     let vp = w.viewport_px();
-    let (focused_node, focus_visible, dpr, root, clear_color, backdrop) = (
+    let (focused_node, focus_visible, dpr, root, clear_color) = (
         w.interaction().focus.focused(),
         w.interaction().focus.focus_visible(),
         w.scale().value().max(1.0),
         w.tree().root(),
         w.clear_color(),
-        w.canvas_backdrop().copied(),
     );
     w.display_list_mut().reset(vp, clear_color);
-    w.display_list_mut().ambient_backdrop = backdrop.map(|b| ambient_backdrop_from_style(b, dpr));
     w.hitboxes_mut().clear();
     w.motion_mut().clear();
     Painter {

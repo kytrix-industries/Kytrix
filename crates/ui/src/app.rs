@@ -29,16 +29,17 @@ use crate::{
     reactive::{GenSlab, ReactiveRuntime, ScopeId},
     render::types::{RenderDamage, RendererBackend},
     resources::{ImageContent, ResourceManager},
-    scene::{DisplayList, ambient_backdrop_from_style, paint_scene},
+    scene::{DisplayList, paint_scene},
     style::{
-        CanvasBackdrop, Cursor, InheritedPatch, LayoutStyle, NodeStateStyle, ShadowStyle,
-        StateStyleTarget, VisualStyle, resolve_dirty_subtrees,
+        Cursor, InheritedPatch, LayoutStyle, NodeStateStyle, ShadowStyle, StateStyleTarget,
+        VisualStyle, resolve_dirty_subtrees,
     },
     text::{
         atlas::GlyphAtlas,
         edit::TextEditor,
         shaper::{ShapedParagraph, TextContent, TextShaper, TextSpan, TextStore, TextStyle},
     },
+    theme::Theme,
     tooltip::{
         TooltipContent, TooltipController, TooltipSource, TooltipStyle, dismiss_tooltip,
         refresh_active_tooltip, resolve_tooltip_content, sync_tooltip_after_hover,
@@ -186,8 +187,8 @@ pub struct Window {
     viewport: LogicalSize,
     scale: ScaleFactor,
     clear_color: Color,
-    canvas_backdrop: Option<CanvasBackdrop>,
-    backdrop_dirty: bool,
+    frosted_backdrop_active: bool,
+    canvas_clear_colors: Option<(Color, Color)>,
     last_render_stats: RenderStats,
     frame_index: u64,
     clipboard: Box<dyn Clipboard>,
@@ -264,8 +265,8 @@ impl Window {
             viewport,
             scale,
             clear_color: Color::hex(0x0B0F17),
-            canvas_backdrop: None,
-            backdrop_dirty: false,
+            frosted_backdrop_active: false,
+            canvas_clear_colors: None,
             last_render_stats: RenderStats::default(),
             frame_index: 0,
             clipboard: Box::new(String::new()),
@@ -338,15 +339,22 @@ impl Window {
             self.mark_scene_dirty();
         }
     }
-    pub const fn canvas_backdrop(&self) -> Option<&CanvasBackdrop> {
-        self.canvas_backdrop.as_ref()
+    pub const fn frosted_backdrop_active(&self) -> bool {
+        self.frosted_backdrop_active
     }
-    pub fn set_canvas_backdrop(&mut self, backdrop: Option<CanvasBackdrop>) {
-        if self.canvas_backdrop != backdrop {
-            self.canvas_backdrop = backdrop;
-            self.backdrop_dirty = true;
-            self.pacer.request_redraw();
+    pub fn set_frosted_backdrop_active(&mut self, active: bool) {
+        if self.frosted_backdrop_active != active {
+            self.frosted_backdrop_active = active;
+            if let Some((opaque, frosted)) = self.canvas_clear_colors {
+                self.set_clear_color(if active { frosted } else { opaque });
+            }
+            self.tree.dirty.full_paint = true;
+            self.mark_scene_dirty();
         }
+    }
+    pub fn apply_canvas_theme(&mut self, theme: &Theme) {
+        self.canvas_clear_colors = Some((theme.palette.canvas, theme.palette.canvas_frosted));
+        self.set_clear_color(theme.resolved_canvas_color(self.frosted_backdrop_active));
     }
     pub const fn frame_index(&self) -> u64 {
         self.frame_index
@@ -2541,7 +2549,6 @@ impl Window {
         self.scene_dirty
             || self.motion_dirty
             || self.motion_present_pending
-            || self.backdrop_dirty
             || !self.has_ever_painted
             || self.tree.dirty.paint_dirty
             || self.tree.dirty.layout_dirty
@@ -2640,8 +2647,7 @@ impl Window {
             || self.tree.dirty.paint_dirty
             || self.tree.dirty.layout_dirty
             || !self.tree.dirty.style_cascade.is_empty();
-        let bd_dirty = self.backdrop_dirty;
-        if !structural && !motion_pending && !bd_dirty {
+        if !structural && !motion_pending {
             self.pacer.redraw_requested = false;
             return Ok(FrameOutcome {
                 frame_index: self.frame_index,
@@ -2659,10 +2665,9 @@ impl Window {
             } else {
                 MotionRefresh::default()
             };
-            self.backdrop_dirty = false;
             self.motion_dirty = false;
             self.motion_present_pending = false;
-            if !refresh.changed && !retry_motion && !bd_dirty {
+            if !refresh.changed && !retry_motion {
                 self.pacer.redraw_requested = false;
                 return Ok(FrameOutcome {
                     frame_index: self.frame_index,
@@ -2674,18 +2679,13 @@ impl Window {
             if refresh.affine_changed || refresh.hitbox_changed {
                 self.hitboxes.sync_motion(&self.motion, dpr);
             }
-            if bd_dirty {
-                self.display_list.ambient_backdrop = self
-                    .canvas_backdrop
-                    .map(|b| ambient_backdrop_from_style(b, dpr));
-            }
-            let damage_state = if bd_dirty || retry_motion {
+            let damage_state = if retry_motion {
                 DamageState::Full
             } else {
                 clamp_damage(refresh.damage, vp)
             };
             let damage_rect = damage_rect_for(damage_state, vp);
-            let render_dmg = if bd_dirty || retry_motion {
+            let render_dmg = if retry_motion {
                 RenderDamage::Full
             } else {
                 quantize_damage_px(damage_state, vp)
@@ -2698,7 +2698,6 @@ impl Window {
                 self.last_render_stats = stats;
             }
             if stats.skipped {
-                self.backdrop_dirty = bd_dirty;
                 self.motion_present_pending = refresh.changed || retry_motion;
                 self.tree.dirty.full_paint = true;
                 self.pacer.request_redraw();
@@ -2730,7 +2729,6 @@ impl Window {
         let full_damage = !self.has_ever_painted
             || self.tree.dirty.full_paint
             || self.motion_present_pending
-            || bd_dirty
             || (self.scene_dirty
                 && self.tree.dirty.paint_nodes.is_empty()
                 && self.tree.dirty.removed_rects.is_empty()
@@ -2889,9 +2887,8 @@ impl Window {
             self.scene_dirty,
             self.motion_dirty,
             self.motion_present_pending,
-            self.backdrop_dirty,
             self.has_ever_painted,
-        ) = (false, false, false, false, true);
+        ) = (false, false, false, true);
         if sync_hover_from_hitboxes(self) {
             self.reconcile_interactive_states();
             sync_tooltip_after_hover(self);
@@ -2928,8 +2925,7 @@ impl Window {
             self.scene_dirty,
             self.motion_dirty,
             self.motion_present_pending,
-            self.backdrop_dirty,
-        ) = (false, false, false, false);
+        ) = (false, false, false);
         PreparedFirstFrame {
             did_cascade,
             did_layout,
@@ -2941,7 +2937,6 @@ impl Window {
     pub(crate) fn has_pending_structural_or_motion(&self) -> bool {
         self.scene_dirty
             || self.motion_dirty
-            || self.backdrop_dirty
             || self.tree.dirty.paint_dirty
             || self.tree.dirty.layout_dirty
             || !self.tree.dirty.style_cascade.is_empty()

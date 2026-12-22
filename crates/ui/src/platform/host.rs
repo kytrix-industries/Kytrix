@@ -77,6 +77,7 @@ pub(crate) fn run_native_desktop<D: WindowDelegate>(
                     pw,
                     ph,
                     BackendMode::Auto,
+                    surf.bind_frosted_swapchain.clone(),
                 )
                 .map(NativeRenderer)
             },
@@ -100,6 +101,7 @@ pub(crate) fn run_native_desktop<D: WindowDelegate>(
                     BackendMode::Auto,
                     Some(Arc::clone(&surf.display_link_attached)),
                     Some(Arc::clone(&surf.take_drawable)),
+                    surf.frosted_backdrop,
                 )
                 .map(NativeRenderer)
             },
@@ -121,6 +123,7 @@ pub(crate) fn run_native_desktop<D: WindowDelegate>(
                     pw,
                     ph,
                     BackendMode::Auto,
+                    surf.frosted_backdrop,
                 )
                 .map(NativeRenderer)
             },

@@ -17,10 +17,11 @@ use windows::{
         Graphics::{
             Direct3D::ID3DBlob,
             Direct3D12::{
-                D3D_ROOT_SIGNATURE_VERSION_1_1, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_ONE,
-                D3D12_BLEND_OP_ADD, D3D12_BLEND_ZERO, D3D12_COLOR_WRITE_ENABLE_ALL,
-                D3D12_COMPARISON_FUNC_NEVER, D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
-                D3D12_CULL_MODE_NONE, D3D12_DEFAULT_DEPTH_BIAS, D3D12_DEFAULT_DEPTH_BIAS_CLAMP,
+                D3D_ROOT_SIGNATURE_VERSION_1_1, D3D12_BLEND_INV_SRC_ALPHA,
+                D3D12_BLEND_INV_SRC1_ALPHA, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD, D3D12_BLEND_ZERO,
+                D3D12_COLOR_WRITE_ENABLE_ALL, D3D12_COMPARISON_FUNC_NEVER,
+                D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF, D3D12_CULL_MODE_NONE,
+                D3D12_DEFAULT_DEPTH_BIAS, D3D12_DEFAULT_DEPTH_BIAS_CLAMP,
                 D3D12_DEFAULT_SLOPE_SCALED_DEPTH_BIAS, D3D12_DEPTH_STENCIL_DESC,
                 D3D12_FEATURE_DATA_SHADER_CACHE, D3D12_FEATURE_SHADER_CACHE, D3D12_FILL_MODE_SOLID,
                 D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_GRAPHICS_PIPELINE_STATE_DESC,
@@ -64,17 +65,16 @@ pub(crate) const P_CHART_GLOW: usize = 3;
 pub(crate) const P_LAYER: usize = 4;
 pub(crate) const P_KAWASE_DOWN: usize = 5;
 pub(crate) const P_BD_COMP: usize = 6;
-pub(crate) const P_AMBIENT: usize = 7;
-pub(crate) const P_BRAND_LOADER: usize = 8;
+pub(crate) const P_BRAND_LOADER: usize = 7;
 
-pub(crate) const PSO_COUNT: usize = 9;
-pub(crate) const TIER_A_PSOS: [usize; 5] = [P_AMBIENT, P_QUAD, P_TEX, P_KAWASE_DOWN, P_BD_COMP];
+pub(crate) const PSO_COUNT: usize = 8;
+pub(crate) const TIER_A_PSOS: [usize; 4] = [P_QUAD, P_TEX, P_KAWASE_DOWN, P_BD_COMP];
 pub(crate) const TIER_B_PSOS: [usize; 4] = [P_CHART, P_CHART_GLOW, P_LAYER, P_BRAND_LOADER];
 
 pub(crate) const ROOT_CONSTANT_DWORDS: u32 = 12;
 
 const PSO_CACHE_MAGIC: &[u8; 8] = b"KXPSOLIB";
-const PSO_CACHE_VERSION: u32 = 1;
+const PSO_CACHE_VERSION: u32 = 2;
 const PSO_CACHE_HEADER_LEN: usize = 8 + 32;
 
 const PSO_NAMES: [&str; PSO_COUNT] = [
@@ -85,7 +85,6 @@ const PSO_NAMES: [&str; PSO_COUNT] = [
     "layer",
     "kawase_down",
     "bd_comp",
-    "ambient",
     "brand_loader",
 ];
 
@@ -102,21 +101,35 @@ const FS_LAYER: &[u8] = include_bytes!("shaders/fs_layer.dxil");
 const FS_KAWASE_DOWN: &[u8] = include_bytes!("shaders/fs_kawase_down.dxil");
 const VS_BACKDROP_COMPOSITE: &[u8] = include_bytes!("shaders/vs_backdrop_composite.dxil");
 const FS_BACKDROP_COMPOSITE: &[u8] = include_bytes!("shaders/fs_backdrop_composite.dxil");
-const VS_AMBIENT: &[u8] = include_bytes!("shaders/vs_ambient.dxil");
-const FS_AMBIENT: &[u8] = include_bytes!("shaders/fs_ambient.dxil");
 const VS_BRAND_LOADER: &[u8] = include_bytes!("shaders/vs_brand_loader.dxil");
 const FS_BRAND_LOADER: &[u8] = include_bytes!("shaders/fs_brand_loader.dxil");
 
-const PSO_SPECS: [(&[u8], &[u8], bool, bool); PSO_COUNT] = [
-    (VS_QUAD, FS_QUAD, false, true),
-    (VS_TEX, FS_TEX, false, true),
-    (VS_CHART, FS_CHART, true, true),
-    (VS_CHART_GLOW, FS_CHART_GLOW, false, true),
-    (VS_FULLSCREEN, FS_LAYER, false, true),
-    (VS_FULLSCREEN, FS_KAWASE_DOWN, false, false),
-    (VS_BACKDROP_COMPOSITE, FS_BACKDROP_COMPOSITE, false, true),
-    (VS_AMBIENT, FS_AMBIENT, false, false),
-    (VS_BRAND_LOADER, FS_BRAND_LOADER, false, true),
+#[derive(Clone, Copy)]
+enum BlendKind {
+    Opaque,
+    PremulOver,
+    DualSourceReplace,
+}
+
+const PSO_SPECS: [(&[u8], &[u8], bool, BlendKind); PSO_COUNT] = [
+    (VS_QUAD, FS_QUAD, false, BlendKind::PremulOver),
+    (VS_TEX, FS_TEX, false, BlendKind::PremulOver),
+    (VS_CHART, FS_CHART, true, BlendKind::PremulOver),
+    (VS_CHART_GLOW, FS_CHART_GLOW, false, BlendKind::PremulOver),
+    (VS_FULLSCREEN, FS_LAYER, false, BlendKind::PremulOver),
+    (VS_FULLSCREEN, FS_KAWASE_DOWN, false, BlendKind::Opaque),
+    (
+        VS_BACKDROP_COMPOSITE,
+        FS_BACKDROP_COMPOSITE,
+        false,
+        BlendKind::DualSourceReplace,
+    ),
+    (
+        VS_BRAND_LOADER,
+        FS_BRAND_LOADER,
+        false,
+        BlendKind::PremulOver,
+    ),
 ];
 
 struct SendCom<T>(T);
@@ -319,23 +332,20 @@ fn shader_bytecode(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
     }
 }
 
-fn rt_blend(premultiplied: bool) -> D3D12_RENDER_TARGET_BLEND_DESC {
+fn rt_blend(blend: BlendKind) -> D3D12_RENDER_TARGET_BLEND_DESC {
+    let (enabled, dst) = match blend {
+        BlendKind::Opaque => (false, D3D12_BLEND_ZERO),
+        BlendKind::PremulOver => (true, D3D12_BLEND_INV_SRC_ALPHA),
+        BlendKind::DualSourceReplace => (true, D3D12_BLEND_INV_SRC1_ALPHA),
+    };
     D3D12_RENDER_TARGET_BLEND_DESC {
-        BlendEnable: premultiplied.into(),
+        BlendEnable: enabled.into(),
         LogicOpEnable: FALSE,
         SrcBlend: D3D12_BLEND_ONE,
-        DestBlend: if premultiplied {
-            D3D12_BLEND_INV_SRC_ALPHA
-        } else {
-            D3D12_BLEND_ZERO
-        },
+        DestBlend: dst,
         BlendOp: D3D12_BLEND_OP_ADD,
         SrcBlendAlpha: D3D12_BLEND_ONE,
-        DestBlendAlpha: if premultiplied {
-            D3D12_BLEND_INV_SRC_ALPHA
-        } else {
-            D3D12_BLEND_ZERO
-        },
+        DestBlendAlpha: dst,
         BlendOpAlpha: D3D12_BLEND_OP_ADD,
         LogicOp: D3D12_LOGIC_OP_NOOP,
         RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
@@ -390,7 +400,7 @@ fn with_pso_desc<R>(
     f: impl FnOnce(&D3D12_GRAPHICS_PIPELINE_STATE_DESC) -> R,
 ) -> R {
     let chart_elems = chart_input_elements();
-    let (vs, ps, has_vb, premul) = PSO_SPECS[idx];
+    let (vs, ps, has_vb, blend) = PSO_SPECS[idx];
     let mut rtv_formats = [DXGI_FORMAT_UNKNOWN; 8];
     rtv_formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
@@ -433,7 +443,7 @@ fn with_pso_desc<R>(
         },
         ..Default::default()
     };
-    desc.BlendState.RenderTarget[0] = rt_blend(premul);
+    desc.BlendState.RenderTarget[0] = rt_blend(blend);
     let out = f(&desc);
     unsafe {
         ManuallyDrop::drop(&mut desc.pRootSignature);
@@ -447,12 +457,12 @@ pub(crate) fn compute_pso_cache_digest(adapter_key: [u32; 4]) -> [u8; 32] {
     for word in adapter_key {
         hasher.update(word.to_le_bytes());
     }
-    for &(vs, ps, has_vb, premul) in &PSO_SPECS {
+    for &(vs, ps, has_vb, blend) in &PSO_SPECS {
         hasher.update((vs.len() as u64).to_le_bytes());
         hasher.update(vs);
         hasher.update((ps.len() as u64).to_le_bytes());
         hasher.update(ps);
-        hasher.update([u8::from(has_vb), u8::from(premul)]);
+        hasher.update([u8::from(has_vb), blend as u8]);
     }
     hasher.finalize().into()
 }
@@ -547,7 +557,7 @@ pub(crate) fn try_load_psos_from_library_with(
         loaded.push(load_one(&lib, idx, PCWSTR(wname.as_ptr()))?);
     }
     let mut iter = loaded.into_iter();
-    Some(std::array::from_fn(|_| iter.next().expect("9 psos")))
+    Some(std::array::from_fn(|_| iter.next().expect("8 psos")))
 }
 
 pub(crate) fn try_load_psos_from_library(
@@ -704,7 +714,7 @@ pub(crate) fn create_pso_bank_with_ops(
             }
             if let Some(path) = cache_path.as_deref() {
                 let pso_refs: [&ID3D12PipelineState; PSO_COUNT] =
-                    std::array::from_fn(|i| bg_slots[i].get().expect("all 9 psos populated"));
+                    std::array::from_fn(|i| bg_slots[i].get().expect("all 8 psos populated"));
                 let _ = serialize_psos_to_library(&bg_dev.0, &pso_refs).map(|payload| {
                     let file_bytes = encode_pso_cache_file(&digest, &payload);
                     write_pso_cache_atomic(path, &file_bytes)
@@ -730,5 +740,5 @@ pub(crate) fn create_all_pipelines_with(
         created.push(pso);
     }
     let mut iter = created.into_iter();
-    Ok(std::array::from_fn(|_| iter.next().expect("9 psos")))
+    Ok(std::array::from_fn(|_| iter.next().expect("8 psos")))
 }

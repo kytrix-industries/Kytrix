@@ -57,13 +57,12 @@ use super::{
     perf::bench_modal_wm_size_nonblocking_us,
     stealth::Win32StealthGuard,
     window::{
-        ComStaGuard, HwndCommand, KYTRIX_CANVAS_BG_COLORREF, KYTRIX_CANVAS_LIGHT_BG_COLORREF,
-        WM_UI_CMD, WM_UI_SHUTDOWN, Win32Host, Win32SharedBridge, Win32Window,
-        apply_dark_mode_update, client_logical_size, decode_utf16_unit, display_refresh_rate_hz,
-        dpi_scale, map_vk_to_keycode, measure_nc_size_delta, modifiers_from_key_state,
-        noop_reveal_window, pointer_btn, query_spi_u32, replace_reveal_window, replace_show_window,
-        resolve_monitor_refresh_rate, set_compositor_clock_boost, stealth_show_window, to_wide,
-        toggle_zoom, window_proc,
+        ComStaGuard, HwndCommand, WM_UI_CMD, WM_UI_SHUTDOWN, Win32Host, Win32SharedBridge,
+        Win32Window, apply_dark_mode_update, client_logical_size, decode_utf16_unit,
+        display_refresh_rate_hz, dpi_scale, map_vk_to_keycode, measure_nc_size_delta,
+        modifiers_from_key_state, noop_reveal_window, pointer_btn, query_spi_u32,
+        replace_reveal_window, replace_show_window, resolve_monitor_refresh_rate,
+        set_compositor_clock_boost, stealth_show_window, to_wide, toggle_zoom, window_proc,
     },
     window_ffi::{
         default_create_config, noop_post_create, real_first_reveal_flush, real_reveal_window,
@@ -88,6 +87,7 @@ fn test_cfg(dark_mode: bool) -> WindowConfig {
         resizable: true,
         borderless_chrome: true,
         dark_mode,
+        frosted_backdrop: false,
     }
 }
 
@@ -943,6 +943,8 @@ fn win32_host_methods_a11y_sync_ime_and_chrome() {
         send(WM_SETFOCUS, 0, 0);
         send(WM_KILLFOCUS, 0, 0);
         send(WM_SETTINGCHANGE, 0, 0);
+        send(WM_THEMECHANGED, 0, 0);
+        send(WM_DWMCOMPOSITIONCHANGED, 0, 0);
         send(WM_MOUSEMOVE, 0, (10 << 16) | 10);
         send(WM_MOUSEMOVE, 0, (12 << 16) | 12);
         send(WM_MOUSELEAVE, 0, 0);
@@ -991,7 +993,7 @@ fn win32_light_dark_erasebkgnd_and_show_window_lifecycle() {
             ),
             LRESULT(1)
         );
-        assert_eq!(GetPixel(mem_dc, 4, 4).0, KYTRIX_CANVAS_LIGHT_BG_COLORREF);
+        assert_eq!(GetPixel(mem_dc, 4, 4).0, 0);
         light_win.set_dark_mode(true);
         assert_eq!(
             SendMessageW(
@@ -1002,7 +1004,7 @@ fn win32_light_dark_erasebkgnd_and_show_window_lifecycle() {
             ),
             LRESULT(1)
         );
-        assert_eq!(GetPixel(mem_dc, 4, 4).0, KYTRIX_CANVAS_BG_COLORREF);
+        assert_eq!(GetPixel(mem_dc, 4, 4).0, 0);
         SelectObject(mem_dc, old);
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(mem_dc);

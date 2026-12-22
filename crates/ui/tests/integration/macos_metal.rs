@@ -139,8 +139,8 @@ fn metal_backdrop_tbdr_layer_scissors_and_dimension_thrash() {
             .expect("odd dim win");
         {
             let w = app.window_mut(wid).expect("w");
+            w.set_frosted_backdrop_active(true);
             let theme = Theme::dark();
-            w.set_canvas_backdrop(Some(theme.circadian_backdrop(720.0)));
             let mut ctx = UiContext::new(w, theme);
             let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
             for i in 0..10 {
@@ -189,8 +189,8 @@ fn metal_backdrop_tbdr_layer_scissors_and_dimension_thrash() {
         .expect("sw amb");
     for (app, wid) in [(&mut hw, hw_w), (&mut sw, sw_w)] {
         let w = app.window_mut(wid).expect("w");
+        w.set_frosted_backdrop_active(true);
         let theme = Theme::dark();
-        w.set_canvas_backdrop(Some(theme.circadian_backdrop(720.0)));
         let mut ctx = UiContext::new(w, theme);
         let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
         ctx.mount_box(

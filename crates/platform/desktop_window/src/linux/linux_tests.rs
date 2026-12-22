@@ -16,6 +16,9 @@ use wayland_client::{
     protocol::{wl_callback, wl_keyboard, wl_pointer, wl_seat, wl_surface},
 };
 use wayland_protocols::{
+    ext::background_effect::v1::client::{
+        ext_background_effect_manager_v1, ext_background_effect_surface_v1,
+    },
     wp::text_input::zv3::client::zwp_text_input_v3,
     xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
 };
@@ -32,6 +35,7 @@ use super::{
     window::{
         WaylandHost, WaylandState, dispatch_text_input_event, dispatch_xdg_surface_event,
         dispatch_xdg_wm_base_event, map_linux_button, map_xkb_keysym, non_null_ptr,
+        sanitize_wayland_region_size,
     },
 };
 use crate::{
@@ -1031,4 +1035,146 @@ fn linux_file_dialog_args_parsing_and_backend_fallback() {
         open_file_dialog_with(&spec, |_, _| PickerOutcome::Unavailable),
         None
     );
+}
+
+#[test]
+fn linux_wayland_frosted_region_and_background_effect_dispatch() {
+    assert_eq!(
+        sanitize_wayland_region_size(SizeF::new(0.0, 100.0)),
+        (1, 100)
+    );
+    assert_eq!(sanitize_wayland_region_size(SizeF::new(-5.0, 0.2)), (1, 1));
+    assert_eq!(
+        sanitize_wayland_region_size(SizeF::new(f32::NAN, f32::INFINITY)),
+        (1, 1)
+    );
+    assert_eq!(
+        sanitize_wayland_region_size(SizeF::new(1280.4, 99999.0)),
+        (1280, 16384)
+    );
+
+    let (client, server) = UnixStream::pair().expect("frosted dispatch pair");
+    let conn = Connection::from_socket(client).expect("frosted conn");
+    let queue = conn.new_event_queue::<WaylandState>();
+    let qh = queue.handle();
+    let backend = conn.backend().downgrade();
+    let mgr =
+        ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1::inert(backend.clone());
+    let bg_surf =
+        ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1::inert(backend.clone());
+    let surf = wl_surface::WlSurface::inert(backend);
+
+    let mut state =
+        WaylandState::new_with_frosted(SizeF::new(640.0, 480.0), Dispatcher::new(), true);
+    assert!(!state.backdrop_blur_available());
+    state.arm_frosted_for_test(true, Some(mgr.clone()), Some(bg_surf), Some(surf));
+    assert!(!state.backdrop_blur_available());
+
+    <WaylandState as Dispatch<
+        ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1,
+        (),
+    >>::event(
+        &mut state,
+        &mgr,
+        ext_background_effect_manager_v1::Event::Capabilities {
+            flags: WEnum::Value(ext_background_effect_manager_v1::Capability::Blur),
+        },
+        &(),
+        &conn,
+        &qh,
+    );
+    assert!(state.backdrop_blur_available());
+
+    <WaylandState as Dispatch<
+        ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1,
+        (),
+    >>::event(
+        &mut state,
+        &mgr,
+        ext_background_effect_manager_v1::Event::Capabilities {
+            flags: WEnum::Value(ext_background_effect_manager_v1::Capability::Blur),
+        },
+        &(),
+        &conn,
+        &qh,
+    );
+
+    <WaylandState as Dispatch<
+        ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1,
+        (),
+    >>::event(
+        &mut state,
+        &mgr,
+        ext_background_effect_manager_v1::Event::Capabilities {
+            flags: WEnum::Unknown(0),
+        },
+        &(),
+        &conn,
+        &qh,
+    );
+    assert!(!state.backdrop_blur_available());
+
+    let evs = state.drain_inputs();
+    assert_eq!(
+        evs,
+        vec![
+            WindowEvent::BackdropBlurAvailabilityChanged(true),
+            WindowEvent::BackdropBlurAvailabilityChanged(false),
+        ]
+    );
+    drop(server);
+
+    let (m_client, m_server) = UnixStream::pair().expect("mock frosted pair");
+    let srv_handle = std::thread::spawn(move || {
+        let mut s = m_server;
+        let mut reg_id = 0u32;
+        let mut hdr = [0u8; 8];
+        while s.read_exact(&mut hdr).is_ok() {
+            let obj = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+            let word1 = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+            let size = (word1 >> 16) as usize;
+            let opcode = (word1 & 0xffff) as u16;
+            let mut payload = vec![0u8; size.saturating_sub(8)];
+            if !payload.is_empty() && s.read_exact(&mut payload).is_err() {
+                break;
+            }
+            let mut reply = Vec::new();
+            if obj == 1 && opcode == 1 && payload.len() >= 4 {
+                reg_id = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                push_wl_global(&mut reply, reg_id, 1, "wl_compositor", 4);
+                push_wl_global(&mut reply, reg_id, 2, "xdg_wm_base", 2);
+                push_wl_global(&mut reply, reg_id, 3, "ext_background_effect_manager_v1", 1);
+            } else if obj == reg_id && opcode == 0 && payload.len() >= 16 {
+                if payload
+                    .windows("ext_background_effect_manager_v1\0".len())
+                    .any(|w| w == b"ext_background_effect_manager_v1\0")
+                {
+                    let tail = &payload[payload.len() - 4..];
+                    let mgr_id = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]);
+                    push_wl_msg(&mut reply, mgr_id, 0, &1u32.to_le_bytes());
+                }
+            } else if obj == 1 && opcode == 0 && payload.len() >= 4 {
+                let cb_id = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                push_wl_msg(&mut reply, cb_id, 0, &0u32.to_le_bytes());
+                push_wl_msg(&mut reply, 1, 1, &cb_id.to_le_bytes());
+            }
+            if !reply.is_empty() && s.write_all(&reply).is_err() {
+                break;
+            }
+        }
+    });
+
+    let m_conn = Connection::from_socket(m_client).expect("mock frosted conn");
+    let cfg = WindowConfig {
+        title: String::from("kytrix-frosted-mock"),
+        size: SizeF::new(320.0, 240.0),
+        frosted_backdrop: true,
+        ..WindowConfig::default()
+    };
+    let host = WaylandHost::from_connection(m_conn, &cfg).expect("mock frosted WaylandHost");
+    assert!(host.backdrop_blur_available());
+    let handle = host.surface_handle().expect("frosted surface handle");
+    assert!(handle.frosted_backdrop);
+    drop(host);
+    let _ = srv_handle.join();
 }

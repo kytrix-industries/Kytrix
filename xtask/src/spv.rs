@@ -55,7 +55,7 @@ impl ShaderSpec {
     }
 }
 
-pub const SHADER_SPECS: [ShaderSpec; 17] = [
+pub const SHADER_SPECS: [ShaderSpec; 15] = [
     ShaderSpec::new("quad.vert", ShaderStage::Vertex, "vs_quad.spv"),
     ShaderSpec::new("quad.frag", ShaderStage::Fragment, "fs_quad.spv"),
     ShaderSpec::new("tex.vert", ShaderStage::Vertex, "vs_tex.spv"),
@@ -85,8 +85,6 @@ pub const SHADER_SPECS: [ShaderSpec; 17] = [
         ShaderStage::Fragment,
         "fs_backdrop_composite.spv",
     ),
-    ShaderSpec::new("ambient.vert", ShaderStage::Vertex, "vs_ambient.spv"),
-    ShaderSpec::new("ambient.frag", ShaderStage::Fragment, "fs_ambient.spv"),
     ShaderSpec::new(
         "brand_loader.vert",
         ShaderStage::Vertex,

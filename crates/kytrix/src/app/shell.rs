@@ -54,7 +54,6 @@ use crate::{
         services::{ShellServices, audio_policy_from_settings, theme_config_from_app_config},
     },
     chrome::{
-        backdrop::CircadianBackdropController,
         connection_center::ConnectionCenterAction,
         credentials_modal::{CredentialsModalEvent, LongbridgeCredentialsModal},
         kalshi_credentials_modal::{KalshiCredentialsModal, KalshiCredentialsModalEvent},
@@ -107,7 +106,6 @@ pub struct ShellApp {
     titlebar: TitleBar,
     workspace_popover: WorkspacePopover,
     statusbar: StatusBar,
-    backdrop: CircadianBackdropController,
     settings_modal: SettingsModal,
     selector_modal: InstrumentSelectorModal,
     credentials_modal: LongbridgeCredentialsModal,
@@ -294,13 +292,6 @@ impl ShellApp {
         let initial_doc: WorkspacesDocument = workspace_store.current();
 
         let theme = host.current_theme(reactive);
-        let mut backdrop = CircadianBackdropController::new(
-            &services.runtime,
-            host.dispatcher.clone(),
-            Arc::clone(&services.clock),
-            services.local_time_zone.clone(),
-        );
-        backdrop.sync(window, &theme);
         let (canvas_node, titlebar, workspace_slot_node, statusbar, toast_host) = {
             let mut ui = UiContext::new(window, Arc::clone(&theme));
             let root = ui.root();
@@ -404,7 +395,6 @@ impl ShellApp {
             titlebar,
             workspace_popover,
             statusbar,
-            backdrop,
             settings_modal,
             selector_modal,
             credentials_modal,
@@ -610,6 +600,10 @@ impl ShellApp {
                     .stage_mut()
                     .cancel_active_drag(window, reactive, &self.host);
                 self.last_cursor = ui::style::Cursor::Default;
+            }
+            InputKind::BackdropBlurAvailabilityChanged(_) => {
+                let theme = self.host.current_theme(reactive);
+                window.apply_canvas_theme(&theme);
             }
             _ => {}
         }
@@ -1073,8 +1067,6 @@ impl ShellApp {
                 .push(ShellHostCommand::CloseWindow);
         }
 
-        self.backdrop.sync(window, &theme);
-
         let tr_now = self.host.language.translate().clone();
         let active_ws_name = self
             .manager
@@ -1265,7 +1257,7 @@ impl ShellApp {
 
         let theme = self.host.current_theme(reactive);
         let _ = window.set_visual_style(self.canvas_node, VisualStyle::default());
-        self.backdrop.sync(window, &theme);
+        window.apply_canvas_theme(&theme);
         self.manager
             .refresh_theme_or_locale(window, reactive, &self.host);
     }

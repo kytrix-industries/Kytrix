@@ -1,4 +1,3 @@
-pub mod backdrop;
 pub mod connection_center;
 pub mod credentials_modal;
 pub mod kalshi_credentials_modal;

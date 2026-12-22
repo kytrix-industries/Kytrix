@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{ptr::NonNull, sync::Arc};
 
 use windows::{
     Win32::{
@@ -7,8 +7,8 @@ use windows::{
             Direct3D12::{D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Device, ID3D12Resource},
             Dxgi::{
                 Common::{
-                    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_R8G8B8A8_UNORM,
-                    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_SAMPLE_DESC,
+                    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED,
+                    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_SAMPLE_DESC,
                 },
                 DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT,
                 DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
@@ -31,6 +31,7 @@ use crate::{
         dcomp::Win32DCompPresenter,
         device::SharedD3d12Context,
         memory::{DescriptorTable, GpuMemoryTracker, MAX_SURFACE_DIM, TrackedResource},
+        renderer::Win32BindSwapChainFn,
     },
 };
 
@@ -193,6 +194,9 @@ pub(crate) trait D3d12Presenter {
     fn acquire(&mut self, descriptors: &DescriptorTable) -> PresentAcquire;
     fn present(&mut self, dirty_rect: Option<[u32; 4]>) -> Result<bool, RenderError>;
     fn supports_dirty_rect_present(&self) -> bool;
+    fn is_translucent(&self) -> bool {
+        false
+    }
     fn swapchain_recreate_count(&self) -> u64;
     fn resize_buffers_count(&self) -> u64;
     fn dirty_present_count(&self) -> u64;
@@ -261,7 +265,8 @@ pub(crate) fn compute_present_sync_interval(first_present: bool, max_latency: u3
 
 pub(crate) struct DCompSwapChainPresenter {
     swapchain: IDXGISwapChain3,
-    dcomp: Win32DCompPresenter,
+    dcomp: Option<Win32DCompPresenter>,
+    bind_frosted_swapchain: Option<Win32BindSwapChainFn>,
     tracker: Arc<GpuMemoryTracker>,
     waitable: HANDLE,
     wait_needed: bool,
@@ -287,13 +292,19 @@ impl DCompSwapChainPresenter {
         hwnd: HWND,
         width: u32,
         height: u32,
+        bind_frosted_swapchain: Option<Win32BindSwapChainFn>,
     ) -> Result<Self, RenderError> {
         let active = (
             width.clamp(1, MAX_SURFACE_DIM),
             height.clamp(1, MAX_SURFACE_DIM),
         );
         let cap = quantize_surface_capacity(active, active, MAX_SURFACE_DIM);
-        let dcomp = Win32DCompPresenter::new(hwnd)?;
+        let frosted = bind_frosted_swapchain.is_some();
+        let dcomp = if frosted {
+            None
+        } else {
+            Some(Win32DCompPresenter::new(hwnd)?)
+        };
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: cap.0,
             Height: cap.1,
@@ -307,14 +318,20 @@ impl DCompSwapChainPresenter {
             BufferCount: SWAPCHAIN_BUFFER_COUNT as u32,
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            AlphaMode: if frosted {
+                DXGI_ALPHA_MODE_PREMULTIPLIED
+            } else {
+                DXGI_ALPHA_MODE_IGNORE
+            },
             Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
         };
+        let bind_ref = bind_frosted_swapchain.clone();
         Self::new_with(
             ctx,
             tracker,
             descriptors,
             dcomp,
+            bind_frosted_swapchain,
             active,
             cap,
             &mut |dc| {
@@ -331,7 +348,15 @@ impl DCompSwapChainPresenter {
                     },
                     &mut |sc1| sc1.cast().map_err(surface_err),
                     &mut |sc3| sc3.cast().map_err(surface_err),
-                    &mut |unk| dc.set_content(unk),
+                    &mut |unk| {
+                        if let Some(ref bind_fn) = bind_ref {
+                            bind_fn(NonNull::new(unk.as_raw())).map_err(surface_err)
+                        } else if let Some(dc_pres) = dc {
+                            dc_pres.set_content(unk)
+                        } else {
+                            Err(surface_err("missing dcomp presenter"))
+                        }
+                    },
                 )
             },
             &mut |sc, i| unsafe { sc.GetBuffer(i) }.map_err(surface_err),
@@ -342,23 +367,50 @@ impl DCompSwapChainPresenter {
         ctx: &Arc<SharedD3d12Context>,
         tracker: &Arc<GpuMemoryTracker>,
         descriptors: &mut DescriptorTable,
-        dcomp: Win32DCompPresenter,
+        dcomp: Option<Win32DCompPresenter>,
+        bind_frosted_swapchain: Option<Win32BindSwapChainFn>,
         active: (u32, u32),
         cap: (u32, u32),
-        create_sc: &mut dyn FnMut(&Win32DCompPresenter) -> Result<IDXGISwapChain3, RenderError>,
+        create_sc: &mut dyn FnMut(
+            Option<&Win32DCompPresenter>,
+        ) -> Result<IDXGISwapChain3, RenderError>,
         get_buf: &mut dyn FnMut(&IDXGISwapChain3, u32) -> Result<ID3D12Resource, RenderError>,
     ) -> Result<Self, RenderError> {
-        let swapchain = create_sc(&dcomp)?;
-        dcomp.commit();
+        let swapchain = create_sc(dcomp.as_ref())?;
+        if let Some(ref dc) = dcomp {
+            dc.commit();
+        }
         let waitable = unsafe { swapchain.GetFrameLatencyWaitableObject() };
-        let rtv_slots = alloc_rtv_slots(descriptors)?;
-        let buffers =
-            acquire_back_buffers_with(&ctx.device, tracker, descriptors, &rtv_slots, &mut |i| {
-                get_buf(&swapchain, i)
-            })?;
+        let rtv_slots = match alloc_rtv_slots(descriptors) {
+            Ok(slots) => slots,
+            Err(e) => {
+                if let Some(ref bind_fn) = bind_frosted_swapchain {
+                    let _ = bind_fn(None);
+                }
+                close_waitable_handle(waitable);
+                return Err(e);
+            }
+        };
+        let buffers = match acquire_back_buffers_with(
+            &ctx.device,
+            tracker,
+            descriptors,
+            &rtv_slots,
+            &mut |i| get_buf(&swapchain, i),
+        ) {
+            Ok(bufs) => bufs,
+            Err(e) => {
+                if let Some(ref bind_fn) = bind_frosted_swapchain {
+                    let _ = bind_fn(None);
+                }
+                close_waitable_handle(waitable);
+                return Err(e);
+            }
+        };
         Ok(Self {
             swapchain,
             dcomp,
+            bind_frosted_swapchain,
             tracker: Arc::clone(tracker),
             waitable,
             wait_needed: true,
@@ -465,6 +517,9 @@ impl DCompSwapChainPresenter {
 
 impl Drop for DCompSwapChainPresenter {
     fn drop(&mut self) {
+        if let Some(bind_fn) = self.bind_frosted_swapchain.take() {
+            let _ = bind_fn(None);
+        }
         self.buffers.clear();
         close_waitable_handle(self.waitable);
     }
@@ -569,18 +624,26 @@ impl D3d12Presenter for DCompSwapChainPresenter {
                     .Present1(sync_interval, DXGI_PRESENT(0), &params)
             }
         };
-        let dcomp = &self.dcomp;
+        let dcomp = self.dcomp.as_ref();
         finish_dcomp_present_and_clear_first(
             &mut self.wait_needed,
             &mut self.dcomp_commit_pending,
             &mut self.first_present,
             hr,
-            &mut || dcomp.commit(),
+            &mut || {
+                if let Some(dc) = dcomp {
+                    dc.commit();
+                }
+            },
         )
     }
 
     fn supports_dirty_rect_present(&self) -> bool {
         true
+    }
+
+    fn is_translucent(&self) -> bool {
+        self.bind_frosted_swapchain.is_some()
     }
 
     fn swapchain_recreate_count(&self) -> u64 {

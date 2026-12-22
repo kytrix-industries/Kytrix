@@ -12,6 +12,7 @@ use crate::{
 pub(crate) trait PlatformRenderer: Sized {
     fn new_headless_native(w: u32, h: u32, mode: BackendMode) -> Result<Self, RenderError>;
     fn backend_name_native(&self) -> &'static str;
+    fn supports_translucent_surface_native(&self) -> bool;
     fn completed_fence_native(&self) -> u64;
     fn render_frame_native(
         &mut self,
@@ -48,6 +49,9 @@ macro_rules! impl_platform_renderer {
             }
             fn backend_name_native(&self) -> &'static str {
                 self.backend_name()
+            }
+            fn supports_translucent_surface_native(&self) -> bool {
+                self.supports_translucent_surface()
             }
             fn completed_fence_native(&self) -> u64 {
                 self.completed_fence()
@@ -148,6 +152,10 @@ impl<R: PlatformRenderer> NativeRenderer<R> {
 impl<R: PlatformRenderer> RendererBackend for NativeRenderer<R> {
     fn backend_name(&self) -> &'static str {
         self.0.backend_name_native()
+    }
+
+    fn supports_translucent_surface(&self) -> bool {
+        self.0.supports_translucent_surface_native()
     }
 
     fn completed_fence(&self) -> u64 {

@@ -23,15 +23,14 @@ pub(crate) const P_CHART_GLOW: usize = 3;
 pub(crate) const P_LAYER: usize = 4;
 pub(crate) const P_KAWASE_DOWN: usize = 5;
 pub(crate) const P_BD_COMP: usize = 6;
-pub(crate) const P_AMBIENT: usize = 7;
-pub(crate) const P_BRAND_LOADER: usize = 8;
+pub(crate) const P_BRAND_LOADER: usize = 7;
 
-pub(crate) const PSO_COUNT: usize = 9;
-pub(crate) const TIER_A_PSOS: [usize; 5] = [P_AMBIENT, P_QUAD, P_TEX, P_KAWASE_DOWN, P_BD_COMP];
+pub(crate) const PSO_COUNT: usize = 8;
+pub(crate) const TIER_A_PSOS: [usize; 4] = [P_QUAD, P_TEX, P_KAWASE_DOWN, P_BD_COMP];
 pub(crate) const TIER_B_PSOS: [usize; 4] = [P_CHART, P_CHART_GLOW, P_LAYER, P_BRAND_LOADER];
 
 const PSO_CACHE_MAGIC: &[u8; 8] = b"KXVKPSO1";
-const PSO_CACHE_VERSION: u32 = 1;
+const PSO_CACHE_VERSION: u32 = 2;
 const PSO_CACHE_HEADER_LEN: usize = 8 + 32;
 
 const VS_QUAD: &[u8] = include_bytes!("shaders/vs_quad.spv");
@@ -47,8 +46,6 @@ const FS_LAYER: &[u8] = include_bytes!("shaders/fs_layer.spv");
 const FS_KAWASE_DOWN: &[u8] = include_bytes!("shaders/fs_kawase_down.spv");
 const VS_BACKDROP_COMPOSITE: &[u8] = include_bytes!("shaders/vs_backdrop_composite.spv");
 const FS_BACKDROP_COMPOSITE: &[u8] = include_bytes!("shaders/fs_backdrop_composite.spv");
-const VS_AMBIENT: &[u8] = include_bytes!("shaders/vs_ambient.spv");
-const FS_AMBIENT: &[u8] = include_bytes!("shaders/fs_ambient.spv");
 const VS_BRAND_LOADER: &[u8] = include_bytes!("shaders/vs_brand_loader.spv");
 const FS_BRAND_LOADER: &[u8] = include_bytes!("shaders/fs_brand_loader.spv");
 
@@ -57,40 +54,75 @@ pub(crate) enum LayoutKind {
     Data,
     Tex,
     Layer,
-    Ambient,
 }
 
-const PSO_SPECS: [(LayoutKind, &[u8], &[u8], bool, bool); PSO_COUNT] = [
-    (LayoutKind::Data, VS_QUAD, FS_QUAD, false, true),
-    (LayoutKind::Tex, VS_TEX, FS_TEX, false, true),
-    (LayoutKind::Data, VS_CHART, FS_CHART, true, true),
-    (LayoutKind::Data, VS_CHART_GLOW, FS_CHART_GLOW, false, true),
-    (LayoutKind::Layer, VS_FULLSCREEN, FS_LAYER, false, true),
+#[derive(Clone, Copy)]
+enum BlendKind {
+    Opaque,
+    PremulOver,
+    DualSourceReplace,
+}
+
+const PSO_SPECS: [(LayoutKind, &[u8], &[u8], bool, BlendKind); PSO_COUNT] = [
+    (
+        LayoutKind::Data,
+        VS_QUAD,
+        FS_QUAD,
+        false,
+        BlendKind::PremulOver,
+    ),
+    (
+        LayoutKind::Tex,
+        VS_TEX,
+        FS_TEX,
+        false,
+        BlendKind::PremulOver,
+    ),
+    (
+        LayoutKind::Data,
+        VS_CHART,
+        FS_CHART,
+        true,
+        BlendKind::PremulOver,
+    ),
+    (
+        LayoutKind::Data,
+        VS_CHART_GLOW,
+        FS_CHART_GLOW,
+        false,
+        BlendKind::PremulOver,
+    ),
+    (
+        LayoutKind::Layer,
+        VS_FULLSCREEN,
+        FS_LAYER,
+        false,
+        BlendKind::PremulOver,
+    ),
     (
         LayoutKind::Layer,
         VS_FULLSCREEN,
         FS_KAWASE_DOWN,
         false,
-        false,
+        BlendKind::Opaque,
     ),
     (
         LayoutKind::Layer,
         VS_BACKDROP_COMPOSITE,
         FS_BACKDROP_COMPOSITE,
         false,
-        true,
+        BlendKind::DualSourceReplace,
     ),
-    (LayoutKind::Ambient, VS_AMBIENT, FS_AMBIENT, false, false),
     (
         LayoutKind::Data,
         VS_BRAND_LOADER,
         FS_BRAND_LOADER,
         false,
-        true,
+        BlendKind::PremulOver,
     ),
 ];
 
-const ALL_SPVS: [&[u8]; 17] = [
+const ALL_SPVS: [&[u8]; 15] = [
     VS_QUAD,
     FS_QUAD,
     VS_TEX,
@@ -104,8 +136,6 @@ const ALL_SPVS: [&[u8]; 17] = [
     FS_KAWASE_DOWN,
     VS_BACKDROP_COMPOSITE,
     FS_BACKDROP_COMPOSITE,
-    VS_AMBIENT,
-    FS_AMBIENT,
     VS_BRAND_LOADER,
     FS_BRAND_LOADER,
 ];
@@ -128,12 +158,10 @@ pub(crate) struct PipelineLayouts {
     pub bgl_frame: vk::DescriptorSetLayout,
     pub bgl_data: vk::DescriptorSetLayout,
     pub bgl_layer: vk::DescriptorSetLayout,
-    pub bgl_ambient: vk::DescriptorSetLayout,
     pub bgl_tex: vk::DescriptorSetLayout,
     pub pl_data: vk::PipelineLayout,
     pub pl_tex: vk::PipelineLayout,
     pub pl_layer: vk::PipelineLayout,
-    pub pl_ambient: vk::PipelineLayout,
 }
 
 unsafe impl Send for PipelineLayouts {}
@@ -175,11 +203,6 @@ impl PipelineLayouts {
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ])?;
-        let bgl_ambient = mk_dsl(&[vk::DescriptorSetLayoutBinding::default()
-            .binding(0)
-            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-            .descriptor_count(1)
-            .stage_flags(vf)])?;
         let bgl_tex = mk_dsl(&[vk::DescriptorSetLayoutBinding::default()
             .binding(0)
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
@@ -198,18 +221,15 @@ impl PipelineLayouts {
         let pl_data = mk_pl(&[bgl_frame, bgl_data])?;
         let pl_tex = mk_pl(&[bgl_frame, bgl_data, bgl_tex])?;
         let pl_layer = mk_pl(&[bgl_frame, bgl_layer])?;
-        let pl_ambient = mk_pl(&[bgl_frame, bgl_ambient])?;
         Ok(Self {
             device,
             bgl_frame,
             bgl_data,
             bgl_layer,
-            bgl_ambient,
             bgl_tex,
             pl_data,
             pl_tex,
             pl_layer,
-            pl_ambient,
         })
     }
 
@@ -218,7 +238,6 @@ impl PipelineLayouts {
             LayoutKind::Data => self.pl_data,
             LayoutKind::Tex => self.pl_tex,
             LayoutKind::Layer => self.pl_layer,
-            LayoutKind::Ambient => self.pl_ambient,
         }
     }
 }
@@ -229,15 +248,12 @@ impl Drop for PipelineLayouts {
             self.device.destroy_pipeline_layout(self.pl_data, None);
             self.device.destroy_pipeline_layout(self.pl_tex, None);
             self.device.destroy_pipeline_layout(self.pl_layer, None);
-            self.device.destroy_pipeline_layout(self.pl_ambient, None);
             self.device
                 .destroy_descriptor_set_layout(self.bgl_frame, None);
             self.device
                 .destroy_descriptor_set_layout(self.bgl_data, None);
             self.device
                 .destroy_descriptor_set_layout(self.bgl_layer, None);
-            self.device
-                .destroy_descriptor_set_layout(self.bgl_ambient, None);
             self.device
                 .destroy_descriptor_set_layout(self.bgl_tex, None);
         }
@@ -421,9 +437,10 @@ pub(crate) fn compile_graphics_pipeline(
     pipeline_cache: vk::PipelineCache,
     layouts: &PipelineLayouts,
     render_format: vk::Format,
+    supports_dual_src_blend: bool,
     idx: usize,
 ) -> Result<vk::Pipeline, RenderError> {
-    let (layout_kind, vs_bytes, fs_bytes, has_vb, premul) = PSO_SPECS[idx];
+    let (layout_kind, vs_bytes, fs_bytes, has_vb, blend) = PSO_SPECS[idx];
     let vs_mod = create_shader_module(device, vs_bytes)?;
     let fs_mod = match create_shader_module(device, fs_bytes) {
         Ok(m) => m,
@@ -491,8 +508,11 @@ pub(crate) fn compile_graphics_pipeline(
         .line_width(1.0);
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-    let blend_attachment = [if premul {
-        vk::PipelineColorBlendAttachmentState::default()
+    let blend_attachment = [match blend {
+        BlendKind::Opaque => vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(false)
+            .color_write_mask(vk::ColorComponentFlags::RGBA),
+        BlendKind::PremulOver => vk::PipelineColorBlendAttachmentState::default()
             .blend_enable(true)
             .src_color_blend_factor(vk::BlendFactor::ONE)
             .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
@@ -500,11 +520,23 @@ pub(crate) fn compile_graphics_pipeline(
             .src_alpha_blend_factor(vk::BlendFactor::ONE)
             .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
             .alpha_blend_op(vk::BlendOp::ADD)
-            .color_write_mask(vk::ColorComponentFlags::RGBA)
-    } else {
-        vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(false)
-            .color_write_mask(vk::ColorComponentFlags::RGBA)
+            .color_write_mask(vk::ColorComponentFlags::RGBA),
+        BlendKind::DualSourceReplace => {
+            let dst_factor = if supports_dual_src_blend {
+                vk::BlendFactor::ONE_MINUS_SRC1_ALPHA
+            } else {
+                vk::BlendFactor::ONE_MINUS_SRC_ALPHA
+            };
+            vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::ONE)
+                .dst_color_blend_factor(dst_factor)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(dst_factor)
+                .alpha_blend_op(vk::BlendOp::ADD)
+                .color_write_mask(vk::ColorComponentFlags::RGBA)
+        }
     }];
     let color_blend =
         vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachment);
@@ -545,15 +577,17 @@ pub(crate) fn compile_graphics_pipeline(
     }
 }
 
-pub(crate) fn compute_pso_cache_digest(
+pub(crate) fn compute_pso_cache_digest_with_dual_src(
     render_format: vk::Format,
     adapter_key: [u32; 4],
     driver_version: u32,
     pipeline_cache_uuid: [u8; vk::UUID_SIZE],
+    supports_dual_src_blend: bool,
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(PSO_CACHE_VERSION.to_le_bytes());
     hasher.update(render_format.as_raw().to_le_bytes());
+    hasher.update([u8::from(supports_dual_src_blend)]);
     for word in adapter_key {
         hasher.update(word.to_le_bytes());
     }
@@ -701,11 +735,34 @@ pub(crate) fn create_pso_bank_with_cache(
     pipeline_cache_uuid: [u8; vk::UUID_SIZE],
     cache_path: Option<PathBuf>,
 ) -> Result<PsoBank, RenderError> {
-    let digest = compute_pso_cache_digest(
+    create_pso_bank_with_cache_dual_src(
+        device,
+        layouts,
         render_format,
         adapter_key,
         driver_version,
         pipeline_cache_uuid,
+        false,
+        cache_path,
+    )
+}
+
+pub(crate) fn create_pso_bank_with_cache_dual_src(
+    device: &ash::Device,
+    layouts: Arc<PipelineLayouts>,
+    render_format: vk::Format,
+    adapter_key: [u32; 4],
+    driver_version: u32,
+    pipeline_cache_uuid: [u8; vk::UUID_SIZE],
+    supports_dual_src_blend: bool,
+    cache_path: Option<PathBuf>,
+) -> Result<PsoBank, RenderError> {
+    let digest = compute_pso_cache_digest_with_dual_src(
+        render_format,
+        adapter_key,
+        driver_version,
+        pipeline_cache_uuid,
+        supports_dual_src_blend,
     );
     let raw_cache = cache_path.as_deref().and_then(|p| fs::read(p).ok());
     let payload = raw_cache
@@ -716,7 +773,14 @@ pub(crate) fn create_pso_bank_with_cache(
     let slots: Arc<[PsoSlotCell; PSO_COUNT]> =
         Arc::new(std::array::from_fn(|_| PsoSlotCell::new()));
     let tier_a = compile_indices_parallel_with(&TIER_A_PSOS, &|idx| {
-        compile_graphics_pipeline(device, pipeline_cache, &layouts, render_format, idx)
+        compile_graphics_pipeline(
+            device,
+            pipeline_cache,
+            &layouts,
+            render_format,
+            supports_dual_src_blend,
+            idx,
+        )
     });
     let tier_a = match tier_a {
         Ok(v) => v,
@@ -743,6 +807,7 @@ pub(crate) fn create_pso_bank_with_cache(
                     pipeline_cache,
                     &bg_layouts,
                     render_format,
+                    supports_dual_src_blend,
                     idx,
                 )
             })?;

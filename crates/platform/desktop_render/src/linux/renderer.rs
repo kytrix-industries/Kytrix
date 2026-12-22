@@ -30,16 +30,15 @@ use crate::{
             image_barrier2, layout_stage_access, transition_image,
         },
         pipeline::{
-            LayoutKind, P_AMBIENT, P_BD_COMP, P_BRAND_LOADER, P_CHART, P_CHART_GLOW, P_KAWASE_DOWN,
-            P_LAYER, P_QUAD, P_TEX, PSO_COUNT, PsoBank, PushConstants,
+            LayoutKind, P_BD_COMP, P_BRAND_LOADER, P_CHART, P_CHART_GLOW, P_KAWASE_DOWN, P_LAYER,
+            P_QUAD, P_TEX, PSO_COUNT, PsoBank, PushConstants,
         },
         presenter::{VulkanPresenter, VulkanSwapchainPresenter, acquire_with_recovery},
     },
     packet::{
         AtlasKind, AtlasSource, BackdropBlurItem, BatchPlan, EffectQuad, FramePacket,
-        GpuAmbientBackdrop, GpuBrandLoader, GpuChartGlow, GpuChartVertex, GpuClipEntry,
-        GpuMotionSlot, GpuTelemetry, RenderBatch, RenderDamage, RenderStats, ResourceId, RgbaImage,
-        TexQuad, TexSource,
+        GpuBrandLoader, GpuChartGlow, GpuChartVertex, GpuClipEntry, GpuMotionSlot, GpuTelemetry,
+        RenderBatch, RenderDamage, RenderStats, ResourceId, RgbaImage, TexQuad, TexSource,
     },
 };
 
@@ -148,19 +147,11 @@ struct BackdropSnapshotState {
     composited_rects: SmallVec<[[f32; 4]; 8]>,
 }
 
-struct AmbientCache {
-    tex: TrackedImage,
-    cap: (u32, u32),
-    active_vp: (u32, u32),
-    params: [u8; size_of::<GpuAmbientBackdrop>()],
-}
-
 struct RootBackdropCache {
     tex: TrackedImage,
     cap: (u32, u32),
     root_vp: (u32, u32),
     clear_bits: [u32; 4],
-    ambient: Option<[u8; size_of::<GpuAmbientBackdrop>()]>,
     bd: BackdropBlurItem,
     clip_bytes: Vec<u8>,
     prefix_quad_bytes: Vec<u8>,
@@ -184,7 +175,6 @@ fn compute_backdrop_region_hash(
     copy_rect: [u32; 4],
     root_vp: (u32, u32),
     clear_bits: [u32; 4],
-    ambient: Option<[u8; size_of::<GpuAmbientBackdrop>()]>,
     root_cache: Option<&RootBackdropCache>,
     blur_px: f32,
     aux_alloc_gen: u64,
@@ -206,12 +196,6 @@ fn compute_backdrop_region_hash(
         blur_px.to_bits(),
     ]));
     h.write_u64(aux_alloc_gen);
-    if let Some(amb) = ambient {
-        h.write_u8(1);
-        h.write(&amb);
-    } else {
-        h.write_u8(0);
-    }
     if let Some(rc) = root_cache {
         h.write_u8(1);
         h.write(bytemuck::bytes_of(&rc.bd));
@@ -972,30 +956,6 @@ fn alloc_transient_data_set(
     Ok(set)
 }
 
-fn alloc_transient_ambient_set(
-    ctx: &SharedVulkanContext,
-    slot: &mut FrameSlot,
-    buf: vk::Buffer,
-    offset: u64,
-) -> Result<vk::DescriptorSet, RenderError> {
-    let set = slot
-        .transient_pools
-        .allocate_set(ctx.layouts().bgl_ambient)?;
-    let info = [vk::DescriptorBufferInfo::default()
-        .buffer(buf)
-        .offset(offset)
-        .range(size_of::<GpuAmbientBackdrop>() as u64)];
-    let write = [vk::WriteDescriptorSet::default()
-        .dst_set(set)
-        .dst_binding(0)
-        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-        .buffer_info(&info)];
-    unsafe {
-        ctx.device.update_descriptor_sets(&write, &[]);
-    }
-    Ok(set)
-}
-
 fn alloc_transient_layer_set(
     ctx: &SharedVulkanContext,
     slot: &mut FrameSlot,
@@ -1169,7 +1129,6 @@ pub struct VulkanRenderer {
     image_keys: Vec<Option<(ResourceId, u32, u32)>>,
     frame_seq: u64,
     backdrop: Option<BackdropTargets>,
-    ambient_cache: Option<AmbientCache>,
     root_bd_cache: Option<RootBackdropCache>,
     bd_blur_cache: Vec<CachedBackdropTex>,
     layers: (u32, u32, Vec<TrackedImage>),
@@ -1238,7 +1197,6 @@ impl VulkanRenderer {
             image_keys: Vec::new(),
             frame_seq: 0,
             backdrop: None,
-            ambient_cache: None,
             root_bd_cache: None,
             bd_blur_cache: Vec::new(),
             layers: (0, 0, Vec::new()),
@@ -1392,6 +1350,7 @@ impl VulkanRenderer {
         width_px: u32,
         height_px: u32,
         mode: BackendMode,
+        frosted_backdrop: bool,
     ) -> Result<Self, RenderError> {
         let (ctx, surface) = acquire_shared_context_for_wayland(mode, display_ptr, surface_ptr)?;
         let pres = match VulkanSwapchainPresenter::new(
@@ -1400,6 +1359,7 @@ impl VulkanRenderer {
             width_px,
             height_px,
             false,
+            frosted_backdrop,
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -1411,6 +1371,11 @@ impl VulkanRenderer {
         };
         let fmt = pres.format();
         Self::build_with_context(ctx, Some(Box::new(pres)), None, fmt)
+    }
+
+    pub fn supports_translucent_surface(&self) -> bool {
+        self.ctx.supports_dual_src_blend
+            && self.presenter.as_ref().is_some_and(|p| p.is_translucent())
     }
 
     #[cfg(test)]
@@ -1528,11 +1493,6 @@ impl VulkanRenderer {
             && should_trim_capacity(bd.cap, target, AUX_TARGET_QUANTUM)
         {
             self.backdrop = None;
-        }
-        if let Some(ac) = self.ambient_cache.as_ref()
-            && should_trim_capacity(ac.cap, target, AUX_TARGET_QUANTUM)
-        {
-            self.ambient_cache = None;
         }
         self.root_bd_cache = None;
         self.bd_blur_cache.clear();
@@ -2449,9 +2409,6 @@ impl VulkanRenderer {
         need_layer_blit: bool,
     ) -> Result<[Option<vk::Pipeline>; PSO_COUNT], RenderError> {
         let mut mask = (1u16 << P_QUAD) | (1u16 << P_TEX);
-        if packet.ambient_backdrop.is_some() {
-            mask |= 1u16 << P_AMBIENT;
-        }
         let has_layers = batches
             .iter()
             .any(|b| matches!(b, RenderBatch::PushLayer { .. } | RenderBatch::PopLayer));
@@ -2729,7 +2686,7 @@ impl VulkanRenderer {
             self.batch_rebuilds += 1;
         }
         let clear_premul = packet.clear_color_linear;
-        let need_zero_clear = packet.ambient_backdrop.is_none() && clear_premul[3] < 0.999;
+        let need_zero_clear = clear_premul[3] < 0.999;
 
         if use_inter {
             let (w, h) = (
@@ -2809,8 +2766,6 @@ impl VulkanRenderer {
             )
         };
 
-        let ambient_bytes: Option<[u8; size_of::<GpuAmbientBackdrop>()]> =
-            packet.ambient_backdrop.map(bytemuck::cast);
         let clear_bits = clear_premul.map(f32::to_bits);
         let root_bd_prefix =
             find_static_root_backdrop(&self.plan.batches, &self.plan.quads, packet);
@@ -2824,7 +2779,6 @@ impl VulkanRenderer {
                         .is_some_and(|c| {
                             c.root_vp == root_vp
                                 && c.clear_bits == clear_bits
-                                && c.ambient == ambient_bytes
                                 && c.bd == *bd_item
                                 && c.clip_bytes == *clip_bytes
                                 && c.prefix_quad_bytes.as_slice() == pq
@@ -2866,8 +2820,8 @@ impl VulkanRenderer {
         let swap_lacks_dst = swap_frame
             .as_ref()
             .is_some_and(|sf| !sf.usage.contains(vk::ImageUsageFlags::TRANSFER_DST));
-        let need_layer_blit = use_inter && is_swapchain && swap_lacks_dst
-            || (!use_inter && swap_lacks_dst && (ambient_bytes.is_some() || root_bd_hit.is_some()));
+        let need_layer_blit = (use_inter && is_swapchain && swap_lacks_dst)
+            || (!use_inter && swap_lacks_dst && root_bd_hit.is_some());
         let frame_psos = Self::ensure_frame_psos(
             &self.psos,
             &self.plan.batches,
@@ -3084,104 +3038,6 @@ impl VulkanRenderer {
 
         let root_bd_blit =
             root_bd_hit.map(|_| scissor_rect.unwrap_or([0, 0, root_vp.0, root_vp.1]));
-        let ambient_blit = if root_bd_blit.is_some() {
-            None
-        } else if let Some(amb_bytes) = ambient_bytes {
-            let cache_valid = self
-                .ambient_cache
-                .as_ref()
-                .is_some_and(|c| c.active_vp == root_vp && c.params == amb_bytes);
-            if !cache_valid {
-                let cur_cap = self.ambient_cache.as_ref().map_or((0, 0), |c| c.cap);
-                let (cw, ch) = quantize_aux_capacity_clamped(root_vp, cur_cap);
-                let prev = self.ambient_cache.take().map(|e| (e.tex, e.cap));
-                let mut tex = self.reuse_or_create_aux_tex(slot, prev, (cw, ch))?;
-                let (amb_buf, amb_off, _) = {
-                    let frame_slot = &mut self.ring.slots[slot];
-                    frame_slot.upload.write_bytes(
-                        &self.ctx.device,
-                        &self.ctx.mem_props,
-                        &self.tracker,
-                        &mut frame_slot.retired_buffers,
-                        self.ctx.min_ubo_offset_alignment,
-                        &amb_bytes,
-                    )?
-                };
-                let amb_set = alloc_transient_ambient_set(
-                    &self.ctx,
-                    &mut self.ring.slots[slot],
-                    amb_buf,
-                    amb_off,
-                )?;
-                transition_image(
-                    &self.ctx.device,
-                    cmd,
-                    tex.image,
-                    &mut tex.layout,
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                );
-                let (vw, vh) = (root_vp.0.max(1), root_vp.1.max(1));
-                begin_dynamic_pass(
-                    &self.ctx.device,
-                    cmd,
-                    tex.view,
-                    (vw, vh),
-                    None,
-                    cw,
-                    ch,
-                    vk::AttachmentLoadOp::DONT_CARE,
-                    [0.0; 4],
-                );
-                let pso = frame_psos[P_AMBIENT].expect("ambient pso");
-                let pc = PushConstants {
-                    viewport: [vw as f32, vh as f32],
-                    inv_viewport: [1.0 / vw as f32, 1.0 / vh as f32],
-                    base_instance: 0,
-                    extra_idx: 0,
-                    pad0: 0,
-                    pad1: 0,
-                };
-                let pl = self.ctx.layouts().for_kind(LayoutKind::Ambient);
-                unsafe {
-                    self.ctx
-                        .device
-                        .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pso);
-                    self.ctx.device.cmd_bind_descriptor_sets(
-                        cmd,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        pl,
-                        0,
-                        &[frame_set, amb_set],
-                        &[],
-                    );
-                    self.ctx.device.cmd_push_constants(
-                        cmd,
-                        pl,
-                        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                        0,
-                        bytemuck::bytes_of(&pc),
-                    );
-                    self.ctx.device.cmd_draw(cmd, 3, 1, 0, 0);
-                    self.ctx.device.cmd_end_rendering(cmd);
-                }
-                transition_image(
-                    &self.ctx.device,
-                    cmd,
-                    tex.image,
-                    &mut tex.layout,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                );
-                self.ambient_cache = Some(AmbientCache {
-                    tex,
-                    cap: (cw, ch),
-                    active_vp: root_vp,
-                    params: amb_bytes,
-                });
-            }
-            Some(scissor_rect.unwrap_or([0, 0, root_vp.0, root_vp.1]))
-        } else {
-            None
-        };
 
         let (mut max_bd_slots, mut max_layer_depth, mut cur_depth) = (0usize, 0usize, 0usize);
         for b in &self.plan.batches {
@@ -3238,36 +3094,7 @@ impl VulkanRenderer {
             )
         };
 
-        let mut blit_ambient_shader: Option<(vk::ImageView, (u32, u32), (u32, u32))> = None;
-        if let Some(amb_rect) = ambient_blit {
-            if root_can_copy_dst {
-                let ac = self.ambient_cache.as_mut().expect("ambient cache");
-                cmd_copy_image_region(
-                    &self.ctx.device,
-                    cmd,
-                    ac.tex.image,
-                    &mut ac.tex.layout,
-                    root_image,
-                    &mut root_layout,
-                    amb_rect[0] as i32,
-                    amb_rect[1] as i32,
-                    amb_rect[0] as i32,
-                    amb_rect[1] as i32,
-                    amb_rect[2],
-                    amb_rect[3],
-                );
-            } else {
-                let ac = self.ambient_cache.as_mut().expect("ambient cache");
-                transition_image(
-                    &self.ctx.device,
-                    cmd,
-                    ac.tex.image,
-                    &mut ac.tex.layout,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                );
-                blit_ambient_shader = Some((ac.tex.view, ac.active_vp, ac.cap));
-            }
-        }
+        let mut blit_root_bd_shader: Option<(vk::ImageView, (u32, u32), (u32, u32))> = None;
         if let Some(rb_rect) = root_bd_blit {
             if root_can_copy_dst {
                 let rc = self.root_bd_cache.as_mut().expect("root bd cache");
@@ -3294,49 +3121,47 @@ impl VulkanRenderer {
                     &mut rc.tex.layout,
                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 );
-                blit_ambient_shader = Some((rc.tex.view, rc.root_vp, rc.cap));
+                blit_root_bd_shader = Some((rc.tex.view, rc.root_vp, rc.cap));
             }
         }
 
-        let clear_quad_off =
-            if scissor_rect.is_some() && ambient_blit.is_none() && root_bd_blit.is_none() {
-                if let Some([dx, dy, dw, dh]) = scissor_rect
-                    && clear_premul != [0.0; 4]
-                {
-                    let q = EffectQuad::solid(
-                        [dx as f32, dy as f32, dw as f32, dh as f32],
-                        [0.0; 4],
-                        clear_premul,
-                        0,
-                        0,
-                    );
-                    let frame_slot = &mut self.ring.slots[slot];
-                    let (buf, off, len) = frame_slot.upload.write_bytes(
-                        &self.ctx.device,
-                        &self.ctx.mem_props,
-                        &self.tracker,
-                        &mut frame_slot.retired_buffers,
-                        self.ctx.min_ssbo_offset_alignment,
-                        bytemuck::bytes_of(&q),
-                    )?;
-                    let set = alloc_transient_data_set(
-                        &self.ctx,
-                        frame_slot,
-                        &mut self.scratch_data_sets,
-                        buf,
-                        off,
-                        len,
-                    )?;
-                    Some(set)
-                } else {
-                    None
-                }
+        let clear_quad_off = if scissor_rect.is_some() && root_bd_blit.is_none() {
+            if let Some([dx, dy, dw, dh]) = scissor_rect
+                && clear_premul != [0.0; 4]
+            {
+                let q = EffectQuad::solid(
+                    [dx as f32, dy as f32, dw as f32, dh as f32],
+                    [0.0; 4],
+                    clear_premul,
+                    0,
+                    0,
+                );
+                let frame_slot = &mut self.ring.slots[slot];
+                let (buf, off, len) = frame_slot.upload.write_bytes(
+                    &self.ctx.device,
+                    &self.ctx.mem_props,
+                    &self.tracker,
+                    &mut frame_slot.retired_buffers,
+                    self.ctx.min_ssbo_offset_alignment,
+                    bytemuck::bytes_of(&q),
+                )?;
+                let set = alloc_transient_data_set(
+                    &self.ctx,
+                    frame_slot,
+                    &mut self.scratch_data_sets,
+                    buf,
+                    off,
+                    len,
+                )?;
+                Some(set)
             } else {
                 None
-            };
+            }
+        } else {
+            None
+        };
 
         let clear_zero_bd = if scissor_rect.is_some()
-            && ambient_blit.is_none()
             && root_bd_blit.is_none()
             && clear_premul[3] < 0.999
         {
@@ -3453,12 +3278,9 @@ impl VulkanRenderer {
                 r_layout,
                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             );
-            let load_op = if *cl
-                || scissor_rect.is_some()
-                || (ambient_blit.is_some() && blit_ambient_shader.is_none())
-            {
+            let load_op = if *cl || scissor_rect.is_some() {
                 vk::AttachmentLoadOp::LOAD
-            } else if blit_ambient_shader.is_some() {
+            } else if blit_root_bd_shader.is_some() {
                 vk::AttachmentLoadOp::DONT_CARE
             } else {
                 vk::AttachmentLoadOp::CLEAR
@@ -3478,7 +3300,7 @@ impl VulkanRenderer {
             let mut active_set1 = None;
             if !*cl {
                 *cl = true;
-                if let Some((src_view, src_act, src_cap)) = blit_ambient_shader {
+                if let Some((src_view, src_act, src_cap)) = blit_root_bd_shader {
                     let (uv_scale, uv_min, uv_max) = uv_subregion_params(src_act, src_cap);
                     let u = BackdropUniform {
                         rect: [0.0; 4],
@@ -3541,7 +3363,7 @@ impl VulkanRenderer {
                         s.ctx.device.cmd_draw(cmd, 3, 1, 0, 0);
                     }
                     active_pso = Some(P_LAYER);
-                } else if scissor_rect.is_some() && ambient_blit.is_none() {
+                } else if scissor_rect.is_some() {
                     if let Some(zset) = clear_zero_bd {
                         let pso = frame_psos[P_KAWASE_DOWN].expect("kawase pso");
                         let pl = s.ctx.layouts().for_kind(LayoutKind::Layer);
@@ -3946,7 +3768,6 @@ impl VulkanRenderer {
                                     copy_rect,
                                     root_vp,
                                     clear_bits,
-                                    ambient_bytes,
                                     self.root_bd_cache.as_ref(),
                                     bd.blur_px,
                                     self.aux_alloc_gen,
@@ -4416,7 +4237,6 @@ impl VulkanRenderer {
                                     cap: (rc_w, rc_h),
                                     root_vp,
                                     clear_bits,
-                                    ambient: ambient_bytes,
                                     bd: bd_item,
                                     clip_bytes: clip_bytes.clone(),
                                     prefix_quad_bytes: pq,
@@ -4773,7 +4593,7 @@ impl VulkanRenderer {
                 )?;
             }
 
-            if !cleared && (ambient_blit.is_none() || blit_ambient_shader.is_some()) {
+            if !cleared {
                 ensure_root(
                     self,
                     &mut active_pass,
@@ -4972,8 +4792,7 @@ impl VulkanRenderer {
             total_us,
             self.ctx.backend_label,
         );
-        stats.draw_calls = stats.draw_calls.saturating_sub(merged_tex_draws)
-            + usize::from(packet.ambient_backdrop.is_some());
+        stats.draw_calls = stats.draw_calls.saturating_sub(merged_tex_draws);
         Ok(stats)
     }
 }

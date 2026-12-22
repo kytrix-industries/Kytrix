@@ -35,7 +35,7 @@ fn minimal_clean_workspace() -> TempDir {
 }
 
 #[test]
-fn clean_workspace_passes_all_seventeen_checks() {
+fn clean_workspace_passes_all_eighteen_checks() {
     let dir = minimal_clean_workspace();
     audit::run(dir.path()).expect("clean workspace passes audit");
 }
@@ -454,10 +454,10 @@ fn ui_and_platform_no_features_svg_assets_win32_and_macos_invariants_reject_forb
     write_file(
         dir.path(),
         "crates/platform/desktop_window/src/macos/window.rs",
-        "pub fn mac_win() { let _ = CVDisplayLink; }\n",
+        "pub fn mac_win() { let _ = (NSVisualEffectView, NSVisualEffectState::Active, CVDisplayLink); }\n",
     );
     let err = audit::run(dir.path()).expect_err("ui/platform/svg invariants must fail");
-    assert!(matches!(err, AuditError::Violations { violations: 12 }));
+    assert!(matches!(err, AuditError::Violations { violations: 11 }));
 }
 
 #[test]
@@ -1181,4 +1181,121 @@ fn audio_pipeline_invariants_rejects_missing_build_rs_and_missing_generated_incl
         "include!(concat!(env!(\"OUT_DIR\"), \"/generated_presets.rs\"));\n",
     );
     audit::run(dir.path()).expect("present build.rs and prod generated_presets include pass");
+}
+
+#[test]
+fn win32_dcomp_invariants_require_noredirection_and_composition_and_forbid_gdi_brushes() {
+    let dir = minimal_clean_workspace();
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_window/src/windows/window.rs",
+        "pub fn create() { let _ = WS_EX_NOREDIRECTIONBITMAP; }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_window/src/windows/composition.rs",
+        "pub fn compose() { let _ = (CreateHostBackdropBrush, CLSID_D2D1GaussianBlur); }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_render/src/windows/dcomp.rs",
+        "pub fn present() {}\n",
+    );
+    audit::run(dir.path()).expect("valid frosted Win32 DComp setup passes");
+
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_window/src/windows/window.rs",
+        "pub fn bad_win() { let _ = (CreateSolidBrush, FillRect, KYTRIX_CANVAS_BG_COLORREF, DwmFlush); }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_window/src/windows/composition.rs",
+        "pub fn bad_comp() {}\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_render/src/windows/dcomp.rs",
+        "pub fn bad_dc() { let _ = (WS_EX_NOREDIRECTIONBITMAP, IDCompositionRectangleClip, SetClip); }\n",
+    );
+    let err = audit::run(dir.path()).expect_err("win32-dcomp-invariants violations must fail");
+    assert!(matches!(err, AuditError::Violations { violations: 10 }));
+}
+
+#[test]
+fn frosted_backdrop_invariants_forbid_ambient_symbols_and_enforce_platform_and_theme_rules() {
+    let dir = minimal_clean_workspace();
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_window/src/macos/window.rs",
+        "pub fn mac() { let _ = (NSVisualEffectView, NSVisualEffectState::Active); }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_window/src/linux/window.rs",
+        "pub fn lin() { let _ = \"ext_background_effect_manager_v1\"; }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/ui/src/theme.rs",
+        concat!(
+            "pub enum SurfaceRole { Canvas = 0, GlassPanel = 1 }\n",
+            "fn build_surfaces(p: &TerminalPalette, r: &RadiusTokens) -> [Arc<VisualStyle>; 2] {\n",
+            "    [\n",
+            "        Arc::new(VisualStyle::default()),\n",
+            "        Arc::new(VisualStyle::default().with_background(p.glass_panel).with_radius(r.base)),\n",
+            "    ]\n",
+            "}\n",
+            "fn build_overlay_surfaces(p: &TerminalPalette, r: &RadiusTokens) -> [Arc<VisualStyle>; 1] {\n",
+            "    [Arc::new(VisualStyle::default().with_backdrop_blur(px(32.0)).with_background(p.glass_floating))]\n",
+            "}\n",
+            "#[cfg(test)]\n",
+            "fn test_only_legacy() {\n",
+            "    let _ = (CircadianTokens, PANEL_BACKDROP_BLUR_PX, P_AMBIENT, circadian_backdrop);\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/ui/src/theme_tests.rs",
+        "pub fn test_helper() { let _ = (CircadianPreset, AmbientCache, set_canvas_backdrop); }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/ui/tests/integration.rs",
+        "#[test]\nfn integration() { let _ = (CircadianBackdropController, GpuAmbientBackdrop, canvas_ambient); }\n",
+    );
+    audit::run(dir.path()).expect("clean frosted backdrop setup and test-only symbols pass");
+
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_window/src/macos/window.rs",
+        "pub fn mac_missing() {}\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_window/src/linux/window.rs",
+        "pub fn lin_missing() {}\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/ui/src/theme.rs",
+        concat!(
+            "pub enum SurfaceRole { Canvas = 0, GlassPanel = 1 }\n",
+            "fn build_surfaces(p: &TerminalPalette, r: &RadiusTokens) -> [Arc<VisualStyle>; 2] {\n",
+            "    [\n",
+            "        Arc::new(VisualStyle::default()),\n",
+            "        Arc::new(VisualStyle::default().with_background(p.glass_panel).with_backdrop_blur(px(20.0))),\n",
+            "    ]\n",
+            "}\n",
+            "pub fn legacy_a() {\n",
+            "    let _ = (CircadianTokens, CircadianPreset, AmbientSpotlight, ProgressiveFrost);\n",
+            "    let _ = (CanvasBackdrop, CircadianBackdropController, PANEL_BACKDROP_BLUR_PX, FROST_EDGE_HEIGHT_PX);\n",
+            "    let _ = (BACKDROP_QUANTIZE_SECS, GpuAmbientBackdrop, P_AMBIENT, AmbientCache);\n",
+            "    let _ = (circadian_backdrop, set_canvas_backdrop, ambient_backdrop, canvas_ambient);\n",
+            "}\n",
+        ),
+    );
+    let err = audit::run(dir.path()).expect_err("frosted-backdrop-invariants violations must fail");
+    assert!(matches!(err, AuditError::Violations { violations: 20 }));
 }

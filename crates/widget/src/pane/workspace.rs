@@ -2933,7 +2933,7 @@ impl WorkspaceStage {
     ) {
         self.close_active_popover_immediate(window, reactive, host);
         let stage_theme = host.current_theme(reactive);
-        window.set_clear_color(stage_theme.palette.canvas);
+        window.apply_canvas_theme(&stage_theme);
         let active_gallery_pane = self.gallery.active_pane().cloned();
         let gallery_animating = self.gallery.phase().is_animating();
         let hoisted_drag_pane = self.drag_state.hoisted_pane.clone();

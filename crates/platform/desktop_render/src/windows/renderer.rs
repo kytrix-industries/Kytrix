@@ -1,4 +1,6 @@
-use std::{collections::VecDeque, ffi::c_void, mem::size_of, sync::Arc, time::Instant};
+use std::{
+    collections::VecDeque, ffi::c_void, mem::size_of, ptr::NonNull, sync::Arc, time::Instant,
+};
 
 use ahash::AHashMap;
 use bytemuck::{Pod, Zeroable};
@@ -32,10 +34,9 @@ use crate::{
     color::{linear_to_srgb_u8, srgb_u8_to_linear},
     error::RenderError,
     packet::{
-        AtlasKind, AtlasSource, BackdropBlurItem, BatchPlan, EffectQuad, FramePacket,
-        GpuAmbientBackdrop, GpuChartGlow, GpuChartVertex, GpuClipEntry, GpuMotionSlot,
-        GpuTelemetry, RenderBatch, RenderDamage, RenderStats, ResourceId, RgbaImage, TexQuad,
-        TexSource,
+        AtlasKind, AtlasSource, BackdropBlurItem, BatchPlan, EffectQuad, FramePacket, GpuChartGlow,
+        GpuChartVertex, GpuClipEntry, GpuMotionSlot, GpuTelemetry, RenderBatch, RenderDamage,
+        RenderStats, ResourceId, RgbaImage, TexQuad, TexSource,
     },
     windows::{
         bootstrap::take_prewarmed_parts,
@@ -47,12 +48,15 @@ use crate::{
             fallback_rgba8_format, map_write_only_with, transition_resource,
         },
         pipeline::{
-            P_AMBIENT, P_BD_COMP, P_BRAND_LOADER, P_CHART, P_CHART_GLOW, P_KAWASE_DOWN, P_LAYER,
-            P_QUAD, P_TEX, PSO_COUNT, ROOT_CONSTANT_DWORDS,
+            P_BD_COMP, P_BRAND_LOADER, P_CHART, P_CHART_GLOW, P_KAWASE_DOWN, P_LAYER, P_QUAD,
+            P_TEX, PSO_COUNT, ROOT_CONSTANT_DWORDS,
         },
         swapchain::{D3d12Presenter, DCompSwapChainPresenter, PresentAcquire},
     },
 };
+
+pub type Win32BindSwapChainFn =
+    Arc<dyn Fn(Option<NonNull<c_void>>) -> Result<(), String> + Send + Sync>;
 
 const IMAGE_CACHE_MAX_ENTRIES: usize = 512;
 const SMALL_IMAGE_MAX_DIM: u32 = 128;
@@ -520,13 +524,18 @@ impl D3d12Renderer {
         width_px: u32,
         height_px: u32,
         mode: BackendMode,
+        bind_frosted_swapchain: Option<Win32BindSwapChainFn>,
     ) -> Result<Self, RenderError> {
+        if hwnd == 0 {
+            return Err(surface_err("null win32 hwnd"));
+        }
         Self::new_for_win32_window_with_ctx(
             acquire_shared_context(mode),
             HWND(hwnd as *mut c_void),
             flush_first_reveal,
             width_px,
             height_px,
+            bind_frosted_swapchain,
         )
     }
 
@@ -536,6 +545,7 @@ impl D3d12Renderer {
         flush_first_reveal: fn(),
         width_px: u32,
         height_px: u32,
+        bind_frosted_swapchain: Option<Win32BindSwapChainFn>,
     ) -> Result<Self, RenderError> {
         let pw = width_px.clamp(1, MAX_SURFACE_DIM);
         let ph = height_px.clamp(1, MAX_SURFACE_DIM);
@@ -548,6 +558,7 @@ impl D3d12Renderer {
                 hwnd,
                 pw,
                 ph,
+                bind_frosted_swapchain,
             )?);
             let mut r = Self::from_prewarmed_parts(
                 parts.ctx,
@@ -570,11 +581,16 @@ impl D3d12Renderer {
                 hwnd,
                 pw,
                 ph,
+                bind_frosted_swapchain.clone(),
             )?);
             Ok((Some(pres), None))
         })?;
         r.flush_first_reveal = flush_first_reveal;
         Ok(r)
+    }
+
+    pub fn supports_translucent_surface(&self) -> bool {
+        self.presenter.as_ref().is_some_and(|p| p.is_translucent())
     }
 
     #[cfg(test)]
@@ -1759,16 +1775,6 @@ impl D3d12Renderer {
             bytemuck::cast_slice(motion_slice),
         )?;
 
-        let ambient_srv = match packet.ambient_backdrop {
-            Some(amb) => Some(self.upload_transient_slice_srv(
-                slot,
-                size_of::<GpuAmbientBackdrop>() as u32,
-                1,
-                bytemuck::bytes_of(&amb),
-            )?),
-            None => None,
-        };
-
         if !(can_reuse && self.uploaded_gen == packet.generation && packet.generation != 0) {
             self.upload_images(slot, packet)?;
             self.remap_plan_image_atlas_uvs();
@@ -1898,7 +1904,6 @@ impl D3d12Renderer {
         set_root_constants(&cmd, &base_rc);
 
         let clear_premul = packet.clear_color_linear;
-        let root_needs_full_clear = target_cap.0 > root_vp.0 || target_cap.1 > root_vp.1;
         let layer_vp = (
             root_vp.0.min(self.layers.0.max(1)),
             root_vp.1.min(self.layers.1.max(1)),
@@ -1913,33 +1918,23 @@ impl D3d12Renderer {
             self.full_render_frames += 1;
         }
 
-        let bind_root = |s: &Self, cmd: &ID3D12GraphicsCommandList, cl: &mut bool| {
+        let bind_root = |cmd: &ID3D12GraphicsCommandList, cl: &mut bool| {
             bind_render_target(cmd, target_rtv, root_vp, scissor_rect);
             if !*cl {
                 *cl = true;
                 if let Some([dx, dy, dw, dh]) = scissor_rect {
-                    if ambient_srv.is_none() {
-                        let rect = RECT {
-                            left: dx as i32,
-                            top: dy as i32,
-                            right: (dx + dw) as i32,
-                            bottom: (dy + dh) as i32,
-                        };
-                        unsafe {
-                            cmd.ClearRenderTargetView(target_rtv, &clear_premul, Some(&[rect]));
-                        }
+                    let rect = RECT {
+                        left: dx as i32,
+                        top: dy as i32,
+                        right: (dx + dw) as i32,
+                        bottom: (dy + dh) as i32,
+                    };
+                    unsafe {
+                        cmd.ClearRenderTargetView(target_rtv, &clear_premul, Some(&[rect]));
                     }
-                } else if ambient_srv.is_none() || root_needs_full_clear {
+                } else {
                     unsafe {
                         cmd.ClearRenderTargetView(target_rtv, &clear_premul, None);
-                    }
-                }
-                if let Some(amb_idx) = ambient_srv {
-                    let pso = s.ctx.psos.try_get(P_AMBIENT).expect("ambient pso");
-                    unsafe {
-                        cmd.SetPipelineState(pso);
-                        cmd.SetGraphicsRoot32BitConstant(0, amb_idx, 6);
-                        cmd.DrawInstanced(3, 1, 0, 0);
                     }
                 }
             }
@@ -2019,7 +2014,7 @@ impl D3d12Renderer {
                                 .rtv_cpu(self.layers.2[parent_slot].rtv_slot);
                             bind_render_target(&cmd, parent_rtv, layer_vp, None);
                         } else {
-                            bind_root(self, &cmd, &mut cleared);
+                            bind_root(&cmd, &mut cleared);
                         }
                         let pso = self.ctx.psos.try_get(P_LAYER).expect("layer pso");
                         unsafe {
@@ -2034,7 +2029,7 @@ impl D3d12Renderer {
                 }
                 RenderBatch::BackdropBlur(idx) => {
                     if !cleared {
-                        bind_root(self, &cmd, &mut cleared);
+                        bind_root(&cmd, &mut cleared);
                     }
                     if let Some(bd) = packet.backdrop_blurs.get(idx as usize) {
                         let target_slot = lstack.last().map(|&(i, _)| i);
@@ -2069,7 +2064,7 @@ impl D3d12Renderer {
                         let rtv = self.descriptors.rtv_cpu(self.layers.2[lslot].rtv_slot);
                         bind_render_target(&cmd, rtv, layer_vp, None);
                     } else {
-                        bind_root(self, &cmd, &mut cleared);
+                        bind_root(&cmd, &mut cleared);
                     }
                     let mut next = Some(first);
                     while let Some(draw) = next.and_then(as_draw_batch) {
@@ -2145,7 +2140,7 @@ impl D3d12Renderer {
                     .rtv_cpu(self.layers.2[parent_slot].rtv_slot);
                 bind_render_target(&cmd, parent_rtv, layer_vp, None);
             } else {
-                bind_root(self, &cmd, &mut cleared);
+                bind_root(&cmd, &mut cleared);
             }
             let pso = self.ctx.psos.try_get(P_LAYER).expect("layer pso");
             unsafe {
@@ -2157,7 +2152,7 @@ impl D3d12Renderer {
             }
         }
         if !cleared {
-            bind_root(self, &cmd, &mut cleared);
+            bind_root(&cmd, &mut cleared);
         }
 
         if is_swapchain {
@@ -2218,16 +2213,12 @@ impl D3d12Renderer {
             t0.elapsed().as_micros() as u64,
             self.ctx.backend_label,
         );
-        stats.draw_calls = stats.draw_calls.saturating_sub(merged_tex_draws)
-            + usize::from(packet.ambient_backdrop.is_some());
+        stats.draw_calls = stats.draw_calls.saturating_sub(merged_tex_draws);
         Ok(stats)
     }
 
     fn ensure_frame_psos(&self, packet: &FramePacket<'_>) -> Result<(), RenderError> {
         let mut mask = (1u16 << P_QUAD) | (1u16 << P_TEX);
-        if packet.ambient_backdrop.is_some() {
-            mask |= 1u16 << P_AMBIENT;
-        }
         if !packet.backdrop_blurs.is_empty() {
             mask |= (1u16 << P_KAWASE_DOWN) | (1u16 << P_BD_COMP);
         }

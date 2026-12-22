@@ -32,8 +32,8 @@ fn build_spv_bytes(generator: u32, entry_points: &[(u32, &str)]) -> Vec<u8> {
 }
 
 #[test]
-fn shader_specs_cover_all_17_vulkan_stages_uniquely() {
-    assert_eq!(SHADER_SPECS.len(), 17);
+fn shader_specs_cover_all_15_vulkan_stages_uniquely() {
+    assert_eq!(SHADER_SPECS.len(), 15);
 
     let mut glsl_files = BTreeSet::new();
     let mut spv_files = BTreeSet::new();
@@ -57,6 +57,10 @@ fn shader_specs_cover_all_17_vulkan_stages_uniquely() {
         assert!(spv_files.insert(spec.spv_file));
     }
 
+    assert!(!glsl_files.contains("ambient.vert"));
+    assert!(!glsl_files.contains("ambient.frag"));
+    assert!(!spv_files.contains("vs_ambient.spv"));
+    assert!(!spv_files.contains("fs_ambient.spv"));
     assert!(glsl_files.contains("brand_loader.vert"));
     assert!(glsl_files.contains("brand_loader.frag"));
     assert!(spv_files.contains("vs_brand_loader.spv"));

@@ -30,8 +30,8 @@ use super::{
         compute_centered_origin_y, compute_traffic_light_inset_for_span,
         compute_traffic_light_inset_left, flip_cocoa_y, flip_rect_to_cocoa, is_in_drag_region,
         measure_window_traffic_light_inset_left_with, measure_window_traffic_light_min_x_with,
-        plan_traffic_light_layout, resolve_titlebar_double_click_action,
-        system_titlebar_double_click_action,
+        plan_traffic_light_layout, resolve_macos_frosted_active,
+        resolve_titlebar_double_click_action, system_titlebar_double_click_action,
     },
     cursor::{cursor_pixel_size, cursor_source},
     event_loop::{
@@ -48,9 +48,10 @@ use super::{
     },
     stealth::MacOsStealthGuard,
     window::{
-        DisplayLinkDrawableSlot, MacOsWindow, appearance_from_dark, diff_modifier_flags,
-        is_on_traffic_light_button_with, is_system_dark_mode, refresh_rate_from_hz,
-        stealth_window_origin, translate_other_mouse_button, translate_scroll_phase,
+        DisplayLinkDrawableSlot, MacOsWindow, MacOsWindowShared, appearance_from_dark,
+        diff_modifier_flags, is_macos_reduce_transparency_enabled, is_on_traffic_light_button_with,
+        is_system_dark_mode, refresh_rate_from_hz, stealth_window_origin,
+        translate_other_mouse_button, translate_scroll_phase,
     },
     window_ffi::{default_activation_policy, default_window_origin},
 };
@@ -926,6 +927,32 @@ fn macos_non_appkit_unit_seams_and_slot() {
 
     assert!(MacOsEventLoop::new(Dispatcher::new()).is_err());
     assert!(MacOsWindow::create(&WindowConfig::default(), Dispatcher::new()).is_err());
+    assert!(!resolve_macos_frosted_active(false, false));
+    assert!(!resolve_macos_frosted_active(false, true));
+    assert!(!resolve_macos_frosted_active(true, true));
+    assert!(resolve_macos_frosted_active(true, false));
+    let _ = is_macos_reduce_transparency_enabled();
+
+    let non_frosted_shared = MacOsWindowShared::new_for_frosted_test(false);
+    assert!(!non_frosted_shared.backdrop_blur_available());
+    assert!(!non_frosted_shared.sync_backdrop_blur_availability(None, true));
+
+    let frosted_shared = MacOsWindowShared::new_for_frosted_test(true);
+    assert!(frosted_shared.backdrop_blur_available());
+    assert!(!frosted_shared.sync_backdrop_blur_availability(None, true));
+    assert!(frosted_shared.sync_backdrop_blur_availability(None, false));
+    assert!(!frosted_shared.backdrop_blur_available());
+    assert!(frosted_shared.is_metal_layer_opaque());
+    assert!(frosted_shared.sync_backdrop_blur_availability(None, true));
+    assert!(frosted_shared.backdrop_blur_available());
+    assert!(!frosted_shared.is_metal_layer_opaque());
+    assert_eq!(
+        frosted_shared.drain_test_inputs(),
+        vec![
+            WindowEvent::BackdropBlurAvailabilityChanged(false),
+            WindowEvent::BackdropBlurAvailabilityChanged(true),
+        ]
+    );
 
     let disp = Dispatcher::new();
     let activated = Arc::new(AtomicBool::new(false));

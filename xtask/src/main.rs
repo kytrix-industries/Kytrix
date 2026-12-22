@@ -318,7 +318,7 @@ fn print_usage() {
         "  cargo xtask verify-dxil\n",
         "  cargo xtask verify-spv\n",
         "\n",
-        "audit runs all 16 zero-allowlist UI, OS SDK boundary, workspace feature, FFI shell, and test hygiene checks.\n",
+        "audit runs all 18 zero-allowlist UI, OS SDK boundary, workspace feature, FFI shell, and test hygiene checks.\n",
         "\n",
         "bump-version bumps [workspace.package] version in Cargo.toml and the top-level\n",
         "version in Packager.toml, and creates release_notes/vX.Y.Z/en.md and zh-CN.md\n",
@@ -334,10 +334,10 @@ fn print_usage() {
         "verify orchestrates fmt, audit, clippy, workspace tests, coverage, perf-gate,\n",
         "verify-dxil (Windows), and verify-spv (Linux).\n",
         "\n",
-        "verify-dxil recompiles all 17 D3D12 HLSL entry points via dxc.exe and compares\n",
+        "verify-dxil recompiles all 15 D3D12 HLSL entry points via dxc.exe and compares\n",
         "each output byte-for-byte against the committed .dxil files.\n",
         "\n",
-        "verify-spv recompiles all 17 Linux Vulkan GLSL shaders via glslangValidator,\n",
+        "verify-spv recompiles all 15 Linux Vulkan GLSL shaders via glslangValidator,\n",
         "validates with spirv-val --target-env vulkan1.3, and verifies entry-point/bytecode parity.\n",
     ));
 }

@@ -527,10 +527,20 @@ pub(crate) fn canvas_background_rgb(dark_mode: bool) -> (f64, f64, f64) {
     }
 }
 
-pub(crate) fn update_window_background(window: &NSWindow, dark_mode: bool) {
-    let (r, g, b) = canvas_background_rgb(dark_mode);
-    let color = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0);
-    window.setBackgroundColor(Some(&color));
+pub(crate) fn resolve_macos_frosted_active(requested: bool, reduce_transparency: bool) -> bool {
+    requested && !reduce_transparency
+}
+
+pub(crate) fn update_window_background(window: &NSWindow, dark_mode: bool, frosted_active: bool) {
+    if frosted_active {
+        window.setOpaque(false);
+        window.setBackgroundColor(Some(&NSColor::clearColor()));
+    } else {
+        window.setOpaque(true);
+        let (r, g, b) = canvas_background_rgb(dark_mode);
+        let color = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0);
+        window.setBackgroundColor(Some(&color));
+    }
 }
 
 pub(crate) fn configure_window_chrome(
@@ -538,6 +548,7 @@ pub(crate) fn configure_window_chrome(
     borderless_chrome: bool,
     resizable: bool,
     dark_mode: bool,
+    frosted_active: bool,
 ) {
     if borderless_chrome {
         window.setTitlebarAppearsTransparent(true);
@@ -548,7 +559,10 @@ pub(crate) fn configure_window_chrome(
         behavior |= NSWindowCollectionBehavior::FullScreenPrimary;
         window.setCollectionBehavior(behavior);
     }
-    update_window_background(window, dark_mode);
+    if frosted_active {
+        window.setHasShadow(true);
+    }
+    update_window_background(window, dark_mode, frosted_active);
 }
 
 pub(crate) fn is_in_drag_region(pt: PointF, dpr: f32, chrome: &ChromeLayout) -> bool {

@@ -9,6 +9,7 @@ use ui::{
     controls::{
         feedback::BrandLoader,
         navigation::ScrollArea,
+        overlay::Popover,
         scrollbar::OverlayScrollbar,
         select::{MultiCombobox, SelectOption},
         slider::Slider,
@@ -22,7 +23,11 @@ use ui::{
         },
     },
     headless::{HeadlessApp, HeadlessBackend},
-    kit::{context::UiContext, format::format_price, surface::CanvasRoot},
+    kit::{
+        context::UiContext,
+        format::format_price,
+        surface::{CanvasRoot, GlassPanel},
+    },
     math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     perf::PerfSuite,
     reactive::ReactiveRuntime,
@@ -850,13 +855,207 @@ fn main() {
     #[cfg(target_os = "windows")]
     {
         let pso_iters = if cfg!(debug_assertions) { 3 } else { 9 };
-        suite.measure_probe_us("pso_library_load_all_9_us", 15_000.0, || {
-            ui::perf::bench_pso_library_load_all_9_us(pso_iters)
+        suite.measure_probe_us("pso_library_load_all_us", 15_000.0, || {
+            ui::perf::bench_pso_library_load_all_us(pso_iters)
+        });
+        let resize_iters = if cfg!(debug_assertions) { 2 } else { 7 };
+        suite.measure_probe_us("win32_frosted_resize_within_cap_us", 8_000.0, || {
+            ui::perf::bench_win32_frosted_resize_within_cap_us(resize_iters)
         });
         let wm_iters = if cfg!(debug_assertions) { 5 } else { 40 };
         suite.measure_probe_us("modal_wm_size_nonblocking_us", 500.0, || {
             ui::perf::bench_modal_wm_size_nonblocking_us(wm_iters)
         });
+    }
+
+    {
+        let fwin = headless
+            .create_window(
+                "perf-frosted-workspace",
+                LogicalSize::new(px(1280.0), px(720.0)),
+                ScaleFactor::ONE,
+            )
+            .expect("frosted workspace win");
+        let quote_node = {
+            let w = headless.window_mut(fwin).expect("w");
+            w.set_frosted_backdrop_active(true);
+            let mut ctx = UiContext::new(w, Theme::dark());
+            let root =
+                CanvasRoot::mount(&mut ctx, LayoutStyle::default().row().gap(px(8.0), px(8.0)));
+            let mut quote = root;
+            for p_idx in 0..4 {
+                let panel = GlassPanel::new()
+                    .layout(
+                        LayoutStyle::default()
+                            .column()
+                            .width(px(300.0))
+                            .height(px(680.0))
+                            .gap(px(0.0), px(4.0)),
+                    )
+                    .mount(&mut ctx, root);
+                for r in 0..16 {
+                    let row = ctx.mount_box(
+                        panel,
+                        LayoutStyle::default()
+                            .row()
+                            .width(px(280.0))
+                            .height(px(22.0)),
+                        VisualStyle::default(),
+                    );
+                    let txt = ctx.mount_text(
+                        row,
+                        "BTC-USDT 98,432.50",
+                        TextRole::Numeric,
+                        ctx.theme.palette.text_primary,
+                        LayoutStyle::default().width(px(200.0)).height(px(20.0)),
+                    );
+                    if p_idx == 0 && r == 0 {
+                        quote = txt;
+                    }
+                }
+            }
+            quote
+        };
+        let _ = headless.step_window(fwin, 16.0).expect("frosted init");
+        assert_eq!(
+            headless
+                .inspect_scene(fwin)
+                .expect("frosted scene")
+                .backdrop_blur_count,
+            0
+        );
+        let tel_before = headless.gpu_telemetry(fwin).unwrap_or_default();
+        let mut f_seq = 0u64;
+        suite.measure_us(
+            "ui_frosted_workspace_tick_partial_scissor_us",
+            3,
+            25,
+            2_500.0,
+            || {
+                f_seq += 1;
+                let _ = headless.window_mut(fwin).expect("w").set_text_paint_only(
+                    quote_node,
+                    format!("BTC-USDT {:.2}", 98_400.0 + (f_seq % 97) as f64),
+                );
+                let o = headless.step_window(fwin, 16.0).expect("frosted tick");
+                black_box(o.render_stats.draw_calls);
+            },
+        );
+        let tel_after = headless.gpu_telemetry(fwin).unwrap_or_default();
+        assert_eq!(
+            headless
+                .inspect_scene(fwin)
+                .expect("frosted scene")
+                .backdrop_blur_count,
+            0
+        );
+        assert!(tel_after.partial_scissor_frames > tel_before.partial_scissor_frames);
+        headless
+            .trim_idle_resources(fwin)
+            .expect("trim frosted workspace");
+
+        let owin = headless
+            .create_window(
+                "perf-frosted-overlay",
+                LogicalSize::new(px(1280.0), px(720.0)),
+                ScaleFactor::ONE,
+            )
+            .expect("frosted overlay win");
+        {
+            let w = headless.window_mut(owin).expect("w");
+            w.set_frosted_backdrop_active(true);
+            let theme = Theme::dark();
+            let mut ctx = UiContext::new(w, Arc::clone(&theme));
+            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let panel = GlassPanel::new()
+                .layout(
+                    LayoutStyle::default()
+                        .column()
+                        .width(px(1200.0))
+                        .height(px(640.0)),
+                )
+                .mount(&mut ctx, root);
+            let mut content = ChartContent::default();
+            let mut bars = Vec::with_capacity(800);
+            let mut pts = Vec::with_capacity(400);
+            for i in 0..800 {
+                let x = (i as f32) * 1.4;
+                let h = 30.0 + ((i * 13) % 140) as f32;
+                bars.push(BarInstance::candle(
+                    x,
+                    2.5,
+                    260.0 - h * 0.4,
+                    260.0 + h * 0.4,
+                    260.0 - h * 0.6,
+                    260.0 + h * 0.6,
+                    theme.market_color(i % 2 == 0),
+                ));
+                if i < 400 {
+                    pts.push(LogicalPoint::new(
+                        px(x * 2.5),
+                        px(280.0 + (i as f32 * 0.05).sin() * 90.0),
+                    ));
+                }
+            }
+            content.layers.push(ChartLayer::Bars(bars));
+            content.layers.push(ChartLayer::Polyline(PolylineLayer::new(
+                pts,
+                px(1.5),
+                theme.series_color(1),
+            )));
+            let anchor = ctx.mount_box(
+                panel,
+                LayoutStyle::default().size(px(120.0), px(28.0)),
+                VisualStyle::default(),
+            );
+            ctx.mount_chart(
+                panel,
+                content,
+                LayoutStyle::default().width(px(1160.0)).height(px(540.0)),
+            );
+            let _ = Popover::new()
+                .width(px(360.0))
+                .animate_enter(false)
+                .open_anchored(
+                    &mut ctx,
+                    anchor,
+                    |c, body| {
+                        for idx in 0..6 {
+                            c.mount_text(
+                                body,
+                                format!("Frosted Overlay Item #{idx}"),
+                                TextRole::Body,
+                                c.theme.palette.text_primary,
+                                LayoutStyle::default(),
+                            );
+                        }
+                    },
+                    None,
+                );
+        }
+        let init_overlay = headless.step_window(owin, 16.0).expect("overlay init");
+        assert!(
+            headless
+                .inspect_scene(owin)
+                .expect("overlay scene")
+                .backdrop_blur_count
+                >= 1
+        );
+        black_box(init_overlay.render_stats.draw_calls);
+        suite.measure_us(
+            "ui_frosted_overlay_dual_source_backdrop_us",
+            2,
+            15,
+            15_000.0,
+            || {
+                headless.window_mut(owin).expect("w").mark_scene_dirty();
+                let o = headless.step_window(owin, 16.0).expect("overlay step");
+                black_box(o.render_stats.draw_calls);
+            },
+        );
+        headless
+            .trim_idle_resources(owin)
+            .expect("trim frosted overlay");
     }
 
     #[cfg(target_os = "macos")]

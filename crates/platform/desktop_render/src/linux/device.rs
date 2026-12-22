@@ -17,8 +17,8 @@ use crate::{
     linux::{
         bootstrap::join_bootstrap_if_running,
         pipeline::{
-            PipelineLayouts, PsoBank, create_pso_bank_with_cache, default_pso_cache_dir,
-            pso_cache_file_path,
+            PipelineLayouts, PsoBank, compute_pso_cache_digest_with_dual_src,
+            create_pso_bank_with_cache_dual_src, default_pso_cache_dir, pso_cache_file_path,
         },
     },
 };
@@ -56,6 +56,7 @@ pub(crate) struct SharedVulkanContext {
     pub pipeline_cache_uuid: [u8; vk::UUID_SIZE],
     pub supports_swapchain: bool,
     pub supports_wayland_surface: bool,
+    pub supports_dual_src_blend: bool,
     alive: AtomicBool,
 }
 
@@ -88,21 +89,23 @@ impl SharedVulkanContext {
                 return Ok(Arc::clone(bank));
             }
         }
-        let digest = crate::linux::pipeline::compute_pso_cache_digest(
+        let digest = compute_pso_cache_digest_with_dual_src(
             render_format,
             self.adapter_key,
             self.driver_version,
             self.pipeline_cache_uuid,
+            self.supports_dual_src_blend,
         );
         let cache_path =
             pso_cache_file_path(self.psos_cache_dir.as_deref(), render_format, &digest);
-        let bank = Arc::new(create_pso_bank_with_cache(
+        let bank = Arc::new(create_pso_bank_with_cache_dual_src(
             &self.device,
             Arc::clone(&self.layouts),
             render_format,
             self.adapter_key,
             self.driver_version,
             self.pipeline_cache_uuid,
+            self.supports_dual_src_blend,
             cache_path,
         )?);
         let mut guard = self
@@ -260,6 +263,7 @@ struct PhysicalCandidate {
     queue_family_index: u32,
     timestamp_valid_bits: u32,
     supports_swapchain: bool,
+    supports_dual_src_blend: bool,
 }
 
 impl Clone for PhysicalCandidate {
@@ -271,6 +275,7 @@ impl Clone for PhysicalCandidate {
             queue_family_index: self.queue_family_index,
             timestamp_valid_bits: self.timestamp_valid_bits,
             supports_swapchain: self.supports_swapchain,
+            supports_dual_src_blend: self.supports_dual_src_blend,
         }
     }
 }
@@ -346,10 +351,13 @@ fn select_physical_candidate(
             continue;
         }
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default();
-        let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut features13);
-        unsafe {
-            instance.get_physical_device_features2(phys, &mut features2);
-        }
+        let supports_dual_src_blend = {
+            let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut features13);
+            unsafe {
+                instance.get_physical_device_features2(phys, &mut features2);
+            }
+            features2.features.dual_src_blend == vk::TRUE
+        };
         if features13.dynamic_rendering == vk::FALSE || features13.synchronization2 == vk::FALSE {
             continue;
         }
@@ -395,6 +403,7 @@ fn select_physical_candidate(
             queue_family_index,
             timestamp_valid_bits,
             supports_swapchain,
+            supports_dual_src_blend,
         });
     }
     select_ranked_candidate(&candidates, use_sw, &mut |c| c.device_type)
@@ -467,7 +476,13 @@ fn build_context_from_parts(
     let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
         .dynamic_rendering(true)
         .synchronization2(true);
-    let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut features13);
+    let mut enabled_features = vk::PhysicalDeviceFeatures::default();
+    if candidate.supports_dual_src_blend {
+        enabled_features.dual_src_blend = vk::TRUE;
+    }
+    let mut features2 = vk::PhysicalDeviceFeatures2::default()
+        .features(enabled_features)
+        .push_next(&mut features13);
     let dev_info = vk::DeviceCreateInfo::default()
         .push_next(&mut features2)
         .queue_create_infos(&queue_infos)
@@ -528,6 +543,7 @@ fn build_context_from_parts(
         pipeline_cache_uuid: candidate.props.pipeline_cache_uuid,
         supports_swapchain: candidate.supports_swapchain,
         supports_wayland_surface,
+        supports_dual_src_blend: candidate.supports_dual_src_blend,
         alive: AtomicBool::new(true),
     });
     let _ = ctx.psos_for_format(default_headless_render_format())?;

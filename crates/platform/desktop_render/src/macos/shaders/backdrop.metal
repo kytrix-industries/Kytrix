@@ -110,7 +110,44 @@ vertex CompositeOut vs_backdrop_composite(
     return res;
 }
 
-fragment float4 fs_backdrop_composite(
+inline float linear_to_srgb_ch(float c) {
+    float x = saturate(c);
+    if (x <= 0.0031308) {
+        return x * 12.92;
+    }
+    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+inline float3 linear_to_srgb(float3 c) {
+    return float3(
+        linear_to_srgb_ch(c.x),
+        linear_to_srgb_ch(c.y),
+        linear_to_srgb_ch(c.z)
+    );
+}
+
+inline float srgb_to_linear_ch(float c) {
+    float x = saturate(c);
+    if (x <= 0.04045) {
+        return x / 12.92;
+    }
+    return pow((x + 0.055) / 1.055, 2.4);
+}
+
+inline float3 srgb_to_linear(float3 c) {
+    return float3(
+        srgb_to_linear_ch(c.x),
+        srgb_to_linear_ch(c.y),
+        srgb_to_linear_ch(c.z)
+    );
+}
+
+struct DualSrcOut {
+    float4 color0 [[color(0), index(0)]];
+    float4 color1 [[color(0), index(1)]];
+};
+
+fragment DualSrcOut fs_backdrop_composite(
     CompositeOut input [[stage_in]],
     device const ClipEntry* clips [[buffer(1)]],
     device const MotionSlot* motions [[buffer(2)]],
@@ -130,7 +167,11 @@ fragment float4 fs_backdrop_composite(
     float4 s = src_tex.sample(linear_samp, uv, level(0.0));
     float n = fract(52.9829189 * fract(dot(floor(input.world_pos), float2(0.06711056, 0.00583715)))) - 0.5;
     float dither = n * (0.6 / 255.0);
-    float3 dither_scale = max(2.27 * sqrt(max(s.rgb, float3(0.0001))), float3(0.0004));
-    float3 rgb = saturate(s.rgb + dither_scale * dither);
-    return float4(rgb, 1.0) * mask;
+    float sa = saturate(s.a);
+    float3 srgb = saturate(linear_to_srgb(s.rgb) + float3(dither, dither, dither) * sa);
+    float3 rgb = min(srgb_to_linear(srgb), float3(sa, sa, sa));
+    DualSrcOut out_c;
+    out_c.color0 = float4(rgb, sa) * mask;
+    out_c.color1 = float4(0.0, 0.0, 0.0, mask);
+    return out_c;
 }

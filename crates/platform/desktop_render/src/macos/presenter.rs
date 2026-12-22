@@ -33,6 +33,7 @@ pub(crate) struct MetalPresenter {
     display_link_attached: Option<Arc<AtomicBool>>,
     take_drawable: Option<RawDrawableTakeFn>,
     active: (u32, u32),
+    frosted_backdrop: bool,
     in_modal_loop: bool,
     framebuffer_only: bool,
     current_drawable: Option<QueuedMetalDrawable>,
@@ -50,6 +51,7 @@ impl MetalPresenter {
         scale: f32,
         display_link_attached: Option<Arc<AtomicBool>>,
         take_drawable: Option<RawDrawableTakeFn>,
+        frosted_backdrop: bool,
     ) -> Result<Self, RenderError> {
         Self::new_with_colorspace(
             ctx,
@@ -59,6 +61,7 @@ impl MetalPresenter {
             scale,
             display_link_attached,
             take_drawable,
+            frosted_backdrop,
             &mut || CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })),
         )
     }
@@ -71,6 +74,7 @@ impl MetalPresenter {
         scale: f32,
         display_link_attached: Option<Arc<AtomicBool>>,
         take_drawable: Option<RawDrawableTakeFn>,
+        frosted_backdrop: bool,
         make_cs: &mut dyn FnMut() -> Option<CFRetained<CGColorSpace>>,
     ) -> Result<Self, RenderError> {
         let active = (
@@ -82,6 +86,7 @@ impl MetalPresenter {
             active,
             display_link_attached,
             take_drawable,
+            frosted_backdrop,
             &mut |l| {
                 l.setDevice(Some(&ctx.device));
                 l.setPixelFormat(MTLPixelFormat::BGRA8Unorm_sRGB);
@@ -91,6 +96,7 @@ impl MetalPresenter {
                 if l.maximumDrawableCount() != 3 {
                     l.setMaximumDrawableCount(3);
                 }
+                l.setOpaque(!frosted_backdrop);
                 l.setDisplaySyncEnabled(true);
                 l.setFramebufferOnly(true);
                 l.setPresentsWithTransaction(false);
@@ -106,6 +112,7 @@ impl MetalPresenter {
         active: (u32, u32),
         display_link_attached: Option<Arc<AtomicBool>>,
         take_drawable: Option<RawDrawableTakeFn>,
+        frosted_backdrop: bool,
         configure: &mut dyn FnMut(&CAMetalLayer) -> Result<(), RenderError>,
     ) -> Result<Self, RenderError> {
         configure(&layer)?;
@@ -114,11 +121,16 @@ impl MetalPresenter {
             display_link_attached,
             take_drawable,
             active,
+            frosted_backdrop,
             in_modal_loop: false,
             framebuffer_only: true,
             current_drawable: None,
             resize_buffers_count: 0,
         })
+    }
+
+    pub(crate) fn is_translucent(&self) -> bool {
+        self.frosted_backdrop
     }
 
     pub(crate) fn active_dimensions(&self) -> (u32, u32) {

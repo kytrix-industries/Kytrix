@@ -69,7 +69,7 @@ pub struct UiContext<'a> {
 
 impl<'a> UiContext<'a> {
     pub fn new(window: &'a mut Window, theme: Arc<Theme>) -> Self {
-        window.set_clear_color(theme.palette.canvas);
+        window.apply_canvas_theme(&theme);
         window.set_reduce_motion(theme.config.reduce_motion);
         window.set_tooltip_style(theme.tooltip_style());
         Self { window, theme }

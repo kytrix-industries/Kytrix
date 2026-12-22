@@ -11,6 +11,9 @@ pub type BackendMode = platform_desktop_render::capacity::BackendMode;
 
 pub trait RendererBackend {
     fn backend_name(&self) -> &'static str;
+    fn supports_translucent_surface(&self) -> bool {
+        false
+    }
     fn completed_fence(&self) -> u64;
     fn render_frame(
         &mut self,

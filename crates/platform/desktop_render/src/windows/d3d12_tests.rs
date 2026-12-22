@@ -62,9 +62,9 @@ use crate::{
     error::RenderError,
     packet::{
         AtlasDirtyRectRef, AtlasKind, AtlasPageRef, AtlasSource, BackdropBlurItem, ChartDrawItem,
-        DecodedImage, EffectQuad, FramePacket, GpuAmbientBackdrop, GpuBrandLoader, GpuChartGlow,
-        GpuChartVertex, GpuClipEntry, GpuMotionSlot, GpuTelemetry, RenderBatch, RenderDamage,
-        ResourceId, TessellatedChart, TexQuad, TexSource,
+        DecodedImage, EffectQuad, FramePacket, GpuBrandLoader, GpuChartGlow, GpuChartVertex,
+        GpuClipEntry, GpuMotionSlot, GpuTelemetry, RenderBatch, RenderDamage, ResourceId,
+        TessellatedChart, TexQuad, TexSource,
     },
     windows::{
         bootstrap::{
@@ -87,11 +87,11 @@ use crate::{
             fallback_rgba8_format, map_write_only_with, require_com, submit_cmd_list_with,
             transition_resource,
         },
-        perf::bench_pso_library_load_all_9_us,
+        perf::{bench_pso_library_load_all_us, bench_win32_frosted_resize_within_cap_us},
         pipeline::{
-            P_AMBIENT, P_CHART, PSO_COUNT, PsoBank, PsoSlotCell, compile_indices_parallel_with,
-            compute_pso_cache_digest, create_all_pipelines_with, create_pso_bank_with_cache,
-            create_pso_bank_with_ops, create_universal_root_signature,
+            P_BD_COMP, P_CHART, P_QUAD, PSO_COUNT, PsoBank, PsoSlotCell,
+            compile_indices_parallel_with, compute_pso_cache_digest, create_all_pipelines_with,
+            create_pso_bank_with_cache, create_pso_bank_with_ops, create_universal_root_signature,
             create_universal_root_signature_with, decode_pso_cache_file, default_pso_cache_path,
             device_supports_pipeline_library, encode_pso_cache_file, pipeline_err,
             pso_cache_path_from_base, serialize_psos_to_library, serialize_psos_to_library_with,
@@ -431,7 +431,6 @@ struct TestScene {
     generation: u64,
     viewport_px: [u32; 2],
     clear_color_linear: [f32; 4],
-    ambient_backdrop: Option<GpuAmbientBackdrop>,
     clips: Vec<GpuClipEntry>,
     quads: Vec<EffectQuad>,
     tex_quads: Vec<TexQuad>,
@@ -450,7 +449,6 @@ impl TestScene {
         self.generation = self.generation.wrapping_add(1).max(1);
         self.viewport_px = [vp[0].max(1), vp[1].max(1)];
         self.clear_color_linear = clear_linear;
-        self.ambient_backdrop = None;
         self.clips.clear();
         self.quads.clear();
         self.tex_quads.clear();
@@ -585,7 +583,6 @@ impl TestScene {
             viewport_px: self.viewport_px,
             clear_color_linear: self.clear_color_linear,
             generation: self.generation,
-            ambient_backdrop: self.ambient_backdrop,
             clips: &self.clips,
             quads: &self.quads,
             tex_quads: &self.tex_quads,
@@ -1334,6 +1331,7 @@ fn d3d12_dcomp_presenter_lifecycle_resize_and_trim() {
             120,
             80,
             BackendMode::Auto,
+            None,
         )
         .is_err()
     );
@@ -1386,8 +1384,10 @@ fn d3d12_dcomp_presenter_lifecycle_resize_and_trim() {
         320,
         200,
         BackendMode::Auto,
+        None,
     )
     .expect("dcomp renderer");
+    assert!(!dc.supports_translucent_surface());
     let initial_bytes = dc.committed_gpu_bytes();
     assert!(dc.surface_capacity_dimensions().is_some());
     assert!(initial_bytes > 0);
@@ -1698,7 +1698,6 @@ fn d3d12_visual_rendering_partial_damage_lru_and_blending() {
 
         let mut dl = TestScene::default();
         dl.reset([128, 128], hex_linear(CANVAS_BG_HEX));
-        dl.ambient_backdrop = Some(GpuAmbientBackdrop::default());
         dl.clips.push(GpuClipEntry {
             rect: [0.0, 0.0, 128.0, 128.0],
             radii: [4.0; 4],
@@ -2020,7 +2019,6 @@ fn d3d12_visual_rendering_partial_damage_lru_and_blending() {
     let bg = hex_linear(CANVAS_BG_HEX);
     let mut dl = TestScene::default();
     dl.reset([120, 80], bg);
-    dl.ambient_backdrop = Some(GpuAmbientBackdrop::default());
     hr_pool.render_frame(&dl.packet(), &atlas).unwrap();
     let full_img = hr_pool.readback_full_target().unwrap();
     assert_eq!((full_img.width, full_img.height), (256, 256));
@@ -2203,7 +2201,6 @@ fn d3d12_headless_telemetry_motion_backdrops_and_skip_recovery() {
 
     let mut dl_edge = TestScene::default();
     dl_edge.reset([96, 96], bg);
-    dl_edge.ambient_backdrop = Some(GpuAmbientBackdrop::default());
     dl_edge.emit_quad(EffectQuad::solid(
         [4.0, 4.0, 40.0, 40.0],
         [0.0; 4],
@@ -2769,14 +2766,15 @@ fn d3d12_swapchain_error_seams_cmd_list_and_buffer_faults() {
                 &ctx,
                 &tracker,
                 d_ref,
-                dcomp,
+                Some(dcomp),
+                None,
                 (120, 80),
                 (128, 128),
                 &mut |dc| {
                     if fail_at == 0 {
                         Err(surface_err("create_sc fail"))
                     } else {
-                        make_sc(dc)
+                        make_sc(dc.expect("dcomp"))
                     }
                 },
                 &mut |sc, i| {
@@ -3005,7 +3003,6 @@ fn d3d12_renderer_oom_descriptor_exhaustion_and_readback_faults() {
 
     let mut dl_full = TestScene::default();
     dl_full.reset([64, 64], hex_linear(CANVAS_BG_HEX));
-    dl_full.ambient_backdrop = Some(GpuAmbientBackdrop::default());
     let mut big_tess = TessellatedChart::default();
     big_tess.vertices.resize(
         3,
@@ -3142,7 +3139,7 @@ fn d3d12_renderer_oom_descriptor_exhaustion_and_readback_faults() {
         let mut h_tsrv2 = D3d12Renderer::new_headless(64, 64, BackendMode::Auto).unwrap();
         h_tsrv2.descriptors_mut().set_lock_transient(true);
         for s in 0..2 {
-            for _ in 0..(TRANSIENT_SRV_PER_FRAME - 2) {
+            for _ in 0..(TRANSIENT_SRV_PER_FRAME - 1) {
                 h_tsrv2.descriptors_mut().alloc_transient_srv(s).unwrap();
             }
         }
@@ -3194,7 +3191,9 @@ fn d3d12_startup_pso_library_cache_bootstrap_and_image_atlas_eviction() {
     )
     .expect("cold bank");
     assert!(!cold_bank.cache_hit());
-    assert!(cold_bank.is_ready(P_AMBIENT));
+    assert_eq!(PSO_COUNT, 8);
+    assert!(cold_bank.is_ready(P_QUAD));
+    assert!(cold_bank.is_ready(P_BD_COMP));
     assert!(cold_bank.try_get(P_CHART).is_ok());
     cold_bank.wait_all_ready().expect("bg wait");
     assert!(device_supports_pipeline_library(&ctx_hw.device));
@@ -3411,6 +3410,7 @@ fn d3d12_startup_pso_library_cache_bootstrap_and_image_atlas_eviction() {
             test_flush_first_reveal,
             400,
             300,
+            None,
         )
         .is_err()
     );
@@ -3421,6 +3421,7 @@ fn d3d12_startup_pso_library_cache_bootstrap_and_image_atlas_eviction() {
         400,
         300,
         BackendMode::Auto,
+        None,
     )
     .expect("prewarmed win32 renderer");
     assert!(!r_pre.will_reconfigure_on_resize(200, 200));
@@ -3446,6 +3447,7 @@ fn d3d12_startup_pso_library_cache_bootstrap_and_image_atlas_eviction() {
             400,
             300,
             BackendMode::Auto,
+            None,
         )
         .is_err()
     );
@@ -3592,7 +3594,8 @@ fn d3d12_startup_pso_library_cache_bootstrap_and_image_atlas_eviction() {
         .render_frame(&dl_evict.packet(), &atlas_first)
         .expect("recycle retired image allocs");
 
-    assert!(bench_pso_library_load_all_9_us(1) > 0.0);
+    assert!(bench_pso_library_load_all_us(1) > 0.0);
+    assert!(bench_win32_frosted_resize_within_cap_us(1) > 0.0);
 }
 
 #[test]
@@ -3778,4 +3781,177 @@ fn d3d12_sync_atlas_handles_zero_size_page_without_panicking() {
         .render_frame(&pkt, &atlas)
         .expect("zero-size updated atlas page");
     assert_eq!(stats2.atlas_upload_bytes, 0);
+}
+
+#[test]
+fn d3d12_frosted_translucent_clear_dual_source_partial_scissor_and_dcomp_cap() {
+    let _auto_guard = GLOBAL_AUTO_CTX_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let frosted_bg = rgba8_premul_linear(22, 22, 26, 163);
+    let atlas = TestAtlas::default();
+
+    let mut r = D3d12Renderer::new_headless(128, 128, BackendMode::Auto).expect("headless");
+    assert!(!r.supports_translucent_surface());
+    let mut dl_empty = TestScene::default();
+    dl_empty.reset([128, 128], frosted_bg);
+    dl_empty.generation = 1;
+    let _ = r.render_frame(&dl_empty.packet(), &atlas).expect("clear");
+    assert_eq!(r.kawase_pass_count(), 0);
+    assert_eq!(r.backdrop_copy_count(), 0);
+    assert_eq!(r.backdrop_capacity(), None);
+    let rb_clear = r.readback().expect("clear readback");
+    let px_clear = rb_clear.pixel_at(64, 64);
+    assert!(
+        px_clear[3].abs_diff(163) <= 1,
+        "expected translucent alpha 163+-1, got {:?}",
+        px_clear
+    );
+    assert!(
+        px_clear[0].abs_diff(22) <= 2
+            && px_clear[1].abs_diff(22) <= 2
+            && px_clear[2].abs_diff(26) <= 2,
+        "expected #16161A clear rgb, got {:?}",
+        px_clear
+    );
+
+    let mut dl_bd = TestScene::default();
+    dl_bd.reset([128, 128], frosted_bg);
+    dl_bd.generation = 2;
+    dl_bd.emit_backdrop_blur(BackdropBlurItem {
+        rect: [24.0, 24.0, 80.0, 80.0],
+        radii: [16.0; 4],
+        blur_px: 32.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    let _ = r.render_frame(&dl_bd.packet(), &atlas).expect("bd comp");
+    assert!(r.kawase_pass_count() >= 2);
+    let rb_bd = r.readback().expect("bd readback");
+    let px_center = rb_bd.pixel_at(64, 64);
+    assert!(
+        px_center[3].abs_diff(163) <= 2,
+        "dual-source P_BD_COMP must conserve alpha ~163, got {:?}",
+        px_center
+    );
+    assert!(
+        px_center[0] <= px_center[3]
+            && px_center[1] <= px_center[3]
+            && px_center[2] <= px_center[3],
+        "expected rgb <= alpha, got {:?}",
+        px_center
+    );
+    for d in 0..16u32 {
+        let edge_px = rb_bd.pixel_at(24 + d, 24 + d);
+        assert!(
+            edge_px[3].abs_diff(163) <= 2 && edge_px[0] >= 18 && edge_px[2] >= 20,
+            "expected smooth AA edge without dark halo at ({}, {}), got {:?}",
+            24 + d,
+            24 + d,
+            edge_px
+        );
+    }
+
+    let mut dl_opaque = TestScene::default();
+    dl_opaque.reset([128, 128], hex_linear(0x16161A));
+    dl_opaque.generation = 3;
+    dl_opaque.emit_backdrop_blur(BackdropBlurItem {
+        rect: [24.0, 24.0, 80.0, 80.0],
+        radii: [16.0; 4],
+        blur_px: 32.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    let _ = r
+        .render_frame(&dl_opaque.packet(), &atlas)
+        .expect("opaque bd");
+    let rb_opaque = r.readback().expect("opaque readback");
+    assert_eq!(rb_opaque.pixel_at(64, 64)[3], 255);
+
+    let mut r_part = D3d12Renderer::new_headless(128, 128, BackendMode::Auto).expect("part");
+    let mut dl_part = TestScene::default();
+    dl_part.reset([128, 128], frosted_bg);
+    dl_part.generation = 1;
+    let _ = r_part
+        .render_frame(&dl_part.packet(), &atlas)
+        .expect("full");
+    for frame in 2..=6u64 {
+        dl_part.reset([128, 128], frosted_bg);
+        dl_part.generation = frame;
+        dl_part.emit_quad(EffectQuad::solid(
+            [24.0, 24.0, 12.0, 12.0],
+            [0.0; 4],
+            rgba8_premul_linear(50, 120, 220, 255),
+            0,
+            0,
+        ));
+        r_part.set_frame_damage(RenderDamage::Partial([16, 16, 32, 32]));
+        let _ = r_part
+            .render_frame(&dl_part.packet(), &atlas)
+            .expect("partial");
+    }
+    assert!(r_part.partial_scissor_frames() >= 5);
+    let rb_part = r_part.readback().expect("partial readback");
+    assert!(rb_part.pixel_at(18, 18)[3].abs_diff(163) <= 1);
+    assert_eq!(rb_part.pixel_at(30, 30)[3], 255);
+
+    let mut r_cap =
+        D3d12Renderer::new_headless_with_capacity(320, 200, 512, 512, BackendMode::Auto)
+            .expect("cap renderer");
+    let mut dl_cap = TestScene::default();
+    dl_cap.reset([320, 200], frosted_bg);
+    dl_cap.generation = 1;
+    let _ = r_cap
+        .render_frame(&dl_cap.packet(), &atlas)
+        .expect("cap clear");
+    let rb_full = r_cap.readback_full_target().expect("full target readback");
+    assert!(rb_full.pixel_at(400, 400)[3].abs_diff(163) <= 1);
+
+    let win = TestHiddenHwnd::new(400, 300);
+    let bind_events: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+    let bind_log = Arc::clone(&bind_events);
+    let bind_fn: crate::windows::renderer::Win32BindSwapChainFn = Arc::new(move |ptr| {
+        if let Some(p) = ptr {
+            let raw = p.as_ptr();
+            let borrowed = unsafe { IUnknown::from_raw_borrowed(&raw) };
+            assert!(borrowed.is_some());
+        }
+        bind_log.lock().unwrap().push(ptr.is_some());
+        Ok(())
+    });
+    let mut r_frost = D3d12Renderer::new_for_win32_window(
+        win.raw(),
+        test_flush_first_reveal,
+        400,
+        300,
+        BackendMode::Auto,
+        Some(bind_fn),
+    )
+    .expect("frosted win32 renderer");
+    assert!(r_frost.supports_translucent_surface());
+    for step in 0..50u32 {
+        let w = 400 + (step % 10) * 10;
+        let h = 300 + (step % 10) * 15;
+        r_frost.resize(w, h).expect("within-cap resize");
+    }
+    assert_eq!(r_frost.resize_buffers_count(), 0);
+    assert_eq!(r_frost.swapchain_recreate_count(), 0);
+    drop(r_frost);
+    assert_eq!(*bind_events.lock().unwrap(), vec![true, false]);
+
+    let bind_err: crate::windows::renderer::Win32BindSwapChainFn =
+        Arc::new(|_| Err(String::from("bind failed")));
+    assert!(
+        D3d12Renderer::new_for_win32_window(
+            win.raw(),
+            test_flush_first_reveal,
+            400,
+            300,
+            BackendMode::Auto,
+            Some(bind_err),
+        )
+        .is_err()
+    );
 }

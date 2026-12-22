@@ -85,6 +85,7 @@ pub struct WindowConfig {
     pub resizable: bool,
     pub borderless_chrome: bool,
     pub dark_mode: bool,
+    pub frosted_backdrop: bool,
 }
 
 impl Default for WindowConfig {
@@ -97,6 +98,7 @@ impl Default for WindowConfig {
             resizable: true,
             borderless_chrome: false,
             dark_mode: true,
+            frosted_backdrop: false,
         }
     }
 }
@@ -342,6 +344,7 @@ pub enum WindowEvent {
         focused: bool,
     },
     AppearanceChanged(Appearance),
+    BackdropBlurAvailabilityChanged(bool),
     CloseRequested,
 }
 
@@ -352,10 +355,14 @@ pub struct A11ySyncCallbacks<'a> {
     pub build_update: &'a mut dyn FnMut() -> Option<TreeUpdate>,
 }
 
-#[derive(Clone, Copy, Debug)]
+pub type Win32BindSwapChainFn =
+    Arc<dyn Fn(Option<NonNull<c_void>>) -> Result<(), String> + Send + Sync>;
+
+#[derive(Clone)]
 pub struct Win32SurfaceHandle {
     pub hwnd: isize,
     pub flush_first_reveal: fn(),
+    pub bind_frosted_swapchain: Option<Win32BindSwapChainFn>,
 }
 
 pub type RawDrawableTakeFn = Arc<dyn Fn() -> Option<(NonNull<c_void>, f64)> + Send + Sync>;
@@ -365,10 +372,12 @@ pub struct MacOsSurfaceHandle {
     pub layer_ptr: NonNull<c_void>,
     pub display_link_attached: Arc<AtomicBool>,
     pub take_drawable: RawDrawableTakeFn,
+    pub frosted_backdrop: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct WaylandSurfaceHandle {
     pub display_ptr: NonNull<c_void>,
     pub surface_ptr: NonNull<c_void>,
+    pub frosted_backdrop: bool,
 }

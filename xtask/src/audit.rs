@@ -82,6 +82,7 @@ enum PatternAtom {
     ColonColon,
     Dot,
     Eq,
+    FatArrow,
     Amp,
     LParen,
     RParen,
@@ -430,6 +431,7 @@ pub fn run(root: &Path) -> Result<(), AuditError> {
     check_font_pipeline_invariants(root, &mut violations)?;
     check_kytrix_protocol_alignment(root, &mut violations)?;
     check_audio_pipeline_invariants(root, &mut violations)?;
+    check_frosted_backdrop_invariants(root, &mut violations)?;
 
     violations.sort_by(|a, b| {
         a.check
@@ -441,7 +443,7 @@ pub fn run(root: &Path) -> Result<(), AuditError> {
     });
 
     if violations.is_empty() {
-        println!("[PASS] audit: 0 violation(s) across all 17 zero-allowlist checks");
+        println!("[PASS] audit: 0 violation(s) across all 18 zero-allowlist checks");
         return Ok(());
     }
 
@@ -656,43 +658,85 @@ fn check_workspace_zero_comments_and_svgs(
     Ok(())
 }
 
+const WIN32_WINDOW_FORBIDDEN_IDENTS: &[&str] = &[
+    "CreateSolidBrush",
+    "FillRect",
+    "KYTRIX_CANVAS_BG_COLORREF",
+    "DwmFlush",
+];
+
 fn check_win32_dcomp_invariants(
     root: &Path,
     violations: &mut Vec<Violation>,
 ) -> Result<(), AuditError> {
     let win_window_dir = root.join("crates/platform/desktop_window/src/windows");
     let window_rs = win_window_dir.join("window.rs");
-    if win_window_dir.is_dir() {
-        let mut rs_files = Vec::new();
-        collect_rs_files(&win_window_dir, &skip_target_dir, &mut rs_files)?;
-        rs_files.sort();
-        for path in rs_files {
-            let content = read_utf8(&path)?;
-            let lexed = lex_rust(&content);
-            for tok in &lexed.tokens {
-                if let TokenKind::Ident(id) = &tok.kind {
-                    if id == "WS_EX_NOREDIRECTIONBITMAP" {
-                        violations.push(Violation {
-                            check: "win32-dcomp-invariants",
-                            path: path.clone(),
-                            line: tok.line,
-                            col: tok.col,
-                            detail: "forbidden `WS_EX_NOREDIRECTIONBITMAP` in Win32 platform layer"
-                                .to_owned(),
-                        });
-                    }
-                    if path == window_rs && id == "DwmFlush" {
-                        violations.push(Violation {
-                            check: "win32-dcomp-invariants",
-                            path: path.clone(),
-                            line: tok.line,
-                            col: tok.col,
-                            detail: "forbidden `DwmFlush` on Win32 HWND thread (`window.rs`)"
-                                .to_owned(),
-                        });
-                    }
+    if window_rs.is_file() {
+        let content = read_utf8(&window_rs)?;
+        let lexed = lex_rust(&content);
+        let prod_tokens = strip_cfg_test_items(&lexed.tokens);
+        let mut has_noredirection = false;
+        for tok in &prod_tokens {
+            if let TokenKind::Ident(id) = &tok.kind {
+                if id == "WS_EX_NOREDIRECTIONBITMAP" {
+                    has_noredirection = true;
+                }
+                if WIN32_WINDOW_FORBIDDEN_IDENTS.contains(&id.as_str()) {
+                    violations.push(Violation {
+                        check: "win32-dcomp-invariants",
+                        path: window_rs.clone(),
+                        line: tok.line,
+                        col: tok.col,
+                        detail: format!("forbidden `{id}` in Win32 HWND layer (`window.rs`)"),
+                    });
                 }
             }
+        }
+        if !has_noredirection {
+            violations.push(Violation {
+                check: "win32-dcomp-invariants",
+                path: window_rs,
+                line: 1,
+                col: 1,
+                detail: "missing required `WS_EX_NOREDIRECTIONBITMAP` in `window.rs`".to_owned(),
+            });
+        }
+    }
+
+    let composition_rs = win_window_dir.join("composition.rs");
+    if composition_rs.is_file() {
+        let content = read_utf8(&composition_rs)?;
+        let lexed = lex_rust(&content);
+        let prod_tokens = strip_cfg_test_items(&lexed.tokens);
+        let mut has_host_backdrop = false;
+        let mut has_gaussian_blur = false;
+        for tok in &prod_tokens {
+            if let TokenKind::Ident(id) = &tok.kind {
+                if id == "CreateHostBackdropBrush" {
+                    has_host_backdrop = true;
+                }
+                if id == "CLSID_D2D1GaussianBlur" {
+                    has_gaussian_blur = true;
+                }
+            }
+        }
+        if !has_host_backdrop {
+            violations.push(Violation {
+                check: "win32-dcomp-invariants",
+                path: composition_rs.clone(),
+                line: 1,
+                col: 1,
+                detail: "missing required `CreateHostBackdropBrush` in `composition.rs`".to_owned(),
+            });
+        }
+        if !has_gaussian_blur {
+            violations.push(Violation {
+                check: "win32-dcomp-invariants",
+                path: composition_rs,
+                line: 1,
+                col: 1,
+                detail: "missing required `CLSID_D2D1GaussianBlur` in `composition.rs`".to_owned(),
+            });
         }
     }
 
@@ -2412,6 +2456,7 @@ fn matches_pattern(tokens: &[Token], atoms: &[PatternAtom]) -> bool {
             (PatternAtom::ColonColon, TokenKind::ColonColon) => true,
             (PatternAtom::Dot, TokenKind::Dot) => true,
             (PatternAtom::Eq, TokenKind::Eq) => true,
+            (PatternAtom::FatArrow, TokenKind::FatArrow) => true,
             (PatternAtom::Amp, TokenKind::Amp) => true,
             (PatternAtom::LParen, TokenKind::LParen) => true,
             (PatternAtom::RParen, TokenKind::RParen) => true,
@@ -4181,6 +4226,226 @@ fn check_audio_pipeline_invariants(
                 }
             }
         }
+    }
+
+    Ok(())
+}
+
+const BANNED_LEGACY_AMBIENT_SYMBOLS: &[&str] = &[
+    "CircadianTokens",
+    "CircadianPreset",
+    "AmbientSpotlight",
+    "ProgressiveFrost",
+    "CanvasBackdrop",
+    "CircadianBackdropController",
+    "PANEL_BACKDROP_BLUR_PX",
+    "FROST_EDGE_HEIGHT_PX",
+    "BACKDROP_QUANTIZE_SECS",
+    "GpuAmbientBackdrop",
+    "P_AMBIENT",
+    "AmbientCache",
+    "circadian_backdrop",
+    "set_canvas_backdrop",
+    "ambient_backdrop",
+    "canvas_ambient",
+];
+
+fn find_matching_brace(tokens: &[Token], open_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate().skip(open_idx) {
+        match tok.kind {
+            TokenKind::LBrace => depth += 1,
+            TokenKind::RBrace => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn scan_theme_glass_panel_no_blur(path: &Path, tokens: &[Token], violations: &mut Vec<Violation>) {
+    let build_surfaces_atoms = [
+        PatternAtom::Ident("fn"),
+        PatternAtom::Ident("build_surfaces"),
+    ];
+    let with_blur_atoms = [
+        PatternAtom::Dot,
+        PatternAtom::Ident("with_backdrop_blur"),
+        PatternAtom::LParen,
+    ];
+    let glass_panel_arm_atoms = [
+        PatternAtom::Ident("SurfaceRole"),
+        PatternAtom::ColonColon,
+        PatternAtom::Ident("GlassPanel"),
+        PatternAtom::FatArrow,
+    ];
+
+    for idx in 0..tokens.len() {
+        if matches_pattern(&tokens[idx..], &build_surfaces_atoms) {
+            let mut brace_idx = idx + build_surfaces_atoms.len();
+            let mut paren_depth = 0usize;
+            let mut bracket_depth = 0usize;
+            while brace_idx < tokens.len() {
+                match tokens[brace_idx].kind {
+                    TokenKind::LParen => paren_depth += 1,
+                    TokenKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                    TokenKind::LBracket => bracket_depth += 1,
+                    TokenKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+                    TokenKind::LBrace if paren_depth == 0 && bracket_depth == 0 => break,
+                    TokenKind::Semi if paren_depth == 0 && bracket_depth == 0 => break,
+                    _ => {}
+                }
+                brace_idx += 1;
+            }
+            if brace_idx < tokens.len()
+                && matches!(tokens[brace_idx].kind, TokenKind::LBrace)
+                && let Some(end_idx) = find_matching_brace(tokens, brace_idx)
+            {
+                let body = &tokens[brace_idx + 1..end_idx];
+                for k in 0..body.len() {
+                    if matches_pattern(&body[k..], &with_blur_atoms) {
+                        let tok = &body[k + 1];
+                        violations.push(Violation {
+                            check: "frosted-backdrop-invariants",
+                            path: path.to_path_buf(),
+                            line: tok.line,
+                            col: tok.col,
+                            detail: "forbidden `.with_backdrop_blur(` in `build_surfaces` (`SurfaceRole::GlassPanel` must have zero Kawase blur)".to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+
+        if matches_pattern(&tokens[idx..], &glass_panel_arm_atoms) {
+            let arm_start = idx + glass_panel_arm_atoms.len();
+            let arm_end = find_mask_arm_or_branch_end(tokens, arm_start);
+            let arm = &tokens[arm_start..arm_end];
+            for k in 0..arm.len() {
+                if matches_pattern(&arm[k..], &with_blur_atoms) {
+                    let tok = &arm[k + 1];
+                    violations.push(Violation {
+                        check: "frosted-backdrop-invariants",
+                        path: path.to_path_buf(),
+                        line: tok.line,
+                        col: tok.col,
+                        detail: "forbidden `.with_backdrop_blur(` on `SurfaceRole::GlassPanel`"
+                            .to_owned(),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn check_frosted_backdrop_invariants(
+    root: &Path,
+    violations: &mut Vec<Violation>,
+) -> Result<(), AuditError> {
+    let crates_dir = root.join("crates");
+    if crates_dir.is_dir() {
+        let mut rs_files = Vec::new();
+        collect_rs_files(
+            &crates_dir,
+            &|p| skip_target_dir(p) || is_excluded_submodule(root, p),
+            &mut rs_files,
+        )?;
+        rs_files.sort();
+        for path in rs_files {
+            if !is_under_crate_src(root, &path) {
+                continue;
+            }
+            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if file_name.ends_with("_tests.rs") || file_name == "tests.rs" {
+                continue;
+            }
+            let content = read_utf8(&path)?;
+            let lexed = lex_rust(&content);
+            let prod_tokens = strip_cfg_test_items(&lexed.tokens);
+            for tok in &prod_tokens {
+                if let TokenKind::Ident(id) = &tok.kind
+                    && BANNED_LEGACY_AMBIENT_SYMBOLS.contains(&id.as_str())
+                {
+                    violations.push(Violation {
+                        check: "frosted-backdrop-invariants",
+                        path: path.clone(),
+                        line: tok.line,
+                        col: tok.col,
+                        detail: format!("forbidden legacy ambient/circadian symbol `{id}`"),
+                    });
+                }
+            }
+        }
+    }
+
+    let macos_window_rs = root.join("crates/platform/desktop_window/src/macos/window.rs");
+    if macos_window_rs.is_file() {
+        let content = read_utf8(&macos_window_rs)?;
+        let lexed = lex_rust(&content);
+        let prod_tokens = strip_cfg_test_items(&lexed.tokens);
+        let has_effect_view = prod_tokens
+            .iter()
+            .any(|t| matches!(&t.kind, TokenKind::Ident(id) if id == "NSVisualEffectView"));
+        let active_state_atoms = [
+            PatternAtom::Ident("NSVisualEffectState"),
+            PatternAtom::ColonColon,
+            PatternAtom::Ident("Active"),
+        ];
+        let has_active_state =
+            (0..prod_tokens.len()).any(|i| matches_pattern(&prod_tokens[i..], &active_state_atoms));
+        if !has_effect_view {
+            violations.push(Violation {
+                check: "frosted-backdrop-invariants",
+                path: macos_window_rs.clone(),
+                line: 1,
+                col: 1,
+                detail: "missing required `NSVisualEffectView` in macOS `window.rs`".to_owned(),
+            });
+        }
+        if !has_active_state {
+            violations.push(Violation {
+                check: "frosted-backdrop-invariants",
+                path: macos_window_rs,
+                line: 1,
+                col: 1,
+                detail: "missing required `NSVisualEffectState::Active` in macOS `window.rs`"
+                    .to_owned(),
+            });
+        }
+    }
+
+    let linux_window_rs = root.join("crates/platform/desktop_window/src/linux/window.rs");
+    if linux_window_rs.is_file() {
+        let content = read_utf8(&linux_window_rs)?;
+        let lexed = lex_rust(&content);
+        let prod_tokens = strip_cfg_test_items(&lexed.tokens);
+        let has_bg_effect = prod_tokens.iter().any(|t| match &t.kind {
+            TokenKind::Ident(id) => id == "ext_background_effect_manager_v1",
+            TokenKind::StringLit(lit) => lit == "ext_background_effect_manager_v1",
+            _ => false,
+        });
+        if !has_bg_effect {
+            violations.push(Violation {
+                check: "frosted-backdrop-invariants",
+                path: linux_window_rs,
+                line: 1,
+                col: 1,
+                detail: "missing required `ext_background_effect_manager_v1` in Linux `window.rs`"
+                    .to_owned(),
+            });
+        }
+    }
+
+    let theme_rs = root.join("crates/ui/src/theme.rs");
+    if theme_rs.is_file() {
+        let content = read_utf8(&theme_rs)?;
+        let lexed = lex_rust(&content);
+        let prod_tokens = strip_cfg_test_items(&lexed.tokens);
+        scan_theme_glass_panel_no_blur(&theme_rs, &prod_tokens, violations);
     }
 
     Ok(())

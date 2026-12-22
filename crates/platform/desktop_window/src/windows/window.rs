@@ -1,7 +1,8 @@
 use std::{
     ffi::c_void,
+    ptr::NonNull,
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
@@ -33,15 +34,16 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::PCWSTR,
+    core::{IUnknown, Interface, PCWSTR},
 };
 
 use super::{
     a11y::Win32A11yAdapter,
     chrome::{
         apply_immersive_dark_mode, apply_window_cloak, configure_borderless_frame,
-        flush_dwm_for_first_reveal, handle_nccalcsize, handle_nchittest,
+        configure_frosted_dwm, flush_dwm_for_first_reveal, handle_nccalcsize, handle_nchittest,
     },
+    composition::{Win32FrostedComposition, is_win32_frosted_blur_available},
     cursor::Win32CursorBank,
     event_loop::{EventHandleSlot, Win32EventLoop, compute_jit_sample_hold_ms},
     ime::{cancel_ime, handle_ime_composition, sync_ime_snapshot},
@@ -52,8 +54,8 @@ use crate::{
     types::{
         A11ySyncCallbacks, Appearance, ChromeLayout, CursorKind, CursorRasterizer, Dispatcher,
         EditorImeSnapshot, ImeEvent, KeyCode, KeyState, Modifiers, PointF, PointerButton,
-        ScrollDelta, ScrollPhase, SizeF, Win32SurfaceHandle, WindowConfig, WindowEvent,
-        normalize_scale,
+        ScrollDelta, ScrollPhase, SizeF, Win32BindSwapChainFn, Win32SurfaceHandle, WindowConfig,
+        WindowEvent, normalize_scale,
     },
 };
 
@@ -65,23 +67,6 @@ pub fn set_compositor_clock_boost(enable: bool) {
 
 pub(crate) const WM_UI_CMD: u32 = WM_APP + 0x42;
 pub(crate) const WM_UI_SHUTDOWN: u32 = WM_APP + 0x43;
-pub(crate) const KYTRIX_CANVAS_BG_COLORREF: u32 = 0x001A_1616;
-pub(crate) const KYTRIX_CANVAS_LIGHT_BG_COLORREF: u32 = 0x00F6_F4F4;
-static DARK_BG_BRUSH: OnceLock<usize> = OnceLock::new();
-static LIGHT_BG_BRUSH: OnceLock<usize> = OnceLock::new();
-
-fn canvas_brush(dark_mode: bool) -> HBRUSH {
-    let raw = if dark_mode {
-        *DARK_BG_BRUSH.get_or_init(|| {
-            unsafe { CreateSolidBrush(COLORREF(KYTRIX_CANVAS_BG_COLORREF)) }.0 as usize
-        })
-    } else {
-        *LIGHT_BG_BRUSH.get_or_init(|| {
-            unsafe { CreateSolidBrush(COLORREF(KYTRIX_CANVAS_LIGHT_BG_COLORREF)) }.0 as usize
-        })
-    };
-    HBRUSH(raw as *mut c_void)
-}
 
 pub(crate) type Win32CreateConfigFn = fn() -> (WINDOW_EX_STYLE, i32, i32);
 pub(crate) type Win32PostCreateFn = fn(HWND);
@@ -176,12 +161,58 @@ struct Win32Geometry {
     generation: u64,
 }
 
+pub(crate) struct BindSwapChainPayload {
+    swapchain_unk_raw: Option<usize>,
+    reply: Option<mpsc::SyncSender<Result<(), String>>>,
+}
+
+impl BindSwapChainPayload {
+    pub(crate) fn new(
+        swapchain_unk_raw: Option<usize>,
+        reply: mpsc::SyncSender<Result<(), String>>,
+    ) -> Self {
+        Self {
+            swapchain_unk_raw,
+            reply: Some(reply),
+        }
+    }
+
+    pub(crate) fn execute(mut self, composition: Option<&Win32FrostedComposition>) {
+        let unk = self
+            .swapchain_unk_raw
+            .take()
+            .map(|raw| unsafe { IUnknown::from_raw(raw as *mut c_void) });
+        let res = match composition {
+            Some(comp) => comp.bind_swapchain(unk.as_ref()),
+            None => Err(String::from("Win32 frosted composition is not active")),
+        };
+        drop(unk);
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(res);
+        }
+    }
+}
+
+impl Drop for BindSwapChainPayload {
+    fn drop(&mut self) {
+        if let Some(raw) = self.swapchain_unk_raw.take() {
+            drop(unsafe { IUnknown::from_raw(raw as *mut c_void) });
+        }
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(Err(String::from(
+                "Win32 window destroyed before swapchain bind completed",
+            )));
+        }
+    }
+}
+
 pub(crate) enum HwndCommand {
     SetTitle(String),
     SetDarkMode(bool),
     SetCursor(CursorKind),
     SyncIme(Option<EditorImeSnapshot>),
     PushA11yUpdate(TreeUpdate),
+    BindSwapChain(BindSwapChainPayload),
     RevealWindow,
     Minimize,
     ToggleMaximize,
@@ -198,6 +229,7 @@ pub(crate) struct Win32SharedBridge {
     close_requested: AtomicBool,
     modal_depth: AtomicU32,
     alive: AtomicBool,
+    backdrop_blur_available: AtomicBool,
     refresh_rate_bits: AtomicU64,
     wake_slot: Arc<EventHandleSlot>,
     close_slot: Arc<EventHandleSlot>,
@@ -229,6 +261,7 @@ impl Win32SharedBridge {
             close_requested: AtomicBool::new(false),
             modal_depth: AtomicU32::new(0),
             alive: AtomicBool::new(true),
+            backdrop_blur_available: AtomicBool::new(false),
             refresh_rate_bits: AtomicU64::new(60.0f64.to_bits()),
             wake_slot,
             close_slot,
@@ -391,14 +424,69 @@ impl Win32SharedBridge {
     }
 
     pub(crate) fn post_command(&self, hwnd: HWND, cmd: HwndCommand) {
-        self.pending_commands.lock().push(cmd);
-        if !self.cmd_posted.swap(true, Ordering::SeqCst) {
+        let need_post = {
+            let mut pending = self.pending_commands.lock();
+            if !self.is_alive() {
+                return;
+            }
+            pending.push(cmd);
+            !self.cmd_posted.swap(true, Ordering::SeqCst)
+        };
+        if need_post {
             let posted =
                 unsafe { PostMessageW(Some(hwnd), WM_UI_CMD, WPARAM(0), LPARAM(0)).is_ok() };
             if !posted {
                 self.cmd_posted.store(false, Ordering::SeqCst);
             }
         }
+    }
+
+    pub(crate) fn post_command_checked(&self, hwnd: HWND, cmd: HwndCommand) -> bool {
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let need_post = {
+            let mut pending = self.pending_commands.lock();
+            if !self.is_alive() {
+                return false;
+            }
+            pending.push(cmd);
+            !self.cmd_posted.swap(true, Ordering::SeqCst)
+        };
+        if need_post {
+            let posted =
+                unsafe { PostMessageW(Some(hwnd), WM_UI_CMD, WPARAM(0), LPARAM(0)).is_ok() };
+            if !posted {
+                self.cmd_posted.store(false, Ordering::SeqCst);
+                self.drain_pending_commands();
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn drain_pending_commands(&self) {
+        let pending = std::mem::take(&mut *self.pending_commands.lock());
+        drop(pending);
+    }
+
+    pub(crate) fn mark_dead_and_drain(&self) {
+        let pending = {
+            let mut guard = self.pending_commands.lock();
+            self.alive.store(false, Ordering::Release);
+            self.cmd_posted.store(false, Ordering::SeqCst);
+            std::mem::take(&mut *guard)
+        };
+        drop(pending);
+    }
+
+    pub(crate) fn backdrop_blur_available(&self) -> bool {
+        self.backdrop_blur_available.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_dead_for_test(&self) {
+        self.mark_dead_and_drain();
     }
 }
 
@@ -474,6 +562,7 @@ struct Win32WindowState {
     startup_cloaked: bool,
     a11y_dispatcher: Dispatcher,
     a11y: Option<Win32A11yAdapter>,
+    frosted_composition: Option<Win32FrostedComposition>,
 }
 
 pub struct Win32Window {
@@ -575,13 +664,19 @@ impl Win32Window {
             startup_cloaked: show,
             a11y_dispatcher: dispatcher,
             a11y: None,
+            frosted_composition: None,
         }));
         let style = if cfg.resizable {
             WS_OVERLAPPEDWINDOW
         } else {
             WS_OVERLAPPEDWINDOW & !(WS_THICKFRAME | WS_MAXIMIZEBOX)
         };
-        let (ex_style, pos_x, pos_y) = (*CREATE_CONFIG_FN.lock())();
+        let (base_ex_style, pos_x, pos_y) = (*CREATE_CONFIG_FN.lock())();
+        let ex_style = if cfg.frosted_backdrop {
+            base_ex_style | WS_EX_NOREDIRECTIONBITMAP
+        } else {
+            base_ex_style
+        };
         let hwnd = unsafe {
             CreateWindowExW(
                 ex_style,
@@ -625,7 +720,31 @@ impl Win32Window {
             st.scale = scale;
         }
         if cfg.borderless_chrome {
-            configure_borderless_frame(hwnd, cfg.dark_mode);
+            configure_borderless_frame(hwnd, cfg.dark_mode, cfg.frosted_backdrop);
+        } else if cfg.frosted_backdrop {
+            configure_frosted_dwm(hwnd);
+        }
+        if cfg.frosted_backdrop {
+            let initially_visible = is_win32_frosted_blur_available();
+            match Win32FrostedComposition::new(hwnd, initially_visible) {
+                Ok(comp) => {
+                    unsafe {
+                        (*state_ptr).frosted_composition = Some(comp);
+                    }
+                    bridge
+                        .backdrop_blur_available
+                        .store(initially_visible, Ordering::Release);
+                }
+                Err(_) => {
+                    bridge
+                        .backdrop_blur_available
+                        .store(false, Ordering::Release);
+                }
+            }
+        } else {
+            bridge
+                .backdrop_blur_available
+                .store(false, Ordering::Release);
         }
         unsafe {
             let _ = SetWindowPos(
@@ -681,6 +800,15 @@ impl Win32Window {
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    pub fn backdrop_blur_available(&self) -> bool {
+        unsafe { (*self.state_ptr).bridge.backdrop_blur_available() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_frosted_composition(&self) -> bool {
+        unsafe { (*self.state_ptr).frosted_composition.is_some() }
     }
 
     #[cfg(test)]
@@ -765,6 +893,7 @@ struct HwndInit {
     thread_id: u32,
     geom_gen: u64,
     geom_scale: f32,
+    composition_active: bool,
 }
 
 pub struct Win32Host {
@@ -780,6 +909,7 @@ pub struct Win32Host {
     last_ime: Option<EditorImeSnapshot>,
     ime_synced: bool,
     last_vblank_wake: Option<Instant>,
+    composition_active: bool,
 }
 
 impl Win32Host {
@@ -829,11 +959,13 @@ impl Win32Host {
                         return;
                     }
                 };
+                let composition_active = unsafe { (*win.state_ptr).frosted_composition.is_some() };
                 let init = HwndInit {
                     hwnd_raw: win.hwnd().0 as usize,
                     thread_id: unsafe { GetCurrentThreadId() },
                     geom_gen: win.last_geom_gen,
                     geom_scale: win.last_geom_scale,
+                    composition_active,
                 };
                 let _ = tx.send(Ok(init));
                 let mut msg = MSG::default();
@@ -843,7 +975,7 @@ impl Win32Host {
                         let _ = DispatchMessageW(&msg);
                     }
                 }
-                bridge_thread.alive.store(false, Ordering::Release);
+                bridge_thread.mark_dead_and_drain();
                 bridge_thread.signal_close();
                 bridge_thread.signal_wake();
                 drop(win);
@@ -874,6 +1006,7 @@ impl Win32Host {
             last_ime: None,
             ime_synced: false,
             last_vblank_wake: None,
+            composition_active: init.composition_active,
         })
     }
 
@@ -899,10 +1032,18 @@ impl Win32Host {
         self.hwnd
     }
 
+    pub fn backdrop_blur_available(&self) -> bool {
+        self.bridge.backdrop_blur_available()
+    }
+
     pub fn surface_handle(&self) -> Win32SurfaceHandle {
+        let bind_frosted_swapchain = self
+            .composition_active
+            .then(|| build_bind_frosted_swapchain_fn(self.hwnd, Arc::clone(&self.bridge)));
         Win32SurfaceHandle {
             hwnd: self.hwnd.0 as isize,
             flush_first_reveal: flush_dwm_for_first_reveal,
+            bind_frosted_swapchain,
         }
     }
 
@@ -1087,6 +1228,7 @@ impl Drop for Win32Host {
             }
         }
         let _ = handle.join();
+        self.bridge.mark_dead_and_drain();
         self.bridge.detach_events();
     }
 }
@@ -1383,6 +1525,10 @@ fn execute_hwnd_command(hwnd: HWND, ptr: *mut Win32WindowState, cmd: HwndCommand
                 ev.raise();
             }
         }
+        HwndCommand::BindSwapChain(payload) => {
+            let comp = unsafe { (*ptr).frosted_composition.as_ref() };
+            payload.execute(comp);
+        }
         HwndCommand::RevealWindow => {
             let need_reveal = unsafe { std::mem::replace(&mut (*ptr).startup_cloaked, false) };
             if need_reveal {
@@ -1396,6 +1542,77 @@ fn execute_hwnd_command(hwnd: HWND, ptr: *mut Win32WindowState, cmd: HwndCommand
             toggle_zoom(hwnd);
         }
     }
+}
+
+pub(crate) fn apply_frosted_blur_availability_change(
+    bridge: &Win32SharedBridge,
+    comp: Option<&Win32FrostedComposition>,
+    next_avail: bool,
+) -> bool {
+    let Some(comp) = comp else {
+        return false;
+    };
+    let prev = bridge
+        .backdrop_blur_available
+        .swap(next_avail, Ordering::AcqRel);
+    comp.set_backdrop_visible(next_avail);
+    if prev != next_avail {
+        bridge.push_input(WindowEvent::BackdropBlurAvailabilityChanged(next_avail));
+        true
+    } else {
+        false
+    }
+}
+
+fn sync_frosted_blur_availability(ptr: *mut Win32WindowState) {
+    let next_avail = is_win32_frosted_blur_available();
+    unsafe {
+        let st = &*ptr;
+        let _ = apply_frosted_blur_availability_change(
+            &st.bridge,
+            st.frosted_composition.as_ref(),
+            next_avail,
+        );
+    }
+}
+
+pub(crate) fn dispatch_bind_swapchain_command(
+    hwnd: HWND,
+    bridge: &Win32SharedBridge,
+    swapchain_ptr: Option<NonNull<c_void>>,
+) -> Result<(), String> {
+    let swapchain_unk_raw = if let Some(ptr) = swapchain_ptr {
+        let raw_ptr = ptr.as_ptr();
+        let borrowed = unsafe { IUnknown::from_raw_borrowed(&raw_ptr) }
+            .ok_or_else(|| String::from("null swapchain IUnknown pointer"))?;
+        let owned = borrowed.clone();
+        let raw = owned.as_raw() as usize;
+        std::mem::forget(owned);
+        Some(raw)
+    } else {
+        None
+    };
+    let (tx, rx) = mpsc::sync_channel(1);
+    if !bridge.post_command_checked(
+        hwnd,
+        HwndCommand::BindSwapChain(BindSwapChainPayload::new(swapchain_unk_raw, tx)),
+    ) {
+        return Err(String::from(
+            "Win32 host window closed or PostMessageW failed",
+        ));
+    }
+    rx.recv()
+        .map_err(|_| String::from("Win32 HWND thread dropped swapchain bind reply"))?
+}
+
+fn build_bind_frosted_swapchain_fn(
+    hwnd: HWND,
+    bridge: Arc<Win32SharedBridge>,
+) -> Win32BindSwapChainFn {
+    let hwnd_raw = hwnd.0 as usize;
+    Arc::new(move |swapchain_ptr: Option<NonNull<c_void>>| {
+        dispatch_bind_swapchain_command(HWND(hwnd_raw as *mut c_void), &bridge, swapchain_ptr)
+    })
 }
 
 pub(crate) fn apply_dark_mode_update(
@@ -1484,8 +1701,8 @@ pub(crate) unsafe extern "system" fn window_proc(
                 set_compositor_clock_boost(false);
             }
             bridge.modal_depth.store(0, Ordering::Release);
-            bridge.alive.store(false, Ordering::Release);
             bridge.close_requested.store(true, Ordering::Release);
+            bridge.mark_dead_and_drain();
             bridge.signal_close();
             bridge.signal_wake();
             if post_quit {
@@ -1519,15 +1736,6 @@ pub(crate) unsafe extern "system" fn window_proc(
             return def();
         }
         WM_ERASEBKGND => {
-            let dark_mode = st!(s => s.dark_mode);
-            if wp.0 != 0 {
-                let hdc = HDC(wp.0 as *mut c_void);
-                let mut rc = RECT::default();
-                let _ = unsafe { GetClientRect(hwnd, &mut rc) };
-                unsafe {
-                    let _ = FillRect(hdc, &rc, canvas_brush(dark_mode));
-                }
-            }
             return LRESULT(1);
         }
         WM_NCCALCSIZE if borderless => return handle_nccalcsize(hwnd, wp, lp),
@@ -1658,6 +1866,11 @@ pub(crate) unsafe extern "system" fn window_proc(
         WM_DISPLAYCHANGE => {
             let bridge = st!(s => Arc::clone(&s.bridge));
             bridge.update_refresh_rate(monitor_refresh_rate_hz(hwnd));
+            sync_frosted_blur_availability(ptr);
+            return def();
+        }
+        WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
+            sync_frosted_blur_availability(ptr);
             return def();
         }
         WM_GETMINMAXINFO => {
@@ -1789,6 +2002,7 @@ pub(crate) unsafe extern "system" fn window_proc(
                 s.wheel_scroll_chars = wheel_chars;
                 apply_dark_mode_update(&s.bridge, &mut s.last_dark_mode, dark);
             });
+            sync_frosted_blur_availability(ptr);
             return def();
         }
         WM_MOUSEMOVE => {

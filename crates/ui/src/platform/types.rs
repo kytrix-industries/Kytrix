@@ -35,6 +35,9 @@ pub(crate) trait PlatformHost {
     fn is_minimized(&self) -> bool;
     fn close_requested(&self) -> bool;
     fn uses_macos_chrome(&self) -> bool;
+    fn backdrop_blur_available(&self) -> bool {
+        false
+    }
     fn macos_traffic_light_inset(&self) -> f32 {
         0.0
     }

@@ -46,11 +46,12 @@ use crate::{
             bench_metal_warm_binary_archive_init_us,
         },
         pipeline::{
-            P_CHART, P_QUAD, PSO_COUNT, PsoBank, PsoSlotCell, SendObj, build_pipeline_descriptor,
-            compile_indices_parallel_with, compile_library, compile_pso_from_descriptor,
-            compile_tier_psos_with, compute_pso_cache_digest, create_all_pipelines_with,
-            create_pso_bank_with_cache, create_pso_bank_with_ops, default_pso_cache_path,
-            hex_digest, macos_build_version, open_or_create_binary_archive_with, pipeline_err,
+            P_BD_COMP, P_CHART, P_QUAD, PSO_COUNT, PsoBank, PsoSlotCell, SendObj,
+            build_pipeline_descriptor, compile_indices_parallel_with, compile_library,
+            compile_pso_from_descriptor, compile_tier_psos_with, compute_pso_cache_digest,
+            create_all_pipelines_with, create_pso_bank_with_cache, create_pso_bank_with_ops,
+            default_pso_cache_path, hex_digest, macos_build_version,
+            open_or_create_binary_archive_with, pipeline_err,
             populate_and_serialize_binary_archive_with, pso_cache_path_from_home,
             serialize_binary_archive_atomic, serialize_binary_archive_atomic_with, tier_a_source,
             tier_b_source,
@@ -62,9 +63,9 @@ use crate::{
     },
     packet::{
         AtlasDirtyRectRef, AtlasKind, AtlasPageRef, AtlasSource, BackdropBlurItem, ChartDrawItem,
-        DecodedImage, EffectQuad, FramePacket, GpuAmbientBackdrop, GpuBrandLoader, GpuChartGlow,
-        GpuChartVertex, GpuClipEntry, GpuMotionSlot, RenderBatch, RenderDamage, ResourceId,
-        TessellatedChart, TexQuad, TexSource,
+        DecodedImage, EffectQuad, FramePacket, GpuBrandLoader, GpuChartGlow, GpuChartVertex,
+        GpuClipEntry, GpuMotionSlot, RenderBatch, RenderDamage, ResourceId, TessellatedChart,
+        TexQuad, TexSource,
     },
 };
 
@@ -337,7 +338,6 @@ struct TestScene {
     generation: u64,
     viewport_px: [u32; 2],
     clear_color_linear: [f32; 4],
-    ambient_backdrop: Option<GpuAmbientBackdrop>,
     clips: Vec<GpuClipEntry>,
     quads: Vec<EffectQuad>,
     tex_quads: Vec<TexQuad>,
@@ -356,7 +356,6 @@ impl TestScene {
         self.generation = self.generation.wrapping_add(1).max(1);
         self.viewport_px = [vp[0].max(1), vp[1].max(1)];
         self.clear_color_linear = clear_linear;
-        self.ambient_backdrop = None;
         self.clips.clear();
         self.quads.clear();
         self.tex_quads.clear();
@@ -503,7 +502,6 @@ impl TestScene {
             viewport_px: self.viewport_px,
             clear_color_linear: self.clear_color_linear,
             generation: self.generation,
-            ambient_backdrop: self.ambient_backdrop,
             clips: &self.clips,
             quads: &self.quads,
             tex_quads: &self.tex_quads,
@@ -616,6 +614,7 @@ fn metal_bootstrap_prewarm_and_shared_context() {
         1.0,
         None,
         None,
+        false,
     )
     .expect("consume prewarmed");
 
@@ -665,6 +664,7 @@ fn metal_bootstrap_prewarm_and_shared_context() {
             1.0,
             None,
             None,
+            false,
         )
         .is_err()
     );
@@ -1315,9 +1315,14 @@ fn metal_presenter_drawable_slot_and_commit_seams() {
     layer.setDrawableSize(CGSize::new(128.0, 128.0));
     layer.setMaximumDrawableCount(2);
     assert!(
-        MetalPresenter::new_with(Retained::clone(&layer), (128, 128), None, None, &mut |_| {
-            err_no_adapter()
-        })
+        MetalPresenter::new_with(
+            Retained::clone(&layer),
+            (128, 128),
+            None,
+            None,
+            false,
+            &mut |_| err_no_adapter(),
+        )
         .is_err()
     );
     assert!(
@@ -1329,14 +1334,25 @@ fn metal_presenter_drawable_slot_and_commit_seams() {
             1.0,
             None,
             None,
+            false,
             &mut || None,
         )
         .is_err()
     );
-    let mut pres_no_dl =
-        MetalPresenter::new(&ctx, Retained::clone(&layer), 128, 128, 2.0, None, None)
-            .expect("pres no dl");
+    let mut pres_no_dl = MetalPresenter::new(
+        &ctx,
+        Retained::clone(&layer),
+        128,
+        128,
+        2.0,
+        None,
+        None,
+        false,
+    )
+    .expect("pres no dl");
     assert!(pres_no_dl.acquire_with(&mut |_| None).is_none());
+    assert!(!pres_no_dl.is_translucent());
+    assert!(layer.isOpaque());
     let mut pres = MetalPresenter::new(
         &ctx,
         Retained::clone(&layer),
@@ -1345,8 +1361,11 @@ fn metal_presenter_drawable_slot_and_commit_seams() {
         2.0,
         Some(Arc::clone(&slot_dl.attached)),
         Some(slot_dl.take_fn()),
+        true,
     )
     .expect("presenter");
+    assert!(pres.is_translucent());
+    assert!(!layer.isOpaque());
     assert_eq!(pres.active_dimensions(), (128, 128));
     assert!(!pres.will_reconfigure_on_resize(128, 128));
     assert!(pres.will_reconfigure_on_resize(256, 128));
@@ -1538,7 +1557,7 @@ fn metal_renderer_build_capacity_layers_backdrops_and_eviction() {
         MetalRenderer::new_with_presenter(BackendMode::Auto, &mut |_| err_no_adapter()).is_err()
     );
     let mut pres_r = MetalRenderer::new_with_presenter(BackendMode::Auto, &mut |c| {
-        MetalPresenter::new(c, Retained::clone(&layer), 64, 64, 1.0, None, None)
+        MetalPresenter::new(c, Retained::clone(&layer), 64, 64, 1.0, None, None, false)
     })
     .expect("pres renderer");
     assert_eq!(pres_r.surface_capacity_dimensions(), Some((64, 64)));
@@ -1577,7 +1596,6 @@ fn metal_renderer_build_capacity_layers_backdrops_and_eviction() {
     let mut dl = TestScene::default();
     dl.reset([128, 128], hex_linear(DARK_CANVAS_HEX));
     dl.generation = 1;
-    dl.ambient_backdrop = Some(GpuAmbientBackdrop::default());
     dl.clips.push(GpuClipEntry {
         rect: [0.0, 0.0, 128.0, 128.0],
         radii: [4.0; 4],
@@ -2160,7 +2178,6 @@ fn metal_renderer_build_capacity_layers_backdrops_and_eviction() {
         let mut dl_f = TestScene::default();
         dl_f.reset([256, 256], rgba8_premul_linear(20, 30, 40, 128));
         dl_f.generation = 99;
-        dl_f.ambient_backdrop = dl.ambient_backdrop;
         for _ in 0..270 {
             dl_f.clips.push(GpuClipEntry {
                 rect: [0.0, 0.0, 256.0, 256.0],
@@ -2426,6 +2443,7 @@ fn metal_renderer_encoder_fault_injection_paths() {
             (64, 64),
             None,
             None,
+            false,
             &mut |_| Ok(()),
         )
         .map(|p| (Some(p), None))
@@ -2446,8 +2464,10 @@ fn metal_renderer_encoder_fault_injection_paths() {
         1.0,
         Some(Arc::clone(&slot_skip.attached)),
         Some(slot_skip.take_fn()),
+        false,
     )
     .expect("skip r");
+    assert!(!skip_r.supports_translucent_surface());
     let fb_st = skip_r
         .render_first_frame(&dl_empty.packet(), &atlas)
         .expect("fallback nextDrawable");
@@ -2474,11 +2494,13 @@ fn metal_renderer_encoder_fault_injection_paths() {
         1.0,
         None,
         None,
+        true,
     )
     .expect("for layer prewarmed");
+    assert!(layer_r.supports_translucent_surface());
     layer_r.resize(128, 128).expect("layer resize");
     layer_r.trim_idle_resources().expect("layer trim");
-    let _ = MetalRenderer::new_for_layer(
+    let frosted_raw_r = MetalRenderer::new_for_layer(
         NonNull::from(&*layer).cast(),
         64,
         64,
@@ -2486,8 +2508,10 @@ fn metal_renderer_encoder_fault_injection_paths() {
         BackendMode::Auto,
         None,
         None,
+        true,
     )
     .expect("for layer raw pointer");
+    assert!(frosted_raw_r.supports_translucent_surface());
     prewarm_default_metal();
     join_bootstrap_if_running();
     assert!(
@@ -2541,20 +2565,6 @@ fn metal_renderer_encoder_fault_injection_paths() {
     let _ = r_cov
         .render_frame(&dl_oob_clip.packet(), &atlas)
         .expect("oob clip bd");
-
-    let mut dl_amb_err = TestScene::default();
-    dl_amb_err.reset([64, 64], hex_linear(0x16161A));
-    dl_amb_err.generation = 2;
-    dl_amb_err.ambient_backdrop = Some(GpuAmbientBackdrop::default());
-    for op in 1..=16u64 {
-        let mut r_amb = MetalRenderer::new_headless(64, 64, BackendMode::Auto).expect("amb err r");
-        r_amb.set_fail_encoder_on_op(op);
-        let res = r_amb.render_frame(&dl_amb_err.packet(), &atlas);
-        r_amb.set_fail_encoder_on_op(0);
-        if res.is_ok() {
-            break;
-        }
-    }
 
     let mut dl_bd_cache_err = TestScene::default();
     dl_bd_cache_err.reset([64, 64], hex_linear(0x16161A));
@@ -2751,7 +2761,6 @@ fn metal_telemetry_partial_damage_world_aabb_and_trim() {
     let mut dl_cap = TestScene::default();
     dl_cap.reset([128, 128], hex_linear(DARK_CANVAS_HEX));
     dl_cap.generation = 1;
-    dl_cap.ambient_backdrop = Some(GpuAmbientBackdrop::default());
     dl_cap.push_layer([0.0, 0.0, 64.0, 64.0], 0.8, 0);
     dl_cap.emit_quad(EffectQuad::solid(
         [4.0, 4.0, 40.0, 40.0],
@@ -2781,7 +2790,16 @@ fn metal_telemetry_partial_damage_world_aabb_and_trim() {
     trim_layer.setDrawableSize(CGSize::new(640.0, 640.0));
     trim_layer.setMaximumDrawableCount(2);
     let mut r_pres_trim = MetalRenderer::new_with_presenter(BackendMode::Auto, &mut |c| {
-        MetalPresenter::new(c, Retained::clone(&trim_layer), 640, 640, 1.0, None, None)
+        MetalPresenter::new(
+            c,
+            Retained::clone(&trim_layer),
+            640,
+            640,
+            1.0,
+            None,
+            None,
+            false,
+        )
     })
     .expect("pres trim r");
     assert!(r_pres_trim.will_reconfigure_on_resize(128, 128));
@@ -2800,7 +2818,6 @@ fn metal_telemetry_partial_damage_world_aabb_and_trim() {
     let mut dl = TestScene::default();
     dl.reset([256, 256], hex_linear(DARK_CANVAS_HEX));
     dl.generation = 1;
-    dl.ambient_backdrop = Some(GpuAmbientBackdrop::default());
     let clip_static = dl.push_clip([4.0, 4.0, 240.0, 240.0], [4.0; 4], 0);
     let m_affine = dl.push_motion(
         GpuMotionSlot {
@@ -3147,4 +3164,98 @@ fn metal_pso_bank_concurrent_try_get_waits_for_split_bg() {
         .unwrap();
     }
     assert_ne!(seen_tmps[0], seen_tmps[1]);
+}
+
+#[test]
+fn metal_frosted_translucent_clear_dual_source_and_partial_scissor() {
+    assert_eq!(PSO_COUNT, 8);
+    let frosted_bg = rgba8_premul_linear(22, 22, 26, 163);
+    let atlas = TestAtlas::new(64, 4);
+
+    let mut r = MetalRenderer::new_headless(128, 128, BackendMode::Auto).expect("headless");
+    assert!(!r.supports_translucent_surface());
+    let mut dl_empty = TestScene::default();
+    dl_empty.reset([128, 128], frosted_bg);
+    dl_empty.generation = 1;
+    let _ = r.render_frame(&dl_empty.packet(), &atlas).expect("clear");
+    assert_eq!(r.kawase_pass_count(), 0);
+    assert_eq!(r.backdrop_copy_count(), 0);
+    assert_eq!(r.backdrop_capacity(), None);
+    let rb_clear = r.readback().expect("clear readback");
+    let px_clear = rb_clear.pixel_at(64, 64);
+    assert!(px_clear[3].abs_diff(163) <= 1);
+    assert!(px_clear[0].abs_diff(22) <= 2 && px_clear[2].abs_diff(26) <= 2);
+
+    let mut dl_bd = TestScene::default();
+    dl_bd.reset([128, 128], frosted_bg);
+    dl_bd.generation = 2;
+    dl_bd.emit_backdrop_blur(BackdropBlurItem {
+        rect: [24.0, 24.0, 80.0, 80.0],
+        radii: [16.0; 4],
+        blur_px: 32.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    let _ = r.render_frame(&dl_bd.packet(), &atlas).expect("bd comp");
+    assert!(r.kawase_pass_count() >= 2);
+    let rb_bd = r.readback().expect("bd readback");
+    let px_center = rb_bd.pixel_at(64, 64);
+    assert!(px_center[3].abs_diff(163) <= 2);
+    assert!(
+        px_center[0] <= px_center[3]
+            && px_center[1] <= px_center[3]
+            && px_center[2] <= px_center[3]
+    );
+    for d in 0..16u32 {
+        let edge_px = rb_bd.pixel_at(24 + d, 24 + d);
+        assert!(edge_px[3].abs_diff(163) <= 2 && edge_px[0] >= 18 && edge_px[2] >= 20);
+    }
+
+    let mut dl_opaque = TestScene::default();
+    dl_opaque.reset([128, 128], hex_linear(0x16161A));
+    dl_opaque.generation = 3;
+    dl_opaque.emit_backdrop_blur(BackdropBlurItem {
+        rect: [24.0, 24.0, 80.0, 80.0],
+        radii: [16.0; 4],
+        blur_px: 32.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    let _ = r
+        .render_frame(&dl_opaque.packet(), &atlas)
+        .expect("opaque bd");
+    let rb_opaque = r.readback().expect("opaque readback");
+    assert_eq!(rb_opaque.pixel_at(64, 64)[3], 255);
+
+    let mut r_part = MetalRenderer::new_headless(128, 128, BackendMode::Auto).expect("part");
+    let mut dl_part = TestScene::default();
+    dl_part.reset([128, 128], frosted_bg);
+    dl_part.generation = 1;
+    let _ = r_part
+        .render_frame(&dl_part.packet(), &atlas)
+        .expect("full");
+    for frame in 2..=6u64 {
+        dl_part.reset([128, 128], frosted_bg);
+        dl_part.generation = frame;
+        dl_part.emit_quad(EffectQuad::solid(
+            [24.0, 24.0, 12.0, 12.0],
+            [0.0; 4],
+            rgba8_premul_linear(50, 120, 220, 255),
+            0,
+            0,
+        ));
+        r_part.set_frame_damage(RenderDamage::Partial([16, 16, 32, 32]));
+        let _ = r_part
+            .render_frame(&dl_part.packet(), &atlas)
+            .expect("partial");
+    }
+    assert!(r_part.partial_scissor_frames() >= 5);
+    let rb_part = r_part.readback().expect("partial readback");
+    assert!(rb_part.pixel_at(18, 18)[3].abs_diff(163) <= 1);
+    assert_eq!(rb_part.pixel_at(30, 30)[3], 255);
+
+    let ctx = acquire_shared_context(BackendMode::Auto).expect("metal ctx");
+    assert!(ctx.psos.try_get(P_BD_COMP).is_ok());
 }

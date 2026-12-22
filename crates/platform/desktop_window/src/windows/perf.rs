@@ -18,6 +18,7 @@ pub fn bench_modal_wm_size_nonblocking_us(iters: usize) -> f64 {
         resizable: true,
         borderless_chrome: true,
         dark_mode: true,
+        frosted_backdrop: false,
     };
     let win = Win32Window::create_hidden(&cfg, Dispatcher::new()).expect("hidden win");
     let hwnd = win.hwnd();

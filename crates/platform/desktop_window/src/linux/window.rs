@@ -5,10 +5,14 @@ use smol_str::SmolStr;
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     protocol::{
-        wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_surface,
+        wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_registry, wl_seat,
+        wl_surface,
     },
 };
 use wayland_protocols::{
+    ext::background_effect::v1::client::{
+        ext_background_effect_manager_v1, ext_background_effect_surface_v1,
+    },
     wp::text_input::zv3::client::{zwp_text_input_manager_v3, zwp_text_input_v3},
     xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
 };
@@ -161,6 +165,17 @@ pub fn map_xkb_keysym(sym: u32) -> KeyCode {
         .unwrap_or(Unknown(sym))
 }
 
+pub(crate) fn sanitize_wayland_region_size(size: SizeF) -> (i32, i32) {
+    let sanitize = |v: f32| -> i32 {
+        if !(v.is_finite() && v > 0.0) {
+            return 1;
+        }
+        let max_dim = 16384.0_f32.max(1.0);
+        (v.clamp(1.0, max_dim).round() as i32).max(1)
+    };
+    (sanitize(size.width), sanitize(size.height))
+}
+
 pub struct WaylandState {
     compositor: Option<wl_compositor::WlCompositor>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
@@ -169,6 +184,12 @@ pub struct WaylandState {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     text_input_mgr: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
     text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
+    bg_effect_mgr: Option<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1>,
+    bg_effect_surface: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
+    surface: Option<wl_surface::WlSurface>,
+    frosted_backdrop: bool,
+    blur_supported: bool,
+    frosted_events_armed: bool,
     xkb_context: xkb::Context,
     xkb_state: Option<xkb::State>,
     modifiers: Modifiers,
@@ -188,6 +209,10 @@ pub struct WaylandState {
 
 impl WaylandState {
     pub fn new(size: SizeF, dispatcher: Dispatcher) -> Self {
+        Self::new_with_frosted(size, dispatcher, false)
+    }
+
+    pub fn new_with_frosted(size: SizeF, dispatcher: Dispatcher, frosted_backdrop: bool) -> Self {
         Self {
             compositor: None,
             wm_base: None,
@@ -196,6 +221,12 @@ impl WaylandState {
             keyboard: None,
             text_input_mgr: None,
             text_input: None,
+            bg_effect_mgr: None,
+            bg_effect_surface: None,
+            surface: None,
+            frosted_backdrop,
+            blur_supported: false,
+            frosted_events_armed: false,
             xkb_context: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
             xkb_state: None,
             modifiers: Modifiers::empty(),
@@ -211,6 +242,89 @@ impl WaylandState {
             chrome: ChromeLayout::default(),
             cursor: CursorKind::Default,
             a11y: LinuxA11yAdapter::new(dispatcher),
+        }
+    }
+
+    pub fn backdrop_blur_available(&self) -> bool {
+        self.bg_effect_mgr.is_some() && self.blur_supported
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_frosted_for_test(
+        &mut self,
+        frosted_backdrop: bool,
+        mgr: Option<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1>,
+        bg_surface: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
+        surface: Option<wl_surface::WlSurface>,
+    ) {
+        self.frosted_backdrop = frosted_backdrop;
+        self.bg_effect_mgr = mgr;
+        self.bg_effect_surface = bg_surface;
+        self.surface = surface;
+        self.frosted_events_armed = true;
+    }
+
+    pub(crate) fn apply_blur_region(&self, qh: &QueueHandle<Self>) {
+        if !self.frosted_backdrop || !self.backdrop_blur_available() {
+            return;
+        }
+        let (Some(comp), Some(surf), Some(bg_surf)) = (
+            self.compositor.as_ref(),
+            self.surface.as_ref(),
+            self.bg_effect_surface.as_ref(),
+        ) else {
+            return;
+        };
+        let (w, h) = sanitize_wayland_region_size(self.size);
+        let region = comp.create_region(qh, ());
+        region.add(0, 0, w, h);
+        bg_surf.set_blur_region(Some(&region));
+        region.destroy();
+        surf.set_opaque_region(None);
+        surf.commit();
+    }
+
+    pub(crate) fn clear_blur_region(&self, qh: &QueueHandle<Self>) {
+        if let Some(bg_surf) = self.bg_effect_surface.as_ref() {
+            bg_surf.set_blur_region(None);
+        }
+        if let (Some(comp), Some(surf)) = (self.compositor.as_ref(), self.surface.as_ref()) {
+            let (w, h) = sanitize_wayland_region_size(self.size);
+            let region = comp.create_region(qh, ());
+            region.add(0, 0, w, h);
+            surf.set_opaque_region(Some(&region));
+            region.destroy();
+            surf.commit();
+        }
+    }
+
+    pub(crate) fn on_background_effect_capabilities(
+        &mut self,
+        blur_supported: bool,
+        qh: &QueueHandle<Self>,
+    ) {
+        let prev = self.backdrop_blur_available();
+        self.blur_supported = blur_supported;
+        let next = self.backdrop_blur_available();
+        if prev == next {
+            return;
+        }
+        if self.frosted_backdrop {
+            if next {
+                if self.bg_effect_surface.is_none()
+                    && let (Some(mgr), Some(surf)) =
+                        (self.bg_effect_mgr.as_ref(), self.surface.as_ref())
+                {
+                    self.bg_effect_surface = Some(mgr.get_background_effect(surf, qh, ()));
+                }
+                self.apply_blur_region(qh);
+            } else {
+                self.clear_blur_region(qh);
+            }
+            if self.frosted_events_armed {
+                self.pending_inputs
+                    .push(WindowEvent::BackdropBlurAvailabilityChanged(next));
+            }
         }
     }
 
@@ -418,7 +532,9 @@ impl WaylandState {
 }
 
 delegate_noop!(WaylandState: ignore wl_compositor::WlCompositor);
+delegate_noop!(WaylandState: ignore wl_region::WlRegion);
 delegate_noop!(WaylandState: ignore zwp_text_input_manager_v3::ZwpTextInputManagerV3);
+delegate_noop!(WaylandState: ignore ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1);
 
 pub(crate) fn non_null_ptr(
     ptr: *mut c_void,
@@ -509,6 +625,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                 "zwp_text_input_manager_v3" => {
                     state.text_input_mgr = Some(registry.bind(name, version.min(1), qh, ()));
                 }
+                "ext_background_effect_manager_v1" => {
+                    state.bg_effect_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                }
                 _ => {}
             }
         }
@@ -570,6 +689,27 @@ impl Dispatch<xdg_surface::XdgSurface, wl_surface::WlSurface> for WaylandState {
     }
 }
 
+impl Dispatch<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1,
+        event: ext_background_effect_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let ext_background_effect_manager_v1::Event::Capabilities { flags } = event {
+            let supported = match flags {
+                wayland_client::WEnum::Value(caps) => {
+                    caps.contains(ext_background_effect_manager_v1::Capability::Blur)
+                }
+                wayland_client::WEnum::Unknown(_) => false,
+            };
+            state.on_background_effect_capabilities(supported, qh);
+        }
+    }
+}
+
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WaylandState {
     fn event(
         state: &mut Self,
@@ -577,14 +717,19 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WaylandState {
         event: xdg_toplevel::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         match event {
             xdg_toplevel::Event::Configure {
                 width,
                 height,
                 states,
-            } => state.on_toplevel_configure(width, height, &states),
+            } => {
+                state.on_toplevel_configure(width, height, &states);
+                if width > 0 && height > 0 {
+                    state.apply_blur_region(qh);
+                }
+            }
             xdg_toplevel::Event::Close => state.on_toplevel_close(),
             _ => {}
         }
@@ -741,7 +886,11 @@ impl WaylandHost {
         let dispatcher = Dispatcher::new();
         let mut queue = connection.new_event_queue::<WaylandState>();
         let qh = queue.handle();
-        let mut state = WaylandState::new(config.size, dispatcher.clone());
+        let mut state = WaylandState::new_with_frosted(
+            config.size,
+            dispatcher.clone(),
+            config.frosted_backdrop,
+        );
         let display = connection.display();
         let _registry = display.get_registry(&qh, ());
         queue.roundtrip(&mut state).map_err(init_err).and_then(|_| {
@@ -754,6 +903,7 @@ impl WaylandHost {
                 .clone()
                 .ok_or_else(|| WindowError::WindowCreate("missing xdg_wm_base".into()))?;
             let surface = compositor.create_surface(&qh, ());
+            state.surface = Some(surface.clone());
             let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, surface.clone());
             let xdg_toplevel = xdg_surface.get_toplevel(&qh, ());
             xdg_toplevel.set_title(config.title.clone());
@@ -766,6 +916,15 @@ impl WaylandHost {
             }
             surface.commit();
             let _ = queue.roundtrip(&mut state);
+            if config.frosted_backdrop
+                && state.backdrop_blur_available()
+                && state.bg_effect_surface.is_none()
+                && let Some(mgr) = state.bg_effect_mgr.as_ref()
+            {
+                state.bg_effect_surface = Some(mgr.get_background_effect(&surface, &qh, ()));
+                state.apply_blur_region(&qh);
+            }
+            state.frosted_events_armed = true;
             WaylandEventLoop::new(connection.clone(), queue, dispatcher).map(|event_loop| Self {
                 connection,
                 queue_handle: qh,
@@ -782,6 +941,10 @@ impl WaylandHost {
         &self.xdg_surface
     }
 
+    pub fn backdrop_blur_available(&self) -> bool {
+        self.state.backdrop_blur_available()
+    }
+
     pub fn surface_handle(&self) -> Result<WaylandSurfaceHandle, WindowError> {
         let display_ptr = non_null_ptr(
             self.connection.backend().display_ptr().cast(),
@@ -791,6 +954,7 @@ impl WaylandHost {
         Ok(WaylandSurfaceHandle {
             display_ptr,
             surface_ptr,
+            frosted_backdrop: self.state.frosted_backdrop,
         })
     }
 

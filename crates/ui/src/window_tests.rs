@@ -40,15 +40,12 @@ use crate::{
         Propagation, RoutedEvent, emit_focus_diff, lca, reveal_node, route_scroll,
     },
     kit::{context::UiContext, icon::IconName},
-    math::{LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, Vec2, px},
+    math::{LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     reactive::{ReactiveRuntime, ScopeId},
     render::types::{BackendMode, RenderDamage, RendererBackend},
     resources::{DecodedImage, ImageContent, ResourceId},
     scene::DisplayList,
-    style::{
-        AmbientSpotlight, CanvasBackdrop, InheritValue, InheritedPatch, LayoutStyle,
-        NodeStateStyle, ProgressiveFrost, VisualStyle,
-    },
+    style::{InheritValue, InheritedPatch, LayoutStyle, NodeStateStyle, VisualStyle},
     text::{
         atlas::GlyphAtlas,
         edit::TextEditor,
@@ -1118,31 +1115,16 @@ fn window_editor_alignment_masked_ime_and_a11y_actions() {
         data: None,
     }));
 
-    w.set_canvas_backdrop(Some(CanvasBackdrop {
-        base: Color::BLACK,
-        spotlight: AmbientSpotlight {
-            origin_norm: Vec2::new(0.2, 0.2),
-            spread_norm: Vec2::new(0.4, 0.4),
-            color: Color::WHITE,
-            core_intensity: 0.5,
-            glow_intensity: 0.3,
-            falloff_power: 1.6,
-        },
-        frost: ProgressiveFrost {
-            top_height: px(40.0),
-            bottom_height: px(40.0),
-            top_tint: Color::WHITE,
-            top_diffusion: 0.5,
-            bottom_bounce: Color::BLACK,
-            bottom_bounce_intensity: 0.2,
-            bottom_arch: 0.3,
-            top_rim: 0.2,
-            bottom_rim: 0.2,
-            rim_width: px(1.5),
-            grain: 0.02,
-        },
-    }));
+    let theme = Theme::dark();
+    assert!(!w.frosted_backdrop_active());
+    w.set_frosted_backdrop_active(true);
+    assert!(w.frosted_backdrop_active());
+    w.apply_canvas_theme(&theme);
+    assert_eq!(w.clear_color(), theme.palette.canvas_frosted);
     let _ = w.step_frame(0.7, 0.016, &mut shaper, &mut atlas, &mut sw);
+    w.set_frosted_backdrop_active(false);
+    assert!(!w.frosted_backdrop_active());
+    assert_eq!(w.clear_color(), theme.palette.canvas);
     let _ = w.set_visual_style(box_a, VisualStyle::default().with_background(Color::BLACK));
     let _ = w.step_frame(0.8, 0.016, &mut shaper, &mut atlas, &mut sw);
 }

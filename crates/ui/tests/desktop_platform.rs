@@ -138,6 +138,7 @@ fn main() {
             resizable: true,
             borderless_chrome: true,
             dark_mode: true,
+            frosted_backdrop: true,
         },
         WinDesktopTestDelegate {
             ticks: 0,
@@ -158,6 +159,7 @@ fn main() {
             resizable: false,
             borderless_chrome: false,
             dark_mode: false,
+            frosted_backdrop: false,
         },
         WinDesktopTestDelegate {
             ticks: 0,
@@ -442,6 +444,7 @@ fn main() {
             resizable: true,
             borderless_chrome: true,
             dark_mode: true,
+            frosted_backdrop: true,
         },
         MacOsDesktopTestDelegate {
             ticks: 0,
@@ -461,6 +464,7 @@ fn main() {
             resizable: false,
             borderless_chrome: false,
             dark_mode: false,
+            frosted_backdrop: false,
         },
         MacOsDesktopTestDelegate {
             ticks: 0,

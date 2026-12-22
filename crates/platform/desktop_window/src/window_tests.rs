@@ -56,6 +56,7 @@ fn geometry_and_scale_helpers() {
     assert_eq!(cfg.size, SizeF::new(1280.0, 800.0));
     assert!(cfg.resizable);
     assert!(cfg.dark_mode);
+    assert!(!cfg.frosted_backdrop);
     let chrome = ChromeLayout::default();
     assert_eq!(chrome.titlebar_height, 0);
     assert_eq!(CursorKind::default(), CursorKind::Default);
@@ -162,6 +163,7 @@ fn modifiers_surface_handles_and_event_types() {
         modifiers: Modifiers::empty(),
     };
     let app_ev = WindowEvent::AppearanceChanged(Appearance::Dark);
+    let blur_ev = WindowEvent::BackdropBlurAvailabilityChanged(true);
     assert!(matches!(key_ev, WindowEvent::Key { .. }));
     assert!(matches!(scroll_ev, WindowEvent::Scroll { .. }));
     assert!(matches!(btn_ev, WindowEvent::PointerDown { .. }));
@@ -169,13 +171,19 @@ fn modifiers_surface_handles_and_event_types() {
         app_ev,
         WindowEvent::AppearanceChanged(Appearance::Dark)
     ));
+    assert!(matches!(
+        blur_ev,
+        WindowEvent::BackdropBlurAvailabilityChanged(true)
+    ));
 
     fn noop_flush() {}
     let win32_handle = Win32SurfaceHandle {
         hwnd: 1,
         flush_first_reveal: noop_flush,
+        bind_frosted_swapchain: None,
     };
     assert_eq!(win32_handle.hwnd, 1);
+    assert!(win32_handle.bind_frosted_swapchain.is_none());
 
     let mut dummy = 1u8;
     let non_null = NonNull::new((&raw mut dummy).cast::<c_void>()).expect("non-null");
@@ -183,14 +191,18 @@ fn modifiers_surface_handles_and_event_types() {
         layer_ptr: non_null,
         display_link_attached: Arc::new(AtomicBool::new(false)),
         take_drawable: Arc::new(|| None),
+        frosted_backdrop: true,
     };
     assert!((macos_handle.take_drawable)().is_none());
+    assert!(macos_handle.frosted_backdrop);
 
     let wayland_handle = WaylandSurfaceHandle {
         display_ptr: non_null,
         surface_ptr: non_null,
+        frosted_backdrop: true,
     };
     assert_eq!(wayland_handle.display_ptr, non_null);
+    assert!(wayland_handle.frosted_backdrop);
 }
 
 #[test]

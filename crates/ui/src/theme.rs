@@ -3,21 +3,16 @@ use std::sync::Arc;
 use crate::{
     animation::{Easing, RepeatMode, TransitionCurve},
     color::Color,
-    math::{LogicalPoint, LogicalPx, Vec2, fin_f32, px},
+    math::{LogicalPoint, LogicalPx, fin_f32, px},
     reactive::{ReactiveRuntime, Signal},
-    style::{
-        AmbientSpotlight, CanvasBackdrop, FocusRingStyle, FontFamilyRole, GradientKind,
-        GradientStyle, ProgressiveFrost, ShadowStyle, VisualStyle,
-    },
+    style::{FocusRingStyle, FontFamilyRole, ShadowStyle, VisualStyle},
     text::shaper::TextStyle,
     tooltip::TooltipStyle,
 };
 
-pub const PANEL_BACKDROP_BLUR_PX: f32 = 20.0;
+pub const CANVAS_FROSTED_ALPHA: f32 = 0.64;
 pub const FLOATING_BACKDROP_BLUR_PX: f32 = 32.0;
 pub const MODAL_BACKDROP_BLUR_PX: f32 = 36.0;
-pub const FROST_EDGE_HEIGHT_PX: f32 = 160.0;
-pub const BACKDROP_QUANTIZE_SECS: i64 = 15;
 
 pub(crate) fn clamp01(v: f32) -> f32 {
     fin_f32(v, 0.0).clamp(0.0, 1.0)
@@ -227,102 +222,6 @@ pub_struct!(FollowGroupPalette {
     dot: Color,
 });
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CircadianPreset {
-    pub spot_color: Color,
-    pub core_intensity: f32,
-    pub glow_intensity: f32,
-    pub falloff_power: f32,
-    pub top_tint: Color,
-    pub bottom_bounce_luma: f32,
-    pub top_rim: f32,
-    pub bottom_rim: f32,
-}
-
-const SPOT_GAIN: f32 = 1.8;
-const TOP_TINT_GAIN: f32 = 0.14;
-const TOP_DIFFUSION: f32 = 0.70;
-const TOP_RIM_BASE: f32 = 0.1;
-const BOTTOM_RIM_BASE: f32 = 0.1;
-const BOTTOM_BOUNCE_BASE: f32 = 0.08;
-const BOTTOM_ARCH: f32 = 0.54;
-const RIM_WIDTH_PX: f32 = 12.0;
-const FROST_GRAIN: f32 = 0.01;
-const TRANSITION_WINDOW_MIN: f32 = 30.0;
-const HALF_WINDOW_MIN: f32 = 15.0;
-const DAY_START_MIN: f32 = 9.0 * 60.0;
-const EVENING_START_MIN: f32 = 18.0 * 60.0;
-const MINUTES_PER_DAY: f32 = 24.0 * 60.0;
-
-pub(crate) const fn circadian_preset(
-    spot_hex: u32,
-    base_core: f32,
-    base_glow: f32,
-    falloff_power: f32,
-    tint_rgb: [u8; 3],
-    tint_alpha_u8: u8,
-) -> CircadianPreset {
-    let energy = base_glow / 0.17;
-    let night_scale = 0.78 + 0.22 * energy;
-    CircadianPreset {
-        spot_color: Color::hex(spot_hex),
-        core_intensity: base_core * SPOT_GAIN,
-        glow_intensity: base_glow * SPOT_GAIN,
-        falloff_power,
-        top_tint: Color::rgb8(tint_rgb[0], tint_rgb[1], tint_rgb[2])
-            .with_opacity((tint_alpha_u8 as f32 / 255.0) * TOP_TINT_GAIN),
-        bottom_bounce_luma: BOTTOM_BOUNCE_BASE * night_scale,
-        top_rim: TOP_RIM_BASE * (0.72 + 0.28 * energy),
-        bottom_rim: BOTTOM_RIM_BASE * night_scale,
-    }
-}
-
-pub const DAY_GLACIER_BLUE: CircadianPreset =
-    circadian_preset(0x4ABFFE, 0.21, 0.17, 1.25, [200, 228, 255], 16);
-
-pub const EVENING_WARM_AMBER: CircadianPreset =
-    circadian_preset(0xFE983B, 0.19, 0.16, 1.25, [255, 214, 176], 15);
-
-pub const NIGHT_MIDNIGHT_INDIGO: CircadianPreset =
-    circadian_preset(0x6278E7, 0.11, 0.095, 1.35, [176, 188, 236], 11);
-
-default_tokens!(CircadianTokens {
-    day: CircadianPreset = DAY_GLACIER_BLUE,
-    evening: CircadianPreset = EVENING_WARM_AMBER,
-    night: CircadianPreset = NIGHT_MIDNIGHT_INDIGO,
-    frost_edge_height: LogicalPx = px(FROST_EDGE_HEIGHT_PX),
-    quantize_secs: i64 = BACKDROP_QUANTIZE_SECS,
-});
-
-fn smoothstep01(u: f32) -> f32 {
-    let t = u.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-fn lerp_f32(a: f32, b: f32, s: f32) -> f32 {
-    a + (b - a) * s
-}
-
-pub(crate) fn blend_presets(a: CircadianPreset, b: CircadianPreset, u: f32) -> CircadianPreset {
-    if u <= 0.0 {
-        return a;
-    }
-    if u >= 1.0 {
-        return b;
-    }
-    let s = smoothstep01(u);
-    CircadianPreset {
-        spot_color: a.spot_color.lerp(b.spot_color, s),
-        core_intensity: lerp_f32(a.core_intensity, b.core_intensity, s),
-        glow_intensity: lerp_f32(a.glow_intensity, b.glow_intensity, s),
-        falloff_power: lerp_f32(a.falloff_power, b.falloff_power, s),
-        top_tint: a.top_tint.lerp(b.top_tint, s),
-        bottom_bounce_luma: lerp_f32(a.bottom_bounce_luma, b.bottom_bounce_luma, s),
-        top_rim: lerp_f32(a.top_rim, b.top_rim, s),
-        bottom_rim: lerp_f32(a.bottom_rim, b.bottom_rim, s),
-    }
-}
-
 const fn w(a: f32) -> Color {
     Color::WHITE.with_opacity(a)
 }
@@ -369,7 +268,7 @@ macro_rules! define_palette {
 
 define_palette! { |up, down, success, warning, danger, info, accent| {
     canvas: Color = h(0x16161A),
-    canvas_ambient: Color = h(0x23222A),
+    canvas_frosted: Color = Color::rgba8(22, 22, 26, 163),
     glass_panel: Color = rgba(34, 34, 42, 0.78),
     section_card: Color = w(0.007),
     input_well: Color = w(0.012),
@@ -482,25 +381,15 @@ pub struct Theme {
     pub chrome: ChromeHeights,
     pub control_geom: ControlGeometryTokens,
     pub motion: MotionTokens,
-    pub circadian: CircadianTokens,
     surfaces: [Arc<VisualStyle>; 6],
     overlay_surfaces: [Arc<VisualStyle>; 2],
 }
 
 fn build_surfaces(p: &TerminalPalette, r: &RadiusTokens) -> [Arc<VisualStyle>; 6] {
-    let grad = |kind, start, end| GradientStyle { kind, start, end };
     let v = || VisualStyle::default();
     [
-        Arc::new(v().with_background(p.canvas).with_gradient(grad(
-            GradientKind::Radial,
-            p.canvas_ambient,
-            p.canvas,
-        ))),
-        Arc::new(
-            v().with_backdrop_blur(px(PANEL_BACKDROP_BLUR_PX))
-                .with_background(p.glass_panel)
-                .with_radius(r.base),
-        ),
+        Arc::new(v()),
+        Arc::new(v().with_background(p.glass_panel).with_radius(r.base)),
         Arc::new(v().with_background(p.section_card).with_radius(r.base)),
         Arc::new(v().with_background(p.input_well).with_radius(r.base)),
         Arc::new(v().with_background(p.control).with_radius(r.base)),
@@ -542,7 +431,6 @@ impl Theme {
             chrome: ChromeHeights::default(),
             control_geom: ControlGeometryTokens::default(),
             motion: MotionTokens::default(),
-            circadian: CircadianTokens::default(),
             surfaces,
             overlay_surfaces,
         })
@@ -607,56 +495,11 @@ impl Theme {
         }
         ts
     }
-    pub fn circadian_backdrop(&self, minute_of_day: f32) -> CanvasBackdrop {
-        let m = if minute_of_day.is_finite() {
-            minute_of_day.rem_euclid(MINUTES_PER_DAY)
+    pub const fn resolved_canvas_color(&self, frosted_active: bool) -> Color {
+        if frosted_active {
+            self.palette.canvas_frosted
         } else {
-            0.0
-        };
-        let c = self.circadian;
-        let preset = if m >= MINUTES_PER_DAY - HALF_WINDOW_MIN {
-            let u = (m - (MINUTES_PER_DAY - HALF_WINDOW_MIN)) / TRANSITION_WINDOW_MIN;
-            blend_presets(c.evening, c.night, u)
-        } else if m < HALF_WINDOW_MIN {
-            let u = (m + HALF_WINDOW_MIN) / TRANSITION_WINDOW_MIN;
-            blend_presets(c.evening, c.night, u)
-        } else if m < DAY_START_MIN - HALF_WINDOW_MIN {
-            c.night
-        } else if m < DAY_START_MIN + HALF_WINDOW_MIN {
-            let u = (m - (DAY_START_MIN - HALF_WINDOW_MIN)) / TRANSITION_WINDOW_MIN;
-            blend_presets(c.night, c.day, u)
-        } else if m < EVENING_START_MIN - HALF_WINDOW_MIN {
-            c.day
-        } else if m < EVENING_START_MIN + HALF_WINDOW_MIN {
-            let u = (m - (EVENING_START_MIN - HALF_WINDOW_MIN)) / TRANSITION_WINDOW_MIN;
-            blend_presets(c.day, c.evening, u)
-        } else {
-            c.evening
-        };
-        let spot_luma = relative_luminance(preset.spot_color).max(0.001);
-        CanvasBackdrop {
-            base: self.palette.canvas,
-            spotlight: AmbientSpotlight {
-                origin_norm: Vec2::new(0.5, 0.0),
-                spread_norm: Vec2::new(1.46, 0.84),
-                color: preset.spot_color,
-                core_intensity: preset.core_intensity,
-                glow_intensity: preset.glow_intensity,
-                falloff_power: preset.falloff_power,
-            },
-            frost: ProgressiveFrost {
-                top_height: c.frost_edge_height,
-                bottom_height: c.frost_edge_height,
-                top_tint: preset.top_tint,
-                top_diffusion: TOP_DIFFUSION,
-                bottom_bounce: preset.spot_color,
-                bottom_bounce_intensity: preset.bottom_bounce_luma / spot_luma,
-                bottom_arch: BOTTOM_ARCH,
-                top_rim: preset.top_rim,
-                bottom_rim: preset.bottom_rim,
-                rim_width: px(RIM_WIDTH_PX),
-                grain: FROST_GRAIN,
-            },
+            self.palette.canvas
         }
     }
     pub fn market_color(&self, positive: bool) -> Color {
