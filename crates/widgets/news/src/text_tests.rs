@@ -6,22 +6,22 @@ use super::text::*;
 use crate::config::NewsViewMode;
 
 #[test]
-fn dedup_fingerprint_matches_cross_source_near_duplicates_and_cjk() {
-    let fp_tg = compute_fingerprint(
+fn dedup_fingerprint_matches_cross_channel_near_duplicates_and_cjk() {
+    let fp_a = compute_fingerprint(
         Some("[BREAKING] Fed cuts interest rates by 25 bps"),
         "The Federal Reserve lowered its benchmark rate by 25 basis points today https://t.me/news/1",
     );
-    let fp_fj = compute_fingerprint(
+    let fp_b = compute_fingerprint(
         None,
-        "*Fed cuts interest rates by 25 bps; The Federal Reserve lowered its benchmark rate by 25 basis points today https://fj.com/2",
+        "*Fed cuts interest rates by 25 bps; The Federal Reserve lowered its benchmark rate by 25 basis points today https://t.me/macro/2",
     );
-    assert!(fingerprints_match(&fp_tg, &fp_fj));
+    assert!(fingerprints_match(&fp_a, &fp_b));
 
     let fp_other = compute_fingerprint(
         Some("Ethereum staking deposits reach new monthly high"),
         "Validators added 120,000 ETH over the past 48 hours.",
     );
-    assert!(!fingerprints_match(&fp_tg, &fp_other));
+    assert!(!fingerprints_match(&fp_a, &fp_other));
 
     let fp_zh_a = compute_fingerprint(None, "快讯：比特币突破十万美元大关，市场情绪高涨");
     let fp_zh_b = compute_fingerprint(None, "比特币突破十万美元大关，市场情绪高涨 https://x.com/1");

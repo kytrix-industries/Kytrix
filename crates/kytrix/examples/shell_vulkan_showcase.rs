@@ -33,7 +33,7 @@ use kytrix::{
     },
 };
 use kytrix_model::{
-    domains::{NewsEvent, NewsItem, NewsKind, NewsSource},
+    domains::{NewsEvent, NewsItem, NewsKind},
     memory::InMemoryKytrixHub,
     ports::{KytrixAuthService, KytrixDataSource, MarketCalendarSource, MediaStore},
     session::{
@@ -819,7 +819,6 @@ fn main() {
         NewsItem {
             id: SmolStr::new_static("showcase-news-1"),
             kind: NewsKind::General,
-            source: NewsSource::FinancialJuice,
             channel: None,
             title: Some(SmolStr::new_static(
                 "BTC Perpetual OI surges to $28.4B as US cash open absorbs offers",
@@ -833,7 +832,6 @@ fn main() {
         NewsItem {
             id: SmolStr::new_static("showcase-news-2"),
             kind: NewsKind::General,
-            source: NewsSource::FinancialJuice,
             channel: None,
             title: Some(SmolStr::new_static(
                 "ECB signals data-dependent path as European equities edge higher",
@@ -847,7 +845,6 @@ fn main() {
         NewsItem {
             id: SmolStr::new_static("showcase-news-3"),
             kind: NewsKind::General,
-            source: NewsSource::Telegram,
             channel: Some(SmolStr::new_static("jinshidata")),
             title: Some(SmolStr::new_static(
                 "Spot Bitcoin ETF net inflows top $610M in consecutive positive session",

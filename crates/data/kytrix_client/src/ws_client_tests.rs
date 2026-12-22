@@ -509,7 +509,6 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
             wire::NewsEvent::Item(wire::NewsItem {
                 id: "n-1".to_owned(),
                 kind: wire::NewsKind::Crypto,
-                source: wire::NewsSource::Telegram,
                 channel: None,
                 title: None,
                 content: "news-1".to_owned(),
@@ -763,7 +762,6 @@ fn ws_client_partial_subscriptions_ack_and_disconnect_reasons() {
             wire::NewsEvent::Item(wire::NewsItem {
                 id: "n-live".to_owned(),
                 kind: wire::NewsKind::General,
-                source: wire::NewsSource::Telegram,
                 channel: None,
                 title: None,
                 content: "still-live".to_owned(),
@@ -1081,7 +1079,6 @@ fn ws_client_heartbeat_reconnect_auth_challenge_and_invalidations() {
                 wire::NewsItem {
                     id: "bad-url".to_owned(),
                     kind: wire::NewsKind::General,
-                    source: wire::NewsSource::Telegram,
                     channel: None,
                     title: None,
                     content: "bad".to_owned(),
@@ -1128,7 +1125,6 @@ fn ws_client_heartbeat_reconnect_auth_challenge_and_invalidations() {
                 wire::NewsEvent::Item(wire::NewsItem {
                     id: "after-reject".to_owned(),
                     kind: wire::NewsKind::General,
-                    source: wire::NewsSource::Telegram,
                     channel: None,
                     title: None,
                     content: "ok".to_owned(),
@@ -1524,7 +1520,6 @@ fn ws_client_strict_rfc6455_liveness_reconnects_with_active_binary_stream() {
                 wire::NewsItem {
                     id: "keep-id".to_owned(),
                     kind: wire::NewsKind::Crypto,
-                    source: wire::NewsSource::Telegram,
                     channel: None,
                     title: None,
                     content: "keep-streaming".to_owned(),
@@ -1755,7 +1750,6 @@ fn ws_client_proxy_isolation_system_route_zero_extra_os_lookups() {
             wire::NewsEvent::Item(wire::NewsItem {
                 id: "iso-1".to_owned(),
                 kind: wire::NewsKind::Crypto,
-                source: wire::NewsSource::Telegram,
                 channel: None,
                 title: None,
                 content: "isolated-live".to_owned(),

@@ -4,7 +4,7 @@ use kytrix_model::domains::{
     CalendarDate, CnnIndicatorKind, CnnIndicatorPoint, CnnIndicatorSeries, CryptoEtfSnapshot,
     CryptoFearAndGreedSeries, EconomicCalendarSnapshot, FearAndGreedHistoryPoint,
     FearAndGreedSnapshot, MarketIndexIntradayPoint, MarketIndexIntradaySeries, MarketIndexQuote,
-    MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, NewsSource, UsStocksFearAndGreedSeries,
+    MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, UsStocksFearAndGreedSeries,
 };
 use smol_str::SmolStr;
 
@@ -22,7 +22,6 @@ fn news_item(id: &str, ms: i64) -> NewsItem {
     NewsItem {
         id: SmolStr::new(id),
         kind: NewsKind::General,
-        source: NewsSource::Telegram,
         channel: Some(SmolStr::new_static("chan")),
         title: None,
         content: SmolStr::new(format!("content-{id}")),

@@ -22,10 +22,10 @@ use crate::{
         MAX_INDEX_PRICE_DECIMALS, MAX_X_SEARCH_PROFILES, MAX_X_SELECTIONS, MarketIndexAssetClass,
         MarketIndexCategory, MarketIndexDefinition, MarketIndexEvent, MarketIndexIntradayPoint,
         MarketIndexIntradaySeries, MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem,
-        NewsKind, NewsSource, UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain,
-        WalletSelection, WalletTransfer, WalletTxKind, XFeedEvent, XMedia, XPost, XPostContent,
-        XPostReference, XPostsBatch, XRepostedPost, XSelection, XSelectionStatus, XTextSegment,
-        XUserProfile, compare_calendar_events, compare_wallet_selections,
+        NewsKind, UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain, WalletSelection,
+        WalletTransfer, WalletTxKind, XFeedEvent, XMedia, XPost, XPostContent, XPostReference,
+        XPostsBatch, XRepostedPost, XSelection, XSelectionStatus, XTextSegment, XUserProfile,
+        compare_calendar_events, compare_wallet_selections,
     },
     error::{KytrixError, MutationOutcome, MutationUnknown},
     memory::{InMemoryKytrixHub, InMemoryKytrixState},
@@ -337,18 +337,9 @@ fn domain_models_news_indices_etf_and_calendar() {
     }
     assert_eq!(nk_set.len(), 3);
 
-    let mut ns_set = HashSet::new();
-    for ns in [NewsSource::Telegram, NewsSource::FinancialJuice] {
-        let json = serde_json::to_string(&ns).unwrap();
-        assert_eq!(serde_json::from_str::<NewsSource>(&json).unwrap(), ns);
-        assert!(ns_set.insert(ns));
-    }
-    assert_eq!(ns_set.len(), 2);
-
     let news = NewsItem {
         id: SmolStr::new_static("tg:1"),
         kind: NewsKind::Crypto,
-        source: NewsSource::Telegram,
         channel: Some(SmolStr::new_static("theblockbeats")),
         title: Some(SmolStr::new_static("T")),
         content: SmolStr::new_static("C"),
@@ -1307,7 +1298,6 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
     let news_event = NewsEvent::Item(NewsItem {
         id: SmolStr::new_static("n1"),
         kind: NewsKind::General,
-        source: NewsSource::FinancialJuice,
         channel: None,
         title: None,
         content: SmolStr::new_static("headline"),
@@ -1731,7 +1721,6 @@ fn in_memory_kytrix_hub_concurrent_readers_writers_and_stream_backpressure() {
             let sample_news = NewsEvent::Item(NewsItem {
                 id: SmolStr::new_static("sample"),
                 kind: NewsKind::Crypto,
-                source: NewsSource::Telegram,
                 channel: None,
                 title: None,
                 content: SmolStr::new_static("x"),
@@ -1748,7 +1737,6 @@ fn in_memory_kytrix_hub_concurrent_readers_writers_and_stream_backpressure() {
                 let item = NewsEvent::Item(NewsItem {
                     id: SmolStr::new(format!("id-{i}")),
                     kind: NewsKind::General,
-                    source: NewsSource::FinancialJuice,
                     channel: None,
                     title: None,
                     content: SmolStr::new(format!("n-{i}")),
@@ -1760,7 +1748,6 @@ fn in_memory_kytrix_hub_concurrent_readers_writers_and_stream_backpressure() {
             let overflow_item = NewsEvent::Item(NewsItem {
                 id: SmolStr::new_static("overflow"),
                 kind: NewsKind::Political,
-                source: NewsSource::Telegram,
                 channel: None,
                 title: None,
                 content: SmolStr::new_static("overflow"),

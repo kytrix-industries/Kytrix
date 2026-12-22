@@ -20,7 +20,7 @@ use kytrix_model::{
         CalendarPolarity, CnnIndicatorKind, CnnIndicatorPoint, CnnIndicatorSeries,
         CryptoEtfSnapshot, CryptoFearAndGreedSeries, EconomicCalendarSnapshot, EtfAsset,
         EtfAssetTable, EtfFlowRow, FearAndGreedHistoryPoint, FearAndGreedSnapshot, NewsEvent,
-        NewsItem, NewsKind, NewsSource, UsStocksFearAndGreedSeries,
+        NewsItem, NewsKind, UsStocksFearAndGreedSeries,
     },
     memory::InMemoryKytrixHub,
     ports::{KytrixDataSource, MediaStore},
@@ -823,7 +823,6 @@ fn push_intel_streams(hub: &InMemoryKytrixHub) {
         NewsItem {
             id: SmolStr::new_static("intel-news-1"),
             kind: NewsKind::Crypto,
-            source: NewsSource::Telegram,
             channel: Some(SmolStr::new_static("theblockbeats")),
             title: Some(SmolStr::new_static(
                 "Spot Bitcoin ETFs record $461M single-day net inflow",
@@ -837,7 +836,6 @@ fn push_intel_streams(hub: &InMemoryKytrixHub) {
         NewsItem {
             id: SmolStr::new_static("intel-news-2"),
             kind: NewsKind::Political,
-            source: NewsSource::FinancialJuice,
             channel: None,
             title: Some(SmolStr::new_static(
                 "Strait of Hormuz maritime transit advisory updated",
@@ -851,7 +849,6 @@ fn push_intel_streams(hub: &InMemoryKytrixHub) {
         NewsItem {
             id: SmolStr::new_static("intel-news-3"),
             kind: NewsKind::General,
-            source: NewsSource::FinancialJuice,
             channel: None,
             title: Some(SmolStr::new_static(
                 "Federal Reserve holds policy rate steady ahead of Q2",

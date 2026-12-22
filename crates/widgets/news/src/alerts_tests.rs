@@ -1,7 +1,7 @@
 use data_core::time::UnixMillis;
 use i18n::{locale::Locale, translate::Translate};
 use i18n_locales::catalog::embedded;
-use kytrix_model::domains::{NewsItem, NewsKind, NewsSource};
+use kytrix_model::domains::{NewsItem, NewsKind};
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::controls::feedback::ToastTone;
@@ -19,7 +19,6 @@ fn test_tr() -> Translate {
 fn make_indexed(
     id: &str,
     kind: NewsKind,
-    source: NewsSource,
     title: Option<&str>,
     content: &str,
     seq: u64,
@@ -27,7 +26,6 @@ fn make_indexed(
     let raw = NewsItem {
         id: SmolStr::new(id),
         kind,
-        source,
         channel: Some(SmolStr::new_static("Desk")),
         title: title.map(SmolStr::new),
         content: SmolStr::new(content),
@@ -50,7 +48,6 @@ fn baseline_seeding_suppresses_initial_and_reconnect_alerts() {
     let w1 = make_indexed(
         "w1",
         NewsKind::Crypto,
-        NewsSource::Telegram,
         Some("[BREAKING] Old"),
         "Already seen",
         1,
@@ -74,7 +71,6 @@ fn category_filtering_independent_switches_and_toast_coalescing_work() {
     let filtered_pol = make_indexed(
         "pol_1",
         NewsKind::Political,
-        NewsSource::Telegram,
         Some("[BREAKING] Policy bill"),
         "Should be filtered out by category",
         1,
@@ -82,7 +78,6 @@ fn category_filtering_independent_switches_and_toast_coalescing_work() {
     let single_gen = make_indexed(
         "gen_1",
         NewsKind::General,
-        NewsSource::FinancialJuice,
         Some("[BREAKING] Rate cut"),
         "Central bank lowered rates",
         2,
@@ -100,7 +95,6 @@ fn category_filtering_independent_switches_and_toast_coalescing_work() {
     let item2 = make_indexed(
         "cry_1",
         NewsKind::Crypto,
-        NewsSource::Telegram,
         None,
         "Bitcoin ETF inflows rise",
         3,
@@ -108,7 +102,6 @@ fn category_filtering_independent_switches_and_toast_coalescing_work() {
     let item3 = make_indexed(
         "gen_2",
         NewsKind::General,
-        NewsSource::Telegram,
         Some("CPI release"),
         "Inflation cools",
         4,
@@ -129,14 +122,7 @@ fn category_filtering_independent_switches_and_toast_coalescing_work() {
 
     cfg.alerts.sound_enabled = true;
     cfg.alerts.toast_enabled = false;
-    let item4 = make_indexed(
-        "gen_3",
-        NewsKind::General,
-        NewsSource::Telegram,
-        None,
-        "Sound only item",
-        5,
-    );
+    let item4 = make_indexed("gen_3", NewsKind::General, None, "Sound only item", 5);
     let sound_only = alerts.evaluate_live_batch(&[&item4], &cfg, &tr);
     assert!(sound_only.should_play_sound);
     assert!(sound_only.toast.is_none());

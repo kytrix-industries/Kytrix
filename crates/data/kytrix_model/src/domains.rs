@@ -100,19 +100,10 @@ pub enum NewsKind {
     Political,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-pub enum NewsSource {
-    #[serde(rename = "telegram")]
-    Telegram,
-    #[serde(rename = "financial_juice")]
-    FinancialJuice,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NewsItem {
     pub id: SmolStr,
     pub kind: NewsKind,
-    pub source: NewsSource,
     pub channel: Option<SmolStr>,
     pub title: Option<SmolStr>,
     pub content: SmolStr,

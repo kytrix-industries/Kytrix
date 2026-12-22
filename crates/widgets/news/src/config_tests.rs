@@ -1,5 +1,5 @@
 use data_core::time::UnixMillis;
-use kytrix_model::domains::{NewsItem, NewsKind, NewsSource};
+use kytrix_model::domains::{NewsItem, NewsKind};
 use proptest::prelude::*;
 use smol_str::SmolStr;
 use widget::persistence::{
@@ -12,7 +12,6 @@ fn sample_item(id: &str) -> NewsItem {
     NewsItem {
         id: SmolStr::new(id),
         kind: NewsKind::Crypto,
-        source: NewsSource::Telegram,
         channel: Some(SmolStr::new_static("WatcherGuru")),
         title: Some(SmolStr::new_static("Headline")),
         content: SmolStr::new_static("Body"),

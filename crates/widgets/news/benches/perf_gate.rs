@@ -12,7 +12,7 @@ use audio::{
 use data_core::time::UnixMillis;
 use i18n::{locale::Locale, translate::Translate};
 use kytrix_model::{
-    domains::{NewsEvent, NewsItem, NewsKind, NewsSource},
+    domains::{NewsEvent, NewsItem, NewsKind},
     memory::InMemoryKytrixHub,
     ports::KytrixDataSource,
     session::{PlanCode, PlanFeatures, SessionEntitlements},
@@ -78,12 +78,11 @@ fn make_1k_news(now_ms: UnixMillis) -> Vec<NewsItem> {
         "AlphaWire",
         "BlockDesk",
         "MacroPulse",
-        "FinJuice",
+        "MacroDesk",
         "FedWatch",
         "ChainAlert",
     ];
     let kinds = [NewsKind::General, NewsKind::Crypto, NewsKind::Political];
-    let sources = [NewsSource::Telegram, NewsSource::FinancialJuice];
     let topics = [
         "Federal Reserve officials discuss inflation trajectory and Treasury liquidity conditions",
         "Bitcoin spot ETF net inflows accelerate across institutional custody desks today",
@@ -101,12 +100,11 @@ fn make_1k_news(now_ms: UnixMillis) -> Vec<NewsItem> {
             base - 86_400_000 - (((i - 600) as i64) * 60_000)
         };
         let kind = kinds[i % kinds.len()];
-        let source = sources[i % sources.len()];
         let channel = channels[i % channels.len()];
         let topic = topics[(i / 3) % topics.len()];
         let prefix = if i % 25 == 0 {
             "[BREAKING] "
-        } else if source == NewsSource::FinancialJuice && i % 30 == 1 {
+        } else if i % 30 == 1 {
             "*"
         } else {
             ""
@@ -117,7 +115,6 @@ fn make_1k_news(now_ms: UnixMillis) -> Vec<NewsItem> {
         out.push(NewsItem {
             id: format_smolstr!("nw_{i:04}"),
             kind,
-            source,
             channel: Some(SmolStr::new_static(channel)),
             title,
             content,
@@ -356,7 +353,6 @@ fn main() {
                 let item = NewsItem {
                     id: format_smolstr!("perf_live_{live_seq}"),
                     kind: NewsKind::Crypto,
-                    source: NewsSource::Telegram,
                     channel: Some(SmolStr::new_static("AlphaWire")),
                     title: None,
                     content: format_smolstr!("Bitcoin ETF inflow update #{live_seq}"),
@@ -546,7 +542,6 @@ fn main() {
             let live_item = NewsItem {
                 id: format_smolstr!("bench_live_{live_seq}"),
                 kind: NewsKind::Crypto,
-                source: NewsSource::Telegram,
                 channel: Some(SmolStr::new_static("AlphaWire")),
                 title: Some(format_smolstr!("Breaking Dispatch #{live_seq}")),
                 content: format_smolstr!("[BREAKING] Bench live flash event #{live_seq}"),
@@ -595,7 +590,6 @@ fn main() {
         let live_item = NewsItem {
             id: live_id.clone(),
             kind: NewsKind::Crypto,
-            source: NewsSource::Telegram,
             channel: Some(SmolStr::new_static("AlphaWire")),
             title: Some(format_smolstr!(
                 "RelTick{rel_round_seq} Anchor{rel_round_seq} Pulse{rel_round_seq}"

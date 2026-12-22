@@ -484,29 +484,10 @@ impl fmt::Display for NewsKind {
     }
 }
 
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    Hash,
-    bitcode::Encode,
-    bitcode::Decode,
-    Serialize,
-    Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum NewsSource {
-    Telegram,
-    FinancialJuice,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, bitcode::Encode, bitcode::Decode)]
 pub struct NewsItem {
     pub id: String,
     pub kind: NewsKind,
-    pub source: NewsSource,
     pub channel: Option<String>,
     pub title: Option<String>,
     pub content: String,

@@ -30,9 +30,9 @@ use crate::wire::{
         MAX_X_POSTS_LIMIT, MAX_X_PROFILES, MAX_X_SEARCH_QUERY_LEN, MAX_X_SELECTIONS,
         MAX_X_TEXT_SEGMENTS, MAX_X_USERNAME_LEN, MarketIndexAssetClass, MarketIndexCategory,
         MarketIndexDefinition, MarketIndexIntradayPoint, MarketIndexIntradaySeries,
-        MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, NewsSource,
-        OAuthProvider, PlanCode, PlanFeatures, PushEvent, RejectedTopic, ResponsePayload,
-        ServerFrame, SessionState, Topic, UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain,
+        MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, OAuthProvider,
+        PlanCode, PlanFeatures, PushEvent, RejectedTopic, ResponsePayload, ServerFrame,
+        SessionState, Topic, UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain,
         WalletSelection, WalletTransfer, WalletTxKind, WireError, XFeedEvent, XMedia, XPost,
         XPostContent, XPostReference, XPostsBatch, XRepostedPost, XSelection, XSelectionStatus,
         XTextSegment, XUserProfile, is_valid_calendar_date, validate_fear_and_greed_snapshot,
@@ -87,7 +87,6 @@ fn valid_news_item() -> NewsItem {
     NewsItem {
         id: "n-1".to_owned(),
         kind: NewsKind::General,
-        source: NewsSource::Telegram,
         channel: Some("chan".to_owned()),
         title: Some("Title".to_owned()),
         content: "Body".to_owned(),
@@ -2988,7 +2987,6 @@ fn push_event_bounds_cover_all_eight_domains() {
     assert!(buf.decode::<ErrorCode>(&[]).is_err());
     assert!(buf.decode::<DisconnectReason>(&[]).is_err());
     assert!(buf.decode::<NewsKind>(&[]).is_err());
-    assert!(buf.decode::<NewsSource>(&[]).is_err());
     assert!(buf.decode::<EtfAsset>(&[]).is_err());
     assert!(buf.decode::<CalendarImportance>(&[]).is_err());
     assert!(buf.decode::<CalendarCategory>(&[]).is_err());

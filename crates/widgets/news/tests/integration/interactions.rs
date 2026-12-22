@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use data_core::download::LocalTranslationStatus;
 use i18n::locale::Locale;
-use kytrix_model::domains::{NewsKind, NewsSource};
+use kytrix_model::domains::NewsKind;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::LocalLayer,
@@ -298,7 +298,7 @@ fn scroll_anchor_lock_and_jump_pill() {
 }
 
 #[test]
-fn silent_cross_source_dedup_clustering_without_cluster_ui() {
+fn silent_cross_channel_dedup_clustering_without_cluster_ui() {
     let now = default_now_ms();
     let hub = setup_hub();
     let clock = Arc::new(ManualNewsClock::new(now));
@@ -315,42 +315,39 @@ fn silent_cross_source_dedup_clustering_without_cluster_ui() {
     );
     wait_for_subscription(&mut h, &hub, 1);
 
-    let tg = NewsItemBuilder::new(
-        "tg_dup",
+    let first = NewsItemBuilder::new(
+        "tg_dup_1",
         now.as_i64() - 10_000,
         "Federal Reserve maintains benchmark policy rate at 5.25 percent today",
     )
-    .source(NewsSource::Telegram)
     .channel(Some("AlphaWire"))
     .build();
-    let fj = NewsItemBuilder::new(
-        "fj_dup",
+    let second = NewsItemBuilder::new(
+        "tg_dup_2",
         now.as_i64() - 7_500,
         "*Federal Reserve maintains benchmark policy rate at 5.25 percent today",
     )
-    .source(NewsSource::FinancialJuice)
-    .channel(Some("FinancialJuice"))
+    .channel(Some("MacroDesk"))
     .build();
 
-    push_news_snapshot(&hub, vec![tg, fj]);
+    push_news_snapshot(&hub, vec![first, second]);
     wait_for_items(&mut h, 2);
 
     assert_eq!(widget_ref(&h).engine().matched_count, 1);
-    assert_eq!(widget_ref(&h).engine().cluster_len_for("tg_dup"), 2);
+    assert_eq!(widget_ref(&h).engine().cluster_len_for("tg_dup_1"), 2);
     assert_eq!(
-        widget_ref(&h).engine().cluster_head_for("fj_dup"),
-        Some("tg_dup")
+        widget_ref(&h).engine().cluster_head_for("tg_dup_2"),
+        Some("tg_dup_1")
     );
     assert_not_contains_text(h.window(), "+1");
 
-    let slot = find_slot_for_wire(&h, "tg_dup").expect("clustered head slot");
+    let slot = find_slot_for_wire(&h, "tg_dup_1").expect("clustered head slot");
     click_slot_visual(&mut h, slot);
     assert!(widget_ref(&h).inspector_open());
-    assert_not_contains_text(h.window(), "Cross-source");
     assert_not_contains_text(h.window(), "First reported");
     assert_not_contains_text(h.window(), "+2.5s");
     assert_not_contains_text(h.window(), "AlphaWire");
-    assert_not_contains_text(h.window(), "FinancialJuice");
+    assert_not_contains_text(h.window(), "MacroDesk");
     assert_no_painted_text_overflow_or_overlap(&h);
 }
 
@@ -1011,7 +1008,6 @@ fn removed_concepts_absent_from_dom_search_context_menu_and_copy() {
         "[BREAKING] Central bank keeps rates steady https://inline-link.example.com/2",
     )
     .kind(NewsKind::Political)
-    .source(NewsSource::FinancialJuice)
     .channel(Some("SecretAlphaChannel"))
     .title(Some("Policy decision"))
     .url(Some("https://hidden-link.example.com/1"))
@@ -1021,12 +1017,10 @@ fn removed_concepts_absent_from_dom_search_context_menu_and_copy() {
 
     for forbidden in [
         "SecretAlphaChannel",
-        "FinancialJuice",
         "Telegram",
         "Bookmark",
         "Pause",
         "Priority",
-        "Cross-source",
         "Open link",
         "Previous",
         "Next",
@@ -1044,7 +1038,7 @@ fn removed_concepts_absent_from_dom_search_context_menu_and_copy() {
 
     {
         let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
-        win.set_editor_text_undoable(search_node, "FinancialJuice", true);
+        win.set_editor_text_undoable(search_node, "Telegram", true);
     }
     h.pump_until_idle(30);
     assert_eq!(widget_ref(&h).engine().matched_count, 0);

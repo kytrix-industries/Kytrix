@@ -48,10 +48,9 @@ use kytrix_client::{
     wire::schema::{
         AccountIdentity as WireAccountIdentity, ClientFrame, ClientRequest, EconomicCalendarDetail,
         EconomicCalendarRange, LinkedIdentity as WireLinkedIdentity, NewsEvent as WireNewsEvent,
-        NewsItem as WireNewsItem, NewsKind as WireNewsKind, NewsSource as WireNewsSource,
-        OAuthProvider as WireOAuthProvider, PlanCode as WirePlanCode,
-        PlanFeatures as WirePlanFeatures, PushEvent, ResponsePayload, ServerFrame,
-        SessionState as WireSessionState, XPostsBatch,
+        NewsItem as WireNewsItem, NewsKind as WireNewsKind, OAuthProvider as WireOAuthProvider,
+        PlanCode as WirePlanCode, PlanFeatures as WirePlanFeatures, PushEvent, ResponsePayload,
+        ServerFrame, SessionState as WireSessionState, XPostsBatch,
     },
     ws::client::KytrixClient,
 };
@@ -2149,7 +2148,6 @@ impl LoopbackKytrixServer {
                 WireNewsItem {
                     id: format!("news-{content}"),
                     kind: WireNewsKind::Crypto,
-                    source: WireNewsSource::Telegram,
                     channel: Some("loopback".to_owned()),
                     title: None,
                     content: content.to_owned(),

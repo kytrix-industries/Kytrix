@@ -17,7 +17,7 @@ use data_core::{
     time::UnixMillis,
 };
 use kytrix_model::{
-    domains::{NewsEvent, NewsItem, NewsKind, NewsSource},
+    domains::{NewsEvent, NewsItem, NewsKind},
     memory::InMemoryKytrixHub,
     ports::KytrixDataSource,
     session::{PlanCode, PlanFeatures, SessionEntitlements},
@@ -192,7 +192,6 @@ impl NewsItemBuilder {
             item: NewsItem {
                 id: SmolStr::new(id),
                 kind: NewsKind::General,
-                source: NewsSource::Telegram,
                 channel: Some(SmolStr::new_static("AlphaWire")),
                 title: None,
                 content: SmolStr::new(content),
@@ -204,11 +203,6 @@ impl NewsItemBuilder {
 
     pub fn kind(mut self, kind: NewsKind) -> Self {
         self.item.kind = kind;
-        self
-    }
-
-    pub fn source(mut self, source: NewsSource) -> Self {
-        self.item.source = source;
         self
     }
 
@@ -238,12 +232,11 @@ pub fn make_1k_news(now_ms: UnixMillis) -> Vec<NewsItem> {
         "AlphaWire",
         "BlockDesk",
         "MacroPulse",
-        "FinJuice",
+        "MacroDesk",
         "FedWatch",
         "ChainAlert",
     ];
     let kinds = [NewsKind::General, NewsKind::Crypto, NewsKind::Political];
-    let sources = [NewsSource::Telegram, NewsSource::FinancialJuice];
     let topics = [
         "Federal Reserve officials discuss inflation trajectory and Treasury liquidity conditions",
         "Bitcoin spot ETF net inflows accelerate across institutional custody desks today",
@@ -261,12 +254,11 @@ pub fn make_1k_news(now_ms: UnixMillis) -> Vec<NewsItem> {
             base - 86_400_000 - (((i - 600) as i64) * 60_000)
         };
         let kind = kinds[i % kinds.len()];
-        let source = sources[i % sources.len()];
         let channel = channels[i % channels.len()];
         let topic = topics[(i / 3) % topics.len()];
         let prefix = if i % 25 == 0 {
             "[BREAKING] "
-        } else if source == NewsSource::FinancialJuice && i % 30 == 1 {
+        } else if i % 30 == 1 {
             "*"
         } else {
             ""
@@ -277,7 +269,6 @@ pub fn make_1k_news(now_ms: UnixMillis) -> Vec<NewsItem> {
         out.push(NewsItem {
             id: format_smolstr!("nw_{i:04}"),
             kind,
-            source,
             channel: Some(SmolStr::new_static(channel)),
             title,
             content,

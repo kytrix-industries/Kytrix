@@ -2,8 +2,8 @@ use data_core::{address::SolanaAddress, time::UnixMillis};
 use kytrix_model::{
     domains::{
         CalendarCategory, CalendarDate, CalendarImportance, CalendarPolarity, CnnIndicatorKind,
-        EtfAsset, MarketIndexAssetClass, NewsEvent, NewsKind, NewsSource, WalletAssetKind,
-        WalletChain, WalletTxKind, XFeedEvent, XMedia, XPostReference, XSelectionStatus,
+        EtfAsset, MarketIndexAssetClass, NewsEvent, NewsKind, WalletAssetKind, WalletChain,
+        WalletTxKind, XFeedEvent, XMedia, XPostReference, XSelectionStatus,
     },
     error::{KytrixError, MutationOutcome, MutationUnknown},
     session::{OAuthProvider, PlanCode},
@@ -300,7 +300,6 @@ fn domain_push_events_and_validation() {
     let news = wire::PushEvent::News(wire::NewsEvent::Snapshot(vec![wire::NewsItem {
         id: "n1".to_owned(),
         kind: wire::NewsKind::Crypto,
-        source: wire::NewsSource::Telegram,
         channel: Some("chan".to_owned()),
         title: Some("Title".to_owned()),
         content: "Body".to_owned(),
@@ -312,12 +311,11 @@ fn domain_push_events_and_validation() {
         panic!("expected news snapshot");
     };
     assert_eq!(items[0].kind, NewsKind::Crypto);
-    assert_eq!(items[0].source, NewsSource::Telegram);
+    assert_eq!(items[0].channel.as_deref(), Some("chan"));
 
     let single_news = decode_news_event(wire::NewsEvent::Item(wire::NewsItem {
         id: "n2".to_owned(),
         kind: wire::NewsKind::Political,
-        source: wire::NewsSource::FinancialJuice,
         channel: None,
         title: None,
         content: "Macro".to_owned(),
@@ -330,7 +328,6 @@ fn domain_push_events_and_validation() {
         decode_news_item(wire::NewsItem {
             id: "n3".to_owned(),
             kind: wire::NewsKind::General,
-            source: wire::NewsSource::Telegram,
             channel: None,
             title: None,
             content: "x".to_owned(),

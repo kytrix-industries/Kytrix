@@ -1,6 +1,6 @@
 use data_core::time::UnixMillis;
 use i18n::locale::Locale;
-use kytrix_model::domains::{NewsItem, NewsKind, NewsSource};
+use kytrix_model::domains::{NewsItem, NewsKind};
 use proptest::prelude::*;
 use smol_str::SmolStr;
 use time::UtcOffset;
@@ -17,7 +17,6 @@ fn make_news(
     id: &str,
     ts_ms: i64,
     kind: NewsKind,
-    source: NewsSource,
     channel: Option<&str>,
     title: Option<&str>,
     content: &str,
@@ -25,7 +24,6 @@ fn make_news(
     NewsItem {
         id: SmolStr::new(id),
         kind,
-        source,
         channel: channel.map(SmolStr::new),
         title: title.map(SmolStr::new),
         content: SmolStr::new(content),
@@ -45,7 +43,6 @@ fn snapshot_and_live_ingest_sort_and_evict_at_1000_cap() {
                 &format!("w_{i}"),
                 base_ts + i * 1_000,
                 NewsKind::General,
-                NewsSource::Telegram,
                 Some("MainChan"),
                 None,
                 &format!("Headline {i}"),
@@ -64,7 +61,6 @@ fn snapshot_and_live_ingest_sort_and_evict_at_1000_cap() {
                 &format!("w_{i}"),
                 base_ts + i * 1_000,
                 NewsKind::Crypto,
-                NewsSource::FinancialJuice,
                 Some("MainChan"),
                 None,
                 &format!("Story {i}"),
@@ -81,27 +77,25 @@ fn snapshot_and_live_ingest_sort_and_evict_at_1000_cap() {
 }
 
 #[test]
-fn silent_dedup_hides_duplicates_and_search_excludes_source_and_channel() {
+fn silent_dedup_hides_duplicates_and_search_excludes_channel() {
     let mut engine = NewsEngine::new();
     let theme = Theme::dark();
     let tr = NewsTranslationController::new();
     let t0 = 1_750_000_000_000_i64;
 
-    let item_tg = make_news(
+    let item_a = make_news(
         "tg_1",
         t0,
         NewsKind::General,
-        NewsSource::Telegram,
         Some("AlphaWire"),
         Some("[BREAKING] Federal Reserve holds benchmark rate steady at 5.25%"),
         "Policymakers unanimously voted to maintain the current target range today.",
     );
-    let item_fj = make_news(
-        "fj_1",
+    let item_b = make_news(
+        "tg_2",
         t0 + 1_800,
         NewsKind::General,
-        NewsSource::FinancialJuice,
-        Some("FinancialJuice"),
+        Some("MacroDesk"),
         Some("Federal Reserve holds benchmark rate steady at 5.25%"),
         "*Policymakers unanimously voted to maintain the current target range today.",
     );
@@ -109,15 +103,14 @@ fn silent_dedup_hides_duplicates_and_search_excludes_source_and_channel() {
         "pol_1",
         t0 + 5_000,
         NewsKind::Political,
-        NewsSource::Telegram,
         Some("SecretChannelName"),
         Some("Senate committee schedules hearing"),
         "Lawmakers will discuss banking supervision next week.",
     );
 
-    let _ = engine.ingest_snapshot(vec![item_tg, item_fj, item_pol], UtcOffset::UTC);
+    let _ = engine.ingest_snapshot(vec![item_a, item_b, item_pol], UtcOffset::UTC);
     assert_eq!(engine.cluster_head_for("tg_1"), Some("tg_1"));
-    assert_eq!(engine.cluster_head_for("fj_1"), Some("tg_1"));
+    assert_eq!(engine.cluster_head_for("tg_2"), Some("tg_1"));
     assert_eq!(engine.cluster_len_for("tg_1"), 2);
 
     let mut cfg = NewsConfig::default();
@@ -147,7 +140,7 @@ fn silent_dedup_hides_duplicates_and_search_excludes_source_and_channel() {
 
     let _ = engine.rebuild_projection(
         &cfg,
-        "FinancialJuice",
+        "MacroDesk",
         800.0,
         48.0,
         &tr,
@@ -181,7 +174,6 @@ fn scroll_anchor_lock_sticky_headers_count_and_warm_roundtrip_work() {
                 "d2_top",
                 t_day2 + 5_000,
                 NewsKind::General,
-                NewsSource::Telegram,
                 Some("DeskA"),
                 None,
                 "Day 2 top story",
@@ -190,7 +182,6 @@ fn scroll_anchor_lock_sticky_headers_count_and_warm_roundtrip_work() {
                 "d2_anchor",
                 t_day2 + 3_000,
                 NewsKind::General,
-                NewsSource::Telegram,
                 Some("DeskA"),
                 None,
                 "Day 2 reading anchor",
@@ -199,7 +190,6 @@ fn scroll_anchor_lock_sticky_headers_count_and_warm_roundtrip_work() {
                 "d1_old",
                 t_day1 + 1_000,
                 NewsKind::General,
-                NewsSource::Telegram,
                 Some("DeskB"),
                 None,
                 "Day 1 older story",
@@ -221,7 +211,6 @@ fn scroll_anchor_lock_sticky_headers_count_and_warm_roundtrip_work() {
             "d2_below",
             t_day2 + 2_000,
             NewsKind::General,
-            NewsSource::Telegram,
             Some("DeskA"),
             None,
             "Inserted below anchor",
@@ -252,7 +241,6 @@ fn scroll_anchor_lock_sticky_headers_count_and_warm_roundtrip_work() {
             "d2_above",
             t_day2 + 6_000,
             NewsKind::General,
-            NewsSource::Telegram,
             Some("DeskA"),
             None,
             "Inserted above anchor",
@@ -318,7 +306,6 @@ fn headlines_mode_uses_exact_fixed_heights_and_exact_cache_is_bounded() {
             "h1",
             1_750_000_000_000,
             NewsKind::Crypto,
-            NewsSource::Telegram,
             None,
             Some("Headline Title"),
             "Body text that does not alter headlines row height",
@@ -386,7 +373,6 @@ fn l2_exact_heights_cache_hits_across_width_and_translation_toggles() {
             "w1",
             1_750_000_000_000,
             NewsKind::General,
-            NewsSource::Telegram,
             None,
             Some("Macro headline"),
             "Federal Reserve rate decision body",
@@ -469,8 +455,7 @@ fn recluster_dedup_rebuilds_clusters_deterministically() {
                 "d1",
                 base,
                 NewsKind::Crypto,
-                NewsSource::FinancialJuice,
-                Some("FinJuice"),
+                Some("MacroDesk"),
                 None,
                 "Bitcoin spot ETF inflows surge past record billion threshold today",
             ),
@@ -478,7 +463,6 @@ fn recluster_dedup_rebuilds_clusters_deterministically() {
                 "d2",
                 base + 2_000,
                 NewsKind::Crypto,
-                NewsSource::Telegram,
                 Some("AlphaWire"),
                 None,
                 "[BREAKING] Bitcoin spot ETF inflows surge past record billion threshold today",
@@ -487,7 +471,6 @@ fn recluster_dedup_rebuilds_clusters_deterministically() {
                 "d3",
                 base + 5_000,
                 NewsKind::General,
-                NewsSource::Telegram,
                 Some("MacroPulse"),
                 None,
                 "European central bank holds policy rate unchanged in frankfurt",
@@ -516,7 +499,6 @@ fn sticky_day_header_handles_negative_and_nan_row_heights() {
                 "n_day1",
                 day1,
                 NewsKind::General,
-                NewsSource::Telegram,
                 Some("Wire"),
                 None,
                 "Day one headline",
@@ -525,7 +507,6 @@ fn sticky_day_header_handles_negative_and_nan_row_heights() {
                 "n_day2",
                 day2,
                 NewsKind::General,
-                NewsSource::Telegram,
                 Some("Wire"),
                 None,
                 "Day two headline",
@@ -565,7 +546,6 @@ proptest! {
                     &format!("prop_{i}"),
                     ts,
                     NewsKind::General,
-                    NewsSource::Telegram,
                     Some(if i % 2 == 0 { "ChanA" } else { "ChanB" }),
                     None,
                     &format!("Unique payload number {i} for prop test"),
@@ -600,7 +580,6 @@ proptest! {
                     &format!("h_{i}"),
                     t0 + (i as i64) * 60_000,
                     NewsKind::General,
-                    NewsSource::Telegram,
                     None,
                     Some(&format!("Title {i}")),
                     &format!("Distinct body content for item {i}"),
@@ -659,7 +638,6 @@ proptest! {
                     &format!("r_{i}"),
                     t0 + (i as i64) * 3_600_000,
                     NewsKind::General,
-                    NewsSource::Telegram,
                     Some("Wire"),
                     None,
                     &format!("Item {i} distinctive message text"),
@@ -696,7 +674,6 @@ proptest! {
                 "new_below",
                 t0 - 1_000,
                 NewsKind::General,
-                NewsSource::Telegram,
                 Some("Wire"),
                 None,
                 "Below anchor",
@@ -722,7 +699,6 @@ proptest! {
                 "new_above",
                 t0 + (count as i64 + 2) * 3_600_000,
                 NewsKind::General,
-                NewsSource::Telegram,
                 Some("Wire"),
                 None,
                 "Above anchor",

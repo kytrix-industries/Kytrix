@@ -11,8 +11,8 @@ use kytrix_model::{
     domains::{
         CalendarDate, CryptoEtfSnapshot, EconomicCalendarDetail, EconomicCalendarRange,
         EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexEvent, MarketIndicesCatalog,
-        NewsEvent, NewsItem, NewsKind, NewsSource, WalletChain, WalletSelection, WalletTransfer,
-        XFeedEvent, XPostsBatch, XSelection, XUserProfile,
+        NewsEvent, NewsItem, NewsKind, WalletChain, WalletSelection, WalletTransfer, XFeedEvent,
+        XPostsBatch, XSelection, XUserProfile,
     },
     error::{KytrixError, MutationOutcome},
     ports::KytrixDataSource,
@@ -244,7 +244,6 @@ fn sample_news_item(id: &str, ts_ms: i64) -> NewsItem {
     NewsItem {
         id: SmolStr::new(id),
         kind: NewsKind::Crypto,
-        source: NewsSource::Telegram,
         channel: Some(SmolStr::new_static("wire")),
         title: Some(SmolStr::new(format!("Title {id}"))),
         content: SmolStr::new(format!("Content {id}")),
