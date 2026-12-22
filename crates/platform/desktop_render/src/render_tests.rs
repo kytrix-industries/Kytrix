@@ -1028,3 +1028,108 @@ fn batch_plan_coalesces_mixed_motion_quads_when_tex_queue_empty() {
         vec![RenderBatch::Quads { start: 0, count: 4 }]
     );
 }
+
+#[test]
+fn batch_plan_coalesces_distinct_motion_ids_sharing_affine_group_and_flushes_on_group_change() {
+    let mut anim_slot = GpuMotionSlot::IDENTITY;
+    anim_slot.affine_row1[2] = -24.0;
+    let mut other_anim = GpuMotionSlot::IDENTITY;
+    other_anim.affine_row1[2] = 16.0;
+    let motion_slots = [
+        GpuMotionSlot::IDENTITY,
+        anim_slot,
+        anim_slot,
+        anim_slot,
+        other_anim,
+    ];
+    let motion_affine_animated = [false, true, true, true, true];
+    let motion_affine_groups = [0, 1, 1, 1, 4];
+
+    let quads = [
+        EffectQuad::solid([0.0, 40.0, 200.0, 24.0], [4.0; 4], [1.0; 4], 0, 2),
+        EffectQuad::solid([0.0, 80.0, 200.0, 24.0], [4.0; 4], [1.0; 4], 0, 3),
+        EffectQuad::solid([0.0, 120.0, 200.0, 24.0], [4.0; 4], [1.0; 4], 0, 4),
+    ];
+    let tex_quads = [
+        TexQuad::glyph([12.0, 44.0], [0, 0, 48, 16], 64.0, [1.0; 4], 0, 2, false),
+        TexQuad::glyph([12.0, 84.0], [0, 0, 48, 16], 64.0, [1.0; 4], 0, 3, false),
+        TexQuad::glyph([12.0, 124.0], [0, 0, 48, 16], 64.0, [1.0; 4], 0, 4, false),
+        TexQuad::glyph([12.0, 164.0], [0, 0, 24, 16], 64.0, [1.0; 4], 0, 2, false),
+        TexQuad::glyph([40.0, 164.0], [0, 0, 24, 16], 64.0, [1.0; 4], 0, 3, false),
+        TexQuad::glyph([12.0, 204.0], [0, 0, 24, 16], 64.0, [1.0; 4], 0, 2, false),
+        TexQuad::glyph([40.0, 204.0], [0, 0, 24, 16], 64.0, [1.0; 4], 0, 4, false),
+    ];
+    let items = [
+        RenderBatch::Quads { start: 0, count: 1 },
+        RenderBatch::TexQuads {
+            start: 0,
+            count: 1,
+            source: TexSource::Atlas(0),
+        },
+        RenderBatch::Quads { start: 1, count: 1 },
+        RenderBatch::TexQuads {
+            start: 1,
+            count: 1,
+            source: TexSource::Atlas(0),
+        },
+        RenderBatch::TexQuads {
+            start: 3,
+            count: 2,
+            source: TexSource::Atlas(0),
+        },
+        RenderBatch::Quads { start: 2, count: 1 },
+        RenderBatch::TexQuads {
+            start: 2,
+            count: 1,
+            source: TexSource::Atlas(0),
+        },
+        RenderBatch::TexQuads {
+            start: 5,
+            count: 2,
+            source: TexSource::Atlas(0),
+        },
+    ];
+    let packet = FramePacket {
+        viewport_px: [512, 512],
+        quads: &quads,
+        tex_quads: &tex_quads,
+        items: &items,
+        motion_slots: &motion_slots,
+        motion_affine_animated: &motion_affine_animated,
+        motion_affine_groups: &motion_affine_groups,
+        ..FramePacket::default()
+    };
+
+    assert_eq!(packet.motion_affine_group(0), 0);
+    assert_eq!(packet.motion_affine_group(1), 1);
+    assert_eq!(packet.motion_affine_group(2), 1);
+    assert_eq!(packet.motion_affine_group(3), 1);
+    assert_eq!(packet.motion_affine_group(4), 4);
+    assert_eq!(packet.motion_affine_group(99), 0);
+
+    let mut plan = BatchPlan::default();
+    plan.rebuild(&packet);
+    assert_eq!(
+        plan.batches,
+        vec![
+            RenderBatch::Quads { start: 0, count: 2 },
+            RenderBatch::TexQuads {
+                start: 0,
+                count: 4,
+                source: TexSource::Atlas(0),
+            },
+            RenderBatch::Quads { start: 2, count: 1 },
+            RenderBatch::TexQuads {
+                start: 4,
+                count: 1,
+                source: TexSource::Atlas(0),
+            },
+            RenderBatch::TexQuads {
+                start: 5,
+                count: 2,
+                source: TexSource::Atlas(0),
+            },
+        ]
+    );
+    assert_eq!(plan.draw_call_count, 5);
+}

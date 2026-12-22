@@ -515,6 +515,7 @@ impl TestScene {
             items: &self.items,
             motion_slots: &self.motion_slots,
             motion_affine_animated: &self.motion_affine_animated,
+            motion_affine_groups: &[],
             motion_generation: 0,
         }
     }

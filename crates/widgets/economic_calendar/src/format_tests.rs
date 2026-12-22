@@ -134,6 +134,72 @@ fn surprise_revision_time_and_clipboard_formatting() {
     assert!(summary.contains("Revised from 180K"));
 }
 
+#[test]
+fn unified_datetime_and_custom_date_range_formatting_in_en_and_zh() {
+    let tr_en = test_translate(Locale::En);
+    let tr_zh = test_translate(Locale::ZhCn);
+    let date = CalendarDate {
+        year: 2026,
+        month: 12,
+        day: 15,
+    };
+    let timed = Some(18 * 3_600 + 30 * 60);
+
+    assert_eq!(format_utc_datetime(date, timed, &tr_en), "2026-12-15 18:30");
+    assert_eq!(format_utc_datetime(date, timed, &tr_zh), "2026-12-15 18:30");
+    assert_eq!(
+        format_utc_datetime(date, None, &tr_en),
+        "2026-12-15 All day"
+    );
+    assert_eq!(format_utc_datetime(date, None, &tr_zh), "2026-12-15 全天");
+    assert_eq!(
+        format_utc_datetime(date, Some(86_400), &tr_en),
+        "2026-12-15 All day"
+    );
+
+    let utc_plus_8 = UtcOffset::from_hms(8, 0, 0).expect("utc+8");
+    let utc_minus_5 = UtcOffset::from_hms(-5, 0, 0).expect("utc-5");
+    assert_eq!(
+        format_local_datetime(date, timed, utc_plus_8, &tr_en),
+        "2026-12-16 02:30 UTC+8"
+    );
+    assert_eq!(
+        format_local_datetime(date, timed, utc_minus_5, &tr_zh),
+        "2026-12-15 13:30 UTC-5"
+    );
+    assert_eq!(
+        format_local_datetime(date, timed, UtcOffset::UTC, &tr_en),
+        "2026-12-15 18:30 UTC"
+    );
+    assert_eq!(
+        format_local_datetime(date, None, utc_plus_8, &tr_en),
+        "2026-12-15 All day"
+    );
+    assert_eq!(
+        format_local_datetime(date, None, utc_plus_8, &tr_zh),
+        "2026-12-15 全天"
+    );
+
+    let from = CalendarDate {
+        year: 2026,
+        month: 12,
+        day: 1,
+    };
+    let to = CalendarDate {
+        year: 2026,
+        month: 12,
+        day: 31,
+    };
+    assert_eq!(
+        format_custom_date_range(from, to, &tr_en),
+        "2026-12-01 To 2026-12-31"
+    );
+    assert_eq!(
+        format_custom_date_range(from, to, &tr_zh),
+        "2026-12-01 至 2026-12-31"
+    );
+}
+
 proptest! {
     #[test]
     fn prop_format_surprise_delta_never_emits_negative_zero(

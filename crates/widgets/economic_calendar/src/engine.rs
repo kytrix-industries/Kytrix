@@ -508,6 +508,18 @@ pub enum ActiveRangeSource {
     NeedsFetch,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NextUpKind {
+    Pinned,
+    Major,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NextUpMatch<'a> {
+    pub event: &'a IndexedEvent,
+    pub kind: NextUpKind,
+}
+
 pub struct CalendarEngine {
     pub live_store: CalendarDataset,
     pub live_initialized: bool,
@@ -1174,14 +1186,13 @@ impl CalendarEngine {
         &self,
         config: &EconomicCalendarConfig,
         now_ms: UnixMillis,
-    ) -> Option<&IndexedEvent> {
+    ) -> Option<NextUpMatch<'_>> {
         if !self.live_initialized {
             return None;
         }
         let now_i64 = now_ms.as_i64();
-        let mut best_pinned: Option<&IndexedEvent> = None;
-        let mut best_high: Option<&IndexedEvent> = None;
-        let mut best_any: Option<&IndexedEvent> = None;
+        let has_pins = !config.pinned_series.is_empty() || !config.pinned_events.is_empty();
+        let mut best: Option<(&IndexedEvent, i64, bool)> = None;
 
         for ev in &self.live_store.events {
             let Some(at) = ev.at_ms else {
@@ -1190,25 +1201,36 @@ impl CalendarEngine {
             if at <= now_i64 || ev.raw.actual.is_some() {
                 continue;
             }
-            let is_pinned = config.is_pinned(ev.raw.event_id.as_str(), ev.raw.series_id.as_deref());
-            if is_pinned {
-                if best_pinned.is_none_or(|cur| at < cur.at_ms.unwrap_or(i64::MAX)) {
-                    best_pinned = Some(ev);
-                }
+            if let Some((_, best_at, _)) = best
+                && at > best_at
+            {
                 continue;
             }
-            if ev.raw.importance == CalendarImportance::High {
-                if best_high.is_none_or(|cur| at < cur.at_ms.unwrap_or(i64::MAX)) {
-                    best_high = Some(ev);
-                }
+            let is_pinned =
+                has_pins && config.is_pinned(ev.raw.event_id.as_str(), ev.raw.series_id.as_deref());
+            let is_major = ev.raw.importance == CalendarImportance::High;
+            if !is_pinned && !is_major {
                 continue;
             }
-            if best_any.is_none_or(|cur| at < cur.at_ms.unwrap_or(i64::MAX)) {
-                best_any = Some(ev);
+            let replace = match best {
+                None => true,
+                Some((_, best_at, best_pinned)) => {
+                    at < best_at || (at == best_at && is_pinned && !best_pinned)
+                }
+            };
+            if replace {
+                best = Some((ev, at, is_pinned));
             }
         }
 
-        best_pinned.or(best_high).or(best_any)
+        best.map(|(event, _, is_pinned)| NextUpMatch {
+            event,
+            kind: if is_pinned {
+                NextUpKind::Pinned
+            } else {
+                NextUpKind::Major
+            },
+        })
     }
 
     pub fn has_imminent_live_events(&self, now_ms: UnixMillis, window_ms: i64) -> bool {

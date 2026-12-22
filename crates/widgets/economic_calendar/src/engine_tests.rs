@@ -566,20 +566,16 @@ fn filters_and_next_up_prioritize_pinned_and_high_importance() {
     );
 
     let mut cfg = EconomicCalendarConfig::default();
-    assert_eq!(
-        engine
-            .next_up_event(&cfg, now_ms)
-            .map(|e| e.raw.event_id.as_str()),
-        Some("ev_high")
-    );
+    let m1 = engine.next_up_event(&cfg, now_ms).expect("major next up");
+    assert_eq!(m1.event.raw.event_id.as_str(), "ev_high");
+    assert_eq!(m1.kind, NextUpKind::Major);
 
     cfg.pinned_series.push(SmolStr::new_static("boj_speech"));
-    assert_eq!(
-        engine
-            .next_up_event(&cfg, now_ms)
-            .map(|e| e.raw.event_id.as_str()),
-        Some("ev_pinned")
-    );
+    let m2 = engine
+        .next_up_event(&cfg, now_ms)
+        .expect("chronological earliest wins");
+    assert_eq!(m2.event.raw.event_id.as_str(), "ev_high");
+    assert_eq!(m2.kind, NextUpKind::Major);
 
     cfg.pinned_only = true;
     cfg.countries = vec![SmolStr::new_static("JP")];
@@ -600,6 +596,155 @@ fn filters_and_next_up_prioritize_pinned_and_high_importance() {
         engine.row_event(2).map(|e| e.raw.event_id.as_str()),
         Some("ev_pinned")
     );
+}
+
+#[test]
+fn next_up_chronological_union_tie_breaker_and_skips() {
+    let day = CalendarDate {
+        year: 2026,
+        month: 5,
+        day: 14,
+    };
+    let now_secs = 10 * 3_600;
+    let now_ms = UnixMillis::new(event_utc_ms(day, Some(now_secs)).expect("ms")).expect("ts");
+
+    let ev_high_10m = make_event(
+        "ev_high_10m",
+        day,
+        Some(now_secs + 600),
+        "US",
+        CalendarImportance::High,
+        CalendarCategory::Inflation,
+        "US CPI",
+    );
+    let mut ev_pinned_2h = make_event(
+        "ev_pinned_2h",
+        day,
+        Some(now_secs + 7_200),
+        "JP",
+        CalendarImportance::Low,
+        CalendarCategory::Speech,
+        "BoJ Speech",
+    );
+    ev_pinned_2h.series_id = Some(SmolStr::new_static("boj_speech"));
+
+    let mut ev_pinned_10m = make_event(
+        "ev_pinned_10m",
+        day,
+        Some(now_secs + 600),
+        "EU",
+        CalendarImportance::Medium,
+        CalendarCategory::CentralBank,
+        "ECB Minutes",
+    );
+    ev_pinned_10m.series_id = Some(SmolStr::new_static("ecb_minutes"));
+
+    let mut engine = CalendarEngine::new();
+    let mut cfg = EconomicCalendarConfig::default();
+    assert!(engine.next_up_event(&cfg, now_ms).is_none());
+
+    engine.ingest_live_snapshot(
+        &EconomicCalendarSnapshot {
+            window_start: day,
+            window_end: day,
+            events: vec![ev_high_10m.clone(), ev_pinned_2h],
+            updated_at_ms: now_ms,
+        },
+        UtcOffset::UTC,
+        None,
+    );
+    cfg.pinned_series.push(SmolStr::new_static("boj_speech"));
+    let high_beats_later_pin = engine.next_up_event(&cfg, now_ms).expect("high @ +10m");
+    assert_eq!(high_beats_later_pin.event.raw.event_id, "ev_high_10m");
+    assert_eq!(high_beats_later_pin.kind, NextUpKind::Major);
+
+    cfg.pinned_series
+        .push(SmolStr::new_static("ser_ev_high_10m"));
+    let high_and_pinned = engine.next_up_event(&cfg, now_ms).expect("high+pinned");
+    assert_eq!(high_and_pinned.event.raw.event_id, "ev_high_10m");
+    assert_eq!(high_and_pinned.kind, NextUpKind::Pinned);
+
+    cfg.pinned_series.clear();
+    cfg.pinned_series.push(SmolStr::new_static("ecb_minutes"));
+    engine.ingest_live_snapshot(
+        &EconomicCalendarSnapshot {
+            window_start: day,
+            window_end: day,
+            events: vec![ev_high_10m, ev_pinned_10m],
+            updated_at_ms: now_ms,
+        },
+        UtcOffset::UTC,
+        None,
+    );
+    let pin_beats_tied_high = engine.next_up_event(&cfg, now_ms).expect("pinned wins tie");
+    assert_eq!(pin_beats_tied_high.event.raw.event_id, "ev_pinned_10m");
+    assert_eq!(pin_beats_tied_high.kind, NextUpKind::Pinned);
+
+    let ev_med = make_event(
+        "ev_med",
+        day,
+        Some(now_secs + 300),
+        "US",
+        CalendarImportance::Medium,
+        CalendarCategory::Trade,
+        "Trade Balance",
+    );
+    let ev_low = make_event(
+        "ev_low",
+        day,
+        Some(now_secs + 600),
+        "US",
+        CalendarImportance::Low,
+        CalendarCategory::Consumer,
+        "Redbook",
+    );
+    let mut ev_released_high = make_event(
+        "ev_rel_high",
+        day,
+        Some(now_secs + 900),
+        "US",
+        CalendarImportance::High,
+        CalendarCategory::Inflation,
+        "Released CPI",
+    );
+    ev_released_high.actual = Some(metric("3.1%", Some(3.1), Some("%")));
+    let ev_all_day_high = make_event(
+        "ev_all_day_high",
+        day,
+        None,
+        "US",
+        CalendarImportance::High,
+        CalendarCategory::Holiday,
+        "All Day High",
+    );
+    let ev_past_high = make_event(
+        "ev_past_high",
+        day,
+        Some(now_secs),
+        "US",
+        CalendarImportance::High,
+        CalendarCategory::Growth,
+        "Exact Now High",
+    );
+
+    cfg.pinned_series.clear();
+    engine.ingest_live_snapshot(
+        &EconomicCalendarSnapshot {
+            window_start: day,
+            window_end: day,
+            events: vec![
+                ev_med,
+                ev_low,
+                ev_released_high,
+                ev_all_day_high,
+                ev_past_high,
+            ],
+            updated_at_ms: now_ms,
+        },
+        UtcOffset::UTC,
+        None,
+    );
+    assert!(engine.next_up_event(&cfg, now_ms).is_none());
 }
 
 proptest! {

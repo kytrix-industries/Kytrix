@@ -13,7 +13,8 @@ use data_core::time::UnixMillis;
 use kytrix_model::{
     domains::{
         CalendarCategory, CalendarDate, CalendarEvent, CalendarHistoryPoint, CalendarImportance,
-        CalendarMetricValue, CalendarPolarity, EconomicCalendarDetail, EconomicCalendarSnapshot,
+        CalendarMetricValue, CalendarPolarity, EconomicCalendarDetail, EconomicCalendarRange,
+        EconomicCalendarSnapshot,
     },
     memory::InMemoryKytrixHub,
     ports::KytrixDataSource,
@@ -886,6 +887,201 @@ fn main() {
     harness.hover(4.0, 4.0);
     harness.key_tap(KeyCode::Escape, Modifiers::empty());
     harness.pump_until_idle(180);
+
+    {
+        let mut next_up_engine = CalendarEngine::new();
+        let _ = next_up_engine.ingest_live_snapshot(&snap_4k, UtcOffset::UTC, None);
+        let mut next_up_cfg = EconomicCalendarConfig::default();
+        for ser_idx in 0..8usize {
+            next_up_cfg.toggle_pin(
+                &format!("ev_{ser_idx:04}"),
+                Some(&format!("ser_{ser_idx:03}")),
+                now_ms.as_i64() + 3_600_000,
+                now_ms.as_i64(),
+            );
+        }
+        suite.measure_batched_us("econ_cal_next_up_4k_select_us", 5, 31, 25.0, || {
+            let matched = next_up_engine.next_up_event(black_box(&next_up_cfg), black_box(now_ms));
+            black_box(matched.is_some());
+        });
+    }
+
+    {
+        let wrap_events = vec![
+            CalendarEvent {
+                event_id: SmolStr::new_static("ev_wrap_short"),
+                series_id: Some(SmolStr::new_static("ser_ws")),
+                date: today,
+                seconds_of_day: Some(12 * 3_600 + 600),
+                country_code: SmolStr::new_static("US"),
+                currency: Some(SmolStr::new_static("USD")),
+                category: CalendarCategory::Inflation,
+                name: SmolStr::new_static("US CPI"),
+                importance: CalendarImportance::High,
+                reference: Some(SmolStr::new_static("May")),
+                actual: None,
+                forecast: Some(metric("3.1%", Some(3.1), Some("%"))),
+                previous: Some(metric("3.0%", Some(3.0), Some("%"))),
+                revised_previous: None,
+                polarity: CalendarPolarity::HigherIsStronger,
+            },
+            CalendarEvent {
+                event_id: SmolStr::new_static("ev_wrap_long"),
+                series_id: Some(SmolStr::new_static("ser_wl")),
+                date: today,
+                seconds_of_day: Some(12 * 3_600 + 1_200),
+                country_code: SmolStr::new_static("EU"),
+                currency: Some(SmolStr::new_static("EUR")),
+                category: CalendarCategory::Unspecified,
+                name: SmolStr::new_static(
+                    "Eurozone Harmonised Index of Consumer Prices Flash Core Estimate Excluding Food Energy Alcohol and Tobacco YoY",
+                ),
+                importance: CalendarImportance::Medium,
+                reference: Some(SmolStr::new_static("May")),
+                actual: None,
+                forecast: Some(metric("2.6%", Some(2.6), Some("%"))),
+                previous: Some(metric("2.5%", Some(2.5), Some("%"))),
+                revised_previous: None,
+                polarity: CalendarPolarity::HigherIsStronger,
+            },
+        ];
+        let wrap_snap = EconomicCalendarSnapshot {
+            window_start: week_start,
+            window_end: week_end,
+            events: wrap_events,
+            updated_at_ms: now_ms,
+        };
+        let wrap_hub = Arc::new(InMemoryKytrixHub::new());
+        wrap_hub.set_entitlements(Some(entitled_session()));
+        wrap_hub.state.write().calendar = Ok(Some(wrap_snap));
+        let wrap_clock = Arc::new(ManualCalendarClock::new(now_ms));
+        let (mut wrap_harness, wrap_pane) =
+            make_perf_harness(wrap_hub, wrap_clock, (1080.0, 480.0));
+        wrap_harness.pump_until(Duration::from_secs(3), |h| {
+            widget_ref(h, &wrap_pane).engine().live_initialized
+        });
+        wrap_harness.pump_until_idle(60);
+
+        let slot_pos_for = |h: &WidgetHarness, eid: &str| -> LogicalPoint {
+            let w = widget_ref(h, &wrap_pane);
+            let slot_idx = (0..w.view().row_slot_count())
+                .find(|&idx| w.view().row_slot_event_id(idx) == Some(eid))
+                .expect("wrap slot");
+            let root = w.view().row_slot_root(slot_idx).expect("slot root");
+            let ty = h.window().node_motion(root).translate.y
+                + w.view().list_motion_offset_y(h.window());
+            let r = h.rect_of(root);
+            LogicalPoint::new(
+                px(r.origin.x.value() + r.size.width.value() * 0.5),
+                px(r.origin.y.value() + ty + r.size.height.value() * 0.5),
+            )
+        };
+        let pos_short = slot_pos_for(&wrap_harness, "ev_wrap_short");
+        let pos_long = slot_pos_for(&wrap_harness, "ev_wrap_long");
+        wrap_harness.hover(pos_short.x.value(), pos_short.y.value());
+        wrap_harness.pump_until_idle(20);
+
+        let mut wrap_flip = false;
+        suite.measure_us(
+            "econ_cal_hover_card_wrap_toggle_frame_us",
+            3,
+            21,
+            850.0,
+            || {
+                wrap_flip = !wrap_flip;
+                let pos = if wrap_flip { pos_long } else { pos_short };
+                wrap_harness.headless.inject_input(
+                    wrap_harness.win,
+                    InputKind::PointerMove {
+                        position: pos,
+                        modifiers: Modifiers::empty(),
+                    },
+                );
+                let out = wrap_harness.pump_frame(16.6);
+                black_box(out.did_layout);
+            },
+        );
+    }
+
+    {
+        let hist_from = add_days_clamped(today, -30);
+        let hist_to = add_days_clamped(today, -24);
+        let hdr_hub = Arc::new(InMemoryKytrixHub::new());
+        hdr_hub.set_entitlements(Some(entitled_session()));
+        hdr_hub.state.write().calendar = Ok(Some(snap_4k));
+        hdr_hub.state.write().calendar_ranges.insert(
+            (hist_from, hist_to),
+            Ok(EconomicCalendarRange {
+                from: hist_from,
+                to: hist_to,
+                events: Vec::new(),
+                fetched_at_ms: now_ms,
+            }),
+        );
+        let hdr_clock = Arc::new(ManualCalendarClock::new(now_ms));
+        let (mut hdr_harness, hdr_pane) = make_perf_harness(hdr_hub, hdr_clock, (1080.0, 720.0));
+        hdr_harness.pump_until(Duration::from_secs(3), |h| {
+            widget_ref(h, &hdr_pane).engine().live_initialized
+        });
+        hdr_harness.pump_until_idle(60);
+
+        let date_btn = widget_ref(&hdr_harness, &hdr_pane).view().date_btn_node();
+        hdr_harness.click_node(date_btn);
+        hdr_harness.pump_until_idle(40);
+        let pop = widget_ref(&hdr_harness, &hdr_pane)
+            .active_popup_root()
+            .expect("date pop");
+        let inputs: Vec<_> = hdr_harness
+            .dom_nodes()
+            .into_iter()
+            .filter(|n| n.visible && hdr_harness.window().editor_text(n.id).is_some())
+            .filter(|n| {
+                let mut cur = Some(n.id);
+                while let Some(c) = cur {
+                    if c == pop {
+                        return true;
+                    }
+                    cur = hdr_harness.window().parent(c);
+                }
+                false
+            })
+            .map(|n| n.id)
+            .collect();
+        {
+            let (win, _) = hdr_harness
+                .headless
+                .window_and_reactive_mut(hdr_harness.win)
+                .expect("win");
+            win.set_editor_text_undoable(inputs[0], "2026-04-13", true);
+            win.set_editor_text_undoable(inputs[1], "2026-04-19", true);
+        }
+        hdr_harness.pump_until_idle(20);
+        hdr_harness.click_text("Apply");
+        hdr_harness.pump_until(Duration::from_secs(3), |h| {
+            !widget_ref(h, &hdr_pane).engine().active_is_live
+        });
+        hdr_harness.pump_until_idle(40);
+
+        let widths = [1080.0_f32, 380.0, 240.0, 170.0];
+        let mut w_idx = 0usize;
+        suite.measure_us(
+            "econ_cal_header_staged_resize_frame_us",
+            2,
+            13,
+            2_200.0,
+            || {
+                w_idx = (w_idx + 1) % widths.len();
+                let w = widths[w_idx];
+                hdr_harness.headless.resize_window(
+                    hdr_harness.win,
+                    LogicalSize::new(px(w), px(720.0)),
+                    ui::math::ScaleFactor::ONE,
+                );
+                let out = hdr_harness.pump_frame(16.6);
+                black_box(out.did_layout);
+            },
+        );
+    }
 
     suite.finish();
 }

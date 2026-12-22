@@ -1,6 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::Arc,
 };
 
 use data_core::time::UnixMillis;
@@ -13,11 +14,7 @@ use ui::{
     app::{LocalLayer, Window},
     color::Color,
     controls::{
-        button::{
-            Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle, IconButtonStyle,
-            SegmentedControl, SegmentedControlHandle, SegmentedOption,
-        },
-        feedback::{Badge, BadgeHandle, BadgeTone},
+        button::{Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle, IconButtonStyle},
         forms::FormField,
         input::{SearchInput, SearchInputHandle, TextInput},
         menu::{ContextMenu, MenuEntry, MenuHandle, MenuItem},
@@ -27,10 +24,7 @@ use ui::{
             MultiCombobox, MultiComboboxHandle, MultiSelect, MultiSelectHandle, Select,
             SelectHandle, SelectOption,
         },
-        toggle::{
-            CheckState, Checkbox, CheckboxHandle, RadioGroup, RadioGroupHandle, RadioOption,
-            Switch, SwitchHandle,
-        },
+        toggle::{RadioGroup, RadioGroupHandle, RadioOption, Switch, SwitchHandle},
     },
     event::{KeyCode, PointerButton},
     interaction::{EventPhase, PopupAlign, PopupId, PopupSide, Propagation, RoutedEvent},
@@ -42,9 +36,9 @@ use ui::{
     },
     math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, clamp_f32, px},
     runtime::types::Dispatcher,
-    style::{Cursor, LayoutStyle, VisualStyle},
+    style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
-    theme::{ControlSize, IconSize, TextRole, Theme, blend_over},
+    theme::{ControlSize, IconSize, SurfaceRole, TextRole, Theme, blend_over},
     tree::NodeId,
 };
 use widget::services::LanguageState;
@@ -57,15 +51,17 @@ use crate::{
     },
     config::{
         AlertScope, CategoryMask, DateRangePreset, EconomicCalendarConfig, HistoryPeriod,
-        ImportanceMask, PreReleaseLeadTime,
+        PreReleaseLeadTime,
     },
     countries::{COUNTRIES, RegionPreset},
-    engine::{BeatOutcome, CalendarEngine, DisplayRow, IndexedEvent, RowHeights},
+    engine::{
+        BeatOutcome, CalendarEngine, DisplayRow, IndexedEvent, NextUpKind, NextUpMatch, RowHeights,
+    },
     flash::{CalendarFlashTracker, CalendarSlotFlashAction},
     format::{
-        format_countdown_or_elapsed, format_day_header, format_hhmm, format_revised_from,
-        format_revision_diff, format_timezone_label, format_utc_hhmm, localized_category,
-        localized_country_name, localized_importance,
+        format_countdown_or_elapsed, format_custom_date_range, format_day_header, format_hhmm,
+        format_local_datetime, format_revised_from, format_revision_diff, format_timezone_label,
+        format_utc_datetime, localized_category, localized_country_name, localized_importance,
     },
     inspector::{InspectorAction, InspectorBodyDom},
 };
@@ -135,12 +131,11 @@ fn mount_ellipsis(
     n
 }
 
-pub const TOOLBAR_WIDE_BREAKPOINT_PX: f32 = 740.0;
-pub const TOOLBAR_MEDIUM_BREAKPOINT_PX: f32 = 480.0;
 pub const LIST_WIDE_BREAKPOINT_PX: f32 = 640.0;
 pub const LIST_MEDIUM_BREAKPOINT_PX: f32 = 460.0;
 pub const INSPECTOR_DOCK_BREAKPOINT_PX: f32 = 800.0;
 
+const HEADER_HYSTERESIS_PX: f32 = 8.0;
 const HEADER_HEIGHT_PX: f32 = 24.0;
 const NEXT_UP_HEIGHT_PX: f32 = 24.0;
 const STICKY_HEADER_HEIGHT_PX: f32 = 28.0;
@@ -163,7 +158,7 @@ const ALERT_POPOVER_WIDTH_PX: f32 = 288.0;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CalRenderCounters {
-    pub toolbar_rebuilds: u64,
+    pub header_rebuilds: u64,
     pub slot_pool_rebuilds: u64,
     pub sticky_header_rebuilds: u64,
     pub hover_card_rebuilds: u64,
@@ -175,7 +170,7 @@ pub struct CalRenderCounters {
 
 thread_local! {
     static CAL_COUNTERS: Cell<CalRenderCounters> = const { Cell::new(CalRenderCounters {
-        toolbar_rebuilds: 0,
+        header_rebuilds: 0,
         slot_pool_rebuilds: 0,
         sticky_header_rebuilds: 0,
         hover_card_rebuilds: 0,
@@ -194,10 +189,10 @@ pub fn reset_cal_render_counters() {
     CAL_COUNTERS.with(|c| c.set(CalRenderCounters::default()));
 }
 
-pub fn bump_toolbar_rebuild() {
+pub fn bump_header_rebuild() {
     CAL_COUNTERS.with(|c| {
         let mut cur = c.get();
-        cur.toolbar_rebuilds = cur.toolbar_rebuilds.wrapping_add(1);
+        cur.header_rebuilds = cur.header_rebuilds.wrapping_add(1);
         c.set(cur);
     });
 }
@@ -297,38 +292,78 @@ impl ListWidthTier {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum ToolbarWidthTier {
-    Narrow,
-    Medium,
-    Wide,
+pub enum HeaderLayoutTier {
+    FullDateAndSearch,
+    IconDateAndSearch,
+    IconDateOnly,
+    RightClusterOnly,
 }
 
-impl ToolbarWidthTier {
-    pub fn from_width(width: f32) -> Self {
-        if width >= TOOLBAR_WIDE_BREAKPOINT_PX {
-            Self::Wide
-        } else if width >= TOOLBAR_MEDIUM_BREAKPOINT_PX {
-            Self::Medium
+impl HeaderLayoutTier {
+    pub fn resolve(
+        header_w: f32,
+        prev: Self,
+        custom_range_active: bool,
+        filter_count: usize,
+    ) -> Self {
+        let w = if header_w.is_finite() { header_w } else { 0.0 };
+        let w_right = if filter_count > 0 { 68.0 } else { 52.0 };
+        let w_date_full = if custom_range_active { 184.0 } else { 96.0 };
+        let t_full = w_date_full + 88.0 + w_right + 12.0;
+        let t_search = 24.0 + 64.0 + w_right + 12.0;
+        let t_date = 24.0 + w_right + 8.0;
+
+        let min_full = if prev == Self::FullDateAndSearch {
+            t_full
         } else {
-            Self::Narrow
+            t_full + HEADER_HYSTERESIS_PX
+        };
+        let min_icon_search = if matches!(prev, Self::FullDateAndSearch | Self::IconDateAndSearch) {
+            t_search
+        } else {
+            t_search + HEADER_HYSTERESIS_PX
+        };
+        let min_icon_only = if prev == Self::RightClusterOnly {
+            t_date + HEADER_HYSTERESIS_PX
+        } else {
+            t_date
+        };
+
+        if w >= min_full {
+            Self::FullDateAndSearch
+        } else if w >= min_icon_search {
+            Self::IconDateAndSearch
+        } else if w >= min_icon_only {
+            Self::IconDateOnly
+        } else {
+            Self::RightClusterOnly
         }
+    }
+
+    pub const fn shows_date(self) -> bool {
+        !matches!(self, Self::RightClusterOnly)
+    }
+
+    pub const fn shows_date_label(self) -> bool {
+        matches!(self, Self::FullDateAndSearch)
+    }
+
+    pub const fn shows_search(self) -> bool {
+        matches!(self, Self::FullDateAndSearch | Self::IconDateAndSearch)
     }
 }
 
 #[derive(Clone, Debug)]
 pub enum ViewAction {
     SelectPreset(DateRangePreset),
-    StepPeriod(bool),
     ToggleDatePopover,
     ApplyCustomRange(CalendarDate, CalendarDate),
-    ToggleHighImportance,
     TogglePinnedOnly,
     ToggleUpcomingOnly,
     ToggleFilterPopover,
     ToggleImportanceFilter(CalendarImportance),
     SetCountryFilter(Vec<SmolStr>),
     ApplyRegionPreset(RegionPreset),
-    ClearCountryFilter,
     SetCategoryFilter(CategoryMask),
     ResetAllFilters,
     SearchChanged(SmolStr),
@@ -464,7 +499,12 @@ struct RowHoverCardDom {
     handle: PersistentHoverCardHandle,
     surface_painted: bool,
     title: NodeId,
-    meta: NodeId,
+    meta_row: NodeId,
+    imp_wrap: NodeId,
+    imp_bars: [NodeId; 3],
+    meta_text: NodeId,
+    cat_badge: NodeId,
+    cat_text: NodeId,
     time_local: NodeId,
     time_utc: NodeId,
     countdown: NodeId,
@@ -479,6 +519,14 @@ struct RowHoverCardDom {
     revised_node: NodeId,
     last_event_id: Option<SmolStr>,
     last_countdown: SmolStr,
+    last_title: SmolStr,
+    last_meta_text: SmolStr,
+    last_importance: Option<CalendarImportance>,
+    last_cat: Option<CalendarCategory>,
+    last_revised_visible: Option<bool>,
+    is_visible: Rc<Cell<bool>>,
+    last_anchor_pos: Rc<Cell<Option<LogicalPoint>>>,
+    theme_ref: Rc<RefCell<Arc<Theme>>>,
 }
 
 impl RowHoverCardDom {
@@ -486,7 +534,7 @@ impl RowHoverCardDom {
         bump_hover_card_rebuild();
         let sp = ui.theme.spacing;
         let p = ui.theme.palette;
-        let mut captured: Option<[NodeId; 14]> = None;
+        let mut captured: Option<([NodeId; 18], [NodeId; 3])> = None;
 
         let handle = HoverCard::new()
             .side(PopupSide::Right)
@@ -507,13 +555,50 @@ impl RowHoverCardDom {
                 );
                 c.window.set_pointer_transparent(title, true);
 
-                let meta = c.mount_text_styled(
-                    root,
+                let meta_row = mount_box_plain(c, root, row_w(sp.xs.0).align_center());
+                c.window.set_pointer_transparent(meta_row, true);
+
+                let imp_wrap = mount_box_plain(c, meta_row, row_c(2.0).flex_shrink(0.0));
+                c.window.set_pointer_transparent(imp_wrap, true);
+                let imp_bars = std::array::from_fn(|i| {
+                    let h = match i {
+                        0 => 5.0,
+                        1 => 8.0,
+                        _ => 11.0,
+                    };
+                    let b = box_bg(
+                        c,
+                        imp_wrap,
+                        ls().size(px(2.5), px(h)).flex_shrink(0.0),
+                        p.text_dim,
+                        c.theme.radius.none,
+                    );
+                    c.window.set_pointer_transparent(b, true);
+                    b
+                });
+
+                let meta_text = c.mount_text_styled(
+                    meta_row,
                     SmolStr::new_static(""),
-                    single_line_ts(&c.theme, TextRole::Meta, p.text_secondary, TextAlign::Start),
-                    ls().width_percent(1.0),
+                    single_line_ts(&c.theme, TextRole::Meta, p.text_muted, TextAlign::Start),
+                    ls().flex_shrink(1.0).min_width(px(0.0)),
                 );
-                c.window.set_pointer_transparent(meta, true);
+                c.window.set_pointer_transparent(meta_text, true);
+
+                let cat_badge = mount_box_plain(c, meta_row, ls().display_none());
+                c.window.set_pointer_transparent(cat_badge, true);
+                let cat_text = c.mount_text_styled(
+                    cat_badge,
+                    SmolStr::new_static(""),
+                    single_line_ts(
+                        &c.theme,
+                        TextRole::Meta,
+                        p.text_secondary,
+                        TextAlign::Center,
+                    ),
+                    ls().flex_shrink(0.0),
+                );
+                c.window.set_pointer_transparent(cat_text, true);
 
                 let time_local = c.mount_text_styled(
                     root,
@@ -595,50 +680,94 @@ impl RowHoverCardDom {
                 );
                 c.window.set_pointer_transparent(revised_node, true);
 
-                captured = Some([
-                    title,
-                    meta,
-                    time_local,
-                    time_utc,
-                    countdown,
-                    la,
-                    lf,
-                    lp,
-                    lsup,
-                    va,
-                    vf,
-                    vp,
-                    vsup,
-                    revised_node,
-                ]);
+                captured = Some((
+                    [
+                        title,
+                        meta_row,
+                        imp_wrap,
+                        meta_text,
+                        cat_badge,
+                        cat_text,
+                        time_local,
+                        time_utc,
+                        countdown,
+                        la,
+                        lf,
+                        lp,
+                        lsup,
+                        va,
+                        vf,
+                        vp,
+                        vsup,
+                        revised_node,
+                    ],
+                    imp_bars,
+                ));
             });
 
         let _ = ui
             .window
             .set_visual_style(handle.root(), VisualStyle::default().with_opacity(0.0));
 
-        let [
-            title,
-            meta,
-            time_local,
-            time_utc,
-            countdown,
-            lbl_actual,
-            lbl_forecast,
-            lbl_previous,
-            lbl_surprise,
-            val_actual,
-            val_forecast,
-            val_previous,
-            val_surprise,
-            revised_node,
-        ] = captured.expect("row hover card nodes");
+        let (
+            [
+                title,
+                meta_row,
+                imp_wrap,
+                meta_text,
+                cat_badge,
+                cat_text,
+                time_local,
+                time_utc,
+                countdown,
+                lbl_actual,
+                lbl_forecast,
+                lbl_previous,
+                lbl_surprise,
+                val_actual,
+                val_forecast,
+                val_previous,
+                val_surprise,
+                revised_node,
+            ],
+            imp_bars,
+        ) = captured.expect("row hover card nodes");
+
+        let is_visible = Rc::new(Cell::new(false));
+        let last_anchor_pos = Rc::new(Cell::new(None));
+        let last_laid_out_h = Cell::new(0.0_f32);
+        let theme_ref = Rc::new(RefCell::new(Arc::clone(&ui.theme)));
+
+        let vis_cb = Rc::clone(&is_visible);
+        let anchor_cb = Rc::clone(&last_anchor_pos);
+        let th_cb = Rc::clone(&theme_ref);
+        let mut handle_cb = handle;
+        ui.window.on_layout_change(handle.root(), move |geom, win| {
+            let h = geom.local_rect.size.height.value();
+            if !h.is_finite() {
+                return;
+            }
+            if (h - last_laid_out_h.get()).abs() > 0.25 {
+                last_laid_out_h.set(h);
+                if vis_cb.get()
+                    && let Some(pos) = anchor_cb.get()
+                {
+                    let th = th_cb.borrow();
+                    handle_cb.show_at_point(win, pos, Some(geom.local_rect.size), &th);
+                }
+            }
+        });
 
         Self {
             handle,
             surface_painted: false,
             title,
-            meta,
+            meta_row,
+            imp_wrap,
+            imp_bars,
+            meta_text,
+            cat_badge,
+            cat_text,
             time_local,
             time_utc,
             countdown,
@@ -653,6 +782,14 @@ impl RowHoverCardDom {
             revised_node,
             last_event_id: None,
             last_countdown: SmolStr::new_static(""),
+            last_title: SmolStr::new_static(""),
+            last_meta_text: SmolStr::new_static(""),
+            last_importance: None,
+            last_cat: None,
+            last_revised_visible: None,
+            is_visible,
+            last_anchor_pos,
+            theme_ref,
         }
     }
 
@@ -670,6 +807,10 @@ impl RowHoverCardDom {
             self.surface_painted = true;
             self.handle.apply_theme(window, theme);
         }
+        self.last_anchor_pos.set(Some(screen_pos));
+        self.is_visible.set(true);
+        *self.theme_ref.borrow_mut() = Arc::new(theme.clone());
+
         let tr = lang.translate();
         let p = theme.palette;
 
@@ -685,32 +826,70 @@ impl RowHoverCardDom {
                 }
                 _ => event.raw.name.clone(),
             };
-            window.set_text_paint_only(self.title, full_title);
+            if self.last_title != full_title {
+                self.last_title = full_title.clone();
+                let _ = window.set_text(self.title, full_title);
+            }
 
             let country_name = localized_country_name(event.country_upper.as_str(), tr);
-            let cat_name = localized_category(event.raw.category, tr);
-            let imp_name = localized_importance(event.raw.importance, tr);
             let meta_str = match event.currency_upper.as_deref() {
-                Some(cur) => format_smolstr!(
-                    "{} ({cur}) · {country_name} · {cat_name} · {imp_name}",
-                    event.country_upper
-                ),
-                None => format_smolstr!(
-                    "{} · {country_name} · {cat_name} · {imp_name}",
-                    event.country_upper
-                ),
+                Some(cur) => format_smolstr!("{} · {country_name} · {cur}", event.country_upper),
+                None => format_smolstr!("{} · {country_name}", event.country_upper),
             };
-            window.set_text_paint_only(self.meta, meta_str);
+            if self.last_meta_text != meta_str {
+                self.last_meta_text = meta_str.clone();
+                let _ = window.set_text(self.meta_text, meta_str);
+            }
 
-            let (local_d, local_hm) =
-                local_date_and_hhmm(event.raw.date, event.raw.seconds_of_day, zone);
-            let local_str = format_smolstr!(
-                "{} {} {}",
-                format_calendar_date(local_d),
-                format_hhmm(local_hm, tr),
-                format_timezone_label(zone)
-            );
-            let utc_str = format_utc_hhmm(event.raw.seconds_of_day, tr);
+            if self.last_importance != Some(event.raw.importance) {
+                self.last_importance = Some(event.raw.importance);
+                let filled = match event.raw.importance {
+                    CalendarImportance::High => 3,
+                    CalendarImportance::Medium => 2,
+                    CalendarImportance::Low => 1,
+                    CalendarImportance::Unspecified => 0,
+                };
+                let active_col = match event.raw.importance {
+                    CalendarImportance::High => p.danger,
+                    CalendarImportance::Medium => p.warning,
+                    CalendarImportance::Low => p.info,
+                    CalendarImportance::Unspecified => p.text_dim,
+                };
+                for (i, &b) in self.imp_bars.iter().enumerate() {
+                    let col = if i < filled {
+                        active_col
+                    } else {
+                        p.text_dim.with_opacity(0.3)
+                    };
+                    let _ = window.set_visual_style(b, bg_vis(col, theme.radius.none));
+                }
+            }
+
+            if self.last_cat != Some(event.raw.category) {
+                self.last_cat = Some(event.raw.category);
+                if event.raw.category == CalendarCategory::Unspecified {
+                    let _ = window.set_layout_style(self.cat_badge, ls().display_none());
+                    let _ = window.set_visual_style(self.cat_badge, VisualStyle::default());
+                    let _ = window.set_text(self.cat_text, SmolStr::new_static(""));
+                } else {
+                    let cat_str = localized_category(event.raw.category, tr);
+                    let _ = window.set_layout_style(
+                        self.cat_badge,
+                        row_c(0.0)
+                            .height(px(16.0))
+                            .padding(LogicalEdges::xy(px(6.0), px(0.0)))
+                            .justify_center()
+                            .flex_shrink(0.0),
+                    );
+                    let _ = window
+                        .set_visual_style(self.cat_badge, bg_vis(p.control, theme.radius.base));
+                    let _ = window.set_text(self.cat_text, cat_str);
+                }
+            }
+
+            let local_str =
+                format_local_datetime(event.raw.date, event.raw.seconds_of_day, zone, tr);
+            let utc_str = format_utc_datetime(event.raw.date, event.raw.seconds_of_day, tr);
             window.set_text_paint_only(
                 self.time_local,
                 t!(tr, "widget.economic_calendar.local_time", time = local_str),
@@ -751,16 +930,20 @@ impl RowHoverCardDom {
             window.set_text_paint_only(self.val_forecast, fc);
             window.set_text_paint_only(self.val_previous, prev);
 
+            let rev_vis = event.raw.revised_previous.is_some();
             if let Some(initial) = event.raw.revised_previous.as_ref() {
                 let rev_txt = match event.raw.previous.as_ref() {
                     Some(cur) => format_revision_diff(initial, cur),
                     None => format_revised_from(initial, tr),
                 };
-                let _ = window.set_layout_style(self.revised_node, ls().width_percent(1.0));
+                if self.last_revised_visible != Some(true) {
+                    let _ = window.set_layout_style(self.revised_node, ls().width_percent(1.0));
+                }
                 window.set_text_paint_only(self.revised_node, rev_txt);
-            } else {
+            } else if self.last_revised_visible != Some(false) {
                 let _ = window.set_layout_style(self.revised_node, ls().display_none());
             }
+            self.last_revised_visible = Some(rev_vis);
         }
 
         if self.last_countdown != cd_str || !same_event {
@@ -772,6 +955,7 @@ impl RowHoverCardDom {
     }
 
     fn hide(&mut self, window: &mut Window, theme: &Theme) {
+        self.is_visible.set(false);
         self.handle.hide(window, theme);
     }
 
@@ -781,7 +965,14 @@ impl RowHoverCardDom {
         }
         let p = theme.palette;
         window.set_text_color(self.title, p.text_primary);
-        window.set_text_color(self.meta, p.text_secondary);
+        window.set_text_color(self.meta_text, p.text_muted);
+        window.set_text_color(self.cat_text, p.text_secondary);
+        if matches!(
+            self.last_cat,
+            Some(cat) if cat != CalendarCategory::Unspecified
+        ) {
+            let _ = window.set_visual_style(self.cat_badge, bg_vis(p.control, theme.radius.base));
+        }
         window.set_text_color(self.time_local, p.text_secondary);
         window.set_text_color(self.time_utc, p.text_muted);
         window.set_text_color(self.countdown, p.accent);
@@ -809,10 +1000,21 @@ impl RowHoverCardDom {
             self.lbl_surprise,
             lang.text("widget.economic_calendar.surprise"),
         );
+        self.invalidate_cache();
+        *self.theme_ref.borrow_mut() = Arc::new(theme.clone());
+    }
+
+    fn invalidate_cache(&mut self) {
         self.last_event_id = None;
+        self.last_title = SmolStr::new_static("");
+        self.last_meta_text = SmolStr::new_static("");
+        self.last_importance = None;
+        self.last_cat = None;
+        self.last_revised_visible = None;
     }
 
     fn unmount(&mut self, window: &mut Window) {
+        self.is_visible.set(false);
         self.handle.unmount(window);
         self.surface_painted = false;
     }
@@ -821,7 +1023,7 @@ impl RowHoverCardDom {
 enum ActivePopoverKind {
     DateRange,
     FilterPanel {
-        imp_checks: [(CalendarImportance, CheckboxHandle); 4],
+        imp_switches: [(CalendarImportance, SwitchHandle); 4],
         country_combo: MultiComboboxHandle,
         country_codes: Rc<RefCell<Vec<SmolStr>>>,
         cat_select: MultiSelectHandle,
@@ -850,19 +1052,15 @@ enum ActivePopupDom {
 
 pub struct EconomicCalendarView {
     body_root: NodeId,
-    toolbar_root: NodeId,
-    date_seg: SegmentedControlHandle,
-    prev_btn: IconButtonHandle,
+    header_slot: NodeId,
+    search_slot: NodeId,
     date_btn: ButtonHandle,
-    next_btn: IconButtonHandle,
-    high_btn: ButtonHandle,
-    pinned_btn: ButtonHandle,
     filter_btn: ButtonHandle,
     search_input: SearchInputHandle,
     alert_btn: IconButtonHandle,
     next_up_strip: NodeId,
     next_up_divider: NodeId,
-    next_up_badge: BadgeHandle,
+    next_up_prefix: NodeId,
     next_up_name: NodeId,
     next_up_countdown: NodeId,
     header_row: NodeId,
@@ -900,11 +1098,12 @@ pub struct EconomicCalendarView {
     active_popup: Option<ActivePopupDom>,
     actions: Rc<RefCell<Vec<ViewAction>>>,
     inspector_actions: Rc<RefCell<Vec<InspectorAction>>>,
-    toolbar_tier: ToolbarWidthTier,
+    header_tier: HeaderLayoutTier,
     list_tier: ListWidthTier,
     docked_open: bool,
     next_up_visible: bool,
     next_up_target_id: Rc<RefCell<Option<SmolStr>>>,
+    last_next_up_kind: Option<NextUpKind>,
     last_next_up_name: SmolStr,
     last_next_up_cd: SmolStr,
     jump_pill_visible: bool,
@@ -913,11 +1112,8 @@ pub struct EconomicCalendarView {
     last_footer_left: SmolStr,
     last_footer_right: SmolStr,
     last_footer_back_vis: bool,
-    last_high_active: bool,
-    last_pinned_active: bool,
     last_filter_count: usize,
     last_date_btn_label: SmolStr,
-    last_preset_idx: Option<usize>,
     last_scrollbar_state: (f32, f32, f32),
     last_list_rect: LogicalRect,
     last_rows_clip_y: f32,
@@ -941,101 +1137,36 @@ impl EconomicCalendarView {
         let actions = Rc::new(RefCell::new(Vec::with_capacity(24)));
         let inspector_actions = Rc::new(RefCell::new(Vec::with_capacity(12)));
 
-        let hdr_trailing = widget::header::mount_trailing_header(ui, header_slot);
-        let q_alert = Rc::clone(&actions);
-        let alert_tip = lang.text("widget.economic_calendar.alerts");
-        let alert_btn = IconButton::new(IconName::Bell, alert_tip.clone())
-            .size(ControlSize::Xs)
-            .style(IconButtonStyle::Surface)
-            .tone(ButtonTone::Default)
-            .tooltip(alert_tip)
-            .mount_with(ui, hdr_trailing, move || {
-                q_alert.borrow_mut().push(ViewAction::ToggleAlertPopover);
-            });
-
-        let body_root = ui.mount_box(
-            body_slot,
-            ls().column()
-                .fill()
-                .min_size(px(0.0), px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        ui.set_a11y(
-            body_root,
-            accesskit::Role::Grid,
-            lang.text("widget.names.economic_calendar"),
-            None,
-        );
-
-        let (toolbar_root, toolbar_row) =
-            ui::controls::pane::PaneToolbar::new().mount(ui, body_root);
-        bump_toolbar_rebuild();
+        let header_slots = widget::header::mount_split_header(ui, header_slot);
+        bump_header_rebuild();
         let init_w = ui.window.viewport().width.value().max(320.0);
-        let toolbar_tier = ToolbarWidthTier::from_width(init_w);
+        let init_filter_count = config.active_filter_count();
+        let header_tier = HeaderLayoutTier::resolve(
+            (init_w - 160.0).max(0.0),
+            HeaderLayoutTier::FullDateAndSearch,
+            false,
+            init_filter_count,
+        );
         let list_tier = ListWidthTier::from_width(init_w);
-
-        let preset_opts: Vec<SegmentedOption> = [
-            DateRangePreset::Today,
-            DateRangePreset::Tomorrow,
-            DateRangePreset::ThisWeek,
-            DateRangePreset::NextWeek,
-        ]
-        .iter()
-        .map(|pr| SegmentedOption::new(pr.label_key(), lang.text(pr.label_key())))
-        .collect();
-        let preset_idx = preset_to_seg_idx(config.date_preset).unwrap_or(2);
-        let q_seg = Rc::clone(&actions);
-        let date_seg = SegmentedControl::new(preset_opts, preset_idx)
-            .size(ControlSize::Xs)
-            .mount_with(ui, toolbar_row, move |idx| {
-                if let Some(pr) = seg_idx_to_preset(idx) {
-                    q_seg.borrow_mut().push(ViewAction::SelectPreset(pr));
-                }
-            });
-
-        let q_prev = Rc::clone(&actions);
-        let prev_btn = IconButton::new(
-            IconName::ChevronLeft,
-            lang.text("widget.economic_calendar.prev_period"),
-        )
-        .size(ControlSize::Xs)
-        .style(IconButtonStyle::Surface)
-        .tone(ButtonTone::Default)
-        .mount_with(ui, toolbar_row, move || {
-            q_prev.borrow_mut().push(ViewAction::StepPeriod(false));
-        });
 
         let date_btn_lbl = lang.text(config.date_preset.label_key());
         let q_date = Rc::clone(&actions);
         let date_btn = Button::new(date_btn_lbl.clone())
-            .tone(ButtonTone::Default)
+            .tone(ButtonTone::Ghost)
             .size(ControlSize::Xs)
             .leading_icon(IconName::Calendar)
-            .mount_with(ui, toolbar_row, move || {
+            .mount_with(ui, header_slots.leading, move || {
                 q_date.borrow_mut().push(ViewAction::ToggleDatePopover);
             });
-
-        let q_next = Rc::clone(&actions);
-        let next_btn = IconButton::new(
-            IconName::ChevronRight,
-            lang.text("widget.economic_calendar.next_period"),
-        )
-        .size(ControlSize::Xs)
-        .style(IconButtonStyle::Surface)
-        .tone(ButtonTone::Default)
-        .mount_with(ui, toolbar_row, move || {
-            q_next.borrow_mut().push(ViewAction::StepPeriod(true));
-        });
+        ui.window
+            .set_tooltip(date_btn.root(), Some(date_btn_lbl.clone()));
+        ui.window
+            .set_a11y_label(date_btn.root(), date_btn_lbl.clone());
 
         let search_slot = mount_box_plain(
             ui,
-            toolbar_row,
-            ls().row()
-                .flex_grow(1.0)
-                .flex_shrink(1.0)
-                .min_width(px(56.0))
-                .overflow_hidden(),
+            header_slots.leading,
+            search_slot_layout(header_tier.shows_search()),
         );
         let q_search_chg = Rc::clone(&actions);
         let q_search_sub = Rc::clone(&actions);
@@ -1054,56 +1185,60 @@ impl EconomicCalendarView {
             ls().row()
                 .width_percent(1.0)
                 .height(ControlSize::Xs.height())
-                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
+                .padding(LogicalEdges::xy(ControlSize::Xs.pad_x(), px(0.0)))
                 .align_center()
-                .gap(px(4.0), px(0.0))
+                .gap(px(sp.xs.0), px(0.0))
                 .overflow_hidden(),
         );
 
-        let is_high_only =
-            config.importances == ImportanceMask::EMPTY.with(CalendarImportance::High);
-        let q_high = Rc::clone(&actions);
-        let high_btn = Button::new(lang.text("widget.economic_calendar.high_importance"))
-            .tone(ButtonTone::Default)
-            .size(ControlSize::Xs)
-            .active(is_high_only)
-            .mount_with(ui, toolbar_row, move || {
-                q_high.borrow_mut().push(ViewAction::ToggleHighImportance);
-            });
-
-        let q_pin = Rc::clone(&actions);
-        let pinned_btn = Button::new(lang.text("widget.economic_calendar.pinned_only"))
-            .tone(ButtonTone::Default)
-            .size(ControlSize::Xs)
-            .leading_icon(if config.pinned_only {
-                IconName::StarFill
-            } else {
-                IconName::Star
-            })
-            .active(config.pinned_only)
-            .mount_with(ui, toolbar_row, move || {
-                q_pin.borrow_mut().push(ViewAction::TogglePinnedOnly);
-            });
-
-        let init_filter_count = config.active_filter_count();
-        let filter_lbl = format_filter_btn_label(lang, init_filter_count);
+        let filter_digits = if init_filter_count > 0 {
+            format_smolstr!("{init_filter_count}")
+        } else {
+            SmolStr::new_static("")
+        };
+        let filter_tip = format_filter_btn_label(lang, init_filter_count);
         let q_flt = Rc::clone(&actions);
-        let filter_btn = Button::new(filter_lbl)
-            .tone(ButtonTone::Default)
+        let filter_btn = Button::new(filter_digits)
+            .tone(ButtonTone::Ghost)
             .size(ControlSize::Xs)
             .leading_icon(IconName::Filter)
+            .tabular(true)
             .active(init_filter_count > 0)
-            .mount_with(ui, toolbar_row, move || {
+            .mount_with(ui, header_slots.trailing, move || {
                 q_flt.borrow_mut().push(ViewAction::ToggleFilterPopover);
             });
+        ui.window
+            .set_tooltip(filter_btn.root(), Some(filter_tip.clone()));
+        ui.window.set_a11y_label(filter_btn.root(), filter_tip);
+        apply_filter_btn_layout(ui.window, &theme, &filter_btn, init_filter_count);
 
-        apply_toolbar_tier_visibility(
-            ui.window,
-            toolbar_tier,
-            &date_seg,
-            &high_btn,
-            &pinned_btn,
-            &date_btn,
+        let q_alert = Rc::clone(&actions);
+        let alert_tip = lang.text("widget.economic_calendar.alerts");
+        let alert_btn = IconButton::new(IconName::Bell, alert_tip.clone())
+            .size(ControlSize::Xs)
+            .style(IconButtonStyle::Surface)
+            .tone(ButtonTone::Ghost)
+            .active(false)
+            .tooltip(alert_tip)
+            .mount_with(ui, header_slots.trailing, move || {
+                q_alert.borrow_mut().push(ViewAction::ToggleAlertPopover);
+            });
+
+        apply_header_tier_layout(ui.window, &theme, header_tier, &date_btn, search_slot);
+
+        let body_root = ui.mount_box(
+            body_slot,
+            ls().column()
+                .fill()
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        ui.set_a11y(
+            body_root,
+            accesskit::Role::Grid,
+            lang.text("widget.names.economic_calendar"),
+            None,
         );
 
         let next_up_target_id: Rc<RefCell<Option<SmolStr>>> = Rc::new(RefCell::new(None));
@@ -1112,7 +1247,7 @@ impl EconomicCalendarView {
         ui.set_a11y(
             next_up_strip,
             accesskit::Role::Button,
-            lang.text("widget.economic_calendar.next_up"),
+            lang.text("widget.economic_calendar.next_up_major"),
             None,
         );
         attach_row_motion(ui, next_up_strip, Color::TRANSPARENT, false);
@@ -1123,11 +1258,18 @@ impl EconomicCalendarView {
                 q_next_up.borrow_mut().push(ViewAction::JumpToNextUp(eid));
             }
         });
-        let next_up_badge = Badge::new(lang.text("widget.economic_calendar.next_up"))
-            .tone(BadgeTone::Accent)
-            .mount(ui, next_up_strip);
-        ui.window
-            .set_pointer_transparent(next_up_badge.root(), true);
+        let next_up_prefix = ui.mount_text_styled(
+            next_up_strip,
+            SmolStr::new_static(""),
+            single_line_ts(
+                &theme,
+                TextRole::CompactLabel,
+                p.text_secondary,
+                TextAlign::Start,
+            ),
+            ls().flex_shrink(0.0),
+        );
+        ui.window.set_pointer_transparent(next_up_prefix, true);
         let mut next_up_cd_ts =
             single_line_ts(&theme, TextRole::NumericCompact, p.accent, TextAlign::Start);
         next_up_cd_ts.tabular_nums = true;
@@ -1493,19 +1635,15 @@ impl EconomicCalendarView {
 
         Self {
             body_root,
-            toolbar_root,
-            date_seg,
-            prev_btn,
+            header_slot,
+            search_slot,
             date_btn,
-            next_btn,
-            high_btn,
-            pinned_btn,
             filter_btn,
             search_input,
             alert_btn,
             next_up_strip,
             next_up_divider,
-            next_up_badge,
+            next_up_prefix,
             next_up_name,
             next_up_countdown,
             header_row,
@@ -1543,11 +1681,12 @@ impl EconomicCalendarView {
             active_popup: None,
             actions,
             inspector_actions,
-            toolbar_tier,
+            header_tier,
             list_tier,
             docked_open: false,
             next_up_visible: false,
             next_up_target_id,
+            last_next_up_kind: None,
             last_next_up_name: SmolStr::new_static(""),
             last_next_up_cd: SmolStr::new_static(""),
             jump_pill_visible: false,
@@ -1556,11 +1695,8 @@ impl EconomicCalendarView {
             last_footer_left: SmolStr::new_static(""),
             last_footer_right: SmolStr::new_static(""),
             last_footer_back_vis: false,
-            last_high_active: is_high_only,
-            last_pinned_active: config.pinned_only,
             last_filter_count: init_filter_count,
             last_date_btn_label: date_btn_lbl,
-            last_preset_idx: Some(preset_idx),
             last_scrollbar_state: (-1.0, -1.0, -1.0),
             last_list_rect: LogicalRect::ZERO,
             last_rows_clip_y: 0.0,
@@ -1580,8 +1716,16 @@ impl EconomicCalendarView {
         self.body_root
     }
 
-    pub const fn toolbar_node(&self) -> NodeId {
-        self.toolbar_root
+    pub const fn header_slot_node(&self) -> NodeId {
+        self.header_slot
+    }
+
+    pub const fn search_slot_node(&self) -> NodeId {
+        self.search_slot
+    }
+
+    pub const fn header_tier(&self) -> HeaderLayoutTier {
+        self.header_tier
     }
 
     pub fn search_input(&self) -> &SearchInputHandle {
@@ -1604,28 +1748,8 @@ impl EconomicCalendarView {
         self.date_btn.root()
     }
 
-    pub fn high_btn_node(&self) -> NodeId {
-        self.high_btn.root()
-    }
-
-    pub fn pinned_btn_node(&self) -> NodeId {
-        self.pinned_btn.root()
-    }
-
     pub fn alert_btn_node(&self) -> NodeId {
         self.alert_btn.root()
-    }
-
-    pub const fn date_seg_node(&self) -> NodeId {
-        self.date_seg.root()
-    }
-
-    pub fn prev_btn_node(&self) -> NodeId {
-        self.prev_btn.root()
-    }
-
-    pub fn next_btn_node(&self) -> NodeId {
-        self.next_btn.root()
     }
 
     pub const fn next_up_strip_node(&self) -> NodeId {
@@ -1638,7 +1762,7 @@ impl EconomicCalendarView {
 
     pub const fn next_up_child_nodes(&self) -> (NodeId, NodeId, NodeId) {
         (
-            self.next_up_badge.root(),
+            self.next_up_prefix,
             self.next_up_countdown,
             self.next_up_name,
         )
@@ -1758,6 +1882,30 @@ impl EconomicCalendarView {
             .then_some(self.row_hover.handle.root())
     }
 
+    pub const fn row_hover_card_nodes(
+        &self,
+    ) -> (
+        NodeId,
+        NodeId,
+        NodeId,
+        NodeId,
+        NodeId,
+        NodeId,
+        NodeId,
+        NodeId,
+    ) {
+        (
+            self.row_hover.handle.root(),
+            self.row_hover.title,
+            self.row_hover.meta_row,
+            self.row_hover.imp_wrap,
+            self.row_hover.meta_text,
+            self.row_hover.cat_badge,
+            self.row_hover.time_local,
+            self.row_hover.time_utc,
+        )
+    }
+
     pub const fn dock_inspector(&self) -> &InspectorBodyDom {
         &self.dock_inspector
     }
@@ -1797,14 +1945,14 @@ impl EconomicCalendarView {
         }
     }
 
-    pub fn filter_importance_checkboxes(&self) -> Option<[(CalendarImportance, NodeId); 4]> {
+    pub fn filter_importance_switches(&self) -> Option<[(CalendarImportance, NodeId); 4]> {
         match &self.active_popup {
             Some(ActivePopupDom::Popover { kind, .. }) => match kind.as_ref() {
-                ActivePopoverKind::FilterPanel { imp_checks, .. } => Some([
-                    (imp_checks[0].0, imp_checks[0].1.root()),
-                    (imp_checks[1].0, imp_checks[1].1.root()),
-                    (imp_checks[2].0, imp_checks[2].1.root()),
-                    (imp_checks[3].0, imp_checks[3].1.root()),
+                ActivePopoverKind::FilterPanel { imp_switches, .. } => Some([
+                    (imp_switches[0].0, imp_switches[0].1.root()),
+                    (imp_switches[1].0, imp_switches[1].1.root()),
+                    (imp_switches[2].0, imp_switches[2].1.root()),
+                    (imp_switches[3].0, imp_switches[3].1.root()),
                 ]),
                 _ => None,
             },
@@ -1818,6 +1966,14 @@ impl EconomicCalendarView {
             .map(|g| g.world_rect.size.width.value())
             .filter(|&w| w > 1.0)
             .unwrap_or_else(|| window.viewport().width.value().max(320.0))
+    }
+
+    pub fn measure_header_width(&self, window: &Window) -> f32 {
+        window
+            .node_geometry(self.header_slot)
+            .map(|g| g.world_rect.size.width.value())
+            .filter(|&w| w.is_finite() && w > 0.0)
+            .unwrap_or_else(|| (self.measure_panel_width(window) - 160.0).max(0.0))
     }
 
     pub fn measure_list_viewport(&self, window: &Window) -> (f32, f32, LogicalRect) {
@@ -1841,18 +1997,26 @@ impl EconomicCalendarView {
         theme: &Theme,
         docked_open: bool,
         splitter_ratio: f32,
-    ) -> bool {
+        custom_range_active: bool,
+        filter_count: usize,
+    ) -> (bool, bool) {
         let panel_w = self.measure_panel_width(window);
-        let next_tb_tier = ToolbarWidthTier::from_width(panel_w);
-        if next_tb_tier != self.toolbar_tier {
-            self.toolbar_tier = next_tb_tier;
-            apply_toolbar_tier_visibility(
+        let header_w = self.measure_header_width(window);
+        let next_hdr_tier = HeaderLayoutTier::resolve(
+            header_w,
+            self.header_tier,
+            custom_range_active,
+            filter_count,
+        );
+        let search_hidden_now = !next_hdr_tier.shows_search();
+        if next_hdr_tier != self.header_tier {
+            self.header_tier = next_hdr_tier;
+            apply_header_tier_layout(
                 window,
-                next_tb_tier,
-                &self.date_seg,
-                &self.high_btn,
-                &self.pinned_btn,
+                theme,
+                next_hdr_tier,
                 &self.date_btn,
+                self.search_slot,
             );
         }
 
@@ -1907,10 +2071,10 @@ impl EconomicCalendarView {
                 surprise_col_layout(next_list_tier.shows_surprise()),
             );
         }
-        tier_changed
+        (tier_changed, search_hidden_now)
     }
 
-    pub fn sync_toolbar(
+    pub fn sync_header(
         &mut self,
         window: &mut Window,
         theme: &Theme,
@@ -1918,61 +2082,32 @@ impl EconomicCalendarView {
         config: &EconomicCalendarConfig,
         custom_range: Option<(CalendarDate, CalendarDate)>,
     ) {
-        let seg_idx = if custom_range.is_some() {
-            None
-        } else {
-            preset_to_seg_idx(config.date_preset)
-        };
-        if seg_idx != self.last_preset_idx {
-            self.last_preset_idx = seg_idx;
-            if let Some(idx) = seg_idx {
-                let _ = self.date_seg.set_selected(window, idx, theme);
-            }
-        }
-
+        let tr = lang.translate();
         let date_lbl = match custom_range {
-            Some((from, to)) => format_smolstr!(
-                "{}..{}",
-                format_calendar_date(from),
-                format_calendar_date(to)
-            ),
+            Some((from, to)) => format_custom_date_range(from, to, tr),
             None => lang.text(config.date_preset.label_key()),
         };
         if date_lbl != self.last_date_btn_label {
             self.last_date_btn_label = date_lbl.clone();
-            let _ = self.date_btn.set_label(window, date_lbl);
-        }
-
-        let high_active =
-            config.importances == ImportanceMask::EMPTY.with(CalendarImportance::High);
-        if high_active != self.last_high_active {
-            self.last_high_active = high_active;
-            let _ = self.high_btn.set_active(window, high_active, theme);
-        }
-
-        if config.pinned_only != self.last_pinned_active {
-            self.last_pinned_active = config.pinned_only;
-            let _ = self.pinned_btn.set_leading_icon(
-                window,
-                if config.pinned_only {
-                    IconName::StarFill
-                } else {
-                    IconName::Star
-                },
-                theme,
-            );
-            let _ = self
-                .pinned_btn
-                .set_active(window, config.pinned_only, theme);
+            let _ = self.date_btn.set_label(window, date_lbl.clone());
+            window.set_tooltip(self.date_btn.root(), Some(date_lbl.clone()));
+            window.set_a11y_label(self.date_btn.root(), date_lbl);
         }
 
         let f_count = config.active_filter_count();
         if f_count != self.last_filter_count {
             self.last_filter_count = f_count;
-            let _ = self
-                .filter_btn
-                .set_label(window, format_filter_btn_label(lang, f_count));
+            let digits = if f_count > 0 {
+                format_smolstr!("{f_count}")
+            } else {
+                SmolStr::new_static("")
+            };
+            let tip = format_filter_btn_label(lang, f_count);
+            let _ = self.filter_btn.set_label(window, digits);
+            window.set_tooltip(self.filter_btn.root(), Some(tip.clone()));
+            window.set_a11y_label(self.filter_btn.root(), tip);
             let _ = self.filter_btn.set_active(window, f_count > 0, theme);
+            apply_filter_btn_layout(window, theme, &self.filter_btn, f_count);
         }
     }
 
@@ -1980,11 +2115,11 @@ impl EconomicCalendarView {
         &mut self,
         window: &mut Window,
         theme: &Theme,
-        _lang: &LanguageState,
-        target: Option<&IndexedEvent>,
+        lang: &LanguageState,
+        target: Option<NextUpMatch<'_>>,
         now_ms: UnixMillis,
     ) {
-        let Some(ev) = target.filter(|e| e.at_ms.is_some()) else {
+        let Some(matched) = target.filter(|m| m.event.at_ms.is_some()) else {
             if self.next_up_visible {
                 self.next_up_visible = false;
                 *self.next_up_target_id.borrow_mut() = None;
@@ -1993,6 +2128,7 @@ impl EconomicCalendarView {
             }
             return;
         };
+        let ev = matched.event;
         let at = ev.at_ms.expect("checked");
         let remaining = (at - now_ms.as_i64()).max(0);
         let cd_str = format_countdown_hms(remaining);
@@ -2021,6 +2157,17 @@ impl EconomicCalendarView {
                 self.next_up_divider,
                 ls().width_percent(1.0).height(px(1.0)).flex_shrink(0.0),
             );
+        }
+
+        if self.last_next_up_kind != Some(matched.kind) {
+            self.last_next_up_kind = Some(matched.kind);
+            let kind_key = match matched.kind {
+                NextUpKind::Pinned => "widget.economic_calendar.next_up_pinned",
+                NextUpKind::Major => "widget.economic_calendar.next_up_major",
+            };
+            let prefix = lang.text(kind_key);
+            let _ = window.set_text(self.next_up_prefix, prefix.clone());
+            window.set_a11y_label(self.next_up_strip, prefix);
         }
 
         if name_str != self.last_next_up_name {
@@ -2222,15 +2369,22 @@ impl EconomicCalendarView {
                     let id_changed =
                         slot.cache.event_id.as_deref() != Some(ev.raw.event_id.as_str());
 
-                    if force_styles || id_changed || mode_changed || slot.cache.selected != selected
-                    {
+                    if force_styles || mode_changed || slot.cache.selected != selected {
+                        if slot.cache.selected != selected && !mode_changed {
+                            ui.window.cancel_node_animations(slot.root);
+                        }
                         slot.cache.selected = selected;
-                        let bg = if selected {
-                            VisualStyle::default().with_background(p.accent_soft)
+                        let (vis, rest_bg) = if selected {
+                            (bg_vis(p.accent_soft, theme.radius.base), p.accent_soft)
                         } else {
-                            VisualStyle::default()
+                            (
+                                theme.surface_visual(SurfaceRole::FlatRow),
+                                Color::TRANSPARENT,
+                            )
                         };
-                        let _ = ui.window.set_visual_style(slot.root, bg);
+                        let _ = ui.window.set_visual_style(slot.root, vis);
+                        ui.window
+                            .set_state_style(slot.root, build_row_state_style(&theme, rest_bg));
                     }
 
                     if force_styles
@@ -2472,6 +2626,10 @@ impl EconomicCalendarView {
                 window.set_text_paint_only(self.row_hover.countdown, cd);
             }
         }
+    }
+
+    pub fn invalidate_row_hover_cache(&mut self) {
+        self.row_hover.invalidate_cache();
     }
 
     pub fn sync_empty_notice(&mut self, window: &mut Window, message: Option<SmolStr>) {
@@ -2928,47 +3086,27 @@ impl EconomicCalendarView {
                         });
 
                     mount_text_role(c, root, imp_title, TextRole::Meta, p.text_muted);
-                    let imp_grid = mount_box_plain(c, root, col_w(sp.xs.0));
-                    let imp_row0 = mount_box_plain(c, imp_grid, row_w(sp.sm.0));
-                    let imp_row1 = mount_box_plain(c, imp_grid, row_w(sp.sm.0));
-                    let mut mk_imp_chk = |row: NodeId, idx: usize| {
+                    let imp_col = mount_box_plain(c, root, col_w(sp.xs.0));
+                    let mut mk_imp_sw = |idx: usize| {
                         let (imp, lbl) = &imp_labels[idx];
                         let imp = *imp;
-                        let cell = mount_box_plain(
-                            c,
-                            row,
-                            ls().row()
-                                .flex_grow(1.0)
-                                .flex_basis(px(0.0))
-                                .min_width(px(0.0))
-                                .align_center(),
-                        );
-                        let state = if init_imp_mask.contains(imp) {
-                            CheckState::Checked
-                        } else {
-                            CheckState::Unchecked
-                        };
                         let q = Rc::clone(&actions);
-                        let chk = Checkbox::new(lbl.clone(), state)
+                        let sw = Switch::new(init_imp_mask.contains(imp))
+                            .label(lbl.clone())
                             .size(ControlSize::Xs)
-                            .mount_with(c, cell, move || {
+                            .mount_with(c, imp_col, move || {
                                 q.borrow_mut().push(ViewAction::ToggleImportanceFilter(imp));
                             });
-                        (imp, chk)
+                        (imp, sw)
                     };
-                    let imp_checks = [
-                        mk_imp_chk(imp_row0, 0),
-                        mk_imp_chk(imp_row0, 1),
-                        mk_imp_chk(imp_row1, 2),
-                        mk_imp_chk(imp_row1, 3),
-                    ];
+                    let imp_switches = [mk_imp_sw(0), mk_imp_sw(1), mk_imp_sw(2), mk_imp_sw(3)];
 
                     mount_text_role(c, root, country_title, TextRole::Meta, p.text_muted);
                     let q_country = Rc::clone(&actions);
                     let country_combo = MultiCombobox::new(country_options, selected_countries)
                         .size(ControlSize::Sm)
                         .width(px(FILTER_POPOVER_WIDTH_PX - 16.0))
-                        .placeholder(all_countries_str.clone())
+                        .placeholder(all_countries_str)
                         .search_placeholder(search_ph)
                         .clearable(true)
                         .mount_with(c, root, move |indices| {
@@ -2983,13 +3121,6 @@ impl EconomicCalendarView {
                         });
 
                     let region_row = mount_box_plain(c, root, row_w(sp.xs.0).wrap());
-                    let q_all_cc = Rc::clone(&actions);
-                    Button::new(all_countries_str)
-                        .tone(ButtonTone::Ghost)
-                        .size(ControlSize::Xs)
-                        .mount_with(c, region_row, move || {
-                            q_all_cc.borrow_mut().push(ViewAction::ClearCountryFilter);
-                        });
                     for (rp, lbl) in region_labels {
                         let q = Rc::clone(&actions);
                         Button::new(lbl)
@@ -3042,7 +3173,7 @@ impl EconomicCalendarView {
 
                     *child_build.borrow_mut() = Some((country_combo.clone(), cat_select.clone()));
                     *cap_out.borrow_mut() = Some(ActivePopoverKind::FilterPanel {
-                        imp_checks,
+                        imp_switches,
                         country_combo,
                         country_codes: country_codes_rc,
                         cat_select,
@@ -3078,7 +3209,7 @@ impl EconomicCalendarView {
             return;
         };
         let ActivePopoverKind::FilterPanel {
-            imp_checks,
+            imp_switches,
             country_combo,
             country_codes,
             cat_select,
@@ -3090,13 +3221,8 @@ impl EconomicCalendarView {
             return;
         };
 
-        for (imp, chk) in imp_checks.iter_mut() {
-            let state = if config.importances.contains(*imp) {
-                CheckState::Checked
-            } else {
-                CheckState::Unchecked
-            };
-            let _ = chk.set_state(window, state, theme);
+        for (imp, sw) in imp_switches.iter_mut() {
+            let _ = sw.set_checked(window, config.importances.contains(*imp), theme);
         }
 
         let sel_cc: Vec<usize> = {
@@ -3133,6 +3259,7 @@ impl EconomicCalendarView {
         let alerts = config.alerts;
 
         let title_str = lang.text("widget.economic_calendar.alerts");
+        let methods_str = lang.text("widget.economic_calendar.alert_methods");
         let sound_str = lang.text("widget.economic_calendar.sound_alerts");
         let toast_str = lang.text("widget.economic_calendar.toast_alerts");
         let release_str = lang.text("widget.economic_calendar.on_release");
@@ -3171,6 +3298,7 @@ impl EconomicCalendarView {
                 move |c, root| {
                     let p = c.theme.palette;
                     mount_text_role(c, root, title_str, TextRole::SectionTitle, p.text_primary);
+                    mount_text_role(c, root, methods_str, TextRole::Meta, p.text_muted);
 
                     let q_snd = Rc::clone(&actions);
                     let sound_sw = Switch::new(alerts.sound_enabled)
@@ -3196,7 +3324,6 @@ impl EconomicCalendarView {
                             q_rel.borrow_mut().push(ViewAction::ToggleOnRelease);
                         });
 
-                    let _ = Separator::horizontal().mount(c, root);
                     mount_text_role(c, root, scope_title.clone(), TextRole::Meta, p.text_muted);
                     let q_sc = Rc::clone(&actions);
                     let scope_radio = RadioGroup::new(scope_opts, scope_idx)
@@ -3397,31 +3524,12 @@ impl EconomicCalendarView {
         );
         ctx.window
             .set_text_color(self.sticky_header.text, p.text_primary);
+        ctx.window
+            .set_text_color(self.next_up_prefix, p.text_secondary);
         ctx.window.set_text_color(self.next_up_name, p.text_primary);
         ctx.window.set_text_color(self.next_up_countdown, p.accent);
         attach_row_motion(ctx, self.next_up_strip, Color::TRANSPARENT, false);
-        ctx.window.set_a11y_label(
-            self.next_up_strip,
-            lang.text("widget.economic_calendar.next_up"),
-        );
-        self.next_up_badge.set_content(
-            ctx.window,
-            lang.text("widget.economic_calendar.next_up"),
-            BadgeTone::Accent,
-            &theme,
-        );
-
-        let date_seg_labels: Vec<SmolStr> = [
-            DateRangePreset::Today,
-            DateRangePreset::Tomorrow,
-            DateRangePreset::ThisWeek,
-            DateRangePreset::NextWeek,
-        ]
-        .iter()
-        .map(|pr| lang.text(pr.label_key()))
-        .collect();
-        let _ = self.date_seg.set_labels(ctx.window, &date_seg_labels);
-        self.date_seg.sync_theme(ctx.window, &theme);
+        self.last_next_up_kind = None;
 
         let _ = self.search_input.set_placeholder(
             ctx.window,
@@ -3464,23 +3572,6 @@ impl EconomicCalendarView {
             ctx.window.set_text_color(hdr, p.text_muted);
         }
 
-        let prev_tip = lang.text("widget.economic_calendar.prev_period");
-        ctx.window
-            .set_tooltip(self.prev_btn.root(), Some(prev_tip.clone()));
-        ctx.window.set_a11y_label(self.prev_btn.root(), prev_tip);
-        let next_tip = lang.text("widget.economic_calendar.next_period");
-        ctx.window
-            .set_tooltip(self.next_btn.root(), Some(next_tip.clone()));
-        ctx.window.set_a11y_label(self.next_btn.root(), next_tip);
-
-        let _ = self.high_btn.set_label(
-            ctx.window,
-            lang.text("widget.economic_calendar.high_importance"),
-        );
-        let _ = self.pinned_btn.set_label(
-            ctx.window,
-            lang.text("widget.economic_calendar.pinned_only"),
-        );
         let jump_lbl_str = lang.text("widget.economic_calendar.jump_to_now");
         ctx.window
             .set_a11y_label(self.jump_pill_btn, jump_lbl_str.clone());
@@ -3513,7 +3604,7 @@ impl EconomicCalendarView {
 
         self.last_date_btn_label = SmolStr::new_static("");
         self.last_filter_count = usize::MAX;
-        self.sync_toolbar(ctx.window, &theme, lang, config, custom_range);
+        self.sync_header(ctx.window, &theme, lang, config, custom_range);
 
         ctx.window
             .set_text_color(self.footer_left_text, p.text_muted);
@@ -3872,13 +3963,13 @@ fn mount_row_slot(
         col_w(2.0)
             .absolute()
             .inset_all(px(0.0))
-            .padding(LogicalEdges::xy(px(ROW_PAD_X_PX), px(3.0))),
+            .padding(LogicalEdges::xy(px(ROW_PAD_X_PX), px(2.0))),
     );
     ui.window.set_pointer_transparent(narrow_box, true);
     let n_line1 = mount_box_plain(
         ui,
         narrow_box,
-        row_c(4.0).width_percent(1.0).height(px(22.0)),
+        row_c(4.0).width_percent(1.0).height(px(20.0)),
     );
     ui.window.set_pointer_transparent(n_line1, true);
     let n_time_text = ui.mount_text_styled(
@@ -4055,6 +4146,31 @@ fn mount_row_slot(
     }
 }
 
+fn build_row_state_style(theme: &Theme, rest_bg: Color) -> NodeStateStyle {
+    let p = theme.palette;
+    let m = theme.motion;
+    let (hover_bg, press_bg) = if rest_bg == p.accent_soft {
+        (p.accent_soft_hover, p.accent_soft_press)
+    } else {
+        (p.hover_veil, p.active_veil)
+    };
+    NodeStateStyle::default()
+        .with_rest(StateStyleTarget {
+            fill: Some(rest_bg),
+            ..Default::default()
+        })
+        .with_hover(StateStyleTarget {
+            fill: Some(hover_bg),
+            ..Default::default()
+        })
+        .with_pressed(StateStyleTarget {
+            fill: Some(press_bg),
+            ..Default::default()
+        })
+        .with_focus_ring(theme.focus_ring())
+        .with_durations(m.hover_duration_s, m.press_duration_s)
+}
+
 fn apply_slot_mode_visibility(
     window: &mut Window,
     theme: &Theme,
@@ -4068,9 +4184,14 @@ fn apply_slot_mode_visibility(
         mode,
         SlotMode::Inactive | SlotMode::DayHeader | SlotMode::NowDivider
     ) {
+        window.cancel_node_animations(slot.root);
+        window.set_state_style(slot.root, NodeStateStyle::default());
         let _ = window.set_visual_style(slot.root, VisualStyle::default());
         let _ = window.set_visual_style(slot.imp_edge, VisualStyle::default());
         slot.cache.selected = false;
+    } else if !matches!(prev_mode, Some(SlotMode::EventWide | SlotMode::EventNarrow)) {
+        let _ = window.set_visual_style(slot.root, theme.surface_visual(SurfaceRole::FlatRow));
+        window.set_state_style(slot.root, build_row_state_style(theme, Color::TRANSPARENT));
     }
 
     if mode == SlotMode::DayHeader {
@@ -4571,57 +4692,79 @@ fn apply_slot_flash_action(
     }
 }
 
-fn apply_toolbar_tier_visibility(
+fn apply_header_tier_layout(
     window: &mut Window,
-    tier: ToolbarWidthTier,
-    date_seg: &SegmentedControlHandle,
-    high_btn: &ButtonHandle,
-    pinned_btn: &ButtonHandle,
+    theme: &Theme,
+    tier: HeaderLayoutTier,
     date_btn: &ButtonHandle,
+    search_slot: NodeId,
 ) {
-    let show_seg = tier == ToolbarWidthTier::Wide;
-    let show_quick = tier != ToolbarWidthTier::Narrow;
-    let show_date_btn = !show_seg;
-
-    let _ = window.set_layout_style(
-        date_seg.root(),
-        if show_seg {
-            row_c(2.0)
-                .height(ControlSize::Xs.height())
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::all(px(2.0)))
-                .relative()
-                .overflow_hidden()
-        } else {
-            ls().display_none()
-        },
-    );
-
-    let btn_layout = |shown: bool| {
-        if shown {
-            row_c(4.0)
+    if !tier.shows_date() {
+        let _ = window.set_layout_style(date_btn.root(), ls().display_none());
+        let _ = window.set_layout_style(date_btn.label_node(), ls().display_none());
+    } else if !tier.shows_date_label() {
+        let _ = window.set_layout_style(
+            date_btn.root(),
+            row_c(0.0)
+                .size(ControlSize::Xs.height(), ControlSize::Xs.height())
+                .justify_center()
+                .flex_shrink(0.0),
+        );
+        let _ = window.set_layout_style(date_btn.label_node(), ls().display_none());
+    } else {
+        let _ = window.set_layout_style(
+            date_btn.root(),
+            row_c(theme.spacing.xs.0)
                 .height(ControlSize::Xs.height())
                 .padding(LogicalEdges::xy(ControlSize::Xs.pad_x(), px(0.0)))
                 .justify_center()
-                .flex_shrink(0.0)
-        } else {
-            ls().display_none()
-        }
-    };
-    let _ = window.set_layout_style(high_btn.root(), btn_layout(show_quick));
-    let _ = window.set_layout_style(pinned_btn.root(), btn_layout(show_quick));
-    let _ = window.set_layout_style(
-        date_btn.root(),
-        if show_date_btn {
-            btn_layout(true)
-        } else {
-            row_c(4.0)
+                .flex_shrink(0.0),
+        );
+        let _ = window.set_layout_style(date_btn.label_node(), ls());
+    }
+
+    let _ = window.set_layout_style(search_slot, search_slot_layout(tier.shows_search()));
+}
+
+fn search_slot_layout(shown: bool) -> LayoutStyle {
+    if shown {
+        ls().row()
+            .flex_grow(1.0)
+            .flex_shrink(1.0)
+            .min_width(px(0.0))
+            .max_size(px(240.0), ControlSize::Xs.height())
+            .overflow_hidden()
+    } else {
+        ls().display_none()
+    }
+}
+
+fn apply_filter_btn_layout(
+    window: &mut Window,
+    theme: &Theme,
+    filter_btn: &ButtonHandle,
+    count: usize,
+) {
+    if count > 0 {
+        let _ = window.set_layout_style(
+            filter_btn.root(),
+            row_c(theme.spacing.xs.0)
                 .height(ControlSize::Xs.height())
-                .padding(LogicalEdges::xy(px(6.0), px(0.0)))
+                .padding(LogicalEdges::xy(ControlSize::Xs.pad_x(), px(0.0)))
                 .justify_center()
-                .flex_shrink(0.0)
-        },
-    );
+                .flex_shrink(0.0),
+        );
+        let _ = window.set_layout_style(filter_btn.label_node(), ls());
+    } else {
+        let _ = window.set_layout_style(
+            filter_btn.root(),
+            row_c(0.0)
+                .size(ControlSize::Xs.height(), ControlSize::Xs.height())
+                .justify_center()
+                .flex_shrink(0.0),
+        );
+        let _ = window.set_layout_style(filter_btn.label_node(), ls().display_none());
+    }
 }
 
 fn header_row_layout(shown: bool) -> LayoutStyle {
@@ -4655,26 +4798,6 @@ fn single_line_ts(theme: &Theme, role: TextRole, color: Color, align: TextAlign)
     ts.overflow = TextOverflow::Ellipsis;
     ts.max_lines = Some(1);
     ts
-}
-
-fn preset_to_seg_idx(preset: DateRangePreset) -> Option<usize> {
-    match preset {
-        DateRangePreset::Today => Some(0),
-        DateRangePreset::Tomorrow => Some(1),
-        DateRangePreset::ThisWeek => Some(2),
-        DateRangePreset::NextWeek => Some(3),
-        DateRangePreset::Yesterday => None,
-    }
-}
-
-const fn seg_idx_to_preset(idx: usize) -> Option<DateRangePreset> {
-    match idx {
-        0 => Some(DateRangePreset::Today),
-        1 => Some(DateRangePreset::Tomorrow),
-        2 => Some(DateRangePreset::ThisWeek),
-        3 => Some(DateRangePreset::NextWeek),
-        _ => None,
-    }
 }
 
 fn format_filter_btn_label(lang: &LanguageState, count: usize) -> SmolStr {

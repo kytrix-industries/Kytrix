@@ -382,6 +382,7 @@ pub struct FramePacket<'a> {
     pub items: &'a [RenderBatch],
     pub motion_slots: &'a [GpuMotionSlot],
     pub motion_affine_animated: &'a [bool],
+    pub motion_affine_groups: &'a [u32],
     pub motion_generation: u64,
 }
 
@@ -409,6 +410,7 @@ impl<'a> FramePacket<'a> {
             items: &[],
             motion_slots: &[],
             motion_affine_animated: &[],
+            motion_affine_groups: &[],
             motion_generation: 0,
         }
     }
@@ -425,6 +427,19 @@ impl<'a> FramePacket<'a> {
             .get(id as usize)
             .copied()
             .unwrap_or(false)
+    }
+
+    pub fn motion_affine_group(&self, id: u32) -> u32 {
+        self.motion_affine_groups
+            .get(id as usize)
+            .copied()
+            .unwrap_or_else(|| {
+                if self.is_motion_affine_animated(id) {
+                    id
+                } else {
+                    0
+                }
+            })
     }
 }
 
@@ -559,8 +574,9 @@ impl BatchPlan {
                     for &q in &packet.quads[start as usize..(start + count) as usize] {
                         if sc.2.mask != 0 {
                             let mid = q.meta[2];
-                            let next_mode = if packet.is_motion_affine_animated(mid) {
-                                BatchMotion::Affine(mid)
+                            let grp = packet.motion_affine_group(mid);
+                            let next_mode = if grp != 0 {
+                                BatchMotion::Affine(grp)
                             } else {
                                 BatchMotion::Static
                             };
@@ -612,12 +628,13 @@ impl BatchPlan {
                     let mut multi_runs = false;
                     for g in sl {
                         let mid = g.meta[1];
-                        if packet.is_motion_affine_animated(mid) {
-                            if has_static || matches!(affine_mid, Some(m) if m != mid) {
+                        let grp = packet.motion_affine_group(mid);
+                        if grp != 0 {
+                            if has_static || matches!(affine_mid, Some(m) if m != grp) {
                                 mixed_motion = true;
                                 break;
                             }
-                            affine_mid = Some(mid);
+                            affine_mid = Some(grp);
                         } else if affine_mid.is_some() {
                             mixed_motion = true;
                             break;

@@ -4,7 +4,7 @@ use audio::hub::AudioHub;
 use data_core::time::UnixMillis;
 use i18n::locale::Locale;
 use kytrix_model::{
-    domains::{CalendarDate, CalendarImportance, EconomicCalendarDetail},
+    domains::{CalendarDate, EconomicCalendarDetail},
     error::KytrixError,
     ports::KytrixDataSource,
 };
@@ -30,7 +30,6 @@ use crate::{
     alerts::AlertEngine,
     clock::{
         CalendarClock, IMMINENT_WINDOW_MS, SystemCalendarClock, local_today, resolve_preset_range,
-        shift_range,
     },
     config::{
         CalendarWarm, DateRangePreset, EconomicCalendarConfig, HistoryPeriod,
@@ -93,7 +92,7 @@ pub struct EconomicCalendarWidget {
     detail_error: Option<EconomicCalendarError>,
     view_dirty: bool,
     styles_dirty: bool,
-    toolbar_dirty: bool,
+    header_dirty: bool,
     inspector_dirty: bool,
     status_dirty: bool,
     last_hover_pos: Option<LogicalPoint>,
@@ -227,7 +226,7 @@ impl EconomicCalendarWidget {
         self.scroll_y = 0.0;
         self.view_dirty = true;
         self.styles_dirty = true;
-        self.toolbar_dirty = true;
+        self.header_dirty = true;
         self.inspector_dirty = true;
         self.status_dirty = true;
     }
@@ -543,6 +542,7 @@ impl EconomicCalendarWidget {
                     self.status_dirty = true;
                     self.view_dirty = true;
                     self.inspector_dirty = true;
+                    self.view.invalidate_row_hover_cache();
 
                     if self.custom_range.is_none() {
                         let today = local_today(now_ms, self.last_time_zone);
@@ -583,6 +583,7 @@ impl EconomicCalendarWidget {
                             self.scroll_y = 0.0;
                             self.view_dirty = true;
                             self.inspector_dirty = true;
+                            self.view.invalidate_row_hover_cache();
                         }
                         Err(KytrixError::Cancelled) => {}
                         Err(err) => {
@@ -697,14 +698,9 @@ impl EconomicCalendarWidget {
 
     fn tick_1hz(&mut self, ctx: &mut WidgetContext<'_>, now_ms: UnixMillis) {
         let theme = ctx.ui.theme.clone();
-        let next_up = self.engine.next_up_event(&self.config, now_ms).cloned();
-        self.view.sync_next_up(
-            ctx.ui.window,
-            &theme,
-            &ctx.host.language,
-            next_up.as_ref(),
-            now_ms,
-        );
+        let next_up = self.engine.next_up_event(&self.config, now_ms);
+        self.view
+            .sync_next_up(ctx.ui.window, &theme, &ctx.host.language, next_up, now_ms);
         self.view.sync_1hz_countdowns(
             ctx.ui.window,
             &theme,
@@ -772,22 +768,7 @@ impl EconomicCalendarWidget {
                 self.user_scrolled = false;
                 self.view.close_popup(ctx.ui.window);
                 ctx.mark_config_dirty();
-                self.toolbar_dirty = true;
-                self.activate_current_range(now_ms, true);
-            }
-            ViewAction::StepPeriod(forward) => {
-                let (from, to) = shift_range(self.active_from, self.active_to, forward);
-                let std_week = resolve_preset_range(DateRangePreset::ThisWeek, today);
-                if (from, to) == std_week {
-                    self.config.date_preset = DateRangePreset::ThisWeek;
-                    self.custom_range = None;
-                    ctx.mark_config_dirty();
-                } else {
-                    self.custom_range = Some((from, to));
-                }
-                self.active_from = from;
-                self.active_to = to;
-                self.toolbar_dirty = true;
+                self.header_dirty = true;
                 self.activate_current_range(now_ms, true);
             }
             ViewAction::ToggleDatePopover => {
@@ -809,7 +790,7 @@ impl EconomicCalendarWidget {
                 self.active_from = from;
                 self.active_to = to;
                 self.view.close_popup(ctx.ui.window);
-                self.toolbar_dirty = true;
+                self.header_dirty = true;
                 self.activate_current_range(now_ms, true);
             }
             ViewAction::BackToThisWeek => {
@@ -821,18 +802,8 @@ impl EconomicCalendarWidget {
                 self.auto_now_applied = false;
                 self.user_scrolled = false;
                 ctx.mark_config_dirty();
-                self.toolbar_dirty = true;
+                self.header_dirty = true;
                 self.activate_current_range(now_ms, true);
-            }
-            ViewAction::ToggleHighImportance => {
-                let high_only = self.config.importances
-                    == crate::config::ImportanceMask::EMPTY.with(CalendarImportance::High);
-                self.config.importances = if high_only {
-                    crate::config::ImportanceMask::ALL
-                } else {
-                    crate::config::ImportanceMask::EMPTY.with(CalendarImportance::High)
-                };
-                self.sync_filters_changed(ctx);
             }
             ViewAction::TogglePinnedOnly => {
                 self.config.pinned_only = !self.config.pinned_only;
@@ -884,10 +855,6 @@ impl EconomicCalendarWidget {
                     .collect();
                 self.sync_filters_changed(ctx);
             }
-            ViewAction::ClearCountryFilter => {
-                self.config.countries.clear();
-                self.sync_filters_changed(ctx);
-            }
             ViewAction::SetCategoryFilter(mask) => {
                 self.config.categories = mask;
                 self.sync_filters_changed(ctx);
@@ -921,7 +888,6 @@ impl EconomicCalendarWidget {
             ViewAction::ToggleSoundEnabled => {
                 self.config.alerts.sound_enabled = !self.config.alerts.sound_enabled;
                 ctx.mark_config_dirty();
-                self.toolbar_dirty = true;
                 let theme = ctx.ui.theme.clone();
                 self.view
                     .sync_open_alert_popover(ctx.ui.window, &theme, &self.config);
@@ -1200,7 +1166,7 @@ impl EconomicCalendarWidget {
     fn sync_filters_changed(&mut self, ctx: &mut WidgetContext<'_>) {
         ctx.mark_config_dirty();
         self.scroll_y = 0.0;
-        self.toolbar_dirty = true;
+        self.header_dirty = true;
         self.view_dirty = true;
         let theme = ctx.ui.theme.clone();
         self.view
@@ -1230,7 +1196,7 @@ impl EconomicCalendarWidget {
         let theme = ctx.ui.theme.clone();
         self.view
             .sync_open_filter_popover(ctx.ui.window, &theme, &self.config);
-        self.toolbar_dirty = true;
+        self.header_dirty = true;
         self.view_dirty = true;
         self.inspector_dirty = true;
     }
@@ -1362,7 +1328,12 @@ impl EconomicCalendarWidget {
         let panel_w = self.view.measure_panel_width(ctx.ui.window);
         if self.docked_inspector_open && panel_w < INSPECTOR_DOCK_BREAKPOINT_PX {
             self.docked_inspector_open = false;
-            self.open_or_sync_modal_inspector(ctx);
+            if let Some(service) = self.service.as_mut() {
+                service.cancel_detail();
+            }
+            self.detail_loading = false;
+            self.detail_error = None;
+            self.view_dirty = true;
         } else if !self.docked_inspector_open
             && self.modal_inspector.is_some()
             && panel_w >= INSPECTOR_DOCK_BREAKPOINT_PX
@@ -1378,20 +1349,27 @@ impl EconomicCalendarWidget {
             modal.sync_viewport(ctx.ui.window);
         }
 
-        let tier_changed = self.view.sync_responsive(
+        let (tier_changed, search_hidden_now) = self.view.sync_responsive(
             ctx.ui.window,
             &theme,
             self.docked_inspector_open,
             self.splitter_ratio,
+            self.custom_range.is_some(),
+            self.config.active_filter_count(),
         );
+        if search_hidden_now
+            && ctx.ui.window.focused_node() == Some(self.view.search_input().text_node())
+        {
+            ctx.ui.window.blur_focus();
+        }
         if tier_changed {
             self.view_dirty = true;
             self.styles_dirty = true;
         }
 
-        if self.toolbar_dirty {
-            self.toolbar_dirty = false;
-            self.view.sync_toolbar(
+        if self.header_dirty {
+            self.header_dirty = false;
+            self.view.sync_header(
                 ctx.ui.window,
                 &theme,
                 &ctx.host.language,
@@ -1404,6 +1382,7 @@ impl EconomicCalendarWidget {
         let reduce_motion = theme.config.reduce_motion || ctx.ui.window.reduce_motion();
         let has_active_flash = self.flash_tracker.has_active(now_s, reduce_motion);
 
+        let was_view_dirty = self.view_dirty;
         if self.view_dirty || self.styles_dirty || has_active_flash {
             if self.view_dirty || tier_changed {
                 let heights = self.view.list_tier().row_heights();
@@ -1431,14 +1410,9 @@ impl EconomicCalendarWidget {
                 self.scroll_y = clamp_f32(self.scroll_y, 0.0, max_y);
             }
 
-            let next_up = self.engine.next_up_event(&self.config, now_ms).cloned();
-            self.view.sync_next_up(
-                ctx.ui.window,
-                &theme,
-                &ctx.host.language,
-                next_up.as_ref(),
-                now_ms,
-            );
+            let next_up = self.engine.next_up_event(&self.config, now_ms);
+            self.view
+                .sync_next_up(ctx.ui.window, &theme, &ctx.host.language, next_up, now_ms);
 
             let (show_jump_now, now_above) = self.compute_show_jump_now(vp_h);
             self.view.sync_list(
@@ -1489,6 +1463,13 @@ impl EconomicCalendarWidget {
             self.styles_dirty = false;
         }
 
+        if was_view_dirty
+            && self.view.row_hover_card_root().is_some()
+            && let Some(pos) = self.last_hover_pos
+        {
+            self.sync_row_hover(ctx, pos);
+        }
+
         let dock_plot_changed = self.docked_inspector_open
             && self.view.dock_inspector().plot_size_changed(ctx.ui.window);
         let modal_plot_changed = self
@@ -1524,8 +1505,20 @@ impl EconomicCalendarWidget {
                     );
                 } else {
                     self.docked_inspector_open = false;
-                    self.view
-                        .sync_responsive(ctx.ui.window, &theme, false, self.splitter_ratio);
+                    let (_, search_hidden_now) = self.view.sync_responsive(
+                        ctx.ui.window,
+                        &theme,
+                        false,
+                        self.splitter_ratio,
+                        self.custom_range.is_some(),
+                        self.config.active_filter_count(),
+                    );
+                    if search_hidden_now
+                        && ctx.ui.window.focused_node()
+                            == Some(self.view.search_input().text_node())
+                    {
+                        ctx.ui.window.blur_focus();
+                    }
                     self.view_dirty = true;
                 }
             }
@@ -1720,7 +1713,7 @@ impl Widget for EconomicCalendarWidget {
             detail_error: None,
             view_dirty: true,
             styles_dirty: true,
-            toolbar_dirty: true,
+            header_dirty: true,
             inspector_dirty: true,
             status_dirty: true,
             last_hover_pos: None,
@@ -1768,7 +1761,7 @@ impl Widget for EconomicCalendarWidget {
                     .apply_theme_and_locale(ctx.ui.window, &theme, &ctx.host.language);
             }
             self.styles_dirty = true;
-            self.toolbar_dirty = true;
+            self.header_dirty = true;
             self.inspector_dirty = true;
             self.status_dirty = true;
             self.view_dirty = true;
@@ -1786,9 +1779,10 @@ impl Widget for EconomicCalendarWidget {
                 self.activate_current_range(now_ms, false);
             }
             self.styles_dirty = true;
-            self.toolbar_dirty = true;
+            self.header_dirty = true;
             self.inspector_dirty = true;
             self.view_dirty = true;
+            self.view.invalidate_row_hover_cache();
         }
 
         self.drain_service_events(ctx);
@@ -1831,7 +1825,7 @@ impl Widget for EconomicCalendarWidget {
         ctx.surface
             .refresh_presentation(&mut ctx.ui, &ctx.host.language);
         self.styles_dirty = true;
-        self.toolbar_dirty = true;
+        self.header_dirty = true;
         self.inspector_dirty = true;
         self.status_dirty = true;
         self.view_dirty = true;

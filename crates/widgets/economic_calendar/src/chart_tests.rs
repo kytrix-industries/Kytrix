@@ -3,13 +3,15 @@ use kytrix_model::domains::{
 };
 use smol_str::SmolStr;
 use ui::{
-    chart::ChartLayer,
+    chart::{ActiveBarGlowShape, ChartLayer},
     theme::{MarketColorScheme, Theme, ThemeConfig},
 };
 
 use crate::{
     chart::{
-        CachedChartGeometry, format_axis_number, period_availability, slice_history_by_period,
+        CachedChartGeometry, HOVER_GLOW_INNER_SIGMA, HOVER_GLOW_OUTER_SIGMA, HOVER_TIP_RADIUS_PX,
+        PLOT_PAD_BOTTOM_PX, PLOT_PAD_LEFT_PX, PLOT_PAD_RIGHT_PX, PLOT_PAD_TOP_PX,
+        format_axis_number, period_availability, slice_history_by_period,
     },
     config::HistoryPeriod,
     engine::BeatOutcome,
@@ -69,8 +71,8 @@ fn chart_builds_dual_layers_and_caches_geometry() {
     assert_eq!(geom.points.len(), 12);
     assert!(!geom.base_content.layers.is_empty());
     assert!(geom.main_plot.height > geom.surprise_plot.height);
-    assert!(geom.main_plot.x >= 8.0);
-    assert!(geom.width - (geom.main_plot.x + geom.main_plot.width) >= 8.0);
+    assert!(geom.main_plot.x >= PLOT_PAD_LEFT_PX);
+    assert!(geom.width - (geom.main_plot.x + geom.main_plot.width) >= PLOT_PAD_RIGHT_PX);
     assert!(!geom.left_y_ticks.is_empty() && geom.left_y_ticks.len() <= 3);
     assert!(!geom.right_y_ticks.is_empty() && geom.right_y_ticks.len() <= 3);
     for &(y, _) in &geom.left_y_ticks {
@@ -81,8 +83,8 @@ fn chart_builds_dual_layers_and_caches_geometry() {
         assert!(y.is_finite());
         assert!(y >= geom.main_plot.y && y <= geom.main_plot.y + geom.main_plot.height);
     }
-    assert!(geom.points[0].x >= 8.0);
-    assert!(geom.points[11].x <= geom.width - 8.0);
+    assert!(geom.points[0].x >= PLOT_PAD_LEFT_PX);
+    assert!(geom.points[11].x <= geom.width - PLOT_PAD_RIGHT_PX);
 
     let has_bars = geom
         .base_content
@@ -244,9 +246,9 @@ fn chart_dual_axis_ticks_capped_and_finite_on_edge_cases() {
     ));
     assert!(!g_wide.left_y_ticks.is_empty() && g_wide.left_y_ticks.len() <= 3);
     assert!(!g_wide.right_y_ticks.is_empty() && g_wide.right_y_ticks.len() <= 3);
-    assert!(g_wide.main_plot.x >= 8.0);
-    assert!(g_wide.surprise_plot.x >= 8.0);
-    assert!(g_wide.width - (g_wide.main_plot.x + g_wide.main_plot.width) >= 8.0);
+    assert!(g_wide.main_plot.x >= PLOT_PAD_LEFT_PX);
+    assert!(g_wide.surprise_plot.x >= PLOT_PAD_LEFT_PX);
+    assert!(g_wide.width - (g_wide.main_plot.x + g_wide.main_plot.width) >= PLOT_PAD_RIGHT_PX);
 
     let zero_span = vec![
         pt(2025, 1, 10, Some(3.0), Some(3.0), Some(3.0)),
@@ -311,4 +313,70 @@ fn chart_dual_axis_ticks_capped_and_finite_on_edge_cases() {
     for &(y, _) in g_tiny.left_y_ticks.iter().chain(&g_tiny.right_y_ticks) {
         assert!(y.is_finite());
     }
+}
+
+#[test]
+fn chart_hover_glow_zero_clipping_math_invariant() {
+    const {
+        assert!(PLOT_PAD_TOP_PX >= 16.0);
+        assert!(PLOT_PAD_LEFT_PX >= 16.0);
+        assert!(PLOT_PAD_RIGHT_PX >= 16.0);
+        assert!(PLOT_PAD_BOTTOM_PX >= 6.0);
+    }
+
+    let theme = Theme::dark();
+    let history = vec![
+        pt(2025, 1, 10, Some(5.0), Some(4.0), Some(3.8)),
+        pt(2025, 2, 10, Some(1.0), Some(2.0), Some(3.0)),
+    ];
+    let mut geom = CachedChartGeometry::new();
+    assert!(geom.rebuild_if_needed(
+        &history,
+        HistoryPeriod::All,
+        CalendarPolarity::HigherIsStronger,
+        360.0,
+        184.0,
+        &theme,
+    ));
+
+    for (idx, boundary_pad) in [(0usize, PLOT_PAD_LEFT_PX), (1usize, PLOT_PAD_RIGHT_PX)] {
+        let overlay = geom.build_crosshair_overlay(idx, &theme);
+        let glow = overlay
+            .layers
+            .iter()
+            .find_map(|layer| match layer {
+                ChartLayer::ActiveGlow(g) => Some(g),
+                _ => None,
+            })
+            .expect("hover crosshair emits active glow");
+        assert_eq!(glow.inner_sigma, HOVER_GLOW_INNER_SIGMA);
+        assert_eq!(glow.outer_sigma, HOVER_GLOW_OUTER_SIGMA);
+        let (tip, tip_radius) = match glow.shape {
+            ActiveBarGlowShape::SegmentTip {
+                tip, tip_radius, ..
+            } => (tip, tip_radius),
+            other => panic!("expected SegmentTip glow shape, got {other:?}"),
+        };
+        assert_eq!(tip_radius, HOVER_TIP_RADIUS_PX);
+        let has_matching_disc = overlay.layers.iter().any(|layer| {
+            matches!(
+                layer,
+                ChartLayer::Discs(discs)
+                    if discs.iter().any(|d| d.center == tip && d.radius == HOVER_TIP_RADIUS_PX)
+            )
+        });
+        assert!(has_matching_disc);
+
+        let d_edge = boundary_pad - tip_radius;
+        assert!(d_edge >= 11.5);
+        let tail_alpha = glow.outer_alpha
+            * (-d_edge * d_edge / (2.0 * glow.outer_sigma * glow.outer_sigma)).exp();
+        assert!(tail_alpha < 0.015);
+    }
+
+    let d_top = PLOT_PAD_TOP_PX - HOVER_TIP_RADIUS_PX;
+    assert!(d_top >= 11.5);
+    let top_tail = theme.palette.glow.active_tip_outer_alpha
+        * (-d_top * d_top / (2.0 * HOVER_GLOW_OUTER_SIGMA * HOVER_GLOW_OUTER_SIGMA)).exp();
+    assert!(top_tail < 0.015);
 }

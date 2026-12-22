@@ -23,15 +23,17 @@ pub enum DateRangePreset {
     #[default]
     ThisWeek,
     NextWeek,
+    NextMonth,
 }
 
 impl DateRangePreset {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Yesterday,
         Self::Today,
         Self::Tomorrow,
         Self::ThisWeek,
         Self::NextWeek,
+        Self::NextMonth,
     ];
 
     pub const fn label_key(self) -> &'static str {
@@ -41,6 +43,7 @@ impl DateRangePreset {
             Self::Tomorrow => "widget.economic_calendar.tomorrow",
             Self::ThisWeek => "widget.economic_calendar.this_week",
             Self::NextWeek => "widget.economic_calendar.next_week",
+            Self::NextMonth => "widget.economic_calendar.next_month",
         }
     }
 }

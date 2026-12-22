@@ -792,8 +792,9 @@ widget:
     title: 空白面板
   economic_calendar:
     actual: 实际
+    alert_methods: 方式
     alert_scope: 提醒范围
-    alerts: 提醒设置
+    alerts: 提醒
     all: 全部
     all_categories: 全部分类
     all_countries: 全部国家或地区
@@ -877,6 +878,7 @@ widget:
     date: 日期
     date_placeholder: YYYY-MM-DD
     date_range: 日期区间
+    date_range_to: '%{from} 至 %{to}'
     day_header_count: '%{date} (%{count})'
     day_label: '%{year}年%{month}%{day}日 %{weekday}'
     description: 指标说明
@@ -894,7 +896,6 @@ widget:
     forecast: 预期
     from: 开始日期
     g7: G7
-    high_importance: 高重要度
     historical_range: 历史区间
     importance: 重要性
     importance_level:
@@ -928,10 +929,10 @@ widget:
       november: 11月
       october: 10月
       september: 9月
-    next_period: 下一周期
-    next_up: 下一焦点
+    next_month: 下月
+    next_up_major: 下一重要事项
+    next_up_pinned: 下一关注事项
     next_week: 下周
-    no_history: 暂无历史序列数据
     no_upcoming: 暂无待公布事件
     now: 现在
     on_release: 公布瞬间提醒
@@ -944,7 +945,6 @@ widget:
     period_all: 全部
     pin_event: 关注
     pinned_only: 仅看已关注
-    prev_period: 上一周期
     previous: 前值
     reference: 周期
     refresh: 刷新

@@ -38,12 +38,12 @@ use widget::services::LanguageState;
 
 use crate::{
     chart::{CachedChartGeometry, outcome_color},
-    clock::{format_calendar_date, local_date_and_hhmm},
+    clock::format_calendar_date,
     config::HistoryPeriod,
     engine::{IndexedEvent, compute_surprise},
     format::{
-        format_countdown_or_elapsed, format_hhmm, format_revised_from, format_revision_diff,
-        format_timezone_label, format_utc_hhmm, localized_category, localized_country_name,
+        format_countdown_or_elapsed, format_local_datetime, format_revised_from,
+        format_revision_diff, format_utc_datetime, localized_category, localized_country_name,
     },
 };
 
@@ -113,6 +113,14 @@ pub enum InspectorAction {
     FilterCategory(CalendarCategory),
     PlotLayoutChanged,
     ModalDismissed(PopupId),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HistorySectionMode {
+    HasHistory,
+    Loading,
+    Failed,
+    Empty,
 }
 
 #[derive(Clone, Copy)]
@@ -364,13 +372,17 @@ pub struct InspectorBodyDom {
     last_right_y: [f32; Y_TICK_POOL_PER_SIDE],
     last_x: [f32; X_TICK_POOL],
     plot_width_hint: f32,
-    chart_status_node: NodeId,
+    detail_status_node: NodeId,
+    chart_card: NodeId,
     chart_hover: ChartHoverCardDom,
     chart_geom: CachedChartGeometry,
     hovered_point_idx: Option<usize>,
+    past_card: NodeId,
     past_header_lbl: NodeId,
     past_col_headers: [NodeId; 5],
     past_rows: [PastRowDom; PAST_TABLE_POOL],
+    last_history_mode: Option<HistorySectionMode>,
+    last_detail_status_text: SmolStr,
     desc_section: NodeId,
     desc_header_lbl: NodeId,
     desc_body_node: NodeId,
@@ -576,6 +588,13 @@ impl InspectorBodyDom {
         let (previous_lbl, previous_val, revised_val) =
             mk_kpi_col(ui, "widget.economic_calendar.previous");
 
+        let detail_status_node = ui.mount_text_styled(
+            content,
+            SmolStr::new_static(""),
+            compact_text_style(&theme, TextRole::Meta, p.text_muted, TextAlign::Start),
+            ls().display_none(),
+        );
+
         let chart_card = SectionCard::new()
             .padding(LogicalEdges::all(sp.sm))
             .gap(sp.xs)
@@ -734,17 +753,6 @@ impl InspectorBodyDom {
         ui.set_local_layer(crosshair_chart_node, LocalLayer::Overlay);
         ui.window
             .set_pointer_transparent(crosshair_chart_node, true);
-
-        let chart_status_node = ui.mount_text_styled(
-            plot_box,
-            SmolStr::new_static(""),
-            compact_text_style(&theme, TextRole::Meta, p.text_muted, TextAlign::Center),
-            ls().absolute()
-                .inset_xy(px(8.0), px(CHART_HEIGHT_PX * 0.44))
-                .width_percent(0.92),
-        );
-        ui.set_local_layer(chart_status_node, LocalLayer::Raised);
-        ui.window.set_pointer_transparent(chart_status_node, true);
 
         let right_y_divider = box_bg(
             ui,
@@ -1126,13 +1134,17 @@ impl InspectorBodyDom {
             last_right_y: [f32::NAN; Y_TICK_POOL_PER_SIDE],
             last_x: [f32::NAN; X_TICK_POOL],
             plot_width_hint,
-            chart_status_node,
+            detail_status_node,
+            chart_card,
             chart_hover,
             chart_geom: CachedChartGeometry::new(),
             hovered_point_idx: None,
+            past_card,
             past_header_lbl,
             past_col_headers,
             past_rows,
+            last_history_mode: None,
+            last_detail_status_text: SmolStr::new_static(""),
             desc_section,
             desc_header_lbl,
             desc_body_node,
@@ -1227,15 +1239,9 @@ impl InspectorBodyDom {
         window.set_tooltip(self.pin_btn.root(), Some(pin_tip.clone()));
         window.set_a11y_label(self.pin_btn.root(), pin_tip);
 
-        let (local_d, local_hm) =
-            local_date_and_hhmm(event.raw.date, event.raw.seconds_of_day, zone);
-        let local_str = format_smolstr!(
-            "{} {} {}",
-            format_calendar_date(local_d),
-            format_hhmm(local_hm, translate),
-            format_timezone_label(zone)
-        );
-        let utc_str = format_utc_hhmm(event.raw.seconds_of_day, translate);
+        let local_str =
+            format_local_datetime(event.raw.date, event.raw.seconds_of_day, zone, translate);
+        let utc_str = format_utc_datetime(event.raw.date, event.raw.seconds_of_day, translate);
         let _ = window.set_text(
             self.local_time_node,
             t!(
@@ -1308,55 +1314,100 @@ impl InspectorBodyDom {
         self.period_seg
             .set_disabled(window, history.is_empty(), theme);
 
-        let measured_geom = window.node_geometry(self.plot_box);
-        let plot_w = measured_geom
-            .map(|g| g.world_rect.size.width.value())
-            .filter(|&w| w.is_finite() && w > 24.0)
-            .unwrap_or(self.plot_width_hint);
-        let plot_h = measured_geom
-            .map(|g| g.world_rect.size.height.value())
-            .filter(|&h| h.is_finite() && h > 24.0)
-            .unwrap_or(CHART_HEIGHT_PX);
-
-        let chart_rebuilt = self.chart_geom.rebuild_if_needed(
-            history,
-            period,
-            event.raw.polarity,
-            plot_w,
-            plot_h,
-            theme,
-        );
-        if chart_rebuilt {
-            crate::view::bump_chart_base_rebuild();
-            self.hovered_point_idx = None;
-            window.set_chart(self.base_chart_node, self.chart_geom.base_content.clone());
-            window.set_chart(self.crosshair_chart_node, ChartContent::default());
-            self.chart_hover.hide(window, theme);
-            self.sync_chart_ticks(window, theme);
-        }
-
-        let status_msg = if detail_loading && history.is_empty() {
-            Some(lang.text("widget.economic_calendar.loading_detail"))
-        } else if detail_failed && history.is_empty() {
-            Some(lang.text("widget.economic_calendar.detail_unavailable"))
-        } else if self.chart_geom.is_empty() {
-            Some(lang.text("widget.economic_calendar.no_history"))
+        let mode = if !history.is_empty() {
+            HistorySectionMode::HasHistory
+        } else if detail_loading {
+            HistorySectionMode::Loading
+        } else if detail_failed {
+            HistorySectionMode::Failed
         } else {
-            None
+            HistorySectionMode::Empty
         };
-        if let Some(msg) = status_msg {
-            let _ = window.set_layout_style(
-                self.chart_status_node,
-                ls().absolute()
-                    .inset_xy(px(8.0), px(CHART_HEIGHT_PX * 0.44))
-                    .width_percent(0.92),
-            );
-            let _ = window.set_text(self.chart_status_node, msg);
-        } else {
-            let _ = window.set_layout_style(self.chart_status_node, ls().display_none());
-        }
 
-        self.sync_past_table(window, theme, history, event.raw.polarity);
+        let chart_rebuilt = if mode == HistorySectionMode::HasHistory {
+            if self.last_history_mode != Some(HistorySectionMode::HasHistory) {
+                let _ = window.set_layout_style(self.detail_status_node, ls().display_none());
+                let _ = window.set_layout_style(
+                    self.chart_card,
+                    col_w(theme.spacing.xs.0).padding(LogicalEdges::all(theme.spacing.sm)),
+                );
+                let _ = window.set_layout_style(
+                    self.past_card,
+                    col_w(theme.spacing.xs.0).padding(LogicalEdges::all(theme.spacing.sm)),
+                );
+            }
+
+            let measured_geom = window.node_geometry(self.plot_box);
+            let plot_w = measured_geom
+                .map(|g| g.world_rect.size.width.value())
+                .filter(|&w| w.is_finite() && w > 24.0)
+                .unwrap_or(self.plot_width_hint);
+            let plot_h = measured_geom
+                .map(|g| g.world_rect.size.height.value())
+                .filter(|&h| h.is_finite() && h > 24.0)
+                .unwrap_or(CHART_HEIGHT_PX);
+
+            let rebuilt = self.chart_geom.rebuild_if_needed(
+                history,
+                period,
+                event.raw.polarity,
+                plot_w,
+                plot_h,
+                theme,
+            );
+            if rebuilt {
+                crate::view::bump_chart_base_rebuild();
+                self.hovered_point_idx = None;
+                window.set_chart(self.base_chart_node, self.chart_geom.base_content.clone());
+                window.set_chart(self.crosshair_chart_node, ChartContent::default());
+                self.chart_hover.hide(window, theme);
+                self.sync_chart_ticks(window, theme);
+            }
+
+            self.sync_past_table(window, theme, history, event.raw.polarity);
+            rebuilt
+        } else {
+            if self.last_history_mode != Some(mode) {
+                let _ = window.set_layout_style(self.chart_card, ls().display_none());
+                let _ = window.set_layout_style(self.past_card, ls().display_none());
+                self.chart_geom.clear();
+                self.hovered_point_idx = None;
+                window.set_chart(self.base_chart_node, ChartContent::default());
+                window.set_chart(self.crosshair_chart_node, ChartContent::default());
+                self.chart_hover.hide(window, theme);
+            }
+            match mode {
+                HistorySectionMode::Loading | HistorySectionMode::Failed => {
+                    let msg = if mode == HistorySectionMode::Loading {
+                        lang.text("widget.economic_calendar.loading_detail")
+                    } else {
+                        lang.text("widget.economic_calendar.detail_unavailable")
+                    };
+                    if self.last_history_mode != Some(mode) {
+                        let _ = window
+                            .set_layout_style(self.detail_status_node, ls().width_percent(1.0));
+                    }
+                    if self.last_detail_status_text != msg {
+                        self.last_detail_status_text = msg.clone();
+                        let _ = window.set_text(self.detail_status_node, msg);
+                    }
+                }
+                HistorySectionMode::Empty => {
+                    if self.last_history_mode != Some(HistorySectionMode::Empty) {
+                        let _ =
+                            window.set_layout_style(self.detail_status_node, ls().display_none());
+                        if !self.last_detail_status_text.is_empty() {
+                            self.last_detail_status_text = SmolStr::new_static("");
+                            let _ =
+                                window.set_text(self.detail_status_node, SmolStr::new_static(""));
+                        }
+                    }
+                }
+                HistorySectionMode::HasHistory => {}
+            }
+            false
+        };
+        self.last_history_mode = Some(mode);
 
         let desc_text = detail
             .and_then(|d| d.description.as_ref())
@@ -1564,6 +1615,21 @@ impl InspectorBodyDom {
         window.set_text_color(self.desc_body_node, p.text_secondary);
         window.set_text_color(self.source_label_node, p.text_muted);
         window.set_text_color(self.source_name_node, p.text_primary);
+        window.set_text_color(self.detail_status_node, p.text_muted);
+        if let Some(mode) = self.last_history_mode
+            && matches!(
+                mode,
+                HistorySectionMode::Loading | HistorySectionMode::Failed
+            )
+        {
+            let msg = if mode == HistorySectionMode::Loading {
+                lang.text("widget.economic_calendar.loading_detail")
+            } else {
+                lang.text("widget.economic_calendar.detail_unavailable")
+            };
+            self.last_detail_status_text = msg.clone();
+            let _ = window.set_text(self.detail_status_node, msg);
+        }
 
         let pin_tip = if self.pin_btn.active() {
             lang.text("widget.economic_calendar.unpin_event")
@@ -1734,6 +1800,18 @@ impl InspectorBodyDom {
 
     pub const fn chart_geom(&self) -> &CachedChartGeometry {
         &self.chart_geom
+    }
+
+    pub const fn chart_card_node(&self) -> NodeId {
+        self.chart_card
+    }
+
+    pub const fn past_card_node(&self) -> NodeId {
+        self.past_card
+    }
+
+    pub const fn detail_status_node(&self) -> NodeId {
+        self.detail_status_node
     }
 
     fn sync_chart_ticks(&mut self, window: &mut Window, _theme: &Theme) {

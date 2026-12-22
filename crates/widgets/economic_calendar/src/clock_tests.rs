@@ -84,7 +84,7 @@ fn timezone_offset_shifts_dates_across_midnight_and_preserves_all_day() {
 }
 
 #[test]
-fn preset_ranges_and_shift_range_cover_expected_days() {
+fn preset_ranges_cover_expected_days() {
     let wednesday = CalendarDate {
         year: 2026,
         month: 1,
@@ -156,8 +156,145 @@ fn preset_ranges_and_shift_range_cover_expected_days() {
             }
         )
     );
-    assert_eq!(shift_range(this_week.0, this_week.1, true), next_week);
-    assert_eq!(shift_range(next_week.0, next_week.1, false), this_week);
+    assert_eq!(
+        resolve_preset_range(
+            DateRangePreset::NextMonth,
+            CalendarDate {
+                year: 2026,
+                month: 12,
+                day: 15,
+            }
+        ),
+        (
+            CalendarDate {
+                year: 2027,
+                month: 1,
+                day: 1,
+            },
+            CalendarDate {
+                year: 2027,
+                month: 1,
+                day: 31,
+            }
+        )
+    );
+    assert_eq!(
+        resolve_preset_range(
+            DateRangePreset::NextMonth,
+            CalendarDate {
+                year: 2028,
+                month: 1,
+                day: 31,
+            }
+        ),
+        (
+            CalendarDate {
+                year: 2028,
+                month: 2,
+                day: 1,
+            },
+            CalendarDate {
+                year: 2028,
+                month: 2,
+                day: 29,
+            }
+        )
+    );
+    assert_eq!(
+        resolve_preset_range(
+            DateRangePreset::NextMonth,
+            CalendarDate {
+                year: 2026,
+                month: 1,
+                day: 31,
+            }
+        ),
+        (
+            CalendarDate {
+                year: 2026,
+                month: 2,
+                day: 1,
+            },
+            CalendarDate {
+                year: 2026,
+                month: 2,
+                day: 28,
+            }
+        )
+    );
+    assert_eq!(
+        resolve_preset_range(
+            DateRangePreset::NextMonth,
+            CalendarDate {
+                year: 2026,
+                month: 3,
+                day: 31,
+            }
+        ),
+        (
+            CalendarDate {
+                year: 2026,
+                month: 4,
+                day: 1,
+            },
+            CalendarDate {
+                year: 2026,
+                month: 4,
+                day: 30,
+            }
+        )
+    );
+    assert_eq!(
+        resolve_preset_range(
+            DateRangePreset::NextMonth,
+            CalendarDate {
+                year: 2026,
+                month: 4,
+                day: 15,
+            }
+        ),
+        (
+            CalendarDate {
+                year: 2026,
+                month: 5,
+                day: 1,
+            },
+            CalendarDate {
+                year: 2026,
+                month: 5,
+                day: 31,
+            }
+        )
+    );
+    assert_eq!(
+        resolve_preset_range(
+            DateRangePreset::NextMonth,
+            CalendarDate {
+                year: 2100,
+                month: 12,
+                day: 1,
+            }
+        ),
+        (MAX_CALENDAR_DATE, MAX_CALENDAR_DATE)
+    );
+    assert_eq!(
+        resolve_preset_range(
+            DateRangePreset::NextMonth,
+            CalendarDate {
+                year: 2100,
+                month: 11,
+                day: 15,
+            }
+        ),
+        (
+            CalendarDate {
+                year: 2100,
+                month: 12,
+                day: 1,
+            },
+            MAX_CALENDAR_DATE
+        )
+    );
 }
 
 #[test]
@@ -188,7 +325,7 @@ proptest! {
     #[test]
     fn prop_preset_ranges_are_always_valid_and_ordered(
         epoch_days in 0_i64..45_000,
-        preset_idx in 0_usize..5
+        preset_idx in 0_usize..6
     ) {
         let base = add_days_clamped(MIN_CALENDAR_DATE, epoch_days);
         let preset = DateRangePreset::ALL[preset_idx];

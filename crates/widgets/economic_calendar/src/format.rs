@@ -163,6 +163,60 @@ pub fn format_utc_hhmm(seconds_of_day: Option<u32>, translate: &Translate) -> Sm
     }
 }
 
+pub fn format_utc_datetime(
+    date: CalendarDate,
+    seconds_of_day: Option<u32>,
+    translate: &Translate,
+) -> SmolStr {
+    match seconds_of_day {
+        Some(secs) if secs < 86_400 => format_smolstr!(
+            "{} {}",
+            format_calendar_date(date),
+            format_utc_hhmm(Some(secs), translate)
+        ),
+        _ => format_smolstr!(
+            "{} {}",
+            format_calendar_date(date),
+            translate.text("widget.economic_calendar.all_day")
+        ),
+    }
+}
+
+pub fn format_local_datetime(
+    date: CalendarDate,
+    seconds_of_day: Option<u32>,
+    zone: UtcOffset,
+    translate: &Translate,
+) -> SmolStr {
+    let (local_d, local_hm) = local_date_and_hhmm(date, seconds_of_day, zone);
+    match local_hm {
+        Some((h, m)) => format_smolstr!(
+            "{} {} {}",
+            format_calendar_date(local_d),
+            format_hhmm(Some((h, m)), translate),
+            format_timezone_label(zone)
+        ),
+        None => format_smolstr!(
+            "{} {}",
+            format_calendar_date(local_d),
+            format_hhmm(None, translate)
+        ),
+    }
+}
+
+pub fn format_custom_date_range(
+    from: CalendarDate,
+    to: CalendarDate,
+    translate: &Translate,
+) -> SmolStr {
+    t!(
+        translate,
+        "widget.economic_calendar.date_range_to",
+        from = format_calendar_date(from),
+        to = format_calendar_date(to)
+    )
+}
+
 pub fn format_timezone_label(zone: UtcOffset) -> SmolStr {
     let total_secs = zone.whole_seconds();
     if total_secs == 0 {

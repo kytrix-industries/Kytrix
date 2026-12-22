@@ -1023,6 +1023,7 @@ pub struct MotionTable {
     slots: Vec<GpuMotionSlot>,
     meta: Vec<SlotMeta>,
     affine_animated: Vec<bool>,
+    affine_group: Vec<u32>,
     node_slots: AHashMap<NodeId, (u32, u32, u32)>,
     generation: u64,
 }
@@ -1039,6 +1040,7 @@ impl MotionTable {
             slots: vec![GpuMotionSlot::IDENTITY],
             meta: vec![SlotMeta::ROOT],
             affine_animated: vec![false],
+            affine_group: vec![0],
             node_slots: AHashMap::new(),
             generation: 1,
         }
@@ -1048,8 +1050,10 @@ impl MotionTable {
         self.slots.truncate(1);
         self.meta.truncate(1);
         self.affine_animated.truncate(1);
+        self.affine_group.truncate(1);
         self.slots[0] = GpuMotionSlot::IDENTITY;
         self.affine_animated[0] = false;
+        self.affine_group[0] = 0;
         self.node_slots.clear();
         self.generation = self.generation.wrapping_add(1);
     }
@@ -1066,8 +1070,9 @@ impl MotionTable {
                     m.parent_slot,
                     m.affine_animated,
                     self.affine_animated[id as usize],
+                    self.affine_group[id as usize],
                     self.slots[id as usize],
-                ) = (None, 0, false, false, GpuMotionSlot::IDENTITY);
+                ) = (None, 0, false, false, 0, GpuMotionSlot::IDENTITY);
             }
         }
     }
@@ -1132,6 +1137,7 @@ impl MotionTable {
             0
         };
         let eff_affine = affine_animated || self.meta[vp as usize].affine_animated;
+        let own_affine = affine_animated || !static_tf.is_identity();
         let comp = self.compose_local(vp, snap, pivot, dpr, static_tf);
         let own_m = SlotMeta {
             node: Some(node),
@@ -1156,19 +1162,27 @@ impl MotionTable {
                     self.meta.extend_from_slice(&[own_m, own_m, own_m]);
                     self.affine_animated
                         .extend_from_slice(&[eff_affine, eff_affine, eff_affine]);
+                    self.affine_group.extend_from_slice(&[0, 0, 0]);
                     self.node_slots.insert(node, (o, i, l));
                     (o, i, l)
                 }
+            };
+            let grp = if own_affine {
+                l
+            } else {
+                self.affine_group[vp as usize]
             };
             (
                 self.slots[l as usize],
                 self.meta[l as usize],
                 self.affine_animated[l as usize],
-            ) = (comp, own_m, eff_affine);
+                self.affine_group[l as usize],
+            ) = (comp, own_m, eff_affine, grp);
             (
                 self.slots[o as usize],
                 self.meta[o as usize],
                 self.affine_animated[o as usize],
+                self.affine_group[o as usize],
             ) = (
                 comp.without_opacity(),
                 SlotMeta {
@@ -1184,11 +1198,13 @@ impl MotionTable {
                     extra_rect: None,
                 },
                 eff_affine,
+                grp,
             );
             (
                 self.slots[i as usize],
                 self.meta[i as usize],
                 self.affine_animated[i as usize],
+                self.affine_group[i as usize],
             ) = (
                 comp.without_opacity_and_overrides(),
                 SlotMeta {
@@ -1204,6 +1220,7 @@ impl MotionTable {
                     extra_rect: None,
                 },
                 eff_affine,
+                grp,
             );
             self.generation = self.generation.wrapping_add(1);
             return (o, i, l);
@@ -1216,19 +1233,27 @@ impl MotionTable {
                 self.meta.extend_from_slice(&[own_m, own_m]);
                 self.affine_animated
                     .extend_from_slice(&[eff_affine, eff_affine]);
+                self.affine_group.extend_from_slice(&[0, 0]);
                 self.node_slots.insert(node, (o, o + 1, 0));
                 (o, o + 1)
             }
+        };
+        let grp = if own_affine {
+            o
+        } else {
+            self.affine_group[vp as usize]
         };
         (
             self.slots[o as usize],
             self.meta[o as usize],
             self.affine_animated[o as usize],
-        ) = (comp, own_m, eff_affine);
+            self.affine_group[o as usize],
+        ) = (comp, own_m, eff_affine, grp);
         (
             self.slots[i as usize],
             self.meta[i as usize],
             self.affine_animated[i as usize],
+            self.affine_group[i as usize],
         ) = (
             comp.without_paint_overrides(),
             SlotMeta {
@@ -1244,6 +1269,7 @@ impl MotionTable {
                 extra_rect: None,
             },
             eff_affine,
+            grp,
         );
         self.generation = self.generation.wrapping_add(1);
         (o, i, 0)
@@ -1553,6 +1579,9 @@ impl MotionTable {
     }
     pub(crate) fn affine_animated_flags(&self) -> &[bool] {
         &self.affine_animated
+    }
+    pub(crate) fn affine_group_ids(&self) -> &[u32] {
+        &self.affine_group
     }
     pub fn get(&self, id: u32) -> GpuMotionSlot {
         self.slots

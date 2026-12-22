@@ -23,10 +23,13 @@ use crate::{
 
 const MAIN_PLOT_RATIO: f32 = 0.65;
 const SUBPLOT_GAP_PX: f32 = 10.0;
-const PLOT_PAD_TOP_PX: f32 = 6.0;
-const PLOT_PAD_BOTTOM_PX: f32 = 4.0;
-const PLOT_PAD_LEFT_PX: f32 = 8.0;
-const PLOT_PAD_RIGHT_PX: f32 = 8.0;
+pub const PLOT_PAD_TOP_PX: f32 = 16.0;
+pub const PLOT_PAD_BOTTOM_PX: f32 = 6.0;
+pub const PLOT_PAD_LEFT_PX: f32 = 16.0;
+pub const PLOT_PAD_RIGHT_PX: f32 = 16.0;
+pub const HOVER_TIP_RADIUS_PX: f32 = 4.5;
+pub const HOVER_GLOW_INNER_SIGMA: f32 = 2.2;
+pub const HOVER_GLOW_OUTER_SIGMA: f32 = 5.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChartPointGeom {
@@ -451,19 +454,19 @@ impl CachedChartGeometry {
         if let Some(ay) = pt.actual_y {
             let col = outcome_color(pt.outcome, theme, p.chart_series[0]);
             let tip = LogicalPoint::new(px(pt.x), px(ay));
-            discs.push(DiscInstance::new(tip, 4.6, col));
+            discs.push(DiscInstance::new(tip, HOVER_TIP_RADIUS_PX, col));
             let g = p.glow;
             overlay.push_active_glow(ActiveBarGlow {
                 shape: ActiveBarGlowShape::SegmentTip {
                     tip,
-                    tip_radius: 4.6,
+                    tip_radius: HOVER_TIP_RADIUS_PX,
                     stroke_width: 1.75,
                     seg1_start: None,
                     seg2_start: None,
                 },
                 color: col,
-                inner_sigma: g.active_tip_inner_sigma,
-                outer_sigma: g.active_tip_outer_sigma,
+                inner_sigma: HOVER_GLOW_INNER_SIGMA,
+                outer_sigma: HOVER_GLOW_OUTER_SIGMA,
                 inner_alpha: g.active_tip_inner_alpha,
                 outer_alpha: g.active_tip_outer_alpha,
             });

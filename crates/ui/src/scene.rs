@@ -262,6 +262,7 @@ impl DisplayList {
             items: &self.items,
             motion_slots: motion.slots(),
             motion_affine_animated: motion.affine_animated_flags(),
+            motion_affine_groups: motion.affine_group_ids(),
             motion_generation: motion.generation(),
         }
     }

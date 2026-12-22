@@ -649,3 +649,146 @@ fn wake_deadline_combines_caret_blink_and_tooltip_dwell() {
             .is_none()
     );
 }
+
+#[test]
+fn motion_table_affine_group_inherits_for_non_affine_children_and_resets_cleanly() {
+    let mut app = App::new();
+    let wid = app.create_window(
+        "affine-group",
+        LogicalSize::new(px(400.0), px(300.0)),
+        ScaleFactor::ONE,
+    );
+    let (rows_layer, row_a, row_b, layer_child, own_affine_child, static_tf_child) = {
+        let w = app.window_mut(wid).unwrap();
+        let r = w.root();
+        let rows_layer = w
+            .create_box(r, LayoutStyle::default(), VisualStyle::default())
+            .unwrap();
+        let row_a = w
+            .create_box(rows_layer, LayoutStyle::default(), VisualStyle::default())
+            .unwrap();
+        let row_b = w
+            .create_box(rows_layer, LayoutStyle::default(), VisualStyle::default())
+            .unwrap();
+        let layer_child = w
+            .create_box(rows_layer, LayoutStyle::default(), VisualStyle::default())
+            .unwrap();
+        let own_affine_child = w
+            .create_box(rows_layer, LayoutStyle::default(), VisualStyle::default())
+            .unwrap();
+        let static_tf_child = w
+            .create_box(rows_layer, LayoutStyle::default(), VisualStyle::default())
+            .unwrap();
+        (
+            rows_layer,
+            row_a,
+            row_b,
+            layer_child,
+            own_affine_child,
+            static_tf_child,
+        )
+    };
+
+    let mut mt = MotionTable::new();
+    assert_eq!(mt.affine_group_ids(), &[0]);
+
+    let (o_layer, i_layer, _) = mt.bind_node_full(
+        rows_layer,
+        0,
+        Vec2::ZERO,
+        1.0,
+        Default::default(),
+        true,
+        [0.0, 0.0, 400.0, 300.0],
+        Affine2D::IDENTITY,
+        false,
+    );
+    let (o_row_a, i_row_a, _) = mt.bind_node_full(
+        row_a,
+        i_layer,
+        Vec2::ZERO,
+        1.0,
+        Default::default(),
+        false,
+        [0.0, 0.0, 400.0, 28.0],
+        Affine2D::IDENTITY,
+        false,
+    );
+    let (o_row_b, i_row_b, _) = mt.bind_node_full(
+        row_b,
+        i_layer,
+        Vec2::ZERO,
+        1.0,
+        Default::default(),
+        false,
+        [0.0, 28.0, 400.0, 28.0],
+        Affine2D::IDENTITY,
+        false,
+    );
+    let (o_lc, i_lc, l_lc) = mt.bind_node_full(
+        layer_child,
+        i_layer,
+        Vec2::ZERO,
+        1.0,
+        Default::default(),
+        false,
+        [0.0, 56.0, 400.0, 28.0],
+        Affine2D::IDENTITY,
+        true,
+    );
+    let (o_own, i_own, _) = mt.bind_node_full(
+        own_affine_child,
+        i_layer,
+        Vec2::ZERO,
+        1.0,
+        Default::default(),
+        true,
+        [0.0, 84.0, 400.0, 28.0],
+        Affine2D::IDENTITY,
+        false,
+    );
+    let (o_stf, i_stf, l_stf) = mt.bind_node_full(
+        static_tf_child,
+        i_layer,
+        Vec2::ZERO,
+        1.0,
+        Default::default(),
+        false,
+        [0.0, 112.0, 400.0, 28.0],
+        Affine2D::translate(4.0, 0.0),
+        true,
+    );
+
+    let groups = mt.affine_group_ids();
+    assert_eq!(groups[0], 0);
+    assert_eq!(groups[o_layer as usize], o_layer);
+    assert_eq!(groups[i_layer as usize], o_layer);
+    assert_eq!(groups[o_row_a as usize], o_layer);
+    assert_eq!(groups[i_row_a as usize], o_layer);
+    assert_eq!(groups[o_row_b as usize], o_layer);
+    assert_eq!(groups[i_row_b as usize], o_layer);
+    assert!(mt.is_affine_animated(o_row_a));
+    assert!(mt.is_affine_animated(o_row_b));
+    assert_eq!(groups[l_lc as usize], o_layer);
+    assert_eq!(groups[o_lc as usize], o_layer);
+    assert_eq!(groups[i_lc as usize], o_layer);
+    assert_eq!(groups[o_own as usize], o_own);
+    assert_eq!(groups[i_own as usize], o_own);
+    assert_eq!(groups[l_stf as usize], l_stf);
+    assert_eq!(groups[o_stf as usize], l_stf);
+    assert_eq!(groups[i_stf as usize], l_stf);
+
+    let dl = DisplayList::new();
+    let pkt = dl.to_frame_packet(&mt);
+    assert_eq!(pkt.motion_affine_groups, groups);
+    assert_eq!(pkt.motion_affine_group(o_row_a), o_layer);
+    assert_eq!(pkt.motion_affine_group(o_row_b), o_layer);
+    assert_eq!(pkt.motion_affine_group(o_own), o_own);
+
+    mt.remove_node(row_a);
+    assert_eq!(mt.affine_group_ids()[o_row_a as usize], 0);
+    assert_eq!(mt.affine_group_ids()[i_row_a as usize], 0);
+
+    mt.clear();
+    assert_eq!(mt.affine_group_ids(), &[0]);
+}

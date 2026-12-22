@@ -792,6 +792,7 @@ widget:
     title: Empty Pane
   economic_calendar:
     actual: Actual
+    alert_methods: Methods
     alert_scope: Alert scope
     alerts: Alerts
     all: ALL
@@ -877,6 +878,7 @@ widget:
     date: Date
     date_placeholder: YYYY-MM-DD
     date_range: Date range
+    date_range_to: '%{from} To %{to}'
     day_header_count: '%{date} (%{count})'
     day_label: '%{weekday}, %{month} %{day}, %{year}'
     description: Description
@@ -894,7 +896,6 @@ widget:
     forecast: Forecast
     from: From
     g7: G7
-    high_importance: High
     historical_range: Historical range
     importance: Importance
     importance_level:
@@ -928,10 +929,10 @@ widget:
       november: November
       october: October
       september: September
-    next_period: Next period
-    next_up: NEXT
+    next_month: Next month
+    next_up_major: Next major
+    next_up_pinned: Next pinned
     next_week: Next week
-    no_history: No historical series available
     no_upcoming: No upcoming events
     now: NOW
     on_release: Alert on release
@@ -944,7 +945,6 @@ widget:
     period_all: All
     pin_event: Pin
     pinned_only: Pinned
-    prev_period: Previous period
     previous: Previous
     reference: Period
     refresh: Refresh

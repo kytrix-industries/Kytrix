@@ -32,3 +32,5 @@ mod format_tests;
 mod service_tests;
 #[cfg(test)]
 mod sound_tests;
+#[cfg(test)]
+mod view_tests;

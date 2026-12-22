@@ -137,6 +137,31 @@ fn serde_round_trip_excludes_warm_fields_and_counts_filters() {
 }
 
 #[test]
+fn date_range_preset_includes_next_month_and_roundtrips() {
+    assert_eq!(DateRangePreset::ALL.len(), 6);
+    assert_eq!(DateRangePreset::ALL[5], DateRangePreset::NextMonth);
+    assert_eq!(
+        DateRangePreset::NextMonth.label_key(),
+        "widget.economic_calendar.next_month"
+    );
+
+    let encoded = serde_json::to_string(&DateRangePreset::NextMonth).expect("serialize");
+    assert_eq!(encoded, "\"next_month\"");
+    let decoded: DateRangePreset = serde_json::from_str(&encoded).expect("deserialize");
+    assert_eq!(decoded, DateRangePreset::NextMonth);
+
+    let cfg = EconomicCalendarConfig {
+        date_preset: DateRangePreset::NextMonth,
+        ..EconomicCalendarConfig::default()
+    };
+    let versioned = VersionedWidgetConfig::encode(&cfg).expect("encode");
+    let cfg_back = versioned
+        .decode::<EconomicCalendarConfig>()
+        .expect("decode");
+    assert_eq!(cfg_back.date_preset, DateRangePreset::NextMonth);
+}
+
+#[test]
 fn warm_normalizes_splitter_scroll_and_invalid_ranges() {
     let mut warm = CalendarWarm {
         account_id: SmolStr::new_static("acc"),

@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use audio::hub::AudioHub;
-use kytrix_model::domains::{CalendarImportance, EconomicCalendarSnapshot};
+use kytrix_model::domains::{CalendarCategory, CalendarImportance, EconomicCalendarSnapshot};
 use ui::{
     event::{InputKind, KeyCode, Modifiers},
     math::{LogicalPoint, px},
@@ -14,7 +14,7 @@ use widget_economic_calendar::{
     clock::{ManualCalendarClock, add_days_clamped},
     config::EconomicCalendarConfig,
     sound::CUE_CALENDAR_LIVE_RELEASE,
-    view::ListWidthTier,
+    view::{HeaderLayoutTier, ListWidthTier},
     widget::EconomicCalendarWidget,
 };
 
@@ -156,7 +156,7 @@ fn cal_1hz_countdown_zero_node_churn() {
     }
     let counters = EconomicCalendarWidget::render_counters();
     assert_eq!(max_delta, 0);
-    assert_eq!(counters.toolbar_rebuilds, 0);
+    assert_eq!(counters.header_rebuilds, 0);
     assert_eq!(counters.slot_pool_rebuilds, 0);
 }
 
@@ -540,10 +540,10 @@ fn cal_hover_card_row_sweep_zero_churn() {
 }
 
 #[test]
-fn cal_filter_toggle_zero_toolbar_rebuild() {
+fn cal_filter_toggle_zero_header_rebuild() {
     let (mut h, _, _, _) = build_4k_harness((1000.0, 700.0));
     EconomicCalendarWidget::reset_render_counters();
-    let toolbar_id = widget_ref(&h).view().toolbar_node();
+    let header_slot_id = widget_ref(&h).view().header_slot_node();
     let search_text_node = widget_ref(&h).view().search_input().text_node();
     h.click_node(search_text_node);
     h.pump_frames(4, 16.6);
@@ -552,24 +552,28 @@ fn cal_filter_toggle_zero_toolbar_rebuild() {
     h.type_text("cpi");
     h.pump_frames(6, 16.6);
     assert_eq!(h.window().focused_node(), Some(search_text_node));
-    assert_eq!(widget_ref(&h).view().toolbar_node(), toolbar_id);
+    assert_eq!(widget_ref(&h).view().header_slot_node(), header_slot_id);
 
-    let high_btn = widget_ref(&h).view().high_btn_node();
-    let pinned_btn = widget_ref(&h).view().pinned_btn_node();
-    h.click_node(high_btn);
+    let filter_btn = widget_ref(&h).view().filter_btn_node();
+    h.click_node(filter_btn);
+    h.pump_until_idle(40);
+    let switches = widget_ref(&h)
+        .view()
+        .filter_importance_switches()
+        .expect("switches");
+    h.click_node(switches[1].1);
     h.pump_frames(4, 16.6);
-    h.click_node(pinned_btn);
+    h.click_node(switches[2].1);
     h.pump_frames(4, 16.6);
-    h.click_node(pinned_btn);
+    h.click_node(switches[2].1);
     h.pump_frames(4, 16.6);
-    h.click_node(high_btn);
+    h.click_node(switches[1].1);
     h.pump_frames(4, 16.6);
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(20);
 
-    assert_eq!(
-        EconomicCalendarWidget::render_counters().toolbar_rebuilds,
-        0
-    );
-    assert_eq!(widget_ref(&h).view().toolbar_node(), toolbar_id);
+    assert_eq!(EconomicCalendarWidget::render_counters().header_rebuilds, 0);
+    assert_eq!(widget_ref(&h).view().header_slot_node(), header_slot_id);
 }
 
 #[test]
@@ -1383,6 +1387,232 @@ fn cal_modal_chart_crosshair_scrub_zero_layout_zero_dom_growth() {
     assert_eq!(max_delta, 0);
     assert_eq!(
         EconomicCalendarWidget::render_counters().chart_base_rebuilds,
+        0
+    );
+}
+
+#[test]
+fn cal_hover_card_wrap_sweep_zero_node_churn_and_zero_overlap() {
+    EconomicCalendarWidget::reset_render_counters();
+    let today = default_today();
+    let now = default_now_ms(today);
+    let (ws, we) = week_bounds(today);
+    let events: Vec<_> = (0..12usize)
+        .map(|i| {
+            let title = if i % 2 == 0 {
+                format!("US CPI #{i}")
+            } else {
+                format!(
+                    "Eurozone Harmonised Index of Consumer Prices Flash Core Estimate Excluding Food Energy and Tobacco YoY #{i}"
+                )
+            };
+            let cat = if i % 2 == 0 {
+                CalendarCategory::Inflation
+            } else {
+                CalendarCategory::Unspecified
+            };
+            EventBuilder::new(&format!("ev_wrap_{i}"), today, Some(12 * 3_600 + 300 + (i as u32) * 60), &title)
+                .category(cat)
+                .build()
+        })
+        .collect();
+    let hub = setup_hub(Some(EconomicCalendarSnapshot {
+        window_start: ws,
+        window_end: we,
+        events,
+        updated_at_ms: now,
+    }));
+    let clock = Arc::new(ManualCalendarClock::new(now));
+    let sound = make_test_audio_hub();
+    let mut h = make_calendar_harness(
+        hub,
+        clock,
+        sound,
+        EconomicCalendarConfig::default(),
+        (1000.0, 680.0),
+        Some("acct_1"),
+    );
+    wait_until_loaded(&mut h);
+
+    let first_slot = first_visible_event_slot(&h);
+    let (fx, fy) = slot_visual_center(&h, first_slot);
+    h.hover(fx, fy);
+    h.pump_until_idle(20);
+    assert_no_visible_text_overlap(h.window());
+
+    EconomicCalendarWidget::reset_render_counters();
+    let base_nodes = h.dom_nodes().len();
+    let mut max_delta = 0usize;
+
+    for i in 0..12usize {
+        let eid = format!("ev_wrap_{i}");
+        let slot = find_slot_for_event(&h, &eid).expect("wrap slot");
+        let (sx, sy) = slot_visual_center(&h, slot);
+        h.hover(sx, sy);
+        h.pump_until_idle(20);
+        max_delta = max_delta.max(h.dom_nodes().len().abs_diff(base_nodes));
+        assert_no_visible_text_overlap(h.window());
+    }
+
+    assert_eq!(max_delta, 0);
+    assert_eq!(
+        EconomicCalendarWidget::render_counters().hover_card_rebuilds,
+        0
+    );
+}
+
+#[test]
+fn cal_header_staged_collapse_zero_node_churn_and_zero_overlap() {
+    let (mut h, _, _, _) = build_4k_harness((1080.0, 700.0));
+    EconomicCalendarWidget::reset_render_counters();
+    let base_nodes = h.dom_nodes().len();
+    let header_slot_id = widget_ref(&h).view().header_slot_node();
+
+    let mut seen = [false; 4];
+    for &(w, expected_tier) in &[
+        (1080.0, HeaderLayoutTier::FullDateAndSearch),
+        (320.0, HeaderLayoutTier::IconDateAndSearch),
+        (240.0, HeaderLayoutTier::IconDateOnly),
+        (170.0, HeaderLayoutTier::RightClusterOnly),
+        (240.0, HeaderLayoutTier::IconDateOnly),
+        (320.0, HeaderLayoutTier::IconDateAndSearch),
+        (1080.0, HeaderLayoutTier::FullDateAndSearch),
+    ] {
+        h.resize(w, 700.0);
+        h.pump_until_idle(40);
+        let tier = widget_ref(&h).view().header_tier();
+        assert_eq!(tier, expected_tier, "width={w}");
+        match tier {
+            HeaderLayoutTier::FullDateAndSearch => seen[0] = true,
+            HeaderLayoutTier::IconDateAndSearch => seen[1] = true,
+            HeaderLayoutTier::IconDateOnly => seen[2] = true,
+            HeaderLayoutTier::RightClusterOnly => seen[3] = true,
+        }
+        assert_no_visible_text_overlap(h.window());
+        assert_eq!(widget_ref(&h).view().header_slot_node(), header_slot_id);
+        assert!(h.dom_nodes().len() <= base_nodes + 64);
+    }
+    assert_eq!(seen, [true, true, true, true]);
+    assert_eq!(h.dom_nodes().len(), base_nodes);
+    assert_eq!(EconomicCalendarWidget::render_counters().header_rebuilds, 0);
+}
+
+#[test]
+fn cal_1hz_countdown_zero_layout_with_pinned_and_major_next_up() {
+    EconomicCalendarWidget::reset_render_counters();
+    let today = default_today();
+    let now = default_now_ms(today);
+    let (ws, we) = week_bounds(today);
+    let events = vec![
+        EventBuilder::new(
+            "ev_pin_soon",
+            today,
+            Some(12 * 3_600 + 20),
+            "Pinned Soon Low",
+        )
+        .importance(CalendarImportance::Low)
+        .series(None)
+        .build(),
+        EventBuilder::new(
+            "ev_major_later",
+            today,
+            Some(12 * 3_600 + 900),
+            "Major Later High",
+        )
+        .importance(CalendarImportance::High)
+        .build(),
+    ];
+    let hub = setup_hub(Some(EconomicCalendarSnapshot {
+        window_start: ws,
+        window_end: we,
+        events,
+        updated_at_ms: now,
+    }));
+    let clock = Arc::new(ManualCalendarClock::new(now));
+    let sound = make_test_audio_hub();
+    let mut cfg = EconomicCalendarConfig::default();
+    cfg.toggle_pin("ev_pin_soon", None, now.as_i64() + 3_600_000, now.as_i64());
+    let mut h = make_calendar_harness(
+        hub,
+        Arc::clone(&clock),
+        sound,
+        cfg,
+        (1000.0, 680.0),
+        Some("acct_1"),
+    );
+    wait_until_loaded(&mut h);
+
+    let (prefix, _, _) = widget_ref(&h).view().next_up_child_nodes();
+    assert_eq!(h.window().text(prefix), Some("Next pinned"));
+
+    let mut layout_ticks = 0u64;
+    for _ in 0..10 {
+        clock.advance_ms(1_000);
+        let out = h.pump_frame(16.6);
+        if out.did_layout {
+            layout_ticks += 1;
+        }
+    }
+    assert_eq!(layout_ticks, 0);
+
+    clock.advance_ms(15_000);
+    h.pump_until_idle(20);
+    assert_eq!(h.window().text(prefix), Some("Next major"));
+
+    for _ in 0..10 {
+        clock.advance_ms(1_000);
+        let out = h.pump_frame(16.6);
+        if out.did_layout {
+            layout_ticks += 1;
+        }
+    }
+    assert_eq!(layout_ticks, 0);
+}
+
+#[test]
+fn cal_row_hover_zero_layout_and_bounded_draw_calls() {
+    let (mut h, _, _, _) = build_4k_harness((1000.0, 700.0));
+    let ev_slot = first_visible_event_slot(&h);
+    let root = widget_ref(&h)
+        .view()
+        .row_slot_root(ev_slot)
+        .expect("ev root");
+    let r = h.rect_of(root);
+    let (cx, cy) = slot_visual_center(&h, ev_slot);
+
+    h.hover(cx, cy);
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h).view().row_hover_card_root().is_some());
+
+    EconomicCalendarWidget::reset_render_counters();
+    let base_nodes = h.dom_nodes().len();
+    for step in 0..8usize {
+        let px_x = r.origin.x.value() + 40.0 + (step as f32) * 32.0;
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(px_x), px(cy)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = h.pump_frame(16.6);
+        assert!(!out.did_layout, "same-row hover move {step} caused layout");
+        let draw_calls = h.window().last_render_stats().draw_calls;
+        assert!(
+            draw_calls > 0 && draw_calls <= 40,
+            "row hover draw_calls={draw_calls} limit=40"
+        );
+    }
+
+    h.hover(4.0, 4.0);
+    h.pump_until_idle(40);
+    assert_eq!(h.dom_nodes().len(), base_nodes);
+    assert_eq!(
+        EconomicCalendarWidget::render_counters().slot_pool_rebuilds,
+        0
+    );
+    assert_eq!(
+        EconomicCalendarWidget::render_counters().hover_card_rebuilds,
         0
     );
 }

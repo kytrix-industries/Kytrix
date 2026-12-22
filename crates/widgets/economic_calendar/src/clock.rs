@@ -206,22 +206,31 @@ pub fn resolve_preset_range(
             let next_sunday = add_days_clamped(next_monday, 6);
             (next_monday, next_sunday)
         }
-    }
-}
-
-pub fn shift_range(
-    from: CalendarDate,
-    to: CalendarDate,
-    forward: bool,
-) -> (CalendarDate, CalendarDate) {
-    let span = from.days_until(to).unwrap_or(0).max(0) + 1;
-    let delta = if forward { span } else { -span };
-    let next_from = add_days_clamped(from, delta);
-    let next_to = add_days_clamped(to, delta);
-    if next_from <= next_to {
-        (next_from, next_to)
-    } else {
-        (from, to)
+        DateRangePreset::NextMonth => {
+            let (ny, nm) = if today.month == 12 {
+                (today.year.saturating_add(1), 1u8)
+            } else {
+                (today.year, today.month + 1)
+            };
+            let first = CalendarDate {
+                year: ny,
+                month: nm,
+                day: 1,
+            };
+            if !first.is_valid() || first > MAX_CALENDAR_DATE {
+                return (MAX_CALENDAR_DATE, MAX_CALENDAR_DATE);
+            }
+            let last_day = Month::try_from(nm)
+                .unwrap_or(Month::January)
+                .length(i32::from(ny));
+            let last = CalendarDate {
+                year: ny,
+                month: nm,
+                day: last_day,
+            }
+            .min(MAX_CALENDAR_DATE);
+            (first, last)
+        }
     }
 }
 
