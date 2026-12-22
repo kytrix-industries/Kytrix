@@ -57,7 +57,7 @@ Every text node in `crates/ui`, `crates/widget`, `crates/widgets/*`, and `crates
 
 ## 4. Strict `UI Sans` vs `Mono` Usage Rules
 
-1. **All UI Controls Use `UI Sans`**: `Button`, `IconButton`, `SegmentedControl`, `Select`, `Combobox`, `DropdownMenu`, `ContextMenu`, `TabBar`, `PaneTabStrip`, `Badge` (non-numeric labels), `Checkbox`, `RadioGroup`, `Switch`, `AlertBanner`, `Toast`, `Tooltip`, and `ModalShell` MUST use `Sans` (`ControlLabel`, `CompactLabel`, `Body`, `Meta`, `PanelTitle`, `SectionTitle`, `ModalTitle`).
+1. **All UI Controls Use `UI Sans`**: `Button`, `SegmentedControl`, `Select`, `Combobox`, `DropdownMenu`, `ContextMenu`, `TabBar`, `PaneTabStrip`, `Badge` (non-numeric labels), `Checkbox`, `RadioGroup`, `Switch`, `AlertBanner`, `Toast`, `Tooltip`, and `ModalShell` MUST use `Sans` (`ControlLabel`, `CompactLabel`, `Body`, `Meta`, `PanelTitle`, `SectionTitle`, `ModalTitle`).
 2. **When `Sans` Needs Digit Alignment**: `TextRole::DisplayStage` provides built-in `32.0px` `Sans` + `tabular_nums = true` for stage-level percentage overlays; for smaller `Sans` labels displaying a counter or percentage inside a button, badge, or status pill where column jitter must be avoided without switching to monospace glyphs, call `.tabular()` on the `Sans` `TextStyle`.
 3. **Strict `Mono` Reservation**: `FontFamilyRole::Mono` (`DisplayKpi`, `Numeric`, `NumericCompact`, `Code`) is reserved **exclusively** for:
    - Orderbook bids/asks/depths

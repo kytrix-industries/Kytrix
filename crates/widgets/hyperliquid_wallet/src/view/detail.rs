@@ -12,8 +12,8 @@ use ui::{
     color::Color,
     controls::{
         button::{
-            Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle, SegmentedControl,
-            SegmentedControlHandle, SegmentedOption,
+            Button, ButtonHandle, ButtonTone, SegmentedControl, SegmentedControlHandle,
+            SegmentedOption,
         },
         feedback::{Badge, BadgeHandle, BadgeTone},
         input::{SearchInput, SearchInputHandle},
@@ -97,11 +97,11 @@ pub struct DetailView {
     kpi_net_box: NodeId,
     kpi_net_lbl: NodeId,
     kpi_net_val: NodeId,
-    copy_btn: IconButtonHandle,
-    explorer_btn: IconButtonHandle,
-    refresh_btn: IconButtonHandle,
-    edit_btn: IconButtonHandle,
-    privacy_btn: IconButtonHandle,
+    copy_btn: ButtonHandle,
+    explorer_btn: ButtonHandle,
+    refresh_btn: ButtonHandle,
+    edit_btn: ButtonHandle,
+    privacy_btn: ButtonHandle,
     bound_addr_ref: Rc<RefCell<Option<EvmAddress>>>,
     explorer_ref: Rc<Cell<ExplorerProvider>>,
 
@@ -335,7 +335,7 @@ impl DetailView {
         let addr_copy = Rc::clone(&bound_addr_ref);
         let q = Rc::clone(&actions);
         let d = dispatcher.clone();
-        let copy_btn = IconButton::new(
+        let copy_btn = Button::icon(
             IconName::Copy,
             lang.text("widget.hyperliquid_wallet.copy_address"),
         )
@@ -357,7 +357,7 @@ impl DetailView {
             "widget.hyperliquid_wallet.open_in_explorer",
             explorer = lang.text(config.explorer.label_key())
         );
-        let explorer_btn = IconButton::new(IconName::ExternalLink, explorer_label)
+        let explorer_btn = Button::icon(IconName::ExternalLink, explorer_label)
             .tone(ButtonTone::Ghost)
             .size(ControlSize::Xs)
             .mount_with(ctx, actions_row, move || {
@@ -374,7 +374,7 @@ impl DetailView {
         let addr_ref = Rc::clone(&bound_addr_ref);
         let q = Rc::clone(&actions);
         let d = dispatcher.clone();
-        let refresh_btn = IconButton::new(
+        let refresh_btn = Button::icon(
             IconName::Refresh,
             lang.text("widget.hyperliquid_wallet.refresh"),
         )
@@ -390,7 +390,7 @@ impl DetailView {
         let addr_edit = Rc::clone(&bound_addr_ref);
         let q = Rc::clone(&actions);
         let d = dispatcher.clone();
-        let edit_btn = IconButton::new(
+        let edit_btn = Button::icon(
             IconName::PencilSimpleLine,
             lang.text("widget.hyperliquid_wallet.edit_wallet"),
         )
@@ -405,7 +405,7 @@ impl DetailView {
 
         let q = Rc::clone(&actions);
         let d = dispatcher.clone();
-        let privacy_btn = IconButton::new(
+        let privacy_btn = Button::icon(
             IconName::Eye,
             lang.text("widget.hyperliquid_wallet.privacy_hide"),
         )

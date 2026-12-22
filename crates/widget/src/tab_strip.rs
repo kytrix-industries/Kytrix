@@ -8,9 +8,7 @@ use ui::{
     chart::{ChartContent, ChartLayer, DiscInstance},
     color::Color,
     controls::{
-        button::{
-            IconButton, IconButtonHandle, IconButtonStyle, IconTintColors, icon_tint_state_style,
-        },
+        button::{Button, ButtonHandle, ButtonStyle, ButtonTintColors, button_tint_state_style},
         tabs::{
             animate_underline_tab_indicator, underline_tab_container_layout,
             underline_tab_indicator_layout, underline_tab_indicator_visual,
@@ -213,7 +211,7 @@ pub struct PaneTabStrip {
     strip_root: NodeId,
     scroll_box: NodeId,
     tabs_row: NodeId,
-    add_btn: IconButtonHandle,
+    add_btn: ButtonHandle,
     reorder_indicator: NodeId,
     slots: Vec<TabSlotDom>,
     last_config: PaneTabStripConfig,
@@ -336,7 +334,7 @@ impl PaneTabStrip {
             }
         });
         if !config.show_add_button {
-            ctx.set_layout_style(add_btn.button(), LayoutStyle::default().display_none());
+            ctx.set_layout_style(add_btn.root(), LayoutStyle::default().display_none());
         }
 
         Self {
@@ -364,7 +362,7 @@ impl PaneTabStrip {
     }
 
     pub const fn add_button_node(&self) -> NodeId {
-        self.add_btn.button()
+        self.add_btn.root()
     }
 
     pub const fn reorder_indicator_node(&self) -> NodeId {
@@ -605,9 +603,9 @@ impl PaneTabStrip {
         let dim = ControlSize::Xs.height();
         if config.show_add_button != self.last_config.show_add_button {
             ctx.set_layout_style(
-                self.add_btn.button(),
+                self.add_btn.root(),
                 if config.show_add_button {
-                    IconButton::button_layout(dim)
+                    Button::square_layout(dim)
                 } else {
                     LayoutStyle::default().display_none()
                 },
@@ -616,11 +614,11 @@ impl PaneTabStrip {
         self.add_btn
             .set_disabled(ctx.window, config.add_button_disabled, &ctx.theme);
         ctx.window.set_tooltip(
-            self.add_btn.button(),
+            self.add_btn.root(),
             (!config.add_button_tooltip.is_empty()).then(|| config.add_button_tooltip.clone()),
         );
         ctx.window
-            .set_a11y_label(self.add_btn.button(), config.add_button_tooltip.clone());
+            .set_a11y_label(self.add_btn.root(), config.add_button_tooltip.clone());
     }
 }
 
@@ -698,11 +696,11 @@ fn apply_responsive_tab_widths(
     }
 }
 
-fn make_add_button_spec(config: &PaneTabStripConfig) -> IconButton {
+fn make_add_button_spec(config: &PaneTabStripConfig) -> Button {
     let tip = config.add_button_tooltip.clone();
-    IconButton::new(IconName::Plus, tip.clone())
+    Button::icon(IconName::Plus, tip.clone())
         .size(ControlSize::Xs)
-        .style(IconButtonStyle::TintOnly)
+        .style(ButtonStyle::TintOnly)
         .disabled(config.add_button_disabled)
         .tooltip(tip)
 }
@@ -838,7 +836,7 @@ fn mount_tab_slot(
         VisualStyle::default().with_radius(ctx.theme.radius.base),
     );
     ctx.set_cursor(close_btn, Cursor::Pointer);
-    let close_colors = IconTintColors::muted(&ctx.theme);
+    let close_colors = ButtonTintColors::muted(&ctx.theme);
     let close_icon = Icon::new(IconName::Close)
         .size(IconSize::Xs.px())
         .color(close_colors.rest)
@@ -846,7 +844,7 @@ fn mount_tab_slot(
     ctx.window.set_pointer_transparent(close_icon, true);
     ctx.window.set_state_style(
         close_icon,
-        icon_tint_state_style(&ctx.theme, close_btn, close_colors),
+        button_tint_state_style(&ctx.theme, close_btn, close_colors),
     );
     ctx.window
         .on_event(close_btn, EventPhase::Target, move |ev, _| {
@@ -912,14 +910,14 @@ fn mount_inline_action(
         None,
     );
     ctx.set_tooltip(button, action.tooltip.clone());
-    let colors = IconTintColors::muted(&ctx.theme);
+    let colors = ButtonTintColors::muted(&ctx.theme);
     let icon = Icon::new(action.icon)
         .size(IconSize::Xs.px())
         .color(colors.rest)
         .mount(ctx, button);
     ctx.window.set_pointer_transparent(icon, true);
     ctx.window
-        .set_state_style(icon, icon_tint_state_style(&ctx.theme, button, colors));
+        .set_state_style(icon, button_tint_state_style(&ctx.theme, button, colors));
     ctx.window
         .on_event(button, EventPhase::Target, move |ev, _| {
             if matches!(ev.event, RoutedEvent::PointerDown { .. }) {
@@ -1096,14 +1094,14 @@ fn update_tab_slot_in_place(
                     dom.visible = true;
                 }
                 if force_theme || dom.icon_name != act.icon {
-                    let colors = IconTintColors::muted(&ctx.theme);
+                    let colors = ButtonTintColors::muted(&ctx.theme);
                     Icon::new(act.icon)
                         .size(IconSize::Xs.px())
                         .color(colors.rest)
                         .update_node(ctx.window, dom.icon, colors.rest);
                     ctx.window.set_state_style(
                         dom.icon,
-                        icon_tint_state_style(&ctx.theme, dom.button, colors),
+                        button_tint_state_style(&ctx.theme, dom.button, colors),
                     );
                     dom.icon_name = act.icon;
                 }
@@ -1143,14 +1141,14 @@ fn update_tab_slot_in_place(
             slot.close_btn,
             VisualStyle::default().with_radius(ctx.theme.radius.base),
         );
-        let close_colors = IconTintColors::muted(&ctx.theme);
+        let close_colors = ButtonTintColors::muted(&ctx.theme);
         Icon::new(IconName::Close)
             .size(IconSize::Xs.px())
             .color(close_colors.rest)
             .update_node(ctx.window, slot.close_icon, close_colors.rest);
         ctx.window.set_state_style(
             slot.close_icon,
-            icon_tint_state_style(&ctx.theme, slot.close_btn, close_colors),
+            button_tint_state_style(&ctx.theme, slot.close_btn, close_colors),
         );
     }
 

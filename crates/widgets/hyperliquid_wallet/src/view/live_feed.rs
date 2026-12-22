@@ -8,8 +8,8 @@ use ui::{
     app::Window,
     controls::{
         button::{
-            Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle, SegmentedControl,
-            SegmentedControlHandle, SegmentedOption,
+            Button, ButtonHandle, ButtonTone, SegmentedControl, SegmentedControlHandle,
+            SegmentedOption,
         },
         feedback::{Badge, BadgeHandle, BadgeTone},
         input::{SearchInput, SearchInputHandle},
@@ -62,7 +62,7 @@ pub struct LiveFeedView {
     overview_btn: ButtonHandle,
     title_node: NodeId,
     count_badge: BadgeHandle,
-    privacy_btn: IconButtonHandle,
+    privacy_btn: ButtonHandle,
     alerts_btn: ButtonHandle,
     manage_btn: ButtonHandle,
 
@@ -164,7 +164,7 @@ impl LiveFeedView {
 
         let q = Rc::clone(&actions);
         let d = dispatcher.clone();
-        let privacy_btn = IconButton::new(
+        let privacy_btn = Button::icon(
             IconName::Eye,
             lang.text("widget.hyperliquid_wallet.privacy_hide"),
         )

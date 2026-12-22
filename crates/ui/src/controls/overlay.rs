@@ -9,7 +9,7 @@ use smol_str::SmolStr;
 use crate::{
     animation::PropertyKind,
     app::{PORTAL_LAYER_STRIDE, Window},
-    controls::button::{Button, ButtonTone, IconButton, IconButtonStyle},
+    controls::button::{Button, ButtonStyle, ButtonTone},
     interaction::{
         EventPhase, OverlayLayer, PopupAlign, PopupDismissHandler, PopupId, PopupKind,
         PopupPlacement, PopupSide, Propagation, RoutedEvent,
@@ -719,9 +719,9 @@ impl ModalShell {
         if self.dismissible && self.show_close_button {
             let close_flag = Rc::new(Cell::new(false));
             let cf = Rc::clone(&close_flag);
-            let close_btn = IconButton::new(IconName::Close, "Close modal")
+            let close_btn = Button::icon(IconName::Close, "Close modal")
                 .size(ControlSize::Xs)
-                .style(IconButtonStyle::TintOnly)
+                .style(ButtonStyle::TintOnly)
                 .mount_with(ctx, hdr, move || cf.set(true));
             ctx.window
                 .on_event(close_btn.root(), EventPhase::Target, move |_, win| {

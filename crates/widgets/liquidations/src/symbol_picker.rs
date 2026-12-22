@@ -15,7 +15,7 @@ use ui::{
     app::Window,
     color::Color,
     controls::{
-        button::{Button, ButtonHandle, ButtonTone, IconButton, IconButtonStyle, IconTintColors},
+        button::{Button, ButtonHandle, ButtonStyle, ButtonTintColors, ButtonTone},
         feedback::{Badge, BadgeHandle, BadgeTone},
         input::{SearchInput, SearchInputHandle},
         navigation::{ScrollArea, ScrollAreaHandle},
@@ -1230,14 +1230,14 @@ fn mount_pane(
                 ctx.set_layout_style(badge.root(), LayoutStyle::default().display_none());
                 ctx.window.set_pointer_transparent(badge.root(), true);
                 ctx.set_a11y_hidden(badge.root(), true);
-                let remove_btn = IconButton::new(
+                let remove_btn = Button::icon(
                     IconName::Close,
                     lang.text("widget.liquidations.symbol_picker_clear"),
                 )
                 .size(ControlSize::Xs)
-                .style(IconButtonStyle::TintOnly)
+                .style(ButtonStyle::TintOnly)
                 .icon_size(IconSize::Xs.px())
-                .tint_colors(IconTintColors::muted(&ctx.theme))
+                .tint_colors(ButtonTintColors::muted(&ctx.theme))
                 .mount(ctx, row);
                 ctx.set_focusable(remove_btn.root(), FocusPolicy::None);
                 Some((badge, badge_lay, remove_btn.root()))

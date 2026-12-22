@@ -34,15 +34,16 @@ impl PaneHeader {
             parent,
             ls().column()
                 .width_percent(1.0)
-                .height(ch.pane_header)
+                .height(px(ch.pane_header.0 + f32::from(self.bottom_divider)))
                 .flex_shrink(0.0),
         );
         let row = ctx.mount_box_plain(
             root,
-            row_c(sp.sm.0)
+            row_c(sp.xs.0)
                 .width_percent(1.0)
-                .flex_grow(1.0)
-                .padding(LogicalEdges::xy(sp.sm, px(0.0)))
+                .height(ch.pane_header)
+                .flex_shrink(0.0)
+                .padding(LogicalEdges::xy(sp.xs, px(0.0)))
                 .justify_between()
                 .overflow_hidden(),
         );
@@ -70,19 +71,13 @@ impl PaneHeader {
 }
 
 widget_struct! {
-    #[derive(Clone, Debug)]
+    #[derive(Clone, Debug, Default)]
     pub struct PaneToolbar {
-        bottom_divider: bool = true,
+        justify_between: bool = false,
     }
     new()
     setters {
-        const bottom_divider: bool;
-    }
-}
-
-impl Default for PaneToolbar {
-    fn default() -> Self {
-        Self::new()
+        const justify_between: bool;
     }
 }
 
@@ -93,20 +88,20 @@ impl PaneToolbar {
             parent,
             ls().column()
                 .width_percent(1.0)
-                .height(ch.pane_toolbar)
+                .height(px(ch.pane_toolbar.0 + 1.0))
                 .flex_shrink(0.0),
         );
-        let row = ctx.mount_box_plain(
-            root,
-            row_c(sp.xs.0)
-                .width_percent(1.0)
-                .flex_grow(1.0)
-                .padding(LogicalEdges::xy(sp.sm, px(0.0)))
-                .overflow_hidden(),
-        );
-        if self.bottom_divider {
-            Separator::horizontal().mount(ctx, root);
+        let mut row_layout = row_c(sp.xs.0)
+            .width_percent(1.0)
+            .height(ch.pane_toolbar)
+            .flex_shrink(0.0)
+            .padding(LogicalEdges::xy(sp.xs, px(0.0)))
+            .overflow_hidden();
+        if self.justify_between {
+            row_layout = row_layout.justify_between();
         }
+        let row = ctx.mount_box_plain(root, row_layout);
+        Separator::horizontal().mount(ctx, root);
         (root, row)
     }
 }
@@ -135,7 +130,7 @@ impl PaneFooter {
             parent,
             ls().column()
                 .width_percent(1.0)
-                .height(ch.pane_footer)
+                .height(px(ch.pane_footer.0 + f32::from(self.top_divider)))
                 .flex_shrink(0.0),
         );
         if self.top_divider {
@@ -143,10 +138,11 @@ impl PaneFooter {
         }
         let row = ctx.mount_box_plain(
             root,
-            row_c(sp.sm.0)
+            row_c(sp.xs.0)
                 .width_percent(1.0)
-                .flex_grow(1.0)
-                .padding(LogicalEdges::xy(sp.sm, px(0.0)))
+                .height(ch.pane_footer)
+                .flex_shrink(0.0)
+                .padding(LogicalEdges::xy(sp.xs, px(0.0)))
                 .justify_between()
                 .overflow_hidden(),
         );

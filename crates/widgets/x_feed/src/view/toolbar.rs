@@ -5,7 +5,7 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
     controls::{
-        button::{Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle},
+        button::{Button, ButtonHandle, ButtonTone},
         feedback::{Badge, BadgeHandle, BadgeTone},
         input::{SearchInput, SearchInputHandle},
         pane::PaneToolbar,
@@ -48,16 +48,16 @@ pub struct XFeedToolbar {
     inline_search_slot: NodeId,
     inline_search: SearchInputHandle,
     search_toggle_slot: NodeId,
-    search_toggle_btn: IconButtonHandle,
+    search_toggle_btn: ButtonHandle,
     narrow_drawer: NodeId,
     narrow_search: SearchInputHandle,
     filter_btn: ButtonHandle,
     filter_badge_slot: NodeId,
     filter_badge: BadgeHandle,
-    view_btn: IconButtonHandle,
-    pause_btn: IconButtonHandle,
+    view_btn: ButtonHandle,
+    pause_btn: ButtonHandle,
     quota_badge: BadgeHandle,
-    manage_btn: IconButtonHandle,
+    manage_btn: ButtonHandle,
     narrow_search_expanded: bool,
     last_state: ToolbarRenderState,
     actions: Rc<RefCell<Vec<ToolbarAction>>>,
@@ -78,7 +78,7 @@ impl XFeedToolbar {
             parent,
             ls().column().width_percent(1.0).flex_shrink(0.0),
         );
-        let (_bar_root, bar_row) = PaneToolbar::new().bottom_divider(true).mount(ctx, root);
+        let (_bar_root, bar_row) = PaneToolbar::new().mount(ctx, root);
 
         let left = mount_box_plain(
             ctx,
@@ -121,7 +121,7 @@ impl XFeedToolbar {
 
         let search_toggle_slot = mount_box_plain(ctx, left, ls().flex_shrink(0.0).display_none());
         let actions_search_toggle = Rc::clone(&actions);
-        let search_toggle_btn = IconButton::new(IconName::Search, search_placeholder.clone())
+        let search_toggle_btn = Button::icon(IconName::Search, search_placeholder.clone())
             .size(ControlSize::Xs)
             .tone(ButtonTone::Ghost)
             .mount_with(ctx, search_toggle_slot, move || {
@@ -153,7 +153,7 @@ impl XFeedToolbar {
 
         let view_tip = lang.text("widget.x_feed.view_and_alerts");
         let actions_view = Rc::clone(&actions);
-        let view_btn = IconButton::new(IconName::Sliders, view_tip.clone())
+        let view_btn = Button::icon(IconName::Sliders, view_tip.clone())
             .size(ControlSize::Xs)
             .tone(ButtonTone::Ghost)
             .mount_with(ctx, right, move || {
@@ -165,7 +165,7 @@ impl XFeedToolbar {
 
         let pause_tip = lang.text("widget.x_feed.pause_stream");
         let actions_pause = Rc::clone(&actions);
-        let pause_btn = IconButton::new(IconName::Pause, pause_tip.clone())
+        let pause_btn = Button::icon(IconName::Pause, pause_tip.clone())
             .size(ControlSize::Xs)
             .tone(ButtonTone::Ghost)
             .mount_with(ctx, right, move || {
@@ -180,7 +180,7 @@ impl XFeedToolbar {
 
         let manage_tip = lang.text("widget.x_feed.manage");
         let actions_manage = Rc::clone(&actions);
-        let manage_btn = IconButton::new(IconName::Settings, manage_tip.clone())
+        let manage_btn = Button::icon(IconName::Settings, manage_tip.clone())
             .size(ControlSize::Xs)
             .tone(ButtonTone::Ghost)
             .mount_with(ctx, right, move || {
@@ -197,7 +197,7 @@ impl XFeedToolbar {
             narrow_drawer,
             row_c(sp.xs.0)
                 .width_percent(1.0)
-                .padding(LogicalEdges::xy(sp.sm, sp.xs)),
+                .padding(LogicalEdges::all(sp.xs)),
         );
         let actions_narrow_edit = Rc::clone(&actions);
         let actions_narrow_clear = Rc::clone(&actions);

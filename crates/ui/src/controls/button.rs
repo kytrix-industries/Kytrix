@@ -39,6 +39,122 @@ pub enum ButtonTone {
     Danger,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ButtonStyle {
+    #[default]
+    Surface,
+    TintOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ButtonTintColors {
+    pub rest: Color,
+    pub hover: Color,
+    pub pressed: Color,
+}
+
+impl ButtonTintColors {
+    pub fn neutral(theme: &Theme) -> Self {
+        let p = theme.palette;
+        Self {
+            rest: p.text_secondary,
+            hover: p.text_primary,
+            pressed: p.text_primary.with_opacity(0.72),
+        }
+    }
+
+    pub fn muted(theme: &Theme) -> Self {
+        let p = theme.palette;
+        Self {
+            rest: p.text_muted,
+            hover: p.text_primary,
+            pressed: p.text_primary.with_opacity(0.72),
+        }
+    }
+
+    pub fn accent(theme: &Theme) -> Self {
+        let p = theme.palette;
+        Self {
+            rest: p.accent,
+            hover: p.accent_hover,
+            pressed: p.accent_press,
+        }
+    }
+
+    pub fn danger(theme: &Theme) -> Self {
+        let p = theme.palette;
+        Self {
+            rest: p.text_secondary,
+            hover: p.danger,
+            pressed: p.danger.with_opacity(0.75),
+        }
+    }
+
+    pub fn buy(theme: &Theme) -> Self {
+        Self::solid(theme.palette.market_up)
+    }
+
+    pub fn sell(theme: &Theme) -> Self {
+        Self::solid(theme.palette.market_down)
+    }
+
+    pub fn solid(color: Color) -> Self {
+        Self {
+            rest: color,
+            hover: color,
+            pressed: color.with_opacity(0.75),
+        }
+    }
+}
+
+pub fn button_tint_state_style(
+    theme: &Theme,
+    source: NodeId,
+    colors: ButtonTintColors,
+) -> NodeStateStyle {
+    let m = theme.motion;
+    NodeStateStyle::default()
+        .with_state_source(source)
+        .with_rest(StateStyleTarget {
+            fill: Some(colors.rest),
+            ..Default::default()
+        })
+        .with_hover(StateStyleTarget {
+            fill: Some(colors.hover),
+            ..Default::default()
+        })
+        .with_pressed(StateStyleTarget {
+            fill: Some(colors.pressed),
+            ..Default::default()
+        })
+        .with_durations(m.hover_duration_s, m.press_duration_s)
+}
+
+fn resolve_tint_colors(
+    theme: &Theme,
+    tone: ButtonTone,
+    active: bool,
+    tint_colors: Option<ButtonTintColors>,
+    icon_color: Option<Color>,
+) -> ButtonTintColors {
+    if let Some(c) = tint_colors {
+        return c;
+    }
+    if let Some(c) = icon_color {
+        return ButtonTintColors::solid(c);
+    }
+    if active {
+        return ButtonTintColors::accent(theme);
+    }
+    match tone {
+        ButtonTone::Primary => ButtonTintColors::accent(theme),
+        ButtonTone::Danger => ButtonTintColors::danger(theme),
+        ButtonTone::Buy => ButtonTintColors::buy(theme),
+        ButtonTone::Sell => ButtonTintColors::sell(theme),
+        ButtonTone::Default | ButtonTone::Ghost => ButtonTintColors::neutral(theme),
+    }
+}
+
 fn resolve_visual(theme: &Theme, tone: ButtonTone, active: bool) -> (VisualStyle, Color) {
     let (p, r) = (&theme.palette, theme.radius.base);
     match tone {
@@ -50,6 +166,30 @@ fn resolve_visual(theme: &Theme, tone: ButtonTone, active: bool) -> (VisualStyle
         ButtonTone::Sell => (bg_vis(p.market_down_soft, r), p.market_down),
         ButtonTone::Danger => (bg_vis(p.danger_soft, r), p.danger),
     }
+}
+
+fn button_root_layout(
+    theme: &Theme,
+    size: ControlSize,
+    style: ButtonStyle,
+    icon_only: bool,
+    full_width: bool,
+) -> LayoutStyle {
+    if icon_only {
+        return Button::square_layout(size.height());
+    }
+    let pad_x = match style {
+        ButtonStyle::Surface => size.pad_x(),
+        ButtonStyle::TintOnly => theme.spacing.xs,
+    };
+    let mut layout = row_c(theme.spacing.xs.0)
+        .height(size.height())
+        .padding(LogicalEdges::xy(pad_x, px(0.0)))
+        .justify_center();
+    if full_width {
+        layout = layout.width_percent(1.0);
+    }
+    layout
 }
 
 fn rest_border_of(vis: &VisualStyle) -> Option<Color> {
@@ -140,70 +280,110 @@ fn apply_button_interactivity(
     }
 }
 
-fn sync_spinner_slot(
+fn apply_tint_only_root(window: &mut Window, theme: &Theme, node: NodeId, disabled: bool) {
+    let mut vis = VisualStyle::default().with_radius(theme.radius.base);
+    if disabled {
+        vis = vis.with_opacity(0.50);
+    }
+    let _ = window.set_visual_style(node, vis);
+    window.set_focus_policy(
+        node,
+        if disabled {
+            FocusPolicy::None
+        } else {
+            FocusPolicy::TabStop
+        },
+    );
+    let _ = window.merge_inherited_patch(
+        node,
+        InheritedPatch {
+            cursor: InheritValue::Value(if disabled {
+                Cursor::NotAllowed
+            } else {
+                Cursor::Pointer
+            }),
+            enabled: InheritValue::Value(!disabled),
+            pointer_events: InheritValue::Value(!disabled),
+            ..Default::default()
+        },
+    );
+    let m = theme.motion;
+    window.set_state_style(
+        node,
+        if disabled {
+            NodeStateStyle::default()
+        } else {
+            NodeStateStyle::default()
+                .with_focus_ring(theme.focus_ring())
+                .with_durations(m.hover_duration_s, m.press_duration_s)
+        },
+    );
+}
+
+fn mount_spinner_in_slot(
     window: &mut Window,
     theme: &Theme,
     slot: NodeId,
-    loading: bool,
     size: LogicalPx,
     color: Color,
 ) {
-    if loading {
-        window.clear_children(slot);
-        let mut ctx = UiContext::new(window, Arc::new(theme.clone()));
-        let sp = Spinner::new(size).color(color).mount(&mut ctx, slot);
-        ctx.set_pointer_transparent(sp);
-    } else if window.first_child(slot).is_some() {
-        window.clear_children(slot);
+    window.clear_children(slot);
+    let mut ctx = UiContext::new(window, Arc::new(theme.clone()));
+    let sp = Spinner::new(size).color(color).mount(&mut ctx, slot);
+    ctx.set_pointer_transparent(sp);
+}
+
+fn clear_state_style_if_set(window: &mut Window, node: NodeId) {
+    if window.state_style(node).is_some() {
+        window.set_state_style(node, NodeStateStyle::default());
     }
 }
 
-fn mount_shell(
-    ctx: &mut UiContext<'_>,
-    parent: NodeId,
-    layout: LayoutStyle,
-    label: SmolStr,
-    tone: ButtonTone,
-    active: bool,
-    blocked: &Rc<Cell<bool>>,
-    on_click: Option<Box<dyn FnMut()>>,
-) -> (NodeId, Color) {
-    let is_blocked = blocked.get();
-    let (mut vis, fg) = resolve_visual(&ctx.theme, tone, active);
-    let (rest_bg, rest_b) = (vis.background, rest_border_of(&vis));
-    if is_blocked {
-        vis = vis.with_opacity(0.50);
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ButtonOverrides {
+    icon_size: Option<LogicalPx>,
+    icon_color: Option<Color>,
+    tint_colors: Option<ButtonTintColors>,
+}
+
+impl ButtonOverrides {
+    fn from_parts(
+        icon_size: Option<LogicalPx>,
+        icon_color: Option<Color>,
+        tint_colors: Option<ButtonTintColors>,
+    ) -> Option<Box<Self>> {
+        if icon_size.is_none() && icon_color.is_none() && tint_colors.is_none() {
+            None
+        } else {
+            Some(Box::new(Self {
+                icon_size,
+                icon_color,
+                tint_colors,
+            }))
+        }
     }
-    let node = ctx.mount_box(parent, layout, vis);
-    ctx.configure_interactive(
-        node,
-        accesskit::Role::Button,
-        label,
-        None,
-        is_blocked,
-        Cursor::Pointer,
-    );
-    attach_button_motion(ctx, node, rest_bg, rest_b, is_blocked);
-    if let Some(cb) = on_click {
-        wire_gated_click(ctx, node, Rc::clone(blocked), cb);
-    }
-    (node, fg)
 }
 
 #[derive(Clone, Debug)]
 pub struct ButtonHandle {
     root: NodeId,
-    label_node: NodeId,
-    spinner_slot: NodeId,
-    leading_icon_node: Option<(NodeId, IconName)>,
-    trailing_icon_node: Option<(NodeId, IconName)>,
+    label_node: Option<NodeId>,
+    spinner_slot: Option<NodeId>,
+    leading_icon_node: Option<NodeId>,
+    trailing_icon_node: Option<NodeId>,
+    blocked: Rc<Cell<bool>>,
+    overrides: Option<Box<ButtonOverrides>>,
+    leading_icon: Option<IconName>,
+    trailing_icon: Option<IconName>,
     size: ControlSize,
     tone: ButtonTone,
+    style: ButtonStyle,
+    icon_only: bool,
+    full_width: bool,
     active: bool,
     disabled: bool,
     loading: bool,
     tabular: bool,
-    blocked: Rc<Cell<bool>>,
 }
 
 impl ButtonHandle {
@@ -211,12 +391,28 @@ impl ButtonHandle {
         self.root
     }
 
-    pub const fn label_node(&self) -> NodeId {
+    pub const fn label_node(&self) -> Option<NodeId> {
         self.label_node
+    }
+
+    pub const fn icon_node(&self) -> Option<NodeId> {
+        self.leading_icon_node
+    }
+
+    pub const fn trailing_icon_node(&self) -> Option<NodeId> {
+        self.trailing_icon_node
+    }
+
+    pub const fn icon(&self) -> Option<IconName> {
+        self.leading_icon
     }
 
     pub const fn tone(&self) -> ButtonTone {
         self.tone
+    }
+
+    pub const fn style(&self) -> ButtonStyle {
+        self.style
     }
 
     pub const fn active(&self) -> bool {
@@ -229,6 +425,23 @@ impl ButtonHandle {
 
     pub const fn loading(&self) -> bool {
         self.loading
+    }
+
+    fn icon_size(&self) -> Option<LogicalPx> {
+        self.overrides.as_ref().and_then(|o| o.icon_size)
+    }
+
+    fn icon_color(&self) -> Option<Color> {
+        self.overrides.as_ref().and_then(|o| o.icon_color)
+    }
+
+    fn tint_colors(&self) -> Option<ButtonTintColors> {
+        self.overrides.as_ref().and_then(|o| o.tint_colors)
+    }
+
+    fn resolved_icon_px(&self) -> LogicalPx {
+        self.icon_size()
+            .unwrap_or_else(|| self.size.icon_size().px())
     }
 
     pub fn set_disabled(&mut self, window: &mut Window, disabled: bool, theme: &Theme) -> bool {
@@ -245,19 +458,31 @@ impl ButtonHandle {
             return false;
         }
         self.loading = loading;
-        if !loading {
-            window.clear_children(self.spinner_slot);
+        if loading {
+            match self.spinner_slot {
+                Some(slot) => {
+                    let _ =
+                        window.set_layout_style(slot, ls().row().align_center().flex_shrink(0.0));
+                }
+                None => {
+                    let slot = {
+                        let mut ctx = UiContext::new(window, Arc::new(theme.clone()));
+                        let s = ctx
+                            .mount_box_plain(self.root, ls().row().align_center().flex_shrink(0.0));
+                        ctx.set_pointer_transparent(s);
+                        s
+                    };
+                    let idx = usize::from(self.leading_icon_node.is_some());
+                    let _ = window.reorder_child(self.root, slot, idx);
+                    self.spinner_slot = Some(slot);
+                }
+            }
+        } else if let Some(slot) = self.spinner_slot {
+            window.clear_children(slot);
+            let _ = window.set_layout_style(slot, ls().display_none());
         }
-        let _ = window.set_layout_style(
-            self.spinner_slot,
-            if loading {
-                ls().row().align_center().flex_shrink(0.0)
-            } else {
-                ls().display_none()
-            },
-        );
-        if let Some((ic_node, _)) = self.leading_icon_node {
-            let icon_sz = self.size.icon_size().px();
+        if let Some(ic_node) = self.leading_icon_node {
+            let icon_sz = self.resolved_icon_px();
             let _ = window.set_layout_style(
                 ic_node,
                 if loading {
@@ -277,7 +502,10 @@ impl ButtonHandle {
         }
         let next = label.into();
         window.set_a11y_label(self.root, next.clone());
-        window.set_text(self.label_node, next)
+        match self.label_node {
+            Some(lbl) => window.set_text(lbl, next),
+            None => true,
+        }
     }
 
     pub fn set_tone(&mut self, window: &mut Window, tone: ButtonTone, theme: &Theme) -> bool {
@@ -285,6 +513,36 @@ impl ButtonHandle {
             return false;
         }
         self.tone = tone;
+        self.sync_visuals(window, theme);
+        true
+    }
+
+    pub fn set_style(&mut self, window: &mut Window, style: ButtonStyle, theme: &Theme) -> bool {
+        if self.style == style || !window.is_alive(self.root) {
+            return false;
+        }
+        self.style = style;
+        if !self.icon_only {
+            let _ = window.set_layout_style(
+                self.root,
+                button_root_layout(theme, self.size, self.style, false, self.full_width),
+            );
+        }
+        self.sync_visuals(window, theme);
+        true
+    }
+
+    pub fn set_tint_colors(
+        &mut self,
+        window: &mut Window,
+        tint_colors: Option<ButtonTintColors>,
+        theme: &Theme,
+    ) -> bool {
+        if self.tint_colors() == tint_colors || !window.is_alive(self.root) {
+            return false;
+        }
+        self.overrides =
+            ButtonOverrides::from_parts(self.icon_size(), self.icon_color(), tint_colors);
         self.sync_visuals(window, theme);
         true
     }
@@ -298,391 +556,16 @@ impl ButtonHandle {
         true
     }
 
-    pub fn set_leading_icon(&mut self, window: &mut Window, icon: IconName, theme: &Theme) -> bool {
+    pub fn set_icon(&mut self, window: &mut Window, icon: IconName, theme: &Theme) -> bool {
         if !window.is_alive(self.root) {
             return false;
         }
-        let Some((node, prev_icon)) = self.leading_icon_node else {
-            return false;
-        };
-        if prev_icon == icon {
+        if self.leading_icon_node.is_none() || self.leading_icon == Some(icon) {
             return false;
         }
-        self.leading_icon_node = Some((node, icon));
+        self.leading_icon = Some(icon);
         self.sync_visuals(window, theme);
         true
-    }
-
-    fn sync_visuals(&self, window: &mut Window, theme: &Theme) {
-        let is_blocked = self.disabled || self.loading;
-        self.blocked.set(is_blocked);
-        let (vis, fg) = resolve_visual(theme, self.tone, self.active);
-        let (rest_bg, rest_b) = (vis.background, rest_border_of(&vis));
-        apply_button_interactivity(
-            window,
-            theme,
-            self.root,
-            rest_bg,
-            rest_b,
-            vis,
-            is_blocked,
-            Cursor::Pointer,
-        );
-        if let Some(mut c) = window.text_content(self.label_node).cloned() {
-            c.style_override = Some(button_text_style(
-                theme,
-                self.size,
-                self.tone,
-                fg,
-                self.tabular,
-            ));
-            c.version = c.version.wrapping_add(1);
-            window.set_text_content_paint_only(self.label_node, c);
-        }
-        let icon_sz = self.size.icon_size().px();
-        for (node, icon) in [self.leading_icon_node, self.trailing_icon_node]
-            .into_iter()
-            .flatten()
-        {
-            Icon::new(icon)
-                .size(icon_sz)
-                .color(fg)
-                .update_node(window, node, fg);
-        }
-        sync_spinner_slot(window, theme, self.spinner_slot, self.loading, icon_sz, fg);
-    }
-}
-
-widget_struct! {
-    #[derive(Default)]
-    pub struct Button {
-        tone: ButtonTone = ButtonTone::Default,
-        size: ControlSize = ControlSize::Sm,
-        leading_icon: Option<IconName> = None,
-        trailing_icon: Option<IconName> = None,
-        active: bool = false,
-        disabled: bool = false,
-        loading: bool = false,
-        full_width: bool = false,
-        tabular: bool = false,
-    }
-    new(label: impl Into<SmolStr> => label: SmolStr = label.into())
-    setters {
-        const tone: ButtonTone;
-        const size: ControlSize;
-        const_some leading_icon: IconName;
-        const_some trailing_icon: IconName;
-        const active: bool;
-        const disabled: bool;
-        const loading: bool;
-        const full_width: bool;
-        const tabular: bool;
-    }
-}
-
-impl Button {
-    mount_opt!(box ButtonHandle, FnMut());
-
-    fn mount_boxed(
-        &self,
-        ctx: &mut UiContext<'_>,
-        parent: NodeId,
-        on_click: Option<Box<dyn FnMut()>>,
-    ) -> ButtonHandle {
-        let mut layout = row_c(ctx.theme.spacing.xs.0)
-            .height(self.size.height())
-            .padding(LogicalEdges::xy(self.size.pad_x(), px(0.0)))
-            .justify_center();
-        if self.full_width {
-            layout = layout.width_percent(1.0);
-        }
-        let blocked = Rc::new(Cell::new(self.disabled || self.loading));
-        let (node, fg) = mount_shell(
-            ctx,
-            parent,
-            layout,
-            self.label.clone(),
-            self.tone,
-            self.active,
-            &blocked,
-            on_click,
-        );
-        let icon_sz = self.size.icon_size().px();
-        let spinner_slot = ctx.mount_box_plain(
-            node,
-            if self.loading {
-                ls().row().align_center().flex_shrink(0.0)
-            } else {
-                ls().display_none()
-            },
-        );
-        ctx.set_pointer_transparent(spinner_slot);
-        if self.loading {
-            let sp_node = Spinner::new(icon_sz).color(fg).mount(ctx, spinner_slot);
-            ctx.set_pointer_transparent(sp_node);
-        }
-        let leading_icon_node = self.leading_icon.map(|ic| {
-            let ic_node = ctx.icon(node, ic, icon_sz.0, fg);
-            ctx.set_pointer_transparent(ic_node);
-            if self.loading {
-                ctx.set_layout_style(
-                    ic_node,
-                    ls().size(icon_sz, icon_sz).flex_shrink(0.0).display_none(),
-                );
-            }
-            (ic_node, ic)
-        });
-        let lbl = ctx.text_plain(
-            node,
-            self.label.clone(),
-            button_text_style(&ctx.theme, self.size, self.tone, fg, self.tabular),
-        );
-        ctx.set_pointer_transparent(lbl);
-        let trailing_icon_node = self.trailing_icon.map(|ic| {
-            let ic_node = ctx.icon(node, ic, icon_sz.0, fg);
-            ctx.set_pointer_transparent(ic_node);
-            (ic_node, ic)
-        });
-        ButtonHandle {
-            root: node,
-            label_node: lbl,
-            spinner_slot,
-            leading_icon_node,
-            trailing_icon_node,
-            size: self.size,
-            tone: self.tone,
-            active: self.active,
-            disabled: self.disabled,
-            loading: self.loading,
-            tabular: self.tabular,
-            blocked,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IconButtonNodes {
-    pub button: NodeId,
-    pub icon: NodeId,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum IconButtonStyle {
-    #[default]
-    Surface,
-    TintOnly,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct IconTintColors {
-    pub rest: Color,
-    pub hover: Color,
-    pub pressed: Color,
-}
-
-impl IconTintColors {
-    pub fn neutral(theme: &Theme) -> Self {
-        let p = theme.palette;
-        Self {
-            rest: p.text_secondary,
-            hover: p.text_primary,
-            pressed: p.text_primary.with_opacity(0.72),
-        }
-    }
-
-    pub fn muted(theme: &Theme) -> Self {
-        let p = theme.palette;
-        Self {
-            rest: p.text_muted,
-            hover: p.text_primary,
-            pressed: p.text_primary.with_opacity(0.72),
-        }
-    }
-
-    pub fn accent(theme: &Theme) -> Self {
-        let p = theme.palette;
-        Self {
-            rest: p.accent,
-            hover: p.accent,
-            pressed: p.accent.with_opacity(0.75),
-        }
-    }
-
-    pub fn danger(theme: &Theme) -> Self {
-        let p = theme.palette;
-        Self {
-            rest: p.text_secondary,
-            hover: p.danger,
-            pressed: p.danger.with_opacity(0.75),
-        }
-    }
-}
-
-pub fn icon_tint_state_style(
-    theme: &Theme,
-    source: NodeId,
-    colors: IconTintColors,
-) -> NodeStateStyle {
-    let m = theme.motion;
-    NodeStateStyle::default()
-        .with_state_source(source)
-        .with_rest(StateStyleTarget {
-            fill: Some(colors.rest),
-            ..Default::default()
-        })
-        .with_hover(StateStyleTarget {
-            fill: Some(colors.hover),
-            ..Default::default()
-        })
-        .with_pressed(StateStyleTarget {
-            fill: Some(colors.pressed),
-            ..Default::default()
-        })
-        .with_durations(m.hover_duration_s, m.press_duration_s)
-}
-
-#[derive(Clone, Debug)]
-pub struct IconButtonHandle {
-    button: NodeId,
-    icon_node: NodeId,
-    spinner_slot: NodeId,
-    icon: IconName,
-    tone: ButtonTone,
-    style: IconButtonStyle,
-    size: ControlSize,
-    active: bool,
-    disabled: bool,
-    loading: bool,
-    icon_size: Option<LogicalPx>,
-    icon_color: Option<Color>,
-    tint_colors: Option<IconTintColors>,
-    cursor: Cursor,
-    blocked: Rc<Cell<bool>>,
-}
-
-impl IconButtonHandle {
-    pub const fn root(&self) -> NodeId {
-        self.button
-    }
-
-    pub const fn button(&self) -> NodeId {
-        self.button
-    }
-
-    pub const fn icon_node(&self) -> NodeId {
-        self.icon_node
-    }
-
-    pub const fn nodes(&self) -> IconButtonNodes {
-        IconButtonNodes {
-            button: self.button,
-            icon: self.icon_node,
-        }
-    }
-
-    pub const fn disabled(&self) -> bool {
-        self.disabled
-    }
-
-    pub const fn loading(&self) -> bool {
-        self.loading
-    }
-
-    pub const fn active(&self) -> bool {
-        self.active
-    }
-
-    pub const fn icon(&self) -> IconName {
-        self.icon
-    }
-
-    pub fn set_disabled(&mut self, window: &mut Window, disabled: bool, theme: &Theme) -> bool {
-        if self.disabled == disabled || !window.is_alive(self.button) {
-            return false;
-        }
-        self.disabled = disabled;
-        self.sync_visuals(window, theme);
-        true
-    }
-
-    pub fn set_loading(&mut self, window: &mut Window, loading: bool, theme: &Theme) -> bool {
-        if self.loading == loading || !window.is_alive(self.button) {
-            return false;
-        }
-        self.loading = loading;
-        let icon_sz = self.resolved_icon_px();
-        if !loading {
-            window.clear_children(self.spinner_slot);
-        }
-        let _ = window.set_layout_style(
-            self.spinner_slot,
-            if loading {
-                ls().row().align_center().flex_shrink(0.0)
-            } else {
-                ls().display_none()
-            },
-        );
-        let _ = window.set_layout_style(
-            self.icon_node,
-            if loading {
-                ls().size(icon_sz, icon_sz).flex_shrink(0.0).display_none()
-            } else {
-                ls().size(icon_sz, icon_sz).flex_shrink(0.0)
-            },
-        );
-        self.sync_visuals(window, theme);
-        true
-    }
-
-    pub fn set_icon(&mut self, window: &mut Window, icon: IconName, theme: &Theme) -> bool {
-        if self.icon == icon || !window.is_alive(self.button) {
-            return false;
-        }
-        self.icon = icon;
-        self.sync_visuals(window, theme);
-        true
-    }
-
-    pub fn set_active(&mut self, window: &mut Window, active: bool, theme: &Theme) -> bool {
-        if self.active == active || !window.is_alive(self.button) {
-            return false;
-        }
-        self.active = active;
-        self.sync_visuals(window, theme);
-        true
-    }
-
-    pub fn set_tone(&mut self, window: &mut Window, tone: ButtonTone, theme: &Theme) -> bool {
-        if self.tone == tone || !window.is_alive(self.button) {
-            return false;
-        }
-        self.tone = tone;
-        self.sync_visuals(window, theme);
-        true
-    }
-
-    fn resolved_icon_px(&self) -> LogicalPx {
-        self.icon_size.unwrap_or_else(|| self.size.icon_size().px())
-    }
-
-    fn resolved_tint_colors(&self, theme: &Theme) -> IconTintColors {
-        if let Some(c) = self.tint_colors {
-            return c;
-        }
-        if let Some(c) = self.icon_color {
-            return IconTintColors {
-                rest: c,
-                hover: c,
-                pressed: c.with_opacity(0.75),
-            };
-        }
-        if self.active {
-            return IconTintColors::accent(theme);
-        }
-        match self.tone {
-            ButtonTone::Danger => IconTintColors::danger(theme),
-            _ => IconTintColors::neutral(theme),
-        }
     }
 
     fn sync_visuals(&self, window: &mut Window, theme: &Theme) {
@@ -690,126 +573,152 @@ impl IconButtonHandle {
         self.blocked.set(is_blocked);
         let icon_sz = self.resolved_icon_px();
         let spinner_color = match self.style {
-            IconButtonStyle::Surface => {
+            ButtonStyle::Surface => {
                 let (vis, fg) = resolve_visual(theme, self.tone, self.active);
                 let (rest_bg, rest_b) = (vis.background, rest_border_of(&vis));
                 apply_button_interactivity(
                     window,
                     theme,
-                    self.button,
+                    self.root,
                     rest_bg,
                     rest_b,
                     vis,
                     is_blocked,
-                    self.cursor,
+                    Cursor::Pointer,
                 );
-                let color = self.icon_color.unwrap_or(fg);
-                Icon::new(self.icon).size(icon_sz).color(color).update_node(
-                    window,
-                    self.icon_node,
-                    color,
-                );
-                color
-            }
-            IconButtonStyle::TintOnly => {
-                let mut vis = VisualStyle::default().with_radius(theme.radius.base);
-                if is_blocked {
-                    vis = vis.with_opacity(0.50);
+                if let Some(lbl) = self.label_node {
+                    clear_state_style_if_set(window, lbl);
+                    if let Some(mut c) = window.text_content(lbl).cloned() {
+                        c.style_override = Some(button_text_style(
+                            theme,
+                            self.size,
+                            self.tone,
+                            fg,
+                            self.tabular,
+                        ));
+                        c.version = c.version.wrapping_add(1);
+                        window.set_text_content_paint_only(lbl, c);
+                    }
                 }
-                let _ = window.set_visual_style(self.button, vis);
-                window.set_focus_policy(
-                    self.button,
-                    if is_blocked {
-                        FocusPolicy::None
-                    } else {
-                        FocusPolicy::TabStop
-                    },
+                let lead_color = self.icon_color().unwrap_or(fg);
+                if let (Some(node), Some(icon)) = (self.leading_icon_node, self.leading_icon) {
+                    clear_state_style_if_set(window, node);
+                    Icon::new(icon)
+                        .size(icon_sz)
+                        .color(lead_color)
+                        .update_node(window, node, lead_color);
+                }
+                if let (Some(node), Some(icon)) = (self.trailing_icon_node, self.trailing_icon) {
+                    clear_state_style_if_set(window, node);
+                    Icon::new(icon)
+                        .size(icon_sz)
+                        .color(fg)
+                        .update_node(window, node, fg);
+                }
+                if self.icon_only { lead_color } else { fg }
+            }
+            ButtonStyle::TintOnly => {
+                apply_tint_only_root(window, theme, self.root, is_blocked);
+                let colors = resolve_tint_colors(
+                    theme,
+                    self.tone,
+                    self.active,
+                    self.tint_colors(),
+                    self.icon_color(),
                 );
-                let _ = window.merge_inherited_patch(
-                    self.button,
-                    InheritedPatch {
-                        cursor: InheritValue::Value(if is_blocked {
-                            Cursor::NotAllowed
-                        } else {
-                            self.cursor
-                        }),
-                        enabled: InheritValue::Value(!is_blocked),
-                        pointer_events: InheritValue::Value(!is_blocked),
-                        ..Default::default()
-                    },
-                );
-                let m = theme.motion;
-                window.set_state_style(
-                    self.button,
-                    if is_blocked {
-                        NodeStateStyle::default()
-                    } else {
-                        NodeStateStyle::default()
-                            .with_focus_ring(theme.focus_ring())
-                            .with_durations(m.hover_duration_s, m.press_duration_s)
-                    },
-                );
-                let colors = self.resolved_tint_colors(theme);
-                Icon::new(self.icon)
-                    .size(icon_sz)
-                    .color(colors.rest)
-                    .update_node(window, self.icon_node, colors.rest);
-                window.set_state_style(
-                    self.icon_node,
-                    if is_blocked {
-                        NodeStateStyle::default()
-                    } else {
-                        icon_tint_state_style(theme, self.button, colors)
-                    },
-                );
+                let fg_state = if is_blocked {
+                    NodeStateStyle::default()
+                } else {
+                    button_tint_state_style(theme, self.root, colors)
+                };
+                if let Some(lbl) = self.label_node {
+                    if let Some(mut c) = window.text_content(lbl).cloned() {
+                        c.style_override = Some(button_text_style(
+                            theme,
+                            self.size,
+                            self.tone,
+                            colors.rest,
+                            self.tabular,
+                        ));
+                        c.version = c.version.wrapping_add(1);
+                        window.set_text_content_paint_only(lbl, c);
+                    }
+                    window.set_state_style(lbl, fg_state.clone());
+                }
+                for (node, icon) in [
+                    self.leading_icon_node.zip(self.leading_icon),
+                    self.trailing_icon_node.zip(self.trailing_icon),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    Icon::new(icon)
+                        .size(icon_sz)
+                        .color(colors.rest)
+                        .update_node(window, node, colors.rest);
+                    window.set_state_style(node, fg_state.clone());
+                }
                 colors.rest
             }
         };
-        sync_spinner_slot(
-            window,
-            theme,
-            self.spinner_slot,
-            self.loading,
-            icon_sz,
-            spinner_color,
-        );
+        if self.loading
+            && let Some(slot) = self.spinner_slot
+        {
+            mount_spinner_in_slot(window, theme, slot, icon_sz, spinner_color);
+        }
     }
 }
 
 widget_struct! {
-    pub struct IconButton {
-        tone: ButtonTone = ButtonTone::Ghost,
-        style: IconButtonStyle = IconButtonStyle::Surface,
+    #[derive(Default)]
+    pub struct Button {
+        tone: ButtonTone = ButtonTone::Default,
+        style: ButtonStyle = ButtonStyle::Surface,
         size: ControlSize = ControlSize::Sm,
+        leading_icon: Option<IconName> = None,
+        trailing_icon: Option<IconName> = None,
+        icon_only: bool = false,
+        icon_size: Option<LogicalPx> = None,
+        icon_color: Option<Color> = None,
+        tint_colors: Option<ButtonTintColors> = None,
         active: bool = false,
         disabled: bool = false,
         loading: bool = false,
-        icon_size: Option<LogicalPx> = None,
-        icon_color: Option<Color> = None,
-        tint_colors: Option<IconTintColors> = None,
-        cursor: Cursor = Cursor::Pointer,
+        full_width: bool = false,
+        tabular: bool = false,
         tooltip: Option<SmolStr> = None,
     }
-    new(icon: IconName => icon: IconName = icon, a11y_label: impl Into<SmolStr> => label: SmolStr = a11y_label.into())
+    new(label: impl Into<SmolStr> => label: SmolStr = label.into())
     setters {
         const tone: ButtonTone;
-        const style: IconButtonStyle;
+        const style: ButtonStyle;
         const size: ControlSize;
+        const_some leading_icon: IconName;
+        const_some trailing_icon: IconName;
+        const_some icon_size: LogicalPx;
+        const_some icon_color: Color;
+        const_some tint_colors: ButtonTintColors;
         const active: bool;
         const disabled: bool;
         const loading: bool;
-        const_some icon_size: LogicalPx;
-        const_some icon_color: Color;
-        const_some tint_colors: IconTintColors;
-        const cursor: Cursor;
+        const full_width: bool;
+        const tabular: bool;
         into_some tooltip: SmolStr;
     }
 }
 
-impl IconButton {
-    mount_opt!(box IconButtonHandle, FnMut());
+impl Button {
+    mount_opt!(box ButtonHandle, FnMut());
 
-    pub fn button_layout(dim: LogicalPx) -> LayoutStyle {
+    pub fn icon(icon: IconName, a11y_label: impl Into<SmolStr>) -> Self {
+        let mut btn = Self::new(a11y_label);
+        btn.tone = ButtonTone::Ghost;
+        btn.leading_icon = Some(icon);
+        btn.icon_only = true;
+        btn
+    }
+
+    pub fn square_layout(dim: LogicalPx) -> LayoutStyle {
         row_c(0.0).size(dim, dim).justify_center().flex_shrink(0.0)
     }
 
@@ -817,143 +726,152 @@ impl IconButton {
         self.icon_size.unwrap_or_else(|| self.size.icon_size().px())
     }
 
-    fn resolved_tint_colors(&self, theme: &Theme) -> IconTintColors {
-        if let Some(c) = self.tint_colors {
-            return c;
-        }
-        if let Some(c) = self.icon_color {
-            return IconTintColors {
-                rest: c,
-                hover: c,
-                pressed: c.with_opacity(0.75),
-            };
-        }
-        if self.active {
-            return IconTintColors::accent(theme);
-        }
-        match self.tone {
-            ButtonTone::Danger => IconTintColors::danger(theme),
-            _ => IconTintColors::neutral(theme),
-        }
-    }
-
-    pub fn mount_with_nodes(
-        &self,
-        ctx: &mut UiContext<'_>,
-        parent: NodeId,
-        on_click: impl FnMut() + 'static,
-    ) -> IconButtonNodes {
-        self.mount_boxed(ctx, parent, Some(Box::new(on_click)))
-            .nodes()
-    }
-
     fn mount_boxed(
         &self,
         ctx: &mut UiContext<'_>,
         parent: NodeId,
         on_click: Option<Box<dyn FnMut()>>,
-    ) -> IconButtonHandle {
-        let dim = self.size.height();
-        let icon_sz = self.resolved_icon_px();
-        let layout = Self::button_layout(dim);
+    ) -> ButtonHandle {
+        let layout = button_root_layout(
+            &ctx.theme,
+            self.size,
+            self.style,
+            self.icon_only,
+            self.full_width,
+        );
         let is_blocked = self.disabled || self.loading;
         let blocked = Rc::new(Cell::new(is_blocked));
-        let (button, fg_for_spinner, icon_node) = match self.style {
-            IconButtonStyle::Surface => {
-                let (button, fg) = mount_shell(
-                    ctx,
-                    parent,
-                    layout,
-                    self.label.clone(),
-                    self.tone,
-                    self.active,
-                    &blocked,
-                    on_click,
-                );
-                if self.cursor != Cursor::Pointer && !is_blocked {
-                    ctx.set_cursor(button, self.cursor);
-                }
-                let color = self.icon_color.unwrap_or(fg);
-                let icon = ctx.icon(button, self.icon, icon_sz.0, color);
-                ctx.set_pointer_transparent(icon);
-                (button, color, icon)
-            }
-            IconButtonStyle::TintOnly => {
-                let mut vis = VisualStyle::default().with_radius(ctx.theme.radius.base);
+        let icon_sz = self.resolved_icon_px();
+        let (node, fg, tint_colors_opt) = match self.style {
+            ButtonStyle::Surface => {
+                let (mut vis, fg) = resolve_visual(&ctx.theme, self.tone, self.active);
+                let (rest_bg, rest_b) = (vis.background, rest_border_of(&vis));
                 if is_blocked {
                     vis = vis.with_opacity(0.50);
                 }
-                let button = ctx.mount_box(parent, layout, vis);
+                let node = ctx.mount_box(parent, layout, vis);
                 ctx.configure_interactive(
-                    button,
+                    node,
                     accesskit::Role::Button,
                     self.label.clone(),
                     None,
                     is_blocked,
-                    self.cursor,
+                    Cursor::Pointer,
                 );
-                let m = ctx.theme.motion;
+                attach_button_motion(ctx, node, rest_bg, rest_b, is_blocked);
+                (node, fg, None)
+            }
+            ButtonStyle::TintOnly => {
+                let mut vis = VisualStyle::default().with_radius(ctx.theme.radius.base);
+                if is_blocked {
+                    vis = vis.with_opacity(0.50);
+                }
+                let node = ctx.mount_box(parent, layout, vis);
+                ctx.configure_interactive(
+                    node,
+                    accesskit::Role::Button,
+                    self.label.clone(),
+                    None,
+                    is_blocked,
+                    Cursor::Pointer,
+                );
                 if !is_blocked {
+                    let m = ctx.theme.motion;
                     ctx.window.set_state_style(
-                        button,
+                        node,
                         NodeStateStyle::default()
                             .with_focus_ring(ctx.theme.focus_ring())
                             .with_durations(m.hover_duration_s, m.press_duration_s),
                     );
                 }
-                if let Some(cb) = on_click {
-                    wire_gated_click(ctx, button, Rc::clone(&blocked), cb);
-                }
-                let colors = self.resolved_tint_colors(&ctx.theme);
-                let icon = ctx.icon(button, self.icon, icon_sz.0, colors.rest);
-                ctx.set_pointer_transparent(icon);
-                if !is_blocked {
-                    ctx.window
-                        .set_state_style(icon, icon_tint_state_style(&ctx.theme, button, colors));
-                }
-                (button, colors.rest, icon)
+                let colors = resolve_tint_colors(
+                    &ctx.theme,
+                    self.tone,
+                    self.active,
+                    self.tint_colors,
+                    self.icon_color,
+                );
+                (node, colors.rest, Some(colors))
             }
         };
-        if self.loading {
-            ctx.set_layout_style(
-                icon_node,
-                ls().size(icon_sz, icon_sz).flex_shrink(0.0).display_none(),
-            );
+        if let Some(cb) = on_click {
+            wire_gated_click(ctx, node, Rc::clone(&blocked), cb);
         }
-        let spinner_slot = ctx.mount_box_plain(
-            button,
+        let fg_state = tint_colors_opt
+            .filter(|_| !is_blocked)
+            .map(|c| button_tint_state_style(&ctx.theme, node, c));
+        let lead_color = match self.style {
+            ButtonStyle::Surface => self.icon_color.unwrap_or(fg),
+            ButtonStyle::TintOnly => fg,
+        };
+        let spinner_color = if self.icon_only { lead_color } else { fg };
+        let leading_icon_node = self.leading_icon.map(|ic| {
+            let ic_node = ctx.icon(node, ic, icon_sz.0, lead_color);
+            ctx.set_pointer_transparent(ic_node);
             if self.loading {
-                ls().row().align_center().flex_shrink(0.0)
-            } else {
-                ls().display_none()
-            },
-        );
-        ctx.set_pointer_transparent(spinner_slot);
-        if self.loading {
-            let sp = Spinner::new(icon_sz)
-                .color(fg_for_spinner)
-                .mount(ctx, spinner_slot);
-            ctx.set_pointer_transparent(sp);
-        }
+                ctx.set_layout_style(
+                    ic_node,
+                    ls().size(icon_sz, icon_sz).flex_shrink(0.0).display_none(),
+                );
+            }
+            if let Some(ref st) = fg_state {
+                ctx.window.set_state_style(ic_node, st.clone());
+            }
+            (ic_node, ic)
+        });
+        let spinner_slot = self.loading.then(|| {
+            let slot = ctx.mount_box_plain(node, ls().row().align_center().flex_shrink(0.0));
+            ctx.set_pointer_transparent(slot);
+            let sp_node = Spinner::new(icon_sz).color(spinner_color).mount(ctx, slot);
+            ctx.set_pointer_transparent(sp_node);
+            slot
+        });
+        let label_node = (!self.icon_only).then(|| {
+            let lbl = ctx.text_plain(
+                node,
+                self.label.clone(),
+                button_text_style(&ctx.theme, self.size, self.tone, fg, self.tabular),
+            );
+            ctx.set_pointer_transparent(lbl);
+            if let Some(ref st) = fg_state {
+                ctx.window.set_state_style(lbl, st.clone());
+            }
+            lbl
+        });
+        let trailing_icon_node = self.trailing_icon.map(|ic| {
+            let ic_node = ctx.icon(node, ic, icon_sz.0, fg);
+            ctx.set_pointer_transparent(ic_node);
+            if let Some(ref st) = fg_state {
+                ctx.window.set_state_style(ic_node, st.clone());
+            }
+            (ic_node, ic)
+        });
         if let Some(tip) = &self.tooltip {
-            ctx.window.set_tooltip(button, Some(tip.clone()));
+            ctx.window.set_tooltip(node, Some(tip.clone()));
         }
-        IconButtonHandle {
-            button,
-            icon_node,
+        ButtonHandle {
+            root: node,
+            label_node,
             spinner_slot,
-            icon: self.icon,
+            leading_icon_node: leading_icon_node.map(|(n, _)| n),
+            trailing_icon_node: trailing_icon_node.map(|(n, _)| n),
+            blocked,
+            overrides: ButtonOverrides::from_parts(
+                self.icon_size,
+                self.icon_color,
+                self.tint_colors,
+            ),
+            leading_icon: self.leading_icon,
+            trailing_icon: self.trailing_icon,
+            size: self.size,
             tone: self.tone,
             style: self.style,
-            size: self.size,
+            icon_only: self.icon_only,
+            full_width: self.full_width,
             active: self.active,
             disabled: self.disabled,
             loading: self.loading,
-            icon_size: self.icon_size,
-            icon_color: self.icon_color,
-            tint_colors: self.tint_colors,
-            cursor: self.cursor,
-            blocked,
+            tabular: self.tabular,
         }
     }
 }

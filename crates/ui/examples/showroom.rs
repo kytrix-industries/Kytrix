@@ -5,9 +5,7 @@ use ui::{
     app::Window,
     chart::{BarInstance, ChartContent, PolylineLayer},
     controls::{
-        button::{
-            Button, ButtonTone, IconButton, IconButtonStyle, SegmentedControl, SegmentedOption,
-        },
+        button::{Button, ButtonStyle, ButtonTone, SegmentedControl, SegmentedOption},
         feedback::{
             AlertBanner, AlertTone, Badge, BadgeTone, BrandLoader, ProgressBar, RatioBar, Spinner,
             ToastHost, ToastItem, ToastTone,
@@ -290,21 +288,21 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
             .tone(ButtonTone::Default)
             .leading_icon(IconName::Globe)
             .mount(&mut ctx, tb_right);
-        IconButton::new(IconName::Settings, "Settings")
+        Button::icon(IconName::Settings, "Settings")
             .size(ControlSize::Xs)
-            .style(IconButtonStyle::TintOnly)
+            .style(ButtonStyle::TintOnly)
             .mount(&mut ctx, tb_right);
-        IconButton::new(IconName::Minimize, "Minimize")
+        Button::icon(IconName::Minimize, "Minimize")
             .size(ControlSize::Xs)
-            .style(IconButtonStyle::TintOnly)
+            .style(ButtonStyle::TintOnly)
             .mount(&mut ctx, tb_right);
-        IconButton::new(IconName::Maximize, "Maximize")
+        Button::icon(IconName::Maximize, "Maximize")
             .size(ControlSize::Xs)
-            .style(IconButtonStyle::TintOnly)
+            .style(ButtonStyle::TintOnly)
             .mount(&mut ctx, tb_right);
-        IconButton::new(IconName::Close, "Close")
+        Button::icon(IconName::Close, "Close")
             .size(ControlSize::Xs)
-            .style(IconButtonStyle::TintOnly)
+            .style(ButtonStyle::TintOnly)
             .tone(ButtonTone::Danger)
             .mount(&mut ctx, tb_right);
 
@@ -340,9 +338,9 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
         Badge::new("Xs / Sm / Md")
             .tone(BadgeTone::Neutral)
             .mount(&mut ctx, c1_hdr_r);
-        IconButton::new(IconName::Refresh, "Refresh")
+        Button::icon(IconName::Refresh, "Refresh")
             .size(ControlSize::Xs)
-            .style(IconButtonStyle::TintOnly)
+            .style(ButtonStyle::TintOnly)
             .mount(&mut ctx, c1_hdr_r);
 
         let (_, c1_tb) = PaneToolbar::new().mount(&mut ctx, col1);
@@ -379,7 +377,7 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
             .tone(ButtonTone::Default)
             .active(true)
             .mount(&mut ctx, c1_tb);
-        IconButton::new(IconName::Refresh, "Refresh toolbar")
+        Button::icon(IconName::Refresh, "Refresh toolbar")
             .size(ControlSize::Xs)
             .tone(ButtonTone::Default)
             .mount(&mut ctx, c1_tb);
@@ -397,7 +395,7 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
         );
 
         let sec_btn = SectionCard::new()
-            .title("Buttons, IconButtons & SegmentedControl (Xs 24 / Md 32)")
+            .title("Buttons (Surface / TintOnly) & SegmentedControl")
             .padding(LogicalEdges::all(sp.md))
             .gap(sp.sm)
             .mount(&mut ctx, c1_body);
@@ -426,16 +424,16 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
             .tone(ButtonTone::Primary)
             .loading(true)
             .mount(&mut ctx, btn_r2);
-        IconButton::new(IconName::Settings, "Surface")
+        Button::icon(IconName::Settings, "Surface")
             .size(ControlSize::Xs)
             .tone(ButtonTone::Default)
             .mount(&mut ctx, btn_r2);
-        IconButton::new(IconName::Pin, "Active")
+        Button::icon(IconName::Pin, "Active")
             .size(ControlSize::Xs)
             .tone(ButtonTone::Default)
             .active(true)
             .mount(&mut ctx, btn_r2);
-        IconButton::new(IconName::Trash, "Disabled icon")
+        Button::icon(IconName::Trash, "Disabled icon")
             .size(ControlSize::Xs)
             .disabled(true)
             .mount(&mut ctx, btn_r2);
@@ -449,6 +447,23 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
         )
         .size(ControlSize::Xs)
         .mount(&mut ctx, btn_r2);
+        let btn_tint = row_wrap(&mut ctx, sec_btn, sp.xs.0, sp.xs.0);
+        for (lbl, tone, ic) in [
+            ("Tint Default", ButtonTone::Default, Some(IconName::Sliders)),
+            ("Tint Primary", ButtonTone::Primary, Some(IconName::Star)),
+            ("Tint Buy", ButtonTone::Buy, Some(IconName::ArrowUp)),
+            ("Tint Sell", ButtonTone::Sell, Some(IconName::ArrowDown)),
+            ("Tint Danger", ButtonTone::Danger, Some(IconName::Trash)),
+        ] {
+            let mut b = Button::new(lbl)
+                .style(ButtonStyle::TintOnly)
+                .tone(tone)
+                .size(ControlSize::Xs);
+            if let Some(i) = ic {
+                b = b.leading_icon(i);
+            }
+            b.mount(&mut ctx, btn_tint);
+        }
         let btn_r3 = row_wrap(&mut ctx, sec_btn, sp.xs.0, sp.xs.0);
         Button::new("Md Primary")
             .size(ControlSize::Md)
@@ -458,7 +473,7 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
         Button::new("Md Default")
             .size(ControlSize::Md)
             .mount(&mut ctx, btn_r3);
-        IconButton::new(IconName::Settings, "Md Icon")
+        Button::icon(IconName::Settings, "Md Icon")
             .size(ControlSize::Md)
             .tone(ButtonTone::Default)
             .mount(&mut ctx, btn_r3);
@@ -729,7 +744,7 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
         let (_, c1_ft_l, c1_ft_r) = PaneFooter::new().mount(&mut ctx, col1);
         ctx.mount_text(
             c1_ft_l,
-            "PaneFooter 28px · 4px Quantum Grid",
+            "PaneFooter 32px · 4px Quantum Grid",
             TextRole::CompactLabel,
             p.text_muted,
             LayoutStyle::default(),
@@ -1162,11 +1177,11 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
         )
         .size(ControlSize::Xs)
         .mount(&mut ctx, hud_bar);
-        IconButton::new(IconName::Compass, "Crosshair")
+        Button::icon(IconName::Compass, "Crosshair")
             .size(ControlSize::Xs)
             .tone(ButtonTone::Default)
             .mount(&mut ctx, hud_bar);
-        IconButton::new(IconName::Sliders, "Indicators")
+        Button::icon(IconName::Sliders, "Indicators")
             .size(ControlSize::Xs)
             .tone(ButtonTone::Default)
             .active(true)

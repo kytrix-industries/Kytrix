@@ -223,10 +223,13 @@ fn apply_trigger_style(
     theme: &Theme,
     open: bool,
     disabled: bool,
+    ghost: bool,
 ) {
     let (p, m) = (theme.palette, theme.motion);
     let mut vis = if open {
         bg_vis(p.accent_soft, theme.radius.base)
+    } else if ghost {
+        bg_vis(Color::TRANSPARENT, theme.radius.base)
     } else {
         theme.surface_visual(SurfaceRole::Control)
     };
@@ -261,6 +264,8 @@ fn apply_trigger_style(
     }
     let (rest, hover, pressed) = if open {
         (p.accent_soft, p.accent_soft_hover, p.accent_soft_press)
+    } else if ghost {
+        (Color::TRANSPARENT, p.hover_veil, p.active_veil)
     } else {
         (p.control, p.control_hover, p.control_press)
     };
@@ -304,6 +309,7 @@ fn sync_trigger_label_tint(
     label_node: Option<NodeId>,
     has_selection: bool,
     open: bool,
+    ghost: bool,
     theme: &Theme,
 ) {
     let Some(ln) = label_node else {
@@ -312,7 +318,11 @@ fn sync_trigger_label_tint(
     let fg = if open {
         theme.palette.accent
     } else if has_selection {
-        theme.palette.text_primary
+        if ghost {
+            theme.palette.text_secondary
+        } else {
+            theme.palette.text_primary
+        }
     } else {
         theme.palette.text_muted
     };
@@ -333,6 +343,7 @@ fn sync_trigger_display(
     options: &[SelectOption],
     selected: Option<usize>,
     placeholder: &SmolStr,
+    ghost: bool,
     theme: &Theme,
 ) {
     let p = theme.palette;
@@ -340,7 +351,11 @@ fn sync_trigger_display(
     let sel = sel_opt.map(SelectOption::trigger_text);
     let cur = sel.clone().unwrap_or_else(|| placeholder.clone());
     let fg = if sel.is_some() {
-        p.text_primary
+        if ghost {
+            p.text_secondary
+        } else {
+            p.text_primary
+        }
     } else {
         p.text_muted
     };
@@ -861,6 +876,7 @@ struct SelectRt {
     popup_side: PopupSide,
     popup_align: PopupAlign,
     anim: bool,
+    ghost: bool,
     theme: Arc<Theme>,
     trigger: NodeId,
     trigger_icon_node: Option<NodeId>,
@@ -912,6 +928,7 @@ impl SelectHandle {
                 &st.options,
                 clamped,
                 &self.rt.placeholder,
+                self.rt.ghost,
                 theme,
             );
             let vp = st.open.as_ref().map(|o| o.vp);
@@ -964,6 +981,7 @@ impl SelectHandle {
             &st.options,
             st.selected,
             &self.rt.placeholder,
+            self.rt.ghost,
             theme,
         );
     }
@@ -984,7 +1002,14 @@ impl SelectHandle {
             window.dismiss_overlay(pid);
         }
         let open = self.rt.state.borrow().open.is_some();
-        apply_trigger_style(window, self.rt.trigger, theme, open, disabled);
+        apply_trigger_style(
+            window,
+            self.rt.trigger,
+            theme,
+            open,
+            disabled,
+            self.rt.ghost,
+        );
         true
     }
 
@@ -1015,11 +1040,13 @@ widget_struct! {
         icon_only_trigger: bool = false,
         tooltip: Option<SmolStr> = None,
         disabled: bool = false,
+        ghost: bool = false,
         animate_enter: bool = true,
     }
     new(options: Vec<SelectOption> => options: Vec<SelectOption> = options, selected: Option<usize> => selected: Option<usize> = selected)
     setters {
         const disabled: bool;
+        const ghost: bool;
         into placeholder: SmolStr;
         const size: ControlSize;
         const width: LogicalPx;
@@ -1073,7 +1100,11 @@ impl Select {
         let sel = sel_opt.map(SelectOption::trigger_text);
         let cur = sel.clone().unwrap_or_else(|| self.placeholder.clone());
         let fg = if sel.is_some() {
-            p.text_primary
+            if self.ghost {
+                p.text_secondary
+            } else {
+                p.text_primary
+            }
         } else {
             p.text_muted
         };
@@ -1086,7 +1117,14 @@ impl Select {
             Cursor::Pointer,
         );
         ctx.set_a11y_expanded(trigger, Some(false));
-        apply_trigger_style(ctx.window, trigger, &ctx.theme, false, self.disabled);
+        apply_trigger_style(
+            ctx.window,
+            trigger,
+            &ctx.theme,
+            false,
+            self.disabled,
+            self.ghost,
+        );
         let (trigger_icon_node, label_node) = if self.icon_only_trigger {
             let icon = sel_opt
                 .and_then(|o| o.icon)
@@ -1130,6 +1168,7 @@ impl Select {
             popup_side: self.popup_side,
             popup_align: self.popup_align,
             anim: self.animate_enter,
+            ghost: self.ghost,
             theme: Arc::clone(&ctx.theme),
             trigger,
             trigger_icon_node,
@@ -1166,8 +1205,8 @@ fn sync_select_open(win: &mut Window, rt: &SelectRt, open: bool) {
         let st = rt.state.borrow();
         (st.disabled, st.selected.is_some())
     };
-    apply_trigger_style(win, rt.trigger, &rt.theme, open, disabled);
-    sync_trigger_label_tint(win, rt.label_node, has_sel, open, &rt.theme);
+    apply_trigger_style(win, rt.trigger, &rt.theme, open, disabled, rt.ghost);
+    sync_trigger_label_tint(win, rt.label_node, has_sel, open, rt.ghost, &rt.theme);
     sync_trigger_chevron(win, rt.chevron_node, rt.popup_side, open, &rt.theme);
     win.mark_scene_dirty();
 }
@@ -1263,6 +1302,7 @@ fn commit_select_option(rt: &Rc<SelectRt>, window: &mut Window, idx: usize) {
             &st.options,
             Some(idx),
             &rt.placeholder,
+            rt.ghost,
             &rt.theme,
         );
     }
@@ -1497,6 +1537,7 @@ impl ComboboxHandle {
                 &st.options,
                 clamped,
                 &self.rt.placeholder,
+                false,
                 theme,
             );
             let vp = st.open.as_ref().map(|o| o.vp);
@@ -1549,6 +1590,7 @@ impl ComboboxHandle {
             &st.options,
             st.selected,
             &self.rt.placeholder,
+            false,
             theme,
         );
     }
@@ -1569,7 +1611,7 @@ impl ComboboxHandle {
             window.dismiss_overlay(id);
         }
         let open = self.rt.state.borrow().open.is_some();
-        apply_trigger_style(window, self.rt.trigger, theme, open, disabled);
+        apply_trigger_style(window, self.rt.trigger, theme, open, disabled, false);
         true
     }
 
@@ -1658,7 +1700,7 @@ impl Combobox {
             Cursor::Pointer,
         );
         ctx.set_a11y_expanded(trigger, Some(false));
-        apply_trigger_style(ctx.window, trigger, &ctx.theme, false, self.disabled);
+        apply_trigger_style(ctx.window, trigger, &ctx.theme, false, self.disabled, false);
         let trigger_icon_node = self.leading_icon.map(|icon| {
             let lead = ctx.icon(trigger, icon, self.size.icon_size().px().0, p.text_muted);
             ctx.set_pointer_transparent(lead);
@@ -1721,8 +1763,8 @@ fn sync_combo_open(win: &mut Window, rt: &ComboboxRt, open: bool) {
         let st = rt.state.borrow();
         (st.disabled, st.selected.is_some())
     };
-    apply_trigger_style(win, rt.trigger, &rt.theme, open, disabled);
-    sync_trigger_label_tint(win, rt.label_node, has_sel, open, &rt.theme);
+    apply_trigger_style(win, rt.trigger, &rt.theme, open, disabled, false);
+    sync_trigger_label_tint(win, rt.label_node, has_sel, open, false, &rt.theme);
     sync_trigger_chevron(win, rt.chevron_node, rt.popup_side, open, &rt.theme);
     win.mark_scene_dirty();
 }
@@ -1771,6 +1813,7 @@ fn commit_combobox_option(rt: &Rc<ComboboxRt>, window: &mut Window, idx: usize) 
             &st.options,
             Some(idx),
             &rt.placeholder,
+            false,
             &rt.theme,
         );
     }
@@ -2246,8 +2289,15 @@ fn sync_multi_open(win: &mut Window, rt: &MultiRt, open: bool) {
         let st = rt.state.borrow();
         (st.disabled, !st.selection.is_empty())
     };
-    apply_trigger_style(win, rt.nodes.trigger, &rt.theme, open, disabled);
-    sync_trigger_label_tint(win, Some(rt.nodes.label_node), has_sel, open, &rt.theme);
+    apply_trigger_style(win, rt.nodes.trigger, &rt.theme, open, disabled, false);
+    sync_trigger_label_tint(
+        win,
+        Some(rt.nodes.label_node),
+        has_sel,
+        open,
+        false,
+        &rt.theme,
+    );
     sync_trigger_chevron(win, rt.nodes.chevron_node, rt.popup_side, open, &rt.theme);
     win.mark_scene_dirty();
 }
@@ -2751,7 +2801,7 @@ fn mount_multi_rt(
         Cursor::Pointer,
     );
     ctx.set_a11y_expanded(trigger, Some(false));
-    apply_trigger_style(ctx.window, trigger, &ctx.theme, false, cfg.disabled);
+    apply_trigger_style(ctx.window, trigger, &ctx.theme, false, cfg.disabled, false);
 
     if let Some(icon) = cfg.leading_icon {
         let lead = ctx.icon(trigger, icon, cfg.size.icon_size().px().0, p.text_muted);
@@ -3006,7 +3056,7 @@ impl MultiRt {
             sync_multi_trigger_state(window, self, &mut st, theme);
             st.open.is_some()
         };
-        apply_trigger_style(window, self.nodes.trigger, theme, open, disabled);
+        apply_trigger_style(window, self.nodes.trigger, theme, open, disabled, false);
         true
     }
 

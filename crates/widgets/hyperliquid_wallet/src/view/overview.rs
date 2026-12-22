@@ -13,8 +13,8 @@ use ui::{
     color::Color,
     controls::{
         button::{
-            Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle, SegmentedControl,
-            SegmentedControlHandle, SegmentedOption,
+            Button, ButtonHandle, ButtonTone, SegmentedControl, SegmentedControlHandle,
+            SegmentedOption,
         },
         overlay::{HoverCard, PersistentHoverCardHandle},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
@@ -268,15 +268,15 @@ pub struct OverviewView {
     range_seg_host: NodeId,
     range_seg: SegmentedControlHandle,
     sort_select: SelectHandle,
-    sort_dir_btn: IconButtonHandle,
+    sort_dir_btn: ButtonHandle,
     tag_select: SelectHandle,
     tags_cb_state: Rc<RefCell<Vec<SmolStr>>>,
     chart_mode_host: NodeId,
     chart_mode_seg: SegmentedControlHandle,
-    privacy_btn: IconButtonHandle,
+    privacy_btn: ButtonHandle,
     alerts_btn: ButtonHandle,
     explorer_select: SelectHandle,
-    refresh_btn: IconButtonHandle,
+    refresh_btn: ButtonHandle,
     manage_btn: ButtonHandle,
     live_feed_btn: ButtonHandle,
 
@@ -346,7 +346,7 @@ impl OverviewView {
                 .min_height(px(TOOLBAR_HEIGHT_PX))
                 .flex_shrink(0.0)
                 .wrap()
-                .padding(LogicalEdges::xy(sp.sm, px(4.0)))
+                .padding(LogicalEdges::all(sp.xs))
                 .align_center()
                 .justify_between(),
         );
@@ -386,7 +386,7 @@ impl OverviewView {
 
         let q_dir = Rc::clone(&actions);
         let w_dir = dispatcher.clone();
-        let sort_dir_btn = IconButton::new(
+        let sort_dir_btn = Button::icon(
             match config.wallet_sort_dir {
                 SortDirection::Asc => IconName::SortAsc,
                 SortDirection::Desc => IconName::SortDesc,
@@ -457,7 +457,7 @@ impl OverviewView {
 
         let q_priv = Rc::clone(&actions);
         let w_priv = dispatcher.clone();
-        let privacy_btn = IconButton::new(
+        let privacy_btn = Button::icon(
             if config.privacy_mode {
                 IconName::EyeOff
             } else {
@@ -514,7 +514,7 @@ impl OverviewView {
 
         let q_ref = Rc::clone(&actions);
         let w_ref = dispatcher.clone();
-        let refresh_btn = IconButton::new(
+        let refresh_btn = Button::icon(
             IconName::Refresh,
             lang.text("widget.hyperliquid_wallet.refresh_all"),
         )

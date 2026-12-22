@@ -13,7 +13,7 @@ use ui::{
     app::Window,
     color::Color,
     controls::{
-        button::{Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle},
+        button::{Button, ButtonHandle, ButtonTone},
         feedback::{Badge, BadgeHandle, BadgeTone},
         tooltip::Tooltip,
     },
@@ -190,7 +190,7 @@ pub struct TweetSlotDom {
     handle_node: NodeId,
     time_node: NodeId,
     translate_btn_slot: NodeId,
-    star_btn: IconButtonHandle,
+    star_btn: ButtonHandle,
     body_node: NodeId,
     translation_box: NodeId,
     translation_toggle_slot: NodeId,
@@ -424,19 +424,18 @@ impl TweetSlotDom {
         let translate_btn_slot =
             mount_box_plain(ctx, header_actions, ls().flex_shrink(0.0).display_none());
         let act_tr = Rc::clone(actions);
-        let translate_btn =
-            IconButton::new(IconName::Translate, lang.text("widget.x_feed.translate"))
-                .size(ControlSize::Xs)
-                .tone(ButtonTone::Ghost)
-                .mount_with(ctx, translate_btn_slot, move || {
-                    act_tr
-                        .borrow_mut()
-                        .push(SlotAction::ToggleTranslate(slot_index));
-                });
+        let translate_btn = Button::icon(IconName::Translate, lang.text("widget.x_feed.translate"))
+            .size(ControlSize::Xs)
+            .tone(ButtonTone::Ghost)
+            .mount_with(ctx, translate_btn_slot, move || {
+                act_tr
+                    .borrow_mut()
+                    .push(SlotAction::ToggleTranslate(slot_index));
+            });
         Tooltip::plain(lang.text("widget.x_feed.translate")).attach(ctx, translate_btn.root());
 
         let act_vip = Rc::clone(actions);
-        let star_btn = IconButton::new(IconName::Star, lang.text("widget.x_feed.ctx_mark_vip"))
+        let star_btn = Button::icon(IconName::Star, lang.text("widget.x_feed.ctx_mark_vip"))
             .size(ControlSize::Xs)
             .tone(ButtonTone::Ghost)
             .mount_with(ctx, header_actions, move || {
@@ -444,7 +443,7 @@ impl TweetSlotDom {
             });
 
         let act_open = Rc::clone(actions);
-        let open_btn = IconButton::new(
+        let open_btn = Button::icon(
             IconName::ExternalLink,
             lang.text("widget.x_feed.ctx_open_x"),
         )

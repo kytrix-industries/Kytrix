@@ -5,7 +5,7 @@ use ui::{
     app::Window,
     color::Color,
     controls::{
-        button::{Button, ButtonTone, IconButton},
+        button::{Button, ButtonTone},
         input::{SearchInput, TextInput},
         navigation::ScrollArea,
         overlay::{ModalHandle, ModalPreset, ModalShell},
@@ -945,7 +945,7 @@ fn mount_line_series_editor(
 
         let period = line.period;
         let dec_act = Rc::clone(&actions);
-        IconButton::new(IconName::Minus, format_smolstr!("{} -", kind.code()))
+        Button::icon(IconName::Minus, format_smolstr!("{} -", kind.code()))
             .size(ControlSize::Xs)
             .disabled(period <= PERIOD_MIN)
             .mount_with(ctx, left_group, move || {
@@ -991,7 +991,7 @@ fn mount_line_series_editor(
         let _ = (text_node, error_node);
 
         let inc_act = Rc::clone(&actions);
-        IconButton::new(IconName::Plus, format_smolstr!("{} +", kind.code()))
+        Button::icon(IconName::Plus, format_smolstr!("{} +", kind.code()))
             .size(ControlSize::Xs)
             .disabled(period >= PERIOD_MAX)
             .mount_with(ctx, left_group, move || {
@@ -1053,7 +1053,7 @@ fn mount_line_series_editor(
 
         if can_remove {
             let rm_act = Rc::clone(&actions);
-            IconButton::new(
+            Button::icon(
                 IconName::Trash,
                 lang.text("widget.candlestick.indicator.remove_line"),
             )
@@ -1118,7 +1118,7 @@ fn mount_period_field(
     );
 
     let dec_cb = Rc::clone(&cb);
-    IconButton::new(IconName::Minus, format_smolstr!("{label} -"))
+    Button::icon(IconName::Minus, format_smolstr!("{label} -"))
         .size(ControlSize::Xs)
         .disabled(value <= PERIOD_MIN)
         .mount_with(ctx, controls, move || {
@@ -1150,7 +1150,7 @@ fn mount_period_field(
         );
 
     let inc_cb = Rc::clone(&cb);
-    IconButton::new(IconName::Plus, format_smolstr!("{label} +"))
+    Button::icon(IconName::Plus, format_smolstr!("{label} +"))
         .size(ControlSize::Xs)
         .disabled(value >= PERIOD_MAX)
         .mount_with(ctx, controls, move || {

@@ -423,9 +423,14 @@ impl Painter<'_> {
             geom.physical_rect[3],
         ];
         let lr = lrect(dr.map(|v| v / dpr));
-        let st = (!self.w.state_styles().is_empty())
-            .then(|| self.w.state_styles().get(&node).cloned())
-            .flatten();
+        let st = if self.w.state_styles().is_empty() {
+            PaintStateMeta::default()
+        } else {
+            self.w
+                .state_styles()
+                .get(&node)
+                .map_or_else(PaintStateMeta::default, PaintStateMeta::from_style)
+        };
         let static_tf = vis.transform.to_affine(lr);
         let has_static_tf = !static_tf.is_identity();
         let has_bd = vis.backdrop_blur.0 > 0.0;
@@ -437,7 +442,7 @@ impl Painter<'_> {
             || self.w.timeline().node_has_active_opacity(node);
         let layer = !has_bd && child_cnt > 0 && (node_op < 0.999 || anim_layer);
         let need_slot =
-            has_binding || st.is_some() || has_static_tf || (layer && w.inherit_slot != 0);
+            has_binding || st.present || has_static_tf || (layer && w.inherit_slot != 0);
         let (own_slot, inherit_slot, layer_slot) = if need_slot {
             let affine_anim = self.w.timeline().node_has_affine_track(node);
             let static_phys = if has_static_tf {
@@ -470,11 +475,7 @@ impl Painter<'_> {
         };
         let untr = own_slot == 0 && world_tf.is_identity();
         let on_screen = !untr || snap.rect_override().is_some() || hits_aabb(dr, w.clip_aabb);
-        let has_out = vis.shadow.is_some()
-            || vis.focus_ring.is_some()
-            || st
-                .as_ref()
-                .is_some_and(|s| s.focus_ring.is_some() || s.targets().any(|t| t.shadow.is_some()));
+        let has_out = vis.shadow.is_some() || vis.focus_ring.is_some() || st.has_out;
         if untr && !on_screen && !has_out && clip != Clip::None && self.w.editors().is_empty() {
             return;
         }
@@ -520,21 +521,25 @@ impl Painter<'_> {
                 cursor,
             });
         }
-        let is_image = matches!(kind, NodeKind::Image(_));
+        let is_fg_tinted = matches!(kind, NodeKind::Image(_) | NodeKind::Text(_));
         if on_screen || has_out || has_bd {
-            let active_shadow = (!is_image)
+            let active_shadow = (!is_fg_tinted)
                 .then(|| self.w.resolved_state_shadow(node))
                 .flatten();
             self.emit_box_visual(
                 &vis,
-                (!is_image).then_some(st.as_ref()).flatten(),
+                if is_fg_tinted {
+                    PaintStateMeta::default()
+                } else {
+                    st
+                },
                 active_shadow,
                 &snap,
                 dr,
                 dev_r,
                 eff_op,
-                if is_image { inherit_slot } else { own_slot },
-                !is_image,
+                if is_fg_tinted { inherit_slot } else { own_slot },
+                !is_fg_tinted,
             );
         }
         let (clip_pushed, child_hc, child_aabb) = match clip {
@@ -594,15 +599,18 @@ impl Painter<'_> {
                 .then_some(self.parent_row_cy);
                 self.paint_text(
                     node,
-                    geom.local_rect.size.width.0,
-                    lr,
-                    dr,
-                    row_center_y,
+                    TextPaintGeom {
+                        local_w: geom.local_rect.size.width.0,
+                        lr,
+                        dr,
+                        row_center_y,
+                    },
                     eff_op,
                     inherit_slot,
+                    snap.fill,
                 );
             }
-            NodeKind::Image(_) if on_screen && (eff_op > 0.0 || has_binding || st.is_some()) => {
+            NodeKind::Image(_) if on_screen && (eff_op > 0.0 || has_binding || st.present) => {
                 self.emit_image(node, dr, dev_r, eff_op, own_slot)
             }
             NodeKind::Chart(_) if on_screen => {
@@ -696,14 +704,13 @@ impl Painter<'_> {
         }
         let ring = vis.focus_ring.or_else(|| {
             self.focus_visible
-                .then_some(st.as_ref())
+                .then_some(st.focus_ring)
                 .flatten()
-                .filter(|s| {
+                .filter(|_| {
                     self.focused_node.is_some_and(|f| {
-                        f == node || (s.match_focus_within && self.w.tree().is_ancestor(node, f))
+                        f == node || (st.match_focus_within && self.w.tree().is_ancestor(node, f))
                     })
                 })
-                .and_then(|s| s.focus_ring)
         });
         if let Some(ring) = ring
             && ring.width.0 > 0.0
@@ -752,7 +759,7 @@ impl Painter<'_> {
     fn emit_box_visual(
         &mut self,
         vis: &VisualStyle,
-        st: Option<&NodeStateStyle>,
+        st: PaintStateMeta,
         active_shadow: Option<ShadowStyle>,
         snap: &NodeMotionSnapshot,
         dr: [f32; 4],
@@ -777,10 +784,8 @@ impl Painter<'_> {
         let sh = active_shadow.or(vis.shadow).unwrap_or_default();
         let has_sh = !sh.color.is_transparent() && (sh.blur.0 > 0.0 || sh.spread.0 != 0.0);
         let has_bd = vis.border.width.0 > 0.0 && !vis.border.color.is_transparent();
-        let anim_bd =
-            snap.border_color.is_some() || st.is_some_and(NodeStateStyle::animates_border);
-        let anim_fill = allow_anim_fill
-            && (snap.fill.is_some() || st.is_some_and(NodeStateStyle::animates_fill));
+        let anim_bd = snap.border_color.is_some() || st.animates_border;
+        let anim_fill = allow_anim_fill && (snap.fill.is_some() || st.animates_fill);
         if !(has_sh || has_bd || vis.gradient.is_some() || anim_bd) {
             if !vis.background.is_transparent() || anim_fill {
                 self.emit_solid(dr, dev_r, premul_opt(vis.background, op), motion_id);
@@ -896,13 +901,17 @@ impl Painter<'_> {
     fn paint_text(
         &mut self,
         node: NodeId,
-        local_w: f32,
-        lr: LogicalRect,
-        dr: [f32; 4],
-        row_center_y: Option<f32>,
+        geom: TextPaintGeom,
         op: f32,
         mid: u32,
+        fill_override: Option<Color>,
     ) {
+        let TextPaintGeom {
+            local_w,
+            lr,
+            dr,
+            row_center_y,
+        } = geom;
         let ed_opt = self.w.text_to_editor().get(&node).copied();
         let c_opt = self.w.texts().get(node);
         let text_len = c_opt.map_or(0, |c| c.text.len());
@@ -989,9 +998,9 @@ impl Painter<'_> {
                 }
             }
             if let Some(ref ps) = ph_shaped {
-                self.emit_glyphs(ps, tdr, op, mid);
+                self.emit_glyphs(ps, tdr, op, mid, fill_override);
             } else if text_len > 0 {
-                self.emit_glyphs(&shaped, tdr, op, mid);
+                self.emit_glyphs(&shaped, tdr, op, mid, None);
             }
             if focused && self.caret_visible {
                 let cr = if shaped.lines.is_empty() {
@@ -1052,9 +1061,9 @@ impl Painter<'_> {
                 }
             }
             if let Some(cy) = cjk_row_center_y {
-                self.emit_glyphs_cjk_centered(&shaped, tr, op, mid, cy);
+                self.emit_glyphs_cjk_centered(&shaped, tr, op, mid, cy, fill_override);
             } else {
-                self.emit_glyphs(&shaped, tr, op, mid);
+                self.emit_glyphs(&shaped, tr, op, mid, fill_override);
             }
         }
     }
@@ -1067,6 +1076,7 @@ impl Painter<'_> {
         op: f32,
         mid: u32,
         cy: f32,
+        color_override: Option<Color>,
     ) {
         let (dpr, atlas_sz) = (self.dpr, self.atlas.page_size() as f32);
         let hint_grid = dpr < 2.0;
@@ -1115,7 +1125,7 @@ impl Painter<'_> {
         });
         for (run_idx, gx, g_y, e) in entries {
             let run = &runs[run_idx];
-            let col = premul_opt(run.color, op);
+            let col = premul_opt(color_override.unwrap_or(run.color), op);
             let gy = gy_snapped.map_or(dr[1] + (run.baseline + g_y) * dpr, |b| b + g_y * dpr);
             let q = TexQuad::glyph(
                 [
@@ -1142,18 +1152,30 @@ impl Painter<'_> {
                     (run.advance * dpr).round().max(1.0),
                     snap_hairline_px(1.0, dpr),
                 ];
-                self.emit_solid(r, [0.0; 4], premul_opt(run.color, op), mid);
+                self.emit_solid(
+                    r,
+                    [0.0; 4],
+                    premul_opt(color_override.unwrap_or(run.color), op),
+                    mid,
+                );
             }
         }
     }
 
     #[inline]
-    fn emit_glyphs(&mut self, shaped: &ShapedParagraph, dr: [f32; 4], op: f32, mid: u32) {
+    fn emit_glyphs(
+        &mut self,
+        shaped: &ShapedParagraph,
+        dr: [f32; 4],
+        op: f32,
+        mid: u32,
+        color_override: Option<Color>,
+    ) {
         let (dpr, atlas_sz) = (self.dpr, self.atlas.page_size() as f32);
         let hint_grid = dpr < 2.0;
         for run in shaped.lines.iter().flat_map(|l| &l.runs) {
             let (col, cid, dev_fs) = (
-                premul_opt(run.color, op),
+                premul_opt(color_override.unwrap_or(run.color), op),
                 self.w.display_list().current_clip(),
                 run.font_size * dpr,
             );
@@ -1209,6 +1231,38 @@ impl Painter<'_> {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct PaintStateMeta {
+    present: bool,
+    has_out: bool,
+    animates_fill: bool,
+    animates_border: bool,
+    match_focus_within: bool,
+    focus_ring: Option<crate::style::FocusRingStyle>,
+}
+
+impl PaintStateMeta {
+    #[inline]
+    fn from_style(style: &NodeStateStyle) -> Self {
+        Self {
+            present: true,
+            has_out: style.focus_ring.is_some() || style.targets().any(|t| t.shadow.is_some()),
+            animates_fill: style.animates_fill(),
+            animates_border: style.animates_border(),
+            match_focus_within: style.match_focus_within,
+            focus_ring: style.focus_ring,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TextPaintGeom {
+    local_w: f32,
+    lr: LogicalRect,
+    dr: [f32; 4],
+    row_center_y: Option<f32>,
 }
 
 #[inline]

@@ -10,7 +10,7 @@ use ui::{
     app::Window,
     chart::ChartContent,
     controls::{
-        button::{Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle, IconButtonStyle},
+        button::{Button, ButtonHandle, ButtonStyle, ButtonTone},
         feedback::{Badge, BadgeHandle, BadgeTone},
         overlay::{ModalHandle, ModalPreset, ModalShell},
     },
@@ -76,12 +76,12 @@ struct InspectorBodyDom {
     title_label: NodeId,
     code_badge: BadgeHandle,
     asset_badge: BadgeHandle,
-    prev_btn: IconButtonHandle,
-    next_btn: IconButtonHandle,
-    pin_btn: IconButtonHandle,
+    prev_btn: ButtonHandle,
+    next_btn: ButtonHandle,
+    pin_btn: ButtonHandle,
     compare_btn: ButtonHandle,
-    copy_btn: IconButtonHandle,
-    close_btn: IconButtonHandle,
+    copy_btn: ButtonHandle,
+    close_btn: ButtonHandle,
     session_badge: BadgeHandle,
     countdown_label: NodeId,
     calendar_note_label: NodeId,
@@ -336,17 +336,17 @@ impl InspectorBodyDom {
 
         let action_bar = mount_box_plain(ctx, root, row_w(sp.xs.0).align_center().flex_shrink(0.0));
         let q_prev = Rc::clone(&actions);
-        let prev_btn = IconButton::new(IconName::ArrowUp, "Previous")
+        let prev_btn = Button::icon(IconName::ArrowUp, "Previous")
             .tone(ButtonTone::Ghost)
-            .style(IconButtonStyle::Surface)
+            .style(ButtonStyle::Surface)
             .size(ControlSize::Xs)
             .mount_with(ctx, action_bar, move || {
                 q_prev.borrow_mut().push(ViewAction::StepInspector(-1));
             });
         let q_next = Rc::clone(&actions);
-        let next_btn = IconButton::new(IconName::ArrowDown, "Next")
+        let next_btn = Button::icon(IconName::ArrowDown, "Next")
             .tone(ButtonTone::Ghost)
-            .style(IconButtonStyle::Surface)
+            .style(ButtonStyle::Surface)
             .size(ControlSize::Xs)
             .mount_with(ctx, action_bar, move || {
                 q_next.borrow_mut().push(ViewAction::StepInspector(1));
@@ -358,9 +358,9 @@ impl InspectorBodyDom {
         let topic_slot: Rc<RefCell<Option<MarketIndexTopic>>> = Rc::new(RefCell::new(None));
         let t_pin = Rc::clone(&topic_slot);
         let q_pin = Rc::clone(&actions);
-        let pin_btn = IconButton::new(IconName::Pin, "Pin")
+        let pin_btn = Button::icon(IconName::Pin, "Pin")
             .tone(ButtonTone::Ghost)
-            .style(IconButtonStyle::Surface)
+            .style(ButtonStyle::Surface)
             .size(ControlSize::Xs)
             .mount_with(ctx, action_bar, move || {
                 if let Some(t) = t_pin.borrow().clone() {
@@ -381,9 +381,9 @@ impl InspectorBodyDom {
 
         let t_cpy = Rc::clone(&topic_slot);
         let q_cpy = Rc::clone(&actions);
-        let copy_btn = IconButton::new(IconName::Copy, "Copy")
+        let copy_btn = Button::icon(IconName::Copy, "Copy")
             .tone(ButtonTone::Ghost)
-            .style(IconButtonStyle::Surface)
+            .style(ButtonStyle::Surface)
             .size(ControlSize::Xs)
             .mount_with(ctx, action_bar, move || {
                 if let Some(t) = t_cpy.borrow().clone() {
@@ -392,9 +392,9 @@ impl InspectorBodyDom {
             });
 
         let q_cls = Rc::clone(&actions);
-        let close_btn = IconButton::new(IconName::Close, "Close")
+        let close_btn = Button::icon(IconName::Close, "Close")
             .tone(ButtonTone::Ghost)
-            .style(IconButtonStyle::Surface)
+            .style(ButtonStyle::Surface)
             .size(ControlSize::Xs)
             .mount_with(ctx, action_bar, move || {
                 q_cls.borrow_mut().push(ViewAction::CloseInspector);

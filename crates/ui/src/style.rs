@@ -383,6 +383,7 @@ impl StateStyleTarget {
 #[derive(Clone, Debug, PartialEq)]
 pub struct NodeStateStyle {
     pub rest: StateStyleTarget,
+    pub container_active: Option<Box<(NodeId, StateStyleTarget)>>,
     pub hover: Option<StateStyleTarget>,
     pub pressed: Option<StateStyleTarget>,
     pub focused: Option<StateStyleTarget>,
@@ -397,6 +398,7 @@ impl Default for NodeStateStyle {
     fn default() -> Self {
         Self {
             rest: StateStyleTarget::default(),
+            container_active: None,
             hover: None,
             pressed: None,
             focused: None,
@@ -419,14 +421,24 @@ impl NodeStateStyle {
         opt with_focused(t: StateStyleTarget) => focused;
         opt with_focus_ring(r: FocusRingStyle) => focus_ring;
     }
+    pub fn with_container_active(mut self, source: NodeId, target: StateStyleTarget) -> Self {
+        self.container_active = Some(Box::new((source, target)));
+        self
+    }
     pub fn with_durations(mut self, hover_s: f64, press_s: f64) -> Self {
         (self.hover_duration_s, self.press_duration_s) = (hover_s.max(0.0), press_s.max(0.0));
         self
     }
     pub(crate) fn targets(&self) -> impl Iterator<Item = StateStyleTarget> {
-        [Some(self.rest), self.hover, self.pressed, self.focused]
-            .into_iter()
-            .flatten()
+        [
+            Some(self.rest),
+            self.container_active.as_deref().map(|&(_, t)| t),
+            self.hover,
+            self.pressed,
+            self.focused,
+        ]
+        .into_iter()
+        .flatten()
     }
     pub fn animates_border(&self) -> bool {
         self.targets().any(|t| t.border_color.is_some())

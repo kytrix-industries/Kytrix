@@ -1082,7 +1082,7 @@ fn window_controls_icon_tint_only_and_overlay_titlebar_dismiss() {
             assert!((center_dx - 38.0).abs() <= 0.5);
         }
         let s_children = win.children(settings_btn);
-        assert_eq!(s_children.len(), 2);
+        assert_eq!(s_children.len(), 1);
         let s_icon = win.image_content(s_children[0]).expect("settings icon");
         assert_eq!(
             s_icon.resource_id,

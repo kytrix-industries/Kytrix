@@ -14,7 +14,7 @@ use ui::{
     app::{LocalLayer, Window},
     color::Color,
     controls::{
-        button::{Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle, IconButtonStyle},
+        button::{Button, ButtonHandle, ButtonStyle, ButtonTone},
         forms::FormField,
         input::{SearchInput, SearchInputHandle, TextInput},
         menu::{ContextMenu, MenuEntry, MenuHandle, MenuItem},
@@ -1057,7 +1057,7 @@ pub struct EconomicCalendarView {
     date_btn: ButtonHandle,
     filter_btn: ButtonHandle,
     search_input: SearchInputHandle,
-    alert_btn: IconButtonHandle,
+    alert_btn: ButtonHandle,
     next_up_strip: NodeId,
     next_up_divider: NodeId,
     next_up_prefix: NodeId,
@@ -1214,9 +1214,9 @@ impl EconomicCalendarView {
 
         let q_alert = Rc::clone(&actions);
         let alert_tip = lang.text("widget.economic_calendar.alerts");
-        let alert_btn = IconButton::new(IconName::Bell, alert_tip.clone())
+        let alert_btn = Button::icon(IconName::Bell, alert_tip.clone())
             .size(ControlSize::Xs)
-            .style(IconButtonStyle::Surface)
+            .style(ButtonStyle::Surface)
             .tone(ButtonTone::Ghost)
             .active(false)
             .tooltip(alert_tip)
@@ -4701,7 +4701,9 @@ fn apply_header_tier_layout(
 ) {
     if !tier.shows_date() {
         let _ = window.set_layout_style(date_btn.root(), ls().display_none());
-        let _ = window.set_layout_style(date_btn.label_node(), ls().display_none());
+        if let Some(lbl) = date_btn.label_node() {
+            let _ = window.set_layout_style(lbl, ls().display_none());
+        }
     } else if !tier.shows_date_label() {
         let _ = window.set_layout_style(
             date_btn.root(),
@@ -4710,7 +4712,9 @@ fn apply_header_tier_layout(
                 .justify_center()
                 .flex_shrink(0.0),
         );
-        let _ = window.set_layout_style(date_btn.label_node(), ls().display_none());
+        if let Some(lbl) = date_btn.label_node() {
+            let _ = window.set_layout_style(lbl, ls().display_none());
+        }
     } else {
         let _ = window.set_layout_style(
             date_btn.root(),
@@ -4720,7 +4724,9 @@ fn apply_header_tier_layout(
                 .justify_center()
                 .flex_shrink(0.0),
         );
-        let _ = window.set_layout_style(date_btn.label_node(), ls());
+        if let Some(lbl) = date_btn.label_node() {
+            let _ = window.set_layout_style(lbl, ls());
+        }
     }
 
     let _ = window.set_layout_style(search_slot, search_slot_layout(tier.shows_search()));
@@ -4754,7 +4760,9 @@ fn apply_filter_btn_layout(
                 .justify_center()
                 .flex_shrink(0.0),
         );
-        let _ = window.set_layout_style(filter_btn.label_node(), ls());
+        if let Some(lbl) = filter_btn.label_node() {
+            let _ = window.set_layout_style(lbl, ls());
+        }
     } else {
         let _ = window.set_layout_style(
             filter_btn.root(),
@@ -4763,7 +4771,9 @@ fn apply_filter_btn_layout(
                 .justify_center()
                 .flex_shrink(0.0),
         );
-        let _ = window.set_layout_style(filter_btn.label_node(), ls().display_none());
+        if let Some(lbl) = filter_btn.label_node() {
+            let _ = window.set_layout_style(lbl, ls().display_none());
+        }
     }
 }
 

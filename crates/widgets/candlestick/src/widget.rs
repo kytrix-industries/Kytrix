@@ -23,7 +23,8 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::LocalLayer,
     controls::{
-        button::{Button, ButtonTone, IconButton, IconButtonHandle, IconButtonNodes},
+        button::{Button, ButtonHandle, ButtonTone},
+        pane::{PaneFooter, PaneToolbar},
         select::{Select, SelectOption},
     },
     event::PointerButton,
@@ -33,7 +34,7 @@ use ui::{
     math::{LogicalEdges, LogicalPoint, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::TextWrap,
-    theme::{ControlSize, SurfaceRole, TextRole, blend_over},
+    theme::{ControlSize, TextRole, blend_over},
     tree::NodeId,
 };
 use widget::{
@@ -84,8 +85,6 @@ use crate::{
     },
 };
 
-const TOP_TOOLBAR_HEIGHT: f32 = 32.0;
-const BOTTOM_TOOLBAR_HEIGHT: f32 = 32.0;
 const PREFETCH_EDGE_BARS: usize = 15;
 const TICKER_FRESHNESS_WINDOW: Duration = Duration::from_millis(2_000);
 
@@ -251,19 +250,16 @@ struct CandlestickBody {
     body_root: NodeId,
     top_toolbar: NodeId,
     top_right: NodeId,
-    top_divider: NodeId,
     panes_stack: NodeId,
     xaxis_divider: NodeId,
     xaxis_row: NodeId,
     corner_divider: NodeId,
     chart_status_overlay: NodeId,
-    bottom_divider: NodeId,
-    bottom_toolbar: NodeId,
     bottom_left: NodeId,
     bottom_right: NodeId,
 
-    goto_btn: Option<IconButtonHandle>,
-    latest_btn: Option<IconButtonNodes>,
+    goto_btn: Option<ButtonHandle>,
+    latest_btn: Option<ButtonHandle>,
     style_select_node: Option<NodeId>,
     top_toolbar_dom: TopToolbarDom,
 
@@ -987,9 +983,7 @@ impl InstrumentTabBehavior for CandlestickBody {
                 UiAction::ToggleGoToPopover => {
                     if self.goto_popover.is_some() {
                         self.close_goto_popover(ctx, true);
-                    } else if let Some(trigger) =
-                        self.goto_btn.as_ref().map(IconButtonHandle::button)
-                    {
+                    } else if let Some(trigger) = self.goto_btn.as_ref().map(ButtonHandle::root) {
                         let init_ts = self.store.latest_timestamp().unwrap_or_else(now_unix_ms);
                         let offset = resolve_utc_offset(active_tab.config.time_zone);
                         self.goto_popover = open_goto_popover(
@@ -1764,14 +1758,8 @@ impl InstrumentTabBehavior for CandlestickBody {
             .set_visual_style(self.body_root, VisualStyle::default());
         let p = ctx.ui.theme.palette;
         let div_vis = VisualStyle::default().with_background(p.divider);
-        ctx.ui.set_visual_style(self.top_divider, div_vis.clone());
         ctx.ui.set_visual_style(self.xaxis_divider, div_vis.clone());
-        ctx.ui
-            .set_visual_style(self.corner_divider, div_vis.clone());
-        ctx.ui.set_visual_style(self.bottom_divider, div_vis);
-        let flat = ctx.ui.theme.surface_visual(SurfaceRole::FlatRow);
-        ctx.ui.set_visual_style(self.top_toolbar, flat.clone());
-        ctx.ui.set_visual_style(self.bottom_toolbar, flat);
+        ctx.ui.set_visual_style(self.corner_divider, div_vis);
         self.overlay
             .apply_theme_and_locale(&mut ctx.ui, &ctx.host.language);
         self.top_toolbar_dom.apply_theme_and_locale(
@@ -1814,6 +1802,7 @@ impl CandlestickBody {
         let splitter_events: Rc<RefCell<Vec<SplitterEvent>>> = Rc::new(RefCell::new(Vec::new()));
         let pane_events: Rc<RefCell<Vec<PaneOverlayEvent>>> = Rc::new(RefCell::new(Vec::new()));
         let divider_col = ctx.ui.theme.palette.divider;
+        let sp = ctx.ui.theme.spacing;
 
         let body_root = ctx.ui.mount_box(
             body_slot,
@@ -1825,21 +1814,9 @@ impl CandlestickBody {
             VisualStyle::default(),
         );
 
-        let top_toolbar = ctx.ui.mount_surface(
-            body_root,
-            SurfaceRole::FlatRow,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .min_width(px(0.0))
-                .height(px(TOP_TOOLBAR_HEIGHT))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                .align_center()
-                .justify_between()
-                .gap(px(8.0), px(0.0))
-                .overflow_hidden(),
-        );
+        let (_, top_toolbar) = PaneToolbar::new()
+            .justify_between(true)
+            .mount(&mut ctx.ui, body_root);
         let top_left = ctx.ui.mount_box(
             top_toolbar,
             LayoutStyle::default()
@@ -1860,19 +1837,10 @@ impl CandlestickBody {
                 .row()
                 .align_center()
                 .flex_shrink(0.0)
-                .gap(px(6.0), px(0.0)),
+                .gap(sp.xs, px(0.0)),
             VisualStyle::default(),
         );
         let top_toolbar_dom = TopToolbarDom::mount(&mut ctx.ui, top_left);
-
-        let top_divider = ctx.ui.mount_box(
-            body_root,
-            LayoutStyle::default()
-                .width_percent(1.0)
-                .height(px(1.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_background(divider_col),
-        );
 
         let chart_region = ctx.ui.mount_box(
             body_root,
@@ -1967,48 +1935,7 @@ impl CandlestickBody {
         ctx.ui
             .set_local_layer(chart_status_overlay, LocalLayer::Hud);
 
-        let bottom_divider = ctx.ui.mount_box(
-            body_root,
-            LayoutStyle::default()
-                .width_percent(1.0)
-                .height(px(1.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_background(divider_col),
-        );
-
-        let bottom_toolbar = ctx.ui.mount_surface(
-            body_root,
-            SurfaceRole::FlatRow,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(BOTTOM_TOOLBAR_HEIGHT))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                .align_center()
-                .justify_between()
-                .gap(px(8.0), px(0.0))
-                .overflow_hidden(),
-        );
-        let bottom_left = ctx.ui.mount_box(
-            bottom_toolbar,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .gap(px(4.0), px(0.0))
-                .min_width(px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        let bottom_right = ctx.ui.mount_box(
-            bottom_toolbar,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .flex_shrink(0.0)
-                .gap(px(4.0), px(0.0)),
-            VisualStyle::default(),
-        );
+        let (_, bottom_left, bottom_right) = PaneFooter::new().mount(&mut ctx.ui, body_root);
 
         let overlay = PersistentChartOverlay::mount(
             &mut ctx.ui,
@@ -2038,10 +1965,14 @@ impl CandlestickBody {
         wire_xaxis_events(&mut ctx.ui, xaxis_row, Rc::clone(&actions));
 
         let vp = ctx.ui.window.viewport();
+        let ch = ctx.ui.theme.chrome;
         let est_plot_w = (vp.width.value() - Y_AXIS_WIDTH - 24.0).max(200.0);
-        let est_stack_h =
-            (vp.height.value() - TOP_TOOLBAR_HEIGHT - BOTTOM_TOOLBAR_HEIGHT - X_AXIS_HEIGHT - 40.0)
-                .max(160.0);
+        let est_stack_h = (vp.height.value()
+            - (ch.pane_toolbar.value() + 1.0)
+            - (ch.pane_footer.value() + 1.0)
+            - X_AXIS_HEIGHT
+            - 40.0)
+            .max(160.0);
 
         let channel = WidgetChannel::new(256, ctx.host.dispatcher.clone());
         let streams = StreamScope::new(ctx.host.runtime.clone());
@@ -2051,14 +1982,11 @@ impl CandlestickBody {
             body_root,
             top_toolbar,
             top_right,
-            top_divider,
             panes_stack,
             xaxis_divider,
             xaxis_row,
             corner_divider,
             chart_status_overlay,
-            bottom_divider,
-            bottom_toolbar,
             bottom_left,
             bottom_right,
             goto_btn: None,
@@ -2192,19 +2120,19 @@ impl CandlestickBody {
         }
     }
 
-    fn goto_icon_button(lang: &LanguageState, active: bool) -> IconButton {
+    fn goto_icon_button(lang: &LanguageState, active: bool) -> Button {
         let label = lang.text("widget.candlestick.go_to");
-        IconButton::new(IconName::Calendar, label.clone())
-            .tone(ButtonTone::Default)
+        Button::icon(IconName::Calendar, label.clone())
+            .tone(ButtonTone::Ghost)
             .size(ControlSize::Xs)
             .active(active)
             .tooltip(label)
     }
 
-    fn latest_icon_button(lang: &LanguageState, visible: bool) -> IconButton {
+    fn latest_icon_button(lang: &LanguageState, visible: bool) -> Button {
         let label = lang.text("widget.candlestick.go_to_latest");
-        let btn = IconButton::new(IconName::CaretLineRight, label.clone())
-            .tone(ButtonTone::Default)
+        let btn = Button::icon(IconName::CaretLineRight, label.clone())
+            .tone(ButtonTone::Ghost)
             .size(ControlSize::Xs);
         if visible { btn.tooltip(label) } else { btn }
     }
@@ -2222,21 +2150,21 @@ impl CandlestickBody {
             return;
         }
         self.last_go_to_latest_shown = show;
-        let Some(nodes) = self.latest_btn else {
+        let Some(btn) = self.latest_btn.as_ref() else {
             return;
         };
-        if !ctx.ui.window.is_alive(nodes.button) {
+        if !ctx.ui.window.is_alive(btn.root()) {
             return;
         }
         let layout = if show {
             let dim = ControlSize::Xs.height();
-            IconButton::button_layout(dim)
+            Button::square_layout(dim)
         } else {
             LayoutStyle::default().display_none()
         };
-        let _ = ctx.ui.window.set_layout_style(nodes.button, layout);
+        let _ = ctx.ui.window.set_layout_style(btn.root(), layout);
         let tip = show.then(|| ctx.host.language.text("widget.candlestick.go_to_latest"));
-        ctx.ui.window.set_tooltip(nodes.button, tip);
+        ctx.ui.window.set_tooltip(btn.root(), tip);
     }
 
     fn close_indicator_modal(&mut self, ctx: &mut WidgetContext<'_>, discard_popup: bool) {
@@ -3034,7 +2962,7 @@ impl CandlestickBody {
             let active = tf == tab.config.timeframe;
             let act = Rc::clone(&self.actions);
             Button::new(timeframe_label(tf, lang))
-                .tone(ButtonTone::Default)
+                .tone(ButtonTone::Ghost)
                 .size(ControlSize::Xs)
                 .active(active)
                 .mount_with(&mut ctx.ui, self.bottom_left, move || {
@@ -3065,7 +2993,7 @@ impl CandlestickBody {
         let show_latest = !self.is_surface_hidden() && self.should_show_go_to_latest();
         self.last_go_to_latest_shown = show_latest;
         let latest_act = Rc::clone(&self.actions);
-        let latest_btn = Self::latest_icon_button(lang, show_latest).mount_with_nodes(
+        let latest_btn = Self::latest_icon_button(lang, show_latest).mount_with(
             &mut ctx.ui,
             self.bottom_left,
             move || {
@@ -3076,7 +3004,7 @@ impl CandlestickBody {
             let _ = ctx
                 .ui
                 .window
-                .set_layout_style(latest_btn.button, LayoutStyle::default().display_none());
+                .set_layout_style(latest_btn.root(), LayoutStyle::default().display_none());
         }
         self.latest_btn = Some(latest_btn);
 
@@ -3084,7 +3012,7 @@ impl CandlestickBody {
         if self.last_custom_x_shown {
             let rx_act = Rc::clone(&self.actions);
             Button::new(lang.text("widget.candlestick.axis_reset_x"))
-                .tone(ButtonTone::Default)
+                .tone(ButtonTone::Ghost)
                 .size(ControlSize::Xs)
                 .mount_with(&mut ctx.ui, self.bottom_right, move || {
                     rx_act.borrow_mut().push(UiAction::ResetXAxis);
@@ -3105,6 +3033,7 @@ impl CandlestickBody {
         let scale_act = Rc::clone(&self.actions);
         let scale_btn = Select::new(scale_options, scale_selected)
             .size(ControlSize::Xs)
+            .ghost(true)
             .fit_content(true)
             .popup_min_width(px(140.0))
             .max_popup_height(px(160.0))
@@ -3140,6 +3069,7 @@ impl CandlestickBody {
         let tz_act = Rc::clone(&self.actions);
         let tz_btn = Select::new(tz_options, tz_selected)
             .size(ControlSize::Xs)
+            .ghost(true)
             .fit_content(true)
             .leading_icon(IconName::Globe)
             .popup_min_width(px(220.0))

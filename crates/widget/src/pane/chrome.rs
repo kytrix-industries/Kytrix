@@ -6,8 +6,8 @@ use ui::{
     color::Color,
     controls::{
         button::{
-            Button, ButtonTone, IconButton, IconButtonHandle, IconButtonNodes, IconButtonStyle,
-            IconTintColors, icon_tint_state_style,
+            Button, ButtonHandle, ButtonStyle, ButtonTintColors, ButtonTone,
+            button_tint_state_style,
         },
         menu::{DropdownMenu, MenuEntry, MenuItem},
         overlay::Popover,
@@ -109,20 +109,15 @@ pub struct PaneChrome {
     pub header_row: NodeId,
     pub drag_handle: NodeId,
     pub drag_icon: NodeId,
-    pub follow_button: IconButtonNodes,
     pub header_slot: NodeId,
     pub chrome_slot: NodeId,
-    pub select_widget: IconButtonNodes,
-    pub maximize: IconButtonNodes,
-    pub split: IconButtonNodes,
-    pub close: IconButtonNodes,
     pub divider: NodeId,
     pub body_slot: NodeId,
-    follow_handle: IconButtonHandle,
-    select_widget_handle: IconButtonHandle,
-    maximize_handle: IconButtonHandle,
-    split_handle: IconButtonHandle,
-    close_handle: IconButtonHandle,
+    pub follow_handle: ButtonHandle,
+    select_widget_handle: ButtonHandle,
+    maximize_handle: ButtonHandle,
+    pub split_handle: ButtonHandle,
+    close_handle: ButtonHandle,
     actions: ChromeActionQueue,
     can_close: bool,
     maximized: bool,
@@ -136,19 +131,19 @@ pub struct PaneChrome {
     close_visible: bool,
 }
 
-fn follow_tint_colors(theme: &Theme, group: Option<FollowGroup>, open: bool) -> IconTintColors {
+fn follow_tint_colors(theme: &Theme, group: Option<FollowGroup>, open: bool) -> ButtonTintColors {
     match group {
         Some(g) => {
             let fg = follow_group_colors(theme, g).foreground;
             let bright = blend_over(Color::WHITE.with_opacity(0.22), fg);
-            IconTintColors {
+            ButtonTintColors {
                 rest: if open { bright } else { fg },
                 hover: bright,
                 pressed: fg.with_opacity(0.75),
             }
         }
-        None if open => IconTintColors::accent(theme),
-        None => IconTintColors::muted(theme),
+        None if open => ButtonTintColors::accent(theme),
+        None => ButtonTintColors::muted(theme),
     }
 }
 
@@ -161,7 +156,7 @@ fn follow_a11y_label(lang: &LanguageState, group: Option<FollowGroup>) -> SmolSt
 }
 
 fn header_button_layout(dim: LogicalPx) -> LayoutStyle {
-    IconButton::button_layout(dim)
+    Button::square_layout(dim)
 }
 
 fn make_follow_button_spec(
@@ -169,51 +164,51 @@ fn make_follow_button_spec(
     lang: &LanguageState,
     group: Option<FollowGroup>,
     open: bool,
-) -> IconButton {
+) -> Button {
     let label = follow_a11y_label(lang, group);
-    IconButton::new(follow_group_icon(group), label.clone())
+    Button::icon(follow_group_icon(group), label.clone())
         .size(ControlSize::Xs)
-        .style(IconButtonStyle::TintOnly)
+        .style(ButtonStyle::TintOnly)
         .icon_size(IconSize::Sm.px())
         .tint_colors(follow_tint_colors(theme, group, open))
         .tooltip(label)
 }
 
-fn make_select_widget_spec(lang: &LanguageState) -> IconButton {
+fn make_select_widget_spec(lang: &LanguageState) -> Button {
     let label = lang.text("window.pane.select_widget");
-    IconButton::new(IconName::CirclesThreePlus, label.clone())
+    Button::icon(IconName::CirclesThreePlus, label.clone())
         .size(ControlSize::Xs)
-        .style(IconButtonStyle::TintOnly)
+        .style(ButtonStyle::TintOnly)
         .tooltip(label)
 }
 
-fn make_maximize_button_spec(lang: &LanguageState, maximized: bool) -> IconButton {
+fn make_maximize_button_spec(lang: &LanguageState, maximized: bool) -> Button {
     let (icon, label) = if maximized {
         (IconName::CornersIn, lang.text("window.system.restore"))
     } else {
         (IconName::CornersOut, lang.text("window.system.maximize"))
     };
-    IconButton::new(icon, label.clone())
+    Button::icon(icon, label.clone())
         .size(ControlSize::Xs)
-        .style(IconButtonStyle::TintOnly)
+        .style(ButtonStyle::TintOnly)
         .active(false)
         .tooltip(label)
 }
 
-fn make_split_button_spec(lang: &LanguageState, open: bool) -> IconButton {
+fn make_split_button_spec(lang: &LanguageState, open: bool) -> Button {
     let label = lang.text("window.pane.split");
-    IconButton::new(IconName::SquareSplitHorizontal, label.clone())
+    Button::icon(IconName::SquareSplitHorizontal, label.clone())
         .size(ControlSize::Xs)
-        .style(IconButtonStyle::TintOnly)
+        .style(ButtonStyle::TintOnly)
         .active(open)
         .tooltip(label)
 }
 
-fn make_close_button_spec(lang: &LanguageState) -> IconButton {
+fn make_close_button_spec(lang: &LanguageState) -> Button {
     let label = lang.text("window.pane.close");
-    IconButton::new(IconName::Close, label.clone())
+    Button::icon(IconName::Close, label.clone())
         .size(ControlSize::Xs)
-        .style(IconButtonStyle::TintOnly)
+        .style(ButtonStyle::TintOnly)
         .tooltip(label)
 }
 
@@ -221,7 +216,7 @@ fn sync_follow_button(
     window: &mut Window,
     theme: &Theme,
     lang: &LanguageState,
-    handle: &mut IconButtonHandle,
+    handle: &mut ButtonHandle,
     group: Option<FollowGroup>,
     open: bool,
 ) {
@@ -229,16 +224,9 @@ fn sync_follow_button(
     let label = follow_a11y_label(lang, group);
     let colors = follow_tint_colors(theme, group, open);
     let _ = handle.set_icon(window, icon, theme);
-    Icon::new(icon)
-        .size(IconSize::Sm.px())
-        .color(colors.rest)
-        .update_node(window, handle.icon_node(), colors.rest);
-    window.set_state_style(
-        handle.icon_node(),
-        icon_tint_state_style(theme, handle.button(), colors),
-    );
-    window.set_a11y_label(handle.button(), label.clone());
-    window.set_tooltip(handle.button(), Some(label));
+    let _ = handle.set_tint_colors(window, Some(colors), theme);
+    window.set_a11y_label(handle.root(), label.clone());
+    window.set_tooltip(handle.root(), Some(label));
 }
 
 impl PaneChrome {
@@ -297,7 +285,7 @@ impl PaneChrome {
                 .with_focus_ring(ctx.theme.focus_ring())
                 .with_durations(motion.hover_duration_s, motion.press_duration_s),
         );
-        let drag_colors = IconTintColors::muted(&ctx.theme);
+        let drag_colors = ButtonTintColors::muted(&ctx.theme);
         let drag_icon = Icon::new(IconName::DotsSixVertical)
             .size(IconSize::Sm.px())
             .color(drag_colors.rest)
@@ -305,7 +293,7 @@ impl PaneChrome {
         ctx.window.set_pointer_transparent(drag_icon, true);
         ctx.window.set_state_style(
             drag_icon,
-            icon_tint_state_style(&ctx.theme, drag_handle, drag_colors),
+            button_tint_state_style(&ctx.theme, drag_handle, drag_colors),
         );
         wire_pane_drag_handle(ctx, drag_handle, pane_id.clone(), Rc::clone(&actions));
 
@@ -319,11 +307,10 @@ impl PaneChrome {
                         pane_id: pid_follow.clone(),
                     });
             });
-        let follow_button = follow_handle.nodes();
         ctx.window
-            .set_a11y_expanded(follow_button.button, Some(false));
+            .set_a11y_expanded(follow_handle.root(), Some(false));
         if !supports_follow {
-            ctx.set_layout_style(follow_button.button, LayoutStyle::default().display_none());
+            ctx.set_layout_style(follow_handle.root(), LayoutStyle::default().display_none());
         }
 
         let header_slot = ctx.mount_box(
@@ -346,7 +333,6 @@ impl PaneChrome {
                     pane_id: pid_gal.clone(),
                 });
             });
-        let select_widget = select_widget_handle.nodes();
 
         let q_max = Rc::clone(&actions);
         let pid_max = pane_id.clone();
@@ -356,7 +342,6 @@ impl PaneChrome {
                     pane_id: pid_max.clone(),
                 });
             });
-        let maximize = maximize_handle.nodes();
 
         let q_split = Rc::clone(&actions);
         let pid_split = pane_id.clone();
@@ -366,8 +351,8 @@ impl PaneChrome {
                     pane_id: pid_split.clone(),
                 });
             });
-        let split = split_handle.nodes();
-        ctx.window.set_a11y_expanded(split.button, Some(false));
+        ctx.window
+            .set_a11y_expanded(split_handle.root(), Some(false));
 
         let q_close = Rc::clone(&actions);
         let pid_close = pane_id.clone();
@@ -376,9 +361,8 @@ impl PaneChrome {
                 pane_id: pid_close.clone(),
             });
         });
-        let close = close_handle.nodes();
         if !can_close {
-            ctx.set_layout_style(close.button, LayoutStyle::default().display_none());
+            ctx.set_layout_style(close_handle.root(), LayoutStyle::default().display_none());
         }
 
         let body_slot = ctx.mount_box(
@@ -398,13 +382,8 @@ impl PaneChrome {
             header_row,
             drag_handle,
             drag_icon,
-            follow_button,
             header_slot,
             chrome_slot,
-            select_widget,
-            maximize,
-            split,
-            close,
             divider,
             body_slot,
             follow_handle,
@@ -426,23 +405,26 @@ impl PaneChrome {
         }
     }
 
-    pub const fn nodes(&self) -> PaneChromeNodes {
+    pub fn nodes(&self) -> PaneChromeNodes {
         PaneChromeNodes {
             header_row: self.header_row,
             drag_handle: self.drag_handle,
             drag_icon: self.drag_icon,
-            follow_button: self.follow_button.button,
-            follow_icon: self.follow_button.icon,
+            follow_button: self.follow_handle.root(),
+            follow_icon: self.follow_handle.icon_node().expect("follow icon"),
             header_slot: self.header_slot,
             chrome_slot: self.chrome_slot,
-            select_widget_button: self.select_widget.button,
-            select_widget_icon: self.select_widget.icon,
-            maximize_button: self.maximize.button,
-            maximize_icon: self.maximize.icon,
-            split_button: self.split.button,
-            split_icon: self.split.icon,
-            close_button: self.close.button,
-            close_icon: self.close.icon,
+            select_widget_button: self.select_widget_handle.root(),
+            select_widget_icon: self
+                .select_widget_handle
+                .icon_node()
+                .expect("select widget icon"),
+            maximize_button: self.maximize_handle.root(),
+            maximize_icon: self.maximize_handle.icon_node().expect("maximize icon"),
+            split_button: self.split_handle.root(),
+            split_icon: self.split_handle.icon_node().expect("split icon"),
+            close_button: self.close_handle.root(),
+            close_icon: self.close_handle.icon_node().expect("close icon"),
         }
     }
 
@@ -520,14 +502,14 @@ impl PaneChrome {
                 .size(drag_icon_sz, drag_icon_sz)
                 .flex_shrink(0.0),
         );
-        let drag_colors = IconTintColors::muted(&theme);
+        let drag_colors = ButtonTintColors::muted(&theme);
         Icon::new(IconName::DotsSixVertical)
             .size(drag_icon_sz)
             .color(drag_colors.rest)
             .update_node(ctx.window, self.drag_icon, drag_colors.rest);
         ctx.window.set_state_style(
             self.drag_icon,
-            icon_tint_state_style(&theme, self.drag_handle, drag_colors),
+            button_tint_state_style(&theme, self.drag_handle, drag_colors),
         );
 
         sync_follow_button(
@@ -541,9 +523,9 @@ impl PaneChrome {
 
         let sel_lbl = lang.text("window.pane.select_widget");
         ctx.window
-            .set_a11y_label(self.select_widget_handle.button(), sel_lbl.clone());
+            .set_a11y_label(self.select_widget_handle.root(), sel_lbl.clone());
         ctx.window
-            .set_tooltip(self.select_widget_handle.button(), Some(sel_lbl));
+            .set_tooltip(self.select_widget_handle.root(), Some(sel_lbl));
 
         let (max_icon, max_lbl) = if self.maximized {
             (IconName::CornersIn, lang.text("window.system.restore"))
@@ -552,24 +534,24 @@ impl PaneChrome {
         };
         let _ = self.maximize_handle.set_icon(ctx.window, max_icon, &theme);
         ctx.window
-            .set_a11y_label(self.maximize_handle.button(), max_lbl.clone());
+            .set_a11y_label(self.maximize_handle.root(), max_lbl.clone());
         ctx.window
-            .set_tooltip(self.maximize_handle.button(), Some(max_lbl));
+            .set_tooltip(self.maximize_handle.root(), Some(max_lbl));
 
         let _ = self
             .split_handle
             .set_active(ctx.window, self.split_menu_open, &theme);
         let split_lbl = lang.text("window.pane.split");
         ctx.window
-            .set_a11y_label(self.split_handle.button(), split_lbl.clone());
+            .set_a11y_label(self.split_handle.root(), split_lbl.clone());
         ctx.window
-            .set_tooltip(self.split_handle.button(), Some(split_lbl));
+            .set_tooltip(self.split_handle.root(), Some(split_lbl));
 
         let close_lbl = lang.text("window.pane.close");
         ctx.window
-            .set_a11y_label(self.close_handle.button(), close_lbl.clone());
+            .set_a11y_label(self.close_handle.root(), close_lbl.clone());
         ctx.window
-            .set_tooltip(self.close_handle.button(), Some(close_lbl));
+            .set_tooltip(self.close_handle.root(), Some(close_lbl));
     }
 
     pub fn set_can_close(&mut self, ctx: &mut UiContext<'_>, can_close: bool) {
@@ -599,9 +581,9 @@ impl PaneChrome {
             .maximize_handle
             .set_icon(ctx.window, max_icon, &ctx.theme);
         ctx.window
-            .set_a11y_label(self.maximize_handle.button(), max_lbl.clone());
+            .set_a11y_label(self.maximize_handle.root(), max_lbl.clone());
         ctx.window
-            .set_tooltip(self.maximize_handle.button(), Some(max_lbl));
+            .set_tooltip(self.maximize_handle.root(), Some(max_lbl));
         self.sync_action_buttons(ctx);
     }
 
@@ -621,7 +603,7 @@ impl PaneChrome {
         if !supports_follow {
             self.follow_menu_open = false;
             ctx.window
-                .set_a11y_expanded(self.follow_button.button, Some(false));
+                .set_a11y_expanded(self.follow_handle.root(), Some(false));
         }
         self.sync_action_buttons(ctx);
         if supports_follow {
@@ -647,7 +629,7 @@ impl PaneChrome {
         }
         self.follow_menu_open = open;
         ctx.window
-            .set_a11y_expanded(self.follow_button.button, Some(open));
+            .set_a11y_expanded(self.follow_handle.root(), Some(open));
         if self.supports_follow {
             sync_follow_button(
                 ctx.window,
@@ -670,7 +652,8 @@ impl PaneChrome {
             return;
         }
         self.split_menu_open = open;
-        ctx.window.set_a11y_expanded(self.split.button, Some(open));
+        ctx.window
+            .set_a11y_expanded(self.split_handle.root(), Some(open));
         let _ = self.split_handle.set_active(ctx.window, open, &ctx.theme);
     }
 
@@ -703,7 +686,7 @@ impl PaneChrome {
         if self.follow_visible != show_follow {
             self.follow_visible = show_follow;
             ctx.set_layout_style(
-                self.follow_button.button,
+                self.follow_handle.root(),
                 if show_follow {
                     header_button_layout(dim)
                 } else {
@@ -714,7 +697,7 @@ impl PaneChrome {
         if self.split_visible != show_split {
             self.split_visible = show_split;
             ctx.set_layout_style(
-                self.split.button,
+                self.split_handle.root(),
                 if show_split {
                     header_button_layout(dim)
                 } else {
@@ -725,7 +708,7 @@ impl PaneChrome {
         if self.close_visible != show_close {
             self.close_visible = show_close;
             ctx.set_layout_style(
-                self.close.button,
+                self.close_handle.root(),
                 if show_close {
                     header_button_layout(dim)
                 } else {
@@ -783,7 +766,7 @@ fn wire_pane_drag_handle(
 
 pub fn mount_follow_picker_popover(
     ctx: &mut UiContext<'_>,
-    trigger: IconButtonNodes,
+    trigger: ButtonHandle,
     pane_id: PaneId,
     current: Option<FollowGroup>,
     lang: &LanguageState,
@@ -792,6 +775,8 @@ pub fn mount_follow_picker_popover(
     let dismiss_theme = Arc::clone(&ctx.theme);
     let dismiss_colors = follow_tint_colors(&ctx.theme, current, false);
     let dismiss_actions = Rc::clone(&actions);
+    let trigger_root = trigger.root();
+    let mut dismiss_trigger = trigger;
     let handle = Popover::new()
         .side(PopupSide::Bottom)
         .align(PopupAlign::Start)
@@ -802,7 +787,7 @@ pub fn mount_follow_picker_popover(
         .a11y_label(lang.text("window.pane.follow_group"))
         .open_anchored(
             ctx,
-            trigger.button,
+            trigger_root,
             move |ctx, overlay| {
                 ctx.set_a11y(
                     overlay,
@@ -948,16 +933,9 @@ pub fn mount_follow_picker_popover(
                 }
             },
             Some(Box::new(move |pid, win: &mut Window| {
-                let icon = follow_group_icon(current);
-                Icon::new(icon)
-                    .size(IconSize::Sm.px())
-                    .color(dismiss_colors.rest)
-                    .update_node(win, trigger.icon, dismiss_colors.rest);
-                win.set_state_style(
-                    trigger.icon,
-                    icon_tint_state_style(&dismiss_theme, trigger.button, dismiss_colors),
-                );
-                win.set_a11y_expanded(trigger.button, Some(false));
+                let _ = dismiss_trigger.set_icon(win, follow_group_icon(current), &dismiss_theme);
+                let _ = dismiss_trigger.set_tint_colors(win, Some(dismiss_colors), &dismiss_theme);
+                win.set_a11y_expanded(dismiss_trigger.root(), Some(false));
                 dismiss_actions
                     .borrow_mut()
                     .push(ChromeAction::PopoverDismissed { popup_id: pid });
@@ -968,7 +946,7 @@ pub fn mount_follow_picker_popover(
 
 pub fn mount_split_menu_popover(
     ctx: &mut UiContext<'_>,
-    trigger: IconButtonNodes,
+    trigger: NodeId,
     pane_id: PaneId,
     lang: &LanguageState,
     actions: ChromeActionQueue,
@@ -997,7 +975,7 @@ pub fn mount_split_menu_popover(
         .side(PopupSide::Bottom)
         .align(PopupAlign::End)
         .min_width(px(176.0))
-        .open(ctx, trigger.button, move |id| {
+        .open(ctx, trigger, move |id| {
             let spec = match id.as_str() {
                 "h_after" => Some((SplitOrientation::Horizontal, SplitPlacement::After)),
                 "h_before" => Some((SplitOrientation::Horizontal, SplitPlacement::Before)),

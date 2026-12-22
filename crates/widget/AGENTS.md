@@ -6,7 +6,7 @@
 
 * **严禁硬编码视觉原语**：禁止在 `src/` 中出现裸 `Color::hex(` / `Color::rgb8(` / `Color::rgba8(` / `Color::srgb(` / `Color::from_linear(`、裸字体大小/族（`.font_size =`、`.with_size(`、`.font_family =`、`TextStyle::default()`）或裸像素圆角（`.with_radius(px(`、`CornerRadii::all(px(`、`CornerRadii::new(px(`）。
 * **Follow Group 与色板来源**：`follow.rs` 等模块必须从 `theme.palette.follow_groups` 读取 9 组联动色板，不得自建十六进制色表。
-* **标准窗格骨架与对齐**：窗格头部与工具栏统一使用 `ui::controls::pane::{PaneHeader, PaneToolbar, PaneFooter}`（`32px` / `32px` / `28px`）及 `ControlSize::Xs`（`24px`）控件，确保跨 Split 分隔线的左右/上下窗格头部与工具栏像素齐平。
+* **标准窗格骨架与对齐**：窗格头部与工具栏统一使用 `ui::controls::pane::{PaneHeader, PaneToolbar, PaneFooter}`（`32px` / `32px` / `32px` 内容行 + `1px` 分割线 = `33px`）及 `ControlSize::Xs`（`24px`）控件，确保跨 Split 分隔线的左右/上下窗格头部与工具栏像素齐平。
 * **浮层与局部层叠**：工作区/窗格菜单与弹出内容必须使用 `ui::controls::{menu::DropdownMenu, menu::ContextMenu, overlay::Popover, overlay::ModalShell}`；禁止使用或绕过 `GlassOverlay`、`open_popup`、`open_owned_popup`、`set_popup_root`、`set_focus_trap` 或裸 `z_index`；拖拽预览或画布内堆叠仅限 `LocalLayer`。
 * **无 `Density` 残留**：禁止引入或消费 `Density` / `UiDensity`。
 

@@ -9,7 +9,7 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
     controls::{
-        button::{Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle},
+        button::{Button, ButtonHandle, ButtonTone},
         overlay::{ModalHandle, ModalPreset, ModalShell},
         tooltip::Tooltip,
     },
@@ -79,8 +79,8 @@ pub struct MediaLightbox {
     status_slot: NodeId,
     status_label: NodeId,
     retry_btn: ButtonHandle,
-    prev_btn: IconButtonHandle,
-    next_btn: IconButtonHandle,
+    prev_btn: ButtonHandle,
+    next_btn: ButtonHandle,
     counter_label: NodeId,
     dims_label: NodeId,
     copy_url_btn: ButtonHandle,
@@ -178,7 +178,7 @@ impl MediaLightbox {
         crate::view::counters::set_pointer_transparent(&mut ctx, nav_overlay);
         let act_prev = Rc::clone(&actions);
         let prev_tip = lang.text("widget.x_feed.lightbox_prev");
-        let prev_btn = IconButton::new(IconName::ChevronLeft, prev_tip.clone())
+        let prev_btn = Button::icon(IconName::ChevronLeft, prev_tip.clone())
             .size(ControlSize::Md)
             .tone(ButtonTone::Default)
             .mount_with(&mut ctx, nav_overlay, move || {
@@ -188,7 +188,7 @@ impl MediaLightbox {
 
         let act_next = Rc::clone(&actions);
         let next_tip = lang.text("widget.x_feed.lightbox_next");
-        let next_btn = IconButton::new(IconName::ChevronRight, next_tip.clone())
+        let next_btn = Button::icon(IconName::ChevronRight, next_tip.clone())
             .size(ControlSize::Md)
             .tone(ButtonTone::Default)
             .mount_with(&mut ctx, nav_overlay, move || {

@@ -10,7 +10,7 @@ use ui::{
     app::Window,
     color::Color,
     controls::{
-        button::{Button, ButtonTone, IconButton},
+        button::{Button, ButtonTone},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone},
         input::TextInput,
         navigation::ScrollArea,
@@ -435,7 +435,7 @@ impl WorkspacePopover {
             .mount(&mut ctx, header_left);
 
         let ev_add = Rc::clone(&self.internal_events);
-        IconButton::new(IconName::Plus, tr.text("shell.workspace.add"))
+        Button::icon(IconName::Plus, tr.text("shell.workspace.add"))
             .size(ControlSize::Xs)
             .tone(ButtonTone::Ghost)
             .mount_with(&mut ctx, header, move || {
@@ -866,7 +866,7 @@ fn mount_workspace_row(
     let ev_ren = Rc::clone(events);
     let ren_id = entry.id.clone();
     let ren_name = entry.name.clone();
-    IconButton::new(
+    Button::icon(
         IconName::PencilSimpleLine,
         tr.text("shell.workspace.rename"),
     )
@@ -881,7 +881,7 @@ fn mount_workspace_row(
     if allow_delete {
         let ev_del = Rc::clone(events);
         let del_id = entry.id.clone();
-        IconButton::new(IconName::Trash, tr.text("shell.workspace.delete"))
+        Button::icon(IconName::Trash, tr.text("shell.workspace.delete"))
             .size(ControlSize::Xs)
             .tone(ButtonTone::Ghost)
             .mount_with(ctx, actions_row, move || {

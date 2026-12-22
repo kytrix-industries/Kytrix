@@ -6,7 +6,7 @@ use ui::{
     app::LocalLayer,
     chart::ChartContent,
     controls::{
-        button::{ButtonTone, IconButton},
+        button::{Button, ButtonTone},
         overlay::HoverCard,
         select::{Select, SelectOption},
         tooltip::Tooltip,
@@ -196,7 +196,7 @@ pub fn render_toolbar(
 
     let q_reset = Rc::clone(input.actions);
     let d_reset = input.dispatcher.clone();
-    IconButton::new(IconName::Compass, reset_view_label(input.lang))
+    Button::icon(IconName::Compass, reset_view_label(input.lang))
         .tone(ButtonTone::Default)
         .size(ControlSize::Xs)
         .disabled(input.reset_disabled)

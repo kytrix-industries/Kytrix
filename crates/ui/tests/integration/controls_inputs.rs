@@ -5,13 +5,13 @@ use ui::{
     color::Color,
     controls::{
         button::{
-            Button, ButtonTone, IconButton, IconButtonStyle, IconTintColors, SegmentedControl,
-            SegmentedOption,
+            Button, ButtonStyle, ButtonTintColors, ButtonTone, SegmentedControl, SegmentedOption,
         },
         feedback::{
             AlertBanner, AlertTone, Badge, BadgeTone, BrandLoader, ProgressBar, RatioBar, Spinner,
         },
         forms::{FormField, Kbd, SectionCard, SettingRow},
+        input::{NumberInput, SearchInput, SecretInput, TextInput},
         navigation::ScrollArea,
         pane::{FloatingCanvasToolbar, PaneFooter, PaneHeader, PaneToolbar},
         slider::Slider,
@@ -92,21 +92,23 @@ fn button_icon_button_checkbox_switch_radio_controls_exhaustive() {
                 .mount(&mut ctx, root);
         }
 
-        let ib = IconButton::new(IconName::Settings, "Settings")
-            .style(IconButtonStyle::Surface)
+        let ib = Button::icon(IconName::Settings, "Settings")
+            .style(ButtonStyle::Surface)
             .active(true)
             .tooltip("Settings")
             .mount_with(&mut ctx, root, || {});
 
-        let ib_tint = IconButton::new(IconName::Close, "Close")
-            .style(IconButtonStyle::TintOnly)
-            .tint_colors(IconTintColors::accent(&theme))
+        let ib_tint = Button::icon(IconName::Close, "Close")
+            .style(ButtonStyle::TintOnly)
+            .tint_colors(ButtonTintColors::accent(&theme))
             .disabled(true)
             .mount(&mut ctx, root);
         let _ = (
-            IconTintColors::neutral(&theme),
-            IconTintColors::muted(&theme),
-            IconTintColors::danger(&theme),
+            ButtonTintColors::neutral(&theme),
+            ButtonTintColors::muted(&theme),
+            ButtonTintColors::danger(&theme),
+            ButtonTintColors::buy(&theme),
+            ButtonTintColors::sell(&theme),
         );
 
         let cbt = Rc::clone(&cb_toggles);
@@ -169,13 +171,15 @@ fn button_icon_button_checkbox_switch_radio_controls_exhaustive() {
         let w = app.window_mut(wid).expect("w");
         let _ = (
             buy_btn.label_node(),
+            buy_btn.icon_node(),
+            buy_btn.trailing_icon_node(),
             buy_btn.tone(),
+            buy_btn.style(),
             buy_btn.active(),
             buy_btn.disabled(),
             buy_btn.loading(),
-            ib.button(),
+            ib.root(),
             ib.icon_node(),
-            ib.nodes(),
             ib.disabled(),
             ib.loading(),
             ib.active(),
@@ -1204,5 +1208,491 @@ fn badge_leading_icon_mount_and_in_place_updates() {
         assert_eq!(mono_style1.family_role, FontFamilyRole::Mono);
         assert_eq!(mono_style1.font_weight, 500);
         assert_eq!(mono_style1.color, p.info);
+    }
+}
+
+#[test]
+fn button_tint_only_text_and_icon_states_and_layout() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "button-tint-only",
+            LogicalSize::new(px(640.0), px(360.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let p = theme.palette;
+    let (
+        mut tint_text,
+        mut tint_danger,
+        mut tint_buy,
+        mut tint_sell,
+        mut tint_primary,
+        mut icon_btn,
+        mut surf_btn,
+    ) = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default().column().gap(px(0.0), px(8.0)),
+        );
+        let tint_text = Button::new("Save")
+            .style(ButtonStyle::TintOnly)
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Sm)
+            .leading_icon(IconName::Check)
+            .trailing_icon(IconName::ChevronRight)
+            .tooltip("Save action")
+            .mount_with(&mut ctx, root, || {});
+        let tint_danger = Button::new("Delete")
+            .style(ButtonStyle::TintOnly)
+            .tone(ButtonTone::Danger)
+            .size(ControlSize::Xs)
+            .mount(&mut ctx, root);
+        let tint_buy = Button::new("Buy")
+            .style(ButtonStyle::TintOnly)
+            .tone(ButtonTone::Buy)
+            .size(ControlSize::Xs)
+            .mount(&mut ctx, root);
+        let tint_sell = Button::new("Sell")
+            .style(ButtonStyle::TintOnly)
+            .tone(ButtonTone::Sell)
+            .size(ControlSize::Xs)
+            .mount(&mut ctx, root);
+        let tint_primary = Button::new("Primary")
+            .style(ButtonStyle::TintOnly)
+            .tone(ButtonTone::Primary)
+            .size(ControlSize::Xs)
+            .mount(&mut ctx, root);
+        let icon_btn = Button::icon(IconName::Settings, "Settings")
+            .style(ButtonStyle::TintOnly)
+            .icon_color(p.danger)
+            .size(ControlSize::Xs)
+            .mount(&mut ctx, root);
+        let surf_btn = Button::new("Surface")
+            .style(ButtonStyle::Surface)
+            .size(ControlSize::Sm)
+            .leading_icon(IconName::Star)
+            .trailing_icon(IconName::ChevronRight)
+            .icon_color(p.accent)
+            .mount(&mut ctx, root);
+        (
+            tint_text,
+            tint_danger,
+            tint_buy,
+            tint_sell,
+            tint_primary,
+            icon_btn,
+            surf_btn,
+        )
+    };
+    let _ = app.step_window(wid, 16.0).expect("init");
+
+    assert_eq!(tint_text.style(), ButtonStyle::TintOnly);
+    assert_eq!(icon_btn.label_node(), None);
+    assert_eq!(icon_btn.icon(), Some(IconName::Settings));
+    assert_eq!(surf_btn.style(), ButtonStyle::Surface);
+
+    let (tint_rect, danger_rect) = {
+        let w = app.window(wid).expect("w");
+        let tint_vis = w.visual_style(tint_text.root()).expect("tint vis");
+        assert!(tint_vis.background.is_transparent());
+        let tint_lay = w.layout_style(tint_text.root()).expect("tint lay");
+        let surf_lay = w.layout_style(surf_btn.root()).expect("surf lay");
+        assert_eq!(
+            tint_lay.taffy.padding.left,
+            taffy::style::LengthPercentage::length(theme.spacing.xs.0)
+        );
+        assert_eq!(
+            surf_lay.taffy.padding.left,
+            taffy::style::LengthPercentage::length(ControlSize::Sm.pad_x().0)
+        );
+        let ic_r = w.node_rect(icon_btn.root()).expect("icon rect");
+        assert_eq!(ic_r.size.width, ControlSize::Xs.height());
+        assert_eq!(ic_r.size.height, ControlSize::Xs.height());
+        (
+            w.node_rect(tint_text.root()).expect("tint rect"),
+            w.node_rect(tint_danger.root()).expect("danger rect"),
+        )
+    };
+
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: tint_rect.center(),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 16.0).expect("hover start");
+    let _ = app.step_window(wid, 200.0).expect("hover settle");
+    {
+        let w = app.window(wid).expect("w");
+        assert!(
+            w.visual_style(tint_text.root())
+                .expect("vis")
+                .background
+                .is_transparent()
+        );
+        let lbl = tint_text.label_node().expect("lbl");
+        let lead = tint_text.icon_node().expect("lead");
+        let trail = tint_text.trailing_icon_node().expect("trail");
+        assert_eq!(w.node_motion(lbl).fill, Some(p.text_primary));
+        assert_eq!(w.node_motion(lead).fill, Some(p.text_primary));
+        assert_eq!(w.node_motion(trail).fill, Some(p.text_primary));
+    }
+
+    app.inject_input(
+        wid,
+        InputKind::PointerDown {
+            position: tint_rect.center(),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 16.0).expect("press start");
+    let _ = app.step_window(wid, 200.0).expect("press settle");
+    {
+        let w = app.window(wid).expect("w");
+        let lbl = tint_text.label_node().expect("lbl");
+        assert_eq!(
+            w.node_motion(lbl).fill,
+            Some(p.text_primary.with_opacity(0.72))
+        );
+    }
+    app.inject_input(
+        wid,
+        InputKind::PointerUp {
+            position: tint_rect.center(),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 200.0).expect("release");
+
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: danger_rect.center(),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 16.0).expect("danger hover");
+    let _ = app.step_window(wid, 200.0).expect("danger hover settle");
+    {
+        let w = app.window(wid).expect("w");
+        let lbl = tint_danger.label_node().expect("danger lbl");
+        assert_eq!(w.node_motion(lbl).fill, Some(p.danger));
+    }
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(tint_text.set_style(w, ButtonStyle::Surface, &theme));
+        assert!(!tint_text.set_style(w, ButtonStyle::Surface, &theme));
+        assert_eq!(tint_text.style(), ButtonStyle::Surface);
+        assert_eq!(
+            w.layout_style(tint_text.root())
+                .expect("surf lay2")
+                .taffy
+                .padding
+                .left,
+            taffy::style::LengthPercentage::length(ControlSize::Sm.pad_x().0)
+        );
+        assert!(tint_text.set_style(w, ButtonStyle::TintOnly, &theme));
+        assert!(tint_text.set_tint_colors(w, Some(ButtonTintColors::accent(&theme)), &theme));
+        assert!(!tint_text.set_tint_colors(w, Some(ButtonTintColors::accent(&theme)), &theme));
+        assert!(tint_buy.set_active(w, true, &theme));
+        assert!(tint_sell.set_disabled(w, true, &theme));
+        assert!(tint_primary.set_loading(w, true, &theme));
+        assert!(tint_primary.set_loading(w, false, &theme));
+        assert!(icon_btn.set_label(w, "Updated Settings"));
+        assert!(surf_btn.set_style(w, ButtonStyle::TintOnly, &theme));
+        assert!(surf_btn.set_style(w, ButtonStyle::Surface, &theme));
+        assert!(tint_danger.set_tone(w, ButtonTone::Primary, &theme));
+    }
+    let _ = app.step_window(wid, 200.0).expect("post toggle");
+    let idle = app.step_window(wid, 16.0).expect("idle check");
+    assert!(!idle.did_paint);
+}
+
+#[test]
+fn input_hover_focus_invalid_colors_for_prefix_suffix_and_placeholder() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "input-accent-adornments",
+            LogicalSize::new(px(480.0), px(360.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let p = theme.palette;
+    let (mut txt, mut srch, mut sec, mut num) = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default()
+                .column()
+                .padding(LogicalEdges::all(px(12.0)))
+                .gap(px(0.0), px(12.0)),
+        );
+        let txt = TextInput::new("")
+            .placeholder("Enter ticker")
+            .leading_icon(IconName::Search)
+            .width(px(260.0))
+            .mount(&mut ctx, root);
+        let srch = SearchInput::new("BTC")
+            .placeholder("Search...")
+            .width(px(260.0))
+            .mount(&mut ctx, root);
+        let sec = SecretInput::new("")
+            .placeholder("Secret key")
+            .width(px(260.0))
+            .mount(&mut ctx, root);
+        let num = NumberInput::new(42.0)
+            .unit("USDT")
+            .width(px(260.0))
+            .mount(&mut ctx, root);
+        (txt, srch, sec, num)
+    };
+    let _ = app.step_window(wid, 16.0).expect("init");
+
+    let (txt_lead, srch_clear_icon, sec_lead, sec_eye_btn, sec_eye_icon, num_unit, num_dec_icon) = {
+        let w = app.window(wid).expect("w");
+        let txt_lead = w
+            .children(txt.root())
+            .into_iter()
+            .find(|&c| w.image_content(c).is_some())
+            .expect("txt lead");
+        let srch_clear_icon = w
+            .children(srch.clear_button())
+            .into_iter()
+            .find(|&c| w.image_content(c).is_some())
+            .expect("srch clear icon");
+        let sec_lead = w
+            .children(sec.root())
+            .into_iter()
+            .find(|&c| w.image_content(c).is_some())
+            .expect("sec lead");
+        let sec_eye_btn = sec.toggle_button();
+        let sec_eye_icon = w
+            .children(sec_eye_btn)
+            .into_iter()
+            .find(|&c| w.image_content(c).is_some())
+            .expect("sec eye icon");
+        let num_unit = w
+            .children(num.root())
+            .into_iter()
+            .find(|&c| w.text(c) == Some("USDT"))
+            .expect("num unit");
+        let step_wrap = *w.children(num.root()).last().expect("step wrap");
+        let dec_btn = w.children(step_wrap)[0];
+        let num_dec_icon = w
+            .children(dec_btn)
+            .into_iter()
+            .find(|&c| w.image_content(c).is_some())
+            .expect("dec icon");
+        (
+            txt_lead,
+            srch_clear_icon,
+            sec_lead,
+            sec_eye_btn,
+            sec_eye_icon,
+            num_unit,
+            num_dec_icon,
+        )
+    };
+
+    let (txt_rect, sec_rect, sec_eye_rect, num_rect) = {
+        let w = app.window(wid).expect("w");
+        (
+            w.node_rect(txt.root()).expect("txt rect"),
+            w.node_rect(sec.root()).expect("sec rect"),
+            w.node_rect(sec_eye_btn).expect("eye rect"),
+            w.node_rect(num.root()).expect("num rect"),
+        )
+    };
+
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: txt_rect.center(),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 16.0).expect("txt hover");
+    let _ = app.step_window(wid, 200.0).expect("txt hover settle");
+    {
+        let w = app.window(wid).expect("w");
+        assert_eq!(w.node_motion(txt_lead).fill, Some(p.accent));
+        assert_eq!(w.node_motion(txt.text_node()).fill, Some(p.accent));
+    }
+
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(sec_rect.origin.x.0 + 40.0), sec_rect.center().y),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 16.0).expect("sec hover");
+    let _ = app.step_window(wid, 200.0).expect("sec hover settle");
+    {
+        let w = app.window(wid).expect("w");
+        assert_eq!(w.node_motion(sec_lead).fill, Some(p.accent));
+        assert_eq!(w.node_motion(sec.text_node()).fill, Some(p.accent));
+        assert_eq!(w.node_motion(sec_eye_icon).fill, Some(p.accent));
+    }
+
+    app.inject_input(
+        wid,
+        InputKind::PointerDown {
+            position: LogicalPoint::new(px(sec_rect.origin.x.0 + 40.0), sec_rect.center().y),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 200.0).expect("sec body press");
+    {
+        let w = app.window(wid).expect("w");
+        assert_eq!(w.node_motion(sec_eye_icon).fill, Some(p.accent));
+    }
+    app.inject_input(
+        wid,
+        InputKind::PointerUp {
+            position: LogicalPoint::new(px(sec_rect.origin.x.0 + 40.0), sec_rect.center().y),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 16.0).expect("sec body up");
+
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: sec_eye_rect.center(),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 16.0).expect("eye hover");
+    let _ = app.step_window(wid, 200.0).expect("eye hover settle");
+    {
+        let w = app.window(wid).expect("w");
+        assert_eq!(w.node_motion(sec_eye_icon).fill, Some(p.accent_hover));
+    }
+
+    app.inject_input(
+        wid,
+        InputKind::PointerDown {
+            position: sec_eye_rect.center(),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 16.0).expect("eye press");
+    let _ = app.step_window(wid, 200.0).expect("eye press settle");
+    {
+        let w = app.window(wid).expect("w");
+        assert_eq!(w.node_motion(sec_eye_icon).fill, Some(p.accent_press));
+    }
+    app.inject_input(
+        wid,
+        InputKind::PointerUp {
+            position: sec_eye_rect.center(),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 200.0).expect("eye click toggle");
+    assert!(!sec.is_masked());
+
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(1.0), px(1.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 200.0).expect("focus without hover");
+    {
+        let w = app.window(wid).expect("w");
+        assert_eq!(w.node_motion(sec_lead).fill, Some(p.accent));
+        assert_eq!(w.node_motion(sec.text_node()).fill, Some(p.accent));
+        assert_eq!(w.node_motion(sec_eye_icon).fill, Some(p.accent));
+    }
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(sec.set_invalid(w, true, &theme));
+        assert!(sec.set_masked(w, true, &theme));
+    }
+    let _ = app.step_window(wid, 200.0).expect("sec invalid focus");
+    {
+        let w = app.window(wid).expect("w");
+        assert_eq!(w.node_motion(sec_lead).fill, Some(p.danger));
+        assert_eq!(w.node_motion(sec.text_node()).fill, Some(p.danger));
+        assert_eq!(w.node_motion(sec_eye_icon).fill, Some(p.danger));
+    }
+
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: num_rect.center(),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 200.0).expect("num hover");
+    {
+        let w = app.window(wid).expect("w");
+        assert_eq!(w.node_motion(num_unit).fill, Some(p.accent));
+        assert_eq!(w.node_motion(num_dec_icon).fill, Some(p.accent));
+    }
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(num.set_invalid(w, true, &theme));
+    }
+    let _ = app.step_window(wid, 200.0).expect("num invalid hover");
+    {
+        let w = app.window(wid).expect("w");
+        assert_eq!(w.node_motion(num_unit).fill, Some(p.danger));
+        assert_eq!(w.node_motion(num_dec_icon).fill, Some(p.danger));
+    }
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(srch.focus(w));
+    }
+    let _ = app.step_window(wid, 16.0).expect("srch focus start");
+    let _ = app.step_window(wid, 200.0).expect("srch focus settle");
+    {
+        let w = app.window(wid).expect("w");
+        assert_eq!(w.node_motion(srch_clear_icon).fill, Some(p.accent));
+    }
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(srch.set_invalid(w, true, &theme));
+    }
+    let _ = app.step_window(wid, 200.0).expect("srch invalid focus");
+    {
+        let w = app.window(wid).expect("w");
+        assert_eq!(w.node_motion(srch_clear_icon).fill, Some(p.danger));
+    }
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(txt.set_disabled(w, true, &theme));
+        assert!(srch.set_loading(w, true, &theme));
+        assert!(sec.set_disabled(w, true, &theme));
+        assert!(num.set_disabled(w, true, &theme));
+    }
+    let _ = app.step_window(wid, 200.0).expect("disabled settle");
+    {
+        let w = app.window(wid).expect("w");
+        assert_eq!(w.node_motion(txt_lead).fill, None);
+        assert_eq!(w.node_motion(srch_clear_icon).fill, None);
+        assert_eq!(w.node_motion(sec_eye_icon).fill, None);
+        assert_eq!(w.node_motion(num_unit).fill, None);
+        assert_eq!(w.node_motion(num_dec_icon).fill, None);
     }
 }

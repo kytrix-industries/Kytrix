@@ -14,7 +14,7 @@ use ui::{
     app::{LocalLayer, Window},
     color::Color,
     controls::{
-        button::{Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle, IconButtonStyle},
+        button::{Button, ButtonHandle, ButtonStyle, ButtonTone},
         input::{SearchInput, SearchInputHandle},
         menu::{ContextMenu, MenuEntry, MenuHandle, MenuItem},
         navigation::ScrollArea,
@@ -206,7 +206,7 @@ fn is_activate(ev: &RoutedEvent) -> bool {
 struct HeaderControlsDom {
     search_wrap: NodeId,
     search_input: SearchInputHandle,
-    settings_btn: IconButtonHandle,
+    settings_btn: ButtonHandle,
 }
 
 impl HeaderControlsDom {
@@ -266,9 +266,9 @@ impl HeaderControlsDom {
             });
 
         let emit_cfg = Rc::clone(emit);
-        let settings_btn = IconButton::new(IconName::Faders, tr.text("widget.news.settings"))
+        let settings_btn = Button::icon(IconName::Faders, tr.text("widget.news.settings"))
             .size(ControlSize::Xs)
-            .style(IconButtonStyle::Surface)
+            .style(ButtonStyle::Surface)
             .tone(ButtonTone::Default)
             .tooltip(tr.text("widget.news.settings"))
             .mount_with(ui, slot, move || {

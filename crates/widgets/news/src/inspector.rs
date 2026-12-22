@@ -10,7 +10,7 @@ use smol_str::SmolStr;
 use ui::{
     app::Window,
     controls::{
-        button::{ButtonTone, IconButton, IconButtonHandle, IconButtonStyle},
+        button::{Button, ButtonHandle, ButtonStyle, ButtonTone},
         feedback::{
             AlertBanner, AlertBannerHandle, AlertTone, Badge, BadgeHandle, BadgeTone, Spinner,
         },
@@ -180,9 +180,9 @@ pub struct NewsInspectorBodyDom {
     root: NodeId,
     scroll_area: ScrollAreaHandle,
     title_text: NodeId,
-    translate_btn: IconButtonHandle,
-    copy_btn: IconButtonHandle,
-    close_btn: IconButtonHandle,
+    translate_btn: ButtonHandle,
+    copy_btn: ButtonHandle,
+    close_btn: ButtonHandle,
     category_badge: BadgeHandle,
     time_text: NodeId,
     body_text: NodeId,
@@ -255,8 +255,8 @@ impl NewsInspectorBodyDom {
         let wid_tr = Rc::clone(&active_wire_id);
         let emit_tr = Rc::clone(emit);
         let tr_lbl = tr.text("widget.news.translate_action");
-        let translate_btn = IconButton::new(IconName::Translate, tr_lbl.clone())
-            .style(IconButtonStyle::Surface)
+        let translate_btn = Button::icon(IconName::Translate, tr_lbl.clone())
+            .style(ButtonStyle::Surface)
             .tone(ButtonTone::Default)
             .size(ControlSize::Xs)
             .tooltip(tr_lbl)
@@ -270,8 +270,8 @@ impl NewsInspectorBodyDom {
         let wid_cp = Rc::clone(&active_wire_id);
         let emit_cp = Rc::clone(emit);
         let cp_lbl = tr.text("widget.news.copy_content");
-        let copy_btn = IconButton::new(IconName::Copy, cp_lbl.clone())
-            .style(IconButtonStyle::Surface)
+        let copy_btn = Button::icon(IconName::Copy, cp_lbl.clone())
+            .style(ButtonStyle::Surface)
             .tone(ButtonTone::Default)
             .size(ControlSize::Xs)
             .tooltip(cp_lbl)
@@ -284,8 +284,8 @@ impl NewsInspectorBodyDom {
 
         let emit_cl = Rc::clone(emit);
         let close_lbl = tr.text("widget.news.close");
-        let close_btn = IconButton::new(IconName::Close, close_lbl.clone())
-            .style(IconButtonStyle::TintOnly)
+        let close_btn = Button::icon(IconName::Close, close_lbl.clone())
+            .style(ButtonStyle::TintOnly)
             .tone(ButtonTone::Default)
             .size(ControlSize::Xs)
             .tooltip(close_lbl)

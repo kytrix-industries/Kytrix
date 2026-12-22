@@ -9,7 +9,7 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     animation::PropertyKind,
     controls::{
-        button::{Button, ButtonTone, IconButton},
+        button::{Button, ButtonTone},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone},
         forms::{SectionCard, SettingRow},
         input::{NumberInput, TextInput, TextInputHandle},
@@ -758,7 +758,7 @@ impl ManageWalletsDialog {
 
             let q_up = Rc::clone(actions);
             let w_up = dispatcher.clone();
-            IconButton::new(
+            Button::icon(
                 IconName::ArrowUp,
                 lang.text("widget.hyperliquid_wallet.move_up"),
             )
@@ -775,7 +775,7 @@ impl ManageWalletsDialog {
 
             let q_dn = Rc::clone(actions);
             let w_dn = dispatcher.clone();
-            IconButton::new(
+            Button::icon(
                 IconName::ArrowDown,
                 lang.text("widget.hyperliquid_wallet.move_down"),
             )
@@ -792,7 +792,7 @@ impl ManageWalletsDialog {
 
             let q_ed = Rc::clone(actions);
             let w_ed = dispatcher.clone();
-            IconButton::new(
+            Button::icon(
                 IconName::PencilSimpleLine,
                 lang.text("widget.hyperliquid_wallet.edit_wallet"),
             )
@@ -805,7 +805,7 @@ impl ManageWalletsDialog {
 
             let q_del = Rc::clone(actions);
             let w_del = dispatcher.clone();
-            IconButton::new(
+            Button::icon(
                 IconName::Trash,
                 t!(
                     lang.translate(),

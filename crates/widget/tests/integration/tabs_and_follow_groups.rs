@@ -1603,12 +1603,12 @@ fn tab_strip_brand_icons_tinting_active_coins_button_max_width_and_catalog_sync(
     {
         let w = headless.window(win).expect("win");
         let row_rect = w.node_geometry(tabs_row).expect("tabs_row rect").world_rect;
-        assert!((row_rect.size.height.0 - 31.0).abs() <= 0.5);
+        assert!((row_rect.size.height.0 - 32.0).abs() <= 0.5);
         let children = w.children(tabs_row);
         assert_eq!(children.len(), 6);
         for (idx, &pill) in children.iter().enumerate() {
             let pill_rect = w.node_geometry(pill).expect("pill rect").world_rect;
-            assert!((pill_rect.size.height.0 - 31.0).abs() <= 0.5);
+            assert!((pill_rect.size.height.0 - 32.0).abs() <= 0.5);
             assert!(
                 ((pill_rect.origin.y.0 + pill_rect.size.height.0)
                     - (row_rect.origin.y.0 + row_rect.size.height.0))
@@ -3158,7 +3158,7 @@ fn tab_strip_short_closable_tabs_right_align_close_button_and_center_click_activ
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
-                .height(px(31.0))
+                .height(px(32.0))
                 .align_center(),
             VisualStyle::default(),
         );

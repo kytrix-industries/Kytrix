@@ -19,7 +19,7 @@ use ui::{
     app::Window,
     color::Color,
     controls::{
-        button::{ButtonTone, IconButton, IconButtonStyle},
+        button::{Button, ButtonStyle, ButtonTone},
         feedback::{AlertBanner, AlertBannerHandle, AlertTone, Badge, BadgeHandle, BadgeTone},
         navigation::{ScrollArea, ScrollAreaHandle},
         overlay::{Popover, PopoverHandle},
@@ -986,9 +986,9 @@ fn mount_connection_center_body(
     );
     let q_net = Rc::clone(actions);
     let net_label = tr.text("shell.connection_center.open_network_settings");
-    IconButton::new(IconName::Globe, net_label.clone())
+    Button::icon(IconName::Globe, net_label.clone())
         .size(ControlSize::Xs)
-        .style(IconButtonStyle::TintOnly)
+        .style(ButtonStyle::TintOnly)
         .tooltip(net_label)
         .mount_with(ctx, header_right, move || {
             q_net
@@ -998,9 +998,9 @@ fn mount_connection_center_body(
 
     let q_ven = Rc::clone(actions);
     let ven_label = tr.text("shell.connection_center.open_venue_settings");
-    IconButton::new(IconName::Settings, ven_label.clone())
+    Button::icon(IconName::Settings, ven_label.clone())
         .size(ControlSize::Xs)
-        .style(IconButtonStyle::TintOnly)
+        .style(ButtonStyle::TintOnly)
         .tooltip(ven_label)
         .mount_with(ctx, header_right, move || {
             q_ven
@@ -1339,9 +1339,9 @@ fn mount_venue_row_actions(
         VenueActionKind::Connect => {
             let q = Rc::clone(actions);
             let label = tr.text("shell.connection_center.connect");
-            IconButton::new(IconName::Link, label.clone())
+            Button::icon(IconName::Link, label.clone())
                 .size(ControlSize::Xs)
-                .style(IconButtonStyle::TintOnly)
+                .style(ButtonStyle::TintOnly)
                 .tooltip(label)
                 .mount_with(ctx, parent, move || {
                     q.borrow_mut().push(ConnectionCenterAction::Connect(venue));
@@ -1350,9 +1350,9 @@ fn mount_venue_row_actions(
         VenueActionKind::Cancel => {
             let q = Rc::clone(actions);
             let label = tr.text("shell.connection_center.cancel");
-            IconButton::new(IconName::Close, label.clone())
+            Button::icon(IconName::Close, label.clone())
                 .size(ControlSize::Xs)
-                .style(IconButtonStyle::TintOnly)
+                .style(ButtonStyle::TintOnly)
                 .tooltip(label)
                 .mount_with(ctx, parent, move || {
                     q.borrow_mut()
@@ -1362,9 +1362,9 @@ fn mount_venue_row_actions(
         VenueActionKind::Loaded => {
             let q_ref = Rc::clone(actions);
             let refresh_label = tr.text("shell.connection_center.refresh");
-            IconButton::new(IconName::Refresh, refresh_label.clone())
+            Button::icon(IconName::Refresh, refresh_label.clone())
                 .size(ControlSize::Xs)
-                .style(IconButtonStyle::TintOnly)
+                .style(ButtonStyle::TintOnly)
                 .tooltip(refresh_label)
                 .mount_with(ctx, parent, move || {
                     q_ref
@@ -1374,9 +1374,9 @@ fn mount_venue_row_actions(
 
             let q_disc = Rc::clone(actions);
             let disc_label = tr.text("shell.connection_center.disconnect");
-            IconButton::new(IconName::LinkBreak, disc_label.clone())
+            Button::icon(IconName::LinkBreak, disc_label.clone())
                 .size(ControlSize::Xs)
-                .style(IconButtonStyle::TintOnly)
+                .style(ButtonStyle::TintOnly)
                 .tone(ButtonTone::Danger)
                 .tooltip(disc_label)
                 .mount_with(ctx, parent, move || {
@@ -1388,9 +1388,9 @@ fn mount_venue_row_actions(
         VenueActionKind::ConfigureCredentials => {
             let q = Rc::clone(actions);
             let label = tr.text("shell.connection_center.configure_credentials");
-            IconButton::new(IconName::PencilSimpleLine, label.clone())
+            Button::icon(IconName::PencilSimpleLine, label.clone())
                 .size(ControlSize::Xs)
-                .style(IconButtonStyle::TintOnly)
+                .style(ButtonStyle::TintOnly)
                 .tooltip(label)
                 .mount_with(ctx, parent, move || {
                     q.borrow_mut()
@@ -1400,9 +1400,9 @@ fn mount_venue_row_actions(
         VenueActionKind::Retry => {
             let q = Rc::clone(actions);
             let label = tr.text("shell.connection_center.retry");
-            IconButton::new(IconName::ArrowClockwise, label.clone())
+            Button::icon(IconName::ArrowClockwise, label.clone())
                 .size(ControlSize::Xs)
-                .style(IconButtonStyle::TintOnly)
+                .style(ButtonStyle::TintOnly)
                 .icon_color(ctx.theme.palette.danger)
                 .tooltip(label)
                 .mount_with(ctx, parent, move || {

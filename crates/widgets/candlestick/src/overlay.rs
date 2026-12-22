@@ -7,7 +7,7 @@ use ui::{
     chart::ChartContent,
     color::Color,
     controls::button::{
-        IconButton, IconButtonNodes, IconButtonStyle, IconTintColors, icon_tint_state_style,
+        Button, ButtonHandle, ButtonStyle, ButtonTintColors, button_tint_state_style,
     },
     event::PointerButton,
     interaction::{EventPhase, Propagation, RoutedEvent},
@@ -76,9 +76,9 @@ struct SubBadgeDom {
 
 struct HoverActionsDom {
     container: NodeId,
-    move_up: IconButtonNodes,
-    move_down: IconButtonNodes,
-    close: IconButtonNodes,
+    move_up: ButtonHandle,
+    move_down: ButtonHandle,
+    close: ButtonHandle,
     can_move_up: bool,
     can_move_down: bool,
     visible: bool,
@@ -129,7 +129,7 @@ struct PaneDomSlot {
     crosshair_h: NodeId,
     legend: PaneLegendDom,
     auto_y_panel: NodeId,
-    auto_y_btn: IconButtonNodes,
+    auto_y_btn: ButtonHandle,
     auto_y_shown: bool,
     hover_actions: Option<HoverActionsDom>,
     yaxis_divider: NodeId,
@@ -446,49 +446,49 @@ impl PersistentChartOverlay {
                 );
 
                 let pe_up = Rc::clone(&pane_events);
-                let move_up = IconButton::new(IconName::ChevronUp, move_up_label.clone())
+                let move_up = Button::icon(IconName::ChevronUp, move_up_label.clone())
                     .size(ControlSize::Xs)
-                    .style(IconButtonStyle::TintOnly)
+                    .style(ButtonStyle::TintOnly)
                     .icon_size(px(12.0))
                     .tooltip(move_up_label.clone())
-                    .mount_with_nodes(ctx, container, move || {
+                    .mount_with(ctx, container, move || {
                         pe_up
                             .borrow_mut()
                             .push(PaneOverlayEvent::MoveSubplot(slot, -1));
                     });
                 let _ = ctx
                     .window
-                    .set_layout_style(move_up.button, action_icon_layout(false));
+                    .set_layout_style(move_up.root(), action_icon_layout(false));
 
                 let pe_dn = Rc::clone(&pane_events);
-                let move_down = IconButton::new(IconName::ChevronDown, move_down_label.clone())
+                let move_down = Button::icon(IconName::ChevronDown, move_down_label.clone())
                     .size(ControlSize::Xs)
-                    .style(IconButtonStyle::TintOnly)
+                    .style(ButtonStyle::TintOnly)
                     .icon_size(px(12.0))
                     .tooltip(move_down_label.clone())
-                    .mount_with_nodes(ctx, container, move || {
+                    .mount_with(ctx, container, move || {
                         pe_dn
                             .borrow_mut()
                             .push(PaneOverlayEvent::MoveSubplot(slot, 1));
                     });
                 let _ = ctx
                     .window
-                    .set_layout_style(move_down.button, action_icon_layout(false));
+                    .set_layout_style(move_down.root(), action_icon_layout(false));
 
                 let pe_cl = Rc::clone(&pane_events);
-                let close = IconButton::new(IconName::Trash, close_label.clone())
+                let close = Button::icon(IconName::Trash, close_label.clone())
                     .size(ControlSize::Xs)
-                    .style(IconButtonStyle::TintOnly)
+                    .style(ButtonStyle::TintOnly)
                     .icon_size(px(12.0))
                     .tooltip(close_label.clone())
-                    .mount_with_nodes(ctx, container, move || {
+                    .mount_with(ctx, container, move || {
                         pe_cl
                             .borrow_mut()
                             .push(PaneOverlayEvent::CloseSubplot(slot));
                     });
                 let _ = ctx
                     .window
-                    .set_layout_style(close.button, action_icon_layout(true));
+                    .set_layout_style(close.root(), action_icon_layout(true));
 
                 Some(HoverActionsDom {
                     container,
@@ -503,21 +503,21 @@ impl PersistentChartOverlay {
 
             let auto_y_panel = ctx.mount_box(action_bar, auto_y_panel_layout(false), group_vis);
             let pe_auto = Rc::clone(&pane_events);
-            let auto_y_btn = IconButton::new(IconName::LightningA, reset_y_label.clone())
+            let auto_y_btn = Button::icon(IconName::LightningA, reset_y_label.clone())
                 .size(ControlSize::Xs)
-                .style(IconButtonStyle::TintOnly)
+                .style(ButtonStyle::TintOnly)
                 .icon_size(px(12.0))
                 .tooltip(reset_y_label.clone())
-                .mount_with_nodes(ctx, auto_y_panel, move || {
+                .mount_with(ctx, auto_y_panel, move || {
                     pe_auto
                         .borrow_mut()
                         .push(PaneOverlayEvent::ResetAutoY(slot));
                 });
             let _ = ctx
                 .window
-                .set_layout_style(auto_y_btn.button, action_icon_layout(true));
+                .set_layout_style(auto_y_btn.root(), action_icon_layout(true));
             ctx.window.set_a11y_value(
-                auto_y_btn.button,
+                auto_y_btn.root(),
                 Some(SmolStr::new_static(if is_main { "MAIN" } else { "" })),
             );
 
@@ -1002,7 +1002,7 @@ impl PersistentChartOverlay {
             .with_background(blend_over(p.glass_floating, p.canvas))
             .with_radius(ctx.theme.radius.base)
             .with_shadow(p.shadow_tooltip);
-        let neutral_tint = IconTintColors::neutral(&ctx.theme);
+        let neutral_tint = ButtonTintColors::neutral(&ctx.theme);
 
         let chart_label = lang.text("widget.candlestick.chart");
         let reset_y_label = lang.text("widget.candlestick.axis_reset_y");
@@ -1036,40 +1036,48 @@ impl PersistentChartOverlay {
                 .window
                 .set_visual_style(pane.auto_y_panel, group_vis.clone());
             ctx.window
-                .set_a11y_label(pane.auto_y_btn.button, reset_y_label.clone());
+                .set_a11y_label(pane.auto_y_btn.root(), reset_y_label.clone());
             ctx.window
-                .set_tooltip(pane.auto_y_btn.button, Some(reset_y_label.clone()));
-            ctx.window.set_state_style(
-                pane.auto_y_btn.icon,
-                icon_tint_state_style(&ctx.theme, pane.auto_y_btn.button, neutral_tint),
-            );
+                .set_tooltip(pane.auto_y_btn.root(), Some(reset_y_label.clone()));
+            if let Some(ic) = pane.auto_y_btn.icon_node() {
+                ctx.window.set_state_style(
+                    ic,
+                    button_tint_state_style(&ctx.theme, pane.auto_y_btn.root(), neutral_tint),
+                );
+            }
 
             if let Some(ha) = &mut pane.hover_actions {
                 let _ = ctx.window.set_visual_style(ha.container, group_vis.clone());
                 ctx.window
-                    .set_a11y_label(ha.move_up.button, move_up_label.clone());
+                    .set_a11y_label(ha.move_up.root(), move_up_label.clone());
                 ctx.window
-                    .set_tooltip(ha.move_up.button, Some(move_up_label.clone()));
-                ctx.window.set_state_style(
-                    ha.move_up.icon,
-                    icon_tint_state_style(&ctx.theme, ha.move_up.button, neutral_tint),
-                );
+                    .set_tooltip(ha.move_up.root(), Some(move_up_label.clone()));
+                if let Some(ic) = ha.move_up.icon_node() {
+                    ctx.window.set_state_style(
+                        ic,
+                        button_tint_state_style(&ctx.theme, ha.move_up.root(), neutral_tint),
+                    );
+                }
                 ctx.window
-                    .set_a11y_label(ha.move_down.button, move_down_label.clone());
+                    .set_a11y_label(ha.move_down.root(), move_down_label.clone());
                 ctx.window
-                    .set_tooltip(ha.move_down.button, Some(move_down_label.clone()));
-                ctx.window.set_state_style(
-                    ha.move_down.icon,
-                    icon_tint_state_style(&ctx.theme, ha.move_down.button, neutral_tint),
-                );
+                    .set_tooltip(ha.move_down.root(), Some(move_down_label.clone()));
+                if let Some(ic) = ha.move_down.icon_node() {
+                    ctx.window.set_state_style(
+                        ic,
+                        button_tint_state_style(&ctx.theme, ha.move_down.root(), neutral_tint),
+                    );
+                }
                 ctx.window
-                    .set_a11y_label(ha.close.button, close_label.clone());
+                    .set_a11y_label(ha.close.root(), close_label.clone());
                 ctx.window
-                    .set_tooltip(ha.close.button, Some(close_label.clone()));
-                ctx.window.set_state_style(
-                    ha.close.icon,
-                    icon_tint_state_style(&ctx.theme, ha.close.button, neutral_tint),
-                );
+                    .set_tooltip(ha.close.root(), Some(close_label.clone()));
+                if let Some(ic) = ha.close.icon_node() {
+                    ctx.window.set_state_style(
+                        ic,
+                        button_tint_state_style(&ctx.theme, ha.close.root(), neutral_tint),
+                    );
+                }
             }
 
             match &mut pane.legend {
@@ -1282,11 +1290,11 @@ impl PersistentChartOverlay {
                     if slot > 0 {
                         window.set_a11y_label(pane_dom.plot_box, code.clone());
                     }
-                    window.set_a11y_value(pane_dom.auto_y_btn.button, Some(code.clone()));
+                    window.set_a11y_value(pane_dom.auto_y_btn.root(), Some(code.clone()));
                     if let Some(ha) = &pane_dom.hover_actions {
-                        window.set_a11y_value(ha.move_up.button, Some(code.clone()));
-                        window.set_a11y_value(ha.move_down.button, Some(code.clone()));
-                        window.set_a11y_value(ha.close.button, Some(code));
+                        window.set_a11y_value(ha.move_up.root(), Some(code.clone()));
+                        window.set_a11y_value(ha.move_down.root(), Some(code.clone()));
+                        window.set_a11y_value(ha.close.root(), Some(code));
                     }
                 }
 
@@ -1303,12 +1311,12 @@ impl PersistentChartOverlay {
                     if ha.can_move_up != can_up {
                         ha.can_move_up = can_up;
                         let _ =
-                            window.set_layout_style(ha.move_up.button, action_icon_layout(can_up));
+                            window.set_layout_style(ha.move_up.root(), action_icon_layout(can_up));
                     }
                     if ha.can_move_down != can_down {
                         ha.can_move_down = can_down;
                         let _ = window
-                            .set_layout_style(ha.move_down.button, action_icon_layout(can_down));
+                            .set_layout_style(ha.move_down.root(), action_icon_layout(can_down));
                     }
                 }
             } else if pane_dom.visible {

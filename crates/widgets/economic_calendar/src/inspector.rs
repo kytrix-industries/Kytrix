@@ -17,8 +17,8 @@ use ui::{
     color::Color,
     controls::{
         button::{
-            Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle, IconButtonStyle,
-            SegmentedControl, SegmentedControlHandle, SegmentedOption,
+            Button, ButtonHandle, ButtonStyle, ButtonTone, SegmentedControl,
+            SegmentedControlHandle, SegmentedOption,
         },
         feedback::{Badge, BadgeHandle, BadgeTone},
         forms::SectionCard,
@@ -334,9 +334,9 @@ pub struct InspectorBodyDom {
     meta_text_node: NodeId,
     category_badge: BadgeHandle,
     imp_bars: [NodeId; 3],
-    pin_btn: IconButtonHandle,
-    copy_btn: IconButtonHandle,
-    close_btn: Option<IconButtonHandle>,
+    pin_btn: ButtonHandle,
+    copy_btn: ButtonHandle,
+    close_btn: Option<ButtonHandle>,
     local_time_node: NodeId,
     utc_time_node: NodeId,
     countdown_node: NodeId,
@@ -450,12 +450,12 @@ impl InspectorBodyDom {
         let hdr_btns = mount_box_plain(ui, hdr_top, row_c(sp.xxs.0).flex_shrink(0.0));
         let eid_pin = Rc::clone(&active_event_id);
         let q_pin = Rc::clone(&actions);
-        let pin_btn = IconButton::new(
+        let pin_btn = Button::icon(
             IconName::Star,
             lang.text("widget.economic_calendar.pin_event"),
         )
         .size(ControlSize::Xs)
-        .style(IconButtonStyle::TintOnly)
+        .style(ButtonStyle::TintOnly)
         .mount_with(ui, hdr_btns, move || {
             if let Some(eid) = eid_pin.borrow().clone() {
                 q_pin.borrow_mut().push(InspectorAction::TogglePin(eid));
@@ -464,12 +464,12 @@ impl InspectorBodyDom {
 
         let eid_copy = Rc::clone(&active_event_id);
         let q_copy = Rc::clone(&actions);
-        let copy_btn = IconButton::new(
+        let copy_btn = Button::icon(
             IconName::Copy,
             lang.text("widget.economic_calendar.copy_summary"),
         )
         .size(ControlSize::Xs)
-        .style(IconButtonStyle::TintOnly)
+        .style(ButtonStyle::TintOnly)
         .mount_with(ui, hdr_btns, move || {
             if let Some(eid) = eid_copy.borrow().clone() {
                 q_copy.borrow_mut().push(InspectorAction::CopySummary(eid));
@@ -478,9 +478,9 @@ impl InspectorBodyDom {
 
         let close_btn = show_close_btn.then(|| {
             let q_close = Rc::clone(&actions);
-            IconButton::new(IconName::Close, lang.text("common.close"))
+            Button::icon(IconName::Close, lang.text("common.close"))
                 .size(ControlSize::Xs)
-                .style(IconButtonStyle::TintOnly)
+                .style(ButtonStyle::TintOnly)
                 .mount_with(ui, hdr_btns, move || {
                     q_close.borrow_mut().push(InspectorAction::Close);
                 })

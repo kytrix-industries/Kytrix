@@ -748,16 +748,17 @@ pub fn assert_toolbar_layout_aligned(harness: &WidgetHarness, pane_id: &PaneId, 
         theme.palette.control,
         "add instrument button must use Default glass tone at rest"
     );
+    let pad_x = theme.spacing.xs.value();
     let bar_left = bar_r.origin.x.value();
     let bar_right = bar_left + bar_r.size.width.value();
     let seg_right = seg_r.origin.x.value() + seg_r.size.width.value();
     let add_right = add_r.origin.x.value() + add_r.size.width.value();
     assert!(
-        (seg_r.origin.x.value() - (bar_left + 8.0)).abs() <= 1.0,
+        (seg_r.origin.x.value() - (bar_left + pad_x)).abs() <= 1.0,
         "polarity SegmentedControl must align flush left in toolbar: bar={bar_r:?} seg={seg_r:?}"
     );
     assert!(
-        (bar_right - 8.0 - add_right).abs() <= 1.0,
+        (bar_right - pad_x - add_right).abs() <= 1.0,
         "add instrument button must align flush right in toolbar: bar={bar_r:?} add={add_r:?}"
     );
     assert!(

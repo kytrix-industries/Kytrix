@@ -4,8 +4,9 @@ use smol_str::SmolStr;
 
 use crate::{
     app::Window,
+    color::Color,
     controls::{
-        button::{IconButton, IconButtonHandle, IconButtonStyle, IconTintColors},
+        button::{Button, ButtonHandle, ButtonStyle, ButtonTintColors},
         feedback::Spinner,
     },
     event::{KeyCode, Modifiers, PointerButton},
@@ -16,7 +17,10 @@ use crate::{
         interactive::attach_input_motion,
     },
     math::{LogicalPx, px},
-    style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, NodeStateStyle, VisualStyle},
+    style::{
+        Cursor, InheritValue, InheritedPatch, LayoutStyle, NodeStateStyle, StateStyleTarget,
+        VisualStyle,
+    },
     text::{
         edit::TextEditor,
         shaper::{TextAlign, TextWrap},
@@ -25,16 +29,98 @@ use crate::{
     tree::{FocusPolicy, NodeId},
 };
 
-fn input_visual(
+fn input_active_color(theme: &Theme, invalid: bool) -> Color {
+    if invalid {
+        theme.palette.danger
+    } else {
+        theme.palette.accent
+    }
+}
+
+fn input_adornment_state_style(theme: &Theme, container: NodeId, invalid: bool) -> NodeStateStyle {
+    let rest = theme.palette.text_muted;
+    let active = input_active_color(theme, invalid);
+    let m = theme.motion;
+    NodeStateStyle::default()
+        .with_state_source(container)
+        .with_focus_within(true)
+        .with_rest(StateStyleTarget::default().with_fill(rest))
+        .with_hover(StateStyleTarget::default().with_fill(active))
+        .with_focused(StateStyleTarget::default().with_fill(active))
+        .with_durations(m.hover_duration_s, m.press_duration_s)
+}
+
+fn input_accessory_icon_state_style(
     theme: &Theme,
+    container: NodeId,
+    button: NodeId,
     invalid: bool,
-    disabled: bool,
-) -> (VisualStyle, crate::color::Color) {
+) -> NodeStateStyle {
+    let p = theme.palette;
+    let active = input_active_color(theme, invalid);
+    let (btn_hover, btn_press) = if invalid {
+        (p.danger, p.danger.with_opacity(0.75))
+    } else {
+        (p.accent_hover, p.accent_press)
+    };
+    let m = theme.motion;
+    NodeStateStyle::default()
+        .with_state_source(button)
+        .with_rest(StateStyleTarget::default().with_fill(p.text_muted))
+        .with_container_active(container, StateStyleTarget::default().with_fill(active))
+        .with_hover(StateStyleTarget::default().with_fill(btn_hover))
+        .with_pressed(StateStyleTarget::default().with_fill(btn_press))
+        .with_durations(m.hover_duration_s, m.press_duration_s)
+}
+
+fn sync_input_accessory_icon_state(
+    window: &mut Window,
+    theme: &Theme,
+    container: NodeId,
+    btn: &ButtonHandle,
+    invalid: bool,
+    is_blocked: bool,
+) {
+    if let Some(ic_node) = btn.icon_node() {
+        window.set_state_style(
+            ic_node,
+            if is_blocked {
+                NodeStateStyle::default()
+            } else {
+                input_accessory_icon_state_style(theme, container, btn.root(), invalid)
+            },
+        );
+    }
+}
+
+fn sync_input_accessory_button(
+    window: &mut Window,
+    theme: &Theme,
+    container: NodeId,
+    btn: &mut ButtonHandle,
+    invalid: bool,
+    is_blocked: bool,
+) {
+    btn.set_disabled(window, is_blocked, theme);
+    window.set_focus_policy(btn.root(), FocusPolicy::None);
+    sync_input_accessory_icon_state(window, theme, container, btn, invalid, is_blocked);
+}
+
+#[derive(Clone, Copy)]
+struct InputShellNodes {
+    container: NodeId,
+    text_node: NodeId,
+    leading_icon: Option<NodeId>,
+    suffix_node: Option<NodeId>,
+    spinner_slot: NodeId,
+}
+
+fn input_visual(theme: &Theme, invalid: bool, disabled: bool) -> (VisualStyle, Color) {
     let p = theme.palette;
     let rest_b = if invalid {
         p.danger
     } else {
-        crate::color::Color::TRANSPARENT
+        Color::TRANSPARENT
     };
     let mut vis = theme
         .surface_visual(SurfaceRole::InputWell)
@@ -45,13 +131,10 @@ fn input_visual(
     (vis, rest_b)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn sync_input_shell(
     window: &mut Window,
     theme: &Theme,
-    container: NodeId,
-    text_node: NodeId,
-    spinner_slot: NodeId,
+    nodes: InputShellNodes,
     size: ControlSize,
     invalid: bool,
     disabled: bool,
@@ -60,7 +143,7 @@ fn sync_input_shell(
     let is_blocked = disabled || loading;
     let (vis, rest_b) = input_visual(theme, invalid, is_blocked);
     let rest_bg = vis.background;
-    let _ = window.set_visual_style(container, vis);
+    let _ = window.set_visual_style(nodes.container, vis);
     let cur = if is_blocked {
         Cursor::NotAllowed
     } else {
@@ -72,10 +155,10 @@ fn sync_input_shell(
         pointer_events: InheritValue::Value(!is_blocked),
         ..Default::default()
     };
-    let _ = window.merge_inherited_patch(container, patch.clone());
-    let _ = window.merge_inherited_patch(text_node, patch);
+    let _ = window.merge_inherited_patch(nodes.container, patch.clone());
+    let _ = window.merge_inherited_patch(nodes.text_node, patch);
     window.set_focus_policy(
-        text_node,
+        nodes.text_node,
         if is_blocked {
             FocusPolicy::None
         } else {
@@ -83,10 +166,10 @@ fn sync_input_shell(
         },
     );
     if !loading {
-        window.clear_children(spinner_slot);
+        window.clear_children(nodes.spinner_slot);
     }
     let _ = window.set_layout_style(
-        spinner_slot,
+        nodes.spinner_slot,
         if loading {
             ls().row().align_center().flex_shrink(0.0)
         } else {
@@ -94,24 +177,37 @@ fn sync_input_shell(
         },
     );
     if loading {
-        window.clear_children(spinner_slot);
+        window.clear_children(nodes.spinner_slot);
         let mut ctx = UiContext::new(window, std::sync::Arc::new(theme.clone()));
         let sp = Spinner::new(size.icon_size().px())
             .color(theme.palette.text_muted)
-            .mount(&mut ctx, spinner_slot);
+            .mount(&mut ctx, nodes.spinner_slot);
         ctx.set_pointer_transparent(sp);
     }
+    let adorn_st = if is_blocked {
+        NodeStateStyle::default()
+    } else {
+        input_adornment_state_style(theme, nodes.container, invalid)
+    };
+    window.set_state_style(nodes.text_node, adorn_st.clone());
+    if let Some(ic) = nodes.leading_icon {
+        window.set_state_style(ic, adorn_st.clone());
+    }
+    if let Some(sf) = nodes.suffix_node {
+        window.set_state_style(sf, adorn_st);
+    }
     if is_blocked {
-        window.set_state_style(container, NodeStateStyle::default());
+        window.set_state_style(nodes.container, NodeStateStyle::default());
     } else {
         let mut ctx = UiContext::new(window, std::sync::Arc::new(theme.clone()));
-        attach_input_motion(&mut ctx, container, rest_bg, rest_b, invalid, false);
+        attach_input_motion(&mut ctx, nodes.container, rest_bg, rest_b, invalid, false);
     }
 }
 
 struct MountedInputCore {
     container: NodeId,
     text_node: NodeId,
+    leading_icon: Option<NodeId>,
     spinner_slot: NodeId,
     blocked: Rc<Cell<bool>>,
 }
@@ -153,10 +249,16 @@ fn mount_input_core(
     ctx.set_cursor(container, cur);
     ctx.set_enabled(container, !is_blocked);
     attach_input_motion(ctx, container, rest_bg, rest_b, spec.invalid, is_blocked);
-    if let Some(icon) = spec.leading_icon {
+    let adorn_st =
+        (!is_blocked).then(|| input_adornment_state_style(&ctx.theme, container, spec.invalid));
+    let leading_icon = spec.leading_icon.map(|icon| {
         let ic = ctx.icon(container, icon, spec.size.icon_size().px().0, p.text_muted);
         ctx.set_pointer_transparent(ic);
-    }
+        if let Some(ref st) = adorn_st {
+            ctx.window.set_state_style(ic, st.clone());
+        }
+        ic
+    });
     let slot = ctx.mount_box_plain(
         container,
         ls().row()
@@ -205,6 +307,9 @@ fn mount_input_core(
         },
     );
     ctx.set_cursor(text_node, cur);
+    if let Some(st) = adorn_st {
+        ctx.window.set_state_style(text_node, st);
+    }
     ctx.window.insert_editor(text_node, editor);
     let spinner_slot = ctx.mount_box_plain(
         container,
@@ -252,6 +357,7 @@ fn mount_input_core(
     MountedInputCore {
         container,
         text_node,
+        leading_icon,
         spinner_slot,
         blocked,
     }
@@ -293,6 +399,7 @@ fn wire_editor_callbacks(
 pub struct TextInputHandle {
     root: NodeId,
     text_node: NodeId,
+    leading_icon: Option<NodeId>,
     spinner_slot: NodeId,
     size: ControlSize,
     disabled: bool,
@@ -344,6 +451,16 @@ impl TextInputHandle {
         changed
     }
 
+    fn shell_nodes(&self) -> InputShellNodes {
+        InputShellNodes {
+            container: self.root,
+            text_node: self.text_node,
+            leading_icon: self.leading_icon,
+            suffix_node: None,
+            spinner_slot: self.spinner_slot,
+        }
+    }
+
     pub fn set_disabled(&mut self, window: &mut Window, disabled: bool, theme: &Theme) -> bool {
         if self.disabled == disabled || !window.is_alive(self.root) {
             return false;
@@ -353,9 +470,7 @@ impl TextInputHandle {
         sync_input_shell(
             window,
             theme,
-            self.root,
-            self.text_node,
-            self.spinner_slot,
+            self.shell_nodes(),
             self.size,
             self.invalid,
             self.disabled,
@@ -372,9 +487,7 @@ impl TextInputHandle {
         sync_input_shell(
             window,
             theme,
-            self.root,
-            self.text_node,
-            self.spinner_slot,
+            self.shell_nodes(),
             self.size,
             self.invalid,
             self.disabled,
@@ -392,9 +505,7 @@ impl TextInputHandle {
         sync_input_shell(
             window,
             theme,
-            self.root,
-            self.text_node,
-            self.spinner_slot,
+            self.shell_nodes(),
             self.size,
             self.invalid,
             self.disabled,
@@ -458,6 +569,7 @@ impl TextInput {
         TextInputHandle {
             root: core.container,
             text_node: core.text_node,
+            leading_icon: core.leading_icon,
             spinner_slot: core.spinner_slot,
             size: self.size,
             disabled: self.disabled,
@@ -489,7 +601,7 @@ impl TextInput {
 }
 
 fn clear_button_layout(show: bool) -> LayoutStyle {
-    let base = IconButton::button_layout(px(20.0));
+    let base = Button::square_layout(px(20.0));
     if show { base } else { base.display_none() }
 }
 
@@ -497,9 +609,10 @@ fn clear_button_layout(show: bool) -> LayoutStyle {
 pub struct SearchInputHandle {
     root: NodeId,
     text_node: NodeId,
+    leading_icon: Option<NodeId>,
     spinner_slot: NodeId,
     clear_slot: NodeId,
-    clear_btn: IconButtonHandle,
+    clear_btn: ButtonHandle,
     size: ControlSize,
     disabled: bool,
     invalid: bool,
@@ -556,21 +669,35 @@ impl SearchInputHandle {
         changed
     }
 
+    fn shell_nodes(&self) -> InputShellNodes {
+        InputShellNodes {
+            container: self.root,
+            text_node: self.text_node,
+            leading_icon: self.leading_icon,
+            suffix_node: None,
+            spinner_slot: self.spinner_slot,
+        }
+    }
+
     pub fn set_disabled(&mut self, window: &mut Window, disabled: bool, theme: &Theme) -> bool {
         if self.disabled == disabled || !window.is_alive(self.root) {
             return false;
         }
         self.disabled = disabled;
-        self.blocked.set(self.disabled || self.loading);
-        self.clear_btn
-            .set_disabled(window, self.disabled || self.loading, theme);
-        window.set_focus_policy(self.clear_btn.root(), FocusPolicy::None);
-        sync_input_shell(
+        let is_blocked = self.disabled || self.loading;
+        self.blocked.set(is_blocked);
+        sync_input_accessory_button(
             window,
             theme,
             self.root,
-            self.text_node,
-            self.spinner_slot,
+            &mut self.clear_btn,
+            self.invalid,
+            is_blocked,
+        );
+        sync_input_shell(
+            window,
+            theme,
+            self.shell_nodes(),
             self.size,
             self.invalid,
             self.disabled,
@@ -584,12 +711,19 @@ impl SearchInputHandle {
             return false;
         }
         self.invalid = invalid;
-        sync_input_shell(
+        let is_blocked = self.disabled || self.loading;
+        sync_input_accessory_icon_state(
             window,
             theme,
             self.root,
-            self.text_node,
-            self.spinner_slot,
+            &self.clear_btn,
+            self.invalid,
+            is_blocked,
+        );
+        sync_input_shell(
+            window,
+            theme,
+            self.shell_nodes(),
             self.size,
             self.invalid,
             self.disabled,
@@ -603,16 +737,20 @@ impl SearchInputHandle {
             return false;
         }
         self.loading = loading;
-        self.blocked.set(self.disabled || self.loading);
-        self.clear_btn
-            .set_disabled(window, self.disabled || self.loading, theme);
-        window.set_focus_policy(self.clear_btn.root(), FocusPolicy::None);
-        sync_input_shell(
+        let is_blocked = self.disabled || self.loading;
+        self.blocked.set(is_blocked);
+        sync_input_accessory_button(
             window,
             theme,
             self.root,
-            self.text_node,
-            self.spinner_slot,
+            &mut self.clear_btn,
+            self.invalid,
+            is_blocked,
+        );
+        sync_input_shell(
+            window,
+            theme,
+            self.shell_nodes(),
             self.size,
             self.invalid,
             self.disabled,
@@ -676,17 +814,26 @@ impl SearchInput {
         let tn = core.text_node;
         let clear_flag = Rc::new(Cell::new(false));
         let flag_btn = Rc::clone(&clear_flag);
-        let clear_btn = IconButton::new(IconName::Close, "Clear search")
+        let is_blocked = self.disabled || self.loading;
+        let clear_btn = Button::icon(IconName::Close, "Clear search")
             .size(ControlSize::Xs)
-            .style(IconButtonStyle::TintOnly)
+            .style(ButtonStyle::TintOnly)
             .icon_size(IconSize::Xs.px())
-            .tint_colors(IconTintColors::muted(&ctx.theme))
-            .disabled(self.disabled || self.loading)
+            .tint_colors(ButtonTintColors::muted(&ctx.theme))
+            .disabled(is_blocked)
             .mount_with(ctx, clear_slot, move || {
                 flag_btn.set(true);
             });
         let btn_node = clear_btn.root();
         ctx.set_focusable(btn_node, FocusPolicy::None);
+        sync_input_accessory_icon_state(
+            ctx.window,
+            &ctx.theme,
+            core.container,
+            &clear_btn,
+            self.invalid,
+            is_blocked,
+        );
         let cs_click = clear_slot;
         ctx.window
             .on_event(btn_node, EventPhase::Target, move |_, win| {
@@ -711,6 +858,7 @@ impl SearchInput {
         SearchInputHandle {
             root: core.container,
             text_node: core.text_node,
+            leading_icon: core.leading_icon,
             spinner_slot: core.spinner_slot,
             clear_slot,
             clear_btn,
@@ -765,9 +913,11 @@ impl SearchInput {
 pub struct SecretInputHandle {
     root: NodeId,
     text_node: NodeId,
+    leading_icon: Option<NodeId>,
     spinner_slot: NodeId,
-    toggle_btn: IconButtonHandle,
+    toggle_btn: ButtonHandle,
     masked: Rc<Cell<bool>>,
+    invalid_flag: Rc<Cell<bool>>,
     size: ControlSize,
     disabled: bool,
     invalid: bool,
@@ -812,6 +962,16 @@ impl SecretInputHandle {
         window.set_editor_text_undoable(self.text_node, value, emit)
     }
 
+    fn shell_nodes(&self) -> InputShellNodes {
+        InputShellNodes {
+            container: self.root,
+            text_node: self.text_node,
+            leading_icon: self.leading_icon,
+            suffix_node: None,
+            spinner_slot: self.spinner_slot,
+        }
+    }
+
     pub fn set_masked(&mut self, window: &mut Window, masked: bool, theme: &Theme) -> bool {
         if self.masked.get() == masked || !window.is_alive(self.root) {
             return false;
@@ -827,6 +987,14 @@ impl SecretInputHandle {
             IconName::Eye
         };
         self.toggle_btn.set_icon(window, icon, theme);
+        sync_input_accessory_icon_state(
+            window,
+            theme,
+            self.root,
+            &self.toggle_btn,
+            self.invalid,
+            self.disabled || self.loading,
+        );
         true
     }
 
@@ -835,16 +1003,20 @@ impl SecretInputHandle {
             return false;
         }
         self.disabled = disabled;
-        self.blocked.set(self.disabled || self.loading);
-        self.toggle_btn
-            .set_disabled(window, self.disabled || self.loading, theme);
-        window.set_focus_policy(self.toggle_btn.root(), FocusPolicy::None);
-        sync_input_shell(
+        let is_blocked = self.disabled || self.loading;
+        self.blocked.set(is_blocked);
+        sync_input_accessory_button(
             window,
             theme,
             self.root,
-            self.text_node,
-            self.spinner_slot,
+            &mut self.toggle_btn,
+            self.invalid,
+            is_blocked,
+        );
+        sync_input_shell(
+            window,
+            theme,
+            self.shell_nodes(),
             self.size,
             self.invalid,
             self.disabled,
@@ -858,12 +1030,19 @@ impl SecretInputHandle {
             return false;
         }
         self.invalid = invalid;
-        sync_input_shell(
+        self.invalid_flag.set(invalid);
+        sync_input_accessory_icon_state(
             window,
             theme,
             self.root,
-            self.text_node,
-            self.spinner_slot,
+            &self.toggle_btn,
+            self.invalid,
+            self.disabled || self.loading,
+        );
+        sync_input_shell(
+            window,
+            theme,
+            self.shell_nodes(),
             self.size,
             self.invalid,
             self.disabled,
@@ -877,16 +1056,20 @@ impl SecretInputHandle {
             return false;
         }
         self.loading = loading;
-        self.blocked.set(self.disabled || self.loading);
-        self.toggle_btn
-            .set_disabled(window, self.disabled || self.loading, theme);
-        window.set_focus_policy(self.toggle_btn.root(), FocusPolicy::None);
-        sync_input_shell(
+        let is_blocked = self.disabled || self.loading;
+        self.blocked.set(is_blocked);
+        sync_input_accessory_button(
             window,
             theme,
             self.root,
-            self.text_node,
-            self.spinner_slot,
+            &mut self.toggle_btn,
+            self.invalid,
+            is_blocked,
+        );
+        sync_input_shell(
+            window,
+            theme,
+            self.shell_nodes(),
             self.size,
             self.invalid,
             self.disabled,
@@ -948,6 +1131,7 @@ impl SecretInput {
             },
         );
         let masked_cell = Rc::new(Cell::new(self.masked));
+        let invalid_flag = Rc::new(Cell::new(self.invalid));
         let toggle_flag = Rc::new(Cell::new(false));
         let flag_btn = Rc::clone(&toggle_flag);
         let init_icon = if self.masked {
@@ -955,20 +1139,32 @@ impl SecretInput {
         } else {
             IconName::Eye
         };
-        let mut toggle_btn = IconButton::new(init_icon, "Toggle secret visibility")
+        let is_blocked = self.disabled || self.loading;
+        let toggle_btn = Button::icon(init_icon, "Toggle secret visibility")
             .size(ControlSize::Xs)
-            .style(IconButtonStyle::TintOnly)
+            .style(ButtonStyle::TintOnly)
             .icon_size(IconSize::Xs.px())
-            .tint_colors(IconTintColors::muted(&ctx.theme))
-            .disabled(self.disabled || self.loading)
+            .tint_colors(ButtonTintColors::muted(&ctx.theme))
+            .disabled(is_blocked)
             .mount_with(ctx, core.container, move || {
                 flag_btn.set(true);
             });
         let tn = core.text_node;
+        let root_node = core.container;
         let mc = Rc::clone(&masked_cell);
+        let inv_ev = Rc::clone(&invalid_flag);
+        let blk_ev = Rc::clone(&core.blocked);
         let th = std::sync::Arc::clone(&ctx.theme);
         let btn_node = toggle_btn.root();
         ctx.set_focusable(btn_node, FocusPolicy::None);
+        sync_input_accessory_icon_state(
+            ctx.window,
+            &ctx.theme,
+            root_node,
+            &toggle_btn,
+            self.invalid,
+            is_blocked,
+        );
         let mut btn_clone = toggle_btn.clone();
         ctx.window
             .on_event(btn_node, EventPhase::Target, move |_, win| {
@@ -985,17 +1181,26 @@ impl SecretInput {
                         IconName::Eye
                     };
                     btn_clone.set_icon(win, ic, &th);
+                    sync_input_accessory_icon_state(
+                        win,
+                        &th,
+                        root_node,
+                        &btn_clone,
+                        inv_ev.get(),
+                        blk_ev.get(),
+                    );
                     let _ = win.focus_node(tn, false);
                 }
                 Propagation::Continue
             });
-        let _ = &mut toggle_btn;
         SecretInputHandle {
             root: core.container,
             text_node: core.text_node,
+            leading_icon: core.leading_icon,
             spinner_slot: core.spinner_slot,
             toggle_btn,
             masked: masked_cell,
+            invalid_flag,
             size: self.size,
             disabled: self.disabled,
             invalid: self.invalid,
@@ -1083,9 +1288,10 @@ fn step_number_editor(
 pub struct NumberInputHandle {
     root: NodeId,
     text_node: NodeId,
+    unit_node: Option<NodeId>,
     spinner_slot: NodeId,
-    dec_btn: Option<IconButtonHandle>,
-    inc_btn: Option<IconButtonHandle>,
+    dec_btn: Option<ButtonHandle>,
+    inc_btn: Option<ButtonHandle>,
     bounds: NumberBounds,
     size: ControlSize,
     disabled: bool,
@@ -1134,6 +1340,16 @@ impl NumberInputHandle {
         window.set_editor_text_undoable(self.text_node, &text, emit)
     }
 
+    fn shell_nodes(&self) -> InputShellNodes {
+        InputShellNodes {
+            container: self.root,
+            text_node: self.text_node,
+            leading_icon: None,
+            suffix_node: self.unit_node,
+            spinner_slot: self.spinner_slot,
+        }
+    }
+
     pub fn set_disabled(&mut self, window: &mut Window, disabled: bool, theme: &Theme) -> bool {
         if self.disabled == disabled || !window.is_alive(self.root) {
             return false;
@@ -1142,19 +1358,15 @@ impl NumberInputHandle {
         let is_blocked = self.disabled || self.loading;
         self.blocked.set(is_blocked);
         if let Some(btn) = &mut self.dec_btn {
-            btn.set_disabled(window, is_blocked, theme);
-            window.set_focus_policy(btn.root(), FocusPolicy::None);
+            sync_input_accessory_button(window, theme, self.root, btn, self.invalid, is_blocked);
         }
         if let Some(btn) = &mut self.inc_btn {
-            btn.set_disabled(window, is_blocked, theme);
-            window.set_focus_policy(btn.root(), FocusPolicy::None);
+            sync_input_accessory_button(window, theme, self.root, btn, self.invalid, is_blocked);
         }
         sync_input_shell(
             window,
             theme,
-            self.root,
-            self.text_node,
-            self.spinner_slot,
+            self.shell_nodes(),
             self.size,
             self.invalid,
             self.disabled,
@@ -1168,12 +1380,31 @@ impl NumberInputHandle {
             return false;
         }
         self.invalid = invalid;
+        let is_blocked = self.disabled || self.loading;
+        if let Some(btn) = &self.dec_btn {
+            sync_input_accessory_icon_state(
+                window,
+                theme,
+                self.root,
+                btn,
+                self.invalid,
+                is_blocked,
+            );
+        }
+        if let Some(btn) = &self.inc_btn {
+            sync_input_accessory_icon_state(
+                window,
+                theme,
+                self.root,
+                btn,
+                self.invalid,
+                is_blocked,
+            );
+        }
         sync_input_shell(
             window,
             theme,
-            self.root,
-            self.text_node,
-            self.spinner_slot,
+            self.shell_nodes(),
             self.size,
             self.invalid,
             self.disabled,
@@ -1190,19 +1421,15 @@ impl NumberInputHandle {
         let is_blocked = self.disabled || self.loading;
         self.blocked.set(is_blocked);
         if let Some(btn) = &mut self.dec_btn {
-            btn.set_disabled(window, is_blocked, theme);
-            window.set_focus_policy(btn.root(), FocusPolicy::None);
+            sync_input_accessory_button(window, theme, self.root, btn, self.invalid, is_blocked);
         }
         if let Some(btn) = &mut self.inc_btn {
-            btn.set_disabled(window, is_blocked, theme);
-            window.set_focus_policy(btn.root(), FocusPolicy::None);
+            sync_input_accessory_button(window, theme, self.root, btn, self.invalid, is_blocked);
         }
         sync_input_shell(
             window,
             theme,
-            self.root,
-            self.text_node,
-            self.spinner_slot,
+            self.shell_nodes(),
             self.size,
             self.invalid,
             self.disabled,
@@ -1287,32 +1514,56 @@ impl NumberInput {
             ctx.set_a11y_numeric(core.text_node, Some((bounds.clamp(self.value), lo, hi)));
         }
         let p = ctx.theme.palette;
-        if let Some(u) = &self.unit {
+        let is_blocked = self.disabled || self.loading;
+        let unit_node = self.unit.as_ref().map(|u| {
             let u_node = ctx.text(core.container, u.clone(), TextRole::Meta, p.text_muted);
             ctx.set_pointer_transparent(u_node);
-        }
+            if !is_blocked {
+                ctx.window.set_state_style(
+                    u_node,
+                    input_adornment_state_style(&ctx.theme, core.container, self.invalid),
+                );
+            }
+            u_node
+        });
         let (dec_btn, inc_btn) = if self.show_stepper {
             let step_wrap = ctx.mount_box_plain(core.container, row_c(px(2.0).0).flex_shrink(0.0));
             let dec_flag = Rc::new(Cell::new(false));
             let dec_f = Rc::clone(&dec_flag);
-            let dec = IconButton::new(IconName::Minus, "Decrement")
+            let dec = Button::icon(IconName::Minus, "Decrement")
                 .size(ControlSize::Xs)
-                .style(IconButtonStyle::TintOnly)
+                .style(ButtonStyle::TintOnly)
                 .icon_size(IconSize::Xs.px())
-                .tint_colors(IconTintColors::muted(&ctx.theme))
-                .disabled(self.disabled || self.loading)
+                .tint_colors(ButtonTintColors::muted(&ctx.theme))
+                .disabled(is_blocked)
                 .mount_with(ctx, step_wrap, move || dec_f.set(true));
             let inc_flag = Rc::new(Cell::new(false));
             let inc_f = Rc::clone(&inc_flag);
-            let inc = IconButton::new(IconName::Plus, "Increment")
+            let inc = Button::icon(IconName::Plus, "Increment")
                 .size(ControlSize::Xs)
-                .style(IconButtonStyle::TintOnly)
+                .style(ButtonStyle::TintOnly)
                 .icon_size(IconSize::Xs.px())
-                .tint_colors(IconTintColors::muted(&ctx.theme))
-                .disabled(self.disabled || self.loading)
+                .tint_colors(ButtonTintColors::muted(&ctx.theme))
+                .disabled(is_blocked)
                 .mount_with(ctx, step_wrap, move || inc_f.set(true));
             ctx.set_focusable(dec.root(), FocusPolicy::None);
             ctx.set_focusable(inc.root(), FocusPolicy::None);
+            sync_input_accessory_icon_state(
+                ctx.window,
+                &ctx.theme,
+                core.container,
+                &dec,
+                self.invalid,
+                is_blocked,
+            );
+            sync_input_accessory_icon_state(
+                ctx.window,
+                &ctx.theme,
+                core.container,
+                &inc,
+                self.invalid,
+                is_blocked,
+            );
             let tn = core.text_node;
             let blk_dec = Rc::clone(&core.blocked);
             ctx.window
@@ -1357,6 +1608,7 @@ impl NumberInput {
         NumberInputHandle {
             root: core.container,
             text_node: core.text_node,
+            unit_node,
             spinner_slot: core.spinner_slot,
             dec_btn,
             inc_btn,

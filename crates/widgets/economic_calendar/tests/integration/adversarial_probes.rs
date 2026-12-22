@@ -378,7 +378,7 @@ fn probe_sticky_boundaries_zero_push_mid_and_full_pushup() {
         clock,
         sound,
         EconomicCalendarConfig::default(),
-        (1000.0, 528.0),
+        (1000.0, 534.0),
         Some("acct_1"),
     );
     wait_until_loaded(&mut h);

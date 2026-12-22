@@ -771,7 +771,7 @@ fn filter_popover_nested_multiselect_select_chips_and_reset() {
     );
 
     h.click_node(remove_nodes[0]);
-    h.pump_until_idle(40);
+    h.pump_until_idle(60);
     assert_eq!(
         widget_ref(&h).config().selected_symbols,
         vec![sym("ETH/USDT:USDT"), sym("BTC/USDT:USDT")]

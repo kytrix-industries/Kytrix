@@ -1589,7 +1589,7 @@ fn goto_popover_validation_remote_jump_and_go_to_latest() {
 
     let theme = Theme::dark();
     let rest_bg = h.window().visual_style(goto_btn.id).unwrap().background;
-    assert_eq!(rest_bg, theme.palette.control);
+    assert_eq!(rest_bg, ui::color::Color::TRANSPARENT);
 
     h.click_node(goto_btn.id);
     h.pump_frames(4, 16.6);
@@ -1604,7 +1604,7 @@ fn goto_popover_validation_remote_jump_and_go_to_latest() {
                 .is_some()
     });
     let closed_bg = h.window().visual_style(goto_btn.id).unwrap().background;
-    assert_eq!(closed_bg, theme.palette.control);
+    assert_eq!(closed_bg, ui::color::Color::TRANSPARENT);
 
     let latest_btn = find_node_by_a11y(h.window(), accesskit::Role::Button, "Go to latest")
         .expect("go to latest button visible in remote historical window");

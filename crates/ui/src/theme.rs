@@ -152,7 +152,7 @@ default_tokens!(SpacingTokens {
 
 default_tokens!(ChromeHeights {
     status_bar: LogicalPx = px(24.0),
-    pane_footer: LogicalPx = px(28.0),
+    pane_footer: LogicalPx = px(32.0),
     pane_header: LogicalPx = px(32.0),
     pane_toolbar: LogicalPx = px(32.0),
     titlebar: LogicalPx = px(40.0),

@@ -6,7 +6,7 @@ use time::{OffsetDateTime, UtcOffset};
 use ui::{
     app::Window,
     controls::{
-        button::{IconButton, IconButtonHandle, IconButtonStyle},
+        button::{Button, ButtonHandle, ButtonStyle},
         feedback::{Badge, BadgeHandle, BadgeTone, RatioBar, RatioBarHandle},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
         select::{Select, SelectHandle, SelectOption},
@@ -58,7 +58,7 @@ pub struct TradesView {
     filter_select: SelectHandle,
     flow_label: NodeId,
     flow_bar: RatioBarHandle,
-    sound_btn: IconButtonHandle,
+    sound_btn: ButtonHandle,
     empty_node: NodeId,
     list_slot: NodeId,
     rows: Vec<TradeRowDom>,
@@ -150,12 +150,12 @@ impl TradesView {
         );
 
         let act_snd = Rc::clone(&actions);
-        let sound_btn = IconButton::new(
+        let sound_btn = Button::icon(
             IconName::VolumeOff,
             lang.text("widget.prediction_market.trades_whale_sound"),
         )
         .size(ControlSize::Xs)
-        .style(IconButtonStyle::TintOnly)
+        .style(ButtonStyle::TintOnly)
         .tooltip(lang.text("widget.prediction_market.trades_whale_sound"))
         .mount_with(ctx, header, move || {
             act_snd.borrow_mut().push(ViewAction::ToggleWhaleSound);

@@ -9,7 +9,7 @@ use kytrix_model::domains::{WalletChain, WalletSelection};
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     controls::{
-        button::{Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle},
+        button::{Button, ButtonHandle, ButtonTone},
         feedback::{AlertBanner, AlertBannerHandle, AlertTone, Badge, BadgeHandle, BadgeTone},
         input::{TextInput, TextInputHandle},
         overlay::{ModalHandle, ModalPreset, ModalShell},
@@ -83,10 +83,10 @@ struct RetainedRowSlot {
     root: NodeId,
     chain_badge: BadgeHandle,
     title_node: NodeId,
-    copy_btn: IconButtonHandle,
-    open_btn: IconButtonHandle,
-    alias_btn: IconButtonHandle,
-    delete_btn: IconButtonHandle,
+    copy_btn: ButtonHandle,
+    open_btn: ButtonHandle,
+    alias_btn: ButtonHandle,
+    delete_btn: ButtonHandle,
     bound_key: Rc<RefCell<Option<WalletKey>>>,
     visible: bool,
     last_chain: Option<WalletChain>,
@@ -98,7 +98,7 @@ struct MountedDialog {
     handle: ModalHandle,
     eth_quota_badge: BadgeHandle,
     sol_quota_badge: BadgeHandle,
-    refresh_btn: IconButtonHandle,
+    refresh_btn: ButtonHandle,
     address_input: TextInputHandle,
     chain_hint_badge: BadgeHandle,
     add_btn: ButtonHandle,
@@ -625,7 +625,7 @@ impl ManageWalletsDialog {
 
         let q_ref = Rc::clone(&self.actions);
         let w_ref = input.dispatcher.clone();
-        let refresh_btn = IconButton::new(
+        let refresh_btn = Button::icon(
             IconName::Refresh,
             lang.text("widget.crypto_wallets.manage_wallets"),
         )
@@ -753,7 +753,7 @@ impl ManageWalletsDialog {
             });
         let q_cancel = Rc::clone(&self.actions);
         let w_cancel = input.dispatcher.clone();
-        let alias_cancel_btn = IconButton::new(IconName::Close, lang.text("common.close"))
+        let alias_cancel_btn = Button::icon(IconName::Close, lang.text("common.close"))
             .tone(ButtonTone::Ghost)
             .size(ControlSize::Xs)
             .mount_with(ctx, alias_wrap, move || {
@@ -890,7 +890,7 @@ fn mount_retained_row(
     let k_copy = Rc::clone(&bound_key);
     let q_copy = Rc::clone(&actions);
     let w_copy = dispatcher.clone();
-    let copy_btn = IconButton::new(
+    let copy_btn = Button::icon(
         IconName::Copy,
         lang.text("window.account.copy_wallet_address"),
     )
@@ -908,7 +908,7 @@ fn mount_retained_row(
     let k_open = Rc::clone(&bound_key);
     let q_open = Rc::clone(&actions);
     let w_open = dispatcher.clone();
-    let open_btn = IconButton::new(
+    let open_btn = Button::icon(
         IconName::ExternalLink,
         lang.text("widget.crypto_wallets.explorer_etherscan"),
     )
@@ -926,7 +926,7 @@ fn mount_retained_row(
     let k_alias = Rc::clone(&bound_key);
     let q_alias = Rc::clone(&actions);
     let w_alias = dispatcher.clone();
-    let alias_btn = IconButton::new(
+    let alias_btn = Button::icon(
         IconName::PencilSimpleLine,
         lang.text("widget.crypto_wallets.ctx_set_alias"),
     )
@@ -944,7 +944,7 @@ fn mount_retained_row(
     let k_del = Rc::clone(&bound_key);
     let q_del = actions;
     let w_del = dispatcher;
-    let delete_btn = IconButton::new(
+    let delete_btn = Button::icon(
         IconName::Trash,
         lang.text("widget.crypto_wallets.delete_address"),
     )

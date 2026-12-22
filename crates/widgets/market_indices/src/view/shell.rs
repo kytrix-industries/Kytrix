@@ -8,8 +8,8 @@ use ui::{
     chart::{BarInstance, ChartContent},
     controls::{
         button::{
-            Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle, IconButtonStyle,
-            SegmentedControl, SegmentedControlHandle, SegmentedOption,
+            Button, ButtonHandle, ButtonStyle, ButtonTone, SegmentedControl,
+            SegmentedControlHandle, SegmentedOption,
         },
         feedback::{AlertBanner, AlertBannerHandle, AlertTone, Badge, BadgeHandle, BadgeTone},
         input::{SearchInput, SearchInputHandle},
@@ -114,19 +114,19 @@ pub struct MarketIndicesViewDom {
     actions: ActionQueue,
     body_root: NodeId,
     header_tabs: TabBarHandle,
-    add_btn: IconButtonHandle,
-    inspector_toggle_btn: IconButtonHandle,
+    add_btn: ButtonHandle,
+    inspector_toggle_btn: ButtonHandle,
     toolbar_root: NodeId,
     search_input: SearchInputHandle,
     category_select: SelectHandle,
     status_select: SelectHandle,
     direction_select: SelectHandle,
     group_btn: ButtonHandle,
-    collapse_btn: IconButtonHandle,
-    reset_filter_btn: IconButtonHandle,
+    collapse_btn: ButtonHandle,
+    reset_filter_btn: ButtonHandle,
     heatmap_sizing_seg: SegmentedControlHandle,
     compare_axis_seg: SegmentedControlHandle,
-    overflow_btn: IconButtonHandle,
+    overflow_btn: ButtonHandle,
     overflow_popover: Option<PopoverHandle>,
     overflow_filter_requested: Rc<std::cell::Cell<bool>>,
     quota_bar: NodeId,
@@ -221,9 +221,9 @@ impl MarketIndicesViewDom {
             });
 
         let q_add = Rc::clone(&actions);
-        let add_btn = IconButton::new(IconName::Plus, tr.text("widget.market_indices.choose"))
+        let add_btn = Button::icon(IconName::Plus, tr.text("widget.market_indices.choose"))
             .tone(ButtonTone::Ghost)
-            .style(IconButtonStyle::Surface)
+            .style(ButtonStyle::Surface)
             .size(ControlSize::Xs)
             .tooltip(tr.text("widget.market_indices.choose"))
             .mount_with(ctx, header_slots.trailing, move || {
@@ -231,12 +231,12 @@ impl MarketIndicesViewDom {
             });
 
         let q_insp = Rc::clone(&actions);
-        let inspector_toggle_btn = IconButton::new(
+        let inspector_toggle_btn = Button::icon(
             IconName::ColumnsPlusRight,
             tr.text("widget.market_indices.inspector.title"),
         )
         .tone(ButtonTone::Ghost)
-        .style(IconButtonStyle::Surface)
+        .style(ButtonStyle::Surface)
         .size(ControlSize::Xs)
         .tooltip(tr.text("widget.market_indices.inspector.title"))
         .mount_with(ctx, header_slots.trailing, move || {
@@ -333,12 +333,12 @@ impl MarketIndicesViewDom {
             });
 
         let q_col = Rc::clone(&actions);
-        let collapse_btn = IconButton::new(
+        let collapse_btn = Button::icon(
             IconName::ChevronUp,
             tr.text("widget.market_indices.collapse_all"),
         )
         .tone(ButtonTone::Ghost)
-        .style(IconButtonStyle::Surface)
+        .style(ButtonStyle::Surface)
         .size(ControlSize::Xs)
         .tooltip(tr.text("widget.market_indices.collapse_all"))
         .mount_with(ctx, toolbar_row, move || {
@@ -346,12 +346,12 @@ impl MarketIndicesViewDom {
         });
 
         let q_rst = Rc::clone(&actions);
-        let reset_filter_btn = IconButton::new(
+        let reset_filter_btn = Button::icon(
             IconName::FilterOff,
             tr.text("widget.market_indices.reset_filters"),
         )
         .tone(ButtonTone::Ghost)
-        .style(IconButtonStyle::Surface)
+        .style(ButtonStyle::Surface)
         .size(ControlSize::Xs)
         .tooltip(tr.text("widget.market_indices.reset_filters"))
         .mount_with(ctx, toolbar_row, move || {
@@ -410,12 +410,12 @@ impl MarketIndicesViewDom {
 
         let overflow_filter_requested = Rc::new(std::cell::Cell::new(false));
         let ov_flag = Rc::clone(&overflow_filter_requested);
-        let overflow_btn = IconButton::new(
+        let overflow_btn = Button::icon(
             IconName::Sliders,
             tr.text("widget.market_indices.toolbar_overflow"),
         )
         .tone(ButtonTone::Ghost)
-        .style(IconButtonStyle::Surface)
+        .style(ButtonStyle::Surface)
         .size(ControlSize::Xs)
         .tooltip(tr.text("widget.market_indices.toolbar_overflow"))
         .mount_with(ctx, toolbar_row, move || {

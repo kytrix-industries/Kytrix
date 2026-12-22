@@ -8,8 +8,8 @@ use ui::{
     app::Window,
     controls::{
         button::{
-            Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle, IconButtonStyle,
-            SegmentedControl, SegmentedControlHandle, SegmentedOption,
+            Button, ButtonHandle, ButtonStyle, ButtonTone, SegmentedControl,
+            SegmentedControlHandle, SegmentedOption,
         },
         overlay::{Popover, PopoverHandle},
         pane::PaneToolbar,
@@ -66,11 +66,11 @@ pub struct ToolbarView {
     scale_select: SelectHandle,
     unit_select: SelectHandle,
     options_btn: ButtonHandle,
-    ruler_btn: IconButtonHandle,
-    reset_zoom_btn: IconButtonHandle,
-    translate_btn: IconButtonHandle,
-    dock_btn: IconButtonHandle,
-    panel_btn: IconButtonHandle,
+    ruler_btn: ButtonHandle,
+    reset_zoom_btn: ButtonHandle,
+    translate_btn: ButtonHandle,
+    dock_btn: ButtonHandle,
+    panel_btn: ButtonHandle,
     options_popover: Option<OptionsPopoverDom>,
     actions: Rc<RefCell<Vec<ViewAction>>>,
     translator_supported: bool,
@@ -97,26 +97,15 @@ impl ToolbarView {
         lang: &LanguageState,
         actions: Rc<RefCell<Vec<ViewAction>>>,
     ) -> Self {
-        let (root, row) = PaneToolbar::new().mount(ctx, parent);
-        let _ = ctx.window.set_layout_style(
-            row,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .flex_grow(1.0)
-                .padding(LogicalEdges::xy(ctx.theme.spacing.sm, px(0.0)))
-                .align_center()
-                .justify_between()
-                .gap(px(6.0), px(0.0))
-                .overflow_hidden(),
-        );
+        let (root, row) = PaneToolbar::new().justify_between(true).mount(ctx, parent);
+        let sp = ctx.theme.spacing;
 
         let left_group = ctx.mount_box(
             row,
             LayoutStyle::default()
                 .row()
                 .align_center()
-                .gap(px(6.0), px(0.0))
+                .gap(sp.xs, px(0.0))
                 .flex_shrink(1.0)
                 .min_width(px(0.0))
                 .overflow_hidden(),
@@ -282,60 +271,60 @@ impl ToolbarView {
             });
 
         let act_ruler = Rc::clone(&actions);
-        let ruler_btn = IconButton::new(
+        let ruler_btn = Button::icon(
             IconName::PencilSimpleLine,
             lang.text("widget.prediction_market.range_ruler"),
         )
         .size(ControlSize::Xs)
-        .style(IconButtonStyle::TintOnly)
+        .style(ButtonStyle::TintOnly)
         .tooltip(lang.text("widget.prediction_market.range_ruler"))
         .mount_with(ctx, right_group, move || {
             act_ruler.borrow_mut().push(ViewAction::ToggleRulerMode);
         });
 
         let act_reset = Rc::clone(&actions);
-        let reset_zoom_btn = IconButton::new(
+        let reset_zoom_btn = Button::icon(
             IconName::ArrowCounterClockwise,
             lang.text("widget.prediction_market.reset_zoom"),
         )
         .size(ControlSize::Xs)
-        .style(IconButtonStyle::TintOnly)
+        .style(ButtonStyle::TintOnly)
         .tooltip(lang.text("widget.prediction_market.reset_zoom"))
         .mount_with(ctx, right_group, move || {
             act_reset.borrow_mut().push(ViewAction::ResetZoom);
         });
 
         let act_tr = Rc::clone(&actions);
-        let translate_btn = IconButton::new(
+        let translate_btn = Button::icon(
             IconName::Globe,
             lang.text("widget.prediction_market.ai_translate"),
         )
         .size(ControlSize::Xs)
-        .style(IconButtonStyle::TintOnly)
+        .style(ButtonStyle::TintOnly)
         .tooltip(lang.text("widget.prediction_market.ai_translate"))
         .mount_with(ctx, right_group, move || {
             act_tr.borrow_mut().push(ViewAction::ToggleTranslate);
         });
 
         let act_dock = Rc::clone(&actions);
-        let dock_btn = IconButton::new(
+        let dock_btn = Button::icon(
             IconName::ColumnsPlusRight,
             lang.text("widget.prediction_market.dock_right"),
         )
         .size(ControlSize::Xs)
-        .style(IconButtonStyle::TintOnly)
+        .style(ButtonStyle::TintOnly)
         .tooltip(lang.text("widget.prediction_market.dock_right"))
         .mount_with(ctx, right_group, move || {
             act_dock.borrow_mut().push(ViewAction::ToggleDock);
         });
 
         let act_panel = Rc::clone(&actions);
-        let panel_btn = IconButton::new(
+        let panel_btn = Button::icon(
             IconName::RowsPlusBottom,
             lang.text("widget.prediction_market.sub_panel_collapse"),
         )
         .size(ControlSize::Xs)
-        .style(IconButtonStyle::TintOnly)
+        .style(ButtonStyle::TintOnly)
         .tooltip(lang.text("widget.prediction_market.sub_panel_collapse"))
         .mount_with(ctx, right_group, move || {
             act_panel.borrow_mut().push(ViewAction::ToggleSubPanel);

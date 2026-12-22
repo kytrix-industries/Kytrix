@@ -8,7 +8,7 @@ use time::UtcOffset;
 use ui::{
     app::Window,
     controls::{
-        button::{Button, ButtonTone, IconButton},
+        button::{Button, ButtonTone},
         input::TextInput,
         overlay::{Popover, PopoverHandle},
     },
@@ -121,7 +121,7 @@ pub fn open_goto_popover(
                     LayoutStyle::default(),
                 );
                 let close_actions = Rc::clone(&actions);
-                IconButton::new(IconName::Close, lang.text("common.close"))
+                Button::icon(IconName::Close, lang.text("common.close"))
                     .size(ControlSize::Xs)
                     .mount_with(c, header, move || {
                         close_actions.borrow_mut().push(GoToAction::Dismiss);

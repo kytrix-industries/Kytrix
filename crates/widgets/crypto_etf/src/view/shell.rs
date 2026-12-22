@@ -11,12 +11,13 @@ use ui::{
     app::Window,
     controls::{
         button::{
-            ButtonTone, IconButton, IconButtonHandle, SegmentedControl, SegmentedControlHandle,
+            Button, ButtonHandle, ButtonTone, SegmentedControl, SegmentedControlHandle,
             SegmentedOption,
         },
         feedback::{Badge, BadgeHandle, BadgeTone},
         forms::{SectionCard, SettingRow},
         overlay::{Popover, PopoverHandle},
+        pane::PaneToolbar,
         select::{MultiSelect, MultiSelectHandle, Select, SelectHandle, SelectOption},
         tabs::{TabBar, TabBarHandle, TabItem},
         toggle::{RadioGroup, RadioGroupHandle, RadioOption, Switch, SwitchHandle},
@@ -144,7 +145,6 @@ pub struct EtfShellView {
     tab_bar: TabBarHandle,
     body_root: NodeId,
     toolbar: NodeId,
-    toolbar_divider: NodeId,
     asset_seg_slot: NodeId,
     asset_seg: SegmentedControlHandle,
     asset_select_slot: NodeId,
@@ -157,8 +157,8 @@ pub struct EtfShellView {
     gran_select_slot: NodeId,
     gran_select: SelectHandle,
     window_select: SelectHandle,
-    stack_btn: IconButtonHandle,
-    layers_btn: IconButtonHandle,
+    stack_btn: ButtonHandle,
+    layers_btn: ButtonHandle,
     layers_popover: Option<LayersPopoverDom>,
 
     kpi_strip: NodeId,
@@ -224,21 +224,9 @@ impl EtfShellView {
             VisualStyle::default(),
         );
 
-        let toolbar = ctx.mount_surface(
-            body_root,
-            SurfaceRole::FlatRow,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .min_width(px(0.0))
-                .height(theme.chrome.pane_toolbar)
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(sp.sm, px(0.0)))
-                .align_center()
-                .justify_between()
-                .gap(sp.xs, px(0.0))
-                .overflow_hidden(),
-        );
+        let (_, toolbar) = PaneToolbar::new()
+            .justify_between(true)
+            .mount(ctx, body_root);
 
         let toolbar_left = ctx.mount_box(
             toolbar,
@@ -328,7 +316,7 @@ impl EtfShellView {
 
         let stack_label = lang.text("widget.crypto_etf.mode_stacked");
         let q_stack = Rc::clone(&actions);
-        let stack_btn = IconButton::new(IconName::Layers, stack_label.clone())
+        let stack_btn = Button::icon(IconName::Layers, stack_label.clone())
             .tone(ButtonTone::Default)
             .size(ControlSize::Xs)
             .tooltip(stack_label)
@@ -339,7 +327,7 @@ impl EtfShellView {
 
         let layers_label = lang.text("widget.crypto_etf.layers");
         let q_layers = Rc::clone(&actions);
-        let layers_btn = IconButton::new(IconName::Sliders, layers_label.clone())
+        let layers_btn = Button::icon(IconName::Sliders, layers_label.clone())
             .tone(ButtonTone::Default)
             .size(ControlSize::Xs)
             .tooltip(layers_label)
@@ -347,15 +335,6 @@ impl EtfShellView {
             .mount_with(ctx, toolbar_right, move || {
                 q_layers.borrow_mut().push(ViewAction::ToggleLayersPopover);
             });
-
-        let toolbar_divider = ctx.mount_box(
-            body_root,
-            LayoutStyle::default()
-                .width_percent(1.0)
-                .height(px(1.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_background(p.divider),
-        );
 
         let kpi_strip = ctx.mount_box(
             body_root,
@@ -524,7 +503,6 @@ impl EtfShellView {
             tab_bar,
             body_root,
             toolbar,
-            toolbar_divider,
             asset_seg_slot,
             asset_seg,
             asset_select_slot,
@@ -784,7 +762,7 @@ impl EtfShellView {
             let _ = window.set_layout_style(
                 self.stack_btn.root(),
                 if show_stack {
-                    IconButton::button_layout(theme.chrome.control_xs)
+                    Button::square_layout(theme.chrome.control_xs)
                 } else {
                     LayoutStyle::default().display_none()
                 },
@@ -803,7 +781,7 @@ impl EtfShellView {
             let _ = window.set_layout_style(
                 self.layers_btn.root(),
                 if show_layers {
-                    IconButton::button_layout(theme.chrome.control_xs)
+                    Button::square_layout(theme.chrome.control_xs)
                 } else {
                     LayoutStyle::default().display_none()
                 },
@@ -1092,10 +1070,7 @@ impl EtfShellView {
     ) {
         let theme = ctx.theme.clone();
         let p = theme.palette;
-        let div_vis = VisualStyle::default().with_background(p.divider);
         ctx.set_visual_style(self.body_root, VisualStyle::default());
-        ctx.set_visual_style(self.toolbar, theme.surface_visual(SurfaceRole::FlatRow));
-        ctx.set_visual_style(self.toolbar_divider, div_vis);
 
         let card_vis = theme.surface_visual(SurfaceRole::SectionCard);
         for &card in &self.kpi_cards {

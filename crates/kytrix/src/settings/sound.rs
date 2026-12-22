@@ -9,7 +9,7 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
     controls::{
-        button::{Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle},
+        button::{Button, ButtonHandle, ButtonTone},
         forms::{SectionCard, SettingRow},
         select::{Combobox, ComboboxHandle, Select, SelectHandle, SelectOption},
         slider::{Slider, SliderHandle},
@@ -190,7 +190,7 @@ struct CueRowHandles {
     cue_id: SmolStr,
     default_preset: SoundPresetId,
     picker: PresetPickerHandle,
-    reset_btn: IconButtonHandle,
+    reset_btn: ButtonHandle,
 }
 
 pub(super) struct SoundView {
@@ -485,7 +485,7 @@ pub(super) fn mount_sound(
 
             let preview_actions = actions.clone();
             let preview_cue_id = cue_id.clone();
-            IconButton::new(
+            Button::icon(
                 IconName::Play,
                 format_smolstr!("{preview_tip}: {cue_label}"),
             )
@@ -503,7 +503,7 @@ pub(super) fn mount_sound(
 
             let reset_actions = actions.clone();
             let reset_cue_id = cue_id.clone();
-            let reset_btn = IconButton::new(
+            let reset_btn = Button::icon(
                 IconName::ArrowCounterClockwise,
                 format_smolstr!("{reset_tip}: {cue_label}"),
             )

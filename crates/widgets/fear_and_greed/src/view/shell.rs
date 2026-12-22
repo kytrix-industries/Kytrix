@@ -6,8 +6,8 @@ use ui::{
     app::Window,
     controls::{
         button::{
-            Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle, IconButtonStyle,
-            SegmentedControl, SegmentedControlHandle, SegmentedOption,
+            Button, ButtonHandle, ButtonStyle, ButtonTone, SegmentedControl,
+            SegmentedControlHandle, SegmentedOption,
         },
         feedback::{Badge, BadgeHandle, BadgeTone},
         overlay::PopoverHandle,
@@ -185,9 +185,9 @@ pub struct ShellToolbarHandle {
     pub jump_slot: NodeId,
     pub jump_btn: ButtonHandle,
     pub methodology_slot: NodeId,
-    pub methodology_btn: IconButtonHandle,
+    pub methodology_btn: ButtonHandle,
     pub overflow_slot: NodeId,
-    pub overflow_btn: IconButtonHandle,
+    pub overflow_btn: ButtonHandle,
     pub spacer: NodeId,
     pub freshness_badge: BadgeHandle,
     last_tier: ResponsiveTier,
@@ -212,7 +212,7 @@ impl ShellToolbarHandle {
         on_action: &ActionSink,
     ) -> Self {
         let sp = ctx.theme.spacing;
-        let (root, row) = PaneToolbar::new().bottom_divider(true).mount(ctx, parent);
+        let (root, row) = PaneToolbar::new().mount(ctx, parent);
 
         let overview_label = lang.text(UsStocksViewMode::Overview.label_key());
         let factors_label = lang.text(UsStocksViewMode::Factors.label_key());
@@ -293,12 +293,12 @@ impl ShellToolbarHandle {
             VisualStyle::default(),
         );
         let sink_meth = Rc::clone(on_action);
-        let methodology_btn = IconButton::new(
+        let methodology_btn = Button::icon(
             IconName::Info,
             lang.text("widget.fear_and_greed.toolbar.methodology"),
         )
         .size(ControlSize::Xs)
-        .style(IconButtonStyle::TintOnly)
+        .style(ButtonStyle::TintOnly)
         .tooltip(lang.text("widget.fear_and_greed.toolbar.methodology"))
         .mount_with(ctx, methodology_slot, move || {
             emit_action(&sink_meth, ViewAction::ToggleMethodologyPopover);
@@ -310,12 +310,12 @@ impl ShellToolbarHandle {
             VisualStyle::default(),
         );
         let sink_over = Rc::clone(on_action);
-        let overflow_btn = IconButton::new(
+        let overflow_btn = Button::icon(
             IconName::CirclesThreePlus,
             lang.text("widget.fear_and_greed.toolbar.more"),
         )
         .size(ControlSize::Xs)
-        .style(IconButtonStyle::Surface)
+        .style(ButtonStyle::Surface)
         .tooltip(lang.text("widget.fear_and_greed.toolbar.more"))
         .mount_with(ctx, overflow_slot, move || {
             emit_action(&sink_over, ViewAction::ToggleOverflowPopover);
@@ -457,7 +457,7 @@ impl ShellToolbarHandle {
 
     pub fn layers_anchor(&self) -> NodeId {
         if self.last_tier == ResponsiveTier::Narrow {
-            self.overflow_btn.button()
+            self.overflow_btn.root()
         } else {
             self.layers_btn.root()
         }
@@ -465,14 +465,14 @@ impl ShellToolbarHandle {
 
     pub fn methodology_anchor(&self) -> NodeId {
         if self.last_tier == ResponsiveTier::Narrow {
-            self.overflow_btn.button()
+            self.overflow_btn.root()
         } else {
-            self.methodology_btn.button()
+            self.methodology_btn.root()
         }
     }
 
     pub fn overflow_anchor(&self) -> NodeId {
-        self.overflow_btn.button()
+        self.overflow_btn.root()
     }
 
     fn apply_visibility(

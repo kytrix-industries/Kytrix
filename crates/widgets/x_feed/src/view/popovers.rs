@@ -14,7 +14,7 @@ use ui::{
     app::Window,
     controls::{
         button::{
-            Button, ButtonHandle, ButtonTone, IconButton, SegmentedControl, SegmentedControlHandle,
+            Button, ButtonHandle, ButtonTone, SegmentedControl, SegmentedControlHandle,
             SegmentedOption,
         },
         feedback::{Badge, BadgeHandle, BadgeTone},
@@ -1093,7 +1093,7 @@ fn mount_keyword_section(
         Badge::new(kw.clone()).tone(tone).mount(ctx, chip);
         let act_rm = Rc::clone(actions);
         let kw_owned = kw.clone();
-        IconButton::new(IconName::Close, kw.clone())
+        Button::icon(IconName::Close, kw.clone())
             .size(ControlSize::Xs)
             .tone(ButtonTone::Ghost)
             .mount_with(ctx, chip, move || {
@@ -1154,7 +1154,7 @@ fn mount_account_chip_list(
         );
         Badge::new(label.clone()).tone(tone).mount(ctx, chip);
         let act_rm = Rc::clone(actions);
-        IconButton::new(IconName::Close, label)
+        Button::icon(IconName::Close, label)
             .size(ControlSize::Xs)
             .tone(ButtonTone::Ghost)
             .mount_with(ctx, chip, move || {

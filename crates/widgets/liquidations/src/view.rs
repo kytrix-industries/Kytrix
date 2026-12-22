@@ -15,11 +15,12 @@ use ui::{
     color::Color,
     controls::{
         button::{
-            Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle, SegmentedControl,
-            SegmentedControlHandle, SegmentedOption,
+            Button, ButtonHandle, ButtonTone, SegmentedControl, SegmentedControlHandle,
+            SegmentedOption,
         },
         menu::{ContextMenu, MenuEntry, MenuHandle, MenuItem},
         overlay::{HoverCard, PersistentHoverCardHandle, Popover, PopoverHandle},
+        pane::{PaneFooter, PaneToolbar},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
         select::{MultiSelect, MultiSelectHandle, Select, SelectHandle, SelectOption},
     },
@@ -38,7 +39,7 @@ use ui::{
         VisualStyle,
     },
     text::shaper::{TextAlign, TextContent, TextOverflow, TextSpan, TextStyle, TextWrap},
-    theme::{ControlSize, IconSize, SurfaceRole, TextRole, Theme, blend_over},
+    theme::{ControlSize, IconSize, TextRole, Theme, blend_over},
     tree::{FocusPolicy, NodeId},
 };
 use widget::services::LanguageState;
@@ -61,13 +62,12 @@ use crate::{
 };
 
 pub const HEADER_HEIGHT_PX: f32 = 24.0;
-pub const SUMMARY_BAR_HEIGHT_PX: f32 = 28.0;
+pub const SUMMARY_BAR_HEIGHT_PX: f32 = 32.0;
 pub const MEDIUM_BREAKPOINT_PX: f32 = 440.0;
 pub const WIDE_BREAKPOINT_PX: f32 = 600.0;
 pub const SPLIT_TIME_BREAKPOINT_PX: f32 = 580.0;
 pub const SUMMARY_USD_BREAKPOINT_PX: f32 = 460.0;
 
-const FILTER_BAR_PAD_X_PX: f32 = 6.0;
 const FILTER_BAR_GAP_PX: f32 = 4.0;
 const BANNER_ALLOWANCE_PX: f32 = 44.0;
 const LARGE_ACCENT_WIDTH_PX: f32 = 2.0;
@@ -331,7 +331,7 @@ enum ActivePopupDom {
 pub struct LiquidationsView {
     header_slot: NodeId,
     body_root: NodeId,
-    audio_btn: IconButtonHandle,
+    audio_btn: ButtonHandle,
     filter_bar: NodeId,
     mode_seg_slot: NodeId,
     mode_seg: SegmentedControlHandle,
@@ -340,7 +340,6 @@ pub struct LiquidationsView {
     filter_btn: NodeId,
     filter_icon: NodeId,
     filter_count_label: NodeId,
-    filter_divider: NodeId,
     single_header_row: NodeId,
     single_header_instrument: NodeId,
     single_header_price: NodeId,
@@ -367,7 +366,6 @@ pub struct LiquidationsView {
     empty_notice_text: NodeId,
     empty_notice_visible: bool,
     last_empty_notice: SmolStr,
-    bottom_divider: NodeId,
     summary_bar: NodeId,
     window_select_slot: NodeId,
     window_btn: NodeId,
@@ -430,8 +428,9 @@ impl LiquidationsView {
             None,
         );
 
-        let filter_bar =
-            ui.mount_surface(body_root, SurfaceRole::FlatRow, filter_bar_layout(&theme));
+        let (_, filter_bar) = PaneToolbar::new()
+            .justify_between(true)
+            .mount(ui, body_root);
 
         let mode_seg_slot = ui.mount_box(
             filter_bar,
@@ -466,8 +465,6 @@ impl LiquidationsView {
             init_filter_count,
             Rc::clone(&actions),
         );
-
-        let filter_divider = mount_divider(ui, body_root, divider_color);
 
         let width_tier = UnifiedWidthTier::from_width(init_width);
         let split_show_time = init_width >= SPLIT_TIME_BREAKPOINT_PX;
@@ -721,21 +718,7 @@ impl LiquidationsView {
         ui.window.set_pointer_transparent(empty_notice_text, true);
         ui.set_a11y_hidden(empty_notice_text, true);
 
-        let bottom_divider = mount_divider(ui, body_root, divider_color);
-
-        let summary_bar = ui.mount_box(
-            body_root,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(SUMMARY_BAR_HEIGHT_PX))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                .align_center()
-                .gap(px(6.0), px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
+        let (summary_bar, summary_left, summary_right) = PaneFooter::new().mount(ui, body_root);
         ui.set_a11y(
             summary_bar,
             accesskit::Role::Meter,
@@ -744,7 +727,7 @@ impl LiquidationsView {
         );
 
         let window_select_slot = ui.mount_box(
-            summary_bar,
+            summary_left,
             LayoutStyle::default().row().align_center().flex_shrink(0.0),
             VisualStyle::default(),
         );
@@ -757,14 +740,14 @@ impl LiquidationsView {
         );
 
         let short_metric_node = ui.mount_text_styled(
-            summary_bar,
+            summary_left,
             SmolStr::new_static("50.0%"),
             summary_text_style(&ui.theme, ui.theme.market_color(true), TextAlign::Start),
             summary_metric_layout(summary_show_usd),
         );
 
         let dominance_track = ui.mount_box(
-            summary_bar,
+            summary_left,
             LayoutStyle::default()
                 .row()
                 .flex_grow(1.0)
@@ -784,7 +767,7 @@ impl LiquidationsView {
             mount_dominance_segment(ui, dominance_track, ui.theme.market_color(false));
 
         let long_metric_node = ui.mount_text_styled(
-            summary_bar,
+            summary_right,
             SmolStr::new_static("50.0%"),
             summary_text_style(&ui.theme, ui.theme.market_color(false), TextAlign::End),
             summary_metric_layout(summary_show_usd),
@@ -816,7 +799,6 @@ impl LiquidationsView {
             filter_btn,
             filter_icon,
             filter_count_label,
-            filter_divider,
             single_header_row,
             single_header_instrument,
             single_header_price,
@@ -843,7 +825,6 @@ impl LiquidationsView {
             empty_notice_text,
             empty_notice_visible: false,
             last_empty_notice: SmolStr::new_static(""),
-            bottom_divider,
             summary_bar,
             window_select_slot,
             window_btn,
@@ -1007,11 +988,11 @@ impl LiquidationsView {
     }
 
     pub fn audio_btn_node(&self) -> NodeId {
-        self.audio_btn.button()
+        self.audio_btn.root()
     }
 
     pub fn audio_icon_node(&self) -> NodeId {
-        self.audio_btn.icon_node()
+        self.audio_btn.icon_node().expect("audio icon")
     }
 
     pub const fn dominance_bars(&self) -> (NodeId, NodeId) {
@@ -1206,7 +1187,7 @@ impl LiquidationsView {
             theme,
         );
         window.set_a11y_toggled(
-            self.audio_btn.button(),
+            self.audio_btn.root(),
             Some(if enabled {
                 accesskit::Toggled::True
             } else {
@@ -2185,7 +2166,7 @@ impl LiquidationsView {
             .a11y_label(a11y_label)
             .open_anchored(
                 ui,
-                self.audio_btn.button(),
+                self.audio_btn.root(),
                 move |c, root| {
                     let theme = c.theme.clone();
                     let col = c.mount_box(
@@ -2557,10 +2538,6 @@ impl LiquidationsView {
             grid_a11y_label(lang),
             None,
         );
-        let _ = ui
-            .window
-            .set_layout_style(self.filter_bar, filter_bar_layout(&theme));
-        ui.set_visual_style(self.filter_bar, theme.surface_visual(SurfaceRole::FlatRow));
 
         ui.clear_children(self.mode_seg_slot);
         let (mode_seg, mode_glyphs) = mount_mode_segmented(
@@ -2591,11 +2568,9 @@ impl LiquidationsView {
             Rc::clone(&self.actions),
         );
         for d in [
-            self.filter_divider,
             self.header_divider,
             self.split_header_divider,
             self.split_divider,
-            self.bottom_divider,
         ] {
             ui.set_visual_style(d, VisualStyle::default().with_background(div));
         }
@@ -2744,14 +2719,14 @@ const fn mode_glyph_kind(mode: LiquidationsDisplayMode) -> MarketModeGlyphKind {
     }
 }
 
-fn make_audio_button_spec(lang: &LanguageState, enabled: bool) -> IconButton {
+fn make_audio_button_spec(lang: &LanguageState, enabled: bool) -> Button {
     let icon = if enabled {
         IconName::VolumeOn
     } else {
         IconName::VolumeOff
     };
     let tip = lang.text("widget.liquidations.audio_tooltip");
-    IconButton::new(icon, tip.clone())
+    Button::icon(icon, tip.clone())
         .tone(ButtonTone::Default)
         .size(ControlSize::Xs)
         .active(false)
@@ -2764,13 +2739,13 @@ fn mount_pane_toolbar(
     lang: &LanguageState,
     audio_enabled: bool,
     actions: Rc<RefCell<Vec<ViewAction>>>,
-) -> IconButtonHandle {
+) -> ButtonHandle {
     let handle =
         make_audio_button_spec(lang, audio_enabled).mount_with(ui, header_slot, move || {
             actions.borrow_mut().push(ViewAction::ToggleAudioMenu);
         });
     ui.set_a11y_toggled(
-        handle.button(),
+        handle.root(),
         Some(if audio_enabled {
             accesskit::Toggled::True
         } else {
@@ -3258,20 +3233,6 @@ fn mount_window_select(
         Some(cur_label),
     );
     trigger_node
-}
-
-fn filter_bar_layout(theme: &Theme) -> LayoutStyle {
-    LayoutStyle::default()
-        .row()
-        .width_percent(1.0)
-        .min_width(px(0.0))
-        .height(px(filter_bar_height(theme)))
-        .flex_shrink(0.0)
-        .padding(LogicalEdges::xy(px(FILTER_BAR_PAD_X_PX), px(0.0)))
-        .align_center()
-        .justify_between()
-        .gap(px(FILTER_BAR_GAP_PX), px(0.0))
-        .overflow_hidden()
 }
 
 fn mount_popup_item_box(

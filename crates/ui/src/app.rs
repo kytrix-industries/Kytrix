@@ -135,6 +135,7 @@ const SK_PRESSED: u8 = 1;
 const SK_HOVERED: u8 = 2;
 const SK_FOCUSED: u8 = 4;
 const SK_FOCUS_VIS: u8 = 8;
+const SK_CONTAINER_ACTIVE: u8 = 16;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LayoutReport {
@@ -191,6 +192,7 @@ pub struct Window {
     frame_index: u64,
     clipboard: Box<dyn Clipboard>,
     applied_states: AHashMap<NodeId, u8>,
+    active_text_fills: Vec<NodeId>,
     editor_layouts: AHashMap<NodeId, Arc<ShapedParagraph>>,
     text_to_editor: AHashMap<NodeId, NodeId>,
     deferred_removals: Vec<(NodeId, AnimationHandle)>,
@@ -268,6 +270,7 @@ impl Window {
             frame_index: 0,
             clipboard: Box::new(String::new()),
             applied_states: AHashMap::new(),
+            active_text_fills: Vec::new(),
             editor_layouts: AHashMap::new(),
             text_to_editor: AHashMap::new(),
             deferred_removals: Vec::new(),
@@ -2319,10 +2322,20 @@ impl Window {
             let pressed = en
                 && pn.is_some_and(|p| self.tree.is_same_or_ancestor(src, p))
                 && (hovered || cn == Some(src));
+            let container_active = style
+                .container_active
+                .as_deref()
+                .filter(|&&(c, _)| self.tree.is_alive(c))
+                .is_some_and(|&(c, _)| {
+                    let cen = self.tree.inherited_style(c).is_none_or(|s| s.enabled);
+                    cen && (self.interaction.is_hovered(c)
+                        || fn_.is_some_and(|f| f == c || self.tree.is_ancestor(c, f)))
+                });
             let next = (u8::from(pressed) * SK_PRESSED)
                 | (u8::from(hovered) * SK_HOVERED)
                 | (u8::from(focused) * SK_FOCUSED)
-                | (u8::from(focused && fv) * SK_FOCUS_VIS);
+                | (u8::from(focused && fv) * SK_FOCUS_VIS)
+                | (u8::from(container_active) * SK_CONTAINER_ACTIVE);
             let prev = self.applied_states.get(&node).copied().unwrap_or(0);
             if prev != next {
                 chg.push((node, prev, next));
@@ -2417,6 +2430,18 @@ impl Window {
                 if en {
                     self.timeline
                         .start_scalar(Some(node), prop, f, t, curve, 0.0);
+                }
+            }
+            if style.animates_fill() && matches!(self.tree.kind(node), Some(NodeKind::Text(_))) {
+                if self.timeline.has_active_for(node) && !self.active_text_fills.contains(&node) {
+                    self.active_text_fills.push(node);
+                }
+                if self
+                    .editors
+                    .get(&node)
+                    .is_none_or(TextEditor::should_show_placeholder)
+                {
+                    self.tree.mark_dirty(node, DirtyFlags::PAINT);
                 }
             }
             if ((prev ^ next) & SK_FOCUS_VIS != 0 && style.focus_ring.is_some())
@@ -2541,6 +2566,31 @@ impl Window {
         }
         tick_tooltip(self, now_s);
         let anim = self.timeline.advance(now_s);
+        if !self.active_text_fills.is_empty() {
+            let mut repaint = false;
+            let mut i = 0;
+            while i < self.active_text_fills.len() {
+                let n = self.active_text_fills[i];
+                let alive = self.tree.is_alive(n);
+                let active = alive && self.timeline.has_active_for(n);
+                if alive
+                    && self
+                        .editors
+                        .get(&n)
+                        .is_none_or(TextEditor::should_show_placeholder)
+                {
+                    repaint = true;
+                }
+                if active {
+                    i += 1;
+                } else {
+                    self.active_text_fills.swap_remove(i);
+                }
+            }
+            if repaint {
+                self.scene_dirty = true;
+            }
+        }
         let mut rm = Vec::new();
         self.deferred_removals.retain(|&(n, h)| {
             if self.timeline.reduce_motion() || self.timeline.is_finished(h) {
@@ -3031,6 +3081,10 @@ fn shift_geom(g: &mut LayoutGeometry, dx: f32, dy: f32, dpr: f32) {
 fn resolve_target(style: &NodeStateStyle, key: u8) -> StateStyleTarget {
     let mut t = style.rest;
     for (bit, l) in [
+        (
+            SK_CONTAINER_ACTIVE,
+            style.container_active.as_deref().map(|&(_, t)| t),
+        ),
         (SK_HOVERED, style.hover),
         (SK_FOCUSED, style.focused),
         (SK_PRESSED, style.pressed),

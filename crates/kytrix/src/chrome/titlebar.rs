@@ -5,7 +5,7 @@ use smol_str::SmolStr;
 use ui::{
     app::Window,
     color::Color,
-    controls::button::{IconButton, IconButtonHandle, IconButtonStyle},
+    controls::button::{Button, ButtonHandle, ButtonStyle},
     kit::{
         context::UiContext,
         icon::{Icon, IconName},
@@ -60,7 +60,7 @@ pub struct TitleBar {
     center_drag_spacer: NodeId,
     right_cluster: NodeId,
     workspace_trigger: NodeId,
-    settings_button: Option<IconButtonHandle>,
+    settings_button: Option<ButtonHandle>,
     minimize_button: Option<NodeId>,
     maximize_button: Option<NodeId>,
     close_button: Option<NodeId>,
@@ -264,8 +264,8 @@ impl TitleBar {
             }
 
             let q_settings = Rc::clone(&self.actions);
-            let settings_btn = IconButton::new(IconName::Settings, tr.text("window.settings"))
-                .style(IconButtonStyle::TintOnly)
+            let settings_btn = Button::icon(IconName::Settings, tr.text("window.settings"))
+                .style(ButtonStyle::TintOnly)
                 .size(ControlSize::Xs)
                 .active(state.settings_open)
                 .mount_with(&mut ctx, self.right_cluster, move || {
@@ -366,7 +366,7 @@ impl TitleBar {
     }
 
     pub fn settings_button_node(&self) -> Option<NodeId> {
-        self.settings_button.as_ref().map(IconButtonHandle::root)
+        self.settings_button.as_ref().map(ButtonHandle::root)
     }
 
     pub const fn minimize_button_node(&self) -> Option<NodeId> {

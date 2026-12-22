@@ -13,9 +13,10 @@ use ui::{
     color::Color,
     controls::{
         button::{
-            Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle, SegmentedControl,
-            SegmentedControlHandle, SegmentedOption,
+            Button, ButtonHandle, ButtonTone, SegmentedControl, SegmentedControlHandle,
+            SegmentedOption,
         },
+        pane::PaneToolbar,
         select::{Select, SelectHandle, SelectOption},
     },
     event::PointerButton,
@@ -24,7 +25,7 @@ use ui::{
     math::{LogicalEdges, LogicalPoint, LogicalSize, clamp_f32, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextContent, TextStyle, TextWrap},
-    theme::{ControlSize, SurfaceRole, TextRole, Theme, blend_over},
+    theme::{ControlSize, TextRole, Theme, blend_over},
     tree::NodeId,
 };
 use widget::{contract::WidgetContext, services::LanguageState};
@@ -105,16 +106,15 @@ struct HudSlotDom {
 pub struct StatsView<M: PerpetualMetric> {
     body_root: NodeId,
     top_toolbar: NodeId,
-    top_divider: NodeId,
     mode_seg_slot: NodeId,
     mode_seg: SegmentedControlHandle,
     timeframe_select: SelectHandle,
-    price_btn: IconButtonHandle,
+    price_btn: ButtonHandle,
     countdown_box: NodeId,
     countdown_text: NodeId,
     countdown_visible: bool,
     last_countdown_text: SmolStr,
-    refresh_btn: IconButtonHandle,
+    refresh_btn: ButtonHandle,
 
     left_axis_col: NodeId,
     left_axis_divider: NodeId,
@@ -193,21 +193,9 @@ impl<M: PerpetualMetric> StatsView<M> {
             VisualStyle::default(),
         );
 
-        let top_toolbar = ui.mount_surface(
-            body_root,
-            SurfaceRole::FlatRow,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .min_width(px(0.0))
-                .height(theme.chrome.pane_toolbar)
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(sp.sm, px(0.0)))
-                .align_center()
-                .justify_between()
-                .gap(sp.xs, px(0.0))
-                .overflow_hidden(),
-        );
+        let (_, top_toolbar) = PaneToolbar::new()
+            .justify_between(true)
+            .mount(ui, body_root);
 
         let toolbar_left = ui.mount_box(
             top_toolbar,
@@ -270,7 +258,7 @@ impl<M: PerpetualMetric> StatsView<M> {
 
         let price_label = lang.text("widget.perpetual_metrics.toggle_price_overlay");
         let q_price = Rc::clone(&actions);
-        let price_btn = IconButton::new(IconName::ChartLine, price_label.clone())
+        let price_btn = Button::icon(IconName::ChartLine, price_label.clone())
             .tone(ButtonTone::Default)
             .size(ControlSize::Xs)
             .tooltip(price_label)
@@ -301,7 +289,7 @@ impl<M: PerpetualMetric> StatsView<M> {
 
         let refresh_label = lang.text("widget.perpetual_metrics.refresh_now");
         let q_refresh = Rc::clone(&actions);
-        let refresh_btn = IconButton::new(IconName::Refresh, refresh_label.clone())
+        let refresh_btn = Button::icon(IconName::Refresh, refresh_label.clone())
             .tone(ButtonTone::Default)
             .size(ControlSize::Xs)
             .tooltip(refresh_label)
@@ -309,15 +297,6 @@ impl<M: PerpetualMetric> StatsView<M> {
             .mount_with(ui, toolbar_right, move || {
                 q_refresh.borrow_mut().push(ViewAction::RefreshNow);
             });
-
-        let top_divider = ui.mount_box(
-            body_root,
-            LayoutStyle::default()
-                .width_percent(1.0)
-                .height(px(1.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_background(p.divider),
-        );
 
         let chart_region = ui.mount_box(
             body_root,
@@ -707,7 +686,6 @@ impl<M: PerpetualMetric> StatsView<M> {
         Self {
             body_root,
             top_toolbar,
-            top_divider,
             mode_seg_slot,
             mode_seg,
             timeframe_select,
@@ -957,9 +935,7 @@ impl<M: PerpetualMetric> StatsView<M> {
         let r = theme.radius.base;
 
         ctx.set_visual_style(self.body_root, VisualStyle::default());
-        ctx.set_visual_style(self.top_toolbar, theme.surface_visual(SurfaceRole::FlatRow));
         let div_vis = VisualStyle::default().with_background(p.divider);
-        ctx.set_visual_style(self.top_divider, div_vis.clone());
         ctx.set_visual_style(self.left_axis_divider, div_vis.clone());
         ctx.set_visual_style(self.right_axis_divider, div_vis.clone());
         ctx.set_visual_style(self.x_axis_divider, div_vis);

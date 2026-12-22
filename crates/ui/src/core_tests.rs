@@ -3112,7 +3112,7 @@ fn window_set_locale_and_single_line_row_optical_centering() {
                 .size(crate::theme::ControlSize::Sm)
                 .leading_icon(IconName::Globe)
                 .mount(&mut ctx, root);
-            (btn.label_node(), btn.root())
+            (btn.label_node().expect("btn label"), btn.root())
         };
         let out = headless.step_window(hw, 16.0).expect("step");
         assert!(out.did_render);

@@ -12,13 +12,14 @@ use ui::{
     color::Color,
     controls::{
         button::{
-            Button, ButtonTone, IconButton, IconButtonNodes, SegmentedControl,
-            SegmentedControlHandle, SegmentedOption,
+            Button, ButtonHandle, ButtonTone, SegmentedControl, SegmentedControlHandle,
+            SegmentedOption,
         },
         feedback::{AlertBanner, AlertTone},
         input::TextInput,
         menu::{ContextMenu, MenuEntry, MenuHandle, MenuItem},
         overlay::{HoverCard, PersistentHoverCardHandle, Popover, PopoverHandle},
+        pane::{PaneFooter, PaneToolbar},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
     },
     event::PointerButton,
@@ -34,7 +35,7 @@ use ui::{
     },
     style::{Clip, Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
     text::shaper::{TextAlign, TextContent, TextOverflow, TextSpan, TextStyle, TextWrap},
-    theme::{ControlSize, IconSize, SurfaceRole, TextRole, Theme},
+    theme::{ControlSize, IconSize, TextRole, Theme},
     tooltip::TooltipContent,
     tree::{FocusPolicy, NodeId},
 };
@@ -52,13 +53,10 @@ use crate::{
 };
 
 pub const HEADER_HEIGHT_PX: f32 = 24.0;
-pub const FOOTER_HEIGHT_PX: f32 = 26.0;
+pub const FOOTER_HEIGHT_PX: f32 = 32.0;
 pub const MEDIUM_BREAKPOINT_PX: f32 = 440.0;
 pub const WIDE_BREAKPOINT_PX: f32 = 680.0;
 pub const ULTRA_WIDE_BREAKPOINT_PX: f32 = 820.0;
-
-const TOOLBAR_PAD_X_PX: f32 = 8.0;
-const TOOLBAR_PAD_Y_PX: f32 = 4.0;
 
 pub fn toolbar_height(theme: &Theme) -> f32 {
     theme.chrome.pane_toolbar.value()
@@ -332,9 +330,8 @@ pub struct WatchlistView {
     rename_active: bool,
     toolbar: NodeId,
     polarity_seg: SegmentedControlHandle,
-    add_btn: IconButtonNodes,
+    add_btn: ButtonHandle,
     last_polarity: FilterPolarity,
-    toolbar_divider: NodeId,
     header_cols: Vec<HeaderColDom>,
     last_header_window: Option<ActiveMarketWindow>,
     last_header_sort: Option<Option<WatchlistSort>>,
@@ -362,7 +359,6 @@ pub struct WatchlistView {
     rows: Vec<RowSlotDom>,
     hover_drag: HoverDragDom,
     scrollbar: OverlayScrollbarHandle,
-    footer_divider: NodeId,
     footer_bar: NodeId,
     breadth_up_label: NodeId,
     breadth_down_label: NodeId,
@@ -422,7 +418,9 @@ impl WatchlistView {
         let banner_slot =
             ui.mount_box(body_root, banner_slot_layout(false), VisualStyle::default());
 
-        let toolbar = ui.mount_surface(body_root, SurfaceRole::FlatRow, toolbar_layout(&theme));
+        let (_, toolbar) = PaneToolbar::new()
+            .justify_between(true)
+            .mount(ui, body_root);
         ui.set_a11y(
             toolbar,
             accesskit::Role::Toolbar,
@@ -432,11 +430,9 @@ impl WatchlistView {
         let polarity_seg =
             mount_polarity_segmented(ui, toolbar, lang, FilterPolarity::All, Rc::clone(&actions));
         let q_add = Rc::clone(&actions);
-        let add_btn = make_add_instrument_button(lang).mount_with_nodes(ui, toolbar, move || {
+        let add_btn = make_add_instrument_button(lang).mount_with(ui, toolbar, move || {
             q_add.borrow_mut().push(ViewAction::OpenPicker);
         });
-
-        let toolbar_divider = mount_divider(ui, body_root, p.divider);
 
         let initial_tier = WidthTier::from_width(ui.window.viewport().width.value());
         let header_row = ui.mount_box(
@@ -567,22 +563,7 @@ impl WatchlistView {
                 .push(ViewAction::SetScrollPx(next_px));
         });
 
-        let footer_divider = mount_divider(ui, body_root, p.divider);
-        let footer_bar = ui.mount_surface(
-            body_root,
-            SurfaceRole::FlatRow,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .min_width(px(0.0))
-                .height(px(FOOTER_HEIGHT_PX))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                .align_center()
-                .justify_between()
-                .gap(px(6.0), px(0.0))
-                .overflow_hidden(),
-        );
+        let (footer_bar, footer_left, footer_right) = PaneFooter::new().mount(ui, body_root);
         ui.set_a11y(
             footer_bar,
             accesskit::Role::Meter,
@@ -590,15 +571,6 @@ impl WatchlistView {
             None,
         );
 
-        let footer_left = ui.mount_box(
-            footer_bar,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .flex_shrink(0.0)
-                .gap(px(5.0), px(0.0)),
-            VisualStyle::default(),
-        );
         let breadth_up_label = ui.mount_text_styled(
             footer_left,
             SmolStr::new_static("0"),
@@ -638,15 +610,6 @@ impl WatchlistView {
             LayoutStyle::default().width(px(24.0)).flex_shrink(0.0),
         );
 
-        let footer_right = ui.mount_box(
-            footer_bar,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .flex_shrink(0.0)
-                .gap(px(6.0), px(0.0)),
-            VisualStyle::default(),
-        );
         let retry_all_btn = ui.mount_box(
             footer_right,
             LayoutStyle::default()
@@ -698,7 +661,6 @@ impl WatchlistView {
             polarity_seg,
             add_btn,
             last_polarity: FilterPolarity::All,
-            toolbar_divider,
             header_cols,
             last_header_window: None,
             last_header_sort: None,
@@ -726,7 +688,6 @@ impl WatchlistView {
             rows: Vec::with_capacity(32),
             hover_drag,
             scrollbar,
-            footer_divider,
             footer_bar,
             breadth_up_label,
             breadth_down_label,
@@ -812,7 +773,7 @@ impl WatchlistView {
     }
 
     pub const fn add_instrument_btn(&self) -> NodeId {
-        self.add_btn.button
+        self.add_btn.root()
     }
 
     pub const fn retry_all_btn(&self) -> NodeId {
@@ -943,7 +904,7 @@ impl WatchlistView {
                     .mount(ui, self.banner_slot)
                     .root();
                 let q = Rc::clone(&self.actions);
-                IconButton::new(IconName::Close, lang.text("common.close"))
+                Button::icon(IconName::Close, lang.text("common.close"))
                     .tone(ButtonTone::Ghost)
                     .size(ControlSize::Xs)
                     .mount_with(ui, banner_root, move || {
@@ -2002,17 +1963,12 @@ impl WatchlistView {
                 .unwrap_or_default();
             self.switch_context_menu_to_rename(ui, lang, &cur_text, self.body_root);
         }
-        let _ = ui
-            .window
-            .set_layout_style(self.toolbar, toolbar_layout(&theme));
-        ui.set_visual_style(self.toolbar, theme.surface_visual(SurfaceRole::FlatRow));
         ui.set_a11y(
             self.toolbar,
             accesskit::Role::Toolbar,
             lang.text("widget.watchlist.toolbar"),
             None,
         );
-        ui.set_visual_style(self.footer_bar, theme.surface_visual(SurfaceRole::FlatRow));
         ui.window.remove_node(self.polarity_seg.root());
         self.polarity_seg = mount_polarity_segmented(
             ui,
@@ -2024,20 +1980,16 @@ impl WatchlistView {
         let _ = ui
             .window
             .reorder_child(self.toolbar, self.polarity_seg.root(), 0);
-        ui.window.remove_node(self.add_btn.button);
+        ui.window.remove_node(self.add_btn.root());
         let q_add = Rc::clone(&self.actions);
-        self.add_btn =
-            make_add_instrument_button(lang).mount_with_nodes(ui, self.toolbar, move || {
-                q_add.borrow_mut().push(ViewAction::OpenPicker);
-            });
+        self.add_btn = make_add_instrument_button(lang).mount_with(ui, self.toolbar, move || {
+            q_add.borrow_mut().push(ViewAction::OpenPicker);
+        });
         self.last_polarity = engine.polarity();
-        for div in [
-            self.toolbar_divider,
+        ui.set_visual_style(
             self.header_divider,
-            self.footer_divider,
-        ] {
-            ui.set_visual_style(div, VisualStyle::default().with_background(p.divider));
-        }
+            VisualStyle::default().with_background(p.divider),
+        );
         ui.set_visual_style(
             self.hover_edge,
             VisualStyle::default().with_background(p.accent.with_opacity(HOVER_EDGE_OPACITY)),
@@ -2309,9 +2261,9 @@ impl IconNameExt for IconName {
     }
 }
 
-fn make_add_instrument_button(lang: &LanguageState) -> IconButton {
+fn make_add_instrument_button(lang: &LanguageState) -> Button {
     let label = lang.text("widget.watchlist.add");
-    IconButton::new(IconName::Plus, label.clone())
+    Button::icon(IconName::Plus, label.clone())
         .tone(ButtonTone::Default)
         .size(ControlSize::Xs)
         .tooltip(label)
@@ -2383,20 +2335,6 @@ fn banner_slot_layout(shown: bool) -> LayoutStyle {
         .flex_shrink(0.0)
         .padding(LogicalEdges::xy(px(6.0), px(4.0)));
     if shown { base } else { base.display_none() }
-}
-
-fn toolbar_layout(theme: &Theme) -> LayoutStyle {
-    LayoutStyle::default()
-        .row()
-        .width_percent(1.0)
-        .min_width(px(0.0))
-        .height(px(toolbar_height(theme)))
-        .flex_shrink(0.0)
-        .padding(LogicalEdges::xy(px(TOOLBAR_PAD_X_PX), px(TOOLBAR_PAD_Y_PX)))
-        .align_center()
-        .justify_between()
-        .gap(px(6.0), px(0.0))
-        .overflow_hidden()
 }
 
 const fn polarity_index(pol: FilterPolarity) -> usize {

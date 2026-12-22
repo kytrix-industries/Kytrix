@@ -530,7 +530,12 @@ fn button_and_nav_row_optical_centering_across_dpr() {
                 .expect("button icon child");
 
             for (kind, row_node, icon_node, text_node) in [
-                ("button_sm", btn.root(), btn_icon, btn.label_node()),
+                (
+                    "button_sm",
+                    btn.root(),
+                    btn_icon,
+                    btn.label_node().expect("btn label"),
+                ),
                 ("nav_row", nav_row, nav_icon, nav_text),
             ] {
                 let row_r = win.snapped_device_rect(row_node).expect("row rect");

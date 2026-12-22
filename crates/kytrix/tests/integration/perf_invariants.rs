@@ -1317,7 +1317,7 @@ fn kytrix_connection_center_open_rtt_burst_zero_node_churn_and_tooltip_preserved
         .window(h.win_id)
         .expect("win")
         .active_tooltip()
-        .expect("tooltip active on hovered IconButton");
+        .expect("tooltip active on hovered Button");
     assert_eq!(tip_before.0, refresh_btn);
 
     let live_nodes_before = h.headless.window(h.win_id).expect("win").live_node_count();

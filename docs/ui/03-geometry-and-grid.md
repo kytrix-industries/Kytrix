@@ -29,7 +29,7 @@ pub struct ThemeConfig {
 | Token (`theme.chrome.*`) | Height | Role |
 | --- | --- | --- |
 | `status_bar` | `24px` | Bottom `StatusBar` (transparent `VisualStyle::default()`) |
-| `pane_footer` | `28px` | Bottom pane summary/status bar (`Xs` controls) |
+| `pane_footer` | `32px` | Bottom pane summary/status bar (`Xs` controls) |
 | `pane_header` | `32px` | Workspace pane title & tab header (`Xs` controls, flush-bottom underline tabs) |
 | `pane_toolbar` | `32px` | Secondary pane filter/instrument toolbar (`Xs` controls) |
 | `titlebar` | `40px` | Top desktop `TitleBar` (transparent `VisualStyle::default()`, `Md` `32px` triggers, `38×40px` right cluster) |
@@ -59,7 +59,7 @@ pub struct ThemeConfig {
 | Token | Value | Usage |
 | --- | --- | --- |
 | `none` | `0px` | `Canvas`, full-bleed split dividers, flush underline tab indicators |
-| `base` | `4px` | All rectangular containers, controls, and unified capsules (`GlassPanel`, `SectionCard`, `GlassFloating`, `GlassModal`, `InputWell`, `Control`, `FlatRow`, `Button`, `IconButton`, `SegmentedControl`, `Select`, `Combobox`, `DropdownMenu`/`ContextMenu`, `Popover`, `HoverCard`, `Tooltip`, `Kbd`, `Badge`, `AlertBanner`, `Checkbox` across all sizes, `RadioCard`, `ProgressBar`, `RatioBar`, `Toast`, `DataGrid`, Candlestick Y/X-axis capsules, `jump_pill`, sentiment status badges) |
+| `base` | `4px` | All rectangular containers, controls, and unified capsules (`GlassPanel`, `SectionCard`, `GlassFloating`, `GlassModal`, `InputWell`, `Control`, `FlatRow`, `Button`, `SegmentedControl`, `Select`, `Combobox`, `DropdownMenu`/`ContextMenu`, `Popover`, `HoverCard`, `Tooltip`, `Kbd`, `Badge`, `AlertBanner`, `Checkbox` across all sizes, `RadioCard`, `ProgressBar`, `RatioBar`, `Toast`, `DataGrid`, Candlestick Y/X-axis capsules, `jump_pill`, sentiment status badges) |
 | `pill` | `999px` | Strictly true circles, dots, tracks, and avatars only: `Switch` track/thumb, `Radio` ring/dot, `StatusBeacon` / circular status dots, `3px -> 6px` floating `OverlayScrollbar` thumb, avatar circles, `Toast` `3px` left accent bar |
 
 ### 3.3 `SpacingTokens` (`theme.spacing.*`)

@@ -14,7 +14,7 @@ use ui::{
     animation::PropertyKind,
     app::Window,
     controls::{
-        button::{Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle},
+        button::{Button, ButtonHandle, ButtonTone},
         feedback::{
             AlertBanner, AlertBannerHandle, AlertTone, Badge, BadgeHandle, BadgeTone, ProgressBar,
             ProgressBarHandle,
@@ -116,7 +116,7 @@ struct DialogRowSlotDom {
     add_btn_slot: NodeId,
     add_btn: ButtonHandle,
     del_btn_slot: NodeId,
-    del_btn: IconButtonHandle,
+    del_btn: ButtonHandle,
     bound_key: Option<(u64, bool)>,
     avatar_url: Option<SmolStr>,
     avatar_rid: Option<ResourceId>,
@@ -263,7 +263,7 @@ impl DialogRowSlotDom {
         let del_btn_slot = mount_box_plain(ctx, action_col, ls().flex_shrink(0.0).display_none());
         let tgt_del = Rc::clone(row_action_target);
         let act_del = Rc::clone(actions);
-        let del_btn = IconButton::new(
+        let del_btn = Button::icon(
             IconName::Trash,
             lang.text("widget.x_feed.confirm_delete_action"),
         )
@@ -540,7 +540,7 @@ pub struct ManageAccountsDialog {
     prev_focus: Option<NodeId>,
     quota_bar: ProgressBarHandle,
     quota_badge: BadgeHandle,
-    refresh_btn: IconButtonHandle,
+    refresh_btn: ButtonHandle,
     alert_wrap: NodeId,
     alert_banner: AlertBannerHandle,
     view_plans_slot: NodeId,
@@ -623,7 +623,7 @@ impl ManageAccountsDialog {
 
         let act_ref = Rc::clone(&actions);
         let ref_tip = lang.text("widget.x_feed.refresh");
-        let refresh_btn = IconButton::new(IconName::Refresh, ref_tip.clone())
+        let refresh_btn = Button::icon(IconName::Refresh, ref_tip.clone())
             .size(ControlSize::Sm)
             .tone(ButtonTone::Default)
             .mount_with(&mut ctx, quota_row, move || {

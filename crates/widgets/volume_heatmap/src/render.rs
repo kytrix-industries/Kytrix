@@ -8,7 +8,7 @@ use ui::{
     app::Window,
     color::Color,
     controls::{
-        button::{ButtonTone, IconButton, IconButtonHandle},
+        button::{Button, ButtonHandle, ButtonTone},
         overlay::{HoverCard, PersistentHoverCardHandle},
         select::{MultiSelect, MultiSelectHandle, SelectOption},
     },
@@ -70,7 +70,7 @@ pub struct ToolbarHandles {
     pub venue_select: MultiSelectHandle,
     pub countdown_box: NodeId,
     pub countdown_node: NodeId,
-    pub refresh_btn: IconButtonHandle,
+    pub refresh_btn: ButtonHandle,
     pub countdown_visible: bool,
     pub last_countdown_text: SmolStr,
     pub select_width: f32,
@@ -260,7 +260,7 @@ pub fn mount_toolbar(
 
     let q_refresh = Rc::clone(state.actions);
     let d_refresh = state.dispatcher.clone();
-    let refresh_btn = IconButton::new(
+    let refresh_btn = Button::icon(
         IconName::Refresh,
         state.lang.text("widget.volume_heatmap.refresh_now"),
     )

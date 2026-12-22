@@ -16,6 +16,7 @@ use ui::{
     controls::{
         button::{SegmentedControl, SegmentedControlHandle, SegmentedOption},
         overlay::{HoverCard, PersistentHoverCardHandle},
+        pane::{PaneFooter, PaneToolbar},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
         select::{Select, SelectOption},
     },
@@ -32,7 +33,7 @@ use ui::{
         VisualStyle,
     },
     text::shaper::{TextAlign, TextContent, TextOverflow, TextSpan, TextStyle, TextWrap},
-    theme::{ControlSize, IconSize, SurfaceRole, TextRole, Theme, blend_over},
+    theme::{ControlSize, IconSize, TextRole, Theme, blend_over},
     tree::{FocusPolicy, NodeId},
 };
 use widget::services::LanguageState;
@@ -49,7 +50,7 @@ use crate::{
 
 pub const TOP_TOOLBAR_HEIGHT_PX: f32 = 32.0;
 pub const HEADER_HEIGHT_PX: f32 = 24.0;
-pub const PRESSURE_BAR_HEIGHT_PX: f32 = 28.0;
+pub const PRESSURE_BAR_HEIGHT_PX: f32 = 32.0;
 pub const SPLIT_TIME_BREAKPOINT_PX: f32 = 420.0;
 const FIXED_BODY_CHROME_PX: f32 =
     TOP_TOOLBAR_HEIGHT_PX + 1.0 + HEADER_HEIGHT_PX + 1.0 + 1.0 + PRESSURE_BAR_HEIGHT_PX;
@@ -186,7 +187,6 @@ pub struct MarketTradesView {
     agg_button: NodeId,
     agg_label: NodeId,
     filter_slot: NodeId,
-    toolbar_divider: NodeId,
     single_header_row: NodeId,
     single_header_price: NodeId,
     single_header_amount: NodeId,
@@ -205,7 +205,6 @@ pub struct MarketTradesView {
     split_buy: StreamPool,
     split_divider: NodeId,
     split_sell: StreamPool,
-    bottom_divider: NodeId,
     pressure_bar: NodeId,
     buy_pct_node: NodeId,
     pressure_track: NodeId,
@@ -235,6 +234,7 @@ pub struct MarketTradesView {
 impl MarketTradesView {
     pub fn mount(body_slot: NodeId, ui: &mut UiContext<'_>, lang: &LanguageState) -> Self {
         let divider_color = ui.theme.palette.divider;
+        let sp = ui.theme.spacing;
         let actions = Rc::new(RefCell::new(Vec::with_capacity(16)));
 
         let body_root = ui.mount_box(
@@ -253,21 +253,9 @@ impl MarketTradesView {
             None,
         );
 
-        let top_toolbar = ui.mount_surface(
-            body_root,
-            SurfaceRole::FlatRow,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .min_width(px(0.0))
-                .height(px(TOP_TOOLBAR_HEIGHT_PX))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                .align_center()
-                .justify_between()
-                .gap(px(6.0), px(0.0))
-                .overflow_hidden(),
-        );
+        let (_, top_toolbar) = PaneToolbar::new()
+            .justify_between(true)
+            .mount(ui, body_root);
 
         let mode_seg_slot = ui.mount_box(
             top_toolbar,
@@ -288,7 +276,7 @@ impl MarketTradesView {
                 .row()
                 .align_center()
                 .flex_shrink(0.0)
-                .gap(px(6.0), px(0.0)),
+                .gap(sp.xs, px(0.0)),
             VisualStyle::default(),
         );
 
@@ -346,15 +334,6 @@ impl MarketTradesView {
             top_right,
             LayoutStyle::default().row().align_center().flex_shrink(0.0),
             VisualStyle::default(),
-        );
-
-        let toolbar_divider = ui.mount_box(
-            body_root,
-            LayoutStyle::default()
-                .width_percent(1.0)
-                .height(px(1.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_background(divider_color),
         );
 
         let muted = ui.theme.palette.text_muted;
@@ -561,28 +540,7 @@ impl MarketTradesView {
             Rc::clone(&actions),
         );
 
-        let bottom_divider = ui.mount_box(
-            body_root,
-            LayoutStyle::default()
-                .width_percent(1.0)
-                .height(px(1.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_background(divider_color),
-        );
-
-        let pressure_bar = ui.mount_box(
-            body_root,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(PRESSURE_BAR_HEIGHT_PX))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                .align_center()
-                .gap(px(8.0), px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
+        let (pressure_bar, pressure_left, pressure_right) = PaneFooter::new().mount(ui, body_root);
         ui.set_a11y(
             pressure_bar,
             accesskit::Role::Meter,
@@ -591,7 +549,7 @@ impl MarketTradesView {
         );
 
         let buy_pct_node = ui.mount_text_styled(
-            pressure_bar,
+            pressure_left,
             SmolStr::new_static("50.0%"),
             pressure_text_style(&ui.theme, ui.theme.market_color(true), TextAlign::Start),
             LayoutStyle::default()
@@ -601,7 +559,7 @@ impl MarketTradesView {
         );
 
         let pressure_track = ui.mount_box(
-            pressure_bar,
+            pressure_left,
             LayoutStyle::default()
                 .row()
                 .flex_grow(1.0)
@@ -621,7 +579,7 @@ impl MarketTradesView {
             mount_pressure_segment(ui, pressure_track, ui.theme.market_color(false));
 
         let sell_pct_node = ui.mount_text_styled(
-            pressure_bar,
+            pressure_right,
             SmolStr::new_static("50.0%"),
             pressure_text_style(&ui.theme, ui.theme.market_color(false), TextAlign::End),
             LayoutStyle::default()
@@ -640,7 +598,6 @@ impl MarketTradesView {
             agg_button,
             agg_label,
             filter_slot,
-            toolbar_divider,
             single_header_row,
             single_header_price,
             single_header_amount,
@@ -659,7 +616,6 @@ impl MarketTradesView {
             split_buy,
             split_divider,
             split_sell,
-            bottom_divider,
             pressure_bar,
             buy_pct_node,
             pressure_track,
@@ -1114,13 +1070,10 @@ impl MarketTradesView {
             lang.text("widget.market_trades.table"),
             None,
         );
-        ui.set_visual_style(self.top_toolbar, theme.surface_visual(SurfaceRole::FlatRow));
         for div in [
-            self.toolbar_divider,
             self.split_header_divider,
             self.header_divider,
             self.split_divider,
-            self.bottom_divider,
         ] {
             ui.set_visual_style(div, VisualStyle::default().with_background(divider_color));
         }

@@ -1049,7 +1049,7 @@ impl WorkspaceStage {
             if !pane.supports_follow() {
                 return false;
             }
-            (pane.chrome.follow_button, pane.follow_group)
+            (pane.chrome.follow_handle.clone(), pane.follow_group)
         };
         let theme = host.current_theme(reactive);
         let (root, popup_id) = {
@@ -1096,7 +1096,11 @@ impl WorkspaceStage {
         if self.maximized.is_some() {
             return false;
         }
-        let Some(trigger) = self.panes.get(pane_id).map(|p| p.chrome.split) else {
+        let Some(trigger) = self
+            .panes
+            .get(pane_id)
+            .map(|p| p.chrome.split_handle.root())
+        else {
             return false;
         };
         let theme = host.current_theme(reactive);

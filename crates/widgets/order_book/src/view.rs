@@ -13,6 +13,7 @@ use ui::{
     controls::{
         button::{SegmentedControl, SegmentedControlHandle, SegmentedOption},
         overlay::{HoverCard, PersistentHoverCardHandle},
+        pane::{PaneFooter, PaneToolbar},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
         select::{Select, SelectOption},
     },
@@ -25,7 +26,7 @@ use ui::{
     math::{LogicalEdges, LogicalPoint, LogicalRect, px, scale_logical_length, snap_hairline_px},
     style::{GradientKind, GradientStyle, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextContent, TextOverflow, TextSpan, TextStyle, TextWrap},
-    theme::{ControlSize, IconSize, SurfaceRole, TextRole, Theme},
+    theme::{ControlSize, IconSize, TextRole, Theme},
     tree::NodeId,
 };
 use widget::services::LanguageState;
@@ -47,7 +48,7 @@ use crate::{
 pub const TOP_TOOLBAR_HEIGHT_PX: f32 = 32.0;
 pub const HEADER_HEIGHT_PX: f32 = 24.0;
 pub const MID_BAR_HEIGHT_PX: f32 = 32.0;
-pub const IMBALANCE_BAR_HEIGHT_PX: f32 = 28.0;
+pub const IMBALANCE_BAR_HEIGHT_PX: f32 = 32.0;
 const FIXED_BODY_CHROME_PX: f32 = TOP_TOOLBAR_HEIGHT_PX
     + 1.0
     + HEADER_HEIGHT_PX
@@ -164,7 +165,6 @@ pub struct OrderBookView {
     body_root: NodeId,
     top_toolbar: NodeId,
     top_right: NodeId,
-    toolbar_divider: NodeId,
     header_price: NodeId,
     header_amount: NodeId,
     header_total: NodeId,
@@ -177,7 +177,6 @@ pub struct OrderBookView {
     mid_arrow_node: NodeId,
     spread_node: NodeId,
     bids: SidePool,
-    divider_bottom: NodeId,
     imbalance_bar: NodeId,
     bid_pct_node: NodeId,
     imbalance_track: NodeId,
@@ -207,6 +206,7 @@ pub struct OrderBookView {
 impl OrderBookView {
     pub fn mount(body_slot: NodeId, ui: &mut UiContext<'_>, lang: &LanguageState) -> Self {
         let divider_color = ui.theme.palette.divider;
+        let sp = ui.theme.spacing;
         let actions = Rc::new(RefCell::new(Vec::with_capacity(16)));
 
         let body_root = ui.mount_box(
@@ -225,21 +225,9 @@ impl OrderBookView {
             None,
         );
 
-        let top_toolbar = ui.mount_surface(
-            body_root,
-            SurfaceRole::FlatRow,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .min_width(px(0.0))
-                .height(px(TOP_TOOLBAR_HEIGHT_PX))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                .align_center()
-                .justify_between()
-                .gap(px(8.0), px(0.0))
-                .overflow_hidden(),
-        );
+        let (_, top_toolbar) = PaneToolbar::new()
+            .justify_between(true)
+            .mount(ui, body_root);
 
         let mode_seg_slot = ui.mount_box(
             top_toolbar,
@@ -260,17 +248,8 @@ impl OrderBookView {
                 .row()
                 .align_center()
                 .flex_shrink(0.0)
-                .gap(px(6.0), px(0.0)),
+                .gap(sp.xs, px(0.0)),
             VisualStyle::default(),
-        );
-
-        let toolbar_divider = ui.mount_box(
-            body_root,
-            LayoutStyle::default()
-                .width_percent(1.0)
-                .height(px(1.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_background(divider_color),
         );
 
         let header_row = ui.mount_box(body_root, header_row_layout(), VisualStyle::default());
@@ -384,28 +363,8 @@ impl OrderBookView {
 
         let bids = mount_side_pool(ui, body_root, BookSide::Bid, Rc::clone(&actions));
 
-        let divider_bottom = ui.mount_box(
-            body_root,
-            LayoutStyle::default()
-                .width_percent(1.0)
-                .height(px(1.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_background(divider_color),
-        );
-
-        let imbalance_bar = ui.mount_box(
-            body_root,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(IMBALANCE_BAR_HEIGHT_PX))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                .align_center()
-                .gap(px(8.0), px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
+        let (imbalance_bar, imbalance_left, imbalance_right) =
+            PaneFooter::new().mount(ui, body_root);
         ui.set_a11y(
             imbalance_bar,
             accesskit::Role::Meter,
@@ -414,7 +373,7 @@ impl OrderBookView {
         );
 
         let bid_pct_node = ui.mount_text_styled(
-            imbalance_bar,
+            imbalance_left,
             SmolStr::new_static("50.0%"),
             imbalance_text_style(&ui.theme, ui.theme.market_color(true), TextAlign::Start),
             LayoutStyle::default()
@@ -424,7 +383,7 @@ impl OrderBookView {
         );
 
         let imbalance_track = ui.mount_box(
-            imbalance_bar,
+            imbalance_left,
             LayoutStyle::default()
                 .row()
                 .flex_grow(1.0)
@@ -444,7 +403,7 @@ impl OrderBookView {
             mount_imbalance_segment(ui, imbalance_track, ui.theme.market_color(false));
 
         let ask_pct_node = ui.mount_text_styled(
-            imbalance_bar,
+            imbalance_right,
             SmolStr::new_static("50.0%"),
             imbalance_text_style(&ui.theme, ui.theme.market_color(false), TextAlign::End),
             LayoutStyle::default()
@@ -457,7 +416,6 @@ impl OrderBookView {
             body_root,
             top_toolbar,
             top_right,
-            toolbar_divider,
             header_price,
             header_amount,
             header_total,
@@ -470,7 +428,6 @@ impl OrderBookView {
             mid_arrow_node,
             spread_node,
             bids,
-            divider_bottom,
             imbalance_bar,
             bid_pct_node,
             imbalance_track,
@@ -842,11 +799,6 @@ impl OrderBookView {
             lang.text("widget.order_book.book"),
             None,
         );
-        ui.set_visual_style(self.top_toolbar, theme.surface_visual(SurfaceRole::FlatRow));
-        ui.set_visual_style(
-            self.toolbar_divider,
-            VisualStyle::default().with_background(divider_color),
-        );
         ui.set_visual_style(
             self.divider_top,
             VisualStyle::default().with_background(divider_color),
@@ -857,10 +809,6 @@ impl OrderBookView {
         );
         ui.set_visual_style(
             self.mid_divider_bottom,
-            VisualStyle::default().with_background(divider_color),
-        );
-        ui.set_visual_style(
-            self.divider_bottom,
             VisualStyle::default().with_background(divider_color),
         );
         ui.set_visual_style(self.mid_bar, VisualStyle::default());

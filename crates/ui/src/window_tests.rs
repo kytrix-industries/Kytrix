@@ -2782,12 +2782,12 @@ fn portal_z_stride_compaction_modal_promotion_and_runtime_control_updates() {
     pre_pop.unmount(w);
     in_modal_anchored.dismiss(w, &theme);
 
-    assert!(!btn_plain.set_leading_icon(w, IconName::StarFill, &theme));
-    assert!(!btn_icon.set_leading_icon(w, IconName::Star, &theme));
-    assert!(btn_icon.set_leading_icon(w, IconName::StarFill, &theme));
-    assert!(!btn_icon.set_leading_icon(w, IconName::StarFill, &theme));
+    assert!(!btn_plain.set_icon(w, IconName::StarFill, &theme));
+    assert!(!btn_icon.set_icon(w, IconName::Star, &theme));
+    assert!(btn_icon.set_icon(w, IconName::StarFill, &theme));
+    assert!(!btn_icon.set_icon(w, IconName::StarFill, &theme));
     w.remove_node(btn_icon.root());
-    assert!(!btn_icon.set_leading_icon(w, IconName::Star, &theme));
+    assert!(!btn_icon.set_icon(w, IconName::Star, &theme));
 
     let cap_node = w.children(seg.root())[0];
     assert!(seg.set_labels(
@@ -2992,4 +2992,127 @@ fn zero_opacity_static_image_emits_no_tex_quads() {
             .len(),
         1
     );
+}
+
+#[test]
+fn tint_only_text_and_placeholder_glyph_colors_and_cleanup() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Software);
+    let wid = headless
+        .create_window(
+            "tint-glyphs",
+            LogicalSize::new(px(360.0), px(180.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("headless win");
+    let theme = Theme::dark();
+    let p = theme.palette;
+    let (cjk_btn, mut inp) = {
+        let w = headless.window_mut(wid).expect("win");
+        let _ = w.set_locale(Some("zh-CN"));
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = crate::kit::surface::CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default()
+                .column()
+                .padding(LogicalEdges::all(px(12.0)))
+                .gap(px(0.0), px(12.0)),
+        );
+        let cjk_btn = crate::controls::button::Button::new("保存")
+            .style(crate::controls::button::ButtonStyle::TintOnly)
+            .tone(crate::controls::button::ButtonTone::Default)
+            .size(ControlSize::Sm)
+            .mount(&mut ctx, root);
+        let inp = TextInput::new("")
+            .placeholder("输入代码")
+            .width(px(200.0))
+            .mount(&mut ctx, root);
+        (cjk_btn, inp)
+    };
+    let _ = headless.step_window(wid, 16.0).expect("init");
+
+    let (btn_rect, inp_rect) = {
+        let w = headless.window(wid).expect("win");
+        (
+            w.node_rect(cjk_btn.root()).expect("btn rect"),
+            w.node_rect(inp.root()).expect("inp rect"),
+        )
+    };
+
+    let _ = headless.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: btn_rect.center(),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = headless.step_window(wid, 16.0).expect("cjk hover start");
+    let _ = headless.step_window(wid, 200.0).expect("cjk hover settle");
+    {
+        let w = headless.window(wid).expect("win");
+        let exp = p.text_primary.to_premul_linear();
+        let has_primary_glyph = w.display_list().tex_quads.iter().any(|q| {
+            q.meta[2] == crate::scene::TexQuad::MODE_MASK
+                && q.color
+                    .iter()
+                    .zip(exp.iter())
+                    .all(|(a, b)| (a - b).abs() < 0.02)
+        });
+        assert!(has_primary_glyph);
+    }
+
+    let _ = headless.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: inp_rect.center(),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = headless.step_window(wid, 16.0).expect("ph hover start");
+    let _ = headless.step_window(wid, 200.0).expect("ph hover settle");
+    {
+        let w = headless.window(wid).expect("win");
+        let exp = p.accent.to_premul_linear();
+        let has_accent_ph = w.display_list().tex_quads.iter().any(|q| {
+            q.meta[2] == crate::scene::TexQuad::MODE_MASK
+                && q.color
+                    .iter()
+                    .zip(exp.iter())
+                    .all(|(a, b)| (a - b).abs() < 0.02)
+        });
+        assert!(has_accent_ph);
+    }
+
+    {
+        let w = headless.window_mut(wid).expect("win");
+        inp.set_value(w, "BTC", false);
+    }
+    let _ = headless.step_window(wid, 16.0).expect("typed value");
+    {
+        let w = headless.window(wid).expect("win");
+        let exp = p.text_primary.to_premul_linear();
+        let has_primary_val = w.display_list().tex_quads.iter().any(|q| {
+            q.meta[2] == crate::scene::TexQuad::MODE_MASK
+                && q.color
+                    .iter()
+                    .zip(exp.iter())
+                    .all(|(a, b)| (a - b).abs() < 0.02)
+        });
+        assert!(has_primary_val);
+    }
+
+    let _ = headless.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: btn_rect.center(),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = headless.step_window(wid, 16.0).expect("re-hover btn");
+    {
+        let w = headless.window_mut(wid).expect("win");
+        w.remove_node(cjk_btn.root());
+    }
+    let _ = headless
+        .step_window(wid, 16.0)
+        .expect("cleanup removed text fill");
 }

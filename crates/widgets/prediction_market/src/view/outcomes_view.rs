@@ -5,7 +5,7 @@ use smol_str::SmolStr;
 use ui::{
     app::Window,
     controls::{
-        button::{Button, ButtonHandle, ButtonTone, IconButton, IconButtonStyle},
+        button::{Button, ButtonHandle, ButtonStyle, ButtonTone},
         feedback::{Badge, BadgeHandle, BadgeTone},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
         toggle::{CheckState, Checkbox, CheckboxHandle},
@@ -262,12 +262,12 @@ impl OutcomesView {
 
             let id_for_drill = Rc::clone(&market_id_slot);
             let act_drill = Rc::clone(&actions);
-            let _drill_btn = IconButton::new(
+            let _drill_btn = Button::icon(
                 IconName::ExternalLink,
                 lang.text("widget.prediction_market.outcomes_drilldown"),
             )
             .size(ControlSize::Xs)
-            .style(IconButtonStyle::TintOnly)
+            .style(ButtonStyle::TintOnly)
             .tooltip(lang.text("widget.prediction_market.outcomes_drilldown"))
             .mount_with(ctx, row, move || {
                 let id = id_for_drill.borrow().clone();

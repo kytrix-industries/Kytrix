@@ -1288,14 +1288,20 @@ fn watchlist_structural_invariants() {
                     toolbar_violations += 1;
                 }
             }
+            let pad_x = harness
+                .host
+                .current_theme(harness.headless.reactive())
+                .spacing
+                .xs
+                .value();
             let bar_left = bar_r.origin.x.value();
             let bar_right = bar_left + bar_r.size.width.value();
             let seg_right = seg_r.origin.x.value() + seg_r.size.width.value();
             let add_right = add_r.origin.x.value() + add_r.size.width.value();
-            if (seg_r.origin.x.value() - (bar_left + 8.0)).abs() > 1.0 {
+            if (seg_r.origin.x.value() - (bar_left + pad_x)).abs() > 1.0 {
                 toolbar_violations += 1;
             }
-            if (bar_right - 8.0 - add_right).abs() > 1.0 {
+            if (bar_right - pad_x - add_right).abs() > 1.0 {
                 toolbar_violations += 1;
             }
             if seg_right > add_r.origin.x.value() + 0.5 {

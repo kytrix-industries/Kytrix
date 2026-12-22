@@ -13,13 +13,14 @@ use ui::{
     color::Color,
     controls::{
         button::{
-            Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle, SegmentedControl,
-            SegmentedControlHandle, SegmentedOption,
+            Button, ButtonHandle, ButtonTone, SegmentedControl, SegmentedControlHandle,
+            SegmentedOption,
         },
         forms::SettingRow,
         input::{NumberInput, NumberInputHandle, SearchInput, SearchInputHandle},
         menu::{ContextMenu, MenuEntry, MenuHandle, MenuItem},
         overlay::{HoverCard, PersistentHoverCardHandle, Popover, PopoverHandle},
+        pane::{PaneFooter, PaneToolbar},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
         select::{MultiSelect, MultiSelectHandle, Select, SelectHandle, SelectOption},
         toggle::{Switch, SwitchHandle},
@@ -40,7 +41,7 @@ use ui::{
         VisualStyle,
     },
     text::shaper::{TextAlign, TextContent, TextOverflow, TextSpan, TextStyle, TextWrap},
-    theme::{ControlSize, IconSize, SurfaceRole, TextRole, Theme, blend_over},
+    theme::{ControlSize, IconSize, TextRole, Theme, blend_over},
     tree::{FocusPolicy, NodeId},
 };
 use widget::services::LanguageState;
@@ -63,7 +64,7 @@ use crate::{
 pub const WIDE_BREAKPOINT_PX: f32 = 560.0;
 pub const WIDE_ROW_HEIGHT_PX: f32 = 28.0;
 pub const COMPACT_ROW_HEIGHT_PX: f32 = 48.0;
-pub const SUMMARY_BAR_HEIGHT_PX: f32 = 28.0;
+pub const SUMMARY_BAR_HEIGHT_PX: f32 = 32.0;
 pub const TOOLBAR_HEIGHT_PX: f32 = 32.0;
 pub const HOVER_CARD_WIDTH_PX: f32 = 360.0;
 
@@ -286,9 +287,8 @@ enum ActivePopup {
 pub struct CryptoWalletsView {
     header_slot: NodeId,
     body_root: NodeId,
-    audio_btn: IconButtonHandle,
+    audio_btn: ButtonHandle,
     manage_btn: ButtonHandle,
-    toolbar_root: NodeId,
     dir_seg_slot: NodeId,
     dir_seg: SegmentedControlHandle,
     chain_select_slot: NodeId,
@@ -367,8 +367,7 @@ impl CryptoWalletsView {
             None,
         );
 
-        let toolbar_root =
-            ui.mount_surface(body_root, SurfaceRole::FlatRow, toolbar_layout(&theme));
+        let (_, toolbar_root) = PaneToolbar::new().mount(ui, body_root);
 
         let dir_seg_slot = ui.mount_box(
             toolbar_root,
@@ -429,8 +428,6 @@ impl CryptoWalletsView {
             Rc::clone(&actions),
         );
 
-        let _ = mount_divider(ui, body_root, p.divider);
-
         let partial_banner_wrap = ui.mount_box(
             body_root,
             LayoutStyle::default().display_none(),
@@ -480,21 +477,7 @@ impl CryptoWalletsView {
         ui.window.set_pointer_transparent(empty_notice_text, true);
         ui.set_a11y_hidden(empty_notice_text, true);
 
-        let _ = mount_divider(ui, body_root, p.divider);
-
-        let summary_bar = ui.mount_box(
-            body_root,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(SUMMARY_BAR_HEIGHT_PX))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(sp.sm, px(0.0)))
-                .align_center()
-                .gap(sp.xs, px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
+        let (summary_bar, summary_left, summary_right) = PaneFooter::new().mount(ui, body_root);
         ui.set_a11y(
             summary_bar,
             accesskit::Role::Meter,
@@ -503,7 +486,7 @@ impl CryptoWalletsView {
         );
 
         let window_select_slot = ui.mount_box(
-            summary_bar,
+            summary_left,
             LayoutStyle::default().row().align_center().flex_shrink(0.0),
             VisualStyle::default(),
         );
@@ -516,14 +499,14 @@ impl CryptoWalletsView {
         );
 
         let in_metric_node = ui.mount_text_styled(
-            summary_bar,
+            summary_left,
             SmolStr::new_static("IN $0"),
             summary_text_style(&ui.theme, ui.theme.market_color(true), TextAlign::Start),
             LayoutStyle::default().flex_shrink(0.0),
         );
 
         let dominance_track = ui.mount_box(
-            summary_bar,
+            summary_left,
             LayoutStyle::default()
                 .row()
                 .flex_grow(1.0)
@@ -553,19 +536,19 @@ impl CryptoWalletsView {
         );
 
         let out_metric_node = ui.mount_text_styled(
-            summary_bar,
+            summary_right,
             SmolStr::new_static("OUT $0"),
             summary_text_style(&ui.theme, ui.theme.market_color(false), TextAlign::End),
             LayoutStyle::default().flex_shrink(0.0),
         );
         let net_metric_node = ui.mount_text_styled(
-            summary_bar,
+            summary_right,
             SmolStr::new_static("NET $0"),
             summary_text_style(&ui.theme, p.text_secondary, TextAlign::End),
             LayoutStyle::default().flex_shrink(0.0),
         );
         let counts_metric_node = ui.mount_text_styled(
-            summary_bar,
+            summary_right,
             SmolStr::new_static("0 txs"),
             summary_text_style(&ui.theme, p.text_muted, TextAlign::End),
             summary_counts_layout(responsive_tier),
@@ -596,7 +579,6 @@ impl CryptoWalletsView {
             body_root,
             audio_btn,
             manage_btn,
-            toolbar_root,
             dir_seg_slot,
             dir_seg,
             chain_select_slot,
@@ -652,7 +634,7 @@ impl CryptoWalletsView {
     }
 
     pub fn audio_btn_node(&self) -> NodeId {
-        self.audio_btn.button()
+        self.audio_btn.root()
     }
 
     pub fn manage_btn_node(&self) -> NodeId {
@@ -2519,13 +2501,6 @@ impl CryptoWalletsView {
             lang.text("widget.names.crypto_wallets"),
             None,
         );
-        let _ = ui
-            .window
-            .set_layout_style(self.toolbar_root, toolbar_layout(&theme));
-        ui.set_visual_style(
-            self.toolbar_root,
-            theme.surface_visual(SurfaceRole::FlatRow),
-        );
 
         ui.clear_children(self.dir_seg_slot);
         self.dir_seg = mount_direction_segmented(
@@ -2880,9 +2855,9 @@ fn mount_header_controls(
     lang: &LanguageState,
     sound_enabled: bool,
     actions: Rc<RefCell<Vec<ViewAction>>>,
-) -> (IconButtonHandle, ButtonHandle) {
+) -> (ButtonHandle, ButtonHandle) {
     let q_audio = Rc::clone(&actions);
-    let audio_btn = IconButton::new(
+    let audio_btn = Button::icon(
         if sound_enabled {
             IconName::VolumeOn
         } else {
@@ -3764,19 +3739,6 @@ fn pixel_spring(stiffness: f64) -> TransitionCurve {
     cfg.rest_displacement = 0.35;
     cfg.rest_velocity = 4.0;
     TransitionCurve::Spring(cfg)
-}
-
-fn toolbar_layout(theme: &Theme) -> LayoutStyle {
-    LayoutStyle::default()
-        .row()
-        .width_percent(1.0)
-        .min_width(px(0.0))
-        .height(px(TOOLBAR_HEIGHT_PX))
-        .flex_shrink(0.0)
-        .padding(LogicalEdges::xy(theme.spacing.sm, px(0.0)))
-        .align_center()
-        .gap(theme.spacing.xs, px(0.0))
-        .overflow_hidden()
 }
 
 fn data_row_layout(tier: ResponsiveTier) -> LayoutStyle {

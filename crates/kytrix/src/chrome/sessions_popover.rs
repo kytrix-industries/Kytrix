@@ -15,7 +15,7 @@ use ui::{
     app::Window,
     color::Color,
     controls::{
-        button::{IconButton, IconButtonHandle, IconButtonStyle},
+        button::{Button, ButtonHandle, ButtonStyle},
         feedback::{Badge, BadgeHandle, BadgeTone},
         navigation::{ScrollArea, ScrollAreaHandle},
         overlay::{Popover, PopoverHandle},
@@ -58,7 +58,7 @@ struct MarketRowNodes {
     override_badge: Option<BadgeHandle>,
     local_time_node: NodeId,
     countdown_node: NodeId,
-    pin_btn: IconButtonHandle,
+    pin_btn: ButtonHandle,
     last_status: MarketSessionKind,
     last_local_hour: u8,
     last_local_minute: u8,
@@ -82,7 +82,7 @@ struct SessionsPopoverBody {
     last_eval_gen: u64,
     utc_node: NodeId,
     last_utc_clock: SmolStr,
-    refresh_btn: IconButtonHandle,
+    refresh_btn: ButtonHandle,
     last_syncing: bool,
     scroll_area: ScrollAreaHandle,
     rows: Vec<MarketRowNodes>,
@@ -131,7 +131,7 @@ impl SessionsPopover {
     }
 
     pub fn refresh_button_node(&self) -> Option<NodeId> {
-        self.body.as_ref().map(|b| b.refresh_btn.button())
+        self.body.as_ref().map(|b| b.refresh_btn.root())
     }
 
     pub fn pin_button_node(&self, mic: &str) -> Option<NodeId> {
@@ -139,7 +139,7 @@ impl SessionsPopover {
             b.rows
                 .iter()
                 .find(|r| r.mic == mic)
-                .map(|r| r.pin_btn.button())
+                .map(|r| r.pin_btn.root())
         })
     }
 
@@ -453,8 +453,8 @@ fn patch_row_pin_button(
     let (icon, tip) = pin_button_spec(pinned, pin_disabled, tr);
     row.pin_btn.set_icon(window, icon, theme);
     row.pin_btn.set_disabled(window, pin_disabled, theme);
-    window.set_tooltip(row.pin_btn.button(), Some(tip.clone()));
-    window.set_a11y_label(row.pin_btn.button(), tip);
+    window.set_tooltip(row.pin_btn.root(), Some(tip.clone()));
+    window.set_a11y_label(row.pin_btn.root(), tip);
     row.last_pinned = pinned;
     row.last_pin_disabled = pin_disabled;
     true
@@ -642,9 +642,9 @@ fn mount_sessions_popover_body(
     );
     let q_refresh = Rc::clone(actions);
     let refresh_tip = tr.text("shell.market_hours.refresh_tooltip");
-    let refresh_btn = IconButton::new(IconName::Refresh, refresh_tip.clone())
+    let refresh_btn = Button::icon(IconName::Refresh, refresh_tip.clone())
         .size(ControlSize::Xs)
-        .style(IconButtonStyle::TintOnly)
+        .style(ButtonStyle::TintOnly)
         .loading(input.calendar_state.syncing)
         .tooltip(refresh_tip)
         .mount_with(ctx, header_right, move || {
@@ -855,9 +855,9 @@ fn mount_market_row(
     let (pin_icon, pin_tip) = pin_button_spec(pinned, pin_disabled, tr);
     let q_pin = Rc::clone(actions);
     let mic_for_cb = snap.mic.clone();
-    let pin_btn = IconButton::new(pin_icon, pin_tip.clone())
+    let pin_btn = Button::icon(pin_icon, pin_tip.clone())
         .size(ControlSize::Xs)
-        .style(IconButtonStyle::TintOnly)
+        .style(ButtonStyle::TintOnly)
         .disabled(pin_disabled)
         .tooltip(pin_tip)
         .mount_with(ctx, top_right, move || {
