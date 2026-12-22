@@ -164,6 +164,7 @@ impl Default for FakeServerState {
             default_identities: vec![LinkedIdentity {
                 provider: OAuthProvider::GitHub,
                 display_handle: Some(SmolStr::new_static("alice")),
+                avatar_url: None,
             }],
             default_expires_in: 600,
             token_responses: VecDeque::new(),

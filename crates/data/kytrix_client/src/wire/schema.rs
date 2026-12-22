@@ -139,6 +139,7 @@ pub enum OAuthProvider {
 pub struct LinkedIdentity {
     pub provider: OAuthProvider,
     pub display_handle: Option<String>,
+    pub avatar_url: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, bitcode::Encode, bitcode::Decode)]
@@ -1055,6 +1056,14 @@ pub fn validate_server_frame_bounds(frame: &ServerFrame) -> Result<(), WireError
             for ident in &state.identity.identities {
                 if let Some(handle) = &ident.display_handle {
                     validate_bounded_no_ctrl(handle, 0, MAX_DISPLAY_HANDLE_LEN, "display_handle")?;
+                }
+                if let Some(url) = &ident.avatar_url {
+                    if url.len() > MAX_URL_LEN {
+                        return Err(WireError::LimitExceeded("avatar_url"));
+                    }
+                    if !crate::ws::codec::validate_http_or_https_url(url) {
+                        return Err(WireError::InvalidField("avatar_url"));
+                    }
                 }
             }
             Ok(())

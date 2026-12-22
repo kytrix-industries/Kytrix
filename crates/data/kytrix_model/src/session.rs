@@ -67,6 +67,8 @@ impl OAuthProvider {
 pub struct LinkedIdentity {
     pub provider: OAuthProvider,
     pub display_handle: Option<SmolStr>,
+    #[serde(default)]
+    pub avatar_url: Option<SmolStr>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -75,6 +77,18 @@ pub struct AccountIdentity {
     pub display_name: SmolStr,
     pub plan: PlanCode,
     pub identities: Vec<LinkedIdentity>,
+}
+
+impl AccountIdentity {
+    pub fn primary_identity(&self) -> Option<&LinkedIdentity> {
+        self.identities.first()
+    }
+
+    pub fn primary_avatar_url(&self) -> Option<&str> {
+        self.identities
+            .iter()
+            .find_map(|ident| ident.avatar_url.as_deref().filter(|url| !url.is_empty()))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

@@ -9,6 +9,7 @@ use std::{
 };
 
 use audio::hub::AudioHub;
+use bytes::Bytes;
 use config::{
     error::SecretError,
     hub::ConfigHub,
@@ -34,9 +35,12 @@ use kytrix::{
         install::{InstallError, InstallerBackend},
     },
 };
+use kytrix_client::avatar::{AvatarMediaStore, AvatarStoreConfig};
 use kytrix_model::{
+    error::KytrixError,
     memory::InMemoryKytrixHub,
     ports::{KytrixAuthService, KytrixDataSource, MarketCalendarSource, MediaStore},
+    session::{AccountIdentity, AuthSessionState, LoginFlowStarted},
 };
 use market_model::{
     error::{MarketError, VenueLoadState},
@@ -51,8 +55,12 @@ use platform_desktop_window::file_dialog::OpenFileDialogSpec;
 use semver::Version;
 use smol_str::{SmolStr, format_smolstr};
 use tempfile::TempDir;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
+use transport::{
+    http::HostAllowlist,
+    hub::{TransportHub, TransportPolicy},
+};
 use ui::{
     app::Window,
     color::Color,
@@ -356,6 +364,139 @@ impl VenueDirectory for HarnessVenueDirectory {
     }
 }
 
+pub(crate) struct ControllableAuthService {
+    portal_url: SmolStr,
+    session_tx: watch::Sender<AuthSessionState>,
+    pending_completion: Mutex<Option<oneshot::Sender<Result<AccountIdentity, KytrixError>>>>,
+    start_calls: std::sync::atomic::AtomicUsize,
+    cancel_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl ControllableAuthService {
+    pub(crate) fn new(initial: AuthSessionState) -> Self {
+        let (session_tx, _) = watch::channel(initial);
+        Self {
+            portal_url: SmolStr::new_static("https://account.kytrix.xyz"),
+            session_tx,
+            pending_completion: Mutex::new(None),
+            start_calls: std::sync::atomic::AtomicUsize::new(0),
+            cancel_calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn start_calls(&self) -> usize {
+        self.start_calls.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn cancel_calls(&self) -> usize {
+        self.cancel_calls.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn complete_login(&self, outcome: Result<AccountIdentity, KytrixError>) {
+        if let Ok(identity) = &outcome {
+            let _ = self
+                .session_tx
+                .send_replace(AuthSessionState::SignedIn(identity.clone()));
+        }
+        if let Some(tx) = self.pending_completion.lock().take() {
+            let _ = tx.send(outcome);
+        }
+    }
+}
+
+impl KytrixAuthService for ControllableAuthService {
+    fn session_state(&self) -> AuthSessionState {
+        self.session_tx.borrow().clone()
+    }
+
+    fn subscribe_session(&self) -> watch::Receiver<AuthSessionState> {
+        self.session_tx.subscribe()
+    }
+
+    fn account_portal_url(&self) -> &str {
+        self.portal_url.as_str()
+    }
+
+    fn start_browser_login(
+        &self,
+    ) -> BoxFuture<'_, Result<(LoginFlowStarted, kytrix_model::ports::LoginCompletion), KytrixError>>
+    {
+        self.start_calls.fetch_add(1, Ordering::AcqRel);
+        let (tx, rx) = oneshot::channel();
+        *self.pending_completion.lock() = Some(tx);
+        let url = SmolStr::new(format!("{}/login", self.portal_url));
+        Box::pin(async move {
+            let started = LoginFlowStarted { authorize_url: url };
+            let completion: kytrix_model::ports::LoginCompletion = Box::pin(async move {
+                match rx.await {
+                    Ok(res) => res,
+                    Err(_) => Err(KytrixError::Cancelled),
+                }
+            });
+            Ok((started, completion))
+        })
+    }
+
+    fn cancel_pending_login(&self) {
+        self.cancel_calls.fetch_add(1, Ordering::AcqRel);
+        if let Some(tx) = self.pending_completion.lock().take() {
+            let _ = tx.send(Err(KytrixError::Cancelled));
+        }
+    }
+
+    fn restore_session(&self) -> BoxFuture<'_, Result<AuthSessionState, KytrixError>> {
+        let state = self.session_tx.borrow().clone();
+        Box::pin(async move { Ok(state) })
+    }
+
+    fn dashboard_handoff_url(&self) -> BoxFuture<'_, Result<SmolStr, KytrixError>> {
+        let url = SmolStr::new(format!("{}/account#test", self.portal_url));
+        Box::pin(async move { Ok(url) })
+    }
+
+    fn sign_out(&self) -> BoxFuture<'_, Result<(), KytrixError>> {
+        let _ = self.session_tx.send_replace(AuthSessionState::SignedOut);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+pub(crate) fn encode_solid_png(width: u32, height: u32, rgba: [u8; 4]) -> Bytes {
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height).expect("pixmap");
+    let color = resvg::tiny_skia::Color::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
+    pixmap.fill(color);
+    Bytes::from(pixmap.encode_png().expect("encode png"))
+}
+
+pub(crate) fn build_loopback_avatar_store(
+    cache_dir: PathBuf,
+    allowed_host: SmolStr,
+) -> Arc<AvatarMediaStore> {
+    let transport = Arc::new(TransportHub::new(TransportPolicy {
+        allow_plaintext: true,
+        ..TransportPolicy::default()
+    }));
+    let allowlist: HostAllowlist = Arc::new(move |url| {
+        url.scheme() == "http" && url.host_str() == Some(allowed_host.as_str())
+    });
+    Arc::new(AvatarMediaStore::with_config(
+        transport,
+        cache_dir,
+        AvatarStoreConfig {
+            url_allowlist: allowlist,
+            ..AvatarStoreConfig::default()
+        },
+    ))
+}
+
+struct HarnessBuildSpec {
+    corrupt_config: bool,
+    manifest: Option<ReleaseManifest>,
+    clock_ts: Timestamp,
+    initial_doc: Option<widget::persistence::WorkspacesDocument>,
+    custom_avatar_store: Option<Arc<dyn MediaStore>>,
+    custom_auth: Option<Arc<dyn KytrixAuthService>>,
+}
+
 pub struct TestHarness {
     tmp: TempDir,
     pub rt: tokio::runtime::Runtime,
@@ -429,22 +570,67 @@ impl TestHarness {
         let tmp = TempDir::new().expect("tempdir");
         Self::build_in_dir(
             tmp,
-            corrupt_config,
-            manifest,
-            clock_ts,
-            initial_doc,
+            HarnessBuildSpec {
+                corrupt_config,
+                manifest,
+                clock_ts,
+                initial_doc,
+                custom_avatar_store: None,
+                custom_auth: None,
+            },
             setup_market,
+        )
+    }
+
+    pub(crate) fn build_with_avatar_store(
+        manifest: Option<ReleaseManifest>,
+        clock_ts: Timestamp,
+        avatar_store: Arc<dyn MediaStore>,
+    ) -> Self {
+        let tmp = TempDir::new().expect("tempdir");
+        Self::build_in_dir(
+            tmp,
+            HarnessBuildSpec {
+                corrupt_config: false,
+                manifest,
+                clock_ts,
+                initial_doc: None,
+                custom_avatar_store: Some(avatar_store),
+                custom_auth: None,
+            },
+            |_| {},
+        )
+    }
+
+    pub(crate) fn build_with_auth(clock_ts: Timestamp, auth: Arc<dyn KytrixAuthService>) -> Self {
+        let tmp = TempDir::new().expect("tempdir");
+        Self::build_in_dir(
+            tmp,
+            HarnessBuildSpec {
+                corrupt_config: false,
+                manifest: None,
+                clock_ts,
+                initial_doc: None,
+                custom_avatar_store: None,
+                custom_auth: Some(auth),
+            },
+            |_| {},
         )
     }
 
     fn build_in_dir(
         tmp: TempDir,
-        corrupt_config: bool,
-        manifest: Option<ReleaseManifest>,
-        clock_ts: Timestamp,
-        initial_doc: Option<widget::persistence::WorkspacesDocument>,
+        spec: HarnessBuildSpec,
         setup_market: impl FnOnce(&InMemoryMarketHub),
     ) -> Self {
+        let HarnessBuildSpec {
+            corrupt_config,
+            manifest,
+            clock_ts,
+            initial_doc,
+            custom_avatar_store,
+            custom_auth,
+        } = spec;
         let cfg_path = tmp.path().join("config.json");
         let ws_path = tmp.path().join("workspaces.json");
         if corrupt_config {
@@ -518,6 +704,9 @@ impl TestHarness {
 
         let clock = Arc::new(Mutex::new(clock_ts));
         let clock_reader = Arc::clone(&clock);
+        let auth = custom_auth.unwrap_or_else(|| Arc::clone(&kytrix) as Arc<dyn KytrixAuthService>);
+        let avatar_store =
+            custom_avatar_store.unwrap_or_else(|| Arc::clone(&kytrix) as Arc<dyn MediaStore>);
         let services = ShellServices {
             runtime: handle,
             clock: Arc::new(move || *clock_reader.lock()),
@@ -531,9 +720,10 @@ impl TestHarness {
             catalog: Arc::clone(&market) as Arc<dyn CatalogReader>,
             market_data: Arc::clone(&market) as Arc<dyn MarketDataSource>,
             hl_wallet: Arc::clone(&market) as Arc<dyn HyperliquidWalletSource>,
-            auth: Arc::clone(&kytrix) as Arc<dyn KytrixAuthService>,
+            auth,
             kytrix_data: Arc::clone(&kytrix) as Arc<dyn KytrixDataSource>,
             media_store: Arc::clone(&kytrix) as Arc<dyn MediaStore>,
+            avatar_store,
             market_calendar: Arc::clone(&kytrix) as Arc<dyn MarketCalendarSource>,
             downloads: Arc::clone(&downloads) as Arc<dyn DownloadManager>,
             updater,
@@ -586,7 +776,18 @@ impl TestHarness {
         self.shell.shutdown();
         drop(self.shell);
         drop(self.headless);
-        Self::build_in_dir(self.tmp, false, None, clock_ts, None, setup_market)
+        Self::build_in_dir(
+            self.tmp,
+            HarnessBuildSpec {
+                corrupt_config: false,
+                manifest: None,
+                clock_ts,
+                initial_doc: None,
+                custom_avatar_store: None,
+                custom_auth: None,
+            },
+            setup_market,
+        )
     }
 
     pub(crate) fn resize(&mut self, width: f32, height: f32) {

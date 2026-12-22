@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod avatar;
 pub mod endpoints;
 pub mod media;
 pub mod publish;
@@ -7,6 +8,8 @@ pub mod ws;
 
 #[cfg(test)]
 mod auth_tests;
+#[cfg(test)]
+mod avatar_tests;
 #[cfg(test)]
 mod codec_tests;
 #[cfg(test)]

@@ -47,8 +47,17 @@ pub enum UpdaterPhase {
 }
 
 impl UpdaterPhase {
-    pub fn shows_titlebar_badge(&self) -> bool {
-        matches!(self, Self::Available(_) | Self::Failed { .. })
+    pub fn has_actionable_update(&self) -> bool {
+        matches!(
+            self,
+            Self::Available(_)
+                | Self::Downloading { .. }
+                | Self::ReadyToInstall { .. }
+                | Self::Failed {
+                    manifest: Some(_),
+                    ..
+                }
+        )
     }
 
     pub fn version_label(&self) -> Option<SmolStr> {

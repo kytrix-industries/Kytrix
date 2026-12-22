@@ -150,7 +150,7 @@ default_tokens!(ChromeHeights {
     pane_footer: LogicalPx = px(32.0),
     pane_header: LogicalPx = px(32.0),
     pane_toolbar: LogicalPx = px(32.0),
-    titlebar: LogicalPx = px(40.0),
+    titlebar: LogicalPx = px(36.0),
     modal_header: LogicalPx = px(44.0),
     modal_footer: LogicalPx = px(48.0),
     row_height: LogicalPx = px(28.0),

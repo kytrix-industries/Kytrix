@@ -18,6 +18,7 @@ use download::{provider::DownloadProvider, release::HttpReleaseFetcher};
 use jiff::{Timestamp, tz::TimeZone};
 use kytrix_client::{
     auth::service::AuthClient,
+    avatar::AvatarMediaStore,
     endpoints::{KytrixEndpoints, ROUTE_ACCOUNT, ROUTE_KYTRIX},
     media::XMediaStore,
     publish::calendar::MarketCalendarStore,
@@ -108,6 +109,7 @@ pub struct ShellServices {
     pub auth: Arc<dyn KytrixAuthService>,
     pub kytrix_data: Arc<dyn KytrixDataSource>,
     pub media_store: Arc<dyn MediaStore>,
+    pub avatar_store: Arc<dyn MediaStore>,
     pub market_calendar: Arc<dyn MarketCalendarSource>,
     pub downloads: Arc<dyn DownloadManager>,
     pub updater: Arc<UpdaterController>,
@@ -182,6 +184,7 @@ pub fn build_production_services(
     ));
     let kytrix_ws_metrics = kytrix_client.subscribe_ws_metrics();
     let media_store: Arc<dyn MediaStore> = Arc::new(XMediaStore::new(Arc::clone(&transport)));
+    let avatar_store: Arc<dyn MediaStore> = Arc::new(AvatarMediaStore::new(Arc::clone(&transport)));
     let market_calendar: Arc<dyn MarketCalendarSource> = Arc::new(MarketCalendarStore::new(
         endpoints,
         Arc::clone(&transport),
@@ -253,6 +256,7 @@ pub fn build_production_services(
         auth: auth_client as Arc<dyn KytrixAuthService>,
         kytrix_data: kytrix_client as Arc<dyn KytrixDataSource>,
         media_store,
+        avatar_store,
         market_calendar,
         downloads,
         updater,

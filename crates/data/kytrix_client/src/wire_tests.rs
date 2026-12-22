@@ -158,6 +158,7 @@ fn valid_session_state() -> SessionState {
             identities: vec![LinkedIdentity {
                 provider: OAuthProvider::GitHub,
                 display_handle: Some("octocat".to_owned()),
+                avatar_url: Some("https://avatars.githubusercontent.com/u/583231?v=4".to_owned()),
             }],
         },
         features: PlanFeatures {
@@ -631,6 +632,7 @@ fn server_frame_bounds_validate_session_response_and_challenge() {
         LinkedIdentity {
             provider: OAuthProvider::Google,
             display_handle: None,
+            avatar_url: None,
         };
         MAX_LINKED_IDENTITIES + 1
     ];
@@ -645,6 +647,23 @@ fn server_frame_bounds_validate_session_response_and_challenge() {
         validate_server_frame_bounds(&ServerFrame::SessionState(s)),
         Err(WireError::LimitExceeded("display_handle"))
     );
+
+    let mut s_long_avatar = valid_session_state();
+    s_long_avatar.identity.identities[0].avatar_url =
+        Some(format!("https://example.com/{}", "a".repeat(MAX_URL_LEN)));
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::SessionState(s_long_avatar)),
+        Err(WireError::LimitExceeded("avatar_url"))
+    );
+
+    for bad_avatar in ["javascript:alert(1)", "https://user@example.com/a.png", ""] {
+        let mut s_bad_avatar = valid_session_state();
+        s_bad_avatar.identity.identities[0].avatar_url = Some(bad_avatar.to_owned());
+        assert_eq!(
+            validate_server_frame_bounds(&ServerFrame::SessionState(s_bad_avatar)),
+            Err(WireError::InvalidField("avatar_url"))
+        );
+    }
 
     assert_eq!(
         validate_server_frame_bounds(&ServerFrame::Response {

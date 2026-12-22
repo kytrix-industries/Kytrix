@@ -16,7 +16,7 @@ use kytrix_client::{
     },
     ws::codec::{
         decode_economic_calendar, decode_economic_calendar_detail, decode_fear_and_greed,
-        decode_wallet_transfer,
+        decode_session_state, decode_wallet_transfer,
     },
 };
 use kytrix_model::calendar::{CompiledMarketCalendar, MarketCalendarDocument, PinnedMarketEvalVec};
@@ -599,6 +599,66 @@ fn make_wire_market_index_intraday_240() -> wire::MarketIndexIntradaySeries {
     }
 }
 
+fn make_wire_session_state_6_identities() -> wire::SessionState {
+    wire::SessionState {
+        identity: wire::AccountIdentity {
+            user_id: "11111111-2222-3333-4444-555555555555".to_owned(),
+            display_name: "Alice Trader".to_owned(),
+            plan: wire::PlanCode::Pro,
+            identities: vec![
+                wire::LinkedIdentity {
+                    provider: wire::OAuthProvider::Google,
+                    display_handle: Some("alice@gmail.com".to_owned()),
+                    avatar_url: Some("https://lh3.googleusercontent.com/a/ACg8ocK123".to_owned()),
+                },
+                wire::LinkedIdentity {
+                    provider: wire::OAuthProvider::GitHub,
+                    display_handle: Some("alice-dev".to_owned()),
+                    avatar_url: Some(
+                        "https://avatars.githubusercontent.com/u/12345?v=4".to_owned(),
+                    ),
+                },
+                wire::LinkedIdentity {
+                    provider: wire::OAuthProvider::Discord,
+                    display_handle: Some("alice#0001".to_owned()),
+                    avatar_url: Some(
+                        "https://cdn.discordapp.com/avatars/12345/abcdef.png?size=256".to_owned(),
+                    ),
+                },
+                wire::LinkedIdentity {
+                    provider: wire::OAuthProvider::Telegram,
+                    display_handle: Some("@alice_tg".to_owned()),
+                    avatar_url: Some("https://t.me/i/userpic/320/alice.jpg".to_owned()),
+                },
+                wire::LinkedIdentity {
+                    provider: wire::OAuthProvider::X,
+                    display_handle: Some("@alice_x".to_owned()),
+                    avatar_url: Some(
+                        "https://pbs.twimg.com/profile_images/12345/avatar_200x200.jpg".to_owned(),
+                    ),
+                },
+                wire::LinkedIdentity {
+                    provider: wire::OAuthProvider::Microsoft,
+                    display_handle: Some("alice@outlook.com".to_owned()),
+                    avatar_url: None,
+                },
+            ],
+        },
+        features: wire::PlanFeatures {
+            news: true,
+            crypto_etf: true,
+            economic_calendar: true,
+            fear_and_greed: true,
+            market_indices: 50,
+            ethereum_wallet: 100,
+            solana_wallet: 100,
+            x_feed: 200,
+        },
+        next_change_at_ms: Some(1_800_000_000_000),
+        revision: 7,
+    }
+}
+
 fn main() {
     PerfSuite::spin_warmup_cpu();
     let mut suite = PerfSuite::new();
@@ -906,6 +966,24 @@ fn main() {
                 panic!("expected sol wallet transfer");
             };
             let model = decode_wallet_transfer(wt).unwrap();
+            black_box(model);
+        },
+    );
+
+    let session_6_frame = wire::ServerFrame::SessionState(make_wire_session_state_6_identities());
+    let session_6_bytes = encode_server_frame_into(&session_6_frame, &mut prep_buf);
+    suite.measure_batched_us(
+        "kytrix_wire_decode_session_state_6_identities_us",
+        64,
+        48,
+        15.0,
+        || {
+            let decoded =
+                decode_server_frame_with(black_box(&session_6_bytes), &mut dec_buf).unwrap();
+            let wire::ServerFrame::SessionState(ss) = decoded else {
+                panic!("expected session state");
+            };
+            let model = decode_session_state(ss).unwrap();
             black_box(model);
         },
     );

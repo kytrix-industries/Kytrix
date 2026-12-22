@@ -161,13 +161,75 @@ fn session_identity_and_entitlement_state_machines() {
             LinkedIdentity {
                 provider: OAuthProvider::Google,
                 display_handle: Some(SmolStr::new_static("alice@example.com")),
+                avatar_url: Some(SmolStr::new_static(
+                    "https://lh3.googleusercontent.com/a/alice",
+                )),
             },
             LinkedIdentity {
                 provider: OAuthProvider::GitHub,
                 display_handle: None,
+                avatar_url: None,
             },
         ],
     };
+    assert_eq!(identity.primary_identity(), identity.identities.first());
+    assert_eq!(
+        identity.primary_avatar_url(),
+        Some("https://lh3.googleusercontent.com/a/alice")
+    );
+    let fallback_avatar_identity = AccountIdentity {
+        user_id: SmolStr::new_static("u2"),
+        display_name: SmolStr::new_static("Bob"),
+        plan: PlanCode::Free,
+        identities: vec![
+            LinkedIdentity {
+                provider: OAuthProvider::Microsoft,
+                display_handle: Some(SmolStr::new_static("bob@outlook.com")),
+                avatar_url: Some(SmolStr::new_static("")),
+            },
+            LinkedIdentity {
+                provider: OAuthProvider::GitHub,
+                display_handle: Some(SmolStr::new_static("bob")),
+                avatar_url: None,
+            },
+            LinkedIdentity {
+                provider: OAuthProvider::Discord,
+                display_handle: Some(SmolStr::new_static("bob#0001")),
+                avatar_url: Some(SmolStr::new_static(
+                    "https://cdn.discordapp.com/avatars/1/hash.png?size=256",
+                )),
+            },
+        ],
+    };
+    assert_eq!(
+        fallback_avatar_identity
+            .primary_identity()
+            .map(|i| i.provider),
+        Some(OAuthProvider::Microsoft)
+    );
+    assert_eq!(
+        fallback_avatar_identity.primary_avatar_url(),
+        Some("https://cdn.discordapp.com/avatars/1/hash.png?size=256")
+    );
+    let empty_identities = AccountIdentity {
+        user_id: SmolStr::new_static("u3"),
+        display_name: SmolStr::new_static("Carol"),
+        plan: PlanCode::Plus,
+        identities: Vec::new(),
+    };
+    assert_eq!(empty_identities.primary_identity(), None);
+    assert_eq!(empty_identities.primary_avatar_url(), None);
+
+    let legacy_linked_json = r#"{"provider":"google","display_handle":"alice@example.com"}"#;
+    assert_eq!(
+        serde_json::from_str::<LinkedIdentity>(legacy_linked_json).unwrap(),
+        LinkedIdentity {
+            provider: OAuthProvider::Google,
+            display_handle: Some(SmolStr::new_static("alice@example.com")),
+            avatar_url: None,
+        }
+    );
+
     let id_json = serde_json::to_string(&identity).unwrap();
     assert_eq!(
         serde_json::from_str::<AccountIdentity>(&id_json).unwrap(),

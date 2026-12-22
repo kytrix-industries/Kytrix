@@ -213,6 +213,7 @@ impl KytrixAuthService for InMemoryKytrixHub {
             identities: vec![LinkedIdentity {
                 provider: OAuthProvider::Google,
                 display_handle: Some(SmolStr::new_static("user@example.com")),
+                avatar_url: None,
             }],
         };
         let tx = self.session_tx.clone();

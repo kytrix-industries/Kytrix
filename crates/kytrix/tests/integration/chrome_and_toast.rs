@@ -1,6 +1,15 @@
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 use config::schema::{AppConfig, MAX_PINNED_MARKETS, NamedProxyConfig, ProxyProtocol};
+use data_core::{
+    download::{ReleaseFormat, ReleaseManifest, ReleasePlatformAsset},
+    time::UnixMillis,
+    ws_metrics::{WsConnectionMetrics, WsConnectionState, WsMetricKind},
+};
 use i18n::locale::Locale;
 use jiff::Timestamp;
 use kytrix::{
@@ -8,16 +17,30 @@ use kytrix::{
     chrome::{
         sessions_popover::SESSIONS_POPOVER_WIDTH,
         statusbar::{STATUSBAR_HEIGHT, STATUSBAR_INSET_X_PX},
-        titlebar::{TITLEBAR_HEIGHT, TITLEBAR_INSET_X_PX, TITLEBAR_TRIGGER_HEIGHT},
+        titlebar::{
+            TITLEBAR_CENTER_GAP_PX, TITLEBAR_COMMAND_INPUT_WIDTH, TITLEBAR_HEIGHT,
+            TITLEBAR_INSET_X_PX, TITLEBAR_TRIGGER_HEIGHT, TITLEBAR_WORKSPACE_MAX_WIDTH,
+        },
     },
     settings::search::SettingsPageId,
+    updater::controller::{UpdaterPhase, current_platform_key},
 };
-use kytrix_model::calendar::{
-    CalendarCoverage, CalendarSourceTier, CompiledMarketCalendar, MarketCalendarDocument,
-    MarketCalendarEntry, MarketCalendarState, MarketGroup, MarketSessionKind,
-    PINNED_EVAL_INLINE_CAP, SessionWindow, WeeklySchedule, test_default_calendar,
+use kytrix_model::{
+    calendar::{
+        CalendarCoverage, CalendarSourceTier, CompiledMarketCalendar, MarketCalendarDocument,
+        MarketCalendarEntry, MarketCalendarState, MarketGroup, MarketSessionKind,
+        PINNED_EVAL_INLINE_CAP, SessionWindow, WeeklySchedule, test_default_calendar,
+    },
+    session::{AccountIdentity, AuthSessionState, LinkedIdentity, OAuthProvider, PlanCode},
 };
+use semver::Version;
 use smol_str::SmolStr;
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+use tokio_util::sync::CancellationToken;
 use ui::{
     app::Window,
     color::Color,
@@ -28,8 +51,12 @@ use ui::{
     theme::{CANVAS_FROSTED_ALPHA, FLOATING_BACKDROP_BLUR_PX, MODAL_BACKDROP_BLUR_PX},
     tree::{FocusPolicy, NodeId},
 };
+use url::Url;
 
-use crate::harness::{TestHarness, assert_color_close, find_node_by_a11y_label};
+use crate::harness::{
+    TestHarness, assert_color_close, build_loopback_avatar_store, encode_solid_png,
+    find_node_by_a11y_label,
+};
 
 const _: () = assert!(PINNED_EVAL_INLINE_CAP == MAX_PINNED_MARKETS);
 
@@ -922,9 +949,9 @@ fn frosted_backdrop_shell_and_zero_idle_wakeup_invariants() {
         assert_eq!(pane_vis.border.width, px(0.0));
         assert_eq!(WORKSPACE_INSET_X_PX, 4.0);
         assert_eq!(STATUSBAR_INSET_X_PX, 4.0);
-        assert_eq!(TITLEBAR_HEIGHT, 40.0);
+        assert_eq!(TITLEBAR_HEIGHT, 36.0);
         assert_eq!(TITLEBAR_INSET_X_PX, 4.0);
-        assert_eq!(TITLEBAR_TRIGGER_HEIGHT, 32.0);
+        assert_eq!(TITLEBAR_TRIGGER_HEIGHT, 28.0);
 
         let stage_rect = win
             .node_geometry(stage_node)
@@ -943,19 +970,23 @@ fn frosted_backdrop_shell_and_zero_idle_wakeup_invariants() {
             .world_rect;
         assert_eq!(
             win.visual_style(tb_ws_node).expect("tb ws vis"),
-            shell_theme.surface_visual(ui::theme::SurfaceRole::Control)
+            ui::style::VisualStyle::default().with_radius(shell_theme.radius.base)
         );
-        assert!((tb_ws_rect.origin.x.0 - TITLEBAR_INSET_X_PX).abs() < 1.0);
         assert!((tb_ws_rect.size.height.0 - TITLEBAR_TRIGGER_HEIGHT).abs() < 1.0);
-        assert!((tb_ws_rect.origin.y.0 - tb_ws_rect.origin.x.0).abs() < 1.0);
+        assert!((tb_ws_rect.origin.y.0 - 4.0).abs() < 1.0);
         let ws_to_stage_gap =
             stage_rect.origin.y.0 - (tb_ws_rect.origin.y.0 + tb_ws_rect.size.height.0);
-        assert!((ws_to_stage_gap - tb_ws_rect.origin.x.0).abs() < 1.0);
+        assert!((ws_to_stage_gap - 4.0).abs() < 1.0);
         let tb_content = win.children(tb_root)[0];
         let tb_zones = win.children(tb_content);
         assert_eq!(tb_zones.len(), 3);
-        assert_eq!(win.children(tb_zones[0]).len(), 1);
-        assert_eq!(h.shell.titlebar().drag_nodes(), vec![tb_zones[1]]);
+        assert_eq!(tb_zones[1], h.shell.titlebar().center_cluster_node());
+        assert_eq!(win.children(tb_zones[1]).len(), 3);
+        assert_eq!(win.children(tb_zones[0]).len(), 2);
+        assert_eq!(
+            h.shell.titlebar().drag_nodes(),
+            vec![win.children(tb_zones[0])[1], win.children(tb_zones[2])[0]]
+        );
         let sb_right_rect = win
             .node_geometry(h.shell.statusbar().right_slot_node())
             .expect("sb right geom")
@@ -1146,11 +1177,6 @@ fn window_controls_icon_tint_only_and_overlay_titlebar_dismiss() {
     let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
     let mut h = TestHarness::build(false, None, fixed);
 
-    let settings_btn = h
-        .shell
-        .titlebar()
-        .settings_button_node()
-        .expect("settings button");
     let min_btn = h
         .shell
         .titlebar()
@@ -1169,7 +1195,7 @@ fn window_controls_icon_tint_only_and_overlay_titlebar_dismiss() {
 
     {
         let win = h.headless.window(h.win_id).expect("win");
-        let rects: Vec<_> = [settings_btn, min_btn, max_btn, close_btn]
+        let rects: Vec<_> = [min_btn, max_btn, close_btn]
             .into_iter()
             .map(|b| {
                 assert!(
@@ -1180,7 +1206,7 @@ fn window_controls_icon_tint_only_and_overlay_titlebar_dismiss() {
                 );
                 let r = win.node_screen_rect(b);
                 assert!((r.size.width.0 - 38.0).abs() <= 0.5);
-                assert!((r.size.height.0 - 40.0).abs() <= 0.5);
+                assert!((r.size.height.0 - 36.0).abs() <= 0.5);
                 assert!((r.size.height.0 - TITLEBAR_HEIGHT).abs() <= 0.5);
                 r
             })
@@ -1192,16 +1218,8 @@ fn window_controls_icon_tint_only_and_overlay_titlebar_dismiss() {
                 - (pair[0].origin.x.0 + pair[0].size.width.0 * 0.5);
             assert!((center_dx - 38.0).abs() <= 0.5);
         }
-        let s_children = win.children(settings_btn);
-        assert_eq!(s_children.len(), 1);
-        let s_icon = win.image_content(s_children[0]).expect("settings icon");
-        assert_eq!(
-            s_icon.resource_id,
-            ui::kit::icon::IconName::Settings.resource_id()
-        );
-        let s_icon_r = win.node_screen_rect(s_children[0]);
-        assert!((s_icon_r.size.width.0 - 12.0).abs() <= 0.5);
-        assert!((s_icon_r.size.height.0 - 12.0).abs() <= 0.5);
+        let close_parent = win.parent(close_btn).expect("win_controls");
+        assert_eq!(win.children(close_parent).len(), 3);
     }
 
     let palette = {
@@ -1282,6 +1300,18 @@ fn window_controls_icon_tint_only_and_overlay_titlebar_dismiss() {
     h.click_point(titlebar_blank);
     h.step_ms(16.0);
     assert!(!h.shell.workspace_popover().is_open());
+    assert!(!h.shell.has_blocking_overlay());
+    h.step_ms(180.0);
+
+    let kx_trigger = h.shell.titlebar().kytrix_trigger_node();
+    h.click_node(kx_trigger);
+    h.step_ms(16.0);
+    assert!(h.shell.kytrix_popover().is_open());
+    assert!(h.shell.has_blocking_overlay());
+
+    h.click_point(titlebar_blank);
+    h.step_ms(16.0);
+    assert!(!h.shell.kytrix_popover().is_open());
     assert!(!h.shell.has_blocking_overlay());
     h.step_ms(180.0);
 
@@ -1456,4 +1486,312 @@ fn macos_shell_renders_with_metal_backend_and_readback() {
     h.headless
         .trim_idle_resources(h.win_id)
         .expect("trim shell idle");
+}
+
+#[test]
+fn titlebar_symmetric_center_cluster_and_command_input_preservation() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build_with_workspaces(false, None, fixed, Some(3));
+    h.resize(1280.0, 800.0);
+
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        let tb_rect = win
+            .node_geometry(h.shell.titlebar().root_node())
+            .expect("tb rect")
+            .world_rect;
+        assert!((tb_rect.size.height.0 - 36.0).abs() <= 0.5);
+
+        let cluster = h.shell.titlebar().center_cluster_node();
+        let cluster_rect = win.node_geometry(cluster).expect("cluster").world_rect;
+        let cluster_cx = cluster_rect.origin.x.0 + cluster_rect.size.width.0 * 0.5;
+        assert!(
+            (cluster_cx - 640.0).abs() <= 0.5,
+            "center cluster must be dead-centered: cx={cluster_cx}"
+        );
+
+        let ws_node = h
+            .shell
+            .titlebar()
+            .workspace_trigger_node()
+            .expect("ws trigger");
+        let cmd_node = h.shell.titlebar().command_input_node();
+        let kx_node = h.shell.titlebar().kytrix_trigger_node();
+        assert_eq!(win.children(cluster), &[ws_node, cmd_node, kx_node]);
+
+        let ws_r = win.node_geometry(ws_node).expect("ws").world_rect;
+        let cmd_r = win.node_geometry(cmd_node).expect("cmd").world_rect;
+        let kx_r = win.node_geometry(kx_node).expect("kx").world_rect;
+        assert!(ws_r.size.width.0 <= TITLEBAR_WORKSPACE_MAX_WIDTH + 0.5);
+        assert!((cmd_r.size.width.0 - TITLEBAR_COMMAND_INPUT_WIDTH).abs() <= 0.5);
+        for r in [ws_r, cmd_r, kx_r] {
+            assert!((r.size.height.0 - 28.0).abs() <= 0.5);
+        }
+        assert!(
+            (cmd_r.origin.x.0 - (ws_r.origin.x.0 + ws_r.size.width.0) - TITLEBAR_CENTER_GAP_PX)
+                .abs()
+                <= 0.5
+        );
+        assert!(
+            (kx_r.origin.x.0 - (cmd_r.origin.x.0 + cmd_r.size.width.0) - TITLEBAR_CENTER_GAP_PX)
+                .abs()
+                <= 0.5
+        );
+    }
+
+    let cmd_node = h.shell.titlebar().command_input_node();
+    let cmd_text_node = h.shell.titlebar().command_input_text_node();
+    h.click_node(cmd_node);
+    h.step_ms(16.0);
+    assert_eq!(
+        h.headless.window(h.win_id).expect("win").focused_node(),
+        Some(cmd_text_node)
+    );
+
+    h.type_text("btc-perp");
+    h.step_ms(16.0);
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .editor_text(cmd_text_node)
+            .as_deref(),
+        Some("btc-perp")
+    );
+
+    h.key_down(KeyCode::Enter, Modifiers::default());
+    h.step_ms(16.0);
+    assert!(!h.shell.has_blocking_overlay());
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .editor_text(cmd_text_node)
+            .as_deref(),
+        Some("btc-perp")
+    );
+
+    let clear_btn = {
+        let win = h.headless.window(h.win_id).expect("win");
+        find_node_by_a11y_label(win, cmd_node, "Clear search").expect("clear search btn")
+    };
+    h.click_node(clear_btn);
+    h.step_ms(16.0);
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .editor_text(cmd_text_node)
+            .as_deref(),
+        Some("")
+    );
+
+    h.click_node(cmd_node);
+    h.step_ms(16.0);
+    h.type_text("eth-spot");
+    h.step_ms(16.0);
+    assert_eq!(
+        h.headless.window(h.win_id).expect("win").focused_node(),
+        Some(cmd_text_node)
+    );
+
+    let primary = if cfg!(target_os = "macos") {
+        Modifiers::META
+    } else {
+        Modifiers::CTRL
+    };
+    let ws2_id = h.shell.manager().entries()[1].id.clone();
+    assert!(h.key_down(KeyCode::Digit2, primary));
+    h.step_ms(16.0);
+    assert_eq!(h.shell.manager().active_id(), &ws2_id);
+    assert_eq!(
+        h.headless.window(h.win_id).expect("win").focused_node(),
+        Some(cmd_text_node)
+    );
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .editor_text(cmd_text_node)
+            .as_deref(),
+        Some("eth-spot")
+    );
+
+    h.shell.kytrix_popover_mut().open();
+    h.step_ms(16.0);
+    assert!(h.shell.kytrix_popover().is_open());
+    h.shell.kytrix_popover_mut().close();
+    h.step_ms(160.0);
+    assert_eq!(
+        h.headless.window(h.win_id).expect("win").focused_node(),
+        Some(cmd_text_node)
+    );
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .editor_text(cmd_text_node)
+            .as_deref(),
+        Some("eth-spot")
+    );
+
+    h.shell.workspace_popover_mut().open();
+    h.step_ms(16.0);
+    assert!(h.shell.workspace_popover().is_open());
+    h.shell.workspace_popover_mut().close();
+    h.step_ms(160.0);
+    assert_eq!(
+        h.headless.window(h.win_id).expect("win").focused_node(),
+        Some(cmd_text_node)
+    );
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .editor_text(cmd_text_node)
+            .as_deref(),
+        Some("eth-spot")
+    );
+}
+
+#[test]
+fn titlebar_command_input_survives_background_ws_updater_and_avatar_events() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let cache_dir = TempDir::new().expect("avatar cache");
+    let avatar_store = build_loopback_avatar_store(
+        cache_dir.path().to_path_buf(),
+        SmolStr::new_static("127.0.0.1"),
+    );
+
+    let mut platforms = BTreeMap::new();
+    platforms.insert(
+        SmolStr::new_static(current_platform_key()),
+        ReleasePlatformAsset {
+            url: Url::parse("https://releases.kytrix.xyz/kytrix-0.2.0-setup.exe").expect("url"),
+            format: ReleaseFormat::Nsis,
+        },
+    );
+    let manifest = ReleaseManifest {
+        version: Version::new(0, 2, 0),
+        notes: BTreeMap::new(),
+        pub_date: None,
+        platforms,
+    };
+
+    let mut h = TestHarness::build_with_avatar_store(Some(manifest), fixed, avatar_store);
+    h.resize(1280.0, 800.0);
+
+    let png = encode_solid_png(32, 32, [45, 165, 235, 255]);
+    let srv_cancel = CancellationToken::new();
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    {
+        let rt_h = h.rt.handle().clone();
+        let cancel = srv_cancel.clone();
+        let png = png;
+        h.rt.spawn(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let _ = addr_tx.send(addr);
+            loop {
+                let mut stream = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    res = listener.accept() => match res {
+                        Ok((s, _)) => s,
+                        Err(_) => break,
+                    }
+                };
+                let png = png.clone();
+                rt_h.spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(&png).await;
+                });
+            }
+        });
+    }
+    let srv_addr = addr_rx.recv().expect("srv addr");
+    let avatar_url = format!("http://{srv_addr}/bg-avatar.png");
+
+    let cmd_node = h.shell.titlebar().command_input_node();
+    let cmd_text_node = h.shell.titlebar().command_input_text_node();
+    h.click_node(cmd_node);
+    h.step_ms(16.0);
+    h.type_text("sol-perp");
+    h.step_ms(16.0);
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        assert_eq!(win.focused_node(), Some(cmd_text_node));
+        assert_eq!(win.editor_text(cmd_text_node).as_deref(), Some("sol-perp"));
+    }
+
+    h.shell.services().updater.check_now();
+    h.wait_until(Duration::from_secs(3), |h| {
+        matches!(
+            h.shell.services().updater.phase(),
+            UpdaterPhase::Available(_)
+        )
+    });
+    h.step_ms(16.0);
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        assert!(
+            !win.layout_style(h.shell.titlebar().kytrix_update_dot_node())
+                .expect("dot style")
+                .is_display_none()
+        );
+        assert_eq!(win.focused_node(), Some(cmd_text_node));
+        assert_eq!(win.editor_text(cmd_text_node).as_deref(), Some("sol-perp"));
+    }
+
+    h.kytrix
+        .set_session(AuthSessionState::SignedIn(AccountIdentity {
+            user_id: SmolStr::new_static("user-bg-events"),
+            display_name: SmolStr::new_static("BG Events"),
+            plan: PlanCode::Pro,
+            identities: vec![LinkedIdentity {
+                provider: OAuthProvider::GitHub,
+                display_handle: Some(SmolStr::new_static("bg-gh")),
+                avatar_url: Some(SmolStr::new(&avatar_url)),
+            }],
+        }));
+    h.wait_until(Duration::from_secs(3), |h| {
+        h.shell.avatar_controller().avatar_gen() >= 1
+    });
+
+    let updated_at = UnixMillis::new(1_784_125_800_000).expect("ts");
+    let _ = h.market_ws_tx.send(Arc::from(vec![WsConnectionMetrics {
+        id: SmolStr::new_static("binance:spot"),
+        label: SmolStr::new_static("Binance"),
+        short_label: SmolStr::new_static("BIN"),
+        scope: SmolStr::new_static("spot"),
+        kind: WsMetricKind::ActiveStream,
+        state: WsConnectionState::Connected,
+        rtt_ms: Some(19),
+        updated_at,
+    }]));
+    let _ = h.kytrix_ws_tx.send(Some(WsConnectionMetrics {
+        id: SmolStr::new_static("kytrix:cloud"),
+        label: SmolStr::new_static("Kytrix"),
+        short_label: SmolStr::new_static("KX"),
+        scope: SmolStr::new_static("cloud"),
+        kind: WsMetricKind::ActiveStream,
+        state: WsConnectionState::Connected,
+        rtt_ms: Some(14),
+        updated_at,
+    }));
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+
+    let win = h.headless.window(h.win_id).expect("win");
+    assert_eq!(win.focused_node(), Some(cmd_text_node));
+    assert_eq!(win.editor_text(cmd_text_node).as_deref(), Some("sol-perp"));
+
+    srv_cancel.cancel();
 }

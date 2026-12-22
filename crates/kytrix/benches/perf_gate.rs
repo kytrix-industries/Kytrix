@@ -43,10 +43,16 @@ use jiff::{Timestamp, tz::TimeZone};
 use kytrix::{
     app::{
         ai_runtime::SwappableLocalTranslator,
+        avatar::AvatarController,
         services::{FilePicker, ROUTE_BINANCE, ShellServices},
         shell::ShellApp,
     },
-    chrome::statusbar::{STATUSBAR_HEIGHT, StatusBar, StatusBarSources},
+    chrome::{
+        kytrix_popover::{KytrixPopover, KytrixPopoverInput},
+        statusbar::{STATUSBAR_HEIGHT, StatusBar, StatusBarSources},
+        titlebar::{TITLEBAR_HEIGHT, TitleBar, TitleBarState},
+        workspace_popover::{WorkspacePopover, WorkspacePopoverInput},
+    },
     selector::{prediction::PredictionSelector, trading::TradingSelector},
     updater::{
         controller::UpdaterController,
@@ -56,6 +62,7 @@ use kytrix::{
 use kytrix_model::{
     memory::InMemoryKytrixHub,
     ports::{KytrixAuthService, KytrixDataSource, MarketCalendarSource, MediaStore},
+    session::{AccountIdentity, AuthSessionState, LinkedIdentity, OAuthProvider, PlanCode},
 };
 use market_model::{
     error::{MarketError, VenueLoadState},
@@ -862,6 +869,7 @@ impl BenchShell {
             auth: Arc::clone(&kytrix) as Arc<dyn KytrixAuthService>,
             kytrix_data: Arc::clone(&kytrix) as Arc<dyn KytrixDataSource>,
             media_store: Arc::clone(&kytrix) as Arc<dyn MediaStore>,
+            avatar_store: Arc::clone(&kytrix) as Arc<dyn MediaStore>,
             market_calendar: Arc::clone(&kytrix) as Arc<dyn MarketCalendarSource>,
             downloads,
             updater,
@@ -2017,6 +2025,339 @@ fn main() {
 
     drop(hub);
     drop(hub_rt);
+
+    let mut chrome_headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let chrome_win_id = chrome_headless
+        .create_window(
+            "Kytrix Chrome Perf Gate",
+            LogicalSize::new(px(1280.0), px(800.0)),
+            ui::math::ScaleFactor::ONE,
+        )
+        .expect("chrome win");
+    let mut titlebar = {
+        let win = chrome_headless.window_mut(chrome_win_id).expect("win");
+        let root = win.root();
+        let _ = win.set_layout_style(root, LayoutStyle::default().column().fill());
+        let mut ctx = UiContext::new(win, Arc::clone(&theme));
+        let title_slot = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .height(px(TITLEBAR_HEIGHT))
+                .flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+        drop(ctx);
+        TitleBar::mount(win, title_slot, &theme)
+    };
+    let tb_state_a = TitleBarState {
+        active_workspace_name: SmolStr::new_static("Workspace 1"),
+        active_workspace_index: 0,
+        has_update_indicator: false,
+        is_maximized: false,
+        macos_traffic_light_inset: None,
+        workspaces_open: false,
+        kytrix_open: false,
+    };
+    let tb_state_b = TitleBarState {
+        active_workspace_name: SmolStr::new_static("Workspace 10"),
+        active_workspace_index: 9,
+        has_update_indicator: true,
+        is_maximized: true,
+        macos_traffic_light_inset: None,
+        workspaces_open: true,
+        kytrix_open: true,
+    };
+    {
+        let win = chrome_headless.window_mut(chrome_win_id).expect("win");
+        titlebar.sync(win, &theme, &tb_state_a, &tr);
+    }
+    let _ = chrome_headless.step_window(chrome_win_id, 16.0);
+
+    suite.measure_batched_us("kytrix_titlebar_sync_noop_steady_us", 10, 81, 5.0, || {
+        let win = chrome_headless.window_mut(chrome_win_id).expect("win");
+        titlebar.sync(win, &theme, &tb_state_a, &tr);
+        black_box(titlebar.root_node());
+    });
+
+    let mut tb_toggle = false;
+    suite.measure_batched_us(
+        "kytrix_titlebar_state_patch_inplace_us",
+        10,
+        81,
+        25.0,
+        || {
+            tb_toggle = !tb_toggle;
+            let st = if tb_toggle { &tb_state_b } else { &tb_state_a };
+            let win = chrome_headless.window_mut(chrome_win_id).expect("win");
+            titlebar.sync(win, &theme, st, &tr);
+            black_box(titlebar.root_node());
+        },
+    );
+    {
+        let win = chrome_headless.window_mut(chrome_win_id).expect("win");
+        titlebar.sync(win, &theme, &tb_state_a, &tr);
+    }
+    let _ = chrome_headless.step_window(chrome_win_id, 16.0);
+
+    let mut avatar_ctrl = AvatarController::new();
+    let id_a = AccountIdentity {
+        user_id: SmolStr::new_static("bench-user-a"),
+        display_name: SmolStr::new_static("Bench Trader A"),
+        plan: PlanCode::Free,
+        identities: vec![LinkedIdentity {
+            provider: OAuthProvider::Google,
+            display_handle: Some(SmolStr::new_static("bench-a@kytrix.xyz")),
+            avatar_url: None,
+        }],
+    };
+    let id_b = AccountIdentity {
+        user_id: SmolStr::new_static("bench-user-b"),
+        display_name: SmolStr::new_static("Bench Trader B"),
+        plan: PlanCode::Pro,
+        identities: vec![LinkedIdentity {
+            provider: OAuthProvider::X,
+            display_handle: Some(SmolStr::new_static("@bench_b")),
+            avatar_url: None,
+        }],
+    };
+    let _ = avatar_ctrl.resolve_for_identity(&id_a, 56.0, ui::math::ScaleFactor::ONE);
+    let _ = avatar_ctrl.resolve_for_identity(&id_b, 56.0, ui::math::ScaleFactor::ONE);
+
+    suite.measure_batched_us("kytrix_avatar_l1_cache_hit_us", 10, 201, 2.0, || {
+        let (res_id, img) =
+            avatar_ctrl.resolve_for_identity(&id_a, 56.0, ui::math::ScaleFactor::ONE);
+        black_box((res_id, img));
+    });
+
+    let auth_a = AuthSessionState::SignedIn(id_a.clone());
+    let auth_b = AuthSessionState::SignedIn(id_b.clone());
+    let kx_anchor = Some(titlebar.kytrix_trigger_node());
+    let mut kx_popover = KytrixPopover::new();
+    let kx_rounds = if cfg!(debug_assertions) { 3 } else { 15 };
+    suite.measure_probe_us("kytrix_popover_open_sync_us", 250.0, || {
+        let mut samples = Vec::with_capacity(kx_rounds);
+        for r in 0..kx_rounds {
+            kx_popover.close();
+            {
+                let win = chrome_headless.window_mut(chrome_win_id).expect("win");
+                let _ = kx_popover.sync(
+                    win,
+                    &theme,
+                    KytrixPopoverInput {
+                        anchor: kx_anchor,
+                        auth_state: &auth_a,
+                        entitlements: None,
+                        avatar: &mut avatar_ctrl,
+                        pkg_version: "0.0.3",
+                        has_actionable_update: false,
+                        update_version_label: None,
+                        tr: &tr,
+                        animate_enter: true,
+                    },
+                );
+            }
+            for _ in 0..16 {
+                let _ = chrome_headless.step_window(chrome_win_id, 20.0);
+            }
+            let t0 = Instant::now();
+            kx_popover.open();
+            let dirty = {
+                let win = chrome_headless.window_mut(chrome_win_id).expect("win");
+                kx_popover.sync(
+                    win,
+                    &theme,
+                    KytrixPopoverInput {
+                        anchor: kx_anchor,
+                        auth_state: &auth_a,
+                        entitlements: None,
+                        avatar: &mut avatar_ctrl,
+                        pkg_version: "0.0.3",
+                        has_actionable_update: false,
+                        update_version_label: None,
+                        tr: &tr,
+                        animate_enter: true,
+                    },
+                )
+            };
+            let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+            black_box(dirty);
+            if r >= 2 || kx_rounds <= 3 {
+                samples.push(elapsed_us);
+            }
+        }
+        kx_popover.close();
+        {
+            let win = chrome_headless.window_mut(chrome_win_id).expect("win");
+            let _ = kx_popover.sync(
+                win,
+                &theme,
+                KytrixPopoverInput {
+                    anchor: kx_anchor,
+                    auth_state: &auth_a,
+                    entitlements: None,
+                    avatar: &mut avatar_ctrl,
+                    pkg_version: "0.0.3",
+                    has_actionable_update: false,
+                    update_version_label: None,
+                    tr: &tr,
+                    animate_enter: true,
+                },
+            );
+        }
+        for _ in 0..16 {
+            let _ = chrome_headless.step_window(chrome_win_id, 20.0);
+        }
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    });
+
+    kx_popover.open();
+    {
+        let win = chrome_headless.window_mut(chrome_win_id).expect("win");
+        let _ = kx_popover.sync(
+            win,
+            &theme,
+            KytrixPopoverInput {
+                anchor: kx_anchor,
+                auth_state: &auth_a,
+                entitlements: None,
+                avatar: &mut avatar_ctrl,
+                pkg_version: "0.0.3",
+                has_actionable_update: false,
+                update_version_label: None,
+                tr: &tr,
+                animate_enter: false,
+            },
+        );
+    }
+    let mut kx_patch_toggle = false;
+    suite.measure_batched_us("kytrix_popover_inplace_patch_us", 10, 81, 25.0, || {
+        kx_patch_toggle = !kx_patch_toggle;
+        let win = chrome_headless.window_mut(chrome_win_id).expect("win");
+        let dirty = kx_popover.sync(
+            win,
+            &theme,
+            KytrixPopoverInput {
+                anchor: kx_anchor,
+                auth_state: if kx_patch_toggle { &auth_b } else { &auth_a },
+                entitlements: None,
+                avatar: &mut avatar_ctrl,
+                pkg_version: "0.0.3",
+                has_actionable_update: kx_patch_toggle,
+                update_version_label: kx_patch_toggle.then_some("0.2.0"),
+                tr: &tr,
+                animate_enter: false,
+            },
+        );
+        black_box(dirty);
+    });
+    kx_popover.close();
+    {
+        let win = chrome_headless.window_mut(chrome_win_id).expect("win");
+        let _ = kx_popover.sync(
+            win,
+            &theme,
+            KytrixPopoverInput {
+                anchor: kx_anchor,
+                auth_state: &auth_a,
+                entitlements: None,
+                avatar: &mut avatar_ctrl,
+                pkg_version: "0.0.3",
+                has_actionable_update: false,
+                update_version_label: None,
+                tr: &tr,
+                animate_enter: false,
+            },
+        );
+    }
+    for _ in 0..16 {
+        let _ = chrome_headless.step_window(chrome_win_id, 20.0);
+    }
+
+    let entries_12: Vec<WorkspaceEntry> = (1..=12)
+        .map(|i| WorkspaceEntry {
+            id: WorkspaceId::new(format_smolstr!("ws-bench-{i}")),
+            name: format_smolstr!("Workspace {i}"),
+            layout: WorkspaceLayout::Pane {
+                pane: PaneSpec::empty(),
+            },
+        })
+        .collect();
+    let ws_anchor = titlebar.workspace_trigger_node();
+    let ws_viewport = LogicalSize::new(px(1280.0), px(800.0));
+    let mut ws_popover = WorkspacePopover::mount();
+    let ws_rounds = if cfg!(debug_assertions) { 3 } else { 15 };
+    suite.measure_probe_us("kytrix_workspace_popover_12_open_sync_us", 300.0, || {
+        let mut samples = Vec::with_capacity(ws_rounds);
+        for r in 0..ws_rounds {
+            ws_popover.close();
+            {
+                let win = chrome_headless.window_mut(chrome_win_id).expect("win");
+                ws_popover.sync(
+                    win,
+                    &theme,
+                    WorkspacePopoverInput {
+                        viewport: ws_viewport,
+                        anchor: ws_anchor,
+                        entries: &entries_12,
+                        active_id: Some(&entries_12[0].id),
+                        tr: &tr,
+                    },
+                );
+            }
+            for _ in 0..16 {
+                let _ = chrome_headless.step_window(chrome_win_id, 20.0);
+            }
+            let t0 = Instant::now();
+            ws_popover.open();
+            {
+                let win = chrome_headless.window_mut(chrome_win_id).expect("win");
+                ws_popover.sync(
+                    win,
+                    &theme,
+                    WorkspacePopoverInput {
+                        viewport: ws_viewport,
+                        anchor: ws_anchor,
+                        entries: &entries_12,
+                        active_id: Some(&entries_12[0].id),
+                        tr: &tr,
+                    },
+                );
+            }
+            let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+            black_box(ws_popover.active_card_node());
+            if r >= 2 || ws_rounds <= 3 {
+                samples.push(elapsed_us);
+            }
+        }
+        ws_popover.close();
+        {
+            let win = chrome_headless.window_mut(chrome_win_id).expect("win");
+            ws_popover.sync(
+                win,
+                &theme,
+                WorkspacePopoverInput {
+                    viewport: ws_viewport,
+                    anchor: ws_anchor,
+                    entries: &entries_12,
+                    active_id: Some(&entries_12[0].id),
+                    tr: &tr,
+                },
+            );
+        }
+        for _ in 0..16 {
+            let _ = chrome_headless.step_window(chrome_win_id, 20.0);
+        }
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    });
+
+    drop(ws_popover);
+    drop(kx_popover);
+    drop(titlebar);
+    drop(chrome_headless);
 
     let _ = Arc::new(Theme::dark());
     let _ = AtomicBool::new(false);

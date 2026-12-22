@@ -2,14 +2,14 @@
 
 ## 1. Desktop Application Shell (`crates/kytrix`)
 
-The desktop shell sits directly on `SurfaceRole::Canvas` (hardware clear color resolved via `Theme::resolved_canvas_color(window.frosted_backdrop_active())`: `canvas_frosted` `#16161A @ 0.64` over OS behind-window blur, or opaque `canvas` `#16161A` fallback) with transparent `TitleBar` (`40px`) and `StatusBar` (`24px`) bars (`VisualStyle::default()`, zero fill, blur, or hairline border):
+The desktop shell sits directly on `SurfaceRole::Canvas` (hardware clear color resolved via `Theme::resolved_canvas_color(window.frosted_backdrop_active())`: `canvas_frosted` `#16161A @ 0.64` over OS behind-window blur, or opaque `canvas` `#16161A` fallback) with transparent `TitleBar` (`36px`) and `StatusBar` (`24px`) bars (`VisualStyle::default()`, zero fill, blur, or hairline border):
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
-│ TitleBar  (40px, transparent, Md=32px left trigger, center drag, 4x right)│
+│ TitleBar  (36px, transparent, centered [Ws|Search|Kytrix], 3x win btns) │
 ├─────────────────────────────────────────────────────────────────────────┤
 │                        ┌───────────────────┐                            │
-│                        │ ToastHost (<= 3)  │ (top = 48px, 320px wide)   │
+│                        │ ToastHost (<= 3)  │ (top = 44px, 320px wide)   │
 │                        └───────────────────┘                            │
 │   Workspace Split Tree (GlassPanel panes, 4px radius, borderless)       │
 │                                                                         │
@@ -18,16 +18,25 @@ The desktop shell sits directly on `SurfaceRole::Canvas` (hardware clear color r
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-### 1.1 `TitleBar` (`40px`)
+### 1.1 `TitleBar` (`36px`), `WorkspacePopover` & `KytrixPopover`
 
 - **Surface**: Transparent `VisualStyle::default()` directly over `Canvas` (`SurfaceRole::ShellBar` deleted).
-- **Height & Insets**: `theme.chrome.titlebar` (`40px`), `TITLEBAR_INSET_X_PX = 4px` (aligned with `WORKSPACE_INSET_X_PX = 4px`).
-- **Left Cluster**: Single `ControlSize::Md` (`32px` height, `TITLEBAR_TRIGGER_HEIGHT = 32.0`) `workspace_trigger` for Workspaces (`Popover`). No venue trigger lives in `TitleBar`.
-- **Center Drag Spacer**: Single continuous `center_drag_spacer` (`flex_grow(1.0)`) bridging the left and right clusters (`drag_nodes()` returns `vec![self.center_drag_spacer]`).
-- **Right Cluster**: Optional compact `update_badge` (`ControlSize::Xs` `24px`, `ModalShell`) plus settings and window controls:
-  - `IconName::Settings` resolves to Phosphor `"gear"`.
-  - On non-macOS (`!macos_insets`): Settings, Minimize, Maximize/Restore, and Close form **4 equidistant `38×40px` `ButtonStyle::TintOnly` buttons** (`IconSize::Xs` = `12px`, `gap: 0px`, `38px` center-to-center spacing, no vertical divider between Settings and Minimize; Settings tints `palette.accent` when the Settings modal is open).
-  - On macOS (`macos_insets == true`): native traffic lights replace window buttons while Settings remains `ControlSize::Xs` (`24×24px`) `ButtonStyle::TintOnly` (`gear`), vertically centered with `4px` right inset.
+- **Height & Insets**: `theme.chrome.titlebar` (`36px`, `TITLEBAR_HEIGHT = 36.0`), `TITLEBAR_INSET_X_PX = 4px` (aligned with `WORKSPACE_INSET_X_PX = 4px`).
+- **Symmetric Side-Wing Flexbox**:
+  - **`left_wing`**: `flex_grow(1.0)`, `flex_basis(0px)`, `min_width(left_safe)` (`4px` Win/Linux; `max(inset, 72px)` macOS) containing `left_drag_spacer`.
+  - **`center_cluster`**: `row`, `align_center`, `gap(4px)` (`TITLEBAR_CENTER_GAP_PX = 4.0`), dead-centered (`<= 0.5px` tolerance), hosting 3 `ControlSize::Sm` (`28px`, `TITLEBAR_TRIGGER_HEIGHT = 28.0`) items:
+    1. **`workspace_trigger`**: Ghost `VisualStyle::default().with_radius(theme.radius.base)` (`accent_soft` when open), `max_width: 160px` (`TITLEBAR_WORKSPACE_MAX_WIDTH = 160.0`), `16px` icon via `workspace_icon_for_index` (`NumberSquareOneFill..NumberSquareNineFill` for workspaces `1..9`, `BlueprintFill` for `10+`; `palette.text_secondary` rest / `palette.accent` open), ellipsized label, `12px` chevron. Opens `WorkspacePopover` (`264px`, `PopupSide::Bottom`, `PopupAlign::Start`), which displays `NumberSquareOneFill..NineFill` (`palette.accent` active / `palette.text_muted` inactive) for rows `1..9` and a `16×16px` empty spacer for rows `10+` so workspace names align vertically.
+    2. **`command_input`**: `SearchInput` (`ControlSize::Sm` `28px`, `360px` target width `TITLEBAR_COMMAND_INPUT_WIDTH = 360.0`, `min_width: 160px`), placeholder `shell.command_input.placeholder`, focusable/clearable, Enter no-op.
+    3. **`kytrix_trigger`**: Ghost compact button hosting `16×16px` `BrandAsset::SymbolSmall` inside a relative container with a zero-displacement `6×6px` `palette.success` `radius.pill` update dot when `UpdaterPhase::has_actionable_update()` is `true`, plus `12px` chevron. Opens `KytrixPopover` (`264px`, `PopupSide::Bottom`, `PopupAlign::End`, `padding: sp.sm 8px`).
+  - **`right_wing`**: `flex_grow(1.0)`, `flex_basis(0px)`, `min_width(right_safe)` containing `right_drag_spacer` and `win_controls`:
+    - On non-macOS (`!macos_insets`): Minimize, Maximize/Restore, and Close form **3 equidistant `38×36px` `ButtonStyle::TintOnly` buttons** (`IconSize::Xs` = `12px`, `gap: 0px`).
+    - On macOS (`macos_insets == true`): native traffic lights replace window buttons (`win_controls` hidden).
+  - `drag_nodes()` returns `[left_drag_spacer, right_drag_spacer]`; `compute_drag_rects` filters out zero-area rectangles.
+- **`KytrixPopover` (`264px`, `PopupAlign::End`)**:
+  - **Top `SectionCard` (centered column)**:
+    - **Signed-in**: `56px` borderless circular avatar (`radius.pill`, resolved via shared `AvatarController` + `AvatarMediaStore` with DiceBear `GAZE` fallback seeded by `display_name_or_id`) -> plan `Badge` (`Free = BadgeTone::Success`, `Plus = BadgeTone::Info`, `Pro = BadgeTone::Accent`) -> `display_name` -> single row for `primary_identity()` (`identities[0]`): `16px` monochrome `IconName::Brand*` + `display_handle`. Clicking closes the popover and opens `SettingsModal(SettingsPageId::Account)`.
+    - **Signed-out / `Invalidated` / `RefreshOutcomeUnknown`**: user silhouette + prompt + Primary `Sign in` button (`shell.kytrix_menu.sign_in`); clicking closes the popover and launches shared `BrowserLoginFlow` (`SignInWaiting` modal) directly without opening `SettingsModal`.
+  - **Bottom action bar**: Left `Button::icon(IconName::GearSix, ...)` (`ControlSize::Xs`, `ButtonTone::Ghost`, `window.settings` tooltip -> opens `SettingsModal`); right plain `v{pkg_version}` text when `!has_actionable_update()`, or green `Button::new(tr.format("shell.updater.new_version_button", ...))` (`ButtonTone::Success`, `ControlSize::Xs`) -> opens `UpdaterDialog`.
 
 ### 1.2 `StatusBar` (`24px`) & `ConnectionCenter`
 
@@ -67,7 +76,7 @@ The desktop shell sits directly on `SurfaceRole::Canvas` (hardware clear color r
 
 ### 1.3 `ToastHost`
 
-- Mounted inside `OverlayPortal` at `OverlayLayer::Toast` via a full-width, pointer-transparent wrapper anchored at `top = theme.chrome.titlebar + theme.spacing.sm` (`40 + 8 = 48px`), horizontally centered (`align_center()`), containing a `320px`-wide `column_reverse()` stack (newest toast at top, pushing older toasts downward).
+- Mounted inside `OverlayPortal` at `OverlayLayer::Toast` via a full-width, pointer-transparent wrapper anchored at `top = theme.chrome.titlebar + theme.spacing.sm` (`36 + 8 = 44px`), horizontally centered (`align_center()`), containing a `320px`-wide `column_reverse()` stack (newest toast at top, pushing older toasts downward).
 - Displays at most **3** concurrent `ToastItem` cards (borderless `GlassFloating` `radius.base 4px`, `shadow_floating`, with `3px` `radius.pill` left accent bar, non-focus-stealing, auto-dismiss + manual close `X`), sliding in/out via `OverlayDirection::FromTop`.
 
 ---
@@ -144,5 +153,5 @@ When non-floating siblings must overlap inside a single clipped pane or chart ca
    - `crates/ui/assets/phosphor-icons/assets/regular/*.svg` (all standard UI icons)
    - `crates/ui/assets/phosphor-icons/assets/fill/*.svg` (filled active/pinned icon states such as `StarFill`)
    - `crates/ui/assets/chart/*.svg` (chart series style glyphs)
-   - `crates/ui/assets/branding/*.svg` (exchange/venue marks following `.agents/skills/venue-branding-svg/SKILL.md`)
+   - `crates/ui/assets/branding/*.svg` (6 exchange/venue marks + 6 OAuth channel marks `google`, `github`, `microsoft`, `telegram`, `discord`, `x`, following `.agents/skills/venue-branding-svg/SKILL.md`)
 3. **App Brand Marks Exception**: Only `crates/kytrix/src/brand.rs` may include top-level `assets/branding/kytrix_*.svg` (via `../../../assets/branding/kytrix_*.svg`) directly for the desktop window/brand logo (`crates/ui/assets/branding/` holds only venue marks). Zero other `.svg` `include_str!` / `include_bytes!` calls are permitted anywhere in the workspace (`cargo xtask audit` enforces this).

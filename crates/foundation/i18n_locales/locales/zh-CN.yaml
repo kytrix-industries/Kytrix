@@ -2540,6 +2540,11 @@ prediction_selector:
   translating: 翻译中…
 
 shell:
+  command_input:
+    placeholder: 搜索或输入命令...
+  kytrix_menu:
+    title: Kytrix 菜单
+    sign_in: 登录
   market_hours:
     title: 全球市场
     group_americas: 美洲
@@ -2715,6 +2720,7 @@ shell:
     translate_events: 翻译
     translating_events: 翻译中...
   updater:
+    new_version_button: "有新版本：v%{version}"
     update_now: 下载并更新
     install_now: 安装并重启
     installing: 正在安装更新…

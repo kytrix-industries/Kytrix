@@ -20,14 +20,14 @@ use ui::{
     interaction::{EventPhase, PopupAlign, PopupPlacement, PopupSide, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
-        icon::IconName,
+        icon::{Icon, IconName},
         interactive::{attach_row_motion, wire_click_handler},
         surface::Separator,
     },
-    math::{LogicalEdges, LogicalSize, px},
+    math::{LogicalEdges, LogicalSize, clamp_f32, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
-    theme::{ControlSize, SurfaceRole, TextRole, Theme, ThemeConfig},
+    theme::{ControlSize, IconSize, SurfaceRole, TextRole, Theme, ThemeConfig},
     tree::{FocusPolicy, NodeId},
 };
 use widget::{
@@ -35,7 +35,7 @@ use widget::{
     status::clear_children,
 };
 
-use crate::chrome::titlebar::TITLEBAR_INSET_X_PX;
+use crate::chrome::titlebar::{TITLEBAR_INSET_X_PX, workspace_icon_for_index};
 
 pub const WORKSPACE_POPOVER_WIDTH: f32 = 264.0;
 
@@ -806,34 +806,20 @@ fn mount_workspace_row(
             .push(InternalEvent::Switch(sw_id.clone()));
     });
 
-    let badge_text = if idx < 9 {
-        format_smolstr!("{}", idx + 1)
+    if idx < 9 {
+        Icon::new(workspace_icon_for_index(idx))
+            .size(IconSize::Sm.px())
+            .color(if is_active { p.accent } else { p.text_muted })
+            .mount(ctx, select_area);
     } else {
-        SmolStr::new_static("•")
-    };
-    let (badge_bg, badge_fg) = if is_active {
-        (p.accent, p.on_accent)
-    } else {
-        (p.section_card, p.text_muted)
-    };
-    let idx_badge = ctx.mount_box(
-        select_area,
-        LayoutStyle::default()
-            .size(px(18.0), px(18.0))
-            .align_center()
-            .justify_center()
-            .flex_shrink(0.0),
-        VisualStyle::default()
-            .with_background(badge_bg)
-            .with_radius(theme.radius.base),
-    );
-    ctx.mount_text(
-        idx_badge,
-        badge_text,
-        TextRole::NumericCompact,
-        badge_fg,
-        LayoutStyle::default(),
-    );
+        ctx.mount_box(
+            select_area,
+            LayoutStyle::default()
+                .size(IconSize::Sm.px(), IconSize::Sm.px())
+                .flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+    }
 
     let name_style = theme
         .text_style(
@@ -898,6 +884,6 @@ fn compute_scroll_height(entry_count: usize, viewport_height: f32) -> Option<f32
     }
     let natural_h = entry_count as f32 * WORKSPACE_ROW_HEIGHT
         + (entry_count.saturating_sub(1)) as f32 * WORKSPACE_ROW_GAP;
-    let max_h = (viewport_height - 190.0).clamp(96.0, MAX_LIST_VIEWPORT_HEIGHT);
+    let max_h = clamp_f32(viewport_height - 190.0, 96.0, MAX_LIST_VIEWPORT_HEIGHT);
     (natural_h > max_h).then_some(max_h)
 }

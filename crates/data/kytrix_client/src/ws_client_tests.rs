@@ -151,6 +151,7 @@ fn sample_session_state(
             identities: vec![wire::LinkedIdentity {
                 provider: wire::OAuthProvider::Google,
                 display_handle: Some("alice@gmail.com".to_owned()),
+                avatar_url: Some("https://lh3.googleusercontent.com/a/alice".to_owned()),
             }],
         },
         features: wire::PlanFeatures {
@@ -267,6 +268,9 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
                 vec![LinkedIdentity {
                     provider: OAuthProvider::Google,
                     display_handle: Some(SmolStr::new_static("alice@gmail.com")),
+                    avatar_url: Some(SmolStr::new_static(
+                        "https://lh3.googleusercontent.com/a/alice",
+                    )),
                 }]
             );
         } else {

@@ -405,6 +405,7 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
             ("Ghost", ButtonTone::Ghost, None),
             ("Buy", ButtonTone::Buy, Some(IconName::ArrowUp)),
             ("Sell", ButtonTone::Sell, Some(IconName::ArrowDown)),
+            ("Success", ButtonTone::Success, Some(IconName::CheckCircle)),
             ("Danger", ButtonTone::Danger, Some(IconName::AlertTriangle)),
         ] {
             let mut b = Button::new(lbl).tone(tone).size(ControlSize::Xs);
@@ -452,6 +453,11 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
             ("Tint Primary", ButtonTone::Primary, Some(IconName::Star)),
             ("Tint Buy", ButtonTone::Buy, Some(IconName::ArrowUp)),
             ("Tint Sell", ButtonTone::Sell, Some(IconName::ArrowDown)),
+            (
+                "Tint Success",
+                ButtonTone::Success,
+                Some(IconName::CheckCircle),
+            ),
             ("Tint Danger", ButtonTone::Danger, Some(IconName::Trash)),
         ] {
             let mut b = Button::new(lbl)
@@ -1603,7 +1609,7 @@ fn open_export_overlays(window: &mut Window, theme: &Arc<Theme>, state: &mut Sho
     state.toast.push(
         window,
         ToastItem::new(ToastTone::Info, "ToastHost Stack (Max 3)")
-            .detail("Anchored top-center below TitleBar 40px."),
+            .detail("Anchored top-center below TitleBar 36px."),
         theme,
     );
 

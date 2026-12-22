@@ -297,10 +297,12 @@ fn arb_linked_account_meta() -> impl Strategy<Value = LinkedAccountMeta> {
             Just("x"),
         ],
         proptest::option::of("[a-z0-9_@.-]{1,24}".prop_map(SmolStr::new)),
+        proptest::option::of("https://example\\.com/[a-z0-9]{1,12}\\.png".prop_map(SmolStr::new)),
     )
-        .prop_map(|(provider, display_handle)| LinkedAccountMeta {
+        .prop_map(|(provider, display_handle, avatar_url)| LinkedAccountMeta {
             provider: SmolStr::new_static(provider),
             display_handle,
+            avatar_url,
         })
 }
 
@@ -483,7 +485,6 @@ fn arb_app_config() -> impl Strategy<Value = AppConfig> {
         arb_locale(),
         arb_data_time_zone(),
         proptest::option::of(arb_account_meta()),
-        proptest::option::of("[a-zA-Z0-9_-]{1,20}"),
         arb_network_settings(),
         arb_venue_settings(),
         arb_translation_settings(),
@@ -497,7 +498,6 @@ fn arb_app_config() -> impl Strategy<Value = AppConfig> {
                 locale,
                 data_time_zone,
                 account,
-                avatar,
                 network,
                 venues,
                 translation,
@@ -509,7 +509,6 @@ fn arb_app_config() -> impl Strategy<Value = AppConfig> {
                 locale,
                 data_time_zone,
                 account,
-                avatar,
                 network,
                 venues,
                 translation,
@@ -714,10 +713,14 @@ fn schema_time_zone_and_enum_variants_roundtrip() {
             LinkedAccountMeta {
                 provider: SmolStr::new_static("google"),
                 display_handle: Some(SmolStr::new_static("alice@example.com")),
+                avatar_url: Some(SmolStr::new_static(
+                    "https://lh3.googleusercontent.com/a/alice",
+                )),
             },
             LinkedAccountMeta {
                 provider: SmolStr::new_static("github"),
                 display_handle: None,
+                avatar_url: None,
             },
         ],
     };
@@ -726,6 +729,10 @@ fn schema_time_zone_and_enum_variants_roundtrip() {
         serde_json::from_str::<AccountMeta>(&account_json).unwrap(),
         account
     );
+    let legacy_linked_meta: LinkedAccountMeta =
+        serde_json::from_str(r#"{"provider":"google","display_handle":"alice@example.com"}"#)
+            .unwrap();
+    assert_eq!(legacy_linked_meta.avatar_url, None);
     let account_minimal: AccountMeta =
         serde_json::from_str(r#"{"user_id":"u-2","display_name":"Bob","plan":"free"}"#).unwrap();
     assert!(account_minimal.identities.is_empty());
@@ -893,7 +900,6 @@ fn schema_time_zone_and_enum_variants_roundtrip() {
         locale: Locale::ZhCn,
         data_time_zone: tz_pos,
         account: Some(account),
-        avatar: Some("seed-42".to_owned()),
         network: NetworkSettings::default(),
         venues: VenueSettings {
             binance_spot_http: BinanceSpotHttpOrigin::Api2,
@@ -1360,13 +1366,13 @@ fn debounced_json_store_coalesce_flush_shutdown_drop_and_errors() {
         );
 
         let mut step3 = step2.clone();
-        step3.avatar = Some("flushed".to_owned());
+        step3.reduce_motion = true;
         store.schedule(step3.clone()).unwrap();
         store.flush().await.unwrap();
         assert_eq!(load_or_recover::<AppConfig>(&path).unwrap().0, step3);
 
         let mut step4 = step3.clone();
-        step4.avatar = Some("final-shutdown".to_owned());
+        step4.locale = Locale::En;
         store.schedule(step4.clone()).unwrap();
         store.shutdown().await.unwrap();
         assert_eq!(load_or_recover::<AppConfig>(&path).unwrap().0, step4);
@@ -1401,7 +1407,7 @@ fn debounced_json_store_coalesce_flush_shutdown_drop_and_errors() {
             &handle,
         );
         let mut drop_next = initial;
-        drop_next.avatar = Some("saved-on-drop".to_owned());
+        drop_next.reduce_motion = true;
         drop_store.schedule(drop_next.clone()).unwrap();
         drop(drop_store);
         for _ in 0..50 {

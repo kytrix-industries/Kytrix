@@ -175,9 +175,15 @@ pub fn decode_session_state(
         {
             return Err(protocol_err("invalid session linked handle"));
         }
+        if let Some(url) = &linked.avatar_url
+            && !validate_http_or_https_url(url)
+        {
+            return Err(protocol_err("invalid session linked avatar url"));
+        }
         identities.push(LinkedIdentity {
             provider: decode_oauth_provider(linked.provider),
             display_handle: linked.display_handle.map(SmolStr::new),
+            avatar_url: linked.avatar_url.map(SmolStr::new),
         });
     }
 

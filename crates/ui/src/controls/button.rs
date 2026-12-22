@@ -36,6 +36,7 @@ pub enum ButtonTone {
     Ghost,
     Buy,
     Sell,
+    Success,
     Danger,
 }
 
@@ -98,6 +99,10 @@ impl ButtonTintColors {
         Self::solid(theme.palette.market_down)
     }
 
+    pub fn success(theme: &Theme) -> Self {
+        Self::solid(theme.palette.success)
+    }
+
     pub fn solid(color: Color) -> Self {
         Self {
             rest: color,
@@ -151,6 +156,7 @@ fn resolve_tint_colors(
         ButtonTone::Danger => ButtonTintColors::danger(theme),
         ButtonTone::Buy => ButtonTintColors::buy(theme),
         ButtonTone::Sell => ButtonTintColors::sell(theme),
+        ButtonTone::Success => ButtonTintColors::success(theme),
         ButtonTone::Default | ButtonTone::Ghost => ButtonTintColors::neutral(theme),
     }
 }
@@ -164,6 +170,7 @@ fn resolve_visual(theme: &Theme, tone: ButtonTone, active: bool) -> (VisualStyle
         ButtonTone::Ghost => (bg_vis(Color::TRANSPARENT, r), p.text_secondary),
         ButtonTone::Buy => (bg_vis(p.market_up_soft, r), p.market_up),
         ButtonTone::Sell => (bg_vis(p.market_down_soft, r), p.market_down),
+        ButtonTone::Success => (bg_vis(p.success_soft, r), p.success),
         ButtonTone::Danger => (bg_vis(p.danger_soft, r), p.danger),
     }
 }
@@ -206,7 +213,7 @@ fn button_text_style(
     let mut ts = theme.text_style(size.text_role(), fg);
     if matches!(
         tone,
-        ButtonTone::Primary | ButtonTone::Buy | ButtonTone::Sell
+        ButtonTone::Primary | ButtonTone::Buy | ButtonTone::Sell | ButtonTone::Success
     ) {
         ts.font_weight = 600;
     }

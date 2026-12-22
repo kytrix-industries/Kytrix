@@ -1,11 +1,12 @@
 use std::{
     collections::BTreeMap,
+    path::PathBuf,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
 use data_core::{
-    download::{DownloadManager, ReleaseFormat, ReleaseManifest, ReleasePlatformAsset},
+    download::{DownloadId, DownloadManager, ReleaseFormat, ReleaseManifest, ReleasePlatformAsset},
     time::UnixMillis,
     ws_metrics::{WsConnectionMetrics, WsConnectionState, WsMetricKind},
 };
@@ -24,7 +25,7 @@ use ui::{
 use url::Url;
 use widget::headless::assertions::dom_nodes;
 
-use crate::harness::{TestHarness, is_descendant};
+use crate::harness::{TestHarness, assert_color_close, is_descendant};
 
 #[test]
 fn shell_three_zone_mount_recovery_and_shortcuts() {
@@ -100,10 +101,81 @@ fn updater_lifecycle_and_statusbar_ws_telemetry() {
             UpdaterPhase::Available(_)
         )
     });
-    assert!(h.shell.services().updater.phase().shows_titlebar_badge());
+    assert!(h.shell.services().updater.phase().has_actionable_update());
+    assert!(!UpdaterPhase::Idle.has_actionable_update());
+    assert!(!UpdaterPhase::Checking.has_actionable_update());
+    assert!(!UpdaterPhase::UpToDate.has_actionable_update());
+    assert!(!UpdaterPhase::Installing(manifest.clone()).has_actionable_update());
+    assert!(
+        !UpdaterPhase::Failed {
+            manifest: None,
+            reason: SmolStr::new_static("network error"),
+        }
+        .has_actionable_update()
+    );
+    assert!(
+        UpdaterPhase::Failed {
+            manifest: Some(manifest.clone()),
+            reason: SmolStr::new_static("download failed"),
+        }
+        .has_actionable_update()
+    );
+    assert!(
+        UpdaterPhase::ReadyToInstall {
+            manifest: manifest.clone(),
+            staged_path: PathBuf::from("staged.bin"),
+        }
+        .has_actionable_update()
+    );
+    assert!(
+        UpdaterPhase::Downloading {
+            manifest: manifest.clone(),
+            task_id: DownloadId::new_v4(),
+            staged_path: PathBuf::from("staged.bin"),
+            percent: Some(10),
+            speed_mb_s: 1.0,
+            paused: false,
+            pausing: false,
+        }
+        .has_actionable_update()
+    );
 
-    h.shell.updater_dialog_mut().open();
     h.step_ms(16.0);
+    let upd_theme = h.shell.host().current_theme(h.headless.reactive());
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        let dot = h.shell.titlebar().kytrix_update_dot_node();
+        assert!(
+            !win.layout_style(dot).expect("dot style").is_display_none(),
+            "Kytrix trigger green dot must be visible on actionable update"
+        );
+        assert_color_close(
+            win.visual_style(dot).expect("dot vis").background,
+            upd_theme.palette.success,
+        );
+    }
+
+    h.click_node(h.shell.titlebar().kytrix_trigger_node());
+    h.step_ms(16.0);
+    h.step_ms(160.0);
+    assert!(h.shell.kytrix_popover().is_open());
+    let update_btn = h
+        .shell
+        .kytrix_popover()
+        .update_button_node()
+        .expect("popover green update button");
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        assert_color_close(
+            win.visual_style(update_btn)
+                .expect("update btn vis")
+                .background,
+            upd_theme.palette.success_soft,
+        );
+    }
+    h.click_node(update_btn);
+    h.step_ms(16.0);
+    assert!(!h.shell.kytrix_popover().is_open());
     assert!(h.shell.updater_dialog().is_open());
 
     h.shell.services().updater.start_download(manifest);

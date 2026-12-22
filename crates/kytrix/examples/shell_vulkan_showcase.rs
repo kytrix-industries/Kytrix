@@ -655,10 +655,12 @@ fn main() {
             LinkedIdentity {
                 provider: OAuthProvider::Google,
                 display_handle: Some(SmolStr::new_static("desk@kytrix.xyz")),
+                avatar_url: None,
             },
             LinkedIdentity {
                 provider: OAuthProvider::X,
                 display_handle: Some(SmolStr::new_static("@kytrix_desk")),
+                avatar_url: None,
             },
         ],
     }));
@@ -779,6 +781,7 @@ fn main() {
         auth: Arc::clone(&kytrix) as Arc<dyn KytrixAuthService>,
         kytrix_data: Arc::clone(&kytrix) as Arc<dyn KytrixDataSource>,
         media_store: Arc::clone(&kytrix) as Arc<dyn MediaStore>,
+        avatar_store: Arc::clone(&kytrix) as Arc<dyn MediaStore>,
         market_calendar: Arc::clone(&kytrix) as Arc<dyn MarketCalendarSource>,
         downloads,
         updater,

@@ -38,7 +38,10 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use i18n::locale::Locale;
 use jiff::Timestamp;
-use kytrix::app::services::{ROUTE_BINANCE, ROUTE_OKX, build_proxy_table};
+use kytrix::app::{
+    avatar::{AVATAR_RESOURCE_ID_BASE, AvatarController},
+    services::{ROUTE_BINANCE, ROUTE_OKX, build_proxy_table},
+};
 use kytrix_client::{
     auth::service::AuthClient,
     endpoints::{KytrixEndpoints, ROUTE_KEY_ACCOUNT, ROUTE_KEY_KYTRIX},
@@ -54,8 +57,9 @@ use kytrix_client::{
 };
 use kytrix_model::{
     domains::NewsEvent,
-    ports::{KytrixAuthService, KytrixDataSource},
-    session::{OAuthProvider, PlanCode},
+    error::KytrixError,
+    ports::{KytrixAuthService, KytrixDataSource, MediaStore},
+    session::{AccountIdentity, AuthSessionState, LinkedIdentity, OAuthProvider, PlanCode},
 };
 use longbridge_proto::{control::Command as ControlCommand, quote::Command as QuoteCommand};
 use market_model::{
@@ -124,8 +128,8 @@ use yawc::frame::{Frame, OpCode};
 use zeroize::Zeroizing;
 
 use crate::harness::{
-    TestHarness, find_node_by_a11y_label, find_visible_button_by_text, make_listing, perp_caps,
-    spot_caps,
+    TestHarness, build_loopback_avatar_store, encode_solid_png, find_node_by_a11y_label,
+    find_visible_button_by_text, make_listing, perp_caps, spot_caps,
 };
 
 fn ws_metric(
@@ -828,27 +832,41 @@ fn kytrix_titlebar_zero_venues_trigger_and_single_continuous_drag_spacer() {
     let drag_nodes = h.shell.titlebar().drag_nodes();
     assert_eq!(
         drag_nodes.len(),
-        1,
-        "TitleBar must expose exactly 1 continuous center drag_spacer"
+        2,
+        "TitleBar must expose 2 symmetric drag spacers (left_drag_spacer, right_drag_spacer)"
     );
 
     let win = h.headless.window(h.win_id).expect("win");
     let tb_content = win.children(tb_root)[0];
     let zones = win.children(tb_content);
     assert_eq!(zones.len(), 3);
-    assert_eq!(zones[1], drag_nodes[0]);
-    assert_eq!(win.children(zones[0]).len(), 1);
+    assert_eq!(zones[1], h.shell.titlebar().center_cluster_node());
+    assert_eq!(win.children(zones[0]).len(), 2);
+    assert_eq!(win.children(zones[0])[1], drag_nodes[0]);
+    assert_eq!(win.children(zones[2])[0], drag_nodes[1]);
     assert_eq!(
-        Some(win.children(zones[0])[0]),
-        h.shell.titlebar().workspace_trigger_node()
+        win.children(zones[1]),
+        &[
+            h.shell
+                .titlebar()
+                .workspace_trigger_node()
+                .expect("workspace trigger"),
+            h.shell.titlebar().command_input_node(),
+            h.shell.titlebar().kytrix_trigger_node(),
+        ]
     );
 
-    let left_r = win.node_screen_rect(zones[0]);
-    let drag_r = win.node_screen_rect(zones[1]);
-    let right_r = win.node_screen_rect(zones[2]);
-    assert!(drag_r.size.width.0 > 400.0);
-    assert!((drag_r.origin.x.0 - (left_r.origin.x.0 + left_r.size.width.0)).abs() < 0.5);
-    assert!((right_r.origin.x.0 - (drag_r.origin.x.0 + drag_r.size.width.0)).abs() < 0.5);
+    let left_drag_r = win.node_screen_rect(drag_nodes[0]);
+    let cluster_r = win.node_screen_rect(zones[1]);
+    let right_drag_r = win.node_screen_rect(drag_nodes[1]);
+    assert!(left_drag_r.size.width.0 > 100.0);
+    assert!(right_drag_r.size.width.0 > 100.0);
+    assert!(
+        (cluster_r.origin.x.0 - (left_drag_r.origin.x.0 + left_drag_r.size.width.0)).abs() < 0.5
+    );
+    assert!(
+        (right_drag_r.origin.x.0 - (cluster_r.origin.x.0 + cluster_r.size.width.0)).abs() < 0.5
+    );
 
     for n in dom_nodes(win) {
         let in_tb = crate::harness::is_descendant(win, n.id, tb_root);
@@ -1976,6 +1994,7 @@ impl LoopbackKytrixServer {
                                                             identities: vec![WireLinkedIdentity {
                                                                 provider: WireOAuthProvider::Google,
                                                                 display_handle: Some("loopback@example.com".to_owned()),
+                                                                avatar_url: None,
                                                             }],
                                                         },
                                                         features: WirePlanFeatures {
@@ -3609,4 +3628,532 @@ fn kytrix_sessions_popover_no_text_overlap_en_and_zh() {
             assert!(!h.shell.statusbar().sessions_popover_open());
         }
     }
+}
+
+#[test]
+fn kytrix_titlebar_state_transitions_zero_node_churn() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build_with_workspaces(false, None, fixed, Some(12));
+    h.resize(1280.0, 800.0);
+
+    let cmd_text_node = h.shell.titlebar().command_input_text_node();
+    {
+        let win = h.headless.window_mut(h.win_id).expect("win");
+        assert!(win.focus_node(cmd_text_node, false));
+        win.set_editor_text(cmd_text_node, "btc-perp");
+    }
+    h.step_ms(16.0);
+
+    let tb_root = h.shell.titlebar().root_node();
+    let baseline_tb_nodes = collect_subtree_ids(h.headless.window(h.win_id).expect("win"), tb_root);
+    let baseline_total = h.headless.window(h.win_id).expect("win").live_node_count();
+
+    let primary = if cfg!(target_os = "macos") {
+        Modifiers::META
+    } else {
+        Modifiers::CTRL
+    };
+
+    for idx in 1..9 {
+        let code = match idx {
+            1 => KeyCode::Digit2,
+            2 => KeyCode::Digit3,
+            3 => KeyCode::Digit4,
+            4 => KeyCode::Digit5,
+            5 => KeyCode::Digit6,
+            6 => KeyCode::Digit7,
+            7 => KeyCode::Digit8,
+            _ => KeyCode::Digit9,
+        };
+        assert!(h.key_down(code, primary));
+        h.step_ms(16.0);
+        let win = h.headless.window(h.win_id).expect("win");
+        assert_eq!(collect_subtree_ids(win, tb_root), baseline_tb_nodes);
+        assert_eq!(win.live_node_count(), baseline_total);
+        assert_eq!(win.focused_node(), Some(cmd_text_node));
+        assert_eq!(win.editor_text(cmd_text_node).as_deref(), Some("btc-perp"));
+    }
+
+    let ws10_id = h.shell.manager().entries()[9].id.clone();
+    h.click_node(
+        h.shell
+            .titlebar()
+            .workspace_trigger_node()
+            .expect("ws trigger"),
+    );
+    h.step_ms(16.0);
+    h.step_ms(160.0);
+    let (ws10_row, ws10_center) = {
+        let card = h
+            .shell
+            .workspace_popover()
+            .active_card_node()
+            .expect("ws card");
+        let row = h
+            .collect_subtree_texts(card)
+            .into_iter()
+            .find(|(_, t)| t.as_str() == "Workspace 10")
+            .map(|(n, _)| n)
+            .expect("Workspace 10 row");
+        {
+            let win = h.headless.window_mut(h.win_id).expect("win");
+            if let Some(sv) = dom_nodes(win)
+                .into_iter()
+                .find(|n| {
+                    crate::harness::is_descendant(win, n.id, card)
+                        && n.a11y_role == Some(accesskit::Role::ScrollView)
+                })
+                .map(|n| n.id)
+            {
+                let _ = win.set_scroll_offset(sv, LogicalPoint::new(px(0.0), px(200.0)));
+            }
+        }
+        h.step_ms(16.0);
+        let win = h.headless.window(h.win_id).expect("win");
+        let r = win.node_screen_rect(row);
+        (
+            row,
+            LogicalPoint::new(
+                px(r.origin.x.0 + r.size.width.0 * 0.5),
+                px(r.origin.y.0 + r.size.height.0 * 0.5),
+            ),
+        )
+    };
+    let _ = ws10_row;
+    h.click_point(ws10_center);
+    h.step_ms(16.0);
+    h.step_ms(160.0);
+    assert_eq!(h.shell.manager().active_id(), &ws10_id);
+    {
+        let win = h.headless.window_mut(h.win_id).expect("win");
+        assert!(win.focus_node(cmd_text_node, false));
+    }
+    h.step_ms(16.0);
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        assert_eq!(collect_subtree_ids(win, tb_root), baseline_tb_nodes);
+        assert_eq!(win.focused_node(), Some(cmd_text_node));
+        assert_eq!(win.editor_text(cmd_text_node).as_deref(), Some("btc-perp"));
+    }
+
+    for locale in [Locale::ZhCn, Locale::En] {
+        h.shell
+            .services()
+            .config
+            .update(|cfg: &mut AppConfig| {
+                cfg.locale = locale;
+                Ok(())
+            })
+            .expect("set locale");
+        h.sync_config();
+        h.step_ms(16.0);
+        let win = h.headless.window(h.win_id).expect("win");
+        assert_eq!(collect_subtree_ids(win, tb_root), baseline_tb_nodes);
+        assert_eq!(win.focused_node(), Some(cmd_text_node));
+        assert_eq!(win.editor_text(cmd_text_node).as_deref(), Some("btc-perp"));
+    }
+}
+
+struct CountingMediaStore {
+    inner: Option<Arc<dyn MediaStore>>,
+    calls: Arc<Mutex<ahash::AHashMap<SmolStr, usize>>>,
+    fixed_bytes: Option<Bytes>,
+    delay: Duration,
+}
+
+impl CountingMediaStore {
+    fn wrapping(inner: Arc<dyn MediaStore>) -> Self {
+        Self {
+            inner: Some(inner),
+            calls: Arc::new(Mutex::new(ahash::AHashMap::new())),
+            fixed_bytes: None,
+            delay: Duration::ZERO,
+        }
+    }
+
+    fn failing() -> Self {
+        Self {
+            inner: None,
+            calls: Arc::new(Mutex::new(ahash::AHashMap::new())),
+            fixed_bytes: None,
+            delay: Duration::ZERO,
+        }
+    }
+
+    fn call_count(&self, url: &str) -> usize {
+        self.calls.lock().get(url).copied().unwrap_or(0)
+    }
+}
+
+impl MediaStore for CountingMediaStore {
+    fn fetch<'a>(
+        &'a self,
+        url: &'a str,
+        bypass_cache: bool,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<Bytes, KytrixError>> {
+        {
+            let mut map = self.calls.lock();
+            *map.entry(SmolStr::new(url)).or_insert(0) += 1;
+        }
+        if let Some(inner) = &self.inner {
+            let inner = Arc::clone(inner);
+            let delay = self.delay;
+            Box::pin(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                inner.fetch(url, bypass_cache, cancel).await
+            })
+        } else if let Some(bytes) = &self.fixed_bytes {
+            let b = bytes.clone();
+            Box::pin(async move { Ok(b) })
+        } else {
+            Box::pin(async { Err(KytrixError::NotFound) })
+        }
+    }
+
+    fn evict<'a>(&'a self, url: &'a str) -> BoxFuture<'a, ()> {
+        if let Some(inner) = &self.inner {
+            inner.evict(url)
+        } else {
+            Box::pin(async {})
+        }
+    }
+}
+
+#[test]
+fn kytrix_popover_open_steady_and_inplace_patch_zero_node_churn() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let cache_dir = TempDir::new().expect("avatar cache");
+    let avatar_store = build_loopback_avatar_store(
+        cache_dir.path().to_path_buf(),
+        SmolStr::new_static("127.0.0.1"),
+    );
+    let counting = Arc::new(CountingMediaStore::wrapping(avatar_store));
+    let mut h = TestHarness::build_with_avatar_store(
+        None,
+        fixed,
+        Arc::clone(&counting) as Arc<dyn MediaStore>,
+    );
+    h.resize(1280.0, 800.0);
+
+    let png_a = encode_solid_png(32, 32, [60, 140, 230, 255]);
+    let png_b = encode_solid_png(32, 32, [220, 80, 120, 255]);
+    let shutdown = CancellationToken::new();
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    let rt_h = h.rt.handle().clone();
+    let srv_cancel = shutdown.clone();
+    let pa = png_a;
+    let pb = png_b;
+    rt_h.clone().spawn(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let _ = addr_tx.send(addr);
+        loop {
+            let stream = tokio::select! {
+                biased;
+                _ = srv_cancel.cancelled() => break,
+                res = listener.accept() => match res {
+                    Ok((s, _)) => s,
+                    Err(_) => break,
+                }
+            };
+            let pa = pa.clone();
+            let pb = pb.clone();
+            rt_h.spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |req: Request<Incoming>| {
+                            let pa = pa.clone();
+                            let pb = pb.clone();
+                            async move {
+                                let path = req.uri().path().to_owned();
+                                let _ = collect_incoming_body(req.into_body()).await;
+                                let payload = match path.as_str() {
+                                    "/a.png" => pa,
+                                    "/b.png" => pb,
+                                    _ => Bytes::new(),
+                                };
+                                let status = if payload.is_empty() {
+                                    StatusCode::NOT_FOUND
+                                } else {
+                                    StatusCode::OK
+                                };
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(status)
+                                        .body(BytesBody::new(payload))
+                                        .expect("resp"),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+    let srv_addr = addr_rx.recv().expect("srv addr");
+    let url_a = format!("http://{srv_addr}/a.png");
+    let url_b = format!("http://{srv_addr}/b.png");
+
+    h.kytrix
+        .set_session(AuthSessionState::SignedIn(AccountIdentity {
+            user_id: SmolStr::new_static("user-steady"),
+            display_name: SmolStr::new_static("Steady User"),
+            plan: PlanCode::Free,
+            identities: vec![LinkedIdentity {
+                provider: OAuthProvider::Google,
+                display_handle: Some(SmolStr::new_static("steady@k.io")),
+                avatar_url: Some(SmolStr::new(&url_a)),
+            }],
+        }));
+    h.wait_until(Duration::from_secs(3), |h| {
+        let win = h.headless.window(h.win_id).expect("win");
+        let _ = win;
+        counting.call_count(&url_a) == 1 && h.shell.avatar_controller().avatar_gen() >= 1
+    });
+
+    h.shell.kytrix_popover_mut().open();
+    for _ in 0..16 {
+        let _ = h.step_ms(16.6);
+    }
+    assert!(h.shell.kytrix_popover().is_open());
+
+    let card0 = h.shell.kytrix_popover().active_card_node().expect("card");
+    let avatar0 = h.shell.kytrix_popover().avatar_node().expect("avatar");
+    let badge0 = h.shell.kytrix_popover().badge_node().expect("badge");
+    let name0 = h
+        .shell
+        .kytrix_popover()
+        .display_name_node()
+        .expect("display_name");
+    let ch_row0 = h.shell.kytrix_popover().channel_row_node().expect("ch row");
+    let ch_icon0 = h
+        .shell
+        .kytrix_popover()
+        .channel_icon_node()
+        .expect("ch icon");
+    let ch_handle0 = h
+        .shell
+        .kytrix_popover()
+        .channel_handle_node()
+        .expect("ch handle");
+    let settings0 = h
+        .shell
+        .kytrix_popover()
+        .settings_button_node()
+        .expect("settings");
+
+    let baseline_card_nodes = collect_subtree_ids(h.headless.window(h.win_id).expect("win"), card0);
+    let baseline_total = h.headless.window(h.win_id).expect("win").live_node_count();
+    let baseline_rebuilds = h.headless.batch_rebuilds(h.win_id);
+
+    for _ in 0..16 {
+        let ticked = {
+            let (win, reactive) = h
+                .headless
+                .window_and_reactive_mut(h.win_id)
+                .expect("window");
+            h.shell.tick_frame(win, reactive, 0.0166)
+        };
+        let out = h.headless.step_window(h.win_id, 16.6).expect("step");
+        assert!(!ticked);
+        assert!(out.idle);
+        assert!(!out.did_layout && !out.did_paint);
+    }
+    assert_eq!(h.headless.batch_rebuilds(h.win_id), baseline_rebuilds);
+
+    h.kytrix
+        .set_session(AuthSessionState::SignedIn(AccountIdentity {
+            user_id: SmolStr::new_static("user-steady"),
+            display_name: SmolStr::new_static("Patched User"),
+            plan: PlanCode::Pro,
+            identities: vec![LinkedIdentity {
+                provider: OAuthProvider::X,
+                display_handle: Some(SmolStr::new_static("@patched_x")),
+                avatar_url: Some(SmolStr::new(&url_b)),
+            }],
+        }));
+    h.wait_until(Duration::from_secs(3), |h| {
+        let win = h.headless.window(h.win_id).expect("win");
+        win.image_content(avatar0)
+            .is_some_and(|img| img.image.pixels.first().copied() == Some(220))
+    });
+
+    let win = h.headless.window(h.win_id).expect("win");
+    assert_eq!(h.shell.kytrix_popover().active_card_node(), Some(card0));
+    assert_eq!(h.shell.kytrix_popover().avatar_node(), Some(avatar0));
+    assert_eq!(h.shell.kytrix_popover().badge_node(), Some(badge0));
+    assert_eq!(h.shell.kytrix_popover().display_name_node(), Some(name0));
+    assert_eq!(h.shell.kytrix_popover().channel_row_node(), Some(ch_row0));
+    assert_eq!(h.shell.kytrix_popover().channel_icon_node(), Some(ch_icon0));
+    assert_eq!(
+        h.shell.kytrix_popover().channel_handle_node(),
+        Some(ch_handle0)
+    );
+    assert_eq!(
+        h.shell.kytrix_popover().settings_button_node(),
+        Some(settings0)
+    );
+    assert_eq!(collect_subtree_ids(win, card0), baseline_card_nodes);
+    assert_eq!(win.live_node_count(), baseline_total);
+
+    shutdown.cancel();
+}
+
+#[test]
+fn kytrix_avatar_fetch_singleflight_and_failure_no_retry_storm() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let cache_dir = TempDir::new().expect("cache dir");
+    let store = build_loopback_avatar_store(
+        cache_dir.path().to_path_buf(),
+        SmolStr::new_static("127.0.0.1"),
+    );
+
+    let sf_hits = Arc::new(AtomicUsize::new(0));
+    let sf_cancel = CancellationToken::new();
+    let png = encode_solid_png(16, 16, [10, 180, 240, 255]);
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    {
+        let rt_h = rt.handle().clone();
+        let hits = Arc::clone(&sf_hits);
+        let cancel = sf_cancel.clone();
+        let png = png.clone();
+        rt.spawn(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let _ = addr_tx.send(addr);
+            loop {
+                let stream = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    res = listener.accept() => match res {
+                        Ok((s, _)) => s,
+                        Err(_) => break,
+                    }
+                };
+                let hits = Arc::clone(&hits);
+                let png = png.clone();
+                rt_h.spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            io,
+                            service_fn(move |req: Request<Incoming>| {
+                                let hits = Arc::clone(&hits);
+                                let png = png.clone();
+                                async move {
+                                    let _ = collect_incoming_body(req.into_body()).await;
+                                    hits.fetch_add(1, Ordering::AcqRel);
+                                    tokio::time::sleep(Duration::from_millis(40)).await;
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .body(BytesBody::new(png))
+                                            .expect("resp"),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+    }
+    let sf_addr = addr_rx.recv().expect("sf addr");
+    let sf_url = format!("http://{sf_addr}/singleflight.png");
+
+    rt.block_on(async {
+        let cancel = CancellationToken::new();
+        let mut joins = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let st = Arc::clone(&store);
+            let u = sf_url.clone();
+            let c = cancel.clone();
+            joins.push(tokio::spawn(async move { st.fetch(&u, false, &c).await }));
+        }
+        for j in joins {
+            let bytes = j.await.expect("join").expect("fetch ok");
+            assert_eq!(bytes, png);
+        }
+    });
+    assert_eq!(
+        sf_hits.load(Ordering::Acquire),
+        1,
+        "8 concurrent fetches of same avatar URL must coalesce into 1 HTTP request"
+    );
+    sf_cancel.cancel();
+
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let failing_store = Arc::new(CountingMediaStore::failing());
+    let mut h = TestHarness::build_with_avatar_store(
+        None,
+        fixed,
+        Arc::clone(&failing_store) as Arc<dyn MediaStore>,
+    );
+    let fail_url = "https://avatars.githubusercontent.com/u/999999";
+
+    let fail_identity = AccountIdentity {
+        user_id: SmolStr::new_static("user-storm"),
+        display_name: SmolStr::new_static("Storm Guard"),
+        plan: PlanCode::Free,
+        identities: vec![LinkedIdentity {
+            provider: OAuthProvider::GitHub,
+            display_handle: Some(SmolStr::new_static("storm")),
+            avatar_url: Some(SmolStr::new_static(fail_url)),
+        }],
+    };
+    h.kytrix
+        .set_session(AuthSessionState::SignedIn(fail_identity.clone()));
+    h.wait_until(Duration::from_secs(3), |h| {
+        h.shell.avatar_controller().has_failed_url(fail_url)
+    });
+
+    for _ in 0..5 {
+        h.shell.kytrix_popover_mut().open();
+        h.step_ms(16.0);
+        h.shell.kytrix_popover_mut().close();
+        h.step_ms(16.0);
+    }
+    for _ in 0..3 {
+        h.shell
+            .settings_modal_mut()
+            .open(kytrix::settings::search::SettingsPageId::Account);
+        h.step_ms(16.0);
+        h.shell.settings_modal_mut().close();
+        h.step_ms(16.0);
+    }
+    for _ in 0..30 {
+        h.step_ms(16.0);
+    }
+    assert_eq!(
+        failing_store.call_count(fail_url),
+        1,
+        "failed avatar URL must not trigger a retry storm within the same session"
+    );
+
+    let mut direct_ctrl = AvatarController::new();
+    let disp = h.shell.host().dispatcher.clone();
+    let store_dyn = Arc::clone(&failing_store) as Arc<dyn MediaStore>;
+    direct_ctrl.ensure_loaded(&fail_identity, &store_dyn, h.rt.handle(), &disp);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        let _ = direct_ctrl.poll_ready();
+        if direct_ctrl.has_failed_url(fail_url) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..10 {
+        direct_ctrl.ensure_loaded(&fail_identity, &store_dyn, h.rt.handle(), &disp);
+    }
+    assert_eq!(failing_store.call_count(fail_url), 2);
+    let _ = AVATAR_RESOURCE_ID_BASE;
 }

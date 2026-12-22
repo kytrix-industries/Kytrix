@@ -150,6 +150,8 @@ fn resolve_glass_interaction_fills(theme: &Theme, rest_bg: Color) -> (Color, Col
             p.market_down.with_opacity(0.15),
             p.market_down.with_opacity(0.05),
         )
+    } else if rest_bg == p.success_soft {
+        (p.success.with_opacity(0.15), p.success.with_opacity(0.05))
     } else if rest_bg == p.danger_soft {
         (p.danger.with_opacity(0.15), p.danger.with_opacity(0.05))
     } else if rest_bg.is_transparent() {

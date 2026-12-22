@@ -284,14 +284,17 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
                         LinkedIdentity {
                             provider: OAuthProvider::Google,
                             display_handle: Some("alice@example.com".to_owned()),
+                            avatar_url: None,
                         },
                         LinkedIdentity {
                             provider: OAuthProvider::GitHub,
                             display_handle: Some("alice".to_owned()),
+                            avatar_url: None,
                         },
                         LinkedIdentity {
                             provider: OAuthProvider::Microsoft,
                             display_handle: None,
+                            avatar_url: None,
                         },
                     ],
                 },
@@ -308,7 +311,7 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
                 next_change_at_ms: Some(1_800_000_000_000),
                 revision: 1,
             }),
-            expected_hex: "00067573725f303105416c69636500034e031105616c696365406578616d706c652e636f6d616c696365010000010405040104010403010000505c18a30100000601",
+            expected_hex: "00067573725f303105416c69636500034e031105616c696365406578616d706c652e636f6d616c69636500010000010405040104010403010000505c18a30100000601",
         },
         GoldenCase::Server {
             name: "server_session_state_plus_providers_2",
@@ -321,14 +324,17 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
                         LinkedIdentity {
                             provider: OAuthProvider::Telegram,
                             display_handle: Some("@bob".to_owned()),
+                            avatar_url: None,
                         },
                         LinkedIdentity {
                             provider: OAuthProvider::Discord,
                             display_handle: Some("bob#0001".to_owned()),
+                            avatar_url: None,
                         },
                         LinkedIdentity {
                             provider: OAuthProvider::X,
                             display_handle: Some("@bob_x".to_owned()),
+                            avatar_url: None,
                         },
                     ],
                 },
@@ -336,7 +342,7 @@ fn golden_v1_cases() -> Vec<GoldenCase> {
                 next_change_at_ms: None,
                 revision: 42,
             }),
-            expected_hex: "00067573725f303203426f620103cf0702840640626f62626f62233030303140626f625f780101010104320464046404c800062a",
+            expected_hex: "00067573725f303203426f620103cf0702840640626f62626f62233030303140626f625f78000101010104320464046404c800062a",
         },
         GoldenCase::Server {
             name: "server_session_state_pro",

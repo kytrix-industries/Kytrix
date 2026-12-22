@@ -1,29 +1,67 @@
-use std::sync::Arc;
+use std::{
+    collections::BTreeMap,
+    convert::Infallible,
+    future::poll_fn,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
 
+use bytes::Bytes;
 use data_core::{
+    download::{ReleaseFormat, ReleaseManifest, ReleasePlatformAsset},
     time::UnixMillis,
     ws_metrics::{WsConnectionMetrics, WsConnectionState, WsMetricKind},
 };
+use http::{Request, Response, StatusCode};
+use hyper::{
+    body::{Body, Frame as HyperFrame, Incoming, SizeHint},
+    server::conn::http1,
+    service::service_fn,
+};
+use hyper_util::rt::TokioIo;
 use jiff::Timestamp;
 use kytrix::{
-    app::shell::WORKSPACE_INSET_X_PX,
+    app::{
+        avatar::generate_gaze_avatar_svg,
+        shell::{ShellHostCommand, WORKSPACE_INSET_X_PX},
+    },
     chrome::{
-        statusbar::STATUSBAR_INSET_X_PX, titlebar::TITLEBAR_HEIGHT,
-        workspace_popover::WORKSPACE_POPOVER_WIDTH,
+        kytrix_popover::KYTRIX_POPOVER_WIDTH, statusbar::STATUSBAR_INSET_X_PX,
+        titlebar::TITLEBAR_HEIGHT, workspace_popover::WORKSPACE_POPOVER_WIDTH,
     },
     settings::search::SettingsPageId,
+    updater::controller::{UpdaterPhase, current_platform_key},
 };
+use kytrix_model::session::{
+    AccountIdentity, AuthSessionState, LinkedIdentity, OAuthProvider, PlanCode,
+};
+use semver::Version;
 use smol_str::SmolStr;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
 use ui::{
     app::LocalLayer,
     event::{InputKind, KeyCode, Modifiers, PointerButton},
     headless::dump_dom_nodes,
+    kit::icon::IconName,
     math::{LogicalPoint, px},
+    resources::ParsedSvg,
     style::Cursor,
+    theme::FLOATING_BACKDROP_BLUR_PX,
     tree::NodeId,
 };
+use url::Url;
 
-use crate::harness::{TestHarness, find_node_by_a11y_label};
+use crate::harness::{
+    ControllableAuthService, TestHarness, assert_color_close, build_loopback_avatar_store,
+    encode_solid_png, find_node_by_a11y_label,
+};
 
 #[test]
 fn workspace_popover_anchor_crud_escape_and_mutual_exclusion() {
@@ -340,12 +378,8 @@ fn titlebar_and_popovers_survive_clock_ticks_ws_updates_and_cross_second_clicks(
         .workspace_trigger_node()
         .expect("workspace trigger");
     let drag_nodes0 = h.shell.titlebar().drag_nodes();
-    assert_eq!(drag_nodes0.len(), 1);
-    let settings_btn0 = h
-        .shell
-        .titlebar()
-        .settings_button_node()
-        .expect("settings button");
+    assert_eq!(drag_nodes0.len(), 2);
+    let kx_trigger0 = h.shell.titlebar().kytrix_trigger_node();
     let min_btn0 = h
         .shell
         .titlebar()
@@ -407,10 +441,7 @@ fn titlebar_and_popovers_survive_clock_ticks_ws_updates_and_cross_second_clicks(
             Some(ws_trigger0)
         );
         assert_eq!(h.shell.titlebar().drag_nodes(), drag_nodes0);
-        assert_eq!(
-            h.shell.titlebar().settings_button_node(),
-            Some(settings_btn0)
-        );
+        assert_eq!(h.shell.titlebar().kytrix_trigger_node(), kx_trigger0);
         assert_eq!(h.shell.titlebar().minimize_button_node(), Some(min_btn0));
         assert_eq!(h.shell.titlebar().maximize_button_node(), Some(max_btn0));
         assert_eq!(h.shell.titlebar().close_button_node(), Some(close_btn0));
@@ -509,35 +540,18 @@ fn titlebar_and_popovers_survive_clock_ticks_ws_updates_and_cross_second_clicks(
     h.step_ms(180.0);
     assert!(!h.shell.statusbar().connection_popover_open());
 
-    let settings_btn = h
-        .shell
-        .titlebar()
-        .settings_button_node()
-        .expect("settings button");
-    let settings_pt = h.node_center(settings_btn);
-    h.move_pointer(settings_pt);
+    let kx_btn = h.shell.titlebar().kytrix_trigger_node();
+    let kx_pt = h.node_center(kx_btn);
+    h.move_pointer(kx_pt);
     h.step_ms(16.0);
-    assert!(
-        h.headless
-            .window(h.win_id)
-            .expect("win")
-            .is_hovered(settings_btn)
-    );
+    assert!(h.headless.window(h.win_id).expect("win").is_hovered(kx_btn));
     for sec in 10..15 {
         let ts: Timestamp = format!("2026-07-15T14:30:{sec}Z").parse().expect("ts");
         h.set_clock(ts);
         send_ws(&h, 60 + sec);
         h.step_ms(16.0);
-        assert_eq!(
-            h.shell.titlebar().settings_button_node(),
-            Some(settings_btn)
-        );
-        assert!(
-            h.headless
-                .window(h.win_id)
-                .expect("win")
-                .is_hovered(settings_btn)
-        );
+        assert_eq!(h.shell.titlebar().kytrix_trigger_node(), kx_btn);
+        assert!(h.headless.window(h.win_id).expect("win").is_hovered(kx_btn));
     }
 }
 
@@ -688,11 +702,18 @@ fn overlays_first_open_multiframe_hitboxes_align_without_prior_click() {
     let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
     let mut h = TestHarness::build(false, None, fixed);
 
+    let kx_trigger = h.shell.titlebar().kytrix_trigger_node();
+    h.click_node(kx_trigger);
+    h.step_ms(1.0);
+    for _ in 0..12 {
+        h.step_ms(16.0);
+    }
+    assert!(h.shell.kytrix_popover().is_open());
     let settings_btn = h
         .shell
-        .titlebar()
+        .kytrix_popover()
         .settings_button_node()
-        .expect("settings button");
+        .expect("kytrix popover settings button");
     h.click_node(settings_btn);
     h.step_ms(1.0);
     for _ in 0..12 {
@@ -1096,4 +1117,1017 @@ fn shell_tick_frame_drives_pane_add_and_close_lifecycle_animations() {
     assert!(!h.shell.manager().lifecycle_state().is_animating);
     assert_eq!(h.shell.manager().stage().pane_count(), 1);
     assert_eq!(h.shell.manager().stage().pane_ids(), vec![first_pane]);
+}
+
+#[test]
+fn workspace_popover_12_workspaces_number_icons_and_alignment() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build_with_workspaces(false, None, fixed, Some(12));
+    h.resize(1280.0, 900.0);
+
+    let theme = h.shell.host().current_theme(h.headless.reactive());
+    let trigger = h
+        .shell
+        .titlebar()
+        .workspace_trigger_node()
+        .expect("ws trigger");
+    h.click_node(trigger);
+    h.step_ms(16.0);
+    h.step_ms(160.0);
+    assert!(h.shell.workspace_popover().is_open());
+
+    let card = h
+        .shell
+        .workspace_popover()
+        .active_card_node()
+        .expect("ws popover card");
+
+    let expected_icons = [
+        IconName::NumberSquareOneFill,
+        IconName::NumberSquareTwoFill,
+        IconName::NumberSquareThreeFill,
+        IconName::NumberSquareFourFill,
+        IconName::NumberSquareFiveFill,
+        IconName::NumberSquareSixFill,
+        IconName::NumberSquareSevenFill,
+        IconName::NumberSquareEightFill,
+        IconName::NumberSquareNineFill,
+    ];
+
+    let ws10_text_node = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let mut name_xs = Vec::with_capacity(12);
+        let mut ws10_node = None;
+        for idx in 1..=12 {
+            let label = format!("Workspace {idx}");
+            let text_node = h
+                .collect_subtree_texts(card)
+                .into_iter()
+                .find(|(_, t)| t.as_str() == label)
+                .map(|(n, _)| n)
+                .expect("workspace row text");
+            if idx == 10 {
+                ws10_node = Some(text_node);
+            }
+            let select_area = win.parent(text_node).expect("select_area");
+            let children = win.children(select_area);
+            assert_eq!(children.len(), 2);
+            let leading = children[0];
+            if idx <= 9 {
+                let img = win.image_content(leading).expect("row icon");
+                assert_eq!(img.resource_id, expected_icons[idx - 1].resource_id());
+                let expected_color = if idx == 1 {
+                    theme.palette.accent
+                } else {
+                    theme.palette.text_muted
+                };
+                assert_color_close(img.tint, expected_color);
+            } else {
+                assert!(win.image_content(leading).is_none());
+                assert!(win.children(leading).is_empty());
+                let spacer_r = win.node_geometry(leading).expect("spacer geom").world_rect;
+                assert!((spacer_r.size.width.0 - 16.0).abs() <= 0.5);
+                assert!((spacer_r.size.height.0 - 16.0).abs() <= 0.5);
+            }
+            let text_r = win.node_geometry(text_node).expect("text geom").world_rect;
+            name_xs.push(text_r.origin.x.0);
+        }
+
+        let baseline_x = name_xs[0];
+        for (i, &x) in name_xs.iter().enumerate() {
+            assert!(
+                (x - baseline_x).abs() <= 0.5,
+                "row {} text_x={x} != row 0 text_x={baseline_x}",
+                i + 1
+            );
+        }
+        ws10_node.expect("ws10")
+    };
+
+    {
+        let win = h.headless.window_mut(h.win_id).expect("win");
+        if let Some(sv) = widget::headless::assertions::dom_nodes(win)
+            .into_iter()
+            .find(|n| n.a11y_role == Some(accesskit::Role::ScrollView))
+            .map(|n| n.id)
+        {
+            let _ = win.set_scroll_offset(sv, LogicalPoint::new(px(0.0), px(200.0)));
+        }
+    }
+    h.step_ms(16.0);
+    let ws10_center = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let r = win.node_screen_rect(ws10_text_node);
+        LogicalPoint::new(
+            px(r.origin.x.0 + r.size.width.0 * 0.5),
+            px(r.origin.y.0 + r.size.height.0 * 0.5),
+        )
+    };
+    h.click_point(ws10_center);
+    h.step_ms(16.0);
+    h.step_ms(160.0);
+    assert!(!h.shell.workspace_popover().is_open());
+    assert_eq!(
+        h.shell.manager().active_id(),
+        &h.shell.manager().entries()[9].id
+    );
+
+    let win = h.headless.window(h.win_id).expect("win");
+    let trigger_icon = win.children(trigger)[0];
+    assert_eq!(
+        win.image_content(trigger_icon)
+            .expect("trigger icon")
+            .resource_id,
+        IconName::BlueprintFill.resource_id()
+    );
+}
+
+struct MockBytesBody(Option<Bytes>);
+
+impl Body for MockBytesBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<HyperFrame<Self::Data>, Self::Error>>> {
+        match self.0.take() {
+            Some(bytes) => Poll::Ready(Some(Ok(HyperFrame::data(bytes)))),
+            None => Poll::Ready(None),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_none()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let len = self.0.as_ref().map_or(0, Bytes::len) as u64;
+        SizeHint::with_exact(len)
+    }
+}
+
+struct MockAvatarServer {
+    base_url: String,
+    blue_hits: Arc<AtomicUsize>,
+    green_hits: Arc<AtomicUsize>,
+    svg_hits: Arc<AtomicUsize>,
+    shutdown: CancellationToken,
+}
+
+impl MockAvatarServer {
+    fn start(rt: &tokio::runtime::Handle) -> Self {
+        let blue_png = encode_solid_png(32, 32, [40, 120, 220, 255]);
+        let green_png = encode_solid_png(32, 32, [30, 200, 90, 255]);
+        let blue_hits = Arc::new(AtomicUsize::new(0));
+        let green_hits = Arc::new(AtomicUsize::new(0));
+        let svg_hits = Arc::new(AtomicUsize::new(0));
+        let shutdown = CancellationToken::new();
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let b_hits = Arc::clone(&blue_hits);
+        let g_hits = Arc::clone(&green_hits);
+        let s_hits = Arc::clone(&svg_hits);
+        let task_cancel = shutdown.clone();
+        let task_rt = rt.clone();
+        rt.spawn(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let _ = addr_tx.send(addr);
+            loop {
+                let stream = tokio::select! {
+                    biased;
+                    _ = task_cancel.cancelled() => break,
+                    res = listener.accept() => match res {
+                        Ok((s, _)) => s,
+                        Err(_) => break,
+                    }
+                };
+                let b_hits = Arc::clone(&b_hits);
+                let g_hits = Arc::clone(&g_hits);
+                let s_hits = Arc::clone(&s_hits);
+                let b_png = blue_png.clone();
+                let g_png = green_png.clone();
+                task_rt.spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            io,
+                            service_fn(move |req: Request<Incoming>| {
+                                let b_hits = Arc::clone(&b_hits);
+                                let g_hits = Arc::clone(&g_hits);
+                                let s_hits = Arc::clone(&s_hits);
+                                let b_png = b_png.clone();
+                                let g_png = g_png.clone();
+                                async move {
+                                    let path = req.uri().path().to_owned();
+                                    let mut body = req.into_body();
+                                    while let Some(Ok(_)) =
+                                        poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
+                                    {
+                                    }
+                                    let (status, payload) = match path.as_str() {
+                                        "/avatar-blue.png" => {
+                                            b_hits.fetch_add(1, Ordering::AcqRel);
+                                            (StatusCode::OK, b_png)
+                                        }
+                                        "/avatar-green.png" => {
+                                            g_hits.fetch_add(1, Ordering::AcqRel);
+                                            (StatusCode::OK, g_png)
+                                        }
+                                        "/masquerade-vector" => {
+                                            s_hits.fetch_add(1, Ordering::AcqRel);
+                                            (
+                                                StatusCode::OK,
+                                                Bytes::from_static(
+                                                    b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><rect width=\"16\" height=\"16\"/></svg>",
+                                                ),
+                                            )
+                                        }
+                                        "/500.png" => {
+                                            (StatusCode::INTERNAL_SERVER_ERROR, Bytes::new())
+                                        }
+                                        "/corrupt.png" => (
+                                            StatusCode::OK,
+                                            Bytes::from_static(b"not-a-valid-png-payload"),
+                                        ),
+                                        _ => (StatusCode::NOT_FOUND, Bytes::new()),
+                                    };
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(status)
+                                            .body(MockBytesBody(
+                                                (!payload.is_empty()).then_some(payload),
+                                            ))
+                                            .expect("resp"),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+        let addr = addr_rx.recv().expect("server addr");
+        Self {
+            base_url: format!("http://{addr}"),
+            blue_hits,
+            green_hits,
+            svg_hits,
+            shutdown,
+        }
+    }
+}
+
+impl Drop for MockAvatarServer {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+
+#[test]
+fn kytrix_popover_signed_in_remote_avatar_disk_cache_fallbacks_badges_and_channels() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let cache_dir = TempDir::new().expect("avatar cache dir");
+    let avatar_store = build_loopback_avatar_store(
+        cache_dir.path().to_path_buf(),
+        SmolStr::new_static("127.0.0.1"),
+    );
+
+    let mut h = TestHarness::build_with_avatar_store(None, fixed, avatar_store);
+    let server = MockAvatarServer::start(h.rt.handle());
+    let blue_url = format!("{}/avatar-blue.png", server.base_url);
+    let green_url = format!("{}/avatar-green.png", server.base_url);
+
+    let theme = h.shell.host().current_theme(h.headless.reactive());
+
+    h.kytrix
+        .set_session(AuthSessionState::SignedIn(AccountIdentity {
+            user_id: SmolStr::new_static("user-kx-1"),
+            display_name: SmolStr::new_static("Alice Trader"),
+            plan: PlanCode::Free,
+            identities: vec![
+                LinkedIdentity {
+                    provider: OAuthProvider::Google,
+                    display_handle: Some(SmolStr::new_static("alice@gmail.com")),
+                    avatar_url: Some(SmolStr::new(&blue_url)),
+                },
+                LinkedIdentity {
+                    provider: OAuthProvider::X,
+                    display_handle: Some(SmolStr::new_static("@alice_x")),
+                    avatar_url: None,
+                },
+            ],
+        }));
+    h.step_ms(16.0);
+
+    let kx_trigger = h.shell.titlebar().kytrix_trigger_node();
+    h.click_node(kx_trigger);
+    h.step_ms(16.0);
+    h.step_ms(160.0);
+    assert!(h.shell.kytrix_popover().is_open());
+
+    let card = h
+        .shell
+        .kytrix_popover()
+        .active_card_node()
+        .expect("kytrix card");
+    let avatar_node0 = h.shell.kytrix_popover().avatar_node().expect("avatar node");
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        let card_rect = win.node_geometry(card).expect("card geom").world_rect;
+        let trig_rect = win
+            .node_geometry(kx_trigger)
+            .expect("trigger geom")
+            .world_rect;
+        assert!((card_rect.size.width.0 - KYTRIX_POPOVER_WIDTH).abs() < 1.0);
+        let card_right = card_rect.origin.x.0 + card_rect.size.width.0;
+        let trig_right = trig_rect.origin.x.0 + trig_rect.size.width.0;
+        assert!(
+            (card_right - trig_right).abs() <= 4.0,
+            "KytrixPopover must PopupAlign::End with trigger: card_right={card_right}, trig_right={trig_right}"
+        );
+        let card_vis = win.visual_style(card).expect("card vis");
+        assert_eq!(card_vis.backdrop_blur.0, FLOATING_BACKDROP_BLUR_PX);
+        assert_eq!(card_vis.background, theme.palette.glass_floating);
+
+        let badge = h.shell.kytrix_popover().badge_node().expect("badge");
+        assert_color_close(
+            win.visual_style(badge).expect("badge vis").background,
+            theme.palette.success_soft,
+        );
+        let badge_txt = win.children(badge)[0];
+        assert_eq!(
+            win.text_content(badge_txt).expect("badge").text.as_str(),
+            "Free"
+        );
+
+        let ch_icon = h
+            .shell
+            .kytrix_popover()
+            .channel_icon_node()
+            .expect("channel icon");
+        assert_eq!(
+            win.image_content(ch_icon).expect("ch icon").resource_id,
+            IconName::BrandGoogle.resource_id()
+        );
+        let ch_handle = h
+            .shell
+            .kytrix_popover()
+            .channel_handle_node()
+            .expect("channel handle");
+        assert_eq!(
+            win.text_content(ch_handle).expect("handle").text.as_str(),
+            "alice@gmail.com"
+        );
+        let subtree_texts = h.collect_subtree_texts(card);
+        assert!(!subtree_texts.iter().any(|(_, t)| t.as_str() == "@alice_x"));
+    }
+
+    h.wait_until(Duration::from_secs(3), |h| {
+        let win = h.headless.window(h.win_id).expect("win");
+        win.image_content(avatar_node0).is_some_and(|img| {
+            img.image.width == 32
+                && img.image.height == 32
+                && img.image.pixels.first().copied() == Some(40)
+        })
+    });
+    assert_eq!(h.shell.kytrix_popover().avatar_node(), Some(avatar_node0));
+    assert_eq!(server.blue_hits.load(Ordering::Acquire), 1);
+
+    h.kytrix
+        .set_session(AuthSessionState::SignedIn(AccountIdentity {
+            user_id: SmolStr::new_static("user-kx-1"),
+            display_name: SmolStr::new_static("Alice Trader"),
+            plan: PlanCode::Plus,
+            identities: vec![LinkedIdentity {
+                provider: OAuthProvider::GitHub,
+                display_handle: Some(SmolStr::new_static("alice-gh")),
+                avatar_url: Some(SmolStr::new(&green_url)),
+            }],
+        }));
+    h.wait_until(Duration::from_secs(3), |h| {
+        let win = h.headless.window(h.win_id).expect("win");
+        win.image_content(avatar_node0).is_some_and(|img| {
+            img.image.width == 32
+                && img.image.height == 32
+                && img.image.pixels.get(1).copied() == Some(200)
+        })
+    });
+    assert_eq!(h.shell.kytrix_popover().avatar_node(), Some(avatar_node0));
+    assert_eq!(server.green_hits.load(Ordering::Acquire), 1);
+
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        let badge = h.shell.kytrix_popover().badge_node().expect("badge");
+        assert_color_close(
+            win.visual_style(badge).expect("plus bg").background,
+            theme.palette.info_soft,
+        );
+    }
+
+    for (provider, expected_icon, handle_str) in [
+        (OAuthProvider::Google, IconName::BrandGoogle, "g@k.io"),
+        (OAuthProvider::GitHub, IconName::BrandGitHub, "gh-user"),
+        (
+            OAuthProvider::Microsoft,
+            IconName::BrandMicrosoft,
+            "ms@k.io",
+        ),
+        (OAuthProvider::Telegram, IconName::BrandTelegram, "tg-user"),
+        (OAuthProvider::Discord, IconName::BrandDiscord, "disc-user"),
+        (OAuthProvider::X, IconName::BrandX, "@x_user"),
+    ] {
+        h.kytrix
+            .set_session(AuthSessionState::SignedIn(AccountIdentity {
+                user_id: SmolStr::new_static("user-kx-1"),
+                display_name: SmolStr::new_static("Alice Pro"),
+                plan: PlanCode::Pro,
+                identities: vec![LinkedIdentity {
+                    provider,
+                    display_handle: Some(SmolStr::new(handle_str)),
+                    avatar_url: Some(SmolStr::new(&green_url)),
+                }],
+            }));
+        h.step_ms(16.0);
+        let win = h.headless.window(h.win_id).expect("win");
+        let ch_icon = h
+            .shell
+            .kytrix_popover()
+            .channel_icon_node()
+            .expect("ch icon");
+        assert_eq!(
+            win.image_content(ch_icon).expect("icon").resource_id,
+            expected_icon.resource_id()
+        );
+        let ch_handle = h
+            .shell
+            .kytrix_popover()
+            .channel_handle_node()
+            .expect("ch handle");
+        assert_eq!(
+            win.text_content(ch_handle).expect("handle").text.as_str(),
+            handle_str
+        );
+        let badge = h.shell.kytrix_popover().badge_node().expect("badge");
+        assert_color_close(
+            win.visual_style(badge).expect("pro bg").background,
+            theme.palette.accent_soft,
+        );
+    }
+
+    let expected_fallback = ParsedSvg::parse(generate_gaze_avatar_svg("Alice Fallback").as_bytes())
+        .expect("parse fallback svg")
+        .rasterize(56, 56)
+        .expect("rasterize fallback");
+
+    for bad_url in [
+        Some(format!("{}/404.png", server.base_url)),
+        Some(format!("{}/500.png", server.base_url)),
+        Some(format!("{}/corrupt.png", server.base_url)),
+        Some("https://evil.example/avatar.png".to_owned()),
+        None,
+    ] {
+        h.kytrix
+            .set_session(AuthSessionState::SignedIn(AccountIdentity {
+                user_id: SmolStr::new_static("user-fallback"),
+                display_name: SmolStr::new_static("Alice Fallback"),
+                plan: PlanCode::Free,
+                identities: vec![LinkedIdentity {
+                    provider: OAuthProvider::Google,
+                    display_handle: Some(SmolStr::new_static("fb@k.io")),
+                    avatar_url: bad_url.as_deref().map(SmolStr::new),
+                }],
+            }));
+        if let Some(ref url) = bad_url {
+            h.wait_until(Duration::from_secs(3), |h| {
+                h.shell.avatar_controller().has_failed_url(url)
+            });
+        } else {
+            h.step_ms(16.0);
+        }
+        let win = h.headless.window(h.win_id).expect("win");
+        let img = win
+            .image_content(avatar_node0)
+            .expect("fallback avatar image");
+        assert_eq!(img.image.width, 56);
+        assert_eq!(img.image.height, 56);
+        assert_eq!(img.image.pixels, expected_fallback.pixels);
+    }
+
+    let card_section = h
+        .shell
+        .kytrix_popover()
+        .card_node()
+        .expect("kytrix card section");
+    h.click_node(card_section);
+    h.step_ms(16.0);
+    assert!(!h.shell.kytrix_popover().is_open());
+    assert!(h.shell.settings_modal().is_open());
+    assert_eq!(
+        h.shell.settings_modal().active_page(),
+        SettingsPageId::Account
+    );
+
+    h.shell.shutdown();
+    drop(h);
+
+    let avatar_store_cached = build_loopback_avatar_store(
+        cache_dir.path().to_path_buf(),
+        SmolStr::new_static("127.0.0.1"),
+    );
+    let mut h_cached = TestHarness::build_with_avatar_store(None, fixed, avatar_store_cached);
+    h_cached
+        .kytrix
+        .set_session(AuthSessionState::SignedIn(AccountIdentity {
+            user_id: SmolStr::new_static("user-kx-1"),
+            display_name: SmolStr::new_static("Alice Trader"),
+            plan: PlanCode::Free,
+            identities: vec![LinkedIdentity {
+                provider: OAuthProvider::Google,
+                display_handle: Some(SmolStr::new_static("alice@gmail.com")),
+                avatar_url: Some(SmolStr::new(&blue_url)),
+            }],
+        }));
+    h_cached.step_ms(16.0);
+    h_cached.shell.kytrix_popover_mut().open();
+    h_cached.step_ms(16.0);
+    let cached_avatar_node = h_cached
+        .shell
+        .kytrix_popover()
+        .avatar_node()
+        .expect("cached avatar node");
+    h_cached.wait_until(Duration::from_secs(3), |h| {
+        let win = h.headless.window(h.win_id).expect("win");
+        win.image_content(cached_avatar_node).is_some_and(|img| {
+            img.image.width == 32 && img.image.pixels.first().copied() == Some(40)
+        })
+    });
+    assert_eq!(server.blue_hits.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn kytrix_popover_signed_out_login_flow_bottom_bar_and_mutual_exclusion() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let auth_svc = Arc::new(ControllableAuthService::new(AuthSessionState::SignedOut));
+    let mut h = TestHarness::build_with_auth(
+        fixed,
+        Arc::clone(&auth_svc) as Arc<dyn kytrix_model::ports::KytrixAuthService>,
+    );
+    h.resize(1280.0, 800.0);
+
+    let kx_trigger = h.shell.titlebar().kytrix_trigger_node();
+    h.click_node(kx_trigger);
+    h.step_ms(16.0);
+    h.step_ms(160.0);
+    assert!(h.shell.kytrix_popover().is_open());
+
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        assert!(h.shell.kytrix_popover().version_text_node().is_some());
+        assert!(h.shell.kytrix_popover().update_button_node().is_none());
+        let ver_node = h
+            .shell
+            .kytrix_popover()
+            .version_text_node()
+            .expect("ver node");
+        assert!(
+            win.text_content(ver_node)
+                .expect("ver text")
+                .text
+                .starts_with('v')
+        );
+        let settings_btn = h
+            .shell
+            .kytrix_popover()
+            .settings_button_node()
+            .expect("settings btn");
+        assert_eq!(win.tooltip(settings_btn), Some("Settings"));
+    }
+
+    let sign_in_btn = h
+        .shell
+        .kytrix_popover()
+        .sign_in_button_node()
+        .expect("sign in btn");
+    {
+        let card = h.shell.kytrix_popover().active_card_node().expect("card");
+        let sub = h
+            .shell
+            .host()
+            .language
+            .translate()
+            .text("shell.settings.account_card_signed_out_sub");
+        assert!(h.collect_subtree_texts(card).iter().any(|(_, t)| t == &sub));
+    }
+    h.click_node(sign_in_btn);
+    h.step_ms(16.0);
+    assert!(!h.shell.kytrix_popover().is_open());
+    assert!(!h.shell.settings_modal().is_open());
+    assert!(h.shell.auth_login().is_active());
+    assert!(h.shell.has_blocking_overlay());
+    assert!(h.shell.auth_login().waiting_modal_node().is_some());
+    assert_eq!(auth_svc.start_calls(), 1);
+    h.wait_until(Duration::from_secs(2), |h| {
+        h.shell
+            .drain_host_commands()
+            .iter()
+            .any(|cmd| matches!(cmd, ShellHostCommand::OpenUrl(_)))
+    });
+
+    assert!(h.key_down(KeyCode::Escape, Modifiers::default()));
+    h.step_ms(16.0);
+    h.step_ms(160.0);
+    assert!(!h.shell.auth_login().is_active());
+    assert!(!h.shell.has_blocking_overlay());
+    assert_eq!(auth_svc.cancel_calls(), 1);
+
+    h.shell.kytrix_popover_mut().open();
+    h.step_ms(16.0);
+    h.step_ms(160.0);
+    let sign_in_btn2 = h
+        .shell
+        .kytrix_popover()
+        .sign_in_button_node()
+        .expect("sign in btn 2");
+    h.click_node(sign_in_btn2);
+    h.step_ms(16.0);
+    h.step_ms(160.0);
+    assert!(h.shell.auth_login().is_active());
+    let cancel_btn = h
+        .shell
+        .auth_login()
+        .cancel_button_node()
+        .expect("cancel btn");
+    h.click_node(cancel_btn);
+    h.step_ms(16.0);
+    h.step_ms(160.0);
+    assert!(!h.shell.auth_login().is_active());
+    assert_eq!(auth_svc.cancel_calls(), 2);
+
+    h.shell.kytrix_popover_mut().open();
+    h.step_ms(16.0);
+    h.step_ms(160.0);
+    let sign_in_btn3 = h
+        .shell
+        .kytrix_popover()
+        .sign_in_button_node()
+        .expect("sign in btn 3");
+    h.click_node(sign_in_btn3);
+    h.step_ms(16.0);
+    assert!(h.shell.auth_login().is_active());
+    auth_svc.complete_login(Ok(AccountIdentity {
+        user_id: SmolStr::new_static("user-login-ok"),
+        display_name: SmolStr::new_static("Logged In"),
+        plan: PlanCode::Pro,
+        identities: vec![LinkedIdentity {
+            provider: OAuthProvider::GitHub,
+            display_handle: Some(SmolStr::new_static("logged-gh")),
+            avatar_url: None,
+        }],
+    }));
+    h.wait_until(Duration::from_secs(2), |h| {
+        !h.shell.auth_login().is_active()
+    });
+    assert_eq!(
+        h.shell.host().account.current().as_deref(),
+        Some("user-login-ok")
+    );
+
+    h.shell.workspace_popover_mut().open();
+    h.step_ms(16.0);
+    assert!(h.shell.workspace_popover().is_open());
+    h.click_node(kx_trigger);
+    h.step_ms(16.0);
+    assert!(!h.shell.workspace_popover().is_open());
+    h.step_ms(160.0);
+    h.click_node(kx_trigger);
+    h.step_ms(16.0);
+    assert!(h.shell.kytrix_popover().is_open());
+    assert!(!h.shell.workspace_popover().is_open());
+
+    assert!(h.key_down(KeyCode::Escape, Modifiers::default()));
+    h.step_ms(16.0);
+    assert!(!h.shell.kytrix_popover().is_open());
+    h.step_ms(160.0);
+
+    h.shell.kytrix_popover_mut().open();
+    h.step_ms(16.0);
+    h.shell.statusbar_mut().toggle_sessions_popover();
+    h.step_ms(16.0);
+    assert!(!h.shell.kytrix_popover().is_open());
+    assert!(h.shell.statusbar().sessions_popover_open());
+    h.shell.statusbar_mut().close_popovers();
+    h.step_ms(160.0);
+
+    let mut platforms = BTreeMap::new();
+    platforms.insert(
+        SmolStr::new_static(current_platform_key()),
+        ReleasePlatformAsset {
+            url: Url::parse("https://releases.kytrix.xyz/kytrix-0.2.0-setup.exe").expect("url"),
+            format: ReleaseFormat::Nsis,
+        },
+    );
+    let manifest = ReleaseManifest {
+        version: Version::new(0, 2, 0),
+        notes: BTreeMap::new(),
+        pub_date: None,
+        platforms,
+    };
+    let mut h_upd = TestHarness::build(false, Some(manifest), fixed);
+    h_upd.shell.services().updater.check_now();
+    h_upd.wait_until(Duration::from_secs(3), |h| {
+        matches!(
+            h.shell.services().updater.phase(),
+            UpdaterPhase::Available(_)
+        )
+    });
+    h_upd.step_ms(16.0);
+    let upd_theme = h_upd.shell.host().current_theme(h_upd.headless.reactive());
+
+    h_upd.click_node(h_upd.shell.titlebar().kytrix_trigger_node());
+    h_upd.step_ms(16.0);
+    h_upd.step_ms(160.0);
+    assert!(h_upd.shell.kytrix_popover().is_open());
+
+    for (state, key) in [
+        (AuthSessionState::Invalidated, "error.account.invalid_grant"),
+        (
+            AuthSessionState::RefreshOutcomeUnknown,
+            "error.account.refresh_unknown",
+        ),
+    ] {
+        h_upd.kytrix.set_session(state);
+        h_upd.step_ms(16.0);
+        let card = h_upd
+            .shell
+            .kytrix_popover()
+            .active_card_node()
+            .expect("card");
+        let expected_sub = h_upd.shell.host().language.translate().text(key);
+        assert!(
+            h_upd
+                .collect_subtree_texts(card)
+                .iter()
+                .any(|(_, t)| t == &expected_sub)
+        );
+    }
+
+    assert!(h_upd.shell.kytrix_popover().version_text_node().is_none());
+    let update_btn = h_upd
+        .shell
+        .kytrix_popover()
+        .update_button_node()
+        .expect("update button");
+    {
+        let win = h_upd.headless.window(h_upd.win_id).expect("win");
+        assert_color_close(
+            win.visual_style(update_btn)
+                .expect("update btn vis")
+                .background,
+            upd_theme.palette.success_soft,
+        );
+    }
+    h_upd.click_node(update_btn);
+    h_upd.step_ms(16.0);
+    assert!(!h_upd.shell.kytrix_popover().is_open());
+    assert!(h_upd.shell.updater_dialog().is_open());
+}
+
+#[test]
+fn kytrix_popover_primary_identity_split_from_secondary_avatar_and_svg_rejected() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let cache_dir = TempDir::new().expect("avatar cache dir");
+    let avatar_store = build_loopback_avatar_store(
+        cache_dir.path().to_path_buf(),
+        SmolStr::new_static("127.0.0.1"),
+    );
+    let mut h = TestHarness::build_with_avatar_store(None, fixed, avatar_store);
+    let server = MockAvatarServer::start(h.rt.handle());
+    let blue_url = format!("{}/avatar-blue.png", server.base_url);
+    let svg_url = format!("{}/masquerade-vector", server.base_url);
+
+    h.kytrix
+        .set_session(AuthSessionState::SignedIn(AccountIdentity {
+            user_id: SmolStr::new_static("user-split"),
+            display_name: SmolStr::new_static("Split Identity"),
+            plan: PlanCode::Pro,
+            identities: vec![
+                LinkedIdentity {
+                    provider: OAuthProvider::X,
+                    display_handle: Some(SmolStr::new_static("@primary_no_avatar")),
+                    avatar_url: None,
+                },
+                LinkedIdentity {
+                    provider: OAuthProvider::Google,
+                    display_handle: Some(SmolStr::new_static("secondary@gmail.com")),
+                    avatar_url: Some(SmolStr::new(&blue_url)),
+                },
+            ],
+        }));
+    h.step_ms(16.0);
+
+    h.click_node(h.shell.titlebar().kytrix_trigger_node());
+    h.step_ms(16.0);
+    h.step_ms(160.0);
+    assert!(h.shell.kytrix_popover().is_open());
+
+    let avatar_node = h.shell.kytrix_popover().avatar_node().expect("avatar node");
+    h.wait_until(Duration::from_secs(3), |h| {
+        let win = h.headless.window(h.win_id).expect("win");
+        win.image_content(avatar_node).is_some_and(|img| {
+            img.image.width == 32
+                && img.image.height == 32
+                && img.image.pixels.first().copied() == Some(40)
+        })
+    });
+    {
+        let card = h.shell.kytrix_popover().active_card_node().expect("card");
+        let win = h.headless.window(h.win_id).expect("win");
+        let ch_icon = h
+            .shell
+            .kytrix_popover()
+            .channel_icon_node()
+            .expect("ch icon");
+        assert_eq!(
+            win.image_content(ch_icon).expect("ch icon").resource_id,
+            IconName::BrandX.resource_id()
+        );
+        let ch_handle = h
+            .shell
+            .kytrix_popover()
+            .channel_handle_node()
+            .expect("ch handle");
+        assert_eq!(
+            win.text_content(ch_handle).expect("handle").text.as_str(),
+            "@primary_no_avatar"
+        );
+        assert!(
+            !h.collect_subtree_texts(card)
+                .iter()
+                .any(|(_, t)| t.as_str() == "secondary@gmail.com")
+        );
+    }
+
+    h.kytrix
+        .set_session(AuthSessionState::SignedIn(AccountIdentity {
+            user_id: SmolStr::new_static("user-svg"),
+            display_name: SmolStr::new_static("Alice SvgGuard"),
+            plan: PlanCode::Free,
+            identities: vec![LinkedIdentity {
+                provider: OAuthProvider::GitHub,
+                display_handle: Some(SmolStr::new_static("alice-svg")),
+                avatar_url: Some(SmolStr::new(&svg_url)),
+            }],
+        }));
+    h.wait_until(Duration::from_secs(3), |h| {
+        h.shell.avatar_controller().has_failed_url(&svg_url)
+    });
+
+    let expected_fallback = ParsedSvg::parse(generate_gaze_avatar_svg("Alice SvgGuard").as_bytes())
+        .expect("parse fallback")
+        .rasterize(56, 56)
+        .expect("rasterize fallback");
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        let img = win.image_content(avatar_node).expect("fallback image");
+        assert_eq!(img.image.width, 56);
+        assert_eq!(img.image.height, 56);
+        assert_eq!(img.image.pixels, expected_fallback.pixels);
+    }
+
+    for _ in 0..3 {
+        h.shell.kytrix_popover_mut().close();
+        h.step_ms(16.0);
+        h.shell.kytrix_popover_mut().open();
+        h.step_ms(16.0);
+    }
+    assert_eq!(server.svg_hits.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn kytrix_popover_double_click_sign_in_spawns_single_login() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let auth_svc = Arc::new(ControllableAuthService::new(AuthSessionState::SignedOut));
+    let mut h = TestHarness::build_with_auth(
+        fixed,
+        Arc::clone(&auth_svc) as Arc<dyn kytrix_model::ports::KytrixAuthService>,
+    );
+    h.resize(1280.0, 800.0);
+
+    h.click_node(h.shell.titlebar().kytrix_trigger_node());
+    h.step_ms(16.0);
+    h.step_ms(160.0);
+    assert!(h.shell.kytrix_popover().is_open());
+
+    let sign_in_btn = h
+        .shell
+        .kytrix_popover()
+        .sign_in_button_node()
+        .expect("sign in btn");
+    h.click_node(sign_in_btn);
+    h.click_node(sign_in_btn);
+    h.step_ms(16.0);
+
+    assert!(!h.shell.kytrix_popover().is_open());
+    assert!(!h.shell.settings_modal().is_open());
+    assert!(h.shell.auth_login().is_active());
+    assert!(h.shell.has_blocking_overlay());
+    assert_eq!(auth_svc.start_calls(), 1);
+
+    assert!(h.key_down(KeyCode::Escape, Modifiers::default()));
+    h.step_ms(16.0);
+    h.step_ms(160.0);
+    assert!(!h.shell.auth_login().is_active());
+    assert!(!h.shell.has_blocking_overlay());
+    assert_eq!(auth_svc.cancel_calls(), 1);
+}
+
+#[test]
+fn workspace_popover_mixed_long_cjk_emoji_ascii_names_preserve_text_x_alignment() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let names = [
+        "🚀 超长工作区名称测试一二三四五六七八九十AlphaBetaGammaDelta",
+        "Short",
+        "📊 Macro & Rates Desk With Extended ASCII Description Beyond Width",
+        "Desk 4",
+        "⚡ 高频量化观察台与跨市场监控长标题测试",
+        "WS6",
+        "🔥 Crypto Perps & Options Portfolio Monitoring Workspace Long Name",
+        "W8",
+        "🌐 全球汇率与商品期货长名称第九号工作区",
+        "📈 第十号超长工作区名称对齐验证LongWorkspaceTitleExceedingPopoverWidth",
+        "Workspace Eleven Very Long Name With Emoji 💎🚀📊",
+        "WS12",
+    ];
+    let entries: Vec<widget::persistence::WorkspaceEntry> = names
+        .iter()
+        .map(|name| widget::persistence::WorkspaceEntry {
+            id: widget::persistence::WorkspaceId::generate(),
+            name: SmolStr::new(*name),
+            layout: widget::persistence::WorkspaceLayout::Pane {
+                pane: widget::persistence::PaneSpec::empty(),
+            },
+        })
+        .collect();
+    let doc = widget::persistence::WorkspacesDocument {
+        schema_version: widget::persistence::WORKSPACES_SCHEMA_VERSION,
+        active: Some(entries[0].id.clone()),
+        entries,
+        widget_defaults: Default::default(),
+    };
+    let mut h = TestHarness::build_with_document(false, None, fixed, Some(doc));
+    h.resize(1280.0, 900.0);
+
+    let trigger = h
+        .shell
+        .titlebar()
+        .workspace_trigger_node()
+        .expect("ws trigger");
+    h.click_node(trigger);
+    h.step_ms(16.0);
+    h.step_ms(160.0);
+    assert!(h.shell.workspace_popover().is_open());
+
+    let card = h
+        .shell
+        .workspace_popover()
+        .active_card_node()
+        .expect("ws popover card");
+    let win = h.headless.window(h.win_id).expect("win");
+    let mut name_xs = Vec::with_capacity(names.len());
+    for (idx, name) in names.iter().enumerate() {
+        let text_node = h
+            .collect_subtree_texts(card)
+            .into_iter()
+            .find(|(_, t)| t.as_str() == *name)
+            .map(|(n, _)| n)
+            .expect("workspace row text");
+        let select_area = win.parent(text_node).expect("select_area");
+        let leading = win.children(select_area)[0];
+        if idx < 9 {
+            assert!(win.image_content(leading).is_some());
+        } else {
+            assert!(win.image_content(leading).is_none());
+            let spacer_r = win.node_geometry(leading).expect("spacer").world_rect;
+            assert!((spacer_r.size.width.0 - 16.0).abs() <= 0.5);
+        }
+        name_xs.push(
+            win.node_geometry(text_node)
+                .expect("text geom")
+                .world_rect
+                .origin
+                .x
+                .0,
+        );
+    }
+
+    let baseline_x = name_xs[0];
+    for (idx, &x) in name_xs.iter().enumerate() {
+        assert!(
+            (x - baseline_x).abs() <= 0.5,
+            "mixed long row {idx} text_x={x} != row 0 text_x={baseline_x}"
+        );
+    }
 }

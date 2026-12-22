@@ -9,7 +9,7 @@ use smallvec::SmallVec;
 use crate::types::{ChromeLayout, PointF, SizeF};
 
 pub const MACOS_TRAFFIC_LIGHT_INSET_LEFT: f32 = 72.0;
-pub const MACOS_TITLEBAR_HEIGHT: f32 = 40.0;
+pub const MACOS_TITLEBAR_HEIGHT: f32 = 36.0;
 const MACOS_TRAFFIC_LIGHT_MIN_ALIGN_PAD_X: f64 = 9.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

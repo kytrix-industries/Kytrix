@@ -95,10 +95,20 @@ define_icons! {
         Equalizer => "equalizer",
         Pause => "pause", Star => "star", Translate => "translate", Prohibit => "prohibit",
         Image => "image", Quotes => "quotes", Rows => "rows", Cards => "cards",
-        Faders => "faders",
+        Faders => "faders", GearSix => "gear-six",
     }
     phosphor_fill {
         StarFill => "star-fill",
+        NumberSquareOneFill => "number-square-one-fill",
+        NumberSquareTwoFill => "number-square-two-fill",
+        NumberSquareThreeFill => "number-square-three-fill",
+        NumberSquareFourFill => "number-square-four-fill",
+        NumberSquareFiveFill => "number-square-five-fill",
+        NumberSquareSixFill => "number-square-six-fill",
+        NumberSquareSevenFill => "number-square-seven-fill",
+        NumberSquareEightFill => "number-square-eight-fill",
+        NumberSquareNineFill => "number-square-nine-fill",
+        BlueprintFill => "blueprint-fill",
     }
     chart {
         ChartCandles => "candles",
@@ -114,6 +124,12 @@ define_icons! {
         BrandLongbridge => "longbridge",
         BrandPolymarket => "polymarket",
         BrandKalshi => "kalshi",
+        BrandGoogle => "google",
+        BrandGitHub => "github",
+        BrandMicrosoft => "microsoft",
+        BrandTelegram => "telegram",
+        BrandDiscord => "discord",
+        BrandX => "x",
     }
 }
 

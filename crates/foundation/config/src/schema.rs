@@ -58,6 +58,8 @@ impl<'de> Deserialize<'de> for DataTimeZone {
 pub struct LinkedAccountMeta {
     pub provider: SmolStr,
     pub display_handle: Option<SmolStr>,
+    #[serde(default)]
+    pub avatar_url: Option<SmolStr>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -382,7 +384,6 @@ pub struct AppConfig {
     pub locale: Locale,
     pub data_time_zone: DataTimeZone,
     pub account: Option<AccountMeta>,
-    pub avatar: Option<String>,
     pub network: NetworkSettings,
     pub venues: VenueSettings,
     pub translation: TranslationSettings,
@@ -399,7 +400,6 @@ impl Default for AppConfig {
             locale: Locale::default(),
             data_time_zone: DataTimeZone::default(),
             account: None,
-            avatar: None,
             network: NetworkSettings::default(),
             venues: VenueSettings::default(),
             translation: TranslationSettings::default(),

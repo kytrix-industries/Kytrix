@@ -10,7 +10,7 @@ use std::{
 use config::schema::AppConfig;
 use data_core::download::DownloadTask;
 use i18n::{locale::Locale, translate::Translate};
-use kytrix_model::session::{AccountIdentity, AuthSessionState, SessionEntitlements};
+use kytrix_model::session::{AuthSessionState, SessionEntitlements};
 use smol_str::SmolStr;
 use ui::{
     app::Window,
@@ -39,7 +39,11 @@ use zeroize::Zeroizing;
 
 use super::{about, account, ai_models, appearance, network, search, sound, venues};
 use crate::{
-    app::{ai_runtime::AiModelRuntimeState, services::ShellServices},
+    app::{
+        ai_runtime::AiModelRuntimeState,
+        avatar::{AvatarController, display_name_or_id},
+        services::ShellServices,
+    },
     settings::search::{SETTINGS_NAV_ITEMS, SettingsPageId, SettingsSection},
     updater::controller::{UpdaterController, UpdaterPhase},
 };
@@ -55,6 +59,7 @@ const ALL_SECTIONS: [SettingsSection; 5] = [
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SettingsEvent {
     ConfigChanged,
+    StartBrowserSignIn,
     OpenUrl(SmolStr),
     CopyClipboard(SmolStr),
     OpenUpdaterDialog,
@@ -74,6 +79,7 @@ pub struct SettingsContext<'a> {
     pub updater_phase: &'a UpdaterPhase,
     pub auth_state: &'a AuthSessionState,
     pub entitlements: Option<&'a SessionEntitlements>,
+    pub login_error: Option<&'a str>,
     pub downloads: &'a [DownloadTask],
     pub ai_state: &'a AiModelRuntimeState,
     pub tr: &'a Translate,
@@ -159,10 +165,6 @@ pub(super) enum AsyncResult {
     ModelDownloadEnqueued {
         error: Option<SmolStr>,
     },
-    LoginFlowStarted {
-        authorize_url: SmolStr,
-    },
-    LoginCompleted(Result<AccountIdentity, SmolStr>),
     DashboardUrlReady(Result<SmolStr, SmolStr>),
     SignOutCompleted(Result<(), SmolStr>),
 }
@@ -172,7 +174,6 @@ pub(super) enum SubModal {
     DeleteProxyConfirm { name: SmolStr },
     ClearLongbridgeConfirm,
     ClearKalshiConfirm,
-    SignInWaiting,
     SignOutConfirm,
 }
 
@@ -182,7 +183,6 @@ enum SubModalKind {
     DeleteProxyConfirm,
     ClearLongbridgeConfirm,
     ClearKalshiConfirm,
-    SignInWaiting,
     SignOutConfirm,
 }
 
@@ -193,7 +193,6 @@ impl SubModal {
             Self::DeleteProxyConfirm { .. } => SubModalKind::DeleteProxyConfirm,
             Self::ClearLongbridgeConfirm => SubModalKind::ClearLongbridgeConfirm,
             Self::ClearKalshiConfirm => SubModalKind::ClearKalshiConfirm,
-            Self::SignInWaiting => SubModalKind::SignInWaiting,
             Self::SignOutConfirm => SubModalKind::SignOutConfirm,
         }
     }
@@ -204,7 +203,7 @@ struct AccountCardKey {
     selected: bool,
     auth_state: AuthSessionState,
     entitlements: Option<SessionEntitlements>,
-    avatar: Option<String>,
+    avatar_gen: u64,
 }
 
 #[derive(PartialEq)]
@@ -230,7 +229,8 @@ enum DynamicPageKey {
     Account {
         auth_state: AuthSessionState,
         entitlements: Option<SessionEntitlements>,
-        avatar: Option<String>,
+        avatar_gen: u64,
+        login_error: Option<SmolStr>,
         rev: u64,
     },
 }
@@ -286,13 +286,11 @@ pub struct SettingsModal {
     search_query: SmolStr,
     actions: ActionQueue,
     pending_events: Vec<SettingsEvent>,
-    pending_cancel_login: bool,
     async_tx: Sender<AsyncResult>,
     async_rx: Receiver<AsyncResult>,
     sub_modal: Option<SubModal>,
     ai_state: ai_models::AiModelsState,
     account_state: account::AccountState,
-    avatar_cache: account::AvatarImageCache,
     focused_field: Option<FocusedField>,
     focus_nodes: Vec<(FocusedField, NodeId)>,
     saved_nav_scroll: LogicalPoint,
@@ -322,13 +320,11 @@ impl SettingsModal {
             search_query: SmolStr::new_static(""),
             actions: Rc::new(RefCell::new(Vec::new())),
             pending_events: Vec::new(),
-            pending_cancel_login: false,
             async_tx,
             async_rx,
             sub_modal: None,
             ai_state: ai_models::AiModelsState::default(),
             account_state: account::AccountState::default(),
-            avatar_cache: account::AvatarImageCache::default(),
             focused_field: None,
             focus_nodes: Vec::new(),
             saved_nav_scroll: LogicalPoint::ZERO,
@@ -383,10 +379,6 @@ impl SettingsModal {
         if !self.open {
             return;
         }
-        if matches!(self.sub_modal, Some(SubModal::SignInWaiting)) {
-            self.pending_cancel_login = true;
-            self.account_state.login_cancelled = true;
-        }
         self.open = false;
         if self.sub_modal.take().is_some() {
             self.submodal_rev = self.submodal_rev.wrapping_add(1);
@@ -417,12 +409,7 @@ impl SettingsModal {
         if !self.open {
             return false;
         }
-        if let Some(modal) = self.sub_modal.take() {
-            if matches!(modal, SubModal::SignInWaiting) {
-                self.pending_cancel_login = true;
-                self.account_state.login_cancelled = true;
-                self.acc_rev = self.acc_rev.wrapping_add(1);
-            }
+        if self.sub_modal.take().is_some() {
             self.focused_field = None;
             self.submodal_rev = self.submodal_rev.wrapping_add(1);
             return true;
@@ -433,11 +420,6 @@ impl SettingsModal {
 
     pub fn drain_events(&mut self, ctx: &SettingsContext<'_>) -> Vec<SettingsEvent> {
         let mut events = std::mem::take(&mut self.pending_events);
-
-        if self.pending_cancel_login {
-            self.pending_cancel_login = false;
-            ctx.services.auth.cancel_pending_login();
-        }
 
         self.drain_async_results(ctx.tr, &mut events);
 
@@ -469,11 +451,6 @@ impl SettingsModal {
                     }
                 }
                 SettingsAction::DismissSubModal => {
-                    if matches!(self.sub_modal, Some(SubModal::SignInWaiting)) {
-                        self.account_state.login_cancelled = true;
-                        ctx.services.auth.cancel_pending_login();
-                        self.acc_rev = self.acc_rev.wrapping_add(1);
-                    }
                     self.sub_modal = None;
                     self.focused_field = None;
                     self.submodal_rev = self.submodal_rev.wrapping_add(1);
@@ -568,6 +545,7 @@ impl SettingsModal {
         reactive: &mut ReactiveRuntime,
         theme: &Arc<Theme>,
         ctx: &SettingsContext<'_>,
+        avatar: &mut AvatarController,
     ) {
         if !self.open {
             if let Some(sub) = self.submodal_handle.take() {
@@ -623,7 +601,7 @@ impl SettingsModal {
                 selected: self.active_page == SettingsPageId::Account,
                 auth_state: ctx.auth_state.clone(),
                 entitlements: ctx.entitlements.cloned(),
-                avatar: cfg.avatar.clone(),
+                avatar_gen: avatar.avatar_gen(),
             };
             let need_acc = sh.account_card_key.as_ref() != Some(&next_acc_key);
             (
@@ -656,18 +634,26 @@ impl SettingsModal {
         if need_account_card && window.is_alive(account_card_slot) {
             clear_node_children(window, account_card_slot);
             let mut ui = UiContext::new(window, Arc::clone(theme));
-            self.mount_account_card(&mut ui, account_card_slot, cfg.as_ref(), ctx);
+            self.mount_account_card(&mut ui, account_card_slot, ctx, avatar);
             if let Some(sh) = self.shell.as_mut() {
                 sh.account_card_key = Some(AccountCardKey {
                     selected: self.active_page == SettingsPageId::Account,
                     auth_state: ctx.auth_state.clone(),
                     entitlements: ctx.entitlements.cloned(),
-                    avatar: cfg.avatar.clone(),
+                    avatar_gen: avatar.avatar_gen(),
                 });
             }
         }
 
-        self.sync_active_page_body(window, theme, cfg.as_ref(), ctx, body_scroll, body_inner);
+        self.sync_active_page_body(
+            window,
+            theme,
+            cfg.as_ref(),
+            ctx,
+            avatar,
+            body_scroll,
+            body_inner,
+        );
         self.sync_submodal(window, theme, ctx);
     }
 
@@ -977,9 +963,6 @@ impl SettingsModal {
                 SubModal::ClearKalshiConfirm => {
                     venues::mount_clear_kalshi_dialog(&mut ui, ctx, &self.actions)
                 }
-                SubModal::SignInWaiting => {
-                    account::mount_sign_in_waiting_dialog(&mut ui, ctx, &self.actions)
-                }
                 SubModal::SignOutConfirm => {
                     account::mount_sign_out_confirm_dialog(&mut ui, ctx, &self.actions)
                 }
@@ -1006,6 +989,7 @@ impl SettingsModal {
         theme: &Arc<Theme>,
         cfg: &AppConfig,
         ctx: &SettingsContext<'_>,
+        avatar: &mut AvatarController,
         body_scroll: NodeId,
         body_inner: NodeId,
     ) {
@@ -1060,7 +1044,7 @@ impl SettingsModal {
                 }
             }
             other => {
-                let next_key = self.dynamic_page_key(other, cfg, ctx);
+                let next_key = self.dynamic_page_key(other, cfg, ctx, avatar.avatar_gen());
                 let same_page_and_key = self
                     .shell
                     .as_ref()
@@ -1135,9 +1119,8 @@ impl SettingsModal {
                             account::mount_account(
                                 &mut ui,
                                 body_inner,
-                                cfg,
                                 &self.account_state,
-                                &mut self.avatar_cache,
+                                avatar,
                                 ctx,
                                 &self.actions,
                             );
@@ -1171,6 +1154,7 @@ impl SettingsModal {
         page: SettingsPageId,
         cfg: &AppConfig,
         ctx: &SettingsContext<'_>,
+        avatar_gen: u64,
     ) -> DynamicPageKey {
         match page {
             SettingsPageId::TimeZone => DynamicPageKey::TimeZone(cfg.data_time_zone),
@@ -1194,7 +1178,8 @@ impl SettingsModal {
             SettingsPageId::Account => DynamicPageKey::Account {
                 auth_state: ctx.auth_state.clone(),
                 entitlements: ctx.entitlements.cloned(),
-                avatar: cfg.avatar.clone(),
+                avatar_gen,
+                login_error: ctx.login_error.map(SmolStr::new),
                 rev: self.acc_rev,
             },
             SettingsPageId::Appearance | SettingsPageId::Sound | SettingsPageId::About => {
@@ -1270,31 +1255,6 @@ impl SettingsModal {
                     self.ai_rev = self.ai_rev.wrapping_add(1);
                     if let Some(err) = error {
                         self.ai_state.status_error = Some(err);
-                    }
-                }
-                AsyncResult::LoginFlowStarted { authorize_url } => {
-                    if !self.account_state.login_cancelled {
-                        events.push(SettingsEvent::OpenUrl(authorize_url));
-                    }
-                }
-                AsyncResult::LoginCompleted(outcome) => {
-                    self.acc_rev = self.acc_rev.wrapping_add(1);
-                    if matches!(self.sub_modal, Some(SubModal::SignInWaiting)) {
-                        self.sub_modal = None;
-                        self.submodal_rev = self.submodal_rev.wrapping_add(1);
-                    }
-                    match outcome {
-                        Ok(_) => {
-                            self.account_state.error = None;
-                            self.account_state.login_cancelled = false;
-                            events.push(SettingsEvent::ConfigChanged);
-                        }
-                        Err(err) => {
-                            if !self.account_state.login_cancelled {
-                                self.account_state.error = Some(err);
-                            }
-                            self.account_state.login_cancelled = false;
-                        }
                     }
                 }
                 AsyncResult::DashboardUrlReady(outcome) => {
@@ -1539,8 +1499,8 @@ impl SettingsModal {
         &mut self,
         ui: &mut UiContext<'_>,
         sidebar: NodeId,
-        cfg: &AppConfig,
         ctx: &SettingsContext<'_>,
+        avatar: &mut AvatarController,
     ) {
         let tr = ctx.tr;
         let sp = ui.theme.spacing;
@@ -1589,7 +1549,7 @@ impl SettingsModal {
 
         match ctx.auth_state {
             AuthSessionState::SignedIn(identity) => {
-                account::mount_avatar_circle(ui, card, identity, cfg, &mut self.avatar_cache, 28.0);
+                account::mount_avatar_circle(ui, card, identity, avatar, 28.0);
                 let col = ui.mount_box(
                     card,
                     LayoutStyle::default()
@@ -1607,7 +1567,7 @@ impl SettingsModal {
                     .with_max_lines(Some(1));
                 ui.mount_text_styled(
                     col,
-                    account::display_name_or_id(identity),
+                    display_name_or_id(identity),
                     name_style,
                     LayoutStyle::default().width_percent(1.0),
                 );

@@ -252,10 +252,10 @@ fn main() {
         drag_rects: Vec::new(),
     });
     host.set_chrome_layout(ChromeLayout {
-        titlebar_height: 40,
+        titlebar_height: 36,
         resize_border: 6,
         maximize_button_rect: None,
-        drag_rects: vec![[0, 0, 260, 40]],
+        drag_rects: vec![[0, 0, 260, 36]],
     });
 
     let ns_win: Retained<NSWindow> = Retained::from(host.window().ns_window());

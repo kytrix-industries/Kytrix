@@ -195,26 +195,34 @@ fn session_state_and_topic_mappings() {
                 wire::LinkedIdentity {
                     provider: wire::OAuthProvider::Google,
                     display_handle: Some("alice@gmail.com".to_owned()),
+                    avatar_url: Some("https://lh3.googleusercontent.com/a/alice".to_owned()),
                 },
                 wire::LinkedIdentity {
                     provider: wire::OAuthProvider::GitHub,
                     display_handle: None,
+                    avatar_url: None,
                 },
                 wire::LinkedIdentity {
                     provider: wire::OAuthProvider::Microsoft,
                     display_handle: None,
+                    avatar_url: None,
                 },
                 wire::LinkedIdentity {
                     provider: wire::OAuthProvider::Telegram,
                     display_handle: None,
+                    avatar_url: None,
                 },
                 wire::LinkedIdentity {
                     provider: wire::OAuthProvider::Discord,
                     display_handle: None,
+                    avatar_url: None,
                 },
                 wire::LinkedIdentity {
                     provider: wire::OAuthProvider::X,
                     display_handle: Some("alice_x".to_owned()),
+                    avatar_url: Some(
+                        "https://pbs.twimg.com/profile_images/1/a_200x200.jpg".to_owned(),
+                    ),
                 },
             ],
         },
@@ -234,6 +242,10 @@ fn session_state_and_topic_mappings() {
     assert_eq!(identity.plan, PlanCode::Pro);
     assert_eq!(identity.identities.len(), 6);
     assert_eq!(identity.identities[0].provider, OAuthProvider::Google);
+    assert_eq!(
+        identity.primary_avatar_url(),
+        Some("https://lh3.googleusercontent.com/a/alice")
+    );
     assert_eq!(entitlements.revision, 7);
     assert_eq!(
         entitlements.next_change_at,
@@ -251,6 +263,14 @@ fn session_state_and_topic_mappings() {
     let mut bad_handle = ss.clone();
     bad_handle.identity.identities[0].display_handle = Some("bad\x07".to_owned());
     assert!(decode_session_state(bad_handle).is_err());
+
+    let mut bad_avatar = ss.clone();
+    bad_avatar.identity.identities[0].avatar_url = Some("javascript:alert(1)".to_owned());
+    assert!(decode_session_state(bad_avatar).is_err());
+
+    let mut empty_avatar = ss.clone();
+    empty_avatar.identity.identities[0].avatar_url = Some(String::new());
+    assert!(decode_session_state(empty_avatar).is_err());
 
     let mut neg_next = ss;
     neg_next.next_change_at_ms = Some(-1);

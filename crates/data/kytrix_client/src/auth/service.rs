@@ -901,6 +901,13 @@ fn parse_token_response(body: &[u8]) -> Result<ValidatedToken, KytrixError> {
                 reason: SmolStr::new_static("invalid oauth linked identity"),
             });
         }
+        if let Some(url) = &linked.avatar_url
+            && !crate::ws::codec::validate_http_or_https_url(url)
+        {
+            return Err(KytrixError::Protocol {
+                reason: SmolStr::new_static("invalid oauth linked avatar url"),
+            });
+        }
     }
 
     Ok(ValidatedToken {

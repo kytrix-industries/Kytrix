@@ -638,6 +638,9 @@ fn auth_client_login_singleflight_refresh_handoff_and_signout() {
             identities: vec![LinkedIdentity {
                 provider: OAuthProvider::GitHub,
                 display_handle: Some(SmolStr::new_static("octocat")),
+                avatar_url: Some(SmolStr::new_static(
+                    "https://avatars.githubusercontent.com/u/583231?v=4",
+                )),
             }],
         };
         auth.apply_live_identity(live_identity.clone());
@@ -689,7 +692,7 @@ fn auth_client_login_singleflight_refresh_handoff_and_signout() {
                 http::HeaderValue::from_static("application/json"),
             )],
             body: Bytes::from_static(
-                br#"{"access_token":"access_tok_2","token_type":"DPoP","expires_in":600,"refresh_token":"refresh_tok_2","scope":"realtime","kytrix_user_id":"11111111-2222-3333-4444-555555555555","kytrix_display_name":"Tester","kytrix_plan_code":"pro","kytrix_identities":[{"provider":"github","display_handle":"tester"}]}"#,
+                br#"{"access_token":"access_tok_2","token_type":"DPoP","expires_in":600,"refresh_token":"refresh_tok_2","scope":"realtime","kytrix_user_id":"11111111-2222-3333-4444-555555555555","kytrix_display_name":"Tester","kytrix_plan_code":"pro","kytrix_identities":[{"provider":"github","display_handle":"tester","avatar_url":"https://avatars.githubusercontent.com/u/1?v=4"}]}"#,
             ),
             delay: Duration::from_millis(60),
         });
@@ -704,6 +707,15 @@ fn auth_client_login_singleflight_refresh_handoff_and_signout() {
         assert_eq!(tok2_dup.as_str(), "access_tok_2");
         assert_eq!(key1, key2);
         assert_eq!(server.state().lock().token_requests.len(), token_reqs_before + 1);
+        match auth.session_state() {
+            AuthSessionState::SignedIn(ref id) => {
+                assert_eq!(
+                    id.primary_avatar_url(),
+                    Some("https://avatars.githubusercontent.com/u/1?v=4")
+                );
+            }
+            other => panic!("expected signed in state, got {other:?}"),
+        }
 
         let (tok2_cached, _) = auth.access_token(30).await.expect("cached after rotation");
         assert_eq!(tok2_cached.as_str(), "access_tok_2");
@@ -943,6 +955,10 @@ fn auth_client_restore_replay_barrier_and_error_recovery() {
             ),
             FakeHttpReply::ok_json(
                 br#"{"access_token":"a","token_type":"DPoP","expires_in":600,"refresh_token":"r","scope":"realtime","kytrix_user_id":"11111111-2222-3333-4444-555555555555","kytrix_display_name":"Tester","kytrix_plan_code":"free","kytrix_identities":[{"provider":"github","display_handle":"bad\nhandle"}]}"#
+                    .as_slice(),
+            ),
+            FakeHttpReply::ok_json(
+                br#"{"access_token":"a","token_type":"DPoP","expires_in":600,"refresh_token":"r","scope":"realtime","kytrix_user_id":"11111111-2222-3333-4444-555555555555","kytrix_display_name":"Tester","kytrix_plan_code":"free","kytrix_identities":[{"provider":"github","display_handle":"tester","avatar_url":"javascript:alert(1)"}]}"#
                     .as_slice(),
             ),
         ] {

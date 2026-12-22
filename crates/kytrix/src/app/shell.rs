@@ -51,12 +51,15 @@ use widget::{
 use crate::{
     app::{
         ai_runtime::AiModelRuntimeState,
+        auth_login::{BrowserLoginEvent, BrowserLoginFlow, account_meta_from_identity},
+        avatar::AvatarController,
         services::{ShellServices, audio_policy_from_settings, theme_config_from_app_config},
     },
     chrome::{
         connection_center::ConnectionCenterAction,
         credentials_modal::{CredentialsModalEvent, LongbridgeCredentialsModal},
         kalshi_credentials_modal::{KalshiCredentialsModal, KalshiCredentialsModalEvent},
+        kytrix_popover::{KytrixPopover, KytrixPopoverAction, KytrixPopoverInput},
         sessions_popover::SessionsPopoverAction,
         statusbar::{STATUSBAR_HEIGHT, StatusBar, StatusBarSources},
         titlebar::{TITLEBAR_HEIGHT, TitleBar, TitleBarAction, TitleBarState},
@@ -64,7 +67,6 @@ use crate::{
     },
     selector::{modal::InstrumentSelectorModal, venue_connect::SelectorShellRequest},
     settings::{
-        account::{account_meta_from_identity, generate_gaze_avatar_svg},
         modal::{SettingsContext, SettingsEvent, SettingsModal},
         search::SettingsPageId,
     },
@@ -105,6 +107,7 @@ pub struct ShellApp {
     manager: WorkspaceManager,
     titlebar: TitleBar,
     workspace_popover: WorkspacePopover,
+    kytrix_popover: KytrixPopover,
     statusbar: StatusBar,
     settings_modal: SettingsModal,
     selector_modal: InstrumentSelectorModal,
@@ -112,6 +115,8 @@ pub struct ShellApp {
     kalshi_credentials_modal: KalshiCredentialsModal,
     active_picker_handle: Option<(PickerHandle, Arc<AtomicBool>)>,
     updater_dialog: UpdaterDialog,
+    avatar_controller: AvatarController,
+    auth_login: BrowserLoginFlow,
     toast_host: ToastHost,
     recovery_modal: Option<ModalHandle>,
     recovery_dismiss_requested: Rc<Cell<bool>>,
@@ -369,6 +374,7 @@ impl ShellApp {
 
         let active_workspace_id = manager.active_id().clone();
         let workspace_popover = WorkspacePopover::mount();
+        let kytrix_popover = KytrixPopover::new();
         let settings_modal = SettingsModal::new();
         let selector_modal = InstrumentSelectorModal::new();
         let mut credentials_modal = LongbridgeCredentialsModal::new();
@@ -376,6 +382,16 @@ impl ShellApp {
         let mut kalshi_credentials_modal = KalshiCredentialsModal::new();
         kalshi_credentials_modal.set_dispatcher(host.dispatcher.clone());
         let updater_dialog = UpdaterDialog::new();
+        let mut avatar_controller = AvatarController::new();
+        if let AuthSessionState::SignedIn(id) = services.auth.session_state() {
+            avatar_controller.ensure_loaded(
+                &id,
+                &services.avatar_store,
+                &services.runtime,
+                &host.dispatcher,
+            );
+        }
+        let auth_login = BrowserLoginFlow::new();
 
         let venue_states_rx = services.venue_directory.subscribe_states();
         let venues_cfg_rx = services.config.subscribe_venues();
@@ -394,6 +410,7 @@ impl ShellApp {
             manager,
             titlebar,
             workspace_popover,
+            kytrix_popover,
             statusbar,
             settings_modal,
             selector_modal,
@@ -401,6 +418,8 @@ impl ShellApp {
             kalshi_credentials_modal,
             active_picker_handle: None,
             updater_dialog,
+            avatar_controller,
+            auth_login,
             toast_host,
             recovery_modal: None,
             recovery_dismiss_requested: Rc::new(Cell::new(false)),
@@ -457,6 +476,30 @@ impl ShellApp {
 
     pub fn workspace_popover_mut(&mut self) -> &mut WorkspacePopover {
         &mut self.workspace_popover
+    }
+
+    pub fn kytrix_popover(&self) -> &KytrixPopover {
+        &self.kytrix_popover
+    }
+
+    pub fn kytrix_popover_mut(&mut self) -> &mut KytrixPopover {
+        &mut self.kytrix_popover
+    }
+
+    pub fn avatar_controller(&self) -> &AvatarController {
+        &self.avatar_controller
+    }
+
+    pub fn avatar_controller_mut(&mut self) -> &mut AvatarController {
+        &mut self.avatar_controller
+    }
+
+    pub fn auth_login(&self) -> &BrowserLoginFlow {
+        &self.auth_login
+    }
+
+    pub fn auth_login_mut(&mut self) -> &mut BrowserLoginFlow {
+        &mut self.auth_login
     }
 
     pub fn settings_modal(&self) -> &SettingsModal {
@@ -539,6 +582,7 @@ impl ShellApp {
 
     pub fn has_blocking_overlay(&self) -> bool {
         self.workspace_popover.is_open()
+            || self.kytrix_popover.is_open()
             || self.statusbar.sessions_popover_open()
             || self.statusbar.connection_popover_open()
             || self.settings_modal.is_open()
@@ -546,6 +590,7 @@ impl ShellApp {
             || self.credentials_modal.is_open()
             || self.kalshi_credentials_modal.is_open()
             || self.updater_dialog.is_open()
+            || self.auth_login.is_active()
             || self.recovery_modal.is_some()
     }
 
@@ -624,10 +669,16 @@ impl ShellApp {
             if self.kalshi_credentials_modal.handle_escape() {
                 return true;
             }
+            if self.auth_login.handle_escape(&self.services.auth) {
+                return true;
+            }
             if window.open_overlay_count() > 1 {
                 return false;
             }
-            if self.credentials_modal.is_open() || self.kalshi_credentials_modal.is_open() {
+            if self.credentials_modal.is_open()
+                || self.kalshi_credentials_modal.is_open()
+                || self.auth_login.is_active()
+            {
                 return false;
             }
             if self.recovery_modal.is_some() {
@@ -647,6 +698,9 @@ impl ShellApp {
             if self.workspace_popover.handle_escape() {
                 return true;
             }
+            if self.kytrix_popover.handle_escape() {
+                return true;
+            }
             if self.statusbar.sessions_popover_open() || self.statusbar.connection_popover_open() {
                 self.statusbar.close_popovers();
                 return true;
@@ -663,6 +717,7 @@ impl ShellApp {
 
         if !self.credentials_modal.is_open()
             && !self.kalshi_credentials_modal.is_open()
+            && !self.auth_login.is_active()
             && !self.settings_modal.is_open()
             && !self.updater_dialog.is_open()
             && self.selector_modal.is_open()
@@ -673,6 +728,7 @@ impl ShellApp {
 
         if !self.credentials_modal.is_open()
             && !self.kalshi_credentials_modal.is_open()
+            && !self.auth_login.is_active()
             && modifiers.primary_command()
             && code == KeyCode::Comma
         {
@@ -680,6 +736,7 @@ impl ShellApp {
                 self.settings_modal.close();
             } else {
                 self.workspace_popover.close();
+                self.kytrix_popover.close();
                 self.statusbar.close_popovers();
                 self.settings_modal.open(SettingsPageId::Appearance);
             }
@@ -689,6 +746,7 @@ impl ShellApp {
         if modifiers.primary_command()
             && !self.credentials_modal.is_open()
             && !self.kalshi_credentials_modal.is_open()
+            && !self.auth_login.is_active()
             && !self.settings_modal.is_open()
             && !self.selector_modal.is_open()
             && !self.updater_dialog.is_open()
@@ -697,6 +755,7 @@ impl ShellApp {
             && let Some(entry) = self.manager.entries().get(idx).cloned()
         {
             self.workspace_popover.close();
+            self.kytrix_popover.close();
             if self.manager.switch_workspace(
                 &entry.id,
                 window,
@@ -739,6 +798,7 @@ impl ShellApp {
             let auth = self.auth_rx.borrow_and_update().clone();
             self.on_auth_state_updated(&auth);
         }
+        let _ = self.avatar_controller.poll_ready();
 
         self.manager
             .tick_pending(window, reactive, &self.registry, &self.host);
@@ -797,21 +857,14 @@ impl ShellApp {
                 TitleBarAction::ToggleWorkspaces => {
                     let next = !self.workspace_popover.is_open();
                     self.statusbar.close_popovers();
+                    self.kytrix_popover.close();
                     self.workspace_popover.set_open(next);
                 }
-                TitleBarAction::OpenUpdater => {
-                    self.workspace_popover.close();
+                TitleBarAction::ToggleKytrixMenu => {
+                    let next = !self.kytrix_popover.is_open();
                     self.statusbar.close_popovers();
-                    self.updater_dialog.open();
-                }
-                TitleBarAction::OpenSettings => {
-                    if self.settings_modal.is_open() {
-                        self.settings_modal.close();
-                    } else {
-                        self.workspace_popover.close();
-                        self.statusbar.close_popovers();
-                        self.settings_modal.open(SettingsPageId::Appearance);
-                    }
+                    self.workspace_popover.close();
+                    self.kytrix_popover.set_open(next);
                 }
                 TitleBarAction::Minimize => {
                     self.pending_commands
@@ -835,6 +888,7 @@ impl ShellApp {
             && (self.statusbar.sessions_popover_open() || self.statusbar.connection_popover_open())
         {
             self.workspace_popover.close();
+            self.kytrix_popover.close();
         }
 
         for action in self.statusbar.drain_actions() {
@@ -898,6 +952,7 @@ impl ShellApp {
                 }
                 VenueHostRequest::OpenConnectionCenter => {
                     self.workspace_popover.close();
+                    self.kytrix_popover.close();
                     if !self.statusbar.connection_popover_open() {
                         self.statusbar.toggle_connection_popover();
                     }
@@ -950,19 +1005,54 @@ impl ShellApp {
             }
         }
 
+        for action in self.kytrix_popover.drain_actions() {
+            match action {
+                KytrixPopoverAction::OpenAccountSettings => {
+                    self.kytrix_popover.close();
+                    self.workspace_popover.close();
+                    self.statusbar.close_popovers();
+                    self.settings_modal.open(SettingsPageId::Account);
+                }
+                KytrixPopoverAction::StartSignIn => {
+                    self.kytrix_popover.close();
+                    self.workspace_popover.close();
+                    self.statusbar.close_popovers();
+                    self.auth_login.start(
+                        &self.services.auth,
+                        &self.services.config,
+                        &self.services.runtime,
+                        &self.host.dispatcher,
+                    );
+                }
+                KytrixPopoverAction::OpenSettings => {
+                    self.kytrix_popover.close();
+                    self.workspace_popover.close();
+                    self.statusbar.close_popovers();
+                    self.settings_modal.open(SettingsPageId::Appearance);
+                }
+                KytrixPopoverAction::OpenUpdater => {
+                    self.kytrix_popover.close();
+                    self.workspace_popover.close();
+                    self.statusbar.close_popovers();
+                    self.updater_dialog.open();
+                }
+            }
+        }
+
         let updater_phase = self.updater_rx.borrow_and_update().clone();
-        let auth_state = self.auth_rx.borrow().clone();
         let entitlements = self.entitlements_rx.borrow_and_update().clone();
         let downloads = self.downloads_rx.borrow_and_update().clone();
         let ai_state = self.ai_state_rx.borrow_and_update().clone();
+        let auth_snapshot_initial = self.auth_rx.borrow().clone();
 
         let settings_ctx = SettingsContext {
             services: &self.services,
             registry: &self.registry,
             updater: &self.services.updater,
             updater_phase: &updater_phase,
-            auth_state: &auth_state,
+            auth_state: &auth_snapshot_initial,
             entitlements: entitlements.as_ref(),
+            login_error: self.auth_login.last_error(),
             downloads: downloads.as_ref(),
             ai_state: &ai_state,
             tr: &tr,
@@ -974,6 +1064,14 @@ impl ShellApp {
                 SettingsEvent::ConfigChanged => {
                     self.sync_theme_and_locale(window, reactive);
                     theme = self.host.current_theme(reactive);
+                }
+                SettingsEvent::StartBrowserSignIn => {
+                    self.auth_login.start(
+                        &self.services.auth,
+                        &self.services.config,
+                        &self.services.runtime,
+                        &self.host.dispatcher,
+                    );
                 }
                 SettingsEvent::OpenUrl(url) => {
                     self.pending_commands
@@ -1005,6 +1103,29 @@ impl ShellApp {
                 SettingsEvent::Closed => {}
             }
         }
+
+        for ev in self.auth_login.poll(&self.services.auth) {
+            match ev {
+                BrowserLoginEvent::OpenUrl(url) => {
+                    self.pending_commands
+                        .lock()
+                        .push(ShellHostCommand::OpenUrl(url));
+                }
+                BrowserLoginEvent::Succeeded(identity) => {
+                    self.on_auth_state_updated(&AuthSessionState::SignedIn(identity));
+                }
+                BrowserLoginEvent::Failed(detail) => {
+                    let item = BrowserLoginFlow::failure_toast(&tr, &detail);
+                    self.toast_host.push(window, item, &theme);
+                }
+                BrowserLoginEvent::Cancelled => {}
+            }
+        }
+        if self.auth_rx.has_changed().unwrap_or(false) {
+            let auth = self.auth_rx.borrow_and_update().clone();
+            self.on_auth_state_updated(&auth);
+        }
+        let auth_state = self.auth_rx.borrow().clone();
 
         for ev in self.credentials_modal.drain_events() {
             match ev {
@@ -1067,25 +1188,34 @@ impl ShellApp {
                 .push(ShellHostCommand::CloseWindow);
         }
 
+        if self.settings_modal.is_open()
+            || self.selector_modal.is_open()
+            || self.credentials_modal.is_open()
+            || self.kalshi_credentials_modal.is_open()
+            || self.updater_dialog.is_open()
+            || self.auth_login.is_active()
+            || self.recovery_modal.is_some()
+        {
+            self.kytrix_popover.close();
+        }
+
         let tr_now = self.host.language.translate().clone();
-        let active_ws_name = self
-            .manager
-            .entries()
-            .iter()
-            .find(|e| e.id == *self.manager.active_id())
+        let entries = self.manager.entries();
+        let active_id = self.manager.active_id();
+        let active_ws_index = entries.iter().position(|e| &e.id == active_id).unwrap_or(0);
+        let active_ws_name = entries
+            .get(active_ws_index)
             .map(|e| e.name.clone())
             .unwrap_or_else(|| SmolStr::new_static("Workspace 1"));
 
         let titlebar_state = TitleBarState {
             active_workspace_name: active_ws_name,
-            update_badge: updater_phase
-                .shows_titlebar_badge()
-                .then(|| updater_phase.version_label())
-                .flatten(),
+            active_workspace_index: active_ws_index,
+            has_update_indicator: updater_phase.has_actionable_update(),
             is_maximized: self.is_maximized,
             macos_traffic_light_inset: self.macos_traffic_light_inset,
             workspaces_open: self.workspace_popover.is_open(),
-            settings_open: self.settings_modal.is_open(),
+            kytrix_open: self.kytrix_popover.is_open(),
         };
 
         self.titlebar.sync(window, &theme, &titlebar_state, &tr_now);
@@ -1097,9 +1227,26 @@ impl ShellApp {
             WorkspacePopoverInput {
                 viewport: window.viewport(),
                 anchor: self.titlebar.workspace_trigger_node(),
-                entries: self.manager.entries(),
-                active_id: Some(self.manager.active_id()),
+                entries,
+                active_id: Some(active_id),
                 tr: &tr_now,
+            },
+        );
+
+        let update_ver_label = updater_phase.version_label();
+        self.kytrix_popover.sync(
+            window,
+            &theme,
+            KytrixPopoverInput {
+                anchor: Some(self.titlebar.kytrix_trigger_node()),
+                auth_state: &auth_state,
+                entitlements: entitlements.as_ref(),
+                avatar: &mut self.avatar_controller,
+                pkg_version: env!("CARGO_PKG_VERSION"),
+                has_actionable_update: updater_phase.has_actionable_update(),
+                update_version_label: update_ver_label.as_deref(),
+                tr: &tr_now,
+                animate_enter: true,
             },
         );
 
@@ -1110,13 +1257,20 @@ impl ShellApp {
             updater_phase: &updater_phase,
             auth_state: &auth_state,
             entitlements: entitlements.as_ref(),
+            login_error: self.auth_login.last_error(),
             downloads: downloads.as_ref(),
             ai_state: &ai_state,
             tr: &tr_now,
             viewport: window.viewport(),
         };
-        self.settings_modal
-            .sync(window, reactive, &theme, &settings_ctx_render);
+        self.settings_modal.sync(
+            window,
+            reactive,
+            &theme,
+            &settings_ctx_render,
+            &mut self.avatar_controller,
+        );
+        self.auth_login.sync(window, &theme, &tr_now);
 
         self.selector_modal
             .tick(window, &theme, &self.services, &tr_now, dt_s);
@@ -1262,42 +1416,34 @@ impl ShellApp {
             .refresh_theme_or_locale(window, reactive, &self.host);
     }
 
-    fn on_auth_state_updated(&self, auth: &AuthSessionState) {
+    fn on_auth_state_updated(&mut self, auth: &AuthSessionState) {
         match auth {
             AuthSessionState::SignedIn(identity) => {
                 self.host.account.set(Some(identity.user_id.clone()));
+                self.auth_login.clear_error();
                 let meta = account_meta_from_identity(identity);
                 let cur = self.services.config.current();
-                let user_changed = cur
-                    .account
-                    .as_ref()
-                    .is_none_or(|a| a.user_id != identity.user_id);
-                let needs_avatar = user_changed || cur.avatar.is_none();
-                let needs_update = cur.account.as_ref() != Some(&meta) || needs_avatar;
-                if needs_update {
-                    let avatar_opt = if needs_avatar {
-                        let svg = generate_gaze_avatar_svg(identity.user_id.as_str());
-                        (!svg.is_empty()).then_some(svg)
-                    } else {
-                        None
-                    };
+                if cur.account.as_ref() != Some(&meta) {
                     let _ = self.services.config.update(|cfg: &mut AppConfig| {
                         cfg.account = Some(meta);
-                        if needs_avatar {
-                            cfg.avatar = avatar_opt;
-                        }
                         Ok(())
                     });
                 }
+                self.avatar_controller.ensure_loaded(
+                    identity,
+                    &self.services.avatar_store,
+                    &self.services.runtime,
+                    &self.host.dispatcher,
+                );
             }
             AuthSessionState::SignedOut
             | AuthSessionState::Invalidated
             | AuthSessionState::RefreshOutcomeUnknown => {
                 self.host.account.set(None);
+                self.avatar_controller.clear_session();
                 if self.services.config.current().account.is_some() {
                     let _ = self.services.config.update(|cfg: &mut AppConfig| {
                         cfg.account = None;
-                        cfg.avatar = None;
                         Ok(())
                     });
                 }

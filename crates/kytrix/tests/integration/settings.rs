@@ -16,7 +16,9 @@ use jiff::Timestamp;
 use kytrix::{
     app::{
         ai_runtime::{AiModelRuntimeState, SwappableLocalTranslator},
+        avatar::AVATAR_RESOURCE_ID_BASE,
         services::build_proxy_table,
+        shell::ShellHostCommand,
     },
     settings::{
         account::{generate_gaze_avatar_svg, rasterize_svg_rgba},
@@ -35,7 +37,8 @@ use semver::Version;
 use smol_str::{SmolStr, format_smolstr};
 use transport::proxy::router::{ProxyRule, RouteKey};
 use ui::{
-    event::KeyCode,
+    event::{KeyCode, Modifiers},
+    kit::icon::IconName,
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     theme::MarketColorScheme as KitMarketColorScheme,
     tree::{FocusPolicy, NodeId},
@@ -44,7 +47,8 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::harness::{
-    TestHarness, find_node_by_a11y_label, find_visible_button_by_text, is_descendant,
+    ControllableAuthService, TestHarness, assert_color_close, find_node_by_a11y_label,
+    find_visible_button_by_text, is_descendant,
 };
 
 #[test]
@@ -190,10 +194,12 @@ fn settings_search_live_theme_proxy_venues_and_account() {
             LinkedIdentity {
                 provider: OAuthProvider::Google,
                 display_handle: Some(SmolStr::new_static("alice@example.com")),
+                avatar_url: None,
             },
             LinkedIdentity {
                 provider: OAuthProvider::X,
                 display_handle: Some(SmolStr::new_static("@alice_trades")),
+                avatar_url: None,
             },
         ],
     };
@@ -250,6 +256,50 @@ fn settings_search_live_theme_proxy_venues_and_account() {
             .any(|t| t == &tr_zh.text("shell.settings.features.x_feed.name"))
     );
     assert!(initial_texts.iter().any(|t| t == "50"));
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        let mut saw_28 = false;
+        let mut saw_56 = false;
+        let mut saw_google_brand = false;
+        let mut saw_x_brand = false;
+        for n in widget::headless::assertions::dom_nodes(win) {
+            if !n.visible || !is_descendant(win, n.id, modal_id) {
+                continue;
+            }
+            if let Some(img) = win.image_content(n.id) {
+                if img.resource_id.0 >= AVATAR_RESOURCE_ID_BASE && img.resource_id.0 < 0xFE00_0000 {
+                    let r = win.node_geometry(n.id).expect("avatar geom").world_rect;
+                    if (r.size.width.0 - 28.0).abs() <= 0.5 && (r.size.height.0 - 28.0).abs() <= 0.5
+                    {
+                        saw_28 = true;
+                    }
+                    if (r.size.width.0 - 56.0).abs() <= 0.5 && (r.size.height.0 - 56.0).abs() <= 0.5
+                    {
+                        saw_56 = true;
+                    }
+                }
+                if img.resource_id == IconName::BrandGoogle.resource_id() {
+                    saw_google_brand = true;
+                }
+                if img.resource_id == IconName::BrandX.resource_id() {
+                    saw_x_brand = true;
+                }
+            }
+        }
+        assert!(
+            saw_28,
+            "Settings sidebar card must render 28px shared avatar"
+        );
+        assert!(
+            saw_56,
+            "Settings account header must render 56px shared avatar"
+        );
+        assert!(
+            saw_google_brand,
+            "Linked badge must include BrandGoogle icon"
+        );
+        assert!(saw_x_brand, "Linked badge must include BrandX icon");
+    }
 
     h.kytrix
         .set_session(AuthSessionState::SignedIn(AccountIdentity {
@@ -260,10 +310,12 @@ fn settings_search_live_theme_proxy_venues_and_account() {
                 LinkedIdentity {
                     provider: OAuthProvider::Google,
                     display_handle: Some(SmolStr::new_static("alice@example.com")),
+                    avatar_url: None,
                 },
                 LinkedIdentity {
                     provider: OAuthProvider::GitHub,
                     display_handle: Some(SmolStr::new_static("alice-gh")),
+                    avatar_url: None,
                 },
             ],
         }));
@@ -295,7 +347,24 @@ fn settings_search_live_theme_proxy_venues_and_account() {
             plan: PlanCode::Free,
             identities: Vec::new(),
         }));
+    h.kytrix.set_entitlements(None);
     h.step_ms(16.0);
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        let free_label_node = h
+            .collect_subtree_texts(modal_id)
+            .into_iter()
+            .find(|(_, t)| t == "Free")
+            .map(|(n, _)| n)
+            .expect("Free badge label");
+        let free_badge = win.parent(free_label_node).expect("Free badge root");
+        assert_color_close(
+            win.visual_style(free_badge)
+                .expect("Free badge vis")
+                .background,
+            theme.palette.success_soft,
+        );
+    }
     let empty_id_texts: Vec<SmolStr> = h
         .collect_subtree_texts(modal_id)
         .into_iter()
@@ -2072,4 +2141,78 @@ fn local_translation_service_is_mounted_and_tracks_runtime_status() {
         assert!(err_with_loaded.is_err());
         assert_eq!(svc.status(), LocalTranslationStatus::Ready);
     }
+}
+
+#[test]
+fn settings_account_sign_in_reuses_shared_browser_login_flow() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let auth_svc = Arc::new(ControllableAuthService::new(AuthSessionState::SignedOut));
+    let mut h = TestHarness::build_with_auth(
+        fixed,
+        Arc::clone(&auth_svc) as Arc<dyn kytrix_model::ports::KytrixAuthService>,
+    );
+    h.resize(1280.0, 900.0);
+
+    h.shell.settings_modal_mut().open(SettingsPageId::Account);
+    h.step_ms(16.0);
+    h.step_ms(160.0);
+    let modal_id = h.shell.settings_modal().active_modal_node().expect("modal");
+    let sign_in_label = h
+        .shell
+        .host()
+        .language
+        .translate()
+        .text("shell.settings.sign_in_browser");
+    let sign_in_btn = {
+        let win = h.headless.window(h.win_id).expect("win");
+        find_visible_button_by_text(win, modal_id, sign_in_label.as_str()).expect("sign in btn")
+    };
+
+    h.click_node(sign_in_btn);
+    h.step_ms(16.0);
+    assert!(h.shell.auth_login().is_active());
+    assert!(h.shell.auth_login().waiting_modal_node().is_some());
+    assert!(h.shell.has_blocking_overlay());
+    assert_eq!(auth_svc.start_calls(), 1);
+    h.wait_until(Duration::from_secs(2), |h| {
+        h.shell
+            .drain_host_commands()
+            .iter()
+            .any(|cmd| matches!(cmd, ShellHostCommand::OpenUrl(_)))
+    });
+
+    assert!(h.key_down(KeyCode::Escape, Modifiers::default()));
+    h.step_ms(16.0);
+    h.step_ms(160.0);
+    assert!(!h.shell.auth_login().is_active());
+    assert!(h.shell.settings_modal().is_open());
+    assert_eq!(auth_svc.cancel_calls(), 1);
+
+    let sign_in_btn2 = {
+        let win = h.headless.window(h.win_id).expect("win");
+        find_visible_button_by_text(win, modal_id, sign_in_label.as_str()).expect("sign in btn 2")
+    };
+    h.click_node(sign_in_btn2);
+    h.step_ms(16.0);
+    assert!(h.shell.auth_login().is_active());
+    auth_svc.complete_login(Ok(AccountIdentity {
+        user_id: SmolStr::new_static("user-settings-login"),
+        display_name: SmolStr::new_static("Settings Login User"),
+        plan: PlanCode::Free,
+        identities: vec![LinkedIdentity {
+            provider: OAuthProvider::Discord,
+            display_handle: Some(SmolStr::new_static("settings-disc")),
+            avatar_url: None,
+        }],
+    }));
+    h.wait_until(Duration::from_secs(2), |h| {
+        !h.shell.auth_login().is_active()
+    });
+    assert_eq!(
+        h.shell.host().account.current().as_deref(),
+        Some("user-settings-login")
+    );
+    let cfg = h.shell.services().config.current();
+    let cfg_json = serde_json::to_string(&*cfg).expect("serialize config");
+    assert!(!cfg_json.contains("\"avatar\""));
 }

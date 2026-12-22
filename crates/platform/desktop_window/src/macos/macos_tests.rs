@@ -25,9 +25,9 @@ use super::{
         retain_autoreleased_object, to_accesskit_point,
     },
     chrome::{
-        MACOS_TRAFFIC_LIGHT_INSET_LEFT, TitlebarAncestorMetrics, TitlebarDoubleClickAction,
-        TrafficLightButtonMetrics, canvas_background_rgb, compute_centered_delta_x,
-        compute_centered_origin_y, compute_traffic_light_inset_for_span,
+        MACOS_TITLEBAR_HEIGHT, MACOS_TRAFFIC_LIGHT_INSET_LEFT, TitlebarAncestorMetrics,
+        TitlebarDoubleClickAction, TrafficLightButtonMetrics, canvas_background_rgb,
+        compute_centered_delta_x, compute_centered_origin_y, compute_traffic_light_inset_for_span,
         compute_traffic_light_inset_left, flip_cocoa_y, flip_rect_to_cocoa, is_in_drag_region,
         measure_window_traffic_light_inset_left_with, measure_window_traffic_light_min_x_with,
         plan_traffic_light_layout, resolve_macos_frosted_active,
@@ -73,6 +73,7 @@ fn sample_ime_snapshot() -> EditorImeSnapshot {
 fn macos_chrome_double_click_drag_region_and_traffic_light_layout() {
     let _stealth = MacOsStealthGuard::enter();
     let _nested = MacOsStealthGuard::enter();
+    assert_eq!(MACOS_TITLEBAR_HEIGHT, 36.0);
 
     assert_eq!(
         resolve_titlebar_double_click_action(Some("Minimize"), true),

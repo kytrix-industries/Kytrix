@@ -81,6 +81,7 @@ fn button_icon_button_checkbox_switch_radio_controls_exhaustive() {
             ButtonTone::Default,
             ButtonTone::Primary,
             ButtonTone::Sell,
+            ButtonTone::Success,
             ButtonTone::Danger,
             ButtonTone::Ghost,
         ] {
@@ -109,6 +110,7 @@ fn button_icon_button_checkbox_switch_radio_controls_exhaustive() {
             ButtonTintColors::danger(&theme),
             ButtonTintColors::buy(&theme),
             ButtonTintColors::sell(&theme),
+            ButtonTintColors::success(&theme),
         );
 
         let cbt = Rc::clone(&cb_toggles);
@@ -1228,6 +1230,7 @@ fn button_tint_only_text_and_icon_states_and_layout() {
         mut tint_danger,
         mut tint_buy,
         mut tint_sell,
+        mut tint_success,
         mut tint_primary,
         mut icon_btn,
         mut surf_btn,
@@ -1261,6 +1264,11 @@ fn button_tint_only_text_and_icon_states_and_layout() {
             .tone(ButtonTone::Sell)
             .size(ControlSize::Xs)
             .mount(&mut ctx, root);
+        let tint_success = Button::new("Success")
+            .style(ButtonStyle::TintOnly)
+            .tone(ButtonTone::Success)
+            .size(ControlSize::Xs)
+            .mount(&mut ctx, root);
         let tint_primary = Button::new("Primary")
             .style(ButtonStyle::TintOnly)
             .tone(ButtonTone::Primary)
@@ -1283,6 +1291,7 @@ fn button_tint_only_text_and_icon_states_and_layout() {
             tint_danger,
             tint_buy,
             tint_sell,
+            tint_success,
             tint_primary,
             icon_btn,
             surf_btn,
@@ -1404,6 +1413,7 @@ fn button_tint_only_text_and_icon_states_and_layout() {
         assert!(!tint_text.set_tint_colors(w, Some(ButtonTintColors::accent(&theme)), &theme));
         assert!(tint_buy.set_active(w, true, &theme));
         assert!(tint_sell.set_disabled(w, true, &theme));
+        assert!(tint_success.set_tone(w, ButtonTone::Primary, &theme));
         assert!(tint_primary.set_loading(w, true, &theme));
         assert!(tint_primary.set_loading(w, false, &theme));
         assert!(icon_btn.set_label(w, "Updated Settings"));
@@ -1695,4 +1705,128 @@ fn input_hover_focus_invalid_colors_for_prefix_suffix_and_placeholder() {
         assert_eq!(w.node_motion(num_unit).fill, None);
         assert_eq!(w.node_motion(num_dec_icon).fill, None);
     }
+}
+
+#[test]
+fn button_tone_success_visuals_motion_and_new_icon_variants() {
+    assert!(IconName::ALL.len() <= u8::MAX as usize);
+    let new_icons = [
+        IconName::GearSix,
+        IconName::NumberSquareOneFill,
+        IconName::NumberSquareTwoFill,
+        IconName::NumberSquareThreeFill,
+        IconName::NumberSquareFourFill,
+        IconName::NumberSquareFiveFill,
+        IconName::NumberSquareSixFill,
+        IconName::NumberSquareSevenFill,
+        IconName::NumberSquareEightFill,
+        IconName::NumberSquareNineFill,
+        IconName::BlueprintFill,
+        IconName::BrandGoogle,
+        IconName::BrandGitHub,
+        IconName::BrandMicrosoft,
+        IconName::BrandTelegram,
+        IconName::BrandDiscord,
+        IconName::BrandX,
+    ];
+    for icon in new_icons {
+        assert_eq!(IconName::from_resource_id(icon.resource_id()), Some(icon));
+        let img_1x = Icon::new(icon).size(px(16.0)).rasterize(ScaleFactor::ONE);
+        let img_2x = Icon::new(icon)
+            .size(px(16.0))
+            .rasterize(ScaleFactor::new(2.0));
+        assert_eq!(img_1x.width, 16);
+        assert_eq!(img_1x.height, 16);
+        assert_eq!(img_2x.width, 32);
+        assert_eq!(img_2x.height, 32);
+        assert!(img_1x.pixels.iter().skip(3).step_by(4).any(|&a| a > 0));
+    }
+
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "button-tone-success",
+            LogicalSize::new(px(480.0), px(240.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let p = theme.palette;
+    assert_eq!(theme.chrome.titlebar, px(36.0));
+    let (succ_btn, succ_tint) = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().row().gap(px(8.0), px(0.0)));
+        let succ_btn = Button::new("New version: v1.2.3")
+            .tone(ButtonTone::Success)
+            .size(ControlSize::Xs)
+            .mount(&mut ctx, root);
+        let succ_tint = Button::new("Success Tint")
+            .style(ButtonStyle::TintOnly)
+            .tone(ButtonTone::Success)
+            .size(ControlSize::Xs)
+            .mount(&mut ctx, root);
+        (succ_btn, succ_tint)
+    };
+    let _ = app.step_window(wid, 16.0).expect("init");
+
+    let succ_rect = {
+        let w = app.window(wid).expect("w");
+        assert_eq!(
+            w.visual_style(succ_btn.root()).expect("vis").background,
+            p.success_soft
+        );
+        let lbl = succ_btn.label_node().expect("lbl");
+        let ts = w
+            .text_content(lbl)
+            .and_then(|c| c.style_override.as_ref())
+            .expect("ts");
+        assert_eq!(ts.color, p.success);
+        assert_eq!(ts.font_weight, 600);
+        let tint_lbl = succ_tint.label_node().expect("tint lbl");
+        let tint_ts = w
+            .text_content(tint_lbl)
+            .and_then(|c| c.style_override.as_ref())
+            .expect("tint ts");
+        assert_eq!(tint_ts.color, p.success);
+        assert_eq!(tint_ts.font_weight, 600);
+        assert_eq!(
+            ButtonTintColors::success(&theme),
+            ButtonTintColors::solid(p.success)
+        );
+        w.node_rect(succ_btn.root()).expect("succ rect")
+    };
+
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: succ_rect.center(),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 200.0).expect("hover settle");
+    assert_eq!(
+        app.window(wid)
+            .expect("w")
+            .node_motion(succ_btn.root())
+            .fill,
+        Some(p.success.with_opacity(0.15))
+    );
+
+    app.inject_input(
+        wid,
+        InputKind::PointerDown {
+            position: succ_rect.center(),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 200.0).expect("press settle");
+    assert_eq!(
+        app.window(wid)
+            .expect("w")
+            .node_motion(succ_btn.root())
+            .fill,
+        Some(p.success.with_opacity(0.05))
+    );
 }

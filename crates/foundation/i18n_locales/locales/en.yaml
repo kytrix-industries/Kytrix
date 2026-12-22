@@ -2542,6 +2542,11 @@ prediction_selector:
   translating: Translating…
 
 shell:
+  command_input:
+    placeholder: Search or run a command...
+  kytrix_menu:
+    title: Kytrix Menu
+    sign_in: Sign in
   market_hours:
     title: Global Markets
     group_americas: Americas
@@ -2717,6 +2722,7 @@ shell:
     translate_events: Translate
     translating_events: Translating...
   updater:
+    new_version_button: "New version: v%{version}"
     update_now: Download & Update
     install_now: Install & Restart
     installing: Installing update…
