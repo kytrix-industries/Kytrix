@@ -941,13 +941,15 @@ fn prepare_alsa_pcm(preferred_period_frames: u32) -> Result<AlsaPrepared, AudioP
         )
     };
 
-    let swp = pcm
-        .sw_params_current()
-        .map_err(|err| AudioPlatformError::StreamOpenFailed(err.to_string()))?;
-    let _ = swp.set_avail_min(spec.period_frames as Frames);
-    let _ = swp.set_start_threshold(spec.period_frames as Frames);
-    pcm.sw_params(&swp)
-        .map_err(|err| AudioPlatformError::StreamOpenFailed(err.to_string()))?;
+    {
+        let swp = pcm
+            .sw_params_current()
+            .map_err(|err| AudioPlatformError::StreamOpenFailed(err.to_string()))?;
+        let _ = swp.set_avail_min(spec.period_frames as Frames);
+        let _ = swp.set_start_threshold(spec.period_frames as Frames);
+        pcm.sw_params(&swp)
+            .map_err(|err| AudioPlatformError::StreamOpenFailed(err.to_string()))?;
+    }
 
     Ok(AlsaPrepared {
         pcm,
