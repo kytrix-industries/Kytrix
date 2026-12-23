@@ -1756,6 +1756,13 @@ fn metal_renderer_build_capacity_layers_backdrops_and_eviction() {
         },
         false,
     );
+    let slot_zero = dl.push_motion(
+        GpuMotionSlot {
+            params: [0.0, 0.0, 0.0, 0.0],
+            ..GpuMotionSlot::IDENTITY
+        },
+        false,
+    );
     let bd_static = BackdropBlurItem {
         rect: [10.0, 10.0, 20.0, 20.0],
         radii: [0.0; 4],
@@ -1768,11 +1775,19 @@ fn metal_renderer_build_capacity_layers_backdrops_and_eviction() {
         motion_id: slot_m,
         ..bd_static
     };
+    let bd_hidden = BackdropBlurItem {
+        motion_id: slot_zero,
+        ..bd_static
+    };
     let dl_pkt = dl.packet();
     let _ = backdrop_world_rect(&bd_static, &dl_pkt);
     let _ = backdrop_world_rect(&bd_moved, &dl_pkt);
     let _ = expand_rect_over_backdrops([10, 10, 10, 10], &[bd_moved], &dl_pkt, (128, 128));
     let _ = expand_rect_over_backdrops([0, 0, 120, 120], &[bd_static], &dl_pkt, (128, 128));
+    assert_eq!(
+        expand_rect_over_backdrops([10, 10, 10, 10], &[bd_hidden], &dl_pkt, (128, 128)),
+        RenderDamage::Partial([10, 10, 10, 10])
+    );
 
     let st1 = cap_r.render_first_frame(&dl_pkt, &atlas).expect("first");
     assert!(!st1.skipped);

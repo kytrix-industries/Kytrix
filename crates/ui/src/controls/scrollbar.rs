@@ -213,6 +213,9 @@ impl ScrollbarRuntime {
     }
 
     fn resync_host_rect(&mut self, win: &mut Window) {
+        if !win.is_alive(self.host) || !win.is_alive(self.thumb) || !win.is_alive(self.hit_target) {
+            return;
+        }
         let (vp, ct, off) = (self.viewport_len, self.content_len, self.offset);
         self.sync_values(win, vp, ct, off);
     }
@@ -458,21 +461,22 @@ impl OverlayScrollbar {
             ScrollTarget::Viewport(axis, viewport),
         );
         let h_obs = handle.clone();
-        ctx.window.on_scroll_change(viewport, move |state, win| {
-            let (vp, ct, off) = match axis {
-                ScrollbarAxis::Vertical => (
-                    state.viewport.height.0,
-                    state.content.height.0,
-                    state.offset.y.0,
-                ),
-                ScrollbarAxis::Horizontal => (
-                    state.viewport.width.0,
-                    state.content.width.0,
-                    state.offset.x.0,
-                ),
-            };
-            h_obs.sync(win, vp, ct, off);
-        });
+        ctx.window
+            .on_scroll_change_owned(viewport, host, move |state, win| {
+                let (vp, ct, off) = match axis {
+                    ScrollbarAxis::Vertical => (
+                        state.viewport.height.0,
+                        state.content.height.0,
+                        state.offset.y.0,
+                    ),
+                    ScrollbarAxis::Horizontal => (
+                        state.viewport.width.0,
+                        state.content.width.0,
+                        state.offset.x.0,
+                    ),
+                };
+                h_obs.sync(win, vp, ct, off);
+            });
         handle
     }
 
@@ -617,9 +621,10 @@ impl OverlayScrollbar {
         while let Some(anc) = cur {
             if ctx.window.scroll().get(anc).is_some() {
                 let rt_anc = Rc::clone(&rt);
-                ctx.window.on_scroll_change(anc, move |_state, win| {
-                    rt_anc.borrow_mut().resync_host_rect(win);
-                });
+                ctx.window
+                    .on_scroll_change_owned(anc, host, move |_state, win| {
+                        rt_anc.borrow_mut().resync_host_rect(win);
+                    });
             }
             cur = ctx.window.tree().parent(anc);
         }

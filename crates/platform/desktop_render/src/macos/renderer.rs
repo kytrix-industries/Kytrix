@@ -73,6 +73,23 @@ fn quantize_aux_capacity_clamped(active: (u32, u32), current_cap: (u32, u32)) ->
     (w.min(MAX_SURFACE_DIM), h.min(MAX_SURFACE_DIM))
 }
 
+#[inline]
+fn backdrop_is_visible(bd: &BackdropBlurItem, packet: &FramePacket<'_>) -> bool {
+    if bd.motion_id == 0 || packet.motion_slots.is_empty() {
+        return true;
+    }
+    let op = packet.motion_slot(bd.motion_id).opacity();
+    op.is_finite() && op > 0.0
+}
+
+#[inline]
+fn has_visible_backdrops(packet: &FramePacket<'_>) -> bool {
+    packet
+        .backdrop_blurs
+        .iter()
+        .any(|bd| backdrop_is_visible(bd, packet))
+}
+
 pub(crate) fn backdrop_world_rect(bd: &BackdropBlurItem, packet: &FramePacket<'_>) -> [f32; 4] {
     if bd.motion_id == 0 || packet.motion_slots.is_empty() {
         return bd.rect;
@@ -94,6 +111,9 @@ pub(crate) fn expand_rect_over_backdrops(
     loop {
         let prev = r;
         for bd in backdrops {
+            if !backdrop_is_visible(bd, packet) {
+                continue;
+            }
             let world_rect = backdrop_world_rect(bd, packet);
             let pad = (bd.blur_px * 2.5).ceil().max(16.0);
             if rect_u32_overlaps_f32_padded(r, world_rect, pad) {
@@ -2130,10 +2150,11 @@ impl MetalRenderer {
         let has_layers = batches
             .iter()
             .any(|b| matches!(b, RenderBatch::PushLayer { .. } | RenderBatch::PopLayer));
-        if !packet.backdrop_blurs.is_empty() || need_zero_clear {
+        let has_bd = has_visible_backdrops(packet);
+        if has_bd || need_zero_clear {
             mask |= 1u16 << P_KAWASE_DOWN;
         }
-        if !packet.backdrop_blurs.is_empty() {
+        if has_bd {
             mask |= 1u16 << P_BD_COMP;
         }
         if !packet.charts.is_empty() {
@@ -2168,7 +2189,7 @@ impl MetalRenderer {
             let t0 = Instant::now();
             let req_damage = std::mem::replace(&mut self.pending_damage, RenderDamage::Full);
             if let Some(pres) = self.presenter.as_mut() {
-                pres.set_needs_backdrop_read(!packet.backdrop_blurs.is_empty());
+                pres.set_needs_backdrop_read(has_visible_backdrops(packet));
             }
             let (target_tex, target_cap, active_vp, is_swapchain) = match self.presenter.as_mut() {
                 Some(pres) => match pres.acquire() {
@@ -2428,7 +2449,7 @@ impl MetalRenderer {
                 slot,
                 root_vp.0,
                 root_vp.1,
-                !packet.backdrop_blurs.is_empty(),
+                has_visible_backdrops(packet),
                 max_layer_depth,
             )?;
 
@@ -2966,6 +2987,10 @@ impl MetalRenderer {
                         }
                         RenderBatch::BackdropBlur(idx) => {
                             let bd = packet.backdrop_blurs[idx as usize];
+                            if !backdrop_is_visible(&bd, packet) {
+                                cur += 1;
+                                continue;
+                            }
                             let blur_pad = (bd.blur_px * 2.5).ceil().max(16.0);
                             let (c0, at_w, at_h) = {
                                 let b = self.backdrop.as_ref().expect("backdrop target");

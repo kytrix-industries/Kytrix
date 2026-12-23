@@ -1878,6 +1878,30 @@ fn vulkan_renderer_all_9_pipelines_readback_caches_damage_and_faults() {
         expand_rect_over_backdrops([0, 0, 10, 10], &[], &pkt, (200, 180)),
         RenderDamage::Partial(_)
     ));
+    let hidden_slots = [
+        GpuMotionSlot::IDENTITY,
+        GpuMotionSlot {
+            params: [0.0, 0.0, 0.0, 0.0],
+            ..GpuMotionSlot::IDENTITY
+        },
+    ];
+    let hidden_bd = [BackdropBlurItem {
+        rect: [0.0, 0.0, 60.0, 60.0],
+        radii: [4.0; 4],
+        blur_px: 32.0,
+        clip_id: 0,
+        motion_id: 1,
+        pad: 0,
+    }];
+    let hidden_pkt = FramePacket {
+        motion_slots: &hidden_slots,
+        backdrop_blurs: &hidden_bd,
+        ..FramePacket::empty()
+    };
+    assert_eq!(
+        expand_rect_over_backdrops([4, 4, 10, 10], &hidden_bd, &hidden_pkt, (200, 180)),
+        RenderDamage::Partial([4, 4, 10, 10])
+    );
 
     let pkt2 = FramePacket {
         generation: 2,

@@ -100,7 +100,8 @@ impl Popover {
         }
         let vis = ctx
             .theme
-            .overlay_surface_visual(OverlaySurfaceRole::GlassFloating);
+            .overlay_surface_visual(OverlaySurfaceRole::GlassFloating)
+            .with_opacity(0.0);
         let layer = ctx.window.portal_layer_for_overlay(OverlayLayer::HoverCard);
         let root = ctx.mount_in_portal(layer, lay, vis);
         ctx.window.set_pointer_transparent(root, true);
@@ -116,6 +117,7 @@ impl Popover {
             margin: self.margin,
             animate_enter: self.animate_enter,
             visible: false,
+            last_origin: None,
         }
     }
 
@@ -243,6 +245,7 @@ pub struct PersistentHoverCardHandle {
     margin: f32,
     animate_enter: bool,
     visible: bool,
+    last_origin: Option<LogicalPoint>,
 }
 
 impl PersistentHoverCardHandle {
@@ -284,9 +287,11 @@ impl PersistentHoverCardHandle {
                 .map(|e| window.node_z_index(e.container.unwrap_or(e.root)))
                 .max()
                 .is_some_and(|mz| cur_z <= mz);
+        let mut z_changed = false;
         if !in_target_layer || below_modal {
             let z = window.next_portal_z(target_layer);
             window.set_z_index(self.root, z);
+            z_changed = true;
         }
         let origin = PopupPlacement {
             anchor,
@@ -296,8 +301,19 @@ impl PersistentHoverCardHandle {
             margin: self.margin,
         }
         .compute_origin(card_size, window.viewport());
+        let origin_changed = self.last_origin.is_none_or(|prev| {
+            (prev.x.0 - origin.x.0).abs() > 0.01 || (prev.y.0 - origin.y.0).abs() > 0.01
+        });
+        if self.visible && !z_changed && !origin_changed {
+            return;
+        }
         window.shift_positioned_subtree(self.root, origin);
+        self.last_origin = Some(origin);
         if !self.visible {
+            let _ = window.set_visual_style(
+                self.root,
+                theme.overlay_surface_visual(OverlaySurfaceRole::GlassFloating),
+            );
             if self.animate_enter && !theme.config.reduce_motion && !window.reduce_motion() {
                 let from = window.node_motion(self.root).opacity.unwrap_or(0.0);
                 window.animate_scalar(
@@ -351,8 +367,11 @@ impl PersistentHoverCardHandle {
             return;
         }
         self.visible = false;
-        if self.animate_enter && !theme.config.reduce_motion && !window.reduce_motion() {
-            let from = window.node_motion(self.root).opacity.unwrap_or(1.0);
+        let fade_from =
+            (self.animate_enter && !theme.config.reduce_motion && !window.reduce_motion())
+                .then(|| window.node_motion(self.root).opacity.unwrap_or(1.0))
+                .filter(|from| from.is_finite() && *from > 0.0);
+        if let Some(from) = fade_from {
             window.animate_scalar(
                 Some(self.root),
                 PropertyKind::Opacity,
@@ -363,21 +382,29 @@ impl PersistentHoverCardHandle {
             );
         } else {
             window.set_motion_scalar(self.root, PropertyKind::Opacity, 0.0);
+            let _ = window.set_visual_style(
+                self.root,
+                theme
+                    .overlay_surface_visual(OverlaySurfaceRole::GlassFloating)
+                    .with_opacity(0.0),
+            );
         }
         window.mark_scene_dirty();
     }
 
     pub fn apply_theme(&self, window: &mut Window, theme: &Theme) {
         if window.is_alive(self.root) {
-            let _ = window.set_visual_style(
-                self.root,
-                theme.overlay_surface_visual(OverlaySurfaceRole::GlassFloating),
-            );
+            let mut vis = theme.overlay_surface_visual(OverlaySurfaceRole::GlassFloating);
+            if !self.visible {
+                vis = vis.with_opacity(0.0);
+            }
+            let _ = window.set_visual_style(self.root, vis);
         }
     }
 
     pub fn unmount(&mut self, window: &mut Window) {
         self.visible = false;
+        self.last_origin = None;
         if window.is_alive(self.root) {
             window.remove_node(self.root);
         }
@@ -432,7 +459,8 @@ impl HoverCard {
         }
         let vis = ctx
             .theme
-            .overlay_surface_visual(OverlaySurfaceRole::GlassFloating);
+            .overlay_surface_visual(OverlaySurfaceRole::GlassFloating)
+            .with_opacity(0.0);
         let layer = ctx.window.portal_layer_for_overlay(OverlayLayer::HoverCard);
         let root = ctx.mount_in_portal(layer, lay, vis);
         ctx.window.set_pointer_transparent(root, true);
@@ -448,6 +476,7 @@ impl HoverCard {
             margin: self.margin,
             animate_enter: self.animate_enter,
             visible: false,
+            last_origin: None,
         }
     }
 

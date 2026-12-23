@@ -951,6 +951,9 @@ fn segment_square_layout(inner_h: LogicalPx) -> LayoutStyle {
 }
 
 fn sync_capsule_to_button(window: &mut Window, capsule: NodeId, target_btn: NodeId, animate: bool) {
+    if !window.is_alive(capsule) || !window.is_alive(target_btn) {
+        return;
+    }
     let Some(tg) = window.node_geometry(target_btn) else {
         return;
     };
@@ -1341,10 +1344,14 @@ impl SegmentedControl {
             for anc in scroll_ancs {
                 let sel_sc = Rc::clone(&selected);
                 let btns = buttons.clone();
-                ctx.window.on_scroll_change(anc, move |_, win| {
-                    let btn = btns[sel_sc.get()];
-                    sync_capsule_to_button(win, capsule, btn, false);
-                });
+                ctx.window
+                    .on_scroll_change_owned(anc, track, move |_, win| {
+                        let btn = btns[sel_sc.get()];
+                        if !win.is_alive(track) || !win.is_alive(btn) {
+                            return;
+                        }
+                        sync_capsule_to_button(win, capsule, btn, false);
+                    });
             }
         }
         if let Some(cb) = shared {

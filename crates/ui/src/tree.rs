@@ -504,6 +504,7 @@ pub(crate) struct NodeCore {
     pub inherited_patch: InheritedPatch,
     pub inherited_style: Arc<InheritedStyle>,
     pub geometry: LayoutGeometry,
+    pub editor_descendants: u32,
     pub rare: Option<Box<RareData>>,
 }
 
@@ -612,7 +613,21 @@ impl DomTree {
         pub fn visual_style(&self, id: NodeId) -> Option<&Arc<VisualStyle>> { |c| Some(&c?.visual_style) }
         pub fn inherited_style(&self, id: NodeId) -> Option<&Arc<InheritedStyle>> { |c| Some(&c?.inherited_style) }
         pub fn geometry(&self, id: NodeId) -> Option<LayoutGeometry> { |c| Some(c?.geometry) }
+        pub(crate) fn editor_descendants(&self, id: NodeId) -> u32 { |c| c.map_or(0, |n| n.editor_descendants) }
         pub fn rare(&self, id: NodeId) -> Option<&RareData> { |c| c?.rare.as_deref() }
+    }
+
+    pub(crate) fn adjust_editor_descendants(&mut self, node: NodeId, delta: i32) {
+        if delta == 0 || !self.is_alive(node) {
+            return;
+        }
+        let mut cur = Some(node);
+        while let Some(id) = cur {
+            cur = self.slot_mut(id).and_then(|slot| {
+                slot.editor_descendants = slot.editor_descendants.saturating_add_signed(delta);
+                slot.parent
+            });
+        }
     }
 
     pub fn next_sibling(&self, id: NodeId) -> Option<NodeId> {
@@ -684,12 +699,19 @@ impl DomTree {
         if old_p == new_parent {
             return Ok(());
         }
+        let ed_cnt = self.editor_descendants(child);
+        if ed_cnt > 0 {
+            self.adjust_editor_descendants(old_p, -(ed_cnt as i32));
+        }
         self.detach_from_parent(child);
         self.mark_dirty(
             old_p,
             DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
         );
         self.attach_child(new_parent, child);
+        if ed_cnt > 0 {
+            self.adjust_editor_descendants(new_parent, ed_cnt as i32);
+        }
         self.mark_dirty(
             new_parent,
             DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
@@ -744,6 +766,10 @@ impl DomTree {
             return Err(NodeError::Cycle);
         }
         let old_p = self.parent(node).expect("non-root has parent");
+        let ed_cnt = self.editor_descendants(node);
+        if ed_cnt > 0 {
+            self.adjust_editor_descendants(old_p, -(ed_cnt as i32));
+        }
         self.detach_from_parent(node);
         let (mut stack, mut nodes): (SmallVec<[NodeId; 8]>, SmallVec<[NodeId; 8]>) =
             (SmallVec::from_elem(node, 1), SmallVec::new());

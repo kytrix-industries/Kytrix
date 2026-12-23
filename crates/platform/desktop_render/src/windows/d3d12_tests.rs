@@ -4359,3 +4359,82 @@ fn d3d12_translucent_backdrop_blur_dual_source_over_transparent_canvas() {
     let center = raw.pixel_at(64, 64);
     assert!(center[3] > 100 && center[2] > center[0]);
 }
+
+#[test]
+fn d3d12_invisible_backdrop_blur_skips_copy_kawase_and_damage_expansion() {
+    let mut r = D3d12Renderer::new_headless(256, 256, BackendMode::Software).expect("sw");
+    let atlas = TestAtlas::default();
+    let mut dl = TestScene::default();
+    dl.reset([256, 256], hex_linear(0x10141C));
+    let zero_slot = dl.push_motion(
+        GpuMotionSlot {
+            params: [0.0, 0.0, 0.0, 0.0],
+            ..GpuMotionSlot::IDENTITY
+        },
+        false,
+    );
+    let nan_slot = dl.push_motion(
+        GpuMotionSlot {
+            params: [f32::NAN, 0.0, 0.0, 0.0],
+            ..GpuMotionSlot::IDENTITY
+        },
+        false,
+    );
+    dl.emit_quad(EffectQuad::solid(
+        [0.0, 0.0, 256.0, 256.0],
+        [0.0; 4],
+        hex_linear(0x1E293B),
+        0,
+        0,
+    ));
+    dl.emit_backdrop_blur(BackdropBlurItem {
+        rect: [0.0, 0.0, 120.0, 120.0],
+        radii: [8.0; 4],
+        blur_px: 32.0,
+        clip_id: 0,
+        motion_id: zero_slot,
+        pad: 0,
+    });
+    dl.emit_backdrop_blur(BackdropBlurItem {
+        rect: [10.0, 10.0, 80.0, 80.0],
+        radii: [8.0; 4],
+        blur_px: 32.0,
+        clip_id: 0,
+        motion_id: nan_slot,
+        pad: 0,
+    });
+    let pkt = dl.packet();
+    assert_eq!(
+        expand_rect_over_backdrops([4, 4, 16, 16], pkt.backdrop_blurs, &pkt, (256, 256)),
+        RenderDamage::Partial([4, 4, 16, 16])
+    );
+    let _ = r.render_first_frame(&pkt, &atlas).expect("inv only");
+    assert_eq!(r.backdrop_copy_count(), 0);
+    assert_eq!(r.kawase_pass_count(), 0);
+    assert!(r.backdrop_capacity().is_none());
+
+    let vis_slot = dl.push_motion(
+        GpuMotionSlot {
+            params: [0.8, 0.0, 0.0, 0.0],
+            ..GpuMotionSlot::IDENTITY
+        },
+        false,
+    );
+    dl.emit_backdrop_blur(BackdropBlurItem {
+        rect: [140.0, 140.0, 40.0, 40.0],
+        radii: [4.0; 4],
+        blur_px: 8.0,
+        clip_id: 0,
+        motion_id: vis_slot,
+        pad: 0,
+    });
+    dl.generation += 1;
+    let pkt_mix = dl.packet();
+    assert_eq!(
+        expand_rect_over_backdrops([4, 4, 16, 16], pkt_mix.backdrop_blurs, &pkt_mix, (256, 256)),
+        RenderDamage::Partial([4, 4, 16, 16])
+    );
+    let _ = r.render_frame(&pkt_mix, &atlas).expect("mixed bd");
+    assert_eq!(r.backdrop_copy_count(), 1);
+    assert_eq!(r.kawase_pass_count(), 2);
+}

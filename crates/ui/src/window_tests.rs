@@ -3355,3 +3355,634 @@ fn non_primary_pointer_does_not_press_or_activate() {
     headless.click(wid, btn_c.x.0, btn_c.y.0);
     assert_eq!(btn_activates.get(), 1);
 }
+
+#[test]
+fn persistent_hover_card_culls_when_hidden_and_guards_noop_present() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Software);
+    let wid = headless
+        .create_window(
+            "persistent-card-cull",
+            LogicalSize::new(px(400.0), px(300.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let (anchor, mut card, mut pop, anim_box) = {
+        let w = headless.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = ctx.root();
+        let anchor = ctx.mount_box_plain(
+            root,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(40.0), px(40.0))
+                .size(px(80.0), px(24.0)),
+        );
+        let anim_box = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(260.0), px(40.0))
+                .size(px(30.0), px(30.0)),
+            VisualStyle::default().with_background(theme.palette.accent),
+        );
+        let card = HoverCard::new()
+            .animate_enter(true)
+            .mount_persistent(&mut ctx, |c, p| {
+                let _ = c.mount_box_plain(p, LayoutStyle::default().size(px(100.0), px(40.0)));
+            });
+        let pop = Popover::new()
+            .animate_enter(false)
+            .mount_persistent(&mut ctx, |c, p| {
+                let _ = c.mount_box_plain(p, LayoutStyle::default().size(px(90.0), px(36.0)));
+            });
+        (anchor, card, pop, anim_box)
+    };
+    let _ = headless.step_window(wid, 16.0).expect("init");
+    {
+        let w = headless.window(wid).expect("w");
+        assert!(w.display_list().backdrop_blurs.is_empty());
+        assert!(
+            w.node_geometry(card.root())
+                .expect("g")
+                .local_rect
+                .size
+                .width
+                .0
+                > 0.0
+        );
+        assert!(
+            w.node_geometry(pop.root())
+                .expect("g")
+                .local_rect
+                .size
+                .width
+                .0
+                > 0.0
+        );
+        assert_eq!(w.visual_style(card.root()).expect("v").opacity, 0.0);
+        assert_eq!(w.visual_style(pop.root()).expect("v").opacity, 0.0);
+    }
+    {
+        let w = headless.window_mut(wid).expect("w");
+        card.apply_theme(w, &theme);
+        assert_eq!(w.visual_style(card.root()).expect("v").opacity, 0.0);
+        pop.show_anchored(w, anchor, &theme);
+    }
+    let _ = headless.step_window(wid, 16.0).expect("pop show");
+    assert_eq!(
+        headless
+            .window(wid)
+            .expect("w")
+            .display_list()
+            .backdrop_blurs
+            .len(),
+        1
+    );
+    {
+        let w = headless.window_mut(wid).expect("w");
+        pop.show_anchored(w, anchor, &theme);
+        assert!(!w.needs_work());
+    }
+    let idle_out = headless.step_window(wid, 16.0).expect("pop noop");
+    assert!(idle_out.idle);
+    {
+        let w = headless.window_mut(wid).expect("w");
+        pop.hide(w, &theme);
+        assert_eq!(w.visual_style(pop.root()).expect("v").opacity, 0.0);
+    }
+    let _ = headless.step_window(wid, 16.0).expect("pop hide");
+    assert!(
+        headless
+            .window(wid)
+            .expect("w")
+            .display_list()
+            .backdrop_blurs
+            .is_empty()
+    );
+
+    {
+        let w = headless.window_mut(wid).expect("w");
+        card.show_anchored(w, anchor, &theme);
+        assert_eq!(w.visual_style(card.root()).expect("v").opacity, 1.0);
+    }
+    let _ = headless.step_window(wid, 16.0).expect("card enter 1");
+    let _ = headless.step_window(wid, 300.0).expect("card enter settle");
+    assert_eq!(
+        headless
+            .window(wid)
+            .expect("w")
+            .display_list()
+            .backdrop_blurs
+            .len(),
+        1
+    );
+    {
+        let w = headless.window_mut(wid).expect("w");
+        card.apply_theme(w, &theme);
+        assert_eq!(w.visual_style(card.root()).expect("v").opacity, 1.0);
+        card.hide(w, &theme);
+    }
+    let _ = headless.step_window(wid, 16.0).expect("card exit mid");
+    let _ = headless.step_window(wid, 400.0).expect("card exit settle");
+    headless.window_mut(wid).expect("w").mark_scene_dirty();
+    let _ = headless.step_window(wid, 16.0).expect("card culled");
+    assert!(
+        headless
+            .window(wid)
+            .expect("w")
+            .display_list()
+            .backdrop_blurs
+            .is_empty()
+    );
+
+    {
+        let w = headless.window_mut(wid).expect("w");
+        w.animate_scalar(
+            Some(anim_box),
+            PropertyKind::Opacity,
+            0.2,
+            1.0,
+            TransitionCurve::Timed {
+                duration_s: 0.5,
+                easing: Easing::Linear,
+                repeat: RepeatMode::Once,
+            },
+            0.0,
+        );
+    }
+    let _ = headless.step_window(wid, 16.0).expect("anim prime");
+    let mot = headless.step_window(wid, 16.0).expect("anim motion only");
+    assert!(mot.motion_only_update);
+
+    {
+        let w = headless.window_mut(wid).expect("w");
+        card.show_anchored(w, anchor, &theme);
+        w.set_motion_scalar(card.root(), PropertyKind::Opacity, 0.0);
+        card.hide(w, &theme);
+        assert_eq!(w.visual_style(card.root()).expect("v").opacity, 0.0);
+        card.unmount(w);
+        assert!(!card.is_visible());
+    }
+}
+
+#[test]
+fn paint_scene_culls_offscreen_state_style_and_clips_with_live_editor() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Software);
+    let wid = headless
+        .create_window(
+            "cull-state-editor",
+            LogicalSize::new(px(300.0), px(200.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let (
+        header_ed,
+        on_btn,
+        off_clip_card,
+        off_clip_child,
+        off_unclipped,
+        off_ed_txt,
+        off_ed_host,
+        capturable,
+        captured_moves,
+        focused_keys,
+    ) = {
+        let w = headless.window_mut(wid).expect("w");
+        let root = w.root();
+        let _ = w.set_layout_style(root, LayoutStyle::default().column());
+        let header_ed = w
+            .create_text(
+                root,
+                crate::tree::TextNodeId(1),
+                LayoutStyle::default().size(px(120.0), px(24.0)),
+                VisualStyle::default(),
+                TextContent::plain("search"),
+            )
+            .expect("header_ed");
+        w.insert_editor(header_ed, TextEditor::with_text("search"));
+
+        let sc = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .column()
+                    .size(px(280.0), px(120.0))
+                    .overflow_hidden(),
+                VisualStyle::default(),
+            )
+            .expect("sc");
+        w.enable_scroll(sc, ScrollAxes::Vertical);
+
+        let st = NodeStateStyle {
+            hover: Some(crate::style::StateStyleTarget {
+                fill: Some(theme.palette.control_hover),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let on_btn = w
+            .create_box(
+                sc,
+                LayoutStyle::default()
+                    .size(px(100.0), px(30.0))
+                    .flex_shrink(0.0),
+                VisualStyle::default().with_background(theme.palette.control),
+            )
+            .expect("on_btn");
+        w.set_state_style(on_btn, st.clone());
+
+        let _spacer = w
+            .create_box(
+                sc,
+                LayoutStyle::default()
+                    .size(px(100.0), px(400.0))
+                    .flex_shrink(0.0),
+                VisualStyle::default(),
+            )
+            .expect("spacer");
+
+        let off_clip_card = w
+            .create_box(
+                sc,
+                LayoutStyle::default()
+                    .size(px(100.0), px(40.0))
+                    .flex_shrink(0.0)
+                    .overflow_hidden(),
+                VisualStyle::default().with_background(theme.palette.control),
+            )
+            .expect("off_clip_card");
+        w.set_state_style(off_clip_card, st.clone());
+        let off_clip_child = w
+            .create_box(
+                off_clip_card,
+                LayoutStyle::default().size(px(60.0), px(20.0)),
+                VisualStyle::default().with_background(theme.palette.accent),
+            )
+            .expect("off_clip_child");
+        w.set_motion_scalar(off_clip_child, PropertyKind::Opacity, 0.8);
+
+        let off_unclipped = w
+            .create_box(
+                sc,
+                LayoutStyle::default()
+                    .size(px(100.0), px(30.0))
+                    .flex_shrink(0.0),
+                VisualStyle::default().with_background(theme.palette.control),
+            )
+            .expect("off_unclipped");
+        w.set_state_style(off_unclipped, st);
+
+        let off_ed_wrap = w
+            .create_box(
+                sc,
+                LayoutStyle::default()
+                    .size(px(120.0), px(28.0))
+                    .flex_shrink(0.0)
+                    .overflow_hidden(),
+                VisualStyle::default(),
+            )
+            .expect("off_ed_wrap");
+        let off_ed_host = w
+            .create_box(
+                off_ed_wrap,
+                LayoutStyle::default().size(px(100.0), px(24.0)),
+                VisualStyle::default(),
+            )
+            .expect("off_ed_host");
+        let off_ed_txt = w
+            .create_text(
+                off_ed_host,
+                crate::tree::TextNodeId(2),
+                LayoutStyle::default().size(px(100.0), px(24.0)),
+                VisualStyle::default(),
+                TextContent::plain("offscreen-ed"),
+            )
+            .expect("off_ed_txt");
+        let mut cross_ed = TextEditor::with_text("offscreen-ed");
+        cross_ed.target_text_node = Some(off_ed_txt);
+        w.insert_editor(off_ed_host, cross_ed);
+
+        let capturable = w
+            .create_box(
+                sc,
+                LayoutStyle::default()
+                    .size(px(80.0), px(24.0))
+                    .flex_shrink(0.0),
+                VisualStyle::default(),
+            )
+            .expect("capturable");
+        w.set_focus_policy(capturable, FocusPolicy::TabStop);
+        let captured_moves = Rc::new(Cell::new(0usize));
+        let cm = Rc::clone(&captured_moves);
+        let focused_keys = Rc::new(Cell::new(0usize));
+        let fk = Rc::clone(&focused_keys);
+        w.on_event(capturable, EventPhase::Target, move |ev, _| {
+            match ev.event {
+                RoutedEvent::PointerMove { .. } => cm.set(cm.get() + 1),
+                RoutedEvent::KeyDown { .. } => fk.set(fk.get() + 1),
+                _ => {}
+            }
+            Propagation::Stop
+        });
+
+        (
+            header_ed,
+            on_btn,
+            off_clip_card,
+            off_clip_child,
+            off_unclipped,
+            off_ed_txt,
+            off_ed_host,
+            capturable,
+            captured_moves,
+            focused_keys,
+        )
+    };
+    let _ = headless.step_window(wid, 16.0).expect("init");
+    {
+        let w = headless.window(wid).expect("w");
+        assert!(w.tree().editor_descendants(w.root()) == 2);
+        assert!(w.tree().editor_descendants(off_clip_card) == 0);
+        assert!(!w.motion().has_slot(off_clip_card));
+        assert!(!w.motion().has_slot(off_clip_child));
+        assert!(w.motion().has_slot(on_btn));
+        assert!(w.display_list().quads.len() == 1);
+        assert!(w.hit_test(LogicalPoint::new(px(10.0), px(40.0))) == Some(on_btn));
+        assert!(w.hit_test(LogicalPoint::new(px(10.0), px(500.0))).is_none());
+    }
+    {
+        let w = headless.window_mut(wid).expect("w");
+        w.animate_scalar(
+            Some(on_btn),
+            PropertyKind::Opacity,
+            0.3,
+            1.0,
+            TransitionCurve::Timed {
+                duration_s: 0.5,
+                easing: Easing::Linear,
+                repeat: RepeatMode::Once,
+            },
+            0.0,
+        );
+    }
+    let mot = headless.step_window(wid, 16.0).expect("on_btn motion only");
+    assert!(mot.motion_only_update);
+
+    {
+        let w = headless.window_mut(wid).expect("w");
+        w.set_motion_scalar(off_clip_card, PropertyKind::TranslateY, -450.0);
+    }
+    let unculled = headless.step_window(wid, 16.0).expect("affine uncull");
+    assert!(unculled.did_paint);
+    assert!(
+        headless
+            .window(wid)
+            .expect("w")
+            .motion()
+            .has_slot(off_clip_card)
+    );
+
+    {
+        let w = headless.window_mut(wid).expect("w");
+        w.capture_pointer(capturable);
+        w.focus_node(capturable, true);
+    }
+    headless.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(10.0), px(10.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    headless.inject_input(
+        wid,
+        InputKind::Key {
+            code: KeyCode::Enter,
+            state: KeyState::Down,
+            modifiers: Modifiers::empty(),
+            repeat: false,
+            text: None,
+        },
+    );
+    assert_eq!(captured_moves.get(), 1);
+    assert_eq!(focused_keys.get(), 1);
+
+    {
+        let w = headless.window_mut(wid).expect("w");
+        let mut rep_ed = TextEditor::with_text("retargeted");
+        rep_ed.target_text_node = Some(header_ed);
+        w.insert_editor(off_ed_host, rep_ed);
+        assert_eq!(w.tree().editor_descendants(off_ed_txt), 0);
+        assert_eq!(w.tree().editor_descendants(header_ed), 2);
+        w.remove_node(off_ed_host);
+        assert_eq!(w.tree().editor_descendants(header_ed), 1);
+        let _ = off_unclipped;
+    }
+}
+
+#[test]
+fn owned_scroll_observers_pruned_on_remove_and_flush() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Software);
+    let wid = headless
+        .create_window(
+            "scroll-obs-prune",
+            LogicalSize::new(px(400.0), px(300.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let (anc_vp, sb, sb_host, seg, slider) = {
+        let w = headless.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = ctx.root();
+        let sa = ScrollArea::new()
+            .layout(LayoutStyle::default().size(px(360.0), px(160.0)))
+            .axes(ScrollAxes::Vertical)
+            .mount(&mut ctx, root);
+        let content = ctx.mount_box_plain(
+            sa.viewport(),
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .height(px(800.0))
+                .flex_shrink(0.0),
+        );
+        let sb_host = ctx.mount_box_plain(
+            content,
+            LayoutStyle::default()
+                .size(px(120.0), px(80.0))
+                .relative()
+                .flex_shrink(0.0),
+        );
+        let sb = OverlayScrollbar::vertical().mount(&mut ctx, sb_host, |_| {});
+        let seg = SegmentedControl::new(
+            vec![
+                SegmentedOption::new("a", "A"),
+                SegmentedOption::new("b", "B"),
+            ],
+            0,
+        )
+        .mount(&mut ctx, content);
+        let slider = Slider::new(0.0, 100.0, 50.0)
+            .width(px(140.0))
+            .mount(&mut ctx, content);
+        (sa.viewport(), sb, sb_host, seg, slider)
+    };
+    let _ = headless.step_window(wid, 16.0).expect("init");
+    {
+        let w = headless.window_mut(wid).expect("w");
+        w.set_scroll_offset(anc_vp, LogicalPoint::new(px(0.0), px(20.0)));
+        w.remove_node(sb.thumb());
+        w.remove_node(seg.buttons()[0]);
+        w.remove_node(slider.track());
+        w.set_scroll_offset(anc_vp, LogicalPoint::new(px(0.0), px(40.0)));
+
+        w.remove_node(sb_host);
+        w.remove_node(seg.root());
+        w.remove_node(slider.root());
+
+        let dead = NodeId::new(999, 99, 0);
+        let fired = Rc::new(Cell::new(0usize));
+        let f_dead = Rc::clone(&fired);
+        w.on_scroll_change_owned(anc_vp, dead, move |_, _| f_dead.set(f_dead.get() + 1));
+        let owner_b = w
+            .create_box(w.root(), LayoutStyle::default(), VisualStyle::default())
+            .expect("owner_b");
+        let owner_a = w
+            .create_box(w.root(), LayoutStyle::default(), VisualStyle::default())
+            .expect("owner_a");
+        w.on_scroll_change_owned(anc_vp, owner_a, move |_, win| {
+            win.remove_node(owner_b);
+        });
+        let f_b = Rc::clone(&fired);
+        w.on_scroll_change_owned(anc_vp, owner_b, move |_, _| f_b.set(f_b.get() + 1));
+        w.set_scroll_offset(anc_vp, LogicalPoint::new(px(0.0), px(60.0)));
+        assert_eq!(fired.get(), 0);
+        w.remove_node(owner_a);
+
+        let temp_sc = w
+            .create_box(
+                w.root(),
+                LayoutStyle::default().size(px(80.0), px(80.0)),
+                VisualStyle::default(),
+            )
+            .expect("temp_sc");
+        w.enable_scroll(temp_sc, ScrollAxes::Vertical);
+        let ext_owner = w
+            .create_box(w.root(), LayoutStyle::default(), VisualStyle::default())
+            .expect("ext_owner");
+        w.on_scroll_change_owned(temp_sc, ext_owner, move |_, _| {});
+        w.remove_node(temp_sc);
+
+        let self_sc = w
+            .create_box(
+                w.root(),
+                LayoutStyle::default().size(px(80.0), px(80.0)),
+                VisualStyle::default(),
+            )
+            .expect("self_sc");
+        w.enable_scroll(self_sc, ScrollAxes::Vertical);
+        w.on_scroll_change_owned(self_sc, ext_owner, move |_, win| {
+            win.remove_node(self_sc);
+        });
+        w.interaction_tree_scroll_mut().2.mark_mutated(self_sc);
+        w.flush_scroll_observers();
+        w.remove_node(ext_owner);
+    }
+}
+
+#[test]
+fn set_overlay_placement_is_noop_when_unchanged_and_delayed_scrollbar_sleeps() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Software);
+    let wid = headless
+        .create_window(
+            "overlay-noop-and-delay",
+            LogicalSize::new(px(400.0), px(300.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let (pid, anchor, placement, sa) = {
+        let w = headless.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = ctx.root();
+        let anchor = ctx.mount_box_plain(root, LayoutStyle::default().size(px(60.0), px(24.0)));
+        let sa = ScrollArea::new()
+            .layout(LayoutStyle::default().size(px(200.0), px(120.0)))
+            .axes(ScrollAxes::Vertical)
+            .mount(&mut ctx, root);
+        ctx.mount_box_plain(
+            sa.viewport(),
+            LayoutStyle::default()
+                .width_percent(1.0)
+                .height(px(600.0))
+                .flex_shrink(0.0),
+        );
+        let placement = PopupPlacement {
+            anchor: LogicalRect::new(px(10.0), px(10.0), px(60.0), px(24.0)),
+            side: PopupSide::Bottom,
+            align: PopupAlign::Start,
+            offset: 4.0,
+            margin: 8.0,
+        };
+        let (pid, _) = ctx.window.open_floating_overlay(
+            Some(anchor),
+            Some(anchor),
+            PopupKind::Popover,
+            Some(placement),
+            false,
+            LayoutStyle::default().size(px(80.0), px(40.0)),
+            VisualStyle::default(),
+            None,
+        );
+        (pid, anchor, placement, sa)
+    };
+    let _ = headless.step_window(wid, 16.0).expect("init");
+    {
+        let w = headless.window_mut(wid).expect("w");
+        assert!(!w.needs_work());
+        w.set_overlay_placement(PopupId(9999), None, None);
+        assert!(!w.needs_work());
+        w.set_overlay_placement(pid, Some(anchor), Some(placement));
+        assert!(!w.needs_work());
+        let moved = PopupPlacement {
+            offset: 8.0,
+            ..placement
+        };
+        w.set_overlay_placement(pid, Some(anchor), Some(moved));
+        assert!(w.needs_work());
+    }
+    let _ = headless.step_window(wid, 16.0).expect("moved settle");
+
+    let host_r = headless
+        .window(wid)
+        .expect("w")
+        .node_screen_rect(sa.outer());
+    headless.inject_input(
+        wid,
+        InputKind::Scroll {
+            position: host_r.center(),
+            delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(60.0))),
+            phase: ScrollPhase::Update,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = headless.step_window(wid, 16.0).expect("wheel pulse frame");
+    {
+        let w = headless.window(wid).expect("w");
+        let now = w.clock_s();
+        assert!(!w.needs_work());
+        let wake = w
+            .next_wake_deadline_s(now)
+            .expect("delayed scrollbar fade wake");
+        assert!(wake > now + 0.45 && wake <= now + 0.51);
+    }
+    let _ = headless.step_window(wid, 510.0).expect("decay start");
+    assert!(headless.window(wid).expect("w").needs_work());
+    let _ = headless.step_window(wid, 300.0).expect("decay finish");
+    let w = headless.window(wid).expect("w");
+    assert!(!w.needs_work());
+    assert!(w.next_wake_deadline_s(w.clock_s()).is_none());
+}

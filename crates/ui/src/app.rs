@@ -2,6 +2,7 @@ use std::{rc::Rc, sync::Arc};
 
 use accesskit::{Action, ActionData, ActionRequest, Role, Toggled, TreeUpdate};
 use ahash::{AHashMap, AHashSet};
+use smallvec::SmallVec;
 use smol_str::SmolStr;
 use taffy::{AvailableSpace, style::Display};
 
@@ -70,6 +71,11 @@ pub enum LocalLayer {
 
 pub type ScrollObserver = Box<dyn FnMut(&ScrollState, &mut Window)>;
 pub type LayoutObserver = Box<dyn FnMut(&LayoutGeometry, &mut Window)>;
+
+struct ScrollObserverEntry {
+    owner: Option<NodeId>,
+    callback: ScrollObserver,
+}
 
 const PORTAL_ROOT_Z_INDEX: i32 = 100_000;
 pub(crate) const PORTAL_LAYER_STRIDE: i32 = 1_000_000;
@@ -168,7 +174,8 @@ pub struct Window {
     portal_seq: i32,
     layout: LayoutStore,
     scroll: ScrollStore,
-    scroll_observers: AHashMap<NodeId, Vec<ScrollObserver>>,
+    scroll_observers: AHashMap<NodeId, Vec<ScrollObserverEntry>>,
+    scroll_observer_owners: AHashMap<NodeId, SmallVec<[NodeId; 4]>>,
     layout_observers: AHashMap<NodeId, Vec<LayoutObserver>>,
     layout_observer_last: AHashMap<NodeId, LayoutGeometry>,
     texts: TextStore,
@@ -199,6 +206,7 @@ pub struct Window {
     deferred_removals: Vec<(NodeId, AnimationHandle)>,
     node_scopes: AHashMap<NodeId, ScopeId>,
     pending_disposed_scopes: Vec<ScopeId>,
+    culled_clip_roots: AHashSet<NodeId>,
     caret_reset_s: f64,
     last_caret_visible: bool,
     scene_dirty: bool,
@@ -247,6 +255,7 @@ impl Window {
             layout: LayoutStore::default(),
             scroll: ScrollStore::default(),
             scroll_observers: AHashMap::new(),
+            scroll_observer_owners: AHashMap::new(),
             layout_observers: AHashMap::new(),
             layout_observer_last: AHashMap::new(),
             texts: TextStore::default(),
@@ -277,6 +286,7 @@ impl Window {
             deferred_removals: Vec::new(),
             node_scopes: AHashMap::new(),
             pending_disposed_scopes: Vec::new(),
+            culled_clip_roots: AHashSet::new(),
             caret_reset_s: 0.0,
             last_caret_visible: true,
             scene_dirty: true,
@@ -781,6 +791,12 @@ impl Window {
             return None;
         }
         let mut earliest = self.pacer.next_deadline_s(now_s, self.needs_work());
+        if let Some(anim_dl) = self
+            .timeline
+            .next_delayed_start_s(|n| self.is_anim_paintable(n))
+        {
+            earliest = Some(earliest.map_or(anim_dl, |e| e.min(anim_dl)));
+        }
         if let Some(td) = self.tooltip.next_deadline_s() {
             earliest = Some(earliest.map_or(td, |e| e.min(td)));
         }
@@ -910,7 +926,16 @@ impl Window {
         self.pacer.request_redraw();
     }
     pub fn insert_editor(&mut self, node: NodeId, editor: TextEditor) {
-        self.editors.insert(node, editor);
+        let new_target = editor.target_text_node.unwrap_or(node);
+        if let Some(prev) = self.editors.insert(node, editor) {
+            let prev_target = prev.target_text_node.unwrap_or(node);
+            if prev_target != new_target {
+                self.tree.adjust_editor_descendants(prev_target, -1);
+                self.tree.adjust_editor_descendants(new_target, 1);
+            }
+        } else {
+            self.tree.adjust_editor_descendants(new_target, 1);
+        }
         self.tree
             .mark_dirty(node, DirtyFlags::PAINT | DirtyFlags::A11Y);
     }
@@ -963,14 +988,45 @@ impl Window {
         node: NodeId,
         observer: impl FnMut(&ScrollState, &mut Window) + 'static,
     ) {
-        self.register_scroll_observer(node, Box::new(observer));
+        self.register_scroll_observer(node, None, Box::new(observer));
     }
-    fn register_scroll_observer(&mut self, node: NodeId, observer: ScrollObserver) {
-        if self.tree.is_alive(node) {
-            self.scroll_observers
-                .entry(node)
-                .or_default()
-                .push(observer);
+    pub fn on_scroll_change_owned(
+        &mut self,
+        node: NodeId,
+        owner: NodeId,
+        observer: impl FnMut(&ScrollState, &mut Window) + 'static,
+    ) {
+        self.register_scroll_observer(node, Some(owner), Box::new(observer));
+    }
+    fn register_scroll_observer(
+        &mut self,
+        node: NodeId,
+        owner: Option<NodeId>,
+        observer: ScrollObserver,
+    ) {
+        if !self.tree.is_alive(node) || owner.is_some_and(|o| !self.tree.is_alive(o)) {
+            return;
+        }
+        self.scroll_observers
+            .entry(node)
+            .or_default()
+            .push(ScrollObserverEntry {
+                owner,
+                callback: observer,
+            });
+        if let Some(owner_node) = owner {
+            let targets = self.scroll_observer_owners.entry(owner_node).or_default();
+            if !targets.contains(&node) {
+                targets.push(node);
+            }
+        }
+    }
+    fn drop_scroll_observer_owner_ref(&mut self, owner: NodeId, target: NodeId) {
+        if let Some(targets) = self.scroll_observer_owners.get_mut(&owner) {
+            targets.retain(|t| *t != target);
+            if targets.is_empty() {
+                self.scroll_observer_owners.remove(&owner);
+            }
         }
     }
     pub(crate) fn flush_scroll_observers(&mut self) {
@@ -985,15 +1041,27 @@ impl Window {
             let Some(mut list) = self.scroll_observers.remove(&node) else {
                 continue;
             };
-            for obs in &mut list {
-                obs(&state, self);
-            }
+            list.retain_mut(|obs| {
+                if obs.owner.is_some_and(|o| !self.tree.is_alive(o)) {
+                    return false;
+                }
+                (obs.callback)(&state, self);
+                obs.owner.is_none_or(|o| self.tree.is_alive(o))
+            });
             if self.tree.is_alive(node) {
-                if let Some(existing) = self.scroll_observers.get_mut(&node) {
-                    list.append(existing);
-                    *existing = list;
-                } else {
-                    self.scroll_observers.insert(node, list);
+                if !list.is_empty() {
+                    if let Some(existing) = self.scroll_observers.get_mut(&node) {
+                        list.append(existing);
+                        *existing = list;
+                    } else {
+                        self.scroll_observers.insert(node, list);
+                    }
+                }
+            } else {
+                for entry in list {
+                    if let Some(owner) = entry.owner {
+                        self.drop_scroll_observer_owner_ref(owner, node);
+                    }
                 }
             }
         }
@@ -1243,6 +1311,18 @@ impl Window {
         anchor_node: Option<NodeId>,
         placement: Option<PopupPlacement>,
     ) {
+        let Some(entry) = self
+            .interaction
+            .popups
+            .entries()
+            .iter()
+            .find(|e| e.id == id)
+        else {
+            return;
+        };
+        if entry.anchor_node == anchor_node && entry.placement == placement {
+            return;
+        }
         self.interaction
             .popups
             .set_placement(id, anchor_node, placement);
@@ -1434,6 +1514,12 @@ impl Window {
     }
     pub(crate) fn motion_mut(&mut self) -> &mut MotionTable {
         &mut self.motion
+    }
+    pub(crate) fn clear_culled_clip_roots(&mut self) {
+        self.culled_clip_roots.clear();
+    }
+    pub(crate) fn record_culled_clip_root(&mut self, node: NodeId) {
+        self.culled_clip_roots.insert(node);
     }
     pub fn pacer(&self) -> &FramePacer {
         &self.pacer
@@ -2064,8 +2150,10 @@ impl Window {
                 .popups
                 .take_owned_in_subtree(&self.tree, node)
         };
-        let has_sc_obs = !self.scroll_observers.is_empty();
+        let has_sc_obs =
+            !self.scroll_observers.is_empty() || !self.scroll_observer_owners.is_empty();
         let has_lay_obs = !self.layout_observers.is_empty();
+        let has_culled = !self.culled_clip_roots.is_empty();
         let nodes = self.tree.remove_subtree(node).expect("live non-root");
         let stale_tip = if nodes.len() <= 16 {
             let tip = self.tooltip.on_nodes_removed(&|n| nodes.contains(&n));
@@ -2090,15 +2178,37 @@ impl Window {
             self.charts.remove(n);
             self.images.remove(&n);
             self.scroll.remove_node(n);
+            if has_culled {
+                self.culled_clip_roots.remove(&n);
+            }
             if has_sc_obs {
-                self.scroll_observers.remove(&n);
+                if let Some(removed_entries) = self.scroll_observers.remove(&n) {
+                    for entry in removed_entries {
+                        if let Some(owner) = entry.owner {
+                            self.drop_scroll_observer_owner_ref(owner, n);
+                        }
+                    }
+                }
+                if let Some(targets) = self.scroll_observer_owners.remove(&n) {
+                    for target in targets {
+                        if let Some(list) = self.scroll_observers.get_mut(&target) {
+                            list.retain(|e| e.owner != Some(n));
+                            if list.is_empty() {
+                                self.scroll_observers.remove(&target);
+                            }
+                        }
+                    }
+                }
             }
             if has_lay_obs {
                 self.layout_observers.remove(&n);
                 self.layout_observer_last.remove(&n);
             }
             if has_ed {
-                self.editors.remove(&n);
+                if let Some(removed_ed) = self.editors.remove(&n) {
+                    let target = removed_ed.target_text_node.unwrap_or(n);
+                    self.tree.adjust_editor_descendants(target, -1);
+                }
                 self.editor_layouts.remove(&n);
             }
             if has_st {
@@ -2497,7 +2607,23 @@ impl Window {
                     .is_some_and(|ls| ls.taffy.display != Display::None)
                 && !self.tree.geometry(id).is_some_and(|g| g.overflow_hidden)
                 && self.tree.visual_style(id).is_none_or(|v| v.opacity > 0.0)
+                && !self.timeline.is_node_settled_invisible(id)
         })
+    }
+
+    fn is_culled_by_clip(&self, node: NodeId) -> bool {
+        if self.culled_clip_roots.is_empty() {
+            return false;
+        }
+        if self.culled_clip_roots.contains(&node) && !self.timeline.node_has_affine_track(node) {
+            return true;
+        }
+        std::iter::successors(self.tree.parent(node), |&n| self.tree.parent(n))
+            .any(|anc| self.culled_clip_roots.contains(&anc))
+    }
+
+    fn is_anim_paintable(&self, node: NodeId) -> bool {
+        self.is_paintable(node) && !self.is_culled_by_clip(node)
     }
 
     fn node_screen_phys_rect(&self, node: NodeId, dpr: f32) -> [f32; 4] {
@@ -2558,7 +2684,9 @@ impl Window {
             || self.tree.dirty.paint_dirty
             || self.tree.dirty.layout_dirty
             || !self.tree.dirty.style_cascade.is_empty()
-            || self.timeline.has_active_matching(|n| self.is_paintable(n))
+            || self
+                .timeline
+                .has_running_matching(|n| self.is_anim_paintable(n))
             || !self.deferred_removals.is_empty()
             || self.pacer.redraw_requested
     }
@@ -2631,7 +2759,7 @@ impl Window {
         let motion_pending = anim > 0 || self.motion_dirty || self.motion_present_pending;
         if motion_pending
             && self.timeline.any_animated_node(|n| {
-                if !self.is_paintable(n) {
+                if !self.is_anim_paintable(n) {
                     return false;
                 }
                 if !self.motion.has_slot(n) {

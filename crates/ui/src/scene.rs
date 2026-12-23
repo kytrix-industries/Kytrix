@@ -273,6 +273,7 @@ pub(crate) fn paint_scene(
     w.display_list_mut().reset(vp, clear_color);
     w.hitboxes_mut().clear();
     w.motion_mut().clear();
+    w.clear_culled_clip_roots();
     Painter {
         w,
         shaper,
@@ -317,6 +318,7 @@ impl Painter<'_> {
             vis,
             kind,
             child_cnt,
+            editor_descendants,
             ptr_ev,
             enabled,
             cursor,
@@ -354,6 +356,7 @@ impl Painter<'_> {
                 Arc::clone(&c.visual_style),
                 c.kind,
                 c.children.len(),
+                c.editor_descendants,
                 c.inherited_style.pointer_events
                     && !c.rare.as_deref().is_some_and(|r| r.pointer_transparent),
                 c.inherited_style.enabled,
@@ -386,13 +389,31 @@ impl Painter<'_> {
             Some((s, _)) => (s, true),
             None => (NodeMotionSnapshot::IDENTITY, false),
         };
-        let anim_layer = snap.opacity.is_some_and(|o| o < 0.999)
-            || self.w.timeline().node_has_active_opacity(node);
+        let active_opacity = self.w.timeline().node_has_active_opacity(node);
+        if has_binding && snap.opacity.is_some_and(|o| o <= 0.0) && !active_opacity {
+            return;
+        }
+        let has_out = vis.shadow.is_some() || vis.focus_ring.is_some() || st.has_out;
+        let affine_anim = self.w.timeline().node_has_affine_track(node);
+        let pre_untr = !affine_anim
+            && !self.w.motion().is_affine_animated(w.inherit_slot)
+            && !has_static_tf
+            && w.tf.is_identity()
+            && snap.rect_override().is_none();
+        if pre_untr
+            && !hits_aabb(dr, w.clip_aabb)
+            && !has_out
+            && clip != Clip::None
+            && editor_descendants == 0
+        {
+            self.w.record_culled_clip_root(node);
+            return;
+        }
+        let anim_layer = snap.opacity.is_some_and(|o| o < 0.999) || active_opacity;
         let layer = !has_bd && child_cnt > 0 && (node_op < 0.999 || anim_layer);
         let need_slot =
             has_binding || st.present || has_static_tf || (layer && w.inherit_slot != 0);
         let (own_slot, inherit_slot, layer_slot) = if need_slot {
-            let affine_anim = self.w.timeline().node_has_affine_track(node);
             let static_phys = if has_static_tf {
                 Affine2D {
                     tx: static_tf.tx * dpr,
@@ -421,12 +442,10 @@ impl Painter<'_> {
         } else {
             w.tf
         };
-        let untr = own_slot == 0 && world_tf.is_identity();
-        let on_screen = !untr || snap.rect_override().is_some() || hits_aabb(dr, w.clip_aabb);
-        let has_out = vis.shadow.is_some() || vis.focus_ring.is_some() || st.has_out;
-        if untr && !on_screen && !has_out && clip != Clip::None && self.w.editors().is_empty() {
-            return;
-        }
+        let untr = !self.w.motion().is_affine_animated(own_slot)
+            && world_tf.is_identity()
+            && snap.rect_override().is_none();
+        let on_screen = !untr || hits_aabb(dr, w.clip_aabb);
         let eff_op = if layer { 1.0 } else { w.op * node_op };
         if layer {
             self.w
@@ -447,7 +466,7 @@ impl Painter<'_> {
                 }
             }
         });
-        if ptr_ev {
+        if ptr_ev && on_screen {
             let rect_ov = snap.rect_override();
             let hit_local = rect_ov.map_or(lr, lrect);
             self.w.hitboxes_mut().push(Hitbox {

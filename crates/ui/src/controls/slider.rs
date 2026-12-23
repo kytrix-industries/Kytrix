@@ -577,7 +577,10 @@ impl Slider {
                 .collect();
         for anc in scroll_ancs {
             let rt_sc = Rc::clone(&rt);
-            ctx.window.on_scroll_change(anc, move |_, win| {
+            ctx.window.on_scroll_change_owned(anc, root, move |_, win| {
+                if !win.is_alive(root) || !win.is_alive(track_node) {
+                    return;
+                }
                 rt_sc.borrow().sync_motion_rects(win);
             });
         }

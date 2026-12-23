@@ -17,9 +17,9 @@ use crate::{
     },
     error::RenderError,
     packet::{
-        AtlasDirtyRectRef, AtlasKind, AtlasPageRef, AtlasSource, BatchPlan, DecodedImage,
-        EffectQuad, FramePacket, GpuMotionSlot, ImageDiffMetrics, RegionStats, RenderBatch,
-        RenderDamage, RgbaImage, TessellatedChart, TexQuad, TexSource,
+        AtlasDirtyRectRef, AtlasKind, AtlasPageRef, AtlasSource, BackdropBlurItem, BatchPlan,
+        DecodedImage, EffectQuad, FramePacket, GpuMotionSlot, ImageDiffMetrics, RegionStats,
+        RenderBatch, RenderDamage, RgbaImage, TessellatedChart, TexQuad, TexSource,
     },
 };
 
@@ -1247,4 +1247,103 @@ fn batch_plan_coalesces_distinct_motion_ids_sharing_affine_group_and_flushes_on_
         ]
     );
     assert_eq!(plan.draw_call_count, 5);
+}
+
+#[test]
+fn batch_plan_steady_state_rebuild_reuses_buffers_across_multi_flushes() {
+    let quads = vec![
+        EffectQuad::solid([0.0, 0.0, 40.0, 20.0], [0.0; 4], [1.0; 4], 0, 0),
+        EffectQuad::solid([50.0, 0.0, 40.0, 20.0], [0.0; 4], [1.0; 4], 0, 0),
+        EffectQuad::solid([4.0, 4.0, 20.0, 12.0], [0.0; 4], [1.0; 4], 0, 0),
+        EffectQuad::solid([120.0, 40.0, 30.0, 20.0], [0.0; 4], [1.0; 4], 0, 0),
+    ];
+    let tex_quads = vec![
+        TexQuad::glyph([4.0, 4.0], [0, 0, 8, 10], 64.0, [1.0; 4], 0, 0, false),
+        TexQuad::glyph([14.0, 4.0], [0, 0, 8, 10], 64.0, [1.0; 4], 0, 0, false),
+        TexQuad::glyph([80.0, 4.0], [0, 0, 10, 10], 64.0, [1.0; 4], 0, 0, true),
+        TexQuad::glyph([26.0, 4.0], [0, 0, 8, 10], 64.0, [1.0; 4], 0, 0, false),
+        TexQuad::glyph([124.0, 44.0], [0, 0, 8, 10], 64.0, [1.0; 4], 0, 0, false),
+        TexQuad::glyph([200.0, 100.0], [0, 0, 12, 12], 64.0, [1.0; 4], 0, 0, false),
+    ];
+    let backdrops = [BackdropBlurItem {
+        rect: [100.0, 100.0, 40.0, 40.0],
+        radii: [0.0; 4],
+        blur_px: 8.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    }];
+    let items = [
+        RenderBatch::Quads { start: 0, count: 2 },
+        RenderBatch::TexQuads {
+            start: 0,
+            count: 2,
+            source: TexSource::Atlas(0),
+        },
+        RenderBatch::TexQuads {
+            start: 2,
+            count: 1,
+            source: TexSource::Image(7),
+        },
+        RenderBatch::TexQuads {
+            start: 3,
+            count: 1,
+            source: TexSource::Atlas(0),
+        },
+        RenderBatch::Quads { start: 2, count: 1 },
+        RenderBatch::BackdropBlur(0),
+        RenderBatch::Quads { start: 3, count: 1 },
+        RenderBatch::TexQuads {
+            start: 4,
+            count: 1,
+            source: TexSource::Atlas(0),
+        },
+        RenderBatch::Chart(0),
+        RenderBatch::TexQuads {
+            start: 5,
+            count: 1,
+            source: TexSource::Atlas(0),
+        },
+    ];
+    let packet = FramePacket {
+        viewport_px: [320, 200],
+        quads: &quads,
+        tex_quads: &tex_quads,
+        backdrop_blurs: &backdrops,
+        items: &items,
+        ..FramePacket::default()
+    };
+    let mut plan = BatchPlan::default();
+    plan.rebuild(&packet);
+    let expected_batches = plan.batches.clone();
+    let expected_quads = plan.quads.clone();
+    let expected_tex = plan.tex_quads.clone();
+    assert_eq!(expected_quads.len(), 4);
+    assert_eq!(expected_tex.len(), 6);
+    assert!(matches!(
+        expected_batches[1],
+        RenderBatch::TexQuads {
+            start: 0,
+            count: 3,
+            source: TexSource::Atlas(0)
+        }
+    ));
+    let q_ptr = plan.quads.as_ptr();
+    let q_cap = plan.quads.capacity();
+    let t_ptr = plan.tex_quads.as_ptr();
+    let t_cap = plan.tex_quads.capacity();
+    let b_ptr = plan.batches.as_ptr();
+    let b_cap = plan.batches.capacity();
+    for _ in 0..10 {
+        plan.rebuild(&packet);
+        assert_eq!(plan.batches, expected_batches);
+        assert_eq!(plan.quads, expected_quads);
+        assert_eq!(plan.tex_quads, expected_tex);
+        assert_eq!(plan.quads.as_ptr(), q_ptr);
+        assert_eq!(plan.quads.capacity(), q_cap);
+        assert_eq!(plan.tex_quads.as_ptr(), t_ptr);
+        assert_eq!(plan.tex_quads.capacity(), t_cap);
+        assert_eq!(plan.batches.as_ptr(), b_ptr);
+        assert_eq!(plan.batches.capacity(), b_cap);
+    }
 }

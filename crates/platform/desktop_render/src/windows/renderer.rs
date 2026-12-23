@@ -84,6 +84,23 @@ fn quantize_aux_capacity_clamped(active: (u32, u32), current_cap: (u32, u32)) ->
 
 fn noop_first_reveal() {}
 
+#[inline]
+fn backdrop_is_visible(bd: &BackdropBlurItem, packet: &FramePacket<'_>) -> bool {
+    if bd.motion_id == 0 || packet.motion_slots.is_empty() {
+        return true;
+    }
+    let op = packet.motion_slot(bd.motion_id).opacity();
+    op.is_finite() && op > 0.0
+}
+
+#[inline]
+fn has_visible_backdrops(packet: &FramePacket<'_>) -> bool {
+    packet
+        .backdrop_blurs
+        .iter()
+        .any(|bd| backdrop_is_visible(bd, packet))
+}
+
 pub(crate) fn backdrop_world_rect(bd: &BackdropBlurItem, packet: &FramePacket<'_>) -> [f32; 4] {
     if bd.motion_id == 0 || packet.motion_slots.is_empty() {
         return bd.rect;
@@ -105,6 +122,9 @@ pub(crate) fn expand_rect_over_backdrops(
     loop {
         let prev = r;
         for bd in backdrops {
+            if !backdrop_is_visible(bd, packet) {
+                continue;
+            }
             let world_rect = backdrop_world_rect(bd, packet);
             let pad = (bd.blur_px * 2.5).ceil().max(16.0);
             if rect_u32_overlaps_f32_padded(r, world_rect, pad) {
@@ -2004,7 +2024,7 @@ impl D3d12Renderer {
             slot,
             root_vp.0,
             root_vp.1,
-            !packet.backdrop_blurs.is_empty(),
+            has_visible_backdrops(packet),
             &plan_batches,
         )?;
         let mut resolve_srv = 0u32;
@@ -2422,7 +2442,7 @@ impl D3d12Renderer {
         if use_resolve {
             mask |= 1u16 << P_SRGB_PREMUL_RESOLVE;
         }
-        if !packet.backdrop_blurs.is_empty() {
+        if has_visible_backdrops(packet) {
             mask |= (1u16 << P_KAWASE_DOWN) | (1u16 << P_BD_COMP);
         }
         if !packet.charts.is_empty() {
@@ -2468,6 +2488,9 @@ impl D3d12Renderer {
         bd_cursor: &mut u32,
         cache: &mut Option<BackdropSnapshotState>,
     ) {
+        if !backdrop_is_visible(bd, packet) {
+            return;
+        }
         let blur_pad = (bd.blur_px * 2.5).ceil().max(16.0);
         if let Some(sr) = dst_scissor {
             let world_rect = backdrop_world_rect(bd, packet);

@@ -434,6 +434,39 @@ impl AnimationTimeline {
                 .is_some_and(|(_, e)| !e.finished && e.node.is_none_or(&pred))
         })
     }
+    pub fn has_running_matching(&self, pred: impl Fn(NodeId) -> bool) -> bool {
+        self.active_running.iter().any(|&idx| {
+            self.tracks.get_by_index(idx).is_some_and(|(_, e)| {
+                !e.finished && self.now_s >= e.start_s + e.delay_s && e.node.is_none_or(&pred)
+            })
+        })
+    }
+    pub fn next_delayed_start_s(&self, pred: impl Fn(NodeId) -> bool) -> Option<f64> {
+        let mut earliest: Option<f64> = None;
+        for &idx in &self.active_running {
+            if let Some((_, e)) = self.tracks.get_by_index(idx)
+                && !e.finished
+                && e.delay_s > 0.0
+                && e.node.is_none_or(&pred)
+            {
+                let wake_s = e.start_s + e.delay_s;
+                if wake_s > self.now_s {
+                    earliest = Some(earliest.map_or(wake_s, |cur| cur.min(wake_s)));
+                }
+            }
+        }
+        earliest
+    }
+    pub fn is_node_settled_invisible(&self, node: NodeId) -> bool {
+        self.node_bindings.get(&node).is_some_and(|list| {
+            list.iter().any(|&(p, h)| {
+                p == PropertyKind::Opacity
+                    && self
+                        .entry_ref(h)
+                        .is_some_and(|e| e.finished && fin_f32(e.current.as_scalar(), 1.0) <= 0.0)
+            })
+        })
+    }
     pub fn node_has_affine_track(&self, node: NodeId) -> bool {
         self.node_bindings.get(&node).is_some_and(|list| {
             list.iter().any(|&(p, _)| {

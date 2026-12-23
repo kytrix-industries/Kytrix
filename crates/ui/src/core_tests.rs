@@ -3552,3 +3552,107 @@ fn headless_node_text_style_resolves_override_inherited_and_non_text() {
     win.remove_node(removed_txt);
     assert!(node_text_style(&win, removed_txt).is_none());
 }
+
+#[test]
+fn animation_timeline_delayed_running_and_settled_invisible_helpers() {
+    let mut tl = AnimationTimeline::new();
+    let mut tree = crate::tree::DomTree::new(crate::tree::WindowId::new(2, 1));
+    let n1 = tree
+        .create_node(
+            tree.root(),
+            crate::tree::NodeKind::Box,
+            Rc::new(LayoutStyle::default()),
+            VisualStyle::default_arc(),
+        )
+        .expect("n1");
+    let n2 = tree
+        .create_node(
+            tree.root(),
+            crate::tree::NodeKind::Box,
+            Rc::new(LayoutStyle::default()),
+            VisualStyle::default_arc(),
+        )
+        .expect("n2");
+    assert!(!tl.is_node_settled_invisible(n1));
+    tl.sync_clock(1.0);
+    let curve = TransitionCurve::Timed {
+        duration_s: 0.25,
+        easing: Easing::EaseIn,
+        repeat: RepeatMode::Once,
+    };
+    let _ = tl.start_scalar(Some(n1), PropertyKind::Opacity, 0.8, 0.4, curve, 0.50);
+    assert!(tl.has_active());
+    assert!(tl.has_active_matching(|_| true));
+    assert!(!tl.has_running_matching(|_| true));
+    assert!((tl.next_delayed_start_s(|_| true).expect("wake 1") - 1.50).abs() < 1e-6);
+
+    let _ = tl.start_scalar(Some(n2), PropertyKind::Opacity, 1.0, 0.0, curve, 0.25);
+    assert!(!tl.has_running_matching(|_| true));
+    assert!((tl.next_delayed_start_s(|_| true).expect("wake 2") - 1.25).abs() < 1e-6);
+
+    assert_eq!(tl.advance(1.25), 1);
+    assert!(tl.has_running_matching(|_| true));
+    assert!((tl.next_delayed_start_s(|_| true).expect("wake 3") - 1.50).abs() < 1e-6);
+    assert!(!tl.is_node_settled_invisible(n2));
+
+    let _ = tl.advance(1.55);
+    assert!(tl.is_node_settled_invisible(n2));
+    assert!(tl.has_running_matching(|_| true));
+    assert!(tl.next_delayed_start_s(|_| true).is_none());
+
+    let _ = tl.advance(2.0);
+    assert!(!tl.has_running_matching(|_| true));
+    assert!(tl.next_delayed_start_s(|_| true).is_none());
+
+    assert!(tl.set_scalar(n1, PropertyKind::Opacity, 0.0));
+    assert!(tl.is_node_settled_invisible(n1));
+    assert!(tl.set_scalar(n1, PropertyKind::Opacity, 1.0));
+    assert!(!tl.is_node_settled_invisible(n1));
+}
+
+#[test]
+fn dom_tree_editor_descendants_tracks_reparent_and_remove() {
+    let mut tree = crate::tree::DomTree::new(crate::tree::WindowId::new(3, 1));
+    let root = tree.root();
+    let p1 = tree
+        .create_node(
+            root,
+            crate::tree::NodeKind::Box,
+            Rc::new(LayoutStyle::default()),
+            VisualStyle::default_arc(),
+        )
+        .expect("p1");
+    let p2 = tree
+        .create_node(
+            root,
+            crate::tree::NodeKind::Box,
+            Rc::new(LayoutStyle::default()),
+            VisualStyle::default_arc(),
+        )
+        .expect("p2");
+    let leaf = tree
+        .create_node(
+            p1,
+            crate::tree::NodeKind::Box,
+            Rc::new(LayoutStyle::default()),
+            VisualStyle::default_arc(),
+        )
+        .expect("leaf");
+    tree.adjust_editor_descendants(leaf, 0);
+    assert_eq!(tree.editor_descendants(root), 0);
+    tree.adjust_editor_descendants(leaf, 1);
+    assert_eq!(tree.editor_descendants(leaf), 1);
+    assert_eq!(tree.editor_descendants(p1), 1);
+    assert_eq!(tree.editor_descendants(p2), 0);
+    assert_eq!(tree.editor_descendants(root), 1);
+
+    tree.reparent(leaf, p2).expect("reparent");
+    assert_eq!(tree.editor_descendants(p1), 0);
+    assert_eq!(tree.editor_descendants(p2), 1);
+    assert_eq!(tree.editor_descendants(root), 1);
+
+    let _ = tree.remove_subtree(p2).expect("remove p2");
+    assert_eq!(tree.editor_descendants(root), 0);
+    tree.adjust_editor_descendants(leaf, -1);
+    assert_eq!(tree.editor_descendants(root), 0);
+}
