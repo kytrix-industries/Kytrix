@@ -89,7 +89,7 @@ impl SideFlashState {
             self.gates.clear();
         }
         if allow_flash && !reduce_motion {
-            for level in all_levels {
+            for level in visible_levels {
                 let changed = self.prev_sizes.get(&level.price) != Some(&level.amount);
                 if !changed {
                     continue;

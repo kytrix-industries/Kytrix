@@ -39,8 +39,8 @@ use widget::{
 use crate::{
     config::{LiquidationsConfig, LiquidationsDisplayMode, MinNotionalFilter, StatsTimeWindow},
     engine::{
-        AudioCandidate, LiquidationsEngine, LiquidationsWarm, RawOrder, StreamLane,
-        StreamScrollState, WindowSummary, collect_perpetual_listing_keys,
+        AudioCandidate, LiquidationTier, LiquidationsEngine, LiquidationsWarm, RawOrder,
+        StreamLane, StreamScrollState, WindowSummary, collect_perpetual_listing_keys,
         discover_force_order_routes, effective_filter_mask,
     },
     flash::{FlashCandidate, LiquidationsFlashTracker},
@@ -98,6 +98,8 @@ pub struct LiquidationsWidget {
     last_any_popup_open: bool,
     pointer_hover: Option<(StreamLane, LogicalPoint)>,
     active_hover: Option<HoverTarget>,
+    last_hover_overlay_sig: Option<(HoverTarget, PositionSide)>,
+    last_hover_rendered: Option<(HoverTarget, NodeId, u64, LiquidationTier, UtcOffset)>,
     last_host_catalog_gen: u64,
     last_catalog_gen: Option<u64>,
     last_venue_tracker_gen: u64,
@@ -757,7 +759,7 @@ impl LiquidationsWidget {
         );
     }
 
-    fn sync_hover(&mut self, ctx: &mut WidgetContext<'_>) {
+    fn sync_hover(&mut self, ctx: &mut WidgetContext<'_>, force_reposition: bool) {
         if self.view.sync_popup_dismissed(ctx.ui.window) {
             self.context_menu_target = None;
         }
@@ -765,6 +767,8 @@ impl LiquidationsWidget {
         let has_content = self.last_status.as_ref().is_none_or(|(_, c)| *c);
         if !has_content {
             self.active_hover = None;
+            self.last_hover_overlay_sig = None;
+            self.last_hover_rendered = None;
             self.context_menu_target = None;
             self.view
                 .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
@@ -773,6 +777,8 @@ impl LiquidationsWidget {
         }
         if self.view.is_context_menu_popup_open() && self.context_menu_target.is_some() {
             self.active_hover = None;
+            self.last_hover_overlay_sig = None;
+            self.last_hover_rendered = None;
             self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
             self.view.sync_context_menu_highlight(
                 ctx.ui.window,
@@ -787,6 +793,8 @@ impl LiquidationsWidget {
             || self.symbol_picker.is_some()
         {
             self.active_hover = None;
+            self.last_hover_overlay_sig = None;
+            self.last_hover_rendered = None;
             self.view
                 .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
             self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
@@ -811,6 +819,8 @@ impl LiquidationsWidget {
 
         let Some((target, _row_rect)) = hit else {
             self.active_hover = None;
+            self.last_hover_overlay_sig = None;
+            self.last_hover_rendered = None;
             self.view
                 .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
             self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
@@ -820,22 +830,41 @@ impl LiquidationsWidget {
         let row = self.row_at(target.lane, target.index);
         let Some(row) = row else {
             self.active_hover = None;
+            self.last_hover_overlay_sig = None;
+            self.last_hover_rendered = None;
             self.view
                 .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
             self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
             return;
         };
 
+        let overlay_sig = (target, row.position_side);
         self.active_hover = Some(target);
-        self.view.sync_hover_overlays(
-            ctx.ui.window,
-            &ctx.ui.theme,
-            Some((target, row.position_side)),
-        );
+        if force_reposition || self.last_hover_overlay_sig != Some(overlay_sig) {
+            self.last_hover_overlay_sig = Some(overlay_sig);
+            self.view.sync_hover_overlays(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                Some((target, row.position_side)),
+            );
+        }
+
+        let tier = self.engine.scale_metrics().tier_for(row.notional_f64);
+        let anchor = self
+            .view
+            .lane_row_node(target.lane, target.visible_slot)
+            .unwrap_or_else(|| self.view.lane_slot(target.lane));
+        let hover_sig = (target, anchor, row.id, tier, self.last_time_zone);
+        if !force_reposition
+            && self.hover_card.is_visible()
+            && self.last_hover_rendered == Some(hover_sig)
+        {
+            return;
+        }
+        self.last_hover_rendered = Some(hover_sig);
 
         let lang = &ctx.host.language;
         let listing = self.engine.listing(row.listing_id);
-        let tier = self.engine.scale_metrics().tier_for(row.notional_f64);
         let (symbol, price_dec, qty_dec, base_unit, contracts_text) = match listing {
             Some(l) => {
                 let contracts = if l.quantity_kind == QuantityKind::Contracts {
@@ -884,10 +913,6 @@ impl LiquidationsWidget {
             contracts: contracts_text,
             time: format_time_ms(row.timestamp, self.last_time_zone),
         };
-        let anchor = self
-            .view
-            .lane_row_node(target.lane, target.index)
-            .unwrap_or_else(|| self.view.lane_slot(target.lane));
         self.hover_card.show(&mut ctx.ui, anchor, payload);
     }
 
@@ -924,19 +949,17 @@ impl LiquidationsWidget {
                         status_dirty = true;
                     }
                 }
-                LiquidationsStreamEvent::Order {
-                    route,
-                    generation,
-                    order,
-                } => {
-                    if let Some(tracked) = self.routes.get_mut(&route)
-                        && tracked.generation == generation
-                    {
-                        if !matches!(tracked.status, RouteStatus::Connected) {
-                            tracked.status = RouteStatus::Connected;
-                            status_dirty = true;
+                LiquidationsStreamEvent::OrderBatch(batch) => {
+                    for (route, generation, order) in batch {
+                        if let Some(tracked) = self.routes.get_mut(&route)
+                            && tracked.generation == generation
+                        {
+                            if !matches!(tracked.status, RouteStatus::Connected) {
+                                tracked.status = RouteStatus::Connected;
+                                status_dirty = true;
+                            }
+                            self.batch_orders_scratch.push(order);
                         }
-                        self.batch_orders_scratch.push(order);
                     }
                 }
                 LiquidationsStreamEvent::RouteFailed {
@@ -1089,6 +1112,8 @@ impl Widget for LiquidationsWidget {
             last_any_popup_open: false,
             pointer_hover: None,
             active_hover: None,
+            last_hover_overlay_sig: None,
+            last_hover_rendered: None,
             last_host_catalog_gen: ctx.host.catalog.generation(),
             last_catalog_gen: None,
             last_venue_tracker_gen: ctx.host.venue_tracker_generation(),
@@ -1682,7 +1707,8 @@ impl Widget for LiquidationsWidget {
             force_styles = true;
             snap_summary = true;
         }
-        if self.view.geometry_changed(ctx.ui.window, &ctx.ui.theme) {
+        let geom_changed = self.view.geometry_changed(ctx.ui.window, &ctx.ui.theme);
+        if geom_changed {
             body_dirty = true;
             snap_summary = true;
         }
@@ -1713,7 +1739,7 @@ impl Widget for LiquidationsWidget {
         }
 
         if hover_dirty || body_dirty {
-            self.sync_hover(ctx);
+            self.sync_hover(ctx, geom_changed || force_styles);
         }
         self.hover_card.sync_hidden_cull(ctx.ui.window);
     }
@@ -1765,7 +1791,9 @@ impl Widget for LiquidationsWidget {
             .apply_theme_and_locale(ctx.ui.window, &theme, &ctx.host.language);
         self.last_status = None;
         self.render_body(ctx, false, true, true);
-        self.sync_hover(ctx);
+        self.last_hover_overlay_sig = None;
+        self.last_hover_rendered = None;
+        self.sync_hover(ctx, true);
     }
 
     fn on_surface_action(&mut self, action_id: u16, ctx: &mut WidgetContext<'_>) {
@@ -1803,7 +1831,7 @@ impl Widget for LiquidationsWidget {
             return None;
         }
         Some(LiquidationsWarm::new(
-            self.engine.clone(),
+            std::mem::take(&mut self.engine),
             self.primary_scroll,
             self.split_short_scroll,
             self.split_long_scroll,

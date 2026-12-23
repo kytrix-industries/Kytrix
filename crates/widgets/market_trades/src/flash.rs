@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 
 use crate::engine::{DisplayRow, StreamLane};
 
@@ -72,6 +72,7 @@ impl FlashGate {
 #[derive(Default)]
 struct LaneFlashState {
     gates: AHashMap<u64, FlashGate>,
+    visible_keys_scratch: AHashSet<u64>,
     recent_triggers: VecDeque<f64>,
     triggers: u64,
     attenuated_triggers: u64,
@@ -138,9 +139,16 @@ impl LaneFlashState {
             return;
         }
 
-        if allow_trigger && !candidates.is_empty() {
+        if allow_trigger && !candidates.is_empty() && !visible_rows.is_empty() {
+            self.visible_keys_scratch.clear();
+            for row in visible_rows {
+                self.visible_keys_scratch.insert(row.key);
+            }
             for cand in candidates {
                 if side_filter.is_some_and(|want_buy| want_buy != cand.is_buy) {
+                    continue;
+                }
+                if !self.visible_keys_scratch.contains(&cand.key) {
                     continue;
                 }
                 let (op_scale, dur_scale, attenuated) = self.burst_scales(now_s, cand.is_whale);

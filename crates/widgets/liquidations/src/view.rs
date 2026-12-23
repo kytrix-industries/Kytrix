@@ -23,6 +23,7 @@ use ui::{
         pane::{PaneFooter, PaneToolbar},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
         select::{MultiSelect, MultiSelectHandle, Select, SelectHandle, SelectOption},
+        virtual_list::KeyedSlotPool,
     },
     event::{KeyCode, PointerButton},
     finance::mode_glyph::{MarketModeGlyph, MarketModeGlyphHandle, MarketModeGlyphKind},
@@ -249,6 +250,10 @@ struct RowSlotDom {
     last_h: f32,
     last_bar_x: f32,
     last_bar_w: f32,
+    last_flash_x: f32,
+    last_flash_w: f32,
+    last_translate_y: f32,
+    last_a11y_index: Option<usize>,
 }
 
 struct StreamPool {
@@ -263,6 +268,7 @@ struct StreamPool {
     scrollbar: OverlayScrollbarHandle,
     row_h_cell: Rc<Cell<f32>>,
     rows: Vec<RowSlotDom>,
+    keyed: KeyedSlotPool<u64>,
     visible_count: usize,
     last_rect: LogicalRect,
     last_logical_row_h: f32,
@@ -1069,12 +1075,20 @@ impl LiquidationsView {
         &self.pool(lane).scrollbar
     }
 
+    fn bound_row(&self, lane: StreamLane, slot: usize) -> Option<&RowSlotDom> {
+        let pool = self.pool(lane);
+        if let Some(binding) = pool.keyed.bindings().get(slot) {
+            return pool.rows.get(binding.slot);
+        }
+        pool.rows.get(slot)
+    }
+
     pub fn lane_row_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
         self.pool(lane).rows.get(slot).map(|r| r.row_node)
     }
 
     pub fn lane_row_venue_icon(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
-        self.pool(lane).rows.get(slot).map(|r| r.venue_icon)
+        self.bound_row(lane, slot).map(|r| r.venue_icon)
     }
 
     pub fn lane_row_cells(
@@ -1082,7 +1096,7 @@ impl LiquidationsView {
         lane: StreamLane,
         slot: usize,
     ) -> Option<(NodeId, NodeId, NodeId, NodeId, NodeId)> {
-        self.pool(lane).rows.get(slot).map(|r| {
+        self.bound_row(lane, slot).map(|r| {
             (
                 r.symbol_node,
                 r.price_node,
@@ -1094,15 +1108,15 @@ impl LiquidationsView {
     }
 
     pub fn lane_flash_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
-        self.pool(lane).rows.get(slot).map(|r| r.flash_bar)
+        self.bound_row(lane, slot).map(|r| r.flash_bar)
     }
 
     pub fn lane_volume_bar_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
-        self.pool(lane).rows.get(slot).map(|r| r.volume_bar)
+        self.bound_row(lane, slot).map(|r| r.volume_bar)
     }
 
     pub fn lane_tier_accent_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
-        self.pool(lane).rows.get(slot).map(|r| r.tier_accent)
+        self.bound_row(lane, slot).map(|r| r.tier_accent)
     }
 
     pub fn active_popup_root(&self) -> Option<NodeId> {
@@ -1473,7 +1487,7 @@ impl LiquidationsView {
                 ),
             );
         }
-        if text_changed {
+        if text_changed && window.is_a11y_active() {
             window.set_a11y(
                 self.summary_bar,
                 accesskit::Role::Meter,
@@ -1686,26 +1700,23 @@ impl LiquidationsView {
             if !pool.shown || pool.visible_count == 0 {
                 return None;
             }
-            pool.rows
-                .iter()
-                .take(pool.visible_count)
-                .enumerate()
-                .find_map(|(visible_slot, slot)| {
-                    if slot.bound_id == Some(order_id) {
-                        let side = slot.last_side.unwrap_or(PositionSide::Short);
-                        Some((
-                            HoverTarget {
-                                lane,
-                                index: visible_slot,
-                                visible_slot,
-                                order_id,
-                            },
-                            side,
-                        ))
-                    } else {
-                        None
-                    }
-                })
+            pool.keyed.bindings().iter().find_map(|binding| {
+                if binding.key == order_id {
+                    let slot = pool.rows.get(binding.slot)?;
+                    let side = slot.last_side.unwrap_or(PositionSide::Short);
+                    Some((
+                        HoverTarget {
+                            lane,
+                            index: binding.visible_index,
+                            visible_slot: binding.visible_index,
+                            order_id,
+                        },
+                        side,
+                    ))
+                } else {
+                    None
+                }
+            })
         });
         self.sync_hover_overlays(window, theme, found);
     }
@@ -3415,6 +3426,7 @@ fn mount_stream_pool(
         scrollbar,
         row_h_cell,
         rows: Vec::with_capacity(32),
+        keyed: KeyedSlotPool::with_capacity(0),
         visible_count: 0,
         last_rect: LogicalRect::ZERO,
         last_logical_row_h: logical_row_height(&ui.theme),
@@ -3612,6 +3624,7 @@ fn ensure_pool_capacity(
     };
 
     while pool.rows.len() < required {
+        let slot_idx = pool.rows.len();
         let volume_bar = mount_motion_quad(ui, pool.bars_layer, bar_vis.clone());
         let flash_bar = mount_motion_quad(ui, pool.bars_layer, flash_vis.clone());
         let tier_accent = mount_motion_quad(ui, pool.bars_layer, accent_vis.clone());
@@ -3622,6 +3635,12 @@ fn ensure_pool_capacity(
             VisualStyle::default().with_opacity(0.0),
         );
         ui.window.set_pointer_transparent(row_node, true);
+        ui.set_a11y(
+            row_node,
+            accesskit::Role::Row,
+            format_smolstr!("row {slot_idx}"),
+            None,
+        );
         ui.set_a11y_hidden(row_node, true);
 
         let instrument_cell = ui.mount_box(
@@ -3748,8 +3767,13 @@ fn ensure_pool_capacity(
             last_h: 0.0,
             last_bar_x: 0.0,
             last_bar_w: 0.0,
+            last_flash_x: 0.0,
+            last_flash_w: 0.0,
+            last_translate_y: 0.0,
+            last_a11y_index: Some(slot_idx),
         });
     }
+    pool.keyed.ensure_capacity(pool.rows.len());
 }
 
 struct PoolSyncContext<'a> {
@@ -3814,9 +3838,19 @@ fn sync_stream_pool(
         }
     }
 
+    pool.keyed
+        .reconcile(pool.visible_scratch.iter().map(|r| r.id));
+    for &vac_slot in pool.keyed.vacated() {
+        deactivate_row_slot(ui.window, &mut pool.rows[vac_slot]);
+    }
+
     pool.prev_ids_scratch.clear();
-    for slot in pool.rows.iter().take(pool.visible_scratch.len()) {
-        pool.prev_ids_scratch.push(slot.bound_id);
+    for binding in pool.keyed.bindings() {
+        pool.prev_ids_scratch.push(if binding.reused {
+            Some(binding.key)
+        } else {
+            None
+        });
     }
 
     flash.reconcile_lane(
@@ -3841,6 +3875,7 @@ fn sync_stream_pool(
     let dim_col = theme.palette.text_dim;
     let badge_short = lang.text("widget.liquidations.badge_short");
     let badge_long = lang.text("widget.liquidations.badge_long");
+    let a11y_active = ui.window.is_a11y_active();
 
     let tz_secs = tz_offset.whole_seconds();
     let show_qty = !pool.split_mode && pool.width_tier.shows_qty();
@@ -3855,20 +3890,53 @@ fn sync_stream_pool(
 
     pool.visible_count = pool.visible_scratch.len();
 
-    for (idx, row) in pool.visible_scratch.iter().enumerate() {
-        let slot = &mut pool.rows[idx];
+    let binding_count = pool.keyed.bindings().len().min(pool.visible_scratch.len());
+    for bind_i in 0..binding_count {
+        let binding = pool.keyed.bindings()[bind_i];
+        let phys_slot = binding.slot;
+        let vis_idx = binding.visible_index;
+        let row = pool.visible_scratch[vis_idx];
         let is_pos = row.is_positive_impact();
         let side_col = if is_pos { pos_col } else { neg_col };
         let tier = scale.tier_for(row.notional_f64);
         let volume_ratio = scale.volume_ratio(row.notional_f64);
         let listing = engine.listing(row.listing_id);
 
-        if !slot.active {
+        let (vis_y, vis_h) = row_node_vertical_span(
+            ui.window,
+            pool.rows.get(vis_idx).map(|s| s.row_node),
+            slot_rect,
+            eff_row_h,
+            vis_idx,
+        );
+        let (phys_y, _) = row_node_vertical_span(
+            ui.window,
+            pool.rows.get(phys_slot).map(|s| s.row_node),
+            slot_rect,
+            eff_row_h,
+            phys_slot,
+        );
+        let translate_y = if has_rect { vis_y - phys_y } else { 0.0 };
+
+        let slot = &mut pool.rows[phys_slot];
+        let was_inactive = !slot.active;
+        if was_inactive {
             slot.active = true;
             let _ = ui
                 .window
                 .set_visual_style(slot.row_node, VisualStyle::default());
             ui.window.set_a11y_hidden(slot.row_node, false);
+        }
+        if was_inactive || (slot.last_translate_y - translate_y).abs() > 0.05 {
+            if translate_y.abs() <= 0.05 {
+                ui.window
+                    .clear_motion_property(slot.row_node, PropertyKind::TranslateY);
+                slot.last_translate_y = 0.0;
+            } else {
+                ui.window
+                    .set_motion_scalar(slot.row_node, PropertyKind::TranslateY, translate_y);
+                slot.last_translate_y = translate_y;
+            }
         }
 
         let venue_icon = listing
@@ -3988,13 +4056,15 @@ fn sync_stream_pool(
             slot.last_ms_time = ms_time;
         }
 
-        if slot.bound_id != Some(row.id) {
+        let row_a11y_idx = scroll_offset + vis_idx;
+        if a11y_active && slot.last_a11y_index != Some(row_a11y_idx) {
             ui.window.set_a11y(
                 slot.row_node,
                 accesskit::Role::Row,
-                format_smolstr!("row {}", scroll_offset + idx),
+                format_smolstr!("row {row_a11y_idx}"),
                 None,
             );
+            slot.last_a11y_index = Some(row_a11y_idx);
         }
 
         slot.bound_id = Some(row.id);
@@ -4003,10 +4073,8 @@ fn sync_stream_pool(
         slot.last_tier = tier;
 
         if has_rect {
-            let (row_y, row_actual_h) =
-                row_node_vertical_span(ui.window, Some(slot.row_node), slot_rect, eff_row_h, idx);
-            let bar_y = row_y + bar_inset;
-            let bar_h = (row_actual_h - bar_inset * 2.0).max(2.0);
+            let bar_y = vis_y + bar_inset;
+            let bar_h = (vis_h - bar_inset * 2.0).max(2.0);
             let target_w = if volume_ratio > 0.002 {
                 (slot_w * volume_ratio.clamp(0.0, 1.0)).max(2.0)
             } else {
@@ -4066,10 +4134,17 @@ fn sync_stream_pool(
                 slot.last_bar_w = target_w;
             }
 
-            ui.window
-                .set_motion_scalar(slot.flash_bar, PropertyKind::RectX, left_edge);
-            ui.window
-                .set_motion_scalar(slot.flash_bar, PropertyKind::RectW, slot_w);
+            let flash_geom_changed = !slot.bar_initialized
+                || (slot.last_flash_x - left_edge).abs() > 0.05
+                || (slot.last_flash_w - slot_w).abs() > 0.05;
+            if flash_geom_changed {
+                ui.window
+                    .set_motion_scalar(slot.flash_bar, PropertyKind::RectX, left_edge);
+                ui.window
+                    .set_motion_scalar(slot.flash_bar, PropertyKind::RectW, slot_w);
+                slot.last_flash_x = left_edge;
+                slot.last_flash_w = slot_w;
+            }
 
             let want_accent_w = match tier {
                 LiquidationTier::Normal => 0.0,
@@ -4077,11 +4152,14 @@ fn sync_stream_pool(
                 LiquidationTier::Whale => WHALE_ACCENT_WIDTH_PX,
             };
             if want_accent_w > 0.0 {
-                ui.window
-                    .set_motion_scalar(slot.tier_accent, PropertyKind::RectX, left_edge);
-                ui.window
-                    .set_motion_scalar(slot.tier_accent, PropertyKind::RectW, want_accent_w);
-                if (slot.accent_width - want_accent_w).abs() > 0.05 || !slot.bar_initialized {
+                if flash_geom_changed || (slot.accent_width - want_accent_w).abs() > 0.05 {
+                    ui.window
+                        .set_motion_scalar(slot.tier_accent, PropertyKind::RectX, left_edge);
+                    ui.window.set_motion_scalar(
+                        slot.tier_accent,
+                        PropertyKind::RectW,
+                        want_accent_w,
+                    );
                     ui.window
                         .set_motion_scalar(slot.tier_accent, PropertyKind::Opacity, 1.0);
                     slot.accent_width = want_accent_w;
@@ -4096,16 +4174,12 @@ fn sync_stream_pool(
 
             let flash_action = pool
                 .flash_scratch
-                .get(idx)
+                .get(vis_idx)
                 .copied()
                 .unwrap_or(SlotFlashAction::EnsureOff);
             apply_slot_flash(ui.window, theme, slot, flash_action, force_styles);
             slot.bar_initialized = true;
         }
-    }
-
-    for slot in pool.rows.iter_mut().skip(pool.visible_scratch.len()) {
-        deactivate_row_slot(ui.window, slot);
     }
 
     sync_jump_pill(
@@ -4214,7 +4288,9 @@ fn apply_slot_flash(
 fn deactivate_row_slot(window: &mut Window, slot: &mut RowSlotDom) {
     if slot.active {
         slot.active = false;
+        slot.last_translate_y = 0.0;
         let _ = window.set_visual_style(slot.row_node, VisualStyle::default().with_opacity(0.0));
+        window.clear_motion_property(slot.row_node, PropertyKind::TranslateY);
         window.set_a11y_hidden(slot.row_node, true);
     }
     if slot.bar_initialized || slot.last_bar_w > 0.0 || slot.flash_active || slot.accent_width > 0.0
@@ -4285,6 +4361,7 @@ fn hide_jump_pill(window: &mut Window, theme: &Theme, pill: &mut JumpPillDom) {
 
 fn clear_stream_pool(window: &mut Window, theme: &Theme, pool: &mut StreamPool) {
     pool.visible_count = 0;
+    pool.keyed.clear();
     for slot in &mut pool.rows {
         deactivate_row_slot(window, slot);
     }
@@ -4743,11 +4820,13 @@ fn pool_geometry_changed(
     {
         return true;
     }
-    if let Some(first) = pool.rows.first()
+    if let Some(binding) = pool.keyed.bindings().first()
+        && let Some(first) = pool.rows.get(binding.slot)
+        && let Some(layout_row) = pool.rows.first()
         && first.active
         && first.bar_initialized
     {
-        let r = window.node_screen_rect(first.row_node);
+        let r = window.node_screen_rect(layout_row.row_node);
         if r.size.height.value() > 1.0 {
             let expected_y = r.origin.y.value() + inset;
             if (first.last_y - expected_y).abs() > 0.25 {

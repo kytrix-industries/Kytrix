@@ -16,6 +16,7 @@ use ui::{
         pane::{PaneFooter, PaneToolbar},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
         select::{Select, SelectOption},
+        virtual_list::KeyedSlotPool,
     },
     finance::mode_glyph::{MarketModeGlyph, MarketModeGlyphHandle, MarketModeGlyphKind},
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
@@ -64,6 +65,8 @@ const IMBALANCE_GAP_PX: f32 = 1.5;
 const IMBALANCE_LABEL_WIDTH_PX: f32 = 44.0;
 const HOVER_CARD_WIDTH_PX: f32 = 224.0;
 const DEPTH_SPRING_STIFFNESS: f64 = 340.0;
+const DEPTH_SPRING_MIN_DELTA_PX: f32 = 4.0;
+const DEPTH_SNAP_DEADBAND_PX: f32 = 0.75;
 const IMBALANCE_SPRING_STIFFNESS: f64 = 300.0;
 const HOVER_RANGE_OPACITY: f32 = 0.018;
 const HOVER_EDGE_ROW_OPACITY: f32 = 0.022;
@@ -124,6 +127,9 @@ struct RowSlotDom {
     bound_price: Option<Decimal>,
     last_amount: Option<Decimal>,
     last_total: Option<Decimal>,
+    last_price_text: SmolStr,
+    last_amount_text: SmolStr,
+    a11y_dirty: bool,
     last_step_places: u32,
     last_qty_places: u32,
     width_initialized: bool,
@@ -131,6 +137,7 @@ struct RowSlotDom {
     target_w: f32,
     last_y: f32,
     last_h: f32,
+    last_translate_y: f32,
 }
 
 struct SidePool {
@@ -140,6 +147,7 @@ struct SidePool {
     hover: HoverOverlayDom,
     rows_layer: NodeId,
     rows: Vec<RowSlotDom>,
+    keyed: KeyedSlotPool<Decimal>,
     scrollbar: OverlayScrollbarHandle,
     row_h_cell: Rc<Cell<f32>>,
     visible_count: usize,
@@ -189,9 +197,17 @@ pub struct OrderBookView {
     active_mode: OrderBookDisplayMode,
     last_mid_text: SmolStr,
     last_mid_dir: TickDirection,
+    last_mid_raw: Option<(
+        Option<Decimal>,
+        Option<Decimal>,
+        u32,
+        TickDirection,
+        i18n::locale::Locale,
+    )>,
     last_spread_text: SmolStr,
     last_bid_pct_text: SmolStr,
     last_ask_pct_text: SmolStr,
+    last_ratio_tenths: Option<(i32, i32)>,
     last_header_texts: (SmolStr, SmolStr, SmolStr),
     last_imbalance_rect: LogicalRect,
     imbalance_initialized: bool,
@@ -440,9 +456,11 @@ impl OrderBookView {
             active_mode: OrderBookDisplayMode::Both,
             last_mid_text: SmolStr::new_static("--"),
             last_mid_dir: TickDirection::Flat,
+            last_mid_raw: None,
             last_spread_text: SmolStr::new_static(""),
             last_bid_pct_text: SmolStr::new_static("50.0%"),
             last_ask_pct_text: SmolStr::new_static("50.0%"),
+            last_ratio_tenths: None,
             last_header_texts: (
                 lang.text("common.price"),
                 lang.text("common.amount"),
@@ -523,6 +541,9 @@ impl OrderBookView {
             BookSide::Ask => &self.asks,
             BookSide::Bid => &self.bids,
         };
+        if let Some(binding) = pool.keyed.bindings().get(slot) {
+            return pool.rows.get(binding.slot).map(|r| r.bar_node);
+        }
         pool.rows.get(slot).map(|r| r.bar_node)
     }
 
@@ -843,6 +864,8 @@ impl OrderBookView {
         let row_h = logical_row_height(&theme);
         restyle_side_pool(ui.window, &theme, &mut self.asks, row_h);
         restyle_side_pool(ui.window, &theme, &mut self.bids, row_h);
+        self.last_mid_raw = None;
+        self.last_ratio_tenths = None;
         self.sync_header(ui.window, &theme, lang, meta, true);
         ui.window.set_text_content_paint_only(
             self.bid_pct_node,
@@ -945,7 +968,6 @@ impl OrderBookView {
         ui: &mut UiContext<'_>,
         lang: &LanguageState,
         snapshot: &GroupedBookSnapshot,
-        meta: Option<&ListingDisplayMeta>,
         flash: &mut DepthFlashTracker,
         asks_scroll: usize,
         bids_scroll: usize,
@@ -958,8 +980,6 @@ impl OrderBookView {
         let theme = ui.theme.clone();
         let now_s = ui.window.clock_s();
         let reduce_motion = theme.config.reduce_motion || ui.window.reduce_motion();
-
-        self.sync_header(ui.window, &theme, lang, meta, force_styles);
 
         let asks_end = (asks_scroll + asks_cap).min(snapshot.asks.len());
         let visible_asks = if self.active_mode.shows_asks() && asks_scroll < asks_end {
@@ -1157,6 +1177,18 @@ impl OrderBookView {
         snapshot: &GroupedBookSnapshot,
         force: bool,
     ) {
+        let raw_key = (
+            snapshot.mid_price,
+            snapshot.spread,
+            snapshot.tick_places,
+            snapshot.tick_direction,
+            lang.current(),
+        );
+        if !force && self.last_mid_raw == Some(raw_key) {
+            return;
+        }
+        self.last_mid_raw = Some(raw_key);
+
         let mid_text = snapshot.format_mid_price_text();
         let dir = snapshot.tick_direction;
         let (mid_color, icon_name) = match dir {
@@ -1173,12 +1205,14 @@ impl OrderBookView {
             } else {
                 window.set_text_content_paint_only(self.mid_price_node, content);
             }
-            window.set_a11y(
-                self.mid_bar,
-                accesskit::Role::Status,
-                SmolStr::new_static("Mid price"),
-                Some(mid_text),
-            );
+            if window.is_a11y_active() {
+                window.set_a11y(
+                    self.mid_bar,
+                    accesskit::Role::Status,
+                    SmolStr::new_static("Mid price"),
+                    Some(mid_text),
+                );
+            }
         }
         if force || self.last_mid_dir != dir {
             self.last_mid_dir = dir;
@@ -1218,36 +1252,50 @@ impl OrderBookView {
         ask_ratio: f32,
         snap: bool,
     ) {
-        let bid_text = format_ratio_percent(bid_ratio);
-        let ask_text = format_ratio_percent(ask_ratio);
-        let text_changed = self.last_bid_pct_text != bid_text || self.last_ask_pct_text != ask_text;
-        if self.last_bid_pct_text != bid_text {
-            self.last_bid_pct_text = bid_text.clone();
-            window.set_text_content_paint_only(
-                self.bid_pct_node,
-                TextContent::styled(
-                    bid_text.clone(),
-                    imbalance_text_style(theme, theme.market_color(true), TextAlign::Start),
-                ),
-            );
-        }
-        if self.last_ask_pct_text != ask_text {
-            self.last_ask_pct_text = ask_text.clone();
-            window.set_text_content_paint_only(
-                self.ask_pct_node,
-                TextContent::styled(
-                    ask_text.clone(),
-                    imbalance_text_style(theme, theme.market_color(false), TextAlign::End),
-                ),
-            );
-        }
-        if text_changed {
-            window.set_a11y(
-                self.imbalance_bar,
-                accesskit::Role::Meter,
-                SmolStr::new_static("Order book imbalance"),
-                Some(format_smolstr!("{bid_text} / {ask_text}")),
-            );
+        let bid_tenths = if bid_ratio.is_finite() {
+            (bid_ratio.clamp(0.0, 1.0) * 1000.0).round() as i32
+        } else {
+            500
+        };
+        let ask_tenths = if ask_ratio.is_finite() {
+            (ask_ratio.clamp(0.0, 1.0) * 1000.0).round() as i32
+        } else {
+            500
+        };
+        if self.last_ratio_tenths != Some((bid_tenths, ask_tenths)) {
+            self.last_ratio_tenths = Some((bid_tenths, ask_tenths));
+            let bid_text = format_ratio_percent(bid_ratio);
+            let ask_text = format_ratio_percent(ask_ratio);
+            let text_changed =
+                self.last_bid_pct_text != bid_text || self.last_ask_pct_text != ask_text;
+            if self.last_bid_pct_text != bid_text {
+                self.last_bid_pct_text = bid_text.clone();
+                window.set_text_content_paint_only(
+                    self.bid_pct_node,
+                    TextContent::styled(
+                        bid_text.clone(),
+                        imbalance_text_style(theme, theme.market_color(true), TextAlign::Start),
+                    ),
+                );
+            }
+            if self.last_ask_pct_text != ask_text {
+                self.last_ask_pct_text = ask_text.clone();
+                window.set_text_content_paint_only(
+                    self.ask_pct_node,
+                    TextContent::styled(
+                        ask_text.clone(),
+                        imbalance_text_style(theme, theme.market_color(false), TextAlign::End),
+                    ),
+                );
+            }
+            if text_changed && window.is_a11y_active() {
+                window.set_a11y(
+                    self.imbalance_bar,
+                    accesskit::Role::Meter,
+                    SmolStr::new_static("Order book imbalance"),
+                    Some(format_smolstr!("{bid_text} / {ask_text}")),
+                );
+            }
         }
 
         let track_rect = window.node_screen_rect(self.imbalance_track);
@@ -1440,6 +1488,7 @@ fn mount_side_pool(
         hover,
         rows_layer,
         rows: Vec::with_capacity(32),
+        keyed: KeyedSlotPool::with_capacity(0),
         scrollbar,
         row_h_cell,
         visible_count: 0,
@@ -1532,6 +1581,12 @@ fn ensure_side_pool_capacity(
             VisualStyle::default().with_opacity(0.0),
         );
         ui.window.set_pointer_transparent(row_node, true);
+        ui.set_a11y(
+            row_node,
+            accesskit::Role::ListItem,
+            SmolStr::new_static(""),
+            None,
+        );
         ui.set_a11y_hidden(row_node, true);
 
         let price_node = ui.mount_text_styled(
@@ -1571,6 +1626,9 @@ fn ensure_side_pool_capacity(
             bound_price: None,
             last_amount: None,
             last_total: None,
+            last_price_text: SmolStr::new_static(""),
+            last_amount_text: SmolStr::new_static(""),
+            a11y_dirty: false,
             last_step_places: u32::MAX,
             last_qty_places: u32::MAX,
             width_initialized: false,
@@ -1578,8 +1636,10 @@ fn ensure_side_pool_capacity(
             target_w: 0.0,
             last_y: 0.0,
             last_h: 0.0,
+            last_translate_y: 0.0,
         });
     }
+    pool.keyed.ensure_capacity(pool.rows.len());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1621,14 +1681,31 @@ fn sync_side_pool(
         }
     }
 
-    pool.prev_prices_scratch.clear();
-    for slot in pool.rows.iter().take(visible_levels.len()) {
-        pool.prev_prices_scratch.push(slot.bound_price);
+    pool.keyed.reconcile(visible_levels.iter().map(|l| l.price));
+
+    for &vac_slot in pool.keyed.vacated() {
+        deactivate_row_slot(ui.window, &mut pool.rows[vac_slot]);
     }
+
+    pool.prev_prices_scratch.clear();
+    for binding in pool.keyed.bindings() {
+        pool.prev_prices_scratch.push(if binding.reused {
+            Some(binding.key)
+        } else {
+            None
+        });
+    }
+
+    let tracked_end = (scroll_offset + visible_levels.len() + 4).min(all_levels.len());
+    let tracked_levels = if scroll_offset < tracked_end {
+        &all_levels[scroll_offset..tracked_end]
+    } else {
+        visible_levels
+    };
 
     flash.reconcile_side(
         pool.side,
-        all_levels,
+        tracked_levels,
         visible_levels,
         &pool.prev_prices_scratch,
         now_s,
@@ -1646,6 +1723,7 @@ fn sync_side_pool(
         BookSide::Ask => "Ask",
         BookSide::Bid => "Bid",
     };
+    let a11y_active = ui.window.is_a11y_active();
 
     let has_rect = slot_rect.size.width.value() > 1.0 && slot_rect.size.height.value() > 1.0;
     let right_edge = slot_rect.origin.x.value() + slot_rect.size.width.value();
@@ -1654,14 +1732,49 @@ fn sync_side_pool(
 
     pool.visible_count = visible_levels.len();
 
-    for (idx, level) in visible_levels.iter().enumerate() {
-        let slot = &mut pool.rows[idx];
-        if !slot.active {
+    let binding_count = pool.keyed.bindings().len().min(visible_levels.len());
+    for bind_i in 0..binding_count {
+        let binding = pool.keyed.bindings()[bind_i];
+        let phys_slot = binding.slot;
+        let vis_idx = binding.visible_index;
+        let level = &visible_levels[vis_idx];
+        let (vis_y, vis_h) = row_node_vertical_span(
+            ui.window,
+            pool.rows.get(vis_idx).map(|s| s.row_node),
+            pool.side,
+            slot_rect,
+            eff_row_h,
+            vis_idx,
+        );
+        let (phys_y, _) = row_node_vertical_span(
+            ui.window,
+            pool.rows.get(phys_slot).map(|s| s.row_node),
+            pool.side,
+            slot_rect,
+            eff_row_h,
+            phys_slot,
+        );
+        let translate_y = if has_rect { vis_y - phys_y } else { 0.0 };
+
+        let slot = &mut pool.rows[phys_slot];
+        let was_inactive = !slot.active;
+        if was_inactive {
             slot.active = true;
             let _ = ui
                 .window
                 .set_visual_style(slot.row_node, VisualStyle::default());
             ui.window.set_a11y_hidden(slot.row_node, false);
+        }
+        if was_inactive || (slot.last_translate_y - translate_y).abs() > 0.05 {
+            if translate_y.abs() <= 0.05 {
+                ui.window
+                    .clear_motion_property(slot.row_node, PropertyKind::TranslateY);
+                slot.last_translate_y = 0.0;
+            } else {
+                ui.window
+                    .set_motion_scalar(slot.row_node, PropertyKind::TranslateY, translate_y);
+                slot.last_translate_y = translate_y;
+            }
         }
 
         let price_dirty = force_styles
@@ -1674,23 +1787,21 @@ fn sync_side_pool(
             || slot.last_total != Some(level.total)
             || slot.last_qty_places != qty_places;
 
-        let mut a11y_price = None;
-        let mut a11y_amount = None;
-
         if price_dirty {
             let text = format_decimal_places(level.price, step_places);
-            a11y_price = Some(text.clone());
+            slot.last_price_text = text.clone();
             ui.window.set_text_content_paint_only(
                 slot.price_node,
                 TextContent::styled(text, price_ts.clone()),
             );
             slot.bound_price = Some(level.price);
             slot.last_step_places = step_places;
+            slot.a11y_dirty = true;
         }
         if amount_dirty {
             let text = format_decimal_places(level.amount, qty_places);
+            slot.last_amount_text = text.clone();
             let spans = trailing_zero_spans(&text, dim_col);
-            a11y_amount = Some(text.clone());
             ui.window.set_text_content_paint_only(
                 slot.amount_node,
                 TextContent {
@@ -1701,6 +1812,7 @@ fn sync_side_pool(
                 },
             );
             slot.last_amount = Some(level.amount);
+            slot.a11y_dirty = true;
         }
         if total_dirty {
             let text = format_decimal_places(level.total, qty_places);
@@ -1712,30 +1824,23 @@ fn sync_side_pool(
         }
         slot.last_qty_places = qty_places;
 
-        if price_dirty || amount_dirty {
-            let p_txt =
-                a11y_price.unwrap_or_else(|| format_decimal_places(level.price, step_places));
-            let a_txt =
-                a11y_amount.unwrap_or_else(|| format_decimal_places(level.amount, qty_places));
+        if a11y_active && slot.a11y_dirty {
             ui.window.set_a11y(
                 slot.row_node,
                 accesskit::Role::ListItem,
-                format_smolstr!("{side_prefix} {p_txt} {a_txt}"),
+                format_smolstr!(
+                    "{side_prefix} {} {}",
+                    slot.last_price_text,
+                    slot.last_amount_text
+                ),
                 None,
             );
+            slot.a11y_dirty = false;
         }
 
         if has_rect {
-            let (row_y, row_actual_h) = row_node_vertical_span(
-                ui.window,
-                Some(slot.row_node),
-                pool.side,
-                slot_rect,
-                eff_row_h,
-                idx,
-            );
-            let bar_y = row_y + bar_inset;
-            let bar_h = (row_actual_h - bar_inset * 2.0).max(2.0);
+            let bar_y = vis_y + bar_inset;
+            let bar_h = (vis_h - bar_inset * 2.0).max(2.0);
             let target_w = if level.depth_ratio > 0.002 {
                 (slot_rect.size.width.value() * level.depth_ratio.clamp(0.0, 1.0)).max(2.0)
             } else {
@@ -1753,7 +1858,8 @@ fn sync_side_pool(
                     .set_motion_scalar(slot.bar_node, PropertyKind::RectH, bar_h);
                 slot.last_h = bar_h;
             }
-            if snap || !slot.width_initialized {
+            let snap_slot = snap || !slot.width_initialized || !binding.reused;
+            if snap_slot {
                 ui.window
                     .set_motion_scalar(slot.bar_node, PropertyKind::RectX, target_x);
                 ui.window
@@ -1761,32 +1867,41 @@ fn sync_side_pool(
                 slot.width_initialized = true;
                 slot.target_x = target_x;
                 slot.target_w = target_w;
-            } else if (slot.target_w - target_w).abs() > 0.25
-                || (slot.target_x - target_x).abs() > 0.25
-            {
-                ui.window.animate_scalar(
-                    Some(slot.bar_node),
-                    PropertyKind::RectX,
-                    slot.target_x,
-                    target_x,
-                    width_curve,
-                    0.0,
-                );
-                ui.window.animate_scalar(
-                    Some(slot.bar_node),
-                    PropertyKind::RectW,
-                    slot.target_w,
-                    target_w,
-                    width_curve,
-                    0.0,
-                );
-                slot.target_x = target_x;
-                slot.target_w = target_w;
+            } else {
+                let delta_w = (slot.target_w - target_w).abs();
+                let delta_x = (slot.target_x - target_x).abs();
+                if delta_w >= DEPTH_SPRING_MIN_DELTA_PX {
+                    ui.window.animate_scalar(
+                        Some(slot.bar_node),
+                        PropertyKind::RectX,
+                        slot.target_x,
+                        target_x,
+                        width_curve,
+                        0.0,
+                    );
+                    ui.window.animate_scalar(
+                        Some(slot.bar_node),
+                        PropertyKind::RectW,
+                        slot.target_w,
+                        target_w,
+                        width_curve,
+                        0.0,
+                    );
+                    slot.target_x = target_x;
+                    slot.target_w = target_w;
+                } else if delta_w >= DEPTH_SNAP_DEADBAND_PX || delta_x >= DEPTH_SNAP_DEADBAND_PX {
+                    ui.window
+                        .set_motion_scalar(slot.bar_node, PropertyKind::RectX, target_x);
+                    ui.window
+                        .set_motion_scalar(slot.bar_node, PropertyKind::RectW, target_w);
+                    slot.target_x = target_x;
+                    slot.target_w = target_w;
+                }
             }
 
             let flash_action = pool
                 .flash_scratch
-                .get(idx)
+                .get(vis_idx)
                 .copied()
                 .unwrap_or(SlotFlashAction::EnsureRest);
             apply_slot_flash(ui.window, slot.bar_node, flash_action);
@@ -1797,10 +1912,6 @@ fn sync_side_pool(
                 .set_motion_scalar(slot.bar_node, PropertyKind::Opacity, 0.0);
             slot.width_initialized = false;
         }
-    }
-
-    for slot in pool.rows.iter_mut().skip(visible_levels.len()) {
-        deactivate_row_slot(ui.window, slot);
     }
 
     let slot_h = slot_rect.size.height.value();
@@ -1871,9 +1982,14 @@ fn deactivate_row_slot(window: &mut Window, slot: &mut RowSlotDom) {
     slot.bound_price = None;
     slot.last_amount = None;
     slot.last_total = None;
+    slot.last_price_text = SmolStr::new_static("");
+    slot.last_amount_text = SmolStr::new_static("");
+    slot.a11y_dirty = false;
     slot.width_initialized = false;
     slot.target_w = 0.0;
+    slot.last_translate_y = 0.0;
     let _ = window.set_visual_style(slot.row_node, VisualStyle::default().with_opacity(0.0));
+    window.clear_motion_property(slot.row_node, PropertyKind::TranslateY);
     window.set_a11y_hidden(slot.row_node, true);
     window.set_text_paint_only(slot.price_node, "");
     window.set_text_paint_only(slot.amount_node, "");
@@ -1884,6 +2000,7 @@ fn deactivate_row_slot(window: &mut Window, slot: &mut RowSlotDom) {
 
 fn clear_side_pool(window: &mut Window, pool: &mut SidePool) {
     pool.visible_count = 0;
+    pool.keyed.clear();
     for slot in &mut pool.rows {
         deactivate_row_slot(window, slot);
     }
@@ -2140,14 +2257,20 @@ fn side_bar_alignment_stale(window: &Window, pool: &SidePool, inset: f32) -> boo
     if !pool.shown || pool.visible_count == 0 {
         return false;
     }
-    let check = |idx: usize| {
-        let Some(slot) = pool.rows.get(idx) else {
+    let check = |vis_idx: usize| {
+        let Some(binding) = pool.keyed.bindings().get(vis_idx) else {
+            return false;
+        };
+        let Some(slot) = pool.rows.get(binding.slot) else {
             return false;
         };
         if !slot.width_initialized {
             return false;
         }
-        let r = window.node_screen_rect(slot.row_node);
+        let Some(layout_row) = pool.rows.get(vis_idx) else {
+            return false;
+        };
+        let r = window.node_screen_rect(layout_row.row_node);
         if r.size.height.value() <= 1.0 {
             return false;
         }
@@ -2448,6 +2571,10 @@ impl OrderBookHoverCard {
         } else {
             None
         }
+    }
+
+    pub const fn is_visible(&self) -> bool {
+        self.handle.is_visible()
     }
 
     pub fn update_labels(

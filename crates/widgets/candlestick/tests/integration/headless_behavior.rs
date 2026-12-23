@@ -1166,6 +1166,7 @@ fn subplot_latest_value_badges_render_without_overlap_and_cull_offscreen() {
             .filter(|&n| {
                 node_z(win, n) == ui::app::LocalLayer::Raised as i32
                     && win.layout_style(n).is_some_and(|l| !l.is_display_none())
+                    && win.node_motion(n).opacity.unwrap_or(1.0) > 0.001
             })
             .count()
     };
@@ -2216,12 +2217,14 @@ fn visible_x_tick_labels(window: &ui::app::Window, hover_x_pill: NodeId) -> Vec<
         if window
             .layout_style(child)
             .is_some_and(|l| !l.is_display_none())
+            && window.node_motion(child).opacity.unwrap_or(1.0) > 0.001
             && let Some(rect) = window.node_rect(child)
             && let Some(txt) = window.text(child)
             && !txt.is_empty()
         {
+            let tx = window.node_motion(child).translate.x;
             out.push((
-                rect.origin.x.value() + rect.size.width.value() * 0.5,
+                rect.origin.x.value() + tx + rect.size.width.value() * 0.5,
                 SmolStr::new(txt),
             ));
         }
@@ -4872,6 +4875,7 @@ fn floating_huds_are_borderless_with_shadow_and_axis_capsules_keep_base_radius()
             for n in window.children(p.yaxis_box) {
                 if node_z(window, n) == ui::app::LocalLayer::Raised as i32
                     && window.layout_style(n).is_some_and(|l| !l.is_display_none())
+                    && window.node_motion(n).opacity.unwrap_or(1.0) > 0.001
                 {
                     sub_badge_count += 1;
                     assert_eq!(

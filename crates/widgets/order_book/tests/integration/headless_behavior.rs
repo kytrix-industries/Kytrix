@@ -4609,7 +4609,13 @@ fn rapid_inmemory_connect_disconnect_credentials_reconnect_preserves_multitab_co
         h.runtime.block_on(hub.inner.disconnect(VenueId::Binance));
         h.sync_venue_directory(&hub.inner);
         h.bump_catalog();
-        h.pump_frames(3, 16.6);
+        h.pump_until(Duration::from_secs(2), |_| {
+            ws_producer
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|p| p.is_closed())
+        });
         assert_contains_text(h.window(), "Binance Disconnected");
         assert!(
             ws_producer

@@ -34,7 +34,7 @@ use widget_candlestick::{
     scene::{
         SUB_BADGE_HEIGHT, SUB_BADGE_SLOT_H, SceneScratch, SubplotBadgeCandidate,
         build_chart_panes_scene, evaluate_crosshair, resolve_subplot_badges, slot_timestamp,
-        try_build_main_live_fast_path,
+        try_build_main_live_fast_path, try_build_sub_live_fast_path,
     },
     simd_kernels,
     simd_kernels::{
@@ -45,7 +45,10 @@ use widget_candlestick::{
         max_f64_with_level, min_max_f64_scalar, min_max_f64_with_level,
         project_linear_y_to_f32_scalar, project_linear_y_to_f32_with_level,
     },
-    store::{CandlePoint, CandleStore, DEFAULT_STEP_PX, MAX_CANDLES, MAX_STEP_PX, MIN_STEP_PX},
+    store::{
+        CandlePoint, CandleStore, DEFAULT_STEP_PX, EVICT_CHUNK, MAX_CANDLES, MAX_STEP_PX,
+        MIN_STEP_PX,
+    },
     time_axis::{
         format_close_countdown_at, format_date_time_inputs, parse_go_to_datetime,
         resolve_utc_offset, timeframe_millis,
@@ -2935,4 +2938,220 @@ fn regression_evaluate_crosshair_rejects_nan_dimensions() {
         )
         .is_none()
     );
+}
+
+#[test]
+fn breakout_easing_hits_main_base_cache_after_first_frame() {
+    let pts = make_synthetic_points(120, 1_700_000_000_000, 60_000);
+    let mut store = CandleStore::default();
+    store.seed_points(pts);
+    let mut cfg = CandlestickTabConfig::default();
+    cfg.indicator.ma.enabled = true;
+    cfg.sanitize();
+    let mut engine = IndicatorEngine::default();
+    engine.recompute_all(&store, &cfg.indicator);
+    let theme = Theme::dark();
+    let vp = ChartViewport::default();
+    let mut scratch = SceneScratch::default();
+    let mut anim = LiveBarAnimator::default();
+
+    let prev_last = store.latest_point().expect("last");
+    anim.snap(prev_last, 0.0);
+
+    let breakout = CandlePoint {
+        high: prev_last.high + 5_000.0,
+        close: prev_last.close + 5_000.0,
+        ..prev_last
+    };
+    let outcome = store.upsert_live_point(breakout);
+    assert!(outcome.changed && outcome.tail_only);
+    engine.update_tail(&store, &cfg.indicator, false);
+    anim.retarget(breakout, 0.016, false);
+
+    let vis_frame1 = anim.sample(breakout, 0.032, false);
+    let rebuilt = build_chart_panes_scene(
+        &mut store,
+        &engine,
+        &cfg,
+        &vp,
+        900.0,
+        500.0,
+        2,
+        UtcOffset::UTC,
+        &theme,
+        DirtyPanes::single(PaneId::Main),
+        false,
+        Some(vis_frame1),
+        &mut scratch,
+    );
+    let cache = rebuilt.main_base_cache.expect("main base cache");
+
+    for step in 2..=14 {
+        let vis = anim.sample(breakout, 0.016 * (step as f64), false);
+        assert!(
+            try_build_main_live_fast_path(&cache, &store, &engine, &cfg, &vp, vis, 2, &theme)
+                .is_some(),
+            "breakout easing step {step} must stay on O(1) main live fast path"
+        );
+    }
+}
+
+#[test]
+fn subplot_live_fast_path_matches_full_rebuild_direct_and_lod() {
+    let mut pts = make_synthetic_points(MAX_CANDLES, 1_700_000_000_000, 60_000);
+    let last_ref = pts[MAX_CANDLES - 1].close;
+    pts[MAX_CANDLES - 10].volume = 500_000.0;
+    pts[MAX_CANDLES - 10].high = last_ref + 80.0;
+    pts[MAX_CANDLES - 8].low = (last_ref - 80.0).max(1.0);
+    let mut store = CandleStore::default();
+    store.seed_points(pts);
+
+    let mut cfg = CandlestickTabConfig::default();
+    cfg.indicator.vol.enabled = true;
+    cfg.indicator.macd.enabled = true;
+    cfg.indicator.rsi.enabled = true;
+    cfg.indicator.kdj.enabled = true;
+    cfg.sanitize();
+    let mut engine = IndicatorEngine::default();
+    engine.recompute_all(&store, &cfg.indicator);
+    let theme = Theme::dark();
+    let mut scratch = SceneScratch::default();
+
+    let vp_direct = ChartViewport::default();
+    let vp_lod = ChartViewport {
+        step_px: 1.0,
+        right_offset: DEFAULT_RIGHT_OFFSET,
+        x_custom_zoom: true,
+        y_manual: PaneYManual::default(),
+    };
+
+    for &vp in &[&vp_direct, &vp_lod] {
+        let seeded = build_chart_panes_scene(
+            &mut store,
+            &engine,
+            &cfg,
+            vp,
+            900.0,
+            640.0,
+            2,
+            UtcOffset::UTC,
+            &theme,
+            DirtyPanes::ALL,
+            true,
+            None,
+            &mut scratch,
+        );
+
+        let last = store.latest_point().expect("last");
+        let updated = CandlePoint {
+            close: last.close + 0.25,
+            high: last.high.max(last.close + 0.25),
+            volume: last.volume + 5.0,
+            ..last
+        };
+        let out = store.upsert_live_point(updated);
+        assert!(out.changed && out.tail_only);
+        engine.update_tail(&store, &cfg.indicator, false);
+
+        let full = build_chart_panes_scene(
+            &mut store,
+            &engine,
+            &cfg,
+            vp,
+            900.0,
+            640.0,
+            2,
+            UtcOffset::UTC,
+            &theme,
+            DirtyPanes::SUBPLOTS,
+            false,
+            None,
+            &mut scratch,
+        );
+
+        for slot in 1..seeded.layout.count {
+            let pane = seeded.layout.panes[slot].pane;
+            let cache = seeded.sub_base_caches[pane.index()].expect("sub cache");
+            let fast = try_build_sub_live_fast_path(&cache, &store, &engine, &cfg, vp, 2, &theme)
+                .expect("in-range subplot tick must hit fast path");
+            let full_pane = full.pane_scenes[slot].as_ref().expect("full pane");
+            assert_eq!(
+                fast.live_content.layers,
+                full_pane.live_content.as_ref().unwrap().layers,
+                "subplot {pane:?} fast path layers must match full rebuild (lod={})",
+                cache.lod_active
+            );
+            assert_eq!(fast.sub_value_badges, full_pane.sub_value_badges);
+        }
+    }
+}
+
+#[test]
+fn chunked_eviction_preserves_blocks_ln_cache_and_incremental_indicators() {
+    let base_ts = 1_700_000_000_000_i64;
+    let pts = make_synthetic_points(MAX_CANDLES, base_ts, 60_000);
+    let mut store = CandleStore::default();
+    store.seed_points(pts);
+    store.ensure_ln_cache();
+
+    let mut cfg = CandlestickIndicatorConfig::default();
+    cfg.ma.enabled = true;
+    cfg.ema.enabled = true;
+    cfg.macd.enabled = true;
+    cfg.rsi.enabled = true;
+    cfg.kdj.enabled = true;
+    cfg.sanitize();
+    let mut inc = IndicatorEngine::default();
+    inc.recompute_all(&store, &cfg);
+
+    let mut total_evicted = 0usize;
+    for i in 0..(EVICT_CHUNK + 16) {
+        let prev = store.latest_point().expect("last");
+        let next = CandlePoint {
+            timestamp: prev.timestamp + 60_000,
+            open: prev.close,
+            high: prev.close + 2.5,
+            low: (prev.close - 1.5).max(1.0),
+            close: prev.close + if i.is_multiple_of(2) { 0.8 } else { -0.4 },
+            volume: 100.0 + (i as f64),
+        };
+        let out = store.upsert_live_point(next);
+        assert!(out.changed && out.appended_new_bar && out.tail_only);
+        if out.evicted_prefix > 0 {
+            assert_eq!(out.evicted_prefix, EVICT_CHUNK);
+            total_evicted += out.evicted_prefix;
+            inc.drop_prefix(out.evicted_prefix);
+        }
+        inc.update_tail(&store, &cfg, true);
+    }
+    assert_eq!(total_evicted, EVICT_CHUNK);
+    assert_eq!(store.len(), MAX_CANDLES + 16);
+
+    let (b_lo, b_hi) = store.range_price_extrema(0, store.len()).expect("extrema");
+    let raw_lo = store.low().iter().copied().fold(f64::INFINITY, f64::min);
+    let raw_hi = store
+        .high()
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!((b_lo - raw_lo).abs() <= 1e-12);
+    assert!((b_hi - raw_hi).abs() <= 1e-12);
+
+    let mut full = IndicatorEngine::default();
+    full.recompute_all(&store, &cfg);
+    let last = store.len() - 1;
+    for (a, b) in inc.ma.iter().zip(full.ma.iter()) {
+        assert!((a.values[last] - b.values[last]).abs() < 1e-9);
+    }
+    for (a, b) in inc.ema.iter().zip(full.ema.iter()) {
+        assert!((a.values[last] - b.values[last]).abs() < 1e-6);
+    }
+    let (im, fm) = (inc.macd.as_ref().unwrap(), full.macd.as_ref().unwrap());
+    assert!((im.dif[last] - fm.dif[last]).abs() < 1e-6);
+    assert!((im.dea[last] - fm.dea[last]).abs() < 1e-6);
+    assert!((im.hist[last] - fm.hist[last]).abs() < 1e-6);
+    let (ik, fk) = (inc.kdj.as_ref().unwrap(), full.kdj.as_ref().unwrap());
+    assert!((ik.k[last] - fk.k[last]).abs() < 1e-6);
+    assert!((ik.d[last] - fk.d[last]).abs() < 1e-6);
+    assert!((ik.j[last] - fk.j[last]).abs() < 1e-6);
 }

@@ -17,7 +17,7 @@ use crate::{
     },
     indicators::IndicatorEngine,
     simd_kernels,
-    store::CandleStore,
+    store::{CandlePoint, CandleStore},
     time_axis::{format_axis_tick, format_hover_timestamp, timeframe_millis},
     viewport::{
         ChartViewport, DirtyPanes, LOD_THRESHOLD_STEP_PX, LodBar, PaneLayout, PaneSlotRect,
@@ -129,6 +129,39 @@ pub struct MainLiveFastOutput {
     pub last_price_marker: Option<LastPriceMarker>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LastLodVolPreTail {
+    pub x_center: f32,
+    pub open: f64,
+    pub pre_volume: f64,
+    pub has_preceding_bar_in_bucket: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SubBaseCache {
+    pub pane: PaneId,
+    pub store_len: usize,
+    pub last_idx: usize,
+    pub base_domain: (f64, f64),
+    pub transform: YTransform,
+    pub proj: XProjection,
+    pub vis: VisibleRange,
+    pub rect: PaneSlotRect,
+    pub plot_w: f32,
+    pub lod_active: bool,
+    pub body_width: f32,
+    pub stride: usize,
+    pub series_mask: u8,
+    pub is_historical_anchor: bool,
+    pub last_lod_vol_pre_tail: Option<LastLodVolPreTail>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SubLiveFastOutput {
+    pub live_content: ChartContent,
+    pub sub_value_badges: Vec<PaneValueBadge>,
+}
+
 #[derive(Clone, Debug)]
 pub struct PaneSceneOutput {
     pub pane: PaneId,
@@ -146,6 +179,7 @@ pub struct MultiPaneSceneOutput {
     pub layout: PaneLayout,
     pub pane_scenes: [Option<PaneSceneOutput>; MAX_PANES],
     pub main_base_cache: Option<MainBaseCache>,
+    pub sub_base_caches: [Option<SubBaseCache>; MAX_PANES],
     pub x_ticks: Option<Vec<XTick>>,
     pub visible_start: usize,
     pub visible_end: usize,
@@ -305,6 +339,7 @@ pub fn build_chart_panes_scene(
             layout,
             pane_scenes,
             main_base_cache: None,
+            sub_base_caches: [None; MAX_PANES],
             x_ticks: rebuild_x_ticks.then(Vec::new),
             visible_start: 0,
             visible_end: 0,
@@ -338,8 +373,10 @@ pub fn build_chart_panes_scene(
 
     let mut pane_scenes: [Option<PaneSceneOutput>; MAX_PANES] = std::array::from_fn(|_| None);
     let mut main_base_cache = None;
+    let mut sub_base_caches = [None; MAX_PANES];
     let mut rendered_bars = 0usize;
     let mut rebuilt_panes = 0usize;
+    let is_historical_anchor = store.historical_anchor().is_some();
 
     for (slot, rect) in layout.active_panes().iter().enumerate() {
         if !dirty.contains(rect.pane) {
@@ -365,56 +402,75 @@ pub fn build_chart_panes_scene(
                 main_base_cache = Some(cache);
                 scene
             }
-            PaneId::Vol => build_vol_pane_scene(
-                store,
-                viewport,
-                proj,
-                vis,
-                rect,
-                plot_w,
-                lod_active,
-                theme,
-                &scratch.lod_bars,
-            ),
-            PaneId::Macd => build_macd_pane_scene(
-                indicators,
-                config,
-                viewport,
-                proj,
-                vis,
-                rect,
-                len,
-                plot_w,
-                lod_active,
-                price_decimals,
-                theme,
-                &mut scratch.y_line,
-            ),
-            PaneId::Rsi => build_rsi_pane_scene(
-                indicators,
-                viewport,
-                proj,
-                vis,
-                rect,
-                len,
-                plot_w,
-                lod_active,
-                theme,
-                &mut scratch.y_line,
-            ),
-            PaneId::Kdj => build_kdj_pane_scene(
-                indicators,
-                config,
-                viewport,
-                proj,
-                vis,
-                rect,
-                len,
-                plot_w,
-                lod_active,
-                theme,
-                &mut scratch.y_line,
-            ),
+            PaneId::Vol => {
+                let (scene, cache) = build_vol_pane_scene(
+                    store,
+                    viewport,
+                    proj,
+                    vis,
+                    rect,
+                    plot_w,
+                    lod_active,
+                    theme,
+                    &scratch.lod_bars,
+                );
+                sub_base_caches[PaneId::Vol.index()] = cache;
+                scene
+            }
+            PaneId::Macd => {
+                let (scene, cache) = build_macd_pane_scene(
+                    indicators,
+                    config,
+                    viewport,
+                    proj,
+                    vis,
+                    rect,
+                    len,
+                    plot_w,
+                    lod_active,
+                    is_historical_anchor,
+                    price_decimals,
+                    theme,
+                    &mut scratch.y_line,
+                );
+                sub_base_caches[PaneId::Macd.index()] = cache;
+                scene
+            }
+            PaneId::Rsi => {
+                let (scene, cache) = build_rsi_pane_scene(
+                    indicators,
+                    viewport,
+                    proj,
+                    vis,
+                    rect,
+                    len,
+                    plot_w,
+                    lod_active,
+                    is_historical_anchor,
+                    theme,
+                    &mut scratch.y_line,
+                );
+                sub_base_caches[PaneId::Rsi.index()] = cache;
+                scene
+            }
+            PaneId::Kdj => {
+                let (scene, cache) = build_kdj_pane_scene(
+                    indicators,
+                    config,
+                    viewport,
+                    proj,
+                    vis,
+                    rect,
+                    len,
+                    plot_w,
+                    lod_active,
+                    is_historical_anchor,
+                    theme,
+                    &mut scratch.y_line,
+                );
+                sub_base_caches[PaneId::Kdj.index()] = cache;
+                scene
+            }
         };
         if rect.pane.is_main() {
             rendered_bars = scene.rendered_bars;
@@ -439,6 +495,7 @@ pub fn build_chart_panes_scene(
         layout,
         pane_scenes,
         main_base_cache,
+        sub_base_caches,
         x_ticks,
         visible_start: vis.data_start,
         visible_end: vis.data_end,
@@ -491,6 +548,7 @@ pub fn try_build_main_live_fast_path(
             cache.price_scale,
             cache.percent_base,
             &cache.rect,
+            store.latest_point(),
             live_visual,
             indicators,
             config,
@@ -521,6 +579,212 @@ pub fn try_build_main_live_fast_path(
         live_content,
         last_price_marker,
     })
+}
+
+pub fn try_build_sub_live_fast_path(
+    cache: &SubBaseCache,
+    store: &CandleStore,
+    indicators: &IndicatorEngine,
+    config: &CandlestickTabConfig,
+    viewport: &ChartViewport,
+    price_decimals: usize,
+    theme: &Theme,
+) -> Option<SubLiveFastOutput> {
+    if cache.is_historical_anchor
+        || store.historical_anchor().is_some()
+        || store.is_empty()
+        || store.len() != cache.store_len
+    {
+        return None;
+    }
+
+    let last_idx = cache.last_idx;
+    match cache.pane {
+        PaneId::Main => None,
+        PaneId::Vol => {
+            if let Some((_, hi)) = viewport.y_manual_for(PaneId::Vol) {
+                let manual_tr = YTransform::new(
+                    PriceScaleMode::Linear,
+                    0.0,
+                    hi.max(1e-6),
+                    1.0,
+                    cache.rect.draw_top,
+                    cache.rect.draw_height,
+                    false,
+                );
+                if !transforms_match(manual_tr, cache.transform) {
+                    return None;
+                }
+            } else {
+                let live_vol = store
+                    .volume()
+                    .get(last_idx)
+                    .copied()
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
+                let tail_vol = if cache.lod_active {
+                    cache
+                        .last_lod_vol_pre_tail
+                        .map_or(0.0, |pre| pre.pre_volume + live_vol)
+                } else if last_idx >= cache.vis.data_start && last_idx < cache.vis.data_end {
+                    live_vol
+                } else {
+                    0.0
+                };
+                let max_vol = cache.base_domain.1.max(tail_vol).max(1e-6);
+                let next_tr = YTransform::new(
+                    PriceScaleMode::Linear,
+                    0.0,
+                    max_vol * 1.08,
+                    1.0,
+                    cache.rect.draw_top,
+                    cache.rect.draw_height,
+                    false,
+                );
+                if !transforms_match(next_tr, cache.transform) {
+                    return None;
+                }
+            }
+            Some(build_vol_live_output(cache, store, theme))
+        }
+        PaneId::Macd => {
+            let macd = indicators.macd.as_ref()?;
+            let mask = macd_series_mask(config);
+            if cache.series_mask != mask {
+                return None;
+            }
+            if let Some((lo, hi)) = viewport.y_manual_for(PaneId::Macd) {
+                let manual_tr = YTransform::new(
+                    PriceScaleMode::Linear,
+                    lo,
+                    hi,
+                    1.0,
+                    cache.rect.draw_top,
+                    cache.rect.draw_height,
+                    false,
+                );
+                if !transforms_match(manual_tr, cache.transform) {
+                    return None;
+                }
+            } else {
+                let mut abs_max = cache.base_domain.1.max(1e-6);
+                if last_idx >= cache.vis.data_start && last_idx < cache.vis.data_end {
+                    if let Some(&v) = macd.hist.get(last_idx)
+                        && v.is_finite()
+                    {
+                        abs_max = abs_max.max(v.abs());
+                    }
+                    if config.indicator.macd.dif
+                        && let Some(&v) = macd.dif.get(last_idx)
+                        && v.is_finite()
+                    {
+                        abs_max = abs_max.max(v.abs());
+                    }
+                    if config.indicator.macd.dea
+                        && let Some(&v) = macd.dea.get(last_idx)
+                        && v.is_finite()
+                    {
+                        abs_max = abs_max.max(v.abs());
+                    }
+                }
+                let lim = abs_max * 1.12;
+                let next_tr = YTransform::new(
+                    PriceScaleMode::Linear,
+                    -lim,
+                    lim,
+                    1.0,
+                    cache.rect.draw_top,
+                    cache.rect.draw_height,
+                    false,
+                );
+                if !transforms_match(next_tr, cache.transform) {
+                    return None;
+                }
+            }
+            Some(build_macd_live_output(
+                cache,
+                macd,
+                config,
+                price_decimals,
+                theme,
+            ))
+        }
+        PaneId::Rsi => {
+            if usize::from(cache.series_mask) != indicators.rsi.len() {
+                return None;
+            }
+            let next_tr = if let Some((lo, hi)) = viewport.y_manual_for(PaneId::Rsi) {
+                YTransform::new(
+                    PriceScaleMode::Linear,
+                    lo,
+                    hi,
+                    1.0,
+                    cache.rect.draw_top,
+                    cache.rect.draw_height,
+                    false,
+                )
+            } else {
+                YTransform::new(
+                    PriceScaleMode::Linear,
+                    0.0,
+                    100.0,
+                    1.0,
+                    cache.rect.draw_top,
+                    cache.rect.draw_height,
+                    false,
+                )
+            };
+            if !transforms_match(next_tr, cache.transform) {
+                return None;
+            }
+            Some(build_rsi_live_output(cache, indicators, theme))
+        }
+        PaneId::Kdj => {
+            let kdj = indicators.kdj.as_ref()?;
+            let mask = kdj_series_mask(config);
+            if cache.series_mask != mask {
+                return None;
+            }
+            if let Some((lo, hi)) = viewport.y_manual_for(PaneId::Kdj) {
+                let manual_tr = YTransform::new(
+                    PriceScaleMode::Linear,
+                    lo,
+                    hi,
+                    1.0,
+                    cache.rect.draw_top,
+                    cache.rect.draw_height,
+                    false,
+                );
+                if !transforms_match(manual_tr, cache.transform) {
+                    return None;
+                }
+            } else {
+                let (mut lo, mut hi) = cache.base_domain;
+                if config.indicator.kdj.j
+                    && last_idx >= cache.vis.data_start
+                    && last_idx < cache.vis.data_end
+                    && let Some(&v) = kdj.j.get(last_idx)
+                    && v.is_finite()
+                {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+                let next_tr = YTransform::new(
+                    PriceScaleMode::Linear,
+                    lo,
+                    hi,
+                    1.0,
+                    cache.rect.draw_top,
+                    cache.rect.draw_height,
+                    true,
+                );
+                if !transforms_match(next_tr, cache.transform) {
+                    return None;
+                }
+            }
+            Some(build_kdj_live_output(cache, kdj, config, theme))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -626,6 +890,7 @@ fn compute_auto_main_transform(
     mode: PriceScaleMode,
     percent_base: f64,
     rect: &PaneSlotRect,
+    target_point: Option<CandlePoint>,
     live_visual: LiveBarVisual,
     indicators: &IndicatorEngine,
     config: &CandlestickTabConfig,
@@ -640,6 +905,9 @@ fn compute_auto_main_transform(
                 live_visual.close,
                 mode,
             );
+            if let Some(target) = target_point {
+                extend_domain(&mut dmin, &mut dmax, target.close, target.close, mode);
+            }
         } else {
             extend_domain(
                 &mut dmin,
@@ -648,6 +916,9 @@ fn compute_auto_main_transform(
                 live_visual.high,
                 mode,
             );
+            if let Some(target) = target_point {
+                extend_domain(&mut dmin, &mut dmax, target.low, target.high, mode);
+            }
         }
         if config.indicator.ma.enabled {
             for s in &indicators.ma {
@@ -792,6 +1063,7 @@ fn build_main_pane_scene(
             mode,
             percent_base,
             rect,
+            store.latest_point(),
             live_visual,
             indicators,
             config,
@@ -1701,6 +1973,360 @@ fn push_indicator_tail_segment(
     }
 }
 
+#[inline]
+const fn macd_series_mask(config: &CandlestickTabConfig) -> u8 {
+    (config.indicator.macd.dif as u8) | ((config.indicator.macd.dea as u8) << 1)
+}
+
+#[inline]
+const fn kdj_series_mask(config: &CandlestickTabConfig) -> u8 {
+    (config.indicator.kdj.k as u8)
+        | ((config.indicator.kdj.d as u8) << 1)
+        | ((config.indicator.kdj.j as u8) << 2)
+}
+
+#[inline]
+fn sub_base_last_index(render_start: usize, base_end: usize, stride: usize) -> Option<usize> {
+    if base_end <= render_start {
+        return None;
+    }
+    let s = stride.max(1);
+    Some(render_start + ((base_end - 1 - render_start) / s) * s)
+}
+
+fn push_sub_tail_segment(
+    content: &mut ChartContent,
+    values: &[f64],
+    prev_idx: usize,
+    last_idx: usize,
+    proj: XProjection,
+    transform: &YTransform,
+    color: Color,
+) {
+    let (Some(&v0), Some(&v1)) = (values.get(prev_idx), values.get(last_idx)) else {
+        return;
+    };
+    if v0.is_finite() && v1.is_finite() {
+        let x0 = proj.index_to_x(prev_idx);
+        let x1 = proj.index_to_x(last_idx);
+        let y0 = transform.domain_to_y(v0);
+        let y1 = transform.domain_to_y(v1);
+        content.push_polyline(PolylineLayer::new(
+            vec![
+                LogicalPoint::new(px(x0), px(y0)),
+                LogicalPoint::new(px(x1), px(y1)),
+            ],
+            px(1.2),
+            color,
+        ));
+    }
+}
+
+fn build_vol_live_output(
+    cache: &SubBaseCache,
+    store: &CandleStore,
+    theme: &Theme,
+) -> SubLiveFastOutput {
+    let mut live = ChartContent::new();
+    let tr = cache.transform;
+    let base_y = tr.domain_to_y(0.0);
+    let up_col = theme.market_color(true).with_opacity(0.45);
+    let dn_col = theme.market_color(false).with_opacity(0.45);
+    let last_idx = cache.last_idx;
+
+    if cache.lod_active {
+        if let Some(pre) = cache.last_lod_vol_pre_tail {
+            let live_open = if pre.has_preceding_bar_in_bucket {
+                pre.open
+            } else {
+                store.open()[last_idx]
+            };
+            let live_close = store.close()[last_idx];
+            let live_vol = store.volume()[last_idx];
+            let agg_vol = pre.pre_volume + if live_vol.is_finite() { live_vol } else { 0.0 };
+            let col = if live_close >= live_open {
+                up_col
+            } else {
+                dn_col
+            };
+            let top_y = tr.domain_to_y(agg_vol);
+            live.push_bars(vec![BarInstance::volume_bar(
+                pre.x_center,
+                LOD_BAR_WIDTH,
+                top_y,
+                base_y,
+                col,
+            )]);
+        }
+    } else if last_idx >= cache.vis.render_start && last_idx < cache.vis.render_end {
+        let x = cache.proj.index_to_x(last_idx);
+        let col = if store.close()[last_idx] >= store.open()[last_idx] {
+            up_col
+        } else {
+            dn_col
+        };
+        let top_y = tr.domain_to_y(store.volume()[last_idx]);
+        live.push_bars(vec![BarInstance::volume_bar(
+            x,
+            cache.body_width,
+            top_y,
+            base_y,
+            col,
+        )]);
+    }
+
+    let mut candidates = Vec::with_capacity(1);
+    if let Some(last) = store.latest_point()
+        && last.volume.is_finite()
+    {
+        let bg = theme.market_color(last.is_up());
+        candidates.push(SubplotBadgeCandidate {
+            y_raw: tr.domain_to_y(last.volume),
+            label: tr.format_pane_value(PaneId::Vol, last.volume, 2),
+            bg,
+            fg: contrast_fg_for_bg(theme, bg),
+        });
+    }
+    let sub_value_badges = resolve_subplot_badges(&candidates, cache.rect.height);
+
+    SubLiveFastOutput {
+        live_content: live,
+        sub_value_badges,
+    }
+}
+
+fn build_macd_live_output(
+    cache: &SubBaseCache,
+    macd: &crate::indicators::MacdSeries,
+    config: &CandlestickTabConfig,
+    price_decimals: usize,
+    theme: &Theme,
+) -> SubLiveFastOutput {
+    let mut live = ChartContent::new();
+    let tr = cache.transform;
+    let last_idx = cache.last_idx;
+    let visible = last_idx >= cache.vis.render_start && last_idx < cache.vis.render_end;
+
+    if visible {
+        let zero_y = tr.domain_to_y(0.0);
+        let up_col = theme.market_color(true).with_opacity(0.55);
+        let dn_col = theme.market_color(false).with_opacity(0.55);
+        if let Some(&v) = macd.hist.get(last_idx)
+            && v.is_finite()
+        {
+            let x = cache.proj.index_to_x(last_idx);
+            let y = tr.domain_to_y(v);
+            let col = if v >= 0.0 { up_col } else { dn_col };
+            live.push_bars(vec![BarInstance::volume_bar(
+                x,
+                cache.body_width,
+                y,
+                zero_y,
+                col,
+            )]);
+        }
+
+        let base_end = cache.vis.render_end.min(last_idx);
+        if let Some(prev_idx) = sub_base_last_index(cache.vis.render_start, base_end, cache.stride)
+        {
+            if config.indicator.macd.dif {
+                push_sub_tail_segment(
+                    &mut live,
+                    &macd.dif,
+                    prev_idx,
+                    last_idx,
+                    cache.proj,
+                    &tr,
+                    indicator_color(theme, 0),
+                );
+            }
+            if config.indicator.macd.dea {
+                push_sub_tail_segment(
+                    &mut live,
+                    &macd.dea,
+                    prev_idx,
+                    last_idx,
+                    cache.proj,
+                    &tr,
+                    indicator_color(theme, 1),
+                );
+            }
+        }
+    }
+
+    let mut candidates = Vec::with_capacity(3);
+    if config.indicator.macd.dif
+        && let Some(&v) = macd.dif.get(last_idx)
+        && v.is_finite()
+    {
+        let bg = indicator_color(theme, 0);
+        candidates.push(SubplotBadgeCandidate {
+            y_raw: tr.domain_to_y(v),
+            label: tr.format_pane_value(PaneId::Macd, v, price_decimals),
+            bg,
+            fg: contrast_fg_for_bg(theme, bg),
+        });
+    }
+    if config.indicator.macd.dea
+        && let Some(&v) = macd.dea.get(last_idx)
+        && v.is_finite()
+    {
+        let bg = indicator_color(theme, 1);
+        candidates.push(SubplotBadgeCandidate {
+            y_raw: tr.domain_to_y(v),
+            label: tr.format_pane_value(PaneId::Macd, v, price_decimals),
+            bg,
+            fg: contrast_fg_for_bg(theme, bg),
+        });
+    }
+    if let Some(&v) = macd.hist.get(last_idx)
+        && v.is_finite()
+    {
+        let bg = theme.market_color(v >= 0.0);
+        candidates.push(SubplotBadgeCandidate {
+            y_raw: tr.domain_to_y(v),
+            label: tr.format_pane_value(PaneId::Macd, v, price_decimals),
+            bg,
+            fg: contrast_fg_for_bg(theme, bg),
+        });
+    }
+    let sub_value_badges = resolve_subplot_badges(&candidates, cache.rect.height);
+
+    SubLiveFastOutput {
+        live_content: live,
+        sub_value_badges,
+    }
+}
+
+fn build_rsi_live_output(
+    cache: &SubBaseCache,
+    indicators: &IndicatorEngine,
+    theme: &Theme,
+) -> SubLiveFastOutput {
+    let mut live = ChartContent::new();
+    let tr = cache.transform;
+    let last_idx = cache.last_idx;
+    let visible = last_idx >= cache.vis.render_start && last_idx < cache.vis.render_end;
+    let prev_opt = if visible {
+        let base_end = cache.vis.render_end.min(last_idx);
+        sub_base_last_index(cache.vis.render_start, base_end, cache.stride)
+    } else {
+        None
+    };
+
+    let mut candidates = Vec::with_capacity(indicators.rsi.len());
+    for series in &indicators.rsi {
+        let color = indicator_color(theme, series.color_index);
+        if let Some(prev_idx) = prev_opt {
+            push_sub_tail_segment(
+                &mut live,
+                &series.values,
+                prev_idx,
+                last_idx,
+                cache.proj,
+                &tr,
+                color,
+            );
+        }
+        if let Some(&v) = series.values.get(last_idx)
+            && v.is_finite()
+        {
+            candidates.push(SubplotBadgeCandidate {
+                y_raw: tr.domain_to_y(v),
+                label: tr.format_pane_value(PaneId::Rsi, v, 2),
+                bg: color,
+                fg: contrast_fg_for_bg(theme, color),
+            });
+        }
+    }
+    let sub_value_badges = resolve_subplot_badges(&candidates, cache.rect.height);
+
+    SubLiveFastOutput {
+        live_content: live,
+        sub_value_badges,
+    }
+}
+
+fn build_kdj_live_output(
+    cache: &SubBaseCache,
+    kdj: &crate::indicators::KdjSeries,
+    config: &CandlestickTabConfig,
+    theme: &Theme,
+) -> SubLiveFastOutput {
+    let mut live = ChartContent::new();
+    let tr = cache.transform;
+    let last_idx = cache.last_idx;
+    let visible = last_idx >= cache.vis.render_start && last_idx < cache.vis.render_end;
+    let prev_opt = if visible {
+        let base_end = cache.vis.render_end.min(last_idx);
+        sub_base_last_index(cache.vis.render_start, base_end, cache.stride)
+    } else {
+        None
+    };
+
+    let mut candidates = Vec::with_capacity(3);
+    if config.indicator.kdj.k {
+        let color = indicator_color(theme, 0);
+        if let Some(prev_idx) = prev_opt {
+            push_sub_tail_segment(
+                &mut live, &kdj.k, prev_idx, last_idx, cache.proj, &tr, color,
+            );
+        }
+        if let Some(&v) = kdj.k.get(last_idx)
+            && v.is_finite()
+        {
+            candidates.push(SubplotBadgeCandidate {
+                y_raw: tr.domain_to_y(v),
+                label: tr.format_pane_value(PaneId::Kdj, v, 2),
+                bg: color,
+                fg: contrast_fg_for_bg(theme, color),
+            });
+        }
+    }
+    if config.indicator.kdj.d {
+        let color = indicator_color(theme, 1);
+        if let Some(prev_idx) = prev_opt {
+            push_sub_tail_segment(
+                &mut live, &kdj.d, prev_idx, last_idx, cache.proj, &tr, color,
+            );
+        }
+        if let Some(&v) = kdj.d.get(last_idx)
+            && v.is_finite()
+        {
+            candidates.push(SubplotBadgeCandidate {
+                y_raw: tr.domain_to_y(v),
+                label: tr.format_pane_value(PaneId::Kdj, v, 2),
+                bg: color,
+                fg: contrast_fg_for_bg(theme, color),
+            });
+        }
+    }
+    if config.indicator.kdj.j {
+        let color = indicator_color(theme, 2);
+        if let Some(prev_idx) = prev_opt {
+            push_sub_tail_segment(
+                &mut live, &kdj.j, prev_idx, last_idx, cache.proj, &tr, color,
+            );
+        }
+        if let Some(&v) = kdj.j.get(last_idx)
+            && v.is_finite()
+        {
+            candidates.push(SubplotBadgeCandidate {
+                y_raw: tr.domain_to_y(v),
+                label: tr.format_pane_value(PaneId::Kdj, v, 2),
+                bg: color,
+                fg: contrast_fg_for_bg(theme, color),
+            });
+        }
+    }
+    let sub_value_badges = resolve_subplot_badges(&candidates, cache.rect.height);
+
+    SubLiveFastOutput {
+        live_content: live,
+        sub_value_badges,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_vol_pane_scene(
     store: &CandleStore,
@@ -1712,8 +2338,60 @@ fn build_vol_pane_scene(
     lod_active: bool,
     theme: &Theme,
     lod_bars: &[LodBar],
-) -> PaneSceneOutput {
+) -> (PaneSceneOutput, Option<SubBaseCache>) {
     let mut content = ChartContent::new();
+    let len = store.len();
+    let last_idx = len - 1;
+    let is_historical_anchor = store.historical_anchor().is_some();
+    let bw = viewport.body_width();
+
+    let (base_max_vol, last_lod_vol_pre_tail) = if lod_active {
+        let lod_len = lod_bars.len();
+        let has_live_lod_bucket =
+            !is_historical_anchor && lod_len > 0 && lod_bars[lod_len - 1].end_idx == len;
+        let base_lod_end = if has_live_lod_bucket {
+            lod_len - 1
+        } else {
+            lod_len
+        };
+        let bmax = lod_bars[..base_lod_end]
+            .iter()
+            .fold(0.0f64, |acc, b| acc.max(b.agg.volume));
+        let pre_tail = if has_live_lod_bucket {
+            let last_lb = lod_bars[lod_len - 1];
+            let has_pre = last_lb.start_idx < last_idx;
+            let mut pre_vol = 0.0f64;
+            if has_pre {
+                for &v in &store.volume()[last_lb.start_idx..last_idx] {
+                    if v.is_finite() {
+                        pre_vol += v;
+                    }
+                }
+            }
+            Some(LastLodVolPreTail {
+                x_center: last_lb.x_center,
+                open: last_lb.agg.open,
+                pre_volume: pre_vol,
+                has_preceding_bar_in_bucket: has_pre,
+            })
+        } else {
+            None
+        };
+        (bmax, pre_tail)
+    } else {
+        let base_data_end = if is_historical_anchor {
+            vis.data_end
+        } else {
+            vis.data_end.min(last_idx)
+        };
+        let bmax = if vis.data_start < base_data_end {
+            store.range_max_volume(vis.data_start, base_data_end)
+        } else {
+            0.0
+        };
+        (bmax, None)
+    };
+
     let tr = if let Some((_, hi)) = viewport.y_manual_for(PaneId::Vol) {
         YTransform::new(
             PriceScaleMode::Linear,
@@ -1762,8 +2440,13 @@ fn build_vol_pane_scene(
     let rendered_bars;
 
     if lod_active {
-        let mut bars = Vec::with_capacity(lod_bars.len());
-        for lb in lod_bars {
+        let base_lod_end = if last_lod_vol_pre_tail.is_some() {
+            lod_bars.len() - 1
+        } else {
+            lod_bars.len()
+        };
+        let mut bars = Vec::with_capacity(base_lod_end);
+        for lb in &lod_bars[..base_lod_end] {
             let col = if lb.agg.close >= lb.agg.open {
                 up_col
             } else {
@@ -1778,15 +2461,19 @@ fn build_vol_pane_scene(
                 col,
             ));
         }
-        rendered_bars = bars.len();
+        rendered_bars = lod_bars.len();
         content.push_bars(bars);
     } else {
-        let bw = viewport.body_width();
+        let base_end = if is_historical_anchor {
+            vis.render_end
+        } else {
+            vis.render_end.min(last_idx)
+        };
         let open = store.open();
         let close = store.close();
         let volume = store.volume();
-        let mut bars = Vec::with_capacity(vis.render_end.saturating_sub(vis.render_start));
-        for idx in vis.render_start..vis.render_end {
+        let mut bars = Vec::with_capacity(base_end.saturating_sub(vis.render_start));
+        for idx in vis.render_start..base_end {
             let x = proj.index_to_x(idx);
             let col = if close[idx] >= open[idx] {
                 up_col
@@ -1796,34 +2483,63 @@ fn build_vol_pane_scene(
             let top_y = tr.domain_to_y(volume[idx]);
             bars.push(BarInstance::volume_bar(x, bw, top_y, base_y, col));
         }
-        rendered_bars = bars.len();
+        rendered_bars = vis.render_end.saturating_sub(vis.render_start);
         content.push_bars(bars);
     }
 
-    let mut candidates = Vec::with_capacity(1);
-    if let Some(last) = store.latest_point()
-        && last.volume.is_finite()
-    {
-        let bg = theme.market_color(last.is_up());
-        candidates.push(SubplotBadgeCandidate {
-            y_raw: tr.domain_to_y(last.volume),
-            label: tr.format_pane_value(PaneId::Vol, last.volume, 2),
-            bg,
-            fg: contrast_fg_for_bg(theme, bg),
-        });
-    }
-    let sub_value_badges = resolve_subplot_badges(&candidates, rect.height);
-
-    PaneSceneOutput {
+    let cache = SubBaseCache {
         pane: PaneId::Vol,
-        content,
-        live_content: None,
+        store_len: len,
+        last_idx,
+        base_domain: (0.0, base_max_vol),
         transform: tr,
-        y_ticks,
-        last_price_marker: None,
-        sub_value_badges,
-        rendered_bars,
-    }
+        proj,
+        vis,
+        rect: *rect,
+        plot_w,
+        lod_active,
+        body_width: bw,
+        stride: 1,
+        series_mask: 0,
+        is_historical_anchor,
+        last_lod_vol_pre_tail,
+    };
+
+    let (live_content, sub_value_badges) = if is_historical_anchor {
+        let mut candidates = Vec::with_capacity(1);
+        if let Some(last) = store.latest_point()
+            && last.volume.is_finite()
+        {
+            let bg = theme.market_color(last.is_up());
+            candidates.push(SubplotBadgeCandidate {
+                y_raw: tr.domain_to_y(last.volume),
+                label: tr.format_pane_value(PaneId::Vol, last.volume, 2),
+                bg,
+                fg: contrast_fg_for_bg(theme, bg),
+            });
+        }
+        (
+            Some(ChartContent::new()),
+            resolve_subplot_badges(&candidates, rect.height),
+        )
+    } else {
+        let out = build_vol_live_output(&cache, store, theme);
+        (Some(out.live_content), out.sub_value_badges)
+    };
+
+    (
+        PaneSceneOutput {
+            pane: PaneId::Vol,
+            content,
+            live_content,
+            transform: tr,
+            y_ticks,
+            last_price_marker: None,
+            sub_value_badges,
+            rendered_bars,
+        },
+        (!is_historical_anchor).then_some(cache),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1837,10 +2553,11 @@ fn build_macd_pane_scene(
     len: usize,
     plot_w: f32,
     lod_active: bool,
+    is_historical_anchor: bool,
     price_decimals: usize,
     theme: &Theme,
     scratch_y: &mut Vec<f32>,
-) -> PaneSceneOutput {
+) -> (PaneSceneOutput, Option<SubBaseCache>) {
     let mut content = ChartContent::new();
     let Some(macd) = &indicators.macd else {
         let tr = YTransform::new(
@@ -1852,22 +2569,48 @@ fn build_macd_pane_scene(
             rect.draw_height,
             false,
         );
-        return PaneSceneOutput {
-            pane: PaneId::Macd,
-            content,
-            live_content: None,
-            transform: tr,
-            y_ticks: Vec::new(),
-            last_price_marker: None,
-            sub_value_badges: Vec::new(),
-            rendered_bars: 0,
-        };
+        return (
+            PaneSceneOutput {
+                pane: PaneId::Macd,
+                content,
+                live_content: Some(ChartContent::new()),
+                transform: tr,
+                y_ticks: Vec::new(),
+                last_price_marker: None,
+                sub_value_badges: Vec::new(),
+                rendered_bars: 0,
+            },
+            None,
+        );
     };
 
+    let last_idx = len - 1;
     let data_start = vis.data_start;
     let data_end = vis.data_end;
+    let base_data_end = if is_historical_anchor {
+        data_end
+    } else {
+        data_end.min(last_idx)
+    };
     let render_start = vis.render_start;
     let render_end = vis.render_end;
+
+    let mut base_abs_max = 1e-6f64;
+    if data_start < base_data_end {
+        if let Some((lo, hi)) = simd_kernels::min_max_f64(&macd.hist[data_start..base_data_end]) {
+            base_abs_max = base_abs_max.max(lo.abs()).max(hi.abs());
+        }
+        if config.indicator.macd.dif
+            && let Some((lo, hi)) = simd_kernels::min_max_f64(&macd.dif[data_start..base_data_end])
+        {
+            base_abs_max = base_abs_max.max(lo.abs()).max(hi.abs());
+        }
+        if config.indicator.macd.dea
+            && let Some((lo, hi)) = simd_kernels::min_max_f64(&macd.dea[data_start..base_data_end])
+        {
+            base_abs_max = base_abs_max.max(lo.abs()).max(hi.abs());
+        }
+    }
 
     let tr = if let Some((lo, hi)) = viewport.y_manual_for(PaneId::Macd) {
         YTransform::new(
@@ -1880,19 +2623,25 @@ fn build_macd_pane_scene(
             false,
         )
     } else {
-        let mut abs_max = 1e-6f64;
-        if let Some((lo, hi)) = simd_kernels::min_max_f64(&macd.hist[data_start..data_end]) {
-            abs_max = abs_max.max(lo.abs()).max(hi.abs());
-        }
-        if config.indicator.macd.dif
-            && let Some((lo, hi)) = simd_kernels::min_max_f64(&macd.dif[data_start..data_end])
-        {
-            abs_max = abs_max.max(lo.abs()).max(hi.abs());
-        }
-        if config.indicator.macd.dea
-            && let Some((lo, hi)) = simd_kernels::min_max_f64(&macd.dea[data_start..data_end])
-        {
-            abs_max = abs_max.max(lo.abs()).max(hi.abs());
+        let mut abs_max = base_abs_max;
+        if !is_historical_anchor && last_idx >= data_start && last_idx < data_end {
+            if let Some(&v) = macd.hist.get(last_idx)
+                && v.is_finite()
+            {
+                abs_max = abs_max.max(v.abs());
+            }
+            if config.indicator.macd.dif
+                && let Some(&v) = macd.dif.get(last_idx)
+                && v.is_finite()
+            {
+                abs_max = abs_max.max(v.abs());
+            }
+            if config.indicator.macd.dea
+                && let Some(&v) = macd.dea.get(last_idx)
+                && v.is_finite()
+            {
+                abs_max = abs_max.max(v.abs());
+            }
         }
         let lim = abs_max * 1.12;
         YTransform::new(
@@ -1941,9 +2690,14 @@ fn build_macd_pane_scene(
     } else {
         (viewport.body_width() * 0.75).max(1.0)
     };
-    let mut bars = Vec::with_capacity(render_count / stride + 1);
+    let base_render_end = if is_historical_anchor {
+        render_end
+    } else {
+        render_end.min(last_idx)
+    };
+    let mut bars = Vec::with_capacity(base_render_end.saturating_sub(render_start) / stride + 1);
     let mut idx = render_start;
-    while idx < render_end {
+    while idx < base_render_end {
         let v = macd.hist[idx];
         if v.is_finite() {
             let x = proj.index_to_x(idx);
@@ -1953,7 +2707,8 @@ fn build_macd_pane_scene(
         }
         idx += stride;
     }
-    let rendered_bars = bars.len();
+    let rendered_bars = bars.len()
+        + usize::from(!is_historical_anchor && last_idx >= render_start && last_idx < render_end);
     content.push_bars(bars);
 
     if config.indicator.macd.dif {
@@ -1961,12 +2716,11 @@ fn build_macd_pane_scene(
             &mut content,
             &macd.dif,
             render_start,
-            render_end,
-            plot_w,
+            base_render_end,
+            stride,
             proj,
             &tr,
             indicator_color(theme, 0),
-            lod_active,
             scratch_y,
         );
     }
@@ -1975,18 +2729,35 @@ fn build_macd_pane_scene(
             &mut content,
             &macd.dea,
             render_start,
-            render_end,
-            plot_w,
+            base_render_end,
+            stride,
             proj,
             &tr,
             indicator_color(theme, 1),
-            lod_active,
             scratch_y,
         );
     }
 
-    let mut candidates = Vec::with_capacity(3);
-    if let Some(last_idx) = len.checked_sub(1) {
+    let cache = SubBaseCache {
+        pane: PaneId::Macd,
+        store_len: len,
+        last_idx,
+        base_domain: (-base_abs_max, base_abs_max),
+        transform: tr,
+        proj,
+        vis,
+        rect: *rect,
+        plot_w,
+        lod_active,
+        body_width: bw,
+        stride,
+        series_mask: macd_series_mask(config),
+        is_historical_anchor,
+        last_lod_vol_pre_tail: None,
+    };
+
+    let (live_content, sub_value_badges) = if is_historical_anchor {
+        let mut candidates = Vec::with_capacity(3);
         if config.indicator.macd.dif
             && let Some(&v) = macd.dif.get(last_idx)
             && v.is_finite()
@@ -2022,19 +2793,28 @@ fn build_macd_pane_scene(
                 fg: contrast_fg_for_bg(theme, bg),
             });
         }
-    }
-    let sub_value_badges = resolve_subplot_badges(&candidates, rect.height);
+        (
+            Some(ChartContent::new()),
+            resolve_subplot_badges(&candidates, rect.height),
+        )
+    } else {
+        let out = build_macd_live_output(&cache, macd, config, price_decimals, theme);
+        (Some(out.live_content), out.sub_value_badges)
+    };
 
-    PaneSceneOutput {
-        pane: PaneId::Macd,
-        content,
-        live_content: None,
-        transform: tr,
-        y_ticks,
-        last_price_marker: None,
-        sub_value_badges,
-        rendered_bars,
-    }
+    (
+        PaneSceneOutput {
+            pane: PaneId::Macd,
+            content,
+            live_content,
+            transform: tr,
+            y_ticks,
+            last_price_marker: None,
+            sub_value_badges,
+            rendered_bars,
+        },
+        (!is_historical_anchor).then_some(cache),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2047,9 +2827,10 @@ fn build_rsi_pane_scene(
     len: usize,
     plot_w: f32,
     lod_active: bool,
+    is_historical_anchor: bool,
     theme: &Theme,
     scratch_y: &mut Vec<f32>,
-) -> PaneSceneOutput {
+) -> (PaneSceneOutput, Option<SubBaseCache>) {
     let mut content = ChartContent::new();
     let tr = if let Some((lo, hi)) = viewport.y_manual_for(PaneId::Rsi) {
         YTransform::new(
@@ -2100,46 +2881,89 @@ fn build_rsi_pane_scene(
         }
     }
 
-    let mut candidates = Vec::with_capacity(indicators.rsi.len());
-    let last_idx = len.checked_sub(1);
+    let last_idx = len - 1;
+    let render_count = vis.render_end.saturating_sub(vis.render_start);
+    let stride = if lod_active {
+        (render_count / (plot_w as usize).max(200)).max(1)
+    } else {
+        1
+    };
+    let base_render_end = if is_historical_anchor {
+        vis.render_end
+    } else {
+        vis.render_end.min(last_idx)
+    };
+
     for series in &indicators.rsi {
         let color = indicator_color(theme, series.color_index);
         push_sub_line_series(
             &mut content,
             &series.values,
             vis.render_start,
-            vis.render_end,
-            plot_w,
+            base_render_end,
+            stride,
             proj,
             &tr,
             color,
-            lod_active,
             scratch_y,
         );
-        if let Some(li) = last_idx
-            && let Some(&v) = series.values.get(li)
-            && v.is_finite()
-        {
-            candidates.push(SubplotBadgeCandidate {
-                y_raw: tr.domain_to_y(v),
-                label: tr.format_pane_value(PaneId::Rsi, v, 2),
-                bg: color,
-                fg: contrast_fg_for_bg(theme, color),
-            });
-        }
     }
-    let sub_value_badges = resolve_subplot_badges(&candidates, rect.height);
 
-    PaneSceneOutput {
+    let cache = SubBaseCache {
         pane: PaneId::Rsi,
-        content,
-        live_content: None,
+        store_len: len,
+        last_idx,
+        base_domain: (0.0, 100.0),
         transform: tr,
-        y_ticks,
-        last_price_marker: None,
-        sub_value_badges,
-        rendered_bars: 0,
-    }
+        proj,
+        vis,
+        rect: *rect,
+        plot_w,
+        lod_active,
+        body_width: 0.0,
+        stride,
+        series_mask: indicators.rsi.len().min(u8::MAX as usize) as u8,
+        is_historical_anchor,
+        last_lod_vol_pre_tail: None,
+    };
+
+    let (live_content, sub_value_badges) = if is_historical_anchor {
+        let mut candidates = Vec::with_capacity(indicators.rsi.len());
+        for series in &indicators.rsi {
+            let color = indicator_color(theme, series.color_index);
+            if let Some(&v) = series.values.get(last_idx)
+                && v.is_finite()
+            {
+                candidates.push(SubplotBadgeCandidate {
+                    y_raw: tr.domain_to_y(v),
+                    label: tr.format_pane_value(PaneId::Rsi, v, 2),
+                    bg: color,
+                    fg: contrast_fg_for_bg(theme, color),
+                });
+            }
+        }
+        (
+            Some(ChartContent::new()),
+            resolve_subplot_badges(&candidates, rect.height),
+        )
+    } else {
+        let out = build_rsi_live_output(&cache, indicators, theme);
+        (Some(out.live_content), out.sub_value_badges)
+    };
+
+    (
+        PaneSceneOutput {
+            pane: PaneId::Rsi,
+            content,
+            live_content,
+            transform: tr,
+            y_ticks,
+            last_price_marker: None,
+            sub_value_badges,
+            rendered_bars: 0,
+        },
+        (!is_historical_anchor).then_some(cache),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2153,9 +2977,10 @@ fn build_kdj_pane_scene(
     len: usize,
     plot_w: f32,
     lod_active: bool,
+    is_historical_anchor: bool,
     theme: &Theme,
     scratch_y: &mut Vec<f32>,
-) -> PaneSceneOutput {
+) -> (PaneSceneOutput, Option<SubBaseCache>) {
     let mut content = ChartContent::new();
     let Some(kdj) = &indicators.kdj else {
         let tr = YTransform::new(
@@ -2167,17 +2992,36 @@ fn build_kdj_pane_scene(
             rect.draw_height,
             false,
         );
-        return PaneSceneOutput {
-            pane: PaneId::Kdj,
-            content,
-            live_content: None,
-            transform: tr,
-            y_ticks: Vec::new(),
-            last_price_marker: None,
-            sub_value_badges: Vec::new(),
-            rendered_bars: 0,
-        };
+        return (
+            PaneSceneOutput {
+                pane: PaneId::Kdj,
+                content,
+                live_content: Some(ChartContent::new()),
+                transform: tr,
+                y_ticks: Vec::new(),
+                last_price_marker: None,
+                sub_value_badges: Vec::new(),
+                rendered_bars: 0,
+            },
+            None,
+        );
     };
+
+    let last_idx = len - 1;
+    let base_data_end = if is_historical_anchor {
+        vis.data_end
+    } else {
+        vis.data_end.min(last_idx)
+    };
+    let mut base_lo = 0.0f64;
+    let mut base_hi = 100.0f64;
+    if config.indicator.kdj.j
+        && vis.data_start < base_data_end
+        && let Some((jlo, jhi)) = simd_kernels::min_max_f64(&kdj.j[vis.data_start..base_data_end])
+    {
+        base_lo = base_lo.min(jlo);
+        base_hi = base_hi.max(jhi);
+    }
 
     let tr = if let Some((lo, hi)) = viewport.y_manual_for(PaneId::Kdj) {
         YTransform::new(
@@ -2190,14 +3034,17 @@ fn build_kdj_pane_scene(
             false,
         )
     } else {
-        let mut lo = 0.0f64;
-        let mut hi = 100.0f64;
-        if config.indicator.kdj.j
-            && let Some((jlo, jhi)) =
-                simd_kernels::min_max_f64(&kdj.j[vis.data_start..vis.data_end])
+        let mut lo = base_lo;
+        let mut hi = base_hi;
+        if !is_historical_anchor
+            && config.indicator.kdj.j
+            && last_idx >= vis.data_start
+            && last_idx < vis.data_end
+            && let Some(&v) = kdj.j.get(last_idx)
+            && v.is_finite()
         {
-            lo = lo.min(jlo);
-            hi = hi.max(jhi);
+            lo = lo.min(v);
+            hi = hi.max(v);
         }
         YTransform::new(
             PriceScaleMode::Linear,
@@ -2237,33 +3084,31 @@ fn build_kdj_pane_scene(
         }
     }
 
-    let mut candidates = Vec::with_capacity(3);
-    let last_idx = len.checked_sub(1);
+    let render_count = vis.render_end.saturating_sub(vis.render_start);
+    let stride = if lod_active {
+        (render_count / (plot_w as usize).max(200)).max(1)
+    } else {
+        1
+    };
+    let base_render_end = if is_historical_anchor {
+        vis.render_end
+    } else {
+        vis.render_end.min(last_idx)
+    };
+
     if config.indicator.kdj.k {
         let color = indicator_color(theme, 0);
         push_sub_line_series(
             &mut content,
             &kdj.k,
             vis.render_start,
-            vis.render_end,
-            plot_w,
+            base_render_end,
+            stride,
             proj,
             &tr,
             color,
-            lod_active,
             scratch_y,
         );
-        if let Some(li) = last_idx
-            && let Some(&v) = kdj.k.get(li)
-            && v.is_finite()
-        {
-            candidates.push(SubplotBadgeCandidate {
-                y_raw: tr.domain_to_y(v),
-                label: tr.format_pane_value(PaneId::Kdj, v, 2),
-                bg: color,
-                fg: contrast_fg_for_bg(theme, color),
-            });
-        }
     }
     if config.indicator.kdj.d {
         let color = indicator_color(theme, 1);
@@ -2271,25 +3116,13 @@ fn build_kdj_pane_scene(
             &mut content,
             &kdj.d,
             vis.render_start,
-            vis.render_end,
-            plot_w,
+            base_render_end,
+            stride,
             proj,
             &tr,
             color,
-            lod_active,
             scratch_y,
         );
-        if let Some(li) = last_idx
-            && let Some(&v) = kdj.d.get(li)
-            && v.is_finite()
-        {
-            candidates.push(SubplotBadgeCandidate {
-                y_raw: tr.domain_to_y(v),
-                label: tr.format_pane_value(PaneId::Kdj, v, 2),
-                bg: color,
-                fg: contrast_fg_for_bg(theme, color),
-            });
-        }
     }
     if config.indicator.kdj.j {
         let color = indicator_color(theme, 2);
@@ -2297,18 +3130,40 @@ fn build_kdj_pane_scene(
             &mut content,
             &kdj.j,
             vis.render_start,
-            vis.render_end,
-            plot_w,
+            base_render_end,
+            stride,
             proj,
             &tr,
             color,
-            lod_active,
             scratch_y,
         );
-        if let Some(li) = last_idx
-            && let Some(&v) = kdj.j.get(li)
+    }
+
+    let cache = SubBaseCache {
+        pane: PaneId::Kdj,
+        store_len: len,
+        last_idx,
+        base_domain: (base_lo, base_hi),
+        transform: tr,
+        proj,
+        vis,
+        rect: *rect,
+        plot_w,
+        lod_active,
+        body_width: 0.0,
+        stride,
+        series_mask: kdj_series_mask(config),
+        is_historical_anchor,
+        last_lod_vol_pre_tail: None,
+    };
+
+    let (live_content, sub_value_badges) = if is_historical_anchor {
+        let mut candidates = Vec::with_capacity(3);
+        if config.indicator.kdj.k
+            && let Some(&v) = kdj.k.get(last_idx)
             && v.is_finite()
         {
+            let color = indicator_color(theme, 0);
             candidates.push(SubplotBadgeCandidate {
                 y_raw: tr.domain_to_y(v),
                 label: tr.format_pane_value(PaneId::Kdj, v, 2),
@@ -2316,19 +3171,52 @@ fn build_kdj_pane_scene(
                 fg: contrast_fg_for_bg(theme, color),
             });
         }
-    }
-    let sub_value_badges = resolve_subplot_badges(&candidates, rect.height);
+        if config.indicator.kdj.d
+            && let Some(&v) = kdj.d.get(last_idx)
+            && v.is_finite()
+        {
+            let color = indicator_color(theme, 1);
+            candidates.push(SubplotBadgeCandidate {
+                y_raw: tr.domain_to_y(v),
+                label: tr.format_pane_value(PaneId::Kdj, v, 2),
+                bg: color,
+                fg: contrast_fg_for_bg(theme, color),
+            });
+        }
+        if config.indicator.kdj.j
+            && let Some(&v) = kdj.j.get(last_idx)
+            && v.is_finite()
+        {
+            let color = indicator_color(theme, 2);
+            candidates.push(SubplotBadgeCandidate {
+                y_raw: tr.domain_to_y(v),
+                label: tr.format_pane_value(PaneId::Kdj, v, 2),
+                bg: color,
+                fg: contrast_fg_for_bg(theme, color),
+            });
+        }
+        (
+            Some(ChartContent::new()),
+            resolve_subplot_badges(&candidates, rect.height),
+        )
+    } else {
+        let out = build_kdj_live_output(&cache, kdj, config, theme);
+        (Some(out.live_content), out.sub_value_badges)
+    };
 
-    PaneSceneOutput {
-        pane: PaneId::Kdj,
-        content,
-        live_content: None,
-        transform: tr,
-        y_ticks,
-        last_price_marker: None,
-        sub_value_badges,
-        rendered_bars: 0,
-    }
+    (
+        PaneSceneOutput {
+            pane: PaneId::Kdj,
+            content,
+            live_content,
+            transform: tr,
+            y_ticks,
+            last_price_marker: None,
+            sub_value_badges,
+            rendered_bars: 0,
+        },
+        (!is_historical_anchor).then_some(cache),
+    )
 }
 
 fn extend_domain(dmin: &mut f64, dmax: &mut f64, lo: f64, hi: f64, mode: PriceScaleMode) {
@@ -2433,22 +3321,17 @@ fn push_sub_line_series(
     values: &[f64],
     vis_start: usize,
     vis_end: usize,
-    plot_w: f32,
+    stride: usize,
     proj: XProjection,
     transform: &YTransform,
     color: Color,
-    lod_active: bool,
     scratch_y: &mut Vec<f32>,
 ) {
     let vis_count = vis_end.saturating_sub(vis_start);
     if vis_count < 2 || values.len() < vis_end {
         return;
     }
-    let stride = if lod_active {
-        (vis_count / (plot_w as usize).max(200)).max(1)
-    } else {
-        1
-    };
+    let stride = stride.max(1);
 
     if stride == 1 {
         scratch_y.resize(vis_count, f32::NAN);

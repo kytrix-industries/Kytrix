@@ -92,6 +92,15 @@ struct MarketTradesBody {
     last_split_sell_cap: usize,
     pointer_hover: Option<(StreamLane, LogicalPoint)>,
     active_hover: Option<HoverTarget>,
+    last_hover_rendered: Option<(
+        HoverTarget,
+        NodeId,
+        u64,
+        u32,
+        data_core::decimal::Decimal,
+        bool,
+        UtcOffset,
+    )>,
     host_catalog_generation: u64,
     reader_catalog_generation: u64,
     venue_tracker_generation: u64,
@@ -413,6 +422,7 @@ impl MarketTradesBody {
             last_split_sell_cap: 0,
             pointer_hover: None,
             active_hover: None,
+            last_hover_rendered: None,
             host_catalog_generation: ctx.host.catalog.generation(),
             reader_catalog_generation: current_reader_generation(ctx),
             venue_tracker_generation: ctx.host.venue_tracker_generation(),
@@ -487,6 +497,7 @@ impl MarketTradesBody {
         self.view.clear_actions();
         self.pointer_hover = None;
         self.active_hover = None;
+        self.last_hover_rendered = None;
         self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
         self.view
             .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
@@ -523,6 +534,7 @@ impl MarketTradesBody {
                 .sync_toolbar(&mut ctx.ui, &ctx.host.language, &tab.config, true, true);
             self.view
                 .sync_header(ctx.ui.window, &ctx.ui.theme, &ctx.host.language, None, true);
+            self.update_hover_card_labels(ctx);
             self.sync_tab_status(tab, ctx);
             return;
         };
@@ -559,6 +571,7 @@ impl MarketTradesBody {
                 self.metadata.as_ref(),
                 true,
             );
+            self.update_hover_card_labels(ctx);
             self.sync_tab_status(tab, ctx);
             return;
         };
@@ -603,6 +616,7 @@ impl MarketTradesBody {
                     self.metadata.as_ref(),
                     true,
                 );
+                self.update_hover_card_labels(ctx);
                 self.sync_tab_status(tab, ctx);
                 if !self.engine.is_raw_empty()
                     && !matches!(self.phase, ActivePhase::MarketUnloaded(_))
@@ -728,9 +742,11 @@ impl MarketTradesBody {
         &mut self,
         tab: &InstrumentTabSlot<MarketTradesTabConfig, MarketTradesWarm>,
         ctx: &mut WidgetContext<'_>,
+        force_reposition: bool,
     ) {
         if !tab.has_content || self.engine.is_raw_empty() {
             self.active_hover = None;
+            self.last_hover_rendered = None;
             self.view
                 .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
             self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
@@ -753,6 +769,7 @@ impl MarketTradesBody {
 
         let Some((target, _row_rect)) = hit else {
             self.active_hover = None;
+            self.last_hover_rendered = None;
             self.view
                 .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
             self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
@@ -770,20 +787,44 @@ impl MarketTradesBody {
         };
         let Some(row) = row else {
             self.active_hover = None;
+            self.last_hover_rendered = None;
             self.view
                 .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
             self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
             return;
         };
 
+        let target_changed = self.active_hover != Some(target);
         self.active_hover = Some(target);
-        self.view
-            .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, Some((target, row.side)));
+        if force_reposition || target_changed {
+            self.view
+                .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, Some((target, row.side)));
+        }
 
-        self.update_hover_card_labels(ctx);
+        let is_whale = self.engine.scale_metrics().is_whale(row.qty_f64);
+        let anchor = self
+            .view
+            .lane_row_node(target.lane, target.visible_slot)
+            .unwrap_or(self.view.body_root());
+        let hover_sig = (
+            target,
+            anchor,
+            row.key,
+            row.fill_count,
+            row.quantity,
+            is_whale,
+            self.last_time_zone,
+        );
+        if !force_reposition
+            && self.hover_card.is_visible()
+            && self.last_hover_rendered == Some(hover_sig)
+        {
+            return;
+        }
+        self.last_hover_rendered = Some(hover_sig);
+
         let lang = &ctx.host.language;
         let precision = self.metadata.as_ref().map(|m| m.precision);
-        let is_whale = self.engine.scale_metrics().is_whale(row.qty_f64);
         let side_text = match row.side {
             TradeSide::Buy => lang.text("widget.market_trades.side_buy"),
             TradeSide::Sell => lang.text("widget.market_trades.side_sell"),
@@ -804,10 +845,6 @@ impl MarketTradesBody {
             time: format_trade_time_ms(row.timestamp, self.last_time_zone),
             fills: fills_text,
         };
-        let anchor = self
-            .view
-            .lane_row_node(target.lane, target.visible_slot)
-            .unwrap_or(self.view.body_root());
         self.hover_card.show(&mut ctx.ui, anchor, payload);
     }
 
@@ -867,6 +904,7 @@ impl InstrumentTabBehavior for MarketTradesBody {
         self.view.clear_actions();
         self.pointer_hover = None;
         self.active_hover = None;
+        self.last_hover_rendered = None;
         self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
         self.view
             .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
@@ -1303,7 +1341,11 @@ impl InstrumentTabBehavior for MarketTradesBody {
         }
 
         if hover_dirty || geom_changed {
-            self.sync_hover(active_tab, ctx);
+            self.sync_hover(
+                active_tab,
+                ctx,
+                geom_changed || scroll_dirty || mode_dirty || tz_dirty,
+            );
         }
     }
 
@@ -1340,7 +1382,8 @@ impl InstrumentTabBehavior for MarketTradesBody {
         if !self.engine.is_raw_empty() {
             self.render_body(active_tab, ctx, false, true, true);
         }
-        self.sync_hover(active_tab, ctx);
+        self.last_hover_rendered = None;
+        self.sync_hover(active_tab, ctx, true);
     }
 
     fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {

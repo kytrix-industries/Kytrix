@@ -766,10 +766,20 @@ fn history_fetch_live_ws_merge_dedup_newest_first_cap_and_wheel_scroll() {
     assert_contains_text(harness.window(), "67999.99");
     assert_not_contains_text(harness.window(), "67200.50");
 
+    let visual_y = |window: &ui::app::Window, node: &ui::headless::DomDumpNode| -> f32 {
+        let mut y = node.y;
+        let mut cur = Some(node.id);
+        while let Some(id) = cur {
+            y += window.node_motion(id).translate.y;
+            cur = window.parent(id);
+        }
+        y
+    };
+
     let top_node = find_node_by_text(harness.window(), "68111.25").expect("newest trade visible");
     let second_node =
         find_node_by_text(harness.window(), "67999.99").expect("deduped trade visible");
-    assert!(top_node.y < second_node.y);
+    assert!(visual_y(harness.window(), &top_node) < visual_y(harness.window(), &second_node));
 
     assert_has_a11y_role(harness.window(), Role::Grid, "Recent market trades");
     assert_has_a11y_role(harness.window(), Role::Row, "row 0");
@@ -794,7 +804,7 @@ fn history_fetch_live_ws_merge_dedup_newest_first_cap_and_wheel_scroll() {
 
     let newest_node = find_node_by_text(harness.window(), "68250.75").expect("live top trade");
     let prev_node = find_node_by_text(harness.window(), "68111.25").expect("previous top trade");
-    assert!(newest_node.y < prev_node.y);
+    assert!(visual_y(harness.window(), &newest_node) < visual_y(harness.window(), &prev_node));
 
     let idle = harness.pump_until_idle(60);
     assert!(idle.idle);

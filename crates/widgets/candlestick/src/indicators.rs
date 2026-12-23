@@ -127,6 +127,48 @@ impl IndicatorEngine {
         }
     }
 
+    pub fn drop_prefix(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        if count >= self.computed_len {
+            self.clear();
+            return;
+        }
+        self.computed_len -= count;
+        for series in &mut self.ma {
+            if count <= series.values.len() {
+                series.values.drain(0..count);
+            }
+        }
+        for series in &mut self.ema {
+            if count <= series.values.len() {
+                series.values.drain(0..count);
+            }
+        }
+        if let Some(macd) = &mut self.macd
+            && count <= macd.dif.len()
+        {
+            macd.dif.drain(0..count);
+            macd.dea.drain(0..count);
+            macd.hist.drain(0..count);
+        }
+        for series in &mut self.rsi {
+            if count <= series.values.len() {
+                series.values.drain(0..count);
+            }
+        }
+        if let Some(kdj) = &mut self.kdj
+            && count <= kdj.k.len()
+        {
+            kdj.k.drain(0..count);
+            kdj.d.drain(0..count);
+            kdj.j.drain(0..count);
+            shift_deque_indices(&mut kdj.max_deque, count);
+            shift_deque_indices(&mut kdj.min_deque, count);
+        }
+    }
+
     pub fn update_tail(
         &mut self,
         store: &CandleStore,
@@ -666,6 +708,20 @@ fn update_kdj_tail(kdj: &mut KdjSeries, high: &[f64], low: &[f64], close: &[f64]
     kdj.k[last] = k_val;
     kdj.d[last] = d_val;
     kdj.j[last] = j_val;
+}
+
+#[inline]
+fn shift_deque_indices(deque: &mut VecDeque<(usize, f64)>, count: usize) {
+    while let Some(&(idx, _)) = deque.front() {
+        if idx < count {
+            deque.pop_front();
+        } else {
+            break;
+        }
+    }
+    for (idx, _) in deque.iter_mut() {
+        *idx -= count;
+    }
 }
 
 #[inline]

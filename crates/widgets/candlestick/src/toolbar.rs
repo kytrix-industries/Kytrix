@@ -777,7 +777,11 @@ impl TopToolbarDom {
         let price_key = (last, tick_decimals);
         if self.cache.last_price != Some(price_key) {
             self.cache.last_price = Some(price_key);
-            window.set_text(self.price_text, format_price_decimal(last, tick_decimals));
+            set_tabular_text(
+                window,
+                self.price_text,
+                format_price_decimal(last, tick_decimals),
+            );
         }
         let price_col = direction_color(price_dir, palette.text_primary, palette);
         set_cached_text_color(
@@ -796,8 +800,8 @@ impl TopToolbarDom {
         if self.cache.last_change_inputs != Some(change_key) {
             self.cache.last_change_inputs = Some(change_key);
             let (_, change_str, pct_str) = format_change_and_percent(last, open, tick_decimals);
-            window.set_text(self.change_text, change_str);
-            window.set_text(self.pct_text, pct_str);
+            set_tabular_text(window, self.change_text, change_str);
+            set_tabular_text(window, self.pct_text, pct_str);
         }
         let change_col = direction_color(change_dir, palette.text_secondary, palette);
         let pct_col = if open.is_zero() {
@@ -825,7 +829,11 @@ impl TopToolbarDom {
                 let key = (v, tick_decimals);
                 if self.cache.last_high != Some(key) {
                     self.cache.last_high = Some(key);
-                    window.set_text(self.high_text, format_price_decimal(v, tick_decimals));
+                    set_tabular_text(
+                        window,
+                        self.high_text,
+                        format_price_decimal(v, tick_decimals),
+                    );
                 }
             }
             None => {
@@ -852,7 +860,11 @@ impl TopToolbarDom {
                 let key = (v, tick_decimals);
                 if self.cache.last_low != Some(key) {
                     self.cache.last_low = Some(key);
-                    window.set_text(self.low_text, format_price_decimal(v, tick_decimals));
+                    set_tabular_text(
+                        window,
+                        self.low_text,
+                        format_price_decimal(v, tick_decimals),
+                    );
                 }
             }
             None => {
@@ -869,7 +881,7 @@ impl TopToolbarDom {
 
         if self.cache.last_base_vol != Some(volume) {
             self.cache.last_base_vol = Some(volume);
-            window.set_text(self.base_vol_text, format_compact_quantity(volume));
+            set_tabular_text(window, self.base_vol_text, format_compact_quantity(volume));
         }
 
         match quote_volume {
@@ -883,7 +895,7 @@ impl TopToolbarDom {
                 }
                 if self.cache.last_quote_vol != Some(v) {
                     self.cache.last_quote_vol = Some(v);
-                    window.set_text(self.quote_vol_text, format_compact_quantity(v));
+                    set_tabular_text(window, self.quote_vol_text, format_compact_quantity(v));
                 }
             }
             None => {
@@ -1048,6 +1060,27 @@ fn apply_text_style_preserve_text(window: &mut Window, node: NodeId, style: Text
         content.style_override = Some(style);
         content.version = content.version.wrapping_add(1);
         window.set_text_content(node, content);
+    }
+}
+
+#[inline]
+fn same_tabular_text_width(a: &str, b: &str) -> bool {
+    !a.is_empty()
+        && a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .all(|(ba, bb)| ba == bb || (ba.is_ascii_digit() && bb.is_ascii_digit()))
+}
+
+#[inline]
+fn set_tabular_text(window: &mut Window, node: NodeId, text: SmolStr) {
+    if window
+        .text(node)
+        .is_some_and(|prev| same_tabular_text_width(prev, text.as_str()))
+    {
+        let _ = window.set_text_paint_only(node, text);
+    } else {
+        window.set_text(node, text);
     }
 }
 

@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, sync::Arc, time::Instant};
+use std::{sync::Arc, time::Instant};
 
 use ahash::{AHashMap, AHashSet};
 use arc_swap::ArcSwap;
@@ -7,7 +7,6 @@ use data_core::{
     error::LocalizedError as _,
     stream::{StreamCloseReason, StreamEvent, StreamState},
 };
-use futures::future::select_all;
 use market_model::{
     error::MarketError, instrument::ListingKey, market::ForceOrder, ports::MarketDataSource,
     venue::VenueRoute,
@@ -30,7 +29,8 @@ use crate::{
 };
 
 const CHANNEL_CAPACITY: usize = 2_048;
-const PER_ROUTE_QUEUE_CAPACITY: usize = 128;
+const MERGED_ROUTE_QUEUE_CAPACITY: usize = 512;
+const MAX_COALESCED_BATCH: usize = 64;
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum LiquidationsError {
@@ -108,11 +108,7 @@ pub enum LiquidationsStreamEvent {
         route: VenueRoute,
         generation: u64,
     },
-    Order {
-        route: VenueRoute,
-        generation: u64,
-        order: ForceOrder,
-    },
+    OrderBatch(Vec<(VenueRoute, u64, ForceOrder)>),
     RouteFailed {
         route: VenueRoute,
         generation: u64,
@@ -126,6 +122,12 @@ enum RouteWorkerMessage {
     Failed(LiquidationsError),
 }
 
+struct RouteTaggedMessage {
+    route: VenueRoute,
+    generation: u64,
+    message: RouteWorkerMessage,
+}
+
 enum StreamCommand {
     StartRoute {
         route: VenueRoute,
@@ -137,12 +139,6 @@ enum StreamCommand {
     },
     SetAudio(Option<Arc<AudioHub>>),
     ResetAudioThrottle,
-}
-
-struct RouteReceiver {
-    route: VenueRoute,
-    generation: u64,
-    rx: mpsc::Receiver<RouteWorkerMessage>,
 }
 
 struct ActiveRouteWorker {
@@ -239,7 +235,8 @@ async fn run_supervisor(
     root_token: CancellationToken,
 ) {
     let mut workers: AHashMap<VenueRoute, ActiveRouteWorker> = AHashMap::with_capacity(4);
-    let mut queues: VecDeque<RouteReceiver> = VecDeque::with_capacity(4);
+    let (merged_tx, mut merged_rx) =
+        mpsc::channel::<RouteTaggedMessage>(MERGED_ROUTE_QUEUE_CAPACITY);
     let mut join_set: JoinSet<()> = JoinSet::new();
     let mut audio_throttle = CascadeSoundThrottle::new();
 
@@ -247,7 +244,7 @@ async fn run_supervisor(
         tokio::select! {
             biased;
             () = root_token.cancelled() => {
-                cancel_all_workers(&mut workers, &mut queues, &mut join_set).await;
+                cancel_all_workers(&mut workers, &mut join_set).await;
                 break;
             }
             command = command_rx.recv() => {
@@ -257,9 +254,8 @@ async fn run_supervisor(
                         generation,
                         allowed_listings,
                     }) => {
-                        stop_worker(&mut workers, &mut queues, &route);
+                        stop_worker(&mut workers, &route);
                         let token = root_token.child_token();
-                        let (tx, rx) = mpsc::channel(PER_ROUTE_QUEUE_CAPACITY);
                         workers.insert(
                             route.clone(),
                             ActiveRouteWorker {
@@ -267,18 +263,22 @@ async fn run_supervisor(
                                 cancel: token.clone(),
                             },
                         );
-                        queues.push_back(RouteReceiver {
-                            route: route.clone(),
-                            generation,
-                            rx,
-                        });
                         let worker_market = Arc::clone(&market);
+                        let tx = merged_tx.clone();
                         join_set.spawn(async move {
-                            run_route_worker(worker_market, route, allowed_listings, tx, token).await;
+                            run_route_worker(
+                                worker_market,
+                                route,
+                                generation,
+                                allowed_listings,
+                                tx,
+                                token,
+                            )
+                            .await;
                         });
                     }
                     Some(StreamCommand::StopRoute { route }) => {
-                        stop_worker(&mut workers, &mut queues, &route);
+                        stop_worker(&mut workers, &route);
                     }
                     Some(StreamCommand::SetAudio(next_audio)) => {
                         audio = next_audio;
@@ -287,55 +287,66 @@ async fn run_supervisor(
                         audio_throttle.reset();
                     }
                     None => {
-                        cancel_all_workers(&mut workers, &mut queues, &mut join_set).await;
+                        cancel_all_workers(&mut workers, &mut join_set).await;
                         break;
                     }
                 }
             }
             Some(_) = join_set.join_next(), if !join_set.is_empty() => {}
-            (route, generation, maybe_msg) = recv_fair(&mut queues), if !queues.is_empty() => {
-                let Some(msg) = maybe_msg else {
-                    continue;
-                };
-                if !workers
-                    .get(&route)
-                    .is_some_and(|worker| worker.generation == generation)
-                {
-                    continue;
-                }
-                let event = match msg {
-                    RouteWorkerMessage::Connected => {
-                        LiquidationsStreamEvent::RouteConnected { route, generation }
-                    }
-                    RouteWorkerMessage::Order(order) => {
-                        if let Some(audio_hub) = &audio {
-                            let filter = audio_filter.load();
-                            if let Some(notional_usd) = filter.matches_notional(&order) {
-                                let is_whale = notional_usd >= WHALE_FIXED_USD;
-                                let tone =
-                                    AlertToneKind::from_side_whale(order.position_side, is_whale);
-                                if audio_throttle.allows(Instant::now(), tone) {
-                                    let _ = audio_hub.play_cue(tone.cue_id().as_str());
-                                }
+            Some(first) = merged_rx.recv() => {
+                let mut order_batch: Vec<(VenueRoute, u64, ForceOrder)> = Vec::new();
+                let mut pending_control: Option<LiquidationsStreamEvent> = None;
+
+                let mut current = Some(first);
+                let mut drained = 0usize;
+                while let Some(tagged) = current.take() {
+                    if workers
+                        .get(&tagged.route)
+                        .is_some_and(|worker| worker.generation == tagged.generation)
+                    {
+                        match tagged.message {
+                            RouteWorkerMessage::Connected => {
+                                pending_control = Some(LiquidationsStreamEvent::RouteConnected {
+                                    route: tagged.route,
+                                    generation: tagged.generation,
+                                });
+                                break;
+                            }
+                            RouteWorkerMessage::Order(order) => {
+                                play_order_audio(&audio, &audio_filter, &mut audio_throttle, &order);
+                                order_batch.push((tagged.route, tagged.generation, order));
+                                drained += 1;
+                            }
+                            RouteWorkerMessage::Failed(error) => {
+                                workers.remove(&tagged.route);
+                                pending_control = Some(LiquidationsStreamEvent::RouteFailed {
+                                    route: tagged.route,
+                                    generation: tagged.generation,
+                                    error,
+                                });
+                                break;
                             }
                         }
-                        LiquidationsStreamEvent::Order {
-                            route,
-                            generation,
-                            order,
-                        }
                     }
-                    RouteWorkerMessage::Failed(error) => {
-                        workers.remove(&route);
-                        LiquidationsStreamEvent::RouteFailed {
-                            route,
-                            generation,
-                            error,
-                        }
+                    if drained >= MAX_COALESCED_BATCH {
+                        break;
                     }
-                };
-                if sender.send_event(event).await.is_err() {
-                    cancel_all_workers(&mut workers, &mut queues, &mut join_set).await;
+                    current = merged_rx.try_recv().ok();
+                }
+
+                if !order_batch.is_empty()
+                    && sender
+                        .send_event(LiquidationsStreamEvent::OrderBatch(order_batch))
+                        .await
+                        .is_err()
+                {
+                    cancel_all_workers(&mut workers, &mut join_set).await;
+                    break;
+                }
+                if let Some(ctrl) = pending_control
+                    && sender.send_event(ctrl).await.is_err()
+                {
+                    cancel_all_workers(&mut workers, &mut join_set).await;
                     break;
                 }
             }
@@ -343,80 +354,53 @@ async fn run_supervisor(
     }
 }
 
-fn stop_worker(
-    workers: &mut AHashMap<VenueRoute, ActiveRouteWorker>,
-    queues: &mut VecDeque<RouteReceiver>,
-    route: &VenueRoute,
+fn play_order_audio(
+    audio: &Option<Arc<AudioHub>>,
+    audio_filter: &Arc<ArcSwap<LiquidationAudioFilter>>,
+    audio_throttle: &mut CascadeSoundThrottle,
+    order: &ForceOrder,
 ) {
+    if let Some(audio_hub) = audio {
+        let filter = audio_filter.load();
+        if let Some(notional_usd) = filter.matches_notional(order) {
+            let is_whale = notional_usd >= WHALE_FIXED_USD;
+            let tone = AlertToneKind::from_side_whale(order.position_side, is_whale);
+            if audio_throttle.allows(Instant::now(), tone) {
+                let _ = audio_hub.play_cue(tone.cue_id().as_str());
+            }
+        }
+    }
+}
+
+fn stop_worker(workers: &mut AHashMap<VenueRoute, ActiveRouteWorker>, route: &VenueRoute) {
     if let Some(prev) = workers.remove(route) {
         prev.cancel.cancel();
     }
-    queues.retain(|entry| &entry.route != route);
 }
 
 async fn cancel_all_workers(
     workers: &mut AHashMap<VenueRoute, ActiveRouteWorker>,
-    queues: &mut VecDeque<RouteReceiver>,
     join_set: &mut JoinSet<()>,
 ) {
     for (_, worker) in workers.drain() {
         worker.cancel.cancel();
     }
-    queues.clear();
     join_set.abort_all();
     while join_set.join_next().await.is_some() {}
-}
-
-async fn recv_fair(
-    queues: &mut VecDeque<RouteReceiver>,
-) -> (VenueRoute, u64, Option<RouteWorkerMessage>) {
-    let len = queues.len();
-    for offset in 0..len {
-        match queues[offset].rx.try_recv() {
-            Ok(msg) => {
-                let entry = queues.remove(offset).expect("queue offset is valid");
-                let route = entry.route.clone();
-                let generation = entry.generation;
-                queues.push_back(entry);
-                return (route, generation, Some(msg));
-            }
-            Err(mpsc::error::TryRecvError::Disconnected) => {
-                let entry = queues.remove(offset).expect("queue offset is valid");
-                return (entry.route, entry.generation, None);
-            }
-            Err(mpsc::error::TryRecvError::Empty) => {}
-        }
-    }
-
-    let (result, idx) = {
-        let mut futs = Vec::with_capacity(queues.len());
-        for entry in queues.iter_mut() {
-            futs.push(Box::pin(entry.rx.recv()));
-        }
-        let (res, idx, _) = select_all(futs).await;
-        (res, idx)
-    };
-
-    let entry = queues.remove(idx).expect("select index is valid");
-    let route = entry.route.clone();
-    let generation = entry.generation;
-    if result.is_some() {
-        queues.push_back(entry);
-    }
-    (route, generation, result)
 }
 
 async fn run_route_worker(
     market: Arc<dyn MarketDataSource>,
     route: VenueRoute,
+    generation: u64,
     allowed_listings: Arc<AHashSet<ListingKey>>,
-    tx: mpsc::Sender<RouteWorkerMessage>,
+    tx: mpsc::Sender<RouteTaggedMessage>,
     cancel: CancellationToken,
 ) {
     let subscribed = tokio::select! {
         biased;
         () = cancel.cancelled() => return,
-        res = market.subscribe_force_orders(route) => res,
+        res = market.subscribe_force_orders(route.clone()) => res,
     };
 
     let mut stream = match subscribed {
@@ -424,14 +408,26 @@ async fn run_route_worker(
         Err(error) => {
             if !cancel.is_cancelled() {
                 let _ = tx
-                    .send(RouteWorkerMessage::Failed(LiquidationsError::Market(error)))
+                    .send(RouteTaggedMessage {
+                        route,
+                        generation,
+                        message: RouteWorkerMessage::Failed(LiquidationsError::Market(error)),
+                    })
                     .await;
             }
             return;
         }
     };
 
-    if tx.send(RouteWorkerMessage::Connected).await.is_err() {
+    if tx
+        .send(RouteTaggedMessage {
+            route: route.clone(),
+            generation,
+            message: RouteWorkerMessage::Connected,
+        })
+        .await
+        .is_err()
+    {
         return;
     }
 
@@ -445,7 +441,15 @@ async fn run_route_worker(
                         if !allowed_listings.contains(&order.listing) {
                             continue;
                         }
-                        if tx.send(RouteWorkerMessage::Order(order)).await.is_err() {
+                        if tx
+                            .send(RouteTaggedMessage {
+                                route: route.clone(),
+                                generation,
+                                message: RouteWorkerMessage::Order(order),
+                            })
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
                     }
@@ -458,7 +462,13 @@ async fn run_route_worker(
                                 }
                                 other => LiquidationsError::StreamClosed(other),
                             };
-                            let _ = tx.send(RouteWorkerMessage::Failed(error)).await;
+                            let _ = tx
+                                .send(RouteTaggedMessage {
+                                    route,
+                                    generation,
+                                    message: RouteWorkerMessage::Failed(error),
+                                })
+                                .await;
                         }
                         return;
                     }
@@ -466,9 +476,15 @@ async fn run_route_worker(
                     None => {
                         if !cancel.is_cancelled() {
                             let _ = tx
-                                .send(RouteWorkerMessage::Failed(
-                                    LiquidationsError::StreamClosed(StreamCloseReason::Disconnected),
-                                ))
+                                .send(RouteTaggedMessage {
+                                    route,
+                                    generation,
+                                    message: RouteWorkerMessage::Failed(
+                                        LiquidationsError::StreamClosed(
+                                            StreamCloseReason::Disconnected,
+                                        ),
+                                    ),
+                                })
                                 .await;
                         }
                         return;

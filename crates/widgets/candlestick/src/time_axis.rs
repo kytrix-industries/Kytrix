@@ -1,3 +1,11 @@
+use std::{
+    sync::{
+        OnceLock,
+        atomic::{AtomicI32, AtomicI64, Ordering},
+    },
+    time::Instant,
+};
+
 use jiff::{Timestamp, tz::TimeZone};
 use market_model::market::TimeFrame;
 use smol_str::{SmolStr, format_smolstr};
@@ -126,10 +134,24 @@ pub const TIME_ZONE_PRESETS: [TimeZonePreset; 28] = [
     },
 ];
 
+static TZ_EPOCH: OnceLock<Instant> = OnceLock::new();
+static CACHED_TZ_SECS: AtomicI32 = AtomicI32::new(i32::MIN);
+static CACHED_TZ_AT_S: AtomicI64 = AtomicI64::new(-60);
+const TZ_REFRESH_SECS: i64 = 60;
+
 pub fn system_utc_offset() -> UtcOffset {
+    let epoch = TZ_EPOCH.get_or_init(Instant::now);
+    let now_s = epoch.elapsed().as_secs() as i64;
+    let prev_s = CACHED_TZ_AT_S.load(Ordering::Relaxed);
+    let cached = CACHED_TZ_SECS.load(Ordering::Relaxed);
+    if cached != i32::MIN && now_s.saturating_sub(prev_s) < TZ_REFRESH_SECS {
+        return UtcOffset::from_whole_seconds(cached).unwrap_or(UtcOffset::UTC);
+    }
     let tz = TimeZone::system();
-    let offset = tz.to_offset(Timestamp::now());
-    UtcOffset::from_whole_seconds(offset.seconds()).unwrap_or(UtcOffset::UTC)
+    let offset_secs = tz.to_offset(Timestamp::now()).seconds();
+    CACHED_TZ_SECS.store(offset_secs, Ordering::Relaxed);
+    CACHED_TZ_AT_S.store(now_s, Ordering::Relaxed);
+    UtcOffset::from_whole_seconds(offset_secs).unwrap_or(UtcOffset::UTC)
 }
 
 pub fn resolve_utc_offset(zone: ChartTimeZone) -> UtcOffset {

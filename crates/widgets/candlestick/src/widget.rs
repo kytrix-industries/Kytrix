@@ -69,8 +69,8 @@ use crate::{
         PaneOverlayEvent, PersistentChartOverlay, SplitterEvent, X_AXIS_HEIGHT, Y_AXIS_WIDTH,
     },
     scene::{
-        MainBaseCache, MultiPaneSceneOutput, SceneScratch, build_chart_panes_scene,
-        evaluate_crosshair, try_build_main_live_fast_path,
+        MainBaseCache, MultiPaneSceneOutput, SceneScratch, SubBaseCache, build_chart_panes_scene,
+        evaluate_crosshair, try_build_main_live_fast_path, try_build_sub_live_fast_path,
     },
     store::{CandleStore, CandlestickWarm, INITIAL_HISTORY_LIMIT, MAX_CANDLES, MIN_STEP_PX},
     time_axis::{
@@ -296,6 +296,7 @@ struct CandlestickBody {
     scratch: SceneScratch,
     live_anim: LiveBarAnimator,
     main_base_cache: Option<MainBaseCache>,
+    sub_base_caches: [Option<SubBaseCache>; MAX_PANES],
     last_layout: PaneLayout,
     last_transforms: [Option<YTransform>; MAX_PANES],
     last_visible_start: usize,
@@ -308,6 +309,7 @@ struct CandlestickBody {
     hover_state: Option<(usize, LogicalPoint)>,
     last_legend_index: Option<usize>,
     drag_state: Option<DragState>,
+    splitter_weights_dirty: bool,
     last_plot_w: f32,
     last_stack_h: f32,
     last_custom_x_shown: bool,
@@ -630,6 +632,7 @@ impl InstrumentTabBehavior for CandlestickBody {
         self.store.clear();
         self.live_anim.clear();
         self.main_base_cache = None;
+        self.sub_base_caches = [None; MAX_PANES];
         self.has_candles.set(false);
         self.indicators.clear();
         self.history_exhausted = false;
@@ -791,6 +794,7 @@ impl InstrumentTabBehavior for CandlestickBody {
                             start_upper_w: active_tab.config.pane_weights.get(div.upper_pane),
                             start_lower_w: active_tab.config.pane_weights.get(div.lower_pane),
                         });
+                        self.splitter_weights_dirty = false;
                         ctx.ui
                             .window
                             .capture_pointer_with_cursor(handle, Cursor::Grabbing);
@@ -832,7 +836,7 @@ impl InstrumentTabBehavior for CandlestickBody {
                             min_upper,
                             min_lower,
                         ) {
-                            self.persist_config(active_tab, ctx);
+                            self.splitter_weights_dirty = true;
                             relayout_panes = true;
                             dirty_panes.merge(DirtyPanes::pair(upper, lower));
                         }
@@ -843,6 +847,9 @@ impl InstrumentTabBehavior for CandlestickBody {
                         && divider_idx == idx
                     {
                         self.drag_state = None;
+                        if std::mem::take(&mut self.splitter_weights_dirty) {
+                            self.persist_config(active_tab, ctx);
+                        }
                         if let Some(handle) = self.overlay.splitter_node(idx) {
                             ctx.ui.window.release_pointer(handle);
                         }
@@ -1368,6 +1375,8 @@ impl InstrumentTabBehavior for CandlestickBody {
         }
 
         let feed_events = self.channel.drain_events();
+        let mut ticker_received_in_batch = false;
+        let mut ticker_tail_dirty = false;
         for event in feed_events {
             match event {
                 FeedEvent::Connected => {
@@ -1393,6 +1402,7 @@ impl InstrumentTabBehavior for CandlestickBody {
                     }
                 }
                 FeedEvent::InitialHistory(candles) => {
+                    ticker_tail_dirty = false;
                     if self.store.historical_anchor().is_some() {
                         if let Some(max_ts) = candles.iter().map(|c| c.open_time.as_i64()).max() {
                             self.store.record_live_timestamp(max_ts);
@@ -1401,6 +1411,7 @@ impl InstrumentTabBehavior for CandlestickBody {
                     }
                     self.store.merge_initial_history(candles);
                     self.main_base_cache = None;
+                    self.sub_base_caches = [None; MAX_PANES];
                     if let Some(last) = self.store.latest_point() {
                         self.live_anim.snap(last, now_s);
                     } else {
@@ -1428,12 +1439,25 @@ impl InstrumentTabBehavior for CandlestickBody {
                         self.store.record_live_timestamp(candle.open_time.as_i64());
                         continue;
                     }
+                    if ticker_tail_dirty {
+                        self.indicators.update_tail(
+                            &self.store,
+                            &active_tab.config.indicator,
+                            false,
+                        );
+                        ticker_tail_dirty = false;
+                    }
                     let was_empty = self.store.is_empty();
-                    let ticker_fresh = self
-                        .last_ticker_received_at
-                        .is_some_and(|t| t.elapsed() <= TICKER_FRESHNESS_WINDOW);
+                    let ticker_fresh = ticker_received_in_batch
+                        || self
+                            .last_ticker_received_at
+                            .is_some_and(|t| t.elapsed() <= TICKER_FRESHNESS_WINDOW);
                     let outcome = self.store.upsert_live(*candle, ticker_fresh);
                     if outcome.changed {
+                        if outcome.evicted_prefix > 0 {
+                            self.indicators.drop_prefix(outcome.evicted_prefix);
+                            self.last_legend_index = None;
+                        }
                         if outcome.appended_new_bar {
                             self.viewport
                                 .on_new_bar_appended(self.store.len(), self.last_plot_w);
@@ -1457,10 +1481,12 @@ impl InstrumentTabBehavior for CandlestickBody {
                             if was_empty || !outcome.tail_only {
                                 self.live_anim.snap(last, now_s);
                                 self.main_base_cache = None;
+                                self.sub_base_caches = [None; MAX_PANES];
                                 dirty_panes = DirtyPanes::ALL;
                             } else if outcome.appended_new_bar {
                                 self.live_anim.start_new_bar(last, now_s, reduce_motion);
                                 self.main_base_cache = None;
+                                self.sub_base_caches = [None; MAX_PANES];
                                 dirty_panes = DirtyPanes::ALL;
                             } else {
                                 self.live_anim.retarget(last, now_s, reduce_motion);
@@ -1471,8 +1497,12 @@ impl InstrumentTabBehavior for CandlestickBody {
                         if was_empty {
                             relayout_panes = true;
                         }
-                        rebuild_x_ticks = outcome.appended_new_bar || was_empty;
-                        force_legend = true;
+                        if outcome.appended_new_bar || was_empty {
+                            rebuild_x_ticks = true;
+                            force_legend = true;
+                        } else if !outcome.tail_only || self.legend_tracks_live_tail() {
+                            force_legend = true;
+                        }
                     }
                     if was_empty || self.waiting_reason.is_some() || self.last_error.is_some() {
                         self.waiting_reason = None;
@@ -1504,28 +1534,19 @@ impl InstrumentTabBehavior for CandlestickBody {
                         && price.is_finite()
                         && price > 0.0
                     {
-                        self.last_ticker_received_at = Some(Instant::now());
+                        ticker_received_in_batch = true;
                         let tf_ms = timeframe_millis(active_tab.config.timeframe);
                         if self
                             .store
                             .apply_live_ticker_price(price, timestamp_ms, tf_ms)
                             .is_some()
                         {
-                            self.indicators.update_tail(
-                                &self.store,
-                                &active_tab.config.indicator,
-                                false,
-                            );
-                            if let Some(last) = self.store.latest_point() {
-                                self.live_anim.retarget(last, now_s, reduce_motion);
-                            }
-                            needs_main_live_update = true;
-                            dirty_panes.merge(DirtyPanes::OSCILLATORS);
-                            force_legend = true;
+                            ticker_tail_dirty = true;
                         }
                     }
                 }
                 FeedEvent::TickerEnded => {
+                    ticker_received_in_batch = false;
                     self.last_ticker_received_at = None;
                     self.store.clear_active_ticker();
                 }
@@ -1560,6 +1581,21 @@ impl InstrumentTabBehavior for CandlestickBody {
                 }
             }
         }
+        if ticker_received_in_batch {
+            self.last_ticker_received_at = Some(Instant::now());
+        }
+        if ticker_tail_dirty {
+            self.indicators
+                .update_tail(&self.store, &active_tab.config.indicator, false);
+            if let Some(last) = self.store.latest_point() {
+                self.live_anim.retarget(last, now_s, reduce_motion);
+            }
+            needs_main_live_update = true;
+            dirty_panes.merge(DirtyPanes::OSCILLATORS);
+            if self.legend_tracks_live_tail() {
+                force_legend = true;
+            }
+        }
 
         for completion in self.rpc.drain() {
             match completion.slot {
@@ -1571,6 +1607,7 @@ impl InstrumentTabBehavior for CandlestickBody {
                         }
                         if inserted > 0 {
                             self.main_base_cache = None;
+                            self.sub_base_caches = [None; MAX_PANES];
                             self.viewport.clamp(self.store.len(), self.last_plot_w);
                             self.indicators
                                 .recompute_all(&self.store, &active_tab.config.indicator);
@@ -1592,6 +1629,7 @@ impl InstrumentTabBehavior for CandlestickBody {
                             .replace_with_historical_window(candles, target_ts);
                         self.live_anim.clear();
                         self.main_base_cache = None;
+                        self.sub_base_caches = [None; MAX_PANES];
                         self.indicators
                             .recompute_all(&self.store, &active_tab.config.indicator);
                         if let Some(idx) = self.store.nearest_index_for_timestamp(target_ts) {
@@ -1691,6 +1729,9 @@ impl InstrumentTabBehavior for CandlestickBody {
                         self.live_chart_builds = self.live_chart_builds.wrapping_add(1);
                         LIVE_CHART_BUILD_COUNTER.with(|c| c.set(c.get().wrapping_add(1)));
                         if !dirty_panes.is_empty() {
+                            self.try_apply_sub_live_fast_paths(active_tab, ctx, &mut dirty_panes);
+                        }
+                        if !dirty_panes.is_empty() {
                             self.render_panes_with_visual(
                                 active_tab,
                                 ctx,
@@ -1705,6 +1746,7 @@ impl InstrumentTabBehavior for CandlestickBody {
                         }
                     } else {
                         dirty_panes.insert(PaneId::Main);
+                        self.try_apply_sub_live_fast_paths(active_tab, ctx, &mut dirty_panes);
                         self.render_panes_with_visual(
                             active_tab,
                             ctx,
@@ -1754,6 +1796,7 @@ impl InstrumentTabBehavior for CandlestickBody {
     ) {
         self.close_all_popups(ctx);
         self.main_base_cache = None;
+        self.sub_base_caches = [None; MAX_PANES];
         ctx.ui
             .set_visual_style(self.body_root, VisualStyle::default());
         let p = ctx.ui.theme.palette;
@@ -2022,6 +2065,7 @@ impl CandlestickBody {
             scratch: SceneScratch::default(),
             live_anim: LiveBarAnimator::default(),
             main_base_cache: None,
+            sub_base_caches: [None; MAX_PANES],
             last_layout: PaneLayout::default(),
             last_transforms: [None; MAX_PANES],
             last_visible_start: 0,
@@ -2033,6 +2077,7 @@ impl CandlestickBody {
             hover_state: None,
             last_legend_index: None,
             drag_state: None,
+            splitter_weights_dirty: false,
             last_plot_w: est_plot_w,
             last_stack_h: est_stack_h,
             last_custom_x_shown: false,
@@ -2084,6 +2129,7 @@ impl CandlestickBody {
                 ctx.ui.window.release_pointer(self.xaxis_row);
             }
             Some(DragState::PaneResize { divider_idx, .. }) => {
+                self.splitter_weights_dirty = false;
                 if let Some(handle) = self.overlay.splitter_node(divider_idx) {
                     ctx.ui.window.release_pointer(handle);
                 }
@@ -2493,6 +2539,7 @@ impl CandlestickBody {
         self.store.clear();
         self.live_anim.clear();
         self.main_base_cache = None;
+        self.sub_base_caches = [None; MAX_PANES];
         self.has_candles.set(false);
         self.indicators.clear();
         self.viewport.jump_to_latest(0, self.last_plot_w);
@@ -3199,12 +3246,56 @@ impl CandlestickBody {
         self.has_candles.set(false);
         self.live_anim.clear();
         self.main_base_cache = None;
+        self.sub_base_caches = [None; MAX_PANES];
         self.overlay.hide_all(ctx.ui.window, keep_empty_frame);
         self.last_layout = PaneLayout::default();
         self.last_transforms = [None; MAX_PANES];
         self.last_legend_index = None;
         self.last_lod_active = false;
         self.last_rendered_bars = 0;
+    }
+
+    fn legend_tracks_live_tail(&self) -> bool {
+        self.hover_state.is_none()
+            || self.last_legend_index.is_none()
+            || self.last_legend_index == self.store.len().checked_sub(1)
+    }
+
+    fn try_apply_sub_live_fast_paths(
+        &mut self,
+        tab: &InstrumentTabSlot<CandlestickTabConfig, CandlestickWarm>,
+        ctx: &mut WidgetContext<'_>,
+        dirty_panes: &mut DirtyPanes,
+    ) {
+        for slot in 1..self.last_layout.count {
+            let rect = self.last_layout.panes[slot];
+            let pane = rect.pane;
+            if !dirty_panes.contains(pane) {
+                continue;
+            }
+            let Some(cache) = self.sub_base_caches[pane.index()] else {
+                continue;
+            };
+            if let Some(fast) = try_build_sub_live_fast_path(
+                &cache,
+                &self.store,
+                &self.indicators,
+                &tab.config,
+                &self.viewport,
+                self.price_decimals,
+                &ctx.ui.theme,
+            ) {
+                self.overlay.sync_sub_live_scene(
+                    ctx.ui.window,
+                    &ctx.ui.theme,
+                    slot,
+                    fast.live_content,
+                    &fast.sub_value_badges,
+                    rect.height,
+                );
+                dirty_panes.remove(pane);
+            }
+        }
     }
 
     fn render_panes(
@@ -3234,7 +3325,11 @@ impl CandlestickBody {
         self.has_candles.set(true);
         let plot_w = self.last_plot_w;
         let stack_h = self.last_stack_h;
-        let offset = resolve_utc_offset(tab.config.time_zone);
+        let offset = if rebuild_x_ticks {
+            resolve_utc_offset(tab.config.time_zone)
+        } else {
+            time::UtcOffset::UTC
+        };
 
         let live_visual = if dirty.contains(PaneId::Main) {
             if let Some(v) = pre_sampled {
@@ -3311,6 +3406,11 @@ impl CandlestickBody {
 
         if let Some(cache) = output.main_base_cache {
             self.main_base_cache = Some(cache);
+        }
+        for (idx, sub_cache) in output.sub_base_caches.into_iter().enumerate() {
+            if let Some(cache) = sub_cache {
+                self.sub_base_caches[idx] = Some(cache);
+            }
         }
         self.last_layout = output.layout;
         self.last_visible_start = output.visible_start;

@@ -75,6 +75,17 @@ struct OrderBookBody {
     last_bids_cap: usize,
     pointer_hover: Option<(BookSide, LogicalPoint)>,
     active_hover: Option<HoverTarget>,
+    last_hover_overlay_sig: Option<(HoverTarget, usize, usize, usize, usize)>,
+    last_hover_rendered: Option<(
+        HoverTarget,
+        NodeId,
+        Decimal,
+        Decimal,
+        Decimal,
+        u32,
+        u32,
+        u32,
+    )>,
     seen_host_catalog_gen: u64,
     seen_reader_catalog_gen: u64,
     seen_venue_tracker_gen: u64,
@@ -381,6 +392,8 @@ impl OrderBookBody {
             last_bids_cap: 0,
             pointer_hover: None,
             active_hover: None,
+            last_hover_overlay_sig: None,
+            last_hover_rendered: None,
             seen_host_catalog_gen: ctx.host.catalog.generation(),
             seen_reader_catalog_gen: current_reader_generation(ctx),
             seen_venue_tracker_gen: ctx.host.venue_tracker_generation(),
@@ -461,7 +474,6 @@ impl OrderBookBody {
             &mut ctx.ui,
             &ctx.host.language,
             &self.displayed,
-            self.active_meta.as_ref(),
             &mut self.flash,
             self.asks_scroll_offset,
             self.bids_scroll_offset,
@@ -477,9 +489,12 @@ impl OrderBookBody {
         &mut self,
         tab: &InstrumentTabSlot<OrderBookTabConfig, OrderBookWarm>,
         ctx: &mut WidgetContext<'_>,
+        force_reposition: bool,
     ) {
         if !tab.has_content || !self.has_displayed || self.displayed.is_empty {
             self.active_hover = None;
+            self.last_hover_overlay_sig = None;
+            self.last_hover_rendered = None;
             self.view.sync_hover_overlays(
                 ctx.ui.window,
                 &ctx.ui.theme,
@@ -509,6 +524,8 @@ impl OrderBookBody {
 
         let Some((target, _row_rect)) = hit else {
             self.active_hover = None;
+            self.last_hover_overlay_sig = None;
+            self.last_hover_rendered = None;
             self.view.sync_hover_overlays(
                 ctx.ui.window,
                 &ctx.ui.theme,
@@ -521,22 +538,54 @@ impl OrderBookBody {
             return;
         };
 
-        self.active_hover = Some(target);
-        self.view.sync_hover_overlays(
-            ctx.ui.window,
-            &ctx.ui.theme,
-            Some(target),
-            &self.displayed,
+        let overlay_sig = (
+            target,
+            self.displayed.asks.len(),
+            self.displayed.bids.len(),
             self.asks_scroll_offset,
             self.bids_scroll_offset,
         );
+        self.active_hover = Some(target);
+        if force_reposition || self.last_hover_overlay_sig != Some(overlay_sig) {
+            self.last_hover_overlay_sig = Some(overlay_sig);
+            self.view.sync_hover_overlays(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                Some(target),
+                &self.displayed,
+                self.asks_scroll_offset,
+                self.bids_scroll_offset,
+            );
+        }
 
         let Some(summary) = self.displayed.range_summary(target.side, target.rank) else {
+            self.last_hover_rendered = None;
             self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
             return;
         };
 
-        self.update_hover_card_labels(ctx);
+        let anchor = self
+            .view
+            .side_row_node(target.side, target.visible_slot)
+            .unwrap_or(self.view.body_root());
+        let hover_sig = (
+            target,
+            anchor,
+            summary.avg_price,
+            summary.sum_amount,
+            summary.sum_notional,
+            self.displayed.step_places,
+            self.displayed.tick_places,
+            self.displayed.qty_places,
+        );
+        if !force_reposition
+            && self.hover_card.is_visible()
+            && self.last_hover_rendered == Some(hover_sig)
+        {
+            return;
+        }
+        self.last_hover_rendered = Some(hover_sig);
+
         let avg_places = self
             .displayed
             .step_places
@@ -546,10 +595,6 @@ impl OrderBookBody {
         let sum_text = format_decimal_places(summary.sum_amount, self.displayed.qty_places);
         let total_text = format_notional(summary.sum_notional, self.displayed.tick_places);
 
-        let anchor = self
-            .view
-            .side_row_node(target.side, target.visible_slot)
-            .unwrap_or(self.view.body_root());
         self.hover_card.show(
             &mut ctx.ui,
             anchor,
@@ -758,6 +803,8 @@ impl InstrumentTabBehavior for OrderBookBody {
         self.bids_scroll_offset = 0;
         self.pointer_hover = None;
         self.active_hover = None;
+        self.last_hover_overlay_sig = None;
+        self.last_hover_rendered = None;
         self.waiting_kind = None;
         self.last_error = None;
         self.seen_host_catalog_gen = ctx.host.catalog.generation();
@@ -781,6 +828,7 @@ impl InstrumentTabBehavior for OrderBookBody {
                 .clear_content(ctx.ui.window, &ctx.ui.theme, &ctx.host.language);
             self.view
                 .sync_header(ctx.ui.window, &ctx.ui.theme, &ctx.host.language, None, true);
+            self.update_hover_card_labels(ctx);
             return;
         };
 
@@ -816,6 +864,14 @@ impl InstrumentTabBehavior for OrderBookBody {
                 ctx,
             );
             self.sync_toolbar_for_tab(tab, ctx, true);
+            self.view.sync_header(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                &ctx.host.language,
+                self.active_meta.as_ref(),
+                true,
+            );
+            self.update_hover_card_labels(ctx);
             self.render_body(tab, ctx, false, true, false);
             return;
         };
@@ -833,6 +889,14 @@ impl InstrumentTabBehavior for OrderBookBody {
             let err = OrderBookError::Market(MarketError::ServiceClosed);
             self.set_error(tab, err, ctx);
             self.sync_toolbar_for_tab(tab, ctx, true);
+            self.view.sync_header(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                &ctx.host.language,
+                self.active_meta.as_ref(),
+                true,
+            );
+            self.update_hover_card_labels(ctx);
             self.render_body(tab, ctx, false, true, false);
             return;
         };
@@ -856,6 +920,13 @@ impl InstrumentTabBehavior for OrderBookBody {
                 }
                 let route_depth = meta.route_depth;
                 self.active_meta = Some(meta);
+                self.view.sync_header(
+                    ctx.ui.window,
+                    &ctx.ui.theme,
+                    &ctx.host.language,
+                    self.active_meta.as_ref(),
+                    true,
+                );
                 self.update_hover_card_labels(ctx);
 
                 if self.has_displayed {
@@ -907,6 +978,14 @@ impl InstrumentTabBehavior for OrderBookBody {
                     }
                 }
                 self.sync_toolbar_for_tab(tab, ctx, true);
+                self.view.sync_header(
+                    ctx.ui.window,
+                    &ctx.ui.theme,
+                    &ctx.host.language,
+                    self.active_meta.as_ref(),
+                    true,
+                );
+                self.update_hover_card_labels(ctx);
                 self.render_body(tab, ctx, false, true, false);
             }
         }
@@ -922,6 +1001,8 @@ impl InstrumentTabBehavior for OrderBookBody {
         self.view.clear_actions();
         self.pointer_hover = None;
         self.active_hover = None;
+        self.last_hover_overlay_sig = None;
+        self.last_hover_rendered = None;
         self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
         self.view.sync_hover_overlays(
             ctx.ui.window,
@@ -1313,7 +1394,7 @@ impl InstrumentTabBehavior for OrderBookBody {
         }
 
         if hover_dirty || geom_changed {
-            self.sync_hover(active_tab, ctx);
+            self.sync_hover(active_tab, ctx, geom_changed || scroll_dirty || mode_dirty);
         }
     }
 
@@ -1347,7 +1428,9 @@ impl InstrumentTabBehavior for OrderBookBody {
         self.update_hover_card_labels(ctx);
         self.sync_toolbar_for_tab(active_tab, ctx, true);
         self.render_body(active_tab, ctx, false, true, true);
-        self.sync_hover(active_tab, ctx);
+        self.last_hover_overlay_sig = None;
+        self.last_hover_rendered = None;
+        self.sync_hover(active_tab, ctx, true);
     }
 
     fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {

@@ -391,14 +391,14 @@ impl OrderBookEngine {
             self.asks.iter().map(|(&p, &q)| (p, q)),
             step,
             window_size,
-            ceil_to_step,
+            true,
             &mut out.asks,
         );
         let bid_max = group_side_stream(
             self.bids.iter().rev().map(|(&p, &q)| (p, q)),
             step,
             window_size,
-            floor_to_step,
+            false,
             &mut out.bids,
         );
 
@@ -448,11 +448,46 @@ impl OrderBookEngine {
     }
 }
 
+#[inline]
+fn fast_bucket_price(
+    price: Decimal,
+    step: Decimal,
+    step_scale: u32,
+    step_mantissa: i128,
+    ceil: bool,
+) -> Decimal {
+    if step_mantissa == 1 && price.scale() <= step_scale {
+        return price;
+    }
+    if step_mantissa > 0 && price.scale() == step_scale {
+        let pm = price.mantissa();
+        if pm >= 0 {
+            let rem = pm % step_mantissa;
+            if rem == 0 {
+                return price;
+            }
+            let aligned = if ceil {
+                pm.checked_add(step_mantissa - rem)
+            } else {
+                Some(pm - rem)
+            };
+            if let Some(m) = aligned {
+                return Decimal::from_i128_with_scale(m, step_scale);
+            }
+        }
+    }
+    if ceil {
+        ceil_to_step(price, step)
+    } else {
+        floor_to_step(price, step)
+    }
+}
+
 fn group_side_stream(
     iter: impl Iterator<Item = (Decimal, Decimal)>,
     step: Decimal,
     window_size: usize,
-    bucket_fn: fn(Decimal, Decimal) -> Decimal,
+    ceil: bool,
     out: &mut Vec<GroupedLevel>,
 ) -> f64 {
     out.clear();
@@ -462,12 +497,14 @@ fn group_side_stream(
     if out.capacity() < window_size {
         out.reserve(window_size - out.capacity());
     }
+    let step_scale = step.scale();
+    let step_mantissa = step.mantissa();
     let mut cur_bucket: Option<(Decimal, Decimal)> = None;
     let mut cum_qty = Decimal::ZERO;
     let mut cum_notional = Decimal::ZERO;
 
     for (price, qty) in iter {
-        let bucket = bucket_fn(price, step);
+        let bucket = fast_bucket_price(price, step, step_scale, step_mantissa, ceil);
         match cur_bucket {
             Some((bp, ref mut bq)) if bp == bucket => {
                 *bq = bq.saturating_add(qty);

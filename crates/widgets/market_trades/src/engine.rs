@@ -20,6 +20,7 @@ pub const AGGREGATION_WINDOW_MS: i64 = 50;
 pub const MIN_WHALE_SAMPLES: usize = 12;
 pub const WHALE_MEAN_MULTIPLIER: f64 = 4.0;
 const SCALE_REFRESH_STRIDE: u32 = 32;
+const LOCALIZED_OOO_LIMIT: usize = 32;
 const MIN_VALID_UTC_MS: i64 = -377_705_116_800_000;
 const MAX_VALID_UTC_MS: i64 = 253_402_300_799_999;
 
@@ -368,6 +369,7 @@ pub struct TradeEngine {
     sells: VecDeque<DisplayRow>,
     scale_metrics: ScaleMetrics,
     scale_scratch: Vec<f64>,
+    flash_lookup_scratch: AHashMap<u64, usize>,
     live_since_scale_refresh: u32,
     projection_rebuild_count: u64,
 }
@@ -394,6 +396,7 @@ impl TradeEngine {
             sells: VecDeque::with_capacity(MAX_RAW_TRADES / 2),
             scale_metrics: ScaleMetrics::default(),
             scale_scratch: Vec::with_capacity(MAX_RAW_TRADES),
+            flash_lookup_scratch: AHashMap::with_capacity(64),
             live_since_scale_refresh: 0,
             projection_rebuild_count: 0,
         }
@@ -598,14 +601,37 @@ impl TradeEngine {
                 if self.live_since_scale_refresh >= SCALE_REFRESH_STRIDE {
                     needs_scale_refresh = true;
                 }
-            } else if self.insert_non_monotonic(raw) {
-                outcome.changed = true;
-                needs_rebuild = true;
-                out_flash.push(FlashCandidate {
-                    key: raw.id,
-                    is_buy: raw.side == TradeSide::Buy,
-                    is_whale: false,
-                });
+            } else {
+                match self.insert_non_monotonic(raw, !needs_rebuild, threshold, &mut outcome) {
+                    NonMonotonicInsert::Ignored => {}
+                    NonMonotonicInsert::Localized(emitted) => {
+                        outcome.changed = true;
+                        if let Some(row) = emitted {
+                            if row.qty_f64 > self.scale_metrics.bar_cap_qty {
+                                needs_scale_refresh = true;
+                            }
+                            out_flash.push(FlashCandidate {
+                                key: row.key,
+                                is_buy: row.side == TradeSide::Buy,
+                                is_whale: false,
+                            });
+                        }
+                        self.live_since_scale_refresh =
+                            self.live_since_scale_refresh.saturating_add(1);
+                        if self.live_since_scale_refresh >= SCALE_REFRESH_STRIDE {
+                            needs_scale_refresh = true;
+                        }
+                    }
+                    NonMonotonicInsert::NeedsRebuild => {
+                        outcome.changed = true;
+                        needs_rebuild = true;
+                        out_flash.push(FlashCandidate {
+                            key: raw.id,
+                            is_buy: raw.side == TradeSide::Buy,
+                            is_whale: false,
+                        });
+                    }
+                }
             }
         }
 
@@ -625,18 +651,39 @@ impl TradeEngine {
         outcome
     }
 
-    fn tag_flash_candidates(&self, out_flash: &mut [FlashCandidate]) {
+    fn tag_flash_candidates(&mut self, out_flash: &mut [FlashCandidate]) {
         if out_flash.is_empty() {
             return;
         }
         let metrics = self.scale_metrics;
-        let scan_limit = out_flash.len().saturating_add(32);
+        let scan_limit = out_flash.len().saturating_add(32).min(self.unified.len());
+        if out_flash.len() <= 4 {
+            for cand in out_flash.iter_mut() {
+                if let Some(row) = self
+                    .unified
+                    .iter()
+                    .take(scan_limit)
+                    .find(|r| r.key == cand.key || r.latest_id == cand.key)
+                {
+                    cand.key = row.key;
+                    cand.is_buy = row.side == TradeSide::Buy;
+                    cand.is_whale = metrics.is_whale(row.qty_f64);
+                }
+            }
+            return;
+        }
+        self.flash_lookup_scratch.clear();
+        for (idx, row) in self.unified.iter().take(scan_limit).enumerate() {
+            self.flash_lookup_scratch.entry(row.key).or_insert(idx);
+            if row.latest_id != row.key {
+                self.flash_lookup_scratch
+                    .entry(row.latest_id)
+                    .or_insert(idx);
+            }
+        }
         for cand in out_flash.iter_mut() {
-            if let Some(row) = self
-                .unified
-                .iter()
-                .take(scan_limit)
-                .find(|r| r.key == cand.key || r.latest_id == cand.key)
+            if let Some(&idx) = self.flash_lookup_scratch.get(&cand.key)
+                && let Some(row) = self.unified.get(idx)
             {
                 cand.key = row.key;
                 cand.is_buy = row.side == TradeSide::Buy;
@@ -722,7 +769,14 @@ impl TradeEngine {
         }
     }
 
-    fn insert_non_monotonic(&mut self, raw: RawTrade) -> bool {
+    fn insert_non_monotonic(
+        &mut self,
+        raw: RawTrade,
+        allow_localized: bool,
+        threshold: Decimal,
+        outcome: &mut LiveBatchOutcome,
+    ) -> NonMonotonicInsert {
+        let is_duplicate = self.id_timestamps.contains_key(&raw.id);
         if let Some(&prev_ts) = self.id_timestamps.get(&raw.id) {
             let prev_key = (prev_ts, raw.id);
             if let Ok(idx) = self
@@ -739,7 +793,7 @@ impl TradeEngine {
             && let Some(oldest) = self.raw.back()
             && raw.sort_key() <= oldest.sort_key()
         {
-            return false;
+            return NonMonotonicInsert::Ignored;
         }
 
         let pos = match self
@@ -748,17 +802,73 @@ impl TradeEngine {
         {
             Ok(idx) | Err(idx) => idx,
         };
+
+        let can_localize = allow_localized
+            && !is_duplicate
+            && pos < LOCALIZED_OOO_LIMIT
+            && (!self.aggregate_trades || {
+                let newer = pos.checked_sub(1).and_then(|i| self.raw.get(i)).copied();
+                let older = self.raw.get(pos).copied();
+                let touches_newer = newer.is_some_and(|n| {
+                    n.side == raw.side
+                        && n.price == raw.price
+                        && n.timestamp.as_i64().abs_diff(raw.timestamp.as_i64())
+                            <= AGGREGATION_WINDOW_MS as u64
+                });
+                let touches_older = older.is_some_and(|o| {
+                    o.side == raw.side
+                        && o.price == raw.price
+                        && o.timestamp.as_i64().abs_diff(raw.timestamp.as_i64())
+                            <= AGGREGATION_WINDOW_MS as u64
+                });
+                let splits_pair = matches!((newer, older), (Some(n), Some(o)) if n.side == o.side
+                    && n.price == o.price
+                    && n.timestamp.as_i64().abs_diff(o.timestamp.as_i64())
+                        <= AGGREGATION_WINDOW_MS as u64);
+                !touches_newer && !touches_older && !splits_pair
+            });
+
         self.raw.insert(pos, raw);
         self.id_timestamps.insert(raw.id, raw.timestamp);
         self.add_raw_qty(raw.side, raw.quantity);
 
+        let mut evicted = None;
         while self.raw.len() > MAX_RAW_TRADES {
             if let Some(old) = self.raw.pop_back() {
                 self.id_timestamps.remove(&old.id);
                 self.sub_raw_qty(old.side, old.quantity);
+                evicted = Some(old);
             }
         }
-        true
+
+        if !can_localize {
+            return NonMonotonicInsert::NeedsRebuild;
+        }
+
+        let row = DisplayRow::from_raw(raw);
+        let passes = row.notional >= threshold;
+        if pos == 0 {
+            self.agg_head = Some(row);
+            self.agg_head_emitted = passes;
+        }
+        if passes {
+            insert_display_row_sorted(&mut self.unified, row);
+            outcome.unified.inserted_front = outcome.unified.inserted_front.saturating_add(1);
+            match row.side {
+                TradeSide::Buy => {
+                    insert_display_row_sorted(&mut self.buys, row);
+                    outcome.buys.inserted_front = outcome.buys.inserted_front.saturating_add(1);
+                }
+                TradeSide::Sell => {
+                    insert_display_row_sorted(&mut self.sells, row);
+                    outcome.sells.inserted_front = outcome.sells.inserted_front.saturating_add(1);
+                }
+            }
+        }
+        if let Some(ev) = evicted {
+            self.evict_projected_tail(ev, threshold);
+        }
+        NonMonotonicInsert::Localized(passes.then_some(row))
     }
 
     fn rebuild_projections(&mut self) {
@@ -933,6 +1043,25 @@ fn evict_from_deque_tail(
             deque.pop_back();
         }
     }
+}
+
+enum NonMonotonicInsert {
+    Ignored,
+    Localized(Option<DisplayRow>),
+    NeedsRebuild,
+}
+
+fn insert_display_row_sorted(deque: &mut VecDeque<DisplayRow>, row: DisplayRow) {
+    let key = (row.timestamp, row.latest_id);
+    let mut pos = 0usize;
+    while pos < deque.len() {
+        let probe = deque[pos];
+        if (probe.timestamp, probe.latest_id) <= key {
+            break;
+        }
+        pos += 1;
+    }
+    deque.insert(pos, row);
 }
 
 fn raw_cmp_desc(probe: TradeSortKey, target: TradeSortKey) -> std::cmp::Ordering {

@@ -30,7 +30,8 @@ use crate::{
     },
     indicators::IndicatorEngine,
     scene::{
-        CrosshairOutput, LastPriceMarker, PaneSceneOutput, SUB_BADGE_HEIGHT, XTick, indicator_color,
+        CrosshairOutput, LastPriceMarker, PaneSceneOutput, PaneValueBadge, SUB_BADGE_HEIGHT,
+        SUB_BADGE_SLOT_H, XTick, indicator_color,
     },
     store::CandleStore,
     viewport::{ChartViewport, PaneLayout},
@@ -44,6 +45,8 @@ const X_TICK_POOL: usize = 32;
 const OVERLAY_LEGEND_SLOTS: usize = 12;
 const SUB_LEGEND_TOKENS: usize = 7;
 const X_TICK_WIDTH: f32 = 104.0;
+const X_TICK_BASE_STRIDE: f32 = X_TICK_WIDTH + 4.0;
+const Y_TICK_BASE_STRIDE: f32 = 16.0;
 const HOVER_X_PILL_WIDTH: f32 = 140.0;
 const PILL_HEIGHT: f32 = 20.0;
 const ACTION_BTN_DIM: f32 = 20.0;
@@ -72,6 +75,7 @@ struct SubBadgeDom {
     y: f32,
     bg: Option<Color>,
     fg: Option<Color>,
+    measured: bool,
 }
 
 struct HoverActionsDom {
@@ -112,6 +116,7 @@ enum PaneBadgeDom {
         last_price_y: f32,
         last_price_bg: Option<Color>,
         last_price_text: NodeId,
+        last_price_measured: bool,
         countdown_text: NodeId,
         countdown_visible: bool,
     },
@@ -124,7 +129,7 @@ struct PaneDomSlot {
     row: NodeId,
     plot_box: NodeId,
     chart_node: NodeId,
-    live_chart_node: Option<NodeId>,
+    live_chart_node: NodeId,
     crosshair_v: NodeId,
     crosshair_h: NodeId,
     legend: PaneLegendDom,
@@ -137,9 +142,11 @@ struct PaneDomSlot {
     y_tick_nodes: [NodeId; PANE_Y_TICK_POOL],
     y_tick_y: [f32; PANE_Y_TICK_POOL],
     y_tick_occluded: [bool; PANE_Y_TICK_POOL],
+    y_tick_measured: [bool; PANE_Y_TICK_POOL],
     badges: PaneBadgeDom,
     hover_y_pill: NodeId,
     hover_y_text: NodeId,
+    hover_y_measured: bool,
     pane_id: Option<PaneId>,
     visible: bool,
     height: f32,
@@ -161,11 +168,17 @@ pub struct PersistentChartOverlay {
     splitter_dragging: Option<usize>,
     active_pane_count: usize,
     active_crosshair_slot: Option<usize>,
+    crosshair_visible: bool,
+    last_crosshair_vx: f32,
+    last_hover_x_hx: f32,
+    last_hover_x_label: SmolStr,
     hovered_wrapper_slot: Option<usize>,
     x_tick_nodes: [NodeId; X_TICK_POOL],
     x_tick_x: [f32; X_TICK_POOL],
+    x_tick_measured: [bool; X_TICK_POOL],
     hover_x_pill: NodeId,
     hover_x_text: NodeId,
+    hover_x_measured: bool,
 }
 
 impl PersistentChartOverlay {
@@ -260,15 +273,12 @@ impl PersistentChartOverlay {
             );
             ctx.window.set_pointer_transparent(chart_node, true);
 
-            let live_chart_node = is_main.then(|| {
-                let live = ctx.mount_chart(
-                    plot_box,
-                    ChartContent::default(),
-                    LayoutStyle::default().absolute().inset_all(px(0.0)),
-                );
-                ctx.window.set_pointer_transparent(live, true);
-                live
-            });
+            let live_chart_node = ctx.mount_chart(
+                plot_box,
+                ChartContent::default(),
+                LayoutStyle::default().absolute().inset_all(px(0.0)),
+            );
+            ctx.window.set_pointer_transparent(live_chart_node, true);
 
             let crosshair_v = ctx.mount_box(
                 plot_box,
@@ -545,18 +555,20 @@ impl PersistentChartOverlay {
 
             let mut tick_y_ts = legend_text_style(&ctx.theme, p.text_primary);
             tick_y_ts.align = TextAlign::Start;
-            let y_tick_nodes = std::array::from_fn(|_| {
+            let y_tick_nodes = std::array::from_fn(|i| {
                 let n = ctx.mount_text_styled(
                     yaxis_box,
                     "",
                     tick_y_ts.clone(),
                     LayoutStyle::default()
                         .absolute()
-                        .inset_xy(px(6.0), px(0.0))
-                        .width(px(Y_AXIS_WIDTH - 8.0))
-                        .display_none(),
+                        .inset_xy(px(6.0), px(i as f32 * Y_TICK_BASE_STRIDE))
+                        .width(px(Y_AXIS_WIDTH - 8.0)),
                 );
                 ctx.window.set_pointer_transparent(n, true);
+                ctx.window.set_motion_scalar(n, PropertyKind::Opacity, 0.0);
+                ctx.window
+                    .set_motion_scalar(n, PropertyKind::TranslateY, 0.0);
                 n
             });
 
@@ -603,30 +615,34 @@ impl PersistentChartOverlay {
                     last_price_y: f32::NAN,
                     last_price_bg: None,
                     last_price_text,
+                    last_price_measured: false,
                     countdown_text,
                     countdown_visible: false,
                 }
             } else {
                 let mut badge_ts = compact_numeric_style(&ctx.theme, p.on_accent);
                 badge_ts.font_weight = 600;
-                let sub_badges = std::array::from_fn(|_| {
+                let sub_badges = std::array::from_fn(|i| {
                     let box_node = ctx.mount_box(
                         yaxis_box,
                         LayoutStyle::default()
                             .row()
                             .absolute()
-                            .inset_xy(px(2.0), px(0.0))
+                            .inset_xy(px(2.0), px(i as f32 * SUB_BADGE_SLOT_H))
                             .width(px(Y_AXIS_WIDTH - 4.0))
                             .height(px(SUB_BADGE_HEIGHT))
                             .padding(LogicalEdges::xy(px(4.0), px(0.0)))
-                            .align_center()
-                            .display_none(),
+                            .align_center(),
                         VisualStyle::default()
                             .with_background(p.control)
                             .with_radius(ctx.theme.radius.base),
                     );
                     ctx.window.set_pointer_transparent(box_node, true);
                     ctx.set_local_layer(box_node, LocalLayer::Raised);
+                    ctx.window
+                        .set_motion_scalar(box_node, PropertyKind::Opacity, 0.0);
+                    ctx.window
+                        .set_motion_scalar(box_node, PropertyKind::TranslateY, 0.0);
 
                     let text_node = ctx.mount_text_styled(
                         box_node,
@@ -642,6 +658,7 @@ impl PersistentChartOverlay {
                         y: f32::NAN,
                         bg: None,
                         fg: None,
+                        measured: false,
                     }
                 });
                 PaneBadgeDom::Sub {
@@ -693,9 +710,11 @@ impl PersistentChartOverlay {
                 y_tick_nodes,
                 y_tick_y: [f32::NAN; PANE_Y_TICK_POOL],
                 y_tick_occluded: [false; PANE_Y_TICK_POOL],
+                y_tick_measured: [false; PANE_Y_TICK_POOL],
                 badges,
                 hover_y_pill,
                 hover_y_text,
+                hover_y_measured: false,
                 pane_id: None,
                 visible: false,
                 height: f32::NAN,
@@ -795,18 +814,20 @@ impl PersistentChartOverlay {
 
         let mut tick_x_ts = legend_text_style(&ctx.theme, p.text_primary);
         tick_x_ts.align = TextAlign::Center;
-        let x_tick_nodes = std::array::from_fn(|_| {
+        let x_tick_nodes = std::array::from_fn(|i| {
             let n = ctx.mount_text_styled(
                 xaxis_row,
                 "",
                 tick_x_ts.clone(),
                 LayoutStyle::default()
                     .absolute()
-                    .inset_xy(px(0.0), px(5.0))
-                    .width(px(X_TICK_WIDTH))
-                    .display_none(),
+                    .inset_xy(px(i as f32 * X_TICK_BASE_STRIDE), px(5.0))
+                    .width(px(X_TICK_WIDTH)),
             );
             ctx.window.set_pointer_transparent(n, true);
+            ctx.window.set_motion_scalar(n, PropertyKind::Opacity, 0.0);
+            ctx.window
+                .set_motion_scalar(n, PropertyKind::TranslateX, 0.0);
             n
         });
 
@@ -845,11 +866,17 @@ impl PersistentChartOverlay {
             splitter_dragging: None,
             active_pane_count: 0,
             active_crosshair_slot: None,
+            crosshair_visible: false,
+            last_crosshair_vx: f32::NAN,
+            last_hover_x_hx: f32::NAN,
+            last_hover_x_label: SmolStr::new_static(""),
             hovered_wrapper_slot: None,
             x_tick_nodes,
             x_tick_x: [f32::NAN; X_TICK_POOL],
+            x_tick_measured: [false; X_TICK_POOL],
             hover_x_pill,
             hover_x_text,
+            hover_x_measured: false,
         }
     }
 
@@ -1118,6 +1145,10 @@ impl PersistentChartOverlay {
 
     pub fn hide_all(&mut self, window: &mut Window, keep_empty_frame: bool) {
         self.active_crosshair_slot = None;
+        self.crosshair_visible = false;
+        self.last_crosshair_vx = f32::NAN;
+        self.last_hover_x_hx = f32::NAN;
+        self.last_hover_x_label = SmolStr::new_static("");
         self.hovered_wrapper_slot = None;
         self.splitter_dragging = None;
 
@@ -1125,16 +1156,14 @@ impl PersistentChartOverlay {
         for i in 0..X_TICK_POOL {
             if self.x_tick_x[i].is_finite() {
                 self.x_tick_x[i] = f32::NAN;
-                let _ = window
-                    .set_layout_style(self.x_tick_nodes[i], LayoutStyle::default().display_none());
+                window.set_motion_scalar(self.x_tick_nodes[i], PropertyKind::Opacity, 0.0);
+                let _ = window.set_text_paint_only(self.x_tick_nodes[i], "");
             }
         }
 
         for (slot, pane) in self.panes.iter_mut().enumerate() {
             window.set_chart(pane.chart_node, ChartContent::default());
-            if let Some(live) = pane.live_chart_node {
-                window.set_chart(live, ChartContent::default());
-            }
+            window.set_chart(pane.live_chart_node, ChartContent::default());
             window.set_motion_scalar(pane.crosshair_v, PropertyKind::Opacity, 0.0);
             window.set_motion_scalar(pane.crosshair_h, PropertyKind::Opacity, 0.0);
             window.set_motion_scalar(pane.hover_y_pill, PropertyKind::Opacity, 0.0);
@@ -1177,15 +1206,10 @@ impl PersistentChartOverlay {
             for i in 0..PANE_Y_TICK_POOL {
                 if pane.y_tick_y[i].is_finite() {
                     pane.y_tick_y[i] = f32::NAN;
-                    let _ = window.set_layout_style(
-                        pane.y_tick_nodes[i],
-                        LayoutStyle::default().display_none(),
-                    );
+                    window.set_motion_scalar(pane.y_tick_nodes[i], PropertyKind::Opacity, 0.0);
+                    let _ = window.set_text_paint_only(pane.y_tick_nodes[i], "");
                 }
-                if pane.y_tick_occluded[i] {
-                    pane.y_tick_occluded[i] = false;
-                    window.set_motion_scalar(pane.y_tick_nodes[i], PropertyKind::Opacity, 1.0);
-                }
+                pane.y_tick_occluded[i] = false;
             }
 
             match &mut pane.badges {
@@ -1209,10 +1233,8 @@ impl PersistentChartOverlay {
                     for b in badges.iter_mut() {
                         if b.y.is_finite() {
                             b.y = f32::NAN;
-                            let _ = window.set_layout_style(
-                                b.box_node,
-                                LayoutStyle::default().display_none(),
-                            );
+                            window.set_motion_scalar(b.box_node, PropertyKind::Opacity, 0.0);
+                            let _ = window.set_text_paint_only(b.text_node, "");
                         }
                     }
                 }
@@ -1325,9 +1347,7 @@ impl PersistentChartOverlay {
                 pane_dom.height = f32::NAN;
                 pane_dom.pane_id = None;
                 window.set_chart(pane_dom.chart_node, ChartContent::default());
-                if let Some(live) = pane_dom.live_chart_node {
-                    window.set_chart(live, ChartContent::default());
-                }
+                window.set_chart(pane_dom.live_chart_node, ChartContent::default());
                 window.set_motion_scalar(pane_dom.crosshair_v, PropertyKind::Opacity, 0.0);
                 window.set_motion_scalar(pane_dom.crosshair_h, PropertyKind::Opacity, 0.0);
                 window.set_motion_scalar(pane_dom.hover_y_pill, PropertyKind::Opacity, 0.0);
@@ -1416,9 +1436,7 @@ impl PersistentChartOverlay {
         countdown: Option<&str>,
     ) {
         let pane_dom = &mut self.panes[0];
-        if let Some(live_node) = pane_dom.live_chart_node {
-            window.set_chart(live_node, live_content);
-        }
+        window.set_chart(pane_dom.live_chart_node, live_content);
         let occ_span = sync_main_last_price_badge(
             window,
             theme,
@@ -1427,12 +1445,47 @@ impl PersistentChartOverlay {
             pane_h,
             countdown,
         );
-        sync_main_y_tick_occlusion(
+        let spans_arr = occ_span.map_or([(0.0, 0.0); 1], |s| [s]);
+        let spans = if occ_span.is_some() {
+            &spans_arr[..1]
+        } else {
+            &spans_arr[..0]
+        };
+        sync_y_tick_occlusion(
             window,
             &pane_dom.y_tick_nodes,
             &pane_dom.y_tick_y,
             &mut pane_dom.y_tick_occluded,
-            occ_span,
+            spans,
+        );
+    }
+
+    pub fn sync_sub_live_scene(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        slot: usize,
+        live_content: ChartContent,
+        sub_value_badges: &[PaneValueBadge],
+        pane_h: f32,
+    ) {
+        let pane_dom = &mut self.panes[slot];
+        window.set_chart(pane_dom.live_chart_node, live_content);
+        let mut occupied_spans = [(0.0f32, 0.0f32); MAX_INDICATOR_LINES];
+        let occupied_count = sync_sub_badges(
+            window,
+            theme,
+            &mut pane_dom.badges,
+            sub_value_badges,
+            pane_h,
+            &mut occupied_spans,
+        );
+        sync_y_tick_occlusion(
+            window,
+            &pane_dom.y_tick_nodes,
+            &pane_dom.y_tick_y,
+            &mut pane_dom.y_tick_occluded,
+            &occupied_spans[..occupied_count],
         );
     }
 
@@ -1447,150 +1500,109 @@ impl PersistentChartOverlay {
     ) {
         let pane_dom = &mut self.panes[slot];
         window.set_chart(pane_dom.chart_node, scene.content);
-        if let Some(live_node) = pane_dom.live_chart_node {
-            window.set_chart(live_node, scene.live_content.unwrap_or_default());
-        }
+        window.set_chart(
+            pane_dom.live_chart_node,
+            scene.live_content.unwrap_or_default(),
+        );
 
         let mut occupied_spans: [(f32, f32); MAX_INDICATOR_LINES] =
             [(0.0, 0.0); MAX_INDICATOR_LINES];
-        let mut occupied_count = 0usize;
         let is_main_slot = matches!(pane_dom.badges, PaneBadgeDom::Main { .. });
-        let main_occ_span = if is_main_slot {
-            sync_main_last_price_badge(
+        let occupied_count = if is_main_slot {
+            if let Some(span) = sync_main_last_price_badge(
                 window,
                 theme,
                 &mut pane_dom.badges,
                 scene.last_price_marker.as_ref(),
                 pane_h,
                 countdown,
-            )
-        } else {
-            if let PaneBadgeDom::Sub { badges } = &mut pane_dom.badges {
-                let used = scene.sub_value_badges.len().min(MAX_INDICATOR_LINES);
-                for (i, badge) in scene.sub_value_badges.iter().enumerate().take(used) {
-                    let dom = &mut badges[i];
-                    if dom.bg != Some(badge.bg) {
-                        dom.bg = Some(badge.bg);
-                        let _ = window.set_visual_style(
-                            dom.box_node,
-                            VisualStyle::default()
-                                .with_background(badge.bg)
-                                .with_radius(theme.radius.base),
-                        );
-                    }
-                    if dom.fg != Some(badge.fg) {
-                        dom.fg = Some(badge.fg);
-                        window.set_text_color(dom.text_node, badge.fg);
-                    }
-                    window.set_text(dom.text_node, badge.label.clone());
-                    let ty = (badge.y_placed - SUB_BADGE_HEIGHT * 0.5)
-                        .clamp(0.0, (pane_h - SUB_BADGE_HEIGHT).max(0.0))
-                        .round();
-                    occupied_spans[occupied_count] = (ty - 1.0, ty + SUB_BADGE_HEIGHT + 1.0);
-                    occupied_count += 1;
-                    if dom.y != ty {
-                        dom.y = ty;
-                        let _ = window.set_layout_style(
-                            dom.box_node,
-                            LayoutStyle::default()
-                                .row()
-                                .absolute()
-                                .inset_xy(px(2.0), px(ty))
-                                .width(px(Y_AXIS_WIDTH - 4.0))
-                                .height(px(SUB_BADGE_HEIGHT))
-                                .padding(LogicalEdges::xy(px(4.0), px(0.0)))
-                                .align_center(),
-                        );
-                    }
-                }
-                for dom in badges.iter_mut().skip(used) {
-                    if dom.y.is_finite() {
-                        dom.y = f32::NAN;
-                        let _ = window
-                            .set_layout_style(dom.box_node, LayoutStyle::default().display_none());
-                    }
-                }
+            ) {
+                occupied_spans[0] = span;
+                1
+            } else {
+                0
             }
-            None
+        } else {
+            sync_sub_badges(
+                window,
+                theme,
+                &mut pane_dom.badges,
+                &scene.sub_value_badges,
+                pane_h,
+                &mut occupied_spans,
+            )
         };
 
         let mut used_y = 0usize;
+        let max_ty = (pane_h - 15.0).max(0.0);
         for tick in &scene.y_ticks {
             if used_y >= PANE_Y_TICK_POOL {
                 break;
             }
-            let ty = (tick.y - 7.5).clamp(0.0, (pane_h - 15.0).max(0.0)).round();
-            if !is_main_slot {
-                let tick_bot = ty + 15.0;
-                let occluded = occupied_spans[..occupied_count]
-                    .iter()
-                    .any(|&(b_top, b_bot)| ty < b_bot && tick_bot > b_top);
-                if occluded {
-                    continue;
-                }
-            }
+            let ty = clamp_f32(tick.y - 7.5, 0.0, max_ty).round();
             let node = pane_dom.y_tick_nodes[used_y];
-            window.set_text(node, tick.label.clone());
-            if pane_dom.y_tick_y[used_y] != ty {
+            set_fixed_width_text(
+                window,
+                node,
+                &mut pane_dom.y_tick_measured[used_y],
+                tick.label.clone(),
+            );
+            let was_shown = pane_dom.y_tick_y[used_y].is_finite();
+            if !was_shown || pane_dom.y_tick_y[used_y] != ty {
                 pane_dom.y_tick_y[used_y] = ty;
-                let _ = window.set_layout_style(
-                    node,
-                    LayoutStyle::default()
-                        .absolute()
-                        .inset_xy(px(6.0), px(ty))
-                        .width(px(Y_AXIS_WIDTH - 8.0)),
-                );
+                let dy = ty - (used_y as f32) * Y_TICK_BASE_STRIDE;
+                window.set_motion_scalar(node, PropertyKind::TranslateY, dy);
+            }
+            if !was_shown {
+                pane_dom.y_tick_occluded[used_y] = false;
+                window.set_motion_scalar(node, PropertyKind::Opacity, 1.0);
             }
             used_y += 1;
         }
         for i in used_y..PANE_Y_TICK_POOL {
             if pane_dom.y_tick_y[i].is_finite() {
                 pane_dom.y_tick_y[i] = f32::NAN;
-                let _ = window.set_layout_style(
-                    pane_dom.y_tick_nodes[i],
-                    LayoutStyle::default().display_none(),
-                );
-            }
-            if pane_dom.y_tick_occluded[i] {
                 pane_dom.y_tick_occluded[i] = false;
-                window.set_motion_scalar(pane_dom.y_tick_nodes[i], PropertyKind::Opacity, 1.0);
+                window.set_motion_scalar(pane_dom.y_tick_nodes[i], PropertyKind::Opacity, 0.0);
+                let _ = window.set_text_paint_only(pane_dom.y_tick_nodes[i], "");
             }
         }
-        if is_main_slot {
-            sync_main_y_tick_occlusion(
-                window,
-                &pane_dom.y_tick_nodes,
-                &pane_dom.y_tick_y,
-                &mut pane_dom.y_tick_occluded,
-                main_occ_span,
-            );
-        }
+        sync_y_tick_occlusion(
+            window,
+            &pane_dom.y_tick_nodes,
+            &pane_dom.y_tick_y,
+            &mut pane_dom.y_tick_occluded,
+            &occupied_spans[..occupied_count],
+        );
     }
 
     pub fn sync_x_ticks(&mut self, window: &mut Window, x_ticks: &[XTick], plot_w: f32) {
         let mut used_x = 0usize;
         let mut last_placed_x = f32::NEG_INFINITY;
+        let max_tx = (plot_w - X_TICK_WIDTH).max(0.0);
         for tick in x_ticks {
             if used_x >= X_TICK_POOL {
                 break;
             }
-            let tx = (tick.x - X_TICK_WIDTH * 0.5)
-                .clamp(0.0, (plot_w - X_TICK_WIDTH).max(0.0))
-                .round();
+            let tx = clamp_f32(tick.x - X_TICK_WIDTH * 0.5, 0.0, max_tx).round();
             if tx - last_placed_x < X_TICK_WIDTH + 4.0 {
                 continue;
             }
             let node = self.x_tick_nodes[used_x];
-            window.set_text(node, tick.label.clone());
-            if self.x_tick_x[used_x] != tx {
+            set_fixed_width_text(
+                window,
+                node,
+                &mut self.x_tick_measured[used_x],
+                tick.label.clone(),
+            );
+            let was_shown = self.x_tick_x[used_x].is_finite();
+            if !was_shown || self.x_tick_x[used_x] != tx {
                 self.x_tick_x[used_x] = tx;
-                let _ = window.set_layout_style(
-                    node,
-                    LayoutStyle::default()
-                        .absolute()
-                        .inset_xy(px(tx), px(5.0))
-                        .width(px(X_TICK_WIDTH)),
-                );
+                let dx = tx - (used_x as f32) * X_TICK_BASE_STRIDE;
+                window.set_motion_scalar(node, PropertyKind::TranslateX, dx);
+            }
+            if !was_shown {
+                window.set_motion_scalar(node, PropertyKind::Opacity, 1.0);
             }
             last_placed_x = tx;
             used_x += 1;
@@ -1598,8 +1610,8 @@ impl PersistentChartOverlay {
         for i in used_x..X_TICK_POOL {
             if self.x_tick_x[i].is_finite() {
                 self.x_tick_x[i] = f32::NAN;
-                let _ = window
-                    .set_layout_style(self.x_tick_nodes[i], LayoutStyle::default().display_none());
+                window.set_motion_scalar(self.x_tick_nodes[i], PropertyKind::Opacity, 0.0);
+                let _ = window.set_text_paint_only(self.x_tick_nodes[i], "");
             }
         }
     }
@@ -1623,24 +1635,44 @@ impl PersistentChartOverlay {
         plot_w: f32,
     ) {
         let Some(ch) = crosshair else {
-            for pane in self.panes.iter().take(self.active_pane_count) {
-                window.set_motion_scalar(pane.crosshair_v, PropertyKind::Opacity, 0.0);
+            if self.crosshair_visible {
+                self.crosshair_visible = false;
+                self.last_crosshair_vx = f32::NAN;
+                self.last_hover_x_hx = f32::NAN;
+                for pane in self.panes.iter().take(self.active_pane_count) {
+                    window.set_motion_scalar(pane.crosshair_v, PropertyKind::Opacity, 0.0);
+                }
+                if let Some(prev) = self.active_crosshair_slot.take() {
+                    window.set_motion_scalar(
+                        self.panes[prev].crosshair_h,
+                        PropertyKind::Opacity,
+                        0.0,
+                    );
+                    window.set_motion_scalar(
+                        self.panes[prev].hover_y_pill,
+                        PropertyKind::Opacity,
+                        0.0,
+                    );
+                }
+                window.set_motion_scalar(self.hover_x_pill, PropertyKind::Opacity, 0.0);
             }
-            if let Some(prev) = self.active_crosshair_slot.take() {
-                window.set_motion_scalar(self.panes[prev].crosshair_h, PropertyKind::Opacity, 0.0);
-                window.set_motion_scalar(self.panes[prev].hover_y_pill, PropertyKind::Opacity, 0.0);
-            }
-            window.set_motion_scalar(self.hover_x_pill, PropertyKind::Opacity, 0.0);
             return;
         };
 
         let dpr = window.scale().value().max(1.0);
         let vx = snap_physical(ch.snapped_x, dpr);
+        let was_visible = self.crosshair_visible;
+        let x_moved = !was_visible || self.last_crosshair_vx != vx;
 
-        for pane in self.panes.iter().take(layout.count) {
-            let cv = pane.crosshair_v;
-            window.set_motion_scalar(cv, PropertyKind::TranslateX, vx);
-            window.set_motion_scalar(cv, PropertyKind::Opacity, 1.0);
+        if x_moved {
+            self.last_crosshair_vx = vx;
+            for pane in self.panes.iter().take(layout.count) {
+                let cv = pane.crosshair_v;
+                window.set_motion_scalar(cv, PropertyKind::TranslateX, vx);
+                if !was_visible {
+                    window.set_motion_scalar(cv, PropertyKind::Opacity, 1.0);
+                }
+            }
         }
 
         if let Some(prev) = self.active_crosshair_slot
@@ -1649,31 +1681,55 @@ impl PersistentChartOverlay {
             window.set_motion_scalar(self.panes[prev].crosshair_h, PropertyKind::Opacity, 0.0);
             window.set_motion_scalar(self.panes[prev].hover_y_pill, PropertyKind::Opacity, 0.0);
         }
+        let slot_switched = self.active_crosshair_slot != Some(ch.hovered_slot);
         self.active_crosshair_slot = Some(ch.hovered_slot);
 
         let pane_h = layout.panes[ch.hovered_slot].height;
         let cy = snap_physical(ch.cursor_y_local, dpr);
-        let target = &self.panes[ch.hovered_slot];
+        let target = &mut self.panes[ch.hovered_slot];
         window.set_motion_scalar(target.crosshair_h, PropertyKind::TranslateY, cy);
-        window.set_motion_scalar(target.crosshair_h, PropertyKind::Opacity, 1.0);
+        if !was_visible || slot_switched {
+            window.set_motion_scalar(target.crosshair_h, PropertyKind::Opacity, 1.0);
+        }
 
         let hy = snap_clamped_physical(
             ch.cursor_y_local - PILL_HEIGHT * 0.5,
             (pane_h - PILL_HEIGHT).max(0.0),
             dpr,
         );
-        window.set_text(target.hover_y_text, ch.y_label.clone());
+        set_fixed_width_text(
+            window,
+            target.hover_y_text,
+            &mut target.hover_y_measured,
+            ch.y_label.clone(),
+        );
         window.set_motion_scalar(target.hover_y_pill, PropertyKind::TranslateY, hy);
-        window.set_motion_scalar(target.hover_y_pill, PropertyKind::Opacity, 1.0);
+        if !was_visible || slot_switched {
+            window.set_motion_scalar(target.hover_y_pill, PropertyKind::Opacity, 1.0);
+        }
 
         let hx = snap_clamped_physical(
             ch.snapped_x - HOVER_X_PILL_WIDTH * 0.5,
             (plot_w - HOVER_X_PILL_WIDTH).max(0.0),
             dpr,
         );
-        window.set_text(self.hover_x_text, ch.x_label.clone());
-        window.set_motion_scalar(self.hover_x_pill, PropertyKind::TranslateX, hx);
-        window.set_motion_scalar(self.hover_x_pill, PropertyKind::Opacity, 1.0);
+        if !was_visible || self.last_hover_x_label != ch.x_label {
+            self.last_hover_x_label = ch.x_label.clone();
+            set_fixed_width_text(
+                window,
+                self.hover_x_text,
+                &mut self.hover_x_measured,
+                ch.x_label.clone(),
+            );
+        }
+        if !was_visible || self.last_hover_x_hx != hx {
+            self.last_hover_x_hx = hx;
+            window.set_motion_scalar(self.hover_x_pill, PropertyKind::TranslateX, hx);
+        }
+        if !was_visible {
+            window.set_motion_scalar(self.hover_x_pill, PropertyKind::Opacity, 1.0);
+            self.crosshair_visible = true;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1732,7 +1788,7 @@ impl PersistentChartOverlay {
                 p.text_primary,
             ];
             for i in 0..7 {
-                window.set_text(ohlcv_nodes[i], texts[i].clone());
+                set_tabular_text(window, ohlcv_nodes[i], texts[i].clone());
                 set_cached_text_color(window, ohlcv_nodes[i], &mut ohlcv_colors[i], colors[i]);
             }
 
@@ -1749,7 +1805,7 @@ impl PersistentChartOverlay {
                         format_smolstr!("MA{} --", s.period)
                     };
                     let n = overlay_nodes[ov_used];
-                    window.set_text(n, label);
+                    set_tabular_text(window, n, label);
                     set_cached_text_color(
                         window,
                         n,
@@ -1771,7 +1827,7 @@ impl PersistentChartOverlay {
                         format_smolstr!("EMA{} --", s.period)
                     };
                     let n = overlay_nodes[ov_used];
-                    window.set_text(n, label);
+                    set_tabular_text(window, n, label);
                     set_cached_text_color(
                         window,
                         n,
@@ -2004,10 +2060,12 @@ fn sync_countdown_node(
 ) {
     match countdown {
         Some(text) => {
-            window.set_text(node, SmolStr::new(text));
             if !*visible {
                 *visible = true;
                 let _ = window.set_layout_style(node, LayoutStyle::default().width_percent(1.0));
+                window.set_text(node, SmolStr::new(text));
+            } else {
+                let _ = window.set_text_paint_only(node, SmolStr::new(text));
             }
         }
         None => {
@@ -2019,6 +2077,37 @@ fn sync_countdown_node(
                 );
             }
         }
+    }
+}
+
+#[inline]
+fn same_tabular_text_width(a: &str, b: &str) -> bool {
+    !a.is_empty()
+        && a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .all(|(ba, bb)| ba == bb || (ba.is_ascii_digit() && bb.is_ascii_digit()))
+}
+
+#[inline]
+fn set_tabular_text(window: &mut Window, node: NodeId, text: SmolStr) {
+    if window
+        .text(node)
+        .is_some_and(|prev| same_tabular_text_width(prev, text.as_str()))
+    {
+        let _ = window.set_text_paint_only(node, text);
+    } else {
+        window.set_text(node, text);
+    }
+}
+
+#[inline]
+fn set_fixed_width_text(window: &mut Window, node: NodeId, measured: &mut bool, text: SmolStr) {
+    if !*measured && !text.is_empty() {
+        *measured = true;
+        window.set_text(node, text);
+    } else {
+        let _ = window.set_text_paint_only(node, text);
     }
 }
 
@@ -2058,7 +2147,7 @@ fn set_sub_token(
     text: SmolStr,
     color: Color,
 ) {
-    window.set_text(node, text);
+    set_tabular_text(window, node, text);
     set_cached_text_color(window, node, cached_color, color);
 }
 
@@ -2076,6 +2165,64 @@ fn compact_numeric_style(theme: &Theme, color: Color) -> TextStyle {
     ts
 }
 
+fn sync_sub_badges(
+    window: &mut Window,
+    theme: &Theme,
+    badges_dom: &mut PaneBadgeDom,
+    sub_value_badges: &[PaneValueBadge],
+    pane_h: f32,
+    occupied_spans: &mut [(f32, f32); MAX_INDICATOR_LINES],
+) -> usize {
+    let PaneBadgeDom::Sub { badges } = badges_dom else {
+        return 0;
+    };
+    let used = sub_value_badges.len().min(MAX_INDICATOR_LINES);
+    let max_ty = (pane_h - SUB_BADGE_HEIGHT).max(0.0);
+    let mut occupied_count = 0usize;
+    for (i, badge) in sub_value_badges.iter().enumerate().take(used) {
+        let dom = &mut badges[i];
+        if dom.bg != Some(badge.bg) {
+            dom.bg = Some(badge.bg);
+            let _ = window.set_visual_style(
+                dom.box_node,
+                VisualStyle::default()
+                    .with_background(badge.bg)
+                    .with_radius(theme.radius.base),
+            );
+        }
+        if dom.fg != Some(badge.fg) {
+            dom.fg = Some(badge.fg);
+            window.set_text_color(dom.text_node, badge.fg);
+        }
+        set_fixed_width_text(
+            window,
+            dom.text_node,
+            &mut dom.measured,
+            badge.label.clone(),
+        );
+        let ty = clamp_f32(badge.y_placed - SUB_BADGE_HEIGHT * 0.5, 0.0, max_ty).round();
+        occupied_spans[occupied_count] = (ty - 1.0, ty + SUB_BADGE_HEIGHT + 1.0);
+        occupied_count += 1;
+        let was_shown = dom.y.is_finite();
+        if !was_shown || dom.y != ty {
+            dom.y = ty;
+            let dy = ty - (i as f32) * SUB_BADGE_SLOT_H;
+            window.set_motion_scalar(dom.box_node, PropertyKind::TranslateY, dy);
+        }
+        if !was_shown {
+            window.set_motion_scalar(dom.box_node, PropertyKind::Opacity, 1.0);
+        }
+    }
+    for dom in badges.iter_mut().skip(used) {
+        if dom.y.is_finite() {
+            dom.y = f32::NAN;
+            window.set_motion_scalar(dom.box_node, PropertyKind::Opacity, 0.0);
+            let _ = window.set_text_paint_only(dom.text_node, "");
+        }
+    }
+    occupied_count
+}
+
 fn sync_main_last_price_badge(
     window: &mut Window,
     theme: &Theme,
@@ -2090,6 +2237,7 @@ fn sync_main_last_price_badge(
         last_price_y,
         last_price_bg,
         last_price_text,
+        last_price_measured,
         countdown_text,
         countdown_visible,
     } = badges
@@ -2108,7 +2256,12 @@ fn sync_main_last_price_badge(
                     .with_radius(theme.radius.base),
             );
         }
-        window.set_text(*last_price_text, marker.label.clone());
+        set_fixed_width_text(
+            window,
+            *last_price_text,
+            last_price_measured,
+            marker.label.clone(),
+        );
         sync_countdown_node(window, *countdown_text, countdown_visible, countdown);
         if !*last_price_shown {
             *last_price_shown = true;
@@ -2142,19 +2295,22 @@ fn sync_main_last_price_badge(
     }
 }
 
-fn sync_main_y_tick_occlusion(
+fn sync_y_tick_occlusion(
     window: &mut Window,
     y_tick_nodes: &[NodeId; PANE_Y_TICK_POOL],
     y_tick_y: &[f32; PANE_Y_TICK_POOL],
     y_tick_occluded: &mut [bool; PANE_Y_TICK_POOL],
-    occ_span: Option<(f32, f32)>,
+    occ_spans: &[(f32, f32)],
 ) {
     for i in 0..PANE_Y_TICK_POOL {
         let ty = y_tick_y[i];
         if !ty.is_finite() {
             continue;
         }
-        let occ = occ_span.is_some_and(|(b_top, b_bot)| ty < b_bot && (ty + 15.0) > b_top);
+        let tick_bot = ty + 15.0;
+        let occ = occ_spans
+            .iter()
+            .any(|&(b_top, b_bot)| ty < b_bot && tick_bot > b_top);
         if y_tick_occluded[i] != occ {
             y_tick_occluded[i] = occ;
             window.set_motion_scalar(

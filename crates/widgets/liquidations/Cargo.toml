@@ -10,7 +10,6 @@ ahash.workspace = true
 arc-swap.workspace = true
 audio.workspace = true
 data_core.workspace = true
-futures.workspace = true
 i18n.workspace = true
 log.workspace = true
 market_model.workspace = true

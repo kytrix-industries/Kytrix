@@ -19,6 +19,7 @@ use ui::{
         pane::{PaneFooter, PaneToolbar},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
         select::{Select, SelectOption},
+        virtual_list::KeyedSlotPool,
     },
     finance::mode_glyph::{MarketModeGlyph, MarketModeGlyphHandle, MarketModeGlyphKind},
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
@@ -150,6 +151,10 @@ struct RowSlotDom {
     last_h: f32,
     last_bar_x: f32,
     last_bar_w: f32,
+    last_flash_x: f32,
+    last_flash_w: f32,
+    last_translate_y: f32,
+    last_a11y_index: Option<usize>,
 }
 
 struct StreamPool {
@@ -163,6 +168,7 @@ struct StreamPool {
     scrollbar: OverlayScrollbarHandle,
     row_h_cell: Rc<Cell<f32>>,
     rows: Vec<RowSlotDom>,
+    keyed: KeyedSlotPool<u64>,
     visible_count: usize,
     last_rect: LogicalRect,
     last_logical_row_h: f32,
@@ -222,6 +228,7 @@ pub struct MarketTradesView {
     last_agg_text: SmolStr,
     last_buy_pct_text: SmolStr,
     last_sell_pct_text: SmolStr,
+    last_ratio_tenths: Option<(i32, i32)>,
     last_pressure_rect: LogicalRect,
     pressure_initialized: bool,
     pressure_buy_w: f32,
@@ -640,6 +647,7 @@ impl MarketTradesView {
             last_agg_text: agg_text,
             last_buy_pct_text: SmolStr::new_static("50.0%"),
             last_sell_pct_text: SmolStr::new_static("50.0%"),
+            last_ratio_tenths: None,
             last_pressure_rect: LogicalRect::ZERO,
             pressure_initialized: false,
             pressure_buy_w: 0.0,
@@ -714,14 +722,20 @@ impl MarketTradesView {
         &self.pool(lane).scrollbar
     }
 
+    fn bound_row(&self, lane: StreamLane, slot: usize) -> Option<&RowSlotDom> {
+        let pool = self.pool(lane);
+        if let Some(binding) = pool.keyed.bindings().get(slot) {
+            return pool.rows.get(binding.slot);
+        }
+        pool.rows.get(slot)
+    }
+
     pub fn lane_row_cells(
         &self,
         lane: StreamLane,
         slot: usize,
     ) -> Option<(NodeId, NodeId, NodeId)> {
-        self.pool(lane)
-            .rows
-            .get(slot)
+        self.bound_row(lane, slot)
             .map(|r| (r.price_node, r.amount_node, r.time_node))
     }
 
@@ -730,15 +744,15 @@ impl MarketTradesView {
     }
 
     pub fn lane_flash_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
-        self.pool(lane).rows.get(slot).map(|r| r.flash_bar)
+        self.bound_row(lane, slot).map(|r| r.flash_bar)
     }
 
     pub fn lane_volume_bar_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
-        self.pool(lane).rows.get(slot).map(|r| r.volume_bar)
+        self.bound_row(lane, slot).map(|r| r.volume_bar)
     }
 
     pub fn lane_whale_accent_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
-        self.pool(lane).rows.get(slot).map(|r| r.whale_accent)
+        self.bound_row(lane, slot).map(|r| r.whale_accent)
     }
 
     pub const fn mode_segmented_node(&self) -> NodeId {
@@ -1119,6 +1133,7 @@ impl MarketTradesView {
         restyle_stream_pool(ui.window, &theme, &mut self.primary, row_h);
         restyle_stream_pool(ui.window, &theme, &mut self.split_buy, row_h);
         restyle_stream_pool(ui.window, &theme, &mut self.split_sell, row_h);
+        self.last_ratio_tenths = None;
         self.sync_header(ui.window, &theme, lang, meta, true);
         ui.window.set_text_content_paint_only(
             self.buy_pct_node,
@@ -1235,37 +1250,50 @@ impl MarketTradesView {
         sell_ratio: f32,
         snap: bool,
     ) {
-        let buy_text = format_ratio_percent(buy_ratio);
-        let sell_text = format_ratio_percent(sell_ratio);
-        let text_changed =
-            self.last_buy_pct_text != buy_text || self.last_sell_pct_text != sell_text;
-        if self.last_buy_pct_text != buy_text {
-            self.last_buy_pct_text = buy_text.clone();
-            window.set_text_content_paint_only(
-                self.buy_pct_node,
-                TextContent::styled(
-                    buy_text.clone(),
-                    pressure_text_style(theme, theme.market_color(true), TextAlign::Start),
-                ),
-            );
-        }
-        if self.last_sell_pct_text != sell_text {
-            self.last_sell_pct_text = sell_text.clone();
-            window.set_text_content_paint_only(
-                self.sell_pct_node,
-                TextContent::styled(
-                    sell_text.clone(),
-                    pressure_text_style(theme, theme.market_color(false), TextAlign::End),
-                ),
-            );
-        }
-        if text_changed {
-            window.set_a11y(
-                self.pressure_bar,
-                accesskit::Role::Meter,
-                lang.text("widget.market_trades.taker_pressure"),
-                Some(format_smolstr!("{buy_text} / {sell_text}")),
-            );
+        let buy_tenths = if buy_ratio.is_finite() {
+            (buy_ratio.clamp(0.0, 1.0) * 1000.0).round() as i32
+        } else {
+            500
+        };
+        let sell_tenths = if sell_ratio.is_finite() {
+            (sell_ratio.clamp(0.0, 1.0) * 1000.0).round() as i32
+        } else {
+            500
+        };
+        if self.last_ratio_tenths != Some((buy_tenths, sell_tenths)) {
+            self.last_ratio_tenths = Some((buy_tenths, sell_tenths));
+            let buy_text = format_ratio_percent(buy_ratio);
+            let sell_text = format_ratio_percent(sell_ratio);
+            let text_changed =
+                self.last_buy_pct_text != buy_text || self.last_sell_pct_text != sell_text;
+            if self.last_buy_pct_text != buy_text {
+                self.last_buy_pct_text = buy_text.clone();
+                window.set_text_content_paint_only(
+                    self.buy_pct_node,
+                    TextContent::styled(
+                        buy_text.clone(),
+                        pressure_text_style(theme, theme.market_color(true), TextAlign::Start),
+                    ),
+                );
+            }
+            if self.last_sell_pct_text != sell_text {
+                self.last_sell_pct_text = sell_text.clone();
+                window.set_text_content_paint_only(
+                    self.sell_pct_node,
+                    TextContent::styled(
+                        sell_text.clone(),
+                        pressure_text_style(theme, theme.market_color(false), TextAlign::End),
+                    ),
+                );
+            }
+            if text_changed && window.is_a11y_active() {
+                window.set_a11y(
+                    self.pressure_bar,
+                    accesskit::Role::Meter,
+                    lang.text("widget.market_trades.taker_pressure"),
+                    Some(format_smolstr!("{buy_text} / {sell_text}")),
+                );
+            }
         }
 
         let track_rect = window.node_screen_rect(self.pressure_track);
@@ -1579,6 +1607,7 @@ fn mount_stream_pool(
         scrollbar,
         row_h_cell,
         rows: Vec::with_capacity(32),
+        keyed: KeyedSlotPool::with_capacity(0),
         visible_count: 0,
         last_rect: LogicalRect::ZERO,
         last_logical_row_h: logical_row_height(&ui.theme),
@@ -1763,6 +1792,7 @@ fn ensure_pool_capacity(
     let row_lay = data_row_layout(row_h, pool.split_mode);
 
     while pool.rows.len() < required {
+        let slot_idx = pool.rows.len();
         let volume_bar = mount_motion_quad(ui, pool.bars_layer, bar_vis.clone());
         let flash_bar = mount_motion_quad(ui, pool.bars_layer, flash_vis.clone());
         let whale_accent = mount_motion_quad(ui, pool.bars_layer, whale_vis.clone());
@@ -1773,6 +1803,12 @@ fn ensure_pool_capacity(
             VisualStyle::default().with_opacity(0.0),
         );
         ui.window.set_pointer_transparent(row_node, true);
+        ui.set_a11y(
+            row_node,
+            accesskit::Role::Row,
+            format_smolstr!("row {slot_idx}"),
+            None,
+        );
         ui.set_a11y_hidden(row_node, true);
 
         let price_node = ui.mount_text_styled(
@@ -1831,8 +1867,13 @@ fn ensure_pool_capacity(
             last_h: 0.0,
             last_bar_x: 0.0,
             last_bar_w: 0.0,
+            last_flash_x: 0.0,
+            last_flash_w: 0.0,
+            last_translate_y: 0.0,
+            last_a11y_index: Some(slot_idx),
         });
     }
+    pool.keyed.ensure_capacity(pool.rows.len());
 }
 
 struct PoolSyncContext<'a> {
@@ -1896,9 +1937,19 @@ fn sync_stream_pool(
         }
     }
 
+    pool.keyed
+        .reconcile(pool.visible_scratch.iter().map(|r| r.key));
+    for &vac_slot in pool.keyed.vacated() {
+        deactivate_row_slot(ui.window, &mut pool.rows[vac_slot]);
+    }
+
     pool.prev_keys_scratch.clear();
-    for slot in pool.rows.iter().take(pool.visible_scratch.len()) {
-        pool.prev_keys_scratch.push(slot.bound_key);
+    for binding in pool.keyed.bindings() {
+        pool.prev_keys_scratch.push(if binding.reused {
+            Some(binding.key)
+        } else {
+            None
+        });
     }
 
     flash.reconcile_lane(
@@ -1917,6 +1968,7 @@ fn sync_stream_pool(
     let amount_ts = numeric_text_style(theme, theme.palette.text_primary, TextAlign::End);
     let time_ts = numeric_text_style(theme, theme.palette.text_secondary, TextAlign::End);
     let dim_col = theme.palette.text_dim;
+    let a11y_active = ui.window.is_a11y_active();
 
     let price_places = precision.map(|p| p.price_decimals);
     let qty_places = precision.map(|p| p.qty_decimals);
@@ -1931,18 +1983,51 @@ fn sync_stream_pool(
 
     pool.visible_count = pool.visible_scratch.len();
 
-    for (idx, row) in pool.visible_scratch.iter().enumerate() {
-        let slot = &mut pool.rows[idx];
+    let binding_count = pool.keyed.bindings().len().min(pool.visible_scratch.len());
+    for bind_i in 0..binding_count {
+        let binding = pool.keyed.bindings()[bind_i];
+        let phys_slot = binding.slot;
+        let vis_idx = binding.visible_index;
+        let row = pool.visible_scratch[vis_idx];
         let is_buy = row.side == TradeSide::Buy;
         let is_whale = scale.is_whale(row.qty_f64);
         let volume_ratio = scale.volume_ratio(row.qty_f64);
 
-        if !slot.active {
+        let (vis_y, vis_h) = row_node_vertical_span(
+            ui.window,
+            pool.rows.get(vis_idx).map(|s| s.row_node),
+            slot_rect,
+            eff_row_h,
+            vis_idx,
+        );
+        let (phys_y, _) = row_node_vertical_span(
+            ui.window,
+            pool.rows.get(phys_slot).map(|s| s.row_node),
+            slot_rect,
+            eff_row_h,
+            phys_slot,
+        );
+        let translate_y = if has_rect { vis_y - phys_y } else { 0.0 };
+
+        let slot = &mut pool.rows[phys_slot];
+        let was_inactive = !slot.active;
+        if was_inactive {
             slot.active = true;
             let _ = ui
                 .window
                 .set_visual_style(slot.row_node, VisualStyle::default());
             ui.window.set_a11y_hidden(slot.row_node, false);
+        }
+        if was_inactive || (slot.last_translate_y - translate_y).abs() > 0.05 {
+            if translate_y.abs() <= 0.05 {
+                ui.window
+                    .clear_motion_property(slot.row_node, PropertyKind::TranslateY);
+                slot.last_translate_y = 0.0;
+            } else {
+                ui.window
+                    .set_motion_scalar(slot.row_node, PropertyKind::TranslateY, translate_y);
+                slot.last_translate_y = translate_y;
+            }
         }
 
         let price_dirty = force_styles
@@ -2000,13 +2085,15 @@ fn sync_stream_pool(
             slot.last_compact_time = compact_time;
         }
 
-        if price_dirty || amount_dirty || slot.bound_key != Some(row.key) {
+        let row_a11y_idx = scroll_offset + vis_idx;
+        if a11y_active && slot.last_a11y_index != Some(row_a11y_idx) {
             ui.window.set_a11y(
                 slot.row_node,
                 accesskit::Role::Row,
-                format_smolstr!("row {}", scroll_offset + idx),
+                format_smolstr!("row {row_a11y_idx}"),
                 None,
             );
+            slot.last_a11y_index = Some(row_a11y_idx);
         }
 
         slot.bound_key = Some(row.key);
@@ -2014,10 +2101,8 @@ fn sync_stream_pool(
         slot.last_whale = is_whale;
 
         if has_rect {
-            let (row_y, row_actual_h) =
-                row_node_vertical_span(ui.window, Some(slot.row_node), slot_rect, eff_row_h, idx);
-            let bar_y = row_y + bar_inset;
-            let bar_h = (row_actual_h - bar_inset * 2.0).max(2.0);
+            let bar_y = vis_y + bar_inset;
+            let bar_h = (vis_h - bar_inset * 2.0).max(2.0);
             let target_w = if volume_ratio > 0.002 {
                 (slot_w * volume_ratio.clamp(0.0, 1.0)).max(2.0)
             } else {
@@ -2080,20 +2165,30 @@ fn sync_stream_pool(
                 slot.last_bar_w = target_w;
             }
 
-            ui.window
-                .set_motion_scalar(slot.flash_bar, PropertyKind::RectX, left_edge);
-            ui.window
-                .set_motion_scalar(slot.flash_bar, PropertyKind::RectW, slot_w);
+            if !slot.bar_initialized
+                || (slot.last_flash_x - left_edge).abs() > 0.05
+                || (slot.last_flash_w - slot_w).abs() > 0.05
+            {
+                ui.window
+                    .set_motion_scalar(slot.flash_bar, PropertyKind::RectX, left_edge);
+                ui.window
+                    .set_motion_scalar(slot.flash_bar, PropertyKind::RectW, slot_w);
+                slot.last_flash_x = left_edge;
+                slot.last_flash_w = slot_w;
+            }
 
             if is_whale {
-                ui.window
-                    .set_motion_scalar(slot.whale_accent, PropertyKind::RectX, left_edge);
-                ui.window.set_motion_scalar(
-                    slot.whale_accent,
-                    PropertyKind::RectW,
-                    WHALE_ACCENT_WIDTH_PX,
-                );
-                if !slot.whale_visible || !slot.bar_initialized {
+                if !slot.whale_visible
+                    || !slot.bar_initialized
+                    || (slot.last_flash_x - left_edge).abs() > 0.05
+                {
+                    ui.window
+                        .set_motion_scalar(slot.whale_accent, PropertyKind::RectX, left_edge);
+                    ui.window.set_motion_scalar(
+                        slot.whale_accent,
+                        PropertyKind::RectW,
+                        WHALE_ACCENT_WIDTH_PX,
+                    );
                     ui.window
                         .set_motion_scalar(slot.whale_accent, PropertyKind::Opacity, 1.0);
                     slot.whale_visible = true;
@@ -2110,7 +2205,7 @@ fn sync_stream_pool(
 
             let action = pool
                 .flash_scratch
-                .get(idx)
+                .get(vis_idx)
                 .copied()
                 .unwrap_or(SlotFlashAction::EnsureOff);
             apply_slot_flash(ui.window, theme, slot, action, force_styles);
@@ -2127,10 +2222,6 @@ fn sync_stream_pool(
             slot.flash_active = false;
             slot.whale_visible = false;
         }
-    }
-
-    for slot in pool.rows.iter_mut().skip(pool.visible_scratch.len()) {
-        deactivate_row_slot(ui.window, slot);
     }
 
     sync_jump_pill(
@@ -2306,7 +2397,9 @@ fn deactivate_row_slot(window: &mut Window, slot: &mut RowSlotDom) {
     slot.flash_active = false;
     slot.whale_visible = false;
     slot.last_bar_w = 0.0;
+    slot.last_translate_y = 0.0;
     let _ = window.set_visual_style(slot.row_node, VisualStyle::default().with_opacity(0.0));
+    window.clear_motion_property(slot.row_node, PropertyKind::TranslateY);
     window.set_a11y_hidden(slot.row_node, true);
     window.set_text_paint_only(slot.price_node, "");
     window.set_text_paint_only(slot.amount_node, "");
@@ -2320,6 +2413,7 @@ fn deactivate_row_slot(window: &mut Window, slot: &mut RowSlotDom) {
 
 fn clear_stream_pool(window: &mut Window, theme: &Theme, pool: &mut StreamPool) {
     pool.visible_count = 0;
+    pool.keyed.clear();
     for slot in &mut pool.rows {
         deactivate_row_slot(window, slot);
     }
@@ -2552,14 +2646,20 @@ fn pool_bar_alignment_stale(window: &Window, pool: &StreamPool, inset: f32) -> b
     if !pool.shown || pool.visible_count == 0 {
         return false;
     }
-    let check = |idx: usize| {
-        let Some(slot) = pool.rows.get(idx) else {
+    let check = |vis_idx: usize| {
+        let Some(binding) = pool.keyed.bindings().get(vis_idx) else {
+            return false;
+        };
+        let Some(slot) = pool.rows.get(binding.slot) else {
             return false;
         };
         if !slot.bar_initialized {
             return false;
         }
-        let r = window.node_screen_rect(slot.row_node);
+        let Some(layout_row) = pool.rows.get(vis_idx) else {
+            return false;
+        };
+        let r = window.node_screen_rect(layout_row.row_node);
         if r.size.height.value() <= 1.0 {
             return false;
         }
@@ -3110,6 +3210,10 @@ impl MarketTradesHoverCard {
         } else {
             None
         }
+    }
+
+    pub const fn is_visible(&self) -> bool {
+        self.handle.is_visible()
     }
 
     pub fn update_labels(&mut self, window: &mut Window, theme: &Theme, labels: HoverCardLabels) {

@@ -302,3 +302,41 @@ proptest! {
         prop_assert!(!sec_text.is_empty());
     }
 }
+
+#[test]
+fn localized_out_of_order_insertion_matches_full_projection_rebuild() {
+    let mut seed = Vec::new();
+    for i in 0..80u64 {
+        seed.push(make_trade(
+            100 + i * 2,
+            "68000.00",
+            "0.250",
+            if i.is_multiple_of(2) {
+                TradeSide::Buy
+            } else {
+                TradeSide::Sell
+            },
+            1_700_000_000_000 + (i as i64) * 100,
+        ));
+    }
+    let ooo_batch = vec![
+        make_trade(245, "68010.00", "0.500", TradeSide::Buy, 1_700_000_007_250),
+        make_trade(239, "68005.00", "0.750", TradeSide::Sell, 1_700_000_006_950),
+    ];
+
+    let mut incremental = TradeEngine::new();
+    incremental.set_projection_config(false, MinNotionalFilter::All);
+    incremental.replace_with_history_and_live(&seed, &[], None);
+    let mut flash = Vec::new();
+    let _ = incremental.ingest_live_batch(&ooo_batch, None, &mut flash);
+
+    let mut rebuilt = TradeEngine::new();
+    rebuilt.set_projection_config(false, MinNotionalFilter::All);
+    let mut all = seed;
+    all.extend(ooo_batch);
+    rebuilt.replace_with_history_and_live(&all, &[], None);
+
+    assert_eq!(incremental.unified_rows(), rebuilt.unified_rows());
+    assert_eq!(incremental.buy_rows(), rebuilt.buy_rows());
+    assert_eq!(incremental.sell_rows(), rebuilt.sell_rows());
+}

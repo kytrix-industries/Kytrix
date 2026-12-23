@@ -44,6 +44,10 @@ impl DirtyPanes {
         self.0 |= pane.bit();
     }
 
+    pub fn remove(&mut self, pane: PaneId) {
+        self.0 &= !pane.bit();
+    }
+
     pub fn merge(&mut self, other: Self) {
         self.0 |= other.0;
     }

@@ -7,6 +7,7 @@ use crate::{simd_kernels, viewport::PaneYManual};
 
 pub const INITIAL_HISTORY_LIMIT: usize = 300;
 pub const MAX_CANDLES: usize = 20_000;
+pub const EVICT_CHUNK: usize = 512;
 pub const WARM_CANDLE_LIMIT: usize = 500;
 pub const BLOCK_SIZE: usize = 64;
 pub const DEFAULT_STEP_PX: f32 = 10.0;
@@ -84,6 +85,7 @@ pub struct LiveMergeOutcome {
     pub changed: bool,
     pub appended_new_bar: bool,
     pub tail_only: bool,
+    pub evicted_prefix: usize,
     pub price_direction: Option<bool>,
 }
 
@@ -772,6 +774,7 @@ impl CandleStore {
             changed: true,
             appended_new_bar: false,
             tail_only: true,
+            evicted_prefix: 0,
             price_direction: compute_direction(prev_close, last_price),
         })
     }
@@ -807,6 +810,7 @@ impl CandleStore {
                 changed: true,
                 appended_new_bar: false,
                 tail_only: true,
+                evicted_prefix: 0,
                 price_direction: None,
             };
         }
@@ -901,6 +905,7 @@ impl CandleStore {
                 changed: true,
                 appended_new_bar: false,
                 tail_only: true,
+                evicted_prefix: 0,
                 price_direction,
             };
         }
@@ -909,25 +914,19 @@ impl CandleStore {
             self.active_ticker = None;
             let prev_close = self.close[last_idx];
             let price_direction = compute_direction(prev_close, pt.close);
-            if len < MAX_CANDLES {
-                self.push_tail_point(pt);
-                self.version = self.version.wrapping_add(1);
-                return LiveMergeOutcome {
-                    changed: true,
-                    appended_new_bar: true,
-                    tail_only: true,
-                    price_direction,
-                };
-            }
             self.push_tail_point(pt);
-            self.trim_oldest_if_needed();
-            self.rebuild_blocks();
-            self.ln_valid = false;
+            let evicted_prefix = if self.timestamps.len() >= MAX_CANDLES + EVICT_CHUNK {
+                self.evict_aligned_prefix(EVICT_CHUNK);
+                EVICT_CHUNK
+            } else {
+                0
+            };
             self.version = self.version.wrapping_add(1);
             return LiveMergeOutcome {
                 changed: true,
                 appended_new_bar: true,
-                tail_only: false,
+                tail_only: true,
+                evicted_prefix,
                 price_direction,
             };
         }
@@ -989,6 +988,7 @@ impl CandleStore {
             changed: true,
             appended_new_bar: false,
             tail_only: false,
+            evicted_prefix: 0,
             price_direction,
         }
     }
@@ -1085,6 +1085,35 @@ impl CandleStore {
             self.low.push(pt.low);
             self.close.push(pt.close);
             self.volume.push(pt.volume);
+        }
+    }
+
+    fn evict_aligned_prefix(&mut self, drop_count: usize) {
+        debug_assert!(drop_count.is_multiple_of(BLOCK_SIZE));
+        if drop_count == 0 || drop_count >= self.timestamps.len() {
+            return;
+        }
+        self.timestamps.drain(0..drop_count);
+        self.open.drain(0..drop_count);
+        self.high.drain(0..drop_count);
+        self.low.drain(0..drop_count);
+        self.close.drain(0..drop_count);
+        self.volume.drain(0..drop_count);
+        let drop_blocks = drop_count / BLOCK_SIZE;
+        if drop_blocks <= self.blocks.len() {
+            self.blocks.drain(0..drop_blocks);
+        } else {
+            self.rebuild_blocks();
+        }
+        if self.ln_valid {
+            self.ln_open.drain(0..drop_count);
+            self.ln_high.drain(0..drop_count);
+            self.ln_low.drain(0..drop_count);
+            self.ln_close.drain(0..drop_count);
+        }
+        if let Some(&earliest) = self.timestamps.first() {
+            self.live_timestamps.retain(|&ts| ts >= earliest);
+            self.closed_timestamps.retain(|&ts| ts >= earliest);
         }
     }
 

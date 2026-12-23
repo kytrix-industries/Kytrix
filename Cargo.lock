@@ -6263,7 +6263,6 @@ dependencies = [
  "audio",
  "criterion",
  "data_core",
- "futures",
  "i18n",
  "i18n_locales",
  "log",
