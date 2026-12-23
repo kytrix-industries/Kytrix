@@ -1,8 +1,4 @@
-use std::{
-    net::Ipv6Addr,
-    rc::Rc,
-    sync::{Arc, mpsc::Sender},
-};
+use std::{net::Ipv6Addr, rc::Rc, sync::Arc};
 
 use config::{
     schema::{AppConfig, NamedProxyConfig, ProxyProtocol, ProxyRoute},
@@ -35,8 +31,9 @@ use ui::{
 use zeroize::Zeroizing;
 
 use super::modal::{
-    ActionQueue, AsyncResult, FocusRegistry, FocusedField, SettingsAction, SettingsContext,
-    SettingsEvent, SubModal, TextFieldSpec, mount_text_field, push_action, strip_html_paragraph,
+    ActionQueue, AsyncResult, AsyncResultSender, FocusRegistry, FocusedField, SettingsAction,
+    SettingsContext, SettingsEvent, SubModal, TextFieldSpec, mount_text_field, push_action,
+    strip_html_paragraph,
 };
 use crate::{
     app::services::{
@@ -258,7 +255,7 @@ pub(super) fn apply_action(
     action: NetworkAction,
     sub_modal: &mut Option<SubModal>,
     ctx: &SettingsContext<'_>,
-    async_tx: &Sender<AsyncResult>,
+    async_tx: &AsyncResultSender,
     events: &mut Vec<SettingsEvent>,
 ) -> Result<(), SmolStr> {
     match action {
@@ -285,7 +282,7 @@ pub(super) fn apply_action(
                         .await
                         .ok()
                         .flatten();
-                    let _ = tx.send(AsyncResult::ProxyPasswordLoaded { name, password });
+                    tx.send(AsyncResult::ProxyPasswordLoaded { name, password });
                 });
             }
             Ok(())
@@ -474,7 +471,7 @@ pub(super) fn apply_action(
                     Ok(())
                 }
                 .await;
-                let _ = tx.send(AsyncResult::ProxySaved {
+                tx.send(AsyncResult::ProxySaved {
                     error: outcome.err(),
                 });
             });
@@ -512,7 +509,7 @@ pub(super) fn apply_action(
                     .await
                     .err()
                     .map(|e| SmolStr::new(e.to_string()));
-                let _ = tx.send(AsyncResult::ProxyDeleted { error: err });
+                tx.send(AsyncResult::ProxyDeleted { error: err });
             });
             Ok(())
         }
@@ -835,6 +832,40 @@ pub(super) fn mount_proxy_routes(
             });
     }
 
+    let mut group_options = Vec::with_capacity(proxy_names.len() + 3);
+    let mut group_routes: Vec<Option<ProxyRoute>> = Vec::with_capacity(proxy_names.len() + 3);
+    group_options.push(SelectOption::new(
+        "inherit",
+        tr.text("settings_ui.proxies.inherit"),
+    ));
+    group_routes.push(None);
+    group_options.push(SelectOption::new(
+        "direct",
+        tr.text("settings_ui.proxies.no_proxy"),
+    ));
+    group_routes.push(Some(ProxyRoute::Direct));
+    group_options.push(SelectOption::new(
+        "system",
+        tr.text("settings_ui.proxies.system_proxy"),
+    ));
+    group_routes.push(Some(ProxyRoute::System));
+    for name in &proxy_names {
+        let mut opt = SelectOption::new(name.clone(), name.clone());
+        if let Some(p) = cfg.network.proxies.get(name) {
+            opt = opt.meta(format_host_port(p.host.as_str(), p.port));
+        }
+        group_options.push(opt);
+        group_routes.push(Some(ProxyRoute::Named { name: name.clone() }));
+    }
+    let group_routes = Arc::new(group_routes);
+    let mixed_placeholder = tr.text("settings_ui.proxies.mixed");
+    let group_template = RouteGroupOptions {
+        proxy_names: &proxy_names,
+        options: &group_options,
+        routes: &group_routes,
+        placeholder: &mixed_placeholder,
+    };
+
     let market_card = SectionCard::new()
         .title(tr.text("settings_ui.proxies.market_participants_section"))
         .mount(ui, parent);
@@ -842,7 +873,7 @@ pub(super) fn mount_proxy_routes(
         if idx > 0 {
             Separator::horizontal().mount(ui, market_card);
         }
-        mount_route_group_row(ui, market_card, cfg, &proxy_names, group, tr, actions);
+        mount_route_group_row(ui, market_card, cfg, &group_template, group, tr, actions);
     }
 
     let kytrix_card = SectionCard::new()
@@ -852,15 +883,22 @@ pub(super) fn mount_proxy_routes(
         if idx > 0 {
             Separator::horizontal().mount(ui, kytrix_card);
         }
-        mount_route_group_row(ui, kytrix_card, cfg, &proxy_names, group, tr, actions);
+        mount_route_group_row(ui, kytrix_card, cfg, &group_template, group, tr, actions);
     }
+}
+
+struct RouteGroupOptions<'a> {
+    proxy_names: &'a [SmolStr],
+    options: &'a [SelectOption],
+    routes: &'a Arc<Vec<Option<ProxyRoute>>>,
+    placeholder: &'a SmolStr,
 }
 
 fn mount_route_group_row(
     ui: &mut UiContext<'_>,
     parent: NodeId,
     cfg: &AppConfig,
-    proxy_names: &[SmolStr],
+    template: &RouteGroupOptions<'_>,
     group: RouteGroupId,
     tr: &i18n::translate::Translate,
     actions: &ActionQueue,
@@ -870,43 +908,20 @@ fn mount_route_group_row(
         .mount(ui, parent);
     let current = resolve_group_route(cfg, group);
 
-    let mut options = Vec::with_capacity(proxy_names.len() + 3);
-    let mut routes: Vec<Option<ProxyRoute>> = Vec::with_capacity(proxy_names.len() + 3);
-    options.push(SelectOption::new(
-        "inherit",
-        tr.text("settings_ui.proxies.inherit"),
-    ));
-    routes.push(None);
-    options.push(SelectOption::new(
-        "direct",
-        tr.text("settings_ui.proxies.no_proxy"),
-    ));
-    routes.push(Some(ProxyRoute::Direct));
-    options.push(SelectOption::new(
-        "system",
-        tr.text("settings_ui.proxies.system_proxy"),
-    ));
-    routes.push(Some(ProxyRoute::System));
-    for name in proxy_names {
-        let mut opt = SelectOption::new(name.clone(), name.clone());
-        if let Some(p) = cfg.network.proxies.get(name) {
-            opt = opt.meta(format_host_port(p.host.as_str(), p.port));
-        }
-        options.push(opt);
-        routes.push(Some(ProxyRoute::Named { name: name.clone() }));
-    }
-
     let selected = match &current {
         GroupRouteDisplay::Inherit => Some(0),
         GroupRouteDisplay::Uniform(ProxyRoute::Direct) => Some(1),
         GroupRouteDisplay::Uniform(ProxyRoute::System) => Some(2),
-        GroupRouteDisplay::Uniform(ProxyRoute::Named { name }) => proxy_names
+        GroupRouteDisplay::Uniform(ProxyRoute::Named { name }) => template
+            .proxy_names
             .iter()
             .position(|n| n == name)
             .map(|pos| pos + 3),
         GroupRouteDisplay::Mixed => None,
     };
-    let placeholder = tr.text("settings_ui.proxies.mixed");
+    let options = template.options.to_vec();
+    let routes = Arc::clone(template.routes);
+    let placeholder = template.placeholder.clone();
     let group_actions = actions.clone();
     if options.len() >= COMBOBOX_THRESHOLD {
         Combobox::new(options, selected)

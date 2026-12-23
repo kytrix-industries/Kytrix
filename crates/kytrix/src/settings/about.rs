@@ -122,6 +122,7 @@ pub(super) struct AboutView {
     alert_banner: AlertBannerHandle,
     check_btn: ButtonHandle,
     notes_wrap: NodeId,
+    last_updater_gen: u64,
     last_phase: UpdaterPhase,
 }
 
@@ -131,6 +132,10 @@ impl AboutView {
     }
 
     pub(super) fn sync(&mut self, window: &mut Window, ctx: &SettingsContext<'_>, theme: &Theme) {
+        if self.last_updater_gen == ctx.updater_gen {
+            return;
+        }
+        self.last_updater_gen = ctx.updater_gen;
         if self.last_phase == *ctx.updater_phase {
             return;
         }
@@ -416,6 +421,7 @@ pub(super) fn mount_about(
         alert_banner,
         check_btn,
         notes_wrap,
+        last_updater_gen: ctx.updater_gen,
         last_phase: ctx.updater_phase.clone(),
     }
 }

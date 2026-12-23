@@ -29,7 +29,10 @@ use market_model::{
 };
 use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
-use tokio::{runtime::Handle, sync::watch, time::MissedTickBehavior};
+use tokio::{
+    runtime::Handle,
+    sync::{Notify, watch},
+};
 use tokio_util::sync::CancellationToken;
 use ui::{
     app::Window,
@@ -116,6 +119,7 @@ struct VenueChipNodes {
     rtt_node: NodeId,
     last_color: Color,
     last_rtt_ms: Option<u32>,
+    last_rtt_len: usize,
 }
 
 struct RightSlotNodes {
@@ -152,11 +156,13 @@ pub struct StatusBar {
     left_width_px: Rc<Cell<f32>>,
     last_viewport_w: f32,
     compact_mode: bool,
+    compact_mode_flag: Arc<AtomicBool>,
     sessions_popover: SessionsPopover,
     connection_center: ConnectionCenter,
     last_popover: ActivePopover,
     active_popover: Rc<Cell<ActivePopover>>,
     sessions_popover_flag: Arc<AtomicBool>,
+    sessions_notify: Arc<Notify>,
     connections_popover_flag: Arc<AtomicBool>,
     clock: Arc<dyn Fn() -> Timestamp + Send + Sync>,
     market_ws_rx: watch::Receiver<Arc<[WsConnectionMetrics]>>,
@@ -316,7 +322,9 @@ impl StatusBar {
 
         let cancel = CancellationToken::new();
         let sessions_popover_flag = Arc::new(AtomicBool::new(false));
+        let sessions_notify = Arc::new(Notify::new());
         let connections_popover_flag = Arc::new(AtomicBool::new(false));
+        let compact_mode_flag = Arc::new(AtomicBool::new(false));
         let telemetry_dirty = Arc::new(AtomicBool::new(true));
 
         let market_calendar_rx = market_calendar.subscribe();
@@ -333,6 +341,7 @@ impl StatusBar {
         let sess_cancel = cancel.clone();
         let sess_clock = Arc::clone(&clock);
         let sess_open = Arc::clone(&sessions_popover_flag);
+        let sess_notify = Arc::clone(&sessions_notify);
         let sess_disp = dispatcher.clone();
         let bg_next_ts = Arc::clone(&next_pinned_transition_sec);
         let mut cal_rx = market_calendar.subscribe();
@@ -344,12 +353,27 @@ impl StatusBar {
         runtime.spawn(async move {
             let mut cal_open = true;
             let mut pin_open = true;
-            let mut ticker = tokio::time::interval(Duration::from_secs(1));
-            ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            ticker.tick().await;
             loop {
+                let is_open = sess_open.load(Ordering::Relaxed);
+                let sleep_duration = if is_open {
+                    let now = sess_clock();
+                    let subsec_ns = now.subsec_nanosecond().clamp(0, 999_999_999) as u64;
+                    let remain_ns = 1_000_000_000u64.saturating_sub(subsec_ns).max(10_000_000);
+                    Some(Duration::from_nanos(remain_ns))
+                } else {
+                    let next_ts = bg_next_ts.load(Ordering::Relaxed);
+                    if next_ts == i64::MAX {
+                        None
+                    } else {
+                        let now_sec = sess_clock().as_second();
+                        let delta_s = next_ts.saturating_sub(now_sec).clamp(1, 3600) as u64;
+                        Some(Duration::from_secs(delta_s))
+                    }
+                };
+
                 tokio::select! {
                     () = sess_cancel.cancelled() => break,
+                    () = sess_notify.notified() => {}
                     res = cal_rx.changed(), if cal_open => {
                         if res.is_ok() {
                             bg_cal = cal_rx.borrow_and_update().clone();
@@ -378,7 +402,12 @@ impl StatusBar {
                             pin_open = false;
                         }
                     }
-                    _ = ticker.tick() => {
+                    () = async {
+                        match sleep_duration {
+                            Some(dur) => tokio::time::sleep(dur).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
                         let now = sess_clock();
                         let now_sec = now.as_second();
                         if now_sec == last_bg_sec {
@@ -406,10 +435,17 @@ impl StatusBar {
         let ws_cancel = cancel.clone();
         let dirty_flag = Arc::clone(&telemetry_dirty);
         let conn_open = Arc::clone(&connections_popover_flag);
+        let compact_flag = Arc::clone(&compact_mode_flag);
         let mut m_rx = market_ws_rx.clone();
         let mut k_rx = kytrix_ws_rx.clone();
         let mut v_rx = venue_states_rx.clone();
         let mut n_rx = network_rx.clone();
+        let mut bg_venue_states = v_rx.borrow_and_update().clone();
+        let init_ws = m_rx.borrow_and_update().clone();
+        let mut last_bg_venues = aggregate_bar_venues(bg_venue_states.as_ref(), init_ws.as_ref());
+        let mut stale_while_compact = false;
+        let _ = k_rx.borrow_and_update();
+        let _ = n_rx.borrow_and_update();
         runtime.spawn(async move {
             let mut market_open = true;
             let mut kytrix_open = true;
@@ -421,13 +457,34 @@ impl StatusBar {
                     res = m_rx.changed(), if market_open => {
                         if res.is_ok() {
                             dirty_flag.store(true, Ordering::Release);
-                            dispatcher.wake();
+                            let ws = m_rx.borrow_and_update().clone();
+                            if conn_open.load(Ordering::Relaxed) {
+                                last_bg_venues = aggregate_bar_venues(
+                                    bg_venue_states.as_ref(),
+                                    ws.as_ref(),
+                                );
+                                stale_while_compact = false;
+                                dispatcher.wake();
+                            } else if !compact_flag.load(Ordering::Relaxed) {
+                                let next_venues = aggregate_bar_venues(
+                                    bg_venue_states.as_ref(),
+                                    ws.as_ref(),
+                                );
+                                if stale_while_compact || next_venues != last_bg_venues {
+                                    last_bg_venues = next_venues;
+                                    stale_while_compact = false;
+                                    dispatcher.wake();
+                                }
+                            } else {
+                                stale_while_compact = true;
+                            }
                         } else {
                             market_open = false;
                         }
                     }
                     res = k_rx.changed(), if kytrix_open => {
                         if res.is_ok() {
+                            let _ = k_rx.borrow_and_update();
                             dirty_flag.store(true, Ordering::Release);
                             if conn_open.load(Ordering::Relaxed) {
                                 dispatcher.wake();
@@ -438,6 +495,10 @@ impl StatusBar {
                     }
                     res = v_rx.changed(), if venue_open => {
                         if res.is_ok() {
+                            bg_venue_states = v_rx.borrow_and_update().clone();
+                            let ws = m_rx.borrow().clone();
+                            last_bg_venues =
+                                aggregate_bar_venues(bg_venue_states.as_ref(), ws.as_ref());
                             dirty_flag.store(true, Ordering::Release);
                             dispatcher.wake();
                         } else {
@@ -446,6 +507,7 @@ impl StatusBar {
                     }
                     res = n_rx.changed(), if network_open => {
                         if res.is_ok() {
+                            let _ = n_rx.borrow_and_update();
                             dirty_flag.store(true, Ordering::Release);
                             if conn_open.load(Ordering::Relaxed) {
                                 dispatcher.wake();
@@ -474,11 +536,13 @@ impl StatusBar {
             left_width_px,
             last_viewport_w,
             compact_mode: false,
+            compact_mode_flag,
             sessions_popover: SessionsPopover::new(),
             connection_center: ConnectionCenter::new(),
             last_popover: ActivePopover::None,
             active_popover,
             sessions_popover_flag,
+            sessions_notify,
             connections_popover_flag,
             clock,
             market_ws_rx,
@@ -570,8 +634,12 @@ impl StatusBar {
 
         let current_popover = self.active_popover.get();
         let sessions_open = current_popover == ActivePopover::Sessions;
-        self.sessions_popover_flag
-            .store(sessions_open, Ordering::Relaxed);
+        let prev_sessions_open = self
+            .sessions_popover_flag
+            .swap(sessions_open, Ordering::Relaxed);
+        if prev_sessions_open != sessions_open {
+            self.sessions_notify.notify_one();
+        }
         self.connections_popover_flag.store(
             current_popover == ActivePopover::Connections,
             Ordering::Relaxed,
@@ -629,9 +697,6 @@ impl StatusBar {
 
         if self.sync_popover(window, theme, current_popover, now, tr) {
             dirty = true;
-        }
-        if dirty {
-            window.mark_scene_dirty();
         }
         dirty
     }
@@ -794,8 +859,10 @@ impl StatusBar {
             (active_ws_count as f32) * CHIP_BUDGET_PX + SUMMARY_AND_DIVIDER_BUDGET_PX;
         if !self.compact_mode && avail_right_w < expanded_needed_w {
             self.compact_mode = true;
+            self.compact_mode_flag.store(true, Ordering::Relaxed);
         } else if self.compact_mode && avail_right_w >= expanded_needed_w + COMPACT_HYSTERESIS_PX {
             self.compact_mode = false;
+            self.compact_mode_flag.store(false, Ordering::Relaxed);
         }
     }
 
@@ -861,7 +928,12 @@ impl StatusBar {
                 }
                 if summary.max_rtt_ms != chip.last_rtt_ms {
                     let rtt_text = format_chip_rtt(summary.max_rtt_ms);
-                    let _ = window.set_text(chip.rtt_node, rtt_text);
+                    if rtt_text.len() == chip.last_rtt_len {
+                        let _ = window.set_text_paint_only(chip.rtt_node, rtt_text);
+                    } else {
+                        chip.last_rtt_len = rtt_text.len();
+                        let _ = window.set_text(chip.rtt_node, rtt_text);
+                    }
                     chip.last_rtt_ms = summary.max_rtt_ms;
                     mutated = true;
                 }
@@ -1171,7 +1243,6 @@ impl StatusBar {
                     && !self.all_markets_scratch.is_empty();
                 let intra_minute_reuse = now_sec > self.last_all_eval_sec
                     && now_sec.div_euclid(60) == self.last_all_eval_sec.div_euclid(60)
-                    && self.last_all_eval_sec.rem_euclid(60) > 0
                     && now_sec < self.next_all_transition_sec
                     && self.last_all_eval_calendar_gen == calendar_gen
                     && !changed_kind
@@ -1317,6 +1388,7 @@ fn mount_venue_ws_chip(
     let tone = venue_chip_health(summary);
     let rtt_color = health_color(tone, &theme);
     let rtt_text = format_chip_rtt(summary.max_rtt_ms);
+    let rtt_len = rtt_text.len();
     let text_style = theme
         .text_style(TextRole::NumericCompact, rtt_color)
         .with_wrap(TextWrap::NoWrap);
@@ -1334,6 +1406,7 @@ fn mount_venue_ws_chip(
         rtt_node,
         last_color: rtt_color,
         last_rtt_ms: summary.max_rtt_ms,
+        last_rtt_len: rtt_len,
     }
 }
 

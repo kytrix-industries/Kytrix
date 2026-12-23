@@ -213,6 +213,7 @@ struct EndpointRowNodes {
     scope_text: SmolStr,
     rtt_node: NodeId,
     last_rtt_ms: Option<u32>,
+    last_rtt_len: usize,
     last_rtt_color: Color,
 }
 
@@ -801,7 +802,12 @@ fn patch_endpoint_row_leaf(
     let ws_color = health_color(ws_health_tone(metric.state, metric.rtt_ms), theme);
     if metric.rtt_ms != row.last_rtt_ms {
         let rtt_text = format_endpoint_rtt(metric.rtt_ms, tr);
-        let _ = window.set_text(row.rtt_node, rtt_text);
+        if rtt_text.len() == row.last_rtt_len {
+            let _ = window.set_text_paint_only(row.rtt_node, rtt_text);
+        } else {
+            row.last_rtt_len = rtt_text.len();
+            let _ = window.set_text(row.rtt_node, rtt_text);
+        }
         row.last_rtt_ms = metric.rtt_ms;
         mutated = true;
     }
@@ -1308,6 +1314,7 @@ fn mount_endpoint_row(
 
     let ws_color = health_color(ws_health_tone(metric.state, metric.rtt_ms), &theme);
     let rtt_text = format_endpoint_rtt(metric.rtt_ms, tr);
+    let rtt_len = rtt_text.len();
     let rtt_style = theme
         .text_style(TextRole::NumericCompact, ws_color)
         .with_wrap(TextWrap::NoWrap);
@@ -1323,6 +1330,7 @@ fn mount_endpoint_row(
         scope_text,
         rtt_node,
         last_rtt_ms: metric.rtt_ms,
+        last_rtt_len: rtt_len,
         last_rtt_color: ws_color,
     }
 }

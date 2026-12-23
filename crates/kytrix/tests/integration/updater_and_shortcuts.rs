@@ -105,7 +105,8 @@ fn updater_lifecycle_and_statusbar_ws_telemetry() {
     assert!(!UpdaterPhase::Idle.has_actionable_update());
     assert!(!UpdaterPhase::Checking.has_actionable_update());
     assert!(!UpdaterPhase::UpToDate.has_actionable_update());
-    assert!(!UpdaterPhase::Installing(manifest.clone()).has_actionable_update());
+    let manifest_arc = Arc::new(manifest.clone());
+    assert!(!UpdaterPhase::Installing(Arc::clone(&manifest_arc)).has_actionable_update());
     assert!(
         !UpdaterPhase::Failed {
             manifest: None,
@@ -115,21 +116,21 @@ fn updater_lifecycle_and_statusbar_ws_telemetry() {
     );
     assert!(
         UpdaterPhase::Failed {
-            manifest: Some(manifest.clone()),
+            manifest: Some(Arc::clone(&manifest_arc)),
             reason: SmolStr::new_static("download failed"),
         }
         .has_actionable_update()
     );
     assert!(
         UpdaterPhase::ReadyToInstall {
-            manifest: manifest.clone(),
+            manifest: Arc::clone(&manifest_arc),
             staged_path: PathBuf::from("staged.bin"),
         }
         .has_actionable_update()
     );
     assert!(
         UpdaterPhase::Downloading {
-            manifest: manifest.clone(),
+            manifest: manifest_arc,
             task_id: DownloadId::new_v4(),
             staged_path: PathBuf::from("staged.bin"),
             percent: Some(10),

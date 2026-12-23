@@ -1,5 +1,6 @@
 use std::{
     cell::RefCell,
+    path::PathBuf,
     rc::Rc,
     sync::{
         Arc,
@@ -27,8 +28,9 @@ use ui::{
         interactive::wire_click_handler,
         surface::Separator,
     },
-    math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalSize, px},
+    math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalSize, clamp_f32, px},
     reactive::{ReactiveRuntime, ScopeId, Signal},
+    runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
     theme::{ControlSize, MarketColorScheme, SurfaceRole, TextRole, Theme},
@@ -77,13 +79,34 @@ pub struct SettingsContext<'a> {
     pub registry: &'a WidgetRegistry,
     pub updater: &'a UpdaterController,
     pub updater_phase: &'a UpdaterPhase,
+    pub updater_gen: u64,
     pub auth_state: &'a AuthSessionState,
+    pub auth_gen: u64,
     pub entitlements: Option<&'a SessionEntitlements>,
+    pub entitlements_gen: u64,
     pub login_error: Option<&'a str>,
     pub downloads: &'a [DownloadTask],
+    pub downloads_gen: u64,
     pub ai_state: &'a AiModelRuntimeState,
+    pub ai_state_gen: u64,
     pub tr: &'a Translate,
     pub viewport: LogicalSize,
+}
+
+#[derive(Clone)]
+pub(super) struct AsyncResultSender {
+    tx: Sender<AsyncResult>,
+    dispatcher: Option<Dispatcher>,
+}
+
+impl AsyncResultSender {
+    pub(super) fn send(&self, result: AsyncResult) {
+        if self.tx.send(result).is_ok()
+            && let Some(disp) = &self.dispatcher
+        {
+            disp.wake();
+        }
+    }
 }
 
 pub(super) type ActionQueue = Rc<RefCell<Vec<SettingsAction>>>;
@@ -165,6 +188,11 @@ pub(super) enum AsyncResult {
     ModelDownloadEnqueued {
         error: Option<SmolStr>,
     },
+    AiDiskScanFinished {
+        generation: u64,
+        dir: PathBuf,
+        statuses: Vec<(&'static str, ai_models::ModelDiskStatus)>,
+    },
     DashboardUrlReady(Result<SmolStr, SmolStr>),
     SignOutCompleted(Result<(), SmolStr>),
 }
@@ -198,46 +226,71 @@ impl SubModal {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct AccountCardKey {
     selected: bool,
-    auth_state: AuthSessionState,
-    entitlements: Option<SessionEntitlements>,
+    auth_gen: u64,
+    entitlements_gen: u64,
     avatar_gen: u64,
 }
 
-#[derive(PartialEq)]
 enum DynamicPageKey {
     TimeZone(config::schema::DataTimeZone),
-    AiTranslation {
-        config: AppConfig,
-        downloads: Vec<DownloadTask>,
-        ai_state: AiModelRuntimeState,
-        rev: u64,
-    },
     ProxyServers {
-        config: AppConfig,
+        config: Arc<AppConfig>,
         rev: u64,
     },
     ProxyRoutes {
-        config: AppConfig,
+        config: Arc<AppConfig>,
         rev: u64,
     },
     MarketSources {
-        config: AppConfig,
+        config: Arc<AppConfig>,
     },
     Account {
-        auth_state: AuthSessionState,
-        entitlements: Option<SessionEntitlements>,
+        auth_gen: u64,
+        entitlements_gen: u64,
         avatar_gen: u64,
         login_error: Option<SmolStr>,
         rev: u64,
     },
 }
 
+impl DynamicPageKey {
+    fn matches(
+        &self,
+        cfg: &Arc<AppConfig>,
+        ctx: &SettingsContext<'_>,
+        avatar_gen: u64,
+        net_rev: u64,
+        acc_rev: u64,
+    ) -> bool {
+        match self {
+            Self::TimeZone(tz) => *tz == cfg.data_time_zone,
+            Self::ProxyServers { config, rev } => Arc::ptr_eq(config, cfg) && *rev == net_rev,
+            Self::ProxyRoutes { config, rev } => Arc::ptr_eq(config, cfg) && *rev == net_rev,
+            Self::MarketSources { config } => Arc::ptr_eq(config, cfg),
+            Self::Account {
+                auth_gen,
+                entitlements_gen,
+                avatar_gen: prev_avatar_gen,
+                login_error,
+                rev,
+            } => {
+                *auth_gen == ctx.auth_gen
+                    && *entitlements_gen == ctx.entitlements_gen
+                    && *prev_avatar_gen == avatar_gen
+                    && login_error.as_deref() == ctx.login_error
+                    && *rev == acc_rev
+            }
+        }
+    }
+}
+
 enum ActivePageView {
     Appearance(appearance::AppearanceView),
     Sound(sound::SoundView),
+    AiTranslation(ai_models::AiModelsView),
     About(about::AboutView),
     Dynamic {
         page: SettingsPageId,
@@ -284,9 +337,10 @@ pub struct SettingsModal {
     open: bool,
     active_page: SettingsPageId,
     search_query: SmolStr,
+    last_filter_key: Option<(SmolStr, Locale)>,
     actions: ActionQueue,
     pending_events: Vec<SettingsEvent>,
-    async_tx: Sender<AsyncResult>,
+    async_tx: AsyncResultSender,
     async_rx: Receiver<AsyncResult>,
     sub_modal: Option<SubModal>,
     ai_state: ai_models::AiModelsState,
@@ -313,14 +367,18 @@ impl Default for SettingsModal {
 
 impl SettingsModal {
     pub fn new() -> Self {
-        let (async_tx, async_rx) = mpsc::channel();
+        let (tx, async_rx) = mpsc::channel();
         Self {
             open: false,
             active_page: SettingsPageId::Appearance,
             search_query: SmolStr::new_static(""),
+            last_filter_key: None,
             actions: Rc::new(RefCell::new(Vec::new())),
             pending_events: Vec::new(),
-            async_tx,
+            async_tx: AsyncResultSender {
+                tx,
+                dispatcher: None,
+            },
             async_rx,
             sub_modal: None,
             ai_state: ai_models::AiModelsState::default(),
@@ -338,6 +396,10 @@ impl SettingsModal {
             rendered_submodal_rev: None,
             shell: None,
         }
+    }
+
+    pub fn set_dispatcher(&mut self, dispatcher: Dispatcher) {
+        self.async_tx.dispatcher = Some(dispatcher);
     }
 
     pub fn is_open(&self) -> bool {
@@ -466,7 +528,9 @@ impl SettingsModal {
                     }
                 }
                 SettingsAction::Ai(act) => {
-                    self.ai_rev = self.ai_rev.wrapping_add(1);
+                    if !matches!(act, ai_models::AiAction::EditModelDir(_)) {
+                        self.ai_rev = self.ai_rev.wrapping_add(1);
+                    }
                     if let Err(message) = ai_models::apply_action(
                         act,
                         &mut self.ai_state,
@@ -560,9 +624,17 @@ impl SettingsModal {
             return;
         }
 
-        self.sync_active_page_with_filter(ctx.tr);
+        let locale = ctx.tr.locale();
+        let filter_unchanged = self
+            .last_filter_key
+            .as_ref()
+            .is_some_and(|(q, loc)| q == &self.search_query && *loc == locale);
+        if !filter_unchanged {
+            self.sync_active_page_with_filter(ctx.tr);
+            self.last_filter_key = Some((self.search_query.clone(), locale));
+        }
         let cfg = ctx.services.config.current();
-        let next_shell_key = (theme.config.market_scheme, ctx.tr.locale());
+        let next_shell_key = (theme.config.market_scheme, locale);
         let need_shell = self
             .shell
             .as_ref()
@@ -585,6 +657,12 @@ impl SettingsModal {
             self.shell = Some(shell);
         }
 
+        let next_acc_key = AccountCardKey {
+            selected: self.active_page == SettingsPageId::Account,
+            auth_gen: ctx.auth_gen,
+            entitlements_gen: ctx.entitlements_gen,
+            avatar_gen: avatar.avatar_gen(),
+        };
         let (
             vp_sig,
             page_sig,
@@ -597,13 +675,7 @@ impl SettingsModal {
             need_account_card,
         ) = {
             let sh = self.shell.as_ref().expect("live settings shell");
-            let next_acc_key = AccountCardKey {
-                selected: self.active_page == SettingsPageId::Account,
-                auth_state: ctx.auth_state.clone(),
-                entitlements: ctx.entitlements.cloned(),
-                avatar_gen: avatar.avatar_gen(),
-            };
-            let need_acc = sh.account_card_key.as_ref() != Some(&next_acc_key);
+            let need_acc = sh.account_card_key != Some(next_acc_key);
             (
                 sh.viewport_sig,
                 sh.active_page_sig,
@@ -636,24 +708,11 @@ impl SettingsModal {
             let mut ui = UiContext::new(window, Arc::clone(theme));
             self.mount_account_card(&mut ui, account_card_slot, ctx, avatar);
             if let Some(sh) = self.shell.as_mut() {
-                sh.account_card_key = Some(AccountCardKey {
-                    selected: self.active_page == SettingsPageId::Account,
-                    auth_state: ctx.auth_state.clone(),
-                    entitlements: ctx.entitlements.cloned(),
-                    avatar_gen: avatar.avatar_gen(),
-                });
+                sh.account_card_key = Some(next_acc_key);
             }
         }
 
-        self.sync_active_page_body(
-            window,
-            theme,
-            cfg.as_ref(),
-            ctx,
-            avatar,
-            body_scroll,
-            body_inner,
-        );
+        self.sync_active_page_body(window, theme, &cfg, ctx, avatar, body_scroll, body_inner);
         self.sync_submodal(window, theme, ctx);
     }
 
@@ -987,7 +1046,7 @@ impl SettingsModal {
         &mut self,
         window: &mut Window,
         theme: &Arc<Theme>,
-        cfg: &AppConfig,
+        cfg: &Arc<AppConfig>,
         ctx: &SettingsContext<'_>,
         avatar: &mut AvatarController,
         body_scroll: NodeId,
@@ -1028,6 +1087,47 @@ impl SettingsModal {
                     sh.active_view = Some(ActivePageView::Sound(view));
                 }
             }
+            SettingsPageId::AiTranslation => {
+                if let Some(ActivePageView::AiTranslation(v)) =
+                    self.shell.as_mut().and_then(|s| s.active_view.as_mut())
+                {
+                    v.sync(
+                        window,
+                        theme,
+                        cfg,
+                        &mut self.ai_state,
+                        ctx,
+                        &self.async_tx,
+                        self.ai_rev,
+                    );
+                    return;
+                }
+                reset_body_scroll(window, body_scroll);
+                clear_node_children(window, body_inner);
+                let mut focus = FocusRegistry::new(self.focused_field);
+                let view = {
+                    let mut ui = UiContext::new(window, Arc::clone(theme));
+                    ai_models::mount_ai_models(
+                        &mut ui,
+                        body_inner,
+                        ai_models::AiModelsMount {
+                            cfg,
+                            state: &mut self.ai_state,
+                            ctx,
+                            focus: &mut focus,
+                            actions: &self.actions,
+                            async_tx: &self.async_tx,
+                            ai_rev: self.ai_rev,
+                        },
+                    )
+                };
+                self.focus_nodes
+                    .retain(|(f, n)| *f == FocusedField::Search && window.is_alive(*n));
+                self.focus_nodes.extend(focus.nodes.iter().copied());
+                if let Some(sh) = self.shell.as_mut() {
+                    sh.active_view = Some(ActivePageView::AiTranslation(view));
+                }
+            }
             SettingsPageId::About => {
                 if let Some(ActivePageView::About(v)) =
                     self.shell.as_mut().and_then(|s| s.active_view.as_mut())
@@ -1044,17 +1144,23 @@ impl SettingsModal {
                 }
             }
             other => {
-                let next_key = self.dynamic_page_key(other, cfg, ctx, avatar.avatar_gen());
+                let avatar_gen = avatar.avatar_gen();
                 let same_page_and_key = self
                     .shell
                     .as_ref()
                     .and_then(|s| s.active_view.as_ref())
                     .is_some_and(|v| {
-                        matches!(v, ActivePageView::Dynamic { page, key } if *page == other && *key == next_key)
+                        matches!(
+                            v,
+                            ActivePageView::Dynamic { page, key }
+                                if *page == other
+                                    && key.matches(cfg, ctx, avatar_gen, self.net_rev, self.acc_rev)
+                        )
                     });
                 if same_page_and_key {
                     return;
                 }
+                let next_key = self.dynamic_page_key(other, cfg, ctx, avatar_gen);
                 let page_changed = self
                     .shell
                     .as_ref()
@@ -1070,7 +1176,7 @@ impl SettingsModal {
                     .and_then(|f| self.focus_nodes.iter().find(|(_, n)| *n == f))
                     .map(|(field, _)| *field);
                 clear_node_children(window, body_inner);
-                let mut focus = FocusRegistry::new(self.focused_field);
+                let focus = FocusRegistry::new(self.focused_field);
                 {
                     let mut ui = UiContext::new(window, Arc::clone(theme));
                     match other {
@@ -1080,17 +1186,6 @@ impl SettingsModal {
                                 body_inner,
                                 cfg,
                                 ctx,
-                                &self.actions,
-                            );
-                        }
-                        SettingsPageId::AiTranslation => {
-                            ai_models::mount_ai_models(
-                                &mut ui,
-                                body_inner,
-                                cfg,
-                                &self.ai_state,
-                                ctx,
-                                &mut focus,
                                 &self.actions,
                             );
                         }
@@ -1127,6 +1222,7 @@ impl SettingsModal {
                         }
                         SettingsPageId::Appearance
                         | SettingsPageId::Sound
+                        | SettingsPageId::AiTranslation
                         | SettingsPageId::About => {}
                     }
                 }
@@ -1152,39 +1248,34 @@ impl SettingsModal {
     fn dynamic_page_key(
         &self,
         page: SettingsPageId,
-        cfg: &AppConfig,
+        cfg: &Arc<AppConfig>,
         ctx: &SettingsContext<'_>,
         avatar_gen: u64,
     ) -> DynamicPageKey {
         match page {
             SettingsPageId::TimeZone => DynamicPageKey::TimeZone(cfg.data_time_zone),
-            SettingsPageId::AiTranslation => DynamicPageKey::AiTranslation {
-                config: cfg.clone(),
-                downloads: ctx.downloads.to_vec(),
-                ai_state: ctx.ai_state.clone(),
-                rev: self.ai_rev,
-            },
             SettingsPageId::ProxyServers => DynamicPageKey::ProxyServers {
-                config: cfg.clone(),
+                config: Arc::clone(cfg),
                 rev: self.net_rev,
             },
             SettingsPageId::ProxyRoutes => DynamicPageKey::ProxyRoutes {
-                config: cfg.clone(),
+                config: Arc::clone(cfg),
                 rev: self.net_rev,
             },
             SettingsPageId::MarketSources => DynamicPageKey::MarketSources {
-                config: cfg.clone(),
+                config: Arc::clone(cfg),
             },
             SettingsPageId::Account => DynamicPageKey::Account {
-                auth_state: ctx.auth_state.clone(),
-                entitlements: ctx.entitlements.cloned(),
+                auth_gen: ctx.auth_gen,
+                entitlements_gen: ctx.entitlements_gen,
                 avatar_gen,
                 login_error: ctx.login_error.map(SmolStr::new),
                 rev: self.acc_rev,
             },
-            SettingsPageId::Appearance | SettingsPageId::Sound | SettingsPageId::About => {
-                DynamicPageKey::TimeZone(cfg.data_time_zone)
-            }
+            SettingsPageId::Appearance
+            | SettingsPageId::Sound
+            | SettingsPageId::AiTranslation
+            | SettingsPageId::About => DynamicPageKey::TimeZone(cfg.data_time_zone),
         }
     }
 
@@ -1246,6 +1337,7 @@ impl SettingsModal {
                 AsyncResult::ModelDeleted { model_id, error } => {
                     self.ai_rev = self.ai_rev.wrapping_add(1);
                     self.ai_state.deleting.remove(&model_id);
+                    self.ai_state.scanned_dir = None;
                     if let Some(err) = error {
                         self.ai_state.status_error = Some(err);
                     }
@@ -1255,6 +1347,22 @@ impl SettingsModal {
                     self.ai_rev = self.ai_rev.wrapping_add(1);
                     if let Some(err) = error {
                         self.ai_state.status_error = Some(err);
+                    }
+                }
+                AsyncResult::AiDiskScanFinished {
+                    generation,
+                    dir,
+                    statuses,
+                } => {
+                    if generation == self.ai_state.scan_generation
+                        && self.ai_state.scanned_dir.as_ref() == Some(&dir)
+                    {
+                        self.ai_state.disk_statuses.clear();
+                        for (id, status) in statuses {
+                            self.ai_state.disk_statuses.insert(id, status);
+                        }
+                        self.ai_state.disk_status_rev =
+                            self.ai_state.disk_status_rev.wrapping_add(1);
                     }
                 }
                 AsyncResult::DashboardUrlReady(outcome) => {
@@ -1698,8 +1806,8 @@ fn nav_icon_for(page: SettingsPageId) -> IconName {
 
 fn modal_dimensions(viewport: LogicalSize) -> (f32, f32) {
     (
-        (viewport.width.value() * 0.92).clamp(760.0, 940.0),
-        (viewport.height.value() * 0.86).clamp(440.0, 620.0),
+        clamp_f32(viewport.width.value() * 0.92, 760.0, 940.0),
+        clamp_f32(viewport.height.value() * 0.86, 440.0, 620.0),
     )
 }
 

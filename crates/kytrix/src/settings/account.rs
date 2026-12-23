@@ -1,4 +1,4 @@
-use std::sync::{Arc, mpsc::Sender};
+use std::sync::Arc;
 
 use i18n::translate::Translate;
 use kytrix_model::session::{
@@ -23,8 +23,8 @@ use ui::{
 };
 
 use super::modal::{
-    ActionQueue, AsyncResult, SettingsAction, SettingsContext, SettingsEvent, SubModal,
-    push_action, strip_html_paragraph,
+    ActionQueue, AsyncResult, AsyncResultSender, SettingsAction, SettingsContext, SettingsEvent,
+    SubModal, push_action, strip_html_paragraph,
 };
 use crate::{
     app::avatar::{AvatarController, display_name_or_id},
@@ -138,7 +138,7 @@ pub(super) fn apply_action(
     state: &mut AccountState,
     sub_modal: &mut Option<SubModal>,
     ctx: &SettingsContext<'_>,
-    async_tx: &Sender<AsyncResult>,
+    async_tx: &AsyncResultSender,
     events: &mut Vec<SettingsEvent>,
 ) {
     match action {
@@ -159,7 +159,7 @@ pub(super) fn apply_action(
                     .dashboard_handoff_url()
                     .await
                     .map_err(|err| SmolStr::new(err.to_string()));
-                let _ = tx.send(AsyncResult::DashboardUrlReady(outcome));
+                tx.send(AsyncResult::DashboardUrlReady(outcome));
             });
         }
         AccountAction::RequestSignOut => {
@@ -186,7 +186,7 @@ pub(super) fn apply_action(
                     (Err(err), _) => Err(SmolStr::new(err.to_string())),
                     (Ok(()), Err(err)) => Err(SmolStr::new(err.to_string())),
                 };
-                let _ = tx.send(AsyncResult::SignOutCompleted(result));
+                tx.send(AsyncResult::SignOutCompleted(result));
             });
         }
     }

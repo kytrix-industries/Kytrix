@@ -8,6 +8,7 @@ use semver::Version;
 use smol_str::{SmolStr, format_smolstr};
 use tokio::{runtime::Handle, sync::watch};
 use tokio_util::sync::CancellationToken;
+use ui::runtime::types::Dispatcher;
 
 use crate::updater::install::InstallerBackend;
 
@@ -19,15 +20,16 @@ const RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(900),
 ];
 const MAX_UPDATE_BYTES: usize = 512 * 1024 * 1024;
+const SPEED_EMA_ALPHA: f64 = 0.35;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum UpdaterPhase {
     Idle,
     Checking,
     UpToDate,
-    Available(ReleaseManifest),
+    Available(Arc<ReleaseManifest>),
     Downloading {
-        manifest: ReleaseManifest,
+        manifest: Arc<ReleaseManifest>,
         task_id: DownloadId,
         staged_path: PathBuf,
         percent: Option<u8>,
@@ -36,12 +38,12 @@ pub enum UpdaterPhase {
         pausing: bool,
     },
     ReadyToInstall {
-        manifest: ReleaseManifest,
+        manifest: Arc<ReleaseManifest>,
         staged_path: PathBuf,
     },
-    Installing(ReleaseManifest),
+    Installing(Arc<ReleaseManifest>),
     Failed {
-        manifest: Option<ReleaseManifest>,
+        manifest: Option<Arc<ReleaseManifest>>,
         reason: SmolStr,
     },
 }
@@ -81,6 +83,7 @@ pub struct UpdaterController {
     downloads: Arc<dyn DownloadManager>,
     installer: Arc<dyn InstallerBackend>,
     phase_tx: watch::Sender<UpdaterPhase>,
+    dispatcher: Mutex<Option<Dispatcher>>,
     check_cancel: Mutex<Option<CancellationToken>>,
     shutdown: CancellationToken,
     quit_requested: Arc<std::sync::atomic::AtomicBool>,
@@ -102,10 +105,26 @@ impl UpdaterController {
             downloads,
             installer,
             phase_tx,
+            dispatcher: Mutex::new(None),
             check_cancel: Mutex::new(None),
             shutdown: CancellationToken::new(),
             quit_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
+    }
+
+    pub fn set_dispatcher(&self, dispatcher: Dispatcher) {
+        *self.dispatcher.lock() = Some(dispatcher);
+    }
+
+    fn wake_ui(&self) {
+        if let Some(disp) = self.dispatcher.lock().as_ref() {
+            disp.wake();
+        }
+    }
+
+    fn publish_phase(&self, phase: UpdaterPhase) {
+        let _ = self.phase_tx.send_replace(phase);
+        self.wake_ui();
     }
 
     pub fn current_version(&self) -> &Version {
@@ -150,13 +169,11 @@ impl UpdaterController {
                     .await
                 {
                     Ok(Some(manifest)) => {
-                        let _ = this
-                            .phase_tx
-                            .send_replace(UpdaterPhase::Available(manifest));
+                        this.publish_phase(UpdaterPhase::Available(Arc::new(manifest)));
                         return;
                     }
                     Ok(None) => {
-                        let _ = this.phase_tx.send_replace(UpdaterPhase::UpToDate);
+                        this.publish_phase(UpdaterPhase::UpToDate);
                         return;
                     }
                     Err(_) => {
@@ -179,7 +196,7 @@ impl UpdaterController {
         }
         let cancel = self.shutdown.child_token();
         *self.check_cancel.lock() = Some(cancel.clone());
-        let _ = self.phase_tx.send_replace(UpdaterPhase::Checking);
+        self.publish_phase(UpdaterPhase::Checking);
 
         let this = Arc::clone(self);
         self.runtime.spawn(async move {
@@ -189,16 +206,14 @@ impl UpdaterController {
                 .await
             {
                 Ok(Some(manifest)) => {
-                    let _ = this
-                        .phase_tx
-                        .send_replace(UpdaterPhase::Available(manifest));
+                    this.publish_phase(UpdaterPhase::Available(Arc::new(manifest)));
                 }
                 Ok(None) => {
-                    let _ = this.phase_tx.send_replace(UpdaterPhase::UpToDate);
+                    this.publish_phase(UpdaterPhase::UpToDate);
                 }
                 Err(err) => {
                     if !cancel.is_cancelled() {
-                        let _ = this.phase_tx.send_replace(UpdaterPhase::Failed {
+                        this.publish_phase(UpdaterPhase::Failed {
                             manifest: None,
                             reason: SmolStr::new(err.to_string()),
                         });
@@ -208,9 +223,10 @@ impl UpdaterController {
         });
     }
 
-    pub fn start_download(self: &Arc<Self>, manifest: ReleaseManifest) {
+    pub fn start_download(self: &Arc<Self>, manifest: impl Into<Arc<ReleaseManifest>>) {
+        let manifest = manifest.into();
         let Some(asset) = manifest.asset_for(current_platform_key()).cloned() else {
-            let _ = self.phase_tx.send_replace(UpdaterPhase::Failed {
+            self.publish_phase(UpdaterPhase::Failed {
                 manifest: Some(manifest),
                 reason: SmolStr::new_static("no release asset for this platform"),
             });
@@ -230,8 +246,8 @@ impl UpdaterController {
             expected_sha256: None,
             max_bytes: MAX_UPDATE_BYTES,
         };
-        let _ = self.phase_tx.send_replace(UpdaterPhase::Downloading {
-            manifest: manifest.clone(),
+        self.publish_phase(UpdaterPhase::Downloading {
+            manifest: Arc::clone(&manifest),
             task_id,
             staged_path: staged_path.clone(),
             percent: Some(0),
@@ -243,13 +259,16 @@ impl UpdaterController {
         let this = Arc::clone(self);
         self.runtime.spawn(async move {
             if let Err(err) = this.downloads.enqueue(req).await {
-                let _ = this.phase_tx.send_replace(UpdaterPhase::Failed {
+                this.publish_phase(UpdaterPhase::Failed {
                     manifest: Some(manifest),
                     reason: SmolStr::new(err.to_string()),
                 });
                 return;
             }
             let mut rx = this.downloads.subscribe();
+            let mut smoothed_speed: Option<f64> = None;
+            let mut last_published: Option<(Option<u8>, u32, bool, bool)> =
+                Some((Some(0), 0, false, false));
             loop {
                 let task = rx.borrow().iter().find(|t| t.id == task_id).cloned();
                 if let Some(t) = task {
@@ -259,47 +278,75 @@ impl UpdaterController {
                         .map(|tot| ((t.downloaded_bytes.saturating_mul(100)) / tot).min(100) as u8);
                     match t.status {
                         DownloadStatus::Downloading => {
-                            let _ = this.phase_tx.send_replace(UpdaterPhase::Downloading {
-                                manifest: manifest.clone(),
-                                task_id,
-                                staged_path: staged_path.clone(),
-                                percent,
-                                speed_mb_s: f64::from(t.mb_per_second),
-                                paused: false,
-                                pausing: false,
-                            });
+                            let raw = f64::from(t.mb_per_second);
+                            let clean_raw = if raw.is_finite() && raw > 0.0 {
+                                raw
+                            } else {
+                                0.0
+                            };
+                            let smoothed = match smoothed_speed {
+                                Some(prev) => {
+                                    prev * (1.0 - SPEED_EMA_ALPHA) + clean_raw * SPEED_EMA_ALPHA
+                                }
+                                None => clean_raw,
+                            };
+                            smoothed_speed = Some(smoothed);
+                            let speed_x100 = (smoothed * 100.0).round().max(0.0) as u32;
+                            let next_key = (percent, speed_x100, false, false);
+                            if last_published != Some(next_key) {
+                                last_published = Some(next_key);
+                                this.publish_phase(UpdaterPhase::Downloading {
+                                    manifest: Arc::clone(&manifest),
+                                    task_id,
+                                    staged_path: staged_path.clone(),
+                                    percent,
+                                    speed_mb_s: f64::from(speed_x100) / 100.0,
+                                    paused: false,
+                                    pausing: false,
+                                });
+                            }
                         }
                         DownloadStatus::Pausing => {
-                            let _ = this.phase_tx.send_replace(UpdaterPhase::Downloading {
-                                manifest: manifest.clone(),
-                                task_id,
-                                staged_path: staged_path.clone(),
-                                percent,
-                                speed_mb_s: 0.0,
-                                paused: false,
-                                pausing: true,
-                            });
+                            smoothed_speed = None;
+                            let next_key = (percent, 0, false, true);
+                            if last_published != Some(next_key) {
+                                last_published = Some(next_key);
+                                this.publish_phase(UpdaterPhase::Downloading {
+                                    manifest: Arc::clone(&manifest),
+                                    task_id,
+                                    staged_path: staged_path.clone(),
+                                    percent,
+                                    speed_mb_s: 0.0,
+                                    paused: false,
+                                    pausing: true,
+                                });
+                            }
                         }
                         DownloadStatus::Paused => {
-                            let _ = this.phase_tx.send_replace(UpdaterPhase::Downloading {
-                                manifest: manifest.clone(),
-                                task_id,
-                                staged_path: staged_path.clone(),
-                                percent,
-                                speed_mb_s: 0.0,
-                                paused: true,
-                                pausing: false,
-                            });
+                            smoothed_speed = None;
+                            let next_key = (percent, 0, true, false);
+                            if last_published != Some(next_key) {
+                                last_published = Some(next_key);
+                                this.publish_phase(UpdaterPhase::Downloading {
+                                    manifest: Arc::clone(&manifest),
+                                    task_id,
+                                    staged_path: staged_path.clone(),
+                                    percent,
+                                    speed_mb_s: 0.0,
+                                    paused: true,
+                                    pausing: false,
+                                });
+                            }
                         }
                         DownloadStatus::Completed => {
-                            let _ = this.phase_tx.send_replace(UpdaterPhase::ReadyToInstall {
+                            this.publish_phase(UpdaterPhase::ReadyToInstall {
                                 manifest,
                                 staged_path,
                             });
                             return;
                         }
                         DownloadStatus::Failed(err) => {
-                            let _ = this.phase_tx.send_replace(UpdaterPhase::Failed {
+                            this.publish_phase(UpdaterPhase::Failed {
                                 manifest: Some(manifest),
                                 reason: SmolStr::new(err.to_string()),
                             });
@@ -345,9 +392,7 @@ impl UpdaterController {
                 manifest, task_id, ..
             } => {
                 let downloads = Arc::clone(&self.downloads);
-                let _ = self
-                    .phase_tx
-                    .send_replace(UpdaterPhase::Available(manifest));
+                self.publish_phase(UpdaterPhase::Available(manifest));
                 self.runtime.spawn(async move {
                     let _ = downloads.delete(task_id).await;
                 });
@@ -356,9 +401,7 @@ impl UpdaterController {
                 manifest,
                 staged_path,
             } => {
-                let _ = self
-                    .phase_tx
-                    .send_replace(UpdaterPhase::Available(manifest));
+                self.publish_phase(UpdaterPhase::Available(manifest));
                 self.runtime.spawn_blocking(move || {
                     let _ = std::fs::remove_file(staged_path);
                 });
@@ -367,12 +410,10 @@ impl UpdaterController {
                 manifest: Some(manifest),
                 ..
             } => {
-                let _ = self
-                    .phase_tx
-                    .send_replace(UpdaterPhase::Available(manifest));
+                self.publish_phase(UpdaterPhase::Available(manifest));
             }
             UpdaterPhase::Failed { manifest: None, .. } => {
-                let _ = self.phase_tx.send_replace(UpdaterPhase::Idle);
+                self.publish_phase(UpdaterPhase::Idle);
             }
             _ => {}
         }
@@ -387,15 +428,13 @@ impl UpdaterController {
             return;
         };
         let Some(asset) = manifest.asset_for(current_platform_key()).cloned() else {
-            let _ = self.phase_tx.send_replace(UpdaterPhase::Failed {
+            self.publish_phase(UpdaterPhase::Failed {
                 manifest: Some(manifest),
                 reason: SmolStr::new_static("unsupported platform"),
             });
             return;
         };
-        let _ = self
-            .phase_tx
-            .send_replace(UpdaterPhase::Installing(manifest.clone()));
+        self.publish_phase(UpdaterPhase::Installing(Arc::clone(&manifest)));
         let this = Arc::clone(self);
         let installer = Arc::clone(&self.installer);
         let quit_flag = Arc::clone(&self.quit_requested);
@@ -403,9 +442,10 @@ impl UpdaterController {
             move || match installer.install(&staged_path, asset.format) {
                 Ok(()) => {
                     quit_flag.store(true, std::sync::atomic::Ordering::Release);
+                    this.wake_ui();
                 }
                 Err(err) => {
-                    let _ = this.phase_tx.send_replace(UpdaterPhase::Failed {
+                    this.publish_phase(UpdaterPhase::Failed {
                         manifest: Some(manifest),
                         reason: SmolStr::new(err.to_string()),
                     });

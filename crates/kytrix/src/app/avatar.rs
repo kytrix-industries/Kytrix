@@ -31,6 +31,11 @@ enum ReadyAvatar {
     Failed {
         url: SmolStr,
     },
+    FallbackLoaded {
+        seed: SmolStr,
+        dim: u32,
+        image: Arc<DecodedImage>,
+    },
 }
 
 pub fn display_name_or_id(identity: &AccountIdentity) -> &str {
@@ -191,9 +196,12 @@ type FallbackEntry = (u32, ResourceId, Arc<DecodedImage>);
 pub struct AvatarController {
     remote_images: AHashMap<SmolStr, (ResourceId, Arc<DecodedImage>)>,
     fallback_rasters: AHashMap<SmolStr, SmallVec<[FallbackEntry; 2]>>,
+    fallback_in_flight: AHashSet<(SmolStr, u32)>,
     in_flight: AHashSet<SmolStr>,
     failed_urls: AHashSet<SmolStr>,
     failed_order: VecDeque<SmolStr>,
+    executor: Option<(Handle, Dispatcher)>,
+    placeholder: (ResourceId, Arc<DecodedImage>),
     session_cancel: CancellationToken,
     ready_tx: Sender<ReadyAvatar>,
     ready_rx: Receiver<ReadyAvatar>,
@@ -216,18 +224,35 @@ impl Drop for AvatarController {
 impl AvatarController {
     pub fn new() -> Self {
         let (ready_tx, ready_rx) = mpsc::channel();
+        let placeholder_img = Arc::new(DecodedImage::from_linear_premul_srgba8(
+            1,
+            1,
+            Bytes::from_static(&[38, 38, 46, 220]),
+        ));
         Self {
             remote_images: AHashMap::with_capacity(8),
             fallback_rasters: AHashMap::with_capacity(8),
+            fallback_in_flight: AHashSet::with_capacity(4),
             in_flight: AHashSet::with_capacity(4),
             failed_urls: AHashSet::with_capacity(4),
             failed_order: VecDeque::with_capacity(4),
+            executor: None,
+            placeholder: (
+                ResourceId {
+                    0: AVATAR_RESOURCE_ID_BASE,
+                },
+                placeholder_img,
+            ),
             session_cancel: CancellationToken::new(),
             ready_tx,
             ready_rx,
-            next_id_offset: 0,
+            next_id_offset: 1,
             avatar_gen: 0,
         }
+    }
+
+    pub fn set_executor(&mut self, runtime: Handle, dispatcher: Dispatcher) {
+        self.executor = Some((runtime, dispatcher));
     }
 
     pub const fn avatar_gen(&self) -> u64 {
@@ -242,6 +267,7 @@ impl AvatarController {
         self.session_cancel.cancel();
         self.session_cancel = CancellationToken::new();
         self.in_flight.clear();
+        self.fallback_in_flight.clear();
         self.failed_urls.clear();
         self.failed_order.clear();
         self.remote_images.clear();
@@ -255,6 +281,9 @@ impl AvatarController {
         runtime: &Handle,
         dispatcher: &Dispatcher,
     ) {
+        if self.executor.is_none() {
+            self.executor = Some((runtime.clone(), dispatcher.clone()));
+        }
         let Some(url) = identity.primary_avatar_url() else {
             return;
         };
@@ -332,6 +361,30 @@ impl AvatarController {
                             self.failed_order.push_back(url);
                         }
                     }
+                    self.avatar_gen = self.avatar_gen.wrapping_add(1);
+                    loaded_any = true;
+                }
+                ReadyAvatar::FallbackLoaded { seed, dim, image } => {
+                    self.fallback_in_flight.remove(&(seed.clone(), dim));
+                    let already_cached = self
+                        .fallback_rasters
+                        .get(&seed)
+                        .is_some_and(|entries| entries.iter().any(|(d, _, _)| *d == dim));
+                    if !already_cached {
+                        if self.fallback_rasters.len() >= MAX_L1_CACHE_ENTRIES
+                            && !self.fallback_rasters.contains_key(&seed)
+                            && let Some(evict_key) = self.fallback_rasters.keys().next().cloned()
+                        {
+                            self.fallback_rasters.remove(&evict_key);
+                        }
+                        let id = self.alloc_resource_id();
+                        self.fallback_rasters
+                            .entry(seed)
+                            .or_default()
+                            .push((dim, id, image));
+                        self.avatar_gen = self.avatar_gen.wrapping_add(1);
+                        loaded_any = true;
+                    }
                 }
             }
         }
@@ -344,10 +397,13 @@ impl AvatarController {
         logical_size_px: f32,
         scale: ScaleFactor,
     ) -> (ResourceId, Arc<DecodedImage>) {
-        if let Some(url) = identity.primary_avatar_url()
-            && let Some((id, img)) = self.remote_images.get(url)
-        {
-            return (*id, Arc::clone(img));
+        if let Some(url) = identity.primary_avatar_url() {
+            if let Some((id, img)) = self.remote_images.get(url) {
+                return (*id, Arc::clone(img));
+            }
+            if self.in_flight.contains(url) {
+                return (self.placeholder.0, Arc::clone(&self.placeholder.1));
+            }
         }
 
         let seed = display_name_or_id(identity);
@@ -356,6 +412,48 @@ impl AvatarController {
             && let Some((_, id, img)) = entries.iter().find(|(d, _, _)| *d == dim)
         {
             return (*id, Arc::clone(img));
+        }
+
+        if let Some((runtime, dispatcher)) = &self.executor {
+            let key = (SmolStr::new(seed), dim);
+            if self.fallback_in_flight.insert(key.clone()) {
+                let (seed_key, dim_val) = key;
+                let tx = self.ready_tx.clone();
+                let disp = dispatcher.clone();
+                let cancel = self.session_cancel.child_token();
+                runtime.spawn_blocking(move || {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    let svg = generate_gaze_avatar_svg(seed_key.as_str());
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    let decoded = ParsedSvg::parse(svg.as_bytes())
+                        .and_then(|parsed| parsed.rasterize(dim_val, dim_val))
+                        .unwrap_or_else(|_| {
+                            DecodedImage::from_linear_premul_srgba8(
+                                1,
+                                1,
+                                Bytes::from_static(&[0, 0, 0, 0]),
+                            )
+                        });
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    if tx
+                        .send(ReadyAvatar::FallbackLoaded {
+                            seed: seed_key,
+                            dim: dim_val,
+                            image: Arc::new(decoded),
+                        })
+                        .is_ok()
+                    {
+                        disp.wake();
+                    }
+                });
+            }
+            return (self.placeholder.0, Arc::clone(&self.placeholder.1));
         }
 
         let svg = generate_gaze_avatar_svg(seed);
@@ -381,6 +479,9 @@ impl AvatarController {
     fn alloc_resource_id(&mut self) -> ResourceId {
         let offset = self.next_id_offset;
         self.next_id_offset = self.next_id_offset.wrapping_add(1) & 0x00FF_FFFF;
+        if self.next_id_offset == 0 {
+            self.next_id_offset = 1;
+        }
         ResourceId {
             0: AVATAR_RESOURCE_ID_BASE | offset,
         }

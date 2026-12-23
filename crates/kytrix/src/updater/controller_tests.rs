@@ -2,7 +2,10 @@ use std::{
     collections::BTreeMap,
     fs,
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -171,7 +174,10 @@ fn cancel_ready_to_install_transitions_immediately_and_deletes_staged_file_off_t
     assert!(staged_path.exists());
 
     controller.cancel_download_or_ready();
-    assert_eq!(controller.phase(), UpdaterPhase::Available(manifest));
+    assert_eq!(
+        controller.phase(),
+        UpdaterPhase::Available(Arc::new(manifest))
+    );
 
     let wait_removed = Instant::now() + Duration::from_secs(2);
     while staged_path.exists() && Instant::now() < wait_removed {
@@ -181,5 +187,103 @@ fn cancel_ready_to_install_transitions_immediately_and_deletes_staged_file_off_t
         !staged_path.exists(),
         "cancel_download_or_ready must remove staged installer asynchronously"
     );
+    controller.shutdown();
+}
+
+#[test]
+fn dispatcher_woken_and_speed_smoothed_on_download_progress() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    let downloads = Arc::new(StubDownloadManager::new());
+    let controller = UpdaterController::new(
+        rt.handle().clone(),
+        Version::new(0, 1, 0),
+        Arc::new(NoopReleaseFetcher),
+        Arc::clone(&downloads) as Arc<dyn DownloadManager>,
+        Arc::new(StubInstaller),
+    );
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let disp = ui::runtime::types::Dispatcher::new();
+    disp.attach_waker(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::AcqRel);
+    }));
+    controller.set_dispatcher(disp);
+
+    let mut platforms = BTreeMap::new();
+    platforms.insert(
+        SmolStr::new_static(current_platform_key()),
+        ReleasePlatformAsset {
+            url: Url::parse("https://releases.kytrix.xyz/kytrix-0.2.1.bin").expect("url"),
+            format: ReleaseFormat::Nsis,
+        },
+    );
+    let manifest = Arc::new(ReleaseManifest {
+        version: Version::new(0, 2, 1),
+        notes: BTreeMap::new(),
+        pub_date: None,
+        platforms,
+    });
+
+    controller.start_download(Arc::clone(&manifest));
+    let wait_enqueued = Instant::now() + Duration::from_secs(2);
+    while downloads.tasks().is_empty() && Instant::now() < wait_enqueued {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(wakes.load(Ordering::Acquire) >= 1);
+
+    {
+        let mut guard = downloads.tasks.lock();
+        guard[0].downloaded_bytes = 4;
+        guard[0].total_bytes = Some(16);
+        guard[0].mb_per_second = 10.0;
+    }
+    downloads.publish();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let first_speed = loop {
+        if let UpdaterPhase::Downloading {
+            percent: Some(25),
+            speed_mb_s: sp,
+            ..
+        } = controller.phase()
+        {
+            break sp;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for 25%");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!((first_speed - 10.0).abs() < 0.02);
+
+    let wakes_before = wakes.load(Ordering::Acquire);
+    {
+        let mut guard = downloads.tasks.lock();
+        guard[0].downloaded_bytes = 8;
+        guard[0].mb_per_second = 20.0;
+    }
+    downloads.publish();
+    let deadline2 = Instant::now() + Duration::from_secs(2);
+    let second_speed = loop {
+        if let UpdaterPhase::Downloading {
+            percent: Some(50),
+            speed_mb_s: sp,
+            ..
+        } = controller.phase()
+        {
+            break sp;
+        }
+        assert!(Instant::now() < deadline2, "timed out waiting for 50%");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(
+        second_speed > 10.0 && second_speed < 20.0,
+        "EMA speed smoothing expected intermediate value, got {second_speed}"
+    );
+    assert!(wakes.load(Ordering::Acquire) > wakes_before);
+
+    controller.cancel_download_or_ready();
     controller.shutdown();
 }

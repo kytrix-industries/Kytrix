@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use config::schema::{AppConfig, DataTimeZone, MarketColorScheme};
 use i18n::locale::Locale;
 use smol_str::{SmolStr, format_smolstr};
@@ -112,10 +114,14 @@ pub(super) struct AppearanceView {
     market: SelectHandle,
     reduce_motion: SwitchHandle,
     lang: SelectHandle,
+    last_cfg: Arc<AppConfig>,
 }
 
 impl AppearanceView {
-    pub(super) fn sync(&mut self, window: &mut Window, cfg: &AppConfig, theme: &Theme) {
+    pub(super) fn sync(&mut self, window: &mut Window, cfg: &Arc<AppConfig>, theme: &Theme) {
+        if Arc::ptr_eq(&self.last_cfg, cfg) {
+            return;
+        }
         let scheme_idx = match cfg.market_color_scheme {
             MarketColorScheme::International => 0,
             MarketColorScheme::Asia => 1,
@@ -128,13 +134,14 @@ impl AppearanceView {
         self.reduce_motion
             .set_checked(window, cfg.reduce_motion, theme);
         self.lang.set_selected(window, Some(lang_idx), theme);
+        self.last_cfg = Arc::clone(cfg);
     }
 }
 
 pub(super) fn mount_appearance(
     ui: &mut UiContext<'_>,
     parent: NodeId,
-    cfg: &AppConfig,
+    cfg: &Arc<AppConfig>,
     ctx: &SettingsContext<'_>,
     actions: &ActionQueue,
 ) -> AppearanceView {
@@ -218,6 +225,7 @@ pub(super) fn mount_appearance(
         market,
         reduce_motion,
         lang,
+        last_cfg: Arc::clone(cfg),
     }
 }
 

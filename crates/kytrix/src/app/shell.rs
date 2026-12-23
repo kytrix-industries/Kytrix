@@ -21,6 +21,7 @@ use market_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use ui::{
     app::{LocalLayer, Window},
     controls::{
@@ -134,6 +135,17 @@ pub struct ShellApp {
     downloads_rx: watch::Receiver<Arc<[DownloadTask]>>,
     updater_rx: watch::Receiver<UpdaterPhase>,
     ai_state_rx: watch::Receiver<AiModelRuntimeState>,
+    cached_auth_state: AuthSessionState,
+    auth_gen: u64,
+    cached_entitlements: Option<SessionEntitlements>,
+    entitlements_gen: u64,
+    cached_downloads: Arc<[DownloadTask]>,
+    downloads_gen: u64,
+    cached_updater_phase: UpdaterPhase,
+    updater_gen: u64,
+    cached_ai_state: AiModelRuntimeState,
+    ai_state_gen: u64,
+    watch_cancel: CancellationToken,
     manually_disconnected: VenueMask,
     auto_connect_attempted: VenueMask,
     active_workspace_id: WorkspaceId,
@@ -375,14 +387,18 @@ impl ShellApp {
         let active_workspace_id = manager.active_id().clone();
         let workspace_popover = WorkspacePopover::mount();
         let kytrix_popover = KytrixPopover::new();
-        let settings_modal = SettingsModal::new();
-        let selector_modal = InstrumentSelectorModal::new();
+        let mut settings_modal = SettingsModal::new();
+        settings_modal.set_dispatcher(host.dispatcher.clone());
+        let mut selector_modal = InstrumentSelectorModal::new();
+        selector_modal.set_dispatcher(host.dispatcher.clone());
         let mut credentials_modal = LongbridgeCredentialsModal::new();
         credentials_modal.set_dispatcher(host.dispatcher.clone());
         let mut kalshi_credentials_modal = KalshiCredentialsModal::new();
         kalshi_credentials_modal.set_dispatcher(host.dispatcher.clone());
+        services.updater.set_dispatcher(host.dispatcher.clone());
         let updater_dialog = UpdaterDialog::new();
         let mut avatar_controller = AvatarController::new();
+        avatar_controller.set_executor(services.runtime.clone(), host.dispatcher.clone());
         if let AuthSessionState::SignedIn(id) = services.auth.session_state() {
             avatar_controller.ensure_loaded(
                 &id,
@@ -396,11 +412,102 @@ impl ShellApp {
         let venue_states_rx = services.venue_directory.subscribe_states();
         let venues_cfg_rx = services.config.subscribe_venues();
         let catalog_gen_rx = services.catalog.subscribe_generation();
-        let auth_rx = services.auth.subscribe_session();
-        let entitlements_rx = services.kytrix_data.subscribe_entitlements();
-        let downloads_rx = services.downloads.subscribe();
-        let updater_rx = services.updater.subscribe();
-        let ai_state_rx = services.ai_translator.subscribe();
+        let mut auth_rx = services.auth.subscribe_session();
+        let mut entitlements_rx = services.kytrix_data.subscribe_entitlements();
+        let mut downloads_rx = services.downloads.subscribe();
+        let mut updater_rx = services.updater.subscribe();
+        let mut ai_state_rx = services.ai_translator.subscribe();
+
+        let cached_auth_state = auth_rx.borrow_and_update().clone();
+        let cached_entitlements = entitlements_rx.borrow_and_update().clone();
+        let cached_downloads = downloads_rx.borrow_and_update().clone();
+        let cached_updater_phase = updater_rx.borrow_and_update().clone();
+        let cached_ai_state = ai_state_rx.borrow_and_update().clone();
+
+        let watch_cancel = CancellationToken::new();
+        {
+            let cancel = watch_cancel.clone();
+            let disp = host.dispatcher.clone();
+            let mut w_updater = updater_rx.clone();
+            let mut w_downloads = downloads_rx.clone();
+            let mut w_auth = auth_rx.clone();
+            let mut w_entitlements = entitlements_rx.clone();
+            let mut w_ai_state = ai_state_rx.clone();
+            let mut w_catalog = catalog_gen_rx.clone();
+            let _ = w_updater.borrow_and_update();
+            let _ = w_downloads.borrow_and_update();
+            let _ = w_auth.borrow_and_update();
+            let _ = w_entitlements.borrow_and_update();
+            let _ = w_ai_state.borrow_and_update();
+            let _ = w_catalog.borrow_and_update();
+            services.runtime.spawn(async move {
+                let mut updater_open = true;
+                let mut downloads_open = true;
+                let mut auth_open = true;
+                let mut entitlements_open = true;
+                let mut ai_open = true;
+                let mut catalog_open = true;
+                while updater_open
+                    || downloads_open
+                    || auth_open
+                    || entitlements_open
+                    || ai_open
+                    || catalog_open
+                {
+                    tokio::select! {
+                        () = cancel.cancelled() => break,
+                        res = w_updater.changed(), if updater_open => {
+                            if res.is_ok() {
+                                let _ = w_updater.borrow_and_update();
+                                disp.wake();
+                            } else {
+                                updater_open = false;
+                            }
+                        }
+                        res = w_downloads.changed(), if downloads_open => {
+                            if res.is_ok() {
+                                let _ = w_downloads.borrow_and_update();
+                                disp.wake();
+                            } else {
+                                downloads_open = false;
+                            }
+                        }
+                        res = w_auth.changed(), if auth_open => {
+                            if res.is_ok() {
+                                let _ = w_auth.borrow_and_update();
+                                disp.wake();
+                            } else {
+                                auth_open = false;
+                            }
+                        }
+                        res = w_entitlements.changed(), if entitlements_open => {
+                            if res.is_ok() {
+                                let _ = w_entitlements.borrow_and_update();
+                                disp.wake();
+                            } else {
+                                entitlements_open = false;
+                            }
+                        }
+                        res = w_ai_state.changed(), if ai_open => {
+                            if res.is_ok() {
+                                let _ = w_ai_state.borrow_and_update();
+                                disp.wake();
+                            } else {
+                                ai_open = false;
+                            }
+                        }
+                        res = w_catalog.changed(), if catalog_open => {
+                            if res.is_ok() {
+                                let _ = w_catalog.borrow_and_update();
+                                disp.wake();
+                            } else {
+                                catalog_open = false;
+                            }
+                        }
+                    }
+                }
+            });
+        }
 
         let mut app = Self {
             services,
@@ -437,6 +544,17 @@ impl ShellApp {
             downloads_rx,
             updater_rx,
             ai_state_rx,
+            cached_auth_state,
+            auth_gen: 1,
+            cached_entitlements,
+            entitlements_gen: 1,
+            cached_downloads,
+            downloads_gen: 1,
+            cached_updater_phase,
+            updater_gen: 1,
+            cached_ai_state,
+            ai_state_gen: 1,
+            watch_cancel,
             manually_disconnected: VenueMask::EMPTY,
             auto_connect_attempted: VenueMask::EMPTY,
             active_workspace_id,
@@ -797,6 +915,8 @@ impl ShellApp {
         if self.auth_rx.has_changed().unwrap_or(false) {
             let auth = self.auth_rx.borrow_and_update().clone();
             self.on_auth_state_updated(&auth);
+            self.cached_auth_state = auth;
+            self.auth_gen = self.auth_gen.wrapping_add(1).max(1);
         }
         let _ = self.avatar_controller.poll_ready();
 
@@ -1039,22 +1159,38 @@ impl ShellApp {
             }
         }
 
-        let updater_phase = self.updater_rx.borrow_and_update().clone();
-        let entitlements = self.entitlements_rx.borrow_and_update().clone();
-        let downloads = self.downloads_rx.borrow_and_update().clone();
-        let ai_state = self.ai_state_rx.borrow_and_update().clone();
-        let auth_snapshot_initial = self.auth_rx.borrow().clone();
+        if self.updater_rx.has_changed().unwrap_or(false) {
+            self.cached_updater_phase = self.updater_rx.borrow_and_update().clone();
+            self.updater_gen = self.updater_gen.wrapping_add(1).max(1);
+        }
+        if self.entitlements_rx.has_changed().unwrap_or(false) {
+            self.cached_entitlements = self.entitlements_rx.borrow_and_update().clone();
+            self.entitlements_gen = self.entitlements_gen.wrapping_add(1).max(1);
+        }
+        if self.downloads_rx.has_changed().unwrap_or(false) {
+            self.cached_downloads = self.downloads_rx.borrow_and_update().clone();
+            self.downloads_gen = self.downloads_gen.wrapping_add(1).max(1);
+        }
+        if self.ai_state_rx.has_changed().unwrap_or(false) {
+            self.cached_ai_state = self.ai_state_rx.borrow_and_update().clone();
+            self.ai_state_gen = self.ai_state_gen.wrapping_add(1).max(1);
+        }
 
         let settings_ctx = SettingsContext {
             services: &self.services,
             registry: &self.registry,
             updater: &self.services.updater,
-            updater_phase: &updater_phase,
-            auth_state: &auth_snapshot_initial,
-            entitlements: entitlements.as_ref(),
+            updater_phase: &self.cached_updater_phase,
+            updater_gen: self.updater_gen,
+            auth_state: &self.cached_auth_state,
+            auth_gen: self.auth_gen,
+            entitlements: self.cached_entitlements.as_ref(),
+            entitlements_gen: self.entitlements_gen,
             login_error: self.auth_login.last_error(),
-            downloads: downloads.as_ref(),
-            ai_state: &ai_state,
+            downloads: self.cached_downloads.as_ref(),
+            downloads_gen: self.downloads_gen,
+            ai_state: &self.cached_ai_state,
+            ai_state_gen: self.ai_state_gen,
             tr: &tr,
             viewport: window.viewport(),
         };
@@ -1112,7 +1248,10 @@ impl ShellApp {
                         .push(ShellHostCommand::OpenUrl(url));
                 }
                 BrowserLoginEvent::Succeeded(identity) => {
-                    self.on_auth_state_updated(&AuthSessionState::SignedIn(identity));
+                    let next_auth = AuthSessionState::SignedIn(identity);
+                    self.on_auth_state_updated(&next_auth);
+                    self.cached_auth_state = next_auth;
+                    self.auth_gen = self.auth_gen.wrapping_add(1).max(1);
                 }
                 BrowserLoginEvent::Failed(detail) => {
                     let item = BrowserLoginFlow::failure_toast(&tr, &detail);
@@ -1124,8 +1263,13 @@ impl ShellApp {
         if self.auth_rx.has_changed().unwrap_or(false) {
             let auth = self.auth_rx.borrow_and_update().clone();
             self.on_auth_state_updated(&auth);
+            self.cached_auth_state = auth;
+            self.auth_gen = self.auth_gen.wrapping_add(1).max(1);
         }
-        let auth_state = self.auth_rx.borrow().clone();
+        if self.updater_rx.has_changed().unwrap_or(false) {
+            self.cached_updater_phase = self.updater_rx.borrow_and_update().clone();
+            self.updater_gen = self.updater_gen.wrapping_add(1).max(1);
+        }
 
         for ev in self.credentials_modal.drain_events() {
             match ev {
@@ -1211,7 +1355,7 @@ impl ShellApp {
         let titlebar_state = TitleBarState {
             active_workspace_name: active_ws_name,
             active_workspace_index: active_ws_index,
-            has_update_indicator: updater_phase.has_actionable_update(),
+            has_update_indicator: self.cached_updater_phase.has_actionable_update(),
             is_maximized: self.is_maximized,
             macos_traffic_light_inset: self.macos_traffic_light_inset,
             workspaces_open: self.workspace_popover.is_open(),
@@ -1233,17 +1377,17 @@ impl ShellApp {
             },
         );
 
-        let update_ver_label = updater_phase.version_label();
+        let update_ver_label = self.cached_updater_phase.version_label();
         self.kytrix_popover.sync(
             window,
             &theme,
             KytrixPopoverInput {
                 anchor: Some(self.titlebar.kytrix_trigger_node()),
-                auth_state: &auth_state,
-                entitlements: entitlements.as_ref(),
+                auth_state: &self.cached_auth_state,
+                entitlements: self.cached_entitlements.as_ref(),
                 avatar: &mut self.avatar_controller,
                 pkg_version: env!("CARGO_PKG_VERSION"),
-                has_actionable_update: updater_phase.has_actionable_update(),
+                has_actionable_update: self.cached_updater_phase.has_actionable_update(),
                 update_version_label: update_ver_label.as_deref(),
                 tr: &tr_now,
                 animate_enter: true,
@@ -1254,12 +1398,17 @@ impl ShellApp {
             services: &self.services,
             registry: &self.registry,
             updater: &self.services.updater,
-            updater_phase: &updater_phase,
-            auth_state: &auth_state,
-            entitlements: entitlements.as_ref(),
+            updater_phase: &self.cached_updater_phase,
+            updater_gen: self.updater_gen,
+            auth_state: &self.cached_auth_state,
+            auth_gen: self.auth_gen,
+            entitlements: self.cached_entitlements.as_ref(),
+            entitlements_gen: self.entitlements_gen,
             login_error: self.auth_login.last_error(),
-            downloads: downloads.as_ref(),
-            ai_state: &ai_state,
+            downloads: self.cached_downloads.as_ref(),
+            downloads_gen: self.downloads_gen,
+            ai_state: &self.cached_ai_state,
+            ai_state_gen: self.ai_state_gen,
             tr: &tr_now,
             viewport: window.viewport(),
         };
@@ -1303,7 +1452,7 @@ impl ShellApp {
             window,
             &theme,
             &self.services.updater,
-            &updater_phase,
+            &self.cached_updater_phase,
             window.viewport(),
             &tr_now,
         );
@@ -1493,6 +1642,7 @@ impl ShellApp {
     }
 
     pub fn shutdown(&mut self) {
+        self.watch_cancel.cancel();
         let doc = self.manager.snapshot_document();
         let _ = self.workspace_store.schedule_save(doc);
         let store = Arc::clone(&self.workspace_store);
@@ -1505,6 +1655,12 @@ impl ShellApp {
                 .runtime
                 .block_on(t.shutdown(Duration::from_secs(2)));
         }
+    }
+}
+
+impl Drop for ShellApp {
+    fn drop(&mut self) {
+        self.watch_cancel.cancel();
     }
 }
 

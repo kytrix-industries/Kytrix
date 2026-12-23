@@ -20,8 +20,9 @@ use ui::{
         overlay::{ModalHandle, ModalPreset, ModalShell},
     },
     kit::{context::UiContext, icon::IconName},
-    math::{LogicalEdges, LogicalSize, px},
+    math::{LogicalEdges, LogicalSize, clamp_f32, px},
     style::{LayoutStyle, VisualStyle},
+    text::shaper::{TextOverflow, TextWrap},
     theme::{ControlSize, SurfaceRole, TextRole, Theme, ThemeConfig},
     tree::{NodeId, ScrollAxes},
 };
@@ -46,15 +47,45 @@ struct DownloadingViewSpec {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum DownloadPauseState {
+    Running,
+    Pausing,
+    Paused,
+}
+
+impl DownloadPauseState {
+    const fn from_flags(paused: bool, pausing: bool) -> Self {
+        if pausing {
+            Self::Pausing
+        } else if paused {
+            Self::Paused
+        } else {
+            Self::Running
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum DownloadProgressKind {
-    Indeterminate,
-    Determinate { paused_or_pausing: bool },
+    Indeterminate(DownloadPauseState),
+    Determinate(DownloadPauseState),
 }
 
 struct ActiveDownloadUi {
     kind: DownloadProgressKind,
     caption_node: NodeId,
     progress_bar: Option<ProgressBarHandle>,
+    last_caption: SmolStr,
+    last_percent: Option<u8>,
+}
+
+struct AvailableViewArgs<'a> {
+    body: NodeId,
+    footer: NodeId,
+    updater: &'a Arc<UpdaterController>,
+    manifest: &'a Arc<ReleaseManifest>,
+    viewport: LogicalSize,
+    tr: &'a Translate,
 }
 
 #[derive(Clone, PartialEq)]
@@ -152,20 +183,28 @@ impl UpdaterDialog {
             return;
         }
 
-        let next_sig = UpdaterSignature {
-            theme: theme.config,
-            locale: tr.locale(),
-            viewport,
-            phase: phase.clone(),
-        };
-        if self
+        let locale = tr.locale();
+        let modal_alive = self
             .mounted_modal
             .as_ref()
-            .is_some_and(|h| window.is_alive(h.panel()))
-            && self.last_sig.as_ref() == Some(&next_sig)
+            .is_some_and(|h| window.is_alive(h.panel()));
+        if modal_alive
+            && self.last_sig.as_ref().is_some_and(|prev| {
+                prev.theme == theme.config
+                    && prev.locale == locale
+                    && prev.viewport == viewport
+                    && &prev.phase == phase
+            })
         {
             return;
         }
+
+        let next_sig = UpdaterSignature {
+            theme: theme.config,
+            locale,
+            viewport,
+            phase: phase.clone(),
+        };
 
         if let UpdaterPhase::Downloading {
             percent,
@@ -175,15 +214,13 @@ impl UpdaterDialog {
             ..
         } = phase
         {
+            let pause_state = DownloadPauseState::from_flags(*paused, *pausing);
             let desired_kind = if percent.is_some() {
-                DownloadProgressKind::Determinate {
-                    paused_or_pausing: *paused || *pausing,
-                }
+                DownloadProgressKind::Determinate(pause_state)
             } else {
-                DownloadProgressKind::Indeterminate
+                DownloadProgressKind::Indeterminate(pause_state)
             };
-            if let Some(modal_handle) = self.mounted_modal
-                && window.is_alive(modal_handle.panel())
+            if modal_alive
                 && self.last_sig.as_ref().is_some_and(|s| {
                     s.theme == next_sig.theme
                         && s.locale == next_sig.locale
@@ -194,9 +231,15 @@ impl UpdaterDialog {
                 && window.is_alive(dl_ui.caption_node)
             {
                 let caption = format_download_caption(*percent, *speed_mb_s, *paused, *pausing, tr);
-                let _ = window.set_text(dl_ui.caption_node, caption);
-                if let (Some(bar), Some(pct)) = (&mut dl_ui.progress_bar, *percent) {
-                    let _ = bar.set_value(window, f32::from(pct) / 100.0);
+                if caption != dl_ui.last_caption {
+                    let _ = window.set_text_paint_only(dl_ui.caption_node, caption.clone());
+                    dl_ui.last_caption = caption;
+                }
+                if dl_ui.last_percent != *percent {
+                    if let (Some(bar), Some(pct)) = (&mut dl_ui.progress_bar, *percent) {
+                        let _ = bar.set_value(window, f32::from(pct) / 100.0);
+                    }
+                    dl_ui.last_percent = *percent;
                 }
                 self.last_sig = Some(next_sig);
                 return;
@@ -252,12 +295,14 @@ impl UpdaterDialog {
             UpdaterPhase::Available(manifest) => {
                 self.mount_available(
                     &mut ctx,
-                    body,
-                    footer.expect("available updater dialog has footer"),
-                    updater,
-                    manifest,
-                    viewport,
-                    tr,
+                    AvailableViewArgs {
+                        body,
+                        footer: footer.expect("available updater dialog has footer"),
+                        updater,
+                        manifest,
+                        viewport,
+                        tr,
+                    },
                 );
             }
             UpdaterPhase::Downloading {
@@ -339,20 +384,19 @@ impl UpdaterDialog {
         self.last_sig = Some(next_sig);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn mount_available(
-        &self,
-        ctx: &mut UiContext<'_>,
-        body: NodeId,
-        footer: NodeId,
-        updater: &Arc<UpdaterController>,
-        manifest: &ReleaseManifest,
-        viewport: LogicalSize,
-        tr: &Translate,
-    ) {
+    fn mount_available(&self, ctx: &mut UiContext<'_>, args: AvailableViewArgs<'_>) {
+        let AvailableViewArgs {
+            body,
+            footer,
+            updater,
+            manifest,
+            viewport,
+            tr,
+        } = args;
         let sp = ctx.theme.spacing;
-        let notes_h = if viewport.height.value() > 0.0 {
-            (viewport.height.value() * 0.60).clamp(180.0, NOTES_MAX_HEIGHT)
+        let vh = viewport.height.value();
+        let notes_h = if vh.is_finite() && vh > 0.0 {
+            clamp_f32(vh * 0.60, 180.0, NOTES_MAX_HEIGHT)
         } else {
             NOTES_MAX_HEIGHT
         };
@@ -409,12 +453,12 @@ impl UpdaterDialog {
 
         if supported {
             let updater_dl = Arc::clone(updater);
-            let manifest_dl = manifest.clone();
+            let manifest_dl = Arc::clone(manifest);
             Button::new(tr.text("shell.updater.update_now"))
                 .tone(ButtonTone::Primary)
                 .size(ControlSize::Sm)
                 .mount_with(ctx, footer, move || {
-                    updater_dl.start_download(manifest_dl.clone());
+                    updater_dl.start_download(Arc::clone(&manifest_dl));
                 });
         } else {
             let open_events = Rc::clone(&self.events);
@@ -451,6 +495,14 @@ impl UpdaterDialog {
         let sp = ctx.theme.spacing;
 
         let caption = format_download_caption(percent, speed_mb_s, paused, pausing, tr);
+        let pause_state = DownloadPauseState::from_flags(paused, pausing);
+        let caption_style = ctx
+            .theme
+            .text_style(TextRole::Meta, palette.text_secondary)
+            .tabular()
+            .with_wrap(TextWrap::NoWrap)
+            .with_overflow(TextOverflow::Ellipsis)
+            .with_max_lines(Some(1));
 
         let download_ui = if let Some(pct) = percent {
             let tone = if paused || pausing {
@@ -462,19 +514,18 @@ impl UpdaterDialog {
                 .height(px(6.0))
                 .tone(tone)
                 .mount(ctx, body);
-            let caption_node = ctx.mount_text(
+            let caption_node = ctx.mount_text_styled(
                 body,
-                caption,
-                TextRole::Meta,
-                palette.text_secondary,
-                LayoutStyle::default(),
+                caption.clone(),
+                caption_style,
+                LayoutStyle::default().width_percent(1.0),
             );
             ActiveDownloadUi {
-                kind: DownloadProgressKind::Determinate {
-                    paused_or_pausing: paused || pausing,
-                },
+                kind: DownloadProgressKind::Determinate(pause_state),
                 caption_node,
                 progress_bar: Some(bar),
+                last_caption: caption,
+                last_percent: percent,
             }
         } else {
             let spin_row = ctx.mount_box(
@@ -487,17 +538,18 @@ impl UpdaterDialog {
                 VisualStyle::default(),
             );
             Spinner::new(px(16.0)).mount(ctx, spin_row);
-            let caption_node = ctx.mount_text(
+            let caption_node = ctx.mount_text_styled(
                 spin_row,
-                caption,
-                TextRole::Meta,
-                palette.text_secondary,
-                LayoutStyle::default(),
+                caption.clone(),
+                caption_style,
+                LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
             );
             ActiveDownloadUi {
-                kind: DownloadProgressKind::Indeterminate,
+                kind: DownloadProgressKind::Indeterminate(pause_state),
                 caption_node,
                 progress_bar: None,
+                last_caption: caption,
+                last_percent: None,
             }
         };
 
@@ -754,15 +806,15 @@ fn compute_modal_width(phase: &UpdaterPhase, viewport: LogicalSize) -> f32 {
     let vw = viewport.width.value();
     match phase {
         UpdaterPhase::Available(_) => {
-            if vw > 0.0 {
-                (vw * 0.92).clamp(760.0, AVAILABLE_MAX_WIDTH)
+            if vw.is_finite() && vw > 0.0 {
+                clamp_f32(vw * 0.92, 760.0, AVAILABLE_MAX_WIDTH)
             } else {
                 AVAILABLE_MAX_WIDTH
             }
         }
         _ => {
-            if vw > 0.0 {
-                (vw * 0.92).clamp(520.0, COMPACT_WIDTH)
+            if vw.is_finite() && vw > 0.0 {
+                clamp_f32(vw * 0.92, 520.0, COMPACT_WIDTH)
             } else {
                 COMPACT_WIDTH
             }

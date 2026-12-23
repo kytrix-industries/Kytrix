@@ -1607,6 +1607,14 @@ fn kytrix_popover_signed_in_remote_avatar_disk_cache_fallbacks_badges_and_channe
         } else {
             h.step_ms(16.0);
         }
+        h.wait_until(Duration::from_secs(3), |h| {
+            let win = h.headless.window(h.win_id).expect("win");
+            win.image_content(avatar_node0).is_some_and(|img| {
+                img.image.width == 56
+                    && img.image.height == 56
+                    && img.image.pixels == expected_fallback.pixels
+            })
+        });
         let win = h.headless.window(h.win_id).expect("win");
         let img = win
             .image_content(avatar_node0)
@@ -1989,6 +1997,14 @@ fn kytrix_popover_primary_identity_split_from_secondary_avatar_and_svg_rejected(
         .expect("parse fallback")
         .rasterize(56, 56)
         .expect("rasterize fallback");
+    h.wait_until(Duration::from_secs(3), |h| {
+        let win = h.headless.window(h.win_id).expect("win");
+        win.image_content(avatar_node).is_some_and(|img| {
+            img.image.width == 56
+                && img.image.height == 56
+                && img.image.pixels == expected_fallback.pixels
+        })
+    });
     {
         let win = h.headless.window(h.win_id).expect("win");
         let img = win.image_content(avatar_node).expect("fallback image");

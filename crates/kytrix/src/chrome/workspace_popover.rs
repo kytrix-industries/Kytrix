@@ -696,7 +696,9 @@ impl WorkspacePopover {
         let Some(live_text) = window.editor_text(text_node) else {
             return;
         };
-        self.form_draft = SmolStr::new(live_text);
+        if self.form_draft.as_str() != live_text {
+            self.form_draft = SmolStr::new(live_text);
+        }
     }
 
     fn submit_form(&mut self, window: &Window, entries: &[WorkspaceEntry], tr: &Translate) {

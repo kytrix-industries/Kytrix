@@ -299,7 +299,11 @@ impl SessionsPopover {
             && viewport_h == body.last_viewport_h
         {
             if input.utc_clock != body.last_utc_clock {
-                let _ = window.set_text(body.utc_node, input.utc_clock);
+                if input.utc_clock.len() == body.last_utc_clock.len() {
+                    let _ = window.set_text_paint_only(body.utc_node, input.utc_clock);
+                } else {
+                    let _ = window.set_text(body.utc_node, input.utc_clock);
+                }
                 body.last_utc_clock = SmolStr::new(input.utc_clock);
                 dirty = true;
             }
@@ -333,7 +337,11 @@ impl SessionsPopover {
         }
 
         if input.utc_clock != body.last_utc_clock {
-            let _ = window.set_text(body.utc_node, input.utc_clock);
+            if input.utc_clock.len() == body.last_utc_clock.len() {
+                let _ = window.set_text_paint_only(body.utc_node, input.utc_clock);
+            } else {
+                let _ = window.set_text(body.utc_node, input.utc_clock);
+            }
             body.last_utc_clock = SmolStr::new(input.utc_clock);
             dirty = true;
         }

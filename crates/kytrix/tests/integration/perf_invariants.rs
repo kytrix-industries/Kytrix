@@ -23,7 +23,7 @@ use config::{
 };
 use data_core::{
     decimal::parse_decimal,
-    download::BoxFuture,
+    download::{BoxFuture, DownloadId, DownloadManager},
     stream::{DataStream, StreamCloseReason, StreamEvent, StreamState},
     time::UnixMillis,
     ws_metrics::{WsConnectionMetrics, WsConnectionState, WsMetricKind},
@@ -4154,4 +4154,641 @@ fn kytrix_avatar_fetch_singleflight_and_failure_no_retry_storm() {
     }
     assert_eq!(failing_store.call_count(fail_url), 2);
     let _ = AVATAR_RESOURCE_ID_BASE;
+}
+
+#[test]
+fn kytrix_trading_selector_pooled_rows_and_incremental_filter_zero_node_churn() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+    h.resize(1280.0, 800.0);
+    seed_2k_binance_listings(&h);
+
+    let handle = h.shell.open_instrument_picker(
+        InstrumentPickerRequest {
+            pane_id: PaneId::new_static("inv-trading-pool"),
+            tab_id: None,
+            capability: InstrumentCapabilitySpec {
+                required_capability: CapabilityId::Candlesticks,
+                kind_filter: InstrumentKindFilter::All,
+                venue_only: None,
+            },
+            current: None,
+            purpose: InstrumentPickerPurpose::ReplaceTab,
+        },
+        Box::new(|_| {}),
+    );
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+
+    let list_host = h
+        .shell
+        .selector_modal()
+        .trading()
+        .expect("trading")
+        .list_host()
+        .expect("list host");
+    let (rows_slot, pool_nodes_before, total_nodes_before) = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let slot = win.first_child(list_host).expect("rows slot");
+        let children = win.children(slot);
+        assert!(children.len() >= 14);
+        (slot, children[..14].to_vec(), win.live_node_count())
+    };
+
+    for key in [
+        KeyCode::ArrowDown,
+        KeyCode::ArrowDown,
+        KeyCode::ArrowDown,
+        KeyCode::PageDown,
+        KeyCode::ArrowUp,
+        KeyCode::ArrowUp,
+    ] {
+        assert!(h.key_down(key, Modifiers::default()));
+        h.step_ms(16.0);
+        let win = h.headless.window(h.win_id).expect("win");
+        assert_eq!(
+            &win.children(rows_slot)[..14],
+            pool_nodes_before.as_slice(),
+            "keyboard nav {key:?} must recycle pooled row nodes in-place"
+        );
+        assert_eq!(win.live_node_count(), total_nodes_before);
+    }
+
+    for q in ["b", "bt", "btc", "btc1", ""] {
+        h.shell
+            .selector_modal_mut()
+            .trading_mut()
+            .expect("trading")
+            .set_query(SmolStr::new(q));
+        h.step_ms(16.0);
+        let win = h.headless.window(h.win_id).expect("win");
+        assert_eq!(
+            &win.children(rows_slot)[..14],
+            pool_nodes_before.as_slice(),
+            "query `{q}` must patch pooled rows in-place with zero teardown"
+        );
+        assert_eq!(win.live_node_count(), total_nodes_before);
+    }
+
+    h.shell
+        .selector_modal_mut()
+        .trading_mut()
+        .expect("trading")
+        .set_query(SmolStr::new_static("bt"));
+    h.shell
+        .selector_modal_mut()
+        .trading_mut()
+        .expect("trading")
+        .set_query(SmolStr::new_static("btc1"));
+    let incremental_keys: Vec<ListingKey> = h
+        .shell
+        .selector_modal()
+        .trading()
+        .expect("trading")
+        .filtered_listings()
+        .iter()
+        .map(|l| l.key.clone())
+        .collect();
+
+    h.shell
+        .selector_modal_mut()
+        .trading_mut()
+        .expect("trading")
+        .set_query(SmolStr::new_static(""));
+    h.shell
+        .selector_modal_mut()
+        .trading_mut()
+        .expect("trading")
+        .set_query(SmolStr::new_static("btc1"));
+    let fresh_keys: Vec<ListingKey> = h
+        .shell
+        .selector_modal()
+        .trading()
+        .expect("trading")
+        .filtered_listings()
+        .iter()
+        .map(|l| l.key.clone())
+        .collect();
+    assert!(!fresh_keys.is_empty());
+    assert_eq!(incremental_keys, fresh_keys);
+
+    h.click_node(pool_nodes_before[1]);
+    h.step_ms(16.0);
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        assert_eq!(&win.children(rows_slot)[..14], pool_nodes_before.as_slice());
+        assert_eq!(win.live_node_count(), total_nodes_before);
+    }
+    drop(handle);
+}
+
+#[test]
+fn kytrix_prediction_selector_debounce_zero_typing_churn_and_inplace_card_selection() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+    h.resize(1280.0, 720.0);
+
+    let pm_route = VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT);
+    let cat_macro = PredictionCategory {
+        key: SmolStr::new_static("macro"),
+        label: SmolStr::new_static("Macro"),
+    };
+    let make_cards = |prefix: &str| -> Vec<PredictionEventCard> {
+        (0..12)
+            .map(|i| PredictionEventCard {
+                event: PredictionEventRef {
+                    route: pm_route.clone(),
+                    event_id: format_smolstr!("{prefix}-{i}"),
+                },
+                title: format_smolstr!("{prefix} Event {i}"),
+                category: cat_macro.clone(),
+                end_time: UnixMillis::new(1_785_500_000_000),
+                volume: Some(parse_decimal("100000").expect("dec")),
+                liquidity: Some(parse_decimal("50000").expect("dec")),
+                options: vec![PredictionOptionSummary {
+                    label: SmolStr::new_static("Yes"),
+                    probability: Some(parse_decimal("0.55").expect("dec")),
+                }],
+            })
+            .collect()
+    };
+
+    h.market.set_catalog(
+        vec![ScopeDescriptor {
+            route: pm_route.clone(),
+            has_catalog: true,
+            capabilities: CapabilitySet::EMPTY.with(CapabilityId::PredictionEvents),
+        }],
+        Vec::new(),
+    );
+    h.market
+        .set_venue_state(VenueId::Polymarket, VenueLoadState::Loaded);
+    h.market.state.write().prediction_pages.insert(
+        VenueId::Polymarket,
+        Ok(PredictionEventsPage {
+            events: make_cards("Initial"),
+            categories: vec![cat_macro.clone()],
+            next_cursor: None,
+        }),
+    );
+
+    let handle = h.shell.open_instrument_picker(
+        InstrumentPickerRequest {
+            pane_id: PaneId::new_static("inv-pred-debounce"),
+            tab_id: None,
+            capability: InstrumentCapabilitySpec {
+                required_capability: CapabilityId::PredictionEvents,
+                kind_filter: InstrumentKindFilter::Kind(InstrumentKind::Outcome),
+                venue_only: None,
+            },
+            current: None,
+            purpose: InstrumentPickerPurpose::ReplaceTab,
+        },
+        Box::new(|_| {}),
+    );
+    h.wait_until(Duration::from_secs(2), |h| {
+        h.shell
+            .selector_modal()
+            .prediction()
+            .is_some_and(|p| p.cards().len() == 12)
+    });
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+
+    let modal_root = h
+        .shell
+        .selector_modal()
+        .prediction()
+        .expect("pred")
+        .mounted_modal()
+        .expect("modal root");
+    let (nodes_before, live_before) = {
+        let win = h.headless.window(h.win_id).expect("win");
+        (collect_subtree_ids(win, modal_root), win.live_node_count())
+    };
+
+    h.shell
+        .selector_modal_mut()
+        .prediction_mut()
+        .expect("pred")
+        .select_event(PredictionEventRef {
+            route: pm_route.clone(),
+            event_id: SmolStr::new_static("Initial-3"),
+        });
+    h.step_ms(16.0);
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        assert_eq!(
+            collect_subtree_ids(win, modal_root),
+            nodes_before,
+            "selecting prediction card must highlight in-place with zero node churn"
+        );
+        assert_eq!(win.live_node_count(), live_before);
+    }
+
+    h.market.state.write().prediction_pages.insert(
+        VenueId::Polymarket,
+        Ok(PredictionEventsPage {
+            events: make_cards("Debounced"),
+            categories: vec![cat_macro],
+            next_cursor: None,
+        }),
+    );
+
+    h.shell
+        .selector_modal_mut()
+        .prediction_mut()
+        .expect("pred")
+        .set_search_query(SmolStr::new_static("fed"));
+    h.step_ms(16.0);
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        assert_eq!(
+            collect_subtree_ids(win, modal_root),
+            nodes_before,
+            "typing during 300ms debounce window must not rebuild cards"
+        );
+        assert_eq!(
+            h.shell.selector_modal().prediction().expect("pred").cards()[0]
+                .event
+                .event_id
+                .as_str(),
+            "Initial-0"
+        );
+    }
+
+    h.wait_until(Duration::from_secs(2), |h| {
+        h.shell.selector_modal().prediction().is_some_and(|p| {
+            p.cards()
+                .first()
+                .is_some_and(|c| c.event.event_id.as_str() == "Debounced-0")
+        })
+    });
+    drop(handle);
+}
+
+#[test]
+fn kytrix_settings_ai_models_dir_typing_and_1hz_download_inplace_zero_churn() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+    h.resize(1280.0, 900.0);
+
+    h.shell
+        .settings_modal_mut()
+        .open(kytrix::settings::search::SettingsPageId::AiTranslation);
+    for _ in 0..10 {
+        h.step_ms(16.0);
+    }
+
+    let modal = h
+        .shell
+        .settings_modal()
+        .active_modal_node()
+        .expect("settings modal");
+    let dir_input_node = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let search_node = h
+            .shell
+            .settings_modal()
+            .search_input_node()
+            .expect("search node");
+        collect_subtree_ids(win, modal)
+            .into_iter()
+            .find(|&id| id != search_node && win.editor(id).is_some())
+            .expect("model dir input node")
+    };
+    let (subtree_before, live_before) = {
+        let win = h.headless.window(h.win_id).expect("win");
+        (collect_subtree_ids(win, modal), win.live_node_count())
+    };
+
+    h.click_node(dir_input_node);
+    h.step_ms(16.0);
+    for ch in ["a", "b", "c"] {
+        h.type_text(ch);
+        h.step_ms(16.0);
+        let win = h.headless.window(h.win_id).expect("win");
+        assert!(win.is_alive(dir_input_node));
+        assert_eq!(
+            collect_subtree_ids(win, modal),
+            subtree_before,
+            "EditModelDir keystroke `{ch}` must not tear down AI Translation page"
+        );
+        assert_eq!(win.live_node_count(), live_before);
+    }
+
+    let download_label = h
+        .shell
+        .host()
+        .language
+        .translate()
+        .text("settings_ui.ai.download");
+    let dl_btn = {
+        let win = h.headless.window(h.win_id).expect("win");
+        find_visible_button_by_text(win, modal, download_label.as_str()).expect("download btn")
+    };
+    h.click_node(dl_btn);
+    h.wait_until(Duration::from_secs(3), |h| !h.downloads.tasks().is_empty());
+    let task_id = h.downloads.tasks()[0].id;
+    h.downloads.set_progress(task_id, 100_000, 1_000_000, 5.0);
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+
+    let (dl_subtree_before, dl_live_before) = {
+        let win = h.headless.window(h.win_id).expect("win");
+        (collect_subtree_ids(win, modal), win.live_node_count())
+    };
+    for bytes in [250_000u64, 400_000, 550_000, 700_000] {
+        h.downloads.set_progress(task_id, bytes, 1_000_000, 8.5);
+        for _ in 0..3 {
+            h.step_ms(16.0);
+        }
+        let win = h.headless.window(h.win_id).expect("win");
+        assert_eq!(
+            collect_subtree_ids(win, modal),
+            dl_subtree_before,
+            "1Hz AI model download progress tick must patch row in-place with zero teardown"
+        );
+        assert_eq!(win.live_node_count(), dl_live_before);
+    }
+}
+
+#[test]
+fn kytrix_live_telemetry_paint_only_no_layout_and_updater_pausing_transition() {
+    let t1: Timestamp = "2026-07-15T14:30:01Z".parse().expect("ts");
+    let t2: Timestamp = "2026-07-15T14:30:02Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, t1);
+    h.resize(1280.0, 900.0);
+
+    h.market
+        .set_venue_state(VenueId::Binance, VenueLoadState::Loaded);
+    let _ = h.market_ws_tx.send(Arc::from(vec![ws_metric(
+        "binance:spot",
+        "Binance",
+        "spot",
+        WsConnectionState::Connected,
+        Some(12),
+    )]));
+    for _ in 0..10 {
+        h.step_ms(16.0);
+    }
+
+    let _ = h.market_ws_tx.send(Arc::from(vec![ws_metric(
+        "binance:spot",
+        "Binance",
+        "spot",
+        WsConnectionState::Connected,
+        Some(48),
+    )]));
+    {
+        let (win, reactive) = h.headless.window_and_reactive_mut(h.win_id).expect("win");
+        let _ = h.shell.tick_frame(win, reactive, 0.016);
+    }
+    let rtt_out = h.headless.step_window(h.win_id, 16.0).expect("step");
+    assert!(
+        !rtt_out.did_layout,
+        "equal-length StatusBar RTT update must use set_text_paint_only without triggering layout"
+    );
+
+    h.click_node(h.shell.statusbar().left_slot_node());
+    for _ in 0..16 {
+        h.step_ms(16.0);
+    }
+    assert!(h.shell.statusbar().sessions_popover_open());
+    let utc_node = h.shell.statusbar().sessions_utc_node().expect("utc node");
+    h.set_clock(t2);
+    {
+        let (win, reactive) = h.headless.window_and_reactive_mut(h.win_id).expect("win");
+        let _ = h.shell.tick_frame(win, reactive, 0.016);
+    }
+    let clock_out = h.headless.step_window(h.win_id, 16.0).expect("step");
+    assert!(
+        !clock_out.did_layout,
+        "SessionsPopover 1Hz UTC clock tick must use set_text_paint_only without triggering layout"
+    );
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        assert_eq!(win.text(utc_node), Some("UTC 14:30:02"));
+    }
+
+    h.shell.statusbar_mut().close_popovers();
+    for _ in 0..12 {
+        h.step_ms(16.0);
+    }
+
+    h.click_node(h.shell.statusbar().right_slot_node());
+    for _ in 0..16 {
+        h.step_ms(16.0);
+    }
+    assert!(h.shell.statusbar().connection_popover_open());
+    let _ = h.market_ws_tx.send(Arc::from(vec![ws_metric(
+        "binance:spot",
+        "Binance",
+        "spot",
+        WsConnectionState::Connected,
+        Some(64),
+    )]));
+    {
+        let (win, reactive) = h.headless.window_and_reactive_mut(h.win_id).expect("win");
+        let _ = h.shell.tick_frame(win, reactive, 0.016);
+    }
+    let cc_out = h.headless.step_window(h.win_id, 16.0).expect("step");
+    assert!(
+        !cc_out.did_layout,
+        "equal-length ConnectionCenter RTT update must use set_text_paint_only without triggering layout"
+    );
+    h.shell.statusbar_mut().close_popovers();
+    for _ in 0..12 {
+        h.step_ms(16.0);
+    }
+
+    let mut platforms = std::collections::BTreeMap::new();
+    platforms.insert(
+        SmolStr::new_static(kytrix::updater::controller::current_platform_key()),
+        data_core::download::ReleasePlatformAsset {
+            url: Url::parse("https://releases.kytrix.xyz/kytrix-9.9.9.bin").expect("url"),
+            format: data_core::download::ReleaseFormat::Nsis,
+        },
+    );
+    let manifest = Arc::new(data_core::download::ReleaseManifest {
+        version: semver::Version::new(9, 9, 9),
+        notes: std::collections::BTreeMap::new(),
+        pub_date: None,
+        platforms,
+    });
+    let dl_task_id = DownloadId::new_v4();
+    let dl_staged_path = std::path::PathBuf::from("kytrix-staged.bin");
+    h.shell.updater_dialog_mut().open();
+    let tr = h.shell.host().language.translate().clone();
+    {
+        let (win, reactive) = h.headless.window_and_reactive_mut(h.win_id).expect("win");
+        let th = h.shell.host().current_theme(reactive);
+        let updater = Arc::clone(&h.shell.services().updater);
+        let vp = win.viewport();
+        h.shell.updater_dialog_mut().rebuild(
+            win,
+            &th,
+            &updater,
+            &kytrix::updater::controller::UpdaterPhase::Downloading {
+                manifest: Arc::clone(&manifest),
+                task_id: dl_task_id,
+                staged_path: dl_staged_path.clone(),
+                percent: Some(35),
+                speed_mb_s: 1.20,
+                paused: false,
+                pausing: false,
+            },
+            vp,
+            &tr,
+        );
+    }
+    let _ = h.headless.step_window(h.win_id, 16.0).expect("step");
+    let _ = h.headless.step_window(h.win_id, 200.0).expect("settle");
+
+    {
+        let (win, reactive) = h.headless.window_and_reactive_mut(h.win_id).expect("win");
+        let th = h.shell.host().current_theme(reactive);
+        let updater = Arc::clone(&h.shell.services().updater);
+        let vp = win.viewport();
+        h.shell.updater_dialog_mut().rebuild(
+            win,
+            &th,
+            &updater,
+            &kytrix::updater::controller::UpdaterPhase::Downloading {
+                manifest: Arc::clone(&manifest),
+                task_id: dl_task_id,
+                staged_path: dl_staged_path.clone(),
+                percent: Some(35),
+                speed_mb_s: 4.80,
+                paused: false,
+                pausing: false,
+            },
+            vp,
+            &tr,
+        );
+    }
+    let dl_out = h.headless.step_window(h.win_id, 16.0).expect("step");
+    assert!(
+        !dl_out.did_layout,
+        "UpdaterDialog download speed caption update must use set_text_paint_only without triggering layout"
+    );
+
+    {
+        let (win, reactive) = h.headless.window_and_reactive_mut(h.win_id).expect("win");
+        let th = h.shell.host().current_theme(reactive);
+        let updater = Arc::clone(&h.shell.services().updater);
+        let vp = win.viewport();
+        h.shell.updater_dialog_mut().rebuild(
+            win,
+            &th,
+            &updater,
+            &kytrix::updater::controller::UpdaterPhase::Downloading {
+                manifest: Arc::clone(&manifest),
+                task_id: dl_task_id,
+                staged_path: dl_staged_path.clone(),
+                percent: Some(35),
+                speed_mb_s: 0.0,
+                paused: false,
+                pausing: true,
+            },
+            vp,
+            &tr,
+        );
+    }
+    let _ = h.headless.step_window(h.win_id, 16.0).expect("step");
+    let pausing_label = tr.text("window.updater.pausing");
+    let resume_label = tr.text("shell.updater.resume");
+    {
+        let modal = h
+            .shell
+            .updater_dialog()
+            .mounted_modal()
+            .expect("updater modal");
+        let win = h.headless.window(h.win_id).expect("win");
+        assert!(find_visible_button_by_text(win, modal, pausing_label.as_str()).is_some());
+        assert!(find_visible_button_by_text(win, modal, resume_label.as_str()).is_none());
+    }
+
+    {
+        let (win, reactive) = h.headless.window_and_reactive_mut(h.win_id).expect("win");
+        let th = h.shell.host().current_theme(reactive);
+        let updater = Arc::clone(&h.shell.services().updater);
+        let vp = win.viewport();
+        h.shell.updater_dialog_mut().rebuild(
+            win,
+            &th,
+            &updater,
+            &kytrix::updater::controller::UpdaterPhase::Downloading {
+                manifest,
+                task_id: dl_task_id,
+                staged_path: dl_staged_path,
+                percent: Some(35),
+                speed_mb_s: 0.0,
+                paused: true,
+                pausing: false,
+            },
+            vp,
+            &tr,
+        );
+    }
+    let _ = h.headless.step_window(h.win_id, 16.0).expect("step");
+    {
+        let modal = h
+            .shell
+            .updater_dialog()
+            .mounted_modal()
+            .expect("updater modal");
+        let win = h.headless.window(h.win_id).expect("win");
+        assert!(
+            find_visible_button_by_text(win, modal, resume_label.as_str()).is_some(),
+            "Pausing -> Paused transition must rebuild footer to expose Resume button"
+        );
+    }
+}
+
+#[test]
+fn kytrix_avatar_gaze_fallback_offloaded_async_without_blocking_ui() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let disp = ui::runtime::types::Dispatcher::new();
+    disp.attach_waker(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::AcqRel);
+    }));
+
+    let mut ctrl = AvatarController::new();
+    ctrl.set_executor(rt.handle().clone(), disp);
+
+    let identity = AccountIdentity {
+        user_id: SmolStr::new_static("user-async-gaze"),
+        display_name: SmolStr::new_static("Async Gaze"),
+        plan: PlanCode::Free,
+        identities: vec![],
+    };
+
+    let (id0, img0) = ctrl.resolve_for_identity(&identity, 56.0, ui::math::ScaleFactor::ONE);
+    assert_eq!(id0.0, AVATAR_RESOURCE_ID_BASE);
+    assert_eq!(img0.width, 1);
+    assert_eq!(img0.height, 1);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if ctrl.poll_ready() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(wakes.load(Ordering::Acquire) >= 1);
+
+    let (id1, img1) = ctrl.resolve_for_identity(&identity, 56.0, ui::math::ScaleFactor::ONE);
+    assert!(id1.0 > AVATAR_RESOURCE_ID_BASE);
+    assert_eq!(img1.width, 56);
+    assert_eq!(img1.height, 56);
 }

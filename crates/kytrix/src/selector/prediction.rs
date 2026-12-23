@@ -15,15 +15,18 @@ use market_model::{
     },
     venue::{CapabilityId, VenueId, venues_supporting},
 };
+use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 use time::OffsetDateTime;
-use tokio::{sync::mpsc, time::timeout};
+use tokio::{runtime::Handle, sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
 use ui::{
     app::Window,
     controls::{
-        button::{Button, ButtonTone},
-        feedback::{AlertBanner, AlertTone, Badge, BadgeTone, BrandLoader, RatioBar, Spinner},
+        button::{Button, ButtonHandle, ButtonTone},
+        feedback::{
+            AlertBanner, AlertTone, Badge, BadgeHandle, BadgeTone, BrandLoader, RatioBar, Spinner,
+        },
         input::{SearchInput, SearchInputHandle},
         navigation::ScrollArea,
         overlay::{ModalHandle, ModalPreset, ModalShell},
@@ -35,7 +38,8 @@ use ui::{
         icon::IconName,
         surface::{EmptyState, Separator},
     },
-    math::{LogicalEdges, LogicalSize, px},
+    math::{LogicalEdges, LogicalSize, clamp_f32, clamp_f64, px},
+    runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextWrap},
     theme::{ControlSize, SurfaceRole, TextRole, Theme, ThemeConfig},
@@ -63,7 +67,7 @@ const VENUE_ROW_HEIGHT: f32 = 28.0;
 const GRID_COLUMNS: usize = 3;
 const PAGE_SIZE: usize = 12;
 const MAX_CARD_OPTIONS: usize = 3;
-const SEARCH_DEBOUNCE_S: f64 = 0.30;
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const TRANSLATE_CARDS_PER_CHUNK: usize = 4;
 const TRANSLATE_CHUNK_TIMEOUT: Duration = Duration::from_secs(20);
@@ -159,9 +163,35 @@ enum PredictionAction {
     Cancel,
 }
 
+struct MountedCardHandle {
+    event: PredictionEventRef,
+    root: NodeId,
+    title_node: NodeId,
+    category_badge: BadgeHandle,
+    category_label: SmolStr,
+    option_label_nodes: SmallVec<[NodeId; MAX_CARD_OPTIONS]>,
+    selected: bool,
+}
+
+struct PredictionFooterHandles {
+    pager_node: NodeId,
+    prev_btn: ButtonHandle,
+    page_text_node: NodeId,
+    next_btn: ButtonHandle,
+    confirm_btn: ButtonHandle,
+    last_is_loaded: bool,
+    last_has_prev: bool,
+    last_has_next: bool,
+    last_is_loading: bool,
+    last_page_num: usize,
+    last_confirm_disabled: bool,
+}
+
 type PredictionActionQueue = Rc<RefCell<Vec<PredictionAction>>>;
 
 pub struct PredictionSelector {
+    runtime: Handle,
+    dispatcher: Option<Dispatcher>,
     capability: InstrumentCapabilitySpec,
     venues: Vec<VenueId>,
     active_venue: Option<VenueId>,
@@ -169,7 +199,10 @@ pub struct PredictionSelector {
     categories: Vec<PredictionCategory>,
     active_category: Option<SmolStr>,
     search_query: SmolStr,
-    debounce_remaining_s: Option<f64>,
+    debounce_generation: u64,
+    debounce_cancel: Option<CancellationToken>,
+    debounce_rx: Option<mpsc::UnboundedReceiver<u64>>,
+    debounce_pending: bool,
     cursor_stack: Vec<Option<SmolStr>>,
     current_cursor: Option<SmolStr>,
     page_state: PageState,
@@ -187,7 +220,14 @@ pub struct PredictionSelector {
     translated_options: AHashMap<(PredictionEventRef, usize), SmolStr>,
     on_pick: Option<InstrumentPickedCallback>,
     closed: bool,
-    dirty: bool,
+    header_dirty: bool,
+    venues_dirty: bool,
+    filters_dirty: bool,
+    cards_dirty: bool,
+    selection_dirty: bool,
+    translations_dirty: bool,
+    footer_dirty: bool,
+    last_loaded_rendered: bool,
     pending_focus_search: bool,
     mounted_modal: Option<ModalHandle>,
     left_pane: Option<NodeId>,
@@ -196,9 +236,13 @@ pub struct PredictionSelector {
     search_input: Option<SearchInputHandle>,
     second_row: Option<NodeId>,
     body_host: Option<NodeId>,
+    mounted_cards: Vec<MountedCardHandle>,
+    footer_handles: Option<PredictionFooterHandles>,
     last_theme_config: Option<ThemeConfig>,
     last_locale: Option<Locale>,
     last_viewport: LogicalSize,
+    last_data_tz: Option<DataTimeZone>,
+    last_translate_state: Option<TranslateButtonState>,
     last_venue_snapshot: [(VenueLoadState, bool); VenueId::ALL.len()],
     last_network: NetworkSettings,
     has_mounted_once: bool,
@@ -208,6 +252,9 @@ pub struct PredictionSelector {
 
 impl Drop for PredictionSelector {
     fn drop(&mut self) {
+        if let Some(cancel) = self.debounce_cancel.take() {
+            cancel.cancel();
+        }
         if let Some(cancel) = self.fetch_cancel.take() {
             cancel.cancel();
         }
@@ -249,6 +296,8 @@ impl PredictionSelector {
         });
 
         let mut selector = Self {
+            runtime: services.runtime.clone(),
+            dispatcher: None,
             capability: request.capability,
             venues,
             active_venue,
@@ -256,7 +305,10 @@ impl PredictionSelector {
             categories: Vec::new(),
             active_category: None,
             search_query: SmolStr::new_static(""),
-            debounce_remaining_s: None,
+            debounce_generation: 0,
+            debounce_cancel: None,
+            debounce_rx: None,
+            debounce_pending: false,
             cursor_stack: Vec::new(),
             current_cursor: None,
             page_state: PageState::Idle,
@@ -278,7 +330,14 @@ impl PredictionSelector {
             translated_options: AHashMap::with_capacity(PAGE_SIZE * MAX_CARD_OPTIONS),
             on_pick: Some(on_pick),
             closed: false,
-            dirty: true,
+            header_dirty: true,
+            venues_dirty: true,
+            filters_dirty: true,
+            cards_dirty: true,
+            selection_dirty: false,
+            translations_dirty: false,
+            footer_dirty: true,
+            last_loaded_rendered: active_venue_loaded,
             pending_focus_search: false,
             mounted_modal: None,
             left_pane: None,
@@ -287,9 +346,13 @@ impl PredictionSelector {
             search_input: None,
             second_row: None,
             body_host: None,
+            mounted_cards: Vec::with_capacity(PAGE_SIZE),
+            footer_handles: None,
             last_theme_config: None,
             last_locale: None,
             last_viewport: LogicalSize::ZERO,
+            last_data_tz: None,
+            last_translate_state: None,
             last_venue_snapshot,
             last_network,
             has_mounted_once: false,
@@ -300,6 +363,10 @@ impl PredictionSelector {
             selector.start_page_fetch(services);
         }
         selector
+    }
+
+    pub fn set_dispatcher(&mut self, dispatcher: Dispatcher) {
+        self.dispatcher = Some(dispatcher);
     }
 
     pub fn active_venue(&self) -> Option<VenueId> {
@@ -364,7 +431,37 @@ impl PredictionSelector {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.dirty || (self.pending_focus_search && self.active_venue_loaded)
+        self.any_content_dirty() || (self.pending_focus_search && self.active_venue_loaded)
+    }
+
+    fn any_content_dirty(&self) -> bool {
+        self.header_dirty
+            || self.venues_dirty
+            || self.filters_dirty
+            || self.cards_dirty
+            || self.selection_dirty
+            || self.translations_dirty
+            || self.footer_dirty
+    }
+
+    fn mark_all_dirty(&mut self) {
+        self.header_dirty = true;
+        self.venues_dirty = true;
+        self.filters_dirty = true;
+        self.cards_dirty = true;
+        self.selection_dirty = false;
+        self.translations_dirty = false;
+        self.footer_dirty = true;
+    }
+
+    fn clear_dirty_flags(&mut self) {
+        self.header_dirty = false;
+        self.venues_dirty = false;
+        self.filters_dirty = false;
+        self.cards_dirty = false;
+        self.selection_dirty = false;
+        self.translations_dirty = false;
+        self.footer_dirty = false;
     }
 
     pub fn mounted_node(&self) -> Option<NodeId> {
@@ -407,6 +504,7 @@ impl PredictionSelector {
         if self.active_venue == Some(venue) || !self.venues.contains(&venue) {
             return;
         }
+        self.cancel_debounce();
         self.cancel_translation();
         self.cancel_fetch();
         self.active_venue = Some(venue);
@@ -416,17 +514,16 @@ impl PredictionSelector {
         self.last_venue_snapshot[venue as usize] = (state, needs_creds);
         self.categories.clear();
         self.active_category = None;
-        self.debounce_remaining_s = None;
         self.cursor_stack.clear();
         self.current_cursor = None;
         self.selected_event = None;
         self.page_state = PageState::Idle;
+        self.mark_all_dirty();
         if self.active_venue_loaded {
             self.pending_focus_search = true;
             self.start_page_fetch(services);
         } else {
             self.pending_focus_search = false;
-            self.dirty = true;
         }
     }
 
@@ -434,12 +531,15 @@ impl PredictionSelector {
         if !self.active_venue_loaded || self.active_category == category {
             return;
         }
+        self.cancel_debounce();
         self.cancel_translation();
         self.active_category = category;
-        self.debounce_remaining_s = None;
         self.cursor_stack.clear();
         self.current_cursor = None;
         self.selected_event = None;
+        self.filters_dirty = true;
+        self.cards_dirty = true;
+        self.footer_dirty = true;
         self.start_page_fetch(services);
     }
 
@@ -449,19 +549,21 @@ impl PredictionSelector {
         }
         self.cancel_translation();
         self.search_query = query;
-        self.debounce_remaining_s = Some(SEARCH_DEBOUNCE_S);
-        self.dirty = true;
+        self.schedule_debounce();
+        self.header_dirty = true;
     }
 
     pub fn flush_search_now(&mut self, services: &ShellServices) {
         if !self.active_venue_loaded {
             return;
         }
-        self.debounce_remaining_s = None;
+        self.cancel_debounce();
         self.cancel_translation();
         self.cursor_stack.clear();
         self.current_cursor = None;
         self.selected_event = None;
+        self.cards_dirty = true;
+        self.footer_dirty = true;
         self.start_page_fetch(services);
     }
 
@@ -471,7 +573,8 @@ impl PredictionSelector {
         }
         if self.selected_event.as_ref() != Some(&event) {
             self.selected_event = Some(event);
-            self.dirty = true;
+            self.selection_dirty = true;
+            self.footer_dirty = true;
         }
     }
 
@@ -490,6 +593,8 @@ impl PredictionSelector {
         let prev = self.current_cursor.take();
         self.cursor_stack.push(prev);
         self.current_cursor = Some(next_cursor);
+        self.cards_dirty = true;
+        self.footer_dirty = true;
         self.start_page_fetch(services);
         true
     }
@@ -503,6 +608,8 @@ impl PredictionSelector {
         };
         self.cancel_translation();
         self.current_cursor = prev;
+        self.cards_dirty = true;
+        self.footer_dirty = true;
         self.start_page_fetch(services);
         true
     }
@@ -514,11 +621,29 @@ impl PredictionSelector {
         if self.translate_button_state(services) != TranslateButtonState::Ready {
             return false;
         }
-        let cards: Vec<PredictionEventCard> = match &self.page_state {
-            PageState::Ready(page) => page.events.clone(),
+        let (card_refs, chunks) = match &self.page_state {
+            PageState::Ready(page) if !page.events.is_empty() => {
+                let refs: Vec<PredictionEventRef> =
+                    page.events.iter().map(|c| c.event.clone()).collect();
+                let mut chunks = Vec::new();
+                for chunk_start in (0..page.events.len()).step_by(TRANSLATE_CARDS_PER_CHUNK) {
+                    let chunk_end =
+                        (chunk_start + TRANSLATE_CARDS_PER_CHUNK).min(page.events.len());
+                    let batch_items = build_chunk_translation_items(
+                        &page.events[chunk_start..chunk_end],
+                        chunk_start,
+                        &self.translated_titles,
+                        &self.translated_options,
+                    );
+                    if !batch_items.is_empty() {
+                        chunks.push(batch_items);
+                    }
+                }
+                (refs, chunks)
+            }
             _ => return false,
         };
-        if cards.is_empty() {
+        if chunks.is_empty() {
             return false;
         }
 
@@ -530,31 +655,20 @@ impl PredictionSelector {
         self.translate_cancel = Some(cancel);
         self.translation_in_flight = true;
         self.translate_error = None;
-        self.translate_card_refs = cards.iter().map(|c| c.event.clone()).collect();
-        self.dirty = true;
+        self.translate_card_refs = card_refs;
+        self.filters_dirty = true;
 
         let (tx, rx) = mpsc::unbounded_channel();
         self.translate_rx = Some(rx);
 
         let translator = Arc::clone(&services.ai_translator);
         let target_lang = SmolStr::new_static(tr.locale().as_str());
-        let existing_titles = self.translated_titles.clone();
-        let existing_options = self.translated_options.clone();
+        let dispatcher = self.dispatcher.clone();
 
         services.runtime.spawn(async move {
-            for chunk_start in (0..cards.len()).step_by(TRANSLATE_CARDS_PER_CHUNK) {
+            for batch_items in chunks {
                 if task_cancel.is_cancelled() {
                     break;
-                }
-                let chunk_end = (chunk_start + TRANSLATE_CARDS_PER_CHUNK).min(cards.len());
-                let batch_items = build_chunk_translation_items(
-                    &cards[chunk_start..chunk_end],
-                    chunk_start,
-                    &existing_titles,
-                    &existing_options,
-                );
-                if batch_items.is_empty() {
-                    continue;
                 }
 
                 let call = timeout(
@@ -575,9 +689,15 @@ impl PredictionSelector {
                         if tx.send(TranslateMsg::Chunk { generation, pairs }).is_err() {
                             return;
                         }
+                        if let Some(d) = &dispatcher {
+                            d.wake();
+                        }
                     }
                     Ok(Err(reason)) => {
                         let _ = tx.send(TranslateMsg::Error { generation, reason });
+                        if let Some(d) = &dispatcher {
+                            d.wake();
+                        }
                         break;
                     }
                     Err(_) => {
@@ -585,11 +705,17 @@ impl PredictionSelector {
                             generation,
                             reason: SmolStr::new_static("translation timed out after 20s"),
                         });
+                        if let Some(d) = &dispatcher {
+                            d.wake();
+                        }
                         break;
                     }
                 }
             }
             let _ = tx.send(TranslateMsg::Finished { generation });
+            if let Some(d) = &dispatcher {
+                d.wake();
+            }
         });
         true
     }
@@ -604,7 +730,7 @@ impl PredictionSelector {
         if self.translation_in_flight || self.translate_error.is_some() {
             self.translation_in_flight = false;
             self.translate_error = None;
-            self.dirty = true;
+            self.filters_dirty = true;
         }
     }
 
@@ -613,11 +739,12 @@ impl PredictionSelector {
             return None;
         }
         let event = self.selected_event.clone()?;
+        self.cancel_debounce();
         self.cancel_fetch();
         self.cancel_translation();
         let selection = InstrumentSelection::new(ListingKey::new(event.route, event.event_id));
         self.closed = true;
-        self.dirty = true;
+        self.cards_dirty = true;
         if let Some(callback) = self.on_pick.take() {
             callback(selection.clone());
         }
@@ -625,11 +752,12 @@ impl PredictionSelector {
     }
 
     pub fn cancel(&mut self) {
+        self.cancel_debounce();
         self.cancel_fetch();
         self.cancel_translation();
         self.on_pick.take();
         self.closed = true;
-        self.dirty = true;
+        self.cards_dirty = true;
     }
 
     pub fn handle_key(&mut self, code: KeyCode) -> bool {
@@ -714,42 +842,57 @@ impl PredictionSelector {
 
         if !was_loaded && target_loaded {
             self.pending_focus_search = true;
+            self.mark_all_dirty();
             self.start_page_fetch(services);
         } else if was_loaded && !target_loaded {
             self.pending_focus_search = false;
+            self.cancel_debounce();
             self.cancel_fetch();
             self.cancel_translation();
             self.categories.clear();
             self.active_category = None;
-            self.debounce_remaining_s = None;
             self.cursor_stack.clear();
             self.current_cursor = None;
             self.selected_event = None;
             self.page_state = PageState::Idle;
-            self.dirty = true;
+            self.mark_all_dirty();
         } else {
-            self.dirty = true;
+            if venues_changed || states_changed {
+                self.venues_dirty = true;
+            }
+            if !target_loaded && (states_changed || network_changed) {
+                self.cards_dirty = true;
+            }
         }
     }
 
-    pub fn tick(&mut self, services: &ShellServices, tr: &Translate, dt_s: f64) -> bool {
+    pub fn tick(&mut self, services: &ShellServices, tr: &Translate, _dt_s: f64) -> bool {
         if self.closed {
             return false;
         }
 
         let mut changed = false;
 
-        if let Some(remaining) = self.debounce_remaining_s.as_mut() {
-            *remaining -= dt_s.max(0.0);
-            if *remaining <= 0.0 {
-                self.debounce_remaining_s = None;
-                if self.active_venue_loaded {
-                    self.cursor_stack.clear();
-                    self.current_cursor = None;
-                    self.selected_event = None;
-                    self.start_page_fetch(services);
-                    changed = true;
+        let mut debounce_fired = false;
+        if let Some(rx) = &mut self.debounce_rx {
+            while let Ok(generation) = rx.try_recv() {
+                if generation == self.debounce_generation {
+                    debounce_fired = true;
                 }
+            }
+        }
+        if debounce_fired {
+            self.debounce_cancel = None;
+            self.debounce_rx = None;
+            self.debounce_pending = false;
+            if self.active_venue_loaded {
+                self.cursor_stack.clear();
+                self.current_cursor = None;
+                self.selected_event = None;
+                self.cards_dirty = true;
+                self.footer_dirty = true;
+                self.start_page_fetch(services);
+                changed = true;
             }
         }
 
@@ -771,7 +914,9 @@ impl PredictionSelector {
                         self.page_state = PageState::Failed(err);
                     }
                 }
-                self.dirty = true;
+                self.filters_dirty = true;
+                self.cards_dirty = true;
+                self.footer_dirty = true;
                 changed = true;
             }
         }
@@ -805,7 +950,8 @@ impl PredictionSelector {
                                     .insert((ev_ref.clone(), opt_idx), SmolStr::new(trimmed));
                             }
                         }
-                        self.dirty = true;
+                        self.translations_dirty = true;
+                        self.filters_dirty = true;
                         changed = true;
                     }
                     TranslateMsg::Error { generation, reason } => {
@@ -813,7 +959,7 @@ impl PredictionSelector {
                             continue;
                         }
                         self.translate_error = Some(reason);
-                        self.dirty = true;
+                        self.filters_dirty = true;
                         changed = true;
                     }
                     TranslateMsg::Finished { generation } => {
@@ -821,7 +967,7 @@ impl PredictionSelector {
                             continue;
                         }
                         translate_done = true;
-                        self.dirty = true;
+                        self.filters_dirty = true;
                         changed = true;
                     }
                 }
@@ -847,7 +993,7 @@ impl PredictionSelector {
                     if !self.active_venue_loaded {
                         continue;
                     }
-                    if self.debounce_remaining_s.is_some() {
+                    if self.debounce_pending {
                         self.flush_search_now(services);
                     } else if self.selected_event.is_some() {
                         let _ = self.confirm();
@@ -872,6 +1018,8 @@ impl PredictionSelector {
                 PredictionAction::Retry => {
                     if self.active_venue_loaded {
                         self.cancel_translation();
+                        self.cards_dirty = true;
+                        self.footer_dirty = true;
                         self.start_page_fetch(services);
                     }
                 }
@@ -902,6 +1050,8 @@ impl PredictionSelector {
         self.search_input = None;
         self.second_row = None;
         self.body_host = None;
+        self.mounted_cards.clear();
+        self.footer_handles = None;
     }
 
     pub fn unmount_animated(&mut self, window: &mut Window, _theme: &Theme) {
@@ -914,6 +1064,8 @@ impl PredictionSelector {
         self.search_input = None;
         self.second_row = None;
         self.body_host = None;
+        self.mounted_cards.clear();
+        self.footer_handles = None;
     }
 
     pub fn rebuild(
@@ -925,13 +1077,13 @@ impl PredictionSelector {
     ) {
         if self.closed {
             self.unmount(window);
-            self.dirty = false;
+            self.clear_dirty_flags();
             return;
         }
 
         let viewport = window.viewport();
-        let data_tz = services.config.current().data_time_zone;
-        let network = services.config.current().network.clone();
+        let cfg = services.config.current();
+        let data_tz = cfg.data_time_zone;
         let translate_state = self.translate_button_state(services);
         let is_loaded = self.active_venue_loaded;
         let show_second_row =
@@ -946,17 +1098,25 @@ impl PredictionSelector {
             && self.search_slot.is_some_and(|node| window.is_alive(node))
             && self.second_row.is_some_and(|node| window.is_alive(node))
             && self.body_host.is_some_and(|node| window.is_alive(node))
-            && self
-                .mounted_modal
-                .as_ref()
-                .and_then(ModalHandle::footer)
-                .is_some_and(|node| window.is_alive(node))
+            && self.footer_handles.as_ref().is_some_and(|fh| {
+                window.is_alive(fh.pager_node)
+                    && window.is_alive(fh.prev_btn.root())
+                    && window.is_alive(fh.page_text_node)
+                    && window.is_alive(fh.next_btn.root())
+                    && window.is_alive(fh.confirm_btn.root())
+            })
             && self.last_theme_config == Some(theme.config)
             && self.last_locale == Some(tr.locale())
             && self.last_viewport == viewport;
 
         if can_patch_in_place {
-            if !self.dirty {
+            if self.last_translate_state != Some(translate_state) {
+                self.filters_dirty = true;
+            }
+            if self.last_data_tz != Some(data_tz) {
+                self.cards_dirty = true;
+            }
+            if !self.any_content_dirty() {
                 if is_loaded
                     && self.pending_focus_search
                     && let Some(search) = &self.search_input
@@ -966,31 +1126,45 @@ impl PredictionSelector {
                 }
                 return;
             }
-            if let Some(search_slot) = self.search_slot {
-                let _ = window.set_layout_style(search_slot, search_slot_layout(is_loaded));
-            }
-            if let Some(search) = &mut self.search_input {
-                search.set_disabled(window, !is_loaded, theme);
-                if is_loaded && search.value(window) != self.search_query.as_str() {
-                    search.set_value(window, self.search_query.as_str(), false);
+
+            let loaded_changed = self.last_loaded_rendered != is_loaded;
+            if self.header_dirty || loaded_changed {
+                if loaded_changed && let Some(search_slot) = self.search_slot {
+                    let _ = window.set_layout_style(search_slot, search_slot_layout(is_loaded));
                 }
-                if is_loaded && self.pending_focus_search {
-                    if window.focus_node(search.text_node(), false) {
-                        self.pending_focus_search = false;
+                if let Some(search) = &mut self.search_input {
+                    if loaded_changed {
+                        search.set_disabled(window, !is_loaded, theme);
                     }
-                } else if !is_loaded
-                    && window.focused_node() == Some(search.text_node())
-                    && let Some(modal) = self.mounted_modal()
-                {
-                    let _ = window.focus_node(modal, false);
+                    if is_loaded && search.value(window) != self.search_query.as_str() {
+                        search.set_value(window, self.search_query.as_str(), false);
+                    }
+                    if is_loaded && self.pending_focus_search {
+                        if window.focus_node(search.text_node(), false) {
+                            self.pending_focus_search = false;
+                        }
+                    } else if !is_loaded
+                        && window.focused_node() == Some(search.text_node())
+                        && let Some(modal) = self.mounted_modal()
+                    {
+                        let _ = window.focus_node(modal, false);
+                    }
                 }
+                self.header_dirty = false;
             }
-            if let Some(venues_host) = self.venues_host {
+
+            if self.venues_dirty
+                && let Some(venues_host) = self.venues_host
+            {
                 window.clear_children(venues_host);
                 let mut ctx = UiContext::new(window, Arc::clone(theme));
                 self.mount_venues_column(&mut ctx, venues_host, tr);
+                self.venues_dirty = false;
             }
-            if let Some(second_row) = self.second_row {
+
+            if (self.filters_dirty || loaded_changed)
+                && let Some(second_row) = self.second_row
+            {
                 let _ = window.set_layout_style(
                     second_row,
                     second_row_layout(show_second_row, theme.spacing.sm),
@@ -1000,18 +1174,38 @@ impl PredictionSelector {
                     let mut ctx = UiContext::new(window, Arc::clone(theme));
                     self.mount_second_row_contents(&mut ctx, second_row, translate_state, tr);
                 }
+                self.last_translate_state = Some(translate_state);
+                self.filters_dirty = false;
             }
-            if let Some(body_host) = self.body_host {
-                window.clear_children(body_host);
-                let mut ctx = UiContext::new(window, Arc::clone(theme));
-                self.mount_body_contents(&mut ctx, body_host, &network, data_tz, tr);
+
+            if self.cards_dirty || loaded_changed {
+                if let Some(body_host) = self.body_host {
+                    window.clear_children(body_host);
+                    let mut ctx = UiContext::new(window, Arc::clone(theme));
+                    self.mounted_cards =
+                        self.mount_body_contents(&mut ctx, body_host, &cfg.network, data_tz, tr);
+                }
+                self.last_data_tz = Some(data_tz);
+                self.cards_dirty = false;
+                self.selection_dirty = false;
+                self.translations_dirty = false;
+            } else {
+                if self.selection_dirty {
+                    self.patch_card_selection(window, theme);
+                    self.selection_dirty = false;
+                }
+                if self.translations_dirty {
+                    self.patch_card_translations(window, tr);
+                    self.translations_dirty = false;
+                }
             }
-            if let Some(footer) = self.mounted_modal.as_ref().and_then(ModalHandle::footer) {
-                window.clear_children(footer);
-                let mut ctx = UiContext::new(window, Arc::clone(theme));
-                self.mount_footer(&mut ctx, footer, tr);
+
+            if self.footer_dirty || loaded_changed {
+                self.patch_footer(window, theme, tr);
+                self.footer_dirty = false;
             }
-            self.dirty = false;
+
+            self.last_loaded_rendered = is_loaded;
             return;
         }
 
@@ -1024,13 +1218,15 @@ impl PredictionSelector {
         self.pending_focus_search = false;
         self.unmount(window);
 
-        let modal_w = if viewport.width.value() > 0.0 {
-            (viewport.width.value() - 24.0).clamp(760.0, MODAL_WIDTH)
+        let vw = viewport.width.value();
+        let vh = viewport.height.value();
+        let modal_w = if vw.is_finite() && vw > 0.0 {
+            clamp_f32(vw - 24.0, 760.0, MODAL_WIDTH)
         } else {
             MODAL_WIDTH
         };
-        let modal_h = if viewport.height.value() > 0.0 {
-            (viewport.height.value() - 24.0).clamp(380.0, MODAL_HEIGHT)
+        let modal_h = if vh.is_finite() && vh > 0.0 {
+            clamp_f32(vh - 24.0, 380.0, MODAL_HEIGHT)
         } else {
             MODAL_HEIGHT
         };
@@ -1162,8 +1358,9 @@ impl PredictionSelector {
                 .overflow_hidden(),
             VisualStyle::default(),
         );
-        self.mount_body_contents(&mut ctx, body_host, &network, data_tz, tr);
-        self.mount_footer(&mut ctx, footer, tr);
+        let mounted_cards =
+            self.mount_body_contents(&mut ctx, body_host, &cfg.network, data_tz, tr);
+        let footer_handles = self.mount_footer(&mut ctx, footer, tr);
 
         let search_node = search_handle.text_node();
         self.mounted_modal = Some(modal_handle);
@@ -1173,11 +1370,16 @@ impl PredictionSelector {
         self.search_input = Some(search_handle);
         self.second_row = Some(second_row);
         self.body_host = Some(body_host);
+        self.mounted_cards = mounted_cards;
+        self.footer_handles = Some(footer_handles);
         self.last_theme_config = Some(theme.config);
         self.last_locale = Some(tr.locale());
         self.last_viewport = viewport;
+        self.last_data_tz = Some(data_tz);
+        self.last_translate_state = Some(translate_state);
+        self.last_loaded_rendered = is_loaded;
         self.has_mounted_once = true;
-        self.dirty = false;
+        self.clear_dirty_flags();
 
         if should_focus_search {
             self.pending_focus_search = !ctx.window.focus_node(search_node, false);
@@ -1380,7 +1582,7 @@ impl PredictionSelector {
         network: &NetworkSettings,
         data_tz: DataTimeZone,
         tr: &Translate,
-    ) {
+    ) -> Vec<MountedCardHandle> {
         let palette = ctx.theme.palette;
         let sp = ctx.theme.spacing;
         if !self.active_venue_loaded {
@@ -1405,7 +1607,7 @@ impl PredictionSelector {
                     .icon(Some(IconName::WifiSlash))
                     .mount(ctx, body);
             }
-            return;
+            return Vec::new();
         }
 
         match &self.page_state {
@@ -1428,6 +1630,7 @@ impl PredictionSelector {
                     palette.text_muted,
                     LayoutStyle::default(),
                 );
+                Vec::new()
             }
             PageState::Failed(err) => {
                 let err_box = ctx.mount_box(
@@ -1455,13 +1658,14 @@ impl PredictionSelector {
                     .mount_with(ctx, err_box, move || {
                         retry_q.borrow_mut().push(PredictionAction::Retry);
                     });
+                Vec::new()
             }
             PageState::Ready(page) => {
                 if page.events.is_empty() {
                     EmptyState::new(tr.text("prediction_selector.no_matching_events"))
                         .icon(Some(IconName::Search))
                         .mount(ctx, body);
-                    return;
+                    return Vec::new();
                 }
 
                 let scroll_vp = ScrollArea::new()
@@ -1484,6 +1688,7 @@ impl PredictionSelector {
                     VisualStyle::default(),
                 );
 
+                let mut handles = Vec::with_capacity(page.events.len());
                 for row_cards in page.events.chunks(GRID_COLUMNS) {
                     let grid_row = ctx.mount_box(
                         grid,
@@ -1495,7 +1700,7 @@ impl PredictionSelector {
                         VisualStyle::default(),
                     );
                     for card in row_cards {
-                        self.mount_event_card(ctx, grid_row, card, data_tz, tr);
+                        handles.push(self.mount_event_card(ctx, grid_row, card, data_tz, tr));
                     }
                     for _ in row_cards.len()..GRID_COLUMNS {
                         ctx.mount_box(
@@ -1508,6 +1713,7 @@ impl PredictionSelector {
                         );
                     }
                 }
+                handles
             }
         }
     }
@@ -1519,7 +1725,7 @@ impl PredictionSelector {
         card: &PredictionEventCard,
         data_tz: DataTimeZone,
         tr: &Translate,
-    ) {
+    ) -> MountedCardHandle {
         let palette = ctx.theme.palette;
         let sp = ctx.theme.spacing;
         let is_selected = self.selected_event.as_ref() == Some(&card.event);
@@ -1603,7 +1809,7 @@ impl PredictionSelector {
         title_style.wrap = TextWrap::Word;
         title_style.overflow = TextOverflow::Ellipsis;
         title_style.max_lines = Some(2);
-        ctx.mount_text_styled(
+        let title_node = ctx.mount_text_styled(
             top_group,
             display_title,
             title_style,
@@ -1623,7 +1829,8 @@ impl PredictionSelector {
                 .overflow_hidden(),
             VisualStyle::default(),
         );
-        Badge::new(truncate_chars(&card.category.label, 14))
+        let category_label = truncate_chars(&card.category.label, 14);
+        let category_badge = Badge::new(category_label.clone())
             .tone(if is_selected {
                 BadgeTone::Accent
             } else {
@@ -1651,6 +1858,7 @@ impl PredictionSelector {
             VisualStyle::default(),
         );
 
+        let mut option_label_nodes = SmallVec::new();
         for (opt_idx, opt) in card.options.iter().take(MAX_CARD_OPTIONS).enumerate() {
             let opt_label = if use_translations {
                 self.translated_options
@@ -1663,7 +1871,7 @@ impl PredictionSelector {
             let (ratio, pct_text) = match opt.probability {
                 Some(prob) => {
                     let frac = decimal_probability(prob);
-                    let pct_int = (frac * 100.0).round().clamp(0.0, 100.0) as u8;
+                    let pct_int = clamp_f64((frac * 100.0).round(), 0.0, 100.0) as u8;
                     (frac as f32, format_smolstr!("{pct_int}%"))
                 }
                 None => (0.0, SmolStr::new_static("—")),
@@ -1684,12 +1892,13 @@ impl PredictionSelector {
             opt_style.wrap = TextWrap::NoWrap;
             opt_style.overflow = TextOverflow::Ellipsis;
             opt_style.max_lines = Some(1);
-            ctx.mount_text_styled(
+            let opt_node = ctx.mount_text_styled(
                 opt_row,
                 opt_label,
                 opt_style,
                 LayoutStyle::default().width(px(74.0)).flex_shrink(0.0),
             );
+            option_label_nodes.push(opt_node);
 
             let bar_wrap = ctx.mount_box(
                 opt_row,
@@ -1724,9 +1933,90 @@ impl PredictionSelector {
                 LayoutStyle::default(),
             );
         }
+
+        MountedCardHandle {
+            event: card.event.clone(),
+            root: box_node,
+            title_node,
+            category_badge,
+            category_label,
+            option_label_nodes,
+            selected: is_selected,
+        }
     }
 
-    fn mount_footer(&self, ctx: &mut UiContext<'_>, footer: NodeId, tr: &Translate) {
+    fn patch_card_selection(&mut self, window: &mut Window, theme: &Theme) {
+        let palette = theme.palette;
+        for card in &mut self.mounted_cards {
+            let now_selected = self.selected_event.as_ref() == Some(&card.event);
+            if card.selected == now_selected {
+                continue;
+            }
+            if !window.is_alive(card.root) {
+                continue;
+            }
+            let card_visual = if now_selected {
+                VisualStyle::default()
+                    .with_background(palette.accent_soft)
+                    .with_radius(theme.radius.base)
+            } else {
+                theme.surface_visual(SurfaceRole::SectionCard)
+            };
+            let _ = window.set_visual_style(card.root, card_visual);
+            window.set_text_color(
+                card.title_node,
+                if now_selected {
+                    palette.accent
+                } else {
+                    palette.text_primary
+                },
+            );
+            card.category_badge.set_content(
+                window,
+                card.category_label.clone(),
+                if now_selected {
+                    BadgeTone::Accent
+                } else {
+                    BadgeTone::Neutral
+                },
+                theme,
+            );
+            card.selected = now_selected;
+        }
+    }
+
+    fn patch_card_translations(&mut self, window: &mut Window, tr: &Translate) {
+        if tr.locale() == Locale::En {
+            return;
+        }
+        let PageState::Ready(page) = &self.page_state else {
+            return;
+        };
+        for (handle, card) in self.mounted_cards.iter().zip(page.events.iter()) {
+            if handle.event != card.event || !window.is_alive(handle.root) {
+                continue;
+            }
+            if let Some(title) = self.translated_titles.get(&card.event)
+                && window.text(handle.title_node) != Some(title.as_str())
+            {
+                let _ = window.set_text(handle.title_node, title.clone());
+            }
+            for (opt_idx, &opt_node) in handle.option_label_nodes.iter().enumerate() {
+                if let Some(label) = self.translated_options.get(&(card.event.clone(), opt_idx))
+                    && window.text(opt_node) != Some(label.as_str())
+                {
+                    let _ = window.set_text(opt_node, label.clone());
+                }
+            }
+        }
+    }
+
+    fn mount_footer(
+        &self,
+        ctx: &mut UiContext<'_>,
+        footer: NodeId,
+        tr: &Translate,
+    ) -> PredictionFooterHandles {
         let palette = ctx.theme.palette;
         let sp = ctx.theme.spacing;
         let is_loading = self.is_loading();
@@ -1738,45 +2028,40 @@ impl PredictionSelector {
                 _ => false,
             };
 
-        let pager = ctx.mount_box(
+        let pager_node = ctx.mount_box(
             footer,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .gap(sp.sm, px(0.0)),
+            pager_row_layout(sp.sm, is_loaded),
             VisualStyle::default(),
         );
 
-        if is_loaded {
-            let prev_q = Rc::clone(&self.actions);
-            Button::new(tr.text("prediction_selector.previous"))
-                .tone(ButtonTone::Default)
-                .size(ControlSize::Xs)
-                .leading_icon(IconName::ChevronLeft)
-                .disabled(!has_prev || is_loading)
-                .mount_with(ctx, pager, move || {
-                    prev_q.borrow_mut().push(PredictionAction::PrevPage);
-                });
+        let prev_q = Rc::clone(&self.actions);
+        let prev_btn = Button::new(tr.text("prediction_selector.previous"))
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Xs)
+            .leading_icon(IconName::ChevronLeft)
+            .disabled(!has_prev || is_loading)
+            .mount_with(ctx, pager_node, move || {
+                prev_q.borrow_mut().push(PredictionAction::PrevPage);
+            });
 
-            let page_num = self.page_number();
-            ctx.mount_text(
-                pager,
-                i18n::t!(tr, "prediction_selector.page", page = page_num),
-                TextRole::Meta,
-                palette.text_secondary,
-                LayoutStyle::default(),
-            );
+        let page_num = self.page_number();
+        let page_text_node = ctx.mount_text(
+            pager_node,
+            i18n::t!(tr, "prediction_selector.page", page = page_num),
+            TextRole::Meta,
+            palette.text_secondary,
+            LayoutStyle::default(),
+        );
 
-            let next_q = Rc::clone(&self.actions);
-            Button::new(tr.text("prediction_selector.next"))
-                .tone(ButtonTone::Default)
-                .size(ControlSize::Xs)
-                .trailing_icon(IconName::ChevronRight)
-                .disabled(!has_next || is_loading)
-                .mount_with(ctx, pager, move || {
-                    next_q.borrow_mut().push(PredictionAction::NextPage);
-                });
-        }
+        let next_q = Rc::clone(&self.actions);
+        let next_btn = Button::new(tr.text("prediction_selector.next"))
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Xs)
+            .trailing_icon(IconName::ChevronRight)
+            .disabled(!has_next || is_loading)
+            .mount_with(ctx, pager_node, move || {
+                next_q.borrow_mut().push(PredictionAction::NextPage);
+            });
 
         let right = ctx.mount_box(
             footer,
@@ -1795,14 +2080,73 @@ impl PredictionSelector {
                 cancel_q.borrow_mut().push(PredictionAction::Cancel);
             });
 
+        let confirm_disabled = !is_loaded || self.selected_event.is_none();
         let ok_q = Rc::clone(&self.actions);
-        Button::new(tr.text("common.confirm"))
+        let confirm_btn = Button::new(tr.text("common.confirm"))
             .tone(ButtonTone::Primary)
             .size(ControlSize::Sm)
-            .disabled(!is_loaded || self.selected_event.is_none())
+            .disabled(confirm_disabled)
             .mount_with(ctx, right, move || {
                 ok_q.borrow_mut().push(PredictionAction::Confirm);
             });
+
+        PredictionFooterHandles {
+            pager_node,
+            prev_btn,
+            page_text_node,
+            next_btn,
+            confirm_btn,
+            last_is_loaded: is_loaded,
+            last_has_prev: has_prev,
+            last_has_next: has_next,
+            last_is_loading: is_loading,
+            last_page_num: page_num,
+            last_confirm_disabled: confirm_disabled,
+        }
+    }
+
+    fn patch_footer(&mut self, window: &mut Window, theme: &Theme, tr: &Translate) {
+        let is_loading = self.is_loading();
+        let is_loaded = self.active_venue_loaded;
+        let has_prev = is_loaded && !self.cursor_stack.is_empty();
+        let has_next = is_loaded
+            && match &self.page_state {
+                PageState::Ready(page) => page.next_cursor.is_some(),
+                _ => false,
+            };
+        let page_num = self.page_number();
+        let confirm_disabled = !is_loaded || self.selected_event.is_none();
+
+        let Some(fh) = &mut self.footer_handles else {
+            return;
+        };
+        if fh.last_is_loaded != is_loaded {
+            let _ = window
+                .set_layout_style(fh.pager_node, pager_row_layout(theme.spacing.sm, is_loaded));
+            fh.last_is_loaded = is_loaded;
+        }
+        let prev_disabled = !has_prev || is_loading;
+        if fh.last_has_prev != has_prev || fh.last_is_loading != is_loading {
+            fh.prev_btn.set_disabled(window, prev_disabled, theme);
+            fh.last_has_prev = has_prev;
+        }
+        let next_disabled = !has_next || is_loading;
+        if fh.last_has_next != has_next || fh.last_is_loading != is_loading {
+            fh.next_btn.set_disabled(window, next_disabled, theme);
+            fh.last_has_next = has_next;
+        }
+        fh.last_is_loading = is_loading;
+        if fh.last_page_num != page_num {
+            let _ = window.set_text(
+                fh.page_text_node,
+                i18n::t!(tr, "prediction_selector.page", page = page_num),
+            );
+            fh.last_page_num = page_num;
+        }
+        if fh.last_confirm_disabled != confirm_disabled {
+            fh.confirm_btn.set_disabled(window, confirm_disabled, theme);
+            fh.last_confirm_disabled = confirm_disabled;
+        }
     }
 
     fn has_untranslated_content(&self) -> bool {
@@ -1839,7 +2183,9 @@ impl PredictionSelector {
             )
         }) else {
             self.page_state = PageState::Idle;
-            self.dirty = true;
+            self.cards_dirty = true;
+            self.filters_dirty = true;
+            self.footer_dirty = true;
             return;
         };
 
@@ -1849,7 +2195,9 @@ impl PredictionSelector {
         let task_cancel = cancel.clone();
         self.fetch_cancel = Some(cancel);
         self.page_state = PageState::Loading;
-        self.dirty = true;
+        self.cards_dirty = true;
+        self.filters_dirty = true;
+        self.footer_dirty = true;
 
         let trimmed = self.search_query.trim();
         let query = PredictionEventsQuery {
@@ -1864,6 +2212,7 @@ impl PredictionSelector {
         self.fetch_rx = Some(rx);
 
         let market_data = Arc::clone(&services.market_data);
+        let dispatcher = self.dispatcher.clone();
         services.runtime.spawn(async move {
             let req = timeout(FETCH_TIMEOUT, market_data.prediction_events(query));
             let outcome = tokio::select! {
@@ -1878,7 +2227,11 @@ impl PredictionSelector {
                     seconds: FETCH_TIMEOUT.as_secs(),
                 }),
             };
-            let _ = tx.send(FetchMsg::Finished { generation, result });
+            if tx.send(FetchMsg::Finished { generation, result }).is_ok()
+                && let Some(d) = dispatcher
+            {
+                d.wake();
+            }
         });
     }
 
@@ -1889,6 +2242,48 @@ impl PredictionSelector {
         self.fetch_generation = self.fetch_generation.wrapping_add(1).max(1);
         self.fetch_rx = None;
     }
+
+    fn schedule_debounce(&mut self) {
+        self.cancel_debounce();
+        self.debounce_generation = self.debounce_generation.wrapping_add(1).max(1);
+        let generation = self.debounce_generation;
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        self.debounce_cancel = Some(cancel);
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.debounce_rx = Some(rx);
+        self.debounce_pending = true;
+        let dispatcher = self.dispatcher.clone();
+        self.runtime.spawn(async move {
+            tokio::select! {
+                biased;
+                () = task_cancel.cancelled() => return,
+                () = tokio::time::sleep(SEARCH_DEBOUNCE) => {}
+            }
+            if tx.send(generation).is_ok()
+                && let Some(d) = dispatcher
+            {
+                d.wake();
+            }
+        });
+    }
+
+    fn cancel_debounce(&mut self) {
+        if let Some(cancel) = self.debounce_cancel.take() {
+            cancel.cancel();
+        }
+        self.debounce_generation = self.debounce_generation.wrapping_add(1).max(1);
+        self.debounce_rx = None;
+        self.debounce_pending = false;
+    }
+}
+
+fn pager_row_layout(gap_x: ui::math::LogicalPx, visible: bool) -> LayoutStyle {
+    let base = LayoutStyle::default()
+        .row()
+        .align_center()
+        .gap(gap_x, px(0.0));
+    if visible { base } else { base.display_none() }
 }
 
 fn search_slot_layout(visible: bool) -> LayoutStyle {
@@ -1958,7 +2353,7 @@ pub fn format_end_date(end_time: Option<UnixMillis>, tz: DataTimeZone) -> Option
 }
 
 fn decimal_probability(prob: Decimal) -> f64 {
-    f64::try_from(prob).unwrap_or(0.0).clamp(0.0, 1.0)
+    clamp_f64(f64::try_from(prob).unwrap_or(0.0), 0.0, 1.0)
 }
 
 fn build_chunk_translation_items(

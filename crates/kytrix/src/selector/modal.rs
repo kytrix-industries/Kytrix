@@ -3,7 +3,10 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use config::schema::NetworkSettings;
+use config::{
+    hub::{NetworkSnapshot, VenuesSnapshot},
+    schema::NetworkSettings,
+};
 use i18n::{locale::Locale, translate::Translate};
 use market_model::{
     error::VenueLoadState,
@@ -17,6 +20,7 @@ use ui::{
     event::KeyCode,
     interaction::PopupId,
     math::LogicalSize,
+    runtime::types::Dispatcher,
     theme::{Theme, ThemeConfig},
 };
 use widget::{
@@ -25,7 +29,7 @@ use widget::{
 };
 
 use crate::{
-    app::services::ShellServices,
+    app::{ai_runtime::AiModelRuntimeState, services::ShellServices},
     selector::{
         prediction::PredictionSelector,
         trading::{TradingSelector, snapshot_venue_states},
@@ -97,15 +101,20 @@ impl ActiveSelector {
 
 pub struct InstrumentSelectorModal {
     active: Option<ActiveSelector>,
+    dispatcher: Option<Dispatcher>,
     generation: u64,
     active_generation: Arc<AtomicU64>,
     pending_unmount: Vec<PopupId>,
     pending_shell_requests: Vec<SelectorShellRequest>,
     venue_states_rx: Option<watch::Receiver<Arc<[(VenueId, VenueLoadState)]>>>,
+    venues_cfg_rx: Option<watch::Receiver<Arc<VenuesSnapshot>>>,
     catalog_gen_rx: Option<watch::Receiver<u64>>,
+    network_rx: Option<watch::Receiver<Arc<NetworkSnapshot>>>,
+    ai_state_rx: Option<watch::Receiver<AiModelRuntimeState>>,
     last_catalog_gen: u64,
     last_venue_states: [(VenueLoadState, bool); VenueId::ALL.len()],
     last_network: Option<NetworkSettings>,
+    last_network_gen: u64,
     last_locale: Option<Locale>,
     last_theme_config: Option<ThemeConfig>,
     last_viewport: LogicalSize,
@@ -122,19 +131,31 @@ impl InstrumentSelectorModal {
     pub fn new() -> Self {
         Self {
             active: None,
+            dispatcher: None,
             generation: 0,
             active_generation: Arc::new(AtomicU64::new(0)),
             pending_unmount: Vec::new(),
             pending_shell_requests: Vec::new(),
             venue_states_rx: None,
+            venues_cfg_rx: None,
             catalog_gen_rx: None,
+            network_rx: None,
+            ai_state_rx: None,
             last_catalog_gen: 0,
             last_venue_states: std::array::from_fn(|_| (VenueLoadState::Unloaded, false)),
             last_network: None,
+            last_network_gen: 0,
             last_locale: None,
             last_theme_config: None,
             last_viewport: LogicalSize::ZERO,
             last_ai_model_id: None,
+        }
+    }
+
+    pub fn set_dispatcher(&mut self, dispatcher: Dispatcher) {
+        self.dispatcher = Some(dispatcher.clone());
+        if let Some(ActiveSelector::Prediction(sel)) = self.active.as_mut() {
+            sel.set_dispatcher(dispatcher);
         }
     }
 
@@ -150,21 +171,41 @@ impl InstrumentSelectorModal {
         let my_gen = self.generation;
         self.active_generation.store(my_gen, Ordering::Release);
 
-        self.venue_states_rx = Some(services.venue_directory.subscribe_states());
-        self.catalog_gen_rx = Some(services.catalog.subscribe_generation());
+        let mut venue_states_rx = services.venue_directory.subscribe_states();
+        let _ = venue_states_rx.borrow_and_update();
+        let mut venues_cfg_rx = services.config.subscribe_venues();
+        let _ = venues_cfg_rx.borrow_and_update();
+        let mut catalog_gen_rx = services.catalog.subscribe_generation();
+        let _ = catalog_gen_rx.borrow_and_update();
+        let mut network_rx = services.config.subscribe_network();
+        let net_snap = network_rx.borrow_and_update().clone();
+        let mut ai_state_rx = services.ai_translator.subscribe();
+        let _ = ai_state_rx.borrow_and_update();
+
+        self.venue_states_rx = Some(venue_states_rx);
+        self.venues_cfg_rx = Some(venues_cfg_rx);
+        self.catalog_gen_rx = Some(catalog_gen_rx);
+        self.network_rx = Some(network_rx);
+        self.ai_state_rx = Some(ai_state_rx);
+
         let venue_states = snapshot_venue_states(services.venue_directory.as_ref());
         let catalog = services.catalog.snapshot();
-        let network = services.config.current().network.clone();
+        let network = net_snap.settings.clone();
         self.last_catalog_gen = catalog.generation();
         self.last_venue_states = venue_states.clone();
         self.last_network = Some(network.clone());
+        self.last_network_gen = net_snap.generation;
         self.last_locale = Some(tr.locale());
         self.last_ai_model_id = services.ai_translator.loaded_model_id();
 
         let selector = match selector_kind_for(&request) {
-            SelectorKind::Prediction => ActiveSelector::Prediction(Box::new(
-                PredictionSelector::new(request, services, callback),
-            )),
+            SelectorKind::Prediction => {
+                let mut pred = PredictionSelector::new(request, services, callback);
+                if let Some(disp) = &self.dispatcher {
+                    pred.set_dispatcher(disp.clone());
+                }
+                ActiveSelector::Prediction(Box::new(pred))
+            }
             SelectorKind::Trading => {
                 ActiveSelector::Trading(Box::new(TradingSelector::new_with_states(
                     request,
@@ -201,7 +242,10 @@ impl InstrumentSelectorModal {
     pub fn close(&mut self) {
         self.active_generation.store(0, Ordering::Release);
         self.venue_states_rx = None;
+        self.venues_cfg_rx = None;
         self.catalog_gen_rx = None;
+        self.network_rx = None;
+        self.ai_state_rx = None;
         if let Some(mut active) = self.active.take() {
             self.pending_shell_requests
                 .extend(active.drain_shell_requests());
@@ -257,6 +301,14 @@ impl InstrumentSelectorModal {
             let _ = rx.borrow_and_update();
         }
 
+        let venues_cfg_changed = self
+            .venues_cfg_rx
+            .as_mut()
+            .is_some_and(|rx| rx.has_changed().unwrap_or(false));
+        if venues_cfg_changed && let Some(rx) = &mut self.venues_cfg_rx {
+            let _ = rx.borrow_and_update();
+        }
+
         let catalog_rx_changed = self
             .catalog_gen_rx
             .as_mut()
@@ -265,42 +317,77 @@ impl InstrumentSelectorModal {
             let _ = rx.borrow_and_update();
         }
 
-        let venue_states = snapshot_venue_states(services.venue_directory.as_ref());
-        let catalog = services.catalog.snapshot();
-        let catalog_gen = catalog.generation();
-        let states_changed = venue_states != self.last_venue_states;
-        let network = services.config.current().network.clone();
-        let network_changed = self.last_network.as_ref() != Some(&network);
+        let network_rx_changed = self
+            .network_rx
+            .as_mut()
+            .is_some_and(|rx| rx.has_changed().unwrap_or(false));
+        let mut network_changed = false;
+        if network_rx_changed && let Some(rx) = &mut self.network_rx {
+            let snap = rx.borrow_and_update().clone();
+            if snap.generation != self.last_network_gen
+                || self.last_network.as_ref() != Some(&snap.settings)
+            {
+                self.last_network_gen = snap.generation;
+                self.last_network = Some(snap.settings.clone());
+                network_changed = true;
+            }
+        }
+
+        let ai_rx_changed = self
+            .ai_state_rx
+            .as_mut()
+            .is_some_and(|rx| rx.has_changed().unwrap_or(false));
+        let mut ai_model_changed = false;
+        if ai_rx_changed && let Some(rx) = &mut self.ai_state_rx {
+            let _ = rx.borrow_and_update();
+            let next_ai_model = services.ai_translator.loaded_model_id();
+            if next_ai_model != self.last_ai_model_id {
+                self.last_ai_model_id = next_ai_model;
+                ai_model_changed = true;
+            }
+        }
 
         let locale = tr.locale();
         let theme_cfg = theme.config;
         let viewport = window.viewport();
-        let ai_model_id = services.ai_translator.loaded_model_id();
 
         let mut needs_rebuild = self.last_locale != Some(locale)
             || self.last_theme_config != Some(theme_cfg)
             || self.last_viewport != viewport
-            || self.last_ai_model_id != ai_model_id;
+            || ai_model_changed;
 
-        if catalog_gen != self.last_catalog_gen
-            || catalog_rx_changed
-            || venue_states_changed
-            || states_changed
-            || network_changed
-        {
-            self.last_catalog_gen = catalog_gen;
-            self.last_venue_states = venue_states.clone();
-            self.last_network = Some(network.clone());
-            match self.active.as_mut() {
-                Some(ActiveSelector::Trading(sel)) => {
-                    sel.sync_venue_states_with_snapshot(catalog, venue_states, network);
+        if venue_states_changed || venues_cfg_changed || catalog_rx_changed || network_changed {
+            let venue_states = if venue_states_changed || venues_cfg_changed {
+                snapshot_venue_states(services.venue_directory.as_ref())
+            } else {
+                self.last_venue_states.clone()
+            };
+            let catalog = services.catalog.snapshot();
+            let catalog_gen = catalog.generation();
+            let states_changed = venue_states != self.last_venue_states;
+            let network = self
+                .last_network
+                .clone()
+                .unwrap_or_else(|| services.config.current().network.clone());
+
+            if catalog_gen != self.last_catalog_gen
+                || catalog_rx_changed
+                || states_changed
+                || network_changed
+            {
+                self.last_catalog_gen = catalog_gen;
+                self.last_venue_states = venue_states.clone();
+                match self.active.as_mut() {
+                    Some(ActiveSelector::Trading(sel)) => {
+                        sel.sync_venue_states_with_snapshot(catalog, venue_states, network);
+                    }
+                    Some(ActiveSelector::Prediction(sel)) => {
+                        sel.sync_venue_states_with_snapshot(services, venue_states, network);
+                    }
+                    None => {}
                 }
-                Some(ActiveSelector::Prediction(sel)) => {
-                    sel.sync_venue_states_with_snapshot(services, venue_states, network);
-                }
-                None => {}
+                needs_rebuild = true;
             }
-            needs_rebuild = true;
         }
 
         match self.active.as_mut() {
@@ -328,7 +415,10 @@ impl InstrumentSelectorModal {
                 active.unmount_animated(window, theme);
             }
             self.venue_states_rx = None;
+            self.venues_cfg_rx = None;
             self.catalog_gen_rx = None;
+            self.network_rx = None;
+            self.ai_state_rx = None;
             self.active_generation.store(0, Ordering::Release);
             return;
         }
@@ -352,10 +442,6 @@ impl InstrumentSelectorModal {
         self.last_locale = Some(tr.locale());
         self.last_theme_config = Some(theme.config);
         self.last_viewport = window.viewport();
-        self.last_ai_model_id = services.ai_translator.loaded_model_id();
-        self.last_venue_states = snapshot_venue_states(services.venue_directory.as_ref());
-        self.last_catalog_gen = services.catalog.snapshot().generation();
-        self.last_network = Some(services.config.current().network.clone());
 
         match self.active.as_mut() {
             Some(ActiveSelector::Trading(sel)) => sel.rebuild(window, theme, tr),

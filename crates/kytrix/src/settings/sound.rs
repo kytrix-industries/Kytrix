@@ -1,4 +1,4 @@
-use std::str::FromStr;
+use std::{str::FromStr, sync::Arc};
 
 use audio::{
     catalog::{BUILTIN_PRESETS, preset_index, preset_index_by_str},
@@ -199,13 +199,21 @@ pub(super) struct SoundView {
     alerts_volume: SliderHandle,
     reset_all_btn: ButtonHandle,
     cue_rows: Vec<CueRowHandles>,
-    last_synced_audio: AudioSettings,
+    last_cfg: Arc<AppConfig>,
+    was_dragging: bool,
 }
 
 impl SoundView {
-    pub(super) fn sync(&mut self, window: &mut Window, cfg: &AppConfig, theme: &Theme) {
+    pub(super) fn sync(&mut self, window: &mut Window, cfg: &Arc<AppConfig>, theme: &Theme) {
         let any_dragging = self.master_volume.is_dragging() || self.alerts_volume.is_dragging();
-        if cfg.audio != self.last_synced_audio || any_dragging {
+        let drag_finished = self.was_dragging && !any_dragging;
+        self.was_dragging = any_dragging;
+
+        if Arc::ptr_eq(&self.last_cfg, cfg) && !drag_finished {
+            return;
+        }
+
+        if cfg.audio != self.last_cfg.audio || drag_finished {
             self.audio_muted.set_checked(window, cfg.audio.muted, theme);
             self.master_volume
                 .set_disabled(window, cfg.audio.muted, theme);
@@ -238,10 +246,8 @@ impl SoundView {
                     theme,
                 );
             }
-            if !any_dragging {
-                self.last_synced_audio = cfg.audio.clone();
-            }
         }
+        self.last_cfg = Arc::clone(cfg);
     }
 }
 
@@ -295,7 +301,7 @@ fn mount_volume_slider_row(
 pub(super) fn mount_sound(
     ui: &mut UiContext<'_>,
     parent: NodeId,
-    cfg: &AppConfig,
+    cfg: &Arc<AppConfig>,
     ctx: &SettingsContext<'_>,
     actions: &ActionQueue,
 ) -> SoundView {
@@ -535,6 +541,7 @@ pub(super) fn mount_sound(
         alerts_volume,
         reset_all_btn,
         cue_rows,
-        last_synced_audio: cfg.audio.clone(),
+        last_cfg: Arc::clone(cfg),
+        was_dragging: false,
     }
 }

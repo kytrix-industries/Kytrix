@@ -1,4 +1,4 @@
-use std::sync::{Arc, mpsc::Sender};
+use std::sync::Arc;
 
 use config::schema::{
     AppConfig, BinanceSpotHttpOrigin, BinanceSpotWsOrigin, LongbridgeRegion, OkxRegion,
@@ -21,8 +21,8 @@ use ui::{
 };
 
 use super::modal::{
-    ActionQueue, AsyncResult, SettingsAction, SettingsContext, SettingsEvent, SubModal,
-    push_action, strip_html_paragraph,
+    ActionQueue, AsyncResult, AsyncResultSender, SettingsAction, SettingsContext, SettingsEvent,
+    SubModal, push_action, strip_html_paragraph,
 };
 
 #[derive(Clone, Debug)]
@@ -43,7 +43,7 @@ pub(super) fn apply_action(
     action: VenueAction,
     sub_modal: &mut Option<SubModal>,
     ctx: &SettingsContext<'_>,
-    async_tx: &Sender<AsyncResult>,
+    async_tx: &AsyncResultSender,
     events: &mut Vec<SettingsEvent>,
 ) -> Result<(), SmolStr> {
     match action {
@@ -128,7 +128,7 @@ pub(super) fn apply_action(
                     Ok(())
                 }
                 .await;
-                let _ = tx.send(AsyncResult::LongbridgeCredentialsCleared {
+                tx.send(AsyncResult::LongbridgeCredentialsCleared {
                     error: clear_result.err(),
                 });
             });
@@ -167,7 +167,7 @@ pub(super) fn apply_action(
                     Ok(())
                 }
                 .await;
-                let _ = tx.send(AsyncResult::KalshiCredentialsCleared {
+                tx.send(AsyncResult::KalshiCredentialsCleared {
                     error: clear_result.err(),
                 });
             });

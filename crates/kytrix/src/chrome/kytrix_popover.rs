@@ -764,10 +764,7 @@ fn patch_kytrix_popover_body(
                 input
                     .avatar
                     .resolve_for_identity(identity, KYTRIX_AVATAR_SIZE_PX, next_scale);
-            if next_res_id != s.last_avatar_res_id
-                || s.last_avatar_gen != next_avatar_gen
-                || s.last_scale != next_scale
-            {
+            if next_res_id != s.last_avatar_res_id || s.last_scale != next_scale {
                 window.set_image(
                     s.avatar_node,
                     ImageContent::new(next_res_id, next_img).with_fit(ImageFit::Cover),

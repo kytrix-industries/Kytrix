@@ -1,9 +1,11 @@
 use std::{
     cell::{Cell, RefCell},
+    ops::Index,
     rc::Rc,
     sync::Arc,
 };
 
+use ahash::{AHashMap, AHashSet};
 use config::schema::NetworkSettings;
 use i18n::{locale::Locale, translate::Translate};
 use market_model::{
@@ -22,8 +24,8 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
     controls::{
-        button::{Button, ButtonTone},
-        feedback::{Badge, BadgeTone},
+        button::{Button, ButtonHandle, ButtonTone},
+        feedback::{Badge, BadgeHandle, BadgeTone},
         input::{SearchInput, SearchInputHandle},
         overlay::{ModalHandle, ModalPreset, ModalShell},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
@@ -36,7 +38,7 @@ use ui::{
         interactive::wire_click_handler,
         surface::{EmptyState, Separator},
     },
-    math::{LogicalEdges, LogicalSize, px},
+    math::{LogicalEdges, LogicalSize, clamp_f32, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
     theme::{ControlSize, SurfaceRole, TextRole, Theme, ThemeConfig},
@@ -99,13 +101,126 @@ struct ScopeSyncState {
     gap_px: f32,
 }
 
-#[derive(Clone, Eq, PartialEq)]
-struct LeftPaneSignature {
-    items: Vec<LeftItem>,
-    active_target: Option<ActiveTarget>,
-    scope_scroll_offset: usize,
+struct RouteIndex {
     catalog_gen: u64,
-    venue_states: Vec<(VenueId, VenueLoadState, bool)>,
+    by_route: AHashMap<VenueRoute, Vec<usize>>,
+    has_any_by_route: AHashSet<VenueRoute>,
+}
+
+impl RouteIndex {
+    fn build(catalog: &CatalogSnapshot, capability: InstrumentCapabilitySpec) -> Self {
+        let listings = catalog.listings();
+        let mut by_route: AHashMap<VenueRoute, Vec<usize>> = AHashMap::new();
+        let mut has_any_by_route: AHashSet<VenueRoute> = AHashSet::new();
+        for (idx, listing) in listings.iter().enumerate() {
+            if !has_any_by_route.contains(&listing.key.route) {
+                has_any_by_route.insert(listing.key.route.clone());
+            }
+            if listing.status == ListingStatus::Trading
+                && listing
+                    .capabilities
+                    .contains(capability.required_capability)
+                && capability.kind_filter.matches(listing.kind())
+            {
+                if let Some(bucket) = by_route.get_mut(&listing.key.route) {
+                    bucket.push(idx);
+                } else {
+                    by_route.insert(listing.key.route.clone(), vec![idx]);
+                }
+            }
+        }
+        for bucket in by_route.values_mut() {
+            bucket.sort_by(|&a, &b| {
+                listings[a]
+                    .key
+                    .symbol
+                    .cmp(&listings[b].key.symbol)
+                    .then_with(|| listings[a].key.route.cmp(&listings[b].key.route))
+            });
+        }
+        Self {
+            catalog_gen: catalog.generation(),
+            by_route,
+            has_any_by_route,
+        }
+    }
+
+    fn tradable_indices(&self, route: &VenueRoute) -> &[usize] {
+        self.by_route.get(route).map_or(&[], Vec::as_slice)
+    }
+
+    fn tradable_count(&self, route: &VenueRoute) -> usize {
+        self.by_route.get(route).map_or(0, Vec::len)
+    }
+
+    fn has_any_in_route(&self, route: &VenueRoute) -> bool {
+        self.has_any_by_route.contains(route)
+    }
+}
+
+pub struct FilteredListings<'a> {
+    listings: &'a [ListingInfo],
+    indices: &'a [usize],
+}
+
+impl<'a> FilteredListings<'a> {
+    pub fn len(&self) -> usize {
+        self.indices.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+
+    pub fn get(&self, index: usize) -> Option<&'a ListingInfo> {
+        self.indices
+            .get(index)
+            .and_then(|&idx| self.listings.get(idx))
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &'a ListingInfo> + '_ {
+        self.indices.iter().map(|&idx| &self.listings[idx])
+    }
+}
+
+impl Index<usize> for FilteredListings<'_> {
+    type Output = ListingInfo;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.listings[self.indices[index]]
+    }
+}
+
+struct PooledListingRow {
+    row_node: NodeId,
+    bound_index: Rc<Cell<Option<usize>>>,
+    symbol_node: NodeId,
+    desc_node: NodeId,
+    kind_badge: BadgeHandle,
+    visible: bool,
+    selected: bool,
+    has_desc: bool,
+    last_symbol: SmolStr,
+    last_desc: Option<SmolStr>,
+    last_kind: InstrumentKind,
+}
+
+struct TradingFooterHandles {
+    summary_node: NodeId,
+    confirm_btn: ButtonHandle,
+    last_summary: SmolStr,
+    last_confirm_disabled: bool,
+}
+
+struct MountedRightPane {
+    search_slot: NodeId,
+    search_input: SearchInputHandle,
+    list_host: NodeId,
+    list_rows_slot: NodeId,
+    list_scrollbar: OverlayScrollbarHandle,
+    row_pool: Vec<PooledListingRow>,
+    empty_state_wrap: NodeId,
+    connect_host: NodeId,
 }
 
 type TradingActionQueue = Rc<RefCell<Vec<TradingAction>>>;
@@ -113,6 +228,7 @@ type TradingActionQueue = Rc<RefCell<Vec<TradingAction>>>;
 pub struct TradingSelector {
     request: InstrumentPickerRequest,
     catalog: Arc<CatalogSnapshot>,
+    route_index: RouteIndex,
     venue_directory: Arc<dyn VenueDirectory>,
     network: NetworkSettings,
     translate: Translate,
@@ -121,13 +237,23 @@ pub struct TradingSelector {
     active_target: Option<ActiveTarget>,
     query: SmolStr,
     matcher: Matcher,
-    filtered: Vec<ListingInfo>,
+    filtered: Vec<usize>,
+    last_filter_route: Option<VenueRoute>,
+    last_filter_catalog_gen: u64,
+    last_filter_trimmed: SmolStr,
+    scored_scratch: Vec<(u32, usize)>,
+    utf32_scratch: Vec<char>,
     selected_index: Option<usize>,
     scroll_offset: usize,
     scope_scroll_offset: usize,
     on_pick: Option<InstrumentPickedCallback>,
     closed: bool,
-    dirty: bool,
+    left_dirty: bool,
+    search_dirty: bool,
+    list_dirty: bool,
+    connect_dirty: bool,
+    footer_dirty: bool,
+    last_scope_active: bool,
     pending_focus_search: bool,
     mounted_modal: Option<ModalHandle>,
     left_pane: Option<NodeId>,
@@ -141,12 +267,14 @@ pub struct TradingSelector {
     list_rows_slot: Option<NodeId>,
     list_scrollbar: Option<OverlayScrollbarHandle>,
     list_sync_state: Rc<Cell<(usize, usize, f32)>>,
+    row_pool: Vec<PooledListingRow>,
+    empty_state_wrap: Option<NodeId>,
+    empty_state_visible: bool,
     connect_host: Option<NodeId>,
-    last_theme: Option<Theme>,
+    footer_handles: Option<TradingFooterHandles>,
     last_theme_config: Option<ThemeConfig>,
     last_locale: Option<Locale>,
     last_viewport: LogicalSize,
-    last_left_sig: Option<LeftPaneSignature>,
     last_venue_snapshot: [(VenueLoadState, bool); VenueId::ALL.len()],
     has_mounted_once: bool,
     actions: TradingActionQueue,
@@ -183,13 +311,16 @@ impl TradingSelector {
         tr: Translate,
         on_pick: InstrumentPickedCallback,
     ) -> Self {
+        let route_index = RouteIndex::build(&catalog, request.capability);
         let (left_items, offered_scopes) =
-            compute_left_items(&catalog, &venue_states, request.capability);
+            compute_left_items(&catalog, &route_index, &venue_states, request.capability);
         let active_target = resolve_initial_target(&request, &offered_scopes, &left_items);
+        let is_scope_active = matches!(active_target, Some(ActiveTarget::Scope(_)));
 
         let mut selector = Self {
             request,
             catalog,
+            route_index,
             venue_directory,
             network,
             translate: tr,
@@ -199,12 +330,22 @@ impl TradingSelector {
             query: SmolStr::new_static(""),
             matcher: Matcher::new(MatcherConfig::DEFAULT),
             filtered: Vec::new(),
+            last_filter_route: None,
+            last_filter_catalog_gen: 0,
+            last_filter_trimmed: SmolStr::new_static(""),
+            scored_scratch: Vec::new(),
+            utf32_scratch: Vec::with_capacity(64),
             selected_index: None,
             scroll_offset: 0,
             scope_scroll_offset: 0,
             on_pick: Some(on_pick),
             closed: false,
-            dirty: true,
+            left_dirty: true,
+            search_dirty: true,
+            list_dirty: true,
+            connect_dirty: true,
+            footer_dirty: true,
+            last_scope_active: is_scope_active,
             pending_focus_search: false,
             mounted_modal: None,
             left_pane: None,
@@ -218,12 +359,14 @@ impl TradingSelector {
             list_rows_slot: None,
             list_scrollbar: None,
             list_sync_state: Rc::new(Cell::new((0, 0, 0.0))),
+            row_pool: Vec::new(),
+            empty_state_wrap: None,
+            empty_state_visible: false,
             connect_host: None,
-            last_theme: None,
+            footer_handles: None,
             last_theme_config: None,
             last_locale: None,
             last_viewport: LogicalSize::ZERO,
-            last_left_sig: None,
             last_venue_snapshot: venue_states,
             has_mounted_once: false,
             actions: Rc::new(RefCell::new(Vec::with_capacity(8))),
@@ -240,7 +383,9 @@ impl TradingSelector {
         self.query = q;
         self.scroll_offset = 0;
         self.recompute_filtered(false);
-        self.dirty = true;
+        self.search_dirty = true;
+        self.list_dirty = true;
+        self.footer_dirty = true;
     }
 
     pub fn select_scope(&mut self, route: VenueRoute) {
@@ -250,11 +395,18 @@ impl TradingSelector {
         if !self.offered_scopes.iter().any(|scope| scope.route == route) {
             return;
         }
+        let was_scope_active = matches!(self.active_target, Some(ActiveTarget::Scope(_)));
         self.active_target = Some(ActiveTarget::Scope(route));
         self.scroll_offset = 0;
         let preserve_current = self.query.trim().is_empty();
         self.recompute_filtered(preserve_current);
-        self.dirty = true;
+        self.left_dirty = true;
+        self.search_dirty = !was_scope_active;
+        self.list_dirty = true;
+        if !was_scope_active {
+            self.connect_dirty = true;
+        }
+        self.footer_dirty = true;
     }
 
     pub fn select_unloaded_venue(&mut self, venue: VenueId) {
@@ -272,8 +424,14 @@ impl TradingSelector {
         self.pending_focus_search = false;
         self.scroll_offset = 0;
         self.filtered.clear();
+        self.last_filter_route = None;
+        self.last_filter_trimmed = SmolStr::new_static("");
         self.selected_index = None;
-        self.dirty = true;
+        self.left_dirty = true;
+        self.search_dirty = true;
+        self.list_dirty = true;
+        self.connect_dirty = true;
+        self.footer_dirty = true;
     }
 
     pub fn move_selection(&mut self, delta: isize) {
@@ -307,19 +465,24 @@ impl TradingSelector {
         if self.selected_index != Some(next) {
             self.selected_index = Some(next);
             self.ensure_selected_visible();
-            self.dirty = true;
+            self.list_dirty = true;
+            self.footer_dirty = true;
         }
     }
 
-    pub fn filtered_listings(&self) -> &[ListingInfo] {
-        &self.filtered
+    pub fn filtered_listings(&self) -> FilteredListings<'_> {
+        FilteredListings {
+            listings: self.catalog.listings(),
+            indices: &self.filtered,
+        }
     }
 
     pub fn selected_listing(&self) -> Option<&ListingInfo> {
         if !matches!(self.active_target, Some(ActiveTarget::Scope(_))) {
             return None;
         }
-        self.selected_index.and_then(|idx| self.filtered.get(idx))
+        let &cat_idx = self.selected_index.and_then(|idx| self.filtered.get(idx))?;
+        self.catalog.listings().get(cat_idx)
     }
 
     pub fn confirm(&mut self) -> Option<InstrumentSelection> {
@@ -329,7 +492,7 @@ impl TradingSelector {
         let listing = self.selected_listing()?;
         let selection = InstrumentSelection::new(listing.key.clone());
         self.closed = true;
-        self.dirty = true;
+        self.list_dirty = true;
         if let Some(callback) = self.on_pick.take() {
             callback(selection.clone());
         }
@@ -339,7 +502,7 @@ impl TradingSelector {
     pub fn cancel(&mut self) {
         self.on_pick.take();
         self.closed = true;
-        self.dirty = true;
+        self.list_dirty = true;
     }
 
     pub fn is_closed(&self) -> bool {
@@ -347,7 +510,11 @@ impl TradingSelector {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        self.left_dirty
+            || self.search_dirty
+            || self.list_dirty
+            || self.connect_dirty
+            || self.footer_dirty
             || (self.pending_focus_search
                 && matches!(self.active_target, Some(ActiveTarget::Scope(_))))
     }
@@ -438,7 +605,9 @@ impl TradingSelector {
     pub fn set_network_settings(&mut self, network: NetworkSettings) {
         if self.network != network {
             self.network = network;
-            self.dirty = true;
+            if !matches!(self.active_target, Some(ActiveTarget::Scope(_))) {
+                self.connect_dirty = true;
+            }
         }
     }
 
@@ -477,11 +646,15 @@ impl TradingSelector {
         let previous_key = self.selected_listing().map(|l| l.key.clone());
         let previous_target = self.active_target.clone();
         self.catalog = catalog;
+        if catalog_changed || self.route_index.catalog_gen != self.catalog.generation() {
+            self.route_index = RouteIndex::build(&self.catalog, self.request.capability);
+        }
         self.network = network;
         self.last_venue_snapshot = next_snapshot;
 
         let (next_items, next_scopes) = compute_left_items(
             &self.catalog,
+            &self.route_index,
             &self.last_venue_snapshot,
             self.request.capability,
         );
@@ -562,13 +735,24 @@ impl TradingSelector {
         };
 
         self.recompute_filtered(self.query.trim().is_empty());
-        if let Some(key) = previous_key
-            && let Some(pos) = self.filtered.iter().position(|item| item.key == key)
-        {
-            self.selected_index = Some(pos);
-            self.ensure_selected_visible();
+        if let Some(key) = previous_key {
+            let listings = self.catalog.listings();
+            if let Some(pos) = self
+                .filtered
+                .iter()
+                .position(|&idx| listings[idx].key == key)
+            {
+                self.selected_index = Some(pos);
+                self.ensure_selected_visible();
+            }
         }
-        self.dirty = true;
+        if catalog_changed || states_changed {
+            self.left_dirty = true;
+            self.search_dirty = true;
+            self.list_dirty = true;
+            self.footer_dirty = true;
+        }
+        self.connect_dirty = true;
     }
 
     pub fn handle_key(&mut self, code: KeyCode) -> bool {
@@ -633,7 +817,8 @@ impl TradingSelector {
                     {
                         self.selected_index = Some(idx);
                         self.ensure_selected_visible();
-                        self.dirty = true;
+                        self.list_dirty = true;
+                        self.footer_dirty = true;
                     }
                 }
                 TradingAction::ConfirmIndex(idx) => {
@@ -662,7 +847,7 @@ impl TradingSelector {
                     };
                     if next != self.scroll_offset {
                         self.scroll_offset = next;
-                        self.dirty = true;
+                        self.list_dirty = true;
                     }
                 }
                 TradingAction::ScrollScopes(delta_y) => {
@@ -676,7 +861,7 @@ impl TradingSelector {
                     };
                     if next != self.scope_scroll_offset {
                         self.scope_scroll_offset = next;
-                        self.dirty = true;
+                        self.left_dirty = true;
                     }
                 }
                 TradingAction::SetScopeScrollOffset(offset) => {
@@ -684,7 +869,7 @@ impl TradingSelector {
                     let next = offset.min(max_offset);
                     if next != self.scope_scroll_offset {
                         self.scope_scroll_offset = next;
-                        self.dirty = true;
+                        self.left_dirty = true;
                     }
                 }
                 TradingAction::SetRowScrollOffset(offset) => {
@@ -693,7 +878,7 @@ impl TradingSelector {
                     let next = offset.min(max_offset);
                     if next != self.scroll_offset {
                         self.scroll_offset = next;
-                        self.dirty = true;
+                        self.list_dirty = true;
                     }
                 }
                 TradingAction::ShellRequest(req) => {
@@ -725,9 +910,11 @@ impl TradingSelector {
         self.list_host = None;
         self.list_rows_slot = None;
         self.list_scrollbar = None;
+        self.row_pool.clear();
+        self.empty_state_wrap = None;
+        self.empty_state_visible = false;
         self.connect_host = None;
-        self.last_theme = None;
-        self.last_left_sig = None;
+        self.footer_handles = None;
     }
 
     pub fn unmount_animated(&mut self, window: &mut Window, _theme: &Theme) {
@@ -743,16 +930,18 @@ impl TradingSelector {
         self.list_host = None;
         self.list_rows_slot = None;
         self.list_scrollbar = None;
+        self.row_pool.clear();
+        self.empty_state_wrap = None;
+        self.empty_state_visible = false;
         self.connect_host = None;
-        self.last_theme = None;
-        self.last_left_sig = None;
+        self.footer_handles = None;
     }
 
     pub fn rebuild(&mut self, window: &mut Window, theme: &Arc<Theme>, tr: &Translate) {
         self.translate = tr.clone();
         if self.closed {
             self.unmount(window);
-            self.dirty = false;
+            self.clear_dirty_flags();
             return;
         }
 
@@ -772,18 +961,24 @@ impl TradingSelector {
             && self
                 .list_rows_slot
                 .is_some_and(|node| window.is_alive(node))
-            && self.connect_host.is_some_and(|node| window.is_alive(node))
+            && self.row_pool.len() == VISIBLE_ROWS
             && self
-                .mounted_modal
-                .as_ref()
-                .and_then(ModalHandle::footer)
+                .row_pool
+                .iter()
+                .all(|row| window.is_alive(row.row_node))
+            && self
+                .empty_state_wrap
                 .is_some_and(|node| window.is_alive(node))
+            && self.connect_host.is_some_and(|node| window.is_alive(node))
+            && self.footer_handles.as_ref().is_some_and(|fh| {
+                window.is_alive(fh.summary_node) && window.is_alive(fh.confirm_btn.root())
+            })
             && self.last_theme_config == Some(theme.config)
             && self.last_locale == Some(tr.locale())
             && self.last_viewport == viewport;
 
         if can_patch_in_place {
-            if !self.dirty {
+            if !self.any_content_dirty() {
                 if is_scope_active
                     && self.pending_focus_search
                     && let Some(search) = &self.search_input
@@ -793,33 +988,33 @@ impl TradingSelector {
                 }
                 return;
             }
-            if self.last_theme.as_ref() != Some(theme.as_ref()) {
-                self.sync_theme(window, theme);
-                self.last_theme = Some(theme.as_ref().clone());
-            }
 
-            if let Some(search_slot) = self.search_slot {
-                let _ = window.set_layout_style(search_slot, search_slot_layout(is_scope_active));
-            }
-            if let Some(search) = &mut self.search_input {
-                search.set_disabled(window, !is_scope_active, theme);
-                if is_scope_active && search.value(window) != self.query.as_str() {
-                    search.set_value(window, self.query.as_str(), false);
+            let scope_mode_changed = self.last_scope_active != is_scope_active;
+            if self.search_dirty || scope_mode_changed {
+                if scope_mode_changed && let Some(search_slot) = self.search_slot {
+                    let _ =
+                        window.set_layout_style(search_slot, search_slot_layout(is_scope_active));
                 }
-                if is_scope_active && self.pending_focus_search {
-                    if window.focus_node(search.text_node(), false) {
-                        self.pending_focus_search = false;
+                if let Some(search) = &mut self.search_input {
+                    search.set_disabled(window, !is_scope_active, theme);
+                    if is_scope_active && search.value(window) != self.query.as_str() {
+                        search.set_value(window, self.query.as_str(), false);
                     }
-                } else if !is_scope_active
-                    && window.focused_node() == Some(search.text_node())
-                    && let Some(modal) = self.mounted_modal()
-                {
-                    let _ = window.focus_node(modal, false);
+                    if is_scope_active && self.pending_focus_search {
+                        if window.focus_node(search.text_node(), false) {
+                            self.pending_focus_search = false;
+                        }
+                    } else if !is_scope_active
+                        && window.focused_node() == Some(search.text_node())
+                        && let Some(modal) = self.mounted_modal()
+                    {
+                        let _ = window.focus_node(modal, false);
+                    }
                 }
+                self.search_dirty = false;
             }
 
-            let next_left_sig = self.current_left_signature();
-            if self.last_left_sig.as_ref() != Some(&next_left_sig)
+            if self.left_dirty
                 && let Some(scope_rows_slot) = self.scope_rows_slot
             {
                 let slot_h = self
@@ -841,59 +1036,63 @@ impl TradingSelector {
                     let st = self.scope_sync_state.borrow();
                     sync_scope_scrollbar(ctx.window, sb, &st);
                 }
-                self.last_left_sig = Some(next_left_sig);
+                self.left_dirty = false;
             }
 
-            if let (Some(list_host), Some(list_rows_slot), Some(connect_host)) =
-                (self.list_host, self.list_rows_slot, self.connect_host)
-            {
+            if let (Some(list_host), Some(connect_host)) = (self.list_host, self.connect_host) {
                 if is_scope_active {
-                    let _ = window.set_layout_style(list_host, list_host_layout(true));
-                    let _ = window.set_layout_style(connect_host, connect_host_layout(false));
-                    window.clear_children(connect_host);
-
-                    let slot_h = window.node_screen_rect(list_host).size.height.0;
-                    self.list_sync_state
-                        .set((self.filtered.len(), self.scroll_offset, slot_h));
-                    let cap = self.effective_row_cap();
-                    self.scroll_offset = self
-                        .scroll_offset
-                        .min(self.filtered.len().saturating_sub(cap));
-                    self.list_sync_state
-                        .set((self.filtered.len(), self.scroll_offset, slot_h));
-                    window.clear_children(list_rows_slot);
-                    let mut ctx = UiContext::new(window, Arc::clone(theme));
-                    self.mount_list_contents(&mut ctx, list_rows_slot, tr);
-                    if let Some(sb) = &self.list_scrollbar {
-                        sync_list_scrollbar(
-                            ctx.window,
-                            sb,
-                            self.filtered.len(),
-                            self.scroll_offset,
-                            slot_h,
-                        );
+                    if scope_mode_changed {
+                        let _ = window.set_layout_style(list_host, list_host_layout(true));
+                        let _ = window.set_layout_style(connect_host, connect_host_layout(false));
+                        window.clear_children(connect_host);
                     }
+                    if self.list_dirty || scope_mode_changed {
+                        let slot_h = window.node_screen_rect(list_host).size.height.0;
+                        self.list_sync_state
+                            .set((self.filtered.len(), self.scroll_offset, slot_h));
+                        let cap = self.effective_row_cap();
+                        self.scroll_offset = self
+                            .scroll_offset
+                            .min(self.filtered.len().saturating_sub(cap));
+                        self.list_sync_state
+                            .set((self.filtered.len(), self.scroll_offset, slot_h));
+                        self.patch_row_pool(window, theme);
+                        if let Some(sb) = &self.list_scrollbar {
+                            sync_list_scrollbar(
+                                window,
+                                sb,
+                                self.filtered.len(),
+                                self.scroll_offset,
+                                slot_h,
+                            );
+                        }
+                        self.list_dirty = false;
+                    }
+                    self.connect_dirty = false;
                 } else {
-                    let _ = window.set_layout_style(list_host, list_host_layout(false));
-                    let _ = window.set_layout_style(connect_host, connect_host_layout(true));
-                    window.clear_children(list_rows_slot);
-                    window.clear_children(connect_host);
-                    if let Some(sb) = &self.list_scrollbar {
-                        sync_list_scrollbar(window, sb, 0, 0, 0.0);
+                    if scope_mode_changed {
+                        let _ = window.set_layout_style(list_host, list_host_layout(false));
+                        let _ = window.set_layout_style(connect_host, connect_host_layout(true));
+                        if let Some(sb) = &self.list_scrollbar {
+                            sync_list_scrollbar(window, sb, 0, 0, 0.0);
+                        }
                     }
-                    let mut ctx = UiContext::new(window, Arc::clone(theme));
-                    self.mount_unloaded_connect(&mut ctx, connect_host, tr);
+                    if self.connect_dirty || scope_mode_changed {
+                        window.clear_children(connect_host);
+                        let mut ctx = UiContext::new(window, Arc::clone(theme));
+                        self.mount_unloaded_connect(&mut ctx, connect_host, tr);
+                        self.connect_dirty = false;
+                    }
+                    self.list_dirty = false;
                 }
             }
 
-            if let Some(footer) = self.mounted_modal.as_ref().and_then(ModalHandle::footer) {
-                for child in window.children(footer) {
-                    window.remove_node(child);
-                }
-                let mut ctx = UiContext::new(window, Arc::clone(theme));
-                self.mount_footer(&mut ctx, footer, tr);
+            self.last_scope_active = is_scope_active;
+
+            if self.footer_dirty {
+                self.patch_footer(window, theme);
+                self.footer_dirty = false;
             }
-            self.dirty = false;
             return;
         }
 
@@ -906,13 +1105,15 @@ impl TradingSelector {
         self.pending_focus_search = false;
         self.unmount(window);
 
-        let modal_w = if viewport.width.value() > 0.0 {
-            (viewport.width.value() - 24.0).clamp(MODAL_WIDTH, 960.0)
+        let vw = viewport.width.value();
+        let vh = viewport.height.value();
+        let modal_w = if vw.is_finite() && vw > 0.0 {
+            clamp_f32(vw - 24.0, MODAL_WIDTH, 960.0)
         } else {
             MODAL_WIDTH
         };
-        let modal_h = if viewport.height.value() > 0.0 {
-            (viewport.height.value() - 24.0).clamp(300.0, MODAL_HEIGHT)
+        let modal_h = if vh.is_finite() && vh > 0.0 {
+            clamp_f32(vh - 24.0, 300.0, MODAL_HEIGHT)
         } else {
             MODAL_HEIGHT
         };
@@ -1008,29 +1209,35 @@ impl TradingSelector {
         let (left_pane, scope_vp, scope_rows_slot, scope_scrollbar) =
             self.mount_left_pane(&mut ctx, body, tr);
         Separator::vertical().mount(&mut ctx, body);
-        let (search_slot, search_handle, list_host, list_rows_slot, list_scrollbar, connect_host) =
-            self.mount_right_pane(&mut ctx, body, should_focus_search, tr);
-        self.mount_footer(&mut ctx, footer, tr);
+        let right_pane = self.mount_right_pane(&mut ctx, body, should_focus_search, tr);
+        let footer_handles = self.mount_footer(&mut ctx, footer, tr);
 
-        let search_node = search_handle.text_node();
+        let search_node = right_pane.search_input.text_node();
         self.mounted_modal = Some(modal_handle);
         self.left_pane = Some(left_pane);
         self.scope_vp = Some(scope_vp);
         self.scope_rows_slot = Some(scope_rows_slot);
         self.scope_scrollbar = Some(scope_scrollbar);
-        self.search_slot = Some(search_slot);
-        self.search_input = Some(search_handle);
-        self.list_host = Some(list_host);
-        self.list_rows_slot = Some(list_rows_slot);
-        self.list_scrollbar = Some(list_scrollbar);
-        self.connect_host = Some(connect_host);
-        self.last_theme = Some(theme.as_ref().clone());
+        self.search_slot = Some(right_pane.search_slot);
+        self.search_input = Some(right_pane.search_input);
+        self.list_host = Some(right_pane.list_host);
+        self.list_rows_slot = Some(right_pane.list_rows_slot);
+        self.list_scrollbar = Some(right_pane.list_scrollbar);
+        self.row_pool = right_pane.row_pool;
+        self.empty_state_wrap = Some(right_pane.empty_state_wrap);
+        self.empty_state_visible = false;
+        self.connect_host = Some(right_pane.connect_host);
+        self.footer_handles = Some(footer_handles);
         self.last_theme_config = Some(theme.config);
         self.last_locale = Some(tr.locale());
         self.last_viewport = viewport;
-        self.last_left_sig = Some(self.current_left_signature());
+        self.last_scope_active = is_scope_active;
         self.has_mounted_once = true;
-        self.dirty = false;
+        self.clear_dirty_flags();
+
+        if is_scope_active {
+            self.patch_row_pool(ctx.window, theme);
+        }
 
         if should_focus_search {
             self.pending_focus_search = !ctx.window.focus_node(search_node, false);
@@ -1039,20 +1246,20 @@ impl TradingSelector {
         }
     }
 
-    fn current_left_signature(&self) -> LeftPaneSignature {
-        LeftPaneSignature {
-            items: self.left_items.clone(),
-            active_target: self.active_target.clone(),
-            scope_scroll_offset: self.scope_scroll_offset,
-            catalog_gen: self.catalog.generation(),
-            venue_states: VenueId::ALL
-                .iter()
-                .map(|&v| {
-                    let (state, needs_creds) = &self.last_venue_snapshot[v as usize];
-                    (v, state.clone(), *needs_creds)
-                })
-                .collect(),
-        }
+    fn any_content_dirty(&self) -> bool {
+        self.left_dirty
+            || self.search_dirty
+            || self.list_dirty
+            || self.connect_dirty
+            || self.footer_dirty
+    }
+
+    fn clear_dirty_flags(&mut self) {
+        self.left_dirty = false;
+        self.search_dirty = false;
+        self.list_dirty = false;
+        self.connect_dirty = false;
+        self.footer_dirty = false;
     }
 
     fn mount_left_pane(
@@ -1301,14 +1508,7 @@ impl TradingSelector {
         parent: NodeId,
         search_focused: bool,
         tr: &Translate,
-    ) -> (
-        NodeId,
-        SearchInputHandle,
-        NodeId,
-        NodeId,
-        OverlayScrollbarHandle,
-        NodeId,
-    ) {
+    ) -> MountedRightPane {
         let sp = ctx.theme.spacing;
         let is_scope_active = matches!(self.active_target, Some(ActiveTarget::Scope(_)));
         let right_pane = ctx.mount_box(
@@ -1404,6 +1604,8 @@ impl TradingSelector {
             sync_list_scrollbar(win, &sb_lay, len, offset, slot_h);
         });
 
+        let (row_pool, empty_state_wrap) = self.mount_row_pool(ctx, list_rows_slot, tr);
+
         let connect_host = ctx.mount_box(
             right_pane,
             connect_host_layout(!is_scope_active),
@@ -1411,7 +1613,6 @@ impl TradingSelector {
         );
 
         if is_scope_active {
-            self.mount_list_contents(ctx, list_rows_slot, tr);
             sync_list_scrollbar(
                 ctx.window,
                 &list_scrollbar,
@@ -1424,14 +1625,16 @@ impl TradingSelector {
             self.mount_unloaded_connect(ctx, connect_host, tr);
         }
 
-        (
+        MountedRightPane {
             search_slot,
-            search_handle,
+            search_input: search_handle,
             list_host,
             list_rows_slot,
             list_scrollbar,
+            row_pool,
+            empty_state_wrap,
             connect_host,
-        )
+        }
     }
 
     fn mount_unloaded_connect(&self, ctx: &mut UiContext<'_>, parent: NodeId, tr: &Translate) {
@@ -1458,69 +1661,54 @@ impl TradingSelector {
         }
     }
 
-    fn mount_list_contents(&self, ctx: &mut UiContext<'_>, list_rows_slot: NodeId, tr: &Translate) {
-        if self.filtered.is_empty() {
-            EmptyState::new(tr.text("shell.selector.no_instruments"))
-                .icon(Some(IconName::Search))
-                .mount(ctx, list_rows_slot);
-        } else {
-            let cap = self.effective_row_cap();
-            let start = self
-                .scroll_offset
-                .min(self.filtered.len().saturating_sub(1));
-            let end = (start + cap).min(self.filtered.len());
-            for (offset, listing) in self.filtered[start..end].iter().enumerate() {
-                let idx = start + offset;
-                let is_selected = self.selected_index == Some(idx);
-                self.mount_listing_row(ctx, list_rows_slot, idx, listing, is_selected);
-            }
+    fn mount_row_pool(
+        &self,
+        ctx: &mut UiContext<'_>,
+        list_rows_slot: NodeId,
+        tr: &Translate,
+    ) -> (Vec<PooledListingRow>, NodeId) {
+        let mut pool = Vec::with_capacity(VISIBLE_ROWS);
+        for _ in 0..VISIBLE_ROWS {
+            pool.push(self.mount_pooled_listing_row(ctx, list_rows_slot));
         }
+
+        let empty_state_wrap = ctx.mount_box(
+            list_rows_slot,
+            LayoutStyle::default().column().fill().display_none(),
+            VisualStyle::default(),
+        );
+        EmptyState::new(tr.text("shell.selector.no_instruments"))
+            .icon(Some(IconName::Search))
+            .mount(ctx, empty_state_wrap);
+
+        (pool, empty_state_wrap)
     }
 
-    fn mount_listing_row(
+    fn mount_pooled_listing_row(
         &self,
         ctx: &mut UiContext<'_>,
         parent: NodeId,
-        index: usize,
-        listing: &ListingInfo,
-        is_selected: bool,
-    ) {
+    ) -> PooledListingRow {
         let palette = ctx.theme.palette;
         let sp = ctx.theme.spacing;
-        let row_visual = if is_selected {
-            VisualStyle::default()
-                .with_background(palette.accent_soft)
-                .with_radius(ctx.theme.radius.base)
-        } else {
-            ctx.theme.surface_visual(SurfaceRole::FlatRow)
-        };
+        let row_visual = ctx.theme.surface_visual(SurfaceRole::FlatRow);
 
-        let row = ctx.mount_box(
-            parent,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(ROW_HEIGHT))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(sp.sm, px(0.0)))
-                .align_center()
-                .justify_between()
-                .gap(sp.sm, px(0.0))
-                .overflow_hidden(),
-            row_visual,
-        );
+        let row = ctx.mount_box(parent, listing_row_layout(sp, false), row_visual);
         ctx.set_cursor(row, Cursor::Pointer);
         ctx.set_focusable(row, FocusPolicy::PointerOnly);
 
+        let bound_index = Rc::new(Cell::new(None::<usize>));
         let click_q = Rc::clone(&self.actions);
         for phase in [EventPhase::Target, EventPhase::Bubble] {
             let q = Rc::clone(&click_q);
+            let idx_cell = Rc::clone(&bound_index);
             ctx.window.on_event(row, phase, move |ev, _| {
                 if let RoutedEvent::Click {
                     button: PointerButton::Primary,
                     click_count,
                     ..
                 } = ev.event
+                    && let Some(index) = idx_cell.get()
                 {
                     if click_count >= 2 {
                         q.borrow_mut().push(TradingAction::ConfirmIndex(index));
@@ -1545,36 +1733,29 @@ impl TradingSelector {
             VisualStyle::default(),
         );
 
-        let mut name_style = ctx.theme.text_style(
-            TextRole::ControlLabel,
-            if is_selected {
-                palette.accent
-            } else {
-                palette.text_primary
-            },
-        );
+        let mut name_style = ctx
+            .theme
+            .text_style(TextRole::ControlLabel, palette.text_primary);
         name_style.wrap = TextWrap::NoWrap;
         name_style.overflow = TextOverflow::Ellipsis;
         name_style.max_lines = Some(1);
-        let primary_layout = if listing.description.is_some() {
-            LayoutStyle::default().flex_shrink(0.0)
-        } else {
-            LayoutStyle::default().min_width(px(0.0)).flex_shrink(1.0)
-        };
-        ctx.mount_text_styled(left, listing.key.symbol.clone(), name_style, primary_layout);
+        let symbol_node = ctx.mount_text_styled(
+            left,
+            SmolStr::new_static(""),
+            name_style,
+            symbol_text_layout(false),
+        );
 
-        if let Some(desc) = &listing.description {
-            let mut desc_style = ctx.theme.text_style(TextRole::Meta, palette.text_muted);
-            desc_style.wrap = TextWrap::NoWrap;
-            desc_style.overflow = TextOverflow::Ellipsis;
-            desc_style.max_lines = Some(1);
-            ctx.mount_text_styled(
-                left,
-                desc.clone(),
-                desc_style,
-                LayoutStyle::default().min_width(px(0.0)).flex_shrink(1.0),
-            );
-        }
+        let mut desc_style = ctx.theme.text_style(TextRole::Meta, palette.text_muted);
+        desc_style.wrap = TextWrap::NoWrap;
+        desc_style.overflow = TextOverflow::Ellipsis;
+        desc_style.max_lines = Some(1);
+        let desc_node = ctx.mount_text_styled(
+            left,
+            SmolStr::new_static(""),
+            desc_style,
+            desc_text_layout(false),
+        );
 
         let right = ctx.mount_box(
             row,
@@ -1586,23 +1767,139 @@ impl TradingSelector {
             VisualStyle::default(),
         );
 
-        let kind_label = match listing.kind() {
-            InstrumentKind::Spot => SmolStr::new_static("SPOT"),
-            InstrumentKind::Perpetual => SmolStr::new_static("PERP"),
-            InstrumentKind::Future => SmolStr::new_static("FUT"),
-            InstrumentKind::Option => SmolStr::new_static("OPT"),
-            InstrumentKind::Outcome => SmolStr::new_static("OUTCOME"),
-        };
-        Badge::new(kind_label)
-            .tone(if is_selected {
-                BadgeTone::Accent
-            } else {
-                BadgeTone::Neutral
-            })
+        let kind_badge = Badge::new(instrument_kind_label(InstrumentKind::Spot))
+            .tone(BadgeTone::Neutral)
             .mount(ctx, right);
+
+        PooledListingRow {
+            row_node: row,
+            bound_index,
+            symbol_node,
+            desc_node,
+            kind_badge,
+            visible: false,
+            selected: false,
+            has_desc: false,
+            last_symbol: SmolStr::new_static(""),
+            last_desc: None,
+            last_kind: InstrumentKind::Spot,
+        }
     }
 
-    fn mount_footer(&self, ctx: &mut UiContext<'_>, footer: NodeId, tr: &Translate) {
+    fn patch_row_pool(&mut self, window: &mut Window, theme: &Theme) {
+        let palette = theme.palette;
+        let sp = theme.spacing;
+        let listings = self.catalog.listings();
+        let show_empty = self.filtered.is_empty();
+
+        if let Some(empty_wrap) = self.empty_state_wrap
+            && self.empty_state_visible != show_empty
+        {
+            let lay = if show_empty {
+                LayoutStyle::default().column().fill()
+            } else {
+                LayoutStyle::default().column().fill().display_none()
+            };
+            let _ = window.set_layout_style(empty_wrap, lay);
+            self.empty_state_visible = show_empty;
+        }
+
+        if show_empty {
+            for slot in &mut self.row_pool {
+                if slot.visible {
+                    let _ = window.set_layout_style(slot.row_node, listing_row_layout(sp, false));
+                    slot.bound_index.set(None);
+                    slot.visible = false;
+                }
+            }
+            return;
+        }
+
+        let cap = self.effective_row_cap().min(self.row_pool.len());
+        let start = self
+            .scroll_offset
+            .min(self.filtered.len().saturating_sub(1));
+        let end = (start + cap).min(self.filtered.len());
+
+        for (slot_i, slot) in self.row_pool.iter_mut().enumerate() {
+            let idx = start + slot_i;
+            if slot_i < cap && idx < end {
+                let listing = &listings[self.filtered[idx]];
+                let is_selected = self.selected_index == Some(idx);
+
+                if !slot.visible {
+                    let _ = window.set_layout_style(slot.row_node, listing_row_layout(sp, true));
+                    slot.visible = true;
+                }
+                slot.bound_index.set(Some(idx));
+
+                let sel_changed = slot.selected != is_selected;
+                if sel_changed {
+                    let row_visual = if is_selected {
+                        VisualStyle::default()
+                            .with_background(palette.accent_soft)
+                            .with_radius(theme.radius.base)
+                    } else {
+                        theme.surface_visual(SurfaceRole::FlatRow)
+                    };
+                    let _ = window.set_visual_style(slot.row_node, row_visual);
+                    window.set_text_color(
+                        slot.symbol_node,
+                        if is_selected {
+                            palette.accent
+                        } else {
+                            palette.text_primary
+                        },
+                    );
+                    slot.selected = is_selected;
+                }
+
+                if slot.last_symbol != listing.key.symbol {
+                    let _ = window.set_text(slot.symbol_node, listing.key.symbol.clone());
+                    slot.last_symbol = listing.key.symbol.clone();
+                }
+
+                let has_desc = listing.description.is_some();
+                if slot.has_desc != has_desc {
+                    let _ = window.set_layout_style(slot.symbol_node, symbol_text_layout(has_desc));
+                    let _ = window.set_layout_style(slot.desc_node, desc_text_layout(has_desc));
+                    slot.has_desc = has_desc;
+                }
+                if slot.last_desc != listing.description {
+                    if let Some(desc) = &listing.description {
+                        let _ = window.set_text(slot.desc_node, desc.clone());
+                    }
+                    slot.last_desc = listing.description.clone();
+                }
+
+                let kind = listing.kind();
+                if slot.last_kind != kind || sel_changed {
+                    slot.kind_badge.set_content(
+                        window,
+                        instrument_kind_label(kind),
+                        if is_selected {
+                            BadgeTone::Accent
+                        } else {
+                            BadgeTone::Neutral
+                        },
+                        theme,
+                    );
+                    slot.last_kind = kind;
+                }
+            } else if slot.visible {
+                let _ = window.set_layout_style(slot.row_node, listing_row_layout(sp, false));
+                slot.bound_index.set(None);
+                slot.visible = false;
+            }
+        }
+    }
+
+    fn mount_footer(
+        &self,
+        ctx: &mut UiContext<'_>,
+        footer: NodeId,
+        tr: &Translate,
+    ) -> TradingFooterHandles {
         let palette = ctx.theme.palette;
         let sp = ctx.theme.spacing;
         let summary = self.selection_summary();
@@ -1611,9 +1908,9 @@ impl TradingSelector {
         summary_style.wrap = TextWrap::NoWrap;
         summary_style.overflow = TextOverflow::Ellipsis;
         summary_style.max_lines = Some(1);
-        ctx.mount_text_styled(
+        let summary_node = ctx.mount_text_styled(
             footer,
-            summary,
+            summary.clone(),
             summary_style,
             LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
         );
@@ -1636,58 +1933,85 @@ impl TradingSelector {
                 cancel_q.borrow_mut().push(TradingAction::Cancel);
             });
 
+        let confirm_disabled = self.selected_listing().is_none();
         let ok_q = Rc::clone(&self.actions);
-        Button::new(tr.text("common.confirm"))
+        let confirm_btn = Button::new(tr.text("common.confirm"))
             .tone(ButtonTone::Primary)
             .size(ControlSize::Sm)
-            .disabled(self.selected_listing().is_none())
+            .disabled(confirm_disabled)
             .mount_with(ctx, buttons, move || {
                 ok_q.borrow_mut().push(TradingAction::Confirm);
             });
+
+        TradingFooterHandles {
+            summary_node,
+            confirm_btn,
+            last_summary: summary,
+            last_confirm_disabled: confirm_disabled,
+        }
+    }
+
+    fn patch_footer(&mut self, window: &mut Window, theme: &Theme) {
+        let summary = self.selection_summary();
+        let confirm_disabled = self.selected_listing().is_none();
+        let Some(handles) = &mut self.footer_handles else {
+            return;
+        };
+        if handles.last_summary != summary {
+            let _ = window.set_text(handles.summary_node, summary.clone());
+            handles.last_summary = summary;
+        }
+        if handles.last_confirm_disabled != confirm_disabled {
+            handles
+                .confirm_btn
+                .set_disabled(window, confirm_disabled, theme);
+            handles.last_confirm_disabled = confirm_disabled;
+        }
     }
 
     fn count_tradable_in_route(&self, route: &VenueRoute) -> usize {
-        self.catalog
-            .listings_for_route(route)
-            .filter(|listing| {
-                listing.status == ListingStatus::Trading
-                    && listing
-                        .capabilities
-                        .contains(self.request.capability.required_capability)
-                    && self.request.capability.kind_filter.matches(listing.kind())
-            })
-            .count()
+        self.route_index.tradable_count(route)
     }
 
     fn recompute_filtered(&mut self, prefer_current: bool) {
-        let Some(ActiveTarget::Scope(route)) = &self.active_target else {
+        let Some(ActiveTarget::Scope(route)) = self.active_target.clone() else {
             self.filtered.clear();
+            self.last_filter_route = None;
+            self.last_filter_trimmed = SmolStr::new_static("");
             self.selected_index = None;
             self.scroll_offset = 0;
             return;
         };
 
+        let catalog_gen = self.catalog.generation();
+        if self.route_index.catalog_gen != catalog_gen {
+            self.route_index = RouteIndex::build(&self.catalog, self.request.capability);
+        }
+
+        let route_indices = self.route_index.tradable_indices(&route);
         let trimmed = self.query.trim();
-        let pattern = (!trimmed.is_empty())
-            .then(|| Pattern::parse(trimmed, CaseMatching::Ignore, Normalization::Smart));
 
-        let mut utf32_buf: Vec<char> = Vec::with_capacity(64);
-        let mut scored: Vec<(u32, ListingInfo)> = Vec::new();
-        for listing in self.catalog.listings_for_route(route) {
-            if listing.status != ListingStatus::Trading {
-                continue;
-            }
-            if !listing
-                .capabilities
-                .contains(self.request.capability.required_capability)
-            {
-                continue;
-            }
-            if !self.request.capability.kind_filter.matches(listing.kind()) {
-                continue;
-            }
+        if trimmed.is_empty() {
+            self.filtered.clear();
+            self.filtered.extend_from_slice(route_indices);
+            self.last_filter_route = Some(route);
+            self.last_filter_catalog_gen = catalog_gen;
+            self.last_filter_trimmed = SmolStr::new_static("");
+        } else {
+            let pattern = Pattern::parse(trimmed, CaseMatching::Ignore, Normalization::Smart);
+            let listings = self.catalog.listings();
+            let use_incremental = self.last_filter_route.as_ref() == Some(&route)
+                && self.last_filter_catalog_gen == catalog_gen
+                && is_incremental_query_extension(self.last_filter_trimmed.as_str(), trimmed);
 
-            if let Some(pat) = &pattern {
+            self.scored_scratch.clear();
+            let candidates: &[usize] = if use_incremental {
+                &self.filtered
+            } else {
+                route_indices
+            };
+            for &idx in candidates {
+                let listing = &listings[idx];
                 let mut best: Option<u32> = None;
                 for field in [
                     Some(listing.key.symbol.as_str()),
@@ -1702,42 +2026,47 @@ impl TradingSelector {
                     if field.is_empty() {
                         continue;
                     }
-                    let hay = Utf32Str::new(field, &mut utf32_buf);
-                    if let Some(score) = pat.score(hay, &mut self.matcher) {
+                    let hay = Utf32Str::new(field, &mut self.utf32_scratch);
+                    if let Some(score) = pattern.score(hay, &mut self.matcher) {
                         best = Some(best.map_or(score, |prev| prev.max(score)));
                     }
                 }
                 if let Some(score) = best {
-                    scored.push((score, listing.clone()));
+                    self.scored_scratch.push((score, idx));
                 }
-            } else {
-                scored.push((0, listing.clone()));
             }
+
+            self.scored_scratch.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| listings[a.1].key.symbol.cmp(&listings[b.1].key.symbol))
+                    .then_with(|| listings[a.1].key.route.cmp(&listings[b.1].key.route))
+            });
+
+            self.filtered.clear();
+            self.filtered
+                .extend(self.scored_scratch.iter().map(|&(_, idx)| idx));
+            self.last_filter_route = Some(route);
+            self.last_filter_catalog_gen = catalog_gen;
+            self.last_filter_trimmed = SmolStr::new(trimmed);
         }
 
-        scored.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| a.1.key.symbol.cmp(&b.1.key.symbol))
-                .then_with(|| a.1.key.route.cmp(&b.1.key.route))
-        });
-
-        self.filtered = scored.into_iter().map(|(_, info)| info).collect();
         if self.filtered.is_empty() {
             self.selected_index = None;
             self.scroll_offset = 0;
             return;
         }
 
-        if prefer_current
-            && let Some(current) = &self.request.current
-            && let Some(pos) = self
+        if prefer_current && let Some(current) = &self.request.current {
+            let listings = self.catalog.listings();
+            if let Some(pos) = self
                 .filtered
                 .iter()
-                .position(|item| item.key == current.listing)
-        {
-            self.selected_index = Some(pos);
-            self.ensure_selected_visible();
-            return;
+                .position(|&idx| listings[idx].key == current.listing)
+            {
+                self.selected_index = Some(pos);
+                self.ensure_selected_visible();
+                return;
+            }
         }
 
         self.selected_index = Some(0);
@@ -1761,7 +2090,7 @@ impl TradingSelector {
 
     fn effective_row_cap(&self) -> usize {
         let slot_h = self.list_sync_state.get().2;
-        if slot_h > 0.5 {
+        if slot_h.is_finite() && slot_h > 0.5 {
             ((slot_h / ROW_HEIGHT).floor() as usize).clamp(1, VISIBLE_ROWS)
         } else {
             VISIBLE_ROWS
@@ -1770,11 +2099,61 @@ impl TradingSelector {
 
     fn effective_scope_max_offset(&self) -> usize {
         let state = self.scope_sync_state.borrow();
-        if state.slot_h > 0.5 {
+        if state.slot_h.is_finite() && state.slot_h > 0.5 {
             scope_max_offset_and_cap(&self.left_items, state.slot_h, state.gap_px).0
         } else {
             self.left_items.len().saturating_sub(1)
         }
+    }
+}
+
+fn is_simple_ascii_query(q: &str) -> bool {
+    !q.is_empty()
+        && q.bytes()
+            .all(|b| b.is_ascii() && !matches!(b, b'|' | b'!' | b'^' | b'$' | b'\'' | b'\\'))
+}
+
+fn is_incremental_query_extension(prev: &str, next: &str) -> bool {
+    is_simple_ascii_query(prev)
+        && is_simple_ascii_query(next)
+        && next.len() >= prev.len()
+        && next.as_bytes()[..prev.len()].eq_ignore_ascii_case(prev.as_bytes())
+}
+
+fn listing_row_layout(sp: ui::theme::SpacingTokens, visible: bool) -> LayoutStyle {
+    let base = LayoutStyle::default()
+        .row()
+        .width_percent(1.0)
+        .height(px(ROW_HEIGHT))
+        .flex_shrink(0.0)
+        .padding(LogicalEdges::xy(sp.sm, px(0.0)))
+        .align_center()
+        .justify_between()
+        .gap(sp.sm, px(0.0))
+        .overflow_hidden();
+    if visible { base } else { base.display_none() }
+}
+
+fn symbol_text_layout(has_desc: bool) -> LayoutStyle {
+    if has_desc {
+        LayoutStyle::default().flex_shrink(0.0)
+    } else {
+        LayoutStyle::default().min_width(px(0.0)).flex_shrink(1.0)
+    }
+}
+
+fn desc_text_layout(visible: bool) -> LayoutStyle {
+    let base = LayoutStyle::default().min_width(px(0.0)).flex_shrink(1.0);
+    if visible { base } else { base.display_none() }
+}
+
+fn instrument_kind_label(kind: InstrumentKind) -> SmolStr {
+    match kind {
+        InstrumentKind::Spot => SmolStr::new_static("SPOT"),
+        InstrumentKind::Perpetual => SmolStr::new_static("PERP"),
+        InstrumentKind::Future => SmolStr::new_static("FUT"),
+        InstrumentKind::Option => SmolStr::new_static("OPT"),
+        InstrumentKind::Outcome => SmolStr::new_static("OUTCOME"),
     }
 }
 
@@ -1851,26 +2230,17 @@ fn static_scope_matches_kind(scope: &str, filter: InstrumentKindFilter) -> bool 
 }
 
 fn loaded_scope_matches_kind(
-    catalog: &CatalogSnapshot,
+    route_index: &RouteIndex,
     scope: &ScopeDescriptor,
     capability: InstrumentCapabilitySpec,
 ) -> bool {
     if capability.kind_filter == InstrumentKindFilter::All {
         return true;
     }
-    let mut has_any = false;
-    for listing in catalog.listings_for_route(&scope.route) {
-        has_any = true;
-        if listing.status == ListingStatus::Trading
-            && listing
-                .capabilities
-                .contains(capability.required_capability)
-            && capability.kind_filter.matches(listing.kind())
-        {
-            return true;
-        }
+    if route_index.tradable_count(&scope.route) > 0 {
+        return true;
     }
-    if has_any {
+    if route_index.has_any_in_route(&scope.route) {
         false
     } else {
         static_scope_matches_kind(scope.route.scope.as_str(), capability.kind_filter)
@@ -1879,6 +2249,7 @@ fn loaded_scope_matches_kind(
 
 fn compute_left_items(
     catalog: &CatalogSnapshot,
+    route_index: &RouteIndex,
     venue_states: &[(VenueLoadState, bool); VenueId::ALL.len()],
     capability: InstrumentCapabilitySpec,
 ) -> (Vec<LeftItem>, Vec<ScopeDescriptor>) {
@@ -1897,7 +2268,7 @@ fn compute_left_items(
                     scope.route.venue == venue
                         && scope.has_catalog
                         && scope.capabilities.contains(capability.required_capability)
-                        && loaded_scope_matches_kind(catalog, scope, capability)
+                        && loaded_scope_matches_kind(route_index, scope, capability)
                 })
                 .cloned()
                 .collect();
@@ -1978,7 +2349,7 @@ fn scope_tail_item_count(items: &[LeftItem], start: usize) -> usize {
 
 fn scope_max_offset_and_cap(items: &[LeftItem], slot_h: f32, gap_px: f32) -> (usize, usize) {
     let len = items.len();
-    if len == 0 || slot_h <= 0.5 {
+    if len == 0 || !(slot_h.is_finite() && slot_h > 0.5) {
         return (0, 0);
     }
     let stride = ROW_HEIGHT + gap_px;
@@ -2003,7 +2374,7 @@ fn sync_scope_scrollbar(
     state: &ScopeSyncState,
 ) {
     let len = state.items.len();
-    if state.slot_h <= 0.5 || len == 0 {
+    if !(state.slot_h.is_finite() && state.slot_h > 0.5) || len == 0 {
         scrollbar.sync(window, 0.0, 0.0, 0.0);
         return;
     }
@@ -2029,7 +2400,7 @@ fn sync_list_scrollbar(
     offset: usize,
     slot_h: f32,
 ) {
-    if slot_h <= 0.5 || len == 0 {
+    if !(slot_h.is_finite() && slot_h > 0.5) || len == 0 {
         scrollbar.sync(window, 0.0, 0.0, 0.0);
         return;
     }
