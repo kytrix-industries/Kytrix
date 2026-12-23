@@ -349,6 +349,10 @@ const BANNED_UPPER_PATTERNS: &[BannedPattern] = &[
         atoms: &[PatternAtom::Ident("set_frosted_backdrop_active")],
     },
     BannedPattern {
+        label: "chart_canvas",
+        atoms: &[PatternAtom::Ident("chart_canvas")],
+    },
+    BannedPattern {
         label: "success_border",
         atoms: &[PatternAtom::Ident("success_border")],
     },
@@ -735,8 +739,12 @@ fn check_win32_dcomp_invariants(
         const WIN32_COMPOSITION_REQUIRED_IDENTS: &[&str] = &[
             "CreateHostBackdropBrush",
             "CLSID_D2D1GaussianBlur",
-            "CLSID_D2D1Saturation",
+            "CLSID_D2D1GammaTransfer",
             "CLSID_D2D1ColorMatrix",
+        ];
+        const WIN32_COMPOSITION_FORBIDDEN_IDENTS: &[&str] = &[
+            "CLSID_D2D1Saturation",
+            "CLSID_D2D1Flood",
             "CLSID_D2D1Blend",
             "D2D1_BLEND_MODE_DARKEN",
         ];
@@ -754,6 +762,19 @@ fn check_win32_dcomp_invariants(
                     line: 1,
                     col: 1,
                     detail: format!("missing required `{req}` in `composition.rs`"),
+                });
+            }
+        }
+        for tok in &prod_tokens {
+            if let TokenKind::Ident(id) = &tok.kind
+                && WIN32_COMPOSITION_FORBIDDEN_IDENTS.contains(&id.as_str())
+            {
+                violations.push(Violation {
+                    check: "win32-dcomp-invariants",
+                    path: composition_rs.clone(),
+                    line: tok.line,
+                    col: tok.col,
+                    detail: format!("forbidden `{id}` in `composition.rs`"),
                 });
             }
         }
@@ -2463,7 +2484,7 @@ fn scan_widget_chart_contrast_ink_background(
                         path: path.to_path_buf(),
                         line: tok.line,
                         col: tok.col,
-                        detail: "forbidden `chart_contrast_ink` inside `.with_background(...)` (use `chart_canvas` for chart surfaces)"
+                        detail: "forbidden `chart_contrast_ink` inside `.with_background(...)` (chart plot surfaces stay transparent over `GlassPanel`)"
                             .to_owned(),
                     });
                 }
@@ -4310,6 +4331,7 @@ const BANNED_LEGACY_AMBIENT_SYMBOLS: &[&str] = &[
     "canvas_frosted",
     "frosted_backdrop_active",
     "set_frosted_backdrop_active",
+    "chart_canvas",
 ];
 
 fn find_matching_brace(tokens: &[Token], open_idx: usize) -> Option<usize> {

@@ -352,6 +352,11 @@ pub fn bench_modal_wm_size_nonblocking_us(iters: usize) -> f64 {
     platform_desktop_window::windows::perf::bench_modal_wm_size_nonblocking_us(iters)
 }
 
+#[cfg(target_os = "windows")]
+pub fn bench_win32_dark_glass_profile_switch_us(iters: usize) -> f64 {
+    platform_desktop_window::windows::perf::bench_win32_dark_glass_profile_switch_us(iters)
+}
+
 #[cfg(target_os = "macos")]
 pub fn bench_metal_warm_binary_archive_init_us(iters: usize) -> f64 {
     platform_desktop_render::macos::perf::bench_metal_warm_binary_archive_init_us(iters)

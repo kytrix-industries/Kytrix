@@ -199,10 +199,12 @@ fn windows_perf_probes_return_positive_samples() {
     let resize_us = crate::perf::bench_win32_frosted_resize_within_cap_us(1);
     let resolve_us = crate::perf::bench_win32_srgb_premul_resolve_partial_scissor_us(1);
     let wm_us = crate::perf::bench_modal_wm_size_nonblocking_us(2);
+    let glass_us = crate::perf::bench_win32_dark_glass_profile_switch_us(2);
     assert!(pso_us.is_finite() && pso_us >= 0.0);
     assert!(resize_us.is_finite() && resize_us >= 0.0);
     assert!(resolve_us.is_finite() && resolve_us >= 0.0);
     assert!(wm_us.is_finite() && wm_us >= 0.0);
+    assert!(glass_us.is_finite() && glass_us >= 0.0);
 }
 
 #[cfg(target_os = "macos")]

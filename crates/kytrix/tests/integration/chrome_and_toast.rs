@@ -901,7 +901,7 @@ fn frosted_backdrop_shell_and_zero_idle_wakeup_invariants() {
             .expect("window");
         h.shell.host().current_theme(reactive)
     };
-    assert_eq!(CANVAS_RAW_BLUR_ALPHA, 0.84);
+    assert_eq!(CANVAS_RAW_BLUR_ALPHA, 0.76);
     assert_eq!(FLOATING_BACKDROP_BLUR_PX, 32.0);
     assert_eq!(MODAL_BACKDROP_BLUR_PX, 36.0);
     let tip_style = shell_theme.tooltip_style();
@@ -1065,8 +1065,8 @@ fn frosted_backdrop_shell_and_zero_idle_wakeup_invariants() {
             px_rgba[0].abs_diff(expected_canvas_rgb[0]) <= 2
                 && px_rgba[1].abs_diff(expected_canvas_rgb[1]) <= 2
                 && px_rgba[2].abs_diff(expected_canvas_rgb[2]) <= 2
-                && px_rgba[3].abs_diff(214) <= 2,
-            "RawBlur shell bar at ({x},{y}) must expose #141418@0.84, got {px_rgba:?}"
+                && px_rgba[3].abs_diff(194) <= 2,
+            "RawBlur shell bar at ({x},{y}) must expose #141418@0.76, got {px_rgba:?}"
         );
     }
 

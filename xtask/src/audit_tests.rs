@@ -104,7 +104,7 @@ fn upper_tokens_and_vertical_scroll_checks_enforce_rules_and_skip_cfg_test() {
             "    let _ = m.press_scale;\n",
             "    let _ = (p.control_subtle, p.border_subtle, p.border_default, p.border_glass_rim_strong);\n",
             "    let _ = (p.border_glass_rim, p.border_glass_rim_floating);\n",
-            "    let _ = (CANVAS_FROSTED_ALPHA, p.canvas_frosted, frosted_backdrop_active, set_frosted_backdrop_active);\n",
+            "    let _ = (CANVAS_FROSTED_ALPHA, p.canvas_frosted, frosted_backdrop_active, set_frosted_backdrop_active, p.chart_canvas);\n",
             "    let _ = VisualStyle::default().with_background(p.chart_contrast_ink);\n",
             "    let _ = (p.success_border, p.warning_border, p.danger_border, p.info_border);\n",
             "    let _ = (p.market_up_border, p.market_down_border);\n",
@@ -119,7 +119,7 @@ fn upper_tokens_and_vertical_scroll_checks_enforce_rules_and_skip_cfg_test() {
         "pub fn unused() {}\n",
     );
     let err = audit::run(dir.path()).expect_err("upper tokens and vertical scroll must fail");
-    assert!(matches!(err, AuditError::Violations { violations: 34 }));
+    assert!(matches!(err, AuditError::Violations { violations: 36 }));
 }
 
 #[test]
@@ -1208,7 +1208,7 @@ fn win32_dcomp_invariants_require_noredirection_and_composition_and_forbid_gdi_b
     write_file(
         dir.path(),
         "crates/platform/desktop_window/src/windows/composition.rs",
-        "pub fn compose() { let _ = (CreateHostBackdropBrush, CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation, CLSID_D2D1ColorMatrix, CLSID_D2D1Blend, D2D1_BLEND_MODE_DARKEN); }\n",
+        "pub fn compose() { let _ = (CreateHostBackdropBrush, CLSID_D2D1GaussianBlur, CLSID_D2D1GammaTransfer, CLSID_D2D1ColorMatrix); }\n",
     );
     write_file(
         dir.path(),
@@ -1225,7 +1225,7 @@ fn win32_dcomp_invariants_require_noredirection_and_composition_and_forbid_gdi_b
     write_file(
         dir.path(),
         "crates/platform/desktop_window/src/windows/composition.rs",
-        "pub fn bad_comp() {}\n",
+        "pub fn bad_comp() { let _ = (CLSID_D2D1Saturation, CLSID_D2D1Flood, CLSID_D2D1Blend, D2D1_BLEND_MODE_DARKEN); }\n",
     );
     write_file(
         dir.path(),
@@ -1233,7 +1233,7 @@ fn win32_dcomp_invariants_require_noredirection_and_composition_and_forbid_gdi_b
         "pub fn bad_dc() { let _ = (WS_EX_NOREDIRECTIONBITMAP, IDCompositionRectangleClip, SetClip); }\n",
     );
     let err = audit::run(dir.path()).expect_err("win32-dcomp-invariants violations must fail");
-    assert!(matches!(err, AuditError::Violations { violations: 14 }));
+    assert!(matches!(err, AuditError::Violations { violations: 16 }));
 }
 
 #[test]
@@ -1275,7 +1275,7 @@ fn frosted_backdrop_invariants_forbid_ambient_symbols_and_enforce_platform_and_t
             "}\n",
             "#[cfg(test)]\n",
             "fn test_only_legacy() {\n",
-            "    let _ = (CircadianTokens, PANEL_BACKDROP_BLUR_PX, P_AMBIENT, circadian_backdrop, CANVAS_FROSTED_ALPHA, canvas_frosted);\n",
+            "    let _ = (CircadianTokens, PANEL_BACKDROP_BLUR_PX, P_AMBIENT, circadian_backdrop, CANVAS_FROSTED_ALPHA, canvas_frosted, chart_canvas);\n",
             "}\n",
         ),
     );
@@ -1324,10 +1324,10 @@ fn frosted_backdrop_invariants_forbid_ambient_symbols_and_enforce_platform_and_t
             "    let _ = (CanvasBackdrop, CircadianBackdropController, PANEL_BACKDROP_BLUR_PX, FROST_EDGE_HEIGHT_PX);\n",
             "    let _ = (BACKDROP_QUANTIZE_SECS, GpuAmbientBackdrop, P_AMBIENT, AmbientCache);\n",
             "    let _ = (circadian_backdrop, set_canvas_backdrop, ambient_backdrop, canvas_ambient);\n",
-            "    let _ = (CANVAS_FROSTED_ALPHA, canvas_frosted, frosted_backdrop_active, set_frosted_backdrop_active);\n",
+            "    let _ = (CANVAS_FROSTED_ALPHA, canvas_frosted, frosted_backdrop_active, set_frosted_backdrop_active, chart_canvas);\n",
             "}\n",
         ),
     );
     let err = audit::run(dir.path()).expect_err("frosted-backdrop-invariants violations must fail");
-    assert!(matches!(err, AuditError::Violations { violations: 34 }));
+    assert!(matches!(err, AuditError::Violations { violations: 35 }));
 }

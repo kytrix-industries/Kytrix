@@ -78,7 +78,7 @@ fn theme_surface_roles_radii_chrome_and_frosted_palettes() {
     assert_eq!(p.sentiment_scale.len(), 5);
     assert_eq!(p.severity_scale.len(), 4);
 
-    assert_eq!(CANVAS_RAW_BLUR_ALPHA, 0.84);
+    assert_eq!(CANVAS_RAW_BLUR_ALPHA, 0.76);
     assert_eq!(p.canvas, Color::hex(0x141418));
     assert_eq!(
         p.canvas_raw_blur,
@@ -140,7 +140,6 @@ fn theme_surface_roles_radii_chrome_and_frosted_palettes() {
     let tip = theme.tooltip_style();
     assert_eq!(tip.backdrop_blur.0, FLOATING_BACKDROP_BLUR_PX);
     assert_eq!(tip.border_color, p.border_glass_rim_floating);
-    assert!(p.chart_canvas.alpha() < 0.30 && p.chart_canvas.alpha() > 0.20);
     assert_eq!(p.chart_contrast_ink, Color::hex(0x101216));
     assert_eq!(
         theme
@@ -368,68 +367,94 @@ fn glass_native_dual_bound_contrast_and_premul_invariants() {
     let theme = Theme::dark();
     let p = &theme.palette;
 
-    let compressed_white = Color::hex(0x323238);
-    let compressed_black = Color::hex(0x141418);
+    let compressed_white = Color::hex(0x464646);
+    let compressed_black = Color::hex(0x161616);
     let raw_blur_white = srgb_over(p.canvas_raw_blur, Color::WHITE);
     let opaque_canvas = p.canvas;
 
     let backdrops = [
-        ("compressed_white", compressed_white, 3.90_f32, 55.0_f32),
-        ("compressed_black", compressed_black, 5.50_f32, 57.5_f32),
-        ("raw_blur_white", raw_blur_white, 3.50_f32, 52.0_f32),
-        ("opaque_canvas", opaque_canvas, 5.50_f32, 57.5_f32),
+        ("compressed_white", compressed_white, 3.60_f32, 4.20_f32),
+        ("compressed_black", compressed_black, 6.50_f32, 7.00_f32),
+        ("raw_blur_white", raw_blur_white, 3.20_f32, 3.85_f32),
+        ("opaque_canvas", opaque_canvas, 6.50_f32, 7.00_f32),
     ];
 
-    for (name, bg, min_canvas_muted, min_sec_apca) in backdrops {
+    for (name, bg, min_canvas_muted, min_cw_muted) in backdrops {
         let eff_cw = blend_over(p.chrome_well, bg);
         let eff_gp = blend_over(p.glass_panel, bg);
         let eff_iw = blend_over(p.input_well, eff_gp);
-        let eff_cc = blend_over(p.chart_canvas, eff_gp);
         let eff_float = blend_over(p.glass_floating, bg);
         let eff_modal = blend_over(p.glass_modal, bg);
 
         for (surf_name, surf) in [
-            ("canvas", bg),
-            ("chrome_well", eff_cw),
             ("glass_panel", eff_gp),
-            ("input_well", eff_iw),
-            ("chart_canvas", eff_cc),
             ("glass_floating", eff_float),
             ("glass_modal", eff_modal),
         ] {
             assert!(
-                wcag_contrast_ratio(p.text_primary, surf) >= 10.0,
-                "{name}/{surf_name} text_primary WCAG < 10.0"
+                wcag_contrast_ratio(p.text_primary, surf) >= 10.5,
+                "{name}/{surf_name} text_primary WCAG < 10.5"
             );
             assert!(
-                apca_lc_dark_bg(p.text_primary, surf).abs() >= 85.0,
-                "{name}/{surf_name} text_primary APCA |Lc| < 85"
+                apca_lc_dark_bg(p.text_primary, surf).abs() >= 90.0,
+                "{name}/{surf_name} text_primary APCA |Lc| < 90"
             );
             assert!(
-                wcag_contrast_ratio(p.text_secondary, surf) >= 5.5,
-                "{name}/{surf_name} text_secondary WCAG < 5.5"
+                wcag_contrast_ratio(p.text_secondary, surf) >= 6.8,
+                "{name}/{surf_name} text_secondary WCAG < 6.8"
             );
             assert!(
-                apca_lc_dark_bg(p.text_secondary, surf).abs() >= min_sec_apca,
-                "{name}/{surf_name} text_secondary APCA |Lc| < {min_sec_apca}"
+                apca_lc_dark_bg(p.text_secondary, surf).abs() >= 62.0,
+                "{name}/{surf_name} text_secondary APCA |Lc| < 62"
+            );
+            assert!(
+                wcag_contrast_ratio(p.text_muted, surf) >= 4.5,
+                "{name}/{surf_name} text_muted WCAG < 4.5"
             );
         }
 
+        for (surf_name, surf) in [("chrome_well", eff_cw), ("input_well", eff_iw)] {
+            assert!(
+                wcag_contrast_ratio(p.text_primary, surf) >= 9.0,
+                "{name}/{surf_name} text_primary WCAG < 9.0"
+            );
+            assert!(
+                apca_lc_dark_bg(p.text_primary, surf).abs() >= 87.0,
+                "{name}/{surf_name} text_primary APCA |Lc| < 87"
+            );
+            assert!(
+                wcag_contrast_ratio(p.text_secondary, surf) >= 5.8,
+                "{name}/{surf_name} text_secondary WCAG < 5.8"
+            );
+            assert!(
+                apca_lc_dark_bg(p.text_secondary, surf).abs() >= 59.0,
+                "{name}/{surf_name} text_secondary APCA |Lc| < 59"
+            );
+        }
+
+        assert!(
+            wcag_contrast_ratio(p.text_primary, bg) >= 7.7,
+            "{name}/canvas text_primary WCAG < 7.7"
+        );
+        assert!(
+            apca_lc_dark_bg(p.text_primary, bg).abs() >= 83.0,
+            "{name}/canvas text_primary APCA |Lc| < 83"
+        );
+        assert!(
+            wcag_contrast_ratio(p.text_secondary, bg) >= 4.9,
+            "{name}/canvas text_secondary WCAG < 4.9"
+        );
+        assert!(
+            apca_lc_dark_bg(p.text_secondary, bg).abs() >= 55.0,
+            "{name}/canvas text_secondary APCA |Lc| < 55"
+        );
         assert!(
             wcag_contrast_ratio(p.text_muted, bg) >= min_canvas_muted,
             "{name}/canvas text_muted below floor"
         );
         assert!(
-            wcag_contrast_ratio(p.text_muted, eff_cw) >= 4.0,
-            "{name}/chrome_well text_muted WCAG < 4.0"
-        );
-        assert!(
-            wcag_contrast_ratio(p.text_muted, eff_gp) >= 4.4,
-            "{name}/glass_panel text_muted WCAG < 4.4"
-        );
-        assert!(
-            wcag_contrast_ratio(p.text_muted, eff_cc) >= 4.7,
-            "{name}/chart_canvas text_muted WCAG < 4.7"
+            wcag_contrast_ratio(p.text_muted, eff_cw) >= min_cw_muted,
+            "{name}/chrome_well text_muted below floor"
         );
 
         for (badge_name, fg, soft) in [

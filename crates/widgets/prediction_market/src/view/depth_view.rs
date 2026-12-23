@@ -52,7 +52,7 @@ impl DepthView {
                 .fill()
                 .min_size(px(0.0), px(0.0))
                 .overflow_hidden(),
-            VisualStyle::default().with_background(p.chart_canvas),
+            VisualStyle::default(),
         );
 
         let header = ctx.mount_surface(

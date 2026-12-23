@@ -136,7 +136,7 @@ fn color_math_and_theme_frosted_and_contrast() {
     assert_eq!(nth_root(0.0, 5), 0.0);
     assert!((nth_root(32.0, 5) - 2.0).abs() < 1e-4);
 
-    assert_eq!(CANVAS_RAW_BLUR_ALPHA, 0.84);
+    assert_eq!(CANVAS_RAW_BLUR_ALPHA, 0.76);
     let theme = Theme::from_config(ThemeConfig::default());
     assert_eq!(theme.palette.canvas, Color::hex(0x141418));
     assert_eq!(

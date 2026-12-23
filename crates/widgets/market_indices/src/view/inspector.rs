@@ -495,7 +495,9 @@ impl InspectorBodyDom {
                 .height_percent(1.0)
                 .min_width(px(60.0))
                 .overflow_hidden(),
-            bg_vis(p.chart_canvas, r).with_border(px(1.0), p.divider),
+            VisualStyle::default()
+                .with_radius(r)
+                .with_border(px(1.0), p.divider),
         );
         let base_chart_node = ctx.mount_chart(
             plot_box,
@@ -995,7 +997,9 @@ impl InspectorBodyDom {
         if force_styles {
             let _ = window.set_visual_style(
                 self.plot_box,
-                bg_vis(p.chart_canvas, theme.radius.base).with_border(px(1.0), p.divider),
+                VisualStyle::default()
+                    .with_radius(theme.radius.base)
+                    .with_border(px(1.0), p.divider),
             );
             window.set_text_color(self.title_label, p.text_primary);
             window.set_text_color(self.price_label, p.text_primary);

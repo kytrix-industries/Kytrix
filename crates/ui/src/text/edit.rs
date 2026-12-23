@@ -363,7 +363,7 @@ impl TextEditor {
             ime: ImeSession::default(),
             masked: false,
             placeholder: SmolStr::new_static(""),
-            placeholder_color: Color::hex(0x928F8A),
+            placeholder_color: Color::hex(0xA3A09A),
             scroll_offset: LogicalPoint::ZERO,
             scroll_pending: false,
             version: 1,

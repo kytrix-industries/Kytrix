@@ -1138,8 +1138,8 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
                 .height(px(156.0))
                 .overflow_hidden(),
             VisualStyle::default()
-                .with_background(p.chart_canvas)
-                .with_radius(ctx.theme.radius.base),
+                .with_radius(ctx.theme.radius.base)
+                .with_border(px(1.0), p.divider),
         );
         let mut chart = ChartContent::new();
         let mut candles = Vec::with_capacity(28);

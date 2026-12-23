@@ -4103,7 +4103,7 @@ fn d3d12_srgb_premul_resolve_eliminates_rgb_gt_alpha_aa_halos() {
         TexQuad {
             rect: [68.0, 44.0, 32.0, 32.0],
             uv: atlas_uv(glyph.x, glyph.y, glyph.width, glyph.height, 64),
-            color: hex_linear(0xF2F0EB),
+            color: hex_linear(0xF6F4EF),
             radii: [0.0; 4],
             meta: [0, 0, TexQuad::MODE_MASK, 0],
         },

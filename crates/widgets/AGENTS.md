@@ -6,7 +6,7 @@
 
 * **零裸视觉定义**：生产代码（`src/**`）严禁出现裸 `Color::hex(` / `Color::rgb8(` / `Color::rgba8(` / `Color::srgb(` / `Color::from_linear(`、裸字体覆盖（`.font_size =`、`.with_size(`、`.font_family =`、`TextStyle::default()`）或裸圆角像素（`.with_radius(px(`、`CornerRadii::all(px(`、`CornerRadii::new(px(`）。
 * **语义色彩与排版**：
-  * 图表系列、情绪刻度、告警严重度、图表画布底色、媒体徽章底色一律从 `theme.palette.{chart_series, sentiment_scale, severity_scale, chart_canvas, media_badge_bg, media_badge_border}` 读取。
+  * 图表系列、情绪刻度、告警严重度、图表对比墨色、媒体徽章底色一律从 `theme.palette.{chart_series, sentiment_scale, severity_scale, chart_contrast_ink, media_badge_bg, media_badge_border}` 读取；全部图表绘制区直接透明落于 `GlassPanel` 之上（`chart_canvas` 已永久删除）。
   * 系统正常/告警/错误状态使用 `theme.palette.{success, warning, danger, info}`，仅价格/涨跌/盘口/K 线方向使用 `theme.palette.{market_up, market_down}`。
   * 全部文本使用 `theme.text_style(TextRole::*, ...)`；UI 控件一律 `UI Sans`，`Mono` 严格限于盘口、K 线、报价、时间戳、地址与代码。
 * **标准浮层与控件（禁止重复造轮子）**：

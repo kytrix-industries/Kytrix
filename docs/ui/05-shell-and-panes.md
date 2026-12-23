@@ -2,7 +2,7 @@
 
 ## 1. Desktop Application Shell (`crates/kytrix`)
 
-The desktop shell sits directly on `SurfaceRole::Canvas` (hardware clear color resolved via `Theme::resolved_canvas_color(window.canvas_backdrop_mode())`: `Color::TRANSPARENT` over `PreTintedMaterial` OS dark glass, `canvas_raw_blur` `#141418 @ 0.84` over Wayland `RawBlur`, or opaque `canvas` `#141418` fallback) with transparent `TitleBar` (`36px`) and `StatusBar` (`24px`) bars (`VisualStyle::default()`, zero fill, blur, or hairline border):
+The desktop shell sits directly on `SurfaceRole::Canvas` (hardware clear color resolved via `Theme::resolved_canvas_color(window.canvas_backdrop_mode())`: `Color::TRANSPARENT` over `PreTintedMaterial` OS dark glass, `canvas_raw_blur` `#141418 @ 0.76` over Wayland `RawBlur`, or opaque `canvas` `#141418` fallback) with transparent `TitleBar` (`36px`) and `StatusBar` (`24px`) bars (`VisualStyle::default()`, zero fill, blur, or hairline border):
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐

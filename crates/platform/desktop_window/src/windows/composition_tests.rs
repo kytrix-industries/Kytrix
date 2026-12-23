@@ -9,17 +9,22 @@ use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         Graphics::Direct2D::{
-            CLSID_D2D1Blend, CLSID_D2D1ColorMatrix, CLSID_D2D1Flood, CLSID_D2D1GaussianBlur,
-            CLSID_D2D1Saturation,
-            Common::{
-                D2D1_BLEND_MODE_DARKEN, D2D1_BORDER_MODE_HARD,
-                D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED,
-            },
-            D2D1_BLEND_PROP_MODE, D2D1_COLORMATRIX_PROP_ALPHA_MODE,
-            D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT, D2D1_COLORMATRIX_PROP_COLOR_MATRIX,
-            D2D1_FLOOD_PROP_COLOR, D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED,
+            CLSID_D2D1ColorMatrix, CLSID_D2D1Flood, CLSID_D2D1GammaTransfer,
+            CLSID_D2D1GaussianBlur,
+            Common::{D2D1_BORDER_MODE_HARD, D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED},
+            D2D1_COLORMATRIX_PROP_ALPHA_MODE, D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT,
+            D2D1_COLORMATRIX_PROP_COLOR_MATRIX, D2D1_FLOOD_PROP_COLOR,
+            D2D1_GAMMATRANSFER_PROP_ALPHA_AMPLITUDE, D2D1_GAMMATRANSFER_PROP_ALPHA_DISABLE,
+            D2D1_GAMMATRANSFER_PROP_ALPHA_EXPONENT, D2D1_GAMMATRANSFER_PROP_ALPHA_OFFSET,
+            D2D1_GAMMATRANSFER_PROP_BLUE_AMPLITUDE, D2D1_GAMMATRANSFER_PROP_BLUE_DISABLE,
+            D2D1_GAMMATRANSFER_PROP_BLUE_EXPONENT, D2D1_GAMMATRANSFER_PROP_BLUE_OFFSET,
+            D2D1_GAMMATRANSFER_PROP_CLAMP_OUTPUT, D2D1_GAMMATRANSFER_PROP_GREEN_AMPLITUDE,
+            D2D1_GAMMATRANSFER_PROP_GREEN_DISABLE, D2D1_GAMMATRANSFER_PROP_GREEN_EXPONENT,
+            D2D1_GAMMATRANSFER_PROP_GREEN_OFFSET, D2D1_GAMMATRANSFER_PROP_RED_AMPLITUDE,
+            D2D1_GAMMATRANSFER_PROP_RED_DISABLE, D2D1_GAMMATRANSFER_PROP_RED_EXPONENT,
+            D2D1_GAMMATRANSFER_PROP_RED_OFFSET, D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED,
             D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
-            D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_SATURATION_PROP_SATURATION,
+            D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
         },
         System::WinRT::{
             Graphics::Direct2D::{
@@ -45,13 +50,16 @@ use windows::{
 use super::{
     composition::{
         D2D1EffectNode, D2D1EffectProp, D2D1PropValue, DEFAULT_SDR_WHITE_LEVEL,
-        DisplayColorProfile, FROSTED_BLUR_STD_DEV, FROSTED_SATURATION, Win32DispatcherGuard,
-        Win32FrostedComposition, build_dark_glass_effect_graph, compute_dark_glass_params,
-        is_win32_frosted_blur_available, read_hkcu_enable_transparency,
-        resolve_enable_transparency_reg, resolve_win32_backdrop_mode,
-        resolve_win32_frosted_availability, sanitize_positive_f32,
+        DisplayColorProfile, FROSTED_BLUR_STD_DEV, FROSTED_GAMMA_AMPLITUDE_HDR,
+        FROSTED_GAMMA_AMPLITUDE_SDR, FROSTED_GAMMA_EXPONENT_HDR, FROSTED_GAMMA_EXPONENT_SDR,
+        Win32DispatcherGuard, Win32FrostedComposition, build_dark_glass_effect_graph,
+        build_saturation_matrix_5x4, compute_dark_glass_params, is_win32_frosted_blur_available,
+        read_hkcu_enable_transparency, resolve_enable_transparency_reg,
+        resolve_win32_backdrop_mode, resolve_win32_frosted_availability, sanitize_non_negative_f32,
+        sanitize_positive_f32,
     },
     event_loop::EventHandleSlot,
+    perf::bench_win32_dark_glass_profile_switch_us,
     stealth::Win32StealthGuard,
     window::{
         BindSwapChainPayload, HwndCommand, Win32Host, Win32SharedBridge, Win32Window,
@@ -74,6 +82,15 @@ fn frosted_cfg(frosted_backdrop: bool, borderless_chrome: bool) -> WindowConfig 
     }
 }
 
+fn eval_srgb_u8_to_linear(v: u8) -> f32 {
+    let x = f32::from(v) / 255.0;
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 fn eval_linear_to_srgb_u8(lin: f32) -> u8 {
     let x = lin.clamp(0.0, 1.0);
     let s = if x <= 0.003_130_8 {
@@ -82,6 +99,52 @@ fn eval_linear_to_srgb_u8(lin: f32) -> u8 {
         1.055 * x.powf(1.0 / 2.4) - 0.055
     };
     (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+}
+
+fn apply_color_matrix_5x4(rgb: [f32; 3], m: &[f32; 20], clamp_output: bool) -> [f32; 3] {
+    let out = [
+        rgb[0] * m[0] + rgb[1] * m[4] + rgb[2] * m[8] + m[16],
+        rgb[0] * m[1] + rgb[1] * m[5] + rgb[2] * m[9] + m[17],
+        rgb[0] * m[2] + rgb[1] * m[6] + rgb[2] * m[10] + m[18],
+    ];
+    if clamp_output {
+        out.map(|v| v.clamp(0.0, 1.0))
+    } else {
+        out
+    }
+}
+
+fn eval_sdr_dark_glass(
+    rgb_u8: [u8; 3],
+    params: &super::composition::DarkGlassEffectParams,
+) -> [u8; 3] {
+    let shoulder = rgb_u8.map(|c| {
+        let u = f32::from(c) / 255.0;
+        (params.gamma_amplitude * u.powf(params.gamma_exponent)).clamp(0.0, 1.0)
+    });
+    let out = apply_color_matrix_5x4(
+        shoulder,
+        &params.vibrancy_matrix,
+        params.clamp_vibrancy_output,
+    );
+    out.map(|v| (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8)
+}
+
+fn eval_hdr_dark_glass(
+    lin_cccs: [f32; 3],
+    mult: f32,
+    params: &super::composition::DarkGlassEffectParams,
+) -> [u8; 3] {
+    let norm_m = params.hdr_normalize_matrix.expect("hdr normalize matrix");
+    let norm = apply_color_matrix_5x4(lin_cccs, &norm_m, true);
+    let shoulder =
+        norm.map(|u| (params.gamma_amplitude * u.powf(params.gamma_exponent)).clamp(0.0, 1.0));
+    let out = apply_color_matrix_5x4(
+        shoulder,
+        &params.vibrancy_matrix,
+        params.clamp_vibrancy_output,
+    );
+    out.map(|v| eval_linear_to_srgb_u8(v / mult))
 }
 
 #[test]
@@ -135,27 +198,73 @@ fn win32_dark_glass_color_calibration_sdr_and_hdr_acm() {
             <= 1e-6
     );
 
-    assert_eq!(sanitize_positive_f32(f32::NAN, 30.0), 30.0);
-    assert_eq!(sanitize_positive_f32(-5.0, 30.0), 30.0);
-    assert_eq!(sanitize_positive_f32(0.0, 30.0), 30.0);
-    assert_eq!(sanitize_positive_f32(f32::INFINITY, 30.0), 30.0);
-    assert_eq!(sanitize_positive_f32(24.0, 30.0), 24.0);
+    assert_eq!(sanitize_positive_f32(f32::NAN, 20.0), 20.0);
+    assert_eq!(sanitize_positive_f32(-5.0, 20.0), 20.0);
+    assert_eq!(sanitize_positive_f32(0.0, 20.0), 20.0);
+    assert_eq!(sanitize_positive_f32(f32::INFINITY, 20.0), 20.0);
+    assert_eq!(sanitize_positive_f32(24.0, 20.0), 24.0);
+    assert_eq!(sanitize_non_negative_f32(f32::NAN, 1.0), 1.0);
+    assert_eq!(sanitize_non_negative_f32(-0.1, 1.0), 1.0);
+    assert_eq!(sanitize_non_negative_f32(0.0, 1.0), 0.0);
+    assert_eq!(sanitize_non_negative_f32(2.0, 1.0), 2.0);
+
+    let bad_sat = build_saturation_matrix_5x4(f32::NAN, -1.0, f32::INFINITY);
+    assert_eq!(
+        apply_color_matrix_5x4([0.3, 0.5, 0.7], &bad_sat, true),
+        [0.3, 0.5, 0.7]
+    );
+    let sat_2x = build_saturation_matrix_5x4(2.0, 1.0, 0.08);
+    let neutral_out = apply_color_matrix_5x4([0.2, 0.2, 0.2], &sat_2x, false);
+    for ch in neutral_out {
+        assert!((ch - 0.28).abs() <= 1e-5);
+    }
+    let chroma_in = [0.22, 0.14, 0.10];
+    let chroma_out = apply_color_matrix_5x4(chroma_in, &sat_2x, false);
+    let luma_in = 0.2126 * chroma_in[0] + 0.7152 * chroma_in[1] + 0.0722 * chroma_in[2];
+    let luma_out = 0.2126 * chroma_out[0] + 0.7152 * chroma_out[1] + 0.0722 * chroma_out[2];
+    assert!((luma_out - (luma_in + 0.08)).abs() <= 1e-5);
 
     let sdr = compute_dark_glass_params(DisplayColorProfile::default());
     assert_eq!(sdr.blur_std_dev, FROSTED_BLUR_STD_DEV);
-    assert_eq!(sdr.saturation, FROSTED_SATURATION);
-    assert!(sdr.clamp_output);
-    let eval_sdr = |rgb: [f32; 3]| -> [u8; 3] {
-        [0, 1, 2].map(|c| {
-            let v = (rgb[c] * sdr.matrix_5x4[c * 5] + sdr.matrix_5x4[16 + c])
-                .clamp(0.0, 1.0)
-                .min(sdr.ceiling_rgba[c]);
-            (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8
-        })
-    };
-    assert_eq!(eval_sdr([0.0, 0.0, 0.0]), [0x12, 0x12, 0x16]);
-    assert_eq!(eval_sdr([1.0, 1.0, 1.0]), [0x31, 0x31, 0x35]);
-    assert_eq!(eval_sdr([2.0, 2.0, 2.0]), [0x32, 0x32, 0x38]);
+    assert_eq!(FROSTED_BLUR_STD_DEV, 20.0);
+    assert!(sdr.hdr_normalize_matrix.is_none());
+    assert_eq!(sdr.gamma_amplitude, FROSTED_GAMMA_AMPLITUDE_SDR);
+    assert_eq!(sdr.gamma_exponent, FROSTED_GAMMA_EXPONENT_SDR);
+    assert!(sdr.clamp_vibrancy_output);
+
+    assert_eq!(eval_sdr_dark_glass([0, 0, 0], &sdr), [0x16, 0x16, 0x16]);
+    assert_eq!(
+        eval_sdr_dark_glass([255, 255, 255], &sdr),
+        [0x46, 0x46, 0x46]
+    );
+
+    let olive = eval_sdr_dark_glass([75, 91, 21], &sdr);
+    let olive_luma =
+        0.2126 * f32::from(olive[0]) + 0.7152 * f32::from(olive[1]) + 0.0722 * f32::from(olive[2]);
+    let olive_chroma = olive[0].max(olive[1]).max(olive[2]) - olive[0].min(olive[1]).min(olive[2]);
+    assert!(olive_luma >= 49.0, "olive luma too dark: {olive:?}");
+    assert!(olive_chroma >= 27, "olive chroma too muted: {olive:?}");
+
+    let sunset = eval_sdr_dark_glass([197, 101, 90], &sdr);
+    let sunset_luma = 0.2126 * f32::from(sunset[0])
+        + 0.7152 * f32::from(sunset[1])
+        + 0.0722 * f32::from(sunset[2]);
+    let sunset_chroma =
+        sunset[0].max(sunset[1]).max(sunset[2]) - sunset[0].min(sunset[1]).min(sunset[2]);
+    assert!(sunset_luma >= 55.0, "sunset luma too dark: {sunset:?}");
+    assert!(sunset_chroma >= 20, "sunset chroma too muted: {sunset:?}");
+
+    let natural_patches: [[u8; 3]; 9] = [
+        [0, 0, 0],
+        [55, 62, 75],
+        [75, 91, 21],
+        [88, 109, 18],
+        [154, 71, 72],
+        [197, 101, 90],
+        [149, 159, 181],
+        [128, 128, 128],
+        [255, 255, 255],
+    ];
 
     for (level, expected_mult) in [
         (1000u32, 1.0f32),
@@ -170,121 +279,71 @@ fn win32_dark_glass_color_calibration_sdr_and_hdr_acm() {
         };
         assert!((profile.sdr_white_multiplier() - expected_mult).abs() <= 1e-6);
         let hdr = compute_dark_glass_params(profile);
-        assert!(!hdr.clamp_output);
-        let eval_hdr_srgb = |lin_cccs: [f32; 3]| -> [u8; 3] {
-            [0, 1, 2].map(|c| {
-                let raw = (lin_cccs[c] * hdr.matrix_5x4[c * 5] + hdr.matrix_5x4[16 + c])
-                    .min(hdr.ceiling_rgba[c]);
-                eval_linear_to_srgb_u8(raw / expected_mult)
-            })
-        };
-        assert_eq!(eval_hdr_srgb([0.0, 0.0, 0.0]), [0x12, 0x12, 0x16]);
-        let sdr_white_out = eval_hdr_srgb([expected_mult; 3]);
-        assert!(sdr_white_out[0].abs_diff(0x31) <= 1);
-        assert!(sdr_white_out[1].abs_diff(0x31) <= 1);
-        assert!(sdr_white_out[2].abs_diff(0x32) <= 2);
-        let hdr_1000_nit = eval_hdr_srgb([12.5 * expected_mult; 3]);
-        assert_eq!(hdr_1000_nit, [0x32, 0x32, 0x38]);
+        assert!(hdr.hdr_normalize_matrix.is_some());
+        assert_eq!(hdr.gamma_amplitude, FROSTED_GAMMA_AMPLITUDE_HDR);
+        assert_eq!(hdr.gamma_exponent, FROSTED_GAMMA_EXPONENT_HDR);
+        assert!(!hdr.clamp_vibrancy_output);
+
+        for patch in natural_patches {
+            let sdr_out = eval_sdr_dark_glass(patch, &sdr);
+            let lin_cccs = patch.map(|c| eval_srgb_u8_to_linear(c) * expected_mult);
+            let hdr_out = eval_hdr_dark_glass(lin_cccs, expected_mult, &hdr);
+            for ch in 0..3 {
+                assert!(
+                    sdr_out[ch].abs_diff(hdr_out[ch]) <= 2,
+                    "SDR/HDR mismatch on {patch:?} at level {level}: sdr={sdr_out:?} hdr={hdr_out:?}"
+                );
+            }
+        }
+        assert_eq!(
+            eval_hdr_dark_glass([0.0; 3], expected_mult, &hdr),
+            [0x16, 0x16, 0x16]
+        );
+        assert_eq!(
+            eval_hdr_dark_glass([expected_mult; 3], expected_mult, &hdr),
+            [0x46, 0x46, 0x46]
+        );
+        assert_eq!(
+            eval_hdr_dark_glass([12.5 * expected_mult; 3], expected_mult, &hdr),
+            [0x46, 0x46, 0x46]
+        );
+        assert_eq!(
+            eval_hdr_dark_glass([-0.5 * expected_mult; 3], expected_mult, &hdr),
+            [0x16, 0x16, 0x16]
+        );
     }
 }
 
 #[test]
-fn win32_dark_glass_5_node_effect_graph_com_interop_and_properties() {
-    let mut params = compute_dark_glass_params(DisplayColorProfile::default());
-    params.blur_std_dev = f32::NAN;
-    params.saturation = -1.0;
-    let blend_effect: IGraphicsEffect =
-        build_dark_glass_effect_graph(params).expect("dark glass graph");
-    assert_eq!(blend_effect.Name().expect("blend name"), "DarkGlassDarken");
-    blend_effect
-        .SetName(&HSTRING::from("RenamedDarken"))
+fn win32_dark_glass_effect_graph_com_interop_and_properties() {
+    let mut sdr_params = compute_dark_glass_params(DisplayColorProfile::default());
+    sdr_params.blur_std_dev = f32::NAN;
+    sdr_params.gamma_amplitude = -1.0;
+    sdr_params.gamma_exponent = 0.0;
+    let sdr_effect: IGraphicsEffect =
+        build_dark_glass_effect_graph(sdr_params).expect("sdr dark glass graph");
+    assert_eq!(sdr_effect.Name().expect("vib name"), "DarkGlassVibrancy");
+    sdr_effect
+        .SetName(&HSTRING::from("RenamedVibrancy"))
         .expect("set name");
-    assert_eq!(blend_effect.Name().expect("updated name"), "RenamedDarken");
+    assert_eq!(sdr_effect.Name().expect("updated name"), "RenamedVibrancy");
 
-    let blend_interop: IGraphicsEffectD2D1Interop = blend_effect.cast().expect("blend interop");
+    let vib_interop: IGraphicsEffectD2D1Interop = sdr_effect.cast().expect("vib interop");
     unsafe {
         assert_eq!(
-            blend_interop.GetEffectId().expect("blend id"),
-            CLSID_D2D1Blend
-        );
-        assert_eq!(blend_interop.GetPropertyCount().expect("blend props"), 1);
-        assert_eq!(
-            blend_interop
-                .GetProperty(0)
-                .expect("blend mode")
-                .GetUInt32()
-                .expect("darken"),
-            D2D1_BLEND_MODE_DARKEN.0 as u32
-        );
-        assert!(blend_interop.GetProperty(1).is_err());
-        assert_eq!(blend_interop.GetSourceCount().expect("blend sources"), 2);
-        assert!(blend_interop.GetSource(2).is_err());
-
-        let mut idx = u32::MAX;
-        let mut mapping = GRAPHICS_EFFECT_PROPERTY_MAPPING_UNKNOWN;
-        let w_mode = to_wide("Mode");
-        blend_interop
-            .GetNamedPropertyMapping(PCWSTR(w_mode.as_ptr()), &mut idx, &mut mapping)
-            .expect("mode mapping");
-        assert_eq!(idx, D2D1_BLEND_PROP_MODE.0 as u32);
-        assert_eq!(mapping, GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT);
-
-        let bad_w = to_wide("UnknownProp");
-        assert!(
-            blend_interop
-                .GetNamedPropertyMapping(PCWSTR(bad_w.as_ptr()), &mut idx, &mut mapping)
-                .is_err()
-        );
-        assert!(
-            blend_interop
-                .GetNamedPropertyMapping(PCWSTR::null(), &mut idx, &mut mapping)
-                .is_err()
-        );
-        assert!(
-            blend_interop
-                .GetNamedPropertyMapping(PCWSTR(bad_w.as_ptr()), std::ptr::null_mut(), &mut mapping)
-                .is_err()
-        );
-
-        let ceiling_src = blend_interop.GetSource(1).expect("ceiling src");
-        let ceiling_interop: IGraphicsEffectD2D1Interop =
-            ceiling_src.cast().expect("ceiling interop");
-        assert_eq!(
-            ceiling_interop.GetEffectId().expect("flood id"),
-            CLSID_D2D1Flood
-        );
-        assert_eq!(ceiling_interop.GetSourceCount().expect("flood sources"), 0);
-        assert_eq!(ceiling_interop.GetPropertyCount().expect("flood props"), 1);
-        let mut flood_arr = windows::core::Array::new();
-        ceiling_interop
-            .GetProperty(0)
-            .expect("flood color")
-            .GetSingleArray(&mut flood_arr)
-            .expect("flood array");
-        assert_eq!(flood_arr.len(), 4);
-        assert!((flood_arr[0] - params.ceiling_rgba[0]).abs() <= 1e-6);
-        let w_col = to_wide("Color");
-        ceiling_interop
-            .GetNamedPropertyMapping(PCWSTR(w_col.as_ptr()), &mut idx, &mut mapping)
-            .expect("color mapping");
-        assert_eq!(idx, D2D1_FLOOD_PROP_COLOR.0 as u32);
-
-        let matrix_src = blend_interop.GetSource(0).expect("matrix src");
-        let matrix_interop: IGraphicsEffectD2D1Interop = matrix_src.cast().expect("matrix interop");
-        assert_eq!(
-            matrix_interop.GetEffectId().expect("matrix id"),
+            vib_interop.GetEffectId().expect("vib id"),
             CLSID_D2D1ColorMatrix
         );
-        assert_eq!(matrix_interop.GetPropertyCount().expect("matrix props"), 3);
+        assert_eq!(vib_interop.GetPropertyCount().expect("vib props"), 3);
         let mut mat_arr = windows::core::Array::new();
-        matrix_interop
+        vib_interop
             .GetProperty(0)
-            .expect("matrix prop")
+            .expect("vib matrix")
             .GetSingleArray(&mut mat_arr)
-            .expect("matrix array");
+            .expect("vib array");
         assert_eq!(mat_arr.len(), 20);
         assert_eq!(
-            matrix_interop
+            vib_interop
                 .GetProperty(1)
                 .expect("alpha mode")
                 .GetUInt32()
@@ -292,12 +351,18 @@ fn win32_dark_glass_5_node_effect_graph_com_interop_and_properties() {
             D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED.0 as u32
         );
         assert!(
-            matrix_interop
+            vib_interop
                 .GetProperty(2)
                 .expect("clamp")
                 .GetBoolean()
                 .expect("bool")
         );
+        assert!(vib_interop.GetProperty(3).is_err());
+        assert_eq!(vib_interop.GetSourceCount().expect("vib sources"), 1);
+        assert!(vib_interop.GetSource(1).is_err());
+
+        let mut idx = u32::MAX;
+        let mut mapping = GRAPHICS_EFFECT_PROPERTY_MAPPING_UNKNOWN;
         for (name, exp_idx, exp_map) in [
             (
                 "ColorMatrix",
@@ -316,36 +381,130 @@ fn win32_dark_glass_5_node_effect_graph_com_interop_and_properties() {
             ),
         ] {
             let w = to_wide(name);
-            matrix_interop
+            vib_interop
                 .GetNamedPropertyMapping(PCWSTR(w.as_ptr()), &mut idx, &mut mapping)
-                .expect("matrix mapping");
+                .expect("vib mapping");
             assert_eq!(idx, exp_idx);
             assert_eq!(mapping, exp_map);
         }
 
-        let sat_src = matrix_interop.GetSource(0).expect("sat src");
-        let sat_interop: IGraphicsEffectD2D1Interop = sat_src.cast().expect("sat interop");
-        assert_eq!(
-            sat_interop.GetEffectId().expect("sat id"),
-            CLSID_D2D1Saturation
+        let bad_w = to_wide("UnknownProp");
+        assert!(
+            vib_interop
+                .GetNamedPropertyMapping(PCWSTR(bad_w.as_ptr()), &mut idx, &mut mapping)
+                .is_err()
         );
         assert!(
-            (sat_interop
+            vib_interop
+                .GetNamedPropertyMapping(PCWSTR::null(), &mut idx, &mut mapping)
+                .is_err()
+        );
+        assert!(
+            vib_interop
+                .GetNamedPropertyMapping(PCWSTR(bad_w.as_ptr()), std::ptr::null_mut(), &mut mapping)
+                .is_err()
+        );
+
+        let shoulder_src = vib_interop.GetSource(0).expect("shoulder src");
+        let shoulder_interop: IGraphicsEffectD2D1Interop =
+            shoulder_src.cast().expect("shoulder interop");
+        assert_eq!(
+            shoulder_interop.GetEffectId().expect("gamma id"),
+            CLSID_D2D1GammaTransfer
+        );
+        assert_eq!(
+            shoulder_interop.GetPropertyCount().expect("gamma props"),
+            17
+        );
+        assert!(
+            (shoulder_interop
                 .GetProperty(0)
-                .expect("sat")
+                .expect("red amp")
                 .GetSingle()
-                .expect("sat f32")
-                - FROSTED_SATURATION)
+                .expect("f32")
+                - FROSTED_GAMMA_AMPLITUDE_SDR)
                 .abs()
                 <= 1e-6
         );
-        let w_sat = to_wide("Saturation");
-        sat_interop
-            .GetNamedPropertyMapping(PCWSTR(w_sat.as_ptr()), &mut idx, &mut mapping)
-            .expect("sat mapping");
-        assert_eq!(idx, D2D1_SATURATION_PROP_SATURATION.0 as u32);
+        assert!(
+            (shoulder_interop
+                .GetProperty(1)
+                .expect("red exp")
+                .GetSingle()
+                .expect("f32")
+                - FROSTED_GAMMA_EXPONENT_SDR)
+                .abs()
+                <= 1e-6
+        );
+        assert!(
+            shoulder_interop
+                .GetProperty(15)
+                .expect("alpha disable")
+                .GetBoolean()
+                .expect("bool")
+        );
+        assert!(
+            shoulder_interop
+                .GetProperty(16)
+                .expect("clamp output")
+                .GetBoolean()
+                .expect("bool")
+        );
+        for (name, exp_idx) in [
+            (
+                "RedAmplitude",
+                D2D1_GAMMATRANSFER_PROP_RED_AMPLITUDE.0 as u32,
+            ),
+            ("RedExponent", D2D1_GAMMATRANSFER_PROP_RED_EXPONENT.0 as u32),
+            ("RedOffset", D2D1_GAMMATRANSFER_PROP_RED_OFFSET.0 as u32),
+            ("RedDisable", D2D1_GAMMATRANSFER_PROP_RED_DISABLE.0 as u32),
+            (
+                "GreenAmplitude",
+                D2D1_GAMMATRANSFER_PROP_GREEN_AMPLITUDE.0 as u32,
+            ),
+            (
+                "GreenExponent",
+                D2D1_GAMMATRANSFER_PROP_GREEN_EXPONENT.0 as u32,
+            ),
+            ("GreenOffset", D2D1_GAMMATRANSFER_PROP_GREEN_OFFSET.0 as u32),
+            (
+                "GreenDisable",
+                D2D1_GAMMATRANSFER_PROP_GREEN_DISABLE.0 as u32,
+            ),
+            (
+                "BlueAmplitude",
+                D2D1_GAMMATRANSFER_PROP_BLUE_AMPLITUDE.0 as u32,
+            ),
+            (
+                "BlueExponent",
+                D2D1_GAMMATRANSFER_PROP_BLUE_EXPONENT.0 as u32,
+            ),
+            ("BlueOffset", D2D1_GAMMATRANSFER_PROP_BLUE_OFFSET.0 as u32),
+            ("BlueDisable", D2D1_GAMMATRANSFER_PROP_BLUE_DISABLE.0 as u32),
+            (
+                "AlphaAmplitude",
+                D2D1_GAMMATRANSFER_PROP_ALPHA_AMPLITUDE.0 as u32,
+            ),
+            (
+                "AlphaExponent",
+                D2D1_GAMMATRANSFER_PROP_ALPHA_EXPONENT.0 as u32,
+            ),
+            ("AlphaOffset", D2D1_GAMMATRANSFER_PROP_ALPHA_OFFSET.0 as u32),
+            (
+                "AlphaDisable",
+                D2D1_GAMMATRANSFER_PROP_ALPHA_DISABLE.0 as u32,
+            ),
+            ("ClampOutput", D2D1_GAMMATRANSFER_PROP_CLAMP_OUTPUT.0 as u32),
+        ] {
+            let w = to_wide(name);
+            shoulder_interop
+                .GetNamedPropertyMapping(PCWSTR(w.as_ptr()), &mut idx, &mut mapping)
+                .expect("gamma mapping");
+            assert_eq!(idx, exp_idx);
+            assert_eq!(mapping, GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT);
+        }
 
-        let blur_src = sat_interop.GetSource(0).expect("blur src");
+        let blur_src = shoulder_interop.GetSource(0).expect("sdr blur src");
         let blur_interop: IGraphicsEffectD2D1Interop = blur_src.cast().expect("blur interop");
         assert_eq!(
             blur_interop.GetEffectId().expect("blur id"),
@@ -395,6 +554,55 @@ fn win32_dark_glass_5_node_effect_graph_com_interop_and_properties() {
         }
         assert_eq!(blur_interop.GetSourceCount().expect("blur sources"), 1);
         assert!(blur_interop.GetSource(0).is_ok());
+
+        let hdr_effect: IGraphicsEffect =
+            build_dark_glass_effect_graph(compute_dark_glass_params(DisplayColorProfile {
+                advanced_color_enabled: true,
+                sdr_white_level: 3000,
+            }))
+            .expect("hdr dark glass graph");
+        let hdr_vib: IGraphicsEffectD2D1Interop = hdr_effect.cast().expect("hdr vib");
+        assert!(
+            !hdr_vib
+                .GetProperty(2)
+                .expect("hdr clamp")
+                .GetBoolean()
+                .expect("bool")
+        );
+        let hdr_shoulder: IGraphicsEffectD2D1Interop = hdr_vib
+            .GetSource(0)
+            .expect("hdr shoulder")
+            .cast()
+            .expect("hdr shoulder interop");
+        assert_eq!(
+            hdr_shoulder.GetEffectId().expect("hdr gamma"),
+            CLSID_D2D1GammaTransfer
+        );
+        let hdr_norm: IGraphicsEffectD2D1Interop = hdr_shoulder
+            .GetSource(0)
+            .expect("hdr norm")
+            .cast()
+            .expect("hdr norm interop");
+        assert_eq!(
+            hdr_norm.GetEffectId().expect("hdr norm matrix"),
+            CLSID_D2D1ColorMatrix
+        );
+        assert!(
+            hdr_norm
+                .GetProperty(2)
+                .expect("norm clamp")
+                .GetBoolean()
+                .expect("bool")
+        );
+        let hdr_blur: IGraphicsEffectD2D1Interop = hdr_norm
+            .GetSource(0)
+            .expect("hdr blur")
+            .cast()
+            .expect("hdr blur interop");
+        assert_eq!(
+            hdr_blur.GetEffectId().expect("hdr blur id"),
+            CLSID_D2D1GaussianBlur
+        );
     }
 
     let make_node = || {
@@ -820,4 +1028,7 @@ fn win32_frosted_bind_swapchain_concurrent_teardown_never_deadlocks() {
             join.join().expect("bind worker");
         }
     }
+
+    let switch_us = bench_win32_dark_glass_profile_switch_us(2);
+    assert!(switch_us.is_finite() && switch_us >= 0.0);
 }

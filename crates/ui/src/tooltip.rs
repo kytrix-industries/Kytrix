@@ -128,7 +128,7 @@ impl Default for TooltipStyle {
         Self {
             background: Color::rgb8(26, 26, 33).with_opacity(0.80),
             border_color: Color::WHITE.with_opacity(0.048),
-            text_color: Color::hex(0xF2F0EB),
+            text_color: Color::hex(0xF6F4EF),
             corner_radius: px(4.0),
             font_size: px(11.0),
             shadow: ShadowStyle {

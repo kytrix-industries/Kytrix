@@ -81,7 +81,7 @@ impl ChartView {
                 .min_size(px(0.0), px(0.0))
                 .overflow_hidden()
                 .relative(),
-            VisualStyle::default().with_background(p.chart_canvas),
+            VisualStyle::default(),
         );
 
         let top_row = ctx.mount_box(
@@ -129,7 +129,7 @@ impl ChartView {
                 .flex_shrink(0.0)
                 .overflow_hidden()
                 .relative(),
-            VisualStyle::default().with_background(p.chart_canvas),
+            VisualStyle::default(),
         );
 
         let mut y_tick_nodes = Vec::with_capacity(Y_TICK_POOL);
@@ -201,7 +201,7 @@ impl ChartView {
                 .flex_shrink(0.0)
                 .overflow_hidden()
                 .relative(),
-            VisualStyle::default().with_background(p.chart_canvas),
+            VisualStyle::default(),
         );
         ctx.set_cursor(x_axis_box, Cursor::ResizeEw);
 

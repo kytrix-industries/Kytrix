@@ -875,6 +875,10 @@ fn main() {
         suite.measure_probe_us("modal_wm_size_nonblocking_us", 500.0, || {
             ui::perf::bench_modal_wm_size_nonblocking_us(wm_iters)
         });
+        let glass_iters = if cfg!(debug_assertions) { 2 } else { 9 };
+        suite.measure_probe_us("win32_dark_glass_profile_switch_us", 10_000.0, || {
+            ui::perf::bench_win32_dark_glass_profile_switch_us(glass_iters)
+        });
     }
 
     {
@@ -1117,7 +1121,7 @@ fn main() {
                     let plot = ctx.mount_box(
                         panel,
                         LayoutStyle::default().width(px(460.0)).height(px(420.0)),
-                        VisualStyle::default().with_background(theme.palette.chart_canvas),
+                        VisualStyle::default(),
                     );
                     let mut content = ChartContent::default();
                     let mut bars = Vec::with_capacity(120);

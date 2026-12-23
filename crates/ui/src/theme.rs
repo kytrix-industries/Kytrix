@@ -11,7 +11,7 @@ use crate::{
     tooltip::TooltipStyle,
 };
 
-pub const CANVAS_RAW_BLUR_ALPHA: f32 = 0.84;
+pub const CANVAS_RAW_BLUR_ALPHA: f32 = 0.76;
 pub const FLOATING_BACKDROP_BLUR_PX: f32 = 32.0;
 pub const MODAL_BACKDROP_BLUR_PX: f32 = 36.0;
 
@@ -256,12 +256,12 @@ macro_rules! define_palette {
         pub_struct!(TerminalPalette { $($f: $t),* });
         impl TerminalPalette {
             pub fn resolve(market: MarketColorScheme) -> Self {
-                let ($succ, $danger) = (h(0x42D696), h(0xF7808A));
+                let ($succ, $danger) = (h(0x42D696), h(0xFC929B));
                 let ($up, $down) = match market {
                     MarketColorScheme::International => ($succ, $danger),
                     MarketColorScheme::Asia => ($danger, $succ),
                 };
-                let ($accent, $warn, $info) = (h(0xDDD6C7), h(0xECB054), h(0x84AEE2));
+                let ($accent, $warn, $info) = (h(0xDDD6C7), h(0xECB054), h(0x90BAEE));
                 Self { $($f: $v),* }
             }
         }
@@ -290,10 +290,10 @@ define_palette! { |up, down, success, warning, danger, info, accent| {
     border_glass_rim_floating: Color = w(0.048),
     divider: Color = w(0.05),
     grid_line: Color = w(0.035),
-    text_primary: Color = h(0xF2F0EB),
-    text_secondary: Color = h(0xB8B5AE),
-    text_muted: Color = h(0x928F8A),
-    text_dim: Color = h(0x696662),
+    text_primary: Color = h(0xF6F4EF),
+    text_secondary: Color = h(0xC8C5BE),
+    text_muted: Color = h(0xA3A09A),
+    text_dim: Color = h(0x76736E),
     accent: Color = accent,
     accent_hover: Color = h(0xEAE4D8),
     accent_press: Color = h(0xC4BCB0),
@@ -304,17 +304,17 @@ define_palette! { |up, down, success, warning, danger, info, accent| {
     on_accent: Color = h(0x151311),
     focus_ring: Color = accent.with_opacity(0.68),
     success: Color = success,
-    success_soft: Color = success.with_opacity(0.055),
+    success_soft: Color = success.with_opacity(0.045),
     warning: Color = warning,
-    warning_soft: Color = warning.with_opacity(0.055),
+    warning_soft: Color = warning.with_opacity(0.045),
     danger: Color = danger,
-    danger_soft: Color = danger.with_opacity(0.055),
+    danger_soft: Color = danger.with_opacity(0.045),
     info: Color = info,
-    info_soft: Color = info.with_opacity(0.055),
+    info_soft: Color = info.with_opacity(0.045),
     market_up: Color = up,
-    market_up_soft: Color = up.with_opacity(0.055),
+    market_up_soft: Color = up.with_opacity(0.045),
     market_down: Color = down,
-    market_down_soft: Color = down.with_opacity(0.055),
+    market_down_soft: Color = down.with_opacity(0.045),
     follow_groups: [FollowGroupPalette; 9] = [
         fg_entry(0x66D2FF),
         fg_entry(0x56E0AA),
@@ -329,7 +329,6 @@ define_palette! { |up, down, success, warning, danger, info, accent| {
     chart_series: [Color; 6] = [h(0xE5A84B), h(0x7DA5D8), h(0xB29AF0), h(0x5CC2B6), h(0xE57A9E), h(0xA8A6A1)],
     sentiment_scale: [Color; 5] = [danger, h(0xE58E5C), warning, h(0x74C69D), success],
     severity_scale: [Color; 4] = [info, warning, h(0xE5805B), danger],
-    chart_canvas: Color = rgba(14, 16, 20, 0.26),
     chart_contrast_ink: Color = h(0x101216),
     media_badge_bg: Color = rgba(16, 18, 22, 0.82),
     media_badge_border: Color = w(0.14),

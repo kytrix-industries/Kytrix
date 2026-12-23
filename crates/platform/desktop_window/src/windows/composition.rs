@@ -18,17 +18,20 @@ use windows::{
         Foundation::{E_INVALIDARG, HWND, RPC_E_CHANGED_MODE},
         Graphics::{
             Direct2D::{
-                CLSID_D2D1Blend, CLSID_D2D1ColorMatrix, CLSID_D2D1Flood, CLSID_D2D1GaussianBlur,
-                CLSID_D2D1Saturation,
-                Common::{
-                    D2D1_BLEND_MODE_DARKEN, D2D1_BORDER_MODE_HARD,
-                    D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED,
-                },
-                D2D1_BLEND_PROP_MODE, D2D1_COLORMATRIX_PROP_ALPHA_MODE,
-                D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT, D2D1_COLORMATRIX_PROP_COLOR_MATRIX,
-                D2D1_FLOOD_PROP_COLOR, D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED,
-                D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
-                D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_SATURATION_PROP_SATURATION,
+                CLSID_D2D1ColorMatrix, CLSID_D2D1GammaTransfer, CLSID_D2D1GaussianBlur,
+                Common::{D2D1_BORDER_MODE_HARD, D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED},
+                D2D1_COLORMATRIX_PROP_ALPHA_MODE, D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT,
+                D2D1_COLORMATRIX_PROP_COLOR_MATRIX, D2D1_GAMMATRANSFER_PROP_ALPHA_AMPLITUDE,
+                D2D1_GAMMATRANSFER_PROP_ALPHA_DISABLE, D2D1_GAMMATRANSFER_PROP_ALPHA_EXPONENT,
+                D2D1_GAMMATRANSFER_PROP_ALPHA_OFFSET, D2D1_GAMMATRANSFER_PROP_BLUE_AMPLITUDE,
+                D2D1_GAMMATRANSFER_PROP_BLUE_DISABLE, D2D1_GAMMATRANSFER_PROP_BLUE_EXPONENT,
+                D2D1_GAMMATRANSFER_PROP_BLUE_OFFSET, D2D1_GAMMATRANSFER_PROP_CLAMP_OUTPUT,
+                D2D1_GAMMATRANSFER_PROP_GREEN_AMPLITUDE, D2D1_GAMMATRANSFER_PROP_GREEN_DISABLE,
+                D2D1_GAMMATRANSFER_PROP_GREEN_EXPONENT, D2D1_GAMMATRANSFER_PROP_GREEN_OFFSET,
+                D2D1_GAMMATRANSFER_PROP_RED_AMPLITUDE, D2D1_GAMMATRANSFER_PROP_RED_DISABLE,
+                D2D1_GAMMATRANSFER_PROP_RED_EXPONENT, D2D1_GAMMATRANSFER_PROP_RED_OFFSET,
+                D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
+                D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
             },
             Dwm::DwmIsCompositionEnabled,
         },
@@ -59,9 +62,20 @@ use windows::{
 use super::window::to_wide;
 use crate::types::CanvasBackdropMode;
 
-pub const FROSTED_BLUR_STD_DEV: f32 = 30.0;
-pub const FROSTED_SATURATION: f32 = 1.38;
+pub const FROSTED_BLUR_STD_DEV: f32 = 20.0;
+pub const FROSTED_SATURATION_SDR: f32 = 2.00;
+pub const FROSTED_SATURATION_HDR: f32 = 1.90;
+pub const FROSTED_GAMMA_AMPLITUDE_SDR: f32 = 48.0 / 255.0;
+pub const FROSTED_GAMMA_EXPONENT_SDR: f32 = 0.44;
+pub const FROSTED_FLOOR_SDR: f32 = 22.0 / 255.0;
+pub const FROSTED_GAMMA_AMPLITUDE_HDR: f32 = 0.053_222_9;
+pub const FROSTED_GAMMA_EXPONENT_HDR: f32 = 0.27;
+pub const FROSTED_FLOOR_HDR: f32 = 0.008_023_2;
 pub const DEFAULT_SDR_WHITE_LEVEL: u32 = 1000;
+
+const REC709_LUMA_R: f32 = 0.2126;
+const REC709_LUMA_G: f32 = 0.7152;
+const REC709_LUMA_B: f32 = 0.0722;
 
 pub fn resolve_win32_frosted_availability(
     is_remote_session: bool,
@@ -159,10 +173,11 @@ impl DisplayColorProfile {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DarkGlassEffectParams {
     pub blur_std_dev: f32,
-    pub saturation: f32,
-    pub matrix_5x4: [f32; 20],
-    pub clamp_output: bool,
-    pub ceiling_rgba: [f32; 4],
+    pub hdr_normalize_matrix: Option<[f32; 20]>,
+    pub gamma_amplitude: f32,
+    pub gamma_exponent: f32,
+    pub vibrancy_matrix: [f32; 20],
+    pub clamp_vibrancy_output: bool,
 }
 
 pub(crate) fn sanitize_positive_f32(value: f32, fallback: f32) -> f32 {
@@ -173,33 +188,83 @@ pub(crate) fn sanitize_positive_f32(value: f32, fallback: f32) -> f32 {
     }
 }
 
-pub fn compute_dark_glass_params(profile: DisplayColorProfile) -> DarkGlassEffectParams {
-    let (scale, offset, clamp_output, ceiling_rgba) = if profile.advanced_color_enabled {
-        let m = profile.sdr_white_multiplier();
-        (
-            0.02466f32,
-            [0.00605 * m, 0.00605 * m, 0.00802 * m],
-            false,
-            [0.03190 * m, 0.03190 * m, 0.03955 * m, 1.0],
-        )
+pub(crate) fn sanitize_non_negative_f32(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() && value >= 0.0 {
+        value
     } else {
-        (
-            0.12f32,
-            [18.0 / 255.0, 18.0 / 255.0, 22.0 / 255.0],
-            true,
-            [50.0 / 255.0, 50.0 / 255.0, 56.0 / 255.0, 1.0],
-        )
-    };
-    let matrix_5x4 = [
-        scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, 0.0,
-        offset[0], offset[1], offset[2], 1.0,
-    ];
-    DarkGlassEffectParams {
-        blur_std_dev: FROSTED_BLUR_STD_DEV,
-        saturation: FROSTED_SATURATION,
-        matrix_5x4,
-        clamp_output,
-        ceiling_rgba,
+        fallback
+    }
+}
+
+pub fn build_saturation_matrix_5x4(saturation: f32, scale: f32, neutral_offset: f32) -> [f32; 20] {
+    let s = sanitize_non_negative_f32(saturation, 1.0);
+    let k = sanitize_positive_f32(scale, 1.0);
+    let o = sanitize_non_negative_f32(neutral_offset, 0.0);
+    let oms = 1.0 - s;
+    let r = k * oms * REC709_LUMA_R;
+    let g = k * oms * REC709_LUMA_G;
+    let b = k * oms * REC709_LUMA_B;
+    let ks = k * s;
+    [
+        r + ks,
+        r,
+        r,
+        0.0,
+        g,
+        g + ks,
+        g,
+        0.0,
+        b,
+        b,
+        b + ks,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        o,
+        o,
+        o,
+        1.0,
+    ]
+}
+
+fn build_scale_matrix_5x4(scale: f32) -> [f32; 20] {
+    let k = sanitize_positive_f32(scale, 1.0);
+    [
+        k, 0.0, 0.0, 0.0, 0.0, k, 0.0, 0.0, 0.0, 0.0, k, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        1.0,
+    ]
+}
+
+pub fn compute_dark_glass_params(profile: DisplayColorProfile) -> DarkGlassEffectParams {
+    if profile.advanced_color_enabled {
+        let m = profile.sdr_white_multiplier();
+        DarkGlassEffectParams {
+            blur_std_dev: FROSTED_BLUR_STD_DEV,
+            hdr_normalize_matrix: Some(build_scale_matrix_5x4(1.0 / m)),
+            gamma_amplitude: FROSTED_GAMMA_AMPLITUDE_HDR,
+            gamma_exponent: FROSTED_GAMMA_EXPONENT_HDR,
+            vibrancy_matrix: build_saturation_matrix_5x4(
+                FROSTED_SATURATION_HDR,
+                m,
+                FROSTED_FLOOR_HDR * m,
+            ),
+            clamp_vibrancy_output: false,
+        }
+    } else {
+        DarkGlassEffectParams {
+            blur_std_dev: FROSTED_BLUR_STD_DEV,
+            hdr_normalize_matrix: None,
+            gamma_amplitude: FROSTED_GAMMA_AMPLITUDE_SDR,
+            gamma_exponent: FROSTED_GAMMA_EXPONENT_SDR,
+            vibrancy_matrix: build_saturation_matrix_5x4(
+                FROSTED_SATURATION_SDR,
+                1.0,
+                FROSTED_FLOOR_SDR,
+            ),
+            clamp_vibrancy_output: true,
+        }
     }
 }
 
@@ -523,11 +588,46 @@ impl IGraphicsEffectD2D1Interop_Impl for D2D1EffectNodeImpl {
     }
 }
 
+fn build_color_matrix_node(
+    name: &str,
+    matrix_5x4: [f32; 20],
+    clamp_output: bool,
+    source: IGraphicsEffectSource,
+) -> D2D1EffectNode {
+    D2D1EffectNode::new(
+        name,
+        CLSID_D2D1ColorMatrix,
+        vec![
+            D2D1EffectProp::new(
+                "ColorMatrix",
+                D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+                D2D1PropValue::SingleArray(matrix_5x4.to_vec()),
+            ),
+            D2D1EffectProp::new(
+                "AlphaMode",
+                D2D1_COLORMATRIX_PROP_ALPHA_MODE.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_COLORMATRIX_ALPHA_MODE,
+                D2D1PropValue::UInt32(D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED.0 as u32),
+            ),
+            D2D1EffectProp::new(
+                "ClampOutput",
+                D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+                D2D1PropValue::Bool(clamp_output),
+            ),
+        ],
+        vec![source],
+    )
+}
+
 pub(crate) fn build_dark_glass_effect_graph(
     params: DarkGlassEffectParams,
 ) -> windows::core::Result<IGraphicsEffect> {
     let blur_std_dev = sanitize_positive_f32(params.blur_std_dev, FROSTED_BLUR_STD_DEV);
-    let saturation = sanitize_positive_f32(params.saturation, FROSTED_SATURATION);
+    let gamma_amplitude =
+        sanitize_positive_f32(params.gamma_amplitude, FROSTED_GAMMA_AMPLITUDE_SDR);
+    let gamma_exponent = sanitize_positive_f32(params.gamma_exponent, FROSTED_GAMMA_EXPONENT_SDR);
     let backdrop_param = CompositionEffectSourceParameter::Create(&HSTRING::from("Backdrop"))?;
     let backdrop_source: IGraphicsEffectSource = backdrop_param.cast()?;
 
@@ -558,73 +658,133 @@ pub(crate) fn build_dark_glass_effect_graph(
     )
     .into();
 
-    let sat_source: IGraphicsEffectSource = D2D1EffectNode::new(
-        "DarkGlassSaturation",
-        CLSID_D2D1Saturation,
-        vec![D2D1EffectProp::new(
-            "Saturation",
-            D2D1_SATURATION_PROP_SATURATION.0 as u32,
-            GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
-            D2D1PropValue::Single(saturation),
-        )],
-        vec![blur_source],
-    )
-    .into();
+    let shoulder_input: IGraphicsEffectSource = match params.hdr_normalize_matrix {
+        Some(hdr_norm) => {
+            build_color_matrix_node("DarkGlassHdrNormalize", hdr_norm, true, blur_source).into()
+        }
+        None => blur_source,
+    };
 
-    let matrix_source: IGraphicsEffectSource = D2D1EffectNode::new(
-        "DarkGlassMatrix",
-        CLSID_D2D1ColorMatrix,
+    let shoulder_source: IGraphicsEffectSource = D2D1EffectNode::new(
+        "DarkGlassShoulder",
+        CLSID_D2D1GammaTransfer,
         vec![
             D2D1EffectProp::new(
-                "ColorMatrix",
-                D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32,
+                "RedAmplitude",
+                D2D1_GAMMATRANSFER_PROP_RED_AMPLITUDE.0 as u32,
                 GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
-                D2D1PropValue::SingleArray(params.matrix_5x4.to_vec()),
+                D2D1PropValue::Single(gamma_amplitude),
             ),
             D2D1EffectProp::new(
-                "AlphaMode",
-                D2D1_COLORMATRIX_PROP_ALPHA_MODE.0 as u32,
-                GRAPHICS_EFFECT_PROPERTY_MAPPING_COLORMATRIX_ALPHA_MODE,
-                D2D1PropValue::UInt32(D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED.0 as u32),
+                "RedExponent",
+                D2D1_GAMMATRANSFER_PROP_RED_EXPONENT.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+                D2D1PropValue::Single(gamma_exponent),
+            ),
+            D2D1EffectProp::new(
+                "RedOffset",
+                D2D1_GAMMATRANSFER_PROP_RED_OFFSET.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+                D2D1PropValue::Single(0.0),
+            ),
+            D2D1EffectProp::new(
+                "RedDisable",
+                D2D1_GAMMATRANSFER_PROP_RED_DISABLE.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+                D2D1PropValue::Bool(false),
+            ),
+            D2D1EffectProp::new(
+                "GreenAmplitude",
+                D2D1_GAMMATRANSFER_PROP_GREEN_AMPLITUDE.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+                D2D1PropValue::Single(gamma_amplitude),
+            ),
+            D2D1EffectProp::new(
+                "GreenExponent",
+                D2D1_GAMMATRANSFER_PROP_GREEN_EXPONENT.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+                D2D1PropValue::Single(gamma_exponent),
+            ),
+            D2D1EffectProp::new(
+                "GreenOffset",
+                D2D1_GAMMATRANSFER_PROP_GREEN_OFFSET.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+                D2D1PropValue::Single(0.0),
+            ),
+            D2D1EffectProp::new(
+                "GreenDisable",
+                D2D1_GAMMATRANSFER_PROP_GREEN_DISABLE.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+                D2D1PropValue::Bool(false),
+            ),
+            D2D1EffectProp::new(
+                "BlueAmplitude",
+                D2D1_GAMMATRANSFER_PROP_BLUE_AMPLITUDE.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+                D2D1PropValue::Single(gamma_amplitude),
+            ),
+            D2D1EffectProp::new(
+                "BlueExponent",
+                D2D1_GAMMATRANSFER_PROP_BLUE_EXPONENT.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+                D2D1PropValue::Single(gamma_exponent),
+            ),
+            D2D1EffectProp::new(
+                "BlueOffset",
+                D2D1_GAMMATRANSFER_PROP_BLUE_OFFSET.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+                D2D1PropValue::Single(0.0),
+            ),
+            D2D1EffectProp::new(
+                "BlueDisable",
+                D2D1_GAMMATRANSFER_PROP_BLUE_DISABLE.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+                D2D1PropValue::Bool(false),
+            ),
+            D2D1EffectProp::new(
+                "AlphaAmplitude",
+                D2D1_GAMMATRANSFER_PROP_ALPHA_AMPLITUDE.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+                D2D1PropValue::Single(1.0),
+            ),
+            D2D1EffectProp::new(
+                "AlphaExponent",
+                D2D1_GAMMATRANSFER_PROP_ALPHA_EXPONENT.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+                D2D1PropValue::Single(1.0),
+            ),
+            D2D1EffectProp::new(
+                "AlphaOffset",
+                D2D1_GAMMATRANSFER_PROP_ALPHA_OFFSET.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+                D2D1PropValue::Single(0.0),
+            ),
+            D2D1EffectProp::new(
+                "AlphaDisable",
+                D2D1_GAMMATRANSFER_PROP_ALPHA_DISABLE.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+                D2D1PropValue::Bool(true),
             ),
             D2D1EffectProp::new(
                 "ClampOutput",
-                D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT.0 as u32,
+                D2D1_GAMMATRANSFER_PROP_CLAMP_OUTPUT.0 as u32,
                 GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
-                D2D1PropValue::Bool(params.clamp_output),
+                D2D1PropValue::Bool(true),
             ),
         ],
-        vec![sat_source],
+        vec![shoulder_input],
     )
     .into();
 
-    let ceiling_source: IGraphicsEffectSource = D2D1EffectNode::new(
-        "DarkGlassCeiling",
-        CLSID_D2D1Flood,
-        vec![D2D1EffectProp::new(
-            "Color",
-            D2D1_FLOOD_PROP_COLOR.0 as u32,
-            GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
-            D2D1PropValue::SingleArray(params.ceiling_rgba.to_vec()),
-        )],
-        Vec::new(),
+    let vibrancy_effect: IGraphicsEffect = build_color_matrix_node(
+        "DarkGlassVibrancy",
+        params.vibrancy_matrix,
+        params.clamp_vibrancy_output,
+        shoulder_source,
     )
     .into();
 
-    let darken_effect: IGraphicsEffect = D2D1EffectNode::new(
-        "DarkGlassDarken",
-        CLSID_D2D1Blend,
-        vec![D2D1EffectProp::new(
-            "Mode",
-            D2D1_BLEND_PROP_MODE.0 as u32,
-            GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
-            D2D1PropValue::UInt32(D2D1_BLEND_MODE_DARKEN.0 as u32),
-        )],
-        vec![matrix_source, ceiling_source],
-    )
-    .into();
-
-    Ok(darken_effect)
+    Ok(vibrancy_effect)
 }
 
 fn map_winrt<T>(res: windows::core::Result<T>, context: &str) -> Result<T, String> {

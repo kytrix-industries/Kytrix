@@ -245,7 +245,7 @@ impl CompareViewDom {
                 .height_percent(1.0)
                 .min_width(px(80.0))
                 .overflow_hidden(),
-            bg_vis(p.chart_canvas, r).with_border(px(1.0), p.divider),
+            bg_vis(Color::TRANSPARENT, r).with_border(px(1.0), p.divider),
         );
 
         let base_chart_node = ctx.mount_chart(
@@ -631,7 +631,7 @@ impl CompareViewDom {
         if force_styles {
             let _ = window.set_visual_style(
                 self.plot_box,
-                bg_vis(p.chart_canvas, theme.radius.base).with_border(px(1.0), p.divider),
+                bg_vis(Color::TRANSPARENT, theme.radius.base).with_border(px(1.0), p.divider),
             );
             window.set_text_color(self.movers_header, p.text_secondary);
         }
