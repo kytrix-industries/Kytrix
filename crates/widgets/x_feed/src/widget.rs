@@ -357,6 +357,24 @@ impl XFeedWidget {
         let (vp_w, _) = self.view.viewport_size(ctx.ui.window);
         let width = if vp_w > 0.0 { vp_w } else { 420.0 };
         self.last_measure_width = width;
+        if self.view.scroll_y() <= FROZEN_SCROLL_EPSILON_PX && !self.engine.visible_rows.is_empty()
+        {
+            let prefix_end = self.engine.visible_rows.len().min(16);
+            self.engine.height_table.ensure_exact_prefix(
+                VisibleMeasureArgs {
+                    rows: &self.engine.visible_rows,
+                    posts: &self.engine.posts_by_id,
+                    range: 0..prefix_end,
+                    first_visible_row_idx: 0,
+                    width,
+                    layout_mode: self.config.layout_mode,
+                    media_display: self.config.media_display,
+                    translations: &self.translations,
+                    theme: &ctx.ui.theme,
+                },
+                self.view.shaper_mut(),
+            );
+        }
         self.engine.height_table.rebuild_heights(
             &self.engine.visible_rows,
             &self.engine.posts_by_id,
@@ -415,22 +433,42 @@ impl XFeedWidget {
     }
 
     fn request_active_media(&mut self) {
+        let Some(svc) = self.service.as_mut() else {
+            return;
+        };
         let mut vis_range = self.view.visible_range();
         if vis_range.is_empty() && !self.engine.visible_rows.is_empty() {
             vis_range = 0..self.engine.visible_rows.len().min(16);
         }
         let include_post_media = self.config.layout_mode == FeedLayoutMode::Card
             && self.config.media_display == MediaDisplayMode::Show;
-        let mut desired = self.engine.visible_media_requests(
+        let media_cache = &mut self.media_cache;
+        self.engine.for_each_visible_media_request(
             vis_range,
             4,
             self.config.layout_mode,
             include_post_media,
+            |url, tier| {
+                if media_cache.get(url).is_some() {
+                    media_cache.touch(url);
+                    return;
+                }
+                if plausible_media_url(url) {
+                    let owned = SmolStr::new(url);
+                    if svc.request_media_with_tier(owned.clone(), tier) {
+                        media_cache.insert_with_tier(owned, MediaEntry::Loading, tier);
+                    }
+                }
+            },
         );
         if let Some(dialog) = self.manage_dialog.as_ref() {
             for url in dialog.visible_avatar_urls(4) {
-                if plausible_media_url(url.as_str()) {
-                    desired.push((url, MediaTier::Avatar));
+                if media_cache.get(url.as_str()).is_some() {
+                    media_cache.touch(url.as_str());
+                } else if plausible_media_url(url.as_str())
+                    && svc.request_media_with_tier(url.clone(), MediaTier::Avatar)
+                {
+                    media_cache.insert_with_tier(url, MediaEntry::Loading, MediaTier::Avatar);
                 }
             }
         }
@@ -438,29 +476,24 @@ impl XFeedWidget {
             && let Some(item) = lb.current_item()
             && plausible_media_url(item.preview_url.as_str())
         {
-            desired.push((item.preview_url.clone(), MediaTier::LightboxFull));
-        }
-
-        let Some(svc) = self.service.as_mut() else {
-            return;
-        };
-        for (url, tier) in desired {
-            self.media_cache.touch(url.as_str());
-            let missing = self.media_cache.get(url.as_str()).is_none();
-            let needs_upgrade = tier == MediaTier::LightboxFull
-                && self
-                    .media_cache
-                    .tier_of(url.as_str())
-                    .is_some_and(|cached_tier| cached_tier < MediaTier::LightboxFull);
+            let url = &item.preview_url;
+            media_cache.touch(url.as_str());
+            let missing = media_cache.get(url.as_str()).is_none();
+            let needs_upgrade = media_cache
+                .tier_of(url.as_str())
+                .is_some_and(|cached_tier| cached_tier < MediaTier::LightboxFull);
             if (missing || needs_upgrade)
-                && svc.request_media_with_tier(url.clone(), tier)
+                && svc.request_media_with_tier(url.clone(), MediaTier::LightboxFull)
                 && missing
             {
-                self.media_cache
-                    .insert_with_tier(url, MediaEntry::Loading, tier);
+                media_cache.insert_with_tier(
+                    url.clone(),
+                    MediaEntry::Loading,
+                    MediaTier::LightboxFull,
+                );
             }
         }
-        let _ = self.media_cache.take_evicted_resource_ids();
+        let _ = media_cache.take_evicted_resource_ids();
     }
 
     fn queue_auto_translations(&mut self) {
@@ -745,23 +778,10 @@ impl XFeedWidget {
     }
 
     fn drain_async_inputs(&mut self, ctx: &mut WidgetContext<'_>) {
-        let mut got_entitlements = Vec::new();
-        let mut got_timeline = Vec::new();
-        let mut got_rpc = Vec::new();
-        let mut got_media = Vec::new();
-        let mut got_avail = Vec::new();
-        let mut got_translations = Vec::new();
-        let mut got_clock_ticks = 0usize;
-
-        if let Some(svc) = self.service.as_mut() {
-            got_entitlements = svc.drain_entitlements();
-            got_timeline = svc.drain_stream_events();
-            got_rpc = svc.drain_rpc_results();
-            got_media = svc.drain_media_updates();
-            got_avail = svc.drain_availability_updates();
-            got_translations = svc.drain_translation_updates();
-            got_clock_ticks = svc.drain_relative_clock_ticks();
-        }
+        let got_entitlements = self
+            .service
+            .as_mut()
+            .map_or_else(Vec::new, XService::drain_entitlements);
 
         for maybe_ent in got_entitlements {
             let prev_quota = self.entitlements.map(|e| e.quota);
@@ -776,6 +796,26 @@ impl XFeedWidget {
                     self.start_for_current_account(ctx, false);
                 }
             }
+        }
+
+        if !self.is_entitled() {
+            return;
+        }
+
+        let mut got_timeline = Vec::new();
+        let mut got_rpc = Vec::new();
+        let mut got_media = Vec::new();
+        let mut got_avail = Vec::new();
+        let mut got_translations = Vec::new();
+        let mut got_clock_ticks = 0usize;
+
+        if let Some(svc) = self.service.as_mut() {
+            got_timeline = svc.drain_stream_events();
+            got_rpc = svc.drain_rpc_results();
+            got_media = svc.drain_media_updates();
+            got_avail = svc.drain_availability_updates();
+            got_translations = svc.drain_translation_updates();
+            got_clock_ticks = svc.drain_relative_clock_ticks();
         }
 
         let is_frozen = self.is_frozen();

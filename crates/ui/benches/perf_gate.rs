@@ -888,7 +888,7 @@ fn main() {
             .expect("trim slider resources");
     }
 
-    suite.measure_us("font_targeted_first_shape_us", 1, 15, 1_800.0, || {
+    suite.measure_us("font_targeted_first_shape_us", 1, 15, 200.0, || {
         let mut shaper = TextShaper::new();
         let style = TextStyle::default();
         let shaped = shaper.shape("BTC-USDT 98,432.50 永续合约", &[], &style, None);
@@ -1181,6 +1181,38 @@ fn main() {
                 black_box(o.render_stats.draw_calls);
             },
         );
+        #[cfg(target_os = "windows")]
+        {
+            let (gpu_warm, gpu_iters) = if cfg!(debug_assertions) {
+                (1usize, 3usize)
+            } else {
+                (3usize, 15usize)
+            };
+            suite.measure_probe_us("win32_frosted_overlay_gpu_time_us", 2_000.0, || {
+                for _ in 0..gpu_warm {
+                    headless.window_mut(owin).expect("w").mark_scene_dirty();
+                    let o = headless.step_window(owin, 16.0).expect("gpu overlay warm");
+                    assert!(o.did_paint && o.did_render);
+                    let _ = headless.flush_gpu_and_read_time_us(owin);
+                }
+                let mut samples = Vec::with_capacity(gpu_iters);
+                for _ in 0..gpu_iters {
+                    headless.window_mut(owin).expect("w").mark_scene_dirty();
+                    let o = headless.step_window(owin, 16.0).expect("gpu overlay step");
+                    assert!(o.did_paint && o.did_render);
+                    let gpu_us = headless
+                        .flush_gpu_and_read_time_us(owin)
+                        .expect("windows d3d12 gpu timestamp");
+                    assert!(
+                        gpu_us.is_finite() && gpu_us > 0.0,
+                        "win32_frosted_overlay_gpu_time_us expected finite positive GPU time, got {gpu_us}"
+                    );
+                    samples.push(gpu_us);
+                }
+                samples.sort_by(f64::total_cmp);
+                samples[samples.len() / 2]
+            });
+        }
         headless
             .trim_idle_resources(owin)
             .expect("trim frosted overlay");

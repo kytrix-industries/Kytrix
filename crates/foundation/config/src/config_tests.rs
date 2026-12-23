@@ -1585,6 +1585,7 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
     ));
     assert_eq!(hub.current(), before_err);
     assert!(!net_rx.has_changed().unwrap());
+    hub.flush().unwrap();
     assert_eq!(dir_entry_names(&hub_dir), vec!["config.json".to_owned()]);
 
     assert!(matches!(

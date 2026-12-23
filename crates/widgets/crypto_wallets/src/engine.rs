@@ -1686,6 +1686,8 @@ impl WalletEngine {
 
     pub fn rebuild_projection(&mut self) {
         self.projection_rebuilds = self.projection_rebuilds.wrapping_add(1);
+        self.compiled_filter
+            .sync_new_interned(&self.addresses, &self.tokens);
         self.filtered.clear();
         self.front_seq = FRONT_SEQ_BASE;
         for w in &mut self.windows {
@@ -1697,13 +1699,52 @@ impl WalletEngine {
         let cutoffs = window_cutoffs(now_ms);
         self.window_tail_idx = [0; 4];
 
-        for (raw_idx, meta) in self.transfers.iter().enumerate() {
-            if self
-                .compiled_filter
-                .matches(meta, &self.addresses, &self.tokens, &self.payloads)
-            {
+        let filter = &self.compiled_filter;
+        let has_token = !filter.token_symbol_lower.is_empty();
+        let has_search = !filter.search_lower.is_empty();
+        let token_exact = filter.token_exact_hits.as_slice();
+        let addr_hits = filter.addr_search_hits.as_slice();
+        let tok_hits = filter.token_search_hits.as_slice();
+        let search_lower = filter.search_lower.as_slice();
+        let payloads = self.payloads.as_slice();
+        let front_seq = self.front_seq;
+
+        let (s1, s2) = self.transfers.as_slices();
+        let mut raw_idx = 0u64;
+        for slice in [s1, s2] {
+            for meta in slice {
+                let idx = raw_idx;
+                raw_idx += 1;
+                if !filter.matches_meta_fast(meta) {
+                    continue;
+                }
+                if has_token
+                    && token_exact
+                        .get(meta.token_id as usize)
+                        .copied()
+                        .unwrap_or(0)
+                        == 0
+                {
+                    continue;
+                }
+                if has_search {
+                    let matched_indexed = (meta.from_addr != ADDRESS_NONE
+                        && addr_hits.get(meta.from_addr as usize).copied().unwrap_or(0) != 0)
+                        || (meta.to_addr != ADDRESS_NONE
+                            && addr_hits.get(meta.to_addr as usize).copied().unwrap_or(0) != 0)
+                        || tok_hits.get(meta.token_id as usize).copied().unwrap_or(0) != 0;
+                    if !matched_indexed {
+                        let hit_tx = payloads
+                            .get(meta.payload_slot())
+                            .and_then(|opt| opt.as_ref())
+                            .is_some_and(|p| contains_ascii_ci(p.tx_hash.as_bytes(), search_lower));
+                        if !hit_tx {
+                            continue;
+                        }
+                    }
+                }
                 let f_idx = self.filtered.len();
-                self.filtered.push_back(self.front_seq - raw_idx as u64);
+                self.filtered.push_back(front_seq - idx);
                 if meta.usd_value.is_finite() && meta.usd_value > self.scale_max_usd {
                     self.scale_max_usd = meta.usd_value;
                 }
@@ -1860,23 +1901,48 @@ fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
     }
     let first = needle_lower[0];
     let limit = hlen - nlen;
-    let mut i = 0;
-    while i <= limit {
-        if haystack[i].to_ascii_lowercase() == first {
-            let mut matched = true;
-            let mut j = 1;
-            while j < nlen {
-                if haystack[i + j].to_ascii_lowercase() != needle_lower[j] {
-                    matched = false;
-                    break;
+    if first.is_ascii_lowercase() {
+        let mut i = 0;
+        while i <= limit {
+            if (haystack[i] | 0x20) == first {
+                let mut matched = true;
+                let mut j = 1;
+                while j < nlen {
+                    let b = haystack[i + j];
+                    let n = needle_lower[j];
+                    if b != n && !(n.is_ascii_lowercase() && (b | 0x20) == n) {
+                        matched = false;
+                        break;
+                    }
+                    j += 1;
                 }
-                j += 1;
+                if matched {
+                    return true;
+                }
             }
-            if matched {
-                return true;
-            }
+            i += 1;
         }
-        i += 1;
+    } else {
+        let mut i = 0;
+        while i <= limit {
+            if haystack[i] == first {
+                let mut matched = true;
+                let mut j = 1;
+                while j < nlen {
+                    let b = haystack[i + j];
+                    let n = needle_lower[j];
+                    if b != n && !(n.is_ascii_lowercase() && (b | 0x20) == n) {
+                        matched = false;
+                        break;
+                    }
+                    j += 1;
+                }
+                if matched {
+                    return true;
+                }
+            }
+            i += 1;
+        }
     }
     false
 }

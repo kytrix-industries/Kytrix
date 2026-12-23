@@ -2001,7 +2001,8 @@ impl Window {
         if self.state_styles.get(&node) == Some(&style) {
             return;
         }
-        let prev_state = self.applied_states.get(&node).copied().unwrap_or(0);
+        let prev_state_entry = self.applied_states.get(&node).copied();
+        let prev_state = prev_state_entry.unwrap_or(0);
         if prev_state == 0 {
             if self.timeline.has_any_for(node) {
                 let _ = self.timeline.clear_property(node, PropertyKind::Fill);
@@ -2054,10 +2055,17 @@ impl Window {
         let state_source = style.state_source;
         let container_src = style.container_active.as_deref().map(|&(c, _)| c);
         if let Some(prev) = self.state_styles.insert(node, style) {
-            self.unlink_state_dependents(node, &prev);
+            let prev_ctr = prev.container_active.as_deref().map(|&(c, _)| c);
+            if prev.state_source != state_source || prev_ctr != container_src {
+                self.unlink_state_dependents(node, &prev);
+                self.link_state_dependents(node, state_source, container_src);
+            }
+        } else {
+            self.link_state_dependents(node, state_source, container_src);
         }
-        self.link_state_dependents(node, state_source, container_src);
-        self.applied_states.entry(node).or_default();
+        if prev_state_entry.is_none() {
+            self.applied_states.insert(node, 0);
+        }
         if !self.reconcile_dirty {
             self.dirty_state_nodes.insert(node);
         }

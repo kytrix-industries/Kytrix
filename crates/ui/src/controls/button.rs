@@ -634,7 +634,7 @@ impl ButtonHandle {
                     self.icon_color(),
                 );
                 let fg_state = if is_blocked {
-                    NodeStateStyle::default()
+                    NodeStateStyle::default().with_state_source(self.root)
                 } else {
                     button_tint_state_style(theme, self.root, colors)
                 };
@@ -804,9 +804,13 @@ impl Button {
         if let Some(cb) = on_click {
             wire_gated_click(ctx, node, Rc::clone(&blocked), cb);
         }
-        let fg_state = tint_colors_opt
-            .filter(|_| !is_blocked)
-            .map(|c| button_tint_state_style(&ctx.theme, node, c));
+        let fg_state = tint_colors_opt.map(|c| {
+            if is_blocked {
+                NodeStateStyle::default().with_state_source(node)
+            } else {
+                button_tint_state_style(&ctx.theme, node, c)
+            }
+        });
         let lead_color = match self.style {
             ButtonStyle::Surface => self.icon_color.unwrap_or(fg),
             ButtonStyle::TintOnly => fg,

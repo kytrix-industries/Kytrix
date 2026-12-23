@@ -45,7 +45,10 @@ use crate::{
             PostContextMenuArgs, ViewPopoverState, open_filter_popover, open_post_context_menu,
             open_view_popover,
         },
-        slot_pool::{POOL_CAPACITY, SlotAction, SlotBindArgs, SlotPool, hit_test_text_link},
+        slot_pool::{
+            POOL_CAPACITY, SlotAction, SlotBindArgs, SlotPool, filter_highlight_signature,
+            hit_test_text_link,
+        },
         toolbar::{ToolbarAction, XFeedToolbar},
     },
 };
@@ -123,14 +126,11 @@ pub struct XFeedView {
     last_frac: f32,
     last_total_height: f32,
     last_viewport_h: f32,
-    last_heights_version: u64,
     last_paused: bool,
     last_locale: Locale,
     last_empty_notice_locale: Locale,
     selected_row_idx: Option<usize>,
     hit_slots: Rc<RefCell<Vec<HitSlotRef>>>,
-    row_offsets_snapshot: Rc<RefCell<Vec<f32>>>,
-    row_heights_snapshot: Rc<RefCell<Vec<f32>>>,
     toolbar_actions: Rc<RefCell<Vec<ToolbarAction>>>,
     slot_actions: Rc<RefCell<Vec<SlotAction>>>,
     popover_actions: Rc<RefCell<Vec<PopoverAction>>>,
@@ -168,8 +168,6 @@ impl XFeedView {
         let scroll_y = Rc::new(Cell::new(0.0f32));
         let total_height_cell = Rc::new(Cell::new(0.0f32));
         let hit_slots = Rc::new(RefCell::new(Vec::new()));
-        let row_offsets_snapshot = Rc::new(RefCell::new(Vec::new()));
-        let row_heights_snapshot = Rc::new(RefCell::new(Vec::new()));
         let list_pointer_events = Rc::new(RefCell::new(Vec::new()));
         let modal_open = Rc::new(Cell::new(false));
         let jump_pill_visible = Rc::new(Cell::new(false));
@@ -451,14 +449,11 @@ impl XFeedView {
             last_frac: 0.0,
             last_total_height: 0.0,
             last_viewport_h: 0.0,
-            last_heights_version: 0,
             last_paused: false,
             last_locale: locale,
             last_empty_notice_locale: locale,
             selected_row_idx: None,
             hit_slots,
-            row_offsets_snapshot,
-            row_heights_snapshot,
             toolbar_actions,
             slot_actions,
             popover_actions,
@@ -845,12 +840,6 @@ impl XFeedView {
             self.last_range = effective_range.clone();
             self.last_viewport_h = viewport_h;
             self.last_total_height = total_h;
-            let heights_ver = engine.height_table.version();
-            if heights_ver != self.last_heights_version {
-                self.last_heights_version = heights_ver;
-                *self.row_offsets_snapshot.borrow_mut() = engine.height_table.row_offsets.clone();
-                *self.row_heights_snapshot.borrow_mut() = engine.height_table.row_heights.clone();
-            }
 
             self.slot_pool.snapshot_prev_ids();
 
@@ -883,7 +872,24 @@ impl XFeedView {
                     .iter()
                     .take(pool_len)
                     .enumerate()
-                    .find(|(s_idx, s)| !slot_taken[*s_idx] && s.is_parked())
+                    .find(|(s_idx, s)| !slot_taken[*s_idx] && s.is_parked() && s.is_activated())
+                {
+                    row_to_slot[rel_idx] = Some(slot_idx);
+                    slot_taken[slot_idx] = true;
+                }
+            }
+
+            for (rel_idx, _) in effective_range.clone().enumerate() {
+                if row_to_slot[rel_idx].is_some() {
+                    continue;
+                }
+                if let Some((slot_idx, _)) = self
+                    .slot_pool
+                    .slots()
+                    .iter()
+                    .take(pool_len)
+                    .enumerate()
+                    .find(|(s_idx, s)| !slot_taken[*s_idx] && !s.is_parked())
                 {
                     row_to_slot[rel_idx] = Some(slot_idx);
                     slot_taken[slot_idx] = true;
@@ -908,6 +914,7 @@ impl XFeedView {
 
             let mut hit_slots = self.hit_slots.borrow_mut();
             hit_slots.clear();
+            let highlight_sig = filter_highlight_signature(filter);
 
             for (rel_idx, row_idx) in effective_range.enumerate() {
                 let Some(slot_idx) = row_to_slot[rel_idx] else {
@@ -968,6 +975,7 @@ impl XFeedView {
                         is_priority,
                         is_vip,
                         filter,
+                        highlight_sig,
                         media_cache,
                         translations,
                         now_ms,
@@ -1174,7 +1182,7 @@ impl XFeedView {
                 if !rect_contains(stage_rect, position) {
                     return None;
                 }
-                let hit = self.hit_slot_at_y(position.y.0, stage_rect.origin.y.0)?;
+                let hit = self.hit_slot_at_y(position.y.0, stage_rect.origin.y.0, engine)?;
                 let tweet = engine.post(hit.tweet_id)?;
                 let slot = &self.slot_pool.slots()[hit.slot_idx];
                 let slot_ty = slot.translate_y();
@@ -1235,7 +1243,7 @@ impl XFeedView {
                 if !rect_contains(stage_rect, position) {
                     return None;
                 }
-                let hit = self.hit_slot_at_y(position.y.0, stage_rect.origin.y.0)?;
+                let hit = self.hit_slot_at_y(position.y.0, stage_rect.origin.y.0, engine)?;
                 Some(ViewAction::OpenContextMenu(hit.tweet_id, position))
             }
             RoutedEvent::PointerMove { position, .. } => {
@@ -1245,7 +1253,8 @@ impl XFeedView {
                         .is_visible()
                         .then_some(ViewAction::HideHoverCard);
                 }
-                let Some(hit) = self.hit_slot_at_y(position.y.0, stage_rect.origin.y.0) else {
+                let Some(hit) = self.hit_slot_at_y(position.y.0, stage_rect.origin.y.0, engine)
+                else {
                     return self
                         .hover_card
                         .is_visible()
@@ -1325,12 +1334,17 @@ impl XFeedView {
         out
     }
 
-    fn hit_slot_at_y(&self, pointer_y: f32, stage_top: f32) -> Option<HitSlotRef> {
+    fn hit_slot_at_y(
+        &self,
+        pointer_y: f32,
+        stage_top: f32,
+        engine: &XFeedEngine,
+    ) -> Option<HitSlotRef> {
         let content_y = self.scroll_y.get() + (pointer_y - stage_top);
         if content_y < 0.0 {
             return None;
         }
-        let offsets = self.row_offsets_snapshot.borrow();
+        let offsets = &engine.height_table.row_offsets;
         let row_idx = offsets
             .partition_point(|&y| y <= content_y)
             .checked_sub(1)?;

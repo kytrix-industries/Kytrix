@@ -148,6 +148,11 @@ struct SlotRenderCache {
     bound_tweet_id: Option<u64>,
     card_bound_tweet_id: Option<u64>,
     wire_bound_tweet_id: Option<u64>,
+    card_initialized: bool,
+    wire_initialized: bool,
+    card_body_visible: bool,
+    wire_body_visible: bool,
+    reposted: bool,
     bound_row_height: f32,
     layout_initialized: bool,
     layout_mode: FeedLayoutMode,
@@ -200,6 +205,11 @@ impl Default for SlotRenderCache {
             bound_tweet_id: None,
             card_bound_tweet_id: None,
             wire_bound_tweet_id: None,
+            card_initialized: false,
+            wire_initialized: false,
+            card_body_visible: false,
+            wire_body_visible: false,
+            reposted: false,
             bound_row_height: 0.0,
             layout_initialized: false,
             layout_mode: FeedLayoutMode::Card,
@@ -308,6 +318,7 @@ pub struct TweetSlotDom {
     wire_media_badge: BadgeHandle,
     wire_time: NodeId,
     base_y: f32,
+    activated: bool,
     parked: bool,
     last_top_y: f32,
     last_translate_y: f32,
@@ -327,6 +338,7 @@ pub struct SlotBindArgs<'a> {
     pub is_priority: bool,
     pub is_vip: bool,
     pub filter: &'a CompiledFilter,
+    pub highlight_sig: u64,
     pub media_cache: &'a MediaCache,
     pub translations: &'a TranslationCache,
     pub now_ms: i64,
@@ -354,12 +366,11 @@ impl TweetSlotDom {
                 .absolute()
                 .inset_xy(px(0.0), px(base_y))
                 .width_percent(1.0)
-                .height(px(68.0)),
+                .height(px(68.0))
+                .display_none(),
             VisualStyle::default().with_opacity(0.0),
         );
         let parked_translate = PARK_OFFSCREEN_Y - base_y;
-        ctx.window
-            .set_motion_scalar(root, PropertyKind::TranslateY, parked_translate);
         ctx.window.set_pointer_transparent(root, true);
         let flash_bg = ctx.mount_box(
             root,
@@ -383,6 +394,9 @@ impl TweetSlotDom {
             root,
             col_g(sp.xs.0)
                 .width_percent(1.0)
+                .height_percent(1.0)
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden()
                 .padding(LogicalEdges::xy(sp.md, sp.sm)),
         );
 
@@ -729,6 +743,9 @@ impl TweetSlotDom {
             root,
             row_c(sp.sm.0)
                 .width_percent(1.0)
+                .height_percent(1.0)
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden()
                 .padding(LogicalEdges::xy(sp.md, sp.xs))
                 .display_none(),
         );
@@ -856,6 +873,7 @@ impl TweetSlotDom {
             wire_media_badge,
             wire_time,
             base_y,
+            activated: false,
             parked: true,
             last_top_y: PARK_OFFSCREEN_Y,
             last_translate_y: parked_translate,
@@ -945,12 +963,18 @@ impl TweetSlotDom {
         self.parked
     }
 
+    pub const fn is_activated(&self) -> bool {
+        self.activated
+    }
+
     pub fn set_top_y(&mut self, window: &mut Window, top_y: f32) {
         if (self.last_top_y - top_y).abs() > 0.05 {
             self.last_top_y = top_y;
             let ty = top_y - self.base_y;
             self.last_translate_y = ty;
-            window.set_motion_scalar(self.root, PropertyKind::TranslateY, ty);
+            if self.activated {
+                window.set_motion_scalar(self.root, PropertyKind::TranslateY, ty);
+            }
         }
     }
 
@@ -963,7 +987,9 @@ impl TweetSlotDom {
         self.last_top_y = PARK_OFFSCREEN_Y;
         let ty = PARK_OFFSCREEN_Y - self.base_y;
         self.last_translate_y = ty;
-        window.set_motion_scalar(self.root, PropertyKind::TranslateY, ty);
+        if self.activated {
+            window.set_motion_scalar(self.root, PropertyKind::TranslateY, ty);
+        }
         let _ = window.set_visual_style(self.root, VisualStyle::default().with_opacity(0.0));
         window.set_pointer_transparent(self.root, true);
         window.cancel_node_animations(self.flash_bg);
@@ -993,6 +1019,7 @@ impl TweetSlotDom {
             is_priority,
             is_vip,
             filter,
+            highlight_sig,
             media_cache,
             translations,
             now_ms,
@@ -1009,6 +1036,12 @@ impl TweetSlotDom {
         let translation_entry = translations.peek_current(tweet.primary_post_id);
         let translation_rev = translation_entry.map_or(0, |e| e.revision);
 
+        let newly_activated = !self.activated;
+        if newly_activated {
+            self.activated = true;
+            window.set_motion_scalar(self.root, PropertyKind::TranslateY, self.last_translate_y);
+        }
+
         if self.parked {
             self.parked = false;
             let _ = window.set_visual_style(self.root, VisualStyle::default().with_opacity(1.0));
@@ -1020,7 +1053,7 @@ impl TweetSlotDom {
         let layout_changed =
             !self.cache.layout_initialized || self.cache.layout_mode != layout_mode;
 
-        if height_changed {
+        if newly_activated || height_changed {
             let _ = window.set_layout_style(
                 self.root,
                 ls().column()
@@ -1042,12 +1075,18 @@ impl TweetSlotDom {
                         self.card_root,
                         col_g(sp.xs.0)
                             .width_percent(1.0)
+                            .height_percent(1.0)
+                            .min_size(px(0.0), px(0.0))
+                            .overflow_hidden()
                             .padding(LogicalEdges::xy(sp.md, sp.sm)),
                     );
                     let _ = window.set_layout_style(
                         self.wire_root,
                         row_c(sp.sm.0)
                             .width_percent(1.0)
+                            .height_percent(1.0)
+                            .min_size(px(0.0), px(0.0))
+                            .overflow_hidden()
                             .padding(LogicalEdges::xy(sp.md, sp.xs))
                             .display_none(),
                     );
@@ -1057,6 +1096,9 @@ impl TweetSlotDom {
                         self.card_root,
                         col_g(sp.xs.0)
                             .width_percent(1.0)
+                            .height_percent(1.0)
+                            .min_size(px(0.0), px(0.0))
+                            .overflow_hidden()
                             .padding(LogicalEdges::xy(sp.md, sp.sm))
                             .display_none(),
                     );
@@ -1064,13 +1106,16 @@ impl TweetSlotDom {
                         self.wire_root,
                         row_c(sp.sm.0)
                             .width_percent(1.0)
+                            .height_percent(1.0)
+                            .min_size(px(0.0), px(0.0))
+                            .overflow_hidden()
                             .padding(LogicalEdges::xy(sp.md, sp.xs)),
                     );
                 }
             }
         }
 
-        if tweet_changed || self.cache.is_priority != is_priority {
+        if self.cache.is_priority != is_priority {
             self.cache.is_priority = is_priority;
             let bar_color = if is_priority {
                 p.warning
@@ -1084,16 +1129,16 @@ impl TweetSlotDom {
         }
 
         let mut content_updated = tweet_changed || layout_changed;
-        let dname = SmolStr::from(author_label(author));
-        let avatar_url = (!author.avatar_url.is_empty()).then(|| author.avatar_url.clone());
-        let highlight_sig = filter_highlight_signature(filter);
+        let dname = author_label(author);
+        let avatar_url = (!author.avatar_url.is_empty()).then_some(author.avatar_url.as_str());
         let body_str = displayed.text.text.as_str();
 
         match layout_mode {
             FeedLayoutMode::Card => {
-                let card_dirty = self.cache.card_bound_tweet_id != Some(tweet.outer_post_id);
+                let card_init = !self.cache.card_initialized;
+                let card_changed = self.cache.card_bound_tweet_id != Some(tweet.outer_post_id);
                 let narrow_avatar = avail_width > 0.0 && avail_width < NARROW_CARD_BREAKPOINT_PX;
-                if card_dirty || self.cache.narrow_avatar != narrow_avatar {
+                if card_init || self.cache.narrow_avatar != narrow_avatar {
                     self.cache.narrow_avatar = narrow_avatar;
                     let sz = if narrow_avatar {
                         COMPACT_AVATAR_SIZE_PX
@@ -1115,10 +1160,12 @@ impl TweetSlotDom {
                 } else {
                     ""
                 };
-                if card_dirty
+                if card_init
+                    || self.cache.reposted != reposted
                     || self.cache.repost_name.as_str() != repost_name
-                    || self.cache.card_locale != locale
+                    || (reposted && self.cache.card_locale != locale)
                 {
+                    self.cache.reposted = reposted;
                     self.cache.repost_name = repost_name.into();
                     if reposted {
                         let txt = t!(
@@ -1142,16 +1189,17 @@ impl TweetSlotDom {
                     content_updated = true;
                 }
 
-                if card_dirty || self.cache.card_display_name != dname {
-                    let initials = author_initials(dname.as_str());
-                    self.cache.card_display_name = dname.clone();
+                if card_init || self.cache.card_display_name.as_str() != dname {
+                    let initials = author_initials(dname);
+                    let dname_smol = SmolStr::new(dname);
+                    self.cache.card_display_name = dname_smol.clone();
                     self.cache.card_initials = initials.clone();
-                    let _ = window.set_text(self.display_name, dname);
+                    let _ = window.set_text(self.display_name, dname_smol);
                     let _ = window.set_text(self.avatar_initials, initials);
                     content_updated = true;
                 }
 
-                if card_dirty || self.cache.verified != author.verified {
+                if card_init || self.cache.verified != author.verified {
                     self.cache.verified = author.verified;
                     let lay = if author.verified {
                         ls().flex_shrink(0.0)
@@ -1161,7 +1209,7 @@ impl TweetSlotDom {
                     let _ = window.set_layout_style(self.verified_slot, lay);
                 }
 
-                if card_dirty || self.cache.protected != author.protected {
+                if card_init || self.cache.protected != author.protected {
                     self.cache.protected = author.protected;
                     let lay = if author.protected {
                         ls().flex_shrink(0.0)
@@ -1171,7 +1219,7 @@ impl TweetSlotDom {
                     let _ = window.set_layout_style(self.protected_slot, lay);
                 }
 
-                if card_dirty || self.cache.is_vip != is_vip || self.cache.card_locale != locale {
+                if card_init || self.cache.is_vip != is_vip || self.cache.card_locale != locale {
                     self.cache.is_vip = is_vip;
                     let vip_lay = if is_vip {
                         ls().flex_shrink(0.0)
@@ -1189,7 +1237,7 @@ impl TweetSlotDom {
                     window.set_a11y_label(self.star_btn.root(), tip);
                 }
 
-                if card_dirty
+                if card_init
                     || self.cache.handle.strip_prefix('@') != Some(author.username.as_str())
                 {
                     let handle_txt = format_smolstr!("@{}", author.username);
@@ -1205,11 +1253,13 @@ impl TweetSlotDom {
                 };
                 let prev_time_display = self.cache.time_display;
                 self.cache.time_display = time_display;
-                if card_dirty || self.cache.card_time_text != time_txt {
+                if card_init || self.cache.card_time_text != time_txt {
+                    let same_len = self.cache.card_time_text.len() == time_txt.len();
                     self.cache.card_time_text = time_txt.clone();
-                    if !card_dirty
+                    if !card_init
                         && prev_time_display == TimeDisplayMode::Relative
                         && time_display == TimeDisplayMode::Relative
+                        && (!card_changed || same_len)
                     {
                         let _ = window.set_text_paint_only(self.time_node, time_txt);
                     } else {
@@ -1219,19 +1269,28 @@ impl TweetSlotDom {
 
                 self.sync_card_avatar_image(window, avatar_url, media_cache, rad.pill);
 
-                if card_dirty
+                let has_body = !body_str.is_empty();
+                if card_init
+                    || self.cache.card_body_visible != has_body
                     || self.cache.card_body_text != displayed.text.text
                     || self.cache.card_body_highlight_sig != highlight_sig
                 {
+                    let vis_changed = card_init || self.cache.card_body_visible != has_body;
+                    self.cache.card_body_visible = has_body;
                     self.cache.card_body_text = displayed.text.text.clone();
                     self.cache.card_body_highlight_sig = highlight_sig;
-                    if body_str.is_empty() {
-                        let _ = window.set_layout_style(
-                            self.body_node,
-                            ls().width_percent(1.0).display_none(),
-                        );
+                    if !has_body {
+                        if vis_changed {
+                            let _ = window.set_layout_style(
+                                self.body_node,
+                                ls().width_percent(1.0).display_none(),
+                            );
+                        }
                     } else {
-                        let _ = window.set_layout_style(self.body_node, ls().width_percent(1.0));
+                        if vis_changed {
+                            let _ =
+                                window.set_layout_style(self.body_node, ls().width_percent(1.0));
+                        }
                         let spans = span_cache.get_or_build(
                             tweet.primary_post_id,
                             false,
@@ -1253,7 +1312,7 @@ impl TweetSlotDom {
                 }
 
                 let show_tr_btn = tweet.needs_translation_for(target_lang);
-                if card_dirty || self.cache.needs_translate_btn != show_tr_btn {
+                if card_init || self.cache.needs_translate_btn != show_tr_btn {
                     self.cache.needs_translate_btn = show_tr_btn;
                     let lay = if show_tr_btn {
                         ls().flex_shrink(0.0)
@@ -1264,9 +1323,9 @@ impl TweetSlotDom {
                 }
 
                 let trans_sig = translation_signature(translation_entry);
-                if card_dirty
+                if card_init
                     || self.cache.translation_sig != trans_sig
-                    || self.cache.card_locale != locale
+                    || (translation_entry.is_some() && self.cache.card_locale != locale)
                 {
                     self.cache.translation_sig = trans_sig;
                     self.sync_translation(window, translation_entry, lang, theme);
@@ -1276,7 +1335,7 @@ impl TweetSlotDom {
                 self.sync_card_media(
                     window,
                     &displayed.media,
-                    (media_display, card_dirty),
+                    (media_display, card_init),
                     media_cache,
                     lang,
                     theme,
@@ -1284,29 +1343,29 @@ impl TweetSlotDom {
 
                 self.sync_quote(
                     window,
-                    (
-                        displayed.quoted().map(Arc::as_ref),
-                        quote_author,
-                        card_dirty,
-                    ),
+                    (displayed.quoted().map(Arc::as_ref), quote_author, card_init),
                     filter,
+                    highlight_sig,
                     media_cache,
                     theme,
                     translation_rev,
                     span_cache,
                 );
 
+                self.cache.card_initialized = true;
                 self.cache.card_bound_tweet_id = Some(tweet.outer_post_id);
                 self.cache.card_locale = locale;
             }
             FeedLayoutMode::CompactWire => {
-                let wire_dirty = self.cache.wire_bound_tweet_id != Some(tweet.outer_post_id);
+                let wire_init = !self.cache.wire_initialized;
+                let wire_changed = self.cache.wire_bound_tweet_id != Some(tweet.outer_post_id);
 
-                if wire_dirty || self.cache.wire_display_name != dname {
-                    let initials = author_initials(dname.as_str());
-                    self.cache.wire_display_name = dname.clone();
+                if wire_init || self.cache.wire_display_name.as_str() != dname {
+                    let initials = author_initials(dname);
+                    let dname_smol = SmolStr::new(dname);
+                    self.cache.wire_display_name = dname_smol.clone();
                     self.cache.wire_initials = initials.clone();
-                    let _ = window.set_text(self.wire_author, dname);
+                    let _ = window.set_text(self.wire_author, dname_smol);
                     let _ = window.set_text(self.wire_avatar_initials, initials);
                     content_updated = true;
                 }
@@ -1319,11 +1378,13 @@ impl TweetSlotDom {
                 };
                 let prev_time_display = self.cache.time_display;
                 self.cache.time_display = time_display;
-                if wire_dirty || self.cache.wire_time_text != time_txt {
+                if wire_init || self.cache.wire_time_text != time_txt {
+                    let same_len = self.cache.wire_time_text.len() == time_txt.len();
                     self.cache.wire_time_text = time_txt.clone();
-                    if !wire_dirty
+                    if !wire_init
                         && prev_time_display == TimeDisplayMode::Relative
                         && time_display == TimeDisplayMode::Relative
+                        && (!wire_changed || same_len)
                     {
                         let _ = window.set_text_paint_only(self.wire_time, time_txt);
                     } else {
@@ -1333,23 +1394,31 @@ impl TweetSlotDom {
 
                 self.sync_wire_avatar_image(window, avatar_url, media_cache, rad.pill);
 
-                if wire_dirty
+                let has_body = !body_str.is_empty();
+                if wire_init
+                    || self.cache.wire_body_visible != has_body
                     || self.cache.wire_body_text != displayed.text.text
                     || self.cache.wire_body_highlight_sig != highlight_sig
                 {
+                    let vis_changed = wire_init || self.cache.wire_body_visible != has_body;
+                    self.cache.wire_body_visible = has_body;
                     self.cache.wire_body_text = displayed.text.text.clone();
                     self.cache.wire_body_highlight_sig = highlight_sig;
-                    if body_str.is_empty() {
-                        let _ = window.set_layout_style(
-                            self.wire_body,
-                            ls().flex_grow(1.0).min_width(px(0.0)).display_none(),
-                        );
+                    if !has_body {
+                        if vis_changed {
+                            let _ = window.set_layout_style(
+                                self.wire_body,
+                                ls().flex_grow(1.0).min_width(px(0.0)).display_none(),
+                            );
+                        }
                         let _ = window.set_text(self.wire_body, "");
                     } else {
-                        let _ = window.set_layout_style(
-                            self.wire_body,
-                            ls().flex_grow(1.0).min_width(px(0.0)),
-                        );
+                        if vis_changed {
+                            let _ = window.set_layout_style(
+                                self.wire_body,
+                                ls().flex_grow(1.0).min_width(px(0.0)),
+                            );
+                        }
                         let spans = span_cache.get_or_build(
                             tweet.primary_post_id,
                             false,
@@ -1373,9 +1442,9 @@ impl TweetSlotDom {
                 }
 
                 let media_count = displayed.media.len().min(4);
-                if wire_dirty
+                if wire_init
                     || self.cache.wire_media_count != media_count
-                    || self.cache.wire_media_locale != locale
+                    || (media_count > 0 && self.cache.wire_media_locale != locale)
                 {
                     self.cache.wire_media_count = media_count;
                     self.cache.wire_media_locale = locale;
@@ -1394,6 +1463,7 @@ impl TweetSlotDom {
                     }
                 }
 
+                self.cache.wire_initialized = true;
                 self.cache.wire_bound_tweet_id = Some(tweet.outer_post_id);
                 self.cache.wire_locale = locale;
             }
@@ -1467,6 +1537,10 @@ impl TweetSlotDom {
                             .with_radius(theme.radius.pill)
                             .with_opacity(1.0),
                     );
+                    let _ = window.set_visual_style(
+                        self.avatar_initials,
+                        VisualStyle::default().with_opacity(0.0),
+                    );
                     counters::bump_media_swap();
                     swapped = true;
                 }
@@ -1483,6 +1557,10 @@ impl TweetSlotDom {
                         VisualStyle::default()
                             .with_radius(theme.radius.pill)
                             .with_opacity(1.0),
+                    );
+                    let _ = window.set_visual_style(
+                        self.quote_avatar_initials,
+                        VisualStyle::default().with_opacity(0.0),
                     );
                     counters::bump_media_swap();
                     swapped = true;
@@ -1549,6 +1627,10 @@ impl TweetSlotDom {
                             .with_radius(theme.radius.pill)
                             .with_opacity(1.0),
                     );
+                    let _ = window.set_visual_style(
+                        self.wire_avatar_initials,
+                        VisualStyle::default().with_opacity(0.0),
+                    );
                     counters::bump_media_swap();
                     swapped = true;
                 }
@@ -1560,11 +1642,11 @@ impl TweetSlotDom {
     fn sync_card_avatar_image(
         &mut self,
         window: &mut Window,
-        avatar_url: Option<SmolStr>,
+        avatar_url: Option<&str>,
         media_cache: &MediaCache,
         pill_radius: LogicalPx,
     ) {
-        let entry = avatar_url.as_deref().and_then(|u| media_cache.get(u));
+        let entry = avatar_url.and_then(|u| media_cache.get(u));
         let ready = match entry {
             Some(MediaEntry::Ready { resource_id, image }) => {
                 Some((*resource_id, Arc::clone(image)))
@@ -1572,10 +1654,13 @@ impl TweetSlotDom {
             _ => None,
         };
         let next_rid = ready.as_ref().map(|(rid, _)| *rid);
-        if self.cache.card_avatar_url == avatar_url && self.cache.card_avatar_ready == next_rid {
+        let url_same = self.cache.card_avatar_url.as_deref() == avatar_url;
+        if url_same && self.cache.card_avatar_ready == next_rid {
             return;
         }
-        self.cache.card_avatar_url = avatar_url;
+        if !url_same {
+            self.cache.card_avatar_url = avatar_url.map(SmolStr::new);
+        }
         self.cache.card_avatar_ready = next_rid;
         if let Some((rid, img)) = ready {
             let content = ImageContent::new(rid, img).with_fit(ImageFit::Cover);
@@ -1586,6 +1671,10 @@ impl TweetSlotDom {
                     .with_radius(pill_radius)
                     .with_opacity(1.0),
             );
+            let _ = window.set_visual_style(
+                self.avatar_initials,
+                VisualStyle::default().with_opacity(0.0),
+            );
         } else {
             let ph = placeholder_content(ImageFit::Cover);
             window.set_image(self.avatar_img, ph);
@@ -1595,17 +1684,21 @@ impl TweetSlotDom {
                     .with_radius(pill_radius)
                     .with_opacity(0.0),
             );
+            let _ = window.set_visual_style(
+                self.avatar_initials,
+                VisualStyle::default().with_opacity(1.0),
+            );
         }
     }
 
     fn sync_wire_avatar_image(
         &mut self,
         window: &mut Window,
-        avatar_url: Option<SmolStr>,
+        avatar_url: Option<&str>,
         media_cache: &MediaCache,
         pill_radius: LogicalPx,
     ) {
-        let entry = avatar_url.as_deref().and_then(|u| media_cache.get(u));
+        let entry = avatar_url.and_then(|u| media_cache.get(u));
         let ready = match entry {
             Some(MediaEntry::Ready { resource_id, image }) => {
                 Some((*resource_id, Arc::clone(image)))
@@ -1613,10 +1706,13 @@ impl TweetSlotDom {
             _ => None,
         };
         let next_rid = ready.as_ref().map(|(rid, _)| *rid);
-        if self.cache.wire_avatar_url == avatar_url && self.cache.wire_avatar_ready == next_rid {
+        let url_same = self.cache.wire_avatar_url.as_deref() == avatar_url;
+        if url_same && self.cache.wire_avatar_ready == next_rid {
             return;
         }
-        self.cache.wire_avatar_url = avatar_url;
+        if !url_same {
+            self.cache.wire_avatar_url = avatar_url.map(SmolStr::new);
+        }
         self.cache.wire_avatar_ready = next_rid;
         if let Some((rid, img)) = ready {
             let content = ImageContent::new(rid, img).with_fit(ImageFit::Cover);
@@ -1627,6 +1723,10 @@ impl TweetSlotDom {
                     .with_radius(pill_radius)
                     .with_opacity(1.0),
             );
+            let _ = window.set_visual_style(
+                self.wire_avatar_initials,
+                VisualStyle::default().with_opacity(0.0),
+            );
         } else {
             let ph = placeholder_content(ImageFit::Cover);
             window.set_image(self.wire_avatar_img, ph);
@@ -1635,6 +1735,10 @@ impl TweetSlotDom {
                 VisualStyle::default()
                     .with_radius(pill_radius)
                     .with_opacity(0.0),
+            );
+            let _ = window.set_visual_style(
+                self.wire_avatar_initials,
+                VisualStyle::default().with_opacity(1.0),
             );
         }
     }
@@ -1904,6 +2008,7 @@ impl TweetSlotDom {
         window: &mut Window,
         quote: (Option<&TweetItem>, Option<&AuthorProfile>, bool),
         filter: &CompiledFilter,
+        quote_highlight_sig: u64,
         media_cache: &MediaCache,
         theme: &Theme,
         translation_rev: u32,
@@ -1981,6 +2086,10 @@ impl TweetSlotDom {
                         .with_radius(theme.radius.pill)
                         .with_opacity(1.0),
                 );
+                let _ = window.set_visual_style(
+                    self.quote_avatar_initials,
+                    VisualStyle::default().with_opacity(0.0),
+                );
             } else {
                 window.set_image(self.quote_avatar_img, placeholder_content(ImageFit::Cover));
                 let _ = window.set_visual_style(
@@ -1989,10 +2098,13 @@ impl TweetSlotDom {
                         .with_radius(theme.radius.pill)
                         .with_opacity(0.0),
                 );
+                let _ = window.set_visual_style(
+                    self.quote_avatar_initials,
+                    VisualStyle::default().with_opacity(1.0),
+                );
             }
         }
 
-        let quote_highlight_sig = filter_highlight_signature(filter);
         if tweet_changed
             || self.cache.quote_text != q.text.text
             || self.cache.quote_highlight_sig != quote_highlight_sig
@@ -2289,7 +2401,7 @@ fn collapsed_media_label(media: &[TweetMediaItem], lang: &LanguageState) -> Smol
     }
 }
 
-fn filter_highlight_signature(filter: &CompiledFilter) -> u64 {
+pub(crate) fn filter_highlight_signature(filter: &CompiledFilter) -> u64 {
     let mut h: u64 = 0x517c_c1b7_2722_0a95;
     for kw in &filter.highlight_needles {
         for b in kw.as_bytes() {

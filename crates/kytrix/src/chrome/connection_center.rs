@@ -578,46 +578,92 @@ impl ConnectionCenter {
             body.last_creds_mask = creds_mask;
         }
 
-        if venue_states_changed || market_ws_changed {
-            for (idx, &venue) in VenueId::ALL.iter().enumerate() {
-                let is_loaded = matches!(
-                    venue_state_for(input.venue_states, venue),
-                    VenueLoadState::Loaded
-                );
-                let desired = collect_venue_endpoints(venue, is_loaded, input.market_ws, input.tr);
-                if patch_venue_endpoints(
+        if venue_states_changed
+            || market_ws_changed
+            || body.last_kytrix_ws_gen != input.kytrix_ws_gen
+        {
+            let rtt_fmt = RttFormatter::new(input.tr);
+            if venue_states_changed || market_ws_changed {
+                let mut active_by_venue: [SmallVec<[&WsConnectionMetrics; 4]>; VenueId::ALL.len()] =
+                    Default::default();
+                let mut probe_by_venue: [Option<&WsConnectionMetrics>; VenueId::ALL.len()] =
+                    [None; VenueId::ALL.len()];
+                for metric in input.market_ws {
+                    if let Some(venue) = venue_from_metric_id(metric.id.as_str()) {
+                        let vi = venue as usize;
+                        match metric.kind {
+                            WsMetricKind::ActiveStream => active_by_venue[vi].push(metric),
+                            WsMetricKind::IdleProbe => {
+                                if probe_by_venue[vi].is_none() {
+                                    probe_by_venue[vi] = Some(metric);
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut probe_scope_cache: Option<SmolStr> = None;
+                for (idx, &venue) in VenueId::ALL.iter().enumerate() {
+                    let is_loaded = matches!(
+                        venue_state_for(input.venue_states, venue),
+                        VenueLoadState::Loaded
+                    );
+                    let mut desired: SmallVec<[(&WsConnectionMetrics, &str); 4]> = SmallVec::new();
+                    if is_loaded {
+                        for &metric in &active_by_venue[idx] {
+                            let scope = if metric.scope.is_empty() {
+                                metric.label.as_str()
+                            } else {
+                                metric.scope.as_str()
+                            };
+                            desired.push((metric, scope));
+                        }
+                        if desired.is_empty()
+                            && let Some(probe) = probe_by_venue[idx]
+                        {
+                            let scope = probe_scope_cache
+                                .get_or_insert_with(|| {
+                                    input.tr.text("shell.connection_center.probe_scope")
+                                })
+                                .as_str();
+                            desired.push((probe, scope));
+                        }
+                    }
+                    if patch_venue_endpoints(
+                        window,
+                        theme,
+                        &mut body.venue_cards[idx],
+                        &desired,
+                        &rtt_fmt,
+                        input.tr,
+                    ) {
+                        dirty = true;
+                    }
+                }
+                body.last_market_ws_gen = input.market_ws_gen;
+            }
+
+            if body.last_kytrix_ws_gen != input.kytrix_ws_gen {
+                let next_state = input.kytrix_ws.map(|m| m.state);
+                if next_state != body.kytrix_card.last_state {
+                    let (label, tone) = kytrix_badge_spec(next_state, input.tr);
+                    body.kytrix_card
+                        .status_badge
+                        .set_content(window, label, tone, theme);
+                    body.kytrix_card.last_state = next_state;
+                    dirty = true;
+                }
+                if patch_kytrix_endpoint(
                     window,
                     theme,
-                    &mut body.venue_cards[idx],
-                    &desired,
+                    &mut body.kytrix_card,
+                    input.kytrix_ws,
+                    &rtt_fmt,
                     input.tr,
                 ) {
                     dirty = true;
                 }
+                body.last_kytrix_ws_gen = input.kytrix_ws_gen;
             }
-            body.last_market_ws_gen = input.market_ws_gen;
-        }
-
-        if body.last_kytrix_ws_gen != input.kytrix_ws_gen {
-            let next_state = input.kytrix_ws.map(|m| m.state);
-            if next_state != body.kytrix_card.last_state {
-                let (label, tone) = kytrix_badge_spec(next_state, input.tr);
-                body.kytrix_card
-                    .status_badge
-                    .set_content(window, label, tone, theme);
-                body.kytrix_card.last_state = next_state;
-                dirty = true;
-            }
-            if patch_kytrix_endpoint(
-                window,
-                theme,
-                &mut body.kytrix_card,
-                input.kytrix_ws,
-                input.tr,
-            ) {
-                dirty = true;
-            }
-            body.last_kytrix_ws_gen = input.kytrix_ws_gen;
         }
 
         if body.last_network_gen != input.network_gen {
@@ -752,6 +798,60 @@ fn kytrix_badge_spec(state: Option<WsConnectionState>, tr: &Translate) -> (SmolS
     }
 }
 
+struct RttFormatter {
+    template: SmolStr,
+    split_pos: Option<usize>,
+    pending: SmolStr,
+}
+
+impl RttFormatter {
+    fn new(tr: &Translate) -> Self {
+        let template = tr.text("shell.connection_center.rtt_ms");
+        let split_pos = template.find("{ms}");
+        let pending = tr.text("shell.connection_center.rtt_pending");
+        Self {
+            template,
+            split_pos,
+            pending,
+        }
+    }
+
+    fn format(&self, rtt_ms: Option<u32>, tr: &Translate) -> SmolStr {
+        let Some(ms) = rtt_ms else {
+            return self.pending.clone();
+        };
+        if let Some(pos) = self.split_pos {
+            let prefix = &self.template.as_bytes()[..pos];
+            let suffix = &self.template.as_bytes()[pos + 4..];
+            let mut digits = [0u8; 10];
+            let mut dpos = digits.len();
+            let mut n = ms;
+            loop {
+                dpos -= 1;
+                digits[dpos] = b'0' + (n % 10) as u8;
+                n /= 10;
+                if n == 0 {
+                    break;
+                }
+            }
+            let dslice = &digits[dpos..];
+            let total = prefix.len() + dslice.len() + suffix.len();
+            if total <= 32 {
+                let mut buf = [0u8; 32];
+                buf[..prefix.len()].copy_from_slice(prefix);
+                let after_pre = prefix.len();
+                buf[after_pre..after_pre + dslice.len()].copy_from_slice(dslice);
+                let after_dig = after_pre + dslice.len();
+                buf[after_dig..total].copy_from_slice(suffix);
+                if let Ok(s) = std::str::from_utf8(&buf[..total]) {
+                    return SmolStr::new(s);
+                }
+            }
+        }
+        tr.format("shell.connection_center.rtt_ms", &[("ms", &ms)])
+    }
+}
+
 fn format_endpoint_rtt(rtt_ms: Option<u32>, tr: &Translate) -> SmolStr {
     match rtt_ms {
         Some(ms) => tr.format("shell.connection_center.rtt_ms", &[("ms", &ms)]),
@@ -796,12 +896,13 @@ fn patch_endpoint_row_leaf(
     theme: &Theme,
     row: &mut EndpointRowNodes,
     metric: &WsConnectionMetrics,
+    rtt_fmt: &RttFormatter,
     tr: &Translate,
 ) -> bool {
     let mut mutated = false;
     let ws_color = health_color(ws_health_tone(metric.state, metric.rtt_ms), theme);
     if metric.rtt_ms != row.last_rtt_ms {
-        let rtt_text = format_endpoint_rtt(metric.rtt_ms, tr);
+        let rtt_text = rtt_fmt.format(metric.rtt_ms, tr);
         if rtt_text.len() == row.last_rtt_len {
             let _ = window.set_text_paint_only(row.rtt_node, rtt_text);
         } else {
@@ -823,7 +924,8 @@ fn patch_venue_endpoints(
     window: &mut Window,
     theme: &Arc<Theme>,
     card: &mut VenueCardNodes,
-    desired: &[(&WsConnectionMetrics, SmolStr)],
+    desired: &[(&WsConnectionMetrics, &str)],
+    rtt_fmt: &RttFormatter,
     tr: &Translate,
 ) -> bool {
     if desired.is_empty() {
@@ -840,12 +942,12 @@ fn patch_venue_endpoints(
         && desired
             .iter()
             .zip(card.endpoint_rows.iter())
-            .all(|((m, scope), row)| row.id == m.id && row.scope_text == *scope);
+            .all(|((m, scope), row)| row.id == m.id && row.scope_text.as_str() == *scope);
 
     if same_structure {
         let mut mutated = false;
         for ((metric, _), row) in desired.iter().zip(card.endpoint_rows.iter_mut()) {
-            if patch_endpoint_row_leaf(window, theme, row, metric, tr) {
+            if patch_endpoint_row_leaf(window, theme, row, metric, rtt_fmt, tr) {
                 mutated = true;
             }
         }
@@ -865,11 +967,11 @@ fn patch_venue_endpoints(
         );
     }
     let mut ctx = UiContext::new(window, Arc::clone(theme));
-    for (metric, scope_text) in desired {
+    for &(metric, scope_text) in desired {
         let row = mount_endpoint_row(
             &mut ctx,
             card.endpoints_slot,
-            scope_text.clone(),
+            SmolStr::new(scope_text),
             metric,
             tr,
         );
@@ -883,6 +985,7 @@ fn patch_kytrix_endpoint(
     theme: &Arc<Theme>,
     card: &mut KytrixCardNodes,
     kytrix_ws: Option<&WsConnectionMetrics>,
+    rtt_fmt: &RttFormatter,
     tr: &Translate,
 ) -> bool {
     let Some(kx) = kytrix_ws else {
@@ -895,17 +998,17 @@ fn patch_kytrix_endpoint(
         return true;
     };
 
-    let scope_text = if kx.scope.is_empty() {
-        kx.label.clone()
+    let scope_str = if kx.scope.is_empty() {
+        kx.label.as_str()
     } else {
-        kx.scope.clone()
+        kx.scope.as_str()
     };
 
     if let Some(row) = &mut card.endpoint_row
         && row.id == kx.id
-        && row.scope_text == scope_text
+        && row.scope_text.as_str() == scope_str
     {
-        return patch_endpoint_row_leaf(window, theme, row, kx, tr);
+        return patch_endpoint_row_leaf(window, theme, row, kx, rtt_fmt, tr);
     }
 
     let was_hidden = card.endpoint_row.is_none();
@@ -920,7 +1023,13 @@ fn patch_kytrix_endpoint(
         );
     }
     let mut ctx = UiContext::new(window, Arc::clone(theme));
-    let row = mount_endpoint_row(&mut ctx, card.endpoints_slot, scope_text, kx, tr);
+    let row = mount_endpoint_row(
+        &mut ctx,
+        card.endpoints_slot,
+        SmolStr::new(scope_str),
+        kx,
+        tr,
+    );
     card.endpoint_row = Some(row);
     true
 }

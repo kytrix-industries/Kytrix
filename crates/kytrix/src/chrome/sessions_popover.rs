@@ -372,6 +372,7 @@ impl SessionsPopover {
         }
 
         if !eval_changed && pinned_changed {
+            let mut tips = PinTips::default();
             for row in &mut body.rows {
                 if patch_row_pin_button(
                     window,
@@ -380,6 +381,7 @@ impl SessionsPopover {
                     input.pinned_mics,
                     pin_limit_reached,
                     input.tr,
+                    &mut tips,
                 ) {
                     dirty = true;
                 }
@@ -387,6 +389,7 @@ impl SessionsPopover {
             body.last_pinned_gen = input.pinned_gen;
         } else if eval_changed {
             let mut any_estimated = false;
+            let mut tips = PinTips::default();
 
             for row in &mut body.rows {
                 let Some(snap) = resolve_snapshot(input.snapshots, row.snap_idx, &row.mic) else {
@@ -403,6 +406,7 @@ impl SessionsPopover {
                     input.pinned_mics,
                     pin_limit_reached,
                     input.tr,
+                    &mut tips,
                 ) {
                     dirty = true;
                 }
@@ -445,6 +449,40 @@ fn resolve_snapshot<'a>(
     snapshots.iter().find(|s| s.mic == *mic)
 }
 
+#[derive(Default)]
+struct PinTips {
+    unpin: Option<SmolStr>,
+    pin_limit: Option<SmolStr>,
+    pin: Option<SmolStr>,
+}
+
+impl PinTips {
+    fn spec(&mut self, pinned: bool, pin_disabled: bool, tr: &Translate) -> (IconName, SmolStr) {
+        if pinned {
+            (
+                IconName::PinSlash,
+                self.unpin
+                    .get_or_insert_with(|| tr.text("shell.market_hours.unpin_tooltip"))
+                    .clone(),
+            )
+        } else if pin_disabled {
+            (
+                IconName::Pin,
+                self.pin_limit
+                    .get_or_insert_with(|| tr.text("shell.market_hours.pin_limit_tooltip"))
+                    .clone(),
+            )
+        } else {
+            (
+                IconName::Pin,
+                self.pin
+                    .get_or_insert_with(|| tr.text("shell.market_hours.pin_tooltip"))
+                    .clone(),
+            )
+        }
+    }
+}
+
 fn patch_row_pin_button(
     window: &mut Window,
     theme: &Arc<Theme>,
@@ -452,13 +490,14 @@ fn patch_row_pin_button(
     pinned_mics: &[SmolStr],
     pin_limit_reached: bool,
     tr: &Translate,
+    tips: &mut PinTips,
 ) -> bool {
     let pinned = pinned_mics.contains(&row.mic);
     let pin_disabled = !pinned && pin_limit_reached;
     if pinned == row.last_pinned && pin_disabled == row.last_pin_disabled {
         return false;
     }
-    let (icon, tip) = pin_button_spec(pinned, pin_disabled, tr);
+    let (icon, tip) = tips.spec(pinned, pin_disabled, tr);
     row.pin_btn.set_icon(window, icon, theme);
     row.pin_btn.set_disabled(window, pin_disabled, theme);
     window.set_tooltip(row.pin_btn.root(), Some(tip.clone()));
@@ -476,6 +515,7 @@ fn patch_market_row(
     pinned_mics: &[SmolStr],
     pin_limit_reached: bool,
     tr: &Translate,
+    tips: &mut PinTips,
 ) -> bool {
     let is_zh = tr.locale() == Locale::ZhCn;
     let mut mutated = false;
@@ -572,7 +612,7 @@ fn patch_market_row(
         row.last_countdown_key = next_cd_key;
     }
 
-    if patch_row_pin_button(window, theme, row, pinned_mics, pin_limit_reached, tr) {
+    if patch_row_pin_button(window, theme, row, pinned_mics, pin_limit_reached, tr, tips) {
         mutated = true;
     }
 

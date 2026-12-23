@@ -345,32 +345,27 @@ pub struct IndexedTweet {
     pub needs_tr_zh: bool,
 }
 
-fn to_lowercase_smol(s: &str) -> SmolStr {
-    if s.is_empty() {
+fn to_lowercase_smol_reuse(s: &SmolStr) -> SmolStr {
+    let raw = s.as_str();
+    if raw.is_empty() {
         return SmolStr::new_static("");
     }
-    if s.is_ascii() {
-        if !s.bytes().any(|b| b.is_ascii_uppercase()) {
-            return SmolStr::new(s);
+    if raw.is_ascii() {
+        if !raw.bytes().any(|b| b.is_ascii_uppercase()) {
+            return s.clone();
         }
-        if s.len() <= 256 {
+        if raw.len() <= 256 {
             let mut buf = [0u8; 256];
-            for (dst, &b) in buf.iter_mut().zip(s.as_bytes()) {
+            for (dst, &b) in buf.iter_mut().zip(raw.as_bytes()) {
                 *dst = b.to_ascii_lowercase();
             }
-            let lower = std::str::from_utf8(&buf[..s.len()]).unwrap_or(s);
-            return SmolStr::new(lower);
+            if let Ok(lower) = std::str::from_utf8(&buf[..raw.len()]) {
+                return SmolStr::new(lower);
+            }
         }
-        return SmolStr::new(s.to_ascii_lowercase());
+        return SmolStr::new(raw.to_ascii_lowercase());
     }
-    SmolStr::new(s.to_lowercase())
-}
-
-fn to_lowercase_smol_reuse(s: &SmolStr) -> SmolStr {
-    if s.is_ascii() && !s.bytes().any(|b| b.is_ascii_uppercase()) {
-        return s.clone();
-    }
-    to_lowercase_smol(s.as_str())
+    SmolStr::new(raw.to_lowercase())
 }
 
 impl IndexedTweet {
@@ -982,6 +977,68 @@ impl RowHeightTable {
         }
         self.cached_widths.insert(key.width_px);
         self.cache.insert(key, entry);
+    }
+
+    pub fn ensure_exact_prefix(&mut self, args: VisibleMeasureArgs<'_>, shaper: &mut TextShaper) {
+        let VisibleMeasureArgs {
+            rows,
+            posts,
+            range,
+            width,
+            layout_mode,
+            media_display,
+            translations,
+            theme,
+            ..
+        } = args;
+        let end = range.end.min(rows.len());
+        let start = range.start.min(end);
+        if start >= end {
+            return;
+        }
+        let width_px = Self::width_px(width);
+        let has_translations = !translations.is_empty();
+        for row in &rows[start..end] {
+            let Some(tweet) = posts.get(&row.tweet_id) else {
+                continue;
+            };
+            let translation = if has_translations {
+                translations.peek_current(tweet.primary_post_id)
+            } else {
+                None
+            };
+            let trans_rev = translation.map_or(0, |entry| entry.revision);
+            let is_priority = row.match_info.is_priority();
+            let key = RowHeightKey {
+                tweet_id: row.tweet_id,
+                width_px,
+                layout_mode,
+                media_display,
+                trans_rev,
+                is_priority,
+            };
+            if self.cache.get(&key).is_some_and(|c| c.exact) {
+                continue;
+            }
+            let measured = measure_row_height(
+                tweet,
+                width,
+                is_priority,
+                layout_mode,
+                media_display,
+                translation,
+                shaper,
+                theme,
+            );
+            self.insert_cache_entry(
+                key,
+                CachedRowHeight {
+                    height: measured,
+                    exact: true,
+                },
+                posts,
+            );
+        }
     }
 
     pub fn rebuild_heights(
@@ -1774,9 +1831,16 @@ impl XFeedEngine {
                 self.rebuild_visible(filter);
                 outcome.visible_changed = true;
             }
-            for tweet in inserted_tweets {
-                if let Some(match_info) = filter.evaluate_tweet(&tweet, &self.profiles) {
-                    outcome.inserted_ids.push((tweet.outer_post_id, match_info));
+            if !evicted_visible && inserted_tweets.len() == self.all_posts.len() {
+                outcome.inserted_ids.reserve(self.visible_rows.len());
+                for row in &self.visible_rows {
+                    outcome.inserted_ids.push((row.tweet_id, row.match_info));
+                }
+            } else {
+                for tweet in inserted_tweets {
+                    if let Some(match_info) = filter.evaluate_tweet(&tweet, &self.profiles) {
+                        outcome.inserted_ids.push((tweet.outer_post_id, match_info));
+                    }
                 }
             }
             return outcome;
@@ -1803,15 +1867,6 @@ impl XFeedEngine {
 
         if evicted_visible {
             outcome.visible_changed = true;
-        }
-
-        if !is_frozen && !self.visible_rows.is_empty() {
-            let before_len = self.visible_rows.len();
-            self.visible_rows
-                .retain(|row| self.post_ids.contains(&row.tweet_id));
-            if self.visible_rows.len() != before_len {
-                outcome.visible_changed = true;
-            }
         }
 
         outcome
@@ -1902,10 +1957,19 @@ impl XFeedEngine {
             self.post_ids.remove(&evicted.outer_post_id);
             self.posts_by_id.remove(&evicted.outer_post_id);
             decrement_author_counts(&mut self.author_post_counts, &evicted);
-            let before_len = self.visible_rows.len();
-            self.visible_rows
-                .retain(|row| row.tweet_id != evicted.outer_post_id);
-            evicted_from_visible = self.visible_rows.len() != before_len;
+            if self
+                .visible_rows
+                .last()
+                .is_some_and(|row| row.tweet_id == evicted.outer_post_id)
+            {
+                self.visible_rows.pop();
+                evicted_from_visible = true;
+            } else {
+                let before_len = self.visible_rows.len();
+                self.visible_rows
+                    .retain(|row| row.tweet_id != evicted.outer_post_id);
+                evicted_from_visible = self.visible_rows.len() != before_len;
+            }
         }
         self.post_ids.insert(item.outer_post_id);
         self.posts_by_id
@@ -1919,6 +1983,20 @@ impl XFeedEngine {
     }
 
     fn insert_visible_sorted(&mut self, tweet: &IndexedTweet, match_info: TweetMatchInfo) {
+        let row = VisibleRow {
+            tweet_id: tweet.outer_post_id,
+            match_info,
+        };
+        if let Some(first) = self.visible_rows.first()
+            && first.tweet_id != tweet.outer_post_id
+            && self
+                .posts_by_id
+                .get(&first.tweet_id)
+                .is_some_and(|other| compare_tweet_desc(&tweet.raw, &other.raw) == Ordering::Less)
+        {
+            self.visible_rows.insert(0, row);
+            return;
+        }
         if let Some(existing) = self
             .visible_rows
             .iter_mut()
@@ -1932,10 +2010,6 @@ impl XFeedEngine {
                 .get(&row.tweet_id)
                 .is_some_and(|other| compare_tweet_desc(&tweet.raw, &other.raw) == Ordering::Less)
         });
-        let row = VisibleRow {
-            tweet_id: tweet.outer_post_id,
-            match_info,
-        };
         match pos {
             Some(idx) => self.visible_rows.insert(idx, row),
             None => self.visible_rows.push(row),
@@ -1992,6 +2066,50 @@ impl XFeedEngine {
             .retain(|x_user_id, _| self.author_post_counts.contains_key(x_user_id));
         self.pending_profiles.clear();
         self.profiles.len() != prev
+    }
+
+    pub fn for_each_visible_media_request(
+        &self,
+        visible_range: Range<usize>,
+        overscan: usize,
+        layout_mode: FeedLayoutMode,
+        include_post_media: bool,
+        mut f: impl FnMut(&str, MediaTier),
+    ) {
+        let start = visible_range.start.saturating_sub(overscan);
+        let end = visible_range
+            .end
+            .saturating_add(overscan)
+            .min(self.visible_rows.len());
+        if start >= end {
+            return;
+        }
+        for row in &self.visible_rows[start..end] {
+            let Some(tweet) = self.posts_by_id.get(&row.tweet_id) else {
+                continue;
+            };
+            if let Some(author) = self.profiles.get(&tweet.primary_user_id)
+                && !author.avatar_url.is_empty()
+            {
+                f(author.avatar_url.as_str(), MediaTier::Avatar);
+            }
+            if layout_mode == FeedLayoutMode::Card {
+                if let Some(qid) = tweet.quote_user_id
+                    && let Some(q_author) = self.profiles.get(&qid)
+                    && !q_author.avatar_url.is_empty()
+                {
+                    f(q_author.avatar_url.as_str(), MediaTier::Avatar);
+                }
+                if include_post_media {
+                    let (displayed, _) = tweet.raw.displayed();
+                    for media in displayed.media.iter().take(4) {
+                        if !media.preview_url.is_empty() {
+                            f(media.preview_url.as_str(), MediaTier::FeedTile);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn visible_media_requests(

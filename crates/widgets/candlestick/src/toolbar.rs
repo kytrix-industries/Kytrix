@@ -77,14 +77,41 @@ pub fn resolve_base_volume_unit(info: &ListingInfo, lang: &LanguageState) -> Smo
     }
 }
 
+const POW10_F64: [f64; 13] = [
+    1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12,
+];
+
+#[inline]
 fn decimal_to_f64(value: Decimal) -> f64 {
-    f64::try_from(value).unwrap_or(0.0)
+    let scale = value.scale() as usize;
+    let mantissa = value.mantissa();
+    if scale < POW10_F64.len() && mantissa.unsigned_abs() <= (1u128 << 53) {
+        (mantissa as i64 as f64) / POW10_F64[scale]
+    } else {
+        f64::try_from(value).unwrap_or(0.0)
+    }
+}
+
+fn decimal_trimmed_scale(value: Decimal, min_places: usize) -> usize {
+    let mut scale = value.scale() as usize;
+    if scale <= min_places {
+        return min_places;
+    }
+    let abs_m = value.mantissa().unsigned_abs();
+    if abs_m <= u64::MAX as u128 {
+        let mut m = abs_m as u64;
+        while scale > min_places && m.is_multiple_of(10) {
+            m /= 10;
+            scale -= 1;
+        }
+        scale
+    } else {
+        min_places.max(value.normalize().scale() as usize)
+    }
 }
 
 pub fn format_price_decimal(value: Decimal, tick_decimals: usize) -> SmolStr {
-    let places = tick_decimals
-        .max(value.normalize().scale() as usize)
-        .clamp(0, 8);
+    let places = decimal_trimmed_scale(value, tick_decimals).clamp(0, 8);
     format_price(decimal_to_f64(value), places)
 }
 
@@ -94,20 +121,19 @@ pub fn format_change_and_percent(
     tick_decimals: usize,
 ) -> (TickerDirection, SmolStr, SmolStr) {
     let diff = last - open;
-    let (direction, delta_f64, diff_places) = match last.cmp(&open) {
+    let (direction, delta_f64, change_decimals) = match last.cmp(&open) {
         Ordering::Greater => (
             TickerDirection::Up,
             decimal_to_f64(diff),
-            diff.normalize().scale() as usize,
+            decimal_trimmed_scale(diff, tick_decimals).clamp(0, 8),
         ),
         Ordering::Less => (
             TickerDirection::Down,
             decimal_to_f64(diff),
-            diff.normalize().scale() as usize,
+            decimal_trimmed_scale(diff, tick_decimals).clamp(0, 8),
         ),
-        Ordering::Equal => (TickerDirection::Flat, 0.0, 0),
+        Ordering::Equal => (TickerDirection::Flat, 0.0, tick_decimals.clamp(0, 8)),
     };
-    let change_decimals = tick_decimals.max(diff_places).clamp(0, 8);
     let change = format_signed_delta(delta_f64, change_decimals);
     let percent = if open.is_zero() {
         SmolStr::new_static("--")
@@ -129,35 +155,72 @@ pub fn format_compact_quantity(value: Decimal) -> SmolStr {
 }
 
 pub fn format_full_decimal_grouped(value: Decimal, max_decimals: u32) -> SmolStr {
-    let rounded = value.round_dp(max_decimals).normalize();
+    let rounded = if value.scale() > max_decimals {
+        value.round_dp(max_decimals)
+    } else {
+        value
+    };
     let negative = rounded.is_sign_negative() && !rounded.is_zero();
-    let scale = rounded.scale() as usize;
-    let mut mantissa = rounded.mantissa().unsigned_abs();
+    let mut scale = rounded.scale() as usize;
+    let abs_m = rounded.mantissa().unsigned_abs();
     let mut buf = [0u8; 64];
     let mut pos = buf.len();
 
-    if scale > 0 {
-        for _ in 0..scale {
+    if abs_m <= u64::MAX as u128 {
+        let mut mantissa = abs_m as u64;
+        while scale > 0 && mantissa.is_multiple_of(10) {
+            mantissa /= 10;
+            scale -= 1;
+        }
+        if scale > 0 {
+            for _ in 0..scale {
+                pos -= 1;
+                buf[pos] = b'0' + (mantissa % 10) as u8;
+                mantissa /= 10;
+            }
+            pos -= 1;
+            buf[pos] = b'.';
+        }
+        let mut int_digits = 0usize;
+        loop {
+            if int_digits > 0 && int_digits.is_multiple_of(3) {
+                pos -= 1;
+                buf[pos] = b',';
+            }
             pos -= 1;
             buf[pos] = b'0' + (mantissa % 10) as u8;
             mantissa /= 10;
+            int_digits += 1;
+            if mantissa == 0 {
+                break;
+            }
         }
-        pos -= 1;
-        buf[pos] = b'.';
-    }
-
-    let mut int_digits = 0usize;
-    loop {
-        if int_digits > 0 && int_digits.is_multiple_of(3) {
+    } else {
+        let normalized = rounded.normalize();
+        let norm_scale = normalized.scale() as usize;
+        let mut mantissa = normalized.mantissa().unsigned_abs();
+        if norm_scale > 0 {
+            for _ in 0..norm_scale {
+                pos -= 1;
+                buf[pos] = b'0' + (mantissa % 10) as u8;
+                mantissa /= 10;
+            }
             pos -= 1;
-            buf[pos] = b',';
+            buf[pos] = b'.';
         }
-        pos -= 1;
-        buf[pos] = b'0' + (mantissa % 10) as u8;
-        mantissa /= 10;
-        int_digits += 1;
-        if mantissa == 0 {
-            break;
+        let mut int_digits = 0usize;
+        loop {
+            if int_digits > 0 && int_digits.is_multiple_of(3) {
+                pos -= 1;
+                buf[pos] = b',';
+            }
+            pos -= 1;
+            buf[pos] = b'0' + (mantissa % 10) as u8;
+            mantissa /= 10;
+            int_digits += 1;
+            if mantissa == 0 {
+                break;
+            }
         }
     }
 
@@ -332,25 +395,54 @@ pub fn build_item_tooltip(
                 + 1
                 + labels.change_percent_prefix.len()
                 + pct_str.len();
-            let mut text = String::with_capacity(cap);
             let mut spans = Vec::with_capacity(3);
+            let text = if cap <= 256 {
+                let mut buf = [0u8; 256];
+                let mut len = 0usize;
+                fn push_bytes(buf: &mut [u8], len: &mut usize, s: &str) {
+                    let bytes = s.as_bytes();
+                    buf[*len..*len + bytes.len()].copy_from_slice(bytes);
+                    *len += bytes.len();
+                }
+                push_bytes(&mut buf, &mut len, &labels.last_price_prefix);
+                let p_start = len;
+                push_bytes(&mut buf, &mut len, &price_str);
+                spans.push(color_span(p_start, len, price_color));
+                buf[len] = b'\n';
+                len += 1;
 
-            text.push_str(&labels.last_price_prefix);
-            let p_start = text.len();
-            text.push_str(&price_str);
-            spans.push(color_span(p_start, text.len(), price_color));
-            text.push('\n');
+                push_bytes(&mut buf, &mut len, &labels.change_prefix);
+                let c_start = len;
+                push_bytes(&mut buf, &mut len, &change_str);
+                spans.push(color_span(c_start, len, change_color));
+                buf[len] = b'\n';
+                len += 1;
 
-            text.push_str(&labels.change_prefix);
-            let c_start = text.len();
-            text.push_str(&change_str);
-            spans.push(color_span(c_start, text.len(), change_color));
-            text.push('\n');
+                push_bytes(&mut buf, &mut len, &labels.change_percent_prefix);
+                let r_start = len;
+                push_bytes(&mut buf, &mut len, &pct_str);
+                spans.push(color_span(r_start, len, pct_color));
+                SmolStr::new(std::str::from_utf8(&buf[..len]).expect("valid utf8 tooltip"))
+            } else {
+                let mut text = String::with_capacity(cap);
+                text.push_str(&labels.last_price_prefix);
+                let p_start = text.len();
+                text.push_str(&price_str);
+                spans.push(color_span(p_start, text.len(), price_color));
+                text.push('\n');
 
-            text.push_str(&labels.change_percent_prefix);
-            let r_start = text.len();
-            text.push_str(&pct_str);
-            spans.push(color_span(r_start, text.len(), pct_color));
+                text.push_str(&labels.change_prefix);
+                let c_start = text.len();
+                text.push_str(&change_str);
+                spans.push(color_span(c_start, text.len(), change_color));
+                text.push('\n');
+
+                text.push_str(&labels.change_percent_prefix);
+                let r_start = text.len();
+                text.push_str(&pct_str);
+                spans.push(color_span(r_start, text.len(), pct_color));
+                SmolStr::from(text)
+            };
 
             Some(TooltipContent::rich(text, spans).with_tabular_nums(true))
         }

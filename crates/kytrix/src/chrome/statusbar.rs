@@ -353,30 +353,58 @@ impl StatusBar {
         runtime.spawn(async move {
             let mut cal_open = true;
             let mut pin_open = true;
+            let mut bg_pin_stale = false;
+            let mut timer_armed = false;
+            let mut timer_open_mode = false;
+            let mut timer_target_ts = i64::MAX;
+            let sleep = tokio::time::sleep(Duration::from_secs(3600));
+            tokio::pin!(sleep);
             loop {
                 let is_open = sess_open.load(Ordering::Relaxed);
-                let sleep_duration = if is_open {
-                    let now = sess_clock();
-                    let subsec_ns = now.subsec_nanosecond().clamp(0, 999_999_999) as u64;
-                    let remain_ns = 1_000_000_000u64.saturating_sub(subsec_ns).max(10_000_000);
-                    Some(Duration::from_nanos(remain_ns))
+                if is_open {
+                    if !timer_armed || !timer_open_mode {
+                        let now = sess_clock();
+                        let subsec_ns = now.subsec_nanosecond().clamp(0, 999_999_999) as u64;
+                        let remain_ns = 1_000_000_000u64.saturating_sub(subsec_ns).max(10_000_000);
+                        sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + Duration::from_nanos(remain_ns));
+                        timer_armed = true;
+                        timer_open_mode = true;
+                    }
                 } else {
                     let next_ts = bg_next_ts.load(Ordering::Relaxed);
                     if next_ts == i64::MAX {
-                        None
-                    } else {
+                        timer_armed = false;
+                        timer_open_mode = false;
+                        timer_target_ts = i64::MAX;
+                    } else if !timer_armed || timer_open_mode || timer_target_ts != next_ts {
                         let now_sec = sess_clock().as_second();
                         let delta_s = next_ts.saturating_sub(now_sec).clamp(1, 3600) as u64;
-                        Some(Duration::from_secs(delta_s))
+                        sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + Duration::from_secs(delta_s));
+                        timer_armed = true;
+                        timer_open_mode = false;
+                        timer_target_ts = next_ts;
                     }
-                };
+                }
 
                 tokio::select! {
                     () = sess_cancel.cancelled() => break,
-                    () = sess_notify.notified() => {}
+                    () = sess_notify.notified() => {
+                        if bg_pin_stale && !sess_open.load(Ordering::Relaxed) {
+                            bg_pin = pin_rx.borrow_and_update().clone();
+                            bg_pin_stale = false;
+                        }
+                    }
                     res = cal_rx.changed(), if cal_open => {
                         if res.is_ok() {
                             bg_cal = cal_rx.borrow_and_update().clone();
+                            if bg_pin_stale {
+                                bg_pin = pin_rx.borrow_and_update().clone();
+                                bg_pin_stale = false;
+                            }
                             let now = sess_clock();
                             let next_ts = bg_cal
                                 .calendar
@@ -390,24 +418,29 @@ impl StatusBar {
                     }
                     res = pin_rx.changed(), if pin_open => {
                         if res.is_ok() {
-                            bg_pin = pin_rx.borrow_and_update().clone();
-                            let now = sess_clock();
-                            let next_ts = bg_cal
-                                .calendar
-                                .evaluate_pinned_into(&bg_pin.mics, now, &mut bg_scratch)
-                                .unwrap_or(i64::MAX);
-                            bg_next_ts.store(next_ts, Ordering::Relaxed);
+                            if sess_open.load(Ordering::Relaxed) {
+                                bg_pin_stale = true;
+                            } else {
+                                bg_pin = pin_rx.borrow_and_update().clone();
+                                bg_pin_stale = false;
+                                let now = sess_clock();
+                                let next_ts = bg_cal
+                                    .calendar
+                                    .evaluate_pinned_into(&bg_pin.mics, now, &mut bg_scratch)
+                                    .unwrap_or(i64::MAX);
+                                bg_next_ts.store(next_ts, Ordering::Relaxed);
+                            }
                             sess_disp.wake();
                         } else {
                             pin_open = false;
                         }
                     }
-                    () = async {
-                        match sleep_duration {
-                            Some(dur) => tokio::time::sleep(dur).await,
-                            None => std::future::pending::<()>().await,
+                    () = &mut sleep, if timer_armed => {
+                        timer_armed = false;
+                        if bg_pin_stale {
+                            bg_pin = pin_rx.borrow_and_update().clone();
+                            bg_pin_stale = false;
                         }
-                    } => {
                         let now = sess_clock();
                         let now_sec = now.as_second();
                         if now_sec == last_bg_sec {
@@ -443,7 +476,7 @@ impl StatusBar {
         let mut bg_venue_states = v_rx.borrow_and_update().clone();
         let init_ws = m_rx.borrow_and_update().clone();
         let mut last_bg_venues = aggregate_bar_venues(bg_venue_states.as_ref(), init_ws.as_ref());
-        let mut stale_while_compact = false;
+        let mut bg_venues_stale = false;
         let _ = k_rx.borrow_and_update();
         let _ = n_rx.borrow_and_update();
         runtime.spawn(async move {
@@ -457,26 +490,24 @@ impl StatusBar {
                     res = m_rx.changed(), if market_open => {
                         if res.is_ok() {
                             dirty_flag.store(true, Ordering::Release);
-                            let ws = m_rx.borrow_and_update().clone();
                             if conn_open.load(Ordering::Relaxed) {
-                                last_bg_venues = aggregate_bar_venues(
-                                    bg_venue_states.as_ref(),
-                                    ws.as_ref(),
-                                );
-                                stale_while_compact = false;
+                                bg_venues_stale = true;
                                 dispatcher.wake();
-                            } else if !compact_flag.load(Ordering::Relaxed) {
-                                let next_venues = aggregate_bar_venues(
-                                    bg_venue_states.as_ref(),
-                                    ws.as_ref(),
-                                );
-                                if stale_while_compact || next_venues != last_bg_venues {
+                            } else if compact_flag.load(Ordering::Relaxed) {
+                                bg_venues_stale = true;
+                            } else {
+                                let next_venues = {
+                                    let ws = m_rx.borrow_and_update();
+                                    aggregate_bar_venues(
+                                        bg_venue_states.as_ref(),
+                                        ws.as_ref(),
+                                    )
+                                };
+                                if bg_venues_stale || next_venues != last_bg_venues {
                                     last_bg_venues = next_venues;
-                                    stale_while_compact = false;
+                                    bg_venues_stale = false;
                                     dispatcher.wake();
                                 }
-                            } else {
-                                stale_while_compact = true;
                             }
                         } else {
                             market_open = false;
@@ -484,7 +515,6 @@ impl StatusBar {
                     }
                     res = k_rx.changed(), if kytrix_open => {
                         if res.is_ok() {
-                            let _ = k_rx.borrow_and_update();
                             dirty_flag.store(true, Ordering::Release);
                             if conn_open.load(Ordering::Relaxed) {
                                 dispatcher.wake();
@@ -496,9 +526,12 @@ impl StatusBar {
                     res = v_rx.changed(), if venue_open => {
                         if res.is_ok() {
                             bg_venue_states = v_rx.borrow_and_update().clone();
-                            let ws = m_rx.borrow().clone();
-                            last_bg_venues =
-                                aggregate_bar_venues(bg_venue_states.as_ref(), ws.as_ref());
+                            let next_venues = {
+                                let ws = m_rx.borrow();
+                                aggregate_bar_venues(bg_venue_states.as_ref(), ws.as_ref())
+                            };
+                            last_bg_venues = next_venues;
+                            bg_venues_stale = false;
                             dirty_flag.store(true, Ordering::Release);
                             dispatcher.wake();
                         } else {
@@ -507,7 +540,6 @@ impl StatusBar {
                     }
                     res = n_rx.changed(), if network_open => {
                         if res.is_ok() {
-                            let _ = n_rx.borrow_and_update();
                             dirty_flag.store(true, Ordering::Release);
                             if conn_open.load(Ordering::Relaxed) {
                                 dispatcher.wake();
@@ -634,16 +666,16 @@ impl StatusBar {
 
         let current_popover = self.active_popover.get();
         let sessions_open = current_popover == ActivePopover::Sessions;
-        let prev_sessions_open = self
-            .sessions_popover_flag
-            .swap(sessions_open, Ordering::Relaxed);
-        if prev_sessions_open != sessions_open {
+        if self.sessions_popover_flag.load(Ordering::Relaxed) != sessions_open {
+            self.sessions_popover_flag
+                .store(sessions_open, Ordering::Relaxed);
             self.sessions_notify.notify_one();
         }
-        self.connections_popover_flag.store(
-            current_popover == ActivePopover::Connections,
-            Ordering::Relaxed,
-        );
+        let connections_open = current_popover == ActivePopover::Connections;
+        if self.connections_popover_flag.load(Ordering::Relaxed) != connections_open {
+            self.connections_popover_flag
+                .store(connections_open, Ordering::Relaxed);
+        }
 
         let now = (self.clock)();
         let now_sec = now.as_second();
@@ -727,13 +759,13 @@ impl StatusBar {
             pinned_key,
         };
 
-        let can_patch_in_place = left_alive
+        let can_patch_same_items = left_alive
             && self
                 .left_nodes
                 .as_ref()
                 .is_some_and(|n| n.structure == structure);
 
-        if can_patch_in_place {
+        if can_patch_same_items {
             let mut mutated = false;
             let left_slot = self.left_slot;
             let nodes = self.left_nodes.as_mut().expect("alive left slot nodes");
@@ -766,6 +798,64 @@ impl StatusBar {
             }
 
             return mutated;
+        }
+
+        let can_patch_pinned_delta = left_alive
+            && !self.pinned_scratch.is_empty()
+            && self.left_nodes.as_ref().is_some_and(|n| {
+                !n.items.is_empty()
+                    && n.structure.theme == structure.theme
+                    && n.structure.locale == structure.locale
+                    && n.structure.calendar_gen == structure.calendar_gen
+            });
+
+        if can_patch_pinned_delta {
+            let left_slot = self.left_slot;
+            let nodes = self.left_nodes.as_mut().expect("alive left slot nodes");
+            if open != nodes.last_open {
+                apply_slot_button_visual(window, left_slot, theme, open);
+                nodes.last_open = open;
+            }
+            while nodes.items.len() > self.pinned_scratch.len() {
+                if let Some(item) = nodes.items.pop() {
+                    window.remove_node(item.item_node);
+                }
+                if let Some(div) = nodes.dividers.pop() {
+                    window.remove_node(div);
+                }
+            }
+            for (eval, item) in self.pinned_scratch.iter().zip(nodes.items.iter_mut()) {
+                if item.mic != eval.mic {
+                    let _ = window.set_text(item.mic_node, eval.mic.clone());
+                    item.mic = eval.mic.clone();
+                }
+                if eval.status != item.last_status {
+                    let status_color = session_status_color(eval.status, theme);
+                    let _ = window.set_text(item.status_node, tr.text(eval.status.i18n_key()));
+                    window.set_text_color(item.status_node, status_color);
+                    item.last_status = eval.status;
+                }
+            }
+            if nodes.items.len() < self.pinned_scratch.len() {
+                let mut ctx = UiContext::new(window, Arc::clone(theme));
+                for eval in &self.pinned_scratch[nodes.items.len()..] {
+                    let div = ctx.mount_box(
+                        left_slot,
+                        LayoutStyle::default()
+                            .width(px(1.0))
+                            .height(px(10.0))
+                            .flex_shrink(0.0),
+                        VisualStyle::default().with_background(theme.palette.divider),
+                    );
+                    ctx.window.set_pointer_transparent(div, true);
+                    nodes.dividers.push(div);
+                    nodes.items.push(mount_pinned_market_item(
+                        &mut ctx, left_slot, theme, eval, tr,
+                    ));
+                }
+            }
+            nodes.structure = structure;
+            return true;
         }
 
         apply_slot_button_visual(window, self.left_slot, theme, open);
@@ -1353,7 +1443,21 @@ fn apply_slot_button_visual(window: &mut Window, slot_btn: NodeId, theme: &Arc<T
 
 fn format_chip_rtt(max_rtt_ms: Option<u32>) -> SmolStr {
     match max_rtt_ms {
-        Some(ms) => format_smolstr!("{ms}ms"),
+        Some(mut ms) => {
+            let mut buf = [0u8; 16];
+            let mut pos = buf.len() - 2;
+            buf[pos] = b'm';
+            buf[pos + 1] = b's';
+            loop {
+                pos -= 1;
+                buf[pos] = b'0' + (ms % 10) as u8;
+                ms /= 10;
+                if ms == 0 {
+                    break;
+                }
+            }
+            SmolStr::new(std::str::from_utf8(&buf[pos..]).expect("ascii rtt"))
+        }
         None => SmolStr::new_static("..."),
     }
 }
