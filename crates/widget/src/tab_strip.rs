@@ -5,7 +5,6 @@ use smol_str::SmolStr;
 use ui::{
     animation::{Easing, PropertyKind, RepeatMode},
     app::{LocalLayer, Window},
-    chart::{ChartContent, ChartLayer, DiscInstance},
     color::Color,
     controls::{
         button::{Button, ButtonHandle, ButtonStyle, ButtonTintColors, button_tint_state_style},
@@ -164,16 +163,12 @@ struct StripRuntimeState {
     pane_id: PaneId,
     strip_root: NodeId,
     scroll_box: NodeId,
-    tabs_row: NodeId,
     reorder_indicator: NodeId,
     detach_sink: DetachDragSink,
     config: PaneTabStripConfig,
     tabs: Vec<CachedTabMeta>,
     events: Vec<TabStripEvent>,
     drag: Option<StripDragState>,
-    strip_width: Option<f32>,
-    show_add_button: bool,
-    spacing_xs: f32,
 }
 
 impl StripRuntimeState {
@@ -250,8 +245,11 @@ impl PaneTabStrip {
 
         let mut tabs_row_layout = underline_tab_container_layout(&ctx.theme, ControlSize::Xs, true)
             .flex_shrink(1.0)
-            .min_width(px(0.0));
-        tabs_row_layout.taffy.size.width = LayoutStyle::default().taffy.size.width;
+            .min_width(px(0.0))
+            .max_size(px(TAB_MAX_WIDTH_PX), px(0.0));
+        let default_taffy = LayoutStyle::default().taffy;
+        tabs_row_layout.taffy.size.width = default_taffy.size.width;
+        tabs_row_layout.taffy.max_size.height = default_taffy.max_size.height;
         let tabs_row = ctx.mount_box(scroll_box, tabs_row_layout, VisualStyle::default());
         ctx.set_a11y(
             tabs_row,
@@ -286,45 +284,13 @@ impl PaneTabStrip {
             pane_id,
             strip_root,
             scroll_box,
-            tabs_row,
             reorder_indicator,
             detach_sink,
             config: config.clone(),
             tabs: Vec::new(),
             events: Vec::new(),
             drag: None,
-            strip_width: None,
-            show_add_button: config.show_add_button,
-            spacing_xs: ctx.theme.spacing.xs.0,
         }));
-
-        let rt_layout = Rc::clone(&runtime);
-        ctx.window.on_layout_change(strip_root, move |geom, win| {
-            let w = geom.local_rect.size.width.0;
-            let (tabs_row, strip_width, show_add_button, spacing_xs, pills) = {
-                let mut st = rt_layout.borrow_mut();
-                if st.strip_width.is_some_and(|prev| (prev - w).abs() < 0.01) {
-                    return;
-                }
-                st.strip_width = Some(w);
-                let pills: Vec<NodeId> = st.tabs.iter().map(|t| t.pill).collect();
-                (
-                    st.tabs_row,
-                    st.strip_width,
-                    st.show_add_button,
-                    st.spacing_xs,
-                    pills,
-                )
-            };
-            apply_responsive_tab_widths(
-                win,
-                tabs_row,
-                &pills,
-                strip_width,
-                show_add_button,
-                spacing_xs,
-            );
-        });
 
         let rt_add = Rc::clone(&runtime);
         let add_btn = make_add_button_spec(&config).mount_with(ctx, strip_root, move || {
@@ -453,7 +419,6 @@ impl PaneTabStrip {
         force_theme: bool,
     ) {
         let config_changed = &self.last_config != config;
-        let show_add_changed = config.show_add_button != self.last_config.show_add_button;
         if config_changed || force_theme {
             self.sync_add_button(ctx, config);
             self.last_config = config.clone();
@@ -505,8 +470,6 @@ impl PaneTabStrip {
             if any_meta_changed {
                 let mut rt = self.runtime.borrow_mut();
                 rt.config = config.clone();
-                rt.show_add_button = config.show_add_button;
-                rt.spacing_xs = ctx.theme.spacing.xs.0;
                 if rt.tabs.len() == self.slots.len() {
                     for (meta, slot) in rt.tabs.iter_mut().zip(self.slots.iter()) {
                         meta.closable = slot.cached.closable;
@@ -525,22 +488,8 @@ impl PaneTabStrip {
                         .collect();
                 }
             }
-            if show_add_changed || force_theme {
-                let (strip_width, show_add_button, spacing_xs, pills) = {
-                    let mut rt = self.runtime.borrow_mut();
-                    rt.show_add_button = config.show_add_button;
-                    rt.spacing_xs = ctx.theme.spacing.xs.0;
-                    let pills: Vec<NodeId> = self.slots.iter().map(|s| s.pill).collect();
-                    (rt.strip_width, rt.show_add_button, rt.spacing_xs, pills)
-                };
-                apply_responsive_tab_widths(
-                    ctx.window,
-                    self.tabs_row,
-                    &pills,
-                    strip_width,
-                    show_add_button,
-                    spacing_xs,
-                );
+            if force_theme {
+                apply_tab_width_constraints(ctx.window, self.tabs_row, &self.slots);
             }
             return;
         }
@@ -574,11 +523,9 @@ impl PaneTabStrip {
         }
 
         self.slots = next_slots;
-        let (strip_width, show_add_button, spacing_xs, pills) = {
+        {
             let mut rt = self.runtime.borrow_mut();
             rt.config = config.clone();
-            rt.show_add_button = config.show_add_button;
-            rt.spacing_xs = ctx.theme.spacing.xs.0;
             rt.tabs.clear();
             rt.tabs.extend(self.slots.iter().map(|s| CachedTabMeta {
                 id: s.id.clone(),
@@ -586,17 +533,8 @@ impl PaneTabStrip {
                 closable: s.cached.closable,
                 preview: s.cached.to_detach_preview(),
             }));
-            let pills: Vec<NodeId> = self.slots.iter().map(|s| s.pill).collect();
-            (rt.strip_width, rt.show_add_button, rt.spacing_xs, pills)
-        };
-        apply_responsive_tab_widths(
-            ctx.window,
-            self.tabs_row,
-            &pills,
-            strip_width,
-            show_add_button,
-            spacing_xs,
-        );
+        }
+        apply_tab_width_constraints(ctx.window, self.tabs_row, &self.slots);
     }
 
     fn sync_add_button(&mut self, ctx: &mut UiContext<'_>, config: &PaneTabStripConfig) {
@@ -622,40 +560,16 @@ impl PaneTabStrip {
     }
 }
 
-fn apply_responsive_tab_widths(
-    window: &mut Window,
-    tabs_row: NodeId,
-    pills: &[NodeId],
-    strip_width: Option<f32>,
-    show_add_button: bool,
-    spacing_xs: f32,
-) {
-    let avail_w = strip_width
-        .filter(|w| w.is_finite() && *w > 0.0)
-        .map(|strip_w| {
-            let add_reserved = if show_add_button {
-                ControlSize::Xs.height().0 + spacing_xs
-            } else {
-                0.0
-            };
-            (strip_w - add_reserved).max(0.0)
-        });
-
+fn apply_tab_width_constraints(window: &mut Window, tabs_row: NodeId, slots: &[TabSlotDom]) {
+    let is_single = slots.len() <= 1;
     let default_taffy = LayoutStyle::default().taffy;
     if let Some(current_row) = window.layout_style(tabs_row) {
         let mut next_row = current_row.clone().flex_shrink(1.0);
-        if pills.len() <= 1 {
-            next_row = next_row.min_width(px(0.0));
-            next_row.taffy.max_size.width = match avail_w {
-                Some(aw) => {
-                    LayoutStyle::default()
-                        .max_size(px(aw), px(0.0))
-                        .taffy
-                        .max_size
-                        .width
-                }
-                None => default_taffy.max_size.width,
-            };
+        if is_single {
+            next_row = next_row
+                .min_width(px(0.0))
+                .max_size(px(TAB_MAX_WIDTH_PX), px(0.0));
+            next_row.taffy.max_size.height = default_taffy.max_size.height;
         } else {
             next_row.taffy.min_size.width = default_taffy.min_size.width;
             next_row.taffy.max_size.width = default_taffy.max_size.width;
@@ -665,22 +579,14 @@ fn apply_responsive_tab_widths(
         }
     }
 
-    let is_single = pills.len() <= 1;
     let pill_min = if is_single {
         0.0
     } else {
-        match avail_w {
-            Some(aw) if aw > 0.0 => MULTI_TAB_MIN_WIDTH_PX.min(aw),
-            _ => MULTI_TAB_MIN_WIDTH_PX,
-        }
-    };
-    let pill_max = if is_single {
-        avail_w.map_or(TAB_MAX_WIDTH_PX, |aw| aw.min(TAB_MAX_WIDTH_PX))
-    } else {
-        TAB_MAX_WIDTH_PX
+        MULTI_TAB_MIN_WIDTH_PX
     };
 
-    for &pill in pills {
+    for slot in slots {
+        let pill = slot.pill;
         let Some(current_pill) = window.layout_style(pill) else {
             continue;
         };
@@ -688,7 +594,7 @@ fn apply_responsive_tab_widths(
             .clone()
             .flex_shrink(1.0)
             .min_width(px(pill_min))
-            .max_size(px(pill_max), px(0.0));
+            .max_size(px(TAB_MAX_WIDTH_PX), px(0.0));
         next_pill.taffy.max_size.height = default_taffy.max_size.height;
         if next_pill != current_pill {
             let _ = window.set_layout_style(pill, next_pill);
@@ -745,14 +651,10 @@ fn leading_icon_layout(visible: bool) -> LayoutStyle {
     }
 }
 
-fn make_dot_chart(accent: Color) -> ChartContent {
-    let mut chart = ChartContent::default();
-    chart.layers.push(ChartLayer::Discs(vec![DiscInstance::new(
-        LogicalPoint::new(px(2.5), px(2.5)),
-        2.0,
-        accent,
-    )]));
-    chart
+fn dot_visual(theme: &Theme) -> VisualStyle {
+    VisualStyle::default()
+        .with_background(theme.palette.accent)
+        .with_radius(theme.radius.pill)
 }
 
 fn mount_tab_slot(
@@ -791,11 +693,7 @@ fn mount_tab_slot(
     ctx.window.set_pointer_transparent(row, true);
 
     let (dot, dot_visible) = if item.show_dot {
-        let node = ctx.mount_chart(
-            row,
-            make_dot_chart(ctx.theme.palette.accent),
-            dot_layout(true),
-        );
+        let node = ctx.mount_box(row, dot_layout(true), dot_visual(&ctx.theme));
         ctx.window.set_pointer_transparent(node, true);
         (Some(node), true)
     } else {
@@ -1021,15 +919,10 @@ fn update_tab_slot_in_place(
                 slot.dot_visible = true;
             }
             if force_theme {
-                ctx.window
-                    .set_chart(dot_node, make_dot_chart(ctx.theme.palette.accent));
+                ctx.set_visual_style(dot_node, dot_visual(&ctx.theme));
             }
         } else {
-            let dot_node = ctx.mount_chart(
-                slot.row,
-                make_dot_chart(ctx.theme.palette.accent),
-                dot_layout(true),
-            );
+            let dot_node = ctx.mount_box(slot.row, dot_layout(true), dot_visual(&ctx.theme));
             ctx.window.set_pointer_transparent(dot_node, true);
             slot.dot = Some(dot_node);
             slot.dot_visible = true;

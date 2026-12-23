@@ -1,10 +1,9 @@
 use smol_str::SmolStr;
 use ui::{
-    animation::{AnalyticSpring, Easing, PropertyKind, RepeatMode, SpringConfig, TransitionCurve},
+    animation::{Easing, PropertyKind, RepeatMode, SpringConfig, TransitionCurve},
     app::{LocalLayer, Window},
-    chart::{ChartContent, ChartLayer, DiscInstance},
     kit::{context::UiContext, icon::Icon},
-    math::{CornerRadii, LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, px},
+    math::{CornerRadii, LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, clamp_f32, px},
     style::{Clip, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
     theme::{IconSize, TextRole, blend_over},
     tree::NodeId,
@@ -42,6 +41,13 @@ pub fn settle_flight_spring() -> SpringConfig {
     let mut cfg = SpringConfig::critical(680.0, 1.0);
     cfg.rest_displacement = 0.35;
     cfg.rest_velocity = 4.0;
+    cfg
+}
+
+pub fn settle_scale_spring() -> SpringConfig {
+    let mut cfg = SpringConfig::critical(680.0, 1.0);
+    cfg.rest_displacement = 0.005;
+    cfg.rest_velocity = 0.08;
     cfg
 }
 
@@ -781,6 +787,7 @@ impl FloatingDragOverlay {
         local_rect: LogicalRect,
         init_translate: LogicalPoint,
     ) {
+        ctx.window.cancel_node_animations(self.pane_host);
         self.mode = FloatingMode::Pane;
         self.base_local_rect = local_rect;
         self.detach_preview = None;
@@ -910,21 +917,16 @@ impl FloatingDragOverlay {
         );
         ctx.window.set_pointer_transparent(pill, true);
         if preview.show_dot {
-            let mut dot_chart = ChartContent::default();
-            dot_chart
-                .layers
-                .push(ChartLayer::Discs(vec![DiscInstance::new(
-                    LogicalPoint::new(px(2.5), px(2.5)),
-                    2.0,
-                    p.accent,
-                )]));
-            ctx.mount_chart(
+            let dot = ctx.mount_box(
                 pill,
-                dot_chart,
                 LayoutStyle::default()
                     .size(px(5.0), px(5.0))
                     .flex_shrink(0.0),
+                VisualStyle::default()
+                    .with_background(p.accent)
+                    .with_radius(ctx.theme.radius.pill),
             );
+            ctx.window.set_pointer_transparent(dot, true);
         }
         if let Some(icon_name) = preview.leading_icon {
             let icon = Icon::new(icon_name)
@@ -997,12 +999,65 @@ impl FloatingDragOverlay {
         );
     }
 
-    pub fn start_pane_opacity_to_solid(&self, window: &mut Window) {
-        let snap = window.node_motion(self.pane_host);
+    pub fn start_pane_gpu_rect_flight(
+        &self,
+        window: &mut Window,
+        from_local: LogicalRect,
+        to_local: LogicalRect,
+    ) {
+        let cur_op = window
+            .node_motion(self.pane_host)
+            .opacity
+            .unwrap_or(FLOATING_PANE_OPACITY);
+        window.cancel_node_animations(self.pane_host);
+        let tw = to_local.size.width.value().max(1.0);
+        let th = to_local.size.height.value().max(1.0);
+        let fw = from_local.size.width.value().max(1.0);
+        let fh = from_local.size.height.value().max(1.0);
+        let start_sx = clamp_f32(fw / tw, 0.05, 20.0);
+        let start_sy = clamp_f32(fh / th, 0.05, 20.0);
+        let start_tx =
+            (from_local.origin.x.value() + fw * 0.5) - (to_local.origin.x.value() + tw * 0.5);
+        let start_ty =
+            (from_local.origin.y.value() + fh * 0.5) - (to_local.origin.y.value() + th * 0.5);
+        let pos_curve = TransitionCurve::Spring(settle_flight_spring());
+        let scale_curve = TransitionCurve::Spring(settle_scale_spring());
+        window.animate_scalar(
+            Some(self.pane_host),
+            PropertyKind::TranslateX,
+            start_tx,
+            0.0,
+            pos_curve,
+            0.0,
+        );
+        window.animate_scalar(
+            Some(self.pane_host),
+            PropertyKind::TranslateY,
+            start_ty,
+            0.0,
+            pos_curve,
+            0.0,
+        );
+        window.animate_scalar(
+            Some(self.pane_host),
+            PropertyKind::ScaleX,
+            start_sx,
+            1.0,
+            scale_curve,
+            0.0,
+        );
+        window.animate_scalar(
+            Some(self.pane_host),
+            PropertyKind::ScaleY,
+            start_sy,
+            1.0,
+            scale_curve,
+            0.0,
+        );
         window.animate_scalar(
             Some(self.pane_host),
             PropertyKind::Opacity,
-            snap.opacity.unwrap_or(FLOATING_PANE_OPACITY),
+            cur_op,
             1.0,
             TransitionCurve::Timed {
                 duration_s: FLOATING_SETTLE_FADE_S,
@@ -1052,7 +1107,8 @@ impl FloatingDragOverlay {
             FloatingMode::Tab => self.tab_host,
             FloatingMode::None => return None,
         };
-        let tr = window.node_motion(host).translate;
+        let snap = window.node_motion(host);
+        let tr = snap.translate;
         let size = match self.mode {
             FloatingMode::Pane => self.base_local_rect.size,
             FloatingMode::Tab => window
@@ -1060,11 +1116,17 @@ impl FloatingDragOverlay {
                 .map_or(self.base_local_rect.size, |g| g.world_rect.size),
             FloatingMode::None => return None,
         };
+        let bw = size.width.value();
+        let bh = size.height.value();
+        let w = bw * snap.scale.x;
+        let h = bh * snap.scale.y;
+        let cx = self.base_local_rect.origin.x.value() + bw * 0.5 + tr.x;
+        let cy = self.base_local_rect.origin.y.value() + bh * 0.5 + tr.y;
         Some(LogicalRect::new(
-            px(self.base_local_rect.origin.x.value() + tr.x),
-            px(self.base_local_rect.origin.y.value() + tr.y),
-            size.width,
-            size.height,
+            px(cx - w * 0.5),
+            px(cy - h * 0.5),
+            px(w),
+            px(h),
         ))
     }
 
@@ -1100,106 +1162,5 @@ impl FloatingDragOverlay {
         self.mode = FloatingMode::None;
         self.base_local_rect = LogicalRect::ZERO;
         self.detach_preview = None;
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct PaneRectMorph {
-    start_s: f64,
-    sx: AnalyticSpring,
-    sy: AnalyticSpring,
-    sw: AnalyticSpring,
-    sh: AnalyticSpring,
-    target: LogicalRect,
-    finished: bool,
-}
-
-#[derive(Clone, Debug)]
-pub enum PaneFlightAnim {
-    GpuTranslate,
-    RectMorph(Box<PaneRectMorph>),
-}
-
-impl PaneFlightAnim {
-    pub fn start_morph(
-        from_local: LogicalRect,
-        to_local: LogicalRect,
-        now_s: f64,
-        reduce_motion: bool,
-    ) -> Self {
-        let cfg = settle_flight_spring();
-        let sx = AnalyticSpring::new(
-            cfg,
-            f64::from(from_local.origin.x.value()),
-            f64::from(to_local.origin.x.value()),
-            0.0,
-        );
-        let sy = AnalyticSpring::new(
-            cfg,
-            f64::from(from_local.origin.y.value()),
-            f64::from(to_local.origin.y.value()),
-            0.0,
-        );
-        let sw = AnalyticSpring::new(
-            cfg,
-            f64::from(from_local.size.width.value()),
-            f64::from(to_local.size.width.value()),
-            0.0,
-        );
-        let sh = AnalyticSpring::new(
-            cfg,
-            f64::from(from_local.size.height.value()),
-            f64::from(to_local.size.height.value()),
-            0.0,
-        );
-        let max_dur = sx
-            .settle_duration()
-            .max(sy.settle_duration())
-            .max(sw.settle_duration())
-            .max(sh.settle_duration());
-        Self::RectMorph(Box::new(PaneRectMorph {
-            start_s: now_s,
-            sx,
-            sy,
-            sw,
-            sh,
-            target: to_local,
-            finished: reduce_motion || max_dur <= 0.0,
-        }))
-    }
-
-    pub fn sample_morph(&mut self, now_s: f64, reduce_motion: bool) -> Option<(LogicalRect, bool)> {
-        let Self::RectMorph(morph) = self else {
-            return None;
-        };
-        if morph.finished || reduce_motion {
-            morph.finished = true;
-            return Some((morph.target, true));
-        }
-        let elapsed = (now_s - morph.start_s).max(0.0);
-        let max_dur = morph
-            .sx
-            .settle_duration()
-            .max(morph.sy.settle_duration())
-            .max(morph.sw.settle_duration())
-            .max(morph.sh.settle_duration());
-        if elapsed >= max_dur {
-            morph.finished = true;
-            return Some((morph.target, true));
-        }
-        let rect = LogicalRect::new(
-            px(morph.sx.sample(elapsed).0 as f32),
-            px(morph.sy.sample(elapsed).0 as f32),
-            px((morph.sw.sample(elapsed).0 as f32).max(1.0)),
-            px((morph.sh.sample(elapsed).0 as f32).max(1.0)),
-        );
-        Some((rect, false))
-    }
-
-    pub const fn is_morph_finished(&self) -> bool {
-        match self {
-            Self::GpuTranslate => true,
-            Self::RectMorph(morph) => morph.finished,
-        }
     }
 }

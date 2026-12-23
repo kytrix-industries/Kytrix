@@ -4,11 +4,10 @@ use smol_str::SmolStr;
 use ui::{
     animation::{AnimationHandle, Easing, PropertyKind, RepeatMode, TransitionCurve},
     app::{LocalLayer, Window},
-    color::Color,
     event::PointerButton,
     interaction::{EventPhase, Propagation, RoutedEvent},
     kit::context::UiContext,
-    math::{CornerRadii, LogicalPoint, LogicalRect, LogicalSize, px},
+    math::{CornerRadii, LogicalPoint, LogicalRect, LogicalSize, clamp_f32, px},
     style::{Clip, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
     theme::{SurfaceRole, Theme},
     tree::{FocusPolicy, NodeId},
@@ -83,7 +82,7 @@ impl GalleryOverlay {
                 .inset_xy(px(0.0), px(0.0))
                 .fill()
                 .display_none(),
-            VisualStyle::default().with_background(Color::TRANSPARENT),
+            VisualStyle::default().with_background(ctx.theme.palette.scrim),
         );
         ctx.set_local_layer(scrim, LocalLayer::Overlay);
         let q_scrim = Rc::clone(&actions);
@@ -103,7 +102,7 @@ impl GalleryOverlay {
         let mut morph_layout = LayoutStyle::default()
             .absolute()
             .inset_xy(px(0.0), px(0.0))
-            .size(px(0.0), px(0.0))
+            .fill()
             .display_none();
         morph_layout.clip = Clip::Rounded(CornerRadii::all(ctx.theme.radius.base));
         let morph_container = ctx.mount_box(
@@ -119,10 +118,10 @@ impl GalleryOverlay {
             LayoutStyle::default()
                 .absolute()
                 .inset_xy(px(0.0), px(0.0))
-                .size(px(0.0), px(0.0))
+                .fill()
                 .overflow_hidden()
                 .display_none(),
-            VisualStyle::default().with_opacity(1.0),
+            VisualStyle::default(),
         );
         set_subtree_pointer_events(ctx.window, morph_pane_layer, false);
 
@@ -131,10 +130,10 @@ impl GalleryOverlay {
             LayoutStyle::default()
                 .absolute()
                 .inset_xy(px(0.0), px(0.0))
-                .size(px(0.0), px(0.0))
+                .fill()
                 .overflow_hidden()
                 .display_none(),
-            VisualStyle::default().with_opacity(0.0),
+            VisualStyle::default(),
         );
 
         Self {
@@ -178,6 +177,11 @@ impl GalleryOverlay {
     }
 
     pub fn mount_placeholder_well(&mut self, ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
+        if let Some(old) = self.placeholder_well.take()
+            && ctx.window.is_alive(old)
+        {
+            ctx.window.remove_node(old);
+        }
         let well = ctx.mount_box(
             parent,
             LayoutStyle::default()
@@ -206,7 +210,7 @@ impl GalleryOverlay {
     }
 
     pub fn begin_open(&mut self, ctx: &mut UiContext<'_>, params: GalleryOpenParams<'_>) {
-        self.cancel_anim(ctx.window);
+        self.cancel_all_anims(ctx.window);
         self.actions.borrow_mut().clear();
 
         let target_w = params.layout_size.width.value().max(1.0);
@@ -249,11 +253,27 @@ impl GalleryOverlay {
         self.view = Some(view);
 
         ctx.set_layout_style(
+            self.scrim,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(0.0), px(0.0))
+                .fill(),
+        );
+        ctx.set_visual_style(
+            self.scrim,
+            VisualStyle::default().with_background(ctx.theme.palette.scrim),
+        );
+        ctx.set_layout_style(self.morph_container, morph_fill_layout(&ctx.theme));
+        ctx.set_visual_style(
+            self.morph_container,
+            ctx.theme.surface_visual(SurfaceRole::GlassPanel),
+        );
+        ctx.set_layout_style(
             self.morph_pane_layer,
             LayoutStyle::default()
                 .absolute()
                 .inset_xy(px(0.0), px(0.0))
-                .size(clamped_start.size.width, clamped_start.size.height)
+                .fill()
                 .overflow_hidden(),
         );
         ctx.set_layout_style(
@@ -261,10 +281,56 @@ impl GalleryOverlay {
             LayoutStyle::default()
                 .absolute()
                 .inset_xy(px(0.0), px(0.0))
-                .size(px(target_w), px(target_h))
+                .fill()
                 .overflow_hidden(),
         );
         set_subtree_pointer_events(ctx.window, self.morph_gallery_layer, false);
+
+        start_morph_gpu_transform(
+            ctx.window,
+            self.morph_container,
+            target_rect,
+            clamped_start,
+            target_rect,
+            OPEN_DURATION_S,
+            EASE_EXPAND,
+        );
+        ctx.window.animate_scalar(
+            Some(self.scrim),
+            PropertyKind::Opacity,
+            0.0,
+            1.0,
+            TransitionCurve::Timed {
+                duration_s: OPEN_DURATION_S / 1.4,
+                easing: Easing::Linear,
+                repeat: RepeatMode::Once,
+            },
+            0.0,
+        );
+        ctx.window.animate_scalar(
+            Some(self.morph_pane_layer),
+            PropertyKind::Opacity,
+            1.0,
+            0.0,
+            TransitionCurve::Timed {
+                duration_s: OPEN_DURATION_S * 0.30,
+                easing: Easing::Linear,
+                repeat: RepeatMode::Once,
+            },
+            0.0,
+        );
+        ctx.window.animate_scalar(
+            Some(self.morph_gallery_layer),
+            PropertyKind::Opacity,
+            0.0,
+            1.0,
+            TransitionCurve::Timed {
+                duration_s: OPEN_DURATION_S * 0.56,
+                easing: Easing::Linear,
+                repeat: RepeatMode::Once,
+            },
+            OPEN_DURATION_S * 0.22,
+        );
 
         let handle = ctx.window.animate_scalar(
             None,
@@ -285,7 +351,7 @@ impl GalleryOverlay {
         } else {
             0.0
         };
-        self.apply_open_frame(ctx, initial_raw);
+        self.sync_open_snapshot(initial_raw);
         let _ = ctx.window.focus_node(self.morph_container, false);
     }
 
@@ -299,7 +365,14 @@ impl GalleryOverlay {
         if !matches!(self.phase, GalleryPhase::Open | GalleryPhase::Opening) {
             return false;
         }
-        self.cancel_anim(ctx.window);
+        let cur_scrim_op = if self.phase == GalleryPhase::Open {
+            1.0
+        } else {
+            clamp_f32(self.progress * 1.4, 0.0, 1.0)
+        };
+        let cur_gallery_op = self.gallery_layer_opacity;
+        let cur_pane_op = self.pane_layer_opacity;
+        self.cancel_all_anims(ctx.window);
 
         let stage_origin = ctx
             .window
@@ -312,9 +385,10 @@ impl GalleryOverlay {
         let layout_w = live_layout.width.value().max(1.0);
         let layout_h = live_layout.height.value().max(1.0);
         self.layout_size = LogicalSize::new(px(layout_w), px(layout_h));
+        let base_rect = LogicalRect::new(px(0.0), px(0.0), px(layout_w), px(layout_h));
 
         let from_rect = match self.phase {
-            GalleryPhase::Open => LogicalRect::new(px(0.0), px(0.0), px(layout_w), px(layout_h)),
+            GalleryPhase::Open => base_rect,
             _ => self.current_rect,
         };
         let target_rect = self
@@ -345,7 +419,7 @@ impl GalleryOverlay {
             LayoutStyle::default()
                 .absolute()
                 .inset_xy(px(0.0), px(0.0))
-                .size(px(layout_w), px(layout_h))
+                .fill()
                 .overflow_hidden(),
         );
         ctx.set_layout_style(
@@ -353,12 +427,58 @@ impl GalleryOverlay {
             LayoutStyle::default()
                 .absolute()
                 .inset_xy(px(0.0), px(0.0))
-                .size(target_rect.size.width, target_rect.size.height)
+                .fill()
                 .overflow_hidden(),
         );
         if let Some(container) = pane_container {
             let _ = ctx.window.reparent(container, self.morph_pane_layer);
         }
+
+        start_morph_gpu_transform(
+            ctx.window,
+            self.morph_container,
+            base_rect,
+            from_rect,
+            target_rect,
+            CLOSE_DURATION_S,
+            EASE_COLLAPSE,
+        );
+        ctx.window.animate_scalar(
+            Some(self.scrim),
+            PropertyKind::Opacity,
+            cur_scrim_op,
+            0.0,
+            TransitionCurve::Timed {
+                duration_s: CLOSE_DURATION_S / 1.25,
+                easing: Easing::Linear,
+                repeat: RepeatMode::Once,
+            },
+            0.0,
+        );
+        ctx.window.animate_scalar(
+            Some(self.morph_gallery_layer),
+            PropertyKind::Opacity,
+            cur_gallery_op,
+            0.0,
+            TransitionCurve::Timed {
+                duration_s: CLOSE_DURATION_S * 0.36,
+                easing: Easing::Linear,
+                repeat: RepeatMode::Once,
+            },
+            0.0,
+        );
+        ctx.window.animate_scalar(
+            Some(self.morph_pane_layer),
+            PropertyKind::Opacity,
+            cur_pane_op,
+            1.0,
+            TransitionCurve::Timed {
+                duration_s: CLOSE_DURATION_S * 0.58,
+                easing: Easing::Linear,
+                repeat: RepeatMode::Once,
+            },
+            CLOSE_DURATION_S * 0.30,
+        );
 
         let handle = ctx.window.animate_scalar(
             None,
@@ -379,7 +499,7 @@ impl GalleryOverlay {
         } else {
             0.0
         };
-        self.apply_close_frame(ctx, initial_raw);
+        self.sync_close_snapshot(initial_raw);
         true
     }
 
@@ -405,7 +525,7 @@ impl GalleryOverlay {
             })
             .max(1.0);
         if let Some(view) = self.view.as_mut() {
-            if let Some(live_query) = view.sync_search_editor(ctx, lang, self.query.as_str()) {
+            if let Some(live_query) = view.sync_search_editor(ctx, self.query.as_str()) {
                 self.query = live_query;
                 let input = GalleryRenderInput {
                     registry,
@@ -415,7 +535,7 @@ impl GalleryOverlay {
                     category_filter: self.category_filter,
                     available_width: width,
                 };
-                view.rebuild_body(ctx, &input, Rc::clone(&self.actions));
+                view.apply_filter(ctx, &input);
             } else {
                 let input = GalleryRenderInput {
                     registry,
@@ -425,7 +545,7 @@ impl GalleryOverlay {
                     category_filter: self.category_filter,
                     available_width: width,
                 };
-                view.maybe_update_columns_for_width(ctx, &input, Rc::clone(&self.actions));
+                view.maybe_update_columns_for_width(ctx, &input);
             }
         }
     }
@@ -446,16 +566,11 @@ impl GalleryOverlay {
             })
             .max(1.0);
         match action {
-            GalleryAction::HoverNode { node, entered } => {
-                if let Some(view) = self.view.as_ref() {
-                    view.apply_hover(ctx, node, entered);
-                }
-                None
-            }
             GalleryAction::SearchChanged(next) => {
                 if self.query != next {
                     self.query = next;
                     if let Some(view) = self.view.as_mut() {
+                        view.mark_editor_synced(ctx.window, self.query.as_str());
                         let input = GalleryRenderInput {
                             registry,
                             lang,
@@ -464,7 +579,7 @@ impl GalleryOverlay {
                             category_filter: self.category_filter,
                             available_width: width,
                         };
-                        view.rebuild_body(ctx, &input, Rc::clone(&self.actions));
+                        view.apply_filter(ctx, &input);
                     }
                 }
                 None
@@ -472,7 +587,7 @@ impl GalleryOverlay {
             GalleryAction::ClearSearch => {
                 self.query = SmolStr::default();
                 if let Some(view) = self.view.as_mut() {
-                    view.clear_search_in_place(ctx, lang);
+                    view.clear_search_in_place(ctx);
                     let input = GalleryRenderInput {
                         registry,
                         lang,
@@ -481,7 +596,7 @@ impl GalleryOverlay {
                         category_filter: self.category_filter,
                         available_width: width,
                     };
-                    view.rebuild_body(ctx, &input, Rc::clone(&self.actions));
+                    view.apply_filter(ctx, &input);
                     if let Some(search_node) = view.search_text_node {
                         let _ = ctx.window.focus_node(search_node, false);
                     }
@@ -492,6 +607,7 @@ impl GalleryOverlay {
                 if self.category_filter != cat {
                     self.category_filter = cat;
                     if let Some(view) = self.view.as_mut() {
+                        view.sync_filter_bar(ctx, self.category_filter);
                         let input = GalleryRenderInput {
                             registry,
                             lang,
@@ -500,9 +616,29 @@ impl GalleryOverlay {
                             category_filter: self.category_filter,
                             available_width: width,
                         };
-                        view.rebuild_filter_bar(ctx, &input, Rc::clone(&self.actions));
-                        view.rebuild_body(ctx, &input, Rc::clone(&self.actions));
+                        view.apply_filter(ctx, &input);
                     }
+                }
+                None
+            }
+            GalleryAction::ToggleCategory(cat) => {
+                let next = if self.category_filter == Some(cat) {
+                    None
+                } else {
+                    Some(cat)
+                };
+                self.category_filter = next;
+                if let Some(view) = self.view.as_mut() {
+                    view.sync_filter_bar(ctx, self.category_filter);
+                    let input = GalleryRenderInput {
+                        registry,
+                        lang,
+                        current_widget: self.current_widget.as_ref(),
+                        query: self.query.as_str(),
+                        category_filter: self.category_filter,
+                        available_width: width,
+                    };
+                    view.apply_filter(ctx, &input);
                 }
                 None
             }
@@ -523,15 +659,18 @@ impl GalleryOverlay {
         let raw = if finished {
             1.0
         } else {
-            ctx.window
-                .animation_value(handle)
-                .map_or(1.0, |v| v.as_scalar())
-                .clamp(0.0, 1.0)
+            clamp_f32(
+                ctx.window
+                    .animation_value(handle)
+                    .map_or(1.0, |v| v.as_scalar()),
+                0.0,
+                1.0,
+            )
         };
 
         match self.phase {
             GalleryPhase::Opening => {
-                self.apply_open_frame(ctx, raw);
+                self.sync_open_snapshot(raw);
                 if finished || raw >= 1.0 {
                     self.finish_open(ctx, hidden_park, pane_container);
                     GalleryTickOutcome::Opened
@@ -540,7 +679,7 @@ impl GalleryOverlay {
                 }
             }
             GalleryPhase::Closing => {
-                self.apply_close_frame(ctx, raw);
+                self.sync_close_snapshot(raw);
                 if finished || raw >= 1.0 {
                     let pane_id = self.finish_close(ctx);
                     GalleryTickOutcome::Closed(pane_id)
@@ -549,7 +688,7 @@ impl GalleryOverlay {
                 }
             }
             _ => {
-                self.cancel_anim(ctx.window);
+                self.cancel_all_anims(ctx.window);
                 GalleryTickOutcome::Idle
             }
         }
@@ -569,11 +708,14 @@ impl GalleryOverlay {
             self.morph_container,
             ctx.theme.surface_visual(SurfaceRole::GlassPanel),
         );
-        if self.phase == GalleryPhase::Open {
-            ctx.set_visual_style(
-                self.scrim,
-                VisualStyle::default().with_background(ctx.theme.palette.scrim),
-            );
+        ctx.set_visual_style(
+            self.scrim,
+            VisualStyle::default().with_background(ctx.theme.palette.scrim),
+        );
+        if let Some(well) = self.placeholder_well
+            && ctx.window.is_alive(well)
+        {
+            ctx.set_visual_style(well, ctx.theme.surface_visual(SurfaceRole::SectionCard));
         }
         let width = ctx
             .window
@@ -602,54 +744,20 @@ impl GalleryOverlay {
         self.finish_close(ctx)
     }
 
-    fn apply_open_frame(&mut self, ctx: &mut UiContext<'_>, raw: f32) {
+    fn sync_open_snapshot(&mut self, raw: f32) {
         let p = EASE_EXPAND.eval(raw);
-        let rect = lerp_rect(self.from_rect, self.to_rect, p);
         self.progress = raw;
-        self.current_rect = rect;
-
-        let out_op = (1.0 - raw / 0.30).clamp(0.0, 1.0);
-        let in_op = ((raw - 0.22) / 0.56).clamp(0.0, 1.0);
-        let scrim_op = (raw * 1.4).clamp(0.0, 1.0);
-        self.pane_layer_opacity = out_op;
-        self.gallery_layer_opacity = in_op;
-
-        apply_scrim_visual(ctx.window, &ctx.theme, self.scrim, scrim_op);
-        apply_morph_rect(ctx.window, &ctx.theme, self.morph_container, rect, false);
-        ctx.set_visual_style(
-            self.morph_pane_layer,
-            VisualStyle::default().with_opacity(out_op),
-        );
-        ctx.set_visual_style(
-            self.morph_gallery_layer,
-            VisualStyle::default().with_opacity(in_op),
-        );
-        ctx.window.mark_scene_dirty();
+        self.current_rect = lerp_rect(self.from_rect, self.to_rect, p);
+        self.pane_layer_opacity = clamp_f32(1.0 - raw / 0.30, 0.0, 1.0);
+        self.gallery_layer_opacity = clamp_f32((raw - 0.22) / 0.56, 0.0, 1.0);
     }
 
-    fn apply_close_frame(&mut self, ctx: &mut UiContext<'_>, raw: f32) {
+    fn sync_close_snapshot(&mut self, raw: f32) {
         let p = EASE_COLLAPSE.eval(raw);
-        let rect = lerp_rect(self.from_rect, self.to_rect, p);
         self.progress = raw;
-        self.current_rect = rect;
-
-        let gallery_out = (1.0 - raw / 0.36).clamp(0.0, 1.0);
-        let pane_in = ((raw - 0.30) / 0.58).clamp(0.0, 1.0);
-        let scrim_op = (1.0 - raw * 1.25).clamp(0.0, 1.0);
-        self.gallery_layer_opacity = gallery_out;
-        self.pane_layer_opacity = pane_in;
-
-        apply_scrim_visual(ctx.window, &ctx.theme, self.scrim, scrim_op);
-        apply_morph_rect(ctx.window, &ctx.theme, self.morph_container, rect, false);
-        ctx.set_visual_style(
-            self.morph_gallery_layer,
-            VisualStyle::default().with_opacity(gallery_out),
-        );
-        ctx.set_visual_style(
-            self.morph_pane_layer,
-            VisualStyle::default().with_opacity(pane_in),
-        );
-        ctx.window.mark_scene_dirty();
+        self.current_rect = lerp_rect(self.from_rect, self.to_rect, p);
+        self.gallery_layer_opacity = clamp_f32(1.0 - raw / 0.36, 0.0, 1.0);
+        self.pane_layer_opacity = clamp_f32((raw - 0.30) / 0.58, 0.0, 1.0);
     }
 
     fn finish_open(
@@ -658,43 +766,17 @@ impl GalleryOverlay {
         hidden_park: NodeId,
         pane_container: Option<NodeId>,
     ) {
-        self.cancel_anim(ctx.window);
+        self.cancel_all_anims(ctx.window);
         self.phase = GalleryPhase::Open;
         self.progress = 1.0;
         self.current_rect = self.to_rect;
         self.pane_layer_opacity = 0.0;
         self.gallery_layer_opacity = 1.0;
 
-        apply_scrim_visual(ctx.window, &ctx.theme, self.scrim, 1.0);
-        apply_morph_rect(
-            ctx.window,
-            &ctx.theme,
-            self.morph_container,
-            self.to_rect,
-            true,
-        );
-
         if let Some(container) = pane_container {
             let _ = ctx.window.reparent(container, hidden_park);
         }
         ctx.set_layout_style(self.morph_pane_layer, LayoutStyle::default().display_none());
-        ctx.set_visual_style(
-            self.morph_pane_layer,
-            VisualStyle::default().with_opacity(0.0),
-        );
-
-        ctx.set_layout_style(
-            self.morph_gallery_layer,
-            LayoutStyle::default()
-                .absolute()
-                .inset_xy(px(0.0), px(0.0))
-                .fill()
-                .overflow_hidden(),
-        );
-        ctx.set_visual_style(
-            self.morph_gallery_layer,
-            VisualStyle::default().with_opacity(1.0),
-        );
         set_subtree_pointer_events(ctx.window, self.morph_gallery_layer, true);
 
         if let Some(search_node) = self.view.as_ref().and_then(|v| v.search_text_node) {
@@ -704,10 +786,14 @@ impl GalleryOverlay {
     }
 
     fn finish_close(&mut self, ctx: &mut UiContext<'_>) -> Option<PaneId> {
-        self.cancel_anim(ctx.window);
+        self.cancel_all_anims(ctx.window);
         let pane_id = self.pane_id.take();
         self.current_widget = None;
-        self.placeholder_well = None;
+        if let Some(well) = self.placeholder_well.take()
+            && ctx.window.is_alive(well)
+        {
+            ctx.window.remove_node(well);
+        }
         self.view = None;
         self.query = SmolStr::default();
         self.category_filter = None;
@@ -730,7 +816,7 @@ impl GalleryOverlay {
             LayoutStyle::default()
                 .absolute()
                 .inset_xy(px(0.0), px(0.0))
-                .size(px(0.0), px(0.0))
+                .fill()
                 .display_none(),
         );
         ctx.set_layout_style(self.morph_pane_layer, LayoutStyle::default().display_none());
@@ -742,10 +828,14 @@ impl GalleryOverlay {
         pane_id
     }
 
-    fn cancel_anim(&mut self, window: &mut Window) {
+    fn cancel_all_anims(&mut self, window: &mut Window) {
         if let Some(handle) = self.anim_handle.take() {
             window.cancel_animation(handle);
         }
+        window.cancel_node_animations(self.scrim);
+        window.cancel_node_animations(self.morph_container);
+        window.cancel_node_animations(self.morph_pane_layer);
+        window.cancel_node_animations(self.morph_gallery_layer);
     }
 }
 
@@ -759,6 +849,78 @@ fn set_subtree_pointer_events(window: &mut Window, node: NodeId, enabled: bool) 
     );
 }
 
+fn morph_fill_layout(theme: &Theme) -> LayoutStyle {
+    let mut layout = LayoutStyle::default()
+        .absolute()
+        .inset_xy(px(0.0), px(0.0))
+        .fill();
+    layout.clip = Clip::Rounded(CornerRadii::all(theme.radius.base));
+    layout
+}
+
+fn start_morph_gpu_transform(
+    window: &mut Window,
+    morph_container: NodeId,
+    base_rect: LogicalRect,
+    from_rect: LogicalRect,
+    to_rect: LogicalRect,
+    duration_s: f64,
+    easing: Easing,
+) {
+    let bw = base_rect.size.width.value().max(1.0);
+    let bh = base_rect.size.height.value().max(1.0);
+    let bcx = base_rect.origin.x.value() + bw * 0.5;
+    let bcy = base_rect.origin.y.value() + bh * 0.5;
+
+    let fw = from_rect.size.width.value().max(1.0);
+    let fh = from_rect.size.height.value().max(1.0);
+    let fcx = from_rect.origin.x.value() + fw * 0.5;
+    let fcy = from_rect.origin.y.value() + fh * 0.5;
+
+    let tw = to_rect.size.width.value().max(1.0);
+    let th = to_rect.size.height.value().max(1.0);
+    let tcx = to_rect.origin.x.value() + tw * 0.5;
+    let tcy = to_rect.origin.y.value() + th * 0.5;
+
+    let curve = TransitionCurve::Timed {
+        duration_s,
+        easing,
+        repeat: RepeatMode::Once,
+    };
+    window.animate_scalar(
+        Some(morph_container),
+        PropertyKind::TranslateX,
+        fcx - bcx,
+        tcx - bcx,
+        curve,
+        0.0,
+    );
+    window.animate_scalar(
+        Some(morph_container),
+        PropertyKind::TranslateY,
+        fcy - bcy,
+        tcy - bcy,
+        curve,
+        0.0,
+    );
+    window.animate_scalar(
+        Some(morph_container),
+        PropertyKind::ScaleX,
+        clamp_f32(fw / bw, 0.001, 20.0),
+        clamp_f32(tw / bw, 0.001, 20.0),
+        curve,
+        0.0,
+    );
+    window.animate_scalar(
+        Some(morph_container),
+        PropertyKind::ScaleY,
+        clamp_f32(fh / bh, 0.001, 20.0),
+        clamp_f32(th / bh, 0.001, 20.0),
+        curve,
+        0.0,
+    );
+}
+
 fn lerp_rect(a: LogicalRect, b: LogicalRect, p: f32) -> LogicalRect {
     let lerp = |u: f32, v: f32| u + (v - u) * p;
     LogicalRect::new(
@@ -767,39 +929,4 @@ fn lerp_rect(a: LogicalRect, b: LogicalRect, p: f32) -> LogicalRect {
         px(lerp(a.size.width.value(), b.size.width.value()).max(1.0)),
         px(lerp(a.size.height.value(), b.size.height.value()).max(1.0)),
     )
-}
-
-fn apply_scrim_visual(window: &mut Window, theme: &Theme, scrim: NodeId, factor: f32) {
-    let _ = window.set_layout_style(
-        scrim,
-        LayoutStyle::default()
-            .absolute()
-            .inset_xy(px(0.0), px(0.0))
-            .fill(),
-    );
-    let color = theme.palette.scrim.with_opacity(factor.clamp(0.0, 1.0));
-    let _ = window.set_visual_style(scrim, VisualStyle::default().with_background(color));
-}
-
-fn apply_morph_rect(
-    window: &mut Window,
-    theme: &Theme,
-    morph: NodeId,
-    rect: LogicalRect,
-    fill_stage: bool,
-) {
-    let mut layout = if fill_stage {
-        LayoutStyle::default()
-            .absolute()
-            .inset_xy(px(0.0), px(0.0))
-            .fill()
-    } else {
-        LayoutStyle::default()
-            .absolute()
-            .inset_xy(rect.origin.x, rect.origin.y)
-            .size(rect.size.width, rect.size.height)
-    };
-    layout.clip = Clip::Rounded(CornerRadii::all(theme.radius.base));
-    let _ = window.set_layout_style(morph, layout);
-    let _ = window.set_visual_style(morph, theme.surface_visual(SurfaceRole::GlassPanel));
 }

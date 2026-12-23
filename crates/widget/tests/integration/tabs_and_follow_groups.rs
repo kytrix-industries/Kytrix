@@ -3447,3 +3447,133 @@ fn preload_and_postload_tab_labels_match_for_all_five_normalized_kinds() {
     assert_eq!(labels_after, labels_before);
     assert_eq!(dom_after, dom_before);
 }
+
+#[test]
+fn single_tab_strip_resize_avoids_double_taffy_pass_and_preview_dot_uses_pill_box() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "single-tab-no-double-pass",
+            LogicalSize::new(px(1200.0), px(640.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = ThemeSignal::new(headless.reactive_mut(), ThemeConfig::default());
+    let host = WidgetHost::new(
+        headless.reactive_mut(),
+        rt.handle().clone(),
+        Dispatcher::new(),
+        theme,
+        test_translate(),
+    );
+    let mut registry = WidgetRegistry::new();
+    registry.register_widget::<MockCandle>().expect("candle");
+
+    let canvas = {
+        let th = host.current_theme(headless.reactive());
+        let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
+        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+    };
+    let p_id = PaneId::new_static("p-single-perf");
+    let t_id = TabId::new_static("t-preview");
+    let sel_long = InstrumentSelection::new(ListingKey::new(
+        VenueRoute::new_static(VenueId::Binance, "usd-m-perp"),
+        "SUPER_LONG_PREVIEW_TAB_SYMBOL_FOR_SINGLE_PASS_CHECK",
+    ));
+    let cfg = InstrumentTabsConfig {
+        tabs: vec![InstrumentTabEntry {
+            id: t_id,
+            selection: Some(sel_long),
+            pinned: false,
+            config: TabCfg::default(),
+        }],
+        active_tab: 0,
+    };
+    let doc = WorkspacesDocument {
+        schema_version: WORKSPACES_SCHEMA_VERSION,
+        active: Some(WorkspaceId::new_static("ws-single-perf")),
+        entries: vec![WorkspaceEntry {
+            id: WorkspaceId::new_static("ws-single-perf"),
+            name: SmolStr::new_static("SinglePerf"),
+            layout: WorkspaceLayout::Pane {
+                pane: PaneSpec {
+                    id: p_id.clone(),
+                    content: PaneContentSpec::Widget {
+                        widget_id: SmolStr::new_static("test.candle"),
+                        config: Some(VersionedWidgetConfig::encode(&cfg).expect("cfg")),
+                    },
+                    follow_group: None,
+                },
+            },
+        }],
+        widget_defaults: Default::default(),
+    };
+    let manager = {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        WorkspaceManager::mount(
+            window,
+            reactive,
+            canvas,
+            doc,
+            &registry,
+            &host,
+            FollowMissingTabPolicy::PreviewSlot,
+        )
+    };
+    headless.step_window(win, 16.0).expect("step init");
+
+    {
+        let strip = manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_id)
+            .expect("w")
+            .tab_strip();
+        let w = headless.window(win).expect("win");
+        let mut stack = vec![strip.tabs_row()];
+        let mut found_dot_box = false;
+        while let Some(node) = stack.pop() {
+            assert!(
+                w.chart_content(node).is_none(),
+                "preview dot must not mount a heavyweight Chart node"
+            );
+            if let Some(geom) = w.node_geometry(node)
+                && (geom.local_rect.size.width.0 - 5.0).abs() <= 0.5
+                && (geom.local_rect.size.height.0 - 5.0).abs() <= 0.5
+            {
+                let vis = w.visual_style(node).expect("dot visual");
+                assert!(vis.corner_radius.top_left.0 >= 100.0);
+                found_dot_box = true;
+            }
+            for ch in w.children(node) {
+                stack.push(ch);
+            }
+        }
+        assert!(
+            found_dot_box,
+            "unpinned preview tab must render 5x5 pill dot"
+        );
+    }
+
+    for width in [1050.0f32, 820.0, 560.0, 268.0, 195.0, 740.0] {
+        headless.resize_window(
+            win,
+            LogicalSize::new(px(width), px(640.0)),
+            ScaleFactor::ONE,
+        );
+        let out = headless.step_window(win, 16.0).expect("step resize");
+        assert!(out.did_layout);
+        assert_eq!(
+            out.layout_report.roots_computed, 1,
+            "single-tab resize to {width}px must complete in a single Taffy pass"
+        );
+        let settle = headless.step_window(win, 16.0).expect("step settle");
+        assert!(
+            !settle.did_layout,
+            "resize to {width}px must not trigger a follow-up relayout on the next frame"
+        );
+    }
+}

@@ -1,4 +1,8 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 
 use ahash::AHashMap;
 use market_model::venue::VenueMask;
@@ -32,7 +36,7 @@ use crate::{
         },
         drag::{
             CachedDropPane, DragOrigin, DropPreviewOverlay, FloatingDragOverlay,
-            PaneDragController, PaneDragPhase, PaneDragStateSnapshot, PaneFlightAnim,
+            PaneDragController, PaneDragPhase, PaneDragStateSnapshot,
         },
         gallery::{
             state::{GalleryAction, GalleryPhase, GalleryStateSnapshot},
@@ -104,6 +108,7 @@ struct PaneRuntime {
     follow_group: Option<FollowGroup>,
     retry_requested: Rc<RefCell<bool>>,
     action_requested: Rc<RefCell<Vec<u16>>>,
+    needs_reveal_poll: bool,
 }
 
 impl PaneRuntime {
@@ -170,7 +175,6 @@ struct ActiveDragState {
     original_tree: Option<SplitTree>,
     original_parent: Option<ParentSplitInfo>,
     split_anim: Option<SplitFlexAnim>,
-    flight_anim: Option<PaneFlightAnim>,
     cached_pane_rects: Vec<(PaneId, LogicalRect)>,
     cached_drop_panes: Vec<CachedDropPane>,
     pane_rects_dirty: bool,
@@ -203,6 +207,9 @@ pub struct WorkspaceStage {
     missing_tab_policy: FollowMissingTabPolicy,
     actions: ChromeActionQueue,
     pointer_events: PointerEventQueue,
+    pointer_tracking_active: Rc<Cell<bool>>,
+    pointer_events_scratch: Vec<StagePointerEvent>,
+    pane_ids_scratch: Vec<PaneId>,
     detach_requests: DetachDragSink,
     drag: PaneDragController,
     drag_state: ActiveDragState,
@@ -256,7 +263,13 @@ impl WorkspaceStage {
         let gallery = GalleryOverlay::mount(&mut ui, stage_root);
 
         let pointer_events: PointerEventQueue = Rc::new(RefCell::new(Vec::new()));
-        wire_stage_pointer_events(ui.window, stage_root, Rc::clone(&pointer_events));
+        let pointer_tracking_active = Rc::new(Cell::new(false));
+        wire_stage_pointer_events(
+            ui.window,
+            stage_root,
+            Rc::clone(&pointer_events),
+            Rc::clone(&pointer_tracking_active),
+        );
 
         let (tree, pane_specs) = SplitTree::from_layout(layout);
         let actions: ChromeActionQueue = Rc::new(RefCell::new(Vec::new()));
@@ -274,6 +287,9 @@ impl WorkspaceStage {
             missing_tab_policy,
             actions,
             pointer_events,
+            pointer_tracking_active,
+            pointer_events_scratch: Vec::with_capacity(8),
+            pane_ids_scratch: Vec::with_capacity(pane_specs.len().max(4)),
             detach_requests,
             drag: PaneDragController::default(),
             drag_state: ActiveDragState::default(),
@@ -340,15 +356,39 @@ impl WorkspaceStage {
         self.gallery.phase().is_animating()
             || self.lifecycle.is_animating()
             || self.drag_state.split_anim.is_some()
-            || self
-                .drag_state
-                .flight_anim
-                .as_ref()
-                .is_some_and(|f| !f.is_morph_finished())
             || self.drag_state.phase.is_settling()
             || self.drop_overlay.is_animating(window)
             || self.floating_drag.is_host_animating(window)
             || self.sash_resize_overlay.is_animating(window)
+    }
+
+    pub fn is_pane_visible(&self, pane_id: &PaneId, window: &Window) -> bool {
+        if self.gallery.phase() == GalleryPhase::Open {
+            return false;
+        }
+        if self
+            .maximized
+            .as_ref()
+            .is_some_and(|max_id| max_id != pane_id)
+        {
+            return false;
+        }
+        if matches!(
+            self.lifecycle.entering.get(pane_id),
+            Some(EnteringPane {
+                phase: EnteringPhaseState::WaitingForSpace { .. }
+            })
+        ) {
+            return false;
+        }
+        self.panes
+            .get(pane_id)
+            .is_some_and(|pane| window.parent(pane.chrome.container) != Some(self.hidden_park))
+    }
+
+    fn sync_pointer_tracking(&self) {
+        self.pointer_tracking_active
+            .set(self.drag.sash_drag.is_some() || self.drag.pane_drag.is_some());
     }
 
     pub fn lifecycle_state(&self) -> PaneLifecycleSnapshot {
@@ -441,6 +481,13 @@ impl WorkspaceStage {
             (container, current, rect)
         };
 
+        let target_slot = if self.maximized.as_ref() == Some(pane_id) {
+            Some(self.layout_root)
+        } else {
+            self.split_slot_for_pane(pane_id)
+                .filter(|&slot| env.window.is_alive(slot))
+        };
+
         let theme = env.host.current_theme(env.reactive);
         {
             let mut ui = UiContext::new(env.window, Arc::clone(&theme));
@@ -459,10 +506,19 @@ impl WorkspaceStage {
                 },
             );
         }
-        self.rebuild_split_dom(env.window, env.reactive, env.host);
-        let _ = env
-            .window
-            .reparent(pane_container, self.gallery.morph_pane_layer());
+        if let Some(slot) = target_slot {
+            let _ = env
+                .window
+                .reparent(pane_container, self.gallery.morph_pane_layer());
+            let mut ui = UiContext::new(env.window, Arc::clone(&theme));
+            self.gallery.mount_placeholder_well(&mut ui, slot);
+            ui.window.mark_scene_dirty();
+        } else {
+            self.rebuild_split_dom(env.window, env.reactive, env.host);
+            let _ = env
+                .window
+                .reparent(pane_container, self.gallery.morph_pane_layer());
+        }
 
         if env.window.reduce_motion() {
             let mut ui = UiContext::new(env.window, theme);
@@ -536,6 +592,24 @@ impl WorkspaceStage {
             if let Some(pane) = self.panes.get(pane_id) {
                 pane.chrome.set_morph_surface(&mut ui, false);
             }
+        }
+        let target_slot = if self.maximized.as_ref() == Some(pane_id) {
+            Some(self.layout_root)
+        } else if self.maximized.is_none() {
+            self.split_slot_for_pane(pane_id)
+                .filter(|&slot| window.is_alive(slot))
+        } else {
+            None
+        };
+        if let (Some(slot), Some(pane)) = (target_slot, self.panes.get(pane_id))
+            && window.reparent(pane.chrome.container, slot).is_ok()
+        {
+            if self.maximized.is_none() {
+                let ancestors = self.tree.ancestor_splits_of_pane(pane_id);
+                self.sync_ancestor_split_min_sizes(&ancestors, window);
+            }
+            window.mark_scene_dirty();
+            return;
         }
         self.rebuild_split_dom(window, reactive, host);
     }
@@ -659,6 +733,7 @@ impl WorkspaceStage {
         host: &WidgetHost,
         f: impl FnOnce(&mut dyn std::any::Any, &mut WidgetContext<'_>) -> R,
     ) -> Option<R> {
+        let visible = self.is_pane_visible(pane_id, window);
         let mut outbox = WidgetOutbox::default();
         let result = {
             let pane = self.panes.get_mut(pane_id)?;
@@ -675,6 +750,7 @@ impl WorkspaceStage {
                 outbox: &mut outbox,
                 missing_tab_policy: self.missing_tab_policy,
                 detach_sink: Rc::clone(&self.detach_requests),
+                visible,
             };
             f(widget.as_any_mut(), &mut ctx)
         };
@@ -936,8 +1012,13 @@ impl WorkspaceStage {
             {
                 let _ = env.window.reparent(pane.chrome.container, self.layout_root);
             }
+        } else if self.gallery.active_pane() == Some(pane_id) {
+            if self.maximized.is_none() {
+                let ancestors = self.tree.ancestor_splits_of_pane(pane_id);
+                self.sync_ancestor_split_min_sizes(&ancestors, env.window);
+            }
+            env.window.mark_scene_dirty();
         } else if self.maximized.is_none()
-            && self.gallery.active_pane() != Some(pane_id)
             && let Some(slot) = target_slot
             && env.window.is_alive(slot)
             && let Some(pane) = self.panes.get(pane_id)
@@ -991,6 +1072,7 @@ impl WorkspaceStage {
             if accepts_follow
                 && let Some(existing_sel) = self.follow_hub.current_selection(target_group).cloned()
             {
+                let visible = self.is_pane_visible(pane_id, window);
                 let mut outbox = WidgetOutbox::default();
                 if let Some(pane) = self.panes.get_mut(pane_id)
                     && let Some(widget) = pane.widget.as_mut()
@@ -1007,6 +1089,7 @@ impl WorkspaceStage {
                         outbox: &mut outbox,
                         missing_tab_policy: self.missing_tab_policy,
                         detach_sink: Rc::clone(&self.detach_requests),
+                        visible,
                     };
                     let _ = widget.on_follow_instrument(&existing_sel, &mut ctx);
                 }
@@ -1222,6 +1305,7 @@ impl WorkspaceStage {
         let (orientation, placement) = zone
             .to_split()
             .unwrap_or((SplitOrientation::Horizontal, SplitPlacement::After));
+        let visible = self.is_pane_visible(source_pane, env.window);
         let mut outbox = WidgetOutbox::default();
         let detached = {
             let pane = self.panes.get_mut(source_pane)?;
@@ -1238,6 +1322,7 @@ impl WorkspaceStage {
                 outbox: &mut outbox,
                 missing_tab_policy: self.missing_tab_policy,
                 detach_sink: Rc::clone(&self.detach_requests),
+                visible,
             };
             widget.detach_item(token, DetachMode::Split, &mut ctx)?
         };
@@ -1303,6 +1388,7 @@ impl WorkspaceStage {
         else {
             return false;
         };
+        let target_visible = self.is_pane_visible(target_pane, env.window);
         let accepted = {
             let Some(target) = self.panes.get_mut(target_pane) else {
                 return false;
@@ -1326,6 +1412,7 @@ impl WorkspaceStage {
                 outbox: &mut outbox,
                 missing_tab_policy: self.missing_tab_policy,
                 detach_sink: Rc::clone(&self.detach_requests),
+                visible: target_visible,
             };
             widget.can_accept_merge(&probe, &ctx)
         };
@@ -1333,6 +1420,7 @@ impl WorkspaceStage {
             return false;
         }
 
+        let source_visible = self.is_pane_visible(source_pane, env.window);
         let mut source_outbox = WidgetOutbox::default();
         let Some(detached) = ({
             let Some(pane) = self.panes.get_mut(source_pane) else {
@@ -1353,6 +1441,7 @@ impl WorkspaceStage {
                 outbox: &mut source_outbox,
                 missing_tab_policy: self.missing_tab_policy,
                 detach_sink: Rc::clone(&self.detach_requests),
+                visible: source_visible,
             };
             widget.detach_item(token, DetachMode::Merge, &mut ctx)
         }) else {
@@ -1389,6 +1478,7 @@ impl WorkspaceStage {
                 outbox: &mut target_outbox,
                 missing_tab_policy: self.missing_tab_policy,
                 detach_sink: Rc::clone(&self.detach_requests),
+                visible: target_visible,
             };
             widget.accept_merge(payload, drop_pos, &mut ctx)
         };
@@ -1470,6 +1560,7 @@ impl WorkspaceStage {
         };
         let side_sizes = session.side_sizes(outcome.ratio);
         self.drag.begin_sash(session);
+        self.sync_pointer_tracking();
         self.apply_split_ratio(split_id, outcome.ratio, window);
         {
             let theme = host.current_theme(reactive);
@@ -1543,6 +1634,7 @@ impl WorkspaceStage {
         let Some(session) = self.drag.sash_drag.take() else {
             return false;
         };
+        self.sync_pointer_tracking();
         if let Some(nodes) = self.split_containers.get(&session.split_id) {
             window.release_pointer(nodes.sash);
         }
@@ -1568,6 +1660,7 @@ impl WorkspaceStage {
         let Some(split_id) = self.drag.finish_sash() else {
             return false;
         };
+        self.sync_pointer_tracking();
         if let Some(nodes) = self.split_containers.get(&split_id) {
             window.release_pointer(nodes.sash);
         }
@@ -1603,6 +1696,7 @@ impl WorkspaceStage {
         }
         self.close_active_popover_immediate(window, reactive, host);
         self.drag.begin_pane_or_tab(origin, start_pos);
+        self.sync_pointer_tracking();
         self.drag_state.phase = PaneDragPhase::Pending;
         window.capture_pointer_with_cursor(self.floating_drag.capture_node(), Cursor::Grabbing);
     }
@@ -1653,6 +1747,7 @@ impl WorkspaceStage {
             if !ok {
                 window.release_pointer(self.floating_drag.capture_node());
                 let _ = self.drag.cancel_pane_drag();
+                self.sync_pointer_tracking();
                 self.drag_state.phase = PaneDragPhase::Idle;
                 return;
             }
@@ -1702,6 +1797,7 @@ impl WorkspaceStage {
         let Some(session) = self.drag.cancel_pane_drag() else {
             return false;
         };
+        self.sync_pointer_tracking();
         if !session.active {
             self.drag_state.phase = PaneDragPhase::Idle;
             return true;
@@ -1722,6 +1818,7 @@ impl WorkspaceStage {
         let Some(session) = self.drag.finish_pane_drag() else {
             return false;
         };
+        self.sync_pointer_tracking();
         if !session.active {
             self.drag_state.phase = PaneDragPhase::Idle;
             return false;
@@ -1854,7 +1951,6 @@ impl WorkspaceStage {
         self.drag_state.original_tree = Some(self.tree.clone());
         self.drag_state.original_parent = Some(parent_info);
         self.drag_state.split_anim = (!anim.is_finished()).then_some(anim);
-        self.drag_state.flight_anim = None;
         self.drag_state.pane_rects_dirty = true;
         true
     }
@@ -1895,6 +1991,7 @@ impl WorkspaceStage {
             }) else {
                 continue;
             };
+            let pane_visible = self.is_pane_visible(&pid, window);
             let can_merge = if &pid == source_pane {
                 false
             } else if let Some(pane) = self.panes.get_mut(&pid)
@@ -1914,6 +2011,7 @@ impl WorkspaceStage {
                     outbox: &mut outbox,
                     missing_tab_policy: self.missing_tab_policy,
                     detach_sink: Rc::clone(&self.detach_requests),
+                    visible: pane_visible,
                 };
                 widget.can_accept_merge(&probe, &ctx)
             } else {
@@ -1952,7 +2050,6 @@ impl WorkspaceStage {
         self.drag_state.original_tree = None;
         self.drag_state.original_parent = None;
         self.drag_state.split_anim = None;
-        self.drag_state.flight_anim = None;
         self.drag_state.pane_rects_dirty = false;
         true
     }
@@ -1979,6 +2076,7 @@ impl WorkspaceStage {
             allow_split: req.allow_split,
         };
         self.drag.begin_pane_or_tab(origin, req.start_pos);
+        self.sync_pointer_tracking();
         if let Some(session) = self.drag.pane_drag.as_mut() {
             session.active = true;
             session.last_pos = req.current_pos;
@@ -1994,6 +2092,7 @@ impl WorkspaceStage {
         ) {
             window.release_pointer(self.floating_drag.capture_node());
             let _ = self.drag.cancel_pane_drag();
+            self.sync_pointer_tracking();
             self.drag_state.phase = PaneDragPhase::Idle;
             return;
         }
@@ -2047,7 +2146,6 @@ impl WorkspaceStage {
                 self.apply_split_flex_frame(anim.spec, t, window);
                 self.floating_drag.start_pane_gpu_flight(window, 0.0, 0.0);
                 self.drag_state.split_anim = (!anim.is_finished()).then_some(anim);
-                self.drag_state.flight_anim = Some(PaneFlightAnim::GpuTranslate);
                 self.drag_state.phase = PaneDragPhase::SettlingCancel;
             }
             DragOrigin::Detach { .. } => {
@@ -2103,7 +2201,6 @@ impl WorkspaceStage {
                 self.drag_state.hoisted_target_slot = None;
                 self.drag_state.original_parent = None;
                 self.drag_state.split_anim = None;
-                self.drag_state.flight_anim = None;
                 self.drag_state.phase = PaneDragPhase::Idle;
                 let theme = host.current_theme(reactive);
                 {
@@ -2193,7 +2290,6 @@ impl WorkspaceStage {
             self.drag_state.hoisted_target_slot = None;
             self.drag_state.original_parent = None;
             self.drag_state.split_anim = None;
-            self.drag_state.flight_anim = None;
             self.drag_state.phase = PaneDragPhase::Idle;
             let theme = host.current_theme(reactive);
             {
@@ -2328,20 +2424,12 @@ impl WorkspaceStage {
             let target_dy = target_local.origin.y.value() - base.y.value();
             self.floating_drag
                 .start_pane_gpu_flight(window, target_dx, target_dy);
-            self.drag_state.flight_anim = Some(PaneFlightAnim::GpuTranslate);
         } else {
             let panel_radius = host.current_theme(reactive).radius.base;
-            self.floating_drag.update_translate(window, 0.0, 0.0);
             self.floating_drag
-                .set_pane_local_rect(window, cur_local, panel_radius);
-            self.floating_drag.start_pane_opacity_to_solid(window);
-            let anim = PaneFlightAnim::start_morph(
-                cur_local,
-                target_local,
-                window.clock_s(),
-                window.reduce_motion(),
-            );
-            self.drag_state.flight_anim = Some(anim);
+                .set_pane_local_rect(window, target_local, panel_radius);
+            self.floating_drag
+                .start_pane_gpu_rect_flight(window, cur_local, target_local);
         }
     }
 
@@ -2392,26 +2480,13 @@ impl WorkspaceStage {
             }
         }
 
-        if let Some(ref mut flight) = self.drag_state.flight_anim
-            && let Some((rect, _)) = flight.sample_morph(now_s, reduce)
-        {
-            let panel_radius = host.current_theme(reactive).radius.base;
-            self.floating_drag
-                .set_pane_local_rect(window, rect, panel_radius);
-        }
-
         match self.drag_state.phase {
             PaneDragPhase::SettlingCancel
             | PaneDragPhase::SettlingSplit
             | PaneDragPhase::SettlingSwap => {
                 let split_done = self.drag_state.split_anim.is_none();
-                let flight_done = self
-                    .drag_state
-                    .flight_anim
-                    .as_ref()
-                    .is_none_or(PaneFlightAnim::is_morph_finished);
                 let host_done = !self.floating_drag.is_host_animating(window);
-                if split_done && flight_done && host_done {
+                if split_done && host_done {
                     self.complete_pane_settle(window, reactive, host);
                 }
             }
@@ -2444,7 +2519,6 @@ impl WorkspaceStage {
         self.drag_state.original_tree = None;
         self.drag_state.original_parent = None;
         self.drag_state.split_anim = None;
-        self.drag_state.flight_anim = None;
         self.drag_state.phase = PaneDragPhase::Idle;
         self.drag_state.pane_rects_dirty = true;
 
@@ -2486,6 +2560,7 @@ impl WorkspaceStage {
             .deactivate_immediate(window, self.hidden_park);
         window.release_pointer(self.floating_drag.capture_node());
         let _ = self.drag.cancel_pane_drag();
+        self.sync_pointer_tracking();
         let was_phase = self.drag_state.phase;
         if was_phase == PaneDragPhase::DraggingPane
             && let Some(orig) = self.drag_state.original_tree.take()
@@ -2503,7 +2578,6 @@ impl WorkspaceStage {
         self.drag_state.original_tree = None;
         self.drag_state.original_parent = None;
         self.drag_state.split_anim = None;
-        self.drag_state.flight_anim = None;
         self.drag_state.phase = PaneDragPhase::Idle;
         self.drag_state.pane_rects_dirty = true;
         self.drag_state.cached_drop_panes.clear();
@@ -2717,9 +2791,10 @@ impl WorkspaceStage {
             self.begin_detach_drag(pane_id, req, window, reactive, host);
         }
 
-        let pointer_events: Vec<StagePointerEvent> =
-            std::mem::take(&mut *self.pointer_events.borrow_mut());
-        for ev in pointer_events {
+        let mut pointer_events = std::mem::take(&mut self.pointer_events_scratch);
+        pointer_events.clear();
+        std::mem::swap(&mut pointer_events, &mut *self.pointer_events.borrow_mut());
+        for ev in pointer_events.drain(..) {
             match ev {
                 StagePointerEvent::SashDown {
                     split_id,
@@ -2779,6 +2854,8 @@ impl WorkspaceStage {
                 }
             }
         }
+        self.pointer_events_scratch = pointer_events;
+        self.sync_pointer_tracking();
 
         let actions: Vec<ChromeAction> = std::mem::take(&mut *self.actions.borrow_mut());
         for action in actions {
@@ -2831,21 +2908,34 @@ impl WorkspaceStage {
             }
         }
 
-        let pane_ids: Vec<PaneId> = self.panes.keys().cloned().collect();
-        for pid in pane_ids {
-            let (retry, action_ids) = self.panes.get(&pid).map_or((false, Vec::new()), |p| {
+        let mut pane_ids = std::mem::take(&mut self.pane_ids_scratch);
+        pane_ids.clear();
+        pane_ids.extend(self.panes.keys().cloned());
+        let tick_theme = host.current_theme(reactive);
+        for pid in &pane_ids {
+            let visible = self.is_pane_visible(pid, window);
+            let (retry, action_ids) = self.panes.get(pid).map_or((false, Vec::new()), |p| {
                 (
                     std::mem::replace(&mut *p.retry_requested.borrow_mut(), false),
                     std::mem::take(&mut *p.action_requested.borrow_mut()),
                 )
             });
+            if !visible {
+                if let Some(pane) = self.panes.get_mut(pid) {
+                    pane.needs_reveal_poll = true;
+                }
+                if !retry && action_ids.is_empty() {
+                    continue;
+                }
+            } else if let Some(pane) = self.panes.get_mut(pid) {
+                pane.needs_reveal_poll = false;
+            }
             let mut outbox = WidgetOutbox::default();
-            if let Some(pane) = self.panes.get_mut(&pid)
+            if let Some(pane) = self.panes.get_mut(pid)
                 && let Some(widget) = pane.widget.as_mut()
             {
-                let theme = host.current_theme(reactive);
                 let mut ctx = WidgetContext {
-                    ui: UiContext::new(window, theme),
+                    ui: UiContext::new(window, Arc::clone(&tick_theme)),
                     reactive,
                     host,
                     scope: pane.scope,
@@ -2855,6 +2945,7 @@ impl WorkspaceStage {
                     outbox: &mut outbox,
                     missing_tab_policy: self.missing_tab_policy,
                     detach_sink: Rc::clone(&self.detach_requests),
+                    visible,
                 };
                 if retry {
                     widget.retry(&mut ctx);
@@ -2862,10 +2953,13 @@ impl WorkspaceStage {
                 for action_id in action_ids {
                     widget.on_surface_action(action_id, &mut ctx);
                 }
-                widget.poll_async(&mut ctx);
+                if visible {
+                    widget.poll_async(&mut ctx);
+                }
             }
-            self.handle_pane_outbox(&pid, outbox, window, reactive, host);
+            self.handle_pane_outbox(pid, outbox, window, reactive, host);
         }
+        self.pane_ids_scratch = pane_ids;
 
         let gallery_actions = self.gallery.drain_actions();
         for action in gallery_actions {
@@ -2895,7 +2989,7 @@ impl WorkspaceStage {
             }
         }
 
-        {
+        if self.gallery.phase() == GalleryPhase::Open {
             let theme = host.current_theme(reactive);
             let mut ui = UiContext::new(window, theme);
             self.gallery
@@ -2921,8 +3015,54 @@ impl WorkspaceStage {
 
         self.tick_drag_animations(window, reactive, host);
         self.tick_lifecycle_animations(window, reactive, host);
+        self.poll_newly_revealed_panes(window, reactive, host);
 
         self.flush_follow_hub(window, reactive, host);
+    }
+
+    fn poll_newly_revealed_panes(
+        &mut self,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) {
+        if !self.panes.values().any(|p| p.needs_reveal_poll) {
+            return;
+        }
+        let mut pane_ids = std::mem::take(&mut self.pane_ids_scratch);
+        pane_ids.clear();
+        for (pid, pane) in &self.panes {
+            if pane.needs_reveal_poll && self.is_pane_visible(pid, window) {
+                pane_ids.push(pid.clone());
+            }
+        }
+        if !pane_ids.is_empty() {
+            let theme = host.current_theme(reactive);
+            for pid in &pane_ids {
+                let mut outbox = WidgetOutbox::default();
+                if let Some(pane) = self.panes.get_mut(pid) {
+                    pane.needs_reveal_poll = false;
+                    if let Some(widget) = pane.widget.as_mut() {
+                        let mut ctx = WidgetContext {
+                            ui: UiContext::new(window, Arc::clone(&theme)),
+                            reactive,
+                            host,
+                            scope: pane.scope,
+                            pane_id: pane.id.clone(),
+                            instance_id: pane.instance_id,
+                            surface: &mut pane.surface,
+                            outbox: &mut outbox,
+                            missing_tab_policy: self.missing_tab_policy,
+                            detach_sink: Rc::clone(&self.detach_requests),
+                            visible: true,
+                        };
+                        widget.poll_async(&mut ctx);
+                    }
+                }
+                self.handle_pane_outbox(pid, outbox, window, reactive, host);
+            }
+        }
+        self.pane_ids_scratch = pane_ids;
     }
 
     pub fn refresh_theme_or_locale(
@@ -2939,6 +3079,7 @@ impl WorkspaceStage {
         let hoisted_drag_pane = self.drag_state.hoisted_pane.clone();
         let pane_ids: Vec<PaneId> = self.panes.keys().cloned().collect();
         for pid in pane_ids {
+            let visible = self.is_pane_visible(&pid, window);
             let mut outbox = WidgetOutbox::default();
             if let Some(pane) = self.panes.get_mut(&pid) {
                 let theme = host.current_theme(reactive);
@@ -2969,6 +3110,7 @@ impl WorkspaceStage {
                         outbox: &mut outbox,
                         missing_tab_policy: self.missing_tab_policy,
                         detach_sink: Rc::clone(&self.detach_requests),
+                        visible,
                     };
                     widget.on_theme_or_locale(&mut ctx);
                 } else {
@@ -3000,6 +3142,7 @@ impl WorkspaceStage {
                         outbox: &mut outbox,
                         missing_tab_policy: self.missing_tab_policy,
                         detach_sink: Rc::clone(&self.detach_requests),
+                        visible: false,
                     };
                     widget.on_theme_or_locale(&mut ctx);
                 } else {
@@ -3081,6 +3224,7 @@ impl WorkspaceStage {
                     outbox: &mut outbox,
                     missing_tab_policy: self.missing_tab_policy,
                     detach_sink: Rc::clone(&self.detach_requests),
+                    visible: false,
                 };
                 if let Some(payload) = widget.dehydrate(&mut ctx) {
                     warm_cache.store(WarmKey::pane(ws_id.clone(), pane_id), payload);
@@ -3160,6 +3304,7 @@ impl WorkspaceStage {
                     outbox: &mut outbox,
                     missing_tab_policy: self.missing_tab_policy,
                     detach_sink: Rc::clone(&self.detach_requests),
+                    visible: true,
                 };
                 reg.mount(payload, &mut ctx)
             });
@@ -3199,6 +3344,7 @@ impl WorkspaceStage {
                 follow_group: effective_group,
                 retry_requested,
                 action_requested,
+                needs_reveal_poll: false,
             },
         );
     }
@@ -3244,6 +3390,7 @@ impl WorkspaceStage {
                 .map(|p| p.id.clone())
                 .collect();
             for target_id in targets {
+                let visible = self.is_pane_visible(&target_id, window);
                 let mut outbox = WidgetOutbox::default();
                 let outcome = {
                     let Some(pane) = self.panes.get_mut(&target_id) else {
@@ -3264,6 +3411,7 @@ impl WorkspaceStage {
                         outbox: &mut outbox,
                         missing_tab_policy: self.missing_tab_policy,
                         detach_sink: Rc::clone(&self.detach_requests),
+                        visible,
                     };
                     widget.on_follow_instrument(&broadcast.selection, &mut ctx)
                 };
@@ -3420,6 +3568,7 @@ impl WorkspaceStage {
         ratio: SplitRatio,
         min_sizes: (LogicalSize, LogicalSize),
         pointer_events: PointerEventQueue,
+        pointer_tracking_active: Rc<Cell<bool>>,
     ) -> SplitContainerNodes {
         let (head_min, tail_min) = min_sizes;
         let r = ratio.get();
@@ -3509,7 +3658,13 @@ impl WorkspaceStage {
             SmolStr::new_static("pane splitter"),
             None,
         );
-        wire_sash_pointer_down(ctx.window, sash, split_id, pointer_events);
+        wire_sash_pointer_down(
+            ctx.window,
+            sash,
+            split_id,
+            pointer_events,
+            pointer_tracking_active,
+        );
         let tail_slot = ctx.mount_box(container, tail_layout, VisualStyle::default());
 
         SplitContainerNodes {
@@ -3572,6 +3727,7 @@ impl WorkspaceStage {
                     *ratio,
                     (head_min, tail_min),
                     Rc::clone(&self.pointer_events),
+                    Rc::clone(&self.pointer_tracking_active),
                 );
                 let head_slot = nodes.head_slot;
                 let tail_slot = nodes.tail_slot;
@@ -3748,6 +3904,7 @@ impl WorkspaceStage {
                 SplitRatio::HALF,
                 (head_min, tail_min),
                 Rc::clone(&self.pointer_events),
+                Rc::clone(&self.pointer_tracking_active),
             )
         };
         let (existing_slot, new_slot) = match placement {
@@ -4230,6 +4387,7 @@ fn unmount_pane_runtime(
             outbox: &mut outbox,
             missing_tab_policy: FollowMissingTabPolicy::PreviewSlot,
             detach_sink: Rc::new(RefCell::new(Vec::new())),
+            visible: false,
         };
         widget.unmount(&mut ctx);
     }
@@ -4242,6 +4400,7 @@ fn wire_sash_pointer_down(
     sash: NodeId,
     split_id: SplitId,
     queue: PointerEventQueue,
+    tracking_active: Rc<Cell<bool>>,
 ) {
     window.on_event(sash, EventPhase::Target, move |ev, win| {
         if let RoutedEvent::PointerDown {
@@ -4252,6 +4411,7 @@ fn wire_sash_pointer_down(
         } = ev.event
         {
             win.capture_pointer(sash);
+            tracking_active.set(true);
             queue.borrow_mut().push(StagePointerEvent::SashDown {
                 split_id,
                 position,
@@ -4263,17 +4423,34 @@ fn wire_sash_pointer_down(
     });
 }
 
-fn wire_stage_pointer_events(window: &mut Window, stage_root: NodeId, queue: PointerEventQueue) {
+fn wire_stage_pointer_events(
+    window: &mut Window,
+    stage_root: NodeId,
+    queue: PointerEventQueue,
+    tracking_active: Rc<Cell<bool>>,
+) {
     let handler = Rc::new(RefCell::new(
         move |ev: &ui::interaction::DispatchedEvent| match ev.event {
             RoutedEvent::PointerMove {
                 position,
                 modifiers,
             } => {
-                queue.borrow_mut().push(StagePointerEvent::PointerMove {
-                    position,
-                    modifiers,
-                });
+                if tracking_active.get() {
+                    let mut q = queue.borrow_mut();
+                    if let Some(StagePointerEvent::PointerMove {
+                        position: prev_pos,
+                        modifiers: prev_mods,
+                    }) = q.last_mut()
+                    {
+                        *prev_pos = position;
+                        *prev_mods = modifiers;
+                    } else {
+                        q.push(StagePointerEvent::PointerMove {
+                            position,
+                            modifiers,
+                        });
+                    }
+                }
                 Propagation::Continue
             }
             RoutedEvent::PointerUp {
@@ -4281,14 +4458,18 @@ fn wire_stage_pointer_events(window: &mut Window, stage_root: NodeId, queue: Poi
                 modifiers,
                 ..
             } => {
-                queue.borrow_mut().push(StagePointerEvent::PointerUp {
-                    position,
-                    modifiers,
-                });
+                if tracking_active.get() {
+                    queue.borrow_mut().push(StagePointerEvent::PointerUp {
+                        position,
+                        modifiers,
+                    });
+                }
                 Propagation::Continue
             }
             RoutedEvent::PointerCancel => {
-                queue.borrow_mut().push(StagePointerEvent::PointerCancel);
+                if tracking_active.get() {
+                    queue.borrow_mut().push(StagePointerEvent::PointerCancel);
+                }
                 Propagation::Continue
             }
             RoutedEvent::KeyDown {
@@ -4303,20 +4484,29 @@ fn wire_stage_pointer_events(window: &mut Window, stage_root: NodeId, queue: Poi
                 repeat: false,
                 ..
             } => {
-                queue
-                    .borrow_mut()
-                    .push(StagePointerEvent::ShiftModifierChanged(true));
+                if tracking_active.get() {
+                    let mut q = queue.borrow_mut();
+                    if let Some(StagePointerEvent::ShiftModifierChanged(prev)) = q.last_mut() {
+                        *prev = true;
+                    } else {
+                        q.push(StagePointerEvent::ShiftModifierChanged(true));
+                    }
+                }
                 Propagation::Continue
             }
             RoutedEvent::KeyUp {
                 key: KeyCode::ShiftLeft | KeyCode::ShiftRight,
                 modifiers,
             } => {
-                queue
-                    .borrow_mut()
-                    .push(StagePointerEvent::ShiftModifierChanged(
-                        modifiers.contains(Modifiers::SHIFT),
-                    ));
+                if tracking_active.get() {
+                    let next = modifiers.contains(Modifiers::SHIFT);
+                    let mut q = queue.borrow_mut();
+                    if let Some(StagePointerEvent::ShiftModifierChanged(prev)) = q.last_mut() {
+                        *prev = next;
+                    } else {
+                        q.push(StagePointerEvent::ShiftModifierChanged(next));
+                    }
+                }
                 Propagation::Continue
             }
             _ => Propagation::Continue,

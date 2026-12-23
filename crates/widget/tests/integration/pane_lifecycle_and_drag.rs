@@ -4067,3 +4067,133 @@ fn pane_header_tint_only_buttons_tooltips_and_four_quadrant_gpu_centering_gate()
         }
     }
 }
+
+#[test]
+fn idle_moves_skip_stage_queue_drag_moves_coalesce_and_asymmetric_drop_uses_gpu_flight() {
+    let mut h = DragHarness::build(three_pane_layout());
+    h.pump_until_settled(20);
+
+    for i in 0..16 {
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(120.0 + i as f32 * 25.0), px(220.0)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+    }
+    let idle_out = h.tick_and_render(16.6);
+    assert!(
+        idle_out.idle && !idle_out.did_layout && !idle_out.did_paint,
+        "idle pointer moves across stage must not dirty layout or paint: {:?}",
+        idle_out
+    );
+
+    let split_id = h.manager.stage().tree().split_ids()[0];
+    let sash = h.manager.stage().sash_node(split_id).expect("sash");
+    let sash_center = h
+        .headless
+        .window(h.win)
+        .expect("win")
+        .node_geometry(sash)
+        .expect("sash geom")
+        .world_rect
+        .center();
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: sash_center,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    for step in 1..=10 {
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(
+                    px(sash_center.x.value() + step as f32 * 12.0),
+                    sash_center.y,
+                ),
+                modifiers: Modifiers::empty(),
+            },
+        );
+    }
+    let _ = h.tick_and_render(16.6);
+    let ratio_after_coalesced = h
+        .manager
+        .stage()
+        .tree()
+        .ratio(split_id)
+        .expect("ratio")
+        .get();
+    assert!(
+        ratio_after_coalesced > 0.52,
+        "coalesced sash PointerMove burst must apply final pointer position, got {ratio_after_coalesced}"
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerUp {
+            position: LogicalPoint::new(px(sash_center.x.value() + 120.0), sash_center.y),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_until_settled(30);
+
+    let tl = PaneId::new_static("p-tl");
+    let right = PaneId::new_static("p-right");
+    let start = h.pane_drag_point(&tl);
+    h.pointer_down(start);
+    let r_right = h.pane_rect(&right);
+    let drop_pt = LogicalPoint::new(
+        px(r_right.origin.x.value() + r_right.size.width.value() * 0.5),
+        px(r_right.origin.y.value() + r_right.size.height.value() - 30.0),
+    );
+    h.pointer_move(drop_pt);
+    h.pump_until_settled(30);
+    h.pointer_up(drop_pt);
+
+    assert_eq!(
+        h.manager
+            .drag_state(h.headless.window(h.win).expect("win"))
+            .phase,
+        PaneDragPhase::SettlingSplit
+    );
+    let pane_host = h.manager.stage().floating_pane_host_node();
+    let initial_host_geom = h
+        .headless
+        .window(h.win)
+        .expect("win")
+        .node_geometry(pane_host)
+        .expect("pane host geom")
+        .local_rect;
+    let mut gpu_flight_frames = 0usize;
+    for _ in 0..35 {
+        let out = h.step_frame(16.6);
+        let win = h.headless.window(h.win).expect("win");
+        let st = h.manager.drag_state(win);
+        if st.phase == PaneDragPhase::SettlingSplit {
+            let cur_host_geom = win.node_geometry(pane_host).expect("host geom").local_rect;
+            assert_eq!(
+                cur_host_geom, initial_host_geom,
+                "asymmetric drop flight must animate via GPU transform without mutating pane_host layout rect"
+            );
+            if st.split_reflow_progress.is_none() && out.motion_only_update && !out.did_layout {
+                gpu_flight_frames += 1;
+            }
+        } else if st.phase == PaneDragPhase::Idle {
+            break;
+        }
+    }
+    assert!(
+        gpu_flight_frames >= 1,
+        "expected GPU motion-only tail frames during asymmetric pane drop settle"
+    );
+    assert_eq!(
+        h.manager
+            .drag_state(h.headless.window(h.win).expect("win"))
+            .phase,
+        PaneDragPhase::Idle
+    );
+}

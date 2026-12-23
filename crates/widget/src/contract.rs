@@ -88,9 +88,14 @@ pub struct WidgetContext<'a> {
     pub outbox: &'a mut WidgetOutbox,
     pub missing_tab_policy: FollowMissingTabPolicy,
     pub detach_sink: DetachDragSink,
+    pub visible: bool,
 }
 
 impl<'a> WidgetContext<'a> {
+    pub const fn is_visible(&self) -> bool {
+        self.visible
+    }
+
     pub fn set_status(&mut self, state: WidgetStatusState, has_content: bool) {
         self.surface
             .update(&mut self.ui, &self.host.language, state, has_content);

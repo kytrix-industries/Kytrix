@@ -1,7 +1,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use smol_str::SmolStr;
-use ui::{math::LogicalRect, tree::NodeId};
+use ui::math::LogicalRect;
 
 use crate::{descriptor::WidgetCategory, identity::WidgetId, persistence::PaneId};
 
@@ -43,7 +43,7 @@ pub(crate) enum GalleryAction {
     SearchChanged(SmolStr),
     ClearSearch,
     SelectCategory(Option<WidgetCategory>),
-    HoverNode { node: NodeId, entered: bool },
+    ToggleCategory(WidgetCategory),
     PickWidget(WidgetId),
     Cancel,
 }

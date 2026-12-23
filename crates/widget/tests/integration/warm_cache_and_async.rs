@@ -541,3 +541,127 @@ fn workspace_manager_round_trips_through_debounced_workspace_store() {
     let reloaded = load_or_recover(&ws_path, "Fallback").expect("reload");
     assert_eq!(reloaded.document, expected);
 }
+
+#[test]
+fn widget_channel_separate_dirty_bits_bounded_drain_and_stream_scope_fast_cleanup() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let dispatcher = Dispatcher::new();
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let wc = Arc::clone(&wake_count);
+    dispatcher.attach_waker(Arc::new(move || {
+        wc.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    let mut channel: WidgetChannel<u32, &'static str, u64> = WidgetChannel::new(8, dispatcher);
+    let sender = channel.sender();
+    sender.publish_latest("eth", 10);
+    sender.publish_latest("eth", 20);
+    for i in 0..5 {
+        sender.try_send_event(i).expect("send");
+    }
+    assert_eq!(wake_count.load(Ordering::SeqCst), 1);
+    assert!(channel.has_pending());
+    assert!(channel.has_pending_latest());
+    assert!(channel.has_pending_events());
+
+    let mut latest_buf = Vec::new();
+    channel.take_latest_into(&mut latest_buf);
+    assert_eq!(latest_buf, vec![("eth", 20)]);
+    assert!(!channel.has_pending_latest());
+    assert!(
+        channel.has_pending_events() && channel.has_pending(),
+        "draining latest must not clear pending events dirty flag"
+    );
+
+    let mut event_buf = Vec::new();
+    assert_eq!(channel.drain_events_into(2, &mut event_buf), 2);
+    assert_eq!(event_buf, vec![0, 1]);
+    assert!(
+        channel.has_pending_events(),
+        "hitting batch cap with remaining events must re-arm dirty flag"
+    );
+    assert_eq!(channel.drain_events_into(2, &mut event_buf), 2);
+    assert_eq!(event_buf, vec![0, 1, 2, 3]);
+    assert!(channel.has_pending_events());
+    assert_eq!(channel.drain_events_into(2, &mut event_buf), 1);
+    assert_eq!(event_buf, vec![0, 1, 2, 3, 4]);
+    assert!(!channel.has_pending_events());
+    assert!(!channel.has_pending());
+
+    let stale_sender = channel.sender();
+    let _ = channel.advance_epoch();
+    stale_sender.try_send_event(999).expect("stale event");
+    let fresh_sender = channel.sender();
+    fresh_sender.try_send_event(42).expect("fresh event");
+    let all = channel.drain_events_all_epochs();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].payload, 999);
+    assert_eq!(all[1].payload, 42);
+
+    let mut scope: StreamScope<&'static str> =
+        StreamScope::new(rt.handle().clone()).with_graceful_timeout(Duration::from_millis(25));
+    let done_a = Arc::new(AtomicBool::new(false));
+    let da = Arc::clone(&done_a);
+    scope.start_or_replace("done_a", |_ep, _tok| async move {
+        da.store(true, Ordering::SeqCst);
+    });
+    let done_b = Arc::new(AtomicBool::new(false));
+    let db = Arc::clone(&done_b);
+    scope.start_or_replace("done_b", |_ep, _tok| async move {
+        db.store(true, Ordering::SeqCst);
+    });
+    let wait_deadline = Instant::now() + Duration::from_secs(1);
+    while !(done_a.load(Ordering::SeqCst) && done_b.load(Ordering::SeqCst))
+        && Instant::now() < wait_deadline
+    {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    std::thread::sleep(Duration::from_millis(10));
+    assert!(scope.stop(&"done_a"));
+    scope.stop_all();
+
+    let stuck_aborted = Arc::new(AtomicBool::new(false));
+    struct DropGuard(Arc<AtomicBool>);
+    impl Drop for DropGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let sa = Arc::clone(&stuck_aborted);
+    scope.start_or_replace("stuck", |_ep, _tok| async move {
+        let _guard = DropGuard(sa);
+        std::future::pending::<()>().await;
+    });
+    scope.stop_all();
+    let abort_deadline = Instant::now() + Duration::from_secs(1);
+    while !stuck_aborted.load(Ordering::SeqCst) && Instant::now() < abort_deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        stuck_aborted.load(Ordering::SeqCst),
+        "batched watchdog must abort non-cooperative task after graceful timeout"
+    );
+
+    let drop_aborted = Arc::new(AtomicBool::new(false));
+    {
+        let mut drop_scope: StreamScope<&'static str> =
+            StreamScope::new(rt.handle().clone()).with_graceful_timeout(Duration::from_millis(25));
+        let da2 = Arc::clone(&drop_aborted);
+        drop_scope.start_or_replace("drop_stuck", |_ep, _tok| async move {
+            let _guard = DropGuard(da2);
+            std::future::pending::<()>().await;
+        });
+    }
+    let drop_deadline = Instant::now() + Duration::from_secs(1);
+    while !drop_aborted.load(Ordering::SeqCst) && Instant::now() < drop_deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        drop_aborted.load(Ordering::SeqCst),
+        "Drop batched watchdog must abort non-cooperative task after graceful timeout"
+    );
+}

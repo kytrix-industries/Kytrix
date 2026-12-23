@@ -2468,3 +2468,295 @@ fn sash_drag_session_handles_non_finite_extents_and_bounds() {
         }
     }
 }
+
+struct VisibilityPollCounters {
+    polls: AtomicUsize,
+    visible_polls: AtomicUsize,
+    actions: AtomicUsize,
+    follows: AtomicUsize,
+    hidden_callbacks: AtomicUsize,
+}
+
+struct VisibilityPollWidget {
+    counters: Arc<VisibilityPollCounters>,
+}
+
+impl Widget for VisibilityPollWidget {
+    type Config = ();
+    type Warm = ();
+
+    const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
+        WidgetId::new_static("test.vis_poll"),
+        "widget.mock.note",
+        WidgetCategory::Market,
+        IconName::Activity,
+        WidgetConfigSchemaVersion::V1,
+    )
+    .with_instrument_role(InstrumentRole::Follow(InstrumentCapabilitySpec::new(
+        CapabilityId::Candlesticks,
+    )));
+
+    fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
+        assert!(ctx.is_visible());
+        ctx.ui.mount_text(
+            init.body_slot,
+            SmolStr::new_static("vis"),
+            TextRole::Body,
+            ctx.ui.theme.palette.text_primary,
+            LayoutStyle::default(),
+        );
+        Self {
+            counters: Arc::new(VisibilityPollCounters {
+                polls: AtomicUsize::new(0),
+                visible_polls: AtomicUsize::new(0),
+                actions: AtomicUsize::new(0),
+                follows: AtomicUsize::new(0),
+                hidden_callbacks: AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.counters.polls.fetch_add(1, Ordering::SeqCst);
+        if ctx.is_visible() {
+            self.counters.visible_polls.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn on_surface_action(&mut self, _action_id: u16, ctx: &mut WidgetContext<'_>) {
+        self.counters.actions.fetch_add(1, Ordering::SeqCst);
+        if !ctx.is_visible() {
+            self.counters
+                .hidden_callbacks
+                .fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn on_follow_instrument(
+        &mut self,
+        _selection: &InstrumentSelection,
+        ctx: &mut WidgetContext<'_>,
+    ) -> FollowOutcome {
+        self.counters.follows.fetch_add(1, Ordering::SeqCst);
+        if !ctx.is_visible() {
+            self.counters
+                .hidden_callbacks
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        FollowOutcome::Accepted
+    }
+
+    fn config(&self) -> Self::Config {}
+}
+
+#[test]
+fn maximized_workspace_and_open_gallery_pause_parked_poll_async_and_resume_on_reveal() {
+    use widget::persistence::FollowGroup;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "Hidden Park Visibility Gate",
+            LogicalSize::new(px(1200.0), px(800.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = ThemeSignal::new(headless.reactive_mut(), ThemeConfig::default());
+    let host = WidgetHost::new(
+        headless.reactive_mut(),
+        rt.handle().clone(),
+        Dispatcher::new(),
+        theme,
+        test_translate(),
+    );
+    let mut registry = WidgetRegistry::new();
+    registry
+        .register_widget::<VisibilityPollWidget>()
+        .expect("register");
+
+    let canvas = {
+        let th = host.current_theme(headless.reactive());
+        let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
+        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+    };
+    let pane_a = PaneId::new_static("vis-a");
+    let pane_b = PaneId::new_static("vis-b");
+    let ws = WorkspaceId::new_static("ws-vis");
+    let doc = WorkspacesDocument {
+        schema_version: WORKSPACES_SCHEMA_VERSION,
+        active: Some(ws.clone()),
+        entries: vec![WorkspaceEntry {
+            id: ws,
+            name: SmolStr::new_static("Vis"),
+            layout: WorkspaceLayout::Split {
+                orientation: SplitOrientation::Horizontal,
+                ratio: SplitRatio::HALF,
+                head: Box::new(WorkspaceLayout::Pane {
+                    pane: PaneSpec {
+                        id: pane_a.clone(),
+                        content: PaneContentSpec::Widget {
+                            widget_id: SmolStr::new_static("test.vis_poll"),
+                            config: None,
+                        },
+                        follow_group: Some(FollowGroup::GROUP_1),
+                    },
+                }),
+                tail: Box::new(WorkspaceLayout::Pane {
+                    pane: PaneSpec {
+                        id: pane_b.clone(),
+                        content: PaneContentSpec::Widget {
+                            widget_id: SmolStr::new_static("test.vis_poll"),
+                            config: None,
+                        },
+                        follow_group: Some(FollowGroup::GROUP_1),
+                    },
+                }),
+            },
+        }],
+        widget_defaults: Default::default(),
+    };
+
+    let mut manager = {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        WorkspaceManager::mount(
+            window,
+            reactive,
+            canvas,
+            doc,
+            &registry,
+            &host,
+            FollowMissingTabPolicy::PreviewSlot,
+        )
+    };
+    let counters_a = Arc::clone(
+        &manager
+            .stage()
+            .pane_widget_ref::<VisibilityPollWidget>(&pane_a)
+            .expect("a")
+            .counters,
+    );
+    let counters_b = Arc::clone(
+        &manager
+            .stage()
+            .pane_widget_ref::<VisibilityPollWidget>(&pane_b)
+            .expect("b")
+            .counters,
+    );
+
+    let tick = |headless: &mut HeadlessApp, manager: &mut WorkspaceManager| {
+        {
+            let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+            manager.tick_pending(window, reactive, &registry, &host);
+        }
+        headless.step_window(win, 16.6).expect("step");
+    };
+
+    tick(&mut headless, &mut manager);
+    assert_eq!(counters_a.polls.load(Ordering::SeqCst), 1);
+    assert_eq!(counters_b.polls.load(Ordering::SeqCst), 1);
+    assert_eq!(counters_a.visible_polls.load(Ordering::SeqCst), 1);
+    assert_eq!(counters_b.visible_polls.load(Ordering::SeqCst), 1);
+
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        assert!(
+            manager
+                .stage_mut()
+                .toggle_maximize(&pane_a, window, reactive, &host)
+        );
+    }
+    let b_before_max = counters_b.polls.load(Ordering::SeqCst);
+    for _ in 0..8 {
+        tick(&mut headless, &mut manager);
+    }
+    assert_eq!(counters_a.polls.load(Ordering::SeqCst), 9);
+    assert_eq!(
+        counters_b.polls.load(Ordering::SeqCst),
+        b_before_max,
+        "parked pane must not run poll_async while another pane is maximized"
+    );
+
+    assert!(manager.stage().trigger_surface_action(&pane_b, 7));
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        manager
+            .stage_mut()
+            .with_pane_widget(&pane_a, window, reactive, &host, |_, ctx| {
+                ctx.publish_follow(sel("perp", 'a'));
+            });
+    }
+    tick(&mut headless, &mut manager);
+    assert_eq!(counters_b.actions.load(Ordering::SeqCst), 1);
+    assert_eq!(counters_b.follows.load(Ordering::SeqCst), 1);
+    assert_eq!(counters_b.hidden_callbacks.load(Ordering::SeqCst), 2);
+    assert_eq!(counters_b.polls.load(Ordering::SeqCst), b_before_max);
+
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        assert!(
+            manager
+                .stage_mut()
+                .toggle_maximize(&pane_a, window, reactive, &host)
+        );
+    }
+    tick(&mut headless, &mut manager);
+    assert_eq!(
+        counters_b.polls.load(Ordering::SeqCst),
+        b_before_max + 1,
+        "unmaximizing must immediately resume poll_async on frame 0 of reveal"
+    );
+    assert_eq!(
+        counters_b.visible_polls.load(Ordering::SeqCst),
+        b_before_max + 1
+    );
+
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        assert!(manager.open_gallery(&pane_a, window, reactive, &registry, &host));
+    }
+    for _ in 0..30 {
+        tick(&mut headless, &mut manager);
+        if manager.gallery_phase() == widget::pane::gallery::state::GalleryPhase::Open {
+            break;
+        }
+    }
+    assert_eq!(
+        manager.gallery_phase(),
+        widget::pane::gallery::state::GalleryPhase::Open
+    );
+    let a_at_open = counters_a.polls.load(Ordering::SeqCst);
+    let b_at_open = counters_b.polls.load(Ordering::SeqCst);
+    for _ in 0..8 {
+        tick(&mut headless, &mut manager);
+    }
+    assert_eq!(
+        counters_a.polls.load(Ordering::SeqCst),
+        a_at_open,
+        "parked gallery source pane must not poll while gallery is Open"
+    );
+    assert_eq!(
+        counters_b.polls.load(Ordering::SeqCst),
+        b_at_open,
+        "occluded sibling pane must not poll while gallery is Open"
+    );
+
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        assert!(manager.close_gallery(None, window, reactive, &registry, &host));
+    }
+    tick(&mut headless, &mut manager);
+    assert_eq!(
+        counters_a.polls.load(Ordering::SeqCst),
+        a_at_open + 1,
+        "closing gallery must immediately resume polling on reveal"
+    );
+    assert_eq!(
+        counters_b.polls.load(Ordering::SeqCst),
+        b_at_open + 1,
+        "closing gallery must immediately resume occluded pane polling"
+    );
+}

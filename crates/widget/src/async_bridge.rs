@@ -1,16 +1,17 @@
 use std::{
+    collections::hash_map::Entry,
     future::Future,
     hash::Hash,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use ahash::AHashMap;
 use parking_lot::Mutex;
-use tokio::{runtime::Handle, sync::mpsc, task::JoinHandle};
+use tokio::{runtime::Handle, sync::mpsc, task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
 use ui::runtime::types::Dispatcher;
 
@@ -35,31 +36,38 @@ pub struct CausalEvent<E> {
     pub payload: E,
 }
 
+const DIRTY_EVENTS: u8 = 1 << 0;
+const DIRTY_LATEST: u8 = 1 << 1;
+
 struct WakeGate {
-    dirty: AtomicBool,
+    dirty_bits: AtomicU8,
     dispatcher: Dispatcher,
 }
 
 impl WakeGate {
     fn new(dispatcher: Dispatcher) -> Self {
         Self {
-            dirty: AtomicBool::new(false),
+            dirty_bits: AtomicU8::new(0),
             dispatcher,
         }
     }
 
-    fn mark_dirty_and_wake(&self) {
-        if !self.dirty.swap(true, Ordering::AcqRel) {
+    fn mark_bit_and_wake(&self, bit: u8) {
+        if self.dirty_bits.fetch_or(bit, Ordering::AcqRel) == 0 {
             self.dispatcher.wake();
         }
     }
 
-    fn take_dirty(&self) -> bool {
-        self.dirty.swap(false, Ordering::AcqRel)
+    fn take_bit(&self, bit: u8) -> bool {
+        (self.dirty_bits.fetch_and(!bit, Ordering::AcqRel) & bit) != 0
     }
 
-    fn is_dirty(&self) -> bool {
-        self.dirty.load(Ordering::Acquire)
+    fn is_any_dirty(&self) -> bool {
+        self.dirty_bits.load(Ordering::Acquire) != 0
+    }
+
+    fn is_bit_dirty(&self, bit: u8) -> bool {
+        (self.dirty_bits.load(Ordering::Acquire) & bit) != 0
     }
 }
 
@@ -86,21 +94,32 @@ impl<K, V> Clone for LatestSlot<K, V> {
 impl<K: Eq + Hash, V> LatestSlot<K, V> {
     pub fn publish(&self, key: K, epoch: StreamEpoch, sequence: u64, value: V) {
         let mut guard = self.inner.lock();
-        let should_replace = match guard.get(&key) {
-            None => true,
-            Some(cur) => epoch > cur.epoch || (epoch == cur.epoch && sequence >= cur.sequence),
-        };
-        if should_replace {
-            guard.insert(
-                key,
-                LatestSlotEntry {
+        let replaced = match guard.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(LatestSlotEntry {
                     epoch,
                     sequence,
                     value,
-                },
-            );
+                });
+                true
+            }
+            Entry::Occupied(mut slot) => {
+                let cur = slot.get();
+                if epoch > cur.epoch || (epoch == cur.epoch && sequence >= cur.sequence) {
+                    slot.insert(LatestSlotEntry {
+                        epoch,
+                        sequence,
+                        value,
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if replaced {
             drop(guard);
-            self.gate.mark_dirty_and_wake();
+            self.gate.mark_bit_and_wake(DIRTY_LATEST);
         }
     }
 
@@ -116,6 +135,25 @@ impl<K: Eq + Hash, V> LatestSlot<K, V> {
             }
         }
         out
+    }
+
+    pub fn take_exact(&self, target_epoch: StreamEpoch) -> Vec<(K, V)> {
+        let mut out = Vec::new();
+        self.take_exact_into(target_epoch, &mut out);
+        out
+    }
+
+    pub fn take_exact_into(&self, target_epoch: StreamEpoch, out: &mut Vec<(K, V)>) {
+        let mut guard = self.inner.lock();
+        if guard.is_empty() {
+            return;
+        }
+        out.reserve(guard.len());
+        for (key, entry) in guard.drain() {
+            if entry.epoch == target_epoch {
+                out.push((key, entry.value));
+            }
+        }
     }
 
     pub fn clear(&self) {
@@ -158,7 +196,7 @@ impl<E, K: Eq + Hash, V> ChannelSender<E, K, V> {
                 payload,
             })
             .await?;
-        self.gate.mark_dirty_and_wake();
+        self.gate.mark_bit_and_wake(DIRTY_EVENTS);
         Ok(())
     }
 
@@ -170,7 +208,7 @@ impl<E, K: Eq + Hash, V> ChannelSender<E, K, V> {
             epoch: self.epoch,
             payload,
         })?;
-        self.gate.mark_dirty_and_wake();
+        self.gate.mark_bit_and_wake(DIRTY_EVENTS);
         Ok(())
     }
 
@@ -186,6 +224,7 @@ pub struct WidgetChannel<E, K = (), V = ()> {
     latest: LatestSlot<K, V>,
     gate: Arc<WakeGate>,
     current_epoch: StreamEpoch,
+    capacity: usize,
 }
 
 impl<E, K: Eq + Hash, V> WidgetChannel<E, K, V> {
@@ -203,6 +242,7 @@ impl<E, K: Eq + Hash, V> WidgetChannel<E, K, V> {
             latest,
             gate,
             current_epoch: StreamEpoch::new(1),
+            capacity: cap,
         }
     }
 
@@ -213,7 +253,12 @@ impl<E, K: Eq + Hash, V> WidgetChannel<E, K, V> {
     pub fn advance_epoch(&mut self) -> StreamEpoch {
         self.current_epoch = StreamEpoch::new(self.current_epoch.get().wrapping_add(1).max(1));
         self.latest.clear();
-        while self.rx.try_recv().is_ok() {}
+        let _ = self.gate.take_bit(DIRTY_EVENTS | DIRTY_LATEST);
+        for _ in 0..self.capacity {
+            if self.rx.try_recv().is_err() {
+                break;
+            }
+        }
         self.current_epoch
     }
 
@@ -238,36 +283,75 @@ impl<E, K: Eq + Hash, V> WidgetChannel<E, K, V> {
     }
 
     pub fn has_pending(&self) -> bool {
-        self.gate.is_dirty()
+        self.gate.is_any_dirty()
+    }
+
+    pub fn has_pending_events(&self) -> bool {
+        self.gate.is_bit_dirty(DIRTY_EVENTS)
+    }
+
+    pub fn has_pending_latest(&self) -> bool {
+        self.gate.is_bit_dirty(DIRTY_LATEST)
     }
 
     pub fn drain_events(&mut self) -> Vec<E> {
-        let _ = self.gate.take_dirty();
         let mut out = Vec::new();
-        while let Ok(item) = self.rx.try_recv() {
-            if item.epoch == self.current_epoch {
-                out.push(item.payload);
-            }
-        }
+        self.drain_events_into(self.capacity, &mut out);
         out
     }
 
+    pub fn drain_events_into(&mut self, max_batch: usize, out: &mut Vec<E>) -> usize {
+        let _ = self.gate.take_bit(DIRTY_EVENTS);
+        let limit = max_batch.max(1);
+        let max_reads = limit.saturating_mul(2).max(self.capacity);
+        let mut pushed = 0usize;
+        let mut reads = 0usize;
+        let mut hit_limit = false;
+        while pushed < limit && reads < max_reads {
+            match self.rx.try_recv() {
+                Ok(item) => {
+                    reads += 1;
+                    if item.epoch == self.current_epoch {
+                        out.push(item.payload);
+                        pushed += 1;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if pushed == limit || reads == max_reads {
+            hit_limit = !self.rx.is_empty();
+        }
+        if hit_limit {
+            self.gate.mark_bit_and_wake(DIRTY_EVENTS);
+        }
+        pushed
+    }
+
     pub fn drain_events_all_epochs(&mut self) -> Vec<CausalEvent<E>> {
-        let _ = self.gate.take_dirty();
+        let _ = self.gate.take_bit(DIRTY_EVENTS);
         let mut out = Vec::new();
-        while let Ok(item) = self.rx.try_recv() {
-            out.push(item);
+        let limit = self.capacity;
+        while out.len() < limit {
+            match self.rx.try_recv() {
+                Ok(item) => out.push(item),
+                Err(_) => break,
+            }
+        }
+        if out.len() == limit && !self.rx.is_empty() {
+            self.gate.mark_bit_and_wake(DIRTY_EVENTS);
         }
         out
     }
 
     pub fn take_latest(&self) -> Vec<(K, V)> {
-        let _ = self.gate.take_dirty();
-        self.latest
-            .take_matching(self.current_epoch)
-            .into_iter()
-            .filter_map(|(k, epoch, v)| (epoch == self.current_epoch).then_some((k, v)))
-            .collect()
+        let _ = self.gate.take_bit(DIRTY_LATEST);
+        self.latest.take_exact(self.current_epoch)
+    }
+
+    pub fn take_latest_into(&self, out: &mut Vec<(K, V)>) {
+        let _ = self.gate.take_bit(DIRTY_LATEST);
+        self.latest.take_exact_into(self.current_epoch, out);
     }
 }
 
@@ -342,7 +426,7 @@ impl<Slot: Clone + Eq + Hash + Send + 'static, Out: Send + 'static> KeyedRpcRunn
                     request_id,
                     result,
                 });
-                gate.mark_dirty_and_wake();
+                gate.mark_bit_and_wake(DIRTY_EVENTS);
             }
         });
         self.active.insert(
@@ -382,7 +466,7 @@ impl<Slot: Clone + Eq + Hash + Send + 'static, Out: Send + 'static> KeyedRpcRunn
     }
 
     pub fn drain(&mut self) -> Vec<RpcCompletion<Slot, Out>> {
-        let _ = self.gate.take_dirty();
+        let _ = self.gate.take_bit(DIRTY_EVENTS);
         let mut out = Vec::new();
         while let Ok(item) = self.rx.try_recv() {
             let matches_active = self
@@ -468,40 +552,43 @@ impl<K: Clone + Eq + Hash + Send + 'static> StreamScope<K> {
             return false;
         };
         stream.token.cancel();
-        let timeout = self.graceful_timeout;
-        let handle = stream.handle;
-        self.runtime.spawn(async move {
-            let abort_handle = handle.abort_handle();
-            if tokio::time::timeout(timeout, handle).await.is_err() {
-                abort_handle.abort();
-            }
-        });
+        if !stream.handle.is_finished() {
+            spawn_abort_watchdog(&self.runtime, vec![stream.handle], self.graceful_timeout);
+        }
         true
     }
 
     pub fn stop_all(&mut self) {
-        let timeout = self.graceful_timeout;
-        let streams: Vec<ManagedStream> = self.active.drain().map(|(_, s)| s).collect();
-        for stream in streams {
+        let mut unfinished = Vec::new();
+        for (_, stream) in self.active.drain() {
             stream.token.cancel();
-            let handle = stream.handle;
-            self.runtime.spawn(async move {
-                let abort_handle = handle.abort_handle();
-                if tokio::time::timeout(timeout, handle).await.is_err() {
-                    abort_handle.abort();
-                }
-            });
+            if !stream.handle.is_finished() {
+                unfinished.push(stream.handle);
+            }
+        }
+        if !unfinished.is_empty() {
+            spawn_abort_watchdog(&self.runtime, unfinished, self.graceful_timeout);
         }
     }
 
     pub async fn shutdown(mut self) {
         self.root_token.cancel();
-        let timeout = self.graceful_timeout;
+        let deadline = Instant::now() + self.graceful_timeout;
         let streams: Vec<ManagedStream> = self.active.drain().map(|(_, s)| s).collect();
-        for stream in streams {
+        for stream in &streams {
             stream.token.cancel();
+        }
+        for stream in streams {
+            if stream.handle.is_finished() {
+                continue;
+            }
             let abort_handle = stream.handle.abort_handle();
-            if tokio::time::timeout(timeout, stream.handle).await.is_err() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero()
+                || tokio::time::timeout(remaining, stream.handle)
+                    .await
+                    .is_err()
+            {
                 abort_handle.abort();
             }
         }
@@ -532,16 +619,31 @@ impl<K: Clone + Eq + Hash + Send + 'static> StreamScope<K> {
 impl<K> Drop for StreamScope<K> {
     fn drop(&mut self) {
         self.root_token.cancel();
-        let timeout = self.graceful_timeout;
+        let mut unfinished = Vec::new();
         for (_, stream) in self.active.drain() {
             stream.token.cancel();
-            let handle = stream.handle;
-            self.runtime.spawn(async move {
-                let abort_handle = handle.abort_handle();
-                if tokio::time::timeout(timeout, handle).await.is_err() {
-                    abort_handle.abort();
-                }
-            });
+            if !stream.handle.is_finished() {
+                unfinished.push(stream.handle);
+            }
+        }
+        if !unfinished.is_empty() {
+            spawn_abort_watchdog(&self.runtime, unfinished, self.graceful_timeout);
         }
     }
+}
+
+fn spawn_abort_watchdog(runtime: &Handle, handles: Vec<JoinHandle<()>>, timeout: Duration) {
+    runtime.spawn(async move {
+        let deadline = Instant::now() + timeout;
+        for handle in handles {
+            if handle.is_finished() {
+                continue;
+            }
+            let abort_handle = handle.abort_handle();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || tokio::time::timeout(remaining, handle).await.is_err() {
+                abort_handle.abort();
+            }
+        }
+    });
 }

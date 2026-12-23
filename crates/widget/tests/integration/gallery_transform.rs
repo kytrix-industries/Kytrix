@@ -519,3 +519,172 @@ fn search_filter_pills_narrow_layout_and_theme_locale_live_switch() {
         body_vp.id
     );
 }
+
+#[test]
+fn gallery_surgical_reparent_gpu_morph_and_zero_card_churn_on_search_and_hover() {
+    let (doc, _tl, _tr, _bl, br) = build_quad_workspace();
+    let mut h = WidgetHarness::for_workspace(
+        i18n_locales::catalog::embedded(),
+        build_mock_registry(),
+        doc,
+        LogicalSize::new(px(1200.0), px(760.0)),
+        HeadlessBackend::Auto,
+        |_, _, _| {},
+    );
+    h.pump_until_idle(20);
+
+    let split_ids = h.manager.stage().tree().split_ids();
+    assert_eq!(split_ids.len(), 3);
+    let sashes_before: Vec<_> = split_ids
+        .iter()
+        .map(|&sid| h.manager.stage().sash_node(sid).expect("sash"))
+        .collect();
+
+    {
+        let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        assert!(
+            h.manager
+                .open_gallery(&br, window, reactive, &h.registry, &h.host)
+        );
+    }
+    let sashes_after_open: Vec<_> = split_ids
+        .iter()
+        .map(|&sid| h.manager.stage().sash_node(sid).expect("sash"))
+        .collect();
+    assert_eq!(
+        sashes_after_open, sashes_before,
+        "opening gallery must surgically reparent without rebuilding split DOM"
+    );
+
+    h.pump_frame(16.0);
+    let mut open_motion_only_frames = 0usize;
+    for _ in 0..10 {
+        let out = h.pump_frame(18.0);
+        if h.manager.gallery_phase() == GalleryPhase::Opening {
+            assert!(
+                !out.did_layout && !out.did_paint && out.motion_only_update,
+                "gallery opening morph frame must run strictly on GPU motion-only fast path: {:?}",
+                out
+            );
+            open_motion_only_frames += 1;
+        }
+    }
+    assert!(open_motion_only_frames >= 6);
+
+    for _ in 0..20 {
+        h.pump_frame(20.0);
+        if h.manager.gallery_phase() == GalleryPhase::Open {
+            break;
+        }
+    }
+    assert_eq!(h.manager.gallery_phase(), GalleryPhase::Open);
+    h.pump_until_idle(10);
+
+    for _ in 0..5 {
+        let out = h.pump_frame(16.6);
+        assert!(
+            out.idle,
+            "open gallery must stay strictly idle between edits"
+        );
+    }
+
+    let news_card_initial =
+        assertions::find_node_by_a11y(h.window(), accesskit::Role::Button, "News")
+            .expect("news card");
+    let hover_x = news_card_initial.x + news_card_initial.width * 0.5;
+    let hover_y = news_card_initial.y + news_card_initial.height * 0.5;
+    h.hover(hover_x, hover_y);
+    let hover_anim = h.pump_frame(16.6);
+    assert!(
+        !hover_anim.did_layout && !hover_anim.did_paint,
+        "hovering gallery card must animate via GPU NodeStateStyle without scene rebuild"
+    );
+
+    h.click_a11y(
+        accesskit::Role::TextInput,
+        "Search widgets by name or capability...",
+    );
+    h.type_text("news");
+    h.pump_frames(2, 16.0);
+    assert_eq!(h.manager.gallery_state(&h.registry).visible_widget_count, 1);
+    let news_card_filtered =
+        assertions::find_node_by_a11y(h.window(), accesskit::Role::Button, "News")
+            .expect("news card after search");
+    assert_eq!(
+        news_card_filtered.id, news_card_initial.id,
+        "search filtering must retain mounted card NodeIds without teardown/remount"
+    );
+
+    h.type_text("zzz");
+    h.pump_frames(2, 16.0);
+    assert_eq!(h.manager.gallery_state(&h.registry).visible_widget_count, 0);
+    let nodes_at_empty = h.window().live_node_count();
+    h.type_text("z");
+    h.pump_frames(2, 16.0);
+    assert_eq!(h.manager.gallery_state(&h.registry).visible_widget_count, 0);
+    assert_eq!(h.window().live_node_count(), nodes_at_empty);
+
+    h.click_a11y(accesskit::Role::Button, "Clear filters");
+    h.pump_frames(2, 16.0);
+    assert_eq!(h.manager.gallery_state(&h.registry).visible_widget_count, 6);
+    let news_card_restored =
+        assertions::find_node_by_a11y(h.window(), accesskit::Role::Button, "News")
+            .expect("news card restored");
+    assert_eq!(news_card_restored.id, news_card_initial.id);
+
+    let all_pill = assertions::find_node_by_a11y(h.window(), accesskit::Role::Button, "All (6)")
+        .expect("all pill");
+    h.click_a11y(accesskit::Role::Button, "On-Chain Wallets (1)");
+    h.pump_frames(2, 16.0);
+    assert_eq!(h.manager.gallery_state(&h.registry).visible_widget_count, 1);
+    let all_pill_after =
+        assertions::find_node_by_a11y(h.window(), accesskit::Role::Button, "All (6)")
+            .expect("all pill retained");
+    assert_eq!(
+        all_pill_after.id, all_pill.id,
+        "toggling category filter must update filter pills in-place"
+    );
+    h.click_node(all_pill_after.id);
+    h.pump_frames(2, 16.0);
+    assert_eq!(h.manager.gallery_state(&h.registry).visible_widget_count, 6);
+
+    h.click_a11y(accesskit::Role::Button, "Crypto Wallets");
+    let sashes_during_close: Vec<_> = split_ids
+        .iter()
+        .map(|&sid| h.manager.stage().sash_node(sid).expect("sash"))
+        .collect();
+    assert_eq!(
+        sashes_during_close, sashes_before,
+        "picking widget from gallery must not rebuild split DOM"
+    );
+    h.pump_frame(16.0);
+    let mut close_motion_only_frames = 0usize;
+    for _ in 0..8 {
+        let out = h.pump_frame(18.0);
+        if h.manager.gallery_phase() == GalleryPhase::Closing {
+            assert!(
+                !out.did_layout && !out.did_paint && out.motion_only_update,
+                "gallery closing morph frame must run strictly on GPU motion-only fast path: {:?}",
+                out
+            );
+            close_motion_only_frames += 1;
+        }
+    }
+    assert!(close_motion_only_frames >= 4);
+
+    for _ in 0..20 {
+        h.pump_frame(20.0);
+        if h.manager.gallery_phase() == GalleryPhase::Closed {
+            break;
+        }
+    }
+    assert_eq!(h.manager.gallery_phase(), GalleryPhase::Closed);
+    let sashes_after_close: Vec<_> = split_ids
+        .iter()
+        .map(|&sid| h.manager.stage().sash_node(sid).expect("sash"))
+        .collect();
+    assert_eq!(
+        sashes_after_close, sashes_before,
+        "closing gallery must surgically restore pane without rebuilding split DOM"
+    );
+}
