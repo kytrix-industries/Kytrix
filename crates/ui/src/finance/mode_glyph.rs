@@ -1,6 +1,7 @@
 use crate::{
     app::Window,
     chart::{BarInstance, ChartContent},
+    color::Color,
     kit::context::{UiContext, ls},
     theme::{IconSize, Theme},
     tree::NodeId,
@@ -26,11 +27,14 @@ pub struct MarketModeGlyphHandle {
     node: NodeId,
     kind: MarketModeGlyphKind,
     active: bool,
+    up_color: Color,
+    down_color: Color,
+    neutral_color: Color,
 }
 
 const Y_RANGES: [(f32, f32); 4] = [(1.0, 3.0), (5.0, 7.0), (9.0, 11.0), (13.0, 15.0)];
 
-fn build_chart(theme: &Theme, kind: MarketModeGlyphKind, active: bool) -> ChartContent {
+fn resolved_colors(theme: &Theme, active: bool) -> (Color, Color, Color) {
     let alpha = if active { 1.0 } else { 0.65 };
     let up = theme.market_color(true).with_opacity(alpha);
     let down = theme.market_color(false).with_opacity(alpha);
@@ -39,6 +43,10 @@ fn build_chart(theme: &Theme, kind: MarketModeGlyphKind, active: bool) -> ChartC
     } else {
         theme.palette.text_dim
     };
+    (up, down, neutral)
+}
+
+fn build_chart(kind: MarketModeGlyphKind, up: Color, down: Color, neutral: Color) -> ChartContent {
     let ((lx, lw), (rx, rw)) = match kind {
         MarketModeGlyphKind::StreamSplit => ((4.0, 6.0), (12.0, 6.0)),
         _ => ((3.5, 5.0), (11.5, 7.0)),
@@ -75,9 +83,10 @@ impl MarketModeGlyph {
 
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> MarketModeGlyphHandle {
         let icon_px = IconSize::Sm.px();
+        let (up_color, down_color, neutral_color) = resolved_colors(&ctx.theme, self.active);
         let node = ctx.mount_chart(
             parent,
-            build_chart(&ctx.theme, self.kind, self.active),
+            build_chart(self.kind, up_color, down_color, neutral_color),
             ls().size(icon_px, icon_px).flex_shrink(0.0),
         );
         ctx.window.set_pointer_transparent(node, true);
@@ -86,6 +95,9 @@ impl MarketModeGlyph {
             node,
             kind: self.kind,
             active: self.active,
+            up_color,
+            down_color,
+            neutral_color,
         }
     }
 }
@@ -107,8 +119,22 @@ impl MarketModeGlyphHandle {
         if !window.is_alive(self.node) {
             return false;
         }
+        let (up_color, down_color, neutral_color) = resolved_colors(theme, active);
+        if self.active == active
+            && self.up_color == up_color
+            && self.down_color == down_color
+            && self.neutral_color == neutral_color
+        {
+            return false;
+        }
         self.active = active;
-        window.set_chart(self.node, build_chart(theme, self.kind, active));
+        self.up_color = up_color;
+        self.down_color = down_color;
+        self.neutral_color = neutral_color;
+        window.set_chart(
+            self.node,
+            build_chart(self.kind, up_color, down_color, neutral_color),
+        );
         true
     }
 }

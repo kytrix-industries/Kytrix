@@ -632,6 +632,7 @@ pub struct SearchInputHandle {
     spinner_slot: NodeId,
     clear_slot: NodeId,
     clear_btn: ButtonHandle,
+    clear_visible: Rc<Cell<bool>>,
     size: ControlSize,
     chrome_well: bool,
     disabled: bool,
@@ -675,7 +676,10 @@ impl SearchInputHandle {
 
     pub fn set_value(&mut self, window: &mut Window, value: &str, emit: bool) -> bool {
         let chg = window.set_editor_text_undoable(self.text_node, value, emit);
-        let _ = window.set_layout_style(self.clear_slot, clear_button_layout(!value.is_empty()));
+        let vis = !value.is_empty();
+        if self.clear_visible.replace(vis) != vis {
+            let _ = window.set_layout_style(self.clear_slot, clear_button_layout(vis));
+        }
         chg
     }
 
@@ -847,25 +851,37 @@ impl SearchInput {
             self.invalid,
             is_blocked,
         );
+        let clear_visible = Rc::new(Cell::new(has_val));
         let cs_click = clear_slot;
+        let cv_click = Rc::clone(&clear_visible);
         ctx.window
             .on_event(btn_node, EventPhase::Target, move |_, win| {
                 if clear_flag.replace(false) {
                     win.clear_editor(tn, true);
-                    let _ = win.set_layout_style(cs_click, clear_button_layout(false));
+                    if cv_click.replace(false) {
+                        let _ = win.set_layout_style(cs_click, clear_button_layout(false));
+                    }
                 }
                 Propagation::Continue
             });
-        let show_clear = Rc::new(Cell::new(has_val));
-        let show_ref = Rc::clone(&show_clear);
         let cs_ed = clear_slot;
-        ctx.window.on_editor_change(core.text_node, move |next| {
-            show_ref.set(!next.is_empty());
-        });
+        let cv_ed = Rc::clone(&clear_visible);
         ctx.window
-            .on_event(core.text_node, EventPhase::Target, move |_, win| {
-                let vis = win.editor_text(tn).is_some_and(|t| !t.is_empty());
-                let _ = win.set_layout_style(cs_ed, clear_button_layout(vis));
+            .on_event(core.text_node, EventPhase::Target, move |ev, win| {
+                if matches!(
+                    ev.event,
+                    RoutedEvent::KeyDown { .. }
+                        | RoutedEvent::KeyUp { .. }
+                        | RoutedEvent::Click { .. }
+                        | RoutedEvent::PointerDown { .. }
+                        | RoutedEvent::FocusIn
+                        | RoutedEvent::FocusOut
+                ) {
+                    let vis = win.editor(tn).is_some_and(|e| !e.buffer.is_empty());
+                    if cv_ed.replace(vis) != vis {
+                        let _ = win.set_layout_style(cs_ed, clear_button_layout(vis));
+                    }
+                }
                 Propagation::Continue
             });
         SearchInputHandle {
@@ -875,6 +891,7 @@ impl SearchInput {
             spinner_slot: core.spinner_slot,
             clear_slot,
             clear_btn,
+            clear_visible,
             size: self.size,
             chrome_well: self.chrome_well,
             disabled: self.disabled,
@@ -890,35 +907,17 @@ impl SearchInput {
         &self,
         ctx: &mut UiContext<'_>,
         parent: NodeId,
-        mut on_change: Box<dyn FnMut(SmolStr)>,
+        on_change: Box<dyn FnMut(SmolStr)>,
         on_submit: Box<dyn FnMut(SmolStr)>,
     ) -> SearchInputHandle {
         let handle = self.mount(ctx, parent);
-        let cs = handle.clear_slot;
-        let tn = handle.text_node;
-        let blk_c = Rc::clone(&handle.blocked);
-        ctx.window.on_editor_change(tn, move |next| {
-            if !blk_c.get() {
-                on_change(SmolStr::from(next));
-            }
-        });
-        let blk_s = Rc::clone(&handle.blocked);
-        let mut on_sub = on_submit;
-        ctx.window.on_event(tn, EventPhase::Target, move |ev, win| {
-            let vis = win.editor_text(tn).is_some_and(|t| !t.is_empty());
-            let _ = win.set_layout_style(cs, clear_button_layout(vis));
-            if !blk_s.get()
-                && let RoutedEvent::KeyDown {
-                    key: KeyCode::Enter,
-                    ..
-                } = &ev.event
-            {
-                let val = win.editor_text(tn).map(SmolStr::from).unwrap_or_default();
-                on_sub(val);
-                return Propagation::Stop;
-            }
-            Propagation::Continue
-        });
+        wire_editor_callbacks(
+            ctx,
+            handle.text_node,
+            Rc::clone(&handle.blocked),
+            on_change,
+            on_submit,
+        );
         handle
     }
 }

@@ -9,6 +9,7 @@ use smol_str::{SmolStr, format_smolstr};
 use taffy::style::LengthPercentageAuto;
 
 use crate::{
+    animation::PropertyKind,
     app::Window,
     color::Color,
     controls::{input::SearchInput, navigation::ScrollArea},
@@ -23,7 +24,7 @@ use crate::{
         interactive::{OverlayDirection, OverlayTransition, is_activate, st_bg},
         surface::EmptyState,
     },
-    math::{LogicalEdges, LogicalPoint, LogicalPx, px},
+    math::{LogicalEdges, LogicalPoint, LogicalPx, clamp_f32, px},
     resources::{ImageContent, ImageFit},
     style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, NodeStateStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
@@ -344,6 +345,7 @@ fn sync_trigger_display(
     selected: Option<usize>,
     placeholder: &SmolStr,
     ghost: bool,
+    fit_content: bool,
     theme: &Theme,
 ) {
     let p = theme.palette;
@@ -362,9 +364,16 @@ fn sync_trigger_display(
     if let Some(ln) = label_node
         && let Some(mut c) = window.text_content(ln).cloned()
     {
-        (c.text, c.version) = (cur.clone(), c.version.wrapping_add(1));
-        c.style_override.as_mut().expect("trigger text style").color = fg;
-        window.set_text_content(ln, c);
+        let color_changed = c.style_override.as_ref().is_none_or(|s| s.color != fg);
+        if c.text != cur || color_changed {
+            (c.text, c.version) = (cur.clone(), c.version.wrapping_add(1));
+            c.style_override.as_mut().expect("trigger text style").color = fg;
+            if fit_content {
+                window.set_text_content(ln, c);
+            } else {
+                window.set_text_content_paint_only(ln, c);
+            }
+        }
     }
     if let Some(in_node) = trigger_icon_node
         && let Some(ic_name) = sel_opt.and_then(|o| o.icon)
@@ -431,6 +440,24 @@ fn slot_row_layout(top_px: f32, row_h: LogicalPx, pad_x: LogicalPx) -> LayoutSty
     lay
 }
 
+fn same_tabular_text_width(a: &str, b: &str) -> bool {
+    !a.is_empty()
+        && a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .all(|(ba, bb)| ba == bb || (ba.is_ascii_digit() && bb.is_ascii_digit()))
+}
+
+fn hide_option_slot(window: &mut Window, slot: &OptionRowSlot) {
+    let _ = window.set_visual_style(slot.row, VisualStyle::default().with_opacity(0.0));
+    window.set_pointer_transparent(slot.row, true);
+    window.set_a11y_hidden(slot.row, true);
+    window.set_focus_policy(slot.row, FocusPolicy::None);
+    slot.vis_visible.set(false);
+    slot.bound_vis_idx.set(None);
+    slot.bound_opt_idx.set(None);
+}
+
 fn total_height_for(total_items: usize, row_h: f32) -> f32 {
     if total_items == 0 {
         0.0
@@ -446,7 +473,7 @@ fn initial_scroll_y(total_items: usize, init_hi: usize, row_h: f32, list_max_h: 
     let max_scroll = (total_h - eff_vp_h).max(0.0);
     let row_bot = init_hi as f32 * stride + row_h;
     if row_bot > eff_vp_h {
-        (row_bot - eff_vp_h).clamp(0.0, max_scroll)
+        clamp_f32(row_bot - eff_vp_h, 0.0, max_scroll)
     } else {
         0.0
     }
@@ -472,14 +499,14 @@ fn ensure_vis_row_visible(
         fallback_vp_h.min(total_h)
     };
     let max_y = (total_h - vp_h).max(0.0);
-    let next_y = if row_top < cur_y {
+    let raw_next = if row_top < cur_y {
         row_top
     } else if row_bot > cur_y + vp_h {
         row_bot - vp_h
     } else {
         cur_y
-    }
-    .clamp(0.0, max_y);
+    };
+    let next_y = clamp_f32(raw_next, 0.0, max_y);
     if (next_y - cur_y).abs() > 0.25 {
         let max_known_y = (window.scroll_content_size(vp).height.0 - real_vp_h).max(0.0);
         if has_layout && next_y <= max_known_y {
@@ -513,7 +540,6 @@ struct OptionListPool {
     slots: Vec<OptionRowSlot>,
     row_h: f32,
     list_max_h: f32,
-    pad_x: LogicalPx,
     vis_col_height: Option<f32>,
     vis_empty_visible: bool,
 }
@@ -539,7 +565,8 @@ impl OptionListPool {
             ls().relative()
                 .width_percent(1.0)
                 .height(px(0.0))
-                .flex_shrink(0.0),
+                .flex_shrink(0.0)
+                .overflow_hidden(),
         );
         let empty_node = empty_label.map(|lbl| {
             let en = EmptyState::new(lbl)
@@ -551,15 +578,17 @@ impl OptionListPool {
         });
 
         let first_icon = options.iter().find_map(|o| o.icon);
-        let has_any_meta = options.iter().any(|o| o.meta.is_some());
+        let all_have_icon = first_icon.is_some() && options.iter().all(|o| o.icon.is_some());
+        let first_meta = options.iter().find_map(|o| o.meta.as_ref());
+        let has_any_meta = first_meta.is_some();
+        let all_have_meta = has_any_meta && options.iter().all(|o| o.meta.is_some());
         let mut slots = Vec::with_capacity(pool_len);
-        for _ in 0..pool_len {
+        for slot_idx in 0..pool_len {
+            let base_top = slot_idx as f32 * stride;
             let row = ctx.mount_box(
                 items_col,
-                ls().display_none(),
-                VisualStyle::default()
-                    .with_background(Color::TRANSPARENT)
-                    .with_radius(ctx.theme.radius.base),
+                slot_row_layout(base_top, px(row_h), sp.sm),
+                VisualStyle::default().with_opacity(0.0),
             );
             ctx.configure_interactive(
                 row,
@@ -570,6 +599,11 @@ impl OptionListPool {
                 Cursor::Pointer,
             );
             ctx.set_a11y_selected(row, Some(false));
+            ctx.window.set_pointer_transparent(row, true);
+            ctx.window.set_a11y_hidden(row, true);
+            ctx.window.set_focus_policy(row, FocusPolicy::None);
+            ctx.window
+                .set_motion_scalar(row, PropertyKind::TranslateY, 0.0);
             ctx.window
                 .set_state_style(row, row_state_style(&ctx.theme, Color::TRANSPARENT));
 
@@ -590,7 +624,9 @@ impl OptionListPool {
             let opt_icon = first_icon.map(|icon_name| {
                 let icon_node = ctx.icon(row, icon_name, IconSize::Sm.px().0, p.text_secondary);
                 ctx.set_pointer_transparent(icon_node);
-                ctx.set_layout_style(icon_node, ls().display_none());
+                if !all_have_icon {
+                    ctx.set_layout_style(icon_node, ls().display_none());
+                }
                 icon_node
             });
 
@@ -602,10 +638,17 @@ impl OptionListPool {
             );
 
             let meta = has_any_meta.then(|| {
-                let mut ms = ctx.theme.text_style(TextRole::Meta, p.text_muted);
+                let mut ms = ctx.theme.text_style(TextRole::Meta, p.text_muted).tabular();
                 (ms.wrap, ms.max_lines) = (TextWrap::NoWrap, Some(1));
-                let mn =
-                    ctx.mount_text_styled(row, SmolStr::new_static(""), ms, ls().display_none());
+                let (init_meta, meta_lay) = if all_have_meta {
+                    (
+                        first_meta.cloned().unwrap_or_default(),
+                        ls().flex_shrink(0.0),
+                    )
+                } else {
+                    (SmolStr::new_static(""), ls().display_none())
+                };
+                let mn = ctx.mount_text_styled(row, init_meta, ms, meta_lay);
                 ctx.set_pointer_transparent(mn);
                 mn
             });
@@ -634,10 +677,10 @@ impl OptionListPool {
                 vis_selected: Cell::new(false),
                 vis_highlighted: Cell::new(false),
                 vis_visible: Cell::new(false),
-                vis_icon_visible: Cell::new(false),
+                vis_icon_visible: Cell::new(all_have_icon),
                 vis_icon_name: Cell::new(first_icon),
                 vis_icon_selected: Cell::new(false),
-                vis_meta_visible: Cell::new(false),
+                vis_meta_visible: Cell::new(all_have_meta),
             });
         }
 
@@ -647,7 +690,6 @@ impl OptionListPool {
             slots,
             row_h,
             list_max_h,
-            pad_x: sp.sm,
             vis_col_height: None,
             vis_empty_visible: false,
         }
@@ -686,10 +728,7 @@ impl OptionListPool {
             }
             for slot in &self.slots {
                 if slot.vis_visible.get() {
-                    let _ = window.set_layout_style(slot.row, ls().display_none());
-                    slot.vis_visible.set(false);
-                    slot.bound_vis_idx.set(None);
-                    slot.bound_opt_idx.set(None);
+                    hide_option_slot(window, slot);
                 }
             }
             return false;
@@ -709,7 +748,8 @@ impl OptionListPool {
                 ls().relative()
                     .width_percent(1.0)
                     .height(px(total_h))
-                    .flex_shrink(0.0),
+                    .flex_shrink(0.0)
+                    .overflow_hidden(),
             );
             self.vis_col_height = Some(total_h);
         }
@@ -720,7 +760,7 @@ impl OptionListPool {
             total_h.min(self.list_max_h)
         };
         let max_scroll = (total_h - eff_vp_h).max(0.0);
-        let sy = scroll_y.clamp(0.0, max_scroll);
+        let sy = clamp_f32(scroll_y, 0.0, max_scroll);
         let stride = self.row_h + ROW_GAP_PX;
         let first = ((sy / stride).floor().max(0.0) as usize).min(total_items - 1);
         let last = (((sy + eff_vp_h) / stride).floor().max(0.0) as usize)
@@ -741,10 +781,7 @@ impl OptionListPool {
                     if focus_fallback.is_some() && focused_now == Some(slot.row) {
                         need_focus_fallback = true;
                     }
-                    let _ = window.set_layout_style(slot.row, ls().display_none());
-                    slot.vis_visible.set(false);
-                    slot.bound_vis_idx.set(None);
-                    slot.bound_opt_idx.set(None);
+                    hide_option_slot(window, slot);
                 }
                 continue;
             }
@@ -761,13 +798,16 @@ impl OptionListPool {
                 need_focus_fallback = true;
             }
 
-            if !slot.vis_visible.get() || slot.bound_vis_idx.get() != Some(vis_idx) {
-                let top_px = vis_idx as f32 * stride;
-                let _ = window.set_layout_style(
-                    slot.row,
-                    slot_row_layout(top_px, px(self.row_h), self.pad_x),
-                );
-                slot.vis_visible.set(true);
+            let was_visible = slot.vis_visible.get();
+            if !was_visible || slot.bound_vis_idx.get() != Some(vis_idx) {
+                let delta_y = (vis_idx as f32 - slot_idx as f32) * stride;
+                window.set_motion_scalar(slot.row, PropertyKind::TranslateY, delta_y);
+                if !was_visible {
+                    window.set_pointer_transparent(slot.row, false);
+                    window.set_a11y_hidden(slot.row, false);
+                    window.set_focus_policy(slot.row, FocusPolicy::TabStop);
+                    slot.vis_visible.set(true);
+                }
                 slot.bound_vis_idx.set(Some(vis_idx));
             }
 
@@ -779,11 +819,20 @@ impl OptionListPool {
                 if let Some(meta_node) = slot.meta {
                     match &opt.meta {
                         Some(m) => {
-                            if !slot.vis_meta_visible.get() {
+                            let was_meta_vis = slot.vis_meta_visible.get();
+                            if !was_meta_vis {
                                 let _ = window.set_layout_style(meta_node, ls().flex_shrink(0.0));
                                 slot.vis_meta_visible.set(true);
                             }
-                            let _ = window.set_text(meta_node, m.clone());
+                            let paint_only = was_meta_vis
+                                && window
+                                    .text(meta_node)
+                                    .is_some_and(|prev| same_tabular_text_width(prev, m.as_str()));
+                            if paint_only {
+                                let _ = window.set_text_paint_only(meta_node, m.clone());
+                            } else {
+                                let _ = window.set_text(meta_node, m.clone());
+                            }
                         }
                         None => {
                             if slot.vis_meta_visible.get() {
@@ -827,7 +876,7 @@ impl OptionListPool {
 
             let sel_changed = slot.vis_selected.get() != is_sel;
             let hi_changed = slot.vis_highlighted.get() != is_hi;
-            if sel_changed || hi_changed {
+            if !was_visible || sel_changed || hi_changed {
                 let bg = row_bg(theme, is_sel, is_hi);
                 let _ = window.set_visual_style(
                     slot.row,
@@ -835,7 +884,9 @@ impl OptionListPool {
                         .with_background(bg)
                         .with_radius(theme.radius.base),
                 );
-                window.set_state_style(slot.row, row_state_style(theme, bg));
+                if sel_changed || hi_changed {
+                    window.set_state_style(slot.row, row_state_style(theme, bg));
+                }
                 if sel_changed {
                     window.set_a11y_selected(slot.row, Some(is_sel));
                     let _ = window.set_visual_style(
@@ -871,6 +922,7 @@ struct SelectState {
 
 struct SelectRt {
     placeholder: SmolStr,
+    fit_content: bool,
     min_w: f32,
     max_h: f32,
     popup_side: PopupSide,
@@ -929,6 +981,7 @@ impl SelectHandle {
                 clamped,
                 &self.rt.placeholder,
                 self.rt.ghost,
+                self.rt.fit_content,
                 theme,
             );
             let vp = st.open.as_ref().map(|o| o.vp);
@@ -982,6 +1035,7 @@ impl SelectHandle {
             st.selected,
             &self.rt.placeholder,
             self.rt.ghost,
+            self.rt.fit_content,
             theme,
         );
     }
@@ -1163,6 +1217,7 @@ impl Select {
         let selected = self.selected.filter(|&i| i < options.len());
         let rt = Rc::new(SelectRt {
             placeholder: self.placeholder.clone(),
+            fit_content: self.fit_content,
             min_w,
             max_h: self.max_popup_height.0,
             popup_side: self.popup_side,
@@ -1303,6 +1358,7 @@ fn commit_select_option(rt: &Rc<SelectRt>, window: &mut Window, idx: usize) {
             Some(idx),
             &rt.placeholder,
             rt.ghost,
+            rt.fit_content,
             &rt.theme,
         );
     }
@@ -1538,6 +1594,7 @@ impl ComboboxHandle {
                 clamped,
                 &self.rt.placeholder,
                 false,
+                false,
                 theme,
             );
             let vp = st.open.as_ref().map(|o| o.vp);
@@ -1590,6 +1647,7 @@ impl ComboboxHandle {
             &st.options,
             st.selected,
             &self.rt.placeholder,
+            false,
             false,
             theme,
         );
@@ -1813,6 +1871,7 @@ fn commit_combobox_option(rt: &Rc<ComboboxRt>, window: &mut Window, idx: usize) 
             &st.options,
             Some(idx),
             &rt.placeholder,
+            false,
             false,
             &rt.theme,
         );
@@ -2236,8 +2295,10 @@ fn sync_multi_trigger_state(window: &mut Window, rt: &MultiRt, st: &mut MultiSta
     } else {
         label_text
     };
-    let a11y_value = join_selected_values(&st.options, indices);
-    window.set_a11y_value(rt.nodes.trigger, a11y_value);
+    if window.is_a11y_active() {
+        let a11y_value = join_selected_values(&st.options, indices);
+        window.set_a11y_value(rt.nodes.trigger, a11y_value);
+    }
     window.set_a11y_label(rt.nodes.trigger, a11y_label);
 
     st.trigger_cache = MultiTriggerCache {
@@ -2790,7 +2851,11 @@ fn mount_multi_rt(
     } else {
         label_text.clone()
     };
-    let a11y_value = join_selected_values(&options, indices);
+    let a11y_value = ctx
+        .window
+        .is_a11y_active()
+        .then(|| join_selected_values(&options, indices))
+        .flatten();
 
     ctx.configure_interactive(
         trigger,

@@ -81,6 +81,16 @@ fn rounded_score_u8(score: f32) -> u8 {
     sanitize_score(score).round().clamp(0.0, 100.0) as u8
 }
 
+const fn score_digits(v: u8) -> u8 {
+    if v >= 100 {
+        3
+    } else if v >= 10 {
+        2
+    } else {
+        1
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct GaugeGeom {
     cx: f32,
@@ -448,10 +458,16 @@ impl ArcGaugeHandle {
                     window.set_motion_scalar(self.needle_node, PropertyKind::Rotate, target_rad);
                 }
             }
-            let _ = window.set_text(
-                self.score_node,
-                format_smolstr!("{}", rounded_score_u8(next.score)),
-            );
+            let prev_u8 = rounded_score_u8(self.state.score);
+            let next_u8 = rounded_score_u8(next.score);
+            if prev_u8 != next_u8 {
+                let text = format_smolstr!("{next_u8}");
+                if score_digits(prev_u8) == score_digits(next_u8) {
+                    let _ = window.set_text_paint_only(self.score_node, text);
+                } else {
+                    let _ = window.set_text(self.score_node, text);
+                }
+            }
         }
 
         if text_pal_changed {

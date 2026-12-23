@@ -339,35 +339,99 @@ impl AlertBanner {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+fn sync_progress_bar_rect(win: &mut Window, track: NodeId, fill_node: NodeId, frac: f32) {
+    if !win.is_alive(track) || !win.is_alive(fill_node) || win.node_geometry(track).is_none() {
+        return;
+    }
+    let tr = win.node_screen_rect(track);
+    let (tx, ty, tw, th) = (
+        tr.origin.x.0,
+        tr.origin.y.0,
+        tr.size.width.0.max(0.0),
+        tr.size.height.0.max(0.0),
+    );
+    let rect = if tw > 0.0 && th > 0.0 && frac > 0.001 {
+        [tx, ty, (tw * frac).min(tw), th]
+    } else {
+        [0.0; 4]
+    };
+    win.set_motion_rect(fill_node, rect);
+}
+
+const RATIO_BAR_GAP_PX: f32 = 2.0;
+
+fn sync_ratio_bar_rects(
+    win: &mut Window,
+    track: NodeId,
+    up_node: NodeId,
+    down_node: NodeId,
+    up_ratio: f32,
+) {
+    if !win.is_alive(track)
+        || !win.is_alive(up_node)
+        || !win.is_alive(down_node)
+        || win.node_geometry(track).is_none()
+    {
+        return;
+    }
+    let tr = win.node_screen_rect(track);
+    let (tx, ty, tw, th) = (
+        tr.origin.x.0,
+        tr.origin.y.0,
+        tr.size.width.0.max(0.0),
+        tr.size.height.0.max(0.0),
+    );
+    if !(tw > 0.0 && th > 0.0) {
+        win.set_motion_rect(up_node, [0.0; 4]);
+        win.set_motion_rect(down_node, [0.0; 4]);
+        return;
+    }
+    let down_ratio = 1.0 - up_ratio;
+    let (up_rect, down_rect) = if up_ratio <= 0.001 {
+        ([0.0; 4], [tx, ty, tw, th])
+    } else if down_ratio <= 0.001 {
+        ([tx, ty, tw, th], [0.0; 4])
+    } else {
+        let gap = RATIO_BAR_GAP_PX.min(tw);
+        let avail = (tw - gap).max(0.0);
+        let up_w = (avail * up_ratio).min(avail);
+        let down_w = (avail - up_w).max(0.0);
+        ([tx, ty, up_w, th], [tx + up_w + gap, ty, down_w, th])
+    };
+    win.set_motion_rect(up_node, up_rect);
+    win.set_motion_rect(down_node, down_rect);
+}
+
+fn ancestor_scroll_nodes(window: &Window, node: NodeId) -> Vec<NodeId> {
+    std::iter::successors(window.parent(node), |&n| window.parent(n))
+        .filter(|&n| window.scroll().get(n).is_some())
+        .collect()
+}
+
+#[derive(Clone, Debug)]
 pub struct ProgressBarHandle {
     root: NodeId,
     fill_node: NodeId,
-    value: f32,
+    value: Rc<Cell<f32>>,
 }
 
 impl ProgressBarHandle {
     pub const fn root(&self) -> NodeId {
         self.root
     }
-    pub const fn value(&self) -> f32 {
-        self.value
+    pub fn value(&self) -> f32 {
+        self.value.get()
     }
 
     pub fn set_value(&mut self, window: &mut Window, value: f32) -> bool {
         let frac = clamp01(value);
-        if (self.value - frac).abs() <= 1e-4 || !window.is_alive(self.root) {
+        if (self.value.get() - frac).abs() <= 1e-4 || !window.is_alive(self.root) {
             return false;
         }
-        self.value = frac;
+        self.value.set(frac);
         window.set_a11y_value(self.root, Some(format_smolstr!("{:.0}%", frac * 100.0)));
         window.set_a11y_numeric(self.root, Some((f64::from(frac) * 100.0, 0.0, 100.0)));
-        let lay = if frac > 0.001 {
-            ls().width_percent(frac).height_percent(1.0)
-        } else {
-            ls().width_percent(0.0).height_percent(1.0).display_none()
-        };
-        let _ = window.set_layout_style(self.fill_node, lay);
+        sync_progress_bar_rect(window, self.root, self.fill_node, frac);
         true
     }
 }
@@ -393,7 +457,11 @@ impl ProgressBar {
         let frac = clamp01(self.value);
         let track = ctx.box_bg(
             parent,
-            row_w(0.0).height(self.height).overflow_hidden(),
+            row_w(0.0)
+                .height(self.height)
+                .flex_shrink(0.0)
+                .relative()
+                .overflow_hidden(),
             p.divider,
             r,
         );
@@ -404,26 +472,43 @@ impl ProgressBar {
             Some(format_smolstr!("{:.0}%", frac * 100.0)),
         );
         ctx.set_a11y_numeric(track, Some((f64::from(frac) * 100.0, 0.0, 100.0)));
-        let fill_lay = if frac > 0.001 {
-            ls().width_percent(frac).height_percent(1.0)
-        } else {
-            ls().width_percent(0.0).height_percent(1.0).display_none()
-        };
-        let fill_node = ctx.box_bg(track, fill_lay, fill, r);
+        let fill_node = ctx.box_bg(
+            track,
+            ls().absolute()
+                .inset_xy(px(0.0), px(0.0))
+                .size(px(1.0), self.height),
+            fill,
+            r,
+        );
+        ctx.set_pointer_transparent(fill_node);
+        ctx.set_a11y_hidden(fill_node, true);
+        ctx.window.set_motion_rect(fill_node, [0.0; 4]);
+        let value = Rc::new(Cell::new(frac));
+        let val_lay = Rc::clone(&value);
+        ctx.window.on_layout_change(track, move |_, win| {
+            sync_progress_bar_rect(win, track, fill_node, val_lay.get());
+        });
+        for anc in ancestor_scroll_nodes(ctx.window, track) {
+            let val_sc = Rc::clone(&value);
+            ctx.window
+                .on_scroll_change_owned(anc, track, move |_, win| {
+                    sync_progress_bar_rect(win, track, fill_node, val_sc.get());
+                });
+        }
         ProgressBarHandle {
             root: track,
             fill_node,
-            value: frac,
+            value,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct RatioBarHandle {
     root: NodeId,
     up_node: NodeId,
     down_node: NodeId,
-    up_ratio: f32,
+    up_ratio: Rc<Cell<f32>>,
 }
 
 impl RatioBarHandle {
@@ -431,25 +516,17 @@ impl RatioBarHandle {
         self.root
     }
 
-    pub const fn up_ratio(&self) -> f32 {
-        self.up_ratio
+    pub fn up_ratio(&self) -> f32 {
+        self.up_ratio.get()
     }
 
     pub fn set_ratio(&mut self, window: &mut Window, up_ratio: f32) -> bool {
         let r = clamp01(up_ratio);
-        if (self.up_ratio - r).abs() <= 1e-4 || !window.is_alive(self.root) {
+        if (self.up_ratio.get() - r).abs() <= 1e-4 || !window.is_alive(self.root) {
             return false;
         }
-        self.up_ratio = r;
-        let seg_lay = |frac: f32| {
-            if frac > 0.001 {
-                ls().height_percent(1.0).flex_grow(frac)
-            } else {
-                ls().height_percent(1.0).display_none()
-            }
-        };
-        let _ = window.set_layout_style(self.up_node, seg_lay(r));
-        let _ = window.set_layout_style(self.down_node, seg_lay(1.0 - r));
+        self.up_ratio.set(r);
+        sync_ratio_bar_rects(window, self.root, self.up_node, self.down_node, r);
         true
     }
 }
@@ -465,31 +542,50 @@ impl RatioBar {
         let r = clamp01(self.up_ratio);
         let track = ctx.mount_box(
             parent,
-            row_w(2.0).height(self.height).overflow_hidden(),
+            row_w(0.0)
+                .height(self.height)
+                .flex_shrink(0.0)
+                .relative()
+                .overflow_hidden(),
             VisualStyle::default().with_radius(ctx.theme.radius.base),
         );
-        let seg_lay = |frac: f32| {
-            if frac > 0.001 {
-                ls().height_percent(1.0).flex_grow(frac)
-            } else {
-                ls().height_percent(1.0).display_none()
-            }
-        };
+        let seg_lay = ls()
+            .absolute()
+            .inset_xy(px(0.0), px(0.0))
+            .size(px(1.0), self.height);
         let up_node = ctx.mount_box(
             track,
-            seg_lay(r),
+            seg_lay.clone(),
             VisualStyle::default().with_background(ctx.theme.palette.market_up),
         );
+        ctx.set_pointer_transparent(up_node);
+        ctx.set_a11y_hidden(up_node, true);
+        ctx.window.set_motion_rect(up_node, [0.0; 4]);
         let down_node = ctx.mount_box(
             track,
-            seg_lay(1.0 - r),
+            seg_lay,
             VisualStyle::default().with_background(ctx.theme.palette.market_down),
         );
+        ctx.set_pointer_transparent(down_node);
+        ctx.set_a11y_hidden(down_node, true);
+        ctx.window.set_motion_rect(down_node, [0.0; 4]);
+        let up_ratio = Rc::new(Cell::new(r));
+        let ratio_lay = Rc::clone(&up_ratio);
+        ctx.window.on_layout_change(track, move |_, win| {
+            sync_ratio_bar_rects(win, track, up_node, down_node, ratio_lay.get());
+        });
+        for anc in ancestor_scroll_nodes(ctx.window, track) {
+            let ratio_sc = Rc::clone(&up_ratio);
+            ctx.window
+                .on_scroll_change_owned(anc, track, move |_, win| {
+                    sync_ratio_bar_rects(win, track, up_node, down_node, ratio_sc.get());
+                });
+        }
         RatioBarHandle {
             root: track,
             up_node,
             down_node,
-            up_ratio: r,
+            up_ratio,
         }
     }
 }

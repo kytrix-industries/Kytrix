@@ -14,3 +14,6 @@ pub mod tabs;
 pub mod toggle;
 pub mod tooltip;
 pub mod virtual_list;
+
+#[cfg(test)]
+mod controls_perf_tests;

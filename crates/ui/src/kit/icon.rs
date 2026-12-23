@@ -1,4 +1,7 @@
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{
+    Arc, OnceLock, RwLock,
+    atomic::{AtomicU64, Ordering},
+};
 
 use ahash::AHashMap;
 
@@ -135,14 +138,14 @@ define_icons! {
 
 struct IconLruEntry {
     image: Arc<DecodedImage>,
-    last_access: u64,
+    last_access: AtomicU64,
 }
 
 pub(crate) struct IconRasterCache {
     entries: AHashMap<(IconName, u32), IconLruEntry>,
     used_bytes: usize,
     budget_bytes: usize,
-    clock: u64,
+    clock: AtomicU64,
 }
 
 impl IconRasterCache {
@@ -151,18 +154,31 @@ impl IconRasterCache {
             entries: AHashMap::with_capacity(64),
             used_bytes: 0,
             budget_bytes: budget_bytes.max(1),
-            clock: 0,
+            clock: AtomicU64::new(0),
         }
+    }
+    pub(crate) fn get(&self, key: (IconName, u32)) -> Option<Arc<DecodedImage>> {
+        let entry = self.entries.get(&key)?;
+        let tick = self
+            .clock
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+            .max(1);
+        entry.last_access.store(tick, Ordering::Relaxed);
+        Some(Arc::clone(&entry.image))
     }
     pub(crate) fn get_or_insert(
         &mut self,
         key: (IconName, u32),
         build: &mut dyn FnMut() -> Arc<DecodedImage>,
     ) -> Arc<DecodedImage> {
-        self.clock = self.clock.wrapping_add(1).max(1);
-        let tick = self.clock;
-        if let Some(entry) = self.entries.get_mut(&key) {
-            entry.last_access = tick;
+        let tick = self
+            .clock
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+            .max(1);
+        if let Some(entry) = self.entries.get(&key) {
+            entry.last_access.store(tick, Ordering::Relaxed);
             return Arc::clone(&entry.image);
         }
         let image = build();
@@ -171,7 +187,7 @@ impl IconRasterCache {
             key,
             IconLruEntry {
                 image: Arc::clone(&image),
-                last_access: tick,
+                last_access: AtomicU64::new(tick),
             },
         );
         self.used_bytes += bytes;
@@ -180,7 +196,7 @@ impl IconRasterCache {
                 .entries
                 .iter()
                 .filter(|&(&k, _)| k != key)
-                .min_by_key(|(_, e)| e.last_access)
+                .min_by_key(|(_, e)| e.last_access.load(Ordering::Relaxed))
                 .map(|(&k, _)| k)
                 .expect("cache has victim");
             let removed = self.entries.remove(&vk).expect("victim present");
@@ -200,10 +216,19 @@ pub(crate) fn rasterize_icon_with_budget(
     budget_bytes: usize,
 ) -> Arc<DecodedImage> {
     let size = physical_px.clamp(1, 1024);
+    let target_budget = budget_bytes.max(1);
     let cache =
         RASTER_CACHE.get_or_init(|| RwLock::new(IconRasterCache::new(ICON_CACHE_MAX_BYTES)));
+    {
+        let guard = cache.read().expect("icon cache read");
+        if guard.budget_bytes == target_budget
+            && let Some(img) = guard.get((name, size))
+        {
+            return img;
+        }
+    }
     let mut guard = cache.write().expect("icon cache write");
-    guard.budget_bytes = budget_bytes.max(1);
+    guard.budget_bytes = target_budget;
     guard.get_or_insert((name, size), &mut || {
         let parsed = PARSED_SVGS[name as usize].get_or_init(|| {
             let mut tpl = name
@@ -238,13 +263,15 @@ impl Icon {
         self.size = size.px();
         self
     }
-    pub fn rasterize(&self, scale: ScaleFactor) -> Arc<DecodedImage> {
-        let px_size = clamp_f32(
+    fn physical_px(&self, scale: ScaleFactor) -> u32 {
+        clamp_f32(
             (self.size.0.max(1.0) * scale.value().max(1.0)).round(),
             1.0,
             1024.0,
-        ) as u32;
-        rasterize_icon(self.name, px_size)
+        ) as u32
+    }
+    pub fn rasterize(&self, scale: ScaleFactor) -> Arc<DecodedImage> {
+        rasterize_icon(self.name, self.physical_px(scale))
     }
     fn mount_sized(
         &self,
@@ -273,10 +300,29 @@ impl Icon {
         if !window.is_alive(node) {
             return;
         }
-        let img = self.rasterize(window.scale());
-        let content = ImageContent::new(self.name.resource_id(), img)
+        let resource_id = self.name.resource_id();
+        let tint = self.color.unwrap_or(fallback_color);
+        let px_size = self.physical_px(window.scale());
+        if let Some(prev) = window.image_content(node)
+            && prev.resource_id == resource_id
+            && prev.image.width > 0
+            && prev.image.width == prev.image.height
+            && prev.image.width.abs_diff(px_size) <= 1
+        {
+            if prev.tint == tint && prev.fit == ImageFit::Contain {
+                return;
+            }
+            let img = Arc::clone(&prev.image);
+            let content = ImageContent::new(resource_id, img)
+                .with_fit(ImageFit::Contain)
+                .with_tint(tint);
+            window.set_image(node, content);
+            return;
+        }
+        let img = rasterize_icon(self.name, px_size);
+        let content = ImageContent::new(resource_id, img)
             .with_fit(ImageFit::Contain)
-            .with_tint(self.color.unwrap_or(fallback_color));
+            .with_tint(tint);
         window.set_image(node, content);
     }
 }

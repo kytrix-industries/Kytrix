@@ -161,10 +161,19 @@ fn checkbox_dims(theme: &Theme, size: ControlSize) -> (LogicalPx, LogicalPx, Log
 
 fn checkbox_box_layout(box_sz: LogicalPx) -> LayoutStyle {
     row_c(0.0)
+        .relative()
         .size(box_sz, box_sz)
         .justify_center()
         .align_center()
         .flex_shrink(0.0)
+}
+
+fn checkbox_glyph_slot_layout() -> LayoutStyle {
+    ls().row()
+        .absolute()
+        .inset_all(px(0.0))
+        .justify_center()
+        .align_center()
 }
 
 fn check_state_toggled(state: CheckState) -> accesskit::Toggled {
@@ -189,7 +198,6 @@ pub struct CheckboxHandle {
     box_node: NodeId,
     check_node: NodeId,
     dash_node: NodeId,
-    size: ControlSize,
     disabled: Rc<Cell<bool>>,
     state: CheckState,
 }
@@ -224,10 +232,8 @@ impl CheckboxHandle {
             Some(SmolStr::new_static(check_state_a11y(state))),
         );
         window.set_a11y_toggled(self.root, Some(check_state_toggled(state)));
-        let (box_sz, box_r, glyph_sz) = checkbox_dims(theme, self.size);
         let (rest, hover, press) = checkbox_palette(theme, state);
-        let _ = window.set_layout_style(self.box_node, checkbox_box_layout(box_sz));
-        let _ = window.set_visual_style(self.box_node, bg_vis(rest, box_r));
+        let _ = window.set_visual_style(self.box_node, bg_vis(rest, theme.radius.base));
         if !self.disabled.get() {
             window.set_state_style(
                 self.box_node,
@@ -247,27 +253,14 @@ impl CheckboxHandle {
         }
         let show_check = matches!(state, CheckState::Checked);
         let show_dash = matches!(state, CheckState::Indeterminate);
-        let _ = window.set_layout_style(
+        let _ = window.set_visual_style(
             self.check_node,
-            if show_check {
-                ls().size(glyph_sz, glyph_sz).flex_shrink(0.0)
-            } else {
-                ls().size(glyph_sz, glyph_sz)
-                    .flex_shrink(0.0)
-                    .display_none()
-            },
+            VisualStyle::default().with_opacity(if show_check { 1.0 } else { 0.0 }),
         );
-        let _ = window.set_layout_style(
+        let _ = window.set_visual_style(
             self.dash_node,
-            if show_dash {
-                ls().size(glyph_sz, glyph_sz).flex_shrink(0.0)
-            } else {
-                ls().size(glyph_sz, glyph_sz)
-                    .flex_shrink(0.0)
-                    .display_none()
-            },
+            VisualStyle::default().with_opacity(if show_dash { 1.0 } else { 0.0 }),
         );
-        window.mark_layout_dirty(self.box_node);
         true
     }
 
@@ -334,31 +327,25 @@ impl Checkbox {
                 build_indicator_style(&ctx.theme, row, rest, hover, press),
             );
         }
+        let check_slot = ctx.mount_box_plain(box_node, checkbox_glyph_slot_layout());
+        ctx.set_pointer_transparent(check_slot);
         let check_node = Icon::new(IconName::Check)
             .size(glyph_sz)
             .color(p.on_accent)
-            .mount(ctx, box_node);
+            .mount(ctx, check_slot);
         ctx.set_pointer_transparent(check_node);
         if !matches!(self.state, CheckState::Checked) {
-            ctx.set_layout_style(
-                check_node,
-                ls().size(glyph_sz, glyph_sz)
-                    .flex_shrink(0.0)
-                    .display_none(),
-            );
+            ctx.set_visual_style(check_node, VisualStyle::default().with_opacity(0.0));
         }
+        let dash_slot = ctx.mount_box_plain(box_node, checkbox_glyph_slot_layout());
+        ctx.set_pointer_transparent(dash_slot);
         let dash_node = Icon::new(IconName::Minus)
             .size(glyph_sz)
             .color(p.on_accent)
-            .mount(ctx, box_node);
+            .mount(ctx, dash_slot);
         ctx.set_pointer_transparent(dash_node);
         if !matches!(self.state, CheckState::Indeterminate) {
-            ctx.set_layout_style(
-                dash_node,
-                ls().size(glyph_sz, glyph_sz)
-                    .flex_shrink(0.0)
-                    .display_none(),
-            );
+            ctx.set_visual_style(dash_node, VisualStyle::default().with_opacity(0.0));
         }
         let lbl = ctx.text(
             row,
@@ -372,7 +359,6 @@ impl Checkbox {
             box_node,
             check_node,
             dash_node,
-            size: self.size,
             disabled,
             state: self.state,
         }
@@ -673,7 +659,6 @@ struct RadioItemNodes {
 pub struct RadioGroupHandle {
     root: NodeId,
     items: Vec<RadioItemNodes>,
-    size: ControlSize,
     selected: Rc<Cell<Option<usize>>>,
     disabled: Rc<Cell<bool>>,
 }
@@ -712,7 +697,6 @@ impl RadioGroupHandle {
                 window,
                 theme,
                 self.items[p_idx],
-                self.size,
                 false,
                 grp_dis || self.items[p_idx].item_disabled,
             );
@@ -722,7 +706,6 @@ impl RadioGroupHandle {
                 window,
                 theme,
                 self.items[n_idx],
-                self.size,
                 true,
                 grp_dis || self.items[n_idx].item_disabled,
             );
@@ -741,7 +724,6 @@ impl RadioGroupHandle {
                 window,
                 theme,
                 item,
-                self.size,
                 cur == Some(idx),
                 disabled || item.item_disabled,
             );
@@ -754,7 +736,6 @@ fn apply_radio_item(
     window: &mut Window,
     theme: &Theme,
     nodes: RadioItemNodes,
-    size: ControlSize,
     selected: bool,
     disabled: bool,
 ) {
@@ -827,14 +808,9 @@ fn apply_radio_item(
             build_indicator_style(theme, nodes.item, rest, hover, press)
         },
     );
-    let (_, dot_sz) = radio_dims(theme, size);
-    let _ = window.set_layout_style(
+    let _ = window.set_visual_style(
         nodes.dot,
-        if selected {
-            ls().size(dot_sz, dot_sz).flex_shrink(0.0)
-        } else {
-            ls().size(dot_sz, dot_sz).flex_shrink(0.0).display_none()
-        },
+        bg_vis(p.on_accent, theme.radius.pill).with_opacity(if selected { 1.0 } else { 0.0 }),
     );
     if let Some(desc_node) = nodes.desc_node
         && let Some(mut c) = window.text_content(desc_node).cloned()
@@ -965,15 +941,14 @@ impl RadioGroup {
                     build_indicator_style(&ctx.theme, item, rest, hover, press),
                 );
             }
-            let dot = ctx.box_bg(
+            let dot = ctx.mount_box(
                 ring,
-                if is_sel {
-                    ls().size(dot_sz, dot_sz).flex_shrink(0.0)
+                ls().size(dot_sz, dot_sz).flex_shrink(0.0),
+                bg_vis(p.on_accent, ctx.theme.radius.pill).with_opacity(if is_sel {
+                    1.0
                 } else {
-                    ls().size(dot_sz, dot_sz).flex_shrink(0.0).display_none()
-                },
-                p.on_accent,
-                ctx.theme.radius.pill,
+                    0.0
+                }),
             );
             ctx.set_pointer_transparent(dot);
             let text_col = ctx.mount_box_plain(item, col_g(sp.xxs.0));
@@ -1049,7 +1024,6 @@ impl RadioGroup {
         RadioGroupHandle {
             root,
             items,
-            size: self.size,
             selected: sel_cell,
             disabled: group_disabled,
         }

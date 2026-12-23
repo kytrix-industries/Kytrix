@@ -6,3 +6,6 @@ pub mod mode_glyph;
 pub mod numeric;
 pub mod plot_frame;
 pub mod treemap;
+
+#[cfg(test)]
+mod finance_perf_tests;

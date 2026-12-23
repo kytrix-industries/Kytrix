@@ -4,7 +4,6 @@ use std::{
     sync::OnceLock,
 };
 
-use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 
 use crate::{
@@ -98,13 +97,31 @@ fn push_treemap_tile(
     });
 }
 
-pub fn compute_treemap_layout_into(
+const TREEMAP_RECT_EPSILON: f32 = 0.25;
+
+#[derive(Default)]
+struct TreemapFitScratch {
+    norm_items: Vec<(usize, f64)>,
+    weights: Vec<f64>,
+    unit_title_w: Vec<f32>,
+}
+
+fn rect_close(a: LogicalRect, b: LogicalRect) -> bool {
+    (a.origin.x.0 - b.origin.x.0).abs() <= TREEMAP_RECT_EPSILON
+        && (a.origin.y.0 - b.origin.y.0).abs() <= TREEMAP_RECT_EPSILON
+        && (a.size.width.0 - b.size.width.0).abs() <= TREEMAP_RECT_EPSILON
+        && (a.size.height.0 - b.size.height.0).abs() <= TREEMAP_RECT_EPSILON
+}
+
+fn compute_treemap_layout_with_scratch(
     weights: &[f64],
     bounds: LogicalRect,
     gutter: f32,
+    items: &mut Vec<(usize, f64)>,
     out: &mut Vec<TreemapLayoutRect>,
 ) {
     out.clear();
+    items.clear();
     if !(bounds.is_finite() && bounds.size.width.0 > 1.0 && bounds.size.height.0 > 1.0) {
         return;
     }
@@ -121,7 +138,7 @@ pub fn compute_treemap_layout_into(
     if max_w <= 0.0 || count == 0 {
         return;
     }
-    let mut items: SmallVec<[(usize, f64); 32]> = SmallVec::with_capacity(count);
+    items.reserve(count);
     let mut total_weight = 0.0f64;
     for (idx, &w) in weights.iter().enumerate() {
         if w.is_finite() && w > 0.0 {
@@ -227,6 +244,16 @@ pub fn compute_treemap_layout_into(
     }
 }
 
+pub fn compute_treemap_layout_into(
+    weights: &[f64],
+    bounds: LogicalRect,
+    gutter: f32,
+    out: &mut Vec<TreemapLayoutRect>,
+) {
+    let mut items = Vec::new();
+    compute_treemap_layout_with_scratch(weights, bounds, gutter, &mut items, out);
+}
+
 pub fn compute_treemap_layout(
     weights: &[f64],
     bounds: LogicalRect,
@@ -262,11 +289,12 @@ fn subtitle_metrics() -> &'static UnitGlyphMetrics {
     })
 }
 
-pub fn fit_treemap_top_k(
+fn fit_treemap_top_k_with_scratch(
     items: &[TreemapItem],
     bounds: LogicalRect,
     gutter: f32,
     max_tiles: usize,
+    fit_scratch: &mut TreemapFitScratch,
     scratch: &mut Vec<TreemapLayoutRect>,
     out: &mut Vec<TreemapFittedTile>,
 ) {
@@ -284,23 +312,34 @@ pub fn fit_treemap_top_k(
     }
     let t_metrics = title_metrics();
     let s_metrics = subtitle_metrics();
-    let mut weights: SmallVec<[f64; 32]> = SmallVec::with_capacity(limit);
-    let mut unit_title_w: SmallVec<[f32; 32]> = SmallVec::with_capacity(limit);
+    fit_scratch.weights.clear();
+    fit_scratch.unit_title_w.clear();
+    fit_scratch.weights.reserve(limit);
+    fit_scratch.unit_title_w.reserve(limit);
     for item in &items[..limit] {
-        weights.push(item.weight);
-        unit_title_w.push(t_metrics.measure_unit_width(&item.title));
+        fit_scratch.weights.push(item.weight);
+        fit_scratch
+            .unit_title_w
+            .push(t_metrics.measure_unit_width(&item.title));
     }
     let total_area = (bounds.size.width.0 * bounds.size.height.0).max(1.0);
     let title_lh = t_metrics.line_height_per_px();
     for k in (1..=limit).rev() {
-        compute_treemap_layout_into(&weights[..k], bounds, gutter, scratch);
+        compute_treemap_layout_with_scratch(
+            &fit_scratch.weights[..k],
+            bounds,
+            gutter,
+            &mut fit_scratch.norm_items,
+            scratch,
+        );
         let all_fit = scratch.iter().all(|lr| {
             let avail_w = lr.rect.size.width.0 - 2.0 * (TILE_PAD_X + 1.5);
             let avail_h = lr.rect.size.height.0 - 2.0 * (TILE_PAD_Y + 1.5);
             if avail_w <= 0.0 || avail_h <= 0.0 {
                 return false;
             }
-            let (req_w, req_h) = t_metrics.measure_size(unit_title_w[lr.index], MIN_TITLE_FS);
+            let (req_w, req_h) =
+                t_metrics.measure_size(fit_scratch.unit_title_w[lr.index], MIN_TITLE_FS);
             avail_w >= req_w && avail_h >= req_h
         });
         if !all_fit {
@@ -314,8 +353,8 @@ pub fn fit_treemap_top_k(
             let avail_h = r.size.height.0 - 2.0 * (TILE_PAD_Y + 1.5);
             let area_fs = ((r.size.width.0 * r.size.height.0 / total_area).sqrt() * 44.0)
                 .clamp(MIN_TITLE_FS, MAX_TITLE_FS);
-            let fit_fs =
-                ((avail_w - 0.5) / unit_title_w[idx].max(1e-4)).min((avail_h - 0.5) / title_lh);
+            let fit_fs = ((avail_w - 0.5) / fit_scratch.unit_title_w[idx].max(1e-4))
+                .min((avail_h - 0.5) / title_lh);
             let title_fs = area_fs
                 .min(fit_fs)
                 .floor()
@@ -327,7 +366,7 @@ pub fn fit_treemap_top_k(
             let subtitle_font_size = if !item.subtitle.is_empty() {
                 let unit_sub_w = s_metrics.measure_unit_width(&item.subtitle);
                 let (sub_w, sub_h) = s_metrics.measure_size(unit_sub_w, sub_cand);
-                let (_, title_h) = t_metrics.measure_size(unit_title_w[idx], title_fs);
+                let (_, title_h) = t_metrics.measure_size(fit_scratch.unit_title_w[idx], title_fs);
                 (avail_w >= sub_w && avail_h >= title_h + sub_h + TILE_LINE_GAP).then_some(sub_cand)
             } else {
                 None
@@ -341,6 +380,26 @@ pub fn fit_treemap_top_k(
         }
         return;
     }
+}
+
+pub fn fit_treemap_top_k(
+    items: &[TreemapItem],
+    bounds: LogicalRect,
+    gutter: f32,
+    max_tiles: usize,
+    scratch: &mut Vec<TreemapLayoutRect>,
+    out: &mut Vec<TreemapFittedTile>,
+) {
+    let mut fit_scratch = TreemapFitScratch::default();
+    fit_treemap_top_k_with_scratch(
+        items,
+        bounds,
+        gutter,
+        max_tiles,
+        &mut fit_scratch,
+        scratch,
+        out,
+    );
 }
 
 fn make_title_style(fs: f32, color: Color) -> TextStyle {
@@ -428,16 +487,24 @@ struct TreemapSlot {
     subtitle_fs: Option<f32>,
     subtitle_color: Color,
     a11y_label: SmolStr,
+    a11y_dirty: bool,
 }
 
 pub struct TreemapPool {
     root: NodeId,
     slots: Vec<TreemapSlot>,
+    fit_scratch: TreemapFitScratch,
     layout_scratch: Vec<TreemapLayoutRect>,
     fitted: Vec<TreemapFittedTile>,
-    last_size: LogicalSize,
+    cached_valid: bool,
+    cached_size: LogicalSize,
+    cached_max_tiles: usize,
+    cached_norm_weights: Vec<f64>,
+    cached_titles: Vec<SmolStr>,
+    cached_sub_lens: Vec<usize>,
     hovered_index: Option<usize>,
     visible_count: usize,
+    visible: bool,
     on_hover: Option<TreemapHoverCallback>,
 }
 
@@ -452,11 +519,18 @@ impl TreemapPool {
         Self {
             root,
             slots: Vec::new(),
+            fit_scratch: TreemapFitScratch::default(),
             layout_scratch: Vec::new(),
             fitted: Vec::new(),
-            last_size: LogicalSize::ZERO,
+            cached_valid: false,
+            cached_size: LogicalSize::ZERO,
+            cached_max_tiles: 0,
+            cached_norm_weights: Vec::new(),
+            cached_titles: Vec::new(),
+            cached_sub_lens: Vec::new(),
             hovered_index: None,
             visible_count: 0,
+            visible: true,
             on_hover,
         }
     }
@@ -469,6 +543,74 @@ impl TreemapPool {
         &self.fitted
     }
 
+    fn can_reuse_fitted(&self, items: &[TreemapItem], size: LogicalSize, max_tiles: usize) -> bool {
+        if !self.cached_valid
+            || self.cached_max_tiles != max_tiles
+            || !(size.width.0.is_finite() && size.height.0.is_finite())
+            || (self.cached_size.width.0 - size.width.0).abs() > TREEMAP_RECT_EPSILON
+            || (self.cached_size.height.0 - size.height.0).abs() > TREEMAP_RECT_EPSILON
+        {
+            return false;
+        }
+        let limit = items
+            .iter()
+            .take(max_tiles)
+            .take_while(|i| i.weight.is_finite() && i.weight > 0.0)
+            .count();
+        if limit != self.cached_norm_weights.len() {
+            return false;
+        }
+        if limit == 0 {
+            return true;
+        }
+        let total_w: f64 = items[..limit].iter().map(|i| i.weight).sum();
+        if !(total_w.is_finite() && total_w > 0.0) {
+            return false;
+        }
+        let max_dim = f64::from(size.width.0.max(size.height.0).max(1.0));
+        let weight_tol = (0.20 / max_dim).min(1e-3);
+        for (i, item) in items[..limit].iter().enumerate() {
+            let norm = item.weight / total_w;
+            if (norm - self.cached_norm_weights[i]).abs() > weight_tol
+                || item.title != self.cached_titles[i]
+                || item.subtitle.len() != self.cached_sub_lens[i]
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn store_fit_cache(&mut self, items: &[TreemapItem], size: LogicalSize, max_tiles: usize) {
+        self.cached_valid = size.width.0.is_finite() && size.height.0.is_finite();
+        self.cached_size = size;
+        self.cached_max_tiles = max_tiles;
+        self.cached_norm_weights.clear();
+        self.cached_titles.clear();
+        self.cached_sub_lens.clear();
+        let limit = items
+            .iter()
+            .take(max_tiles)
+            .take_while(|i| i.weight.is_finite() && i.weight > 0.0)
+            .count();
+        if limit == 0 {
+            return;
+        }
+        let total_w: f64 = items[..limit].iter().map(|i| i.weight).sum();
+        if !(total_w.is_finite() && total_w > 0.0) {
+            self.cached_valid = false;
+            return;
+        }
+        self.cached_norm_weights.reserve(limit);
+        self.cached_titles.reserve(limit);
+        self.cached_sub_lens.reserve(limit);
+        for item in &items[..limit] {
+            self.cached_norm_weights.push(item.weight / total_w);
+            self.cached_titles.push(item.title.clone());
+            self.cached_sub_lens.push(item.subtitle.len());
+        }
+    }
+
     pub fn sync(
         &mut self,
         ctx: &mut UiContext<'_>,
@@ -477,28 +619,31 @@ impl TreemapPool {
         max_tiles: usize,
         hovered: Option<usize>,
     ) -> &[TreemapFittedTile] {
-        fit_treemap_top_k(
-            items,
-            LogicalRect::new(px(0.0), px(0.0), size.width, size.height),
-            TREEMAP_GUTTER,
-            max_tiles,
-            &mut self.layout_scratch,
-            &mut self.fitted,
-        );
-        self.last_size = size;
+        if !self.can_reuse_fitted(items, size, max_tiles) {
+            fit_treemap_top_k_with_scratch(
+                items,
+                LogicalRect::new(px(0.0), px(0.0), size.width, size.height),
+                TREEMAP_GUTTER,
+                max_tiles,
+                &mut self.fit_scratch,
+                &mut self.layout_scratch,
+                &mut self.fitted,
+            );
+            self.store_fit_cache(items, size, max_tiles);
+        }
         self.hovered_index = hovered;
         self.visible_count = self.fitted.len();
+        let a11y_active = ctx.window.is_a11y_active();
         for (slot_idx, &ft) in self.fitted.iter().enumerate() {
             let item = &items[ft.index];
             let hov = hovered == Some(ft.index);
             let (bg, fg, border_w, border_color, radius) =
                 tile_visual_parts(ctx.theme.as_ref(), item.tone, hov, ft.rect);
             let sub_fg = fg.with_opacity(0.86);
-            let a11y_label = format_smolstr!("{} {}", item.title, item.subtitle);
             if slot_idx < self.slots.len() {
                 let slot = &mut self.slots[slot_idx];
                 slot.bound_index.set(Some(ft.index));
-                if slot.hidden || slot.rect != ft.rect {
+                if slot.hidden || !rect_close(slot.rect, ft.rect) {
                     ctx.set_layout_style(slot.tile_node, tile_layout(ft.rect));
                     slot.rect = ft.rect;
                     slot.hidden = false;
@@ -515,12 +660,20 @@ impl TreemapPool {
                     slot.border_color = border_color;
                     slot.radius = radius;
                 }
-                if slot.a11y_label != a11y_label {
-                    ctx.window
-                        .set_a11y_label(slot.tile_node, a11y_label.clone());
-                    slot.a11y_label = a11y_label;
+                let title_changed = slot.title != item.title;
+                let sub_changed = slot.subtitle != item.subtitle;
+                if title_changed || ((sub_changed || slot.a11y_dirty) && a11y_active) {
+                    let a11y_label = format_smolstr!("{} {}", item.title, item.subtitle);
+                    if slot.a11y_label != a11y_label {
+                        ctx.window
+                            .set_a11y_label(slot.tile_node, a11y_label.clone());
+                        slot.a11y_label = a11y_label;
+                    }
+                    slot.a11y_dirty = false;
+                } else if sub_changed {
+                    slot.a11y_dirty = true;
                 }
-                if slot.title != item.title || (slot.title_fs - ft.title_font_size).abs() > 1e-4 {
+                if title_changed || (slot.title_fs - ft.title_font_size).abs() > 1e-4 {
                     ctx.window.set_text_content(
                         slot.title_node,
                         TextContent::styled(
@@ -537,17 +690,27 @@ impl TreemapPool {
                 }
                 match ft.subtitle_font_size {
                     Some(sub_fs) => {
-                        if slot.subtitle_fs.is_none() {
+                        let was_hidden = slot.subtitle_fs.is_none();
+                        if was_hidden {
                             ctx.set_layout_style(slot.subtitle_node, ls());
                         }
-                        if slot.subtitle != item.subtitle || slot.subtitle_fs != Some(sub_fs) {
-                            ctx.window.set_text_content(
-                                slot.subtitle_node,
-                                TextContent::styled(
-                                    item.subtitle.clone(),
-                                    make_subtitle_style(sub_fs, sub_fg),
-                                ),
+                        let fs_changed = slot
+                            .subtitle_fs
+                            .is_none_or(|prev| (prev - sub_fs).abs() > 1e-4);
+                        if sub_changed || fs_changed {
+                            let content = TextContent::styled(
+                                item.subtitle.clone(),
+                                make_subtitle_style(sub_fs, sub_fg),
                             );
+                            if !was_hidden
+                                && !fs_changed
+                                && slot.subtitle.len() == item.subtitle.len()
+                            {
+                                ctx.window
+                                    .set_text_content_paint_only(slot.subtitle_node, content);
+                            } else {
+                                ctx.window.set_text_content(slot.subtitle_node, content);
+                            }
                             slot.subtitle = item.subtitle.clone();
                             slot.subtitle_fs = Some(sub_fs);
                             slot.subtitle_color = sub_fg;
@@ -564,6 +727,7 @@ impl TreemapPool {
                     }
                 }
             } else {
+                let a11y_label = format_smolstr!("{} {}", item.title, item.subtitle);
                 let tile_node = ctx.mount_box(
                     self.root,
                     tile_layout(ft.rect),
@@ -623,6 +787,7 @@ impl TreemapPool {
                     subtitle_fs: ft.subtitle_font_size,
                     subtitle_color: sub_fg,
                     a11y_label,
+                    a11y_dirty: false,
                 });
             }
         }
@@ -671,6 +836,10 @@ impl TreemapPool {
     }
 
     pub fn set_visible(&mut self, window: &mut Window, visible: bool) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
         let style = if visible {
             ls().relative().fill().overflow_hidden()
         } else {

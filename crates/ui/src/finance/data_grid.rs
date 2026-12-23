@@ -1,19 +1,29 @@
-use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+};
 
 use smol_str::{SmolStr, format_smolstr};
+use taffy::style::LengthPercentageAuto;
 
 use crate::{
+    animation::PropertyKind,
     app::Window,
     color::Color,
-    controls::scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
+    controls::{
+        scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
+        virtual_list::KeyedSlotPool,
+    },
     kit::{
-        context::{UiContext, fill_col, row_bar, row_c},
+        context::{UiContext, fill_col, ls, row_bar, row_c},
         interactive::{attach_row_motion, wire_click_handler, wire_scroll_bubble},
         surface::Separator,
     },
     math::{LogicalEdges, LogicalPx, clamp_f32, px},
-    style::{Cursor, LayoutStyle, VisualStyle},
-    text::shaper::TextAlign,
+    style::{Cursor, LayoutStyle, NodeStateStyle, VisualStyle},
+    text::shaper::{TextAlign, TextContent},
     theme::{SurfaceRole, TextRole, Theme},
     tree::{FocusPolicy, NodeId, VirtualListState},
 };
@@ -128,6 +138,140 @@ widget_struct! {
     }
 }
 
+fn pooled_grid_row_layout(top_px: f32, row_h: LogicalPx) -> LayoutStyle {
+    let mut lay = row_bar(row_h, px(8.0), 6.0).absolute().overflow_hidden();
+    lay.taffy.inset.left = LengthPercentageAuto::length(0.0);
+    lay.taffy.inset.right = LengthPercentageAuto::length(0.0);
+    lay.taffy.inset.top = LengthPercentageAuto::length(top_px);
+    lay
+}
+
+fn span_host_layout(centered: bool) -> LayoutStyle {
+    let base = ls()
+        .row()
+        .absolute()
+        .inset_all(px(0.0))
+        .padding(LogicalEdges::xy(px(8.0), px(0.0)))
+        .align_center()
+        .overflow_hidden();
+    if centered {
+        base.justify_center()
+    } else {
+        base
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotMode {
+    Cells,
+    SpanHeader,
+    SpanNotice,
+}
+
+struct DataGridSlot {
+    row: NodeId,
+    cells: Vec<NodeId>,
+    span_host: Option<(NodeId, NodeId)>,
+    bound_row_idx: Rc<Cell<Option<usize>>>,
+    clickable: Rc<Cell<bool>>,
+    visible: bool,
+    mode: SlotMode,
+    selected: bool,
+    row_h: f32,
+    last_y: f32,
+}
+
+struct DataGridPoolState {
+    pool: KeyedSlotPool<usize>,
+    slots: Vec<DataGridSlot>,
+}
+
+impl DataGridPoolState {
+    fn new() -> Self {
+        Self {
+            pool: KeyedSlotPool::with_capacity(0),
+            slots: Vec::new(),
+        }
+    }
+
+    fn hide_slot(window: &mut Window, slot: &mut DataGridSlot) {
+        if !slot.visible {
+            return;
+        }
+        let _ = window.set_visual_style(slot.row, VisualStyle::default().with_opacity(0.0));
+        window.set_pointer_transparent(slot.row, true);
+        window.set_a11y_hidden(slot.row, true);
+        window.set_focus_policy(slot.row, FocusPolicy::None);
+        slot.bound_row_idx.set(None);
+        slot.clickable.set(false);
+        slot.visible = false;
+    }
+
+    fn ensure_slots(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        rows_slot: NodeId,
+        col_lays: &[Rc<LayoutStyle>],
+        on_row_click: &Option<RowClickCallback>,
+        needed: usize,
+        row_h: f32,
+    ) {
+        self.pool.ensure_capacity(needed);
+        if self.slots.len() >= needed {
+            return;
+        }
+        let hidden_vis = Arc::new(VisualStyle::default().with_opacity(0.0));
+        let def_vis = VisualStyle::default_arc();
+        self.slots.reserve(needed - self.slots.len());
+        while self.slots.len() < needed {
+            let base_top = self.slots.len() as f32 * row_h;
+            let row = ctx.mount_box_rc(
+                rows_slot,
+                Rc::new(pooled_grid_row_layout(base_top, px(row_h))),
+                Arc::clone(&hidden_vis),
+            );
+            ctx.set_a11y(row, accesskit::Role::Row, SmolStr::new_static(""), None);
+            ctx.window.set_pointer_transparent(row, true);
+            ctx.window.set_a11y_hidden(row, true);
+            ctx.window.set_focus_policy(row, FocusPolicy::None);
+            ctx.window
+                .set_motion_scalar(row, PropertyKind::TranslateY, 0.0);
+            attach_row_motion(ctx, row, Color::TRANSPARENT, false);
+            let bound_row_idx = Rc::new(Cell::new(None));
+            let clickable = Rc::new(Cell::new(false));
+            if let Some(click_cb) = on_row_click {
+                let cb = Rc::clone(click_cb);
+                let idx_cell = Rc::clone(&bound_row_idx);
+                let clk_cell = Rc::clone(&clickable);
+                wire_click_handler(ctx, row, false, move || {
+                    if clk_cell.get()
+                        && let Some(row_idx) = idx_cell.get()
+                    {
+                        (cb.borrow_mut())(row_idx);
+                    }
+                });
+            }
+            let mut cells = Vec::with_capacity(col_lays.len());
+            for lay in col_lays {
+                let cell = ctx.mount_box_rc(row, Rc::clone(lay), Arc::clone(&def_vis));
+                cells.push(cell);
+            }
+            self.slots.push(DataGridSlot {
+                row,
+                cells,
+                span_host: None,
+                bound_row_idx,
+                clickable,
+                visible: false,
+                mode: SlotMode::Cells,
+                selected: false,
+                row_h,
+                last_y: 0.0,
+            });
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct DataGridHandle {
     root: NodeId,
@@ -137,6 +281,7 @@ pub struct DataGridHandle {
     columns: Vec<GridColumn>,
     col_lays: Vec<Rc<LayoutStyle>>,
     on_row_click: Option<RowClickCallback>,
+    state: Rc<RefCell<DataGridPoolState>>,
 }
 
 impl DataGridHandle {
@@ -150,6 +295,10 @@ impl DataGridHandle {
 
     pub fn scrollbar(&self) -> &OverlayScrollbarHandle {
         &self.scrollbar
+    }
+
+    pub fn invalidate_rows(&self) {
+        self.state.borrow_mut().pool.clear();
     }
 
     pub fn sync_rows<
@@ -172,96 +321,264 @@ impl DataGridHandle {
         row_kind: &mut dyn FnMut(usize) -> DataGridRowKind,
         render_cell: &mut dyn FnMut(&mut UiContext<'_>, NodeId, usize, usize, &GridColumn),
     ) -> (Range<usize>, Vec<NodeId>) {
-        ctx.window.clear_children(self.rows_slot);
         let range = model.visible_range();
+        let row_h = model.list.item_height.0.max(1.0);
+        let scroll_y = if model.scroll_y.0.is_finite() {
+            model.scroll_y.0.max(0.0)
+        } else {
+            0.0
+        };
         let p = ctx.theme.palette;
-        let row_h = ctx.theme.chrome.row_height;
-        let row_lay = Rc::new(row_bar(row_h, px(8.0), 6.0).flex_shrink(0.0));
-        let flat_vis = ctx.theme.surface_visual_arc(SurfaceRole::FlatRow);
-        let sel_vis = Arc::new(
-            ctx.theme
-                .surface_visual(SurfaceRole::FlatRow)
-                .with_background(p.accent_soft)
-                .with_radius(ctx.theme.radius.base),
-        );
-        let def_vis = VisualStyle::default_arc();
+        let flat_vis = ctx.theme.surface_visual(SurfaceRole::FlatRow);
+        let sel_vis = ctx
+            .theme
+            .surface_visual(SurfaceRole::FlatRow)
+            .with_background(p.accent_soft)
+            .with_radius(ctx.theme.radius.base);
+        let hdr_vis = VisualStyle::default().with_background(p.section_card);
+        let has_click = self.on_row_click.is_some();
+        let a11y_active = ctx.window.is_a11y_active();
+
+        let mut st = self.state.borrow_mut();
         let mut mounted = Vec::with_capacity(range.len());
-        for row_idx in range.clone() {
-            let mut span_row = |hdr: bool, title: SmolStr| {
-                let mut lay = row_bar(row_h, px(8.0), 0.0).flex_shrink(0.0);
-                let (vis, role, tr, col) = if hdr {
-                    (
-                        Arc::new(VisualStyle::default().with_background(p.section_card)),
-                        accesskit::Role::RowHeader,
-                        TextRole::ControlLabel,
-                        p.text_secondary,
-                    )
-                } else {
-                    lay = lay.justify_center();
-                    (
-                        Arc::clone(&flat_vis),
-                        accesskit::Role::Row,
-                        TextRole::Meta,
-                        p.text_muted,
-                    )
-                };
-                let r = ctx.mount_box_rc(self.rows_slot, Rc::new(lay), vis);
-                ctx.set_a11y(r, role, title.clone(), None);
-                ctx.text(r, title, tr, col);
-                r
-            };
-            let row = match row_kind(row_idx) {
-                DataGridRowKind::SpanHeader(t) => span_row(true, t),
-                DataGridRowKind::SpanNotice(t) => span_row(false, t),
-                DataGridRowKind::Cells => {
-                    let is_sel = model.selected_row == Some(row_idx);
-                    let r = ctx.mount_box_rc(
-                        self.rows_slot,
-                        Rc::clone(&row_lay),
-                        Arc::clone(if is_sel { &sel_vis } else { &flat_vis }),
-                    );
-                    ctx.set_a11y(
-                        r,
-                        accesskit::Role::Row,
-                        format_smolstr!("row {row_idx}"),
-                        None,
-                    );
-                    attach_row_motion(
-                        ctx,
-                        r,
-                        if is_sel {
-                            p.accent_soft
-                        } else {
-                            Color::TRANSPARENT
-                        },
-                        false,
-                    );
-                    if let Some(click_cb) = &self.on_row_click {
-                        ctx.set_cursor(r, Cursor::Pointer);
-                        ctx.set_focusable(r, FocusPolicy::TabStop);
-                        let cb = Rc::clone(click_cb);
-                        wire_click_handler(ctx, r, false, move || (cb.borrow_mut())(row_idx));
-                    }
-                    for (ci, (col, lay)) in self.columns.iter().zip(&self.col_lays).enumerate() {
-                        let cell = ctx.mount_box_rc(r, Rc::clone(lay), Arc::clone(&def_vis));
-                        render_cell(ctx, cell, row_idx, ci, col);
-                    }
-                    r
+        if range.is_empty() {
+            st.pool.clear();
+            for slot in &mut st.slots {
+                DataGridPoolState::hide_slot(ctx.window, slot);
+            }
+        } else {
+            st.ensure_slots(
+                ctx,
+                self.rows_slot,
+                &self.col_lays,
+                &self.on_row_click,
+                range.len(),
+                row_h,
+            );
+            st.pool.reconcile(range.clone());
+            let st_ref = &mut *st;
+            for &vac in st_ref.pool.vacated() {
+                DataGridPoolState::hide_slot(ctx.window, &mut st_ref.slots[vac]);
+            }
+            for &binding in st_ref.pool.bindings() {
+                let slot = &mut st_ref.slots[binding.slot];
+                let row_idx = binding.key;
+                let base_top = binding.slot as f32 * row_h;
+                if (slot.row_h - row_h).abs() > 0.01 {
+                    ctx.set_layout_style(slot.row, pooled_grid_row_layout(base_top, px(row_h)));
+                    slot.row_h = row_h;
                 }
-            };
-            mounted.push(row);
+                let y = row_idx as f32 * row_h - scroll_y - base_top;
+                if !slot.visible || (slot.last_y - y).abs() > 0.01 {
+                    ctx.window
+                        .set_motion_scalar(slot.row, PropertyKind::TranslateY, y);
+                    slot.last_y = y;
+                }
+                let was_visible = slot.visible;
+                if !was_visible {
+                    ctx.window.set_pointer_transparent(slot.row, false);
+                    ctx.window.set_a11y_hidden(slot.row, false);
+                    slot.visible = true;
+                }
+                slot.bound_row_idx.set(Some(row_idx));
+
+                if binding.reused {
+                    if slot.mode == SlotMode::Cells {
+                        let is_sel = model.selected_row == Some(row_idx);
+                        if !was_visible || slot.selected != is_sel {
+                            ctx.set_visual_style(
+                                slot.row,
+                                if is_sel {
+                                    sel_vis.clone()
+                                } else {
+                                    flat_vis.clone()
+                                },
+                            );
+                            attach_row_motion(
+                                ctx,
+                                slot.row,
+                                if is_sel {
+                                    p.accent_soft
+                                } else {
+                                    Color::TRANSPARENT
+                                },
+                                false,
+                            );
+                            slot.selected = is_sel;
+                        }
+                    }
+                    mounted.push(slot.row);
+                    continue;
+                }
+
+                match row_kind(row_idx) {
+                    DataGridRowKind::Cells => {
+                        let prev_mode = slot.mode;
+                        let is_sel = model.selected_row == Some(row_idx);
+                        slot.mode = SlotMode::Cells;
+                        slot.clickable.set(has_click);
+                        if prev_mode != SlotMode::Cells {
+                            for &cell in &slot.cells {
+                                ctx.set_visual_style(cell, VisualStyle::default());
+                            }
+                            if let Some((span_host, _)) = slot.span_host {
+                                ctx.set_visual_style(
+                                    span_host,
+                                    VisualStyle::default().with_opacity(0.0),
+                                );
+                            }
+                        }
+                        if !was_visible || prev_mode != SlotMode::Cells || slot.selected != is_sel {
+                            ctx.set_visual_style(
+                                slot.row,
+                                if is_sel {
+                                    sel_vis.clone()
+                                } else {
+                                    flat_vis.clone()
+                                },
+                            );
+                            attach_row_motion(
+                                ctx,
+                                slot.row,
+                                if is_sel {
+                                    p.accent_soft
+                                } else {
+                                    Color::TRANSPARENT
+                                },
+                                false,
+                            );
+                            slot.selected = is_sel;
+                        }
+                        if has_click {
+                            ctx.set_cursor(slot.row, Cursor::Pointer);
+                            ctx.set_focusable(slot.row, FocusPolicy::TabStop);
+                        }
+                        if a11y_active {
+                            ctx.set_a11y(
+                                slot.row,
+                                accesskit::Role::Row,
+                                format_smolstr!("row {row_idx}"),
+                                None,
+                            );
+                        }
+                        for (ci, (col, &cell)) in self.columns.iter().zip(&slot.cells).enumerate() {
+                            ctx.window.clear_children(cell);
+                            render_cell(ctx, cell, row_idx, ci, col);
+                        }
+                    }
+                    DataGridRowKind::SpanHeader(title) => {
+                        apply_span_slot(
+                            ctx,
+                            slot,
+                            SlotMode::SpanHeader,
+                            title,
+                            hdr_vis.clone(),
+                            accesskit::Role::RowHeader,
+                            TextRole::ControlLabel,
+                            p.text_secondary,
+                            false,
+                        );
+                    }
+                    DataGridRowKind::SpanNotice(title) => {
+                        apply_span_slot(
+                            ctx,
+                            slot,
+                            SlotMode::SpanNotice,
+                            title,
+                            flat_vis.clone(),
+                            accesskit::Role::Row,
+                            TextRole::Meta,
+                            p.text_muted,
+                            true,
+                        );
+                    }
+                }
+                mounted.push(slot.row);
+            }
         }
+        drop(st);
         self.scrollbar.sync(
             ctx.window,
             model.viewport_height.0,
             model.list.total_height().0,
-            model.scroll_y.0,
+            scroll_y,
         );
         (range, mounted)
     }
 
     pub fn sync_theme(&self, window: &mut Window, theme: &Theme) {
         self.scrollbar.sync_theme(window, theme);
+        let p = theme.palette;
+        let flat_vis = theme.surface_visual(SurfaceRole::FlatRow);
+        let sel_vis = theme
+            .surface_visual(SurfaceRole::FlatRow)
+            .with_background(p.accent_soft)
+            .with_radius(theme.radius.base);
+        let hdr_vis = VisualStyle::default().with_background(p.section_card);
+        let st = self.state.borrow();
+        for slot in &st.slots {
+            if !slot.visible || !window.is_alive(slot.row) {
+                continue;
+            }
+            let vis = match slot.mode {
+                SlotMode::Cells => {
+                    if slot.selected {
+                        sel_vis.clone()
+                    } else {
+                        flat_vis.clone()
+                    }
+                }
+                SlotMode::SpanHeader => hdr_vis.clone(),
+                SlotMode::SpanNotice => flat_vis.clone(),
+            };
+            let _ = window.set_visual_style(slot.row, vis);
+        }
+    }
+}
+
+fn apply_span_slot(
+    ctx: &mut UiContext<'_>,
+    slot: &mut DataGridSlot,
+    next_mode: SlotMode,
+    title: SmolStr,
+    row_vis: VisualStyle,
+    role: accesskit::Role,
+    text_role: TextRole,
+    text_color: Color,
+    centered: bool,
+) {
+    let prev_mode = slot.mode;
+    slot.mode = next_mode;
+    slot.selected = false;
+    slot.clickable.set(false);
+    if prev_mode == SlotMode::Cells {
+        for &cell in &slot.cells {
+            ctx.set_visual_style(cell, VisualStyle::default().with_opacity(0.0));
+        }
+    }
+    ctx.set_visual_style(slot.row, row_vis);
+    ctx.window
+        .set_state_style(slot.row, NodeStateStyle::default());
+    ctx.set_cursor(slot.row, Cursor::Default);
+    ctx.set_focusable(slot.row, FocusPolicy::None);
+    ctx.set_a11y(slot.row, role, title.clone(), None);
+    let ts = ctx.theme.text_style(text_role, text_color);
+    match slot.span_host {
+        Some((span_host, span_text)) => {
+            if prev_mode != next_mode {
+                ctx.set_layout_style(span_host, span_host_layout(centered));
+            }
+            ctx.set_visual_style(span_host, VisualStyle::default());
+            ctx.window
+                .set_text_content_paint_only(span_text, TextContent::styled(title, ts));
+        }
+        None => {
+            let span_host = ctx.mount_box_plain(slot.row, span_host_layout(centered));
+            ctx.set_pointer_transparent(span_host);
+            let span_text = ctx.text_plain(span_host, title, ts);
+            ctx.set_pointer_transparent(span_text);
+            slot.span_host = Some((span_host, span_text));
+        }
     }
 }
 
@@ -296,7 +613,7 @@ impl DataGrid {
         }
         let body_host =
             ctx.mount_box_plain(root, fill_col().flex_grow(1.0).relative().overflow_hidden());
-        let rows_slot = ctx.mount_box_plain(body_host, fill_col());
+        let rows_slot = ctx.mount_box_plain(body_host, fill_col().relative().overflow_hidden());
         ctx.set_pointer_transparent(rows_slot);
         let on_scroll_to = self.on_scroll_to.as_ref().map(Rc::clone);
         let scrollbar = OverlayScrollbar::vertical().mount(ctx, body_host, move |next_off| {
@@ -317,6 +634,7 @@ impl DataGrid {
             columns: self.columns.clone(),
             col_lays,
             on_row_click: self.on_row_click.as_ref().map(Rc::clone),
+            state: Rc::new(RefCell::new(DataGridPoolState::new())),
         }
     }
 }
