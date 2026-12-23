@@ -372,7 +372,7 @@ fn main() {
     });
 
     let mut scratch = SceneScratch::new();
-    suite.measure_us("market_indices_sparkline_240_us", 4, 24, 120.0, || {
+    suite.measure_us("market_indices_sparkline_240_us", 4, 24, 15.0, || {
         let chart = build_sparkline(
             &mut scratch,
             engine.intraday(UniverseId(0)),

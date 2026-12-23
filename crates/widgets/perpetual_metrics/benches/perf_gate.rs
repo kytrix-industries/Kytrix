@@ -562,7 +562,7 @@ fn main() {
         "perpetual_metrics_hover_crosshair_frame_us",
         5,
         25,
-        4_000.0,
+        750.0,
         || {
             h_step += 1;
             let x = canvas.x + 40.0 + ((h_step * 23) as f32 % (canvas.width - 80.0).max(40.0));
@@ -592,7 +592,7 @@ fn main() {
         "perpetual_metrics_countdown_tick_frame_us",
         3,
         15,
-        2_500.0,
+        400.0,
         || {
             cd_tick_toggle += 1;
             let secs = 59 - (cd_tick_toggle % 50);
@@ -611,7 +611,7 @@ fn main() {
         "perpetual_metrics_zoom_pan_frame_us",
         3,
         15,
-        6_000.0,
+        1_200.0,
         || {
             zp_step += 1;
             let dy = if zp_step.is_multiple_of(2) {

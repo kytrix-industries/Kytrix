@@ -492,7 +492,7 @@ fn main() {
     });
 
     let mut tick_seq = 0u64;
-    suite.measure_batched_us("candlestick_20k_live_tick_tail_us", 20, 101, 100.0, || {
+    suite.measure_batched_us("candlestick_20k_live_tick_tail_us", 20, 101, 5.0, || {
         tick_seq += 1;
         let mut last = store_20k.latest_point().unwrap();
         last.close += if tick_seq.is_multiple_of(2) {
@@ -515,7 +515,7 @@ fn main() {
     };
     let theme = Theme::dark();
     let mut scratch = SceneScratch::default();
-    suite.measure_us("candlestick_20k_lod_scene_build_us", 3, 21, 2_500.0, || {
+    suite.measure_us("candlestick_20k_lod_scene_build_us", 3, 21, 300.0, || {
         let out = build_chart_panes_scene(
             &mut store_20k,
             &engine,
@@ -538,7 +538,7 @@ fn main() {
         "candlestick_single_pane_20k_scene_build_us",
         5,
         31,
-        800.0,
+        50.0,
         || {
             let out = build_chart_panes_scene(
                 &mut store_20k,
@@ -559,7 +559,7 @@ fn main() {
         },
     );
 
-    suite.measure_probe_us("candlestick_20k_lod_all5_styles_max_us", 2_500.0, || {
+    suite.measure_probe_us("candlestick_20k_lod_all5_styles_max_us", 400.0, || {
         let (w, n) = if cfg!(debug_assertions) {
             (1, 3)
         } else {
@@ -649,7 +649,7 @@ fn main() {
         })
         .collect();
 
-    suite.measure_probe_us("candlestick_live_anim_fast_path_us", 100.0, || {
+    suite.measure_probe_us("candlestick_live_anim_fast_path_us", 10.0, || {
         let mut fast_path_max_us = 0.0f64;
         for (style_cfg, cache, vis) in &fast_path_cases {
             let fp_us = measure_batched_once_us(20, 101, || {
@@ -671,24 +671,17 @@ fn main() {
     let stack_rect = harness.window().node_rect(panes_stack).expect("stack_rect");
 
     let mut step = 0usize;
-    suite.measure_us(
-        "candlestick_hover_crosshair_frame_us",
-        5,
-        25,
-        6_000.0,
-        || {
-            step += 1;
-            let x =
-                main_canvas.x + 60.0 + ((step * 17) as f32 % (main_canvas.width - 120.0).max(40.0));
-            let y = stack_rect.origin.y.value()
-                + 20.0
-                + ((step * 53) as f32 % (stack_rect.size.height.value() - 40.0).max(40.0));
-            harness.hover(x, y);
-        },
-    );
+    suite.measure_us("candlestick_hover_crosshair_frame_us", 5, 25, 900.0, || {
+        step += 1;
+        let x = main_canvas.x + 60.0 + ((step * 17) as f32 % (main_canvas.width - 120.0).max(40.0));
+        let y = stack_rect.origin.y.value()
+            + 20.0
+            + ((step * 53) as f32 % (stack_rect.size.height.value() - 40.0).max(40.0));
+        harness.hover(x, y);
+    });
 
     let mut tick_i = 0u64;
-    suite.measure_us("candlestick_live_tick_frame_us", 3, 21, 10_000.0, || {
+    suite.measure_us("candlestick_live_tick_frame_us", 3, 21, 1_100.0, || {
         tick_i += 1;
         let close = 60_100.0 + (tick_i as f64) * 0.75;
         hub.push_live(make_candle(
@@ -774,7 +767,7 @@ fn main() {
         "candlestick_live_ticker_toolbar_frame_us",
         3,
         21,
-        10_000.0,
+        750.0,
         || {
             t_seq += 1;
             hub.push_ticker(Ticker {

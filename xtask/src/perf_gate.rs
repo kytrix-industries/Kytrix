@@ -13,7 +13,10 @@ use crate::workspace::{self, WorkspaceError, WorkspaceGraph};
 
 const JSON_PREFIX: &str = "PERF_GATE_JSON:";
 const DEFAULT_BASELINE_ROUNDS: usize = 7;
-const MIN_REGRESSION_DELTA_US: f64 = 5.0;
+const HIGH_BASELINE_THRESHOLD_US: f64 = 50.0;
+const HIGH_BASELINE_MIN_DELTA_US: f64 = 5.0;
+const LOW_BASELINE_DELTA_FRACTION: f64 = 0.10;
+const LOW_BASELINE_MIN_DELTA_US: f64 = 0.25;
 pub(crate) const PERF_GATE_PACKAGES: [&str; 21] = [
     "audio",
     "ui",
@@ -559,11 +562,14 @@ pub(crate) fn evaluate_report_inner(
                     metric.name, metric.median_us, prev.median_us, delta_pct
                 );
                 if regressed {
+                    let min_delta_us = min_regression_delta_us(prev.median_us);
                     eprintln!(
-                        "[FAIL REGRESSION] {}: +{:.2}% exceeds max {:.2}% (cur_ci_low={:.2}us > base_ci_high={:.2}us)",
+                        "[FAIL REGRESSION] {}: +{:.2}% exceeds max {:.2}% (delta={:+.2}us >= floor={:.2}us, cur_ci_low={:.2}us > base_ci_high={:.2}us)",
                         metric.name,
                         delta_pct,
                         max_regression_pct,
+                        metric.median_us - prev.median_us,
+                        min_delta_us,
                         metric.ci_low_us.unwrap_or(metric.median_us),
                         prev.ci_high_us.unwrap_or(prev.median_us),
                     );
@@ -747,6 +753,21 @@ fn has_baseline_regression(
     })
 }
 
+pub(crate) fn min_regression_delta_us(baseline_us: f64) -> f64 {
+    if !(baseline_us.is_finite() && baseline_us > 0.0) {
+        return HIGH_BASELINE_MIN_DELTA_US;
+    }
+    if baseline_us >= HIGH_BASELINE_THRESHOLD_US {
+        return HIGH_BASELINE_MIN_DELTA_US;
+    }
+    let scaled = baseline_us * LOW_BASELINE_DELTA_FRACTION;
+    if scaled.is_finite() && scaled > LOW_BASELINE_MIN_DELTA_US {
+        scaled.min(HIGH_BASELINE_MIN_DELTA_US)
+    } else {
+        LOW_BASELINE_MIN_DELTA_US
+    }
+}
+
 pub(crate) fn evaluate_metric_regression(
     cur: &PerfMetricSample,
     base: &PerfMetricSample,
@@ -798,11 +819,12 @@ pub(crate) fn evaluate_metric_regression(
 
     let delta_us = cur.median_us - base.median_us;
     let delta_pct = (delta_us / base.median_us) * 100.0;
-    if !delta_pct.is_finite() {
+    if !delta_us.is_finite() || !delta_pct.is_finite() {
         return None;
     }
+    let min_delta_us = min_regression_delta_us(base.median_us);
     let regressed =
-        delta_us > MIN_REGRESSION_DELTA_US && delta_pct > max_regression_pct && cur_low > base_high;
+        delta_us >= min_delta_us && delta_pct > max_regression_pct && cur_low > base_high;
     Some((delta_pct, regressed))
 }
 

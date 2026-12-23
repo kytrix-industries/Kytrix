@@ -321,7 +321,7 @@ fn run_perf_gate() {
     harness.pump_until_idle(30);
 
     let mut zp_step = 0usize;
-    suite.measure_us("crypto_etf_flow_zoom_pan_frame_us", 3, 15, 6_000.0, || {
+    suite.measure_us("crypto_etf_flow_zoom_pan_frame_us", 3, 15, 2_000.0, || {
         zp_step += 1;
         let dy = if zp_step.is_multiple_of(2) {
             -120.0

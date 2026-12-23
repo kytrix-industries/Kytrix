@@ -868,7 +868,7 @@ fn main() {
         w.filter_btn_node()
     };
 
-    suite.measure_probe_us("liquidations_picker_2k_open_frame_us", 25_000.0, || {
+    suite.measure_probe_us("liquidations_picker_2k_open_frame_us", 3_000.0, || {
         let (open_warmup, open_iters) = if cfg!(debug_assertions) {
             (1, 3)
         } else {
@@ -944,7 +944,7 @@ fn main() {
         "liquidations_picker_2k_filter_frame_us",
         2,
         10,
-        15_000.0,
+        1_200.0,
         || {
             let q = filter_queries[q_step % filter_queries.len()];
             q_step += 1;
@@ -981,7 +981,7 @@ fn main() {
 
     suite.measure_probe_us(
         "liquidations_picker_2k_add_remove_frame_us",
-        10_000.0,
+        1_100.0,
         || {
             let mut add_remove_samples = Vec::with_capacity(40);
             for _ in 0..20 {
@@ -1009,7 +1009,7 @@ fn main() {
         "liquidations_picker_2k_scroll_frame_us",
         2,
         16,
-        10_000.0,
+        800.0,
         || {
             let dy = if (scroll_step / 8).is_multiple_of(2) {
                 420.0

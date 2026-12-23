@@ -510,7 +510,7 @@ fn main() {
             quantity: dec("4.000"),
         }],
     };
-    suite.measure_batched_us("order_book_deep_noise_skip_us", 20, 201, 20.0, || {
+    suite.measure_batched_us("order_book_deep_noise_skip_us", 20, 201, 2.0, || {
         black_box(engine.update_affects_window(
             black_box(&deep_noise),
             black_box(ask_cutoff),

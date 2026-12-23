@@ -647,7 +647,7 @@ fn main() {
     harness.click(click_pt.x.value(), click_pt.y.value());
     harness.pump_until_idle(60);
 
-    suite.measure_us("watchlist_row_click_frame_us", 3, 21, 500.0, || {
+    suite.measure_us("watchlist_row_click_frame_us", 3, 21, 50.0, || {
         harness.headless.inject_input(
             harness.win,
             InputKind::PointerDown {

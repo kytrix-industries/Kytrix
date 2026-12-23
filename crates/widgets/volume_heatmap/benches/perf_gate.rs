@@ -594,7 +594,7 @@ fn main() {
         &mut fit_scratch,
         &mut fitted_out,
     );
-    suite.measure_batched_us("vhm_squarified_top30_fit_us", 5, 31, 100.0, || {
+    suite.measure_batched_us("vhm_squarified_top30_fit_us", 5, 31, 10.0, || {
         fit_treemap_top_k(
             &treemap_items,
             fit_bounds,
@@ -607,7 +607,7 @@ fn main() {
     });
 
     let mut toggle_resize = false;
-    suite.measure_us("vhm_resize_recompute_and_sync_us", 3, 15, 12_000.0, || {
+    suite.measure_us("vhm_resize_recompute_and_sync_us", 3, 15, 1_800.0, || {
         toggle_resize = !toggle_resize;
         let (w, h) = if toggle_resize {
             (960.0, 620.0)
@@ -651,7 +651,7 @@ fn main() {
     harness.pump_until_idle(40);
 
     let mut move_step = 0usize;
-    suite.measure_us("vhm_hover_move_step_us", 5, 25, 5_000.0, || {
+    suite.measure_us("vhm_hover_move_step_us", 5, 25, 500.0, || {
         move_step += 1;
         let dx = if move_step.is_multiple_of(2) {
             12.0
@@ -675,7 +675,7 @@ fn main() {
     });
 
     let mut switch_step = 0usize;
-    suite.measure_us("vhm_hover_tile_switch_step_us", 5, 25, 6_000.0, || {
+    suite.measure_us("vhm_hover_tile_switch_step_us", 5, 25, 500.0, || {
         switch_step += 1;
         let (tx, ty) = if switch_step.is_multiple_of(2) {
             (btc_cx, btc_cy)
@@ -702,7 +702,7 @@ fn main() {
         find_node_by_a11y(harness.window(), accesskit::Role::Status, "").expect("countdown box");
     let cd_text = harness.window().children(cd_box.id)[0];
     let mut cd_seq = 0u64;
-    suite.measure_us("vhm_countdown_tick_step_us", 3, 21, 3_000.0, || {
+    suite.measure_us("vhm_countdown_tick_step_us", 3, 21, 600.0, || {
         cd_seq += 1;
         let ms = ((59 - (cd_seq % 50)) * 1_000) as i64;
         let label = format_countdown(ms);

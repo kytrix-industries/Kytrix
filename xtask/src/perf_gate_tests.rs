@@ -8,8 +8,8 @@ use crate::{
         PERF_GATE_PACKAGES, PerfGateError, PerfGateOptions, PerfGateProfile, PerfGateReport,
         PerfMetricSample, build_compile_command, build_perf_gate_command,
         evaluate_metric_regression, evaluate_report, evaluate_report_inner, has_redline_violation,
-        merge_pkg_report, parse_bench_executables, resolve_rounds, resolve_rounds_with_env,
-        resolve_selected_packages, validate_options, validate_report,
+        merge_pkg_report, min_regression_delta_us, parse_bench_executables, resolve_rounds,
+        resolve_rounds_with_env, resolve_selected_packages, validate_options, validate_report,
     },
     workspace::{WorkspaceGraph, WorkspacePackage},
 };
@@ -487,13 +487,22 @@ fn evaluate_metric_regression_enforces_floor_percentage_and_ci_separation() {
     );
 
     let (sub_floor_pct, sub_floor_reg) = evaluate_metric_regression(
+        &metric("frame_us", 0.6, Some(0.55), Some(0.65)),
+        &metric("frame_us", 0.4, Some(0.35), Some(0.45)),
+        5.0,
+    )
+    .expect("positive base");
+    assert!((sub_floor_pct - 50.0).abs() < 1e-6);
+    assert!(!sub_floor_reg);
+
+    let (sub_1us_reg_pct, sub_1us_reg) = evaluate_metric_regression(
         &metric("frame_us", 0.7, Some(0.65), Some(0.75)),
         &metric("frame_us", 0.4, Some(0.35), Some(0.45)),
         5.0,
     )
     .expect("positive base");
-    assert!(sub_floor_pct > 50.0);
-    assert!(!sub_floor_reg);
+    assert!((sub_1us_reg_pct - 75.0).abs() < 1e-6);
+    assert!(sub_1us_reg);
 
     let (bimodal_pct, bimodal_reg) = evaluate_metric_regression(
         &metric("frame_us", 96.0, Some(84.0), Some(102.0)),
@@ -530,6 +539,146 @@ fn evaluate_metric_regression_enforces_floor_percentage_and_ci_separation() {
     .expect("positive base");
     assert!((legacy_bad_pct - 6.0).abs() < 1e-6);
     assert!(legacy_bad_reg);
+}
+
+#[test]
+fn tiered_min_regression_delta_floor_covers_sub_1us_2us_20us_200us_and_ci_overlap() {
+    assert!((min_regression_delta_us(f64::NAN) - 5.0).abs() < f64::EPSILON);
+    assert!((min_regression_delta_us(f64::INFINITY) - 5.0).abs() < f64::EPSILON);
+    assert!((min_regression_delta_us(f64::NEG_INFINITY) - 5.0).abs() < f64::EPSILON);
+    assert!((min_regression_delta_us(0.0) - 5.0).abs() < f64::EPSILON);
+    assert!((min_regression_delta_us(-3.0) - 5.0).abs() < f64::EPSILON);
+    assert!((min_regression_delta_us(0.5) - 0.25).abs() < f64::EPSILON);
+    assert!((min_regression_delta_us(2.0) - 0.25).abs() < f64::EPSILON);
+    assert!((min_regression_delta_us(2.5) - 0.25).abs() < f64::EPSILON);
+    assert!((min_regression_delta_us(3.0) - 0.30).abs() < 1e-12);
+    assert!((min_regression_delta_us(20.0) - 2.0).abs() < 1e-12);
+    assert!((min_regression_delta_us(50.0) - 5.0).abs() < f64::EPSILON);
+    assert!((min_regression_delta_us(200.0) - 5.0).abs() < f64::EPSILON);
+
+    let (_, sub_1us_below) = evaluate_metric_regression(
+        &metric("micro_us", 0.70, Some(0.68), Some(0.72)),
+        &metric("micro_us", 0.50, Some(0.48), Some(0.52)),
+        5.0,
+    )
+    .expect("sub-1us below floor");
+    assert!(!sub_1us_below);
+
+    let (_, sub_1us_at_floor) = evaluate_metric_regression(
+        &metric("micro_us", 0.75, Some(0.70), Some(0.80)),
+        &metric("micro_us", 0.50, Some(0.45), Some(0.55)),
+        5.0,
+    )
+    .expect("sub-1us at floor");
+    assert!(sub_1us_at_floor);
+
+    let (_, sub_1us_overlap) = evaluate_metric_regression(
+        &metric("micro_us", 0.80, Some(0.54), Some(0.85)),
+        &metric("micro_us", 0.50, Some(0.45), Some(0.55)),
+        5.0,
+    )
+    .expect("sub-1us ci overlap");
+    assert!(!sub_1us_overlap);
+
+    let (_, two_us_below) = evaluate_metric_regression(
+        &metric("fast_us", 2.20, Some(2.15), Some(2.25)),
+        &metric("fast_us", 2.00, Some(1.95), Some(2.05)),
+        5.0,
+    )
+    .expect("2us below floor");
+    assert!(!two_us_below);
+
+    let (two_us_pct, two_us_at_floor) = evaluate_metric_regression(
+        &metric("fast_us", 2.25, Some(2.20), Some(2.30)),
+        &metric("fast_us", 2.00, Some(1.95), Some(2.05)),
+        5.0,
+    )
+    .expect("2us at floor");
+    assert!((two_us_pct - 12.5).abs() < 1e-6);
+    assert!(two_us_at_floor);
+
+    let (_, two_us_touching_ci) = evaluate_metric_regression(
+        &metric("fast_us", 2.25, Some(2.05), Some(2.30)),
+        &metric("fast_us", 2.00, Some(1.95), Some(2.05)),
+        5.0,
+    )
+    .expect("2us touching ci");
+    assert!(!two_us_touching_ci);
+
+    let (_, two_us_under_pct) = evaluate_metric_regression(
+        &metric("fast_us", 2.25, Some(2.20), Some(2.30)),
+        &metric("fast_us", 2.00, Some(1.95), Some(2.05)),
+        15.0,
+    )
+    .expect("2us under pct");
+    assert!(!two_us_under_pct);
+
+    let (_, twenty_us_below) = evaluate_metric_regression(
+        &metric("mid_us", 21.8, Some(21.5), Some(22.0)),
+        &metric("mid_us", 20.0, Some(19.8), Some(20.2)),
+        5.0,
+    )
+    .expect("20us below 10pct floor");
+    assert!(!twenty_us_below);
+
+    let (twenty_us_pct, twenty_us_at_floor) = evaluate_metric_regression(
+        &metric("mid_us", 22.0, Some(21.6), Some(22.4)),
+        &metric("mid_us", 20.0, Some(19.8), Some(20.2)),
+        5.0,
+    )
+    .expect("20us at 10pct floor");
+    assert!((twenty_us_pct - 10.0).abs() < 1e-6);
+    assert!(twenty_us_at_floor);
+
+    let (_, twenty_us_overlap) = evaluate_metric_regression(
+        &metric("mid_us", 22.5, Some(20.1), Some(23.0)),
+        &metric("mid_us", 20.0, Some(19.8), Some(20.2)),
+        5.0,
+    )
+    .expect("20us ci overlap");
+    assert!(!twenty_us_overlap);
+
+    let (_, fifty_us_below) = evaluate_metric_regression(
+        &metric("tier_edge_us", 54.9, Some(54.5), Some(55.2)),
+        &metric("tier_edge_us", 50.0, Some(49.5), Some(50.5)),
+        5.0,
+    )
+    .expect("50us below 5us floor");
+    assert!(!fifty_us_below);
+
+    let (_, fifty_us_at_floor) = evaluate_metric_regression(
+        &metric("tier_edge_us", 55.0, Some(54.5), Some(55.5)),
+        &metric("tier_edge_us", 50.0, Some(49.5), Some(50.5)),
+        5.0,
+    )
+    .expect("50us at 5us floor");
+    assert!(fifty_us_at_floor);
+
+    let (two_hundred_ok_pct, two_hundred_ok) = evaluate_metric_regression(
+        &metric("frame_us", 208.0, Some(207.0), Some(209.0)),
+        &metric("frame_us", 200.0, Some(199.0), Some(201.0)),
+        5.0,
+    )
+    .expect("200us under 5pct");
+    assert!((two_hundred_ok_pct - 4.0).abs() < 1e-6);
+    assert!(!two_hundred_ok);
+
+    let (two_hundred_bad_pct, two_hundred_bad) = evaluate_metric_regression(
+        &metric("frame_us", 212.0, Some(210.5), Some(213.5)),
+        &metric("frame_us", 200.0, Some(199.0), Some(201.0)),
+        5.0,
+    )
+    .expect("200us over 5pct");
+    assert!((two_hundred_bad_pct - 6.0).abs() < 1e-6);
+    assert!(two_hundred_bad);
+
+    let (_, two_hundred_overlap) = evaluate_metric_regression(
+        &metric("frame_us", 212.0, Some(200.5), Some(215.0)),
+        &metric("frame_us", 200.0, Some(199.0), Some(201.0)),
+        5.0,
+    )
+    .expect("200us ci overlap");
+    assert!(!two_hundred_overlap);
 }
 
 #[test]

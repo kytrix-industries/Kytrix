@@ -898,7 +898,7 @@ fn main() {
                 now_ms.as_i64(),
             );
         }
-        suite.measure_batched_us("econ_cal_next_up_4k_select_us", 5, 31, 25.0, || {
+        suite.measure_batched_us("econ_cal_next_up_4k_select_us", 5, 31, 5.0, || {
             let matched = next_up_engine.next_up_event(black_box(&next_up_cfg), black_box(now_ms));
             black_box(matched.is_some());
         });

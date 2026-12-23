@@ -369,7 +369,7 @@ fn main() {
         black_box(scene.content.layers.len());
     });
 
-    suite.measure_us("fng_mount_cold_widget_us", 3, 15, 8_000.0, || {
+    suite.measure_us("fng_mount_cold_widget_us", 3, 15, 1_600.0, || {
         {
             let (win, reactive) = harness
                 .headless
