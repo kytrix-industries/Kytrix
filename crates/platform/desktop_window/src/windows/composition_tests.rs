@@ -9,19 +9,29 @@ use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         Graphics::Direct2D::{
-            CLSID_D2D1GaussianBlur, Common::D2D1_BORDER_MODE_HARD,
-            D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
-            D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
+            CLSID_D2D1Blend, CLSID_D2D1ColorMatrix, CLSID_D2D1Flood, CLSID_D2D1GaussianBlur,
+            CLSID_D2D1Saturation,
+            Common::{
+                D2D1_BLEND_MODE_DARKEN, D2D1_BORDER_MODE_HARD,
+                D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED,
+            },
+            D2D1_BLEND_PROP_MODE, D2D1_COLORMATRIX_PROP_ALPHA_MODE,
+            D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT, D2D1_COLORMATRIX_PROP_COLOR_MATRIX,
+            D2D1_FLOOD_PROP_COLOR, D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED,
+            D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
+            D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_SATURATION_PROP_SATURATION,
         },
         System::WinRT::{
             Graphics::Direct2D::{
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_COLORMATRIX_ALPHA_MODE,
                 GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT, GRAPHICS_EFFECT_PROPERTY_MAPPING_UNKNOWN,
                 IGraphicsEffectD2D1Interop,
             },
             RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize,
         },
         UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetWindowLongPtrW, SendMessageW, WM_ERASEBKGND, WM_KILLFOCUS,
+            GWL_EXSTYLE, GetWindowLongPtrW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, WINDOWPOS,
+            WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_KILLFOCUS, WM_SETFOCUS, WM_WINDOWPOSCHANGED,
             WS_EX_NOREDIRECTIONBITMAP,
         },
     },
@@ -34,18 +44,22 @@ use windows::{
 
 use super::{
     composition::{
-        D2D1GaussianBlurEffect, FROSTED_BLUR_STD_DEV, Win32DispatcherGuard,
-        Win32FrostedComposition, is_win32_frosted_blur_available, read_hkcu_enable_transparency,
-        resolve_enable_transparency_reg, resolve_win32_frosted_availability,
+        D2D1EffectNode, D2D1EffectProp, D2D1PropValue, DEFAULT_SDR_WHITE_LEVEL,
+        DisplayColorProfile, FROSTED_BLUR_STD_DEV, FROSTED_SATURATION, Win32DispatcherGuard,
+        Win32FrostedComposition, build_dark_glass_effect_graph, compute_dark_glass_params,
+        is_win32_frosted_blur_available, read_hkcu_enable_transparency,
+        resolve_enable_transparency_reg, resolve_win32_backdrop_mode,
+        resolve_win32_frosted_availability, sanitize_positive_f32,
     },
     event_loop::EventHandleSlot,
     stealth::Win32StealthGuard,
     window::{
         BindSwapChainPayload, HwndCommand, Win32Host, Win32SharedBridge, Win32Window,
-        apply_frosted_blur_availability_change, dispatch_bind_swapchain_command, to_wide,
+        apply_frosted_backdrop_mode_change, dispatch_bind_swapchain_command,
+        should_sync_monitor_change, to_wide,
     },
 };
-use crate::types::{Dispatcher, SizeF, WindowConfig, WindowEvent};
+use crate::types::{CanvasBackdropMode, Dispatcher, SizeF, WindowConfig, WindowEvent};
 
 fn frosted_cfg(frosted_backdrop: bool, borderless_chrome: bool) -> WindowConfig {
     WindowConfig {
@@ -60,44 +74,311 @@ fn frosted_cfg(frosted_backdrop: bool, borderless_chrome: bool) -> WindowConfig 
     }
 }
 
-#[test]
-fn win32_gaussian_blur_effect_com_interop_and_properties() {
-    let effect: IGraphicsEffect = D2D1GaussianBlurEffect::new(FROSTED_BLUR_STD_DEV)
-        .expect("blur effect")
-        .into();
-    assert_eq!(effect.Name().expect("default name"), "FrostedBlur");
-    effect
-        .SetName(&HSTRING::from("RenamedBlur"))
-        .expect("set name");
-    assert_eq!(effect.Name().expect("updated name"), "RenamedBlur");
+fn eval_linear_to_srgb_u8(lin: f32) -> u8 {
+    let x = lin.clamp(0.0, 1.0);
+    let s = if x <= 0.003_130_8 {
+        x * 12.92
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+}
 
-    let interop: IGraphicsEffectD2D1Interop = effect.cast().expect("interop cast");
+#[test]
+fn win32_dark_glass_color_calibration_sdr_and_hdr_acm() {
+    assert_eq!(
+        DisplayColorProfile::default(),
+        DisplayColorProfile::from_raw(None)
+    );
+    assert_eq!(
+        DisplayColorProfile::from_raw(Some((false, 0))),
+        DisplayColorProfile {
+            advanced_color_enabled: false,
+            sdr_white_level: DEFAULT_SDR_WHITE_LEVEL,
+        }
+    );
+    assert_eq!(
+        DisplayColorProfile::from_raw(Some((true, 3000))),
+        DisplayColorProfile {
+            advanced_color_enabled: true,
+            sdr_white_level: 3000,
+        }
+    );
+    assert!(
+        (DisplayColorProfile {
+            advanced_color_enabled: true,
+            sdr_white_level: 0,
+        }
+        .sdr_white_multiplier()
+            - 1.0)
+            .abs()
+            <= 1e-6
+    );
+    assert!(
+        (DisplayColorProfile {
+            advanced_color_enabled: true,
+            sdr_white_level: 100,
+        }
+        .sdr_white_multiplier()
+            - 0.5)
+            .abs()
+            <= 1e-6
+    );
+    assert!(
+        (DisplayColorProfile {
+            advanced_color_enabled: true,
+            sdr_white_level: 50_000,
+        }
+        .sdr_white_multiplier()
+            - 12.5)
+            .abs()
+            <= 1e-6
+    );
+
+    assert_eq!(sanitize_positive_f32(f32::NAN, 30.0), 30.0);
+    assert_eq!(sanitize_positive_f32(-5.0, 30.0), 30.0);
+    assert_eq!(sanitize_positive_f32(0.0, 30.0), 30.0);
+    assert_eq!(sanitize_positive_f32(f32::INFINITY, 30.0), 30.0);
+    assert_eq!(sanitize_positive_f32(24.0, 30.0), 24.0);
+
+    let sdr = compute_dark_glass_params(DisplayColorProfile::default());
+    assert_eq!(sdr.blur_std_dev, FROSTED_BLUR_STD_DEV);
+    assert_eq!(sdr.saturation, FROSTED_SATURATION);
+    assert!(sdr.clamp_output);
+    let eval_sdr = |rgb: [f32; 3]| -> [u8; 3] {
+        [0, 1, 2].map(|c| {
+            let v = (rgb[c] * sdr.matrix_5x4[c * 5] + sdr.matrix_5x4[16 + c])
+                .clamp(0.0, 1.0)
+                .min(sdr.ceiling_rgba[c]);
+            (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+        })
+    };
+    assert_eq!(eval_sdr([0.0, 0.0, 0.0]), [0x12, 0x12, 0x16]);
+    assert_eq!(eval_sdr([1.0, 1.0, 1.0]), [0x31, 0x31, 0x35]);
+    assert_eq!(eval_sdr([2.0, 2.0, 2.0]), [0x32, 0x32, 0x38]);
+
+    for (level, expected_mult) in [
+        (1000u32, 1.0f32),
+        (2000, 2.0),
+        (3000, 3.0),
+        (5000, 5.0),
+        (12_500, 12.5),
+    ] {
+        let profile = DisplayColorProfile {
+            advanced_color_enabled: true,
+            sdr_white_level: level,
+        };
+        assert!((profile.sdr_white_multiplier() - expected_mult).abs() <= 1e-6);
+        let hdr = compute_dark_glass_params(profile);
+        assert!(!hdr.clamp_output);
+        let eval_hdr_srgb = |lin_cccs: [f32; 3]| -> [u8; 3] {
+            [0, 1, 2].map(|c| {
+                let raw = (lin_cccs[c] * hdr.matrix_5x4[c * 5] + hdr.matrix_5x4[16 + c])
+                    .min(hdr.ceiling_rgba[c]);
+                eval_linear_to_srgb_u8(raw / expected_mult)
+            })
+        };
+        assert_eq!(eval_hdr_srgb([0.0, 0.0, 0.0]), [0x12, 0x12, 0x16]);
+        let sdr_white_out = eval_hdr_srgb([expected_mult; 3]);
+        assert!(sdr_white_out[0].abs_diff(0x31) <= 1);
+        assert!(sdr_white_out[1].abs_diff(0x31) <= 1);
+        assert!(sdr_white_out[2].abs_diff(0x32) <= 2);
+        let hdr_1000_nit = eval_hdr_srgb([12.5 * expected_mult; 3]);
+        assert_eq!(hdr_1000_nit, [0x32, 0x32, 0x38]);
+    }
+}
+
+#[test]
+fn win32_dark_glass_5_node_effect_graph_com_interop_and_properties() {
+    let mut params = compute_dark_glass_params(DisplayColorProfile::default());
+    params.blur_std_dev = f32::NAN;
+    params.saturation = -1.0;
+    let blend_effect: IGraphicsEffect =
+        build_dark_glass_effect_graph(params).expect("dark glass graph");
+    assert_eq!(blend_effect.Name().expect("blend name"), "DarkGlassDarken");
+    blend_effect
+        .SetName(&HSTRING::from("RenamedDarken"))
+        .expect("set name");
+    assert_eq!(blend_effect.Name().expect("updated name"), "RenamedDarken");
+
+    let blend_interop: IGraphicsEffectD2D1Interop = blend_effect.cast().expect("blend interop");
     unsafe {
         assert_eq!(
-            interop.GetEffectId().expect("effect id"),
-            CLSID_D2D1GaussianBlur
+            blend_interop.GetEffectId().expect("blend id"),
+            CLSID_D2D1Blend
         );
-        assert_eq!(interop.GetPropertyCount().expect("prop count"), 3);
-
-        let p0 = interop.GetProperty(0).expect("prop 0");
-        assert!(
-            (p0.GetSingle().expect("blur amount") - FROSTED_BLUR_STD_DEV).abs() <= f32::EPSILON
-        );
-        let p1 = interop.GetProperty(1).expect("prop 1");
+        assert_eq!(blend_interop.GetPropertyCount().expect("blend props"), 1);
         assert_eq!(
-            p1.GetUInt32().expect("optimization"),
-            D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32
+            blend_interop
+                .GetProperty(0)
+                .expect("blend mode")
+                .GetUInt32()
+                .expect("darken"),
+            D2D1_BLEND_MODE_DARKEN.0 as u32
         );
-        let p2 = interop.GetProperty(2).expect("prop 2");
-        assert_eq!(
-            p2.GetUInt32().expect("border mode"),
-            D2D1_BORDER_MODE_HARD.0 as u32
-        );
-        assert!(interop.GetProperty(3).is_err());
+        assert!(blend_interop.GetProperty(1).is_err());
+        assert_eq!(blend_interop.GetSourceCount().expect("blend sources"), 2);
+        assert!(blend_interop.GetSource(2).is_err());
 
         let mut idx = u32::MAX;
         let mut mapping = GRAPHICS_EFFECT_PROPERTY_MAPPING_UNKNOWN;
-        for (name, expected_idx) in [
+        let w_mode = to_wide("Mode");
+        blend_interop
+            .GetNamedPropertyMapping(PCWSTR(w_mode.as_ptr()), &mut idx, &mut mapping)
+            .expect("mode mapping");
+        assert_eq!(idx, D2D1_BLEND_PROP_MODE.0 as u32);
+        assert_eq!(mapping, GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT);
+
+        let bad_w = to_wide("UnknownProp");
+        assert!(
+            blend_interop
+                .GetNamedPropertyMapping(PCWSTR(bad_w.as_ptr()), &mut idx, &mut mapping)
+                .is_err()
+        );
+        assert!(
+            blend_interop
+                .GetNamedPropertyMapping(PCWSTR::null(), &mut idx, &mut mapping)
+                .is_err()
+        );
+        assert!(
+            blend_interop
+                .GetNamedPropertyMapping(PCWSTR(bad_w.as_ptr()), std::ptr::null_mut(), &mut mapping)
+                .is_err()
+        );
+
+        let ceiling_src = blend_interop.GetSource(1).expect("ceiling src");
+        let ceiling_interop: IGraphicsEffectD2D1Interop =
+            ceiling_src.cast().expect("ceiling interop");
+        assert_eq!(
+            ceiling_interop.GetEffectId().expect("flood id"),
+            CLSID_D2D1Flood
+        );
+        assert_eq!(ceiling_interop.GetSourceCount().expect("flood sources"), 0);
+        assert_eq!(ceiling_interop.GetPropertyCount().expect("flood props"), 1);
+        let mut flood_arr = windows::core::Array::new();
+        ceiling_interop
+            .GetProperty(0)
+            .expect("flood color")
+            .GetSingleArray(&mut flood_arr)
+            .expect("flood array");
+        assert_eq!(flood_arr.len(), 4);
+        assert!((flood_arr[0] - params.ceiling_rgba[0]).abs() <= 1e-6);
+        let w_col = to_wide("Color");
+        ceiling_interop
+            .GetNamedPropertyMapping(PCWSTR(w_col.as_ptr()), &mut idx, &mut mapping)
+            .expect("color mapping");
+        assert_eq!(idx, D2D1_FLOOD_PROP_COLOR.0 as u32);
+
+        let matrix_src = blend_interop.GetSource(0).expect("matrix src");
+        let matrix_interop: IGraphicsEffectD2D1Interop = matrix_src.cast().expect("matrix interop");
+        assert_eq!(
+            matrix_interop.GetEffectId().expect("matrix id"),
+            CLSID_D2D1ColorMatrix
+        );
+        assert_eq!(matrix_interop.GetPropertyCount().expect("matrix props"), 3);
+        let mut mat_arr = windows::core::Array::new();
+        matrix_interop
+            .GetProperty(0)
+            .expect("matrix prop")
+            .GetSingleArray(&mut mat_arr)
+            .expect("matrix array");
+        assert_eq!(mat_arr.len(), 20);
+        assert_eq!(
+            matrix_interop
+                .GetProperty(1)
+                .expect("alpha mode")
+                .GetUInt32()
+                .expect("premul"),
+            D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED.0 as u32
+        );
+        assert!(
+            matrix_interop
+                .GetProperty(2)
+                .expect("clamp")
+                .GetBoolean()
+                .expect("bool")
+        );
+        for (name, exp_idx, exp_map) in [
+            (
+                "ColorMatrix",
+                D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+            ),
+            (
+                "AlphaMode",
+                D2D1_COLORMATRIX_PROP_ALPHA_MODE.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_COLORMATRIX_ALPHA_MODE,
+            ),
+            (
+                "ClampOutput",
+                D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+            ),
+        ] {
+            let w = to_wide(name);
+            matrix_interop
+                .GetNamedPropertyMapping(PCWSTR(w.as_ptr()), &mut idx, &mut mapping)
+                .expect("matrix mapping");
+            assert_eq!(idx, exp_idx);
+            assert_eq!(mapping, exp_map);
+        }
+
+        let sat_src = matrix_interop.GetSource(0).expect("sat src");
+        let sat_interop: IGraphicsEffectD2D1Interop = sat_src.cast().expect("sat interop");
+        assert_eq!(
+            sat_interop.GetEffectId().expect("sat id"),
+            CLSID_D2D1Saturation
+        );
+        assert!(
+            (sat_interop
+                .GetProperty(0)
+                .expect("sat")
+                .GetSingle()
+                .expect("sat f32")
+                - FROSTED_SATURATION)
+                .abs()
+                <= 1e-6
+        );
+        let w_sat = to_wide("Saturation");
+        sat_interop
+            .GetNamedPropertyMapping(PCWSTR(w_sat.as_ptr()), &mut idx, &mut mapping)
+            .expect("sat mapping");
+        assert_eq!(idx, D2D1_SATURATION_PROP_SATURATION.0 as u32);
+
+        let blur_src = sat_interop.GetSource(0).expect("blur src");
+        let blur_interop: IGraphicsEffectD2D1Interop = blur_src.cast().expect("blur interop");
+        assert_eq!(
+            blur_interop.GetEffectId().expect("blur id"),
+            CLSID_D2D1GaussianBlur
+        );
+        assert_eq!(blur_interop.GetPropertyCount().expect("blur props"), 3);
+        assert!(
+            (blur_interop
+                .GetProperty(0)
+                .expect("blur std")
+                .GetSingle()
+                .expect("std")
+                - FROSTED_BLUR_STD_DEV)
+                .abs()
+                <= 1e-6
+        );
+        assert_eq!(
+            blur_interop
+                .GetProperty(1)
+                .expect("opt")
+                .GetUInt32()
+                .expect("speed"),
+            D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32
+        );
+        assert_eq!(
+            blur_interop
+                .GetProperty(2)
+                .expect("border")
+                .GetUInt32()
+                .expect("hard"),
+            D2D1_BORDER_MODE_HARD.0 as u32
+        );
+        for (name, exp_idx) in [
             (
                 "BlurAmount",
                 D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
@@ -106,48 +387,33 @@ fn win32_gaussian_blur_effect_com_interop_and_properties() {
             ("BorderMode", D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32),
         ] {
             let w = to_wide(name);
-            interop
+            blur_interop
                 .GetNamedPropertyMapping(PCWSTR(w.as_ptr()), &mut idx, &mut mapping)
-                .expect("mapping");
-            assert_eq!(idx, expected_idx);
+                .expect("blur mapping");
+            assert_eq!(idx, exp_idx);
             assert_eq!(mapping, GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT);
         }
-
-        let bad_w = to_wide("UnknownProp");
-        assert!(
-            interop
-                .GetNamedPropertyMapping(PCWSTR(bad_w.as_ptr()), &mut idx, &mut mapping)
-                .is_err()
-        );
-        assert!(
-            interop
-                .GetNamedPropertyMapping(PCWSTR::null(), &mut idx, &mut mapping)
-                .is_err()
-        );
-        assert!(
-            interop
-                .GetNamedPropertyMapping(PCWSTR(bad_w.as_ptr()), std::ptr::null_mut(), &mut mapping)
-                .is_err()
-        );
-
-        assert_eq!(interop.GetSourceCount().expect("source count"), 1);
-        assert!(interop.GetSource(0).is_ok());
-        assert!(interop.GetSource(1).is_err());
+        assert_eq!(blur_interop.GetSourceCount().expect("blur sources"), 1);
+        assert!(blur_interop.GetSource(0).is_ok());
     }
 
-    let fallback: IGraphicsEffect = D2D1GaussianBlurEffect::new(f32::NAN)
-        .expect("nan fallback")
-        .into();
-    let fallback_interop: IGraphicsEffectD2D1Interop = fallback.cast().expect("fallback interop");
-    let p0 = unsafe { fallback_interop.GetProperty(0).expect("fallback prop 0") };
-    assert!((p0.GetSingle().expect("fallback blur") - FROSTED_BLUR_STD_DEV).abs() <= f32::EPSILON);
-
-    let obj = ComObject::new(D2D1GaussianBlurEffect::new(FROSTED_BLUR_STD_DEV).expect("com obj"));
+    let make_node = || {
+        D2D1EffectNode::new(
+            "TestNode",
+            CLSID_D2D1Flood,
+            vec![D2D1EffectProp::new(
+                "Color",
+                D2D1_FLOOD_PROP_COLOR.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+                D2D1PropValue::SingleArray(vec![0.1, 0.1, 0.1, 1.0]),
+            )],
+            Vec::new(),
+        )
+    };
+    let obj = ComObject::new(make_node());
     assert!(obj.is_reference_count_one());
     let _ = obj.get_impl();
-    let mut outer = D2D1GaussianBlurEffect::new(FROSTED_BLUR_STD_DEV)
-        .expect("outer")
-        .into_outer();
+    let mut outer = make_node().into_outer();
     let _ = outer.get_impl_mut();
     let obj_copy = obj.to_object();
     assert!(!obj.is_reference_count_one());
@@ -180,7 +446,7 @@ fn win32_gaussian_blur_effect_com_interop_and_properties() {
 
         let mut any_ptr: *const dyn std::any::Any = std::ptr::null::<()>();
         assert_eq!(
-            obj.QueryInterface(&DYNAMIC_CAST_IID, (&raw mut any_ptr).cast::<*mut c_void>(),),
+            obj.QueryInterface(&DYNAMIC_CAST_IID, (&raw mut any_ptr).cast::<*mut c_void>()),
             windows::core::HRESULT(0)
         );
 
@@ -195,7 +461,7 @@ fn win32_gaussian_blur_effect_com_interop_and_properties() {
 }
 
 #[test]
-fn win32_frosted_availability_truth_table() {
+fn win32_frosted_availability_backdrop_mode_and_monitor_debounce() {
     for is_remote in [false, true] {
         for dwm_enabled in [false, true] {
             for transparency_enabled in [false, true] {
@@ -211,23 +477,48 @@ fn win32_frosted_availability_truth_table() {
             }
         }
     }
+    for requested in [false, true] {
+        for comp_active in [false, true] {
+            for transparency in [false, true] {
+                let expected = if requested && comp_active && transparency {
+                    CanvasBackdropMode::PreTintedMaterial
+                } else {
+                    CanvasBackdropMode::Opaque
+                };
+                assert_eq!(
+                    resolve_win32_backdrop_mode(requested, comp_active, transparency),
+                    expected
+                );
+            }
+        }
+    }
     assert!(resolve_enable_transparency_reg(false, 0));
     assert!(!resolve_enable_transparency_reg(true, 0));
     assert!(resolve_enable_transparency_reg(true, 1));
     let _ = read_hkcu_enable_transparency();
     let _ = is_win32_frosted_blur_available();
+
+    let mut last_mon = 0isize;
+    assert!(!should_sync_monitor_change(&mut last_mon, 0));
+    assert!(should_sync_monitor_change(&mut last_mon, 100));
+    assert_eq!(last_mon, 100);
+    assert!(!should_sync_monitor_change(&mut last_mon, 100));
+    assert!(!should_sync_monitor_change(&mut last_mon, 0));
+    assert!(should_sync_monitor_change(&mut last_mon, 200));
+    assert_eq!(last_mon, 200);
 }
 
 #[test]
-fn win32_frosted_window_ex_style_visual_tree_and_focus_invariance() {
+fn win32_frosted_window_ex_style_visual_tree_profile_and_focus_invariance() {
     let _stealth = Win32StealthGuard::enter();
 
     let plain_win =
         Win32Window::create_hidden(&frosted_cfg(false, true), Dispatcher::new()).expect("plain");
     let plain_ex = unsafe { GetWindowLongPtrW(plain_win.hwnd(), GWL_EXSTYLE) } as u32;
     assert_eq!(plain_ex & WS_EX_NOREDIRECTIONBITMAP.0, 0);
-    assert!(!plain_win.backdrop_blur_available());
+    assert_eq!(plain_win.canvas_backdrop_mode(), CanvasBackdropMode::Opaque);
     assert!(!plain_win.has_frosted_composition());
+    assert!(plain_win.frosted_color_profile().is_none());
     drop(plain_win);
 
     std::thread::spawn(|| {
@@ -236,22 +527,63 @@ fn win32_frosted_window_ex_style_visual_tree_and_focus_invariance() {
         let frosted_ex = unsafe { GetWindowLongPtrW(win.hwnd(), GWL_EXSTYLE) } as u32;
         assert_ne!(frosted_ex & WS_EX_NOREDIRECTIONBITMAP.0, 0);
         assert_eq!(
-            unsafe { SendMessageW(win.hwnd(), WM_ERASEBKGND, Some(WPARAM(0)), Some(LPARAM(0)),) },
+            unsafe { SendMessageW(win.hwnd(), WM_ERASEBKGND, Some(WPARAM(0)), Some(LPARAM(0))) },
             LRESULT(1)
         );
-        let expected_avail = is_win32_frosted_blur_available();
-        assert_eq!(win.backdrop_blur_available(), expected_avail);
+        let expected_mode =
+            resolve_win32_backdrop_mode(true, true, is_win32_frosted_blur_available());
+        assert_eq!(win.canvas_backdrop_mode(), expected_mode);
         assert!(win.has_frosted_composition());
+        assert!(win.frosted_color_profile().is_some());
+        let initial_mon = win.last_monitor_raw();
+        assert_ne!(initial_mon, 0);
 
         unsafe {
             let _ = SendMessageW(win.hwnd(), WM_KILLFOCUS, Some(WPARAM(0)), Some(LPARAM(0)));
+            let _ = SendMessageW(win.hwnd(), WM_SETFOCUS, Some(WPARAM(0)), Some(LPARAM(0)));
         }
-        assert_eq!(win.backdrop_blur_available(), expected_avail);
+        assert_eq!(win.canvas_backdrop_mode(), expected_mode);
+
+        let wp = WINDOWPOS {
+            hwnd: win.hwnd(),
+            hwndInsertAfter: HWND::default(),
+            x: -32000,
+            y: -32000,
+            cx: 320,
+            cy: 240,
+            flags: SWP_NOACTIVATE | SWP_NOZORDER,
+        };
+        unsafe {
+            let _ = SendMessageW(
+                win.hwnd(),
+                WM_WINDOWPOSCHANGED,
+                Some(WPARAM(0)),
+                Some(LPARAM(&raw const wp as isize)),
+            );
+            win.reset_last_monitor_for_test();
+            let _ = SendMessageW(
+                win.hwnd(),
+                WM_WINDOWPOSCHANGED,
+                Some(WPARAM(0)),
+                Some(LPARAM(&raw const wp as isize)),
+            );
+            let _ = SendMessageW(
+                win.hwnd(),
+                WM_DISPLAYCHANGE,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert_eq!(win.last_monitor_raw(), initial_mon);
+        assert_eq!(win.canvas_backdrop_mode(), expected_mode);
 
         let non_borderless =
             Win32Window::create_hidden(&frosted_cfg(true, false), Dispatcher::new())
                 .expect("non-borderless frosted");
-        assert!(!non_borderless.backdrop_blur_available());
+        assert_eq!(
+            non_borderless.canvas_backdrop_mode(),
+            CanvasBackdropMode::Opaque
+        );
         drop(non_borderless);
         drop(win);
     })
@@ -261,17 +593,38 @@ fn win32_frosted_window_ex_style_visual_tree_and_focus_invariance() {
     std::thread::spawn(|| {
         let win = Win32Window::create_hidden(&frosted_cfg(false, false), Dispatcher::new())
             .expect("comp target win");
-        let comp = Win32FrostedComposition::new(win.hwnd(), true).expect("direct composition");
+        let mut comp =
+            Win32FrostedComposition::new(win.hwnd(), true, DisplayColorProfile::default())
+                .expect("direct composition");
         assert!(comp.is_backdrop_visible());
+        assert_eq!(comp.color_profile(), DisplayColorProfile::default());
+        assert!(
+            !comp
+                .apply_color_profile(DisplayColorProfile::default())
+                .expect("dedup sdr")
+        );
+        let hdr_240 = DisplayColorProfile {
+            advanced_color_enabled: true,
+            sdr_white_level: 3000,
+        };
+        assert!(comp.apply_color_profile(hdr_240).expect("switch hdr 240"));
+        assert_eq!(comp.color_profile(), hdr_240);
+        assert!(!comp.apply_color_profile(hdr_240).expect("dedup hdr 240"));
+        assert!(
+            comp.apply_color_profile(DisplayColorProfile::default())
+                .expect("switch back sdr")
+        );
+
         comp.set_backdrop_visible(false);
         assert!(!comp.is_backdrop_visible());
         comp.set_backdrop_visible(true);
         assert!(comp.is_backdrop_visible());
         comp.bind_swapchain(None).expect("unbind none");
 
-        let dummy_effect: IGraphicsEffect = D2D1GaussianBlurEffect::new(FROSTED_BLUR_STD_DEV)
-            .expect("dummy effect")
-            .into();
+        let dummy_effect = build_dark_glass_effect_graph(compute_dark_glass_params(
+            DisplayColorProfile::default(),
+        ))
+        .expect("dummy effect");
         let dummy_unk: IUnknown = dummy_effect.cast().expect("dummy unk");
         assert!(comp.bind_swapchain(Some(&dummy_unk)).is_err());
 
@@ -289,29 +642,34 @@ fn win32_frosted_window_ex_style_visual_tree_and_focus_invariance() {
             Arc::new(EventHandleSlot::empty()),
             Arc::new(EventHandleSlot::empty()),
         );
-        assert!(apply_frosted_blur_availability_change(
+        assert!(apply_frosted_backdrop_mode_change(
             &bridge,
             Some(&comp),
-            true
+            true,
+            true,
         ));
-        assert!(!apply_frosted_blur_availability_change(
+        assert!(!apply_frosted_backdrop_mode_change(
             &bridge,
             Some(&comp),
-            true
+            true,
+            true,
         ));
-        assert!(apply_frosted_blur_availability_change(
+        assert!(apply_frosted_backdrop_mode_change(
             &bridge,
             Some(&comp),
-            false
+            true,
+            false,
         ));
-        assert!(!apply_frosted_blur_availability_change(&bridge, None, true));
+        assert!(!apply_frosted_backdrop_mode_change(
+            &bridge, None, true, true,
+        ));
 
         let evs = bridge.drain_pending_inputs();
         assert_eq!(
             evs,
             vec![
-                WindowEvent::BackdropBlurAvailabilityChanged(true),
-                WindowEvent::BackdropBlurAvailabilityChanged(false),
+                WindowEvent::CanvasBackdropModeChanged(CanvasBackdropMode::PreTintedMaterial),
+                WindowEvent::CanvasBackdropModeChanged(CanvasBackdropMode::Opaque),
             ]
         );
 
@@ -332,14 +690,14 @@ fn win32_frosted_host_bind_swapchain_dead_bridge_and_destroy_drain() {
         .bind_frosted_swapchain
         .expect("frosted host exposes bind_frosted_swapchain");
     assert_eq!(
-        host.backdrop_blur_available(),
-        is_win32_frosted_blur_available()
+        host.canvas_backdrop_mode(),
+        resolve_win32_backdrop_mode(true, true, is_win32_frosted_blur_available())
     );
     bind_fn(None).expect("unbind none on live frosted host");
 
-    let dummy_effect: IGraphicsEffect = D2D1GaussianBlurEffect::new(FROSTED_BLUR_STD_DEV)
-        .expect("dummy effect")
-        .into();
+    let dummy_effect =
+        build_dark_glass_effect_graph(compute_dark_glass_params(DisplayColorProfile::default()))
+            .expect("dummy effect");
     let dummy_insp: IInspectable = dummy_effect.cast().expect("inspectable");
     let dummy_ptr = NonNull::new(dummy_insp.as_raw()).expect("non-null");
     assert!(bind_fn(Some(dummy_ptr)).is_err());

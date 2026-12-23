@@ -3,7 +3,7 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -43,19 +43,23 @@ use super::{
         apply_immersive_dark_mode, apply_window_cloak, configure_borderless_frame,
         configure_frosted_dwm, flush_dwm_for_first_reveal, handle_nccalcsize, handle_nchittest,
     },
-    composition::{Win32FrostedComposition, is_win32_frosted_blur_available},
+    composition::{
+        DisplayColorProfile, Win32FrostedComposition, is_win32_frosted_blur_available,
+        resolve_win32_backdrop_mode,
+    },
     cursor::Win32CursorBank,
     event_loop::{EventHandleSlot, Win32EventLoop, compute_jit_sample_hold_ms},
     ime::{cancel_ime, handle_ime_composition, sync_ime_snapshot},
+    window_ffi::{monitor_handle_raw, query_monitor_display_color_raw},
 };
 use crate::{
     error::WindowError,
     scroll::{WIN32_DEFAULT_WHEEL_CHARS, WIN32_DEFAULT_WHEEL_LINES, normalize_win32_wheel},
     types::{
-        A11ySyncCallbacks, Appearance, ChromeLayout, CursorKind, CursorRasterizer, Dispatcher,
-        EditorImeSnapshot, ImeEvent, KeyCode, KeyState, Modifiers, PointF, PointerButton,
-        ScrollDelta, ScrollPhase, SizeF, Win32BindSwapChainFn, Win32SurfaceHandle, WindowConfig,
-        WindowEvent, normalize_scale,
+        A11ySyncCallbacks, Appearance, CanvasBackdropMode, ChromeLayout, CursorKind,
+        CursorRasterizer, Dispatcher, EditorImeSnapshot, ImeEvent, KeyCode, KeyState, Modifiers,
+        PointF, PointerButton, ScrollDelta, ScrollPhase, SizeF, Win32BindSwapChainFn,
+        Win32SurfaceHandle, WindowConfig, WindowEvent, normalize_scale,
     },
 };
 
@@ -229,7 +233,7 @@ pub(crate) struct Win32SharedBridge {
     close_requested: AtomicBool,
     modal_depth: AtomicU32,
     alive: AtomicBool,
-    backdrop_blur_available: AtomicBool,
+    backdrop_mode: AtomicU8,
     refresh_rate_bits: AtomicU64,
     wake_slot: Arc<EventHandleSlot>,
     close_slot: Arc<EventHandleSlot>,
@@ -261,7 +265,7 @@ impl Win32SharedBridge {
             close_requested: AtomicBool::new(false),
             modal_depth: AtomicU32::new(0),
             alive: AtomicBool::new(true),
-            backdrop_blur_available: AtomicBool::new(false),
+            backdrop_mode: AtomicU8::new(CanvasBackdropMode::Opaque.to_u8()),
             refresh_rate_bits: AtomicU64::new(60.0f64.to_bits()),
             wake_slot,
             close_slot,
@@ -480,8 +484,8 @@ impl Win32SharedBridge {
         drop(pending);
     }
 
-    pub(crate) fn backdrop_blur_available(&self) -> bool {
-        self.backdrop_blur_available.load(Ordering::Acquire)
+    pub(crate) fn canvas_backdrop_mode(&self) -> CanvasBackdropMode {
+        CanvasBackdropMode::from_u8(self.backdrop_mode.load(Ordering::Acquire))
     }
 
     #[cfg(test)]
@@ -562,6 +566,8 @@ struct Win32WindowState {
     startup_cloaked: bool,
     a11y_dispatcher: Dispatcher,
     a11y: Option<Win32A11yAdapter>,
+    frosted_requested: bool,
+    last_monitor: isize,
     frosted_composition: Option<Win32FrostedComposition>,
 }
 
@@ -664,6 +670,8 @@ impl Win32Window {
             startup_cloaked: show,
             a11y_dispatcher: dispatcher,
             a11y: None,
+            frosted_requested: cfg.frosted_backdrop,
+            last_monitor: 0,
             frosted_composition: None,
         }));
         let style = if cfg.resizable {
@@ -724,27 +732,32 @@ impl Win32Window {
         } else if cfg.frosted_backdrop {
             configure_frosted_dwm(hwnd);
         }
+        let (initial_monitor, initial_color_raw) = if cfg.frosted_backdrop {
+            query_monitor_display_color_raw(hwnd)
+        } else {
+            (monitor_handle_raw(hwnd), None)
+        };
+        unsafe {
+            (*state_ptr).last_monitor = initial_monitor;
+        }
         if cfg.frosted_backdrop {
-            let initially_visible = is_win32_frosted_blur_available();
-            match Win32FrostedComposition::new(hwnd, initially_visible) {
-                Ok(comp) => {
-                    unsafe {
-                        (*state_ptr).frosted_composition = Some(comp);
-                    }
-                    bridge
-                        .backdrop_blur_available
-                        .store(initially_visible, Ordering::Release);
-                }
-                Err(_) => {
-                    bridge
-                        .backdrop_blur_available
-                        .store(false, Ordering::Release);
+            let transparency = is_win32_frosted_blur_available();
+            let initial_profile = DisplayColorProfile::from_raw(initial_color_raw);
+            let comp_res = Win32FrostedComposition::new(hwnd, transparency, initial_profile);
+            let comp_active = comp_res.is_ok();
+            if let Ok(comp) = comp_res {
+                unsafe {
+                    (*state_ptr).frosted_composition = Some(comp);
                 }
             }
+            let initial_mode = resolve_win32_backdrop_mode(true, comp_active, transparency);
+            bridge
+                .backdrop_mode
+                .store(initial_mode.to_u8(), Ordering::Release);
         } else {
             bridge
-                .backdrop_blur_available
-                .store(false, Ordering::Release);
+                .backdrop_mode
+                .store(CanvasBackdropMode::Opaque.to_u8(), Ordering::Release);
         }
         unsafe {
             let _ = SetWindowPos(
@@ -802,8 +815,30 @@ impl Win32Window {
         self.hwnd
     }
 
-    pub fn backdrop_blur_available(&self) -> bool {
-        unsafe { (*self.state_ptr).bridge.backdrop_blur_available() }
+    pub fn canvas_backdrop_mode(&self) -> CanvasBackdropMode {
+        unsafe { (*self.state_ptr).bridge.canvas_backdrop_mode() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_monitor_raw(&self) -> isize {
+        unsafe { (*self.state_ptr).last_monitor }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_last_monitor_for_test(&self) {
+        unsafe {
+            (*self.state_ptr).last_monitor = 0;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frosted_color_profile(&self) -> Option<DisplayColorProfile> {
+        unsafe {
+            (*self.state_ptr)
+                .frosted_composition
+                .as_ref()
+                .map(|c| c.color_profile())
+        }
     }
 
     #[cfg(test)]
@@ -1032,8 +1067,8 @@ impl Win32Host {
         self.hwnd
     }
 
-    pub fn backdrop_blur_available(&self) -> bool {
-        self.bridge.backdrop_blur_available()
+    pub fn canvas_backdrop_mode(&self) -> CanvasBackdropMode {
+        self.bridge.canvas_backdrop_mode()
     }
 
     pub fn surface_handle(&self) -> Win32SurfaceHandle {
@@ -1544,35 +1579,66 @@ fn execute_hwnd_command(hwnd: HWND, ptr: *mut Win32WindowState, cmd: HwndCommand
     }
 }
 
-pub(crate) fn apply_frosted_blur_availability_change(
+pub(crate) fn apply_frosted_backdrop_mode_change(
     bridge: &Win32SharedBridge,
     comp: Option<&Win32FrostedComposition>,
-    next_avail: bool,
+    requested: bool,
+    transparency_enabled: bool,
 ) -> bool {
-    let Some(comp) = comp else {
-        return false;
-    };
-    let prev = bridge
-        .backdrop_blur_available
-        .swap(next_avail, Ordering::AcqRel);
-    comp.set_backdrop_visible(next_avail);
-    if prev != next_avail {
-        bridge.push_input(WindowEvent::BackdropBlurAvailabilityChanged(next_avail));
+    let next_mode = resolve_win32_backdrop_mode(requested, comp.is_some(), transparency_enabled);
+    if let Some(comp) = comp {
+        comp.set_backdrop_visible(next_mode.is_translucent());
+    }
+    let prev = CanvasBackdropMode::from_u8(
+        bridge
+            .backdrop_mode
+            .swap(next_mode.to_u8(), Ordering::AcqRel),
+    );
+    if prev != next_mode {
+        bridge.push_input(WindowEvent::CanvasBackdropModeChanged(next_mode));
         true
     } else {
         false
     }
 }
 
-fn sync_frosted_blur_availability(ptr: *mut Win32WindowState) {
-    let next_avail = is_win32_frosted_blur_available();
+pub(crate) fn should_sync_monitor_change(last_monitor: &mut isize, current_monitor: isize) -> bool {
+    if current_monitor != 0 && current_monitor != *last_monitor {
+        *last_monitor = current_monitor;
+        true
+    } else {
+        false
+    }
+}
+
+fn sync_frosted_backdrop_mode(ptr: *mut Win32WindowState) {
+    let transparency = is_win32_frosted_blur_available();
     unsafe {
         let st = &*ptr;
-        let _ = apply_frosted_blur_availability_change(
+        let _ = apply_frosted_backdrop_mode_change(
             &st.bridge,
             st.frosted_composition.as_ref(),
-            next_avail,
+            st.frosted_requested,
+            transparency,
         );
+    }
+}
+
+fn sync_frosted_color_profile(hwnd: HWND, ptr: *mut Win32WindowState) {
+    let has_comp = unsafe { (*ptr).frosted_composition.is_some() };
+    if !has_comp {
+        return;
+    }
+    let (hmon, raw) = query_monitor_display_color_raw(hwnd);
+    let profile = DisplayColorProfile::from_raw(raw);
+    unsafe {
+        let st = &mut *ptr;
+        if hmon != 0 {
+            st.last_monitor = hmon;
+        }
+        if let Some(comp) = st.frosted_composition.as_mut() {
+            let _ = comp.apply_color_profile(profile);
+        }
     }
 }
 
@@ -1857,20 +1923,28 @@ pub(crate) unsafe extern "system" fn window_proc(
         WM_WINDOWPOSCHANGED => {
             let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
             let iconic = unsafe { IsIconic(hwnd).as_bool() };
-            let bridge = st!(s => Arc::clone(&s.bridge));
+            let cur_mon = monitor_handle_raw(hwnd);
+            let (bridge, monitor_changed) = st!(s => {
+                let changed = should_sync_monitor_change(&mut s.last_monitor, cur_mon);
+                (Arc::clone(&s.bridge), changed)
+            });
             bridge.maximized.store(zoomed, Ordering::Release);
             bridge.minimized.store(iconic, Ordering::Release);
-            bridge.update_refresh_rate(monitor_refresh_rate_hz(hwnd));
+            if monitor_changed {
+                bridge.update_refresh_rate(monitor_refresh_rate_hz(hwnd));
+                sync_frosted_color_profile(hwnd, ptr);
+            }
             return def();
         }
         WM_DISPLAYCHANGE => {
             let bridge = st!(s => Arc::clone(&s.bridge));
             bridge.update_refresh_rate(monitor_refresh_rate_hz(hwnd));
-            sync_frosted_blur_availability(ptr);
+            sync_frosted_color_profile(hwnd, ptr);
+            sync_frosted_backdrop_mode(ptr);
             return def();
         }
         WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
-            sync_frosted_blur_availability(ptr);
+            sync_frosted_backdrop_mode(ptr);
             return def();
         }
         WM_GETMINMAXINFO => {
@@ -2002,7 +2076,7 @@ pub(crate) unsafe extern "system" fn window_proc(
                 s.wheel_scroll_chars = wheel_chars;
                 apply_dark_mode_update(&s.bridge, &mut s.last_dark_mode, dark);
             });
-            sync_frosted_blur_availability(ptr);
+            sync_frosted_backdrop_mode(ptr);
             return def();
         }
         WM_MOUSEMOVE => {

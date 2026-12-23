@@ -44,8 +44,9 @@ use windows::{
                 ID3D12PipelineLibrary, ID3D12PipelineState, ID3D12RootSignature,
             },
             Dxgi::Common::{
-                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_FLOAT,
-                DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+                DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+                DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
             },
         },
     },
@@ -66,15 +67,22 @@ pub(crate) const P_LAYER: usize = 4;
 pub(crate) const P_KAWASE_DOWN: usize = 5;
 pub(crate) const P_BD_COMP: usize = 6;
 pub(crate) const P_BRAND_LOADER: usize = 7;
+pub(crate) const P_SRGB_PREMUL_RESOLVE: usize = 8;
 
-pub(crate) const PSO_COUNT: usize = 8;
-pub(crate) const TIER_A_PSOS: [usize; 4] = [P_QUAD, P_TEX, P_KAWASE_DOWN, P_BD_COMP];
+pub(crate) const PSO_COUNT: usize = 9;
+pub(crate) const TIER_A_PSOS: [usize; 5] = [
+    P_QUAD,
+    P_TEX,
+    P_KAWASE_DOWN,
+    P_BD_COMP,
+    P_SRGB_PREMUL_RESOLVE,
+];
 pub(crate) const TIER_B_PSOS: [usize; 4] = [P_CHART, P_CHART_GLOW, P_LAYER, P_BRAND_LOADER];
 
 pub(crate) const ROOT_CONSTANT_DWORDS: u32 = 12;
 
 const PSO_CACHE_MAGIC: &[u8; 8] = b"KXPSOLIB";
-const PSO_CACHE_VERSION: u32 = 2;
+const PSO_CACHE_VERSION: u32 = 3;
 const PSO_CACHE_HEADER_LEN: usize = 8 + 32;
 
 const PSO_NAMES: [&str; PSO_COUNT] = [
@@ -86,6 +94,7 @@ const PSO_NAMES: [&str; PSO_COUNT] = [
     "kawase_down",
     "bd_comp",
     "brand_loader",
+    "srgb_premul_resolve",
 ];
 
 const VS_QUAD: &[u8] = include_bytes!("shaders/vs_quad.dxil");
@@ -101,6 +110,7 @@ const FS_LAYER: &[u8] = include_bytes!("shaders/fs_layer.dxil");
 const FS_KAWASE_DOWN: &[u8] = include_bytes!("shaders/fs_kawase_down.dxil");
 const VS_BACKDROP_COMPOSITE: &[u8] = include_bytes!("shaders/vs_backdrop_composite.dxil");
 const FS_BACKDROP_COMPOSITE: &[u8] = include_bytes!("shaders/fs_backdrop_composite.dxil");
+const FS_SRGB_PREMUL_RESOLVE: &[u8] = include_bytes!("shaders/fs_srgb_premul_resolve.dxil");
 const VS_BRAND_LOADER: &[u8] = include_bytes!("shaders/vs_brand_loader.dxil");
 const FS_BRAND_LOADER: &[u8] = include_bytes!("shaders/fs_brand_loader.dxil");
 
@@ -111,24 +121,69 @@ enum BlendKind {
     DualSourceReplace,
 }
 
-const PSO_SPECS: [(&[u8], &[u8], bool, BlendKind); PSO_COUNT] = [
-    (VS_QUAD, FS_QUAD, false, BlendKind::PremulOver),
-    (VS_TEX, FS_TEX, false, BlendKind::PremulOver),
-    (VS_CHART, FS_CHART, true, BlendKind::PremulOver),
-    (VS_CHART_GLOW, FS_CHART_GLOW, false, BlendKind::PremulOver),
-    (VS_FULLSCREEN, FS_LAYER, false, BlendKind::PremulOver),
-    (VS_FULLSCREEN, FS_KAWASE_DOWN, false, BlendKind::Opaque),
+const PSO_SPECS: [(&[u8], &[u8], bool, BlendKind, DXGI_FORMAT); PSO_COUNT] = [
+    (
+        VS_QUAD,
+        FS_QUAD,
+        false,
+        BlendKind::PremulOver,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    ),
+    (
+        VS_TEX,
+        FS_TEX,
+        false,
+        BlendKind::PremulOver,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    ),
+    (
+        VS_CHART,
+        FS_CHART,
+        true,
+        BlendKind::PremulOver,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    ),
+    (
+        VS_CHART_GLOW,
+        FS_CHART_GLOW,
+        false,
+        BlendKind::PremulOver,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    ),
+    (
+        VS_FULLSCREEN,
+        FS_LAYER,
+        false,
+        BlendKind::PremulOver,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    ),
+    (
+        VS_FULLSCREEN,
+        FS_KAWASE_DOWN,
+        false,
+        BlendKind::Opaque,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    ),
     (
         VS_BACKDROP_COMPOSITE,
         FS_BACKDROP_COMPOSITE,
         false,
         BlendKind::DualSourceReplace,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
     ),
     (
         VS_BRAND_LOADER,
         FS_BRAND_LOADER,
         false,
         BlendKind::PremulOver,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    ),
+    (
+        VS_FULLSCREEN,
+        FS_SRGB_PREMUL_RESOLVE,
+        false,
+        BlendKind::Opaque,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
     ),
 ];
 
@@ -400,9 +455,9 @@ fn with_pso_desc<R>(
     f: impl FnOnce(&D3D12_GRAPHICS_PIPELINE_STATE_DESC) -> R,
 ) -> R {
     let chart_elems = chart_input_elements();
-    let (vs, ps, has_vb, blend) = PSO_SPECS[idx];
+    let (vs, ps, has_vb, blend, rtv_format) = PSO_SPECS[idx];
     let mut rtv_formats = [DXGI_FORMAT_UNKNOWN; 8];
-    rtv_formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    rtv_formats[0] = rtv_format;
     let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
         pRootSignature: ManuallyDrop::new(Some(root_sig.clone())),
         VS: shader_bytecode(vs),
@@ -457,12 +512,13 @@ pub(crate) fn compute_pso_cache_digest(adapter_key: [u32; 4]) -> [u8; 32] {
     for word in adapter_key {
         hasher.update(word.to_le_bytes());
     }
-    for &(vs, ps, has_vb, blend) in &PSO_SPECS {
+    for &(vs, ps, has_vb, blend, rtv_format) in &PSO_SPECS {
         hasher.update((vs.len() as u64).to_le_bytes());
         hasher.update(vs);
         hasher.update((ps.len() as u64).to_le_bytes());
         hasher.update(ps);
         hasher.update([u8::from(has_vb), blend as u8]);
+        hasher.update(rtv_format.0.to_le_bytes());
     }
     hasher.finalize().into()
 }
@@ -557,7 +613,7 @@ pub(crate) fn try_load_psos_from_library_with(
         loaded.push(load_one(&lib, idx, PCWSTR(wname.as_ptr()))?);
     }
     let mut iter = loaded.into_iter();
-    Some(std::array::from_fn(|_| iter.next().expect("8 psos")))
+    Some(std::array::from_fn(|_| iter.next().expect("9 psos")))
 }
 
 pub(crate) fn try_load_psos_from_library(
@@ -714,7 +770,7 @@ pub(crate) fn create_pso_bank_with_ops(
             }
             if let Some(path) = cache_path.as_deref() {
                 let pso_refs: [&ID3D12PipelineState; PSO_COUNT] =
-                    std::array::from_fn(|i| bg_slots[i].get().expect("all 8 psos populated"));
+                    std::array::from_fn(|i| bg_slots[i].get().expect("all 9 psos populated"));
                 let _ = serialize_psos_to_library(&bg_dev.0, &pso_refs).map(|payload| {
                     let file_bytes = encode_pso_cache_file(&digest, &payload);
                     write_pso_cache_atomic(path, &file_bytes)
@@ -740,5 +796,5 @@ pub(crate) fn create_all_pipelines_with(
         created.push(pso);
     }
     let mut iter = created.into_iter();
-    Ok(std::array::from_fn(|_| iter.next().expect("8 psos")))
+    Ok(std::array::from_fn(|_| iter.next().expect("9 psos")))
 }

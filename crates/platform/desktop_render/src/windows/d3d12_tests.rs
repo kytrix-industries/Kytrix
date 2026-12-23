@@ -87,9 +87,12 @@ use crate::{
             fallback_rgba8_format, map_write_only_with, require_com, submit_cmd_list_with,
             transition_resource,
         },
-        perf::{bench_pso_library_load_all_us, bench_win32_frosted_resize_within_cap_us},
+        perf::{
+            bench_pso_library_load_all_us, bench_win32_frosted_resize_within_cap_us,
+            bench_win32_srgb_premul_resolve_partial_scissor_us,
+        },
         pipeline::{
-            P_BD_COMP, P_CHART, P_QUAD, PSO_COUNT, PsoBank, PsoSlotCell,
+            P_BD_COMP, P_CHART, P_QUAD, P_SRGB_PREMUL_RESOLVE, PSO_COUNT, PsoBank, PsoSlotCell,
             compile_indices_parallel_with, compute_pso_cache_digest, create_all_pipelines_with,
             create_pso_bank_with_cache, create_pso_bank_with_ops, create_universal_root_signature,
             create_universal_root_signature_with, decode_pso_cache_file, default_pso_cache_path,
@@ -108,7 +111,7 @@ use crate::{
             acquire_waitable_slot, alloc_rtv_slots, checked_dirty_rect, classify_present_hr,
             close_waitable_handle, compute_present_sync_interval, create_dcomp_swapchain_with,
             drain_waitable_tokens, finish_dcomp_present_and_clear_first, finish_dcomp_present_hr,
-            finish_present_hr, handle_present_status,
+            finish_present_hr, handle_present_status, swapchain_rtv_format,
         },
     },
 };
@@ -617,16 +620,18 @@ fn atlas_uv(x: u16, y: u16, w: u16, h: u16, sz: u16) -> [f32; 4] {
 }
 
 struct MockPresenter {
-    tex: TrackedResource,
-    rtv_slot: u32,
+    buffers: Vec<(TrackedResource, u32)>,
+    cursor: usize,
     active: (u32, u32),
     cap: (u32, u32),
     acquire_actions: VecDeque<u8>,
     present_results: VecDeque<Result<bool, RenderError>>,
     dirty_seen: Arc<Mutex<Vec<Option<[u32; 4]>>>>,
+    dirty_present_count: u64,
     modal_seen: Vec<bool>,
     trimmed: bool,
     supports_dirty: bool,
+    translucent: bool,
     fail_resize: bool,
     fail_trim: bool,
 }
@@ -639,7 +644,7 @@ impl D3d12Presenter for MockPresenter {
         self.cap
     }
     fn buffer_count(&self) -> usize {
-        1
+        self.buffers.len()
     }
     fn will_reconfigure_on_resize(&self, width: u32, height: u32) -> bool {
         (width, height) != self.cap
@@ -673,22 +678,36 @@ impl D3d12Presenter for MockPresenter {
     }
     fn acquire(&mut self, descriptors: &DescriptorTable) -> PresentAcquire {
         match self.acquire_actions.pop_front().unwrap_or(0) {
-            0 => PresentAcquire::Ready(SwapFrame {
-                resource: self.tex.resource.clone(),
-                rtv: descriptors.rtv_cpu(self.rtv_slot),
-                back_buffer_index: 0,
-                cap: self.cap,
-            }),
+            0 => {
+                let idx = self.cursor % self.buffers.len();
+                let (ref tex, rtv_slot) = self.buffers[idx];
+                PresentAcquire::Ready(SwapFrame {
+                    resource: tex.resource.clone(),
+                    rtv: descriptors.rtv_cpu(rtv_slot),
+                    back_buffer_index: idx,
+                    cap: self.cap,
+                })
+            }
             1 => PresentAcquire::Skip,
             _ => PresentAcquire::DeviceLost("mock lost".into()),
         }
     }
     fn present(&mut self, dirty_rect: Option<[u32; 4]>) -> Result<bool, RenderError> {
         self.dirty_seen.lock().unwrap().push(dirty_rect);
-        self.present_results.pop_front().unwrap_or(Ok(true))
+        let res = self.present_results.pop_front().unwrap_or(Ok(true));
+        if matches!(res, Ok(true)) {
+            if dirty_rect.is_some() {
+                self.dirty_present_count += 1;
+            }
+            self.cursor = self.cursor.wrapping_add(1);
+        }
+        res
     }
     fn supports_dirty_rect_present(&self) -> bool {
         self.supports_dirty
+    }
+    fn is_translucent(&self) -> bool {
+        self.translucent
     }
     fn swapchain_recreate_count(&self) -> u64 {
         0
@@ -697,7 +716,7 @@ impl D3d12Presenter for MockPresenter {
         0
     }
     fn dirty_present_count(&self) -> u64 {
-        0
+        self.dirty_present_count
     }
     fn current_max_latency(&self) -> u32 {
         1
@@ -734,19 +753,72 @@ fn make_mock_presenter(
         DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
     );
     Ok(Box::new(MockPresenter {
-        tex,
-        rtv_slot,
+        buffers: vec![(tex, rtv_slot)],
+        cursor: 0,
         active: (dim, dim),
         cap: (dim, dim),
         acquire_actions,
         present_results,
         dirty_seen,
+        dirty_present_count: 0,
         modal_seen: Vec::new(),
         trimmed: false,
         supports_dirty,
+        translucent: false,
         fail_resize,
         fail_trim,
     }))
+}
+
+fn make_translucent_mock_presenter(
+    ctx: &Arc<SharedD3d12Context>,
+    tracker: &Arc<GpuMemoryTracker>,
+    desc: &mut DescriptorTable,
+    dim: (u32, u32),
+    buffer_count: usize,
+    dirty_seen: Arc<Mutex<Vec<Option<[u32; 4]>>>>,
+) -> Result<(Box<dyn D3d12Presenter>, Vec<ID3D12Resource>), RenderError> {
+    let mut buffers = Vec::with_capacity(buffer_count);
+    let mut resources = Vec::with_capacity(buffer_count);
+    for _ in 0..buffer_count {
+        let tex = create_committed_texture2d(
+            &ctx.device,
+            tracker,
+            dim,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_PRESENT,
+            None,
+        )?;
+        let rtv_slot = desc.alloc_rtv()?;
+        desc.write_rtv(
+            &ctx.device,
+            rtv_slot,
+            &tex.resource,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+        );
+        resources.push(tex.resource.clone());
+        buffers.push((tex, rtv_slot));
+    }
+    Ok((
+        Box::new(MockPresenter {
+            buffers,
+            cursor: 0,
+            active: dim,
+            cap: dim,
+            acquire_actions: VecDeque::new(),
+            present_results: VecDeque::new(),
+            dirty_seen,
+            dirty_present_count: 0,
+            modal_seen: Vec::new(),
+            trimmed: false,
+            supports_dirty: true,
+            translucent: true,
+            fail_resize: false,
+            fail_trim: false,
+        }),
+        resources,
+    ))
 }
 
 #[test]
@@ -1080,11 +1152,18 @@ fn d3d12_present_status_waitable_tokens_and_dirty_rect_validation() {
     let ctx_sw = acquire_shared_context(BackendMode::Software).expect("warp ctx");
     let mut desc_ok = DescriptorTable::new(&ctx_sw.device).expect("desc");
     let tracker_sw = Arc::new(GpuMemoryTracker::default());
+    assert_eq!(swapchain_rtv_format(false), DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+    assert_eq!(swapchain_rtv_format(true), DXGI_FORMAT_R8G8B8A8_UNORM);
     let slots = [0u32; SWAPCHAIN_BUFFER_COUNT];
     assert!(
-        acquire_back_buffers_with(&ctx_sw.device, &tracker_sw, &desc_ok, &slots, &mut |_| Err(
-            RenderError::Surface("get buffer fail".into())
-        ),)
+        acquire_back_buffers_with(
+            &ctx_sw.device,
+            &tracker_sw,
+            &desc_ok,
+            &slots,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            &mut |_| Err(RenderError::Surface("get buffer fail".into())),
+        )
         .is_err()
     );
     let sf_tex = create_committed_texture2d(
@@ -3191,9 +3270,10 @@ fn d3d12_startup_pso_library_cache_bootstrap_and_image_atlas_eviction() {
     )
     .expect("cold bank");
     assert!(!cold_bank.cache_hit());
-    assert_eq!(PSO_COUNT, 8);
+    assert_eq!(PSO_COUNT, 9);
     assert!(cold_bank.is_ready(P_QUAD));
     assert!(cold_bank.is_ready(P_BD_COMP));
+    assert!(cold_bank.is_ready(P_SRGB_PREMUL_RESOLVE));
     assert!(cold_bank.try_get(P_CHART).is_ok());
     cold_bank.wait_all_ready().expect("bg wait");
     assert!(device_supports_pipeline_library(&ctx_hw.device));
@@ -3596,6 +3676,7 @@ fn d3d12_startup_pso_library_cache_bootstrap_and_image_atlas_eviction() {
 
     assert!(bench_pso_library_load_all_us(1) > 0.0);
     assert!(bench_win32_frosted_resize_within_cap_us(1) > 0.0);
+    assert!(bench_win32_srgb_premul_resolve_partial_scissor_us(1) > 0.0);
 }
 
 #[test]
@@ -3954,4 +4035,327 @@ fn d3d12_frosted_translucent_clear_dual_source_partial_scissor_and_dcomp_cap() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn d3d12_srgb_premul_resolve_eliminates_rgb_gt_alpha_aa_halos() {
+    let _auto_guard = GLOBAL_AUTO_CTX_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dirty_log = Arc::new(Mutex::new(Vec::new()));
+    let mut backbuffers = Vec::new();
+    let mut r = D3d12Renderer::new_with_presenter(BackendMode::Auto, &mut |ctx, tracker, desc| {
+        let (pres, res) = make_translucent_mock_presenter(
+            ctx,
+            tracker,
+            desc,
+            (128, 128),
+            1,
+            Arc::clone(&dirty_log),
+        )?;
+        backbuffers = res;
+        Ok(pres)
+    })
+    .expect("translucent mock renderer");
+    assert!(r.supports_translucent_surface());
+
+    let mut atlas = TestAtlas::new(64, 2);
+    let mut ramp = vec![0u8; 16 * 16];
+    for y in 0..16usize {
+        for x in 0..16usize {
+            ramp[y * 16 + x] = ((y * 16 + x) as u8).max(1);
+        }
+    }
+    let glyph = atlas.alloc_upload(AtlasKind::Mask, 16, 16, &ramp).unwrap();
+
+    let mut dl = TestScene::default();
+    dl.reset([128, 128], [0.0; 4]);
+    dl.emit_quad(EffectQuad::solid(
+        [8.0, 8.0, 24.0, 24.0],
+        [0.0; 4],
+        [0.012, 0.012, 0.012, 0.012],
+        0,
+        0,
+    ));
+    dl.emit_quad(EffectQuad::solid(
+        [40.0, 8.0, 24.0, 24.0],
+        [0.0; 4],
+        [0.25, 0.25, 0.25, 0.25],
+        0,
+        0,
+    ));
+    dl.emit_quad(EffectQuad::solid(
+        [72.0, 8.0, 24.0, 24.0],
+        [0.0; 4],
+        [0.5, 0.5, 0.5, 0.5],
+        0,
+        0,
+    ));
+    dl.emit_quad(EffectQuad {
+        rect: [8.0, 40.0, 48.0, 48.0],
+        radii: [8.0; 4],
+        fills: [rgba8_premul_linear(22, 22, 28, 138), [0.0; 4]],
+        border_shadow: [[0.032, 0.032, 0.032, 0.032], [0.0; 4]],
+        metrics: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        meta: [0, 0, 0, 1, 0, 0],
+    });
+    dl.emit_tex_quad(
+        TexQuad {
+            rect: [68.0, 44.0, 32.0, 32.0],
+            uv: atlas_uv(glyph.x, glyph.y, glyph.width, glyph.height, 64),
+            color: hex_linear(0xF2F0EB),
+            radii: [0.0; 4],
+            meta: [0, 0, TexQuad::MODE_MASK, 0],
+        },
+        TexSource::Atlas(glyph.page),
+    );
+
+    r.render_frame(&dl.packet(), &atlas)
+        .expect("render translucent resolve");
+    let raw = r
+        .readback_raw_unorm_present(&backbuffers[0], 128, 128)
+        .expect("raw unorm readback");
+
+    for y in 0..128u32 {
+        for x in 0..128u32 {
+            let px = raw.pixel_at(x, y);
+            assert!(
+                px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3],
+                "illegal premul pixel at ({x},{y}): {px:?}"
+            );
+        }
+    }
+    assert_eq!(raw.pixel_at(2, 2), [0, 0, 0, 0]);
+    let w012 = raw.pixel_at(20, 20);
+    assert!(
+        w012[0].abs_diff(3) <= 1
+            && w012[1].abs_diff(3) <= 1
+            && w012[2].abs_diff(3) <= 1
+            && w012[3].abs_diff(3) <= 1,
+        "expected white@0.012 ~ (3,3,3,3), got {w012:?}"
+    );
+    let w25 = raw.pixel_at(52, 20);
+    assert!(
+        w25[0].abs_diff(64) <= 1
+            && w25[1].abs_diff(64) <= 1
+            && w25[2].abs_diff(64) <= 1
+            && w25[3].abs_diff(64) <= 1,
+        "expected white@0.25 ~ (64,64,64,64), got {w25:?}"
+    );
+    let w50 = raw.pixel_at(84, 20);
+    assert!(
+        w50[0].abs_diff(128) <= 1
+            && w50[1].abs_diff(128) <= 1
+            && w50[2].abs_diff(128) <= 1
+            && w50[3].abs_diff(128) <= 1,
+        "expected white@0.50 ~ (128,128,128,128), got {w50:?}"
+    );
+    let gp = raw.pixel_at(32, 64);
+    assert!(
+        gp[0].abs_diff(12) <= 1
+            && gp[1].abs_diff(12) <= 1
+            && gp[2].abs_diff(15) <= 1
+            && gp[3].abs_diff(138) <= 1,
+        "expected GlassPanel(0.54) ~ (12,12,15,138), got {gp:?}"
+    );
+    let rim = raw.pixel_at(32, 40);
+    assert!(rim[0] >= gp[0] && rim[3] >= gp[3]);
+    let glyph_px = raw.pixel_at(84, 60);
+    assert!(glyph_px[3] > 0 && glyph_px[0] > 0);
+}
+
+#[test]
+fn d3d12_translucent_scene_target_partial_scissor_and_dirty_present() {
+    let _auto_guard = GLOBAL_AUTO_CTX_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dirty_log = Arc::new(Mutex::new(Vec::new()));
+    let mut backbuffers = Vec::new();
+    let mut r = D3d12Renderer::new_with_presenter(BackendMode::Auto, &mut |ctx, tracker, desc| {
+        let (pres, res) = make_translucent_mock_presenter(
+            ctx,
+            tracker,
+            desc,
+            (256, 256),
+            3,
+            Arc::clone(&dirty_log),
+        )?;
+        backbuffers = res;
+        Ok(pres)
+    })
+    .expect("3-buffer translucent mock");
+    let atlas = TestAtlas::default();
+
+    let build_scene = |gen_id: u64, c0: [f32; 4], c1: [f32; 4]| {
+        let mut dl = TestScene::default();
+        dl.reset([256, 256], [0.0; 4]);
+        dl.generation = gen_id;
+        dl.emit_quad(EffectQuad::solid(
+            [16.0, 16.0, 48.0, 48.0],
+            [0.0; 4],
+            c0,
+            0,
+            0,
+        ));
+        dl.emit_quad(EffectQuad::solid(
+            [176.0, 176.0, 48.0, 48.0],
+            [0.0; 4],
+            c1,
+            0,
+            0,
+        ));
+        dl
+    };
+
+    let blue = rgba8_premul_linear(32, 96, 240, 255);
+    let green = rgba8_premul_linear(32, 220, 96, 255);
+    let red = rgba8_premul_linear(240, 48, 64, 255);
+    let gold = rgba8_premul_linear(240, 192, 32, 255);
+
+    let dl0 = build_scene(1, blue, green);
+    for init_i in 0..3u32 {
+        if init_i > 0 {
+            r.set_frame_damage(RenderDamage::Empty);
+        }
+        r.render_frame(&dl0.packet(), &atlas).expect("init full");
+    }
+    assert!(r.scene_target_capacity().is_some());
+
+    let dl1 = build_scene(2, red, green);
+    r.set_frame_damage(RenderDamage::Partial([12, 12, 56, 56]));
+    r.render_frame(&dl1.packet(), &atlas).expect("partial A");
+
+    let dl2 = build_scene(3, red, gold);
+    r.set_frame_damage(RenderDamage::Partial([172, 172, 56, 56]));
+    r.render_frame(&dl2.packet(), &atlas).expect("partial B");
+
+    r.set_frame_damage(RenderDamage::Empty);
+    r.render_frame(&dl2.packet(), &atlas)
+        .expect("resolve-only bb2");
+
+    r.set_frame_damage(RenderDamage::Empty);
+    r.render_frame(&dl2.packet(), &atlas)
+        .expect("resolve-only bb0");
+
+    assert!(r.partial_scissor_frames() >= 4);
+    assert!(r.dirty_present_count() >= 2);
+    for (idx, bb) in backbuffers.iter().enumerate() {
+        let img = r
+            .readback_raw_unorm_present(bb, 256, 256)
+            .expect("bb readback");
+        let p_a = img.pixel_at(40, 40);
+        let p_b = img.pixel_at(200, 200);
+        assert!(
+            p_a[0] > 220 && p_a[1] < 60 && p_a[3] == 255,
+            "bb[{idx}] tile A expected red, got {p_a:?}"
+        );
+        assert!(
+            p_b[0] > 220 && p_b[1] > 170 && p_b[3] == 255,
+            "bb[{idx}] tile B expected gold, got {p_b:?}"
+        );
+        assert_eq!(img.pixel_at(128, 128), [0, 0, 0, 0]);
+    }
+
+    let win = TestHiddenHwnd::new(400, 300);
+    let mut r_live = D3d12Renderer::new_for_win32_window(
+        win.raw(),
+        test_flush_first_reveal,
+        400,
+        300,
+        BackendMode::Auto,
+        Some(Arc::new(|_| Ok(()))),
+    )
+    .expect("live translucent renderer");
+    let mut dl_live = TestScene::default();
+    dl_live.reset([400, 300], [0.0; 4]);
+    r_live
+        .render_frame(&dl_live.packet(), &atlas)
+        .expect("live frame 1");
+    let gen_after_init = r_live.aux_alloc_generation();
+    let cap_init = r_live.scene_target_capacity().expect("scene_target cap");
+    for step in 0..8u32 {
+        let w = 400 + step * 10;
+        let h = 300 + step * 12;
+        r_live.resize(w, h).expect("within-cap resize");
+        dl_live.reset([w, h], [0.0; 4]);
+        let _ = r_live
+            .render_frame(&dl_live.packet(), &atlas)
+            .expect("within-cap render");
+    }
+    assert_eq!(r_live.aux_alloc_generation(), gen_after_init);
+    assert_eq!(r_live.scene_target_capacity(), Some(cap_init));
+    assert_eq!(r_live.resize_buffers_count(), 0);
+
+    r_live.resize(1600, 1100).expect("grow resize");
+    dl_live.reset([1600, 1100], [0.0; 4]);
+    let _ = r_live
+        .render_frame(&dl_live.packet(), &atlas)
+        .expect("grown render");
+    let cap_grown = r_live.scene_target_capacity().expect("grown scene cap");
+    assert!(cap_grown.0 > cap_init.0 && cap_grown.1 > cap_init.1);
+    let bytes_peak = r_live.committed_gpu_bytes();
+
+    r_live.resize(400, 300).expect("shrink resize");
+    r_live.trim_idle_resources().expect("trim idle");
+    assert!(r_live.scene_target_capacity().is_none());
+    assert!(r_live.committed_gpu_bytes() < bytes_peak);
+}
+
+#[test]
+fn d3d12_translucent_backdrop_blur_dual_source_over_transparent_canvas() {
+    let _auto_guard = GLOBAL_AUTO_CTX_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dirty_log = Arc::new(Mutex::new(Vec::new()));
+    let mut backbuffers = Vec::new();
+    let mut r = D3d12Renderer::new_with_presenter(BackendMode::Auto, &mut |ctx, tracker, desc| {
+        let (pres, res) = make_translucent_mock_presenter(
+            ctx,
+            tracker,
+            desc,
+            (128, 128),
+            1,
+            Arc::clone(&dirty_log),
+        )?;
+        backbuffers = res;
+        Ok(pres)
+    })
+    .expect("translucent bd mock");
+    let atlas = TestAtlas::default();
+
+    let mut dl = TestScene::default();
+    dl.reset([128, 128], [0.0; 4]);
+    dl.emit_quad(EffectQuad::solid(
+        [12.0, 12.0, 104.0, 104.0],
+        [8.0; 4],
+        rgba8_premul_linear(40, 120, 220, 160),
+        0,
+        0,
+    ));
+    dl.emit_backdrop_blur(BackdropBlurItem {
+        rect: [24.0, 24.0, 80.0, 80.0],
+        radii: [12.0; 4],
+        blur_px: 16.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    r.render_frame(&dl.packet(), &atlas)
+        .expect("translucent bd render");
+    assert!(r.kawase_pass_count() >= 2);
+    let raw = r
+        .readback_raw_unorm_present(&backbuffers[0], 128, 128)
+        .expect("bd raw readback");
+    for y in 0..128u32 {
+        for x in 0..128u32 {
+            let px = raw.pixel_at(x, y);
+            assert!(
+                px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3],
+                "illegal premul pixel after backdrop resolve at ({x},{y}): {px:?}"
+            );
+        }
+    }
+    assert_eq!(raw.pixel_at(2, 2), [0, 0, 0, 0]);
+    let center = raw.pixel_at(64, 64);
+    assert!(center[3] > 100 && center[2] > center[0]);
 }

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use crate::{
     animation::{Easing, RepeatMode, TransitionCurve},
     color::Color,
+    event::CanvasBackdropMode,
     math::{LogicalPoint, LogicalPx, fin_f32, px},
     reactive::{ReactiveRuntime, Signal},
     style::{FocusRingStyle, FontFamilyRole, ShadowStyle, VisualStyle},
@@ -10,7 +11,7 @@ use crate::{
     tooltip::TooltipStyle,
 };
 
-pub const CANVAS_FROSTED_ALPHA: f32 = 0.64;
+pub const CANVAS_RAW_BLUR_ALPHA: f32 = 0.84;
 pub const FLOATING_BACKDROP_BLUR_PX: f32 = 32.0;
 pub const MODAL_BACKDROP_BLUR_PX: f32 = 36.0;
 
@@ -103,6 +104,7 @@ pub enum SurfaceRole {
     InputWell = 3,
     Control = 4,
     FlatRow = 5,
+    ChromeWell = 6,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -254,12 +256,12 @@ macro_rules! define_palette {
         pub_struct!(TerminalPalette { $($f: $t),* });
         impl TerminalPalette {
             pub fn resolve(market: MarketColorScheme) -> Self {
-                let ($succ, $danger) = (h(0x3CCB8C), h(0xEF6E78));
+                let ($succ, $danger) = (h(0x42D696), h(0xF7808A));
                 let ($up, $down) = match market {
                     MarketColorScheme::International => ($succ, $danger),
                     MarketColorScheme::Asia => ($danger, $succ),
                 };
-                let ($accent, $warn, $info) = (h(0xDDD6C7), h(0xE5A84B), h(0x7DA5D8));
+                let ($accent, $warn, $info) = (h(0xDDD6C7), h(0xECB054), h(0x84AEE2));
                 Self { $($f: $v),* }
             }
         }
@@ -267,27 +269,31 @@ macro_rules! define_palette {
 }
 
 define_palette! { |up, down, success, warning, danger, info, accent| {
-    canvas: Color = h(0x16161A),
-    canvas_frosted: Color = Color::rgba8(22, 22, 26, 163),
-    glass_panel: Color = rgba(34, 34, 42, 0.78),
-    section_card: Color = w(0.007),
+    canvas: Color = h(0x141418),
+    canvas_raw_blur: Color = rgba(20, 20, 24, CANVAS_RAW_BLUR_ALPHA),
+    glass_panel: Color = rgba(22, 22, 28, 0.54),
+    chrome_well: Color = rgba(10, 10, 14, 0.28),
+    chrome_well_hover: Color = rgba(10, 10, 14, 0.36),
+    section_card: Color = w(0.008),
     input_well: Color = w(0.012),
     input_hover: Color = w(0.022),
-    control: Color = w(0.015),
-    control_hover: Color = w(0.028),
-    control_press: Color = w(0.008),
-    control_elevated: Color = w(0.042),
-    glass_floating: Color = rgba(32, 32, 40, 0.84),
-    glass_modal: Color = rgba(30, 30, 38, 0.88),
-    scrim: Color = rgba(8, 8, 11, 0.64),
+    control: Color = w(0.016),
+    control_hover: Color = w(0.030),
+    control_press: Color = w(0.009),
+    control_elevated: Color = w(0.044),
+    glass_floating: Color = rgba(26, 26, 33, 0.80),
+    glass_modal: Color = rgba(24, 24, 31, 0.86),
+    scrim: Color = rgba(8, 8, 11, 0.56),
     hover_veil: Color = w(0.018),
-    active_veil: Color = w(0.008),
-    divider: Color = w(0.06),
-    grid_line: Color = w(0.04),
-    text_primary: Color = h(0xEDEBE6),
-    text_secondary: Color = h(0xA9A7A3),
-    text_muted: Color = h(0x858380),
-    text_dim: Color = h(0x575554),
+    active_veil: Color = w(0.009),
+    border_glass_rim: Color = w(0.032),
+    border_glass_rim_floating: Color = w(0.048),
+    divider: Color = w(0.05),
+    grid_line: Color = w(0.035),
+    text_primary: Color = h(0xF2F0EB),
+    text_secondary: Color = h(0xB8B5AE),
+    text_muted: Color = h(0x928F8A),
+    text_dim: Color = h(0x696662),
     accent: Color = accent,
     accent_hover: Color = h(0xEAE4D8),
     accent_press: Color = h(0xC4BCB0),
@@ -298,17 +304,17 @@ define_palette! { |up, down, success, warning, danger, info, accent| {
     on_accent: Color = h(0x151311),
     focus_ring: Color = accent.with_opacity(0.68),
     success: Color = success,
-    success_soft: Color = success.with_opacity(0.09),
+    success_soft: Color = success.with_opacity(0.055),
     warning: Color = warning,
-    warning_soft: Color = warning.with_opacity(0.09),
+    warning_soft: Color = warning.with_opacity(0.055),
     danger: Color = danger,
-    danger_soft: Color = danger.with_opacity(0.09),
+    danger_soft: Color = danger.with_opacity(0.055),
     info: Color = info,
-    info_soft: Color = info.with_opacity(0.09),
+    info_soft: Color = info.with_opacity(0.055),
     market_up: Color = up,
-    market_up_soft: Color = up.with_opacity(0.09),
+    market_up_soft: Color = up.with_opacity(0.055),
     market_down: Color = down,
-    market_down_soft: Color = down.with_opacity(0.09),
+    market_down_soft: Color = down.with_opacity(0.055),
     follow_groups: [FollowGroupPalette; 9] = [
         fg_entry(0x66D2FF),
         fg_entry(0x56E0AA),
@@ -323,7 +329,8 @@ define_palette! { |up, down, success, warning, danger, info, accent| {
     chart_series: [Color; 6] = [h(0xE5A84B), h(0x7DA5D8), h(0xB29AF0), h(0x5CC2B6), h(0xE57A9E), h(0xA8A6A1)],
     sentiment_scale: [Color; 5] = [danger, h(0xE58E5C), warning, h(0x74C69D), success],
     severity_scale: [Color; 4] = [info, warning, h(0xE5805B), danger],
-    chart_canvas: Color = h(0x101216),
+    chart_canvas: Color = rgba(14, 16, 20, 0.26),
+    chart_contrast_ink: Color = h(0x101216),
     media_badge_bg: Color = rgba(16, 18, 22, 0.82),
     media_badge_border: Color = w(0.14),
     shadow_floating: ShadowStyle = sh(12.0, 28.0, -2.0, 0.68),
@@ -381,19 +388,28 @@ pub struct Theme {
     pub chrome: ChromeHeights,
     pub control_geom: ControlGeometryTokens,
     pub motion: MotionTokens,
-    surfaces: [Arc<VisualStyle>; 6],
+    surfaces: [Arc<VisualStyle>; 7],
     overlay_surfaces: [Arc<VisualStyle>; 2],
 }
 
-fn build_surfaces(p: &TerminalPalette, r: &RadiusTokens) -> [Arc<VisualStyle>; 6] {
+fn build_surfaces(p: &TerminalPalette, r: &RadiusTokens) -> [Arc<VisualStyle>; 7] {
     let v = || VisualStyle::default();
     [
         Arc::new(v()),
-        Arc::new(v().with_background(p.glass_panel).with_radius(r.base)),
+        Arc::new(
+            v().with_background(p.glass_panel)
+                .with_radius(r.base)
+                .with_border(px(1.0), p.border_glass_rim),
+        ),
         Arc::new(v().with_background(p.section_card).with_radius(r.base)),
         Arc::new(v().with_background(p.input_well).with_radius(r.base)),
         Arc::new(v().with_background(p.control).with_radius(r.base)),
         Arc::new(v().with_radius(r.base)),
+        Arc::new(
+            v().with_background(p.chrome_well)
+                .with_radius(r.base)
+                .with_border(px(1.0), p.border_glass_rim),
+        ),
     ]
 }
 
@@ -404,12 +420,14 @@ fn build_overlay_surfaces(p: &TerminalPalette, r: &RadiusTokens) -> [Arc<VisualS
             v().with_backdrop_blur(px(FLOATING_BACKDROP_BLUR_PX))
                 .with_background(p.glass_floating)
                 .with_radius(r.base)
+                .with_border(px(1.0), p.border_glass_rim_floating)
                 .with_shadow(p.shadow_floating),
         ),
         Arc::new(
             v().with_backdrop_blur(px(MODAL_BACKDROP_BLUR_PX))
                 .with_background(p.glass_modal)
                 .with_radius(r.base)
+                .with_border(px(1.0), p.border_glass_rim_floating)
                 .with_shadow(p.shadow_modal),
         ),
     ]
@@ -449,6 +467,7 @@ impl Theme {
         let p = self.palette;
         TooltipStyle {
             background: p.glass_floating,
+            border_color: p.border_glass_rim_floating,
             text_color: p.text_primary,
             corner_radius: self.radius.base,
             font_size: px(11.0),
@@ -495,11 +514,11 @@ impl Theme {
         }
         ts
     }
-    pub const fn resolved_canvas_color(&self, frosted_active: bool) -> Color {
-        if frosted_active {
-            self.palette.canvas_frosted
-        } else {
-            self.palette.canvas
+    pub const fn resolved_canvas_color(&self, mode: CanvasBackdropMode) -> Color {
+        match mode {
+            CanvasBackdropMode::Opaque => self.palette.canvas,
+            CanvasBackdropMode::RawBlur => self.palette.canvas_raw_blur,
+            CanvasBackdropMode::PreTintedMaterial => Color::TRANSPARENT,
         }
     }
     pub fn market_color(&self, positive: bool) -> Color {

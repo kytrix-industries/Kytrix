@@ -102,7 +102,7 @@ use transport::{
     ws::WsMessage,
 };
 use ui::{
-    event::{KeyCode, Modifiers},
+    event::{CanvasBackdropMode, KeyCode, Modifiers},
     math::{LogicalPoint, px},
 };
 use url::Url;
@@ -319,7 +319,7 @@ fn kytrix_steady_idle_shell_frames_zero_layout_zero_redraw_zero_node_churn() {
     h.headless
         .window_mut(h.win_id)
         .expect("win")
-        .set_frosted_backdrop_active(true);
+        .set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
     h.step_ms(16.6);
     let frosted_kawase_before = h.headless.kawase_pass_count(h.win_id);
     for ts in ["2026-07-15T14:30:15Z", "2026-07-15T14:31:00Z"] {

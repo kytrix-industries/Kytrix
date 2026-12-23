@@ -15,7 +15,7 @@ use crate::{
     chart::{ChartContent, ChartStore},
     color::Color,
     error::{NodeError, RenderError},
-    event::{EditorImeSnapshot, InputKind, KeyState, Modifiers, PointerButton},
+    event::{CanvasBackdropMode, EditorImeSnapshot, InputKind, KeyState, Modifiers, PointerButton},
     headless::RenderStats,
     interaction::{
         DispatchOutcome, DispatchedEvent, EventPhase, InteractionEngine, OverlayLayer,
@@ -187,7 +187,7 @@ pub struct Window {
     viewport: LogicalSize,
     scale: ScaleFactor,
     clear_color: Color,
-    frosted_backdrop_active: bool,
+    canvas_backdrop_mode: CanvasBackdropMode,
     canvas_clear_colors: Option<(Color, Color)>,
     last_render_stats: RenderStats,
     frame_index: u64,
@@ -265,7 +265,7 @@ impl Window {
             viewport,
             scale,
             clear_color: Color::hex(0x0B0F17),
-            frosted_backdrop_active: false,
+            canvas_backdrop_mode: CanvasBackdropMode::Opaque,
             canvas_clear_colors: None,
             last_render_stats: RenderStats::default(),
             frame_index: 0,
@@ -339,22 +339,27 @@ impl Window {
             self.mark_scene_dirty();
         }
     }
-    pub const fn frosted_backdrop_active(&self) -> bool {
-        self.frosted_backdrop_active
+    pub const fn canvas_backdrop_mode(&self) -> CanvasBackdropMode {
+        self.canvas_backdrop_mode
     }
-    pub fn set_frosted_backdrop_active(&mut self, active: bool) {
-        if self.frosted_backdrop_active != active {
-            self.frosted_backdrop_active = active;
-            if let Some((opaque, frosted)) = self.canvas_clear_colors {
-                self.set_clear_color(if active { frosted } else { opaque });
+    pub fn set_canvas_backdrop_mode(&mut self, mode: CanvasBackdropMode) {
+        if self.canvas_backdrop_mode != mode {
+            self.canvas_backdrop_mode = mode;
+            if let Some((opaque, raw_blur)) = self.canvas_clear_colors {
+                let next = match mode {
+                    CanvasBackdropMode::Opaque => opaque,
+                    CanvasBackdropMode::RawBlur => raw_blur,
+                    CanvasBackdropMode::PreTintedMaterial => Color::TRANSPARENT,
+                };
+                self.set_clear_color(next);
             }
             self.tree.dirty.full_paint = true;
             self.mark_scene_dirty();
         }
     }
     pub fn apply_canvas_theme(&mut self, theme: &Theme) {
-        self.canvas_clear_colors = Some((theme.palette.canvas, theme.palette.canvas_frosted));
-        self.set_clear_color(theme.resolved_canvas_color(self.frosted_backdrop_active));
+        self.canvas_clear_colors = Some((theme.palette.canvas, theme.palette.canvas_raw_blur));
+        self.set_clear_color(theme.resolved_canvas_color(self.canvas_backdrop_mode));
     }
     pub const fn frame_index(&self) -> u64 {
         self.frame_index

@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use crate::{
     app::{App, PreparedFirstFrame, Window},
     error::{EngineError, RenderError},
-    event::InputKind,
+    event::{CanvasBackdropMode, InputKind},
     math::{LogicalSize, ScaleFactor},
     platform::types::{ChromeLayout, PlatformHost},
     render::types::RendererBackend,
@@ -43,6 +43,18 @@ fn phys_dims_for(size: LogicalSize, scale: ScaleFactor) -> (u32, u32) {
         (size.width.value() * dpr).round().max(1.0) as u32,
         (size.height.value() * dpr).round().max(1.0) as u32,
     )
+}
+
+pub(crate) const fn resolve_effective_backdrop_mode(
+    requested: bool,
+    host_mode: CanvasBackdropMode,
+    supports_translucent: bool,
+) -> CanvasBackdropMode {
+    if requested && supports_translucent {
+        host_mode
+    } else {
+        CanvasBackdropMode::Opaque
+    }
 }
 
 pub struct DesktopApp;
@@ -168,7 +180,11 @@ impl DesktopApp {
             host.uses_macos_chrome(),
             host.macos_traffic_light_inset(),
         );
-        let initial_frosted = config.frosted_backdrop && host.backdrop_blur_available();
+        let initial_mode = resolve_effective_backdrop_mode(
+            config.frosted_backdrop,
+            host.canvas_backdrop_mode(),
+            true,
+        );
 
         {
             let (window, reactive) = app.window_and_reactive_mut(win_id).expect("desktop window");
@@ -176,19 +192,21 @@ impl DesktopApp {
             window
                 .pacer_mut()
                 .set_refresh_rate_hz(host.refresh_rate_hz());
-            window.set_frosted_backdrop_active(initial_frosted);
+            window.set_canvas_backdrop_mode(initial_mode);
             delegate.mount(window, reactive, &rt_ctx);
         }
 
         let start = Instant::now();
         let mut prepared_first = app.prepare_first_frame(win_id, 0.0);
         let mut renderer = make_renderer(initial_size, initial_scale)?;
-        let effective_frosted = config.frosted_backdrop
-            && host.backdrop_blur_available()
-            && renderer.as_ref().supports_translucent_surface();
-        if effective_frosted != initial_frosted {
+        let effective_mode = resolve_effective_backdrop_mode(
+            config.frosted_backdrop,
+            host.canvas_backdrop_mode(),
+            renderer.as_ref().supports_translucent_surface(),
+        );
+        if effective_mode != initial_mode {
             if let Some(window) = app.window_mut(win_id) {
-                window.set_frosted_backdrop_active(effective_frosted);
+                window.set_canvas_backdrop_mode(effective_mode);
             }
             prepared_first = app.prepare_first_frame(win_id, 0.0);
         }
@@ -351,10 +369,13 @@ impl DesktopRunState<'_, '_> {
                             final_resize_event = Some((rs, *scale));
                         }
                     }
-                    InputKind::BackdropBlurAvailabilityChanged(avail) => {
-                        let effective =
-                            self.frosted_backdrop_requested && *avail && supports_translucent;
-                        window.set_frosted_backdrop_active(effective);
+                    InputKind::CanvasBackdropModeChanged(mode) => {
+                        let effective = resolve_effective_backdrop_mode(
+                            self.frosted_backdrop_requested,
+                            *mode,
+                            supports_translucent,
+                        );
+                        window.set_canvas_backdrop_mode(effective);
                         let _ = self.delegate.handle_input(window, reactive, input);
                     }
                     InputKind::CloseRequested => {

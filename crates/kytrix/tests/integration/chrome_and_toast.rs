@@ -44,11 +44,11 @@ use tokio_util::sync::CancellationToken;
 use ui::{
     app::Window,
     color::Color,
-    event::{InputKind, KeyCode, Modifiers},
+    event::{CanvasBackdropMode, InputKind, KeyCode, Modifiers},
     kit::icon::IconName,
     math::{LogicalPoint, px},
     style::{Clip, FontFamilyRole},
-    theme::{CANVAS_FROSTED_ALPHA, FLOATING_BACKDROP_BLUR_PX, MODAL_BACKDROP_BLUR_PX},
+    theme::{CANVAS_RAW_BLUR_ALPHA, FLOATING_BACKDROP_BLUR_PX, MODAL_BACKDROP_BLUR_PX},
     tree::{FocusPolicy, NodeId},
 };
 use url::Url;
@@ -901,18 +901,20 @@ fn frosted_backdrop_shell_and_zero_idle_wakeup_invariants() {
             .expect("window");
         h.shell.host().current_theme(reactive)
     };
-    assert_eq!(CANVAS_FROSTED_ALPHA, 0.64);
+    assert_eq!(CANVAS_RAW_BLUR_ALPHA, 0.84);
     assert_eq!(FLOATING_BACKDROP_BLUR_PX, 32.0);
     assert_eq!(MODAL_BACKDROP_BLUR_PX, 36.0);
+    let tip_style = shell_theme.tooltip_style();
+    assert_eq!(tip_style.backdrop_blur.0, FLOATING_BACKDROP_BLUR_PX);
     assert_eq!(
-        shell_theme.tooltip_style().backdrop_blur.0,
-        FLOATING_BACKDROP_BLUR_PX
+        tip_style.border_color,
+        shell_theme.palette.border_glass_rim_floating
     );
 
     {
         let expected_shell_bar = ui::style::VisualStyle::default();
         let win = h.headless.window(h.win_id).expect("win");
-        assert!(!win.frosted_backdrop_active());
+        assert_eq!(win.canvas_backdrop_mode(), CanvasBackdropMode::Opaque);
         assert_eq!(win.clear_color(), shell_theme.palette.canvas);
 
         let tb_root = h.shell.titlebar().root_node();
@@ -946,7 +948,14 @@ fn frosted_backdrop_shell_and_zero_idle_wakeup_invariants() {
         assert_eq!(pane_vis.corner_radius.top_left, shell_theme.radius.base);
         assert!(pane_vis.shadow.is_none());
         assert!(pane_vis.gradient.is_none());
-        assert_eq!(pane_vis.border.width, px(0.0));
+        assert_eq!(pane_vis.border.width, px(1.0));
+        assert_eq!(pane_vis.border.color, shell_theme.palette.border_glass_rim);
+        let cmd_vis = win
+            .visual_style(h.shell.titlebar().command_input_node())
+            .expect("cmd vis");
+        assert_eq!(cmd_vis.background, shell_theme.palette.chrome_well);
+        assert_eq!(cmd_vis.border.width, px(1.0));
+        assert_eq!(cmd_vis.border.color, shell_theme.palette.border_glass_rim);
         assert_eq!(WORKSPACE_INSET_X_PX, 4.0);
         assert_eq!(STATUSBAR_INSET_X_PX, 4.0);
         assert_eq!(TITLEBAR_HEIGHT, 36.0);
@@ -1019,8 +1028,8 @@ fn frosted_backdrop_shell_and_zero_idle_wakeup_invariants() {
 
     {
         let win = h.headless.window_mut(h.win_id).expect("win");
-        win.set_frosted_backdrop_active(true);
-        assert_eq!(win.clear_color(), shell_theme.palette.canvas_frosted);
+        win.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
+        assert_eq!(win.clear_color(), Color::TRANSPARENT);
     }
     h.step_ms(16.0);
     assert_eq!(
@@ -1032,16 +1041,32 @@ fn frosted_backdrop_shell_and_zero_idle_wakeup_invariants() {
     );
     assert_eq!(h.headless.kawase_pass_count(h.win_id), 0);
 
-    let img_frosted = h.headless.readback(h.win_id).expect("frosted readback");
+    let img_pre_tinted = h.headless.readback(h.win_id).expect("pre-tinted readback");
+    for (x, y) in [(512, 2), (512, 636)] {
+        let px_rgba = img_pre_tinted.pixel_at(x, y);
+        assert_eq!(
+            px_rgba,
+            [0, 0, 0, 0],
+            "PreTintedMaterial shell bar at ({x},{y}) must clear transparent, got {px_rgba:?}"
+        );
+    }
+
+    {
+        let win = h.headless.window_mut(h.win_id).expect("win");
+        win.set_canvas_backdrop_mode(CanvasBackdropMode::RawBlur);
+        assert_eq!(win.clear_color(), shell_theme.palette.canvas_raw_blur);
+    }
+    h.step_ms(16.0);
+    let img_raw_blur = h.headless.readback(h.win_id).expect("raw blur readback");
     let expected_canvas_rgb = shell_theme.palette.canvas.to_srgb_u8();
     for (x, y) in [(512, 2), (512, 636)] {
-        let px_rgba = img_frosted.pixel_at(x, y);
+        let px_rgba = img_raw_blur.pixel_at(x, y);
         assert!(
             px_rgba[0].abs_diff(expected_canvas_rgb[0]) <= 2
                 && px_rgba[1].abs_diff(expected_canvas_rgb[1]) <= 2
                 && px_rgba[2].abs_diff(expected_canvas_rgb[2]) <= 2
-                && px_rgba[3].abs_diff(163) <= 2,
-            "transparent shell bar at ({x},{y}) must expose frosted canvas #16161A@0.64, got {px_rgba:?}"
+                && px_rgba[3].abs_diff(214) <= 2,
+            "RawBlur shell bar at ({x},{y}) must expose #141418@0.84, got {px_rgba:?}"
         );
     }
 
@@ -1050,37 +1075,52 @@ fn frosted_backdrop_shell_and_zero_idle_wakeup_invariants() {
             .headless
             .window_and_reactive_mut(h.win_id)
             .expect("window");
+        win.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
         let _ = h.shell.handle_input(
             win,
             reactive,
             &InputKind::WindowFocusChanged { focused: false },
         );
-        assert!(win.frosted_backdrop_active());
-        assert_eq!(win.clear_color(), shell_theme.palette.canvas_frosted);
+        assert_eq!(
+            win.canvas_backdrop_mode(),
+            CanvasBackdropMode::PreTintedMaterial
+        );
+        assert_eq!(win.clear_color(), Color::TRANSPARENT);
 
-        win.set_frosted_backdrop_active(false);
+        win.set_canvas_backdrop_mode(CanvasBackdropMode::Opaque);
         let _ = h.shell.handle_input(
             win,
             reactive,
-            &InputKind::BackdropBlurAvailabilityChanged(false),
+            &InputKind::CanvasBackdropModeChanged(CanvasBackdropMode::Opaque),
         );
         assert_eq!(win.clear_color(), shell_theme.palette.canvas);
 
-        win.set_frosted_backdrop_active(true);
+        win.set_canvas_backdrop_mode(CanvasBackdropMode::RawBlur);
         let _ = h.shell.handle_input(
             win,
             reactive,
-            &InputKind::BackdropBlurAvailabilityChanged(true),
+            &InputKind::CanvasBackdropModeChanged(CanvasBackdropMode::RawBlur),
         );
-        assert_eq!(win.clear_color(), shell_theme.palette.canvas_frosted);
+        assert_eq!(win.clear_color(), shell_theme.palette.canvas_raw_blur);
+
+        win.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
+        let _ = h.shell.handle_input(
+            win,
+            reactive,
+            &InputKind::CanvasBackdropModeChanged(CanvasBackdropMode::PreTintedMaterial),
+        );
+        assert_eq!(win.clear_color(), Color::TRANSPARENT);
     }
 
     h.sync_config();
     h.step_ms(16.0);
     {
         let win = h.headless.window(h.win_id).expect("win");
-        assert!(win.frosted_backdrop_active());
-        assert_eq!(win.clear_color(), shell_theme.palette.canvas_frosted);
+        assert_eq!(
+            win.canvas_backdrop_mode(),
+            CanvasBackdropMode::PreTintedMaterial
+        );
+        assert_eq!(win.clear_color(), Color::TRANSPARENT);
         let ws_slot_vis = win
             .visual_style(h.shell.workspace_slot_node())
             .expect("slot vis");
@@ -1105,6 +1145,11 @@ fn frosted_backdrop_shell_and_zero_idle_wakeup_invariants() {
             .expect("popover vis");
         assert_eq!(pop_vis.backdrop_blur.0, FLOATING_BACKDROP_BLUR_PX);
         assert_eq!(pop_vis.background, shell_theme.palette.glass_floating);
+        assert_eq!(pop_vis.border.width, px(1.0));
+        assert_eq!(
+            pop_vis.border.color,
+            shell_theme.palette.border_glass_rim_floating
+        );
         assert!(
             h.headless
                 .inspect_scene(h.win_id)
@@ -1138,6 +1183,11 @@ fn frosted_backdrop_shell_and_zero_idle_wakeup_invariants() {
             .expect("modal vis");
         assert_eq!(modal_vis.backdrop_blur.0, MODAL_BACKDROP_BLUR_PX);
         assert_eq!(modal_vis.background, shell_theme.palette.glass_modal);
+        assert_eq!(modal_vis.border.width, px(1.0));
+        assert_eq!(
+            modal_vis.border.color,
+            shell_theme.palette.border_glass_rim_floating
+        );
         assert!(
             h.headless
                 .inspect_scene(h.win_id)

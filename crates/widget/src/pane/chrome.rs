@@ -456,9 +456,9 @@ impl PaneChrome {
         let visual = if transitioning {
             let p = ctx.theme.palette;
             let solid_glass = blend_over(p.glass_panel, p.canvas);
-            VisualStyle::default()
+            ctx.theme
+                .surface_visual(SurfaceRole::GlassPanel)
                 .with_background(solid_glass)
-                .with_radius(ctx.theme.radius.base)
         } else {
             ctx.theme.surface_visual(SurfaceRole::GlassPanel)
         };

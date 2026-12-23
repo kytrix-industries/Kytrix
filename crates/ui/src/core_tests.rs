@@ -17,7 +17,10 @@ use crate::{
         build_tessellated_chart,
     },
     color::{Color, nth_root, pow_u32},
-    event::{ImeClause, ImeClauseKind, ImeEvent, ImePreedit, InputKind, KeyCode, Modifiers},
+    event::{
+        CanvasBackdropMode, ImeClause, ImeClauseKind, ImeEvent, ImePreedit, InputKind, KeyCode,
+        Modifiers,
+    },
     finance::treemap::compute_treemap_layout,
     headless::{HeadlessRenderer, node_text_style},
     kit::{
@@ -47,7 +50,7 @@ use crate::{
             resolve_cap_height,
         },
     },
-    theme::{CANVAS_FROSTED_ALPHA, Theme, ThemeConfig, blend_over, wcag_contrast_ratio},
+    theme::{CANVAS_RAW_BLUR_ALPHA, Theme, ThemeConfig, blend_over, wcag_contrast_ratio},
     tooltip::{
         TooltipContent, apply_visible_tooltip_content, dismiss_tooltip, mount_tooltip_nodes,
         refresh_active_tooltip, resolve_tooltip_content, sync_tooltip_style_change, tick_tooltip,
@@ -133,14 +136,25 @@ fn color_math_and_theme_frosted_and_contrast() {
     assert_eq!(nth_root(0.0, 5), 0.0);
     assert!((nth_root(32.0, 5) - 2.0).abs() < 1e-4);
 
-    assert_eq!(CANVAS_FROSTED_ALPHA, 0.64);
+    assert_eq!(CANVAS_RAW_BLUR_ALPHA, 0.84);
     let theme = Theme::from_config(ThemeConfig::default());
-    assert_eq!(theme.palette.canvas_frosted, Color::rgba8(22, 22, 26, 163));
+    assert_eq!(theme.palette.canvas, Color::hex(0x141418));
     assert_eq!(
-        theme.resolved_canvas_color(true),
-        theme.palette.canvas_frosted
+        theme.palette.canvas_raw_blur,
+        Color::rgb8(20, 20, 24).with_opacity(CANVAS_RAW_BLUR_ALPHA)
     );
-    assert_eq!(theme.resolved_canvas_color(false), theme.palette.canvas);
+    assert_eq!(
+        theme.resolved_canvas_color(CanvasBackdropMode::Opaque),
+        theme.palette.canvas
+    );
+    assert_eq!(
+        theme.resolved_canvas_color(CanvasBackdropMode::RawBlur),
+        theme.palette.canvas_raw_blur
+    );
+    assert_eq!(
+        theme.resolved_canvas_color(CanvasBackdropMode::PreTintedMaterial),
+        Color::TRANSPARENT
+    );
     assert_eq!(
         theme.surface_visual(crate::theme::SurfaceRole::Canvas),
         VisualStyle::default()
@@ -148,19 +162,24 @@ fn color_math_and_theme_frosted_and_contrast() {
     let gp = theme.surface_visual(crate::theme::SurfaceRole::GlassPanel);
     assert_eq!(gp.backdrop_blur.0, 0.0);
     assert_eq!(gp.background, theme.palette.glass_panel);
+    assert_eq!(gp.border.width.0, 1.0);
+    assert_eq!(gp.border.color, theme.palette.border_glass_rim);
+    let cw = theme.surface_visual(crate::theme::SurfaceRole::ChromeWell);
+    assert_eq!(cw.backdrop_blur.0, 0.0);
+    assert_eq!(cw.background, theme.palette.chrome_well);
+    assert_eq!(cw.border.width.0, 1.0);
+    assert_eq!(cw.border.color, theme.palette.border_glass_rim);
+    let gf = theme.overlay_surface_visual(crate::theme::OverlaySurfaceRole::GlassFloating);
+    assert_eq!(gf.backdrop_blur.0, 32.0);
+    assert_eq!(gf.border.width.0, 1.0);
+    assert_eq!(gf.border.color, theme.palette.border_glass_rim_floating);
+    let gm = theme.overlay_surface_visual(crate::theme::OverlaySurfaceRole::GlassModal);
+    assert_eq!(gm.backdrop_blur.0, 36.0);
+    assert_eq!(gm.border.width.0, 1.0);
+    assert_eq!(gm.border.color, theme.palette.border_glass_rim_floating);
     assert_eq!(
-        theme
-            .overlay_surface_visual(crate::theme::OverlaySurfaceRole::GlassFloating)
-            .backdrop_blur
-            .0,
-        32.0
-    );
-    assert_eq!(
-        theme
-            .overlay_surface_visual(crate::theme::OverlaySurfaceRole::GlassModal)
-            .backdrop_blur
-            .0,
-        36.0
+        theme.tooltip_style().border_color,
+        theme.palette.border_glass_rim_floating
     );
 
     assert!(wcag_contrast_ratio(Color::WHITE, Color::BLACK) > 15.0);

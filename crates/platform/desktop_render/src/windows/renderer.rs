@@ -27,9 +27,10 @@ use windows::Win32::{
 
 use crate::{
     capacity::{
-        AUX_TARGET_QUANTUM, BackendMode, DamageTracker, clamp_atlas_used_height, clamp_u32_rect,
-        expand_u32_rect_for_f32, quantize_aux_capacity, rect_u32_overlaps_f32_padded,
-        rects_overlap_padded, should_trim_capacity, surface_err, uv_subregion_params,
+        AUX_TARGET_QUANTUM, BackendMode, DamageTracker, SURFACE_CAPACITY_QUANTUM,
+        clamp_atlas_used_height, clamp_u32_rect, expand_u32_rect_for_f32, quantize_aux_capacity,
+        quantize_surface_capacity, rect_u32_overlaps_f32_padded, rects_overlap_padded,
+        should_trim_capacity, surface_err, uv_subregion_params,
     },
     color::{linear_to_srgb_u8, srgb_u8_to_linear},
     error::RenderError,
@@ -49,7 +50,7 @@ use crate::{
         },
         pipeline::{
             P_BD_COMP, P_BRAND_LOADER, P_CHART, P_CHART_GLOW, P_KAWASE_DOWN, P_LAYER, P_QUAD,
-            P_TEX, PSO_COUNT, ROOT_CONSTANT_DWORDS,
+            P_SRGB_PREMUL_RESOLVE, P_TEX, PSO_COUNT, ROOT_CONSTANT_DWORDS,
         },
         swapchain::{D3d12Presenter, DCompSwapChainPresenter, PresentAcquire},
     },
@@ -183,6 +184,11 @@ struct AuxTexture {
     srv_slot: u32,
 }
 
+struct SceneTarget {
+    cap: (u32, u32),
+    aux: AuxTexture,
+}
+
 struct BackdropTargets {
     cap: (u32, u32),
     targets: [AuxTexture; 3],
@@ -314,6 +320,7 @@ pub struct D3d12Renderer {
     image_keys: Vec<Option<(ResourceId, u32, u32)>>,
     frame_seq: u64,
     backdrop: Option<BackdropTargets>,
+    scene_target: Option<SceneTarget>,
     layers: (u32, u32, Vec<AuxTexture>),
     plan: BatchPlan,
     plan_dl_gen: u64,
@@ -363,6 +370,7 @@ impl D3d12Renderer {
             image_keys: Vec::new(),
             frame_seq: 0,
             backdrop: None,
+            scene_target: None,
             layers: (0, 0, Vec::new()),
             plan: BatchPlan::default(),
             plan_dl_gen: 0,
@@ -593,7 +601,6 @@ impl D3d12Renderer {
         self.presenter.as_ref().is_some_and(|p| p.is_translucent())
     }
 
-    #[cfg(test)]
     pub(crate) fn new_with_presenter(
         mode: BackendMode,
         make_presenter: &mut dyn FnMut(
@@ -718,6 +725,11 @@ impl D3d12Renderer {
     }
 
     #[cfg(test)]
+    pub(crate) fn scene_target_capacity(&self) -> Option<(u32, u32)> {
+        self.scene_target.as_ref().map(|t| t.cap)
+    }
+
+    #[cfg(test)]
     pub(crate) fn descriptors_mut(&mut self) -> &mut DescriptorTable {
         &mut self.descriptors
     }
@@ -823,6 +835,16 @@ impl D3d12Renderer {
                     .defer_free_persistent_srv(l.srv_slot, completed);
             }
         }
+        let scene_cap_target = quantize_surface_capacity(active, active, MAX_SURFACE_DIM);
+        if let Some(st) = self.scene_target.as_ref()
+            && should_trim_capacity(st.cap, scene_cap_target, SURFACE_CAPACITY_QUANTUM)
+            && let Some(old) = self.scene_target.take()
+        {
+            self.descriptors.free_rtv(old.aux.rtv_slot);
+            self.descriptors
+                .defer_free_persistent_srv(old.aux.srv_slot, completed);
+            self.damage_tracker.invalidate_all();
+        }
         self.descriptors.recycle_retired_srvs(completed);
         Ok(())
     }
@@ -837,6 +859,75 @@ impl D3d12Renderer {
             (off.tex.resource.clone(), off.cap.0, off.cap.1)
         };
         self.readback_texture_region(&res, cw, ch)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn readback_raw_unorm_present(
+        &mut self,
+        tex: &ID3D12Resource,
+        width: u32,
+        height: u32,
+    ) -> Result<RgbaImage, RenderError> {
+        let (w, h) = (
+            width.clamp(1, MAX_SURFACE_DIM),
+            height.clamp(1, MAX_SURFACE_DIM),
+        );
+        let unpadded = u64::from(w) * 4;
+        let align = u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+        let row_pitch = (unpadded.div_ceil(align) * align) as u32;
+        let total = u64::from(row_pitch) * u64::from(h);
+        let readback = create_committed_buffer(
+            &self.ctx.device,
+            &self.tracker,
+            total,
+            D3D12_HEAP_TYPE_READBACK,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )?;
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                Width: w,
+                Height: h,
+                Depth: 1,
+                RowPitch: row_pitch,
+            },
+        };
+        let _slot = self
+            .ring
+            .begin_frame(&mut self.descriptors, self.ctx.timestamp_freq)?;
+        let cmd = self.ring.cmd_list.clone();
+        transition_resource(
+            &cmd,
+            tex,
+            D3D12_RESOURCE_STATE_PRESENT,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        );
+        copy_texture_to_readback(&cmd, &readback.resource, footprint, tex, w, h);
+        transition_resource(
+            &cmd,
+            tex,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_PRESENT,
+        );
+        self.ring.end_and_submit(&self.ctx.queue)?;
+        self.ring
+            .drain(&mut self.descriptors, self.ctx.timestamp_freq);
+        let ptr = map_write_only_with(&mut |p| {
+            unsafe { readback.resource.Map(0, None, Some(p)) }.map_err(d3d_readback_err)
+        })?;
+        let mapped = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), total as usize) };
+        let (u, p) = (unpadded as usize, row_pitch as usize);
+        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+        for r in 0..h as usize {
+            pixels[r * u..(r + 1) * u].copy_from_slice(&mapped[r * p..r * p + u]);
+        }
+        unsafe { readback.resource.Unmap(0, None) };
+        Ok(RgbaImage {
+            width: w,
+            height: h,
+            pixels,
+        })
     }
 
     fn readback_texture_region(
@@ -1487,6 +1578,27 @@ impl D3d12Renderer {
         })
     }
 
+    fn ensure_scene_target(&mut self, slot: usize, tw: u32, th: u32) -> Result<bool, RenderError> {
+        let (tw, th) = (tw.clamp(1, MAX_SURFACE_DIM), th.clamp(1, MAX_SURFACE_DIM));
+        let cur_cap = self.scene_target.as_ref().map_or((0, 0), |t| t.cap);
+        if tw <= cur_cap.0 && th <= cur_cap.1 {
+            return Ok(false);
+        }
+        let next_cap = quantize_surface_capacity((tw, th), cur_cap, MAX_SURFACE_DIM);
+        let pending_fence = self.ring.pending_submit_fence();
+        let completed_fence = self.ring.completed_fence();
+        if let Some(old) = self.scene_target.take() {
+            self.ring.slots[slot].retired.push(old.aux.tex);
+            self.descriptors.free_rtv(old.aux.rtv_slot);
+            self.descriptors
+                .defer_free_persistent_srv(old.aux.srv_slot, pending_fence);
+        }
+        let aux = self.create_aux_tex(next_cap.0, next_cap.1, completed_fence, None)?;
+        self.scene_target = Some(SceneTarget { cap: next_cap, aux });
+        self.aux_alloc_gen += 1;
+        Ok(true)
+    }
+
     fn ensure_aux_targets(
         &mut self,
         slot: usize,
@@ -1683,13 +1795,14 @@ impl D3d12Renderer {
                     )
                 }
             };
+        let use_resolve = is_swapchain && self.supports_translucent_surface();
         let can_reuse =
             motion_only && self.plan_dl_gen == packet.generation && packet.generation != 0;
         if !can_reuse {
             self.plan.rebuild(packet);
             self.batch_rebuilds += 1;
         }
-        self.ensure_frame_psos(packet)?;
+        self.ensure_frame_psos(packet, use_resolve)?;
         let root_vp = (
             packet.viewport_px[0]
                 .clamp(1, MAX_SURFACE_DIM)
@@ -1725,6 +1838,28 @@ impl D3d12Renderer {
             .is_none_or(|p| p.supports_dirty_rect_present());
         if !supports_dirty {
             scissor_rect = None;
+        }
+        let mut scene_needs_draw = true;
+        let mut scene_scissor = scissor_rect;
+        if use_resolve {
+            let scene_dmg = expand_damage_over_backdrops(
+                self.damage_tracker.scene_rect_for(root_vp),
+                packet.backdrop_blurs,
+                packet,
+                root_vp,
+            );
+            match scene_dmg {
+                RenderDamage::Empty => {
+                    scene_needs_draw = false;
+                    scene_scissor = None;
+                }
+                RenderDamage::Full => {
+                    scene_scissor = None;
+                }
+                RenderDamage::Partial(rx) => {
+                    scene_scissor = if supports_dirty { Some(rx) } else { None };
+                }
+            }
         }
 
         self.frame_seq += 1;
@@ -1872,8 +2007,34 @@ impl D3d12Renderer {
             !packet.backdrop_blurs.is_empty(),
             &plan_batches,
         )?;
+        let mut resolve_srv = 0u32;
+        let (scene_res, scene_rtv, scene_cap) = if use_resolve {
+            if self.ensure_scene_target(slot, root_vp.0, root_vp.1)? {
+                scene_needs_draw = true;
+                scene_scissor = None;
+                scissor_rect = None;
+            }
+            let st = self.scene_target.as_ref().expect("scene target");
+            resolve_srv = st.aux.srv_slot;
+            (
+                st.aux.tex.resource.clone(),
+                self.descriptors.rtv_cpu(st.aux.rtv_slot),
+                st.cap,
+            )
+        } else {
+            (target_res.clone(), target_rtv, target_cap)
+        };
 
-        if is_swapchain {
+        if use_resolve {
+            if scene_needs_draw {
+                transition_resource(
+                    &cmd,
+                    &scene_res,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                );
+            }
+        } else if is_swapchain {
             transition_resource(
                 &cmd,
                 &target_res,
@@ -1919,10 +2080,10 @@ impl D3d12Renderer {
         }
 
         let bind_root = |cmd: &ID3D12GraphicsCommandList, cl: &mut bool| {
-            bind_render_target(cmd, target_rtv, root_vp, scissor_rect);
+            bind_render_target(cmd, scene_rtv, root_vp, scene_scissor);
             if !*cl {
                 *cl = true;
-                if let Some([dx, dy, dw, dh]) = scissor_rect {
+                if let Some([dx, dy, dw, dh]) = scene_scissor {
                     let rect = RECT {
                         left: dx as i32,
                         top: dy as i32,
@@ -1930,232 +2091,267 @@ impl D3d12Renderer {
                         bottom: (dy + dh) as i32,
                     };
                     unsafe {
-                        cmd.ClearRenderTargetView(target_rtv, &clear_premul, Some(&[rect]));
+                        cmd.ClearRenderTargetView(scene_rtv, &clear_premul, Some(&[rect]));
                     }
                 } else {
                     unsafe {
-                        cmd.ClearRenderTargetView(target_rtv, &clear_premul, None);
+                        cmd.ClearRenderTargetView(scene_rtv, &clear_premul, None);
                     }
                 }
             }
         };
 
-        while cur < plan_batches.len() {
-            match plan_batches[cur] {
-                RenderBatch::PushLayer {
-                    opacity, motion_id, ..
-                } => {
-                    bd_cache = None;
-                    let op = if motion_id != 0 {
-                        (opacity * packet.motion_slot(motion_id).opacity()).clamp(0.0, 1.0)
-                    } else {
-                        opacity
-                    };
-                    if op <= 0.0001 {
-                        let mut depth = 1usize;
-                        cur += 1;
-                        while cur < plan_batches.len() && depth > 0 {
-                            match plan_batches[cur] {
-                                RenderBatch::PushLayer { .. } => depth += 1,
-                                RenderBatch::PopLayer => depth -= 1,
-                                _ => {}
-                            }
+        if scene_needs_draw {
+            while cur < plan_batches.len() {
+                match plan_batches[cur] {
+                    RenderBatch::PushLayer {
+                        opacity, motion_id, ..
+                    } => {
+                        bd_cache = None;
+                        let op = if motion_id != 0 {
+                            (opacity * packet.motion_slot(motion_id).opacity()).clamp(0.0, 1.0)
+                        } else {
+                            opacity
+                        };
+                        if op <= 0.0001 {
+                            let mut depth = 1usize;
                             cur += 1;
+                            while cur < plan_batches.len() && depth > 0 {
+                                match plan_batches[cur] {
+                                    RenderBatch::PushLayer { .. } => depth += 1,
+                                    RenderBatch::PopLayer => depth -= 1,
+                                    _ => {}
+                                }
+                                cur += 1;
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    let lslot = lstack.len();
-                    let layer = &self.layers.2[lslot];
-                    transition_resource(
-                        &cmd,
-                        &layer.tex.resource,
-                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                        D3D12_RESOURCE_STATE_RENDER_TARGET,
-                    );
-                    let rtv = self.descriptors.rtv_cpu(layer.rtv_slot);
-                    unsafe {
-                        cmd.ClearRenderTargetView(rtv, &[0.0; 4], None);
-                    }
-                    lstack.push((lslot, op));
-                    cur += 1;
-                }
-                RenderBatch::PopLayer => {
-                    bd_cache = None;
-                    if let Some((lslot, op)) = lstack.pop() {
+                        let lslot = lstack.len();
                         let layer = &self.layers.2[lslot];
                         transition_resource(
                             &cmd,
                             &layer.tex.resource,
-                            D3D12_RESOURCE_STATE_RENDER_TARGET,
                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
                         );
-                        let (uv_scale, uv_min, uv_max) =
-                            uv_subregion_params(layer_vp, (self.layers.0, self.layers.1));
-                        let u = BackdropUniform {
-                            rect: [0.0; 4],
-                            radii: [0.0; 4],
-                            texel_offset: [op, 0.0],
-                            uv_scale,
-                            uv_min,
-                            uv_max,
-                            clip_id: 0,
-                            motion_id: 0,
-                            pad0: 0,
-                            pad1: 0,
-                        };
-                        let u_idx = bd_cursor;
-                        bd_cursor += 1;
+                        let rtv = self.descriptors.rtv_cpu(layer.rtv_slot);
                         unsafe {
-                            std::ptr::write(bd_ptr.add(u_idx as usize), u);
+                            cmd.ClearRenderTargetView(rtv, &[0.0; 4], None);
                         }
-                        if let Some(&(parent_slot, _)) = lstack.last() {
-                            let parent_rtv = self
-                                .descriptors
-                                .rtv_cpu(self.layers.2[parent_slot].rtv_slot);
-                            bind_render_target(&cmd, parent_rtv, layer_vp, None);
+                        lstack.push((lslot, op));
+                        cur += 1;
+                    }
+                    RenderBatch::PopLayer => {
+                        bd_cache = None;
+                        if let Some((lslot, op)) = lstack.pop() {
+                            let layer = &self.layers.2[lslot];
+                            transition_resource(
+                                &cmd,
+                                &layer.tex.resource,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            );
+                            let (uv_scale, uv_min, uv_max) =
+                                uv_subregion_params(layer_vp, (self.layers.0, self.layers.1));
+                            let u = BackdropUniform {
+                                rect: [0.0; 4],
+                                radii: [0.0; 4],
+                                texel_offset: [op, 0.0],
+                                uv_scale,
+                                uv_min,
+                                uv_max,
+                                clip_id: 0,
+                                motion_id: 0,
+                                pad0: 0,
+                                pad1: 0,
+                            };
+                            let u_idx = bd_cursor;
+                            bd_cursor += 1;
+                            unsafe {
+                                std::ptr::write(bd_ptr.add(u_idx as usize), u);
+                            }
+                            if let Some(&(parent_slot, _)) = lstack.last() {
+                                let parent_rtv = self
+                                    .descriptors
+                                    .rtv_cpu(self.layers.2[parent_slot].rtv_slot);
+                                bind_render_target(&cmd, parent_rtv, layer_vp, None);
+                            } else {
+                                bind_root(&cmd, &mut cleared);
+                            }
+                            let pso = self.ctx.psos.try_get(P_LAYER).expect("layer pso");
+                            unsafe {
+                                cmd.SetPipelineState(pso);
+                                cmd.SetGraphicsRoot32BitConstant(0, bd_srv, 6);
+                                cmd.SetGraphicsRoot32BitConstant(0, layer.srv_slot, 7);
+                                cmd.SetGraphicsRoot32BitConstant(0, u_idx, 8);
+                                cmd.DrawInstanced(3, 1, 0, 0);
+                            }
+                        }
+                        cur += 1;
+                    }
+                    RenderBatch::BackdropBlur(idx) => {
+                        if !cleared {
+                            bind_root(&cmd, &mut cleared);
+                        }
+                        if let Some(bd) = packet.backdrop_blurs.get(idx as usize) {
+                            let target_slot = lstack.last().map(|&(i, _)| i);
+                            let dst_vp = if target_slot.is_some() {
+                                layer_vp
+                            } else {
+                                root_vp
+                            };
+                            self.record_backdrop(
+                                &cmd,
+                                &scene_res,
+                                scene_rtv,
+                                scene_cap,
+                                root_vp,
+                                target_slot,
+                                lstack.len(),
+                                dst_vp,
+                                scene_scissor,
+                                bd,
+                                packet,
+                                bd_srv,
+                                bd_ptr,
+                                &mut bd_cursor,
+                                &mut bd_cache,
+                            );
+                        }
+                        cur += 1;
+                    }
+                    first => {
+                        bd_cache = None;
+                        if let Some(&(lslot, _)) = lstack.last() {
+                            let rtv = self.descriptors.rtv_cpu(self.layers.2[lslot].rtv_slot);
+                            bind_render_target(&cmd, rtv, layer_vp, None);
                         } else {
                             bind_root(&cmd, &mut cleared);
                         }
-                        let pso = self.ctx.psos.try_get(P_LAYER).expect("layer pso");
-                        unsafe {
-                            cmd.SetPipelineState(pso);
-                            cmd.SetGraphicsRoot32BitConstant(0, bd_srv, 6);
-                            cmd.SetGraphicsRoot32BitConstant(0, layer.srv_slot, 7);
-                            cmd.SetGraphicsRoot32BitConstant(0, u_idx, 8);
-                            cmd.DrawInstanced(3, 1, 0, 0);
-                        }
-                    }
-                    cur += 1;
-                }
-                RenderBatch::BackdropBlur(idx) => {
-                    if !cleared {
-                        bind_root(&cmd, &mut cleared);
-                    }
-                    if let Some(bd) = packet.backdrop_blurs.get(idx as usize) {
-                        let target_slot = lstack.last().map(|&(i, _)| i);
-                        let dst_vp = if target_slot.is_some() {
-                            layer_vp
-                        } else {
-                            root_vp
-                        };
-                        self.record_backdrop(
-                            &cmd,
-                            &target_res,
-                            target_rtv,
-                            target_cap,
-                            root_vp,
-                            target_slot,
-                            lstack.len(),
-                            dst_vp,
-                            scissor_rect,
-                            bd,
-                            packet,
-                            bd_srv,
-                            bd_ptr,
-                            &mut bd_cursor,
-                            &mut bd_cache,
-                        );
-                    }
-                    cur += 1;
-                }
-                first => {
-                    bd_cache = None;
-                    if let Some(&(lslot, _)) = lstack.last() {
-                        let rtv = self.descriptors.rtv_cpu(self.layers.2[lslot].rtv_slot);
-                        bind_render_target(&cmd, rtv, layer_vp, None);
-                    } else {
-                        bind_root(&cmd, &mut cleared);
-                    }
-                    let mut next = Some(first);
-                    while let Some(draw) = next.and_then(as_draw_batch) {
-                        match draw {
-                            DrawBatch::TexQuads {
-                                start,
-                                mut count,
-                                source,
-                            } => {
-                                let t_srv = self.resolve_tex_srv(source);
-                                cur += 1;
-                                while let Some(DrawBatch::TexQuads {
-                                    start: nstart,
-                                    count: ncount,
-                                    source: nsrc,
-                                }) = plan_batches.get(cur).copied().and_then(as_draw_batch)
-                                {
-                                    if nstart == start + count
-                                        && t_srv.is_some()
-                                        && self.resolve_tex_srv(nsrc) == t_srv
+                        let mut next = Some(first);
+                        while let Some(draw) = next.and_then(as_draw_batch) {
+                            match draw {
+                                DrawBatch::TexQuads {
+                                    start,
+                                    mut count,
+                                    source,
+                                } => {
+                                    let t_srv = self.resolve_tex_srv(source);
+                                    cur += 1;
+                                    while let Some(DrawBatch::TexQuads {
+                                        start: nstart,
+                                        count: ncount,
+                                        source: nsrc,
+                                    }) =
+                                        plan_batches.get(cur).copied().and_then(as_draw_batch)
                                     {
-                                        count += ncount;
-                                        merged_tex_draws += 1;
-                                        cur += 1;
-                                    } else {
-                                        break;
+                                        if nstart == start + count
+                                            && t_srv.is_some()
+                                            && self.resolve_tex_srv(nsrc) == t_srv
+                                        {
+                                            count += ncount;
+                                            merged_tex_draws += 1;
+                                            cur += 1;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    if let Some(srv) = t_srv {
+                                        self.record_tex_quads(&cmd, start, count, srv);
                                     }
                                 }
-                                if let Some(srv) = t_srv {
-                                    self.record_tex_quads(&cmd, start, count, srv);
+                                DrawBatch::NonTex(non_tex) => {
+                                    self.record_non_tex_batch(&cmd, non_tex);
+                                    cur += 1;
                                 }
                             }
-                            DrawBatch::NonTex(non_tex) => {
-                                self.record_non_tex_batch(&cmd, non_tex);
-                                cur += 1;
-                            }
+                            next = plan_batches.get(cur).copied();
                         }
-                        next = plan_batches.get(cur).copied();
                     }
                 }
             }
-        }
-        while let Some((lslot, op)) = lstack.pop() {
-            let layer = &self.layers.2[lslot];
-            transition_resource(
-                &cmd,
-                &layer.tex.resource,
-                D3D12_RESOURCE_STATE_RENDER_TARGET,
-                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            );
-            let (uv_scale, uv_min, uv_max) =
-                uv_subregion_params(layer_vp, (self.layers.0, self.layers.1));
-            let u = BackdropUniform {
-                rect: [0.0; 4],
-                radii: [0.0; 4],
-                texel_offset: [op, 0.0],
-                uv_scale,
-                uv_min,
-                uv_max,
-                clip_id: 0,
-                motion_id: 0,
-                pad0: 0,
-                pad1: 0,
-            };
-            let u_idx = bd_cursor;
-            bd_cursor += 1;
-            unsafe {
-                std::ptr::write(bd_ptr.add(u_idx as usize), u);
+            while let Some((lslot, op)) = lstack.pop() {
+                let layer = &self.layers.2[lslot];
+                transition_resource(
+                    &cmd,
+                    &layer.tex.resource,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                );
+                let (uv_scale, uv_min, uv_max) =
+                    uv_subregion_params(layer_vp, (self.layers.0, self.layers.1));
+                let u = BackdropUniform {
+                    rect: [0.0; 4],
+                    radii: [0.0; 4],
+                    texel_offset: [op, 0.0],
+                    uv_scale,
+                    uv_min,
+                    uv_max,
+                    clip_id: 0,
+                    motion_id: 0,
+                    pad0: 0,
+                    pad1: 0,
+                };
+                let u_idx = bd_cursor;
+                bd_cursor += 1;
+                unsafe {
+                    std::ptr::write(bd_ptr.add(u_idx as usize), u);
+                }
+                if let Some(&(parent_slot, _)) = lstack.last() {
+                    let parent_rtv = self
+                        .descriptors
+                        .rtv_cpu(self.layers.2[parent_slot].rtv_slot);
+                    bind_render_target(&cmd, parent_rtv, layer_vp, None);
+                } else {
+                    bind_root(&cmd, &mut cleared);
+                }
+                let pso = self.ctx.psos.try_get(P_LAYER).expect("layer pso");
+                unsafe {
+                    cmd.SetPipelineState(pso);
+                    cmd.SetGraphicsRoot32BitConstant(0, bd_srv, 6);
+                    cmd.SetGraphicsRoot32BitConstant(0, layer.srv_slot, 7);
+                    cmd.SetGraphicsRoot32BitConstant(0, u_idx, 8);
+                    cmd.DrawInstanced(3, 1, 0, 0);
+                }
             }
-            if let Some(&(parent_slot, _)) = lstack.last() {
-                let parent_rtv = self
-                    .descriptors
-                    .rtv_cpu(self.layers.2[parent_slot].rtv_slot);
-                bind_render_target(&cmd, parent_rtv, layer_vp, None);
-            } else {
+            if !cleared {
                 bind_root(&cmd, &mut cleared);
             }
-            let pso = self.ctx.psos.try_get(P_LAYER).expect("layer pso");
-            unsafe {
-                cmd.SetPipelineState(pso);
-                cmd.SetGraphicsRoot32BitConstant(0, bd_srv, 6);
-                cmd.SetGraphicsRoot32BitConstant(0, layer.srv_slot, 7);
-                cmd.SetGraphicsRoot32BitConstant(0, u_idx, 8);
-                cmd.DrawInstanced(3, 1, 0, 0);
-            }
-        }
-        if !cleared {
-            bind_root(&cmd, &mut cleared);
         }
 
-        if is_swapchain {
+        if use_resolve {
+            if scene_needs_draw {
+                transition_resource(
+                    &cmd,
+                    &scene_res,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                );
+            }
+            transition_resource(
+                &cmd,
+                &target_res,
+                D3D12_RESOURCE_STATE_PRESENT,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            );
+            bind_render_target(&cmd, target_rtv, root_vp, scissor_rect);
+            let pso = self
+                .ctx
+                .psos
+                .try_get(P_SRGB_PREMUL_RESOLVE)
+                .expect("srgb premul resolve pso");
+            unsafe {
+                cmd.SetPipelineState(pso);
+                cmd.SetGraphicsRoot32BitConstant(0, resolve_srv, 7);
+                cmd.DrawInstanced(3, 1, 0, 0);
+            }
+            transition_resource(
+                &cmd,
+                &target_res,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PRESENT,
+            );
+        } else if is_swapchain {
             transition_resource(
                 &cmd,
                 &target_res,
@@ -2217,8 +2413,15 @@ impl D3d12Renderer {
         Ok(stats)
     }
 
-    fn ensure_frame_psos(&self, packet: &FramePacket<'_>) -> Result<(), RenderError> {
+    fn ensure_frame_psos(
+        &self,
+        packet: &FramePacket<'_>,
+        use_resolve: bool,
+    ) -> Result<(), RenderError> {
         let mut mask = (1u16 << P_QUAD) | (1u16 << P_TEX);
+        if use_resolve {
+            mask |= 1u16 << P_SRGB_PREMUL_RESOLVE;
+        }
         if !packet.backdrop_blurs.is_empty() {
             mask |= (1u16 << P_KAWASE_DOWN) | (1u16 << P_BD_COMP);
         }

@@ -69,7 +69,18 @@ fn upper_tokens_and_vertical_scroll_checks_enforce_rules_and_skip_cfg_test() {
         "crates/widget/tests/integration.rs",
         "#[test]\nfn ok() { let _ = (Color::hex(0x112233), venues_popover, venues_trigger, PredictionEventDialog); }\n",
     );
-    audit::run(dir.path()).expect("cfg(test) and Horizontal scroll should pass");
+    write_file(
+        dir.path(),
+        "crates/widgets/demo_clean/Cargo.toml",
+        "[package]\nname = \"widget_demo_clean\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/widgets/demo_clean/src/lib.rs",
+        "pub fn clean_ink() { let _ = p.chart_contrast_ink; }\n",
+    );
+    audit::run(dir.path())
+        .expect("cfg(test), chart_contrast_ink ink usage, and Horizontal scroll should pass");
 
     write_file(
         dir.path(),
@@ -92,6 +103,9 @@ fn upper_tokens_and_vertical_scroll_checks_enforce_rules_and_skip_cfg_test() {
             "    let _ = ButtonTone::Secondary;\n",
             "    let _ = m.press_scale;\n",
             "    let _ = (p.control_subtle, p.border_subtle, p.border_default, p.border_glass_rim_strong);\n",
+            "    let _ = (p.border_glass_rim, p.border_glass_rim_floating);\n",
+            "    let _ = (CANVAS_FROSTED_ALPHA, p.canvas_frosted, frosted_backdrop_active, set_frosted_backdrop_active);\n",
+            "    let _ = VisualStyle::default().with_background(p.chart_contrast_ink);\n",
             "    let _ = (p.success_border, p.warning_border, p.danger_border, p.info_border);\n",
             "    let _ = (p.market_up_border, p.market_down_border);\n",
             "    area.enable_scroll(ScrollAxes::Vertical);\n",
@@ -105,7 +119,7 @@ fn upper_tokens_and_vertical_scroll_checks_enforce_rules_and_skip_cfg_test() {
         "pub fn unused() {}\n",
     );
     let err = audit::run(dir.path()).expect_err("upper tokens and vertical scroll must fail");
-    assert!(matches!(err, AuditError::Violations { violations: 23 }));
+    assert!(matches!(err, AuditError::Violations { violations: 34 }));
 }
 
 #[test]
@@ -454,7 +468,7 @@ fn ui_and_platform_no_features_svg_assets_win32_and_macos_invariants_reject_forb
     write_file(
         dir.path(),
         "crates/platform/desktop_window/src/macos/window.rs",
-        "pub fn mac_win() { let _ = (NSVisualEffectView, NSVisualEffectState::Active, CVDisplayLink); }\n",
+        "pub fn mac_win() { let _ = (NSVisualEffectView, NSVisualEffectMaterial::Sidebar, NSVisualEffectState::Active, NSAppearanceNameDarkAqua, CVDisplayLink); view.setWantsLayer(true); }\n",
     );
     let err = audit::run(dir.path()).expect_err("ui/platform/svg invariants must fail");
     assert!(matches!(err, AuditError::Violations { violations: 11 }));
@@ -1194,7 +1208,7 @@ fn win32_dcomp_invariants_require_noredirection_and_composition_and_forbid_gdi_b
     write_file(
         dir.path(),
         "crates/platform/desktop_window/src/windows/composition.rs",
-        "pub fn compose() { let _ = (CreateHostBackdropBrush, CLSID_D2D1GaussianBlur); }\n",
+        "pub fn compose() { let _ = (CreateHostBackdropBrush, CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation, CLSID_D2D1ColorMatrix, CLSID_D2D1Blend, D2D1_BLEND_MODE_DARKEN); }\n",
     );
     write_file(
         dir.path(),
@@ -1219,7 +1233,7 @@ fn win32_dcomp_invariants_require_noredirection_and_composition_and_forbid_gdi_b
         "pub fn bad_dc() { let _ = (WS_EX_NOREDIRECTIONBITMAP, IDCompositionRectangleClip, SetClip); }\n",
     );
     let err = audit::run(dir.path()).expect_err("win32-dcomp-invariants violations must fail");
-    assert!(matches!(err, AuditError::Violations { violations: 10 }));
+    assert!(matches!(err, AuditError::Violations { violations: 14 }));
 }
 
 #[test]
@@ -1228,7 +1242,12 @@ fn frosted_backdrop_invariants_forbid_ambient_symbols_and_enforce_platform_and_t
     write_file(
         dir.path(),
         "crates/platform/desktop_window/src/macos/window.rs",
-        "pub fn mac() { let _ = (NSVisualEffectView, NSVisualEffectState::Active); }\n",
+        "pub fn mac() { let _ = (NSVisualEffectView, NSVisualEffectMaterial::Sidebar, NSVisualEffectState::Active, NSAppearanceNameDarkAqua); view.setWantsLayer(true); }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_render/src/macos/presenter.rs",
+        "pub fn pres() { let _ = (MTLPixelFormat::RGBA16Float, kCGColorSpaceLinearSRGB); l.setWantsExtendedDynamicRangeContent(false); }\n",
     );
     write_file(
         dir.path(),
@@ -1239,38 +1258,48 @@ fn frosted_backdrop_invariants_forbid_ambient_symbols_and_enforce_platform_and_t
         dir.path(),
         "crates/ui/src/theme.rs",
         concat!(
-            "pub enum SurfaceRole { Canvas = 0, GlassPanel = 1 }\n",
-            "fn build_surfaces(p: &TerminalPalette, r: &RadiusTokens) -> [Arc<VisualStyle>; 2] {\n",
+            "pub enum SurfaceRole { Canvas = 0, GlassPanel = 1, SectionCard = 2, InputWell = 3, Control = 4, FlatRow = 5, ChromeWell = 6 }\n",
+            "fn build_surfaces(p: &TerminalPalette, r: &RadiusTokens) -> [Arc<VisualStyle>; 7] {\n",
             "    [\n",
             "        Arc::new(VisualStyle::default()),\n",
-            "        Arc::new(VisualStyle::default().with_background(p.glass_panel).with_radius(r.base)),\n",
+            "        Arc::new(VisualStyle::default().with_background(p.glass_panel).with_radius(r.base).with_border(px(1.0), p.border_glass_rim)),\n",
+            "        Arc::new(VisualStyle::default().with_background(p.section_card).with_radius(r.base)),\n",
+            "        Arc::new(VisualStyle::default().with_background(p.input_well).with_radius(r.base)),\n",
+            "        Arc::new(VisualStyle::default().with_background(p.control).with_radius(r.base)),\n",
+            "        Arc::new(VisualStyle::default().with_radius(r.base)),\n",
+            "        Arc::new(VisualStyle::default().with_background(p.chrome_well).with_radius(r.base).with_border(px(1.0), p.border_glass_rim)),\n",
             "    ]\n",
             "}\n",
             "fn build_overlay_surfaces(p: &TerminalPalette, r: &RadiusTokens) -> [Arc<VisualStyle>; 1] {\n",
-            "    [Arc::new(VisualStyle::default().with_backdrop_blur(px(32.0)).with_background(p.glass_floating))]\n",
+            "    [Arc::new(VisualStyle::default().with_backdrop_blur(px(32.0)).with_background(p.glass_floating).with_border(px(1.0), p.border_glass_rim_floating))]\n",
             "}\n",
             "#[cfg(test)]\n",
             "fn test_only_legacy() {\n",
-            "    let _ = (CircadianTokens, PANEL_BACKDROP_BLUR_PX, P_AMBIENT, circadian_backdrop);\n",
+            "    let _ = (CircadianTokens, PANEL_BACKDROP_BLUR_PX, P_AMBIENT, circadian_backdrop, CANVAS_FROSTED_ALPHA, canvas_frosted);\n",
             "}\n",
         ),
     );
     write_file(
         dir.path(),
         "crates/ui/src/theme_tests.rs",
-        "pub fn test_helper() { let _ = (CircadianPreset, AmbientCache, set_canvas_backdrop); }\n",
+        "pub fn test_helper() { let _ = (CircadianPreset, AmbientCache, set_canvas_backdrop, frosted_backdrop_active); }\n",
     );
     write_file(
         dir.path(),
         "crates/ui/tests/integration.rs",
-        "#[test]\nfn integration() { let _ = (CircadianBackdropController, GpuAmbientBackdrop, canvas_ambient); }\n",
+        "#[test]\nfn integration() { let _ = (CircadianBackdropController, GpuAmbientBackdrop, canvas_ambient, set_frosted_backdrop_active); }\n",
     );
     audit::run(dir.path()).expect("clean frosted backdrop setup and test-only symbols pass");
 
     write_file(
         dir.path(),
         "crates/platform/desktop_window/src/macos/window.rs",
-        "pub fn mac_missing() {}\n",
+        "pub fn mac_missing() { let _ = (NSVisualEffectMaterial::UnderWindowBackground, NSAppearanceNameVibrantDark); }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_render/src/macos/presenter.rs",
+        "pub fn pres_missing() {}\n",
     );
     write_file(
         dir.path(),
@@ -1281,11 +1310,13 @@ fn frosted_backdrop_invariants_forbid_ambient_symbols_and_enforce_platform_and_t
         dir.path(),
         "crates/ui/src/theme.rs",
         concat!(
-            "pub enum SurfaceRole { Canvas = 0, GlassPanel = 1 }\n",
-            "fn build_surfaces(p: &TerminalPalette, r: &RadiusTokens) -> [Arc<VisualStyle>; 2] {\n",
+            "pub enum SurfaceRole { Canvas = 0, GlassPanel = 1, SectionCard = 2, FlatRow = 5 }\n",
+            "fn build_surfaces(p: &TerminalPalette, r: &RadiusTokens) -> [Arc<VisualStyle>; 4] {\n",
             "    [\n",
             "        Arc::new(VisualStyle::default()),\n",
             "        Arc::new(VisualStyle::default().with_background(p.glass_panel).with_backdrop_blur(px(20.0))),\n",
+            "        Arc::new(VisualStyle::default().with_background(p.section_card).with_border(px(1.0), p.divider)),\n",
+            "        Arc::new(VisualStyle::default().with_radius(r.base).with_border(px(1.0), p.divider)),\n",
             "    ]\n",
             "}\n",
             "pub fn legacy_a() {\n",
@@ -1293,9 +1324,10 @@ fn frosted_backdrop_invariants_forbid_ambient_symbols_and_enforce_platform_and_t
             "    let _ = (CanvasBackdrop, CircadianBackdropController, PANEL_BACKDROP_BLUR_PX, FROST_EDGE_HEIGHT_PX);\n",
             "    let _ = (BACKDROP_QUANTIZE_SECS, GpuAmbientBackdrop, P_AMBIENT, AmbientCache);\n",
             "    let _ = (circadian_backdrop, set_canvas_backdrop, ambient_backdrop, canvas_ambient);\n",
+            "    let _ = (CANVAS_FROSTED_ALPHA, canvas_frosted, frosted_backdrop_active, set_frosted_backdrop_active);\n",
             "}\n",
         ),
     );
     let err = audit::run(dir.path()).expect_err("frosted-backdrop-invariants violations must fail");
-    assert!(matches!(err, AuditError::Violations { violations: 20 }));
+    assert!(matches!(err, AuditError::Violations { violations: 34 }));
 }

@@ -3,7 +3,7 @@ use accesskit::ActionRequest;
 use crate::{
     app::Window,
     error::{EngineError, PlatformError},
-    event::{EditorImeSnapshot, InputKind},
+    event::{CanvasBackdropMode, EditorImeSnapshot, InputKind},
     math::{LogicalSize, ScaleFactor},
     runtime::types::Dispatcher,
     style::Cursor,
@@ -35,8 +35,8 @@ pub(crate) trait PlatformHost {
     fn is_minimized(&self) -> bool;
     fn close_requested(&self) -> bool;
     fn uses_macos_chrome(&self) -> bool;
-    fn backdrop_blur_available(&self) -> bool {
-        false
+    fn canvas_backdrop_mode(&self) -> CanvasBackdropMode {
+        CanvasBackdropMode::Opaque
     }
     fn macos_traffic_light_inset(&self) -> f32 {
         0.0

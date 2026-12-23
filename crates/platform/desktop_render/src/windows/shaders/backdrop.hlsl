@@ -143,3 +143,14 @@ DualSrcOut fs_backdrop_composite(CompositeOut input) {
     out_c.color1 = float4(0.0, 0.0, 0.0, mask);
     return out_c;
 }
+
+float4 fs_srgb_premul_resolve(FullscreenOut input) : SV_Target0 {
+    Texture2D<float4> src_tex = ResourceDescriptorHeap[tex_idx];
+    float4 p = src_tex.Load(int3(int2(input.pos.xy), 0));
+    float a = saturate(p.a);
+    if (a <= 0.0001) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    float3 straight_lin = saturate(p.rgb / a);
+    return float4(linear_to_srgb(straight_lin) * a, a);
+}

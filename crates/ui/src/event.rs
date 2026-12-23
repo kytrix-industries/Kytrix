@@ -12,6 +12,7 @@ pub type ImeClause = platform_desktop_window::types::ImeClause;
 pub type ImePreedit = platform_desktop_window::types::ImePreedit;
 pub type ImeEvent = platform_desktop_window::types::ImeEvent;
 pub type Appearance = platform_desktop_window::types::Appearance;
+pub type CanvasBackdropMode = platform_desktop_window::types::CanvasBackdropMode;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ScrollDelta {
@@ -67,7 +68,7 @@ pub enum InputKind {
         focused: bool,
     },
     AppearanceChanged(Appearance),
-    BackdropBlurAvailabilityChanged(bool),
+    CanvasBackdropModeChanged(CanvasBackdropMode),
     CloseRequested,
 }
 

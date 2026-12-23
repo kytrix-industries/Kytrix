@@ -3,6 +3,7 @@ use std::sync::Arc;
 use ui::{
     app::App,
     color::Color,
+    event::CanvasBackdropMode,
     kit::{
         context::UiContext,
         format::{format_compact_volume, format_percent, format_price, format_signed_delta},
@@ -11,7 +12,7 @@ use ui::{
     reactive::ReactiveRuntime,
     style::{FontFamilyRole, VisualStyle},
     theme::{
-        CANVAS_FROSTED_ALPHA, ControlSize, FLOATING_BACKDROP_BLUR_PX, IconSize,
+        CANVAS_RAW_BLUR_ALPHA, ControlSize, FLOATING_BACKDROP_BLUR_PX, IconSize,
         MODAL_BACKDROP_BLUR_PX, MarketColorScheme, SurfaceRole, TextRole, Theme, ThemeConfig,
         ThemeSignal, blend_over, relative_luminance, wcag_contrast_ratio,
     },
@@ -77,10 +78,24 @@ fn theme_surface_roles_radii_chrome_and_frosted_palettes() {
     assert_eq!(p.sentiment_scale.len(), 5);
     assert_eq!(p.severity_scale.len(), 4);
 
-    assert_eq!(CANVAS_FROSTED_ALPHA, 0.64);
-    assert_eq!(p.canvas_frosted, Color::rgba8(22, 22, 26, 163));
-    assert_eq!(theme.resolved_canvas_color(true), p.canvas_frosted);
-    assert_eq!(theme.resolved_canvas_color(false), p.canvas);
+    assert_eq!(CANVAS_RAW_BLUR_ALPHA, 0.84);
+    assert_eq!(p.canvas, Color::hex(0x141418));
+    assert_eq!(
+        p.canvas_raw_blur,
+        Color::rgb8(20, 20, 24).with_opacity(CANVAS_RAW_BLUR_ALPHA)
+    );
+    assert_eq!(
+        theme.resolved_canvas_color(CanvasBackdropMode::Opaque),
+        p.canvas
+    );
+    assert_eq!(
+        theme.resolved_canvas_color(CanvasBackdropMode::RawBlur),
+        p.canvas_raw_blur
+    );
+    assert_eq!(
+        theme.resolved_canvas_color(CanvasBackdropMode::PreTintedMaterial),
+        Color::TRANSPARENT
+    );
     assert_eq!(
         theme.surface_visual(SurfaceRole::Canvas),
         VisualStyle::default()
@@ -89,7 +104,17 @@ fn theme_surface_roles_radii_chrome_and_frosted_palettes() {
     assert_eq!(panel_vis.backdrop_blur.0, 0.0);
     assert_eq!(panel_vis.background, p.glass_panel);
     assert_eq!(panel_vis.corner_radius, CornerRadii::all(theme.radius.base));
-    assert_eq!(panel_vis.border.width.0, 0.0);
+    assert_eq!(panel_vis.border.width.0, 1.0);
+    assert_eq!(panel_vis.border.color, p.border_glass_rim);
+    let chrome_vis = theme.surface_visual(SurfaceRole::ChromeWell);
+    assert_eq!(chrome_vis.backdrop_blur.0, 0.0);
+    assert_eq!(chrome_vis.background, p.chrome_well);
+    assert_eq!(
+        chrome_vis.corner_radius,
+        CornerRadii::all(theme.radius.base)
+    );
+    assert_eq!(chrome_vis.border.width.0, 1.0);
+    assert_eq!(chrome_vis.border.color, p.border_glass_rim);
     assert_eq!(
         theme
             .surface_visual(SurfaceRole::SectionCard)
@@ -106,12 +131,17 @@ fn theme_surface_roles_radii_chrome_and_frosted_palettes() {
         theme.surface_visual(SurfaceRole::Control).border.width.0,
         0.0
     );
+    assert_eq!(
+        theme.surface_visual(SurfaceRole::FlatRow).border.width.0,
+        0.0
+    );
     assert_eq!(FLOATING_BACKDROP_BLUR_PX, 32.0);
     assert_eq!(MODAL_BACKDROP_BLUR_PX, 36.0);
-    assert_eq!(
-        theme.tooltip_style().backdrop_blur.0,
-        FLOATING_BACKDROP_BLUR_PX
-    );
+    let tip = theme.tooltip_style();
+    assert_eq!(tip.backdrop_blur.0, FLOATING_BACKDROP_BLUR_PX);
+    assert_eq!(tip.border_color, p.border_glass_rim_floating);
+    assert!(p.chart_canvas.alpha() < 0.30 && p.chart_canvas.alpha() > 0.20);
+    assert_eq!(p.chart_contrast_ink, Color::hex(0x101216));
     assert_eq!(
         theme
             .surface_visual(SurfaceRole::SectionCard)
@@ -288,4 +318,169 @@ fn kit_formatters_and_color_math_edge_cases() {
     assert_eq!(r.size, LogicalSize::new(px(30.0), px(40.0)));
     let _ = LogicalEdges::all(px(4.0));
     let _ = CornerRadii::all(px(8.0));
+}
+
+fn srgb_encode_channel(lin: f32) -> f32 {
+    let c = lin.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn srgb_over(fg: Color, bg: Color) -> Color {
+    let f = fg.to_srgb_u8();
+    let b = bg.to_srgb_u8();
+    let a = fg.alpha().clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    Color::srgb(
+        (f32::from(f[0]) / 255.0) * a + (f32::from(b[0]) / 255.0) * inv,
+        (f32::from(f[1]) / 255.0) * a + (f32::from(b[1]) / 255.0) * inv,
+        (f32::from(f[2]) / 255.0) * a + (f32::from(b[2]) / 255.0) * inv,
+        1.0,
+    )
+}
+
+fn apca_lc_dark_bg(text: Color, bg: Color) -> f32 {
+    let yt = relative_luminance(text);
+    let yb = relative_luminance(bg);
+    let y_txt = if yt < 0.022 {
+        yt + (0.022 - yt).powf(1.414)
+    } else {
+        yt
+    };
+    let y_bg = if yb < 0.022 {
+        yb + (0.022 - yb).powf(1.414)
+    } else {
+        yb
+    };
+    let sapc = (y_bg.powf(0.65) - y_txt.powf(0.62)) * 1.14;
+    if sapc.abs() < 0.1 {
+        0.0
+    } else {
+        (sapc + 0.027) * 100.0
+    }
+}
+
+#[test]
+fn glass_native_dual_bound_contrast_and_premul_invariants() {
+    let theme = Theme::dark();
+    let p = &theme.palette;
+
+    let compressed_white = Color::hex(0x323238);
+    let compressed_black = Color::hex(0x141418);
+    let raw_blur_white = srgb_over(p.canvas_raw_blur, Color::WHITE);
+    let opaque_canvas = p.canvas;
+
+    let backdrops = [
+        ("compressed_white", compressed_white, 3.90_f32, 55.0_f32),
+        ("compressed_black", compressed_black, 5.50_f32, 57.5_f32),
+        ("raw_blur_white", raw_blur_white, 3.50_f32, 52.0_f32),
+        ("opaque_canvas", opaque_canvas, 5.50_f32, 57.5_f32),
+    ];
+
+    for (name, bg, min_canvas_muted, min_sec_apca) in backdrops {
+        let eff_cw = blend_over(p.chrome_well, bg);
+        let eff_gp = blend_over(p.glass_panel, bg);
+        let eff_iw = blend_over(p.input_well, eff_gp);
+        let eff_cc = blend_over(p.chart_canvas, eff_gp);
+        let eff_float = blend_over(p.glass_floating, bg);
+        let eff_modal = blend_over(p.glass_modal, bg);
+
+        for (surf_name, surf) in [
+            ("canvas", bg),
+            ("chrome_well", eff_cw),
+            ("glass_panel", eff_gp),
+            ("input_well", eff_iw),
+            ("chart_canvas", eff_cc),
+            ("glass_floating", eff_float),
+            ("glass_modal", eff_modal),
+        ] {
+            assert!(
+                wcag_contrast_ratio(p.text_primary, surf) >= 10.0,
+                "{name}/{surf_name} text_primary WCAG < 10.0"
+            );
+            assert!(
+                apca_lc_dark_bg(p.text_primary, surf).abs() >= 85.0,
+                "{name}/{surf_name} text_primary APCA |Lc| < 85"
+            );
+            assert!(
+                wcag_contrast_ratio(p.text_secondary, surf) >= 5.5,
+                "{name}/{surf_name} text_secondary WCAG < 5.5"
+            );
+            assert!(
+                apca_lc_dark_bg(p.text_secondary, surf).abs() >= min_sec_apca,
+                "{name}/{surf_name} text_secondary APCA |Lc| < {min_sec_apca}"
+            );
+        }
+
+        assert!(
+            wcag_contrast_ratio(p.text_muted, bg) >= min_canvas_muted,
+            "{name}/canvas text_muted below floor"
+        );
+        assert!(
+            wcag_contrast_ratio(p.text_muted, eff_cw) >= 4.0,
+            "{name}/chrome_well text_muted WCAG < 4.0"
+        );
+        assert!(
+            wcag_contrast_ratio(p.text_muted, eff_gp) >= 4.4,
+            "{name}/glass_panel text_muted WCAG < 4.4"
+        );
+        assert!(
+            wcag_contrast_ratio(p.text_muted, eff_cc) >= 4.7,
+            "{name}/chart_canvas text_muted WCAG < 4.7"
+        );
+
+        for (badge_name, fg, soft) in [
+            ("success", p.success, p.success_soft),
+            ("warning", p.warning, p.warning_soft),
+            ("danger", p.danger, p.danger_soft),
+            ("info", p.info, p.info_soft),
+        ] {
+            let badge_bg = blend_over(soft, eff_gp);
+            assert!(
+                wcag_contrast_ratio(fg, eff_gp) >= 5.5,
+                "{name}/{badge_name} on glass_panel WCAG < 5.5"
+            );
+            assert!(
+                wcag_contrast_ratio(fg, badge_bg) >= 4.5,
+                "{name}/{badge_name} soft badge WCAG < 4.5"
+            );
+        }
+    }
+
+    for (label, c) in [
+        ("chrome_well", p.chrome_well),
+        ("chrome_well_hover", p.chrome_well_hover),
+        ("glass_panel", p.glass_panel),
+        ("glass_floating", p.glass_floating),
+        ("glass_modal", p.glass_modal),
+        ("canvas_raw_blur", p.canvas_raw_blur),
+    ] {
+        let pm = c.to_premul_linear();
+        let a = pm[3];
+        for (ch, &lin) in pm.iter().enumerate().take(3) {
+            let srgb_val = srgb_encode_channel(lin);
+            assert!(
+                srgb_val <= a + 1e-4,
+                "{label} channel {ch} violates premul-sRGB invariant: {srgb_val} > {a}"
+            );
+        }
+    }
+
+    let raw_pm = p.canvas_raw_blur.to_premul_linear();
+    for step in 0..=100u32 {
+        let cov = step as f32 / 100.0;
+        let inv = 1.0 - cov;
+        let a_out = cov + raw_pm[3] * inv;
+        for (ch, &lin) in raw_pm.iter().enumerate().take(3) {
+            let c_lin = cov + lin * inv;
+            let srgb_val = srgb_encode_channel(c_lin);
+            assert!(
+                srgb_val <= a_out + 1e-4,
+                "RawBlur white AA cov={cov} ch={ch} violates sRGB<=A: {srgb_val} > {a_out}"
+            );
+        }
+    }
 }

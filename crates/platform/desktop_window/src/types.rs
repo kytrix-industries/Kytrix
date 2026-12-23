@@ -253,6 +253,33 @@ pub_enum! {
     Appearance { Light, Dark }
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CanvasBackdropMode {
+    #[default]
+    Opaque = 0,
+    RawBlur = 1,
+    PreTintedMaterial = 2,
+}
+
+impl CanvasBackdropMode {
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::RawBlur,
+            2 => Self::PreTintedMaterial,
+            _ => Self::Opaque,
+        }
+    }
+
+    pub const fn is_translucent(self) -> bool {
+        !matches!(self, Self::Opaque)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ScrollDelta {
     Pixels(PointF),
@@ -344,7 +371,7 @@ pub enum WindowEvent {
         focused: bool,
     },
     AppearanceChanged(Appearance),
-    BackdropBlurAvailabilityChanged(bool),
+    CanvasBackdropModeChanged(CanvasBackdropMode),
     CloseRequested,
 }
 
@@ -373,6 +400,7 @@ pub struct MacOsSurfaceHandle {
     pub display_link_attached: Arc<AtomicBool>,
     pub take_drawable: RawDrawableTakeFn,
     pub frosted_backdrop: bool,
+    pub initial_backdrop_mode: CanvasBackdropMode,
 }
 
 #[derive(Clone, Copy, Debug)]

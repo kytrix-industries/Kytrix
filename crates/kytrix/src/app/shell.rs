@@ -646,7 +646,7 @@ impl ShellApp {
                     .cancel_active_drag(window, reactive, &self.host);
                 self.last_cursor = ui::style::Cursor::Default;
             }
-            InputKind::BackdropBlurAvailabilityChanged(_) => {
+            InputKind::CanvasBackdropModeChanged(_) => {
                 let theme = self.host.current_theme(reactive);
                 window.apply_canvas_theme(&theme);
             }

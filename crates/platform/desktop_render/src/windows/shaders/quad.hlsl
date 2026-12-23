@@ -33,7 +33,7 @@ QuadVsOut vs_quad(uint vi : SV_VertexID, uint sv_ii : SV_InstanceID) {
     EffectQuad q = quads[ii];
     MotionSlot m = load_motion(q.motion_id);
     float4 rect = (m.params.w > 0.5) ? m.rect_override : q.rect;
-    float pad = (q.flags == 0u)
+    float pad = (q.flags == 0u || q.shadow_color.a <= 0.0001)
         ? 1.0
         : max(
             2.0,
@@ -86,7 +86,8 @@ float4 fs_quad(QuadVsOut input) : SV_Target0 {
     if (clip_cov <= 0.0001) {
         discard;
     }
-    float outer_cov = saturate(0.5 - sd_rounded_rect(input.local_pos, half_sz, q.radii));
+    float d_outer = sd_rounded_rect(input.local_pos, half_sz, q.radii);
+    float outer_cov = saturate(0.5 - d_outer);
     if (q.flags == 0u) {
         float4 col = (m.params.y > 0.5) ? m.color_override : q.fill_a;
         float4 res = col * (outer_cov * clip_cov * m.params.x);
@@ -130,18 +131,24 @@ float4 fs_quad(QuadVsOut input) : SV_Target0 {
             fill_col = lerp(q.fill_a, q.fill_b, rt * rt * (3.0 - 2.0 * rt));
         }
         if (q.border_width > 0.0 && (q.border_color.a > 0.0001 || m.params.z > 0.5)) {
-            float ic = saturate(
-                0.5 - sd_rounded_rect(
-                    input.local_pos,
-                    max(half_sz - float2(q.border_width, q.border_width), float2(0.0, 0.0)),
-                    max(q.radii - float4(q.border_width, q.border_width, q.border_width, q.border_width), float4(0.0, 0.0, 0.0, 0.0))
-                )
-            );
-            float bc = max(outer_cov - ic, 0.0);
-            float4 bcol = (m.params.z > 0.5) ? m.border_override : q.border_color;
-            float4 surf = fill_col * ic + over_premul(bcol, fill_col) * bc;
-            if (surf.a > 0.0001) {
-                accum = over_premul(surf, accum);
+            if (d_outer < -(q.border_width + 1.0)) {
+                if (fill_col.a > 0.0001) {
+                    accum = over_premul(fill_col, accum);
+                }
+            } else {
+                float ic = saturate(
+                    0.5 - sd_rounded_rect(
+                        input.local_pos,
+                        max(half_sz - float2(q.border_width, q.border_width), float2(0.0, 0.0)),
+                        max(q.radii - float4(q.border_width, q.border_width, q.border_width, q.border_width), float4(0.0, 0.0, 0.0, 0.0))
+                    )
+                );
+                float bc = max(outer_cov - ic, 0.0);
+                float4 bcol = (m.params.z > 0.5) ? m.border_override : q.border_color;
+                float4 surf = fill_col * ic + over_premul(bcol, fill_col) * bc;
+                if (surf.a > 0.0001) {
+                    accum = over_premul(surf, accum);
+                }
             }
         } else if (fill_col.a > 0.0001) {
             accum = over_premul(fill_col * outer_cov, accum);

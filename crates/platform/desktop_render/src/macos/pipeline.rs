@@ -34,7 +34,7 @@ pub(crate) const PSO_COUNT: usize = 8;
 pub(crate) const TIER_A_PSOS: [usize; 4] = [P_QUAD, P_TEX, P_KAWASE_DOWN, P_BD_COMP];
 pub(crate) const TIER_B_PSOS: [usize; 4] = [P_CHART, P_CHART_GLOW, P_LAYER, P_BRAND_LOADER];
 
-const PSO_CACHE_VERSION: u32 = 2;
+const PSO_CACHE_VERSION: u32 = 3;
 
 const COMMON_METAL: &str = include_str!("shaders/common.metal");
 const QUAD_METAL: &str = include_str!("shaders/quad.metal");
@@ -420,7 +420,7 @@ pub(crate) fn build_pipeline_descriptor(
         desc.setVertexDescriptor(Some(&vd));
     }
     let ca = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
-    ca.setPixelFormat(MTLPixelFormat::BGRA8Unorm_sRGB);
+    ca.setPixelFormat(MTLPixelFormat::RGBA16Float);
     ca.setWriteMask(MTLColorWriteMask::All);
     match blend {
         BlendKind::Opaque => {

@@ -9,18 +9,26 @@ use windows::{
     },
     System::DispatcherQueueController,
     UI::Composition::{
-        CompositionBitmapInterpolationMode, CompositionBrush, CompositionEffectSourceParameter,
-        CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual,
-        Desktop::DesktopWindowTarget, SpriteVisual, Visual,
+        CompositionBackdropBrush, CompositionBitmapInterpolationMode, CompositionBrush,
+        CompositionEffectBrush, CompositionEffectSourceParameter, CompositionStretch,
+        CompositionSurfaceBrush, Compositor, ContainerVisual, Desktop::DesktopWindowTarget,
+        SpriteVisual, Visual,
     },
     Win32::{
         Foundation::{E_INVALIDARG, HWND, RPC_E_CHANGED_MODE},
         Graphics::{
             Direct2D::{
-                CLSID_D2D1GaussianBlur,
-                Common::{D2D1_BORDER_MODE_HARD, D2D1_BORDER_MODE_SOFT},
-                D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
-                D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
+                CLSID_D2D1Blend, CLSID_D2D1ColorMatrix, CLSID_D2D1Flood, CLSID_D2D1GaussianBlur,
+                CLSID_D2D1Saturation,
+                Common::{
+                    D2D1_BLEND_MODE_DARKEN, D2D1_BORDER_MODE_HARD,
+                    D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED,
+                },
+                D2D1_BLEND_PROP_MODE, D2D1_COLORMATRIX_PROP_ALPHA_MODE,
+                D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT, D2D1_COLORMATRIX_PROP_COLOR_MATRIX,
+                D2D1_FLOOD_PROP_COLOR, D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED,
+                D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
+                D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_SATURATION_PROP_SATURATION,
             },
             Dwm::DwmIsCompositionEnabled,
         },
@@ -31,9 +39,10 @@ use windows::{
                 CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
                 DispatcherQueueOptions,
                 Graphics::Direct2D::{
-                    GRAPHICS_EFFECT_PROPERTY_MAPPING, GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
-                    IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl,
-                    IGraphicsEffectD2D1Interop_Vtbl,
+                    GRAPHICS_EFFECT_PROPERTY_MAPPING,
+                    GRAPHICS_EFFECT_PROPERTY_MAPPING_COLORMATRIX_ALPHA_MODE,
+                    GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT, IGraphicsEffectD2D1Interop,
+                    IGraphicsEffectD2D1Interop_Impl, IGraphicsEffectD2D1Interop_Vtbl,
                 },
                 RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize,
             },
@@ -48,8 +57,11 @@ use windows::{
 };
 
 use super::window::to_wide;
+use crate::types::CanvasBackdropMode;
 
-pub const FROSTED_BLUR_STD_DEV: f32 = 28.0;
+pub const FROSTED_BLUR_STD_DEV: f32 = 30.0;
+pub const FROSTED_SATURATION: f32 = 1.38;
+pub const DEFAULT_SDR_WHITE_LEVEL: u32 = 1000;
 
 pub fn resolve_win32_frosted_availability(
     is_remote_session: bool,
@@ -57,6 +69,18 @@ pub fn resolve_win32_frosted_availability(
     transparency_enabled: bool,
 ) -> bool {
     !is_remote_session && dwm_enabled && transparency_enabled
+}
+
+pub const fn resolve_win32_backdrop_mode(
+    requested: bool,
+    composition_active: bool,
+    transparency_enabled: bool,
+) -> CanvasBackdropMode {
+    if requested && composition_active && transparency_enabled {
+        CanvasBackdropMode::PreTintedMaterial
+    } else {
+        CanvasBackdropMode::Opaque
+    }
 }
 
 pub(crate) fn resolve_enable_transparency_reg(reg_ok: bool, dword: u32) -> bool {
@@ -90,41 +114,155 @@ pub fn is_win32_frosted_blur_available() -> bool {
     resolve_win32_frosted_availability(is_remote, dwm_enabled, transparency)
 }
 
-pub(crate) struct D2D1GaussianBlurEffect {
-    name: Mutex<HSTRING>,
-    blur_amount: f32,
-    border_mode: u32,
-    source: IGraphicsEffectSource,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayColorProfile {
+    pub advanced_color_enabled: bool,
+    pub sdr_white_level: u32,
 }
 
-impl D2D1GaussianBlurEffect {
-    pub(crate) fn new(blur_amount: f32) -> windows::core::Result<Self> {
-        let valid_blur = if blur_amount.is_finite() && blur_amount > 0.0 {
-            blur_amount
-        } else {
-            FROSTED_BLUR_STD_DEV
-        };
-        let param = CompositionEffectSourceParameter::Create(&HSTRING::from("Backdrop"))?;
-        let source: IGraphicsEffectSource = param.cast()?;
-        let border_mode = if D2D1_BORDER_MODE_HARD.0 >= 0 {
-            D2D1_BORDER_MODE_HARD.0 as u32
-        } else {
-            D2D1_BORDER_MODE_SOFT.0 as u32
-        };
-        Ok(Self {
-            name: Mutex::new(HSTRING::from("FrostedBlur")),
-            blur_amount: valid_blur,
-            border_mode,
-            source,
-        })
+impl Default for DisplayColorProfile {
+    fn default() -> Self {
+        Self {
+            advanced_color_enabled: false,
+            sdr_white_level: DEFAULT_SDR_WHITE_LEVEL,
+        }
+    }
+}
+
+impl DisplayColorProfile {
+    pub const fn from_raw(raw: Option<(bool, u32)>) -> Self {
+        match raw {
+            Some((advanced_color_enabled, level)) => Self {
+                advanced_color_enabled,
+                sdr_white_level: if level > 0 {
+                    level
+                } else {
+                    DEFAULT_SDR_WHITE_LEVEL
+                },
+            },
+            None => Self {
+                advanced_color_enabled: false,
+                sdr_white_level: DEFAULT_SDR_WHITE_LEVEL,
+            },
+        }
     }
 
-    pub(crate) const fn into_outer(self) -> D2D1GaussianBlurEffectImpl {
-        D2D1GaussianBlurEffectImpl {
-            identity: &D2D1GaussianBlurEffectImpl::VTABLE_IDENTITY,
-            interface0: &D2D1GaussianBlurEffectImpl::VTABLE_EFFECT,
-            interface1: &D2D1GaussianBlurEffectImpl::VTABLE_SOURCE,
-            interface2: &D2D1GaussianBlurEffectImpl::VTABLE_INTEROP,
+    pub fn sdr_white_multiplier(self) -> f32 {
+        if self.sdr_white_level == 0 {
+            1.0
+        } else {
+            (self.sdr_white_level as f32 / 1000.0).clamp(0.5, 12.5)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DarkGlassEffectParams {
+    pub blur_std_dev: f32,
+    pub saturation: f32,
+    pub matrix_5x4: [f32; 20],
+    pub clamp_output: bool,
+    pub ceiling_rgba: [f32; 4],
+}
+
+pub(crate) fn sanitize_positive_f32(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        fallback
+    }
+}
+
+pub fn compute_dark_glass_params(profile: DisplayColorProfile) -> DarkGlassEffectParams {
+    let (scale, offset, clamp_output, ceiling_rgba) = if profile.advanced_color_enabled {
+        let m = profile.sdr_white_multiplier();
+        (
+            0.02466f32,
+            [0.00605 * m, 0.00605 * m, 0.00802 * m],
+            false,
+            [0.03190 * m, 0.03190 * m, 0.03955 * m, 1.0],
+        )
+    } else {
+        (
+            0.12f32,
+            [18.0 / 255.0, 18.0 / 255.0, 22.0 / 255.0],
+            true,
+            [50.0 / 255.0, 50.0 / 255.0, 56.0 / 255.0, 1.0],
+        )
+    };
+    let matrix_5x4 = [
+        scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, 0.0,
+        offset[0], offset[1], offset[2], 1.0,
+    ];
+    DarkGlassEffectParams {
+        blur_std_dev: FROSTED_BLUR_STD_DEV,
+        saturation: FROSTED_SATURATION,
+        matrix_5x4,
+        clamp_output,
+        ceiling_rgba,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum D2D1PropValue {
+    Single(f32),
+    UInt32(u32),
+    Bool(bool),
+    SingleArray(Vec<f32>),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct D2D1EffectProp {
+    name: &'static str,
+    d2d_index: u32,
+    mapping: GRAPHICS_EFFECT_PROPERTY_MAPPING,
+    value: D2D1PropValue,
+}
+
+impl D2D1EffectProp {
+    pub(crate) const fn new(
+        name: &'static str,
+        d2d_index: u32,
+        mapping: GRAPHICS_EFFECT_PROPERTY_MAPPING,
+        value: D2D1PropValue,
+    ) -> Self {
+        Self {
+            name,
+            d2d_index,
+            mapping,
+            value,
+        }
+    }
+}
+
+pub(crate) struct D2D1EffectNode {
+    name: Mutex<HSTRING>,
+    effect_id: GUID,
+    props: Vec<D2D1EffectProp>,
+    sources: Vec<IGraphicsEffectSource>,
+}
+
+impl D2D1EffectNode {
+    pub(crate) fn new(
+        name: &str,
+        effect_id: GUID,
+        props: Vec<D2D1EffectProp>,
+        sources: Vec<IGraphicsEffectSource>,
+    ) -> Self {
+        Self {
+            name: Mutex::new(HSTRING::from(name)),
+            effect_id,
+            props,
+            sources,
+        }
+    }
+
+    pub(crate) const fn into_outer(self) -> D2D1EffectNodeImpl {
+        D2D1EffectNodeImpl {
+            identity: &D2D1EffectNodeImpl::VTABLE_IDENTITY,
+            interface0: &D2D1EffectNodeImpl::VTABLE_EFFECT,
+            interface1: &D2D1EffectNodeImpl::VTABLE_SOURCE,
+            interface2: &D2D1EffectNodeImpl::VTABLE_INTEROP,
             this: self,
             count: WeakRefCount::new(),
         }
@@ -132,17 +270,17 @@ impl D2D1GaussianBlurEffect {
 }
 
 #[repr(C)]
-pub(crate) struct D2D1GaussianBlurEffectImpl {
+pub(crate) struct D2D1EffectNodeImpl {
     identity: &'static IInspectable_Vtbl,
     interface0: &'static IGraphicsEffect_Vtbl,
     interface1: &'static IGraphicsEffectSource_Vtbl,
     interface2: &'static IGraphicsEffectD2D1Interop_Vtbl,
-    this: D2D1GaussianBlurEffect,
+    this: D2D1EffectNode,
     count: WeakRefCount,
 }
 
-impl Deref for D2D1GaussianBlurEffectImpl {
-    type Target = D2D1GaussianBlurEffect;
+impl Deref for D2D1EffectNodeImpl {
+    type Target = D2D1EffectNode;
 
     #[inline(always)]
     fn deref(&self) -> &Self::Target {
@@ -150,7 +288,7 @@ impl Deref for D2D1GaussianBlurEffectImpl {
     }
 }
 
-impl D2D1GaussianBlurEffectImpl {
+impl D2D1EffectNodeImpl {
     const VTABLE_IDENTITY: IInspectable_Vtbl = IInspectable_Vtbl::new::<Self, IGraphicsEffect, 0>();
     const VTABLE_EFFECT: IGraphicsEffect_Vtbl = IGraphicsEffect_Vtbl::new::<Self, -1>();
     const VTABLE_SOURCE: IGraphicsEffectSource_Vtbl = IGraphicsEffectSource_Vtbl::new::<Self, -2>();
@@ -158,8 +296,8 @@ impl D2D1GaussianBlurEffectImpl {
         IGraphicsEffectD2D1Interop_Vtbl::new::<Self, -3>();
 }
 
-impl IUnknownImpl for D2D1GaussianBlurEffectImpl {
-    type Impl = D2D1GaussianBlurEffect;
+impl IUnknownImpl for D2D1EffectNodeImpl {
+    type Impl = D2D1EffectNode;
 
     #[inline(always)]
     fn get_impl(&self) -> &Self::Impl {
@@ -257,8 +395,8 @@ impl IUnknownImpl for D2D1GaussianBlurEffectImpl {
     }
 }
 
-impl ComObjectInner for D2D1GaussianBlurEffect {
-    type Outer = D2D1GaussianBlurEffectImpl;
+impl ComObjectInner for D2D1EffectNode {
+    type Outer = D2D1EffectNodeImpl;
 
     fn into_object(self) -> ComObject<Self> {
         let ptr = Box::into_raw(Box::new(self.into_outer()));
@@ -266,49 +404,56 @@ impl ComObjectInner for D2D1GaussianBlurEffect {
     }
 }
 
-impl ComObjectInterface<IUnknown> for D2D1GaussianBlurEffectImpl {
+impl ComObjectInterface<IUnknown> for D2D1EffectNodeImpl {
     #[inline(always)]
     fn as_interface_ref(&self) -> InterfaceRef<'_, IUnknown> {
         unsafe { std::mem::transmute(&self.identity) }
     }
 }
 
-impl ComObjectInterface<IInspectable> for D2D1GaussianBlurEffectImpl {
+impl ComObjectInterface<IInspectable> for D2D1EffectNodeImpl {
     #[inline(always)]
     fn as_interface_ref(&self) -> InterfaceRef<'_, IInspectable> {
         unsafe { std::mem::transmute(&self.identity) }
     }
 }
 
-impl ComObjectInterface<IGraphicsEffect> for D2D1GaussianBlurEffectImpl {
+impl ComObjectInterface<IGraphicsEffect> for D2D1EffectNodeImpl {
     #[inline(always)]
     fn as_interface_ref(&self) -> InterfaceRef<'_, IGraphicsEffect> {
         unsafe { std::mem::transmute(&self.interface0) }
     }
 }
 
-impl ComObjectInterface<IGraphicsEffectSource> for D2D1GaussianBlurEffectImpl {
+impl ComObjectInterface<IGraphicsEffectSource> for D2D1EffectNodeImpl {
     #[inline(always)]
     fn as_interface_ref(&self) -> InterfaceRef<'_, IGraphicsEffectSource> {
         unsafe { std::mem::transmute(&self.interface1) }
     }
 }
 
-impl ComObjectInterface<IGraphicsEffectD2D1Interop> for D2D1GaussianBlurEffectImpl {
+impl ComObjectInterface<IGraphicsEffectD2D1Interop> for D2D1EffectNodeImpl {
     #[inline(always)]
     fn as_interface_ref(&self) -> InterfaceRef<'_, IGraphicsEffectD2D1Interop> {
         unsafe { std::mem::transmute(&self.interface2) }
     }
 }
 
-impl From<D2D1GaussianBlurEffect> for IGraphicsEffect {
+impl From<D2D1EffectNode> for IGraphicsEffect {
     #[inline(always)]
-    fn from(this: D2D1GaussianBlurEffect) -> Self {
+    fn from(this: D2D1EffectNode) -> Self {
         ComObject::new(this).into_interface()
     }
 }
 
-impl IGraphicsEffect_Impl for D2D1GaussianBlurEffectImpl {
+impl From<D2D1EffectNode> for IGraphicsEffectSource {
+    #[inline(always)]
+    fn from(this: D2D1EffectNode) -> Self {
+        ComObject::new(this).into_interface()
+    }
+}
+
+impl IGraphicsEffect_Impl for D2D1EffectNodeImpl {
     fn Name(&self) -> windows::core::Result<HSTRING> {
         Ok(self.name.lock().clone())
     }
@@ -319,11 +464,11 @@ impl IGraphicsEffect_Impl for D2D1GaussianBlurEffectImpl {
     }
 }
 
-impl IGraphicsEffectSource_Impl for D2D1GaussianBlurEffectImpl {}
+impl IGraphicsEffectSource_Impl for D2D1EffectNodeImpl {}
 
-impl IGraphicsEffectD2D1Interop_Impl for D2D1GaussianBlurEffectImpl {
+impl IGraphicsEffectD2D1Interop_Impl for D2D1EffectNodeImpl {
     fn GetEffectId(&self) -> windows::core::Result<GUID> {
-        Ok(CLSID_D2D1GaussianBlur)
+        Ok(self.effect_id)
     }
 
     fn GetNamedPropertyMapping(
@@ -337,47 +482,175 @@ impl IGraphicsEffectD2D1Interop_Impl for D2D1GaussianBlurEffectImpl {
         }
         let prop_name =
             unsafe { name.to_string() }.map_err(|_| windows::core::Error::from(E_INVALIDARG))?;
-        let prop_idx = match prop_name.as_str() {
-            "BlurAmount" => D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
-            "Optimization" => D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
-            "BorderMode" => D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
-            _ => return Err(E_INVALIDARG.into()),
-        };
+        let prop = self
+            .props
+            .iter()
+            .find(|p| p.name == prop_name)
+            .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
         unsafe {
-            *index = prop_idx;
-            *mapping = GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT;
+            *index = prop.d2d_index;
+            *mapping = prop.mapping;
         }
         Ok(())
     }
 
     fn GetPropertyCount(&self) -> windows::core::Result<u32> {
-        Ok(3)
+        Ok(self.props.len() as u32)
     }
 
     fn GetProperty(&self, index: u32) -> windows::core::Result<IPropertyValue> {
-        match index {
-            0 => PropertyValue::CreateSingle(self.blur_amount)?.cast(),
-            1 => PropertyValue::CreateUInt32(D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32)?.cast(),
-            2 => PropertyValue::CreateUInt32(self.border_mode)?.cast(),
-            _ => Err(E_INVALIDARG.into()),
+        let prop = self
+            .props
+            .get(index as usize)
+            .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
+        match &prop.value {
+            D2D1PropValue::Single(v) => PropertyValue::CreateSingle(*v)?.cast(),
+            D2D1PropValue::UInt32(v) => PropertyValue::CreateUInt32(*v)?.cast(),
+            D2D1PropValue::Bool(v) => PropertyValue::CreateBoolean(*v)?.cast(),
+            D2D1PropValue::SingleArray(v) => PropertyValue::CreateSingleArray(v)?.cast(),
         }
     }
 
     fn GetSource(&self, index: u32) -> windows::core::Result<IGraphicsEffectSource> {
-        if index == 0 {
-            Ok(self.source.clone())
-        } else {
-            Err(E_INVALIDARG.into())
-        }
+        self.sources
+            .get(index as usize)
+            .cloned()
+            .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))
     }
 
     fn GetSourceCount(&self) -> windows::core::Result<u32> {
-        Ok(1)
+        Ok(self.sources.len() as u32)
     }
+}
+
+pub(crate) fn build_dark_glass_effect_graph(
+    params: DarkGlassEffectParams,
+) -> windows::core::Result<IGraphicsEffect> {
+    let blur_std_dev = sanitize_positive_f32(params.blur_std_dev, FROSTED_BLUR_STD_DEV);
+    let saturation = sanitize_positive_f32(params.saturation, FROSTED_SATURATION);
+    let backdrop_param = CompositionEffectSourceParameter::Create(&HSTRING::from("Backdrop"))?;
+    let backdrop_source: IGraphicsEffectSource = backdrop_param.cast()?;
+
+    let blur_source: IGraphicsEffectSource = D2D1EffectNode::new(
+        "DarkGlassBlur",
+        CLSID_D2D1GaussianBlur,
+        vec![
+            D2D1EffectProp::new(
+                "BlurAmount",
+                D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+                D2D1PropValue::Single(blur_std_dev),
+            ),
+            D2D1EffectProp::new(
+                "Optimization",
+                D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+                D2D1PropValue::UInt32(D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32),
+            ),
+            D2D1EffectProp::new(
+                "BorderMode",
+                D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+                D2D1PropValue::UInt32(D2D1_BORDER_MODE_HARD.0 as u32),
+            ),
+        ],
+        vec![backdrop_source],
+    )
+    .into();
+
+    let sat_source: IGraphicsEffectSource = D2D1EffectNode::new(
+        "DarkGlassSaturation",
+        CLSID_D2D1Saturation,
+        vec![D2D1EffectProp::new(
+            "Saturation",
+            D2D1_SATURATION_PROP_SATURATION.0 as u32,
+            GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+            D2D1PropValue::Single(saturation),
+        )],
+        vec![blur_source],
+    )
+    .into();
+
+    let matrix_source: IGraphicsEffectSource = D2D1EffectNode::new(
+        "DarkGlassMatrix",
+        CLSID_D2D1ColorMatrix,
+        vec![
+            D2D1EffectProp::new(
+                "ColorMatrix",
+                D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+                D2D1PropValue::SingleArray(params.matrix_5x4.to_vec()),
+            ),
+            D2D1EffectProp::new(
+                "AlphaMode",
+                D2D1_COLORMATRIX_PROP_ALPHA_MODE.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_COLORMATRIX_ALPHA_MODE,
+                D2D1PropValue::UInt32(D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED.0 as u32),
+            ),
+            D2D1EffectProp::new(
+                "ClampOutput",
+                D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT.0 as u32,
+                GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+                D2D1PropValue::Bool(params.clamp_output),
+            ),
+        ],
+        vec![sat_source],
+    )
+    .into();
+
+    let ceiling_source: IGraphicsEffectSource = D2D1EffectNode::new(
+        "DarkGlassCeiling",
+        CLSID_D2D1Flood,
+        vec![D2D1EffectProp::new(
+            "Color",
+            D2D1_FLOOD_PROP_COLOR.0 as u32,
+            GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+            D2D1PropValue::SingleArray(params.ceiling_rgba.to_vec()),
+        )],
+        Vec::new(),
+    )
+    .into();
+
+    let darken_effect: IGraphicsEffect = D2D1EffectNode::new(
+        "DarkGlassDarken",
+        CLSID_D2D1Blend,
+        vec![D2D1EffectProp::new(
+            "Mode",
+            D2D1_BLEND_PROP_MODE.0 as u32,
+            GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+            D2D1PropValue::UInt32(D2D1_BLEND_MODE_DARKEN.0 as u32),
+        )],
+        vec![matrix_source, ceiling_source],
+    )
+    .into();
+
+    Ok(darken_effect)
 }
 
 fn map_winrt<T>(res: windows::core::Result<T>, context: &str) -> Result<T, String> {
     res.map_err(|err| format!("{context} failed: {err}"))
+}
+
+fn build_dark_glass_brush(
+    compositor: &Compositor,
+    host_backdrop: &CompositionBackdropBrush,
+    profile: DisplayColorProfile,
+) -> Result<CompositionEffectBrush, String> {
+    let params = compute_dark_glass_params(profile);
+    let effect = map_winrt(
+        build_dark_glass_effect_graph(params),
+        "build_dark_glass_effect_graph",
+    )?;
+    let effect_factory = map_winrt(
+        compositor.CreateEffectFactory(&effect),
+        "CreateEffectFactory",
+    )?;
+    let effect_brush = map_winrt(effect_factory.CreateBrush(), "CreateBrush")?;
+    map_winrt(
+        effect_brush.SetSourceParameter(&HSTRING::from("Backdrop"), host_backdrop),
+        "SetSourceParameter",
+    )?;
+    Ok(effect_brush)
 }
 
 pub(crate) struct Win32DispatcherGuard {
@@ -444,12 +717,18 @@ pub(crate) struct Win32FrostedComposition {
     swapchain_visual: SpriteVisual,
     root_container: ContainerVisual,
     target: DesktopWindowTarget,
+    host_backdrop: CompositionBackdropBrush,
+    color_profile: DisplayColorProfile,
     compositor: Compositor,
     dispatcher: Win32DispatcherGuard,
 }
 
 impl Win32FrostedComposition {
-    pub(crate) fn new(hwnd: HWND, initially_visible: bool) -> Result<Self, String> {
+    pub(crate) fn new(
+        hwnd: HWND,
+        initially_visible: bool,
+        initial_profile: DisplayColorProfile,
+    ) -> Result<Self, String> {
         let dispatcher = Win32DispatcherGuard::enter()?;
         let compositor = map_winrt(Compositor::new(), "Compositor::new")?;
         let desktop_interop: ICompositorDesktopInterop =
@@ -469,20 +748,7 @@ impl Win32FrostedComposition {
             compositor.CreateHostBackdropBrush(),
             "CreateHostBackdropBrush",
         )?;
-        let blur_effect: IGraphicsEffect = map_winrt(
-            D2D1GaussianBlurEffect::new(FROSTED_BLUR_STD_DEV),
-            "D2D1GaussianBlurEffect::new",
-        )?
-        .into();
-        let effect_factory = map_winrt(
-            compositor.CreateEffectFactory(&blur_effect),
-            "CreateEffectFactory",
-        )?;
-        let effect_brush = map_winrt(effect_factory.CreateBrush(), "CreateBrush")?;
-        map_winrt(
-            effect_brush.SetSourceParameter(&HSTRING::from("Backdrop"), &host_backdrop),
-            "SetSourceParameter",
-        )?;
+        let effect_brush = build_dark_glass_brush(&compositor, &host_backdrop, initial_profile)?;
 
         let backdrop_visual = map_winrt(
             compositor.CreateSpriteVisual(),
@@ -517,13 +783,36 @@ impl Win32FrostedComposition {
             swapchain_visual,
             root_container,
             target,
+            host_backdrop,
+            color_profile: initial_profile,
             compositor,
             dispatcher,
         })
     }
 
+    pub(crate) fn apply_color_profile(
+        &mut self,
+        profile: DisplayColorProfile,
+    ) -> Result<bool, String> {
+        if self.color_profile == profile {
+            return Ok(false);
+        }
+        let effect_brush = build_dark_glass_brush(&self.compositor, &self.host_backdrop, profile)?;
+        map_winrt(
+            self.backdrop_visual.SetBrush(&effect_brush),
+            "backdrop SetBrush",
+        )?;
+        self.color_profile = profile;
+        Ok(true)
+    }
+
     pub(crate) fn set_backdrop_visible(&self, visible: bool) {
         let _ = self.backdrop_visual.SetIsVisible(visible);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn color_profile(&self) -> DisplayColorProfile {
+        self.color_profile
     }
 
     #[cfg(test)]

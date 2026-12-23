@@ -334,7 +334,7 @@ fn print_usage() {
         "verify orchestrates fmt, audit, clippy, workspace tests, coverage, perf-gate,\n",
         "verify-dxil (Windows), and verify-spv (Linux).\n",
         "\n",
-        "verify-dxil recompiles all 15 D3D12 HLSL entry points via dxc.exe and compares\n",
+        "verify-dxil recompiles all 16 D3D12 HLSL entry points via dxc.exe and compares\n",
         "each output byte-for-byte against the committed .dxil files.\n",
         "\n",
         "verify-spv recompiles all 15 Linux Vulkan GLSL shaders via glslangValidator,\n",

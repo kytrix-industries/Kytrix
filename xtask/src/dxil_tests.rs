@@ -8,8 +8,8 @@ use crate::dxil::{
 };
 
 #[test]
-fn shader_specs_cover_all_15_pipeline_entries_uniquely() {
-    assert_eq!(SHADER_SPECS.len(), 15);
+fn shader_specs_cover_all_16_pipeline_entries_uniquely() {
+    assert_eq!(SHADER_SPECS.len(), 16);
 
     let mut entries = BTreeSet::new();
     let mut outputs = BTreeSet::new();
@@ -30,6 +30,8 @@ fn shader_specs_cover_all_15_pipeline_entries_uniquely() {
     assert!(!entries.contains("fs_ambient"));
     assert!(!outputs.contains("vs_ambient.dxil"));
     assert!(!outputs.contains("fs_ambient.dxil"));
+    assert!(entries.contains("fs_srgb_premul_resolve"));
+    assert!(outputs.contains("fs_srgb_premul_resolve.dxil"));
     assert!(entries.contains("vs_brand_loader"));
     assert!(entries.contains("fs_brand_loader"));
     assert!(outputs.contains("vs_brand_loader.dxil"));

@@ -10,8 +10,6 @@ use platform_process::{
     native::NativeProcessLauncher,
 };
 
-#[cfg(target_os = "macos")]
-use crate::platform::native_host::MacOsHostBridge;
 #[cfg(target_os = "linux")]
 use crate::platform::native_host::WaylandHostBridge;
 #[cfg(target_os = "windows")]
@@ -25,6 +23,8 @@ use crate::{
         types::{WindowConfig, WindowDelegate},
     },
 };
+#[cfg(target_os = "macos")]
+use crate::{event::CanvasBackdropMode, platform::native_host::MacOsHostBridge};
 
 fn default_spawn_detached(program: &str, args: &[&str]) {
     let _ = NativeProcessLauncher {}.spawn_detached(program, args);
@@ -102,6 +102,7 @@ pub(crate) fn run_native_desktop<D: WindowDelegate>(
                     Some(Arc::clone(&surf.display_link_attached)),
                     Some(Arc::clone(&surf.take_drawable)),
                     surf.frosted_backdrop,
+                    surf.initial_backdrop_mode == CanvasBackdropMode::Opaque,
                 )
                 .map(NativeRenderer)
             },

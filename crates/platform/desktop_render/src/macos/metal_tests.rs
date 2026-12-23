@@ -615,6 +615,7 @@ fn metal_bootstrap_prewarm_and_shared_context() {
         None,
         None,
         false,
+        true,
     )
     .expect("consume prewarmed");
 
@@ -665,6 +666,7 @@ fn metal_bootstrap_prewarm_and_shared_context() {
             None,
             None,
             false,
+            true,
         )
         .is_err()
     );
@@ -1311,7 +1313,7 @@ fn metal_presenter_drawable_slot_and_commit_seams() {
 
     let layer = CAMetalLayer::new();
     layer.setDevice(Some(&ctx.device));
-    layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm_sRGB);
+    layer.setPixelFormat(MTLPixelFormat::RGBA16Float);
     layer.setDrawableSize(CGSize::new(128.0, 128.0));
     layer.setMaximumDrawableCount(2);
     assert!(
@@ -1335,6 +1337,7 @@ fn metal_presenter_drawable_slot_and_commit_seams() {
             None,
             None,
             false,
+            true,
             &mut || None,
         )
         .is_err()
@@ -1348,10 +1351,27 @@ fn metal_presenter_drawable_slot_and_commit_seams() {
         None,
         None,
         false,
+        true,
     )
     .expect("pres no dl");
     assert!(pres_no_dl.acquire_with(&mut |_| None).is_none());
     assert!(!pres_no_dl.is_translucent());
+    assert_eq!(layer.pixelFormat(), MTLPixelFormat::RGBA16Float);
+    assert!(!layer.wantsExtendedDynamicRangeContent());
+    assert!(layer.isOpaque());
+    let pres_reduce_transparency = MetalPresenter::new(
+        &ctx,
+        Retained::clone(&layer),
+        128,
+        128,
+        2.0,
+        None,
+        None,
+        true,
+        true,
+    )
+    .expect("pres reduce transparency");
+    assert!(pres_reduce_transparency.is_translucent());
     assert!(layer.isOpaque());
     let mut pres = MetalPresenter::new(
         &ctx,
@@ -1362,9 +1382,12 @@ fn metal_presenter_drawable_slot_and_commit_seams() {
         Some(Arc::clone(&slot_dl.attached)),
         Some(slot_dl.take_fn()),
         true,
+        false,
     )
     .expect("presenter");
     assert!(pres.is_translucent());
+    assert_eq!(layer.pixelFormat(), MTLPixelFormat::RGBA16Float);
+    assert!(!layer.wantsExtendedDynamicRangeContent());
     assert!(!layer.isOpaque());
     assert_eq!(pres.active_dimensions(), (128, 128));
     assert!(!pres.will_reconfigure_on_resize(128, 128));
@@ -1477,7 +1500,7 @@ fn metal_renderer_build_capacity_layers_backdrops_and_eviction() {
     let ctx = acquire_shared_context(BackendMode::Auto).expect("metal ctx");
     let layer = CAMetalLayer::new();
     layer.setDevice(Some(&ctx.device));
-    layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm_sRGB);
+    layer.setPixelFormat(MTLPixelFormat::RGBA16Float);
     layer.setDrawableSize(CGSize::new(128.0, 128.0));
     layer.setMaximumDrawableCount(2);
 
@@ -1557,7 +1580,17 @@ fn metal_renderer_build_capacity_layers_backdrops_and_eviction() {
         MetalRenderer::new_with_presenter(BackendMode::Auto, &mut |_| err_no_adapter()).is_err()
     );
     let mut pres_r = MetalRenderer::new_with_presenter(BackendMode::Auto, &mut |c| {
-        MetalPresenter::new(c, Retained::clone(&layer), 64, 64, 1.0, None, None, false)
+        MetalPresenter::new(
+            c,
+            Retained::clone(&layer),
+            64,
+            64,
+            1.0,
+            None,
+            None,
+            false,
+            true,
+        )
     })
     .expect("pres renderer");
     assert_eq!(pres_r.surface_capacity_dimensions(), Some((64, 64)));
@@ -1767,7 +1800,7 @@ fn metal_renderer_build_capacity_layers_backdrops_and_eviction() {
         cap_r.tracker_ref(),
         8,
         8,
-        MTLPixelFormat::BGRA8Unorm_sRGB,
+        MTLPixelFormat::RGBA16Float,
         MTLTextureUsage::RenderTarget,
     )
     .expect("rb tex");
@@ -2419,7 +2452,7 @@ fn metal_renderer_encoder_fault_injection_paths() {
     dl_empty.generation = 2;
     let layer = CAMetalLayer::new();
     layer.setDevice(Some(&ctx.device));
-    layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm_sRGB);
+    layer.setPixelFormat(MTLPixelFormat::RGBA16Float);
     layer.setDrawableSize(CGSize::new(64.0, 64.0));
 
     let err_ctx = Arc::new(SharedMetalContext {
@@ -2465,6 +2498,7 @@ fn metal_renderer_encoder_fault_injection_paths() {
         Some(Arc::clone(&slot_skip.attached)),
         Some(slot_skip.take_fn()),
         false,
+        true,
     )
     .expect("skip r");
     assert!(!skip_r.supports_translucent_surface());
@@ -2495,6 +2529,7 @@ fn metal_renderer_encoder_fault_injection_paths() {
         None,
         None,
         true,
+        false,
     )
     .expect("for layer prewarmed");
     assert!(layer_r.supports_translucent_surface());
@@ -2509,6 +2544,7 @@ fn metal_renderer_encoder_fault_injection_paths() {
         None,
         None,
         true,
+        false,
     )
     .expect("for layer raw pointer");
     assert!(frosted_raw_r.supports_translucent_surface());
@@ -2786,7 +2822,7 @@ fn metal_telemetry_partial_damage_world_aabb_and_trim() {
     let ctx_pres = acquire_shared_context(BackendMode::Auto).expect("ctx pres");
     let trim_layer = CAMetalLayer::new();
     trim_layer.setDevice(Some(&ctx_pres.device));
-    trim_layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm_sRGB);
+    trim_layer.setPixelFormat(MTLPixelFormat::RGBA16Float);
     trim_layer.setDrawableSize(CGSize::new(640.0, 640.0));
     trim_layer.setMaximumDrawableCount(2);
     let mut r_pres_trim = MetalRenderer::new_with_presenter(BackendMode::Auto, &mut |c| {
@@ -2799,6 +2835,7 @@ fn metal_telemetry_partial_damage_world_aabb_and_trim() {
             None,
             None,
             false,
+            true,
         )
     })
     .expect("pres trim r");
@@ -3258,4 +3295,88 @@ fn metal_frosted_translucent_clear_dual_source_and_partial_scissor() {
 
     let ctx = acquire_shared_context(BackendMode::Auto).expect("metal ctx");
     assert!(ctx.psos.try_get(P_BD_COMP).is_ok());
+}
+
+#[test]
+fn metal_transparent_canvas_zero_halo_and_fp16_readback() {
+    let mut atlas = TestAtlas::new(64, 4);
+    let mut glyph_mask = vec![0u8; 64];
+    for y in 0..8usize {
+        for x in 0..8usize {
+            glyph_mask[y * 8 + x] = if (2..6).contains(&x) && (2..6).contains(&y) {
+                255
+            } else {
+                64
+            };
+        }
+    }
+    let (glyph_page, gx, gy, gw, gh) = atlas
+        .alloc_upload(AtlasKind::Mask, 8, 8, &glyph_mask)
+        .expect("mask upload");
+
+    let mut r = MetalRenderer::new_headless(128, 128, BackendMode::Auto).expect("fp16 headless");
+    let mut dl = TestScene::default();
+    dl.reset([128, 128], [0.0; 4]);
+    dl.generation = 1;
+    dl.emit_quad(EffectQuad::solid(
+        [10.0, 10.0, 20.0, 20.0],
+        [0.0; 4],
+        [0.012, 0.012, 0.012, 0.012],
+        0,
+        0,
+    ));
+    dl.emit_quad(EffectQuad::solid(
+        [40.0, 10.0, 20.0, 20.0],
+        [0.0; 4],
+        [0.25, 0.25, 0.25, 0.25],
+        0,
+        0,
+    ));
+    dl.emit_quad(EffectQuad {
+        rect: [10.0, 44.0, 60.0, 40.0],
+        radii: [6.0; 4],
+        fills: [rgba8_premul_linear(22, 22, 28, 138), [0.0; 4]],
+        border_shadow: [[0.032, 0.032, 0.032, 0.032], [0.0; 4]],
+        metrics: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        meta: [0, 0, 0, 1, 0, 0],
+    });
+    dl.emit_tex_quad(
+        TexQuad::glyph(
+            [90.0, 14.0],
+            [gx, gy, gw, gh],
+            64.0,
+            [1.0, 1.0, 1.0, 1.0],
+            0,
+            0,
+            false,
+        ),
+        TexSource::Atlas(glyph_page),
+    );
+    let _ = r.render_frame(&dl.packet(), &atlas).expect("fp16 render");
+    let img = r.readback().expect("fp16 readback");
+
+    assert_eq!(img.pixel_at(4, 4), [0, 0, 0, 0]);
+
+    let px_low = img.pixel_at(20, 20);
+    assert!(px_low[3].abs_diff(3) <= 1);
+    assert!(px_low[0] >= 250 && px_low[1] >= 250 && px_low[2] >= 250);
+
+    let px_mid = img.pixel_at(50, 20);
+    assert!(px_mid[3].abs_diff(64) <= 1);
+    assert!(px_mid[0] >= 253 && px_mid[1] >= 253 && px_mid[2] >= 253);
+
+    let px_panel = img.pixel_at(40, 64);
+    assert!(px_panel[3].abs_diff(138) <= 2);
+    assert!(px_panel[0].abs_diff(22) <= 2);
+    assert!(px_panel[1].abs_diff(22) <= 2);
+    assert!(px_panel[2].abs_diff(28) <= 2);
+
+    let px_rim = img.pixel_at(40, 44);
+    assert!(px_rim[0] > px_panel[0] && px_rim[3] > px_panel[3]);
+
+    let px_glyph_core = img.pixel_at(94, 18);
+    assert_eq!(px_glyph_core, [255, 255, 255, 255]);
+    let px_glyph_aa = img.pixel_at(90, 14);
+    assert!(px_glyph_aa[3] > 20 && px_glyph_aa[3] < 200);
+    assert!(px_glyph_aa[0] >= 250 && px_glyph_aa[1] >= 250 && px_glyph_aa[2] >= 250);
 }

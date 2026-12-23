@@ -9,7 +9,7 @@ use ui::{
     kit::icon::IconName,
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     style::LayoutStyle,
-    theme::{Theme, ThemeConfig},
+    theme::{SurfaceRole, Theme, ThemeConfig},
     tree::NodeId,
 };
 
@@ -215,6 +215,11 @@ fn titlebar_symmetric_side_wing_matrix_geometry_and_centering() {
                     win.visual_style(kx_node).expect("kx vis").background,
                     Color::TRANSPARENT
                 );
+                let cmd_vis = win.visual_style(cmd_node).expect("cmd vis");
+                let chrome_well = theme.surface_visual(SurfaceRole::ChromeWell);
+                assert_eq!(cmd_vis.background, chrome_well.background);
+                assert_eq!(cmd_vis.border.width, chrome_well.border.width);
+                assert_eq!(cmd_vis.border.color, chrome_well.border.color);
 
                 let kx_has_small_brand = subtree_nodes(win, kx_node).into_iter().any(|node| {
                     win.image_content(node)
@@ -599,10 +604,39 @@ fn titlebar_actions_command_input_and_narrow_drag_rect_filtering() {
     );
     assert!(bar.drain_actions().is_empty());
 
+    let cmd_center = headless
+        .window(win_id)
+        .expect("win")
+        .node_geometry(bar.command_input_node())
+        .expect("cmd geom")
+        .world_rect
+        .center();
+    {
+        let win = headless.window_mut(win_id).expect("win");
+        let _ = win.handle_input(&InputKind::PointerMove {
+            position: cmd_center,
+            modifiers: Modifiers::default(),
+        });
+    }
+    headless.step_window(win_id, 200.0).expect("cmd hover");
+    {
+        let win = headless.window(win_id).expect("win");
+        let m = win.node_motion(bar.command_input_node());
+        assert_eq!(m.fill, Some(theme.palette.chrome_well_hover));
+        assert_eq!(
+            m.border_color,
+            Some(theme.surface_visual(SurfaceRole::ChromeWell).border.color)
+        );
+    }
+
     click_node(&mut headless, win_id, bar.command_input_node());
+    headless.step_window(win_id, 200.0).expect("cmd focus");
     {
         let win = headless.window_mut(win_id).expect("win");
         assert_eq!(win.focused_node(), Some(bar.command_input_text_node()));
+        let m = win.node_motion(bar.command_input_node());
+        assert_eq!(m.fill, Some(theme.palette.chrome_well));
+        assert_eq!(m.border_color, Some(theme.palette.accent));
         let _ = win.handle_input(&InputKind::Key {
             code: KeyCode::KeyA,
             state: KeyState::Down,

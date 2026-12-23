@@ -142,18 +142,18 @@ fn resolve_glass_interaction_fills(theme: &Theme, rest_bg: Color) -> (Color, Col
         (p.accent_soft_hover, p.accent_soft_press)
     } else if rest_bg == p.market_up_soft {
         (
-            p.market_up.with_opacity(0.15),
-            p.market_up.with_opacity(0.05),
+            p.market_up.with_opacity(0.11),
+            p.market_up.with_opacity(0.035),
         )
     } else if rest_bg == p.market_down_soft {
         (
-            p.market_down.with_opacity(0.15),
-            p.market_down.with_opacity(0.05),
+            p.market_down.with_opacity(0.11),
+            p.market_down.with_opacity(0.035),
         )
     } else if rest_bg == p.success_soft {
-        (p.success.with_opacity(0.15), p.success.with_opacity(0.05))
+        (p.success.with_opacity(0.11), p.success.with_opacity(0.035))
     } else if rest_bg == p.danger_soft {
-        (p.danger.with_opacity(0.15), p.danger.with_opacity(0.05))
+        (p.danger.with_opacity(0.11), p.danger.with_opacity(0.035))
     } else if rest_bg.is_transparent() {
         (p.hover_veil, p.active_veil)
     } else {
@@ -218,6 +218,11 @@ pub fn attach_input_motion(
         return;
     }
     let p = ctx.theme.palette;
+    let hover_bg = if rest_bg == p.chrome_well {
+        p.chrome_well_hover
+    } else {
+        p.input_hover
+    };
     let hb = if invalid { p.danger } else { rest_border };
     let fb = if invalid { p.danger } else { p.accent };
     let glow = ShadowStyle {
@@ -228,7 +233,7 @@ pub fn attach_input_motion(
     };
     let st = NodeStateStyle::default()
         .with_rest(st_b(rest_bg, rest_border))
-        .with_hover(st_b(p.input_hover, hb))
+        .with_hover(st_b(hover_bg, hb))
         .with_focused(st_b(rest_bg, fb).with_shadow(glow))
         .with_focus_within(true);
     ctx.set_state(node, st);

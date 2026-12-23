@@ -1810,7 +1810,7 @@ fn button_tone_success_visuals_motion_and_new_icon_variants() {
             .expect("w")
             .node_motion(succ_btn.root())
             .fill,
-        Some(p.success.with_opacity(0.15))
+        Some(p.success.with_opacity(0.11))
     );
 
     app.inject_input(
@@ -1827,6 +1827,128 @@ fn button_tone_success_visuals_motion_and_new_icon_variants() {
             .expect("w")
             .node_motion(succ_btn.root())
             .fill,
-        Some(p.success.with_opacity(0.05))
+        Some(p.success.with_opacity(0.035))
     );
+}
+
+#[test]
+fn chrome_well_text_and_search_inputs_subtractive_hover_and_focus() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "chrome-well-inputs",
+            LogicalSize::new(px(640.0), px(240.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let p = theme.palette;
+    let (mut text_cw, mut search_cw, standard_search) = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default().column().gap(px(0.0), px(8.0)),
+        );
+        let text_cw = TextInput::new("")
+            .placeholder("Chrome text")
+            .width(px(240.0))
+            .chrome_well(true)
+            .mount(&mut ctx, root);
+        let search_cw = SearchInput::new("")
+            .placeholder("Search symbols...")
+            .width(px(280.0))
+            .chrome_well(true)
+            .mount(&mut ctx, root);
+        let standard_search = SearchInput::new("")
+            .placeholder("Panel search")
+            .width(px(280.0))
+            .mount(&mut ctx, root);
+        (text_cw, search_cw, standard_search)
+    };
+    let _ = app.step_window(wid, 16.0).expect("init");
+
+    assert!(text_cw.chrome_well());
+    assert!(search_cw.chrome_well());
+    assert!(!standard_search.chrome_well());
+
+    let (search_rect, std_rect) = {
+        let w = app.window(wid).expect("w");
+        let t_vis = w.visual_style(text_cw.root()).expect("t_vis");
+        assert_eq!(t_vis.background, p.chrome_well);
+        assert_eq!(t_vis.border.width, px(1.0));
+        assert_eq!(t_vis.border.color, p.border_glass_rim);
+
+        let s_vis = w.visual_style(search_cw.root()).expect("s_vis");
+        assert_eq!(s_vis.background, p.chrome_well);
+        assert_eq!(s_vis.border.width, px(1.0));
+        assert_eq!(s_vis.border.color, p.border_glass_rim);
+
+        let std_vis = w.visual_style(standard_search.root()).expect("std_vis");
+        assert_eq!(std_vis.background, p.input_well);
+        assert_eq!(std_vis.border.color, Color::TRANSPARENT);
+
+        (
+            w.node_rect(search_cw.root()).expect("s rect"),
+            w.node_rect(standard_search.root()).expect("std rect"),
+        )
+    };
+
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: search_rect.center(),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 200.0).expect("cw hover");
+    {
+        let m = app.window(wid).expect("w").node_motion(search_cw.root());
+        assert_eq!(m.fill, Some(p.chrome_well_hover));
+        assert_eq!(m.border_color, Some(p.border_glass_rim));
+    }
+
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: std_rect.center(),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 200.0).expect("std hover");
+    assert_eq!(
+        app.window(wid)
+            .expect("w")
+            .node_motion(standard_search.root())
+            .fill,
+        Some(p.input_hover)
+    );
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(search_cw.focus(w));
+    }
+    let _ = app.step_window(wid, 16.0).expect("cw focus start");
+    let _ = app.step_window(wid, 200.0).expect("cw focus settle");
+    {
+        let m = app.window(wid).expect("w").node_motion(search_cw.root());
+        assert_eq!(m.fill, Some(p.chrome_well));
+        assert_eq!(m.border_color, Some(p.accent));
+    }
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(text_cw.set_invalid(w, true, &theme));
+        assert_eq!(
+            w.visual_style(text_cw.root()).expect("inv").border.color,
+            p.danger
+        );
+        assert!(text_cw.set_invalid(w, false, &theme));
+        assert_eq!(
+            w.visual_style(text_cw.root()).expect("rest").border.color,
+            p.border_glass_rim
+        );
+        assert!(search_cw.set_disabled(w, true, &theme));
+        assert!((w.visual_style(search_cw.root()).expect("dis").opacity - 0.45).abs() < 1e-4);
+    }
 }

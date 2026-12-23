@@ -2,16 +2,16 @@
 
 ## 1. Desktop Application Shell (`crates/kytrix`)
 
-The desktop shell sits directly on `SurfaceRole::Canvas` (hardware clear color resolved via `Theme::resolved_canvas_color(window.frosted_backdrop_active())`: `canvas_frosted` `#16161A @ 0.64` over OS behind-window blur, or opaque `canvas` `#16161A` fallback) with transparent `TitleBar` (`36px`) and `StatusBar` (`24px`) bars (`VisualStyle::default()`, zero fill, blur, or hairline border):
+The desktop shell sits directly on `SurfaceRole::Canvas` (hardware clear color resolved via `Theme::resolved_canvas_color(window.canvas_backdrop_mode())`: `Color::TRANSPARENT` over `PreTintedMaterial` OS dark glass, `canvas_raw_blur` `#141418 @ 0.84` over Wayland `RawBlur`, or opaque `canvas` `#141418` fallback) with transparent `TitleBar` (`36px`) and `StatusBar` (`24px`) bars (`VisualStyle::default()`, zero fill, blur, or hairline border):
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
-│ TitleBar  (36px, transparent, centered [Ws|Search|Kytrix], 3x win btns) │
+│ TitleBar  (36px, transparent, centered [Ws|ChromeWell|Kytrix], 3x btns) │
 ├─────────────────────────────────────────────────────────────────────────┤
 │                        ┌───────────────────┐                            │
 │                        │ ToastHost (<= 3)  │ (top = 44px, 320px wide)   │
 │                        └───────────────────┘                            │
-│   Workspace Split Tree (GlassPanel panes, 4px radius, borderless)       │
+│   Workspace Split Tree (GlassPanel panes, 4px radius, 1px glass rim)    │
 │                                                                         │
 ├─────────────────────────────────────────────────────────────────────────┤
 │ StatusBar (24px, transparent, CompactLabel/NumericCompact)              │
@@ -26,7 +26,7 @@ The desktop shell sits directly on `SurfaceRole::Canvas` (hardware clear color r
   - **`left_wing`**: `flex_grow(1.0)`, `flex_basis(0px)`, `min_width(left_safe)` (`4px` Win/Linux; `max(inset, 72px)` macOS) containing `left_drag_spacer`.
   - **`center_cluster`**: `row`, `align_center`, `gap(4px)` (`TITLEBAR_CENTER_GAP_PX = 4.0`), dead-centered (`<= 0.5px` tolerance), hosting 3 `ControlSize::Sm` (`28px`, `TITLEBAR_TRIGGER_HEIGHT = 28.0`) items:
     1. **`workspace_trigger`**: Ghost `VisualStyle::default().with_radius(theme.radius.base)` (`accent_soft` when open), `max_width: 160px` (`TITLEBAR_WORKSPACE_MAX_WIDTH = 160.0`), `16px` icon via `workspace_icon_for_index` (`NumberSquareOneFill..NumberSquareNineFill` for workspaces `1..9`, `BlueprintFill` for `10+`; `palette.text_secondary` rest / `palette.accent` open), ellipsized label, `12px` chevron. Opens `WorkspacePopover` (`264px`, `PopupSide::Bottom`, `PopupAlign::Start`), which displays `NumberSquareOneFill..NineFill` (`palette.accent` active / `palette.text_muted` inactive) for rows `1..9` and a `16×16px` empty spacer for rows `10+` so workspace names align vertically.
-    2. **`command_input`**: `SearchInput` (`ControlSize::Sm` `28px`, `360px` target width `TITLEBAR_COMMAND_INPUT_WIDTH = 360.0`, `min_width: 160px`), placeholder `shell.command_input.placeholder`, focusable/clearable, Enter no-op.
+    2. **`command_input`**: `SearchInput` with `.chrome_well(true)` (`SurfaceRole::ChromeWell`: subtractive smoked dark glass `rgba(10, 10, 14, 0.28)` rest / `0.36` hover + `1px` `border_glass_rim`, `ControlSize::Sm` `28px`, `360px` target width `TITLEBAR_COMMAND_INPUT_WIDTH = 360.0`, `min_width: 160px`), placeholder `shell.command_input.placeholder`, focusable/clearable, Enter no-op.
     3. **`kytrix_trigger`**: Ghost compact button hosting `16×16px` `BrandAsset::SymbolSmall` inside a relative container with a zero-displacement `6×6px` `palette.success` `radius.pill` update dot when `UpdaterPhase::has_actionable_update()` is `true`, plus `12px` chevron. Opens `KytrixPopover` (`264px`, `PopupSide::Bottom`, `PopupAlign::End`, `padding: sp.sm 8px`).
   - **`right_wing`**: `flex_grow(1.0)`, `flex_basis(0px)`, `min_width(right_safe)` containing `right_drag_spacer` and `win_controls`:
     - On non-macOS (`!macos_insets`): Minimize, Maximize/Restore, and Close form **3 equidistant `38×36px` `ButtonStyle::TintOnly` buttons** (`IconSize::Xs` = `12px`, `gap: 0px`).
@@ -77,7 +77,7 @@ The desktop shell sits directly on `SurfaceRole::Canvas` (hardware clear color r
 ### 1.3 `ToastHost`
 
 - Mounted inside `OverlayPortal` at `OverlayLayer::Toast` via a full-width, pointer-transparent wrapper anchored at `top = theme.chrome.titlebar + theme.spacing.sm` (`36 + 8 = 44px`), horizontally centered (`align_center()`), containing a `320px`-wide `column_reverse()` stack (newest toast at top, pushing older toasts downward).
-- Displays at most **3** concurrent `ToastItem` cards (borderless `GlassFloating` `radius.base 4px`, `shadow_floating`, with `3px` `radius.pill` left accent bar, non-focus-stealing, auto-dismiss + manual close `X`), sliding in/out via `OverlayDirection::FromTop`.
+- Displays at most **3** concurrent `ToastItem` cards (`GlassFloating` `1px` `border_glass_rim_floating`, `radius.base 4px`, `shadow_floating`, with `3px` `radius.pill` left accent bar, non-focus-stealing, auto-dismiss + manual close `X`), sliding in/out via `OverlayDirection::FromTop`.
 
 ---
 
@@ -85,7 +85,7 @@ The desktop shell sits directly on `SurfaceRole::Canvas` (hardware clear color r
 
 ### 2.1 Standard Pane Anatomy
 
-Each docked pane renders inside borderless `SurfaceRole::GlassPanel` (`rgba(34, 34, 42, 0.78)`, `0px` in-app Kawase blur over OS native `28px` behind-window blur, `0px` outer border, `radius.base 4px`; active drag/drop highlights preserve `accent_border`), using `ui::controls::pane::{PaneHeader, PaneToolbar, PaneFooter}`:
+Each docked pane renders inside `SurfaceRole::GlassPanel` (`rgba(22, 22, 28, 0.54)`, `0px` in-app Kawase blur over OS native behind-window dark glass, `1px` `border_glass_rim` specular rim, `radius.base 4px`; active drag/drop highlights preserve `accent_border`), using `ui::controls::pane::{PaneHeader, PaneToolbar, PaneFooter}`:
 
 | Slot | Component | Height Token | Control Size | Purpose |
 | --- | --- | --- | --- | --- |
@@ -107,7 +107,7 @@ Adjacent split panes MUST align cleanly at identical `32px` header (`pane_header
 
 Pure canvas widgets (such as `candlestick`) that maximize uninterrupted plot area use `FloatingCanvasToolbar`:
 
-- Styled with borderless `GlassFloating` aesthetics (`rgba(32, 32, 40, 0.84)`, `radius.base 4px`, `shadow_floating`, `0px` outer border), compact `ControlSize::Xs` (`24px`) + Glass-Native `Default` (`ButtonTone::Default` + unified borderless frosted `Select`/`Combobox`) controls, and `LocalLayer::Hud` intra-pane stacking.
+- Styled with borderless `GlassFloating` aesthetics (`rgba(26, 26, 33, 0.80)`, `radius.base 4px`, `shadow_floating`, `0px` outer border), compact `ControlSize::Xs` (`24px`) + Glass-Native `Default` (`ButtonTone::Default` + unified borderless frosted `Select`/`Combobox`) controls, and `LocalLayer::Hud` intra-pane stacking.
 - Widget floating HUD surfaces (`candlestick` floating action/auto-Y HUDs, and `liquidations`/`market_trades` floating `jump_pill`) are likewise borderless (`0px` outer border) with `radius.base` (`4px`) and `shadow_tooltip` / `shadow_floating`.
 - Internal overlays triggered from `FloatingCanvasToolbar` (e.g., Go-To-Date `Popover`, Indicator `ModalShell` `SplitPicker`) still route through `OverlayPortal` rather than `LocalLayer`.
 
@@ -125,7 +125,7 @@ All dialogs and modals across `crates/kytrix`, `crates/widget`, and `crates/widg
 
 ### Mandatory `ModalShell` Anatomy
 
-1. **Surface**: Borderless `OverlaySurfaceRole::GlassModal` (`rgba(30, 30, 38, 0.88)`, `36px` blur, `0px` outer border, `radius.base 4px`, `shadow_modal`) over `scrim` (`rgba(8, 8, 11, 0.64)`).
+1. **Surface**: `OverlaySurfaceRole::GlassModal` (`rgba(24, 24, 31, 0.86)`, `36px` blur, `1px` `border_glass_rim_floating`, `radius.base 4px`, `shadow_modal`) over `scrim` (`rgba(8, 8, 11, 0.56)`).
 2. **Header (`44px`, `theme.chrome.modal_header`, `12px` horizontal padding `theme.spacing.md`)**: Left-aligned `TextRole::ModalTitle` (`15px SemiBold Sans`) + optional subtitle/badge + top-right `Button::icon` (`IconName::Close`, `ControlSize::Xs`).
 3. **Body (`12px` padding, `theme.spacing.md`)**: Scrollable via `ScrollArea` (`3px -> 6px` floating `OverlayScrollbar`, zero right-side scrollbar gutter) when content overflows; grouped via `SectionCard` (`12px` padding, `8px` gap) and `SettingRow` (`Select`/`Combobox`/`RadioGroup`/`Switch`, never `SegmentedControl`).
 4. **Footer (`48px`, `theme.chrome.modal_footer`, `12px` horizontal padding `theme.spacing.md`, optional)**: Right-aligned `Default`/cancel + `Primary` `accent` action buttons (`ControlSize::Md` or `Sm`), separated by `1px` `divider`.

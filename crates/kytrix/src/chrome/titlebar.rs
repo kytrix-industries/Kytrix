@@ -205,6 +205,7 @@ impl TitleBar {
         let command_input = SearchInput::new("")
             .size(ControlSize::Sm)
             .width(px(TITLEBAR_COMMAND_INPUT_WIDTH))
+            .chrome_well(true)
             .mount(&mut ctx, center_cluster);
         if let Some(cmd_layout) = ctx.window.layout_style(command_input.root()) {
             ctx.set_layout_style(

@@ -25,6 +25,8 @@ struct QuadVsOut {
     float2 half_sz [[flat]];
     float4 radii [[flat]];
     float4 fill_col [[flat]];
+    float4 border_col [[flat]];
+    float border_width [[flat]];
     uint clip_id [[flat]];
     uint flags [[flat]];
     uint idx [[flat]];
@@ -42,7 +44,9 @@ vertex QuadVsOut vs_quad(
     float4 rect = q.rect;
     float op = 1.0;
     bool has_col_ovr = false;
+    bool has_bdr_ovr = false;
     float4 col_ovr = float4(0.0);
+    float4 bdr_ovr = float4(0.0);
     if (q.motion_id != 0u) {
         MotionSlot m = load_motion(q.motion_id, motions);
         if (m.params.w > 0.5) {
@@ -50,7 +54,9 @@ vertex QuadVsOut vs_quad(
         }
         op = m.params.x;
         has_col_ovr = m.params.y > 0.5;
+        has_bdr_ovr = m.params.z > 0.5;
         col_ovr = m.color_override;
+        bdr_ovr = m.border_override;
     }
     QuadVsOut res;
     if (op <= 0.0001 || rect.z <= 0.5 || rect.w <= 0.5) {
@@ -60,12 +66,14 @@ vertex QuadVsOut vs_quad(
         res.half_sz = float2(0.0, 0.0);
         res.radii = float4(0.0, 0.0, 0.0, 0.0);
         res.fill_col = float4(0.0, 0.0, 0.0, 0.0);
+        res.border_col = float4(0.0, 0.0, 0.0, 0.0);
+        res.border_width = 0.0;
         res.clip_id = 0u;
         res.flags = 0u;
         res.idx = ii;
         return res;
     }
-    float pad = (q.flags == 0u)
+    float pad = (q.flags == 0u || q.shadow_color.a <= 0.0001)
         ? 1.0
         : max(
             2.0,
@@ -76,14 +84,23 @@ vertex QuadVsOut vs_quad(
         );
     float2 local_abs = expanded_quad(rect, pad, vi);
     float2 world = apply_motion(local_abs, q.motion_id, motions);
+    float4 base_fill = has_col_ovr ? col_ovr : q.fill_a;
+    float4 base_bdr = has_bdr_ovr ? bdr_ovr : q.border_color;
+    bool simple_solid = (q.flags != 0u && q.shadow_color.a <= 0.0001 && q.gradient_kind == 0u && op >= 0.9999);
+    uint out_flags = q.flags;
+    if (simple_solid) {
+        out_flags = (q.border_width > 0.0 && base_bdr.a > 0.0001) ? 2u : 0u;
+    }
     res.clip_pos = to_ndc(world, u.inv_viewport);
     res.local_pos = local_abs - (rect.xy + rect.zw * 0.5);
     res.world_pos = world;
     res.half_sz = rect.zw * 0.5;
     res.radii = q.radii;
-    res.fill_col = (has_col_ovr ? col_ovr : q.fill_a) * op;
+    res.fill_col = (out_flags == 2u) ? base_fill : (base_fill * op);
+    res.border_col = base_bdr;
+    res.border_width = q.border_width;
     res.clip_id = q.clip_id;
-    res.flags = q.flags;
+    res.flags = out_flags;
     res.idx = ii;
     return res;
 }
@@ -116,7 +133,8 @@ fragment float4 fs_quad(
     device const EffectQuad* quads [[buffer(3)]]
 ) {
     float2 half_sz = input.half_sz;
-    float outer_cov = saturate(0.5 - sd_rounded_rect(input.local_pos, half_sz, input.radii));
+    float d_outer = sd_rounded_rect(input.local_pos, half_sz, input.radii);
+    float outer_cov = saturate(0.5 - d_outer);
     if (input.flags == 0u) {
         if (outer_cov <= 0.0001) {
             discard_fragment();
@@ -125,6 +143,37 @@ fragment float4 fs_quad(
             ? 1.0
             : eval_clip(input.world_pos, input.clip_id, clips, motions);
         float4 res = input.fill_col * (outer_cov * clip_cov);
+        if (res.a <= 0.0001) {
+            discard_fragment();
+        }
+        return res;
+    }
+    if (input.flags == 2u) {
+        if (outer_cov <= 0.0001) {
+            discard_fragment();
+        }
+        float clip_cov = (input.clip_id == 0u)
+            ? 1.0
+            : eval_clip(input.world_pos, input.clip_id, clips, motions);
+        if (clip_cov <= 0.0001) {
+            discard_fragment();
+        }
+        float4 surf;
+        if (d_outer < -(input.border_width + 1.0)) {
+            surf = input.fill_col;
+        } else {
+            float bw = input.border_width;
+            float ic = saturate(
+                0.5 - sd_rounded_rect(
+                    input.local_pos,
+                    max(half_sz - float2(bw, bw), float2(0.0, 0.0)),
+                    max(input.radii - float4(bw, bw, bw, bw), float4(0.0, 0.0, 0.0, 0.0))
+                )
+            );
+            float bc = max(outer_cov - ic, 0.0);
+            surf = input.fill_col * ic + over_premul(input.border_col, input.fill_col) * bc;
+        }
+        float4 res = surf * clip_cov;
         if (res.a <= 0.0001) {
             discard_fragment();
         }
@@ -192,18 +241,24 @@ fragment float4 fs_quad(
             fill_col = mix(q.fill_a, q.fill_b, rt * rt * (3.0 - 2.0 * rt));
         }
         if (q.border_width > 0.0 && (q.border_color.a > 0.0001 || has_bdr_ovr)) {
-            float ic = saturate(
-                0.5 - sd_rounded_rect(
-                    input.local_pos,
-                    max(half_sz - float2(q.border_width, q.border_width), float2(0.0, 0.0)),
-                    max(q.radii - float4(q.border_width, q.border_width, q.border_width, q.border_width), float4(0.0, 0.0, 0.0, 0.0))
-                )
-            );
-            float bc = max(outer_cov - ic, 0.0);
-            float4 bcol = has_bdr_ovr ? bdr_ovr : q.border_color;
-            float4 surf = fill_col * ic + over_premul(bcol, fill_col) * bc;
-            if (surf.a > 0.0001) {
-                accum = over_premul(surf, accum);
+            if (d_outer < -(q.border_width + 1.0)) {
+                if (fill_col.a > 0.0001) {
+                    accum = over_premul(fill_col, accum);
+                }
+            } else {
+                float ic = saturate(
+                    0.5 - sd_rounded_rect(
+                        input.local_pos,
+                        max(half_sz - float2(q.border_width, q.border_width), float2(0.0, 0.0)),
+                        max(q.radii - float4(q.border_width, q.border_width, q.border_width, q.border_width), float4(0.0, 0.0, 0.0, 0.0))
+                    )
+                );
+                float bc = max(outer_cov - ic, 0.0);
+                float4 bcol = has_bdr_ovr ? bdr_ovr : q.border_color;
+                float4 surf = fill_col * ic + over_premul(bcol, fill_col) * bc;
+                if (surf.a > 0.0001) {
+                    accum = over_premul(surf, accum);
+                }
             }
         } else if (fill_col.a > 0.0001) {
             accum = over_premul(fill_col * outer_cov, accum);

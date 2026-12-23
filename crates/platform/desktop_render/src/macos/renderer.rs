@@ -35,7 +35,7 @@ use crate::{
         rects_overlap_padded, should_trim_capacity, surface_err, union_u32_rect,
         uv_subregion_params,
     },
-    color::{linear_to_srgb_u8, srgb_u8_to_linear},
+    color::decode_premul_f16_rgba_row,
     error::RenderError,
     macos::{
         bootstrap::take_prewarmed_parts,
@@ -1146,6 +1146,7 @@ impl MetalRenderer {
         display_link_attached: Option<Arc<AtomicBool>>,
         take_drawable: Option<RawDrawableTakeFn>,
         frosted_backdrop: bool,
+        initial_opaque: bool,
     ) -> Result<Self, RenderError> {
         let layer = unsafe { Retained::retain(layer_ptr.cast::<CAMetalLayer>().as_ptr()) }
             .ok_or_else(|| surface_err("null CAMetalLayer pointer"))?;
@@ -1158,6 +1159,7 @@ impl MetalRenderer {
             display_link_attached,
             take_drawable,
             frosted_backdrop,
+            initial_opaque,
         )
     }
 
@@ -1170,6 +1172,7 @@ impl MetalRenderer {
         display_link_attached: Option<Arc<AtomicBool>>,
         take_drawable: Option<RawDrawableTakeFn>,
         frosted_backdrop: bool,
+        initial_opaque: bool,
     ) -> Result<Self, RenderError> {
         Self::new_for_layer_with_ops(
             ctx,
@@ -1180,7 +1183,7 @@ impl MetalRenderer {
             display_link_attached,
             take_drawable,
             &mut |c, l, pw, ph, dpr, att, td| {
-                MetalPresenter::new(c, l, pw, ph, dpr, att, td, frosted_backdrop)
+                MetalPresenter::new(c, l, pw, ph, dpr, att, td, frosted_backdrop, initial_opaque)
             },
         )
     }
@@ -1531,7 +1534,7 @@ impl MetalRenderer {
             width.clamp(1, MAX_SURFACE_DIM),
             height.clamp(1, MAX_SURFACE_DIM),
         );
-        let unpadded = u64::from(w) * 4;
+        let unpadded = u64::from(w) * 8;
         let align = TEXTURE_UPLOAD_ROW_ALIGNMENT;
         let row_pitch = (unpadded.div_ceil(align) * align) as u32;
         let total = u64::from(row_pitch) * u64::from(h);
@@ -1549,18 +1552,13 @@ impl MetalRenderer {
         let ptr = map_fn(&readback.buffer)?;
         let mapped = unsafe { std::slice::from_raw_parts(ptr.cast_const(), total as usize) };
         let (u, p) = (unpadded as usize, row_pitch as usize);
-        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+        let dst_row_bytes = (w as usize) * 4;
+        let mut pixels = vec![0u8; dst_row_bytes * (h as usize)];
         for r in 0..h as usize {
-            pixels[r * u..(r + 1) * u].copy_from_slice(&mapped[r * p..r * p + u]);
-        }
-        for px in pixels.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-            if px[3] != 0 && px[3] != 255 {
-                let inv = 255.0 / px[3] as f32;
-                px[..3].iter_mut().for_each(|ch| {
-                    *ch = linear_to_srgb_u8(srgb_u8_to_linear(*ch) * inv);
-                });
-            }
+            decode_premul_f16_rgba_row(
+                &mapped[r * p..r * p + u],
+                &mut pixels[r * dst_row_bytes..(r + 1) * dst_row_bytes],
+            );
         }
         Ok(RgbaImage {
             width: w,
@@ -2054,7 +2052,7 @@ impl MetalRenderer {
             &self.tracker,
             w,
             h,
-            MTLPixelFormat::BGRA8Unorm_sRGB,
+            MTLPixelFormat::RGBA16Float,
             MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead,
         )
     }
@@ -3858,7 +3856,7 @@ fn make_offscreen(
         tracker,
         cw,
         ch,
-        MTLPixelFormat::BGRA8Unorm_sRGB,
+        MTLPixelFormat::RGBA16Float,
         MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead,
     )?;
     Ok(OffscreenTarget {

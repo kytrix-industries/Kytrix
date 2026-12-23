@@ -2,79 +2,91 @@
 
 ## 1. Dark-Only 100% Glass-Native Surface Stack
 
-Kytrix uses a single dark-only **Glass-Native** material hierarchy built on a **Hybrid Layered Frosted Glass** architecture. When OS behind-window blur is active (`frosted_backdrop`), the window clears directly to premultiplied linear `canvas_frosted` (`#16161A @ 0.64`) over zero-copy OS compositor blur (`Windows.UI.Composition` `HostBackdropBrush + D2D1GaussianBlur(28.0)`, macOS `NSVisualEffectView` `BehindWindow` / `UnderWindowBackground` / `Active`, or Wayland `ext_background_effect_manager_v1`), falling back seamlessly to opaque `#16161A @ 1.0` (`palette.canvas`) when degraded or headless. Every panel, overlay, card, and interactive control sits over this uniform frosted canvas (`GlassPanel`, `GlassFloating`, `GlassModal`, and translucent `SectionCard`). Opaque grey control fills and decorative rest borders are permanently retired: all containers and controls are **borderless (`0px`) at rest** and distinguish hierarchy through a linear-calibrated lifted white-glass (and semantic color-glass) alpha ladder.
+Kytrix uses a single dark-only **Glass-Native** material hierarchy built on a **Hybrid Layered Frosted Glass** architecture governed by the 3-state `CanvasBackdropMode::{PreTintedMaterial, RawBlur, Opaque}` contract:
 
-Upper crates (`widget`, `widgets/*`, `kytrix`) may only construct surfaces through public `SurfaceRole` or standard `ui::controls` wrappers. Floating glass surfaces (`GlassFloating`, `GlassModal`) are crate-internal (`pub(crate) enum OverlaySurfaceRole`) and accessible externally solely through the closed 7-type overlay suite (`Select`, `Combobox`, `DropdownMenu`/`ContextMenu`, `Popover`, `HoverCard`, `Tooltip`, `ModalShell`/`ConfirmDialog`).
+- **Windows (`PreTintedMaterial`)**: Layer-0 `Windows.UI.Composition` 5-node luminosity-compressed dark glass (`HostBackdropBrush -> GaussianBlur(30.0) -> Saturation(1.38) -> ColorMatrix(SDR/CCCS) -> Blend(Darken, #323238)`) clamps `#000000 -> #121216` and `#FFFFFF -> #313135` (`#323238` hard ceiling across SDR and Win11 HDR/ACM), while Kytrix clears `Canvas` to `Color::TRANSPARENT` and resolves linear premultiplied output through `P_SRGB_PREMUL_RESOLVE` into an `R8G8B8A8_UNORM` swapchain (`RGB_srgb <= A`, zero AA halos).
+- **macOS 15 (`PreTintedMaterial`)**: Layer-0 `NSVisualEffectView` (`NSVisualEffectMaterial::Sidebar`, `BehindWindow`, `Active`, inheriting `NSAppearanceNameDarkAqua`) provides Finder-sidebar-grade adaptive dark vibrancy while Metal renders 1-pass directly to `MTLPixelFormat::RGBA16Float` + `kCGColorSpaceLinearSRGB` (`wantsExtendedDynamicRangeContent = false`) over `Color::TRANSPARENT` clear.
+- **Linux Wayland (`RawBlur`)**: `ext_background_effect_manager_v1` behind-window raw blur uses `canvas_raw_blur` (`#141418 @ 0.84`, mathematically guaranteeing `RGB_srgb <= A` across all AA coverages) with 1-pass Vulkan rendering.
+- **Fallback / Headless / Reduce Transparency (`Opaque`)**: Clears directly to opaque `palette.canvas` (`#141418 @ 1.0`).
+
+Macro glass containers (`GlassPanel`, `ChromeWell`, `GlassFloating`, `GlassModal`, and `Tooltip`) carry a subtle `1px` specular glass rim (`border_glass_rim` / `border_glass_rim_floating`) to anchor glass planes cleanly against dark and bright wallpapers. All micro surfaces and interactive controls (`SectionCard`, `InputWell`, `Control`, `FlatRow`, buttons, toggles, badges, alerts, `Kbd`) remain strictly **borderless (`0px`) at rest** and distinguish hierarchy through calibrated translucent glass fills.
+
+Upper crates (`widget`, `widgets/*`, `kytrix`) may only construct surfaces through public `SurfaceRole` or standard `ui::controls` wrappers (direct references to `border_glass_rim` / `border_glass_rim_floating` are forbidden outside `crates/ui`). Floating glass surfaces (`GlassFloating`, `GlassModal`) are crate-internal (`pub(crate) enum OverlaySurfaceRole`) and accessible externally solely through the closed 7-type overlay suite (`Select`, `Combobox`, `DropdownMenu`/`ContextMenu`, `Popover`, `HoverCard`, `Tooltip`, `ModalShell`/`ConfirmDialog`).
 
 ### 1.1 Public `SurfaceRole`
 
 | Role | Fill / Base (Premultiplied Linear) | Backdrop Blur | Border | Radius | Notes |
 | --- | --- | --- | --- | --- | --- |
-| `SurfaceRole::Canvas` | `VisualStyle::default()` (clear color: `canvas_frosted` `#16161A @ 0.64` when frosted, `canvas` `#16161A @ 1.0` fallback via `Theme::resolved_canvas_color`) | None | None | `0px` (`none`) | Root clear surface over OS behind-window blur (`28px` D2D1 / `UnderWindowBackground` / Wayland blur); desktop `TitleBar` (`40px`) and `StatusBar` (`24px`) sit transparently on `Canvas` via `VisualStyle::default()` |
-| `SurfaceRole::GlassPanel` | `rgba(34, 34, 42, 0.78)` (`palette.glass_panel`) | None (`0px`) | None (`0px`) | `4px` (`radius.base`) | Workspace docked panes and primary borderless glass containers; relies on OS behind-window blur (`~0.92` effective opacity) with zero in-app Kawase passes so steady workspace ticks stay 100% partial-scissor (active drag/drop highlights preserve `accent_border`) |
-| `SurfaceRole::SectionCard` | `WHITE @ 0.007` (`palette.section_card`) | None | None (`0px`) | `4px` (`radius.base`) | Borderless translucent grouping sub-panels inside panes, settings sections, and cards (`12px` padding, `8px` gap) |
-| `SurfaceRole::InputWell` | `WHITE @ 0.012` (`palette.input_well`) | None | None (`0px` at rest) | `4px` (`radius.base`) | Borderless lifted frosted-glass surface for `TextInput`, `SearchInput`, `SecretInput`, `NumberInput`, `Combobox` search input, and `SegmentedControl` tracks (inputs render `1px` `accent`/`danger` stroke + glow strictly on `:focus-within` / `invalid`) |
-| `SurfaceRole::Control` | `WHITE @ 0.015` rest (`palette.control`, hover `WHITE @ 0.028`, press `WHITE @ 0.008`) | None | None (`0px`) | `4px` (`radius.base`) | Unified borderless frosted-glass interactive surface for `Button(Default)`, `Select`/`MultiSelect`/`Combobox`/`MultiCombobox` triggers, `TabBar` active tab, `Badge(Neutral)`, `Kbd`, and `TitleBar` triggers |
-| `SurfaceRole::FlatRow` | `Color::TRANSPARENT` rest | None | None (`0px`) | `4px` (`radius.base`) | List rows, menu items, table rows, and `Button(Ghost)`; hover uses `hover_veil` (`WHITE @ 0.018`), press uses luminous `active_veil` (`WHITE @ 0.008`) |
+| `SurfaceRole::Canvas` | `VisualStyle::default()` (clear color via `Theme::resolved_canvas_color(mode)`: `TRANSPARENT` for `PreTintedMaterial`, `canvas_raw_blur` `#141418 @ 0.84` for `RawBlur`, `canvas` `#141418 @ 1.0` for `Opaque`) | None | None | `0px` (`none`) | Root clear surface over OS behind-window material; desktop `TitleBar` (`36px`), `StatusBar` (`24px`), and `4px` workspace/splitter grooves expose `Canvas` cleanly |
+| `SurfaceRole::GlassPanel` | `rgba(22, 22, 28, 0.54)` (`palette.glass_panel`) | None (`0px`) | `1px` `border_glass_rim` (`WHITE @ 0.032`) | `4px` (`radius.base`) | Workspace docked panes and primary macro glass containers; zero in-app Kawase passes so steady workspace ticks stay 100% partial-scissor (active drag/drop highlights preserve `accent_border`) |
+| `SurfaceRole::SectionCard` | `WHITE @ 0.008` (`palette.section_card`) | None | None (`0px`) | `4px` (`radius.base`) | Borderless translucent grouping sub-panels inside panes, settings sections, and cards (`12px` padding, `8px` gap) |
+| `SurfaceRole::InputWell` | `WHITE @ 0.012` (`palette.input_well`) | None | None (`0px` at rest) | `4px` (`radius.base`) | Borderless lifted frosted-glass surface for in-panel `TextInput`, `SearchInput`, `SecretInput`, `NumberInput`, `Combobox` search input, and `SegmentedControl` tracks (inputs render `1px` `accent`/`danger` stroke + glow strictly on `:focus-within` / `invalid`) |
+| `SurfaceRole::Control` | `WHITE @ 0.016` rest (`palette.control`, hover `WHITE @ 0.030`, press `WHITE @ 0.009`) | None | None (`0px`) | `4px` (`radius.base`) | Unified borderless frosted-glass interactive surface for `Button(Default)`, `Select`/`MultiSelect`/`Combobox`/`MultiCombobox` triggers, `TabBar` active tab, `Badge(Neutral)`, and `Kbd` |
+| `SurfaceRole::FlatRow` | `Color::TRANSPARENT` rest | None | None (`0px`) | `4px` (`radius.base`) | List rows, menu items, table rows, and `Button(Ghost)`; hover uses `hover_veil` (`WHITE @ 0.018`), press uses luminous `active_veil` (`WHITE @ 0.009`) |
+| `SurfaceRole::ChromeWell` | `rgba(10, 10, 14, 0.28)` rest (`palette.chrome_well`, hover `rgba(10, 10, 14, 0.36)`) | None (`0px`) | `1px` `border_glass_rim` (`WHITE @ 0.032`) | `4px` (`radius.base`) | Subtractive recessed smoked dark-glass slot for translucent shell controls (`TitleBar` `SearchInput` with `.chrome_well(true)`); hover deepens smoke rather than flashing white; `:focus-within` shifts border to `accent` + `6px` glow |
 
 ### 1.2 Crate-Internal `OverlaySurfaceRole`
 
 | Role | Fill / Base | Backdrop Blur | Border | Radius | Shadow & Scrim |
 | --- | --- | --- | --- | --- | --- |
-| `OverlaySurfaceRole::GlassFloating` | `rgba(32, 32, 40, 0.84)` (`palette.glass_floating`) | `32px` | None (`0px`) | `4px` (`radius.base`) | `shadow_floating` (`offset (0, 12)`, `blur 28px`, `spread -2px`, `BLACK @ 0.68`); `shadow_tooltip` (`offset (0, 6)`, `blur 16px`, `spread -2px`, `BLACK @ 0.56`) for `Tooltip` |
-| `OverlaySurfaceRole::GlassModal` | `rgba(30, 30, 38, 0.88)` (`palette.glass_modal`) | `36px` | None (`0px`) | `4px` (`radius.base`) | `shadow_modal` (`offset (0, 18)`, `blur 42px`, `spread -4px`, `BLACK @ 0.78`); backdrop `scrim` `rgba(8, 8, 11, 0.64)` |
+| `OverlaySurfaceRole::GlassFloating` | `rgba(26, 26, 33, 0.80)` (`palette.glass_floating`) | `32px` | `1px` `border_glass_rim_floating` (`WHITE @ 0.048`) | `4px` (`radius.base`) | `shadow_floating` (`offset (0, 12)`, `blur 28px`, `spread -2px`, `BLACK @ 0.68`); `shadow_tooltip` (`offset (0, 6)`, `blur 16px`, `spread -2px`, `BLACK @ 0.56`) for `Tooltip` |
+| `OverlaySurfaceRole::GlassModal` | `rgba(24, 24, 31, 0.86)` (`palette.glass_modal`) | `36px` | `1px` `border_glass_rim_floating` (`WHITE @ 0.048`) | `4px` (`radius.base`) | `shadow_modal` (`offset (0, 18)`, `blur 42px`, `spread -4px`, `BLACK @ 0.78`); backdrop `scrim` `rgba(8, 8, 11, 0.56)` |
 
-`Theme::overlay_surface_visual(&self, role: OverlaySurfaceRole) -> VisualStyle` is `pub(crate)` so upper crates cannot fabricate arbitrary floating glass boxes outside `OverlayPortal`. `Tooltip` and widget floating HUDs (`candlestick` floating action/auto-Y HUDs, `liquidations`/`market_trades` `jump_pill`) are also borderless (`0px` outer border), separated from the canvas by frosted fills and elevation shadows while preserving WCAG contrast (`text_primary >= 10.0`, `text_secondary`/`market_*` `>= 4.5`) and `GlassPanel > Canvas` luminance separation.
+`Theme::overlay_surface_visual(&self, role: OverlaySurfaceRole) -> VisualStyle` is `pub(crate)` so upper crates cannot fabricate arbitrary floating glass boxes outside `OverlayPortal`. `Tooltip` shares `GlassFloating` styling (`glass_floating` + `1px border_glass_rim_floating` + `shadow_tooltip`), while widget floating HUDs (`candlestick` floating action/auto-Y HUDs, `liquidations`/`market_trades` `jump_pill`) remain borderless (`0px`). Every foreground token is dual-bound verified across both the white-backdrop ceiling (`#323238`), dark-backdrop floor (`#141418`), Wayland `RawBlur` (`#141418 @ 0.84` over `#FFFFFF`), and `Opaque` (`#141418`) (`text_primary >= 10.0`, `text_secondary >= 5.5`, all 4 semantic `*_soft` badges `>= 4.5` WCAG AA).
 
 ---
 
-## 2. Hybrid Layered Frosted Glass (`Theme::resolved_canvas_color` & Dual-Source `P_BD_COMP`)
+## 2. Hybrid Layered Frosted Glass (`CanvasBackdropMode` & Dual-Source `P_BD_COMP`)
 
-- **Canvas Clear Color**: `CANVAS_FROSTED_ALPHA = 0.64` (`palette.canvas_frosted = Color::rgba8(22, 22, 26, 163)`), with opaque fallback `palette.canvas = #16161A` (`alpha = 1.0`). `Theme::resolved_canvas_color(&self, frosted_active: bool) -> Color` selects `canvas_frosted` when `config.frosted_backdrop && host.backdrop_blur_available() && renderer.supports_translucent_surface()` is true, and `canvas` otherwise (including RDP, disabled OS transparency, macOS Reduce Transparency, unsupported Wayland/Vulkan, and Headless). Window focus loss (`WM_KILLFOCUS` / inactive window) preserves active frosted glass.
-- **Zero-Kawase Docked Panes (`SurfaceRole::GlassPanel`)**: Docked panes render in a single batched `EffectQuad` pass (`rgba(34, 34, 42, 0.78)`) with `backdrop_blur = 0.0` (0 Kawase passes, 0 offscreen copies, 0 auxiliary backdrop VRAM when no floating overlay is open).
-- **Dual-Source Blending Overlays (`P_BD_COMP`)**: `OverlaySurfaceRole::GlassFloating` (`32px` Dual-Kawase, `rgba(32, 32, 40, 0.84)`) and `OverlaySurfaceRole::GlassModal` (`36px` Dual-Kawase, `rgba(30, 30, 38, 0.88)`) composite blurred in-app content via Dual-Source Blending (`color0 = float4(rgb_premul, sa) * mask`, `color1 = float4(0, 0, 0, mask)`, `Src = ONE`, `Dst = INV_SRC1_ALPHA`, premultiplied-safe dithering `rgb <= sa`) so rounded AA corners and underlying translucent canvas alpha (`0.64`) are preserved without double-alpha compounding or dark halos.
+- **3-State `CanvasBackdropMode`**: `Theme::resolved_canvas_color(&self, mode: CanvasBackdropMode) -> Color` maps `PreTintedMaterial => Color::TRANSPARENT`, `RawBlur => palette.canvas_raw_blur` (`CANVAS_RAW_BLUR_ALPHA = 0.84`, `#141418 @ 0.84`), and `Opaque => palette.canvas` (`#141418 @ 1.0`). `DesktopApp` resolves the effective mode from `config.frosted_backdrop`, `host.canvas_backdrop_mode()`, and `renderer.supports_translucent_surface()`, downgrading cleanly to `Opaque` under RDP, disabled OS transparency, macOS Reduce Transparency, unsupported Wayland/Vulkan, or Headless. Window focus loss (`WM_KILLFOCUS` / inactive window) preserves active frosted glass.
+- **Zero-Kawase Docked Panes (`SurfaceRole::GlassPanel`)**: Docked panes render in a single batched `EffectQuad` pass (`rgba(22, 22, 28, 0.54)` + `1px border_glass_rim`, interior SDF fast-skip in `quad` shaders) with `backdrop_blur = 0.0` (0 Kawase passes, 0 offscreen copies, 0 extra quads, 0 damage-rect expansion, 100% partial-scissor preservation).
+- **Dual-Source Blending Overlays (`P_BD_COMP`)**: `OverlaySurfaceRole::GlassFloating` (`32px` Dual-Kawase, `rgba(26, 26, 33, 0.80)`) and `OverlaySurfaceRole::GlassModal` (`36px` Dual-Kawase, `rgba(24, 24, 31, 0.86)`) composite blurred in-app content via Dual-Source Blending (`color0 = float4(rgb_premul, sa) * mask`, `color1 = float4(0, 0, 0, mask)`, `Src = ONE`, `Dst = INV_SRC1_ALPHA`, premultiplied-safe dithering `rgb <= sa`) so rounded AA corners and underlying transparent/translucent canvas alpha are preserved without double-alpha compounding or dark halos.
 
 ---
 
 ## 3. Three-Tier `TerminalPalette` Tokens
 
-### 3.1 Tier 1 & 2: Glass-Native Surfaces, Veils, Dividers & Shadows
+### 3.1 Tier 1 & 2: Glass-Native Surfaces, Veils, Rims, Dividers & Shadows
 
-Because Kytrix composites in premultiplied linear RGB (`Color::to_premul_linear`), translucent `WHITE @ α` fills are calibrated in linear space so every lifted frosted step remains crisp over the uniform frosted obsidian canvas while maintaining WCAG contrast (`text_primary >= 10.0`, `text_secondary` / semantic foregrounds `>= 4.5`):
+Because Kytrix composites in premultiplied linear RGB (`Color::to_premul_linear`), translucent `WHITE @ α` and smoked dark-glass fills are calibrated in linear space so every surface layer stays cohesive across both pure-white and pure-black behind-window backdrops while meeting dual-bound WCAG AA / APCA targets:
 
 | Token | Value (Linear Alpha / Hex) | Usage |
 | --- | --- | --- |
-| `canvas` | `#16161A` | Opaque fallback window background & clear color (Headless / degraded OS) |
-| `canvas_frosted` | `rgba8(22, 22, 26, 163)` (`#16161A @ 0.64`) | Translucent frosted window clear tint over OS behind-window blur |
-| `glass_panel` | `rgba(34, 34, 42, 0.78)` | Borderless docked workspace panes |
-| `section_card` | `WHITE @ 0.007` | Borderless grouped settings/sub-section cards & `RadioCard` rest |
-| `input_well` | `WHITE @ 0.012` | Borderless frosted-glass input field & `SegmentedControl` track rest |
-| `input_hover` | `WHITE @ 0.022` | Lifted frosted-glass input field hover (no border) |
-| `control` | `WHITE @ 0.015` | Default frosted-glass control fill (`Button(Default)`, `Select`/`Combobox` trigger, active `TabBar`, `Badge(Neutral)`, `Kbd`) |
-| `control_hover` | `WHITE @ 0.028` | Hovered frosted-glass control fill; also `SegmentedControl` sliding capsule and unchecked `Switch`/`Checkbox`/`Radio` rest |
-| `control_press` | `WHITE @ 0.008` | Pressed luminous-attenuation frosted fill (lower luminance than `control`, zero black mud, zero press scale) |
-| `control_elevated` | `WHITE @ 0.042` | Elevated hover fill for unchecked `Switch`/`Checkbox`/`Radio` micro-controls |
-| `glass_floating` | `rgba(32, 32, 40, 0.84)` | Borderless popovers, menus, selects, hover cards, tooltips, floating HUDs |
-| `glass_modal` | `rgba(30, 30, 38, 0.88)` | Borderless `ModalShell` & `ConfirmDialog` |
-| `scrim` | `rgba(8, 8, 11, 0.64)` | Modal backdrop dimmer |
+| `canvas` | `#141418` | Opaque fallback window background & clear color (Headless / degraded OS / Reduce Transparency) |
+| `canvas_raw_blur` | `rgba(20, 20, 24, 0.84)` (`CANVAS_RAW_BLUR_ALPHA = 0.84`) | Compensated dark clear tint over raw untinted compositor blur (Linux Wayland `RawBlur`) |
+| `glass_panel` | `rgba(22, 22, 28, 0.54)` | Docked workspace panes (paired with `1px border_glass_rim` inside `SurfaceRole::GlassPanel`) |
+| `chrome_well` | `rgba(10, 10, 14, 0.28)` | Subtractive recessed smoked dark-glass rest fill for translucent shell inputs (`SurfaceRole::ChromeWell`) |
+| `chrome_well_hover` | `rgba(10, 10, 14, 0.36)` | Subtractive hover fill for `SurfaceRole::ChromeWell` |
+| `section_card` | `WHITE @ 0.008` | Borderless grouped settings/sub-section cards & `RadioCard` rest |
+| `input_well` | `WHITE @ 0.012` | Borderless frosted-glass in-panel input field & `SegmentedControl` track rest |
+| `input_hover` | `WHITE @ 0.022` | Lifted frosted-glass in-panel input field hover (no border) |
+| `control` | `WHITE @ 0.016` | Default frosted-glass control fill (`Button(Default)`, `Select`/`Combobox` trigger, active `TabBar`, `Badge(Neutral)`, `Kbd`) |
+| `control_hover` | `WHITE @ 0.030` | Hovered frosted-glass control fill; also `SegmentedControl` sliding capsule and unchecked `Switch`/`Checkbox`/`Radio` rest |
+| `control_press` | `WHITE @ 0.009` | Pressed luminous-attenuation frosted fill (lower luminance than `control`, zero black mud, zero press scale) |
+| `control_elevated` | `WHITE @ 0.044` | Elevated hover fill for unchecked `Switch`/`Checkbox`/`Radio` micro-controls |
+| `glass_floating` | `rgba(26, 26, 33, 0.80)` | Popovers, menus, selects, hover cards, tooltips, floating HUDs (paired with `1px border_glass_rim_floating` in `OverlaySurfaceRole::GlassFloating` / `Tooltip`) |
+| `glass_modal` | `rgba(24, 24, 31, 0.86)` | `ModalShell` & `ConfirmDialog` (paired with `1px border_glass_rim_floating`) |
+| `scrim` | `rgba(8, 8, 11, 0.56)` | Modal backdrop dimmer |
 | `hover_veil` | `WHITE @ 0.018` | Transparent `FlatRow`, `Button(Ghost)`, `MenuItem`, and inactive tab hover fill |
-| `active_veil` | `WHITE @ 0.008` | Transparent `FlatRow`, `Button(Ghost)`, `MenuItem`, and inactive tab pressed attenuation fill |
-| `divider` | `WHITE @ 0.06` | `1px` structural horizontal/vertical `Separator` |
-| `grid_line` | `WHITE @ 0.04` | Chart/table hairline grid |
+| `active_veil` | `WHITE @ 0.009` | Transparent `FlatRow`, `Button(Ghost)`, `MenuItem`, and inactive tab pressed attenuation fill |
+| `border_glass_rim` | `WHITE @ 0.032` | `crates/ui`-only `1px` specular glass rim for `SurfaceRole::GlassPanel` & `SurfaceRole::ChromeWell` (banned in upper crates) |
+| `border_glass_rim_floating` | `WHITE @ 0.048` | `crates/ui`-only `1px` elevated specular glass rim for `GlassFloating`, `GlassModal`, and `Tooltip` (banned in upper crates) |
+| `divider` | `WHITE @ 0.05` | `1px` structural horizontal/vertical `Separator` |
+| `grid_line` | `WHITE @ 0.035` | Chart/table hairline grid |
 | `shadow_floating` | `(0, 12)`, blur `28px`, spread `-2px`, `BLACK @ 0.68` | Floating overlays & floating HUD cards |
 | `shadow_modal` | `(0, 18)`, blur `42px`, spread `-4px`, `BLACK @ 0.78` | Modals & dialogs |
 | `shadow_tooltip` | `(0, 6)`, blur `16px`, spread `-2px`, `BLACK @ 0.56` | Tooltips & compact chart HUD pills |
 
-Obsolete opaque/decorative-border tokens (`control_subtle`, `border_subtle`, `border_default`, `border_glass_rim_strong`, `success_border`, `warning_border`, `danger_border`, `info_border`, `market_up_border`, `market_down_border`) are permanently deleted. Functional strokes remain strictly limited to structural `Separator` (`divider`), `grid_line`, input `:focus-within`/`invalid` strokes, keyboard `:focus-visible` rings, active drag/drop pane highlights (`accent_border`), `TabBar` underline indicators, and photo-overlay `media_badge_border`.
+Obsolete opaque/decorative-border and legacy frosted tokens (`control_subtle`, `border_subtle`, `border_default`, `border_glass_rim_strong`, `success_border`, `warning_border`, `danger_border`, `info_border`, `market_up_border`, `market_down_border`, `CANVAS_FROSTED_ALPHA`, `canvas_frosted`, `frosted_backdrop_active`, `set_frosted_backdrop_active`) are permanently deleted. Outside `crates/ui`'s macro glass rims, functional strokes remain strictly limited to structural `Separator` (`divider`), `grid_line`, input `:focus-within`/`invalid` strokes, keyboard `:focus-visible` rings, active drag/drop pane highlights (`accent_border`), `TabBar` underline indicators, and photo-overlay `media_badge_border`.
 
-### 3.2 Tier 3: Text Hierarchy & Warm Titanium Accent
+### 3.2 Tier 3: Calibrated Warm-Titanium Text Hierarchy & Accent
 
 | Token | Value | Role |
 | --- | --- | --- |
-| `text_primary` | `#EDEBE6` | Primary headings, active labels, key figures |
-| `text_secondary` | `#A9A7A3` | Body copy, inactive tab labels, icons |
-| `text_muted` | `#858380` | Placeholders, metadata, timestamps, scrollbar rest thumb |
-| `text_dim` | `#575554` | Disabled text, subtle axis ticks |
+| `text_primary` | `#F2F0EB` | Primary headings, active labels, key figures (`>= 10:1` WCAG across all glass modes) |
+| `text_secondary` | `#B8B5AE` | Body copy, inactive tab labels, icons (`>= 5.5:1` WCAG across all glass modes) |
+| `text_muted` | `#928F8A` | Placeholders, metadata, timestamps, scrollbar rest thumb |
+| `text_dim` | `#696662` | Disabled text, subtle axis ticks |
 | `accent` | `#DDD6C7` | Primary warm titanium accent (active CTA, focused input border, checked toggle fill) |
 | `accent_hover` | `#EAE4D8` | Primary accent hover |
 | `accent_press` | `#C4BCB0` | Primary accent press |
@@ -87,16 +99,16 @@ Obsolete opaque/decorative-border tokens (`control_subtle`, `border_subtle`, `bo
 
 ### 3.3 Constant System State Colors vs Market Semantic Colors
 
-**Hard Architectural Boundary**: System operational status (`success`, `warning`, `danger`, `info`) MUST NEVER flip when the user switches `MarketColorScheme` between `International` (green up / red down) and `Asia` (red up / green down). Semantic buttons (`Buy`, `Sell`, `Danger`), `Badge`, and `AlertBanner` are borderless translucent colored glass (`*_soft` rest `@ 0.09`; interactive button hover `@ 0.15`, press `@ 0.05`).
+**Hard Architectural Boundary**: System operational status (`success`, `warning`, `danger`, `info`) MUST NEVER flip when the user switches `MarketColorScheme` between `International` (green up / red down) and `Asia` (red up / green down). Semantic buttons (`Buy`, `Sell`, `Success`, `Danger`), `Badge`, and `AlertBanner` are borderless translucent colored glass (`*_soft` rest `@ 0.055` linear so every badge clears `>= 4.5:1` WCAG AA even over `#323238` white-ceiling glass; interactive button hover `@ 0.11`, press `@ 0.035`).
 
 | Category | Token | Hex / Derivation | Allowed Usage |
 | --- | --- | --- | --- |
-| **System State (Constant)** | `success` / `success_soft` | `#3CCB8C` / `@ 0.09` | Connected WebSocket, healthy venue, saved/verified state, `ProgressBar` success, `AlertBanner` success, `BadgeTone::Success` |
-| **System State (Constant)** | `warning` / `warning_soft` | `#E5A84B` / `@ 0.09` | Degraded latency, stale cache, non-destructive caution |
-| **System State (Constant)** | `danger` / `danger_soft` | `#EF6E78` / `@ 0.09` | Validation errors, connection failures, destructive actions, `ProgressBar` danger |
-| **System State (Constant)** | `info` / `info_soft` | `#7DA5D8` / `@ 0.09` | Informational notices, updates, neutral callouts |
-| **Market Direction (`MarketColorScheme`)** | `market_up` / `market_up_soft` | `International`: `#3CCB8C`; `Asia`: `#EF6E78` (`@ 0.09`) | Price gain, positive PnL, bid side, bullish candlestick, `ButtonTone::Buy`, `BadgeTone::Up` |
-| **Market Direction (`MarketColorScheme`)** | `market_down` / `market_down_soft` | `International`: `#EF6E78`; `Asia`: `#3CCB8C` (`@ 0.09`) | Price drop, negative PnL, ask side, bearish candlestick, `ButtonTone::Sell`, `BadgeTone::Down` |
+| **System State (Constant)** | `success` / `success_soft` | `#42D696` / `@ 0.055` | Connected WebSocket, healthy venue, saved/verified state, `ProgressBar` success, `AlertBanner` success, `BadgeTone::Success`, `ButtonTone::Success` |
+| **System State (Constant)** | `warning` / `warning_soft` | `#ECB054` / `@ 0.055` | Degraded latency, stale cache, non-destructive caution |
+| **System State (Constant)** | `danger` / `danger_soft` | `#F7808A` / `@ 0.055` | Validation errors, connection failures, destructive actions, `ProgressBar` danger |
+| **System State (Constant)** | `info` / `info_soft` | `#84AEE2` / `@ 0.055` | Informational notices, updates, neutral callouts |
+| **Market Direction (`MarketColorScheme`)** | `market_up` / `market_up_soft` | `International`: `#42D696`; `Asia`: `#F7808A` (`@ 0.055`) | Price gain, positive PnL, bid side, bullish candlestick, `ButtonTone::Buy`, `BadgeTone::Up` |
+| **Market Direction (`MarketColorScheme`)** | `market_down` / `market_down_soft` | `International`: `#F7808A`; `Asia`: `#42D696` (`@ 0.055`) | Price drop, negative PnL, ask side, bearish candlestick, `ButtonTone::Sell`, `BadgeTone::Down` |
 
 ---
 
@@ -117,7 +129,8 @@ Each entry provides `{ foreground: Color, background: Color, border: Color, dot:
 ### 4.2 Data-Visualization Semantic Scales
 
 - **`chart_series: [Color; 6]`**: `[#E5A84B, #7DA5D8, #B29AF0, #5CC2B6, #E57A9E, #A8A6A1]` (accessible via `Theme::series_color(index)`).
-- **`sentiment_scale: [Color; 5]`**: `[danger (#EF6E78), #E58E5C, warning (#E5A84B), #74C69D, success (#3CCB8C)]` (5-step Fear-to-Greed scale).
-- **`severity_scale: [Color; 4]`**: `[info (#7DA5D8), warning (#E5A84B), #E5805B, danger (#EF6E78)]` (4-step intensity/alert scale).
-- **`chart_canvas: Color`**: `#101216` deep obsidian plot backdrop for candlestick/chart panes.
+- **`sentiment_scale: [Color; 5]`**: `[danger (#F7808A), #E58E5C, warning (#ECB054), #74C69D, success (#42D696)]` (5-step Fear-to-Greed scale).
+- **`severity_scale: [Color; 4]`**: `[info (#84AEE2), warning (#ECB054), #E5805B, danger (#F7808A)]` (4-step intensity/alert scale).
+- **`chart_canvas: Color`**: `rgba(14, 16, 20, 0.26)` light smoked translucent plot wash for embedded sub-chart boxes (`prediction_market`, `market_indices`), while full-pane `candlestick` `plot_box` stays transparent directly over `GlassPanel` to avoid redundant full-viewport double overdraw while preserving unified glass continuity.
+- **`chart_contrast_ink: Color`**: `#101216` decoupled opaque dark ink strictly for high-luminance chart tag foregrounds and hover dimming masks (`cargo xtask audit` forbids passing `chart_contrast_ink` to `.with_background(...)` in `crates/widgets/*`).
 - **`media_badge_bg: Color` / `media_badge_border: Color`**: `rgba(16, 18, 22, 0.82)` and `WHITE @ 0.14` dark translucent media overlay badge tokens for `x` and media cards.

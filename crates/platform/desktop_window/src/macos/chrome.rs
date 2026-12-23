@@ -6,7 +6,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSUserDefaults, ns_string};
 use smallvec::SmallVec;
 
-use crate::types::{ChromeLayout, PointF, SizeF};
+use crate::types::{CanvasBackdropMode, ChromeLayout, PointF, SizeF};
 
 pub const MACOS_TRAFFIC_LIGHT_INSET_LEFT: f32 = 72.0;
 pub const MACOS_TITLEBAR_HEIGHT: f32 = 36.0;
@@ -514,9 +514,9 @@ pub(crate) fn perform_titlebar_double_click(window: &NSWindow, resizable: bool) 
 pub(crate) fn canvas_background_rgb(dark_mode: bool) -> (f64, f64, f64) {
     if dark_mode {
         (
-            f64::from(0x16) / 255.0,
-            f64::from(0x16) / 255.0,
-            f64::from(0x1A) / 255.0,
+            f64::from(0x14) / 255.0,
+            f64::from(0x14) / 255.0,
+            f64::from(0x18) / 255.0,
         )
     } else {
         (
@@ -527,12 +527,23 @@ pub(crate) fn canvas_background_rgb(dark_mode: bool) -> (f64, f64, f64) {
     }
 }
 
-pub(crate) fn resolve_macos_frosted_active(requested: bool, reduce_transparency: bool) -> bool {
-    requested && !reduce_transparency
+pub(crate) fn resolve_macos_backdrop_mode(
+    requested: bool,
+    reduce_transparency: bool,
+) -> CanvasBackdropMode {
+    if requested && !reduce_transparency {
+        CanvasBackdropMode::PreTintedMaterial
+    } else {
+        CanvasBackdropMode::Opaque
+    }
 }
 
-pub(crate) fn update_window_background(window: &NSWindow, dark_mode: bool, frosted_active: bool) {
-    if frosted_active {
+pub(crate) fn update_window_background(
+    window: &NSWindow,
+    dark_mode: bool,
+    mode: CanvasBackdropMode,
+) {
+    if mode.is_translucent() {
         window.setOpaque(false);
         window.setBackgroundColor(Some(&NSColor::clearColor()));
     } else {
@@ -548,7 +559,7 @@ pub(crate) fn configure_window_chrome(
     borderless_chrome: bool,
     resizable: bool,
     dark_mode: bool,
-    frosted_active: bool,
+    mode: CanvasBackdropMode,
 ) {
     if borderless_chrome {
         window.setTitlebarAppearsTransparent(true);
@@ -559,10 +570,10 @@ pub(crate) fn configure_window_chrome(
         behavior |= NSWindowCollectionBehavior::FullScreenPrimary;
         window.setCollectionBehavior(behavior);
     }
-    if frosted_active {
+    if mode.is_translucent() {
         window.setHasShadow(true);
     }
-    update_window_background(window, dark_mode, frosted_active);
+    update_window_background(window, dark_mode, mode);
 }
 
 pub(crate) fn is_in_drag_region(pt: PointF, dpr: f32, chrome: &ChromeLayout) -> bool {

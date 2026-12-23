@@ -36,7 +36,7 @@ pub fn curve_color(theme: &Theme, color_idx: u8) -> Color {
 
 pub fn contrast_fg(theme: &Theme, bg: Color) -> Color {
     if relative_luminance(bg) > 0.36 {
-        theme.palette.chart_canvas
+        theme.palette.chart_contrast_ink
     } else {
         theme.palette.text_primary
     }
@@ -643,7 +643,7 @@ pub fn build_hover_overlay_scene(
         hover_prob_text = Some(format_odds(prob_h, odds_unit));
 
         if x_h < plot.right() - 1.0 {
-            let mask_color = theme.palette.chart_canvas.with_opacity(0.72);
+            let mask_color = theme.palette.chart_contrast_ink.with_opacity(0.64);
             content.push_mesh(ColoredMesh {
                 vertices: vec![
                     ColoredVertex::new(x_h, plot.top(), mask_color),

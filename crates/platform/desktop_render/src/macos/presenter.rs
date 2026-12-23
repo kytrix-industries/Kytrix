@@ -9,7 +9,7 @@ use std::{
 
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
-use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
+use objc2_core_graphics::{CGColorSpace, kCGColorSpaceLinearSRGB};
 use objc2_metal::{MTLCommandBuffer, MTLDrawable, MTLPixelFormat, MTLTexture};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
@@ -52,6 +52,7 @@ impl MetalPresenter {
         display_link_attached: Option<Arc<AtomicBool>>,
         take_drawable: Option<RawDrawableTakeFn>,
         frosted_backdrop: bool,
+        initial_opaque: bool,
     ) -> Result<Self, RenderError> {
         Self::new_with_colorspace(
             ctx,
@@ -62,7 +63,8 @@ impl MetalPresenter {
             display_link_attached,
             take_drawable,
             frosted_backdrop,
-            &mut || CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })),
+            initial_opaque,
+            &mut || CGColorSpace::with_name(Some(unsafe { kCGColorSpaceLinearSRGB })),
         )
     }
 
@@ -75,6 +77,7 @@ impl MetalPresenter {
         display_link_attached: Option<Arc<AtomicBool>>,
         take_drawable: Option<RawDrawableTakeFn>,
         frosted_backdrop: bool,
+        initial_opaque: bool,
         make_cs: &mut dyn FnMut() -> Option<CFRetained<CGColorSpace>>,
     ) -> Result<Self, RenderError> {
         let active = (
@@ -89,14 +92,15 @@ impl MetalPresenter {
             frosted_backdrop,
             &mut |l| {
                 l.setDevice(Some(&ctx.device));
-                l.setPixelFormat(MTLPixelFormat::BGRA8Unorm_sRGB);
-                let cs =
-                    make_cs().ok_or_else(|| surface_err("failed to create sRGB CGColorSpace"))?;
+                l.setPixelFormat(MTLPixelFormat::RGBA16Float);
+                let cs = make_cs()
+                    .ok_or_else(|| surface_err("failed to create linear sRGB CGColorSpace"))?;
                 l.setColorspace(Some(&cs));
+                l.setWantsExtendedDynamicRangeContent(false);
                 if l.maximumDrawableCount() != 3 {
                     l.setMaximumDrawableCount(3);
                 }
-                l.setOpaque(!frosted_backdrop);
+                l.setOpaque(initial_opaque);
                 l.setDisplaySyncEnabled(true);
                 l.setFramebufferOnly(true);
                 l.setPresentsWithTransaction(false);

@@ -182,6 +182,8 @@ impl BufferDamage {
 pub(crate) struct DamageTracker {
     slots: [BufferDamage; 3],
     unpresented: BufferDamage,
+    #[cfg(any(test, target_os = "windows"))]
+    scene_dirty: BufferDamage,
     count: usize,
     full_presents_remaining: u32,
 }
@@ -192,6 +194,8 @@ impl DamageTracker {
         Self {
             slots: [BufferDamage::Full; 3],
             unpresented: BufferDamage::Full,
+            #[cfg(any(test, target_os = "windows"))]
+            scene_dirty: BufferDamage::Full,
             count,
             full_presents_remaining: count as u32,
         }
@@ -200,6 +204,10 @@ impl DamageTracker {
     pub(crate) fn invalidate_all(&mut self) {
         self.slots = [BufferDamage::Full; 3];
         self.unpresented = BufferDamage::Full;
+        #[cfg(any(test, target_os = "windows"))]
+        {
+            self.scene_dirty = BufferDamage::Full;
+        }
         self.full_presents_remaining = self.count as u32;
     }
 
@@ -208,6 +216,8 @@ impl DamageTracker {
             slot.union_with(damage);
         }
         self.unpresented.union_with(damage);
+        #[cfg(any(test, target_os = "windows"))]
+        self.scene_dirty.union_with(damage);
     }
 
     pub(crate) fn render_rect_for(
@@ -216,6 +226,11 @@ impl DamageTracker {
         bounds: (u32, u32),
     ) -> RenderDamage {
         self.slots[back_buffer_index % self.count].into_render_damage(bounds)
+    }
+
+    #[cfg(any(test, target_os = "windows"))]
+    pub(crate) fn scene_rect_for(&self, bounds: (u32, u32)) -> RenderDamage {
+        self.scene_dirty.into_render_damage(bounds)
     }
 
     #[cfg(any(test, target_os = "windows"))]
@@ -229,6 +244,10 @@ impl DamageTracker {
 
     pub(crate) fn mark_rendered(&mut self, back_buffer_index: usize) {
         self.slots[back_buffer_index % self.count] = BufferDamage::Clean;
+        #[cfg(any(test, target_os = "windows"))]
+        {
+            self.scene_dirty = BufferDamage::Clean;
+        }
         self.full_presents_remaining = self.full_presents_remaining.saturating_sub(1);
     }
 

@@ -8,13 +8,16 @@ use ui::{
     color::Color,
     controls::{
         feedback::BrandLoader,
+        input::SearchInput,
         navigation::ScrollArea,
         overlay::Popover,
         scrollbar::OverlayScrollbar,
         select::{MultiCombobox, SelectOption},
         slider::Slider,
     },
-    event::{InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
+    event::{
+        CanvasBackdropMode, InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase,
+    },
     finance::{
         data_grid::{DataGrid, DataGridModel, DataGridRowKind, GridColumn},
         numeric::NumericText,
@@ -36,7 +39,7 @@ use ui::{
         atlas::{GlyphAtlas, GlyphKey},
         shaper::{TextShaper, TextStyle},
     },
-    theme::{MarketColorScheme, TextRole, Theme, ThemeConfig},
+    theme::{MarketColorScheme, SurfaceRole, TextRole, Theme, ThemeConfig},
     tree::{NodeId, ScrollAxes},
 };
 
@@ -862,6 +865,12 @@ fn main() {
         suite.measure_probe_us("win32_frosted_resize_within_cap_us", 8_000.0, || {
             ui::perf::bench_win32_frosted_resize_within_cap_us(resize_iters)
         });
+        let resolve_iters = if cfg!(debug_assertions) { 3 } else { 25 };
+        suite.measure_probe_us(
+            "win32_srgb_premul_resolve_partial_scissor_us",
+            1_500.0,
+            || ui::perf::bench_win32_srgb_premul_resolve_partial_scissor_us(resolve_iters),
+        );
         let wm_iters = if cfg!(debug_assertions) { 5 } else { 40 };
         suite.measure_probe_us("modal_wm_size_nonblocking_us", 500.0, || {
             ui::perf::bench_modal_wm_size_nonblocking_us(wm_iters)
@@ -878,8 +887,9 @@ fn main() {
             .expect("frosted workspace win");
         let quote_node = {
             let w = headless.window_mut(fwin).expect("w");
-            w.set_frosted_backdrop_active(true);
+            w.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
             let mut ctx = UiContext::new(w, Theme::dark());
+            assert_eq!(ctx.window.clear_color(), Color::TRANSPARENT);
             let root =
                 CanvasRoot::mount(&mut ctx, LayoutStyle::default().row().gap(px(8.0), px(8.0)));
             let mut quote = root;
@@ -963,7 +973,7 @@ fn main() {
             .expect("frosted overlay win");
         {
             let w = headless.window_mut(owin).expect("w");
-            w.set_frosted_backdrop_active(true);
+            w.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
             let theme = Theme::dark();
             let mut ctx = UiContext::new(w, Arc::clone(&theme));
             let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
@@ -1056,6 +1066,169 @@ fn main() {
         headless
             .trim_idle_resources(owin)
             .expect("trim frosted overlay");
+
+        let rwin = headless
+            .create_window(
+                "perf-glass-panel-rim-1080p",
+                LogicalSize::new(px(1920.0), px(1080.0)),
+                ScaleFactor::ONE,
+            )
+            .expect("rim 1080p win");
+        let rim_search = {
+            let w = headless.window_mut(rwin).expect("w");
+            w.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
+            let theme = Theme::dark();
+            let mut ctx = UiContext::new(w, Arc::clone(&theme));
+            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let top = ctx.mount_box(
+                root,
+                LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .height(px(36.0))
+                    .align_center()
+                    .justify_center(),
+                VisualStyle::default(),
+            );
+            let search = SearchInput::new("BTC-USDT")
+                .width(px(360.0))
+                .chrome_well(true)
+                .mount(&mut ctx, top);
+            let grid = ctx.mount_box(
+                root,
+                LayoutStyle::default()
+                    .row()
+                    .width(px(1912.0))
+                    .height(px(1016.0))
+                    .gap(px(4.0), px(4.0)),
+                VisualStyle::default(),
+            );
+            for p_idx in 0..4 {
+                let panel = GlassPanel::new()
+                    .layout(
+                        LayoutStyle::default()
+                            .column()
+                            .width(px(475.0))
+                            .height(px(1016.0))
+                            .gap(px(0.0), px(4.0)),
+                    )
+                    .mount(&mut ctx, grid);
+                if p_idx < 2 {
+                    let plot = ctx.mount_box(
+                        panel,
+                        LayoutStyle::default().width(px(460.0)).height(px(420.0)),
+                        VisualStyle::default().with_background(theme.palette.chart_canvas),
+                    );
+                    let mut content = ChartContent::default();
+                    let mut bars = Vec::with_capacity(120);
+                    for i in 0..120 {
+                        let x = (i as f32) * 3.6;
+                        let h = 24.0 + ((i * 11) % 90) as f32;
+                        bars.push(BarInstance::candle(
+                            x,
+                            2.2,
+                            200.0 - h * 0.4,
+                            200.0 + h * 0.4,
+                            200.0 - h * 0.6,
+                            200.0 + h * 0.6,
+                            theme.market_color(i % 2 == 0),
+                        ));
+                    }
+                    content.layers.push(ChartLayer::Bars(bars));
+                    ctx.mount_chart(
+                        plot,
+                        content,
+                        LayoutStyle::default().width(px(460.0)).height(px(420.0)),
+                    );
+                }
+                for r in 0..12 {
+                    ctx.mount_text(
+                        panel,
+                        format!("PANEL-{p_idx} ROW-{r:02} 98,432.50"),
+                        TextRole::Numeric,
+                        theme.palette.text_primary,
+                        LayoutStyle::default().width(px(300.0)).height(px(20.0)),
+                    );
+                }
+            }
+            search
+        };
+        let _ = headless.step_window(rwin, 16.0).expect("rim 1080p init");
+        assert_eq!(
+            headless
+                .inspect_scene(rwin)
+                .expect("rim 1080p scene")
+                .backdrop_blur_count,
+            0
+        );
+        suite.measure_us(
+            "ui_glass_panel_rim_full_repaint_1080p_us",
+            2,
+            15,
+            15_000.0,
+            || {
+                headless.window_mut(rwin).expect("w").mark_scene_dirty();
+                let o = headless.step_window(rwin, 16.0).expect("rim 1080p step");
+                black_box(o.render_stats.draw_calls);
+            },
+        );
+        let cw_center = headless
+            .window(rwin)
+            .expect("w")
+            .node_rect(rim_search.root())
+            .expect("cw rect")
+            .center();
+        let outside_pt = LogicalPoint::new(px(4.0), px(4.0));
+        let mut cw_toggle = false;
+        suite.measure_us(
+            "ui_frosted_chrome_well_hover_motion_us",
+            3,
+            25,
+            2_500.0,
+            || {
+                cw_toggle = !cw_toggle;
+                headless.inject_input(
+                    rwin,
+                    InputKind::PointerMove {
+                        position: if cw_toggle { cw_center } else { outside_pt },
+                        modifiers: Modifiers::empty(),
+                    },
+                );
+                let o1 = headless.step_window(rwin, 16.0).expect("cw hover trigger");
+                let o2 = headless.step_window(rwin, 16.0).expect("cw hover motion");
+                assert!(!o1.did_layout && !o2.did_layout);
+                assert!(o2.motion_only_update);
+                black_box(o2.render_stats.draw_calls);
+            },
+        );
+        headless
+            .trim_idle_resources(rwin)
+            .expect("trim rim 1080p win");
+
+        let resolve_theme = Theme::dark();
+        let modes = [
+            CanvasBackdropMode::Opaque,
+            CanvasBackdropMode::RawBlur,
+            CanvasBackdropMode::PreTintedMaterial,
+        ];
+        let roles = [
+            SurfaceRole::Canvas,
+            SurfaceRole::GlassPanel,
+            SurfaceRole::SectionCard,
+            SurfaceRole::InputWell,
+            SurfaceRole::Control,
+            SurfaceRole::FlatRow,
+            SurfaceRole::ChromeWell,
+        ];
+        suite.measure_us("ui_theme_backdrop_resolve_1000_us", 5, 50, 150.0, || {
+            let mut acc = 0.0_f32;
+            for i in 0..1000usize {
+                let c = resolve_theme.resolved_canvas_color(modes[i % modes.len()]);
+                let v = resolve_theme.surface_visual(roles[i % roles.len()]);
+                acc += c.alpha() + v.background.alpha() + v.border.width.0;
+            }
+            black_box(acc);
+        });
     }
 
     #[cfg(target_os = "macos")]

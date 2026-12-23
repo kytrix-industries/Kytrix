@@ -41,7 +41,7 @@ pub fn indicator_color(theme: &Theme, color_index: u8) -> Color {
 
 pub fn contrast_fg_for_bg(theme: &Theme, bg: Color) -> Color {
     if relative_luminance(bg) > 0.36 {
-        theme.palette.chart_canvas
+        theme.palette.chart_contrast_ink
     } else {
         Color::WHITE
     }

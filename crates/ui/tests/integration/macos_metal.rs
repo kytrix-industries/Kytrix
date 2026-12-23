@@ -3,6 +3,7 @@ use std::sync::Arc;
 use ui::{
     color::Color,
     controls::feedback::BrandLoader,
+    event::CanvasBackdropMode,
     headless::{HeadlessApp, HeadlessBackend},
     kit::{context::UiContext, surface::CanvasRoot},
     math::{LogicalSize, ScaleFactor, px},
@@ -139,7 +140,7 @@ fn metal_backdrop_tbdr_layer_scissors_and_dimension_thrash() {
             .expect("odd dim win");
         {
             let w = app.window_mut(wid).expect("w");
-            w.set_frosted_backdrop_active(true);
+            w.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
             let theme = Theme::dark();
             let mut ctx = UiContext::new(w, theme);
             let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
@@ -189,7 +190,7 @@ fn metal_backdrop_tbdr_layer_scissors_and_dimension_thrash() {
         .expect("sw amb");
     for (app, wid) in [(&mut hw, hw_w), (&mut sw, sw_w)] {
         let w = app.window_mut(wid).expect("w");
-        w.set_frosted_backdrop_active(true);
+        w.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
         let theme = Theme::dark();
         let mut ctx = UiContext::new(w, theme);
         let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());

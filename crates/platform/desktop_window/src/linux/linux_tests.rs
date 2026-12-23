@@ -41,9 +41,9 @@ use super::{
 use crate::{
     file_dialog::OpenFileDialogSpec,
     types::{
-        A11ySyncCallbacks, ChromeLayout, CursorKind, Dispatcher, EditorImeSnapshot, ImeClauseKind,
-        ImeEvent, KeyCode, KeyState, Modifiers, PointF, PointerButton, RectF, ScrollDelta, SizeF,
-        WindowConfig, WindowEvent,
+        A11ySyncCallbacks, CanvasBackdropMode, ChromeLayout, CursorKind, Dispatcher,
+        EditorImeSnapshot, ImeClauseKind, ImeEvent, KeyCode, KeyState, Modifiers, PointF,
+        PointerButton, RectF, ScrollDelta, SizeF, WindowConfig, WindowEvent,
     },
 };
 
@@ -1066,9 +1066,9 @@ fn linux_wayland_frosted_region_and_background_effect_dispatch() {
 
     let mut state =
         WaylandState::new_with_frosted(SizeF::new(640.0, 480.0), Dispatcher::new(), true);
-    assert!(!state.backdrop_blur_available());
+    assert_eq!(state.canvas_backdrop_mode(), CanvasBackdropMode::Opaque);
     state.arm_frosted_for_test(true, Some(mgr.clone()), Some(bg_surf), Some(surf));
-    assert!(!state.backdrop_blur_available());
+    assert_eq!(state.canvas_backdrop_mode(), CanvasBackdropMode::Opaque);
 
     <WaylandState as Dispatch<
         ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1,
@@ -1083,7 +1083,7 @@ fn linux_wayland_frosted_region_and_background_effect_dispatch() {
         &conn,
         &qh,
     );
-    assert!(state.backdrop_blur_available());
+    assert_eq!(state.canvas_backdrop_mode(), CanvasBackdropMode::RawBlur);
 
     <WaylandState as Dispatch<
         ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1,
@@ -1112,16 +1112,38 @@ fn linux_wayland_frosted_region_and_background_effect_dispatch() {
         &conn,
         &qh,
     );
-    assert!(!state.backdrop_blur_available());
+    assert_eq!(state.canvas_backdrop_mode(), CanvasBackdropMode::Opaque);
 
     let evs = state.drain_inputs();
     assert_eq!(
         evs,
         vec![
-            WindowEvent::BackdropBlurAvailabilityChanged(true),
-            WindowEvent::BackdropBlurAvailabilityChanged(false),
+            WindowEvent::CanvasBackdropModeChanged(CanvasBackdropMode::RawBlur),
+            WindowEvent::CanvasBackdropModeChanged(CanvasBackdropMode::Opaque),
         ]
     );
+
+    let mut non_frosted_state =
+        WaylandState::new_with_frosted(SizeF::new(640.0, 480.0), Dispatcher::new(), false);
+    non_frosted_state.arm_frosted_for_test(false, Some(mgr.clone()), None, None);
+    <WaylandState as Dispatch<
+        ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1,
+        (),
+    >>::event(
+        &mut non_frosted_state,
+        &mgr,
+        ext_background_effect_manager_v1::Event::Capabilities {
+            flags: WEnum::Value(ext_background_effect_manager_v1::Capability::Blur),
+        },
+        &(),
+        &conn,
+        &qh,
+    );
+    assert_eq!(
+        non_frosted_state.canvas_backdrop_mode(),
+        CanvasBackdropMode::Opaque
+    );
+    assert!(non_frosted_state.drain_inputs().is_empty());
     drop(server);
 
     let (m_client, m_server) = UnixStream::pair().expect("mock frosted pair");
@@ -1172,7 +1194,7 @@ fn linux_wayland_frosted_region_and_background_effect_dispatch() {
         ..WindowConfig::default()
     };
     let host = WaylandHost::from_connection(m_conn, &cfg).expect("mock frosted WaylandHost");
-    assert!(host.backdrop_blur_available());
+    assert_eq!(host.canvas_backdrop_mode(), CanvasBackdropMode::RawBlur);
     let handle = host.surface_handle().expect("frosted surface handle");
     assert!(handle.frosted_backdrop);
     drop(host);

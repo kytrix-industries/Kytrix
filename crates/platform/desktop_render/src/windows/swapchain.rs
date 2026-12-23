@@ -7,7 +7,7 @@ use windows::{
             Direct3D12::{D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Device, ID3D12Resource},
             Dxgi::{
                 Common::{
-                    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED,
+                    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT,
                     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_SAMPLE_DESC,
                 },
                 DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT,
@@ -203,17 +203,26 @@ pub(crate) trait D3d12Presenter {
     fn current_max_latency(&self) -> u32;
 }
 
+pub(crate) fn swapchain_rtv_format(translucent: bool) -> DXGI_FORMAT {
+    if translucent {
+        DXGI_FORMAT_R8G8B8A8_UNORM
+    } else {
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+    }
+}
+
 pub(crate) fn acquire_back_buffers_with(
     device: &ID3D12Device,
     tracker: &Arc<GpuMemoryTracker>,
     descriptors: &DescriptorTable,
     rtv_slots: &[u32; SWAPCHAIN_BUFFER_COUNT],
+    rtv_format: DXGI_FORMAT,
     get_buf: &mut dyn FnMut(u32) -> Result<ID3D12Resource, RenderError>,
 ) -> Result<Vec<TrackedResource>, RenderError> {
     let mut buffers = Vec::with_capacity(SWAPCHAIN_BUFFER_COUNT);
     for (i, &slot) in rtv_slots.iter().enumerate() {
         let buf = get_buf(i as u32)?;
-        descriptors.write_rtv(device, slot, &buf, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+        descriptors.write_rtv(device, slot, &buf, rtv_format);
         buffers.push(TrackedResource::from_existing(device, tracker, buf));
     }
     Ok(buffers)
@@ -391,11 +400,13 @@ impl DCompSwapChainPresenter {
                 return Err(e);
             }
         };
+        let rtv_format = swapchain_rtv_format(bind_frosted_swapchain.is_some());
         let buffers = match acquire_back_buffers_with(
             &ctx.device,
             tracker,
             descriptors,
             &rtv_slots,
+            rtv_format,
             &mut |i| get_buf(&swapchain, i),
         ) {
             Ok(bufs) => bufs,
@@ -442,11 +453,13 @@ impl DCompSwapChainPresenter {
         self.buffers.clear();
         do_resize(&self.swapchain, clamped_cap)?;
         self.cap = clamped_cap;
+        let rtv_format = swapchain_rtv_format(self.bind_frosted_swapchain.is_some());
         self.buffers = acquire_back_buffers_with(
             device,
             &self.tracker,
             descriptors,
             &self.rtv_slots,
+            rtv_format,
             &mut |i| get_buf(&self.swapchain, i),
         )?;
         self.dcomp_commit_pending = true;

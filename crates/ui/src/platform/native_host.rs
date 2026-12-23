@@ -27,7 +27,7 @@ use crate::platform::cursor_assets::cursor_rasterizer;
 use crate::{
     app::Window,
     error::PlatformError,
-    event::{EditorImeSnapshot, InputKind},
+    event::{CanvasBackdropMode, EditorImeSnapshot, InputKind},
     math::{LogicalSize, ScaleFactor},
     platform::{
         convert::{
@@ -137,8 +137,8 @@ impl PlatformHost for Win32HostBridge {
         self.inner.uses_macos_chrome()
     }
 
-    fn backdrop_blur_available(&self) -> bool {
-        self.inner.backdrop_blur_available()
+    fn canvas_backdrop_mode(&self) -> CanvasBackdropMode {
+        self.inner.canvas_backdrop_mode()
     }
 
     fn macos_traffic_light_inset(&self) -> f32 {
@@ -319,8 +319,8 @@ impl PlatformHost for MacOsModalBridge<'_> {
         self.inner.uses_macos_chrome()
     }
 
-    fn backdrop_blur_available(&self) -> bool {
-        self.inner.backdrop_blur_available()
+    fn canvas_backdrop_mode(&self) -> CanvasBackdropMode {
+        self.inner.canvas_backdrop_mode()
     }
 
     fn macos_traffic_light_inset(&self) -> f32 {
@@ -450,8 +450,8 @@ impl PlatformHost for MacOsHostBridge {
         self.with_modal(|m| m.uses_macos_chrome())
     }
 
-    fn backdrop_blur_available(&self) -> bool {
-        self.with_modal(|m| m.backdrop_blur_available())
+    fn canvas_backdrop_mode(&self) -> CanvasBackdropMode {
+        self.with_modal(|m| m.canvas_backdrop_mode())
     }
 
     fn macos_traffic_light_inset(&self) -> f32 {
@@ -608,8 +608,8 @@ impl PlatformHost for WaylandHostBridge {
         self.inner.uses_macos_chrome()
     }
 
-    fn backdrop_blur_available(&self) -> bool {
-        self.inner.backdrop_blur_available()
+    fn canvas_backdrop_mode(&self) -> CanvasBackdropMode {
+        self.inner.canvas_backdrop_mode()
     }
 
     fn macos_traffic_light_inset(&self) -> f32 {

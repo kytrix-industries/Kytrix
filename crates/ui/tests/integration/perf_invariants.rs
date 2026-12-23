@@ -5,12 +5,15 @@ use ui::{
     color::Color,
     controls::{
         feedback::BrandLoader,
+        input::SearchInput,
         navigation::ScrollArea,
         scrollbar::OverlayScrollbar,
         select::{Combobox, MultiCombobox, MultiSelect, SelectOption},
         slider::Slider,
     },
-    event::{InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
+    event::{
+        CanvasBackdropMode, InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase,
+    },
     headless::{HeadlessApp, HeadlessBackend},
     kit::{
         context::UiContext,
@@ -1261,9 +1264,9 @@ fn frosted_workspace_zero_kawase_and_partial_scissor_invariants() {
         .expect("frosted win");
     let quote_node = {
         let w = headless.window_mut(win).expect("w");
-        w.set_frosted_backdrop_active(true);
+        w.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
         let mut ctx = UiContext::new(w, Theme::dark());
-        assert_eq!(ctx.window.clear_color(), ctx.theme.palette.canvas_frosted);
+        assert_eq!(ctx.window.clear_color(), Color::TRANSPARENT);
         let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().row().gap(px(8.0), px(8.0)));
         let mut quote = root;
         for p_idx in 0..4 {
@@ -1328,4 +1331,113 @@ fn frosted_workspace_zero_kawase_and_partial_scissor_invariants() {
     );
     assert_eq!(headless.kawase_pass_count(win), 0);
     assert!(tel_after.partial_scissor_frames > tel_before.partial_scissor_frames);
+}
+
+#[test]
+fn glass_panel_1px_rim_zero_extra_quads_and_zero_damage_expansion() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "inv-glass-panel-rim",
+            LogicalSize::new(px(1280.0), px(720.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("rim win");
+    let quote_node = {
+        let w = headless.window_mut(win).expect("w");
+        w.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
+        let mut ctx = UiContext::new(w, Theme::dark());
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().row().gap(px(4.0), px(4.0)));
+        let mut first_txt = root;
+        for idx in 0..4 {
+            let panel = GlassPanel::new()
+                .layout(
+                    LayoutStyle::default()
+                        .column()
+                        .width(px(300.0))
+                        .height(px(640.0)),
+                )
+                .mount(&mut ctx, root);
+            let vis = ctx.window.visual_style(panel).expect("panel vis");
+            assert_eq!(vis.border.width, px(1.0));
+            assert_eq!(vis.border.color, ctx.theme.palette.border_glass_rim);
+            let txt = ctx.mount_text(
+                panel,
+                "98,432.50",
+                TextRole::Numeric,
+                ctx.theme.palette.text_primary,
+                LayoutStyle::default().width(px(120.0)).height(px(20.0)),
+            );
+            if idx == 0 {
+                first_txt = txt;
+            }
+        }
+        first_txt
+    };
+    let _ = headless.step_window(win, 16.0).expect("init");
+    let snap = headless.inspect_scene(win).expect("scene");
+    assert_eq!(snap.quad_count, 4);
+    assert_eq!(snap.backdrop_blur_count, 0);
+
+    let tel_before = headless.gpu_telemetry(win).unwrap_or_default();
+    let _ = headless
+        .window_mut(win)
+        .expect("w")
+        .set_text_paint_only(quote_node, "98,433.00");
+    let out = headless.step_window(win, 16.0).expect("tick");
+    assert!(!out.did_layout);
+    let tel_after = headless.gpu_telemetry(win).unwrap_or_default();
+    assert!(tel_after.partial_scissor_frames > tel_before.partial_scissor_frames);
+    assert_eq!(headless.kawase_pass_count(win), 0);
+}
+
+#[test]
+fn chrome_well_hover_stays_motion_only_and_subtractive() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "inv-chrome-well-motion",
+            LogicalSize::new(px(640.0), px(120.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("cw win");
+    let theme = Theme::dark();
+    let search = {
+        let w = headless.window_mut(win).expect("w");
+        w.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().row());
+        SearchInput::new("BTC-USDT")
+            .width(px(360.0))
+            .chrome_well(true)
+            .mount(&mut ctx, root)
+    };
+    let _ = headless.step_window(win, 16.0).expect("init");
+    let center = headless
+        .window(win)
+        .expect("w")
+        .node_rect(search.root())
+        .expect("rect")
+        .center();
+    headless.inject_input(
+        win,
+        InputKind::PointerMove {
+            position: center,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let out1 = headless.step_window(win, 16.0).expect("hover start");
+    assert!(!out1.did_layout);
+    let out2 = headless.step_window(win, 16.0).expect("hover motion");
+    assert!(!out2.did_layout);
+    assert!(out2.motion_only_update);
+    let _ = headless.step_window(win, 200.0).expect("hover settle");
+    assert_eq!(
+        headless
+            .window(win)
+            .expect("w")
+            .node_motion(search.root())
+            .fill,
+        Some(theme.palette.chrome_well_hover)
+    );
 }

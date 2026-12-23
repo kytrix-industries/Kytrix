@@ -321,8 +321,32 @@ const BANNED_UPPER_PATTERNS: &[BannedPattern] = &[
         atoms: &[PatternAtom::Ident("border_default")],
     },
     BannedPattern {
+        label: "border_glass_rim",
+        atoms: &[PatternAtom::Ident("border_glass_rim")],
+    },
+    BannedPattern {
+        label: "border_glass_rim_floating",
+        atoms: &[PatternAtom::Ident("border_glass_rim_floating")],
+    },
+    BannedPattern {
         label: "border_glass_rim_strong",
         atoms: &[PatternAtom::Ident("border_glass_rim_strong")],
+    },
+    BannedPattern {
+        label: "CANVAS_FROSTED_ALPHA",
+        atoms: &[PatternAtom::Ident("CANVAS_FROSTED_ALPHA")],
+    },
+    BannedPattern {
+        label: "canvas_frosted",
+        atoms: &[PatternAtom::Ident("canvas_frosted")],
+    },
+    BannedPattern {
+        label: "frosted_backdrop_active",
+        atoms: &[PatternAtom::Ident("frosted_backdrop_active")],
+    },
+    BannedPattern {
+        label: "set_frosted_backdrop_active",
+        atoms: &[PatternAtom::Ident("set_frosted_backdrop_active")],
     },
     BannedPattern {
         label: "success_border",
@@ -504,6 +528,9 @@ fn check_upper_production_crates(
         let prod_tokens = strip_cfg_test_items(&lexed.tokens);
         scan_banned_tokens(&path, &prod_tokens, violations);
         scan_raw_vertical_scroll(&path, &prod_tokens, violations);
+        if is_under_widgets_src(root, &path) {
+            scan_widget_chart_contrast_ink_background(&path, &prod_tokens, violations);
+        }
     }
 
     Ok(())
@@ -705,38 +732,30 @@ fn check_win32_dcomp_invariants(
 
     let composition_rs = win_window_dir.join("composition.rs");
     if composition_rs.is_file() {
+        const WIN32_COMPOSITION_REQUIRED_IDENTS: &[&str] = &[
+            "CreateHostBackdropBrush",
+            "CLSID_D2D1GaussianBlur",
+            "CLSID_D2D1Saturation",
+            "CLSID_D2D1ColorMatrix",
+            "CLSID_D2D1Blend",
+            "D2D1_BLEND_MODE_DARKEN",
+        ];
         let content = read_utf8(&composition_rs)?;
         let lexed = lex_rust(&content);
         let prod_tokens = strip_cfg_test_items(&lexed.tokens);
-        let mut has_host_backdrop = false;
-        let mut has_gaussian_blur = false;
-        for tok in &prod_tokens {
-            if let TokenKind::Ident(id) = &tok.kind {
-                if id == "CreateHostBackdropBrush" {
-                    has_host_backdrop = true;
-                }
-                if id == "CLSID_D2D1GaussianBlur" {
-                    has_gaussian_blur = true;
-                }
+        for &req in WIN32_COMPOSITION_REQUIRED_IDENTS {
+            let found = prod_tokens
+                .iter()
+                .any(|tok| matches!(&tok.kind, TokenKind::Ident(id) if id == req));
+            if !found {
+                violations.push(Violation {
+                    check: "win32-dcomp-invariants",
+                    path: composition_rs.clone(),
+                    line: 1,
+                    col: 1,
+                    detail: format!("missing required `{req}` in `composition.rs`"),
+                });
             }
-        }
-        if !has_host_backdrop {
-            violations.push(Violation {
-                check: "win32-dcomp-invariants",
-                path: composition_rs.clone(),
-                line: 1,
-                col: 1,
-                detail: "missing required `CreateHostBackdropBrush` in `composition.rs`".to_owned(),
-            });
-        }
-        if !has_gaussian_blur {
-            violations.push(Violation {
-                check: "win32-dcomp-invariants",
-                path: composition_rs,
-                line: 1,
-                col: 1,
-                detail: "missing required `CLSID_D2D1GaussianBlur` in `composition.rs`".to_owned(),
-            });
         }
     }
 
@@ -2409,6 +2428,45 @@ fn scan_banned_tokens(path: &Path, tokens: &[Token], violations: &mut Vec<Violat
                     col: tok.col,
                     detail: format!("banned pattern `{}`", pat.label),
                 });
+            }
+        }
+    }
+}
+
+fn is_under_widgets_src(root: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let norm = rel.to_string_lossy().replace('\\', "/");
+    norm.starts_with("crates/widgets/") && norm.contains("/src/")
+}
+
+fn scan_widget_chart_contrast_ink_background(
+    path: &Path,
+    tokens: &[Token],
+    violations: &mut Vec<Violation>,
+) {
+    let bg_atoms = [
+        PatternAtom::Dot,
+        PatternAtom::Ident("with_background"),
+        PatternAtom::LParen,
+    ];
+    for idx in 0..tokens.len() {
+        if matches_pattern(&tokens[idx..], &bg_atoms)
+            && let Some(close_idx) = find_matching_paren(tokens, idx + 2)
+        {
+            let args = &tokens[idx + 3..close_idx];
+            for tok in args {
+                if matches!(&tok.kind, TokenKind::Ident(id) if id == "chart_contrast_ink") {
+                    violations.push(Violation {
+                        check: "upper-tokens",
+                        path: path.to_path_buf(),
+                        line: tok.line,
+                        col: tok.col,
+                        detail: "forbidden `chart_contrast_ink` inside `.with_background(...)` (use `chart_canvas` for chart surfaces)"
+                            .to_owned(),
+                    });
+                }
             }
         }
     }
@@ -4248,6 +4306,10 @@ const BANNED_LEGACY_AMBIENT_SYMBOLS: &[&str] = &[
     "set_canvas_backdrop",
     "ambient_backdrop",
     "canvas_ambient",
+    "CANVAS_FROSTED_ALPHA",
+    "canvas_frosted",
+    "frosted_backdrop_active",
+    "set_frosted_backdrop_active",
 ];
 
 fn find_matching_brace(tokens: &[Token], open_idx: usize) -> Option<usize> {
@@ -4306,6 +4368,11 @@ fn scan_theme_glass_panel_no_blur(path: &Path, tokens: &[Token], violations: &mu
                 && let Some(end_idx) = find_matching_brace(tokens, brace_idx)
             {
                 let body = &tokens[brace_idx + 1..end_idx];
+                let with_border_atoms = [
+                    PatternAtom::Dot,
+                    PatternAtom::Ident("with_border"),
+                    PatternAtom::LParen,
+                ];
                 for k in 0..body.len() {
                     if matches_pattern(&body[k..], &with_blur_atoms) {
                         let tok = &body[k + 1];
@@ -4316,6 +4383,62 @@ fn scan_theme_glass_panel_no_blur(path: &Path, tokens: &[Token], violations: &mu
                             col: tok.col,
                             detail: "forbidden `.with_backdrop_blur(` in `build_surfaces` (`SurfaceRole::GlassPanel` must have zero Kawase blur)".to_owned(),
                         });
+                    }
+                }
+                if let Some(arr_open) = body
+                    .iter()
+                    .position(|t| matches!(t.kind, TokenKind::LBracket))
+                    && let Some(arr_close) = find_matching_bracket(body, arr_open)
+                {
+                    let arr_inner = &body[arr_open + 1..arr_close];
+                    let mut elem_start = 0usize;
+                    let mut pd = 0usize;
+                    let mut bd = 0usize;
+                    let mut cd = 0usize;
+                    for j in 0..=arr_inner.len() {
+                        let at_end = j == arr_inner.len();
+                        let is_split = at_end
+                            || (pd == 0
+                                && bd == 0
+                                && cd == 0
+                                && matches!(arr_inner[j].kind, TokenKind::Comma));
+                        if is_split {
+                            let elem = &arr_inner[elem_start..j];
+                            if !elem.is_empty() {
+                                let is_macro_glass = elem.iter().any(|t| {
+                                    matches!(
+                                        &t.kind,
+                                        TokenKind::Ident(id)
+                                            if id == "glass_panel" || id == "chrome_well"
+                                    )
+                                });
+                                if !is_macro_glass {
+                                    for m in 0..elem.len() {
+                                        if matches_pattern(&elem[m..], &with_border_atoms) {
+                                            let tok = &elem[m + 1];
+                                            violations.push(Violation {
+                                                check: "frosted-backdrop-invariants",
+                                                path: path.to_path_buf(),
+                                                line: tok.line,
+                                                col: tok.col,
+                                                detail: "forbidden `.with_border(` on micro surface in `build_surfaces` (only `GlassPanel` and `ChromeWell` may carry 1px glass rim)".to_owned(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            elem_start = j + 1;
+                        } else {
+                            match arr_inner[j].kind {
+                                TokenKind::LParen => pd += 1,
+                                TokenKind::RParen => pd = pd.saturating_sub(1),
+                                TokenKind::LBracket => bd += 1,
+                                TokenKind::RBracket => bd = bd.saturating_sub(1),
+                                TokenKind::LBrace => cd += 1,
+                                TokenKind::RBrace => cd = cd.saturating_sub(1),
+                                _ => {}
+                            }
+                        }
                     }
                 }
             }
@@ -4390,6 +4513,13 @@ fn check_frosted_backdrop_invariants(
         let has_effect_view = prod_tokens
             .iter()
             .any(|t| matches!(&t.kind, TokenKind::Ident(id) if id == "NSVisualEffectView"));
+        let sidebar_atoms = [
+            PatternAtom::Ident("NSVisualEffectMaterial"),
+            PatternAtom::ColonColon,
+            PatternAtom::Ident("Sidebar"),
+        ];
+        let has_sidebar =
+            (0..prod_tokens.len()).any(|i| matches_pattern(&prod_tokens[i..], &sidebar_atoms));
         let active_state_atoms = [
             PatternAtom::Ident("NSVisualEffectState"),
             PatternAtom::ColonColon,
@@ -4397,6 +4527,48 @@ fn check_frosted_backdrop_invariants(
         ];
         let has_active_state =
             (0..prod_tokens.len()).any(|i| matches_pattern(&prod_tokens[i..], &active_state_atoms));
+        let has_dark_aqua = prod_tokens
+            .iter()
+            .any(|t| matches!(&t.kind, TokenKind::Ident(id) if id == "NSAppearanceNameDarkAqua"));
+        let wants_layer_atoms = [
+            PatternAtom::Dot,
+            PatternAtom::Ident("setWantsLayer"),
+            PatternAtom::LParen,
+            PatternAtom::Ident("true"),
+            PatternAtom::RParen,
+        ];
+        let has_wants_layer =
+            (0..prod_tokens.len()).any(|i| matches_pattern(&prod_tokens[i..], &wants_layer_atoms));
+        let under_window_atoms = [
+            PatternAtom::Ident("NSVisualEffectMaterial"),
+            PatternAtom::ColonColon,
+            PatternAtom::Ident("UnderWindowBackground"),
+        ];
+        for i in 0..prod_tokens.len() {
+            if matches_pattern(&prod_tokens[i..], &under_window_atoms) {
+                let tok = &prod_tokens[i];
+                violations.push(Violation {
+                    check: "frosted-backdrop-invariants",
+                    path: macos_window_rs.clone(),
+                    line: tok.line,
+                    col: tok.col,
+                    detail: "forbidden `NSVisualEffectMaterial::UnderWindowBackground` in macOS `window.rs` (must use `NSVisualEffectMaterial::Sidebar`)"
+                        .to_owned(),
+                });
+            }
+            if matches!(&prod_tokens[i].kind, TokenKind::Ident(id) if id == "NSAppearanceNameVibrantDark")
+            {
+                let tok = &prod_tokens[i];
+                violations.push(Violation {
+                    check: "frosted-backdrop-invariants",
+                    path: macos_window_rs.clone(),
+                    line: tok.line,
+                    col: tok.col,
+                    detail: "forbidden `NSAppearanceNameVibrantDark` in macOS `window.rs` (must use `NSAppearanceNameDarkAqua`)"
+                        .to_owned(),
+                });
+            }
+        }
         if !has_effect_view {
             violations.push(Violation {
                 check: "frosted-backdrop-invariants",
@@ -4406,13 +4578,98 @@ fn check_frosted_backdrop_invariants(
                 detail: "missing required `NSVisualEffectView` in macOS `window.rs`".to_owned(),
             });
         }
+        if !has_sidebar {
+            violations.push(Violation {
+                check: "frosted-backdrop-invariants",
+                path: macos_window_rs.clone(),
+                line: 1,
+                col: 1,
+                detail: "missing required `NSVisualEffectMaterial::Sidebar` in macOS `window.rs`"
+                    .to_owned(),
+            });
+        }
         if !has_active_state {
+            violations.push(Violation {
+                check: "frosted-backdrop-invariants",
+                path: macos_window_rs.clone(),
+                line: 1,
+                col: 1,
+                detail: "missing required `NSVisualEffectState::Active` in macOS `window.rs`"
+                    .to_owned(),
+            });
+        }
+        if !has_dark_aqua {
+            violations.push(Violation {
+                check: "frosted-backdrop-invariants",
+                path: macos_window_rs.clone(),
+                line: 1,
+                col: 1,
+                detail: "missing required `NSAppearanceNameDarkAqua` in macOS `window.rs`"
+                    .to_owned(),
+            });
+        }
+        if !has_wants_layer {
             violations.push(Violation {
                 check: "frosted-backdrop-invariants",
                 path: macos_window_rs,
                 line: 1,
                 col: 1,
-                detail: "missing required `NSVisualEffectState::Active` in macOS `window.rs`"
+                detail: "missing required `.setWantsLayer(true)` in macOS `window.rs`".to_owned(),
+            });
+        }
+    }
+
+    let macos_presenter_rs = root.join("crates/platform/desktop_render/src/macos/presenter.rs");
+    if macos_presenter_rs.is_file() {
+        let content = read_utf8(&macos_presenter_rs)?;
+        let lexed = lex_rust(&content);
+        let prod_tokens = strip_cfg_test_items(&lexed.tokens);
+        let fp16_atoms = [
+            PatternAtom::Ident("MTLPixelFormat"),
+            PatternAtom::ColonColon,
+            PatternAtom::Ident("RGBA16Float"),
+        ];
+        let has_fp16 =
+            (0..prod_tokens.len()).any(|i| matches_pattern(&prod_tokens[i..], &fp16_atoms));
+        let has_linear_srgb = prod_tokens
+            .iter()
+            .any(|t| matches!(&t.kind, TokenKind::Ident(id) if id == "kCGColorSpaceLinearSRGB"));
+        let edr_false_atoms = [
+            PatternAtom::Dot,
+            PatternAtom::Ident("setWantsExtendedDynamicRangeContent"),
+            PatternAtom::LParen,
+            PatternAtom::Ident("false"),
+            PatternAtom::RParen,
+        ];
+        let has_edr_false =
+            (0..prod_tokens.len()).any(|i| matches_pattern(&prod_tokens[i..], &edr_false_atoms));
+        if !has_fp16 {
+            violations.push(Violation {
+                check: "frosted-backdrop-invariants",
+                path: macos_presenter_rs.clone(),
+                line: 1,
+                col: 1,
+                detail: "missing required `MTLPixelFormat::RGBA16Float` in macOS `presenter.rs`"
+                    .to_owned(),
+            });
+        }
+        if !has_linear_srgb {
+            violations.push(Violation {
+                check: "frosted-backdrop-invariants",
+                path: macos_presenter_rs.clone(),
+                line: 1,
+                col: 1,
+                detail: "missing required `kCGColorSpaceLinearSRGB` in macOS `presenter.rs`"
+                    .to_owned(),
+            });
+        }
+        if !has_edr_false {
+            violations.push(Violation {
+                check: "frosted-backdrop-invariants",
+                path: macos_presenter_rs,
+                line: 1,
+                col: 1,
+                detail: "missing required `.setWantsExtendedDynamicRangeContent(false)` in macOS `presenter.rs`"
                     .to_owned(),
             });
         }

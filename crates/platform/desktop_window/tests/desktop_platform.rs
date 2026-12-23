@@ -94,9 +94,10 @@ fn main() {
     use accesskit::{Node, NodeId as AkNodeId, Role, TreeId, TreeInfo, TreeUpdate};
     use objc2::{msg_send, rc::Retained, runtime::AnyObject};
     use objc2_app_kit::{
-        NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSColor,
-        NSEvent, NSEventModifierFlags, NSEventType, NSView, NSVisualEffectBlendingMode,
-        NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWorkspace,
+        NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+        NSApplication, NSColor, NSEvent, NSEventModifierFlags, NSEventType, NSView,
+        NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+        NSVisualEffectView, NSWindow, NSWorkspace,
         NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
     };
     use objc2_core_graphics::{CGEvent, CGScrollEventUnit};
@@ -107,8 +108,8 @@ fn main() {
     use platform_desktop_window::{
         macos::{event_loop::MacOsEventLoop, stealth::MacOsStealthGuard, window::MacOsHost},
         types::{
-            A11ySyncCallbacks, ChromeLayout, CursorBitmap, CursorKind, CursorRasterizer,
-            Dispatcher, EditorImeSnapshot, PointF, RectF, SizeF, WindowConfig,
+            A11ySyncCallbacks, CanvasBackdropMode, ChromeLayout, CursorBitmap, CursorKind,
+            CursorRasterizer, Dispatcher, EditorImeSnapshot, PointF, RectF, SizeF, WindowConfig,
         },
     };
 
@@ -686,10 +687,17 @@ fn main() {
     assert!(frosted_handle.frosted_backdrop);
     let expected_avail =
         !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency();
-    assert_eq!(frosted_host.backdrop_blur_available(), expected_avail);
+    let expected_mode = if expected_avail {
+        CanvasBackdropMode::PreTintedMaterial
+    } else {
+        CanvasBackdropMode::Opaque
+    };
+    assert_eq!(frosted_handle.initial_backdrop_mode, expected_mode);
+    assert_eq!(frosted_host.canvas_backdrop_mode(), expected_mode);
     let frosted_win = frosted_host.window();
     let frosted_ns_win = frosted_win.ns_window();
     let content_view = frosted_ns_win.contentView().expect("container contentView");
+    assert!(content_view.wantsLayer());
     assert!(unsafe { content_view.superview() }.is_some());
     let subviews = content_view.subviews();
     assert_eq!(subviews.len(), 2);
@@ -701,12 +709,15 @@ fn main() {
         effect_view.blendingMode(),
         NSVisualEffectBlendingMode::BehindWindow
     );
-    assert_eq!(
-        effect_view.material(),
-        NSVisualEffectMaterial::UnderWindowBackground
-    );
+    assert_eq!(effect_view.material(), NSVisualEffectMaterial::Sidebar);
     assert_eq!(effect_view.state(), NSVisualEffectState::Active);
+    assert!(effect_view.appearance().is_none());
     assert_eq!(effect_view.isHidden(), !expected_avail);
+    assert!(
+        frosted_ns_win
+            .appearance()
+            .is_some_and(|a| &*a.name() == unsafe { NSAppearanceNameDarkAqua })
+    );
     assert_eq!(frosted_win.metal_layer().isOpaque(), !expected_avail);
     assert_eq!(frosted_ns_win.isOpaque(), !expected_avail);
     if expected_avail {
@@ -714,7 +725,18 @@ fn main() {
     }
 
     frosted_win.set_dark_mode(false);
+    assert!(
+        frosted_ns_win
+            .appearance()
+            .is_some_and(|a| &*a.name() == unsafe { NSAppearanceNameAqua })
+    );
     frosted_win.set_dark_mode(true);
+    assert!(
+        frosted_ns_win
+            .appearance()
+            .is_some_and(|a| &*a.name() == unsafe { NSAppearanceNameDarkAqua })
+    );
+    assert!(effect_view.appearance().is_none());
     assert_eq!(frosted_ns_win.isOpaque(), !expected_avail);
     if expected_avail {
         assert_eq!(frosted_ns_win.backgroundColor(), NSColor::clearColor());
@@ -727,7 +749,7 @@ fn main() {
             None,
         );
     }
-    assert_eq!(frosted_host.backdrop_blur_available(), expected_avail);
+    assert_eq!(frosted_host.canvas_backdrop_mode(), expected_mode);
     drop(frosted_host);
     unsafe {
         ws_center.postNotificationName_object(

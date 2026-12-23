@@ -341,6 +341,13 @@ pub fn bench_win32_frosted_resize_within_cap_us(iters: usize) -> f64 {
 }
 
 #[cfg(target_os = "windows")]
+pub fn bench_win32_srgb_premul_resolve_partial_scissor_us(iters: usize) -> f64 {
+    platform_desktop_render::windows::perf::bench_win32_srgb_premul_resolve_partial_scissor_us(
+        iters,
+    )
+}
+
+#[cfg(target_os = "windows")]
 pub fn bench_modal_wm_size_nonblocking_us(iters: usize) -> f64 {
     platform_desktop_window::windows::perf::bench_modal_wm_size_nonblocking_us(iters)
 }

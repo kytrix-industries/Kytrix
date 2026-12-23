@@ -30,7 +30,7 @@ use super::{
         compute_centered_delta_x, compute_centered_origin_y, compute_traffic_light_inset_for_span,
         compute_traffic_light_inset_left, flip_cocoa_y, flip_rect_to_cocoa, is_in_drag_region,
         measure_window_traffic_light_inset_left_with, measure_window_traffic_light_min_x_with,
-        plan_traffic_light_layout, resolve_macos_frosted_active,
+        plan_traffic_light_layout, resolve_macos_backdrop_mode,
         resolve_titlebar_double_click_action, system_titlebar_double_click_action,
     },
     cursor::{cursor_pixel_size, cursor_source},
@@ -56,9 +56,9 @@ use super::{
     window_ffi::{default_activation_policy, default_window_origin},
 };
 use crate::types::{
-    Appearance, ChromeLayout, CursorKind, Dispatcher, EditorImeSnapshot, ImeClauseKind, ImeEvent,
-    KeyCode, KeyState, Modifiers, PointF, PointerButton, RectF, ScrollPhase, SizeF, WindowConfig,
-    WindowEvent,
+    Appearance, CanvasBackdropMode, ChromeLayout, CursorKind, Dispatcher, EditorImeSnapshot,
+    ImeClauseKind, ImeEvent, KeyCode, KeyState, Modifiers, PointF, PointerButton, RectF,
+    ScrollPhase, SizeF, WindowConfig, WindowEvent,
 };
 
 fn sample_ime_snapshot() -> EditorImeSnapshot {
@@ -90,6 +90,14 @@ fn macos_chrome_double_click_drag_region_and_traffic_light_layout() {
     let _ = system_titlebar_double_click_action(true);
     let (dr, dg, db) = canvas_background_rgb(true);
     let (lr, lg, lb) = canvas_background_rgb(false);
+    assert_eq!(
+        (dr, dg, db),
+        (
+            f64::from(0x14) / 255.0,
+            f64::from(0x14) / 255.0,
+            f64::from(0x18) / 255.0
+        )
+    );
     assert!(dr < lr && dg < lg && db < lb);
     let chrome_rects = ChromeLayout {
         titlebar_height: 40,
@@ -928,30 +936,56 @@ fn macos_non_appkit_unit_seams_and_slot() {
 
     assert!(MacOsEventLoop::new(Dispatcher::new()).is_err());
     assert!(MacOsWindow::create(&WindowConfig::default(), Dispatcher::new()).is_err());
-    assert!(!resolve_macos_frosted_active(false, false));
-    assert!(!resolve_macos_frosted_active(false, true));
-    assert!(!resolve_macos_frosted_active(true, true));
-    assert!(resolve_macos_frosted_active(true, false));
+    assert_eq!(
+        resolve_macos_backdrop_mode(false, false),
+        CanvasBackdropMode::Opaque
+    );
+    assert_eq!(
+        resolve_macos_backdrop_mode(false, true),
+        CanvasBackdropMode::Opaque
+    );
+    assert_eq!(
+        resolve_macos_backdrop_mode(true, true),
+        CanvasBackdropMode::Opaque
+    );
+    assert_eq!(
+        resolve_macos_backdrop_mode(true, false),
+        CanvasBackdropMode::PreTintedMaterial
+    );
     let _ = is_macos_reduce_transparency_enabled();
 
     let non_frosted_shared = MacOsWindowShared::new_for_frosted_test(false);
-    assert!(!non_frosted_shared.backdrop_blur_available());
-    assert!(!non_frosted_shared.sync_backdrop_blur_availability(None, true));
+    assert_eq!(
+        non_frosted_shared.canvas_backdrop_mode(),
+        CanvasBackdropMode::Opaque
+    );
+    assert!(non_frosted_shared.is_metal_layer_opaque());
+    assert!(!non_frosted_shared.sync_backdrop_mode(None, CanvasBackdropMode::PreTintedMaterial));
 
     let frosted_shared = MacOsWindowShared::new_for_frosted_test(true);
-    assert!(frosted_shared.backdrop_blur_available());
-    assert!(!frosted_shared.sync_backdrop_blur_availability(None, true));
-    assert!(frosted_shared.sync_backdrop_blur_availability(None, false));
-    assert!(!frosted_shared.backdrop_blur_available());
+    assert_eq!(
+        frosted_shared.canvas_backdrop_mode(),
+        CanvasBackdropMode::PreTintedMaterial
+    );
+    assert!(!frosted_shared.is_metal_layer_opaque());
+    assert!(!frosted_shared.sync_backdrop_mode(None, CanvasBackdropMode::PreTintedMaterial));
+    assert!(frosted_shared.sync_backdrop_mode(None, CanvasBackdropMode::Opaque));
+    assert_eq!(
+        frosted_shared.canvas_backdrop_mode(),
+        CanvasBackdropMode::Opaque
+    );
     assert!(frosted_shared.is_metal_layer_opaque());
-    assert!(frosted_shared.sync_backdrop_blur_availability(None, true));
-    assert!(frosted_shared.backdrop_blur_available());
+    assert!(frosted_shared.sync_backdrop_mode(None, CanvasBackdropMode::PreTintedMaterial));
+    assert_eq!(
+        frosted_shared.canvas_backdrop_mode(),
+        CanvasBackdropMode::PreTintedMaterial
+    );
     assert!(!frosted_shared.is_metal_layer_opaque());
     assert_eq!(
         frosted_shared.drain_test_inputs(),
         vec![
-            WindowEvent::BackdropBlurAvailabilityChanged(false),
-            WindowEvent::BackdropBlurAvailabilityChanged(true),
+            WindowEvent::CanvasBackdropModeChanged(CanvasBackdropMode::Opaque),
+            WindowEvent::CanvasBackdropModeChanged(CanvasBackdropMode::PreTintedMaterial),
         ]
     );
 

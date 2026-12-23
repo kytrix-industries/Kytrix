@@ -11,7 +11,10 @@ use crate::{
         select_adapter_mode, should_trim_capacity, surface_err, union_u32_rect,
         uv_subregion_params,
     },
-    color::{linear_to_srgb_u8, nth_root, pow_u32, premultiply_linear_srgba8, srgb_u8_to_linear},
+    color::{
+        decode_premul_f16_rgba_pixel, decode_premul_f16_rgba_row, f16_to_f32, linear_to_srgb_u8,
+        nth_root, pow_u32, premultiply_linear_srgba8, srgb_u8_to_linear,
+    },
     error::RenderError,
     packet::{
         AtlasDirtyRectRef, AtlasKind, AtlasPageRef, AtlasSource, BatchPlan, DecodedImage,
@@ -178,6 +181,42 @@ fn damage_tracker_tracks_per_slot_and_present_history() {
 }
 
 #[test]
+fn damage_tracker_scene_dirty_tracks_single_frame_independently() {
+    let mut tracker = DamageTracker::new(3);
+    assert_eq!(tracker.scene_rect_for((200, 200)), RenderDamage::Full);
+    tracker.mark_rendered(0);
+    assert_eq!(tracker.scene_rect_for((200, 200)), RenderDamage::Empty);
+    assert_eq!(tracker.render_rect_for(1, (200, 200)), RenderDamage::Full);
+
+    tracker.record_frame_damage(RenderDamage::Partial([10, 10, 20, 20]));
+    assert_eq!(
+        tracker.scene_rect_for((200, 200)),
+        RenderDamage::Partial([10, 10, 20, 20])
+    );
+    tracker.mark_rendered(1);
+    assert_eq!(tracker.scene_rect_for((200, 200)), RenderDamage::Empty);
+
+    tracker.record_frame_damage(RenderDamage::Partial([80, 80, 20, 20]));
+    assert_eq!(
+        tracker.scene_rect_for((200, 200)),
+        RenderDamage::Partial([80, 80, 20, 20])
+    );
+    assert_eq!(
+        tracker.render_rect_for(0, (200, 200)),
+        RenderDamage::Partial([10, 10, 90, 90])
+    );
+    tracker.mark_rendered(2);
+    assert_eq!(tracker.scene_rect_for((200, 200)), RenderDamage::Empty);
+    assert_eq!(
+        tracker.render_rect_for(0, (200, 200)),
+        RenderDamage::Partial([10, 10, 90, 90])
+    );
+
+    tracker.invalidate_all();
+    assert_eq!(tracker.scene_rect_for((200, 200)), RenderDamage::Full);
+}
+
+#[test]
 fn adapter_mode_and_error_helpers() {
     let mode = BackendMode::default();
     assert_eq!(mode, BackendMode::Auto);
@@ -335,6 +374,82 @@ fn color_conversion_and_premultiplication() {
         0.0
     );
     assert!((nth_root(std::hint::black_box(32.0), std::hint::black_box(5)) - 2.0).abs() < 1e-12);
+
+    assert_eq!(f16_to_f32(0x0000).to_bits(), 0.0f32.to_bits());
+    assert_eq!(f16_to_f32(0x8000).to_bits(), (-0.0f32).to_bits());
+    assert_eq!(f16_to_f32(0x3C00), 1.0);
+    assert_eq!(f16_to_f32(0xBC00), -1.0);
+    assert_eq!(f16_to_f32(0x3800), 0.5);
+    assert_eq!(f16_to_f32(0x3400), 0.25);
+    assert_eq!(f16_to_f32(0xC000), -2.0);
+    assert_eq!(f16_to_f32(0x7BFF), 65504.0);
+    assert_eq!(f16_to_f32(0x0400), 2.0f32.powi(-14));
+    assert_eq!(f16_to_f32(0x03FF), 1023.0 * 2.0f32.powi(-24));
+    assert_eq!(f16_to_f32(0x0200), 2.0f32.powi(-15));
+    assert_eq!(f16_to_f32(0x0001), 2.0f32.powi(-24));
+    assert_eq!(f16_to_f32(0x8001), -(2.0f32.powi(-24)));
+    assert_eq!(f16_to_f32(0x7C00), f32::INFINITY);
+    assert_eq!(f16_to_f32(0xFC00), f32::NEG_INFINITY);
+    assert!(f16_to_f32(0x7E00).is_nan());
+    assert!(f16_to_f32(0x7C01).is_nan());
+    assert!(f16_to_f32(0xFE01).is_nan());
+
+    let pack_f16 = |r: u16, g: u16, b: u16, a: u16| -> [u8; 8] {
+        let [r0, r1] = r.to_le_bytes();
+        let [g0, g1] = g.to_le_bytes();
+        let [b0, b1] = b.to_le_bytes();
+        let [a0, a1] = a.to_le_bytes();
+        [r0, r1, g0, g1, b0, b1, a0, a1]
+    };
+    assert_eq!(
+        decode_premul_f16_rgba_pixel(pack_f16(0x3C00, 0x3C00, 0x3C00, 0x0000)),
+        [0, 0, 0, 0]
+    );
+    assert_eq!(
+        decode_premul_f16_rgba_pixel(pack_f16(0x3C00, 0x3C00, 0x3C00, 0xB800)),
+        [0, 0, 0, 0]
+    );
+    assert_eq!(
+        decode_premul_f16_rgba_pixel(pack_f16(0x3C00, 0x3C00, 0x3C00, 0x7E00)),
+        [0, 0, 0, 0]
+    );
+    assert_eq!(
+        decode_premul_f16_rgba_pixel(pack_f16(0x3C00, 0x3C00, 0x3C00, 0x7C00)),
+        [0, 0, 0, 0]
+    );
+    assert_eq!(
+        decode_premul_f16_rgba_pixel(pack_f16(0x0001, 0x0001, 0x0001, 0x0001)),
+        [0, 0, 0, 0]
+    );
+    assert_eq!(
+        decode_premul_f16_rgba_pixel(pack_f16(0x3400, 0x3400, 0x3400, 0x3400)),
+        [255, 255, 255, 64]
+    );
+    assert_eq!(
+        decode_premul_f16_rgba_pixel(pack_f16(0x3C00, 0x3800, 0x0000, 0x3C00)),
+        [255, linear_to_srgb_u8(0.5), 0, 255]
+    );
+    assert_eq!(
+        decode_premul_f16_rgba_pixel(pack_f16(0x4000, 0xB800, 0x7E00, 0x4000)),
+        [255, 0, 0, 255]
+    );
+
+    let mut row_src = Vec::with_capacity(5 * 8);
+    row_src.extend_from_slice(&pack_f16(0x0000, 0x0000, 0x0000, 0x0000));
+    row_src.extend_from_slice(&pack_f16(0x3C00, 0x3800, 0x0000, 0x3C00));
+    row_src.extend_from_slice(&pack_f16(0x3C00, 0x3800, 0x0000, 0x3C00));
+    row_src.extend_from_slice(&pack_f16(0x3400, 0x3400, 0x3400, 0x3400));
+    row_src.extend_from_slice(&pack_f16(0x3400, 0x3400, 0x3400, 0x3400));
+    let mut row_dst = vec![0u8; 5 * 4];
+    decode_premul_f16_rgba_row(&row_src, &mut row_dst);
+    let mid_g = linear_to_srgb_u8(0.5);
+    assert_eq!(
+        row_dst,
+        vec![
+            0, 0, 0, 0, 255, mid_g, 0, 255, 255, mid_g, 0, 255, 255, 255, 255, 64, 255, 255, 255,
+            64,
+        ]
+    );
 }
 
 #[test]

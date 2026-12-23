@@ -93,3 +93,86 @@ pub fn premultiply_linear_srgba8(rgba: &mut [u8]) {
         }
     }
 }
+
+#[inline]
+pub const fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let mant = (bits & 0x03FF) as u32;
+    let out_bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let shift = mant.leading_zeros() - 21;
+            let norm_mant = (mant << shift) & 0x03FF;
+            let norm_exp = (127 - 14) - shift;
+            sign | (norm_exp << 23) | (norm_mant << 13)
+        }
+    } else if exp == 31 {
+        if mant == 0 {
+            sign | 0x7F80_0000
+        } else {
+            sign | 0x7FC0_0000 | (mant << 13)
+        }
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(out_bits)
+}
+
+#[inline(always)]
+pub fn decode_premul_f16_rgba_pixel(src: [u8; 8]) -> [u8; 4] {
+    let a_bits = u16::from_le_bytes([src[6], src[7]]);
+    if a_bits == 0 {
+        return [0, 0, 0, 0];
+    }
+    if a_bits == 0x3C00 {
+        let rf = f16_to_f32(u16::from_le_bytes([src[0], src[1]]));
+        let gf = f16_to_f32(u16::from_le_bytes([src[2], src[3]]));
+        let bf = f16_to_f32(u16::from_le_bytes([src[4], src[5]]));
+        return [
+            linear_to_srgb_u8(rf),
+            linear_to_srgb_u8(gf),
+            linear_to_srgb_u8(bf),
+            255,
+        ];
+    }
+    let af_raw = f16_to_f32(a_bits);
+    if !(af_raw.is_finite() && af_raw > 0.0) {
+        return [0, 0, 0, 0];
+    }
+    let af = af_raw.clamp(0.0, 1.0);
+    let a_u8 = (af * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+    if a_u8 == 0 {
+        return [0, 0, 0, 0];
+    }
+    let inv = 1.0 / af;
+    let rf = f16_to_f32(u16::from_le_bytes([src[0], src[1]]));
+    let gf = f16_to_f32(u16::from_le_bytes([src[2], src[3]]));
+    let bf = f16_to_f32(u16::from_le_bytes([src[4], src[5]]));
+    [
+        linear_to_srgb_u8(rf * inv),
+        linear_to_srgb_u8(gf * inv),
+        linear_to_srgb_u8(bf * inv),
+        a_u8,
+    ]
+}
+
+#[inline]
+pub fn decode_premul_f16_rgba_row(src_row: &[u8], dst_row: &mut [u8]) {
+    let mut last_raw = 0u64;
+    let mut last_out = [0u8; 4];
+    for (src_px, dst_px) in src_row
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let raw = u64::from_ne_bytes(*src_px);
+        if raw != last_raw {
+            last_raw = raw;
+            last_out = decode_premul_f16_rgba_pixel(*src_px);
+        }
+        *dst_px = last_out;
+    }
+}

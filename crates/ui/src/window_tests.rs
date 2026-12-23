@@ -31,7 +31,10 @@ use crate::{
         },
     },
     error::RenderError,
-    event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
+    event::{
+        CanvasBackdropMode, InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollDelta,
+        ScrollPhase,
+    },
     headless::{
         HeadlessApp, HeadlessBackend, HeadlessRenderer, RenderStats, RgbaImage, dump_dom_nodes,
     },
@@ -1116,14 +1119,20 @@ fn window_editor_alignment_masked_ime_and_a11y_actions() {
     }));
 
     let theme = Theme::dark();
-    assert!(!w.frosted_backdrop_active());
-    w.set_frosted_backdrop_active(true);
-    assert!(w.frosted_backdrop_active());
+    assert_eq!(w.canvas_backdrop_mode(), CanvasBackdropMode::Opaque);
+    w.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
+    assert_eq!(
+        w.canvas_backdrop_mode(),
+        CanvasBackdropMode::PreTintedMaterial
+    );
     w.apply_canvas_theme(&theme);
-    assert_eq!(w.clear_color(), theme.palette.canvas_frosted);
+    assert_eq!(w.clear_color(), Color::TRANSPARENT);
     let _ = w.step_frame(0.7, 0.016, &mut shaper, &mut atlas, &mut sw);
-    w.set_frosted_backdrop_active(false);
-    assert!(!w.frosted_backdrop_active());
+    w.set_canvas_backdrop_mode(CanvasBackdropMode::RawBlur);
+    assert_eq!(w.canvas_backdrop_mode(), CanvasBackdropMode::RawBlur);
+    assert_eq!(w.clear_color(), theme.palette.canvas_raw_blur);
+    w.set_canvas_backdrop_mode(CanvasBackdropMode::Opaque);
+    assert_eq!(w.canvas_backdrop_mode(), CanvasBackdropMode::Opaque);
     assert_eq!(w.clear_color(), theme.palette.canvas);
     let _ = w.set_visual_style(box_a, VisualStyle::default().with_background(Color::BLACK));
     let _ = w.step_frame(0.8, 0.016, &mut shaper, &mut atlas, &mut sw);

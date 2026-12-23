@@ -12,6 +12,7 @@ use ui::{
         toggle::Switch,
     },
     error::NodeError,
+    event::CanvasBackdropMode,
     headless::{HeadlessApp, HeadlessBackend},
     kit::{
         context::UiContext,
@@ -108,10 +109,10 @@ fn multi_dpi_row_parity_hairline_and_backdrop_glass() {
         .expect("bd win");
     let glass = {
         let w = bd_app.window_mut(wid).expect("w");
-        w.set_frosted_backdrop_active(true);
+        w.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
         let theme = Theme::dark();
         let mut ctx = UiContext::new(w, theme);
-        assert_eq!(ctx.window.clear_color(), ctx.theme.palette.canvas_frosted);
+        assert_eq!(ctx.window.clear_color(), Color::TRANSPARENT);
         let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
         for y in 0..18 {
             ctx.mount_box(
@@ -149,7 +150,18 @@ fn multi_dpi_row_parity_hairline_and_backdrop_glass() {
     bd_app
         .window_mut(wid)
         .expect("w")
-        .set_frosted_backdrop_active(false);
+        .set_canvas_backdrop_mode(CanvasBackdropMode::RawBlur);
+    let out_raw = bd_app.step_window(wid, 16.0).expect("bd raw blur");
+    assert!(!out_raw.did_layout);
+    assert_eq!(
+        bd_app.window(wid).expect("w").clear_color(),
+        Theme::dark().palette.canvas_raw_blur
+    );
+
+    bd_app
+        .window_mut(wid)
+        .expect("w")
+        .set_canvas_backdrop_mode(CanvasBackdropMode::Opaque);
     let out = bd_app.step_window(wid, 16.0).expect("bd update");
     assert!(!out.did_layout);
     assert_eq!(

@@ -115,16 +115,35 @@ struct InputShellNodes {
     spinner_slot: NodeId,
 }
 
-fn input_visual(theme: &Theme, invalid: bool, disabled: bool) -> (VisualStyle, Color) {
+#[derive(Clone, Copy)]
+struct InputShellState {
+    size: ControlSize,
+    chrome_well: bool,
+    invalid: bool,
+    disabled: bool,
+    loading: bool,
+}
+
+fn input_visual(
+    theme: &Theme,
+    chrome_well: bool,
+    invalid: bool,
+    disabled: bool,
+) -> (VisualStyle, Color) {
     let p = theme.palette;
+    let role = if chrome_well {
+        SurfaceRole::ChromeWell
+    } else {
+        SurfaceRole::InputWell
+    };
     let rest_b = if invalid {
         p.danger
+    } else if chrome_well {
+        p.border_glass_rim
     } else {
         Color::TRANSPARENT
     };
-    let mut vis = theme
-        .surface_visual(SurfaceRole::InputWell)
-        .with_border(px(1.0), rest_b);
+    let mut vis = theme.surface_visual(role).with_border(px(1.0), rest_b);
     if disabled {
         vis = vis.with_opacity(0.45);
     }
@@ -135,13 +154,10 @@ fn sync_input_shell(
     window: &mut Window,
     theme: &Theme,
     nodes: InputShellNodes,
-    size: ControlSize,
-    invalid: bool,
-    disabled: bool,
-    loading: bool,
+    state: InputShellState,
 ) {
-    let is_blocked = disabled || loading;
-    let (vis, rest_b) = input_visual(theme, invalid, is_blocked);
+    let is_blocked = state.disabled || state.loading;
+    let (vis, rest_b) = input_visual(theme, state.chrome_well, state.invalid, is_blocked);
     let rest_bg = vis.background;
     let _ = window.set_visual_style(nodes.container, vis);
     let cur = if is_blocked {
@@ -165,21 +181,21 @@ fn sync_input_shell(
             FocusPolicy::TabStop
         },
     );
-    if !loading {
+    if !state.loading {
         window.clear_children(nodes.spinner_slot);
     }
     let _ = window.set_layout_style(
         nodes.spinner_slot,
-        if loading {
+        if state.loading {
             ls().row().align_center().flex_shrink(0.0)
         } else {
             ls().display_none()
         },
     );
-    if loading {
+    if state.loading {
         window.clear_children(nodes.spinner_slot);
         let mut ctx = UiContext::new(window, std::sync::Arc::new(theme.clone()));
-        let sp = Spinner::new(size.icon_size().px())
+        let sp = Spinner::new(state.size.icon_size().px())
             .color(theme.palette.text_muted)
             .mount(&mut ctx, nodes.spinner_slot);
         ctx.set_pointer_transparent(sp);
@@ -187,7 +203,7 @@ fn sync_input_shell(
     let adorn_st = if is_blocked {
         NodeStateStyle::default()
     } else {
-        input_adornment_state_style(theme, nodes.container, invalid)
+        input_adornment_state_style(theme, nodes.container, state.invalid)
     };
     window.set_state_style(nodes.text_node, adorn_st.clone());
     if let Some(ic) = nodes.leading_icon {
@@ -200,7 +216,14 @@ fn sync_input_shell(
         window.set_state_style(nodes.container, NodeStateStyle::default());
     } else {
         let mut ctx = UiContext::new(window, std::sync::Arc::new(theme.clone()));
-        attach_input_motion(&mut ctx, nodes.container, rest_bg, rest_b, invalid, false);
+        attach_input_motion(
+            &mut ctx,
+            nodes.container,
+            rest_bg,
+            rest_b,
+            state.invalid,
+            false,
+        );
     }
 }
 
@@ -218,6 +241,7 @@ struct InputCoreSpec<'a> {
     size: ControlSize,
     width: Option<LogicalPx>,
     leading_icon: Option<IconName>,
+    chrome_well: bool,
     masked: bool,
     numeric: bool,
     disabled: bool,
@@ -234,7 +258,7 @@ fn mount_input_core(
 ) -> MountedInputCore {
     let p = ctx.theme.palette;
     let is_blocked = spec.disabled || spec.loading;
-    let (vis, rest_b) = input_visual(&ctx.theme, spec.invalid, is_blocked);
+    let (vis, rest_b) = input_visual(&ctx.theme, spec.chrome_well, spec.invalid, is_blocked);
     let rest_bg = vis.background;
     let mut lay = row_bar(spec.size.height(), px(8.0), ctx.theme.spacing.xs.0).overflow_hidden();
     if let Some(w) = spec.width {
@@ -402,6 +426,7 @@ pub struct TextInputHandle {
     leading_icon: Option<NodeId>,
     spinner_slot: NodeId,
     size: ControlSize,
+    chrome_well: bool,
     disabled: bool,
     invalid: bool,
     loading: bool,
@@ -415,6 +440,10 @@ impl TextInputHandle {
 
     pub const fn text_node(&self) -> NodeId {
         self.text_node
+    }
+
+    pub const fn chrome_well(&self) -> bool {
+        self.chrome_well
     }
 
     pub const fn disabled(&self) -> bool {
@@ -461,21 +490,23 @@ impl TextInputHandle {
         }
     }
 
+    fn shell_state(&self) -> InputShellState {
+        InputShellState {
+            size: self.size,
+            chrome_well: self.chrome_well,
+            invalid: self.invalid,
+            disabled: self.disabled,
+            loading: self.loading,
+        }
+    }
+
     pub fn set_disabled(&mut self, window: &mut Window, disabled: bool, theme: &Theme) -> bool {
         if self.disabled == disabled || !window.is_alive(self.root) {
             return false;
         }
         self.disabled = disabled;
         self.blocked.set(self.disabled || self.loading);
-        sync_input_shell(
-            window,
-            theme,
-            self.shell_nodes(),
-            self.size,
-            self.invalid,
-            self.disabled,
-            self.loading,
-        );
+        sync_input_shell(window, theme, self.shell_nodes(), self.shell_state());
         true
     }
 
@@ -484,15 +515,7 @@ impl TextInputHandle {
             return false;
         }
         self.invalid = invalid;
-        sync_input_shell(
-            window,
-            theme,
-            self.shell_nodes(),
-            self.size,
-            self.invalid,
-            self.disabled,
-            self.loading,
-        );
+        sync_input_shell(window, theme, self.shell_nodes(), self.shell_state());
         true
     }
 
@@ -502,15 +525,7 @@ impl TextInputHandle {
         }
         self.loading = loading;
         self.blocked.set(self.disabled || self.loading);
-        sync_input_shell(
-            window,
-            theme,
-            self.shell_nodes(),
-            self.size,
-            self.invalid,
-            self.disabled,
-            self.loading,
-        );
+        sync_input_shell(window, theme, self.shell_nodes(), self.shell_state());
         true
     }
 
@@ -526,6 +541,7 @@ widget_struct! {
         size: ControlSize = ControlSize::Sm,
         width: Option<LogicalPx> = None,
         leading_icon: Option<IconName> = None,
+        chrome_well: bool = false,
         disabled: bool = false,
         invalid: bool = false,
         focused: bool = false,
@@ -538,6 +554,7 @@ widget_struct! {
         const size: ControlSize;
         const_some width: LogicalPx;
         const_some leading_icon: IconName;
+        const chrome_well: bool;
         const disabled: bool;
         const invalid: bool;
         const focused: bool;
@@ -557,6 +574,7 @@ impl TextInput {
                 size: self.size,
                 width: self.width,
                 leading_icon: self.leading_icon,
+                chrome_well: self.chrome_well,
                 masked: false,
                 numeric: false,
                 disabled: self.disabled,
@@ -572,6 +590,7 @@ impl TextInput {
             leading_icon: core.leading_icon,
             spinner_slot: core.spinner_slot,
             size: self.size,
+            chrome_well: self.chrome_well,
             disabled: self.disabled,
             invalid: self.invalid,
             loading: self.loading,
@@ -614,6 +633,7 @@ pub struct SearchInputHandle {
     clear_slot: NodeId,
     clear_btn: ButtonHandle,
     size: ControlSize,
+    chrome_well: bool,
     disabled: bool,
     invalid: bool,
     loading: bool,
@@ -631,6 +651,10 @@ impl SearchInputHandle {
 
     pub const fn clear_button(&self) -> NodeId {
         self.clear_btn.root()
+    }
+
+    pub const fn chrome_well(&self) -> bool {
+        self.chrome_well
     }
 
     pub const fn disabled(&self) -> bool {
@@ -679,6 +703,16 @@ impl SearchInputHandle {
         }
     }
 
+    fn shell_state(&self) -> InputShellState {
+        InputShellState {
+            size: self.size,
+            chrome_well: self.chrome_well,
+            invalid: self.invalid,
+            disabled: self.disabled,
+            loading: self.loading,
+        }
+    }
+
     pub fn set_disabled(&mut self, window: &mut Window, disabled: bool, theme: &Theme) -> bool {
         if self.disabled == disabled || !window.is_alive(self.root) {
             return false;
@@ -694,15 +728,7 @@ impl SearchInputHandle {
             self.invalid,
             is_blocked,
         );
-        sync_input_shell(
-            window,
-            theme,
-            self.shell_nodes(),
-            self.size,
-            self.invalid,
-            self.disabled,
-            self.loading,
-        );
+        sync_input_shell(window, theme, self.shell_nodes(), self.shell_state());
         true
     }
 
@@ -720,15 +746,7 @@ impl SearchInputHandle {
             self.invalid,
             is_blocked,
         );
-        sync_input_shell(
-            window,
-            theme,
-            self.shell_nodes(),
-            self.size,
-            self.invalid,
-            self.disabled,
-            self.loading,
-        );
+        sync_input_shell(window, theme, self.shell_nodes(), self.shell_state());
         true
     }
 
@@ -747,15 +765,7 @@ impl SearchInputHandle {
             self.invalid,
             is_blocked,
         );
-        sync_input_shell(
-            window,
-            theme,
-            self.shell_nodes(),
-            self.size,
-            self.invalid,
-            self.disabled,
-            self.loading,
-        );
+        sync_input_shell(window, theme, self.shell_nodes(), self.shell_state());
         true
     }
 
@@ -770,6 +780,7 @@ widget_struct! {
         placeholder: SmolStr = SmolStr::new_static("Search..."),
         size: ControlSize = ControlSize::Sm,
         width: Option<LogicalPx> = None,
+        chrome_well: bool = false,
         disabled: bool = false,
         invalid: bool = false,
         focused: bool = false,
@@ -781,6 +792,7 @@ widget_struct! {
         into placeholder: SmolStr;
         const size: ControlSize;
         const_some width: LogicalPx;
+        const chrome_well: bool;
         const disabled: bool;
         const invalid: bool;
         const focused: bool;
@@ -800,6 +812,7 @@ impl SearchInput {
                 size: self.size,
                 width: self.width,
                 leading_icon: Some(IconName::Search),
+                chrome_well: self.chrome_well,
                 masked: false,
                 numeric: false,
                 disabled: self.disabled,
@@ -863,6 +876,7 @@ impl SearchInput {
             clear_slot,
             clear_btn,
             size: self.size,
+            chrome_well: self.chrome_well,
             disabled: self.disabled,
             invalid: self.invalid,
             loading: self.loading,
@@ -972,6 +986,16 @@ impl SecretInputHandle {
         }
     }
 
+    fn shell_state(&self) -> InputShellState {
+        InputShellState {
+            size: self.size,
+            chrome_well: false,
+            invalid: self.invalid,
+            disabled: self.disabled,
+            loading: self.loading,
+        }
+    }
+
     pub fn set_masked(&mut self, window: &mut Window, masked: bool, theme: &Theme) -> bool {
         if self.masked.get() == masked || !window.is_alive(self.root) {
             return false;
@@ -1013,15 +1037,7 @@ impl SecretInputHandle {
             self.invalid,
             is_blocked,
         );
-        sync_input_shell(
-            window,
-            theme,
-            self.shell_nodes(),
-            self.size,
-            self.invalid,
-            self.disabled,
-            self.loading,
-        );
+        sync_input_shell(window, theme, self.shell_nodes(), self.shell_state());
         true
     }
 
@@ -1039,15 +1055,7 @@ impl SecretInputHandle {
             self.invalid,
             self.disabled || self.loading,
         );
-        sync_input_shell(
-            window,
-            theme,
-            self.shell_nodes(),
-            self.size,
-            self.invalid,
-            self.disabled,
-            self.loading,
-        );
+        sync_input_shell(window, theme, self.shell_nodes(), self.shell_state());
         true
     }
 
@@ -1066,15 +1074,7 @@ impl SecretInputHandle {
             self.invalid,
             is_blocked,
         );
-        sync_input_shell(
-            window,
-            theme,
-            self.shell_nodes(),
-            self.size,
-            self.invalid,
-            self.disabled,
-            self.loading,
-        );
+        sync_input_shell(window, theme, self.shell_nodes(), self.shell_state());
         true
     }
 
@@ -1121,6 +1121,7 @@ impl SecretInput {
                 size: self.size,
                 width: self.width,
                 leading_icon: Some(IconName::Lock),
+                chrome_well: false,
                 masked: self.masked,
                 numeric: false,
                 disabled: self.disabled,
@@ -1350,6 +1351,16 @@ impl NumberInputHandle {
         }
     }
 
+    fn shell_state(&self) -> InputShellState {
+        InputShellState {
+            size: self.size,
+            chrome_well: false,
+            invalid: self.invalid,
+            disabled: self.disabled,
+            loading: self.loading,
+        }
+    }
+
     pub fn set_disabled(&mut self, window: &mut Window, disabled: bool, theme: &Theme) -> bool {
         if self.disabled == disabled || !window.is_alive(self.root) {
             return false;
@@ -1363,15 +1374,7 @@ impl NumberInputHandle {
         if let Some(btn) = &mut self.inc_btn {
             sync_input_accessory_button(window, theme, self.root, btn, self.invalid, is_blocked);
         }
-        sync_input_shell(
-            window,
-            theme,
-            self.shell_nodes(),
-            self.size,
-            self.invalid,
-            self.disabled,
-            self.loading,
-        );
+        sync_input_shell(window, theme, self.shell_nodes(), self.shell_state());
         true
     }
 
@@ -1401,15 +1404,7 @@ impl NumberInputHandle {
                 is_blocked,
             );
         }
-        sync_input_shell(
-            window,
-            theme,
-            self.shell_nodes(),
-            self.size,
-            self.invalid,
-            self.disabled,
-            self.loading,
-        );
+        sync_input_shell(window, theme, self.shell_nodes(), self.shell_state());
         true
     }
 
@@ -1426,15 +1421,7 @@ impl NumberInputHandle {
         if let Some(btn) = &mut self.inc_btn {
             sync_input_accessory_button(window, theme, self.root, btn, self.invalid, is_blocked);
         }
-        sync_input_shell(
-            window,
-            theme,
-            self.shell_nodes(),
-            self.size,
-            self.invalid,
-            self.disabled,
-            self.loading,
-        );
+        sync_input_shell(window, theme, self.shell_nodes(), self.shell_state());
         true
     }
 
@@ -1501,6 +1488,7 @@ impl NumberInput {
                 size: self.size,
                 width: self.width,
                 leading_icon: None,
+                chrome_well: false,
                 masked: false,
                 numeric: true,
                 disabled: self.disabled,

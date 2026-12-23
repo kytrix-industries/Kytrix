@@ -5,7 +5,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
     },
     time::Instant,
 };
@@ -19,12 +19,11 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSAppearanceNameVibrantDark, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType,
-    NSEvent, NSEventPhase, NSEventType, NSScreen, NSTextInputContext, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowButton, NSWindowDelegate,
-    NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace,
-    NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+    NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSEvent, NSEventPhase,
+    NSEventType, NSScreen, NSTextInputContext, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow, NSWindowButton, NSWindowDelegate, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
 };
 use objc2_core_foundation::{CFRetained, CFRunLoopObserver, CFRunLoopObserverContext, CGSize};
 use objc2_foundation::{
@@ -46,7 +45,7 @@ use super::{
     chrome::{
         MACOS_TITLEBAR_HEIGHT, configure_window_chrome, flip_cocoa_y, is_in_drag_region,
         measure_window_traffic_light_inset_left, measure_window_traffic_light_min_x,
-        position_window_traffic_lights, resolve_macos_frosted_active, update_window_background,
+        position_window_traffic_lights, resolve_macos_backdrop_mode, update_window_background,
     },
     cursor::MacOsCursorBank,
     event_loop::{
@@ -65,9 +64,10 @@ use crate::{
     error::WindowError,
     scroll::normalize_macos_wheel,
     types::{
-        A11ySyncCallbacks, Appearance, ChromeLayout, CursorKind, CursorRasterizer, Dispatcher,
-        EditorImeSnapshot, KeyCode, KeyState, MacOsSurfaceHandle, Modifiers, PointF, PointerButton,
-        RawDrawableTakeFn, ScrollPhase, SizeF, WindowConfig, WindowEvent, normalize_scale,
+        A11ySyncCallbacks, Appearance, CanvasBackdropMode, ChromeLayout, CursorKind,
+        CursorRasterizer, Dispatcher, EditorImeSnapshot, KeyCode, KeyState, MacOsSurfaceHandle,
+        Modifiers, PointF, PointerButton, RawDrawableTakeFn, ScrollPhase, SizeF, WindowConfig,
+        WindowEvent, normalize_scale,
     },
 };
 
@@ -469,7 +469,7 @@ pub(crate) struct MacOsWindowShared {
     display_link: RefCell<Option<Retained<CAMetalDisplayLink>>>,
     frosted_backdrop: bool,
     dark_mode: AtomicBool,
-    backdrop_blur_available: AtomicBool,
+    backdrop_mode: AtomicU8,
     effect_view: Option<Retained<NSVisualEffectView>>,
     metal_layer: Retained<CAMetalLayer>,
 }
@@ -477,6 +477,13 @@ pub(crate) struct MacOsWindowShared {
 impl MacOsWindowShared {
     #[cfg(test)]
     pub(crate) fn new_for_frosted_test(frosted_backdrop: bool) -> Rc<Self> {
+        let initial_mode = if frosted_backdrop {
+            CanvasBackdropMode::PreTintedMaterial
+        } else {
+            CanvasBackdropMode::Opaque
+        };
+        let metal_layer = CAMetalLayer::new();
+        metal_layer.setOpaque(!initial_mode.is_translucent());
         Rc::new(Self {
             pending_inputs: Mutex::new(Vec::new()),
             close_requested: AtomicBool::new(false),
@@ -498,9 +505,9 @@ impl MacOsWindowShared {
             display_link: RefCell::new(None),
             frosted_backdrop,
             dark_mode: AtomicBool::new(true),
-            backdrop_blur_available: AtomicBool::new(frosted_backdrop),
+            backdrop_mode: AtomicU8::new(initial_mode.to_u8()),
             effect_view: None,
-            metal_layer: CAMetalLayer::new(),
+            metal_layer,
         })
     }
 
@@ -514,32 +521,33 @@ impl MacOsWindowShared {
         self.metal_layer.isOpaque()
     }
 
-    pub(crate) fn backdrop_blur_available(&self) -> bool {
-        self.backdrop_blur_available.load(Ordering::Acquire)
+    pub(crate) fn canvas_backdrop_mode(&self) -> CanvasBackdropMode {
+        CanvasBackdropMode::from_u8(self.backdrop_mode.load(Ordering::Acquire))
     }
 
-    pub(crate) fn sync_backdrop_blur_availability(
+    pub(crate) fn sync_backdrop_mode(
         &self,
         window: Option<&NSWindow>,
-        next_avail: bool,
+        next_mode: CanvasBackdropMode,
     ) -> bool {
         if !self.frosted_backdrop {
             return false;
         }
-        let prev = self
-            .backdrop_blur_available
-            .swap(next_avail, Ordering::AcqRel);
+        let prev = CanvasBackdropMode::from_u8(
+            self.backdrop_mode.swap(next_mode.to_u8(), Ordering::AcqRel),
+        );
+        let translucent = next_mode.is_translucent();
         if let Some(effect_view) = self.effect_view.as_ref() {
-            effect_view.setHidden(!next_avail);
+            effect_view.setHidden(!translucent);
         }
-        self.metal_layer.setOpaque(!next_avail);
+        self.metal_layer.setOpaque(!translucent);
         if let Some(win) = window {
-            update_window_background(win, self.dark_mode.load(Ordering::Acquire), next_avail);
+            update_window_background(win, self.dark_mode.load(Ordering::Acquire), next_mode);
         }
-        if prev != next_avail {
+        if prev != next_mode {
             self.pending_inputs
                 .lock()
-                .push(WindowEvent::BackdropBlurAvailabilityChanged(next_avail));
+                .push(WindowEvent::CanvasBackdropModeChanged(next_mode));
             true
         } else {
             false
@@ -854,13 +862,13 @@ define_class!(
 
         #[unsafe(method(handleAccessibilityDisplayOptionsChanged:))]
         fn handle_accessibility_display_options_changed(&self, _notification: &NSNotification) {
-            let avail = !is_macos_reduce_transparency_enabled();
+            let next_mode = resolve_macos_backdrop_mode(
+                self.ivars().shared.frosted_backdrop,
+                is_macos_reduce_transparency_enabled(),
+            );
             let win = self.ivars().weak_window.load();
             let win_ref: Option<&NSWindow> = win.as_deref().map(|w| -> &NSWindow { w });
-            let _ = self
-                .ivars()
-                .shared
-                .sync_backdrop_blur_availability(win_ref, avail);
+            let _ = self.ivars().shared.sync_backdrop_mode(win_ref, next_mode);
         }
     }
 );
@@ -981,10 +989,11 @@ impl MacOsWindow {
                 } else {
                     0.0
                 };
-                let blur_avail = resolve_macos_frosted_active(
+                let backdrop_mode = resolve_macos_backdrop_mode(
                     config.frosted_backdrop,
                     is_macos_reduce_transparency_enabled(),
                 );
+                let translucent = backdrop_mode.is_translucent();
                 let window = create_kytrix_window(mtm, rect, mask);
                 let title = NSString::from_str(&config.title);
                 window.setTitle(&title);
@@ -993,7 +1002,7 @@ impl MacOsWindow {
                     config.borderless_chrome,
                     config.resizable,
                     config.dark_mode,
-                    blur_avail,
+                    backdrop_mode,
                 );
                 let native_min_x = measure_window_traffic_light_min_x(&window);
                 window.ivars().native_traffic_light_min_x.set(native_min_x);
@@ -1054,7 +1063,7 @@ impl MacOsWindow {
                 );
 
                 let metal_layer = CAMetalLayer::new();
-                metal_layer.setOpaque(!blur_avail);
+                metal_layer.setOpaque(!translucent);
                 metal_layer.setContentsScale(f64::from(dpr));
                 metal_layer.setDrawableSize(CGSize::new(
                     (f64::from(initial_size.width) * f64::from(dpr))
@@ -1095,6 +1104,7 @@ impl MacOsWindow {
                         ),
                     );
                     let container = NSView::initWithFrame(mtm.alloc::<NSView>(), frame);
+                    container.setWantsLayer(true);
                     container.setAutoresizingMask(
                         NSAutoresizingMaskOptions::ViewWidthSizable
                             | NSAutoresizingMaskOptions::ViewHeightSizable,
@@ -1102,16 +1112,14 @@ impl MacOsWindow {
                     let effect =
                         NSVisualEffectView::initWithFrame(mtm.alloc::<NSVisualEffectView>(), frame);
                     effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-                    effect.setMaterial(NSVisualEffectMaterial::UnderWindowBackground);
+                    effect.setMaterial(NSVisualEffectMaterial::Sidebar);
                     effect.setState(NSVisualEffectState::Active);
-                    let vibrant_dark =
-                        unsafe { NSAppearance::appearanceNamed(NSAppearanceNameVibrantDark) };
-                    effect.setAppearance(vibrant_dark.as_deref());
+                    effect.setAppearance(None);
                     effect.setAutoresizingMask(
                         NSAutoresizingMaskOptions::ViewWidthSizable
                             | NSAutoresizingMaskOptions::ViewHeightSizable,
                     );
-                    effect.setHidden(!blur_avail);
+                    effect.setHidden(!translucent);
                     view.setAutoresizingMask(
                         NSAutoresizingMaskOptions::ViewWidthSizable
                             | NSAutoresizingMaskOptions::ViewHeightSizable,
@@ -1151,7 +1159,7 @@ impl MacOsWindow {
                     display_link: RefCell::new(None),
                     frosted_backdrop: config.frosted_backdrop,
                     dark_mode: AtomicBool::new(config.dark_mode),
-                    backdrop_blur_available: AtomicBool::new(blur_avail),
+                    backdrop_mode: AtomicU8::new(backdrop_mode.to_u8()),
                     effect_view,
                     metal_layer: Retained::clone(&metal_layer),
                 });
@@ -1235,8 +1243,8 @@ impl MacOsWindow {
             })
     }
 
-    pub fn backdrop_blur_available(&self) -> bool {
-        self.shared.backdrop_blur_available()
+    pub fn canvas_backdrop_mode(&self) -> CanvasBackdropMode {
+        self.shared.canvas_backdrop_mode()
     }
 
     pub fn surface_handle(&self) -> MacOsSurfaceHandle {
@@ -1254,6 +1262,7 @@ impl MacOsWindow {
             display_link_attached,
             take_drawable,
             frosted_backdrop: self.shared.frosted_backdrop,
+            initial_backdrop_mode: self.shared.canvas_backdrop_mode(),
         }
     }
 
@@ -1355,20 +1364,16 @@ impl MacOsWindow {
 
     pub fn set_dark_mode(&self, dark: bool) {
         self.shared.dark_mode.store(dark, Ordering::Release);
-        update_window_background(&self.window, dark, self.backdrop_blur_available());
-        if dark == is_system_dark_mode() {
-            self.window.setAppearance(None);
-        } else {
-            let name = unsafe {
-                if dark {
-                    NSAppearanceNameDarkAqua
-                } else {
-                    NSAppearanceNameAqua
-                }
-            };
-            let app = NSAppearance::appearanceNamed(name);
-            self.window.setAppearance(app.as_deref());
-        }
+        update_window_background(&self.window, dark, self.canvas_backdrop_mode());
+        let name = unsafe {
+            if dark {
+                NSAppearanceNameDarkAqua
+            } else {
+                NSAppearanceNameAqua
+            }
+        };
+        let app = NSAppearance::appearanceNamed(name);
+        self.window.setAppearance(app.as_deref());
     }
 
     pub fn set_cursor(&mut self, cursor: CursorKind) {
@@ -1778,8 +1783,8 @@ impl MacOsWindowHost {
         true
     }
 
-    pub fn backdrop_blur_available(&self) -> bool {
-        self.window.backdrop_blur_available()
+    pub fn canvas_backdrop_mode(&self) -> CanvasBackdropMode {
+        self.window.canvas_backdrop_mode()
     }
 
     pub fn macos_traffic_light_inset(&self) -> f32 {
@@ -1951,8 +1956,8 @@ impl MacOsHost {
         self.window.uses_macos_chrome()
     }
 
-    pub fn backdrop_blur_available(&self) -> bool {
-        self.window.backdrop_blur_available()
+    pub fn canvas_backdrop_mode(&self) -> CanvasBackdropMode {
+        self.window.canvas_backdrop_mode()
     }
 
     pub fn macos_traffic_light_inset(&self) -> f32 {
