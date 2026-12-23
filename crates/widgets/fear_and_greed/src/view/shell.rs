@@ -1,5 +1,6 @@
 use std::{cell::RefCell, rc::Rc};
 
+use i18n::locale::Locale;
 use kytrix_model::domains::CnnIndicatorKind;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
@@ -21,7 +22,7 @@ use ui::{
     math::{LogicalEdges, LogicalPoint, px},
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
-    theme::{ControlSize, SurfaceRole, TextRole, Theme},
+    theme::{ControlSize, MarketColorScheme, SurfaceRole, TextRole, Theme},
     tree::NodeId,
 };
 use widget::{header::mount_leading_header, services::LanguageState};
@@ -104,6 +105,8 @@ pub struct HeaderSlotHandle {
     pub container: NodeId,
     pub tab_bar: TabBarHandle,
     pub active_market: SentimentMarket,
+    last_locale: Locale,
+    last_scheme: MarketColorScheme,
     last_labels: [SmolStr; 2],
 }
 
@@ -136,6 +139,8 @@ impl HeaderSlotHandle {
             container,
             tab_bar,
             active_market,
+            last_locale: lang.current(),
+            last_scheme: ctx.theme.config.market_scheme,
             last_labels: [crypto_label, us_label],
         }
     }
@@ -147,10 +152,18 @@ impl HeaderSlotHandle {
         lang: &LanguageState,
         theme: &Theme,
     ) {
-        self.active_market = active_market;
-        let _ = self
-            .tab_bar
-            .set_active(window, active_market.index(), theme);
+        if self.active_market != active_market || self.last_scheme != theme.config.market_scheme {
+            self.active_market = active_market;
+            self.last_scheme = theme.config.market_scheme;
+            let _ = self
+                .tab_bar
+                .set_active(window, active_market.index(), theme);
+        }
+        let cur_locale = lang.current();
+        if self.last_locale == cur_locale {
+            return;
+        }
+        self.last_locale = cur_locale;
         let keys = [
             "widget.fear_and_greed.tab.crypto",
             "widget.fear_and_greed.tab.us_stocks",
@@ -199,6 +212,7 @@ pub struct ShellToolbarHandle {
     last_freshness_tone: BadgeTone,
     last_freshness_tooltip: SmolStr,
     last_layers_active: bool,
+    last_locale: Locale,
     last_toolbar_labels: [SmolStr; 4],
 }
 
@@ -208,22 +222,25 @@ impl ShellToolbarHandle {
         parent: NodeId,
         config: &FearAndGreedConfig,
         tier: ResponsiveTier,
+        initial_freshness_label: SmolStr,
         lang: &LanguageState,
         on_action: &ActionSink,
     ) -> Self {
         let sp = ctx.theme.spacing;
         let (root, row) = PaneToolbar::new().mount(ctx, parent);
 
+        let is_us = config.active_market == SentimentMarket::UsStocks;
+        let is_factors = config.is_factors_view();
+        let is_narrow = tier == ResponsiveTier::Narrow;
+
         let overview_label = lang.text(UsStocksViewMode::Overview.label_key());
         let factors_label = lang.text(UsStocksViewMode::Factors.label_key());
         let layers_label = lang.text("widget.fear_and_greed.toolbar.layers");
         let jump_label = lang.text("widget.fear_and_greed.toolbar.jump_latest");
+        let methodology_label = lang.text("widget.fear_and_greed.toolbar.methodology");
+        let more_label = lang.text("widget.fear_and_greed.toolbar.more");
 
-        let us_view_slot = ctx.mount_box(
-            row,
-            LayoutStyle::default().row().flex_shrink(0.0),
-            VisualStyle::default(),
-        );
+        let us_view_slot = ctx.mount_box(row, slot_layout(is_us), VisualStyle::default());
         let sink_us = Rc::clone(on_action);
         let us_options = vec![
             SegmentedOption::new("overview", overview_label.clone()),
@@ -242,7 +259,7 @@ impl ShellToolbarHandle {
 
         let range_slot = ctx.mount_box(
             row,
-            LayoutStyle::default().row().flex_shrink(0.0),
+            slot_layout(!is_factors && !is_narrow),
             VisualStyle::default(),
         );
         let sink_range = Rc::clone(on_action);
@@ -261,11 +278,11 @@ impl ShellToolbarHandle {
 
         let layers_slot = ctx.mount_box(
             row,
-            LayoutStyle::default().row().flex_shrink(0.0),
+            slot_layout(!is_factors && !is_narrow),
             VisualStyle::default(),
         );
         let sink_layers = Rc::clone(on_action);
-        let layers_btn = Button::new(lang.text("widget.fear_and_greed.toolbar.layers"))
+        let layers_btn = Button::new(layers_label.clone())
             .size(ControlSize::Xs)
             .tone(ButtonTone::Default)
             .leading_icon(IconName::Sliders)
@@ -273,13 +290,9 @@ impl ShellToolbarHandle {
                 emit_action(&sink_layers, ViewAction::ToggleLayersPopover);
             });
 
-        let jump_slot = ctx.mount_box(
-            row,
-            LayoutStyle::default().row().flex_shrink(0.0),
-            VisualStyle::default(),
-        );
+        let jump_slot = ctx.mount_box(row, slot_layout(false), VisualStyle::default());
         let sink_jump = Rc::clone(on_action);
-        let jump_btn = Button::new(lang.text("widget.fear_and_greed.toolbar.jump_latest"))
+        let jump_btn = Button::new(jump_label.clone())
             .size(ControlSize::Xs)
             .tone(ButtonTone::Default)
             .leading_icon(IconName::CaretLineRight)
@@ -287,39 +300,25 @@ impl ShellToolbarHandle {
                 emit_action(&sink_jump, ViewAction::JumpToLatest);
             });
 
-        let methodology_slot = ctx.mount_box(
-            row,
-            LayoutStyle::default().row().flex_shrink(0.0),
-            VisualStyle::default(),
-        );
+        let methodology_slot = ctx.mount_box(row, slot_layout(!is_narrow), VisualStyle::default());
         let sink_meth = Rc::clone(on_action);
-        let methodology_btn = Button::icon(
-            IconName::Info,
-            lang.text("widget.fear_and_greed.toolbar.methodology"),
-        )
-        .size(ControlSize::Xs)
-        .style(ButtonStyle::TintOnly)
-        .tooltip(lang.text("widget.fear_and_greed.toolbar.methodology"))
-        .mount_with(ctx, methodology_slot, move || {
-            emit_action(&sink_meth, ViewAction::ToggleMethodologyPopover);
-        });
+        let methodology_btn = Button::icon(IconName::Info, methodology_label.clone())
+            .size(ControlSize::Xs)
+            .style(ButtonStyle::TintOnly)
+            .tooltip(methodology_label)
+            .mount_with(ctx, methodology_slot, move || {
+                emit_action(&sink_meth, ViewAction::ToggleMethodologyPopover);
+            });
 
-        let overflow_slot = ctx.mount_box(
-            row,
-            LayoutStyle::default().row().flex_shrink(0.0),
-            VisualStyle::default(),
-        );
+        let overflow_slot = ctx.mount_box(row, slot_layout(is_narrow), VisualStyle::default());
         let sink_over = Rc::clone(on_action);
-        let overflow_btn = Button::icon(
-            IconName::CirclesThreePlus,
-            lang.text("widget.fear_and_greed.toolbar.more"),
-        )
-        .size(ControlSize::Xs)
-        .style(ButtonStyle::Surface)
-        .tooltip(lang.text("widget.fear_and_greed.toolbar.more"))
-        .mount_with(ctx, overflow_slot, move || {
-            emit_action(&sink_over, ViewAction::ToggleOverflowPopover);
-        });
+        let overflow_btn = Button::icon(IconName::CirclesThreePlus, more_label.clone())
+            .size(ControlSize::Xs)
+            .style(ButtonStyle::Surface)
+            .tooltip(more_label)
+            .mount_with(ctx, overflow_slot, move || {
+                emit_action(&sink_over, ViewAction::ToggleOverflowPopover);
+            });
 
         let spacer = ctx.mount_box(
             row,
@@ -330,12 +329,12 @@ impl ShellToolbarHandle {
             VisualStyle::default(),
         );
 
-        let freshness_badge = Badge::new("—")
+        let freshness_badge = Badge::new(initial_freshness_label.clone())
             .tone(BadgeTone::Neutral)
             .tabular(true)
             .mount(ctx, row);
 
-        let mut handle = Self {
+        Self {
             root,
             row,
             us_view_slot,
@@ -357,14 +356,13 @@ impl ShellToolbarHandle {
             last_us_view: config.us_view,
             last_range: config.range_preset,
             last_at_latest: true,
-            last_freshness_label: SmolStr::new_static("—"),
+            last_freshness_label: initial_freshness_label,
             last_freshness_tone: BadgeTone::Neutral,
             last_freshness_tooltip: SmolStr::new_static(""),
             last_layers_active: false,
+            last_locale: lang.current(),
             last_toolbar_labels: [overview_label, factors_label, layers_label, jump_label],
-        };
-        handle.apply_visibility(ctx.window, config, tier, true, true);
-        handle
+        }
     }
 
     pub fn sync(
@@ -424,6 +422,12 @@ impl ShellToolbarHandle {
             window.set_tooltip(self.freshness_badge.root(), tip);
             self.last_freshness_tooltip = SmolStr::from(freshness_tooltip);
         }
+
+        let cur_locale = lang.current();
+        if self.last_locale == cur_locale {
+            return;
+        }
+        self.last_locale = cur_locale;
 
         let next_overview = lang.text(UsStocksViewMode::Overview.label_key());
         let next_factors = lang.text(UsStocksViewMode::Factors.label_key());
@@ -513,16 +517,19 @@ impl ShellToolbarHandle {
     }
 }
 
+fn slot_layout(visible: bool) -> LayoutStyle {
+    if visible {
+        LayoutStyle::default().row().align_center().flex_shrink(0.0)
+    } else {
+        LayoutStyle::default().display_none()
+    }
+}
+
 fn set_slot_visible(window: &mut Window, node: NodeId, visible: bool) {
     if !window.is_alive(node) {
         return;
     }
-    let style = if visible {
-        LayoutStyle::default().row().align_center().flex_shrink(0.0)
-    } else {
-        LayoutStyle::default().display_none()
-    };
-    let _ = window.set_layout_style(node, style);
+    let _ = window.set_layout_style(node, slot_layout(visible));
 }
 
 pub struct LayersPopoverUi {

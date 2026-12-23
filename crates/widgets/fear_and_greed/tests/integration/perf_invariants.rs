@@ -485,6 +485,7 @@ fn fourteen_zero_churn_structural_invariants() {
     harness.pump_frames(2, 16.6);
     let c9 = snapshot_counters(widget_ref(&harness));
     assert_eq!(c9.overview_mounts, c9_before.overview_mounts);
+    assert_eq!(c9.factors_mounts, 0);
     assert_eq!(c9.analytics, c9_before.analytics);
     assert_eq!(c9.churn, c9_before.churn);
 
@@ -497,6 +498,7 @@ fn fourteen_zero_churn_structural_invariants() {
     ));
     harness.pump_frames(2, 16.6);
     let c10_mounted = snapshot_counters(widget_ref(&harness));
+    assert_eq!(c10_mounted.factors_mounts, 1);
     widget_ref(&harness).push_action(ViewAction::SelectUsView(
         widget_fear_and_greed::config::UsStocksViewMode::Overview,
     ));
@@ -506,6 +508,7 @@ fn fourteen_zero_churn_structural_invariants() {
     ));
     harness.pump_frames(2, 16.6);
     let c10 = snapshot_counters(widget_ref(&harness));
+    assert_eq!(c10.factors_mounts, 1);
     assert_eq!(c10.toolbar_mounts, c10_mounted.toolbar_mounts);
     assert_eq!(widget_ref(&harness).toolbar().root, toolbar_root_before);
     assert_eq!(

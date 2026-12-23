@@ -25,8 +25,8 @@ use config::{
 use data_core::{
     decimal::parse_decimal,
     download::{
-        BoxFuture, DownloadFailure, DownloadId, DownloadManager, DownloadRequest, DownloadTask,
-        ReleaseFetchError, ReleaseFetcher, ReleaseFormat, ReleaseManifest,
+        BoxFuture, DownloadFailure, DownloadId, DownloadManager, DownloadRequest, DownloadStatus,
+        DownloadTask, ReleaseFetchError, ReleaseFetcher, ReleaseFormat, ReleaseManifest,
     },
     time::UnixMillis,
     ws_metrics::{WsConnectionMetrics, WsConnectionState, WsMetricKind},
@@ -42,7 +42,7 @@ use hyper_util::rt::TokioIo;
 use jiff::{Timestamp, tz::TimeZone};
 use kytrix::{
     app::{
-        ai_runtime::SwappableLocalTranslator,
+        ai_runtime::{AiModelRuntimeState, SwappableLocalTranslator},
         avatar::AvatarController,
         services::{FilePicker, ROUTE_BINANCE, ShellServices},
         shell::ShellApp,
@@ -54,8 +54,12 @@ use kytrix::{
         workspace_popover::{WorkspacePopover, WorkspacePopoverInput},
     },
     selector::{prediction::PredictionSelector, trading::TradingSelector},
+    settings::{
+        modal::{SettingsContext, SettingsModal},
+        search::SettingsPageId,
+    },
     updater::{
-        controller::UpdaterController,
+        controller::{UpdaterController, UpdaterPhase},
         install::{InstallError, InstallerBackend},
     },
 };
@@ -127,6 +131,7 @@ use widget::{
         WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceId, WorkspaceLayout,
         WorkspacesDocument,
     },
+    registry::WidgetRegistry,
     services::{InstrumentPickerPurpose, InstrumentPickerRequest},
 };
 use yawc::frame::{Frame, OpCode};
@@ -767,7 +772,7 @@ fn make_12pane_workspace() -> WorkspacesDocument {
 }
 
 struct BenchShell {
-    _tmp: TempDir,
+    tmp: TempDir,
     _rt: tokio::runtime::Runtime,
     headless: HeadlessApp,
     win_id: ui::tree::WindowId,
@@ -897,7 +902,7 @@ impl BenchShell {
         };
 
         Self {
-            _tmp: tmp,
+            tmp,
             _rt: rt,
             headless,
             win_id,
@@ -1015,7 +1020,7 @@ fn main() {
         .current_theme(bench_shell.headless.reactive());
     let tr = bench_shell.shell.host().language.translate().clone();
     let mut burst_idx = 0u32;
-    suite.measure_batched_us("kytrix_statusbar_ws_rtt_burst_us", 10, 81, 25.0, || {
+    suite.measure_batched_us("kytrix_statusbar_ws_rtt_burst_us", 10, 81, 15.0, || {
         burst_idx = (burst_idx + 1) % 30;
         let _ = bench_shell.market_ws_tx.send(make_ws_burst(18 + burst_idx));
         let win = bench_shell
@@ -1024,6 +1029,44 @@ fn main() {
             .expect("win");
         let dirty = bench_shell.shell.statusbar_mut().sync(win, &theme, &tr);
         black_box(dirty);
+    });
+    let _ = bench_shell.market_ws_tx.send(make_ws_burst(20));
+    {
+        let win = bench_shell
+            .headless
+            .window_mut(bench_shell.win_id)
+            .expect("win");
+        let _ = bench_shell.shell.statusbar_mut().sync(win, &theme, &tr);
+    }
+    bench_shell.pump_idle();
+
+    let mut rtt_frame_idx = 0u32;
+    suite.measure_us("kytrix_statusbar_rtt_tick_frame_us", 3, 25, 500.0, || {
+        rtt_frame_idx = (rtt_frame_idx + 1) % 30;
+        let _ = bench_shell
+            .market_ws_tx
+            .send(make_ws_burst(20 + rtt_frame_idx));
+        {
+            let win = bench_shell
+                .headless
+                .window_mut(bench_shell.win_id)
+                .expect("win");
+            let dirty = bench_shell.shell.statusbar_mut().sync(win, &theme, &tr);
+            assert!(dirty);
+        }
+        let out = bench_shell
+            .headless
+            .step_window(bench_shell.win_id, 16.6)
+            .expect("statusbar rtt tick frame");
+        assert!(
+            out.did_paint,
+            "kytrix_statusbar_rtt_tick_frame_us must paint"
+        );
+        assert!(
+            !out.did_layout,
+            "kytrix_statusbar_rtt_tick_frame_us must not trigger layout"
+        );
+        black_box(out.render_stats.draw_calls);
     });
     bench_shell.pump_idle();
 
@@ -1207,7 +1250,7 @@ fn main() {
         "kytrix_sessions_popover_open_1hz_tick_us",
         10,
         81,
-        20.0,
+        10.0,
         || {
             tick_sec_offset = (tick_sec_offset + 1) % 50;
             bench_shell
@@ -1219,6 +1262,53 @@ fn main() {
                 .expect("win");
             let dirty = bench_shell.shell.statusbar_mut().sync(win, &theme, &tr);
             black_box(dirty);
+        },
+    );
+
+    bench_shell
+        .clock_sec
+        .store(base_clock_sec, Ordering::Relaxed);
+    {
+        let win = bench_shell
+            .headless
+            .window_mut(bench_shell.win_id)
+            .expect("win");
+        let _ = bench_shell.shell.statusbar_mut().sync(win, &theme, &tr);
+    }
+    bench_shell.pump_idle();
+
+    let mut frame_sec_offset = 0i64;
+    suite.measure_us(
+        "kytrix_sessions_popover_1hz_frame_us",
+        3,
+        25,
+        1_200.0,
+        || {
+            frame_sec_offset = (frame_sec_offset % 50) + 1;
+            bench_shell
+                .clock_sec
+                .store(base_clock_sec + frame_sec_offset, Ordering::Relaxed);
+            {
+                let win = bench_shell
+                    .headless
+                    .window_mut(bench_shell.win_id)
+                    .expect("win");
+                let dirty = bench_shell.shell.statusbar_mut().sync(win, &theme, &tr);
+                assert!(dirty);
+            }
+            let out = bench_shell
+                .headless
+                .step_window(bench_shell.win_id, 16.6)
+                .expect("sessions popover 1hz frame");
+            assert!(
+                out.did_paint,
+                "kytrix_sessions_popover_1hz_frame_us must paint"
+            );
+            assert!(
+                !out.did_layout,
+                "kytrix_sessions_popover_1hz_frame_us must not trigger layout"
+            );
+            black_box(out.render_stats.draw_calls);
         },
     );
 
@@ -1299,7 +1389,7 @@ fn main() {
         SmolStr::new_static(""),
     ];
     let mut q_idx = 0usize;
-    suite.measure_us("kytrix_trading_selector_filter_2k_us", 5, 31, 600.0, || {
+    suite.measure_us("kytrix_trading_selector_filter_2k_us", 5, 31, 350.0, || {
         q_idx = (q_idx + 1) % queries.len();
         trading_selector.set_query(queries[q_idx].clone());
         let win = bench_shell
@@ -1316,7 +1406,7 @@ fn main() {
         "kytrix_trading_selector_venue_switch_us",
         5,
         31,
-        600.0,
+        400.0,
         || {
             toggle_unloaded = !toggle_unloaded;
             if toggle_unloaded {
@@ -1332,6 +1422,55 @@ fn main() {
             black_box(trading_selector.mounted_modal());
         },
     );
+    trading_selector.select_scope(binance_spot_route);
+    trading_selector.set_query(SmolStr::new_static(""));
+    {
+        let win = bench_shell
+            .headless
+            .window_mut(bench_shell.win_id)
+            .expect("win");
+        trading_selector.rebuild(win, &theme, &tr);
+    }
+    for _ in 0..24 {
+        let out = bench_shell
+            .headless
+            .step_window(bench_shell.win_id, 16.6)
+            .expect("trading selector settle");
+        if out.idle {
+            break;
+        }
+    }
+
+    let mut q_frame_idx = 0usize;
+    suite.measure_us(
+        "kytrix_trading_selector_filter_2k_frame_us",
+        3,
+        21,
+        1_500.0,
+        || {
+            q_frame_idx = (q_frame_idx + 1) % queries.len();
+            trading_selector.set_query(queries[q_frame_idx].clone());
+            {
+                let win = bench_shell
+                    .headless
+                    .window_mut(bench_shell.win_id)
+                    .expect("win");
+                trading_selector.rebuild(win, &theme, &tr);
+            }
+            let out = bench_shell
+                .headless
+                .step_window(bench_shell.win_id, 16.6)
+                .expect("trading filter 2k frame");
+            assert!(
+                out.did_paint,
+                "kytrix_trading_selector_filter_2k_frame_us must paint"
+            );
+            black_box((
+                trading_selector.filtered_listings().len(),
+                out.render_stats.draw_calls,
+            ));
+        },
+    );
     {
         let win = bench_shell
             .headless
@@ -1339,6 +1478,7 @@ fn main() {
             .expect("win");
         trading_selector.unmount(win);
     }
+    bench_shell.pump_idle();
 
     let pm_route = VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT);
     let hl_route = VenueRoute::new_static(VenueId::Hyperliquid, "outcome-core");
@@ -1426,12 +1566,248 @@ fn main() {
             black_box(pred_selector.cards().len());
         },
     );
+    pred_selector.select_venue(VenueId::Polymarket, &bench_shell.services);
+    while pred_selector.is_loading() {
+        pred_selector.tick(&bench_shell.services, &tr, 0.016);
+        std::thread::yield_now();
+    }
+    {
+        let win = bench_shell
+            .headless
+            .window_mut(bench_shell.win_id)
+            .expect("win");
+        pred_selector.rebuild(win, &theme, &bench_shell.services, &tr);
+    }
+    for _ in 0..24 {
+        let out = bench_shell
+            .headless
+            .step_window(bench_shell.win_id, 16.6)
+            .expect("pred selector settle");
+        if out.idle {
+            break;
+        }
+    }
+    let pred_events: Vec<PredictionEventRef> = pred_selector
+        .cards()
+        .iter()
+        .map(|card| card.event.clone())
+        .collect();
+    assert!(!pred_events.is_empty());
+
+    let mut pred_sel_idx = 0usize;
+    suite.measure_us(
+        "kytrix_prediction_selector_split_frame_us",
+        3,
+        21,
+        1_200.0,
+        || {
+            pred_sel_idx = (pred_sel_idx + 1) % pred_events.len();
+            pred_selector.select_event(pred_events[pred_sel_idx].clone());
+            {
+                let win = bench_shell
+                    .headless
+                    .window_mut(bench_shell.win_id)
+                    .expect("win");
+                pred_selector.rebuild(win, &theme, &bench_shell.services, &tr);
+            }
+            let out = bench_shell
+                .headless
+                .step_window(bench_shell.win_id, 16.6)
+                .expect("pred split frame");
+            assert!(
+                out.did_paint,
+                "kytrix_prediction_selector_split_frame_us must paint"
+            );
+            black_box((pred_selector.cards().len(), out.render_stats.draw_calls));
+        },
+    );
     {
         let win = bench_shell
             .headless
             .window_mut(bench_shell.win_id)
             .expect("win");
         pred_selector.unmount(win);
+    }
+    bench_shell.pump_idle();
+
+    {
+        let bench_models_dir = bench_shell.tmp.path().join("bench-ai-models");
+        std::fs::create_dir_all(&bench_models_dir).expect("create bench models dir");
+        let _ = bench_shell.services.config.update(|cfg: &mut AppConfig| {
+            cfg.translation.model_directory = Some(bench_models_dir.clone());
+            Ok(())
+        });
+
+        let model_size_bytes: u64 = 1_133_080_448;
+        let dl_id = DownloadId::new_v4();
+        let dl_url = Url::parse(
+            "https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/resolve/main/Hy-MT2-Q4_K_M.gguf",
+        )
+        .expect("dl url");
+        let dl_dest = bench_models_dir.join("HY-MT2-1.8B-Q4_K_M.gguf");
+        let mut dl_task = DownloadTask {
+            id: dl_id,
+            url: dl_url,
+            destination: dl_dest,
+            status: DownloadStatus::Downloading,
+            downloaded_bytes: model_size_bytes / 10,
+            total_bytes: Some(model_size_bytes),
+            mb_per_second: 42.5,
+        };
+
+        let settings_registry = WidgetRegistry::new();
+        let mut settings_modal = SettingsModal::new();
+        let mut settings_avatar = AvatarController::new();
+        let auth_out = AuthSessionState::SignedOut;
+        let updater_idle = UpdaterPhase::Idle;
+        let ai_unloaded = AiModelRuntimeState::Unloaded;
+        settings_modal.open(SettingsPageId::AiTranslation);
+
+        let mut downloads_gen = 1u64;
+        {
+            let tasks = [dl_task.clone()];
+            let (win, reactive) = bench_shell
+                .headless
+                .window_and_reactive_mut(bench_shell.win_id)
+                .expect("win");
+            let sctx = SettingsContext {
+                services: &bench_shell.services,
+                registry: &settings_registry,
+                updater: &bench_shell.services.updater,
+                updater_phase: &updater_idle,
+                updater_gen: 1,
+                auth_state: &auth_out,
+                auth_gen: 1,
+                entitlements: None,
+                entitlements_gen: 1,
+                login_error: None,
+                downloads: &tasks,
+                downloads_gen,
+                ai_state: &ai_unloaded,
+                ai_state_gen: 1,
+                tr: &tr,
+                viewport: win.viewport(),
+            };
+            settings_modal.sync(win, reactive, &theme, &sctx, &mut settings_avatar);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        {
+            let tasks = [dl_task.clone()];
+            let (win, reactive) = bench_shell
+                .headless
+                .window_and_reactive_mut(bench_shell.win_id)
+                .expect("win");
+            let sctx = SettingsContext {
+                services: &bench_shell.services,
+                registry: &settings_registry,
+                updater: &bench_shell.services.updater,
+                updater_phase: &updater_idle,
+                updater_gen: 1,
+                auth_state: &auth_out,
+                auth_gen: 1,
+                entitlements: None,
+                entitlements_gen: 1,
+                login_error: None,
+                downloads: &tasks,
+                downloads_gen,
+                ai_state: &ai_unloaded,
+                ai_state_gen: 1,
+                tr: &tr,
+                viewport: win.viewport(),
+            };
+            let _ = settings_modal.drain_events(&sctx);
+            settings_modal.sync(win, reactive, &theme, &sctx, &mut settings_avatar);
+        }
+        for _ in 0..32 {
+            let out = bench_shell
+                .headless
+                .step_window(bench_shell.win_id, 20.0)
+                .expect("settings ai settle");
+            if out.idle {
+                break;
+            }
+        }
+
+        let mut dl_tick_pct: u64 = 10;
+        suite.measure_us(
+            "kytrix_settings_ai_download_tick_frame_us",
+            3,
+            25,
+            900.0,
+            || {
+                dl_tick_pct = if dl_tick_pct >= 90 {
+                    11
+                } else {
+                    dl_tick_pct + 1
+                };
+                downloads_gen = downloads_gen.wrapping_add(1);
+                dl_task.downloaded_bytes = (model_size_bytes * dl_tick_pct) / 100;
+                dl_task.mb_per_second = 35.0 + (dl_tick_pct % 20) as f32;
+                let tasks = [dl_task.clone()];
+                {
+                    let (win, reactive) = bench_shell
+                        .headless
+                        .window_and_reactive_mut(bench_shell.win_id)
+                        .expect("win");
+                    let sctx = SettingsContext {
+                        services: &bench_shell.services,
+                        registry: &settings_registry,
+                        updater: &bench_shell.services.updater,
+                        updater_phase: &updater_idle,
+                        updater_gen: 1,
+                        auth_state: &auth_out,
+                        auth_gen: 1,
+                        entitlements: None,
+                        entitlements_gen: 1,
+                        login_error: None,
+                        downloads: &tasks,
+                        downloads_gen,
+                        ai_state: &ai_unloaded,
+                        ai_state_gen: 1,
+                        tr: &tr,
+                        viewport: win.viewport(),
+                    };
+                    settings_modal.sync(win, reactive, &theme, &sctx, &mut settings_avatar);
+                }
+                let out = bench_shell
+                    .headless
+                    .step_window(bench_shell.win_id, 16.6)
+                    .expect("ai download tick frame");
+                assert!(
+                    out.did_paint,
+                    "kytrix_settings_ai_download_tick_frame_us must paint"
+                );
+                black_box(out.render_stats.draw_calls);
+            },
+        );
+
+        settings_modal.close();
+        {
+            let (win, reactive) = bench_shell
+                .headless
+                .window_and_reactive_mut(bench_shell.win_id)
+                .expect("win");
+            let sctx = SettingsContext {
+                services: &bench_shell.services,
+                registry: &settings_registry,
+                updater: &bench_shell.services.updater,
+                updater_phase: &updater_idle,
+                updater_gen: 1,
+                auth_state: &auth_out,
+                auth_gen: 1,
+                entitlements: None,
+                entitlements_gen: 1,
+                login_error: None,
+                downloads: &[],
+                downloads_gen: downloads_gen.wrapping_add(1),
+                ai_state: &ai_unloaded,
+                ai_state_gen: 1,
+                tr: &tr,
+                viewport: win.viewport(),
+            };
+            settings_modal.sync(win, reactive, &theme, &sctx, &mut settings_avatar);
+        }
+        bench_shell.pump_idle();
     }
 
     bench_shell.shell.shutdown();
@@ -1588,7 +1964,7 @@ fn main() {
         "kytrix_statusbar_left_slot_5_pinned_status_patch_us",
         10,
         81,
-        25.0,
+        15.0,
         || {
             status_toggle = !status_toggle;
             let next_sec = if status_toggle {
@@ -2086,7 +2462,7 @@ fn main() {
         "kytrix_titlebar_state_patch_inplace_us",
         10,
         81,
-        25.0,
+        10.0,
         || {
             tb_toggle = !tb_toggle;
             let st = if tb_toggle { &tb_state_b } else { &tb_state_a };
@@ -2136,7 +2512,7 @@ fn main() {
     let kx_anchor = Some(titlebar.kytrix_trigger_node());
     let mut kx_popover = KytrixPopover::new();
     let kx_rounds = if cfg!(debug_assertions) { 3 } else { 15 };
-    suite.measure_probe_us("kytrix_popover_open_sync_us", 250.0, || {
+    suite.measure_probe_us("kytrix_popover_open_sync_us", 100.0, || {
         let mut samples = Vec::with_capacity(kx_rounds);
         for r in 0..kx_rounds {
             kx_popover.close();
@@ -2233,7 +2609,7 @@ fn main() {
         );
     }
     let mut kx_patch_toggle = false;
-    suite.measure_batched_us("kytrix_popover_inplace_patch_us", 10, 81, 25.0, || {
+    suite.measure_batched_us("kytrix_popover_inplace_patch_us", 10, 81, 10.0, || {
         kx_patch_toggle = !kx_patch_toggle;
         let win = chrome_headless.window_mut(chrome_win_id).expect("win");
         let dirty = kx_popover.sync(
@@ -2289,7 +2665,7 @@ fn main() {
     let ws_viewport = LogicalSize::new(px(1280.0), px(800.0));
     let mut ws_popover = WorkspacePopover::mount();
     let ws_rounds = if cfg!(debug_assertions) { 3 } else { 15 };
-    suite.measure_probe_us("kytrix_workspace_popover_12_open_sync_us", 300.0, || {
+    suite.measure_probe_us("kytrix_workspace_popover_12_open_sync_us", 250.0, || {
         let mut samples = Vec::with_capacity(ws_rounds);
         for r in 0..ws_rounds {
             ws_popover.close();
@@ -2353,6 +2729,79 @@ fn main() {
         samples.sort_by(f64::total_cmp);
         samples[samples.len() / 2]
     });
+
+    ws_popover.open();
+    {
+        let win = chrome_headless.window_mut(chrome_win_id).expect("win");
+        ws_popover.sync(
+            win,
+            &theme,
+            WorkspacePopoverInput {
+                viewport: ws_viewport,
+                anchor: ws_anchor,
+                entries: &entries_12,
+                active_id: Some(&entries_12[0].id),
+                tr: &tr,
+            },
+        );
+    }
+    for _ in 0..32 {
+        let out = chrome_headless
+            .step_window(chrome_win_id, 20.0)
+            .expect("ws popover settle");
+        if out.idle {
+            break;
+        }
+    }
+    assert!(ws_popover.is_open());
+    suite.measure_batched_us(
+        "kytrix_workspace_popover_steady_idle_frame_us",
+        5,
+        41,
+        5.0,
+        || {
+            {
+                let win = chrome_headless.window_mut(chrome_win_id).expect("win");
+                ws_popover.sync(
+                    win,
+                    &theme,
+                    WorkspacePopoverInput {
+                        viewport: ws_viewport,
+                        anchor: ws_anchor,
+                        entries: &entries_12,
+                        active_id: Some(&entries_12[0].id),
+                        tr: &tr,
+                    },
+                );
+            }
+            let out = chrome_headless
+                .step_window(chrome_win_id, 16.6)
+                .expect("ws popover steady idle");
+            assert!(
+                !out.did_paint,
+                "kytrix_workspace_popover_steady_idle_frame_us must not paint when steady"
+            );
+            black_box(out.idle);
+        },
+    );
+    ws_popover.close();
+    {
+        let win = chrome_headless.window_mut(chrome_win_id).expect("win");
+        ws_popover.sync(
+            win,
+            &theme,
+            WorkspacePopoverInput {
+                viewport: ws_viewport,
+                anchor: ws_anchor,
+                entries: &entries_12,
+                active_id: Some(&entries_12[0].id),
+                tr: &tr,
+            },
+        );
+    }
+    for _ in 0..16 {
+        let _ = chrome_headless.step_window(chrome_win_id, 20.0);
+    }
 
     drop(ws_popover);
     drop(kx_popover);

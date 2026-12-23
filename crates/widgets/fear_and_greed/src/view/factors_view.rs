@@ -766,11 +766,8 @@ impl FactorsView {
             .show_at_point(window, target_pt, None, theme);
     }
 
-    pub fn unmount(&mut self, window: &mut Window) {
+    pub fn unmount_overlays(&mut self, window: &mut Window) {
         self.hover_card.handle.unmount(window);
-        if window.is_alive(self.scroll.outer()) {
-            window.remove_node(self.scroll.outer());
-        }
     }
 }
 
@@ -996,11 +993,16 @@ fn build_factor_hover_card(ctx: &mut UiContext<'_>) -> FactorHoverCardUi {
     }
 }
 
-fn mark_subtree_pointer_transparent(window: &mut Window, node: NodeId) {
-    window.set_pointer_transparent(node, true);
-    let children: Vec<NodeId> = window.children(node).to_vec();
-    for child in children {
-        mark_subtree_pointer_transparent(window, child);
+fn mark_subtree_pointer_transparent(window: &mut Window, root: NodeId) {
+    let mut stack = Vec::with_capacity(16);
+    stack.push(root);
+    while let Some(node) = stack.pop() {
+        window.set_pointer_transparent(node, true);
+        let mut child = window.first_child(node);
+        while let Some(c) = child {
+            stack.push(c);
+            child = window.next_sibling(c);
+        }
     }
 }
 

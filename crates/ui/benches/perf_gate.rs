@@ -123,8 +123,9 @@ fn main() {
         );
     }
     let _ = headless.step_window(win, 16.0).expect("motion prime");
-    suite.measure_us("motion_only_step_800_us", 3, 25, 50_000.0, || {
+    suite.measure_us("motion_only_step_800_us", 3, 25, 250.0, || {
         let o = headless.step_window(win, 16.0).expect("motion step");
+        assert!(o.motion_only_update);
         black_box(o.motion_only_update);
     });
 
@@ -135,7 +136,7 @@ fn main() {
     let _ = headless.step_window(win, 16.0).expect("settle");
 
     let mut seq = 0u64;
-    suite.measure_us("incremental_layout_800_us", 3, 20, 100_000.0, || {
+    suite.measure_us("incremental_layout_800_us", 3, 20, 400.0, || {
         seq += 1;
         let w = headless.window_mut(win).expect("w");
         let _ = w.set_text(
@@ -143,13 +144,14 @@ fn main() {
             format!("BTC-USDT {:.2}", 98400.0 + (seq % 97) as f64),
         );
         let o = headless.step_window(win, 16.0).expect("layout step");
+        assert!(o.did_paint);
         black_box(o.layout_report.roots_computed);
     });
 
     headless.activate_a11y(win);
     let _ = headless.take_a11y_update(win).expect("initial a11y");
     let mut a11y_seq = 0u64;
-    suite.measure_batched_us("a11y_incremental_1_of_800_us", 3, 25, 10_000.0, || {
+    suite.measure_batched_us("a11y_incremental_1_of_800_us", 3, 25, 5.0, || {
         a11y_seq += 1;
         headless
             .window_mut(win)
@@ -182,7 +184,7 @@ fn main() {
             });
         }
         let mut i = 0usize;
-        suite.measure_batched_us("reactive_fanout_100_us", 5, 30, 5_000.0, || {
+        suite.measure_batched_us("reactive_fanout_100_us", 5, 30, 10.0, || {
             i = i.wrapping_add(1);
             rt.write(sig, i);
             rt.flush(&mut w);
@@ -242,9 +244,10 @@ fn main() {
             );
         }
         let _ = headless.step_window(cwin, 16.0).expect("chart init");
-        suite.measure_us("chart_2000_candles_us", 2, 15, 150_000.0, || {
+        suite.measure_us("chart_2000_candles_us", 2, 15, 1_000.0, || {
             headless.window_mut(cwin).expect("w").mark_scene_dirty();
             let o = headless.step_window(cwin, 16.0).expect("chart step");
+            assert!(o.did_paint);
             black_box(o.render_stats.chart_triangles);
         });
     }
@@ -254,7 +257,7 @@ fn main() {
             .map(|i| 1_000_000.0 / ((i as f64) + 1.0).powf(2.2))
             .collect();
         let bounds = LogicalRect::new(px(0.0), px(0.0), px(1200.0), px(800.0));
-        suite.measure_batched_us("treemap_4000_us", 2, 15, 50_000.0, || {
+        suite.measure_batched_us("treemap_4000_us", 2, 15, 200.0, || {
             let rects = compute_treemap_layout(&weights, bounds, 1.0);
             black_box(rects.len());
         });
@@ -285,7 +288,7 @@ fn main() {
             &mut scratch,
             &mut fitted,
         );
-        suite.measure_batched_us("treemap_top30_fit_us", 5, 30, 100.0, || {
+        suite.measure_batched_us("treemap_top30_fit_us", 5, 30, 25.0, || {
             fit_treemap_top_k(
                 &items,
                 bounds,
@@ -317,7 +320,7 @@ fn main() {
         ];
         let mut model = DataGridModel::uniform(50_000, theme.chrome.row_height, px(840.0));
         model.scroll_to(px(500_000.0));
-        suite.measure_us("virtual_grid_50k_mount_us", 2, 15, 50_000.0, || {
+        suite.measure_us("virtual_grid_50k_mount_us", 2, 15, 800.0, || {
             let w = headless.window_mut(gwin).expect("w");
             let root = w.root();
             w.clear_children(root);
@@ -345,6 +348,80 @@ fn main() {
             );
             black_box((range, rows.len()));
         });
+
+        let scroll_grid = {
+            let w = headless.window_mut(gwin).expect("w");
+            let root = w.root();
+            w.clear_children(root);
+            let mut ctx = UiContext::new(w, Arc::clone(&theme));
+            let grid = DataGrid::new(cols).mount(&mut ctx, root);
+            model.scroll_to(px(0.0));
+            let _ = grid.sync_rows(
+                &mut ctx,
+                &model,
+                |_| DataGridRowKind::Cells,
+                |ctx, cell, r, c, _| {
+                    if c == 0 {
+                        ctx.mount_text(
+                            cell,
+                            "BTC-USDT",
+                            TextRole::ControlLabel,
+                            ctx.theme.palette.text_primary,
+                            LayoutStyle::default(),
+                        );
+                    } else {
+                        NumericText::raw(format_price(98_000.0 + (r % 500) as f64 * 0.25, 2))
+                            .dim_trailing_zeros(true)
+                            .mount(ctx, cell, LayoutStyle::default().width_percent(1.0));
+                    }
+                },
+            );
+            grid
+        };
+        let _ = headless.step_window(gwin, 16.0).expect("grid scroll init");
+        let _ = headless
+            .step_window(gwin, 16.0)
+            .expect("grid scroll settle");
+        let row_h = theme.chrome.row_height.0.max(1.0);
+        let mut scroll_row = 0usize;
+        suite.measure_us("virtual_grid_50k_scroll_frame_us", 3, 25, 1_000.0, || {
+            scroll_row = (scroll_row + 5) % 49_000;
+            model.scroll_to(px(scroll_row as f32 * row_h + 7.0));
+            {
+                let w = headless.window_mut(gwin).expect("w");
+                let mut ctx = UiContext::new(w, Arc::clone(&theme));
+                let (range, rows) = scroll_grid.sync_rows(
+                    &mut ctx,
+                    &model,
+                    |_| DataGridRowKind::Cells,
+                    |ctx, cell, r, c, _| {
+                        if c == 0 {
+                            ctx.mount_text(
+                                cell,
+                                "BTC-USDT",
+                                TextRole::ControlLabel,
+                                ctx.theme.palette.text_primary,
+                                LayoutStyle::default(),
+                            );
+                        } else {
+                            NumericText::raw(format_price(98_000.0 + (r % 500) as f64 * 0.25, 2))
+                                .dim_trailing_zeros(true)
+                                .mount(ctx, cell, LayoutStyle::default().width_percent(1.0));
+                        }
+                    },
+                );
+                black_box((range.start, rows.len()));
+            }
+            let o = headless.step_window(gwin, 16.0).expect("grid scroll frame");
+            assert!(
+                o.did_paint,
+                "virtual_grid_50k_scroll_frame_us must paint on scroll"
+            );
+            black_box(o.render_stats.draw_calls);
+        });
+        headless
+            .trim_idle_resources(gwin)
+            .expect("trim grid resources");
     }
 
     {
@@ -401,30 +478,26 @@ fn main() {
             quote
         };
         let _ = headless.step_window(win1080, 16.0).expect("1080p init");
-        suite.measure_us("terminal_1080p_full_repaint_us", 2, 15, 50_000.0, || {
+        suite.measure_us("terminal_1080p_full_repaint_us", 2, 15, 1_200.0, || {
             headless.window_mut(win1080).expect("w").mark_scene_dirty();
             let o = headless.step_window(win1080, 16.0).expect("1080p full");
+            assert!(o.did_paint);
             black_box(o.render_stats.draw_calls);
         });
         let mut tick_seq = 0u64;
-        suite.measure_us(
-            "terminal_1080p_partial_quote_tick_us",
-            3,
-            25,
-            35_000.0,
-            || {
-                tick_seq += 1;
-                let _ = headless
-                    .window_mut(win1080)
-                    .expect("w")
-                    .set_text_paint_only(
-                        quote_node,
-                        format!("BTC-USDT {:.2}", 98_400.0 + (tick_seq % 99) as f64),
-                    );
-                let o = headless.step_window(win1080, 16.0).expect("1080p tick");
-                black_box(o.render_stats.draw_calls);
-            },
-        );
+        suite.measure_us("terminal_1080p_partial_quote_tick_us", 3, 25, 600.0, || {
+            tick_seq += 1;
+            let _ = headless
+                .window_mut(win1080)
+                .expect("w")
+                .set_text_paint_only(
+                    quote_node,
+                    format!("BTC-USDT {:.2}", 98_400.0 + (tick_seq % 99) as f64),
+                );
+            let o = headless.step_window(win1080, 16.0).expect("1080p tick");
+            assert!(o.did_paint);
+            black_box(o.render_stats.draw_calls);
+        });
         headless
             .trim_idle_resources(win1080)
             .expect("trim idle resources");
@@ -498,7 +571,7 @@ fn main() {
             manual_sb.sync(w, 200.0, 1000.0, 0.0);
         });
         let mut sb_scroll_seq = 0u64;
-        suite.measure_batched_us("scrollbar_sync_scroll_us", 10, 40, 10.0, || {
+        suite.measure_batched_us("scrollbar_sync_scroll_us", 10, 40, 2.0, || {
             sb_scroll_seq += 1;
             let off = ((sb_scroll_seq * 13) % 800) as f32;
             let w = headless.window_mut(swin).expect("w");
@@ -510,7 +583,7 @@ fn main() {
         } else {
             (3usize, 25usize)
         };
-        suite.measure_probe_us("scrollbar_hover_motion_frame_us", 50_000.0, || {
+        suite.measure_probe_us("scrollbar_hover_motion_frame_us", 300.0, || {
             headless.inject_input(
                 swin,
                 InputKind::PointerMove {
@@ -597,7 +670,7 @@ fn main() {
         } else {
             (2usize, 15usize)
         };
-        suite.measure_probe_us("multi_combobox_2k_open_us", 25_000.0, || {
+        suite.measure_probe_us("multi_combobox_2k_open_us", 1_200.0, || {
             for _ in 0..warm_cnt {
                 {
                     let w = headless.window_mut(ms_win).expect("w");
@@ -655,7 +728,7 @@ fn main() {
         };
 
         let mut filter_toggle = false;
-        suite.measure_us("multi_combobox_2k_filter_2k_us", 2, 15, 15_000.0, || {
+        suite.measure_us("multi_combobox_2k_filter_2k_us", 2, 15, 900.0, || {
             filter_toggle = !filter_toggle;
             let q = if filter_toggle { "15" } else { "tier-3" };
             {
@@ -664,6 +737,7 @@ fn main() {
             }
             headless.key_tap(ms_win, KeyCode::ArrowRight, Modifiers::empty());
             let o = headless.step_window(ms_win, 16.0).expect("filter bench");
+            assert!(o.did_paint);
             black_box(o.render_stats.draw_calls);
         });
 
@@ -674,17 +748,18 @@ fn main() {
         headless.key_tap(ms_win, KeyCode::ArrowRight, Modifiers::empty());
         let _ = headless.step_window(ms_win, 16.0).expect("restore 2k");
 
-        suite.measure_us("multi_combobox_2k_toggle_us", 2, 15, 10_000.0, || {
+        suite.measure_us("multi_combobox_2k_toggle_us", 2, 15, 500.0, || {
             {
                 let w = headless.window_mut(ms_win).expect("w");
                 let _ = mc.toggle(w, 2, &ms_theme);
             }
             let o = headless.step_window(ms_win, 16.0).expect("toggle bench");
+            assert!(o.did_paint);
             black_box(o.render_stats.draw_calls);
         });
 
         let mut scroll_y = 0.0f32;
-        suite.measure_us("multi_combobox_2k_scroll_step_us", 2, 15, 10_000.0, || {
+        suite.measure_us("multi_combobox_2k_scroll_step_us", 2, 15, 600.0, || {
             scroll_y = if scroll_y < 1500.0 {
                 scroll_y + 300.0
             } else {
@@ -695,6 +770,7 @@ fn main() {
                 let _ = w.set_scroll_offset(vp_node, LogicalPoint::new(px(0.0), px(scroll_y)));
             }
             let o = headless.step_window(ms_win, 16.0).expect("scroll bench");
+            assert!(o.did_paint);
             black_box(o.render_stats.draw_calls);
         });
         headless
@@ -730,8 +806,9 @@ fn main() {
             }
         }
         let _ = headless.step_window(bl_win, 16.0).expect("bl init");
-        suite.measure_us("brand_loader_motion_step_1080p_us", 3, 25, 20_000.0, || {
+        suite.measure_us("brand_loader_motion_step_1080p_us", 3, 25, 400.0, || {
             let o = headless.step_window(bl_win, 16.0).expect("bl motion step");
+            assert!(o.motion_only_update);
             black_box(o.motion_only_update);
         });
         headless
@@ -770,8 +847,8 @@ fn main() {
             .expect("w")
             .node_screen_rect(slider.hit_node());
         let y = hit_r.center().y.0;
-        let x0 = track_r.origin.x.0 + 4.0;
-        let span = (track_r.size.width.0 - 8.0).max(1.0);
+        let x0 = track_r.origin.x.0 + 12.0;
+        let span = (track_r.size.width.0 - 24.0).max(1.0);
         headless.inject_input(
             sl_win,
             InputKind::PointerDown {
@@ -782,9 +859,9 @@ fn main() {
         );
         let _ = headless.step_window(sl_win, 16.0).expect("slider down");
         let mut drag_seq = 0u64;
-        suite.measure_us("ui_slider_drag_step_us", 3, 25, 10_000.0, || {
+        suite.measure_us("ui_slider_drag_step_us", 3, 25, 300.0, || {
             drag_seq = drag_seq.wrapping_add(1);
-            let frac = ((drag_seq % 97) as f32) / 96.0;
+            let frac = ((drag_seq % 40) as f32) / 39.0;
             headless.inject_input(
                 sl_win,
                 InputKind::PointerMove {
@@ -795,6 +872,7 @@ fn main() {
             let o = headless
                 .step_window(sl_win, 16.0)
                 .expect("slider drag step");
+            assert!(o.did_paint);
             black_box(o.did_paint);
         });
         headless.inject_input(
@@ -810,7 +888,7 @@ fn main() {
             .expect("trim slider resources");
     }
 
-    suite.measure_us("font_targeted_first_shape_us", 1, 15, 5_000.0, || {
+    suite.measure_us("font_targeted_first_shape_us", 1, 15, 1_800.0, || {
         let mut shaper = TextShaper::new();
         let style = TextStyle::default();
         let shaped = shaper.shape("BTC-USDT 98,432.50 永续合约", &[], &style, None);
@@ -849,7 +927,7 @@ fn main() {
             let _ = rast_atlas.get_or_rasterize(fd, warm_key, coords, 0);
         }
         let mut rast_seq = 0u32;
-        suite.measure_us("glyph_rasterize_native_100_us", 2, 15, 8_000.0, || {
+        suite.measure_us("glyph_rasterize_native_100_us", 2, 15, 400.0, || {
             rast_seq = rast_seq.wrapping_add(1);
             let size_px = 11.0 + (rast_seq % 200) as f32 * 0.25;
             for i in 0..100usize {
@@ -867,7 +945,7 @@ fn main() {
             let _ = hit_atlas.get_or_rasterize(fd, key, coords, 0);
             hit_items.push((fd.clone(), key, coords.clone()));
         }
-        suite.measure_batched_us("glyph_atlas_cache_hit_1000_us", 3, 25, 100.0, || {
+        suite.measure_batched_us("glyph_atlas_cache_hit_1000_us", 3, 25, 40.0, || {
             for (fd, key, coords) in &hit_items {
                 black_box(hit_atlas.get_or_rasterize(fd, *key, coords, 0));
             }
@@ -879,7 +957,7 @@ fn main() {
             .map(|i| format!("BTC-永续 #{i:04}"))
             .collect();
         let mut label_off = 0usize;
-        suite.measure_batched_us("fast_shaper_cjk_latin_200_us", 2, 20, 500.0, || {
+        suite.measure_batched_us("fast_shaper_cjk_latin_200_us", 2, 20, 45.0, || {
             let base = label_off;
             label_off = (label_off + 200) % 3800;
             for i in 0..200usize {
@@ -892,25 +970,25 @@ fn main() {
     #[cfg(target_os = "windows")]
     {
         let pso_iters = if cfg!(debug_assertions) { 3 } else { 9 };
-        suite.measure_probe_us("pso_library_load_all_us", 15_000.0, || {
+        suite.measure_probe_us("pso_library_load_all_us", 5_000.0, || {
             ui::perf::bench_pso_library_load_all_us(pso_iters)
         });
         let resize_iters = if cfg!(debug_assertions) { 2 } else { 7 };
-        suite.measure_probe_us("win32_frosted_resize_within_cap_us", 8_000.0, || {
+        suite.measure_probe_us("win32_frosted_resize_within_cap_us", 50.0, || {
             ui::perf::bench_win32_frosted_resize_within_cap_us(resize_iters)
         });
         let resolve_iters = if cfg!(debug_assertions) { 3 } else { 25 };
         suite.measure_probe_us(
             "win32_srgb_premul_resolve_partial_scissor_us",
-            1_500.0,
+            400.0,
             || ui::perf::bench_win32_srgb_premul_resolve_partial_scissor_us(resolve_iters),
         );
         let wm_iters = if cfg!(debug_assertions) { 5 } else { 40 };
-        suite.measure_probe_us("modal_wm_size_nonblocking_us", 500.0, || {
+        suite.measure_probe_us("modal_wm_size_nonblocking_us", 50.0, || {
             ui::perf::bench_modal_wm_size_nonblocking_us(wm_iters)
         });
         let glass_iters = if cfg!(debug_assertions) { 2 } else { 9 };
-        suite.measure_probe_us("win32_dark_glass_profile_switch_us", 10_000.0, || {
+        suite.measure_probe_us("win32_dark_glass_profile_switch_us", 500.0, || {
             ui::perf::bench_win32_dark_glass_profile_switch_us(glass_iters)
         });
     }
@@ -978,7 +1056,7 @@ fn main() {
             "ui_frosted_workspace_tick_partial_scissor_us",
             3,
             25,
-            2_500.0,
+            500.0,
             || {
                 f_seq += 1;
                 let _ = headless.window_mut(fwin).expect("w").set_text_paint_only(
@@ -986,6 +1064,7 @@ fn main() {
                     format!("BTC-USDT {:.2}", 98_400.0 + (f_seq % 97) as f64),
                 );
                 let o = headless.step_window(fwin, 16.0).expect("frosted tick");
+                assert!(o.did_paint);
                 black_box(o.render_stats.draw_calls);
             },
         );
@@ -1094,10 +1173,11 @@ fn main() {
             "ui_frosted_overlay_dual_source_backdrop_us",
             2,
             15,
-            15_000.0,
+            1_200.0,
             || {
                 headless.window_mut(owin).expect("w").mark_scene_dirty();
                 let o = headless.step_window(owin, 16.0).expect("overlay step");
+                assert!(o.did_paint);
                 black_box(o.render_stats.draw_calls);
             },
         );
@@ -1203,10 +1283,11 @@ fn main() {
             "ui_glass_panel_rim_full_repaint_1080p_us",
             2,
             15,
-            15_000.0,
+            1_200.0,
             || {
                 headless.window_mut(rwin).expect("w").mark_scene_dirty();
                 let o = headless.step_window(rwin, 16.0).expect("rim 1080p step");
+                assert!(o.did_paint);
                 black_box(o.render_stats.draw_calls);
             },
         );
@@ -1222,7 +1303,7 @@ fn main() {
             "ui_frosted_chrome_well_hover_motion_us",
             3,
             25,
-            2_500.0,
+            600.0,
             || {
                 cw_toggle = !cw_toggle;
                 headless.inject_input(
@@ -1258,7 +1339,7 @@ fn main() {
             SurfaceRole::FlatRow,
             SurfaceRole::ChromeWell,
         ];
-        suite.measure_us("ui_theme_backdrop_resolve_1000_us", 5, 50, 150.0, || {
+        suite.measure_us("ui_theme_backdrop_resolve_1000_us", 5, 50, 12.0, || {
             let mut acc = 0.0_f32;
             for i in 0..1000usize {
                 let c = resolve_theme.resolved_canvas_color(modes[i % modes.len()]);
@@ -1272,15 +1353,15 @@ fn main() {
     #[cfg(target_os = "macos")]
     {
         let warm_iters = if cfg!(debug_assertions) { 2 } else { 7 };
-        suite.measure_probe_us("metal_warm_binary_archive_init_us", 50_000.0, || {
+        suite.measure_probe_us("metal_warm_binary_archive_init_us", 15_000.0, || {
             ui::perf::bench_metal_warm_binary_archive_init_us(warm_iters)
         });
         let rb_iters = if cfg!(debug_assertions) { 2 } else { 7 };
-        suite.measure_probe_us("metal_first_frame_with_readback_us", 100_000.0, || {
+        suite.measure_probe_us("metal_first_frame_with_readback_us", 25_000.0, || {
             ui::perf::bench_metal_first_frame_with_readback_us(rb_iters)
         });
         let mf_iters = if cfg!(debug_assertions) { 2 } else { 9 };
-        suite.measure_probe_us("mac_fonts_targeted_load_us", 50_000.0, || {
+        suite.measure_probe_us("mac_fonts_targeted_load_us", 15_000.0, || {
             ui::perf::bench_mac_fonts_targeted_load_us(mf_iters)
         });
 
@@ -1328,12 +1409,13 @@ fn main() {
             first
         };
         let _ = headless.step_window(cards_win, 16.0).expect("cards init");
-        suite.measure_us("ui_1000_cards_metal_frame_us", 2, 15, 80_000.0, || {
+        suite.measure_us("ui_1000_cards_metal_frame_us", 2, 15, 12_000.0, || {
             headless
                 .window_mut(cards_win)
                 .expect("w")
                 .mark_scene_dirty();
             let o = headless.step_window(cards_win, 16.0).expect("cards frame");
+            assert!(o.did_paint);
             black_box(o.render_stats.draw_calls);
         });
         {
@@ -1354,8 +1436,9 @@ fn main() {
         let _ = headless
             .step_window(cards_win, 16.0)
             .expect("cards motion prime");
-        suite.measure_us("ui_motion_only_frame_us", 3, 25, 25_000.0, || {
+        suite.measure_us("ui_motion_only_frame_us", 3, 25, 4_000.0, || {
             let o = headless.step_window(cards_win, 16.0).expect("cards motion");
+            assert!(o.motion_only_update);
             black_box(o.motion_only_update);
         });
         headless.trim_idle_resources(cards_win).expect("trim cards");
@@ -1394,7 +1477,7 @@ fn main() {
         };
         let _ = headless.step_window(bd_win, 16.0).expect("bd init");
         let mut bd_seq = 0u8;
-        suite.measure_us("ui_backdrop_blur_metal_frame_us", 2, 15, 50_000.0, || {
+        suite.measure_us("ui_backdrop_blur_metal_frame_us", 2, 15, 10_000.0, || {
             bd_seq = bd_seq.wrapping_add(1);
             let w = headless.window_mut(bd_win).expect("w");
             let _ = w.set_visual_style(
@@ -1407,6 +1490,7 @@ fn main() {
                 )),
             );
             let o = headless.step_window(bd_win, 16.0).expect("bd step");
+            assert!(o.did_paint);
             black_box(o.render_stats.draw_calls);
         });
         headless.trim_idle_resources(bd_win).expect("trim bd");
@@ -1479,12 +1563,13 @@ fn main() {
         }
         let init_dense = headless.step_window(dense_win, 16.0).expect("dense init");
         assert!(init_dense.render_stats.chart_triangles >= 5_000);
-        suite.measure_us("chart_dense_metal_frame_us", 2, 15, 100_000.0, || {
+        suite.measure_us("chart_dense_metal_frame_us", 2, 15, 12_000.0, || {
             headless
                 .window_mut(dense_win)
                 .expect("w")
                 .mark_scene_dirty();
             let o = headless.step_window(dense_win, 16.0).expect("dense step");
+            assert!(o.did_paint);
             black_box(o.render_stats.chart_triangles);
         });
         headless.trim_idle_resources(dense_win).expect("trim dense");
@@ -1493,11 +1578,11 @@ fn main() {
     #[cfg(target_os = "linux")]
     {
         let warm_iters = if cfg!(debug_assertions) { 2 } else { 7 };
-        suite.measure_probe_us("vulkan_warm_pipeline_cache_init_us", 50_000.0, || {
+        suite.measure_probe_us("vulkan_warm_pipeline_cache_init_us", 25_000.0, || {
             ui::perf::bench_vulkan_warm_pipeline_cache_init_us(warm_iters)
         });
         let rb_iters = if cfg!(debug_assertions) { 2 } else { 7 };
-        suite.measure_probe_us("vulkan_first_frame_with_readback_us", 100_000.0, || {
+        suite.measure_probe_us("vulkan_first_frame_with_readback_us", 50_000.0, || {
             ui::perf::bench_vulkan_first_frame_with_readback_us(rb_iters)
         });
     }
