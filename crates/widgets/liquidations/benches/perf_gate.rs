@@ -708,32 +708,60 @@ fn main() {
         black_box(out.did_layout);
     });
 
-    live_ts += 50;
-    hub.push(
-        false,
-        ForceOrder {
-            listing: hub.bin_keys[0].clone(),
-            position_side: PositionSide::Short,
-            price: dec("68500.00"),
-            quantity: dec("10.000"),
-            timestamp: ts(live_ts),
-        },
-    );
-    let _ = harness.pump_frame(16.6);
-    let _ = harness.pump_frame(16.6);
-
-    suite.measure_us(
-        "liquidations_motion_only_anim_frame_us",
-        1,
-        7,
-        2_000.0,
-        || {
+    let anim_iters = if cfg!(debug_assertions) {
+        3usize
+    } else {
+        7usize
+    };
+    let mut anim_side_flip = false;
+    suite.measure_probe_us("liquidations_motion_only_anim_frame_us", 2_000.0, || {
+        harness.pump_until_idle(80);
+        let before_flashes = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<LiquidationsWidget>(&pane_id)
+            .expect("force_order")
+            .flash_triggers_total();
+        anim_side_flip = !anim_side_flip;
+        live_ts += 50;
+        hub.push(
+            false,
+            ForceOrder {
+                listing: hub.bin_keys[0].clone(),
+                position_side: if anim_side_flip {
+                    PositionSide::Short
+                } else {
+                    PositionSide::Long
+                },
+                price: dec("68500.00"),
+                quantity: dec("10.000"),
+                timestamp: ts(live_ts),
+            },
+        );
+        harness.pump_until(Duration::from_secs(3), |h| {
+            h.manager
+                .stage()
+                .pane_widget_ref::<LiquidationsWidget>(&pane_id)
+                .expect("force_order")
+                .flash_triggers_total()
+                > before_flashes
+        });
+        let _ = harness.pump_frame(16.6);
+        let mut samples = Vec::with_capacity(anim_iters);
+        for _ in 0..anim_iters {
+            let t0 = Instant::now();
             let out = harness.pump_frame(16.6);
+            samples.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+            assert!(
+                out.motion_only_update,
+                "liquidations_motion_only_anim_frame_us frame was not motion_only_update"
+            );
             black_box(out.motion_only_update);
-        },
-    );
-
-    harness.pump_until_idle(80);
+        }
+        harness.pump_until_idle(80);
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    });
 
     let slot_rect = {
         let w = harness

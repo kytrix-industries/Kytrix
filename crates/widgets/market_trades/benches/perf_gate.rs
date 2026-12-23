@@ -482,6 +482,13 @@ fn main() {
         7usize
     };
     suite.measure_probe_us("market_trades_motion_only_anim_frame_us", 2_000.0, || {
+        harness.pump_until_idle(80);
+        let before_flashes = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<MarketTradesWidget>(&harness.primary_pane)
+            .expect("market_trade widget")
+            .flash_triggers_total();
         live_id += 1;
         live_ts += 50;
         hub.push_trade(MarketTrade {
@@ -495,15 +502,24 @@ fn main() {
             price: dec("68250.50"),
             quantity: dec("4.500"),
         });
-        let _ = harness.pump_frame(16.6);
-        let _ = harness.pump_frame(16.6);
-
+        harness.pump_until(Duration::from_secs(3), |h| {
+            h.manager
+                .stage()
+                .pane_widget_ref::<MarketTradesWidget>(&h.primary_pane)
+                .expect("market_trade widget")
+                .flash_triggers_total()
+                > before_flashes
+        });
         let _ = harness.pump_frame(16.6);
         let mut samples = Vec::with_capacity(anim_iters);
         for _ in 0..anim_iters {
             let t0 = Instant::now();
             let out = harness.pump_frame(16.6);
             samples.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+            assert!(
+                out.motion_only_update,
+                "market_trades_motion_only_anim_frame_us frame was not motion_only_update"
+            );
             black_box(out.motion_only_update);
         }
         harness.pump_until_idle(80);

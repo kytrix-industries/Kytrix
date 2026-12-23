@@ -598,6 +598,14 @@ fn main() {
         7usize
     };
     suite.measure_probe_us("order_book_motion_only_anim_frame_us", 2_000.0, || {
+        harness.pump_until_idle(80);
+        let _ = harness.pump_frame(600.0);
+        let before_flashes = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<OrderBookWidget>(&harness.primary_pane)
+            .expect("order book widget")
+            .flash_triggers_total();
         anim_flip = !anim_flip;
         seq += 1;
         let (ask_q, bid_q) = if anim_flip {
@@ -621,15 +629,24 @@ fn main() {
                 quantity: bid_q,
             }],
         });
-        let _ = harness.pump_frame(16.6);
-        let _ = harness.pump_frame(16.6);
-
+        harness.pump_until(Duration::from_secs(3), |h| {
+            h.manager
+                .stage()
+                .pane_widget_ref::<OrderBookWidget>(&h.primary_pane)
+                .expect("order book widget")
+                .flash_triggers_total()
+                > before_flashes
+        });
         let _ = harness.pump_frame(16.6);
         let mut samples = Vec::with_capacity(anim_iters);
         for _ in 0..anim_iters {
             let t0 = Instant::now();
             let out = harness.pump_frame(16.6);
             samples.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+            assert!(
+                out.motion_only_update,
+                "order_book_motion_only_anim_frame_us frame was not motion_only_update"
+            );
             black_box(out.motion_only_update);
         }
         harness.pump_until_idle(80);

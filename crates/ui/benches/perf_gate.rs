@@ -505,16 +505,50 @@ fn main() {
             manual_sb.sync(w, 200.0, 1000.0, off);
         });
 
-        headless.inject_input(
-            swin,
-            InputKind::PointerMove {
-                position: LogicalPoint::new(px(host_right - 4.0), px(host_y + 40.0)),
-                modifiers: Modifiers::empty(),
-            },
-        );
-        suite.measure_us("scrollbar_hover_motion_frame_us", 3, 25, 50_000.0, || {
-            let o = headless.step_window(swin, 1.0).expect("hover expand anim");
-            black_box(o.motion_only_update);
+        let (sb_warm, sb_iters) = if cfg!(debug_assertions) {
+            (1usize, 3usize)
+        } else {
+            (3usize, 25usize)
+        };
+        suite.measure_probe_us("scrollbar_hover_motion_frame_us", 50_000.0, || {
+            headless.inject_input(
+                swin,
+                InputKind::PointerMove {
+                    position: LogicalPoint::new(px(host_r.origin.x.0 + 40.0), px(host_y + 40.0)),
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let _ = headless.step_window(swin, 200.0).expect("collapse settle");
+            headless.inject_input(
+                swin,
+                InputKind::PointerMove {
+                    position: LogicalPoint::new(px(host_right - 4.0), px(host_y + 40.0)),
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let _ = headless.step_window(swin, 1.0).expect("hover expand prime");
+            for _ in 0..sb_warm {
+                let o = headless
+                    .step_window(swin, 1.0)
+                    .expect("hover expand warmup");
+                assert!(
+                    o.motion_only_update,
+                    "scrollbar_hover_motion_frame_us warmup was not motion_only_update"
+                );
+            }
+            let mut samples = Vec::with_capacity(sb_iters);
+            for _ in 0..sb_iters {
+                let t0 = Instant::now();
+                let o = headless.step_window(swin, 1.0).expect("hover expand anim");
+                samples.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+                assert!(
+                    o.motion_only_update,
+                    "scrollbar_hover_motion_frame_us frame was not motion_only_update"
+                );
+                black_box(o.motion_only_update);
+            }
+            samples.sort_by(f64::total_cmp);
+            samples[samples.len() / 2]
         });
         headless
             .trim_idle_resources(swin)

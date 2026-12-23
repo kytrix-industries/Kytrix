@@ -478,26 +478,24 @@ fn main() {
         );
     }
 
-    let slot_center = |h: &WidgetHarness| -> LogicalPoint {
-        let w = widget_ref(h, &pane_id);
-        let root = w.view().slot_pool().slots()[0].root();
-        let frac = w.view().last_frac();
-        let r = h.rect_of(root);
+    let stage_center = |h: &WidgetHarness| -> LogicalPoint {
+        let r = h.rect_of(widget_ref(h, &pane_id).view().list_stage());
         LogicalPoint::new(
             px(r.origin.x.value() + r.size.width.value() * 0.5),
-            px(r.origin.y.value() - frac + r.size.height.value() * 0.5),
+            px(r.origin.y.value() + r.size.height.value() * 0.5),
         )
     };
 
-    let mut scroll_step = 0usize;
+    let mut scroll_down = true;
     suite.measure_us("x_feed_scroll_500_frame_us", 3, 21, 750.0, || {
-        let pos = slot_center(&harness);
-        let dy = if (scroll_step / 6).is_multiple_of(2) {
-            240.0
-        } else {
-            -240.0
-        };
-        scroll_step += 1;
+        let pos = stage_center(&harness);
+        let before_y = widget_ref(&harness, &pane_id).view().scroll_y();
+        if before_y <= 300.0 {
+            scroll_down = true;
+        } else if before_y >= 2_400.0 {
+            scroll_down = false;
+        }
+        let dy = if scroll_down { 240.0 } else { -240.0 };
         harness.headless.inject_input(
             harness.win,
             InputKind::Scroll {
@@ -508,6 +506,12 @@ fn main() {
             },
         );
         let out = harness.pump_frame(16.6);
+        let after_y = widget_ref(&harness, &pane_id).view().scroll_y();
+        assert!(out.did_paint, "x_feed_scroll_500_frame_us did not paint");
+        assert!(
+            (after_y - before_y).abs() > 1.0,
+            "x_feed_scroll_500_frame_us did not scroll: before={before_y} after={after_y} dy={dy}"
+        );
         black_box(out.did_layout);
     });
 
@@ -516,7 +520,7 @@ fn main() {
         if widget_ref(&harness, &pane_id).view().jump_pill_visible() {
             harness.click_node(pill);
         } else {
-            let pos = slot_center(&harness);
+            let pos = stage_center(&harness);
             harness.wheel_px(
                 pos.x.value(),
                 pos.y.value(),
@@ -619,10 +623,75 @@ fn main() {
     harness.click_node(pause_btn);
     harness.pump_until_idle(180);
 
-    suite.measure_us("x_feed_1hz_relative_time_tick_us", 3, 21, 600.0, || {
-        clock.advance_ms(1_000);
-        let out = harness.pump_frame(16.6);
-        black_box(out.did_paint);
+    let mut rel_tick_seq = 70_000_u64;
+    suite.measure_probe_us("x_feed_1hz_relative_time_tick_us", 600.0, || {
+        assert!(!widget_ref(&harness, &pane_id).is_frozen());
+        rel_tick_seq += 1;
+        let anchor_ts = clock.now_ms().as_i64() + 1_000;
+        let post = XPost {
+            content: XPostContent {
+                post_id: rel_tick_seq,
+                timestamp_ms: ts(anchor_ts),
+                x_user_id: 1,
+                text_segments: vec![XTextSegment {
+                    text: format_smolstr!("RelTick #{rel_tick_seq}: fresh macro pulse"),
+                    url: None,
+                }],
+                media: Vec::new(),
+            },
+            reference: None,
+        };
+        {
+            let st = hub.state.read();
+            for prod in &st.x_producers {
+                let _ = prod.try_push(XFeedEvent::Post {
+                    post: post.clone(),
+                    profiles: Vec::new(),
+                });
+            }
+        }
+        harness.pump_until(Duration::from_secs(2), |h| {
+            widget_ref(h, &pane_id)
+                .engine()
+                .post(rel_tick_seq)
+                .is_some()
+        });
+        clock.set_i64(anchor_ts + 12_000);
+        harness.pump_until_idle(180);
+
+        let (warmup, iters) = if cfg!(debug_assertions) {
+            (1usize, 3usize)
+        } else {
+            (3usize, 21usize)
+        };
+        let mut samples = Vec::with_capacity(iters);
+        for step in 1..=(warmup + iters) {
+            let offset_sec = 12 + step as i64;
+            clock.set_i64(anchor_ts + offset_sec * 1_000);
+            let updates_before = x_feed_render_counters().relative_time_paint_updates;
+            let t0 = Instant::now();
+            let out = harness.pump_frame(16.6);
+            let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+            let updates_after = x_feed_render_counters().relative_time_paint_updates;
+            assert!(
+                !out.did_layout,
+                "x_feed_1hz_relative_time_tick_us triggered layout"
+            );
+            assert!(
+                out.did_paint,
+                "x_feed_1hz_relative_time_tick_us did not paint"
+            );
+            assert!(
+                updates_after > updates_before,
+                "x_feed_1hz_relative_time_tick_us did not update relative timestamps"
+            );
+            black_box(out.did_paint);
+            if step > warmup {
+                samples.push(elapsed_us);
+            }
+        }
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
     });
     harness.pump_until_idle(180);
 

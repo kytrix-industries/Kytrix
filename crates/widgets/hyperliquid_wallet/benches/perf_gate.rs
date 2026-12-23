@@ -81,7 +81,7 @@ use widget_hyperliquid_wallet::{
     },
     format::DisplayPrecision,
     sound::HYPERLIQUID_WALLET_SOUND_CUES,
-    view::types::WorkspaceStage,
+    view::types::{PrimaryDetailTab, WorkspaceStage},
     widget::HyperliquidWalletWidget,
 };
 
@@ -985,19 +985,21 @@ fn main() {
     harness.hover(4.0, 4.0);
     harness.pump_until_idle(20);
 
-    harness.click_text("Fills");
+    harness.click_a11y(accesskit::Role::Tab, "Fills");
     harness.pump_until_idle(120);
+    assert_eq!(widget_ref(&harness).detail_tab(), PrimaryDetailTab::Fills);
     let vp_rect = harness.rect_of(widget_ref(&harness).detail().table().viewport_node());
     let sx = vp_rect.origin.x.value() + vp_rect.size.width.value() * 0.5;
     let sy = vp_rect.origin.y.value() + vp_rect.size.height.value() * 0.5;
-    let mut sc_step = 0usize;
+    let mut scroll_down = true;
     suite.measure_us("hl_table_2k_scroll_frame_us", 3, 21, 500.0, || {
-        let dy = if (sc_step / 6).is_multiple_of(2) {
-            -280.0
-        } else {
-            280.0
-        };
-        sc_step += 1;
+        let before_y = widget_ref(&harness).detail().table().scroll_y();
+        if before_y <= 320.0 {
+            scroll_down = true;
+        } else if before_y >= 2_800.0 {
+            scroll_down = false;
+        }
+        let dy = if scroll_down { -280.0 } else { 280.0 };
         harness.headless.inject_input(
             harness.win,
             InputKind::Scroll {
@@ -1008,6 +1010,12 @@ fn main() {
             },
         );
         let out = harness.pump_frame(16.6);
+        let after_y = widget_ref(&harness).detail().table().scroll_y();
+        assert!(out.did_paint, "hl_table_2k_scroll_frame_us did not paint");
+        assert!(
+            (after_y - before_y).abs() > 1.0,
+            "hl_table_2k_scroll_frame_us did not scroll: before={before_y} after={after_y} dy={dy}"
+        );
         black_box(out.did_layout);
     });
     harness.pump_until_idle(120);

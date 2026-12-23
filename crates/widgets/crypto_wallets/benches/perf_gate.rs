@@ -208,10 +208,12 @@ fn main() {
         } else {
             WalletChain::Ethereum
         };
-        let (from, to, sym) = if is_sol {
-            (SOL_OTHER, SOL_WATCHED, "SOL")
-        } else {
-            (ETH_OTHER, ETH_WATCHED, "USDC")
+        let is_out = (i / 2) % 2 == 1;
+        let (from, to, sym) = match (is_sol, is_out) {
+            (true, false) => (SOL_OTHER, SOL_WATCHED, "SOL"),
+            (true, true) => (SOL_WATCHED, SOL_OTHER, "SOL"),
+            (false, false) => (ETH_OTHER, ETH_WATCHED, "USDC"),
+            (false, true) => (ETH_WATCHED, ETH_OTHER, "USDC"),
         };
         push_live(
             &hub,
@@ -294,11 +296,19 @@ fn main() {
             black_box(push_engine.filtered_len());
         });
 
-        let mut clock_ms = NOW_MS + 3_000_000;
+        push_engine.apply_filter(&cfg, None, "");
+        assert_eq!(push_engine.filtered_len(), MAX_TRANSFERS);
+        let mut clock_ms = NOW_MS + 200_000;
         suite.measure_us("wallet_engine_summary_rollup_2000_us", 3, 21, 150.0, || {
             clock_ms += 1_000;
+            push_engine.rebuild_projection();
             push_engine.advance_clock(clock_ms, SummaryWindow::M15);
-            black_box(push_engine.window_summary(SummaryWindow::H1));
+            let m15 = push_engine.window_summary(SummaryWindow::M15);
+            let h1 = push_engine.window_summary(SummaryWindow::H1);
+            assert_eq!(m15.tx_count, MAX_TRANSFERS as u32);
+            assert!(m15.in_usd > 0.0);
+            assert_eq!(h1.tx_count, MAX_TRANSFERS as u32);
+            black_box((m15, h1));
         });
 
         let addr_batch: Vec<&str> = (0..100)
@@ -375,10 +385,47 @@ fn main() {
         });
     }
 
+    let dir_all_rect = harness.rect_of(
+        widget_ref(&harness)
+            .view()
+            .dir_button_node(DirectionFilter::All),
+    );
+    let dir_in_rect = harness.rect_of(
+        widget_ref(&harness)
+            .view()
+            .dir_button_node(DirectionFilter::Incoming),
+    );
+    let mut toggle_dir = false;
     suite.measure_us("wallet_frame_stream_pool_sync_us", 3, 21, 2_000.0, || {
+        toggle_dir = !toggle_dir;
+        let (target_rect, expected_dir) = if toggle_dir {
+            (dir_in_rect, DirectionFilter::Incoming)
+        } else {
+            (dir_all_rect, DirectionFilter::All)
+        };
+        harness.headless.click(
+            harness.win,
+            target_rect.origin.x.value() + target_rect.size.width.value() * 0.5,
+            target_rect.origin.y.value() + target_rect.size.height.value() * 0.5,
+        );
         let out = harness.pump_frame(16.6);
+        assert!(
+            out.did_paint,
+            "wallet_frame_stream_pool_sync_us did not paint"
+        );
+        assert_eq!(
+            widget_ref(&harness).config_ref().direction_filter,
+            expected_dir
+        );
         black_box(out.did_paint);
     });
+    if widget_ref(&harness).config_ref().direction_filter != DirectionFilter::All {
+        harness.click(
+            dir_all_rect.origin.x.value() + dir_all_rect.size.width.value() * 0.5,
+            dir_all_rect.origin.y.value() + dir_all_rect.size.height.value() * 0.5,
+        );
+    }
+    harness.pump_until_idle(80);
 
     let slot_rect = harness.rect_of(widget_ref(&harness).view().stream_slot_node());
     let sx = slot_rect.origin.x.value() + slot_rect.size.width.value() * 0.5;

@@ -1200,6 +1200,8 @@ impl TablePool {
 
         let q_wheel = Rc::clone(&actions);
         let w_wheel = dispatcher.clone();
+        let q_wheel_bubble = Rc::clone(&actions);
+        let w_wheel_bubble = dispatcher.clone();
         let q_click = Rc::clone(&actions);
         let w_click = dispatcher.clone();
         let sy_ref = Rc::clone(&scroll_y_ref);
@@ -1251,6 +1253,21 @@ impl TablePool {
                 _ => Propagation::Continue,
             });
 
+        ctx.window
+            .on_event(viewport, EventPhase::Bubble, move |ev, _| {
+                if let RoutedEvent::Scroll { delta_y, .. } = ev.event {
+                    let dy = -delta_y;
+                    if dy.abs() > 0.1 {
+                        q_wheel_bubble
+                            .borrow_mut()
+                            .push(ViewAction::ScrollTable(dy));
+                        w_wheel_bubble.wake();
+                    }
+                    return Propagation::Stop;
+                }
+                Propagation::Continue
+            });
+
         let q_sb = Rc::clone(&actions);
         let w_sb = dispatcher;
         let scrollbar = OverlayScrollbar::vertical().mount(ctx, viewport, move |next_y| {
@@ -1288,6 +1305,10 @@ impl TablePool {
 
     pub const fn viewport_node(&self) -> NodeId {
         self.viewport
+    }
+
+    pub fn scroll_y(&self) -> f32 {
+        self.scroll_y_ref.get()
     }
 
     pub const fn scrollbar(&self) -> &OverlayScrollbarHandle {
