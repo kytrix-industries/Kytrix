@@ -24,7 +24,10 @@ use zeroize::Zeroizing;
 
 use crate::{
     error::{ConfigError, SecretError},
-    hub::{AudioSnapshot, ConfigHub, NetworkSnapshot, PinnedMarketsSnapshot, VenuesSnapshot},
+    hub::{
+        AudioSnapshot, ConfigHub, NetworkSnapshot, PersistError, PinnedMarketsSnapshot,
+        VenuesSnapshot,
+    },
     paths::{self, cache_dir, config_dir, config_file, default_models_dir, workspaces_file},
     schema::{
         AccountMeta, AppConfig, AudioSettings, BinanceSpotHttpOrigin, BinanceSpotWsOrigin,
@@ -1473,6 +1476,7 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
     assert!(!venues_rx.has_changed().unwrap());
     assert!(!pinned_rx.has_changed().unwrap());
     assert!(!audio_rx.has_changed().unwrap());
+    hub.flush().unwrap();
     assert_eq!(dir_entry_names(&hub_dir), vec!["config.json".to_owned()]);
 
     hub.update(|cfg| {
@@ -1608,25 +1612,50 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
     assert_eq!(hub.current(), before_err);
     assert!(!audio_rx.has_changed().unwrap());
 
+    hub.flush().unwrap();
     let (reopened, recovery) = ConfigHub::open_at(path.clone(), Arc::clone(&secrets)).unwrap();
     assert!(recovery.is_none());
     assert_eq!(*reopened.current(), *before_err);
 
+    ensure_test_logger();
+    let mut err_rx = hub.subscribe_persist_errors();
+    assert_eq!(*err_rx.borrow(), None);
     fs::remove_file(&path).unwrap();
     fs::create_dir(&path).unwrap();
-    assert!(matches!(
-        hub.update(|cfg| {
+    let updated_in_mem = hub
+        .update(|cfg| {
             cfg.market_color_scheme = MarketColorScheme::Asia;
             Ok(())
-        }),
-        Err(ConfigError::Io { .. })
-    ));
-    assert_eq!(hub.current(), before_err);
+        })
+        .unwrap();
+    assert_eq!(updated_in_mem.market_color_scheme, MarketColorScheme::Asia);
+    assert_eq!(hub.current(), updated_in_mem);
+    assert!(matches!(hub.flush(), Err(ConfigError::Io { .. })));
+    assert!(err_rx.has_changed().unwrap());
+    let persist_err = err_rx.borrow_and_update().clone().unwrap();
+    assert!(persist_err.seq >= 1);
+    assert!(!persist_err.message.is_empty());
 
     assert!(matches!(
-        ConfigHub::open_at(path, Arc::clone(&secrets)),
+        ConfigHub::open_at(path.clone(), Arc::clone(&secrets)),
         Err(ConfigError::Io { .. })
     ));
+
+    fs::remove_dir(&path).unwrap();
+    hub.update(|cfg| {
+        cfg.market_color_scheme = MarketColorScheme::International;
+        Ok(())
+    })
+    .unwrap();
+    hub.flush().unwrap();
+    assert!(err_rx.has_changed().unwrap());
+    assert_eq!(*err_rx.borrow_and_update(), None);
+    let (recovered_after_io, recovery) = ConfigHub::open_at(path, Arc::clone(&secrets)).unwrap();
+    assert!(recovery.is_none());
+    assert_eq!(
+        recovered_after_io.current().market_color_scheme,
+        MarketColorScheme::International
+    );
 
     let invalid_net_path = dir.path().join("invalid_net.json");
     let mut bad_cfg = AppConfig::default();
@@ -1747,6 +1776,7 @@ fn config_hub_concurrent_readers_and_writers() {
         done.store(true, Ordering::Release);
     });
 
+    hub.flush().unwrap();
     let (reopened, recovery) =
         ConfigHub::open_at(path, Arc::new(InMemorySecretStore::new())).unwrap();
     assert!(recovery.is_none());
@@ -2195,6 +2225,7 @@ proptest! {
             Ok(())
         })
         .unwrap();
+        hub.flush().unwrap();
         prop_assert_eq!(dir_entry_names(dir.path()), vec!["prop_hub.json".to_owned()]);
 
         let (reopened, reopened_recovery) = ConfigHub::open_at(path, secrets).unwrap();
@@ -2495,4 +2526,45 @@ fn pinned_markets_defaults_validation_and_hub_isolation() {
     let empty_snap = pinned_rx.borrow_and_update().clone();
     assert_eq!(empty_snap.generation, 3);
     assert!(empty_snap.mics.is_empty());
+}
+
+#[test]
+fn config_hub_drop_flushes_pending_and_coalesces_rapid_updates() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("drop_flush.json");
+    let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+
+    let err_a = PersistError {
+        seq: 1,
+        message: SmolStr::new_static("disk full"),
+    };
+    let err_b = err_a.clone();
+    assert_eq!(err_a, err_b);
+    assert!(format!("{err_a:?}").contains("disk full"));
+
+    let (hub, recovery) = ConfigHub::open_at(path.clone(), Arc::clone(&secrets)).unwrap();
+    assert!(recovery.is_none());
+    hub.flush().unwrap();
+
+    for step in 0..64u8 {
+        hub.update(|cfg| {
+            cfg.reduce_motion = step % 2 == 1;
+            cfg.audio.master_volume = step;
+            Ok(())
+        })
+        .unwrap();
+    }
+    let expected = (*hub.current()).clone();
+    assert_eq!(expected.audio.master_volume, 63);
+    assert!(expected.reduce_motion);
+
+    drop(hub);
+
+    let (reopened, reopened_recovery) = ConfigHub::open_at(path, secrets).unwrap();
+    assert!(reopened_recovery.is_none());
+    assert_eq!(*reopened.current(), expected);
+    assert_eq!(
+        dir_entry_names(dir.path()),
+        vec!["drop_flush.json".to_owned()]
+    );
 }

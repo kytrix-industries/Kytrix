@@ -1497,6 +1497,7 @@ impl ShellApp {
         let _ = self.workspace_store.schedule_save(doc);
         let store = Arc::clone(&self.workspace_store);
         let _ = self.services.runtime.block_on(store.flush());
+        let _ = self.services.config.flush();
         self.services.updater.shutdown();
         if let Some(transport) = &self.services.transport {
             let t = Arc::clone(transport);

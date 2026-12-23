@@ -9,3 +9,5 @@ pub mod workspace_popover;
 
 #[cfg(test)]
 mod titlebar_tests;
+#[cfg(test)]
+mod workspace_popover_tests;

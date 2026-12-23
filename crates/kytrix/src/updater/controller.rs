@@ -356,10 +356,12 @@ impl UpdaterController {
                 manifest,
                 staged_path,
             } => {
-                let _ = std::fs::remove_file(staged_path);
                 let _ = self
                     .phase_tx
                     .send_replace(UpdaterPhase::Available(manifest));
+                self.runtime.spawn_blocking(move || {
+                    let _ = std::fs::remove_file(staged_path);
+                });
             }
             UpdaterPhase::Failed {
                 manifest: Some(manifest),

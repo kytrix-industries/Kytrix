@@ -486,8 +486,9 @@ fn quarantine_corrupt_file(path: &Path) -> Result<PathBuf, std::io::Error> {
 }
 
 struct PendingSaveState {
-    latest: WorkspacesDocument,
-    pending: Option<WorkspacesDocument>,
+    latest: Arc<WorkspacesDocument>,
+    pending: Option<Arc<WorkspacesDocument>>,
+    pending_gen: u64,
     flush_waiters: Vec<oneshot::Sender<Result<(), WorkspaceStoreError>>>,
     closed: bool,
 }
@@ -507,16 +508,18 @@ impl WorkspaceStore {
     ) -> Result<(Self, Option<WorkspaceRecovery>), WorkspaceStoreError> {
         let loaded = load_or_recover(&path, default_name)?;
         let state = Arc::new(Mutex::new(PendingSaveState {
-            latest: loaded.document,
+            latest: Arc::new(loaded.document),
             pending: None,
+            pending_gen: 0,
             flush_waiters: Vec::new(),
             closed: false,
         }));
         let notify = Arc::new(Notify::new());
         let worker_state = Arc::clone(&state);
         let worker_notify = Arc::clone(&notify);
+        let blocking_handle = runtime.clone();
         let worker = runtime.spawn(async move {
-            run_debounced_saver(path, debounce, worker_state, worker_notify).await;
+            run_debounced_saver(path, debounce, worker_state, worker_notify, blocking_handle).await;
         });
         Ok((
             Self {
@@ -529,16 +532,18 @@ impl WorkspaceStore {
     }
 
     pub fn current(&self) -> WorkspacesDocument {
-        self.state.lock().latest.clone()
+        (*self.state.lock().latest).clone()
     }
 
     pub fn schedule_save(&self, document: WorkspacesDocument) -> Result<(), WorkspaceStoreError> {
+        let shared = Arc::new(document);
         let mut guard = self.state.lock();
         if guard.closed {
             return Err(WorkspaceStoreError::WorkerStopped);
         }
-        guard.latest = document.clone();
-        guard.pending = Some(document);
+        guard.latest = Arc::clone(&shared);
+        guard.pending = Some(shared);
+        guard.pending_gen += 1;
         drop(guard);
         self.notify.notify_one();
         Ok(())
@@ -557,10 +562,8 @@ impl WorkspaceStore {
         self.notify.notify_one();
         rx.await.map_err(|_| WorkspaceStoreError::WorkerStopped)?
     }
-}
 
-impl Drop for WorkspaceStore {
-    fn drop(&mut self) {
+    pub(crate) fn close(&self) {
         {
             let mut guard = self.state.lock();
             guard.closed = true;
@@ -569,6 +572,12 @@ impl Drop for WorkspaceStore {
             }
         }
         self.notify.notify_one();
+    }
+}
+
+impl Drop for WorkspaceStore {
+    fn drop(&mut self) {
+        self.close();
         if let Some(worker) = self.worker.take() {
             worker.abort();
         }
@@ -580,14 +589,16 @@ async fn run_debounced_saver(
     debounce: Duration,
     state: Arc<Mutex<PendingSaveState>>,
     notify: Arc<Notify>,
+    runtime: Handle,
 ) {
     loop {
-        let (has_pending, has_flush, closed) = {
+        let (has_pending, has_flush, closed, mut observed_gen) = {
             let guard = state.lock();
             (
                 guard.pending.is_some(),
                 !guard.flush_waiters.is_empty(),
                 guard.closed,
+                guard.pending_gen,
             )
         };
         if closed {
@@ -598,26 +609,50 @@ async fn run_debounced_saver(
             continue;
         }
         if !has_flush && !debounce.is_zero() {
-            tokio::select! {
-                () = tokio::time::sleep(debounce) => {}
-                () = notify.notified() => {}
-            }
-            let should_continue_wait = {
-                let guard = state.lock();
-                guard.flush_waiters.is_empty() && !guard.closed && guard.pending.is_some()
-            };
-            if should_continue_wait {
-                tokio::time::sleep(debounce).await;
+            let sleep = tokio::time::sleep(debounce);
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = notify.notified() => {
+                        let (wake_now, next_gen) = {
+                            let guard = state.lock();
+                            (
+                                guard.closed
+                                    || !guard.flush_waiters.is_empty()
+                                    || guard.pending.is_none(),
+                                guard.pending_gen,
+                            )
+                        };
+                        if wake_now {
+                            break;
+                        }
+                        if next_gen != observed_gen {
+                            observed_gen = next_gen;
+                            sleep.as_mut().reset(tokio::time::Instant::now() + debounce);
+                        }
+                    }
+                    () = &mut sleep => break,
+                }
             }
         }
-        let (doc, waiters) = {
+        let (closed, doc, waiters) = {
             let mut guard = state.lock();
             let doc = guard.pending.take();
             let waiters = std::mem::take(&mut guard.flush_waiters);
-            (doc, waiters)
+            (guard.closed, doc, waiters)
         };
+        if closed && doc.is_none() && waiters.is_empty() {
+            break;
+        }
         let result = match doc {
-            Some(doc) => save_atomic(&path, &doc),
+            Some(doc) => {
+                let save_path = path.clone();
+                runtime
+                    .spawn_blocking(move || save_atomic(&save_path, doc.as_ref()))
+                    .await
+                    .unwrap_or(Err(WorkspaceStoreError::WorkerStopped))
+            }
             None => Ok(()),
         };
         match result {

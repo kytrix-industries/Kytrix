@@ -24,7 +24,7 @@ use ui::{
         interactive::{attach_row_motion, wire_click_handler},
         surface::Separator,
     },
-    math::{LogicalEdges, LogicalSize, clamp_f32, px},
+    math::{LogicalEdges, LogicalRect, LogicalSize, clamp_f32, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
     theme::{ControlSize, IconSize, SurfaceRole, TextRole, Theme, ThemeConfig},
@@ -99,6 +99,7 @@ pub struct WorkspacePopover {
     pending_focus_input: bool,
     last_sig: Option<PopoverSignature>,
     last_shell_theme: Option<ThemeConfig>,
+    last_anchor_placement: Option<(NodeId, LogicalRect)>,
     internal_events: Rc<RefCell<Vec<InternalEvent>>>,
     actions: Rc<RefCell<Vec<WorkspacePopoverAction>>>,
 }
@@ -122,6 +123,7 @@ impl WorkspacePopover {
             pending_focus_input: false,
             last_sig: None,
             last_shell_theme: None,
+            last_anchor_placement: None,
             internal_events: Rc::new(RefCell::new(Vec::new())),
             actions: Rc::new(RefCell::new(Vec::new())),
         }
@@ -285,6 +287,7 @@ impl WorkspacePopover {
             }
             self.last_sig = None;
             self.last_shell_theme = None;
+            self.last_anchor_placement = None;
             self.clear_form();
             return;
         }
@@ -305,6 +308,7 @@ impl WorkspacePopover {
             .is_none_or(|h| !window.is_alive(h.panel()));
 
         let card = if shell_missing {
+            self.last_anchor_placement = None;
             let Some(anchor_node) = input.anchor.filter(|&n| window.is_alive(n)) else {
                 return;
             };
@@ -312,6 +316,7 @@ impl WorkspacePopover {
             self.popover_gen.set(my_gen);
             let gen_ref = Rc::clone(&self.popover_gen);
             let open_ref = Rc::clone(&self.open);
+            let anchor_rect = window.node_screen_rect(anchor_node);
 
             let mut ctx = UiContext::new(window, Arc::clone(theme));
             let handle = Popover::new()
@@ -334,23 +339,27 @@ impl WorkspacePopover {
                 );
             self.popover_handle = Some(handle);
             self.last_shell_theme = Some(theme.config);
+            self.last_anchor_placement = Some((anchor_node, anchor_rect));
             self.last_sig = None;
             handle.panel()
         } else {
             let handle = self.popover_handle.expect("alive popover");
             if let Some(anchor_node) = input.anchor.filter(|&n| window.is_alive(n)) {
                 let anchor_rect = window.node_screen_rect(anchor_node);
-                window.set_overlay_placement(
-                    handle.id(),
-                    Some(anchor_node),
-                    Some(PopupPlacement {
-                        anchor: anchor_rect,
-                        side: PopupSide::Bottom,
-                        align: PopupAlign::Start,
-                        offset: 4.0,
-                        margin: TITLEBAR_INSET_X_PX,
-                    }),
-                );
+                if self.last_anchor_placement != Some((anchor_node, anchor_rect)) {
+                    window.set_overlay_placement(
+                        handle.id(),
+                        Some(anchor_node),
+                        Some(PopupPlacement {
+                            anchor: anchor_rect,
+                            side: PopupSide::Bottom,
+                            align: PopupAlign::Start,
+                            offset: 4.0,
+                            margin: TITLEBAR_INSET_X_PX,
+                        }),
+                    );
+                    self.last_anchor_placement = Some((anchor_node, anchor_rect));
+                }
             }
             if self.last_shell_theme != Some(theme.config) {
                 self.last_shell_theme = Some(theme.config);
@@ -361,20 +370,35 @@ impl WorkspacePopover {
 
         let scroll_height =
             compute_scroll_height(input.entries.len(), input.viewport.height.value());
-        let sig = PopoverSignature {
-            theme: theme.config,
-            locale: input.tr.locale(),
-            entries: input
-                .entries
-                .iter()
-                .map(|e| (e.id.clone(), e.name.clone()))
-                .collect(),
-            active_id: input.active_id.cloned(),
-            form_mode: self.form_mode.clone(),
-            form_error: self.form_error.clone(),
-            scroll_height_px: scroll_height.map(|h| h.round() as i32),
-        };
-        if self.last_sig.as_ref() != Some(&sig) {
+        let scroll_height_px = scroll_height.map(|h| h.round() as i32);
+        let sig_unchanged = self.last_sig.as_ref().is_some_and(|prev| {
+            prev.theme == theme.config
+                && prev.locale == input.tr.locale()
+                && prev.active_id.as_ref() == input.active_id
+                && prev.form_mode == self.form_mode
+                && prev.form_error == self.form_error
+                && prev.scroll_height_px == scroll_height_px
+                && prev.entries.len() == input.entries.len()
+                && prev
+                    .entries
+                    .iter()
+                    .zip(input.entries.iter())
+                    .all(|((id, name), entry)| id == &entry.id && name == &entry.name)
+        });
+        if !sig_unchanged {
+            let sig = PopoverSignature {
+                theme: theme.config,
+                locale: input.tr.locale(),
+                entries: input
+                    .entries
+                    .iter()
+                    .map(|e| (e.id.clone(), e.name.clone()))
+                    .collect(),
+                active_id: input.active_id.cloned(),
+                form_mode: self.form_mode.clone(),
+                form_error: self.form_error.clone(),
+                scroll_height_px,
+            };
             self.rebuild_body(window, card, theme, scroll_height, &input);
             self.last_sig = Some(sig);
         }

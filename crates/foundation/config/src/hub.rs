@@ -2,10 +2,11 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     sync::Arc,
+    thread::{self, JoinHandle},
 };
 
 use arc_swap::ArcSwap;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use smol_str::SmolStr;
 use tokio::sync::watch;
 
@@ -42,6 +43,129 @@ pub struct AudioSnapshot {
     pub generation: u64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PersistError {
+    pub seq: u64,
+    pub message: SmolStr,
+}
+
+struct PersistState {
+    pending: Option<(u64, Arc<AppConfig>)>,
+    enqueued_seq: u64,
+    completed_seq: u64,
+    last_error: Option<ConfigError>,
+    shutdown: bool,
+}
+
+struct PersistShared {
+    state: Mutex<PersistState>,
+    cv_work: Condvar,
+    cv_done: Condvar,
+    error_tx: watch::Sender<Option<PersistError>>,
+}
+
+struct PersistWriter {
+    shared: Arc<PersistShared>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl PersistWriter {
+    fn spawn(path: PathBuf) -> Result<Self, ConfigError> {
+        let (error_tx, _) = watch::channel(None);
+        let shared = Arc::new(PersistShared {
+            state: Mutex::new(PersistState {
+                pending: None,
+                enqueued_seq: 0,
+                completed_seq: 0,
+                last_error: None,
+                shutdown: false,
+            }),
+            cv_work: Condvar::new(),
+            cv_done: Condvar::new(),
+            error_tx,
+        });
+        let worker_shared = Arc::clone(&shared);
+        let worker_path = path.clone();
+        let handle = thread::Builder::new()
+            .name("kytrix-config-writer".to_owned())
+            .spawn(move || run_persist_worker(worker_path, worker_shared))
+            .map_err(|source| ConfigError::Io { path, source })?;
+        Ok(Self {
+            shared,
+            handle: Mutex::new(Some(handle)),
+        })
+    }
+
+    fn enqueue(&self, snapshot: Arc<AppConfig>) {
+        let mut state = self.shared.state.lock();
+        state.enqueued_seq += 1;
+        let seq = state.enqueued_seq;
+        state.pending = Some((seq, snapshot));
+        self.shared.cv_work.notify_one();
+    }
+
+    fn flush(&self) -> Result<(), ConfigError> {
+        let mut state = self.shared.state.lock();
+        let target = state.enqueued_seq;
+        while state.completed_seq < target {
+            self.shared.cv_done.wait(&mut state);
+        }
+        match state.last_error.take() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for PersistWriter {
+    fn drop(&mut self) {
+        {
+            let mut state = self.shared.state.lock();
+            state.shutdown = true;
+            self.shared.cv_work.notify_one();
+        }
+        if let Some(handle) = self.handle.lock().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_persist_worker(path: PathBuf, shared: Arc<PersistShared>) {
+    loop {
+        let item = {
+            let mut state = shared.state.lock();
+            while state.pending.is_none() && !state.shutdown {
+                shared.cv_work.wait(&mut state);
+            }
+            match state.pending.take() {
+                Some(entry) => entry,
+                None => break,
+            }
+        };
+
+        let (seq, snapshot) = item;
+        let result = save_atomic(&path, snapshot.as_ref());
+
+        let mut state = shared.state.lock();
+        state.completed_seq = seq;
+        match result {
+            Ok(()) => {
+                state.last_error = None;
+                if shared.error_tx.borrow().is_some() {
+                    let _ = shared.error_tx.send(None);
+                }
+            }
+            Err(err) => {
+                log::error!("failed to persist config at {}: {err}", path.display());
+                let message = SmolStr::new(err.to_string());
+                state.last_error = Some(err);
+                let _ = shared.error_tx.send(Some(PersistError { seq, message }));
+            }
+        }
+        shared.cv_done.notify_all();
+    }
+}
+
 struct HubWriteState {
     network_generation: u64,
     venues_generation: u64,
@@ -55,6 +179,7 @@ pub struct ConfigHub {
     path: PathBuf,
     current: ArcSwap<AppConfig>,
     write_state: Mutex<HubWriteState>,
+    writer: PersistWriter,
     config_tx: watch::Sender<Arc<AppConfig>>,
     network_tx: watch::Sender<Arc<NetworkSnapshot>>,
     venues_tx: watch::Sender<Arc<VenuesSnapshot>>,
@@ -70,6 +195,7 @@ impl ConfigHub {
     ) -> Result<(Self, Option<RecoveryInfo>), ConfigError> {
         let (config, recovery) = load_or_recover::<AppConfig>(&path)?;
         config.validate()?;
+        let writer = PersistWriter::spawn(path.clone())?;
 
         let shared = Arc::new(config);
         let initial_network = Arc::new(NetworkSnapshot {
@@ -108,6 +234,7 @@ impl ConfigHub {
                 pinned_markets_generation: 1,
                 audio_generation: 1,
             }),
+            writer,
             config_tx,
             network_tx,
             venues_tx,
@@ -139,13 +266,13 @@ impl ConfigHub {
         let mut candidate = (*previous).clone();
         mutate(&mut candidate)?;
         candidate.validate()?;
-        save_atomic(&self.path, &candidate)?;
 
         let network_changed = candidate.network != previous.network;
         let venues_changed = candidate.venues != previous.venues;
         let pinned_markets_changed = candidate.pinned_markets != previous.pinned_markets;
         let audio_changed = candidate.audio != previous.audio;
         let next = Arc::new(candidate);
+        self.writer.enqueue(Arc::clone(&next));
         self.current.store(Arc::clone(&next));
         let _ = self.config_tx.send(Arc::clone(&next));
 
@@ -257,6 +384,14 @@ impl ConfigHub {
 
     pub fn subscribe_audio(&self) -> watch::Receiver<Arc<AudioSnapshot>> {
         self.audio_tx.subscribe()
+    }
+
+    pub fn subscribe_persist_errors(&self) -> watch::Receiver<Option<PersistError>> {
+        self.writer.shared.error_tx.subscribe()
+    }
+
+    pub fn flush(&self) -> Result<(), ConfigError> {
+        self.writer.flush()
     }
 
     pub fn secrets(&self) -> &Arc<dyn SecretStore> {

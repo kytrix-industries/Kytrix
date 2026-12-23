@@ -13,3 +13,6 @@ pub mod services;
 pub mod status;
 pub mod tab_strip;
 pub mod warm_cache;
+
+#[cfg(test)]
+mod persistence_tests;
