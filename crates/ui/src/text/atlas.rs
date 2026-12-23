@@ -137,6 +137,8 @@ pub struct AtlasEntry {
     pub height: u16,
     pub bearing_x: i16,
     pub bearing_y: i16,
+    pub ink_top_rel: i16,
+    pub ink_bot_rel: i16,
     pub epoch: u64,
 }
 
@@ -470,9 +472,13 @@ fn normalized_to_user_axes(
     }
 }
 
+const MAX_PENDING_UPLOADS: usize = 8192;
+const HARD_MAX_ATLAS_PAGES: usize = 32;
+
 pub struct GlyphAtlas {
     page_size: u16,
     max_pages: usize,
+    hard_max_pages: usize,
     pages: Vec<AtlasPage>,
     glyph_map: AHashMap<GlyphKey, Option<AtlasEntry>>,
     pending_uploads: Vec<AtlasDirtyRect>,
@@ -512,10 +518,15 @@ impl GlyphAtlas {
         max_pages: usize,
         rasterizer: Box<dyn GlyphRasterizer>,
     ) -> Self {
+        let soft_max = max_pages.max(2);
         Self {
             page_size: page_size.clamp(256, 2048),
-            max_pages: max_pages.max(2),
-            pages: Vec::with_capacity(max_pages.max(2)),
+            max_pages: soft_max,
+            hard_max_pages: soft_max
+                .saturating_mul(2)
+                .max(soft_max.saturating_add(2))
+                .min(HARD_MAX_ATLAS_PAGES),
+            pages: Vec::with_capacity(soft_max),
             glyph_map: AHashMap::with_capacity(1024),
             pending_uploads: Vec::with_capacity(64),
             native_rasterizer: rasterizer,
@@ -576,6 +587,18 @@ impl GlyphAtlas {
         std::mem::take(&mut self.pending_uploads)
     }
 
+    pub fn acknowledge_synced(&mut self, seq: u64) {
+        let clamped = seq.min(self.next_seq);
+        if clamped <= self.min_seq {
+            return;
+        }
+        let drop_cnt = self.pending_uploads.partition_point(|r| r.seq <= clamped);
+        if drop_cnt > 0 {
+            self.pending_uploads.drain(..drop_cnt);
+        }
+        self.min_seq = clamped;
+    }
+
     pub fn total_upload_bytes(&self) -> u64 {
         self.total_upload_bytes
     }
@@ -606,31 +629,9 @@ impl GlyphAtlas {
         has_color
     }
 
+    #[inline]
     pub(crate) fn ink_y_bounds(&self, e: AtlasEntry) -> (i32, i32) {
-        let top_rel = -(e.bearing_y as i32);
-        let bot_rel = top_rel + e.height as i32;
-        if e.kind == AtlasKind::Mask
-            && let Some((AtlasKind::Mask, size, _, _, pixels)) = self.page_info(e.page)
-        {
-            let stride = size as usize;
-            let x0 = e.x as usize;
-            let x1 = x0 + e.width as usize;
-            let mut min_row = None;
-            let mut max_row = 0usize;
-            for row in 0..e.height as usize {
-                let off = (e.y as usize + row) * stride;
-                if pixels[off + x0..off + x1].iter().any(|&a| a > 24) {
-                    if min_row.is_none() {
-                        min_row = Some(row);
-                    }
-                    max_row = row;
-                }
-            }
-            if let Some(first) = min_row {
-                return (top_rel + first as i32, top_rel + max_row as i32 + 1);
-            }
-        }
-        (top_rel, bot_rel)
+        (i32::from(e.ink_top_rel), i32::from(e.ink_bot_rel))
     }
 
     #[inline]
@@ -958,6 +959,40 @@ impl GlyphAtlas {
         Some(entry)
     }
 
+    fn push_page(&mut self, kind: AtlasKind, epoch: u64) -> u16 {
+        let (i, s, bpp) = (
+            self.pages.len() as u16,
+            self.page_size,
+            kind.bytes_per_pixel(),
+        );
+        self.pages.push(AtlasPage {
+            kind,
+            size: s,
+            used_height: 0,
+            allocator: AtlasAllocator::new(size2(s as i32, s as i32)),
+            epoch,
+            revision: 0,
+            last_used_frame: self.current_frame,
+            backing: vec![0u8; s as usize * s as usize * bpp],
+        });
+        i
+    }
+
+    fn reset_page(&mut self, v: u16, kind: AtlasKind, epoch: u64) -> u16 {
+        let bpp = kind.bytes_per_pixel();
+        let p = &mut self.pages[v as usize];
+        let need_len = p.size as usize * p.size as usize * bpp;
+        p.kind = kind;
+        p.used_height = 0;
+        p.allocator.clear();
+        p.backing.resize(need_len, 0);
+        p.backing.fill(0);
+        (p.epoch, p.last_used_frame) = (epoch, self.current_frame);
+        self.glyph_map.retain(|_, e| e.is_none_or(|e| e.page != v));
+        self.pending_uploads.retain(|u| u.page != v);
+        v
+    }
+
     pub(crate) fn alloc_upload(
         &mut self,
         kind: AtlasKind,
@@ -990,18 +1025,18 @@ impl GlyphAtlas {
             let epoch = self.next_epoch;
             self.next_epoch += 1;
             let idx = if self.pages.len() < self.max_pages {
-                let (i, s) = (self.pages.len() as u16, self.page_size);
-                self.pages.push(AtlasPage {
-                    kind,
-                    size: s,
-                    used_height: 0,
-                    allocator: AtlasAllocator::new(size2(s as i32, s as i32)),
-                    epoch,
-                    revision: 0,
-                    last_used_frame: self.current_frame,
-                    backing: vec![0u8; s as usize * s as usize * bpp],
-                });
-                i
+                self.push_page(kind, epoch)
+            } else if let Some(v) = self
+                .pages
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.last_used_frame < self.current_frame)
+                .min_by_key(|(_, p)| (p.kind != kind, p.last_used_frame))
+                .map(|(i, _)| i as u16)
+            {
+                self.reset_page(v, kind, epoch)
+            } else if self.pages.len() < self.hard_max_pages {
+                self.push_page(kind, epoch)
             } else {
                 let v = self
                     .pages
@@ -1010,17 +1045,7 @@ impl GlyphAtlas {
                     .min_by_key(|(_, p)| (p.kind != kind, p.last_used_frame))
                     .expect("max_pages >= 1")
                     .0 as u16;
-                let p = &mut self.pages[v as usize];
-                let need_len = p.size as usize * p.size as usize * bpp;
-                p.kind = kind;
-                p.used_height = 0;
-                p.allocator.clear();
-                p.backing.resize(need_len, 0);
-                p.backing.fill(0);
-                (p.epoch, p.last_used_frame) = (epoch, self.current_frame);
-                self.glyph_map.retain(|_, e| e.is_none_or(|e| e.page != v));
-                self.pending_uploads.retain(|u| u.page != v);
-                v
+                self.reset_page(v, kind, epoch)
             };
             (
                 idx,
@@ -1037,6 +1062,38 @@ impl GlyphAtlas {
             w as usize * bpp,
             pw as usize * bpp,
         );
+        let top_rel = -(i32::from(by));
+        let bot_rel = top_rel + i32::from(h);
+        let (ink_top_rel, ink_bot_rel) = if kind == AtlasKind::Mask {
+            let mut min_row = None;
+            let mut max_row = 0usize;
+            for row in 0..h as usize {
+                let off = row * sr;
+                if pixels[off..off + sr].iter().any(|&a| a > 24) {
+                    if min_row.is_none() {
+                        min_row = Some(row);
+                    }
+                    max_row = row;
+                }
+            }
+            if let Some(first) = min_row {
+                (
+                    (top_rel + first as i32).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                    (top_rel + max_row as i32 + 1).clamp(i32::from(i16::MIN), i32::from(i16::MAX))
+                        as i16,
+                )
+            } else {
+                (
+                    top_rel.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                    bot_rel.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                )
+            }
+        } else {
+            (
+                top_rel.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                bot_rel.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+            )
+        };
         let mut padded = vec![0u8; pw as usize * ph as usize * bpp];
         for row in 0..h as usize {
             let (so, doff) = (row * sr, (row + 1) * dr + bpp);
@@ -1064,8 +1121,8 @@ impl GlyphAtlas {
         page.revision += 1;
         self.next_seq += 1;
         self.total_upload_bytes += padded.len() as u64;
-        if self.pending_uploads.len() >= 512 {
-            self.pending_uploads.drain(..256);
+        if self.pending_uploads.len() >= MAX_PENDING_UPLOADS {
+            self.pending_uploads.drain(..MAX_PENDING_UPLOADS / 2);
             self.min_seq = self
                 .pending_uploads
                 .first()
@@ -1090,6 +1147,8 @@ impl GlyphAtlas {
             height: h,
             bearing_x: bx,
             bearing_y: by,
+            ink_top_rel,
+            ink_bot_rel,
             epoch,
         })
     }

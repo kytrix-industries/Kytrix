@@ -4,7 +4,7 @@ use crate::{
     app::{App, PreparedFirstFrame, Window},
     error::{EngineError, RenderError},
     event::{CanvasBackdropMode, InputKind},
-    math::{LogicalSize, ScaleFactor},
+    math::{LogicalSize, ScaleFactor, clamp_f64},
     platform::types::{ChromeLayout, PlatformHost},
     render::types::RendererBackend,
     runtime::types::{ChromeRegions, HostCommand, RuntimeContext, WindowConfig, WindowDelegate},
@@ -12,6 +12,7 @@ use crate::{
 };
 
 const RESIZE_TRIM_SETTLE_DELAY: Duration = Duration::from_millis(1500);
+const IDLE_WAIT_MS: f64 = 60_000.0;
 
 enum ActiveRenderer<'a> {
     #[cfg(test)]
@@ -226,6 +227,9 @@ impl DesktopApp {
             revealed: false,
             animating: false,
             should_break: false,
+            chrome_synced: false,
+            last_maximized: None,
+            last_ime_key: None,
         };
 
         loop {
@@ -236,7 +240,10 @@ impl DesktopApp {
             match state.step_frame_body(host)? {
                 StepAction::Break => break,
                 StepAction::Minimized => {
-                    host.wait_for_next_frame(false, 250.0);
+                    if !host.dispatcher().has_pending() {
+                        let wait_ms = if state.animating { 250.0 } else { IDLE_WAIT_MS };
+                        host.wait_for_next_frame(false, wait_ms);
+                    }
                     continue;
                 }
                 StepAction::Continue => {}
@@ -250,11 +257,11 @@ impl DesktopApp {
             let window = state.app.window(state.win_id).expect("desktop window");
             let pacer_dl = window.pacer().next_deadline_s(now_after, active);
             if let Some(deadline) = pacer_dl {
-                let max_frame_ms = (1000.0 / window.pacer().refresh_rate_hz()).clamp(1.0, 42.0);
-                let mut wait_ms = ((deadline - now_after) * 1000.0).clamp(1.0, max_frame_ms);
+                let max_frame_ms = clamp_f64(1000.0 / window.pacer().refresh_rate_hz(), 1.0, 42.0);
+                let mut wait_ms = clamp_f64((deadline - now_after) * 1000.0, 1.0, max_frame_ms);
                 if let Some(wake_dl) = window.next_wake_deadline_s(now_after) {
                     wait_ms =
-                        wait_ms.min(((wake_dl - now_after) * 1000.0).clamp(1.0, max_frame_ms));
+                        wait_ms.min(clamp_f64((wake_dl - now_after) * 1000.0, 1.0, max_frame_ms));
                 }
                 if !host.is_in_modal_loop()
                     && let Some(resized_at) = state.last_resize_at
@@ -264,15 +271,15 @@ impl DesktopApp {
                         .saturating_sub(resized_at.elapsed())
                         .as_secs_f64()
                         * 1000.0;
-                    wait_ms = wait_ms.min(rem.clamp(1.0, max_frame_ms));
+                    wait_ms = wait_ms.min(clamp_f64(rem, 1.0, max_frame_ms));
                 }
                 host.wait_for_next_frame(true, wait_ms);
                 state.was_active_wait = true;
             } else {
                 let mut wait_ms = window
                     .next_wake_deadline_s(now_after)
-                    .map_or(250.0, |deadline| {
-                        ((deadline - now_after) * 1000.0).clamp(1.0, 250.0)
+                    .map_or(IDLE_WAIT_MS, |deadline| {
+                        clamp_f64((deadline - now_after) * 1000.0, 1.0, IDLE_WAIT_MS)
                     });
                 if !host.is_in_modal_loop()
                     && let Some(resized_at) = state.last_resize_at
@@ -282,7 +289,7 @@ impl DesktopApp {
                         .saturating_sub(resized_at.elapsed())
                         .as_secs_f64()
                         * 1000.0;
-                    wait_ms = wait_ms.min(rem.clamp(1.0, 250.0));
+                    wait_ms = wait_ms.min(clamp_f64(rem, 1.0, IDLE_WAIT_MS));
                 }
                 host.wait_for_next_frame(false, wait_ms);
             }
@@ -315,6 +322,9 @@ struct DesktopRunState<'a, 'b> {
     revealed: bool,
     animating: bool,
     should_break: bool,
+    chrome_synced: bool,
+    last_maximized: Option<bool>,
+    last_ime_key: Option<Option<crate::app::EditorImeKey>>,
 }
 
 impl DesktopRunState<'_, '_> {
@@ -425,7 +435,12 @@ impl DesktopRunState<'_, '_> {
             return Ok(StepAction::Break);
         }
 
-        self.delegate.set_maximized(host.is_maximized());
+        let maximized = host.is_maximized();
+        if self.last_maximized != Some(maximized) {
+            self.last_maximized = Some(maximized);
+            self.chrome_synced = false;
+        }
+        self.delegate.set_maximized(maximized);
 
         let now = Instant::now();
         let dt_s = now.saturating_duration_since(self.last_tick).as_secs_f64();
@@ -504,11 +519,18 @@ impl DesktopRunState<'_, '_> {
         }
 
         let window = self.app.window_mut(self.win_id).expect("desktop window");
-        let regions = self.delegate.chrome_regions(window);
-        let chrome = DesktopApp::compute_chrome_layout(window, &regions);
-        host.set_chrome_layout(chrome);
+        if !self.chrome_synced || outcome.did_layout || final_geom.is_some() {
+            let regions = self.delegate.chrome_regions(window);
+            let chrome = DesktopApp::compute_chrome_layout(window, &regions);
+            host.set_chrome_layout(chrome);
+            self.chrome_synced = true;
+        }
         host.set_cursor(self.delegate.current_cursor());
-        host.sync_ime_state(window.focused_editor_ime_snapshot().as_ref());
+        let ime_key = window.focused_editor_ime_key();
+        if self.last_ime_key != Some(ime_key) {
+            self.last_ime_key = Some(ime_key);
+            host.sync_ime_state(window.focused_editor_ime_snapshot().as_ref());
+        }
         host.sync_a11y(window);
 
         Ok(StepAction::Continue)

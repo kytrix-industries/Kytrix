@@ -1,4 +1,4 @@
-use std::{cell::Cell, ops::Range};
+use std::{cell::Cell, collections::VecDeque, ops::Range};
 
 use smol_str::SmolStr;
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
@@ -201,7 +201,7 @@ struct EditTx {
 
 #[derive(Default)]
 struct EditHistory {
-    undo: Vec<EditTx>,
+    undo: VecDeque<EditTx>,
     redo: Vec<EditTx>,
     bytes: usize,
     broken: bool,
@@ -218,7 +218,7 @@ impl EditHistory {
             .for_each(|r| self.bytes = self.bytes.saturating_sub(sz(&r)));
         let n = sz(&tx);
         if !self.broken
-            && let Some(l) = self.undo.last_mut()
+            && let Some(l) = self.undo.back_mut()
             && tx.ts.saturating_sub(l.ts) <= 600
             && sz(l).saturating_add(n) <= Self::MAX_BYTES / 4
         {
@@ -243,7 +243,7 @@ impl EditHistory {
             }
         }
         (self.broken, self.bytes) = (false, self.bytes + n);
-        self.undo.push(tx);
+        self.undo.push_back(tx);
         self.enforce();
     }
 
@@ -251,10 +251,11 @@ impl EditHistory {
         while self.undo.len() > Self::MAX_ENTRIES
             || (self.bytes > Self::MAX_BYTES && self.undo.len() > 1)
         {
-            let d = self.undo.remove(0);
-            self.bytes = self
-                .bytes
-                .saturating_sub(d.removed.len() + d.inserted.len());
+            if let Some(d) = self.undo.pop_front() {
+                self.bytes = self
+                    .bytes
+                    .saturating_sub(d.removed.len() + d.inserted.len());
+            }
         }
     }
 
@@ -657,12 +658,12 @@ impl TextEditor {
     }
 
     fn step_history(&mut self, undo: bool) -> bool {
-        let (src, dst) = if undo {
-            (&mut self.history.undo, &mut self.history.redo)
+        let tx = if undo {
+            self.history.undo.pop_back()
         } else {
-            (&mut self.history.redo, &mut self.history.undo)
+            self.history.redo.pop()
         };
-        let Some(tx) = src.pop() else {
+        let Some(tx) = tx else {
             return false;
         };
         self.history.broken = true;
@@ -673,7 +674,11 @@ impl TextEditor {
         };
         self.buffer
             .replace_range(tx.offset, tx.offset + del_len, ins);
-        dst.push(tx);
+        if undo {
+            self.history.redo.push(tx);
+        } else {
+            self.history.undo.push_back(tx);
+        }
         self.selection = Selection::collapsed(self.buffer.clamp_grapheme_boundary(caret));
         self.ime.clear();
         self.bump();

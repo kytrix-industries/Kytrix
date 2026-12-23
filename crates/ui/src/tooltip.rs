@@ -201,6 +201,17 @@ impl TooltipController {
         matches!(self.state, TooltipState::Visible { root, label, .. } if node == root || node == label)
     }
 
+    pub(crate) fn active_is_dynamic(&self, tree: &crate::tree::DomTree) -> bool {
+        matches!(
+            self.state,
+            TooltipState::Visible { anchor, .. }
+                if matches!(
+                    tree.rare(anchor).and_then(|r| r.tooltip.as_ref()),
+                    Some(TooltipSource::Dynamic(_))
+                )
+        )
+    }
+
     pub(crate) fn hide(&mut self, now_s: Option<f64>) -> Option<NodeId> {
         let prev = std::mem::replace(&mut self.state, TooltipState::Idle { last_hide_s: now_s });
         match prev {
@@ -264,6 +275,14 @@ pub(crate) fn resolve_tooltip_anchor(window: &Window) -> Option<NodeId> {
         return None;
     }
     for &node in ie.hovered_chain().iter().rev() {
+        if !window
+            .tree()
+            .rare(node)
+            .and_then(|r| r.tooltip.as_ref())
+            .is_some_and(TooltipSource::has_potential_content)
+        {
+            continue;
+        }
         if window.tooltip_controller().is_tooltip_node(node) {
             continue;
         }
@@ -277,21 +296,14 @@ pub(crate) fn resolve_tooltip_anchor(window: &Window) -> Option<NodeId> {
         {
             continue;
         }
-        if window
-            .tree()
-            .rare(node)
-            .and_then(|r| r.tooltip.as_ref())
-            .is_some_and(TooltipSource::has_potential_content)
-        {
-            let owns_open_popup = ie.popups.entries().iter().any(|e| {
-                e.owner
-                    .is_some_and(|o| window.tree().is_same_or_ancestor(o, node))
-            });
-            if owns_open_popup {
-                return None;
-            }
-            return Some(node);
+        let owns_open_popup = ie.popups.entries().iter().any(|e| {
+            e.owner
+                .is_some_and(|o| window.tree().is_same_or_ancestor(o, node))
+        });
+        if owns_open_popup {
+            return None;
         }
+        return Some(node);
     }
     None
 }

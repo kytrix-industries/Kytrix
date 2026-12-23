@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use ahash::AHashMap;
 use platform_desktop_render::packet::FramePacket;
 use smallvec::SmallVec;
 
@@ -45,6 +46,7 @@ pub struct DisplayList {
     pub brand_loaders: Vec<GpuBrandLoader>,
     pub items: Vec<RenderBatch>,
     clip_stack: Vec<u32>,
+    image_index: AHashMap<(ResourceId, u32, u32), u32>,
 }
 
 impl DisplayList {
@@ -63,6 +65,7 @@ impl DisplayList {
         self.charts.clear();
         self.chart_glows.clear();
         self.images.clear();
+        self.image_index.clear();
         self.backdrop_blurs.clear();
         self.brand_loaders.clear();
         self.items.clear();
@@ -194,6 +197,16 @@ impl DisplayList {
     }
     pub fn pop_layer(&mut self) {
         self.items.push(RenderBatch::PopLayer);
+    }
+    pub(crate) fn intern_image(&mut self, rid: ResourceId, dec: Arc<DecodedImage>) -> u32 {
+        let key = (rid, dec.width, dec.height);
+        if let Some(&idx) = self.image_index.get(&key) {
+            return idx;
+        }
+        let idx = self.images.len() as u32;
+        self.images.push((rid, dec));
+        self.image_index.insert(key, idx);
+        idx
     }
 
     pub(crate) fn to_frame_packet<'a>(&'a self, motion: &'a MotionTable) -> FramePacket<'a> {
@@ -464,24 +477,28 @@ impl Painter<'_> {
         if ptr_ev && on_screen {
             let rect_ov = snap.rect_override();
             let hit_local = rect_ov.map_or(lr, lrect);
-            self.w.hitboxes_mut().push(Hitbox {
-                node,
-                local_rect: hit_local,
-                base_local_rect: lr,
-                has_rect_override: rect_ov.is_some(),
-                world_aabb: if world_tf.is_identity() {
-                    hit_local
-                } else {
-                    world_tf.transform_rect(hit_local)
+            let affine_motion = self.w.motion().is_affine_animated(own_slot) || rect_ov.is_some();
+            self.w.hitboxes_mut().push_with_motion(
+                Hitbox {
+                    node,
+                    local_rect: hit_local,
+                    base_local_rect: lr,
+                    has_rect_override: rect_ov.is_some(),
+                    world_aabb: if world_tf.is_identity() {
+                        hit_local
+                    } else {
+                        world_tf.transform_rect(hit_local)
+                    },
+                    world_transform: world_tf,
+                    corner_radii: radii,
+                    clip_id: w.hit_clip,
+                    motion_id: own_slot,
+                    pointer_events: true,
+                    enabled,
+                    cursor,
                 },
-                world_transform: world_tf,
-                corner_radii: radii,
-                clip_id: w.hit_clip,
-                motion_id: own_slot,
-                pointer_events: true,
-                enabled,
-                cursor,
-            });
+                affine_motion,
+            );
         }
         let is_fg_tinted = matches!(kind, NodeKind::Image(_) | NodeKind::Text(_));
         if on_screen || has_out || has_bd {
@@ -535,10 +552,15 @@ impl Painter<'_> {
                     }),
                     inherit_slot,
                 );
-                let hc = self
-                    .w
-                    .hitboxes_mut()
-                    .push_clip(w.hit_clip, lr, r, world_tf, inherit_slot);
+                let clip_affine = self.w.motion().is_affine_animated(inherit_slot);
+                let hc = self.w.hitboxes_mut().push_clip_with_motion(
+                    w.hit_clip,
+                    lr,
+                    r,
+                    world_tf,
+                    inherit_slot,
+                    clip_affine,
+                );
                 let aabb = if untr {
                     [
                         w.clip_aabb[0].max(dr[0]),
@@ -568,8 +590,8 @@ impl Painter<'_> {
                         row_center_y,
                     },
                     eff_op,
+                    own_slot,
                     inherit_slot,
-                    snap.fill,
                 );
             }
             NodeKind::Image(_) if on_screen && (eff_op > 0.0 || has_binding || st.present) => {
@@ -839,15 +861,7 @@ impl Painter<'_> {
             }
         };
         let dl = self.w.display_list_mut();
-        let idx = if let Some(pos) = dl.images.iter().position(|(r, d)| {
-            *r == rid && (Arc::ptr_eq(d, &dec) || (d.width == dec.width && d.height == dec.height))
-        }) {
-            pos as u32
-        } else {
-            let idx = dl.images.len() as u32;
-            dl.images.push((rid, dec));
-            idx
-        };
+        let idx = dl.intern_image(rid, dec);
         dl.emit_tex_quad(
             TexQuad {
                 rect,
@@ -865,8 +879,8 @@ impl Painter<'_> {
         node: NodeId,
         geom: TextPaintGeom,
         op: f32,
-        mid: u32,
-        fill_override: Option<Color>,
+        text_mid: u32,
+        inherit_mid: u32,
     ) {
         let TextPaintGeom {
             local_w,
@@ -880,12 +894,13 @@ impl Painter<'_> {
         if text_len == 0 && ed_opt.is_none() {
             return;
         }
-        let mut style = Window::text_style_for(
+        let has_spans = c_opt.is_some_and(|c| !c.spans.is_empty());
+        let style = Window::text_style_for(
             self.w.tree(),
             c_opt.and_then(|c| c.style_override.as_ref()),
             node,
         );
-        style.color = style.color.with_opacity(op);
+        let base_color = (!has_spans).then_some(style.color);
         let lw = local_w.max(lr.size.width.0);
         let res = if ed_opt.is_some() && style.align == TextAlign::End {
             3.0
@@ -899,18 +914,16 @@ impl Painter<'_> {
         };
         let dpr = self.dpr;
         if let Some(ed_id) = ed_opt {
-            let (focused, d_lo, d_hi, soff, aff, c_byte, c_col, s_col, ph_shaped) = {
+            let (focused, d_lo, d_hi, soff, aff, c_byte, c_col, s_col, ph_col, ph_shaped) = {
                 let ed = self.w.editors_mut().get_mut(&ed_id).expect("mapped editor");
                 let focused = self.focused_node == Some(ed_id);
                 if focused {
                     ed.ensure_caret_visible(lr.size, &shaped);
                 }
                 let (lo, hi) = ed.selection.range();
-                let ph_shaped = ed.should_show_placeholder().then(|| {
-                    let mut ps = style.clone();
-                    ps.color = ed.placeholder_color.with_opacity(op);
-                    self.shaper.shape(&ed.placeholder, &[], &ps, max_w)
-                });
+                let ph_shaped = ed
+                    .should_show_placeholder()
+                    .then(|| self.shaper.shape(&ed.placeholder, &[], &style, max_w));
                 (
                     focused,
                     ed.buffer_byte_to_display_byte(lo),
@@ -920,6 +933,7 @@ impl Painter<'_> {
                     ed.effective_display_caret_byte(),
                     ed.caret_color,
                     ed.selection_color,
+                    ed.placeholder_color,
                     ph_shaped,
                 )
             };
@@ -956,15 +970,15 @@ impl Painter<'_> {
                         (sr.size.width.0 * dpr).round().max(2.0 * dpr),
                         sl_h,
                     ];
-                    self.emit_solid(r, [2.0 * dpr; 4], sc, mid);
+                    self.emit_solid(r, [2.0 * dpr; 4], sc, inherit_mid);
                 }
             }
             if let Some(ref ps) = ph_shaped {
-                self.emit_glyphs(ps, tdr, op, mid, fill_override);
+                self.emit_glyphs(ps, tdr, op, text_mid, Some(ph_col));
             } else if text_len > 0 {
-                self.emit_glyphs(&shaped, tdr, op, mid, None);
+                self.emit_glyphs(&shaped, tdr, op, inherit_mid, base_color);
             }
-            if focused && self.caret_visible {
+            if focused {
                 let cr = if shaped.lines.is_empty() {
                     let cx = match style.align {
                         TextAlign::End => (lr.size.width.0 - 1.5).max(0.0),
@@ -981,14 +995,19 @@ impl Painter<'_> {
                 };
                 let cw = snap_hairline_px(1.5, dpr);
                 let lo = fin_f32(dr[0], 0.0);
-                let hi = (lo + nn_f32(dr[2]) - cw).max(lo);
-                let cx = fin_f32((tdr[0] + cr.origin.x.0 * dpr).round(), lo).clamp(lo, hi);
-                self.emit_solid(
-                    [cx, sl_y, cw, sl_h],
-                    [0.5 * dpr; 4],
-                    premul_opt(c_col, op),
-                    mid,
+                let hi = (lo + (nn_f32(dr[2]) - cw).max(0.0)).max(lo);
+                let cx = crate::math::clamp_f32(
+                    fin_f32((tdr[0] + cr.origin.x.0 * dpr).round(), lo),
+                    lo,
+                    hi,
                 );
+                let caret_rect = [cx, sl_y, cw, sl_h];
+                let caret_mid = self.w.motion_mut().bind_caret_slot(
+                    inherit_mid,
+                    caret_rect,
+                    self.caret_visible,
+                );
+                self.emit_solid(caret_rect, [0.5 * dpr; 4], premul_opt(c_col, op), caret_mid);
             }
         } else {
             let mut tr = dr;
@@ -1023,9 +1042,9 @@ impl Painter<'_> {
                 }
             }
             if let Some(cy) = cjk_row_center_y {
-                self.emit_glyphs_cjk_centered(&shaped, tr, op, mid, cy, fill_override);
+                self.emit_glyphs_cjk_centered(&shaped, tr, op, text_mid, cy, base_color);
             } else {
-                self.emit_glyphs(&shaped, tr, op, mid, fill_override);
+                self.emit_glyphs(&shaped, tr, op, text_mid, base_color);
             }
         }
     }

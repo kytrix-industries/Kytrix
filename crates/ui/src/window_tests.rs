@@ -3029,6 +3029,20 @@ fn tint_only_text_and_placeholder_glyph_colors_and_cleanup() {
         )
     };
 
+    let effective_glyph_color = |w: &Window, q: &crate::scene::TexQuad| -> [f32; 4] {
+        let slot = w
+            .motion()
+            .slots()
+            .get(q.meta[1] as usize)
+            .copied()
+            .unwrap_or_default();
+        if slot.params[1] > 0.5 {
+            slot.color_override
+        } else {
+            q.color
+        }
+    };
+
     let _ = headless.inject_input(
         wid,
         InputKind::PointerMove {
@@ -3037,13 +3051,14 @@ fn tint_only_text_and_placeholder_glyph_colors_and_cleanup() {
         },
     );
     let _ = headless.step_window(wid, 16.0).expect("cjk hover start");
-    let _ = headless.step_window(wid, 200.0).expect("cjk hover settle");
+    let settle_cjk = headless.step_window(wid, 200.0).expect("cjk hover settle");
+    assert!(settle_cjk.motion_only_update);
     {
         let w = headless.window(wid).expect("win");
         let exp = p.text_primary.to_premul_linear();
         let has_primary_glyph = w.display_list().tex_quads.iter().any(|q| {
             q.meta[2] == crate::scene::TexQuad::MODE_MASK
-                && q.color
+                && effective_glyph_color(w, q)
                     .iter()
                     .zip(exp.iter())
                     .all(|(a, b)| (a - b).abs() < 0.02)
@@ -3059,13 +3074,14 @@ fn tint_only_text_and_placeholder_glyph_colors_and_cleanup() {
         },
     );
     let _ = headless.step_window(wid, 16.0).expect("ph hover start");
-    let _ = headless.step_window(wid, 200.0).expect("ph hover settle");
+    let settle_ph = headless.step_window(wid, 200.0).expect("ph hover settle");
+    assert!(settle_ph.motion_only_update);
     {
         let w = headless.window(wid).expect("win");
         let exp = p.accent.to_premul_linear();
         let has_accent_ph = w.display_list().tex_quads.iter().any(|q| {
             q.meta[2] == crate::scene::TexQuad::MODE_MASK
-                && q.color
+                && effective_glyph_color(w, q)
                     .iter()
                     .zip(exp.iter())
                     .all(|(a, b)| (a - b).abs() < 0.02)
@@ -3083,7 +3099,7 @@ fn tint_only_text_and_placeholder_glyph_colors_and_cleanup() {
         let exp = p.text_primary.to_premul_linear();
         let has_primary_val = w.display_list().tex_quads.iter().any(|q| {
             q.meta[2] == crate::scene::TexQuad::MODE_MASK
-                && q.color
+                && effective_glyph_color(w, q)
                     .iter()
                     .zip(exp.iter())
                     .all(|(a, b)| (a - b).abs() < 0.02)
@@ -3985,4 +4001,376 @@ fn set_overlay_placement_is_noop_when_unchanged_and_delayed_scrollbar_sleeps() {
     let w = headless.window(wid).expect("w");
     assert!(!w.needs_work());
     assert!(w.next_wake_deadline_s(w.clock_s()).is_none());
+}
+
+#[test]
+fn phase1_partial_scissor_caret_blink_layout_scroll_focus_and_batch_clear() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Software);
+    let wid = headless
+        .create_window(
+            "phase1-partial",
+            LogicalSize::new(px(600.0), px(400.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let (ed_node, moved_box, sc_node, focus_parent, focus_child, src_box, dep_box, clear_box) = {
+        let w = headless.window_mut(wid).expect("w");
+        let root = w.root();
+        let ed_node = w
+            .create_text(
+                root,
+                crate::tree::TextNodeId(1),
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(12.0), px(12.0))
+                    .size(px(140.0), px(28.0)),
+                VisualStyle::default(),
+                TextContent::plain("abc"),
+            )
+            .expect("ed");
+        w.set_focus_policy(ed_node, FocusPolicy::TabStop);
+        w.insert_editor(ed_node, TextEditor::with_text("abc"));
+
+        let moved_box = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(200.0), px(12.0))
+                    .size(px(60.0), px(30.0)),
+                VisualStyle::default().with_background(Color::hex(0x2563EB)),
+            )
+            .expect("moved_box");
+
+        let sc_node = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(12.0), px(60.0))
+                    .size(px(160.0), px(100.0))
+                    .overflow_hidden()
+                    .column(),
+                VisualStyle::default().with_background(Color::hex(0x18181B)),
+            )
+            .expect("sc");
+        w.enable_scroll(sc_node, ScrollAxes::Vertical);
+        let _ = w
+            .create_box(
+                sc_node,
+                LayoutStyle::default()
+                    .size(px(160.0), px(400.0))
+                    .flex_shrink(0.0),
+                VisualStyle::default().with_background(Color::hex(0x27272A)),
+            )
+            .expect("sc_content");
+
+        let focus_parent = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(200.0), px(60.0))
+                    .size(px(120.0), px(40.0)),
+                VisualStyle::default().with_background(Color::hex(0x1F2937)),
+            )
+            .expect("fp");
+        let fp_style = NodeStateStyle {
+            match_focus_within: true,
+            focus_ring: Some(crate::style::FocusRingStyle::default()),
+            ..Default::default()
+        };
+        w.set_state_style(focus_parent, fp_style);
+        let focus_child = w
+            .create_box(
+                focus_parent,
+                LayoutStyle::default().size(px(80.0), px(28.0)),
+                VisualStyle::default().with_background(Color::hex(0x374151)),
+            )
+            .expect("fc");
+        w.set_focus_policy(focus_child, FocusPolicy::TabStop);
+
+        let src_box = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(360.0), px(60.0))
+                    .size(px(80.0), px(32.0)),
+                VisualStyle::default().with_background(Color::hex(0x334155)),
+            )
+            .expect("src_box");
+        let dep_box = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(360.0), px(100.0))
+                    .size(px(80.0), px(32.0)),
+                VisualStyle::default().with_background(Color::hex(0x334155)),
+            )
+            .expect("dep_box");
+        let dep_style = NodeStateStyle {
+            state_source: Some(src_box),
+            rest: crate::style::StateStyleTarget {
+                fill: Some(Color::hex(0x334155)),
+                ..Default::default()
+            },
+            hover: Some(crate::style::StateStyleTarget {
+                fill: Some(Color::hex(0x60A5FA)),
+                ..Default::default()
+            }),
+            hover_duration_s: 0.08,
+            ..Default::default()
+        };
+        w.set_state_style(dep_box, dep_style);
+
+        let clear_box = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(12.0), px(180.0))
+                    .size(px(200.0), px(120.0))
+                    .overflow_hidden(),
+                VisualStyle::default(),
+            )
+            .expect("clear_box");
+        for i in 0..24usize {
+            let child = w
+                .create_box(
+                    clear_box,
+                    LayoutStyle::default().size(px(10.0), px(10.0)),
+                    VisualStyle::default(),
+                )
+                .expect("child");
+            if i == 0 {
+                let _ = w.open_floating_overlay(
+                    Some(child),
+                    Some(child),
+                    PopupKind::Popover,
+                    None,
+                    false,
+                    LayoutStyle::default().size(px(20.0), px(20.0)),
+                    VisualStyle::default(),
+                    None,
+                );
+            }
+        }
+        (
+            ed_node,
+            moved_box,
+            sc_node,
+            focus_parent,
+            focus_child,
+            src_box,
+            dep_box,
+            clear_box,
+        )
+    };
+    let _ = headless.step_window(wid, 16.0).expect("init");
+
+    {
+        let w = headless.window_mut(wid).expect("w");
+        assert!(w.focus_node(ed_node, false));
+    }
+    let focus_ed = headless.step_window(wid, 16.0).expect("focus ed");
+    assert!(focus_ed.did_render);
+    let full_area = 600.0 * 400.0;
+    if let Some(d) = focus_ed.damage_rect {
+        assert!(d[2] * d[3] < full_area);
+    }
+
+    let blink_off = headless.step_window(wid, 540.0).expect("caret blink off");
+    assert!(blink_off.did_render);
+    assert!(blink_off.motion_only_update);
+    let blink_dmg = blink_off.damage_rect.expect("partial caret damage");
+    assert!(blink_dmg[2] * blink_dmg[3] < full_area * 0.25);
+
+    {
+        let w = headless.window_mut(wid).expect("w");
+        let _ = w.set_layout_style(
+            moved_box,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(212.0), px(12.0))
+                .size(px(60.0), px(30.0)),
+        );
+    }
+    let moved_out = headless.step_window(wid, 16.0).expect("localized layout");
+    assert!(moved_out.did_layout);
+    let moved_dmg = moved_out.damage_rect.expect("partial layout damage");
+    assert!(moved_dmg[2] * moved_dmg[3] < full_area * 0.5);
+
+    {
+        let w = headless.window_mut(wid).expect("w");
+        let cur = w.layout_style(moved_box).expect("style");
+        let _ = w.set_layout_style(moved_box, cur);
+    }
+    let _ = headless.step_window(wid, 16.0).expect("noop layout");
+
+    let sc_center = headless
+        .window(wid)
+        .expect("w")
+        .node_screen_rect(sc_node)
+        .center();
+    headless.inject_input(
+        wid,
+        InputKind::Scroll {
+            position: sc_center,
+            delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(48.0))),
+            phase: ScrollPhase::Update,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let sc_out = headless.step_window(wid, 16.0).expect("scroll partial");
+    assert!(sc_out.did_render);
+    let sc_dmg = sc_out.damage_rect.expect("scroll damage");
+    assert!(sc_dmg[2] * sc_dmg[3] < full_area * 0.5);
+
+    {
+        let w = headless.window_mut(wid).expect("w");
+        assert!(w.focus_node(focus_child, true));
+    }
+    let focus_out = headless.step_window(wid, 16.0).expect("focus parent");
+    assert!(focus_out.did_render);
+    let _ = focus_parent;
+
+    let src_center = headless
+        .window(wid)
+        .expect("w")
+        .node_screen_rect(src_box)
+        .center();
+    headless.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: src_center,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = headless.step_window(wid, 16.0).expect("dep hover start");
+    headless.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(src_center.x.value() + 1.0), src_center.y),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = headless.step_window(wid, 100.0).expect("dep hover settle");
+    headless.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(580.0), px(380.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = headless.step_window(wid, 16.0).expect("dep unhover start");
+    let _ = headless.step_window(wid, 120.0).expect("dep unhover prune");
+    assert!(
+        !headless
+            .window(wid)
+            .expect("w")
+            .timeline()
+            .has_any_for(dep_box)
+    );
+
+    {
+        let w = headless.window_mut(wid).expect("w");
+        w.clear_children(clear_box);
+        w.clear_children(clear_box);
+    }
+    let _ = headless.step_window(wid, 16.0).expect("after clear");
+
+    let wid2 = headless
+        .create_window(
+            "second-win",
+            LogicalSize::new(px(200.0), px(120.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win2");
+    let _ = headless.step_window(wid2, 16.0).expect("win2 init");
+    assert!(headless.close_window(wid2));
+}
+
+#[test]
+fn phase1_motion_only_hover_sync_skip_retry_and_tooltip_dynamic() {
+    let mut app = App::new();
+    let wid = app.create_window(
+        "motion-hover-skip",
+        LogicalSize::new(px(300.0), px(200.0)),
+        ScaleFactor::ONE,
+    );
+    let (mover, tip_node) = {
+        let w = app.window_mut(wid).expect("w");
+        let root = w.root();
+        let mover = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(10.0), px(10.0))
+                    .size(px(40.0), px(40.0)),
+                VisualStyle::default().with_background(Color::hex(0x3B82F6)),
+            )
+            .expect("mover");
+        let tip_node = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(150.0), px(10.0))
+                    .size(px(60.0), px(30.0)),
+                VisualStyle::default().with_background(Color::hex(0x27272A)),
+            )
+            .expect("tip");
+        w.set_dynamic_tooltip(tip_node, || Some(TooltipContent::plain("dyn-tip")));
+        (mover, tip_node)
+    };
+    let mut soft = HeadlessRenderer::new_headless(300, 200, BackendMode::Software).expect("soft");
+    let _ = app
+        .step_window_with(wid, 0.0, 0.016, &mut soft)
+        .expect("init");
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        let _ = w.handle_input(&InputKind::PointerMove {
+            position: LogicalPoint::new(px(180.0), px(25.0)),
+            modifiers: Modifiers::empty(),
+        });
+    }
+    let _ = app
+        .step_window_with(wid, 0.5, 0.5, &mut soft)
+        .expect("tip show");
+    {
+        let w = app.window_mut(wid).expect("w");
+        let _ = w.handle_input(&InputKind::PointerMove {
+            position: LogicalPoint::new(px(120.0), px(30.0)),
+            modifiers: Modifiers::empty(),
+        });
+        let _ = w.animate_scalar(
+            Some(mover),
+            PropertyKind::TranslateX,
+            0.0,
+            100.0,
+            TransitionCurve::Timed {
+                duration_s: 0.2,
+                easing: Easing::Linear,
+                repeat: RepeatMode::Once,
+            },
+            0.0,
+        );
+    }
+    let _ = app
+        .step_window_with(wid, 0.52, 0.02, &mut soft)
+        .expect("bind slot");
+    let mut skipper = MockSkipRenderer;
+    let skipped = app
+        .step_window_with(wid, 0.62, 0.1, &mut skipper)
+        .expect("motion skipped");
+    assert!(!skipped.did_render);
+    let retry = app
+        .step_window_with(wid, 0.72, 0.1, &mut soft)
+        .expect("motion retry");
+    assert!(retry.did_render);
+    let _ = tip_node;
 }

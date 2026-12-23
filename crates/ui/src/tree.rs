@@ -182,24 +182,39 @@ pub struct HitboxList {
     boxes: Vec<Hitbox>,
     clips: Vec<HitClip>,
     rect_override_indices: SmallVec<[u32; 8]>,
+    affine_hitbox_indices: SmallVec<[u32; 16]>,
+    affine_clip_indices: SmallVec<[u32; 8]>,
+    version: u64,
 }
 
 impl HitboxList {
     pub const NO_CLIP: u32 = u32::MAX;
+    pub fn version(&self) -> u64 {
+        self.version
+    }
     pub fn clear(&mut self) {
+        if !self.boxes.is_empty() || !self.clips.is_empty() {
+            self.version = self.version.wrapping_add(1);
+        }
         self.boxes.clear();
         self.clips.clear();
         self.rect_override_indices.clear();
+        self.affine_hitbox_indices.clear();
+        self.affine_clip_indices.clear();
     }
-    pub fn push_clip(
+    pub(crate) fn push_clip_with_motion(
         &mut self,
         parent: u32,
         rect: LogicalRect,
         radii: CornerRadii,
         transform: Affine2D,
         motion_id: u32,
+        affine_motion: bool,
     ) -> u32 {
         let id = self.clips.len() as u32;
+        if affine_motion && motion_id != 0 {
+            self.affine_clip_indices.push(id);
+        }
         self.clips.push(HitClip {
             rect,
             radii,
@@ -207,13 +222,23 @@ impl HitboxList {
             parent,
             motion_id,
         });
+        self.version = self.version.wrapping_add(1);
         id
     }
     pub fn push(&mut self, hb: Hitbox) {
+        let affine_motion = hb.motion_id != 0 || hb.has_rect_override;
+        self.push_with_motion(hb, affine_motion);
+    }
+    pub(crate) fn push_with_motion(&mut self, hb: Hitbox, affine_motion: bool) {
+        let idx = self.boxes.len() as u32;
         if hb.has_rect_override {
-            self.rect_override_indices.push(self.boxes.len() as u32);
+            self.rect_override_indices.push(idx);
+        }
+        if affine_motion && hb.motion_id != 0 {
+            self.affine_hitbox_indices.push(idx);
         }
         self.boxes.push(hb);
+        self.version = self.version.wrapping_add(1);
     }
     fn rebuild_rect_override_indices(&mut self) {
         self.rect_override_indices.clear();
@@ -224,6 +249,7 @@ impl HitboxList {
         }
     }
     pub fn update_node_rect_override(&mut self, node: NodeId, rect: [f32; 4]) {
+        let mut changed = false;
         for &idx in &self.rect_override_indices {
             let hb = &mut self.boxes[idx as usize];
             if hb.node == node {
@@ -239,45 +265,79 @@ impl HitboxList {
                 } else {
                     hb.world_transform.transform_rect(lr)
                 };
+                changed = true;
             }
+        }
+        if changed {
+            self.version = self.version.wrapping_add(1);
         }
     }
     pub fn sync_motion(&mut self, motion: &MotionTable, dpr: f32) {
-        for clip in &mut self.clips {
-            if clip.motion_id != 0 {
-                clip.transform = motion.logical_affine(clip.motion_id, dpr);
+        let mut any_changed = false;
+        for &cidx in &self.affine_clip_indices {
+            let clip = &mut self.clips[cidx as usize];
+            let next_tf = motion.logical_affine(clip.motion_id, dpr);
+            if next_tf != clip.transform {
+                clip.transform = next_tf;
+                any_changed = true;
             }
         }
         let mut override_flipped = false;
-        for hb in &mut self.boxes {
-            if hb.motion_id != 0 {
-                let tf = motion.logical_affine(hb.motion_id, dpr);
-                let rect_ov = motion.logical_rect_override(hb.motion_id, dpr);
-                let next_local = rect_ov.unwrap_or(hb.base_local_rect);
-                let next_has = rect_ov.is_some();
-                if tf != hb.world_transform
-                    || next_local != hb.local_rect
-                    || next_has != hb.has_rect_override
-                {
-                    override_flipped |= next_has != hb.has_rect_override;
-                    hb.world_transform = tf;
-                    hb.local_rect = next_local;
-                    hb.has_rect_override = next_has;
-                    hb.world_aabb = if tf.is_identity() {
-                        next_local
-                    } else {
-                        tf.transform_rect(next_local)
-                    };
-                }
+        for &bidx in &self.affine_hitbox_indices {
+            let hb = &mut self.boxes[bidx as usize];
+            let tf = motion.logical_affine(hb.motion_id, dpr);
+            let rect_ov = motion.logical_rect_override(hb.motion_id, dpr);
+            let next_local = rect_ov.unwrap_or(hb.base_local_rect);
+            let next_has = rect_ov.is_some();
+            if tf != hb.world_transform
+                || next_local != hb.local_rect
+                || next_has != hb.has_rect_override
+            {
+                override_flipped |= next_has != hb.has_rect_override;
+                hb.world_transform = tf;
+                hb.local_rect = next_local;
+                hb.has_rect_override = next_has;
+                hb.world_aabb = if tf.is_identity() {
+                    next_local
+                } else {
+                    tf.transform_rect(next_local)
+                };
+                any_changed = true;
             }
         }
         if override_flipped {
             self.rebuild_rect_override_indices();
         }
+        if any_changed {
+            self.version = self.version.wrapping_add(1);
+        }
     }
     pub(crate) fn remove_matching(&mut self, pred: impl Fn(NodeId) -> bool) {
-        self.boxes.retain(|b| !pred(b.node));
-        self.rebuild_rect_override_indices();
+        let prev_len = self.boxes.len();
+        let mut new_affine: SmallVec<[u32; 16]> = SmallVec::new();
+        let mut aff_cur = 0usize;
+        let mut write = 0usize;
+        for read in 0..prev_len {
+            let is_aff = self.affine_hitbox_indices.get(aff_cur).copied() == Some(read as u32);
+            if is_aff {
+                aff_cur += 1;
+            }
+            if !pred(self.boxes[read].node) {
+                if write != read {
+                    self.boxes[write] = self.boxes[read];
+                }
+                if is_aff {
+                    new_affine.push(write as u32);
+                }
+                write += 1;
+            }
+        }
+        if write != prev_len {
+            self.boxes.truncate(write);
+            self.affine_hitbox_indices = new_affine;
+            self.rebuild_rect_override_indices();
+            self.version = self.version.wrapping_add(1);
+        }
     }
     pub fn hit_test(&self, pt: LogicalPoint) -> Option<Hitbox> {
         self.boxes
@@ -416,6 +476,7 @@ impl VirtualListState {
 pub struct ScrollStore {
     containers: AHashMap<NodeId, ScrollState>,
     mutated: Vec<NodeId>,
+    offset_mutated: SmallVec<[NodeId; 4]>,
 }
 
 impl ScrollStore {
@@ -431,6 +492,7 @@ impl ScrollStore {
     pub fn remove_node(&mut self, node: NodeId) {
         self.containers.remove(&node);
         self.mutated.retain(|&n| n != node);
+        self.offset_mutated.retain(|n| *n != node);
     }
     pub fn get(&self, node: NodeId) -> Option<&ScrollState> {
         self.containers.get(&node)
@@ -448,8 +510,16 @@ impl ScrollStore {
             self.mutated.push(node);
         }
     }
+    pub(crate) fn mark_offset_mutated(&mut self, node: NodeId) {
+        if !self.offset_mutated.contains(&node) {
+            self.offset_mutated.push(node);
+        }
+    }
     pub(crate) fn take_mutated(&mut self) -> Vec<NodeId> {
         std::mem::take(&mut self.mutated)
+    }
+    pub(crate) fn take_offset_mutated(&mut self) -> SmallVec<[NodeId; 4]> {
+        std::mem::take(&mut self.offset_mutated)
     }
 }
 
@@ -784,6 +854,52 @@ impl DomTree {
         }
         self.mark_dirty(
             old_p,
+            DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
+        );
+        Ok(nodes)
+    }
+
+    pub(crate) fn remove_children_except(
+        &mut self,
+        parent: NodeId,
+        keep: Option<NodeId>,
+    ) -> Result<Vec<NodeId>, NodeError> {
+        self.validate(parent)?;
+        let mut stack: Vec<NodeId> = Vec::new();
+        {
+            let pc = self.slot_mut(parent).expect("validated parent");
+            if pc.children.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut kept: SmallVec<[NodeId; 4]> = SmallVec::new();
+            for c in pc.children.drain(..) {
+                if keep == Some(c) {
+                    kept.push(c);
+                } else {
+                    stack.push(c);
+                }
+            }
+            pc.children = kept;
+        }
+        if stack.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ed_cnt: u32 = stack.iter().map(|&c| self.editor_descendants(c)).sum();
+        if ed_cnt > 0 {
+            self.adjust_editor_descendants(parent, -(ed_cnt as i32));
+        }
+        let mut nodes = Vec::with_capacity(stack.len());
+        while let Some(cur) = stack.pop() {
+            let core = self
+                .nodes
+                .remove(cur.index, cur.generation)
+                .expect("live child node");
+            stack.extend(core.children);
+            self.live_count -= 1;
+            nodes.push(cur);
+        }
+        self.mark_dirty(
+            parent,
             DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
         );
         Ok(nodes)

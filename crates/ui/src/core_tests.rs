@@ -45,9 +45,9 @@ use crate::{
         atlas::{AtlasKind, GlyphAtlas, GlyphKey, SkrifaGlyphRasterizer},
         edit::{TextBuffer, TextEditor, sanitize_input},
         shaper::{
-            CaretAffinity, FastFont, FastFontSpec, FastShaperTable, TextContent, TextShaper,
-            TextSpan, TextStore, TextStyle, TextWrap, as_glyph_run, compute_box_metrics,
-            resolve_cap_height,
+            CaretAffinity, FastFont, FastFontSpec, FastLineLayout, FastShaperTable, TextContent,
+            TextShaper, TextSpan, TextStore, TextStyle, TextWrap, as_glyph_run,
+            compute_box_metrics, resolve_cap_height,
         },
     },
     theme::{CANVAS_RAW_BLUR_ALPHA, Theme, ThemeConfig, blend_over, wcag_contrast_ratio},
@@ -1820,20 +1820,19 @@ fn fast_shaper_synthetic_ttf_and_fallback_tables() {
         false,
     )
     .expect("min tbl");
+    let plain_lay = FastLineLayout {
+        ls: 0.0,
+        wlim: None,
+        ellipsis_lim: None,
+        aw: None,
+        af: 0.0,
+    };
     assert!(
-        tbl.shape_line(
-            "A~\u{4E00}\u{4E00}\t",
-            &[],
-            Color::WHITE,
-            0.0,
-            None,
-            None,
-            0.0
-        )
-        .is_none()
+        tbl.shape_line("A~\u{4E00}\u{4E00}\t", &[], Color::WHITE, plain_lay)
+            .is_none()
     );
     assert!(
-        tbl.shape_line("\u{4E00}", &[], Color::WHITE, 0.0, None, None, 0.0)
+        tbl.shape_line("\u{4E00}", &[], Color::WHITE, plain_lay)
             .is_none()
     );
 
@@ -1858,16 +1857,8 @@ fn fast_shaper_synthetic_ttf_and_fallback_tables() {
         false,
     )
     .expect("sys");
-    let _ = sys_tbl.shape_line(
-        "é\u{E000}é\u{4E00}\u{4E00}",
-        &[],
-        Color::WHITE,
-        0.0,
-        None,
-        None,
-        0.0,
-    );
-    let _ = sys_tbl.shape_line("\u{4E00}\u{4E00}", &[], Color::WHITE, 0.0, None, None, 0.0);
+    let _ = sys_tbl.shape_line("é\u{E000}é\u{4E00}\u{4E00}", &[], Color::WHITE, plain_lay);
+    let _ = sys_tbl.shape_line("\u{4E00}\u{4E00}", &[], Color::WHITE, plain_lay);
 
     let mut fb_tbl = FastShaperTable::build(
         FastFontSpec {
@@ -1887,8 +1878,8 @@ fn fast_shaper_synthetic_ttf_and_fallback_tables() {
         false,
     )
     .expect("fb_tbl");
-    let _ = fb_tbl.shape_line("é\u{4E00}", &[], Color::WHITE, 0.0, None, None, 0.0);
-    let _ = fb_tbl.shape_line("\u{4E00}", &[], Color::WHITE, 0.0, None, None, 0.0);
+    let _ = fb_tbl.shape_line("é\u{4E00}", &[], Color::WHITE, plain_lay);
+    let _ = fb_tbl.shape_line("\u{4E00}", &[], Color::WHITE, plain_lay);
 }
 
 #[test]
@@ -1988,9 +1979,11 @@ fn text_shaper_cache_eviction_wrapping_and_glyph_atlas_pages() {
     for _ in 0..520 {
         let _ = atlas.alloc_upload(AtlasKind::Mask, 2, 2, 0, 0, &small_px);
     }
-    assert!(atlas.dirty_since(0).is_none());
+    assert!(atlas.dirty_since(0).is_some_and(|s| s.len() >= 520));
     let seq_recent = atlas.current_seq().saturating_sub(1);
-    assert!(atlas.dirty_since(seq_recent).is_some_and(|s| !s.is_empty()));
+    atlas.acknowledge_synced(seq_recent);
+    assert!(atlas.dirty_since(0).is_none());
+    assert!(atlas.dirty_since(seq_recent).is_some_and(|s| s.len() == 1));
     let mask_blk = vec![255u8; 128 * 128];
     let color_blk = vec![255u8; 128 * 128 * 4];
     for i in 0..40u16 {
@@ -3655,4 +3648,573 @@ fn dom_tree_editor_descendants_tracks_reparent_and_remove() {
     assert_eq!(tree.editor_descendants(root), 0);
     tree.adjust_editor_descendants(leaf, -1);
     assert_eq!(tree.editor_descendants(root), 0);
+}
+
+#[test]
+fn text_shaper_color_strip_nowrap_normalize_ellipsis_and_two_gen_cache() {
+    use crate::text::shaper::{TextAlign, TextOverflow};
+
+    let mut shaper = TextShaper::new();
+    let ts_white = TextStyle::default()
+        .with_wrap(TextWrap::NoWrap)
+        .with_align(TextAlign::Start)
+        .with_overflow(TextOverflow::Clip)
+        .with_color(Color::WHITE);
+    let ts_red = ts_white.clone().with_color(Color::hex(0xFF3333));
+
+    let p_none = shaper.shape("BTCUSDT 104250.50", &[], &ts_white, None);
+    let p_wide = shaper.shape("BTCUSDT 104250.50", &[], &ts_red, Some(240.0));
+    assert!(Arc::ptr_eq(&p_none, &p_wide));
+
+    let span_a = [TextSpan {
+        start: 0,
+        end: 3,
+        color: Some(Color::hex(0x33E666)),
+        font_weight: None,
+        font_slant: None,
+        underline: Some(false),
+    }];
+    let span_b = [TextSpan {
+        start: 0,
+        end: 3,
+        color: Some(Color::hex(0xE64D33)),
+        font_weight: None,
+        font_slant: None,
+        underline: Some(false),
+    }];
+    let p_sa = shaper.shape("BTCUSDT", &span_a, &ts_white, None);
+    let p_sb = shaper.shape("BTCUSDT", &span_b, &ts_white, None);
+    assert!(!Arc::ptr_eq(&p_sa, &p_sb));
+
+    let ts_ell_nowrap = TextStyle::default()
+        .with_wrap(TextWrap::NoWrap)
+        .with_overflow(TextOverflow::Ellipsis);
+    let p_fit = shaper.shape("BTC", &[], &ts_ell_nowrap, Some(200.0));
+    assert_eq!(p_fit.lines.len(), 1);
+    let p_trunc = shaper.shape(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+        &[],
+        &ts_ell_nowrap,
+        Some(52.0),
+    );
+    assert_eq!(p_trunc.lines.len(), 1);
+    assert!(p_trunc.width <= 52.5);
+    assert!(!p_trunc.lines[0].runs.is_empty());
+
+    let p_cjk_trunc = shaper.shape(
+        "比特币永续合约行情深度图实时聚合数据展示",
+        &[],
+        &ts_ell_nowrap,
+        Some(72.0),
+    );
+    assert_eq!(p_cjk_trunc.lines.len(), 1);
+    assert!(p_cjk_trunc.width <= 72.5);
+    assert!(!p_cjk_trunc.lines[0].runs.is_empty());
+
+    let ts_ell_cjk_tight = ts_ell_nowrap.clone().with_size(px(14.0));
+    let p_cjk_tiny = shaper.shape("中中中中中", &[], &ts_ell_cjk_tight, Some(12.0));
+    assert_eq!(p_cjk_tiny.lines.len(), 1);
+
+    let ts_ell_wrap_fit = TextStyle::default()
+        .with_wrap(TextWrap::Word)
+        .with_overflow(TextOverflow::Ellipsis);
+    let p_wrap_fit = shaper.shape("short", &[], &ts_ell_wrap_fit, Some(240.0));
+    assert_eq!(p_wrap_fit.lines.len(), 1);
+
+    let ts_ell_parley = TextStyle::default()
+        .with_wrap(TextWrap::Word)
+        .with_overflow(TextOverflow::Ellipsis)
+        .with_max_lines(Some(2))
+        .with_color(Color::WHITE);
+    let long_multi = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
+    let p_parley1 = shaper.shape(long_multi, &[], &ts_ell_parley, Some(72.0));
+    assert_eq!(p_parley1.lines.len(), 2);
+    let ts_ell_parley_blue = ts_ell_parley.clone().with_color(Color::hex(0x4D80FF));
+    let p_parley2 = shaper.shape(
+        "omega sigma tau upsilon phi chi psi alpha beta gamma delta",
+        &[],
+        &ts_ell_parley_blue,
+        Some(72.0),
+    );
+    assert_eq!(p_parley2.lines.len(), 2);
+    let p_parley_span = shaper.shape(long_multi, &span_a, &ts_ell_parley, Some(72.0));
+    assert_eq!(p_parley_span.lines.len(), 2);
+
+    let hot_key = "hot_promoted_key";
+    let first_hot = shaper.shape(hot_key, &[], &ts_white, None);
+    for i in 0..2100u32 {
+        let _ = shaper.shape(&format!("gen1_{i}"), &[], &ts_white, None);
+    }
+    let promoted = shaper.shape(hot_key, &[], &ts_white, None);
+    assert!(Arc::ptr_eq(&first_hot, &promoted));
+    for i in 0..2100u32 {
+        let _ = shaper.shape(&format!("gen2_{i}"), &[], &ts_white, None);
+    }
+    let still_hot = shaper.shape(hot_key, &[], &ts_white, None);
+    assert!(Arc::ptr_eq(&first_hot, &still_hot));
+}
+
+#[test]
+fn glyph_atlas_sync_ack_same_frame_growth_lru_eviction_and_ink_y_bounds() {
+    let mut atlas = GlyphAtlas::new(256, 2);
+    let big_mask = vec![200u8; 180 * 180];
+    let e0 = atlas
+        .alloc_upload(AtlasKind::Mask, 180, 180, 0, 160, &big_mask)
+        .expect("e0");
+    let e1 = atlas
+        .alloc_upload(AtlasKind::Mask, 180, 180, 0, 160, &big_mask)
+        .expect("e1");
+    let e2 = atlas
+        .alloc_upload(AtlasKind::Mask, 180, 180, 0, 160, &big_mask)
+        .expect("e2");
+    assert!(atlas.page_count() >= 3);
+    assert_ne!(e0.page, e2.page);
+    assert_ne!(e1.page, e2.page);
+
+    let _ = atlas
+        .alloc_upload(AtlasKind::Mask, 180, 180, 0, 160, &big_mask)
+        .expect("e3");
+    assert_eq!(atlas.page_count(), 4);
+    let e4 = atlas
+        .alloc_upload(AtlasKind::Mask, 180, 180, 0, 160, &big_mask)
+        .expect("e4 hard cap fallback");
+    assert_eq!(atlas.page_count(), 4);
+    assert_eq!(atlas.ink_y_bounds(e4), (-160, 20));
+
+    atlas.begin_frame(2, 1);
+    let big_color = vec![255u8; 180 * 180 * 4];
+    let ec = atlas
+        .alloc_upload(AtlasKind::Color, 180, 180, 0, 140, &big_color)
+        .expect("ec stale lru eviction");
+    assert_eq!(atlas.ink_y_bounds(ec), (-140, 40));
+
+    let mut striped = vec![0u8; 16 * 16];
+    for row in 4..10 {
+        for col in 0..16 {
+            striped[row * 16 + col] = 240;
+        }
+    }
+    let e_ink = atlas
+        .alloc_upload(AtlasKind::Mask, 16, 16, 0, 12, &striped)
+        .expect("e_ink");
+    assert_eq!(atlas.ink_y_bounds(e_ink), (-8, -2));
+    let blank = vec![0u8; 8 * 8];
+    let e_blank = atlas
+        .alloc_upload(AtlasKind::Mask, 8, 8, 0, 6, &blank)
+        .expect("e_blank");
+    assert_eq!(atlas.ink_y_bounds(e_blank), (-6, 2));
+
+    let cur = atlas.current_seq();
+    atlas.acknowledge_synced(0);
+    atlas.acknowledge_synced(cur);
+    assert!(atlas.dirty_since(cur).is_some_and(|s| s.is_empty()));
+    atlas.acknowledge_synced(cur + 100);
+
+    let tiny = vec![255u8; 2 * 2];
+    let mut overflow_atlas = GlyphAtlas::new(512, 2);
+    for _ in 0..8210 {
+        let _ = overflow_atlas.alloc_upload(AtlasKind::Mask, 2, 2, 0, 2, &tiny);
+    }
+    assert!(overflow_atlas.dirty_since(0).is_none());
+    assert!(
+        overflow_atlas
+            .dirty_since(overflow_atlas.current_seq().saturating_sub(1))
+            .is_some_and(|s| s.len() == 1)
+    );
+}
+
+#[test]
+fn animation_timeline_prune_unbound_dirty_log_and_motion_caret_refresh() {
+    let mut tl = AnimationTimeline::new();
+    let n1 = NodeId::new(1, 1, 0);
+    let n2 = NodeId::new(2, 1, 0);
+    let curve = TransitionCurve::Timed {
+        duration_s: 0.1,
+        easing: Easing::Linear,
+        repeat: RepeatMode::Once,
+    };
+
+    let h_active = tl.start_scalar(Some(n1), PropertyKind::Opacity, 0.5, 1.0, curve, 0.0);
+    tl.set_prune_on_finish(h_active);
+    assert!(tl.has_any_for(n1));
+    let _ = tl.advance(0.15);
+    assert!(!tl.has_any_for(n1));
+
+    let h_done = tl.start_scalar(
+        Some(n1),
+        PropertyKind::TranslateY,
+        0.0,
+        0.0,
+        TransitionCurve::Timed {
+            duration_s: 0.0,
+            easing: Easing::Linear,
+            repeat: RepeatMode::Once,
+        },
+        0.0,
+    );
+    assert!(tl.has_any_for(n1));
+    tl.set_prune_on_finish(h_done);
+    assert!(!tl.has_any_for(n1));
+
+    let h_stale = h_done;
+    tl.set_prune_on_finish(h_stale);
+
+    let h_red = tl.start_scalar(Some(n1), PropertyKind::Opacity, 0.2, 1.0, curve, 0.0);
+    tl.set_prune_on_finish(h_red);
+    let _ = tl.start_scalar(None, PropertyKind::CustomScalar, 0.0, 1.0, curve, 0.0);
+    tl.set_reduce_motion(true);
+    assert!(!tl.has_any_for(n1));
+    tl.set_reduce_motion(false);
+
+    for _ in 0..70 {
+        let _ = tl.start_scalar(
+            None,
+            PropertyKind::CustomScalar,
+            0.0,
+            1.0,
+            TransitionCurve::Timed {
+                duration_s: 0.0,
+                easing: Easing::Linear,
+                repeat: RepeatMode::Once,
+            },
+            0.0,
+        );
+    }
+    let _ = tl.start_scalar(None, PropertyKind::CustomScalar, 0.0, 1.0, curve, 0.0);
+    let _ = tl.advance(0.2);
+
+    let mut mt = MotionTable::new();
+    let _ = mt.bind_node_full(
+        n1,
+        0,
+        Vec2::ZERO,
+        1.0,
+        Default::default(),
+        false,
+        [0.0, 0.0, 50.0, 20.0],
+        Affine2D::IDENTITY,
+        false,
+    );
+    let caret_id = mt.bind_caret_slot(0, [10.0, 4.0, 2.0, 16.0], true);
+    assert!(mt.has_caret_slot());
+    assert_eq!(mt.slots()[caret_id as usize].params[0], 1.0);
+    assert!(!mt.refresh_caret(true).changed);
+    let r_off = mt.refresh_caret(false);
+    assert!(r_off.changed);
+    assert_eq!(mt.slots()[caret_id as usize].params[0], 0.0);
+    assert!(mt.refresh_caret(true).changed);
+
+    mt.mark_synced(tl.revision());
+    let _ = tl.start_color(
+        Some(n1),
+        PropertyKind::Fill,
+        Color::BLACK,
+        Color::WHITE,
+        0.1,
+        Easing::Linear,
+        RepeatMode::Once,
+        0.0,
+    );
+    let _ = tl.advance(0.05);
+    let r_inc = mt.refresh_from_timeline_damage(&tl);
+    assert!(r_inc.changed);
+    tl.compact_dirty_log(tl.revision());
+
+    for i in 0..2100u32 {
+        let _ = tl.set_scalar(n2, PropertyKind::Opacity, (i % 2) as f32);
+    }
+    let _ = mt.refresh_from_timeline_damage(&tl);
+}
+
+#[test]
+fn chart_store_spare_pool_distinct_arc_and_dashed_glow_polyline() {
+    let mut store = ChartStore::default();
+    let cid = NodeId::new(42, 1, 0);
+    let make_content = |offset: f32| {
+        let mut c = ChartContent::new();
+        c.layers.push(ChartLayer::Polyline(
+            PolylineLayer::new(
+                vec![
+                    LogicalPoint::new(px(offset), px(10.0)),
+                    LogicalPoint::new(px(offset + 40.0), px(20.0)),
+                    LogicalPoint::new(px(offset + 80.0), px(15.0)),
+                ],
+                px(2.0),
+                Color::hex(0x33CCFF),
+            )
+            .with_dash(6.0, 4.0)
+            .with_glow(6.0, 0.4),
+        ));
+        c.layers.push(ChartLayer::Bars(vec![
+            BarInstance::hollow_candle(20.0, 8.0, 40.0, 20.0, 10.0, 50.0, 1.5, Color::WHITE),
+            BarInstance::ohlc_bar(36.0, 8.0, 30.0, 25.0, 15.0, 45.0, 1.5, Color::WHITE),
+        ]));
+        c
+    };
+
+    store.set(cid, make_content(0.0));
+    let arc1 = store
+        .get_or_tessellate(cid, LogicalPoint::ZERO, ScaleFactor::ONE)
+        .expect("arc1");
+    let weak1 = Arc::downgrade(&arc1);
+    let ptr1 = Arc::as_ptr(&arc1);
+    drop(arc1);
+
+    store.set(cid, make_content(5.0));
+    let arc2 = store
+        .get_or_tessellate(cid, LogicalPoint::ZERO, ScaleFactor::ONE)
+        .expect("arc2");
+    assert_ne!(ptr1, Arc::as_ptr(&arc2));
+    assert!(weak1.upgrade().is_none());
+    assert!(!arc2.vertices.is_empty());
+    drop(arc2);
+
+    for k in 0..12u32 {
+        let id = NodeId::new(100 + k, 1, 0);
+        store.set(id, make_content(k as f32));
+        let _ = store.get_or_tessellate(id, LogicalPoint::ZERO, ScaleFactor::ONE);
+        store.remove(id);
+    }
+    store.remove(cid);
+}
+
+#[test]
+fn a11y_scroll_affine_nearest_visible_and_large_child_diff() {
+    let mut tree = DomTree::new(WindowId::new(9, 1));
+    let root = tree.root();
+    let texts = TextStore::default();
+    let mut scroll = ScrollStore::new();
+    let focus = crate::interaction::FocusManager::default();
+    let mut proj = A11yProjector::default();
+    proj.set_window_title("scroll-a11y");
+    proj.activate();
+
+    let sc = tree
+        .create_node(
+            root,
+            NodeKind::Box,
+            Rc::new(LayoutStyle::default()),
+            VisualStyle::default_arc(),
+        )
+        .expect("sc");
+    tree.set_geometry(
+        sc,
+        LayoutGeometry {
+            world_rect: LogicalRect::new(px(10.0), px(20.0), px(200.0), px(120.0)),
+            ..Default::default()
+        },
+    );
+    scroll.set_scroll(sc, ScrollAxes::Both);
+    if let Some(st) = scroll.get_mut(sc) {
+        st.content = LogicalSize::new(px(400.0), px(600.0));
+        st.viewport = LogicalSize::new(px(200.0), px(120.0));
+    }
+
+    let mut kids = Vec::new();
+    for i in 0..12usize {
+        let k = tree
+            .create_node(
+                sc,
+                NodeKind::Box,
+                Rc::new(LayoutStyle::default()),
+                VisualStyle::default_arc(),
+            )
+            .expect("kid");
+        tree.set_geometry(
+            k,
+            LayoutGeometry {
+                world_rect: LogicalRect::new(
+                    px(10.0),
+                    px(20.0 + i as f32 * 24.0),
+                    px(180.0),
+                    px(20.0),
+                ),
+                ..Default::default()
+            },
+        );
+        kids.push(k);
+    }
+
+    let first = proj
+        .build_update(&mut tree, &texts, &scroll, &focus)
+        .expect("init");
+    assert!(first.nodes.len() >= 13);
+
+    if let Some(st) = scroll.get_mut(sc) {
+        st.offset = LogicalPoint::new(px(12.0), px(36.0));
+    }
+    tree.mark_dirty(sc, DirtyFlags::A11Y);
+    let upd_scroll = proj
+        .build_update(&mut tree, &texts, &scroll, &focus)
+        .expect("scroll update");
+    assert_eq!(upd_scroll.nodes.len(), 1);
+    let (_, sc_node) = &upd_scroll.nodes[0];
+    let xf = sc_node.transform().expect("scroll transform");
+    assert_eq!(xf.as_coeffs(), [1.0, 0.0, 0.0, 1.0, -12.0, -36.0]);
+
+    for &k in &kids[..4] {
+        let _ = tree.remove_subtree(k);
+    }
+    for _ in 0..4usize {
+        let _ = tree
+            .create_node(
+                sc,
+                NodeKind::Box,
+                Rc::new(LayoutStyle::default()),
+                VisualStyle::default_arc(),
+            )
+            .expect("new kid");
+    }
+    tree.mark_dirty(sc, DirtyFlags::A11Y);
+    let upd_diff = proj
+        .build_update(&mut tree, &texts, &scroll, &focus)
+        .expect("large child diff");
+    assert!(upd_diff.nodes.len() >= 5);
+
+    let hidden_wrap = tree
+        .create_node(
+            sc,
+            NodeKind::Box,
+            Rc::new(LayoutStyle::default().display_none()),
+            VisualStyle::default_arc(),
+        )
+        .expect("hidden_wrap");
+    let leaf = tree
+        .create_node(
+            hidden_wrap,
+            NodeKind::Box,
+            Rc::new(LayoutStyle::default()),
+            VisualStyle::default_arc(),
+        )
+        .expect("leaf");
+    tree.mark_dirty(leaf, DirtyFlags::A11Y);
+    let _ = proj.build_update(&mut tree, &texts, &scroll, &focus);
+}
+
+#[test]
+fn hitbox_list_affine_sync_remap_and_dom_tree_remove_children_except() {
+    let mut hb = HitboxList::default();
+    let mut mt = MotionTable::new();
+    let n_clip = NodeId::new(1, 1, 0);
+    let n_a = NodeId::new(2, 1, 0);
+    let n_b = NodeId::new(3, 1, 0);
+    let (_, clip_mid, _) = mt.bind_node_full(
+        n_clip,
+        0,
+        Vec2::ZERO,
+        1.0,
+        Default::default(),
+        true,
+        [0.0, 0.0, 100.0, 100.0],
+        Affine2D::translate(5.0, 0.0),
+        false,
+    );
+    let (a_mid, _, _) = mt.bind_node_full(
+        n_a,
+        0,
+        Vec2::ZERO,
+        1.0,
+        Default::default(),
+        true,
+        [0.0, 0.0, 40.0, 20.0],
+        Affine2D::translate(10.0, 0.0),
+        false,
+    );
+    let c_id = hb.push_clip_with_motion(
+        u32::MAX,
+        LogicalRect::new(px(0.0), px(0.0), px(100.0), px(100.0)),
+        crate::math::CornerRadii::ZERO,
+        Affine2D::IDENTITY,
+        clip_mid,
+        true,
+    );
+    let r_b = LogicalRect::new(px(0.0), px(0.0), px(20.0), px(20.0));
+    hb.push_with_motion(
+        Hitbox {
+            node: n_b,
+            local_rect: r_b,
+            base_local_rect: r_b,
+            has_rect_override: false,
+            world_aabb: r_b,
+            world_transform: Affine2D::IDENTITY,
+            corner_radii: crate::math::CornerRadii::ZERO,
+            clip_id: c_id,
+            motion_id: 0,
+            pointer_events: true,
+            enabled: true,
+            cursor: Cursor::Default,
+        },
+        false,
+    );
+    let r_a = LogicalRect::new(px(0.0), px(0.0), px(40.0), px(20.0));
+    hb.push_with_motion(
+        Hitbox {
+            node: n_a,
+            local_rect: r_a,
+            base_local_rect: r_a,
+            has_rect_override: false,
+            world_aabb: r_a,
+            world_transform: Affine2D::IDENTITY,
+            corner_radii: crate::math::CornerRadii::ZERO,
+            clip_id: c_id,
+            motion_id: a_mid,
+            pointer_events: true,
+            enabled: true,
+            cursor: Cursor::Pointer,
+        },
+        true,
+    );
+    hb.sync_motion(&mt, 1.0);
+    assert_eq!(
+        hb.hit_test(LogicalPoint::new(px(20.0), px(10.0)))
+            .map(|h| h.node),
+        Some(n_a)
+    );
+    hb.remove_matching(|n| n == n_b);
+    hb.sync_motion(&mt, 1.0);
+    assert_eq!(
+        hb.hit_test(LogicalPoint::new(px(20.0), px(10.0)))
+            .map(|h| h.node),
+        Some(n_a)
+    );
+
+    let mut tree = DomTree::new(WindowId::new(10, 1));
+    let root = tree.root();
+    let keep = tree
+        .create_node(
+            root,
+            NodeKind::Box,
+            Rc::new(LayoutStyle::default()),
+            VisualStyle::default_arc(),
+        )
+        .expect("keep");
+    let c1 = tree
+        .create_node(
+            root,
+            NodeKind::Box,
+            Rc::new(LayoutStyle::default()),
+            VisualStyle::default_arc(),
+        )
+        .expect("c1");
+    let c1_child = tree
+        .create_node(
+            c1,
+            NodeKind::Box,
+            Rc::new(LayoutStyle::default()),
+            VisualStyle::default_arc(),
+        )
+        .expect("c1_child");
+    let removed = tree
+        .remove_children_except(root, Some(keep))
+        .expect("remove except keep");
+    assert_eq!(removed.len(), 2);
+    assert!(!tree.is_alive(c1));
+    assert!(!tree.is_alive(c1_child));
+    assert!(tree.is_alive(keep));
+    assert!(
+        tree.remove_children_except(root, Some(keep))
+            .expect("empty except keep")
+            .is_empty()
+    );
+    assert!(tree.remove_children_except(c1, None).is_err());
 }

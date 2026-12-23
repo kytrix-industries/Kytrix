@@ -332,6 +332,7 @@ struct TrackEntry {
     current: AnimationValue,
     velocity: f64,
     finished: bool,
+    prune_on_finish: bool,
     state: TrackState,
 }
 
@@ -400,18 +401,125 @@ impl NodeMotionSnapshot {
     }
 }
 
-#[derive(Default)]
+const MAX_DIRTY_LOG_LEN: usize = 2048;
+const MAX_FINISHED_UNBOUND: usize = 64;
+
 pub struct AnimationTimeline {
     tracks: GenSlab<TrackEntry>,
     active_running: Vec<u32>,
+    finished_unbound: Vec<AnimationHandle>,
     node_bindings: AHashMap<NodeId, SmallVec<[(PropertyKind, AnimationHandle); 4]>>,
+    dirty_log: Vec<(u64, NodeId)>,
+    revision: u64,
+    min_log_rev: u64,
     now_s: f64,
     reduce_motion: bool,
+}
+
+impl Default for AnimationTimeline {
+    fn default() -> Self {
+        Self {
+            tracks: GenSlab::default(),
+            active_running: Vec::new(),
+            finished_unbound: Vec::new(),
+            node_bindings: AHashMap::new(),
+            dirty_log: Vec::new(),
+            revision: 1,
+            min_log_rev: 1,
+            now_s: 0.0,
+            reduce_motion: false,
+        }
+    }
 }
 
 impl AnimationTimeline {
     pub fn new() -> Self {
         Self::default()
+    }
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub(crate) fn dirty_nodes_since(&self, after_rev: u64) -> Option<&[(u64, NodeId)]> {
+        if after_rev < self.min_log_rev {
+            return None;
+        }
+        let pos = self.dirty_log.partition_point(|&(r, _)| r <= after_rev);
+        Some(&self.dirty_log[pos..])
+    }
+    pub(crate) fn compact_dirty_log(&mut self, synced_rev: u64) {
+        if self.dirty_log.len() <= 64 {
+            return;
+        }
+        let clamped = synced_rev.min(self.revision);
+        let drop_cnt = self.dirty_log.partition_point(|&(r, _)| r <= clamped);
+        if drop_cnt > 0 {
+            self.dirty_log.drain(..drop_cnt);
+            self.min_log_rev = self.min_log_rev.max(clamped);
+        }
+    }
+    fn record_node_dirty(&mut self, node: NodeId) {
+        self.revision = self.revision.wrapping_add(1).max(1);
+        if self.dirty_log.len() >= MAX_DIRTY_LOG_LEN {
+            self.dirty_log.clear();
+            self.min_log_rev = self.revision;
+        }
+        self.dirty_log.push((self.revision, node));
+    }
+    fn remove_binding(&mut self, node: NodeId, prop: PropertyKind, h: AnimationHandle) {
+        if self.node_bindings.get_mut(&node).is_some_and(|l| {
+            if let Some(p) = l.iter().position(|&(pr, x)| pr == prop && x == h) {
+                l.swap_remove(p);
+            }
+            l.is_empty()
+        }) {
+            self.node_bindings.remove(&node);
+        }
+    }
+    pub(crate) fn set_prune_on_finish(&mut self, h: AnimationHandle) {
+        let Some(e) = self.tracks.get_mut(h.index, h.generation) else {
+            return;
+        };
+        if e.finished {
+            let node = e.node;
+            let prop = e.property;
+            self.tracks.remove(h.index, h.generation);
+            if let Some(n) = node {
+                self.remove_binding(n, prop, h);
+                self.record_node_dirty(n);
+            }
+        } else {
+            e.prune_on_finish = true;
+        }
+    }
+    pub(crate) fn collect_dirty_or_active_nodes(
+        &self,
+        since_rev: u64,
+        out: &mut SmallVec<[NodeId; 16]>,
+        f: impl Fn(NodeId) -> bool,
+    ) {
+        out.clear();
+        if let Some(dirty) = self.dirty_nodes_since(since_rev) {
+            for &idx in &self.active_running {
+                if let Some((_, e)) = self.tracks.get_by_index(idx)
+                    && let Some(n) = e.node
+                    && !out.contains(&n)
+                    && f(n)
+                {
+                    out.push(n);
+                }
+            }
+            for &(_, n) in dirty {
+                if self.node_bindings.contains_key(&n) && !out.contains(&n) && f(n) {
+                    out.push(n);
+                }
+            }
+        } else {
+            for &n in self.node_bindings.keys() {
+                if f(n) {
+                    out.push(n);
+                }
+            }
+        }
     }
     pub fn now_s(&self) -> f64 {
         self.now_s
@@ -525,6 +633,8 @@ impl AnimationTimeline {
             {
                 self.active_running.swap_remove(pos);
             }
+            e.prune_on_finish = false;
+            self.record_node_dirty(node);
             return true;
         }
         let state = TrackState::Timed(
@@ -541,10 +651,12 @@ impl AnimationTimeline {
             current: AnimationValue::Scalar(v),
             velocity: 0.0,
             finished: true,
+            prune_on_finish: false,
             state,
         });
         let h = AnimationHandle { index, generation };
         self.node_bindings.entry(node).or_default().push((prop, h));
+        self.record_node_dirty(node);
         true
     }
     pub fn set_rect(&mut self, node: NodeId, rect: [f32; 4]) -> bool {
@@ -577,6 +689,7 @@ impl AnimationTimeline {
                 e.current = AnimationValue::Scalar(v);
                 e.velocity = 0.0;
                 e.finished = true;
+                e.prune_on_finish = false;
                 e.state = state;
                 if was_running
                     && let Some(pos) = self.active_running.iter().position(|&i| i == h.index)
@@ -593,11 +706,15 @@ impl AnimationTimeline {
                     current: AnimationValue::Scalar(v),
                     velocity: 0.0,
                     finished: true,
+                    prune_on_finish: false,
                     state,
                 });
                 list.push((prop, AnimationHandle { index, generation }));
                 changed = true;
             }
+        }
+        if changed {
+            self.record_node_dirty(node);
         }
         changed
     }
@@ -618,18 +735,41 @@ impl AnimationTimeline {
     pub fn has_active_for(&self, n: NodeId) -> bool {
         self.node_motion_state(n).is_some_and(|(_, a)| a)
     }
-    pub fn any_animated_node(&self, f: impl Fn(NodeId) -> bool) -> bool {
-        self.node_bindings.keys().any(|&n| f(n))
-    }
     pub fn set_reduce_motion(&mut self, en: bool) {
         if self.reduce_motion == en {
             return;
         }
         self.reduce_motion = en;
         if en {
-            for idx in self.active_running.drain(..) {
-                let e = self.tracks.active_mut(idx);
-                (e.current, e.velocity, e.finished) = (target_of(e.state), 0.0, true);
+            let running = std::mem::take(&mut self.active_running);
+            let mut to_remove: SmallVec<[(AnimationHandle, Option<NodeId>, PropertyKind); 8]> =
+                SmallVec::new();
+            let mut dirty_nodes: SmallVec<[NodeId; 8]> = SmallVec::new();
+            for idx in running {
+                let (generation, e) = self.tracks.get_by_index(idx).expect("active running track");
+                let h = AnimationHandle {
+                    index: idx,
+                    generation,
+                };
+                let (node, prop, prune) = (e.node, e.property, e.prune_on_finish);
+                let e_mut = self.tracks.active_mut(idx);
+                (e_mut.current, e_mut.velocity, e_mut.finished) =
+                    (target_of(e_mut.state), 0.0, true);
+                if node.is_none() || prune {
+                    to_remove.push((h, node, prop));
+                }
+                if let Some(n) = node {
+                    dirty_nodes.push(n);
+                }
+            }
+            for (h, node, prop) in to_remove {
+                self.tracks.remove(h.index, h.generation);
+                if let Some(n) = node {
+                    self.remove_binding(n, prop, h);
+                }
+            }
+            for n in dirty_nodes {
+                self.record_node_dirty(n);
             }
         }
     }
@@ -694,11 +834,15 @@ impl AnimationTimeline {
             current: cur,
             velocity: 0.0,
             finished: done,
+            prune_on_finish: false,
             state,
         });
         let h = AnimationHandle { index, generation };
         if let Some(n) = node {
             self.node_bindings.entry(n).or_default().push((prop, h));
+            self.record_node_dirty(n);
+        } else if done {
+            self.push_finished_unbound(h);
         }
         if !done {
             self.active_running.push(index);
@@ -735,6 +879,15 @@ impl AnimationTimeline {
         Some(snap)
     }
 
+    fn push_finished_unbound(&mut self, h: AnimationHandle) {
+        if self.finished_unbound.len() >= MAX_FINISHED_UNBOUND {
+            for old in self.finished_unbound.drain(..MAX_FINISHED_UNBOUND / 2) {
+                self.tracks.remove(old.index, old.generation);
+            }
+        }
+        self.finished_unbound.push(h);
+    }
+
     fn register(
         &mut self,
         node: Option<NodeId>,
@@ -759,11 +912,15 @@ impl AnimationTimeline {
             current: if done { target_of(state) } else { from },
             velocity: if done { 0.0 } else { vel },
             finished: done,
+            prune_on_finish: false,
             state,
         });
         let h = AnimationHandle { index, generation };
         if let Some(n) = node {
             self.node_bindings.entry(n).or_default().push((prop, h));
+            self.record_node_dirty(n);
+        } else if done {
+            self.push_finished_unbound(h);
         }
         if !done {
             self.active_running.push(index);
@@ -775,17 +932,9 @@ impl AnimationTimeline {
         let Some(e) = self.tracks.remove(h.index, h.generation) else {
             return;
         };
-        if let Some(n) = e.node
-            && self.node_bindings.get_mut(&n).is_some_and(|l| {
-                let p = l
-                    .iter()
-                    .position(|&(pr, x)| pr == e.property && x == h)
-                    .expect("bound track");
-                l.swap_remove(p);
-                l.is_empty()
-            })
-        {
-            self.node_bindings.remove(&n);
+        if let Some(n) = e.node {
+            self.remove_binding(n, e.property, h);
+            self.record_node_dirty(n);
         }
         if !e.finished
             && let Some(p) = self.active_running.iter().position(|&i| i == h.index)
@@ -797,6 +946,7 @@ impl AnimationTimeline {
     pub fn cancel_node(&mut self, node: NodeId) {
         if let Some(list) = self.node_bindings.remove(&node) {
             list.into_iter().for_each(|(_, h)| self.cancel(h));
+            self.record_node_dirty(node);
         }
     }
 
@@ -811,10 +961,22 @@ impl AnimationTimeline {
         if !now_s.is_finite() {
             return 0;
         }
+        if !self.finished_unbound.is_empty() {
+            let stale = std::mem::take(&mut self.finished_unbound);
+            for h in stale {
+                self.tracks.remove(h.index, h.generation);
+            }
+        }
         self.now_s = now_s.max(self.now_s);
         let (mut updated, mut i) = (0usize, 0usize);
         while i < self.active_running.len() {
-            let e = self.tracks.active_mut(self.active_running[i]);
+            let idx = self.active_running[i];
+            let generation = self
+                .tracks
+                .get_by_index(idx)
+                .expect("active running track")
+                .0;
+            let e = self.tracks.active_mut(idx);
             let elapsed = self.now_s - e.start_s - e.delay_s;
             if elapsed < 0.0 {
                 i += 1;
@@ -854,10 +1016,24 @@ impl AnimationTimeline {
                     );
                 }
             }
-            if e.finished {
+            let (node, prop, finished, prune) = (e.node, e.property, e.finished, e.prune_on_finish);
+            if finished {
                 self.active_running.swap_remove(i);
+                if node.is_none() || prune {
+                    let h = AnimationHandle {
+                        index: idx,
+                        generation,
+                    };
+                    self.tracks.remove(idx, generation);
+                    if let Some(n) = node {
+                        self.remove_binding(n, prop, h);
+                    }
+                }
             } else {
                 i += 1;
+            }
+            if let Some(n) = node {
+                self.record_node_dirty(n);
             }
             updated += 1;
         }
@@ -1067,6 +1243,7 @@ enum SlotRole {
     Inherit,
     LayerOwn,
     LayerInherit,
+    Caret,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1106,13 +1283,23 @@ pub struct MotionRefresh {
     pub damage: Option<[f32; 4]>,
 }
 
+const NO_CHILD: u32 = u32::MAX;
+
 #[derive(Clone, Debug)]
 pub struct MotionTable {
     slots: Vec<GpuMotionSlot>,
     meta: Vec<SlotMeta>,
     affine_animated: Vec<bool>,
     affine_group: Vec<u32>,
+    first_child: Vec<u32>,
+    next_sibling: Vec<u32>,
+    visit_gen: Vec<u32>,
+    visit_clock: u32,
+    scratch_slots: Vec<u32>,
     node_slots: AHashMap<NodeId, (u32, u32, u32)>,
+    caret_slot: Option<u32>,
+    caret_visible: bool,
+    synced_rev: u64,
     generation: u64,
 }
 
@@ -1129,7 +1316,15 @@ impl MotionTable {
             meta: vec![SlotMeta::ROOT],
             affine_animated: vec![false],
             affine_group: vec![0],
+            first_child: vec![NO_CHILD],
+            next_sibling: vec![NO_CHILD],
+            visit_gen: vec![0],
+            visit_clock: 0,
+            scratch_slots: Vec::new(),
             node_slots: AHashMap::new(),
+            caret_slot: None,
+            caret_visible: true,
+            synced_rev: 0,
             generation: 1,
         }
     }
@@ -1139,11 +1334,94 @@ impl MotionTable {
         self.meta.truncate(1);
         self.affine_animated.truncate(1);
         self.affine_group.truncate(1);
+        self.first_child.truncate(1);
+        self.next_sibling.truncate(1);
+        self.visit_gen.truncate(1);
         self.slots[0] = GpuMotionSlot::IDENTITY;
         self.affine_animated[0] = false;
         self.affine_group[0] = 0;
+        self.first_child[0] = NO_CHILD;
+        self.next_sibling[0] = NO_CHILD;
+        self.visit_gen[0] = 0;
         self.node_slots.clear();
+        self.caret_slot = None;
+        self.caret_visible = true;
+        self.synced_rev = 0;
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn link_child(&mut self, parent: u32, child: u32) {
+        let p = parent as usize;
+        let c = child as usize;
+        self.next_sibling[c] = self.first_child[p];
+        self.first_child[p] = child;
+    }
+
+    pub(crate) fn synced_rev(&self) -> u64 {
+        self.synced_rev
+    }
+
+    pub(crate) fn mark_synced(&mut self, rev: u64) {
+        self.synced_rev = rev;
+    }
+
+    pub(crate) fn has_caret_slot(&self) -> bool {
+        self.caret_slot.is_some()
+    }
+
+    pub(crate) fn bind_caret_slot(
+        &mut self,
+        parent_slot: u32,
+        base_rect: [f32; 4],
+        visible: bool,
+    ) -> u32 {
+        let vp = if (parent_slot as usize) < self.slots.len() {
+            parent_slot
+        } else {
+            0
+        };
+        let eff_affine = self.meta[vp as usize].affine_animated;
+        let grp = self.affine_group[vp as usize];
+        let mut slot = self.slots[vp as usize].without_paint_overrides();
+        if !visible {
+            slot.params[0] = 0.0;
+        }
+        let id = self.slots.len() as u32;
+        self.slots.push(slot);
+        self.meta.push(SlotMeta {
+            node: None,
+            parent_slot: vp,
+            pivot: Vec2::ZERO,
+            dpr: 1.0,
+            role: SlotRole::Caret,
+            affine_animated: eff_affine,
+            base_rect,
+            static_tf: Affine2D::IDENTITY,
+            outset: [2.0; 4],
+            extra_rect: None,
+        });
+        self.affine_animated.push(eff_affine);
+        self.affine_group.push(grp);
+        self.first_child.push(NO_CHILD);
+        self.next_sibling.push(NO_CHILD);
+        self.visit_gen.push(0);
+        self.link_child(vp, id);
+        self.caret_slot = Some(id);
+        self.caret_visible = visible;
+        self.generation = self.generation.wrapping_add(1);
+        id
+    }
+
+    pub(crate) fn refresh_caret(&mut self, visible: bool) -> MotionRefresh {
+        self.caret_visible = visible;
+        let Some(idx) = self.caret_slot else {
+            return MotionRefresh::default();
+        };
+        let mut out = MotionRefresh::default();
+        if self.update_single_slot(idx as usize, None, &mut out) {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        out
     }
 
     pub fn remove_node(&mut self, node: NodeId) {
@@ -1240,8 +1518,8 @@ impl MotionTable {
             extra_rect: None,
         };
         if is_layer {
-            let (o, i, l) = match self.node_slots.get(&node).copied() {
-                Some((o, i, l)) if l != 0 && vp < l => (o, i, l),
+            let (o, i, l, alloc) = match self.node_slots.get(&node).copied() {
+                Some((o, i, l)) if l != 0 && vp < l => (o, i, l, false),
                 _ => {
                     let l = self.slots.len() as u32;
                     let o = l + 1;
@@ -1251,10 +1529,21 @@ impl MotionTable {
                     self.affine_animated
                         .extend_from_slice(&[eff_affine, eff_affine, eff_affine]);
                     self.affine_group.extend_from_slice(&[0, 0, 0]);
+                    self.first_child
+                        .extend_from_slice(&[NO_CHILD, NO_CHILD, NO_CHILD]);
+                    self.next_sibling
+                        .extend_from_slice(&[NO_CHILD, NO_CHILD, NO_CHILD]);
+                    self.visit_gen.extend_from_slice(&[0, 0, 0]);
+                    self.link_child(vp, l);
+                    self.link_child(l, o);
+                    self.link_child(l, i);
                     self.node_slots.insert(node, (o, i, l));
-                    (o, i, l)
+                    (o, i, l, true)
                 }
             };
+            if !alloc && self.meta[l as usize].parent_slot != vp {
+                self.link_child(vp, l);
+            }
             let grp = if own_affine {
                 l
             } else {
@@ -1313,8 +1602,8 @@ impl MotionTable {
             self.generation = self.generation.wrapping_add(1);
             return (o, i, l);
         }
-        let (o, i) = match self.node_slots.get(&node).copied() {
-            Some((o, i, 0)) if vp < o => (o, i),
+        let (o, i, alloc) = match self.node_slots.get(&node).copied() {
+            Some((o, i, 0)) if vp < o => (o, i, false),
             _ => {
                 let o = self.slots.len() as u32;
                 self.slots.extend_from_slice(&[comp, comp]);
@@ -1322,10 +1611,18 @@ impl MotionTable {
                 self.affine_animated
                     .extend_from_slice(&[eff_affine, eff_affine]);
                 self.affine_group.extend_from_slice(&[0, 0]);
+                self.first_child.extend_from_slice(&[NO_CHILD, NO_CHILD]);
+                self.next_sibling.extend_from_slice(&[NO_CHILD, NO_CHILD]);
+                self.visit_gen.extend_from_slice(&[0, 0]);
+                self.link_child(vp, o);
+                self.link_child(o, o + 1);
                 self.node_slots.insert(node, (o, o + 1, 0));
-                (o, o + 1)
+                (o, o + 1, true)
             }
         };
+        if !alloc && self.meta[o as usize].parent_slot != vp {
+            self.link_child(vp, o);
+        }
         let grp = if own_affine {
             o
         } else {
@@ -1411,7 +1708,7 @@ impl MotionTable {
             return 0;
         };
         match m.role {
-            SlotRole::Own => id,
+            SlotRole::Own | SlotRole::Caret => id,
             SlotRole::Inherit | SlotRole::LayerOwn | SlotRole::LayerInherit => {
                 let p = m.parent_slot;
                 if self
@@ -1592,74 +1889,134 @@ impl MotionTable {
         }
     }
 
+    fn update_single_slot(
+        &mut self,
+        idx: usize,
+        tl: Option<&AnimationTimeline>,
+        out: &mut MotionRefresh,
+    ) -> bool {
+        let m = self.meta[idx];
+        let vp = m.parent_slot;
+        let next = match m.role {
+            SlotRole::Own => {
+                let Some(n) = m.node else {
+                    return false;
+                };
+                let tl = tl.expect("timeline for own slot");
+                self.compose_local(vp, tl.node_motion(n), m.pivot, m.dpr, m.static_tf)
+            }
+            SlotRole::Inherit => self.slots[vp as usize].without_paint_overrides(),
+            SlotRole::LayerOwn => self.slots[vp as usize].without_opacity(),
+            SlotRole::LayerInherit => self.slots[vp as usize].without_opacity_and_overrides(),
+            SlotRole::Caret => {
+                let mut slot = self.slots[vp as usize].without_paint_overrides();
+                if !self.caret_visible {
+                    slot.params[0] = 0.0;
+                }
+                slot
+            }
+        };
+        if self.slots[idx] == next {
+            return false;
+        }
+        let aff_diff = self.slots[idx].affine_row0[..3] != next.affine_row0[..3]
+            || self.slots[idx].affine_row1[..3] != next.affine_row1[..3];
+        out.affine_changed |= aff_diff;
+        out.hitbox_changed |= aff_diff
+            || self.slots[idx].rect_override != next.rect_override
+            || self.slots[idx].has_rect_override() != next.has_rect_override();
+        if matches!(m.role, SlotRole::Own | SlotRole::Caret) {
+            let old_base = if self.slots[idx].has_rect_override() {
+                self.slots[idx].rect_override
+            } else {
+                m.base_rect
+            };
+            let new_base = if next.has_rect_override() {
+                next.rect_override
+            } else {
+                m.base_rect
+            };
+            let old_local = union_phys_rect(m.extra_rect, outset_rect_raw(old_base, m.outset))
+                .unwrap_or([0.0; 4]);
+            let new_local = union_phys_rect(m.extra_rect, outset_rect_raw(new_base, m.outset))
+                .unwrap_or([0.0; 4]);
+            let old_r = outset_rect_raw(
+                transform_phys_rect(old_local, slot_affine(self.slots[idx])),
+                [2.0; 4],
+            );
+            let new_r =
+                outset_rect_raw(transform_phys_rect(new_local, slot_affine(next)), [2.0; 4]);
+            out.damage = union_phys_rect(union_phys_rect(out.damage, old_r), new_r);
+        }
+        self.slots[idx] = next;
+        out.changed = true;
+        true
+    }
+
     pub fn refresh_from_timeline(&mut self, tl: &AnimationTimeline) -> bool {
         self.refresh_from_timeline_damage(tl).changed
     }
 
     pub fn refresh_from_timeline_damage(&mut self, tl: &AnimationTimeline) -> MotionRefresh {
-        let mut chg = false;
-        let mut affine_chg = false;
-        let mut hitbox_chg = false;
-        let mut dmg: Option<[f32; 4]> = None;
-        for idx in 1..self.slots.len() {
-            let m = self.meta[idx];
-            let vp = m.parent_slot;
-            let next = match m.role {
-                SlotRole::Own => {
-                    let n = m.node.expect("own slot node");
-                    self.compose_local(vp, tl.node_motion(n), m.pivot, m.dpr, m.static_tf)
-                }
-                SlotRole::Inherit => self.slots[vp as usize].without_paint_overrides(),
-                SlotRole::LayerOwn => self.slots[vp as usize].without_opacity(),
-                SlotRole::LayerInherit => self.slots[vp as usize].without_opacity_and_overrides(),
-            };
-            if self.slots[idx] != next {
-                let aff_diff = self.slots[idx].affine_row0[..3] != next.affine_row0[..3]
-                    || self.slots[idx].affine_row1[..3] != next.affine_row1[..3];
-                affine_chg |= aff_diff;
-                hitbox_chg |= aff_diff
-                    || self.slots[idx].rect_override != next.rect_override
-                    || self.slots[idx].has_rect_override() != next.has_rect_override();
-                if m.role == SlotRole::Own {
-                    let old_base = if self.slots[idx].has_rect_override() {
-                        self.slots[idx].rect_override
-                    } else {
-                        m.base_rect
-                    };
-                    let new_base = if next.has_rect_override() {
-                        next.rect_override
-                    } else {
-                        m.base_rect
-                    };
-                    let old_local =
-                        union_phys_rect(m.extra_rect, outset_rect_raw(old_base, m.outset))
-                            .unwrap_or([0.0; 4]);
-                    let new_local =
-                        union_phys_rect(m.extra_rect, outset_rect_raw(new_base, m.outset))
-                            .unwrap_or([0.0; 4]);
-                    let old_r = outset_rect_raw(
-                        transform_phys_rect(old_local, slot_affine(self.slots[idx])),
-                        [2.0; 4],
-                    );
-                    let new_r = outset_rect_raw(
-                        transform_phys_rect(new_local, slot_affine(next)),
-                        [2.0; 4],
-                    );
-                    dmg = union_phys_rect(union_phys_rect(dmg, old_r), new_r);
-                }
-                self.slots[idx] = next;
-                chg = true;
+        let mut out = MotionRefresh::default();
+        let tl_rev = tl.revision();
+        if self.synced_rev != 0
+            && let Some(dirty) = tl.dirty_nodes_since(self.synced_rev)
+        {
+            if dirty.is_empty() {
+                self.synced_rev = tl_rev;
+                return out;
             }
+            self.visit_clock = self.visit_clock.wrapping_add(1);
+            if self.visit_clock == 0 {
+                self.visit_gen.fill(0);
+                self.visit_clock = 1;
+            }
+            let stamp = self.visit_clock;
+            self.scratch_slots.clear();
+            for &(_, node) in dirty {
+                if let Some(&(o, _, l)) = self.node_slots.get(&node) {
+                    let root_slot = if l != 0 { l } else { o };
+                    if self.visit_gen[root_slot as usize] != stamp {
+                        self.visit_gen[root_slot as usize] = stamp;
+                        self.scratch_slots.push(root_slot);
+                    }
+                }
+            }
+            let mut cursor = 0usize;
+            while cursor < self.scratch_slots.len() {
+                let s = self.scratch_slots[cursor];
+                cursor += 1;
+                let mut ch = self.first_child[s as usize];
+                while ch != NO_CHILD {
+                    if self.visit_gen[ch as usize] != stamp {
+                        self.visit_gen[ch as usize] = stamp;
+                        self.scratch_slots.push(ch);
+                    }
+                    ch = self.next_sibling[ch as usize];
+                }
+            }
+            self.scratch_slots.sort_unstable();
+            let mut slots = std::mem::take(&mut self.scratch_slots);
+            for &s in &slots {
+                self.update_single_slot(s as usize, Some(tl), &mut out);
+            }
+            slots.clear();
+            self.scratch_slots = slots;
+            self.synced_rev = tl_rev;
+            if out.changed {
+                self.generation = self.generation.wrapping_add(1);
+            }
+            return out;
         }
-        if chg {
+        for idx in 1..self.slots.len() {
+            self.update_single_slot(idx, Some(tl), &mut out);
+        }
+        self.synced_rev = tl_rev;
+        if out.changed {
             self.generation = self.generation.wrapping_add(1);
         }
-        MotionRefresh {
-            changed: chg,
-            affine_changed: affine_chg,
-            hitbox_changed: hitbox_chg,
-            damage: dmg,
-        }
+        out
     }
 
     pub fn slots(&self) -> &[GpuMotionSlot] {

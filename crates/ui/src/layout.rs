@@ -311,6 +311,7 @@ fn is_boundary(tree: &DomTree, scroll: &ScrollStore, s: &LayoutSlot, n: NodeId) 
 pub struct LayoutStore {
     slots: Vec<LayoutSlot>,
     scratch: Vec<NodeId>,
+    changed_nodes: Vec<(NodeId, [f32; 4])>,
     last_viewport: LogicalSize,
     last_scale: ScaleFactor,
     epoch: u64,
@@ -327,10 +328,17 @@ impl LayoutStore {
         Self {
             slots: Vec::with_capacity(256),
             scratch: Vec::with_capacity(64),
+            changed_nodes: Vec::with_capacity(32),
             last_viewport: LogicalSize::ZERO,
             last_scale: ScaleFactor::ONE,
             epoch: 0,
         }
+    }
+    pub(crate) fn take_changed_nodes(&mut self) -> Vec<(NodeId, [f32; 4])> {
+        std::mem::take(&mut self.changed_nodes)
+    }
+    pub(crate) fn clear_changed_nodes(&mut self) {
+        self.changed_nodes.clear();
     }
     pub fn remove_node(&mut self, node: NodeId) {
         if let Some(s) = self.slots.get_mut(node.index() as usize) {
@@ -348,10 +356,13 @@ impl LayoutStore {
         if let Some(s) = self.slots.get_mut(node.index() as usize) {
             s.taffy_layout.location = taffy::Point { x, y };
             if (dpr - 1.0).abs() > 1e-4 {
-                let st = tree.layout_style(node).expect("live layout node");
-                s.scaled_style = scale_taffy_style(&st.taffy, dpr);
-                s.scaled_style_version = tree.layout_style_version(node);
-                s.scaled_dpr = dpr;
+                let ver = tree.layout_style_version(node);
+                if s.scaled_style_version != ver || (s.scaled_dpr - dpr).abs() > 1e-4 {
+                    let st = tree.layout_style(node).expect("live layout node");
+                    s.scaled_style = scale_taffy_style(&st.taffy, dpr);
+                    s.scaled_style_version = ver;
+                    s.scaled_dpr = dpr;
+                }
             }
         }
     }
@@ -535,16 +546,22 @@ impl LayoutStore {
         }
         let (cache_hits, cache_misses) = (ad.hits, ad.misses);
         let seeds: Vec<_> = if use_root {
-            vec![(root_id, [0.0; 2], [0.0; 4], false, false)]
+            vec![(root_id, [0.0; 2], [0.0; 4], [0.0; 2], false, false)]
         } else {
             sub_roots
                 .iter()
                 .map(|&b| {
                     let s = &self.slots[b.index() as usize];
+                    let anc_sc = std::iter::successors(tree.parent(b), |&n| tree.parent(n))
+                        .filter_map(|anc| scroll.get(anc))
+                        .fold([0.0f32; 2], |acc, st| {
+                            [acc[0] + st.offset.x.0, acc[1] + st.offset.y.0]
+                        });
                     (
                         b,
                         s.last_p_unr,
                         s.last_p_snap,
+                        anc_sc,
                         s.last_hidden,
                         s.last_overflow_hidden,
                     )
@@ -563,12 +580,12 @@ impl LayoutStore {
         &mut self,
         tree: &mut DomTree,
         scroll: &mut ScrollStore,
-        seeds: &[(NodeId, [f32; 2], [f32; 4], bool, bool)],
+        seeds: &[(NodeId, [f32; 2], [f32; 4], [f32; 2], bool, bool)],
         dpr: f32,
         full: bool,
     ) -> usize {
         let (mut updated, mut stack) = (0usize, seeds.to_vec());
-        while let Some((node, p_unr, p_snap, anc_hidden, anc_ov_hidden)) = stack.pop() {
+        while let Some((node, p_unr, p_snap, anc_scroll, anc_hidden, anc_ov_hidden)) = stack.pop() {
             let idx = node.index() as usize;
             let s = &mut self.slots[idx];
             if !full
@@ -580,6 +597,8 @@ impl LayoutStore {
             {
                 continue;
             }
+            let prev_hidden = s.last_hidden;
+            let prev_ov_hidden = s.last_overflow_hidden;
             (
                 s.last_p_unr,
                 s.last_p_snap,
@@ -637,13 +656,28 @@ impl LayoutStore {
                 ),
                 overflow_hidden: anc_ov_hidden,
             };
-            updated += usize::from(geom != prev_geom.unwrap_or_default());
+            let geom_changed = geom != prev_geom.unwrap_or_default();
+            updated += usize::from(geom_changed);
+            let vis_changed = prev_hidden != hidden || prev_ov_hidden != anc_ov_hidden;
+            if geom_changed || vis_changed {
+                let sx = (anc_scroll[0] * dpr).round();
+                let sy = (anc_scroll[1] * dpr).round();
+                let prev_screen = prev_geom.map_or([0.0; 4], |pg| {
+                    [
+                        pg.physical_rect[0] - sx,
+                        pg.physical_rect[1] - sy,
+                        pg.physical_rect[2],
+                        pg.physical_rect[3],
+                    ]
+                });
+                self.changed_nodes.push((node, prev_screen));
+            }
             tree.set_geometry(node, geom);
             tree.clear_dirty_flag(node, DirtyFlags::LAYOUT);
             if prev_geom.is_some_and(|prev| prev.overflow_hidden != geom.overflow_hidden) {
                 tree.mark_dirty(node, DirtyFlags::PAINT | DirtyFlags::A11Y);
             }
-            if let Some(sc) = scroll.get_mut(node) {
+            let child_scroll = if let Some(sc) = scroll.get_mut(node) {
                 let prev_vp = sc.viewport;
                 let prev_ct = sc.content;
                 let prev_off = sc.offset;
@@ -653,14 +687,22 @@ impl LayoutStore {
                     geom.content_size.height.max(geom.local_rect.size.height),
                 );
                 let clamped = sc.clamp();
-                if clamped
-                    || sc.viewport != prev_vp
-                    || sc.content != prev_ct
-                    || sc.offset != prev_off
-                {
+                let off_changed = clamped || sc.offset != prev_off;
+                let next_sc = [anc_scroll[0] + sc.offset.x.0, anc_scroll[1] + sc.offset.y.0];
+                if off_changed || sc.viewport != prev_vp || sc.content != prev_ct {
                     scroll.mark_mutated(node);
                 }
-            }
+                if off_changed {
+                    scroll.mark_offset_mutated(node);
+                    let sx = (anc_scroll[0] * dpr).round();
+                    let sy = (anc_scroll[1] * dpr).round();
+                    self.changed_nodes
+                        .push((node, [phys[0] - sx, phys[1] - sy, phys[2], phys[3]]));
+                }
+                next_sc
+            } else {
+                anc_scroll
+            };
             let sn = phys;
             if !hidden {
                 stack.extend(
@@ -669,7 +711,7 @@ impl LayoutStore {
                         .iter()
                         .rev()
                         .filter_map(|&hid| tree.node_id_from_index(u64::from(hid) as u32))
-                        .map(|c| (c, unr, sn, false, anc_ov_hidden)),
+                        .map(|c| (c, unr, sn, child_scroll, false, anc_ov_hidden)),
                 );
             }
             let children = tree.children_slice(node);
@@ -708,7 +750,7 @@ impl LayoutStore {
                             st.taffy.position.is_out_of_flow() && st.taffy.display != Display::None
                         });
                     if !oof {
-                        stack.push((c, unr, sn, hidden, ov_flag));
+                        stack.push((c, unr, sn, child_scroll, hidden, ov_flag));
                     }
                 }
             } else {
@@ -718,7 +760,7 @@ impl LayoutStore {
                             st.taffy.position.is_out_of_flow() && st.taffy.display != Display::None
                         });
                     if !oof {
-                        stack.push((c, unr, sn, hidden, anc_ov_hidden));
+                        stack.push((c, unr, sn, child_scroll, hidden, anc_ov_hidden));
                     }
                 }
             }

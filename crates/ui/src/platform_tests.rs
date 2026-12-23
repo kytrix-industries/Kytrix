@@ -1037,7 +1037,7 @@ fn desktop_app_close_resize_trim_errors_and_ewma_pacing() {
         host2
             .waits
             .iter()
-            .any(|&(active, ms)| !active && ms <= 250.0)
+            .any(|&(active, ms)| !active && ms <= 550.0)
     );
 }
 

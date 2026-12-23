@@ -1,7 +1,9 @@
 use accesskit::{
-    Action, Node as A11yNode, NodeId as A11yNodeId, Rect, Role, TreeId, TreeInfo, TreeUpdate,
+    Action, Affine, Node as A11yNode, NodeId as A11yNodeId, Rect, Role, TreeId, TreeInfo,
+    TreeUpdate, Vec2 as A11yVec2,
 };
 use ahash::{AHashMap, AHashSet};
+use smallvec::SmallVec;
 
 use crate::{
     interaction::FocusManager,
@@ -92,7 +94,6 @@ impl A11yProjector {
                 &mut self.projected,
                 &mut nodes,
                 root,
-                (0.0, 0.0),
             );
         } else {
             let mut anchor_set = AHashSet::new();
@@ -111,20 +112,25 @@ impl A11yProjector {
                 }
             }
             for anchor in anchors {
-                let off = ancestor_scroll_offset(tree, scroll, anchor);
                 let new_children = visible_children(tree, anchor);
                 let old_children = self
                     .projected
                     .insert(anchor, new_children.clone())
                     .unwrap_or_default();
-                for old_c in old_children {
-                    if !new_children.contains(&old_c) {
-                        prune_projected_subtree(tree, &mut self.projected, old_c);
+                if old_children.len().saturating_mul(new_children.len()) > 64 {
+                    let new_set: AHashSet<NodeId> = new_children.iter().copied().collect();
+                    for old_c in old_children {
+                        if !new_set.contains(&old_c) {
+                            prune_projected_subtree(tree, &mut self.projected, old_c);
+                        }
+                    }
+                } else {
+                    for old_c in old_children {
+                        if !new_children.contains(&old_c) {
+                            prune_projected_subtree(tree, &mut self.projected, old_c);
+                        }
                     }
                 }
-                let child_off = scroll
-                    .get(anchor)
-                    .map_or(off, |st| (off.0 + st.offset.x.0, off.1 + st.offset.y.0));
                 for &c in &new_children {
                     if !self.projected.contains_key(&c) {
                         project_new_subtree(
@@ -135,7 +141,6 @@ impl A11yProjector {
                             &mut self.projected,
                             &mut nodes,
                             c,
-                            child_off,
                         );
                     }
                 }
@@ -148,7 +153,6 @@ impl A11yProjector {
                         scroll,
                         anchor,
                         anchor == root,
-                        off,
                         &new_children,
                     ),
                 ));
@@ -194,11 +198,28 @@ fn nearest_visible_projected(
     node: NodeId,
 ) -> NodeId {
     let root = tree.root();
-    let mut cur = node;
-    while cur != root && (!projected.contains_key(&cur) || is_effectively_hidden(tree, cur)) {
-        cur = tree.parent(cur).unwrap_or(root);
+    if node == root {
+        return root;
     }
-    cur
+    let mut path: SmallVec<[NodeId; 32]> = SmallVec::new();
+    let mut cur = node;
+    while cur != root {
+        path.push(cur);
+        match tree.parent(cur) {
+            Some(p) => cur = p,
+            None => return root,
+        }
+    }
+    let mut best = root;
+    for &n in path.iter().rev() {
+        if is_hidden(tree, n) {
+            break;
+        }
+        if projected.contains_key(&n) {
+            best = n;
+        }
+    }
+    best
 }
 
 fn prune_projected_subtree(
@@ -215,14 +236,6 @@ fn prune_projected_subtree(
     }
 }
 
-fn ancestor_scroll_offset(tree: &DomTree, scroll: &ScrollStore, node: NodeId) -> (f32, f32) {
-    std::iter::successors(tree.parent(node), |&n| tree.parent(n))
-        .filter_map(|anc| scroll.get(anc))
-        .fold((0.0f32, 0.0f32), |(x, y), s| {
-            (x + s.offset.x.0, y + s.offset.y.0)
-        })
-}
-
 fn is_effectively_hidden(tree: &DomTree, node: NodeId) -> bool {
     let root = tree.root();
     std::iter::successors(Some(node), |&n| {
@@ -231,7 +244,6 @@ fn is_effectively_hidden(tree: &DomTree, node: NodeId) -> bool {
     .any(|n| n != root && is_hidden(tree, n))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn project_new_subtree(
     title: &str,
     tree: &DomTree,
@@ -240,16 +252,12 @@ fn project_new_subtree(
     projected: &mut AHashMap<NodeId, Vec<NodeId>>,
     nodes: &mut Vec<(A11yNodeId, A11yNode)>,
     node: NodeId,
-    off: (f32, f32),
 ) {
     let children = visible_children(tree, node);
     projected.insert(node, children.clone());
-    let child_off = scroll
-        .get(node)
-        .map_or(off, |st| (off.0 + st.offset.x.0, off.1 + st.offset.y.0));
     for &c in &children {
         if !projected.contains_key(&c) {
-            project_new_subtree(title, tree, texts, scroll, projected, nodes, c, child_off);
+            project_new_subtree(title, tree, texts, scroll, projected, nodes, c);
         }
     }
     nodes.push((
@@ -261,13 +269,11 @@ fn project_new_subtree(
             scroll,
             node,
             node == tree.root(),
-            off,
             &children,
         ),
     ));
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_single_node(
     title: &str,
     tree: &DomTree,
@@ -275,7 +281,6 @@ fn build_single_node(
     scroll: &ScrollStore,
     node: NodeId,
     is_root: bool,
-    off: (f32, f32),
     visible_kids: &[NodeId],
 ) -> A11yNode {
     let (rare, kind) = (tree.rare(node), tree.kind(node).unwrap_or(NodeKind::Box));
@@ -316,13 +321,20 @@ fn build_single_node(
         a11y.set_value(v);
     }
     let r = tree.geometry(node).unwrap_or_default().world_rect;
-    let (x0, y0) = ((r.origin.x.0 - off.0) as f64, (r.origin.y.0 - off.1) as f64);
+    let scroll_st = scroll.get(node);
+    let (sx, sy) = scroll_st.map_or((0.0f64, 0.0f64), |st| {
+        (f64::from(st.offset.x.0), f64::from(st.offset.y.0))
+    });
+    let (x0, y0) = (f64::from(r.origin.x.0) + sx, f64::from(r.origin.y.0) + sy);
     a11y.set_bounds(Rect {
         x0,
         y0,
-        x1: x0 + r.size.width.0.max(0.0) as f64,
-        y1: y0 + r.size.height.0.max(0.0) as f64,
+        x1: x0 + f64::from(r.size.width.0.max(0.0)),
+        y1: y0 + f64::from(r.size.height.0.max(0.0)),
     });
+    if sx != 0.0 || sy != 0.0 {
+        a11y.set_transform(Affine::translate(A11yVec2::new(-sx, -sy)));
+    }
     if rare.is_some_and(|r| r.focus_policy != FocusPolicy::None) {
         a11y.add_action(Action::Focus);
         a11y.add_action(Action::Click);

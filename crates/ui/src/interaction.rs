@@ -426,16 +426,13 @@ impl PopupStack {
             }
         }
     }
-    pub(crate) fn take_owned_in_subtree(
+    pub(crate) fn take_owned_matching(
         &mut self,
-        tree: &DomTree,
-        removed: NodeId,
+        pred: impl Fn(NodeId) -> bool,
     ) -> Vec<(PopupId, NodeId)> {
         let mut out = Vec::new();
         self.entries.retain(|e| {
-            let drop = e
-                .owner
-                .is_some_and(|o| tree.is_same_or_ancestor(removed, o));
+            let drop = e.owner.is_some_and(&pred);
             if drop {
                 out.push((e.id, e.container.unwrap_or(e.root)));
             }
@@ -686,6 +683,12 @@ pub(crate) fn dispatch_window_input(win: &mut Window, input: &InputKind) -> Disp
                 ie.pointer_inside = true;
                 ie.last_pointer_pos = position;
             }
+            let cap_before = (
+                win.interaction().pointer_capture,
+                win.interaction().pointer_capture_cursor,
+            );
+            let hit_ver_before = win.hitboxes().version();
+            let popups_before = win.interaction().popups.entries().len();
             let (tgt, mut cur) = resolve_pointer(win, position);
             out.hovered_changed = update_hover(win, tgt, position);
             out.handled = tgt.is_some_and(|t| {
@@ -699,7 +702,18 @@ pub(crate) fn dispatch_window_input(win: &mut Window, input: &InputKind) -> Disp
                 )
             });
             if out.handled || out.hovered_changed {
-                cur = resolve_pointer(win, position).1;
+                let cap_after = (
+                    win.interaction().pointer_capture,
+                    win.interaction().pointer_capture_cursor,
+                );
+                if let Some(cc) = capture_cursor(win) {
+                    cur = cc;
+                } else if cap_before != cap_after
+                    || hit_ver_before != win.hitboxes().version()
+                    || popups_before != win.interaction().popups.entries().len()
+                {
+                    cur = resolve_pointer(win, position).1;
+                }
             }
             (out.target, out.cursor) = (tgt, cur);
         }
@@ -1184,6 +1198,7 @@ pub(crate) fn reveal_node(tree: &DomTree, scroll: &mut ScrollStore, node: NodeId
         iy += st.offset.y.0;
         if did_mutate {
             scroll.mark_mutated(anc);
+            scroll.mark_offset_mutated(anc);
         }
     }
     chg
@@ -1229,6 +1244,7 @@ pub(crate) fn route_scroll(
         }
         if did_mutate {
             scroll.mark_mutated(n);
+            scroll.mark_offset_mutated(n);
         }
         if done {
             return any;
@@ -1257,6 +1273,7 @@ pub(crate) fn route_scroll(
             }
             if did_mutate {
                 scroll.mark_mutated(n);
+                scroll.mark_offset_mutated(n);
             }
             if done {
                 break;

@@ -4,7 +4,7 @@ use ahash::AHashMap;
 
 use crate::{
     color::Color,
-    math::{LogicalPoint, LogicalPx, ScaleFactor, Vec2, snap_hairline_px},
+    math::{LogicalPoint, LogicalPx, ScaleFactor, Vec2, clamp_f32, snap_hairline_px},
     tree::NodeId,
 };
 
@@ -346,17 +346,69 @@ fn vtx(pos: [f32; 2], color: [f32; 4], aa_coord: f32, aa_feather: f32) -> GpuCha
     }
 }
 
+#[derive(Default)]
+struct ChartScratch {
+    pts: Vec<Vec2>,
+    dash: Vec<Vec2>,
+}
+
+fn reserve_estimated_capacity(tess: &mut TessellatedChart, content: &ChartContent) {
+    let (mut verts, mut inds, mut glows) = (0usize, 0usize, 0usize);
+    for layer in &content.layers {
+        match layer {
+            ChartLayer::Bars(bars) => {
+                verts += bars.len().saturating_mul(8);
+                inds += bars.len().saturating_mul(12);
+            }
+            ChartLayer::Polyline(line) => {
+                verts += line.points.len().saturating_mul(4);
+                inds += line.points.len().saturating_mul(6);
+            }
+            ChartLayer::Mesh(mesh) => {
+                verts += mesh.vertices.len();
+                inds += mesh.indices.len();
+            }
+            ChartLayer::Discs(discs) => {
+                verts += discs.len().saturating_mul(21);
+                inds += discs.len().saturating_mul(60);
+            }
+            ChartLayer::ActiveGlow(_) => glows += 1,
+        }
+    }
+    if tess.vertices.capacity() < verts {
+        tess.vertices.reserve(verts - tess.vertices.len());
+    }
+    if tess.indices.capacity() < inds {
+        tess.indices.reserve(inds - tess.indices.len());
+    }
+    if tess.glows.capacity() < glows {
+        tess.glows.reserve(glows - tess.glows.len());
+    }
+}
+
 pub fn build_tessellated_chart(
     tess: &mut TessellatedChart,
     content: &ChartContent,
     origin: LogicalPoint,
     scale: ScaleFactor,
 ) {
-    ChartTessellator { out: tess }.build_from_content(content, origin, scale);
+    let mut scratch = ChartScratch::default();
+    build_tessellated_chart_with_scratch(tess, content, origin, scale, &mut scratch);
+}
+
+fn build_tessellated_chart_with_scratch(
+    tess: &mut TessellatedChart,
+    content: &ChartContent,
+    origin: LogicalPoint,
+    scale: ScaleFactor,
+    scratch: &mut ChartScratch,
+) {
+    ChartTessellator { out: tess, scratch }.build_from_content(content, origin, scale);
 }
 
 struct ChartTessellator<'a> {
     out: &'a mut TessellatedChart,
+    scratch: &'a mut ChartScratch,
 }
 
 impl ChartTessellator<'_> {
@@ -369,6 +421,7 @@ impl ChartTessellator<'_> {
         self.out.vertices.clear();
         self.out.indices.clear();
         self.out.glows.clear();
+        reserve_estimated_capacity(self.out, content);
         let (ox, oy, dpr) = (fin(origin.x.0), fin(origin.y.0), scale.value().max(1.0));
         for layer in &content.layers {
             match layer {
@@ -807,21 +860,26 @@ impl ChartTessellator<'_> {
         if line.points.len() < 2 || !sw.is_finite() || sw <= 0.0 || line.color.alpha() <= 0.0 {
             return;
         }
-        let pts: Vec<Vec2> = line
-            .points
-            .iter()
-            .filter(|p| p.is_finite())
-            .map(|p| Vec2::new((ox + p.x.0) * dpr, (oy + p.y.0) * dpr))
-            .collect();
-        if pts.len() < 2 {
+        self.scratch.pts.clear();
+        self.scratch.pts.extend(
+            line.points
+                .iter()
+                .filter(|p| p.is_finite())
+                .map(|p| Vec2::new((ox + p.x.0) * dpr, (oy + p.y.0) * dpr)),
+        );
+        if self.scratch.pts.len() < 2 {
             return;
         }
         let dash = line.dash.filter(|&(d, g)| {
             d.is_finite() && g.is_finite() && d > 0.0 && g > 0.0 && (d + g) * dpr >= 1e-3
         });
         let color = line.color.to_premul_linear();
-        if pts.len() == 2 && line.glow.is_none() {
-            let (a, b, w) = (pts[0], pts[1], snap_hairline_px(sw, dpr));
+        if self.scratch.pts.len() == 2 && line.glow.is_none() {
+            let (a, b, w) = (
+                self.scratch.pts[0],
+                self.scratch.pts[1],
+                snap_hairline_px(sw, dpr),
+            );
             let horiz = (a.y - b.y).abs() <= 0.01;
             if w > 0.0 && (horiz || (a.x - b.x).abs() <= 0.01) {
                 let (lo, hi, c0) = if horiz {
@@ -844,20 +902,23 @@ impl ChartTessellator<'_> {
         let hw = (sw * dpr * 0.5).max(0.5);
         let (outer_hw, feather) = (hw + 0.75, 0.75 / (hw + 0.75));
         let glow = glow_color(line.glow, line.color, dpr).map(|(gw, gc)| (hw + gw, gc));
-        let mut emit_all = |segs: &[&[Vec2]], closed: bool| {
-            if let Some((ghw, gcol)) = glow {
-                segs.iter()
-                    .for_each(|s| self.push_strip(s, closed, ghw, gcol, -3.0));
-            }
-            segs.iter()
-                .for_each(|s| self.push_strip(s, closed, outer_hw, color, feather));
-        };
+        let out = &mut *self.out;
+        let pts = &self.scratch.pts;
         if let Some((d, g)) = dash {
-            let segs = split_dashed_polyline(&pts, line.closed, d * dpr, g * dpr);
-            let refs: Vec<&[Vec2]> = segs.iter().map(Vec::as_slice).collect();
-            emit_all(&refs, false);
+            let dash_buf = &mut self.scratch.dash;
+            if let Some((ghw, gcol)) = glow {
+                for_each_dash_segment(pts, line.closed, d * dpr, g * dpr, dash_buf, |seg| {
+                    push_strip(out, seg, false, ghw, gcol, -3.0);
+                });
+            }
+            for_each_dash_segment(pts, line.closed, d * dpr, g * dpr, dash_buf, |seg| {
+                push_strip(out, seg, false, outer_hw, color, feather);
+            });
         } else {
-            emit_all(&[&pts], line.closed);
+            if let Some((ghw, gcol)) = glow {
+                push_strip(out, pts, line.closed, ghw, gcol, -3.0);
+            }
+            push_strip(out, pts, line.closed, outer_hw, color, feather);
         }
     }
 
@@ -893,68 +954,6 @@ impl ChartTessellator<'_> {
         }
     }
 
-    fn push_strip(&mut self, pts: &[Vec2], closed: bool, hw: f32, c: [f32; 4], feather: f32) {
-        let (segs, mut first, mut prev) =
-            (if closed { pts.len() } else { pts.len() - 1 }, None, None);
-        for i in 0..segs {
-            let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
-            let d = b - a;
-            let len = d.length();
-            if !len.is_finite() || len <= 1e-4 {
-                continue;
-            }
-            let off = Vec2::new(-d.y / len * hw, d.x / len * hw);
-            let (p0, p1, p2, p3) = (a + off, a - off, b + off, b - off);
-            let base = self.out.vertices.len() as u32;
-            self.out.vertices.extend_from_slice(&[
-                vtx([p0.x, p0.y], c, 1.0, feather),
-                vtx([p1.x, p1.y], c, -1.0, feather),
-                vtx([p2.x, p2.y], c, 1.0, feather),
-                vtx([p3.x, p3.y], c, -1.0, feather),
-            ]);
-            self.out.indices.extend_from_slice(&[
-                base,
-                base + 1,
-                base + 2,
-                base + 2,
-                base + 1,
-                base + 3,
-            ]);
-            if let Some((pt, pb)) = prev {
-                self.push_join(a, pt, pb, p0, p1, c, feather);
-            } else {
-                first = Some((a, p0, p1));
-            }
-            prev = Some((p2, p3));
-        }
-        if closed && let (Some((a, ft, fb)), Some((lt, lb))) = (first, prev) {
-            self.push_join(a, lt, lb, ft, fb, c, feather);
-        }
-    }
-
-    fn push_join(
-        &mut self,
-        ct: Vec2,
-        pt: Vec2,
-        pb: Vec2,
-        nt: Vec2,
-        nb: Vec2,
-        c: [f32; 4],
-        feather: f32,
-    ) {
-        let b = self.out.vertices.len() as u32;
-        self.out.vertices.extend_from_slice(&[
-            vtx([ct.x, ct.y], c, 0.0, feather),
-            vtx([pt.x, pt.y], c, 1.0, feather),
-            vtx([nt.x, nt.y], c, 1.0, feather),
-            vtx([pb.x, pb.y], c, -1.0, feather),
-            vtx([nb.x, nb.y], c, -1.0, feather),
-        ]);
-        self.out
-            .indices
-            .extend_from_slice(&[b, b + 1, b + 2, b, b + 3, b + 4]);
-    }
-
     fn push_mesh(&mut self, mesh: &ColoredMesh, ox: f32, oy: f32, dpr: f32) {
         if mesh.vertices.is_empty() || mesh.indices.len() < 3 {
             return;
@@ -981,16 +980,84 @@ impl ChartTessellator<'_> {
     }
 }
 
-fn split_dashed_polyline(pts: &[Vec2], closed: bool, dash: f32, gap: f32) -> Vec<Vec<Vec2>> {
-    let period = (dash + gap).max(1e-3);
-    let dash = dash.clamp(1e-4, period);
-    let (mut out, mut cur, mut dist, mut steps) = (Vec::new(), Vec::<Vec2>::new(), 0.0f32, 0usize);
-    let flush = |out: &mut Vec<Vec<Vec2>>, cur: &mut Vec<Vec2>| {
-        if cur.len() >= 2 {
-            out.push(std::mem::take(cur));
-        } else {
-            cur.clear();
+fn push_strip(
+    out: &mut TessellatedChart,
+    pts: &[Vec2],
+    closed: bool,
+    hw: f32,
+    c: [f32; 4],
+    feather: f32,
+) {
+    let (segs, mut first, mut prev) = (if closed { pts.len() } else { pts.len() - 1 }, None, None);
+    for i in 0..segs {
+        let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+        let d = b - a;
+        let len = d.length();
+        if !len.is_finite() || len <= 1e-4 {
+            continue;
         }
+        let off = Vec2::new(-d.y / len * hw, d.x / len * hw);
+        let (p0, p1, p2, p3) = (a + off, a - off, b + off, b - off);
+        let base = out.vertices.len() as u32;
+        out.vertices.extend_from_slice(&[
+            vtx([p0.x, p0.y], c, 1.0, feather),
+            vtx([p1.x, p1.y], c, -1.0, feather),
+            vtx([p2.x, p2.y], c, 1.0, feather),
+            vtx([p3.x, p3.y], c, -1.0, feather),
+        ]);
+        out.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]);
+        if let Some((pt, pb)) = prev {
+            push_join(out, a, pt, pb, p0, p1, c, feather);
+        } else {
+            first = Some((a, p0, p1));
+        }
+        prev = Some((p2, p3));
+    }
+    if closed && let (Some((a, ft, fb)), Some((lt, lb))) = (first, prev) {
+        push_join(out, a, lt, lb, ft, fb, c, feather);
+    }
+}
+
+fn push_join(
+    out: &mut TessellatedChart,
+    ct: Vec2,
+    pt: Vec2,
+    pb: Vec2,
+    nt: Vec2,
+    nb: Vec2,
+    c: [f32; 4],
+    feather: f32,
+) {
+    let b = out.vertices.len() as u32;
+    out.vertices.extend_from_slice(&[
+        vtx([ct.x, ct.y], c, 0.0, feather),
+        vtx([pt.x, pt.y], c, 1.0, feather),
+        vtx([nt.x, nt.y], c, 1.0, feather),
+        vtx([pb.x, pb.y], c, -1.0, feather),
+        vtx([nb.x, nb.y], c, -1.0, feather),
+    ]);
+    out.indices
+        .extend_from_slice(&[b, b + 1, b + 2, b, b + 3, b + 4]);
+}
+
+fn for_each_dash_segment(
+    pts: &[Vec2],
+    closed: bool,
+    dash: f32,
+    gap: f32,
+    cur: &mut Vec<Vec2>,
+    mut emit: impl FnMut(&[Vec2]),
+) {
+    let period = (dash + gap).max(1e-3);
+    let dash = clamp_f32(dash, 1e-4, period);
+    cur.clear();
+    let (mut dist, mut steps) = (0.0f32, 0usize);
+    let flush = |cur: &mut Vec<Vec2>, emit: &mut dyn FnMut(&[Vec2])| {
+        if cur.len() >= 2 {
+            emit(cur.as_slice());
+        }
+        cur.clear();
     };
     for i in 0..if closed { pts.len() } else { pts.len() - 1 } {
         if steps >= MAX_DASH_SEGMENTS {
@@ -1020,19 +1087,18 @@ fn split_dashed_polyline(pts: &[Vec2], closed: bool, dash: f32, gap: f32) -> Vec
             let p1 = Vec2::new(a.x + d.x * t1, a.y + d.y * t1);
             if on {
                 if cur.last().is_none_or(|&l| (l - p0).length() > 1e-3) {
-                    flush(&mut out, &mut cur);
+                    flush(cur, &mut emit);
                     cur.push(p0);
                 }
                 cur.push(p1);
             } else {
-                flush(&mut out, &mut cur);
+                flush(cur, &mut emit);
             }
             cursor += step;
             dist += step;
         }
     }
-    flush(&mut out, &mut cur);
-    out
+    flush(cur, &mut emit);
 }
 
 #[inline]
@@ -1041,24 +1107,42 @@ fn fin(v: f32) -> f32 {
 }
 
 type TessCacheKey = (u64, u32, u32, u32);
+const MAX_SPARE_TESSELLATIONS: usize = 8;
 
 #[derive(Default)]
 pub struct ChartStore {
-    entries: AHashMap<NodeId, ChartContent>,
+    entries: AHashMap<NodeId, (u64, ChartContent)>,
     cache: AHashMap<NodeId, (TessCacheKey, Arc<TessellatedChart>)>,
+    spare: Vec<TessellatedChart>,
+    scratch: ChartScratch,
+    next_rev: u64,
 }
 
 impl ChartStore {
+    fn recycle_arc(&mut self, arc: Arc<TessellatedChart>) {
+        if self.spare.len() >= MAX_SPARE_TESSELLATIONS {
+            return;
+        }
+        if let Ok(mut tess) = Arc::try_unwrap(arc) {
+            tess.vertices.clear();
+            tess.indices.clear();
+            tess.glows.clear();
+            self.spare.push(tess);
+        }
+    }
+
     pub fn set(&mut self, node: NodeId, content: ChartContent) {
-        self.cache.remove(&node);
-        self.entries.insert(node, content);
+        self.next_rev = self.next_rev.wrapping_add(1).max(1);
+        self.entries.insert(node, (self.next_rev, content));
     }
     pub fn get(&self, node: NodeId) -> Option<&ChartContent> {
-        self.entries.get(&node)
+        self.entries.get(&node).map(|(_, c)| c)
     }
     pub fn remove(&mut self, node: NodeId) {
         self.entries.remove(&node);
-        self.cache.remove(&node);
+        if let Some((_, old)) = self.cache.remove(&node) {
+            self.recycle_arc(old);
+        }
     }
 
     pub fn get_or_tessellate(
@@ -1067,9 +1151,9 @@ impl ChartStore {
         origin: LogicalPoint,
         scale: ScaleFactor,
     ) -> Option<Arc<TessellatedChart>> {
-        let content = self.entries.get(&node)?;
+        let (rev, content) = self.entries.get(&node)?;
         let key = (
-            content.version,
+            *rev,
             fin(origin.x.0).to_bits(),
             fin(origin.y.0).to_bits(),
             scale.value().to_bits(),
@@ -1079,10 +1163,12 @@ impl ChartStore {
         {
             return Some(Arc::clone(cached));
         }
-        let mut tess = TessellatedChart::default();
-        build_tessellated_chart(&mut tess, content, origin, scale);
+        let mut tess = self.spare.pop().unwrap_or_default();
+        build_tessellated_chart_with_scratch(&mut tess, content, origin, scale, &mut self.scratch);
         let arc = Arc::new(tess);
-        self.cache.insert(node, (key, Arc::clone(&arc)));
+        if let Some((_, old)) = self.cache.insert(node, (key, Arc::clone(&arc))) {
+            self.recycle_arc(old);
+        }
         Some(arc)
     }
 }

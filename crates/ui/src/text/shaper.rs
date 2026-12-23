@@ -635,6 +635,7 @@ pub(crate) struct FastShaperTable {
     fonts: [Option<FastFont>; 2],
     fs: f32,
     tab_adv: f32,
+    ellipsis: Option<(u8, u16, f32)>,
     ascii: [Option<(u16, f32)>; 95],
     extra_l1: [(char, u8, u16, f32); 256],
     extra: AHashMap<char, Option<(u8, u16, f32)>>,
@@ -645,6 +646,15 @@ pub(crate) struct FastFontSpec {
     pub skew_deg: f32,
     pub embolden: bool,
     pub normalized_coords: SmallVec<[i16; 4]>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FastLineLayout {
+    pub ls: f32,
+    pub wlim: Option<f32>,
+    pub ellipsis_lim: Option<f32>,
+    pub aw: Option<f32>,
+    pub af: f32,
 }
 
 impl FastShaperTable {
@@ -697,10 +707,15 @@ impl FastShaperTable {
             }
             ascii[(b - 0x20) as usize] = Some((gid_u16, adv));
         }
+        let ellipsis = [Some(&f0), f1.as_ref()]
+            .into_iter()
+            .enumerate()
+            .find_map(|(i, f)| f?.lookup('\u{2026}', fs).map(|(g, a)| (i as u8, g, a)));
         Some(Self {
             fonts: [Some(f0), f1],
             fs,
             tab_adv: if tab { max_d } else { 0.0 },
+            ellipsis,
             ascii,
             extra_l1: [('\0', 0, 0, 0.0); 256],
             extra: AHashMap::new(),
@@ -734,16 +749,91 @@ impl FastShaperTable {
         found
     }
 
+    fn apply_fast_ellipsis(
+        &self,
+        runs: &mut Vec<ShapedRun>,
+        clusters: &mut Vec<ShapedCluster>,
+        lim: f32,
+        ls: f32,
+        color: Color,
+        bl: f32,
+    ) -> Option<f32> {
+        let (e_fi, e_gid, e_adv) = self.ellipsis?;
+        let e_step = (e_adv + ls).max(0.0);
+        let budget = (lim - e_step).max(0.0);
+        let (mut kept, mut stopped) = (0.0f32, false);
+        for r in runs.iter_mut() {
+            let mut end = r.x_start;
+            r.glyphs.retain(|g| {
+                let k = !stopped && g.x + g.advance <= budget;
+                if k {
+                    kept = kept.max(g.x + g.advance);
+                    end = end.max(g.x + g.advance);
+                } else {
+                    stopped = true;
+                }
+                k
+            });
+            r.advance = (end - r.x_start).max(0.0);
+        }
+        clusters.retain(|c| c.x + c.advance <= budget);
+        runs.retain(|r| !r.glyphs.is_empty());
+        let ef = self.fonts[e_fi as usize]
+            .as_ref()
+            .expect("ellipsis font slot exists");
+        let e_glyph = ShapedGlyph {
+            glyph_id: e_gid,
+            x: kept,
+            y: 0.0,
+            advance: e_step,
+        };
+        if let Some(last) = runs.last_mut()
+            && last.font_key == ef.key
+            && last.color == color
+        {
+            last.glyphs.push(e_glyph);
+            last.advance = (kept + e_step - last.x_start).max(0.0);
+        } else {
+            runs.push(ShapedRun {
+                font_data: ef.data.clone(),
+                font_key: ef.key,
+                font_size: self.fs,
+                color,
+                skew_deg: ef.metrics[4],
+                embolden: ef.embolden,
+                normalized_coords: if ef.normalized_coords.is_empty() {
+                    SmallVec::new()
+                } else {
+                    ef.normalized_coords.clone()
+                },
+                underline: false,
+                baseline: bl,
+                descent: ef.metrics[2],
+                cap_height: ef.metrics[3],
+                opt_mid: ef.metrics[5] * self.fs,
+                has_cjk: false,
+                x_start: kept,
+                advance: e_step,
+                glyphs: vec![e_glyph],
+            });
+        }
+        Some((kept + e_step).max(0.0))
+    }
+
     pub(crate) fn shape_line(
         &mut self,
         text: &str,
         spans: &[TextSpan],
         color: Color,
-        ls: f32,
-        wlim: Option<f32>,
-        aw: Option<f32>,
-        af: f32,
+        lay: FastLineLayout,
     ) -> Option<ShapedParagraph> {
+        let FastLineLayout {
+            ls,
+            wlim,
+            ellipsis_lim,
+            aw,
+            af,
+        } = lay;
         if !text.is_empty() && text.is_ascii() && spans.is_empty() {
             let f0 = self.fonts[0].as_ref().expect("primary font");
             let m0 = f0.metrics;
@@ -780,7 +870,6 @@ impl FastShaperTable {
             if wlim.is_some_and(|lim| pen > lim + 0.01) {
                 return None;
             }
-            let lw = pen.max(0.0);
             let mut runs = Vec::with_capacity(1);
             runs.push(ShapedRun {
                 font_data: f0.data.clone(),
@@ -804,6 +893,11 @@ impl FastShaperTable {
                 advance: pen,
                 glyphs,
             });
+            let lw = if let Some(lim) = ellipsis_lim.filter(|&lim| pen > lim) {
+                self.apply_fast_ellipsis(&mut runs, &mut clusters, lim, ls, color, bl)?
+            } else {
+                pen.max(0.0)
+            };
             let mut line = ShapedLine {
                 byte_start: 0,
                 byte_end: n,
@@ -928,8 +1022,13 @@ impl FastShaperTable {
         }
         let m0 = self.fonts[0].as_ref().expect("primary font").metrics;
         let (max_over, max_under) = (m0[0], m0[1]);
-        let (lw, bl, lh) = (pen.max(0.0), max_over, max_over + max_under);
+        let (bl, lh) = (max_over, max_over + max_under);
         runs.iter_mut().for_each(|r| r.baseline = bl);
+        let lw = if let Some(lim) = ellipsis_lim.filter(|&lim| pen > lim) {
+            self.apply_fast_ellipsis(&mut runs, &mut clusters, lim, ls, color, bl)?
+        } else {
+            pen.max(0.0)
+        };
         let mut line = ShapedLine {
             byte_start: 0,
             byte_end: text.len(),
@@ -956,6 +1055,8 @@ fn is_fast_extra(c: char) -> bool {
     matches!(c, '\u{00B7}' | '\u{2013}' | '\u{2014}' | '\u{2022}' | '\u{3000}'..='\u{303F}' | '\u{4E00}'..='\u{9FFF}' | '\u{FF00}'..='\u{FFEF}')
 }
 
+const CACHE_GEN_CAP: usize = 2048;
+
 #[derive(Default)]
 pub struct TextShaper {
     parley: Option<Box<(FontContext, LayoutContext<Color>)>>,
@@ -963,8 +1064,10 @@ pub struct TextShaper {
     locale: Option<Language>,
     locale_hash: u64,
     fast_tables: AHashMap<FastKey, Option<FastShaperTable>>,
+    ellipsis_cache: AHashMap<(FastKey, i16), ShapedRun>,
     font_opt_ratios: AHashMap<FontKey, (f32, f32)>,
-    cache: AHashMap<u64, (CacheKey, Arc<ShapedParagraph>)>,
+    cache_hot: AHashMap<u64, (CacheKey, Arc<ShapedParagraph>)>,
+    cache_warm: AHashMap<u64, (CacheKey, Arc<ShapedParagraph>)>,
 }
 
 impl TextShaper {
@@ -997,8 +1100,10 @@ impl TextShaper {
             }
             None => 0,
         };
-        self.cache.clear();
+        self.cache_hot.clear();
+        self.cache_warm.clear();
         self.fast_tables.clear();
+        self.ellipsis_cache.clear();
         true
     }
 
@@ -1009,25 +1114,46 @@ impl TextShaper {
         style: &TextStyle,
         max_w: Option<f32>,
     ) -> Arc<ShapedParagraph> {
-        let mw = max_w.filter(|w| w.is_finite()).map(|w| w.max(0.0));
+        let mw = if style.wrap == TextWrap::NoWrap
+            && style.align == TextAlign::Start
+            && style.overflow == TextOverflow::Clip
+        {
+            None
+        } else {
+            max_w.filter(|w| w.is_finite()).map(|w| w.max(0.0))
+        };
         let (fs, lh, ls) = style_metrics(style);
         let fields = build_fields(spans, style, (fs, lh, ls), mw, self.locale_hash);
         let mut h = AHasher::default();
         (text, style.font_family.as_str(), &fields).hash(&mut h);
         let hash = h.finish();
-        if let Some((k, v)) = self.cache.get(&hash)
+        if let Some((k, v)) = self.cache_hot.get(&hash)
             && k.2 == fields
             && k.0.as_str() == text
             && k.1.as_str() == style.font_family.as_str()
         {
             return Arc::clone(v);
         }
+        if let Some((k, v)) = self.cache_warm.get(&hash)
+            && k.2 == fields
+            && k.0.as_str() == text
+            && k.1.as_str() == style.font_family.as_str()
+        {
+            let hit = Arc::clone(v);
+            if let Some(entry) = self.cache_warm.remove(&hash) {
+                if self.cache_hot.len() >= CACHE_GEN_CAP {
+                    self.cache_warm.clear();
+                    std::mem::swap(&mut self.cache_hot, &mut self.cache_warm);
+                }
+                self.cache_hot.insert(hash, entry);
+            }
+            return hit;
+        }
         let color_only = spans
             .iter()
             .all(|s| s.font_weight.is_none() && s.font_slant.is_none() && s.underline.is_none());
         let shaped = if color_only
             && !style.underline
-            && style.overflow == TextOverflow::Clip
             && style.max_lines != Some(0)
             && ls >= 0.0
             && !text.is_empty()
@@ -1037,10 +1163,11 @@ impl TextShaper {
         } else {
             Arc::new(self.shape_parley(text, spans, style, mw))
         };
-        if self.cache.len() >= 4096 {
-            self.cache.clear();
+        if self.cache_hot.len() >= CACHE_GEN_CAP {
+            self.cache_warm.clear();
+            std::mem::swap(&mut self.cache_hot, &mut self.cache_warm);
         }
-        self.cache.insert(
+        self.cache_hot.insert(
             hash,
             (
                 (text.into(), style.font_family.clone(), fields),
@@ -1098,6 +1225,11 @@ impl TextShaper {
             });
             self.fast_tables.insert(fk.clone(), built);
         }
+        let wlim = (style.wrap != TextWrap::NoWrap).then_some(mw).flatten();
+        let ellipsis_lim = (style.overflow == TextOverflow::Ellipsis
+            && style.wrap == TextWrap::NoWrap)
+            .then_some(mw)
+            .flatten();
         self.fast_tables
             .get_mut(&fk)
             .expect("inserted fast table")
@@ -1106,11 +1238,46 @@ impl TextShaper {
                 text,
                 spans,
                 style.color,
-                ls,
-                (style.wrap != TextWrap::NoWrap).then_some(mw).flatten(),
-                mw,
-                [0.0, 0.5, 1.0][style.align as usize],
+                FastLineLayout {
+                    ls,
+                    wlim,
+                    ellipsis_lim,
+                    aw: mw,
+                    af: [0.0, 0.5, 1.0][style.align as usize],
+                },
             )
+    }
+
+    fn cached_ellipsis_run(&mut self, style: &TextStyle) -> ShapedRun {
+        let (fs, lh, ls) = style_metrics(style);
+        let key = (
+            self.fast_key_with_metrics(style, fs, lh),
+            (ls * 16.0).round() as i16,
+        );
+        if let Some(cached) = self.ellipsis_cache.get(&key) {
+            let mut run = cached.clone();
+            run.color = style.color;
+            run.underline = style.underline;
+            return run;
+        }
+        let mut es = style.clone();
+        (es.overflow, es.wrap, es.max_lines, es.underline) =
+            (TextOverflow::Clip, TextWrap::NoWrap, None, false);
+        let run = self
+            .shape_parley("…", &[], &es, None)
+            .lines
+            .into_iter()
+            .next()
+            .and_then(|l| l.runs.into_iter().next())
+            .expect("ellipsis run");
+        if self.ellipsis_cache.len() >= 128 {
+            self.ellipsis_cache.clear();
+        }
+        self.ellipsis_cache.insert(key, run.clone());
+        let mut out = run;
+        out.color = style.color;
+        out.underline = style.underline;
+        out
     }
 
     fn font_opt_ratios(&mut self, font: &FontData, key: FontKey) -> (f32, f32) {
@@ -1258,15 +1425,7 @@ impl TextShaper {
             && let Some(last) = lines.last_mut()
             && (trunc || last.width > lim)
         {
-            let mut es = style.clone();
-            (es.overflow, es.wrap, es.max_lines) = (TextOverflow::Clip, TextWrap::NoWrap, None);
-            let mut er = self
-                .shape_parley("…", &[], &es, None)
-                .lines
-                .into_iter()
-                .next()
-                .and_then(|l| l.runs.into_iter().next())
-                .expect("ellipsis run");
+            let mut er = self.cached_ellipsis_run(style);
             let (budget, mut kept, mut stopped) =
                 ((lim - er.advance).max(0.0), last.x_offset, false);
             for r in &mut last.runs {
@@ -1551,7 +1710,12 @@ fn build_fields(
         | (u64::from(s.font_weight) << 16)
         | (u64::from((lh * 100.0).round() as u16) << 32)
         | (u64::from(((ls * 16.0).round() as i16) as u16) << 48);
-    let p1 = u64::from(u32::from_ne_bytes(s.color.to_srgb_u8())) | (flags << 32);
+    let base_color = if spans.is_empty() {
+        0u64
+    } else {
+        u64::from(u32::from_ne_bytes(s.color.to_srgb_u8()))
+    };
+    let p1 = base_color | (flags << 32);
     let p2 = s.max_lines.map_or(u64::MAX, u64::from);
     let p3 = mw.map_or(u64::MAX, |w| u64::from((w * 4.0).round() as u32));
     [p0, p1, p2, p3, span_hash, locale_hash]
