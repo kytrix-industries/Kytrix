@@ -458,6 +458,9 @@ impl AnimationTimeline {
         earliest
     }
     pub fn is_node_settled_invisible(&self, node: NodeId) -> bool {
+        if self.node_bindings.is_empty() {
+            return false;
+        }
         self.node_bindings.get(&node).is_some_and(|list| {
             list.iter().any(|&(p, h)| {
                 p == PropertyKind::Opacity
@@ -861,30 +864,82 @@ impl AnimationTimeline {
         updated
     }
 
+    #[inline]
+    pub(crate) fn node_paint_motion(&self, node: NodeId) -> (NodeMotionSnapshot, bool, bool, bool) {
+        if self.node_bindings.is_empty() {
+            return (NodeMotionSnapshot::IDENTITY, false, false, false);
+        }
+        let Some(list) = self.node_bindings.get(&node) else {
+            return (NodeMotionSnapshot::IDENTITY, false, false, false);
+        };
+        let (snap, _, active_opacity, affine_track) = self.eval_node_bindings(list);
+        (snap, true, active_opacity, affine_track)
+    }
+
     pub fn node_motion_state(&self, node: NodeId) -> Option<(NodeMotionSnapshot, bool)> {
         let list = self.node_bindings.get(&node)?;
-        let (mut snap, mut active) = (NodeMotionSnapshot::IDENTITY, false);
+        let (snap, active, _, _) = self.eval_node_bindings(list);
+        Some((snap, active))
+    }
+
+    #[inline]
+    fn eval_node_bindings(
+        &self,
+        list: &[(PropertyKind, AnimationHandle)],
+    ) -> (NodeMotionSnapshot, bool, bool, bool) {
+        let (mut snap, mut active, mut active_opacity, mut affine_track) =
+            (NodeMotionSnapshot::IDENTITY, false, false, false);
         for &(prop, h) in list {
             let e = self.entry_ref(h).expect("bound track");
             active |= !e.finished;
             let s = |fb: f32| fin_f32(e.current.as_scalar(), fb);
             match prop {
-                PropertyKind::Opacity => snap.opacity = Some(s(1.0).clamp(0.0, 1.0)),
-                PropertyKind::TranslateX => snap.translate.x = s(0.0),
-                PropertyKind::TranslateY => snap.translate.y = s(0.0),
-                PropertyKind::ScaleX => snap.scale.x = s(1.0).max(0.0),
-                PropertyKind::ScaleY => snap.scale.y = s(1.0).max(0.0),
-                PropertyKind::Rotate => snap.rotate_rad = s(0.0),
+                PropertyKind::Opacity => {
+                    snap.opacity = Some(s(1.0).clamp(0.0, 1.0));
+                    active_opacity |= !e.finished;
+                }
+                PropertyKind::TranslateX => {
+                    snap.translate.x = s(0.0);
+                    affine_track = true;
+                }
+                PropertyKind::TranslateY => {
+                    snap.translate.y = s(0.0);
+                    affine_track = true;
+                }
+                PropertyKind::ScaleX => {
+                    snap.scale.x = s(1.0).max(0.0);
+                    affine_track = true;
+                }
+                PropertyKind::ScaleY => {
+                    snap.scale.y = s(1.0).max(0.0);
+                    affine_track = true;
+                }
+                PropertyKind::Rotate => {
+                    snap.rotate_rad = s(0.0);
+                    affine_track = true;
+                }
                 PropertyKind::Fill => snap.fill = Some(e.current.as_color()),
                 PropertyKind::BorderColor => snap.border_color = Some(e.current.as_color()),
-                PropertyKind::RectX => snap.rect_x = Some(s(0.0)),
-                PropertyKind::RectY => snap.rect_y = Some(s(0.0)),
-                PropertyKind::RectW => snap.rect_w = Some(s(0.0).max(0.0)),
-                PropertyKind::RectH => snap.rect_h = Some(s(0.0).max(0.0)),
+                PropertyKind::RectX => {
+                    snap.rect_x = Some(s(0.0));
+                    affine_track = true;
+                }
+                PropertyKind::RectY => {
+                    snap.rect_y = Some(s(0.0));
+                    affine_track = true;
+                }
+                PropertyKind::RectW => {
+                    snap.rect_w = Some(s(0.0).max(0.0));
+                    affine_track = true;
+                }
+                PropertyKind::RectH => {
+                    snap.rect_h = Some(s(0.0).max(0.0));
+                    affine_track = true;
+                }
                 PropertyKind::CustomScalar => snap.custom_scalar = Some(s(0.0)),
             }
         }
-        Some((snap, active))
+        (snap, active, active_opacity, affine_track)
     }
 
     pub fn node_motion(&self, node: NodeId) -> NodeMotionSnapshot {

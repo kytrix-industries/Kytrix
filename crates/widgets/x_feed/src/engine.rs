@@ -22,7 +22,7 @@ use crate::{
     config::{FeedLayoutMode, MediaDisplayMode, XFeedConfig},
     flash::FlashTier,
     media::{MAX_MEDIA_URLS, MediaTier, plausible_media_url, push_plausible_url},
-    translate::{TranslationCache, TranslationEntry, TranslationStatus, needs_translation},
+    translate::{TranslationCache, TranslationEntry, TranslationStatus, needs_translation_en_zh},
 };
 
 pub const MAX_TWEETS: usize = 500;
@@ -360,10 +360,14 @@ impl IndexedTweet {
             || SmolStr::new_static(""),
             |q| SmolStr::new(q.to_lowercase()),
         );
-        let needs_tr_en = needs_translation(main_txt, "en")
-            || quote_txt.is_some_and(|q| needs_translation(q, "en"));
-        let needs_tr_zh = needs_translation(main_txt, "zh")
-            || quote_txt.is_some_and(|q| needs_translation(q, "zh"));
+        let (mut needs_tr_en, mut needs_tr_zh) = needs_translation_en_zh(main_txt);
+        if let Some(q) = quote_txt
+            && !(needs_tr_en && needs_tr_zh)
+        {
+            let (q_en, q_zh) = needs_translation_en_zh(q);
+            needs_tr_en |= q_en;
+            needs_tr_zh |= q_zh;
+        }
         Self {
             outer_post_id: raw.tweet_id,
             primary_post_id: displayed.tweet_id,
@@ -905,9 +909,16 @@ impl RowHeightTable {
         let width_q2 = Self::width_q2(width);
         let mut cursor_y = 0.0_f32;
 
+        let has_translations = !translations.is_empty();
         for row in rows {
-            let tweet = posts.get(&row.tweet_id);
-            let translation = tweet.and_then(|t| translations.peek_current(t.primary_post_id));
+            let mut tweet_opt: Option<&Arc<IndexedTweet>> = None;
+            let translation = if has_translations {
+                let tweet = posts.get(&row.tweet_id);
+                tweet_opt = tweet;
+                tweet.and_then(|t| translations.peek_current(t.primary_post_id))
+            } else {
+                None
+            };
             let trans_rev = translation.map_or(0, |entry| entry.revision);
             let is_priority = row.match_info.is_priority();
             let key = RowHeightKey {
@@ -921,6 +932,11 @@ impl RowHeightTable {
             let h = if let Some(&cached) = self.cache.get(&key) {
                 cached
             } else {
+                let tweet = if has_translations {
+                    tweet_opt
+                } else {
+                    posts.get(&row.tweet_id)
+                };
                 let measured = tweet.map_or(68.0, |tweet| {
                     measure_row_height(
                         tweet,

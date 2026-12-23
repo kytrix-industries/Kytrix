@@ -11,7 +11,19 @@ pub const fn target_language_for_locale(locale: Locale) -> &'static str {
     }
 }
 
-pub fn needs_translation(text: &str, target_lang: &str) -> bool {
+pub fn needs_translation_en_zh(text: &str) -> (bool, bool) {
+    if text.is_ascii() {
+        for token in text.split_whitespace() {
+            if is_non_natural_token_ascii(token) {
+                continue;
+            }
+            if token.bytes().any(|b| b.is_ascii_alphabetic()) {
+                return (false, true);
+            }
+        }
+        return (false, false);
+    }
+
     let mut han_count = 0usize;
     let mut kana_hangul_count = 0usize;
     let mut latin_count = 0usize;
@@ -36,17 +48,40 @@ pub fn needs_translation(text: &str, target_lang: &str) -> bool {
 
     let total_alpha = han_count + kana_hangul_count + latin_count + other_alpha_count;
     if total_alpha == 0 {
-        return false;
+        return (false, false);
     }
 
+    let needs_zh =
+        kana_hangul_count > 0 || other_alpha_count > 0 || han_count * 10 < total_alpha * 6;
+    let needs_en =
+        !(han_count == 0 && kana_hangul_count == 0 && other_alpha_count == 0 && latin_count > 0);
+    (needs_en, needs_zh)
+}
+
+pub fn needs_translation(text: &str, target_lang: &str) -> bool {
+    let (needs_en, needs_zh) = needs_translation_en_zh(text);
     if target_lang.eq_ignore_ascii_case("zh") || target_lang.starts_with("zh-") {
-        if kana_hangul_count > 0 || other_alpha_count > 0 {
-            return true;
-        }
-        return han_count * 10 < total_alpha * 6;
+        needs_zh
+    } else {
+        needs_en
     }
+}
 
-    !(han_count == 0 && kana_hangul_count == 0 && other_alpha_count == 0 && latin_count > 0)
+fn is_non_natural_token_ascii(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    let is_trim = |b: u8| !b.is_ascii_alphanumeric() && b != b'@' && b != b'#' && b != b'$';
+    let mut start = 0usize;
+    while start < bytes.len() && is_trim(bytes[start]) {
+        start += 1;
+    }
+    let mut end = bytes.len();
+    while end > start && is_trim(bytes[end - 1]) {
+        end -= 1;
+    }
+    if start >= end {
+        return true;
+    }
+    matches!(bytes[start], b'@' | b'#' | b'$') || token[start..end].contains("://")
 }
 
 fn is_non_natural_token(token: &str) -> bool {
@@ -164,6 +199,9 @@ impl TranslationCache {
     }
 
     pub fn peek(&self, tweet_id: u64, target_lang: &str) -> Option<&TranslationEntry> {
+        if self.entries.is_empty() {
+            return None;
+        }
         self.entries
             .get(&(tweet_id, SmolStr::new(target_lang)))
             .map(|slot| &slot.entry)

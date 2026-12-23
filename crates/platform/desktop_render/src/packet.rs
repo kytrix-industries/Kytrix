@@ -565,57 +565,70 @@ impl BatchPlan {
         for &item in packet.items {
             match item {
                 RenderBatch::Quads { start, count } => {
-                    for offset in 0..count {
-                        let qi = start + offset;
-                        let q = packet.quads[qi as usize];
-                        if sc.grid.mask != 0 {
-                            let mid = q.meta[2];
-                            let grp = packet.motion_affine_group(mid);
-                            let next_mode = if grp != 0 {
-                                BatchMotion::Affine(grp)
+                    let mut cur = start;
+                    let end = start + count;
+                    while cur < end {
+                        if sc.grid.mask == 0 {
+                            let rem = end - cur;
+                            if let Some((s, c)) = sc.quad_ranges.last_mut()
+                                && *s + *c == cur
+                            {
+                                *c += rem;
                             } else {
-                                BatchMotion::Static
-                            };
-                            if tex_mode != next_mode {
-                                flush(self, &mut sc, &mut tex_mode);
-                            } else {
-                                let pad = if q.flags() == 0 {
-                                    1.0
-                                } else {
-                                    (nn_f32(q.metrics[1]) * 2.5
-                                        + fin_f32(q.metrics[2], 0.0).abs()
-                                        + fin_f32(q.metrics[4], 0.0)
-                                            .abs()
-                                            .max(fin_f32(q.metrics[5], 0.0).abs())
-                                        + 2.0)
-                                        .max(2.0)
-                                };
-                                let r = xf_rect(
-                                    [
-                                        q.rect[0] - pad,
-                                        q.rect[1] - pad,
-                                        q.rect[2] + pad * 2.0,
-                                        q.rect[3] + pad * 2.0,
-                                    ],
-                                    mid,
-                                    packet,
-                                );
-                                if sc
-                                    .grid
-                                    .any(tile_mask(r, inv_w, inv_h), |(g, _)| overlaps(g, r))
-                                {
-                                    flush(self, &mut sc, &mut tex_mode);
-                                }
+                                sc.quad_ranges.push((cur, rem));
                             }
+                            sc.quad_count += rem;
+                            break;
+                        }
+                        let q = &packet.quads[cur as usize];
+                        let mid = q.meta[2];
+                        let grp = packet.motion_affine_group(mid);
+                        let next_mode = if grp != 0 {
+                            BatchMotion::Affine(grp)
+                        } else {
+                            BatchMotion::Static
+                        };
+                        if tex_mode != next_mode {
+                            flush(self, &mut sc, &mut tex_mode);
+                            continue;
+                        }
+                        let pad = if q.flags() == 0 {
+                            1.0
+                        } else {
+                            (nn_f32(q.metrics[1]) * 2.5
+                                + fin_f32(q.metrics[2], 0.0).abs()
+                                + fin_f32(q.metrics[4], 0.0)
+                                    .abs()
+                                    .max(fin_f32(q.metrics[5], 0.0).abs())
+                                + 2.0)
+                                .max(2.0)
+                        };
+                        let r = xf_rect(
+                            [
+                                q.rect[0] - pad,
+                                q.rect[1] - pad,
+                                q.rect[2] + pad * 2.0,
+                                q.rect[3] + pad * 2.0,
+                            ],
+                            mid,
+                            packet,
+                        );
+                        if sc
+                            .grid
+                            .any(tile_mask(r, inv_w, inv_h), |(g, _)| overlaps(g, r))
+                        {
+                            flush(self, &mut sc, &mut tex_mode);
+                            continue;
                         }
                         if let Some((s, c)) = sc.quad_ranges.last_mut()
-                            && *s + *c == qi
+                            && *s + *c == cur
                         {
                             *c += 1;
                         } else {
-                            sc.quad_ranges.push((qi, 1));
+                            sc.quad_ranges.push((cur, 1));
                         }
                         sc.quad_count += 1;
+                        cur += 1;
                     }
                 }
                 RenderBatch::TexQuads {

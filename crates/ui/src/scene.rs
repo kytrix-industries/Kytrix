@@ -385,26 +385,21 @@ impl Painter<'_> {
         let static_tf = vis.transform.to_affine(lr);
         let has_static_tf = !static_tf.is_identity();
         let has_bd = vis.backdrop_blur.0 > 0.0;
-        let (snap, has_binding) = match self.w.timeline().node_motion_state(node) {
-            Some((s, _)) => (s, true),
-            None => (NodeMotionSnapshot::IDENTITY, false),
-        };
-        let active_opacity = self.w.timeline().node_has_active_opacity(node);
+        let (snap, has_binding, active_opacity, affine_anim) =
+            self.w.timeline().node_paint_motion(node);
         if has_binding && snap.opacity.is_some_and(|o| o <= 0.0) && !active_opacity {
             return;
         }
         let has_out = vis.shadow.is_some() || vis.focus_ring.is_some() || st.has_out;
-        let affine_anim = self.w.timeline().node_has_affine_track(node);
-        let pre_untr = !affine_anim
-            && !self.w.motion().is_affine_animated(w.inherit_slot)
+        if clip != Clip::None
+            && editor_descendants == 0
+            && !has_out
+            && !hits_aabb(dr, w.clip_aabb)
+            && !affine_anim
             && !has_static_tf
             && w.tf.is_identity()
-            && snap.rect_override().is_none();
-        if pre_untr
-            && !hits_aabb(dr, w.clip_aabb)
-            && !has_out
-            && clip != Clip::None
-            && editor_descendants == 0
+            && snap.rect_override().is_none()
+            && !self.w.motion().is_affine_animated(w.inherit_slot)
         {
             self.w.record_culled_clip_root(node);
             return;

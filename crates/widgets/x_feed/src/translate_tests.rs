@@ -40,6 +40,20 @@ fn needs_translation_skips_target_script_urls_handles_and_numbers() {
 
     assert!(needs_translation("東京市場で日経平均が上昇", "zh"));
     assert!(needs_translation("東京市場で日経平均が上昇", "en"));
+
+    assert_eq!(needs_translation_en_zh(""), (false, false));
+    assert_eq!(needs_translation_en_zh("!!! ... ---"), (false, false));
+    assert_eq!(
+        needs_translation_en_zh("https://x.com/1 @user #BTC $ETH 99.5%"),
+        (false, false)
+    );
+    assert_eq!(
+        needs_translation_en_zh("(@user) Macro CPI print"),
+        (false, true)
+    );
+    assert_eq!(needs_translation_en_zh("Café résumé"), (false, true));
+    assert_eq!(needs_translation_en_zh("比特币突破十万美元"), (true, false));
+    assert_eq!(needs_translation_en_zh("한국어 뉴스"), (true, true));
 }
 
 #[test]
