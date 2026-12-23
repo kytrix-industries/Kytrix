@@ -100,8 +100,10 @@ pub struct CryptoWalletsWidget {
     toolbar_dirty: bool,
     status_dirty: bool,
     dialog_dirty: bool,
+    dialog_draft_dirty: bool,
     snap_summary_once: bool,
     suppress_alerts_during_warm: bool,
+    last_reduce_motion: bool,
     last_wall_tick_ms: i64,
     last_status_key: Option<StatusKey>,
 }
@@ -173,8 +175,10 @@ impl Widget for CryptoWalletsWidget {
             toolbar_dirty: true,
             status_dirty: true,
             dialog_dirty: false,
+            dialog_draft_dirty: false,
             snap_summary_once: true,
             suppress_alerts_during_warm: false,
+            last_reduce_motion: ctx.ui.theme.config.reduce_motion || ctx.ui.window.reduce_motion(),
             last_wall_tick_ms: wall_clock_ms(),
             last_status_key: None,
         };
@@ -206,6 +210,17 @@ impl Widget for CryptoWalletsWidget {
             self.batch_tally = None;
             self.dialog_notice_override = None;
             self.dialog_dirty = false;
+            self.dialog_draft_dirty = false;
+        }
+
+        if self.view.needs_deferred_token_refresh() {
+            self.view.sync_open_filter_popover_tokens(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                &ctx.host.language,
+                &self.config,
+                self.engine.tokens(),
+            );
         }
 
         self.drain_session_limits();
@@ -255,14 +270,20 @@ impl Widget for CryptoWalletsWidget {
             self.snap_summary_once = true;
         }
 
-        let clock_s = ctx.ui.window.clock_s();
+        let reduce_motion = ctx.ui.theme.config.reduce_motion || ctx.ui.window.reduce_motion();
+        if reduce_motion != self.last_reduce_motion {
+            self.last_reduce_motion = reduce_motion;
+            self.stream_dirty = true;
+        }
+
         if ui_dirty
             || self.stream_dirty
             || self.summary_dirty
             || self.toolbar_dirty
             || self.status_dirty
             || self.dialog_dirty
-            || self.flash.has_active(clock_s)
+            || self.dialog_draft_dirty
+            || !self.pending_flash.is_empty()
         {
             self.reconcile_frame(ctx, false);
         }
@@ -457,9 +478,7 @@ impl CryptoWalletsWidget {
             }
             self.sync_engine_monitored_and_config();
             self.suppress_alerts_during_warm = true;
-            for tx in warm_state.transfers.into_iter().rev() {
-                let _ = self.engine.push_transfer(tx);
-            }
+            self.engine.hydrate_transfers(warm_state.transfers);
             self.suppress_alerts_during_warm = false;
             self.pending_scroll_anchor = Some(warm_state.scroll_offset);
         } else {
@@ -688,7 +707,6 @@ impl CryptoWalletsWidget {
             if self.view.is_filter_popup_open() {
                 let eth = self.eth_selections.as_deref().unwrap_or(&[]);
                 let sol = self.sol_selections.as_deref().unwrap_or(&[]);
-                let tokens = self.engine.tokens().distinct_symbols();
                 self.view.sync_open_filter_popover(
                     ctx.ui.window,
                     &ctx.ui.theme,
@@ -696,7 +714,7 @@ impl CryptoWalletsWidget {
                     &self.config,
                     eth,
                     sol,
-                    &tokens,
+                    self.engine.tokens(),
                 );
             }
         }
@@ -787,17 +805,12 @@ impl CryptoWalletsWidget {
             self.summary_dirty = true;
             self.status_dirty = true;
             if any_matched && self.view.is_filter_popup_open() {
-                let eth = self.eth_selections.as_deref().unwrap_or(&[]);
-                let sol = self.sol_selections.as_deref().unwrap_or(&[]);
-                let tokens = self.engine.tokens().distinct_symbols();
-                self.view.sync_open_filter_popover(
+                self.view.sync_open_filter_popover_tokens(
                     ctx.ui.window,
                     &ctx.ui.theme,
                     &ctx.host.language,
                     &self.config,
-                    eth,
-                    sol,
-                    &tokens,
+                    self.engine.tokens(),
                 );
             }
         }
@@ -847,8 +860,12 @@ impl CryptoWalletsWidget {
                 }
                 ViewAction::SearchChanged(q) => {
                     if self.search_query != q {
+                        let effective_changed =
+                            !self.search_query.trim().eq_ignore_ascii_case(q.trim());
                         self.search_query = q;
-                        filter_changed = true;
+                        if effective_changed {
+                            filter_changed = true;
+                        }
                     }
                 }
                 ViewAction::ToggleFilterPopover => {
@@ -859,14 +876,13 @@ impl CryptoWalletsWidget {
                         self.hide_hover_card(ctx);
                         let eth = self.eth_selections.as_deref().unwrap_or(&[]);
                         let sol = self.sol_selections.as_deref().unwrap_or(&[]);
-                        let tokens = self.engine.tokens().distinct_symbols();
                         self.view.open_filter_popover(
                             &mut ctx.ui,
                             &ctx.host.language,
                             &self.config,
                             eth,
                             sol,
-                            &tokens,
+                            self.engine.tokens(),
                         );
                     }
                 }
@@ -1015,8 +1031,12 @@ impl CryptoWalletsWidget {
                         || self.view.is_context_menu_open()
                         || self.dialog.is_open()
                     {
-                        self.hovered_target = None;
-                        self.hide_hover_card(ctx);
+                        if self.hovered_target.is_some() {
+                            self.hovered_target = None;
+                            self.view
+                                .sync_hover_overlay(ctx.ui.window, &ctx.ui.theme, None);
+                            self.hide_hover_card(ctx);
+                        }
                     } else {
                         let target = self.view.hit_test_row(
                             ctx.ui.window,
@@ -1024,15 +1044,17 @@ impl CryptoWalletsWidget {
                             self.scroll.offset,
                             &self.engine,
                         );
-                        self.hovered_target = target;
-                        let overlay = target.and_then(|t| {
-                            self.engine
-                                .filtered_meta(t.index)
-                                .map(|m| (t, m.direction()))
-                        });
-                        self.view
-                            .sync_hover_overlay(ctx.ui.window, &ctx.ui.theme, overlay);
-                        self.sync_hover_card(ctx, target);
+                        if target != self.hovered_target {
+                            self.hovered_target = target;
+                            let overlay = target.and_then(|t| {
+                                self.engine
+                                    .filtered_meta(t.index)
+                                    .map(|m| (t, m.direction()))
+                            });
+                            self.view
+                                .sync_hover_overlay(ctx.ui.window, &ctx.ui.theme, overlay);
+                            self.sync_hover_card(ctx, target);
+                        }
                     }
                 }
                 ViewAction::HoverLeave => {
@@ -1169,7 +1191,6 @@ impl CryptoWalletsWidget {
         if (config_changed || filter_changed) && self.view.is_filter_popup_open() {
             let eth = self.eth_selections.as_deref().unwrap_or(&[]);
             let sol = self.sol_selections.as_deref().unwrap_or(&[]);
-            let tokens = self.engine.tokens().distinct_symbols();
             self.view.sync_open_filter_popover(
                 ctx.ui.window,
                 &ctx.ui.theme,
@@ -1177,7 +1198,7 @@ impl CryptoWalletsWidget {
                 &self.config,
                 eth,
                 sol,
-                &tokens,
+                self.engine.tokens(),
             );
         }
     }
@@ -1195,6 +1216,7 @@ impl CryptoWalletsWidget {
                     self.batch_tally = None;
                     self.dialog_notice_override = None;
                     self.dialog_dirty = false;
+                    self.dialog_draft_dirty = false;
                 }
                 DialogAction::Refresh => {
                     if self.signed_in {
@@ -1214,8 +1236,10 @@ impl CryptoWalletsWidget {
                     }
                 }
                 DialogAction::DraftChanged(raw) => {
-                    self.dialog.set_draft_input(raw);
-                    self.dialog_dirty = true;
+                    if self.dialog.draft_input() != raw.as_str() {
+                        self.dialog.set_draft_input(raw);
+                        self.dialog_draft_dirty = true;
+                    }
                 }
                 DialogAction::SubmitBatchAdd => {
                     self.handle_submit_batch_add(ctx);
@@ -1602,8 +1626,7 @@ impl CryptoWalletsWidget {
             self.scroll.clamp_to(self.engine.filtered_len(), cap);
         }
 
-        let clock_s = ctx.ui.window.clock_s();
-        if force || self.stream_dirty || self.flash.has_active(clock_s) {
+        if force || self.stream_dirty || !self.pending_flash.is_empty() {
             self.stream_dirty = false;
             let tz_offset = ctx.host.current_time_zone(ctx.reactive);
             let candidates = std::mem::take(&mut self.pending_flash);
@@ -1664,12 +1687,22 @@ impl CryptoWalletsWidget {
 
         if self.dialog_dirty && self.dialog.is_open() {
             self.dialog_dirty = false;
+            self.dialog_draft_dirty = false;
             self.sync_dialog(ctx);
+        } else if self.dialog_draft_dirty && self.dialog.is_open() {
+            self.dialog_draft_dirty = false;
+            let mutating = self.service.as_ref().is_some_and(|svc| {
+                svc.is_mutating_chain(WalletChain::Ethereum)
+                    || svc.is_mutating_chain(WalletChain::Solana)
+            });
+            self.dialog
+                .sync_draft_only(&mut ctx.ui, self.signed_in, mutating, &ctx.host.language);
         }
     }
 
     fn sync_dialog(&mut self, ctx: &mut WidgetContext<'_>) {
         self.dialog_dirty = false;
+        self.dialog_draft_dirty = false;
         let eth_sel = self.eth_selections.as_deref();
         let sol_sel = self.sol_selections.as_deref();
         let fetching = self.eth_fetching || self.sol_fetching;

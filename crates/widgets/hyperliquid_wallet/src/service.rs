@@ -571,7 +571,18 @@ async fn run_wallet_core_inner(args: &WalletCoreArgs) -> Result<(), WalletError>
     };
 
     let mut initial_fills = fills_recent;
-    initial_fills.extend(fills_hist);
+    if !fills_hist.is_empty() {
+        let mut seen: ahash::AHashSet<(u64, market_model::instrument::ListingKey, UnixMillis)> =
+            ahash::AHashSet::with_capacity(initial_fills.len() + fills_hist.len());
+        for f in &initial_fills {
+            seen.insert((f.tid, f.listing.clone(), f.timestamp));
+        }
+        for f in fills_hist {
+            if seen.insert((f.tid, f.listing.clone(), f.timestamp)) {
+                initial_fills.push(f);
+            }
+        }
+    }
     let mut last_fill_ms = initial_fills
         .iter()
         .map(|f| f.timestamp.as_i64())

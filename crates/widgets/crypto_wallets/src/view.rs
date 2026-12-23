@@ -24,6 +24,7 @@ use ui::{
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
         select::{MultiSelect, MultiSelectHandle, Select, SelectHandle, SelectOption},
         toggle::{Switch, SwitchHandle},
+        virtual_list::KeyedSlotPool,
     },
     event::{KeyCode, PointerButton},
     interaction::{EventPhase, PopupAlign, PopupId, PopupSide, Propagation, RoutedEvent},
@@ -52,7 +53,9 @@ use crate::{
         AssetKindMask, ChainFilter, CryptoWalletsConfig, DirectionFilter, EthExplorer,
         MinUsdFilter, SolExplorer, SummaryWindow, TxKindMask,
     },
-    engine::{TransferDirection, TransferMeta, TransferTier, WalletEngine, WindowSummary},
+    engine::{
+        TokenTable, TransferDirection, TransferMeta, TransferTier, WalletEngine, WindowSummary,
+    },
     explorer::{token_explorer_label_key, tx_explorer_label_key},
     flash::{FlashCandidate, FlashReconcileFlags, FlashTone, SlotFlashAction, WalletFlashTracker},
     format::{
@@ -196,6 +199,8 @@ struct RowSlotDom {
     compact_kind_node: NodeId,
     active: bool,
     bound_id: Option<u64>,
+    last_tier_mode: Option<ResponsiveTier>,
+    last_meta_rev: u64,
     last_chain: Option<WalletChain>,
     last_dir: Option<TransferDirection>,
     last_tier: TransferTier,
@@ -212,10 +217,14 @@ struct RowSlotDom {
     flash_active: bool,
     accent_width: f32,
     bar_initialized: bool,
+    last_translate_y: f32,
     last_y: f32,
     last_h: f32,
     last_bar_x: f32,
     last_bar_w: f32,
+    last_slot_x: f32,
+    last_slot_w: f32,
+    a11y_dirty: bool,
 }
 
 struct HoverOverlayPair {
@@ -242,6 +251,8 @@ struct StreamPool {
     scrollbar: OverlayScrollbarHandle,
     row_h_cell: Rc<Cell<f32>>,
     rows: Vec<RowSlotDom>,
+    keyed: KeyedSlotPool<u64>,
+    keyed_cap: usize,
     visible_count: usize,
     last_rect: LogicalRect,
     last_tier: ResponsiveTier,
@@ -259,6 +270,8 @@ struct FilterPopoverDom {
     tokens_pool: Vec<SmolStr>,
     tokens_shared: Rc<RefCell<Vec<SmolStr>>>,
     token_select: SelectHandle,
+    last_tokens_rev: u64,
+    tokens_refresh_pending: bool,
     asset_select: MultiSelectHandle,
     tx_select: MultiSelectHandle,
     min_usd_select: SelectHandle,
@@ -1021,9 +1034,18 @@ impl CryptoWalletsView {
             }
         }
 
+        self.pool
+            .keyed
+            .reconcile(self.pool.visible_scratch.iter().map(|m| m.id));
+        for &vac_slot in self.pool.keyed.vacated() {
+            deactivate_row_slot(ui.window, &mut self.pool.rows[vac_slot]);
+        }
+
         self.pool.prev_ids_scratch.clear();
-        for slot in self.pool.rows.iter().take(self.pool.visible_scratch.len()) {
-            self.pool.prev_ids_scratch.push(slot.bound_id);
+        for binding in self.pool.keyed.bindings() {
+            self.pool
+                .prev_ids_scratch
+                .push(self.pool.rows[binding.slot].bound_id);
         }
 
         flash.reconcile(
@@ -1043,18 +1065,30 @@ impl CryptoWalletsView {
         let slot_w = slot_rect.size.width.value();
         let right_edge = left_edge + slot_w;
         let tz_secs = tz_offset.whole_seconds();
+        let a11y_active = ui.window.is_a11y_active();
+        let meta_rev = engine.meta_rev();
         let p = theme.palette;
 
-        let eth_lbl = lang.text("widget.crypto_wallets.chain_eth");
-        let sol_lbl = lang.text("widget.crypto_wallets.chain_sol");
+        let mut eth_lbl_cache: Option<SmolStr> = None;
+        let mut sol_lbl_cache: Option<SmolStr> = None;
 
         self.pool.visible_count = self.pool.visible_scratch.len();
-        for (idx, meta) in self.pool.visible_scratch.iter().enumerate() {
-            let slot = &mut self.pool.rows[idx];
+        for &binding in self.pool.keyed.bindings() {
+            let vis_idx = binding.visible_index;
+            let slot_idx = binding.slot;
+            let meta = &self.pool.visible_scratch[vis_idx];
+            let slot = &mut self.pool.rows[slot_idx];
             let flash_tone = FlashTone::from_direction(meta.direction());
             let tone_col = tone_color(&theme, flash_tone);
             let tier = meta.tier();
             let vol_ratio = engine.format_volume_ratio(meta);
+
+            let content_changed = !binding.reused
+                || force_styles
+                || slot.bound_id != Some(meta.id)
+                || slot.last_tier_mode != Some(tier_mode)
+                || slot.last_meta_rev != meta_rev;
+            let tz_changed = slot.last_tz_secs != tz_secs;
 
             if !slot.active {
                 slot.active = true;
@@ -1064,132 +1098,173 @@ impl CryptoWalletsView {
                 ui.window.set_a11y_hidden(slot.row_node, false);
             }
 
-            let chain = meta.chain();
-            if force_styles || slot.last_chain != Some(chain) {
-                slot.last_chain = Some(chain);
-                let (c_lbl, c_fg, c_bg) = match chain {
-                    WalletChain::Ethereum => (eth_lbl.clone(), p.info, p.info_soft),
-                    WalletChain::Solana => (sol_lbl.clone(), p.accent, p.accent_soft),
+            if content_changed {
+                let chain = meta.chain();
+                if force_styles || slot.last_chain != Some(chain) {
+                    slot.last_chain = Some(chain);
+                    let (c_lbl, c_fg, c_bg) = match chain {
+                        WalletChain::Ethereum => (
+                            eth_lbl_cache
+                                .get_or_insert_with(|| lang.text("widget.crypto_wallets.chain_eth"))
+                                .clone(),
+                            p.info,
+                            p.info_soft,
+                        ),
+                        WalletChain::Solana => (
+                            sol_lbl_cache
+                                .get_or_insert_with(|| lang.text("widget.crypto_wallets.chain_sol"))
+                                .clone(),
+                            p.accent,
+                            p.accent_soft,
+                        ),
+                    };
+                    let _ = ui.window.set_visual_style(
+                        slot.chain_badge_box,
+                        VisualStyle::default()
+                            .with_background(c_bg)
+                            .with_radius(theme.radius.base),
+                    );
+                    ui.window.set_text_content_paint_only(
+                        slot.chain_badge_text,
+                        TextContent::styled(c_lbl, badge_text_style(&theme, c_fg)),
+                    );
+                }
+
+                let dir = meta.direction();
+                if force_styles || slot.last_dir != Some(dir) {
+                    slot.last_dir = Some(dir);
+                    let (d_fg, d_bg) = direction_badge_colors(&theme, dir);
+                    let _ = ui.window.set_visual_style(
+                        slot.dir_badge_box,
+                        VisualStyle::default()
+                            .with_background(d_bg)
+                            .with_radius(theme.radius.base),
+                    );
+                    ui.window.set_text_content_paint_only(
+                        slot.dir_badge_text,
+                        TextContent::styled(
+                            SmolStr::new_static(dir.badge_label()),
+                            badge_text_style(&theme, d_fg),
+                        ),
+                    );
+                }
+
+                let tx_kind = meta.tx_kind();
+                let kind_text = lang.text(tx_kind_label_key(tx_kind));
+                if force_styles || slot.last_kind_text != kind_text {
+                    slot.last_kind_text = kind_text.clone();
+                    ui.window.set_text_content_paint_only(
+                        slot.kind_badge_text,
+                        TextContent::styled(kind_text, badge_text_style(&theme, p.text_secondary)),
+                    );
+                }
+
+                if tier_mode == ResponsiveTier::Compact {
+                    let asset_kind = meta.asset_kind();
+                    let full_kind = format_smolstr!(
+                        "{} · {}",
+                        lang.text(asset_kind_label_key(asset_kind)),
+                        slot.last_kind_text
+                    );
+                    if force_styles
+                        || slot.last_tier_mode != Some(tier_mode)
+                        || slot.last_compact_kind_text != full_kind
+                    {
+                        slot.last_compact_kind_text = full_kind.clone();
+                        ui.window.set_text_content_paint_only(
+                            slot.compact_kind_node,
+                            TextContent::styled(
+                                full_kind,
+                                single_line_meta_style(&theme, p.text_muted, TextAlign::End),
+                            ),
+                        );
+                    }
+                }
+
+                let sym = engine
+                    .tokens()
+                    .get(meta.token_id)
+                    .map_or("", |t| t.symbol.as_str());
+                let amt = engine
+                    .payload(meta)
+                    .map_or("--", |pl| pl.amount_display.as_str());
+                let amt_text = format_smolstr!("{amt} {sym}");
+                if force_styles || slot.last_amount_text != amt_text {
+                    slot.last_amount_text = amt_text.clone();
+                    ui.window.set_text_content_paint_only(
+                        slot.amount_node,
+                        TextContent::styled(amt_text, amount_text_style(&theme, p.text_primary)),
+                    );
+                }
+
+                let usd_text = if meta.has_usd() {
+                    format_compact_usd(meta.usd_value)
+                } else {
+                    SmolStr::new_static("--")
                 };
-                let _ = ui.window.set_visual_style(
-                    slot.chain_badge_box,
-                    VisualStyle::default()
-                        .with_background(c_bg)
-                        .with_radius(theme.radius.base),
-                );
-                ui.window.set_text_content_paint_only(
-                    slot.chain_badge_text,
-                    TextContent::styled(c_lbl, badge_text_style(&theme, c_fg)),
-                );
+                if force_styles || slot.last_usd_text != usd_text || slot.last_tier != tier {
+                    slot.last_usd_text = usd_text.clone();
+                    let usd_col = match tier {
+                        TransferTier::Normal => p.text_primary,
+                        TransferTier::Large | TransferTier::Whale => tone_col,
+                    };
+                    ui.window.set_text_content_paint_only(
+                        slot.usd_node,
+                        TextContent::styled(
+                            usd_text,
+                            numeric_text_style(&theme, usd_col, TextAlign::End),
+                        ),
+                    );
+                }
+
+                let from_disp = engine.addresses().display_name(meta.from_addr);
+                let to_disp = engine.addresses().display_name(meta.to_addr);
+                let parties_text = format_smolstr!("{from_disp} → {to_disp}");
+                if force_styles
+                    || slot.last_tier_mode != Some(tier_mode)
+                    || slot.last_parties_text != parties_text
+                {
+                    slot.last_parties_text = parties_text.clone();
+                    let ts = parties_text_style(&theme, p.text_secondary);
+                    match tier_mode {
+                        ResponsiveTier::Wide => {
+                            ui.window.set_text_content_paint_only(
+                                slot.wide_parties_node,
+                                TextContent::styled(parties_text, ts),
+                            );
+                        }
+                        ResponsiveTier::Compact => {
+                            ui.window.set_text_content_paint_only(
+                                slot.compact_parties_node,
+                                TextContent::styled(parties_text, ts),
+                            );
+                        }
+                    }
+                }
+
+                slot.last_tier_mode = Some(tier_mode);
+                slot.last_meta_rev = meta_rev;
+                slot.bound_id = Some(meta.id);
+                slot.last_tier = tier;
+                slot.a11y_dirty = true;
             }
 
-            let dir = meta.direction();
-            if force_styles || slot.last_dir != Some(dir) {
-                slot.last_dir = Some(dir);
-                let (d_fg, d_bg) = direction_badge_colors(&theme, dir);
-                let _ = ui.window.set_visual_style(
-                    slot.dir_badge_box,
-                    VisualStyle::default()
-                        .with_background(d_bg)
-                        .with_radius(theme.radius.base),
-                );
-                ui.window.set_text_content_paint_only(
-                    slot.dir_badge_text,
-                    TextContent::styled(
-                        SmolStr::new_static(dir.badge_label()),
-                        badge_text_style(&theme, d_fg),
-                    ),
-                );
-            }
-
-            let tx_kind = meta.tx_kind();
-            let asset_kind = meta.asset_kind();
-            let kind_text = lang.text(tx_kind_label_key(tx_kind));
-            if force_styles || slot.last_kind_text != kind_text {
-                slot.last_kind_text = kind_text.clone();
-                ui.window.set_text_content_paint_only(
-                    slot.kind_badge_text,
-                    TextContent::styled(kind_text, badge_text_style(&theme, p.text_secondary)),
-                );
-            }
-            let full_kind = format_smolstr!(
-                "{} · {}",
-                lang.text(asset_kind_label_key(asset_kind)),
-                slot.last_kind_text
-            );
-            if force_styles || slot.last_compact_kind_text != full_kind {
-                slot.last_compact_kind_text = full_kind.clone();
-                ui.window.set_text_content_paint_only(
-                    slot.compact_kind_node,
-                    TextContent::styled(
-                        full_kind,
-                        single_line_meta_style(&theme, p.text_muted, TextAlign::End),
-                    ),
-                );
-            }
-
-            let sym = engine
-                .tokens()
-                .get(meta.token_id)
-                .map_or("", |t| t.symbol.as_str());
-            let amt = engine
-                .payload(meta)
-                .map_or("--", |pl| pl.amount_display.as_str());
-            let amt_text = format_smolstr!("{amt} {sym}");
-            if force_styles || slot.last_amount_text != amt_text {
-                slot.last_amount_text = amt_text.clone();
-                ui.window.set_text_content_paint_only(
-                    slot.amount_node,
-                    TextContent::styled(amt_text, amount_text_style(&theme, p.text_primary)),
-                );
-            }
-
-            let usd_text = if meta.has_usd() {
-                format_compact_usd(meta.usd_value)
-            } else {
-                SmolStr::new_static("--")
-            };
-            if force_styles || slot.last_usd_text != usd_text || slot.last_tier != tier {
-                slot.last_usd_text = usd_text.clone();
-                let usd_col = match tier {
-                    TransferTier::Normal => p.text_primary,
-                    TransferTier::Large | TransferTier::Whale => tone_col,
-                };
-                ui.window.set_text_content_paint_only(
-                    slot.usd_node,
-                    TextContent::styled(
-                        usd_text,
-                        numeric_text_style(&theme, usd_col, TextAlign::End),
-                    ),
-                );
-            }
-
-            let from_disp = engine.addresses().display_name(meta.from_addr);
-            let to_disp = engine.addresses().display_name(meta.to_addr);
-            let parties_text = format_smolstr!("{from_disp} → {to_disp}");
-            if force_styles || slot.last_parties_text != parties_text {
-                slot.last_parties_text = parties_text.clone();
-                let ts = parties_text_style(&theme, p.text_secondary);
-                ui.window.set_text_content_paint_only(
-                    slot.wide_parties_node,
-                    TextContent::styled(parties_text.clone(), ts.clone()),
-                );
-                ui.window.set_text_content_paint_only(
-                    slot.compact_parties_node,
-                    TextContent::styled(parties_text, ts),
-                );
-            }
-
-            let ts_changed = force_styles
-                || slot.last_ts != Some(meta.timestamp_ms)
-                || slot.last_tz_secs != tz_secs;
-            let id_changed = force_styles || slot.bound_id != Some(meta.id);
-            if ts_changed || id_changed {
+            let ts_changed = force_styles || slot.last_ts != Some(meta.timestamp_ms) || tz_changed;
+            let need_a11y = a11y_active && (content_changed || slot.a11y_dirty);
+            if ts_changed || need_a11y {
                 let time_text = format_time_hms(meta.timestamp_ms, tz_offset);
-                if id_changed {
+                if need_a11y {
+                    let sym = engine
+                        .tokens()
+                        .get(meta.token_id)
+                        .map_or("", |t| t.symbol.as_str());
+                    let amt = engine
+                        .payload(meta)
+                        .map_or("--", |pl| pl.amount_display.as_str());
                     let a11y = format_transfer_a11y(lang, amt, sym, time_text.as_str());
                     ui.window
                         .set_a11y(slot.row_node, accesskit::Role::Row, a11y, None);
+                    slot.a11y_dirty = false;
                 }
                 if ts_changed {
                     ui.window.set_text_content_paint_only(
@@ -1204,18 +1279,26 @@ impl CryptoWalletsView {
                 }
             }
 
-            slot.bound_id = Some(meta.id);
-            slot.last_tier = tier;
-
             if has_rect {
-                let (row_y, row_actual_h) = row_node_vertical_span(
+                let (base_y, row_actual_h) = row_node_vertical_span(
                     ui.window,
                     Some(slot.row_node),
                     slot_rect,
                     eff_row_h,
-                    idx,
+                    slot_idx,
                 );
-                let bar_y = row_y + bar_inset;
+                let target_y = slot_rect.origin.y.value() + (vis_idx as f32) * eff_row_h;
+                let translate_y = target_y - base_y;
+                if !slot.bar_initialized || (slot.last_translate_y - translate_y).abs() > 0.05 {
+                    ui.window.set_motion_scalar(
+                        slot.row_node,
+                        PropertyKind::TranslateY,
+                        translate_y,
+                    );
+                    slot.last_translate_y = translate_y;
+                }
+
+                let bar_y = target_y + bar_inset;
                 let bar_h = (row_actual_h - bar_inset * 2.0).max(2.0);
                 let target_w = if vol_ratio > 0.002 {
                     (slot_w * clamp_f32(vol_ratio, 0.0, 1.0)).max(2.0)
@@ -1277,10 +1360,17 @@ impl CryptoWalletsView {
                     slot.last_bar_w = target_w;
                 }
 
-                ui.window
-                    .set_motion_scalar(slot.flash_bar, PropertyKind::RectX, left_edge);
-                ui.window
-                    .set_motion_scalar(slot.flash_bar, PropertyKind::RectW, slot_w);
+                let slot_xw_changed = !slot.bar_initialized
+                    || (slot.last_slot_x - left_edge).abs() > 0.25
+                    || (slot.last_slot_w - slot_w).abs() > 0.25;
+                if slot_xw_changed {
+                    ui.window
+                        .set_motion_scalar(slot.flash_bar, PropertyKind::RectX, left_edge);
+                    ui.window
+                        .set_motion_scalar(slot.flash_bar, PropertyKind::RectW, slot_w);
+                    slot.last_slot_x = left_edge;
+                    slot.last_slot_w = slot_w;
+                }
 
                 let want_accent_w = match tier {
                     TransferTier::Normal => 0.0,
@@ -1288,14 +1378,20 @@ impl CryptoWalletsView {
                     TransferTier::Whale => WHALE_ACCENT_WIDTH_PX,
                 };
                 if want_accent_w > 0.0 {
-                    ui.window
-                        .set_motion_scalar(slot.tier_accent, PropertyKind::RectX, left_edge);
-                    ui.window.set_motion_scalar(
-                        slot.tier_accent,
-                        PropertyKind::RectW,
-                        want_accent_w,
-                    );
-                    if (slot.accent_width - want_accent_w).abs() > 0.05 || !slot.bar_initialized {
+                    if slot_xw_changed
+                        || (slot.accent_width - want_accent_w).abs() > 0.05
+                        || !slot.bar_initialized
+                    {
+                        ui.window.set_motion_scalar(
+                            slot.tier_accent,
+                            PropertyKind::RectX,
+                            left_edge,
+                        );
+                        ui.window.set_motion_scalar(
+                            slot.tier_accent,
+                            PropertyKind::RectW,
+                            want_accent_w,
+                        );
                         ui.window
                             .set_motion_scalar(slot.tier_accent, PropertyKind::Opacity, 1.0);
                         slot.accent_width = want_accent_w;
@@ -1311,21 +1407,12 @@ impl CryptoWalletsView {
                 let flash_action = self
                     .pool
                     .flash_scratch
-                    .get(idx)
+                    .get(vis_idx)
                     .copied()
                     .unwrap_or(SlotFlashAction::EnsureOff);
                 apply_slot_flash(ui.window, &theme, slot, flash_action, force_styles);
                 slot.bar_initialized = true;
             }
-        }
-
-        for slot in self
-            .pool
-            .rows
-            .iter_mut()
-            .skip(self.pool.visible_scratch.len())
-        {
-            deactivate_row_slot(ui.window, slot);
         }
 
         sync_jump_pill(
@@ -1555,6 +1642,7 @@ impl CryptoWalletsView {
         self.pool.last_rect = window.node_screen_rect(self.pool.slot);
         self.pool.last_eff_row_h = effective_row_height(window, self.responsive_tier);
         self.pool.visible_count = 0;
+        self.pool.keyed.clear();
         for slot in &mut self.pool.rows {
             deactivate_row_slot(window, slot);
         }
@@ -1675,9 +1763,11 @@ impl CryptoWalletsView {
         config: &CryptoWalletsConfig,
         eth_selections: &[WalletSelection],
         sol_selections: &[WalletSelection],
-        distinct_tokens: &[SmolStr],
+        tokens_table: &TokenTable,
     ) {
         self.close_popup(ui.window);
+        let distinct_tokens = tokens_table.distinct_symbols();
+        let initial_tokens_rev = tokens_table.distinct_symbols_rev();
         let wallets_pool =
             build_wallets_pool(eth_selections, sol_selections, &config.selected_wallets);
         let wallets_shared = Rc::new(RefCell::new(wallets_pool.clone()));
@@ -1696,7 +1786,7 @@ impl CryptoWalletsView {
             .filter_map(|k| wallets_pool.iter().position(|p| p == k))
             .collect();
 
-        let tokens_pool: Vec<SmolStr> = distinct_tokens.to_vec();
+        let tokens_pool: Vec<SmolStr> = distinct_tokens;
         let tokens_shared = Rc::new(RefCell::new(tokens_pool.clone()));
         let mut token_options = Vec::with_capacity(tokens_pool.len() + 1);
         token_options.push(SelectOption::new(
@@ -2089,6 +2179,8 @@ impl CryptoWalletsView {
                         tokens_pool,
                         tokens_shared,
                         token_select,
+                        last_tokens_rev: initial_tokens_rev,
+                        tokens_refresh_pending: false,
                         asset_select,
                         tx_select,
                         min_usd_select,
@@ -2129,6 +2221,61 @@ impl CryptoWalletsView {
         }
     }
 
+    pub fn needs_deferred_token_refresh(&self) -> bool {
+        matches!(
+            &self.active_popup,
+            Some(ActivePopup::FilterPopover { dom, .. })
+                if dom.tokens_refresh_pending && !dom.token_select.is_open()
+        )
+    }
+
+    pub fn sync_open_filter_popover_tokens(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        lang: &LanguageState,
+        config: &CryptoWalletsConfig,
+        tokens_table: &TokenTable,
+    ) {
+        let Some(ActivePopup::FilterPopover { dom, .. }) = &mut self.active_popup else {
+            return;
+        };
+        let rev = tokens_table.distinct_symbols_rev();
+        if dom.last_tokens_rev == rev && !dom.tokens_refresh_pending {
+            return;
+        }
+        if dom.token_select.is_open() {
+            dom.tokens_refresh_pending = true;
+            return;
+        }
+        dom.last_tokens_rev = rev;
+        dom.tokens_refresh_pending = false;
+        let next_tokens = tokens_table.distinct_symbols();
+        if dom.tokens_pool != next_tokens {
+            let token_idx = config
+                .selected_token
+                .as_ref()
+                .and_then(|t| {
+                    next_tokens
+                        .iter()
+                        .position(|s| s.eq_ignore_ascii_case(t.as_str()))
+                })
+                .map_or(0, |i| i + 1);
+            dom.tokens_pool = next_tokens.clone();
+            *dom.tokens_shared.borrow_mut() = next_tokens.clone();
+            let mut opts = Vec::with_capacity(next_tokens.len() + 1);
+            opts.push(SelectOption::new(
+                "__all__",
+                lang.text("widget.crypto_wallets.min_usd_all"),
+            ));
+            for sym in &next_tokens {
+                opts.push(SelectOption::new(sym.clone(), sym.clone()));
+            }
+            dom.token_select
+                .set_options(window, opts, Some(token_idx), theme);
+        }
+    }
+
     pub fn sync_open_filter_popover(
         &mut self,
         window: &mut Window,
@@ -2137,7 +2284,7 @@ impl CryptoWalletsView {
         config: &CryptoWalletsConfig,
         eth_selections: &[WalletSelection],
         sol_selections: &[WalletSelection],
-        distinct_tokens: &[SmolStr],
+        tokens_table: &TokenTable,
     ) {
         let Some(ActivePopup::FilterPopover { dom, .. }) = &mut self.active_popup else {
             return;
@@ -2173,30 +2320,61 @@ impl CryptoWalletsView {
                 .set_selected(window, wallet_indices, theme);
         }
 
-        let next_tokens: Vec<SmolStr> = distinct_tokens.to_vec();
-        let token_idx = config
-            .selected_token
-            .as_ref()
-            .and_then(|t| {
-                next_tokens
-                    .iter()
-                    .position(|s| s.eq_ignore_ascii_case(t.as_str()))
-            })
-            .map_or(0, |i| i + 1);
-        if dom.tokens_pool != next_tokens {
-            dom.tokens_pool = next_tokens.clone();
-            *dom.tokens_shared.borrow_mut() = next_tokens.clone();
-            let mut opts = Vec::with_capacity(next_tokens.len() + 1);
-            opts.push(SelectOption::new(
-                "__all__",
-                lang.text("widget.crypto_wallets.min_usd_all"),
-            ));
-            for sym in &next_tokens {
-                opts.push(SelectOption::new(sym.clone(), sym.clone()));
+        let rev = tokens_table.distinct_symbols_rev();
+        if dom.last_tokens_rev != rev || dom.tokens_refresh_pending {
+            if dom.token_select.is_open() {
+                dom.tokens_refresh_pending = true;
+            } else {
+                dom.last_tokens_rev = rev;
+                dom.tokens_refresh_pending = false;
+                let next_tokens = tokens_table.distinct_symbols();
+                if dom.tokens_pool != next_tokens {
+                    let token_idx = config
+                        .selected_token
+                        .as_ref()
+                        .and_then(|t| {
+                            next_tokens
+                                .iter()
+                                .position(|s| s.eq_ignore_ascii_case(t.as_str()))
+                        })
+                        .map_or(0, |i| i + 1);
+                    dom.tokens_pool = next_tokens.clone();
+                    *dom.tokens_shared.borrow_mut() = next_tokens.clone();
+                    let mut opts = Vec::with_capacity(next_tokens.len() + 1);
+                    opts.push(SelectOption::new(
+                        "__all__",
+                        lang.text("widget.crypto_wallets.min_usd_all"),
+                    ));
+                    for sym in &next_tokens {
+                        opts.push(SelectOption::new(sym.clone(), sym.clone()));
+                    }
+                    dom.token_select
+                        .set_options(window, opts, Some(token_idx), theme);
+                } else {
+                    let token_idx = config
+                        .selected_token
+                        .as_ref()
+                        .and_then(|t| {
+                            dom.tokens_pool
+                                .iter()
+                                .position(|s| s.eq_ignore_ascii_case(t.as_str()))
+                        })
+                        .map_or(0, |i| i + 1);
+                    let _ = dom
+                        .token_select
+                        .set_selected(window, Some(token_idx), theme);
+                }
             }
-            dom.token_select
-                .set_options(window, opts, Some(token_idx), theme);
         } else {
+            let token_idx = config
+                .selected_token
+                .as_ref()
+                .and_then(|t| {
+                    dom.tokens_pool
+                        .iter()
+                        .position(|s| s.eq_ignore_ascii_case(t.as_str()))
+                })
+                .map_or(0, |i| i + 1);
             let _ = dom
                 .token_select
                 .set_selected(window, Some(token_idx), theme);
@@ -3180,6 +3358,8 @@ fn mount_stream_pool(
         scrollbar,
         row_h_cell,
         rows: Vec::with_capacity(32),
+        keyed: KeyedSlotPool::with_capacity(0),
+        keyed_cap: 0,
         visible_count: 0,
         last_rect: LogicalRect::ZERO,
         last_tier: tier,
@@ -3197,6 +3377,21 @@ fn ensure_pool_capacity(
     required: usize,
     tier: ResponsiveTier,
 ) {
+    if pool.keyed_cap != required {
+        if required > pool.keyed_cap {
+            pool.keyed.ensure_capacity(required);
+            pool.keyed_cap = required;
+        } else {
+            pool.keyed.clear();
+            for &vac in pool.keyed.vacated() {
+                if let Some(slot) = pool.rows.get_mut(vac) {
+                    deactivate_row_slot(ui.window, slot);
+                }
+            }
+            pool.keyed = KeyedSlotPool::with_capacity(required);
+            pool.keyed_cap = required;
+        }
+    }
     if pool.rows.len() >= required {
         return;
     }
@@ -3388,6 +3583,8 @@ fn ensure_pool_capacity(
             compact_kind_node,
             active: false,
             bound_id: None,
+            last_tier_mode: None,
+            last_meta_rev: u64::MAX,
             last_chain: None,
             last_dir: None,
             last_tier: TransferTier::Normal,
@@ -3404,10 +3601,14 @@ fn ensure_pool_capacity(
             flash_active: false,
             accent_width: 0.0,
             bar_initialized: false,
+            last_translate_y: 0.0,
             last_y: 0.0,
             last_h: 0.0,
             last_bar_x: 0.0,
             last_bar_w: 0.0,
+            last_slot_x: 0.0,
+            last_slot_w: 0.0,
+            a11y_dirty: false,
         });
     }
     let _ = kind_badge_box_unused_check(&pool.rows);
@@ -3628,6 +3829,10 @@ fn deactivate_row_slot(window: &mut Window, slot: &mut RowSlotDom) {
         let _ = window.set_visual_style(slot.row_node, VisualStyle::default().with_opacity(0.0));
         window.set_a11y_hidden(slot.row_node, true);
     }
+    if slot.last_translate_y.abs() > 0.01 {
+        window.set_motion_scalar(slot.row_node, PropertyKind::TranslateY, 0.0);
+        slot.last_translate_y = 0.0;
+    }
     if slot.bar_initialized || slot.last_bar_w > 0.0 || slot.flash_active || slot.accent_width > 0.0
     {
         window.set_motion_scalar(slot.volume_bar, PropertyKind::Opacity, 0.0);
@@ -3641,6 +3846,8 @@ fn deactivate_row_slot(window: &mut Window, slot: &mut RowSlotDom) {
         slot.bar_initialized = false;
     }
     slot.bound_id = None;
+    slot.last_tier_mode = None;
+    slot.a11y_dirty = false;
 }
 
 fn hide_overlay_pair(window: &mut Window, pair: &mut HoverOverlayPair) {

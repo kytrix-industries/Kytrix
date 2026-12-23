@@ -149,6 +149,7 @@ pub struct DetailView {
     last_bucket_txt: SmolStr,
     last_privacy: Option<bool>,
     last_explorer: Option<ExplorerProvider>,
+    last_kpi_sig: Option<(EvmAddress, u64, u64, u64, bool, i18n::locale::Locale)>,
 }
 
 impl DetailView {
@@ -672,6 +673,7 @@ impl DetailView {
             last_bucket_txt: SmolStr::new_static(""),
             last_privacy: None,
             last_explorer: Some(config.explorer),
+            last_kpi_sig: None,
         }
     }
 
@@ -741,25 +743,25 @@ impl DetailView {
         let tab_sig = (params.tab, params.pos_sub, params.ord_sub, has_bucket);
         let tab_changed = self.last_tab_sig != Some(tab_sig);
 
-        let wallet_sig: Vec<(EvmAddress, SmolStr)> = params
+        let wallets_changed = self.last_wallet_sig.len() != params.config.wallets.len()
+            || self
+                .last_wallet_sig
+                .iter()
+                .zip(params.config.wallets.iter())
+                .any(|((pa, pl), w)| {
+                    *pa != w.address
+                        || *pl
+                            != PrivacyMask::wallet_label(
+                                w.alias.as_str(),
+                                w.address,
+                                params.config.privacy_mode,
+                            )
+                });
+        let wallet_idx = params
             .config
             .wallets
             .iter()
-            .map(|w| {
-                (
-                    w.address,
-                    PrivacyMask::wallet_label(
-                        w.alias.as_str(),
-                        w.address,
-                        params.config.privacy_mode,
-                    ),
-                )
-            })
-            .collect();
-        let wallets_changed = self.last_wallet_sig != wallet_sig;
-        let wallet_idx = wallet_sig
-            .iter()
-            .position(|(a, _)| *a == params.wallet_addr)
+            .position(|w| w.address == params.wallet_addr)
             .unwrap_or(0);
 
         if locale_changed || mode_changed {
@@ -1015,6 +1017,21 @@ impl DetailView {
         }
 
         if locale_changed || wallets_changed {
+            let wallet_sig: Vec<(EvmAddress, SmolStr)> = params
+                .config
+                .wallets
+                .iter()
+                .map(|w| {
+                    (
+                        w.address,
+                        PrivacyMask::wallet_label(
+                            w.alias.as_str(),
+                            w.address,
+                            params.config.privacy_mode,
+                        ),
+                    )
+                })
+                .collect();
             *self.wallets_cb_state.borrow_mut() = wallet_sig.iter().map(|(a, _)| *a).collect();
             self.last_wallet_sig = wallet_sig;
             self.wallet_select.set_options(
@@ -1028,25 +1045,29 @@ impl DetailView {
                 .set_selected(ctx.window, Some(wallet_idx), &theme);
         }
 
-        let dex_sig = params.available_dexes.to_vec();
-        let dex_idx = params
-            .query
-            .dex_filter
-            .as_ref()
-            .and_then(|d| dex_sig.iter().position(|x| x == d))
-            .map_or(0, |i| i + 1);
-        if locale_changed || self.last_dex_sig != dex_sig {
-            *self.dexes_cb_state.borrow_mut() = dex_sig.clone();
-            self.last_dex_sig = dex_sig.clone();
-            self.dex_select.set_options(
-                ctx.window,
-                build_dex_options(&dex_sig, params.lang),
-                Some(dex_idx),
-                &theme,
-            );
-        } else {
-            self.dex_select
-                .set_selected(ctx.window, Some(dex_idx), &theme);
+        let show_dex = matches!(params.tab, PrimaryDetailTab::Positions)
+            && matches!(params.pos_sub, PositionsSubTab::Perps);
+        if show_dex {
+            let dex_idx = params
+                .query
+                .dex_filter
+                .as_ref()
+                .and_then(|d| params.available_dexes.iter().position(|x| x == d))
+                .map_or(0, |i| i + 1);
+            if locale_changed || self.last_dex_sig.as_slice() != params.available_dexes {
+                self.last_dex_sig.clear();
+                self.last_dex_sig.extend_from_slice(params.available_dexes);
+                *self.dexes_cb_state.borrow_mut() = self.last_dex_sig.clone();
+                self.dex_select.set_options(
+                    ctx.window,
+                    build_dex_options(&self.last_dex_sig, params.lang),
+                    Some(dex_idx),
+                    &theme,
+                );
+            } else {
+                self.dex_select
+                    .set_selected(ctx.window, Some(dex_idx), &theme);
+            }
         }
 
         self.tab_bar
@@ -1174,114 +1195,126 @@ impl DetailView {
                 .set_content(ctx.window, st_lbl, st_tone, &theme);
         }
 
-        let exp = params.wallet.exposure(params.oracle).clone();
-        let eq_s = PrivacyMask::compact_usd(exp.total_equity, params.config.privacy_mode);
-        let eq_sub_s = format_smolstr!(
-            "P {} · S {} · V {}",
-            PrivacyMask::compact_usd(exp.live_perp_equity, params.config.privacy_mode),
-            PrivacyMask::compact_usd(exp.live_spot_value, params.config.privacy_mode),
-            PrivacyMask::compact_usd(exp.total_vault_equity, params.config.privacy_mode),
+        let kpi_sig = (
+            params.wallet_addr,
+            params.wallet.core_rev,
+            params.wallet.vaults_rev,
+            params.wallet.price_rev,
+            params.config.privacy_mode,
+            locale,
         );
-        let up_s = PrivacyMask::signed_compact_usd(exp.perp_upnl, params.config.privacy_mode);
-        let up_c = if exp.perp_upnl.is_zero() {
-            p.text_primary
-        } else {
-            theme.market_color(exp.perp_upnl > Decimal::ZERO)
-        };
-        let m_s = format_pct(exp.margin_usage_pct);
-        let m_c = if exp.risk_score >= 80 {
-            p.danger
-        } else if exp.risk_score >= 50 {
-            p.warning
-        } else {
-            p.text_primary
-        };
-        let risk_lbl = if exp.risk_score >= 80 {
-            params
-                .lang
-                .text("widget.hyperliquid_wallet.margin_risk_high")
-        } else if exp.risk_score >= 50 {
-            params
-                .lang
-                .text("widget.hyperliquid_wallet.margin_risk_medium")
-        } else {
-            params
-                .lang
-                .text("widget.hyperliquid_wallet.margin_risk_low")
-        };
-        let m_sub_s = format_smolstr!(
-            "{} {} · {}",
-            params.lang.text("widget.hyperliquid_wallet.maint_margin"),
-            format_pct(exp.maint_ratio_pct),
-            risk_lbl
-        );
-        let m_sub_c = if exp.risk_score >= 80 {
-            p.danger
-        } else if exp.risk_score >= 50 {
-            p.warning
-        } else {
-            p.text_muted
-        };
-        let w_s = PrivacyMask::compact_usd(exp.withdrawable, params.config.privacy_mode);
-        let net_s = PrivacyMask::signed_compact_usd(exp.net_exposure, params.config.privacy_mode);
-        let net_c = if exp.net_exposure.is_zero() {
-            p.text_primary
-        } else {
-            theme.market_color(exp.net_exposure > Decimal::ZERO)
-        };
+        if self.last_kpi_sig != Some(kpi_sig) {
+            self.last_kpi_sig = Some(kpi_sig);
+            let exp = params.wallet.exposure(params.oracle);
+            let eq_s = PrivacyMask::compact_usd(exp.total_equity, params.config.privacy_mode);
+            let eq_sub_s = format_smolstr!(
+                "P {} · S {} · V {}",
+                PrivacyMask::compact_usd(exp.live_perp_equity, params.config.privacy_mode),
+                PrivacyMask::compact_usd(exp.live_spot_value, params.config.privacy_mode),
+                PrivacyMask::compact_usd(exp.total_vault_equity, params.config.privacy_mode),
+            );
+            let up_s = PrivacyMask::signed_compact_usd(exp.perp_upnl, params.config.privacy_mode);
+            let up_c = if exp.perp_upnl.is_zero() {
+                p.text_primary
+            } else {
+                theme.market_color(exp.perp_upnl > Decimal::ZERO)
+            };
+            let m_s = format_pct(exp.margin_usage_pct);
+            let m_c = if exp.risk_score >= 80 {
+                p.danger
+            } else if exp.risk_score >= 50 {
+                p.warning
+            } else {
+                p.text_primary
+            };
+            let risk_lbl = if exp.risk_score >= 80 {
+                params
+                    .lang
+                    .text("widget.hyperliquid_wallet.margin_risk_high")
+            } else if exp.risk_score >= 50 {
+                params
+                    .lang
+                    .text("widget.hyperliquid_wallet.margin_risk_medium")
+            } else {
+                params
+                    .lang
+                    .text("widget.hyperliquid_wallet.margin_risk_low")
+            };
+            let m_sub_s = format_smolstr!(
+                "{} {} · {}",
+                params.lang.text("widget.hyperliquid_wallet.maint_margin"),
+                format_pct(exp.maint_ratio_pct),
+                risk_lbl
+            );
+            let m_sub_c = if exp.risk_score >= 80 {
+                p.danger
+            } else if exp.risk_score >= 50 {
+                p.warning
+            } else {
+                p.text_muted
+            };
+            let w_s = PrivacyMask::compact_usd(exp.withdrawable, params.config.privacy_mode);
+            let net_s =
+                PrivacyMask::signed_compact_usd(exp.net_exposure, params.config.privacy_mode);
+            let net_c = if exp.net_exposure.is_zero() {
+                p.text_primary
+            } else {
+                theme.market_color(exp.net_exposure > Decimal::ZERO)
+            };
 
-        let mut changed = false;
-        changed |= update_text_diff(
-            ctx.window,
-            self.kpi_eq_val,
-            &mut self.last_eq,
-            eq_s,
-            p.text_primary,
-        );
-        changed |= update_text_diff(
-            ctx.window,
-            self.kpi_eq_sub,
-            &mut self.last_eq_sub,
-            eq_sub_s,
-            p.text_muted,
-        );
-        changed |= update_text_diff(
-            ctx.window,
-            self.kpi_upnl_val,
-            &mut self.last_upnl,
-            up_s,
-            up_c,
-        );
-        changed |= update_text_diff(
-            ctx.window,
-            self.kpi_margin_val,
-            &mut self.last_margin,
-            m_s,
-            m_c,
-        );
-        changed |= update_text_diff(
-            ctx.window,
-            self.kpi_margin_sub,
-            &mut self.last_margin_sub,
-            m_sub_s,
-            m_sub_c,
-        );
-        changed |= update_text_diff(
-            ctx.window,
-            self.kpi_withdraw_val,
-            &mut self.last_withdraw,
-            w_s,
-            p.text_primary,
-        );
-        changed |= update_text_diff(
-            ctx.window,
-            self.kpi_net_val,
-            &mut self.last_net,
-            net_s,
-            net_c,
-        );
-        if changed {
-            bump_slot_update();
+            let mut changed = false;
+            changed |= update_text_diff(
+                ctx.window,
+                self.kpi_eq_val,
+                &mut self.last_eq,
+                eq_s,
+                p.text_primary,
+            );
+            changed |= update_text_diff(
+                ctx.window,
+                self.kpi_eq_sub,
+                &mut self.last_eq_sub,
+                eq_sub_s,
+                p.text_muted,
+            );
+            changed |= update_text_diff(
+                ctx.window,
+                self.kpi_upnl_val,
+                &mut self.last_upnl,
+                up_s,
+                up_c,
+            );
+            changed |= update_text_diff(
+                ctx.window,
+                self.kpi_margin_val,
+                &mut self.last_margin,
+                m_s,
+                m_c,
+            );
+            changed |= update_text_diff(
+                ctx.window,
+                self.kpi_margin_sub,
+                &mut self.last_margin_sub,
+                m_sub_s,
+                m_sub_c,
+            );
+            changed |= update_text_diff(
+                ctx.window,
+                self.kpi_withdraw_val,
+                &mut self.last_withdraw,
+                w_s,
+                p.text_primary,
+            );
+            changed |= update_text_diff(
+                ctx.window,
+                self.kpi_net_val,
+                &mut self.last_net,
+                net_s,
+                net_c,
+            );
+            if changed {
+                bump_slot_update();
+            }
         }
 
         match params.tab {

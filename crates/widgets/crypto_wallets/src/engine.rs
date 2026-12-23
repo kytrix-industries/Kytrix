@@ -4,6 +4,7 @@ use std::{
 };
 
 use ahash::{AHashMap, AHashSet};
+use data_core::time::UnixMillis;
 use kytrix_model::domains::{
     WalletAssetKind, WalletChain, WalletSelection, WalletTransfer, WalletTxKind,
 };
@@ -20,6 +21,7 @@ pub const MAX_TRANSFERS: usize = 2_000;
 const PAYLOAD_SLAB_CAP: usize = 2_048;
 pub const ADDRESS_NONE: u32 = u32::MAX;
 const DUST_USD_THRESHOLD: f64 = 1.0;
+const FRONT_SEQ_BASE: u64 = 1u64 << 32;
 
 const _: () = assert!(std::mem::size_of::<TransferMeta>() == 48);
 
@@ -117,7 +119,8 @@ struct AddressSlot {
 pub struct AddressTable {
     slots: Vec<Option<AddressSlot>>,
     free_slots: Vec<u32>,
-    index: AHashMap<WalletKey, AddressId>,
+    eth_index: AHashMap<SmolStr, AddressId>,
+    sol_index: AHashMap<SmolStr, AddressId>,
     active_len: usize,
 }
 
@@ -126,7 +129,8 @@ impl AddressTable {
         Self {
             slots: Vec::with_capacity(128),
             free_slots: Vec::new(),
-            index: AHashMap::with_capacity(128),
+            eth_index: AHashMap::with_capacity(64),
+            sol_index: AHashMap::with_capacity(64),
             active_len: 0,
         }
     }
@@ -134,7 +138,8 @@ impl AddressTable {
     pub fn clear(&mut self) {
         self.slots.clear();
         self.free_slots.clear();
-        self.index.clear();
+        self.eth_index.clear();
+        self.sol_index.clear();
         self.active_len = 0;
     }
 
@@ -146,6 +151,20 @@ impl AddressTable {
         self.slots.len()
     }
 
+    fn chain_index(&self, chain: WalletChain) -> &AHashMap<SmolStr, AddressId> {
+        match chain {
+            WalletChain::Ethereum => &self.eth_index,
+            WalletChain::Solana => &self.sol_index,
+        }
+    }
+
+    fn chain_index_mut(&mut self, chain: WalletChain) -> &mut AHashMap<SmolStr, AddressId> {
+        match chain {
+            WalletChain::Ethereum => &mut self.eth_index,
+            WalletChain::Solana => &mut self.sol_index,
+        }
+    }
+
     fn intern_internal(
         &mut self,
         chain: WalletChain,
@@ -153,11 +172,17 @@ impl AddressTable {
         add_ref: bool,
     ) -> (AddressId, bool) {
         let trimmed = raw_address.trim();
+        if let Some(&id) = self.chain_index(chain).get(trimmed) {
+            if add_ref && let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
+                slot.ref_count = slot.ref_count.saturating_add(1);
+            }
+            return (id, false);
+        }
         let canonical = match WalletKey::parse_for_chain(chain, trimmed) {
             Ok(key) => key,
             Err(_) => WalletKey::new(chain, SmolStr::new(trimmed)),
         };
-        if let Some(&id) = self.index.get(&canonical) {
+        if let Some(&id) = self.chain_index(chain).get(canonical.address.as_str()) {
             if add_ref && let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
                 slot.ref_count = slot.ref_count.saturating_add(1);
             }
@@ -167,7 +192,8 @@ impl AddressTable {
         let id = AddressId(raw_id);
         let short_display = format_short_address(canonical.address.as_str());
         let search_lower = canonical.address.as_str().to_ascii_lowercase().into_bytes();
-        self.index.insert(canonical.clone(), id);
+        self.chain_index_mut(chain)
+            .insert(canonical.address.clone(), id);
         let slot_val = AddressSlot {
             entry: AddressEntry {
                 id,
@@ -212,7 +238,8 @@ impl AddressTable {
             false
         };
         if should_free && let Some(removed) = slot_opt.take() {
-            self.index.remove(&removed.entry.key);
+            self.chain_index_mut(removed.entry.key.chain)
+                .remove(removed.entry.key.address.as_str());
             self.free_slots.push(id);
             self.active_len = self.active_len.saturating_sub(1);
             return true;
@@ -231,7 +258,9 @@ impl AddressTable {
     }
 
     pub fn lookup(&self, key: &WalletKey) -> Option<AddressId> {
-        self.index.get(key).copied()
+        self.chain_index(key.chain)
+            .get(key.address.as_str())
+            .copied()
     }
 
     pub fn sync_monitored_and_aliases(
@@ -339,6 +368,7 @@ pub struct TokenTable {
     free_slots: Vec<u32>,
     index: AHashMap<(WalletChain, SmolStr, Option<SmolStr>), TokenId>,
     distinct_symbol_counts: BTreeMap<SmolStr, u32>,
+    distinct_symbols_rev: u64,
     active_len: usize,
 }
 
@@ -349,6 +379,7 @@ impl TokenTable {
             free_slots: Vec::new(),
             index: AHashMap::with_capacity(64),
             distinct_symbol_counts: BTreeMap::new(),
+            distinct_symbols_rev: 0,
             active_len: 0,
         }
     }
@@ -357,7 +388,10 @@ impl TokenTable {
         self.slots.clear();
         self.free_slots.clear();
         self.index.clear();
-        self.distinct_symbol_counts.clear();
+        if !self.distinct_symbol_counts.is_empty() {
+            self.distinct_symbol_counts.clear();
+            self.distinct_symbols_rev = self.distinct_symbols_rev.wrapping_add(1);
+        }
         self.active_len = 0;
     }
 
@@ -373,13 +407,17 @@ impl TokenTable {
         self.distinct_symbol_counts.len()
     }
 
+    pub const fn distinct_symbols_rev(&self) -> u64 {
+        self.distinct_symbols_rev
+    }
+
     fn intern_with_flag(
         &mut self,
         chain: WalletChain,
         symbol: SmolStr,
         address: Option<SmolStr>,
     ) -> (TokenId, bool) {
-        let key = (chain, symbol.clone(), address.clone());
+        let key = (chain, symbol, address);
         if let Some(&id) = self.index.get(&key) {
             if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
                 slot.ref_count = slot.ref_count.saturating_add(1);
@@ -388,6 +426,8 @@ impl TokenTable {
         }
         let raw_id = self.free_slots.pop().unwrap_or(self.slots.len() as u32);
         let id = TokenId(raw_id);
+        let symbol = key.1.clone();
+        let address = key.2.clone();
         let symbol_lower = symbol.as_str().to_ascii_lowercase().into_bytes();
         let address_lower = address
             .as_ref()
@@ -398,6 +438,9 @@ impl TokenTable {
                 .distinct_symbol_counts
                 .entry(symbol.clone())
                 .or_insert(0);
+            if *count == 0 {
+                self.distinct_symbols_rev = self.distinct_symbols_rev.wrapping_add(1);
+            }
             *count = count.saturating_add(1);
         }
         self.index.insert(key, id);
@@ -453,6 +496,7 @@ impl TokenTable {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
                     self.distinct_symbol_counts.remove(&removed.entry.symbol);
+                    self.distinct_symbols_rev = self.distinct_symbols_rev.wrapping_add(1);
                 }
             }
             self.free_slots.push(id);
@@ -493,7 +537,6 @@ impl TokenTable {
 pub struct ColdTransferPayload {
     pub event_id: SmolStr,
     pub tx_hash: SmolStr,
-    pub tx_hash_lower: Vec<u8>,
     pub amount_str: SmolStr,
     pub amount_display: SmolStr,
     pub token_decimals: Option<u8>,
@@ -950,7 +993,7 @@ impl CompiledFilter {
             let hit_tx = payloads
                 .get(meta.payload_slot())
                 .and_then(|opt| opt.as_ref())
-                .is_some_and(|p| contains_bytes(&p.tx_hash_lower, &self.search_lower));
+                .is_some_and(|p| contains_ascii_ci(p.tx_hash.as_bytes(), &self.search_lower));
             if !hit_tx {
                 return false;
             }
@@ -1142,8 +1185,8 @@ pub struct WalletEngine {
     free_slots: Vec<u16>,
     seen_events: AHashSet<(WalletChain, SmolStr)>,
     transfers: VecDeque<TransferMeta>,
-    raw_transfers: VecDeque<WalletTransfer>,
-    filtered: Vec<usize>,
+    filtered: VecDeque<u64>,
+    front_seq: u64,
     compiled_filter: CompiledFilter,
     windows: [WindowAccum; 4],
     window_tail_idx: [usize; 4],
@@ -1152,6 +1195,7 @@ pub struct WalletEngine {
     large_usd: f64,
     whale_usd: f64,
     projection_rebuilds: u64,
+    meta_rev: u64,
 }
 
 impl Default for WalletEngine {
@@ -1174,8 +1218,8 @@ impl WalletEngine {
             free_slots,
             seen_events: AHashSet::with_capacity(MAX_TRANSFERS),
             transfers: VecDeque::with_capacity(MAX_TRANSFERS),
-            raw_transfers: VecDeque::with_capacity(MAX_TRANSFERS),
-            filtered: Vec::with_capacity(MAX_TRANSFERS),
+            filtered: VecDeque::with_capacity(MAX_TRANSFERS),
+            front_seq: FRONT_SEQ_BASE,
             compiled_filter: CompiledFilter::compile(
                 &CryptoWalletsConfig::default(),
                 None,
@@ -1190,6 +1234,7 @@ impl WalletEngine {
             large_usd: crate::config::DEFAULT_LARGE_USD,
             whale_usd: crate::config::DEFAULT_WHALE_USD,
             projection_rebuilds: 0,
+            meta_rev: 0,
         }
     }
 
@@ -1200,18 +1245,19 @@ impl WalletEngine {
         self.payloads.fill(None);
         self.free_slots.clear();
         for slot in (0..PAYLOAD_SLAB_CAP).rev() {
-            self.free_slots.push(slot as u16);
+            free_slots_push(&mut self.free_slots, slot as u16);
         }
         self.seen_events.clear();
         self.transfers.clear();
-        self.raw_transfers.clear();
         self.filtered.clear();
+        self.front_seq = FRONT_SEQ_BASE;
         for w in &mut self.windows {
             w.clear();
         }
         self.window_tail_idx = [0; 4];
         self.latest_clock_ms = None;
         self.scale_max_usd = 1.0;
+        self.meta_rev = self.meta_rev.wrapping_add(1);
     }
 
     pub fn total_len(&self) -> usize {
@@ -1222,7 +1268,7 @@ impl WalletEngine {
         self.latest_clock_ms
     }
 
-    pub const fn filtered_len(&self) -> usize {
+    pub fn filtered_len(&self) -> usize {
         self.filtered.len()
     }
 
@@ -1232,6 +1278,10 @@ impl WalletEngine {
 
     pub const fn projection_rebuild_count(&self) -> u64 {
         self.projection_rebuilds
+    }
+
+    pub const fn meta_rev(&self) -> u64 {
+        self.meta_rev
     }
 
     pub const fn scale_max_usd(&self) -> f64 {
@@ -1247,7 +1297,8 @@ impl WalletEngine {
     }
 
     pub fn filtered_meta(&self, filtered_idx: usize) -> Option<&TransferMeta> {
-        let raw_idx = *self.filtered.get(filtered_idx)?;
+        let seq = *self.filtered.get(filtered_idx)?;
+        let raw_idx = (self.front_seq - seq) as usize;
         self.transfers.get(raw_idx)
     }
 
@@ -1258,7 +1309,35 @@ impl WalletEngine {
     }
 
     pub fn raw_transfers_snapshot(&self) -> Vec<WalletTransfer> {
-        self.raw_transfers.iter().cloned().collect()
+        let mut out = Vec::with_capacity(self.transfers.len());
+        for meta in &self.transfers {
+            let Some(payload) = self.payload(meta) else {
+                continue;
+            };
+            let tok = self.tokens.get(meta.token_id);
+            out.push(WalletTransfer {
+                chain: meta.chain(),
+                event_id: payload.event_id.clone(),
+                tx_hash: payload.tx_hash.clone(),
+                from_address: self
+                    .addresses
+                    .get(meta.from_addr)
+                    .map(|a| a.key.address.clone()),
+                to_address: self
+                    .addresses
+                    .get(meta.to_addr)
+                    .map(|a| a.key.address.clone()),
+                token_symbol: tok.map(|t| t.symbol.clone()).unwrap_or_default(),
+                token_address: tok.and_then(|t| t.address.clone()),
+                token_decimals: payload.token_decimals,
+                amount: payload.amount_str.clone(),
+                usd_value: meta.usd_option(),
+                asset_kind: meta.asset_kind(),
+                tx_kind: meta.tx_kind(),
+                timestamp_ms: UnixMillis::new(meta.timestamp_ms.max(0)).unwrap_or(UnixMillis::ZERO),
+            });
+        }
+        out
     }
 
     pub fn window_summary(&self, window: SummaryWindow) -> WindowSummary {
@@ -1290,6 +1369,7 @@ impl WalletEngine {
         if let Some(now) = now_ms {
             self.latest_clock_ms = Some(self.latest_clock_ms.map_or(now, |prev| prev.max(now)));
         }
+        self.meta_rev = self.meta_rev.wrapping_add(1);
         self.compiled_filter = CompiledFilter::compile(
             config,
             quick_address,
@@ -1306,53 +1386,71 @@ impl WalletEngine {
         quick_address: Option<&WalletKey>,
         search_query: &str,
     ) {
-        self.compiled_filter = CompiledFilter::compile(
+        let next = CompiledFilter::compile(
             config,
             quick_address,
             search_query,
             &self.addresses,
             &self.tokens,
         );
+        if next == self.compiled_filter {
+            return;
+        }
+        self.compiled_filter = next;
         self.rebuild_projection();
     }
 
-    pub fn push_transfer(&mut self, transfer: WalletTransfer) -> IngestOutcome {
-        let dedup_key = (transfer.chain, transfer.event_id.clone());
-        if self.seen_events.contains(&dedup_key) {
-            return IngestOutcome::default();
+    pub fn hydrate_transfers(&mut self, transfers: Vec<WalletTransfer>) {
+        if transfers.is_empty() {
+            return;
         }
+        if !self.transfers.is_empty() {
+            for tx in transfers.into_iter().rev() {
+                let _ = self.push_transfer(tx);
+            }
+            return;
+        }
+        let mut staged: Vec<(usize, WalletTransfer)> = Vec::with_capacity(transfers.len());
+        let mut batch_seen: AHashSet<(WalletChain, SmolStr)> =
+            AHashSet::with_capacity(transfers.len());
+        for (idx, tx) in transfers.into_iter().enumerate() {
+            let key = (tx.chain, tx.event_id.clone());
+            if self.seen_events.contains(&key) || !batch_seen.insert(key) {
+                continue;
+            }
+            staged.push((idx, tx));
+        }
+        if staged.is_empty() {
+            return;
+        }
+        staged.sort_unstable_by(|a, b| {
+            b.1.timestamp_ms
+                .as_i64()
+                .cmp(&a.1.timestamp_ms.as_i64())
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        staged.truncate(MAX_TRANSFERS);
 
+        let count = staged.len();
+        let base_id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(count as u64).max(1);
+        let mut max_ts = self.latest_clock_ms;
+
+        for (rank, (_, transfer)) in staged.into_iter().enumerate() {
+            let ts_ms = transfer.timestamp_ms.as_i64();
+            max_ts = Some(max_ts.map_or(ts_ms, |p| p.max(ts_ms)));
+            let id = base_id.wrapping_add((count - 1 - rank) as u64).max(1);
+            let meta = self.intern_and_store_payload(transfer, id);
+            self.transfers.push_back(meta);
+        }
+        self.latest_clock_ms = max_ts;
+        self.front_seq = FRONT_SEQ_BASE;
+        self.rebuild_projection();
+    }
+
+    fn intern_and_store_payload(&mut self, transfer: WalletTransfer, id: u64) -> TransferMeta {
         let ts_ms = transfer.timestamp_ms.as_i64();
-        let mut evicted_meta = None;
-        if self.transfers.len() == MAX_TRANSFERS {
-            let oldest_ts = self.transfers.back().map_or(i64::MIN, |m| m.timestamp_ms);
-            if ts_ms < oldest_ts {
-                return IngestOutcome::default();
-            }
-            if let Some(evicted) = self.transfers.pop_back() {
-                evicted_meta = Some(evicted);
-                let _ = self.raw_transfers.pop_back();
-                let slot = evicted.payload_slot();
-                if let Some(payload) = self.payloads[slot].take() {
-                    self.seen_events
-                        .remove(&(evicted.chain(), payload.event_id));
-                }
-                self.free_slots.push(slot as u16);
-                if self.addresses.release(evicted.from_addr) {
-                    self.compiled_filter.on_address_released(evicted.from_addr);
-                }
-                if self.addresses.release(evicted.to_addr) {
-                    self.compiled_filter.on_address_released(evicted.to_addr);
-                }
-                if self.tokens.release(evicted.token_id) {
-                    self.compiled_filter.on_token_released(evicted.token_id);
-                }
-            }
-        }
-
         let slot = self.free_slots.pop().expect("slab slot available");
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
 
         let (from_addr, from_new) =
             transfer
@@ -1372,8 +1470,8 @@ impl WalletEngine {
                 });
         let (token_id_val, token_new) = self.tokens.intern_with_flag(
             transfer.chain,
-            transfer.token_symbol.clone(),
-            transfer.token_address.clone(),
+            transfer.token_symbol,
+            transfer.token_address,
         );
         let token_id = token_id_val.0;
 
@@ -1413,7 +1511,18 @@ impl WalletEngine {
             slot,
         );
 
-        let meta = TransferMeta {
+        let amount_display = format_amount_display(transfer.amount.as_str(), amount_f64);
+        let dedup_key = (transfer.chain, transfer.event_id.clone());
+        self.payloads[slot as usize] = Some(ColdTransferPayload {
+            event_id: transfer.event_id,
+            tx_hash: transfer.tx_hash,
+            amount_str: transfer.amount,
+            amount_display,
+            token_decimals: transfer.token_decimals,
+        });
+        self.seen_events.insert(dedup_key);
+
+        TransferMeta {
             id,
             timestamp_ms: ts_ms,
             usd_value,
@@ -1422,19 +1531,65 @@ impl WalletEngine {
             to_addr,
             token_id,
             packed,
-        };
+        }
+    }
 
-        let tx_hash_lower = transfer.tx_hash.as_str().to_ascii_lowercase().into_bytes();
-        let amount_display = format_amount_display(transfer.amount.as_str(), amount_f64);
-        self.payloads[slot as usize] = Some(ColdTransferPayload {
-            event_id: transfer.event_id.clone(),
-            tx_hash: transfer.tx_hash.clone(),
-            tx_hash_lower,
-            amount_str: transfer.amount.clone(),
-            amount_display,
-            token_decimals: transfer.token_decimals,
-        });
-        self.seen_events.insert(dedup_key);
+    pub fn push_transfer(&mut self, transfer: WalletTransfer) -> IngestOutcome {
+        let dedup_key = (transfer.chain, transfer.event_id.clone());
+        if self.seen_events.contains(&dedup_key) {
+            return IngestOutcome::default();
+        }
+
+        let ts_ms = transfer.timestamp_ms.as_i64();
+        let mut evicted_meta = None;
+        let mut evicted_seq = None;
+        if self.transfers.len() == MAX_TRANSFERS {
+            let oldest_ts = self.transfers.back().map_or(i64::MIN, |m| m.timestamp_ms);
+            if ts_ms < oldest_ts {
+                return IngestOutcome::default();
+            }
+            evicted_seq = Some(self.front_seq - (MAX_TRANSFERS - 1) as u64);
+            if let Some(evicted) = self.transfers.pop_back() {
+                evicted_meta = Some(evicted);
+                let slot = evicted.payload_slot();
+                if let Some(payload) = self.payloads[slot].take() {
+                    self.seen_events
+                        .remove(&(evicted.chain(), payload.event_id));
+                }
+                self.free_slots.push(slot as u16);
+                if self.addresses.release(evicted.from_addr) {
+                    self.compiled_filter.on_address_released(evicted.from_addr);
+                }
+                if self.addresses.release(evicted.to_addr) {
+                    self.compiled_filter.on_address_released(evicted.to_addr);
+                }
+                if self.tokens.release(evicted.token_id) {
+                    self.compiled_filter.on_token_released(evicted.token_id);
+                }
+            }
+        }
+
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let meta = self.intern_and_store_payload(transfer, id);
+        let usd_value = meta.usd_value;
+
+        let mut evicted_hit_max = false;
+        if let (Some(ev), Some(ev_seq)) = (evicted_meta, evicted_seq)
+            && self.filtered.back() == Some(&ev_seq)
+        {
+            let old_filtered_idx = self.filtered.len() - 1;
+            self.filtered.pop_back();
+            for w_idx in 0..4 {
+                if self.window_tail_idx[w_idx] > old_filtered_idx {
+                    self.windows[w_idx].sub(&ev);
+                    self.window_tail_idx[w_idx] = old_filtered_idx;
+                }
+            }
+            if ev.usd_value.is_finite() && ev.usd_value >= self.scale_max_usd - 1e-6 {
+                evicted_hit_max = true;
+            }
+        }
 
         let is_front_monotonic = self
             .transfers
@@ -1445,36 +1600,15 @@ impl WalletEngine {
             self.compiled_filter
                 .matches(&meta, &self.addresses, &self.tokens, &self.payloads);
 
-        if is_front_monotonic {
-            let evicted_old = evicted_meta.is_some();
-            self.transfers.push_front(meta);
-            self.raw_transfers.push_front(transfer);
-            let prev_clock = self.latest_clock_ms;
-            let next_clock = prev_clock.map_or(ts_ms, |p| p.max(ts_ms));
-            self.latest_clock_ms = Some(next_clock);
+        let prev_clock = self.latest_clock_ms;
+        let next_clock = prev_clock.map_or(ts_ms, |p| p.max(ts_ms));
+        self.latest_clock_ms = Some(next_clock);
 
-            for idx in &mut self.filtered {
-                *idx += 1;
-            }
-            if evicted_old
-                && self
-                    .filtered
-                    .last()
-                    .is_some_and(|&idx| idx >= self.transfers.len())
-            {
-                let old_filtered_idx = self.filtered.len() - 1;
-                self.filtered.pop();
-                if let Some(ev) = evicted_meta {
-                    for w_idx in 0..4 {
-                        if self.window_tail_idx[w_idx] > old_filtered_idx {
-                            self.windows[w_idx].sub(&ev);
-                            self.window_tail_idx[w_idx] = old_filtered_idx;
-                        }
-                    }
-                }
-            }
+        let (inserted_at_top, inserted_filtered_pos) = if is_front_monotonic {
+            self.transfers.push_front(meta);
+            self.front_seq += 1;
             if matched {
-                self.filtered.insert(0, 0);
+                self.filtered.push_front(self.front_seq);
                 let cutoffs = window_cutoffs(next_clock);
                 for (w_idx, &cutoff) in cutoffs.iter().enumerate() {
                     if meta.timestamp_ms >= cutoff {
@@ -1484,45 +1618,53 @@ impl WalletEngine {
                     }
                 }
             }
-            if prev_clock != Some(next_clock) {
-                self.evict_windows_for_clock(next_clock);
-            }
-            if matched && usd_value.is_finite() && usd_value > self.scale_max_usd {
-                self.scale_max_usd = usd_value;
-            }
-            if evicted_old {
-                self.recompute_scale_max();
-            }
-            IngestOutcome {
-                inserted: true,
-                matched_filter: matched,
-                inserted_at_top: true,
-                inserted_filtered_pos: matched.then_some(0),
-                meta: Some(meta),
-            }
+            (true, matched.then_some(0))
         } else {
-            let pos = self
-                .transfers
-                .iter()
-                .position(|cur| compare_meta_desc(&meta, cur) == Ordering::Less)
-                .unwrap_or(self.transfers.len());
+            let pos = binary_search_insert_pos(&self.transfers, &meta);
             self.transfers.insert(pos, meta);
-            self.raw_transfers.insert(pos, transfer);
-            let next_clock = self.latest_clock_ms.map_or(ts_ms, |p| p.max(ts_ms));
-            self.latest_clock_ms = Some(next_clock);
-            self.rebuild_projection();
-            let inserted_filtered_pos = if matched {
-                self.filtered.binary_search(&pos).ok()
-            } else {
-                None
-            };
-            IngestOutcome {
-                inserted: true,
-                matched_filter: matched,
-                inserted_at_top: pos == 0,
-                inserted_filtered_pos,
-                meta: Some(meta),
+            let old_front_seq = self.front_seq;
+            self.front_seq += 1;
+
+            let mut f_pos = 0usize;
+            while f_pos < self.filtered.len() {
+                let old_raw = (old_front_seq - self.filtered[f_pos]) as usize;
+                if old_raw < pos {
+                    self.filtered[f_pos] += 1;
+                    f_pos += 1;
+                } else {
+                    break;
+                }
             }
+            if matched {
+                let new_seq = self.front_seq - pos as u64;
+                self.filtered.insert(f_pos, new_seq);
+                let cutoffs = window_cutoffs(next_clock);
+                for (w_idx, &cutoff) in cutoffs.iter().enumerate() {
+                    if meta.timestamp_ms >= cutoff {
+                        self.windows[w_idx].add(&meta);
+                        self.window_tail_idx[w_idx] =
+                            (self.window_tail_idx[w_idx] + 1).min(self.filtered.len());
+                    }
+                }
+            }
+            (pos == 0, matched.then_some(f_pos))
+        };
+
+        if prev_clock != Some(next_clock) {
+            self.evict_windows_for_clock(next_clock);
+        }
+        if matched && usd_value.is_finite() && usd_value > self.scale_max_usd {
+            self.scale_max_usd = usd_value;
+        } else if evicted_hit_max {
+            self.recompute_scale_max();
+        }
+
+        IngestOutcome {
+            inserted: true,
+            matched_filter: matched,
+            inserted_at_top,
+            inserted_filtered_pos,
+            meta: Some(meta),
         }
     }
 
@@ -1545,6 +1687,7 @@ impl WalletEngine {
     pub fn rebuild_projection(&mut self) {
         self.projection_rebuilds = self.projection_rebuilds.wrapping_add(1);
         self.filtered.clear();
+        self.front_seq = FRONT_SEQ_BASE;
         for w in &mut self.windows {
             w.clear();
         }
@@ -1560,7 +1703,7 @@ impl WalletEngine {
                 .matches(meta, &self.addresses, &self.tokens, &self.payloads)
             {
                 let f_idx = self.filtered.len();
-                self.filtered.push(raw_idx);
+                self.filtered.push_back(self.front_seq - raw_idx as u64);
                 if meta.usd_value.is_finite() && meta.usd_value > self.scale_max_usd {
                     self.scale_max_usd = meta.usd_value;
                 }
@@ -1576,7 +1719,8 @@ impl WalletEngine {
 
     fn recompute_scale_max(&mut self) {
         let mut max_usd = 1.0_f64;
-        for &raw_idx in &self.filtered {
+        for &seq in &self.filtered {
+            let raw_idx = (self.front_seq - seq) as usize;
             if let Some(meta) = self.transfers.get(raw_idx)
                 && meta.usd_value.is_finite()
                 && meta.usd_value > max_usd
@@ -1593,7 +1737,8 @@ impl WalletEngine {
             let mut tail = self.window_tail_idx[w_idx].min(self.filtered.len());
             while tail > 0 {
                 let f_idx = tail - 1;
-                let raw_idx = self.filtered[f_idx];
+                let seq = self.filtered[f_idx];
+                let raw_idx = (self.front_seq - seq) as usize;
                 let Some(meta) = self.transfers.get(raw_idx) else {
                     tail -= 1;
                     continue;
@@ -1663,6 +1808,24 @@ fn window_cutoffs(now_ms: i64) -> [i64; 4] {
     ]
 }
 
+fn free_slots_push(free_slots: &mut Vec<u16>, slot: u16) {
+    free_slots.push(slot);
+}
+
+fn binary_search_insert_pos(transfers: &VecDeque<TransferMeta>, meta: &TransferMeta) -> usize {
+    let mut lo = 0usize;
+    let mut hi = transfers.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if compare_meta_desc(meta, &transfers[mid]) == Ordering::Greater {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
 #[inline]
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     let nlen = needle.len();
@@ -1679,6 +1842,39 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     while i <= limit {
         if haystack[i] == first && &haystack[i..i + nlen] == needle {
             return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return true;
+    }
+    let hlen = haystack.len();
+    if nlen > hlen {
+        return false;
+    }
+    let first = needle_lower[0];
+    let limit = hlen - nlen;
+    let mut i = 0;
+    while i <= limit {
+        if haystack[i].to_ascii_lowercase() == first {
+            let mut matched = true;
+            let mut j = 1;
+            while j < nlen {
+                if haystack[i + j].to_ascii_lowercase() != needle_lower[j] {
+                    matched = false;
+                    break;
+                }
+                j += 1;
+            }
+            if matched {
+                return true;
+            }
         }
         i += 1;
     }

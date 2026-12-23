@@ -90,8 +90,11 @@ struct RetainedRowSlot {
     bound_key: Rc<RefCell<Option<WalletKey>>>,
     visible: bool,
     last_chain: Option<WalletChain>,
+    last_explorer_key: Option<&'static str>,
     last_title: SmolStr,
     last_delete_disabled: bool,
+    a11y_open_dirty: bool,
+    a11y_row_dirty: bool,
 }
 
 struct MountedDialog {
@@ -117,6 +120,9 @@ struct MountedDialog {
 
 pub struct ManageWalletsDialog {
     draft_input: SmolStr,
+    last_hint_draft: SmolStr,
+    cached_chain_hint: Option<WalletChain>,
+    last_rendered_hint: Option<Option<WalletChain>>,
     editing_alias_key: Option<WalletKey>,
     draft_alias: SmolStr,
     scroll_offset: usize,
@@ -136,6 +142,9 @@ impl ManageWalletsDialog {
     pub fn new() -> Self {
         Self {
             draft_input: SmolStr::new_static(""),
+            last_hint_draft: SmolStr::new_static(""),
+            cached_chain_hint: None,
+            last_rendered_hint: None,
             editing_alias_key: None,
             draft_alias: SmolStr::new_static(""),
             scroll_offset: 0,
@@ -291,9 +300,50 @@ impl ManageWalletsDialog {
         ctx.window.mark_scene_dirty();
     }
 
+    pub fn sync_draft_only(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        signed_in: bool,
+        mutating: bool,
+        lang: &LanguageState,
+    ) {
+        if self.mounted.is_none() || self.shell_dirty {
+            return;
+        }
+        let hint = self.resolve_chain_hint();
+        let Some(mounted) = self.mounted.as_mut() else {
+            return;
+        };
+        let theme = ctx.theme.clone();
+        let can_add = signed_in && !mutating && !self.draft_input.trim().is_empty();
+        let _ = mounted.add_btn.set_disabled(ctx.window, !can_add, &theme);
+        let _ = mounted
+            .address_input
+            .set_disabled(ctx.window, !signed_in || mutating, &theme);
+        if self.last_rendered_hint != Some(hint) {
+            self.last_rendered_hint = Some(hint);
+            apply_chain_hint_badge(
+                ctx.window,
+                &theme,
+                lang,
+                &mut mounted.chain_hint_badge,
+                hint,
+            );
+        }
+    }
+
+    fn resolve_chain_hint(&mut self) -> Option<WalletChain> {
+        if self.last_hint_draft != self.draft_input {
+            self.last_hint_draft = self.draft_input.clone();
+            self.cached_chain_hint = detect_chain_hint(self.draft_input.as_str());
+        }
+        self.cached_chain_hint
+    }
+
     pub fn sync_ui(&mut self, ctx: &mut UiContext<'_>, input: &DialogSyncInput<'_>) {
         if self.mounted.is_none() || self.shell_dirty {
             self.mount_modal(ctx, input);
+            self.last_rendered_hint = None;
         }
 
         self.rebuild_rows_cache(input);
@@ -302,6 +352,7 @@ impl ManageWalletsDialog {
             self.scroll_offset = max_off;
         }
 
+        let hint = self.resolve_chain_hint();
         let Some(mounted) = self.mounted.as_mut() else {
             return;
         };
@@ -357,37 +408,15 @@ impl ManageWalletsDialog {
             &theme,
         );
 
-        match detect_chain_hint(self.draft_input.as_str()) {
-            Some(WalletChain::Ethereum) => {
-                let _ = ctx.window.set_layout_style(
-                    mounted.chain_hint_badge.root(),
-                    LayoutStyle::default().flex_shrink(0.0),
-                );
-                mounted.chain_hint_badge.set_content(
-                    ctx.window,
-                    lang.text("widget.crypto_wallets.detected_eth"),
-                    BadgeTone::Info,
-                    &theme,
-                );
-            }
-            Some(WalletChain::Solana) => {
-                let _ = ctx.window.set_layout_style(
-                    mounted.chain_hint_badge.root(),
-                    LayoutStyle::default().flex_shrink(0.0),
-                );
-                mounted.chain_hint_badge.set_content(
-                    ctx.window,
-                    lang.text("widget.crypto_wallets.detected_sol"),
-                    BadgeTone::Accent,
-                    &theme,
-                );
-            }
-            None => {
-                let _ = ctx.window.set_layout_style(
-                    mounted.chain_hint_badge.root(),
-                    LayoutStyle::default().display_none(),
-                );
-            }
+        if self.last_rendered_hint != Some(hint) {
+            self.last_rendered_hint = Some(hint);
+            apply_chain_hint_badge(
+                ctx.window,
+                &theme,
+                lang,
+                &mut mounted.chain_hint_badge,
+                hint,
+            );
         }
 
         if let Some((tone, title, detail)) = &input.notice_override {
@@ -972,8 +1001,43 @@ fn mount_retained_row(
         bound_key,
         visible: false,
         last_chain: None,
+        last_explorer_key: None,
         last_title: SmolStr::new_static(""),
         last_delete_disabled: false,
+        a11y_open_dirty: true,
+        a11y_row_dirty: true,
+    }
+}
+
+fn apply_chain_hint_badge(
+    window: &mut ui::app::Window,
+    theme: &Theme,
+    lang: &LanguageState,
+    badge: &mut BadgeHandle,
+    hint: Option<WalletChain>,
+) {
+    match hint {
+        Some(WalletChain::Ethereum) => {
+            let _ = window.set_layout_style(badge.root(), LayoutStyle::default().flex_shrink(0.0));
+            badge.set_content(
+                window,
+                lang.text("widget.crypto_wallets.detected_eth"),
+                BadgeTone::Info,
+                theme,
+            );
+        }
+        Some(WalletChain::Solana) => {
+            let _ = window.set_layout_style(badge.root(), LayoutStyle::default().flex_shrink(0.0));
+            badge.set_content(
+                window,
+                lang.text("widget.crypto_wallets.detected_sol"),
+                BadgeTone::Accent,
+                theme,
+            );
+        }
+        None => {
+            let _ = window.set_layout_style(badge.root(), LayoutStyle::default().display_none());
+        }
     }
 }
 
@@ -1006,25 +1070,37 @@ fn sync_row_slot(
     entry: &DialogRowEntry,
     (delete_disabled, eth_explorer, sol_explorer): (bool, EthExplorer, SolExplorer),
 ) {
+    let a11y_active = window.is_a11y_active();
     if !slot.visible {
         slot.visible = true;
         let _ = window.set_layout_style(slot.root, row_visible_layout(theme));
         window.set_a11y_hidden(slot.root, false);
     }
-    *slot.bound_key.borrow_mut() = Some(entry.key.clone());
+    let key_changed = slot.bound_key.borrow().as_ref() != Some(&entry.key);
+    if key_changed {
+        *slot.bound_key.borrow_mut() = Some(entry.key.clone());
+    }
 
-    let exp_name = lang.text(token_explorer_label_key(
-        eth_explorer,
-        sol_explorer,
-        entry.key.chain,
-    ));
-    window.set_a11y(
-        slot.open_btn.root(),
-        accesskit::Role::Button,
-        exp_name.clone(),
-        None,
-    );
-    window.set_tooltip(slot.open_btn.root(), Some(exp_name));
+    let exp_key = token_explorer_label_key(eth_explorer, sol_explorer, entry.key.chain);
+    let exp_changed = slot.last_explorer_key != Some(exp_key);
+    if exp_changed || (a11y_active && slot.a11y_open_dirty) {
+        let exp_name = lang.text(exp_key);
+        if exp_changed {
+            slot.last_explorer_key = Some(exp_key);
+            window.set_tooltip(slot.open_btn.root(), Some(exp_name.clone()));
+        }
+        if a11y_active {
+            window.set_a11y(
+                slot.open_btn.root(),
+                accesskit::Role::Button,
+                exp_name,
+                None,
+            );
+            slot.a11y_open_dirty = false;
+        } else {
+            slot.a11y_open_dirty = true;
+        }
+    }
 
     if slot.last_chain != Some(entry.key.chain) {
         slot.last_chain = Some(entry.key.chain);
@@ -1048,14 +1124,28 @@ fn sync_row_slot(
         ),
         _ => entry.key.address.clone(),
     };
-    if slot.last_title != title {
+    let title_changed = slot.last_title != title;
+    if title_changed {
         slot.last_title = title.clone();
         let mut ts = theme.text_style(TextRole::Code, theme.palette.text_primary);
         ts.wrap = TextWrap::NoWrap;
         ts.overflow = TextOverflow::Ellipsis;
         ts.max_lines = Some(1);
         window.set_text_content_paint_only(slot.title_node, TextContent::styled(title.clone(), ts));
-        window.set_a11y(slot.root, accesskit::Role::ListItem, title, None);
+        if a11y_active {
+            window.set_a11y(slot.root, accesskit::Role::ListItem, title, None);
+            slot.a11y_row_dirty = false;
+        } else {
+            slot.a11y_row_dirty = true;
+        }
+    } else if a11y_active && slot.a11y_row_dirty {
+        window.set_a11y(
+            slot.root,
+            accesskit::Role::ListItem,
+            slot.last_title.clone(),
+            None,
+        );
+        slot.a11y_row_dirty = false;
     }
     if slot.last_delete_disabled != delete_disabled {
         slot.last_delete_disabled = delete_disabled;

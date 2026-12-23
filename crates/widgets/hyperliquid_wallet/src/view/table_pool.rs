@@ -1,6 +1,6 @@
 use std::{cell::RefCell, rc::Rc};
 
-use data_core::decimal::Decimal;
+use data_core::{address::EvmAddress, decimal::Decimal};
 use i18n::t;
 use market_model::{
     hyperliquid::{HyperliquidMarginMode, HyperliquidOrderKind},
@@ -22,7 +22,7 @@ use ui::{
         context::UiContext,
         icon::{Icon, IconName},
     },
-    math::{LogicalEdges, LogicalPoint, px},
+    math::{LogicalEdges, LogicalPoint, clamp_f32, px},
     runtime::types::Dispatcher,
     style::{Cursor, VisualStyle},
     text::shaper::TextAlign,
@@ -33,7 +33,6 @@ use widget::services::LanguageState;
 
 use crate::{
     alerts::{fill_direction_label_key, ledger_kind_label_key},
-    analytics::fill_notional_usd,
     config::{ExplorerProvider, HyperliquidWalletConfig, SortDirection},
     engine::{
         LiveFeedEntry, LiveFeedKind, TableKind, TableQuery, TableSortColumn, WalletAccountState,
@@ -1060,6 +1059,21 @@ pub struct TablePool {
     last_sb_state: (f32, f32, f32),
     last_viewport_h: f32,
     last_wallet_first_row: Option<usize>,
+    last_wallet_sync_sig: Option<(
+        EvmAddress,
+        TableKind,
+        u64,
+        LayoutMode,
+        TableSortColumn,
+        SortDirection,
+        bool,
+        i32,
+        i18n::locale::Locale,
+        usize,
+        usize,
+        i64,
+    )>,
+    last_wallet_query: Option<TableQuery>,
     last_live_first_row: Option<usize>,
     scroll_y_ref: Rc<std::cell::Cell<f32>>,
     row_count_ref: Rc<std::cell::Cell<usize>>,
@@ -1292,6 +1306,8 @@ impl TablePool {
             last_sb_state: (0.0, 0.0, 0.0),
             last_viewport_h: 320.0,
             last_wallet_first_row: None,
+            last_wallet_sync_sig: None,
+            last_wallet_query: None,
             last_live_first_row: None,
             scroll_y_ref,
             row_count_ref,
@@ -1477,6 +1493,7 @@ impl TablePool {
             self.active_kind = Some(kind);
             self.active_mode = Some(mode);
             self.active_locale = Some(locale);
+            self.last_wallet_sync_sig = None;
             bump_table_rebuild();
 
             let specs = schema_cols(kind, mode);
@@ -1616,6 +1633,7 @@ impl TablePool {
     ) {
         let needed_slots = ((vp_h / TABLE_ROW_HEIGHT_PX).ceil() as usize + OVERSCAN_SLOTS).max(1);
         if needed_slots > self.slots.len() {
+            self.last_wallet_sync_sig = None;
             let theme = ctx.theme.clone();
             let specs = schema_cols(kind, mode);
             let sp = theme.spacing;
@@ -1687,7 +1705,7 @@ impl TablePool {
         self.row_count_ref.set(total_rows);
         let content_h = total_rows as f32 * TABLE_ROW_HEIGHT_PX;
         let max_scroll = (content_h - vp_h).max(0.0);
-        let scroll_y = sync.scroll_y.clamp(0.0, max_scroll);
+        let scroll_y = clamp_f32(sync.scroll_y, 0.0, max_scroll);
         self.scroll_y_ref.set(scroll_y);
 
         let first_row = if total_rows == 0 {
@@ -1707,6 +1725,48 @@ impl TablePool {
                 .set_motion_scalar(self.rows_layer, PropertyKind::TranslateY, next_ty);
         }
 
+        let data_rev = match sync.kind {
+            TableKind::PerpPositions | TableKind::SpotBalances => {
+                wallet.core_rev ^ wallet.price_rev.rotate_left(17)
+            }
+            TableKind::VaultEquities => wallet.vaults_rev,
+            TableKind::OpenOrders | TableKind::HistoricalOrders => wallet.orders_rev,
+            TableKind::TwapFills => wallet.twap_rev,
+            TableKind::Fills => wallet.fills_rev,
+            TableKind::LedgerTransfers => wallet.ledger_rev,
+            TableKind::FundingHistory => wallet.fundings_rev,
+            TableKind::LiveFeed => 0,
+        };
+        let time_bucket = if matches!(sync.kind, TableKind::VaultEquities) {
+            sync.now_ms / 60_000
+        } else {
+            0
+        };
+        let sync_sig = (
+            wallet.address,
+            sync.kind,
+            data_rev,
+            sync.mode,
+            sync.sort_col,
+            sync.sort_dir,
+            sync.privacy_mode,
+            sync.time_zone.whole_seconds(),
+            sync.lang.current(),
+            first_row,
+            total_rows,
+            time_bucket,
+        );
+        if self.last_wallet_sync_sig == Some(sync_sig)
+            && self.last_wallet_query.as_ref() == Some(query)
+        {
+            self.sync_scrollbar(ctx.window, vp_h, content_h, scroll_y);
+            return;
+        }
+        self.last_wallet_sync_sig = Some(sync_sig);
+        if self.last_wallet_query.as_ref() != Some(query) {
+            self.last_wallet_query = Some(query.clone());
+        }
+
         let empty_key = empty_key_for_kind(sync.kind, !query.search_coin.trim().is_empty());
         self.sync_empty_state(ctx.window, sync.lang.text(empty_key), total_rows == 0);
 
@@ -1714,7 +1774,7 @@ impl TablePool {
             sync.kind,
             TableKind::PerpPositions | TableKind::SpotBalances
         )
-        .then(|| wallet.exposure(oracle).clone());
+        .then(|| wallet.exposure_arc(oracle));
 
         let pool_len = self.slots.len();
         let vis_end = (first_row + pool_len).min(total_rows);
@@ -1732,14 +1792,14 @@ impl TablePool {
                 ctx.window.set_a11y_hidden(slot.root, false);
             }
             let col_count =
-                format_wallet_row(sync, wallet, exposure.as_ref(), rec_idx, &mut row_cells);
+                format_wallet_row(sync, wallet, exposure.as_deref(), rec_idx, &mut row_cells);
             let mut slot_dirty = false;
             for c in 0..col_count.min(slot.visible_cols) {
                 if update_text_diff(
                     ctx.window,
                     slot.cells[c],
                     &mut slot.cache[c],
-                    row_cells[c].0.clone(),
+                    std::mem::take(&mut row_cells[c].0),
                     row_cells[c].1,
                 ) {
                     slot_dirty = true;
@@ -1785,7 +1845,7 @@ impl TablePool {
         self.row_count_ref.set(total_rows);
         let content_h = total_rows as f32 * TABLE_ROW_HEIGHT_PX;
         let max_scroll = (content_h - vp_h).max(0.0);
-        let scroll_y = sync.scroll_y.clamp(0.0, max_scroll);
+        let scroll_y = clamp_f32(sync.scroll_y, 0.0, max_scroll);
         self.scroll_y_ref.set(scroll_y);
 
         let first_row = if total_rows == 0 {
@@ -1806,11 +1866,14 @@ impl TablePool {
 
         if self.last_wallet_first_row != Some(first_row) {
             self.last_wallet_first_row = Some(first_row);
+            if let Some(sig) = &mut self.last_wallet_sync_sig {
+                sig.9 = first_row;
+            }
             let exposure = matches!(
                 sync.kind,
                 TableKind::PerpPositions | TableKind::SpotBalances
             )
-            .then(|| wallet.exposure(oracle).clone());
+            .then(|| wallet.exposure_arc(oracle));
 
             let pool_len = self.slots.len();
             let vis_end = (first_row + pool_len).min(total_rows);
@@ -1827,14 +1890,14 @@ impl TablePool {
                     window.set_a11y_hidden(slot.root, false);
                 }
                 let col_count =
-                    format_wallet_row(sync, wallet, exposure.as_ref(), rec_idx, &mut row_cells);
+                    format_wallet_row(sync, wallet, exposure.as_deref(), rec_idx, &mut row_cells);
                 let mut slot_dirty = false;
                 for c in 0..col_count.min(slot.visible_cols) {
                     if update_text_diff(
                         window,
                         slot.cells[c],
                         &mut slot.cache[c],
-                        row_cells[c].0.clone(),
+                        std::mem::take(&mut row_cells[c].0),
                         row_cells[c].1,
                     ) {
                         slot_dirty = true;
@@ -1889,7 +1952,7 @@ impl TablePool {
         self.row_count_ref.set(total_rows);
         let content_h = total_rows as f32 * TABLE_ROW_HEIGHT_PX;
         let max_scroll = (content_h - vp_h).max(0.0);
-        let scroll_y = sync.scroll_y.clamp(0.0, max_scroll);
+        let scroll_y = clamp_f32(sync.scroll_y, 0.0, max_scroll);
         self.scroll_y_ref.set(scroll_y);
 
         let first_row = if total_rows == 0 {
@@ -1939,7 +2002,7 @@ impl TablePool {
                         ctx.window,
                         slot.cells[c],
                         &mut slot.cache[c],
-                        row_cells[c].0.clone(),
+                        std::mem::take(&mut row_cells[c].0),
                         row_cells[c].1,
                     ) {
                         slot_dirty = true;
@@ -1986,7 +2049,7 @@ impl TablePool {
         self.row_count_ref.set(total_rows);
         let content_h = total_rows as f32 * TABLE_ROW_HEIGHT_PX;
         let max_scroll = (content_h - vp_h).max(0.0);
-        let scroll_y = sync.scroll_y.clamp(0.0, max_scroll);
+        let scroll_y = clamp_f32(sync.scroll_y, 0.0, max_scroll);
         self.scroll_y_ref.set(scroll_y);
 
         let first_row = if total_rows == 0 {
@@ -2029,7 +2092,7 @@ impl TablePool {
                             window,
                             slot.cells[c],
                             &mut slot.cache[c],
-                            row_cells[c].0.clone(),
+                            std::mem::take(&mut row_cells[c].0),
                             row_cells[c].1,
                         ) {
                             slot_dirty = true;
@@ -2672,11 +2735,7 @@ fn format_live_feed_row(
         }
     };
 
-    let notional_val = match &entry.kind {
-        LiveFeedKind::Fill(f) => fill_notional_usd(f),
-        LiveFeedKind::Ledger(_) => entry.notional_usd,
-    };
-    let val_str = PrivacyMask::compact_usd(notional_val, priv_mode);
+    let val_str = PrivacyMask::compact_usd(entry.notional_usd, priv_mode);
     let age_str = format_relative_age(entry.timestamp.as_i64(), sync.now_ms, sync.lang);
 
     if wide {

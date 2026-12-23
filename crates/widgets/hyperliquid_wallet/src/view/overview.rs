@@ -23,7 +23,7 @@ use ui::{
     event::PointerButton,
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
     kit::{context::UiContext, icon::IconName},
-    math::{LogicalEdges, LogicalPoint, px},
+    math::{LogicalEdges, LogicalPoint, clamp_f32, px},
     runtime::types::Dispatcher,
     style::{Cursor, VisualStyle},
     text::shaper::TextAlign,
@@ -37,7 +37,7 @@ use crate::{
     charts::{
         BuiltSeriesScene, BuiltTimelineScene, EquityChartMode, SceneScratch, SeriesHoverFrame,
         TimelineHoverParams, build_equity_pnl_base, build_equity_pnl_hover, build_timeline_base,
-        build_timeline_hover,
+        build_timeline_hover, timeline_hit_bucket,
     },
     config::{
         ExplorerProvider, HyperliquidWalletConfig, MAX_WALLET_ADDRESSES, OverviewChartMode,
@@ -84,7 +84,9 @@ struct OverviewCardDom {
     base_chart: NodeId,
     hover_chart: NodeId,
     bound_addr: Rc<RefCell<Option<EvmAddress>>>,
-    visible: bool,
+    active: bool,
+    in_view: bool,
+    data_stale: bool,
     last_dot_color: Color,
     last_name: (SmolStr, Color),
     last_tags: (SmolStr, Color),
@@ -288,12 +290,15 @@ pub struct OverviewView {
     last_empty_text: SmolStr,
     scrollbar: OverlayScrollbarHandle,
     hover_card: OverviewHoverCardDom,
+    last_hover_sig: Option<(usize, EvmAddress, usize, bool)>,
+    last_hover_pos: Option<LogicalPoint>,
 
     visible: bool,
     scroll_y: f32,
     scroll_y_ref: Rc<Cell<f32>>,
     last_translate_y: f32,
     last_vp_h: f32,
+    last_wallet_count: usize,
     last_sb_state: (f32, f32, f32),
     last_tags_sig: Vec<SmolStr>,
     last_range_sig: Option<u8>,
@@ -721,11 +726,14 @@ impl OverviewView {
             last_empty_text: SmolStr::new_static(""),
             scrollbar,
             hover_card,
+            last_hover_sig: None,
+            last_hover_pos: None,
             visible: true,
             scroll_y: 0.0,
             scroll_y_ref: Rc::new(Cell::new(0.0)),
             last_translate_y: 0.0,
             last_vp_h: 480.0,
+            last_wallet_count: 0,
             last_sb_state: (0.0, 0.0, 0.0),
             last_tags_sig: initial_tags,
             last_range_sig: None,
@@ -757,8 +765,72 @@ impl OverviewView {
     pub fn scroll_by(&mut self, delta_y: f32, count: usize) {
         let content_h = count as f32 * CARD_STRIDE_PX;
         let max_scroll = (content_h - self.last_vp_h).max(0.0);
-        self.scroll_y = (self.scroll_y + delta_y).clamp(0.0, max_scroll);
+        let dy = if delta_y.is_finite() { delta_y } else { 0.0 };
+        self.scroll_y = clamp_f32(self.scroll_y + dy, 0.0, max_scroll);
         self.scroll_y_ref.set(self.scroll_y);
+    }
+
+    pub fn scroll_only(&mut self, window: &mut Window, next_y: f32) -> bool {
+        if let Some(geom) = window.node_geometry(self.cards_viewport) {
+            let h = geom.world_rect.size.height.value();
+            if h > 24.0 {
+                self.last_vp_h = h;
+            }
+        }
+        let vp_h = self.last_vp_h;
+        let count = self.last_wallet_count;
+        let content_h = count as f32 * CARD_STRIDE_PX;
+        let max_scroll = (content_h - vp_h).max(0.0);
+        let clamped = if next_y.is_finite() {
+            clamp_f32(next_y, 0.0, max_scroll)
+        } else {
+            self.scroll_y
+        };
+        if (self.scroll_y - clamped).abs() <= 0.05 {
+            return false;
+        }
+        self.scroll_y = clamped;
+        self.scroll_y_ref.set(clamped);
+
+        let next_ty = -clamped;
+        if (self.last_translate_y - next_ty).abs() > 0.05 {
+            self.last_translate_y = next_ty;
+            window.set_motion_scalar(self.cards_layer, PropertyKind::TranslateY, next_ty);
+        }
+
+        let mut needs_sync = false;
+        for (slot_idx, card) in self.cards.iter_mut().enumerate().take(count) {
+            if !card.active {
+                continue;
+            }
+            let card_top = slot_idx as f32 * CARD_STRIDE_PX;
+            let card_bot = card_top + CARD_HEIGHT_PX;
+            let in_view = card_bot >= clamped - 4.0 && card_top <= clamped + vp_h + 4.0;
+            if card.in_view != in_view {
+                card.in_view = in_view;
+                window.set_motion_scalar(
+                    card.root,
+                    PropertyKind::Opacity,
+                    if in_view { 1.0 } else { 0.0 },
+                );
+                window.set_pointer_transparent(card.root, !in_view);
+                window.set_a11y_hidden(card.root, !in_view);
+                if in_view && card.data_stale {
+                    needs_sync = true;
+                }
+            }
+        }
+
+        let sb_state = (vp_h, content_h, clamped);
+        if (sb_state.0 - self.last_sb_state.0).abs() > 0.25
+            || (sb_state.1 - self.last_sb_state.1).abs() > 0.25
+            || (sb_state.2 - self.last_sb_state.2).abs() > 0.25
+        {
+            self.last_sb_state = sb_state;
+            self.scrollbar.sync(window, vp_h, content_h, clamped);
+        }
+
+        needs_sync
     }
 
     pub fn set_visible(&mut self, window: &mut Window, theme: &Theme, visible: bool) {
@@ -767,7 +839,7 @@ impl OverviewView {
         }
         self.visible = visible;
         if !visible {
-            self.hover_card.hide(window, theme);
+            self.hide_hover(window, theme);
         }
         let lay = if visible {
             ls().column()
@@ -782,12 +854,13 @@ impl OverviewView {
     }
 
     pub fn hide_hover(&mut self, window: &mut Window, theme: &Theme) {
-        self.hover_card.hide(window, theme);
-        for card in &self.cards {
-            if card.visible {
-                window.set_chart(card.hover_chart, ChartContent::new());
-            }
+        if let Some((prev_slot, _, _, _)) = self.last_hover_sig.take()
+            && let Some(card) = self.cards.get(prev_slot)
+        {
+            window.set_chart(card.hover_chart, ChartContent::new());
         }
+        self.last_hover_pos = None;
+        self.hover_card.hide(window, theme);
     }
 
     pub fn handle_chart_hover(
@@ -805,18 +878,53 @@ impl OverviewView {
         let Some(card) = self.cards.get(slot) else {
             return;
         };
-        if !card.visible {
+        if !card.active || !card.in_view {
             return;
         }
         let Some(addr) = *card.bound_addr.borrow() else {
             return;
         };
-        let Some(wallet) = engine.wallets.get_mut(&addr) else {
-            return;
-        };
         let rect = window.node_screen_rect(card.chart_box);
         let local_x = screen_pos.x.0 - rect.origin.x.0;
         let local_y = screen_pos.y.0 - rect.origin.y.0;
+
+        let snapped_idx = match &card.scene_cache {
+            CardSceneCache::Equity(base, _) => base.plot.x_to_index(local_x, base.point_count),
+            CardSceneCache::Timeline(base) => {
+                timeline_hit_bucket(base, local_x).map(|(idx, _, _)| idx)
+            }
+            CardSceneCache::None => None,
+        };
+
+        let Some(idx) = snapped_idx else {
+            self.hide_hover(window, theme);
+            return;
+        };
+
+        let sig = (slot, addr, idx, config.privacy_mode);
+        if self.last_hover_sig == Some(sig) {
+            let moved_enough = self.last_hover_pos.is_none_or(|prev| {
+                (screen_pos.x.0 - prev.x.0).abs() >= 4.0 || (screen_pos.y.0 - prev.y.0).abs() >= 4.0
+            });
+            if moved_enough {
+                self.last_hover_pos = Some(screen_pos);
+                self.hover_card
+                    .handle
+                    .show_at_point(window, screen_pos, None, theme);
+            }
+            return;
+        }
+
+        if let Some((prev_slot, _, _, _)) = self.last_hover_sig
+            && prev_slot != slot
+            && let Some(prev_card) = self.cards.get(prev_slot)
+        {
+            window.set_chart(prev_card.hover_chart, ChartContent::new());
+        }
+
+        let Some(wallet) = engine.wallets.get_mut(&addr) else {
+            return;
+        };
 
         let hover_frame = match &card.scene_cache {
             CardSceneCache::Equity(base, pa) => build_equity_pnl_hover(
@@ -848,20 +956,22 @@ impl OverviewView {
         };
 
         if let Some(frame) = hover_frame {
-            window.set_chart(card.hover_chart, frame.hover_content.clone());
+            self.last_hover_sig = Some(sig);
+            self.last_hover_pos = Some(screen_pos);
             self.hover_card
                 .show_frame(window, theme, &frame, screen_pos);
+            window.set_chart(card.hover_chart, frame.hover_content);
         } else {
-            window.set_chart(card.hover_chart, ChartContent::new());
-            self.hover_card.hide(window, theme);
+            self.hide_hover(window, theme);
         }
     }
 
     pub fn handle_chart_leave(&mut self, window: &mut Window, theme: &Theme, slot: usize) {
-        if let Some(card) = self.cards.get(slot) {
-            window.set_chart(card.hover_chart, ChartContent::new());
+        if let Some((prev_slot, _, _, _)) = self.last_hover_sig
+            && prev_slot == slot
+        {
+            self.hide_hover(window, theme);
         }
-        self.hover_card.hide(window, theme);
     }
 
     pub fn sync_privacy_button(
@@ -1181,9 +1291,10 @@ impl OverviewView {
             }
         }
         let vp_h = self.last_vp_h;
+        self.last_wallet_count = ordered_wallets.len();
         let content_h = ordered_wallets.len() as f32 * CARD_STRIDE_PX;
         let max_scroll = (content_h - vp_h).max(0.0);
-        self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
+        self.scroll_y = clamp_f32(self.scroll_y, 0.0, max_scroll);
         self.scroll_y_ref.set(self.scroll_y);
 
         let next_ty = -self.scroll_y;
@@ -1210,9 +1321,13 @@ impl OverviewView {
         let sp = theme.spacing;
         for (slot_idx, card) in self.cards.iter_mut().enumerate() {
             let Some(&addr) = ordered_wallets.get(slot_idx) else {
-                if card.visible {
-                    card.visible = false;
+                if card.active {
+                    card.active = false;
+                    card.in_view = false;
+                    card.data_stale = false;
                     let _ = window.set_layout_style(card.root, ls().display_none());
+                    window.set_pointer_transparent(card.root, true);
+                    window.set_a11y_hidden(card.root, true);
                 }
                 *card.bound_addr.borrow_mut() = None;
                 continue;
@@ -1226,16 +1341,8 @@ impl OverviewView {
                 *card.bound_addr.borrow_mut() = Some(addr);
             }
 
-            if !in_view {
-                if card.visible {
-                    card.visible = false;
-                    let _ = window.set_layout_style(card.root, ls().display_none());
-                }
-                continue;
-            }
-
-            if !card.visible {
-                card.visible = true;
+            if !card.active {
+                card.active = true;
                 let _ = window.set_layout_style(
                     card.root,
                     ls().absolute()
@@ -1247,7 +1354,25 @@ impl OverviewView {
                         .gap(px(0.0), sp.xs)
                         .overflow_hidden(),
                 );
+                card.in_view = !in_view;
             }
+
+            if card.in_view != in_view {
+                card.in_view = in_view;
+                window.set_motion_scalar(
+                    card.root,
+                    PropertyKind::Opacity,
+                    if in_view { 1.0 } else { 0.0 },
+                );
+                window.set_pointer_transparent(card.root, !in_view);
+                window.set_a11y_hidden(card.root, !in_view);
+            }
+
+            if !in_view {
+                card.data_stale = true;
+                continue;
+            }
+            card.data_stale = false;
 
             let entry = config.entry(addr);
             let color_idx = entry.map_or(0, |e| clamp_color_index(e.color_index));
@@ -1468,6 +1593,13 @@ impl OverviewView {
                 );
                 if addr_changed || card.last_chart_sig != Some(chart_sig) {
                     card.last_chart_sig = Some(chart_sig);
+                    if self
+                        .last_hover_sig
+                        .is_some_and(|(h_slot, _, _, _)| h_slot == slot_idx)
+                    {
+                        self.last_hover_sig = None;
+                        self.last_hover_pos = None;
+                    }
                     match config.overview_chart_mode {
                         OverviewChartMode::EquityCurve => {
                             let pa = downsample_card_portfolio(state.portfolio_analytics(
@@ -1490,12 +1622,12 @@ impl OverviewView {
                                     poly.glow = None;
                                 }
                             }
-                            window.set_chart(card.base_chart, built.content.clone());
+                            window.set_chart(card.base_chart, std::mem::take(&mut built.content));
                             card.scene_cache = CardSceneCache::Equity(built, pa);
                         }
                         OverviewChartMode::ActivityTimeline => {
                             let tl = state.execution_timeline(TimelineWindow::H24, now_ms, 24);
-                            let built = build_timeline_base(
+                            let mut built = build_timeline_base(
                                 tl,
                                 TimelineMetric::Notional,
                                 chart_w,
@@ -1505,7 +1637,7 @@ impl OverviewView {
                                 &theme,
                                 &mut self.scratch,
                             );
-                            window.set_chart(card.base_chart, built.content.clone());
+                            window.set_chart(card.base_chart, std::mem::take(&mut built.content));
                             card.scene_cache = CardSceneCache::Timeline(built);
                         }
                     }
@@ -1875,7 +2007,9 @@ fn mount_overview_card(
         base_chart,
         hover_chart,
         bound_addr,
-        visible: false,
+        active: false,
+        in_view: false,
+        data_stale: false,
         last_dot_color: p.follow_groups[0].dot,
         last_name: (SmolStr::new_static(""), p.text_primary),
         last_tags: (SmolStr::new_static(""), p.text_muted),

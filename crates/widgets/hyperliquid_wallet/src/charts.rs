@@ -1256,19 +1256,11 @@ pub fn build_coin_pnl_base(
     }
 }
 
-pub fn build_coin_pnl_hover(
-    coins: &[CoinPnlAttribution],
-    base: &BuiltCoinBarScene,
-    local_y: f32,
-    privacy_mode: bool,
-    theme: &Theme,
-    lang: &LanguageState,
-) -> Option<(usize, ChartContent, SmolStr, Vec<PlotTooltipLine>)> {
+pub fn coin_hit_slot(base: &BuiltCoinBarScene, local_y: f32) -> Option<usize> {
     if base.slots.is_empty() || !local_y.is_finite() {
         return None;
     }
-    let slot = base
-        .slots
+    base.slots
         .iter()
         .find(|s| local_y >= s.top_y - 4.0 && local_y <= s.bottom_y + 4.0)
         .or_else(|| {
@@ -1277,7 +1269,20 @@ pub fn build_coin_pnl_hover(
                     .abs()
                     .total_cmp(&(b.y_center - local_y).abs())
             })
-        })?;
+        })
+        .map(|s| s.index)
+}
+
+pub fn build_coin_pnl_hover(
+    coins: &[CoinPnlAttribution],
+    base: &BuiltCoinBarScene,
+    local_y: f32,
+    privacy_mode: bool,
+    theme: &Theme,
+    lang: &LanguageState,
+) -> Option<(usize, ChartContent, SmolStr, Vec<PlotTooltipLine>)> {
+    let slot_index = coin_hit_slot(base, local_y)?;
+    let slot = base.slots.iter().find(|s| s.index == slot_index)?;
 
     let item = coins.get(slot.index)?;
     let v = decimal_to_f64(item.net_pnl);

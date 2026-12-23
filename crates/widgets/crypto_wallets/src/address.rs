@@ -155,12 +155,36 @@ pub fn detect_chain_hint(raw: &str) -> Option<WalletChain> {
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(key) = detect_and_canonicalize(trimmed) else {
+        let maybe_chain = if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+            if trimmed.len() != 42 {
+                continue;
+            }
+            if detected == Some(WalletChain::Ethereum) {
+                if EvmAddress::parse_case_insensitive(trimmed).is_ok() {
+                    Some(WalletChain::Ethereum)
+                } else {
+                    None
+                }
+            } else {
+                EvmAddress::parse_case_insensitive(trimmed)
+                    .ok()
+                    .map(|_| WalletChain::Ethereum)
+            }
+        } else {
+            if !(32..=44).contains(&trimmed.len()) {
+                continue;
+            }
+            SolanaAddress::parse(trimmed)
+                .ok()
+                .filter(|sol| sol.to_base58().as_str() == trimmed)
+                .map(|_| WalletChain::Solana)
+        };
+        let Some(chain) = maybe_chain else {
             continue;
         };
         match detected {
-            None => detected = Some(key.chain),
-            Some(prev) if prev == key.chain => {}
+            None => detected = Some(chain),
+            Some(prev) if prev == chain => {}
             Some(_) => return None,
         }
     }

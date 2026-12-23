@@ -15,7 +15,7 @@ use time::UtcOffset;
 use ui::{
     controls::feedback::{ToastItem, ToastTone},
     kit::icon::IconName,
-    math::px,
+    math::{clamp_f32, px},
     theme::MarketColorScheme,
     tree::NodeId,
 };
@@ -110,6 +110,15 @@ pub struct HyperliquidWalletWidget {
     sort_dir: SortDirection,
     live_feed_filter: LiveFeedFilter,
     live_feed_indices: Vec<usize>,
+    last_live_feed_proj_sig: Option<(
+        u64,
+        LiveFeedFilter,
+        SmolStr,
+        TableSortColumn,
+        SortDirection,
+        u64,
+    )>,
+    config_tags_rev: u64,
     table_cache: TableViewProjection,
 
     manage_dialog: Option<ManageWalletsDialog>,
@@ -131,6 +140,7 @@ pub struct HyperliquidWalletWidget {
     last_time_zone: UtcOffset,
     last_market_scheme: MarketColorScheme,
     last_body_w: f32,
+    last_narrow: Option<bool>,
     status_dirty: bool,
     modal_dirty: bool,
 }
@@ -365,7 +375,21 @@ impl HyperliquidWalletWidget {
                     self.engine.apply_spot_pairs(&spot_pairs);
                 }
                 WalletServiceEvent::FastAssetContexts { contexts } => {
-                    let _ = self.engine.apply_fast_contexts(&contexts);
+                    let active_detail = match self.stage {
+                        WorkspaceStage::Detail(addr) => Some(addr),
+                        _ => None,
+                    };
+                    let active_table_price_sensitive =
+                        matches!(self.detail_tab, PrimaryDetailTab::Positions)
+                            && matches!(
+                                self.pos_sub,
+                                PositionsSubTab::Perps | PositionsSubTab::Spot
+                            );
+                    let _ = self.engine.apply_fast_contexts_scoped(
+                        &contexts,
+                        active_detail,
+                        active_table_price_sensitive,
+                    );
                 }
                 WalletServiceEvent::WalletCoreSnapshot {
                     address,
@@ -684,10 +708,14 @@ impl HyperliquidWalletWidget {
     ) {
         let mut feed_changed = false;
         for fill in fills {
-            feed_changed |= self.engine.live_feed.push_fill(fill.clone());
+            if self.engine.live_feed.would_accept_timestamp(fill.timestamp) {
+                feed_changed |= self.engine.live_feed.push_fill(fill.clone());
+            }
         }
         for ev in ledger {
-            if is_live_feed_ledger_kind(ev.kind.as_str()) {
+            if is_live_feed_ledger_kind(ev.kind.as_str())
+                && self.engine.live_feed.would_accept_timestamp(ev.timestamp)
+            {
                 feed_changed |= self.engine.live_feed.push_ledger(ev.clone());
             }
         }
@@ -1046,13 +1074,15 @@ impl HyperliquidWalletWidget {
                     self.open_table_context_menu(ctx, row_index, position);
                 }
                 ViewAction::ScrollOverview(dy) => {
-                    let ordered = self.engine.sorted_filtered_wallets(&self.config);
-                    self.overview.scroll_by(dy, ordered.len());
-                    self.engine.dirty.insert(WalletDirtyFlags::OVERVIEW);
+                    let next_y = self.overview.scroll_y() + dy;
+                    if self.overview.scroll_only(ctx.ui.window, next_y) {
+                        self.engine.dirty.insert(WalletDirtyFlags::OVERVIEW);
+                    }
                 }
                 ViewAction::SetOverviewScroll(next_y) => {
-                    self.overview.set_scroll_y(next_y);
-                    self.engine.dirty.insert(WalletDirtyFlags::OVERVIEW);
+                    if self.overview.scroll_only(ctx.ui.window, next_y) {
+                        self.engine.dirty.insert(WalletDirtyFlags::OVERVIEW);
+                    }
                 }
                 ViewAction::ScrollAnalytics(dy) => {
                     self.detail.analytics_mut().scroll_by(ctx.ui.window, dy);
@@ -1124,15 +1154,12 @@ impl HyperliquidWalletWidget {
                     if let WorkspaceStage::Detail(addr) = self.stage
                         && let Some(w) = self.engine.wallets.get_mut(&addr)
                     {
-                        let daily = w
-                            .alpha_and_coins(self.config.history_window, now_ms)
-                            .0
-                            .daily_bars
-                            .clone();
                         self.detail.analytics_mut().handle_daily_hover(
                             ctx.ui.window,
                             &theme,
-                            &daily,
+                            w,
+                            self.config.history_window,
+                            now_ms,
                             self.config.privacy_mode,
                             self.last_time_zone,
                             &ctx.host.language,
@@ -1149,14 +1176,12 @@ impl HyperliquidWalletWidget {
                     if let WorkspaceStage::Detail(addr) = self.stage
                         && let Some(w) = self.engine.wallets.get_mut(&addr)
                     {
-                        let coins = w
-                            .alpha_and_coins(self.config.history_window, now_ms)
-                            .1
-                            .to_vec();
                         self.detail.analytics_mut().handle_coin_hover(
                             ctx.ui.window,
                             &theme,
-                            &coins,
+                            w,
+                            self.config.history_window,
+                            now_ms,
                             self.config.privacy_mode,
                             &ctx.host.language,
                             position,
@@ -1312,6 +1337,7 @@ impl HyperliquidWalletWidget {
                         entry.alerts_enabled = alerts_enabled;
                         entry.sanitize();
                         self.config.wallets.push(entry);
+                        self.config_tags_rev = self.config_tags_rev.wrapping_add(1);
                         self.engine.sync_config(&self.config);
                         self.sync_streams_with_config(ctx, false);
                         ctx.mark_config_dirty();
@@ -1345,6 +1371,7 @@ impl HyperliquidWalletWidget {
                         entry.color_index = color_index;
                         entry.alerts_enabled = alerts_enabled;
                         entry.sanitize();
+                        self.config_tags_rev = self.config_tags_rev.wrapping_add(1);
                         ctx.mark_config_dirty();
                         self.engine.dirty.insert(
                             WalletDirtyFlags::SIDEBAR
@@ -1392,6 +1419,7 @@ impl HyperliquidWalletWidget {
                     let prev_len = self.config.wallets.len();
                     self.config.wallets.retain(|w| w.address != address);
                     if self.config.wallets.len() != prev_len {
+                        self.config_tags_rev = self.config_tags_rev.wrapping_add(1);
                         self.engine.sync_config(&self.config);
                         self.sync_streams_with_config(ctx, false);
                         if self.stage == WorkspaceStage::Detail(address) {
@@ -1444,7 +1472,7 @@ impl HyperliquidWalletWidget {
             WorkspaceStage::Overview => return,
         };
         let max_scroll = (total_rows as f32 * TABLE_ROW_HEIGHT_PX - vp_h).max(0.0);
-        let clamped = next_y.clamp(0.0, max_scroll);
+        let clamped = clamp_f32(next_y, 0.0, max_scroll);
         if (self.table_scroll_y - clamped).abs() > 0.05 {
             self.table_scroll_y = clamped;
             match self.stage {
@@ -1624,14 +1652,17 @@ impl HyperliquidWalletWidget {
 
         let narrow = matches!(self.layout_mode, LayoutMode::CompactNarrow);
         self.sidebar.set_visible(ctx.ui.window, !narrow);
-        let _ = ctx.ui.window.set_layout_style(
-            self.sidebar_divider,
-            if narrow {
-                ls().display_none()
-            } else {
-                ls().width(px(1.0)).height_percent(1.0).flex_shrink(0.0)
-            },
-        );
+        if self.last_narrow != Some(narrow) {
+            self.last_narrow = Some(narrow);
+            let _ = ctx.ui.window.set_layout_style(
+                self.sidebar_divider,
+                if narrow {
+                    ls().display_none()
+                } else {
+                    ls().width(px(1.0)).height_percent(1.0).flex_shrink(0.0)
+                },
+            );
+        }
 
         let is_ov = matches!(self.stage, WorkspaceStage::Overview);
         let is_lf = matches!(self.stage, WorkspaceStage::LiveFeed);
@@ -1687,49 +1718,61 @@ impl HyperliquidWalletWidget {
         }
 
         if is_lf && dirty.intersects(WalletDirtyFlags::LIVE_FEED | WalletDirtyFlags::TOOLBAR) {
-            self.engine.live_feed.project_indices(
-                &self.live_feed_filter,
-                &self.config,
-                &mut self.live_feed_indices,
-            );
-            let needle = self.search_coin.trim();
-            if !needle.is_empty() {
-                let needle_lo = needle.to_ascii_lowercase();
-                let entries = &self.engine.live_feed;
-                self.live_feed_indices.retain(|&idx| {
-                    entries
-                        .get(idx)
-                        .is_some_and(|e| e.coin.to_ascii_lowercase().contains(&needle_lo))
-                });
-            }
-            if !matches!(
+            let proj_sig = (
+                self.engine.live_feed.rev(),
+                self.live_feed_filter.clone(),
+                self.search_coin.clone(),
                 self.sort_col,
-                TableSortColumn::Default | TableSortColumn::Time
-            ) || self.sort_dir == SortDirection::Asc
+                self.sort_dir,
+                self.config_tags_rev,
+            );
+            if dirty.intersects(WalletDirtyFlags::LIVE_FEED)
+                || self.last_live_feed_proj_sig.as_ref() != Some(&proj_sig)
             {
-                let entries = &self.engine.live_feed;
-                let dir = self.sort_dir;
-                let col = self.sort_col;
-                self.live_feed_indices.sort_unstable_by(|&ia, &ib| {
-                    let ea = entries.get(ia);
-                    let eb = entries.get(ib);
-                    match (ea, eb, col) {
-                        (Some(a), Some(b), TableSortColumn::Coin) => match dir {
-                            SortDirection::Asc => a.coin.cmp(&b.coin),
-                            SortDirection::Desc => b.coin.cmp(&a.coin),
-                        },
-                        (Some(a), Some(b), TableSortColumn::Value) => match dir {
-                            SortDirection::Asc => a.notional_usd.cmp(&b.notional_usd),
-                            SortDirection::Desc => b.notional_usd.cmp(&a.notional_usd),
-                        },
-                        (Some(a), Some(b), _) => match dir {
-                            SortDirection::Asc => a.timestamp.cmp(&b.timestamp),
-                            SortDirection::Desc => b.timestamp.cmp(&a.timestamp),
-                        },
-                        _ => ia.cmp(&ib),
-                    }
-                    .then_with(|| ia.cmp(&ib))
-                });
+                self.last_live_feed_proj_sig = Some(proj_sig);
+                self.engine.live_feed.project_indices(
+                    &self.live_feed_filter,
+                    &self.config,
+                    &mut self.live_feed_indices,
+                );
+                let needle = self.search_coin.trim();
+                if !needle.is_empty() {
+                    let entries = &self.engine.live_feed;
+                    self.live_feed_indices.retain(|&idx| {
+                        entries
+                            .get(idx)
+                            .is_some_and(|e| crate::engine::contains_ci(e.coin.as_str(), needle))
+                    });
+                }
+                if !matches!(
+                    self.sort_col,
+                    TableSortColumn::Default | TableSortColumn::Time
+                ) || self.sort_dir == SortDirection::Asc
+                {
+                    let entries = &self.engine.live_feed;
+                    let dir = self.sort_dir;
+                    let col = self.sort_col;
+                    self.live_feed_indices.sort_unstable_by(|&ia, &ib| {
+                        let ea = entries.get(ia);
+                        let eb = entries.get(ib);
+                        match (ea, eb, col) {
+                            (Some(a), Some(b), TableSortColumn::Coin) => match dir {
+                                SortDirection::Asc => a.coin.cmp(&b.coin),
+                                SortDirection::Desc => b.coin.cmp(&a.coin),
+                            },
+                            (Some(a), Some(b), TableSortColumn::Value) => match dir {
+                                SortDirection::Asc => a.notional_usd.cmp(&b.notional_usd),
+                                SortDirection::Desc => b.notional_usd.cmp(&a.notional_usd),
+                            },
+                            (Some(a), Some(b), _) => match dir {
+                                SortDirection::Asc => a.timestamp.cmp(&b.timestamp),
+                                SortDirection::Desc => b.timestamp.cmp(&a.timestamp),
+                            },
+                            _ => ia.cmp(&ib),
+                        }
+                        .then_with(|| ia.cmp(&ib))
+                    });
+                }
             }
             let max_s = (self.live_feed_indices.len() as f32 * TABLE_ROW_HEIGHT_PX
                 - self
@@ -1737,7 +1780,7 @@ impl HyperliquidWalletWidget {
                     .table_mut()
                     .measured_viewport_height(ctx.ui.window))
             .max(0.0);
-            self.table_scroll_y = self.table_scroll_y.clamp(0.0, max_s);
+            self.table_scroll_y = clamp_f32(self.table_scroll_y, 0.0, max_s);
 
             self.live_feed_view.sync(
                 &mut ctx.ui,
@@ -1783,18 +1826,26 @@ impl HyperliquidWalletWidget {
             let Some(wallet) = self.engine.wallets.get_mut(&addr) else {
                 return;
             };
-            let available_dexes = wallet.available_dexes().to_vec();
-            let indices = self
-                .table_cache
-                .project_wallet(wallet, oracle, &query)
-                .to_vec();
-            let max_s = (indices.len() as f32 * TABLE_ROW_HEIGHT_PX
-                - self
-                    .detail
-                    .table_mut()
-                    .measured_viewport_height(ctx.ui.window))
-            .max(0.0);
-            self.table_scroll_y = self.table_scroll_y.clamp(0.0, max_s);
+            let show_dex = matches!(self.detail_tab, PrimaryDetailTab::Positions)
+                && matches!(self.pos_sub, PositionsSubTab::Perps);
+            let available_dexes = if show_dex {
+                wallet.available_dexes()
+            } else {
+                Vec::new()
+            };
+            let indices: &[usize] = if matches!(self.detail_tab, PrimaryDetailTab::Analytics) {
+                &[]
+            } else {
+                let projected = self.table_cache.project_wallet(wallet, oracle, &query);
+                let max_s = (projected.len() as f32 * TABLE_ROW_HEIGHT_PX
+                    - self
+                        .detail
+                        .table_mut()
+                        .measured_viewport_height(ctx.ui.window))
+                .max(0.0);
+                self.table_scroll_y = clamp_f32(self.table_scroll_y, 0.0, max_s);
+                projected
+            };
 
             self.detail.sync(
                 &mut ctx.ui,
@@ -1809,7 +1860,7 @@ impl HyperliquidWalletWidget {
                     led_sub: self.led_sub,
                     eq_mode: self.eq_mode,
                     query: &query,
-                    table_indices: &indices,
+                    table_indices: indices,
                     sort_col: self.sort_col,
                     sort_dir: self.sort_dir,
                     table_scroll_y: self.table_scroll_y,
@@ -2034,6 +2085,8 @@ impl Widget for HyperliquidWalletWidget {
             sort_dir,
             live_feed_filter,
             live_feed_indices: Vec::new(),
+            last_live_feed_proj_sig: None,
+            config_tags_rev: 0,
             table_cache: TableViewProjection::default(),
             manage_dialog: None,
             alerts_popover: AlertSettingsPopover::new(),
@@ -2052,6 +2105,7 @@ impl Widget for HyperliquidWalletWidget {
             last_time_zone,
             last_market_scheme,
             last_body_w: body_w,
+            last_narrow: None,
             status_dirty: true,
             modal_dirty: false,
         };

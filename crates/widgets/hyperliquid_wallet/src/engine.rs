@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 use ahash::{AHashMap, AHashSet};
 use bitflags::bitflags;
@@ -14,6 +14,7 @@ use market_model::{
     market::PositionSide,
 };
 use smol_str::SmolStr;
+use ui::math::clamp_f64;
 
 use crate::{
     alerts::{WalletAlertEvaluator, is_live_feed_ledger_kind},
@@ -52,7 +53,7 @@ bitflags! {
 #[derive(Clone, Debug, Default)]
 pub struct FastPriceBook {
     listing_prices: AHashMap<ListingKey, Decimal>,
-    unique_base_prices: AHashMap<SmolStr, Option<Decimal>>,
+    unique_base_listing: AHashMap<SmolStr, Option<ListingKey>>,
     preferred_spot_listing: AHashMap<SmolStr, ListingKey>,
     stable_assets: AHashSet<SmolStr>,
 }
@@ -65,7 +66,7 @@ impl FastPriceBook {
         }
         Self {
             listing_prices: AHashMap::new(),
-            unique_base_prices: AHashMap::new(),
+            unique_base_listing: AHashMap::new(),
             preferred_spot_listing: AHashMap::new(),
             stable_assets,
         }
@@ -78,6 +79,26 @@ impl FastPriceBook {
         }
         for quote in precision.quote_assets() {
             self.stable_assets.insert(quote.clone());
+        }
+        self.unique_base_listing.clear();
+        for listing in self.listing_prices.keys() {
+            if let Some(base) = precision.listing_base_asset(listing) {
+                Self::record_unique_base(&mut self.unique_base_listing, base, listing);
+            }
+        }
+    }
+
+    fn record_unique_base(
+        map: &mut AHashMap<SmolStr, Option<ListingKey>>,
+        base: &str,
+        listing: &ListingKey,
+    ) {
+        if let Some(slot) = map.get_mut(base) {
+            if slot.as_ref() != Some(listing) {
+                *slot = None;
+            }
+        } else {
+            map.insert(SmolStr::new(base), Some(listing.clone()));
         }
     }
 
@@ -122,34 +143,43 @@ impl FastPriceBook {
         }
     }
 
+    pub fn update_contexts_indices(
+        &mut self,
+        contexts: &[HyperliquidAssetContext],
+        precision: &DisplayPrecision,
+        changed_indices: &mut Vec<usize>,
+    ) -> bool {
+        changed_indices.clear();
+        let mut changed = false;
+        for (idx, ctx) in contexts.iter().enumerate() {
+            let Some(price) = ctx.mark_price.or(ctx.mid_price) else {
+                continue;
+            };
+            if let Some(slot) = self.listing_prices.get_mut(&ctx.listing) {
+                if *slot != price {
+                    *slot = price;
+                    changed = true;
+                    changed_indices.push(idx);
+                }
+            } else {
+                self.listing_prices.insert(ctx.listing.clone(), price);
+                if let Some(base) = precision.listing_base_asset(&ctx.listing) {
+                    Self::record_unique_base(&mut self.unique_base_listing, base, &ctx.listing);
+                }
+                changed = true;
+                changed_indices.push(idx);
+            }
+        }
+        changed
+    }
+
     pub fn update_contexts(
         &mut self,
         contexts: &[HyperliquidAssetContext],
         precision: &DisplayPrecision,
     ) -> bool {
-        let mut changed = false;
-        self.unique_base_prices.clear();
-        for ctx in contexts {
-            let Some(price) = ctx.mark_price.or(ctx.mid_price) else {
-                continue;
-            };
-            let prev = self.listing_prices.insert(ctx.listing.clone(), price);
-            if prev != Some(price) {
-                changed = true;
-            }
-            if let Some(base) = precision.listing_base_asset(&ctx.listing) {
-                let key = SmolStr::new(base);
-                self.unique_base_prices
-                    .entry(key)
-                    .and_modify(|slot| {
-                        if slot.is_some() {
-                            *slot = None;
-                        }
-                    })
-                    .or_insert(Some(price));
-            }
-        }
-        changed
+        let mut scratch = Vec::new();
+        self.update_contexts_indices(contexts, precision, &mut scratch)
     }
 
     pub fn set_price(&mut self, listing: ListingKey, price: Decimal) {
@@ -171,7 +201,10 @@ impl PriceOracle for FastPriceBook {
         {
             return Some(price);
         }
-        self.unique_base_prices.get(asset).copied().flatten()
+        self.unique_base_listing
+            .get(asset)
+            .and_then(|opt| opt.as_ref())
+            .and_then(|listing| self.listing_prices.get(listing).copied())
     }
 
     fn is_stable(&self, asset: &str) -> bool {
@@ -221,7 +254,7 @@ struct CachedExposure {
     core_rev: u64,
     vaults_rev: u64,
     price_rev: u64,
-    value: ExposureBreakdown,
+    value: Arc<ExposureBreakdown>,
 }
 
 #[derive(Clone, Debug)]
@@ -229,7 +262,7 @@ struct CachedPortfolio {
     portfolio_rev: u64,
     range: PortfolioRange,
     scope: PortfolioScope,
-    value: PortfolioAnalytics,
+    value: Arc<PortfolioAnalytics>,
 }
 
 #[derive(Clone, Debug)]
@@ -238,8 +271,8 @@ struct CachedAlpha {
     fundings_rev: u64,
     window: HistoryWindow,
     now_bucket_ms: i64,
-    alpha: TraderAlphaMetrics,
-    coins: Vec<CoinPnlAttribution>,
+    alpha: Arc<TraderAlphaMetrics>,
+    coins: Arc<[CoinPnlAttribution]>,
 }
 
 #[derive(Clone, Debug)]
@@ -248,7 +281,7 @@ struct CachedTimeline {
     window: TimelineWindow,
     now_bucket_ms: i64,
     bucket_count: usize,
-    model: ExecutionTimelineModel,
+    model: Arc<ExecutionTimelineModel>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -402,23 +435,23 @@ impl WalletAccountState {
     }
 
     pub fn ingest_fills(&mut self, fills: Vec<HyperliquidUserFill>) -> Vec<HyperliquidUserFill> {
-        let mut added = Vec::new();
+        let mut incoming = Vec::new();
         for fill in fills {
             let key = (fill.tid, fill.listing.clone(), fill.timestamp);
             if self.fill_dedup.insert(key) {
-                added.push(fill.clone());
-                self.fills.push(fill);
+                incoming.push(fill);
             }
         }
-        if !added.is_empty() {
-            self.fills.sort_unstable_by(|a, b| {
-                b.timestamp
-                    .cmp(&a.timestamp)
-                    .then_with(|| b.tid.cmp(&a.tid))
-            });
-            self.fills.truncate(MAX_WALLET_RECORDS);
-            self.fills_rev = self.fills_rev.wrapping_add(1);
+        if incoming.is_empty() {
+            return incoming;
         }
+        let added = incoming.clone();
+        insert_sorted_records(&mut self.fills, incoming, MAX_WALLET_RECORDS, |a, b| {
+            b.timestamp
+                .cmp(&a.timestamp)
+                .then_with(|| b.tid.cmp(&a.tid))
+        });
+        self.fills_rev = self.fills_rev.wrapping_add(1);
         added
     }
 
@@ -426,64 +459,67 @@ impl WalletAccountState {
         &mut self,
         events: Vec<HyperliquidLedgerEvent>,
     ) -> Vec<HyperliquidLedgerEvent> {
-        let mut added = Vec::new();
+        let mut incoming = Vec::new();
         for event in events {
             let key = (event.hash.clone(), event.kind.clone(), event.timestamp);
             if self.ledger_dedup.insert(key) {
-                added.push(event.clone());
-                self.ledger.push(event);
+                incoming.push(event);
             }
         }
-        if !added.is_empty() {
-            self.ledger.sort_unstable_by(|a, b| {
-                b.timestamp
-                    .cmp(&a.timestamp)
-                    .then_with(|| a.hash.cmp(&b.hash))
-            });
-            self.ledger.truncate(MAX_WALLET_RECORDS);
-            self.ledger_rev = self.ledger_rev.wrapping_add(1);
+        if incoming.is_empty() {
+            return incoming;
         }
+        let added = incoming.clone();
+        insert_sorted_records(&mut self.ledger, incoming, MAX_WALLET_RECORDS, |a, b| {
+            b.timestamp
+                .cmp(&a.timestamp)
+                .then_with(|| a.hash.cmp(&b.hash))
+        });
+        self.ledger_rev = self.ledger_rev.wrapping_add(1);
         added
     }
 
     pub fn ingest_fundings(&mut self, events: Vec<HyperliquidFundingEvent>) -> usize {
-        let mut count = 0usize;
+        let mut incoming = Vec::new();
         for event in events {
             let key = (event.hash.clone(), event.listing.clone(), event.timestamp);
             if self.funding_dedup.insert(key) {
-                self.fundings.push(event);
-                count += 1;
+                incoming.push(event);
             }
         }
+        let count = incoming.len();
         if count > 0 {
-            self.fundings.sort_unstable_by(|a, b| {
+            insert_sorted_records(&mut self.fundings, incoming, MAX_WALLET_RECORDS, |a, b| {
                 b.timestamp
                     .cmp(&a.timestamp)
                     .then_with(|| a.hash.cmp(&b.hash))
             });
-            self.fundings.truncate(MAX_WALLET_RECORDS);
             self.fundings_rev = self.fundings_rev.wrapping_add(1);
         }
         count
     }
 
     pub fn ingest_twap_fills(&mut self, fills: Vec<HyperliquidTwapSliceFill>) -> usize {
-        let mut count = 0usize;
+        let mut incoming = Vec::new();
         for slice in fills {
             let key = (slice.twap_id, slice.fill.tid, slice.fill.timestamp);
             if self.twap_dedup.insert(key) {
-                self.twap_fills.push(slice);
-                count += 1;
+                incoming.push(slice);
             }
         }
+        let count = incoming.len();
         if count > 0 {
-            self.twap_fills.sort_unstable_by(|a, b| {
-                b.fill
-                    .timestamp
-                    .cmp(&a.fill.timestamp)
-                    .then_with(|| b.fill.tid.cmp(&a.fill.tid))
-            });
-            self.twap_fills.truncate(MAX_WALLET_RECORDS);
+            insert_sorted_records(
+                &mut self.twap_fills,
+                incoming,
+                MAX_WALLET_RECORDS,
+                |a, b| {
+                    b.fill
+                        .timestamp
+                        .cmp(&a.fill.timestamp)
+                        .then_with(|| b.fill.tid.cmp(&a.fill.tid))
+                },
+            );
             self.twap_rev = self.twap_rev.wrapping_add(1);
         }
         count
@@ -493,14 +529,19 @@ impl WalletAccountState {
         self.price_rev = self.price_rev.wrapping_add(1);
     }
 
-    pub fn exposure(&mut self, oracle: &dyn PriceOracle) -> &ExposureBreakdown {
+    pub fn exposure_arc(&mut self, oracle: &dyn PriceOracle) -> Arc<ExposureBreakdown> {
         let valid = self.cache.exposure.as_ref().is_some_and(|c| {
             c.core_rev == self.core_rev
                 && c.vaults_rev == self.vaults_rev
                 && c.price_rev == self.price_rev
         });
         if !valid {
-            let value = compute_exposure_breakdown(&self.perp, &self.spot, &self.vaults, oracle);
+            let value = Arc::new(compute_exposure_breakdown(
+                &self.perp,
+                &self.spot,
+                &self.vaults,
+                oracle,
+            ));
             self.cache.exposure = Some(CachedExposure {
                 core_rev: self.core_rev,
                 vaults_rev: self.vaults_rev,
@@ -508,7 +549,35 @@ impl WalletAccountState {
                 value,
             });
         }
-        &self.cache.exposure.as_ref().expect("cached exposure").value
+        Arc::clone(&self.cache.exposure.as_ref().expect("cached exposure").value)
+    }
+
+    pub fn exposure(&mut self, oracle: &dyn PriceOracle) -> &ExposureBreakdown {
+        let valid = self.cache.exposure.as_ref().is_some_and(|c| {
+            c.core_rev == self.core_rev
+                && c.vaults_rev == self.vaults_rev
+                && c.price_rev == self.price_rev
+        });
+        if !valid {
+            let value = Arc::new(compute_exposure_breakdown(
+                &self.perp,
+                &self.spot,
+                &self.vaults,
+                oracle,
+            ));
+            self.cache.exposure = Some(CachedExposure {
+                core_rev: self.core_rev,
+                vaults_rev: self.vaults_rev,
+                price_rev: self.price_rev,
+                value,
+            });
+        }
+        self.cache
+            .exposure
+            .as_ref()
+            .expect("cached exposure")
+            .value
+            .as_ref()
     }
 
     pub fn portfolio_analytics(
@@ -520,7 +589,7 @@ impl WalletAccountState {
             c.portfolio_rev == self.portfolio_rev && c.range == range && c.scope == scope
         });
         if !valid {
-            let value = compute_portfolio_analytics(&self.portfolio, range, scope);
+            let value = Arc::new(compute_portfolio_analytics(&self.portfolio, range, scope));
             self.cache.portfolio = Some(CachedPortfolio {
                 portfolio_rev: self.portfolio_rev,
                 range,
@@ -528,12 +597,12 @@ impl WalletAccountState {
                 value,
             });
         }
-        &self
-            .cache
+        self.cache
             .portfolio
             .as_ref()
             .expect("cached portfolio")
             .value
+            .as_ref()
     }
 
     pub fn alpha_and_coins(
@@ -551,8 +620,14 @@ impl WalletAccountState {
         if !valid {
             let start = Some(now_ms.saturating_sub(window.duration_ms()));
             let end = Some(now_ms);
-            let alpha = compute_trader_alpha(&self.fills, &self.fundings, start, end);
-            let coins = compute_coin_pnl_attribution(&self.fills, &self.fundings, start, end);
+            let alpha = Arc::new(compute_trader_alpha(
+                &self.fills,
+                &self.fundings,
+                start,
+                end,
+            ));
+            let coins: Arc<[CoinPnlAttribution]> =
+                compute_coin_pnl_attribution(&self.fills, &self.fundings, start, end).into();
             self.cache.alpha = Some(CachedAlpha {
                 fills_rev: self.fills_rev,
                 fundings_rev: self.fundings_rev,
@@ -563,7 +638,7 @@ impl WalletAccountState {
             });
         }
         let cached = self.cache.alpha.as_ref().expect("cached alpha");
-        (&cached.alpha, &cached.coins)
+        (cached.alpha.as_ref(), cached.coins.as_ref())
     }
 
     pub fn execution_timeline(
@@ -580,7 +655,12 @@ impl WalletAccountState {
                 && c.bucket_count == bucket_count
         });
         if !valid {
-            let model = build_execution_timeline(&self.fills, window, now_ms, bucket_count);
+            let model = Arc::new(build_execution_timeline(
+                &self.fills,
+                window,
+                now_ms,
+                bucket_count,
+            ));
             self.cache.timeline = Some(CachedTimeline {
                 fills_rev: self.fills_rev,
                 window,
@@ -589,7 +669,12 @@ impl WalletAccountState {
                 model,
             });
         }
-        &self.cache.timeline.as_ref().expect("cached timeline").model
+        self.cache
+            .timeline
+            .as_ref()
+            .expect("cached timeline")
+            .model
+            .as_ref()
     }
 
     pub fn sparkline_values(&mut self, range: PortfolioRange, scope: PortfolioScope) -> Vec<f64> {
@@ -731,7 +816,18 @@ impl LiveFeedStore {
         self.entries.get(index)
     }
 
+    pub fn would_accept_timestamp(&self, timestamp: UnixMillis) -> bool {
+        self.entries.len() < LIVE_FEED_MAX_ITEMS
+            || self
+                .entries
+                .back()
+                .is_none_or(|tail| timestamp >= tail.timestamp)
+    }
+
     pub fn push_fill(&mut self, fill: HyperliquidUserFill) -> bool {
+        if !self.would_accept_timestamp(fill.timestamp) {
+            return false;
+        }
         let key = LiveFeedDedupKey::Fill {
             wallet: fill.address,
             tid: fill.tid,
@@ -757,7 +853,9 @@ impl LiveFeedStore {
     }
 
     pub fn push_ledger(&mut self, event: HyperliquidLedgerEvent) -> bool {
-        if !is_live_feed_ledger_kind(event.kind.as_str()) {
+        if !is_live_feed_ledger_kind(event.kind.as_str())
+            || !self.would_accept_timestamp(event.timestamp)
+        {
             return false;
         }
         let key = LiveFeedDedupKey::Ledger {
@@ -795,11 +893,17 @@ impl LiveFeedStore {
     }
 
     fn insert_sorted_bounded(&mut self, entry: LiveFeedEntry) {
-        let pos = self
-            .entries
-            .iter()
-            .position(|existing| existing.timestamp <= entry.timestamp)
-            .unwrap_or(self.entries.len());
+        let mut lo = 0usize;
+        let mut hi = self.entries.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.entries[mid].timestamp > entry.timestamp {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let pos = lo;
         if pos >= LIVE_FEED_MAX_ITEMS {
             self.remove_dedup(&entry);
             return;
@@ -961,7 +1065,7 @@ impl TableQuery {
     }
 }
 
-fn contains_ci(haystack: &str, needle: &str) -> bool {
+pub(crate) fn contains_ci(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
@@ -970,8 +1074,83 @@ fn contains_ci(haystack: &str, needle: &str) -> bool {
     if n.len() > h.len() {
         return false;
     }
-    h.windows(n.len())
-        .any(|w| w.iter().zip(n).all(|(a, b)| a.eq_ignore_ascii_case(b)))
+    let first = n[0];
+    let limit = h.len() - n.len();
+    let mut i = 0;
+    while i <= limit {
+        if h[i].eq_ignore_ascii_case(&first) {
+            let mut ok = true;
+            let mut j = 1;
+            while j < n.len() {
+                if !h[i + j].eq_ignore_ascii_case(&n[j]) {
+                    ok = false;
+                    break;
+                }
+                j += 1;
+            }
+            if ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn insert_sorted_records<T, F>(dest: &mut Vec<T>, mut incoming: Vec<T>, max_len: usize, mut cmp: F)
+where
+    F: FnMut(&T, &T) -> std::cmp::Ordering,
+{
+    if incoming.is_empty() {
+        return;
+    }
+    if dest.is_empty() {
+        incoming.sort_unstable_by(&mut cmp);
+        incoming.truncate(max_len);
+        *dest = incoming;
+        return;
+    }
+    if incoming.len() <= 16 {
+        for item in incoming {
+            if dest.len() == max_len
+                && let Some(last) = dest.last()
+                && cmp(&item, last) != std::cmp::Ordering::Less
+            {
+                continue;
+            }
+            let pos =
+                dest.partition_point(|existing| cmp(existing, &item) == std::cmp::Ordering::Less);
+            if pos < max_len {
+                if dest.len() == max_len {
+                    dest.pop();
+                }
+                dest.insert(pos, item);
+            }
+        }
+        return;
+    }
+    incoming.sort_unstable_by(&mut cmp);
+    incoming.truncate(max_len);
+    let old = std::mem::take(dest);
+    let cap = (old.len() + incoming.len()).min(max_len);
+    let mut merged = Vec::with_capacity(cap);
+    let mut a_iter = old.into_iter().peekable();
+    let mut b_iter = incoming.into_iter().peekable();
+    while merged.len() < cap {
+        match (a_iter.peek(), b_iter.peek()) {
+            (Some(a), Some(b)) => {
+                if cmp(a, b) != std::cmp::Ordering::Greater {
+                    merged.push(a_iter.next().expect("a"));
+                } else {
+                    merged.push(b_iter.next().expect("b"));
+                }
+            }
+            (Some(_), None) => merged.push(a_iter.next().expect("a")),
+            (None, Some(_)) => merged.push(b_iter.next().expect("b")),
+            (None, None) => break,
+        }
+    }
+    *dest = merged;
 }
 
 fn matches_dex_filter(dex: Option<&SmolStr>, filter: Option<&SmolStr>) -> bool {
@@ -1019,6 +1198,7 @@ fn cmp_dir<T: Ord>(a: &T, b: &T, dir: SortDirection) -> std::cmp::Ordering {
 #[derive(Clone, Debug, Default)]
 pub struct TableViewProjection {
     indices: Vec<usize>,
+    keyed_dec_scratch: Vec<(Decimal, usize)>,
     cached_rev: u64,
     cached_query: Option<TableQuery>,
 }
@@ -1062,7 +1242,7 @@ impl TableViewProjection {
 
         match query.kind {
             TableKind::PerpPositions => {
-                let exposure = wallet.exposure(oracle).clone();
+                let exposure = wallet.exposure_arc(oracle);
                 for (i, pos) in wallet.perp.positions.iter().enumerate() {
                     if contains_ci(pos.listing.symbol.as_str(), needle)
                         && matches_dex_filter(pos.dex.as_ref(), dex_f)
@@ -1108,7 +1288,7 @@ impl TableViewProjection {
                 });
             }
             TableKind::SpotBalances => {
-                let exposure = wallet.exposure(oracle).clone();
+                let exposure = wallet.exposure_arc(oracle);
                 for (i, bal) in wallet.spot.balances.iter().enumerate() {
                     let val_row = &exposure.spot_rows[i];
                     if query.hide_spot_dust && val_row.is_dust {
@@ -1238,38 +1418,55 @@ impl TableViewProjection {
                 });
             }
             TableKind::Fills => {
-                for (i, fill) in wallet.fills.iter().enumerate() {
-                    if let Some((start_ms, end_ms)) = query.time_bucket_filter {
-                        let ts = fill.timestamp.as_i64();
-                        if ts < start_ms || ts > end_ms {
-                            continue;
+                if matches!(query.sort_col, TableSortColumn::Value) {
+                    self.keyed_dec_scratch.clear();
+                    for (i, fill) in wallet.fills.iter().enumerate() {
+                        if let Some((start_ms, end_ms)) = query.time_bucket_filter {
+                            let ts = fill.timestamp.as_i64();
+                            if ts < start_ms || ts > end_ms {
+                                continue;
+                            }
+                        }
+                        if contains_ci(fill.listing.symbol.as_str(), needle) {
+                            self.keyed_dec_scratch.push((fill_notional_usd(fill), i));
                         }
                     }
-                    if contains_ci(fill.listing.symbol.as_str(), needle) {
-                        self.indices.push(i);
+                    self.keyed_dec_scratch.sort_unstable_by(|a, b| {
+                        cmp_dir(&a.0, &b.0, dir).then_with(|| a.1.cmp(&b.1))
+                    });
+                    self.indices
+                        .extend(self.keyed_dec_scratch.iter().map(|&(_, idx)| idx));
+                } else {
+                    for (i, fill) in wallet.fills.iter().enumerate() {
+                        if let Some((start_ms, end_ms)) = query.time_bucket_filter {
+                            let ts = fill.timestamp.as_i64();
+                            if ts < start_ms || ts > end_ms {
+                                continue;
+                            }
+                        }
+                        if contains_ci(fill.listing.symbol.as_str(), needle) {
+                            self.indices.push(i);
+                        }
                     }
+                    self.indices.sort_unstable_by(|&ia, &ib| {
+                        let fa = &wallet.fills[ia];
+                        let fb = &wallet.fills[ib];
+                        match query.sort_col {
+                            TableSortColumn::Coin => {
+                                cmp_dir(&fa.listing.symbol, &fb.listing.symbol, dir)
+                            }
+                            TableSortColumn::Size => cmp_dir(&fa.quantity, &fb.quantity, dir),
+                            TableSortColumn::Price => cmp_dir(&fa.price, &fb.price, dir),
+                            TableSortColumn::Pnl => cmp_dir(&fa.closed_pnl, &fb.closed_pnl, dir),
+                            TableSortColumn::Fee => cmp_dir(&fa.fee, &fb.fee, dir),
+                            TableSortColumn::Time | TableSortColumn::Default => {
+                                cmp_dir(&fa.timestamp, &fb.timestamp, dir)
+                            }
+                            _ => ia.cmp(&ib),
+                        }
+                        .then_with(|| ia.cmp(&ib))
+                    });
                 }
-                self.indices.sort_unstable_by(|&ia, &ib| {
-                    let fa = &wallet.fills[ia];
-                    let fb = &wallet.fills[ib];
-                    match query.sort_col {
-                        TableSortColumn::Coin => {
-                            cmp_dir(&fa.listing.symbol, &fb.listing.symbol, dir)
-                        }
-                        TableSortColumn::Size => cmp_dir(&fa.quantity, &fb.quantity, dir),
-                        TableSortColumn::Price => cmp_dir(&fa.price, &fb.price, dir),
-                        TableSortColumn::Value => {
-                            cmp_dir(&fill_notional_usd(fa), &fill_notional_usd(fb), dir)
-                        }
-                        TableSortColumn::Pnl => cmp_dir(&fa.closed_pnl, &fb.closed_pnl, dir),
-                        TableSortColumn::Fee => cmp_dir(&fa.fee, &fb.fee, dir),
-                        TableSortColumn::Time | TableSortColumn::Default => {
-                            cmp_dir(&fa.timestamp, &fb.timestamp, dir)
-                        }
-                        _ => ia.cmp(&ib),
-                    }
-                    .then_with(|| ia.cmp(&ib))
-                });
             }
             TableKind::LedgerTransfers => {
                 for (i, ev) in wallet.ledger.iter().enumerate() {
@@ -1392,6 +1589,11 @@ pub struct WalletEngine {
     pub live_feed: LiveFeedStore,
     pub alerts: WalletAlertEvaluator,
     pub dirty: WalletDirtyFlags,
+    holdings_sig: Vec<(EvmAddress, u64)>,
+    listing_holders: AHashMap<ListingKey, Vec<usize>>,
+    spot_asset_holders: AHashMap<SmolStr, Vec<usize>>,
+    changed_ctx_scratch: Vec<usize>,
+    affected_wallet_flags: Vec<bool>,
 }
 
 impl Default for WalletEngine {
@@ -1409,12 +1611,18 @@ impl WalletEngine {
             live_feed: LiveFeedStore::new(),
             alerts: WalletAlertEvaluator::new(),
             dirty: WalletDirtyFlags::all(),
+            holdings_sig: Vec::new(),
+            listing_holders: AHashMap::new(),
+            spot_asset_holders: AHashMap::new(),
+            changed_ctx_scratch: Vec::new(),
+            affected_wallet_flags: Vec::new(),
         }
     }
 
     pub fn set_precision(&mut self, precision: DisplayPrecision) {
         self.precision = precision;
         self.price_book.sync_precision(&self.precision);
+        self.holdings_sig.clear();
         self.dirty.insert(
             WalletDirtyFlags::SIDEBAR
                 | WalletDirtyFlags::OVERVIEW
@@ -1432,6 +1640,7 @@ impl WalletEngine {
                 .or_insert_with(|| WalletAccountState::new(entry.address));
         }
         self.live_feed.retain_wallets(&active);
+        self.holdings_sig.clear();
         self.dirty.insert(
             WalletDirtyFlags::SIDEBAR
                 | WalletDirtyFlags::OVERVIEW
@@ -1442,6 +1651,7 @@ impl WalletEngine {
 
     pub fn apply_spot_pairs(&mut self, pairs: &[HyperliquidSpotPair]) {
         self.price_book.update_spot_pairs(pairs, &self.precision);
+        self.holdings_sig.clear();
         for wallet in self.wallets.values_mut() {
             wallet.mark_price_tick();
         }
@@ -1454,21 +1664,125 @@ impl WalletEngine {
         );
     }
 
-    pub fn apply_fast_contexts(&mut self, contexts: &[HyperliquidAssetContext]) -> bool {
-        let changed = self.price_book.update_contexts(contexts, &self.precision);
-        if changed {
-            for wallet in self.wallets.values_mut() {
-                wallet.mark_price_tick();
-            }
-            self.dirty.insert(
-                WalletDirtyFlags::SIDEBAR
-                    | WalletDirtyFlags::OVERVIEW
-                    | WalletDirtyFlags::DETAIL_KPI
-                    | WalletDirtyFlags::DETAIL_ANALYTICS
-                    | WalletDirtyFlags::DETAIL_TABLE,
-            );
+    fn ensure_holdings_index(&mut self) {
+        let up_to_date = self.holdings_sig.len() == self.wallets.len()
+            && self
+                .holdings_sig
+                .iter()
+                .all(|&(addr, rev)| self.wallets.get(&addr).is_some_and(|w| w.core_rev == rev));
+        if up_to_date {
+            return;
         }
-        changed
+        self.holdings_sig.clear();
+        self.listing_holders.clear();
+        self.spot_asset_holders.clear();
+        for (&addr, state) in &self.wallets {
+            let w_idx = self.holdings_sig.len();
+            self.holdings_sig.push((addr, state.core_rev));
+            for pos in &state.perp.positions {
+                let list = self.listing_holders.entry(pos.listing.clone()).or_default();
+                if list.last() != Some(&w_idx) {
+                    list.push(w_idx);
+                }
+            }
+            for bal in &state.spot.balances {
+                if bal.total.is_zero() || self.price_book.is_stable(bal.asset.as_str()) {
+                    continue;
+                }
+                let list = self
+                    .spot_asset_holders
+                    .entry(bal.asset.clone())
+                    .or_default();
+                if list.last() != Some(&w_idx) {
+                    list.push(w_idx);
+                }
+                if let Some(pref) = self
+                    .price_book
+                    .preferred_spot_listing
+                    .get(bal.asset.as_str())
+                {
+                    let plist = self.listing_holders.entry(pref.clone()).or_default();
+                    if plist.last() != Some(&w_idx) {
+                        plist.push(w_idx);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn apply_fast_contexts_scoped(
+        &mut self,
+        contexts: &[HyperliquidAssetContext],
+        active_detail: Option<EvmAddress>,
+        active_table_price_sensitive: bool,
+    ) -> bool {
+        let changed = self.price_book.update_contexts_indices(
+            contexts,
+            &self.precision,
+            &mut self.changed_ctx_scratch,
+        );
+        if !changed {
+            return false;
+        }
+        self.ensure_holdings_index();
+        self.affected_wallet_flags.clear();
+        self.affected_wallet_flags
+            .resize(self.holdings_sig.len(), false);
+        for &ctx_idx in &self.changed_ctx_scratch {
+            let listing = &contexts[ctx_idx].listing;
+            if let Some(holders) = self.listing_holders.get(listing) {
+                for &w_idx in holders {
+                    self.affected_wallet_flags[w_idx] = true;
+                }
+            }
+            if let Some(base) = self.precision.listing_base_asset(listing)
+                && let Some(holders) = self.spot_asset_holders.get(base)
+            {
+                for &w_idx in holders {
+                    self.affected_wallet_flags[w_idx] = true;
+                }
+            }
+        }
+
+        let mut any_affected = false;
+        let mut detail_affected = false;
+        for (w_idx, &(addr, _)) in self.holdings_sig.iter().enumerate() {
+            if self.affected_wallet_flags[w_idx] {
+                any_affected = true;
+                if let Some(wallet) = self.wallets.get_mut(&addr) {
+                    wallet.mark_price_tick();
+                }
+                if active_detail == Some(addr) {
+                    detail_affected = true;
+                }
+            }
+        }
+        if any_affected {
+            self.dirty
+                .insert(WalletDirtyFlags::SIDEBAR | WalletDirtyFlags::OVERVIEW);
+            match active_detail {
+                None => {
+                    self.dirty.insert(
+                        WalletDirtyFlags::DETAIL_KPI
+                            | WalletDirtyFlags::DETAIL_ANALYTICS
+                            | WalletDirtyFlags::DETAIL_TABLE,
+                    );
+                }
+                Some(_) if detail_affected => {
+                    self.dirty
+                        .insert(WalletDirtyFlags::DETAIL_KPI | WalletDirtyFlags::DETAIL_ANALYTICS);
+                    if active_table_price_sensitive {
+                        self.dirty.insert(WalletDirtyFlags::DETAIL_TABLE);
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        true
+    }
+
+    pub fn apply_fast_contexts(&mut self, contexts: &[HyperliquidAssetContext]) -> bool {
+        self.apply_fast_contexts_scoped(contexts, None, true)
     }
 
     pub fn sorted_filtered_wallets(&mut self, config: &HyperliquidWalletConfig) -> Vec<EvmAddress> {
@@ -1486,8 +1800,10 @@ impl WalletEngine {
                 continue;
             }
             let (eq, upnl, ppnl) = if let Some(state) = self.wallets.get_mut(&entry.address) {
-                let eq_val = state.exposure(&self.price_book).total_equity;
-                let upnl_val = state.exposure(&self.price_book).perp_upnl;
+                let (eq_val, upnl_val) = {
+                    let exp = state.exposure(&self.price_book);
+                    (exp.total_equity, exp.perp_upnl)
+                };
                 let ppnl_val = state
                     .portfolio_analytics(config.portfolio_range, config.portfolio_scope)
                     .period_pnl;
@@ -1525,21 +1841,33 @@ impl WalletEngine {
             }
             summary.wallet_count += 1;
             if let Some(state) = self.wallets.get_mut(&entry.address) {
-                let exp = state.exposure(&self.price_book).clone();
+                let (total_equity, perp_upnl, long_notional, short_notional) = {
+                    let exp = state.exposure(&self.price_book);
+                    (
+                        exp.total_equity,
+                        exp.perp_upnl,
+                        exp.long_notional,
+                        exp.short_notional,
+                    )
+                };
                 let ppnl = state
                     .portfolio_analytics(config.portfolio_range, config.portfolio_scope)
                     .period_pnl;
-                summary.total_equity += exp.total_equity;
-                summary.total_upnl += exp.perp_upnl;
+                summary.total_equity += total_equity;
+                summary.total_upnl += perp_upnl;
                 summary.total_period_pnl += ppnl;
-                summary.long_notional += exp.long_notional;
-                summary.short_notional += exp.short_notional;
+                summary.long_notional += long_notional;
+                summary.short_notional += short_notional;
             }
         }
 
         let gross = summary.long_notional + summary.short_notional;
         summary.long_ratio = if gross > Decimal::ZERO {
-            (decimal_to_f64(summary.long_notional) / decimal_to_f64(gross)).clamp(0.0, 1.0)
+            clamp_f64(
+                decimal_to_f64(summary.long_notional) / decimal_to_f64(gross),
+                0.0,
+                1.0,
+            )
         } else {
             0.5
         };

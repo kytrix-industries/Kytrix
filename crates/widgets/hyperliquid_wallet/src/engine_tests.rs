@@ -24,7 +24,7 @@ use super::{
     engine::{
         LIVE_FEED_MAX_ITEMS, LiveFeedCategory, LiveFeedFilter, LiveFeedStore, MAX_TABLE_ROWS,
         TableKind, TableQuery, TableSortColumn, TableViewProjection, WalletAccountState,
-        WalletEngine,
+        WalletDirtyFlags, WalletEngine,
     },
     format::DisplayPrecision,
 };
@@ -615,4 +615,265 @@ fn usdh_and_usde_resolve_as_stablecoins_before_catalog_pairs_load() {
     assert!(exp.spot_rows[0].spot_upnl.is_none());
     assert_eq!(exp.spot_rows[1].available, Decimal::from(350));
     assert!(exp.spot_rows[1].avg_entry.is_none());
+}
+
+#[test]
+fn apply_fast_contexts_scoped_invalidates_only_holding_wallets_and_price_sensitive_tables() {
+    let mut engine = WalletEngine::new();
+    engine.set_precision(test_precision());
+    engine.apply_spot_pairs(&[HyperliquidSpotPair {
+        base: SmolStr::new_static("HYPE"),
+        quote: SmolStr::new_static("USDC"),
+    }]);
+
+    let w1 = EvmAddress::from_bytes([11; 20]);
+    let w2 = EvmAddress::from_bytes([22; 20]);
+    let cfg = HyperliquidWalletConfig {
+        wallets: vec![WalletEntry::new(w1), WalletEntry::new(w2)],
+        ..Default::default()
+    };
+    engine.sync_config(&cfg);
+    engine
+        .wallets
+        .get_mut(&w1)
+        .expect("w1")
+        .set_clearinghouse(HyperliquidPerpetualState {
+            positions: vec![HyperliquidPerpetualPosition {
+                listing: listing(core_perp(), "BTC/USDC:USDC"),
+                dex: None,
+                size: Decimal::ONE,
+                side: PositionSide::Long,
+                entry_price: Some(Decimal::from(60_000)),
+                mark_price: Some(Decimal::from(61_000)),
+                liquidation_price: None,
+                position_value: Some(Decimal::from(61_000)),
+                unrealized_pnl: Decimal::from(1_000),
+                margin: Some(Decimal::from(6_000)),
+                funding_since_open: Decimal::ZERO,
+                leverage: None,
+                return_on_equity: None,
+                max_leverage: None,
+            }],
+            ..Default::default()
+        });
+    engine
+        .wallets
+        .get_mut(&w2)
+        .expect("w2")
+        .set_spot(HyperliquidSpotState {
+            balances: vec![HyperliquidSpotBalance {
+                asset: SmolStr::new_static("HYPE"),
+                total: Decimal::from(100),
+                hold: Decimal::ZERO,
+                entry_ntl: Some(Decimal::from(2_000)),
+            }],
+        });
+
+    engine.dirty = WalletDirtyFlags::empty();
+    let w1_rev0 = engine.wallets[&w1].price_rev;
+    let w2_rev0 = engine.wallets[&w2].price_rev;
+
+    assert!(engine.apply_fast_contexts_scoped(
+        &[HyperliquidAssetContext {
+            listing: listing(core_perp(), "SOL/USDC:USDC"),
+            mark_price: Some(Decimal::from(180)),
+            mid_price: None,
+        }],
+        Some(w1),
+        true,
+    ));
+    assert_eq!(engine.wallets[&w1].price_rev, w1_rev0);
+    assert_eq!(engine.wallets[&w2].price_rev, w2_rev0);
+    assert!(engine.dirty.is_empty());
+
+    assert!(engine.apply_fast_contexts_scoped(
+        &[HyperliquidAssetContext {
+            listing: listing(core_perp(), "BTC/USDC:USDC"),
+            mark_price: Some(Decimal::from(62_000)),
+            mid_price: None,
+        }],
+        Some(w2),
+        true,
+    ));
+    assert_eq!(engine.wallets[&w1].price_rev, w1_rev0 + 1);
+    assert_eq!(engine.wallets[&w2].price_rev, w2_rev0);
+    assert!(engine.dirty.contains(WalletDirtyFlags::OVERVIEW));
+    assert!(!engine.dirty.contains(WalletDirtyFlags::DETAIL_KPI));
+    assert!(!engine.dirty.contains(WalletDirtyFlags::DETAIL_TABLE));
+
+    engine.dirty = WalletDirtyFlags::empty();
+    assert!(engine.apply_fast_contexts_scoped(
+        &[HyperliquidAssetContext {
+            listing: listing(core_perp(), "BTC/USDC:USDC"),
+            mark_price: Some(Decimal::from(63_000)),
+            mid_price: None,
+        }],
+        Some(w1),
+        false,
+    ));
+    assert!(engine.dirty.contains(WalletDirtyFlags::DETAIL_KPI));
+    assert!(engine.dirty.contains(WalletDirtyFlags::DETAIL_ANALYTICS));
+    assert!(!engine.dirty.contains(WalletDirtyFlags::DETAIL_TABLE));
+
+    engine.dirty = WalletDirtyFlags::empty();
+    assert!(engine.apply_fast_contexts_scoped(
+        &[HyperliquidAssetContext {
+            listing: listing(core_spot(), "HYPE/USDC"),
+            mark_price: Some(Decimal::from(25)),
+            mid_price: None,
+        }],
+        Some(w2),
+        true,
+    ));
+    assert_eq!(engine.wallets[&w2].price_rev, w2_rev0 + 1);
+    assert!(engine.dirty.contains(WalletDirtyFlags::DETAIL_TABLE));
+}
+
+#[test]
+fn incremental_record_ingestion_preserves_descending_order_for_small_and_large_batches() {
+    let addr = EvmAddress::from_bytes([7; 20]);
+    let mut state = WalletAccountState::new(addr);
+
+    let initial: Vec<HyperliquidUserFill> = (0..100u64)
+        .map(|i| HyperliquidUserFill {
+            address: addr,
+            listing: listing(core_perp(), "BTC/USDC:USDC"),
+            tid: i * 10,
+            oid: i,
+            hash: SmolStr::new_static("0xinit"),
+            timestamp: UnixMillis::new(10_000 + i as i64 * 1_000).expect("ts"),
+            side: TradeSide::Buy,
+            quantity: Decimal::ONE,
+            price: Decimal::from(50_000),
+            start_position: Decimal::ZERO,
+            closed_pnl: Decimal::ZERO,
+            fee: Decimal::ONE,
+            fee_token: SmolStr::new_static("USDC"),
+            crossed: true,
+            liquidation: false,
+            direction: None,
+        })
+        .collect();
+    state.ingest_fills(initial);
+    assert_eq!(state.fills.len(), 100);
+    assert!(
+        state
+            .fills
+            .windows(2)
+            .all(|w| w[0].timestamp >= w[1].timestamp)
+    );
+
+    let small_ooo: Vec<HyperliquidUserFill> = [500_i64, 55_500, 150_000]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, t)| HyperliquidUserFill {
+            address: addr,
+            listing: listing(core_perp(), "BTC/USDC:USDC"),
+            tid: 50_000 + idx as u64,
+            oid: 50_000 + idx as u64,
+            hash: SmolStr::new_static("0xsmall"),
+            timestamp: UnixMillis::new(t).expect("ts"),
+            side: TradeSide::Sell,
+            quantity: Decimal::ONE,
+            price: Decimal::from(51_000),
+            start_position: Decimal::ZERO,
+            closed_pnl: Decimal::ZERO,
+            fee: Decimal::ONE,
+            fee_token: SmolStr::new_static("USDC"),
+            crossed: true,
+            liquidation: false,
+            direction: None,
+        })
+        .collect();
+    let inserted_small = state.ingest_fills(small_ooo);
+    assert_eq!(inserted_small.len(), 3);
+    assert_eq!(state.fills.len(), 103);
+    assert_eq!(state.fills[0].timestamp.as_i64(), 150_000);
+    assert!(
+        state
+            .fills
+            .windows(2)
+            .all(|w| w[0].timestamp >= w[1].timestamp)
+    );
+
+    let large_merge: Vec<HyperliquidUserFill> = (0..32u64)
+        .map(|i| HyperliquidUserFill {
+            address: addr,
+            listing: listing(core_perp(), "BTC/USDC:USDC"),
+            tid: 90_000 + i,
+            oid: 90_000 + i,
+            hash: SmolStr::new_static("0xlarge"),
+            timestamp: UnixMillis::new(20_500 + ((i * 7) % 32) as i64 * 2_000).expect("ts"),
+            side: TradeSide::Buy,
+            quantity: Decimal::ONE,
+            price: Decimal::from(52_000),
+            start_position: Decimal::ZERO,
+            closed_pnl: Decimal::ZERO,
+            fee: Decimal::ONE,
+            fee_token: SmolStr::new_static("USDC"),
+            crossed: true,
+            liquidation: false,
+            direction: None,
+        })
+        .collect();
+    let inserted_large = state.ingest_fills(large_merge);
+    assert_eq!(inserted_large.len(), 32);
+    assert_eq!(state.fills.len(), 135);
+    assert!(
+        state
+            .fills
+            .windows(2)
+            .all(|w| w[0].timestamp >= w[1].timestamp)
+    );
+}
+
+#[test]
+fn live_feed_would_accept_timestamp_rejects_stale_items_when_full() {
+    let mut feed = LiveFeedStore::new();
+    let w1 = EvmAddress::from_bytes([9; 20]);
+    for i in 0..LIVE_FEED_MAX_ITEMS as u64 {
+        let fill = HyperliquidUserFill {
+            address: w1,
+            listing: listing(core_perp(), "BTC/USDC:USDC"),
+            tid: i,
+            oid: i,
+            hash: SmolStr::new_static("0xfull"),
+            timestamp: UnixMillis::new(2_000_000 + i as i64 * 100).expect("ts"),
+            side: TradeSide::Buy,
+            quantity: Decimal::ONE,
+            price: Decimal::from(50_000),
+            start_position: Decimal::ZERO,
+            closed_pnl: Decimal::ZERO,
+            fee: Decimal::ZERO,
+            fee_token: SmolStr::new_static("USDC"),
+            crossed: true,
+            liquidation: false,
+            direction: None,
+        };
+        assert!(feed.push_fill(fill));
+    }
+    let rev_full = feed.rev();
+    assert!(!feed.would_accept_timestamp(UnixMillis::new(1_999_999).expect("ts")));
+    assert!(feed.would_accept_timestamp(UnixMillis::new(2_000_000).expect("ts")));
+
+    let stale = HyperliquidUserFill {
+        address: w1,
+        listing: listing(core_perp(), "BTC/USDC:USDC"),
+        tid: 999_999,
+        oid: 999_999,
+        hash: SmolStr::new_static("0xstale"),
+        timestamp: UnixMillis::new(1_000_000).expect("ts"),
+        side: TradeSide::Buy,
+        quantity: Decimal::ONE,
+        price: Decimal::from(50_000),
+        start_position: Decimal::ZERO,
+        closed_pnl: Decimal::ZERO,
+        fee: Decimal::ZERO,
+        fee_token: SmolStr::new_static("USDC"),
+        crossed: true,
+        liquidation: false,
+        direction: None,
+    };
+    assert!(!feed.push_fill(stale));
+    assert_eq!(feed.rev(), rev_full);
 }

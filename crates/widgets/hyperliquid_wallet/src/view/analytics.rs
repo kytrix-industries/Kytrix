@@ -26,7 +26,7 @@ use ui::{
     },
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
     kit::context::UiContext,
-    math::{LogicalEdges, LogicalPoint, LogicalSize, px},
+    math::{LogicalEdges, LogicalPoint, LogicalSize, clamp_f32, px},
     runtime::types::Dispatcher,
     style::{Cursor, VisualStyle},
     text::shaper::TextAlign,
@@ -36,17 +36,18 @@ use ui::{
 use widget::services::LanguageState;
 
 use crate::{
-    analytics::{CoinPnlAttribution, DailyPnlBar, ExecutionTimelineModel},
+    analytics::ExecutionTimelineModel,
     charts::{
         BuiltCoinBarScene, BuiltSeriesScene, BuiltTimelineScene, EquityChartMode, HudSnapshot,
         SceneScratch, TimelineHoverParams, build_coin_pnl_base, build_coin_pnl_hover,
         build_daily_pnl_base, build_daily_pnl_hover, build_drawdown_base, build_drawdown_hover,
         build_drawdown_hover_at_index, build_equity_pnl_base, build_equity_pnl_hover,
-        build_exposure_treemap_items, build_timeline_base, build_timeline_hover,
+        build_exposure_treemap_items, build_timeline_base, build_timeline_hover, coin_hit_slot,
         timeline_hit_bucket,
     },
     config::{
-        HyperliquidWalletConfig, PortfolioRange, PortfolioScope, TimelineMetric, TimelineWindow,
+        HistoryWindow, HyperliquidWalletConfig, PortfolioRange, PortfolioScope, TimelineMetric,
+        TimelineWindow,
     },
     engine::{FastPriceBook, WalletAccountState},
     format::{PrivacyMask, format_pct},
@@ -254,6 +255,8 @@ pub struct AnalyticsView {
     treemap: TreemapPool,
     treemap_items: Vec<TreemapItem>,
     treemap_sig: Option<(EvmAddress, u64, u64, bool, u32, u32)>,
+    treemap_struct_sig: Option<(EvmAddress, u64, bool, u32, u32)>,
+    exp_kpi_sig: Option<(EvmAddress, u64, u64, u64, bool, i18n::locale::Locale)>,
     margin_gauge: ArcGaugeHandle,
     last_gauge_sig: Option<(u8, u8)>,
     ls_bar: GpuRatioBar,
@@ -266,6 +269,7 @@ pub struct AnalyticsView {
     last_daily_hud_val: (SmolStr, Color),
     alpha_cells: [NodeId; 10],
     last_alpha_vals: [(SmolStr, Color); 10],
+    alpha_cells_sig: Option<(EvmAddress, u64, u64, u8, i64, bool, i18n::locale::Locale)>,
     daily_chart_box: NodeId,
     daily_base_chart: NodeId,
     daily_hover_chart: NodeId,
@@ -293,9 +297,10 @@ pub struct AnalyticsView {
     tl_hover_chart: NodeId,
     tl_scene: Option<BuiltTimelineScene>,
     tl_base_sig: Option<(EvmAddress, u64, u8, u8, bool, i32, u32, u32)>,
-    last_eq_hover_draw: Option<(usize, i32, bool)>,
-    last_eq_hover_hud: Option<(usize, bool)>,
+    last_eq_hover_sig: Option<(usize, bool)>,
     last_dd_hover_hud: Option<(usize, bool)>,
+    last_daily_hover_sig: Option<(usize, bool)>,
+    last_coin_hover_sig: Option<(usize, bool)>,
     last_tl_hover_sig: Option<(usize, bool)>,
 
     hover_card: AnalyticsHoverCardDom,
@@ -1051,6 +1056,8 @@ impl AnalyticsView {
             treemap,
             treemap_items: Vec::new(),
             treemap_sig: None,
+            treemap_struct_sig: None,
+            exp_kpi_sig: None,
             margin_gauge,
             last_gauge_sig: None,
             ls_bar,
@@ -1062,6 +1069,7 @@ impl AnalyticsView {
             last_daily_hud_val: (SmolStr::new_static(""), p.text_primary),
             alpha_cells,
             last_alpha_vals: std::array::from_fn(|_| (SmolStr::new_static(""), p.text_primary)),
+            alpha_cells_sig: None,
             daily_chart_box,
             daily_base_chart,
             daily_hover_chart,
@@ -1087,9 +1095,10 @@ impl AnalyticsView {
             tl_hover_chart,
             tl_scene: None,
             tl_base_sig: None,
-            last_eq_hover_draw: None,
-            last_eq_hover_hud: None,
+            last_eq_hover_sig: None,
             last_dd_hover_hud: None,
+            last_daily_hover_sig: None,
+            last_coin_hover_sig: None,
             last_tl_hover_sig: None,
             hover_card,
             visible: true,
@@ -1139,7 +1148,12 @@ impl AnalyticsView {
         let vp_h = self.measured_viewport_height(window);
         let content_h = self.total_content_height();
         let max_scroll = (content_h - vp_h).max(0.0);
-        self.scroll_y = next_y.clamp(0.0, max_scroll);
+        let target = if next_y.is_finite() {
+            next_y
+        } else {
+            self.scroll_y
+        };
+        self.scroll_y = clamp_f32(target, 0.0, max_scroll);
         self.scroll_y_ref.set(self.scroll_y);
 
         let ty = -self.scroll_y;
@@ -1152,15 +1166,19 @@ impl AnalyticsView {
     }
 
     pub fn clear_all_hover(&mut self, window: &mut Window, theme: &Theme) {
-        self.last_eq_hover_draw = None;
-        self.last_eq_hover_hud = None;
-        self.last_dd_hover_hud = None;
-        self.last_tl_hover_sig = None;
-        window.set_chart(self.eq_hover_chart, ChartContent::default());
-        window.set_chart(self.dd_hover_chart, ChartContent::default());
-        window.set_chart(self.daily_hover_chart, ChartContent::default());
-        window.set_chart(self.coin_hover_chart, ChartContent::default());
-        window.set_chart(self.tl_hover_chart, ChartContent::default());
+        if self.last_eq_hover_sig.take().is_some() || self.last_dd_hover_hud.take().is_some() {
+            window.set_chart(self.eq_hover_chart, ChartContent::default());
+            window.set_chart(self.dd_hover_chart, ChartContent::default());
+        }
+        if self.last_daily_hover_sig.take().is_some() {
+            window.set_chart(self.daily_hover_chart, ChartContent::default());
+        }
+        if self.last_coin_hover_sig.take().is_some() {
+            window.set_chart(self.coin_hover_chart, ChartContent::default());
+        }
+        if self.last_tl_hover_sig.take().is_some() {
+            window.set_chart(self.tl_hover_chart, ChartContent::default());
+        }
         self.hover_card.hide(window, theme);
     }
 
@@ -1188,8 +1206,8 @@ impl AnalyticsView {
         let Some(probe_idx) = eq_base.plot.x_to_index(lx, eq_base.point_count) else {
             return;
         };
-        let draw_sig = (probe_idx, ly.round() as i32, privacy_mode);
-        if self.last_eq_hover_draw == Some(draw_sig) {
+        let sig = (probe_idx, privacy_mode);
+        if self.last_eq_hover_sig == Some(sig) {
             return;
         }
         let pa = wallet.portfolio_analytics(range, scope);
@@ -1204,49 +1222,47 @@ impl AnalyticsView {
             theme,
             lang,
         ) {
-            self.last_eq_hover_draw = Some((frame.hovered_index, ly.round() as i32, privacy_mode));
+            self.last_eq_hover_sig = Some((frame.hovered_index, privacy_mode));
+            self.last_dd_hover_hud = Some((frame.hovered_index, privacy_mode));
             window.set_chart(self.eq_hover_chart, frame.hover_content);
-            if self.last_eq_hover_hud != Some((frame.hovered_index, privacy_mode)) {
-                self.last_eq_hover_hud = Some((frame.hovered_index, privacy_mode));
+            apply_hud_diff(
+                window,
+                theme,
+                self.eq_hud_val,
+                self.eq_hud_sub,
+                &mut self.last_eq_hud_val,
+                &mut self.last_eq_hud_sub,
+                &frame.hud,
+            );
+            if let Some(dd_base) = self.dd_scene.as_ref()
+                && let Some(dd_frame) = build_drawdown_hover_at_index(
+                    pa,
+                    dd_base,
+                    frame.hovered_index,
+                    f32::NAN,
+                    time_zone,
+                    theme,
+                    lang,
+                )
+            {
+                window.set_chart(self.dd_hover_chart, dd_frame.hover_content);
                 apply_hud_diff(
                     window,
                     theme,
-                    self.eq_hud_val,
-                    self.eq_hud_sub,
-                    &mut self.last_eq_hud_val,
-                    &mut self.last_eq_hud_sub,
-                    &frame.hud,
-                );
-                if let Some(dd_base) = self.dd_scene.as_ref()
-                    && let Some(dd_frame) = build_drawdown_hover_at_index(
-                        pa,
-                        dd_base,
-                        frame.hovered_index,
-                        f32::NAN,
-                        time_zone,
-                        theme,
-                        lang,
-                    )
-                {
-                    window.set_chart(self.dd_hover_chart, dd_frame.hover_content);
-                    apply_hud_diff(
-                        window,
-                        theme,
-                        self.dd_hud_val,
-                        self.dd_hud_sub,
-                        &mut self.last_dd_hud_val,
-                        &mut self.last_dd_hud_sub,
-                        &dd_frame.hud,
-                    );
-                }
-                self.hover_card.show(
-                    window,
-                    theme,
-                    self.eq_chart_box,
-                    frame.tooltip_title,
-                    &frame.tooltip_lines,
+                    self.dd_hud_val,
+                    self.dd_hud_sub,
+                    &mut self.last_dd_hud_val,
+                    &mut self.last_dd_hud_sub,
+                    &dd_frame.hud,
                 );
             }
+            self.hover_card.show(
+                window,
+                theme,
+                self.eq_chart_box,
+                frame.tooltip_title,
+                &frame.tooltip_lines,
+            );
         }
     }
 
@@ -1271,61 +1287,67 @@ impl AnalyticsView {
         };
         let lx = position.x.0 - geom.world_rect.origin.x.0;
         let ly = position.y.0 - geom.world_rect.origin.y.0;
+        let Some(probe_idx) = dd_base.plot.x_to_index(lx, dd_base.point_count) else {
+            return;
+        };
+        let sig = (probe_idx, privacy_mode);
+        if self.last_dd_hover_hud == Some(sig) {
+            return;
+        }
         let pa = wallet.portfolio_analytics(range, scope);
         if let Some(dd_frame) = build_drawdown_hover(pa, dd_base, lx, ly, time_zone, theme, lang) {
+            self.last_dd_hover_hud = Some((dd_frame.hovered_index, privacy_mode));
+            self.last_eq_hover_sig = Some((dd_frame.hovered_index, privacy_mode));
             window.set_chart(self.dd_hover_chart, dd_frame.hover_content);
-            if self.last_dd_hover_hud != Some((dd_frame.hovered_index, privacy_mode)) {
-                self.last_dd_hover_hud = Some((dd_frame.hovered_index, privacy_mode));
+            apply_hud_diff(
+                window,
+                theme,
+                self.dd_hud_val,
+                self.dd_hud_sub,
+                &mut self.last_dd_hud_val,
+                &mut self.last_dd_hud_sub,
+                &dd_frame.hud,
+            );
+            if let Some(eq_base) = self.eq_scene.as_ref()
+                && let Some(eq_frame) = build_equity_pnl_hover(
+                    pa,
+                    eq_mode,
+                    eq_base,
+                    lx,
+                    eq_base.plot.y + eq_base.plot.height * 0.5,
+                    time_zone,
+                    privacy_mode,
+                    theme,
+                    lang,
+                )
+            {
+                window.set_chart(self.eq_hover_chart, eq_frame.hover_content);
                 apply_hud_diff(
                     window,
                     theme,
-                    self.dd_hud_val,
-                    self.dd_hud_sub,
-                    &mut self.last_dd_hud_val,
-                    &mut self.last_dd_hud_sub,
-                    &dd_frame.hud,
-                );
-                if let Some(eq_base) = self.eq_scene.as_ref()
-                    && let Some(eq_frame) = build_equity_pnl_hover(
-                        pa,
-                        eq_mode,
-                        eq_base,
-                        lx,
-                        eq_base.plot.y + eq_base.plot.height * 0.5,
-                        time_zone,
-                        privacy_mode,
-                        theme,
-                        lang,
-                    )
-                {
-                    window.set_chart(self.eq_hover_chart, eq_frame.hover_content);
-                    apply_hud_diff(
-                        window,
-                        theme,
-                        self.eq_hud_val,
-                        self.eq_hud_sub,
-                        &mut self.last_eq_hud_val,
-                        &mut self.last_eq_hud_sub,
-                        &eq_frame.hud,
-                    );
-                }
-                self.hover_card.show(
-                    window,
-                    theme,
-                    self.dd_chart_box,
-                    dd_frame.tooltip_title,
-                    &dd_frame.tooltip_lines,
+                    self.eq_hud_val,
+                    self.eq_hud_sub,
+                    &mut self.last_eq_hud_val,
+                    &mut self.last_eq_hud_sub,
+                    &eq_frame.hud,
                 );
             }
+            self.hover_card.show(
+                window,
+                theme,
+                self.dd_chart_box,
+                dd_frame.tooltip_title,
+                &dd_frame.tooltip_lines,
+            );
         }
     }
 
     pub fn clear_linked_equity_hover(&mut self, window: &mut Window, theme: &Theme) {
-        self.last_eq_hover_draw = None;
-        self.last_eq_hover_hud = None;
-        self.last_dd_hover_hud = None;
-        window.set_chart(self.eq_hover_chart, ChartContent::default());
-        window.set_chart(self.dd_hover_chart, ChartContent::default());
+        let had = self.last_eq_hover_sig.take().is_some() | self.last_dd_hover_hud.take().is_some();
+        if had {
+            window.set_chart(self.eq_hover_chart, ChartContent::default());
+            window.set_chart(self.dd_hover_chart, ChartContent::default());
+        }
         if let Some(eq_base) = self.eq_scene.as_ref() {
             apply_hud_diff(
                 window,
@@ -1355,7 +1377,9 @@ impl AnalyticsView {
         &mut self,
         window: &mut Window,
         theme: &Theme,
-        daily: &[DailyPnlBar],
+        wallet: &mut WalletAccountState,
+        history_window: HistoryWindow,
+        now_ms: i64,
         privacy_mode: bool,
         time_zone: UtcOffset,
         lang: &LanguageState,
@@ -1369,9 +1393,25 @@ impl AnalyticsView {
         };
         let lx = position.x.0 - geom.world_rect.origin.x.0;
         let ly = position.y.0 - geom.world_rect.origin.y.0;
-        if let Some(frame) =
-            build_daily_pnl_hover(daily, base, lx, ly, time_zone, privacy_mode, theme, lang)
-        {
+        let Some(probe_idx) = base.plot.x_to_index(lx, base.point_count) else {
+            return;
+        };
+        let sig = (probe_idx, privacy_mode);
+        if self.last_daily_hover_sig == Some(sig) {
+            return;
+        }
+        let (alpha, _) = wallet.alpha_and_coins(history_window, now_ms);
+        if let Some(frame) = build_daily_pnl_hover(
+            &alpha.daily_bars,
+            base,
+            lx,
+            ly,
+            time_zone,
+            privacy_mode,
+            theme,
+            lang,
+        ) {
+            self.last_daily_hover_sig = Some((frame.hovered_index, privacy_mode));
             window.set_chart(self.daily_hover_chart, frame.hover_content);
             self.hover_card.show(
                 window,
@@ -1384,7 +1424,9 @@ impl AnalyticsView {
     }
 
     pub fn clear_daily_hover(&mut self, window: &mut Window, theme: &Theme) {
-        window.set_chart(self.daily_hover_chart, ChartContent::default());
+        if self.last_daily_hover_sig.take().is_some() {
+            window.set_chart(self.daily_hover_chart, ChartContent::default());
+        }
         self.hover_card.hide(window, theme);
     }
 
@@ -1392,7 +1434,9 @@ impl AnalyticsView {
         &mut self,
         window: &mut Window,
         theme: &Theme,
-        coins: &[CoinPnlAttribution],
+        wallet: &mut WalletAccountState,
+        history_window: HistoryWindow,
+        now_ms: i64,
         privacy_mode: bool,
         lang: &LanguageState,
         position: LogicalPoint,
@@ -1404,9 +1448,18 @@ impl AnalyticsView {
             return;
         };
         let ly = position.y.0 - geom.world_rect.origin.y.0;
-        if let Some((_idx, content, title, lines)) =
+        let Some(slot_idx) = coin_hit_slot(base, ly) else {
+            return;
+        };
+        let sig = (slot_idx, privacy_mode);
+        if self.last_coin_hover_sig == Some(sig) {
+            return;
+        }
+        let (_, coins) = wallet.alpha_and_coins(history_window, now_ms);
+        if let Some((idx, content, title, lines)) =
             build_coin_pnl_hover(coins, base, ly, privacy_mode, theme, lang)
         {
+            self.last_coin_hover_sig = Some((idx, privacy_mode));
             window.set_chart(self.coin_hover_chart, content);
             self.hover_card
                 .show(window, theme, self.coin_chart_box, title, &lines);
@@ -1414,7 +1467,9 @@ impl AnalyticsView {
     }
 
     pub fn clear_coin_hover(&mut self, window: &mut Window, theme: &Theme) {
-        window.set_chart(self.coin_hover_chart, ChartContent::default());
+        if self.last_coin_hover_sig.take().is_some() {
+            window.set_chart(self.coin_hover_chart, ChartContent::default());
+        }
         self.hover_card.hide(window, theme);
     }
 
@@ -1468,8 +1523,9 @@ impl AnalyticsView {
     }
 
     pub fn clear_timeline_hover(&mut self, window: &mut Window, theme: &Theme) {
-        self.last_tl_hover_sig = None;
-        window.set_chart(self.tl_hover_chart, ChartContent::default());
+        if self.last_tl_hover_sig.take().is_some() {
+            window.set_chart(self.tl_hover_chart, ChartContent::default());
+        }
         self.hover_card.hide(window, theme);
     }
 
@@ -1625,9 +1681,6 @@ impl AnalyticsView {
 
         let tz_secs = time_zone.whole_seconds();
         let portfolio_rev = wallet.portfolio_rev;
-        let pa = wallet
-            .portfolio_analytics(config.portfolio_range, config.portfolio_scope)
-            .clone();
         let (eq_w, eq_h) = measure_box(ctx.window, self.eq_chart_box, 520.0, 124.0);
         let eq_sig = (
             wallet.address,
@@ -1640,36 +1693,7 @@ impl AnalyticsView {
             eq_w as u32,
             eq_h as u32,
         );
-        if self.eq_base_sig != Some(eq_sig) {
-            self.eq_base_sig = Some(eq_sig);
-            bump_chart_base_rebuild();
-            let built = build_equity_pnl_base(
-                &pa,
-                eq_mode,
-                eq_w,
-                eq_h,
-                time_zone,
-                config.privacy_mode,
-                &theme,
-                lang,
-                &mut self.scratch,
-            );
-            let empty_op = if built.point_count == 0 { 1.0 } else { 0.0 };
-            ctx.window
-                .set_motion_scalar(self.eq_empty, PropertyKind::Opacity, empty_op);
-            ctx.window
-                .set_chart(self.eq_base_chart, built.content.clone());
-            apply_hud_diff(
-                ctx.window,
-                &theme,
-                self.eq_hud_val,
-                self.eq_hud_sub,
-                &mut self.last_eq_hud_val,
-                &mut self.last_eq_hud_sub,
-                &built.rest_hud,
-            );
-            self.eq_scene = Some(built);
-        }
+        let eq_dirty = self.eq_base_sig != Some(eq_sig);
 
         let (dd_w, dd_h) = measure_box(ctx.window, self.dd_chart_box, 520.0, 56.0);
         let dd_sig = (
@@ -1681,83 +1705,72 @@ impl AnalyticsView {
             dd_w as u32,
             dd_h as u32,
         );
-        if self.dd_base_sig != Some(dd_sig) {
-            self.dd_base_sig = Some(dd_sig);
-            bump_chart_base_rebuild();
-            let built =
-                build_drawdown_base(&pa, dd_w, dd_h, time_zone, &theme, lang, &mut self.scratch);
-            ctx.window
-                .set_chart(self.dd_base_chart, built.content.clone());
-            apply_hud_diff(
-                ctx.window,
-                &theme,
-                self.dd_hud_val,
-                self.dd_hud_sub,
-                &mut self.last_dd_hud_val,
-                &mut self.last_dd_hud_sub,
-                &built.rest_hud,
-            );
-            self.dd_scene = Some(built);
-        }
+        let dd_dirty = self.dd_base_sig != Some(dd_sig);
 
-        let exposure = wallet.exposure(oracle).clone();
-        let risk_score = exposure.risk_score;
-        let risk_tier = if risk_score >= 80 {
-            2u8
-        } else if risk_score >= 50 {
-            1u8
-        } else {
-            0u8
-        };
-        if locale_changed || self.last_risk_sig != Some(risk_tier) {
-            self.last_risk_sig = Some(risk_tier);
-            let (lbl, tone) = match risk_tier {
-                2 => (
-                    lang.text("widget.hyperliquid_wallet.margin_risk_high"),
-                    BadgeTone::Danger,
-                ),
-                1 => (
-                    lang.text("widget.hyperliquid_wallet.margin_risk_medium"),
-                    BadgeTone::Warning,
-                ),
-                _ => (
-                    lang.text("widget.hyperliquid_wallet.margin_risk_low"),
-                    BadgeTone::Success,
-                ),
-            };
-            self.risk_badge.set_content(ctx.window, lbl, tone, &theme);
-        }
+        if eq_dirty || dd_dirty {
+            let pa = wallet.portfolio_analytics(config.portfolio_range, config.portfolio_scope);
+            if eq_dirty {
+                self.eq_base_sig = Some(eq_sig);
+                self.last_eq_hover_sig = None;
+                bump_chart_base_rebuild();
+                let mut built = build_equity_pnl_base(
+                    pa,
+                    eq_mode,
+                    eq_w,
+                    eq_h,
+                    time_zone,
+                    config.privacy_mode,
+                    &theme,
+                    lang,
+                    &mut self.scratch,
+                );
+                let empty_op = if built.point_count == 0 { 1.0 } else { 0.0 };
+                ctx.window
+                    .set_motion_scalar(self.eq_empty, PropertyKind::Opacity, empty_op);
+                ctx.window
+                    .set_chart(self.eq_base_chart, std::mem::take(&mut built.content));
+                apply_hud_diff(
+                    ctx.window,
+                    &theme,
+                    self.eq_hud_val,
+                    self.eq_hud_sub,
+                    &mut self.last_eq_hud_val,
+                    &mut self.last_eq_hud_sub,
+                    &built.rest_hud,
+                );
+                self.eq_scene = Some(built);
+            }
 
-        if locale_changed || self.last_gauge_sig != Some((risk_score, risk_tier)) {
-            self.last_gauge_sig = Some((risk_score, risk_tier));
-            self.margin_gauge.set_state(
-                ctx.window,
-                ArcGaugeState::new(
-                    f32::from(risk_score),
-                    lang.text("widget.hyperliquid_wallet.margin_risk_score"),
-                ),
-                &theme,
-            );
-        }
-
-        let ls_ratio = exposure.long_ratio as f32;
-        self.ls_bar.set_ratio(ctx.window, ls_ratio, 116.0);
-        let ls_txt = format_smolstr!(
-            "{} / {}",
-            PrivacyMask::compact_usd(exposure.long_notional, config.privacy_mode),
-            PrivacyMask::compact_usd(exposure.short_notional, config.privacy_mode)
-        );
-        if update_text_diff(
-            ctx.window,
-            self.ls_label,
-            &mut self.last_ls_text,
-            ls_txt,
-            p.text_muted,
-        ) {
-            bump_slot_update();
+            if dd_dirty {
+                self.dd_base_sig = Some(dd_sig);
+                self.last_dd_hover_hud = None;
+                bump_chart_base_rebuild();
+                let mut built =
+                    build_drawdown_base(pa, dd_w, dd_h, time_zone, &theme, lang, &mut self.scratch);
+                ctx.window
+                    .set_chart(self.dd_base_chart, std::mem::take(&mut built.content));
+                apply_hud_diff(
+                    ctx.window,
+                    &theme,
+                    self.dd_hud_val,
+                    self.dd_hud_sub,
+                    &mut self.last_dd_hud_val,
+                    &mut self.last_dd_hud_sub,
+                    &built.rest_hud,
+                );
+                self.dd_scene = Some(built);
+            }
         }
 
         let (tm_w, tm_h) = measure_box(ctx.window, self.treemap_host, 240.0, 150.0);
+        let exp_kpi_sig = (
+            wallet.address,
+            wallet.core_rev,
+            wallet.vaults_rev,
+            wallet.price_rev,
+            config.privacy_mode,
+            locale,
+        );
         let tm_sig = (
             wallet.address,
             wallet.core_rev.wrapping_add(wallet.vaults_rev),
@@ -1766,136 +1779,113 @@ impl AnalyticsView {
             tm_w as u32,
             tm_h as u32,
         );
-        if self.treemap_sig != Some(tm_sig) {
-            self.treemap_sig = Some(tm_sig);
-            self.treemap_items = build_exposure_treemap_items(
-                &wallet.perp,
-                &wallet.spot,
-                &exposure,
-                config.privacy_mode,
-            );
-            self.treemap.sync(
-                ctx,
-                &self.treemap_items,
-                LogicalSize::new(px(tm_w), px(tm_h)),
-                6,
-                None,
-            );
-        }
+        let exp_kpi_dirty = locale_changed || self.exp_kpi_sig != Some(exp_kpi_sig);
+        let tm_dirty = self.treemap_sig != Some(tm_sig);
 
-        let (alpha_ref, coins_ref) = wallet.alpha_and_coins(config.history_window, now_ms);
-        let alpha = alpha_ref.clone();
-        let coins = coins_ref.to_vec();
-        let tr = lang.translate();
-        let win_txt = if alpha.win_count + alpha.loss_count > 0 {
-            format_smolstr!(
-                "{} ({})",
-                format_pct(alpha.win_rate_pct),
-                t!(
-                    tr,
-                    "widget.hyperliquid_wallet.alpha_wins_losses",
-                    wins = alpha.win_count,
-                    losses = alpha.loss_count
-                )
-            )
-        } else {
-            SmolStr::new_static("--")
-        };
-        let pf_txt = alpha.profit_factor.map_or_else(
-            || SmolStr::new_static("--"),
-            |pf| format_smolstr!("{pf:.2}"),
-        );
-        let alpha_entries = [
-            (
-                format_smolstr!(
-                    "{}: {win_txt}",
-                    lang.text("widget.hyperliquid_wallet.alpha_win_rate")
-                ),
-                p.text_primary,
-            ),
-            (
-                format_smolstr!(
-                    "{}: {pf_txt}",
-                    lang.text("widget.hyperliquid_wallet.alpha_profit_factor")
-                ),
-                p.text_primary,
-            ),
-            (
-                format_smolstr!(
-                    "{}: {}",
-                    lang.text("widget.hyperliquid_wallet.alpha_avg_win"),
-                    PrivacyMask::compact_usd(alpha.avg_win, config.privacy_mode)
-                ),
-                p.market_up,
-            ),
-            (
-                format_smolstr!(
-                    "{}: {}",
-                    lang.text("widget.hyperliquid_wallet.alpha_avg_loss"),
-                    PrivacyMask::compact_usd(alpha.avg_loss, config.privacy_mode)
-                ),
-                p.market_down,
-            ),
-            (
-                format_smolstr!(
-                    "{}: {}",
-                    lang.text("widget.hyperliquid_wallet.alpha_realized_pnl"),
-                    PrivacyMask::signed_compact_usd(alpha.total_realized_pnl, config.privacy_mode)
-                ),
-                signed_col(&theme, alpha.total_realized_pnl),
-            ),
-            (
-                format_smolstr!(
-                    "{}: {}",
-                    lang.text("widget.hyperliquid_wallet.alpha_funding_pnl"),
-                    PrivacyMask::signed_compact_usd(alpha.total_funding_pnl, config.privacy_mode)
-                ),
-                signed_col(&theme, alpha.total_funding_pnl),
-            ),
-            (
-                format_smolstr!(
-                    "{}: {}",
-                    lang.text("widget.hyperliquid_wallet.alpha_fees"),
-                    PrivacyMask::compact_usd(alpha.total_fees, config.privacy_mode)
-                ),
-                p.text_secondary,
-            ),
-            (
-                format_smolstr!(
-                    "{}: {}",
-                    lang.text("widget.hyperliquid_wallet.alpha_net_pnl"),
-                    PrivacyMask::signed_compact_usd(alpha.net_pnl, config.privacy_mode)
-                ),
-                signed_col(&theme, alpha.net_pnl),
-            ),
-            (
-                format_smolstr!(
-                    "{}: {}",
-                    lang.text("widget.hyperliquid_wallet.alpha_long_pnl"),
-                    PrivacyMask::signed_compact_usd(alpha.long_pnl, config.privacy_mode)
-                ),
-                signed_col(&theme, alpha.long_pnl),
-            ),
-            (
-                format_smolstr!(
-                    "{}: {}",
-                    lang.text("widget.hyperliquid_wallet.alpha_short_pnl"),
-                    PrivacyMask::signed_compact_usd(alpha.short_pnl, config.privacy_mode)
-                ),
-                signed_col(&theme, alpha.short_pnl),
-            ),
-        ];
-        for (i, (txt, col)) in alpha_entries.into_iter().enumerate() {
-            if update_text_diff(
-                ctx.window,
-                self.alpha_cells[i],
-                &mut self.last_alpha_vals[i],
-                txt,
-                col,
-            ) {
-                bump_slot_update();
+        if exp_kpi_dirty || tm_dirty {
+            let exposure = wallet.exposure_arc(oracle);
+            if exp_kpi_dirty {
+                self.exp_kpi_sig = Some(exp_kpi_sig);
+                let risk_score = exposure.risk_score;
+                let risk_tier = if risk_score >= 80 {
+                    2u8
+                } else if risk_score >= 50 {
+                    1u8
+                } else {
+                    0u8
+                };
+                if locale_changed || self.last_risk_sig != Some(risk_tier) {
+                    self.last_risk_sig = Some(risk_tier);
+                    let (lbl, tone) = match risk_tier {
+                        2 => (
+                            lang.text("widget.hyperliquid_wallet.margin_risk_high"),
+                            BadgeTone::Danger,
+                        ),
+                        1 => (
+                            lang.text("widget.hyperliquid_wallet.margin_risk_medium"),
+                            BadgeTone::Warning,
+                        ),
+                        _ => (
+                            lang.text("widget.hyperliquid_wallet.margin_risk_low"),
+                            BadgeTone::Success,
+                        ),
+                    };
+                    self.risk_badge.set_content(ctx.window, lbl, tone, &theme);
+                }
+
+                if locale_changed || self.last_gauge_sig != Some((risk_score, risk_tier)) {
+                    self.last_gauge_sig = Some((risk_score, risk_tier));
+                    self.margin_gauge.set_state(
+                        ctx.window,
+                        ArcGaugeState::new(
+                            f32::from(risk_score),
+                            lang.text("widget.hyperliquid_wallet.margin_risk_score"),
+                        ),
+                        &theme,
+                    );
+                }
+
+                let ls_ratio = exposure.long_ratio as f32;
+                self.ls_bar.set_ratio(ctx.window, ls_ratio, 116.0);
+                let ls_txt = format_smolstr!(
+                    "{} / {}",
+                    PrivacyMask::compact_usd(exposure.long_notional, config.privacy_mode),
+                    PrivacyMask::compact_usd(exposure.short_notional, config.privacy_mode)
+                );
+                if update_text_diff(
+                    ctx.window,
+                    self.ls_label,
+                    &mut self.last_ls_text,
+                    ls_txt,
+                    p.text_muted,
+                ) {
+                    bump_slot_update();
+                }
+            }
+
+            if tm_dirty {
+                self.treemap_sig = Some(tm_sig);
+                let tm_struct_sig = (
+                    wallet.address,
+                    wallet.core_rev.wrapping_add(wallet.vaults_rev),
+                    config.privacy_mode,
+                    tm_w as u32,
+                    tm_h as u32,
+                );
+                let struct_changed = self.treemap_struct_sig != Some(tm_struct_sig);
+                let next_items = build_exposure_treemap_items(
+                    &wallet.perp,
+                    &wallet.spot,
+                    exposure.as_ref(),
+                    config.privacy_mode,
+                );
+                let should_sync = struct_changed
+                    || !treemap_items_effectively_equal(&self.treemap_items, &next_items);
+                if should_sync {
+                    self.treemap_struct_sig = Some(tm_struct_sig);
+                    self.treemap_items = next_items;
+                    self.treemap.sync(
+                        ctx,
+                        &self.treemap_items,
+                        LogicalSize::new(px(tm_w), px(tm_h)),
+                        6,
+                        None,
+                    );
+                }
             }
         }
+
+        let minute_bucket = now_ms / 60_000;
+        let alpha_sig = (
+            wallet.address,
+            wallet.fills_rev,
+            wallet.fundings_rev,
+            config.history_window as u8,
+            minute_bucket,
+            config.privacy_mode,
+            locale,
+        );
+        let alpha_dirty = locale_changed || self.alpha_cells_sig != Some(alpha_sig);
 
         let (dy_w, dy_h) = measure_box(ctx.window, self.daily_chart_box, 280.0, 92.0);
         let daily_sig = (
@@ -1908,32 +1898,7 @@ impl AnalyticsView {
             dy_w as u32,
             dy_h as u32,
         );
-        if self.daily_base_sig != Some(daily_sig) {
-            self.daily_base_sig = Some(daily_sig);
-            bump_chart_base_rebuild();
-            let built = build_daily_pnl_base(
-                &alpha.daily_bars,
-                dy_w,
-                dy_h,
-                time_zone,
-                config.privacy_mode,
-                &theme,
-                lang,
-                &mut self.scratch,
-            );
-            ctx.window
-                .set_chart(self.daily_base_chart, built.content.clone());
-            if let Some(tok) = built.rest_hud.as_slice().first() {
-                update_text_diff(
-                    ctx.window,
-                    self.daily_hud_val,
-                    &mut self.last_daily_hud_val,
-                    tok.value.clone(),
-                    tok.color,
-                );
-            }
-            self.daily_scene = Some(built);
-        }
+        let daily_dirty = self.daily_base_sig != Some(daily_sig);
 
         let (cn_w, cn_h) = measure_box(ctx.window, self.coin_chart_box, 280.0, 140.0);
         let coin_sig = (
@@ -1945,34 +1910,188 @@ impl AnalyticsView {
             cn_w as u32,
             cn_h as u32,
         );
-        if self.coin_base_sig != Some(coin_sig) {
-            self.coin_base_sig = Some(coin_sig);
-            bump_chart_base_rebuild();
-            let built = build_coin_pnl_base(&coins, cn_w, cn_h, &theme, &mut self.scratch);
-            ctx.window
-                .set_chart(self.coin_base_chart, built.content.clone());
-            for (idx, &node) in self.coin_labels.iter().enumerate() {
-                if let Some((y_center, coin)) = built.row_labels.get(idx) {
-                    let top = (y_center - 7.0).max(0.0);
-                    let prev = &mut self.last_coin_labels[idx];
-                    if !prev.2 || (prev.1 - top).abs() > 0.5 {
-                        let _ = ctx.window.set_layout_style(
-                            node,
-                            ls().absolute().inset_xy(px(4.0), px(top)).width(px(52.0)),
-                        );
+        let coin_dirty = self.coin_base_sig != Some(coin_sig);
+
+        if alpha_dirty || daily_dirty || coin_dirty {
+            let (alpha, coins) = wallet.alpha_and_coins(config.history_window, now_ms);
+            if alpha_dirty {
+                self.alpha_cells_sig = Some(alpha_sig);
+                let tr = lang.translate();
+                let win_txt = if alpha.win_count + alpha.loss_count > 0 {
+                    format_smolstr!(
+                        "{} ({})",
+                        format_pct(alpha.win_rate_pct),
+                        t!(
+                            tr,
+                            "widget.hyperliquid_wallet.alpha_wins_losses",
+                            wins = alpha.win_count,
+                            losses = alpha.loss_count
+                        )
+                    )
+                } else {
+                    SmolStr::new_static("--")
+                };
+                let pf_txt = alpha.profit_factor.map_or_else(
+                    || SmolStr::new_static("--"),
+                    |pf| format_smolstr!("{pf:.2}"),
+                );
+                let alpha_entries = [
+                    (
+                        format_smolstr!(
+                            "{}: {win_txt}",
+                            lang.text("widget.hyperliquid_wallet.alpha_win_rate")
+                        ),
+                        p.text_primary,
+                    ),
+                    (
+                        format_smolstr!(
+                            "{}: {pf_txt}",
+                            lang.text("widget.hyperliquid_wallet.alpha_profit_factor")
+                        ),
+                        p.text_primary,
+                    ),
+                    (
+                        format_smolstr!(
+                            "{}: {}",
+                            lang.text("widget.hyperliquid_wallet.alpha_avg_win"),
+                            PrivacyMask::compact_usd(alpha.avg_win, config.privacy_mode)
+                        ),
+                        p.market_up,
+                    ),
+                    (
+                        format_smolstr!(
+                            "{}: {}",
+                            lang.text("widget.hyperliquid_wallet.alpha_avg_loss"),
+                            PrivacyMask::compact_usd(alpha.avg_loss, config.privacy_mode)
+                        ),
+                        p.market_down,
+                    ),
+                    (
+                        format_smolstr!(
+                            "{}: {}",
+                            lang.text("widget.hyperliquid_wallet.alpha_realized_pnl"),
+                            PrivacyMask::signed_compact_usd(
+                                alpha.total_realized_pnl,
+                                config.privacy_mode
+                            )
+                        ),
+                        signed_col(&theme, alpha.total_realized_pnl),
+                    ),
+                    (
+                        format_smolstr!(
+                            "{}: {}",
+                            lang.text("widget.hyperliquid_wallet.alpha_funding_pnl"),
+                            PrivacyMask::signed_compact_usd(
+                                alpha.total_funding_pnl,
+                                config.privacy_mode
+                            )
+                        ),
+                        signed_col(&theme, alpha.total_funding_pnl),
+                    ),
+                    (
+                        format_smolstr!(
+                            "{}: {}",
+                            lang.text("widget.hyperliquid_wallet.alpha_fees"),
+                            PrivacyMask::compact_usd(alpha.total_fees, config.privacy_mode)
+                        ),
+                        p.text_secondary,
+                    ),
+                    (
+                        format_smolstr!(
+                            "{}: {}",
+                            lang.text("widget.hyperliquid_wallet.alpha_net_pnl"),
+                            PrivacyMask::signed_compact_usd(alpha.net_pnl, config.privacy_mode)
+                        ),
+                        signed_col(&theme, alpha.net_pnl),
+                    ),
+                    (
+                        format_smolstr!(
+                            "{}: {}",
+                            lang.text("widget.hyperliquid_wallet.alpha_long_pnl"),
+                            PrivacyMask::signed_compact_usd(alpha.long_pnl, config.privacy_mode)
+                        ),
+                        signed_col(&theme, alpha.long_pnl),
+                    ),
+                    (
+                        format_smolstr!(
+                            "{}: {}",
+                            lang.text("widget.hyperliquid_wallet.alpha_short_pnl"),
+                            PrivacyMask::signed_compact_usd(alpha.short_pnl, config.privacy_mode)
+                        ),
+                        signed_col(&theme, alpha.short_pnl),
+                    ),
+                ];
+                for (i, (txt, col)) in alpha_entries.into_iter().enumerate() {
+                    if update_text_diff(
+                        ctx.window,
+                        self.alpha_cells[i],
+                        &mut self.last_alpha_vals[i],
+                        txt,
+                        col,
+                    ) {
+                        bump_slot_update();
                     }
-                    if prev.0 != *coin {
-                        ctx.window.set_text_paint_only(node, coin.clone());
-                    }
-                    *prev = (coin.clone(), top, true);
-                } else if self.last_coin_labels[idx].2 {
-                    self.last_coin_labels[idx].2 = false;
-                    let _ = ctx.window.set_layout_style(node, ls().display_none());
-                    ctx.window
-                        .set_text_paint_only(node, SmolStr::new_static(""));
                 }
             }
-            self.coin_scene = Some(built);
+
+            if daily_dirty {
+                self.daily_base_sig = Some(daily_sig);
+                self.last_daily_hover_sig = None;
+                bump_chart_base_rebuild();
+                let mut built = build_daily_pnl_base(
+                    &alpha.daily_bars,
+                    dy_w,
+                    dy_h,
+                    time_zone,
+                    config.privacy_mode,
+                    &theme,
+                    lang,
+                    &mut self.scratch,
+                );
+                ctx.window
+                    .set_chart(self.daily_base_chart, std::mem::take(&mut built.content));
+                if let Some(tok) = built.rest_hud.as_slice().first() {
+                    update_text_diff(
+                        ctx.window,
+                        self.daily_hud_val,
+                        &mut self.last_daily_hud_val,
+                        tok.value.clone(),
+                        tok.color,
+                    );
+                }
+                self.daily_scene = Some(built);
+            }
+
+            if coin_dirty {
+                self.coin_base_sig = Some(coin_sig);
+                self.last_coin_hover_sig = None;
+                bump_chart_base_rebuild();
+                let mut built = build_coin_pnl_base(coins, cn_w, cn_h, &theme, &mut self.scratch);
+                ctx.window
+                    .set_chart(self.coin_base_chart, std::mem::take(&mut built.content));
+                for (idx, &node) in self.coin_labels.iter().enumerate() {
+                    if let Some((y_center, coin)) = built.row_labels.get(idx) {
+                        let top = (y_center - 7.0).max(0.0);
+                        let prev = &mut self.last_coin_labels[idx];
+                        if !prev.2 || (prev.1 - top).abs() > 0.5 {
+                            let _ = ctx.window.set_layout_style(
+                                node,
+                                ls().absolute().inset_xy(px(4.0), px(top)).width(px(52.0)),
+                            );
+                        }
+                        if prev.0 != *coin {
+                            ctx.window.set_text_paint_only(node, coin.clone());
+                        }
+                        *prev = (coin.clone(), top, true);
+                    } else if self.last_coin_labels[idx].2 {
+                        self.last_coin_labels[idx].2 = false;
+                        let _ = ctx.window.set_layout_style(node, ls().display_none());
+                        ctx.window
+                            .set_text_paint_only(node, SmolStr::new_static(""));
+                    }
+                }
+                self.coin_scene = Some(built);
+            }
         }
 
         let (tl_w, tl_h) = measure_box(ctx.window, self.tl_chart_box, 320.0, 112.0);
@@ -1988,12 +2107,11 @@ impl AnalyticsView {
         );
         if self.tl_base_sig != Some(tl_sig) {
             self.tl_base_sig = Some(tl_sig);
+            self.last_tl_hover_sig = None;
             bump_chart_base_rebuild();
-            let tl = wallet
-                .execution_timeline(config.timeline_window, now_ms, 24)
-                .clone();
-            let built = build_timeline_base(
-                &tl,
+            let tl = wallet.execution_timeline(config.timeline_window, now_ms, 24);
+            let mut built = build_timeline_base(
+                tl,
                 config.timeline_metric,
                 tl_w,
                 tl_h,
@@ -2003,7 +2121,7 @@ impl AnalyticsView {
                 &mut self.scratch,
             );
             ctx.window
-                .set_chart(self.tl_base_chart, built.content.clone());
+                .set_chart(self.tl_base_chart, std::mem::take(&mut built.content));
             self.tl_scene = Some(built);
         }
 
@@ -2081,6 +2199,33 @@ impl AnalyticsView {
             self.scrollbar.sync(window, vp_h, content_h, self.scroll_y);
         }
     }
+}
+
+fn treemap_items_effectively_equal(prev: &[TreemapItem], next: &[TreemapItem]) -> bool {
+    let prev_n = prev.len().min(6);
+    let next_n = next.len().min(6);
+    if prev_n != next_n {
+        return false;
+    }
+    if prev_n == 0 {
+        return true;
+    }
+    let prev_total: f64 = prev[..prev_n].iter().map(|i| i.weight.max(0.0)).sum();
+    let next_total: f64 = next[..next_n].iter().map(|i| i.weight.max(0.0)).sum();
+    if !(prev_total.is_finite() && prev_total > 0.0 && next_total.is_finite() && next_total > 0.0) {
+        return false;
+    }
+    for (a, b) in prev[..prev_n].iter().zip(&next[..next_n]) {
+        if a.id != b.id || a.title != b.title || a.subtitle != b.subtitle || a.tone != b.tone {
+            return false;
+        }
+        let na = a.weight / prev_total;
+        let nb = b.weight / next_total;
+        if (na - nb).abs() > 0.0025 {
+            return false;
+        }
+    }
+    true
 }
 
 fn measure_box(window: &Window, node: NodeId, def_w: f32, def_h: f32) -> (f32, f32) {
