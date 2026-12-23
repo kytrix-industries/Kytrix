@@ -86,6 +86,7 @@ struct OverviewCardDom {
     bound_addr: Rc<RefCell<Option<EvmAddress>>>,
     active: bool,
     in_view: bool,
+    has_opacity_motion: bool,
     data_stale: bool,
     last_dot_color: Color,
     last_name: (SmolStr, Color),
@@ -297,6 +298,7 @@ pub struct OverviewView {
     scroll_y: f32,
     scroll_y_ref: Rc<Cell<f32>>,
     last_translate_y: f32,
+    has_translate_y: bool,
     last_vp_h: f32,
     last_wallet_count: usize,
     last_sb_state: (f32, f32, f32),
@@ -732,6 +734,7 @@ impl OverviewView {
             scroll_y: 0.0,
             scroll_y_ref: Rc::new(Cell::new(0.0)),
             last_translate_y: 0.0,
+            has_translate_y: false,
             last_vp_h: 480.0,
             last_wallet_count: 0,
             last_sb_state: (0.0, 0.0, 0.0),
@@ -794,25 +797,41 @@ impl OverviewView {
 
         let next_ty = -clamped;
         if (self.last_translate_y - next_ty).abs() > 0.05 {
-            self.last_translate_y = next_ty;
-            window.set_motion_scalar(self.cards_layer, PropertyKind::TranslateY, next_ty);
+            if next_ty.abs() <= 0.05 {
+                self.last_translate_y = 0.0;
+                if self.has_translate_y {
+                    self.has_translate_y = false;
+                    window.clear_motion_property(self.cards_layer, PropertyKind::TranslateY);
+                }
+            } else {
+                self.last_translate_y = next_ty;
+                self.has_translate_y = true;
+                window.set_motion_scalar(self.cards_layer, PropertyKind::TranslateY, next_ty);
+            }
         }
 
         let mut needs_sync = false;
         for (slot_idx, card) in self.cards.iter_mut().enumerate().take(count) {
-            if !card.active {
-                continue;
-            }
             let card_top = slot_idx as f32 * CARD_STRIDE_PX;
             let card_bot = card_top + CARD_HEIGHT_PX;
             let in_view = card_bot >= clamped - 4.0 && card_top <= clamped + vp_h + 4.0;
+            if !card.active {
+                if in_view {
+                    needs_sync = true;
+                }
+                continue;
+            }
             if card.in_view != in_view {
                 card.in_view = in_view;
-                window.set_motion_scalar(
-                    card.root,
-                    PropertyKind::Opacity,
-                    if in_view { 1.0 } else { 0.0 },
-                );
+                if in_view {
+                    if card.has_opacity_motion {
+                        card.has_opacity_motion = false;
+                        window.clear_motion_property(card.root, PropertyKind::Opacity);
+                    }
+                } else {
+                    card.has_opacity_motion = true;
+                    window.set_motion_scalar(card.root, PropertyKind::Opacity, 0.0);
+                }
                 window.set_pointer_transparent(card.root, !in_view);
                 window.set_a11y_hidden(card.root, !in_view);
                 if in_view && card.data_stale {
@@ -1299,8 +1318,17 @@ impl OverviewView {
 
         let next_ty = -self.scroll_y;
         if (self.last_translate_y - next_ty).abs() > 0.05 {
-            self.last_translate_y = next_ty;
-            window.set_motion_scalar(self.cards_layer, PropertyKind::TranslateY, next_ty);
+            if next_ty.abs() <= 0.05 {
+                self.last_translate_y = 0.0;
+                if self.has_translate_y {
+                    self.has_translate_y = false;
+                    window.clear_motion_property(self.cards_layer, PropertyKind::TranslateY);
+                }
+            } else {
+                self.last_translate_y = next_ty;
+                self.has_translate_y = true;
+                window.set_motion_scalar(self.cards_layer, PropertyKind::TranslateY, next_ty);
+            }
         }
 
         if ordered_wallets.is_empty() && !config.wallets.is_empty() {
@@ -1325,6 +1353,10 @@ impl OverviewView {
                     card.active = false;
                     card.in_view = false;
                     card.data_stale = false;
+                    if card.has_opacity_motion {
+                        card.has_opacity_motion = false;
+                        window.clear_motion_property(card.root, PropertyKind::Opacity);
+                    }
                     let _ = window.set_layout_style(card.root, ls().display_none());
                     window.set_pointer_transparent(card.root, true);
                     window.set_a11y_hidden(card.root, true);
@@ -1342,7 +1374,16 @@ impl OverviewView {
             }
 
             if !card.active {
+                if !in_view {
+                    card.data_stale = true;
+                    continue;
+                }
                 card.active = true;
+                card.in_view = true;
+                if card.has_opacity_motion {
+                    card.has_opacity_motion = false;
+                    window.clear_motion_property(card.root, PropertyKind::Opacity);
+                }
                 let _ = window.set_layout_style(
                     card.root,
                     ls().absolute()
@@ -1354,16 +1395,19 @@ impl OverviewView {
                         .gap(px(0.0), sp.xs)
                         .overflow_hidden(),
                 );
-                card.in_view = !in_view;
-            }
-
-            if card.in_view != in_view {
+                window.set_pointer_transparent(card.root, false);
+                window.set_a11y_hidden(card.root, false);
+            } else if card.in_view != in_view {
                 card.in_view = in_view;
-                window.set_motion_scalar(
-                    card.root,
-                    PropertyKind::Opacity,
-                    if in_view { 1.0 } else { 0.0 },
-                );
+                if in_view {
+                    if card.has_opacity_motion {
+                        card.has_opacity_motion = false;
+                        window.clear_motion_property(card.root, PropertyKind::Opacity);
+                    }
+                } else {
+                    card.has_opacity_motion = true;
+                    window.set_motion_scalar(card.root, PropertyKind::Opacity, 0.0);
+                }
                 window.set_pointer_transparent(card.root, !in_view);
                 window.set_a11y_hidden(card.root, !in_view);
             }
@@ -2009,6 +2053,7 @@ fn mount_overview_card(
         bound_addr,
         active: false,
         in_view: false,
+        has_opacity_motion: false,
         data_stale: false,
         last_dot_color: p.follow_groups[0].dot,
         last_name: (SmolStr::new_static(""), p.text_primary),

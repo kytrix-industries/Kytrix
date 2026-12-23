@@ -50,9 +50,11 @@ struct HeatmapTileSlot {
     last_rect: LogicalRect,
     last_tx: f32,
     last_ty: f32,
+    has_motion_translate: bool,
     last_topic: Option<MarketIndexTopic>,
     last_version: u64,
     last_bg: Option<ui::color::Color>,
+    last_fg: Option<ui::color::Color>,
     last_scheme: Option<MarketColorScheme>,
     last_selected: bool,
     last_code: SmolStr,
@@ -220,9 +222,11 @@ impl HeatmapViewDom {
             last_rect: LogicalRect::ZERO,
             last_tx: f32::NAN,
             last_ty: f32::NAN,
+            has_motion_translate: false,
             last_topic: None,
             last_version: 0,
             last_bg: None,
+            last_fg: None,
             last_scheme: None,
             last_selected: false,
             last_code: SmolStr::new_static(""),
@@ -367,8 +371,11 @@ impl HeatmapViewDom {
                     slot.last_topic = None;
                     *slot.bound_topic.borrow_mut() = None;
                     let _ = window.set_layout_style(slot.root, ls().display_none());
-                    window.set_motion_scalar(slot.root, PropertyKind::TranslateX, 0.0);
-                    window.set_motion_scalar(slot.root, PropertyKind::TranslateY, 0.0);
+                    if slot.has_motion_translate {
+                        slot.has_motion_translate = false;
+                        window.clear_motion_property(slot.root, PropertyKind::TranslateX);
+                        window.clear_motion_property(slot.root, PropertyKind::TranslateY);
+                    }
                     window.set_pointer_transparent(slot.root, true);
                     window.set_a11y_hidden(slot.root, true);
                 }
@@ -417,8 +424,11 @@ impl HeatmapViewDom {
                         .justify_center()
                         .overflow_hidden(),
                 );
-                window.set_motion_scalar(slot.root, PropertyKind::TranslateX, 0.0);
-                window.set_motion_scalar(slot.root, PropertyKind::TranslateY, 0.0);
+                if slot.has_motion_translate {
+                    slot.has_motion_translate = false;
+                    window.clear_motion_property(slot.root, PropertyKind::TranslateX);
+                    window.clear_motion_property(slot.root, PropertyKind::TranslateY);
+                }
             } else {
                 let next_tx = tile.rect.origin.x.0 - slot.taffy_rect.origin.x.0;
                 let next_ty = tile.rect.origin.y.0 - slot.taffy_rect.origin.y.0;
@@ -426,11 +436,24 @@ impl HeatmapViewDom {
                     || (slot.last_tx - next_tx).abs() > HEATMAP_LAYOUT_TOL_PX
                     || (slot.last_ty - next_ty).abs() > HEATMAP_LAYOUT_TOL_PX
                 {
-                    slot.last_tx = next_tx;
-                    slot.last_ty = next_ty;
                     slot.last_rect = tile.rect;
-                    window.set_motion_scalar(slot.root, PropertyKind::TranslateX, next_tx);
-                    window.set_motion_scalar(slot.root, PropertyKind::TranslateY, next_ty);
+                    if next_tx.abs() <= HEATMAP_LAYOUT_TOL_PX
+                        && next_ty.abs() <= HEATMAP_LAYOUT_TOL_PX
+                    {
+                        slot.last_tx = 0.0;
+                        slot.last_ty = 0.0;
+                        if slot.has_motion_translate {
+                            slot.has_motion_translate = false;
+                            window.clear_motion_property(slot.root, PropertyKind::TranslateX);
+                            window.clear_motion_property(slot.root, PropertyKind::TranslateY);
+                        }
+                    } else {
+                        slot.last_tx = next_tx;
+                        slot.last_ty = next_ty;
+                        slot.has_motion_translate = true;
+                        window.set_motion_scalar(slot.root, PropertyKind::TranslateX, next_tx);
+                        window.set_motion_scalar(slot.root, PropertyKind::TranslateY, next_ty);
+                    }
                 }
             }
 
@@ -467,13 +490,12 @@ impl HeatmapViewDom {
             let norm_move = quote.map_or(0.0, |q| normalized_move(q, ac));
             let (bg, fg) = heatmap_tile_colors(norm_move, dir, false, is_overflow, theme);
             if force_styles
-                || topic_changed
-                || version_changed
-                || scheme_changed
                 || slot.last_selected != is_selected
                 || slot.last_bg != Some(bg)
+                || slot.last_fg != Some(fg)
             {
                 slot.last_bg = Some(bg);
+                slot.last_fg = Some(fg);
                 slot.last_selected = is_selected;
                 let border_col = if is_selected { p.accent } else { p.divider };
                 let bw = if is_selected { 2.0 } else { 1.0 };

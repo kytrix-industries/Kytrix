@@ -217,13 +217,19 @@ struct RowSlotDom {
     flash_active: bool,
     accent_width: f32,
     bar_initialized: bool,
+    has_translate_y: bool,
     last_translate_y: f32,
     last_y: f32,
     last_h: f32,
+    last_flash_x: f32,
+    last_flash_w: f32,
+    last_flash_y: f32,
+    last_flash_h: f32,
+    last_accent_x: f32,
+    last_accent_y: f32,
+    last_accent_h: f32,
     last_bar_x: f32,
     last_bar_w: f32,
-    last_slot_x: f32,
-    last_slot_w: f32,
     a11y_dirty: bool,
 }
 
@@ -1290,12 +1296,22 @@ impl CryptoWalletsView {
                 let target_y = slot_rect.origin.y.value() + (vis_idx as f32) * eff_row_h;
                 let translate_y = target_y - base_y;
                 if !slot.bar_initialized || (slot.last_translate_y - translate_y).abs() > 0.05 {
-                    ui.window.set_motion_scalar(
-                        slot.row_node,
-                        PropertyKind::TranslateY,
-                        translate_y,
-                    );
-                    slot.last_translate_y = translate_y;
+                    if translate_y.abs() <= 0.05 {
+                        slot.last_translate_y = 0.0;
+                        if slot.has_translate_y {
+                            slot.has_translate_y = false;
+                            ui.window
+                                .clear_motion_property(slot.row_node, PropertyKind::TranslateY);
+                        }
+                    } else {
+                        slot.last_translate_y = translate_y;
+                        slot.has_translate_y = true;
+                        ui.window.set_motion_scalar(
+                            slot.row_node,
+                            PropertyKind::TranslateY,
+                            translate_y,
+                        );
+                    }
                 }
 
                 let bar_y = target_y + bar_inset;
@@ -1322,25 +1338,17 @@ impl CryptoWalletsView {
                     slot.last_bar_tier = tier;
                 }
 
-                let y_changed = (slot.last_y - bar_y).abs() > 0.05 || !slot.bar_initialized;
-                let h_changed = (slot.last_h - bar_h).abs() > 0.05 || !slot.bar_initialized;
-                if y_changed {
-                    ui.window
-                        .set_motion_scalar(slot.volume_bar, PropertyKind::RectY, bar_y);
-                    ui.window
-                        .set_motion_scalar(slot.flash_bar, PropertyKind::RectY, bar_y);
-                    ui.window
-                        .set_motion_scalar(slot.tier_accent, PropertyKind::RectY, bar_y);
-                    slot.last_y = bar_y;
-                }
-                if h_changed {
-                    ui.window
-                        .set_motion_scalar(slot.volume_bar, PropertyKind::RectH, bar_h);
-                    ui.window
-                        .set_motion_scalar(slot.flash_bar, PropertyKind::RectH, bar_h);
-                    ui.window
-                        .set_motion_scalar(slot.tier_accent, PropertyKind::RectH, bar_h);
-                    slot.last_h = bar_h;
+                if target_w > 0.0 {
+                    if (slot.last_y - bar_y).abs() > 0.05 || !slot.bar_initialized {
+                        ui.window
+                            .set_motion_scalar(slot.volume_bar, PropertyKind::RectY, bar_y);
+                        slot.last_y = bar_y;
+                    }
+                    if (slot.last_h - bar_h).abs() > 0.05 || !slot.bar_initialized {
+                        ui.window
+                            .set_motion_scalar(slot.volume_bar, PropertyKind::RectH, bar_h);
+                        slot.last_h = bar_h;
+                    }
                 }
 
                 if !slot.bar_initialized
@@ -1360,25 +1368,27 @@ impl CryptoWalletsView {
                     slot.last_bar_w = target_w;
                 }
 
-                let slot_xw_changed = !slot.bar_initialized
-                    || (slot.last_slot_x - left_edge).abs() > 0.25
-                    || (slot.last_slot_w - slot_w).abs() > 0.25;
-                if slot_xw_changed {
-                    ui.window
-                        .set_motion_scalar(slot.flash_bar, PropertyKind::RectX, left_edge);
-                    ui.window
-                        .set_motion_scalar(slot.flash_bar, PropertyKind::RectW, slot_w);
-                    slot.last_slot_x = left_edge;
-                    slot.last_slot_w = slot_w;
-                }
-
                 let want_accent_w = match tier {
                     TransferTier::Normal => 0.0,
                     TransferTier::Large => LARGE_ACCENT_WIDTH_PX,
                     TransferTier::Whale => WHALE_ACCENT_WIDTH_PX,
                 };
                 if want_accent_w > 0.0 {
-                    if slot_xw_changed
+                    if !slot.last_accent_y.is_finite() || (slot.last_accent_y - bar_y).abs() > 0.05
+                    {
+                        ui.window
+                            .set_motion_scalar(slot.tier_accent, PropertyKind::RectY, bar_y);
+                        slot.last_accent_y = bar_y;
+                    }
+                    if !slot.last_accent_h.is_finite() || (slot.last_accent_h - bar_h).abs() > 0.05
+                    {
+                        ui.window
+                            .set_motion_scalar(slot.tier_accent, PropertyKind::RectH, bar_h);
+                        slot.last_accent_h = bar_h;
+                    }
+                    let accent_x_changed = !slot.last_accent_x.is_finite()
+                        || (slot.last_accent_x - left_edge).abs() > 0.25;
+                    if accent_x_changed
                         || (slot.accent_width - want_accent_w).abs() > 0.05
                         || !slot.bar_initialized
                     {
@@ -1394,6 +1404,7 @@ impl CryptoWalletsView {
                         );
                         ui.window
                             .set_motion_scalar(slot.tier_accent, PropertyKind::Opacity, 1.0);
+                        slot.last_accent_x = left_edge;
                         slot.accent_width = want_accent_w;
                     }
                 } else if slot.accent_width > 0.0 || !slot.bar_initialized {
@@ -1410,6 +1421,32 @@ impl CryptoWalletsView {
                     .get(vis_idx)
                     .copied()
                     .unwrap_or(SlotFlashAction::EnsureOff);
+                let flash_visible =
+                    !matches!(flash_action, SlotFlashAction::EnsureOff) || slot.flash_active;
+                if flash_visible {
+                    if !slot.last_flash_y.is_finite() || (slot.last_flash_y - bar_y).abs() > 0.05 {
+                        ui.window
+                            .set_motion_scalar(slot.flash_bar, PropertyKind::RectY, bar_y);
+                        slot.last_flash_y = bar_y;
+                    }
+                    if !slot.last_flash_h.is_finite() || (slot.last_flash_h - bar_h).abs() > 0.05 {
+                        ui.window
+                            .set_motion_scalar(slot.flash_bar, PropertyKind::RectH, bar_h);
+                        slot.last_flash_h = bar_h;
+                    }
+                    if !slot.last_flash_x.is_finite()
+                        || !slot.last_flash_w.is_finite()
+                        || (slot.last_flash_x - left_edge).abs() > 0.25
+                        || (slot.last_flash_w - slot_w).abs() > 0.25
+                    {
+                        ui.window
+                            .set_motion_scalar(slot.flash_bar, PropertyKind::RectX, left_edge);
+                        ui.window
+                            .set_motion_scalar(slot.flash_bar, PropertyKind::RectW, slot_w);
+                        slot.last_flash_x = left_edge;
+                        slot.last_flash_w = slot_w;
+                    }
+                }
                 apply_slot_flash(ui.window, &theme, slot, flash_action, force_styles);
                 slot.bar_initialized = true;
             }
@@ -3377,20 +3414,9 @@ fn ensure_pool_capacity(
     required: usize,
     tier: ResponsiveTier,
 ) {
-    if pool.keyed_cap != required {
-        if required > pool.keyed_cap {
-            pool.keyed.ensure_capacity(required);
-            pool.keyed_cap = required;
-        } else {
-            pool.keyed.clear();
-            for &vac in pool.keyed.vacated() {
-                if let Some(slot) = pool.rows.get_mut(vac) {
-                    deactivate_row_slot(ui.window, slot);
-                }
-            }
-            pool.keyed = KeyedSlotPool::with_capacity(required);
-            pool.keyed_cap = required;
-        }
+    if required > pool.keyed_cap {
+        pool.keyed.ensure_capacity(required);
+        pool.keyed_cap = required;
     }
     if pool.rows.len() >= required {
         return;
@@ -3601,13 +3627,19 @@ fn ensure_pool_capacity(
             flash_active: false,
             accent_width: 0.0,
             bar_initialized: false,
+            has_translate_y: false,
             last_translate_y: 0.0,
-            last_y: 0.0,
-            last_h: 0.0,
+            last_y: f32::NAN,
+            last_h: f32::NAN,
+            last_flash_x: f32::NAN,
+            last_flash_w: f32::NAN,
+            last_flash_y: f32::NAN,
+            last_flash_h: f32::NAN,
+            last_accent_x: f32::NAN,
+            last_accent_y: f32::NAN,
+            last_accent_h: f32::NAN,
             last_bar_x: 0.0,
             last_bar_w: 0.0,
-            last_slot_x: 0.0,
-            last_slot_w: 0.0,
             a11y_dirty: false,
         });
     }
@@ -3829,10 +3861,11 @@ fn deactivate_row_slot(window: &mut Window, slot: &mut RowSlotDom) {
         let _ = window.set_visual_style(slot.row_node, VisualStyle::default().with_opacity(0.0));
         window.set_a11y_hidden(slot.row_node, true);
     }
-    if slot.last_translate_y.abs() > 0.01 {
-        window.set_motion_scalar(slot.row_node, PropertyKind::TranslateY, 0.0);
-        slot.last_translate_y = 0.0;
+    if slot.has_translate_y {
+        window.clear_motion_property(slot.row_node, PropertyKind::TranslateY);
+        slot.has_translate_y = false;
     }
+    slot.last_translate_y = 0.0;
     if slot.bar_initialized || slot.last_bar_w > 0.0 || slot.flash_active || slot.accent_width > 0.0
     {
         window.set_motion_scalar(slot.volume_bar, PropertyKind::Opacity, 0.0);
@@ -3841,6 +3874,15 @@ fn deactivate_row_slot(window: &mut Window, slot: &mut RowSlotDom) {
         window.set_motion_scalar(slot.tier_accent, PropertyKind::Opacity, 0.0);
         window.set_motion_scalar(slot.tier_accent, PropertyKind::RectW, 0.0);
         slot.last_bar_w = 0.0;
+        slot.last_y = f32::NAN;
+        slot.last_h = f32::NAN;
+        slot.last_flash_x = f32::NAN;
+        slot.last_flash_w = f32::NAN;
+        slot.last_flash_y = f32::NAN;
+        slot.last_flash_h = f32::NAN;
+        slot.last_accent_x = f32::NAN;
+        slot.last_accent_y = f32::NAN;
+        slot.last_accent_h = f32::NAN;
         slot.flash_active = false;
         slot.accent_width = 0.0;
         slot.bar_initialized = false;
