@@ -1138,6 +1138,32 @@ impl ManageAccountsDialog {
         }
     }
 
+    pub fn visible_range(&self) -> Range<usize> {
+        self.last_range.clone()
+    }
+
+    pub fn visible_avatar_urls(&self, overscan: usize) -> Vec<SmolStr> {
+        let start = self.last_range.start.saturating_sub(overscan);
+        let end = self
+            .last_range
+            .end
+            .saturating_add(overscan)
+            .min(self.row_models.len());
+        let mut urls = Vec::with_capacity(end.saturating_sub(start));
+        for model in &self.row_models[start..end] {
+            let maybe = match model {
+                DialogRowModel::Monitored { avatar_url, .. } => avatar_url.as_deref(),
+                DialogRowModel::SearchResult { item, .. } => {
+                    (!item.avatar_url.is_empty()).then_some(item.avatar_url.as_str())
+                }
+            };
+            if let Some(url) = maybe {
+                urls.push(SmolStr::new(url));
+            }
+        }
+        urls
+    }
+
     pub fn swap_media_url(
         &mut self,
         window: &mut Window,

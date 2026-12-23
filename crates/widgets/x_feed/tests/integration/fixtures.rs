@@ -526,7 +526,17 @@ pub fn click_text_in_subtree(h: &mut WidgetHarness, root: NodeId, needle: &str) 
                 && n.text.as_deref().is_some_and(|t| t.contains(needle))
         })
         .unwrap_or_else(|| panic!("no visible text {needle:?} in subtree {root:?}"));
-    h.click(node.x + node.width * 0.5, node.y + node.height * 0.5);
+    let slot_ty = widget_ref(h)
+        .view()
+        .slot_pool()
+        .slots()
+        .iter()
+        .find(|s| is_descendant(h.window(), node.id, s.root()))
+        .map_or(0.0, |s| s.translate_y());
+    h.click(
+        node.x + node.width * 0.5,
+        node.y + slot_ty + node.height * 0.5,
+    );
     h.pump_frames(6, 16.6);
 }
 
@@ -540,11 +550,17 @@ pub fn find_slot_for_tweet(h: &WidgetHarness, tweet_id: u64) -> Option<usize> {
 }
 
 pub fn visual_rect_in_list(h: &WidgetHarness, node: NodeId) -> (f32, f32, f32, f32) {
-    let frac = widget_ref(h).view().last_frac();
+    let slot_ty = widget_ref(h)
+        .view()
+        .slot_pool()
+        .slots()
+        .iter()
+        .find(|s| is_descendant(h.window(), node, s.root()))
+        .map_or(0.0, |s| s.translate_y());
     let r = h.rect_of(node);
     (
         r.origin.x.value(),
-        r.origin.y.value() - frac,
+        r.origin.y.value() + slot_ty,
         r.size.width.value(),
         r.size.height.value(),
     )

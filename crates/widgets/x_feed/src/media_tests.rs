@@ -176,3 +176,115 @@ fn fetch_and_decode_validates_decodes_evicts_on_failure_and_respects_cancel() {
         assert_eq!(err_url, XMediaError::InvalidUrl);
     });
 }
+
+#[test]
+fn media_cache_enforces_byte_budget_lru_and_tracks_evicted_resource_ids() {
+    let mut cache = MediaCache::with_budget_bytes(32);
+    let make_ready = |seed: u8| {
+        let rid = next_media_resource_id();
+        let img = Arc::new(ui::resources::DecodedImage {
+            width: 2,
+            height: 2,
+            pixels: Bytes::from(vec![seed; 16]),
+        });
+        (
+            rid,
+            MediaEntry::Ready {
+                resource_id: rid,
+                image: img,
+            },
+        )
+    };
+
+    let url1 = SmolStr::new_static("https://pbs.twimg.com/media/1.png");
+    let url2 = SmolStr::new_static("https://pbs.twimg.com/media/2.png");
+    let url3 = SmolStr::new_static("https://pbs.twimg.com/media/3.png");
+
+    let (rid1, e1) = make_ready(1);
+    let (rid2, e2) = make_ready(2);
+    let (_, e3) = make_ready(3);
+
+    cache.insert_with_tier(url1.clone(), e1, MediaTier::Avatar);
+    cache.insert_with_tier(url2.clone(), e2, MediaTier::Avatar);
+    assert_eq!(cache.used_bytes(), 32);
+
+    cache.touch(url1.as_str());
+    cache.insert_with_tier(url3.clone(), e3, MediaTier::FeedTile);
+
+    assert!(cache.used_bytes() <= cache.budget_bytes());
+    assert!(cache.contains_key(url1.as_str()));
+    assert!(!cache.contains_key(url2.as_str()));
+    assert!(cache.contains_key(url3.as_str()));
+    let evicted = cache.take_evicted_resource_ids();
+    assert_eq!(evicted, vec![rid2]);
+
+    cache.clear();
+    let cleared_evicted = cache.take_evicted_resource_ids();
+    assert!(cleared_evicted.contains(&rid1));
+    assert_eq!(cache.used_bytes(), 0);
+}
+
+#[test]
+fn fetch_and_decode_for_tier_downscales_avatar_and_feed_tile_but_keeps_lightbox_full() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let handle = rt.handle().clone();
+
+    let big_img = RgbaImage::from_pixel(1_600, 800, Rgba([40, 120, 220, 255]));
+    let mut buf = Vec::new();
+    big_img
+        .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+        .expect("png");
+    let big_bytes = Bytes::from(buf);
+
+    rt.block_on(async move {
+        let store = Arc::new(StubMediaStore::new(Ok(big_bytes)));
+        let cancel = CancellationToken::new();
+        let url = "https://pbs.twimg.com/media/huge.png";
+
+        let avatar = fetch_and_decode_for_tier(
+            store.as_ref(),
+            url,
+            false,
+            MediaTier::Avatar,
+            &handle,
+            &cancel,
+        )
+        .await
+        .expect("avatar");
+        assert!(avatar.image.width <= AVATAR_MAX_EDGE_PX);
+        assert!(avatar.image.height <= AVATAR_MAX_EDGE_PX);
+        assert_eq!(avatar.image.width, 128);
+        assert_eq!(avatar.image.height, 64);
+
+        let tile = fetch_and_decode_for_tier(
+            store.as_ref(),
+            url,
+            false,
+            MediaTier::FeedTile,
+            &handle,
+            &cancel,
+        )
+        .await
+        .expect("tile");
+        assert!(tile.image.width <= FEED_TILE_MAX_EDGE_PX);
+        assert!(tile.image.height <= FEED_TILE_MAX_EDGE_PX);
+        assert_eq!(tile.image.width, 1_024);
+        assert_eq!(tile.image.height, 512);
+
+        let full = fetch_and_decode_for_tier(
+            store.as_ref(),
+            url,
+            false,
+            MediaTier::LightboxFull,
+            &handle,
+            &cancel,
+        )
+        .await
+        .expect("full");
+        assert_eq!(full.image.width, 1_600);
+        assert_eq!(full.image.height, 800);
+    });
+}

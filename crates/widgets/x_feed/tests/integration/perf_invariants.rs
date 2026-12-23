@@ -593,11 +593,13 @@ fn x_feed_flash_transfer_across_prepend_zero_node_churn() {
         Vec::new(),
     );
     h.pump_until(Duration::from_secs(3), |harness| {
-        find_slot_for_tweet(harness, 9_910) == Some(0)
+        find_slot_for_tweet(harness, 9_910).is_some()
     });
-    let slot0_flash = widget_ref(&h).view().slot_pool().slots()[0].flash_bg();
-    assert!(h.window().has_active_animations_for(slot0_flash));
+    let slot_9910 = find_slot_for_tweet(&h, 9_910).expect("9910 slot");
+    let slot_9910_flash = widget_ref(&h).view().slot_pool().slots()[slot_9910].flash_bg();
+    assert!(h.window().has_active_animations_for(slot_9910_flash));
 
+    reset_x_feed_render_counters();
     let t2 = clock.advance_ms(200);
     push_live_post(
         &hub,
@@ -605,15 +607,22 @@ fn x_feed_flash_transfer_across_prepend_zero_node_churn() {
         Vec::new(),
     );
     h.pump_until(Duration::from_secs(3), |harness| {
-        find_slot_for_tweet(harness, 9_911) == Some(0)
-            && find_slot_for_tweet(harness, 9_910) == Some(1)
+        find_slot_for_tweet(harness, 9_911).is_some()
+            && find_slot_for_tweet(harness, 9_910) == Some(slot_9910)
     });
 
-    let slot1_flash = widget_ref(&h).view().slot_pool().slots()[1].flash_bg();
-    assert!(h.window().has_active_animations_for(slot0_flash));
-    assert!(h.window().has_active_animations_for(slot1_flash));
+    let slot_9911 = find_slot_for_tweet(&h, 9_911).expect("9911 slot");
+    assert_ne!(slot_9911, slot_9910);
+    let slot_9911_flash = widget_ref(&h).view().slot_pool().slots()[slot_9911].flash_bg();
+    assert!(h.window().has_active_animations_for(slot_9910_flash));
+    assert!(h.window().has_active_animations_for(slot_9911_flash));
     assert_eq!(h.dom_nodes().len(), base_nodes);
     assert_eq!(x_feed_render_counters().slot_pool_rebuilds, 0);
+    assert!(
+        x_feed_render_counters().slot_content_updates <= 2,
+        "keyed prepend must rebind only the newly entering slot, got {}",
+        x_feed_render_counters().slot_content_updates
+    );
 }
 
 #[test]

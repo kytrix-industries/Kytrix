@@ -5,8 +5,9 @@ use std::{
 
 use smol_str::SmolStr;
 use ui::{
-    animation::PropertyKind,
+    animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
     app::Window,
+    color::Color,
     controls::{
         button::{
             Button, ButtonHandle, ButtonTone, SegmentedControl, SegmentedControlHandle,
@@ -61,6 +62,15 @@ pub struct BookSyncParams<'a> {
     pub error: Option<&'a str>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BookRowCache {
+    bucket_key: i32,
+    price_bits: u64,
+    size_bits: u64,
+    total_bits: u64,
+    odds_unit: OddsDisplayUnit,
+}
+
 struct BookRowDom {
     root: NodeId,
     bar: NodeId,
@@ -69,6 +79,11 @@ struct BookRowDom {
     total_node: NodeId,
     visible: bool,
     highlighted: bool,
+    cache: Option<BookRowCache>,
+    last_scale_x_bits: u32,
+    last_flash_seq: Option<u64>,
+    last_bar_color: Option<Color>,
+    last_price_color: Option<Color>,
 }
 
 struct SidePoolDom {
@@ -76,6 +91,7 @@ struct SidePoolDom {
     rows: Vec<BookRowDom>,
     scrollbar: OverlayScrollbarHandle,
     scroll_offset: usize,
+    last_visible_count: usize,
     is_bid: bool,
 }
 
@@ -100,6 +116,11 @@ pub struct BookView {
     last_mode: BookDisplayMode,
     last_grouping: u16,
     last_hovered_row: Option<(bool, usize)>,
+    last_error_visible: bool,
+    last_error_text: SmolStr,
+    last_empty_visible: bool,
+    last_spread_bits: Option<u64>,
+    last_imbalance_bits: u32,
 }
 
 impl BookView {
@@ -358,6 +379,11 @@ impl BookView {
             last_mode: BookDisplayMode::All,
             last_grouping: 10,
             last_hovered_row: None,
+            last_error_visible: false,
+            last_error_text: SmolStr::new_static(""),
+            last_empty_visible: false,
+            last_spread_bits: None,
+            last_imbalance_bits: f32::NAN.to_bits(),
         }
     }
 
@@ -481,6 +507,11 @@ impl BookView {
                 total_node,
                 visible: false,
                 highlighted: false,
+                cache: None,
+                last_scale_x_bits: f32::NAN.to_bits(),
+                last_flash_seq: None,
+                last_bar_color: Some(bar_color),
+                last_price_color: Some(price_color),
             });
         }
 
@@ -500,6 +531,7 @@ impl BookView {
             rows,
             scrollbar,
             scroll_offset: 0,
+            last_visible_count: 0,
             is_bid,
         }
     }
@@ -593,81 +625,104 @@ impl BookView {
             let _ = self.grouping_select.set_selected(window, idx, theme);
         }
 
-        if let Some(err) = error {
+        let error_visible = error.is_some();
+        if error_visible != self.last_error_visible {
+            self.last_error_visible = error_visible;
             let _ = window.set_layout_style(
                 self.error_banner,
-                LayoutStyle::default()
-                    .row()
-                    .width_percent(1.0)
-                    .padding(LogicalEdges::xy(px(8.0), px(4.0)))
-                    .align_center()
-                    .gap(px(8.0), px(0.0)),
+                if error_visible {
+                    LayoutStyle::default()
+                        .row()
+                        .width_percent(1.0)
+                        .padding(LogicalEdges::xy(px(8.0), px(4.0)))
+                        .align_center()
+                        .gap(px(8.0), px(0.0))
+                } else {
+                    LayoutStyle::default().display_none()
+                },
             );
+        }
+        if let Some(err) = error
+            && self.last_error_text.as_str() != err
+        {
+            self.last_error_text = SmolStr::new(err);
             window.set_text_paint_only(self.error_text, err);
-        } else {
-            let _ =
-                window.set_layout_style(self.error_banner, LayoutStyle::default().display_none());
         }
 
-        let spread_text = match book.spread {
-            Some(sp) => {
-                let formatted = format!("{:.1}¢", sp * 100.0);
-                lang.translate()
-                    .try_format(
-                        "widget.prediction_market.book.spread",
-                        &[("spread", &formatted)],
-                    )
-                    .unwrap_or_else(|| SmolStr::from(format!("Spread: {formatted}")))
-            }
-            None => SmolStr::new_static(""),
-        };
-        window.set_text_paint_only(self.spread_label, spread_text);
-        let up_ratio = ((book.imbalance + 1.0) * 0.5).clamp(0.0, 1.0) as f32;
-        let _ = self.imbalance_bar.set_ratio(window, up_ratio);
+        let spread_bits = book.spread.map(f64::to_bits);
+        if self.last_spread_bits != spread_bits {
+            self.last_spread_bits = spread_bits;
+            let spread_text = match book.spread {
+                Some(sp) => {
+                    let formatted = format!("{:.1}¢", sp * 100.0);
+                    lang.translate()
+                        .try_format(
+                            "widget.prediction_market.book.spread",
+                            &[("spread", &formatted)],
+                        )
+                        .unwrap_or_else(|| SmolStr::from(format!("Spread: {formatted}")))
+                }
+                None => SmolStr::new_static(""),
+            };
+            window.set_text_paint_only(self.spread_label, spread_text);
+        }
 
-        let is_empty = book.bids.is_empty() && book.asks.is_empty();
-        let _ = window.set_layout_style(
-            self.empty_node,
-            if is_empty && error.is_none() {
-                LayoutStyle::default().padding(LogicalEdges::all(px(12.0)))
-            } else {
-                LayoutStyle::default().display_none()
-            },
-        );
+        let up_ratio = ((book.imbalance + 1.0) * 0.5).clamp(0.0, 1.0) as f32;
+        if self.last_imbalance_bits != up_ratio.to_bits() {
+            self.last_imbalance_bits = up_ratio.to_bits();
+            let _ = self.imbalance_bar.set_ratio(window, up_ratio);
+        }
+
+        let empty_visible = book.bids.is_empty() && book.asks.is_empty() && error.is_none();
+        if self.last_empty_visible != empty_visible {
+            self.last_empty_visible = empty_visible;
+            let _ = window.set_layout_style(
+                self.empty_node,
+                if empty_visible {
+                    LayoutStyle::default().padding(LogicalEdges::all(px(12.0)))
+                } else {
+                    LayoutStyle::default().display_none()
+                },
+            );
+        }
 
         let max_total = book.max_total_shares.max(1.0);
-        let hovered_bid_idx = self.last_hovered_row.and_then(|(is_bid, pool_idx)| {
-            is_bid.then_some(self.bids_pool.scroll_offset + pool_idx)
-        });
-        let hovered_ask_idx = self.last_hovered_row.and_then(|(is_bid, pool_idx)| {
-            (!is_bid).then_some(self.asks_pool.scroll_offset + pool_idx)
-        });
-        Self::sync_side_pool(
-            window,
-            &mut self.bids_pool,
-            &book.bids,
-            SideSyncContext {
-                theme,
-                flash,
-                now_s,
-                max_total,
-                odds_unit,
-                hovered_data_idx: hovered_bid_idx,
-            },
-        );
-        Self::sync_side_pool(
-            window,
-            &mut self.asks_pool,
-            &book.asks,
-            SideSyncContext {
-                theme,
-                flash,
-                now_s,
-                max_total,
-                odds_unit,
-                hovered_data_idx: hovered_ask_idx,
-            },
-        );
+        if mode != BookDisplayMode::Asks {
+            let hovered_bid_idx = self.last_hovered_row.and_then(|(is_bid, pool_idx)| {
+                is_bid.then_some(self.bids_pool.scroll_offset + pool_idx)
+            });
+            Self::sync_side_pool(
+                window,
+                &mut self.bids_pool,
+                &book.bids,
+                SideSyncContext {
+                    theme,
+                    flash,
+                    now_s,
+                    max_total,
+                    odds_unit,
+                    hovered_data_idx: hovered_bid_idx,
+                },
+            );
+        }
+        if mode != BookDisplayMode::Bids {
+            let hovered_ask_idx = self.last_hovered_row.and_then(|(is_bid, pool_idx)| {
+                (!is_bid).then_some(self.asks_pool.scroll_offset + pool_idx)
+            });
+            Self::sync_side_pool(
+                window,
+                &mut self.asks_pool,
+                &book.asks,
+                SideSyncContext {
+                    theme,
+                    flash,
+                    now_s,
+                    max_total,
+                    odds_unit,
+                    hovered_data_idx: hovered_ask_idx,
+                },
+            );
+        }
     }
 
     fn sync_side_pool(
@@ -684,13 +739,22 @@ impl BookView {
             odds_unit,
             hovered_data_idx,
         } = ctx;
-        let max_off = rows.len().saturating_sub(BOOK_ROW_POOL);
+        let slot_rect = window
+            .node_geometry(pool.slot)
+            .map_or(LogicalRect::ZERO, |g| g.local_rect);
+        let visible_cap = if slot_rect.size.height.0 > 1.0 {
+            ((slot_rect.size.height.0 / BOOK_ROW_HEIGHT).ceil() as usize + 1).min(BOOK_ROW_POOL)
+        } else {
+            16.min(BOOK_ROW_POOL)
+        };
+        let max_off = rows.len().saturating_sub(visible_cap.max(1));
         if pool.scroll_offset > max_off {
             pool.scroll_offset = max_off;
         }
         let start = pool.scroll_offset;
+        let active_count = rows.len().saturating_sub(start).min(visible_cap);
         let slice = if start < rows.len() {
-            &rows[start..(start + BOOK_ROW_POOL).min(rows.len())]
+            &rows[start..(start + active_count)]
         } else {
             &[]
         };
@@ -701,8 +765,12 @@ impl BookView {
             theme.palette.market_down
         };
         let price_color = bar_color;
+        let iter_limit = active_count
+            .max(pool.last_visible_count)
+            .min(pool.rows.len());
 
-        for (i, dom) in pool.rows.iter_mut().enumerate() {
+        for i in 0..iter_limit {
+            let dom = &mut pool.rows[i];
             if let Some(row) = slice.get(i) {
                 if !dom.visible {
                     dom.visible = true;
@@ -717,20 +785,98 @@ impl BookView {
                             .relative(),
                     );
                 }
-                let _ = window
-                    .set_visual_style(dom.bar, VisualStyle::default().with_background(bar_color));
+                if dom.last_bar_color != Some(bar_color) {
+                    dom.last_bar_color = Some(bar_color);
+                    let _ = window.set_visual_style(
+                        dom.bar,
+                        VisualStyle::default().with_background(bar_color),
+                    );
+                }
+                if dom.last_price_color != Some(price_color) {
+                    dom.last_price_color = Some(price_color);
+                    window.set_text_color(dom.price_node, price_color);
+                }
+
                 let frac = (row.total / max_total).clamp(0.0, 1.0) as f32;
-                let opacity = if pool.is_bid {
-                    flash.bid_opacity(row.bucket_key, now_s)
-                } else {
-                    flash.ask_opacity(row.bucket_key, now_s)
+                let frac_bits = frac.to_bits();
+                if dom.last_scale_x_bits != frac_bits {
+                    dom.last_scale_x_bits = frac_bits;
+                    window.set_motion_scalar(dom.bar, PropertyKind::ScaleX, frac);
+                }
+
+                let next_cache = BookRowCache {
+                    bucket_key: row.bucket_key,
+                    price_bits: row.price.to_bits(),
+                    size_bits: row.size.to_bits(),
+                    total_bits: row.total.to_bits(),
+                    odds_unit,
                 };
-                window.set_motion_scalar(dom.bar, PropertyKind::ScaleX, frac);
-                window.set_motion_scalar(dom.bar, PropertyKind::Opacity, opacity);
-                window.set_text_color(dom.price_node, price_color);
-                window.set_text_paint_only(dom.price_node, format_odds(row.price, odds_unit));
-                window.set_text_paint_only(dom.size_node, format_compact_shares(row.size));
-                window.set_text_paint_only(dom.total_node, format_compact_shares(row.total));
+                let prev_cache = dom.cache;
+                let bucket_changed =
+                    prev_cache.is_none_or(|c| c.bucket_key != next_cache.bucket_key);
+
+                let active_flash = if pool.is_bid {
+                    flash.bid_active_flash(row.bucket_key, now_s)
+                } else {
+                    flash.ask_active_flash(row.bucket_key, now_s)
+                };
+                match active_flash {
+                    Some(af) => {
+                        if bucket_changed || dom.last_flash_seq != Some(af.seq) {
+                            dom.last_flash_seq = Some(af.seq);
+                            window.animate_scalar(
+                                Some(dom.bar),
+                                PropertyKind::Opacity,
+                                af.from_opacity,
+                                DEPTH_BAR_REST_OPACITY,
+                                TransitionCurve::Timed {
+                                    duration_s: f64::from(af.remaining_s),
+                                    easing: Easing::EaseOut,
+                                    repeat: RepeatMode::Once,
+                                },
+                                0.0,
+                            );
+                        }
+                    }
+                    None => {
+                        if bucket_changed && dom.last_flash_seq.is_some() {
+                            dom.last_flash_seq = None;
+                            window.cancel_node_animations(dom.bar);
+                            window.set_motion_scalar(
+                                dom.bar,
+                                PropertyKind::Opacity,
+                                DEPTH_BAR_REST_OPACITY,
+                            );
+                        } else if dom.last_flash_seq.is_some()
+                            && !window.has_active_animations_for(dom.bar)
+                        {
+                            dom.last_flash_seq = None;
+                        }
+                    }
+                }
+
+                if prev_cache != Some(next_cache) {
+                    let price_changed = prev_cache.is_none_or(|c| {
+                        c.price_bits != next_cache.price_bits || c.odds_unit != next_cache.odds_unit
+                    });
+                    let size_changed =
+                        prev_cache.is_none_or(|c| c.size_bits != next_cache.size_bits);
+                    let total_changed =
+                        prev_cache.is_none_or(|c| c.total_bits != next_cache.total_bits);
+                    if price_changed {
+                        window
+                            .set_text_paint_only(dom.price_node, format_odds(row.price, odds_unit));
+                    }
+                    if size_changed {
+                        window.set_text_paint_only(dom.size_node, format_compact_shares(row.size));
+                    }
+                    if total_changed {
+                        window
+                            .set_text_paint_only(dom.total_node, format_compact_shares(row.total));
+                    }
+                    dom.cache = Some(next_cache);
+                }
+
                 let hl = hovered_data_idx.is_some_and(|h| start + i <= h);
                 if hl != dom.highlighted {
                     dom.highlighted = hl;
@@ -744,13 +890,20 @@ impl BookView {
             } else if dom.visible {
                 dom.visible = false;
                 dom.highlighted = false;
+                dom.cache = None;
+                if dom.last_flash_seq.take().is_some() {
+                    window.cancel_node_animations(dom.bar);
+                    window.set_motion_scalar(
+                        dom.bar,
+                        PropertyKind::Opacity,
+                        DEPTH_BAR_REST_OPACITY,
+                    );
+                }
                 let _ = window.set_layout_style(dom.root, LayoutStyle::default().display_none());
             }
         }
+        pool.last_visible_count = active_count;
 
-        let slot_rect = window
-            .node_geometry(pool.slot)
-            .map_or(LogicalRect::ZERO, |g| g.local_rect);
         let vp_len = slot_rect.size.height.0.max(BOOK_ROW_HEIGHT);
         let content_len = (rows.len() as f32) * BOOK_ROW_HEIGHT;
         let off_px = (pool.scroll_offset as f32) * BOOK_ROW_HEIGHT;
@@ -842,6 +995,7 @@ impl BookView {
     }
 
     pub fn refresh_locale(&mut self, window: &mut Window, lang: &LanguageState) {
+        self.last_spread_bits = None;
         let _ = self
             .retry_btn
             .set_label(window, lang.text("widget.prediction_market.book_retry"));

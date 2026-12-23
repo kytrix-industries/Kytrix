@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use data_core::{
     download::{LocalTranslationService, LocalTranslationStatus},
     stream::{StreamCloseReason, StreamEvent, StreamState},
@@ -29,7 +29,9 @@ use widget::async_bridge::{
 
 use crate::{
     engine::{HISTORY_FETCH_LIMIT, SelectionData, XFeedError, extract_entitlement_quota},
-    media::{DecodedMediaAsset, XMediaError, fetch_and_decode, plausible_media_url},
+    media::{
+        DecodedMediaAsset, MediaTier, XMediaError, fetch_and_decode_for_tier, plausible_media_url,
+    },
 };
 
 const TIMELINE_EVENT_CAPACITY: usize = 256;
@@ -39,6 +41,7 @@ const AVAILABILITY_EVENT_CAPACITY: usize = 16;
 const TRANSLATION_EVENT_CAPACITY: usize = 128;
 const CLOCK_EVENT_CAPACITY: usize = 4;
 const MEDIA_CONCURRENCY: usize = 4;
+const MAX_PENDING_MEDIA: usize = 128;
 pub const TRANSLATION_AUTO_QUEUE_CAP: usize = 16;
 pub const TRANSLATION_BATCH_SIZE: usize = 4;
 pub const TRANSLATION_TIMEOUT: Duration = Duration::from_secs(20);
@@ -107,13 +110,14 @@ pub enum MediaUpdate {
         url: SmolStr,
         resource_id: ResourceId,
         image: Arc<DecodedImage>,
+        tier: MediaTier,
     },
     Failed(SmolStr),
 }
 
 enum MediaCommand {
-    Ensure(SmolStr),
-    Retry(SmolStr),
+    Ensure { url: SmolStr, tier: MediaTier },
+    Retry { url: SmolStr, tier: MediaTier },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -313,24 +317,32 @@ impl XService {
     }
 
     pub fn request_media(&mut self, url: SmolStr) -> bool {
+        self.request_media_with_tier(url, MediaTier::FeedTile)
+    }
+
+    pub fn request_media_with_tier(&mut self, url: SmolStr, tier: MediaTier) -> bool {
         if !plausible_media_url(url.as_str()) {
             return false;
         }
         self.ensure_media_worker();
         if let Some(tx) = self.media_tx.as_ref() {
-            tx.send(MediaCommand::Ensure(url)).is_ok()
+            tx.send(MediaCommand::Ensure { url, tier }).is_ok()
         } else {
             false
         }
     }
 
     pub fn retry_media(&mut self, url: SmolStr) -> bool {
+        self.retry_media_with_tier(url, MediaTier::FeedTile)
+    }
+
+    pub fn retry_media_with_tier(&mut self, url: SmolStr, tier: MediaTier) -> bool {
         if !plausible_media_url(url.as_str()) {
             return false;
         }
         self.ensure_media_worker();
         if let Some(tx) = self.media_tx.as_ref() {
-            tx.send(MediaCommand::Retry(url)).is_ok()
+            tx.send(MediaCommand::Retry { url, tier }).is_ok()
         } else {
             false
         }
@@ -912,20 +924,22 @@ async fn run_media_worker(
     sender: ChannelSender<MediaUpdate, (), ()>,
     token: CancellationToken,
 ) {
-    let mut pending: VecDeque<(SmolStr, bool)> = VecDeque::with_capacity(64);
-    let mut queued: AHashSet<SmolStr> = AHashSet::with_capacity(64);
-    let mut active_tasks: AHashMap<TaskId, SmolStr> = AHashMap::with_capacity(MEDIA_CONCURRENCY);
-    let mut active_urls: AHashSet<SmolStr> = AHashSet::with_capacity(MEDIA_CONCURRENCY);
-    let mut retry_active: AHashSet<SmolStr> = AHashSet::with_capacity(MEDIA_CONCURRENCY);
+    let mut pending: VecDeque<(SmolStr, bool, MediaTier)> = VecDeque::with_capacity(64);
+    let mut queued: AHashMap<SmolStr, MediaTier> = AHashMap::with_capacity(64);
+    let mut active_tasks: AHashMap<TaskId, (SmolStr, MediaTier)> =
+        AHashMap::with_capacity(MEDIA_CONCURRENCY);
+    let mut active_urls: AHashMap<SmolStr, MediaTier> = AHashMap::with_capacity(MEDIA_CONCURRENCY);
+    let mut retry_active: AHashMap<SmolStr, (bool, MediaTier)> =
+        AHashMap::with_capacity(MEDIA_CONCURRENCY);
     let mut join_set: JoinSet<(SmolStr, Result<DecodedMediaAsset, XMediaError>)> = JoinSet::new();
 
     loop {
         while active_tasks.len() < MEDIA_CONCURRENCY {
-            let Some((url, bypass_cache)) = pending.pop_front() else {
+            let Some((url, bypass_cache, tier)) = pending.pop_front() else {
                 break;
             };
             queued.remove(&url);
-            if active_urls.contains(&url) {
+            if active_urls.contains_key(&url) {
                 continue;
             }
             let task_url = url.clone();
@@ -933,13 +947,19 @@ async fn run_media_worker(
             let rt = runtime.clone();
             let child = token.child_token();
             let handle = join_set.spawn(async move {
-                let result =
-                    fetch_and_decode(store.as_ref(), task_url.as_str(), bypass_cache, &rt, &child)
-                        .await;
+                let result = fetch_and_decode_for_tier(
+                    store.as_ref(),
+                    task_url.as_str(),
+                    bypass_cache,
+                    tier,
+                    &rt,
+                    &child,
+                )
+                .await;
                 (task_url, result)
             });
-            active_urls.insert(url.clone());
-            active_tasks.insert(handle.id(), url);
+            active_urls.insert(url.clone(), tier);
+            active_tasks.insert(handle.id(), (url, tier));
         }
 
         tokio::select! {
@@ -954,27 +974,60 @@ async fn run_media_worker(
                     return;
                 };
                 match cmd {
-                    MediaCommand::Ensure(url) => {
-                        if active_urls.contains(&url) || queued.contains(&url) {
+                    MediaCommand::Ensure { url, tier } => {
+                        if let Some(&active_tier) = active_urls.get(&url) {
+                            if tier > active_tier {
+                                let entry = retry_active.entry(url).or_insert((false, tier));
+                                if tier > entry.1 {
+                                    entry.1 = tier;
+                                }
+                            }
                             continue;
                         }
-                        queued.insert(url.clone());
-                        pending.push_back((url.clone(), false));
+                        if let Some(queued_tier) = queued.get_mut(&url) {
+                            if tier > *queued_tier {
+                                *queued_tier = tier;
+                                for item in &mut pending {
+                                    if item.0 == url {
+                                        item.2 = tier;
+                                        break;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        while pending.len() >= MAX_PENDING_MEDIA {
+                            if let Some((dropped, _, _)) = pending.pop_front() {
+                                queued.remove(&dropped);
+                            } else {
+                                break;
+                            }
+                        }
+                        queued.insert(url.clone(), tier);
+                        if tier == MediaTier::LightboxFull {
+                            pending.push_front((url.clone(), false, tier));
+                        } else {
+                            pending.push_back((url.clone(), false, tier));
+                        }
                         if sender.send_event(MediaUpdate::Loading(url)).await.is_err() {
                             join_set.abort_all();
                             return;
                         }
                     }
-                    MediaCommand::Retry(url) => {
-                        if active_urls.contains(&url) {
-                            retry_active.insert(url);
+                    MediaCommand::Retry { url, tier } => {
+                        if active_urls.contains_key(&url) {
+                            let entry = retry_active.entry(url).or_insert((true, tier));
+                            entry.0 = true;
+                            if tier > entry.1 {
+                                entry.1 = tier;
+                            }
                             continue;
                         }
-                        if queued.remove(&url) {
-                            pending.retain(|(existing, _)| existing != &url);
+                        if queued.remove(&url).is_some() {
+                            pending.retain(|(existing, _, _)| existing != &url);
                         }
-                        queued.insert(url.clone());
-                        pending.push_front((url.clone(), true));
+                        queued.insert(url.clone(), tier);
+                        pending.push_front((url.clone(), true, tier));
                         if sender.send_event(MediaUpdate::Loading(url)).await.is_err() {
                             join_set.abort_all();
                             return;
@@ -990,12 +1043,12 @@ async fn run_media_worker(
                     Ok((task_id, (url, result))) => {
                         active_tasks.remove(&task_id);
                         active_urls.remove(&url);
-                        if retry_active.remove(&url) {
-                            if queued.remove(&url) {
-                                pending.retain(|(existing, _)| existing != &url);
+                        if let Some((bypass, next_tier)) = retry_active.remove(&url) {
+                            if queued.remove(&url).is_some() {
+                                pending.retain(|(existing, _, _)| existing != &url);
                             }
-                            queued.insert(url.clone());
-                            pending.push_front((url.clone(), true));
+                            queued.insert(url.clone(), next_tier);
+                            pending.push_front((url.clone(), bypass, next_tier));
                             if sender.send_event(MediaUpdate::Loading(url)).await.is_err() {
                                 join_set.abort_all();
                                 return;
@@ -1008,6 +1061,7 @@ async fn run_media_worker(
                                     url,
                                     resource_id: asset.resource_id,
                                     image: asset.image,
+                                    tier: asset.tier,
                                 };
                                 if sender.send_event(update).await.is_err() {
                                     join_set.abort_all();
@@ -1025,15 +1079,16 @@ async fn run_media_worker(
                     }
                     Err(join_error) => {
                         let task_id = join_error.id();
-                        if let Some(url) = active_tasks.remove(&task_id) {
+                        if let Some((url, prev_tier)) = active_tasks.remove(&task_id) {
                             active_urls.remove(&url);
-                            if retry_active.remove(&url) {
-                                if !queued.contains(&url) {
-                                    queued.insert(url.clone());
-                                    pending.push_front((url.clone(), true));
+                            if let Some((bypass, next_tier)) = retry_active.remove(&url) {
+                                if !queued.contains_key(&url) {
+                                    queued.insert(url.clone(), next_tier);
+                                    pending.push_front((url.clone(), bypass, next_tier));
                                 }
                                 let _ = sender.send_event(MediaUpdate::Loading(url)).await;
                             } else {
+                                let _ = prev_tier;
                                 let _ = sender.send_event(MediaUpdate::Failed(url)).await;
                             }
                         }

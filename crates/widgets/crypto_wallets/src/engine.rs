@@ -1,4 +1,7 @@
-use std::{cmp::Ordering, collections::VecDeque};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, VecDeque},
+};
 
 use ahash::{AHashMap, AHashSet};
 use kytrix_model::domains::{
@@ -103,55 +106,128 @@ pub struct AddressEntry {
     pub monitored: bool,
 }
 
+#[derive(Clone, Debug)]
+struct AddressSlot {
+    entry: AddressEntry,
+    ref_count: u32,
+    pinned: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct AddressTable {
-    entries: Vec<AddressEntry>,
+    slots: Vec<Option<AddressSlot>>,
+    free_slots: Vec<u32>,
     index: AHashMap<WalletKey, AddressId>,
+    active_len: usize,
 }
 
 impl AddressTable {
     pub fn new() -> Self {
         Self {
-            entries: Vec::with_capacity(128),
+            slots: Vec::with_capacity(128),
+            free_slots: Vec::new(),
             index: AHashMap::with_capacity(128),
+            active_len: 0,
         }
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.slots.clear();
+        self.free_slots.clear();
         self.index.clear();
+        self.active_len = 0;
     }
 
-    pub fn intern(&mut self, chain: WalletChain, raw_address: &str) -> AddressId {
+    pub const fn active_len(&self) -> usize {
+        self.active_len
+    }
+
+    pub fn slot_len(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn intern_internal(
+        &mut self,
+        chain: WalletChain,
+        raw_address: &str,
+        add_ref: bool,
+    ) -> (AddressId, bool) {
         let trimmed = raw_address.trim();
         let canonical = match WalletKey::parse_for_chain(chain, trimmed) {
             Ok(key) => key,
             Err(_) => WalletKey::new(chain, SmolStr::new(trimmed)),
         };
         if let Some(&id) = self.index.get(&canonical) {
-            return id;
+            if add_ref && let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
+                slot.ref_count = slot.ref_count.saturating_add(1);
+            }
+            return (id, false);
         }
-        let id = AddressId(self.entries.len() as u32);
+        let raw_id = self.free_slots.pop().unwrap_or(self.slots.len() as u32);
+        let id = AddressId(raw_id);
         let short_display = format_short_address(canonical.address.as_str());
         let search_lower = canonical.address.as_str().to_ascii_lowercase().into_bytes();
         self.index.insert(canonical.clone(), id);
-        self.entries.push(AddressEntry {
-            id,
-            key: canonical,
-            short_display,
-            search_lower,
-            alias: None,
-            alias_lower: Vec::new(),
-            monitored: false,
-        });
-        id
+        let slot_val = AddressSlot {
+            entry: AddressEntry {
+                id,
+                key: canonical,
+                short_display,
+                search_lower,
+                alias: None,
+                alias_lower: Vec::new(),
+                monitored: false,
+            },
+            ref_count: u32::from(add_ref),
+            pinned: false,
+        };
+        if (raw_id as usize) < self.slots.len() {
+            self.slots[raw_id as usize] = Some(slot_val);
+        } else {
+            self.slots.push(Some(slot_val));
+        }
+        self.active_len += 1;
+        (id, true)
+    }
+
+    pub fn intern(&mut self, chain: WalletChain, raw_address: &str) -> AddressId {
+        self.intern_internal(chain, raw_address, true).0
+    }
+
+    fn intern_with_flag(&mut self, chain: WalletChain, raw_address: &str) -> (AddressId, bool) {
+        self.intern_internal(chain, raw_address, true)
+    }
+
+    pub fn release(&mut self, id: u32) -> bool {
+        if id == ADDRESS_NONE {
+            return false;
+        }
+        let Some(slot_opt) = self.slots.get_mut(id as usize) else {
+            return false;
+        };
+        let should_free = if let Some(slot) = slot_opt.as_mut() {
+            slot.ref_count = slot.ref_count.saturating_sub(1);
+            slot.ref_count == 0
+        } else {
+            false
+        };
+        if should_free && let Some(removed) = slot_opt.take() {
+            self.index.remove(&removed.entry.key);
+            self.free_slots.push(id);
+            self.active_len = self.active_len.saturating_sub(1);
+            return true;
+        }
+        false
     }
 
     pub fn get(&self, id: u32) -> Option<&AddressEntry> {
         if id == ADDRESS_NONE {
             return None;
         }
-        self.entries.get(id as usize)
+        self.slots
+            .get(id as usize)
+            .and_then(|slot| slot.as_ref())
+            .map(|slot| &slot.entry)
     }
 
     pub fn lookup(&self, key: &WalletKey) -> Option<AddressId> {
@@ -162,31 +238,53 @@ impl AddressTable {
         &mut self,
         eth_selections: &[WalletSelection],
         sol_selections: &[WalletSelection],
-        aliases: &std::collections::BTreeMap<WalletKey, SmolStr>,
+        aliases: &BTreeMap<WalletKey, SmolStr>,
     ) {
-        for entry in &mut self.entries {
-            entry.monitored = false;
-            entry.alias = None;
-            entry.alias_lower.clear();
+        let mut prev_pinned = Vec::new();
+        for (idx, slot_opt) in self.slots.iter_mut().enumerate() {
+            if let Some(slot) = slot_opt.as_mut() {
+                slot.entry.monitored = false;
+                slot.entry.alias = None;
+                slot.entry.alias_lower.clear();
+                if slot.pinned {
+                    slot.pinned = false;
+                    prev_pinned.push(idx as u32);
+                }
+            }
         }
         for sel in eth_selections {
-            let id = self.intern(WalletChain::Ethereum, sel.address.as_str());
-            if let Some(entry) = self.entries.get_mut(id.0 as usize) {
-                entry.monitored = true;
+            let (id, _) = self.intern_internal(WalletChain::Ethereum, sel.address.as_str(), false);
+            if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
+                slot.entry.monitored = true;
+                if !slot.pinned {
+                    slot.pinned = true;
+                    slot.ref_count = slot.ref_count.saturating_add(1);
+                }
             }
         }
         for sel in sol_selections {
-            let id = self.intern(WalletChain::Solana, sel.address.as_str());
-            if let Some(entry) = self.entries.get_mut(id.0 as usize) {
-                entry.monitored = true;
+            let (id, _) = self.intern_internal(WalletChain::Solana, sel.address.as_str(), false);
+            if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
+                slot.entry.monitored = true;
+                if !slot.pinned {
+                    slot.pinned = true;
+                    slot.ref_count = slot.ref_count.saturating_add(1);
+                }
             }
         }
         for (key, alias) in aliases {
-            let id = self.intern(key.chain, key.address.as_str());
-            if let Some(entry) = self.entries.get_mut(id.0 as usize) {
-                entry.alias = Some(alias.clone());
-                entry.alias_lower = alias.as_str().to_ascii_lowercase().into_bytes();
+            let (id, _) = self.intern_internal(key.chain, key.address.as_str(), false);
+            if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
+                slot.entry.alias = Some(alias.clone());
+                slot.entry.alias_lower = alias.as_str().to_ascii_lowercase().into_bytes();
+                if !slot.pinned {
+                    slot.pinned = true;
+                    slot.ref_count = slot.ref_count.saturating_add(1);
+                }
             }
+        }
+        for id in prev_pinned {
+            let _ = self.release(id);
         }
     }
 
@@ -212,8 +310,10 @@ impl AddressTable {
             || (!entry.alias_lower.is_empty() && contains_bytes(&entry.alias_lower, needle_lower))
     }
 
-    pub fn entries(&self) -> &[AddressEntry] {
-        &self.entries
+    pub fn active_entries(&self) -> impl Iterator<Item = &AddressEntry> {
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.as_ref().map(|s| &s.entry))
     }
 }
 
@@ -227,26 +327,98 @@ pub struct TokenEntry {
     pub address_lower: Vec<u8>,
 }
 
+#[derive(Clone, Debug)]
+struct TokenSlot {
+    entry: TokenEntry,
+    ref_count: u32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TokenTable {
-    entries: Vec<TokenEntry>,
+    slots: Vec<Option<TokenSlot>>,
+    free_slots: Vec<u32>,
     index: AHashMap<(WalletChain, SmolStr, Option<SmolStr>), TokenId>,
-    distinct_symbols: Vec<SmolStr>,
+    distinct_symbol_counts: BTreeMap<SmolStr, u32>,
+    active_len: usize,
 }
 
 impl TokenTable {
     pub fn new() -> Self {
         Self {
-            entries: Vec::with_capacity(64),
+            slots: Vec::with_capacity(64),
+            free_slots: Vec::new(),
             index: AHashMap::with_capacity(64),
-            distinct_symbols: Vec::with_capacity(32),
+            distinct_symbol_counts: BTreeMap::new(),
+            active_len: 0,
         }
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.slots.clear();
+        self.free_slots.clear();
         self.index.clear();
-        self.distinct_symbols.clear();
+        self.distinct_symbol_counts.clear();
+        self.active_len = 0;
+    }
+
+    pub const fn active_len(&self) -> usize {
+        self.active_len
+    }
+
+    pub fn slot_len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn distinct_symbol_count(&self) -> usize {
+        self.distinct_symbol_counts.len()
+    }
+
+    fn intern_with_flag(
+        &mut self,
+        chain: WalletChain,
+        symbol: SmolStr,
+        address: Option<SmolStr>,
+    ) -> (TokenId, bool) {
+        let key = (chain, symbol.clone(), address.clone());
+        if let Some(&id) = self.index.get(&key) {
+            if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
+                slot.ref_count = slot.ref_count.saturating_add(1);
+            }
+            return (id, false);
+        }
+        let raw_id = self.free_slots.pop().unwrap_or(self.slots.len() as u32);
+        let id = TokenId(raw_id);
+        let symbol_lower = symbol.as_str().to_ascii_lowercase().into_bytes();
+        let address_lower = address
+            .as_ref()
+            .map(|a| a.as_str().to_ascii_lowercase().into_bytes())
+            .unwrap_or_default();
+        if !symbol.is_empty() {
+            let count = self
+                .distinct_symbol_counts
+                .entry(symbol.clone())
+                .or_insert(0);
+            *count = count.saturating_add(1);
+        }
+        self.index.insert(key, id);
+        let slot_val = TokenSlot {
+            entry: TokenEntry {
+                id,
+                chain,
+                symbol,
+                address,
+                symbol_lower,
+                address_lower,
+            },
+            ref_count: 1,
+        };
+        if (raw_id as usize) < self.slots.len() {
+            self.slots[raw_id as usize] = Some(slot_val);
+        } else {
+            self.slots.push(Some(slot_val));
+        }
+        self.active_len += 1;
+        (id, true)
     }
 
     pub fn intern(
@@ -255,43 +427,50 @@ impl TokenTable {
         symbol: SmolStr,
         address: Option<SmolStr>,
     ) -> TokenId {
-        let key = (chain, symbol.clone(), address.clone());
-        if let Some(&id) = self.index.get(&key) {
-            return id;
+        self.intern_with_flag(chain, symbol, address).0
+    }
+
+    pub fn release(&mut self, id: u32) -> bool {
+        let Some(slot_opt) = self.slots.get_mut(id as usize) else {
+            return false;
+        };
+        let should_free = if let Some(slot) = slot_opt.as_mut() {
+            slot.ref_count = slot.ref_count.saturating_sub(1);
+            slot.ref_count == 0
+        } else {
+            false
+        };
+        if should_free && let Some(removed) = slot_opt.take() {
+            let key = (
+                removed.entry.chain,
+                removed.entry.symbol.clone(),
+                removed.entry.address.clone(),
+            );
+            self.index.remove(&key);
+            if !removed.entry.symbol.is_empty()
+                && let Some(count) = self.distinct_symbol_counts.get_mut(&removed.entry.symbol)
+            {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.distinct_symbol_counts.remove(&removed.entry.symbol);
+                }
+            }
+            self.free_slots.push(id);
+            self.active_len = self.active_len.saturating_sub(1);
+            return true;
         }
-        let id = TokenId(self.entries.len() as u32);
-        let symbol_lower = symbol.as_str().to_ascii_lowercase().into_bytes();
-        let address_lower = address
-            .as_ref()
-            .map(|a| a.as_str().to_ascii_lowercase().into_bytes())
-            .unwrap_or_default();
-        if !symbol.is_empty()
-            && !self
-                .distinct_symbols
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(symbol.as_str()))
-        {
-            self.distinct_symbols.push(symbol.clone());
-            self.distinct_symbols.sort();
-        }
-        self.index.insert(key, id);
-        self.entries.push(TokenEntry {
-            id,
-            chain,
-            symbol,
-            address,
-            symbol_lower,
-            address_lower,
-        });
-        id
+        false
     }
 
     pub fn get(&self, id: u32) -> Option<&TokenEntry> {
-        self.entries.get(id as usize)
+        self.slots
+            .get(id as usize)
+            .and_then(|slot| slot.as_ref())
+            .map(|slot| &slot.entry)
     }
 
-    pub fn distinct_symbols(&self) -> &[SmolStr] {
-        &self.distinct_symbols
+    pub fn distinct_symbols(&self) -> Vec<SmolStr> {
+        self.distinct_symbol_counts.keys().cloned().collect()
     }
 
     pub fn matches_ascii_lower(&self, id: u32, needle_lower: &[u8]) -> bool {
@@ -303,8 +482,10 @@ impl TokenTable {
                 && contains_bytes(&entry.address_lower, needle_lower))
     }
 
-    pub fn entries(&self) -> &[TokenEntry] {
-        &self.entries
+    pub fn active_entries(&self) -> impl Iterator<Item = &TokenEntry> {
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.as_ref().map(|s| &s.entry))
     }
 }
 
@@ -497,25 +678,27 @@ impl CompiledFilter {
         let token_exact_hits = if token_symbol_lower.is_empty() {
             Vec::new()
         } else {
-            tokens
-                .entries()
-                .iter()
-                .map(|t| u8::from(t.symbol_lower == token_symbol_lower))
+            (0..tokens.slot_len())
+                .map(|idx| {
+                    tokens
+                        .get(idx as u32)
+                        .map_or(0, |t| u8::from(t.symbol_lower == token_symbol_lower))
+                })
                 .collect()
         };
 
         let addr_search_hits = if search_lower.is_empty() {
             Vec::new()
         } else {
-            addresses
-                .entries()
-                .iter()
-                .map(|a| {
-                    u8::from(
-                        contains_bytes(&a.search_lower, &search_lower)
-                            || (!a.alias_lower.is_empty()
-                                && contains_bytes(&a.alias_lower, &search_lower)),
-                    )
+            (0..addresses.slot_len())
+                .map(|idx| {
+                    addresses.get(idx as u32).map_or(0, |a| {
+                        u8::from(
+                            contains_bytes(&a.search_lower, &search_lower)
+                                || (!a.alias_lower.is_empty()
+                                    && contains_bytes(&a.alias_lower, &search_lower)),
+                        )
+                    })
                 })
                 .collect()
         };
@@ -523,15 +706,15 @@ impl CompiledFilter {
         let token_search_hits = if search_lower.is_empty() {
             Vec::new()
         } else {
-            tokens
-                .entries()
-                .iter()
-                .map(|t| {
-                    u8::from(
-                        contains_bytes(&t.symbol_lower, &search_lower)
-                            || (!t.address_lower.is_empty()
-                                && contains_bytes(&t.address_lower, &search_lower)),
-                    )
+            (0..tokens.slot_len())
+                .map(|idx| {
+                    tokens.get(idx as u32).map_or(0, |t| {
+                        u8::from(
+                            contains_bytes(&t.symbol_lower, &search_lower)
+                                || (!t.address_lower.is_empty()
+                                    && contains_bytes(&t.address_lower, &search_lower)),
+                        )
+                    })
                 })
                 .collect()
         };
@@ -566,8 +749,72 @@ impl CompiledFilter {
             };
     }
 
+    pub fn on_address_released(&mut self, id: u32) {
+        if let Some(hit) = self.addr_search_hits.get_mut(id as usize) {
+            *hit = 0;
+        }
+        if let Ok(pos) = self.wallet_ids.binary_search(&id) {
+            self.wallet_ids.remove(pos);
+            if self.wallet_ids.last() != Some(&(u32::MAX - 1)) {
+                self.wallet_ids.push(u32::MAX - 1);
+            }
+        }
+    }
+
+    pub fn on_token_released(&mut self, id: u32) {
+        if let Some(hit) = self.token_exact_hits.get_mut(id as usize) {
+            *hit = 0;
+        }
+        if let Some(hit) = self.token_search_hits.get_mut(id as usize) {
+            *hit = 0;
+        }
+    }
+
+    pub fn on_address_inserted(&mut self, id: u32, addresses: &AddressTable) {
+        if self.wallet_ids.last() == Some(&(u32::MAX - 1))
+            && let Some(entry) = addresses.get(id)
+            && (self.quick_address_key.as_ref() == Some(&entry.key)
+                || self.selected_wallet_keys.contains(&entry.key))
+        {
+            self.wallet_ids = Self::resolve_wallet_ids(
+                &self.selected_wallet_keys,
+                self.quick_address_key.as_ref(),
+                addresses,
+            );
+        }
+        if !self.search_lower.is_empty() {
+            let idx = id as usize;
+            if self.addr_search_hits.len() <= idx {
+                self.addr_search_hits.resize(idx + 1, 0);
+            }
+            self.addr_search_hits[idx] =
+                u8::from(addresses.matches_ascii_lower(id, &self.search_lower));
+        }
+    }
+
+    pub fn on_token_inserted(&mut self, id: u32, tokens: &TokenTable) {
+        let idx = id as usize;
+        if !self.token_symbol_lower.is_empty() {
+            if self.token_exact_hits.len() <= idx {
+                self.token_exact_hits.resize(idx + 1, 0);
+            }
+            self.token_exact_hits[idx] = u8::from(
+                tokens
+                    .get(id)
+                    .is_some_and(|t| t.symbol_lower == self.token_symbol_lower),
+            );
+        }
+        if !self.search_lower.is_empty() {
+            if self.token_search_hits.len() <= idx {
+                self.token_search_hits.resize(idx + 1, 0);
+            }
+            self.token_search_hits[idx] =
+                u8::from(tokens.matches_ascii_lower(id, &self.search_lower));
+        }
+    }
+
     pub fn sync_new_interned(&mut self, addresses: &AddressTable, tokens: &TokenTable) {
-        if self.wallet_ids.contains(&(u32::MAX - 1)) {
+        if self.wallet_ids.last() == Some(&(u32::MAX - 1)) {
             self.wallet_ids = Self::resolve_wallet_ids(
                 &self.selected_wallet_keys,
                 self.quick_address_key.as_ref(),
@@ -576,31 +823,30 @@ impl CompiledFilter {
         }
         if !self.token_symbol_lower.is_empty() {
             let start = self.token_exact_hits.len();
-            if start < tokens.entries().len() {
-                for entry in &tokens.entries()[start..] {
-                    self.token_exact_hits
-                        .push(u8::from(entry.symbol_lower == self.token_symbol_lower));
+            if start < tokens.slot_len() {
+                for idx in start..tokens.slot_len() {
+                    self.token_exact_hits.push(
+                        tokens
+                            .get(idx as u32)
+                            .map_or(0, |t| u8::from(t.symbol_lower == self.token_symbol_lower)),
+                    );
                 }
             }
         }
         if !self.search_lower.is_empty() {
             let a_start = self.addr_search_hits.len();
-            if a_start < addresses.entries().len() {
-                for a in &addresses.entries()[a_start..] {
+            if a_start < addresses.slot_len() {
+                for idx in a_start..addresses.slot_len() {
                     self.addr_search_hits.push(u8::from(
-                        contains_bytes(&a.search_lower, &self.search_lower)
-                            || (!a.alias_lower.is_empty()
-                                && contains_bytes(&a.alias_lower, &self.search_lower)),
+                        addresses.matches_ascii_lower(idx as u32, &self.search_lower),
                     ));
                 }
             }
             let t_start = self.token_search_hits.len();
-            if t_start < tokens.entries().len() {
-                for t in &tokens.entries()[t_start..] {
+            if t_start < tokens.slot_len() {
+                for idx in t_start..tokens.slot_len() {
                     self.token_search_hits.push(u8::from(
-                        contains_bytes(&t.symbol_lower, &self.search_lower)
-                            || (!t.address_lower.is_empty()
-                                && contains_bytes(&t.address_lower, &self.search_lower)),
+                        tokens.matches_ascii_lower(idx as u32, &self.search_lower),
                     ));
                 }
             }
@@ -1092,6 +1338,15 @@ impl WalletEngine {
                         .remove(&(evicted.chain(), payload.event_id));
                 }
                 self.free_slots.push(slot as u16);
+                if self.addresses.release(evicted.from_addr) {
+                    self.compiled_filter.on_address_released(evicted.from_addr);
+                }
+                if self.addresses.release(evicted.to_addr) {
+                    self.compiled_filter.on_address_released(evicted.to_addr);
+                }
+                if self.tokens.release(evicted.token_id) {
+                    self.compiled_filter.on_token_released(evicted.token_id);
+                }
             }
         }
 
@@ -1099,26 +1354,41 @@ impl WalletEngine {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
 
-        let from_addr = transfer
-            .from_address
-            .as_deref()
-            .map_or(ADDRESS_NONE, |addr| {
-                self.addresses.intern(transfer.chain, addr).0
-            });
-        let to_addr = transfer.to_address.as_deref().map_or(ADDRESS_NONE, |addr| {
-            self.addresses.intern(transfer.chain, addr).0
-        });
-        let token_id = self
-            .tokens
-            .intern(
-                transfer.chain,
-                transfer.token_symbol.clone(),
-                transfer.token_address.clone(),
-            )
-            .0;
+        let (from_addr, from_new) =
+            transfer
+                .from_address
+                .as_deref()
+                .map_or((ADDRESS_NONE, false), |addr| {
+                    let (addr_id, inserted) = self.addresses.intern_with_flag(transfer.chain, addr);
+                    (addr_id.0, inserted)
+                });
+        let (to_addr, to_new) =
+            transfer
+                .to_address
+                .as_deref()
+                .map_or((ADDRESS_NONE, false), |addr| {
+                    let (addr_id, inserted) = self.addresses.intern_with_flag(transfer.chain, addr);
+                    (addr_id.0, inserted)
+                });
+        let (token_id_val, token_new) = self.tokens.intern_with_flag(
+            transfer.chain,
+            transfer.token_symbol.clone(),
+            transfer.token_address.clone(),
+        );
+        let token_id = token_id_val.0;
 
-        self.compiled_filter
-            .sync_new_interned(&self.addresses, &self.tokens);
+        if from_new {
+            self.compiled_filter
+                .on_address_inserted(from_addr, &self.addresses);
+        }
+        if to_new {
+            self.compiled_filter
+                .on_address_inserted(to_addr, &self.addresses);
+        }
+        if token_new {
+            self.compiled_filter
+                .on_token_inserted(token_id, &self.tokens);
+        }
 
         let amount_f64 = parse_amount_f64(transfer.amount.as_str());
         let usd_value = match transfer.usd_value {

@@ -11,7 +11,6 @@ use i18n::{locale::Locale, t};
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    animation::PropertyKind,
     app::{LocalLayer, Window},
     controls::{
         button::{Button, ButtonHandle, ButtonTone},
@@ -21,7 +20,7 @@ use ui::{
     event::{KeyCode, PointerButton},
     interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{context::UiContext, icon::IconName},
-    math::{LogicalEdges, LogicalPoint, LogicalRect, px},
+    math::{LogicalEdges, LogicalPoint, LogicalRect, clamp_f32, px},
     style::Cursor,
     text::shaper::{TextAlign, TextOverflow, TextShaper, TextWrap},
     theme::{ControlSize, IconSize, TextRole, Theme},
@@ -117,6 +116,8 @@ pub struct XFeedView {
     view_popover: Option<ViewPopoverState>,
     context_menu: Option<MenuHandle>,
     scroll_y: Rc<Cell<f32>>,
+    total_height_cell: Rc<Cell<f32>>,
+    last_scroll_y: f32,
     last_range: Range<usize>,
     last_frac: f32,
     last_total_height: f32,
@@ -163,6 +164,7 @@ impl XFeedView {
         let popover_actions = Rc::new(RefCell::new(Vec::new()));
         let view_actions = Rc::new(RefCell::new(Vec::new()));
         let scroll_y = Rc::new(Cell::new(0.0f32));
+        let total_height_cell = Rc::new(Cell::new(0.0f32));
         let hit_slots = Rc::new(RefCell::new(Vec::new()));
         let row_offsets_snapshot = Rc::new(RefCell::new(Vec::new()));
         let row_heights_snapshot = Rc::new(RefCell::new(Vec::new()));
@@ -227,7 +229,11 @@ impl XFeedView {
         );
         ctx.set_focusable(list_stage, FocusPolicy::TabStop);
 
-        let rows_layer = mount_box_plain(ctx, list_stage, ls().column().width_percent(1.0));
+        let rows_layer = mount_box_plain(
+            ctx,
+            list_stage,
+            ls().width_percent(1.0).height_percent(1.0).relative(),
+        );
 
         let slot_pool = SlotPool::mount(ctx, rows_layer, lang, Rc::clone(&slot_actions));
 
@@ -324,23 +330,24 @@ impl XFeedView {
 
         let hover_card = AuthorHoverCard::mount(ctx, lang, Rc::clone(&popover_actions));
 
-        let va_stage_wheel = Rc::clone(&view_actions);
-        let sy_wheel = Rc::clone(&scroll_y);
-        let row_h_snap_wheel = Rc::clone(&row_heights_snapshot);
-        ctx.window
-            .on_event(list_stage, EventPhase::Capture, move |ev, _| {
+        for phase in [EventPhase::Capture, EventPhase::Target, EventPhase::Bubble] {
+            let va_stage_wheel = Rc::clone(&view_actions);
+            let sy_wheel = Rc::clone(&scroll_y);
+            let total_h_wheel = Rc::clone(&total_height_cell);
+            ctx.window.on_event(list_stage, phase, move |ev, _| {
                 if let RoutedEvent::Scroll { delta_y, .. } = ev.event
                     && delta_y.is_finite()
                     && delta_y.abs() > 0.01
                 {
-                    let total: f32 = row_h_snap_wheel.borrow().iter().sum();
+                    let total = total_h_wheel.get();
                     let max_s = (total - ev.current_rect.size.height.0).max(0.0);
-                    let next = (sy_wheel.get() + delta_y).clamp(0.0, max_s);
+                    let next = clamp_f32(sy_wheel.get() + delta_y, 0.0, max_s);
                     va_stage_wheel.borrow_mut().push(ViewAction::ScrollTo(next));
                     return Propagation::Stop;
                 }
                 Propagation::Continue
             });
+        }
 
         for phase in [EventPhase::Target, EventPhase::Bubble] {
             let pe_q = Rc::clone(&list_pointer_events);
@@ -436,6 +443,8 @@ impl XFeedView {
             view_popover: None,
             context_menu: None,
             scroll_y,
+            total_height_cell,
+            last_scroll_y: f32::NAN,
             last_range: 0..0,
             last_frac: 0.0,
             last_total_height: 0.0,
@@ -523,6 +532,10 @@ impl XFeedView {
 
     pub const fn last_frac(&self) -> f32 {
         self.last_frac
+    }
+
+    pub fn visible_range(&self) -> Range<usize> {
+        self.last_range.clone()
     }
 
     pub fn set_modal_open(&self, open: bool) {
@@ -773,8 +786,9 @@ impl XFeedView {
         let avail_w = stage_rect.size.width.0;
         let viewport_h = stage_rect.size.height.0;
         let total_h = engine.height_table.total_height;
+        self.total_height_cell.set(total_h);
         let max_scroll = (total_h - viewport_h).max(0.0);
-        let scroll_y = self.scroll_y.get().clamp(0.0, max_scroll);
+        let scroll_y = clamp_f32(self.scroll_y.get(), 0.0, max_scroll);
         self.scroll_y.set(scroll_y);
 
         let range = engine.height_table.visible_range(scroll_y, viewport_h, 2);
@@ -799,13 +813,69 @@ impl XFeedView {
             *self.row_heights_snapshot.borrow_mut() = engine.height_table.row_heights.clone();
 
             self.slot_pool.snapshot_prev_ids();
+
+            let mut row_to_slot: [Option<usize>; POOL_CAPACITY] = [None; POOL_CAPACITY];
+            let mut slot_taken: [bool; POOL_CAPACITY] = [false; POOL_CAPACITY];
+            let pool_len = self.slot_pool.slots().len().min(POOL_CAPACITY);
+
+            for (rel_idx, row_idx) in effective_range.clone().enumerate() {
+                let tid = engine.visible_rows[row_idx].tweet_id;
+                if let Some((slot_idx, _)) = self
+                    .slot_pool
+                    .slots()
+                    .iter()
+                    .take(pool_len)
+                    .enumerate()
+                    .find(|(s_idx, s)| !slot_taken[*s_idx] && s.bound_tweet_id() == Some(tid))
+                {
+                    row_to_slot[rel_idx] = Some(slot_idx);
+                    slot_taken[slot_idx] = true;
+                }
+            }
+
+            for (rel_idx, _) in effective_range.clone().enumerate() {
+                if row_to_slot[rel_idx].is_some() {
+                    continue;
+                }
+                if let Some((slot_idx, _)) = self
+                    .slot_pool
+                    .slots()
+                    .iter()
+                    .take(pool_len)
+                    .enumerate()
+                    .find(|(s_idx, s)| !slot_taken[*s_idx] && s.is_parked())
+                {
+                    row_to_slot[rel_idx] = Some(slot_idx);
+                    slot_taken[slot_idx] = true;
+                }
+            }
+
+            for (rel_idx, _) in effective_range.clone().enumerate() {
+                if row_to_slot[rel_idx].is_some() {
+                    continue;
+                }
+                if let Some(slot_idx) = slot_taken[..pool_len].iter().position(|&taken| !taken) {
+                    row_to_slot[rel_idx] = Some(slot_idx);
+                    slot_taken[slot_idx] = true;
+                }
+            }
+
+            for (slot_idx, &taken) in slot_taken.iter().enumerate().take(pool_len) {
+                if !taken {
+                    self.slot_pool.park_slot(slot_idx, window);
+                }
+            }
+
             let mut hit_slots = self.hit_slots.borrow_mut();
             hit_slots.clear();
 
-            for (slot_idx, row_idx) in effective_range.enumerate() {
+            for (rel_idx, row_idx) in effective_range.enumerate() {
+                let Some(slot_idx) = row_to_slot[rel_idx] else {
+                    continue;
+                };
                 let row = &engine.visible_rows[row_idx];
                 let Some(tweet) = engine.post(row.tweet_id) else {
-                    self.slot_pool.set_bound_id(slot_idx, None);
+                    self.slot_pool.park_slot(slot_idx, window);
                     continue;
                 };
                 self.slot_pool
@@ -817,7 +887,7 @@ impl XFeedView {
                     None
                 };
                 let quote_author = tweet.quote_user_id.map(|qid| engine.author(qid));
-                let is_vip = config.vip_accounts.contains(&tweet.primary_user_id);
+                let is_vip = filter.vip_accounts.contains(&tweet.primary_user_id);
                 let is_priority = row.match_info.is_priority();
                 let row_h = engine
                     .height_table
@@ -825,6 +895,13 @@ impl XFeedView {
                     .get(row_idx)
                     .copied()
                     .unwrap_or(68.0);
+                let top_y = engine
+                    .height_table
+                    .row_offsets
+                    .get(row_idx)
+                    .copied()
+                    .unwrap_or(0.0)
+                    - scroll_y;
 
                 hit_slots.push(HitSlotRef {
                     row_idx,
@@ -834,8 +911,10 @@ impl XFeedView {
                     quote_user_id: tweet.quote_user_id,
                 });
 
-                self.slot_pool.slots_mut()[slot_idx].bind(
+                self.slot_pool.bind_slot(
+                    slot_idx,
                     window,
+                    top_y,
                     SlotBindArgs {
                         tweet,
                         author: &author,
@@ -858,22 +937,44 @@ impl XFeedView {
                     },
                 );
             }
-            self.slot_pool.hide_from(window, vis_len);
 
             let now_s = window.clock_s();
             let reduce_motion = theme.config.reduce_motion || window.reduce_motion();
             let mut flash_actions = Vec::new();
-            let bound = self.slot_pool.bound_tweet_ids().to_vec();
-            let prev = self.slot_pool.prev_tweet_ids().to_vec();
-            flash.reconcile_slots(&bound, &prev, now_s, reduce_motion, &mut flash_actions);
+            let mut bound = [None; POOL_CAPACITY];
+            let mut prev = [None; POOL_CAPACITY];
+            let bound_src = self.slot_pool.bound_tweet_ids();
+            let prev_src = self.slot_pool.prev_tweet_ids();
+            bound[..pool_len].copy_from_slice(&bound_src[..pool_len]);
+            prev[..pool_len].copy_from_slice(&prev_src[..pool_len]);
+            flash.reconcile_slots(
+                &bound[..pool_len],
+                &prev[..pool_len],
+                now_s,
+                reduce_motion,
+                &mut flash_actions,
+            );
             self.slot_pool
                 .apply_flash_actions(window, &flash_actions, theme);
+        } else if !(self.last_scroll_y.is_finite() && (scroll_y - self.last_scroll_y).abs() <= 0.01)
+        {
+            let hit_slots = self.hit_slots.borrow();
+            for h in hit_slots.iter() {
+                let top_y = engine
+                    .height_table
+                    .row_offsets
+                    .get(h.row_idx)
+                    .copied()
+                    .unwrap_or(0.0)
+                    - scroll_y;
+                if let Some(slot) = self.slot_pool.slots_mut().get_mut(h.slot_idx) {
+                    slot.set_top_y(window, top_y);
+                }
+            }
         }
 
-        if (frac - self.last_frac).abs() > 0.01 || !same_window {
-            self.last_frac = frac;
-            window.set_motion_scalar(self.rows_layer, PropertyKind::TranslateY, -frac);
-        }
+        self.last_frac = frac;
+        self.last_scroll_y = scroll_y;
         self.scrollbar.sync(window, viewport_h, total_h, scroll_y);
     }
 
@@ -1036,7 +1137,8 @@ impl XFeedView {
                 let hit = self.hit_slot_at_y(position.y.0, stage_rect.origin.y.0)?;
                 let tweet = engine.post(hit.tweet_id)?;
                 let slot = &self.slot_pool.slots()[hit.slot_idx];
-                let child_pt = LogicalPoint::new(position.x, px(position.y.0 + self.last_frac));
+                let slot_ty = slot.translate_y();
+                let child_pt = LogicalPoint::new(position.x, px(position.y.0 - slot_ty));
                 let (displayed, _) = tweet.raw.displayed();
 
                 if let Some(url) = hit_test_text_link(
@@ -1071,17 +1173,14 @@ impl XFeedView {
 
                 for (m_idx, tile_node) in slot.media_tile_nodes().into_iter().enumerate() {
                     if m_idx < displayed.media.len()
-                        && rect_contains(adjusted_rect(window, tile_node, self.last_frac), position)
+                        && rect_contains(adjusted_rect(window, tile_node, slot_ty), position)
                     {
                         return Some(ViewAction::OpenMedia(hit.tweet_id, m_idx));
                     }
                 }
 
                 if displayed.quoted().is_some()
-                    && rect_contains(
-                        adjusted_rect(window, slot.quote_card(), self.last_frac),
-                        position,
-                    )
+                    && rect_contains(adjusted_rect(window, slot.quote_card(), slot_ty), position)
                 {
                     return Some(ViewAction::OpenQuote(hit.tweet_id));
                 }
@@ -1113,6 +1212,7 @@ impl XFeedView {
                         .then_some(ViewAction::HideHoverCard);
                 };
                 let slot = &self.slot_pool.slots()[hit.slot_idx];
+                let slot_ty = slot.translate_y();
                 let candidates = [
                     (slot.avatar_wrap(), Some(hit.author_user_id)),
                     (slot.author_hit_row(), Some(hit.author_user_id)),
@@ -1122,7 +1222,7 @@ impl XFeedView {
                 ];
                 for (node, maybe_uid) in candidates {
                     if let Some(uid) = maybe_uid {
-                        let rect = adjusted_rect(window, node, self.last_frac);
+                        let rect = adjusted_rect(window, node, slot_ty);
                         if rect_contains(rect, position) {
                             let anchor = LogicalPoint::new(
                                 px(rect.origin.x.0 + rect.size.width.0),
@@ -1199,9 +1299,9 @@ impl XFeedView {
     }
 }
 
-fn adjusted_rect(window: &Window, node: NodeId, frac: f32) -> LogicalRect {
+fn adjusted_rect(window: &Window, node: NodeId, slot_top_y: f32) -> LogicalRect {
     let mut r = window.node_screen_rect(node);
-    r.origin = LogicalPoint::new(r.origin.x, px(r.origin.y.0 - frac));
+    r.origin = LogicalPoint::new(r.origin.x, px(r.origin.y.0 + slot_top_y));
     r
 }
 

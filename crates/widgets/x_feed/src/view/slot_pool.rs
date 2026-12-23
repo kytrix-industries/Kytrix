@@ -4,6 +4,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+use ahash::AHashMap;
 use bytes::Bytes;
 use i18n::{locale::Locale, t};
 use smol_str::{SmolStr, format_smolstr};
@@ -37,7 +38,7 @@ use crate::{
     },
     flash::{FlashTier, XFeedSlotFlashAction},
     media::{MediaCache, MediaEntry},
-    translate::{TranslationCache, TranslationStatus, needs_translation},
+    translate::{TranslationCache, TranslationStatus},
     view::counters::{
         self, bg_vis, box_bg, col_g, ls, mount_box_plain, mount_ellipsis, mount_icon,
         mount_text_plain, row_c, set_pointer_transparent,
@@ -46,7 +47,67 @@ use crate::{
 
 pub const POOL_CAPACITY: usize = 32;
 pub const PRIORITY_ACCENT_WIDTH_PX: f32 = 3.0;
+const SLOT_BASE_STRIDE_PX: f32 = 640.0;
+const PARK_OFFSCREEN_Y: f32 = -10_000.0;
+const MAX_RICH_SPAN_CACHE: usize = 1_024;
 const PLACEHOLDER_RESOURCE_ID: ResourceId = ResourceId { 0: 0xFEFF_FFFE };
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct RichSpanCacheKey {
+    tweet_id: u64,
+    is_quote: bool,
+    highlight_sig: u64,
+    translation_rev: u32,
+    accent_rgba: [u8; 4],
+    warning_rgba: [u8; 4],
+}
+
+#[derive(Default)]
+pub struct RichSpanCache {
+    entries: AHashMap<RichSpanCacheKey, Arc<[TextSpan]>>,
+}
+
+impl RichSpanCache {
+    pub fn new() -> Self {
+        Self {
+            entries: AHashMap::with_capacity(128),
+        }
+    }
+
+    pub fn get_or_build(
+        &mut self,
+        tweet_id: u64,
+        is_quote: bool,
+        translation_rev: u32,
+        text: &str,
+        links: &[TweetTextLink],
+        filter: &CompiledFilter,
+        highlight_sig: u64,
+        theme: &Theme,
+    ) -> Vec<TextSpan> {
+        if links.is_empty() && filter.highlight_needles.is_empty() {
+            return Vec::new();
+        }
+        let p = theme.palette;
+        let key = RichSpanCacheKey {
+            tweet_id,
+            is_quote,
+            highlight_sig,
+            translation_rev,
+            accent_rgba: p.accent.to_srgb_u8(),
+            warning_rgba: p.warning.to_srgb_u8(),
+        };
+        if let Some(cached) = self.entries.get(&key) {
+            return cached.as_ref().to_vec();
+        }
+        let spans = build_rich_spans(text, links, filter, theme);
+        if self.entries.len() >= MAX_RICH_SPAN_CACHE {
+            self.entries.clear();
+        }
+        self.entries.insert(key, Arc::from(spans.as_slice()));
+        spans
+    }
+}
 
 fn transparent_placeholder_image() -> Arc<DecodedImage> {
     static PLACEHOLDER: OnceLock<Arc<DecodedImage>> = OnceLock::new();
@@ -85,7 +146,10 @@ enum MediaTileState {
 #[derive(Clone, Debug, PartialEq)]
 struct SlotRenderCache {
     bound_tweet_id: Option<u64>,
+    card_bound_tweet_id: Option<u64>,
+    wire_bound_tweet_id: Option<u64>,
     bound_row_height: f32,
+    layout_initialized: bool,
     layout_mode: FeedLayoutMode,
     media_display: MediaDisplayMode,
     time_display: TimeDisplayMode,
@@ -93,23 +157,32 @@ struct SlotRenderCache {
     is_priority: bool,
     is_vip: bool,
     repost_name: SmolStr,
-    display_name: SmolStr,
-    initials: SmolStr,
+    card_display_name: SmolStr,
+    wire_display_name: SmolStr,
+    card_initials: SmolStr,
+    wire_initials: SmolStr,
     verified: bool,
     protected: bool,
     handle: SmolStr,
-    time_text: SmolStr,
+    card_time_text: SmolStr,
+    wire_time_text: SmolStr,
     time_tooltip: SmolStr,
-    avatar_url: Option<SmolStr>,
-    avatar_ready: Option<ResourceId>,
-    body_text: SmolStr,
-    body_highlight_sig: u64,
+    card_avatar_url: Option<SmolStr>,
+    card_avatar_ready: Option<ResourceId>,
+    wire_avatar_url: Option<SmolStr>,
+    wire_avatar_ready: Option<ResourceId>,
+    card_body_text: SmolStr,
+    card_body_highlight_sig: u64,
+    wire_body_text: SmolStr,
+    wire_body_highlight_sig: u64,
     needs_translate_btn: bool,
     translation_sig: u64,
     media_urls: [Option<SmolStr>; 4],
     media_kinds: [Option<TweetMediaKind>; 4],
     media_states: [MediaTileState; 4],
     media_count: usize,
+    wire_media_count: usize,
+    wire_media_locale: Locale,
     quote_present: bool,
     quote_author: SmolStr,
     quote_handle: SmolStr,
@@ -118,14 +191,18 @@ struct SlotRenderCache {
     quote_avatar_ready: Option<ResourceId>,
     quote_text: SmolStr,
     quote_highlight_sig: u64,
-    locale: Locale,
+    card_locale: Locale,
+    wire_locale: Locale,
 }
 
 impl Default for SlotRenderCache {
     fn default() -> Self {
         Self {
             bound_tweet_id: None,
+            card_bound_tweet_id: None,
+            wire_bound_tweet_id: None,
             bound_row_height: 0.0,
+            layout_initialized: false,
             layout_mode: FeedLayoutMode::Card,
             media_display: MediaDisplayMode::Show,
             time_display: TimeDisplayMode::Relative,
@@ -133,23 +210,32 @@ impl Default for SlotRenderCache {
             is_priority: false,
             is_vip: false,
             repost_name: SmolStr::new_static(""),
-            display_name: SmolStr::new_static(""),
-            initials: SmolStr::new_static(""),
+            card_display_name: SmolStr::new_static(""),
+            wire_display_name: SmolStr::new_static(""),
+            card_initials: SmolStr::new_static(""),
+            wire_initials: SmolStr::new_static(""),
             verified: false,
             protected: false,
             handle: SmolStr::new_static(""),
-            time_text: SmolStr::new_static(""),
+            card_time_text: SmolStr::new_static(""),
+            wire_time_text: SmolStr::new_static(""),
             time_tooltip: SmolStr::new_static(""),
-            avatar_url: None,
-            avatar_ready: None,
-            body_text: SmolStr::new_static(""),
-            body_highlight_sig: 0,
+            card_avatar_url: None,
+            card_avatar_ready: None,
+            wire_avatar_url: None,
+            wire_avatar_ready: None,
+            card_body_text: SmolStr::new_static(""),
+            card_body_highlight_sig: 0,
+            wire_body_text: SmolStr::new_static(""),
+            wire_body_highlight_sig: 0,
             needs_translate_btn: false,
             translation_sig: 0,
             media_urls: [None, None, None, None],
             media_kinds: [None, None, None, None],
             media_states: [MediaTileState::Hidden; 4],
             media_count: 0,
+            wire_media_count: 0,
+            wire_media_locale: Locale::En,
             quote_present: false,
             quote_author: SmolStr::new_static(""),
             quote_handle: SmolStr::new_static(""),
@@ -158,7 +244,8 @@ impl Default for SlotRenderCache {
             quote_avatar_ready: None,
             quote_text: SmolStr::new_static(""),
             quote_highlight_sig: 0,
-            locale: Locale::En,
+            card_locale: Locale::En,
+            wire_locale: Locale::En,
         }
     }
 }
@@ -222,6 +309,10 @@ pub struct TweetSlotDom {
     wire_media_slot: NodeId,
     wire_media_badge: BadgeHandle,
     wire_time: NodeId,
+    base_y: f32,
+    parked: bool,
+    last_top_y: f32,
+    last_translate_y: f32,
     cache: SlotRenderCache,
 }
 
@@ -258,7 +349,20 @@ impl TweetSlotDom {
         let sp = ctx.theme.spacing;
         let rad = ctx.theme.radius;
 
-        let root = mount_box_plain(ctx, parent, ls().width_percent(1.0).display_none());
+        let base_y = (slot_index as f32) * SLOT_BASE_STRIDE_PX;
+        let root = ctx.mount_box(
+            parent,
+            ls().column()
+                .absolute()
+                .inset_xy(px(0.0), px(base_y))
+                .width_percent(1.0)
+                .height(px(68.0)),
+            VisualStyle::default().with_opacity(0.0),
+        );
+        let parked_translate = PARK_OFFSCREEN_Y - base_y;
+        ctx.window
+            .set_motion_scalar(root, PropertyKind::TranslateY, parked_translate);
+        ctx.window.set_pointer_transparent(root, true);
         let flash_bg = ctx.mount_box(
             root,
             ls().absolute().inset_all(px(0.0)),
@@ -753,6 +857,10 @@ impl TweetSlotDom {
             wire_media_slot,
             wire_media_badge,
             wire_time,
+            base_y,
+            parked: true,
+            last_top_y: PARK_OFFSCREEN_Y,
+            last_translate_y: parked_translate,
             cache: SlotRenderCache::default(),
         }
     }
@@ -827,17 +935,53 @@ impl TweetSlotDom {
         self.cache.bound_tweet_id
     }
 
-    pub fn hide(&mut self, window: &mut Window) {
-        if self.cache.bound_tweet_id.is_some() {
-            self.cache.bound_tweet_id = None;
-            self.cache.bound_row_height = 0.0;
-            let _ = window.set_layout_style(self.root, ls().width_percent(1.0).display_none());
-            window.cancel_node_animations(self.flash_bg);
-            window.clear_motion_property(self.flash_bg, PropertyKind::Fill);
+    pub const fn top_y(&self) -> f32 {
+        self.last_top_y
+    }
+
+    pub const fn translate_y(&self) -> f32 {
+        self.last_translate_y
+    }
+
+    pub const fn is_parked(&self) -> bool {
+        self.parked
+    }
+
+    pub fn set_top_y(&mut self, window: &mut Window, top_y: f32) {
+        if (self.last_top_y - top_y).abs() > 0.05 {
+            self.last_top_y = top_y;
+            let ty = top_y - self.base_y;
+            self.last_translate_y = ty;
+            window.set_motion_scalar(self.root, PropertyKind::TranslateY, ty);
         }
     }
 
-    pub fn bind(&mut self, window: &mut Window, args: SlotBindArgs<'_>) {
+    pub fn park(&mut self, window: &mut Window) {
+        if self.parked {
+            return;
+        }
+        self.parked = true;
+        self.cache.bound_tweet_id = None;
+        self.last_top_y = PARK_OFFSCREEN_Y;
+        let ty = PARK_OFFSCREEN_Y - self.base_y;
+        self.last_translate_y = ty;
+        window.set_motion_scalar(self.root, PropertyKind::TranslateY, ty);
+        let _ = window.set_visual_style(self.root, VisualStyle::default().with_opacity(0.0));
+        window.set_pointer_transparent(self.root, true);
+        window.cancel_node_animations(self.flash_bg);
+        window.clear_motion_property(self.flash_bg, PropertyKind::Fill);
+    }
+
+    pub fn hide(&mut self, window: &mut Window) {
+        self.park(window);
+    }
+
+    pub fn bind(
+        &mut self,
+        window: &mut Window,
+        args: SlotBindArgs<'_>,
+        span_cache: &mut RichSpanCache,
+    ) {
         let SlotBindArgs {
             tweet,
             author,
@@ -865,22 +1009,34 @@ impl TweetSlotDom {
         let (displayed, reposted) = tweet.raw.displayed();
         let target_lang = translations.current_target_lang();
         let translation_entry = translations.peek_current(tweet.primary_post_id);
-        let narrow_avatar = avail_width > 0.0 && avail_width < NARROW_CARD_BREAKPOINT_PX;
+        let translation_rev = translation_entry.map_or(0, |e| e.revision);
+
+        if self.parked {
+            self.parked = false;
+            let _ = window.set_visual_style(self.root, VisualStyle::default().with_opacity(1.0));
+            window.set_pointer_transparent(self.root, false);
+        }
 
         let tweet_changed = self.cache.bound_tweet_id != Some(tweet.outer_post_id);
         let height_changed = (self.cache.bound_row_height - row_height).abs() > 0.25;
-        let layout_changed = tweet_changed || self.cache.layout_mode != layout_mode;
+        let layout_changed =
+            !self.cache.layout_initialized || self.cache.layout_mode != layout_mode;
 
-        if tweet_changed || height_changed {
+        if height_changed {
             let _ = window.set_layout_style(
                 self.root,
-                ls().column().width_percent(1.0).height(px(row_height)),
+                ls().column()
+                    .absolute()
+                    .inset_xy(px(0.0), px(self.base_y))
+                    .width_percent(1.0)
+                    .height(px(row_height)),
             );
             self.cache.bound_row_height = row_height;
         }
         self.cache.bound_tweet_id = Some(tweet.outer_post_id);
 
         if layout_changed {
+            self.cache.layout_initialized = true;
             self.cache.layout_mode = layout_mode;
             match layout_mode {
                 FeedLayoutMode::Card => {
@@ -929,215 +1085,308 @@ impl TweetSlotDom {
             );
         }
 
-        if tweet_changed || self.cache.narrow_avatar != narrow_avatar {
-            self.cache.narrow_avatar = narrow_avatar;
-            let sz = if narrow_avatar {
-                COMPACT_AVATAR_SIZE_PX
-            } else {
-                AVATAR_SIZE_PX
-            };
-            let _ = window.set_layout_style(
-                self.avatar_wrap,
-                ls().size(px(sz), px(sz))
-                    .flex_shrink(0.0)
-                    .align_center()
-                    .justify_center()
-                    .overflow_hidden(),
-            );
-        }
-
-        let mut content_updated = tweet_changed;
-
-        let repost_name = if reposted {
-            reposter.map(author_label).unwrap_or("")
-        } else {
-            ""
-        };
-        if tweet_changed
-            || self.cache.repost_name.as_str() != repost_name
-            || self.cache.locale != locale
-        {
-            self.cache.repost_name = repost_name.into();
-            if reposted {
-                let txt = t!(
-                    lang.translate(),
-                    "widget.x_feed.reposted",
-                    name = repost_name
-                );
-                let _ = window.set_layout_style(
-                    self.repost_row,
-                    row_c(sp.xs.0).width_percent(1.0).padding(LogicalEdges::new(
-                        px(44.0),
-                        px(0.0),
-                        px(0.0),
-                        px(0.0),
-                    )),
-                );
-                let _ = window.set_text(self.repost_text, txt);
-            } else {
-                let _ = window.set_layout_style(self.repost_row, ls().display_none());
-            }
-            content_updated = true;
-        }
-
+        let mut content_updated = tweet_changed || layout_changed;
         let dname = SmolStr::from(author_label(author));
-        let initials = author_initials(dname.as_str());
-        if tweet_changed || self.cache.display_name != dname {
-            self.cache.display_name = dname.clone();
-            self.cache.initials = initials.clone();
-            let _ = window.set_text(self.display_name, dname.clone());
-            let _ = window.set_text(self.wire_author, dname);
-            let _ = window.set_text(self.avatar_initials, initials.clone());
-            let _ = window.set_text(self.wire_avatar_initials, initials);
-            content_updated = true;
-        }
-
-        if tweet_changed || self.cache.verified != author.verified {
-            self.cache.verified = author.verified;
-            let lay = if author.verified {
-                ls().flex_shrink(0.0)
-            } else {
-                ls().flex_shrink(0.0).display_none()
-            };
-            let _ = window.set_layout_style(self.verified_slot, lay);
-        }
-
-        if tweet_changed || self.cache.protected != author.protected {
-            self.cache.protected = author.protected;
-            let lay = if author.protected {
-                ls().flex_shrink(0.0)
-            } else {
-                ls().flex_shrink(0.0).display_none()
-            };
-            let _ = window.set_layout_style(self.protected_slot, lay);
-        }
-
-        if tweet_changed || self.cache.is_vip != is_vip || self.cache.locale != locale {
-            self.cache.is_vip = is_vip;
-            let vip_lay = if is_vip {
-                ls().flex_shrink(0.0)
-            } else {
-                ls().flex_shrink(0.0).display_none()
-            };
-            let _ = window.set_layout_style(self.vip_badge_slot, vip_lay);
-            let _ = self.star_btn.set_active(window, is_vip, theme);
-            let tip = if is_vip {
-                lang.text("widget.x_feed.ctx_unmark_vip")
-            } else {
-                lang.text("widget.x_feed.ctx_mark_vip")
-            };
-            window.set_tooltip(self.star_btn.root(), Some(tip.clone()));
-            window.set_a11y_label(self.star_btn.root(), tip);
-        }
-
-        let handle_txt = format_smolstr!("@{}", author.username);
-        if tweet_changed || self.cache.handle != handle_txt {
-            self.cache.handle = handle_txt.clone();
-            let _ = window.set_text(self.handle_node, handle_txt);
-        }
-
-        let (time_txt, time_tip) =
-            format_post_time(displayed.timestamp, now_ms, time_display, zone, lang);
-        if tweet_changed
-            || self.cache.time_display != time_display
-            || self.cache.locale != locale
-            || self.cache.time_tooltip != time_tip
-        {
-            self.cache.time_display = time_display;
-            self.cache.time_tooltip = time_tip.clone();
-            window.set_tooltip(self.time_node, Some(time_tip));
-        }
-        if tweet_changed || self.cache.time_text != time_txt {
-            self.cache.time_text = time_txt.clone();
-            let _ = window.set_text(self.time_node, time_txt.clone());
-            let _ = window.set_text(self.wire_time, time_txt);
-        }
-
         let avatar_url = (!author.avatar_url.is_empty()).then(|| author.avatar_url.clone());
-        self.sync_avatar_image(window, avatar_url, media_cache, rad.pill);
-
         let highlight_sig = filter_highlight_signature(filter);
         let body_str = displayed.text.text.as_str();
-        if tweet_changed
-            || self.cache.body_text != displayed.text.text
-            || self.cache.body_highlight_sig != highlight_sig
-        {
-            self.cache.body_text = displayed.text.text.clone();
-            self.cache.body_highlight_sig = highlight_sig;
-            if body_str.is_empty() {
-                let _ =
-                    window.set_layout_style(self.body_node, ls().width_percent(1.0).display_none());
-                let _ = window.set_layout_style(
-                    self.wire_body,
-                    ls().flex_grow(1.0).min_width(px(0.0)).display_none(),
+
+        match layout_mode {
+            FeedLayoutMode::Card => {
+                let card_dirty = self.cache.card_bound_tweet_id != Some(tweet.outer_post_id);
+                let narrow_avatar = avail_width > 0.0 && avail_width < NARROW_CARD_BREAKPOINT_PX;
+                if card_dirty || self.cache.narrow_avatar != narrow_avatar {
+                    self.cache.narrow_avatar = narrow_avatar;
+                    let sz = if narrow_avatar {
+                        COMPACT_AVATAR_SIZE_PX
+                    } else {
+                        AVATAR_SIZE_PX
+                    };
+                    let _ = window.set_layout_style(
+                        self.avatar_wrap,
+                        ls().size(px(sz), px(sz))
+                            .flex_shrink(0.0)
+                            .align_center()
+                            .justify_center()
+                            .overflow_hidden(),
+                    );
+                }
+
+                let repost_name = if reposted {
+                    reposter.map(author_label).unwrap_or("")
+                } else {
+                    ""
+                };
+                if card_dirty
+                    || self.cache.repost_name.as_str() != repost_name
+                    || self.cache.card_locale != locale
+                {
+                    self.cache.repost_name = repost_name.into();
+                    if reposted {
+                        let txt = t!(
+                            lang.translate(),
+                            "widget.x_feed.reposted",
+                            name = repost_name
+                        );
+                        let _ = window.set_layout_style(
+                            self.repost_row,
+                            row_c(sp.xs.0).width_percent(1.0).padding(LogicalEdges::new(
+                                px(44.0),
+                                px(0.0),
+                                px(0.0),
+                                px(0.0),
+                            )),
+                        );
+                        let _ = window.set_text(self.repost_text, txt);
+                    } else {
+                        let _ = window.set_layout_style(self.repost_row, ls().display_none());
+                    }
+                    content_updated = true;
+                }
+
+                if card_dirty || self.cache.card_display_name != dname {
+                    let initials = author_initials(dname.as_str());
+                    self.cache.card_display_name = dname.clone();
+                    self.cache.card_initials = initials.clone();
+                    let _ = window.set_text(self.display_name, dname);
+                    let _ = window.set_text(self.avatar_initials, initials);
+                    content_updated = true;
+                }
+
+                if card_dirty || self.cache.verified != author.verified {
+                    self.cache.verified = author.verified;
+                    let lay = if author.verified {
+                        ls().flex_shrink(0.0)
+                    } else {
+                        ls().flex_shrink(0.0).display_none()
+                    };
+                    let _ = window.set_layout_style(self.verified_slot, lay);
+                }
+
+                if card_dirty || self.cache.protected != author.protected {
+                    self.cache.protected = author.protected;
+                    let lay = if author.protected {
+                        ls().flex_shrink(0.0)
+                    } else {
+                        ls().flex_shrink(0.0).display_none()
+                    };
+                    let _ = window.set_layout_style(self.protected_slot, lay);
+                }
+
+                if card_dirty || self.cache.is_vip != is_vip || self.cache.card_locale != locale {
+                    self.cache.is_vip = is_vip;
+                    let vip_lay = if is_vip {
+                        ls().flex_shrink(0.0)
+                    } else {
+                        ls().flex_shrink(0.0).display_none()
+                    };
+                    let _ = window.set_layout_style(self.vip_badge_slot, vip_lay);
+                    let _ = self.star_btn.set_active(window, is_vip, theme);
+                    let tip = if is_vip {
+                        lang.text("widget.x_feed.ctx_unmark_vip")
+                    } else {
+                        lang.text("widget.x_feed.ctx_mark_vip")
+                    };
+                    window.set_tooltip(self.star_btn.root(), Some(tip.clone()));
+                    window.set_a11y_label(self.star_btn.root(), tip);
+                }
+
+                let handle_txt = format_smolstr!("@{}", author.username);
+                if card_dirty || self.cache.handle != handle_txt {
+                    self.cache.handle = handle_txt.clone();
+                    let _ = window.set_text(self.handle_node, handle_txt);
+                }
+
+                let (time_txt, time_tip) =
+                    format_post_time(displayed.timestamp, now_ms, time_display, zone, lang);
+                if card_dirty
+                    || self.cache.time_display != time_display
+                    || self.cache.card_locale != locale
+                    || self.cache.time_tooltip != time_tip
+                {
+                    self.cache.time_display = time_display;
+                    self.cache.time_tooltip = time_tip.clone();
+                    window.set_tooltip(self.time_node, Some(time_tip));
+                }
+                if card_dirty || self.cache.card_time_text != time_txt {
+                    self.cache.card_time_text = time_txt.clone();
+                    let _ = window.set_text(self.time_node, time_txt);
+                }
+
+                self.sync_card_avatar_image(window, avatar_url, media_cache, rad.pill);
+
+                if card_dirty
+                    || self.cache.card_body_text != displayed.text.text
+                    || self.cache.card_body_highlight_sig != highlight_sig
+                {
+                    self.cache.card_body_text = displayed.text.text.clone();
+                    self.cache.card_body_highlight_sig = highlight_sig;
+                    if body_str.is_empty() {
+                        let _ = window.set_layout_style(
+                            self.body_node,
+                            ls().width_percent(1.0).display_none(),
+                        );
+                    } else {
+                        let _ = window.set_layout_style(self.body_node, ls().width_percent(1.0));
+                        let spans = span_cache.get_or_build(
+                            tweet.primary_post_id,
+                            false,
+                            translation_rev,
+                            body_str,
+                            &displayed.text.links,
+                            filter,
+                            highlight_sig,
+                            theme,
+                        );
+                        let mut body_style = theme.text_style(TextRole::Body, p.text_primary);
+                        body_style.wrap = TextWrap::Word;
+                        let mut content =
+                            TextContent::styled(displayed.text.text.clone(), body_style);
+                        content.spans = spans;
+                        window.set_text_content(self.body_node, content);
+                    }
+                    content_updated = true;
+                }
+
+                let show_tr_btn = tweet.needs_translation_for(target_lang);
+                if card_dirty || self.cache.needs_translate_btn != show_tr_btn {
+                    self.cache.needs_translate_btn = show_tr_btn;
+                    let lay = if show_tr_btn {
+                        ls().flex_shrink(0.0)
+                    } else {
+                        ls().flex_shrink(0.0).display_none()
+                    };
+                    let _ = window.set_layout_style(self.translate_btn_slot, lay);
+                }
+
+                let trans_sig = translation_signature(translation_entry);
+                if card_dirty
+                    || self.cache.translation_sig != trans_sig
+                    || self.cache.card_locale != locale
+                {
+                    self.cache.translation_sig = trans_sig;
+                    self.sync_translation(window, translation_entry, lang, theme);
+                    content_updated = true;
+                }
+
+                self.sync_card_media(
+                    window,
+                    &displayed.media,
+                    (media_display, card_dirty),
+                    media_cache,
+                    lang,
+                    theme,
                 );
-                let _ = window.set_text(self.wire_body, "");
-            } else {
-                let _ = window.set_layout_style(self.body_node, ls().width_percent(1.0));
-                let _ =
-                    window.set_layout_style(self.wire_body, ls().flex_grow(1.0).min_width(px(0.0)));
-                let spans = build_rich_spans(body_str, &displayed.text.links, filter, theme);
-                let mut body_style = theme.text_style(TextRole::Body, p.text_primary);
-                body_style.wrap = TextWrap::Word;
-                let mut content = TextContent::styled(displayed.text.text.clone(), body_style);
-                content.spans = spans;
-                window.set_text_content(self.body_node, content);
 
-                let mut wire_style = theme.text_style(TextRole::Body, p.text_primary);
-                wire_style.wrap = TextWrap::Word;
-                wire_style.max_lines = Some(2);
-                wire_style.overflow = TextOverflow::Ellipsis;
-                let mut wire_content = TextContent::styled(displayed.text.text.clone(), wire_style);
-                wire_content.spans =
-                    build_rich_spans(body_str, &displayed.text.links, filter, theme);
-                window.set_text_content(self.wire_body, wire_content);
+                self.sync_quote(
+                    window,
+                    (
+                        displayed.quoted().map(Arc::as_ref),
+                        quote_author,
+                        card_dirty,
+                    ),
+                    filter,
+                    media_cache,
+                    theme,
+                    translation_rev,
+                    span_cache,
+                );
+
+                self.cache.card_bound_tweet_id = Some(tweet.outer_post_id);
+                self.cache.card_locale = locale;
             }
-            content_updated = true;
+            FeedLayoutMode::CompactWire => {
+                let wire_dirty = self.cache.wire_bound_tweet_id != Some(tweet.outer_post_id);
+
+                if wire_dirty || self.cache.wire_display_name != dname {
+                    let initials = author_initials(dname.as_str());
+                    self.cache.wire_display_name = dname.clone();
+                    self.cache.wire_initials = initials.clone();
+                    let _ = window.set_text(self.wire_author, dname);
+                    let _ = window.set_text(self.wire_avatar_initials, initials);
+                    content_updated = true;
+                }
+
+                let time_txt = match time_display {
+                    TimeDisplayMode::Relative => {
+                        format_relative_time(displayed.timestamp, now_ms, zone, lang.translate())
+                    }
+                    TimeDisplayMode::Absolute => format_absolute_time(displayed.timestamp, zone),
+                };
+                self.cache.time_display = time_display;
+                if wire_dirty || self.cache.wire_time_text != time_txt {
+                    self.cache.wire_time_text = time_txt.clone();
+                    let _ = window.set_text(self.wire_time, time_txt);
+                }
+
+                self.sync_wire_avatar_image(window, avatar_url, media_cache, rad.pill);
+
+                if wire_dirty
+                    || self.cache.wire_body_text != displayed.text.text
+                    || self.cache.wire_body_highlight_sig != highlight_sig
+                {
+                    self.cache.wire_body_text = displayed.text.text.clone();
+                    self.cache.wire_body_highlight_sig = highlight_sig;
+                    if body_str.is_empty() {
+                        let _ = window.set_layout_style(
+                            self.wire_body,
+                            ls().flex_grow(1.0).min_width(px(0.0)).display_none(),
+                        );
+                        let _ = window.set_text(self.wire_body, "");
+                    } else {
+                        let _ = window.set_layout_style(
+                            self.wire_body,
+                            ls().flex_grow(1.0).min_width(px(0.0)),
+                        );
+                        let spans = span_cache.get_or_build(
+                            tweet.primary_post_id,
+                            false,
+                            translation_rev,
+                            body_str,
+                            &displayed.text.links,
+                            filter,
+                            highlight_sig,
+                            theme,
+                        );
+                        let mut wire_style = theme.text_style(TextRole::Body, p.text_primary);
+                        wire_style.wrap = TextWrap::Word;
+                        wire_style.max_lines = Some(2);
+                        wire_style.overflow = TextOverflow::Ellipsis;
+                        let mut wire_content =
+                            TextContent::styled(displayed.text.text.clone(), wire_style);
+                        wire_content.spans = spans;
+                        window.set_text_content(self.wire_body, wire_content);
+                    }
+                    content_updated = true;
+                }
+
+                let media_count = displayed.media.len().min(4);
+                if wire_dirty
+                    || self.cache.wire_media_count != media_count
+                    || self.cache.wire_media_locale != locale
+                {
+                    self.cache.wire_media_count = media_count;
+                    self.cache.wire_media_locale = locale;
+                    if media_count == 0 {
+                        let _ = window.set_layout_style(self.wire_media_slot, ls().display_none());
+                    } else {
+                        let badge_txt = collapsed_media_label(&displayed.media, lang);
+                        let _ =
+                            window.set_layout_style(self.wire_media_slot, ls().flex_shrink(0.0));
+                        self.wire_media_badge.set_content(
+                            window,
+                            badge_txt,
+                            BadgeTone::Neutral,
+                            theme,
+                        );
+                    }
+                }
+
+                self.cache.wire_bound_tweet_id = Some(tweet.outer_post_id);
+                self.cache.wire_locale = locale;
+            }
         }
 
-        let show_tr_btn = needs_translation(body_str, target_lang)
-            || displayed
-                .quoted()
-                .is_some_and(|q| needs_translation(q.text.text.as_str(), target_lang));
-        if tweet_changed || self.cache.needs_translate_btn != show_tr_btn {
-            self.cache.needs_translate_btn = show_tr_btn;
-            let lay = if show_tr_btn {
-                ls().flex_shrink(0.0)
-            } else {
-                ls().flex_shrink(0.0).display_none()
-            };
-            let _ = window.set_layout_style(self.translate_btn_slot, lay);
-        }
-
-        let trans_sig = translation_signature(translation_entry);
-        if tweet_changed || self.cache.translation_sig != trans_sig || self.cache.locale != locale {
-            self.cache.translation_sig = trans_sig;
-            self.sync_translation(window, translation_entry, lang, theme);
-            content_updated = true;
-        }
-
-        self.sync_media(
-            window,
-            &displayed.media,
-            (media_display, tweet_changed),
-            media_cache,
-            lang,
-            theme,
-        );
-
-        self.sync_quote(
-            window,
-            (
-                displayed.quoted().map(Arc::as_ref),
-                quote_author,
-                tweet_changed,
-            ),
-            filter,
-            media_cache,
-            theme,
-        );
-
-        self.cache.locale = locale;
         if content_updated {
             counters::bump_slot_content_update();
         }
@@ -1151,26 +1400,30 @@ impl TweetSlotDom {
         zone: UtcOffset,
         lang: &LanguageState,
     ) -> bool {
-        if self.cache.bound_tweet_id != Some(tweet.outer_post_id) {
+        if self.parked || self.cache.bound_tweet_id != Some(tweet.outer_post_id) {
             return false;
         }
         if self.cache.time_display != TimeDisplayMode::Relative {
             return false;
         }
         let (displayed, _) = tweet.raw.displayed();
-        let (next_txt, _) = format_post_time(
-            displayed.timestamp,
-            now_ms,
-            TimeDisplayMode::Relative,
-            zone,
-            lang,
-        );
-        if next_txt == self.cache.time_text {
-            return false;
+        let next_txt = format_relative_time(displayed.timestamp, now_ms, zone, lang.translate());
+        match self.cache.layout_mode {
+            FeedLayoutMode::Card => {
+                if next_txt == self.cache.card_time_text {
+                    return false;
+                }
+                self.cache.card_time_text = next_txt.clone();
+                let _ = window.set_text_paint_only(self.time_node, next_txt);
+            }
+            FeedLayoutMode::CompactWire => {
+                if next_txt == self.cache.wire_time_text {
+                    return false;
+                }
+                self.cache.wire_time_text = next_txt.clone();
+                let _ = window.set_text_paint_only(self.wire_time, next_txt);
+            }
         }
-        self.cache.time_text = next_txt.clone();
-        let _ = window.set_text_paint_only(self.time_node, next_txt.clone());
-        let _ = window.set_text_paint_only(self.wire_time, next_txt);
         counters::bump_relative_time_paint_update();
         true
     }
@@ -1182,97 +1435,117 @@ impl TweetSlotDom {
         entry: &MediaEntry,
         theme: &Theme,
     ) -> bool {
-        if self.cache.bound_tweet_id.is_none() {
+        if self.parked || self.cache.bound_tweet_id.is_none() {
             return false;
         }
         let mut swapped = false;
-        if self.cache.avatar_url.as_deref() == Some(url)
-            && let MediaEntry::Ready { resource_id, image } = entry
-            && self.cache.avatar_ready != Some(*resource_id)
-        {
-            self.cache.avatar_ready = Some(*resource_id);
-            let content =
-                ImageContent::new(*resource_id, Arc::clone(image)).with_fit(ImageFit::Cover);
-            window.set_image(self.avatar_img, content.clone());
-            let _ = window.set_visual_style(
-                self.avatar_img,
-                VisualStyle::default()
-                    .with_radius(theme.radius.pill)
-                    .with_opacity(1.0),
-            );
-            window.set_image(self.wire_avatar_img, content);
-            let _ = window.set_visual_style(
-                self.wire_avatar_img,
-                VisualStyle::default()
-                    .with_radius(theme.radius.pill)
-                    .with_opacity(1.0),
-            );
-            counters::bump_media_swap();
-            swapped = true;
-        }
-        if self.cache.quote_avatar_url.as_deref() == Some(url)
-            && let MediaEntry::Ready { resource_id, image } = entry
-            && self.cache.quote_avatar_ready != Some(*resource_id)
-        {
-            self.cache.quote_avatar_ready = Some(*resource_id);
-            let content =
-                ImageContent::new(*resource_id, Arc::clone(image)).with_fit(ImageFit::Cover);
-            window.set_image(self.quote_avatar_img, content);
-            let _ = window.set_visual_style(
-                self.quote_avatar_img,
-                VisualStyle::default()
-                    .with_radius(theme.radius.pill)
-                    .with_opacity(1.0),
-            );
-            counters::bump_media_swap();
-            swapped = true;
-        }
-        for idx in 0..4 {
-            if self.cache.media_urls[idx].as_deref() == Some(url) {
-                let tile = &self.media_tiles[idx];
-                match entry {
-                    MediaEntry::Ready { resource_id, image } => {
-                        if self.cache.media_states[idx] != MediaTileState::Ready(*resource_id) {
-                            let prev = self.cache.media_states[idx];
-                            self.cache.media_states[idx] = MediaTileState::Ready(*resource_id);
-                            let content = ImageContent::new(*resource_id, Arc::clone(image))
-                                .with_fit(ImageFit::Cover);
-                            window.set_image(tile.image_node, content);
-                            let _ = window.set_visual_style(
-                                tile.image_node,
-                                VisualStyle::default()
-                                    .with_radius(theme.radius.base)
-                                    .with_opacity(1.0),
-                            );
-                            if prev == MediaTileState::Failed {
-                                let _ =
-                                    window.set_layout_style(tile.retry_slot, ls().display_none());
+        match self.cache.layout_mode {
+            FeedLayoutMode::Card => {
+                if self.cache.card_avatar_url.as_deref() == Some(url)
+                    && let MediaEntry::Ready { resource_id, image } = entry
+                    && self.cache.card_avatar_ready != Some(*resource_id)
+                {
+                    self.cache.card_avatar_ready = Some(*resource_id);
+                    let content = ImageContent::new(*resource_id, Arc::clone(image))
+                        .with_fit(ImageFit::Cover);
+                    window.set_image(self.avatar_img, content);
+                    let _ = window.set_visual_style(
+                        self.avatar_img,
+                        VisualStyle::default()
+                            .with_radius(theme.radius.pill)
+                            .with_opacity(1.0),
+                    );
+                    counters::bump_media_swap();
+                    swapped = true;
+                }
+                if self.cache.quote_avatar_url.as_deref() == Some(url)
+                    && let MediaEntry::Ready { resource_id, image } = entry
+                    && self.cache.quote_avatar_ready != Some(*resource_id)
+                {
+                    self.cache.quote_avatar_ready = Some(*resource_id);
+                    let content = ImageContent::new(*resource_id, Arc::clone(image))
+                        .with_fit(ImageFit::Cover);
+                    window.set_image(self.quote_avatar_img, content);
+                    let _ = window.set_visual_style(
+                        self.quote_avatar_img,
+                        VisualStyle::default()
+                            .with_radius(theme.radius.pill)
+                            .with_opacity(1.0),
+                    );
+                    counters::bump_media_swap();
+                    swapped = true;
+                }
+                for idx in 0..4 {
+                    if self.cache.media_urls[idx].as_deref() == Some(url) {
+                        let tile = &self.media_tiles[idx];
+                        match entry {
+                            MediaEntry::Ready { resource_id, image } => {
+                                if self.cache.media_states[idx]
+                                    != MediaTileState::Ready(*resource_id)
+                                {
+                                    let prev = self.cache.media_states[idx];
+                                    self.cache.media_states[idx] =
+                                        MediaTileState::Ready(*resource_id);
+                                    let content =
+                                        ImageContent::new(*resource_id, Arc::clone(image))
+                                            .with_fit(ImageFit::Cover);
+                                    window.set_image(tile.image_node, content);
+                                    let _ = window.set_visual_style(
+                                        tile.image_node,
+                                        VisualStyle::default()
+                                            .with_radius(theme.radius.base)
+                                            .with_opacity(1.0),
+                                    );
+                                    if prev == MediaTileState::Failed {
+                                        let _ = window
+                                            .set_layout_style(tile.retry_slot, ls().display_none());
+                                    }
+                                    counters::bump_media_swap();
+                                    swapped = true;
+                                }
                             }
-                            counters::bump_media_swap();
-                            swapped = true;
+                            MediaEntry::Failed => {
+                                if self.cache.media_states[idx] != MediaTileState::Failed {
+                                    self.cache.media_states[idx] = MediaTileState::Failed;
+                                    let _ = window.set_layout_style(
+                                        tile.retry_slot,
+                                        ls().width_percent(1.0)
+                                            .height_percent(1.0)
+                                            .align_center()
+                                            .justify_center(),
+                                    );
+                                    swapped = true;
+                                }
+                            }
+                            MediaEntry::Loading => {}
                         }
                     }
-                    MediaEntry::Failed => {
-                        if self.cache.media_states[idx] != MediaTileState::Failed {
-                            self.cache.media_states[idx] = MediaTileState::Failed;
-                            let _ = window.set_layout_style(
-                                tile.retry_slot,
-                                ls().width_percent(1.0)
-                                    .height_percent(1.0)
-                                    .align_center()
-                                    .justify_center(),
-                            );
-                            swapped = true;
-                        }
-                    }
-                    MediaEntry::Loading => {}
+                }
+            }
+            FeedLayoutMode::CompactWire => {
+                if self.cache.wire_avatar_url.as_deref() == Some(url)
+                    && let MediaEntry::Ready { resource_id, image } = entry
+                    && self.cache.wire_avatar_ready != Some(*resource_id)
+                {
+                    self.cache.wire_avatar_ready = Some(*resource_id);
+                    let content = ImageContent::new(*resource_id, Arc::clone(image))
+                        .with_fit(ImageFit::Cover);
+                    window.set_image(self.wire_avatar_img, content);
+                    let _ = window.set_visual_style(
+                        self.wire_avatar_img,
+                        VisualStyle::default()
+                            .with_radius(theme.radius.pill)
+                            .with_opacity(1.0),
+                    );
+                    counters::bump_media_swap();
+                    swapped = true;
                 }
             }
         }
         swapped
     }
 
-    fn sync_avatar_image(
+    fn sync_card_avatar_image(
         &mut self,
         window: &mut Window,
         avatar_url: Option<SmolStr>,
@@ -1287,20 +1560,54 @@ impl TweetSlotDom {
             _ => None,
         };
         let next_rid = ready.as_ref().map(|(rid, _)| *rid);
-        if self.cache.avatar_url == avatar_url && self.cache.avatar_ready == next_rid {
+        if self.cache.card_avatar_url == avatar_url && self.cache.card_avatar_ready == next_rid {
             return;
         }
-        self.cache.avatar_url = avatar_url;
-        self.cache.avatar_ready = next_rid;
+        self.cache.card_avatar_url = avatar_url;
+        self.cache.card_avatar_ready = next_rid;
         if let Some((rid, img)) = ready {
             let content = ImageContent::new(rid, img).with_fit(ImageFit::Cover);
-            window.set_image(self.avatar_img, content.clone());
+            window.set_image(self.avatar_img, content);
             let _ = window.set_visual_style(
                 self.avatar_img,
                 VisualStyle::default()
                     .with_radius(pill_radius)
                     .with_opacity(1.0),
             );
+        } else {
+            let ph = placeholder_content(ImageFit::Cover);
+            window.set_image(self.avatar_img, ph);
+            let _ = window.set_visual_style(
+                self.avatar_img,
+                VisualStyle::default()
+                    .with_radius(pill_radius)
+                    .with_opacity(0.0),
+            );
+        }
+    }
+
+    fn sync_wire_avatar_image(
+        &mut self,
+        window: &mut Window,
+        avatar_url: Option<SmolStr>,
+        media_cache: &MediaCache,
+        pill_radius: LogicalPx,
+    ) {
+        let entry = avatar_url.as_deref().and_then(|u| media_cache.get(u));
+        let ready = match entry {
+            Some(MediaEntry::Ready { resource_id, image }) => {
+                Some((*resource_id, Arc::clone(image)))
+            }
+            _ => None,
+        };
+        let next_rid = ready.as_ref().map(|(rid, _)| *rid);
+        if self.cache.wire_avatar_url == avatar_url && self.cache.wire_avatar_ready == next_rid {
+            return;
+        }
+        self.cache.wire_avatar_url = avatar_url;
+        self.cache.wire_avatar_ready = next_rid;
+        if let Some((rid, img)) = ready {
+            let content = ImageContent::new(rid, img).with_fit(ImageFit::Cover);
             window.set_image(self.wire_avatar_img, content);
             let _ = window.set_visual_style(
                 self.wire_avatar_img,
@@ -1310,13 +1617,6 @@ impl TweetSlotDom {
             );
         } else {
             let ph = placeholder_content(ImageFit::Cover);
-            window.set_image(self.avatar_img, ph.clone());
-            let _ = window.set_visual_style(
-                self.avatar_img,
-                VisualStyle::default()
-                    .with_radius(pill_radius)
-                    .with_opacity(0.0),
-            );
             window.set_image(self.wire_avatar_img, ph);
             let _ = window.set_visual_style(
                 self.wire_avatar_img,
@@ -1404,7 +1704,7 @@ impl TweetSlotDom {
         }
     }
 
-    fn sync_media(
+    fn sync_card_media(
         &mut self,
         window: &mut Window,
         media: &[TweetMediaItem],
@@ -1413,10 +1713,10 @@ impl TweetSlotDom {
         lang: &LanguageState,
         theme: &Theme,
     ) {
-        let (media_display, tweet_changed) = flags;
+        let (media_display, card_dirty) = flags;
         let locale = lang.current();
         let count = media.len().min(4);
-        let count_changed = tweet_changed
+        let count_changed = card_dirty
             || self.cache.media_count != count
             || self.cache.media_display != media_display;
 
@@ -1426,7 +1726,6 @@ impl TweetSlotDom {
                 self.cache.media_display = media_display;
                 let _ = window.set_layout_style(self.media_collapsed_btn_slot, ls().display_none());
                 let _ = window.set_layout_style(self.media_grid_root, ls().display_none());
-                let _ = window.set_layout_style(self.wire_media_slot, ls().display_none());
                 for idx in 0..4 {
                     self.cache.media_urls[idx] = None;
                     self.cache.media_kinds[idx] = None;
@@ -1436,15 +1735,9 @@ impl TweetSlotDom {
             return;
         }
 
-        let badge_txt = collapsed_media_label(media, lang);
-        if count_changed || self.cache.locale != locale {
-            let _ = window.set_layout_style(self.wire_media_slot, ls().flex_shrink(0.0));
-            self.wire_media_badge
-                .set_content(window, badge_txt.clone(), BadgeTone::Neutral, theme);
-        }
-
         if media_display == MediaDisplayMode::Collapsed {
-            if count_changed || self.cache.locale != locale {
+            if count_changed || self.cache.card_locale != locale {
+                let badge_txt = collapsed_media_label(media, lang);
                 self.cache.media_count = count;
                 self.cache.media_display = media_display;
                 let _ =
@@ -1511,7 +1804,7 @@ impl TweetSlotDom {
                 );
             }
 
-            if self.cache.media_kinds[idx] != Some(item.kind) || self.cache.locale != locale {
+            if self.cache.media_kinds[idx] != Some(item.kind) || self.cache.card_locale != locale {
                 self.cache.media_kinds[idx] = Some(item.kind);
                 match item.kind {
                     TweetMediaKind::Image => {
@@ -1601,6 +1894,8 @@ impl TweetSlotDom {
         filter: &CompiledFilter,
         media_cache: &MediaCache,
         theme: &Theme,
+        translation_rev: u32,
+        span_cache: &mut RichSpanCache,
     ) {
         let (quoted, quote_author, tweet_changed) = quote;
         let p = theme.palette;
@@ -1695,7 +1990,16 @@ impl TweetSlotDom {
             let mut q_style = theme.text_style(TextRole::Body, p.text_primary);
             q_style.wrap = TextWrap::Word;
             let mut content = TextContent::styled(q.text.text.clone(), q_style);
-            content.spans = build_rich_spans(q.text.text.as_str(), &q.text.links, filter, theme);
+            content.spans = span_cache.get_or_build(
+                q.tweet_id,
+                true,
+                translation_rev,
+                q.text.text.as_str(),
+                &q.text.links,
+                filter,
+                quote_highlight_sig,
+                theme,
+            );
             window.set_text_content(self.quote_body, content);
         }
     }
@@ -1705,6 +2009,7 @@ pub struct SlotPool {
     slots: Vec<TweetSlotDom>,
     bound_ids: Vec<Option<u64>>,
     prev_ids: Vec<Option<u64>>,
+    span_cache: RichSpanCache,
     actions: Rc<RefCell<Vec<SlotAction>>>,
 }
 
@@ -1724,6 +2029,7 @@ impl SlotPool {
             slots,
             bound_ids: vec![None; POOL_CAPACITY],
             prev_ids: vec![None; POOL_CAPACITY],
+            span_cache: RichSpanCache::new(),
             actions,
         }
     }
@@ -1734,6 +2040,28 @@ impl SlotPool {
 
     pub fn slots_mut(&mut self) -> &mut [TweetSlotDom] {
         &mut self.slots
+    }
+
+    pub fn bind_slot(
+        &mut self,
+        slot_idx: usize,
+        window: &mut Window,
+        top_y: f32,
+        args: SlotBindArgs<'_>,
+    ) {
+        if let Some(slot) = self.slots.get_mut(slot_idx) {
+            slot.set_top_y(window, top_y);
+            slot.bind(window, args, &mut self.span_cache);
+        }
+    }
+
+    pub fn park_slot(&mut self, slot_idx: usize, window: &mut Window) {
+        if let Some(slot) = self.slots.get_mut(slot_idx) {
+            slot.park(window);
+        }
+        if let Some(id_slot) = self.bound_ids.get_mut(slot_idx) {
+            *id_slot = None;
+        }
     }
 
     pub fn bound_tweet_ids(&self) -> &[Option<u64>] {

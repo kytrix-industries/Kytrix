@@ -394,8 +394,10 @@ fn engine_5000_distinct_transfers_slab_reuse_and_intern_stability() {
     }
     assert_eq!(engine.total_len(), MAX_TRANSFERS);
     assert_eq!(engine.filtered_len(), MAX_TRANSFERS);
-    assert_eq!(engine.addresses().entries().len(), 10_000);
-    assert_eq!(engine.tokens().entries().len(), 5_000);
+    assert_eq!(engine.addresses().active_len(), MAX_TRANSFERS * 2);
+    assert_eq!(engine.tokens().active_len(), MAX_TRANSFERS);
+    assert!(engine.addresses().slot_len() <= MAX_TRANSFERS * 2 + 2);
+    assert!(engine.tokens().slot_len() <= MAX_TRANSFERS + 1);
 
     let mut used_slots = BTreeSet::new();
     for idx in 0..engine.filtered_len() {

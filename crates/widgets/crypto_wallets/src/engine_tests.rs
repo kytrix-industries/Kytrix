@@ -234,3 +234,97 @@ fn scroll_state_follow_and_jump_behave_accurately() {
     assert_eq!(scroll.offset, 0);
     assert_eq!(scroll.missed_live_count, 0);
 }
+
+#[test]
+fn address_and_token_tables_stay_bounded_over_10k_unique_transfers_with_pinned_addresses() {
+    let mut engine = WalletEngine::new();
+    let watched = "0x1111111111111111111111111111111111111111";
+    let aliased = "0x2222222222222222222222222222222222222222";
+    let aliased_key = WalletKey::parse_auto(aliased).expect("aliased key");
+    let mut aliases = BTreeMap::new();
+    aliases.insert(aliased_key.clone(), SmolStr::new_static("TreasuryPinned"));
+    let eth_sel = vec![WalletSelection {
+        address: SmolStr::new_static(watched),
+        created_at_ms: ts(1_000),
+    }];
+    let cfg = CryptoWalletsConfig {
+        aliases,
+        ..CryptoWalletsConfig::default()
+    };
+    engine.sync_monitored_and_config(&eth_sel, &[], &cfg, None, "", None);
+
+    let total_pushed = 12_000_u64;
+    let base_ts = 1_760_000_000_000_i64;
+    for i in 0..total_pushed {
+        let from = format!("0x{:040x}", 0x10_0000 + i * 2);
+        let to = format!("0x{:040x}", 0x10_0001 + i * 2);
+        let sym = format!("TOK{i:05}");
+        let out = engine.push_transfer(make_transfer(
+            WalletChain::Ethereum,
+            &format!("uniq_{i}"),
+            Some(&from),
+            Some(&to),
+            "42",
+            &sym,
+            Some(250.0),
+            base_ts + (i as i64) * 10,
+        ));
+        assert!(out.inserted);
+    }
+
+    assert_eq!(engine.total_len(), MAX_TRANSFERS);
+    assert!(
+        engine.addresses().active_len() <= MAX_TRANSFERS * 2 + 2,
+        "active addresses leaked: {}",
+        engine.addresses().active_len()
+    );
+    assert!(
+        engine.addresses().slot_len() <= MAX_TRANSFERS * 2 + 4,
+        "address slab leaked: {}",
+        engine.addresses().slot_len()
+    );
+    assert!(
+        engine.tokens().active_len() <= MAX_TRANSFERS,
+        "active tokens leaked: {}",
+        engine.tokens().active_len()
+    );
+    assert!(
+        engine.tokens().slot_len() <= MAX_TRANSFERS + 2,
+        "token slab leaked: {}",
+        engine.tokens().slot_len()
+    );
+    assert_eq!(engine.tokens().distinct_symbol_count(), MAX_TRANSFERS);
+
+    let watched_key = WalletKey::parse_auto(watched).expect("watched key");
+    let watched_id = engine
+        .addresses()
+        .lookup(&watched_key)
+        .expect("monitored address stays pinned");
+    assert!(engine.addresses().is_monitored(watched_id.0));
+    let aliased_id = engine
+        .addresses()
+        .lookup(&aliased_key)
+        .expect("aliased address stays pinned");
+    assert_eq!(
+        engine.addresses().display_name(aliased_id.0).as_str(),
+        "TreasuryPinned"
+    );
+
+    let latest_sym = format!("TOK{:05}", total_pushed - 1);
+    let evicted_sym = "TOK00000";
+    let symbols = engine.tokens().distinct_symbols();
+    assert_eq!(symbols.len(), MAX_TRANSFERS);
+    assert!(symbols.binary_search(&SmolStr::new(&latest_sym)).is_ok());
+    assert!(symbols.binary_search(&SmolStr::new(evicted_sym)).is_err());
+
+    engine.apply_filter(&cfg, None, latest_sym.as_str());
+    assert_eq!(engine.filtered_len(), 1);
+    engine.apply_filter(&cfg, None, evicted_sym);
+    assert_eq!(engine.filtered_len(), 0);
+
+    let empty_cfg = CryptoWalletsConfig::default();
+    engine.sync_monitored_and_config(&[], &[], &empty_cfg, None, "", None);
+    assert!(engine.addresses().lookup(&watched_key).is_none());
+    assert!(engine.addresses().lookup(&aliased_key).is_none());
+    assert_eq!(engine.addresses().active_len(), MAX_TRANSFERS * 2);
+}

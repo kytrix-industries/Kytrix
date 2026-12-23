@@ -21,8 +21,8 @@ use widget::services::LanguageState;
 use crate::{
     config::{FeedLayoutMode, MediaDisplayMode, XFeedConfig},
     flash::FlashTier,
-    media::{MAX_MEDIA_URLS, push_plausible_url},
-    translate::{TranslationCache, TranslationEntry, TranslationStatus},
+    media::{MAX_MEDIA_URLS, MediaTier, plausible_media_url, push_plausible_url},
+    translate::{TranslationCache, TranslationEntry, TranslationStatus, needs_translation},
 };
 
 pub const MAX_TWEETS: usize = 500;
@@ -339,6 +339,8 @@ pub struct IndexedTweet {
     pub has_media: bool,
     pub main_text_lower: SmolStr,
     pub quote_text_lower: SmolStr,
+    pub needs_tr_en: bool,
+    pub needs_tr_zh: bool,
 }
 
 impl IndexedTweet {
@@ -351,11 +353,17 @@ impl IndexedTweet {
         let quoted = displayed.quoted();
         let has_quote = quoted.is_some();
         let has_media = !displayed.media.is_empty() || quoted.is_some_and(|q| !q.media.is_empty());
-        let main_text_lower = SmolStr::new(displayed.text.text.to_lowercase());
-        let quote_text_lower = quoted.map_or_else(
+        let main_txt = displayed.text.text.as_str();
+        let quote_txt = quoted.map(|q| q.text.text.as_str());
+        let main_text_lower = SmolStr::new(main_txt.to_lowercase());
+        let quote_text_lower = quote_txt.map_or_else(
             || SmolStr::new_static(""),
-            |q| SmolStr::new(q.text.text.to_lowercase()),
+            |q| SmolStr::new(q.to_lowercase()),
         );
+        let needs_tr_en = needs_translation(main_txt, "en")
+            || quote_txt.is_some_and(|q| needs_translation(q, "en"));
+        let needs_tr_zh = needs_translation(main_txt, "zh")
+            || quote_txt.is_some_and(|q| needs_translation(q, "zh"));
         Self {
             outer_post_id: raw.tweet_id,
             primary_post_id: displayed.tweet_id,
@@ -368,7 +376,17 @@ impl IndexedTweet {
             has_media,
             main_text_lower,
             quote_text_lower,
+            needs_tr_en,
+            needs_tr_zh,
             raw,
+        }
+    }
+
+    pub fn needs_translation_for(&self, target_lang: &str) -> bool {
+        if target_lang.eq_ignore_ascii_case("zh") || target_lang.starts_with("zh-") {
+            self.needs_tr_zh
+        } else {
+            self.needs_tr_en
         }
     }
 }
@@ -1479,6 +1497,62 @@ impl XFeedEngine {
             .retain(|x_user_id, _| visible.contains(x_user_id));
         self.pending_profiles.clear();
         self.profiles.len() != prev
+    }
+
+    pub fn visible_media_requests(
+        &self,
+        visible_range: Range<usize>,
+        overscan: usize,
+        layout_mode: FeedLayoutMode,
+        include_post_media: bool,
+    ) -> Vec<(SmolStr, MediaTier)> {
+        let start = visible_range.start.saturating_sub(overscan);
+        let end = visible_range
+            .end
+            .saturating_add(overscan)
+            .min(self.visible_rows.len());
+        if start >= end {
+            return Vec::new();
+        }
+        let mut out: Vec<(SmolStr, MediaTier)> = Vec::with_capacity((end - start) * 3);
+        let mut index: AHashMap<SmolStr, usize> = AHashMap::with_capacity((end - start) * 3);
+        let mut push_req = |url: &str, tier: MediaTier| {
+            if !plausible_media_url(url) {
+                return;
+            }
+            if let Some(&pos) = index.get(url) {
+                if tier > out[pos].1 {
+                    out[pos].1 = tier;
+                }
+                return;
+            }
+            let key = SmolStr::new(url);
+            index.insert(key.clone(), out.len());
+            out.push((key, tier));
+        };
+
+        for row in &self.visible_rows[start..end] {
+            let Some(tweet) = self.posts_by_id.get(&row.tweet_id) else {
+                continue;
+            };
+            if let Some(author) = self.profiles.get(&tweet.primary_user_id) {
+                push_req(author.avatar_url.as_str(), MediaTier::Avatar);
+            }
+            if layout_mode == FeedLayoutMode::Card {
+                if let Some(qid) = tweet.quote_user_id
+                    && let Some(q_author) = self.profiles.get(&qid)
+                {
+                    push_req(q_author.avatar_url.as_str(), MediaTier::Avatar);
+                }
+                if include_post_media {
+                    let (displayed, _) = tweet.raw.displayed();
+                    for media in displayed.media.iter().take(4) {
+                        push_req(media.preview_url.as_str(), MediaTier::FeedTile);
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn media_urls(&self) -> Vec<SmolStr> {

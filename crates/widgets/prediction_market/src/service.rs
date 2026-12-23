@@ -276,33 +276,48 @@ impl PredictionService {
         event: &PredictionEventRef,
         all_legs: &[PredictionLegRef],
         focused_leg: Option<&PredictionLegRef>,
-        sub_panel_open: bool,
+        need_book: bool,
+        need_trades: bool,
     ) {
-        if !sub_panel_open {
-            self.stop_sub_panel_streams();
-            return;
-        }
         let Some(leg) = focused_leg else {
             self.stop_sub_panel_streams();
             return;
         };
 
-        let leg_changed = self.subscribed_book_leg.as_ref() != Some(leg);
-        if leg_changed || !self.streams.is_active(&StreamKey::Book) {
-            self.request_book(event.clone(), all_legs.to_vec(), leg.clone());
+        if need_book {
+            let book_changed = self.subscribed_book_leg.as_ref() != Some(leg);
+            if book_changed || !self.streams.is_active(&StreamKey::Book) {
+                self.request_book(event.clone(), all_legs.to_vec(), leg.clone());
+            }
+        } else {
+            self.stop_book_stream();
         }
-        if leg_changed || !self.streams.is_active(&StreamKey::Trades) {
-            self.request_trades(event.clone(), all_legs.to_vec(), leg.clone());
+
+        if need_trades {
+            let trades_changed = self.subscribed_trades_leg.as_ref() != Some(leg);
+            if trades_changed || !self.streams.is_active(&StreamKey::Trades) {
+                self.request_trades(event.clone(), all_legs.to_vec(), leg.clone());
+            }
+        } else {
+            self.stop_trades_stream();
         }
     }
 
-    pub fn stop_sub_panel_streams(&mut self) {
+    pub fn stop_book_stream(&mut self) {
         self.rpc.cancel_slot(&RpcSlot::Book);
-        self.rpc.cancel_slot(&RpcSlot::Trades);
         self.streams.stop(&StreamKey::Book);
-        self.streams.stop(&StreamKey::Trades);
         self.subscribed_book_leg = None;
+    }
+
+    pub fn stop_trades_stream(&mut self) {
+        self.rpc.cancel_slot(&RpcSlot::Trades);
+        self.streams.stop(&StreamKey::Trades);
         self.subscribed_trades_leg = None;
+    }
+
+    pub fn stop_sub_panel_streams(&mut self) {
+        self.stop_book_stream();
+        self.stop_trades_stream();
     }
 
     pub fn request_book(

@@ -28,7 +28,7 @@ use widget::{
 use crate::{
     alerts::{AlertCandidate, AlertEngine},
     clock::{SystemXFeedClock, XFeedClock},
-    config::{ContentFilterMask, TimeDisplayMode, XFeedConfig},
+    config::{ContentFilterMask, FeedLayoutMode, MediaDisplayMode, TimeDisplayMode, XFeedConfig},
     dialog::{DialogAction, ManageAccountsDialog},
     engine::{
         CompiledFilter, DialogError, DialogNotice, DialogPage, SelectionData, XFeedEngine,
@@ -37,13 +37,13 @@ use crate::{
     },
     flash::XFeedFlashTracker,
     lightbox::{LightboxAction, MediaLightbox},
-    media::{MediaCache, MediaEntry, plausible_media_url},
+    media::{MediaCache, MediaEntry, MediaTier, plausible_media_url},
     service::{
         EntitlementSnapshot, MediaUpdate, TimelineEvent, TranslationRequest, TranslationUpdate,
         XRpcOutput, XService,
     },
     sound::X_FEED_SOUND_CUES,
-    translate::{TranslationCache, needs_translation, target_language_for_locale},
+    translate::{TranslationCache, target_language_for_locale},
     view::{
         popovers::{HoverCardTarget, PopoverAction},
         root::{EmptyNoticeKind, ListSyncArgs, ViewAction, XFeedView},
@@ -342,18 +342,52 @@ impl XFeedWidget {
     }
 
     fn request_active_media(&mut self) {
-        let active = self
-            .engine
-            .active_media_urls(self.selections.as_ref(), None);
-        self.media_cache.retain_referenced(&active);
+        let mut vis_range = self.view.visible_range();
+        if vis_range.is_empty() && !self.engine.visible_rows.is_empty() {
+            vis_range = 0..self.engine.visible_rows.len().min(16);
+        }
+        let include_post_media = self.config.layout_mode == FeedLayoutMode::Card
+            && self.config.media_display == MediaDisplayMode::Show;
+        let mut desired = self.engine.visible_media_requests(
+            vis_range,
+            4,
+            self.config.layout_mode,
+            include_post_media,
+        );
+        if let Some(dialog) = self.manage_dialog.as_ref() {
+            for url in dialog.visible_avatar_urls(4) {
+                if plausible_media_url(url.as_str()) {
+                    desired.push((url, MediaTier::Avatar));
+                }
+            }
+        }
+        if let Some(lb) = self.lightbox.as_ref()
+            && let Some(item) = lb.current_item()
+            && plausible_media_url(item.preview_url.as_str())
+        {
+            desired.push((item.preview_url.clone(), MediaTier::LightboxFull));
+        }
+
         let Some(svc) = self.service.as_mut() else {
             return;
         };
-        for url in active {
-            if self.media_cache.get(url.as_str()).is_none() && svc.request_media(url.clone()) {
-                self.media_cache.insert(url, MediaEntry::Loading);
+        for (url, tier) in desired {
+            self.media_cache.touch(url.as_str());
+            let missing = self.media_cache.get(url.as_str()).is_none();
+            let needs_upgrade = tier == MediaTier::LightboxFull
+                && self
+                    .media_cache
+                    .tier_of(url.as_str())
+                    .is_some_and(|cached_tier| cached_tier < MediaTier::LightboxFull);
+            if (missing || needs_upgrade)
+                && svc.request_media_with_tier(url.clone(), tier)
+                && missing
+            {
+                self.media_cache
+                    .insert_with_tier(url, MediaEntry::Loading, tier);
             }
         }
+        let _ = self.media_cache.take_evicted_resource_ids();
     }
 
     fn queue_auto_translations(&mut self) {
@@ -369,14 +403,12 @@ impl XFeedWidget {
             let Some(tweet) = self.engine.post(tid).cloned() else {
                 continue;
             };
+            if !tweet.needs_translation_for(target_lang) {
+                continue;
+            }
             let (displayed, _) = tweet.raw.displayed();
             let main_txt = displayed.text.text.as_str();
             let quote_txt = displayed.quoted().map(|q| q.text.text.as_str());
-            let need = needs_translation(main_txt, target_lang)
-                || quote_txt.is_some_and(|q| needs_translation(q, target_lang));
-            if !need {
-                continue;
-            }
             if self
                 .translations
                 .peek_current(tweet.primary_post_id)
@@ -659,6 +691,7 @@ impl XFeedWidget {
         let reduce_motion = ctx.ui.theme.config.reduce_motion || ctx.ui.window.reduce_motion();
         let mut live_alert_batch = Vec::new();
         let mut need_auto_translate = false;
+        let mut need_media_refresh = false;
 
         for ev in got_timeline {
             match ev {
@@ -681,7 +714,7 @@ impl XFeedWidget {
                     self.alerts.seed_baseline(baseline);
                     if outcome.visible_changed || outcome.profiles_changed {
                         self.heights_dirty = true;
-                        self.request_active_media();
+                        need_media_refresh = true;
                         need_auto_translate = true;
                     }
                     self.status_dirty = true;
@@ -717,7 +750,7 @@ impl XFeedWidget {
                             }
                         }
                         live_alert_batch.extend_from_slice(&outcome.inserted_ids);
-                        self.request_active_media();
+                        need_media_refresh = true;
                     }
                     if outcome.visible_changed || outcome.profiles_changed {
                         self.heights_dirty = true;
@@ -735,6 +768,9 @@ impl XFeedWidget {
             }
         }
 
+        if need_media_refresh {
+            self.request_active_media();
+        }
         if !live_alert_batch.is_empty() {
             self.process_live_alerts(&live_alert_batch, ctx);
         }
@@ -783,15 +819,23 @@ impl XFeedWidget {
                 } => {
                     let mapped = match result {
                         Ok(profiles) => {
-                            if let Some(svc) = self.service.as_mut() {
-                                for p in profiles.iter() {
+                            if self.manage_dialog.is_some()
+                                && let Some(svc) = self.service.as_mut()
+                            {
+                                for p in profiles.iter().take(20) {
                                     if !p.avatar_url.is_empty()
                                         && plausible_media_url(p.avatar_url.as_str())
                                         && self.media_cache.get(p.avatar_url.as_str()).is_none()
-                                        && svc.request_media(p.avatar_url.clone())
+                                        && svc.request_media_with_tier(
+                                            p.avatar_url.clone(),
+                                            MediaTier::Avatar,
+                                        )
                                     {
-                                        self.media_cache
-                                            .insert(p.avatar_url.clone(), MediaEntry::Loading);
+                                        self.media_cache.insert_with_tier(
+                                            p.avatar_url.clone(),
+                                            MediaEntry::Loading,
+                                            MediaTier::Avatar,
+                                        );
                                     }
                                 }
                             }
@@ -912,12 +956,15 @@ impl XFeedWidget {
                     url,
                     resource_id,
                     image,
+                    tier,
                 } => {
                     let entry = MediaEntry::Ready {
                         resource_id,
                         image: Arc::clone(&image),
                     };
-                    self.media_cache.insert(url.clone(), entry.clone());
+                    self.media_cache
+                        .insert_with_tier(url.clone(), entry.clone(), tier);
+                    let _ = self.media_cache.take_evicted_resource_ids();
                     let _ = self.view.swap_media_url(
                         ctx.ui.window,
                         url.as_str(),
@@ -1081,6 +1128,29 @@ impl XFeedWidget {
                             &ctx.host.language,
                             &ctx.ui.theme,
                         );
+                        if let Some(item) = lb.current_item()
+                            && plausible_media_url(item.preview_url.as_str())
+                        {
+                            let missing = self.media_cache.get(item.preview_url.as_str()).is_none();
+                            let needs_upgrade = self
+                                .media_cache
+                                .tier_of(item.preview_url.as_str())
+                                .is_some_and(|t| t < MediaTier::LightboxFull);
+                            if (missing || needs_upgrade)
+                                && let Some(svc) = self.service.as_mut()
+                                && svc.request_media_with_tier(
+                                    item.preview_url.clone(),
+                                    MediaTier::LightboxFull,
+                                )
+                                && missing
+                            {
+                                self.media_cache.insert_with_tier(
+                                    item.preview_url.clone(),
+                                    MediaEntry::Loading,
+                                    MediaTier::LightboxFull,
+                                );
+                            }
+                        }
                     }
                     LightboxAction::Next => {
                         lb.step(
@@ -1090,12 +1160,39 @@ impl XFeedWidget {
                             &ctx.host.language,
                             &ctx.ui.theme,
                         );
+                        if let Some(item) = lb.current_item()
+                            && plausible_media_url(item.preview_url.as_str())
+                        {
+                            let missing = self.media_cache.get(item.preview_url.as_str()).is_none();
+                            let needs_upgrade = self
+                                .media_cache
+                                .tier_of(item.preview_url.as_str())
+                                .is_some_and(|t| t < MediaTier::LightboxFull);
+                            if (missing || needs_upgrade)
+                                && let Some(svc) = self.service.as_mut()
+                                && svc.request_media_with_tier(
+                                    item.preview_url.clone(),
+                                    MediaTier::LightboxFull,
+                                )
+                                && missing
+                            {
+                                self.media_cache.insert_with_tier(
+                                    item.preview_url.clone(),
+                                    MediaEntry::Loading,
+                                    MediaTier::LightboxFull,
+                                );
+                            }
+                        }
                     }
                     LightboxAction::Retry(url) => {
                         if let Some(svc) = self.service.as_mut()
-                            && svc.retry_media(url.clone())
+                            && svc.retry_media_with_tier(url.clone(), MediaTier::LightboxFull)
                         {
-                            self.media_cache.insert(url, MediaEntry::Loading);
+                            self.media_cache.insert_with_tier(
+                                url,
+                                MediaEntry::Loading,
+                                MediaTier::LightboxFull,
+                            );
                             lb.sync_current(
                                 ctx.ui.window,
                                 &self.media_cache,
@@ -1309,15 +1406,14 @@ impl XFeedWidget {
             }
             ViewAction::OpenContextMenu(tid, pos) => {
                 if let Some(tweet) = self.engine.post(tid) {
-                    let is_vip = self.config.vip_accounts.contains(&tweet.primary_user_id);
-                    let is_muted = self.config.muted_accounts.contains(&tweet.primary_user_id);
+                    let is_vip = self.filter.vip_accounts.contains(&tweet.primary_user_id);
+                    let is_muted = self.filter.muted_accounts.contains(&tweet.primary_user_id);
                     let has_tr = self
                         .translations
                         .peek_current(tweet.primary_post_id)
                         .is_some();
-                    let (displayed, _) = tweet.raw.displayed();
                     let target_lang = target_language_for_locale(self.last_language);
-                    let can_tr = needs_translation(displayed.text.text.as_str(), target_lang);
+                    let can_tr = tweet.needs_translation_for(target_lang);
                     self.view.open_context_menu(
                         ctx.ui.window,
                         pos,
@@ -1496,6 +1592,7 @@ impl XFeedWidget {
                     self.config.layout_mode = mode;
                     self.heights_dirty = true;
                     ctx.mark_config_dirty();
+                    self.request_active_media();
                 }
             }
             PopoverAction::SetMediaDisplay(mode) => {
@@ -1503,6 +1600,7 @@ impl XFeedWidget {
                     self.config.media_display = mode;
                     self.heights_dirty = true;
                     ctx.mark_config_dirty();
+                    self.request_active_media();
                 }
             }
             PopoverAction::SetTimeDisplay(mode) => {
@@ -1726,6 +1824,7 @@ impl XFeedWidget {
         );
         self.lightbox = Some(lb);
         self.view.set_modal_open(true);
+        self.request_active_media();
     }
 
     fn open_manage_accounts_dialog(&mut self, ctx: &mut WidgetContext<'_>, page: DialogPage) {
@@ -1752,6 +1851,7 @@ impl XFeedWidget {
         );
         self.manage_dialog = Some(dialog);
         self.view.set_modal_open(true);
+        self.request_active_media();
     }
 
     fn open_account_portal(&mut self, ctx: &WidgetContext<'_>) {
@@ -1837,6 +1937,7 @@ impl XFeedWidget {
         let force_rebind = self.list_rebind_dirty;
         self.list_rebind_dirty = false;
 
+        let prev_vis_range = self.view.visible_range();
         self.view.sync_list(
             ctx.ui.window,
             ListSyncArgs {
@@ -1853,6 +1954,9 @@ impl XFeedWidget {
                 force_rebind,
             },
         );
+        if self.view.visible_range() != prev_vis_range {
+            self.request_active_media();
+        }
 
         self.view.sync_jump_pill(
             ctx.ui.window,
@@ -1867,7 +1971,9 @@ impl XFeedWidget {
 
         self.view.sync_popovers_alive(ctx.ui.window, &ctx.ui.theme);
 
+        let mut dialog_range_changed = false;
         if let Some(d) = self.manage_dialog.as_mut() {
+            let prev_dlg_range = d.visible_range();
             d.sync(
                 ctx.ui.window,
                 self.selections.as_ref(),
@@ -1877,6 +1983,10 @@ impl XFeedWidget {
                 &ctx.host.language,
                 &ctx.ui.theme,
             );
+            dialog_range_changed = d.visible_range() != prev_dlg_range;
+        }
+        if dialog_range_changed {
+            self.request_active_media();
         }
 
         let need_clock = self.config.time_display == TimeDisplayMode::Relative

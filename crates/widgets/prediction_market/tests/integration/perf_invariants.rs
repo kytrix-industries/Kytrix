@@ -349,7 +349,18 @@ fn zero_jitter_structural_invariants_hold() {
     }
     harness.pump_frames(2, 16.6);
 
+    {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<PredictionMarketWidget>(&harness.primary_pane)
+            .unwrap();
+        assert!(!w.service().is_book_stream_active());
+        assert!(!w.service().is_trades_stream_active());
+    }
+
     let dom_before_book = harness.dom_nodes().len();
+    reset_telemetry();
     for b_idx in 0..500usize {
         let upd = vec![PredictionOrderBookUpdate::Levels {
             bids: vec![OrderBookLevel {
@@ -376,6 +387,11 @@ fn zero_jitter_structural_invariants_hold() {
     }
     harness.pump_frames(2, 16.6);
     assert_eq!(harness.dom_nodes().len(), dom_before_book);
+    assert_eq!(
+        telemetry_snapshot().base_chart_builds,
+        0,
+        "book deltas in Compare mode or with unchanged BBO must not rebuild base chart"
+    );
 
     {
         let w = harness

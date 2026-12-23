@@ -696,7 +696,7 @@ impl CryptoWalletsWidget {
                     &self.config,
                     eth,
                     sol,
-                    tokens,
+                    &tokens,
                 );
             }
         }
@@ -797,7 +797,7 @@ impl CryptoWalletsWidget {
                     &self.config,
                     eth,
                     sol,
-                    tokens,
+                    &tokens,
                 );
             }
         }
@@ -866,7 +866,7 @@ impl CryptoWalletsWidget {
                             &self.config,
                             eth,
                             sol,
-                            tokens,
+                            &tokens,
                         );
                     }
                 }
@@ -1177,7 +1177,7 @@ impl CryptoWalletsWidget {
                 &self.config,
                 eth,
                 sol,
-                tokens,
+                &tokens,
             );
         }
     }

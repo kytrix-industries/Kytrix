@@ -5,12 +5,14 @@ use ui::{
     animation::PropertyKind,
     app::{LocalLayer, Window},
     chart::ChartContent,
+    color::Color,
     controls::button::{Button, ButtonHandle, ButtonTone},
     event::{Modifiers, PointerButton},
     interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{context::UiContext, icon::IconName},
     math::{LogicalEdges, LogicalPoint, LogicalRect, clamp_f32, px},
     style::{Cursor, LayoutStyle, VisualStyle},
+    text::shaper::{TextAlign, TextWrap},
     theme::{ControlSize, SurfaceRole, TextRole, Theme},
     tree::NodeId,
 };
@@ -27,11 +29,26 @@ use crate::{
 
 const Y_TICK_POOL: usize = 12;
 const X_TICK_POOL: usize = 8;
+const AXIS_TICK_HEIGHT: f32 = 16.0;
+const X_TICK_WIDTH: f32 = 64.0;
+
+struct AxisTickDom {
+    node: NodeId,
+    base_pos: f32,
+    visible: bool,
+    last_pos: f32,
+    last_text: SmolStr,
+}
 
 struct RightPillDom {
     box_node: NodeId,
     text_node: NodeId,
+    base_y: f32,
     visible: bool,
+    last_y: f32,
+    last_bg: Option<Color>,
+    last_fg: Option<Color>,
+    last_label: SmolStr,
 }
 
 struct ReadoutRowDom {
@@ -46,8 +63,8 @@ pub struct ChartView {
     pub plot_box: NodeId,
     pub base_chart_node: NodeId,
     pub hover_chart_node: NodeId,
-    y_tick_nodes: Vec<NodeId>,
-    x_tick_nodes: Vec<NodeId>,
+    y_tick_nodes: Vec<AxisTickDom>,
+    x_tick_nodes: Vec<AxisTickDom>,
     right_pills: Vec<RightPillDom>,
     hover_y_pill: NodeId,
     hover_y_text: NodeId,
@@ -133,40 +150,71 @@ impl ChartView {
         );
 
         let mut y_tick_nodes = Vec::with_capacity(Y_TICK_POOL);
-        for _ in 0..Y_TICK_POOL {
-            let n = ctx.mount_text(
+        for i in 0..Y_TICK_POOL {
+            let base_y = (i as f32) * AXIS_TICK_HEIGHT;
+            let mut ts = ctx.theme.text_style(TextRole::NumericCompact, p.text_muted);
+            ts.wrap = TextWrap::NoWrap;
+            let n = ctx.mount_text_styled(
                 y_axis_box,
                 SmolStr::new_static(""),
-                TextRole::NumericCompact,
-                p.text_muted,
-                LayoutStyle::default().display_none(),
+                ts,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(6.0), px(base_y))
+                    .width(px((AXIS_RIGHT_WIDTH - 8.0).max(20.0)))
+                    .height(px(AXIS_TICK_HEIGHT)),
             );
             ctx.window.set_pointer_transparent(n, true);
-            y_tick_nodes.push(n);
+            ctx.window.set_motion_scalar(n, PropertyKind::Opacity, 0.0);
+            y_tick_nodes.push(AxisTickDom {
+                node: n,
+                base_pos: base_y,
+                visible: false,
+                last_pos: f32::NAN,
+                last_text: SmolStr::new_static(""),
+            });
         }
 
         let mut right_pills = Vec::with_capacity(MAX_CHART_CURVES);
-        for _ in 0..MAX_CHART_CURVES {
+        for i in 0..MAX_CHART_CURVES {
+            let base_y = (i as f32) * PILL_HEIGHT;
             let box_node = ctx.mount_box(
                 y_axis_box,
-                LayoutStyle::default().display_none(),
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(4.0), px(base_y))
+                    .width(px((AXIS_RIGHT_WIDTH - 8.0).max(24.0)))
+                    .height(px(PILL_HEIGHT))
+                    .padding(LogicalEdges::xy(px(4.0), px(0.0)))
+                    .align_center()
+                    .justify_center(),
                 VisualStyle::default()
                     .with_background(p.accent)
                     .with_radius(ctx.theme.radius.base),
             );
+            ctx.window.set_local_layer(box_node, LocalLayer::Raised);
             ctx.window.set_pointer_transparent(box_node, true);
-            let text_node = ctx.mount_text(
+            ctx.window
+                .set_motion_scalar(box_node, PropertyKind::Opacity, 0.0);
+            let mut pill_ts = ctx.theme.text_style(TextRole::NumericCompact, p.on_accent);
+            pill_ts.align = TextAlign::Center;
+            pill_ts.wrap = TextWrap::NoWrap;
+            let text_node = ctx.mount_text_styled(
                 box_node,
                 SmolStr::new_static(""),
-                TextRole::NumericCompact,
-                p.on_accent,
-                LayoutStyle::default(),
+                pill_ts,
+                LayoutStyle::default().width_percent(1.0),
             );
             ctx.window.set_pointer_transparent(text_node, true);
             right_pills.push(RightPillDom {
                 box_node,
                 text_node,
+                base_y,
                 visible: false,
+                last_y: f32::NAN,
+                last_bg: None,
+                last_fg: None,
+                last_label: SmolStr::new_static(""),
             });
         }
 
@@ -206,16 +254,29 @@ impl ChartView {
         ctx.set_cursor(x_axis_box, Cursor::ResizeEw);
 
         let mut x_tick_nodes = Vec::with_capacity(X_TICK_POOL);
-        for _ in 0..X_TICK_POOL {
-            let n = ctx.mount_text(
+        for i in 0..X_TICK_POOL {
+            let base_x = (i as f32) * X_TICK_WIDTH;
+            let mut ts = ctx.theme.text_style(TextRole::NumericCompact, p.text_muted);
+            ts.wrap = TextWrap::NoWrap;
+            let n = ctx.mount_text_styled(
                 x_axis_box,
                 SmolStr::new_static(""),
-                TextRole::NumericCompact,
-                p.text_muted,
-                LayoutStyle::default().display_none(),
+                ts,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(base_x), px(4.0))
+                    .width(px(X_TICK_WIDTH))
+                    .height(px(AXIS_TICK_HEIGHT)),
             );
             ctx.window.set_pointer_transparent(n, true);
-            x_tick_nodes.push(n);
+            ctx.window.set_motion_scalar(n, PropertyKind::Opacity, 0.0);
+            x_tick_nodes.push(AxisTickDom {
+                node: n,
+                base_pos: base_x,
+                visible: false,
+                last_pos: f32::NAN,
+                last_text: SmolStr::new_static(""),
+            });
         }
 
         let hover_x_pill = ctx.mount_surface(
@@ -493,59 +554,107 @@ impl ChartView {
         self.last_plot = base.plot;
         window.set_chart(self.base_chart_node, base.content);
 
-        for (i, node) in self.y_tick_nodes.iter().enumerate() {
+        for (i, tick_dom) in self.y_tick_nodes.iter_mut().enumerate() {
             if let Some(tick) = base.y_ticks.get(i) {
-                let _ = window.set_layout_style(
-                    *node,
-                    LayoutStyle::default()
-                        .absolute()
-                        .inset_xy(px(6.0), px((tick.y - 7.0).max(0.0))),
-                );
-                window.set_text_paint_only(*node, tick.text.as_str());
-            } else {
-                let _ = window.set_layout_style(*node, LayoutStyle::default().display_none());
+                let y = (tick.y - 7.0).max(0.0);
+                if !tick_dom.visible
+                    || !(tick_dom.last_pos.is_finite() && (tick_dom.last_pos - y).abs() <= 0.05)
+                {
+                    tick_dom.last_pos = y;
+                    window.set_motion_scalar(
+                        tick_dom.node,
+                        PropertyKind::TranslateY,
+                        y - tick_dom.base_pos,
+                    );
+                }
+                if tick_dom.last_text != tick.text {
+                    tick_dom.last_text = tick.text.clone();
+                    window.set_text_paint_only(tick_dom.node, tick.text.as_str());
+                }
+                if !tick_dom.visible {
+                    tick_dom.visible = true;
+                    window.set_motion_scalar(tick_dom.node, PropertyKind::Opacity, 1.0);
+                }
+            } else if tick_dom.visible {
+                tick_dom.visible = false;
+                window.set_motion_scalar(tick_dom.node, PropertyKind::Opacity, 0.0);
+                if !tick_dom.last_text.is_empty() {
+                    tick_dom.last_text = SmolStr::new_static("");
+                    window.set_text_paint_only(tick_dom.node, "");
+                }
             }
         }
 
-        for (i, node) in self.x_tick_nodes.iter().enumerate() {
+        for (i, tick_dom) in self.x_tick_nodes.iter_mut().enumerate() {
             if let Some(tick) = base.x_ticks.get(i) {
-                let _ = window.set_layout_style(
-                    *node,
-                    LayoutStyle::default()
-                        .absolute()
-                        .inset_xy(px((tick.x - 18.0).max(2.0)), px(4.0)),
-                );
-                window.set_text_paint_only(*node, tick.text.as_str());
-            } else {
-                let _ = window.set_layout_style(*node, LayoutStyle::default().display_none());
+                let x = (tick.x - 18.0).max(2.0);
+                if !tick_dom.visible
+                    || !(tick_dom.last_pos.is_finite() && (tick_dom.last_pos - x).abs() <= 0.05)
+                {
+                    tick_dom.last_pos = x;
+                    window.set_motion_scalar(
+                        tick_dom.node,
+                        PropertyKind::TranslateX,
+                        x - tick_dom.base_pos,
+                    );
+                }
+                if tick_dom.last_text != tick.text {
+                    tick_dom.last_text = tick.text.clone();
+                    window.set_text_paint_only(tick_dom.node, tick.text.as_str());
+                }
+                if !tick_dom.visible {
+                    tick_dom.visible = true;
+                    window.set_motion_scalar(tick_dom.node, PropertyKind::Opacity, 1.0);
+                }
+            } else if tick_dom.visible {
+                tick_dom.visible = false;
+                window.set_motion_scalar(tick_dom.node, PropertyKind::Opacity, 0.0);
+                if !tick_dom.last_text.is_empty() {
+                    tick_dom.last_text = SmolStr::new_static("");
+                    window.set_text_paint_only(tick_dom.node, "");
+                }
             }
         }
 
         for (i, pill) in self.right_pills.iter_mut().enumerate() {
             if let Some(layout) = base.right_pills.get(i) {
-                pill.visible = true;
-                let _ = window.set_layout_style(
-                    pill.box_node,
-                    LayoutStyle::default()
-                        .absolute()
-                        .inset_xy(px(4.0), px((layout.y_placed - PILL_HEIGHT * 0.5).max(0.0)))
-                        .height(px(PILL_HEIGHT))
-                        .padding(LogicalEdges::xy(px(5.0), px(0.0)))
-                        .align_center()
-                        .justify_center(),
-                );
-                let _ = window.set_visual_style(
-                    pill.box_node,
-                    VisualStyle::default()
-                        .with_background(layout.bg)
-                        .with_radius(theme.radius.base),
-                );
-                window.set_text_color(pill.text_node, layout.fg);
-                window.set_text_paint_only(pill.text_node, layout.label.as_str());
+                let y = (layout.y_placed - PILL_HEIGHT * 0.5).max(0.0);
+                if !pill.visible || !(pill.last_y.is_finite() && (pill.last_y - y).abs() <= 0.05) {
+                    pill.last_y = y;
+                    window.set_motion_scalar(
+                        pill.box_node,
+                        PropertyKind::TranslateY,
+                        y - pill.base_y,
+                    );
+                }
+                if pill.last_bg != Some(layout.bg) {
+                    pill.last_bg = Some(layout.bg);
+                    let _ = window.set_visual_style(
+                        pill.box_node,
+                        VisualStyle::default()
+                            .with_background(layout.bg)
+                            .with_radius(theme.radius.base),
+                    );
+                }
+                if pill.last_fg != Some(layout.fg) {
+                    pill.last_fg = Some(layout.fg);
+                    window.set_text_color(pill.text_node, layout.fg);
+                }
+                if pill.last_label != layout.label {
+                    pill.last_label = layout.label.clone();
+                    window.set_text_paint_only(pill.text_node, layout.label.as_str());
+                }
+                if !pill.visible {
+                    pill.visible = true;
+                    window.set_motion_scalar(pill.box_node, PropertyKind::Opacity, 1.0);
+                }
             } else if pill.visible {
                 pill.visible = false;
-                let _ =
-                    window.set_layout_style(pill.box_node, LayoutStyle::default().display_none());
+                window.set_motion_scalar(pill.box_node, PropertyKind::Opacity, 0.0);
+                if !pill.last_label.is_empty() {
+                    pill.last_label = SmolStr::new_static("");
+                    window.set_text_paint_only(pill.text_node, "");
+                }
             }
         }
 

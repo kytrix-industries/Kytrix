@@ -321,6 +321,8 @@ pub struct PredictionBookEngine {
     pub imbalance: f64,
     pub max_total_shares: f64,
     pub has_snapshot: bool,
+    depth_dirty: bool,
+    depth_unit_computed: DepthYAxisUnit,
 }
 
 impl PredictionBookEngine {
@@ -344,6 +346,8 @@ impl PredictionBookEngine {
         self.imbalance = 0.0;
         self.max_total_shares = 0.0;
         self.has_snapshot = false;
+        self.depth_dirty = true;
+        self.depth_unit_computed = DepthYAxisUnit::Shares;
     }
 
     pub fn price_to_bps(price: f64) -> i32 {
@@ -355,6 +359,16 @@ impl PredictionBookEngine {
         book: &PredictionOrderBook,
         grouping_bps: u16,
         depth_unit: DepthYAxisUnit,
+    ) {
+        self.apply_snapshot_with_depth(book, grouping_bps, depth_unit, true);
+    }
+
+    pub fn apply_snapshot_with_depth(
+        &mut self,
+        book: &PredictionOrderBook,
+        grouping_bps: u16,
+        depth_unit: DepthYAxisUnit,
+        compute_depth: bool,
     ) {
         self.leg = Some(book.leg.clone());
         let ts = decimal_to_f64(book.tick_size);
@@ -372,7 +386,7 @@ impl PredictionBookEngine {
             Self::insert_raw_level(&mut self.raw_asks, lvl);
         }
         self.has_snapshot = true;
-        self.reconcile(grouping_bps, depth_unit);
+        self.reconcile_with_depth(grouping_bps, depth_unit, compute_depth);
     }
 
     pub fn apply_updates(
@@ -380,6 +394,16 @@ impl PredictionBookEngine {
         updates: &[PredictionOrderBookUpdate],
         grouping_bps: u16,
         depth_unit: DepthYAxisUnit,
+    ) -> bool {
+        self.apply_updates_with_depth(updates, grouping_bps, depth_unit, true)
+    }
+
+    pub fn apply_updates_with_depth(
+        &mut self,
+        updates: &[PredictionOrderBookUpdate],
+        grouping_bps: u16,
+        depth_unit: DepthYAxisUnit,
+        compute_depth: bool,
     ) -> bool {
         if updates.is_empty() {
             return false;
@@ -434,7 +458,7 @@ impl PredictionBookEngine {
                 }
             }
         }
-        self.reconcile(grouping_bps, depth_unit);
+        self.reconcile_with_depth(grouping_bps, depth_unit, compute_depth);
         true
     }
 
@@ -463,6 +487,15 @@ impl PredictionBookEngine {
     }
 
     pub fn reconcile(&mut self, grouping_bps: u16, depth_unit: DepthYAxisUnit) {
+        self.reconcile_with_depth(grouping_bps, depth_unit, true);
+    }
+
+    pub fn reconcile_with_depth(
+        &mut self,
+        grouping_bps: u16,
+        depth_unit: DepthYAxisUnit,
+        compute_depth: bool,
+    ) {
         let step = i32::from(snap_book_grouping(grouping_bps)) * 10;
 
         self.bids.clear();
@@ -596,13 +629,36 @@ impl PredictionBookEngine {
         };
         self.max_total_shares = cum_bid_shares.max(cum_ask_shares);
 
-        compute_depth_cumulative(&self.bid_levels_f64, depth_unit, &mut self.depth_bids);
-        compute_depth_cumulative(&self.ask_levels_f64, depth_unit, &mut self.depth_asks);
+        if compute_depth {
+            compute_depth_cumulative(&self.bid_levels_f64, depth_unit, &mut self.depth_bids);
+            compute_depth_cumulative(&self.ask_levels_f64, depth_unit, &mut self.depth_asks);
+            self.depth_dirty = false;
+            self.depth_unit_computed = depth_unit;
+        } else {
+            self.depth_dirty = true;
+        }
     }
+
+    pub fn ensure_depth(&mut self, depth_unit: DepthYAxisUnit) {
+        if self.depth_dirty || self.depth_unit_computed != depth_unit {
+            compute_depth_cumulative(&self.bid_levels_f64, depth_unit, &mut self.depth_bids);
+            compute_depth_cumulative(&self.ask_levels_f64, depth_unit, &mut self.depth_asks);
+            self.depth_dirty = false;
+            self.depth_unit_computed = depth_unit;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActiveDepthFlash {
+    pub seq: u64,
+    pub from_opacity: f32,
+    pub remaining_s: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct FlashGate {
+    seq: u64,
     start_s: f64,
     active_until_s: f64,
     cooldown_until_s: f64,
@@ -622,6 +678,7 @@ impl FlashGate {
 struct SideFlash {
     prev_sizes: AHashMap<i32, f64>,
     gates: AHashMap<i32, FlashGate>,
+    next_seq: u64,
 }
 
 impl SideFlash {
@@ -635,9 +692,11 @@ impl SideFlash {
                     .get(&row.bucket_key)
                     .is_some_and(|g| now_s < g.cooldown_until_s);
                 if !in_cooldown && self.gates.len() < MAX_TRACKED_GATES {
+                    self.next_seq = self.next_seq.wrapping_add(1).max(1);
                     self.gates.insert(
                         row.bucket_key,
                         FlashGate {
+                            seq: self.next_seq,
                             start_s: now_s,
                             active_until_s: now_s + DEPTH_FLASH_DURATION_S,
                             cooldown_until_s: now_s + DEPTH_FLASH_COOLDOWN_S,
@@ -659,6 +718,19 @@ impl SideFlash {
             return gate.opacity_at(now_s);
         }
         DEPTH_BAR_REST_OPACITY
+    }
+
+    fn active_flash_for(&self, bucket_key: i32, now_s: f64) -> Option<ActiveDepthFlash> {
+        let gate = self.gates.get(&bucket_key)?;
+        let remaining_s = (gate.active_until_s - now_s) as f32;
+        if !(remaining_s.is_finite() && remaining_s > 0.005) {
+            return None;
+        }
+        Some(ActiveDepthFlash {
+            seq: gate.seq,
+            from_opacity: gate.opacity_at(now_s),
+            remaining_s,
+        })
     }
 
     fn has_active(&self, now_s: f64) -> bool {
@@ -700,6 +772,14 @@ impl DepthFlashTracker {
 
     pub fn ask_opacity(&self, bucket_key: i32, now_s: f64) -> f32 {
         self.asks.opacity_for(bucket_key, now_s)
+    }
+
+    pub fn bid_active_flash(&self, bucket_key: i32, now_s: f64) -> Option<ActiveDepthFlash> {
+        self.bids.active_flash_for(bucket_key, now_s)
+    }
+
+    pub fn ask_active_flash(&self, bucket_key: i32, now_s: f64) -> Option<ActiveDepthFlash> {
+        self.asks.active_flash_for(bucket_key, now_s)
     }
 
     pub fn has_active_animations(&self, now_s: f64) -> bool {

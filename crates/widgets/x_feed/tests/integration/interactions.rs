@@ -1437,10 +1437,11 @@ fn compact_wire_empty_body_rebind_clears_previous_wire_text() {
     let empty_body_quote = sample_quote_post(202, t.as_i64(), 1, "", 200, 1, "Quoted only");
     push_live_post(&hub, empty_body_quote, Vec::new());
     h.pump_until(Duration::from_secs(3), |harness| {
-        find_slot_for_tweet(harness, 202) == Some(0)
+        find_slot_for_tweet(harness, 202).is_some()
     });
 
-    let wire_body = widget_ref(&h).view().slot_pool().slots()[0].wire_body_node();
+    let slot_202 = find_slot_for_tweet(&h, 202).expect("slot 202");
+    let wire_body = widget_ref(&h).view().slot_pool().slots()[slot_202].wire_body_node();
     let dom = h
         .dom_nodes()
         .into_iter()

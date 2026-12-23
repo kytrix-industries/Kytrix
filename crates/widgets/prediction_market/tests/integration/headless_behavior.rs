@@ -39,7 +39,7 @@ fn end_to_end_multi_outcome_interactions_and_ui_gates() {
             .stage()
             .pane_widget_ref::<PredictionMarketWidget>(&h.primary_pane)
             .unwrap();
-        w.outcomes().rows.len() == 16 && !w.book().bids.is_empty() && !w.trades().rows.is_empty()
+        w.outcomes().rows.len() == 16 && !w.book().bids.is_empty()
     });
 
     {
