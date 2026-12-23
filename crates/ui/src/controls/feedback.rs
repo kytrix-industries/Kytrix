@@ -508,7 +508,8 @@ pub struct RatioBarHandle {
     root: NodeId,
     up_node: NodeId,
     down_node: NodeId,
-    up_ratio: Rc<Cell<f32>>,
+    up_ratio: f32,
+    gpu_ratio: Option<Rc<Cell<f32>>>,
 }
 
 impl RatioBarHandle {
@@ -517,15 +518,37 @@ impl RatioBarHandle {
     }
 
     pub fn up_ratio(&self) -> f32 {
-        self.up_ratio.get()
+        self.gpu_ratio
+            .as_ref()
+            .map_or(self.up_ratio, |cell| cell.get())
     }
 
     pub fn set_ratio(&mut self, window: &mut Window, up_ratio: f32) -> bool {
         let r = clamp01(up_ratio);
-        if (self.up_ratio.get() - r).abs() <= 1e-4 || !window.is_alive(self.root) {
+        if (self.up_ratio() - r).abs() <= 1e-4 || !window.is_alive(self.root) {
             return false;
         }
-        self.up_ratio.set(r);
+        self.up_ratio = r;
+        match &self.gpu_ratio {
+            Some(cell) => cell.set(r),
+            None => {
+                let cell = Rc::new(Cell::new(r));
+                let track = self.root;
+                let up_node = self.up_node;
+                let down_node = self.down_node;
+                let ratio_lay = Rc::clone(&cell);
+                window.on_layout_change(track, move |_, win| {
+                    sync_ratio_bar_rects(win, track, up_node, down_node, ratio_lay.get());
+                });
+                for anc in ancestor_scroll_nodes(window, track) {
+                    let ratio_sc = Rc::clone(&cell);
+                    window.on_scroll_change_owned(anc, track, move |_, win| {
+                        sync_ratio_bar_rects(win, track, up_node, down_node, ratio_sc.get());
+                    });
+                }
+                self.gpu_ratio = Some(cell);
+            }
+        }
         sync_ratio_bar_rects(window, self.root, self.up_node, self.down_node, r);
         true
     }
@@ -540,52 +563,47 @@ widget_struct! {
 impl RatioBar {
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> RatioBarHandle {
         let r = clamp01(self.up_ratio);
+        let gap = if r > 0.001 && 1.0 - r > 0.001 {
+            RATIO_BAR_GAP_PX
+        } else {
+            0.0
+        };
         let track = ctx.mount_box(
             parent,
-            row_w(0.0)
+            row_w(gap)
                 .height(self.height)
                 .flex_shrink(0.0)
                 .relative()
                 .overflow_hidden(),
             VisualStyle::default().with_radius(ctx.theme.radius.base),
         );
-        let seg_lay = ls()
-            .absolute()
-            .inset_xy(px(0.0), px(0.0))
-            .size(px(1.0), self.height);
+        let seg_lay = |frac: f32| {
+            if frac > 0.001 {
+                ls().height_percent(1.0).flex_grow(frac)
+            } else {
+                ls().height_percent(1.0).width(px(0.0)).flex_shrink(0.0)
+            }
+        };
         let up_node = ctx.mount_box(
             track,
-            seg_lay.clone(),
+            seg_lay(r),
             VisualStyle::default().with_background(ctx.theme.palette.market_up),
         );
         ctx.set_pointer_transparent(up_node);
         ctx.set_a11y_hidden(up_node, true);
-        ctx.window.set_motion_rect(up_node, [0.0; 4]);
         let down_node = ctx.mount_box(
             track,
-            seg_lay,
+            seg_lay(1.0 - r),
             VisualStyle::default().with_background(ctx.theme.palette.market_down),
         );
         ctx.set_pointer_transparent(down_node);
         ctx.set_a11y_hidden(down_node, true);
-        ctx.window.set_motion_rect(down_node, [0.0; 4]);
-        let up_ratio = Rc::new(Cell::new(r));
-        let ratio_lay = Rc::clone(&up_ratio);
-        ctx.window.on_layout_change(track, move |_, win| {
-            sync_ratio_bar_rects(win, track, up_node, down_node, ratio_lay.get());
-        });
-        for anc in ancestor_scroll_nodes(ctx.window, track) {
-            let ratio_sc = Rc::clone(&up_ratio);
-            ctx.window
-                .on_scroll_change_owned(anc, track, move |_, win| {
-                    sync_ratio_bar_rects(win, track, up_node, down_node, ratio_sc.get());
-                });
-        }
         RatioBarHandle {
             root: track,
             up_node,
             down_node,
-            up_ratio,
+            up_ratio: r,
+            gpu_ratio: None,
         }
     }
 }

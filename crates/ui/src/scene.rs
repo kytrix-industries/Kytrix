@@ -143,6 +143,27 @@ impl DisplayList {
             });
         }
     }
+    pub(crate) fn push_tex_quad_batch(&mut self, start_idx: u32, cnt: u32, source: TexSource) {
+        if cnt == 0 {
+            return;
+        }
+        if let Some(RenderBatch::TexQuads {
+            start,
+            count,
+            source: last_src,
+        }) = self.items.last_mut()
+            && *last_src == source
+            && *start + *count == start_idx
+        {
+            *count += cnt;
+        } else {
+            self.items.push(RenderBatch::TexQuads {
+                start: start_idx,
+                count: cnt,
+                source,
+            });
+        }
+    }
     pub fn emit_chart(&mut self, mut c: ChartDrawItem) {
         if !c.tess.is_empty() {
             c.clip_id = self.current_clip();
@@ -895,25 +916,33 @@ impl Painter<'_> {
             return;
         }
         let has_spans = c_opt.is_some_and(|c| !c.spans.is_empty());
-        let style = Window::text_style_for(
-            self.w.tree(),
-            c_opt.and_then(|c| c.style_override.as_ref()),
-            node,
-        );
+        let owned_style;
+        let style = match c_opt.and_then(|c| c.style_override.as_ref()) {
+            Some(s) => s,
+            None => {
+                owned_style = Window::text_style_for(self.w.tree(), None, node);
+                &owned_style
+            }
+        };
         let base_color = (!has_spans).then_some(style.color);
+        let style_align = style.align;
+        let style_fs = style.font_size.0;
+        let style_lh = style.line_height;
         let lw = local_w.max(lr.size.width.0);
-        let res = if ed_opt.is_some() && style.align == TextAlign::End {
+        let res = if ed_opt.is_some() && style_align == TextAlign::End {
             3.0
         } else {
             0.0
         };
         let max_w = (lw > 0.0).then_some((lw - res).max(1.0) + 0.01);
         let shaped = match c_opt {
-            Some(c) => self.shaper.shape(&c.text, &c.spans, &style, max_w),
-            None => self.shaper.shape("", &[], &style, max_w),
+            Some(c) => self.shaper.shape(&c.text, &c.spans, style, max_w),
+            None => self.shaper.shape("", &[], style, max_w),
         };
+        let ed_style = ed_opt.map(|_| style.clone());
         let dpr = self.dpr;
         if let Some(ed_id) = ed_opt {
+            let ed_style = ed_style.expect("editor style");
             let (focused, d_lo, d_hi, soff, aff, c_byte, c_col, s_col, ph_col, ph_shaped) = {
                 let ed = self.w.editors_mut().get_mut(&ed_id).expect("mapped editor");
                 let focused = self.focused_node == Some(ed_id);
@@ -923,7 +952,7 @@ impl Painter<'_> {
                 let (lo, hi) = ed.selection.range();
                 let ph_shaped = ed
                     .should_show_placeholder()
-                    .then(|| self.shaper.shape(&ed.placeholder, &[], &style, max_w));
+                    .then(|| self.shaper.shape(&ed.placeholder, &[], &ed_style, max_w));
                 (
                     focused,
                     ed.buffer_byte_to_display_byte(lo),
@@ -940,10 +969,7 @@ impl Painter<'_> {
             self.w
                 .editor_layouts_mut()
                 .insert(ed_id, Arc::clone(&shaped));
-            let (fs, def_lh) = (
-                style.font_size.0,
-                (style.font_size.0 * style.line_height).max(style.font_size.0 + 2.0),
-            );
+            let (fs, def_lh) = (style_fs, (style_fs * style_lh).max(style_fs + 2.0));
             let ref_l = ph_shaped
                 .as_deref()
                 .and_then(|p| p.lines.first())
@@ -980,7 +1006,7 @@ impl Painter<'_> {
             }
             if focused {
                 let cr = if shaped.lines.is_empty() {
-                    let cx = match style.align {
+                    let cx = match style_align {
                         TextAlign::End => (lr.size.width.0 - 1.5).max(0.0),
                         TextAlign::Center => (lr.size.width.0 * 0.5).max(0.0),
                         TextAlign::Start => 0.0,
@@ -988,7 +1014,7 @@ impl Painter<'_> {
                     lrect([cx, 0.0, 1.5, content_h])
                 } else {
                     let mut cr = shaped.caret_rect(c_byte, aff);
-                    if style.align == TextAlign::End && c_byte == text_len {
+                    if style_align == TextAlign::End && c_byte == text_len {
                         cr.origin.x = px(cr.origin.x.0 + 1.5);
                     }
                     cr
@@ -1021,7 +1047,7 @@ impl Painter<'_> {
                     && l.runs.iter().any(|r| r.has_cjk)
                 {
                     cjk_row_center_y = Some(cy);
-                    tr[1] = cy - opt_center(l, style.font_size.0) * dpr;
+                    tr[1] = cy - opt_center(l, style_fs) * dpr;
                 } else if let Some(cy) = row_cy
                     && let [run] = l.runs.as_slice()
                     && let Some(actual_mid) = self.atlas.latin_cap_mid_px(
@@ -1038,7 +1064,7 @@ impl Painter<'_> {
                     tr[1] = (cy + actual_mid).round() - run.baseline * dpr;
                 } else {
                     let target_center_y = row_cy.unwrap_or(dr[1] + dr[3] * 0.5);
-                    tr[1] = target_center_y - opt_center(l, style.font_size.0) * dpr;
+                    tr[1] = target_center_y - opt_center(l, style_fs) * dpr;
                 }
             }
             if let Some(cy) = cjk_row_center_y {
@@ -1152,14 +1178,13 @@ impl Painter<'_> {
         mid: u32,
         color_override: Option<Color>,
     ) {
-        let (dpr, atlas_sz) = (self.dpr, self.atlas.page_size() as f32);
+        let dpr = self.dpr;
+        let inv = 1.0 / (self.atlas.page_size() as f32).max(1.0);
         let hint_grid = dpr < 2.0;
+        let cid = self.w.display_list().current_clip();
         for run in shaped.lines.iter().flat_map(|l| &l.runs) {
-            let (col, cid, dev_fs) = (
-                premul_opt(color_override.unwrap_or(run.color), op),
-                self.w.display_list().current_clip(),
-                run.font_size * dpr,
-            );
+            let col = premul_opt(color_override.unwrap_or(run.color), op);
+            let dev_fs = run.font_size * dpr;
             let base_key = GlyphKey::new(
                 run.font_key,
                 0,
@@ -1171,12 +1196,18 @@ impl Painter<'_> {
                 &run.normalized_coords,
             );
             let run_base_y = dr[1] + run.baseline * dpr;
+            let dl = self.w.display_list_mut();
+            dl.tex_quads.reserve(run.glyphs.len());
+            let mut batch_page: Option<u16> = None;
+            let mut batch_start = dl.tex_quads.len() as u32;
+            let mut batch_count = 0u32;
             for g in &run.glyphs {
                 let (gx, gy) = (dr[0] + g.x * dpr, run_base_y + g.y * dpr);
+                let gxf = gx.floor();
                 let mut key = base_key;
                 key.glyph_id = g.glyph_id;
                 if !hint_grid {
-                    key.subpx_x = ((gx.fract().rem_euclid(1.0) * 4.0).floor() as u8).min(3);
+                    key.subpx_x = (((gx - gxf) * 4.0) as u8).min(3);
                 }
                 if let Some(e) = self.atlas.get_or_rasterize(
                     &run.font_data,
@@ -1184,22 +1215,48 @@ impl Painter<'_> {
                     &run.normalized_coords,
                     self.gpu_fence,
                 ) {
-                    let q = TexQuad::glyph(
-                        [
-                            gx.floor() + e.bearing_x as f32,
+                    if batch_page != Some(e.page) {
+                        if let Some(prev_page) = batch_page {
+                            dl.push_tex_quad_batch(
+                                batch_start,
+                                batch_count,
+                                TexSource::Atlas(prev_page),
+                            );
+                        }
+                        batch_page = Some(e.page);
+                        batch_start = dl.tex_quads.len() as u32;
+                        batch_count = 0;
+                    }
+                    let ax = f32::from(e.x);
+                    let ay = f32::from(e.y);
+                    let aw = f32::from(e.width);
+                    let ah = f32::from(e.height);
+                    dl.tex_quads.push(TexQuad {
+                        rect: [
+                            gxf + e.bearing_x as f32,
                             gy.round() - e.bearing_y as f32,
+                            aw,
+                            ah,
                         ],
-                        [e.x, e.y, e.width, e.height],
-                        atlas_sz,
-                        col,
-                        cid,
-                        mid,
-                        e.kind == AtlasKind::Color,
-                    );
-                    self.w
-                        .display_list_mut()
-                        .emit_tex_quad(q, TexSource::Atlas(e.page));
+                        uv: [ax * inv, ay * inv, (ax + aw) * inv, (ay + ah) * inv],
+                        color: col,
+                        radii: [0.0; 4],
+                        meta: [
+                            cid,
+                            mid,
+                            if e.kind == AtlasKind::Color {
+                                TexQuad::MODE_COLOR
+                            } else {
+                                TexQuad::MODE_MASK
+                            },
+                            0,
+                        ],
+                    });
+                    batch_count += 1;
                 }
+            }
+            if let Some(last_page) = batch_page {
+                dl.push_tex_quad_batch(batch_start, batch_count, TexSource::Atlas(last_page));
             }
             if run.advance > 0.0 && run.underline {
                 let r = [

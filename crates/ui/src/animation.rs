@@ -1758,6 +1758,9 @@ impl MotionTable {
     }
 
     pub(crate) fn sync_bounds_from_display_list(&mut self, dl: &DisplayList) {
+        if self.meta.len() <= 1 {
+            return;
+        }
         for m in &mut self.meta {
             m.outset = [0.0; 4];
             m.extra_rect = None;

@@ -481,6 +481,7 @@ pub struct GlyphAtlas {
     hard_max_pages: usize,
     pages: Vec<AtlasPage>,
     glyph_map: AHashMap<GlyphKey, Option<AtlasEntry>>,
+    pages_touched_mask: u64,
     pending_uploads: Vec<AtlasDirtyRect>,
     native_rasterizer: Box<dyn GlyphRasterizer>,
     skrifa: SkrifaGlyphRasterizer,
@@ -528,6 +529,7 @@ impl GlyphAtlas {
                 .min(HARD_MAX_ATLAS_PAGES),
             pages: Vec::with_capacity(soft_max),
             glyph_map: AHashMap::with_capacity(1024),
+            pages_touched_mask: 0,
             pending_uploads: Vec::with_capacity(64),
             native_rasterizer: rasterizer,
             skrifa: SkrifaGlyphRasterizer::default(),
@@ -605,6 +607,16 @@ impl GlyphAtlas {
 
     pub fn begin_frame(&mut self, frame: u64, _completed_gpu_fence: u64) {
         self.current_frame = frame;
+        self.pages_touched_mask = 0;
+    }
+
+    #[inline(always)]
+    fn mark_page_used(&mut self, page: u16) {
+        let bit = 1u64 << (page & 63);
+        if (self.pages_touched_mask & bit) == 0 {
+            self.pages_touched_mask |= bit;
+            self.pages[page as usize].last_used_frame = self.current_frame;
+        }
     }
 
     fn font_has_color_tables(
@@ -779,7 +791,7 @@ impl GlyphAtlas {
     ) -> Option<AtlasEntry> {
         if let Some(&opt) = self.glyph_map.get(&key) {
             let entry = opt?;
-            self.pages[entry.page as usize].last_used_frame = self.current_frame;
+            self.mark_page_used(entry.page);
             return Some(entry);
         }
         self.rasterize_miss_with_font(font_data, key, normalized_coords)
@@ -795,7 +807,7 @@ impl GlyphAtlas {
     ) -> Option<AtlasEntry> {
         let blob = &font_data.data;
         let retain_fn = || -> Arc<dyn AsRef<[u8]> + Send + Sync> { Arc::new(blob.clone()) };
-        self.rasterize_with_key(
+        self.rasterize_with_key_miss(
             key,
             blob.id(),
             font_data.index,
@@ -850,9 +862,30 @@ impl GlyphAtlas {
     ) -> Option<AtlasEntry> {
         if let Some(&opt) = self.glyph_map.get(&key) {
             let entry = opt?;
-            self.pages[entry.page as usize].last_used_frame = self.current_frame;
+            self.mark_page_used(entry.page);
             return Some(entry);
         }
+        self.rasterize_with_key_miss(
+            key,
+            font_id,
+            face_index,
+            font_bytes,
+            font_arc_retain,
+            normalized_coords,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rasterize_with_key_miss(
+        &mut self,
+        key: GlyphKey,
+        font_id: u64,
+        face_index: u32,
+        font_bytes: &[u8],
+        font_arc_retain: Option<RetainFontBlobFn<'_>>,
+        normalized_coords: &[i16],
+    ) -> Option<AtlasEntry> {
         let size = (key.size_q as f32 * 0.25).max(0.25);
         let skew_deg = key.slant_q as f32 * 0.5;
         let hint_grid = key.hint_grid();
@@ -975,6 +1008,7 @@ impl GlyphAtlas {
             last_used_frame: self.current_frame,
             backing: vec![0u8; s as usize * s as usize * bpp],
         });
+        self.pages_touched_mask |= 1u64 << (i & 63);
         i
     }
 
@@ -988,6 +1022,7 @@ impl GlyphAtlas {
         p.backing.resize(need_len, 0);
         p.backing.fill(0);
         (p.epoch, p.last_used_frame) = (epoch, self.current_frame);
+        self.pages_touched_mask |= 1u64 << (v & 63);
         self.glyph_map.retain(|_, e| e.is_none_or(|e| e.page != v));
         self.pending_uploads.retain(|u| u.page != v);
         v
@@ -1019,7 +1054,7 @@ impl GlyphAtlas {
                     .then(|| p.allocator.allocate(sz).map(|a| (i as u16, a.rectangle)))
                     .flatten()
             }) {
-            self.pages[hit.0 as usize].last_used_frame = self.current_frame;
+            self.mark_page_used(hit.0);
             hit
         } else {
             let epoch = self.next_epoch;
@@ -1066,17 +1101,22 @@ impl GlyphAtlas {
         let bot_rel = top_rel + i32::from(h);
         let (ink_top_rel, ink_bot_rel) = if kind == AtlasKind::Mask {
             let mut min_row = None;
-            let mut max_row = 0usize;
             for row in 0..h as usize {
                 let off = row * sr;
                 if pixels[off..off + sr].iter().any(|&a| a > 24) {
-                    if min_row.is_none() {
-                        min_row = Some(row);
-                    }
-                    max_row = row;
+                    min_row = Some(row);
+                    break;
                 }
             }
             if let Some(first) = min_row {
+                let mut max_row = first;
+                for row in (first + 1..h as usize).rev() {
+                    let off = row * sr;
+                    if pixels[off..off + sr].iter().any(|&a| a > 24) {
+                        max_row = row;
+                        break;
+                    }
+                }
                 (
                     (top_rel + first as i32).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
                     (top_rel + max_row as i32 + 1).clamp(i32::from(i16::MIN), i32::from(i16::MAX))

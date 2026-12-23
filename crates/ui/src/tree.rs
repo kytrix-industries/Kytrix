@@ -483,6 +483,9 @@ impl ScrollStore {
     pub fn new() -> Self {
         Self::default()
     }
+    pub fn is_empty(&self) -> bool {
+        self.containers.is_empty()
+    }
     pub fn set_scroll(&mut self, node: NodeId, axes: ScrollAxes) {
         self.containers
             .entry(node)

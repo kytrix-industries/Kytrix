@@ -203,7 +203,7 @@ pub struct Window {
     clipboard: Box<dyn Clipboard>,
     applied_states: AHashMap<NodeId, u8>,
     state_source_dependents: AHashMap<NodeId, SmallVec<[NodeId; 2]>>,
-    dirty_state_nodes: SmallVec<[NodeId; 8]>,
+    dirty_state_nodes: AHashSet<NodeId>,
     last_reconcile_focus: (Option<NodeId>, bool),
     last_reconcile_pressed: Option<NodeId>,
     last_reconcile_capture: Option<NodeId>,
@@ -290,7 +290,7 @@ impl Window {
             clipboard: Box::new(String::new()),
             applied_states: AHashMap::new(),
             state_source_dependents: AHashMap::new(),
-            dirty_state_nodes: SmallVec::new(),
+            dirty_state_nodes: AHashSet::new(),
             last_reconcile_focus: (None, false),
             last_reconcile_pressed: None,
             last_reconcile_capture: None,
@@ -1951,8 +1951,13 @@ impl Window {
         let key = self.applied_states.get(&node).copied().unwrap_or(0);
         resolve_target(style, key).shadow
     }
-    fn link_state_dependents(&mut self, node: NodeId, style: &NodeStateStyle) {
-        if let Some(src) = style.state_source
+    fn link_state_dependents(
+        &mut self,
+        node: NodeId,
+        state_source: Option<NodeId>,
+        container_src: Option<NodeId>,
+    ) {
+        if let Some(src) = state_source
             && src != node
         {
             let list = self.state_source_dependents.entry(src).or_default();
@@ -1960,7 +1965,7 @@ impl Window {
                 list.push(node);
             }
         }
-        if let Some((c, _)) = style.container_active.as_deref().copied()
+        if let Some(c) = container_src
             && c != node
         {
             let list = self.state_source_dependents.entry(c).or_default();
@@ -2046,18 +2051,15 @@ impl Window {
             }
             self.motion_dirty = true;
         }
+        let state_source = style.state_source;
+        let container_src = style.container_active.as_deref().map(|&(c, _)| c);
         if let Some(prev) = self.state_styles.insert(node, style) {
             self.unlink_state_dependents(node, &prev);
         }
-        let inserted = self
-            .state_styles
-            .get(&node)
-            .expect("inserted state style")
-            .clone();
-        self.link_state_dependents(node, &inserted);
+        self.link_state_dependents(node, state_source, container_src);
         self.applied_states.entry(node).or_default();
-        if !self.dirty_state_nodes.contains(&node) {
-            self.dirty_state_nodes.push(node);
+        if !self.reconcile_dirty {
+            self.dirty_state_nodes.insert(node);
         }
         self.tree.mark_dirty(node, DirtyFlags::PAINT);
         self.pacer.request_redraw();
@@ -2354,11 +2356,12 @@ impl Window {
             self.purge_removed(&nodes, |n| set.contains(&n));
             (tip, owned)
         };
-        let (has_ed, has_st, has_dep, has_sc) = (
+        let (has_ed, has_st, has_dep, has_sc, has_dirty_st) = (
             !self.editors.is_empty(),
             !self.state_styles.is_empty(),
             !self.state_source_dependents.is_empty(),
             !self.node_scopes.is_empty(),
+            !self.dirty_state_nodes.is_empty(),
         );
         for n in nodes {
             self.timeline.cancel_node(n);
@@ -2408,13 +2411,16 @@ impl Window {
             if has_st {
                 if let Some(prev) = self.state_styles.remove(&n) {
                     self.unlink_state_dependents(n, &prev);
+                    if has_dirty_st {
+                        self.dirty_state_nodes.remove(&n);
+                    }
                 }
                 self.applied_states.remove(&n);
             }
             if has_dep && let Some(deps) = self.state_source_dependents.remove(&n) {
                 for d in deps {
-                    if self.tree.is_alive(d) && !self.dirty_state_nodes.contains(&d) {
-                        self.dirty_state_nodes.push(d);
+                    if self.tree.is_alive(d) && !self.reconcile_dirty {
+                        self.dirty_state_nodes.insert(d);
                     }
                 }
             }
@@ -2592,6 +2598,9 @@ impl Window {
     }
 
     fn ancestor_scroll(&self, node: NodeId) -> (f32, f32) {
+        if self.scroll.is_empty() {
+            return (0.0, 0.0);
+        }
         std::iter::successors(self.tree.parent(node), |&n| self.tree.parent(n))
             .take(4096)
             .filter_map(|anc| self.scroll.get(anc))
@@ -2791,7 +2800,7 @@ impl Window {
                     );
                 }
             }
-            for n in self.dirty_state_nodes.drain(..) {
+            for n in self.dirty_state_nodes.drain() {
                 if self.state_styles.contains_key(&n) {
                     candidates.push(n);
                 }
@@ -3005,18 +3014,22 @@ impl Window {
                 .map_or(0.0, |r| r.offset.0.max(0.0) + r.width.0.max(0.0));
             sh.max(fr) * dpr
         });
-        let state_pad = self.state_styles.get(&node).map_or(0.0, |s| {
-            let fr = s
-                .focus_ring
-                .map_or(0.0, |r| (r.offset.0.max(0.0) + r.width.0.max(0.0)) * dpr);
-            let sh = s
-                .targets()
-                .filter_map(|t| t.shadow)
-                .map(shadow_ext)
-                .fold(0.0f32, f32::max)
-                * dpr;
-            fr.max(sh)
-        });
+        let state_pad = if self.state_styles.is_empty() {
+            0.0
+        } else {
+            self.state_styles.get(&node).map_or(0.0, |s| {
+                let fr = s
+                    .focus_ring
+                    .map_or(0.0, |r| (r.offset.0.max(0.0) + r.width.0.max(0.0)) * dpr);
+                let sh = s
+                    .targets()
+                    .filter_map(|t| t.shadow)
+                    .map(shadow_ext)
+                    .fold(0.0f32, f32::max)
+                    * dpr;
+                fr.max(sh)
+            })
+        };
         vis_pad.max(state_pad) + 2.0 * dpr
     }
 
@@ -3236,8 +3249,9 @@ impl Window {
                 && self.tree.dirty.paint_nodes.is_empty()
                 && self.tree.dirty.removed_rects.is_empty()
                 && self.tree.dirty.layout_roots.is_empty());
-        let mut tracked_dirty = Vec::new();
+        let mut tracked_dirty: SmallVec<[NodeId; 16]> = SmallVec::new();
         let mut damage: Option<[f32; 4]> = None;
+        let pre_paint_len = self.tree.dirty.paint_nodes.len();
         if !full_damage {
             if let Some(pr) = self.pending_popup_damage.take() {
                 damage = union_phys_rect(damage, pr);
@@ -3266,36 +3280,59 @@ impl Window {
             self.pending_popup_damage = None;
         }
         let (did_cascade, did_layout, layout_report) = self.run_layout_phase(shaper);
-        let changed_layout = self.layout.take_changed_nodes();
+        let has_changed_layout = !self.layout.changed_nodes().is_empty();
         if !full_damage {
             if let Some(pr) = self.pending_popup_damage.take() {
                 damage = union_phys_rect(damage, pr);
             }
-            for (n, prev_phys) in changed_layout {
-                let pad = self.node_visual_pad(n, dpr);
-                if prev_phys[2] > 0.0 && prev_phys[3] > 0.0 {
-                    damage = union_phys_rect(
-                        damage,
-                        [
-                            prev_phys[0] - pad,
-                            prev_phys[1] - pad,
-                            prev_phys[2] + pad * 2.0,
-                            prev_phys[3] + pad * 2.0,
-                        ],
-                    );
-                }
-                if self.tree.is_alive(n) {
-                    damage = union_phys_rect(damage, self.node_screen_phys_rect(n, dpr));
+            if has_changed_layout {
+                let (vp_w, vp_h) = (vp[0] as f32, vp[1] as f32);
+                for &(n, prev_phys, new_phys) in self.layout.changed_nodes() {
+                    if let Some(d) = damage
+                        && d[0] <= 0.0
+                        && d[1] <= 0.0
+                        && d[0] + d[2] >= vp_w
+                        && d[1] + d[3] >= vp_h
+                    {
+                        break;
+                    }
+                    let pad = self.node_visual_pad(n, dpr);
+                    if prev_phys[2] > 0.0 && prev_phys[3] > 0.0 {
+                        damage = union_phys_rect(
+                            damage,
+                            [
+                                prev_phys[0] - pad,
+                                prev_phys[1] - pad,
+                                prev_phys[2] + pad * 2.0,
+                                prev_phys[3] + pad * 2.0,
+                            ],
+                        );
+                    }
+                    if new_phys[2] > 0.0 && new_phys[3] > 0.0 {
+                        damage = union_phys_rect(
+                            damage,
+                            [
+                                new_phys[0] - pad,
+                                new_phys[1] - pad,
+                                new_phys[2] + pad * 2.0,
+                                new_phys[3] + pad * 2.0,
+                            ],
+                        );
+                    }
                 }
             }
-            for &n in &tracked_dirty {
-                if self.tree.is_alive(n) {
-                    damage = union_phys_rect(damage, self.node_screen_phys_rect(n, dpr));
+            if did_layout || has_changed_layout {
+                for &n in &tracked_dirty {
+                    if self.tree.is_alive(n) {
+                        damage = union_phys_rect(damage, self.node_screen_phys_rect(n, dpr));
+                    }
                 }
             }
-            for &n in &self.tree.dirty.paint_nodes {
-                if self.tree.is_alive(n) {
-                    damage = union_phys_rect(damage, self.node_screen_phys_rect(n, dpr));
+            if self.tree.dirty.paint_nodes.len() > pre_paint_len {
+                for &n in &self.tree.dirty.paint_nodes[pre_paint_len..] {
+                    if self.tree.is_alive(n) {
+                        damage = union_phys_rect(damage, self.node_screen_phys_rect(n, dpr));
+                    }
                 }
             }
             if self.motion_dirty {
@@ -3307,6 +3344,7 @@ impl Window {
         } else {
             self.pending_popup_damage = None;
         }
+        self.layout.clear_changed_nodes();
         let frame_damage_state = if full_damage || did_cascade {
             DamageState::Full
         } else {

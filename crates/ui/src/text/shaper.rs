@@ -415,11 +415,8 @@ pub fn compute_box_metrics(ascent: f32, descent: f32, line_height: f32) -> (f32,
     (over, under)
 }
 
-fn compute_font_opt_ratios(font: &FontData) -> (f32, f32) {
-    let Ok(fref) = SkrifaFontRef::from_index(font.data.as_ref(), font.index) else {
-        return (0.35, 0.35);
-    };
-    let m = Metrics::new(&fref, Size::unscaled(), LocationRef::default());
+fn compute_font_opt_ratios_ref(fref: &SkrifaFontRef<'_>) -> (f32, f32) {
+    let m = Metrics::new(fref, Size::unscaled(), LocationRef::default());
     let upem = m.units_per_em.max(1) as f32;
     let cap_mid_ratio = m
         .cap_height
@@ -429,11 +426,18 @@ fn compute_font_opt_ratios(font: &FontData) -> (f32, f32) {
         .charmap()
         .map('\u{4E2D}')
         .and_then(|gid| {
-            GlyphMetrics::new(&fref, Size::unscaled(), LocationRef::default()).bounds(gid)
+            GlyphMetrics::new(fref, Size::unscaled(), LocationRef::default()).bounds(gid)
         })
         .filter(|b| b.y_max > b.y_min)
         .map_or(cap_mid_ratio, |b| ((b.y_max + b.y_min) * 0.5) / upem);
     (cap_mid_ratio, cjk_mid_ratio)
+}
+
+fn compute_font_opt_ratios(font: &FontData) -> (f32, f32) {
+    let Ok(fref) = SkrifaFontRef::from_index(font.data.as_ref(), font.index) else {
+        return (0.35, 0.35);
+    };
+    compute_font_opt_ratios_ref(&fref)
 }
 
 pub(crate) fn is_cjk_char(c: char) -> bool {
@@ -591,7 +595,7 @@ impl FastFont {
         let lh = fs * lh_mult.max(0.8);
         let (over, under) = compute_box_metrics(asc, desc, lh);
         let cap = resolve_cap_height(m.cap_height.unwrap_or(0.0), 1.0, fs);
-        let (cap_mid_ratio, cjk_mid_ratio) = compute_font_opt_ratios(&data);
+        let (cap_mid_ratio, cjk_mid_ratio) = compute_font_opt_ratios_ref(&fref);
         let key = (data.data.id(), data.index);
         Some(Self {
             data,
@@ -635,7 +639,7 @@ pub(crate) struct FastShaperTable {
     fonts: [Option<FastFont>; 2],
     fs: f32,
     tab_adv: f32,
-    ellipsis: Option<(u8, u16, f32)>,
+    ellipsis: Option<Option<(u8, u16, f32)>>,
     ascii: [Option<(u16, f32)>; 95],
     extra_l1: [(char, u8, u16, f32); 256],
     extra: AHashMap<char, Option<(u8, u16, f32)>>,
@@ -707,15 +711,11 @@ impl FastShaperTable {
             }
             ascii[(b - 0x20) as usize] = Some((gid_u16, adv));
         }
-        let ellipsis = [Some(&f0), f1.as_ref()]
-            .into_iter()
-            .enumerate()
-            .find_map(|(i, f)| f?.lookup('\u{2026}', fs).map(|(g, a)| (i as u8, g, a)));
         Some(Self {
             fonts: [Some(f0), f1],
             fs,
             tab_adv: if tab { max_d } else { 0.0 },
-            ellipsis,
+            ellipsis: None,
             ascii,
             extra_l1: [('\0', 0, 0, 0.0); 256],
             extra: AHashMap::new(),
@@ -750,7 +750,7 @@ impl FastShaperTable {
     }
 
     fn apply_fast_ellipsis(
-        &self,
+        &mut self,
         runs: &mut Vec<ShapedRun>,
         clusters: &mut Vec<ShapedCluster>,
         lim: f32,
@@ -758,7 +758,14 @@ impl FastShaperTable {
         color: Color,
         bl: f32,
     ) -> Option<f32> {
-        let (e_fi, e_gid, e_adv) = self.ellipsis?;
+        let fs = self.fs;
+        let (e_fi, e_gid, e_adv) = (*self.ellipsis.get_or_insert_with(|| {
+            self.fonts.iter().enumerate().find_map(|(i, f)| {
+                f.as_ref()?
+                    .lookup('\u{2026}', fs)
+                    .map(|(g, a)| (i as u8, g, a))
+            })
+        }))?;
         let e_step = (e_adv + ls).max(0.0);
         let budget = (lim - e_step).max(0.0);
         let (mut kept, mut stopped) = (0.0f32, false);
@@ -1055,7 +1062,9 @@ fn is_fast_extra(c: char) -> bool {
     matches!(c, '\u{00B7}' | '\u{2013}' | '\u{2014}' | '\u{2022}' | '\u{3000}'..='\u{303F}' | '\u{4E00}'..='\u{9FFF}' | '\u{FF00}'..='\u{FFEF}')
 }
 
-const CACHE_GEN_CAP: usize = 2048;
+const CACHE_GEN_CAP: usize = 4096;
+
+type ShapedCacheMap = AHashMap<u64, (CacheKey, Arc<ShapedParagraph>)>;
 
 #[derive(Default)]
 pub struct TextShaper {
@@ -1063,11 +1072,11 @@ pub struct TextShaper {
     system_fonts_loaded: bool,
     locale: Option<Language>,
     locale_hash: u64,
-    fast_tables: AHashMap<FastKey, Option<FastShaperTable>>,
-    ellipsis_cache: AHashMap<(FastKey, i16), ShapedRun>,
+    fast_tables: AHashMap<FastKey, Option<Box<FastShaperTable>>>,
+    ellipsis_cache: Option<Box<AHashMap<(FastKey, i16), ShapedRun>>>,
     font_opt_ratios: AHashMap<FontKey, (f32, f32)>,
-    cache_hot: AHashMap<u64, (CacheKey, Arc<ShapedParagraph>)>,
-    cache_warm: AHashMap<u64, (CacheKey, Arc<ShapedParagraph>)>,
+    cache_hot: ShapedCacheMap,
+    cache_warm: Option<Box<ShapedCacheMap>>,
 }
 
 impl TextShaper {
@@ -1101,12 +1110,17 @@ impl TextShaper {
             None => 0,
         };
         self.cache_hot.clear();
-        self.cache_warm.clear();
+        if let Some(warm) = &mut self.cache_warm {
+            warm.clear();
+        }
         self.fast_tables.clear();
-        self.ellipsis_cache.clear();
+        if let Some(ec) = &mut self.ellipsis_cache {
+            ec.clear();
+        }
         true
     }
 
+    #[inline]
     pub fn shape(
         &mut self,
         text: &str,
@@ -1134,16 +1148,39 @@ impl TextShaper {
         {
             return Arc::clone(v);
         }
-        if let Some((k, v)) = self.cache_warm.get(&hash)
+        self.shape_miss(text, spans, style, (fs, lh, ls), mw, fields, hash)
+    }
+
+    fn rotate_cache_gen(&mut self) {
+        let warm = self
+            .cache_warm
+            .get_or_insert_with(|| Box::new(AHashMap::new()));
+        warm.clear();
+        std::mem::swap(&mut self.cache_hot, warm);
+    }
+
+    #[inline(never)]
+    fn shape_miss(
+        &mut self,
+        text: &str,
+        spans: &[TextSpan],
+        style: &TextStyle,
+        (fs, lh, ls): (f32, f32, f32),
+        mw: Option<f32>,
+        fields: CacheFields,
+        hash: u64,
+    ) -> Arc<ShapedParagraph> {
+        if let Some(warm) = &mut self.cache_warm
+            && !warm.is_empty()
+            && let Some((k, v)) = warm.get(&hash)
             && k.2 == fields
             && k.0.as_str() == text
             && k.1.as_str() == style.font_family.as_str()
         {
             let hit = Arc::clone(v);
-            if let Some(entry) = self.cache_warm.remove(&hash) {
+            if let Some(entry) = warm.remove(&hash) {
                 if self.cache_hot.len() >= CACHE_GEN_CAP {
-                    self.cache_warm.clear();
-                    std::mem::swap(&mut self.cache_hot, &mut self.cache_warm);
+                    self.rotate_cache_gen();
                 }
                 self.cache_hot.insert(hash, entry);
             }
@@ -1164,8 +1201,7 @@ impl TextShaper {
             Arc::new(self.shape_parley(text, spans, style, mw))
         };
         if self.cache_hot.len() >= CACHE_GEN_CAP {
-            self.cache_warm.clear();
-            std::mem::swap(&mut self.cache_hot, &mut self.cache_warm);
+            self.rotate_cache_gen();
         }
         self.cache_hot.insert(
             hash,
@@ -1191,7 +1227,7 @@ impl TextShaper {
     pub(crate) fn insert_fast_table(&mut self, style: &TextStyle, table: Option<FastShaperTable>) {
         let (fs, lh, _) = style_metrics(style);
         let fk = self.fast_key_with_metrics(style, fs, lh);
-        self.fast_tables.insert(fk, table);
+        self.fast_tables.insert(fk, table.map(Box::new));
     }
 
     fn try_fast(
@@ -1219,10 +1255,13 @@ impl TextShaper {
                     embolden: r.synthesis().embolden(),
                     normalized_coords: r.normalized_coords().iter().map(|c| c.to_bits()).collect(),
                 });
-            let built = fonts.next().and_then(|pf| {
-                let s = fonts.find(|f| f.data.data.id() != pf.data.data.id());
-                FastShaperTable::build(pf, s, fs, lh.max(0.8), style.tabular_nums)
-            });
+            let built = fonts
+                .next()
+                .and_then(|pf| {
+                    let s = fonts.find(|f| f.data.data.id() != pf.data.data.id());
+                    FastShaperTable::build(pf, s, fs, lh.max(0.8), style.tabular_nums)
+                })
+                .map(Box::new);
             self.fast_tables.insert(fk.clone(), built);
         }
         let wlim = (style.wrap != TextWrap::NoWrap).then_some(mw).flatten();
@@ -1233,7 +1272,7 @@ impl TextShaper {
         self.fast_tables
             .get_mut(&fk)
             .expect("inserted fast table")
-            .as_mut()?
+            .as_deref_mut()?
             .shape_line(
                 text,
                 spans,
@@ -1254,7 +1293,7 @@ impl TextShaper {
             self.fast_key_with_metrics(style, fs, lh),
             (ls * 16.0).round() as i16,
         );
-        if let Some(cached) = self.ellipsis_cache.get(&key) {
+        if let Some(cached) = self.ellipsis_cache.as_deref().and_then(|ec| ec.get(&key)) {
             let mut run = cached.clone();
             run.color = style.color;
             run.underline = style.underline;
@@ -1270,10 +1309,13 @@ impl TextShaper {
             .next()
             .and_then(|l| l.runs.into_iter().next())
             .expect("ellipsis run");
-        if self.ellipsis_cache.len() >= 128 {
-            self.ellipsis_cache.clear();
+        let ec = self
+            .ellipsis_cache
+            .get_or_insert_with(|| Box::new(AHashMap::new()));
+        if ec.len() >= 128 {
+            ec.clear();
         }
-        self.ellipsis_cache.insert(key, run.clone());
+        ec.insert(key, run.clone());
         let mut out = run;
         out.color = style.color;
         out.underline = style.underline;

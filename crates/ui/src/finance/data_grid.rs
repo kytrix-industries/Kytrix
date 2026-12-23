@@ -172,9 +172,9 @@ struct DataGridSlot {
     row: NodeId,
     cells: Vec<NodeId>,
     span_host: Option<(NodeId, NodeId)>,
-    bound_row_idx: Rc<Cell<Option<usize>>>,
-    clickable: Rc<Cell<bool>>,
+    click_state: Option<(Rc<Cell<Option<usize>>>, Rc<Cell<bool>>)>,
     visible: bool,
+    fresh: bool,
     mode: SlotMode,
     selected: bool,
     row_h: f32,
@@ -202,9 +202,12 @@ impl DataGridPoolState {
         window.set_pointer_transparent(slot.row, true);
         window.set_a11y_hidden(slot.row, true);
         window.set_focus_policy(slot.row, FocusPolicy::None);
-        slot.bound_row_idx.set(None);
-        slot.clickable.set(false);
+        if let Some((bound_row_idx, clickable)) = &slot.click_state {
+            bound_row_idx.set(None);
+            clickable.set(false);
+        }
         slot.visible = false;
+        slot.fresh = false;
     }
 
     fn ensure_slots(
@@ -213,6 +216,7 @@ impl DataGridPoolState {
         rows_slot: NodeId,
         col_lays: &[Rc<LayoutStyle>],
         on_row_click: &Option<RowClickCallback>,
+        flat_vis: &Arc<VisualStyle>,
         needed: usize,
         row_h: f32,
     ) {
@@ -220,7 +224,6 @@ impl DataGridPoolState {
         if self.slots.len() >= needed {
             return;
         }
-        let hidden_vis = Arc::new(VisualStyle::default().with_opacity(0.0));
         let def_vis = VisualStyle::default_arc();
         self.slots.reserve(needed - self.slots.len());
         while self.slots.len() < needed {
@@ -228,18 +231,12 @@ impl DataGridPoolState {
             let row = ctx.mount_box_rc(
                 rows_slot,
                 Rc::new(pooled_grid_row_layout(base_top, px(row_h))),
-                Arc::clone(&hidden_vis),
+                Arc::clone(flat_vis),
             );
-            ctx.set_a11y(row, accesskit::Role::Row, SmolStr::new_static(""), None);
-            ctx.window.set_pointer_transparent(row, true);
-            ctx.window.set_a11y_hidden(row, true);
-            ctx.window.set_focus_policy(row, FocusPolicy::None);
-            ctx.window
-                .set_motion_scalar(row, PropertyKind::TranslateY, 0.0);
             attach_row_motion(ctx, row, Color::TRANSPARENT, false);
-            let bound_row_idx = Rc::new(Cell::new(None));
-            let clickable = Rc::new(Cell::new(false));
-            if let Some(click_cb) = on_row_click {
+            let click_state = on_row_click.as_ref().map(|click_cb| {
+                let bound_row_idx = Rc::new(Cell::new(None));
+                let clickable = Rc::new(Cell::new(false));
                 let cb = Rc::clone(click_cb);
                 let idx_cell = Rc::clone(&bound_row_idx);
                 let clk_cell = Rc::clone(&clickable);
@@ -250,7 +247,8 @@ impl DataGridPoolState {
                         (cb.borrow_mut())(row_idx);
                     }
                 });
-            }
+                (bound_row_idx, clickable)
+            });
             let mut cells = Vec::with_capacity(col_lays.len());
             for lay in col_lays {
                 let cell = ctx.mount_box_rc(row, Rc::clone(lay), Arc::clone(&def_vis));
@@ -260,9 +258,9 @@ impl DataGridPoolState {
                 row,
                 cells,
                 span_host: None,
-                bound_row_idx,
-                clickable,
-                visible: false,
+                click_state,
+                visible: true,
+                fresh: true,
                 mode: SlotMode::Cells,
                 selected: false,
                 row_h,
@@ -330,9 +328,9 @@ impl DataGridHandle {
         };
         let p = ctx.theme.palette;
         let flat_vis = ctx.theme.surface_visual(SurfaceRole::FlatRow);
-        let sel_vis = ctx
-            .theme
-            .surface_visual(SurfaceRole::FlatRow)
+        let flat_vis_arc = Arc::new(flat_vis.clone());
+        let sel_vis = flat_vis
+            .clone()
             .with_background(p.accent_soft)
             .with_radius(ctx.theme.radius.base);
         let hdr_vis = VisualStyle::default().with_background(p.section_card);
@@ -352,6 +350,7 @@ impl DataGridHandle {
                 self.rows_slot,
                 &self.col_lays,
                 &self.on_row_click,
+                &flat_vis_arc,
                 range.len(),
                 row_h,
             );
@@ -375,12 +374,16 @@ impl DataGridHandle {
                     slot.last_y = y;
                 }
                 let was_visible = slot.visible;
+                let was_fresh = slot.fresh;
+                slot.fresh = false;
                 if !was_visible {
                     ctx.window.set_pointer_transparent(slot.row, false);
                     ctx.window.set_a11y_hidden(slot.row, false);
                     slot.visible = true;
                 }
-                slot.bound_row_idx.set(Some(row_idx));
+                if let Some((bound_row_idx, _)) = &slot.click_state {
+                    bound_row_idx.set(Some(row_idx));
+                }
 
                 if binding.reused {
                     if slot.mode == SlotMode::Cells {
@@ -416,7 +419,9 @@ impl DataGridHandle {
                         let prev_mode = slot.mode;
                         let is_sel = model.selected_row == Some(row_idx);
                         slot.mode = SlotMode::Cells;
-                        slot.clickable.set(has_click);
+                        if let Some((_, clickable)) = &slot.click_state {
+                            clickable.set(has_click);
+                        }
                         if prev_mode != SlotMode::Cells {
                             for &cell in &slot.cells {
                                 ctx.set_visual_style(cell, VisualStyle::default());
@@ -462,7 +467,9 @@ impl DataGridHandle {
                             );
                         }
                         for (ci, (col, &cell)) in self.columns.iter().zip(&slot.cells).enumerate() {
-                            ctx.window.clear_children(cell);
+                            if !was_fresh {
+                                ctx.window.clear_children(cell);
+                            }
                             render_cell(ctx, cell, row_idx, ci, col);
                         }
                     }
@@ -550,7 +557,9 @@ fn apply_span_slot(
     let prev_mode = slot.mode;
     slot.mode = next_mode;
     slot.selected = false;
-    slot.clickable.set(false);
+    if let Some((_, clickable)) = &slot.click_state {
+        clickable.set(false);
+    }
     if prev_mode == SlotMode::Cells {
         for &cell in &slot.cells {
             ctx.set_visual_style(cell, VisualStyle::default().with_opacity(0.0));

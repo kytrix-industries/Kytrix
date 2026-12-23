@@ -3742,12 +3742,12 @@ fn text_shaper_color_strip_nowrap_normalize_ellipsis_and_two_gen_cache() {
 
     let hot_key = "hot_promoted_key";
     let first_hot = shaper.shape(hot_key, &[], &ts_white, None);
-    for i in 0..2100u32 {
+    for i in 0..4100u32 {
         let _ = shaper.shape(&format!("gen1_{i}"), &[], &ts_white, None);
     }
     let promoted = shaper.shape(hot_key, &[], &ts_white, None);
     assert!(Arc::ptr_eq(&first_hot, &promoted));
-    for i in 0..2100u32 {
+    for i in 0..4100u32 {
         let _ = shaper.shape(&format!("gen2_{i}"), &[], &ts_white, None);
     }
     let still_hot = shaper.shape(hot_key, &[], &ts_white, None);

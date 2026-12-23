@@ -528,6 +528,7 @@ struct OptionRowSlot {
     vis_selected: Cell<bool>,
     vis_highlighted: Cell<bool>,
     vis_visible: Cell<bool>,
+    vis_translate_y: Cell<f32>,
     vis_icon_visible: Cell<bool>,
     vis_icon_name: Cell<Option<IconName>>,
     vis_icon_selected: Cell<bool>,
@@ -577,18 +578,39 @@ impl OptionListPool {
             (en, lay)
         });
 
-        let first_icon = options.iter().find_map(|o| o.icon);
-        let all_have_icon = first_icon.is_some() && options.iter().all(|o| o.icon.is_some());
-        let first_meta = options.iter().find_map(|o| o.meta.as_ref());
+        let mut first_icon = None;
+        let mut all_have_icon = !options.is_empty();
+        let mut first_meta: Option<&SmolStr> = None;
+        let mut all_have_meta = !options.is_empty();
+        for o in options {
+            if let Some(ic) = o.icon {
+                if first_icon.is_none() {
+                    first_icon = Some(ic);
+                }
+            } else {
+                all_have_icon = false;
+            }
+            if let Some(m) = &o.meta {
+                if first_meta.is_none() {
+                    first_meta = Some(m);
+                }
+            } else {
+                all_have_meta = false;
+            }
+        }
         let has_any_meta = first_meta.is_some();
-        let all_have_meta = has_any_meta && options.iter().all(|o| o.meta.is_some());
         let mut slots = Vec::with_capacity(pool_len);
+        let base_row_vis = Arc::new(
+            VisualStyle::default()
+                .with_background(Color::TRANSPARENT)
+                .with_radius(ctx.theme.radius.base),
+        );
         for slot_idx in 0..pool_len {
             let base_top = slot_idx as f32 * stride;
-            let row = ctx.mount_box(
+            let row = ctx.mount_box_rc(
                 items_col,
-                slot_row_layout(base_top, px(row_h), sp.sm),
-                VisualStyle::default().with_opacity(0.0),
+                Rc::new(slot_row_layout(base_top, px(row_h), sp.sm)),
+                Arc::clone(&base_row_vis),
             );
             ctx.configure_interactive(
                 row,
@@ -599,11 +621,6 @@ impl OptionListPool {
                 Cursor::Pointer,
             );
             ctx.set_a11y_selected(row, Some(false));
-            ctx.window.set_pointer_transparent(row, true);
-            ctx.window.set_a11y_hidden(row, true);
-            ctx.window.set_focus_policy(row, FocusPolicy::None);
-            ctx.window
-                .set_motion_scalar(row, PropertyKind::TranslateY, 0.0);
             ctx.window
                 .set_state_style(row, row_state_style(&ctx.theme, Color::TRANSPARENT));
 
@@ -676,7 +693,8 @@ impl OptionListPool {
                 bound_opt_idx,
                 vis_selected: Cell::new(false),
                 vis_highlighted: Cell::new(false),
-                vis_visible: Cell::new(false),
+                vis_visible: Cell::new(true),
+                vis_translate_y: Cell::new(0.0),
                 vis_icon_visible: Cell::new(all_have_icon),
                 vis_icon_name: Cell::new(first_icon),
                 vis_icon_selected: Cell::new(false),
@@ -801,7 +819,10 @@ impl OptionListPool {
             let was_visible = slot.vis_visible.get();
             if !was_visible || slot.bound_vis_idx.get() != Some(vis_idx) {
                 let delta_y = (vis_idx as f32 - slot_idx as f32) * stride;
-                window.set_motion_scalar(slot.row, PropertyKind::TranslateY, delta_y);
+                if (slot.vis_translate_y.get() - delta_y).abs() > 0.01 {
+                    window.set_motion_scalar(slot.row, PropertyKind::TranslateY, delta_y);
+                    slot.vis_translate_y.set(delta_y);
+                }
                 if !was_visible {
                     window.set_pointer_transparent(slot.row, false);
                     window.set_a11y_hidden(slot.row, false);

@@ -311,7 +311,7 @@ fn is_boundary(tree: &DomTree, scroll: &ScrollStore, s: &LayoutSlot, n: NodeId) 
 pub struct LayoutStore {
     slots: Vec<LayoutSlot>,
     scratch: Vec<NodeId>,
-    changed_nodes: Vec<(NodeId, [f32; 4])>,
+    changed_nodes: Vec<(NodeId, [f32; 4], [f32; 4])>,
     last_viewport: LogicalSize,
     last_scale: ScaleFactor,
     epoch: u64,
@@ -334,8 +334,8 @@ impl LayoutStore {
             epoch: 0,
         }
     }
-    pub(crate) fn take_changed_nodes(&mut self) -> Vec<(NodeId, [f32; 4])> {
-        std::mem::take(&mut self.changed_nodes)
+    pub(crate) fn changed_nodes(&self) -> &[(NodeId, [f32; 4], [f32; 4])] {
+        &self.changed_nodes
     }
     pub(crate) fn clear_changed_nodes(&mut self) {
         self.changed_nodes.clear();
@@ -670,7 +670,8 @@ impl LayoutStore {
                         pg.physical_rect[3],
                     ]
                 });
-                self.changed_nodes.push((node, prev_screen));
+                let new_screen = [phys[0] - sx, phys[1] - sy, phys[2], phys[3]];
+                self.changed_nodes.push((node, prev_screen, new_screen));
             }
             tree.set_geometry(node, geom);
             tree.clear_dirty_flag(node, DirtyFlags::LAYOUT);
@@ -696,8 +697,8 @@ impl LayoutStore {
                     scroll.mark_offset_mutated(node);
                     let sx = (anc_scroll[0] * dpr).round();
                     let sy = (anc_scroll[1] * dpr).round();
-                    self.changed_nodes
-                        .push((node, [phys[0] - sx, phys[1] - sy, phys[2], phys[3]]));
+                    let r = [phys[0] - sx, phys[1] - sy, phys[2], phys[3]];
+                    self.changed_nodes.push((node, r, r));
                 }
                 next_sc
             } else {
