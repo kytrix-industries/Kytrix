@@ -81,6 +81,7 @@ pub struct MarketIndicesWidget {
     last_body_size: LogicalSize,
     last_1hz_sec: i64,
     view_dirty: bool,
+    selector_dirty: bool,
     styles_dirty: bool,
     countdown_dirty: bool,
     status_dirty: bool,
@@ -274,6 +275,7 @@ impl MarketIndicesWidget {
             self.engine.recompute_quota_partition(self.session_limit);
             universe_changed = true;
             self.view_dirty = true;
+            self.selector_dirty = true;
             self.status_dirty = true;
         }
 
@@ -297,10 +299,12 @@ impl MarketIndicesWidget {
             match ev {
                 CatalogStreamEvent::Connecting => {
                     self.catalog_loading = true;
+                    self.selector_dirty = true;
                     self.status_dirty = true;
                 }
                 CatalogStreamEvent::Active => {
                     self.catalog_loading = false;
+                    self.selector_dirty = true;
                     self.status_dirty = true;
                 }
                 CatalogStreamEvent::Catalog { catalog, limit } => {
@@ -319,11 +323,13 @@ impl MarketIndicesWidget {
                     self.catalog = Some(catalog);
                     catalog_arrived = true;
                     self.view_dirty = true;
+                    self.selector_dirty = true;
                     self.status_dirty = true;
                 }
                 CatalogStreamEvent::Failed(err) => {
                     self.catalog_loading = false;
                     self.catalog_error = Some(err);
+                    self.selector_dirty = true;
                     self.status_dirty = true;
                     self.view_dirty = true;
                 }
@@ -450,7 +456,7 @@ impl MarketIndicesWidget {
                         self.catalog.as_ref(),
                         self.session_limit,
                     );
-                    self.view_dirty = true;
+                    self.selector_dirty = true;
                 }
                 ViewAction::AddFeatured => {
                     if let Some(ref cat) = self.catalog {
@@ -799,14 +805,14 @@ impl MarketIndicesWidget {
     fn flush_ui(&mut self, ctx: &mut WidgetContext<'_>) {
         let now_ms = self.clock.now_ms();
         let now_s = ctx.ui.window.clock_s();
-        let hover_ready = self.view.has_pending_hover_ready(now_s);
 
         if self.status_dirty {
             self.status_dirty = false;
             self.sync_surface_status(ctx);
         }
 
-        if self.view_dirty || self.styles_dirty {
+        let styles_dirty = self.styles_dirty;
+        if self.view_dirty || styles_dirty {
             self.engine.project_if_needed(
                 &self.config,
                 &self.filter,
@@ -826,15 +832,13 @@ impl MarketIndicesWidget {
                 &self.config,
                 &self.filter,
                 self.catalog.as_ref(),
-                self.catalog_loading,
-                self.catalog_error.is_some(),
                 &mut self.flash,
                 &mut self.scratch,
                 self.selected_topic.as_ref(),
                 self.session_limit,
                 logged_out,
                 self.last_time_zone,
-                self.styles_dirty,
+                styles_dirty,
             );
             self.engine.clear_dirty_bits();
             self.view_dirty = false;
@@ -847,7 +851,26 @@ impl MarketIndicesWidget {
                 .sync_countdowns_paint_only(ctx.ui.window, tr, &self.engine, self.config.view);
         }
 
-        if hover_ready {
+        if self.view.selector().is_open() && (self.selector_dirty || styles_dirty) {
+            let theme = ctx.ui.theme.clone();
+            self.view.sync_selector(
+                ctx.ui.window,
+                &theme,
+                &ctx.host.language,
+                self.catalog.as_ref(),
+                (
+                    self.catalog_loading,
+                    self.catalog_error.is_some(),
+                    self.session_limit,
+                ),
+                styles_dirty,
+            );
+            self.selector_dirty = false;
+        } else if !self.view.selector().is_open() {
+            self.selector_dirty = false;
+        }
+
+        if self.view.needs_hover_card_flush(now_s, &self.engine) {
             let theme = ctx.ui.theme.clone();
             self.view.flush_hover_card(
                 ctx.ui.window,
@@ -1059,6 +1082,7 @@ impl Widget for MarketIndicesWidget {
             last_body_size,
             last_1hz_sec: now_ms.as_i64().div_euclid(1_000),
             view_dirty: true,
+            selector_dirty: false,
             styles_dirty: true,
             countdown_dirty: false,
             status_dirty: true,
@@ -1111,6 +1135,9 @@ impl Widget for MarketIndicesWidget {
             self.last_viewport = vp;
             self.last_body_size = body_sz;
             self.view_dirty = true;
+            if self.view.selector().is_open() {
+                self.selector_dirty = true;
+            }
         }
 
         self.drain_service_events(ctx);
@@ -1118,6 +1145,9 @@ impl Widget for MarketIndicesWidget {
         self.inspector_open_flag.set(self.selected_topic.is_some());
         if self.view.has_pending_dirty(ctx.ui.window) {
             self.view_dirty = true;
+        }
+        if self.view.has_selector_dirty() {
+            self.selector_dirty = true;
         }
         self.flush_ui(ctx);
     }

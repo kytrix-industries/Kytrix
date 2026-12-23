@@ -8,18 +8,18 @@ use kytrix_model::domains::MarketIndexAssetClass;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
-    app::Window,
+    animation::PropertyKind,
+    app::{LocalLayer, Window},
     chart::{BarInstance, ChartContent},
     color::Color,
     controls::scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
     event::PointerButton,
-    finance::plot_frame::{PlotTooltipLine, PlotTooltipPlacement, mount_clamped_tooltip},
     interaction::{EventPhase, Propagation, RoutedEvent},
     kit::context::UiContext,
     math::{LogicalEdges, LogicalPoint, clamp_f32, px},
     style::{Cursor, TransformStyle, VisualStyle},
     text::shaper::TextAlign,
-    theme::{MarketColorScheme, TextRole, Theme, blend_over},
+    theme::{MarketColorScheme, SurfaceRole, TextRole, Theme, blend_over},
     tree::NodeId,
 };
 
@@ -30,7 +30,7 @@ use crate::{
     model::{MarketIndexDirection, MarketIndexTopic},
     scene::{CompareChartGeom, direction_color},
     view::common::{
-        ActionQueue, ViewAction, bg_vis, bump_compare_base_rebuild, bump_slot_update, col_w,
+        ActionQueue, ViewAction, bg_vis, bump_compare_base_rebuild, bump_slot_update, col_g, col_w,
         configure_interactive_node, direction_text_color, ls, mount_box_plain, mount_ellipsis,
         mount_tabular_text, mount_text_role, row_c, row_w, set_text_if_changed,
     },
@@ -75,6 +75,16 @@ struct MoverRowSlot {
     last_val: SmolStr,
 }
 
+struct CompareTooltipRow {
+    root: NodeId,
+    label: NodeId,
+    value: NodeId,
+    visible: bool,
+    last_label: SmolStr,
+    last_value: SmolStr,
+    last_color: Color,
+}
+
 pub struct CompareViewDom {
     root: NodeId,
     legend_row: NodeId,
@@ -93,7 +103,13 @@ pub struct CompareViewDom {
     plot_box: NodeId,
     base_chart_node: NodeId,
     overlay_chart_node: NodeId,
-    tooltip_host: NodeId,
+    tooltip_card: NodeId,
+    tooltip_title: NodeId,
+    tooltip_rows: Vec<CompareTooltipRow>,
+    tooltip_visible: bool,
+    last_tooltip_title: SmolStr,
+    last_tooltip_pos: (f32, f32),
+    last_snapped_indices: Option<([usize; MAX_COMPARE_SERIES], usize)>,
     empty_label: NodeId,
     empty_visible: bool,
     movers_header: NodeId,
@@ -268,15 +284,63 @@ impl CompareViewDom {
         );
         ctx.window.set_pointer_transparent(overlay_chart_node, true);
 
-        let tooltip_host = mount_box_plain(
-            ctx,
+        let tooltip_card = ctx.mount_surface(
             plot_box,
-            ls().absolute()
+            SurfaceRole::GlassPanel,
+            col_g(3.0)
+                .absolute()
                 .inset_xy(px(0.0), px(0.0))
-                .width_percent(1.0)
-                .height_percent(1.0),
+                .width(px(186.0))
+                .padding(LogicalEdges::all(sp.sm)),
         );
-        ctx.window.set_pointer_transparent(tooltip_host, true);
+        ctx.set_local_layer(tooltip_card, LocalLayer::Hud);
+        ctx.window.set_pointer_transparent(tooltip_card, true);
+        ctx.set_a11y_hidden(tooltip_card, true);
+        ctx.window
+            .set_motion_scalar(tooltip_card, PropertyKind::Opacity, 0.0);
+
+        let tooltip_title = mount_tabular_text(
+            ctx,
+            tooltip_card,
+            "",
+            TextRole::Meta,
+            p.text_muted,
+            TextAlign::Start,
+            ls().width_percent(1.0).height(px(16.0)),
+        );
+
+        let mut tooltip_rows = Vec::with_capacity(MAX_COMPARE_SERIES);
+        for _ in 0..MAX_COMPARE_SERIES {
+            let row = mount_box_plain(ctx, tooltip_card, ls().display_none());
+            ctx.window.set_pointer_transparent(row, true);
+            let label = mount_tabular_text(
+                ctx,
+                row,
+                "",
+                TextRole::Meta,
+                p.text_secondary,
+                TextAlign::Start,
+                ls().width(px(72.0)).height(px(16.0)).flex_shrink(0.0),
+            );
+            let value = mount_tabular_text(
+                ctx,
+                row,
+                "",
+                TextRole::Numeric,
+                p.text_primary,
+                TextAlign::End,
+                ls().flex_grow(1.0).min_width(px(0.0)).height(px(16.0)),
+            );
+            tooltip_rows.push(CompareTooltipRow {
+                root: row,
+                label,
+                value,
+                visible: false,
+                last_label: SmolStr::new_static(""),
+                last_value: SmolStr::new_static(""),
+                last_color: p.text_primary,
+            });
+        }
 
         let empty_label = mount_text_role(ctx, plot_box, "", TextRole::Meta, p.text_muted);
         let _ = ctx
@@ -333,17 +397,21 @@ impl CompareViewDom {
                             let ly = position.y.0 - wr.origin.y.0;
                             if ly >= 0.0 && ly <= wr.size.height.0 && wr.size.width.0 > 8.0 {
                                 let frac = (lx / wr.size.width.0).clamp(0.0, 1.0);
-                                *hover_move.borrow_mut() = Some(frac);
-                                dirty_hover.set(true);
-                                win.mark_scene_dirty();
+                                let mut cur = hover_move.borrow_mut();
+                                if *cur != Some(frac) {
+                                    *cur = Some(frac);
+                                    dirty_hover.set(true);
+                                }
                             }
                         }
                         Propagation::Continue
                     }
                     RoutedEvent::PointerLeave => {
-                        *hover_move.borrow_mut() = None;
-                        dirty_hover.set(true);
-                        win.mark_scene_dirty();
+                        let mut cur = hover_move.borrow_mut();
+                        if cur.is_some() {
+                            *cur = None;
+                            dirty_hover.set(true);
+                        }
                         Propagation::Continue
                     }
                     _ => Propagation::Continue,
@@ -422,7 +490,13 @@ impl CompareViewDom {
             plot_box,
             base_chart_node,
             overlay_chart_node,
-            tooltip_host,
+            tooltip_card,
+            tooltip_title,
+            tooltip_rows,
+            tooltip_visible: false,
+            last_tooltip_title: SmolStr::new_static(""),
+            last_tooltip_pos: (f32::NAN, f32::NAN),
+            last_snapped_indices: None,
             empty_label,
             empty_visible: false,
             movers_header,
@@ -627,12 +701,37 @@ impl CompareViewDom {
         }
         if rebuilt || force_styles {
             self.last_rendered_frac = None;
+            self.last_snapped_indices = None;
+            let active_rows = self.chart_geom.series.len().min(MAX_COMPARE_SERIES);
+            let sp = theme.spacing;
+            for (idx, row) in self.tooltip_rows.iter_mut().enumerate() {
+                let show = idx < active_rows;
+                if row.visible != show {
+                    row.visible = show;
+                    let _ = window.set_layout_style(
+                        row.root,
+                        if show {
+                            row_c(sp.xs.0).width_percent(1.0).height(px(16.0))
+                        } else {
+                            ls().display_none()
+                        },
+                    );
+                }
+            }
         }
         if force_styles {
             let _ = window.set_visual_style(
                 self.plot_box,
                 bg_vis(Color::TRANSPARENT, theme.radius.base).with_border(px(1.0), p.divider),
             );
+            let _ = window.set_visual_style(
+                self.tooltip_card,
+                theme.surface_visual(SurfaceRole::GlassPanel),
+            );
+            window.set_text_color(self.tooltip_title, p.text_muted);
+            for row in &self.tooltip_rows {
+                window.set_text_color(row.label, p.text_secondary);
+            }
             window.set_text_color(self.movers_header, p.text_secondary);
         }
 
@@ -965,44 +1064,74 @@ impl CompareViewDom {
             self.clear_crosshair(window);
             return;
         }
+        let mut snapped = [0usize; MAX_COMPARE_SERIES];
+        let snapped_count = self.chart_geom.snapped_indices(frac, &mut snapped);
+        if self.tooltip_visible && self.last_snapped_indices == Some((snapped, snapped_count)) {
+            return;
+        }
+        self.last_snapped_indices = Some((snapped, snapped_count));
+
         let (overlay, readout) =
             self.chart_geom
                 .build_crosshair_overlay(frac, config.compare_axis, offset, theme);
         window.set_chart(self.overlay_chart_node, overlay);
 
-        window.clear_children(self.tooltip_host);
-        let lines: Vec<PlotTooltipLine> = readout
-            .lines
-            .iter()
-            .map(|l| PlotTooltipLine {
-                label: SmolStr::new(engine.topic(l.id).code()),
-                value: if l.is_bond_yield {
-                    format_signed_bps(l.value)
-                } else {
-                    format_percent(Some(l.value))
-                },
-                color: l.color,
-            })
-            .collect();
-        let anchor_x = self.chart_geom.plot.x + frac.clamp(0.0, 1.0) * self.chart_geom.plot.width;
-        let mut ctx = UiContext::new(window, std::sync::Arc::new(theme.clone()));
-        let _ = mount_clamped_tooltip(
-            &mut ctx,
-            self.tooltip_host,
-            PlotTooltipPlacement {
-                container_w: self.chart_geom.width,
-                container_h: self.chart_geom.height,
-                anchor_x,
-                anchor_y: self.chart_geom.height * 0.25,
-            },
+        set_text_if_changed(
+            window,
+            self.tooltip_title,
+            &mut self.last_tooltip_title,
             readout.title,
-            &lines,
         );
+        for (idx, row) in self.tooltip_rows.iter_mut().enumerate() {
+            if let Some(line) = readout.lines.get(idx) {
+                let lbl = SmolStr::new(engine.topic(line.id).code());
+                let val = if line.is_bond_yield {
+                    format_signed_bps(line.value)
+                } else {
+                    format_percent(Some(line.value))
+                };
+                set_text_if_changed(window, row.label, &mut row.last_label, lbl);
+                set_text_if_changed(window, row.value, &mut row.last_value, val);
+                if row.last_color != line.color {
+                    row.last_color = line.color;
+                    window.set_text_color(row.value, line.color);
+                }
+            }
+        }
+
+        let tip_w = 186.0_f32;
+        let tip_h = 26.0 + (readout.lines.len() as f32) * 18.0;
+        let container_w = self.chart_geom.width;
+        let container_h = self.chart_geom.height;
+        let x = if readout.anchor_x + 12.0 + tip_w <= container_w - 6.0 {
+            readout.anchor_x + 12.0
+        } else {
+            (readout.anchor_x - 12.0 - tip_w).max(6.0)
+        };
+        let max_y = (container_h - tip_h - 6.0).max(6.0);
+        let y = clamp_f32(container_h * 0.25, 6.0, max_y);
+
+        if !self.tooltip_visible
+            || (self.last_tooltip_pos.0 - x).abs() > 0.1
+            || (self.last_tooltip_pos.1 - y).abs() > 0.1
+        {
+            self.last_tooltip_pos = (x, y);
+            window.set_motion_scalar(self.tooltip_card, PropertyKind::TranslateX, x);
+            window.set_motion_scalar(self.tooltip_card, PropertyKind::TranslateY, y);
+        }
+        if !self.tooltip_visible {
+            self.tooltip_visible = true;
+            window.set_motion_scalar(self.tooltip_card, PropertyKind::Opacity, 1.0);
+        }
     }
 
     fn clear_crosshair(&mut self, window: &mut Window) {
-        window.set_chart(self.overlay_chart_node, ChartContent::default());
-        window.clear_children(self.tooltip_host);
+        self.last_snapped_indices = None;
+        if self.tooltip_visible {
+            self.tooltip_visible = false;
+            window.set_chart(self.overlay_chart_node, ChartContent::default());
+            window.set_motion_scalar(self.tooltip_card, PropertyKind::Opacity, 0.0);
+        }
     }
 
     pub fn compare_base_build_count(&self) -> u64 {

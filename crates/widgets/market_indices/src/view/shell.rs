@@ -166,6 +166,7 @@ pub struct MarketIndicesViewDom {
     updated_footer_lbl: NodeId,
     hover_card: HoverCardContentDom,
     pending_hover: Option<PendingHover>,
+    last_shown_hover: Option<(MarketIndexTopic, u64, i32, i32)>,
     context_menu: Option<MenuHandle>,
     toolbar_tier: ToolbarWidthTier,
     last_body_w: f32,
@@ -745,6 +746,7 @@ impl MarketIndicesViewDom {
             updated_footer_lbl,
             hover_card,
             pending_hover: None,
+            last_shown_hover: None,
             context_menu: None,
             toolbar_tier: ToolbarWidthTier::Wide,
             last_body_w: 0.0,
@@ -951,8 +953,6 @@ impl MarketIndicesViewDom {
         config: &MarketIndicesConfig,
         filter: &crate::engine::MarketIndicesFilter,
         catalog: Option<&MarketIndicesCatalog>,
-        catalog_loading: bool,
-        catalog_failed: bool,
         flash: &mut IndexFlashTracker,
         scratch: &mut SceneScratch,
         selected_topic: Option<&MarketIndexTopic>,
@@ -1089,23 +1089,36 @@ impl MarketIndicesViewDom {
             force_styles,
         );
 
-        if self.selector.is_open() {
-            self.selector.sync(
-                window,
-                theme,
-                tr,
-                locale,
-                catalog,
-                catalog_loading,
-                catalog_failed,
-                session_limit,
-                force_styles,
-            );
-        }
-
         if force_styles {
+            self.last_shown_hover = None;
             self.hover_card.handle.apply_theme(window, theme);
         }
+    }
+
+    pub fn sync_selector(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        lang: &LanguageState,
+        catalog: Option<&MarketIndicesCatalog>,
+        state: (bool, bool, Option<u32>),
+        force_styles: bool,
+    ) {
+        if !self.selector.is_open() {
+            return;
+        }
+        let (catalog_loading, catalog_failed, session_limit) = state;
+        self.selector.sync(
+            window,
+            theme,
+            lang.translate(),
+            lang.current(),
+            catalog,
+            catalog_loading,
+            catalog_failed,
+            session_limit,
+            force_styles,
+        );
     }
 
     fn apply_active_view_visibility(&mut self, window: &mut Window, view: MarketIndicesView) {
@@ -1691,6 +1704,10 @@ impl MarketIndicesViewDom {
     }
 
     fn hide_hover_card(&mut self, window: &mut Window, theme: &Theme) {
+        self.last_shown_hover = None;
+        if !self.hover_card.handle.is_visible() {
+            return;
+        }
         self.hover_card.handle.hide(window, theme);
         let _ = window.merge_inherited_patch(
             self.hover_card.handle.root(),
@@ -1700,6 +1717,34 @@ impl MarketIndicesViewDom {
                 ..Default::default()
             },
         );
+    }
+
+    pub fn needs_hover_card_flush(&self, now_s: f64, engine: &MarketIndicesEngine) -> bool {
+        let suppressed =
+            self.inspector.is_open() || self.selector.is_open() || self.context_menu.is_some();
+        if suppressed {
+            return self.pending_hover.is_some() || self.hover_card.handle.is_visible();
+        }
+        let Some(ref pending) = self.pending_hover else {
+            return self.hover_card.handle.is_visible();
+        };
+        if now_s - pending.entered_at_s < HOVER_DEBOUNCE_S {
+            return false;
+        }
+        let Some(id) = engine.id_of(&pending.topic) else {
+            return true;
+        };
+        if !self.hover_card.handle.is_visible() {
+            return true;
+        }
+        let ver = engine.item_version(id);
+        let pos_q = (
+            pending.pos.x.0.round() as i32,
+            pending.pos.y.0.round() as i32,
+        );
+        self.last_shown_hover.as_ref().is_none_or(|(t, v, x, y)| {
+            t != &pending.topic || *v != ver || *x != pos_q.0 || *y != pos_q.1
+        })
     }
 
     pub fn flush_hover_card(
@@ -1731,9 +1776,20 @@ impl MarketIndicesViewDom {
             return;
         };
 
+        let ver = engine.item_version(id);
+        let pos_q = (
+            pending.pos.x.0.round() as i32,
+            pending.pos.y.0.round() as i32,
+        );
+        let next_shown = (pending.topic.clone(), ver, pos_q.0, pos_q.1);
+        if self.hover_card.handle.is_visible()
+            && self.last_shown_hover.as_ref() == Some(&next_shown)
+        {
+            return;
+        }
+
         let tr = lang.translate();
         let locale = lang.current();
-        let ver = engine.item_version(id);
         let scheme = theme.config.market_scheme;
         let topic = engine.topic(id);
         let hc = &mut self.hover_card;
@@ -1871,6 +1927,7 @@ impl MarketIndicesViewDom {
             Some(LogicalSize::new(px(HOVER_CARD_W), px(220.0))),
             theme,
         );
+        self.last_shown_hover = Some(next_shown);
     }
 
     pub fn open_context_menu(
@@ -1974,7 +2031,7 @@ impl MarketIndicesViewDom {
         session_limit: Option<u32>,
     ) {
         self.pending_hover = None;
-        self.hover_card.handle.hide(window, theme);
+        self.hide_hover_card(window, theme);
         self.close_context_menu(window);
         self.selector.open(
             window,
@@ -2132,9 +2189,12 @@ impl MarketIndicesViewDom {
         let t = self.table.take_dirty();
         let c = self.compare.take_dirty(window);
         let i = self.inspector.take_dirty(window);
-        let s = self.selector.take_dirty();
         let ov = self.overflow_filter_requested.get();
-        g || t || c || i || s || ov
+        g || t || c || i || ov
+    }
+
+    pub fn has_selector_dirty(&self) -> bool {
+        self.selector.has_dirty()
     }
 
     pub fn category_code_at_select_index(

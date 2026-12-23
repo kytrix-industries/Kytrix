@@ -18,7 +18,7 @@ use crate::{
     model::{
         IntradayBuffer, LocalizedMarketIndexName, MarketIndexDirection, MarketIndexQuote,
         MarketIndexTopic, MarketIndicesCatalog, ResolvedSessionState, SelectedMarketIndex,
-        descriptor_matches_query, resolve_session_state,
+        resolve_session_state,
     },
 };
 
@@ -1131,21 +1131,31 @@ pub fn filter_catalog_indices_into(
 ) {
     out.clear();
     let needle = query.trim().to_lowercase();
+    let has_needle = !needle.is_empty();
+    if let SelectorScope::Category(cat) = scope {
+        let Some(cat_idx) = catalog.category_index_of(cat) else {
+            return;
+        };
+        for &idx in catalog.category_indices(cat_idx) {
+            if !has_needle || catalog.index_matches_lower_query(idx, needle.as_str()) {
+                out.push(idx);
+            }
+        }
+        return;
+    }
+
     for (idx, desc) in catalog.indices.iter().enumerate() {
         let in_scope = match scope {
             SelectorScope::All => true,
             SelectorScope::Featured => desc.featured,
             SelectorScope::Selected => selected.contains(&desc.index.topic),
-            SelectorScope::Category(cat) => desc.category.as_str() == cat,
+            SelectorScope::Category(_) => unreachable!(),
         };
         if !in_scope {
             continue;
         }
-        if !needle.is_empty() {
-            let cat_obj = catalog.categories.iter().find(|c| c.code == desc.category);
-            if !descriptor_matches_query(desc, cat_obj, needle.as_str()) {
-                continue;
-            }
+        if has_needle && !catalog.index_matches_lower_query(idx, needle.as_str()) {
+            continue;
         }
         out.push(idx);
     }

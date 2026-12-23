@@ -285,14 +285,6 @@ struct WindowAccumCompact {
 
 impl WindowAccumCompact {
     #[inline]
-    fn clear(&mut self) {
-        self.short_usd = 0.0;
-        self.long_usd = 0.0;
-        self.short_count = 0;
-        self.long_count = 0;
-    }
-
-    #[inline]
     fn add(&mut self, side: PositionSide, usd: f64) {
         if !usd.is_finite() || usd <= 0.0 {
             return;
@@ -546,33 +538,126 @@ impl StatsTracker {
             .back()
             .is_none_or(|&last_ts| ev.timestamp_ms >= last_ts);
 
+        if !is_back_monotonic
+            && self.rolling_ts.len() >= MAX_STATS_EVENTS
+            && self
+                .rolling_ts
+                .front()
+                .is_some_and(|&front_ts| ev.timestamp_ms < front_ts)
+        {
+            return;
+        }
+
         let entry = CompactStatsEntry::from_event(ev);
-        if is_back_monotonic {
+        let idx_5m = (self.head_5m - self.base_seq) as usize;
+        let idx_15m = (self.head_15m - self.base_seq) as usize;
+        let idx_1h = (self.head_1h - self.base_seq) as usize;
+
+        let pos = if is_back_monotonic {
+            let p = self.rolling_ts.len();
             self.rolling_ts.push_back(ev.timestamp_ms);
             self.rolling_entries.push_back(entry);
-            {
-                let slot = &mut self.slots[slot_idx];
+            p
+        } else {
+            let p = self.rolling_ts.partition_point(|&ts| ts <= ev.timestamp_ms);
+            self.rolling_ts.insert(p, ev.timestamp_ms);
+            self.rolling_entries.insert(p, entry);
+            p
+        };
+
+        let cutoff_15m = now_ms.saturating_sub(WINDOW_15M_MS);
+        let cutoff_5m = now_ms.saturating_sub(WINDOW_5M_MS);
+
+        let in_1h = pos > idx_1h || (pos == idx_1h && ev.timestamp_ms >= cutoff_1h);
+        let in_15m = pos > idx_15m || (pos == idx_15m && ev.timestamp_ms >= cutoff_15m);
+        let in_5m = pos > idx_5m || (pos == idx_5m && ev.timestamp_ms >= cutoff_5m);
+
+        {
+            let slot = &mut self.slots[slot_idx];
+            if in_1h {
                 slot.w1h.add(ev.position_side, entry.notional_f64);
-                slot.w15m.add(ev.position_side, entry.notional_f64);
-                slot.w5m.add(ev.position_side, entry.notional_f64);
+            } else {
+                self.head_1h = self.head_1h.saturating_add(1);
             }
-            if matches {
+            if in_15m {
+                slot.w15m.add(ev.position_side, entry.notional_f64);
+            } else {
+                self.head_15m = self.head_15m.saturating_add(1);
+            }
+            if in_5m {
+                slot.w5m.add(ev.position_side, entry.notional_f64);
+            } else {
+                self.head_5m = self.head_5m.saturating_add(1);
+            }
+        }
+
+        if matches {
+            if in_1h {
                 self.accum_1h.add(ev.position_side, entry.notional_f64);
+            }
+            if in_15m {
                 self.accum_15m.add(ev.position_side, entry.notional_f64);
+            }
+            if in_5m {
                 self.accum_5m.add(ev.position_side, entry.notional_f64);
             }
+        }
+
+        if self.rolling_ts.len() > MAX_STATS_EVENTS {
+            self.pop_front_rolling(listings, venue_mask, min_bucket);
+        }
+    }
+
+    fn finish_batch(
+        &mut self,
+        listings: &[InternedListing],
+        venue_mask: VenueMask,
+        min_bucket: u8,
+    ) {
+        if let Some(now_ms) = self.latest_clock_ms {
             self.evict_and_advance(now_ms, listings, venue_mask, min_bucket);
-        } else {
-            let pos = self.rolling_ts.partition_point(|&ts| ts <= ev.timestamp_ms);
-            self.rolling_ts.insert(pos, ev.timestamp_ms);
-            self.rolling_entries.insert(pos, entry);
-            let overflow = self.rolling_ts.len().saturating_sub(MAX_STATS_EVENTS);
-            if overflow > 0 {
-                self.rolling_ts.drain(..overflow);
-                self.rolling_entries.drain(..overflow);
-                self.base_seq = self.base_seq.saturating_add(overflow as u64);
+        }
+    }
+
+    fn pop_front_rolling(
+        &mut self,
+        listings: &[InternedListing],
+        venue_mask: VenueMask,
+        min_bucket: u8,
+    ) {
+        let seq = self.base_seq;
+        let _ = self.rolling_ts.pop_front().expect("front exists");
+        let entry = self.rolling_entries.pop_front().expect("front exists");
+        self.base_seq = self.base_seq.saturating_add(1);
+        let slot_idx = self.slot_index_for_entry(entry);
+        let matched = entry_matches_filter(entry, listings, venue_mask, min_bucket);
+        if self.head_5m == seq {
+            self.slots[slot_idx]
+                .w5m
+                .sub(entry.position_side(), entry.notional_f64);
+            if matched {
+                self.accum_5m.sub(entry.position_side(), entry.notional_f64);
             }
-            self.recompute_rolling_windows(now_ms, listings, venue_mask, min_bucket);
+            self.head_5m = self.base_seq;
+        }
+        if self.head_15m == seq {
+            self.slots[slot_idx]
+                .w15m
+                .sub(entry.position_side(), entry.notional_f64);
+            if matched {
+                self.accum_15m
+                    .sub(entry.position_side(), entry.notional_f64);
+            }
+            self.head_15m = self.base_seq;
+        }
+        if self.head_1h == seq {
+            self.slots[slot_idx]
+                .w1h
+                .sub(entry.position_side(), entry.notional_f64);
+            if matched {
+                self.accum_1h.sub(entry.position_side(), entry.notional_f64);
+            }
+            self.head_1h = self.base_seq;
         }
     }
 
@@ -664,40 +749,7 @@ impl StatsTracker {
             if !over_cap && !expired {
                 break;
             }
-            let seq = self.base_seq;
-            let _ = self.rolling_ts.pop_front().expect("front exists");
-            let entry = self.rolling_entries.pop_front().expect("front exists");
-            self.base_seq = self.base_seq.saturating_add(1);
-            let slot_idx = self.slot_index_for_entry(entry);
-            let matched = entry_matches_filter(entry, listings, venue_mask, min_bucket);
-            if self.head_5m == seq {
-                self.slots[slot_idx]
-                    .w5m
-                    .sub(entry.position_side(), entry.notional_f64);
-                if matched {
-                    self.accum_5m.sub(entry.position_side(), entry.notional_f64);
-                }
-                self.head_5m = self.base_seq;
-            }
-            if self.head_15m == seq {
-                self.slots[slot_idx]
-                    .w15m
-                    .sub(entry.position_side(), entry.notional_f64);
-                if matched {
-                    self.accum_15m
-                        .sub(entry.position_side(), entry.notional_f64);
-                }
-                self.head_15m = self.base_seq;
-            }
-            if self.head_1h == seq {
-                self.slots[slot_idx]
-                    .w1h
-                    .sub(entry.position_side(), entry.notional_f64);
-                if matched {
-                    self.accum_1h.sub(entry.position_side(), entry.notional_f64);
-                }
-                self.head_1h = self.base_seq;
-            }
+            self.pop_front_rolling(listings, venue_mask, min_bucket);
         }
     }
 
@@ -781,135 +833,6 @@ impl StatsTracker {
             if venue_mask.contains(listing.venue) && listing.matches_symbol_filter {
                 self.scratch_filter_bits[idx >> 6] |= 1u64 << (idx & 63);
             }
-        }
-    }
-
-    fn recompute_rolling_windows(
-        &mut self,
-        now_ms: i64,
-        listings: &[InternedListing],
-        venue_mask: VenueMask,
-        min_bucket: u8,
-    ) {
-        let cutoff_5m = now_ms.saturating_sub(WINDOW_5M_MS);
-        let cutoff_15m = now_ms.saturating_sub(WINDOW_15M_MS);
-        let cutoff_1h = now_ms.saturating_sub(WINDOW_1H_MS);
-
-        let drop_count = self.rolling_ts.partition_point(|&ts| ts < cutoff_1h);
-        if drop_count > 0 {
-            self.rolling_ts.drain(..drop_count);
-            self.rolling_entries.drain(..drop_count);
-            self.base_seq = self.base_seq.saturating_add(drop_count as u64);
-        }
-
-        let len = self.rolling_ts.len();
-        let idx_15m = self.rolling_ts.partition_point(|&ts| ts < cutoff_15m);
-        let idx_5m = self.rolling_ts.partition_point(|&ts| ts < cutoff_5m);
-
-        for slot in &mut self.slots {
-            slot.w5m.clear();
-            slot.w15m.clear();
-            slot.w1h.clear();
-        }
-
-        let (e0, e1) = self.rolling_entries.as_slices();
-        let e0_len = e0.len();
-        let listing_slots = &self.listing_slots;
-        let slots = &mut self.slots;
-        let mut add_range = |start: usize, end: usize, in_15m: bool, in_5m: bool| {
-            if start >= end {
-                return;
-            }
-            if start < e0_len {
-                for &entry in &e0[start..end.min(e0_len)] {
-                    let sidx = listing_slots[entry.listing_id as usize]
-                        [(entry.notional_bucket() as usize).min(6)]
-                        as usize;
-                    let slot = &mut slots[sidx];
-                    let side = entry.position_side();
-                    slot.w1h.add(side, entry.notional_f64);
-                    if in_15m {
-                        slot.w15m.add(side, entry.notional_f64);
-                    }
-                    if in_5m {
-                        slot.w5m.add(side, entry.notional_f64);
-                    }
-                }
-            }
-            if end > e0_len {
-                for &entry in &e1[start.saturating_sub(e0_len)..end - e0_len] {
-                    let sidx = listing_slots[entry.listing_id as usize]
-                        [(entry.notional_bucket() as usize).min(6)]
-                        as usize;
-                    let slot = &mut slots[sidx];
-                    let side = entry.position_side();
-                    slot.w1h.add(side, entry.notional_f64);
-                    if in_15m {
-                        slot.w15m.add(side, entry.notional_f64);
-                    }
-                    if in_5m {
-                        slot.w5m.add(side, entry.notional_f64);
-                    }
-                }
-            }
-        };
-
-        add_range(0, idx_15m, false, false);
-        add_range(idx_15m, idx_5m, true, false);
-        add_range(idx_5m, len, true, true);
-
-        self.head_5m = self.base_seq.saturating_add(idx_5m as u64);
-        self.head_15m = self.base_seq.saturating_add(idx_15m as u64);
-        self.head_1h = self.base_seq;
-
-        self.populate_filter_bits(listings, venue_mask);
-        self.accum_5m.clear();
-        self.accum_15m.clear();
-        self.accum_1h.clear();
-
-        let filter_bits = &self.scratch_filter_bits;
-        let min_b = u32::from(min_bucket);
-        for slot in &self.slots {
-            if slot.bucket < min_b {
-                continue;
-            }
-            let lidx = slot.listing_id as usize;
-            let word = filter_bits.get(lidx >> 6).copied().unwrap_or(0);
-            if (word & (1u64 << (lidx & 63))) == 0 {
-                continue;
-            }
-            self.accum_5m.short_usd += slot.w5m.short_usd;
-            self.accum_5m.long_usd += slot.w5m.long_usd;
-            self.accum_5m.short_count = self
-                .accum_5m
-                .short_count
-                .saturating_add(u64::from(slot.w5m.short_count));
-            self.accum_5m.long_count = self
-                .accum_5m
-                .long_count
-                .saturating_add(u64::from(slot.w5m.long_count));
-
-            self.accum_15m.short_usd += slot.w15m.short_usd;
-            self.accum_15m.long_usd += slot.w15m.long_usd;
-            self.accum_15m.short_count = self
-                .accum_15m
-                .short_count
-                .saturating_add(u64::from(slot.w15m.short_count));
-            self.accum_15m.long_count = self
-                .accum_15m
-                .long_count
-                .saturating_add(u64::from(slot.w15m.long_count));
-
-            self.accum_1h.short_usd += slot.w1h.short_usd;
-            self.accum_1h.long_usd += slot.w1h.long_usd;
-            self.accum_1h.short_count = self
-                .accum_1h
-                .short_count
-                .saturating_add(u64::from(slot.w1h.short_count));
-            self.accum_1h.long_count = self
-                .accum_1h
-                .long_count
-                .saturating_add(u64::from(slot.w1h.long_count));
         }
     }
 
@@ -1584,6 +1507,9 @@ impl LiquidationsEngine {
                 }
             }
         }
+
+        self.stats
+            .finish_batch(&self.listings, self.venue_mask, min_bucket);
 
         self.sync_mean_metric();
         if needs_scale_refresh || self.scale_metrics.p95_notional <= 0.0 {

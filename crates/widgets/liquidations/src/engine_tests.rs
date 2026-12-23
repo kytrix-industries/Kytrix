@@ -261,3 +261,322 @@ fn prune_and_apply_filters_exact_symbol_matching() {
         Some(&btc_usdt)
     );
 }
+
+#[test]
+fn multi_venue_out_of_order_burst_preserves_exact_rolling_windows() {
+    use crate::config::StatsTimeWindow;
+
+    let binance_perp = VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP);
+    let okx_swap = VenueRoute::new_static(VenueId::Okx, OKX_SWAP);
+    let caps_fo = CapabilitySet::EMPTY.with(CapabilityId::ForceOrder);
+
+    let snapshot = CatalogSnapshot::new(
+        1,
+        vec![
+            ScopeDescriptor {
+                route: binance_perp.clone(),
+                capabilities: caps_fo,
+                has_catalog: true,
+            },
+            ScopeDescriptor {
+                route: okx_swap.clone(),
+                capabilities: caps_fo,
+                has_catalog: true,
+            },
+        ],
+        vec![
+            perp_listing(&binance_perp, "BTC", "USDT", "USDT", ListingStatus::Trading),
+            perp_listing(&okx_swap, "BTC", "USDT", "USDT", ListingStatus::Trading),
+            perp_listing(&okx_swap, "ETH", "USDT", "USDT", ListingStatus::Trading),
+        ],
+    );
+
+    let mut engine = LiquidationsEngine::new();
+    let _ = engine.reconcile_catalog(&snapshot);
+
+    let bin_btc = ListingKey::new(binance_perp, "BTC/USDT:USDT");
+    let okx_btc = ListingKey::new(okx_swap.clone(), "BTC/USDT:USDT");
+    let okx_eth = ListingKey::new(okx_swap, "ETH/USDT:USDT");
+
+    let base_ts = 1_700_000_000_000_i64;
+    let mut all_events: Vec<(i64, VenueId, &str, PositionSide, f64)> = Vec::new();
+    let mut seed_batch = Vec::with_capacity(1_200);
+
+    for i in 0..1_200_i64 {
+        let ts_ms = base_ts + i * 3_500;
+        let (key, venue, sym, price, qty, notional) = match i % 3 {
+            0 => (
+                &bin_btc,
+                VenueId::Binance,
+                "BTC/USDT:USDT",
+                "50000",
+                "0.2",
+                10_000.0,
+            ),
+            1 => (
+                &okx_btc,
+                VenueId::Okx,
+                "BTC/USDT:USDT",
+                "50000",
+                "0.5",
+                25_000.0,
+            ),
+            _ => (
+                &okx_eth,
+                VenueId::Okx,
+                "ETH/USDT:USDT",
+                "2500",
+                "2",
+                5_000.0,
+            ),
+        };
+        let side = if i % 2 == 0 {
+            PositionSide::Short
+        } else {
+            PositionSide::Long
+        };
+        seed_batch.push(ForceOrder {
+            listing: key.clone(),
+            position_side: side,
+            price: dec(price),
+            quantity: dec(qty),
+            timestamp: ts(ts_ms),
+        });
+        all_events.push((ts_ms, venue, sym, side, notional));
+    }
+
+    let mut flash = Vec::new();
+    let mut audio = Vec::new();
+    engine.ingest_live_batch(&seed_batch, 1.0, &mut flash, &mut audio);
+
+    let latest = base_ts + 1_199 * 3_500;
+    let burst_specs: &[(i64, VenueId, &str, PositionSide, &str, &str, f64)] = &[
+        (
+            latest + 500,
+            VenueId::Binance,
+            "BTC/USDT:USDT",
+            PositionSide::Short,
+            "50000",
+            "1",
+            50_000.0,
+        ),
+        (
+            latest + 120,
+            VenueId::Okx,
+            "BTC/USDT:USDT",
+            PositionSide::Long,
+            "50000",
+            "0.4",
+            20_000.0,
+        ),
+        (
+            latest - 350,
+            VenueId::Okx,
+            "ETH/USDT:USDT",
+            PositionSide::Short,
+            "2500",
+            "4",
+            10_000.0,
+        ),
+        (
+            latest + 500 - 300_000,
+            VenueId::Binance,
+            "BTC/USDT:USDT",
+            PositionSide::Long,
+            "50000",
+            "0.3",
+            15_000.0,
+        ),
+        (
+            latest + 500 - 300_001,
+            VenueId::Okx,
+            "ETH/USDT:USDT",
+            PositionSide::Short,
+            "2500",
+            "3",
+            7_500.0,
+        ),
+        (
+            latest + 500 - 900_000,
+            VenueId::Binance,
+            "BTC/USDT:USDT",
+            PositionSide::Short,
+            "50000",
+            "0.6",
+            30_000.0,
+        ),
+        (
+            latest + 500 - 900_001,
+            VenueId::Okx,
+            "BTC/USDT:USDT",
+            PositionSide::Long,
+            "50000",
+            "0.8",
+            40_000.0,
+        ),
+        (
+            latest + 500 - 3_600_000,
+            VenueId::Okx,
+            "ETH/USDT:USDT",
+            PositionSide::Long,
+            "2500",
+            "10",
+            25_000.0,
+        ),
+        (
+            latest + 500 - 3_600_001,
+            VenueId::Binance,
+            "BTC/USDT:USDT",
+            PositionSide::Short,
+            "50000",
+            "2",
+            100_000.0,
+        ),
+        (
+            latest + 900,
+            VenueId::Okx,
+            "BTC/USDT:USDT",
+            PositionSide::Long,
+            "50000",
+            "0.5",
+            25_000.0,
+        ),
+        (
+            latest + 450,
+            VenueId::Binance,
+            "BTC/USDT:USDT",
+            PositionSide::Short,
+            "50000",
+            "0.25",
+            12_500.0,
+        ),
+    ];
+
+    let mut burst_orders = Vec::with_capacity(burst_specs.len());
+    for &(ts_ms, venue, sym, side, price, qty, notional) in burst_specs {
+        let key = match (venue, sym) {
+            (VenueId::Binance, _) => &bin_btc,
+            (VenueId::Okx, "BTC/USDT:USDT") => &okx_btc,
+            _ => &okx_eth,
+        };
+        burst_orders.push(ForceOrder {
+            listing: key.clone(),
+            position_side: side,
+            price: dec(price),
+            quantity: dec(qty),
+            timestamp: ts(ts_ms),
+        });
+        all_events.push((ts_ms, venue, sym, side, notional));
+    }
+
+    engine.ingest_live_batch(&burst_orders, 2.0, &mut flash, &mut audio);
+
+    let oracle = |now_ms: i64,
+                  venue_filter: Option<VenueId>,
+                  sym_filter: Option<&str>,
+                  min_usd: f64,
+                  window: StatsTimeWindow|
+     -> (f64, f64) {
+        let cutoff = match window {
+            StatsTimeWindow::Minute5 => Some(now_ms - 300_000),
+            StatsTimeWindow::Minute15 => Some(now_ms - 900_000),
+            StatsTimeWindow::Hour1 => Some(now_ms - 3_600_000),
+            StatsTimeWindow::All => None,
+        };
+        let mut s = 0.0;
+        let mut l = 0.0;
+        for &(ts_ms, venue, sym, side, notional) in &all_events {
+            if let Some(v) = venue_filter
+                && venue != v
+            {
+                continue;
+            }
+            if let Some(sf) = sym_filter
+                && sym != sf
+            {
+                continue;
+            }
+            if notional < min_usd {
+                continue;
+            }
+            if let Some(c) = cutoff
+                && ts_ms < c
+            {
+                continue;
+            }
+            match side {
+                PositionSide::Short => s += notional,
+                PositionSide::Long => l += notional,
+            }
+        }
+        (s, l)
+    };
+
+    let now_after_burst = latest + 900;
+    for window in [
+        StatsTimeWindow::Minute5,
+        StatsTimeWindow::Minute15,
+        StatsTimeWindow::Hour1,
+        StatsTimeWindow::All,
+    ] {
+        let got = engine.window_summary(window);
+        let (exp_s, exp_l) = oracle(now_after_burst, None, None, 0.0, window);
+        assert!(
+            (got.short_usd - exp_s).abs() < 1e-3 && (got.long_usd - exp_l).abs() < 1e-3,
+            "unfiltered {window:?}: got=({}, {}) exp=({exp_s}, {exp_l})",
+            got.short_usd,
+            got.long_usd
+        );
+    }
+
+    assert!(engine.apply_filters(
+        &[VenueId::Okx],
+        &[SmolStr::new_static("BTC/USDT:USDT")],
+        MinNotionalFilter::N10K
+    ));
+    for window in [
+        StatsTimeWindow::Minute5,
+        StatsTimeWindow::Minute15,
+        StatsTimeWindow::Hour1,
+        StatsTimeWindow::All,
+    ] {
+        let got = engine.window_summary(window);
+        let (exp_s, exp_l) = oracle(
+            now_after_burst,
+            Some(VenueId::Okx),
+            Some("BTC/USDT:USDT"),
+            10_000.0,
+            window,
+        );
+        assert!(
+            (got.short_usd - exp_s).abs() < 1e-3 && (got.long_usd - exp_l).abs() < 1e-3,
+            "filtered {window:?}: got=({}, {}) exp=({exp_s}, {exp_l})",
+            got.short_usd,
+            got.long_usd
+        );
+    }
+
+    let advanced_now = now_after_burst + 600_000;
+    let _ = engine.advance_stats_clock(advanced_now, StatsTimeWindow::Minute15);
+    for window in [
+        StatsTimeWindow::Minute5,
+        StatsTimeWindow::Minute15,
+        StatsTimeWindow::Hour1,
+        StatsTimeWindow::All,
+    ] {
+        let got = engine.window_summary(window);
+        let (exp_s, exp_l) = oracle(
+            advanced_now,
+            Some(VenueId::Okx),
+            Some("BTC/USDT:USDT"),
+            10_000.0,
+            window,
+        );
+        assert!(
+            (got.short_usd - exp_s).abs() < 1e-3 && (got.long_usd - exp_l).abs() < 1e-3,
+            "advanced {window:?}: got=({}, {}) exp=({exp_s}, {exp_l})",
+            got.short_usd,
+            got.long_usd
+        );
+    }
+}

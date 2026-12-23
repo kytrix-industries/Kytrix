@@ -20,7 +20,7 @@ use ui::{
 };
 
 use crate::{
-    config::CompareAxis,
+    config::{CompareAxis, MAX_COMPARE_SERIES},
     engine::{CompareResolution, MarketIndicesEngine, UniverseId},
     format::{format_clock_hhmmss, format_price, normalized_move},
     model::{IntradayBuffer, MarketIndexDirection, MarketIndexQuote},
@@ -372,6 +372,7 @@ pub struct CompareCrosshairLine {
 pub struct CompareCrosshairReadout {
     pub title: SmolStr,
     pub lines: Vec<CompareCrosshairLine>,
+    pub anchor_x: f32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -631,6 +632,15 @@ impl CompareChartGeom {
         Some(((local_x - self.plot.x) / self.plot.width).clamp(0.0, 1.0))
     }
 
+    pub fn snapped_indices(&self, frac: f32, out: &mut [usize; MAX_COMPARE_SERIES]) -> usize {
+        let x = self.plot.x + frac.clamp(0.0, 1.0) * self.plot.width;
+        let count = self.series.len().min(MAX_COMPARE_SERIES);
+        for (dst, s) in out[..count].iter_mut().zip(self.series.iter()) {
+            *dst = nearest_screen_pt_index(&s.screen_pts, x);
+        }
+        count
+    }
+
     pub fn build_crosshair_overlay(
         &self,
         frac: f32,
@@ -641,33 +651,21 @@ impl CompareChartGeom {
         let mut overlay = ChartContent::new();
         let mut readout = CompareCrosshairReadout::default();
         let p = theme.palette;
-        let x = self.plot.x + frac.clamp(0.0, 1.0) * self.plot.width;
-        push_vertical_crosshair(&mut overlay, self.plot, x, p.text_muted.with_opacity(0.65));
-
-        readout.title = match axis {
-            CompareAxis::Clock => {
-                let ts_ms =
-                    self.min_ts + (((self.max_ts - self.min_ts) as f64) * f64::from(frac)) as i64;
-                UnixMillis::new(ts_ms).map_or_else(
-                    || SmolStr::new_static("--:--"),
-                    |u| format_clock_hhmmss(u, offset),
-                )
-            }
-            CompareAxis::SessionProgress => format_smolstr!("{:.0}%", frac * 100.0),
-        };
+        let clamped_frac = frac.clamp(0.0, 1.0);
+        let x = self.plot.x + clamped_frac * self.plot.width;
 
         let mut discs = Vec::with_capacity(self.series.len());
+        let mut primary_x: Option<f32> = None;
+
         for s in &self.series {
             if s.screen_pts.is_empty() {
                 continue;
             }
-            let best_idx = s
-                .screen_pts
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| (a.x.0 - x).abs().total_cmp(&(b.x.0 - x).abs()))
-                .map_or(0, |(idx, _)| idx);
+            let best_idx = nearest_screen_pt_index(&s.screen_pts, x);
             let pt = s.screen_pts[best_idx];
+            if primary_x.is_none() {
+                primary_x = Some(pt.x.0);
+            }
             discs.push(DiscInstance::new(pt, 4.0, s.color));
             if let Some(&(_, val)) = s.samples.get(best_idx) {
                 readout.lines.push(CompareCrosshairLine {
@@ -678,10 +676,49 @@ impl CompareChartGeom {
                 });
             }
         }
+
+        let snapped_x = primary_x.unwrap_or(x);
+        readout.anchor_x = snapped_x;
+        push_vertical_crosshair(
+            &mut overlay,
+            self.plot,
+            snapped_x,
+            p.text_muted.with_opacity(0.65),
+        );
+
+        readout.title = match axis {
+            CompareAxis::Clock => {
+                let ts_ms = self.min_ts
+                    + (((self.max_ts - self.min_ts) as f64) * f64::from(clamped_frac)) as i64;
+                UnixMillis::new(ts_ms).map_or_else(
+                    || SmolStr::new_static("--:--"),
+                    |u| format_clock_hhmmss(u, offset),
+                )
+            }
+            CompareAxis::SessionProgress => format_smolstr!("{:.0}%", clamped_frac * 100.0),
+        };
+
         if !discs.is_empty() {
             overlay.push_discs(discs);
         }
         (overlay, readout)
+    }
+}
+
+fn nearest_screen_pt_index(pts: &[LogicalPoint], x: f32) -> usize {
+    if pts.len() <= 1 {
+        return 0;
+    }
+    let right = pts.partition_point(|pt| pt.x.0 < x);
+    if right == 0 {
+        0
+    } else if right >= pts.len() {
+        pts.len() - 1
+    } else {
+        let left = right - 1;
+        let dl = (pts[left].x.0 - x).abs();
+        let dr = (pts[right].x.0 - x).abs();
+        if dr < dl { right } else { left }
     }
 }
 

@@ -541,6 +541,7 @@ pub struct CalendarEngine {
     matched_indices_scratch: Vec<usize>,
     seen_words_scratch: Vec<u64>,
     changed_pairs_scratch: Vec<(usize, usize)>,
+    view_rebuild_count: u64,
 }
 
 impl Default for CalendarEngine {
@@ -572,7 +573,12 @@ impl CalendarEngine {
             matched_indices_scratch: Vec::new(),
             seen_words_scratch: Vec::new(),
             changed_pairs_scratch: Vec::new(),
+            view_rebuild_count: 0,
         }
+    }
+
+    pub const fn view_rebuild_count(&self) -> u64 {
+        self.view_rebuild_count
     }
 
     pub fn mark_reconnecting(&mut self) {
@@ -907,6 +913,7 @@ impl CalendarEngine {
         now_ms: UnixMillis,
         heights: RowHeights,
     ) {
+        self.view_rebuild_count = self.view_rebuild_count.wrapping_add(1);
         self.active_range = (active_from, active_to);
         self.rows.clear();
         self.row_offsets.clear();

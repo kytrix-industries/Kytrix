@@ -1616,3 +1616,30 @@ fn cal_row_hover_zero_layout_and_bounded_draw_calls() {
         0
     );
 }
+
+#[test]
+fn cal_scroll_skips_engine_rebuild_and_footer_sync() {
+    let (mut h, _, _, _) = build_4k_harness((1000.0, 700.0));
+    h.pump_until_idle(60);
+
+    let rebuilds_before = widget_ref(&h).engine().view_rebuild_count();
+    EconomicCalendarWidget::reset_render_counters();
+    let initial_scroll_y = widget_ref(&h).scroll_y();
+
+    for step in 0..12usize {
+        let slot = first_visible_event_slot(&h);
+        let (sx, sy) = slot_visual_center(&h, slot);
+        let dy = if step < 6 { 180.0 } else { -120.0 };
+        h.wheel_px(sx, sy, 0.0, dy, Modifiers::empty());
+        h.pump_frame(16.6);
+    }
+
+    assert!((widget_ref(&h).scroll_y() - initial_scroll_y).abs() > 1.0);
+    assert_eq!(
+        widget_ref(&h).engine().view_rebuild_count(),
+        rebuilds_before
+    );
+    let counters = EconomicCalendarWidget::render_counters();
+    assert_eq!(counters.footer_syncs, 0);
+    assert_eq!(counters.slot_pool_rebuilds, 0);
+}

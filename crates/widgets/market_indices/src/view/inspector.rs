@@ -7,21 +7,22 @@ use i18n::{locale::Locale, translate::Translate};
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
-    app::Window,
+    animation::PropertyKind,
+    app::{LocalLayer, Window},
     chart::ChartContent,
+    color::Color,
     controls::{
         button::{Button, ButtonHandle, ButtonStyle, ButtonTone},
         feedback::{Badge, BadgeHandle, BadgeTone},
         overlay::{ModalHandle, ModalPreset, ModalShell},
     },
     event::PointerButton,
-    finance::plot_frame::{PlotTooltipLine, PlotTooltipPlacement, mount_clamped_tooltip},
     interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{context::UiContext, icon::IconName, surface::Separator},
-    math::{LogicalEdges, px},
+    math::{LogicalEdges, clamp_f32, px},
     style::VisualStyle,
     text::shaper::TextAlign,
-    theme::{ControlSize, MarketColorScheme, TextRole, Theme},
+    theme::{ControlSize, MarketColorScheme, SurfaceRole, TextRole, Theme},
     tree::NodeId,
 };
 
@@ -72,6 +73,12 @@ pub struct InspectorDom {
     active_topic: Option<MarketIndexTopic>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum InspectorHoverTarget {
+    Index(usize),
+    Frac(f32),
+}
+
 struct InspectorBodyDom {
     title_label: NodeId,
     code_badge: BadgeHandle,
@@ -98,12 +105,19 @@ struct InspectorBodyDom {
     plot_box: NodeId,
     base_chart_node: NodeId,
     overlay_chart_node: NodeId,
-    tooltip_host: NodeId,
+    tooltip_card: NodeId,
+    tooltip_title: NodeId,
+    tooltip_value: NodeId,
+    tooltip_visible: bool,
+    last_tooltip_title: SmolStr,
+    last_tooltip_value: SmolStr,
+    last_tooltip_color: Color,
+    last_tooltip_pos: (f32, f32),
     no_intraday_label: NodeId,
     no_intraday_visible: bool,
     cells: Vec<MetricCell>,
     chart_geom: InspectorChartGeom,
-    hovered_idx: Rc<RefCell<Option<usize>>>,
+    hovered_target: Rc<RefCell<Option<InspectorHoverTarget>>>,
     hover_dirty: Rc<Cell<bool>>,
     last_plot_w: f32,
     topic_slot: Rc<RefCell<Option<MarketIndexTopic>>>,
@@ -276,7 +290,7 @@ impl InspectorDom {
 
     pub fn set_crosshair_index_for_test(&mut self, idx: Option<usize>) {
         if let Some(ref mut body) = self.body {
-            *body.hovered_idx.borrow_mut() = idx;
+            *body.hovered_target.borrow_mut() = idx.map(InspectorHoverTarget::Index);
             body.hover_dirty.set(true);
         }
     }
@@ -519,15 +533,39 @@ impl InspectorBodyDom {
         );
         ctx.window.set_pointer_transparent(overlay_chart_node, true);
 
-        let tooltip_host = mount_box_plain(
-            ctx,
+        let tooltip_card = ctx.mount_surface(
             plot_box,
-            ls().absolute()
+            SurfaceRole::GlassPanel,
+            col_g(3.0)
+                .absolute()
                 .inset_xy(px(0.0), px(0.0))
-                .width_percent(1.0)
-                .height_percent(1.0),
+                .width(px(186.0))
+                .padding(LogicalEdges::all(sp.sm)),
         );
-        ctx.window.set_pointer_transparent(tooltip_host, true);
+        ctx.set_local_layer(tooltip_card, LocalLayer::Hud);
+        ctx.window.set_pointer_transparent(tooltip_card, true);
+        ctx.set_a11y_hidden(tooltip_card, true);
+        ctx.window
+            .set_motion_scalar(tooltip_card, PropertyKind::Opacity, 0.0);
+
+        let tooltip_title = mount_tabular_text(
+            ctx,
+            tooltip_card,
+            "",
+            TextRole::Meta,
+            p.text_muted,
+            TextAlign::Start,
+            ls().width_percent(1.0).height(px(16.0)),
+        );
+        let tooltip_value = mount_tabular_text(
+            ctx,
+            tooltip_card,
+            "",
+            TextRole::Numeric,
+            p.text_primary,
+            TextAlign::End,
+            ls().width_percent(1.0).height(px(16.0)),
+        );
 
         let no_intraday_label = mount_text_role(ctx, plot_box, "", TextRole::Meta, p.text_muted);
         let _ = ctx
@@ -566,12 +604,10 @@ impl InspectorBodyDom {
             x_tick_nodes.push(lbl);
         }
 
-        let hovered_idx: Rc<RefCell<Option<usize>>> = Rc::new(RefCell::new(None));
+        let hovered_target: Rc<RefCell<Option<InspectorHoverTarget>>> = Rc::new(RefCell::new(None));
         let hover_dirty = Rc::new(Cell::new(false));
-        let hover_rc = Rc::clone(&hovered_idx);
+        let hover_rc = Rc::clone(&hovered_target);
         let dirty_rc = Rc::clone(&hover_dirty);
-        let geom_ref: Rc<RefCell<(f32, f32, usize)>> = Rc::new(RefCell::new((0.0, 0.0, 0)));
-        let _ = &geom_ref;
         ctx.window
             .on_event(plot_box, EventPhase::Target, move |ev, win| {
                 match ev.event {
@@ -582,19 +618,23 @@ impl InspectorBodyDom {
                             let lx = position.x.0 - wr.origin.x.0;
                             let ly = position.y.0 - wr.origin.y.0;
                             if ly >= 0.0 && ly <= wr.size.height.0 && wr.size.width.0 > 8.0 {
-                                let encoded = ((lx / wr.size.width.0).clamp(0.0, 1.0) * 10_000.0)
-                                    .round() as usize;
-                                *hover_rc.borrow_mut() = Some(encoded);
-                                dirty_rc.set(true);
-                                win.mark_scene_dirty();
+                                let frac = (lx / wr.size.width.0).clamp(0.0, 1.0);
+                                let next = Some(InspectorHoverTarget::Frac(frac));
+                                let mut cur = hover_rc.borrow_mut();
+                                if *cur != next {
+                                    *cur = next;
+                                    dirty_rc.set(true);
+                                }
                             }
                         }
                         Propagation::Continue
                     }
                     RoutedEvent::PointerLeave => {
-                        *hover_rc.borrow_mut() = None;
-                        dirty_rc.set(true);
-                        win.mark_scene_dirty();
+                        let mut cur = hover_rc.borrow_mut();
+                        if cur.is_some() {
+                            *cur = None;
+                            dirty_rc.set(true);
+                        }
                         Propagation::Continue
                     }
                     RoutedEvent::PointerUp {
@@ -664,12 +704,19 @@ impl InspectorBodyDom {
             plot_box,
             base_chart_node,
             overlay_chart_node,
-            tooltip_host,
+            tooltip_card,
+            tooltip_title,
+            tooltip_value,
+            tooltip_visible: false,
+            last_tooltip_title: SmolStr::new_static(""),
+            last_tooltip_value: SmolStr::new_static(""),
+            last_tooltip_color: p.text_primary,
+            last_tooltip_pos: (f32::NAN, f32::NAN),
             no_intraday_label,
             no_intraday_visible: false,
             cells,
             chart_geom: InspectorChartGeom::new(),
-            hovered_idx,
+            hovered_target,
             hover_dirty,
             last_plot_w: 0.0,
             topic_slot,
@@ -719,9 +766,8 @@ impl InspectorBodyDom {
             *self.topic_slot.borrow_mut() = Some(topic.clone());
             self.chart_geom.invalidate();
             self.last_rendered_idx = None;
-            *self.hovered_idx.borrow_mut() = None;
-            window.set_chart(self.overlay_chart_node, ChartContent::default());
-            window.clear_children(self.tooltip_host);
+            *self.hovered_target.borrow_mut() = None;
+            self.clear_crosshair(window);
         }
 
         let p = theme.palette;
@@ -968,6 +1014,7 @@ impl InspectorBodyDom {
             bump_inspector_base_rebuild();
             window.set_chart(self.base_chart_node, self.chart_geom.base_content.clone());
             self.sync_axes(window, theme);
+            self.last_rendered_idx = None;
         }
 
         let show_no_intra = intraday.is_empty();
@@ -1001,6 +1048,12 @@ impl InspectorBodyDom {
                     .with_radius(theme.radius.base)
                     .with_border(px(1.0), p.divider),
             );
+            let _ = window.set_visual_style(
+                self.tooltip_card,
+                theme.surface_visual(SurfaceRole::GlassPanel),
+            );
+            window.set_text_color(self.tooltip_title, p.text_muted);
+            self.last_rendered_idx = None;
             window.set_text_color(self.title_label, p.text_primary);
             window.set_text_color(self.price_label, p.text_primary);
             window.set_text_color(self.updated_label, p.text_muted);
@@ -1069,24 +1122,35 @@ impl InspectorBodyDom {
         }
     }
 
+    fn clear_crosshair(&mut self, window: &mut Window) {
+        if self.tooltip_visible {
+            self.tooltip_visible = false;
+            window.set_chart(self.overlay_chart_node, ChartContent::default());
+            window.set_motion_scalar(self.tooltip_card, PropertyKind::Opacity, 0.0);
+        }
+    }
+
     fn sync_crosshair(
         &mut self,
         window: &mut Window,
         theme: &Theme,
         direction: MarketIndexDirection,
     ) {
-        let encoded = *self.hovered_idx.borrow();
-        let resolved_idx = encoded.and_then(|val| {
+        let target = *self.hovered_target.borrow();
+        let resolved_idx = target.and_then(|t| {
             if self.chart_geom.points.is_empty() {
                 return None;
             }
-            if val < self.chart_geom.points.len() {
-                Some(val)
-            } else {
-                let frac = (val as f32 / 10_000.0).clamp(0.0, 1.0);
-                let local_x = self.chart_geom.plot.x + frac * self.chart_geom.plot.width;
-                self.chart_geom
-                    .hit_test(local_x, self.chart_geom.height * 0.5)
+            match t {
+                InspectorHoverTarget::Index(idx) => {
+                    (idx < self.chart_geom.points.len()).then_some(idx)
+                }
+                InspectorHoverTarget::Frac(frac) => {
+                    let local_x =
+                        self.chart_geom.plot.x + frac.clamp(0.0, 1.0) * self.chart_geom.plot.width;
+                    self.chart_geom
+                        .hit_test(local_x, self.chart_geom.height * 0.5)
+                }
             }
         });
         if resolved_idx == self.last_rendered_idx {
@@ -1094,36 +1158,60 @@ impl InspectorBodyDom {
         }
         self.last_rendered_idx = resolved_idx;
         let Some(idx) = resolved_idx else {
-            window.set_chart(self.overlay_chart_node, ChartContent::default());
-            window.clear_children(self.tooltip_host);
+            self.clear_crosshair(window);
             return;
         };
         let Some(pt) = self.chart_geom.points.get(idx).cloned() else {
+            self.clear_crosshair(window);
             return;
         };
         let overlay = self
             .chart_geom
             .build_crosshair_overlay(idx, direction, theme);
         window.set_chart(self.overlay_chart_node, overlay);
-        window.clear_children(self.tooltip_host);
+
         let col = direction_color(direction, theme.palette.chart_series[0], theme);
-        let mut ctx = UiContext::new(window, std::sync::Arc::new(theme.clone()));
-        let _ = mount_clamped_tooltip(
-            &mut ctx,
-            self.tooltip_host,
-            PlotTooltipPlacement {
-                container_w: self.chart_geom.width,
-                container_h: self.chart_geom.height,
-                anchor_x: pt.x,
-                anchor_y: pt.y,
-            },
+        set_text_if_changed(
+            window,
+            self.tooltip_title,
+            &mut self.last_tooltip_title,
             pt.time_label,
-            &[PlotTooltipLine {
-                label: SmolStr::new_static(""),
-                value: pt.price_label,
-                color: col,
-            }],
         );
+        set_text_if_changed(
+            window,
+            self.tooltip_value,
+            &mut self.last_tooltip_value,
+            pt.price_label,
+        );
+        if self.last_tooltip_color != col {
+            self.last_tooltip_color = col;
+            window.set_text_color(self.tooltip_value, col);
+        }
+
+        let tip_w = 186.0_f32;
+        let tip_h = 44.0_f32;
+        let container_w = self.chart_geom.width;
+        let container_h = self.chart_geom.height;
+        let x = if pt.x + 12.0 + tip_w <= container_w - 6.0 {
+            pt.x + 12.0
+        } else {
+            (pt.x - 12.0 - tip_w).max(6.0)
+        };
+        let max_y = (container_h - tip_h - 6.0).max(6.0);
+        let y = clamp_f32(pt.y, 6.0, max_y);
+
+        if !self.tooltip_visible
+            || (self.last_tooltip_pos.0 - x).abs() > 0.1
+            || (self.last_tooltip_pos.1 - y).abs() > 0.1
+        {
+            self.last_tooltip_pos = (x, y);
+            window.set_motion_scalar(self.tooltip_card, PropertyKind::TranslateX, x);
+            window.set_motion_scalar(self.tooltip_card, PropertyKind::TranslateY, y);
+        }
+        if !self.tooltip_visible {
+            self.tooltip_visible = true;
+            window.set_motion_scalar(self.tooltip_card, PropertyKind::Opacity, 1.0);
+        }
     }
 }
 

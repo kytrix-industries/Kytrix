@@ -60,11 +60,7 @@ fn make_catalog(entries: &[(&str, &str, MarketIndexAssetClass, bool)]) -> Market
             featured,
         });
     }
-    MarketIndicesCatalog {
-        revision: 1,
-        categories: categories.into(),
-        indices: indices.into(),
-    }
+    MarketIndicesCatalog::new(1, categories.into(), indices.into())
 }
 
 #[test]

@@ -324,18 +324,122 @@ pub struct MarketIndexDescriptor {
     pub featured: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug)]
+struct CatalogIndex {
+    topic_to_idx: AHashMap<MarketIndexTopic, usize>,
+    cat_code_to_idx: AHashMap<SmolStr, usize>,
+    index_cat_idx: Box<[Option<usize>]>,
+    cat_indices: Box<[Box<[usize]>]>,
+    featured_count: usize,
+    search_blobs_lower: Box<[String]>,
+}
+
+impl CatalogIndex {
+    fn build(categories: &[MarketIndexCategory], indices: &[MarketIndexDescriptor]) -> Self {
+        let mut cat_code_to_idx = AHashMap::with_capacity(categories.len());
+        let mut cat_names_lower = Vec::with_capacity(categories.len());
+        for (i, c) in categories.iter().enumerate() {
+            cat_code_to_idx.insert(c.code.clone(), i);
+            cat_names_lower.push((c.name.en.to_lowercase(), c.name.zh.to_lowercase()));
+        }
+
+        let mut cat_buckets: Vec<Vec<usize>> = vec![Vec::new(); categories.len()];
+        let mut topic_to_idx = AHashMap::with_capacity(indices.len());
+        let mut index_cat_idx = Vec::with_capacity(indices.len());
+        let mut search_blobs_lower = Vec::with_capacity(indices.len());
+        let mut featured_count = 0usize;
+
+        for (idx, desc) in indices.iter().enumerate() {
+            topic_to_idx.insert(desc.index.topic.clone(), idx);
+            if desc.featured {
+                featured_count += 1;
+            }
+            let cidx = cat_code_to_idx.get(&desc.category).copied();
+            index_cat_idx.push(cidx);
+            if let Some(ci) = cidx {
+                cat_buckets[ci].push(idx);
+            }
+
+            let mut blob = String::with_capacity(
+                desc.index.topic.code().len()
+                    + desc.index.name.en.len()
+                    + desc.index.name.zh.len()
+                    + desc.category.len()
+                    + 32,
+            );
+            blob.push_str(&desc.index.topic.code().to_ascii_lowercase());
+            blob.push('\0');
+            blob.push_str(&desc.index.name.en.to_lowercase());
+            blob.push('\0');
+            blob.push_str(&desc.index.name.zh.to_lowercase());
+            blob.push('\0');
+            blob.push_str(&desc.category.to_lowercase());
+            if let Some(ci) = cidx {
+                let (ref en_l, ref zh_l) = cat_names_lower[ci];
+                blob.push('\0');
+                blob.push_str(en_l);
+                blob.push('\0');
+                blob.push_str(zh_l);
+            }
+            search_blobs_lower.push(blob);
+        }
+
+        let cat_indices = cat_buckets
+            .into_iter()
+            .map(Vec::into_boxed_slice)
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+
+        Self {
+            topic_to_idx,
+            cat_code_to_idx,
+            index_cat_idx: index_cat_idx.into_boxed_slice(),
+            cat_indices,
+            featured_count,
+            search_blobs_lower: search_blobs_lower.into_boxed_slice(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct MarketIndicesCatalog {
     pub revision: u64,
     pub categories: Arc<[MarketIndexCategory]>,
     pub indices: Arc<[MarketIndexDescriptor]>,
+    index: Arc<CatalogIndex>,
 }
 
+impl PartialEq for MarketIndicesCatalog {
+    fn eq(&self, other: &Self) -> bool {
+        self.revision == other.revision
+            && self.categories == other.categories
+            && self.indices == other.indices
+    }
+}
+
+impl Eq for MarketIndicesCatalog {}
+
 impl MarketIndicesCatalog {
+    pub fn new(
+        revision: u64,
+        categories: Arc<[MarketIndexCategory]>,
+        indices: Arc<[MarketIndexDescriptor]>,
+    ) -> Self {
+        let index = Arc::new(CatalogIndex::build(&categories, &indices));
+        Self {
+            revision,
+            categories,
+            indices,
+            index,
+        }
+    }
+
+    pub fn index_of(&self, topic: &MarketIndexTopic) -> Option<usize> {
+        self.index.topic_to_idx.get(topic).copied()
+    }
+
     pub fn descriptor_of(&self, topic: &MarketIndexTopic) -> Option<&MarketIndexDescriptor> {
-        self.indices
-            .iter()
-            .find(|descriptor| &descriptor.index.topic == topic)
+        self.index_of(topic).and_then(|i| self.indices.get(i))
     }
 
     pub fn category_of(&self, topic: &MarketIndexTopic) -> Option<&str> {
@@ -343,11 +447,49 @@ impl MarketIndicesCatalog {
             .map(|descriptor| descriptor.category.as_str())
     }
 
+    pub fn category_index_of(&self, code: &str) -> Option<usize> {
+        self.index.cat_code_to_idx.get(code).copied()
+    }
+
+    pub fn category_idx_for_index(&self, index_pos: usize) -> Option<usize> {
+        self.index.index_cat_idx.get(index_pos).copied().flatten()
+    }
+
     pub fn category_name_of(&self, code: &str, locale: Locale) -> Option<&str> {
-        self.categories
-            .iter()
-            .find(|c| c.code.as_str() == code)
+        self.category_index_of(code)
+            .and_then(|i| self.categories.get(i))
             .map(|c| c.name.get(locale))
+    }
+
+    pub fn category_name_by_index(&self, cat_idx: usize, locale: Locale) -> Option<&str> {
+        self.categories.get(cat_idx).map(|c| c.name.get(locale))
+    }
+
+    pub fn category_indices(&self, cat_idx: usize) -> &[usize] {
+        self.index.cat_indices.get(cat_idx).map_or(&[], Box::as_ref)
+    }
+
+    pub fn featured_count(&self) -> usize {
+        self.index.featured_count
+    }
+
+    pub fn index_matches_lower_query(&self, index_pos: usize, needle_lower: &str) -> bool {
+        if needle_lower.is_empty() {
+            return true;
+        }
+        if needle_lower.as_bytes().contains(&0) {
+            let Some(desc) = self.indices.get(index_pos) else {
+                return false;
+            };
+            let cat_obj = self
+                .category_idx_for_index(index_pos)
+                .and_then(|ci| self.categories.get(ci));
+            return descriptor_matches_query(desc, cat_obj, needle_lower);
+        }
+        self.index
+            .search_blobs_lower
+            .get(index_pos)
+            .is_some_and(|blob| blob.contains(needle_lower))
     }
 
     pub fn featured_indices(&self, limit: usize) -> Vec<SelectedMarketIndex> {
@@ -373,11 +515,15 @@ impl MarketIndicesCatalog {
         category: &str,
         selected: &AHashSet<MarketIndexTopic>,
     ) -> usize {
-        self.indices
+        let Some(cat_idx) = self.category_index_of(category) else {
+            return 0;
+        };
+        self.category_indices(cat_idx)
             .iter()
-            .filter(|descriptor| {
-                descriptor.category.as_str() == category
-                    && selected.contains(&descriptor.index.topic)
+            .filter(|&&idx| {
+                self.indices
+                    .get(idx)
+                    .is_some_and(|d| selected.contains(&d.index.topic))
             })
             .count()
     }
@@ -987,11 +1133,11 @@ pub fn prepare_catalog(
         });
     }
 
-    Ok(MarketIndicesCatalog {
-        revision: manifest.revision,
-        categories: categories.into(),
-        indices: indices.into(),
-    })
+    Ok(MarketIndicesCatalog::new(
+        manifest.revision,
+        categories.into(),
+        indices.into(),
+    ))
 }
 
 fn is_valid_market_id(raw: &str) -> bool {
@@ -1032,20 +1178,14 @@ pub fn reconcile_selection(
     selection: &[SelectedMarketIndex],
     catalog: &MarketIndicesCatalog,
 ) -> (Vec<SelectedMarketIndex>, bool) {
-    let mut by_topic: AHashMap<&str, &SelectedMarketIndex> =
-        AHashMap::with_capacity(catalog.indices.len());
-    for descriptor in catalog.indices.iter() {
-        by_topic.insert(descriptor.index.topic.code(), &descriptor.index);
-    }
-
     let mut reconciled = Vec::with_capacity(selection.len());
     let mut changed = false;
     for selected in selection {
-        if let Some(live) = by_topic.get(selected.topic.code()) {
-            if live.name != selected.name {
+        if let Some(desc) = catalog.descriptor_of(&selected.topic) {
+            if desc.index.name != selected.name {
                 changed = true;
             }
-            reconciled.push((*live).clone());
+            reconciled.push(desc.index.clone());
         } else {
             changed = true;
         }

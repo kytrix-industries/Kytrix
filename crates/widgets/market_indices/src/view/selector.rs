@@ -93,12 +93,34 @@ struct DraftState {
     limit: usize,
     selected_order: Vec<SelectedMarketIndex>,
     selected_set: AHashSet<MarketIndexTopic>,
+    selected_count_by_cat: Vec<usize>,
+    counts_catalog_rev: Option<u64>,
     compare_topics: Vec<MarketIndexTopic>,
     pinned: Vec<MarketIndexTopic>,
     rail_scroll_y: f32,
     list_scroll_y: f32,
     filtered_indices: Vec<usize>,
     dirty: bool,
+}
+
+impl DraftState {
+    fn rebuild_category_counts(&mut self, catalog: Option<&MarketIndicesCatalog>) {
+        let Some(cat) = catalog else {
+            self.selected_count_by_cat.clear();
+            self.counts_catalog_rev = None;
+            return;
+        };
+        self.selected_count_by_cat.clear();
+        self.selected_count_by_cat.resize(cat.categories.len(), 0);
+        for topic in &self.selected_set {
+            if let Some(idx) = cat.index_of(topic)
+                && let Some(cidx) = cat.category_idx_for_index(idx)
+            {
+                self.selected_count_by_cat[cidx] += 1;
+            }
+        }
+        self.counts_catalog_rev = Some(cat.revision);
+    }
 }
 
 pub struct SelectorModalDom {
@@ -123,7 +145,8 @@ pub struct SelectorModalDom {
     list_rows_layer: Option<NodeId>,
     list_scrollbar: Option<OverlayScrollbarHandle>,
     list_slots: Vec<SelectorRowSlot>,
-    scroll_dirty: Rc<Cell<bool>>,
+    rail_scroll_dirty: Rc<Cell<bool>>,
+    list_scroll_dirty: Rc<Cell<bool>>,
     last_rail_ty: f32,
     last_list_ty: f32,
     last_rail_sb: (f32, f32, f32),
@@ -133,8 +156,12 @@ pub struct SelectorModalDom {
     last_empty_txt: SmolStr,
     empty_visible: bool,
     last_catalog_rev: Option<u64>,
+    last_catalog_loading: bool,
+    last_catalog_failed: bool,
+    last_session_limit: Option<u32>,
     last_query: SmolStr,
     last_scope: OwnedScope,
+    sync_count: u64,
 }
 
 impl SelectorModalDom {
@@ -147,6 +174,8 @@ impl SelectorModalDom {
                 limit: MAX_SELECTED_INDICES,
                 selected_order: Vec::new(),
                 selected_set: AHashSet::new(),
+                selected_count_by_cat: Vec::new(),
+                counts_catalog_rev: None,
                 compare_topics: Vec::new(),
                 pinned: Vec::new(),
                 rail_scroll_y: 0.0,
@@ -173,7 +202,8 @@ impl SelectorModalDom {
             list_rows_layer: None,
             list_scrollbar: None,
             list_slots: Vec::new(),
-            scroll_dirty: Rc::new(Cell::new(false)),
+            rail_scroll_dirty: Rc::new(Cell::new(false)),
+            list_scroll_dirty: Rc::new(Cell::new(false)),
             last_rail_ty: 0.0,
             last_list_ty: 0.0,
             last_rail_sb: (-1.0, -1.0, -1.0),
@@ -183,13 +213,33 @@ impl SelectorModalDom {
             last_empty_txt: SmolStr::new_static(""),
             empty_visible: false,
             last_catalog_rev: None,
+            last_catalog_loading: false,
+            last_catalog_failed: false,
+            last_session_limit: None,
             last_query: SmolStr::new_static(""),
             last_scope: OwnedScope::All,
+            sync_count: 0,
         }
     }
 
-    pub fn take_dirty(&self) -> bool {
-        self.is_open() && (self.draft.borrow().dirty || self.scroll_dirty.replace(false))
+    pub fn has_dirty(&self) -> bool {
+        self.is_open()
+            && (self.draft.borrow().dirty
+                || self.rail_scroll_dirty.get()
+                || self.list_scroll_dirty.get())
+    }
+
+    pub const fn sync_count(&self) -> u64 {
+        self.sync_count
+    }
+
+    pub fn category_selected_count(&self, cat_idx: usize) -> usize {
+        self.draft
+            .borrow()
+            .selected_count_by_cat
+            .get(cat_idx)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn is_open(&self) -> bool {
@@ -230,6 +280,7 @@ impl SelectorModalDom {
             for item in config.selection() {
                 d.selected_set.insert(item.topic.clone());
             }
+            d.rebuild_category_counts(catalog);
             d.compare_topics = config.compare_topics.clone();
             d.pinned = config.pinned.clone();
             d.rail_scroll_y = 0.0;
@@ -237,6 +288,8 @@ impl SelectorModalDom {
             d.filtered_indices.clear();
             d.dirty = true;
         }
+        self.rail_scroll_dirty.set(false);
+        self.list_scroll_dirty.set(false);
 
         let mut ctx = UiContext::new(window, std::sync::Arc::new(theme.clone()));
         let p = ctx.theme.palette;
@@ -288,14 +341,14 @@ impl SelectorModalDom {
         ctx.window.set_pointer_transparent(rail_rows_layer, true);
 
         let draft_rail_sb = Rc::clone(&self.draft);
-        let dirty_rail_sb = Rc::clone(&self.scroll_dirty);
+        let dirty_rail_sb = Rc::clone(&self.rail_scroll_dirty);
         let rail_scrollbar = OverlayScrollbar::vertical().mount(&mut ctx, rail_stage, move |ny| {
             draft_rail_sb.borrow_mut().rail_scroll_y = ny.max(0.0);
             dirty_rail_sb.set(true);
         });
         for phase in [EventPhase::Target, EventPhase::Bubble] {
             let draft_rail_wh = Rc::clone(&self.draft);
-            let dirty_rail_wh = Rc::clone(&self.scroll_dirty);
+            let dirty_rail_wh = Rc::clone(&self.rail_scroll_dirty);
             ctx.window.on_event(rail_stage, phase, move |ev, _| {
                 if let RoutedEvent::Scroll { delta_y, .. } = ev.event {
                     let mut d = draft_rail_wh.borrow_mut();
@@ -379,17 +432,29 @@ impl SelectorModalDom {
                     OwnedScope::Category(cat) => cat.clone(),
                     _ => return,
                 };
-                if let Some(ref c) = *cat_rc_1.borrow() {
+                if let Some(ref c) = *cat_rc_1.borrow()
+                    && let Some(cat_idx) = c.category_index_of(cat.as_str())
+                {
                     let mut capped = false;
-                    for desc in c.indices.iter() {
-                        if desc.category == cat && !d.selected_set.contains(&desc.index.topic) {
+                    let mut added = 0usize;
+                    for &idx in c.category_indices(cat_idx) {
+                        let Some(desc) = c.indices.get(idx) else {
+                            continue;
+                        };
+                        if !d.selected_set.contains(&desc.index.topic) {
                             if d.selected_order.len() < d.limit {
                                 d.selected_set.insert(desc.index.topic.clone());
                                 d.selected_order.push(desc.index.clone());
+                                added += 1;
                             } else {
                                 capped = true;
                             }
                         }
+                    }
+                    if added > 0
+                        && let Some(cnt) = d.selected_count_by_cat.get_mut(cat_idx)
+                    {
+                        *cnt = cnt.saturating_add(added);
                     }
                     if capped && let Some(ref q) = *act_sel_cat.borrow() {
                         q.borrow_mut().push(ViewAction::SelectorQuotaReached);
@@ -408,12 +473,13 @@ impl SelectorModalDom {
                     OwnedScope::Category(cat) => cat.clone(),
                     _ => return,
                 };
-                if let Some(ref c) = *cat_rc_2.borrow() {
+                if let Some(ref c) = *cat_rc_2.borrow()
+                    && let Some(cat_idx) = c.category_index_of(cat.as_str())
+                {
                     let to_remove: AHashSet<MarketIndexTopic> = c
-                        .indices
+                        .category_indices(cat_idx)
                         .iter()
-                        .filter(|desc| desc.category == cat)
-                        .map(|desc| desc.index.topic.clone())
+                        .filter_map(|&idx| c.indices.get(idx).map(|d| d.index.topic.clone()))
                         .collect();
                     let mut d = draft_clr_cat.borrow_mut();
                     d.selected_order
@@ -421,6 +487,9 @@ impl SelectorModalDom {
                     d.selected_set.retain(|t| !to_remove.contains(t));
                     d.compare_topics.retain(|t| !to_remove.contains(t));
                     d.pinned.retain(|t| !to_remove.contains(t));
+                    if let Some(cnt) = d.selected_count_by_cat.get_mut(cat_idx) {
+                        *cnt = 0;
+                    }
                     d.dirty = true;
                 }
             });
@@ -433,6 +502,7 @@ impl SelectorModalDom {
                 let mut d = draft_clr_all.borrow_mut();
                 d.selected_order.clear();
                 d.selected_set.clear();
+                d.selected_count_by_cat.fill(0);
                 d.compare_topics.clear();
                 d.pinned.clear();
                 d.dirty = true;
@@ -460,14 +530,14 @@ impl SelectorModalDom {
         ctx.window.set_pointer_transparent(list_rows_layer, true);
 
         let draft_list_sb = Rc::clone(&self.draft);
-        let dirty_list_sb = Rc::clone(&self.scroll_dirty);
+        let dirty_list_sb = Rc::clone(&self.list_scroll_dirty);
         let list_scrollbar = OverlayScrollbar::vertical().mount(&mut ctx, list_stage, move |ny| {
             draft_list_sb.borrow_mut().list_scroll_y = ny.max(0.0);
             dirty_list_sb.set(true);
         });
         for phase in [EventPhase::Target, EventPhase::Bubble] {
             let draft_list_wh = Rc::clone(&self.draft);
-            let dirty_list_wh = Rc::clone(&self.scroll_dirty);
+            let dirty_list_wh = Rc::clone(&self.list_scroll_dirty);
             ctx.window.on_event(list_stage, phase, move |ev, _| {
                 if let RoutedEvent::Scroll { delta_y, .. } = ev.event {
                     let mut d = draft_list_wh.borrow_mut();
@@ -739,14 +809,25 @@ impl SelectorModalDom {
             {
                 let mut d = draft.borrow_mut();
                 let topic = &desc.index.topic;
+                let cat_idx = cat.category_idx_for_index(cidx);
                 if d.selected_set.contains(topic) {
                     d.selected_set.remove(topic);
                     d.selected_order.retain(|i| &i.topic != topic);
                     d.compare_topics.retain(|t| t != topic);
                     d.pinned.retain(|t| t != topic);
+                    if let Some(ci) = cat_idx
+                        && let Some(cnt) = d.selected_count_by_cat.get_mut(ci)
+                    {
+                        *cnt = cnt.saturating_sub(1);
+                    }
                 } else if d.selected_order.len() < d.limit {
                     d.selected_set.insert(topic.clone());
                     d.selected_order.push(desc.index.clone());
+                    if let Some(ci) = cat_idx
+                        && let Some(cnt) = d.selected_count_by_cat.get_mut(ci)
+                    {
+                        *cnt = cnt.saturating_add(1);
+                    }
                 } else if let Some(ref q) = *actions.borrow() {
                     q.borrow_mut().push(ViewAction::SelectorQuotaReached);
                 }
@@ -791,13 +872,28 @@ impl SelectorModalDom {
         if self.modal.is_none() {
             return;
         }
+        self.sync_count = self.sync_count.wrapping_add(1);
+        let rail_scrolled = self.rail_scroll_dirty.replace(false);
+        let list_scrolled = self.list_scroll_dirty.replace(false);
         let p = theme.palette;
         let eff_limit = session_limit.map_or(MAX_SELECTED_INDICES, |l| {
             (l as usize).min(MAX_SELECTED_INDICES)
         });
+        let cat_rev = catalog.map(|c| c.revision);
+        let catalog_changed = self.last_catalog_rev != cat_rev
+            || self.last_catalog_loading != catalog_loading
+            || self.last_catalog_failed != catalog_failed
+            || self.last_session_limit != session_limit;
+        self.last_catalog_loading = catalog_loading;
+        self.last_catalog_failed = catalog_failed;
+        self.last_session_limit = session_limit;
+
         {
             let mut d = self.draft.borrow_mut();
             d.limit = eff_limit;
+            if d.counts_catalog_rev != cat_rev {
+                d.rebuild_category_counts(catalog);
+            }
         }
         let limit_val = session_limit.unwrap_or(MAX_SELECTED_INDICES as u32);
         let featured_lbl = tr.text("widget.market_indices.selector.featured_badge");
@@ -814,55 +910,6 @@ impl SelectorModalDom {
             )
         };
 
-        let quota_txt = if sel_count >= MAX_SELECTED_INDICES {
-            tr.text("widget.market_indices.selector.quota_full")
-        } else {
-            format_smolstr!("{sel_count} / {limit_val}")
-        };
-        let quota_tone = if sel_count >= eff_limit {
-            BadgeTone::Warning
-        } else {
-            BadgeTone::Neutral
-        };
-        if force_styles || self.last_quota_txt != quota_txt {
-            self.last_quota_txt = quota_txt.clone();
-            if let Some(ref mut qb) = self.quota_badge {
-                qb.set_content(window, quota_txt, quota_tone, theme);
-            }
-        }
-
-        let footer_txt = if sel_count == 0 {
-            tr.text("widget.market_indices.select_at_least_one")
-        } else {
-            t!(
-                tr,
-                "widget.market_indices.selector.selection_count",
-                current = sel_count,
-                limit = limit_val
-            )
-        };
-        if let Some(fnid) = self.footer_status_label {
-            set_text_if_changed(window, fnid, &mut self.last_footer_txt, footer_txt);
-            if force_styles {
-                window.set_text_color(fnid, p.text_secondary);
-            }
-        }
-
-        let in_cat_scope = matches!(scope_snapshot, OwnedScope::Category(_));
-        if let Some(ref mut btn) = self.select_cat_btn {
-            let _ = btn.set_disabled(window, !in_cat_scope || catalog.is_none(), theme);
-        }
-        if let Some(ref mut btn) = self.clear_cat_btn {
-            let _ = btn.set_disabled(window, !in_cat_scope || catalog.is_none(), theme);
-        }
-        if let Some(ref mut btn) = self.clear_all_btn {
-            let _ = btn.set_disabled(window, sel_count == 0, theme);
-        }
-        if let Some(ref mut btn) = self.confirm_btn {
-            let _ = btn.set_disabled(window, sel_count == 0, theme);
-        }
-
-        let cat_rev = catalog.map(|c| c.revision);
         if self.last_catalog_rev != cat_rev
             || (catalog.is_some() && self.shared_catalog.borrow().is_none())
         {
@@ -872,6 +919,59 @@ impl SelectorModalDom {
             || self.last_catalog_rev != cat_rev
             || self.last_query != query_snapshot
             || self.last_scope != scope_snapshot;
+
+        let scroll_only =
+            (rail_scrolled || list_scrolled) && !need_filter && !catalog_changed && !force_styles;
+
+        if !scroll_only {
+            let quota_txt = if sel_count >= MAX_SELECTED_INDICES {
+                tr.text("widget.market_indices.selector.quota_full")
+            } else {
+                format_smolstr!("{sel_count} / {limit_val}")
+            };
+            let quota_tone = if sel_count >= eff_limit {
+                BadgeTone::Warning
+            } else {
+                BadgeTone::Neutral
+            };
+            if force_styles || self.last_quota_txt != quota_txt {
+                self.last_quota_txt = quota_txt.clone();
+                if let Some(ref mut qb) = self.quota_badge {
+                    qb.set_content(window, quota_txt, quota_tone, theme);
+                }
+            }
+
+            let footer_txt = if sel_count == 0 {
+                tr.text("widget.market_indices.select_at_least_one")
+            } else {
+                t!(
+                    tr,
+                    "widget.market_indices.selector.selection_count",
+                    current = sel_count,
+                    limit = limit_val
+                )
+            };
+            if let Some(fnid) = self.footer_status_label {
+                set_text_if_changed(window, fnid, &mut self.last_footer_txt, footer_txt);
+                if force_styles {
+                    window.set_text_color(fnid, p.text_secondary);
+                }
+            }
+
+            let in_cat_scope = matches!(scope_snapshot, OwnedScope::Category(_));
+            if let Some(ref mut btn) = self.select_cat_btn {
+                let _ = btn.set_disabled(window, !in_cat_scope || catalog.is_none(), theme);
+            }
+            if let Some(ref mut btn) = self.clear_cat_btn {
+                let _ = btn.set_disabled(window, !in_cat_scope || catalog.is_none(), theme);
+            }
+            if let Some(ref mut btn) = self.clear_all_btn {
+                let _ = btn.set_disabled(window, sel_count == 0, theme);
+            }
+            if let Some(ref mut btn) = self.confirm_btn {
+                let _ = btn.set_disabled(window, sel_count == 0, theme);
+            }
+        }
 
         if need_filter {
             self.last_catalog_rev = cat_rev;
@@ -906,27 +1006,31 @@ impl SelectorModalDom {
             }
         }
 
-        self.sync_rail(
-            window,
-            theme,
-            tr,
-            locale,
-            catalog,
-            rail_scroll,
-            force_styles,
-        );
-        self.sync_list(
-            window,
-            theme,
-            tr,
-            locale,
-            catalog,
-            catalog_loading,
-            catalog_failed,
-            list_scroll,
-            featured_lbl,
-            force_styles,
-        );
+        if !scroll_only || rail_scrolled {
+            self.sync_rail(
+                window,
+                theme,
+                tr,
+                locale,
+                catalog,
+                rail_scroll,
+                force_styles,
+            );
+        }
+        if !scroll_only || list_scrolled {
+            self.sync_list(
+                window,
+                theme,
+                tr,
+                locale,
+                catalog,
+                catalog_loading,
+                catalog_failed,
+                list_scroll,
+                featured_lbl,
+                force_styles,
+            );
+        }
     }
 
     fn sync_rail(
@@ -947,40 +1051,12 @@ impl SelectorModalDom {
             .map_or(380.0, |g| g.world_rect.size.height.0)
             .max(60.0);
 
-        let d = self.draft.borrow();
-        let mut entries: Vec<(OwnedScope, SmolStr, usize)> = Vec::new();
+        let cat_count = catalog.map_or(0, |c| c.categories.len());
+        let total_entries = 3 + cat_count;
         let all_count = catalog.map_or(0, |c| c.indices.len());
-        let feat_count = catalog.map_or(0, |c| c.indices.iter().filter(|i| i.featured).count());
-        let sel_count = d.selected_order.len();
-        entries.push((
-            OwnedScope::All,
-            tr.text("widget.market_indices.selector.virtual_all"),
-            all_count,
-        ));
-        entries.push((
-            OwnedScope::Featured,
-            tr.text("widget.market_indices.selector.virtual_featured"),
-            feat_count,
-        ));
-        entries.push((
-            OwnedScope::Selected,
-            tr.text("widget.market_indices.selector.virtual_selected"),
-            sel_count,
-        ));
-        if let Some(cat) = catalog {
-            for c in cat.categories.iter() {
-                let cnt = cat.selected_count_in_category(c.code.as_str(), &d.selected_set);
-                entries.push((
-                    OwnedScope::Category(c.code.clone()),
-                    SmolStr::new(c.name.get(locale)),
-                    cnt,
-                ));
-            }
-        }
-        let active_scope = d.scope.clone();
-        drop(d);
+        let feat_count = catalog.map_or(0, MarketIndicesCatalog::featured_count);
 
-        let total_h = (entries.len() as f32) * RAIL_ROW_H + 8.0;
+        let total_h = (total_entries as f32) * RAIL_ROW_H + 8.0;
         let max_scroll = (total_h - stage_h).max(0.0);
         let sy = clamp_f32(rail_scroll, 0.0, max_scroll);
         if (sy - rail_scroll).abs() > 0.2 {
@@ -1003,7 +1079,7 @@ impl SelectorModalDom {
         }
 
         let p = theme.palette;
-        let first_idx = ((sy / RAIL_ROW_H).floor() as usize).min(entries.len());
+        let first_idx = ((sy / RAIL_ROW_H).floor() as usize).min(total_entries);
         let frac = sy - (first_idx as f32) * RAIL_ROW_H;
         let next_ty = -frac;
         if let Some(layer) = self.rail_rows_layer
@@ -1019,13 +1095,47 @@ impl SelectorModalDom {
             );
         }
 
+        let d = self.draft.borrow();
+        let sel_count = d.selected_order.len();
+        let active_scope = &d.scope;
+
         let mut s_cursor = 0usize;
-        for (sc, lbl, cnt) in entries.iter().skip(first_idx) {
+        for entry_idx in first_idx..total_entries {
             if (s_cursor as f32) * RAIL_ROW_H - frac > stage_h + RAIL_ROW_H
                 || s_cursor >= self.rail_slots.len()
             {
                 break;
             }
+            let (sc, lbl, cnt) = match entry_idx {
+                0 => (
+                    OwnedScope::All,
+                    tr.text("widget.market_indices.selector.virtual_all"),
+                    all_count,
+                ),
+                1 => (
+                    OwnedScope::Featured,
+                    tr.text("widget.market_indices.selector.virtual_featured"),
+                    feat_count,
+                ),
+                2 => (
+                    OwnedScope::Selected,
+                    tr.text("widget.market_indices.selector.virtual_selected"),
+                    sel_count,
+                ),
+                n => {
+                    let cat_idx = n - 3;
+                    let Some(cat) = catalog else {
+                        break;
+                    };
+                    let c = &cat.categories[cat_idx];
+                    let cnt = d.selected_count_by_cat.get(cat_idx).copied().unwrap_or(0);
+                    (
+                        OwnedScope::Category(c.code.clone()),
+                        SmolStr::new(c.name.get(locale)),
+                        cnt,
+                    )
+                }
+            };
             let slot = &mut self.rail_slots[s_cursor];
             s_cursor += 1;
             if !slot.visible {
@@ -1034,8 +1144,8 @@ impl SelectorModalDom {
                 window.set_pointer_transparent(slot.root, false);
                 window.set_a11y_hidden(slot.root, false);
             }
-            let is_active = *sc == active_scope;
-            *slot.bound_scope.borrow_mut() = Some(sc.clone());
+            let is_active = sc == *active_scope;
+            *slot.bound_scope.borrow_mut() = Some(sc);
             if force_styles || slot.last_active != is_active {
                 slot.last_active = is_active;
                 let bg = if is_active {
@@ -1050,11 +1160,12 @@ impl SelectorModalDom {
                 );
             }
             if set_text_if_changed(window, slot.label, &mut slot.last_label, lbl.clone()) {
-                window.set_a11y_label(slot.root, lbl.clone());
+                window.set_a11y_label(slot.root, lbl);
             }
             let cnt_txt = format_smolstr!("{cnt}");
             set_text_if_changed(window, slot.count_label, &mut slot.last_count, cnt_txt);
         }
+        drop(d);
 
         for slot in self.rail_slots.iter_mut().skip(s_cursor) {
             if slot.visible {
@@ -1221,7 +1332,8 @@ impl SelectorModalDom {
                 let code_txt = SmolStr::new(desc.index.topic.code());
                 let name_txt = SmolStr::new(desc.index.name.get(locale));
                 let cat_txt = SmolStr::new(
-                    cat.category_name_of(desc.category.as_str(), locale)
+                    cat.category_idx_for_index(cat_idx)
+                        .and_then(|ci| cat.category_name_by_index(ci, locale))
                         .unwrap_or(desc.category.as_str()),
                 );
                 set_text_if_changed(window, slot.code_label, &mut slot.last_code, code_txt);
@@ -1282,7 +1394,7 @@ impl SelectorModalDom {
 
     pub fn set_scroll_for_test(&mut self, list_scroll_y: f32) {
         self.draft.borrow_mut().list_scroll_y = list_scroll_y.max(0.0);
-        self.scroll_dirty.set(true);
+        self.list_scroll_dirty.set(true);
     }
 
     pub fn list_slot_count(&self) -> usize {

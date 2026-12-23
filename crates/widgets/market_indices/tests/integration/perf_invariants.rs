@@ -773,3 +773,151 @@ fn inv_26_graceful_calendar_offline_fallback_and_dehydrate_warm_restore() {
         KeyCode::Escape,
     );
 }
+
+#[test]
+fn inv_27_motionless_hover_after_debounce_stabilizes_to_idle_zero_paint() {
+    let (mut h, _, _) = build_256_harness(MarketIndicesView::Grid, (1040.0, 720.0), false);
+    h.pump_until_idle(40);
+    let first = widget_ref(&h).engine().topic(UniverseId(0)).clone();
+    let pos = LogicalPoint::new(px(180.0), px(200.0));
+    widget_mut(&mut h)
+        .view()
+        .actions_queue()
+        .borrow_mut()
+        .push(ViewAction::HoverTargetChanged {
+            topic: Some(first),
+            pos,
+        });
+    h.pump_frame(50.0);
+    assert!(!widget_ref(&h).view().hover_card_visible());
+    h.pump_frame(200.0);
+    h.pump_frame(16.6);
+    assert!(widget_ref(&h).view().hover_card_visible());
+
+    h.pump_until_idle(10);
+    for frame in 0..10usize {
+        let out = h.pump_frame(16.6);
+        assert!(
+            out.idle && !out.did_paint && !out.did_layout,
+            "motionless hover frame {frame} spun: idle={} did_paint={} did_layout={}",
+            out.idle,
+            out.did_paint,
+            out.did_layout
+        );
+        assert!(widget_ref(&h).view().hover_card_visible());
+    }
+
+    widget_mut(&mut h)
+        .view()
+        .actions_queue()
+        .borrow_mut()
+        .push(ViewAction::HoverTargetChanged {
+            topic: None,
+            pos: LogicalPoint::ZERO,
+        });
+    h.pump_until_idle(20);
+    assert!(!widget_ref(&h).view().hover_card_visible());
+    let out = h.pump_frame(16.6);
+    assert!(out.idle && !out.did_paint && !out.did_layout);
+}
+
+#[test]
+fn inv_28_compare_and_inspector_crosshair_scrub_zero_dom_churn_and_subsample_noop() {
+    let (mut h, _, _) = build_256_harness(MarketIndicesView::Compare, (1040.0, 720.0), false);
+    h.pump_until_idle(40);
+    let base_nodes = h.dom_nodes().len();
+    for step in 1..=10usize {
+        widget_mut(&mut h)
+            .view_mut()
+            .compare_mut()
+            .set_crosshair_frac_for_test(Some((step as f32) * 0.08));
+        let out = h.pump_frame(16.6);
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+        assert!(!out.did_layout);
+    }
+
+    widget_mut(&mut h)
+        .view_mut()
+        .compare_mut()
+        .set_crosshair_frac_for_test(Some(24.0 / 47.0));
+    h.pump_until_idle(20);
+    for jitter in [
+        24.0 / 47.0 + 0.0005,
+        24.0 / 47.0 + 0.001,
+        24.0 / 47.0 - 0.0005,
+    ] {
+        widget_mut(&mut h)
+            .view_mut()
+            .compare_mut()
+            .set_crosshair_frac_for_test(Some(jitter));
+        let out = h.pump_frame(16.6);
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+        assert!(out.idle && !out.did_paint && !out.did_layout);
+    }
+
+    let first = widget_ref(&h).engine().topic(UniverseId(0)).clone();
+    widget_mut(&mut h)
+        .view()
+        .actions_queue()
+        .borrow_mut()
+        .push(ViewAction::InspectTopic(first));
+    h.pump_until_idle(40);
+    let insp_nodes = h.dom_nodes().len();
+    let pt_len = widget_ref(&h).view().inspector().chart_point_count().max(2);
+    for step in 0..10usize {
+        widget_mut(&mut h)
+            .view_mut()
+            .inspector_mut()
+            .set_crosshair_index_for_test(Some((step * 3) % pt_len));
+        let out = h.pump_frame(16.6);
+        assert_eq!(h.dom_nodes().len(), insp_nodes);
+        assert!(!out.did_layout);
+    }
+}
+
+#[test]
+fn inv_29_selector_ignores_background_quote_ticks_and_maintains_category_counts() {
+    let (mut h, hub, clock) = build_256_harness(MarketIndicesView::Grid, (1040.0, 720.0), false);
+    let add_btn = widget_ref(&h).view().add_btn_node();
+    h.click_node(add_btn);
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h).view().selector().is_open());
+
+    {
+        let w = widget_ref(&h);
+        let cat = w.catalog_ref().expect("catalog loaded");
+        let selected_set: ahash::AHashSet<MarketIndexTopic> = w
+            .config_ref()
+            .selection()
+            .iter()
+            .map(|s| s.topic.clone())
+            .collect();
+        for (cat_idx, c) in cat.categories.iter().enumerate() {
+            let expected = cat.selected_count_in_category(c.code.as_str(), &selected_set);
+            assert_eq!(
+                w.view().selector().category_selected_count(cat_idx),
+                expected
+            );
+        }
+    }
+
+    let syncs_before = widget_ref(&h).view().selector().sync_count();
+    let prev_ver = widget_ref(&h).engine().item_version(UniverseId(0));
+    let now_ms = MarketIndicesClock::now_ms(&*clock);
+    for i in 0..16usize {
+        let code = format!("IDX_{i:04}");
+        hub.publish_market_index_quote(make_quote(&code, i, 21, ts(now_ms.as_i64() + 5_000)));
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut updated = false;
+    while std::time::Instant::now() < deadline {
+        let out = h.pump_frame(16.6);
+        if widget_ref(&h).engine().item_version(UniverseId(0)) > prev_ver && out.idle {
+            updated = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(updated);
+    assert_eq!(widget_ref(&h).view().selector().sync_count(), syncs_before);
+}

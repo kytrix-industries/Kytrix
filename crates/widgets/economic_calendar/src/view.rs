@@ -166,6 +166,7 @@ pub struct CalRenderCounters {
     pub detail_fetches: u64,
     pub range_fetches: u64,
     pub slot_updates: u64,
+    pub footer_syncs: u64,
 }
 
 thread_local! {
@@ -178,6 +179,7 @@ thread_local! {
         detail_fetches: 0,
         range_fetches: 0,
         slot_updates: 0,
+        footer_syncs: 0,
     }) };
 }
 
@@ -241,6 +243,14 @@ fn bump_slot_update() {
     CAL_COUNTERS.with(|c| {
         let mut cur = c.get();
         cur.slot_updates = cur.slot_updates.wrapping_add(1);
+        c.set(cur);
+    });
+}
+
+fn bump_footer_sync() {
+    CAL_COUNTERS.with(|c| {
+        let mut cur = c.get();
+        cur.footer_syncs = cur.footer_syncs.wrapping_add(1);
         c.set(cur);
     });
 }
@@ -2667,6 +2677,7 @@ impl EconomicCalendarView {
         synced_at_ms: UnixMillis,
         zone: UtcOffset,
     ) {
+        bump_footer_sync();
         let tr = lang.translate();
         let tz_lbl = format_timezone_label(zone);
         let count_str = if matched == total {
