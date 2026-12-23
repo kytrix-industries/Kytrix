@@ -11,9 +11,11 @@ use smallvec::SmallVec;
 
 use crate::{
     capacity::{
-        AUX_TARGET_QUANTUM, BackendMode, DamageTracker, clamp_atlas_used_height, clamp_u32_rect,
-        expand_u32_rect_for_f32, quantize_aux_capacity, readback_err, rect_u32_overlaps_f32_padded,
-        rects_overlap_padded, should_trim_capacity, union_u32_rect, uv_subregion_params,
+        AUX_TARGET_QUANTUM, BackendMode, ChartUploadState, DamageTracker, backdrop_pyramid_rects,
+        clamp_atlas_used_height, clamp_u32_rect, expand_u32_rect_for_f32, quantize_aux_capacity,
+        readback_err, rect_u32_covers, rect_u32_overlaps_f32_padded, rects_overlap_padded,
+        scale_scissor_down2, should_trim_capacity, subrect_uv_params, union_u32_rect,
+        uv_subregion_params,
     },
     color::{linear_to_srgb_u8, srgb_u8_to_linear},
     error::RenderError,
@@ -356,69 +358,6 @@ fn find_static_root_backdrop(
         }
         _ => None,
     }
-}
-
-fn rect_u32_covers(outer: [u32; 4], inner: [u32; 4]) -> bool {
-    outer[0] <= inner[0]
-        && outer[1] <= inner[1]
-        && outer[0] + outer[2] >= inner[0] + inner[2]
-        && outer[1] + outer[3] >= inner[1] + inner[3]
-}
-
-fn backdrop_pyramid_rects(
-    bd_world: [f32; 4],
-    blur_pad: f32,
-    scissor_rect: Option<[u32; 4]>,
-    a0: (u32, u32),
-) -> Option<[u32; 4]> {
-    let (mut lim_x0, mut lim_y0, mut lim_x1, mut lim_y1) = (0u32, 0u32, a0.0, a0.1);
-    if let Some([sx, sy, sw, sh]) = scissor_rect {
-        lim_x0 = lim_x0.max(sx).min(a0.0);
-        lim_y0 = lim_y0.max(sy).min(a0.1);
-        lim_x1 = lim_x1.min(sx.saturating_add(sw));
-        lim_y1 = lim_y1.min(sy.saturating_add(sh));
-    }
-    let rx0 = ((bd_world[0] - 2.0).floor().max(0.0) as u32).max(lim_x0);
-    let ry0 = ((bd_world[1] - 2.0).floor().max(0.0) as u32).max(lim_y0);
-    let rx1 = ((bd_world[0] + bd_world[2] + 2.0).ceil().max(0.0) as u32).min(lim_x1);
-    let ry1 = ((bd_world[1] + bd_world[3] + 2.0).ceil().max(0.0) as u32).min(lim_y1);
-    if rx1 <= rx0 || ry1 <= ry0 {
-        return None;
-    }
-    let pad = blur_pad.ceil() as u32 + 8;
-    let cx0 = rx0.saturating_sub(pad).max(lim_x0);
-    let cy0 = ry0.saturating_sub(pad).max(lim_y0);
-    let cx1 = rx1.saturating_add(pad).min(lim_x1);
-    let cy1 = ry1.saturating_add(pad).min(lim_y1);
-    Some([cx0, cy0, cx1 - cx0, cy1 - cy0])
-}
-
-fn subrect_uv_params(
-    active: (u32, u32),
-    cap: (u32, u32),
-    sub: [u32; 4],
-) -> ([f32; 2], [f32; 2], [f32; 2]) {
-    let (uv_scale, _, _) = uv_subregion_params(active, cap);
-    let cw = cap.0.max(1) as f32;
-    let ch = cap.1.max(1) as f32;
-    let x0 = sub[0] as f32 + 0.5;
-    let y0 = sub[1] as f32 + 0.5;
-    let x1 = ((sub[0] + sub[2]) as f32 - 0.5).max(x0);
-    let y1 = ((sub[1] + sub[3]) as f32 - 0.5).max(y0);
-    (uv_scale, [x0 / cw, y0 / ch], [x1 / cw, y1 / ch])
-}
-
-fn scale_scissor_down2(rect: [u32; 4], dst_active: (u32, u32)) -> [u32; 4] {
-    let x0 = (rect[0] / 2).min(dst_active.0);
-    let y0 = (rect[1] / 2).min(dst_active.1);
-    let x1 = (rect[0] + rect[2]).div_ceil(2).min(dst_active.0);
-    let y1 = (rect[1] + rect[3]).div_ceil(2).min(dst_active.1);
-    [
-        x0,
-        y0,
-        x1.saturating_sub(x0).max(1),
-        y1.saturating_sub(y0).max(1),
-    ]
 }
 
 fn aabb_overlaps_sr(aabb: [f32; 4], sr: [f32; 4]) -> bool {
@@ -1160,6 +1099,7 @@ pub struct VulkanRenderer {
     chart_bounds: Vec<[f32; 4]>,
     chart_tris: usize,
     chart_scratch: (Vec<GpuChartVertex>, Vec<u32>),
+    chart_upload: ChartUploadState,
     scratch_pending_uploads: Vec<PendingTexUpload>,
     scratch_pending_copies: Vec<PendingBufferCopy>,
     scratch_lstack: Vec<(usize, f32, Option<[u32; 4]>)>,
@@ -1228,6 +1168,7 @@ impl VulkanRenderer {
             chart_bounds: Vec::new(),
             chart_tris: 0,
             chart_scratch: (Vec::new(), Vec::new()),
+            chart_upload: ChartUploadState::default(),
             scratch_pending_uploads: Vec::new(),
             scratch_pending_copies: Vec::new(),
             scratch_lstack: Vec::new(),
@@ -2003,32 +1944,40 @@ impl VulkanRenderer {
         packet: &FramePacket<'_>,
         pending_copies: &mut Vec<PendingBufferCopy>,
     ) -> Result<(), RenderError> {
-        self.chart_ranges.clear();
-        self.chart_bounds.clear();
-        self.chart_tris = 0;
-        self.chart_scratch.0.clear();
-        self.chart_scratch.1.clear();
-        self.scratch_chart_metas.clear();
-        for ch in packet.charts {
-            let (bv, fi, ic) = (
-                self.chart_scratch.0.len() as i32,
-                self.chart_scratch.1.len() as u32,
-                ch.tess.indices.len() as u32,
-            );
-            let (mut min_x, mut min_y, mut max_x, mut max_y) = (
-                f32::INFINITY,
-                f32::INFINITY,
-                f32::NEG_INFINITY,
-                f32::NEG_INFINITY,
-            );
-            for v in &ch.tess.vertices {
-                min_x = min_x.min(v.pos[0]);
-                min_y = min_y.min(v.pos[1]);
-                max_x = max_x.max(v.pos[0]);
-                max_y = max_y.max(v.pos[1]);
-            }
-            let bounds =
-                if min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite()
+        let delta = self.chart_upload.check(packet.charts, packet.chart_glows);
+        if !delta.any() {
+            return Ok(());
+        }
+        self.chart_upload.invalidate();
+        let frame_slot = &mut self.ring.slots[slot];
+        if delta.geom_dirty {
+            self.chart_ranges.clear();
+            self.chart_bounds.clear();
+            self.chart_tris = 0;
+            self.chart_scratch.0.clear();
+            self.chart_scratch.1.clear();
+            for ch in packet.charts {
+                let (bv, fi, ic) = (
+                    self.chart_scratch.0.len() as i32,
+                    self.chart_scratch.1.len() as u32,
+                    ch.tess.indices.len() as u32,
+                );
+                let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+                    f32::INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                );
+                for v in &ch.tess.vertices {
+                    min_x = min_x.min(v.pos[0]);
+                    min_y = min_y.min(v.pos[1]);
+                    max_x = max_x.max(v.pos[0]);
+                    max_y = max_y.max(v.pos[1]);
+                }
+                let bounds = if min_x.is_finite()
+                    && min_y.is_finite()
+                    && max_x.is_finite()
+                    && max_y.is_finite()
                 {
                     [
                         min_x,
@@ -2039,36 +1988,44 @@ impl VulkanRenderer {
                 } else {
                     [0.0; 4]
                 };
-            self.chart_tris += ch.tess.indices.len() / 3;
-            self.chart_scratch.0.extend_from_slice(&ch.tess.vertices);
-            self.chart_scratch.1.extend_from_slice(&ch.tess.indices);
-            self.scratch_chart_metas
-                .push([ch.clip_id, ch.motion_id, 0u32, 0u32]);
-            self.chart_ranges.push((fi, ic, bv));
-            self.chart_bounds.push(bounds);
+                self.chart_tris += ch.tess.indices.len() / 3;
+                self.chart_scratch.0.extend_from_slice(&ch.tess.vertices);
+                self.chart_scratch.1.extend_from_slice(&ch.tess.indices);
+                self.chart_ranges.push((fi, ic, bv));
+                self.chart_bounds.push(bounds);
+            }
+            let vb_bytes: &[u8] = bytemuck::cast_slice(&self.chart_scratch.0);
+            let ib_bytes: &[u8] = bytemuck::cast_slice(&self.chart_scratch.1);
+            for (buf, bytes) in [
+                (&mut self.scene_bufs.chart_vb, vb_bytes),
+                (&mut self.scene_bufs.chart_ib, ib_bytes),
+            ] {
+                buf.upload_bytes_sync(
+                    &self.ctx.device,
+                    &self.ctx.mem_props,
+                    &self.tracker,
+                    slot,
+                    Some(slot_fences),
+                    &mut frame_slot.upload,
+                    &mut frame_slot.retired_buffers,
+                    pending_copies,
+                    bytes,
+                )?;
+            }
         }
-        let frame_slot = &mut self.ring.slots[slot];
-        let vb_bytes: &[u8] = bytemuck::cast_slice(&self.chart_scratch.0);
-        let ib_bytes: &[u8] = bytemuck::cast_slice(&self.chart_scratch.1);
-        let meta_fb = [[0u32; 4]];
-        let meta_bytes: &[u8] = bytemuck::cast_slice(if self.scratch_chart_metas.is_empty() {
-            &meta_fb[..]
-        } else {
-            &self.scratch_chart_metas[..]
-        });
-        let glow_fb = [GpuChartGlow::default()];
-        let glow_bytes: &[u8] = bytemuck::cast_slice(if packet.chart_glows.is_empty() {
-            &glow_fb[..]
-        } else {
-            packet.chart_glows
-        });
-        for (buf, bytes) in [
-            (&mut self.scene_bufs.chart_vb, vb_bytes),
-            (&mut self.scene_bufs.chart_ib, ib_bytes),
-            (&mut self.scene_bufs.chart_metas, meta_bytes),
-            (&mut self.scene_bufs.chart_glows, glow_bytes),
-        ] {
-            buf.upload_bytes_sync(
+        if delta.meta_dirty {
+            self.scratch_chart_metas.clear();
+            for ch in packet.charts {
+                self.scratch_chart_metas
+                    .push([ch.clip_id, ch.motion_id, 0u32, 0u32]);
+            }
+            let meta_fb = [[0u32; 4]];
+            let meta_bytes: &[u8] = bytemuck::cast_slice(if self.scratch_chart_metas.is_empty() {
+                &meta_fb[..]
+            } else {
+                &self.scratch_chart_metas[..]
+            });
+            self.scene_bufs.chart_metas.upload_bytes_sync(
                 &self.ctx.device,
                 &self.ctx.mem_props,
                 &self.tracker,
@@ -2077,9 +2034,29 @@ impl VulkanRenderer {
                 &mut frame_slot.upload,
                 &mut frame_slot.retired_buffers,
                 pending_copies,
-                bytes,
+                meta_bytes,
             )?;
         }
+        if delta.glows_dirty {
+            let glow_fb = [GpuChartGlow::default()];
+            let glow_bytes: &[u8] = bytemuck::cast_slice(if packet.chart_glows.is_empty() {
+                &glow_fb[..]
+            } else {
+                packet.chart_glows
+            });
+            self.scene_bufs.chart_glows.upload_bytes_sync(
+                &self.ctx.device,
+                &self.ctx.mem_props,
+                &self.tracker,
+                slot,
+                Some(slot_fences),
+                &mut frame_slot.upload,
+                &mut frame_slot.retired_buffers,
+                pending_copies,
+                glow_bytes,
+            )?;
+        }
+        self.chart_upload.record(packet.charts, packet.chart_glows);
         Ok(())
     }
 

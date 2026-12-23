@@ -9,6 +9,7 @@ use std::{
 };
 
 use bytemuck::Pod;
+use smallvec::SmallVec;
 use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE},
@@ -286,12 +287,52 @@ pub(crate) fn transition_resource(
     }
 }
 
-pub(crate) fn copy_texture_subrect(
+pub(crate) fn transition_resources(
+    cmd: &ID3D12GraphicsCommandList,
+    transitions: &[(
+        &ID3D12Resource,
+        D3D12_RESOURCE_STATES,
+        D3D12_RESOURCE_STATES,
+    )],
+) {
+    let mut barriers: SmallVec<[D3D12_RESOURCE_BARRIER; 8]> = SmallVec::new();
+    for &(res, before, after) in transitions {
+        if before == after {
+            continue;
+        }
+        barriers.push(D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: ManuallyDrop::new(Some(res.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        });
+    }
+    if barriers.is_empty() {
+        return;
+    }
+    unsafe {
+        cmd.ResourceBarrier(&barriers);
+        for barrier in &mut barriers {
+            ManuallyDrop::drop(&mut (*barrier.Anonymous.Transition).pResource);
+            ManuallyDrop::drop(&mut barrier.Anonymous.Transition);
+        }
+    }
+}
+
+pub(crate) fn copy_texture_region(
     cmd: &ID3D12GraphicsCommandList,
     dst: &ID3D12Resource,
     dst_x: u32,
     dst_y: u32,
     src: &ID3D12Resource,
+    src_x: u32,
+    src_y: u32,
     width: u32,
     height: u32,
 ) {
@@ -309,12 +350,14 @@ pub(crate) fn copy_texture_subrect(
             SubresourceIndex: 0,
         },
     };
+    let w = width.max(1);
+    let h = height.max(1);
     let src_box = D3D12_BOX {
-        left: 0,
-        top: 0,
+        left: src_x,
+        top: src_y,
         front: 0,
-        right: width.max(1),
-        bottom: height.max(1),
+        right: src_x.saturating_add(w),
+        bottom: src_y.saturating_add(h),
         back: 1,
     };
     unsafe {

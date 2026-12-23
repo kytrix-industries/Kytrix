@@ -5,10 +5,11 @@ use smol_str::SmolStr;
 
 use crate::{
     capacity::{
-        AUX_TARGET_QUANTUM, BackendMode, BufferDamage, DamageTracker, SURFACE_CAPACITY_QUANTUM,
-        clamp_atlas_used_height, clamp_u32_rect, expand_u32_rect_for_f32, quantize_aux_capacity,
-        quantize_surface_capacity, rect_u32_overlaps_f32_padded, rects_overlap_padded,
-        select_adapter_mode, should_trim_capacity, surface_err, union_u32_rect,
+        AUX_TARGET_QUANTUM, BackendMode, BufferDamage, ChartUploadDelta, ChartUploadState,
+        DamageTracker, SURFACE_CAPACITY_QUANTUM, backdrop_pyramid_rects, clamp_atlas_used_height,
+        clamp_u32_rect, expand_u32_rect_for_f32, quantize_aux_capacity, quantize_surface_capacity,
+        rect_u32_covers, rect_u32_overlaps_f32_padded, rects_overlap_padded, scale_scissor_down2,
+        select_adapter_mode, should_trim_capacity, subrect_uv_params, surface_err, union_u32_rect,
         uv_subregion_params,
     },
     color::{
@@ -18,8 +19,9 @@ use crate::{
     error::RenderError,
     packet::{
         AtlasDirtyRectRef, AtlasKind, AtlasPageRef, AtlasSource, BackdropBlurItem, BatchPlan,
-        DecodedImage, EffectQuad, FramePacket, GpuMotionSlot, ImageDiffMetrics, RegionStats,
-        RenderBatch, RenderDamage, RgbaImage, TessellatedChart, TexQuad, TexSource,
+        ChartDrawItem, DecodedImage, EffectQuad, FramePacket, GpuChartGlow, GpuChartVertex,
+        GpuMotionSlot, ImageDiffMetrics, RegionStats, RenderBatch, RenderDamage, RgbaImage,
+        TessellatedChart, TexQuad, TexSource,
     },
 };
 
@@ -1346,4 +1348,166 @@ fn batch_plan_steady_state_rebuild_reuses_buffers_across_multi_flushes() {
         assert_eq!(plan.batches.as_ptr(), b_ptr);
         assert_eq!(plan.batches.capacity(), b_cap);
     }
+}
+
+#[test]
+fn backdrop_subrect_helpers_clamp_bounds_and_reject_invalid_inputs() {
+    assert!(rect_u32_covers([0, 0, 100, 100], [10, 10, 50, 50]));
+    assert!(!rect_u32_covers([12, 0, 100, 100], [10, 10, 50, 50]));
+    assert!(!rect_u32_covers([0, 12, 100, 100], [10, 10, 50, 50]));
+    assert!(!rect_u32_covers([0, 0, 50, 100], [10, 10, 50, 50]));
+    assert!(!rect_u32_covers([0, 0, 100, 50], [10, 10, 50, 50]));
+
+    assert_eq!(
+        backdrop_pyramid_rects([10.0, 10.0, 20.0, 20.0], 16.0, None, (0, 100)),
+        None
+    );
+    assert_eq!(
+        backdrop_pyramid_rects([10.0, 10.0, 20.0, 20.0], 16.0, None, (100, 0)),
+        None
+    );
+    assert_eq!(
+        backdrop_pyramid_rects([f32::NAN, 10.0, 20.0, 20.0], 16.0, None, (100, 100)),
+        None
+    );
+    assert_eq!(
+        backdrop_pyramid_rects([10.0, 10.0, 20.0, 20.0], f32::INFINITY, None, (100, 100)),
+        None
+    );
+    assert_eq!(
+        backdrop_pyramid_rects([200.0, 200.0, 20.0, 20.0], 16.0, None, (100, 100)),
+        None
+    );
+    assert_eq!(
+        backdrop_pyramid_rects(
+            [10.0, 10.0, 20.0, 20.0],
+            16.0,
+            Some([60, 60, 20, 20]),
+            (100, 100)
+        ),
+        None
+    );
+    let r = backdrop_pyramid_rects([100.0, 80.0, 40.0, 30.0], 16.0, None, (512, 512))
+        .expect("valid pyramid rect");
+    assert_eq!(r, [74, 54, 92, 82]);
+    let r_sc = backdrop_pyramid_rects(
+        [100.0, 80.0, 40.0, 30.0],
+        16.0,
+        Some([90, 70, 60, 50]),
+        (512, 512),
+    )
+    .expect("scissored pyramid rect");
+    assert_eq!(r_sc, [90, 70, 60, 50]);
+
+    assert_eq!(
+        scale_scissor_down2([74, 54, 92, 82], (256, 256)),
+        [37, 27, 46, 41]
+    );
+    assert_eq!(scale_scissor_down2([2, 2, 1, 1], (1, 1)), [0, 0, 1, 1]);
+    assert_eq!(
+        scale_scissor_down2([511, 511, 1, 1], (256, 256)),
+        [255, 255, 1, 1]
+    );
+
+    let (scale, uv_min, uv_max) = subrect_uv_params((256, 256), (512, 512), [32, 64, 128, 96]);
+    assert!((scale[0] - 0.5).abs() < 1e-6);
+    assert!((scale[1] - 0.5).abs() < 1e-6);
+    assert!((uv_min[0] - 32.5 / 512.0).abs() < 1e-6);
+    assert!((uv_min[1] - 64.5 / 512.0).abs() < 1e-6);
+    assert!((uv_max[0] - 159.5 / 512.0).abs() < 1e-6);
+    assert!((uv_max[1] - 159.5 / 512.0).abs() < 1e-6);
+}
+
+#[test]
+fn chart_upload_state_tracks_arc_identity_meta_glows_and_allows_try_unwrap() {
+    let mut state = ChartUploadState::default();
+    assert_eq!(
+        state.check(&[], &[]),
+        ChartUploadDelta {
+            geom_dirty: true,
+            meta_dirty: true,
+            glows_dirty: true,
+        }
+    );
+    state.record(&[], &[]);
+    assert!(!state.check(&[], &[]).any());
+
+    let mut tess = TessellatedChart::default();
+    tess.vertices.push(GpuChartVertex {
+        pos: [1.0, 2.0],
+        color: [1.0; 4],
+        aa_coord: 0.0,
+        aa_feather: 1.0,
+    });
+    tess.indices.extend_from_slice(&[0, 0, 0]);
+    let arc_a = Arc::new(tess);
+    let glow_a = GpuChartGlow {
+        bounds: [0.0, 0.0, 10.0, 10.0],
+        color: [1.0, 0.0, 0.0, 1.0],
+        ..Default::default()
+    };
+    let item_a = ChartDrawItem {
+        clip_id: 1,
+        motion_id: 2,
+        tess: Arc::clone(&arc_a),
+    };
+    assert_eq!(
+        state.check(std::slice::from_ref(&item_a), &[glow_a]),
+        ChartUploadDelta {
+            geom_dirty: true,
+            meta_dirty: true,
+            glows_dirty: true,
+        }
+    );
+    state.record(std::slice::from_ref(&item_a), &[glow_a]);
+    assert!(!state.check(std::slice::from_ref(&item_a), &[glow_a]).any());
+
+    let item_meta = ChartDrawItem {
+        clip_id: 3,
+        motion_id: 2,
+        tess: Arc::clone(&arc_a),
+    };
+    assert_eq!(
+        state.check(std::slice::from_ref(&item_meta), &[glow_a]),
+        ChartUploadDelta {
+            geom_dirty: false,
+            meta_dirty: true,
+            glows_dirty: false,
+        }
+    );
+
+    let mut glow_b = glow_a;
+    glow_b.color[1] = 0.5;
+    assert_eq!(
+        state.check(std::slice::from_ref(&item_a), &[glow_b]),
+        ChartUploadDelta {
+            geom_dirty: false,
+            meta_dirty: false,
+            glows_dirty: true,
+        }
+    );
+
+    drop(item_a);
+    drop(item_meta);
+    let mut unwrapped = Arc::try_unwrap(arc_a).expect("Weak guard must not block try_unwrap");
+    unwrapped.vertices[0].pos[0] = 99.0;
+    let arc_b = Arc::new(unwrapped);
+    let item_b = ChartDrawItem {
+        clip_id: 1,
+        motion_id: 2,
+        tess: arc_b,
+    };
+    assert_eq!(
+        state.check(std::slice::from_ref(&item_b), &[glow_a]),
+        ChartUploadDelta {
+            geom_dirty: true,
+            meta_dirty: false,
+            glows_dirty: false,
+        }
+    );
+
+    state.record(std::slice::from_ref(&item_b), &[glow_a]);
+    assert!(!state.check(std::slice::from_ref(&item_b), &[glow_a]).any());
+    state.invalidate();
+    assert!(state.check(std::slice::from_ref(&item_b), &[glow_a]).any());
 }

@@ -36,7 +36,7 @@ vertex TexVsOut vs_tex(
     if (q.info.y != 0u) {
         MotionSlot m = load_motion(q.info.y, motions);
         op = m.params.x;
-        if (q.info.z == 2u && m.params.y > 0.5) {
+        if (q.info.z != 1u && m.params.y > 0.5) {
             col = m.color_override;
         }
         bool is_pure_translate = abs(m.affine_row0.x - 1.0) <= 0.0001

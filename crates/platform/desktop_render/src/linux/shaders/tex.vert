@@ -38,7 +38,8 @@ void main() {
     vec2 world = (q.info.z != 2u && is_pure_translate)
         ? snapped_world
         : apply_motion(local_abs, q.info.y);
-    vec3 fg_lin = q.color.rgb / max(q.color.a, 1e-5);
+    vec4 col = (q.info.z != 1u && m.params.y > 0.5) ? m.color_override : q.color;
+    vec3 fg_lin = col.rgb / max(col.a, 1e-5);
     float fg_t = sqrt(clamp(dot(fg_lin, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0));
     gl_Position = to_ndc(world);
     v_uv = mix(q.uv.xy, q.uv.zw, c);

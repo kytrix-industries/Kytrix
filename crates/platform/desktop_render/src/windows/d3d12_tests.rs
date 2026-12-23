@@ -85,7 +85,7 @@ use crate::{
             checked_tex_upload_layout, create_committed_buffer, create_committed_texture2d,
             create_direct_cmd_list_with, create_query_heap_with, create_query_readback_with,
             fallback_rgba8_format, map_write_only_with, require_com, submit_cmd_list_with,
-            transition_resource,
+            transition_resource, transition_resources,
         },
         perf::{
             bench_pso_library_load_all_us, bench_win32_frosted_resize_within_cap_us,
@@ -4437,4 +4437,598 @@ fn d3d12_invisible_backdrop_blur_skips_copy_kawase_and_damage_expansion() {
     let _ = r.render_frame(&pkt_mix, &atlas).expect("mixed bd");
     assert_eq!(r.backdrop_copy_count(), 1);
     assert_eq!(r.kawase_pass_count(), 2);
+}
+
+#[test]
+fn d3d12_mode_mask_color_override_matches_static_and_preserves_color_emoji() {
+    let mut r = D3d12Renderer::new_headless(192, 64, BackendMode::Software).expect("sw");
+    let mut atlas = TestAtlas::new(64, 4);
+    let mut mask_px = vec![0u8; 16 * 16];
+    for y in 0..16usize {
+        for x in 0..16usize {
+            mask_px[y * 16 + x] = if (4..12).contains(&x) && (4..12).contains(&y) {
+                255
+            } else {
+                128
+            };
+        }
+    }
+    let g_mask = atlas
+        .alloc_upload(AtlasKind::Mask, 16, 16, &mask_px)
+        .expect("mask glyph");
+    let color_px = [240u8, 60, 40, 255].repeat(16 * 16);
+    let g_color = atlas
+        .alloc_upload(AtlasKind::Color, 16, 16, &color_px)
+        .expect("color glyph");
+
+    let target_col = hex_linear(0x38BDF8);
+    let dark_col = hex_linear(0x1E293B);
+    let mut dl = TestScene::default();
+    dl.reset([192, 64], hex_linear(CANVAS_BG_HEX));
+    let override_slot = dl.push_motion(
+        GpuMotionSlot {
+            color_override: target_col,
+            params: [1.0, 1.0, 0.0, 0.0],
+            ..GpuMotionSlot::IDENTITY
+        },
+        false,
+    );
+    let inactive_slot = dl.push_motion(
+        GpuMotionSlot {
+            color_override: target_col,
+            params: [1.0, 0.0, 0.0, 0.0],
+            ..GpuMotionSlot::IDENTITY
+        },
+        false,
+    );
+    let mask_uv = atlas_uv(g_mask.x, g_mask.y, g_mask.width, g_mask.height, 64);
+    dl.emit_tex_quad(
+        TexQuad {
+            rect: [8.0, 16.0, 32.0, 32.0],
+            uv: mask_uv,
+            color: target_col,
+            radii: [0.0; 4],
+            meta: [0, 0, TexQuad::MODE_MASK, 0],
+        },
+        TexSource::Atlas(g_mask.page),
+    );
+    dl.emit_tex_quad(
+        TexQuad {
+            rect: [56.0, 16.0, 32.0, 32.0],
+            uv: mask_uv,
+            color: dark_col,
+            radii: [0.0; 4],
+            meta: [0, override_slot, TexQuad::MODE_MASK, 0],
+        },
+        TexSource::Atlas(g_mask.page),
+    );
+    dl.emit_tex_quad(
+        TexQuad {
+            rect: [104.0, 16.0, 32.0, 32.0],
+            uv: mask_uv,
+            color: dark_col,
+            radii: [0.0; 4],
+            meta: [0, inactive_slot, TexQuad::MODE_MASK, 0],
+        },
+        TexSource::Atlas(g_mask.page),
+    );
+    dl.emit_tex_quad(
+        TexQuad {
+            rect: [152.0, 16.0, 32.0, 32.0],
+            uv: atlas_uv(g_color.x, g_color.y, g_color.width, g_color.height, 64),
+            color: [1.0; 4],
+            radii: [0.0; 4],
+            meta: [0, override_slot, TexQuad::MODE_COLOR, 0],
+        },
+        TexSource::Atlas(g_color.page),
+    );
+    r.render_frame(&dl.packet(), &atlas).expect("render mask");
+    let img = r.readback().expect("readback mask");
+    for dy in 0..32u32 {
+        for dx in 0..32u32 {
+            let static_px = img.pixel_at(8 + dx, 16 + dy);
+            let override_px = img.pixel_at(56 + dx, 16 + dy);
+            for ch in 0..4 {
+                assert!(
+                    static_px[ch].abs_diff(override_px[ch]) <= 1,
+                    "mask override mismatch at ({dx},{dy}): static={static_px:?} override={override_px:?}"
+                );
+            }
+        }
+    }
+    let center_override = img.pixel_at(72, 32);
+    let center_inactive = img.pixel_at(120, 32);
+    assert!(center_override[2] > 200 && center_inactive[2] < 80);
+    let center_emoji = img.pixel_at(168, 32);
+    assert!(center_emoji[0] > 200 && center_emoji[2] < 80);
+}
+
+#[test]
+fn d3d12_backdrop_subrect_kawase_blur_cache_eviction_and_lookahead() {
+    let mut r = D3d12Renderer::new_headless(256, 256, BackendMode::Software).expect("sw");
+    let mut atlas = TestAtlas::new(64, 4);
+    let g_mask = atlas
+        .alloc_upload(AtlasKind::Mask, 6, 6, &[255u8; 36])
+        .expect("glyph");
+    let img_px = Arc::new(DecodedImage::from_srgb_rgba8(
+        2,
+        2,
+        vec![
+            255, 64, 64, 255, 64, 255, 64, 255, 64, 64, 255, 255, 255, 255, 64, 255,
+        ],
+    ));
+
+    let mut dl1 = TestScene::default();
+    dl1.reset([256, 256], hex_linear(CANVAS_BG_HEX));
+    dl1.clips.push(GpuClipEntry {
+        rect: [0.0, 0.0, 256.0, 256.0],
+        radii: [0.0; 4],
+        parent: 0,
+        motion_id: 0,
+        pad: [0; 2],
+    });
+    let mot_shift = dl1.push_motion(
+        GpuMotionSlot {
+            affine_row0: [1.0, 0.0, 4.0, 0.0],
+            affine_row1: [0.0, 1.0, 4.0, 0.0],
+            rect_override: [10.0, 10.0, 40.0, 40.0],
+            params: [1.0, 0.0, 0.0, 1.0],
+            ..GpuMotionSlot::IDENTITY
+        },
+        false,
+    );
+    let mot_zero = dl1.push_motion(
+        GpuMotionSlot {
+            params: [0.0, 0.0, 0.0, 0.0],
+            ..GpuMotionSlot::IDENTITY
+        },
+        false,
+    );
+    dl1.emit_quad(EffectQuad::solid(
+        [0.0, 0.0, 256.0, 256.0],
+        [0.0; 4],
+        hex_linear(0x1E293B),
+        1,
+        0,
+    ));
+    dl1.emit_quad(EffectQuad {
+        rect: [12.0, 12.0, 32.0, 32.0],
+        radii: [4.0; 4],
+        fills: [hex_linear(0x3B82F6), [0.0; 4]],
+        border_shadow: [[0.0; 4], rgba8_premul_linear(0, 0, 0, 128)],
+        metrics: [0.0, 3.0, 1.0, 0.0, 1.0, 2.0],
+        meta: [0, 1, mot_shift, 1, 0, 0],
+    });
+    dl1.emit_quad(EffectQuad::solid(
+        [0.0, 0.0, 20.0, 20.0],
+        [0.0; 4],
+        hex_linear(0xEF4444),
+        0,
+        mot_zero,
+    ));
+    dl1.images.push((ResourceId(500), Arc::clone(&img_px)));
+    dl1.emit_tex_quad(
+        TexQuad {
+            rect: [20.0, 20.0, 12.0, 12.0],
+            uv: atlas_uv(g_mask.x, g_mask.y, g_mask.width, g_mask.height, 64),
+            color: [1.0; 4],
+            radii: [0.0; 4],
+            meta: [1, mot_shift, TexQuad::MODE_MASK, 0],
+        },
+        TexSource::Atlas(g_mask.page),
+    );
+    dl1.emit_tex_quad(
+        TexQuad {
+            rect: [36.0, 20.0, 16.0, 16.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0; 4],
+            radii: [0.0; 4],
+            meta: [1, 0, TexQuad::MODE_IMAGE, 0],
+        },
+        TexSource::Image(0),
+    );
+    dl1.emit_tex_quad(
+        TexQuad {
+            rect: [36.0, 20.0, 0.0, 0.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0; 4],
+            radii: [0.0; 4],
+            meta: [0, 0, TexQuad::MODE_MASK, 0],
+        },
+        TexSource::Atlas(g_mask.page),
+    );
+    dl1.emit_backdrop_blur(BackdropBlurItem {
+        rect: [16.0, 16.0, 80.0, 64.0],
+        radii: [6.0; 4],
+        blur_px: 8.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    r.render_frame(&dl1.packet(), &atlas).expect("bd frame 1");
+    let k_after_1 = r.kawase_pass_count();
+    let c_after_1 = r.backdrop_copy_count();
+    assert_eq!(k_after_1, 2);
+    assert_eq!(c_after_1, 1);
+    assert_eq!(r.bd_blur_cache_len(), 1);
+    assert_eq!(r.bd_blur_cache_hits(), 0);
+    let img_1 = r.readback().expect("rb1");
+
+    let mut dl2 = dl1.clone();
+    dl2.generation += 1;
+    dl2.emit_backdrop_blur(BackdropBlurItem {
+        rect: [152.0, 16.0, 80.0, 64.0],
+        radii: [6.0; 4],
+        blur_px: 8.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    r.render_frame(&dl2.packet(), &atlas).expect("bd frame 2");
+    assert_eq!(r.bd_blur_cache_hits(), 1);
+    assert_eq!(r.kawase_pass_count() - k_after_1, 2);
+    assert_eq!(r.backdrop_copy_count() - c_after_1, 1);
+    let img_2 = r.readback().expect("rb2");
+
+    dl2.generation += 1;
+    r.render_frame(&dl2.packet(), &atlas).expect("bd frame 3");
+    assert_eq!(r.bd_blur_cache_hits(), 3);
+    assert_eq!(r.kawase_pass_count(), 4);
+    assert_eq!(r.backdrop_copy_count(), 2);
+    let img_3 = r.readback().expect("rb3");
+    assert_eq!(img_2.diff(&img_3, 0).expect("diff").differing_pixels, 0);
+    assert_eq!(img_1.pixel_at(48, 48), img_3.pixel_at(48, 48));
+
+    let mut dl_evict = TestScene::default();
+    dl_evict.reset([256, 256], hex_linear(CANVAS_BG_HEX));
+    dl_evict.emit_quad(EffectQuad::solid(
+        [0.0, 0.0, 256.0, 256.0],
+        [0.0; 4],
+        hex_linear(0x334155),
+        0,
+        0,
+    ));
+    for i in 0..10u32 {
+        dl_evict.generation = 20 + u64::from(i);
+        dl_evict.backdrop_blurs.clear();
+        dl_evict.items.truncate(1);
+        let blur_px = if i == 9 { 4.0 } else { 8.0 + i as f32 };
+        dl_evict.emit_backdrop_blur(BackdropBlurItem {
+            rect: [16.0 + (i as f32) * 4.0, 16.0, 48.0, 48.0],
+            radii: [4.0; 4],
+            blur_px,
+            clip_id: 0,
+            motion_id: 0,
+            pad: 0,
+        });
+        r.render_frame(&dl_evict.packet(), &atlas)
+            .expect("evict frame");
+    }
+    assert_eq!(r.bd_blur_cache_len(), 8);
+
+    let mut dl_overlap_bd = TestScene::default();
+    dl_overlap_bd.reset([256, 256], hex_linear(CANVAS_BG_HEX));
+    dl_overlap_bd.generation = 40;
+    let dyn_clip_slot = dl_overlap_bd.push_motion(GpuMotionSlot::IDENTITY, true);
+    dl_overlap_bd.clips.push(GpuClipEntry {
+        rect: [0.0, 0.0, 256.0, 256.0],
+        radii: [0.0; 4],
+        parent: 0,
+        motion_id: dyn_clip_slot,
+        pad: [0; 2],
+    });
+    dl_overlap_bd.emit_quad(EffectQuad::solid(
+        [0.0, 0.0, 256.0, 256.0],
+        [0.0; 4],
+        hex_linear(0x1E293B),
+        1,
+        0,
+    ));
+    dl_overlap_bd.emit_backdrop_blur(BackdropBlurItem {
+        rect: [20.0, 20.0, 40.0, 40.0],
+        radii: [0.0; 4],
+        blur_px: 8.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    dl_overlap_bd.emit_backdrop_blur(BackdropBlurItem {
+        rect: [30.0, 30.0, 40.0, 40.0],
+        radii: [0.0; 4],
+        blur_px: 8.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    dl_overlap_bd.emit_backdrop_blur(BackdropBlurItem {
+        rect: [400.0, 400.0, 40.0, 40.0],
+        radii: [0.0; 4],
+        blur_px: f32::NAN,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    r.render_frame(&dl_overlap_bd.packet(), &atlas)
+        .expect("dynamic clip and overlapping bd");
+
+    let mut dl_lookahead = TestScene::default();
+    dl_lookahead.reset([256, 256], hex_linear(CANVAS_BG_HEX));
+    dl_lookahead.generation = 50;
+    let mut tess = TessellatedChart::default();
+    tess.vertices.extend_from_slice(&[
+        GpuChartVertex {
+            pos: [4.0, 4.0],
+            color: hex_linear(0x22C55E),
+            aa_coord: 0.0,
+            aa_feather: 0.25,
+        },
+        GpuChartVertex {
+            pos: [24.0, 4.0],
+            color: hex_linear(0x22C55E),
+            aa_coord: 0.0,
+            aa_feather: 0.25,
+        },
+        GpuChartVertex {
+            pos: [14.0, 24.0],
+            color: hex_linear(0x22C55E),
+            aa_coord: 0.0,
+            aa_feather: 0.25,
+        },
+    ]);
+    tess.indices.extend_from_slice(&[0, 1, 2]);
+    dl_lookahead.emit_chart(ChartDrawItem {
+        clip_id: 0,
+        motion_id: 0,
+        tess: Arc::new(tess),
+    });
+    let inv_slot = dl_lookahead.push_motion(
+        GpuMotionSlot {
+            params: [0.0, 0.0, 0.0, 0.0],
+            ..GpuMotionSlot::IDENTITY
+        },
+        false,
+    );
+    dl_lookahead.emit_backdrop_blur(BackdropBlurItem {
+        rect: [16.0, 80.0, 40.0, 40.0],
+        radii: [4.0; 4],
+        blur_px: 8.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    dl_lookahead.emit_backdrop_blur(BackdropBlurItem {
+        rect: [90.0, 80.0, 40.0, 40.0],
+        radii: [4.0; 4],
+        blur_px: 8.0,
+        clip_id: 0,
+        motion_id: inv_slot,
+        pad: 0,
+    });
+    dl_lookahead.emit_backdrop_blur(BackdropBlurItem {
+        rect: [140.0, 80.0, 40.0, 40.0],
+        radii: [4.0; 4],
+        blur_px: 8.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    dl_lookahead.emit_backdrop_blur(BackdropBlurItem {
+        rect: [80.0, 80.0, 40.0, 40.0],
+        radii: [4.0; 4],
+        blur_px: 4.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    let copies_before = r.backdrop_copy_count();
+    let kawase_before = r.kawase_pass_count();
+    r.render_frame(&dl_lookahead.packet(), &atlas)
+        .expect("lookahead frame");
+    assert_eq!(r.backdrop_copy_count() - copies_before, 1);
+    assert_eq!(r.kawase_pass_count() - kawase_before, 3);
+
+    let mut dl_grow = TestScene::default();
+    dl_grow.reset([600, 600], hex_linear(CANVAS_BG_HEX));
+    dl_grow.generation = 60;
+    dl_grow.emit_backdrop_blur(BackdropBlurItem {
+        rect: [20.0, 20.0, 64.0, 64.0],
+        radii: [4.0; 4],
+        blur_px: 8.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    r.render_frame(&dl_grow.packet(), &atlas)
+        .expect("grow bd retires cache");
+    assert_eq!(r.bd_blur_cache_len(), 1);
+    r.trim_idle_resources().expect("trim clears bd cache");
+    assert_eq!(r.bd_blur_cache_len(), 0);
+}
+
+#[test]
+fn d3d12_chart_upload_guard_and_batched_atlas_barriers() {
+    let mut r = D3d12Renderer::new_headless(128, 128, BackendMode::Software).expect("sw");
+    let mut atlas = TestAtlas::new(64, 4);
+    let make_tri = |col: [f32; 4]| {
+        let mut tess = TessellatedChart::default();
+        tess.vertices.extend_from_slice(&[
+            GpuChartVertex {
+                pos: [10.0, 10.0],
+                color: col,
+                aa_coord: 0.0,
+                aa_feather: 0.25,
+            },
+            GpuChartVertex {
+                pos: [50.0, 10.0],
+                color: col,
+                aa_coord: 0.0,
+                aa_feather: 0.25,
+            },
+            GpuChartVertex {
+                pos: [30.0, 50.0],
+                color: col,
+                aa_coord: 0.0,
+                aa_feather: 0.25,
+            },
+        ]);
+        tess.indices.extend_from_slice(&[0, 1, 2]);
+        tess
+    };
+
+    let arc_a = Arc::new(make_tri(hex_linear(0xEF4444)));
+    let glow_a = GpuChartGlow {
+        bounds: [10.0, 68.0, 40.0, 98.0],
+        color: hex_linear(0x22C55E),
+        geom_a: [14.0, 72.0, 36.0, 94.0],
+        geom_b: [25.0, 70.0, 96.0, 1.5],
+        geom_c: [1.0, 1.0, 0.0, 0.0],
+        falloff: [2.0, 6.0, 0.45, 0.25],
+        kind: 0,
+        clip_id: 0,
+        motion_id: 0,
+        max_r: 6.0,
+    };
+    let mut dl = TestScene::default();
+    dl.reset([128, 128], hex_linear(CANVAS_BG_HEX));
+    let shift_slot = dl.push_motion(
+        GpuMotionSlot {
+            affine_row0: [1.0, 0.0, 48.0, 0.0],
+            affine_row1: [0.0, 1.0, 0.0, 0.0],
+            ..GpuMotionSlot::IDENTITY
+        },
+        false,
+    );
+    dl.emit_chart(ChartDrawItem {
+        clip_id: 0,
+        motion_id: 0,
+        tess: Arc::clone(&arc_a),
+    });
+    dl.emit_chart_glow(glow_a);
+
+    r.render_frame(&dl.packet(), &atlas).expect("chart 1");
+    assert_eq!(r.chart_upload_count(), 1);
+    assert!(r.readback().expect("rb chart 1").pixel_at(30, 24)[0] > 180);
+
+    dl.generation += 1;
+    dl.emit_quad(EffectQuad::solid(
+        [100.0, 100.0, 16.0, 16.0],
+        [0.0; 4],
+        hex_linear(0x3B82F6),
+        0,
+        0,
+    ));
+    r.render_frame(&dl.packet(), &atlas)
+        .expect("unchanged chart skips upload");
+    assert_eq!(r.chart_upload_count(), 1);
+    assert!(r.readback().expect("rb chart 2").pixel_at(30, 24)[0] > 180);
+
+    dl.generation += 1;
+    dl.charts[0].motion_id = shift_slot;
+    r.render_frame(&dl.packet(), &atlas)
+        .expect("meta-only chart upload");
+    assert_eq!(r.chart_upload_count(), 2);
+    assert!(r.readback().expect("rb chart 3").pixel_at(78, 24)[0] > 180);
+
+    dl.generation += 1;
+    dl.chart_glows[0].color = hex_linear(0x38BDF8);
+    r.render_frame(&dl.packet(), &atlas)
+        .expect("glow-only chart upload");
+    assert_eq!(r.chart_upload_count(), 3);
+
+    dl.charts.clear();
+    dl.items.clear();
+    let mut unwrapped = Arc::try_unwrap(arc_a).expect("Weak guard allows try_unwrap");
+    for v in &mut unwrapped.vertices {
+        v.color = hex_linear(0x22C55E);
+    }
+    let arc_b = Arc::new(unwrapped);
+    dl.generation += 1;
+    dl.emit_chart(ChartDrawItem {
+        clip_id: 0,
+        motion_id: 0,
+        tess: arc_b,
+    });
+    r.render_frame(&dl.packet(), &atlas)
+        .expect("rebuilt arc triggers upload");
+    assert_eq!(r.chart_upload_count(), 4);
+    let px_green = r.readback().expect("rb chart 5").pixel_at(30, 24);
+    assert!(px_green[1] > 160 && px_green[0] < 80);
+
+    let _ = atlas
+        .alloc_upload(AtlasKind::Mask, 4, 4, &[255u8; 16])
+        .expect("init mask page");
+    let _ = atlas
+        .alloc_upload(AtlasKind::Color, 4, 4, &[255u8; 64])
+        .expect("init color page");
+    dl.generation += 1;
+    r.render_frame(&dl.packet(), &atlas).expect("init pages");
+    let barriers_before = r.atlas_barrier_count();
+
+    let mut dl_glyphs = TestScene::default();
+    dl_glyphs.reset([128, 128], hex_linear(CANVAS_BG_HEX));
+    dl_glyphs.generation = 200;
+    for i in 0..8u16 {
+        let g = atlas
+            .alloc_upload(AtlasKind::Mask, 4, 4, &[255u8; 16])
+            .expect("mask rect");
+        dl_glyphs.emit_tex_quad(
+            TexQuad {
+                rect: [4.0 + f32::from(i) * 10.0, 10.0, 6.0, 6.0],
+                uv: atlas_uv(g.x, g.y, g.width, g.height, 64),
+                color: hex_linear(0xF8FAFC),
+                radii: [0.0; 4],
+                meta: [0, 0, TexQuad::MODE_MASK, 0],
+            },
+            TexSource::Atlas(g.page),
+        );
+    }
+    for i in 0..4u16 {
+        let g = atlas
+            .alloc_upload(AtlasKind::Color, 4, 4, &[240, 80, 40, 255].repeat(16))
+            .expect("color rect");
+        dl_glyphs.emit_tex_quad(
+            TexQuad {
+                rect: [4.0 + f32::from(i) * 12.0, 30.0, 8.0, 8.0],
+                uv: atlas_uv(g.x, g.y, g.width, g.height, 64),
+                color: [1.0; 4],
+                radii: [0.0; 4],
+                meta: [0, 0, TexQuad::MODE_COLOR, 0],
+            },
+            TexSource::Atlas(g.page),
+        );
+    }
+    let st = r
+        .render_frame(&dl_glyphs.packet(), &atlas)
+        .expect("batched atlas upload");
+    assert!(st.atlas_upload_bytes > 0);
+    assert_eq!(r.atlas_barrier_count() - barriers_before, 2);
+    let rb = r.readback().expect("batched glyph rb");
+    assert!(rb.pixel_at(77, 13)[0] > 180);
+    assert!(rb.pixel_at(44, 34)[0] > 180);
+
+    let ctx = acquire_shared_context(BackendMode::Software).expect("warp");
+    let tracker = Arc::new(GpuMemoryTracker::default());
+    let mut ring = FrameRing::new(&ctx.device, &tracker).expect("ring");
+    let mut desc = DescriptorTable::new(&ctx.device).expect("desc");
+    let tex = create_committed_texture2d(
+        &ctx.device,
+        &tracker,
+        (4, 4),
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_PRESENT,
+        None,
+    )
+    .expect("tex");
+    let _ = ring.begin_frame(&mut desc, 0).expect("begin");
+    transition_resources(
+        &ring.cmd_list,
+        &[(
+            &tex.resource,
+            D3D12_RESOURCE_STATE_PRESENT,
+            D3D12_RESOURCE_STATE_PRESENT,
+        )],
+    );
+    let _ = ring.end_and_submit(&ctx.queue).expect("submit");
+    ring.drain(&mut desc, 0);
 }

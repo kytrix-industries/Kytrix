@@ -39,7 +39,7 @@ void main() {
         cov *= clamp(0.5 - sd_rounded_rect(v_local_pos, q.rect.zw * 0.5, q.radii), 0.0, 1.0);
     }
     float op = m.params.x;
-    vec4 col = (q.info.z == 2u && m.params.y > 0.5) ? m.color_override : q.color;
+    vec4 col = (q.info.z != 1u && m.params.y > 0.5) ? m.color_override : q.color;
     if (q.info.z == 0u) {
         float raw = s.r;
         if (raw <= 0.0001) {

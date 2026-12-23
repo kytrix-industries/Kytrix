@@ -1,5 +1,6 @@
 use std::{
-    collections::VecDeque, ffi::c_void, mem::size_of, ptr::NonNull, sync::Arc, time::Instant,
+    collections::VecDeque, ffi::c_void, hash::Hasher, mem::size_of, ptr::NonNull, sync::Arc,
+    time::Instant,
 };
 
 use ahash::AHashMap;
@@ -16,7 +17,7 @@ use windows::Win32::{
             D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
             D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
-            D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
+            D3D12_RESOURCE_STATES, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
             D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT, ID3D12GraphicsCommandList, ID3D12Resource,
         },
         Dxgi::Common::{
@@ -27,10 +28,11 @@ use windows::Win32::{
 
 use crate::{
     capacity::{
-        AUX_TARGET_QUANTUM, BackendMode, DamageTracker, SURFACE_CAPACITY_QUANTUM,
-        clamp_atlas_used_height, clamp_u32_rect, expand_u32_rect_for_f32, quantize_aux_capacity,
-        quantize_surface_capacity, rect_u32_overlaps_f32_padded, rects_overlap_padded,
-        should_trim_capacity, surface_err, uv_subregion_params,
+        AUX_TARGET_QUANTUM, BackendMode, ChartUploadState, DamageTracker, SURFACE_CAPACITY_QUANTUM,
+        backdrop_pyramid_rects, clamp_atlas_used_height, clamp_u32_rect, expand_u32_rect_for_f32,
+        quantize_aux_capacity, quantize_surface_capacity, rect_u32_covers,
+        rect_u32_overlaps_f32_padded, rects_overlap_padded, scale_scissor_down2,
+        should_trim_capacity, subrect_uv_params, surface_err, union_u32_rect, uv_subregion_params,
     },
     color::{linear_to_srgb_u8, srgb_u8_to_linear},
     error::RenderError,
@@ -44,9 +46,9 @@ use crate::{
         device::{SharedD3d12Context, acquire_shared_context, evict_shared_context},
         memory::{
             DescriptorTable, FrameRing, GpuMemoryTracker, MAX_SURFACE_DIM, SceneGpuBuffers,
-            TrackedResource, copy_texture_subrect, copy_texture_to_readback,
-            copy_upload_to_texture, create_committed_buffer, create_committed_texture2d,
-            fallback_rgba8_format, map_write_only_with, transition_resource,
+            TrackedResource, copy_texture_region, copy_texture_to_readback, copy_upload_to_texture,
+            create_committed_buffer, create_committed_texture2d, fallback_rgba8_format,
+            map_write_only_with, transition_resource, transition_resources,
         },
         pipeline::{
             P_BD_COMP, P_BRAND_LOADER, P_CHART, P_CHART_GLOW, P_KAWASE_DOWN, P_LAYER, P_QUAD,
@@ -62,6 +64,7 @@ pub type Win32BindSwapChainFn =
 const IMAGE_CACHE_MAX_ENTRIES: usize = 512;
 const SMALL_IMAGE_MAX_DIM: u32 = 128;
 const IMAGE_ATLAS_PAGE_SIZE: u32 = 512;
+const BD_BLUR_CACHE_MAX: usize = 8;
 
 pub(crate) fn d3d_readback_err(e: windows::core::Error) -> RenderError {
     RenderError::Readback(e.to_string().into())
@@ -217,8 +220,258 @@ struct BackdropTargets {
 struct BackdropSnapshotState {
     target_depth: usize,
     active_vp: (u32, u32),
+    copy_rect: [u32; 4],
     blur_px: Option<f32>,
     composited_rects: SmallVec<[[f32; 4]; 8]>,
+}
+
+struct CachedBackdropTex {
+    tex: TrackedResource,
+    srv_slot: u32,
+    cap: (u32, u32),
+    active: (u32, u32),
+    sub: [u32; 4],
+    key: u64,
+}
+
+#[inline(always)]
+fn fin_f32(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
+#[inline(always)]
+fn nn_f32(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
+fn aabb_overlaps_sr(aabb: [f32; 4], sr: [f32; 4]) -> bool {
+    aabb[0] < sr[2] && aabb[2] > sr[0] && aabb[1] < sr[3] && aabb[3] > sr[1]
+}
+
+fn world_aabb_of_rect(rect: [f32; 4], pad: f32, m: &GpuMotionSlot, motion_id: u32) -> [f32; 4] {
+    let x0 = rect[0] - pad;
+    let y0 = rect[1] - pad;
+    let x1 = rect[0] + rect[2] + pad;
+    let y1 = rect[1] + rect[3] + pad;
+    if motion_id == 0 {
+        return [x0, y0, x1, y1];
+    }
+    let r0 = m.affine_row0;
+    let r1 = m.affine_row1;
+    let pts = [
+        [
+            r0[0] * x0 + r0[1] * y0 + r0[2],
+            r1[0] * x0 + r1[1] * y0 + r1[2],
+        ],
+        [
+            r0[0] * x1 + r0[1] * y0 + r0[2],
+            r1[0] * x1 + r1[1] * y0 + r1[2],
+        ],
+        [
+            r0[0] * x0 + r0[1] * y1 + r0[2],
+            r1[0] * x0 + r1[1] * y1 + r1[2],
+        ],
+        [
+            r0[0] * x1 + r0[1] * y1 + r0[2],
+            r1[0] * x1 + r1[1] * y1 + r1[2],
+        ],
+    ];
+    let min_x = pts[0][0].min(pts[1][0]).min(pts[2][0]).min(pts[3][0]);
+    let min_y = pts[0][1].min(pts[1][1]).min(pts[2][1]).min(pts[3][1]);
+    let max_x = pts[0][0].max(pts[1][0]).max(pts[2][0]).max(pts[3][0]);
+    let max_y = pts[0][1].max(pts[1][1]).max(pts[2][1]).max(pts[3][1]);
+    [min_x, min_y, max_x, max_y]
+}
+
+fn resolve_motion_rect(base: [f32; 4], m: &GpuMotionSlot) -> [f32; 4] {
+    if m.has_rect_override() {
+        m.rect_override
+    } else {
+        base
+    }
+}
+
+fn quad_world_aabb(q: &EffectQuad, motions: &[GpuMotionSlot]) -> Option<[f32; 4]> {
+    let m = motions
+        .get(q.meta[2] as usize)
+        .copied()
+        .unwrap_or(GpuMotionSlot::IDENTITY);
+    let rect = resolve_motion_rect(q.rect, &m);
+    if !(rect[2].is_finite() && rect[2] > 0.5)
+        || !(rect[3].is_finite() && rect[3] > 0.5)
+        || !(m.opacity().is_finite() && m.opacity() > 0.0001)
+    {
+        return None;
+    }
+    let pad = if q.flags() == 0 {
+        1.0
+    } else {
+        (nn_f32(q.metrics[1]) * 2.5
+            + fin_f32(q.metrics[2], 0.0).abs()
+            + fin_f32(q.metrics[4], 0.0)
+                .abs()
+                .max(fin_f32(q.metrics[5], 0.0).abs())
+            + 2.0)
+            .max(2.0)
+    };
+    Some(world_aabb_of_rect(rect, pad, &m, q.meta[2]))
+}
+
+fn tex_quad_world_aabb(q: &TexQuad, motions: &[GpuMotionSlot]) -> Option<[f32; 4]> {
+    let m = motions
+        .get(q.meta[1] as usize)
+        .copied()
+        .unwrap_or(GpuMotionSlot::IDENTITY);
+    if !(q.rect[2].is_finite() && q.rect[2] > 0.0)
+        || !(q.rect[3].is_finite() && q.rect[3] > 0.0)
+        || !(m.opacity().is_finite() && m.opacity() > 0.0001)
+    {
+        return None;
+    }
+    let pad = if q.meta[2] == TexQuad::MODE_IMAGE {
+        1.0
+    } else if q.meta[1] != 0 {
+        0.5
+    } else {
+        0.0
+    };
+    Some(world_aabb_of_rect(q.rect, pad, &m, q.meta[1]))
+}
+
+fn static_clip_chain_bytes(packet: &FramePacket<'_>, start_clip: u32) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut cid = start_clip;
+    let mut guard = 0u32;
+    while cid != 0 && guard < 64 {
+        let c = packet.clips.get(cid as usize)?;
+        if c.motion_id != 0 {
+            return None;
+        }
+        bytes.extend_from_slice(bytemuck::bytes_of(c));
+        cid = c.parent.max(0) as u32;
+        guard += 1;
+    }
+    Some(bytes)
+}
+
+fn compute_backdrop_region_hash(
+    batches: &[RenderBatch],
+    quads: &[EffectQuad],
+    tex_quads: &[TexQuad],
+    packet: &FramePacket<'_>,
+    end_cur: usize,
+    copy_rect: [u32; 4],
+    root_vp: (u32, u32),
+    clear_bits: [u32; 4],
+    blur_px: f32,
+    aux_alloc_gen: u64,
+    atlas_seq: u64,
+    image_keys: &[Option<(ResourceId, u32, u32)>],
+) -> Option<u64> {
+    let mut h = ahash::AHasher::default();
+    h.write(bytemuck::bytes_of(&[
+        root_vp.0,
+        root_vp.1,
+        clear_bits[0],
+        clear_bits[1],
+        clear_bits[2],
+        clear_bits[3],
+        copy_rect[0],
+        copy_rect[1],
+        copy_rect[2],
+        copy_rect[3],
+        blur_px.to_bits(),
+    ]));
+    h.write_u64(aux_alloc_gen);
+    let motion_slots = packet.motion_slots;
+    let cr = [
+        copy_rect[0] as f32,
+        copy_rect[1] as f32,
+        copy_rect[0].saturating_add(copy_rect[2]) as f32,
+        copy_rect[1].saturating_add(copy_rect[3]) as f32,
+    ];
+    for &b in &batches[..end_cur] {
+        match b {
+            RenderBatch::Quads { start, count } => {
+                for q in &quads[start as usize..start as usize + count as usize] {
+                    if quad_world_aabb(q, motion_slots).is_some_and(|a| aabb_overlaps_sr(a, cr)) {
+                        h.write_u8(1);
+                        h.write(bytemuck::bytes_of(q));
+                        if q.meta[1] != 0 {
+                            let cb = static_clip_chain_bytes(packet, q.meta[1])?;
+                            h.write(&cb);
+                        }
+                        let m = motion_slots
+                            .get(q.meta[2] as usize)
+                            .copied()
+                            .unwrap_or(GpuMotionSlot::IDENTITY);
+                        h.write(bytemuck::bytes_of(&m));
+                    }
+                }
+            }
+            RenderBatch::TexQuads {
+                start,
+                count,
+                source,
+            } => {
+                for q in &tex_quads[start as usize..start as usize + count as usize] {
+                    if tex_quad_world_aabb(q, motion_slots).is_some_and(|a| aabb_overlaps_sr(a, cr))
+                    {
+                        h.write_u8(2);
+                        h.write(bytemuck::bytes_of(q));
+                        match source {
+                            TexSource::Atlas(p) => {
+                                h.write_u8(0);
+                                h.write_u16(p);
+                                h.write_u64(atlas_seq);
+                            }
+                            TexSource::Image(i) => {
+                                h.write_u8(1);
+                                if let Some(Some(k)) = image_keys.get(i as usize) {
+                                    h.write_u32(k.0.0);
+                                    h.write_u32(k.1);
+                                    h.write_u32(k.2);
+                                }
+                            }
+                        }
+                        if q.meta[0] != 0 {
+                            let cb = static_clip_chain_bytes(packet, q.meta[0])?;
+                            h.write(&cb);
+                        }
+                        let m = motion_slots
+                            .get(q.meta[1] as usize)
+                            .copied()
+                            .unwrap_or(GpuMotionSlot::IDENTITY);
+                        h.write(bytemuck::bytes_of(&m));
+                    }
+                }
+            }
+            RenderBatch::BackdropBlur(prev_idx) => {
+                if let Some(prev_bd) = packet.backdrop_blurs.get(prev_idx as usize)
+                    && backdrop_is_visible(prev_bd, packet)
+                {
+                    let pw = backdrop_world_rect(prev_bd, packet);
+                    if aabb_overlaps_sr(
+                        [
+                            pw[0] - 2.0,
+                            pw[1] - 2.0,
+                            pw[0] + pw[2] + 2.0,
+                            pw[1] + pw[3] + 2.0,
+                        ],
+                        cr,
+                    ) {
+                        return None;
+                    }
+                }
+            }
+            RenderBatch::PushLayer { .. }
+            | RenderBatch::PopLayer
+            | RenderBatch::Chart(_)
+            | RenderBatch::ChartGlows { .. }
+            | RenderBatch::BrandLoaders { .. } => return None,
+        }
+    }
+    Some(h.finish())
 }
 
 struct AtlasPageGpu {
@@ -340,6 +593,7 @@ pub struct D3d12Renderer {
     image_keys: Vec<Option<(ResourceId, u32, u32)>>,
     frame_seq: u64,
     backdrop: Option<BackdropTargets>,
+    bd_blur_cache: Vec<CachedBackdropTex>,
     scene_target: Option<SceneTarget>,
     layers: (u32, u32, Vec<AuxTexture>),
     plan: BatchPlan,
@@ -349,12 +603,20 @@ pub struct D3d12Renderer {
     chart_ranges: Vec<(u32, u32, i32)>,
     chart_tris: usize,
     chart_scratch: (Vec<GpuChartVertex>, Vec<u32>),
+    scratch_chart_metas: Vec<[u32; 4]>,
+    chart_upload: ChartUploadState,
     fence: u64,
     aux_alloc_gen: u64,
     backdrop_copy_count: u64,
     kawase_pass_count: u64,
     partial_scissor_frames: u64,
     full_render_frames: u64,
+    #[cfg(test)]
+    bd_blur_cache_hits: u64,
+    #[cfg(test)]
+    chart_upload_count: u64,
+    #[cfg(test)]
+    atlas_barrier_count: u64,
 }
 
 impl D3d12Renderer {
@@ -390,6 +652,7 @@ impl D3d12Renderer {
             image_keys: Vec::new(),
             frame_seq: 0,
             backdrop: None,
+            bd_blur_cache: Vec::new(),
             scene_target: None,
             layers: (0, 0, Vec::new()),
             plan: BatchPlan::default(),
@@ -399,12 +662,20 @@ impl D3d12Renderer {
             chart_ranges: Vec::new(),
             chart_tris: 0,
             chart_scratch: (Vec::new(), Vec::new()),
+            scratch_chart_metas: Vec::new(),
+            chart_upload: ChartUploadState::default(),
             fence: 0,
             aux_alloc_gen: 0,
             backdrop_copy_count: 0,
             kawase_pass_count: 0,
             partial_scissor_frames: 0,
             full_render_frames: 0,
+            #[cfg(test)]
+            bd_blur_cache_hits: 0,
+            #[cfg(test)]
+            chart_upload_count: 0,
+            #[cfg(test)]
+            atlas_barrier_count: 0,
         }
     }
 
@@ -735,6 +1006,26 @@ impl D3d12Renderer {
         self.backdrop_copy_count
     }
 
+    #[cfg(test)]
+    pub(crate) fn bd_blur_cache_hits(&self) -> u64 {
+        self.bd_blur_cache_hits
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bd_blur_cache_len(&self) -> usize {
+        self.bd_blur_cache.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn chart_upload_count(&self) -> u64 {
+        self.chart_upload_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn atlas_barrier_count(&self) -> u64 {
+        self.atlas_barrier_count
+    }
+
     pub fn kawase_pass_count(&self) -> u64 {
         self.kawase_pass_count
     }
@@ -844,6 +1135,10 @@ impl D3d12Renderer {
                 self.descriptors
                     .defer_free_persistent_srv(t.srv_slot, completed);
             }
+        }
+        for old in self.bd_blur_cache.drain(..) {
+            self.descriptors
+                .defer_free_persistent_srv(old.srv_slot, completed);
         }
         if !self.layers.2.is_empty()
             && should_trim_capacity((self.layers.0, self.layers.1), target, AUX_TARGET_QUANTUM)
@@ -1175,6 +1470,17 @@ impl D3d12Renderer {
         }
         if inc_ok && dirty_count > 0 {
             let mut upload_err: Option<RenderError> = None;
+            let mut touched: SmallVec<[bool; 16]> =
+                smallvec::smallvec![false; self.atlas_pages.len()];
+            let mut staged: SmallVec<
+                [(
+                    usize,
+                    u32,
+                    u32,
+                    ID3D12Resource,
+                    D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+                ); 16],
+            > = SmallVec::new();
             let _ = atlas.for_each_dirty_rect_since(self.atlas_seq, &mut |r| {
                 if upload_err.is_some() {
                     return;
@@ -1203,26 +1509,8 @@ impl D3d12Renderer {
                         r.pixels,
                     ) {
                         Ok((src, fp)) => {
-                            transition_resource(
-                                &cmd,
-                                &p.tex.resource,
-                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                                D3D12_RESOURCE_STATE_COPY_DEST,
-                            );
-                            copy_upload_to_texture(
-                                &cmd,
-                                &p.tex.resource,
-                                r.x as u32,
-                                r.y as u32,
-                                &src,
-                                fp,
-                            );
-                            transition_resource(
-                                &cmd,
-                                &p.tex.resource,
-                                D3D12_RESOURCE_STATE_COPY_DEST,
-                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                            );
+                            touched[i] = true;
+                            staged.push((i, r.x as u32, r.y as u32, src, fp));
                             uploaded += r.pixels.len() as u64;
                         }
                         Err(e) => upload_err = Some(e),
@@ -1232,54 +1520,116 @@ impl D3d12Renderer {
             if let Some(e) = upload_err {
                 return Err(e);
             }
+            if !staged.is_empty() {
+                let to_copy: SmallVec<
+                    [(
+                        &ID3D12Resource,
+                        D3D12_RESOURCE_STATES,
+                        D3D12_RESOURCE_STATES,
+                    ); 8],
+                > = touched
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &t)| t)
+                    .map(|(i, _)| {
+                        (
+                            &self.atlas_pages[i].tex.resource,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )
+                    })
+                    .collect();
+                transition_resources(&cmd, &to_copy);
+                for (i, x, y, src, fp) in staged {
+                    copy_upload_to_texture(&cmd, &self.atlas_pages[i].tex.resource, x, y, &src, fp);
+                }
+                let to_srv: SmallVec<
+                    [(
+                        &ID3D12Resource,
+                        D3D12_RESOURCE_STATES,
+                        D3D12_RESOURCE_STATES,
+                    ); 8],
+                > = touched
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &t)| t)
+                    .map(|(i, _)| {
+                        (
+                            &self.atlas_pages[i].tex.resource,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        )
+                    })
+                    .collect();
+                transition_resources(&cmd, &to_srv);
+                #[cfg(test)]
+                {
+                    self.atlas_barrier_count += 2;
+                }
+            }
         }
         self.atlas_seq = atlas.current_seq();
         Ok(uploaded)
     }
 
     fn upload_charts(&mut self, slot: usize, packet: &FramePacket<'_>) -> Result<(), RenderError> {
-        self.chart_ranges.clear();
-        self.chart_tris = 0;
-        self.chart_scratch.0.clear();
-        self.chart_scratch.1.clear();
-        let mut cmeta = Vec::with_capacity(packet.charts.len());
-        for ch in packet.charts {
-            let (bv, fi, ic) = (
-                self.chart_scratch.0.len() as i32,
-                self.chart_scratch.1.len() as u32,
-                ch.tess.indices.len() as u32,
-            );
-            self.chart_tris += ch.tess.indices.len() / 3;
-            self.chart_scratch.0.extend_from_slice(&ch.tess.vertices);
-            self.chart_scratch.1.extend_from_slice(&ch.tess.indices);
-            cmeta.push([ch.clip_id, ch.motion_id, 0u32, 0u32]);
-            self.chart_ranges.push((fi, ic, bv));
+        let delta = self.chart_upload.check(packet.charts, packet.chart_glows);
+        if !delta.any() {
+            return Ok(());
         }
+        self.chart_upload.invalidate();
         let cmd = self.ring.cmd_list.clone();
         let pending_fence = self.ring.pending_submit_fence();
         let completed_fence = self.ring.completed_fence();
         let frame_slot = &mut self.ring.slots[slot];
-        let vb_bytes: &[u8] = bytemuck::cast_slice(&self.chart_scratch.0);
-        let ib_bytes: &[u8] = bytemuck::cast_slice(&self.chart_scratch.1);
-        let meta_fb = [[0u32; 4]];
-        let meta_bytes: &[u8] = bytemuck::cast_slice(if cmeta.is_empty() {
-            &meta_fb[..]
-        } else {
-            &cmeta[..]
-        });
-        let glow_fb = [GpuChartGlow::default()];
-        let glow_bytes: &[u8] = bytemuck::cast_slice(if packet.chart_glows.is_empty() {
-            &glow_fb[..]
-        } else {
-            packet.chart_glows
-        });
-        for (buf, bytes) in [
-            (&mut self.scene_bufs.chart_vb, vb_bytes),
-            (&mut self.scene_bufs.chart_ib, ib_bytes),
-            (&mut self.scene_bufs.chart_metas, meta_bytes),
-            (&mut self.scene_bufs.chart_glows, glow_bytes),
-        ] {
-            buf.upload_bytes(
+        if delta.geom_dirty {
+            self.chart_ranges.clear();
+            self.chart_tris = 0;
+            self.chart_scratch.0.clear();
+            self.chart_scratch.1.clear();
+            for ch in packet.charts {
+                let (bv, fi, ic) = (
+                    self.chart_scratch.0.len() as i32,
+                    self.chart_scratch.1.len() as u32,
+                    ch.tess.indices.len() as u32,
+                );
+                self.chart_tris += ch.tess.indices.len() / 3;
+                self.chart_scratch.0.extend_from_slice(&ch.tess.vertices);
+                self.chart_scratch.1.extend_from_slice(&ch.tess.indices);
+                self.chart_ranges.push((fi, ic, bv));
+            }
+            let vb_bytes: &[u8] = bytemuck::cast_slice(&self.chart_scratch.0);
+            let ib_bytes: &[u8] = bytemuck::cast_slice(&self.chart_scratch.1);
+            for (buf, bytes) in [
+                (&mut self.scene_bufs.chart_vb, vb_bytes),
+                (&mut self.scene_bufs.chart_ib, ib_bytes),
+            ] {
+                buf.upload_bytes(
+                    &self.ctx.device,
+                    &self.tracker,
+                    &mut self.descriptors,
+                    &cmd,
+                    &mut frame_slot.upload,
+                    &mut frame_slot.retired,
+                    pending_fence,
+                    completed_fence,
+                    bytes,
+                )?;
+            }
+        }
+        if delta.meta_dirty {
+            self.scratch_chart_metas.clear();
+            for ch in packet.charts {
+                self.scratch_chart_metas
+                    .push([ch.clip_id, ch.motion_id, 0u32, 0u32]);
+            }
+            let meta_fb = [[0u32; 4]];
+            let meta_bytes: &[u8] = bytemuck::cast_slice(if self.scratch_chart_metas.is_empty() {
+                &meta_fb[..]
+            } else {
+                &self.scratch_chart_metas[..]
+            });
+            self.scene_bufs.chart_metas.upload_bytes(
                 &self.ctx.device,
                 &self.tracker,
                 &mut self.descriptors,
@@ -1288,8 +1638,32 @@ impl D3d12Renderer {
                 &mut frame_slot.retired,
                 pending_fence,
                 completed_fence,
-                bytes,
+                meta_bytes,
             )?;
+        }
+        if delta.glows_dirty {
+            let glow_fb = [GpuChartGlow::default()];
+            let glow_bytes: &[u8] = bytemuck::cast_slice(if packet.chart_glows.is_empty() {
+                &glow_fb[..]
+            } else {
+                packet.chart_glows
+            });
+            self.scene_bufs.chart_glows.upload_bytes(
+                &self.ctx.device,
+                &self.tracker,
+                &mut self.descriptors,
+                &cmd,
+                &mut frame_slot.upload,
+                &mut frame_slot.retired,
+                pending_fence,
+                completed_fence,
+                glow_bytes,
+            )?;
+        }
+        self.chart_upload.record(packet.charts, packet.chart_glows);
+        #[cfg(test)]
+        {
+            self.chart_upload_count += 1;
         }
         Ok(())
     }
@@ -1641,6 +2015,11 @@ impl D3d12Renderer {
                         self.descriptors
                             .defer_free_persistent_srv(t.srv_slot, pending_fence);
                     }
+                }
+                for old in self.bd_blur_cache.drain(..) {
+                    self.ring.slots[slot].retired.push(old.tex);
+                    self.descriptors
+                        .defer_free_persistent_srv(old.srv_slot, pending_fence);
                 }
                 let mut targets = Vec::with_capacity(3);
                 for (w, h) in [
@@ -2019,366 +2398,376 @@ impl D3d12Renderer {
         };
         let mut bd_cursor = 0u32;
 
-        let plan_batches: Vec<RenderBatch> = self.plan.batches.clone();
-        self.ensure_aux_targets(
-            slot,
-            root_vp.0,
-            root_vp.1,
-            has_visible_backdrops(packet),
-            &plan_batches,
-        )?;
-        let mut resolve_srv = 0u32;
-        let (scene_res, scene_rtv, scene_cap) = if use_resolve {
-            if self.ensure_scene_target(slot, root_vp.0, root_vp.1)? {
-                scene_needs_draw = true;
-                scene_scissor = None;
-                scissor_rect = None;
-            }
-            let st = self.scene_target.as_ref().expect("scene target");
-            resolve_srv = st.aux.srv_slot;
-            (
-                st.aux.tex.resource.clone(),
-                self.descriptors.rtv_cpu(st.aux.rtv_slot),
-                st.cap,
-            )
-        } else {
-            (target_res.clone(), target_rtv, target_cap)
-        };
+        let plan_batches = std::mem::take(&mut self.plan.batches);
+        let draw_res = (|| -> Result<usize, RenderError> {
+            self.ensure_aux_targets(
+                slot,
+                root_vp.0,
+                root_vp.1,
+                has_visible_backdrops(packet),
+                &plan_batches,
+            )?;
+            let mut resolve_srv = 0u32;
+            let (scene_res, scene_rtv, scene_cap) = if use_resolve {
+                if self.ensure_scene_target(slot, root_vp.0, root_vp.1)? {
+                    scene_needs_draw = true;
+                    scene_scissor = None;
+                    scissor_rect = None;
+                }
+                let st = self.scene_target.as_ref().expect("scene target");
+                resolve_srv = st.aux.srv_slot;
+                (
+                    st.aux.tex.resource.clone(),
+                    self.descriptors.rtv_cpu(st.aux.rtv_slot),
+                    st.cap,
+                )
+            } else {
+                (target_res.clone(), target_rtv, target_cap)
+            };
 
-        if use_resolve {
-            if scene_needs_draw {
+            if use_resolve {
+                if scene_needs_draw {
+                    transition_resource(
+                        &cmd,
+                        &scene_res,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    );
+                }
+            } else if is_swapchain {
                 transition_resource(
                     &cmd,
-                    &scene_res,
-                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    &target_res,
+                    D3D12_RESOURCE_STATE_PRESENT,
                     D3D12_RESOURCE_STATE_RENDER_TARGET,
                 );
             }
-        } else if is_swapchain {
-            transition_resource(
-                &cmd,
-                &target_res,
-                D3D12_RESOURCE_STATE_PRESENT,
-                D3D12_RESOURCE_STATE_RENDER_TARGET,
+
+            unsafe {
+                cmd.SetDescriptorHeaps(&[Some(self.descriptors.srv_heap().clone())]);
+                cmd.SetGraphicsRootSignature(&self.ctx.root_sig);
+                cmd.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            }
+
+            let (vp_w, vp_h) = (root_vp.0 as f32, root_vp.1 as f32);
+            let base_rc = RootConstants {
+                viewport: [vp_w, vp_h],
+                inv_viewport: [1.0 / vp_w, 1.0 / vp_h],
+                clips_idx: self.scene_bufs.clips.srv_slot.expect("clips srv"),
+                motions_idx: motions_srv,
+                data_idx: 0,
+                tex_idx: 0,
+                extra_idx: 0,
+                base_instance: 0,
+                pad0: 0,
+                pad1: 0,
+            };
+            set_root_constants(&cmd, &base_rc);
+
+            let clear_premul = packet.clear_color_linear;
+            let clear_bits = clear_premul.map(f32::to_bits);
+            let layer_vp = (
+                root_vp.0.min(self.layers.0.max(1)),
+                root_vp.1.min(self.layers.1.max(1)),
             );
-        }
+            let (mut lstack, mut cleared, mut cur, mut merged_tex_draws) =
+                (Vec::<(usize, f32)>::new(), false, 0usize, 0usize);
+            let mut bd_cache: Option<BackdropSnapshotState> = None;
 
-        unsafe {
-            cmd.SetDescriptorHeaps(&[Some(self.descriptors.srv_heap().clone())]);
-            cmd.SetGraphicsRootSignature(&self.ctx.root_sig);
-            cmd.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        }
+            if scissor_rect.is_some() {
+                self.partial_scissor_frames += 1;
+            } else {
+                self.full_render_frames += 1;
+            }
 
-        let (vp_w, vp_h) = (root_vp.0 as f32, root_vp.1 as f32);
-        let base_rc = RootConstants {
-            viewport: [vp_w, vp_h],
-            inv_viewport: [1.0 / vp_w, 1.0 / vp_h],
-            clips_idx: self.scene_bufs.clips.srv_slot.expect("clips srv"),
-            motions_idx: motions_srv,
-            data_idx: 0,
-            tex_idx: 0,
-            extra_idx: 0,
-            base_instance: 0,
-            pad0: 0,
-            pad1: 0,
-        };
-        set_root_constants(&cmd, &base_rc);
-
-        let clear_premul = packet.clear_color_linear;
-        let layer_vp = (
-            root_vp.0.min(self.layers.0.max(1)),
-            root_vp.1.min(self.layers.1.max(1)),
-        );
-        let (mut lstack, mut cleared, mut cur, mut merged_tex_draws) =
-            (Vec::<(usize, f32)>::new(), false, 0usize, 0usize);
-        let mut bd_cache: Option<BackdropSnapshotState> = None;
-
-        if scissor_rect.is_some() {
-            self.partial_scissor_frames += 1;
-        } else {
-            self.full_render_frames += 1;
-        }
-
-        let bind_root = |cmd: &ID3D12GraphicsCommandList, cl: &mut bool| {
-            bind_render_target(cmd, scene_rtv, root_vp, scene_scissor);
-            if !*cl {
-                *cl = true;
-                if let Some([dx, dy, dw, dh]) = scene_scissor {
-                    let rect = RECT {
-                        left: dx as i32,
-                        top: dy as i32,
-                        right: (dx + dw) as i32,
-                        bottom: (dy + dh) as i32,
-                    };
-                    unsafe {
-                        cmd.ClearRenderTargetView(scene_rtv, &clear_premul, Some(&[rect]));
-                    }
-                } else {
-                    unsafe {
-                        cmd.ClearRenderTargetView(scene_rtv, &clear_premul, None);
+            let bind_root = |cmd: &ID3D12GraphicsCommandList, cl: &mut bool| {
+                bind_render_target(cmd, scene_rtv, root_vp, scene_scissor);
+                if !*cl {
+                    *cl = true;
+                    if let Some([dx, dy, dw, dh]) = scene_scissor {
+                        let rect = RECT {
+                            left: dx as i32,
+                            top: dy as i32,
+                            right: (dx + dw) as i32,
+                            bottom: (dy + dh) as i32,
+                        };
+                        unsafe {
+                            cmd.ClearRenderTargetView(scene_rtv, &clear_premul, Some(&[rect]));
+                        }
+                    } else {
+                        unsafe {
+                            cmd.ClearRenderTargetView(scene_rtv, &clear_premul, None);
+                        }
                     }
                 }
-            }
-        };
+            };
 
-        if scene_needs_draw {
-            while cur < plan_batches.len() {
-                match plan_batches[cur] {
-                    RenderBatch::PushLayer {
-                        opacity, motion_id, ..
-                    } => {
-                        bd_cache = None;
-                        let op = if motion_id != 0 {
-                            (opacity * packet.motion_slot(motion_id).opacity()).clamp(0.0, 1.0)
-                        } else {
-                            opacity
-                        };
-                        if op <= 0.0001 {
-                            let mut depth = 1usize;
-                            cur += 1;
-                            while cur < plan_batches.len() && depth > 0 {
-                                match plan_batches[cur] {
-                                    RenderBatch::PushLayer { .. } => depth += 1,
-                                    RenderBatch::PopLayer => depth -= 1,
-                                    _ => {}
-                                }
+            if scene_needs_draw {
+                while cur < plan_batches.len() {
+                    match plan_batches[cur] {
+                        RenderBatch::PushLayer {
+                            opacity, motion_id, ..
+                        } => {
+                            bd_cache = None;
+                            let op = if motion_id != 0 {
+                                (opacity * packet.motion_slot(motion_id).opacity()).clamp(0.0, 1.0)
+                            } else {
+                                opacity
+                            };
+                            if op <= 0.0001 {
+                                let mut depth = 1usize;
                                 cur += 1;
+                                while cur < plan_batches.len() && depth > 0 {
+                                    match plan_batches[cur] {
+                                        RenderBatch::PushLayer { .. } => depth += 1,
+                                        RenderBatch::PopLayer => depth -= 1,
+                                        _ => {}
+                                    }
+                                    cur += 1;
+                                }
+                                continue;
                             }
-                            continue;
-                        }
-                        let lslot = lstack.len();
-                        let layer = &self.layers.2[lslot];
-                        transition_resource(
-                            &cmd,
-                            &layer.tex.resource,
-                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                            D3D12_RESOURCE_STATE_RENDER_TARGET,
-                        );
-                        let rtv = self.descriptors.rtv_cpu(layer.rtv_slot);
-                        unsafe {
-                            cmd.ClearRenderTargetView(rtv, &[0.0; 4], None);
-                        }
-                        lstack.push((lslot, op));
-                        cur += 1;
-                    }
-                    RenderBatch::PopLayer => {
-                        bd_cache = None;
-                        if let Some((lslot, op)) = lstack.pop() {
+                            let lslot = lstack.len();
                             let layer = &self.layers.2[lslot];
                             transition_resource(
                                 &cmd,
                                 &layer.tex.resource,
-                                D3D12_RESOURCE_STATE_RENDER_TARGET,
                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET,
                             );
-                            let (uv_scale, uv_min, uv_max) =
-                                uv_subregion_params(layer_vp, (self.layers.0, self.layers.1));
-                            let u = BackdropUniform {
-                                rect: [0.0; 4],
-                                radii: [0.0; 4],
-                                texel_offset: [op, 0.0],
-                                uv_scale,
-                                uv_min,
-                                uv_max,
-                                clip_id: 0,
-                                motion_id: 0,
-                                pad0: 0,
-                                pad1: 0,
-                            };
-                            let u_idx = bd_cursor;
-                            bd_cursor += 1;
+                            let rtv = self.descriptors.rtv_cpu(layer.rtv_slot);
                             unsafe {
-                                std::ptr::write(bd_ptr.add(u_idx as usize), u);
+                                cmd.ClearRenderTargetView(rtv, &[0.0; 4], None);
                             }
-                            if let Some(&(parent_slot, _)) = lstack.last() {
-                                let parent_rtv = self
-                                    .descriptors
-                                    .rtv_cpu(self.layers.2[parent_slot].rtv_slot);
-                                bind_render_target(&cmd, parent_rtv, layer_vp, None);
+                            lstack.push((lslot, op));
+                            cur += 1;
+                        }
+                        RenderBatch::PopLayer => {
+                            bd_cache = None;
+                            if let Some((lslot, op)) = lstack.pop() {
+                                let layer = &self.layers.2[lslot];
+                                transition_resource(
+                                    &cmd,
+                                    &layer.tex.resource,
+                                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                );
+                                let (uv_scale, uv_min, uv_max) =
+                                    uv_subregion_params(layer_vp, (self.layers.0, self.layers.1));
+                                let u = BackdropUniform {
+                                    rect: [0.0; 4],
+                                    radii: [0.0; 4],
+                                    texel_offset: [op, 0.0],
+                                    uv_scale,
+                                    uv_min,
+                                    uv_max,
+                                    clip_id: 0,
+                                    motion_id: 0,
+                                    pad0: 0,
+                                    pad1: 0,
+                                };
+                                let u_idx = bd_cursor;
+                                bd_cursor += 1;
+                                unsafe {
+                                    std::ptr::write(bd_ptr.add(u_idx as usize), u);
+                                }
+                                if let Some(&(parent_slot, _)) = lstack.last() {
+                                    let parent_rtv = self
+                                        .descriptors
+                                        .rtv_cpu(self.layers.2[parent_slot].rtv_slot);
+                                    bind_render_target(&cmd, parent_rtv, layer_vp, None);
+                                } else {
+                                    bind_root(&cmd, &mut cleared);
+                                }
+                                let pso = self.ctx.psos.try_get(P_LAYER).expect("layer pso");
+                                unsafe {
+                                    cmd.SetPipelineState(pso);
+                                    cmd.SetGraphicsRoot32BitConstant(0, bd_srv, 6);
+                                    cmd.SetGraphicsRoot32BitConstant(0, layer.srv_slot, 7);
+                                    cmd.SetGraphicsRoot32BitConstant(0, u_idx, 8);
+                                    cmd.DrawInstanced(3, 1, 0, 0);
+                                }
+                            }
+                            cur += 1;
+                        }
+                        RenderBatch::BackdropBlur(idx) => {
+                            if !cleared {
+                                bind_root(&cmd, &mut cleared);
+                            }
+                            if let Some(bd) = packet.backdrop_blurs.get(idx as usize) {
+                                let target_slot = lstack.last().map(|&(i, _)| i);
+                                let dst_vp = if target_slot.is_some() {
+                                    layer_vp
+                                } else {
+                                    root_vp
+                                };
+                                self.record_backdrop(
+                                    slot,
+                                    &cmd,
+                                    &scene_res,
+                                    scene_rtv,
+                                    scene_cap,
+                                    root_vp,
+                                    target_slot,
+                                    lstack.len(),
+                                    dst_vp,
+                                    scene_scissor,
+                                    &plan_batches,
+                                    cur,
+                                    clear_bits,
+                                    bd,
+                                    packet,
+                                    bd_srv,
+                                    bd_ptr,
+                                    &mut bd_cursor,
+                                    &mut bd_cache,
+                                )?;
+                            }
+                            cur += 1;
+                        }
+                        first => {
+                            bd_cache = None;
+                            if let Some(&(lslot, _)) = lstack.last() {
+                                let rtv = self.descriptors.rtv_cpu(self.layers.2[lslot].rtv_slot);
+                                bind_render_target(&cmd, rtv, layer_vp, None);
                             } else {
                                 bind_root(&cmd, &mut cleared);
                             }
-                            let pso = self.ctx.psos.try_get(P_LAYER).expect("layer pso");
-                            unsafe {
-                                cmd.SetPipelineState(pso);
-                                cmd.SetGraphicsRoot32BitConstant(0, bd_srv, 6);
-                                cmd.SetGraphicsRoot32BitConstant(0, layer.srv_slot, 7);
-                                cmd.SetGraphicsRoot32BitConstant(0, u_idx, 8);
-                                cmd.DrawInstanced(3, 1, 0, 0);
-                            }
-                        }
-                        cur += 1;
-                    }
-                    RenderBatch::BackdropBlur(idx) => {
-                        if !cleared {
-                            bind_root(&cmd, &mut cleared);
-                        }
-                        if let Some(bd) = packet.backdrop_blurs.get(idx as usize) {
-                            let target_slot = lstack.last().map(|&(i, _)| i);
-                            let dst_vp = if target_slot.is_some() {
-                                layer_vp
-                            } else {
-                                root_vp
-                            };
-                            self.record_backdrop(
-                                &cmd,
-                                &scene_res,
-                                scene_rtv,
-                                scene_cap,
-                                root_vp,
-                                target_slot,
-                                lstack.len(),
-                                dst_vp,
-                                scene_scissor,
-                                bd,
-                                packet,
-                                bd_srv,
-                                bd_ptr,
-                                &mut bd_cursor,
-                                &mut bd_cache,
-                            );
-                        }
-                        cur += 1;
-                    }
-                    first => {
-                        bd_cache = None;
-                        if let Some(&(lslot, _)) = lstack.last() {
-                            let rtv = self.descriptors.rtv_cpu(self.layers.2[lslot].rtv_slot);
-                            bind_render_target(&cmd, rtv, layer_vp, None);
-                        } else {
-                            bind_root(&cmd, &mut cleared);
-                        }
-                        let mut next = Some(first);
-                        while let Some(draw) = next.and_then(as_draw_batch) {
-                            match draw {
-                                DrawBatch::TexQuads {
-                                    start,
-                                    mut count,
-                                    source,
-                                } => {
-                                    let t_srv = self.resolve_tex_srv(source);
-                                    cur += 1;
-                                    while let Some(DrawBatch::TexQuads {
-                                        start: nstart,
-                                        count: ncount,
-                                        source: nsrc,
-                                    }) =
-                                        plan_batches.get(cur).copied().and_then(as_draw_batch)
-                                    {
-                                        if nstart == start + count
-                                            && t_srv.is_some()
-                                            && self.resolve_tex_srv(nsrc) == t_srv
+                            let mut next = Some(first);
+                            while let Some(draw) = next.and_then(as_draw_batch) {
+                                match draw {
+                                    DrawBatch::TexQuads {
+                                        start,
+                                        mut count,
+                                        source,
+                                    } => {
+                                        let t_srv = self.resolve_tex_srv(source);
+                                        cur += 1;
+                                        while let Some(DrawBatch::TexQuads {
+                                            start: nstart,
+                                            count: ncount,
+                                            source: nsrc,
+                                        }) =
+                                            plan_batches.get(cur).copied().and_then(as_draw_batch)
                                         {
-                                            count += ncount;
-                                            merged_tex_draws += 1;
-                                            cur += 1;
-                                        } else {
-                                            break;
+                                            if nstart == start + count
+                                                && t_srv.is_some()
+                                                && self.resolve_tex_srv(nsrc) == t_srv
+                                            {
+                                                count += ncount;
+                                                merged_tex_draws += 1;
+                                                cur += 1;
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        if let Some(srv) = t_srv {
+                                            self.record_tex_quads(&cmd, start, count, srv);
                                         }
                                     }
-                                    if let Some(srv) = t_srv {
-                                        self.record_tex_quads(&cmd, start, count, srv);
+                                    DrawBatch::NonTex(non_tex) => {
+                                        self.record_non_tex_batch(&cmd, non_tex);
+                                        cur += 1;
                                     }
                                 }
-                                DrawBatch::NonTex(non_tex) => {
-                                    self.record_non_tex_batch(&cmd, non_tex);
-                                    cur += 1;
-                                }
+                                next = plan_batches.get(cur).copied();
                             }
-                            next = plan_batches.get(cur).copied();
                         }
                     }
                 }
-            }
-            while let Some((lslot, op)) = lstack.pop() {
-                let layer = &self.layers.2[lslot];
-                transition_resource(
-                    &cmd,
-                    &layer.tex.resource,
-                    D3D12_RESOURCE_STATE_RENDER_TARGET,
-                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                );
-                let (uv_scale, uv_min, uv_max) =
-                    uv_subregion_params(layer_vp, (self.layers.0, self.layers.1));
-                let u = BackdropUniform {
-                    rect: [0.0; 4],
-                    radii: [0.0; 4],
-                    texel_offset: [op, 0.0],
-                    uv_scale,
-                    uv_min,
-                    uv_max,
-                    clip_id: 0,
-                    motion_id: 0,
-                    pad0: 0,
-                    pad1: 0,
-                };
-                let u_idx = bd_cursor;
-                bd_cursor += 1;
-                unsafe {
-                    std::ptr::write(bd_ptr.add(u_idx as usize), u);
+                while let Some((lslot, op)) = lstack.pop() {
+                    let layer = &self.layers.2[lslot];
+                    transition_resource(
+                        &cmd,
+                        &layer.tex.resource,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    );
+                    let (uv_scale, uv_min, uv_max) =
+                        uv_subregion_params(layer_vp, (self.layers.0, self.layers.1));
+                    let u = BackdropUniform {
+                        rect: [0.0; 4],
+                        radii: [0.0; 4],
+                        texel_offset: [op, 0.0],
+                        uv_scale,
+                        uv_min,
+                        uv_max,
+                        clip_id: 0,
+                        motion_id: 0,
+                        pad0: 0,
+                        pad1: 0,
+                    };
+                    let u_idx = bd_cursor;
+                    bd_cursor += 1;
+                    unsafe {
+                        std::ptr::write(bd_ptr.add(u_idx as usize), u);
+                    }
+                    if let Some(&(parent_slot, _)) = lstack.last() {
+                        let parent_rtv = self
+                            .descriptors
+                            .rtv_cpu(self.layers.2[parent_slot].rtv_slot);
+                        bind_render_target(&cmd, parent_rtv, layer_vp, None);
+                    } else {
+                        bind_root(&cmd, &mut cleared);
+                    }
+                    let pso = self.ctx.psos.try_get(P_LAYER).expect("layer pso");
+                    unsafe {
+                        cmd.SetPipelineState(pso);
+                        cmd.SetGraphicsRoot32BitConstant(0, bd_srv, 6);
+                        cmd.SetGraphicsRoot32BitConstant(0, layer.srv_slot, 7);
+                        cmd.SetGraphicsRoot32BitConstant(0, u_idx, 8);
+                        cmd.DrawInstanced(3, 1, 0, 0);
+                    }
                 }
-                if let Some(&(parent_slot, _)) = lstack.last() {
-                    let parent_rtv = self
-                        .descriptors
-                        .rtv_cpu(self.layers.2[parent_slot].rtv_slot);
-                    bind_render_target(&cmd, parent_rtv, layer_vp, None);
-                } else {
+                if !cleared {
                     bind_root(&cmd, &mut cleared);
                 }
-                let pso = self.ctx.psos.try_get(P_LAYER).expect("layer pso");
-                unsafe {
-                    cmd.SetPipelineState(pso);
-                    cmd.SetGraphicsRoot32BitConstant(0, bd_srv, 6);
-                    cmd.SetGraphicsRoot32BitConstant(0, layer.srv_slot, 7);
-                    cmd.SetGraphicsRoot32BitConstant(0, u_idx, 8);
-                    cmd.DrawInstanced(3, 1, 0, 0);
-                }
             }
-            if !cleared {
-                bind_root(&cmd, &mut cleared);
-            }
-        }
 
-        if use_resolve {
-            if scene_needs_draw {
+            if use_resolve {
+                if scene_needs_draw {
+                    transition_resource(
+                        &cmd,
+                        &scene_res,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    );
+                }
                 transition_resource(
                     &cmd,
-                    &scene_res,
+                    &target_res,
+                    D3D12_RESOURCE_STATE_PRESENT,
                     D3D12_RESOURCE_STATE_RENDER_TARGET,
-                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                );
+                bind_render_target(&cmd, target_rtv, root_vp, scissor_rect);
+                let pso = self
+                    .ctx
+                    .psos
+                    .try_get(P_SRGB_PREMUL_RESOLVE)
+                    .expect("srgb premul resolve pso");
+                unsafe {
+                    cmd.SetPipelineState(pso);
+                    cmd.SetGraphicsRoot32BitConstant(0, resolve_srv, 7);
+                    cmd.DrawInstanced(3, 1, 0, 0);
+                }
+                transition_resource(
+                    &cmd,
+                    &target_res,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                );
+            } else if is_swapchain {
+                transition_resource(
+                    &cmd,
+                    &target_res,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_PRESENT,
                 );
             }
-            transition_resource(
-                &cmd,
-                &target_res,
-                D3D12_RESOURCE_STATE_PRESENT,
-                D3D12_RESOURCE_STATE_RENDER_TARGET,
-            );
-            bind_render_target(&cmd, target_rtv, root_vp, scissor_rect);
-            let pso = self
-                .ctx
-                .psos
-                .try_get(P_SRGB_PREMUL_RESOLVE)
-                .expect("srgb premul resolve pso");
-            unsafe {
-                cmd.SetPipelineState(pso);
-                cmd.SetGraphicsRoot32BitConstant(0, resolve_srv, 7);
-                cmd.DrawInstanced(3, 1, 0, 0);
-            }
-            transition_resource(
-                &cmd,
-                &target_res,
-                D3D12_RESOURCE_STATE_RENDER_TARGET,
-                D3D12_RESOURCE_STATE_PRESENT,
-            );
-        } else if is_swapchain {
-            transition_resource(
-                &cmd,
-                &target_res,
-                D3D12_RESOURCE_STATE_RENDER_TARGET,
-                D3D12_RESOURCE_STATE_PRESENT,
-            );
-        }
+            Ok(merged_tex_draws)
+        })();
+        self.plan.batches = plan_batches;
+        let merged_tex_draws = draw_res?;
 
         if let Err(e) = self.ring.end_and_submit(&self.ctx.queue) {
             evict_on_removed(
@@ -2470,8 +2859,44 @@ impl D3d12Renderer {
         Ok(())
     }
 
+    fn reuse_or_create_bd_cache_tex(
+        &mut self,
+        slot: usize,
+        prev: Option<CachedBackdropTex>,
+        cap: (u32, u32),
+    ) -> Result<(TrackedResource, u32), RenderError> {
+        let pending_fence = self.ring.pending_submit_fence();
+        let completed_fence = self.ring.completed_fence();
+        if let Some(old) = prev {
+            if old.cap == cap {
+                return Ok((old.tex, old.srv_slot));
+            }
+            self.ring.slots[slot].retired.push(old.tex);
+            self.descriptors
+                .defer_free_persistent_srv(old.srv_slot, pending_fence);
+        }
+        let tex = create_committed_texture2d(
+            &self.ctx.device,
+            &self.tracker,
+            cap,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            None,
+        )?;
+        let srv_slot = self.descriptors.alloc_persistent_srv(completed_fence)?;
+        self.descriptors.write_tex2d_srv(
+            &self.ctx.device,
+            srv_slot,
+            &tex.resource,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        );
+        Ok((tex, srv_slot))
+    }
+
     fn record_backdrop(
         &mut self,
+        slot: usize,
         cmd: &ID3D12GraphicsCommandList,
         root_res: &ID3D12Resource,
         root_rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -2481,23 +2906,21 @@ impl D3d12Renderer {
         target_depth: usize,
         dst_vp: (u32, u32),
         dst_scissor: Option<[u32; 4]>,
+        plan_batches: &[RenderBatch],
+        cur: usize,
+        clear_bits: [u32; 4],
         bd: &BackdropBlurItem,
         packet: &FramePacket<'_>,
         bd_srv: u32,
         bd_ptr: *mut BackdropUniform,
         bd_cursor: &mut u32,
         cache: &mut Option<BackdropSnapshotState>,
-    ) {
+    ) -> Result<(), RenderError> {
         if !backdrop_is_visible(bd, packet) {
-            return;
+            return Ok(());
         }
-        let blur_pad = (bd.blur_px * 2.5).ceil().max(16.0);
-        if let Some(sr) = dst_scissor {
-            let world_rect = backdrop_world_rect(bd, packet);
-            if !rect_u32_overlaps_f32_padded(sr, world_rect, blur_pad) {
-                return;
-            }
-        }
+        let blur_px = nn_f32(bd.blur_px);
+        let blur_pad = (blur_px * 2.5).ceil().max(16.0);
         let (c0, at_w, at_h) = {
             let b = self.backdrop.as_ref().expect("backdrop target");
             ((b.cap.0.max(1), b.cap.1.max(1)), root_cap.0, root_cap.1)
@@ -2510,117 +2933,293 @@ impl D3d12Renderer {
         );
         let a1 = ((a0.0 / 2).max(1).min(c1.0), (a0.1 / 2).max(1).min(c1.1));
         let a2 = ((a0.0 / 4).max(1).min(c2.0), (a0.1 / 4).max(1).min(c2.1));
-        let can_reuse_snap = bd.motion_id == 0
-            && cache.as_ref().is_some_and(|st| {
-                st.target_depth == target_depth
-                    && st.active_vp == a0
-                    && !st
-                        .composited_rects
-                        .iter()
-                        .any(|&prev| rects_overlap_padded(prev, bd.rect, blur_pad))
-            });
-        let can_reuse_blur = can_reuse_snap
-            && cache.as_ref().is_some_and(|st| {
-                st.blur_px.is_some_and(|prev_blur| {
-                    (prev_blur - bd.blur_px).abs() <= 1e-3
-                        && (prev_blur > 5.0) == (bd.blur_px > 5.0)
-                })
-            });
-        if !can_reuse_snap {
-            let snap_res = &self.backdrop.as_ref().expect("backdrop").targets[0]
-                .tex
-                .resource;
-            transition_resource(
-                cmd,
-                root_res,
-                D3D12_RESOURCE_STATE_RENDER_TARGET,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            );
-            transition_resource(
-                cmd,
-                snap_res,
-                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            );
-            copy_texture_subrect(cmd, snap_res, 0, 0, root_res, a0.0, a0.1);
-            transition_resource(
-                cmd,
-                snap_res,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            );
-            transition_resource(
-                cmd,
-                root_res,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_RENDER_TARGET,
-            );
-            self.backdrop_copy_count += 1;
-        }
-        let off = (bd.blur_px * 0.28).clamp(0.6, 3.5);
-        let use_quarter = bd.blur_px > 5.0;
-        if !can_reuse_blur {
-            let mut run_k = |src_idx: usize,
-                             dst_idx: usize,
-                             src_active: (u32, u32),
-                             src_cap: (u32, u32),
-                             dst_active: (u32, u32)| {
-                let (uv_scale, uv_min, uv_max) = uv_subregion_params(src_active, src_cap);
-                let u = BackdropUniform {
-                    rect: [0.0; 4],
-                    radii: [0.0; 4],
-                    texel_offset: [off / src_cap.0 as f32, off / src_cap.1 as f32],
-                    uv_scale,
-                    uv_min,
-                    uv_max,
-                    clip_id: 0,
-                    motion_id: 0,
-                    pad0: 0,
-                    pad1: 0,
-                };
-                let u_idx = *bd_cursor;
-                *bd_cursor += 1;
-                unsafe {
-                    std::ptr::write(bd_ptr.add(u_idx as usize), u);
-                }
-                let bd_t = self.backdrop.as_ref().expect("backdrop");
-                let src_srv = bd_t.targets[src_idx].srv_slot;
-                let dst_tex = &bd_t.targets[dst_idx];
-                let dst_rtv = self.descriptors.rtv_cpu(dst_tex.rtv_slot);
-                transition_resource(
-                    cmd,
-                    &dst_tex.tex.resource,
-                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                    D3D12_RESOURCE_STATE_RENDER_TARGET,
-                );
-                bind_render_target(cmd, dst_rtv, dst_active, None);
-                let pso = self.ctx.psos.try_get(P_KAWASE_DOWN).expect("kawase pso");
-                unsafe {
-                    cmd.SetPipelineState(pso);
-                    cmd.SetGraphicsRoot32BitConstant(0, bd_srv, 6);
-                    cmd.SetGraphicsRoot32BitConstant(0, src_srv, 7);
-                    cmd.SetGraphicsRoot32BitConstant(0, u_idx, 8);
-                    cmd.DrawInstanced(3, 1, 0, 0);
-                }
-                transition_resource(
-                    cmd,
-                    &dst_tex.tex.resource,
-                    D3D12_RESOURCE_STATE_RENDER_TARGET,
-                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                );
-                self.kawase_pass_count += 1;
-            };
-            run_k(0, 1, a0, c0, a1);
-            if use_quarter {
-                run_k(1, 2, a1, c1, a2);
-            }
-        }
+        let bd_world = backdrop_world_rect(bd, packet);
+        let Some(mut copy_rect) = backdrop_pyramid_rects(bd_world, blur_pad, dst_scissor, a0)
+        else {
+            return Ok(());
+        };
+        let use_quarter = blur_px > 5.0;
+        let mut k1_scissor = scale_scissor_down2(copy_rect, a1);
+        let mut k2_scissor = scale_scissor_down2(k1_scissor, a2);
         let (final_idx, f_active, f_cap) = if use_quarter {
             (2usize, a2, c2)
         } else {
             (1usize, a1, c1)
         };
-        let (uv_scale, uv_min, uv_max) = uv_subregion_params(f_active, f_cap);
+        let mut f_sub = if use_quarter { k2_scissor } else { k1_scissor };
+        let bd_hash = if dst_scissor.is_none() && target_depth == 0 && bd.motion_id == 0 {
+            compute_backdrop_region_hash(
+                plan_batches,
+                &self.plan.quads,
+                &self.plan.tex_quads,
+                packet,
+                cur,
+                copy_rect,
+                root_vp,
+                clear_bits,
+                blur_px,
+                self.aux_alloc_gen,
+                self.atlas_seq,
+                &self.image_keys,
+            )
+        } else {
+            None
+        };
+        let hit_slot = bd_hash.and_then(|key| {
+            self.bd_blur_cache.iter().position(|c| {
+                c.key == key && c.cap == f_cap && c.active == f_active && c.sub == f_sub
+            })
+        });
+        let src_srv = if let Some(hslot) = hit_slot {
+            *cache = None;
+            #[cfg(test)]
+            {
+                self.bd_blur_cache_hits += 1;
+            }
+            self.bd_blur_cache[hslot].srv_slot
+        } else {
+            let can_reuse_snap = bd.motion_id == 0
+                && cache.as_ref().is_some_and(|st| {
+                    st.target_depth == target_depth
+                        && st.active_vp == a0
+                        && rect_u32_covers(st.copy_rect, copy_rect)
+                        && !st
+                            .composited_rects
+                            .iter()
+                            .any(|&prev| rects_overlap_padded(prev, bd.rect, blur_pad))
+                });
+            let can_reuse_blur = can_reuse_snap
+                && cache.as_ref().is_some_and(|st| {
+                    st.blur_px.is_some_and(|prev_blur| {
+                        (prev_blur - blur_px).abs() <= 1e-3 && (prev_blur > 5.0) == use_quarter
+                    })
+                });
+            if !can_reuse_snap {
+                if bd.motion_id == 0 && bd_hash.is_none() {
+                    let mut seen: SmallVec<[[f32; 4]; 8]> = SmallVec::new();
+                    seen.push(bd.rect);
+                    for next_b in &plan_batches[cur + 1..] {
+                        let RenderBatch::BackdropBlur(nidx) = *next_b else {
+                            break;
+                        };
+                        let Some(nbd) = packet.backdrop_blurs.get(nidx as usize) else {
+                            break;
+                        };
+                        if !backdrop_is_visible(nbd, packet) {
+                            continue;
+                        }
+                        let nblur_px = nn_f32(nbd.blur_px);
+                        let nblur_pad = (nblur_px * 2.5).ceil().max(16.0);
+                        if nbd.motion_id != 0
+                            || (blur_px - nblur_px).abs() > 1e-3
+                            || use_quarter != (nblur_px > 5.0)
+                            || seen
+                                .iter()
+                                .any(|&prev| rects_overlap_padded(prev, nbd.rect, nblur_pad))
+                        {
+                            break;
+                        }
+                        if let Some(ncopy) =
+                            backdrop_pyramid_rects(nbd.rect, nblur_pad, dst_scissor, a0)
+                        {
+                            copy_rect = union_u32_rect(copy_rect, ncopy);
+                            seen.push(nbd.rect);
+                        }
+                    }
+                    k1_scissor = scale_scissor_down2(copy_rect, a1);
+                    k2_scissor = scale_scissor_down2(k1_scissor, a2);
+                    f_sub = if use_quarter { k2_scissor } else { k1_scissor };
+                }
+                let snap_res = &self.backdrop.as_ref().expect("backdrop").targets[0]
+                    .tex
+                    .resource;
+                transition_resources(
+                    cmd,
+                    &[
+                        (
+                            root_res,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        ),
+                        (
+                            snap_res,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        ),
+                    ],
+                );
+                copy_texture_region(
+                    cmd,
+                    snap_res,
+                    copy_rect[0],
+                    copy_rect[1],
+                    root_res,
+                    copy_rect[0],
+                    copy_rect[1],
+                    copy_rect[2],
+                    copy_rect[3],
+                );
+                transition_resources(
+                    cmd,
+                    &[
+                        (
+                            snap_res,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        ),
+                        (
+                            root_res,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        ),
+                    ],
+                );
+                self.backdrop_copy_count += 1;
+            }
+            let off = (blur_px * 0.28).clamp(0.6, 3.5);
+            if !can_reuse_blur {
+                let mut run_k = |src_idx: usize,
+                                 dst_idx: usize,
+                                 src_active: (u32, u32),
+                                 src_cap: (u32, u32),
+                                 dst_active: (u32, u32),
+                                 src_sub: [u32; 4],
+                                 k_scissor: [u32; 4]| {
+                    let (uv_scale, uv_min, uv_max) =
+                        subrect_uv_params(src_active, src_cap, src_sub);
+                    let u = BackdropUniform {
+                        rect: [0.0; 4],
+                        radii: [0.0; 4],
+                        texel_offset: [off / src_cap.0 as f32, off / src_cap.1 as f32],
+                        uv_scale,
+                        uv_min,
+                        uv_max,
+                        clip_id: 0,
+                        motion_id: 0,
+                        pad0: 0,
+                        pad1: 0,
+                    };
+                    let u_idx = *bd_cursor;
+                    *bd_cursor += 1;
+                    unsafe {
+                        std::ptr::write(bd_ptr.add(u_idx as usize), u);
+                    }
+                    let bd_t = self.backdrop.as_ref().expect("backdrop");
+                    let src_srv = bd_t.targets[src_idx].srv_slot;
+                    let dst_tex = &bd_t.targets[dst_idx];
+                    let dst_rtv = self.descriptors.rtv_cpu(dst_tex.rtv_slot);
+                    transition_resource(
+                        cmd,
+                        &dst_tex.tex.resource,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    );
+                    bind_render_target(cmd, dst_rtv, dst_active, Some(k_scissor));
+                    let pso = self.ctx.psos.try_get(P_KAWASE_DOWN).expect("kawase pso");
+                    unsafe {
+                        cmd.SetPipelineState(pso);
+                        cmd.SetGraphicsRoot32BitConstant(0, bd_srv, 6);
+                        cmd.SetGraphicsRoot32BitConstant(0, src_srv, 7);
+                        cmd.SetGraphicsRoot32BitConstant(0, u_idx, 8);
+                        cmd.DrawInstanced(3, 1, 0, 0);
+                    }
+                    transition_resource(
+                        cmd,
+                        &dst_tex.tex.resource,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    );
+                    self.kawase_pass_count += 1;
+                };
+                run_k(0, 1, a0, c0, a1, copy_rect, k1_scissor);
+                if use_quarter {
+                    run_k(1, 2, a1, c1, a2, k1_scissor, k2_scissor);
+                }
+            }
+            if let Some(key) = bd_hash {
+                let prev = if self.bd_blur_cache.len() >= BD_BLUR_CACHE_MAX {
+                    Some(self.bd_blur_cache.remove(0))
+                } else {
+                    None
+                };
+                let (cache_tex, cache_srv) =
+                    self.reuse_or_create_bd_cache_tex(slot, prev, f_cap)?;
+                let src_res = &self.backdrop.as_ref().expect("backdrop").targets[final_idx]
+                    .tex
+                    .resource;
+                transition_resources(
+                    cmd,
+                    &[
+                        (
+                            src_res,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        ),
+                        (
+                            &cache_tex.resource,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        ),
+                    ],
+                );
+                copy_texture_region(
+                    cmd,
+                    &cache_tex.resource,
+                    f_sub[0],
+                    f_sub[1],
+                    src_res,
+                    f_sub[0],
+                    f_sub[1],
+                    f_sub[2],
+                    f_sub[3],
+                );
+                transition_resources(
+                    cmd,
+                    &[
+                        (
+                            src_res,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        ),
+                        (
+                            &cache_tex.resource,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        ),
+                    ],
+                );
+                self.bd_blur_cache.push(CachedBackdropTex {
+                    tex: cache_tex,
+                    srv_slot: cache_srv,
+                    cap: f_cap,
+                    active: f_active,
+                    sub: f_sub,
+                    key,
+                });
+            }
+            if bd.motion_id != 0 {
+                *cache = None;
+            } else if can_reuse_snap {
+                let st = cache.as_mut().expect("cached backdrop snapshot");
+                if !can_reuse_blur {
+                    st.copy_rect = copy_rect;
+                    st.blur_px = Some(blur_px);
+                }
+                st.composited_rects.push(bd.rect);
+            } else {
+                let mut rects = SmallVec::new();
+                rects.push(bd.rect);
+                *cache = Some(BackdropSnapshotState {
+                    target_depth,
+                    active_vp: a0,
+                    copy_rect,
+                    blur_px: Some(blur_px),
+                    composited_rects: rects,
+                });
+            }
+            self.backdrop.as_ref().expect("backdrop").targets[final_idx].srv_slot
+        };
+        let (uv_scale, uv_min, uv_max) = subrect_uv_params(f_active, f_cap, f_sub);
         let u = BackdropUniform {
             rect: bd.rect,
             radii: bd.radii,
@@ -2641,7 +3240,6 @@ impl D3d12Renderer {
         let dst_rtv = target_slot.map_or(root_rtv, |i| {
             self.descriptors.rtv_cpu(self.layers.2[i].rtv_slot)
         });
-        let src_srv = self.backdrop.as_ref().expect("backdrop").targets[final_idx].srv_slot;
         bind_render_target(cmd, dst_rtv, dst_vp, dst_scissor);
         let pso = self.ctx.psos.try_get(P_BD_COMP).expect("bd_comp pso");
         unsafe {
@@ -2651,22 +3249,7 @@ impl D3d12Renderer {
             cmd.SetGraphicsRoot32BitConstant(0, u_idx, 8);
             cmd.DrawInstanced(6, 1, 0, 0);
         }
-        if bd.motion_id != 0 {
-            *cache = None;
-        } else if can_reuse_snap {
-            let st = cache.as_mut().expect("cached backdrop snapshot");
-            st.blur_px = Some(bd.blur_px);
-            st.composited_rects.push(bd.rect);
-        } else {
-            let mut rects = SmallVec::new();
-            rects.push(bd.rect);
-            *cache = Some(BackdropSnapshotState {
-                target_depth,
-                active_vp: a0,
-                blur_px: Some(bd.blur_px),
-                composited_rects: rects,
-            });
-        }
+        Ok(())
     }
 
     fn record_tex_quads(

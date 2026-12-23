@@ -35,7 +35,8 @@ TexVsOut vs_tex(uint vi : SV_VertexID, uint sv_ii : SV_InstanceID) {
     float2 world = (q.info.z != 2u && is_pure_translate)
         ? snapped_world
         : apply_motion(local_abs, q.info.y);
-    float3 fg_lin = q.color.rgb / max(q.color.a, 1e-5);
+    float4 col = (q.info.z != 1u && m.params.y > 0.5) ? m.color_override : q.color;
+    float3 fg_lin = col.rgb / max(col.a, 1e-5);
     float fg_t = sqrt(saturate(dot(fg_lin, float3(0.2126, 0.7152, 0.0722))));
     TexVsOut res;
     res.clip_pos = to_ndc(world);
@@ -66,7 +67,7 @@ float4 fs_tex(TexVsOut input) : SV_Target0 {
         cov *= saturate(0.5 - sd_rounded_rect(input.local_pos, q.rect.zw * 0.5, q.radii));
     }
     float op = m.params.x;
-    float4 col = (q.info.z == 2u && m.params.y > 0.5) ? m.color_override : q.color;
+    float4 col = (q.info.z != 1u && m.params.y > 0.5) ? m.color_override : q.color;
     if (q.info.z == 0u) {
         float raw = s.r;
         if (raw <= 0.0001) {

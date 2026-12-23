@@ -1,4 +1,9 @@
-use crate::{error::RenderError, packet::RenderDamage};
+use std::sync::{Arc, Weak};
+
+use crate::{
+    error::RenderError,
+    packet::{ChartDrawItem, GpuChartGlow, RenderDamage, TessellatedChart},
+};
 
 #[cfg(any(test, target_os = "windows"))]
 pub(crate) const SURFACE_CAPACITY_QUANTUM: u32 = 512;
@@ -139,6 +144,145 @@ pub(crate) fn expand_u32_rect_for_f32(
 
 pub(crate) fn rect_u32_overlaps_f32_padded(a: [u32; 4], b: [f32; 4], pad: f32) -> bool {
     rects_overlap_padded([a[0] as f32, a[1] as f32, a[2] as f32, a[3] as f32], b, pad)
+}
+
+pub(crate) fn rect_u32_covers(outer: [u32; 4], inner: [u32; 4]) -> bool {
+    outer[0] <= inner[0]
+        && outer[1] <= inner[1]
+        && outer[0].saturating_add(outer[2]) >= inner[0].saturating_add(inner[2])
+        && outer[1].saturating_add(outer[3]) >= inner[1].saturating_add(inner[3])
+}
+
+pub(crate) fn backdrop_pyramid_rects(
+    bd_world: [f32; 4],
+    blur_pad: f32,
+    scissor_rect: Option<[u32; 4]>,
+    a0: (u32, u32),
+) -> Option<[u32; 4]> {
+    if a0.0 == 0 || a0.1 == 0 || !bd_world.iter().all(|v| v.is_finite()) || !blur_pad.is_finite() {
+        return None;
+    }
+    let (mut lim_x0, mut lim_y0, mut lim_x1, mut lim_y1) = (0u32, 0u32, a0.0, a0.1);
+    if let Some([sx, sy, sw, sh]) = scissor_rect {
+        lim_x0 = lim_x0.max(sx).min(a0.0);
+        lim_y0 = lim_y0.max(sy).min(a0.1);
+        lim_x1 = lim_x1.min(sx.saturating_add(sw)).max(lim_x0);
+        lim_y1 = lim_y1.min(sy.saturating_add(sh)).max(lim_y0);
+    }
+    let rx0 = ((bd_world[0] - 2.0).floor().max(0.0) as u32).clamp(lim_x0, lim_x1);
+    let ry0 = ((bd_world[1] - 2.0).floor().max(0.0) as u32).clamp(lim_y0, lim_y1);
+    let rx1 = ((bd_world[0] + bd_world[2] + 2.0).ceil().max(0.0) as u32).clamp(lim_x0, lim_x1);
+    let ry1 = ((bd_world[1] + bd_world[3] + 2.0).ceil().max(0.0) as u32).clamp(lim_y0, lim_y1);
+    if rx1 <= rx0 || ry1 <= ry0 {
+        return None;
+    }
+    let pad = blur_pad.max(0.0).ceil().min(a0.0.max(a0.1) as f32) as u32 + 8;
+    let cx0 = rx0.saturating_sub(pad).max(lim_x0);
+    let cy0 = ry0.saturating_sub(pad).max(lim_y0);
+    let cx1 = rx1.saturating_add(pad).min(lim_x1);
+    let cy1 = ry1.saturating_add(pad).min(lim_y1);
+    Some([cx0, cy0, cx1 - cx0, cy1 - cy0])
+}
+
+pub(crate) fn subrect_uv_params(
+    active: (u32, u32),
+    cap: (u32, u32),
+    sub: [u32; 4],
+) -> ([f32; 2], [f32; 2], [f32; 2]) {
+    let (uv_scale, _, _) = uv_subregion_params(active, cap);
+    let cw = cap.0.max(1) as f32;
+    let ch = cap.1.max(1) as f32;
+    let x0 = sub[0] as f32 + 0.5;
+    let y0 = sub[1] as f32 + 0.5;
+    let x1 = (sub[0].saturating_add(sub[2]) as f32 - 0.5).max(x0);
+    let y1 = (sub[1].saturating_add(sub[3]) as f32 - 0.5).max(y0);
+    (uv_scale, [x0 / cw, y0 / ch], [x1 / cw, y1 / ch])
+}
+
+pub(crate) fn scale_scissor_down2(rect: [u32; 4], dst_active: (u32, u32)) -> [u32; 4] {
+    let dw = dst_active.0.max(1);
+    let dh = dst_active.1.max(1);
+    let x0 = (rect[0] / 2).min(dw - 1);
+    let y0 = (rect[1] / 2).min(dh - 1);
+    let x1 = rect[0]
+        .saturating_add(rect[2])
+        .div_ceil(2)
+        .clamp(x0 + 1, dw);
+    let y1 = rect[1]
+        .saturating_add(rect[3])
+        .div_ceil(2)
+        .clamp(y0 + 1, dh);
+    [x0, y0, x1 - x0, y1 - y0]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChartUploadDelta {
+    pub geom_dirty: bool,
+    pub meta_dirty: bool,
+    pub glows_dirty: bool,
+}
+
+impl ChartUploadDelta {
+    pub(crate) const fn any(self) -> bool {
+        self.geom_dirty || self.meta_dirty || self.glows_dirty
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ChartUploadState {
+    initialized: bool,
+    tess: Vec<Weak<TessellatedChart>>,
+    metas: Vec<(u32, u32)>,
+    glows: Vec<GpuChartGlow>,
+}
+
+impl ChartUploadState {
+    pub(crate) fn check(
+        &self,
+        charts: &[ChartDrawItem],
+        chart_glows: &[GpuChartGlow],
+    ) -> ChartUploadDelta {
+        if !self.initialized {
+            return ChartUploadDelta {
+                geom_dirty: true,
+                meta_dirty: true,
+                glows_dirty: true,
+            };
+        }
+        let geom_same = self.tess.len() == charts.len()
+            && self.tess.iter().zip(charts).all(|(w, ch)| {
+                w.strong_count() > 0 && std::ptr::eq(w.as_ptr(), Arc::as_ptr(&ch.tess))
+            });
+        let meta_same = self.metas.len() == charts.len()
+            && self
+                .metas
+                .iter()
+                .zip(charts)
+                .all(|(&(cid, mid), ch)| cid == ch.clip_id && mid == ch.motion_id);
+        let glows_same = bytemuck::cast_slice::<GpuChartGlow, u8>(&self.glows)
+            == bytemuck::cast_slice::<GpuChartGlow, u8>(chart_glows);
+        ChartUploadDelta {
+            geom_dirty: !geom_same,
+            meta_dirty: !meta_same,
+            glows_dirty: !glows_same,
+        }
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.initialized = false;
+    }
+
+    pub(crate) fn record(&mut self, charts: &[ChartDrawItem], chart_glows: &[GpuChartGlow]) {
+        self.tess.clear();
+        self.tess
+            .extend(charts.iter().map(|ch| Arc::downgrade(&ch.tess)));
+        self.metas.clear();
+        self.metas
+            .extend(charts.iter().map(|ch| (ch.clip_id, ch.motion_id)));
+        self.glows.clear();
+        self.glows.extend_from_slice(chart_glows);
+        self.initialized = true;
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
