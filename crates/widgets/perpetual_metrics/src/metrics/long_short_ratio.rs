@@ -26,8 +26,31 @@ pub fn build_equilibrium_split_mesh(
     up_color: Color,
     down_color: Color,
 ) -> ColoredMesh {
+    let mut vertices = Vec::with_capacity(points.len() * 4);
+    let mut indices = Vec::with_capacity(points.len() * 6);
+    build_equilibrium_split_mesh_into(
+        points,
+        eq_y,
+        up_color,
+        down_color,
+        &mut vertices,
+        &mut indices,
+    );
+    ColoredMesh { vertices, indices }
+}
+
+pub fn build_equilibrium_split_mesh_into(
+    points: &[LogicalPoint],
+    eq_y: f32,
+    up_color: Color,
+    down_color: Color,
+    vertices: &mut Vec<ColoredVertex>,
+    indices: &mut Vec<u32>,
+) {
+    vertices.clear();
+    indices.clear();
     if points.len() < 2 || !eq_y.is_finite() {
-        return ColoredMesh::default();
+        return;
     }
 
     let up_curve = up_color.with_opacity(0.22);
@@ -35,8 +58,8 @@ pub fn build_equilibrium_split_mesh(
     let dn_curve = down_color.with_opacity(0.22);
     let dn_base = down_color.with_opacity(0.02);
 
-    let mut vertices = Vec::with_capacity(points.len() * 4);
-    let mut indices = Vec::with_capacity(points.len() * 6);
+    vertices.reserve(points.len() * 4);
+    indices.reserve(points.len() * 6);
 
     for pair in points.windows(2) {
         let p0 = pair[0];
@@ -104,8 +127,6 @@ pub fn build_equilibrium_split_mesh(
             }
         }
     }
-
-    ColoredMesh { vertices, indices }
 }
 
 pub fn build_scene(
@@ -196,10 +217,19 @@ pub fn build_scene(
                 }
             }
 
-            let split_mesh =
-                build_equilibrium_split_mesh(&scratch.points_a, eq_y, col_long, col_short);
-            if !split_mesh.indices.is_empty() {
-                content.push_mesh(split_mesh);
+            build_equilibrium_split_mesh_into(
+                &scratch.points_a,
+                eq_y,
+                col_long,
+                col_short,
+                &mut scratch.vertices,
+                &mut scratch.indices,
+            );
+            if !scratch.indices.is_empty() {
+                content.push_mesh(ColoredMesh {
+                    vertices: scratch.vertices.clone(),
+                    indices: scratch.indices.clone(),
+                });
             }
 
             push_horizontal_line(

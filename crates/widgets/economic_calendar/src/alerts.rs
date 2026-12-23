@@ -9,7 +9,8 @@ use crate::{
     clock::format_imminent_badge,
     config::{AlertScope, EconomicCalendarConfig},
     engine::{
-        BeatOutcome, CalendarDataset, FilterQuery, IndexedEvent, ReleaseChangeKind, SnapshotDiff,
+        BeatOutcome, CalendarDataset, FilterQuery, IndexedEvent, PinIndex, ReleaseChangeKind,
+        SnapshotDiff,
     },
     sound::{CalendarSoundThrottle, CalendarTone},
 };
@@ -49,6 +50,7 @@ pub struct AlertEngine {
     fired_pre_release: AHashSet<(SmolStr, u32)>,
     fired_release: AHashSet<(SmolStr, SmolStr)>,
     sound_throttle: CalendarSoundThrottle,
+    pin_index: PinIndex,
 }
 
 impl Default for AlertEngine {
@@ -64,6 +66,7 @@ impl AlertEngine {
             fired_pre_release: AHashSet::new(),
             fired_release: AHashSet::new(),
             sound_throttle: CalendarSoundThrottle::new(),
+            pin_index: PinIndex::default(),
         }
     }
 
@@ -104,8 +107,10 @@ impl AlertEngine {
             return AlertEvaluationOutput::default();
         }
 
-        let active_filter = (config.alerts.scope == AlertScope::AllMatched)
-            .then(|| FilterQuery::from_config(config, search_query, &live_store.extra_countries));
+        self.pin_index.sync(config);
+
+        let mut active_filter: Option<FilterQuery> = None;
+        let need_filter = config.alerts.scope == AlertScope::AllMatched;
 
         let mut triggered: Vec<TriggeredItem> = Vec::new();
 
@@ -125,8 +130,16 @@ impl AlertEngine {
                 let Some(actual) = ev.raw.actual.as_ref() else {
                     continue;
                 };
-                let pinned =
-                    config.is_pinned(ev.raw.event_id.as_str(), ev.raw.series_id.as_deref());
+                let pinned = self
+                    .pin_index
+                    .is_pinned(ev.raw.event_id.as_str(), ev.raw.series_id.as_deref());
+                if need_filter && active_filter.is_none() {
+                    active_filter = Some(FilterQuery::from_config(
+                        config,
+                        search_query,
+                        &live_store.extra_countries,
+                    ));
+                }
                 if !event_in_scope(ev, pinned, config, active_filter.as_ref()) {
                     continue;
                 }
@@ -154,19 +167,28 @@ impl AlertEngine {
 
         if let Some(lead_minutes) = config.alerts.lead_time.minutes() {
             let lead_ms = i64::from(lead_minutes) * 60_000;
-            for ev in &live_store.events {
+            let cutoff = now_i64.saturating_add(lead_ms);
+            let timed = &live_store.timed_events_by_at;
+            let start = timed.partition_point(|&(at, _)| at <= now_i64);
+            for &(at_ms, ev_idx) in &timed[start..] {
+                if at_ms > cutoff {
+                    break;
+                }
+                let ev = &live_store.events[ev_idx];
                 if ev.raw.actual.is_some() {
                     continue;
                 }
-                let Some(at_ms) = ev.at_ms else {
-                    continue;
-                };
                 let remaining_ms = at_ms - now_i64;
-                if remaining_ms <= 0 || remaining_ms > lead_ms {
-                    continue;
+                let pinned = self
+                    .pin_index
+                    .is_pinned(ev.raw.event_id.as_str(), ev.raw.series_id.as_deref());
+                if need_filter && active_filter.is_none() {
+                    active_filter = Some(FilterQuery::from_config(
+                        config,
+                        search_query,
+                        &live_store.extra_countries,
+                    ));
                 }
-                let pinned =
-                    config.is_pinned(ev.raw.event_id.as_str(), ev.raw.series_id.as_deref());
                 if !event_in_scope(ev, pinned, config, active_filter.as_ref()) {
                     continue;
                 }

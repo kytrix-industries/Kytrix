@@ -12,7 +12,7 @@ use ui::{
     event::{KeyCode, Modifiers},
     interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{context::UiContext, interactive::attach_row_motion},
-    math::{LogicalEdges, px},
+    math::{LogicalEdges, clamp_f32, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
     theme::{SurfaceRole, TextRole, Theme},
@@ -66,6 +66,21 @@ struct LedgerRowDom {
     last_total_bg: Option<Color>,
 }
 
+pub struct LedgerHeaderSyncArgs<'a> {
+    pub matrix: &'a EtfAssetMatrix,
+    pub proj: &'a EtfProjection,
+    pub summary: &'a LedgerSummaryStats,
+    pub pane_h: f32,
+    pub data_epoch: u64,
+}
+
+pub struct LedgerRowsSyncArgs<'a> {
+    pub matrix: &'a EtfAssetMatrix,
+    pub proj: &'a EtfProjection,
+    pub summary: &'a LedgerSummaryStats,
+    pub data_epoch: u64,
+}
+
 pub struct LedgerView {
     root: NodeId,
     header_date_text: NodeId,
@@ -88,7 +103,17 @@ pub struct LedgerView {
     scroll_y: f32,
     total_bars: usize,
     visible_tickers: Vec<usize>,
+    last_visible_mask: Option<u64>,
+    last_visible_ticker_count: usize,
     last_summary_collapsed: Option<bool>,
+    last_header_col_start: Option<usize>,
+    last_header_epoch: u64,
+    last_rows_row_start: Option<usize>,
+    last_rows_col_start: Option<usize>,
+    last_rows_vis_count: usize,
+    last_rows_total_bars: usize,
+    last_rows_epoch: u64,
+    last_rows_sub_x: f32,
 }
 
 impl LedgerView {
@@ -293,7 +318,17 @@ impl LedgerView {
             scroll_y: 0.0,
             total_bars: 0,
             visible_tickers: Vec::with_capacity(64),
+            last_visible_mask: None,
+            last_visible_ticker_count: 0,
             last_summary_collapsed: None,
+            last_header_col_start: None,
+            last_header_epoch: 0,
+            last_rows_row_start: None,
+            last_rows_col_start: None,
+            last_rows_vis_count: 0,
+            last_rows_total_bars: 0,
+            last_rows_epoch: 0,
+            last_rows_sub_x: f32::NAN,
         }
     }
 
@@ -351,14 +386,14 @@ impl LedgerView {
         let mut x_changed = false;
         let mut y_changed = false;
         if dx.is_finite() && dx != 0.0 {
-            let next_x = (self.scroll_x + dx).clamp(0.0, max_x);
+            let next_x = clamp_f32(self.scroll_x + dx, 0.0, max_x);
             if (next_x - self.scroll_x).abs() > 0.25 {
                 self.scroll_x = next_x;
                 x_changed = true;
             }
         }
         if dy.is_finite() && dy != 0.0 {
-            let next_y = (self.scroll_y + dy).clamp(0.0, max_y);
+            let next_y = clamp_f32(self.scroll_y + dy, 0.0, max_y);
             if (next_y - self.scroll_y).abs() > 0.25 {
                 self.scroll_y = next_y;
                 y_changed = true;
@@ -371,7 +406,7 @@ impl LedgerView {
         let (vp_w, _) = self.right_viewport_size(window);
         let max_x = ((self.visible_tickers.len() as f32) * LEDGER_COL_WIDTH_PX - vp_w).max(0.0);
         let clamped = if next_x.is_finite() {
-            next_x.clamp(0.0, max_x)
+            clamp_f32(next_x, 0.0, max_x)
         } else {
             0.0
         };
@@ -387,7 +422,7 @@ impl LedgerView {
         let (_, vp_h) = self.right_viewport_size(window);
         let max_y = ((self.total_bars as f32) * LEDGER_ROW_HEIGHT_PX - vp_h).max(0.0);
         let clamped = if next_y.is_finite() {
-            next_y.clamp(0.0, max_y)
+            clamp_f32(next_y, 0.0, max_y)
         } else {
             0.0
         };
@@ -430,6 +465,8 @@ impl LedgerView {
                 cell.last_bg = None;
             }
         }
+        self.last_header_epoch = 0;
+        self.last_rows_epoch = 0;
 
         self.v_scrollbar.sync_theme(window, theme);
         self.h_scrollbar.sync_theme(window, theme);
@@ -452,11 +489,13 @@ impl LedgerView {
         window: &mut Window,
         theme: &Theme,
         lang: &LanguageState,
-        matrix: &EtfAssetMatrix,
-        proj: &EtfProjection,
-        summary: &LedgerSummaryStats,
-        pane_h: f32,
+        args: LedgerHeaderSyncArgs<'_>,
     ) {
+        let matrix = args.matrix;
+        let proj = args.proj;
+        let summary = args.summary;
+        let data_epoch = args.data_epoch;
+
         self.rebuild_visible_tickers(matrix, proj.selected_mask);
         let (vp_w, _) = self.right_viewport_size(window);
         let total_cols_w = (self.visible_tickers.len() as f32) * LEDGER_COL_WIDTH_PX;
@@ -470,6 +509,22 @@ impl LedgerView {
         let col_start = (self.scroll_x / LEDGER_COL_WIDTH_PX).floor().max(0.0) as usize;
         let sub_x = -(self.scroll_x % LEDGER_COL_WIDTH_PX);
         window.set_motion_scalar(self.header_cols_inner, PropertyKind::TranslateX, sub_x);
+
+        let collapsed = args.pane_h < LEDGER_SUMMARY_COLLAPSE_H_PX;
+        if self.last_header_col_start == Some(col_start)
+            && self.last_header_epoch == data_epoch
+            && self.last_summary_collapsed == Some(collapsed)
+        {
+            for row_dom in self.summary_rows.iter() {
+                if row_dom.active {
+                    window.set_motion_scalar(row_dom.cols_inner, PropertyKind::TranslateX, sub_x);
+                }
+            }
+            return;
+        }
+        self.last_header_col_start = Some(col_start);
+        self.last_header_epoch = data_epoch;
+        self.last_summary_collapsed = Some(collapsed);
 
         for (slot, cell) in self.header_cells.iter_mut().enumerate() {
             let vis_col = col_start + slot;
@@ -491,8 +546,6 @@ impl LedgerView {
             }
         }
 
-        let collapsed = pane_h < LEDGER_SUMMARY_COLLAPSE_H_PX;
-        self.last_summary_collapsed = Some(collapsed);
         let labels = [
             lang.text("widget.crypto_etf.summary_total"),
             lang.text("widget.crypto_etf.summary_avg"),
@@ -541,14 +594,12 @@ impl LedgerView {
         }
     }
 
-    pub fn sync_rows(
-        &mut self,
-        window: &mut Window,
-        theme: &Theme,
-        matrix: &EtfAssetMatrix,
-        proj: &EtfProjection,
-        summary: &LedgerSummaryStats,
-    ) {
+    pub fn sync_rows(&mut self, window: &mut Window, theme: &Theme, args: LedgerRowsSyncArgs<'_>) {
+        let matrix = args.matrix;
+        let proj = args.proj;
+        let summary = args.summary;
+        let data_epoch = args.data_epoch;
+
         self.rebuild_visible_tickers(matrix, proj.selected_mask);
         let f = matrix.ticker_count();
         let len = proj.bars.len();
@@ -577,11 +628,48 @@ impl LedgerView {
         let sub_y = -(self.scroll_y % LEDGER_ROW_HEIGHT_PX);
         window.set_motion_scalar(self.rows_inner, PropertyKind::TranslateY, sub_y);
 
+        let vis_row_count =
+            ((vp_h / LEDGER_ROW_HEIGHT_PX).ceil().max(1.0) as usize + 2).min(LEDGER_ROW_POOL);
+
+        if self.last_rows_row_start == Some(row_start)
+            && self.last_rows_col_start == Some(col_start)
+            && self.last_rows_vis_count == vis_row_count
+            && self.last_rows_total_bars == len
+            && self.last_rows_epoch == data_epoch
+        {
+            if self.last_rows_sub_x != sub_x {
+                self.last_rows_sub_x = sub_x;
+                for row_dom in self.rows.iter().take(vis_row_count) {
+                    if row_dom.active {
+                        window.set_motion_scalar(
+                            row_dom.cols_inner,
+                            PropertyKind::TranslateX,
+                            sub_x,
+                        );
+                    }
+                }
+            }
+            return;
+        }
+
+        let sub_x_changed = self.last_rows_sub_x != sub_x;
+        self.last_rows_row_start = Some(row_start);
+        self.last_rows_col_start = Some(col_start);
+        self.last_rows_vis_count = vis_row_count;
+        self.last_rows_total_bars = len;
+        self.last_rows_epoch = data_epoch;
+        self.last_rows_sub_x = sub_x;
+
         let total_max_abs = summary.total_col.max_abs;
+        let vis_cols_len = self
+            .visible_tickers
+            .len()
+            .saturating_sub(col_start)
+            .min(LEDGER_COL_POOL);
 
         for (slot_idx, row_dom) in self.rows.iter_mut().enumerate() {
             let rev_idx = row_start + slot_idx;
-            if rev_idx >= len {
+            if slot_idx >= vis_row_count || rev_idx >= len {
                 if row_dom.active {
                     row_dom.active = false;
                     row_dom.bound_bar.set(None);
@@ -592,13 +680,15 @@ impl LedgerView {
             }
             let bar_idx = len - 1 - rev_idx;
             let bar = &proj.bars[bar_idx];
-
-            if !row_dom.active {
+            let was_inactive = !row_dom.active;
+            if was_inactive {
                 row_dom.active = true;
                 let _ = window.set_layout_style(row_dom.root, ledger_row_layout());
             }
             row_dom.bound_bar.set(Some(bar_idx));
-            window.set_motion_scalar(row_dom.cols_inner, PropertyKind::TranslateX, sub_x);
+            if sub_x_changed || was_inactive {
+                window.set_motion_scalar(row_dom.cols_inner, PropertyKind::TranslateX, sub_x);
+            }
 
             let date_str = format_bar_period_label(proj.granularity, bar.start_date, bar.end_date);
             if row_dom.last_date != date_str {
@@ -610,8 +700,8 @@ impl LedgerView {
             sync_data_total_cell(window, theme, row_dom, total_opt, total_max_abs);
 
             for (col_slot, cell) in row_dom.cells.iter_mut().enumerate() {
-                let vis_col = col_start + col_slot;
-                if let Some(&ti) = self.visible_tickers.get(vis_col) {
+                if col_slot < vis_cols_len {
+                    let ti = self.visible_tickers[col_start + col_slot];
                     let val_opt = proj.bar_flow_for_ticker(bar_idx, ti, f);
                     let col_max_abs = summary.ticker_cols.get(ti).map_or(0.0, |c| c.max_abs);
                     sync_cell_value(window, theme, cell, val_opt, col_max_abs);
@@ -626,8 +716,13 @@ impl LedgerView {
     }
 
     fn rebuild_visible_tickers(&mut self, matrix: &EtfAssetMatrix, selected_mask: u64) {
-        self.visible_tickers.clear();
         let f = matrix.ticker_count();
+        if self.last_visible_mask == Some(selected_mask) && self.last_visible_ticker_count == f {
+            return;
+        }
+        self.last_visible_mask = Some(selected_mask);
+        self.last_visible_ticker_count = f;
+        self.visible_tickers.clear();
         for ti in 0..f {
             if (selected_mask & (1u64 << ti)) != 0 {
                 self.visible_tickers.push(ti);

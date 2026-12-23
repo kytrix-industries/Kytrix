@@ -115,9 +115,27 @@ impl CachedChartGeometry {
         self.points.is_empty()
     }
 
+    pub fn take_base_content(&mut self) -> ChartContent {
+        std::mem::take(&mut self.base_content)
+    }
+
     pub fn rebuild_if_needed(
         &mut self,
         history: &[CalendarHistoryPoint],
+        period: HistoryPeriod,
+        polarity: CalendarPolarity,
+        width: f32,
+        height: f32,
+        theme: &Theme,
+    ) -> bool {
+        let data_hash = hash_history_data(history);
+        self.rebuild_if_needed_with_hash(history, data_hash, period, polarity, width, height, theme)
+    }
+
+    pub fn rebuild_if_needed_with_hash(
+        &mut self,
+        history: &[CalendarHistoryPoint],
+        data_hash: u64,
         period: HistoryPeriod,
         polarity: CalendarPolarity,
         width: f32,
@@ -140,7 +158,7 @@ impl CachedChartGeometry {
             period,
             polarity,
             market_scheme: theme.config.market_scheme,
-            data_hash: hash_history(history),
+            data_hash,
         };
         if self.key == Some(next_key) {
             return false;
@@ -517,7 +535,7 @@ pub fn period_availability(history: &[CalendarHistoryPoint]) -> [bool; 3] {
     [has_1y, has_3y, true]
 }
 
-fn hash_history(history: &[CalendarHistoryPoint]) -> u64 {
+pub fn hash_history_data(history: &[CalendarHistoryPoint]) -> u64 {
     let mut hasher = AHasher::default();
     history.len().hash(&mut hasher);
     for pt in history {

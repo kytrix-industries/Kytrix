@@ -1662,6 +1662,7 @@ async fn regression_poller_set_price_overlay_false_beats_concurrent_candle_compl
             timeframe: StatisticsTimeFrame::Minute5,
             initial_meta: None,
             show_price_overlay: true,
+            countdown_visible: true,
         },
         cmd_rx,
         cancel.clone(),

@@ -120,6 +120,26 @@ pub struct OverviewView {
     pub percentile_label: NodeId,
     pub mean_label: NodeId,
     hover_card: HoverCardUi,
+    visible: bool,
+    hover_chart_non_empty: bool,
+    last_right_axis_visible: Option<bool>,
+    left_y_tick_pos: [f32; MAX_Y_TICKS],
+    left_y_tick_labels: [SmolStr; MAX_Y_TICKS],
+    right_y_tick_pos: [f32; MAX_Y_TICKS],
+    right_y_tick_labels: [SmolStr; MAX_Y_TICKS],
+    x_tick_pos: [f32; MAX_X_TICKS],
+    x_tick_labels: [SmolStr; MAX_X_TICKS],
+    last_left_badge_y: f32,
+    last_left_badge_bg: Option<Color>,
+    last_left_badge_text: SmolStr,
+    last_right_badge_y: f32,
+    last_right_badge_bg: Option<Color>,
+    last_right_badge_text: SmolStr,
+    last_zone_counts: Option<[u32; 5]>,
+    last_streak_text: SmolStr,
+    last_percentile_text: SmolStr,
+    last_mean_text: SmolStr,
+    dist_labels_initialized: bool,
     last_hover_left_bg: Option<Color>,
     last_hover_right_bg: Option<Color>,
     last_hover_badge_tone: Option<BadgeTone>,
@@ -623,9 +643,18 @@ impl OverviewView {
             .tabular();
         let streak_label =
             ctx.mount_text_styled(dist_meta, "", meta_ts.clone(), LayoutStyle::default());
-        let percentile_label =
-            ctx.mount_text_styled(dist_meta, "", meta_ts.clone(), LayoutStyle::default());
-        let mean_label = ctx.mount_text_styled(dist_meta, "", meta_ts, LayoutStyle::default());
+        let percentile_label = ctx.mount_text_styled(
+            dist_meta,
+            "",
+            meta_ts.clone(),
+            LayoutStyle::default().min_width(px(84.0)),
+        );
+        let mean_label = ctx.mount_text_styled(
+            dist_meta,
+            "",
+            meta_ts,
+            LayoutStyle::default().min_width(px(64.0)),
+        );
 
         let hover_card = build_hover_card(ctx);
 
@@ -682,11 +711,45 @@ impl OverviewView {
             percentile_label,
             mean_label,
             hover_card,
+            visible: true,
+            hover_chart_non_empty: false,
+            last_right_axis_visible: None,
+            left_y_tick_pos: [f32::NAN; MAX_Y_TICKS],
+            left_y_tick_labels: std::array::from_fn(|_| SmolStr::new_static("")),
+            right_y_tick_pos: [f32::NAN; MAX_Y_TICKS],
+            right_y_tick_labels: std::array::from_fn(|_| SmolStr::new_static("")),
+            x_tick_pos: [f32::NAN; MAX_X_TICKS],
+            x_tick_labels: std::array::from_fn(|_| SmolStr::new_static("")),
+            last_left_badge_y: f32::NAN,
+            last_left_badge_bg: None,
+            last_left_badge_text: SmolStr::new_static(""),
+            last_right_badge_y: f32::NAN,
+            last_right_badge_bg: None,
+            last_right_badge_text: SmolStr::new_static(""),
+            last_zone_counts: None,
+            last_streak_text: SmolStr::new_static(""),
+            last_percentile_text: SmolStr::new_static(""),
+            last_mean_text: SmolStr::new_static(""),
+            dist_labels_initialized: false,
             last_hover_left_bg: None,
             last_hover_right_bg: None,
             last_hover_badge_tone: None,
             last_price_ret_positive: None,
         }
+    }
+
+    pub fn set_visible(&mut self, window: &mut Window, visible: bool, theme: &Theme) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        let layout = if visible {
+            LayoutStyle::default().column().fill()
+        } else {
+            self.hover_card.handle.hide(window, theme);
+            LayoutStyle::default().display_none()
+        };
+        let _ = window.set_layout_style(self.scroll.outer(), layout);
     }
 
     pub fn plot_size(&self, window: &Window) -> (f32, f32) {
@@ -893,29 +956,49 @@ impl OverviewView {
                 .size(px(6.0), px(6.0)),
         );
 
-        self.sync_distribution_strip(window, store, window_summary, lang);
+        self.sync_distribution_strip(window, store, window_summary, lang, false);
         gauge_changed
     }
 
-    fn sync_distribution_strip(
-        &self,
+    pub fn sync_distribution(
+        &mut self,
         window: &mut Window,
         store: &MarketSeriesStore,
         summary: &WindowSummary,
         lang: &LanguageState,
     ) {
+        let paint_only = self.dist_labels_initialized;
+        self.sync_distribution_strip(window, store, summary, lang, paint_only);
+    }
+
+    fn sync_distribution_strip(
+        &mut self,
+        window: &mut Window,
+        store: &MarketSeriesStore,
+        summary: &WindowSummary,
+        lang: &LanguageState,
+        paint_only: bool,
+    ) {
         let total = summary.stats.count;
-        for (idx, &seg) in self.dist_segments.iter().enumerate() {
-            let count = summary.stats.zone_counts[idx];
-            if total == 0 || count == 0 {
-                let _ = window.set_layout_style(seg, LayoutStyle::default().display_none());
-            } else {
-                let _ = window.set_layout_style(
-                    seg,
-                    LayoutStyle::default()
-                        .height_percent(1.0)
-                        .flex_grow(count as f32),
-                );
+        let counts = if total == 0 {
+            [0; 5]
+        } else {
+            summary.stats.zone_counts
+        };
+        if self.last_zone_counts != Some(counts) {
+            self.last_zone_counts = Some(counts);
+            for (idx, &seg) in self.dist_segments.iter().enumerate() {
+                let count = counts[idx];
+                if total == 0 || count == 0 {
+                    let _ = window.set_layout_style(seg, LayoutStyle::default().display_none());
+                } else {
+                    let _ = window.set_layout_style(
+                        seg,
+                        LayoutStyle::default()
+                            .height_percent(1.0)
+                            .flex_grow(count as f32),
+                    );
+                }
             }
         }
 
@@ -947,22 +1030,47 @@ impl OverviewView {
             })
             .unwrap_or_else(|| SmolStr::new_static(MISSING_VALUE));
 
-        window.set_text(self.streak_label, streak_text);
-        window.set_text(self.percentile_label, pct_text);
-        window.set_text(self.mean_label, mean_text);
+        if self.last_streak_text != streak_text {
+            self.last_streak_text = streak_text.clone();
+            if paint_only {
+                window.set_text_paint_only(self.streak_label, streak_text);
+            } else {
+                window.set_text(self.streak_label, streak_text);
+            }
+        }
+        if self.last_percentile_text != pct_text {
+            self.last_percentile_text = pct_text.clone();
+            if paint_only {
+                window.set_text_paint_only(self.percentile_label, pct_text);
+            } else {
+                window.set_text(self.percentile_label, pct_text);
+            }
+        }
+        if self.last_mean_text != mean_text {
+            self.last_mean_text = mean_text.clone();
+            if paint_only {
+                window.set_text_paint_only(self.mean_label, mean_text);
+            } else {
+                window.set_text(self.mean_label, mean_text);
+            }
+        }
+        self.dist_labels_initialized = true;
     }
 
     pub fn apply_base_scene(
         &mut self,
         window: &mut Window,
-        scene: &OverviewBaseScene,
+        scene: &mut OverviewBaseScene,
         theme: &Theme,
     ) {
-        window.set_chart(self.base_chart_node, scene.content.clone());
+        let content = std::mem::take(&mut scene.content);
+        window.set_chart(self.base_chart_node, content);
 
         apply_y_ticks(
             window,
             &self.left_y_ticks,
+            &mut self.left_y_tick_pos,
+            &mut self.left_y_tick_labels,
             &scene.left_axis.ticks,
             LEFT_AXIS_WIDTH_PX,
             true,
@@ -971,38 +1079,58 @@ impl OverviewView {
             window,
             self.latest_left_badge,
             self.latest_left_text,
+            &mut self.last_left_badge_y,
+            &mut self.last_left_badge_bg,
+            &mut self.last_left_badge_text,
             scene.latest_left_badge.as_ref(),
             LEFT_AXIS_WIDTH_PX,
             theme,
         );
 
+        let right_visible = scene.right_axis.is_some();
+        if self.last_right_axis_visible != Some(right_visible) {
+            self.last_right_axis_visible = Some(right_visible);
+            if right_visible {
+                let _ = window.set_layout_style(
+                    self.right_divider,
+                    LayoutStyle::default()
+                        .width(px(1.0))
+                        .height_percent(1.0)
+                        .flex_shrink(0.0),
+                );
+                let _ = window.set_layout_style(
+                    self.right_axis_col,
+                    LayoutStyle::default()
+                        .relative()
+                        .width(px(RIGHT_AXIS_WIDTH_PX))
+                        .height_percent(1.0)
+                        .flex_shrink(0.0)
+                        .overflow_hidden(),
+                );
+                let _ = window.set_layout_style(
+                    self.x_right_spacer,
+                    LayoutStyle::default()
+                        .width(px(RIGHT_AXIS_WIDTH_PX + 1.0))
+                        .height_percent(1.0)
+                        .flex_shrink(0.0),
+                );
+            } else {
+                let _ = window
+                    .set_layout_style(self.right_divider, LayoutStyle::default().display_none());
+                let _ = window
+                    .set_layout_style(self.right_axis_col, LayoutStyle::default().display_none());
+                let _ = window
+                    .set_layout_style(self.x_right_spacer, LayoutStyle::default().display_none());
+                window.set_motion_scalar(self.hover_right_pill, PropertyKind::Opacity, 0.0);
+            }
+        }
+
         if let Some(right_axis) = &scene.right_axis {
-            let _ = window.set_layout_style(
-                self.right_divider,
-                LayoutStyle::default()
-                    .width(px(1.0))
-                    .height_percent(1.0)
-                    .flex_shrink(0.0),
-            );
-            let _ = window.set_layout_style(
-                self.right_axis_col,
-                LayoutStyle::default()
-                    .relative()
-                    .width(px(RIGHT_AXIS_WIDTH_PX))
-                    .height_percent(1.0)
-                    .flex_shrink(0.0)
-                    .overflow_hidden(),
-            );
-            let _ = window.set_layout_style(
-                self.x_right_spacer,
-                LayoutStyle::default()
-                    .width(px(RIGHT_AXIS_WIDTH_PX + 1.0))
-                    .height_percent(1.0)
-                    .flex_shrink(0.0),
-            );
             apply_y_ticks(
                 window,
                 &self.right_y_ticks,
+                &mut self.right_y_tick_pos,
+                &mut self.right_y_tick_labels,
                 &right_axis.ticks,
                 RIGHT_AXIS_WIDTH_PX,
                 false,
@@ -1011,33 +1139,37 @@ impl OverviewView {
                 window,
                 self.latest_right_badge,
                 self.latest_right_text,
+                &mut self.last_right_badge_y,
+                &mut self.last_right_badge_bg,
+                &mut self.last_right_badge_text,
                 scene.latest_right_badge.as_ref(),
                 RIGHT_AXIS_WIDTH_PX,
                 theme,
             );
-        } else {
-            let _ =
-                window.set_layout_style(self.right_divider, LayoutStyle::default().display_none());
-            let _ =
-                window.set_layout_style(self.right_axis_col, LayoutStyle::default().display_none());
-            let _ =
-                window.set_layout_style(self.x_right_spacer, LayoutStyle::default().display_none());
-            window.set_motion_scalar(self.hover_right_pill, PropertyKind::Opacity, 0.0);
         }
 
-        apply_x_ticks(window, &self.x_ticks, &scene.x_ticks);
+        apply_x_ticks(
+            window,
+            &self.x_ticks,
+            &mut self.x_tick_pos,
+            &mut self.x_tick_labels,
+            &scene.x_ticks,
+        );
     }
 
     pub fn apply_hover_frame(
         &mut self,
         window: &mut Window,
-        frame: Option<&OverviewHoverFrame>,
+        frame: Option<OverviewHoverFrame>,
         market: SentimentMarket,
         lang: &LanguageState,
         theme: &Theme,
     ) {
         let Some(frame) = frame else {
-            window.set_chart(self.hover_chart_node, ChartContent::new());
+            if self.hover_chart_non_empty {
+                self.hover_chart_non_empty = false;
+                window.set_chart(self.hover_chart_node, ChartContent::new());
+            }
             window.set_motion_scalar(self.hover_left_pill, PropertyKind::Opacity, 0.0);
             window.set_motion_scalar(self.hover_right_pill, PropertyKind::Opacity, 0.0);
             window.set_motion_scalar(self.hover_x_pill, PropertyKind::Opacity, 0.0);
@@ -1045,7 +1177,8 @@ impl OverviewView {
             return;
         };
 
-        window.set_chart(self.hover_chart_node, frame.hover_content.clone());
+        self.hover_chart_non_empty = true;
+        window.set_chart(self.hover_chart_node, frame.hover_content);
 
         apply_hover_axis_pill(
             window,
@@ -1782,24 +1915,36 @@ fn axis_tick_style(theme: &Theme, color: Color, align: TextAlign) -> ui::text::s
 fn apply_y_ticks(
     window: &mut Window,
     nodes: &[NodeId; MAX_Y_TICKS],
+    last_pos: &mut [f32; MAX_Y_TICKS],
+    last_labels: &mut [SmolStr; MAX_Y_TICKS],
     ticks: &[crate::scene::AxisTick],
     col_w: f32,
     is_left: bool,
 ) {
+    let x = if is_left { 0.0 } else { 4.0 };
+    let w = (col_w - 4.0).max(12.0);
     for (idx, &node) in nodes.iter().enumerate() {
         if let Some(tick) = ticks.get(idx) {
-            let x = if is_left { 0.0 } else { 4.0 };
-            let w = (col_w - 4.0).max(12.0);
-            let _ = window.set_layout_style(
-                node,
-                LayoutStyle::default()
-                    .absolute()
-                    .inset_xy(px(x), px((tick.y - 7.0).max(0.0)))
-                    .width(px(w)),
-            );
-            window.set_text(node, tick.label.clone());
-        } else {
+            let ty = (tick.y - 7.0).max(0.0).round();
+            if last_pos[idx] != ty {
+                last_pos[idx] = ty;
+                let _ = window.set_layout_style(
+                    node,
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(x), px(ty))
+                        .width(px(w)),
+                );
+            }
+            if last_labels[idx] != tick.label {
+                last_labels[idx] = tick.label.clone();
+                window.set_text_paint_only(node, tick.label.clone());
+            }
+        } else if last_pos[idx].is_finite() {
+            last_pos[idx] = f32::NAN;
+            last_labels[idx] = SmolStr::new_static("");
             let _ = window.set_layout_style(node, LayoutStyle::default().display_none());
+            window.set_text_paint_only(node, "");
         }
     }
 }
@@ -1808,50 +1953,82 @@ fn apply_axis_badge(
     window: &mut Window,
     box_node: NodeId,
     text_node: NodeId,
+    last_y: &mut f32,
+    last_bg: &mut Option<Color>,
+    last_text: &mut SmolStr,
     data: Option<&(f32, SmolStr, Color)>,
     col_w: f32,
     theme: &Theme,
 ) {
     if let Some((y, text, bg)) = data {
         let w = (col_w - 4.0).max(16.0);
-        let _ = window.set_layout_style(
-            box_node,
-            LayoutStyle::default()
-                .absolute()
-                .inset_xy(px(2.0), px((y - 9.0).max(1.0)))
-                .width(px(w))
-                .padding(LogicalEdges::xy(px(3.0), px(1.0))),
-        );
-        let _ = window.set_visual_style(
-            box_node,
-            VisualStyle::default()
-                .with_background(*bg)
-                .with_radius(theme.radius.base),
-        );
-        window.set_text(text_node, text.clone());
-        window.set_motion_scalar(box_node, PropertyKind::Opacity, 1.0);
-    } else {
+        let ty = (*y - 9.0).max(1.0).round();
+        if !last_y.is_finite() {
+            let _ = window.set_layout_style(
+                box_node,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(2.0), px(0.0))
+                    .width(px(w))
+                    .padding(LogicalEdges::xy(px(3.0), px(1.0))),
+            );
+            window.set_motion_scalar(box_node, PropertyKind::Opacity, 1.0);
+        }
+        if *last_y != ty {
+            *last_y = ty;
+            window.set_motion_scalar(box_node, PropertyKind::TranslateY, ty);
+        }
+        if *last_bg != Some(*bg) {
+            *last_bg = Some(*bg);
+            let _ = window.set_visual_style(
+                box_node,
+                VisualStyle::default()
+                    .with_background(*bg)
+                    .with_radius(theme.radius.base),
+            );
+        }
+        if *last_text != *text {
+            *last_text = text.clone();
+            window.set_text_paint_only(text_node, text.clone());
+        }
+    } else if last_y.is_finite() {
+        *last_y = f32::NAN;
+        *last_bg = None;
+        *last_text = SmolStr::new_static("");
         let _ = window.set_layout_style(box_node, LayoutStyle::default().display_none());
+        window.set_text_paint_only(text_node, "");
     }
 }
 
 fn apply_x_ticks(
     window: &mut Window,
     nodes: &[NodeId; MAX_X_TICKS],
+    last_pos: &mut [f32; MAX_X_TICKS],
+    last_labels: &mut [SmolStr; MAX_X_TICKS],
     ticks: &[crate::scene::XTick],
 ) {
     for (idx, &node) in nodes.iter().enumerate() {
         if let Some(tick) = ticks.get(idx) {
-            let _ = window.set_layout_style(
-                node,
-                LayoutStyle::default()
-                    .absolute()
-                    .inset_xy(px((tick.x - 28.0).max(0.0)), px(3.0))
-                    .width(px(56.0)),
-            );
-            window.set_text(node, tick.label.clone());
-        } else {
+            let tx = (tick.x - 28.0).max(0.0).round();
+            if last_pos[idx] != tx {
+                last_pos[idx] = tx;
+                let _ = window.set_layout_style(
+                    node,
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(tx), px(3.0))
+                        .width(px(56.0)),
+                );
+            }
+            if last_labels[idx] != tick.label {
+                last_labels[idx] = tick.label.clone();
+                window.set_text_paint_only(node, tick.label.clone());
+            }
+        } else if last_pos[idx].is_finite() {
+            last_pos[idx] = f32::NAN;
+            last_labels[idx] = SmolStr::new_static("");
             let _ = window.set_layout_style(node, LayoutStyle::default().display_none());
+            window.set_text_paint_only(node, "");
         }
     }
 }

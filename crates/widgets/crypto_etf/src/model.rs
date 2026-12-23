@@ -200,10 +200,21 @@ pub const fn all_tickers_mask(ticker_count: usize) -> u64 {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct EtfSnapshot {
     pub matrices: [Arc<EtfAssetMatrix>; 4],
     pub timestamp: i64,
+}
+
+impl PartialEq for EtfSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.timestamp == other.timestamp
+            && self
+                .matrices
+                .iter()
+                .zip(other.matrices.iter())
+                .all(|(a, b)| Arc::ptr_eq(a, b) || a == b)
+    }
 }
 
 impl EtfSnapshot {
@@ -617,38 +628,75 @@ pub fn strip_paragraph_markup(raw: &str) -> SmolStr {
     SmolStr::new(without_close.trim())
 }
 
-pub fn format_money(millions: f64) -> SmolStr {
+fn format_money_with_sign(millions: f64, plus_sign: bool) -> SmolStr {
     if !millions.is_finite() {
         return NOT_A_READING;
     }
     let clean = if millions == 0.0 { 0.0 } else { millions };
     let abs = clean.abs();
     let (scaled, suffix) = if abs >= 1_000_000.0 {
-        (clean / 1_000_000.0, "T")
+        (abs / 1_000_000.0, b'T')
     } else if abs >= 1_000.0 {
-        (clean / 1_000.0, "B")
+        (abs / 1_000.0, b'B')
     } else {
-        (clean, "M")
+        (abs, b'M')
     };
-    if scaled < 0.0 {
-        format_smolstr!("-${:.2}{}", scaled.abs(), suffix)
+    let scaled_cents = (scaled * 100.0).round_ties_even();
+    if scaled_cents.is_finite() && scaled_cents < 1e15 {
+        let cents = scaled_cents as u64;
+        let whole = cents / 100;
+        let frac = (cents % 100) as u8;
+        let mut buf = [0u8; 32];
+        let mut pos = 0usize;
+        if clean < 0.0 {
+            buf[pos] = b'-';
+            pos += 1;
+        } else if plus_sign && clean > 0.0 {
+            buf[pos] = b'+';
+            pos += 1;
+        }
+        buf[pos] = b'$';
+        pos += 1;
+        let mut digits = [0u8; 20];
+        let mut dlen = 0usize;
+        let mut rem = whole;
+        loop {
+            digits[dlen] = b'0' + (rem % 10) as u8;
+            dlen += 1;
+            rem /= 10;
+            if rem == 0 {
+                break;
+            }
+        }
+        for i in (0..dlen).rev() {
+            buf[pos] = digits[i];
+            pos += 1;
+        }
+        buf[pos] = b'.';
+        buf[pos + 1] = b'0' + (frac / 10);
+        buf[pos + 2] = b'0' + (frac % 10);
+        buf[pos + 3] = suffix;
+        pos += 4;
+        if let Ok(s) = std::str::from_utf8(&buf[..pos]) {
+            return SmolStr::new(s);
+        }
+    }
+    let suf = suffix as char;
+    if clean < 0.0 {
+        format_smolstr!("-${scaled:.2}{suf}")
+    } else if plus_sign && clean > 0.0 {
+        format_smolstr!("+${scaled:.2}{suf}")
     } else {
-        format_smolstr!("${:.2}{}", scaled, suffix)
+        format_smolstr!("${scaled:.2}{suf}")
     }
 }
 
+pub fn format_money(millions: f64) -> SmolStr {
+    format_money_with_sign(millions, false)
+}
+
 pub fn format_signed_money(millions: f64) -> SmolStr {
-    if !millions.is_finite() {
-        return NOT_A_READING;
-    }
-    let abs_text = format_money(millions.abs());
-    if millions > 0.0 {
-        format_smolstr!("+{abs_text}")
-    } else if millions < 0.0 {
-        format_smolstr!("-{abs_text}")
-    } else {
-        abs_text
-    }
+    format_money_with_sign(millions, true)
 }
 
 pub fn format_axis_tick(value: f64, step: f64) -> SmolStr {

@@ -132,6 +132,7 @@ pub struct FlowBaseScene {
 pub struct FlowHoverFrame {
     pub bar_index: usize,
     pub snapped_x: f32,
+    pub flow_y: f32,
     pub crosshair_y: f32,
     pub show_crosshair: bool,
     pub hover_content: ChartContent,
@@ -701,6 +702,13 @@ pub struct FlowHoverInput<'a> {
 }
 
 pub fn evaluate_flow_hover(input: FlowHoverInput<'_>) -> Option<FlowHoverFrame> {
+    evaluate_flow_hover_with_cached_breakdown(input, None)
+}
+
+pub fn evaluate_flow_hover_with_cached_breakdown(
+    input: FlowHoverInput<'_>,
+    cached_breakdown: Option<(usize, BarIssuerBreakdown)>,
+) -> Option<FlowHoverFrame> {
     let len = input.proj.bars.len();
     let base = input.base;
     if len == 0 || base.visible.end <= base.visible.start {
@@ -930,12 +938,20 @@ pub fn evaluate_flow_hover(input: FlowHoverInput<'_>) -> Option<FlowHoverFrame> 
         theme,
         input.lang,
     );
-    let breakdown = (is_pointer_hover && input.proj.selected_count > 1)
-        .then(|| input.proj.bar_breakdown(bar_index, input.matrix));
+    let breakdown = (is_pointer_hover && input.proj.selected_count > 1).then(|| {
+        if let Some((cached_idx, cached)) = cached_breakdown
+            && cached_idx == bar_index
+        {
+            cached
+        } else {
+            input.proj.bar_breakdown(bar_index, input.matrix)
+        }
+    });
 
     Some(FlowHoverFrame {
         bar_index,
         snapped_x,
+        flow_y,
         crosshair_y,
         show_crosshair: is_pointer_hover,
         hover_content,
@@ -945,6 +961,83 @@ pub fn evaluate_flow_hover(input: FlowHoverInput<'_>) -> Option<FlowHoverFrame> 
         hud,
         breakdown,
     })
+}
+
+pub fn evaluate_flow_hover_pills(
+    base: &FlowBaseScene,
+    local_y: f32,
+    theme: &Theme,
+) -> Option<(
+    f32,
+    Option<(f32, SmolStr, Color)>,
+    Option<(f32, SmolStr, Color)>,
+)> {
+    if !local_y.is_finite() {
+        return None;
+    }
+    let left_scale = base.left_axis.as_ref().map(|a| &a.scale)?;
+    let plot = base.plot;
+    let draw_top = if plot.y.is_finite() { plot.y } else { 0.0 };
+    let draw_bottom = if plot.height.is_finite() {
+        (draw_top + plot.height).max(draw_top)
+    } else {
+        draw_top
+    };
+    let crosshair_y = clamp_f32(local_y, draw_top, draw_bottom);
+    let l_val = y_to_value_band(
+        crosshair_y,
+        left_scale.min,
+        left_scale.max,
+        draw_top,
+        draw_bottom,
+    );
+    let left_pill = Some((
+        crosshair_y,
+        format_signed_money(l_val),
+        theme.palette.text_primary,
+    ));
+    let right_pill = base.right_axis.as_ref().map(|right_axis| {
+        let r_val = y_to_value_band(
+            crosshair_y,
+            right_axis.scale.min,
+            right_axis.scale.max,
+            draw_top,
+            draw_bottom,
+        );
+        (
+            crosshair_y,
+            format_axis_tick(r_val, right_axis.scale.step),
+            right_axis.accent_color,
+        )
+    });
+    Some((crosshair_y, left_pill, right_pill))
+}
+
+pub fn evaluate_issuers_hover_pill(
+    base: &IssuersBaseScene,
+    local_y: f32,
+) -> Option<(f32, (f32, SmolStr, Color))> {
+    if !local_y.is_finite() {
+        return None;
+    }
+    let plot = base.plot;
+    let draw_top = if plot.y.is_finite() { plot.y } else { 0.0 };
+    let draw_bottom = if plot.height.is_finite() {
+        (draw_top + plot.height).max(draw_top)
+    } else {
+        draw_top
+    };
+    let crosshair_y = clamp_f32(local_y, draw_top, draw_bottom);
+    let scale = &base.right_axis.scale;
+    let hover_val = y_to_value_band(crosshair_y, scale.min, scale.max, draw_top, draw_bottom);
+    Some((
+        crosshair_y,
+        (
+            crosshair_y,
+            format_axis_tick(hover_val, scale.step),
+            base.right_axis.accent_color,
+        ),
+    ))
 }
 
 pub struct IssuersBaseSceneInput<'a> {

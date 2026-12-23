@@ -104,6 +104,7 @@ pub enum PollEvent {
 pub enum PollCommand {
     RefreshNow,
     SetPriceOverlay(bool),
+    SetCountdownVisible(bool),
 }
 
 pub fn resolve_listing_meta(
@@ -210,15 +211,30 @@ async fn fetch_aligned_prices(
     )))
 }
 
+struct PriceFetchTarget<'a> {
+    market: &'a dyn MarketDataSource,
+    listing: &'a ListingKey,
+    timeframe: StatisticsTimeFrame,
+    store: &'a StatisticsStore,
+}
+
+struct PollerFlags {
+    price_overlay_enabled: bool,
+    countdown_visible: bool,
+}
+
 fn drain_price_control_commands(
     commands: &mut mpsc::Receiver<PollCommand>,
-    price_overlay_enabled: &mut bool,
+    flags: &mut PollerFlags,
 ) -> Option<bool> {
     let mut refresh_requested = false;
     loop {
         match commands.try_recv() {
             Ok(PollCommand::SetPriceOverlay(enabled)) => {
-                *price_overlay_enabled = enabled;
+                flags.price_overlay_enabled = enabled;
+            }
+            Ok(PollCommand::SetCountdownVisible(visible)) => {
+                flags.countdown_visible = visible;
             }
             Ok(PollCommand::RefreshNow) => {
                 refresh_requested = true;
@@ -230,21 +246,23 @@ fn drain_price_control_commands(
 }
 
 async fn fetch_prices_with_control(
-    market: &dyn MarketDataSource,
-    listing: &ListingKey,
-    timeframe: StatisticsTimeFrame,
-    store: &StatisticsStore,
+    target: PriceFetchTarget<'_>,
     cancel: &CancellationToken,
     commands: &mut mpsc::Receiver<PollCommand>,
-    price_overlay_enabled: &mut bool,
+    flags: &mut PollerFlags,
 ) -> Option<PriceFetchResult> {
-    if drain_price_control_commands(commands, price_overlay_enabled)? {
+    if drain_price_control_commands(commands, flags)? {
         return Some(PriceFetchResult::InterruptedByRefresh);
     }
-    if !*price_overlay_enabled || store.is_empty() {
+    if !flags.price_overlay_enabled || target.store.is_empty() {
         return Some(PriceFetchResult::Ready(None));
     }
-    let fut = fetch_aligned_prices(market, listing, timeframe, store);
+    let fut = fetch_aligned_prices(
+        target.market,
+        target.listing,
+        target.timeframe,
+        target.store,
+    );
     tokio::pin!(fut);
     loop {
         tokio::select! {
@@ -253,13 +271,16 @@ async fn fetch_prices_with_control(
             cmd = commands.recv() => {
                 match cmd {
                     Some(PollCommand::SetPriceOverlay(enabled)) => {
-                        *price_overlay_enabled = enabled;
-                        if drain_price_control_commands(commands, price_overlay_enabled)? {
+                        flags.price_overlay_enabled = enabled;
+                        if drain_price_control_commands(commands, flags)? {
                             return Some(PriceFetchResult::InterruptedByRefresh);
                         }
-                        if !*price_overlay_enabled {
+                        if !flags.price_overlay_enabled {
                             return Some(PriceFetchResult::Ready(None));
                         }
+                    }
+                    Some(PollCommand::SetCountdownVisible(visible)) => {
+                        flags.countdown_visible = visible;
                     }
                     Some(PollCommand::RefreshNow) => {
                         return Some(PriceFetchResult::InterruptedByRefresh);
@@ -271,10 +292,10 @@ async fn fetch_prices_with_control(
                 if cancel.is_cancelled() {
                     return None;
                 }
-                if drain_price_control_commands(commands, price_overlay_enabled)? {
+                if drain_price_control_commands(commands, flags)? {
                     return Some(PriceFetchResult::InterruptedByRefresh);
                 }
-                if !*price_overlay_enabled {
+                if !flags.price_overlay_enabled {
                     return Some(PriceFetchResult::Ready(None));
                 }
                 return Some(PriceFetchResult::Ready(res));
@@ -294,6 +315,7 @@ pub struct PollParams {
     pub timeframe: StatisticsTimeFrame,
     pub initial_meta: Option<ListingMeta>,
     pub show_price_overlay: bool,
+    pub countdown_visible: bool,
 }
 
 pub async fn run_statistics_poller(
@@ -310,8 +332,12 @@ pub async fn run_statistics_poller(
         timeframe,
         mut initial_meta,
         show_price_overlay,
+        countdown_visible,
     } = params;
-    let mut price_overlay_enabled = show_price_overlay;
+    let mut flags = PollerFlags {
+        price_overlay_enabled: show_price_overlay,
+        countdown_visible,
+    };
     let mut last_store: Option<Arc<StatisticsStore>> = None;
 
     loop {
@@ -342,12 +368,15 @@ pub async fn run_statistics_poller(
                 cmd = commands.recv() => {
                     match cmd {
                         Some(PollCommand::SetPriceOverlay(enabled)) => {
-                            price_overlay_enabled = enabled;
+                            flags.price_overlay_enabled = enabled;
                             if !enabled
                                 && sender.send_event(PollEvent::PriceOverlay(None)).await.is_err()
                             {
                                 return;
                             }
+                        }
+                        Some(PollCommand::SetCountdownVisible(visible)) => {
+                            flags.countdown_visible = visible;
                         }
                         Some(PollCommand::RefreshNow) => {}
                         None => return,
@@ -357,12 +386,12 @@ pub async fn run_statistics_poller(
                     if cancel.is_cancelled() {
                         return;
                     }
-                    let prev_overlay = price_overlay_enabled;
-                    if drain_price_control_commands(&mut commands, &mut price_overlay_enabled).is_none() {
+                    let prev_overlay = flags.price_overlay_enabled;
+                    if drain_price_control_commands(&mut commands, &mut flags).is_none() {
                         return;
                     }
                     if prev_overlay
-                        && !price_overlay_enabled
+                        && !flags.price_overlay_enabled
                         && sender.send_event(PollEvent::PriceOverlay(None)).await.is_err()
                     {
                         return;
@@ -374,15 +403,17 @@ pub async fn run_statistics_poller(
 
         let scheduled = match outcome {
             Ok(Ok(store)) => {
-                let prices = if price_overlay_enabled && !store.is_empty() {
+                let prices = if flags.price_overlay_enabled && !store.is_empty() {
                     match fetch_prices_with_control(
-                        market.as_ref(),
-                        &listing,
-                        timeframe,
-                        store.as_ref(),
+                        PriceFetchTarget {
+                            market: market.as_ref(),
+                            listing: &listing,
+                            timeframe,
+                            store: store.as_ref(),
+                        },
                         &cancel,
                         &mut commands,
-                        &mut price_overlay_enabled,
+                        &mut flags,
                     )
                     .await
                     {
@@ -443,17 +474,47 @@ pub async fn run_statistics_poller(
                 if now >= deadline {
                     break;
                 }
-                let wait_until = deadline
-                    .checked_sub(Duration::from_secs(next_tick_secs))
-                    .unwrap_or(deadline);
+                let wait_until = if flags.countdown_visible {
+                    deadline
+                        .checked_sub(Duration::from_secs(next_tick_secs))
+                        .unwrap_or(deadline)
+                } else {
+                    deadline
+                };
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => return,
                     cmd = commands.recv() => {
                         match cmd {
                             Some(PollCommand::RefreshNow) => break,
+                            Some(PollCommand::SetCountdownVisible(visible)) => {
+                                let was_visible = flags.countdown_visible;
+                                flags.countdown_visible = visible;
+                                if visible && !was_visible {
+                                    let now = Instant::now();
+                                    if now >= deadline {
+                                        break;
+                                    }
+                                    let remaining = deadline
+                                        .saturating_duration_since(now)
+                                        .as_millis()
+                                        .div_ceil(1_000) as u64;
+                                    let remaining = remaining.min(REFRESH_INTERVAL.as_secs());
+                                    if remaining > 0 {
+                                        last_reported = remaining;
+                                        next_tick_secs = remaining.saturating_sub(1);
+                                        if sender
+                                            .send_event(PollEvent::CountdownTick(remaining))
+                                            .await
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
                             Some(PollCommand::SetPriceOverlay(enabled)) => {
-                                price_overlay_enabled = enabled;
+                                flags.price_overlay_enabled = enabled;
                                 if !enabled {
                                     if sender
                                         .send_event(PollEvent::PriceOverlay(None))
@@ -464,13 +525,15 @@ pub async fn run_statistics_poller(
                                     }
                                 } else if let Some(store) = last_store.as_ref() {
                                     match fetch_prices_with_control(
-                                        market.as_ref(),
-                                        &listing,
-                                        timeframe,
-                                        store.as_ref(),
+                                        PriceFetchTarget {
+                                            market: market.as_ref(),
+                                            listing: &listing,
+                                            timeframe,
+                                            store: store.as_ref(),
+                                        },
                                         &cancel,
                                         &mut commands,
-                                        &mut price_overlay_enabled,
+                                        &mut flags,
                                     )
                                     .await
                                     {
@@ -495,6 +558,9 @@ pub async fn run_statistics_poller(
                         let now = Instant::now();
                         if now >= deadline {
                             break;
+                        }
+                        if !flags.countdown_visible {
+                            continue;
                         }
                         let remaining = deadline
                             .saturating_duration_since(now)
@@ -525,8 +591,11 @@ pub async fn run_statistics_poller(
                     cmd = commands.recv() => {
                         match cmd {
                             Some(PollCommand::RefreshNow) => break,
+                            Some(PollCommand::SetCountdownVisible(visible)) => {
+                                flags.countdown_visible = visible;
+                            }
                             Some(PollCommand::SetPriceOverlay(enabled)) => {
-                                price_overlay_enabled = enabled;
+                                flags.price_overlay_enabled = enabled;
                                 if !enabled {
                                     if sender
                                         .send_event(PollEvent::PriceOverlay(None))
@@ -537,13 +606,15 @@ pub async fn run_statistics_poller(
                                     }
                                 } else if let Some(store) = last_store.as_ref() {
                                     match fetch_prices_with_control(
-                                        market.as_ref(),
-                                        &listing,
-                                        timeframe,
-                                        store.as_ref(),
+                                        PriceFetchTarget {
+                                            market: market.as_ref(),
+                                            listing: &listing,
+                                            timeframe,
+                                            store: store.as_ref(),
+                                        },
                                         &cancel,
                                         &mut commands,
-                                        &mut price_overlay_enabled,
+                                        &mut flags,
                                     )
                                     .await
                                     {

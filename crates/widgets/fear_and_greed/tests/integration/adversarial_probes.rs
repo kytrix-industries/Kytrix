@@ -260,7 +260,6 @@ fn probe_analytics_single_point_all_zero_all_10000_and_holiday_gaps() {
     assert_eq!(single.index_range_for_last_days(30), (0, 1));
     let sum_single = single.window_summary(0, 1, 5000);
     assert_eq!(sum_single.stats.count, 1);
-    assert_eq!(sum_single.median_bps, Some(5000));
     assert_eq!(sum_single.percentile_rank, Some(50));
 
     let mut vp = SentimentViewport::default();
@@ -317,7 +316,6 @@ fn probe_analytics_single_point_all_zero_all_10000_and_holiday_gaps() {
         assert_eq!(store.reference.yearly_range_ratio, Some(0.5));
         let ws = store.window_summary(0, 40, score);
         assert_eq!(ws.stats.mean_bps, Some(score));
-        assert_eq!(ws.median_bps, Some(score));
         assert_eq!(ws.percentile_rank, Some(50));
     }
 

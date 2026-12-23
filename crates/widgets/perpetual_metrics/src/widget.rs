@@ -11,7 +11,7 @@ use time::UtcOffset;
 use tokio::sync::mpsc;
 use ui::{
     kit::icon::IconName,
-    math::{LogicalPoint, LogicalSize},
+    math::{LogicalPoint, LogicalSize, clamp_f32},
     style::Cursor,
     tree::NodeId,
 };
@@ -44,14 +44,16 @@ use crate::{
     },
     metrics::common::{
         BaseSceneInput, BuiltBaseScene, HoverEvalInput, MetricMode, SceneScratch, build_base_scene,
-        evaluate_hover, make_plot_rect,
+        evaluate_hover, evaluate_hover_pills, make_plot_rect,
     },
     model::{AlignedPriceSeries, ListingMeta, MetricKind, PerpetualMetricsWarm, StatisticsStore},
     sync::{
         PollCommand, PollEvent, PollParams, StatisticsError, resolve_listing_meta,
         run_statistics_poller,
     },
-    view::{StatsView, StatusOverlayKind, ViewAction},
+    view::{
+        COUNTDOWN_HIDE_PANE_WIDTH_PX, StatsView, StatusOverlayKind, ToolbarSyncState, ViewAction,
+    },
     viewport::{StatsViewport, VisibleRange},
 };
 
@@ -216,9 +218,12 @@ struct PerpetualMetricsBody<M: PerpetualMetric> {
     base_scene_builds: u64,
     hover_updates: u64,
     hover_local: Option<(f32, f32)>,
+    last_hover_state: Option<(usize, i32)>,
+    last_hover_index: Option<usize>,
     drag_state: Option<DragState>,
     refresh_in_flight: bool,
     countdown_secs: Option<u64>,
+    last_countdown_poller_active: bool,
     waiting_kind: Option<WaitingKind>,
     last_error: Option<StatisticsError>,
     seen_catalog_gen: u64,
@@ -495,6 +500,7 @@ impl<M: PerpetualMetric> PerpetualMetricsBody<M> {
         let view = StatsView::mount(body_slot, ctx);
         let pane_w = view.measure_pane_width(ctx.ui.window);
         let est_plot = view.estimate_plot_size(ctx.ui.window);
+        let countdown_poller_active = ctx.is_visible() && pane_w >= COUNTDOWN_HIDE_PANE_WIDTH_PX;
         Self {
             view,
             channel: WidgetChannel::new(64, ctx.host.dispatcher.clone()),
@@ -509,9 +515,12 @@ impl<M: PerpetualMetric> PerpetualMetricsBody<M> {
             base_scene_builds: 0,
             hover_updates: 0,
             hover_local: None,
+            last_hover_state: None,
+            last_hover_index: None,
             drag_state: None,
             refresh_in_flight: false,
             countdown_secs: None,
+            last_countdown_poller_active: countdown_poller_active,
             waiting_kind: None,
             last_error: None,
             seen_catalog_gen: combined_catalog_gen(ctx),
@@ -585,6 +594,48 @@ impl<M: PerpetualMetric> PerpetualMetricsBody<M> {
         }
     }
 
+    fn want_countdown_poller(&self, ctx: &WidgetContext<'_>) -> bool {
+        ctx.is_visible() && self.last_pane_width >= COUNTDOWN_HIDE_PANE_WIDTH_PX
+    }
+
+    fn sync_countdown_poller(&mut self, ctx: &WidgetContext<'_>) {
+        let want = self.want_countdown_poller(ctx);
+        if want != self.last_countdown_poller_active {
+            self.last_countdown_poller_active = want;
+            if let Some(tx) = &self.poll_commands {
+                let _ = tx.try_send(PollCommand::SetCountdownVisible(want));
+            }
+        }
+    }
+
+    fn snapped_hover_state(&self, local_x: f32, local_y: f32, dpr: f32) -> Option<(usize, i32)> {
+        let store = self.store.as_ref()?;
+        let base = self.last_base_scene.as_ref()?;
+        let len = store.len();
+        if len == 0 || base.visible.end <= base.visible.start || !local_y.is_finite() {
+            return None;
+        }
+        let idx = base.proj.x_to_index(local_x, len)?;
+        let draw_top = if base.plot.y.is_finite() {
+            base.plot.y
+        } else {
+            0.0
+        };
+        let draw_bottom = if base.plot.height.is_finite() {
+            (draw_top + base.plot.height).max(draw_top)
+        } else {
+            draw_top
+        };
+        let cy = clamp_f32(local_y, draw_top, draw_bottom);
+        let dpr = if dpr.is_finite() && dpr > 0.0 {
+            dpr
+        } else {
+            1.0
+        };
+        let y_q = (cy * dpr + 0.5).floor() as i32;
+        Some((idx, y_q))
+    }
+
     fn spawn_poller(
         &mut self,
         market: Arc<dyn MarketDataSource>,
@@ -593,9 +644,11 @@ impl<M: PerpetualMetric> PerpetualMetricsBody<M> {
         timeframe: StatisticsTimeFrame,
         meta: Option<ListingMeta>,
         show_price_overlay: bool,
+        countdown_visible: bool,
     ) {
         let (cmd_tx, cmd_rx) = mpsc::channel(8);
         self.poll_commands = Some(cmd_tx);
+        self.last_countdown_poller_active = countdown_visible;
         let sender = self.channel.sender();
         let params = PollParams {
             metric: M::METRIC,
@@ -603,6 +656,7 @@ impl<M: PerpetualMetric> PerpetualMetricsBody<M> {
             timeframe,
             initial_meta: meta,
             show_price_overlay,
+            countdown_visible,
         };
         self.streams.start_or_replace((), move |_epoch, cancel| {
             run_statistics_poller(market, catalog, params, cmd_rx, cancel, sender)
@@ -622,6 +676,8 @@ impl<M: PerpetualMetric> PerpetualMetricsBody<M> {
         self.prices = None;
         self.last_base_scene = None;
         self.hover_local = None;
+        self.last_hover_state = None;
+        self.last_hover_index = None;
         self.refresh_in_flight = false;
         self.countdown_secs = None;
         self.waiting_kind = None;
@@ -666,6 +722,7 @@ impl<M: PerpetualMetric> PerpetualMetricsBody<M> {
         );
         self.view.clear_chart_surface(ctx.ui.window);
         let meta = self.active_meta.clone();
+        let countdown_visible = self.want_countdown_poller(ctx);
         self.spawn_poller(
             market,
             catalog,
@@ -673,6 +730,7 @@ impl<M: PerpetualMetric> PerpetualMetricsBody<M> {
             tab.config.timeframe,
             meta,
             tab.config.show_price_overlay,
+            countdown_visible,
         );
     }
 
@@ -770,26 +828,32 @@ impl<M: PerpetualMetric> PerpetualMetricsBody<M> {
         }
     }
 
+    fn toolbar_sync_state(
+        &self,
+        tab: &InstrumentTabSlot<PerpetualMetricsTabConfig<M::Mode>, PerpetualMetricsWarm>,
+    ) -> ToolbarSyncState {
+        let has_selection = tab.selection.is_some();
+        let eff_mode = self.effective_mode(tab.config.mode);
+        ToolbarSyncState {
+            has_selection,
+            mode_idx: eff_mode.index(),
+            mode_disabled: !has_selection || !self.has_notional(),
+            timeframe: tab.config.timeframe,
+            show_price_overlay: tab.config.show_price_overlay,
+            refresh_in_flight: self.refresh_in_flight,
+            countdown_secs: self.countdown_secs,
+            pane_w: self.last_pane_width,
+        }
+    }
+
     fn sync_toolbar_in_place(
         &mut self,
         tab: &InstrumentTabSlot<PerpetualMetricsTabConfig<M::Mode>, PerpetualMetricsWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
-        let has_selection = tab.selection.is_some();
-        let eff_mode = self.effective_mode(tab.config.mode);
-        let mode_disabled = !has_selection || !self.has_notional();
-        self.view.sync_toolbar(
-            ctx.ui.window,
-            &ctx.ui.theme,
-            &ctx.host.language,
-            has_selection,
-            eff_mode.index(),
-            mode_disabled,
-            tab.config.timeframe,
-            tab.config.show_price_overlay,
-            self.refresh_in_flight,
-            self.countdown_secs,
-        );
+        let state = self.toolbar_sync_state(tab);
+        self.view
+            .sync_toolbar(ctx.ui.window, &ctx.ui.theme, &ctx.host.language, state);
     }
 
     fn flush_dirty(
@@ -813,6 +877,8 @@ impl<M: PerpetualMetric> PerpetualMetricsBody<M> {
             if dirty.contains(DirtyFlags::STATUS_OVERLAY) || dirty.contains(DirtyFlags::BASE_SCENE)
             {
                 self.last_base_scene = None;
+                self.last_hover_state = None;
+                self.last_hover_index = None;
                 self.view.clear_chart_surface(ctx.ui.window);
             }
             return;
@@ -832,11 +898,15 @@ impl<M: PerpetualMetric> PerpetualMetricsBody<M> {
     ) {
         let Some(store) = self.store.as_ref() else {
             self.last_base_scene = None;
+            self.last_hover_state = None;
+            self.last_hover_index = None;
             self.view.clear_chart_surface(ctx.ui.window);
             return;
         };
         if store.is_empty() {
             self.last_base_scene = None;
+            self.last_hover_state = None;
+            self.last_hover_index = None;
             self.view.clear_chart_surface(ctx.ui.window);
             return;
         }
@@ -851,7 +921,7 @@ impl<M: PerpetualMetric> PerpetualMetricsBody<M> {
 
         let eff_mode = self.effective_mode(tab.config.mode);
         let metric_mode = M::to_metric_mode(eff_mode);
-        let built = build_base_scene(
+        let mut built = build_base_scene(
             BaseSceneInput {
                 metric: M::METRIC,
                 mode: metric_mode,
@@ -875,14 +945,15 @@ impl<M: PerpetualMetric> PerpetualMetricsBody<M> {
         self.view.sync_base_scene(
             ctx.ui.window,
             &ctx.ui.theme,
-            &built,
+            &mut built,
             canvas_w,
             canvas_h,
             show_jump,
         );
 
-        let hover_frame = self.hover_local.and_then(|(lx, ly)| {
-            evaluate_hover(
+        let dpr = ctx.ui.window.scale().value().max(1.0);
+        if let Some((lx, ly)) = self.hover_local {
+            let hover_frame = evaluate_hover(
                 HoverEvalInput {
                     metric: M::METRIC,
                     mode: metric_mode,
@@ -897,16 +968,37 @@ impl<M: PerpetualMetric> PerpetualMetricsBody<M> {
                     lang: &ctx.host.language,
                 },
                 &mut self.scratch,
-            )
-        });
-        self.view.sync_hover_frame(
-            ctx.ui.window,
-            &ctx.ui.theme,
-            hover_frame.as_ref(),
-            Some(&built.rest_hud),
-            canvas_w,
-            canvas_h,
-        );
+            );
+            if let Some(frame) = &hover_frame {
+                let y_q = (frame.crosshair_y * dpr + 0.5).floor() as i32;
+                self.last_hover_state = Some((frame.hovered_index, y_q));
+                self.last_hover_index = Some(frame.hovered_index);
+            } else {
+                self.last_hover_state = None;
+                self.last_hover_index = None;
+            }
+            self.view.sync_hover_frame(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                hover_frame,
+                Some(&built.rest_hud),
+                canvas_w,
+                canvas_h,
+            );
+        } else {
+            self.last_hover_state = None;
+            self.last_hover_index = None;
+            if self.view.is_hover_shown() {
+                self.view.sync_hover_frame(
+                    ctx.ui.window,
+                    &ctx.ui.theme,
+                    None,
+                    None,
+                    canvas_w,
+                    canvas_h,
+                );
+            }
+        }
         self.last_base_scene = Some(built);
     }
 
@@ -923,10 +1015,27 @@ impl<M: PerpetualMetric> PerpetualMetricsBody<M> {
         };
         let canvas_w = self.last_plot_size.width.value();
         let canvas_h = self.last_plot_size.height.value();
-        let eff_mode = self.effective_mode(tab.config.mode);
-        let metric_mode = M::to_metric_mode(eff_mode);
-        let hover_frame = self.hover_local.and_then(|(lx, ly)| {
-            evaluate_hover(
+        let dpr = ctx.ui.window.scale().value().max(1.0);
+        let next_state = self
+            .hover_local
+            .and_then(|(lx, ly)| self.snapped_hover_state(lx, ly, dpr));
+
+        if let (Some((lx, ly)), Some((idx, y_q))) = (self.hover_local, next_state) {
+            if self.last_hover_index == Some(idx)
+                && self.view.is_hover_shown()
+                && let Some((cy, left_pill, right_pill)) =
+                    evaluate_hover_pills(base, self.active_meta.as_ref(), ly, &ctx.ui.theme)
+            {
+                self.view
+                    .sync_hover_y_only(ctx.ui.window, cy, left_pill, right_pill, canvas_h);
+                self.last_hover_state = Some((idx, y_q));
+                self.hover_updates = self.hover_updates.wrapping_add(1);
+                HOVER_UPDATE_COUNTER.with(|c| c.set(c.get().wrapping_add(1)));
+                return;
+            }
+            let eff_mode = self.effective_mode(tab.config.mode);
+            let metric_mode = M::to_metric_mode(eff_mode);
+            let hover_frame = evaluate_hover(
                 HoverEvalInput {
                     metric: M::METRIC,
                     mode: metric_mode,
@@ -941,16 +1050,35 @@ impl<M: PerpetualMetric> PerpetualMetricsBody<M> {
                     lang: &ctx.host.language,
                 },
                 &mut self.scratch,
-            )
-        });
-        self.view.sync_hover_frame(
-            ctx.ui.window,
-            &ctx.ui.theme,
-            hover_frame.as_ref(),
-            Some(&base.rest_hud),
-            canvas_w,
-            canvas_h,
-        );
+            );
+            if let Some(frame) = &hover_frame {
+                let fy_q = (frame.crosshair_y * dpr + 0.5).floor() as i32;
+                self.last_hover_state = Some((frame.hovered_index, fy_q));
+                self.last_hover_index = Some(frame.hovered_index);
+            } else {
+                self.last_hover_state = None;
+                self.last_hover_index = None;
+            }
+            self.view.sync_hover_frame(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                hover_frame,
+                Some(&base.rest_hud),
+                canvas_w,
+                canvas_h,
+            );
+        } else {
+            self.last_hover_state = None;
+            self.last_hover_index = None;
+            self.view.sync_hover_frame(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                None,
+                Some(&base.rest_hud),
+                canvas_w,
+                canvas_h,
+            );
+        }
         self.hover_updates = self.hover_updates.wrapping_add(1);
         HOVER_UPDATE_COUNTER.with(|c| c.set(c.get().wrapping_add(1)));
     }
@@ -1044,6 +1172,8 @@ impl<M: PerpetualMetric> InstrumentTabBehavior for PerpetualMetricsBody<M> {
         self.prices = None;
         self.last_base_scene = None;
         self.hover_local = None;
+        self.last_hover_state = None;
+        self.last_hover_index = None;
         self.refresh_in_flight = false;
         self.countdown_secs = None;
         self.waiting_kind = None;
@@ -1125,6 +1255,7 @@ impl<M: PerpetualMetric> InstrumentTabBehavior for PerpetualMetricsBody<M> {
                     self.set_waiting(tab, WaitingKind::Connecting, ctx);
                 }
                 self.flush_dirty(tab, ctx, dirty);
+                let countdown_visible = self.want_countdown_poller(ctx);
                 self.spawn_poller(
                     market,
                     catalog,
@@ -1132,6 +1263,7 @@ impl<M: PerpetualMetric> InstrumentTabBehavior for PerpetualMetricsBody<M> {
                     tab.config.timeframe,
                     Some(meta),
                     tab.config.show_price_overlay,
+                    countdown_visible,
                 );
             }
             Err(StatisticsError::MarketUnloaded { .. }) => {
@@ -1177,6 +1309,8 @@ impl<M: PerpetualMetric> InstrumentTabBehavior for PerpetualMetricsBody<M> {
         self.poll_commands = None;
         self.view.clear_actions();
         self.hover_local = None;
+        self.last_hover_state = None;
+        self.last_hover_index = None;
 
         if let Some(store) = self.store.clone() {
             tab.warm = Some(PerpetualMetricsWarm {
@@ -1236,8 +1370,10 @@ impl<M: PerpetualMetric> InstrumentTabBehavior for PerpetualMetricsBody<M> {
         let pane_w = self.view.measure_pane_width(ctx.ui.window);
         if (pane_w - self.last_pane_width).abs() > 0.5 {
             self.last_pane_width = pane_w;
-            self.view.sync_countdown(ctx.ui.window, self.countdown_secs);
+            self.view
+                .sync_countdown(ctx.ui.window, self.countdown_secs, pane_w);
         }
+        self.sync_countdown_poller(ctx);
 
         if let Some(actual) = self.view.measure_plot_size(ctx.ui.window) {
             let dw = (actual.width.value() - self.last_plot_size.width.value()).abs();
@@ -1341,14 +1477,23 @@ impl<M: PerpetualMetric> InstrumentTabBehavior for PerpetualMetricsBody<M> {
                     } else if self.has_chart_data()
                         && !self.is_status_overlay_visible()
                         && let Some(local) = self.view.to_canvas_local(ctx.ui.window, screen_pos)
-                        && self.hover_local != Some(local)
                     {
                         self.hover_local = Some(local);
-                        dirty.insert(DirtyFlags::HOVER_ONLY);
+                        let dpr = ctx.ui.window.scale().value().max(1.0);
+                        let next_state = self.snapped_hover_state(local.0, local.1, dpr);
+                        if dirty.contains(DirtyFlags::BASE_SCENE)
+                            || next_state != self.last_hover_state
+                        {
+                            dirty.insert(DirtyFlags::HOVER_ONLY);
+                        }
                     }
                 }
                 ViewAction::PlotPointerLeave => {
-                    if self.drag_state.is_none() && self.hover_local.take().is_some() {
+                    if self.drag_state.is_none()
+                        && (self.hover_local.take().is_some()
+                            || self.last_hover_state.is_some()
+                            || self.view.is_hover_shown())
+                    {
                         dirty.insert(DirtyFlags::HOVER_ONLY);
                     }
                 }
@@ -1362,7 +1507,10 @@ impl<M: PerpetualMetric> InstrumentTabBehavior for PerpetualMetricsBody<M> {
                             self.view.plot_canvas_box(),
                             Cursor::Grabbing,
                         );
-                        if self.hover_local.take().is_some() {
+                        if self.hover_local.take().is_some()
+                            || self.last_hover_state.is_some()
+                            || self.view.is_hover_shown()
+                        {
                             dirty.insert(DirtyFlags::HOVER_ONLY);
                         }
                     }
@@ -1371,7 +1519,12 @@ impl<M: PerpetualMetric> InstrumentTabBehavior for PerpetualMetricsBody<M> {
                     if matches!(self.drag_state, Some(DragState::Pan { .. })) {
                         self.drag_state = None;
                         ctx.ui.window.release_pointer(self.view.plot_canvas_box());
-                        dirty.insert(DirtyFlags::HOVER_ONLY);
+                        if self.hover_local.is_some()
+                            || self.last_hover_state.is_some()
+                            || self.view.is_hover_shown()
+                        {
+                            dirty.insert(DirtyFlags::HOVER_ONLY);
+                        }
                     }
                 }
                 ViewAction::PlotWheel {
@@ -1479,45 +1632,87 @@ impl<M: PerpetualMetric> InstrumentTabBehavior for PerpetualMetricsBody<M> {
                     meta,
                     next_refresh_secs,
                 } => {
+                    let was_refreshing = self.refresh_in_flight;
+                    let prev_countdown = self.countdown_secs;
                     self.refresh_in_flight = false;
                     self.countdown_secs = Some(next_refresh_secs);
-                    if meta.is_some() {
-                        self.active_meta = meta;
-                    }
-                    if let Some(prev_store) = &self.store
-                        && !prev_store.is_empty()
-                    {
-                        self.viewport
-                            .reconcile_after_snapshot(prev_store.timestamps(), store.timestamps());
+                    let meta_changed = if let Some(next_meta) = meta {
+                        let changed = self.active_meta.as_ref() != Some(&next_meta);
+                        self.active_meta = Some(next_meta);
+                        changed
                     } else {
-                        self.viewport.clamp(store.len());
-                    }
-                    self.prices = if active_tab.config.show_price_overlay {
+                        false
+                    };
+                    let next_prices = if active_tab.config.show_price_overlay {
                         prices
                     } else {
                         None
                     };
+                    let store_changed = match &self.store {
+                        Some(prev) => !prev.data_eq(&store),
+                        None => true,
+                    };
+                    let prices_changed = match (&self.prices, &next_prices) {
+                        (Some(a), Some(b)) => !a.data_eq(b),
+                        (None, None) => false,
+                        _ => true,
+                    };
+                    let status_was_non_ready = self.waiting_kind.is_some()
+                        || self.last_error.is_some()
+                        || self.last_base_scene.is_none();
+
+                    if store_changed {
+                        if let Some(prev_store) = &self.store
+                            && !prev_store.is_empty()
+                        {
+                            self.viewport.reconcile_after_snapshot(
+                                prev_store.timestamps(),
+                                store.timestamps(),
+                            );
+                        } else {
+                            self.viewport.clamp(store.len());
+                        }
+                    }
+                    self.prices = next_prices;
                     self.last_error = None;
                     if store.is_empty() {
                         self.store = Some(store);
                         self.hover_local = None;
+                        self.last_hover_state = None;
+                        self.last_hover_index = None;
                         self.last_base_scene = None;
                         self.set_waiting(active_tab, WaitingKind::NoData, ctx);
+                        dirty.insert(DirtyFlags::STATUS_OVERLAY);
                     } else {
                         self.store = Some(store);
-                        self.waiting_kind = None;
-                        active_tab.status = WidgetStatusState::Ready;
-                        active_tab.has_content = true;
-                        ctx.set_status(active_tab.status.clone(), true);
-                        dirty.insert(DirtyFlags::BASE_SCENE);
+                        if status_was_non_ready {
+                            self.waiting_kind = None;
+                            active_tab.status = WidgetStatusState::Ready;
+                            active_tab.has_content = true;
+                            ctx.set_status(active_tab.status.clone(), true);
+                            dirty.insert(DirtyFlags::STATUS_OVERLAY);
+                        }
+                        if store_changed || prices_changed || meta_changed || status_was_non_ready {
+                            dirty.insert(DirtyFlags::BASE_SCENE);
+                        }
                     }
-                    dirty.insert(DirtyFlags::TOOLBAR);
-                    dirty.insert(DirtyFlags::STATUS_OVERLAY);
+                    if was_refreshing
+                        || prev_countdown != self.countdown_secs
+                        || meta_changed
+                        || store_changed
+                    {
+                        dirty.insert(DirtyFlags::TOOLBAR);
+                    }
                 }
                 PollEvent::PriceOverlay(prices) => {
                     if active_tab.config.show_price_overlay {
+                        let changed = match (&self.prices, &prices) {
+                            (Some(a), Some(b)) => !a.data_eq(b),
+                            (None, None) => false,
+                            _ => true,
+                        };
                         self.prices = prices;
-                        if self.has_chart_data() {
+                        if changed && self.has_chart_data() {
                             dirty.insert(DirtyFlags::BASE_SCENE);
                         }
                     } else {
@@ -1527,7 +1722,11 @@ impl<M: PerpetualMetric> InstrumentTabBehavior for PerpetualMetricsBody<M> {
                 PollEvent::CountdownTick(remaining) => {
                     self.countdown_secs = Some(remaining);
                     if !dirty.contains(DirtyFlags::TOOLBAR) {
-                        self.view.sync_countdown(ctx.ui.window, self.countdown_secs);
+                        self.view.sync_countdown(
+                            ctx.ui.window,
+                            self.countdown_secs,
+                            self.last_pane_width,
+                        );
                     }
                 }
                 PollEvent::Failed(err) => {
@@ -1545,6 +1744,8 @@ impl<M: PerpetualMetric> InstrumentTabBehavior for PerpetualMetricsBody<M> {
                                 self.store = None;
                                 self.prices = None;
                                 self.last_base_scene = None;
+                                self.last_hover_state = None;
+                                self.last_hover_index = None;
                                 self.view.clear_chart_surface(ctx.ui.window);
                                 self.set_waiting(
                                     active_tab,
@@ -1594,20 +1795,9 @@ impl<M: PerpetualMetric> InstrumentTabBehavior for PerpetualMetricsBody<M> {
         ctx.surface
             .refresh_presentation(&mut ctx.ui, &ctx.host.language);
 
-        let has_selection = active_tab.selection.is_some();
-        let eff_mode = self.effective_mode(active_tab.config.mode);
-        let mode_disabled = !has_selection || !self.has_notional();
-        self.view.apply_theme_or_locale(
-            &mut ctx.ui,
-            &ctx.host.language,
-            has_selection,
-            eff_mode.index(),
-            mode_disabled,
-            active_tab.config.timeframe,
-            active_tab.config.show_price_overlay,
-            self.refresh_in_flight,
-            self.countdown_secs,
-        );
+        let state = self.toolbar_sync_state(active_tab);
+        self.view
+            .apply_theme_or_locale(&mut ctx.ui, &ctx.host.language, state);
 
         let overlay_kind = self.status_overlay_kind();
         self.view
@@ -1617,6 +1807,8 @@ impl<M: PerpetualMetric> InstrumentTabBehavior for PerpetualMetricsBody<M> {
             self.rebuild_base_scene(active_tab, ctx);
         } else {
             self.last_base_scene = None;
+            self.last_hover_state = None;
+            self.last_hover_index = None;
             self.view.clear_chart_surface(ctx.ui.window);
         }
     }

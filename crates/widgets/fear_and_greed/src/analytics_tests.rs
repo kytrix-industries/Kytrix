@@ -120,13 +120,6 @@ proptest! {
         if expected_count > 0 {
             let mut slice: Vec<u16> = history[start..end].iter().map(|p| p.score_bps).collect();
             slice.sort_unstable();
-            let mid = slice.len() / 2;
-            let expected_median = if slice.len() % 2 == 1 {
-                slice[mid]
-            } else {
-                (u32::from(slice[mid - 1]) + u32::from(slice[mid])).div_ceil(2) as u16
-            };
-            prop_assert_eq!(summary.median_bps, Some(expected_median));
 
             let mut below = 0_usize;
             let mut equal = 0_usize;
@@ -143,7 +136,6 @@ proptest! {
             prop_assert_eq!(summary.min_point.map(|p| p.score_bps), Some(slice[0]));
             prop_assert_eq!(summary.max_point.map(|p| p.score_bps), Some(slice[slice.len() - 1]));
         } else {
-            prop_assert_eq!(summary.median_bps, None);
             prop_assert_eq!(summary.percentile_rank, None);
         }
 

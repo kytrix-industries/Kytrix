@@ -47,7 +47,8 @@ use crate::{
     chart::outcome_color,
     clock::{
         IMMINENT_WINDOW_MS, format_calendar_date, format_countdown_hms, format_imminent_badge,
-        is_event_past, local_date_and_hhmm, local_today, parse_calendar_date,
+        local_date_and_hhmm, local_today, next_countdown_or_elapsed_boundary_ms,
+        next_imminent_bucket_boundary_ms, parse_calendar_date,
     },
     config::{
         AlertScope, CategoryMask, DateRangePreset, EconomicCalendarConfig, HistoryPeriod,
@@ -414,6 +415,7 @@ struct SlotCellSync<'a> {
     show_surprise: bool,
     show_cat: bool,
     force: bool,
+    layout_force: bool,
 }
 
 struct StickySyncInput<'a> {
@@ -528,6 +530,8 @@ struct RowHoverCardDom {
     val_surprise: NodeId,
     revised_node: NodeId,
     last_event_id: Option<SmolStr>,
+    last_hovered_row: Option<usize>,
+    last_countdown_sec: i64,
     last_countdown: SmolStr,
     last_title: SmolStr,
     last_meta_text: SmolStr,
@@ -791,6 +795,8 @@ impl RowHoverCardDom {
             val_surprise,
             revised_node,
             last_event_id: None,
+            last_hovered_row: None,
+            last_countdown_sec: i64::MIN,
             last_countdown: SmolStr::new_static(""),
             last_title: SmolStr::new_static(""),
             last_meta_text: SmolStr::new_static(""),
@@ -806,9 +812,10 @@ impl RowHoverCardDom {
     fn show_event(
         &mut self,
         window: &mut Window,
-        theme: &Theme,
+        theme: &Arc<Theme>,
         lang: &LanguageState,
         event: &IndexedEvent,
+        row_idx: usize,
         zone: UtcOffset,
         now_ms: UnixMillis,
         screen_pos: LogicalPoint,
@@ -817,15 +824,33 @@ impl RowHoverCardDom {
             self.surface_painted = true;
             self.handle.apply_theme(window, theme);
         }
-        self.last_anchor_pos.set(Some(screen_pos));
-        self.is_visible.set(true);
-        *self.theme_ref.borrow_mut() = Arc::new(theme.clone());
+        {
+            let mut tr_ref = self.theme_ref.borrow_mut();
+            if !Arc::ptr_eq(&*tr_ref, theme) {
+                *tr_ref = Arc::clone(theme);
+            }
+        }
 
         let tr = lang.translate();
         let p = theme.palette;
-
-        let cd_str = format_countdown_or_elapsed(event.at_ms, now_ms.as_i64(), tr);
+        let now_sec = now_ms.as_i64().div_euclid(1_000);
         let same_event = self.last_event_id.as_deref() == Some(event.raw.event_id.as_str());
+
+        if self.is_visible.get() && same_event && self.last_hovered_row == Some(row_idx) {
+            if now_sec != self.last_countdown_sec {
+                self.last_countdown_sec = now_sec;
+                let cd_str = format_countdown_or_elapsed(event.at_ms, now_ms.as_i64(), tr);
+                if self.last_countdown != cd_str {
+                    self.last_countdown = cd_str.clone();
+                    window.set_text_paint_only(self.countdown, cd_str);
+                }
+            }
+            return;
+        }
+
+        self.last_anchor_pos.set(Some(screen_pos));
+        self.is_visible.set(true);
+        self.last_hovered_row = Some(row_idx);
 
         if !same_event {
             self.last_event_id = Some(event.raw.event_id.clone());
@@ -956,9 +981,13 @@ impl RowHoverCardDom {
             self.last_revised_visible = Some(rev_vis);
         }
 
-        if self.last_countdown != cd_str || !same_event {
-            self.last_countdown = cd_str.clone();
-            window.set_text_paint_only(self.countdown, cd_str);
+        if !same_event || now_sec != self.last_countdown_sec {
+            self.last_countdown_sec = now_sec;
+            let cd_str = format_countdown_or_elapsed(event.at_ms, now_ms.as_i64(), tr);
+            if self.last_countdown != cd_str || !same_event {
+                self.last_countdown = cd_str.clone();
+                window.set_text_paint_only(self.countdown, cd_str);
+            }
         }
 
         self.handle.show_at_point(window, screen_pos, None, theme);
@@ -966,10 +995,16 @@ impl RowHoverCardDom {
 
     fn hide(&mut self, window: &mut Window, theme: &Theme) {
         self.is_visible.set(false);
+        self.last_hovered_row = None;
         self.handle.hide(window, theme);
     }
 
-    fn apply_theme_and_locale(&mut self, window: &mut Window, theme: &Theme, lang: &LanguageState) {
+    fn apply_theme_and_locale(
+        &mut self,
+        window: &mut Window,
+        theme: &Arc<Theme>,
+        lang: &LanguageState,
+    ) {
         if self.surface_painted {
             self.handle.apply_theme(window, theme);
         }
@@ -1011,11 +1046,13 @@ impl RowHoverCardDom {
             lang.text("widget.economic_calendar.surprise"),
         );
         self.invalidate_cache();
-        *self.theme_ref.borrow_mut() = Arc::new(theme.clone());
+        *self.theme_ref.borrow_mut() = Arc::clone(theme);
     }
 
     fn invalidate_cache(&mut self) {
         self.last_event_id = None;
+        self.last_hovered_row = None;
+        self.last_countdown_sec = i64::MIN;
         self.last_title = SmolStr::new_static("");
         self.last_meta_text = SmolStr::new_static("");
         self.last_importance = None;
@@ -1111,6 +1148,8 @@ pub struct EconomicCalendarView {
     header_tier: HeaderLayoutTier,
     list_tier: ListWidthTier,
     docked_open: bool,
+    last_dock_w: f32,
+    any_slot_flash_active: bool,
     next_up_visible: bool,
     next_up_target_id: Rc<RefCell<Option<SmolStr>>>,
     last_next_up_kind: Option<NextUpKind>,
@@ -1694,6 +1733,8 @@ impl EconomicCalendarView {
             header_tier,
             list_tier,
             docked_open: false,
+            last_dock_w: 0.0,
+            any_slot_flash_active: false,
             next_up_visible: false,
             next_up_target_id,
             last_next_up_kind: None,
@@ -2038,6 +2079,7 @@ impl EconomicCalendarView {
         };
         if want_docked != self.docked_open {
             self.docked_open = want_docked;
+            self.last_dock_w = dock_w;
             if want_docked {
                 let _ = window.set_layout_style(
                     self.dock_divider,
@@ -2056,7 +2098,8 @@ impl EconomicCalendarView {
                 let _ = window.set_layout_style(self.dock_inspector_col, ls().display_none());
                 self.dock_inspector.clear_chart_hover(window, theme);
             }
-        } else if want_docked {
+        } else if want_docked && (dock_w - self.last_dock_w).abs() > 0.25 {
+            self.last_dock_w = dock_w;
             let _ = window.set_layout_style(
                 self.dock_inspector_col,
                 ls().column()
@@ -2243,52 +2286,56 @@ impl EconomicCalendarView {
                 .set_motion_scalar(self.rows_layer, PropertyKind::TranslateY, next_ty);
         }
 
-        self.prev_slot_ids_scratch.clear();
-        for slot in self.row_slots.iter().take(vis_len) {
-            self.prev_slot_ids_scratch.push(slot.cache.event_id.clone());
-        }
+        let need_flash_reconcile = !flash.is_empty() || self.any_slot_flash_active;
+        if need_flash_reconcile {
+            self.prev_slot_ids_scratch.clear();
+            for slot in self.row_slots.iter().take(vis_len) {
+                self.prev_slot_ids_scratch.push(slot.cache.event_id.clone());
+            }
 
-        self.visible_ids_scratch.clear();
-        for row_idx in vis_range.clone().take(vis_len) {
-            let eid = match engine.rows[row_idx] {
-                DisplayRow::Event(ev_idx) => engine
-                    .active_dataset()
-                    .and_then(|ds| ds.events.get(ev_idx))
-                    .map(|ev| ev.raw.event_id.clone()),
-                _ => None,
-            };
-            self.visible_ids_scratch.push(eid);
-        }
+            self.visible_ids_scratch.clear();
+            for row_idx in vis_range.clone().take(vis_len) {
+                let eid = match engine.rows[row_idx] {
+                    DisplayRow::Event(ev_idx) => engine
+                        .active_dataset()
+                        .and_then(|ds| ds.events.get(ev_idx))
+                        .map(|ev| ev.raw.event_id.clone()),
+                    _ => None,
+                };
+                self.visible_ids_scratch.push(eid);
+            }
 
-        let visible_id_refs: Vec<Option<&str>> = self
-            .visible_ids_scratch
-            .iter()
-            .map(|o| o.as_deref())
-            .collect();
-        let now_s = ui.window.clock_s();
-        let reduce_motion = theme.config.reduce_motion || ui.window.reduce_motion();
-        flash.reconcile_slots(
-            &visible_id_refs,
-            &self.prev_slot_ids_scratch,
-            now_s,
-            reduce_motion,
-            &mut self.flash_actions_scratch,
-        );
+            let now_s = ui.window.clock_s();
+            let reduce_motion = theme.config.reduce_motion || ui.window.reduce_motion();
+            flash.reconcile_slots(
+                &self.visible_ids_scratch,
+                &self.prev_slot_ids_scratch,
+                now_s,
+                reduce_motion,
+                &mut self.flash_actions_scratch,
+            );
+        }
 
         let today = local_today(now_ms, zone);
         let now_i64 = now_ms.as_i64();
         let is_narrow = self.list_tier == ListWidthTier::Narrow;
         let show_surprise = self.list_tier.shows_surprise();
         let show_cat = self.list_tier.shows_category_chip();
+        let has_pins = !config.pinned_series.is_empty() || !config.pinned_events.is_empty();
+        let use_pin_cache = has_pins && engine.pin_index_matches(config);
+        let mut any_flash_active = false;
 
         for (slot_idx, row_idx) in vis_range.take(vis_len).enumerate() {
             let row_h = engine.row_heights[row_idx];
             let row_kind = engine.rows[row_idx];
-            let flash_action = self
-                .flash_actions_scratch
-                .get(slot_idx)
-                .copied()
-                .unwrap_or(CalendarSlotFlashAction::EnsureOff);
+            let flash_action = if need_flash_reconcile {
+                self.flash_actions_scratch
+                    .get(slot_idx)
+                    .copied()
+                    .unwrap_or(CalendarSlotFlashAction::EnsureOff)
+            } else {
+                CalendarSlotFlashAction::EnsureOff
+            };
             let slot = &mut self.row_slots[slot_idx];
 
             let desired_mode = match row_kind {
@@ -2325,13 +2372,15 @@ impl EconomicCalendarView {
                         bump_slot_update();
                     }
                     slot.cache.event_id = None;
-                    apply_slot_flash_action(
-                        ui.window,
-                        &theme,
-                        slot,
-                        CalendarSlotFlashAction::EnsureOff,
-                        force_styles,
-                    );
+                    if slot.flash_active {
+                        apply_slot_flash_action(
+                            ui.window,
+                            &theme,
+                            slot,
+                            CalendarSlotFlashAction::EnsureOff,
+                            force_styles,
+                        );
+                    }
                 }
                 DisplayRow::NowDivider { .. } => {
                     let now_lbl = lang.text("widget.economic_calendar.now");
@@ -2350,13 +2399,15 @@ impl EconomicCalendarView {
                         bump_slot_update();
                     }
                     slot.cache.event_id = None;
-                    apply_slot_flash_action(
-                        ui.window,
-                        &theme,
-                        slot,
-                        CalendarSlotFlashAction::EnsureOff,
-                        force_styles,
-                    );
+                    if slot.flash_active {
+                        apply_slot_flash_action(
+                            ui.window,
+                            &theme,
+                            slot,
+                            CalendarSlotFlashAction::EnsureOff,
+                            force_styles,
+                        );
+                    }
                 }
                 DisplayRow::Event(ev_idx) => {
                     let Some(ev) = engine.active_dataset().and_then(|ds| ds.events.get(ev_idx))
@@ -2365,9 +2416,14 @@ impl EconomicCalendarView {
                     };
                     let selected =
                         selected_event_id.is_some_and(|sel| sel == ev.raw.event_id.as_str());
-                    let pinned =
-                        config.is_pinned(ev.raw.event_id.as_str(), ev.raw.series_id.as_deref());
-                    let past = is_event_past(ev.raw.date, ev.raw.seconds_of_day, now_ms, zone);
+                    let pinned = if !has_pins {
+                        false
+                    } else if use_pin_cache {
+                        engine.is_pinned_fast(ev.raw.event_id.as_str(), ev.raw.series_id.as_deref())
+                    } else {
+                        config.is_pinned(ev.raw.event_id.as_str(), ev.raw.series_id.as_deref())
+                    };
+                    let past = ev.is_past_at(now_i64, today);
                     let remaining_ms = ev.at_ms.map(|at| at - now_i64);
                     let imminent = remaining_ms
                         .filter(|&r| r > 0 && r < IMMINENT_WINDOW_MS)
@@ -2409,6 +2465,7 @@ impl EconomicCalendarView {
                         let _ = ui.window.set_visual_style(slot.imp_edge, edge_vis);
                     }
 
+                    let layout_force = force_styles || tier_changed || mode_changed;
                     let cell_sync = SlotCellSync {
                         ev,
                         time_text: &time_text,
@@ -2417,7 +2474,8 @@ impl EconomicCalendarView {
                         past,
                         show_surprise,
                         show_cat,
-                        force: force_styles || tier_changed || id_changed,
+                        force: layout_force || id_changed,
+                        layout_force,
                     };
                     if is_narrow {
                         sync_narrow_slot_cells(ui.window, &theme, slot, &cell_sync);
@@ -2426,9 +2484,20 @@ impl EconomicCalendarView {
                     }
 
                     slot.cache.importance = Some(ev.raw.importance);
-                    slot.cache.event_id = Some(ev.raw.event_id.clone());
+                    if id_changed {
+                        slot.cache.event_id = Some(ev.raw.event_id.clone());
+                    }
                     slot.cache.tier = Some(self.list_tier);
-                    apply_slot_flash_action(ui.window, &theme, slot, flash_action, force_styles);
+                    if need_flash_reconcile || slot.flash_active {
+                        apply_slot_flash_action(
+                            ui.window,
+                            &theme,
+                            slot,
+                            flash_action,
+                            force_styles,
+                        );
+                    }
+                    any_flash_active |= slot.flash_active;
                 }
             }
         }
@@ -2440,15 +2509,19 @@ impl EconomicCalendarView {
                 slot.cache.event_id = None;
                 slot.cache.selected = false;
                 slot.cache.importance = None;
-                apply_slot_flash_action(
-                    ui.window,
-                    &theme,
-                    slot,
-                    CalendarSlotFlashAction::EnsureOff,
-                    false,
-                );
+                if slot.flash_active {
+                    apply_slot_flash_action(
+                        ui.window,
+                        &theme,
+                        slot,
+                        CalendarSlotFlashAction::EnsureOff,
+                        false,
+                    );
+                }
             }
+            any_flash_active |= slot.flash_active;
         }
+        self.any_slot_flash_active = any_flash_active;
 
         self.sync_sticky_header(
             ui.window,
@@ -2558,6 +2631,7 @@ impl EconomicCalendarView {
     ) {
         let tr = lang.translate();
         let now_i64 = now_ms.as_i64();
+        let today = local_today(now_ms, zone);
         let is_narrow = self.list_tier == ListWidthTier::Narrow;
         let p = theme.palette;
 
@@ -2580,7 +2654,7 @@ impl EconomicCalendarView {
                 .filter(|&r| r > 0 && r < IMMINENT_WINDOW_MS)
                 .and_then(format_imminent_badge)
                 .unwrap_or_default();
-            let next_past = is_event_past(ev.raw.date, ev.raw.seconds_of_day, now_ms, zone);
+            let next_past = ev.is_past_at(now_i64, today);
 
             if slot.cache.imminent_text != next_imminent {
                 let was_vis = !slot.cache.imminent_text.is_empty();
@@ -2630,12 +2704,65 @@ impl EconomicCalendarView {
             && let Some(eid) = self.row_hover.last_event_id.as_deref()
             && let Some(ev) = engine.active_dataset().and_then(|ds| ds.get_by_id(eid))
         {
+            self.row_hover.last_countdown_sec = now_i64.div_euclid(1_000);
             let cd = format_countdown_or_elapsed(ev.at_ms, now_i64, tr);
             if cd != self.row_hover.last_countdown {
                 self.row_hover.last_countdown = cd.clone();
                 window.set_text_paint_only(self.row_hover.countdown, cd);
             }
         }
+    }
+
+    pub fn next_visible_countdown_wake_ms(
+        &self,
+        engine: &CalendarEngine,
+        now_ms: UnixMillis,
+    ) -> Option<i64> {
+        let now_i64 = now_ms.as_i64();
+        let mut earliest: Option<i64> = None;
+        let mut push_wake = |ts: i64| {
+            if ts > now_i64 {
+                earliest = Some(earliest.map_or(ts, |cur| cur.min(ts)));
+            }
+        };
+
+        if self.next_up_visible {
+            let next_sec = (now_i64.div_euclid(1_000) + 1) * 1_000;
+            push_wake(next_sec);
+        }
+
+        if let Some(ds) = engine.active_dataset() {
+            for slot in &self.row_slots {
+                if !matches!(
+                    slot.cache.mode,
+                    Some(SlotMode::EventWide | SlotMode::EventNarrow)
+                ) {
+                    continue;
+                }
+                let Some(eid) = slot.cache.event_id.as_deref() else {
+                    continue;
+                };
+                let Some(ev) = ds.get_by_id(eid) else {
+                    continue;
+                };
+                if let Some(at) = ev.at_ms
+                    && let Some(boundary) = next_imminent_bucket_boundary_ms(at, now_i64)
+                {
+                    push_wake(boundary);
+                }
+            }
+
+            if self.row_hover.handle.is_visible()
+                && let Some(eid) = self.row_hover.last_event_id.as_deref()
+                && let Some(ev) = ds.get_by_id(eid)
+                && let Some(at) = ev.at_ms
+                && let Some(boundary) = next_countdown_or_elapsed_boundary_ms(at, now_i64)
+            {
+                push_wake(boundary);
+            }
+        }
+
+        earliest
     }
 
     pub fn invalidate_row_hover_cache(&mut self) {
@@ -2698,11 +2825,9 @@ impl EconomicCalendarView {
 
         let (right_str, show_back) = if active_is_live {
             let sync_hhmm = if synced_at_ms.as_i64() > 0 {
-                let d = local_today(synced_at_ms, zone);
                 let utc_s = (synced_at_ms.as_i64().div_euclid(1_000)).rem_euclid(86_400) as u32;
-                let utc_d = crate::clock::local_today(synced_at_ms, UtcOffset::UTC);
+                let utc_d = local_today(synced_at_ms, UtcOffset::UTC);
                 let (_, hm) = local_date_and_hhmm(utc_d, Some(utc_s), zone);
-                let _ = d;
                 format_hhmm(hm, tr)
             } else {
                 SmolStr::new_static("--:--")
@@ -2766,15 +2891,17 @@ impl EconomicCalendarView {
     pub fn show_row_hover(
         &mut self,
         window: &mut Window,
-        theme: &Theme,
+        theme: &Arc<Theme>,
         lang: &LanguageState,
         event: &IndexedEvent,
+        row_idx: usize,
         zone: UtcOffset,
         now_ms: UnixMillis,
         screen_pos: LogicalPoint,
     ) {
-        self.row_hover
-            .show_event(window, theme, lang, event, zone, now_ms, screen_pos);
+        self.row_hover.show_event(
+            window, theme, lang, event, row_idx, zone, now_ms, screen_pos,
+        );
     }
 
     pub fn hide_row_hover(&mut self, window: &mut Window, theme: &Theme) {
@@ -4330,6 +4457,7 @@ fn sync_wide_slot_cells(
         show_surprise,
         show_cat,
         force,
+        layout_force,
     } = *sync;
     let p = theme.palette;
 
@@ -4413,7 +4541,7 @@ fn sync_wide_slot_cells(
         window.set_text_paint_only(slot.s_name_text, title);
     }
 
-    if force {
+    if layout_force {
         let _ = window.set_layout_style(
             slot.s_cat_badge,
             if show_cat {
@@ -4462,7 +4590,7 @@ fn sync_wide_slot_cells(
         window.set_text_color(slot.s_actual_text, col);
     }
 
-    if force {
+    if layout_force {
         let _ = window.set_layout_style(slot.s_surprise_text, surprise_col_layout(show_surprise));
     }
     let sup_text = ev

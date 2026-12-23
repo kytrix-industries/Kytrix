@@ -142,7 +142,30 @@ pub fn local_date_and_hhmm(
     let Some(secs) = seconds_of_day else {
         return (utc_date, None);
     };
-    let Some(utc_ms) = event_utc_ms(utc_date, Some(secs)) else {
+    if zone == UtcOffset::UTC && secs < SECONDS_PER_DAY && utc_date.is_valid() {
+        let hour = (secs / 3_600) as u8;
+        let minute = ((secs % 3_600) / 60) as u8;
+        return (utc_date, Some((hour, minute)));
+    }
+    let utc_ms = event_utc_ms(utc_date, Some(secs));
+    local_date_and_hhmm_from_utc_ms(utc_date, Some(secs), utc_ms, zone)
+}
+
+pub fn local_date_and_hhmm_from_utc_ms(
+    utc_date: CalendarDate,
+    seconds_of_day: Option<u32>,
+    utc_ms: Option<i64>,
+    zone: UtcOffset,
+) -> (CalendarDate, Option<(u8, u8)>) {
+    let Some(secs) = seconds_of_day else {
+        return (utc_date, None);
+    };
+    if zone == UtcOffset::UTC && secs < SECONDS_PER_DAY && utc_ms.is_some() {
+        let hour = (secs / 3_600) as u8;
+        let minute = ((secs % 3_600) / 60) as u8;
+        return (utc_date, Some((hour, minute)));
+    }
+    let Some(utc_ms) = utc_ms else {
         return (utc_date, None);
     };
     let Some(local_dt) = OffsetDateTime::from_unix_timestamp_nanos(i128::from(utc_ms) * 1_000_000)
@@ -305,4 +328,59 @@ pub fn parse_calendar_date(raw: &str) -> Option<CalendarDate> {
 
 pub fn format_calendar_date(date: CalendarDate) -> SmolStr {
     format_smolstr!("{:04}-{:02}-{:02}", date.year, date.month, date.day)
+}
+
+pub fn next_imminent_bucket_boundary_ms(at_ms: i64, now_ms: i64) -> Option<i64> {
+    let remaining = at_ms.saturating_sub(now_ms);
+    if remaining <= 0 {
+        return None;
+    }
+    if remaining <= 1_000 {
+        return Some(at_ms);
+    }
+    if remaining < 60_000 {
+        let cur_secs = (remaining + 999) / 1_000;
+        return Some(at_ms.saturating_sub((cur_secs - 1) * 1_000));
+    }
+    if remaining < IMMINENT_WINDOW_MS {
+        let cur_mins = remaining / 60_000;
+        return Some(
+            at_ms
+                .saturating_sub(cur_mins * 60_000)
+                .saturating_add(1)
+                .max(now_ms.saturating_add(1)),
+        );
+    }
+    Some(
+        at_ms
+            .saturating_sub(IMMINENT_WINDOW_MS)
+            .saturating_add(1)
+            .max(now_ms.saturating_add(1)),
+    )
+}
+
+pub fn next_countdown_or_elapsed_boundary_ms(at_ms: i64, now_ms: i64) -> Option<i64> {
+    let diff = at_ms.saturating_sub(now_ms);
+    if diff > 0 {
+        if diff <= 1_000 {
+            return Some(at_ms);
+        }
+        let cur_secs = (diff + 999) / 1_000;
+        return Some(at_ms.saturating_sub((cur_secs - 1) * 1_000));
+    }
+    let elapsed = now_ms.saturating_sub(at_ms);
+    if elapsed < 60_000 {
+        let next_sec = (elapsed / 1_000) + 1;
+        return at_ms.checked_add(next_sec * 1_000);
+    }
+    if elapsed < IMMINENT_WINDOW_MS {
+        let next_min = (elapsed / 60_000) + 1;
+        return at_ms.checked_add(next_min * 60_000);
+    }
+    if elapsed < MILLIS_PER_DAY {
+        let next_hour = (elapsed / IMMINENT_WINDOW_MS) + 1;
+        return at_ms.checked_add(next_hour * IMMINENT_WINDOW_MS);
+    }
+    let next_day = (elapsed / MILLIS_PER_DAY) + 1;
+    at_ms.checked_add(next_day * MILLIS_PER_DAY)
 }

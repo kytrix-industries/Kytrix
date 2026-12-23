@@ -26,6 +26,13 @@ use widget::{
 const STREAM_EVENT_CAPACITY: usize = 32;
 const COUNTDOWN_EVENT_CAPACITY: usize = 4;
 const COUNTDOWN_TICK_STEP: Duration = Duration::from_secs(1);
+const WAKE_SCHEDULE_HYSTERESIS: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WakeMode {
+    Periodic1Hz,
+    SleepUntil(tokio::time::Instant),
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum ServiceSlot {
@@ -164,6 +171,8 @@ pub struct CalendarService {
     timer_channel: WidgetChannel<(), (), ()>,
     in_flight_detail: Option<(SmolStr, Option<SmolStr>)>,
     countdown_active: bool,
+    wake_tx: Option<watch::Sender<WakeMode>>,
+    last_wake_mode: Option<WakeMode>,
 }
 
 impl CalendarService {
@@ -180,6 +189,8 @@ impl CalendarService {
             timer_channel: WidgetChannel::new(COUNTDOWN_EVENT_CAPACITY, dispatcher),
             in_flight_detail: None,
             countdown_active: false,
+            wake_tx: None,
+            last_wake_mode: None,
         }
     }
 
@@ -200,19 +211,58 @@ impl CalendarService {
     }
 
     pub fn set_countdown_wake_active(&mut self, active: bool) {
-        if active == self.countdown_active {
-            if active && !self.scope.is_active(&ServiceSlot::CountdownTimer) {
-                self.start_countdown_timer();
+        if active {
+            self.set_next_wake_delay(Some(COUNTDOWN_TICK_STEP));
+        } else {
+            self.set_next_wake_delay(None);
+        }
+    }
+
+    pub fn set_next_wake_delay(&mut self, delay: Option<Duration>) {
+        let Some(delay) = delay else {
+            if self.countdown_active || self.scope.is_active(&ServiceSlot::CountdownTimer) {
+                self.countdown_active = false;
+                self.wake_tx = None;
+                self.last_wake_mode = None;
+                self.scope.stop(&ServiceSlot::CountdownTimer);
+                let _ = self.timer_channel.advance_epoch();
             }
             return;
-        }
-        self.countdown_active = active;
-        if active {
-            self.start_countdown_timer();
+        };
+
+        let next_mode = if delay <= Duration::from_millis(1_100) {
+            WakeMode::Periodic1Hz
         } else {
-            self.scope.stop(&ServiceSlot::CountdownTimer);
-            let _ = self.timer_channel.advance_epoch();
+            WakeMode::SleepUntil(tokio::time::Instant::now() + delay)
+        };
+
+        let task_alive = self.scope.is_active(&ServiceSlot::CountdownTimer);
+        if self.countdown_active
+            && task_alive
+            && let Some(prev) = self.last_wake_mode
+        {
+            match (prev, next_mode) {
+                (WakeMode::Periodic1Hz, WakeMode::Periodic1Hz) => return,
+                (WakeMode::SleepUntil(a), WakeMode::SleepUntil(b)) => {
+                    let diff = if a >= b { a - b } else { b - a };
+                    if diff <= WAKE_SCHEDULE_HYSTERESIS {
+                        return;
+                    }
+                }
+                _ => {}
+            }
         }
+
+        self.countdown_active = true;
+        self.last_wake_mode = Some(next_mode);
+
+        if task_alive
+            && let Some(tx) = &self.wake_tx
+            && tx.send(next_mode).is_ok()
+        {
+            return;
+        }
+        self.start_countdown_timer(next_mode);
     }
 
     pub fn is_countdown_wake_active(&mut self) -> bool {
@@ -307,6 +357,8 @@ impl CalendarService {
 
     pub fn stop_all(&mut self) {
         self.countdown_active = false;
+        self.wake_tx = None;
+        self.last_wake_mode = None;
         self.in_flight_detail = None;
         self.rpc.cancel_all();
         self.scope.stop_all();
@@ -318,13 +370,15 @@ impl CalendarService {
         self.stop_all();
     }
 
-    fn start_countdown_timer(&mut self) {
+    fn start_countdown_timer(&mut self, initial: WakeMode) {
         let epoch = self.timer_channel.advance_epoch();
         let sender = self.timer_channel.sender_for_epoch(epoch);
+        let (tx, rx) = watch::channel(initial);
+        self.wake_tx = Some(tx);
         self.scope.start_or_replace(
             ServiceSlot::CountdownTimer,
             move |_epoch, token| async move {
-                run_countdown_timer(sender, token).await;
+                run_countdown_timer(sender, rx, token).await;
             },
         );
     }
@@ -343,19 +397,64 @@ fn entitlement_allowed(rx: &watch::Receiver<Option<SessionEntitlements>>) -> boo
         .is_none_or(|ent| ent.features.economic_calendar)
 }
 
-async fn run_countdown_timer(sender: ChannelSender<(), (), ()>, token: CancellationToken) {
-    let mut interval = tokio::time::interval(COUNTDOWN_TICK_STEP);
-    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    interval.tick().await;
+async fn run_countdown_timer(
+    sender: ChannelSender<(), (), ()>,
+    mut wake_rx: watch::Receiver<WakeMode>,
+    token: CancellationToken,
+) {
     loop {
-        tokio::select! {
-            biased;
-            () = token.cancelled() => return,
-            _ = interval.tick() => {
-                if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) =
-                    sender.try_send_event(())
-                {
-                    return;
+        let mode = *wake_rx.borrow_and_update();
+        match mode {
+            WakeMode::Periodic1Hz => {
+                let mut interval = tokio::time::interval(COUNTDOWN_TICK_STEP);
+                interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                interval.tick().await;
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = token.cancelled() => return,
+                        changed = wake_rx.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            break;
+                        }
+                        _ = interval.tick() => {
+                            if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) =
+                                sender.try_send_event(())
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            WakeMode::SleepUntil(deadline) => {
+                tokio::select! {
+                    biased;
+                    () = token.cancelled() => return,
+                    changed = wake_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    () = tokio::time::sleep_until(deadline) => {
+                        if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) =
+                            sender.try_send_event(())
+                        {
+                            return;
+                        }
+                        tokio::select! {
+                            biased;
+                            () = token.cancelled() => return,
+                            changed = wake_rx.changed() => {
+                                if changed.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

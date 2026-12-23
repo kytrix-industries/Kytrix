@@ -74,7 +74,7 @@ pub struct FlowHoverSyncArgs<'a> {
     pub matrix: Option<&'a EtfAssetMatrix>,
     pub granularity: EtfGranularity,
     pub bars: &'a [crate::analytics::ResampledBar],
-    pub hover: Option<&'a FlowHoverFrame>,
+    pub hover: Option<FlowHoverFrame>,
     pub rest_hud: Option<&'a HudSnapshot>,
     pub canvas_w: f32,
     pub canvas_h: f32,
@@ -95,13 +95,17 @@ pub struct FlowView {
     left_axis_visible: bool,
     left_y_ticks: [NodeId; LEFT_Y_TICK_POOL],
     left_y_tick_y: [f32; LEFT_Y_TICK_POOL],
+    left_y_tick_labels: [SmolStr; LEFT_Y_TICK_POOL],
+    left_y_tick_color: Option<Color>,
     hover_left_pill: NodeId,
     hover_left_text: NodeId,
     hover_left_shown: bool,
+    last_hover_left: SmolStr,
 
     plot_canvas_box: NodeId,
     base_chart_node: NodeId,
     hover_chart_node: NodeId,
+    hover_chart_non_empty: bool,
     crosshair_v: NodeId,
     crosshair_h: NodeId,
     crosshair_shown: bool,
@@ -123,14 +127,17 @@ pub struct FlowView {
     right_axis_visible: bool,
     right_y_ticks: [NodeId; RIGHT_Y_TICK_POOL],
     right_y_tick_y: [f32; RIGHT_Y_TICK_POOL],
+    right_y_tick_labels: [SmolStr; RIGHT_Y_TICK_POOL],
     right_y_tick_occluded: [bool; RIGHT_Y_TICK_POOL],
     latest_right_badge: NodeId,
     latest_right_text: NodeId,
     latest_right_shown: bool,
     latest_right_bg: Option<Color>,
+    last_latest_right: SmolStr,
     hover_right_pill: NodeId,
     hover_right_text: NodeId,
     hover_right_shown: bool,
+    last_hover_right: SmolStr,
 
     x_axis_divider: NodeId,
     left_axis_corner_spacer: NodeId,
@@ -138,9 +145,11 @@ pub struct FlowView {
     right_axis_corner_spacer: NodeId,
     x_ticks: [NodeId; X_TICK_POOL],
     x_tick_x: [f32; X_TICK_POOL],
+    x_tick_labels: [SmolStr; X_TICK_POOL],
     hover_x_pill: NodeId,
     hover_x_text: NodeId,
     hover_x_shown: bool,
+    last_hover_x: SmolStr,
 
     hover_card: PersistentHoverCardHandle,
     hover_card_title: NodeId,
@@ -589,14 +598,14 @@ impl FlowView {
                         left,
                         "",
                         ticker_ts.clone(),
-                        LayoutStyle::default().min_width(px(0.0)).flex_shrink(1.0),
+                        LayoutStyle::default().width_percent(1.0).min_width(px(0.0)),
                     );
                     c.window.set_pointer_transparent(ticker, true);
                     let value = c.mount_text_styled(
                         row,
                         "",
                         val_ts.clone(),
-                        LayoutStyle::default().flex_shrink(0.0),
+                        LayoutStyle::default().width(px(76.0)).flex_shrink(0.0),
                     );
                     c.window.set_pointer_transparent(value, true);
                     *slot = Some(HoverCardRowDom {
@@ -639,12 +648,16 @@ impl FlowView {
             left_axis_visible: false,
             left_y_ticks,
             left_y_tick_y: [f32::NAN; LEFT_Y_TICK_POOL],
+            left_y_tick_labels: std::array::from_fn(|_| SmolStr::new_static("")),
+            left_y_tick_color: None,
             hover_left_pill,
             hover_left_text,
             hover_left_shown: false,
+            last_hover_left: SmolStr::new_static(""),
             plot_canvas_box,
             base_chart_node,
             hover_chart_node,
+            hover_chart_non_empty: false,
             crosshair_v,
             crosshair_h,
             crosshair_shown: false,
@@ -663,23 +676,28 @@ impl FlowView {
             right_axis_visible: false,
             right_y_ticks,
             right_y_tick_y: [f32::NAN; RIGHT_Y_TICK_POOL],
+            right_y_tick_labels: std::array::from_fn(|_| SmolStr::new_static("")),
             right_y_tick_occluded: [false; RIGHT_Y_TICK_POOL],
             latest_right_badge,
             latest_right_text,
             latest_right_shown: false,
             latest_right_bg: None,
+            last_latest_right: SmolStr::new_static(""),
             hover_right_pill,
             hover_right_text,
             hover_right_shown: false,
+            last_hover_right: SmolStr::new_static(""),
             x_axis_divider,
             left_axis_corner_spacer,
             x_axis_row,
             right_axis_corner_spacer,
             x_ticks,
             x_tick_x: [f32::NAN; X_TICK_POOL],
+            x_tick_labels: std::array::from_fn(|_| SmolStr::new_static("")),
             hover_x_pill,
             hover_x_text,
             hover_x_shown: false,
+            last_hover_x: SmolStr::new_static(""),
             hover_card,
             hover_card_title,
             hover_card_rows,
@@ -807,6 +825,7 @@ impl FlowView {
         for &n in &self.left_y_ticks {
             window.set_text_color(n, p.text_secondary);
         }
+        self.left_y_tick_color = Some(p.text_secondary);
         for &n in &self.right_y_ticks {
             window.set_text_color(n, p.text_secondary);
         }
@@ -850,7 +869,10 @@ impl FlowView {
 
     pub fn clear_surface(&mut self, window: &mut Window, theme: &Theme) {
         window.set_chart(self.base_chart_node, ChartContent::default());
-        window.set_chart(self.hover_chart_node, ChartContent::default());
+        if self.hover_chart_non_empty {
+            self.hover_chart_non_empty = false;
+            window.set_chart(self.hover_chart_node, ChartContent::default());
+        }
         self.set_left_axis_visible(window, false);
         self.set_right_axis_visible(window, false);
         self.hide_crosshair_and_pills(window);
@@ -865,12 +887,13 @@ impl FlowView {
         &mut self,
         window: &mut Window,
         theme: &Theme,
-        scene: &FlowBaseScene,
+        scene: &mut FlowBaseScene,
         canvas_w: f32,
         canvas_h: f32,
         show_jump_latest: bool,
     ) {
-        window.set_chart(self.base_chart_node, scene.content.clone());
+        let content = std::mem::take(&mut scene.content);
+        window.set_chart(self.base_chart_node, content);
 
         self.set_left_axis_visible(window, scene.left_axis.is_some());
         if let Some(left) = &scene.left_axis {
@@ -908,7 +931,10 @@ impl FlowView {
         args: FlowHoverSyncArgs<'_>,
     ) {
         let Some(frame) = args.hover else {
-            window.set_chart(self.hover_chart_node, ChartContent::default());
+            if self.hover_chart_non_empty {
+                self.hover_chart_non_empty = false;
+                window.set_chart(self.hover_chart_node, ChartContent::default());
+            }
             self.hide_crosshair_and_pills(window);
             self.hover_card.hide(window, theme);
             if let Some(hud) = args.rest_hud {
@@ -917,7 +943,8 @@ impl FlowView {
             return;
         };
 
-        window.set_chart(self.hover_chart_node, frame.hover_content.clone());
+        self.hover_chart_non_empty = true;
+        window.set_chart(self.hover_chart_node, frame.hover_content);
         let dpr = window.scale().value().max(1.0);
         let vx = snap_physical(frame.snapped_x, dpr);
         let cy = snap_physical(frame.crosshair_y, dpr);
@@ -936,49 +963,13 @@ impl FlowView {
             window.set_motion_scalar(self.crosshair_h, PropertyKind::Opacity, 0.0);
         }
 
-        if let Some((ly, label, _)) = &frame.left_pill
-            && self.left_axis_visible
-        {
-            let hy = snap_clamped_physical(
-                *ly - PILL_HEIGHT_PX * 0.5,
-                (args.canvas_h - PILL_HEIGHT_PX).max(0.0),
-                dpr,
-            );
-            if !self.hover_left_shown {
-                self.hover_left_shown = true;
-                let _ = window.set_layout_style(
-                    self.hover_left_pill,
-                    hover_y_pill_layout(LEFT_AXIS_WIDTH_PX, true),
-                );
-            }
-            window.set_text(self.hover_left_text, label.clone());
-            window.set_motion_scalar(self.hover_left_pill, PropertyKind::TranslateY, hy);
-            window.set_motion_scalar(self.hover_left_pill, PropertyKind::Opacity, 1.0);
-        } else {
-            self.hide_hover_left_pill(window);
-        }
-
-        if let Some((ry, rlabel, _)) = &frame.right_pill
-            && self.right_axis_visible
-        {
-            let hy = snap_clamped_physical(
-                *ry - PILL_HEIGHT_PX * 0.5,
-                (args.canvas_h - PILL_HEIGHT_PX).max(0.0),
-                dpr,
-            );
-            if !self.hover_right_shown {
-                self.hover_right_shown = true;
-                let _ = window.set_layout_style(
-                    self.hover_right_pill,
-                    hover_y_pill_layout(RIGHT_AXIS_WIDTH_PX, false),
-                );
-            }
-            window.set_text(self.hover_right_text, rlabel.clone());
-            window.set_motion_scalar(self.hover_right_pill, PropertyKind::TranslateY, hy);
-            window.set_motion_scalar(self.hover_right_pill, PropertyKind::Opacity, 1.0);
-        } else {
-            self.hide_hover_right_pill(window);
-        }
+        self.sync_hover_y_pills(
+            window,
+            frame.left_pill.as_ref(),
+            frame.right_pill.as_ref(),
+            args.canvas_h,
+            dpr,
+        );
 
         let (xx, xlabel) = &frame.x_pill;
         let hx = snap_clamped_physical(
@@ -990,7 +981,10 @@ impl FlowView {
             self.hover_x_shown = true;
             let _ = window.set_layout_style(self.hover_x_pill, hover_x_pill_layout());
         }
-        window.set_text(self.hover_x_text, xlabel.clone());
+        if self.last_hover_x != *xlabel {
+            self.last_hover_x = xlabel.clone();
+            window.set_text_paint_only(self.hover_x_text, xlabel.clone());
+        }
         window.set_motion_scalar(self.hover_x_pill, PropertyKind::TranslateX, hx);
         window.set_motion_scalar(self.hover_x_pill, PropertyKind::Opacity, 1.0);
 
@@ -1011,11 +1005,86 @@ impl FlowView {
                     title: &title,
                     breakdown: bd,
                     local_x: frame.snapped_x,
-                    local_y: frame.crosshair_y,
+                    local_y: frame.flow_y,
                 },
             );
         } else {
             self.hover_card.hide(window, theme);
+        }
+    }
+
+    pub fn sync_hover_y_only(
+        &mut self,
+        window: &mut Window,
+        crosshair_y: f32,
+        left_pill: Option<&(f32, SmolStr, Color)>,
+        right_pill: Option<&(f32, SmolStr, Color)>,
+        canvas_h: f32,
+    ) {
+        let dpr = window.scale().value().max(1.0);
+        let cy = snap_physical(crosshair_y, dpr);
+        if self.crosshair_shown {
+            window.set_motion_scalar(self.crosshair_h, PropertyKind::TranslateY, cy);
+        }
+        self.sync_hover_y_pills(window, left_pill, right_pill, canvas_h, dpr);
+    }
+
+    fn sync_hover_y_pills(
+        &mut self,
+        window: &mut Window,
+        left_pill: Option<&(f32, SmolStr, Color)>,
+        right_pill: Option<&(f32, SmolStr, Color)>,
+        canvas_h: f32,
+        dpr: f32,
+    ) {
+        if let Some((ly, label, _)) = left_pill
+            && self.left_axis_visible
+        {
+            let hy = snap_clamped_physical(
+                *ly - PILL_HEIGHT_PX * 0.5,
+                (canvas_h - PILL_HEIGHT_PX).max(0.0),
+                dpr,
+            );
+            if !self.hover_left_shown {
+                self.hover_left_shown = true;
+                let _ = window.set_layout_style(
+                    self.hover_left_pill,
+                    hover_y_pill_layout(LEFT_AXIS_WIDTH_PX, true),
+                );
+            }
+            if self.last_hover_left != *label {
+                self.last_hover_left = label.clone();
+                window.set_text_paint_only(self.hover_left_text, label.clone());
+            }
+            window.set_motion_scalar(self.hover_left_pill, PropertyKind::TranslateY, hy);
+            window.set_motion_scalar(self.hover_left_pill, PropertyKind::Opacity, 1.0);
+        } else {
+            self.hide_hover_left_pill(window);
+        }
+
+        if let Some((ry, rlabel, _)) = right_pill
+            && self.right_axis_visible
+        {
+            let hy = snap_clamped_physical(
+                *ry - PILL_HEIGHT_PX * 0.5,
+                (canvas_h - PILL_HEIGHT_PX).max(0.0),
+                dpr,
+            );
+            if !self.hover_right_shown {
+                self.hover_right_shown = true;
+                let _ = window.set_layout_style(
+                    self.hover_right_pill,
+                    hover_y_pill_layout(RIGHT_AXIS_WIDTH_PX, false),
+                );
+            }
+            if self.last_hover_right != *rlabel {
+                self.last_hover_right = rlabel.clone();
+                window.set_text_paint_only(self.hover_right_text, rlabel.clone());
+            }
+            window.set_motion_scalar(self.hover_right_pill, PropertyKind::TranslateY, hy);
+            window.set_motion_scalar(self.hover_right_pill, PropertyKind::Opacity, 1.0);
+        } else {
+            self.hide_hover_right_pill(window);
         }
     }
 
@@ -1050,7 +1119,7 @@ impl FlowView {
     ) {
         if self.last_card_title != *args.title {
             self.last_card_title = args.title.clone();
-            window.set_text(self.hover_card_title, args.title.clone());
+            window.set_text_paint_only(self.hover_card_title, args.title.clone());
         }
 
         let entries = args.breakdown.entries();
@@ -1085,12 +1154,12 @@ impl FlowView {
                 };
                 if row_dom.last_ticker != name {
                     row_dom.last_ticker = name.clone();
-                    window.set_text(row_dom.ticker, name);
+                    window.set_text_paint_only(row_dom.ticker, name);
                 }
                 let val_txt = format_signed_money(entry.flow);
                 if row_dom.last_value != val_txt {
                     row_dom.last_value = val_txt.clone();
-                    window.set_text(row_dom.value, val_txt);
+                    window.set_text_paint_only(row_dom.value, val_txt);
                 }
                 let val_col = flow_value_color(entry.flow, theme);
                 if row_dom.value_color != Some(val_col) {
@@ -1104,8 +1173,8 @@ impl FlowView {
                 row_dom.last_ticker = SmolStr::new_static("");
                 row_dom.last_value = SmolStr::new_static("");
                 let _ = window.set_layout_style(row_dom.row, LayoutStyle::default().display_none());
-                window.set_text(row_dom.ticker, "");
-                window.set_text(row_dom.value, "");
+                window.set_text_paint_only(row_dom.ticker, "");
+                window.set_text_paint_only(row_dom.value, "");
             }
         }
 
@@ -1125,7 +1194,7 @@ impl FlowView {
             }
             if self.last_card_unreported != txt {
                 self.last_card_unreported = txt.clone();
-                window.set_text(self.hover_card_unreported, txt);
+                window.set_text_paint_only(self.hover_card_unreported, txt);
             }
         } else if self.hover_card_unreported_shown {
             self.hover_card_unreported_shown = false;
@@ -1134,7 +1203,7 @@ impl FlowView {
                 self.hover_card_unreported,
                 LayoutStyle::default().display_none(),
             );
-            window.set_text(self.hover_card_unreported, "");
+            window.set_text_paint_only(self.hover_card_unreported, "");
         }
 
         let rect = window.node_screen_rect(self.plot_canvas_box);
@@ -1246,22 +1315,29 @@ impl FlowView {
     }
 
     fn sync_left_axis_ticks(&mut self, window: &mut Window, axis: &YAxisGeometry, canvas_h: f32) {
+        if self.left_y_tick_color != Some(axis.accent_color) {
+            self.left_y_tick_color = Some(axis.accent_color);
+            for &node in &self.left_y_ticks {
+                window.set_text_color(node, axis.accent_color);
+            }
+        }
+        let max_y = (canvas_h - Y_TICK_HEIGHT_PX).max(0.0);
         let mut used = 0usize;
         let mut last_bot = f32::NEG_INFINITY;
         for tick in &axis.ticks {
             if used >= LEFT_Y_TICK_POOL {
                 break;
             }
-            let ty = (tick.y - Y_TICK_HEIGHT_PX * 0.5)
-                .clamp(0.0, (canvas_h - Y_TICK_HEIGHT_PX).max(0.0))
-                .round();
+            let ty = clamp_f32(tick.y - Y_TICK_HEIGHT_PX * 0.5, 0.0, max_y).round();
             if ty < last_bot + 2.0 {
                 continue;
             }
             last_bot = ty + Y_TICK_HEIGHT_PX;
             let node = self.left_y_ticks[used];
-            window.set_text_color(node, axis.accent_color);
-            window.set_text(node, tick.label.clone());
+            if self.left_y_tick_labels[used] != tick.label {
+                self.left_y_tick_labels[used] = tick.label.clone();
+                window.set_text_paint_only(node, tick.label.clone());
+            }
             if self.left_y_tick_y[used] != ty {
                 self.left_y_tick_y[used] = ty;
                 let _ = window.set_layout_style(
@@ -1277,9 +1353,10 @@ impl FlowView {
         for i in used..LEFT_Y_TICK_POOL {
             if self.left_y_tick_y[i].is_finite() {
                 self.left_y_tick_y[i] = f32::NAN;
+                self.left_y_tick_labels[i] = SmolStr::new_static("");
                 let _ = window
                     .set_layout_style(self.left_y_ticks[i], LayoutStyle::default().display_none());
-                window.set_text(self.left_y_ticks[i], "");
+                window.set_text_paint_only(self.left_y_ticks[i], "");
             }
         }
     }
@@ -1291,15 +1368,14 @@ impl FlowView {
         canvas_h: f32,
         badge_span: Option<(f32, f32)>,
     ) {
+        let max_y = (canvas_h - Y_TICK_HEIGHT_PX).max(0.0);
         let mut used = 0usize;
         let mut last_bot = f32::NEG_INFINITY;
         for tick in &axis.ticks {
             if used >= RIGHT_Y_TICK_POOL {
                 break;
             }
-            let ty = (tick.y - Y_TICK_HEIGHT_PX * 0.5)
-                .clamp(0.0, (canvas_h - Y_TICK_HEIGHT_PX).max(0.0))
-                .round();
+            let ty = clamp_f32(tick.y - Y_TICK_HEIGHT_PX * 0.5, 0.0, max_y).round();
             if ty < last_bot + 2.0 {
                 continue;
             }
@@ -1311,11 +1387,15 @@ impl FlowView {
                 if self.right_y_tick_y[used].is_finite() || !self.right_y_tick_occluded[used] {
                     self.right_y_tick_y[used] = ty;
                     self.right_y_tick_occluded[used] = true;
+                    self.right_y_tick_labels[used] = SmolStr::new_static("");
                     let _ = window.set_layout_style(node, LayoutStyle::default().display_none());
-                    window.set_text(node, "");
+                    window.set_text_paint_only(node, "");
                 }
             } else {
-                window.set_text(node, tick.label.clone());
+                if self.right_y_tick_labels[used] != tick.label {
+                    self.right_y_tick_labels[used] = tick.label.clone();
+                    window.set_text_paint_only(node, tick.label.clone());
+                }
                 if self.right_y_tick_y[used] != ty || self.right_y_tick_occluded[used] {
                     self.right_y_tick_y[used] = ty;
                     self.right_y_tick_occluded[used] = false;
@@ -1334,9 +1414,10 @@ impl FlowView {
             if self.right_y_tick_y[i].is_finite() || self.right_y_tick_occluded[i] {
                 self.right_y_tick_y[i] = f32::NAN;
                 self.right_y_tick_occluded[i] = false;
+                self.right_y_tick_labels[i] = SmolStr::new_static("");
                 let _ = window
                     .set_layout_style(self.right_y_ticks[i], LayoutStyle::default().display_none());
-                window.set_text(self.right_y_ticks[i], "");
+                window.set_text_paint_only(self.right_y_ticks[i], "");
             }
         }
     }
@@ -1375,7 +1456,10 @@ impl FlowView {
                     .align_center(),
             );
         }
-        window.set_text(self.latest_right_text, label.clone());
+        if self.last_latest_right != *label {
+            self.last_latest_right = label.clone();
+            window.set_text_paint_only(self.latest_right_text, label.clone());
+        }
         let dpr = window.scale().value().max(1.0);
         let ty = snap_clamped_physical(
             *y - BADGE_HEIGHT_PX * 0.5,
@@ -1389,31 +1473,34 @@ impl FlowView {
     fn hide_latest_right_badge(&mut self, window: &mut Window) {
         if self.latest_right_shown {
             self.latest_right_shown = false;
+            self.last_latest_right = SmolStr::new_static("");
             let _ = window.set_layout_style(
                 self.latest_right_badge,
                 LayoutStyle::default().display_none(),
             );
-            window.set_text(self.latest_right_text, "");
+            window.set_text_paint_only(self.latest_right_text, "");
             window.set_motion_scalar(self.latest_right_badge, PropertyKind::TranslateY, 0.0);
         }
     }
 
     fn sync_x_ticks(&mut self, window: &mut Window, x_ticks: &[XTick], canvas_w: f32) {
+        let max_x = (canvas_w - X_TICK_WIDTH_PX).max(0.0);
         let mut used = 0usize;
         let mut last_right = f32::NEG_INFINITY;
         for tick in x_ticks {
             if used >= X_TICK_POOL {
                 break;
             }
-            let tx = (tick.x - X_TICK_WIDTH_PX * 0.5)
-                .clamp(0.0, (canvas_w - X_TICK_WIDTH_PX).max(0.0))
-                .round();
+            let tx = clamp_f32(tick.x - X_TICK_WIDTH_PX * 0.5, 0.0, max_x).round();
             if tx < last_right + 4.0 {
                 continue;
             }
             last_right = tx + X_TICK_WIDTH_PX;
             let node = self.x_ticks[used];
-            window.set_text(node, tick.label.clone());
+            if self.x_tick_labels[used] != tick.label {
+                self.x_tick_labels[used] = tick.label.clone();
+                window.set_text_paint_only(node, tick.label.clone());
+            }
             if self.x_tick_x[used] != tx {
                 self.x_tick_x[used] = tx;
                 let _ = window.set_layout_style(
@@ -1429,9 +1516,10 @@ impl FlowView {
         for i in used..X_TICK_POOL {
             if self.x_tick_x[i].is_finite() {
                 self.x_tick_x[i] = f32::NAN;
+                self.x_tick_labels[i] = SmolStr::new_static("");
                 let _ =
                     window.set_layout_style(self.x_ticks[i], LayoutStyle::default().display_none());
-                window.set_text(self.x_ticks[i], "");
+                window.set_text_paint_only(self.x_ticks[i], "");
             }
         }
     }
@@ -1578,30 +1666,33 @@ impl FlowView {
         self.hide_hover_right_pill(window);
         if self.hover_x_shown {
             self.hover_x_shown = false;
+            self.last_hover_x = SmolStr::new_static("");
             window.set_motion_scalar(self.hover_x_pill, PropertyKind::Opacity, 0.0);
             let _ =
                 window.set_layout_style(self.hover_x_pill, LayoutStyle::default().display_none());
-            window.set_text(self.hover_x_text, "");
+            window.set_text_paint_only(self.hover_x_text, "");
         }
     }
 
     fn hide_hover_left_pill(&mut self, window: &mut Window) {
         if self.hover_left_shown {
             self.hover_left_shown = false;
+            self.last_hover_left = SmolStr::new_static("");
             window.set_motion_scalar(self.hover_left_pill, PropertyKind::Opacity, 0.0);
             let _ = window
                 .set_layout_style(self.hover_left_pill, LayoutStyle::default().display_none());
-            window.set_text(self.hover_left_text, "");
+            window.set_text_paint_only(self.hover_left_text, "");
         }
     }
 
     fn hide_hover_right_pill(&mut self, window: &mut Window) {
         if self.hover_right_shown {
             self.hover_right_shown = false;
+            self.last_hover_right = SmolStr::new_static("");
             window.set_motion_scalar(self.hover_right_pill, PropertyKind::Opacity, 0.0);
             let _ = window
                 .set_layout_style(self.hover_right_pill, LayoutStyle::default().display_none());
-            window.set_text(self.hover_right_text, "");
+            window.set_text_paint_only(self.hover_right_text, "");
         }
     }
 
@@ -1609,9 +1700,10 @@ impl FlowView {
         for i in 0..LEFT_Y_TICK_POOL {
             if self.left_y_tick_y[i].is_finite() {
                 self.left_y_tick_y[i] = f32::NAN;
+                self.left_y_tick_labels[i] = SmolStr::new_static("");
                 let _ = window
                     .set_layout_style(self.left_y_ticks[i], LayoutStyle::default().display_none());
-                window.set_text(self.left_y_ticks[i], "");
+                window.set_text_paint_only(self.left_y_ticks[i], "");
             }
         }
     }
@@ -1621,9 +1713,10 @@ impl FlowView {
             if self.right_y_tick_y[i].is_finite() || self.right_y_tick_occluded[i] {
                 self.right_y_tick_y[i] = f32::NAN;
                 self.right_y_tick_occluded[i] = false;
+                self.right_y_tick_labels[i] = SmolStr::new_static("");
                 let _ = window
                     .set_layout_style(self.right_y_ticks[i], LayoutStyle::default().display_none());
-                window.set_text(self.right_y_ticks[i], "");
+                window.set_text_paint_only(self.right_y_ticks[i], "");
             }
         }
     }
@@ -1634,9 +1727,10 @@ impl FlowView {
         for i in 0..X_TICK_POOL {
             if self.x_tick_x[i].is_finite() {
                 self.x_tick_x[i] = f32::NAN;
+                self.x_tick_labels[i] = SmolStr::new_static("");
                 let _ =
                     window.set_layout_style(self.x_ticks[i], LayoutStyle::default().display_none());
-                window.set_text(self.x_ticks[i], "");
+                window.set_text_paint_only(self.x_ticks[i], "");
             }
         }
     }

@@ -92,6 +92,16 @@ pub struct FactorsView {
     pub hover_x_pill: NodeId,
     pub hover_x_text: NodeId,
     hover_card: FactorHoverCardUi,
+    visible: bool,
+    selected_kind: CnnIndicatorKind,
+    hover_chart_non_empty: bool,
+    left_y_tick_pos: [f32; MAX_Y_TICKS],
+    left_y_tick_labels: [SmolStr; MAX_Y_TICKS],
+    x_tick_pos: [f32; MAX_X_TICKS],
+    x_tick_labels: [SmolStr; MAX_X_TICKS],
+    last_left_badge_y: f32,
+    last_left_badge_bg: Option<Color>,
+    last_left_badge_text: SmolStr,
     last_hover_left_bg: Option<Color>,
 }
 
@@ -433,8 +443,32 @@ impl FactorsView {
             hover_x_pill,
             hover_x_text,
             hover_card,
+            visible: true,
+            selected_kind: selected,
+            hover_chart_non_empty: false,
+            left_y_tick_pos: [f32::NAN; MAX_Y_TICKS],
+            left_y_tick_labels: std::array::from_fn(|_| SmolStr::new_static("")),
+            x_tick_pos: [f32::NAN; MAX_X_TICKS],
+            x_tick_labels: std::array::from_fn(|_| SmolStr::new_static("")),
+            last_left_badge_y: f32::NAN,
+            last_left_badge_bg: None,
+            last_left_badge_text: SmolStr::new_static(""),
             last_hover_left_bg: None,
         }
+    }
+
+    pub fn set_visible(&mut self, window: &mut Window, visible: bool, theme: &Theme) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        let layout = if visible {
+            LayoutStyle::default().column().fill()
+        } else {
+            self.hover_card.handle.hide(window, theme);
+            LayoutStyle::default().display_none()
+        };
+        let _ = window.set_layout_style(self.scroll.outer(), layout);
     }
 
     pub fn plot_size(&self, window: &Window) -> (f32, f32) {
@@ -488,6 +522,7 @@ impl FactorsView {
         lang: &LanguageState,
         theme: &Theme,
     ) {
+        self.selected_kind = selected;
         for card in &mut self.cards {
             let is_sel = card.kind == selected;
             let mut vis = theme.surface_visual(SurfaceRole::SectionCard);
@@ -529,6 +564,38 @@ impl FactorsView {
             }
         }
 
+        self.sync_detail_header(window, analytics, selected, lang, theme);
+    }
+
+    pub fn sync_card_selection(
+        &mut self,
+        window: &mut Window,
+        analytics: &DualMarketAnalytics,
+        selected: CnnIndicatorKind,
+        lang: &LanguageState,
+        theme: &Theme,
+    ) {
+        let prev = self.selected_kind;
+        if prev != selected {
+            self.selected_kind = selected;
+            let base_vis = theme.surface_visual(SurfaceRole::SectionCard);
+            let _ = window.set_visual_style(self.cards[prev.index()].root, base_vis.clone());
+            let _ = window.set_visual_style(
+                self.cards[selected.index()].root,
+                base_vis.with_border(px(1.0), theme.palette.accent),
+            );
+        }
+        self.sync_detail_header(window, analytics, selected, lang, theme);
+    }
+
+    fn sync_detail_header(
+        &mut self,
+        window: &mut Window,
+        analytics: &DualMarketAnalytics,
+        selected: CnnIndicatorKind,
+        lang: &LanguageState,
+        theme: &Theme,
+    ) {
         window.set_text(
             self.detail_title,
             lang.text(cnn_indicator_name_key(selected)),
@@ -560,33 +627,67 @@ impl FactorsView {
     pub fn apply_base_scene(
         &mut self,
         window: &mut Window,
-        scene: &FactorBaseScene,
+        scene: &mut FactorBaseScene,
         theme: &Theme,
     ) {
-        window.set_chart(self.base_chart_node, scene.content.clone());
-        apply_y_ticks(window, &self.left_y_ticks, &scene.left_axis.ticks);
+        let content = std::mem::take(&mut scene.content);
+        window.set_chart(self.base_chart_node, content);
+        apply_y_ticks(
+            window,
+            &self.left_y_ticks,
+            &mut self.left_y_tick_pos,
+            &mut self.left_y_tick_labels,
+            &scene.left_axis.ticks,
+        );
         apply_axis_badge(
             window,
             self.latest_left_badge,
             self.latest_left_text,
+            &mut self.last_left_badge_y,
+            &mut self.last_left_badge_bg,
+            &mut self.last_left_badge_text,
             scene.latest_badge.as_ref(),
             theme,
         );
-        apply_x_ticks(window, &self.x_ticks, &scene.x_ticks);
+        apply_x_ticks(
+            window,
+            &self.x_ticks,
+            &mut self.x_tick_pos,
+            &mut self.x_tick_labels,
+            &scene.x_ticks,
+        );
     }
 
     pub fn clear_charts(&mut self, window: &mut Window, theme: &Theme) {
         window.set_chart(self.base_chart_node, ChartContent::new());
-        window.set_chart(self.hover_chart_node, ChartContent::new());
-        apply_y_ticks(window, &self.left_y_ticks, &[]);
+        if self.hover_chart_non_empty {
+            self.hover_chart_non_empty = false;
+            window.set_chart(self.hover_chart_node, ChartContent::new());
+        }
+        apply_y_ticks(
+            window,
+            &self.left_y_ticks,
+            &mut self.left_y_tick_pos,
+            &mut self.left_y_tick_labels,
+            &[],
+        );
         apply_axis_badge(
             window,
             self.latest_left_badge,
             self.latest_left_text,
+            &mut self.last_left_badge_y,
+            &mut self.last_left_badge_bg,
+            &mut self.last_left_badge_text,
             None,
             theme,
         );
-        apply_x_ticks(window, &self.x_ticks, &[]);
+        apply_x_ticks(
+            window,
+            &self.x_ticks,
+            &mut self.x_tick_pos,
+            &mut self.x_tick_labels,
+            &[],
+        );
         window.set_motion_scalar(self.hover_left_pill, PropertyKind::Opacity, 0.0);
         window.set_motion_scalar(self.hover_x_pill, PropertyKind::Opacity, 0.0);
         self.hover_card.handle.hide(window, theme);
@@ -595,20 +696,24 @@ impl FactorsView {
     pub fn apply_hover_frame(
         &mut self,
         window: &mut Window,
-        frame: Option<&FactorHoverFrame>,
+        frame: Option<FactorHoverFrame>,
         selected: CnnIndicatorKind,
         lang: &LanguageState,
         theme: &Theme,
     ) {
         let Some(frame) = frame else {
-            window.set_chart(self.hover_chart_node, ChartContent::new());
+            if self.hover_chart_non_empty {
+                self.hover_chart_non_empty = false;
+                window.set_chart(self.hover_chart_node, ChartContent::new());
+            }
             window.set_motion_scalar(self.hover_left_pill, PropertyKind::Opacity, 0.0);
             window.set_motion_scalar(self.hover_x_pill, PropertyKind::Opacity, 0.0);
             self.hover_card.handle.hide(window, theme);
             return;
         };
 
-        window.set_chart(self.hover_chart_node, frame.hover_content.clone());
+        self.hover_chart_non_empty = true;
+        window.set_chart(self.hover_chart_node, frame.hover_content);
         apply_hover_axis_pill(
             window,
             self.hover_left_pill,
@@ -1042,20 +1147,36 @@ fn axis_tick_style(theme: &Theme, color: Color, align: TextAlign) -> ui::text::s
     ts
 }
 
-fn apply_y_ticks(window: &mut Window, nodes: &[NodeId; MAX_Y_TICKS], ticks: &[AxisTick]) {
+fn apply_y_ticks(
+    window: &mut Window,
+    nodes: &[NodeId; MAX_Y_TICKS],
+    last_pos: &mut [f32; MAX_Y_TICKS],
+    last_labels: &mut [SmolStr; MAX_Y_TICKS],
+    ticks: &[AxisTick],
+) {
     let w = (LEFT_AXIS_WIDTH_PX - 4.0).max(16.0);
     for (idx, &node) in nodes.iter().enumerate() {
         if let Some(tick) = ticks.get(idx) {
-            let _ = window.set_layout_style(
-                node,
-                LayoutStyle::default()
-                    .absolute()
-                    .inset_xy(px(0.0), px((tick.y - 7.0).max(0.0)))
-                    .width(px(w)),
-            );
-            window.set_text(node, tick.label.clone());
-        } else {
+            let ty = (tick.y - 7.0).max(0.0).round();
+            if last_pos[idx] != ty {
+                last_pos[idx] = ty;
+                let _ = window.set_layout_style(
+                    node,
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(0.0), px(ty))
+                        .width(px(w)),
+                );
+            }
+            if last_labels[idx] != tick.label {
+                last_labels[idx] = tick.label.clone();
+                window.set_text_paint_only(node, tick.label.clone());
+            }
+        } else if last_pos[idx].is_finite() {
+            last_pos[idx] = f32::NAN;
+            last_labels[idx] = SmolStr::new_static("");
             let _ = window.set_layout_style(node, LayoutStyle::default().display_none());
+            window.set_text_paint_only(node, "");
         }
     }
 }
@@ -1064,45 +1185,81 @@ fn apply_axis_badge(
     window: &mut Window,
     box_node: NodeId,
     text_node: NodeId,
+    last_y: &mut f32,
+    last_bg: &mut Option<Color>,
+    last_text: &mut SmolStr,
     data: Option<&(f32, SmolStr, Color)>,
     theme: &Theme,
 ) {
     if let Some((y, text, bg)) = data {
         let w = (LEFT_AXIS_WIDTH_PX - 4.0).max(16.0);
-        let _ = window.set_layout_style(
-            box_node,
-            LayoutStyle::default()
-                .absolute()
-                .inset_xy(px(2.0), px((y - 9.0).max(1.0)))
-                .width(px(w))
-                .padding(LogicalEdges::xy(px(3.0), px(1.0))),
-        );
-        let _ = window.set_visual_style(
-            box_node,
-            VisualStyle::default()
-                .with_background(*bg)
-                .with_radius(theme.radius.base),
-        );
-        window.set_text(text_node, text.clone());
-        window.set_motion_scalar(box_node, PropertyKind::Opacity, 1.0);
-    } else {
+        let ty = (*y - 9.0).max(1.0).round();
+        if !last_y.is_finite() {
+            let _ = window.set_layout_style(
+                box_node,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(2.0), px(0.0))
+                    .width(px(w))
+                    .padding(LogicalEdges::xy(px(3.0), px(1.0))),
+            );
+            window.set_motion_scalar(box_node, PropertyKind::Opacity, 1.0);
+        }
+        if *last_y != ty {
+            *last_y = ty;
+            window.set_motion_scalar(box_node, PropertyKind::TranslateY, ty);
+        }
+        if *last_bg != Some(*bg) {
+            *last_bg = Some(*bg);
+            let _ = window.set_visual_style(
+                box_node,
+                VisualStyle::default()
+                    .with_background(*bg)
+                    .with_radius(theme.radius.base),
+            );
+        }
+        if *last_text != *text {
+            *last_text = text.clone();
+            window.set_text_paint_only(text_node, text.clone());
+        }
+    } else if last_y.is_finite() {
+        *last_y = f32::NAN;
+        *last_bg = None;
+        *last_text = SmolStr::new_static("");
         let _ = window.set_layout_style(box_node, LayoutStyle::default().display_none());
+        window.set_text_paint_only(text_node, "");
     }
 }
 
-fn apply_x_ticks(window: &mut Window, nodes: &[NodeId; MAX_X_TICKS], ticks: &[XTick]) {
+fn apply_x_ticks(
+    window: &mut Window,
+    nodes: &[NodeId; MAX_X_TICKS],
+    last_pos: &mut [f32; MAX_X_TICKS],
+    last_labels: &mut [SmolStr; MAX_X_TICKS],
+    ticks: &[XTick],
+) {
     for (idx, &node) in nodes.iter().enumerate() {
         if let Some(tick) = ticks.get(idx) {
-            let _ = window.set_layout_style(
-                node,
-                LayoutStyle::default()
-                    .absolute()
-                    .inset_xy(px((tick.x - 28.0).max(0.0)), px(3.0))
-                    .width(px(56.0)),
-            );
-            window.set_text(node, tick.label.clone());
-        } else {
+            let tx = (tick.x - 28.0).max(0.0).round();
+            if last_pos[idx] != tx {
+                last_pos[idx] = tx;
+                let _ = window.set_layout_style(
+                    node,
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(tx), px(3.0))
+                        .width(px(56.0)),
+                );
+            }
+            if last_labels[idx] != tick.label {
+                last_labels[idx] = tick.label.clone();
+                window.set_text_paint_only(node, tick.label.clone());
+            }
+        } else if last_pos[idx].is_finite() {
+            last_pos[idx] = f32::NAN;
+            last_labels[idx] = SmolStr::new_static("");
             let _ = window.set_layout_style(node, LayoutStyle::default().display_none());
+            window.set_text_paint_only(node, "");
         }
     }
 }

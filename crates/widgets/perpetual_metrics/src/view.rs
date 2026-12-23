@@ -41,9 +41,9 @@ use crate::{
 pub const LEFT_AXIS_WIDTH_PX: f32 = 54.0;
 pub const RIGHT_AXIS_WIDTH_PX: f32 = 62.0;
 pub const X_AXIS_HEIGHT_PX: f32 = 24.0;
+pub const COUNTDOWN_HIDE_PANE_WIDTH_PX: f32 = 380.0;
 const TIMEFRAME_SELECT_WIDTH_PX: f32 = 64.0;
 const COUNTDOWN_WIDTH_PX: f32 = 40.0;
-const COUNTDOWN_HIDE_PANE_WIDTH_PX: f32 = 380.0;
 const LEFT_Y_TICK_POOL: usize = 8;
 const RIGHT_Y_TICK_POOL: usize = 8;
 const X_TICK_POOL: usize = 12;
@@ -82,6 +82,18 @@ pub enum ViewAction {
     XAxisPointerUp,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ToolbarSyncState {
+    pub has_selection: bool,
+    pub mode_idx: usize,
+    pub mode_disabled: bool,
+    pub timeframe: StatisticsTimeFrame,
+    pub show_price_overlay: bool,
+    pub refresh_in_flight: bool,
+    pub countdown_secs: Option<u64>,
+    pub pane_w: f32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StatusOverlayKind {
     Hidden,
@@ -101,6 +113,7 @@ struct HudSlotDom {
     value_color: Option<Color>,
     last_label: SmolStr,
     last_value: SmolStr,
+    laid_out_ascii_len: usize,
 }
 
 pub struct StatsView<M: PerpetualMetric> {
@@ -121,22 +134,31 @@ pub struct StatsView<M: PerpetualMetric> {
     left_axis_visible: bool,
     left_y_ticks: [NodeId; LEFT_Y_TICK_POOL],
     left_y_tick_y: [f32; LEFT_Y_TICK_POOL],
+    left_y_tick_labels: [SmolStr; LEFT_Y_TICK_POOL],
+    left_y_tick_color: Option<Color>,
     hover_left_pill: NodeId,
     hover_left_text: NodeId,
     hover_left_shown: bool,
+    last_hover_left_label: SmolStr,
+    last_hover_left_y: f32,
 
     plot_canvas_box: NodeId,
     base_chart_node: NodeId,
     hover_chart_node: NodeId,
+    hover_chart_non_empty: bool,
     crosshair_v: NodeId,
     crosshair_h: NodeId,
     crosshair_shown: bool,
+    last_crosshair_x: f32,
+    last_crosshair_y: f32,
 
     hud_bar: NodeId,
     hud_bar_visible: bool,
     hud_time_text: NodeId,
     hud_time_visible: bool,
     last_hud_time: SmolStr,
+    hud_time_laid_out_len: usize,
+    last_hud_canvas_w: f32,
     hud_slots: [HudSlotDom; MAX_HUD_TOKENS],
 
     jump_latest_wrap: NodeId,
@@ -148,22 +170,30 @@ pub struct StatsView<M: PerpetualMetric> {
     right_y_ticks: [NodeId; RIGHT_Y_TICK_POOL],
     right_y_tick_y: [f32; RIGHT_Y_TICK_POOL],
     right_y_tick_occluded: [bool; RIGHT_Y_TICK_POOL],
+    right_y_tick_labels: [SmolStr; RIGHT_Y_TICK_POOL],
     latest_right_badge: NodeId,
     latest_right_text: NodeId,
     latest_right_shown: bool,
     latest_right_bg: Option<Color>,
+    last_latest_right_label: SmolStr,
+    last_latest_right_y: f32,
     hover_right_pill: NodeId,
     hover_right_text: NodeId,
     hover_right_shown: bool,
+    last_hover_right_label: SmolStr,
+    last_hover_right_y: f32,
 
     x_axis_divider: NodeId,
     left_axis_corner_spacer: NodeId,
     x_axis_row: NodeId,
     x_ticks: [NodeId; X_TICK_POOL],
     x_tick_x: [f32; X_TICK_POOL],
+    x_tick_labels: [SmolStr; X_TICK_POOL],
     hover_x_pill: NodeId,
     hover_x_text: NodeId,
     hover_x_shown: bool,
+    last_hover_x_label: SmolStr,
+    last_hover_x_pos: f32,
 
     chart_status_overlay: NodeId,
     last_status_overlay: StatusOverlayKind,
@@ -495,6 +525,7 @@ impl<M: PerpetualMetric> StatsView<M> {
                 value_color: None,
                 last_label: SmolStr::new_static(""),
                 last_value: SmolStr::new_static(""),
+                laid_out_ascii_len: 0,
             }
         });
 
@@ -700,20 +731,29 @@ impl<M: PerpetualMetric> StatsView<M> {
             left_axis_visible: false,
             left_y_ticks,
             left_y_tick_y: [f32::NAN; LEFT_Y_TICK_POOL],
+            left_y_tick_labels: std::array::from_fn(|_| SmolStr::new_static("")),
+            left_y_tick_color: None,
             hover_left_pill,
             hover_left_text,
             hover_left_shown: false,
+            last_hover_left_label: SmolStr::new_static(""),
+            last_hover_left_y: f32::NAN,
             plot_canvas_box,
             base_chart_node,
             hover_chart_node,
+            hover_chart_non_empty: false,
             crosshair_v,
             crosshair_h,
             crosshair_shown: false,
+            last_crosshair_x: f32::NAN,
+            last_crosshair_y: f32::NAN,
             hud_bar,
             hud_bar_visible: false,
             hud_time_text,
             hud_time_visible: false,
             last_hud_time: SmolStr::new_static(""),
+            hud_time_laid_out_len: 0,
+            last_hud_canvas_w: f32::NAN,
             hud_slots,
             jump_latest_wrap,
             jump_latest_panel,
@@ -723,21 +763,29 @@ impl<M: PerpetualMetric> StatsView<M> {
             right_y_ticks,
             right_y_tick_y: [f32::NAN; RIGHT_Y_TICK_POOL],
             right_y_tick_occluded: [false; RIGHT_Y_TICK_POOL],
+            right_y_tick_labels: std::array::from_fn(|_| SmolStr::new_static("")),
             latest_right_badge,
             latest_right_text,
             latest_right_shown: false,
             latest_right_bg: None,
+            last_latest_right_label: SmolStr::new_static(""),
+            last_latest_right_y: f32::NAN,
             hover_right_pill,
             hover_right_text,
             hover_right_shown: false,
+            last_hover_right_label: SmolStr::new_static(""),
+            last_hover_right_y: f32::NAN,
             x_axis_divider,
             left_axis_corner_spacer,
             x_axis_row,
             x_ticks,
             x_tick_x: [f32::NAN; X_TICK_POOL],
+            x_tick_labels: std::array::from_fn(|_| SmolStr::new_static("")),
             hover_x_pill,
             hover_x_text,
             hover_x_shown: false,
+            last_hover_x_label: SmolStr::new_static(""),
+            last_hover_x_pos: f32::NAN,
             chart_status_overlay,
             last_status_overlay: StatusOverlayKind::Hidden,
             last_locale: lang.current(),
@@ -781,6 +829,10 @@ impl<M: PerpetualMetric> StatsView<M> {
 
     pub const fn toolbar_rebuilds(&self) -> u64 {
         self.toolbar_rebuilds
+    }
+
+    pub const fn is_hover_shown(&self) -> bool {
+        self.crosshair_shown
     }
 
     pub fn drain_actions(&self, out: &mut Vec<ViewAction>) {
@@ -831,32 +883,26 @@ impl<M: PerpetualMetric> StatsView<M> {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn sync_toolbar(
         &mut self,
         window: &mut Window,
         theme: &Theme,
         lang: &LanguageState,
-        has_selection: bool,
-        mode_idx: usize,
-        mode_disabled: bool,
-        timeframe: StatisticsTimeFrame,
-        show_price_overlay: bool,
-        refresh_in_flight: bool,
-        countdown_secs: Option<u64>,
+        state: ToolbarSyncState,
     ) {
-        self.mode_seg.set_disabled(window, mode_disabled, theme);
-        self.mode_seg.set_selected(window, mode_idx, theme);
+        self.mode_seg
+            .set_disabled(window, state.mode_disabled, theme);
+        self.mode_seg.set_selected(window, state.mode_idx, theme);
 
         let tf_idx = TIMEFRAMES
             .iter()
-            .position(|&tf| tf == timeframe)
+            .position(|&tf| tf == state.timeframe)
             .unwrap_or(0);
         self.timeframe_select
-            .set_disabled(window, !has_selection, theme);
+            .set_disabled(window, !state.has_selection, theme);
         self.timeframe_select
             .set_selected(window, Some(tf_idx), theme);
-        let tf_lbl = timeframe.label();
+        let tf_lbl = state.timeframe.label();
         window.set_a11y_label(
             self.timeframe_select.root(),
             format_smolstr!(
@@ -869,20 +915,34 @@ impl<M: PerpetualMetric> StatsView<M> {
             Some(SmolStr::new_static(tf_lbl)),
         );
 
-        self.price_btn.set_disabled(window, !has_selection, theme);
         self.price_btn
-            .set_active(window, has_selection && show_price_overlay, theme);
+            .set_disabled(window, !state.has_selection, theme);
+        self.price_btn.set_active(
+            window,
+            state.has_selection && state.show_price_overlay,
+            theme,
+        );
 
-        self.refresh_btn
-            .set_disabled(window, !has_selection || refresh_in_flight, theme);
-        self.refresh_btn
-            .set_loading(window, has_selection && refresh_in_flight, theme);
+        self.refresh_btn.set_disabled(
+            window,
+            !state.has_selection || state.refresh_in_flight,
+            theme,
+        );
+        self.refresh_btn.set_loading(
+            window,
+            state.has_selection && state.refresh_in_flight,
+            theme,
+        );
 
-        self.sync_countdown(window, countdown_secs);
+        self.sync_countdown(window, state.countdown_secs, state.pane_w);
     }
 
-    pub fn sync_countdown(&mut self, window: &mut Window, countdown_secs: Option<u64>) {
-        let pane_w = self.measure_pane_width(window);
+    pub fn sync_countdown(
+        &mut self,
+        window: &mut Window,
+        countdown_secs: Option<u64>,
+        pane_w: f32,
+    ) {
         let want_visible = pane_w >= COUNTDOWN_HIDE_PANE_WIDTH_PX && countdown_secs.is_some();
         if !want_visible {
             if self.countdown_visible {
@@ -917,18 +977,11 @@ impl<M: PerpetualMetric> StatsView<M> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn apply_theme_or_locale(
         &mut self,
         ctx: &mut UiContext<'_>,
         lang: &LanguageState,
-        has_selection: bool,
-        mode_idx: usize,
-        mode_disabled: bool,
-        timeframe: StatisticsTimeFrame,
-        show_price_overlay: bool,
-        refresh_in_flight: bool,
-        countdown_secs: Option<u64>,
+        state: ToolbarSyncState,
     ) {
         let theme = ctx.theme.clone();
         let p = theme.palette;
@@ -959,6 +1012,7 @@ impl<M: PerpetualMetric> StatsView<M> {
         ctx.window
             .set_text_color(self.latest_right_text, p.on_accent);
         self.latest_right_bg = None;
+        self.left_y_tick_color = None;
 
         for &n in &self.right_y_ticks {
             ctx.window.set_text_color(n, p.text_secondary);
@@ -976,9 +1030,11 @@ impl<M: PerpetualMetric> StatsView<M> {
         );
 
         ctx.window.set_text_color(self.hud_time_text, p.text_muted);
+        self.hud_time_laid_out_len = 0;
         for slot in &mut self.hud_slots {
             slot.swatch_color = None;
             slot.value_color = None;
+            slot.laid_out_ascii_len = 0;
             ctx.window.set_text_color(slot.label, p.text_muted);
         }
 
@@ -994,8 +1050,8 @@ impl<M: PerpetualMetric> StatsView<M> {
                 ctx,
                 self.mode_seg_slot,
                 lang,
-                mode_idx,
-                mode_disabled,
+                state.mode_idx,
+                state.mode_disabled,
                 &self.actions,
             );
 
@@ -1027,9 +1083,9 @@ impl<M: PerpetualMetric> StatsView<M> {
             );
         } else {
             self.mode_seg
-                .set_disabled(ctx.window, !mode_disabled, &theme);
+                .set_disabled(ctx.window, !state.mode_disabled, &theme);
             self.mode_seg
-                .set_disabled(ctx.window, mode_disabled, &theme);
+                .set_disabled(ctx.window, state.mode_disabled, &theme);
 
             self.price_btn
                 .set_tone(ctx.window, ButtonTone::Ghost, &theme);
@@ -1047,18 +1103,7 @@ impl<M: PerpetualMetric> StatsView<M> {
                 .set_tone(ctx.window, ButtonTone::Ghost, &theme);
         }
 
-        self.sync_toolbar(
-            ctx.window,
-            &theme,
-            lang,
-            has_selection,
-            mode_idx,
-            mode_disabled,
-            timeframe,
-            show_price_overlay,
-            refresh_in_flight,
-            countdown_secs,
-        );
+        self.sync_toolbar(ctx.window, &theme, lang, state);
     }
 
     pub fn sync_status_overlay(
@@ -1130,7 +1175,10 @@ impl<M: PerpetualMetric> StatsView<M> {
 
     pub fn clear_chart_surface(&mut self, window: &mut Window) {
         window.set_chart(self.base_chart_node, ChartContent::default());
-        window.set_chart(self.hover_chart_node, ChartContent::default());
+        if self.hover_chart_non_empty {
+            self.hover_chart_non_empty = false;
+            window.set_chart(self.hover_chart_node, ChartContent::default());
+        }
         self.set_left_axis_visible(window, false);
         self.hide_crosshair_and_pills(window);
         self.hide_hud(window);
@@ -1143,12 +1191,12 @@ impl<M: PerpetualMetric> StatsView<M> {
         &mut self,
         window: &mut Window,
         theme: &Theme,
-        scene: &BuiltBaseScene,
+        scene: &mut BuiltBaseScene,
         canvas_w: f32,
         canvas_h: f32,
         show_jump_latest: bool,
     ) {
-        window.set_chart(self.base_chart_node, scene.content.clone());
+        window.set_chart(self.base_chart_node, std::mem::take(&mut scene.content));
 
         self.set_left_axis_visible(window, scene.left_axis.is_some());
         if let Some(left) = &scene.left_axis {
@@ -1166,6 +1214,13 @@ impl<M: PerpetualMetric> StatsView<M> {
         );
         self.sync_right_axis_ticks(window, &scene.right_axis, canvas_h, badge_span);
         self.sync_x_ticks(window, &scene.x_ticks, canvas_w);
+        if !self.last_hud_canvas_w.is_finite() || (canvas_w - self.last_hud_canvas_w).abs() > 0.5 {
+            self.last_hud_canvas_w = canvas_w;
+            self.hud_time_laid_out_len = 0;
+            for slot in &mut self.hud_slots {
+                slot.laid_out_ascii_len = 0;
+            }
+        }
         self.sync_hud(window, theme, &scene.rest_hud);
         self.set_jump_latest_visible(window, show_jump_latest);
     }
@@ -1174,13 +1229,16 @@ impl<M: PerpetualMetric> StatsView<M> {
         &mut self,
         window: &mut Window,
         theme: &Theme,
-        hover: Option<&HoverFrameData>,
+        hover: Option<HoverFrameData>,
         rest_hud: Option<&HudSnapshot>,
         canvas_w: f32,
         canvas_h: f32,
     ) {
         let Some(frame) = hover else {
-            window.set_chart(self.hover_chart_node, ChartContent::default());
+            if self.hover_chart_non_empty {
+                self.hover_chart_non_empty = false;
+                window.set_chart(self.hover_chart_node, ChartContent::default());
+            }
             self.hide_crosshair_and_pills(window);
             if let Some(hud) = rest_hud {
                 self.sync_hud(window, theme, hud);
@@ -1188,73 +1246,119 @@ impl<M: PerpetualMetric> StatsView<M> {
             return;
         };
 
-        window.set_chart(self.hover_chart_node, frame.hover_content.clone());
+        self.hover_chart_non_empty = true;
+        window.set_chart(self.hover_chart_node, frame.hover_content);
         let dpr = window.scale().value().max(1.0);
         let vx = snap_physical(frame.snapped_x, dpr);
         let cy = snap_physical(frame.crosshair_y, dpr);
 
-        window.set_motion_scalar(self.crosshair_v, PropertyKind::TranslateX, vx);
-        window.set_motion_scalar(self.crosshair_h, PropertyKind::TranslateY, cy);
+        if self.last_crosshair_x != vx {
+            self.last_crosshair_x = vx;
+            window.set_motion_scalar(self.crosshair_v, PropertyKind::TranslateX, vx);
+        }
+        if self.last_crosshair_y != cy {
+            self.last_crosshair_y = cy;
+            window.set_motion_scalar(self.crosshair_h, PropertyKind::TranslateY, cy);
+        }
         if !self.crosshair_shown {
             self.crosshair_shown = true;
             window.set_motion_scalar(self.crosshair_v, PropertyKind::Opacity, 1.0);
             window.set_motion_scalar(self.crosshair_h, PropertyKind::Opacity, 1.0);
         }
 
-        if let Some((ly, label, _)) = &frame.left_pill
-            && self.left_axis_visible
-        {
-            let hy = snap_clamped_physical(
-                *ly - PILL_HEIGHT_PX * 0.5,
-                (canvas_h - PILL_HEIGHT_PX).max(0.0),
-                dpr,
-            );
-            if !self.hover_left_shown {
-                self.hover_left_shown = true;
-                let _ = window.set_layout_style(
-                    self.hover_left_pill,
-                    hover_y_pill_layout(LEFT_AXIS_WIDTH_PX, true),
-                );
-            }
-            window.set_text(self.hover_left_text, label.clone());
-            window.set_motion_scalar(self.hover_left_pill, PropertyKind::TranslateY, hy);
-            window.set_motion_scalar(self.hover_left_pill, PropertyKind::Opacity, 1.0);
-        } else {
-            self.hide_hover_left_pill(window);
-        }
+        self.sync_hover_y_pills(window, frame.left_pill, frame.right_pill, canvas_h, dpr);
 
-        let (ry, rlabel, _) = &frame.right_pill;
-        let hy = snap_clamped_physical(
-            *ry - PILL_HEIGHT_PX * 0.5,
-            (canvas_h - PILL_HEIGHT_PX).max(0.0),
-            dpr,
-        );
-        if !self.hover_right_shown {
-            self.hover_right_shown = true;
-            let _ = window.set_layout_style(
-                self.hover_right_pill,
-                hover_y_pill_layout(RIGHT_AXIS_WIDTH_PX, false),
-            );
-        }
-        window.set_text(self.hover_right_text, rlabel.clone());
-        window.set_motion_scalar(self.hover_right_pill, PropertyKind::TranslateY, hy);
-        window.set_motion_scalar(self.hover_right_pill, PropertyKind::Opacity, 1.0);
-
-        let (xx, xlabel) = &frame.x_pill;
+        let (xx, xlabel) = frame.x_pill;
         let hx = snap_clamped_physical(
-            *xx - HOVER_X_PILL_WIDTH_PX * 0.5,
+            xx - HOVER_X_PILL_WIDTH_PX * 0.5,
             (canvas_w - HOVER_X_PILL_WIDTH_PX).max(0.0),
             dpr,
         );
         if !self.hover_x_shown {
             self.hover_x_shown = true;
             let _ = window.set_layout_style(self.hover_x_pill, hover_x_pill_layout());
+            window.set_motion_scalar(self.hover_x_pill, PropertyKind::Opacity, 1.0);
         }
-        window.set_text(self.hover_x_text, xlabel.clone());
-        window.set_motion_scalar(self.hover_x_pill, PropertyKind::TranslateX, hx);
-        window.set_motion_scalar(self.hover_x_pill, PropertyKind::Opacity, 1.0);
+        if self.last_hover_x_label != xlabel {
+            self.last_hover_x_label = xlabel.clone();
+            window.set_text_paint_only(self.hover_x_text, xlabel);
+        }
+        if self.last_hover_x_pos != hx {
+            self.last_hover_x_pos = hx;
+            window.set_motion_scalar(self.hover_x_pill, PropertyKind::TranslateX, hx);
+        }
 
         self.sync_hud(window, theme, &frame.hud);
+    }
+
+    pub fn sync_hover_y_only(
+        &mut self,
+        window: &mut Window,
+        crosshair_y: f32,
+        left_pill: Option<(f32, SmolStr, Color)>,
+        right_pill: (f32, SmolStr, Color),
+        canvas_h: f32,
+    ) {
+        let dpr = window.scale().value().max(1.0);
+        let cy = snap_physical(crosshair_y, dpr);
+        if self.last_crosshair_y != cy {
+            self.last_crosshair_y = cy;
+            window.set_motion_scalar(self.crosshair_h, PropertyKind::TranslateY, cy);
+        }
+        self.sync_hover_y_pills(window, left_pill, right_pill, canvas_h, dpr);
+    }
+
+    fn sync_hover_y_pills(
+        &mut self,
+        window: &mut Window,
+        left_pill: Option<(f32, SmolStr, Color)>,
+        right_pill: (f32, SmolStr, Color),
+        canvas_h: f32,
+        dpr: f32,
+    ) {
+        let max_y = (canvas_h - PILL_HEIGHT_PX).max(0.0);
+        if let Some((ly, label, _)) = left_pill
+            && self.left_axis_visible
+        {
+            let hy = snap_clamped_physical(ly - PILL_HEIGHT_PX * 0.5, max_y, dpr);
+            if !self.hover_left_shown {
+                self.hover_left_shown = true;
+                let _ = window.set_layout_style(
+                    self.hover_left_pill,
+                    hover_y_pill_layout(LEFT_AXIS_WIDTH_PX, true),
+                );
+                window.set_motion_scalar(self.hover_left_pill, PropertyKind::Opacity, 1.0);
+            }
+            if self.last_hover_left_label != label {
+                self.last_hover_left_label = label.clone();
+                window.set_text_paint_only(self.hover_left_text, label);
+            }
+            if self.last_hover_left_y != hy {
+                self.last_hover_left_y = hy;
+                window.set_motion_scalar(self.hover_left_pill, PropertyKind::TranslateY, hy);
+            }
+        } else {
+            self.hide_hover_left_pill(window);
+        }
+
+        let (ry, rlabel, _) = right_pill;
+        let hy = snap_clamped_physical(ry - PILL_HEIGHT_PX * 0.5, max_y, dpr);
+        if !self.hover_right_shown {
+            self.hover_right_shown = true;
+            let _ = window.set_layout_style(
+                self.hover_right_pill,
+                hover_y_pill_layout(RIGHT_AXIS_WIDTH_PX, false),
+            );
+            window.set_motion_scalar(self.hover_right_pill, PropertyKind::Opacity, 1.0);
+        }
+        if self.last_hover_right_label != rlabel {
+            self.last_hover_right_label = rlabel.clone();
+            window.set_text_paint_only(self.hover_right_text, rlabel);
+        }
+        if self.last_hover_right_y != hy {
+            self.last_hover_right_y = hy;
+            window.set_motion_scalar(self.hover_right_pill, PropertyKind::TranslateY, hy);
+        }
     }
 
     pub fn set_jump_latest_visible(&mut self, window: &mut Window, visible: bool) {
@@ -1320,22 +1424,30 @@ impl<M: PerpetualMetric> StatsView<M> {
     }
 
     fn sync_left_axis_ticks(&mut self, window: &mut Window, axis: &YAxisGeometry, canvas_h: f32) {
+        let color_changed = self.left_y_tick_color != Some(axis.accent_color);
+        if color_changed {
+            self.left_y_tick_color = Some(axis.accent_color);
+            for &node in &self.left_y_ticks {
+                window.set_text_color(node, axis.accent_color);
+            }
+        }
+        let max_y = (canvas_h - Y_TICK_HEIGHT_PX).max(0.0);
         let mut used = 0usize;
         let mut last_bot = f32::NEG_INFINITY;
         for tick in &axis.ticks {
             if used >= LEFT_Y_TICK_POOL {
                 break;
             }
-            let ty = (tick.y - Y_TICK_HEIGHT_PX * 0.5)
-                .clamp(0.0, (canvas_h - Y_TICK_HEIGHT_PX).max(0.0))
-                .round();
+            let ty = clamp_f32(tick.y - Y_TICK_HEIGHT_PX * 0.5, 0.0, max_y).round();
             if ty < last_bot + 2.0 {
                 continue;
             }
             last_bot = ty + Y_TICK_HEIGHT_PX;
             let node = self.left_y_ticks[used];
-            window.set_text_color(node, axis.accent_color);
-            window.set_text(node, tick.label.clone());
+            if self.left_y_tick_labels[used] != tick.label {
+                self.left_y_tick_labels[used] = tick.label.clone();
+                window.set_text_paint_only(node, tick.label.clone());
+            }
             if self.left_y_tick_y[used] != ty {
                 self.left_y_tick_y[used] = ty;
                 let _ = window.set_layout_style(
@@ -1351,9 +1463,10 @@ impl<M: PerpetualMetric> StatsView<M> {
         for i in used..LEFT_Y_TICK_POOL {
             if self.left_y_tick_y[i].is_finite() {
                 self.left_y_tick_y[i] = f32::NAN;
+                self.left_y_tick_labels[i] = SmolStr::new_static("");
                 let _ = window
                     .set_layout_style(self.left_y_ticks[i], LayoutStyle::default().display_none());
-                window.set_text(self.left_y_ticks[i], "");
+                window.set_text_paint_only(self.left_y_ticks[i], "");
             }
         }
     }
@@ -1365,15 +1478,14 @@ impl<M: PerpetualMetric> StatsView<M> {
         canvas_h: f32,
         badge_span: Option<(f32, f32)>,
     ) {
+        let max_y = (canvas_h - Y_TICK_HEIGHT_PX).max(0.0);
         let mut used = 0usize;
         let mut last_bot = f32::NEG_INFINITY;
         for tick in &axis.ticks {
             if used >= RIGHT_Y_TICK_POOL {
                 break;
             }
-            let ty = (tick.y - Y_TICK_HEIGHT_PX * 0.5)
-                .clamp(0.0, (canvas_h - Y_TICK_HEIGHT_PX).max(0.0))
-                .round();
+            let ty = clamp_f32(tick.y - Y_TICK_HEIGHT_PX * 0.5, 0.0, max_y).round();
             if ty < last_bot + 2.0 {
                 continue;
             }
@@ -1386,10 +1498,16 @@ impl<M: PerpetualMetric> StatsView<M> {
                     self.right_y_tick_y[used] = ty;
                     self.right_y_tick_occluded[used] = true;
                     let _ = window.set_layout_style(node, LayoutStyle::default().display_none());
-                    window.set_text(node, "");
+                    if !self.right_y_tick_labels[used].is_empty() {
+                        self.right_y_tick_labels[used] = SmolStr::new_static("");
+                        window.set_text_paint_only(node, "");
+                    }
                 }
             } else {
-                window.set_text(node, tick.label.clone());
+                if self.right_y_tick_labels[used] != tick.label {
+                    self.right_y_tick_labels[used] = tick.label.clone();
+                    window.set_text_paint_only(node, tick.label.clone());
+                }
                 if self.right_y_tick_y[used] != ty || self.right_y_tick_occluded[used] {
                     self.right_y_tick_y[used] = ty;
                     self.right_y_tick_occluded[used] = false;
@@ -1410,7 +1528,10 @@ impl<M: PerpetualMetric> StatsView<M> {
                 self.right_y_tick_occluded[i] = false;
                 let _ = window
                     .set_layout_style(self.right_y_ticks[i], LayoutStyle::default().display_none());
-                window.set_text(self.right_y_ticks[i], "");
+                if !self.right_y_tick_labels[i].is_empty() {
+                    self.right_y_tick_labels[i] = SmolStr::new_static("");
+                    window.set_text_paint_only(self.right_y_ticks[i], "");
+                }
             }
         }
     }
@@ -1449,25 +1570,33 @@ impl<M: PerpetualMetric> StatsView<M> {
                     .align_center(),
             );
         }
-        window.set_text(self.latest_right_text, label.clone());
+        if self.last_latest_right_label != *label {
+            self.last_latest_right_label = label.clone();
+            window.set_text_paint_only(self.latest_right_text, label.clone());
+        }
         let dpr = window.scale().value().max(1.0);
         let ty = snap_clamped_physical(
             *y - BADGE_HEIGHT_PX * 0.5,
             (canvas_h - BADGE_HEIGHT_PX).max(0.0),
             dpr,
         );
-        window.set_motion_scalar(self.latest_right_badge, PropertyKind::TranslateY, ty);
+        if self.last_latest_right_y != ty {
+            self.last_latest_right_y = ty;
+            window.set_motion_scalar(self.latest_right_badge, PropertyKind::TranslateY, ty);
+        }
         Some((ty - 1.0, ty + BADGE_HEIGHT_PX + 1.0))
     }
 
     fn hide_latest_right_badge(&mut self, window: &mut Window) {
         if self.latest_right_shown {
             self.latest_right_shown = false;
+            self.last_latest_right_label = SmolStr::new_static("");
+            self.last_latest_right_y = f32::NAN;
             let _ = window.set_layout_style(
                 self.latest_right_badge,
                 LayoutStyle::default().display_none(),
             );
-            window.set_text(self.latest_right_text, "");
+            window.set_text_paint_only(self.latest_right_text, "");
             window.set_motion_scalar(self.latest_right_badge, PropertyKind::TranslateY, 0.0);
         }
     }
@@ -1478,21 +1607,23 @@ impl<M: PerpetualMetric> StatsView<M> {
         x_ticks: &[crate::metrics::common::XTick],
         canvas_w: f32,
     ) {
+        let max_x = (canvas_w - X_TICK_WIDTH_PX).max(0.0);
         let mut used = 0usize;
         let mut last_right = f32::NEG_INFINITY;
         for tick in x_ticks {
             if used >= X_TICK_POOL {
                 break;
             }
-            let tx = (tick.x - X_TICK_WIDTH_PX * 0.5)
-                .clamp(0.0, (canvas_w - X_TICK_WIDTH_PX).max(0.0))
-                .round();
+            let tx = clamp_f32(tick.x - X_TICK_WIDTH_PX * 0.5, 0.0, max_x).round();
             if tx < last_right + 4.0 {
                 continue;
             }
             last_right = tx + X_TICK_WIDTH_PX;
             let node = self.x_ticks[used];
-            window.set_text(node, tick.label.clone());
+            if self.x_tick_labels[used] != tick.label {
+                self.x_tick_labels[used] = tick.label.clone();
+                window.set_text_paint_only(node, tick.label.clone());
+            }
             if self.x_tick_x[used] != tx {
                 self.x_tick_x[used] = tx;
                 let _ = window.set_layout_style(
@@ -1510,14 +1641,19 @@ impl<M: PerpetualMetric> StatsView<M> {
                 self.x_tick_x[i] = f32::NAN;
                 let _ =
                     window.set_layout_style(self.x_ticks[i], LayoutStyle::default().display_none());
-                window.set_text(self.x_ticks[i], "");
+                if !self.x_tick_labels[i].is_empty() {
+                    self.x_tick_labels[i] = SmolStr::new_static("");
+                    window.set_text_paint_only(self.x_ticks[i], "");
+                }
             }
         }
     }
 
     fn sync_hud(&mut self, window: &mut Window, theme: &Theme, hud: &HudSnapshot) {
+        let mut any_layout_dirty = false;
         if !self.hud_bar_visible {
             self.hud_bar_visible = true;
+            any_layout_dirty = true;
             let _ = window.set_layout_style(
                 self.hud_bar,
                 LayoutStyle::default()
@@ -1532,16 +1668,30 @@ impl<M: PerpetualMetric> StatsView<M> {
         if hud.has_time {
             if !self.hud_time_visible {
                 self.hud_time_visible = true;
+                any_layout_dirty = true;
                 let _ = window
                     .set_layout_style(self.hud_time_text, LayoutStyle::default().flex_shrink(0.0));
             }
             if self.last_hud_time != hud.time_label {
+                let ascii_len = if hud.time_label.is_ascii() {
+                    hud.time_label.len()
+                } else {
+                    0
+                };
+                if !any_layout_dirty && ascii_len > 0 && ascii_len <= self.hud_time_laid_out_len {
+                    window.set_text_paint_only(self.hud_time_text, hud.time_label.clone());
+                } else {
+                    window.set_text(self.hud_time_text, hud.time_label.clone());
+                    self.hud_time_laid_out_len = ascii_len;
+                    any_layout_dirty = true;
+                }
                 self.last_hud_time = hud.time_label.clone();
-                window.set_text(self.hud_time_text, hud.time_label.clone());
             }
         } else if self.hud_time_visible {
             self.hud_time_visible = false;
             self.last_hud_time = SmolStr::new_static("");
+            self.hud_time_laid_out_len = 0;
+            any_layout_dirty = true;
             let _ =
                 window.set_layout_style(self.hud_time_text, LayoutStyle::default().display_none());
             window.set_text(self.hud_time_text, "");
@@ -1552,6 +1702,7 @@ impl<M: PerpetualMetric> StatsView<M> {
             let slot = &mut self.hud_slots[i];
             if !slot.active {
                 slot.active = true;
+                any_layout_dirty = true;
                 let _ = window.set_layout_style(
                     slot.container,
                     LayoutStyle::default()
@@ -1567,6 +1718,7 @@ impl<M: PerpetualMetric> StatsView<M> {
                         let was_none = slot.swatch_color.is_none();
                         slot.swatch_color = Some(col);
                         if was_none {
+                            any_layout_dirty = true;
                             let _ = window.set_layout_style(
                                 slot.swatch,
                                 LayoutStyle::default()
@@ -1584,6 +1736,7 @@ impl<M: PerpetualMetric> StatsView<M> {
                 }
                 None => {
                     if slot.swatch_color.take().is_some() {
+                        any_layout_dirty = true;
                         let _ = window
                             .set_layout_style(slot.swatch, LayoutStyle::default().display_none());
                     }
@@ -1592,10 +1745,22 @@ impl<M: PerpetualMetric> StatsView<M> {
             if slot.last_label != token.label {
                 slot.last_label = token.label.clone();
                 window.set_text(slot.label, token.label.clone());
+                any_layout_dirty = true;
             }
             if slot.last_value != token.value {
+                let ascii_len = if token.value.is_ascii() {
+                    token.value.len()
+                } else {
+                    0
+                };
+                if !any_layout_dirty && ascii_len > 0 && ascii_len <= slot.laid_out_ascii_len {
+                    window.set_text_paint_only(slot.value, token.value.clone());
+                } else {
+                    window.set_text(slot.value, token.value.clone());
+                    slot.laid_out_ascii_len = ascii_len;
+                    any_layout_dirty = true;
+                }
                 slot.last_value = token.value.clone();
-                window.set_text(slot.value, token.value.clone());
             }
             if slot.value_color != Some(token.color) {
                 slot.value_color = Some(token.color);
@@ -1610,11 +1775,28 @@ impl<M: PerpetualMetric> StatsView<M> {
                 slot.value_color = None;
                 slot.last_label = SmolStr::new_static("");
                 slot.last_value = SmolStr::new_static("");
+                slot.laid_out_ascii_len = 0;
+                any_layout_dirty = true;
                 let _ =
                     window.set_layout_style(slot.container, LayoutStyle::default().display_none());
                 let _ = window.set_layout_style(slot.swatch, LayoutStyle::default().display_none());
                 window.set_text(slot.label, "");
                 window.set_text(slot.value, "");
+            }
+        }
+
+        if any_layout_dirty {
+            self.hud_time_laid_out_len = if self.hud_time_visible && self.last_hud_time.is_ascii() {
+                self.last_hud_time.len()
+            } else {
+                0
+            };
+            for slot in self.hud_slots.iter_mut().take(used) {
+                slot.laid_out_ascii_len = if slot.last_value.is_ascii() {
+                    slot.last_value.len()
+                } else {
+                    0
+                };
             }
         }
     }
@@ -1627,6 +1809,7 @@ impl<M: PerpetualMetric> StatsView<M> {
         if self.hud_time_visible {
             self.hud_time_visible = false;
             self.last_hud_time = SmolStr::new_static("");
+            self.hud_time_laid_out_len = 0;
             let _ =
                 window.set_layout_style(self.hud_time_text, LayoutStyle::default().display_none());
             window.set_text(self.hud_time_text, "");
@@ -1638,6 +1821,7 @@ impl<M: PerpetualMetric> StatsView<M> {
                 slot.value_color = None;
                 slot.last_label = SmolStr::new_static("");
                 slot.last_value = SmolStr::new_static("");
+                slot.laid_out_ascii_len = 0;
                 let _ =
                     window.set_layout_style(slot.container, LayoutStyle::default().display_none());
                 let _ = window.set_layout_style(slot.swatch, LayoutStyle::default().display_none());
@@ -1650,33 +1834,41 @@ impl<M: PerpetualMetric> StatsView<M> {
     fn hide_crosshair_and_pills(&mut self, window: &mut Window) {
         if self.crosshair_shown {
             self.crosshair_shown = false;
+            self.last_crosshair_x = f32::NAN;
+            self.last_crosshair_y = f32::NAN;
             window.set_motion_scalar(self.crosshair_v, PropertyKind::Opacity, 0.0);
             window.set_motion_scalar(self.crosshair_h, PropertyKind::Opacity, 0.0);
         }
         self.hide_hover_left_pill(window);
         if self.hover_right_shown {
             self.hover_right_shown = false;
+            self.last_hover_right_label = SmolStr::new_static("");
+            self.last_hover_right_y = f32::NAN;
             window.set_motion_scalar(self.hover_right_pill, PropertyKind::Opacity, 0.0);
             let _ = window
                 .set_layout_style(self.hover_right_pill, LayoutStyle::default().display_none());
-            window.set_text(self.hover_right_text, "");
+            window.set_text_paint_only(self.hover_right_text, "");
         }
         if self.hover_x_shown {
             self.hover_x_shown = false;
+            self.last_hover_x_label = SmolStr::new_static("");
+            self.last_hover_x_pos = f32::NAN;
             window.set_motion_scalar(self.hover_x_pill, PropertyKind::Opacity, 0.0);
             let _ =
                 window.set_layout_style(self.hover_x_pill, LayoutStyle::default().display_none());
-            window.set_text(self.hover_x_text, "");
+            window.set_text_paint_only(self.hover_x_text, "");
         }
     }
 
     fn hide_hover_left_pill(&mut self, window: &mut Window) {
         if self.hover_left_shown {
             self.hover_left_shown = false;
+            self.last_hover_left_label = SmolStr::new_static("");
+            self.last_hover_left_y = f32::NAN;
             window.set_motion_scalar(self.hover_left_pill, PropertyKind::Opacity, 0.0);
             let _ = window
                 .set_layout_style(self.hover_left_pill, LayoutStyle::default().display_none());
-            window.set_text(self.hover_left_text, "");
+            window.set_text_paint_only(self.hover_left_text, "");
         }
     }
 
@@ -1686,7 +1878,10 @@ impl<M: PerpetualMetric> StatsView<M> {
                 self.left_y_tick_y[i] = f32::NAN;
                 let _ = window
                     .set_layout_style(self.left_y_ticks[i], LayoutStyle::default().display_none());
-                window.set_text(self.left_y_ticks[i], "");
+                if !self.left_y_tick_labels[i].is_empty() {
+                    self.left_y_tick_labels[i] = SmolStr::new_static("");
+                    window.set_text_paint_only(self.left_y_ticks[i], "");
+                }
             }
         }
     }
@@ -1699,7 +1894,10 @@ impl<M: PerpetualMetric> StatsView<M> {
                 self.right_y_tick_occluded[i] = false;
                 let _ = window
                     .set_layout_style(self.right_y_ticks[i], LayoutStyle::default().display_none());
-                window.set_text(self.right_y_ticks[i], "");
+                if !self.right_y_tick_labels[i].is_empty() {
+                    self.right_y_tick_labels[i] = SmolStr::new_static("");
+                    window.set_text_paint_only(self.right_y_ticks[i], "");
+                }
             }
         }
         for i in 0..X_TICK_POOL {
@@ -1707,7 +1905,10 @@ impl<M: PerpetualMetric> StatsView<M> {
                 self.x_tick_x[i] = f32::NAN;
                 let _ =
                     window.set_layout_style(self.x_ticks[i], LayoutStyle::default().display_none());
-                window.set_text(self.x_ticks[i], "");
+                if !self.x_tick_labels[i].is_empty() {
+                    self.x_tick_labels[i] = SmolStr::new_static("");
+                    window.set_text_paint_only(self.x_ticks[i], "");
+                }
             }
         }
     }

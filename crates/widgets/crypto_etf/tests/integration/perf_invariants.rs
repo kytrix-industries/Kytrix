@@ -281,13 +281,25 @@ fn crypto_etf_flow_zoom_pan_zero_node_churn() {
 
 #[test]
 fn crypto_etf_view_switch_zero_node_churn() {
-    let (mut harness, _hub, _pane_id, _ws_a, _ws_b) = spawn_stress_harness();
-    let baseline = harness.dom_nodes().len();
+    let (mut harness, _hub, pane_id, _ws_a, _ws_b) = spawn_stress_harness();
+    assert!(!etf_widget(&harness, &pane_id).is_ledger_mounted());
+    let flow_baseline = harness.dom_nodes().len();
+
+    harness.click_a11y(accesskit::Role::Tab, "Issuers");
+    harness.pump_until_idle(20);
+    assert_eq!(harness.dom_nodes().len().abs_diff(flow_baseline), 0);
+    assert!(!etf_widget(&harness, &pane_id).is_ledger_mounted());
+
+    harness.click_a11y(accesskit::Role::Tab, "Ledger");
+    harness.pump_until_idle(20);
+    assert!(etf_widget(&harness, &pane_id).is_ledger_mounted());
+
+    let post_ledger_baseline = harness.dom_nodes().len();
     let mut churn = 0u64;
-    for tab in ["Issuers", "Ledger", "Flow", "Ledger", "Issuers", "Flow"] {
+    for tab in ["Flow", "Ledger", "Issuers", "Flow", "Ledger"] {
         harness.click_a11y(accesskit::Role::Tab, tab);
         harness.pump_until_idle(20);
-        churn = churn.max(harness.dom_nodes().len().abs_diff(baseline) as u64);
+        churn = churn.max(harness.dom_nodes().len().abs_diff(post_ledger_baseline) as u64);
     }
     assert_eq!(churn, 0);
 }

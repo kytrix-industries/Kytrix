@@ -169,11 +169,19 @@ pub struct UsStocksMarketData {
     pub updated_at_ms: i64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct FearAndGreedSnapshot {
     pub crypto: Option<CryptoMarketData>,
     pub us_stocks: Option<UsStocksMarketData>,
     pub updated_at_ms: i64,
+}
+
+impl PartialEq for FearAndGreedSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.updated_at_ms == other.updated_at_ms
+            && self.crypto == other.crypto
+            && self.us_stocks == other.us_stocks
+    }
 }
 
 impl FearAndGreedSnapshot {

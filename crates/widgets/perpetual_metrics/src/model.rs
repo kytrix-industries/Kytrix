@@ -188,6 +188,27 @@ impl StatisticsStore {
             Self::TakerVolume(store) => store.points.get(index).map(|p| p.timestamp),
         }
     }
+
+    pub fn data_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::OpenInterest(a), Self::OpenInterest(b)) => {
+                a.points.len() == b.points.len()
+                    && a.timestamps.last() == b.timestamps.last()
+                    && a.points == b.points
+            }
+            (Self::LongShortRatio(a), Self::LongShortRatio(b)) => {
+                a.points.len() == b.points.len()
+                    && a.timestamps.last() == b.timestamps.last()
+                    && a.points == b.points
+            }
+            (Self::TakerVolume(a), Self::TakerVolume(b)) => {
+                a.points.len() == b.points.len()
+                    && a.timestamps.last() == b.timestamps.last()
+                    && a.points == b.points
+            }
+            _ => false,
+        }
+    }
 }
 
 fn dedup_keep_latest_and_truncate<T>(points: &mut Vec<T>, ts_of: impl Fn(&T) -> i64) {
@@ -408,6 +429,15 @@ pub struct AlignedPriceSeries {
 impl AlignedPriceSeries {
     pub fn price_at(&self, idx: usize) -> Option<f64> {
         self.closes.get(idx).copied().filter(|v| v.is_finite())
+    }
+
+    pub fn data_eq(&self, other: &Self) -> bool {
+        self.closes.len() == other.closes.len()
+            && self
+                .closes
+                .iter()
+                .zip(other.closes.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
     }
 }
 

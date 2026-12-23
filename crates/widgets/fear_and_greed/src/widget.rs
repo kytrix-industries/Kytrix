@@ -56,16 +56,19 @@ impl DirtyFlags {
     const ANALYTICS: Self = Self(1 << 0);
     const VIEW_MODE: Self = Self(1 << 1);
     const CONTROLS: Self = Self(1 << 2);
-    const SUMMARY: Self = Self(1 << 3);
-    const OVERVIEW_BASE: Self = Self(1 << 4);
-    const OVERVIEW_HOVER: Self = Self(1 << 5);
-    const FACTOR_BASE: Self = Self(1 << 6);
-    const FACTOR_HOVER: Self = Self(1 << 7);
-    const PRICE_OVERLAY: Self = Self(1 << 8);
-    const STATUS: Self = Self(1 << 9);
+    const OVERVIEW_SUMMARY: Self = Self(1 << 3);
+    const FACTORS_SUMMARY: Self = Self(1 << 4);
+    const DISTRIBUTION: Self = Self(1 << 5);
+    const FACTOR_SELECTION: Self = Self(1 << 6);
+    const OVERVIEW_BASE: Self = Self(1 << 7);
+    const OVERVIEW_HOVER: Self = Self(1 << 8);
+    const FACTOR_BASE: Self = Self(1 << 9);
+    const FACTOR_HOVER: Self = Self(1 << 10);
+    const PRICE_OVERLAY: Self = Self(1 << 11);
+    const STATUS: Self = Self(1 << 12);
 
     const fn all() -> Self {
-        Self((1 << 10) - 1)
+        Self((1 << 13) - 1)
     }
 
     const fn contains(self, other: Self) -> bool {
@@ -103,6 +106,8 @@ pub struct FearAndGreedWidget {
     content_host: NodeId,
     overview_view: Option<OverviewView>,
     factors_view: Option<FactorsView>,
+    overview_visible: bool,
+    factors_visible: bool,
     empty_market_notice: Option<NodeId>,
     layers_popover: Option<LayersPopoverHandle>,
     methodology_popover: Option<PopoverHandle>,
@@ -119,6 +124,7 @@ pub struct FearAndGreedWidget {
     price_status: PriceOverlayStatus,
     active_price_request_gen: u64,
     overlay_candidates: Vec<OverlayListingCandidate>,
+    overlay_candidates_key: Option<(SentimentMarket, u64, u64)>,
 
     account_id: Option<SmolStr>,
     last_account_gen: u64,
@@ -143,7 +149,11 @@ pub struct FearAndGreedWidget {
     last_overview_base: Option<OverviewBaseScene>,
     last_factor_base: Option<FactorBaseScene>,
     overview_hover_local: Option<(f32, f32)>,
+    last_overview_hover_idx: Option<usize>,
+    overview_hover_shown: bool,
     factor_hover_local: Option<(f32, f32)>,
+    last_factor_hover_idx: Option<usize>,
+    factor_hover_shown: bool,
     drag_state: Option<DragState>,
 
     stream_connecting: bool,
@@ -262,11 +272,15 @@ impl FearAndGreedWidget {
     }
 
     pub fn overview_view(&self) -> Option<&OverviewView> {
-        self.overview_view.as_ref()
+        self.overview_visible
+            .then_some(self.overview_view.as_ref())
+            .flatten()
     }
 
     pub fn factors_view(&self) -> Option<&FactorsView> {
-        self.factors_view.as_ref()
+        self.factors_visible
+            .then_some(self.factors_view.as_ref())
+            .flatten()
     }
 
     pub fn push_action(&self, action: ViewAction) {
@@ -528,17 +542,28 @@ impl FearAndGreedWidget {
         }
     }
 
-    fn resolve_and_sync_price_overlay(&mut self) {
-        let market = self.config.active_market;
-        let cat_snap = self.catalog_reader.as_ref().map(|r| r.snapshot());
-        let venues_ref = self.venue_directory.as_deref();
-
-        if let Some(cat) = &cat_snap {
-            self.overlay_candidates = collect_overlay_candidates(market, cat, venues_ref);
+    fn ensure_overlay_candidates(&mut self) {
+        let key = (
+            self.config.active_market,
+            self.last_catalog_gen,
+            self.last_venue_gen,
+        );
+        if self.overlay_candidates_key == Some(key) {
+            return;
+        }
+        self.overlay_candidates_key = Some(key);
+        if let Some(cat) = self.catalog_reader.as_ref().map(|r| r.snapshot()) {
+            self.overlay_candidates = collect_overlay_candidates(
+                self.config.active_market,
+                &cat,
+                self.venue_directory.as_deref(),
+            );
         } else {
             self.overlay_candidates.clear();
         }
+    }
 
+    fn resolve_and_sync_price_overlay(&mut self) {
         if !self.config.show_price_overlay {
             self.active_price_series = None;
             self.price_status = PriceOverlayStatus::Disabled;
@@ -547,6 +572,11 @@ impl FearAndGreedWidget {
             }
             return;
         }
+
+        self.ensure_overlay_candidates();
+        let market = self.config.active_market;
+        let cat_snap = self.catalog_reader.as_ref().map(|r| r.snapshot());
+        let venues_ref = self.venue_directory.as_deref();
 
         let (Some(cat), Some(store)) = (cat_snap.as_ref(), self.analytics.store(market)) else {
             self.active_price_series = None;
@@ -599,35 +629,43 @@ impl FearAndGreedWidget {
                 if self.config.active_market != market {
                     self.config.active_market = market;
                     self.overview_hover_local = None;
+                    self.last_overview_hover_idx = None;
                     self.factor_hover_local = None;
+                    self.last_factor_hover_idx = None;
                     self.drag_state = None;
                     self.dismiss_all_popovers(ctx);
                     ctx.mark_config_dirty();
                     self.pending_dirty.insert(DirtyFlags::VIEW_MODE);
                     self.pending_dirty.insert(DirtyFlags::CONTROLS);
-                    self.pending_dirty.insert(DirtyFlags::SUMMARY);
+                    self.pending_dirty.insert(DirtyFlags::OVERVIEW_SUMMARY);
                     self.pending_dirty.insert(DirtyFlags::PRICE_OVERLAY);
                     self.pending_dirty.insert(DirtyFlags::OVERVIEW_BASE);
-                    self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
-                    self.pending_dirty.insert(DirtyFlags::FACTOR_BASE);
-                    self.pending_dirty.insert(DirtyFlags::FACTOR_HOVER);
+                    if self.overview_hover_shown {
+                        self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
+                    }
+                    if self.factor_hover_shown {
+                        self.pending_dirty.insert(DirtyFlags::FACTOR_HOVER);
+                    }
                 }
             }
             ViewAction::SelectUsView(mode) => {
                 if self.config.us_view != mode {
                     self.config.us_view = mode;
                     self.overview_hover_local = None;
+                    self.last_overview_hover_idx = None;
                     self.factor_hover_local = None;
+                    self.last_factor_hover_idx = None;
                     self.drag_state = None;
                     self.dismiss_all_popovers(ctx);
                     ctx.mark_config_dirty();
                     self.pending_dirty.insert(DirtyFlags::VIEW_MODE);
                     self.pending_dirty.insert(DirtyFlags::CONTROLS);
-                    self.pending_dirty.insert(DirtyFlags::SUMMARY);
-                    self.pending_dirty.insert(DirtyFlags::OVERVIEW_BASE);
-                    self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
-                    self.pending_dirty.insert(DirtyFlags::FACTOR_BASE);
-                    self.pending_dirty.insert(DirtyFlags::FACTOR_HOVER);
+                    if self.overview_hover_shown {
+                        self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
+                    }
+                    if self.factor_hover_shown {
+                        self.pending_dirty.insert(DirtyFlags::FACTOR_HOVER);
+                    }
                 }
             }
             ViewAction::SelectRange(preset) => {
@@ -647,18 +685,23 @@ impl FearAndGreedWidget {
                     *init = true;
                 }
                 self.pending_dirty.insert(DirtyFlags::CONTROLS);
-                self.pending_dirty.insert(DirtyFlags::SUMMARY);
+                self.pending_dirty.insert(DirtyFlags::DISTRIBUTION);
                 self.pending_dirty.insert(DirtyFlags::OVERVIEW_BASE);
-                self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
+                if self.overview_hover_local.is_some() || self.overview_hover_shown {
+                    self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
+                }
             }
             ViewAction::SelectCnnIndicator(kind) => {
                 if self.config.selected_cnn_indicator != kind {
                     self.config.selected_cnn_indicator = kind;
                     self.factor_hover_local = None;
+                    self.last_factor_hover_idx = None;
                     ctx.mark_config_dirty();
-                    self.pending_dirty.insert(DirtyFlags::SUMMARY);
+                    self.pending_dirty.insert(DirtyFlags::FACTOR_SELECTION);
                     self.pending_dirty.insert(DirtyFlags::FACTOR_BASE);
-                    self.pending_dirty.insert(DirtyFlags::FACTOR_HOVER);
+                    if self.factor_hover_shown {
+                        self.pending_dirty.insert(DirtyFlags::FACTOR_HOVER);
+                    }
                 }
             }
             ViewAction::ToggleZoneBands => {
@@ -694,6 +737,7 @@ impl FearAndGreedWidget {
                 self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
             }
             ViewAction::TogglePriceOverlay => {
+                self.ensure_overlay_candidates();
                 if !self.config.show_price_overlay && self.overlay_candidates.is_empty() {
                     return;
                 }
@@ -702,7 +746,9 @@ impl FearAndGreedWidget {
                 self.pending_dirty.insert(DirtyFlags::CONTROLS);
                 self.pending_dirty.insert(DirtyFlags::PRICE_OVERLAY);
                 self.pending_dirty.insert(DirtyFlags::OVERVIEW_BASE);
-                self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
+                if self.overview_hover_local.is_some() || self.overview_hover_shown {
+                    self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
+                }
             }
             ViewAction::SetPriceLogScale(log_scale) => {
                 if self.config.price_log_scale != log_scale {
@@ -710,10 +756,13 @@ impl FearAndGreedWidget {
                     ctx.mark_config_dirty();
                     self.pending_dirty.insert(DirtyFlags::CONTROLS);
                     self.pending_dirty.insert(DirtyFlags::OVERVIEW_BASE);
-                    self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
+                    if self.overview_hover_local.is_some() || self.overview_hover_shown {
+                        self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
+                    }
                 }
             }
             ViewAction::SelectOverlayCandidate(idx_opt) => {
+                self.ensure_overlay_candidates();
                 let listing = idx_opt
                     .and_then(|idx| self.overlay_candidates.get(idx))
                     .map(|c| c.listing.clone());
@@ -725,7 +774,9 @@ impl FearAndGreedWidget {
                 self.pending_dirty.insert(DirtyFlags::CONTROLS);
                 self.pending_dirty.insert(DirtyFlags::PRICE_OVERLAY);
                 self.pending_dirty.insert(DirtyFlags::OVERVIEW_BASE);
-                self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
+                if self.overview_hover_local.is_some() || self.overview_hover_shown {
+                    self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
+                }
             }
             ViewAction::ToggleLayersPopover => {
                 if let Some(pop) = self.layers_popover.take() {
@@ -733,6 +784,7 @@ impl FearAndGreedWidget {
                     self.pending_dirty.insert(DirtyFlags::CONTROLS);
                 } else {
                     self.dismiss_all_popovers(ctx);
+                    self.ensure_overlay_candidates();
                     let selected_idx = self.selected_overlay_candidate_idx();
                     let has_comparison = self
                         .analytics
@@ -782,6 +834,7 @@ impl FearAndGreedWidget {
                     pop.dismiss(ctx.ui.window);
                 } else {
                     self.dismiss_all_popovers(ctx);
+                    self.ensure_overlay_candidates();
                     let selected_idx = self.selected_overlay_candidate_idx();
                     let has_comparison = self
                         .analytics
@@ -820,9 +873,11 @@ impl FearAndGreedWidget {
                     vp.jump_to_latest(preset, &epoch_days);
                 }
                 self.pending_dirty.insert(DirtyFlags::CONTROLS);
-                self.pending_dirty.insert(DirtyFlags::SUMMARY);
+                self.pending_dirty.insert(DirtyFlags::DISTRIBUTION);
                 self.pending_dirty.insert(DirtyFlags::OVERVIEW_BASE);
-                self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
+                if self.overview_hover_local.is_some() || self.overview_hover_shown {
+                    self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
+                }
             }
             ViewAction::LocateHistoryIdx(target_idx) => {
                 let market = self.config.active_market;
@@ -845,9 +900,11 @@ impl FearAndGreedWidget {
                         ctx.mark_config_dirty();
                     }
                     self.pending_dirty.insert(DirtyFlags::CONTROLS);
-                    self.pending_dirty.insert(DirtyFlags::SUMMARY);
+                    self.pending_dirty.insert(DirtyFlags::DISTRIBUTION);
                     self.pending_dirty.insert(DirtyFlags::OVERVIEW_BASE);
-                    self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
+                    if self.overview_hover_local.is_some() || self.overview_hover_shown {
+                        self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
+                    }
                 }
             }
             ViewAction::OverviewPlotPointerMove(pos) => {
@@ -864,9 +921,12 @@ impl FearAndGreedWidget {
                             .map_or(200.0, |b| b.plot.width);
                         let market = self.config.active_market;
                         let (vp, _) = self.viewport_mut(market);
+                        let was_at_latest = vp.is_at_latest();
                         if vp.pan_by_px(f64::from(dx), plot_w) {
-                            self.pending_dirty.insert(DirtyFlags::CONTROLS);
-                            self.pending_dirty.insert(DirtyFlags::SUMMARY);
+                            if was_at_latest != vp.is_at_latest() {
+                                self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                            }
+                            self.pending_dirty.insert(DirtyFlags::DISTRIBUTION);
                             self.pending_dirty.insert(DirtyFlags::OVERVIEW_BASE);
                         }
                     } else if !moved {
@@ -875,13 +935,21 @@ impl FearAndGreedWidget {
                             moved: false,
                         });
                     }
+                    return;
                 }
                 self.overview_hover_local = Some((pos.x.0, pos.y.0));
-                self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
+                let next_idx = self.snapped_overview_hover_idx(pos.x.0, pos.y.0);
+                if self.pending_dirty.contains(DirtyFlags::OVERVIEW_BASE)
+                    || next_idx != self.last_overview_hover_idx
+                    || (next_idx.is_some() != self.overview_hover_shown)
+                {
+                    self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
+                }
             }
             ViewAction::OverviewPlotPointerLeave => {
-                if self.drag_state.is_none() {
-                    self.overview_hover_local = None;
+                if self.drag_state.is_none()
+                    && (self.overview_hover_local.take().is_some() || self.overview_hover_shown)
+                {
                     self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
                 }
             }
@@ -890,8 +958,9 @@ impl FearAndGreedWidget {
                     last_x: pos.x.0,
                     moved: false,
                 });
-                self.overview_hover_local = Some((pos.x.0, pos.y.0));
-                self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
+                if self.overview_hover_local.take().is_some() || self.overview_hover_shown {
+                    self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
+                }
             }
             ViewAction::OverviewPlotPointerUp => {
                 self.drag_state = None;
@@ -907,10 +976,14 @@ impl FearAndGreedWidget {
                 };
                 let market = self.config.active_market;
                 let (vp, _) = self.viewport_mut(market);
+                let was_at_latest = vp.is_at_latest();
                 if vp.zoom_at(anchor_norm, f64::from(delta_y)) {
+                    let now_at_latest = vp.is_at_latest();
                     self.overview_hover_local = Some((position.x.0, position.y.0));
-                    self.pending_dirty.insert(DirtyFlags::CONTROLS);
-                    self.pending_dirty.insert(DirtyFlags::SUMMARY);
+                    if was_at_latest != now_at_latest {
+                        self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                    }
+                    self.pending_dirty.insert(DirtyFlags::DISTRIBUTION);
                     self.pending_dirty.insert(DirtyFlags::OVERVIEW_BASE);
                     self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
                 }
@@ -949,11 +1022,13 @@ impl FearAndGreedWidget {
                     let dx = f64::from(position.x.0 - start_x);
                     let market = self.config.active_market;
                     let (vp, _) = self.viewport_mut(market);
+                    let was_at_latest = vp.is_at_latest();
                     if vp.zoom_from_xaxis_drag(init_start, init_end, dx, anchor_norm) {
-                        self.pending_dirty.insert(DirtyFlags::CONTROLS);
-                        self.pending_dirty.insert(DirtyFlags::SUMMARY);
+                        if was_at_latest != vp.is_at_latest() {
+                            self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                        }
+                        self.pending_dirty.insert(DirtyFlags::DISTRIBUTION);
                         self.pending_dirty.insert(DirtyFlags::OVERVIEW_BASE);
-                        self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
                     }
                 }
             }
@@ -962,11 +1037,18 @@ impl FearAndGreedWidget {
             }
             ViewAction::FactorPlotPointerMove(pos) => {
                 self.factor_hover_local = Some((pos.x.0, pos.y.0));
-                self.pending_dirty.insert(DirtyFlags::FACTOR_HOVER);
+                let next_idx = self.snapped_factor_hover_idx(pos.x.0, pos.y.0);
+                if self.pending_dirty.contains(DirtyFlags::FACTOR_BASE)
+                    || next_idx != self.last_factor_hover_idx
+                    || (next_idx.is_some() != self.factor_hover_shown)
+                {
+                    self.pending_dirty.insert(DirtyFlags::FACTOR_HOVER);
+                }
             }
             ViewAction::FactorPlotPointerLeave => {
-                self.factor_hover_local = None;
-                self.pending_dirty.insert(DirtyFlags::FACTOR_HOVER);
+                if self.factor_hover_local.take().is_some() || self.factor_hover_shown {
+                    self.pending_dirty.insert(DirtyFlags::FACTOR_HOVER);
+                }
             }
         }
     }
@@ -1055,23 +1137,55 @@ impl FearAndGreedWidget {
         self.node_churn_count += 1;
     }
 
+    fn snapped_overview_hover_idx(&self, local_x: f32, local_y: f32) -> Option<usize> {
+        let base = self.last_overview_base.as_ref()?;
+        let store = self.analytics.store(self.config.active_market)?;
+        if store.is_empty()
+            || local_x < base.plot.x
+            || local_x > base.plot.x + base.plot.width
+            || local_y < base.plot.y
+            || local_y > base.plot.y + base.plot.height
+        {
+            return None;
+        }
+        base.proj.x_to_nearest_index(local_x)
+    }
+
+    fn snapped_factor_hover_idx(&self, local_x: f32, local_y: f32) -> Option<usize> {
+        let base = self.last_factor_base.as_ref()?;
+        let factor = self
+            .analytics
+            .cnn_factor(self.config.selected_cnn_indicator)?;
+        if factor.is_empty()
+            || local_x < base.plot.x
+            || local_x > base.plot.x + base.plot.width
+            || local_y < base.plot.y
+            || local_y > base.plot.y + base.plot.height
+        {
+            return None;
+        }
+        base.proj.x_to_nearest_index(local_x)
+    }
+
     fn sync_view_mode(&mut self, ctx: &mut WidgetContext<'_>, tier: ResponsiveTier) {
         let active_market = self.config.active_market;
         let has_market_data = self.analytics.store(active_market).is_some();
 
         if !has_market_data {
-            if let Some(mut view) = self.overview_view.take() {
-                view.unmount(ctx.ui.window);
-                self.last_overview_base = None;
-                self.last_overview_plot_size = LogicalSize::new(px(0.0), px(0.0));
-                self.node_churn_count += 1;
+            if let Some(view) = &mut self.overview_view {
+                view.set_visible(ctx.ui.window, false, &ctx.ui.theme);
             }
-            if let Some(mut view) = self.factors_view.take() {
-                view.unmount(ctx.ui.window);
-                self.last_factor_base = None;
-                self.last_factor_plot_size = LogicalSize::new(px(0.0), px(0.0));
-                self.node_churn_count += 1;
+            if let Some(view) = &mut self.factors_view {
+                view.set_visible(ctx.ui.window, false, &ctx.ui.theme);
             }
+            self.overview_visible = false;
+            self.factors_visible = false;
+            self.last_overview_base = None;
+            self.last_factor_base = None;
+            self.last_overview_hover_idx = None;
+            self.overview_hover_shown = false;
+            self.last_factor_hover_idx = None;
+            self.factor_hover_shown = false;
             if self.snapshot.is_some() {
                 self.ensure_empty_notice(ctx, active_market);
             } else {
@@ -1082,12 +1196,10 @@ impl FearAndGreedWidget {
 
         self.clear_empty_notice(ctx);
         if self.config.is_factors_view() {
-            if let Some(mut view) = self.overview_view.take() {
-                view.unmount(ctx.ui.window);
-                self.last_overview_base = None;
-                self.last_overview_plot_size = LogicalSize::new(px(0.0), px(0.0));
-                self.node_churn_count += 1;
+            if let Some(view) = &mut self.overview_view {
+                view.set_visible(ctx.ui.window, false, &ctx.ui.theme);
             }
+            self.overview_visible = false;
             if self.factors_view.is_none() {
                 let view = FactorsView::mount(
                     &mut ctx.ui,
@@ -1100,19 +1212,22 @@ impl FearAndGreedWidget {
                 self.factors_view = Some(view);
                 self.factors_view_mounts += 1;
                 self.node_churn_count += 1;
-                self.pending_dirty.insert(DirtyFlags::SUMMARY);
+                self.pending_dirty.insert(DirtyFlags::FACTORS_SUMMARY);
                 self.pending_dirty.insert(DirtyFlags::FACTOR_BASE);
                 self.pending_dirty.insert(DirtyFlags::FACTOR_HOVER);
             } else if let Some(view) = &mut self.factors_view {
+                view.set_visible(ctx.ui.window, true, &ctx.ui.theme);
                 view.apply_tier(ctx.ui.window, tier, &ctx.ui.theme);
+                if self.last_factor_base.is_none() {
+                    self.pending_dirty.insert(DirtyFlags::FACTOR_BASE);
+                }
             }
+            self.factors_visible = true;
         } else {
-            if let Some(mut view) = self.factors_view.take() {
-                view.unmount(ctx.ui.window);
-                self.last_factor_base = None;
-                self.last_factor_plot_size = LogicalSize::new(px(0.0), px(0.0));
-                self.node_churn_count += 1;
+            if let Some(view) = &mut self.factors_view {
+                view.set_visible(ctx.ui.window, false, &ctx.ui.theme);
             }
+            self.factors_visible = false;
             if self.overview_view.is_none() {
                 let view = OverviewView::mount(
                     &mut ctx.ui,
@@ -1125,12 +1240,17 @@ impl FearAndGreedWidget {
                 self.overview_view = Some(view);
                 self.overview_view_mounts += 1;
                 self.node_churn_count += 1;
-                self.pending_dirty.insert(DirtyFlags::SUMMARY);
+                self.pending_dirty.insert(DirtyFlags::OVERVIEW_SUMMARY);
                 self.pending_dirty.insert(DirtyFlags::OVERVIEW_BASE);
                 self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
             } else if let Some(view) = &mut self.overview_view {
+                view.set_visible(ctx.ui.window, true, &ctx.ui.theme);
                 view.apply_tier(ctx.ui.window, tier, &ctx.ui.theme);
+                if self.last_overview_base.is_none() {
+                    self.pending_dirty.insert(DirtyFlags::OVERVIEW_BASE);
+                }
             }
+            self.overview_visible = true;
         }
     }
 
@@ -1198,7 +1318,8 @@ impl FearAndGreedWidget {
             self.pending_dirty.remove(DirtyFlags::ANALYTICS);
             self.pending_dirty.insert(DirtyFlags::VIEW_MODE);
             self.pending_dirty.insert(DirtyFlags::CONTROLS);
-            self.pending_dirty.insert(DirtyFlags::SUMMARY);
+            self.pending_dirty.insert(DirtyFlags::OVERVIEW_SUMMARY);
+            self.pending_dirty.insert(DirtyFlags::FACTORS_SUMMARY);
             self.pending_dirty.insert(DirtyFlags::OVERVIEW_BASE);
             self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
             self.pending_dirty.insert(DirtyFlags::FACTOR_BASE);
@@ -1210,7 +1331,9 @@ impl FearAndGreedWidget {
             self.pending_dirty.remove(DirtyFlags::PRICE_OVERLAY);
             self.pending_dirty.insert(DirtyFlags::CONTROLS);
             self.pending_dirty.insert(DirtyFlags::OVERVIEW_BASE);
-            self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
+            if self.overview_hover_local.is_some() || self.overview_hover_shown {
+                self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
+            }
         }
 
         let tier = self.current_tier(ctx);
@@ -1227,7 +1350,9 @@ impl FearAndGreedWidget {
             self.pending_dirty.remove(DirtyFlags::VIEW_MODE);
         }
 
-        if let Some(view) = &self.overview_view {
+        if self.overview_visible
+            && let Some(view) = &self.overview_view
+        {
             let (pw, ph) = view.plot_size(ctx.ui.window);
             if pw > 1.0
                 && ph > 1.0
@@ -1236,10 +1361,14 @@ impl FearAndGreedWidget {
             {
                 self.last_overview_plot_size = LogicalSize::new(px(pw), px(ph));
                 self.pending_dirty.insert(DirtyFlags::OVERVIEW_BASE);
-                self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
+                if self.overview_hover_local.is_some() || self.overview_hover_shown {
+                    self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
+                }
             }
         }
-        if let Some(view) = &self.factors_view {
+        if self.factors_visible
+            && let Some(view) = &self.factors_view
+        {
             let (pw, ph) = view.plot_size(ctx.ui.window);
             if pw > 1.0
                 && ph > 1.0
@@ -1248,7 +1377,9 @@ impl FearAndGreedWidget {
             {
                 self.last_factor_plot_size = LogicalSize::new(px(pw), px(ph));
                 self.pending_dirty.insert(DirtyFlags::FACTOR_BASE);
-                self.pending_dirty.insert(DirtyFlags::FACTOR_HOVER);
+                if self.factor_hover_local.is_some() || self.factor_hover_shown {
+                    self.pending_dirty.insert(DirtyFlags::FACTOR_HOVER);
+                }
             }
         }
 
@@ -1275,6 +1406,7 @@ impl FearAndGreedWidget {
             );
             self.pending_dirty.remove(DirtyFlags::CONTROLS);
             if self.layers_popover.is_some() || self.overflow_popover.is_some() {
+                self.ensure_overlay_candidates();
                 let has_comparison = self
                     .analytics
                     .comparison_store(self.config.active_market)
@@ -1308,168 +1440,233 @@ impl FearAndGreedWidget {
             }
         }
 
-        if self.pending_dirty.contains(DirtyFlags::SUMMARY) {
-            if let Some(view) = &mut self.overview_view
-                && let Some(store) = self.analytics.store(self.config.active_market)
-            {
-                let vp = match self.config.active_market {
-                    SentimentMarket::Crypto => &self.crypto_viewport,
-                    SentimentMarket::UsStocks => &self.us_viewport,
-                };
-                let (start, end) = vp.visible_slice_bounds();
-                let summary = store.window_summary(start, end, store.current_score_bps);
-                if view.sync_summary(
-                    ctx.ui.window,
-                    store,
-                    &summary,
-                    &ctx.host.language,
-                    &ctx.ui.theme,
-                ) {
-                    self.gauge_state_updates += 1;
-                }
-            }
-            if let Some(view) = &mut self.factors_view {
-                view.sync_cards_and_header(
-                    ctx.ui.window,
-                    &self.analytics,
-                    self.config.selected_cnn_indicator,
-                    &ctx.host.language,
-                    &ctx.ui.theme,
-                );
-            }
-            self.pending_dirty.remove(DirtyFlags::SUMMARY);
-        }
-
-        if self.pending_dirty.contains(DirtyFlags::OVERVIEW_BASE) {
-            if let Some(view) = &mut self.overview_view
-                && let Some(store) = self.analytics.store(self.config.active_market)
-            {
-                let (pw, ph) = view.plot_size(ctx.ui.window);
-                if pw > 1.0 && ph > 1.0 {
+        if self.overview_visible {
+            if self.pending_dirty.contains(DirtyFlags::OVERVIEW_SUMMARY) {
+                if let Some(view) = &mut self.overview_view
+                    && let Some(store) = self.analytics.store(self.config.active_market)
+                {
                     let vp = match self.config.active_market {
                         SentimentMarket::Crypto => &self.crypto_viewport,
                         SentimentMarket::UsStocks => &self.us_viewport,
                     };
+                    let (start, end) = vp.visible_slice_bounds();
+                    let summary = store.window_summary(start, end, store.current_score_bps);
+                    if view.sync_summary(
+                        ctx.ui.window,
+                        store,
+                        &summary,
+                        &ctx.host.language,
+                        &ctx.ui.theme,
+                    ) {
+                        self.gauge_state_updates += 1;
+                    }
+                }
+                self.pending_dirty.remove(DirtyFlags::OVERVIEW_SUMMARY);
+                self.pending_dirty.remove(DirtyFlags::DISTRIBUTION);
+            } else if self.pending_dirty.contains(DirtyFlags::DISTRIBUTION) {
+                if let Some(view) = &mut self.overview_view
+                    && let Some(store) = self.analytics.store(self.config.active_market)
+                {
+                    let vp = match self.config.active_market {
+                        SentimentMarket::Crypto => &self.crypto_viewport,
+                        SentimentMarket::UsStocks => &self.us_viewport,
+                    };
+                    let (start, end) = vp.visible_slice_bounds();
+                    let summary = store.window_summary(start, end, store.current_score_bps);
+                    view.sync_distribution(ctx.ui.window, store, &summary, &ctx.host.language);
+                }
+                self.pending_dirty.remove(DirtyFlags::DISTRIBUTION);
+            }
+
+            if self.pending_dirty.contains(DirtyFlags::OVERVIEW_BASE) {
+                let mut resolved = false;
+                if let Some(view) = &mut self.overview_view {
+                    if let Some(store) = self.analytics.store(self.config.active_market) {
+                        let (pw, ph) = view.plot_size(ctx.ui.window);
+                        if pw > 1.0 && ph > 1.0 {
+                            self.last_overview_plot_size = LogicalSize::new(px(pw), px(ph));
+                            let vp = match self.config.active_market {
+                                SentimentMarket::Crypto => &self.crypto_viewport,
+                                SentimentMarket::UsStocks => &self.us_viewport,
+                            };
+                            let price_ref = if self.config.show_price_overlay {
+                                self.active_price_series.as_deref()
+                            } else {
+                                None
+                            };
+                            let mut base = build_overview_base_scene(
+                                store,
+                                &self.analytics,
+                                price_ref,
+                                vp,
+                                pw,
+                                ph,
+                                self.config.show_zone_bands,
+                                self.config.show_ma7,
+                                self.config.show_ma30,
+                                self.config.show_cross_market,
+                                self.config.show_price_overlay,
+                                self.config.price_log_scale,
+                                &ctx.ui.theme,
+                                &mut self.scratch,
+                            );
+                            view.apply_base_scene(ctx.ui.window, &mut base, &ctx.ui.theme);
+                            self.last_overview_base = Some(base);
+                            self.last_overview_hover_idx = None;
+                            self.base_chart_builds += 1;
+                            resolved = true;
+                        }
+                    } else {
+                        resolved = true;
+                    }
+                } else {
+                    resolved = true;
+                }
+                if resolved {
+                    self.pending_dirty.remove(DirtyFlags::OVERVIEW_BASE);
+                }
+            }
+
+            if self.pending_dirty.contains(DirtyFlags::OVERVIEW_HOVER)
+                && !self.pending_dirty.contains(DirtyFlags::OVERVIEW_BASE)
+            {
+                if let Some(view) = &mut self.overview_view
+                    && let (Some(store), Some(base)) = (
+                        self.analytics.store(self.config.active_market),
+                        self.last_overview_base.as_ref(),
+                    )
+                {
                     let price_ref = if self.config.show_price_overlay {
                         self.active_price_series.as_deref()
                     } else {
                         None
                     };
-                    let base = build_overview_base_scene(
-                        store,
-                        &self.analytics,
-                        price_ref,
-                        vp,
-                        pw,
-                        ph,
-                        self.config.show_zone_bands,
-                        self.config.show_ma7,
-                        self.config.show_ma30,
-                        self.config.show_cross_market,
-                        self.config.show_price_overlay,
-                        self.config.price_log_scale,
-                        &ctx.ui.theme,
-                        &mut self.scratch,
-                    );
-                    view.apply_base_scene(ctx.ui.window, &base, &ctx.ui.theme);
-                    self.last_overview_base = Some(base);
-                    self.base_chart_builds += 1;
-                }
-            }
-            self.pending_dirty.remove(DirtyFlags::OVERVIEW_BASE);
-        }
-
-        if self.pending_dirty.contains(DirtyFlags::OVERVIEW_HOVER) {
-            if let Some(view) = &mut self.overview_view
-                && let (Some(store), Some(base)) = (
-                    self.analytics.store(self.config.active_market),
-                    self.last_overview_base.as_ref(),
-                )
-            {
-                let price_ref = if self.config.show_price_overlay {
-                    self.active_price_series.as_deref()
-                } else {
-                    None
-                };
-                let frame = self.overview_hover_local.and_then(|(lx, ly)| {
-                    evaluate_overview_hover(
-                        store,
-                        &self.analytics,
-                        price_ref,
-                        base,
-                        lx,
-                        ly,
-                        &ctx.ui.theme,
-                    )
-                });
-                view.apply_hover_frame(
-                    ctx.ui.window,
-                    frame.as_ref(),
-                    self.config.active_market,
-                    &ctx.host.language,
-                    &ctx.ui.theme,
-                );
-                self.hover_chart_updates += 1;
-            }
-            self.pending_dirty.remove(DirtyFlags::OVERVIEW_HOVER);
-        }
-
-        if self.pending_dirty.contains(DirtyFlags::FACTOR_BASE) {
-            if let Some(view) = &mut self.factors_view {
-                if let Some(factor) = self
-                    .analytics
-                    .cnn_factor(self.config.selected_cnn_indicator)
-                {
-                    let (pw, ph) = view.plot_size(ctx.ui.window);
-                    if pw > 1.0 && ph > 1.0 {
-                        let base = build_factor_base_scene(
-                            factor,
-                            pw,
-                            ph,
+                    let frame = self.overview_hover_local.and_then(|(lx, ly)| {
+                        evaluate_overview_hover(
+                            store,
+                            &self.analytics,
+                            price_ref,
+                            base,
+                            lx,
+                            ly,
                             &ctx.ui.theme,
-                            &mut self.scratch,
-                        );
-                        view.apply_base_scene(ctx.ui.window, &base, &ctx.ui.theme);
-                        self.last_factor_base = Some(base);
-                        self.factor_base_builds += 1;
+                        )
+                    });
+                    self.last_overview_hover_idx = frame.as_ref().map(|f| f.history_idx);
+                    self.overview_hover_shown = frame.is_some();
+                    view.apply_hover_frame(
+                        ctx.ui.window,
+                        frame,
+                        self.config.active_market,
+                        &ctx.host.language,
+                        &ctx.ui.theme,
+                    );
+                    self.hover_chart_updates += 1;
+                }
+                self.pending_dirty.remove(DirtyFlags::OVERVIEW_HOVER);
+            }
+        }
+
+        if self.factors_visible {
+            if self.pending_dirty.contains(DirtyFlags::FACTORS_SUMMARY) {
+                if let Some(view) = &mut self.factors_view {
+                    view.sync_cards_and_header(
+                        ctx.ui.window,
+                        &self.analytics,
+                        self.config.selected_cnn_indicator,
+                        &ctx.host.language,
+                        &ctx.ui.theme,
+                    );
+                }
+                self.pending_dirty.remove(DirtyFlags::FACTORS_SUMMARY);
+                self.pending_dirty.remove(DirtyFlags::FACTOR_SELECTION);
+            } else if self.pending_dirty.contains(DirtyFlags::FACTOR_SELECTION) {
+                if let Some(view) = &mut self.factors_view {
+                    view.sync_card_selection(
+                        ctx.ui.window,
+                        &self.analytics,
+                        self.config.selected_cnn_indicator,
+                        &ctx.host.language,
+                        &ctx.ui.theme,
+                    );
+                }
+                self.pending_dirty.remove(DirtyFlags::FACTOR_SELECTION);
+            }
+
+            if self.pending_dirty.contains(DirtyFlags::FACTOR_BASE) {
+                let mut resolved = false;
+                if let Some(view) = &mut self.factors_view {
+                    if let Some(factor) = self
+                        .analytics
+                        .cnn_factor(self.config.selected_cnn_indicator)
+                    {
+                        let (pw, ph) = view.plot_size(ctx.ui.window);
+                        if pw > 1.0 && ph > 1.0 {
+                            self.last_factor_plot_size = LogicalSize::new(px(pw), px(ph));
+                            let mut base = build_factor_base_scene(
+                                factor,
+                                pw,
+                                ph,
+                                &ctx.ui.theme,
+                                &mut self.scratch,
+                            );
+                            view.apply_base_scene(ctx.ui.window, &mut base, &ctx.ui.theme);
+                            self.last_factor_base = Some(base);
+                            self.last_factor_hover_idx = None;
+                            self.factor_base_builds += 1;
+                            resolved = true;
+                        }
+                    } else {
+                        self.last_factor_base = None;
+                        self.last_factor_hover_idx = None;
+                        self.factor_hover_shown = false;
+                        view.clear_charts(ctx.ui.window, &ctx.ui.theme);
+                        resolved = true;
                     }
                 } else {
-                    self.last_factor_base = None;
-                    view.clear_charts(ctx.ui.window, &ctx.ui.theme);
+                    resolved = true;
+                }
+                if resolved {
+                    self.pending_dirty.remove(DirtyFlags::FACTOR_BASE);
                 }
             }
-            self.pending_dirty.remove(DirtyFlags::FACTOR_BASE);
-        }
 
-        if self.pending_dirty.contains(DirtyFlags::FACTOR_HOVER) {
-            if let Some(view) = &mut self.factors_view {
-                if let (Some(factor), Some(base)) = (
-                    self.analytics
-                        .cnn_factor(self.config.selected_cnn_indicator),
-                    self.last_factor_base.as_ref(),
-                ) {
-                    let frame = self.factor_hover_local.and_then(|(lx, ly)| {
-                        evaluate_factor_hover(factor, base, lx, ly, &ctx.ui.theme)
-                    });
-                    view.apply_hover_frame(
-                        ctx.ui.window,
-                        frame.as_ref(),
-                        self.config.selected_cnn_indicator,
-                        &ctx.host.language,
-                        &ctx.ui.theme,
-                    );
-                    self.factor_hover_updates += 1;
-                } else {
-                    view.apply_hover_frame(
-                        ctx.ui.window,
-                        None,
-                        self.config.selected_cnn_indicator,
-                        &ctx.host.language,
-                        &ctx.ui.theme,
-                    );
+            if self.pending_dirty.contains(DirtyFlags::FACTOR_HOVER)
+                && !self.pending_dirty.contains(DirtyFlags::FACTOR_BASE)
+            {
+                if let Some(view) = &mut self.factors_view {
+                    if let (Some(factor), Some(base)) = (
+                        self.analytics
+                            .cnn_factor(self.config.selected_cnn_indicator),
+                        self.last_factor_base.as_ref(),
+                    ) {
+                        let frame = self.factor_hover_local.and_then(|(lx, ly)| {
+                            evaluate_factor_hover(factor, base, lx, ly, &ctx.ui.theme)
+                        });
+                        self.last_factor_hover_idx = frame.as_ref().map(|f| f.point_idx);
+                        self.factor_hover_shown = frame.is_some();
+                        view.apply_hover_frame(
+                            ctx.ui.window,
+                            frame,
+                            self.config.selected_cnn_indicator,
+                            &ctx.host.language,
+                            &ctx.ui.theme,
+                        );
+                        self.factor_hover_updates += 1;
+                    } else {
+                        self.last_factor_hover_idx = None;
+                        self.factor_hover_shown = false;
+                        view.apply_hover_frame(
+                            ctx.ui.window,
+                            None,
+                            self.config.selected_cnn_indicator,
+                            &ctx.host.language,
+                            &ctx.ui.theme,
+                        );
+                    }
                 }
+                self.pending_dirty.remove(DirtyFlags::FACTOR_HOVER);
             }
-            self.pending_dirty.remove(DirtyFlags::FACTOR_HOVER);
         }
 
         if self.pending_dirty.contains(DirtyFlags::STATUS) {
@@ -1582,6 +1779,8 @@ impl Widget for FearAndGreedWidget {
             content_host,
             overview_view: None,
             factors_view: None,
+            overview_visible: false,
+            factors_visible: false,
             empty_market_notice: None,
             layers_popover: None,
             methodology_popover: None,
@@ -1597,6 +1796,7 @@ impl Widget for FearAndGreedWidget {
             price_status: PriceOverlayStatus::Disabled,
             active_price_request_gen: 0,
             overlay_candidates: Vec::new(),
+            overlay_candidates_key: None,
             account_id,
             last_account_gen,
             last_catalog_gen,
@@ -1618,7 +1818,11 @@ impl Widget for FearAndGreedWidget {
             last_overview_base: None,
             last_factor_base: None,
             overview_hover_local: None,
+            last_overview_hover_idx: None,
+            overview_hover_shown: false,
             factor_hover_local: None,
+            last_factor_hover_idx: None,
+            factor_hover_shown: false,
             drag_state: None,
             stream_connecting: false,
             error: None,
@@ -1691,7 +1895,8 @@ impl Widget for FearAndGreedWidget {
             view.sync_theme(ctx.ui.window, &ctx.ui.theme);
         }
         self.pending_dirty.insert(DirtyFlags::CONTROLS);
-        self.pending_dirty.insert(DirtyFlags::SUMMARY);
+        self.pending_dirty.insert(DirtyFlags::OVERVIEW_SUMMARY);
+        self.pending_dirty.insert(DirtyFlags::FACTORS_SUMMARY);
         self.pending_dirty.insert(DirtyFlags::OVERVIEW_BASE);
         self.pending_dirty.insert(DirtyFlags::OVERVIEW_HOVER);
         self.pending_dirty.insert(DirtyFlags::FACTOR_BASE);

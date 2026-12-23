@@ -31,13 +31,13 @@ use ui::{
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
-    theme::{ControlSize, TextRole, Theme},
+    theme::{ControlSize, MarketColorScheme, TextRole, Theme},
     tree::{NodeId, ScrollAxes},
 };
 use widget::services::LanguageState;
 
 use crate::{
-    chart::{CachedChartGeometry, outcome_color},
+    chart::{CachedChartGeometry, hash_history_data, outcome_color},
     clock::format_calendar_date,
     config::HistoryPeriod,
     engine::{IndexedEvent, compute_surprise},
@@ -377,6 +377,11 @@ pub struct InspectorBodyDom {
     chart_hover: ChartHoverCardDom,
     chart_geom: CachedChartGeometry,
     hovered_point_idx: Option<usize>,
+    last_detail_arc: Option<Arc<EconomicCalendarDetail>>,
+    last_detail_hash: u64,
+    last_past_table_arc: Option<Arc<EconomicCalendarDetail>>,
+    last_past_table_polarity: Option<CalendarPolarity>,
+    last_past_table_scheme: Option<MarketColorScheme>,
     past_card: NodeId,
     past_header_lbl: NodeId,
     past_col_headers: [NodeId; 5],
@@ -1139,6 +1144,11 @@ impl InspectorBodyDom {
             chart_hover,
             chart_geom: CachedChartGeometry::new(),
             hovered_point_idx: None,
+            last_detail_arc: None,
+            last_detail_hash: 0,
+            last_past_table_arc: None,
+            last_past_table_polarity: None,
+            last_past_table_scheme: None,
             past_card,
             past_header_lbl,
             past_col_headers,
@@ -1347,8 +1357,28 @@ impl InspectorBodyDom {
                 .filter(|&h| h.is_finite() && h > 24.0)
                 .unwrap_or(CHART_HEIGHT_PX);
 
-            let rebuilt = self.chart_geom.rebuild_if_needed(
+            let data_hash = if let Some(d) = detail {
+                if self
+                    .last_detail_arc
+                    .as_ref()
+                    .is_some_and(|prev| Arc::ptr_eq(prev, d))
+                {
+                    self.last_detail_hash
+                } else {
+                    let h = hash_history_data(history);
+                    self.last_detail_arc = Some(Arc::clone(d));
+                    self.last_detail_hash = h;
+                    h
+                }
+            } else {
+                self.last_detail_arc = None;
+                self.last_detail_hash = 0;
+                hash_history_data(history)
+            };
+
+            let rebuilt = self.chart_geom.rebuild_if_needed_with_hash(
                 history,
+                data_hash,
                 period,
                 event.raw.polarity,
                 plot_w,
@@ -1358,13 +1388,24 @@ impl InspectorBodyDom {
             if rebuilt {
                 crate::view::bump_chart_base_rebuild();
                 self.hovered_point_idx = None;
-                window.set_chart(self.base_chart_node, self.chart_geom.base_content.clone());
+                window.set_chart(self.base_chart_node, self.chart_geom.take_base_content());
                 window.set_chart(self.crosshair_chart_node, ChartContent::default());
                 self.chart_hover.hide(window, theme);
                 self.sync_chart_ticks(window, theme);
             }
 
-            self.sync_past_table(window, theme, history, event.raw.polarity);
+            let past_table_same = detail.is_some_and(|d| {
+                self.last_past_table_arc
+                    .as_ref()
+                    .is_some_and(|prev| Arc::ptr_eq(prev, d))
+            }) && self.last_past_table_polarity == Some(event.raw.polarity)
+                && self.last_past_table_scheme == Some(theme.config.market_scheme);
+            if !past_table_same {
+                self.sync_past_table(window, theme, history, event.raw.polarity);
+                self.last_past_table_arc = detail.cloned();
+                self.last_past_table_polarity = Some(event.raw.polarity);
+                self.last_past_table_scheme = Some(theme.config.market_scheme);
+            }
             rebuilt
         } else {
             if self.last_history_mode != Some(mode) {
@@ -1372,6 +1413,11 @@ impl InspectorBodyDom {
                 let _ = window.set_layout_style(self.past_card, ls().display_none());
                 self.chart_geom.clear();
                 self.hovered_point_idx = None;
+                self.last_detail_arc = None;
+                self.last_detail_hash = 0;
+                self.last_past_table_arc = None;
+                self.last_past_table_polarity = None;
+                self.last_past_table_scheme = None;
                 window.set_chart(self.base_chart_node, ChartContent::default());
                 window.set_chart(self.crosshair_chart_node, ChartContent::default());
                 self.chart_hover.hide(window, theme);
@@ -1514,14 +1560,24 @@ impl InspectorBodyDom {
             self.clear_chart_hover(window, theme);
             return;
         };
-        if self.hovered_point_idx != Some(idx) {
-            self.hovered_point_idx = Some(idx);
-            let overlay = self.chart_geom.build_crosshair_overlay(idx, theme);
-            window.set_chart(self.crosshair_chart_node, overlay);
+        if self.hovered_point_idx == Some(idx) {
+            return;
         }
+        self.hovered_point_idx = Some(idx);
+        let overlay = self.chart_geom.build_crosshair_overlay(idx, theme);
+        window.set_chart(self.crosshair_chart_node, overlay);
         if let Some(point) = self.chart_geom.points.get(idx) {
+            let anchor_y = point
+                .actual_y
+                .or(point.forecast_y)
+                .or(point.surprise_y)
+                .unwrap_or(self.chart_geom.main_plot.y + self.chart_geom.main_plot.height * 0.5);
+            let anchor_pos = LogicalPoint::new(
+                px(r.origin.x.value() + point.x),
+                px(r.origin.y.value() + anchor_y),
+            );
             self.chart_hover
-                .show_point(window, theme, point, screen_pos);
+                .show_point(window, theme, point, anchor_pos);
         } else {
             self.clear_chart_hover(window, theme);
         }
@@ -1701,6 +1757,8 @@ impl InspectorBodyDom {
         self.chart_hover
             .refresh_theme_and_locale(window, theme, lang);
         self.chart_geom.invalidate();
+        self.last_past_table_arc = None;
+        self.last_past_table_scheme = None;
     }
 
     pub fn unmount(&mut self, window: &mut Window) {
@@ -1943,7 +2001,7 @@ impl InspectorBodyDom {
             };
             let _ = window
                 .set_layout_style(row_dom.row, row_w(sp.xs.0).height(px(22.0)).align_center());
-            let _ = window.set_text(row_dom.date, format_calendar_date(pt.date));
+            window.set_text_paint_only(row_dom.date, format_calendar_date(pt.date));
             let act = pt
                 .actual
                 .as_ref()
@@ -1961,11 +2019,11 @@ impl InspectorBodyDom {
             let sup = sup_disp.unwrap_or_else(|| SmolStr::new_static("--"));
             let col = outcome_color(outcome, theme, p.text_primary);
 
-            let _ = window.set_text(row_dom.actual, act);
+            window.set_text_paint_only(row_dom.actual, act);
             window.set_text_color(row_dom.actual, col);
-            let _ = window.set_text(row_dom.forecast, fc);
-            let _ = window.set_text(row_dom.previous, prev);
-            let _ = window.set_text(row_dom.surprise, sup);
+            window.set_text_paint_only(row_dom.forecast, fc);
+            window.set_text_paint_only(row_dom.previous, prev);
+            window.set_text_paint_only(row_dom.surprise, sup);
             window.set_text_color(
                 row_dom.surprise,
                 outcome_color(outcome, theme, p.text_secondary),

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use audio::hub::AudioHub;
 use data_core::time::UnixMillis;
@@ -29,7 +29,8 @@ use widget::{
 use crate::{
     alerts::AlertEngine,
     clock::{
-        CalendarClock, IMMINENT_WINDOW_MS, SystemCalendarClock, local_today, resolve_preset_range,
+        CalendarClock, SystemCalendarClock, local_today, next_countdown_or_elapsed_boundary_ms,
+        resolve_preset_range,
     },
     config::{
         CalendarWarm, DateRangePreset, EconomicCalendarConfig, HistoryPeriod,
@@ -98,6 +99,8 @@ pub struct EconomicCalendarWidget {
     status_dirty: bool,
     last_hover_pos: Option<LogicalPoint>,
     last_1hz_sec: i64,
+    last_visible: bool,
+    wake_schedule_dirty: bool,
 }
 
 impl EconomicCalendarWidget {
@@ -230,6 +233,7 @@ impl EconomicCalendarWidget {
         self.header_dirty = true;
         self.inspector_dirty = true;
         self.status_dirty = true;
+        self.wake_schedule_dirty = true;
     }
 
     fn close_all_overlays(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -261,6 +265,7 @@ impl EconomicCalendarWidget {
         self.live_connecting = true;
         self.live_error = None;
         self.status_dirty = true;
+        self.wake_schedule_dirty = true;
         if let Some(service) = self.service.as_mut() {
             service.start_live_stream();
         }
@@ -543,6 +548,7 @@ impl EconomicCalendarWidget {
                     self.status_dirty = true;
                     self.model_dirty = true;
                     self.inspector_dirty = true;
+                    self.wake_schedule_dirty = true;
                     self.view.invalidate_row_hover_cache();
 
                     if self.custom_range.is_none() {
@@ -658,18 +664,20 @@ impl EconomicCalendarWidget {
             }
         }
 
-        let need_wake = self.account_id.is_some()
-            && (self.engine.has_upcoming_live_events(now_ms)
-                || self
-                    .engine
-                    .has_imminent_live_events(now_ms, IMMINENT_WINDOW_MS));
-        if let Some(service) = self.service.as_mut() {
-            service.set_countdown_wake_active(need_wake);
+        let now_sec = now_ms.as_i64().div_euclid(1_000);
+        let is_visible = ctx.is_visible();
+        let visibility_changed = is_visible != self.last_visible;
+        if visibility_changed {
+            self.last_visible = is_visible;
+            self.wake_schedule_dirty = true;
         }
 
-        let now_sec = now_ms.as_i64().div_euclid(1_000);
-        if countdown_ticks > 0 || (self.engine.live_initialized && now_sec != self.last_1hz_sec) {
+        if countdown_ticks > 0
+            || (self.engine.live_initialized
+                && (now_sec != self.last_1hz_sec || (visibility_changed && is_visible)))
+        {
             self.last_1hz_sec = now_sec;
+            self.wake_schedule_dirty = true;
             if alert_diff.is_none() && self.engine.live_initialized {
                 let alert_out = self.alert_engine.evaluate(
                     &self.engine.live_store,
@@ -687,8 +695,67 @@ impl EconomicCalendarWidget {
                     self.play_sound_tone(tone);
                 }
             }
-            self.tick_1hz(ctx, now_ms);
+            if is_visible {
+                self.tick_1hz(ctx, now_ms);
+            }
         }
+    }
+
+    fn sync_countdown_wake_schedule(&mut self, now_ms: UnixMillis, is_visible: bool) {
+        if !self.wake_schedule_dirty {
+            return;
+        }
+        self.wake_schedule_dirty = false;
+        let delay = self.compute_next_wake_delay(now_ms, is_visible);
+        if let Some(service) = self.service.as_mut() {
+            service.set_next_wake_delay(delay);
+        }
+    }
+
+    fn compute_next_wake_delay(&self, now_ms: UnixMillis, is_visible: bool) -> Option<Duration> {
+        if self.account_id.is_none() || !self.engine.live_initialized {
+            return None;
+        }
+        let now_i64 = now_ms.as_i64();
+        let mut earliest: Option<i64> = None;
+        let mut consider = |ts: i64| {
+            if ts > now_i64 {
+                earliest = Some(earliest.map_or(ts, |cur| cur.min(ts)));
+            }
+        };
+
+        if let Some(alert_ms) = self
+            .engine
+            .next_pre_release_alert_wake_ms(&self.config, now_ms)
+        {
+            consider(alert_ms);
+        }
+
+        if is_visible {
+            if self.engine.next_up_event(&self.config, now_ms).is_some() {
+                let next_sec = (now_i64.div_euclid(1_000) + 1) * 1_000;
+                consider(next_sec);
+            }
+            if let Some(vis_ms) = self
+                .view
+                .next_visible_countdown_wake_ms(&self.engine, now_ms)
+            {
+                consider(vis_ms);
+            }
+            if (self.docked_inspector_open || self.modal_inspector.is_some())
+                && let Some(eid) = self.selected_event_id.as_deref()
+                && let Some(ev) = self
+                    .engine
+                    .active_dataset()
+                    .and_then(|ds| ds.get_by_id(eid))
+                && let Some(at) = ev.at_ms
+                && let Some(insp_ms) = next_countdown_or_elapsed_boundary_ms(at, now_i64)
+            {
+                consider(insp_ms);
+            }
+        }
+
+        earliest.map(|ts| Duration::from_millis((ts - now_i64).max(1) as u64))
     }
 
     fn play_sound_tone(&self, tone: CalendarTone) {
@@ -888,6 +955,7 @@ impl EconomicCalendarWidget {
             }
             ViewAction::ToggleSoundEnabled => {
                 self.config.alerts.sound_enabled = !self.config.alerts.sound_enabled;
+                self.wake_schedule_dirty = true;
                 ctx.mark_config_dirty();
                 let theme = ctx.ui.theme.clone();
                 self.view
@@ -895,6 +963,7 @@ impl EconomicCalendarWidget {
             }
             ViewAction::ToggleToastEnabled => {
                 self.config.alerts.toast_enabled = !self.config.alerts.toast_enabled;
+                self.wake_schedule_dirty = true;
                 ctx.mark_config_dirty();
                 let theme = ctx.ui.theme.clone();
                 self.view
@@ -902,6 +971,7 @@ impl EconomicCalendarWidget {
             }
             ViewAction::ToggleOnRelease => {
                 self.config.alerts.on_release = !self.config.alerts.on_release;
+                self.wake_schedule_dirty = true;
                 ctx.mark_config_dirty();
                 let theme = ctx.ui.theme.clone();
                 self.view
@@ -909,6 +979,7 @@ impl EconomicCalendarWidget {
             }
             ViewAction::SetAlertScope(scope) => {
                 self.config.alerts.scope = scope;
+                self.wake_schedule_dirty = true;
                 ctx.mark_config_dirty();
                 let theme = ctx.ui.theme.clone();
                 self.view
@@ -916,6 +987,7 @@ impl EconomicCalendarWidget {
             }
             ViewAction::SetPreReleaseLead(lead) => {
                 self.config.alerts.lead_time = lead;
+                self.wake_schedule_dirty = true;
                 ctx.mark_config_dirty();
                 let theme = ctx.ui.theme.clone();
                 self.view
@@ -988,13 +1060,20 @@ impl EconomicCalendarWidget {
                 }
             }
             ViewAction::HoverMove(pos) => {
+                let was_hovering = self.view.row_hover_card_root().is_some();
                 self.last_hover_pos = Some(pos);
                 self.sync_row_hover(ctx, pos);
+                if was_hovering != self.view.row_hover_card_root().is_some() {
+                    self.wake_schedule_dirty = true;
+                }
             }
             ViewAction::HoverLeave => {
                 self.last_hover_pos = None;
-                let theme = ctx.ui.theme.clone();
-                self.view.hide_row_hover(ctx.ui.window, &theme);
+                let was_hovering = self.view.row_hover_card_root().is_some();
+                self.view.hide_row_hover(ctx.ui.window, &ctx.ui.theme);
+                if was_hovering {
+                    self.wake_schedule_dirty = true;
+                }
             }
             ViewAction::ClickRow(slot_idx) => {
                 if let Some(eid) = self.view.row_slot_event_id(slot_idx).map(SmolStr::new) {
@@ -1101,24 +1180,26 @@ impl EconomicCalendarWidget {
                 }
             }
             InspectorAction::ChartHoverMove(pos) => {
-                let theme = ctx.ui.theme.clone();
                 if let Some(modal) = self.modal_inspector.as_mut() {
-                    modal.body.handle_chart_hover(ctx.ui.window, &theme, pos);
+                    modal
+                        .body
+                        .handle_chart_hover(ctx.ui.window, &ctx.ui.theme, pos);
                 } else if self.docked_inspector_open {
-                    self.view
-                        .dock_inspector_mut()
-                        .handle_chart_hover(ctx.ui.window, &theme, pos);
+                    self.view.dock_inspector_mut().handle_chart_hover(
+                        ctx.ui.window,
+                        &ctx.ui.theme,
+                        pos,
+                    );
                 }
             }
             InspectorAction::ChartHoverLeave => {
-                let theme = ctx.ui.theme.clone();
                 if let Some(modal) = self.modal_inspector.as_mut() {
-                    modal.body.clear_chart_hover(ctx.ui.window, &theme);
+                    modal.body.clear_chart_hover(ctx.ui.window, &ctx.ui.theme);
                 }
                 if self.docked_inspector_open {
                     self.view
                         .dock_inspector_mut()
-                        .clear_chart_hover(ctx.ui.window, &theme);
+                        .clear_chart_hover(ctx.ui.window, &ctx.ui.theme);
                 }
             }
             InspectorAction::OpenSourceUrl(url) => {
@@ -1193,6 +1274,8 @@ impl EconomicCalendarWidget {
             .saturating_add(PINNED_EVENT_EXPIRY_GRACE_MS);
         self.config
             .toggle_pin(event_id, series_id, expires_at_ms, now_ms.as_i64());
+        self.engine.sync_pin_cache(&self.config);
+        self.wake_schedule_dirty = true;
         ctx.mark_config_dirty();
         let theme = ctx.ui.theme.clone();
         self.view
@@ -1284,28 +1367,28 @@ impl EconomicCalendarWidget {
     }
 
     fn sync_row_hover(&mut self, ctx: &mut WidgetContext<'_>, pos: LogicalPoint) {
-        let theme = ctx.ui.theme.clone();
         if self.view.active_popup_root().is_some() || self.modal_inspector.is_some() {
-            self.view.hide_row_hover(ctx.ui.window, &theme);
+            self.view.hide_row_hover(ctx.ui.window, &ctx.ui.theme);
             return;
         }
         let Some(row_idx) = self
             .view
             .hit_test_row(ctx.ui.window, &self.engine, self.scroll_y, pos)
         else {
-            self.view.hide_row_hover(ctx.ui.window, &theme);
+            self.view.hide_row_hover(ctx.ui.window, &ctx.ui.theme);
             return;
         };
-        let Some(ev) = self.engine.row_event(row_idx).cloned() else {
-            self.view.hide_row_hover(ctx.ui.window, &theme);
+        let Some(ev) = self.engine.row_event(row_idx) else {
+            self.view.hide_row_hover(ctx.ui.window, &ctx.ui.theme);
             return;
         };
         let now_ms = self.clock.now_ms();
         self.view.show_row_hover(
             ctx.ui.window,
-            &theme,
+            &ctx.ui.theme,
             &ctx.host.language,
-            &ev,
+            ev,
+            row_idx,
             self.last_time_zone,
             now_ms,
             pos,
@@ -1379,13 +1462,9 @@ impl EconomicCalendarWidget {
             );
         }
 
-        let now_s = ctx.ui.window.clock_s();
-        let reduce_motion = theme.config.reduce_motion || ctx.ui.window.reduce_motion();
-        let has_active_flash = self.flash_tracker.has_active(now_s, reduce_motion);
-
         let was_model_dirty = self.model_dirty;
         let need_model_sync = self.model_dirty || self.styles_dirty || tier_changed;
-        let need_list_sync = need_model_sync || self.scroll_dirty || has_active_flash;
+        let need_list_sync = need_model_sync || self.scroll_dirty;
         if need_list_sync {
             if self.model_dirty || tier_changed {
                 let heights = self.view.list_tier().row_heights();
@@ -1469,6 +1548,7 @@ impl EconomicCalendarWidget {
             self.model_dirty = false;
             self.scroll_dirty = false;
             self.styles_dirty = false;
+            self.wake_schedule_dirty = true;
         }
 
         if was_model_dirty
@@ -1540,6 +1620,8 @@ impl EconomicCalendarWidget {
             let (state, has_content) = self.current_status(&ctx.host.language);
             ctx.set_status(state, has_content);
         }
+
+        self.sync_countdown_wake_schedule(now_ms, ctx.is_visible());
     }
 
     fn compute_show_jump_now(&self, vp_h: f32) -> (bool, bool) {
@@ -1727,8 +1809,11 @@ impl Widget for EconomicCalendarWidget {
             status_dirty: true,
             last_hover_pos: None,
             last_1hz_sec: now_ms.as_i64().div_euclid(1_000),
+            last_visible: ctx.is_visible(),
+            wake_schedule_dirty: true,
         };
 
+        widget.engine.sync_pin_cache(&widget.config);
         widget.start_for_current_account(ctx);
         widget.flush_ui(ctx);
         widget

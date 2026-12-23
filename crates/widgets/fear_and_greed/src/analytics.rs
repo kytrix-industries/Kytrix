@@ -64,7 +64,6 @@ pub struct WindowSummary {
     pub start_idx: usize,
     pub end_idx_excl: usize,
     pub stats: WindowStats,
-    pub median_bps: Option<u16>,
     pub min_point: Option<HistoryReference>,
     pub max_point: Option<HistoryReference>,
     pub percentile_rank: Option<u8>,
@@ -298,7 +297,6 @@ impl MarketSeriesStore {
         let mut max_idx = start;
         let mut below_count = 0_usize;
         let mut equal_count = 0_usize;
-        let mut sorted = Vec::with_capacity(slice.len());
 
         for (offset, &score) in slice.iter().enumerate() {
             let idx = start + offset;
@@ -313,16 +311,7 @@ impl MarketSeriesStore {
                 Ordering::Equal => equal_count += 1,
                 Ordering::Greater => {}
             }
-            sorted.push(score);
         }
-
-        sorted.sort_unstable();
-        let mid = sorted.len() / 2;
-        let median_bps = if sorted.len() % 2 == 1 {
-            Some(sorted[mid])
-        } else {
-            Some((u32::from(sorted[mid - 1]) + u32::from(sorted[mid])).div_ceil(2) as u16)
-        };
 
         let rank_num = (below_count * 2 + equal_count) * 100;
         let rank_den = stats.count * 2;
@@ -332,7 +321,6 @@ impl MarketSeriesStore {
             start_idx: start,
             end_idx_excl: end,
             stats,
-            median_bps,
             min_point: self.ref_at(min_idx),
             max_point: self.ref_at(max_idx),
             percentile_rank,

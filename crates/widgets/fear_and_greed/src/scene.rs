@@ -1127,14 +1127,13 @@ fn flush_polyline(
     dash: Option<(f32, f32)>,
 ) {
     if points.len() >= 2 {
-        let mut layer = PolylineLayer::new(std::mem::take(points), px(stroke_width), color);
+        let mut layer = PolylineLayer::new(points.clone(), px(stroke_width), color);
         if let Some((d, g)) = dash {
             layer = layer.with_dash(d, g);
         }
         content.push_polyline(layer);
-    } else {
-        points.clear();
     }
+    points.clear();
 }
 
 pub fn compute_padded_scale(

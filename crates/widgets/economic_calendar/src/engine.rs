@@ -11,7 +11,7 @@ use time::UtcOffset;
 use ui::math::clamp_f32;
 
 use crate::{
-    clock::{event_utc_ms, local_date_and_hhmm, local_today},
+    clock::{event_utc_ms, local_date_and_hhmm, local_date_and_hhmm_from_utc_ms, local_today},
     config::{CategoryMask, EconomicCalendarConfig, ImportanceMask},
     countries::{CountryBitset, STATIC_COUNTRY_COUNT, lookup_country, lookup_country_index},
     format::format_surprise_delta,
@@ -96,6 +96,65 @@ pub struct StickyHeaderState {
     pub push_up_offset_y: f32,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct PinIndex {
+    series_set: AHashSet<SmolStr>,
+    events_set: AHashSet<SmolStr>,
+    cached_series: Vec<SmolStr>,
+    cached_events: Vec<SmolStr>,
+}
+
+impl PinIndex {
+    pub fn matches_config(&self, config: &EconomicCalendarConfig) -> bool {
+        if self.cached_series.len() != config.pinned_series.len()
+            || self.cached_events.len() != config.pinned_events.len()
+        {
+            return false;
+        }
+        self.cached_series
+            .iter()
+            .zip(&config.pinned_series)
+            .all(|(a, b)| a == b)
+            && self
+                .cached_events
+                .iter()
+                .zip(&config.pinned_events)
+                .all(|(a, b)| a == &b.event_id)
+    }
+
+    pub fn sync(&mut self, config: &EconomicCalendarConfig) {
+        if self.matches_config(config) {
+            return;
+        }
+        self.cached_series.clear();
+        self.series_set.clear();
+        for sid in &config.pinned_series {
+            self.cached_series.push(sid.clone());
+            self.series_set.insert(sid.clone());
+        }
+        self.cached_events.clear();
+        self.events_set.clear();
+        for entry in &config.pinned_events {
+            self.cached_events.push(entry.event_id.clone());
+            self.events_set.insert(entry.event_id.clone());
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.series_set.is_empty() && self.events_set.is_empty()
+    }
+
+    pub fn is_pinned(&self, event_id: &str, series_id: Option<&str>) -> bool {
+        if !self.series_set.is_empty()
+            && let Some(sid) = series_id
+            && self.series_set.contains(sid)
+        {
+            return true;
+        }
+        !self.events_set.is_empty() && self.events_set.contains(event_id)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct IndexedEvent {
     pub raw: CalendarEvent,
@@ -113,6 +172,16 @@ pub struct IndexedEvent {
     pub beat_outcome: BeatOutcome,
     pub surprise_display: Option<SmolStr>,
     pub has_revision: bool,
+}
+
+impl IndexedEvent {
+    pub fn is_past_at(&self, now_i64: i64, today: CalendarDate) -> bool {
+        if self.all_day {
+            self.local_date < today
+        } else {
+            self.at_ms.is_some_and(|at| at <= now_i64)
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -222,18 +291,29 @@ fn contains_ascii_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|win| win == needle)
 }
 
-fn build_search_haystack_lower(
+fn normalize_upper_smol(raw: &SmolStr) -> SmolStr {
+    let trimmed = raw.trim();
+    if trimmed.len() == raw.len() && !trimmed.bytes().any(|b| b.is_ascii_lowercase()) {
+        return raw.clone();
+    }
+    SmolStr::new(trimmed.to_ascii_uppercase())
+}
+
+fn build_search_haystack_lower_into(
+    buf: &mut String,
     raw: &CalendarEvent,
     country_upper: &str,
     currency_upper: Option<&str>,
 ) -> SmolStr {
-    let mut buf = String::with_capacity(
-        raw.name.len()
-            + country_upper.len()
-            + currency_upper.map_or(0, str::len)
-            + raw.reference.as_ref().map_or(0, |r| r.len())
-            + 32,
-    );
+    buf.clear();
+    let needed = raw.name.len()
+        + country_upper.len()
+        + currency_upper.map_or(0, str::len)
+        + raw.reference.as_ref().map_or(0, |r| r.len())
+        + 32;
+    if buf.capacity() < needed {
+        buf.reserve(needed - buf.capacity());
+    }
     for b in raw.name.bytes() {
         buf.push(b.to_ascii_lowercase() as char);
     }
@@ -257,7 +337,22 @@ fn build_search_haystack_lower(
         buf.push(' ');
         buf.push_str(meta.aliases_lower);
     }
-    SmolStr::new(buf)
+    SmolStr::new(buf.as_str())
+}
+
+fn build_search_haystack_lower(
+    raw: &CalendarEvent,
+    country_upper: &str,
+    currency_upper: Option<&str>,
+) -> SmolStr {
+    let mut buf = String::with_capacity(
+        raw.name.len()
+            + country_upper.len()
+            + currency_upper.map_or(0, str::len)
+            + raw.reference.as_ref().map_or(0, |r| r.len())
+            + 32,
+    );
+    build_search_haystack_lower_into(&mut buf, raw, country_upper, currency_upper)
 }
 
 pub fn compare_indexed_events(a: &IndexedEvent, b: &IndexedEvent) -> Ordering {
@@ -278,6 +373,7 @@ pub struct CalendarDataset {
     pub updated_at_ms: UnixMillis,
     pub events: Vec<IndexedEvent>,
     pub event_index_by_id: AHashMap<SmolStr, usize>,
+    pub timed_events_by_at: Vec<(i64, usize)>,
     pub extra_countries: AHashMap<SmolStr, u16>,
     pub country_codes_present: Vec<SmolStr>,
     pub importance_counts: [usize; 4],
@@ -297,6 +393,7 @@ impl CalendarDataset {
         self.updated_at_ms = updated_at_ms;
         self.events.clear();
         self.event_index_by_id.clear();
+        self.timed_events_by_at.clear();
         self.extra_countries.clear();
         self.country_codes_present.clear();
         self.importance_counts = [0; 4];
@@ -308,9 +405,10 @@ impl CalendarDataset {
 
         let mut next_extra_idx = STATIC_COUNTRY_COUNT as u16;
         let mut country_set: AHashSet<SmolStr> = AHashSet::with_capacity(32);
+        let mut haystack_buf = String::with_capacity(128);
 
         for raw in raw_events {
-            let country_upper = SmolStr::new(raw.country_code.trim().to_ascii_uppercase());
+            let country_upper = normalize_upper_smol(&raw.country_code);
             let country_idx = if let Some(idx) = lookup_country_index(country_upper.as_str()) {
                 idx
             } else if let Some(&idx) = self.extra_countries.get(country_upper.as_str()) {
@@ -327,7 +425,7 @@ impl CalendarDataset {
             let currency_upper = raw
                 .currency
                 .as_ref()
-                .map(|c| SmolStr::new(c.trim().to_ascii_uppercase()))
+                .map(normalize_upper_smol)
                 .filter(|c| !c.is_empty());
 
             let all_day = raw.seconds_of_day.is_none();
@@ -336,12 +434,17 @@ impl CalendarDataset {
             } else {
                 event_utc_ms(raw.date, raw.seconds_of_day)
             };
-            let (local_date, local_hhmm) = local_date_and_hhmm(raw.date, raw.seconds_of_day, zone);
+            let (local_date, local_hhmm) =
+                local_date_and_hhmm_from_utc_ms(raw.date, raw.seconds_of_day, at_ms, zone);
             let (surprise_delta, beat_outcome, surprise_display) =
                 compute_surprise(raw.actual.as_ref(), raw.forecast.as_ref(), raw.polarity);
             let has_revision = raw.revised_previous.is_some();
-            let search_haystack_lower =
-                build_search_haystack_lower(raw, country_upper.as_str(), currency_upper.as_deref());
+            let search_haystack_lower = build_search_haystack_lower_into(
+                &mut haystack_buf,
+                raw,
+                country_upper.as_str(),
+                currency_upper.as_deref(),
+            );
 
             if !country_upper.is_empty() && country_set.insert(country_upper.clone()) {
                 self.country_codes_present.push(country_upper.clone());
@@ -382,7 +485,7 @@ impl CalendarDataset {
     pub fn regroup_timezone(&mut self, zone: UtcOffset) {
         for ev in &mut self.events {
             let (local_date, local_hhmm) =
-                local_date_and_hhmm(ev.raw.date, ev.raw.seconds_of_day, zone);
+                local_date_and_hhmm_from_utc_ms(ev.raw.date, ev.raw.seconds_of_day, ev.at_ms, zone);
             ev.local_date = local_date;
             ev.local_hhmm = local_hhmm;
         }
@@ -409,8 +512,25 @@ impl CalendarDataset {
         if cap < self.events.len() {
             self.event_index_by_id.reserve(self.events.len() - cap);
         }
+        self.timed_events_by_at.clear();
+        let tcap = self.timed_events_by_at.capacity();
+        if tcap < self.events.len() {
+            self.timed_events_by_at.reserve(self.events.len() - tcap);
+        }
+        let mut prev_at = i64::MIN;
+        let mut sorted = true;
         for (idx, ev) in self.events.iter().enumerate() {
             self.event_index_by_id.insert(ev.raw.event_id.clone(), idx);
+            if let Some(at) = ev.at_ms {
+                if at < prev_at {
+                    sorted = false;
+                }
+                prev_at = at;
+                self.timed_events_by_at.push((at, idx));
+            }
+        }
+        if !sorted {
+            self.timed_events_by_at.sort_unstable_by_key(|&(at, _)| at);
         }
     }
 }
@@ -536,8 +656,7 @@ pub struct CalendarEngine {
     pub now_row_index: Option<usize>,
     pub active_is_live: bool,
     pub active_range: (CalendarDate, CalendarDate),
-    pinned_series_set: AHashSet<SmolStr>,
-    pinned_events_set: AHashSet<SmolStr>,
+    pin_index: PinIndex,
     matched_indices_scratch: Vec<usize>,
     seen_words_scratch: Vec<u64>,
     changed_pairs_scratch: Vec<(usize, usize)>,
@@ -568,13 +687,24 @@ impl CalendarEngine {
             now_row_index: None,
             active_is_live: true,
             active_range: (CalendarDate::default(), CalendarDate::default()),
-            pinned_series_set: AHashSet::new(),
-            pinned_events_set: AHashSet::new(),
+            pin_index: PinIndex::default(),
             matched_indices_scratch: Vec::new(),
             seen_words_scratch: Vec::new(),
             changed_pairs_scratch: Vec::new(),
             view_rebuild_count: 0,
         }
+    }
+
+    pub fn sync_pin_cache(&mut self, config: &EconomicCalendarConfig) {
+        self.pin_index.sync(config);
+    }
+
+    pub fn pin_index_matches(&self, config: &EconomicCalendarConfig) -> bool {
+        self.pin_index.matches_config(config)
+    }
+
+    pub fn is_pinned_fast(&self, event_id: &str, series_id: Option<&str>) -> bool {
+        self.pin_index.is_pinned(event_id, series_id)
     }
 
     pub const fn view_rebuild_count(&self) -> u64 {
@@ -924,14 +1054,7 @@ impl CalendarEngine {
         self.matched_events = 0;
         self.now_row_index = None;
 
-        self.pinned_series_set.clear();
-        for sid in &config.pinned_series {
-            self.pinned_series_set.insert(sid.clone());
-        }
-        self.pinned_events_set.clear();
-        for entry in &config.pinned_events {
-            self.pinned_events_set.insert(entry.event_id.clone());
-        }
+        self.pin_index.sync(config);
 
         let dataset = if self.active_is_live {
             self.live_initialized.then_some(&self.live_store)
@@ -971,16 +1094,12 @@ impl CalendarEngine {
                     continue;
                 }
             }
-            if query.pinned_only {
-                let is_pinned = ev
-                    .raw
-                    .series_id
-                    .as_ref()
-                    .is_some_and(|sid| self.pinned_series_set.contains(sid))
-                    || self.pinned_events_set.contains(&ev.raw.event_id);
-                if !is_pinned {
-                    continue;
-                }
+            if query.pinned_only
+                && !self
+                    .pin_index
+                    .is_pinned(ev.raw.event_id.as_str(), ev.raw.series_id.as_deref())
+            {
+                continue;
             }
             if !needle.is_empty()
                 && !contains_ascii_bytes(ev.search_haystack_lower.as_bytes(), needle)
@@ -1198,23 +1317,33 @@ impl CalendarEngine {
             return None;
         }
         let now_i64 = now_ms.as_i64();
+        let timed = &self.live_store.timed_events_by_at;
+        let start = timed.partition_point(|&(at, _)| at <= now_i64);
+        if start >= timed.len() {
+            return None;
+        }
         let has_pins = !config.pinned_series.is_empty() || !config.pinned_events.is_empty();
+        let use_pin_cache = has_pins && self.pin_index.matches_config(config);
         let mut best: Option<(&IndexedEvent, i64, bool)> = None;
 
-        for ev in &self.live_store.events {
-            let Some(at) = ev.at_ms else {
-                continue;
-            };
-            if at <= now_i64 || ev.raw.actual.is_some() {
-                continue;
-            }
+        for &(at, ev_idx) in &timed[start..] {
             if let Some((_, best_at, _)) = best
                 && at > best_at
             {
+                break;
+            }
+            let ev = &self.live_store.events[ev_idx];
+            if ev.raw.actual.is_some() {
                 continue;
             }
-            let is_pinned =
-                has_pins && config.is_pinned(ev.raw.event_id.as_str(), ev.raw.series_id.as_deref());
+            let is_pinned = if !has_pins {
+                false
+            } else if use_pin_cache {
+                self.pin_index
+                    .is_pinned(ev.raw.event_id.as_str(), ev.raw.series_id.as_deref())
+            } else {
+                config.is_pinned(ev.raw.event_id.as_str(), ev.raw.series_id.as_deref())
+            };
             let is_major = ev.raw.importance == CalendarImportance::High;
             if !is_pinned && !is_major {
                 continue;
@@ -1246,10 +1375,9 @@ impl CalendarEngine {
         }
         let now_i64 = now_ms.as_i64();
         let cutoff = now_i64.saturating_add(window_ms.max(0));
-        self.live_store
-            .events
-            .iter()
-            .any(|ev| ev.at_ms.is_some_and(|at| at > now_i64 && at <= cutoff))
+        let timed = &self.live_store.timed_events_by_at;
+        let start = timed.partition_point(|&(at, _)| at <= now_i64);
+        timed.get(start).is_some_and(|&(at, _)| at <= cutoff)
     }
 
     pub fn has_upcoming_live_events(&self, now_ms: UnixMillis) -> bool {
@@ -1257,10 +1385,36 @@ impl CalendarEngine {
             return false;
         }
         let now_i64 = now_ms.as_i64();
-        self.live_store.events.iter().any(|ev| {
-            ev.at_ms
-                .is_some_and(|at| at > now_i64 && ev.raw.actual.is_none())
-        })
+        let timed = &self.live_store.timed_events_by_at;
+        let start = timed.partition_point(|&(at, _)| at <= now_i64);
+        timed[start..]
+            .iter()
+            .any(|&(_, ev_idx)| self.live_store.events[ev_idx].raw.actual.is_none())
+    }
+
+    pub fn next_pre_release_alert_wake_ms(
+        &self,
+        config: &EconomicCalendarConfig,
+        now_ms: UnixMillis,
+    ) -> Option<i64> {
+        if !self.live_initialized {
+            return None;
+        }
+        if !config.alerts.toast_enabled && !config.alerts.sound_enabled {
+            return None;
+        }
+        let lead_min = config.alerts.lead_time.minutes()?;
+        let lead_ms = i64::from(lead_min) * 60_000;
+        let now_i64 = now_ms.as_i64();
+        let timed = &self.live_store.timed_events_by_at;
+        let threshold = now_i64.saturating_add(lead_ms);
+        let start = timed.partition_point(|&(at, _)| at <= threshold);
+        for &(at, ev_idx) in &timed[start..] {
+            if self.live_store.events[ev_idx].raw.actual.is_none() {
+                return Some(at.saturating_sub(lead_ms));
+            }
+        }
+        None
     }
 }
 

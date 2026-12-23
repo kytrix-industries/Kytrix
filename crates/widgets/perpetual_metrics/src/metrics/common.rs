@@ -14,7 +14,8 @@ use crate::{
     config::{OpenInterestUnit, RatioViewMode, TakerVolumeViewMode},
     model::{
         AlignedPriceSeries, ListingMeta, MetricKind, QuantityUnitLabel, StatisticsStore,
-        format_axis_time, format_price_f64,
+        format_axis_time, format_compact, format_price_f64, format_ratio, format_share,
+        format_signed_compact,
     },
     viewport::{StatsViewport, StatsXProjection, VisibleRange},
 };
@@ -575,6 +576,168 @@ pub fn evaluate_hover(
             &input,
         )),
         _ => None,
+    }
+}
+
+pub fn evaluate_hover_pills(
+    base: &BuiltBaseScene,
+    meta: Option<&ListingMeta>,
+    local_y: f32,
+    theme: &Theme,
+) -> Option<(f32, Option<(f32, SmolStr, Color)>, (f32, SmolStr, Color))> {
+    if !local_y.is_finite() {
+        return None;
+    }
+    let plot = base.plot;
+    let draw_top = if plot.y.is_finite() { plot.y } else { 0.0 };
+    let draw_bottom = if plot.height.is_finite() {
+        (draw_top + plot.height).max(draw_top)
+    } else {
+        draw_top
+    };
+    let crosshair_y = clamp_f32(local_y, draw_top, draw_bottom);
+    let price_tick = meta.map(|m| m.price_tick);
+
+    match base.aux {
+        MetricAux::OpenInterest { delta_max_abs, .. } => {
+            let main_h = (plot.height * 0.72).max(16.0);
+            let main_top = plot.y;
+            let main_bottom = (plot.y + main_h).min(draw_bottom);
+            let delta_top = (main_bottom + 4.0).min(draw_bottom);
+            let delta_bottom = draw_bottom;
+            let left_pill = base.left_axis.as_ref().map(|left| {
+                let clamped_y = clamp_f32(crosshair_y, main_top, main_bottom);
+                let p_val = y_to_value_band(
+                    clamped_y,
+                    left.scale.min,
+                    left.scale.max,
+                    main_top,
+                    main_bottom,
+                );
+                (
+                    crosshair_y,
+                    format_price_f64(p_val, price_tick),
+                    left.accent_color,
+                )
+            });
+            let right_pill = if crosshair_y >= delta_top {
+                let d_val = y_to_value_band(
+                    crosshair_y,
+                    -delta_max_abs,
+                    delta_max_abs,
+                    delta_top,
+                    delta_bottom,
+                );
+                (
+                    crosshair_y,
+                    format_signed_compact(d_val),
+                    theme.market_color(d_val >= 0.0),
+                )
+            } else {
+                let clamped_y = clamp_f32(crosshair_y, main_top, main_bottom);
+                let oi_val = y_to_value_band(
+                    clamped_y,
+                    base.right_axis.scale.min,
+                    base.right_axis.scale.max,
+                    main_top,
+                    main_bottom,
+                );
+                (
+                    crosshair_y,
+                    format_compact(oi_val, base.right_axis.scale.step),
+                    theme.palette.chart_series[0],
+                )
+            };
+            Some((crosshair_y, left_pill, right_pill))
+        }
+        MetricAux::LongShortRatio { mode, .. } => {
+            let left_pill = base.left_axis.as_ref().map(|left| {
+                let p_val = y_to_value_band(
+                    crosshair_y,
+                    left.scale.min,
+                    left.scale.max,
+                    draw_top,
+                    draw_bottom,
+                );
+                (
+                    crosshair_y,
+                    format_price_f64(p_val, price_tick),
+                    left.accent_color,
+                )
+            });
+            let right_val = y_to_value_band(
+                crosshair_y,
+                base.right_axis.scale.min,
+                base.right_axis.scale.max,
+                draw_top,
+                draw_bottom,
+            );
+            let right_pill = match mode {
+                RatioViewMode::Ratio => (
+                    crosshair_y,
+                    format_ratio(right_val),
+                    base.right_axis.accent_color,
+                ),
+                RatioViewMode::Share => (
+                    crosshair_y,
+                    format_share(right_val),
+                    theme.market_color(right_val >= 0.5),
+                ),
+            };
+            Some((crosshair_y, left_pill, right_pill))
+        }
+        MetricAux::TakerVolume { mode, .. } => {
+            let left_pill = base.left_axis.as_ref().map(|left| {
+                if base.effective_show_price {
+                    let p_val = y_to_value_band(
+                        crosshair_y,
+                        left.scale.min,
+                        left.scale.max,
+                        draw_top,
+                        draw_bottom,
+                    );
+                    (
+                        crosshair_y,
+                        format_price_f64(p_val, price_tick),
+                        left.accent_color,
+                    )
+                } else {
+                    let d_val = y_to_value_band(
+                        crosshair_y,
+                        left.scale.min,
+                        left.scale.max,
+                        draw_top,
+                        draw_bottom,
+                    );
+                    (
+                        crosshair_y,
+                        format_signed_compact(d_val),
+                        theme.market_color(d_val >= 0.0),
+                    )
+                }
+            });
+            let right_val = y_to_value_band(
+                crosshair_y,
+                base.right_axis.scale.min,
+                base.right_axis.scale.max,
+                draw_top,
+                draw_bottom,
+            );
+            let right_pill = match mode {
+                TakerVolumeViewMode::Volume => (
+                    crosshair_y,
+                    format_compact(right_val, base.right_axis.scale.step),
+                    base.right_axis.accent_color,
+                ),
+                TakerVolumeViewMode::DeltaCvd => (
+                    crosshair_y,
+                    format_signed_compact(right_val),
+                    theme.palette.chart_series[0],
+                ),
+            };
+            Some((crosshair_y, left_pill, right_pill))
+        }
+        MetricAux::Empty => None,
     }
 }
 

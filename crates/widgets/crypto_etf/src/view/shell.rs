@@ -183,7 +183,7 @@ pub struct EtfShellView {
     empty_asset_text_root: NodeId,
     flow_view: Box<FlowView>,
     issuers_view: Box<IssuersView>,
-    ledger_view: Box<LedgerView>,
+    ledger_view: Option<Box<LedgerView>>,
 
     last_locale: Locale,
     toolbar_rebuilds: u64,
@@ -196,6 +196,8 @@ pub struct EtfShellView {
     last_kpi_short: Option<bool>,
     last_kpi_visible: bool,
     last_empty_visible: bool,
+    last_kpi3_value: SmolStr,
+    last_kpi3_sub: SmolStr,
     actions: Rc<RefCell<Vec<ViewAction>>>,
 }
 
@@ -496,7 +498,6 @@ impl EtfShellView {
 
         let flow_view = Box::new(FlowView::mount(body_root, ctx, lang, &actions));
         let issuers_view = Box::new(IssuersView::mount(body_root, ctx, lang, &actions));
-        let ledger_view = Box::new(LedgerView::mount(body_root, ctx, lang, &actions));
 
         Self {
             header_leading,
@@ -539,7 +540,7 @@ impl EtfShellView {
             empty_asset_text_root,
             flow_view,
             issuers_view,
-            ledger_view,
+            ledger_view: None,
             last_locale: lang.current(),
             toolbar_rebuilds: 0,
             last_tickers: Arc::from([]),
@@ -551,6 +552,8 @@ impl EtfShellView {
             last_kpi_short: None,
             last_kpi_visible: false,
             last_empty_visible: false,
+            last_kpi3_value: SmolStr::new_static(""),
+            last_kpi3_sub: SmolStr::new_static(""),
             actions,
         }
     }
@@ -591,12 +594,28 @@ impl EtfShellView {
         &mut self.issuers_view
     }
 
-    pub fn ledger(&self) -> &LedgerView {
-        &self.ledger_view
+    pub fn ledger(&self) -> Option<&LedgerView> {
+        self.ledger_view.as_deref()
     }
 
-    pub fn ledger_mut(&mut self) -> &mut LedgerView {
-        &mut self.ledger_view
+    pub fn ledger_mut(&mut self) -> Option<&mut LedgerView> {
+        self.ledger_view.as_deref_mut()
+    }
+
+    pub fn ensure_ledger(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        lang: &LanguageState,
+    ) -> &mut LedgerView {
+        if self.ledger_view.is_none() {
+            self.ledger_view = Some(Box::new(LedgerView::mount(
+                self.body_root,
+                ctx,
+                lang,
+                &self.actions,
+            )));
+        }
+        self.ledger_view.as_deref_mut().expect("ledger mounted")
     }
 
     pub fn drain_actions(&self, out: &mut Vec<ViewAction>) {
@@ -632,7 +651,9 @@ impl EtfShellView {
             self.flow_view.set_visible(window, false);
             self.flow_view.hide_hover_card(window, theme);
             self.issuers_view.set_visible(window, false);
-            self.ledger_view.set_visible(window, false);
+            if let Some(ledger) = &self.ledger_view {
+                ledger.set_visible(window, false);
+            }
             self.dismiss_layers_popover(window);
             return;
         }
@@ -645,8 +666,9 @@ impl EtfShellView {
         }
         self.issuers_view
             .set_visible(window, view == EtfView::Issuers);
-        self.ledger_view
-            .set_visible(window, view == EtfView::Ledger);
+        if let Some(ledger) = &self.ledger_view {
+            ledger.set_visible(window, view == EtfView::Ledger);
+        }
     }
 
     pub fn hide_all_content(&mut self, window: &mut Window, theme: &Theme) {
@@ -655,7 +677,9 @@ impl EtfShellView {
         self.flow_view.set_visible(window, false);
         self.flow_view.hide_hover_card(window, theme);
         self.issuers_view.set_visible(window, false);
-        self.ledger_view.set_visible(window, false);
+        if let Some(ledger) = &self.ledger_view {
+            ledger.set_visible(window, false);
+        }
         self.dismiss_layers_popover(window);
     }
 
@@ -914,12 +938,7 @@ impl EtfShellView {
         window.set_text_paint_only(self.kpi2_value, format_signed_money(proj.inception_cum));
         window.set_text_color(self.kpi2_value, flow_value_color(proj.inception_cum, theme));
 
-        let win_total = state.window_summary.total_flow;
-        window.set_text_paint_only(self.kpi3_value, format_signed_money(win_total));
-        window.set_text_color(self.kpi3_value, flow_value_color(win_total, theme));
-        let avg_val = format_signed_money(state.window_summary.avg_flow);
-        let avg_str = t!(tr, "widget.crypto_etf.period_avg", value = avg_val);
-        window.set_text_paint_only(self.kpi3_sub, avg_str);
+        self.sync_kpi_window_card(window, theme, lang, state.window_summary);
 
         let streak = proj.streak;
         let (streak_txt, streak_col, streak_sub) = if streak.direction > 0 {
@@ -944,6 +963,29 @@ impl EtfShellView {
         window.set_text_paint_only(self.kpi4_value, streak_txt);
         window.set_text_color(self.kpi4_value, streak_col);
         window.set_text_paint_only(self.kpi4_sub, streak_sub);
+    }
+
+    pub fn sync_kpi_window_card(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        lang: &LanguageState,
+        window_summary: WindowFlowSummary,
+    ) {
+        let tr = lang.translate();
+        let win_total = window_summary.total_flow;
+        let win_text = format_signed_money(win_total);
+        if self.last_kpi3_value != win_text {
+            self.last_kpi3_value = win_text.clone();
+            window.set_text_paint_only(self.kpi3_value, win_text);
+        }
+        window.set_text_color(self.kpi3_value, flow_value_color(win_total, theme));
+        let avg_val = format_signed_money(window_summary.avg_flow);
+        let avg_str = t!(tr, "widget.crypto_etf.period_avg", value = avg_val);
+        if self.last_kpi3_sub != avg_str {
+            self.last_kpi3_sub = avg_str.clone();
+            window.set_text_paint_only(self.kpi3_sub, avg_str);
+        }
     }
 
     pub fn toggle_layers_popover(
@@ -1184,8 +1226,11 @@ impl EtfShellView {
             .apply_theme_or_locale(ctx.window, &theme, lang, locale_changed);
         self.issuers_view
             .apply_theme_or_locale(ctx, lang, locale_changed);
-        self.ledger_view
-            .apply_theme_or_locale(ctx.window, &theme, lang, locale_changed);
+        if let Some(ledger) = &mut self.ledger_view {
+            ledger.apply_theme_or_locale(ctx.window, &theme, lang, locale_changed);
+        }
+        self.last_kpi3_value = SmolStr::new_static("");
+        self.last_kpi3_sub = SmolStr::new_static("");
 
         self.sync_toolbar(ctx.window, &theme, lang, sync);
     }

@@ -127,6 +127,10 @@ impl CalendarFlashTracker {
         self.triggers_total
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.gates.is_empty()
+    }
+
     pub fn active_count(&self, now_s: f64) -> usize {
         self.gates
             .values()
@@ -134,9 +138,9 @@ impl CalendarFlashTracker {
             .count()
     }
 
-    pub fn reconcile_slots(
+    pub fn reconcile_slots<S: AsRef<str>>(
         &mut self,
-        visible_event_ids: &[Option<&str>],
+        visible_event_ids: &[Option<S>],
         prev_slot_ids: &[Option<SmolStr>],
         now_s: f64,
         reduce_motion: bool,
@@ -154,7 +158,7 @@ impl CalendarFlashTracker {
         let prev_reconciled = self.last_reconciled_seq;
 
         for (slot_idx, maybe_id) in visible_event_ids.iter().enumerate() {
-            let Some(event_id) = *maybe_id else {
+            let Some(event_id) = maybe_id.as_ref().map(AsRef::as_ref) else {
                 out_actions.push(CalendarSlotFlashAction::EnsureOff);
                 continue;
             };
