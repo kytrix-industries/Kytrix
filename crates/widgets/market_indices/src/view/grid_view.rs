@@ -19,7 +19,7 @@ use ui::{
         icon::{Icon, IconName},
     },
     math::{LogicalEdges, LogicalPoint, clamp_f32, px},
-    style::{Cursor, NodeStateStyle, TransformStyle, VisualStyle},
+    style::{Cursor, NodeStateStyle},
     text::shaper::TextAlign,
     theme::{IconSize, MarketColorScheme, TextRole, Theme, blend_over},
     tree::NodeId,
@@ -33,7 +33,7 @@ use crate::{
         format_countdown_hms, format_percent, format_price, format_session_badge,
         format_signed_change,
     },
-    model::{MarketIndexDirection, MarketIndexTopic},
+    model::{MarketIndexDirection, MarketIndexQuote, MarketIndexTopic},
     scene::{SceneScratch, build_range_bar, build_sparkline},
     view::common::{
         ActionQueue, ViewAction, bg_vis, bump_slot_pool_rebuild, bump_slot_update, col_g,
@@ -114,6 +114,20 @@ struct GridCardSlot {
     last_price: SmolStr,
     last_change: SmolStr,
     last_countdown: SmolStr,
+    last_spark_key: Option<(
+        UniverseId,
+        u64,
+        MarketIndexDirection,
+        i32,
+        MarketColorScheme,
+    )>,
+    last_range_key: Option<(
+        Option<u16>,
+        Option<u16>,
+        MarketIndexDirection,
+        i32,
+        MarketColorScheme,
+    )>,
 }
 
 pub struct GridViewDom {
@@ -540,6 +554,8 @@ impl GridViewDom {
             last_price: SmolStr::new_static(""),
             last_change: SmolStr::new_static(""),
             last_countdown: SmolStr::new_static(""),
+            last_spark_key: None,
+            last_range_key: None,
         }
     }
 
@@ -698,13 +714,7 @@ impl GridViewDom {
         let next_rows_ty = -(scroll_y - vis_origin_y);
         if force_styles || (self.last_rows_ty - next_rows_ty).abs() > 0.05 {
             self.last_rows_ty = next_rows_ty;
-            let _ = window.set_visual_style(
-                self.rows_layer,
-                VisualStyle::default().with_transform(TransformStyle {
-                    translate: LogicalPoint::new(px(0.0), px(next_rows_ty)),
-                    ..TransformStyle::default()
-                }),
-            );
+            window.set_motion_scalar(self.rows_layer, PropertyKind::TranslateY, next_rows_ty);
         }
 
         let mut h_cursor = 0usize;
@@ -1003,26 +1013,58 @@ impl GridViewDom {
                     cd_txt,
                 );
 
-                let spark = build_sparkline(
-                    scratch,
-                    engine.intraday(id),
-                    quote,
-                    ac,
-                    spark_w,
-                    GRID_SPARK_H,
-                    theme,
-                );
-                window.set_chart(slot.sparkline_node, spark);
+                let width_q = (spark_w * 2.0).round() as i32;
+                let intraday = engine.intraday(id);
+                let spark_key = (id, intraday.version(), dir, width_q, scheme);
+                if force_styles || slot.last_spark_key != Some(spark_key) {
+                    slot.last_spark_key = Some(spark_key);
+                    let spark =
+                        build_sparkline(scratch, intraday, quote, ac, spark_w, GRID_SPARK_H, theme);
+                    window.set_chart(slot.sparkline_node, spark);
+                }
 
-                let rbar = build_range_bar(quote, ac, spark_w, GRID_RANGE_H, theme);
-                window.set_chart(slot.range_node, rbar);
-            } else if force_styles {
-                window.set_text_color(slot.name_label, p.text_primary);
-                window.set_text_color(slot.code_label, p.text_muted);
-                window.set_text_color(slot.price_label, p.text_primary);
-                window.set_text_color(slot.change_label, direction_text_color(dir, theme));
-                window.set_text_color(slot.session_label, p.text_muted);
-                window.set_text_color(slot.countdown_label, p.text_muted);
+                let range_key = (
+                    quote
+                        .and_then(MarketIndexQuote::range_position)
+                        .map(|v| (v.clamp(0.0, 1.0) * 1000.0).round() as u16),
+                    quote
+                        .and_then(MarketIndexQuote::prev_close_range_position)
+                        .map(|v| (v.clamp(0.0, 1.0) * 1000.0).round() as u16),
+                    dir,
+                    width_q,
+                    scheme,
+                );
+                if force_styles || slot.last_range_key != Some(range_key) {
+                    slot.last_range_key = Some(range_key);
+                    let rbar = build_range_bar(quote, ac, spark_w, GRID_RANGE_H, theme);
+                    window.set_chart(slot.range_node, rbar);
+                }
+            } else if card_w_changed {
+                let width_q = (spark_w * 2.0).round() as i32;
+                let intraday = engine.intraday(id);
+                let spark_key = (id, intraday.version(), dir, width_q, scheme);
+                if slot.last_spark_key != Some(spark_key) {
+                    slot.last_spark_key = Some(spark_key);
+                    let spark =
+                        build_sparkline(scratch, intraday, quote, ac, spark_w, GRID_SPARK_H, theme);
+                    window.set_chart(slot.sparkline_node, spark);
+                }
+                let range_key = (
+                    quote
+                        .and_then(MarketIndexQuote::range_position)
+                        .map(|v| (v.clamp(0.0, 1.0) * 1000.0).round() as u16),
+                    quote
+                        .and_then(MarketIndexQuote::prev_close_range_position)
+                        .map(|v| (v.clamp(0.0, 1.0) * 1000.0).round() as u16),
+                    dir,
+                    width_q,
+                    scheme,
+                );
+                if slot.last_range_key != Some(range_key) {
+                    slot.last_range_key = Some(range_key);
+                    let rbar = build_range_bar(quote, ac, spark_w, GRID_RANGE_H, theme);
+                    window.set_chart(slot.range_node, rbar);
+                }
             }
 
             let flash_action = self

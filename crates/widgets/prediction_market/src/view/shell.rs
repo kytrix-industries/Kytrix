@@ -67,6 +67,8 @@ pub struct PredictionShell {
     last_sub_tab: SubPanelTab,
     last_ratio: f32,
     last_hide_outcomes: bool,
+    last_bound_market_label: SmolStr,
+    last_hide_bm: Option<bool>,
     last_has_no_leg: bool,
     last_focused_yes: bool,
 }
@@ -336,6 +338,8 @@ impl PredictionShell {
             last_sub_tab: SubPanelTab::Book,
             last_ratio: 0.36,
             last_hide_outcomes: false,
+            last_bound_market_label: SmolStr::new_static(""),
+            last_hide_bm: None,
             last_has_no_leg: true,
             last_focused_yes: true,
         }
@@ -486,19 +490,25 @@ impl PredictionShell {
             }
         }
 
-        window.set_text_paint_only(self.bound_market_node, bound_market_label);
+        if self.last_bound_market_label.as_str() != bound_market_label {
+            self.last_bound_market_label = SmolStr::new(bound_market_label);
+            window.set_text_paint_only(self.bound_market_node, bound_market_label);
+        }
         let hide_bm = bound_market_label.is_empty() || ws_w < 460.0;
-        let _ = window.set_layout_style(
-            self.bound_market_node,
-            if hide_bm {
-                LayoutStyle::default().display_none()
-            } else {
-                LayoutStyle::default()
-                    .max_size(px(160.0), px(24.0))
-                    .flex_shrink(1.0)
-                    .min_width(px(0.0))
-            },
-        );
+        if self.last_hide_bm != Some(hide_bm) {
+            self.last_hide_bm = Some(hide_bm);
+            let _ = window.set_layout_style(
+                self.bound_market_node,
+                if hide_bm {
+                    LayoutStyle::default().display_none()
+                } else {
+                    LayoutStyle::default()
+                        .max_size(px(160.0), px(24.0))
+                        .flex_shrink(1.0)
+                        .min_width(px(0.0))
+                },
+            );
+        }
         if has_no_leg != self.last_has_no_leg {
             self.last_has_no_leg = has_no_leg;
             let _ = window.set_layout_style(

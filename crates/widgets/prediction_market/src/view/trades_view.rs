@@ -1,8 +1,7 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use market_model::market::TradeSide;
 use smol_str::SmolStr;
-use time::{OffsetDateTime, UtcOffset};
 use ui::{
     app::Window,
     controls::{
@@ -41,6 +40,18 @@ pub struct TradesSyncParams<'a> {
     pub odds_unit: OddsDisplayUnit,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TradeRowCache {
+    timestamp_ms: i64,
+    side: TradeSide,
+    price_bits: u64,
+    size_bits: u64,
+    notional_bits: u64,
+    is_whale: bool,
+    odds_unit: OddsDisplayUnit,
+    locale_gen: u32,
+}
+
 struct TradeRowDom {
     root: NodeId,
     time_node: NodeId,
@@ -51,6 +62,7 @@ struct TradeRowDom {
     whale_badge: BadgeHandle,
     visible: bool,
     whale_visible: bool,
+    cache: Option<TradeRowCache>,
 }
 
 pub struct TradesView {
@@ -65,8 +77,16 @@ pub struct TradesView {
     scrollbar: OverlayScrollbarHandle,
     pub scroll_offset: usize,
     filtered_indices: Vec<usize>,
+    last_tape_version: u64,
+    last_filter_min_notional: f64,
     last_min_notional: f64,
     last_sound_enabled: bool,
+    last_ratio_bits: u32,
+    last_buy_pct: Option<u32>,
+    last_empty_visible: Option<bool>,
+    last_visible_count: usize,
+    last_sb_state: (f32, f32, f32),
+    locale_gen: u32,
 }
 
 impl TradesView {
@@ -208,10 +228,47 @@ impl TradesView {
             VisualStyle::default(),
         );
 
-        let mut rows = Vec::with_capacity(TRADE_ROW_POOL);
-        for _ in 0..TRADE_ROW_POOL {
+        let act_scroll = Rc::clone(&actions);
+        let scrollbar = OverlayScrollbar::vertical().mount(ctx, list_slot, move |next_off| {
+            let idx = (next_off / TRADE_ROW_HEIGHT).round().max(0.0) as usize;
+            act_scroll.borrow_mut().push(ViewAction::TradesScroll(idx));
+        });
+
+        Self {
+            root,
+            filter_select,
+            flow_label,
+            flow_bar,
+            sound_btn,
+            empty_node,
+            list_slot,
+            rows: Vec::new(),
+            scrollbar,
+            scroll_offset: 0,
+            filtered_indices: Vec::with_capacity(64),
+            last_tape_version: u64::MAX,
+            last_filter_min_notional: -1.0,
+            last_min_notional: 0.0,
+            last_sound_enabled: false,
+            last_ratio_bits: f32::NAN.to_bits(),
+            last_buy_pct: None,
+            last_empty_visible: None,
+            last_visible_count: 0,
+            last_sb_state: (f32::NAN, f32::NAN, f32::NAN),
+            locale_gen: 0,
+        }
+    }
+
+    fn ensure_rows_mounted(&mut self, window: &mut Window, theme: &Theme, lang: &LanguageState) {
+        if self.rows.len() >= TRADE_ROW_POOL {
+            return;
+        }
+        let mut ctx = UiContext::new(window, Arc::new(theme.clone()));
+        let p = ctx.theme.palette;
+        let whale_text = lang.text("widget.prediction_market.trades_whale");
+        while self.rows.len() < TRADE_ROW_POOL {
             let row = ctx.mount_box(
-                list_slot,
+                self.list_slot,
                 LayoutStyle::default().display_none(),
                 VisualStyle::default(),
             );
@@ -259,15 +316,15 @@ impl TradesView {
                 p.text_primary,
                 LayoutStyle::default(),
             );
-            let whale_badge = Badge::new(lang.text("widget.prediction_market.trades_whale"))
+            let whale_badge = Badge::new(whale_text.clone())
                 .tone(BadgeTone::Accent)
                 .leading_icon(IconName::Flame)
-                .mount(ctx, notional_box);
+                .mount(&mut ctx, notional_box);
             let _ = ctx
                 .window
                 .set_layout_style(whale_badge.root(), LayoutStyle::default().display_none());
 
-            rows.push(TradeRowDom {
+            self.rows.push(TradeRowDom {
                 root: row,
                 time_node,
                 side_node,
@@ -277,44 +334,28 @@ impl TradesView {
                 whale_badge,
                 visible: false,
                 whale_visible: false,
+                cache: None,
             });
-        }
-
-        let act_scroll = Rc::clone(&actions);
-        let scrollbar = OverlayScrollbar::vertical().mount(ctx, list_slot, move |next_off| {
-            let idx = (next_off / TRADE_ROW_HEIGHT).round().max(0.0) as usize;
-            act_scroll.borrow_mut().push(ViewAction::TradesScroll(idx));
-        });
-
-        Self {
-            root,
-            filter_select,
-            flow_label,
-            flow_bar,
-            sound_btn,
-            empty_node,
-            list_slot,
-            rows,
-            scrollbar,
-            scroll_offset: 0,
-            filtered_indices: Vec::with_capacity(64),
-            last_min_notional: 0.0,
-            last_sound_enabled: false,
         }
     }
 
     fn format_trade_time(ts_ms: i64) -> SmolStr {
-        let secs = ts_ms / 1_000;
-        let Ok(dt) = OffsetDateTime::from_unix_timestamp(secs) else {
-            return SmolStr::new_static("--:--:--");
-        };
-        let utc = dt.to_offset(UtcOffset::UTC);
-        SmolStr::from(format!(
-            "{:02}:{:02}:{:02}",
-            utc.hour(),
-            utc.minute(),
-            utc.second()
-        ))
+        let day_secs = ts_ms.div_euclid(1_000).rem_euclid(86_400) as u32;
+        let h = day_secs / 3_600;
+        let m = (day_secs % 3_600) / 60;
+        let s = day_secs % 60;
+        let buf = [
+            b'0' + (h / 10) as u8,
+            b'0' + (h % 10) as u8,
+            b':',
+            b'0' + (m / 10) as u8,
+            b'0' + (m % 10) as u8,
+            b':',
+            b'0' + (s / 10) as u8,
+            b'0' + (s % 10) as u8,
+        ];
+        let text = std::str::from_utf8(&buf).unwrap_or("--:--:--");
+        SmolStr::new_inline(text)
     }
 
     pub fn sync(&mut self, window: &mut Window, params: TradesSyncParams<'_>) {
@@ -349,45 +390,77 @@ impl TradesView {
         }
 
         let ratio = tape.buy_ratio();
-        let _ = self.flow_bar.set_ratio(window, ratio);
+        if self.last_ratio_bits != ratio.to_bits() {
+            self.last_ratio_bits = ratio.to_bits();
+            let _ = self.flow_bar.set_ratio(window, ratio);
+        }
         let buy_pct = (ratio * 100.0).round() as u32;
-        window.set_text_paint_only(
-            self.flow_label,
-            SmolStr::from(format!(
-                "{} {buy_pct}% / {}%",
-                lang.text("widget.prediction_market.trades_net_flow"),
-                100 - buy_pct
-            )),
-        );
+        if self.last_buy_pct != Some(buy_pct) {
+            self.last_buy_pct = Some(buy_pct);
+            window.set_text_paint_only(
+                self.flow_label,
+                SmolStr::from(format!(
+                    "{} {buy_pct}% / {}%",
+                    lang.text("widget.prediction_market.trades_net_flow"),
+                    100 - buy_pct
+                )),
+            );
+        }
 
-        self.filtered_indices.clear();
-        for (idx, row) in tape.rows.iter().enumerate() {
-            if row.notional >= min_notional {
-                self.filtered_indices.push(idx);
+        if self.last_tape_version != tape.version
+            || (self.last_filter_min_notional - min_notional).abs() > 1e-6
+        {
+            self.last_tape_version = tape.version;
+            self.last_filter_min_notional = min_notional;
+            self.filtered_indices.clear();
+            for (idx, row) in tape.rows.iter().enumerate() {
+                if row.notional >= min_notional {
+                    self.filtered_indices.push(idx);
+                }
             }
         }
 
         let total_filtered = self.filtered_indices.len();
-        let _ = window.set_layout_style(
-            self.empty_node,
-            if total_filtered == 0 {
-                LayoutStyle::default().padding(LogicalEdges::all(px(12.0)))
-            } else {
-                LayoutStyle::default().display_none()
-            },
-        );
+        let is_empty = total_filtered == 0;
+        if self.last_empty_visible != Some(is_empty) {
+            self.last_empty_visible = Some(is_empty);
+            let _ = window.set_layout_style(
+                self.empty_node,
+                if is_empty {
+                    LayoutStyle::default().padding(LogicalEdges::all(px(12.0)))
+                } else {
+                    LayoutStyle::default().display_none()
+                },
+            );
+        }
 
-        let max_off = total_filtered.saturating_sub(TRADE_ROW_POOL);
+        let slot_rect = window
+            .node_geometry(self.list_slot)
+            .map_or(LogicalRect::ZERO, |g| g.local_rect);
+        let visible_cap = if slot_rect.size.height.0 > 1.0 {
+            ((slot_rect.size.height.0 / TRADE_ROW_HEIGHT).ceil() as usize + 1).min(TRADE_ROW_POOL)
+        } else {
+            16.min(TRADE_ROW_POOL)
+        };
+        self.ensure_rows_mounted(window, theme, lang);
+
+        let max_off = total_filtered.saturating_sub(visible_cap.max(1));
         if self.scroll_offset > max_off {
             self.scroll_offset = max_off;
         }
         let start = self.scroll_offset;
+        let active_count = total_filtered.saturating_sub(start).min(visible_cap);
 
         let buy_label = lang.text("widget.prediction_market.trades_buy");
         let sell_label = lang.text("widget.prediction_market.trades_sell");
+        let iter_limit = active_count
+            .max(self.last_visible_count)
+            .min(self.rows.len());
 
-        for (slot_idx, dom) in self.rows.iter_mut().enumerate() {
-            if let Some(&tape_idx) = self.filtered_indices.get(start + slot_idx)
+        for slot_idx in 0..iter_limit {
+            let dom = &mut self.rows[slot_idx];
+            if slot_idx < active_count
+                && let Some(&tape_idx) = self.filtered_indices.get(start + slot_idx)
                 && let Some(trade) = tape.rows.get(tape_idx)
             {
                 let row: &TradeRow = trade;
@@ -403,46 +476,88 @@ impl TradesView {
                             .align_center(),
                     );
                 }
-                let (side_col, side_lbl) = match row.side {
-                    TradeSide::Buy => (theme.palette.market_up, buy_label.as_str()),
-                    TradeSide::Sell => (theme.palette.market_down, sell_label.as_str()),
-                };
-                window
-                    .set_text_paint_only(dom.time_node, Self::format_trade_time(row.timestamp_ms));
-                window.set_text_color(dom.side_node, side_col);
-                window.set_text_paint_only(dom.side_node, side_lbl);
-                window.set_text_paint_only(dom.price_node, format_odds(row.price, odds_unit));
-                window.set_text_paint_only(dom.size_node, format_compact_shares(row.size));
-                window.set_text_paint_only(dom.notional_node, format_compact_usdc(row.notional));
-
                 let is_whale = row.notional >= whale_threshold;
-                if is_whale != dom.whale_visible {
-                    dom.whale_visible = is_whale;
-                    let _ = window.set_layout_style(
-                        dom.whale_badge.root(),
-                        if is_whale {
-                            LayoutStyle::default().flex_shrink(0.0)
-                        } else {
-                            LayoutStyle::default().display_none()
-                        },
-                    );
+                let next_cache = TradeRowCache {
+                    timestamp_ms: row.timestamp_ms,
+                    side: row.side,
+                    price_bits: row.price.to_bits(),
+                    size_bits: row.size.to_bits(),
+                    notional_bits: row.notional.to_bits(),
+                    is_whale,
+                    odds_unit,
+                    locale_gen: self.locale_gen,
+                };
+                if dom.cache != Some(next_cache) {
+                    let prev = dom.cache;
+                    if prev.is_none_or(|c| c.timestamp_ms != next_cache.timestamp_ms) {
+                        window.set_text_paint_only(
+                            dom.time_node,
+                            Self::format_trade_time(row.timestamp_ms),
+                        );
+                    }
+                    if prev.is_none_or(|c| {
+                        c.side != next_cache.side || c.locale_gen != next_cache.locale_gen
+                    }) {
+                        let (side_col, side_lbl) = match row.side {
+                            TradeSide::Buy => (theme.palette.market_up, buy_label.as_str()),
+                            TradeSide::Sell => (theme.palette.market_down, sell_label.as_str()),
+                        };
+                        window.set_text_color(dom.side_node, side_col);
+                        window.set_text_paint_only(dom.side_node, side_lbl);
+                    }
+                    if prev.is_none_or(|c| {
+                        c.price_bits != next_cache.price_bits || c.odds_unit != next_cache.odds_unit
+                    }) {
+                        window
+                            .set_text_paint_only(dom.price_node, format_odds(row.price, odds_unit));
+                    }
+                    if prev.is_none_or(|c| c.size_bits != next_cache.size_bits) {
+                        window.set_text_paint_only(dom.size_node, format_compact_shares(row.size));
+                    }
+                    if prev.is_none_or(|c| c.notional_bits != next_cache.notional_bits) {
+                        window.set_text_paint_only(
+                            dom.notional_node,
+                            format_compact_usdc(row.notional),
+                        );
+                    }
+                    if is_whale != dom.whale_visible {
+                        dom.whale_visible = is_whale;
+                        let _ = window.set_layout_style(
+                            dom.whale_badge.root(),
+                            if is_whale {
+                                LayoutStyle::default().flex_shrink(0.0)
+                            } else {
+                                LayoutStyle::default().display_none()
+                            },
+                        );
+                    }
+                    dom.cache = Some(next_cache);
                 }
             } else if dom.visible {
                 dom.visible = false;
+                dom.cache = None;
                 let _ = window.set_layout_style(dom.root, LayoutStyle::default().display_none());
             }
         }
+        self.last_visible_count = active_count;
 
-        let slot_rect = window
-            .node_geometry(self.list_slot)
-            .map_or(LogicalRect::ZERO, |g| g.local_rect);
         let vp_len = slot_rect.size.height.0.max(TRADE_ROW_HEIGHT);
         let content_len = (total_filtered as f32) * TRADE_ROW_HEIGHT;
         let off_px = (self.scroll_offset as f32) * TRADE_ROW_HEIGHT;
-        self.scrollbar.sync(window, vp_len, content_len, off_px);
+        let sb_state = (vp_len, content_len, off_px);
+        if (self.last_sb_state.0 - sb_state.0).abs() > 0.25
+            || (self.last_sb_state.1 - sb_state.1).abs() > 0.25
+            || (self.last_sb_state.2 - sb_state.2).abs() > 0.25
+            || self.last_sb_state.0.is_nan()
+        {
+            self.last_sb_state = sb_state;
+            self.scrollbar.sync(window, vp_len, content_len, off_px);
+        }
     }
 
     pub fn refresh_locale(&mut self, window: &mut Window, lang: &LanguageState) {
+        self.locale_gen = self.locale_gen.wrapping_add(1);
+        self.last_buy_pct = None;
         window.set_text_paint_only(
             self.empty_node,
             lang.text("widget.prediction_market.trades_empty"),

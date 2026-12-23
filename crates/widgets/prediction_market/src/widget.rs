@@ -12,7 +12,7 @@ use audio::{
 };
 use data_core::{download::LocalTranslator, time::UnixMillis};
 use market_model::{
-    error::MarketError,
+    error::{MarketError, VenueLoadState},
     instrument::{InstrumentKind, InstrumentSelection},
     ports::MarketDataSource,
     prediction::{
@@ -48,9 +48,9 @@ use crate::{
         PredictionMarketTabConfig, SubPanelDock, SubPanelTab,
     },
     scene::{
-        BaseChartParams, HoverOverlayParams, SceneScratch, build_base_chart_scene,
-        build_depth_base_scene, build_depth_hover_scene, build_hover_overlay_scene,
-        compute_plot_rect,
+        BaseChartParams, CachedBaseChart, DepthBaseMeta, HoverOverlayParams, SceneScratch,
+        build_base_chart_scene_with_cache, build_depth_base_scene, build_depth_hover_scene,
+        build_hover_overlay_scene, compute_plot_rect,
     },
     service::{PredictionService, RpcOutput, StreamDelta},
     store::{
@@ -168,12 +168,18 @@ pub struct PredictionMarketBody {
     ruler_mode: bool,
     last_locale_code: SmolStr,
     last_base_meta: Option<BaseChartMeta>,
-    last_depth_base: Option<crate::scene::DepthBaseOutput>,
+    cached_base_chart: CachedBaseChart,
+    has_cached_base_chart: bool,
+    last_depth_meta: Option<DepthBaseMeta>,
     active_selection: Option<InstrumentSelection>,
     last_error: Option<MarketError>,
     book_error: Option<SmolStr>,
+    dirty_shell: bool,
+    dirty_toolbar: bool,
+    dirty_status: bool,
     dirty_base_chart: bool,
     dirty_legend: bool,
+    dirty_legend_highlight: bool,
     dirty_hover_overlay: bool,
     dirty_depth_base: bool,
     dirty_depth_hover: bool,
@@ -184,8 +190,11 @@ pub struct PredictionMarketBody {
     show_max_curves_notice: bool,
     dragging_pan_last_x: Option<f32>,
     dragging_x_axis_last_x: Option<f32>,
+    last_workspace_size: (f32, f32),
     last_chart_size: (f32, f32),
     last_depth_size: (f32, f32),
+    last_translator_supported: Option<bool>,
+    last_venue_state: Option<(VenueLoadState, bool)>,
     last_whale_cue_s: f64,
     tabs_dirty: bool,
 }
@@ -231,12 +240,18 @@ impl PredictionMarketBody {
             ruler_mode: false,
             last_locale_code: SmolStr::new(ctx.host.language.current().as_str()),
             last_base_meta: None,
-            last_depth_base: None,
+            cached_base_chart: CachedBaseChart::default(),
+            has_cached_base_chart: false,
+            last_depth_meta: None,
             active_selection: None,
             last_error: None,
             book_error: None,
+            dirty_shell: true,
+            dirty_toolbar: true,
+            dirty_status: true,
             dirty_base_chart: true,
             dirty_legend: true,
+            dirty_legend_highlight: false,
             dirty_hover_overlay: true,
             dirty_depth_base: true,
             dirty_depth_hover: true,
@@ -247,8 +262,11 @@ impl PredictionMarketBody {
             show_max_curves_notice: false,
             dragging_pan_last_x: None,
             dragging_x_axis_last_x: None,
+            last_workspace_size: (0.0, 0.0),
             last_chart_size: (0.0, 0.0),
             last_depth_size: (0.0, 0.0),
+            last_translator_supported: None,
+            last_venue_state: None,
             last_whale_cue_s: -1.0,
             tabs_dirty: false,
         }
@@ -520,23 +538,22 @@ impl PredictionMarketBody {
         }
     }
 
-    fn leg_labels(&self) -> Vec<(SmolStr, SmolStr, SmolStr)> {
-        let mut labels = Vec::new();
-        for row in &self.outcomes.rows {
-            labels.push((
-                row.market_id.clone(),
-                row.yes_leg_id.clone(),
-                row.label.clone(),
-            ));
-            if let Some(no_id) = &row.no_leg_id {
-                labels.push((
-                    row.market_id.clone(),
-                    no_id.clone(),
-                    SmolStr::from(format!("{} (No)", row.label)),
-                ));
-            }
-        }
-        labels
+    fn ingest_series_batch(
+        &mut self,
+        batch: &[market_model::prediction::PredictionSeries],
+    ) -> bool {
+        let outcomes = &self.outcomes;
+        self.series
+            .ingest_series_with_lookup(batch, |market_id, leg_id| {
+                let row = outcomes.get(market_id)?;
+                if row.yes_leg_id.as_str() == leg_id {
+                    Some(row.label.clone())
+                } else if row.no_leg_id.as_deref() == Some(leg_id) {
+                    Some(SmolStr::from(format!("{} (No)", row.label)))
+                } else {
+                    None
+                }
+            })
     }
 
     fn sync_surface_status(
@@ -634,6 +651,7 @@ impl PredictionMarketBody {
                             let legs = self.desired_chart_legs(&tab.config);
                             self.service.request_series(ev.clone(), legs, range);
                         }
+                        self.dirty_toolbar = true;
                         self.dirty_base_chart = true;
                         self.dirty_hover_overlay = true;
                     }
@@ -652,12 +670,15 @@ impl PredictionMarketBody {
                             tab.config.focused_leg_id = Some(row.yes_leg_id.clone());
                         }
                         cfg_dirty = true;
+                        let legs = self.desired_chart_legs(&tab.config);
+                        self.series.prune_unreferenced(&legs);
                         if let Some(ev) = event_ref.as_ref() {
-                            let legs = self.desired_chart_legs(&tab.config);
                             self.service.sync_visible_legs(ev, &legs, tab.config.range);
                         }
                         self.recompute_visible_curve_indices(&tab.config);
                         self.sync_streams_for_sub_panel(&tab.config, event_ref.as_ref());
+                        self.dirty_shell = true;
+                        self.dirty_toolbar = true;
                         self.dirty_base_chart = true;
                         self.dirty_legend = true;
                         self.dirty_hover_overlay = true;
@@ -690,6 +711,8 @@ impl PredictionMarketBody {
                         }
                         self.recompute_visible_curve_indices(&tab.config);
                         self.sync_streams_for_sub_panel(&tab.config, event_ref.as_ref());
+                        self.dirty_shell = true;
+                        self.dirty_toolbar = true;
                         self.dirty_base_chart = true;
                         self.dirty_legend = true;
                         self.dirty_hover_overlay = true;
@@ -702,6 +725,7 @@ impl PredictionMarketBody {
                         tab.config.scale_mode = mode;
                         self.viewport.user_y_range = None;
                         cfg_dirty = true;
+                        self.dirty_toolbar = true;
                         self.dirty_base_chart = true;
                         self.dirty_hover_overlay = true;
                     }
@@ -710,6 +734,7 @@ impl PredictionMarketBody {
                     if tab.config.odds_unit != unit {
                         tab.config.odds_unit = unit;
                         cfg_dirty = true;
+                        self.dirty_toolbar = true;
                         self.dirty_base_chart = true;
                         self.dirty_legend = true;
                         self.dirty_hover_overlay = true;
@@ -725,6 +750,7 @@ impl PredictionMarketBody {
                     if tab.config.curve_style != style {
                         tab.config.curve_style = style;
                         cfg_dirty = true;
+                        self.dirty_toolbar = true;
                         self.dirty_base_chart = true;
                     }
                 }
@@ -732,6 +758,7 @@ impl PredictionMarketBody {
                     if tab.config.show_area_fill != show {
                         tab.config.show_area_fill = show;
                         cfg_dirty = true;
+                        self.dirty_toolbar = true;
                         self.dirty_base_chart = true;
                     }
                 }
@@ -740,6 +767,7 @@ impl PredictionMarketBody {
                         tab.config.show_spread_guides = show;
                         cfg_dirty = true;
                         self.sync_streams_for_sub_panel(&tab.config, event_ref.as_ref());
+                        self.dirty_toolbar = true;
                         self.dirty_base_chart = true;
                     }
                 }
@@ -747,11 +775,13 @@ impl PredictionMarketBody {
                     if tab.config.show_midline_50 != show {
                         tab.config.show_midline_50 = show;
                         cfg_dirty = true;
+                        self.dirty_toolbar = true;
                         self.dirty_base_chart = true;
                     }
                 }
                 ViewAction::ToggleRulerMode => {
                     self.ruler_mode = !self.ruler_mode;
+                    self.dirty_toolbar = true;
                     if !self.ruler_mode && self.viewport.ruler_anchor.take().is_some() {
                         self.dirty_hover_overlay = true;
                     }
@@ -776,6 +806,8 @@ impl PredictionMarketBody {
                         let lang_code = SmolStr::new(ctx.host.language.current().as_str());
                         self.maybe_request_translation(lang_code.as_str());
                     }
+                    self.dirty_shell = true;
+                    self.dirty_toolbar = true;
                     self.dirty_info_bar = true;
                     self.dirty_outcomes = true;
                 }
@@ -785,6 +817,8 @@ impl PredictionMarketBody {
                         SubPanelDock::Right => SubPanelDock::Bottom,
                     };
                     cfg_dirty = true;
+                    self.dirty_shell = true;
+                    self.dirty_toolbar = true;
                     self.dirty_base_chart = true;
                     self.dirty_depth_base = true;
                 }
@@ -798,6 +832,8 @@ impl PredictionMarketBody {
                         self.book.spread = None;
                     }
                     self.sync_streams_for_sub_panel(&tab.config, event_ref.as_ref());
+                    self.dirty_shell = true;
+                    self.dirty_toolbar = true;
                     self.dirty_base_chart = true;
                     self.dirty_depth_base = true;
                 }
@@ -816,6 +852,7 @@ impl PredictionMarketBody {
                         tab.config.sub_panel_tab = target;
                         cfg_dirty = true;
                         self.sync_streams_for_sub_panel(&tab.config, event_ref.as_ref());
+                        self.dirty_shell = true;
                         match target {
                             SubPanelTab::Book => self.dirty_book = true,
                             SubPanelTab::Depth => self.dirty_depth_base = true,
@@ -838,6 +875,7 @@ impl PredictionMarketBody {
                             cfg_dirty = true;
                             self.clear_book_hover(ctx.ui.window, &ctx.ui.theme);
                             self.sync_streams_for_sub_panel(&tab.config, event_ref.as_ref());
+                            self.dirty_shell = true;
                             self.dirty_book = true;
                             self.dirty_depth_base = true;
                             self.dirty_trades = true;
@@ -857,6 +895,8 @@ impl PredictionMarketBody {
                         }
                         self.recompute_visible_curve_indices(&tab.config);
                         self.sync_streams_for_sub_panel(&tab.config, event_ref.as_ref());
+                        self.dirty_shell = true;
+                        self.dirty_toolbar = true;
                         self.dirty_base_chart = true;
                         self.dirty_legend = true;
                         self.dirty_hover_overlay = true;
@@ -911,6 +951,7 @@ impl PredictionMarketBody {
                         self.recompute_visible_curve_indices(&tab.config);
                         cfg_dirty = true;
                         self.sync_streams_for_sub_panel(&tab.config, event_ref.as_ref());
+                        self.dirty_shell = true;
                         self.dirty_base_chart = true;
                         self.dirty_legend = true;
                         self.dirty_hover_overlay = true;
@@ -946,6 +987,7 @@ impl PredictionMarketBody {
                         }
                         self.recompute_visible_curve_indices(&tab.config);
                         self.sync_streams_for_sub_panel(&tab.config, event_ref.as_ref());
+                        self.dirty_shell = true;
                         self.dirty_base_chart = true;
                         self.dirty_legend = true;
                         self.dirty_hover_overlay = true;
@@ -958,7 +1000,11 @@ impl PredictionMarketBody {
                     let next = slot_opt.and_then(|s| self.legend_curve_indices.get(s).copied());
                     if self.hovered_curve_idx != next {
                         self.hovered_curve_idx = next;
-                        self.dirty_base_chart = true;
+                        if self.has_cached_base_chart {
+                            self.dirty_legend_highlight = true;
+                        } else {
+                            self.dirty_base_chart = true;
+                        }
                     }
                 }
                 ViewAction::ChartPointerMove(pos) => {
@@ -970,9 +1016,17 @@ impl PredictionMarketBody {
                         self.viewport.pan_x_by_px(dx, plot.w);
                         self.dirty_base_chart = true;
                         self.dirty_legend = true;
+                        self.viewport.hover_pos = Some(pos);
+                        self.dirty_hover_overlay = true;
+                    } else {
+                        let moved = self.viewport.hover_pos.is_none_or(|prev| {
+                            (prev.x.0 - pos.x.0).abs() >= 0.5 || (prev.y.0 - pos.y.0).abs() >= 0.5
+                        });
+                        if moved {
+                            self.viewport.hover_pos = Some(pos);
+                            self.dirty_hover_overlay = true;
+                        }
                     }
-                    self.viewport.hover_pos = Some(pos);
-                    self.dirty_hover_overlay = true;
                 }
                 ViewAction::ChartPointerLeave => {
                     self.viewport.hover_pos = None;
@@ -1115,8 +1169,13 @@ impl PredictionMarketBody {
                     }
                 }
                 ViewAction::DepthPointerMove(pos) => {
-                    self.viewport.depth_hover_pos = Some(pos);
-                    self.dirty_depth_hover = true;
+                    let moved = self.viewport.depth_hover_pos.is_none_or(|prev| {
+                        (prev.x.0 - pos.x.0).abs() >= 0.5 || (prev.y.0 - pos.y.0).abs() >= 0.5
+                    });
+                    if moved {
+                        self.viewport.depth_hover_pos = Some(pos);
+                        self.dirty_depth_hover = true;
+                    }
                 }
                 ViewAction::DepthPointerLeave => {
                     self.viewport.depth_hover_pos = None;
@@ -1166,8 +1225,9 @@ impl PredictionMarketBody {
                         self.show_max_curves_notice = false;
                         cfg_dirty = true;
                     }
+                    let legs = self.desired_chart_legs(&tab.config);
+                    self.series.prune_unreferenced(&legs);
                     if let Some(ev) = event_ref.as_ref() {
-                        let legs = self.desired_chart_legs(&tab.config);
                         self.service.sync_visible_legs(ev, &legs, tab.config.range);
                     }
                     self.recompute_visible_curve_indices(&tab.config);
@@ -1188,6 +1248,7 @@ impl PredictionMarketBody {
                         cfg_dirty = true;
                         self.clear_book_hover(ctx.ui.window, &ctx.ui.theme);
                         self.sync_streams_for_sub_panel(&tab.config, event_ref.as_ref());
+                        self.dirty_shell = true;
                         self.dirty_outcomes = true;
                         self.dirty_book = true;
                         self.dirty_trades = true;
@@ -1212,6 +1273,8 @@ impl PredictionMarketBody {
                     }
                     self.recompute_visible_curve_indices(&tab.config);
                     self.sync_streams_for_sub_panel(&tab.config, event_ref.as_ref());
+                    self.dirty_shell = true;
+                    self.dirty_toolbar = true;
                     self.dirty_base_chart = true;
                     self.dirty_legend = true;
                     self.dirty_hover_overlay = true;
@@ -1230,6 +1293,8 @@ impl PredictionMarketBody {
                         cfg_dirty = true;
                         self.recompute_visible_curve_indices(&tab.config);
                         self.sync_streams_for_sub_panel(&tab.config, event_ref.as_ref());
+                        self.dirty_shell = true;
+                        self.dirty_toolbar = true;
                         self.dirty_base_chart = true;
                         self.dirty_legend = true;
                     }
@@ -1245,6 +1310,7 @@ impl PredictionMarketBody {
                     if (tab.config.sub_panel_ratio - next_ratio).abs() > 1e-3 {
                         tab.config.sub_panel_ratio = next_ratio;
                         cfg_dirty = true;
+                        self.dirty_shell = true;
                         self.dirty_base_chart = true;
                         self.dirty_depth_base = true;
                     }
@@ -1290,6 +1356,9 @@ impl PredictionMarketBody {
                     self.service
                         .request_series(ev_ref.clone(), legs, tab.config.range);
                     self.sync_streams_for_sub_panel(&tab.config, Some(&ev_ref));
+                    self.dirty_shell = true;
+                    self.dirty_toolbar = true;
+                    self.dirty_status = true;
                     self.dirty_info_bar = true;
                     self.dirty_outcomes = true;
                     self.dirty_base_chart = true;
@@ -1298,6 +1367,7 @@ impl PredictionMarketBody {
                 RpcOutput::Event(ev_ref, Err(err)) => {
                     if self.service.active_event.as_ref() == Some(&ev_ref) {
                         self.last_error = Some(err);
+                        self.dirty_status = true;
                     }
                 }
                 RpcOutput::Series(ev_ref, range, Ok(batch))
@@ -1307,8 +1377,7 @@ impl PredictionMarketBody {
                     {
                         continue;
                     }
-                    let labels = self.leg_labels();
-                    if self.series.ingest_series(&batch, &labels) {
+                    if self.ingest_series_batch(&batch) {
                         self.outcomes.sync_from_series(&self.series);
                         self.recompute_visible_curve_indices(&tab.config);
                         if let Some((x_min, x_max)) =
@@ -1325,6 +1394,7 @@ impl PredictionMarketBody {
                 }
                 RpcOutput::Series(_, _, Err(err)) | RpcOutput::ExtraLegs(_, _, Err(err)) => {
                     self.last_error = Some(err);
+                    self.dirty_status = true;
                 }
                 RpcOutput::Book(leg_ref, Ok(snapshot)) => {
                     if self.service.subscribed_book_leg.as_ref() == Some(&leg_ref) {
@@ -1388,11 +1458,14 @@ impl PredictionMarketBody {
                                         }
                                     }
                                 }
+                                self.dirty_shell = true;
+                                self.dirty_toolbar = true;
                                 self.dirty_info_bar = true;
                                 self.dirty_outcomes = true;
                             }
                             Err(err) => {
                                 self.translation.error = Some(err);
+                                self.dirty_toolbar = true;
                             }
                         }
                     }
@@ -1412,8 +1485,7 @@ impl PredictionMarketBody {
         for delta in self.service.drain_streams().into_iter().chain(injected) {
             match delta {
                 StreamDelta::Series(batch) => {
-                    let labels = self.leg_labels();
-                    if self.series.ingest_series(&batch, &labels) {
+                    if self.ingest_series_batch(&batch) {
                         any_series = true;
                     }
                 }
@@ -1512,63 +1584,80 @@ impl PredictionMarketBody {
         ctx: &mut WidgetContext<'_>,
     ) {
         let now_s = ctx.ui.window.clock_s();
-        let now_ms = UnixMillis::now().as_i64();
-
-        let hide_outcomes_tab = self.is_outcomes_tab_hidden(&tab.config);
-        if hide_outcomes_tab && tab.config.sub_panel_tab == SubPanelTab::Outcomes {
-            tab.config.sub_panel_tab = SubPanelTab::Book;
-            self.dirty_book = true;
+        let (ws_w, ws_h) = self.shell.workspace_size(ctx.ui.window);
+        if (ws_w - self.last_workspace_size.0).abs() > 0.5
+            || (ws_h - self.last_workspace_size.1).abs() > 0.5
+        {
+            self.last_workspace_size = (ws_w, ws_h);
+            self.dirty_shell = true;
+            self.dirty_toolbar = true;
+            self.dirty_info_bar = true;
         }
-        let focused_row = self.focused_outcome_row(&tab.config);
-        let bound_market_label = focused_row
-            .map(|r| {
-                if tab.config.ai_translated
-                    && let Some(tr) = self.translation.outcomes.get(&r.market_id)
-                {
-                    SmolStr::new(tr)
-                } else {
-                    r.label.clone()
-                }
-            })
-            .unwrap_or_default();
-        let has_no_leg = focused_row.is_some_and(|r| r.no_leg.is_some());
-        let focused_is_yes = self.focused_is_yes(&tab.config);
 
-        let _eff_dock = self.shell.sync_layout(
-            ctx.ui.window,
-            ShellSyncParams {
-                theme: &ctx.ui.theme,
-                preferred_dock: tab.config.sub_panel_dock,
-                sub_open: tab.config.sub_panel_open,
-                sub_tab: tab.config.sub_panel_tab,
-                ratio: tab.config.sub_panel_ratio,
-                hide_outcomes_tab,
-                bound_market_label: bound_market_label.as_str(),
-                has_no_leg,
-                focused_is_yes,
-            },
-        );
-
-        let (ws_w, _) = self.shell.workspace_size(ctx.ui.window);
-        let groups = self.outcomes.groups();
         let translator_supported = self
             .service
             .translator()
             .is_some_and(|t| t.is_build_supported() && t.is_model_loaded());
-        self.shell.toolbar.sync(
-            ctx.ui.window,
-            ToolbarSyncParams {
-                theme: &ctx.ui.theme,
-                lang: &ctx.host.language,
-                cfg: &tab.config,
-                groups: &groups,
-                is_binary_market: self.is_binary_event(),
-                translating: self.translation.in_flight,
-                translator_supported,
-                ruler_active: self.ruler_mode,
-                available_width: ws_w,
-            },
-        );
+        if self.last_translator_supported != Some(translator_supported) {
+            self.last_translator_supported = Some(translator_supported);
+            self.dirty_toolbar = true;
+        }
+
+        if self.dirty_shell {
+            self.dirty_shell = false;
+            let hide_outcomes_tab = self.is_outcomes_tab_hidden(&tab.config);
+            if hide_outcomes_tab && tab.config.sub_panel_tab == SubPanelTab::Outcomes {
+                tab.config.sub_panel_tab = SubPanelTab::Book;
+                self.dirty_book = true;
+            }
+            let focused_row = self.focused_outcome_row(&tab.config);
+            let bound_market_label = focused_row
+                .map(|r| {
+                    if tab.config.ai_translated
+                        && let Some(tr) = self.translation.outcomes.get(&r.market_id)
+                    {
+                        SmolStr::new(tr)
+                    } else {
+                        r.label.clone()
+                    }
+                })
+                .unwrap_or_default();
+            let has_no_leg = focused_row.is_some_and(|r| r.no_leg.is_some());
+            let focused_is_yes = self.focused_is_yes(&tab.config);
+
+            let _eff_dock = self.shell.sync_layout(
+                ctx.ui.window,
+                ShellSyncParams {
+                    theme: &ctx.ui.theme,
+                    preferred_dock: tab.config.sub_panel_dock,
+                    sub_open: tab.config.sub_panel_open,
+                    sub_tab: tab.config.sub_panel_tab,
+                    ratio: tab.config.sub_panel_ratio,
+                    hide_outcomes_tab,
+                    bound_market_label: bound_market_label.as_str(),
+                    has_no_leg,
+                    focused_is_yes,
+                },
+            );
+        }
+
+        if self.dirty_toolbar {
+            self.dirty_toolbar = false;
+            self.shell.toolbar.sync(
+                ctx.ui.window,
+                ToolbarSyncParams {
+                    theme: &ctx.ui.theme,
+                    lang: &ctx.host.language,
+                    cfg: &tab.config,
+                    groups: self.outcomes.groups_slice(),
+                    is_binary_market: self.is_binary_event(),
+                    translating: self.translation.in_flight,
+                    translator_supported,
+                    ruler_active: self.ruler_mode,
+                    available_width: ws_w,
+                },
+            );
+        }
 
         let (chart_w, chart_h) = self.shell.chart.chart_bounds(ctx.ui.window);
         if (chart_w - self.last_chart_size.0).abs() > 0.5
@@ -1582,6 +1671,7 @@ impl PredictionMarketBody {
 
         if self.dirty_info_bar {
             self.dirty_info_bar = false;
+            let now_ms = UnixMillis::now().as_i64();
             let mut_excl = self
                 .event
                 .as_ref()
@@ -1605,9 +1695,10 @@ impl PredictionMarketBody {
 
         if self.dirty_base_chart {
             self.dirty_base_chart = false;
+            self.dirty_legend_highlight = false;
             self.recompute_visible_curve_indices(&tab.config);
             let single_leg = self.visible_curve_indices.len() == 1;
-            let base = build_base_chart_scene(
+            let base = build_base_chart_scene_with_cache(
                 &self.series,
                 &self.viewport,
                 BaseChartParams {
@@ -1634,7 +1725,9 @@ impl PredictionMarketBody {
                     hovered_curve_idx: self.hovered_curve_idx,
                 },
                 &mut self.scratch,
+                &mut self.cached_base_chart,
             );
+            self.has_cached_base_chart = true;
             bump_telemetry(|t| t.base_chart_builds += 1);
             if self.dirty_legend {
                 self.dirty_legend = false;
@@ -1673,6 +1766,16 @@ impl PredictionMarketBody {
                 self.viewport.is_away_from_latest(),
             );
             self.dirty_hover_overlay = true;
+        } else if self.dirty_legend_highlight {
+            self.dirty_legend_highlight = false;
+            if self.has_cached_base_chart {
+                let content = self
+                    .cached_base_chart
+                    .compose_content(self.hovered_curve_idx);
+                self.shell
+                    .chart
+                    .set_base_chart_content(ctx.ui.window, content);
+            }
         }
 
         if self.dirty_hover_overlay {
@@ -1740,21 +1843,22 @@ impl PredictionMarketBody {
                             &mut self.scratch,
                         );
                         bump_telemetry(|t| t.depth_base_builds += 1);
+                        let depth_meta = depth_base.meta();
                         self.shell.depth.sync_base(
                             ctx.ui.window,
                             &ctx.ui.theme,
-                            &depth_base,
+                            depth_base,
                             tab.config.depth_y_unit,
                         );
-                        self.last_depth_base = Some(depth_base);
+                        self.last_depth_meta = Some(depth_meta);
                         self.dirty_depth_hover = true;
                     }
                     if self.dirty_depth_hover {
                         self.dirty_depth_hover = false;
-                        if let Some(depth_base) = self.last_depth_base.as_ref() {
+                        if let Some(depth_meta) = self.last_depth_meta {
                             let hover = build_depth_hover_scene(
                                 &self.book,
-                                depth_base,
+                                depth_meta,
                                 self.viewport.depth_hover_pos,
                                 &ctx.ui.theme,
                                 tab.config.odds_unit,
@@ -1867,10 +1971,12 @@ impl InstrumentTabBehavior for PredictionMarketBody {
         self.solo_backup_pins = None;
         self.ruler_mode = false;
         self.last_base_meta = None;
-        self.last_depth_base = None;
+        self.has_cached_base_chart = false;
+        self.last_depth_meta = None;
         self.last_error = None;
         self.book_error = None;
         self.show_max_curves_notice = false;
+        self.last_venue_state = None;
 
         if let Some(warm) = tab.warm.take() {
             self.event = warm.event;
@@ -1900,8 +2006,12 @@ impl InstrumentTabBehavior for PredictionMarketBody {
             }
         }
 
+        self.dirty_shell = true;
+        self.dirty_toolbar = true;
+        self.dirty_status = false;
         self.dirty_base_chart = true;
         self.dirty_legend = true;
+        self.dirty_legend_highlight = false;
         self.dirty_hover_overlay = true;
         self.dirty_depth_base = true;
         self.dirty_depth_hover = true;
@@ -1943,7 +2053,77 @@ impl InstrumentTabBehavior for PredictionMarketBody {
     ) {
         self.handle_actions(active_tab, ctx);
         self.drain_async(active_tab, ctx);
-        self.sync_surface_status(active_tab, ctx);
+
+        if self.event.is_none()
+            && let Some(sel) = active_tab.selection.as_ref()
+        {
+            let venue = sel.listing.route.venue;
+            let vs = (
+                ctx.host.venue_states.venue_state(venue),
+                ctx.host.venue_states.needs_credentials(venue),
+            );
+            if self.last_venue_state.as_ref() != Some(&vs) {
+                self.last_venue_state = Some(vs);
+                self.dirty_status = true;
+            }
+        }
+        if self.dirty_status {
+            self.dirty_status = false;
+            self.sync_surface_status(active_tab, ctx);
+        }
+
+        let (ws_w, ws_h) = self.shell.workspace_size(ctx.ui.window);
+        if (ws_w - self.last_workspace_size.0).abs() > 0.5
+            || (ws_h - self.last_workspace_size.1).abs() > 0.5
+        {
+            self.dirty_shell = true;
+            self.dirty_toolbar = true;
+            self.dirty_info_bar = true;
+        }
+        let (chart_w, chart_h) = self.shell.chart.chart_bounds(ctx.ui.window);
+        if (chart_w - self.last_chart_size.0).abs() > 0.5
+            || (chart_h - self.last_chart_size.1).abs() > 0.5
+        {
+            self.dirty_base_chart = true;
+            self.dirty_hover_overlay = true;
+            self.dirty_info_bar = true;
+        }
+        let translator_supported = self
+            .service
+            .translator()
+            .is_some_and(|t| t.is_build_supported() && t.is_model_loaded());
+        if self.last_translator_supported != Some(translator_supported) {
+            self.dirty_toolbar = true;
+        }
+        if active_tab.config.sub_panel_open && active_tab.config.sub_panel_tab == SubPanelTab::Depth
+        {
+            let (dw, dh) = self.shell.depth.plot_bounds(ctx.ui.window);
+            if (dw - self.last_depth_size.0).abs() > 0.5
+                || (dh - self.last_depth_size.1).abs() > 0.5
+            {
+                self.dirty_depth_base = true;
+                self.dirty_depth_hover = true;
+            }
+        }
+
+        let sub_dirty = active_tab.config.sub_panel_open
+            && match active_tab.config.sub_panel_tab {
+                SubPanelTab::Book => self.dirty_book,
+                SubPanelTab::Depth => self.dirty_depth_base || self.dirty_depth_hover,
+                SubPanelTab::Trades => self.dirty_trades,
+                SubPanelTab::Outcomes => self.dirty_outcomes,
+            };
+        if !(self.dirty_shell
+            || self.dirty_toolbar
+            || self.dirty_info_bar
+            || self.dirty_base_chart
+            || self.dirty_legend
+            || self.dirty_legend_highlight
+            || self.dirty_hover_overlay
+            || sub_dirty)
+        {
+            return;
+        }
         self.render_frame(active_tab, ctx);
     }
 
@@ -1966,8 +2146,12 @@ impl InstrumentTabBehavior for PredictionMarketBody {
         }
         self.shell
             .refresh_locale(ctx.ui.window, &ctx.ui.theme, &ctx.host.language);
+        self.dirty_shell = true;
+        self.dirty_toolbar = true;
+        self.dirty_status = true;
         self.dirty_base_chart = true;
         self.dirty_legend = true;
+        self.dirty_legend_highlight = false;
         self.dirty_hover_overlay = true;
         self.dirty_depth_base = true;
         self.dirty_depth_hover = true;

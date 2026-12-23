@@ -33,16 +33,15 @@ use crate::{
         format_countdown, spot_readable_venues, spot_routes_of, unix_millis_now,
     },
     render::{
-        BodyHandles, BodySyncState, HeatmapHoverCard, ToolbarHandles, ToolbarSyncState, UiAction,
-        UiActionQueue, clear_children_and_layout_cache, mount_body, mount_toolbar,
-        refresh_body_theme_or_locale, sync_body, sync_toolbar, update_countdown_text,
-        update_hover_in_place,
+        BodyHandles, BodySyncState, HeatmapHoverCard, POINTER_MOVE_EPSILON_PX, ToolbarHandles,
+        ToolbarSyncState, UiAction, UiActionQueue, clear_children_and_layout_cache, mount_body,
+        mount_toolbar, refresh_body_theme_or_locale, sync_body, sync_toolbar,
+        update_countdown_text, update_hover_in_place,
     },
     service::{VolumeHeatmapEvent, VolumeHeatmapService},
 };
 
 const GEOMETRY_EPSILON_PX: f32 = 0.5;
-const POINTER_MOVE_EPSILON_PX: f32 = 1.0;
 
 pub struct VolumeHeatmapWidget {
     body_slot: NodeId,
@@ -61,6 +60,7 @@ pub struct VolumeHeatmapWidget {
     venue_cache: AHashMap<VenueId, Arc<VenueSpotSnapshot>>,
     poll_started: bool,
     tiles: Arc<[HeatmapTile]>,
+    tiles_version: u64,
     has_loaded_snapshot: bool,
     is_loading: bool,
     awaiting_market: bool,
@@ -107,6 +107,8 @@ impl VolumeHeatmapWidget {
     fn clear_hover_state(&mut self, ctx: &mut WidgetContext<'_>) {
         self.hovered = None;
         self.pointer_world = None;
+        self.body_handles.hovered_tile_cell.set(None);
+        self.body_handles.last_pointer_pos_cell.set(None);
         self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
         self.body_handles.treemap_pool.set_hovered(
             ctx.ui.window,
@@ -131,6 +133,7 @@ impl VolumeHeatmapWidget {
         self.next_refresh_at_ms = None;
         self.countdown_text = None;
         self.tiles = Arc::from([]);
+        self.tiles_version = self.tiles_version.wrapping_add(1).max(1);
         self.has_loaded_snapshot = false;
         self.clear_hover_state(ctx);
         self.toolbar_dirty = true;
@@ -151,6 +154,7 @@ impl VolumeHeatmapWidget {
         self.next_refresh_at_ms = None;
         self.countdown_text = None;
         self.tiles = Arc::from([]);
+        self.tiles_version = self.tiles_version.wrapping_add(1).max(1);
         self.has_loaded_snapshot = false;
         self.clear_hover_state(ctx);
         self.toolbar_dirty = true;
@@ -361,6 +365,9 @@ impl VolumeHeatmapWidget {
                         self.tiles.as_ref() != tiles.as_ref() || !self.has_loaded_snapshot;
                     let had_error = self.last_error.is_some();
                     self.tiles = tiles;
+                    if tiles_changed {
+                        self.tiles_version = self.tiles_version.wrapping_add(1).max(1);
+                    }
                     self.venue_cache = venue_cache;
                     self.has_loaded_snapshot = true;
                     self.is_loading = false;
@@ -520,6 +527,7 @@ impl VolumeHeatmapWidget {
     fn flush_body(&mut self, ctx: &mut WidgetContext<'_>) {
         let state = BodySyncState {
             tiles: &self.tiles,
+            tiles_version: self.tiles_version,
             awaiting_market: self.awaiting_market,
             selected_empty: self.config.venues.is_empty(),
             has_loaded_snapshot: self.has_loaded_snapshot,
@@ -673,6 +681,7 @@ impl Widget for VolumeHeatmapWidget {
             venue_cache: warm_cache,
             poll_started: false,
             tiles: warm_tiles,
+            tiles_version: 1,
             has_loaded_snapshot: has_warm,
             is_loading: false,
             awaiting_market: false,
@@ -821,6 +830,8 @@ impl Widget for VolumeHeatmapWidget {
             }) {
                 self.hovered = None;
                 self.pointer_world = None;
+                self.body_handles.hovered_tile_cell.set(None);
+                self.body_handles.last_pointer_pos_cell.set(None);
                 self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
                 self.body_handles.treemap_pool.set_hovered(
                     ctx.ui.window,

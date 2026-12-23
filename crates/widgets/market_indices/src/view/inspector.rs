@@ -4,6 +4,7 @@ use std::{
 };
 
 use i18n::{locale::Locale, translate::Translate};
+use kytrix_model::domains::MarketIndexAssetClass;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
@@ -1012,7 +1013,9 @@ impl InspectorBodyDom {
             .rebuild_if_needed(intraday, quote, ac, dec, offset, plot_w, plot_h, theme);
         if rebuilt {
             bump_inspector_base_rebuild();
-            window.set_chart(self.base_chart_node, self.chart_geom.base_content.clone());
+            if let Some(content) = self.chart_geom.take_base_content() {
+                window.set_chart(self.base_chart_node, content);
+            }
             self.sync_axes(window, theme);
             self.last_rendered_idx = None;
         }
@@ -1063,7 +1066,7 @@ impl InspectorBodyDom {
             window.set_text_color(self.no_intraday_label, p.text_muted);
         }
 
-        self.sync_crosshair(window, theme, dir);
+        self.sync_crosshair(window, theme, dir, ac, dec, offset);
     }
 
     fn sync_countdown_paint_only(
@@ -1135,6 +1138,9 @@ impl InspectorBodyDom {
         window: &mut Window,
         theme: &Theme,
         direction: MarketIndexDirection,
+        asset_class: MarketIndexAssetClass,
+        price_decimals: u8,
+        offset: UtcOffset,
     ) {
         let target = *self.hovered_target.borrow();
         let resolved_idx = target.and_then(|t| {
@@ -1161,7 +1167,7 @@ impl InspectorBodyDom {
             self.clear_crosshair(window);
             return;
         };
-        let Some(pt) = self.chart_geom.points.get(idx).cloned() else {
+        let Some(pt) = self.chart_geom.points.get(idx).copied() else {
             self.clear_crosshair(window);
             return;
         };
@@ -1171,17 +1177,19 @@ impl InspectorBodyDom {
         window.set_chart(self.overlay_chart_node, overlay);
 
         let col = direction_color(direction, theme.palette.chart_series[0], theme);
+        let time_label = format_clock_hhmmss(pt.timestamp, offset);
+        let price_label = format_price(pt.price, asset_class, price_decimals);
         set_text_if_changed(
             window,
             self.tooltip_title,
             &mut self.last_tooltip_title,
-            pt.time_label,
+            time_label,
         );
         set_text_if_changed(
             window,
             self.tooltip_value,
             &mut self.last_tooltip_value,
-            pt.price_label,
+            price_label,
         );
         if self.last_tooltip_color != col {
             self.last_tooltip_color = col;

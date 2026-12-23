@@ -1,6 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::Arc,
 };
 
 use smol_str::SmolStr;
@@ -37,6 +38,7 @@ use crate::{
 };
 
 pub const BOOK_ROW_POOL: usize = 48;
+const INITIAL_BOOK_ROW_POOL: usize = 24;
 const BOOK_ROW_HEIGHT: f32 = 22.0;
 
 #[derive(Clone, Copy)]
@@ -88,10 +90,14 @@ struct BookRowDom {
 
 struct SidePoolDom {
     slot: NodeId,
+    rows_layer: NodeId,
     rows: Vec<BookRowDom>,
+    actions: Rc<RefCell<Vec<ViewAction>>>,
     scrollbar: OverlayScrollbarHandle,
     scroll_offset: usize,
     last_visible_count: usize,
+    last_highlighted_count: usize,
+    last_sb_state: (f32, f32, f32),
     is_bid: bool,
 }
 
@@ -116,6 +122,10 @@ pub struct BookView {
     last_mode: BookDisplayMode,
     last_grouping: u16,
     last_hovered_row: Option<(bool, usize)>,
+    last_hover_book_rev: u64,
+    last_hover_odds_unit: Option<OddsDisplayUnit>,
+    last_hover_scroll: usize,
+    last_hover_price: Option<f64>,
     last_error_visible: bool,
     last_error_text: SmolStr,
     last_empty_visible: bool,
@@ -379,6 +389,10 @@ impl BookView {
             last_mode: BookDisplayMode::All,
             last_grouping: 10,
             last_hovered_row: None,
+            last_hover_book_rev: u64::MAX,
+            last_hover_odds_unit: None,
+            last_hover_scroll: usize::MAX,
+            last_hover_price: None,
             last_error_visible: false,
             last_error_text: SmolStr::new_static(""),
             last_empty_visible: false,
@@ -401,7 +415,6 @@ impl BookView {
         is_bid: bool,
         actions: Rc<RefCell<Vec<ViewAction>>>,
     ) -> SidePoolDom {
-        let p = ctx.theme.palette;
         let slot = ctx.mount_box(
             parent,
             LayoutStyle::default()
@@ -423,13 +436,55 @@ impl BookView {
             VisualStyle::default(),
         );
 
-        let bar_color = if is_bid { p.market_up } else { p.market_down };
-        let price_color = if is_bid { p.market_up } else { p.market_down };
+        let act_scroll = Rc::clone(&actions);
+        let scrollbar = OverlayScrollbar::vertical().mount(ctx, slot, move |next_off| {
+            let idx = (next_off / BOOK_ROW_HEIGHT).round().max(0.0) as usize;
+            let action = if is_bid {
+                ViewAction::BookScrollBids(idx)
+            } else {
+                ViewAction::BookScrollAsks(idx)
+            };
+            act_scroll.borrow_mut().push(action);
+        });
 
-        let mut rows = Vec::with_capacity(BOOK_ROW_POOL);
-        for row_idx in 0..BOOK_ROW_POOL {
+        SidePoolDom {
+            slot,
+            rows_layer,
+            rows: Vec::new(),
+            actions,
+            scrollbar,
+            scroll_offset: 0,
+            last_visible_count: 0,
+            last_highlighted_count: 0,
+            last_sb_state: (f32::NAN, f32::NAN, f32::NAN),
+            is_bid,
+        }
+    }
+
+    fn ensure_row_capacity(
+        window: &mut Window,
+        theme: &Theme,
+        pool: &mut SidePoolDom,
+        needed: usize,
+    ) {
+        let target = needed.clamp(INITIAL_BOOK_ROW_POOL, BOOK_ROW_POOL);
+        if pool.rows.len() >= target {
+            return;
+        }
+        let mut ctx = UiContext::new(window, Arc::new(theme.clone()));
+        let p = ctx.theme.palette;
+        let bar_color = if pool.is_bid {
+            p.market_up
+        } else {
+            p.market_down
+        };
+        let price_color = bar_color;
+        let is_bid = pool.is_bid;
+
+        while pool.rows.len() < target {
+            let row_idx = pool.rows.len();
             let row = ctx.mount_box(
-                rows_layer,
+                pool.rows_layer,
                 LayoutStyle::default().display_none(),
                 VisualStyle::default(),
             );
@@ -476,10 +531,10 @@ impl BookView {
             );
             ctx.window.set_pointer_transparent(total_node, true);
 
-            let act = Rc::clone(&actions);
+            let act = Rc::clone(&pool.actions);
             ctx.window
                 .on_event(row, EventPhase::Target, move |ev, _win| match ev.event {
-                    RoutedEvent::PointerEnter { .. } | RoutedEvent::PointerMove { .. } => {
+                    RoutedEvent::PointerEnter { .. } => {
                         act.borrow_mut()
                             .push(ViewAction::BookRowHover(Some((is_bid, row_idx))));
                         Propagation::Continue
@@ -499,7 +554,7 @@ impl BookView {
                     _ => Propagation::Continue,
                 });
 
-            rows.push(BookRowDom {
+            pool.rows.push(BookRowDom {
                 root: row,
                 bar,
                 price_node,
@@ -514,26 +569,6 @@ impl BookView {
                 last_price_color: Some(price_color),
             });
         }
-
-        let act_scroll = Rc::clone(&actions);
-        let scrollbar = OverlayScrollbar::vertical().mount(ctx, slot, move |next_off| {
-            let idx = (next_off / BOOK_ROW_HEIGHT).round().max(0.0) as usize;
-            let action = if is_bid {
-                ViewAction::BookScrollBids(idx)
-            } else {
-                ViewAction::BookScrollAsks(idx)
-            };
-            act_scroll.borrow_mut().push(action);
-        });
-
-        SidePoolDom {
-            slot,
-            rows,
-            scrollbar,
-            scroll_offset: 0,
-            last_visible_count: 0,
-            is_bid,
-        }
     }
 
     pub fn set_scroll(&mut self, is_bid: bool, offset: usize) {
@@ -546,6 +581,7 @@ impl BookView {
 
     pub fn hide_hover_card(&mut self, window: &mut Window, theme: &Theme) {
         self.last_hovered_row = None;
+        self.last_hover_price = None;
         self.hover_card.hide(window, theme);
         Self::sync_sweep_highlight(window, theme, &mut self.bids_pool, None);
         Self::sync_sweep_highlight(window, theme, &mut self.asks_pool, None);
@@ -557,9 +593,17 @@ impl BookView {
         pool: &mut SidePoolDom,
         hovered_data_idx: Option<usize>,
     ) {
+        let limit = pool
+            .last_visible_count
+            .max(pool.last_highlighted_count)
+            .min(pool.rows.len());
         let start = pool.scroll_offset;
-        for (i, dom) in pool.rows.iter_mut().enumerate() {
+        let mut max_hl = 0usize;
+        for (i, dom) in pool.rows[..limit].iter_mut().enumerate() {
             let hl = dom.visible && hovered_data_idx.is_some_and(|h| start + i <= h);
+            if hl {
+                max_hl = i + 1;
+            }
             if hl != dom.highlighted {
                 dom.highlighted = hl;
                 let style = if hl {
@@ -570,6 +614,7 @@ impl BookView {
                 let _ = window.set_visual_style(dom.root, style);
             }
         }
+        pool.last_highlighted_count = max_hl;
     }
 
     pub fn sync(&mut self, window: &mut Window, params: BookSyncParams<'_>) {
@@ -747,6 +792,7 @@ impl BookView {
         } else {
             16.min(BOOK_ROW_POOL)
         };
+        Self::ensure_row_capacity(window, theme, pool, visible_cap);
         let max_off = rows.len().saturating_sub(visible_cap.max(1));
         if pool.scroll_offset > max_off {
             pool.scroll_offset = max_off;
@@ -907,7 +953,15 @@ impl BookView {
         let vp_len = slot_rect.size.height.0.max(BOOK_ROW_HEIGHT);
         let content_len = (rows.len() as f32) * BOOK_ROW_HEIGHT;
         let off_px = (pool.scroll_offset as f32) * BOOK_ROW_HEIGHT;
-        pool.scrollbar.sync(window, vp_len, content_len, off_px);
+        let sb_state = (vp_len, content_len, off_px);
+        if (pool.last_sb_state.0 - sb_state.0).abs() > 0.25
+            || (pool.last_sb_state.1 - sb_state.1).abs() > 0.25
+            || (pool.last_sb_state.2 - sb_state.2).abs() > 0.25
+            || pool.last_sb_state.0.is_nan()
+        {
+            pool.last_sb_state = sb_state;
+            pool.scrollbar.sync(window, vp_len, content_len, off_px);
+        }
     }
 
     pub fn update_hover_card(
@@ -919,7 +973,28 @@ impl BookView {
         hovered: Option<(bool, usize)>,
         odds_unit: OddsDisplayUnit,
     ) -> Option<f64> {
+        let cur_scroll = hovered.map_or(0, |(is_bid, _)| {
+            if is_bid {
+                self.bids_pool.scroll_offset
+            } else {
+                self.asks_pool.scroll_offset
+            }
+        });
+        if self.last_hovered_row == hovered
+            && (hovered.is_none()
+                || (self.last_hover_book_rev == book.revision
+                    && self.last_hover_odds_unit == Some(odds_unit)
+                    && self.last_hover_scroll == cur_scroll
+                    && self.hover_card.is_visible()))
+        {
+            return self.last_hover_price;
+        }
+
         self.last_hovered_row = hovered;
+        self.last_hover_book_rev = book.revision;
+        self.last_hover_odds_unit = Some(odds_unit);
+        self.last_hover_scroll = cur_scroll;
+
         let hovered_bid_idx =
             hovered.and_then(|(b, idx)| b.then_some(self.bids_pool.scroll_offset + idx));
         let hovered_ask_idx =
@@ -927,6 +1002,7 @@ impl BookView {
         Self::sync_sweep_highlight(window, theme, &mut self.bids_pool, hovered_bid_idx);
         Self::sync_sweep_highlight(window, theme, &mut self.asks_pool, hovered_ask_idx);
         let Some((is_bid, pool_idx)) = hovered else {
+            self.last_hover_price = None;
             self.hover_card.hide(window, theme);
             return None;
         };
@@ -935,9 +1011,15 @@ impl BookView {
         } else {
             &self.asks_pool
         };
+        let Some(row_dom) = pool.rows.get(pool_idx) else {
+            self.last_hover_price = None;
+            self.hover_card.hide(window, theme);
+            return None;
+        };
         let data_idx = pool.scroll_offset + pool_idx;
         let rows = if is_bid { &book.bids } else { &book.asks };
         let Some(row) = rows.get(data_idx) else {
+            self.last_hover_price = None;
             self.hover_card.hide(window, theme);
             return None;
         };
@@ -948,7 +1030,7 @@ impl BookView {
             &book.ask_levels_f64
         };
         let vwap_res = compute_vwap_slippage(levels, row.total);
-        let anchor = pool.rows[pool_idx].root;
+        let anchor = row_dom.root;
         window.set_text_paint_only(
             self.hc_title,
             SmolStr::from(format!(
@@ -991,6 +1073,7 @@ impl BookView {
             );
         }
         self.hover_card.show_anchored(window, anchor, theme);
+        self.last_hover_price = Some(row.price);
         Some(row.price)
     }
 

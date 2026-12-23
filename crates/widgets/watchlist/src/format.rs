@@ -36,7 +36,13 @@ pub enum PriceDirection {
     Flat,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+pub const FORMAT_COL_PRICE_PCT: u8 = 1 << 0;
+pub const FORMAT_COL_CHANGE: u8 = 1 << 1;
+pub const FORMAT_COL_VOLUME: u8 = 1 << 2;
+pub const FORMAT_COL_NOTIONAL: u8 = 1 << 3;
+pub const FORMAT_COL_HOVER_DETAILS: u8 = 1 << 4;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FormattedSpanText {
     pub text: SmolStr,
     pub dim_start: Option<usize>,
@@ -69,6 +75,19 @@ fn find_trailing_zero_start(text: &str) -> Option<usize> {
     let frac = &text[dot + 1..];
     let trimmed = frac.trim_end_matches('0').len();
     (trimmed < frac.len()).then_some(dot + 1 + trimmed)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NumericTickerMetrics {
+    pub direction: PriceDirection,
+    pub price_decimals: usize,
+    pub change_decimals: usize,
+    pub last_f64: f64,
+    pub change_f64: f64,
+    pub change_pct_f64: Option<f64>,
+    pub volume_f64: f64,
+    pub notional_f64: Option<f64>,
+    pub range_ratio: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -162,17 +181,10 @@ fn effective_scale(value: Decimal, min_decimals: usize) -> usize {
     trimmed_scale_at_least(value, min_decimals)
 }
 
-pub fn format_ticker_metrics(
-    ticker: &Ticker,
-    price_tick: Option<Decimal>,
-) -> FormattedTickerMetrics {
-    format_ticker_metrics_with_decimals(ticker, tick_decimals_from_opt(price_tick))
-}
-
-pub fn format_ticker_metrics_with_decimals(
+pub fn compute_numeric_ticker_metrics(
     ticker: &Ticker,
     tick_decimals: usize,
-) -> FormattedTickerMetrics {
+) -> NumericTickerMetrics {
     let open = ticker.open;
     let last = ticker.last;
     let price_decimals = effective_scale(last, tick_decimals).clamp(0, 8);
@@ -194,35 +206,21 @@ pub fn format_ticker_metrics_with_decimals(
         Ordering::Equal => (PriceDirection::Flat, 0.0, tick_decimals.clamp(0, 8)),
     };
 
-    let price =
-        FormattedSpanText::numeric_with_trailing_zero_dim(format_price(last_f64, price_decimals));
-    let change = FormattedSpanText::numeric_with_trailing_zero_dim(format_signed_delta(
-        delta_f64,
-        change_decimals,
-    ));
-    let (change_percent, change_pct_f64) = if open.is_zero() {
-        (SmolStr::new_static("--"), None)
+    let change_pct_f64 = if open.is_zero() {
+        None
     } else {
-        let pct = (delta_f64 / open_f64) * 100.0;
-        (format_percent(pct, 2, true), Some(pct))
+        Some((delta_f64 / open_f64) * 100.0)
     };
 
     let volume_f64 = decimal_to_f64(ticker.volume);
-    let volume = format_quantity_value_with_f64(ticker.volume, volume_f64);
-    let (notional, notional_f64) = match ticker.quote_volume {
-        Some(amt) => {
-            let amt_f64 = decimal_to_f64(amt);
-            (format_quantity_value_with_f64(amt, amt_f64), Some(amt_f64))
-        }
-        None => (SmolStr::new_static("--"), None),
-    };
+    let notional_f64 = ticker.quote_volume.map(decimal_to_f64);
 
     let range_ratio = match (ticker.high, ticker.low) {
         (Some(high), Some(low)) if high >= low => {
             let hi = decimal_to_f64(high);
             let lo = decimal_to_f64(low);
             let span = hi - lo;
-            if span > 1e-12 {
+            if span.is_finite() && span > 1e-12 {
                 Some(((last_f64 - lo) / span).clamp(0.0, 1.0) as f32)
             } else {
                 Some(0.5)
@@ -231,20 +229,80 @@ pub fn format_ticker_metrics_with_decimals(
         _ => None,
     };
 
-    FormattedTickerMetrics {
+    NumericTickerMetrics {
         direction,
-        price,
-        change,
-        change_percent,
-        volume,
-        notional,
         price_decimals,
+        change_decimals,
         last_f64,
         change_f64: delta_f64,
         change_pct_f64,
         volume_f64,
         notional_f64,
         range_ratio,
+    }
+}
+
+pub fn format_price_span(last_f64: f64, price_decimals: usize) -> FormattedSpanText {
+    FormattedSpanText::numeric_with_trailing_zero_dim(format_price(last_f64, price_decimals))
+}
+
+pub fn format_change_span(change_f64: f64, change_decimals: usize) -> FormattedSpanText {
+    FormattedSpanText::numeric_with_trailing_zero_dim(format_signed_delta(
+        change_f64,
+        change_decimals,
+    ))
+}
+
+pub fn format_change_percent_str(change_pct_f64: Option<f64>) -> SmolStr {
+    match change_pct_f64 {
+        Some(pct) => format_percent(pct, 2, true),
+        None => SmolStr::new_static("--"),
+    }
+}
+
+pub fn format_volume_str(volume: Decimal, volume_f64: f64) -> SmolStr {
+    format_quantity_value_with_f64(volume, volume_f64)
+}
+
+pub fn format_notional_str(quote_volume: Option<Decimal>, notional_f64: Option<f64>) -> SmolStr {
+    match (quote_volume, notional_f64) {
+        (Some(amt), Some(amt_f64)) => format_quantity_value_with_f64(amt, amt_f64),
+        _ => SmolStr::new_static("--"),
+    }
+}
+
+pub fn format_ticker_metrics(
+    ticker: &Ticker,
+    price_tick: Option<Decimal>,
+) -> FormattedTickerMetrics {
+    format_ticker_metrics_with_decimals(ticker, tick_decimals_from_opt(price_tick))
+}
+
+pub fn format_ticker_metrics_with_decimals(
+    ticker: &Ticker,
+    tick_decimals: usize,
+) -> FormattedTickerMetrics {
+    let n = compute_numeric_ticker_metrics(ticker, tick_decimals);
+    let price = format_price_span(n.last_f64, n.price_decimals);
+    let change = format_change_span(n.change_f64, n.change_decimals);
+    let change_percent = format_change_percent_str(n.change_pct_f64);
+    let volume = format_volume_str(ticker.volume, n.volume_f64);
+    let notional = format_notional_str(ticker.quote_volume, n.notional_f64);
+
+    FormattedTickerMetrics {
+        direction: n.direction,
+        price,
+        change,
+        change_percent,
+        volume,
+        notional,
+        price_decimals: n.price_decimals,
+        last_f64: n.last_f64,
+        change_f64: n.change_f64,
+        change_pct_f64: n.change_pct_f64,
+        volume_f64: n.volume_f64,
+        notional_f64: n.notional_f64,
+        range_ratio: n.range_ratio,
     }
 }
 

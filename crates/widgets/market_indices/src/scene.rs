@@ -220,18 +220,21 @@ pub fn build_range_bar(
     let track_x1 = (w - 2.0).max(track_x0 + 4.0);
     let track_w = track_x1 - track_x0;
 
-    content.push_bars(vec![BarInstance::volume_bar(
+    let mut bars = Vec::with_capacity(3);
+    bars.push(BarInstance::volume_bar(
         track_x0 + track_w * 0.5,
         track_w,
         cy - 1.5,
         cy + 1.5,
         p.divider,
-    )]);
+    ));
 
     let Some(q) = quote else {
+        content.push_bars(bars);
         return content;
     };
     let Some(pos) = q.range_position() else {
+        content.push_bars(bars);
         return content;
     };
 
@@ -244,31 +247,32 @@ pub fn build_range_bar(
         let seg_x0 = prev_x.min(dot_x);
         let seg_x1 = prev_x.max(dot_x);
         let seg_w = (seg_x1 - seg_x0).max(2.0);
-        content.push_bars(vec![BarInstance::volume_bar(
+        bars.push(BarInstance::volume_bar(
             seg_x0 + seg_w * 0.5,
             seg_w,
             cy - 1.5,
             cy + 1.5,
             fill_col.with_opacity(0.65),
-        )]);
-        content.push_bars(vec![BarInstance::volume_bar(
+        ));
+        bars.push(BarInstance::volume_bar(
             prev_x,
             1.2,
             cy - 4.0,
             cy + 4.0,
             p.text_muted,
-        )]);
+        ));
     } else {
         let seg_w = (dot_x - track_x0).max(2.0);
-        content.push_bars(vec![BarInstance::volume_bar(
+        bars.push(BarInstance::volume_bar(
             track_x0 + seg_w * 0.5,
             seg_w,
             cy - 1.5,
             cy + 1.5,
             fill_col.with_opacity(0.55),
-        )]);
+        ));
     }
 
+    content.push_bars(bars);
     content.push_discs(vec![DiscInstance::new(
         LogicalPoint::new(px(dot_x), px(cy)),
         3.0,
@@ -398,7 +402,7 @@ pub struct CompareChartGeom {
     pub series: Vec<CompareRenderedSeries>,
     pub y_ticks: Vec<(f32, SmolStr)>,
     pub x_ticks: Vec<(f32, SmolStr)>,
-    pub base_content: ChartContent,
+    pub base_content: Option<ChartContent>,
     pub build_count: u64,
 }
 
@@ -423,9 +427,13 @@ impl CompareChartGeom {
             series: Vec::new(),
             y_ticks: Vec::new(),
             x_ticks: Vec::new(),
-            base_content: ChartContent::default(),
+            base_content: None,
             build_count: 0,
         }
+    }
+
+    pub fn take_base_content(&mut self) -> Option<ChartContent> {
+        self.base_content.take()
     }
 
     pub fn invalidate(&mut self) {
@@ -478,7 +486,7 @@ impl CompareChartGeom {
         height: f32,
         theme: &Theme,
     ) {
-        self.base_content = ChartContent::default();
+        self.base_content = None;
         self.series.clear();
         self.y_ticks.clear();
         self.x_ticks.clear();
@@ -614,7 +622,7 @@ impl CompareChartGeom {
             }
         }
 
-        self.base_content = content;
+        self.base_content = Some(content);
     }
 
     pub fn hit_test_frac(&self, local_x: f32, local_y: f32) -> Option<f32> {
@@ -722,14 +730,12 @@ fn nearest_screen_pt_index(pts: &[LogicalPoint], x: f32) -> usize {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InspectorPointGeom {
     pub timestamp: UnixMillis,
     pub price: f64,
     pub x: f32,
     pub y: f32,
-    pub time_label: SmolStr,
-    pub price_label: SmolStr,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -753,7 +759,7 @@ pub struct InspectorChartGeom {
     pub points: Vec<InspectorPointGeom>,
     pub y_ticks: Vec<(f32, SmolStr)>,
     pub x_ticks: Vec<(f32, SmolStr)>,
-    pub base_content: ChartContent,
+    pub base_content: Option<ChartContent>,
     pub build_count: u64,
 }
 
@@ -774,9 +780,13 @@ impl InspectorChartGeom {
             points: Vec::new(),
             y_ticks: Vec::new(),
             x_ticks: Vec::new(),
-            base_content: ChartContent::default(),
+            base_content: None,
             build_count: 0,
         }
+    }
+
+    pub fn take_base_content(&mut self) -> Option<ChartContent> {
+        self.base_content.take()
     }
 
     pub fn invalidate(&mut self) {
@@ -844,7 +854,7 @@ impl InspectorChartGeom {
         height: f32,
         theme: &Theme,
     ) {
-        self.base_content = ChartContent::default();
+        self.base_content = Some(ChartContent::default());
         self.points.clear();
         self.y_ticks.clear();
         self.x_ticks.clear();
@@ -902,11 +912,10 @@ impl InspectorChartGeom {
                 price: pt.price,
                 x,
                 y,
-                time_label: format_clock_hhmmss(pt.timestamp_ms, offset),
-                price_label: format_price(pt.price, asset_class, price_decimals),
             });
         }
 
+        let tip = line_pts.last().copied();
         if line_pts.len() >= 2 {
             let mesh = ColoredMesh::area_strip(
                 &line_pts,
@@ -917,34 +926,35 @@ impl InspectorChartGeom {
             if !mesh.indices.is_empty() {
                 content.push_mesh(mesh);
             }
-            content.push_polyline(PolylineLayer::new(line_pts.clone(), px(1.75), line_col));
+            content.push_polyline(PolylineLayer::new(line_pts, px(1.75), line_col));
         }
-        if let Some(&tip) = line_pts.last() {
+        if let Some(tip) = tip {
             content.push_discs(vec![DiscInstance::new(tip, 3.2, line_col)]);
         }
 
         if count == 1 {
+            let pt = self.points[0];
             self.x_ticks
-                .push((self.points[0].x, self.points[0].time_label.clone()));
+                .push((pt.x, format_clock_hhmmss(pt.timestamp, offset)));
         } else if count >= 2 {
             let max_ticks = (plot.width / 76.0).floor().clamp(2.0, 4.0) as usize;
             let step = ((count - 1) as f32 / (max_ticks - 1) as f32).ceil() as usize;
             let mut idx = 0usize;
             while idx < count {
+                let pt = self.points[idx];
                 self.x_ticks
-                    .push((self.points[idx].x, self.points[idx].time_label.clone()));
+                    .push((pt.x, format_clock_hhmmss(pt.timestamp, offset)));
                 if idx + step >= count && idx != count - 1 {
-                    self.x_ticks.push((
-                        self.points[count - 1].x,
-                        self.points[count - 1].time_label.clone(),
-                    ));
+                    let last = self.points[count - 1];
+                    self.x_ticks
+                        .push((last.x, format_clock_hhmmss(last.timestamp, offset)));
                     break;
                 }
                 idx += step.max(1);
             }
         }
 
-        self.base_content = content;
+        self.base_content = Some(content);
     }
 
     pub fn hit_test(&self, local_x: f32, local_y: f32) -> Option<usize> {
@@ -996,16 +1006,15 @@ impl InspectorChartGeom {
 
 fn hash_compare_resolution(res: &CompareResolution) -> u64 {
     let mut hasher = AHasher::default();
+    res.revision.hash(&mut hasher);
     res.series.len().hash(&mut hasher);
     res.has_bond_yield.hash(&mut hasher);
     for s in &res.series {
         s.id.hash(&mut hasher);
         s.color_index.hash(&mut hasher);
+        s.version.hash(&mut hasher);
         s.points.len().hash(&mut hasher);
-        for &(t, v) in &s.points {
-            t.hash(&mut hasher);
-            v.to_bits().hash(&mut hasher);
-        }
+        s.last_norm_value.to_bits().hash(&mut hasher);
     }
     hasher.finish()
 }

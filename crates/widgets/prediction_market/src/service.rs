@@ -236,8 +236,9 @@ impl PredictionService {
                     return;
                 };
                 let mut pending: Vec<PredictionSeries> = Vec::new();
-                let mut ticker = tokio::time::interval(SERIES_BATCH_INTERVAL);
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let flush_sleep = tokio::time::sleep(Duration::ZERO);
+                tokio::pin!(flush_sleep);
+                let mut flush_armed = false;
                 loop {
                     tokio::select! {
                         biased;
@@ -245,7 +246,8 @@ impl PredictionService {
                             stream.cancel();
                             break;
                         }
-                        _ = ticker.tick() => {
+                        () = &mut flush_sleep, if flush_armed => {
+                            flush_armed = false;
                             if !pending.is_empty() {
                                 let batch = std::mem::take(&mut pending);
                                 let _ = sender.send_event(StreamDelta::Series(batch)).await;
@@ -254,7 +256,15 @@ impl PredictionService {
                         item = stream.recv() => {
                             match item {
                                 Some(StreamEvent::Item(batch)) => {
-                                    pending.extend(batch);
+                                    if !batch.is_empty() {
+                                        pending.extend(batch);
+                                        if !flush_armed {
+                                            flush_sleep
+                                                .as_mut()
+                                                .reset(tokio::time::Instant::now() + SERIES_BATCH_INTERVAL);
+                                            flush_armed = true;
+                                        }
+                                    }
                                 }
                                 Some(StreamEvent::GapDetected | StreamEvent::Status(_)) => {}
                                 None => {
@@ -356,8 +366,9 @@ impl PredictionService {
                     return;
                 };
                 let mut pending: Vec<PredictionOrderBookUpdate> = Vec::new();
-                let mut ticker = tokio::time::interval(BOOK_BATCH_INTERVAL);
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let flush_sleep = tokio::time::sleep(Duration::ZERO);
+                tokio::pin!(flush_sleep);
+                let mut flush_armed = false;
                 loop {
                     tokio::select! {
                         biased;
@@ -365,7 +376,8 @@ impl PredictionService {
                             stream.cancel();
                             break;
                         }
-                        _ = ticker.tick() => {
+                        () = &mut flush_sleep, if flush_armed => {
+                            flush_armed = false;
                             if !pending.is_empty() {
                                 let batch = std::mem::take(&mut pending);
                                 let _ = sender.send_event(StreamDelta::Book(batch)).await;
@@ -374,7 +386,15 @@ impl PredictionService {
                         item = stream.recv() => {
                             match item {
                                 Some(StreamEvent::Item(batch)) => {
-                                    pending.extend(batch);
+                                    if !batch.is_empty() {
+                                        pending.extend(batch);
+                                        if !flush_armed {
+                                            flush_sleep
+                                                .as_mut()
+                                                .reset(tokio::time::Instant::now() + BOOK_BATCH_INTERVAL);
+                                            flush_armed = true;
+                                        }
+                                    }
                                 }
                                 Some(StreamEvent::GapDetected | StreamEvent::Status(_)) => {}
                                 None => {
@@ -427,8 +447,9 @@ impl PredictionService {
                     return;
                 };
                 let mut pending: Vec<PredictionTrade> = Vec::new();
-                let mut ticker = tokio::time::interval(TRADES_BATCH_INTERVAL);
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let flush_sleep = tokio::time::sleep(Duration::ZERO);
+                tokio::pin!(flush_sleep);
+                let mut flush_armed = false;
                 loop {
                     tokio::select! {
                         biased;
@@ -436,7 +457,8 @@ impl PredictionService {
                             stream.cancel();
                             break;
                         }
-                        _ = ticker.tick() => {
+                        () = &mut flush_sleep, if flush_armed => {
+                            flush_armed = false;
                             if !pending.is_empty() {
                                 let batch = std::mem::take(&mut pending);
                                 let _ = sender.send_event(StreamDelta::Trades(batch)).await;
@@ -445,7 +467,15 @@ impl PredictionService {
                         item = stream.recv() => {
                             match item {
                                 Some(StreamEvent::Item(batch)) => {
-                                    pending.extend(batch);
+                                    if !batch.is_empty() {
+                                        pending.extend(batch);
+                                        if !flush_armed {
+                                            flush_sleep
+                                                .as_mut()
+                                                .reset(tokio::time::Instant::now() + TRADES_BATCH_INTERVAL);
+                                            flush_armed = true;
+                                        }
+                                    }
                                 }
                                 Some(StreamEvent::GapDetected | StreamEvent::Status(_)) => {}
                                 None => {

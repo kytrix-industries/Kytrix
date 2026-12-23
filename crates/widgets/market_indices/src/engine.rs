@@ -12,7 +12,7 @@ use smol_str::SmolStr;
 use crate::{
     config::{
         MAX_COMPARE_SERIES, MarketIndicesConfig, MarketIndicesSort, MarketIndicesSortColumn,
-        SortDirection,
+        MarketIndicesView, SortDirection,
     },
     format::normalized_move,
     model::{
@@ -182,16 +182,26 @@ pub struct CompareSeries {
     pub id: UniverseId,
     pub color_index: usize,
     pub is_bond_yield: bool,
+    pub version: u64,
     pub points: Vec<(i64, f64)>,
     pub last_norm_value: f64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CompareResolution {
+    pub revision: u64,
     pub series: Vec<CompareSeries>,
     pub has_bond_yield: bool,
     pub min_norm: f64,
     pub max_norm: f64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CompareSeriesKey {
+    id: UniverseId,
+    intraday_version: u64,
+    quote_ts: Option<i64>,
+    quote_last_bits: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -222,12 +232,19 @@ pub struct MarketIndicesEngine {
     active_topics: Arc<[MarketIndexTopic]>,
     overflow_count: usize,
     projected: Vec<ProjectedRow>,
+    prev_projected_scratch: Vec<ProjectedRow>,
     movers_order: Vec<UniverseId>,
+    movers_dirty: bool,
     breadth: BreadthSummary,
     compare: CompareResolution,
+    compare_revision: u64,
+    compare_key: [CompareSeriesKey; MAX_COMPARE_SERIES],
+    compare_key_len: usize,
+    compare_initialized: bool,
     last_sort_eval_ms: Option<i64>,
     sort_pending_throttle: bool,
     projection_dirty: bool,
+    structural_projection_dirty: bool,
     projection_version: u64,
     scratch_ids: Vec<UniverseId>,
     scratch_groups: Vec<(SmolStr, Vec<UniverseId>)>,
@@ -262,12 +279,24 @@ impl MarketIndicesEngine {
             active_topics: Arc::from([]),
             overflow_count: 0,
             projected: Vec::new(),
+            prev_projected_scratch: Vec::new(),
             movers_order: Vec::new(),
+            movers_dirty: true,
             breadth: BreadthSummary::default(),
             compare: CompareResolution::default(),
+            compare_revision: 0,
+            compare_key: [CompareSeriesKey {
+                id: UniverseId(0),
+                intraday_version: 0,
+                quote_ts: None,
+                quote_last_bits: 0,
+            }; MAX_COMPARE_SERIES],
+            compare_key_len: 0,
+            compare_initialized: false,
             last_sort_eval_ms: None,
             sort_pending_throttle: false,
             projection_dirty: false,
+            structural_projection_dirty: true,
             projection_version: 0,
             scratch_ids: Vec::new(),
             scratch_groups: Vec::new(),
@@ -491,6 +520,9 @@ impl MarketIndicesEngine {
         self.last_sort_eval_ms = None;
         self.sort_pending_throttle = false;
         self.projection_dirty = true;
+        self.structural_projection_dirty = true;
+        self.movers_dirty = true;
+        self.compare_initialized = false;
     }
 
     pub fn recompute_quota_partition(&mut self, session_limit: Option<u32>) {
@@ -558,6 +590,7 @@ impl MarketIndicesEngine {
         }
         if outcome.status_changed {
             self.projection_dirty = true;
+            self.structural_projection_dirty = true;
         }
         outcome
     }
@@ -577,9 +610,6 @@ impl MarketIndicesEngine {
             self.item_versions[idx] = self.item_versions[idx].wrapping_add(1);
             self.dirty.set(id);
             applied += 1;
-        }
-        if applied > 0 {
-            self.projection_dirty = true;
         }
         applied
     }
@@ -613,26 +643,34 @@ impl MarketIndicesEngine {
                 }
             }
             let ac = self.asset_classes[idx];
+            let prev_open = self.sessions[idx].is_open_like;
+            let prev_cal = self.sessions[idx].has_calendar;
             self.quotes[idx] = Some(*quote);
             self.intradays[idx].ingest_quote(quote, ac);
-            self.sessions[idx] = resolve_session_state(
+            let next_sess = resolve_session_state(
                 calendar,
                 self.market_ids[idx].as_deref(),
                 Some(quote.is_trading),
                 now_ms,
             );
+            if next_sess.is_open_like != prev_open || next_sess.has_calendar != prev_cal {
+                self.structural_projection_dirty = true;
+            }
+            self.sessions[idx] = next_sess;
             self.item_versions[idx] = self.item_versions[idx].wrapping_add(1);
             self.dirty.set(id);
             result.updated_count += 1;
         }
         if result.updated_count > 0 {
             self.projection_dirty = true;
+            self.movers_dirty = true;
         }
         result
     }
 
     pub fn mark_projection_dirty(&mut self, force_sort_now: bool) {
         self.projection_dirty = true;
+        self.structural_projection_dirty = true;
         if force_sort_now {
             self.last_sort_eval_ms = None;
             self.sort_pending_throttle = false;
@@ -656,14 +694,97 @@ impl MarketIndicesEngine {
             return false;
         }
 
-        let prev_projected = self.projected.clone();
+        let order_invariant_to_quotes = !force
+            && !self.structural_projection_dirty
+            && !self.sort_pending_throttle
+            && filter.direction == DirectionFilter::All
+            && config
+                .sort
+                .is_none_or(|s| s.column == MarketIndicesSortColumn::Name);
+        if order_invariant_to_quotes {
+            self.recompute_breadth_for_filtered();
+            self.projection_dirty = false;
+            if config.view == MarketIndicesView::Compare {
+                self.ensure_movers_sorted();
+            } else {
+                self.movers_dirty = true;
+            }
+            return false;
+        }
+
+        std::mem::swap(&mut self.prev_projected_scratch, &mut self.projected);
         self.project_now(config, filter, locale, now_ms, throttle_ready || force);
         self.projection_dirty = false;
-        let order_changed = self.projected != prev_projected;
+        self.structural_projection_dirty = false;
+        let order_changed = self.projected != self.prev_projected_scratch;
         if order_changed {
             self.projection_version = self.projection_version.wrapping_add(1);
         }
         force || order_changed
+    }
+
+    fn recompute_breadth_for_filtered(&mut self) {
+        let mut breadth = BreadthSummary {
+            active_count: self.breadth.active_count,
+            overflow_count: self.breadth.overflow_count,
+            ..BreadthSummary::default()
+        };
+        let mut best_gainer: Option<(UniverseId, f64)> = None;
+        let mut best_loser: Option<(UniverseId, f64)> = None;
+        for &id in &self.movers_order {
+            let idx = id.index();
+            let sess = &self.sessions[idx];
+            breadth.total += 1;
+            if sess.has_calendar {
+                breadth.total_calendar_markets += 1;
+                if sess.is_open_like {
+                    breadth.open_markets += 1;
+                }
+            }
+            if let Some(q) = self.quotes[idx] {
+                let ac = self.asset_classes[idx];
+                match q.direction(ac) {
+                    MarketIndexDirection::Up => breadth.up += 1,
+                    MarketIndexDirection::Flat => breadth.flat += 1,
+                    MarketIndexDirection::Down => breadth.down += 1,
+                }
+                if breadth
+                    .latest_ts_ms
+                    .is_none_or(|prev| q.timestamp.as_i64() > prev.as_i64())
+                {
+                    breadth.latest_ts_ms = Some(q.timestamp);
+                }
+                let norm = normalized_move(q, ac);
+                if best_gainer.is_none_or(|(_, best)| norm > best) {
+                    best_gainer = Some((id, norm));
+                }
+                if best_loser.is_none_or(|(_, best)| norm < best) {
+                    best_loser = Some((id, norm));
+                }
+            } else {
+                breadth.flat += 1;
+            }
+        }
+        breadth.top_gainer = best_gainer.map(|(id, _)| id);
+        breadth.top_loser = best_loser.map(|(id, _)| id);
+        self.breadth = breadth;
+    }
+
+    pub fn ensure_movers_sorted(&mut self) {
+        if !self.movers_dirty {
+            return;
+        }
+        self.movers_dirty = false;
+        let quotes = &self.quotes;
+        self.movers_order.sort_by(|&a, &b| {
+            let na = quotes[a.index()].map_or(f64::NEG_INFINITY, |q| {
+                q.change_percent().unwrap_or(f64::NEG_INFINITY)
+            });
+            let nb = quotes[b.index()].map_or(f64::NEG_INFINITY, |q| {
+                q.change_percent().unwrap_or(f64::NEG_INFINITY)
+            });
+            nb.total_cmp(&na).then_with(|| a.0.cmp(&b.0))
+        });
     }
 
     fn project_now(
@@ -674,12 +795,21 @@ impl MarketIndicesEngine {
         now_ms: UnixMillis,
         allow_sort: bool,
     ) {
-        let needle_lower = filter.search.trim().to_lowercase();
-        let mut prev_rank: AHashMap<UniverseId, usize> =
-            AHashMap::with_capacity(self.projected.len());
+        let trimmed = filter.search.trim();
+        let needle_lower = if trimmed.is_empty() {
+            String::new()
+        } else {
+            trimmed.to_lowercase()
+        };
+        let needle_is_ascii = needle_lower.is_ascii();
+        let mut prev_rank: AHashMap<UniverseId, usize> = if config.sort.is_some() && !allow_sort {
+            AHashMap::with_capacity(self.prev_projected_scratch.len())
+        } else {
+            AHashMap::new()
+        };
         if config.sort.is_some() && !allow_sort {
             let mut rank = 0usize;
-            for row in &self.projected {
+            for row in &self.prev_projected_scratch {
                 if let ProjectedRow::Item(id) = row {
                     prev_rank.insert(*id, rank);
                     rank += 1;
@@ -724,16 +854,30 @@ impl MarketIndicesEngine {
                 _ => {}
             }
             if !needle_lower.is_empty() {
-                let code_hit = self.topics[idx]
-                    .code()
-                    .to_ascii_lowercase()
-                    .contains(&needle_lower);
-                let name_en_hit = self.names[idx].en.to_lowercase().contains(&needle_lower);
-                let name_zh_hit = self.names[idx].zh.to_lowercase().contains(&needle_lower);
-                let cat_hit = self.categories[idx]
-                    .to_ascii_lowercase()
-                    .contains(&needle_lower);
-                if !(code_hit || name_en_hit || name_zh_hit || cat_hit) {
+                let code_hit = contains_icase(
+                    self.topics[idx].code(),
+                    needle_lower.as_str(),
+                    needle_is_ascii,
+                );
+                let name_en_hit = code_hit
+                    || contains_icase(
+                        self.names[idx].en.as_str(),
+                        needle_lower.as_str(),
+                        needle_is_ascii,
+                    );
+                let name_zh_hit = name_en_hit
+                    || contains_icase(
+                        self.names[idx].zh.as_str(),
+                        needle_lower.as_str(),
+                        needle_is_ascii,
+                    );
+                let cat_hit = name_zh_hit
+                    || contains_icase(
+                        self.categories[idx].as_str(),
+                        needle_lower.as_str(),
+                        needle_is_ascii,
+                    );
+                if !cat_hit {
                     continue;
                 }
             }
@@ -776,15 +920,10 @@ impl MarketIndicesEngine {
         breadth.top_loser = best_loser.map(|(id, _)| id);
         self.breadth = breadth;
 
-        self.movers_order.sort_by(|&a, &b| {
-            let na = self.quotes[a.index()].map_or(f64::NEG_INFINITY, |q| {
-                q.change_percent().unwrap_or(f64::NEG_INFINITY)
-            });
-            let nb = self.quotes[b.index()].map_or(f64::NEG_INFINITY, |q| {
-                q.change_percent().unwrap_or(f64::NEG_INFINITY)
-            });
-            nb.total_cmp(&na).then_with(|| a.0.cmp(&b.0))
-        });
+        self.movers_dirty = true;
+        if config.view == MarketIndicesView::Compare {
+            self.ensure_movers_sorted();
+        }
 
         let mut pinned_rank: AHashMap<UniverseId, usize> =
             AHashMap::with_capacity(config.pinned.len());
@@ -862,8 +1001,6 @@ impl MarketIndicesEngine {
                 self.projected.push(ProjectedRow::Item(id));
             }
         }
-
-        self.resolve_compare(config);
     }
 
     fn sort_ids_in_place(
@@ -944,48 +1081,89 @@ impl MarketIndicesEngine {
     }
 
     pub fn resolve_compare(&mut self, config: &MarketIndicesConfig) {
-        let mut chosen: Vec<UniverseId> = Vec::with_capacity(MAX_COMPARE_SERIES);
+        self.resolve_compare_inner(config, true);
+    }
+
+    pub fn resolve_compare_if_needed(&mut self, config: &MarketIndicesConfig) -> bool {
+        self.resolve_compare_inner(config, false)
+    }
+
+    fn resolve_compare_inner(&mut self, config: &MarketIndicesConfig, force: bool) -> bool {
+        let mut chosen = [UniverseId(0); MAX_COMPARE_SERIES];
+        let mut chosen_len = 0usize;
         for topic in &config.compare_topics {
             if let Some(id) = self.id_of(topic)
-                && !chosen.contains(&id)
+                && !chosen[..chosen_len].contains(&id)
             {
-                chosen.push(id);
-                if chosen.len() >= MAX_COMPARE_SERIES {
+                chosen[chosen_len] = id;
+                chosen_len += 1;
+                if chosen_len >= MAX_COMPARE_SERIES {
                     break;
                 }
             }
         }
-        if chosen.is_empty() {
+        if chosen_len == 0 {
             for (idx, is_pin) in self.pinned.iter().enumerate() {
                 if *is_pin && self.quota_status[idx] == QuotaStatus::Active {
                     let id = UniverseId(idx as u16);
-                    if !chosen.contains(&id) {
-                        chosen.push(id);
+                    if !chosen[..chosen_len].contains(&id) {
+                        chosen[chosen_len] = id;
+                        chosen_len += 1;
                     }
-                    if chosen.len() >= MAX_COMPARE_SERIES {
+                    if chosen_len >= MAX_COMPARE_SERIES {
                         break;
                     }
                 }
             }
             for (idx, status) in self.quota_status.iter().enumerate().take(self.topics.len()) {
-                if chosen.len() >= MAX_COMPARE_SERIES {
+                if chosen_len >= MAX_COMPARE_SERIES {
                     break;
                 }
                 if *status == QuotaStatus::Active {
                     let id = UniverseId(idx as u16);
-                    if !chosen.contains(&id) {
-                        chosen.push(id);
+                    if !chosen[..chosen_len].contains(&id) {
+                        chosen[chosen_len] = id;
+                        chosen_len += 1;
                     }
                 }
             }
         }
 
-        let mut series = Vec::with_capacity(chosen.len());
+        let mut next_key = [CompareSeriesKey {
+            id: UniverseId(0),
+            intraday_version: 0,
+            quote_ts: None,
+            quote_last_bits: 0,
+        }; MAX_COMPARE_SERIES];
+        for (slot, &id) in next_key[..chosen_len]
+            .iter_mut()
+            .zip(chosen[..chosen_len].iter())
+        {
+            let idx = id.index();
+            *slot = CompareSeriesKey {
+                id,
+                intraday_version: self.intradays[idx].version(),
+                quote_ts: self.quotes[idx].map(|q| q.timestamp.as_i64()),
+                quote_last_bits: self.quotes[idx].map_or(0, |q| q.last_price.to_bits()),
+            };
+        }
+        if !force
+            && self.compare_initialized
+            && self.compare_key_len == chosen_len
+            && self.compare_key[..chosen_len] == next_key[..chosen_len]
+        {
+            return false;
+        }
+        self.compare_key = next_key;
+        self.compare_key_len = chosen_len;
+        self.compare_initialized = true;
+
+        let mut series = Vec::with_capacity(chosen_len);
         let mut has_bond_yield = false;
         let mut min_norm = f64::INFINITY;
         let mut max_norm = f64::NEG_INFINITY;
 
-        for (color_index, id) in chosen.into_iter().enumerate() {
+        for (color_index, &id) in chosen[..chosen_len].iter().enumerate() {
             let idx = id.index();
             let ac = self.asset_classes[idx];
             let is_bond_yield = ac == MarketIndexAssetClass::BondYield;
@@ -993,6 +1171,7 @@ impl MarketIndicesEngine {
                 has_bond_yield = true;
             }
             let buf = &self.intradays[idx];
+            let version = buf.version();
             let mut pts = Vec::with_capacity(buf.len().max(1));
 
             let fallback_prev = self.quotes[idx].map_or(0.0, |q| q.prev_close_price);
@@ -1048,6 +1227,7 @@ impl MarketIndicesEngine {
                 id,
                 color_index,
                 is_bond_yield,
+                version,
                 points: pts,
                 last_norm_value,
             });
@@ -1065,12 +1245,15 @@ impl MarketIndicesEngine {
             }
         }
 
+        self.compare_revision = self.compare_revision.wrapping_add(1);
         self.compare = CompareResolution {
+            revision: self.compare_revision,
             series,
             has_bond_yield,
             min_norm,
             max_norm,
         };
+        true
     }
 
     pub fn trim_selection_to_quota(
@@ -1108,6 +1291,20 @@ impl MarketIndicesEngine {
             })
             .collect()
     }
+}
+
+fn contains_icase(haystack: &str, needle_lower: &str, needle_is_ascii: bool) -> bool {
+    if needle_is_ascii && haystack.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle_lower.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        return hb
+            .windows(nb.len())
+            .any(|w| w.iter().zip(nb).all(|(a, b)| a.to_ascii_lowercase() == *b));
+    }
+    haystack.to_lowercase().contains(needle_lower)
 }
 
 fn cmp_opt_f64(a: f64, b: f64, dir: SortDirection) -> Ordering {

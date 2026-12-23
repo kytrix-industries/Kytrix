@@ -52,6 +52,10 @@ struct OptionsPopoverDom {
     area_switch: SwitchHandle,
     spread_switch: SwitchHandle,
     midline_switch: SwitchHandle,
+    last_curve_style: CurveStyle,
+    last_show_area: bool,
+    last_show_spread: bool,
+    last_show_midline: bool,
 }
 
 pub struct ToolbarView {
@@ -79,6 +83,7 @@ pub struct ToolbarView {
     last_narrow: bool,
     last_group_signature: Vec<(SmolStr, SmolStr)>,
     last_active_group: Option<SmolStr>,
+    last_multi_group: Option<bool>,
     last_binary: BinaryChartMode,
     last_scale: ProbabilityScaleMode,
     last_unit: OddsDisplayUnit,
@@ -355,6 +360,7 @@ impl ToolbarView {
             last_narrow: false,
             last_group_signature: Vec::new(),
             last_active_group: None,
+            last_multi_group: Some(false),
             last_binary: BinaryChartMode::YesOnly,
             last_scale: ProbabilityScaleMode::Auto,
             last_unit: OddsDisplayUnit::Percent,
@@ -414,14 +420,17 @@ impl ToolbarView {
             *self.group_keys.borrow_mut() = keys;
             self.group_select.set_options(window, opts, sel, theme);
         }
-        let _ = window.set_layout_style(
-            self.group_select.root(),
-            if multi_group {
-                LayoutStyle::default().flex_shrink(0.0)
-            } else {
-                LayoutStyle::default().display_none()
-            },
-        );
+        if self.last_multi_group != Some(multi_group) {
+            self.last_multi_group = Some(multi_group);
+            let _ = window.set_layout_style(
+                self.group_select.root(),
+                if multi_group {
+                    LayoutStyle::default().flex_shrink(0.0)
+                } else {
+                    LayoutStyle::default().display_none()
+                },
+            );
+        }
 
         let narrow = available_width < 680.0;
         if self.last_narrow != narrow {
@@ -547,20 +556,32 @@ impl ToolbarView {
         }
 
         if let Some(pop) = &mut self.options_popover {
-            let curve_idx = CurveStyle::ALL
-                .iter()
-                .position(|&s| s == cfg.curve_style)
-                .unwrap_or(0);
-            let _ = pop.curve_ctrl.set_selected(window, curve_idx, theme);
-            let _ = pop
-                .area_switch
-                .set_checked(window, cfg.show_area_fill, theme);
-            let _ = pop
-                .spread_switch
-                .set_checked(window, cfg.show_spread_guides, theme);
-            let _ = pop
-                .midline_switch
-                .set_checked(window, cfg.show_midline_50, theme);
+            if pop.last_curve_style != cfg.curve_style {
+                pop.last_curve_style = cfg.curve_style;
+                let curve_idx = CurveStyle::ALL
+                    .iter()
+                    .position(|&s| s == cfg.curve_style)
+                    .unwrap_or(0);
+                let _ = pop.curve_ctrl.set_selected(window, curve_idx, theme);
+            }
+            if pop.last_show_area != cfg.show_area_fill {
+                pop.last_show_area = cfg.show_area_fill;
+                let _ = pop
+                    .area_switch
+                    .set_checked(window, cfg.show_area_fill, theme);
+            }
+            if pop.last_show_spread != cfg.show_spread_guides {
+                pop.last_show_spread = cfg.show_spread_guides;
+                let _ = pop
+                    .spread_switch
+                    .set_checked(window, cfg.show_spread_guides, theme);
+            }
+            if pop.last_show_midline != cfg.show_midline_50 {
+                pop.last_show_midline = cfg.show_midline_50;
+                let _ = pop
+                    .midline_switch
+                    .set_checked(window, cfg.show_midline_50, theme);
+            }
         }
     }
 
@@ -783,6 +804,10 @@ impl ToolbarView {
                 area_switch,
                 spread_switch,
                 midline_switch,
+                last_curve_style: cfg.curve_style,
+                last_show_area: cfg.show_area_fill,
+                last_show_spread: cfg.show_spread_guides,
+                last_show_midline: cfg.show_midline_50,
             });
         } else {
             handle.dismiss(ctx.window);

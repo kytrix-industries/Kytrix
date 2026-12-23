@@ -24,16 +24,26 @@ use crate::{
 const DEPTH_Y_TICKS: usize = 5;
 const DEPTH_X_TICKS: usize = 6;
 
+struct DepthTickSlot {
+    node: NodeId,
+    visible: bool,
+    last_x: f32,
+    last_y: f32,
+    last_text: SmolStr,
+}
+
 pub struct DepthView {
     pub root: NodeId,
     unit_ctrl: SegmentedControlHandle,
     pub plot_box: NodeId,
     pub base_chart_node: NodeId,
     pub hover_chart_node: NodeId,
-    y_tick_nodes: Vec<NodeId>,
-    x_tick_nodes: Vec<NodeId>,
+    y_tick_nodes: Vec<DepthTickSlot>,
+    x_tick_nodes: Vec<DepthTickSlot>,
     hover_pill: NodeId,
     hover_text: NodeId,
+    hover_visible: bool,
+    last_hover_text: SmolStr,
     last_unit: DepthYAxisUnit,
 }
 
@@ -124,7 +134,13 @@ impl DepthView {
                 LayoutStyle::default().display_none(),
             );
             ctx.window.set_pointer_transparent(n, true);
-            y_tick_nodes.push(n);
+            y_tick_nodes.push(DepthTickSlot {
+                node: n,
+                visible: false,
+                last_x: f32::NAN,
+                last_y: f32::NAN,
+                last_text: SmolStr::new_static(""),
+            });
         }
 
         let mut x_tick_nodes = Vec::with_capacity(DEPTH_X_TICKS);
@@ -137,7 +153,13 @@ impl DepthView {
                 LayoutStyle::default().display_none(),
             );
             ctx.window.set_pointer_transparent(n, true);
-            x_tick_nodes.push(n);
+            x_tick_nodes.push(DepthTickSlot {
+                node: n,
+                visible: false,
+                last_x: f32::NAN,
+                last_y: f32::NAN,
+                last_text: SmolStr::new_static(""),
+            });
         }
 
         let hover_pill = ctx.mount_surface(
@@ -192,6 +214,8 @@ impl DepthView {
             x_tick_nodes,
             hover_pill,
             hover_text,
+            hover_visible: false,
+            last_hover_text: SmolStr::new_static(""),
             last_unit: DepthYAxisUnit::Shares,
         }
     }
@@ -210,7 +234,7 @@ impl DepthView {
         &mut self,
         window: &mut Window,
         theme: &Theme,
-        base: &DepthBaseOutput,
+        base: DepthBaseOutput,
         unit: DepthYAxisUnit,
     ) {
         if self.last_unit != unit {
@@ -219,35 +243,60 @@ impl DepthView {
                 let _ = self.unit_ctrl.set_selected(window, idx, theme);
             }
         }
-        window.set_chart(self.base_chart_node, base.content.clone());
+        window.set_chart(self.base_chart_node, base.content);
 
-        for (i, node) in self.y_tick_nodes.iter().enumerate() {
+        for (i, slot) in self.y_tick_nodes.iter_mut().enumerate() {
             if let Some(tick) = base.y_ticks.get(i) {
-                let _ = window.set_layout_style(
-                    *node,
-                    LayoutStyle::default()
-                        .absolute()
-                        .inset_xy(px(4.0), px((tick.y - 7.0).max(0.0))),
-                );
-                window.set_text_paint_only(*node, tick.text.as_str());
-            } else {
-                let _ = window.set_layout_style(*node, LayoutStyle::default().display_none());
+                let y = (tick.y - 7.0).max(0.0);
+                if !slot.visible || slot.last_y.is_nan() || (slot.last_y - y).abs() > 0.25 {
+                    slot.visible = true;
+                    slot.last_y = y;
+                    let _ = window.set_layout_style(
+                        slot.node,
+                        LayoutStyle::default().absolute().inset_xy(px(4.0), px(y)),
+                    );
+                }
+                if slot.last_text != tick.text {
+                    slot.last_text = tick.text.clone();
+                    window.set_text_paint_only(slot.node, tick.text.as_str());
+                }
+            } else if slot.visible {
+                slot.visible = false;
+                slot.last_y = f32::NAN;
+                let _ = window.set_layout_style(slot.node, LayoutStyle::default().display_none());
             }
         }
 
-        let bottom_y = (base.plot.bottom() + 4.0).max(0.0);
-        for (i, node) in self.x_tick_nodes.iter().enumerate() {
+        let bottom_y = (base.plot.bottom() + 4.0)
+            .max(0.0)
+            .min(base.plot.bottom() + AXIS_BOTTOM_HEIGHT - 14.0);
+        for (i, slot) in self.x_tick_nodes.iter_mut().enumerate() {
             if let Some(tick) = base.x_ticks.get(i) {
-                let _ = window.set_layout_style(
-                    *node,
-                    LayoutStyle::default().absolute().inset_xy(
-                        px((tick.x - 16.0).max(DEPTH_AXIS_LEFT_WIDTH)),
-                        px(bottom_y.min(base.plot.bottom() + AXIS_BOTTOM_HEIGHT - 14.0)),
-                    ),
-                );
-                window.set_text_paint_only(*node, tick.text.as_str());
-            } else {
-                let _ = window.set_layout_style(*node, LayoutStyle::default().display_none());
+                let x = (tick.x - 16.0).max(DEPTH_AXIS_LEFT_WIDTH);
+                if !slot.visible
+                    || slot.last_x.is_nan()
+                    || (slot.last_x - x).abs() > 0.25
+                    || (slot.last_y - bottom_y).abs() > 0.25
+                {
+                    slot.visible = true;
+                    slot.last_x = x;
+                    slot.last_y = bottom_y;
+                    let _ = window.set_layout_style(
+                        slot.node,
+                        LayoutStyle::default()
+                            .absolute()
+                            .inset_xy(px(x), px(bottom_y)),
+                    );
+                }
+                if slot.last_text != tick.text {
+                    slot.last_text = tick.text.clone();
+                    window.set_text_paint_only(slot.node, tick.text.as_str());
+                }
+            } else if slot.visible {
+                slot.visible = false;
+                slot.last_x = f32::NAN;
+                slot.last_y = f32::NAN;
+                let _ = window.set_layout_style(slot.node, LayoutStyle::default().display_none());
             }
         }
     }
@@ -268,9 +317,16 @@ impl DepthView {
                 lang.text("widget.prediction_market.depth_avg_price"),
                 hover.avg_price_text,
             ));
-            window.set_text_paint_only(self.hover_text, text);
-            window.set_motion_scalar(self.hover_pill, PropertyKind::Opacity, 1.0);
-        } else {
+            if self.last_hover_text != text {
+                self.last_hover_text = text.clone();
+                window.set_text_paint_only(self.hover_text, text);
+            }
+            if !self.hover_visible {
+                self.hover_visible = true;
+                window.set_motion_scalar(self.hover_pill, PropertyKind::Opacity, 1.0);
+            }
+        } else if self.hover_visible {
+            self.hover_visible = false;
             window.set_motion_scalar(self.hover_pill, PropertyKind::Opacity, 0.0);
         }
     }

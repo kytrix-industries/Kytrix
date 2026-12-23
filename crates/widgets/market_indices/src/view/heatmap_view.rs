@@ -4,6 +4,7 @@ use i18n::{locale::Locale, translate::Translate};
 use kytrix_model::domains::MarketIndexAssetClass;
 use smol_str::SmolStr;
 use ui::{
+    animation::PropertyKind,
     app::Window,
     event::PointerButton,
     interaction::{EventPhase, Propagation, RoutedEvent},
@@ -18,9 +19,12 @@ use ui::{
 use crate::{
     config::{HeatmapSizing, MarketIndicesConfig},
     engine::{MarketIndicesEngine, QuotaStatus, UniverseId},
-    format::{format_percent, format_price, format_signed_bps},
+    format::{format_percent, format_price, format_signed_bps, normalized_move},
     model::{MarketIndexDirection, MarketIndexTopic},
-    scene::{SceneScratch, compute_heatmap_layout_into, heatmap_tile_colors},
+    scene::{
+        HeatmapTileGeom, SceneScratch, TREEMAP_MIN_WEIGHT, compute_heatmap_layout_into,
+        heatmap_tile_colors,
+    },
     view::common::{
         ActionQueue, ViewAction, bg_vis, bump_heatmap_layout_rebuild, bump_slot_update, col_g,
         configure_interactive_node, ls, mount_box_plain, mount_ellipsis, mount_tabular_text,
@@ -30,6 +34,10 @@ use crate::{
 
 const MAX_HEATMAP_TILES: usize = 256;
 const HEATMAP_PAD_PX: f32 = 8.0;
+const HEATMAP_RESQUARIFY_COOLDOWN_S: f64 = 1.0;
+const HEATMAP_WEIGHT_REL_HYSTERESIS: f64 = 0.05;
+const HEATMAP_WEIGHT_ABS_HYSTERESIS: f64 = 0.002;
+const HEATMAP_LAYOUT_TOL_PX: f32 = 0.25;
 
 struct HeatmapTileSlot {
     root: NodeId,
@@ -38,7 +46,10 @@ struct HeatmapTileSlot {
     val_label: NodeId,
     bound_topic: Rc<RefCell<Option<MarketIndexTopic>>>,
     visible: bool,
+    taffy_rect: LogicalRect,
     last_rect: LogicalRect,
+    last_tx: f32,
+    last_ty: f32,
     last_topic: Option<MarketIndexTopic>,
     last_version: u64,
     last_bg: Option<ui::color::Color>,
@@ -55,6 +66,11 @@ pub struct HeatmapViewDom {
     stage: NodeId,
     tiles: Vec<HeatmapTileSlot>,
     items_scratch: Vec<UniverseId>,
+    cached_tiles: Vec<HeatmapTileGeom>,
+    last_norm_weights: Vec<(UniverseId, f64)>,
+    next_norm_weights: Vec<(UniverseId, f64)>,
+    last_squarify_s: f64,
+    has_layout: bool,
     last_bounds: LogicalRect,
     last_sizing: HeatmapSizing,
     last_projection_ver: u64,
@@ -69,6 +85,11 @@ impl HeatmapViewDom {
             stage,
             tiles: Vec::new(),
             items_scratch: Vec::with_capacity(MAX_HEATMAP_TILES),
+            cached_tiles: Vec::with_capacity(MAX_HEATMAP_TILES),
+            last_norm_weights: Vec::with_capacity(MAX_HEATMAP_TILES),
+            next_norm_weights: Vec::with_capacity(MAX_HEATMAP_TILES),
+            last_squarify_s: f64::NEG_INFINITY,
+            has_layout: false,
             last_bounds: LogicalRect::ZERO,
             last_sizing: HeatmapSizing::Equal,
             last_projection_ver: u64::MAX,
@@ -195,7 +216,10 @@ impl HeatmapViewDom {
             val_label,
             bound_topic,
             visible: false,
+            taffy_rect: LogicalRect::ZERO,
             last_rect: LogicalRect::ZERO,
+            last_tx: f32::NAN,
+            last_ty: f32::NAN,
             last_topic: None,
             last_version: 0,
             last_bg: None,
@@ -272,13 +296,46 @@ impl HeatmapViewDom {
         let bounds_changed = !rects_close(bounds, self.last_bounds);
         let sizing_changed = self.last_sizing != config.heatmap_sizing;
         let proj_changed = self.last_projection_ver != engine.projection_version();
-        let weights_changed = weighted && self.last_data_ver != data_ver;
+        let now_s = window.clock_s();
+        let structural_rebuild =
+            bounds_changed || sizing_changed || proj_changed || !self.has_layout;
+        let weights_rebuild = if !structural_rebuild && weighted && self.last_data_ver != data_ver {
+            let cooldown_elapsed = !self.last_squarify_s.is_finite()
+                || now_s < self.last_squarify_s
+                || (now_s - self.last_squarify_s) >= HEATMAP_RESQUARIFY_COOLDOWN_S;
+            if cooldown_elapsed {
+                compute_normalized_weights(
+                    engine,
+                    &self.items_scratch[..needed],
+                    &mut self.next_norm_weights,
+                );
+                weights_exceed_hysteresis(&self.last_norm_weights, &self.next_norm_weights)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
 
-        if bounds_changed || sizing_changed || proj_changed || weights_changed {
+        if structural_rebuild || weights_rebuild {
             self.last_bounds = bounds;
             self.last_sizing = config.heatmap_sizing;
             self.last_projection_ver = engine.projection_version();
             self.last_data_ver = data_ver;
+            self.has_layout = true;
+            if weighted {
+                if !weights_rebuild {
+                    compute_normalized_weights(
+                        engine,
+                        &self.items_scratch[..needed],
+                        &mut self.next_norm_weights,
+                    );
+                }
+                std::mem::swap(&mut self.last_norm_weights, &mut self.next_norm_weights);
+                self.last_squarify_s = now_s;
+            } else {
+                self.last_norm_weights.clear();
+            }
             compute_heatmap_layout_into(
                 engine,
                 &self.items_scratch[..needed],
@@ -286,6 +343,8 @@ impl HeatmapViewDom {
                 weighted,
                 scratch,
             );
+            self.cached_tiles.clear();
+            self.cached_tiles.extend_from_slice(&scratch.heatmap_tiles);
             bump_heatmap_layout_rebuild();
         } else {
             self.last_data_ver = data_ver;
@@ -295,22 +354,27 @@ impl HeatmapViewDom {
         let r = theme.radius.base;
         let sp = theme.spacing;
         let scheme = theme.config.market_scheme;
-        let tile_count = scratch.heatmap_tiles.len().min(self.tiles.len());
+        let tile_count = self.cached_tiles.len().min(self.tiles.len());
 
         for (slot_idx, slot) in self.tiles.iter_mut().enumerate() {
             if slot_idx >= tile_count {
                 if slot.visible {
                     slot.visible = false;
+                    slot.taffy_rect = LogicalRect::ZERO;
                     slot.last_rect = LogicalRect::ZERO;
+                    slot.last_tx = f32::NAN;
+                    slot.last_ty = f32::NAN;
                     slot.last_topic = None;
                     *slot.bound_topic.borrow_mut() = None;
                     let _ = window.set_layout_style(slot.root, ls().display_none());
+                    window.set_motion_scalar(slot.root, PropertyKind::TranslateX, 0.0);
+                    window.set_motion_scalar(slot.root, PropertyKind::TranslateY, 0.0);
                     window.set_pointer_transparent(slot.root, true);
                     window.set_a11y_hidden(slot.root, true);
                 }
                 continue;
             }
-            let tile = scratch.heatmap_tiles[slot_idx];
+            let tile = self.cached_tiles[slot_idx];
             let id = tile.id;
             let topic = engine.topic(id);
             let ver = engine.item_version(id);
@@ -331,8 +395,16 @@ impl HeatmapViewDom {
                 window.set_a11y_hidden(slot.root, false);
             }
 
-            if !was_visible || !rects_close(slot.last_rect, tile.rect) {
+            let size_changed = !was_visible
+                || (slot.taffy_rect.size.width.0 - tile.rect.size.width.0).abs()
+                    > HEATMAP_LAYOUT_TOL_PX
+                || (slot.taffy_rect.size.height.0 - tile.rect.size.height.0).abs()
+                    > HEATMAP_LAYOUT_TOL_PX;
+            if size_changed {
+                slot.taffy_rect = tile.rect;
                 slot.last_rect = tile.rect;
+                slot.last_tx = 0.0;
+                slot.last_ty = 0.0;
                 let tw = (tile.rect.size.width.0 - 2.0).max(8.0);
                 let th = (tile.rect.size.height.0 - 2.0).max(8.0);
                 let _ = window.set_layout_style(
@@ -345,6 +417,21 @@ impl HeatmapViewDom {
                         .justify_center()
                         .overflow_hidden(),
                 );
+                window.set_motion_scalar(slot.root, PropertyKind::TranslateX, 0.0);
+                window.set_motion_scalar(slot.root, PropertyKind::TranslateY, 0.0);
+            } else {
+                let next_tx = tile.rect.origin.x.0 - slot.taffy_rect.origin.x.0;
+                let next_ty = tile.rect.origin.y.0 - slot.taffy_rect.origin.y.0;
+                if slot.last_tx.is_nan()
+                    || (slot.last_tx - next_tx).abs() > HEATMAP_LAYOUT_TOL_PX
+                    || (slot.last_ty - next_ty).abs() > HEATMAP_LAYOUT_TOL_PX
+                {
+                    slot.last_tx = next_tx;
+                    slot.last_ty = next_ty;
+                    slot.last_rect = tile.rect;
+                    window.set_motion_scalar(slot.root, PropertyKind::TranslateX, next_tx);
+                    window.set_motion_scalar(slot.root, PropertyKind::TranslateY, next_ty);
+                }
             }
 
             let show_name = tile.rect.size.width.0 >= 76.0 && tile.rect.size.height.0 >= 54.0;
@@ -377,7 +464,8 @@ impl HeatmapViewDom {
                 *slot.bound_topic.borrow_mut() = Some(topic.clone());
             }
 
-            let (bg, fg) = heatmap_tile_colors(tile.norm_move, dir, false, is_overflow, theme);
+            let norm_move = quote.map_or(0.0, |q| normalized_move(q, ac));
+            let (bg, fg) = heatmap_tile_colors(norm_move, dir, false, is_overflow, theme);
             if force_styles
                 || topic_changed
                 || version_changed
@@ -453,4 +541,44 @@ impl HeatmapViewDom {
     pub fn tile_root(&self, idx: usize) -> Option<NodeId> {
         self.tiles.get(idx).map(|t| t.root)
     }
+}
+
+fn compute_normalized_weights(
+    engine: &MarketIndicesEngine,
+    items: &[UniverseId],
+    out: &mut Vec<(UniverseId, f64)>,
+) {
+    out.clear();
+    let mut sum = 0.0_f64;
+    for &id in items {
+        let ac = engine.asset_class(id);
+        let mag = engine
+            .quote(id)
+            .map_or(0.0, |q| normalized_move(q, ac).abs())
+            .max(TREEMAP_MIN_WEIGHT);
+        sum += mag;
+        out.push((id, mag));
+    }
+    if sum.is_finite() && sum > 0.0 {
+        let inv = 1.0 / sum;
+        for (_, w) in out.iter_mut() {
+            *w *= inv;
+        }
+    }
+}
+
+fn weights_exceed_hysteresis(prev: &[(UniverseId, f64)], next: &[(UniverseId, f64)]) -> bool {
+    if prev.len() != next.len() {
+        return true;
+    }
+    for (&(id_a, wa), &(id_b, wb)) in prev.iter().zip(next.iter()) {
+        if id_a != id_b {
+            return true;
+        }
+        let threshold = (wa * HEATMAP_WEIGHT_REL_HYSTERESIS).max(HEATMAP_WEIGHT_ABS_HYSTERESIS);
+        if (wb - wa).abs() > threshold {
+            return true;
+        }
+    }
+    false
 }

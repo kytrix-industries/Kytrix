@@ -24,6 +24,8 @@ use crate::{
 
 pub const MAX_TRADE_RING: usize = 500;
 const MAX_SEEN_IDS: usize = MAX_TRADE_RING * 2;
+pub const MAX_CURVE_POINTS: usize = 8_192;
+const CURVE_PRUNE_SLOP: usize = 512;
 pub const DEPTH_BAR_REST_OPACITY: f32 = 0.32;
 pub const DEPTH_BAR_FLASH_PEAK_OPACITY: f32 = 1.0;
 pub const DEPTH_FLASH_DURATION_S: f64 = 0.34;
@@ -97,6 +99,13 @@ impl CurveSeries {
             }
         }
 
+        if self.timestamps.len() > MAX_CURVE_POINTS + CURVE_PRUNE_SLOP {
+            let excess = self.timestamps.len() - MAX_CURVE_POINTS;
+            self.timestamps.drain(..excess);
+            self.probs.drain(..excess);
+            changed = true;
+        }
+
         if changed {
             self.recompute_stats();
         }
@@ -119,21 +128,46 @@ impl CurveSeries {
 #[derive(Clone, Debug, Default)]
 pub struct SeriesStore {
     pub curves: Vec<CurveSeries>,
-    by_key: AHashMap<(SmolStr, SmolStr), usize>,
+    by_market: AHashMap<SmolStr, Vec<(SmolStr, usize)>>,
     scratch_points: Vec<(i64, f64)>,
 }
 
 impl SeriesStore {
     pub fn clear(&mut self) {
         self.curves.clear();
-        self.by_key.clear();
+        self.by_market.clear();
     }
 
     pub fn get(&self, market_id: &str, leg_id: &str) -> Option<&CurveSeries> {
-        let idx = self
-            .by_key
-            .get(&(SmolStr::new(market_id), SmolStr::new(leg_id)))?;
+        let legs = self.by_market.get(market_id)?;
+        let (_, idx) = legs.iter().find(|(l, _)| l.as_str() == leg_id)?;
         self.curves.get(*idx)
+    }
+
+    fn find_curve_idx(&self, market_id: &str, leg_id: &str) -> Option<usize> {
+        let legs = self.by_market.get(market_id)?;
+        legs.iter()
+            .find(|(l, _)| l.as_str() == leg_id)
+            .map(|(_, idx)| *idx)
+    }
+
+    pub fn prune_unreferenced(&mut self, keep_legs: &[PredictionLegRef]) -> bool {
+        if self.curves.len() <= MAX_CHART_CURVES * 2 {
+            return false;
+        }
+        let before = self.curves.len();
+        self.curves.retain(|c| keep_legs.contains(&c.leg));
+        if self.curves.len() == before {
+            return false;
+        }
+        self.by_market.clear();
+        for (idx, curve) in self.curves.iter().enumerate() {
+            self.by_market
+                .entry(curve.leg.market.market_id.clone())
+                .or_default()
+                .push((curve.leg.leg_id.clone(), idx));
+        }
+        true
     }
 
     pub fn ingest_series(
@@ -141,12 +175,26 @@ impl SeriesStore {
         series_list: &[PredictionSeries],
         labels: &[(SmolStr, SmolStr, SmolStr)],
     ) -> bool {
+        self.ingest_series_with_lookup(series_list, |market_id, leg_id| {
+            labels
+                .iter()
+                .find(|(m, l, _)| m.as_str() == market_id && l.as_str() == leg_id)
+                .map(|(_, _, name)| name.clone())
+        })
+    }
+
+    pub fn ingest_series_with_lookup<F>(
+        &mut self,
+        series_list: &[PredictionSeries],
+        mut label_lookup: F,
+    ) -> bool
+    where
+        F: FnMut(&str, &str) -> Option<SmolStr>,
+    {
         let mut any_changed = false;
         for series in series_list {
-            let key = (
-                series.leg.market.market_id.clone(),
-                series.leg.leg_id.clone(),
-            );
+            let market_id = series.leg.market.market_id.as_str();
+            let leg_id = series.leg.leg_id.as_str();
             self.scratch_points.clear();
             self.scratch_points.reserve(series.points.len());
             for pt in &series.points {
@@ -158,14 +206,12 @@ impl SeriesStore {
             }
             self.scratch_points.sort_unstable_by_key(|&(t, _)| t);
 
-            let idx = if let Some(&existing) = self.by_key.get(&key) {
+            let idx = if let Some(existing) = self.find_curve_idx(market_id, leg_id) {
                 existing
             } else {
                 let color_idx = (self.curves.len() % MAX_CHART_CURVES) as u8;
-                let label = labels
-                    .iter()
-                    .find(|(m, l, _)| m == &key.0 && l == &key.1)
-                    .map_or_else(|| series.leg.leg_id.clone(), |(_, _, name)| name.clone());
+                let label =
+                    label_lookup(market_id, leg_id).unwrap_or_else(|| series.leg.leg_id.clone());
                 let idx = self.curves.len();
                 self.curves.push(CurveSeries {
                     leg: series.leg.clone(),
@@ -176,7 +222,10 @@ impl SeriesStore {
                     last_prob: None,
                     change_24h: None,
                 });
-                self.by_key.insert(key, idx);
+                self.by_market
+                    .entry(series.leg.market.market_id.clone())
+                    .or_default()
+                    .push((series.leg.leg_id.clone(), idx));
                 any_changed = true;
                 idx
             };
@@ -284,10 +333,8 @@ impl SeriesStore {
     }
 
     pub fn color_idx_for_market(&self, market_id: &str) -> Option<u8> {
-        self.curves
-            .iter()
-            .find(|c| c.leg.market.market_id == market_id)
-            .map(|c| c.color_idx)
+        let (_, idx) = self.by_market.get(market_id)?.first()?;
+        self.curves.get(*idx).map(|c| c.color_idx)
     }
 }
 
@@ -321,6 +368,7 @@ pub struct PredictionBookEngine {
     pub imbalance: f64,
     pub max_total_shares: f64,
     pub has_snapshot: bool,
+    pub revision: u64,
     depth_dirty: bool,
     depth_unit_computed: DepthYAxisUnit,
 }
@@ -346,6 +394,7 @@ impl PredictionBookEngine {
         self.imbalance = 0.0;
         self.max_total_shares = 0.0;
         self.has_snapshot = false;
+        self.revision = self.revision.wrapping_add(1);
         self.depth_dirty = true;
         self.depth_unit_computed = DepthYAxisUnit::Shares;
     }
@@ -628,6 +677,7 @@ impl PredictionBookEngine {
             0.0
         };
         self.max_total_shares = cum_bid_shares.max(cum_ask_shares);
+        self.revision = self.revision.wrapping_add(1);
 
         if compute_depth {
             compute_depth_cumulative(&self.bid_levels_f64, depth_unit, &mut self.depth_bids);
@@ -811,6 +861,7 @@ pub struct TradeTapeStore {
     seen_order: VecDeque<SmolStr>,
     pub buy_notional_total: f64,
     pub sell_notional_total: f64,
+    pub version: u64,
 }
 
 impl TradeTapeStore {
@@ -820,6 +871,7 @@ impl TradeTapeStore {
         self.seen_order.clear();
         self.buy_notional_total = 0.0;
         self.sell_notional_total = 0.0;
+        self.version = self.version.wrapping_add(1);
     }
 
     pub fn ingest_trades(
@@ -889,6 +941,9 @@ impl TradeTapeStore {
             }
             report.inserted += 1;
         }
+        if report.inserted > 0 {
+            self.version = self.version.wrapping_add(1);
+        }
         report
     }
 
@@ -928,12 +983,16 @@ pub struct OutcomeRow {
 pub struct OutcomesIndex {
     pub rows: Vec<OutcomeRow>,
     by_market_id: AHashMap<SmolStr, usize>,
+    cached_groups: Vec<(SmolStr, SmolStr)>,
+    pub version: u64,
 }
 
 impl OutcomesIndex {
     pub fn clear(&mut self) {
         self.rows.clear();
         self.by_market_id.clear();
+        self.cached_groups.clear();
+        self.version = self.version.wrapping_add(1);
     }
 
     pub fn rebuild_from_event(&mut self, event: &PredictionEventDetail) {
@@ -957,6 +1016,19 @@ impl OutcomesIndex {
             let idx = self.rows.len();
             self.by_market_id
                 .insert(market.market.market_id.clone(), idx);
+            if !market.group_key.is_empty()
+                && !self
+                    .cached_groups
+                    .iter()
+                    .any(|(k, _)| k == &market.group_key)
+            {
+                let lbl = if market.group_label.is_empty() {
+                    market.group_key.clone()
+                } else {
+                    market.group_label.clone()
+                };
+                self.cached_groups.push((market.group_key.clone(), lbl));
+            }
             self.rows.push(OutcomeRow {
                 market_id: market.market.market_id.clone(),
                 market_ref: market.market.clone(),
@@ -979,24 +1051,37 @@ impl OutcomesIndex {
                 resolved_outcome: market.resolved_outcome.clone(),
             });
         }
+        self.version = self.version.wrapping_add(1);
     }
 
     pub fn sync_from_series(&mut self, series: &SeriesStore) {
+        let mut changed = false;
         for row in &mut self.rows {
             if let Some(curve) = series.get(row.market_id.as_str(), row.yes_leg_id.as_str()) {
-                if let Some(last) = curve.last_prob {
+                if let Some(last) = curve.last_prob
+                    && row.prob.map(f64::to_bits) != Some(last.to_bits())
+                {
                     row.prob = Some(last);
+                    changed = true;
                 }
-                if curve.change_24h.is_some() {
+                if curve.change_24h.is_some()
+                    && row.change_24h.map(f64::to_bits) != curve.change_24h.map(f64::to_bits)
+                {
                     row.change_24h = curve.change_24h;
+                    changed = true;
                 }
             }
             if let Some(no_leg_id) = row.no_leg_id.as_ref()
                 && let Some(curve) = series.get(row.market_id.as_str(), no_leg_id.as_str())
                 && let Some(last) = curve.last_prob
+                && row.no_prob.map(f64::to_bits) != Some(last.to_bits())
             {
                 row.no_prob = Some(last);
+                changed = true;
             }
+        }
+        if changed {
+            self.version = self.version.wrapping_add(1);
         }
     }
 
@@ -1037,19 +1122,12 @@ impl OutcomesIndex {
         });
     }
 
+    pub fn groups_slice(&self) -> &[(SmolStr, SmolStr)] {
+        &self.cached_groups
+    }
+
     pub fn groups(&self) -> Vec<(SmolStr, SmolStr)> {
-        let mut out: Vec<(SmolStr, SmolStr)> = Vec::new();
-        for row in &self.rows {
-            if !row.group_key.is_empty() && !out.iter().any(|(k, _)| k == &row.group_key) {
-                let lbl = if row.group_label.is_empty() {
-                    row.group_key.clone()
-                } else {
-                    row.group_label.clone()
-                };
-                out.push((row.group_key.clone(), lbl));
-            }
-        }
-        out
+        self.cached_groups.clone()
     }
 
     pub fn overround(&self, mutually_exclusive: bool) -> Option<OverroundSummary> {

@@ -1,4 +1,7 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use i18n::locale::Locale;
 use market_model::venue::VenueId;
@@ -52,6 +55,7 @@ const HOVER_SECTION_HEIGHT_PX: f32 = 1.0
     + HOVER_SECTION_GAP_PX
     + HOVER_QUOTE_ROW_HEIGHT_PX;
 const MAX_CARD_VENUES: usize = VenueId::ALL.len();
+pub const POINTER_MOVE_EPSILON_PX: f32 = 1.0;
 
 #[derive(Clone, Debug)]
 pub enum UiAction {
@@ -93,7 +97,10 @@ pub struct BodyHandles {
     pub empty_kind: EmptyStateKind,
     pub treemap_visible: bool,
     pub treemap_items: Vec<TreemapItem>,
+    pub cached_tiles_version: u64,
     pub cached_locale: Locale,
+    pub hovered_tile_cell: Rc<Cell<Option<usize>>>,
+    pub last_pointer_pos_cell: Rc<Cell<Option<LogicalPoint>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -142,6 +149,7 @@ pub struct ToolbarSyncState<'a> {
 
 pub struct BodySyncState<'a> {
     pub tiles: &'a [HeatmapTile],
+    pub tiles_version: u64,
     pub awaiting_market: bool,
     pub selected_empty: bool,
     pub has_loaded_snapshot: bool,
@@ -399,9 +407,20 @@ pub fn mount_body(
         VisualStyle::default(),
     );
 
+    let hovered_tile_cell: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
+    let last_pointer_pos_cell: Rc<Cell<Option<LogicalPoint>>> = Rc::new(Cell::new(None));
+
     let q_hover = Rc::clone(actions);
     let d_hover = dispatcher.clone();
+    let h_hover = Rc::clone(&hovered_tile_cell);
+    let p_hover = Rc::clone(&last_pointer_pos_cell);
     let on_hover: TreemapHoverCallback = Rc::new(RefCell::new(move |idx: Option<usize>| {
+        if h_hover.replace(idx) == idx {
+            return;
+        }
+        if idx.is_none() {
+            p_hover.set(None);
+        }
         q_hover.borrow_mut().push(UiAction::HoverTile(idx));
         d_hover.wake();
     }));
@@ -410,31 +429,41 @@ pub fn mount_body(
     treemap_pool.set_visible(ctx.window, false);
     let treemap_root = treemap_pool.root();
 
-    let q_move_t = Rc::clone(actions);
-    let d_move_t = dispatcher.clone();
+    let q_leave = Rc::clone(actions);
+    let d_leave = dispatcher.clone();
+    let h_leave = Rc::clone(&hovered_tile_cell);
+    let p_leave = Rc::clone(&last_pointer_pos_cell);
     ctx.window
         .on_event(treemap_root, EventPhase::Target, move |ev, _| {
-            match ev.event {
-                RoutedEvent::PointerMove { position, .. } => {
-                    q_move_t.borrow_mut().push(UiAction::PointerMove(position));
-                    d_move_t.wake();
+            if matches!(ev.event, RoutedEvent::PointerLeave) {
+                let had_hover = h_leave.replace(None).is_some();
+                let had_pos = p_leave.replace(None).is_some();
+                if had_hover || had_pos {
+                    q_leave.borrow_mut().push(UiAction::PointerLeave);
+                    d_leave.wake();
                 }
-                RoutedEvent::PointerLeave => {
-                    q_move_t.borrow_mut().push(UiAction::PointerLeave);
-                    d_move_t.wake();
-                }
-                _ => {}
             }
             Propagation::Continue
         });
 
-    let q_move_b = Rc::clone(actions);
-    let d_move_b = dispatcher.clone();
+    let q_move = Rc::clone(actions);
+    let d_move = dispatcher.clone();
+    let h_move = Rc::clone(&hovered_tile_cell);
+    let p_move = Rc::clone(&last_pointer_pos_cell);
     ctx.window
-        .on_event(treemap_root, EventPhase::Bubble, move |ev, _| {
-            if let RoutedEvent::PointerMove { position, .. } = ev.event {
-                q_move_b.borrow_mut().push(UiAction::PointerMove(position));
-                d_move_b.wake();
+        .on_event(container, EventPhase::Capture, move |ev, _| {
+            if let RoutedEvent::PointerMove { position, .. } = ev.event
+                && h_move.get().is_some()
+            {
+                let moved_enough = p_move.get().is_none_or(|prev| {
+                    (prev.x.0 - position.x.0).abs() > POINTER_MOVE_EPSILON_PX
+                        || (prev.y.0 - position.y.0).abs() > POINTER_MOVE_EPSILON_PX
+                });
+                if moved_enough {
+                    p_move.set(Some(position));
+                    q_move.borrow_mut().push(UiAction::PointerMove(position));
+                    d_move.wake();
+                }
             }
             Propagation::Continue
         });
@@ -458,7 +487,10 @@ pub fn mount_body(
         empty_kind: EmptyStateKind::Hidden,
         treemap_visible: false,
         treemap_items: Vec::new(),
+        cached_tiles_version: 0,
         cached_locale: lang.current(),
+        hovered_tile_cell,
+        last_pointer_pos_cell,
     }
 }
 
@@ -532,16 +564,21 @@ pub fn sync_body(ctx: &mut UiContext<'_>, handles: &mut BodyHandles, state: &Bod
         else {
             return;
         };
-        handles.treemap_items.clear();
-        handles
-            .treemap_items
-            .extend(state.tiles.iter().map(|tile| TreemapItem {
-                id: tile.base_label.clone(),
-                title: tile.base_label.clone(),
-                subtitle: tile.notional_label.clone(),
-                weight: tile.notional_weight,
-                tone: tile.direction.to_treemap_tone(),
-            }));
+        if handles.cached_tiles_version != state.tiles_version
+            || handles.treemap_items.len() != state.tiles.len()
+        {
+            handles.treemap_items.clear();
+            handles
+                .treemap_items
+                .extend(state.tiles.iter().map(|tile| TreemapItem {
+                    id: tile.base_label.clone(),
+                    title: tile.base_label.clone(),
+                    subtitle: tile.notional_label.clone(),
+                    weight: tile.notional_weight,
+                    tone: tile.direction.to_treemap_tone(),
+                }));
+            handles.cached_tiles_version = state.tiles_version;
+        }
         handles.treemap_pool.sync(
             ctx,
             &handles.treemap_items,
@@ -551,6 +588,7 @@ pub fn sync_body(ctx: &mut UiContext<'_>, handles: &mut BodyHandles, state: &Bod
         );
     } else if !handles.treemap_items.is_empty() {
         handles.treemap_items.clear();
+        handles.cached_tiles_version = 0;
         handles.treemap_pool.sync(
             ctx,
             &handles.treemap_items,

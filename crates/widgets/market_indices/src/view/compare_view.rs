@@ -16,8 +16,8 @@ use ui::{
     event::PointerButton,
     interaction::{EventPhase, Propagation, RoutedEvent},
     kit::context::UiContext,
-    math::{LogicalEdges, LogicalPoint, clamp_f32, px},
-    style::{Cursor, TransformStyle, VisualStyle},
+    math::{LogicalEdges, clamp_f32, px},
+    style::Cursor,
     text::shaper::TextAlign,
     theme::{MarketColorScheme, SurfaceRole, TextRole, Theme, blend_over},
     tree::NodeId,
@@ -73,6 +73,7 @@ struct MoverRowSlot {
     last_code: SmolStr,
     last_name: SmolStr,
     last_val: SmolStr,
+    last_bar_key: Option<(i16, MarketIndexDirection, MarketColorScheme)>,
 }
 
 struct CompareTooltipRow {
@@ -636,6 +637,7 @@ impl CompareViewDom {
             last_code: SmolStr::new_static(""),
             last_name: SmolStr::new_static(""),
             last_val: SmolStr::new_static(""),
+            last_bar_key: None,
         }
     }
 
@@ -696,7 +698,9 @@ impl CompareViewDom {
         );
         if rebuilt {
             bump_compare_base_rebuild();
-            window.set_chart(self.base_chart_node, self.chart_geom.base_content.clone());
+            if let Some(content) = self.chart_geom.take_base_content() {
+                window.set_chart(self.base_chart_node, content);
+            }
             self.sync_axes(window, theme);
         }
         if rebuilt || force_styles {
@@ -929,13 +933,7 @@ impl CompareViewDom {
         let next_ty = -frac;
         if force_styles || (self.last_movers_ty - next_ty).abs() > 0.05 {
             self.last_movers_ty = next_ty;
-            let _ = window.set_visual_style(
-                self.movers_rows_layer,
-                VisualStyle::default().with_transform(TransformStyle {
-                    translate: LogicalPoint::new(px(0.0), px(next_ty)),
-                    ..TransformStyle::default()
-                }),
-            );
+            window.set_motion_scalar(self.movers_rows_layer, PropertyKind::TranslateY, next_ty);
         }
 
         let mut s_idx = 0usize;
@@ -1018,8 +1016,12 @@ impl CompareViewDom {
 
                 let pct = quote.and_then(|q| q.change_percent()).unwrap_or(0.0);
                 let ratio = (pct / max_abs).clamp(-1.0, 1.0) as f32;
-                let bar = build_diverging_bar(ratio, dir, theme);
-                window.set_chart(slot.bar_chart, bar);
+                let bar_key = ((ratio * 500.0).round() as i16, dir, scheme);
+                if force_styles || slot.last_bar_key != Some(bar_key) {
+                    slot.last_bar_key = Some(bar_key);
+                    let bar = build_diverging_bar(ratio, dir, theme);
+                    window.set_chart(slot.bar_chart, bar);
+                }
             }
         }
 
@@ -1151,20 +1153,21 @@ fn build_diverging_bar(ratio: f32, dir: MarketIndexDirection, theme: &Theme) -> 
     let mut content = ChartContent::new();
     let p = theme.palette;
     let mid_x = MOVER_BAR_W * 0.5;
-    content.push_bars(vec![BarInstance::volume_bar(
+    let mut bars = Vec::with_capacity(3);
+    bars.push(BarInstance::volume_bar(
         mid_x,
         MOVER_BAR_W - 2.0,
         MOVER_BAR_H * 0.5 - 1.0,
         MOVER_BAR_H * 0.5 + 1.0,
         p.divider,
-    )]);
-    content.push_bars(vec![BarInstance::volume_bar(
+    ));
+    bars.push(BarInstance::volume_bar(
         mid_x,
         1.5,
         1.0,
         MOVER_BAR_H - 1.0,
         p.text_muted,
-    )]);
+    ));
     let span = (ratio.abs() * (mid_x - 3.0)).max(if ratio.abs() > 0.001 { 2.0 } else { 0.0 });
     if span > 0.5 {
         let col = direction_color(dir, p.text_muted, theme);
@@ -1173,13 +1176,14 @@ fn build_diverging_bar(ratio: f32, dir: MarketIndexDirection, theme: &Theme) -> 
         } else {
             mid_x - span * 0.5
         };
-        content.push_bars(vec![BarInstance::volume_bar(
+        bars.push(BarInstance::volume_bar(
             center_x,
             span,
             2.0,
             MOVER_BAR_H - 2.0,
             col,
-        )]);
+        ));
     }
+    content.push_bars(bars);
     content
 }

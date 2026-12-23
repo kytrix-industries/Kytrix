@@ -78,7 +78,11 @@ fn sparkline_and_range_bar_produce_valid_chart_layers() {
         12.0,
         &theme,
     );
-    assert!(rb.layers.len() >= 3);
+    assert_eq!(rb.layers.len(), 2);
+    assert!(matches!(
+        &rb.layers[0],
+        ui::chart::ChartLayer::Bars(bars) if bars.len() == 3
+    ));
 }
 
 #[test]
@@ -158,6 +162,7 @@ fn compare_and_inspector_geometries_cache_base_and_rebuild_only_on_change() {
         ts(1_700_000_120_000),
         true,
     );
+    engine.resolve_compare(&cfg);
 
     let mut cmp = CompareChartGeom::new();
     assert!(cmp.rebuild_if_needed(
@@ -293,6 +298,7 @@ fn compare_snapped_indices_binary_search_matches_nearest_point() {
         ts(1_700_001_200_000),
         true,
     );
+    engine.resolve_compare(&cfg);
 
     let mut cmp = CompareChartGeom::new();
     assert!(cmp.rebuild_if_needed(

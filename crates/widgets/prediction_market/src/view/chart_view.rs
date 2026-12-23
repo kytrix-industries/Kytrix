@@ -56,6 +56,10 @@ struct ReadoutRowDom {
     dot: NodeId,
     label: NodeId,
     value: NodeId,
+    visible: bool,
+    last_color: Option<Color>,
+    last_label: SmolStr,
+    last_value: SmolStr,
 }
 
 pub struct ChartView {
@@ -68,13 +72,22 @@ pub struct ChartView {
     right_pills: Vec<RightPillDom>,
     hover_y_pill: NodeId,
     hover_y_text: NodeId,
+    hover_y_visible: bool,
+    last_hover_y_text: SmolStr,
     hover_x_pill: NodeId,
     hover_x_text: NodeId,
+    hover_x_visible: bool,
+    last_hover_x_text: SmolStr,
     ruler_pill: NodeId,
     ruler_text: NodeId,
+    ruler_visible: bool,
+    last_ruler_text: SmolStr,
     readout_box: NodeId,
     readout_ts: NodeId,
+    readout_visible: bool,
+    last_readout_ts: SmolStr,
     readout_rows: Vec<ReadoutRowDom>,
+    active_readout_count: usize,
     back_latest_btn: ButtonHandle,
     back_latest_visible: bool,
     pub last_rect: LogicalRect,
@@ -388,6 +401,10 @@ impl ChartView {
                 dot,
                 label,
                 value,
+                visible: false,
+                last_color: None,
+                last_label: SmolStr::new_static(""),
+                last_value: SmolStr::new_static(""),
             });
         }
 
@@ -519,19 +536,32 @@ impl ChartView {
             right_pills,
             hover_y_pill,
             hover_y_text,
+            hover_y_visible: false,
+            last_hover_y_text: SmolStr::new_static(""),
             hover_x_pill,
             hover_x_text,
+            hover_x_visible: false,
+            last_hover_x_text: SmolStr::new_static(""),
             ruler_pill,
             ruler_text,
+            ruler_visible: false,
+            last_ruler_text: SmolStr::new_static(""),
             readout_box,
             readout_ts,
+            readout_visible: false,
+            last_readout_ts: SmolStr::new_static(""),
             readout_rows,
+            active_readout_count: 0,
             back_latest_btn,
             back_latest_visible: false,
             last_rect: LogicalRect::ZERO,
             last_plot: PlotRect::default(),
             last_x_dragging: false,
         }
+    }
+
+    pub fn set_base_chart_content(&self, window: &mut Window, content: ChartContent) {
+        window.set_chart(self.base_chart_node, content);
     }
 
     pub fn chart_bounds(&self, window: &Window) -> (f32, f32) {
@@ -675,75 +705,129 @@ impl ChartView {
         window.set_chart(self.hover_chart_node, hover.content);
 
         if let (Some(y), Some(prob_s)) = (hover.hover_y, hover.hover_prob_text) {
-            window.set_text_paint_only(self.hover_y_text, prob_s);
+            if self.last_hover_y_text != prob_s {
+                self.last_hover_y_text = prob_s.clone();
+                window.set_text_paint_only(self.hover_y_text, prob_s);
+            }
             window.set_motion_scalar(
                 self.hover_y_pill,
                 PropertyKind::TranslateY,
                 (y - PILL_HEIGHT * 0.5).max(0.0),
             );
-            window.set_motion_scalar(self.hover_y_pill, PropertyKind::Opacity, 1.0);
-        } else {
+            if !self.hover_y_visible {
+                self.hover_y_visible = true;
+                window.set_motion_scalar(self.hover_y_pill, PropertyKind::Opacity, 1.0);
+            }
+        } else if self.hover_y_visible {
+            self.hover_y_visible = false;
             window.set_motion_scalar(self.hover_y_pill, PropertyKind::Opacity, 0.0);
         }
 
         if let (Some(x), Some(ts_s)) = (hover.hover_x, hover.hover_ts_text.as_ref()) {
-            window.set_text_paint_only(self.hover_x_text, ts_s.as_str());
+            if self.last_hover_x_text != *ts_s {
+                self.last_hover_x_text = ts_s.clone();
+                window.set_text_paint_only(self.hover_x_text, ts_s.as_str());
+            }
             window.set_motion_scalar(
                 self.hover_x_pill,
                 PropertyKind::TranslateX,
-                (x - 38.0).clamp(2.0, (self.last_plot.right() - 78.0).max(2.0)),
+                clamp_f32(x - 38.0, 2.0, (self.last_plot.right() - 78.0).max(2.0)),
             );
-            window.set_motion_scalar(self.hover_x_pill, PropertyKind::Opacity, 1.0);
-        } else {
+            if !self.hover_x_visible {
+                self.hover_x_visible = true;
+                window.set_motion_scalar(self.hover_x_pill, PropertyKind::Opacity, 1.0);
+            }
+        } else if self.hover_x_visible {
+            self.hover_x_visible = false;
             window.set_motion_scalar(self.hover_x_pill, PropertyKind::Opacity, 0.0);
         }
 
         if let Some(ruler) = hover.ruler_readout {
-            window.set_text_paint_only(
-                self.ruler_text,
-                SmolStr::from(format!(
-                    "{} ({}, {})",
-                    ruler.delta_prob_text, ruler.delta_pct_text, ruler.delta_time_text
-                )),
-            );
+            let txt = SmolStr::from(format!(
+                "{} ({}, {})",
+                ruler.delta_prob_text, ruler.delta_pct_text, ruler.delta_time_text
+            ));
+            if self.last_ruler_text != txt {
+                self.last_ruler_text = txt.clone();
+                window.set_text_paint_only(self.ruler_text, txt);
+            }
             window.set_motion_scalar(
                 self.ruler_pill,
                 PropertyKind::TranslateX,
-                (ruler.x - 54.0).clamp(4.0, (self.last_plot.right() - 140.0).max(4.0)),
+                clamp_f32(
+                    ruler.x - 54.0,
+                    4.0,
+                    (self.last_plot.right() - 140.0).max(4.0),
+                ),
             );
             window.set_motion_scalar(
                 self.ruler_pill,
                 PropertyKind::TranslateY,
-                (ruler.y - 28.0).clamp(4.0, (self.last_plot.bottom() - 28.0).max(4.0)),
+                clamp_f32(
+                    ruler.y - 28.0,
+                    4.0,
+                    (self.last_plot.bottom() - 28.0).max(4.0),
+                ),
             );
-            window.set_motion_scalar(self.ruler_pill, PropertyKind::Opacity, 1.0);
-        } else {
+            if !self.ruler_visible {
+                self.ruler_visible = true;
+                window.set_motion_scalar(self.ruler_pill, PropertyKind::Opacity, 1.0);
+            }
+        } else if self.ruler_visible {
+            self.ruler_visible = false;
             window.set_motion_scalar(self.ruler_pill, PropertyKind::Opacity, 0.0);
         }
 
         if let Some(x_h) = hover.hover_x
             && !hover.curve_readouts.is_empty()
         {
-            if let Some(ts_s) = hover.hover_ts_text {
+            if let Some(ts_s) = hover.hover_ts_text
+                && self.last_readout_ts != ts_s
+            {
+                self.last_readout_ts = ts_s.clone();
                 window.set_text_paint_only(self.readout_ts, ts_s);
             }
-            for (i, row) in self.readout_rows.iter().enumerate() {
+            let new_count = hover.curve_readouts.len().min(self.readout_rows.len());
+            let limit = new_count
+                .max(self.active_readout_count)
+                .min(self.readout_rows.len());
+            for (i, row) in self.readout_rows.iter_mut().enumerate().take(limit) {
                 if let Some(item) = hover.curve_readouts.get(i) {
-                    let _ = window.set_visual_style(
-                        row.dot,
-                        VisualStyle::default()
-                            .with_background(item.color)
-                            .with_radius(theme.radius.pill),
-                    );
-                    window.set_text_paint_only(row.label, item.label.as_str());
-                    window.set_text_paint_only(row.value, item.value_text.as_str());
-                    window.set_motion_scalar(row.row, PropertyKind::Opacity, 1.0);
-                } else {
-                    window.set_text_paint_only(row.label, "");
-                    window.set_text_paint_only(row.value, "");
+                    if row.last_color != Some(item.color) {
+                        row.last_color = Some(item.color);
+                        let _ = window.set_visual_style(
+                            row.dot,
+                            VisualStyle::default()
+                                .with_background(item.color)
+                                .with_radius(theme.radius.pill),
+                        );
+                    }
+                    if row.last_label != item.label {
+                        row.last_label = item.label.clone();
+                        window.set_text_paint_only(row.label, item.label.as_str());
+                    }
+                    if row.last_value != item.value_text {
+                        row.last_value = item.value_text.clone();
+                        window.set_text_paint_only(row.value, item.value_text.as_str());
+                    }
+                    if !row.visible {
+                        row.visible = true;
+                        window.set_motion_scalar(row.row, PropertyKind::Opacity, 1.0);
+                    }
+                } else if row.visible {
+                    row.visible = false;
+                    if !row.last_label.is_empty() {
+                        row.last_label = SmolStr::new_static("");
+                        window.set_text_paint_only(row.label, "");
+                    }
+                    if !row.last_value.is_empty() {
+                        row.last_value = SmolStr::new_static("");
+                        window.set_text_paint_only(row.value, "");
+                    }
                     window.set_motion_scalar(row.row, PropertyKind::Opacity, 0.0);
                 }
             }
+            self.active_readout_count = new_count;
             let est_w = 190.0f32;
             let plot_left = if self.last_plot.left().is_finite() {
                 self.last_plot.left()
@@ -781,8 +865,12 @@ impl ChartView {
             let ry = clamp_f32(y_h + 10.0, min_y, max_y);
             window.set_motion_scalar(self.readout_box, PropertyKind::TranslateX, rx);
             window.set_motion_scalar(self.readout_box, PropertyKind::TranslateY, ry);
-            window.set_motion_scalar(self.readout_box, PropertyKind::Opacity, 1.0);
-        } else {
+            if !self.readout_visible {
+                self.readout_visible = true;
+                window.set_motion_scalar(self.readout_box, PropertyKind::Opacity, 1.0);
+            }
+        } else if self.readout_visible {
+            self.readout_visible = false;
             window.set_motion_scalar(self.readout_box, PropertyKind::Opacity, 0.0);
         }
     }

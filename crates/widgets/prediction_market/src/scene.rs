@@ -133,6 +133,79 @@ pub struct HoverOverlayOutput {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct CachedBaseCurve {
+    pub curve_idx: usize,
+    pub points: Vec<LogicalPoint>,
+    pub base_color: Color,
+    pub has_beacon: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CachedBaseChart {
+    pub static_layers: ChartContent,
+    pub curves: Vec<CachedBaseCurve>,
+    pub single_curve: bool,
+    pub show_area_fill: bool,
+    pub plot_bottom: f32,
+    pub beacon_width: f32,
+    pub beacon_alpha: f32,
+}
+
+impl CachedBaseChart {
+    pub fn compose_content(&self, hovered_curve_idx: Option<usize>) -> ChartContent {
+        let mut content = self.static_layers.clone();
+        let mut beacons: Vec<DiscInstance> = Vec::with_capacity(self.curves.len());
+        for curve in &self.curves {
+            let is_dimmed = hovered_curve_idx.is_some_and(|h| h != curve.curve_idx);
+            let color = if is_dimmed {
+                curve.base_color.with_opacity(0.28)
+            } else {
+                curve.base_color
+            };
+            if self.single_curve && self.show_area_fill && curve.points.len() >= 2 {
+                content.push_mesh(ColoredMesh::area_strip(
+                    &curve.points,
+                    self.plot_bottom,
+                    color.with_opacity(0.24),
+                    color.with_opacity(0.01),
+                ));
+            }
+            let stroke_w = if self.single_curve || hovered_curve_idx == Some(curve.curve_idx) {
+                2.2
+            } else {
+                1.75
+            };
+            content.push_polyline(PolylineLayer::new(
+                curve.points.clone(),
+                px(stroke_w),
+                color,
+            ));
+            if curve.has_beacon
+                && !is_dimmed
+                && let Some(&last_pt) = curve.points.last()
+            {
+                beacons.push(
+                    DiscInstance::new(last_pt, 3.2, color)
+                        .with_glow(self.beacon_width, self.beacon_alpha),
+                );
+            }
+        }
+        if !beacons.is_empty() {
+            content.push_discs(beacons);
+        }
+        content
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DepthBaseMeta {
+    pub plot: PlotRect,
+    pub x_min: f64,
+    pub x_max: f64,
+    pub y_max: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct DepthBaseOutput {
     pub content: ChartContent,
     pub plot: PlotRect,
@@ -142,6 +215,17 @@ pub struct DepthBaseOutput {
     pub y_ticks: Vec<YTickLabel>,
     pub x_ticks: Vec<XTickLabel>,
     pub mid_x: Option<f32>,
+}
+
+impl DepthBaseOutput {
+    pub const fn meta(&self) -> DepthBaseMeta {
+        DepthBaseMeta {
+            plot: self.plot,
+            x_min: self.x_min,
+            x_max: self.x_max,
+            y_max: self.y_max,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -323,6 +407,26 @@ pub fn build_base_chart_scene(
     params: BaseChartParams<'_>,
     scratch: &mut SceneScratch,
 ) -> BaseChartOutput {
+    build_base_chart_scene_inner(series, viewport, params, scratch, None)
+}
+
+pub fn build_base_chart_scene_with_cache(
+    series: &SeriesStore,
+    viewport: &ChartViewport,
+    params: BaseChartParams<'_>,
+    scratch: &mut SceneScratch,
+    cache: &mut CachedBaseChart,
+) -> BaseChartOutput {
+    build_base_chart_scene_inner(series, viewport, params, scratch, Some(cache))
+}
+
+fn build_base_chart_scene_inner(
+    series: &SeriesStore,
+    viewport: &ChartViewport,
+    params: BaseChartParams<'_>,
+    scratch: &mut SceneScratch,
+    mut cache_out: Option<&mut CachedBaseChart>,
+) -> BaseChartOutput {
     let BaseChartParams {
         theme,
         total_w,
@@ -353,6 +457,10 @@ pub fn build_base_chart_scene(
     });
 
     if !has_series_data {
+        if let Some(cache) = cache_out.as_deref_mut() {
+            cache.static_layers = ChartContent::new();
+            cache.curves.clear();
+        }
         return BaseChartOutput {
             content,
             plot,
@@ -460,6 +568,16 @@ pub fn build_base_chart_scene(
         }
     }
 
+    if let Some(cache) = cache_out.as_deref_mut() {
+        cache.static_layers = content.clone();
+        cache.curves.clear();
+        cache.single_curve = single_curve;
+        cache.show_area_fill = show_area_fill;
+        cache.plot_bottom = plot.bottom();
+        cache.beacon_width = theme.palette.glow.beacon_width;
+        cache.beacon_alpha = theme.palette.glow.beacon_alpha;
+    }
+
     scratch.pill_candidates.clear();
     let mut beacons: Vec<DiscInstance> = Vec::with_capacity(active_indices.len());
 
@@ -493,6 +611,10 @@ pub fn build_base_chart_scene(
         } else {
             base_color
         };
+        let has_beacon = scratch
+            .points
+            .last()
+            .is_some_and(|p| p.x.0 >= plot.left() - 2.0 && p.x.0 <= plot.right() + 2.0);
         if single_curve && show_area_fill && scratch.points.len() >= 2 {
             content.push_mesh(ColoredMesh::area_strip(
                 &scratch.points,
@@ -506,15 +628,19 @@ pub fn build_base_chart_scene(
         } else {
             1.75
         };
-        content.push_polyline(PolylineLayer::new(
-            scratch.points.clone(),
-            px(stroke_w),
-            color,
-        ));
-        if let Some(&last_pt) = scratch.points.last()
-            && last_pt.x.0 >= plot.left() - 2.0
-            && last_pt.x.0 <= plot.right() + 2.0
+        let line_pts = scratch.points.clone();
+        if let Some(cache) = cache_out.as_deref_mut() {
+            cache.curves.push(CachedBaseCurve {
+                curve_idx,
+                points: line_pts.clone(),
+                base_color,
+                has_beacon,
+            });
+        }
+        content.push_polyline(PolylineLayer::new(line_pts, px(stroke_w), color));
+        if has_beacon
             && !is_dimmed
+            && let Some(&last_pt) = scratch.points.last()
         {
             beacons.push(DiscInstance::new(last_pt, 3.2, color).with_glow(
                 theme.palette.glow.beacon_width,
@@ -955,7 +1081,7 @@ pub fn build_depth_base_scene(
 
 pub fn build_depth_hover_scene(
     book: &PredictionBookEngine,
-    base: &DepthBaseOutput,
+    base: DepthBaseMeta,
     hover_pos: Option<LogicalPoint>,
     theme: &Theme,
     odds_unit: OddsDisplayUnit,
@@ -985,19 +1111,23 @@ pub fn build_depth_hover_scene(
         };
     }
 
-    let x = cursor.x.0.clamp(base.plot.left(), base.plot.right());
+    let x = clamp_f32(cursor.x.0, base.plot.left(), base.plot.right());
     let norm_x = f64::from((x - base.plot.left()) / base.plot.w.max(1.0));
     let target_price = base.x_min + norm_x * (base.x_max - base.x_min);
 
     let (side_is_bid, nearest): (bool, Option<&DepthCurvePoint>) = match book.mid_price {
-        Some(mid) if target_price <= mid => {
-            (true, find_nearest_depth(&book.depth_bids, target_price))
-        }
-        Some(_) => (false, find_nearest_depth(&book.depth_asks, target_price)),
+        Some(mid) if target_price <= mid => (
+            true,
+            find_nearest_depth_desc(&book.depth_bids, target_price),
+        ),
+        Some(_) => (
+            false,
+            find_nearest_depth_asc(&book.depth_asks, target_price),
+        ),
         None => (
             true,
-            find_nearest_depth(&book.depth_bids, target_price)
-                .or_else(|| find_nearest_depth(&book.depth_asks, target_price)),
+            find_nearest_depth_desc(&book.depth_bids, target_price)
+                .or_else(|| find_nearest_depth_asc(&book.depth_asks, target_price)),
         ),
     };
 
@@ -1068,10 +1198,48 @@ pub fn build_depth_hover_scene(
     }
 }
 
-fn find_nearest_depth(points: &[DepthCurvePoint], target_price: f64) -> Option<&DepthCurvePoint> {
-    points.iter().min_by(|a, b| {
-        (a.price - target_price)
-            .abs()
-            .total_cmp(&(b.price - target_price).abs())
-    })
+fn find_nearest_depth_desc(
+    points: &[DepthCurvePoint],
+    target_price: f64,
+) -> Option<&DepthCurvePoint> {
+    if points.is_empty() {
+        return None;
+    }
+    let pos = points.partition_point(|pt| pt.price > target_price);
+    if pos == 0 {
+        Some(&points[0])
+    } else if pos >= points.len() {
+        Some(&points[points.len() - 1])
+    } else {
+        let left = &points[pos - 1];
+        let right = &points[pos];
+        if (left.price - target_price).abs() <= (right.price - target_price).abs() {
+            Some(left)
+        } else {
+            Some(right)
+        }
+    }
+}
+
+fn find_nearest_depth_asc(
+    points: &[DepthCurvePoint],
+    target_price: f64,
+) -> Option<&DepthCurvePoint> {
+    if points.is_empty() {
+        return None;
+    }
+    let pos = points.partition_point(|pt| pt.price < target_price);
+    if pos == 0 {
+        Some(&points[0])
+    } else if pos >= points.len() {
+        Some(&points[points.len() - 1])
+    } else {
+        let left = &points[pos - 1];
+        let right = &points[pos];
+        if (left.price - target_price).abs() <= (right.price - target_price).abs() {
+            Some(left)
+        } else {
+            Some(right)
+        }
+    }
 }

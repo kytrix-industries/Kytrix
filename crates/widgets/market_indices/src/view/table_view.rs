@@ -18,7 +18,7 @@ use ui::{
         icon::{Icon, IconName},
     },
     math::{LogicalEdges, LogicalPoint, clamp_f32, px},
-    style::{Cursor, NodeStateStyle, TransformStyle, VisualStyle},
+    style::{Cursor, NodeStateStyle, VisualStyle},
     text::shaper::TextAlign,
     theme::{IconSize, MarketColorScheme, TextRole, Theme, blend_over},
     tree::NodeId,
@@ -32,7 +32,7 @@ use crate::{
         format_clock_hhmmss, format_percent, format_price, format_session_badge,
         format_signed_change,
     },
-    model::{MarketIndexDirection, MarketIndexTopic},
+    model::{MarketIndexDirection, MarketIndexQuote, MarketIndexTopic},
     scene::{SceneScratch, build_range_bar, build_sparkline},
     view::common::{
         ActionQueue, TableWidthTier, ViewAction, bg_vis, bump_slot_pool_rebuild, bump_slot_update,
@@ -130,6 +130,13 @@ struct TableRowSlot {
     last_status: SmolStr,
     last_hilo: SmolStr,
     last_updated: SmolStr,
+    last_spark_key: Option<(UniverseId, u64, MarketIndexDirection, MarketColorScheme)>,
+    last_range_key: Option<(
+        Option<u16>,
+        Option<u16>,
+        MarketIndexDirection,
+        MarketColorScheme,
+    )>,
 }
 
 pub struct TableViewDom {
@@ -885,6 +892,8 @@ impl TableViewDom {
             last_status: SmolStr::new_static(""),
             last_hilo: SmolStr::new_static(""),
             last_updated: SmolStr::new_static(""),
+            last_spark_key: None,
+            last_range_key: None,
         }
     }
 
@@ -1011,13 +1020,7 @@ impl TableViewDom {
         let next_rows_ty = -(scroll_y - vis_origin_y);
         if force_styles || (self.last_rows_ty - next_rows_ty).abs() > 0.05 {
             self.last_rows_ty = next_rows_ty;
-            let _ = window.set_visual_style(
-                self.rows_layer,
-                VisualStyle::default().with_transform(TransformStyle {
-                    translate: LogicalPoint::new(px(0.0), px(next_rows_ty)),
-                    ..TransformStyle::default()
-                }),
-            );
+            window.set_motion_scalar(self.rows_layer, PropertyKind::TranslateY, next_rows_ty);
         }
 
         let p = theme.palette;
@@ -1299,20 +1302,73 @@ impl TableViewDom {
                 }
 
                 if next_tier.shows_sparkline() {
-                    let spark = build_sparkline(
-                        scratch,
-                        engine.intraday(id),
-                        quote,
-                        ac,
-                        TABLE_SPARK_W,
-                        TABLE_SPARK_H,
-                        theme,
-                    );
-                    window.set_chart(slot.spark_node, spark);
+                    let intraday = engine.intraday(id);
+                    let spark_key = (id, intraday.version(), dir, scheme);
+                    if force_styles || slot.last_spark_key != Some(spark_key) {
+                        slot.last_spark_key = Some(spark_key);
+                        let spark = build_sparkline(
+                            scratch,
+                            intraday,
+                            quote,
+                            ac,
+                            TABLE_SPARK_W,
+                            TABLE_SPARK_H,
+                            theme,
+                        );
+                        window.set_chart(slot.spark_node, spark);
+                    }
                 }
                 if next_tier.shows_range_bar() {
-                    let rbar = build_range_bar(quote, ac, TABLE_RANGE_W, TABLE_RANGE_H, theme);
-                    window.set_chart(slot.range_node, rbar);
+                    let range_key = (
+                        quote
+                            .and_then(MarketIndexQuote::range_position)
+                            .map(|v| (v.clamp(0.0, 1.0) * 1000.0).round() as u16),
+                        quote
+                            .and_then(MarketIndexQuote::prev_close_range_position)
+                            .map(|v| (v.clamp(0.0, 1.0) * 1000.0).round() as u16),
+                        dir,
+                        scheme,
+                    );
+                    if force_styles || slot.last_range_key != Some(range_key) {
+                        slot.last_range_key = Some(range_key);
+                        let rbar = build_range_bar(quote, ac, TABLE_RANGE_W, TABLE_RANGE_H, theme);
+                        window.set_chart(slot.range_node, rbar);
+                    }
+                }
+            } else if tier_changed {
+                if next_tier.shows_sparkline() {
+                    let intraday = engine.intraday(id);
+                    let spark_key = (id, intraday.version(), dir, scheme);
+                    if slot.last_spark_key != Some(spark_key) {
+                        slot.last_spark_key = Some(spark_key);
+                        let spark = build_sparkline(
+                            scratch,
+                            intraday,
+                            quote,
+                            ac,
+                            TABLE_SPARK_W,
+                            TABLE_SPARK_H,
+                            theme,
+                        );
+                        window.set_chart(slot.spark_node, spark);
+                    }
+                }
+                if next_tier.shows_range_bar() {
+                    let range_key = (
+                        quote
+                            .and_then(MarketIndexQuote::range_position)
+                            .map(|v| (v.clamp(0.0, 1.0) * 1000.0).round() as u16),
+                        quote
+                            .and_then(MarketIndexQuote::prev_close_range_position)
+                            .map(|v| (v.clamp(0.0, 1.0) * 1000.0).round() as u16),
+                        dir,
+                        scheme,
+                    );
+                    if slot.last_range_key != Some(range_key) {
+                        slot.last_range_key = Some(range_key);
+                        let rbar = build_range_bar(quote, ac, TABLE_RANGE_W, TABLE_RANGE_H, theme);
+                        window.set_chart(slot.range_node, rbar);
+                    }
                 }
             }
 

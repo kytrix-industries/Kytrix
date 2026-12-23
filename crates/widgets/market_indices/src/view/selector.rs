@@ -23,8 +23,8 @@ use ui::{
         icon::{Icon, IconName},
         surface::Separator,
     },
-    math::{LogicalEdges, LogicalPoint, clamp_f32, px},
-    style::{Cursor, TransformStyle, VisualStyle},
+    math::{LogicalEdges, clamp_f32, px},
+    style::{Cursor, VisualStyle},
     text::shaper::TextAlign,
     theme::{ControlSize, IconSize, TextRole, Theme, blend_over},
     tree::NodeId,
@@ -1086,13 +1086,7 @@ impl SelectorModalDom {
             && (force_styles || (self.last_rail_ty - next_ty).abs() > 0.05)
         {
             self.last_rail_ty = next_ty;
-            let _ = window.set_visual_style(
-                layer,
-                VisualStyle::default().with_transform(TransformStyle {
-                    translate: LogicalPoint::new(px(0.0), px(next_ty)),
-                    ..TransformStyle::default()
-                }),
-            );
+            window.set_motion_scalar(layer, PropertyKind::TranslateY, next_ty);
         }
 
         let d = self.draft.borrow();
@@ -1261,13 +1255,7 @@ impl SelectorModalDom {
             && (force_styles || (self.last_list_ty - next_ty).abs() > 0.05)
         {
             self.last_list_ty = next_ty;
-            let _ = window.set_visual_style(
-                layer,
-                VisualStyle::default().with_transform(TransformStyle {
-                    translate: LogicalPoint::new(px(0.0), px(next_ty)),
-                    ..TransformStyle::default()
-                }),
-            );
+            window.set_motion_scalar(layer, PropertyKind::TranslateY, next_ty);
         }
 
         let mut s_cursor = 0usize;

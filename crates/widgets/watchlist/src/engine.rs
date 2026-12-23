@@ -11,7 +11,7 @@ use market_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
-use ui::kit::icon::IconName;
+use ui::{kit::icon::IconName, math::LogicalPoint};
 use widget::services::{LanguageState, WidgetHost};
 
 use crate::{
@@ -21,9 +21,13 @@ use crate::{
     },
     flash::FlashCandidate,
     format::{
-        FormattedTickerMetrics, MarketTableKind, PriceDirection, decimal_to_f64,
-        format_quantity_unit, format_ticker_metrics_with_decimals, market_table_kind,
-        route_display_label, tick_decimals_from_opt, unloaded_route_notice, venue_brand_icon,
+        FORMAT_COL_CHANGE, FORMAT_COL_HOVER_DETAILS, FORMAT_COL_NOTIONAL, FORMAT_COL_PRICE_PCT,
+        FORMAT_COL_VOLUME, FormattedSpanText, HoverTickerDetails, MarketTableKind,
+        NumericTickerMetrics, PriceDirection, compute_numeric_ticker_metrics, decimal_to_f64,
+        format_change_percent_str, format_change_span, format_hover_ticker_details,
+        format_notional_str, format_price_span, format_quantity_unit, format_volume_str,
+        market_table_kind, route_display_label, tick_decimals_from_opt, unloaded_route_notice,
+        venue_brand_icon,
     },
     stream::{RowError, StreamHealth, accept_monotonic, format_market_error},
 };
@@ -230,6 +234,27 @@ impl BreadthStats {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct CachedEntryFormat {
+    pub data_version: u64,
+    pub col_mask: u8,
+    pub price: FormattedSpanText,
+    pub change: FormattedSpanText,
+    pub pct: SmolStr,
+    pub volume: SmolStr,
+    pub notional: SmolStr,
+    pub hover_details: Option<Box<HoverTickerDetails>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CachedSparkGeom {
+    pub spark_ver: u64,
+    pub x0_q: i32,
+    pub w_q: i32,
+    pub origin_y: f32,
+    pub pts: Vec<LogicalPoint>,
+}
+
 #[derive(Clone, Debug)]
 pub struct UniverseEntry {
     pub id: UniverseId,
@@ -247,7 +272,10 @@ pub struct UniverseEntry {
     pub tick_decimals: usize,
     pub last_ticker: Option<Ticker>,
     pub last_monotonic_id: Option<i64>,
-    pub metrics: Option<FormattedTickerMetrics>,
+    pub metrics: Option<NumericTickerMetrics>,
+    pub data_version: u64,
+    pub format_cache: CachedEntryFormat,
+    pub spark_cache: CachedSparkGeom,
     pub sparkline: SparklineRing,
     pub health: StreamHealth,
     pub stream_generation: u64,
@@ -277,7 +305,8 @@ impl UniverseEntry {
         }
         let metrics = warm_ticker
             .as_ref()
-            .map(|t| format_ticker_metrics_with_decimals(t, 2));
+            .map(|t| compute_numeric_ticker_metrics(t, 2));
+        let data_version = u64::from(warm_ticker.is_some());
         Self {
             id,
             key,
@@ -295,6 +324,9 @@ impl UniverseEntry {
             last_ticker: warm_ticker,
             last_monotonic_id,
             metrics,
+            data_version,
+            format_cache: CachedEntryFormat::default(),
+            spark_cache: CachedSparkGeom::default(),
             sparkline,
             health: StreamHealth::Unloaded,
             stream_generation: 0,
@@ -339,7 +371,45 @@ impl UniverseEntry {
         self.metrics = self
             .last_ticker
             .as_ref()
-            .map(|t| format_ticker_metrics_with_decimals(t, self.tick_decimals));
+            .map(|t| compute_numeric_ticker_metrics(t, self.tick_decimals));
+        self.data_version = self.data_version.wrapping_add(1).max(1);
+    }
+
+    pub fn ensure_formatted(&mut self, required_mask: u8) -> Option<&CachedEntryFormat> {
+        let (ticker, m) = match (&self.last_ticker, &self.metrics) {
+            (Some(t), Some(m)) => (t, m),
+            _ => return None,
+        };
+        if self.format_cache.data_version != self.data_version {
+            self.format_cache.data_version = self.data_version;
+            self.format_cache.col_mask = 0;
+        }
+        let missing = required_mask & !self.format_cache.col_mask;
+        if missing != 0 {
+            if (missing & FORMAT_COL_PRICE_PCT) != 0 {
+                self.format_cache.price = format_price_span(m.last_f64, m.price_decimals);
+                self.format_cache.pct = format_change_percent_str(m.change_pct_f64);
+            }
+            if (missing & FORMAT_COL_CHANGE) != 0 {
+                self.format_cache.change = format_change_span(m.change_f64, m.change_decimals);
+            }
+            if (missing & FORMAT_COL_VOLUME) != 0 {
+                self.format_cache.volume = format_volume_str(ticker.volume, m.volume_f64);
+            }
+            if (missing & FORMAT_COL_NOTIONAL) != 0 {
+                self.format_cache.notional =
+                    format_notional_str(ticker.quote_volume, m.notional_f64);
+            }
+            if (missing & FORMAT_COL_HOVER_DETAILS) != 0 {
+                let details = format_hover_ticker_details(ticker, m.price_decimals);
+                match self.format_cache.hover_details.as_mut() {
+                    Some(slot) => **slot = details,
+                    None => self.format_cache.hover_details = Some(Box::new(details)),
+                }
+            }
+            self.format_cache.col_mask |= missing;
+        }
+        Some(&self.format_cache)
     }
 
     pub fn apply_ticker(&mut self, ticker: Ticker, samples: &[f32]) -> Option<PriceDirection> {
@@ -431,9 +501,35 @@ pub struct WatchlistEngine {
     last_sort_s: f64,
     sort_pending: bool,
     projection_rebuilds: u64,
+    active_list_mask: u128,
+    batch_dirty_mask: u128,
+    last_batch_dirty_mask: u128,
 }
 
 impl WatchlistEngine {
+    #[inline(always)]
+    const fn id_bit(id: UniverseId) -> u128 {
+        if (id.0 as usize) < 128 {
+            1u128 << (id.0 as u32)
+        } else {
+            0
+        }
+    }
+
+    fn rebuild_active_list_mask(&mut self) {
+        let mut mask = 0u128;
+        if let Some(list) = self.lists.get(self.active_list) {
+            for &id in &list.entries {
+                mask |= Self::id_bit(id);
+            }
+        }
+        self.active_list_mask = mask;
+    }
+
+    pub const fn was_dirty_in_last_batch(&self, id: UniverseId) -> bool {
+        (self.last_batch_dirty_mask & Self::id_bit(id)) != 0
+    }
+
     pub fn from_config(
         config: WatchlistConfig,
         mut warm: Option<WatchlistWarm>,
@@ -455,6 +551,9 @@ impl WatchlistEngine {
             last_sort_s: -10.0,
             sort_pending: false,
             projection_rebuilds: 0,
+            active_list_mask: 0,
+            batch_dirty_mask: 0,
+            last_batch_dirty_mask: 0,
         };
 
         let raw_lists = if config.lists.is_empty() {
@@ -1039,6 +1138,7 @@ impl WatchlistEngine {
             self.projected.clear();
             self.pinned_projected_len = 0;
             self.breadth = BreadthStats::default();
+            self.active_list_mask = 0;
         } else {
             if self.active_list >= self.lists.len() {
                 self.active_list = self.lists.len() - 1;
@@ -1116,8 +1216,8 @@ impl WatchlistEngine {
                         && let Some(t) = warm.snapshots.remove(key)
                     {
                         slot.last_monotonic_id = t.monotonic_id;
-                        slot.metrics =
-                            Some(format_ticker_metrics_with_decimals(&t, slot.tick_decimals));
+                        slot.metrics = Some(compute_numeric_ticker_metrics(&t, slot.tick_decimals));
+                        slot.data_version = slot.data_version.wrapping_add(1).max(1);
                         slot.last_ticker = Some(t);
                     }
                 } else {
@@ -1244,6 +1344,30 @@ impl WatchlistEngine {
         true
     }
 
+    pub fn apply_ticker_update_by_id(
+        &mut self,
+        id: UniverseId,
+        generation: u64,
+        ticker: Ticker,
+        samples: &[f32],
+        out_flashes: &mut Vec<FlashCandidate>,
+    ) -> Option<UniverseId> {
+        let entry = self.universe.get_mut(id.0 as usize)?.as_mut()?;
+        if entry.stream_generation != generation {
+            return None;
+        }
+        let dir = entry.apply_ticker(ticker, samples)?;
+        let bit = Self::id_bit(id);
+        self.batch_dirty_mask |= bit;
+        if !matches!(dir, PriceDirection::Flat) && (self.active_list_mask & bit) != 0 {
+            out_flashes.push(FlashCandidate {
+                key: id.0,
+                is_up: matches!(dir, PriceDirection::Up),
+            });
+        }
+        Some(id)
+    }
+
     pub fn apply_ticker_update(
         &mut self,
         key: &ListingKey,
@@ -1253,28 +1377,16 @@ impl WatchlistEngine {
         out_flashes: &mut Vec<FlashCandidate>,
     ) -> Option<UniverseId> {
         let &id = self.key_to_id.get(key)?;
-        let entry = self.universe[id.0 as usize].as_mut()?;
-        if entry.stream_generation != generation {
-            return None;
-        }
-        let dir = entry.apply_ticker(ticker, samples)?;
-        if !matches!(dir, PriceDirection::Flat) {
-            out_flashes.push(FlashCandidate {
-                key: id.0,
-                is_up: matches!(dir, PriceDirection::Up),
-            });
-        }
-        Some(id)
+        self.apply_ticker_update_by_id(id, generation, ticker, samples, out_flashes)
     }
 
-    pub fn apply_stream_status(
+    pub fn apply_stream_status_by_id(
         &mut self,
-        key: &ListingKey,
+        id: UniverseId,
         generation: u64,
         state: StreamState,
     ) -> Option<UniverseId> {
-        let &id = self.key_to_id.get(key)?;
-        let entry = self.universe[id.0 as usize].as_mut()?;
+        let entry = self.universe.get_mut(id.0 as usize)?.as_mut()?;
         if entry.stream_generation != generation {
             return None;
         }
@@ -1294,6 +1406,35 @@ impl WatchlistEngine {
                 StreamHealth::Failed(RowError::StreamClosed(reason))
             }
         };
+        entry.data_version = entry.data_version.wrapping_add(1).max(1);
+        self.batch_dirty_mask |= Self::id_bit(id);
+        Some(id)
+    }
+
+    pub fn apply_stream_status(
+        &mut self,
+        key: &ListingKey,
+        generation: u64,
+        state: StreamState,
+    ) -> Option<UniverseId> {
+        let &id = self.key_to_id.get(key)?;
+        self.apply_stream_status_by_id(id, generation, state)
+    }
+
+    pub fn apply_stream_failed_by_id(
+        &mut self,
+        id: UniverseId,
+        generation: u64,
+        error: RowError,
+    ) -> Option<UniverseId> {
+        let entry = self.universe.get_mut(id.0 as usize)?.as_mut()?;
+        if entry.stream_generation != generation {
+            return None;
+        }
+        entry.health = StreamHealth::Failed(error);
+        entry.stream_running = false;
+        entry.data_version = entry.data_version.wrapping_add(1).max(1);
+        self.batch_dirty_mask |= Self::id_bit(id);
         Some(id)
     }
 
@@ -1304,13 +1445,7 @@ impl WatchlistEngine {
         error: RowError,
     ) -> Option<UniverseId> {
         let &id = self.key_to_id.get(key)?;
-        let entry = self.universe[id.0 as usize].as_mut()?;
-        if entry.stream_generation != generation {
-            return None;
-        }
-        entry.health = StreamHealth::Failed(error);
-        entry.stream_running = false;
-        Some(id)
+        self.apply_stream_failed_by_id(id, generation, error)
     }
 
     pub fn prepare_retry(&mut self, id: UniverseId) -> Option<(ListingKey, u64)> {
@@ -1326,6 +1461,7 @@ impl WatchlistEngine {
         } else {
             StreamHealth::Loading
         };
+        entry.data_version = entry.data_version.wrapping_add(1).max(1);
         Some((entry.key.clone(), entry.stream_generation))
     }
 
@@ -1347,8 +1483,22 @@ impl WatchlistEngine {
         now_s: f64,
         hover_frozen: bool,
     ) -> BatchApplyOutcome {
+        let dirty_mask = std::mem::replace(&mut self.batch_dirty_mask, 0);
+        self.last_batch_dirty_mask = dirty_mask;
         if !touched_any {
             return BatchApplyOutcome::default();
+        }
+        let active_tab_touched = if dirty_mask == 0 {
+            true
+        } else {
+            (dirty_mask & self.active_list_mask) != 0
+        };
+        if !active_tab_touched {
+            return BatchApplyOutcome {
+                any_updated: true,
+                active_tab_touched: false,
+                reprojected: false,
+            };
         }
         self.recompute_breadth_and_window();
         let needs_dynamic_sort = self.lists[self.active_list]
@@ -1395,6 +1545,7 @@ impl WatchlistEngine {
     }
 
     fn rebuild_projection_and_stats(&mut self, now_s: f64) {
+        self.rebuild_active_list_mask();
         self.recompute_breadth_and_window();
         self.rebuild_projection(now_s);
     }

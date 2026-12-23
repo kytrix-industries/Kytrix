@@ -171,6 +171,10 @@ pub struct MarketIndicesViewDom {
     toolbar_tier: ToolbarWidthTier,
     last_body_w: f32,
     last_view: MarketIndicesView,
+    last_toolbar_view: Option<MarketIndicesView>,
+    last_heatmap_sizing: Option<HeatmapSizing>,
+    last_compare_axis: Option<CompareAxis>,
+    last_inspector_open: Option<bool>,
     last_catalog_rev: Option<u64>,
     last_locale: Option<i18n::locale::Locale>,
     last_group_by_cat: bool,
@@ -751,6 +755,10 @@ impl MarketIndicesViewDom {
             toolbar_tier: ToolbarWidthTier::Wide,
             last_body_w: 0.0,
             last_view: config.view,
+            last_toolbar_view: None,
+            last_heatmap_sizing: None,
+            last_compare_axis: None,
+            last_inspector_open: None,
             last_catalog_rev: None,
             last_locale: None,
             last_group_by_cat: config.group_by_category,
@@ -976,9 +984,13 @@ impl MarketIndicesViewDom {
         if self.header_tabs.active() != active_tab {
             let _ = self.header_tabs.set_active(window, active_tab, theme);
         }
-        let _ = self
-            .inspector_toggle_btn
-            .set_active(window, selected_topic.is_some(), theme);
+        let insp_open = selected_topic.is_some();
+        if force_styles || self.last_inspector_open != Some(insp_open) {
+            self.last_inspector_open = Some(insp_open);
+            let _ = self
+                .inspector_toggle_btn
+                .set_active(window, insp_open, theme);
+        }
 
         if self.last_view != config.view {
             self.last_view = config.view;
@@ -1294,35 +1306,43 @@ impl MarketIndicesViewDom {
             );
         }
 
-        let show_hm = config.view == MarketIndicesView::Heatmap;
-        let _ = window.set_layout_style(
-            self.heatmap_sizing_seg.root(),
-            if show_hm {
-                ls().flex_shrink(0.0)
-            } else {
-                ls().display_none()
-            },
-        );
-        let _ = self.heatmap_sizing_seg.set_selected(
-            window,
-            usize::from(config.heatmap_sizing == HeatmapSizing::VolatilityWeighted),
-            theme,
-        );
-
-        let show_cmp = config.view == MarketIndicesView::Compare;
-        let _ = window.set_layout_style(
-            self.compare_axis_seg.root(),
-            if show_cmp {
-                ls().flex_shrink(0.0)
-            } else {
-                ls().display_none()
-            },
-        );
-        let _ = self.compare_axis_seg.set_selected(
-            window,
-            usize::from(config.compare_axis == CompareAxis::SessionProgress),
-            theme,
-        );
+        if force || self.last_toolbar_view != Some(config.view) {
+            self.last_toolbar_view = Some(config.view);
+            let show_hm = config.view == MarketIndicesView::Heatmap;
+            let _ = window.set_layout_style(
+                self.heatmap_sizing_seg.root(),
+                if show_hm {
+                    ls().flex_shrink(0.0)
+                } else {
+                    ls().display_none()
+                },
+            );
+            let show_cmp = config.view == MarketIndicesView::Compare;
+            let _ = window.set_layout_style(
+                self.compare_axis_seg.root(),
+                if show_cmp {
+                    ls().flex_shrink(0.0)
+                } else {
+                    ls().display_none()
+                },
+            );
+        }
+        if force || self.last_heatmap_sizing != Some(config.heatmap_sizing) {
+            self.last_heatmap_sizing = Some(config.heatmap_sizing);
+            let _ = self.heatmap_sizing_seg.set_selected(
+                window,
+                usize::from(config.heatmap_sizing == HeatmapSizing::VolatilityWeighted),
+                theme,
+            );
+        }
+        if force || self.last_compare_axis != Some(config.compare_axis) {
+            self.last_compare_axis = Some(config.compare_axis);
+            let _ = self.compare_axis_seg.set_selected(
+                window,
+                usize::from(config.compare_axis == CompareAxis::SessionProgress),
+                theme,
+            );
+        }
     }
 
     fn sync_quota_banner(

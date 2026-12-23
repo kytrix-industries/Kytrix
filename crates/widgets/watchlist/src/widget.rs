@@ -36,14 +36,17 @@ use widget::{
 };
 
 use crate::{
-    config::{MAX_WATCHLISTS, WatchlistConfig, WatchlistGroupConfig, WatchlistSort},
+    config::{
+        MAX_WATCHLIST_ENTRIES, MAX_WATCHLISTS, WatchlistConfig, WatchlistGroupConfig, WatchlistSort,
+    },
     engine::{
         ActiveMarketWindow, BreadthStats, FilterPolarity, SparklineRing, UniverseId,
         WatchlistEngine, WatchlistWarm,
     },
     flash::{FlashCandidate, WatchlistFlashTracker},
     format::{
-        MarketTableKind, PriceDirection, format_hover_ticker_details, format_updated_time,
+        FORMAT_COL_HOVER_DETAILS, FORMAT_COL_NOTIONAL, FORMAT_COL_PRICE_PCT, FORMAT_COL_VOLUME,
+        MarketTableKind, PriceDirection, decimal_to_f64, format_updated_time,
         format_value_with_unit,
     },
     stream::{StreamHealth, WatchlistStreamEvent, WatchlistStreamService},
@@ -88,6 +91,7 @@ pub struct WatchlistWidget {
     scroll_row_offset: usize,
     pointer_pos: Option<LogicalPoint>,
     hover_target: Option<HoverRowTarget>,
+    last_hover_card_key: Option<(UniverseId, usize, u64, UtcOffset)>,
     context_menu_row: Option<UniverseId>,
     drag_state: Option<DragReorderState>,
     renaming_list_idx: Option<usize>,
@@ -100,6 +104,8 @@ pub struct WatchlistWidget {
     actions_scratch: Vec<ViewAction>,
     tabs_scratch: Vec<PaneTabItem>,
     flash_scratch: Vec<FlashCandidate>,
+    coalesce_slots: [u16; MAX_WATCHLIST_ENTRIES],
+    coalesce_tickers: Vec<(UniverseId, u64, Option<Ticker>, Vec<f32>)>,
 }
 
 impl WatchlistWidget {
@@ -509,7 +515,7 @@ impl WatchlistWidget {
         });
     }
 
-    fn sync_hover_and_card(&mut self, ctx: &mut WidgetContext<'_>) {
+    fn sync_hover_and_card(&mut self, ctx: &mut WidgetContext<'_>, force_card: bool) {
         let dragging = self.drag_state.is_some();
         let popup_open = self.view.active_popup_root().is_some();
         let theme = ctx.ui.theme.clone();
@@ -531,15 +537,13 @@ impl WatchlistWidget {
         );
 
         if dragging || popup_open {
+            self.last_hover_card_key = None;
             self.hover_card.hide(ctx.ui.window, &theme);
             return;
         }
 
         let Some(target) = self.hover_target else {
-            self.hover_card.hide(ctx.ui.window, &theme);
-            return;
-        };
-        let Some(entry) = self.engine.entry(target.id) else {
+            self.last_hover_card_key = None;
             self.hover_card.hide(ctx.ui.window, &theme);
             return;
         };
@@ -547,9 +551,27 @@ impl WatchlistWidget {
             .view
             .row_screen_rect(ctx.ui.window, &theme, target.visible_slot)
         else {
+            self.last_hover_card_key = None;
             self.hover_card.hide(ctx.ui.window, &theme);
             return;
         };
+        let Some(entry) = self.engine.entry_mut(target.id) else {
+            self.last_hover_card_key = None;
+            self.hover_card.hide(ctx.ui.window, &theme);
+            return;
+        };
+
+        let next_key = (
+            target.id,
+            target.visible_slot,
+            entry.data_version,
+            self.last_time_zone,
+        );
+        if !force_card && self.hover_card.is_visible() && self.last_hover_card_key == Some(next_key)
+        {
+            return;
+        }
+        self.last_hover_card_key = Some(next_key);
 
         let anchor = self
             .view
@@ -623,7 +645,7 @@ impl WatchlistWidget {
         self.view.sync_rows(
             &mut ctx.ui,
             &ctx.host.language,
-            &self.engine,
+            &mut self.engine,
             &mut self.flash,
             &self.flash_scratch,
             RowSyncOptions {
@@ -644,7 +666,7 @@ impl WatchlistWidget {
             effective_force,
         );
         self.refresh_hover_target(ctx);
-        self.sync_hover_and_card(ctx);
+        self.sync_hover_and_card(ctx, effective_force);
     }
 
     fn sync_live_view(
@@ -659,7 +681,7 @@ impl WatchlistWidget {
         self.view.sync_rows(
             &mut ctx.ui,
             &ctx.host.language,
-            &self.engine,
+            &mut self.engine,
             &mut self.flash,
             &self.flash_scratch,
             RowSyncOptions {
@@ -681,9 +703,12 @@ impl WatchlistWidget {
                 false,
             );
         }
-        if force_hover_sync || self.hover_target.is_some() || self.context_menu_row.is_some() {
+        let hovered_touched = self
+            .hover_target
+            .is_some_and(|t| self.engine.was_dirty_in_last_batch(t.id));
+        if force_hover_sync || hovered_touched || self.context_menu_row.is_some() {
             self.refresh_hover_target(ctx);
-            self.sync_hover_and_card(ctx);
+            self.sync_hover_and_card(ctx, false);
         }
     }
 
@@ -835,62 +860,243 @@ impl WatchlistWidget {
         }
         let mut touched_any = false;
         let mut status_changed = false;
-        for event in events {
-            match event {
-                WatchlistStreamEvent::TickerBatch {
-                    key,
-                    generation,
-                    latest,
-                    samples,
-                } => {
-                    if self
+
+        if events.len() == 1 {
+            for event in events {
+                match event {
+                    WatchlistStreamEvent::TickerBatch {
+                        key,
+                        generation,
+                        latest,
+                        samples,
+                    } => {
+                        if self
+                            .engine
+                            .apply_ticker_update(
+                                &key,
+                                generation,
+                                *latest,
+                                &samples,
+                                &mut self.flash_scratch,
+                            )
+                            .is_some()
+                        {
+                            touched_any = true;
+                        }
+                    }
+                    WatchlistStreamEvent::Status {
+                        key,
+                        generation,
+                        state,
+                    } => {
+                        if self
+                            .engine
+                            .apply_stream_status(&key, generation, state)
+                            .is_some()
+                        {
+                            status_changed = true;
+                        }
+                    }
+                    WatchlistStreamEvent::Failed {
+                        key,
+                        generation,
+                        error,
+                    } => {
+                        if self
+                            .engine
+                            .apply_stream_failed(&key, generation, error)
+                            .is_some()
+                        {
+                            status_changed = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            self.coalesce_tickers.clear();
+            for event in events {
+                match event {
+                    WatchlistStreamEvent::TickerBatch {
+                        key,
+                        generation,
+                        latest,
+                        samples,
+                    } => {
+                        let Some(id) = self.engine.id_for_key(&key) else {
+                            continue;
+                        };
+                        let uid = id.0 as usize;
+                        if uid >= MAX_WATCHLIST_ENTRIES {
+                            if self
+                                .engine
+                                .apply_ticker_update_by_id(
+                                    id,
+                                    generation,
+                                    *latest,
+                                    &samples,
+                                    &mut self.flash_scratch,
+                                )
+                                .is_some()
+                            {
+                                touched_any = true;
+                            }
+                            continue;
+                        }
+                        let incoming = *latest;
+                        let slot_idx = self.coalesce_slots[uid];
+                        if slot_idx != u16::MAX {
+                            let slot = &mut self.coalesce_tickers[slot_idx as usize];
+                            if generation > slot.1 {
+                                slot.1 = generation;
+                                slot.2 = Some(incoming);
+                                slot.3.clear();
+                                slot.3.extend_from_slice(&samples);
+                            } else if generation == slot.1
+                                && let Some(prev_ticker) = slot.2.as_ref()
+                            {
+                                let accept = match (prev_ticker.monotonic_id, incoming.monotonic_id)
+                                {
+                                    (Some(prev), Some(next)) => next >= prev,
+                                    _ => true,
+                                };
+                                if accept {
+                                    if samples.is_empty() {
+                                        if slot.3.is_empty() {
+                                            slot.3.push(decimal_to_f64(prev_ticker.last) as f32);
+                                        }
+                                        let next_f = decimal_to_f64(incoming.last) as f32;
+                                        if slot
+                                            .3
+                                            .last()
+                                            .is_none_or(|&p| (p - next_f).abs() > f32::EPSILON)
+                                        {
+                                            slot.3.push(next_f);
+                                        }
+                                    } else {
+                                        if slot.3.is_empty() {
+                                            slot.3.push(decimal_to_f64(prev_ticker.last) as f32);
+                                        }
+                                        slot.3.extend_from_slice(&samples);
+                                    }
+                                    slot.2 = Some(incoming);
+                                }
+                            }
+                        } else {
+                            let idx = self.coalesce_tickers.len() as u16;
+                            self.coalesce_slots[uid] = idx;
+                            self.coalesce_tickers
+                                .push((id, generation, Some(incoming), samples));
+                        }
+                    }
+                    WatchlistStreamEvent::Status {
+                        key,
+                        generation,
+                        state,
+                    } => {
+                        let Some(id) = self.engine.id_for_key(&key) else {
+                            continue;
+                        };
+                        let uid = id.0 as usize;
+                        if uid < MAX_WATCHLIST_ENTRIES {
+                            let slot_idx =
+                                std::mem::replace(&mut self.coalesce_slots[uid], u16::MAX);
+                            if slot_idx != u16::MAX {
+                                let slot = &mut self.coalesce_tickers[slot_idx as usize];
+                                if let Some(c_ticker) = slot.2.take()
+                                    && self
+                                        .engine
+                                        .apply_ticker_update_by_id(
+                                            slot.0,
+                                            slot.1,
+                                            c_ticker,
+                                            &slot.3,
+                                            &mut self.flash_scratch,
+                                        )
+                                        .is_some()
+                                {
+                                    touched_any = true;
+                                }
+                            }
+                        }
+                        if self
+                            .engine
+                            .apply_stream_status_by_id(id, generation, state)
+                            .is_some()
+                        {
+                            status_changed = true;
+                        }
+                    }
+                    WatchlistStreamEvent::Failed {
+                        key,
+                        generation,
+                        error,
+                    } => {
+                        let Some(id) = self.engine.id_for_key(&key) else {
+                            continue;
+                        };
+                        let uid = id.0 as usize;
+                        if uid < MAX_WATCHLIST_ENTRIES {
+                            let slot_idx =
+                                std::mem::replace(&mut self.coalesce_slots[uid], u16::MAX);
+                            if slot_idx != u16::MAX {
+                                let slot = &mut self.coalesce_tickers[slot_idx as usize];
+                                if let Some(c_ticker) = slot.2.take()
+                                    && self
+                                        .engine
+                                        .apply_ticker_update_by_id(
+                                            slot.0,
+                                            slot.1,
+                                            c_ticker,
+                                            &slot.3,
+                                            &mut self.flash_scratch,
+                                        )
+                                        .is_some()
+                                {
+                                    touched_any = true;
+                                }
+                            }
+                        }
+                        if self
+                            .engine
+                            .apply_stream_failed_by_id(id, generation, error)
+                            .is_some()
+                        {
+                            status_changed = true;
+                        }
+                    }
+                }
+            }
+            for (id, generation, ticker_opt, samples) in self.coalesce_tickers.drain(..) {
+                let uid = id.0 as usize;
+                if uid < MAX_WATCHLIST_ENTRIES {
+                    self.coalesce_slots[uid] = u16::MAX;
+                }
+                if let Some(ticker) = ticker_opt
+                    && self
                         .engine
-                        .apply_ticker_update(
-                            &key,
+                        .apply_ticker_update_by_id(
+                            id,
                             generation,
-                            *latest,
+                            ticker,
                             &samples,
                             &mut self.flash_scratch,
                         )
                         .is_some()
-                    {
-                        touched_any = true;
-                    }
-                }
-                WatchlistStreamEvent::Status {
-                    key,
-                    generation,
-                    state,
-                } => {
-                    if self
-                        .engine
-                        .apply_stream_status(&key, generation, state)
-                        .is_some()
-                    {
-                        status_changed = true;
-                    }
-                }
-                WatchlistStreamEvent::Failed {
-                    key,
-                    generation,
-                    error,
-                } => {
-                    if self
-                        .engine
-                        .apply_stream_failed(&key, generation, error)
-                        .is_some()
-                    {
-                        status_changed = true;
-                    }
+                {
+                    touched_any = true;
                 }
             }
         }
+
         let outcome = self.engine.finish_live_batch(
             touched_any || status_changed,
             now_s,
             self.is_hover_frozen(),
         );
-        (outcome.any_updated, outcome.reprojected)
+        if !outcome.active_tab_touched {
+            self.flash_scratch.clear();
+        }
+        (outcome.active_tab_touched, outcome.reprojected)
     }
 
     fn update_hover_card_labels(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -918,7 +1124,7 @@ impl WatchlistWidget {
 }
 
 fn build_hover_payload(
-    entry: &crate::engine::UniverseEntry,
+    entry: &mut crate::engine::UniverseEntry,
     lang: &LanguageState,
     tz: UtcOffset,
 ) -> HoverCardPayload {
@@ -937,6 +1143,15 @@ fn build_hover_payload(
     };
     let status_text = entry.health.localize(lang);
 
+    let has_data = entry
+        .ensure_formatted(
+            FORMAT_COL_PRICE_PCT
+                | FORMAT_COL_VOLUME
+                | FORMAT_COL_NOTIONAL
+                | FORMAT_COL_HOVER_DETAILS,
+        )
+        .is_some();
+
     let (
         direction,
         price_and_pct,
@@ -950,25 +1165,29 @@ fn build_hover_payload(
         mark_price,
         index_price,
         updated,
-    ) = match (&entry.last_ticker, &entry.metrics) {
-        (Some(ticker), Some(m)) => {
-            let details = format_hover_ticker_details(ticker, m.price_decimals);
-            (
-                m.direction,
-                format_smolstr!("{} ({})", m.price.text, m.change_percent),
-                details.open_text,
-                details.high_text,
-                details.low_text,
-                details.amplitude_text,
-                m.range_ratio,
-                format_value_with_unit(&m.volume, &entry.quantity_unit_label),
-                format_value_with_unit(&m.notional, &entry.quote_code),
-                details.mark_price_text,
-                details.index_price_text,
-                format_updated_time(ticker.timestamp, tz),
-            )
-        }
-        _ => (
+    ) = if has_data
+        && let (Some(ticker), Some(m), Some(details)) = (
+            &entry.last_ticker,
+            &entry.metrics,
+            entry.format_cache.hover_details.as_deref(),
+        ) {
+        let cached = &entry.format_cache;
+        (
+            m.direction,
+            format_smolstr!("{} ({})", cached.price.text, cached.pct),
+            details.open_text.clone(),
+            details.high_text.clone(),
+            details.low_text.clone(),
+            details.amplitude_text.clone(),
+            m.range_ratio,
+            format_value_with_unit(&cached.volume, &entry.quantity_unit_label),
+            format_value_with_unit(&cached.notional, &entry.quote_code),
+            details.mark_price_text.clone(),
+            details.index_price_text.clone(),
+            format_updated_time(ticker.timestamp, tz),
+        )
+    } else {
+        (
             PriceDirection::Flat,
             SmolStr::new_static("--"),
             SmolStr::new_static("--"),
@@ -981,7 +1200,7 @@ fn build_hover_payload(
             SmolStr::new_static("--"),
             SmolStr::new_static("--"),
             SmolStr::new_static("--"),
-        ),
+        )
     };
 
     HoverCardPayload {
@@ -1072,6 +1291,7 @@ impl Widget for WatchlistWidget {
             scroll_row_offset: 0,
             pointer_pos: None,
             hover_target: None,
+            last_hover_card_key: None,
             context_menu_row: None,
             drag_state: None,
             renaming_list_idx: None,
@@ -1084,6 +1304,8 @@ impl Widget for WatchlistWidget {
             actions_scratch: Vec::with_capacity(24),
             tabs_scratch: Vec::with_capacity(MAX_WATCHLISTS),
             flash_scratch: Vec::with_capacity(64),
+            coalesce_slots: [u16::MAX; MAX_WATCHLIST_ENTRIES],
+            coalesce_tickers: Vec::with_capacity(32),
         };
 
         widget.update_hover_card_labels(ctx);
@@ -1560,7 +1782,7 @@ impl Widget for WatchlistWidget {
             }
         } else if need_hover_sync {
             self.refresh_hover_target(ctx);
-            self.sync_hover_and_card(ctx);
+            self.sync_hover_and_card(ctx, false);
         }
     }
 
@@ -1579,6 +1801,7 @@ impl Widget for WatchlistWidget {
         self.view
             .apply_theme_and_locale(&mut ctx.ui, &ctx.host.language, &self.engine);
         let theme = ctx.ui.theme.clone();
+        self.last_hover_card_key = None;
         self.hover_card.apply_theme(ctx.ui.window, &theme);
         self.update_hover_card_labels(ctx);
         self.sync_surface_status(ctx);

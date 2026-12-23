@@ -547,7 +547,6 @@ impl MarketIndicesWidget {
                     } else {
                         let _ = self.config.toggle_compare(&topic);
                         ctx.mark_config_dirty();
-                        self.engine.resolve_compare(&self.config);
                         self.view_dirty = true;
                     }
                 }
@@ -794,7 +793,6 @@ impl MarketIndicesWidget {
                 now_ms,
                 true,
             );
-            self.engine.resolve_compare(&self.config);
         }
         if restart_quotes_needed {
             self.restart_quotes_if_needed();
@@ -820,7 +818,10 @@ impl MarketIndicesWidget {
                 now_ms,
                 false,
             );
-            self.engine.resolve_compare(&self.config);
+            if self.config.view == MarketIndicesView::Compare {
+                self.engine.ensure_movers_sorted();
+                self.engine.resolve_compare_if_needed(&self.config);
+            }
 
             let theme = ctx.ui.theme.clone();
             let logged_out = self.account_id.is_none();
@@ -902,10 +903,13 @@ impl MarketIndicesWidget {
         {
             return true;
         }
-        self.engine
-            .ordered_item_ids()
-            .into_iter()
-            .any(|id| self.engine.session(id).seconds_until_next.is_some())
+        self.engine.projected().iter().any(|row| {
+            matches!(
+                row,
+                crate::engine::ProjectedRow::Item(id)
+                    if self.engine.session(*id).seconds_until_next.is_some()
+            )
+        })
     }
 
     fn sync_surface_status(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -1047,7 +1051,10 @@ impl Widget for MarketIndicesWidget {
         );
         let filter = MarketIndicesFilter::default();
         engine.project_if_needed(&config, &filter, last_language, now_ms, true);
-        engine.resolve_compare(&config);
+        if config.view == MarketIndicesView::Compare {
+            engine.ensure_movers_sorted();
+            engine.resolve_compare_if_needed(&config);
+        }
 
         let mut widget = Self {
             header_slot: init.header_slot,

@@ -44,11 +44,14 @@ use widget::services::LanguageState;
 use crate::{
     config::{MAX_WATCHLIST_ENTRIES, SortDirection, WatchlistSort, WatchlistSortColumn},
     engine::{
-        ActiveMarketWindow, BreadthStats, FilterPolarity, SparklineRing, UniverseEntry, UniverseId,
-        WatchlistEngine,
+        ActiveMarketWindow, BreadthStats, CachedSparkGeom, FilterPolarity, SparklineRing,
+        UniverseEntry, UniverseId, WatchlistEngine,
     },
     flash::{FlashCandidate, FlashReconcileFlags, SlotFlashAction, WatchlistFlashTracker},
-    format::{FormattedSpanText, PriceDirection},
+    format::{
+        FORMAT_COL_CHANGE, FORMAT_COL_NOTIONAL, FORMAT_COL_PRICE_PCT, FORMAT_COL_VOLUME,
+        FormattedSpanText, PriceDirection,
+    },
     stream::StreamHealth,
 };
 
@@ -272,6 +275,9 @@ struct RowSlotDom {
     unloaded_notice: NodeId,
     active: bool,
     bound_id: Option<UniverseId>,
+    last_data_version: u64,
+    last_tier: Option<WidthTier>,
+    numeric_cleared: bool,
     last_pinned: bool,
     last_loaded: bool,
     last_icon: Option<IconName>,
@@ -377,6 +383,9 @@ pub struct WatchlistView {
     last_capacity_text: SmolStr,
     last_up_text: SmolStr,
     last_down_text: SmolStr,
+    last_footer_stats: Option<BreadthStats>,
+    last_footer_track_rect: LogicalRect,
+    last_footer_reduce_motion: bool,
     width_tier: WidthTier,
     visible_count: usize,
     last_slot_rect: LogicalRect,
@@ -390,6 +399,7 @@ pub struct WatchlistView {
     prev_keys_scratch: Vec<Option<u16>>,
     visible_keys_scratch: Vec<u16>,
     flash_actions_scratch: Vec<SlotFlashAction>,
+    row_spans_scratch: Vec<(f32, f32)>,
 }
 
 impl WatchlistView {
@@ -706,6 +716,9 @@ impl WatchlistView {
             last_capacity_text: SmolStr::new_static("0 · 0/100"),
             last_up_text: SmolStr::new_static("0"),
             last_down_text: SmolStr::new_static("0"),
+            last_footer_stats: None,
+            last_footer_track_rect: LogicalRect::ZERO,
+            last_footer_reduce_motion: false,
             width_tier: initial_tier,
             visible_count: 0,
             last_slot_rect: LogicalRect::ZERO,
@@ -719,6 +732,7 @@ impl WatchlistView {
             prev_keys_scratch: Vec::with_capacity(32),
             visible_keys_scratch: Vec::with_capacity(32),
             flash_actions_scratch: Vec::with_capacity(32),
+            row_spans_scratch: Vec::with_capacity(32),
         }
     }
 
@@ -1301,7 +1315,7 @@ impl WatchlistView {
         &mut self,
         ui: &mut UiContext<'_>,
         lang: &LanguageState,
-        engine: &WatchlistEngine,
+        engine: &mut WatchlistEngine,
         flash: &mut WatchlistFlashTracker,
         candidates: &[FlashCandidate],
         opts: RowSyncOptions,
@@ -1324,7 +1338,6 @@ impl WatchlistView {
         self.last_eff_row_h = eff_row_h;
         self.last_logical_row_h = logical_h;
         self.sync_overlay_heights(ui.window, eff_row_h, hairline);
-        self.scrollbar.sync_theme(ui.window, &theme);
 
         let target_slots = cap.max(1);
         while self.rows.len() < target_slots {
@@ -1341,13 +1354,24 @@ impl WatchlistView {
             self.rows.push(dom);
         }
 
-        let projected = engine.projected();
-        let start = scroll_offset.min(projected.len());
-        let end = (start + target_slots).min(projected.len());
-        let slice = &projected[start..end];
-        self.visible_count = slice.len();
+        let projected_len = {
+            let projected = engine.projected();
+            let start = scroll_offset.min(projected.len());
+            let end = (start + target_slots).min(projected.len());
+            let slice = &projected[start..end];
+            self.visible_count = slice.len();
+            self.prev_keys_scratch.clear();
+            for slot in self.rows.iter().take(slice.len()) {
+                self.prev_keys_scratch.push(slot.bound_id.map(|id| id.0));
+            }
+            self.visible_keys_scratch.clear();
+            for &id in slice {
+                self.visible_keys_scratch.push(id.0);
+            }
+            projected.len()
+        };
 
-        let empty_text = if projected.is_empty() {
+        let empty_text = if projected_len == 0 {
             if engine.has_active_filter() && !engine.active_list().entries.is_empty() {
                 Some(lang.text("widget.watchlist.no_matches"))
             } else {
@@ -1381,15 +1405,6 @@ impl WatchlistView {
             }
         }
 
-        self.prev_keys_scratch.clear();
-        for slot in self.rows.iter().take(slice.len()) {
-            self.prev_keys_scratch.push(slot.bound_id.map(|id| id.0));
-        }
-        self.visible_keys_scratch.clear();
-        for &id in slice {
-            self.visible_keys_scratch.push(id.0);
-        }
-
         let reduce_motion = theme.config.reduce_motion || ui.window.reduce_motion();
         let now_s = ui.window.clock_s();
         flash.reconcile(
@@ -1404,11 +1419,13 @@ impl WatchlistView {
             &mut self.flash_actions_scratch,
         );
 
-        for (slot_idx, &id) in slice.iter().enumerate() {
-            let Some(entry) = engine.entry(id) else {
+        let visible_len = self.visible_keys_scratch.len();
+        for slot_idx in 0..visible_len {
+            let id = UniverseId(self.visible_keys_scratch[slot_idx]);
+            let is_pinned = engine.is_pinned_in_active(id);
+            let Some(entry) = engine.entry_mut(id) else {
                 continue;
             };
-            let is_pinned = engine.is_pinned_in_active(id);
             let flash_action = self
                 .flash_actions_scratch
                 .get(slot_idx)
@@ -1431,7 +1448,7 @@ impl WatchlistView {
             );
         }
 
-        for slot in self.rows.iter_mut().skip(slice.len()) {
+        for slot in self.rows.iter_mut().skip(visible_len) {
             deactivate_row_slot(ui.window, slot);
         }
 
@@ -1439,7 +1456,6 @@ impl WatchlistView {
             ui.window,
             &theme,
             engine,
-            slice,
             slot_rect,
             eff_row_h,
             has_rect,
@@ -1458,7 +1474,7 @@ impl WatchlistView {
             self.scrollbar.sync(
                 ui.window,
                 effective_vp_len,
-                projected.len() as f32 * eff_row_h,
+                projected_len as f32 * eff_row_h,
                 scroll_offset_px,
             );
         }
@@ -1610,67 +1626,110 @@ impl WatchlistView {
         snap: bool,
         force: bool,
     ) {
-        let up_text = format_smolstr!("↑{}", stats.up);
-        let down_text = format_smolstr!("↓{}", stats.down);
-        let cap_text = format_smolstr!(
-            "{} · {}/{}",
-            stats.active_count,
-            stats.unique_count,
-            MAX_WATCHLIST_ENTRIES
-        );
+        let track_rect = window.node_screen_rect(self.breadth_track);
+        let reduce_motion = theme.config.reduce_motion || window.reduce_motion();
+        let rect_same = (track_rect.origin.x.value()
+            - self.last_footer_track_rect.origin.x.value())
+        .abs()
+            <= 0.25
+            && (track_rect.origin.y.value() - self.last_footer_track_rect.origin.y.value()).abs()
+                <= 0.25
+            && (track_rect.size.width.value() - self.last_footer_track_rect.size.width.value())
+                .abs()
+                <= 0.25
+            && (track_rect.size.height.value() - self.last_footer_track_rect.size.height.value())
+                .abs()
+                <= 0.25;
+        if !force
+            && !snap
+            && self.breadth_initialized
+            && self.last_footer_stats == Some(stats)
+            && rect_same
+            && self.last_footer_reduce_motion == reduce_motion
+        {
+            return;
+        }
+        let prev_stats = self.last_footer_stats;
+        self.last_footer_stats = Some(stats);
+        self.last_footer_track_rect = track_rect;
+        self.last_footer_reduce_motion = reduce_motion;
 
-        if force || self.last_up_text != up_text {
-            self.last_up_text = up_text.clone();
-            window.set_text_content_paint_only(
-                self.breadth_up_label,
-                TextContent::styled(
-                    up_text,
-                    numeric_micro_style(theme, theme.palette.market_up, TextAlign::Start),
-                ),
-            );
+        if force || prev_stats.is_none_or(|p| p.up != stats.up) {
+            let up_text = format_smolstr!("↑{}", stats.up);
+            if force || self.last_up_text != up_text {
+                self.last_up_text = up_text.clone();
+                window.set_text_content_paint_only(
+                    self.breadth_up_label,
+                    TextContent::styled(
+                        up_text,
+                        numeric_micro_style(theme, theme.palette.market_up, TextAlign::Start),
+                    ),
+                );
+            }
         }
-        if force || self.last_down_text != down_text {
-            self.last_down_text = down_text.clone();
-            window.set_text_content_paint_only(
-                self.breadth_down_label,
-                TextContent::styled(
-                    down_text,
-                    numeric_micro_style(theme, theme.palette.market_down, TextAlign::End),
-                ),
-            );
+        if force || prev_stats.is_none_or(|p| p.down != stats.down) {
+            let down_text = format_smolstr!("↓{}", stats.down);
+            if force || self.last_down_text != down_text {
+                self.last_down_text = down_text.clone();
+                window.set_text_content_paint_only(
+                    self.breadth_down_label,
+                    TextContent::styled(
+                        down_text,
+                        numeric_micro_style(theme, theme.palette.market_down, TextAlign::End),
+                    ),
+                );
+            }
         }
-        if force || self.last_capacity_text != cap_text {
-            self.last_capacity_text = cap_text.clone();
-            window.set_text_content_paint_only(
-                self.capacity_label,
-                TextContent::styled(
-                    cap_text,
-                    numeric_micro_style(theme, theme.palette.text_muted, TextAlign::End),
-                ),
+        if force
+            || prev_stats.is_none_or(|p| {
+                p.active_count != stats.active_count || p.unique_count != stats.unique_count
+            })
+        {
+            let cap_text = format_smolstr!(
+                "{} · {}/{}",
+                stats.active_count,
+                stats.unique_count,
+                MAX_WATCHLIST_ENTRIES
             );
+            if force || self.last_capacity_text != cap_text {
+                self.last_capacity_text = cap_text.clone();
+                window.set_text_content_paint_only(
+                    self.capacity_label,
+                    TextContent::styled(
+                        cap_text,
+                        numeric_micro_style(theme, theme.palette.text_muted, TextAlign::End),
+                    ),
+                );
+            }
         }
 
         let show_retry_all = stats.failed > 0;
         if show_retry_all {
-            let txt = t!(
-                lang.translate(),
-                "widget.watchlist.retry_all_failed",
-                count = stats.failed
-            );
-            if force || !self.retry_all_visible || self.last_retry_all_text != txt {
-                self.retry_all_visible = true;
-                self.last_retry_all_text = txt.clone();
-                let _ = window.set_visual_style(self.retry_all_btn, retry_all_visual(theme, true));
-                window.set_text_content_paint_only(
-                    self.retry_all_label,
-                    TextContent::styled(
-                        txt.clone(),
-                        micro_text_style(theme, theme.palette.danger, TextAlign::Center),
-                    ),
+            if force
+                || !self.retry_all_visible
+                || prev_stats.is_none_or(|p| p.failed != stats.failed)
+            {
+                let txt = t!(
+                    lang.translate(),
+                    "widget.watchlist.retry_all_failed",
+                    count = stats.failed
                 );
-                window.set_a11y(self.retry_all_btn, accesskit::Role::Button, txt, None);
-                window.set_pointer_transparent(self.retry_all_btn, false);
-                window.set_a11y_hidden(self.retry_all_btn, false);
+                if force || !self.retry_all_visible || self.last_retry_all_text != txt {
+                    self.retry_all_visible = true;
+                    self.last_retry_all_text = txt.clone();
+                    let _ =
+                        window.set_visual_style(self.retry_all_btn, retry_all_visual(theme, true));
+                    window.set_text_content_paint_only(
+                        self.retry_all_label,
+                        TextContent::styled(
+                            txt.clone(),
+                            micro_text_style(theme, theme.palette.danger, TextAlign::Center),
+                        ),
+                    );
+                    window.set_a11y(self.retry_all_btn, accesskit::Role::Button, txt, None);
+                    window.set_pointer_transparent(self.retry_all_btn, false);
+                    window.set_a11y_hidden(self.retry_all_btn, false);
+                }
             }
         } else if self.retry_all_visible {
             self.retry_all_visible = false;
@@ -1681,7 +1740,6 @@ impl WatchlistView {
             window.set_text_paint_only(self.retry_all_label, "");
         }
 
-        let track_rect = window.node_screen_rect(self.breadth_track);
         let tw = track_rect.size.width.value();
         let th = track_rect.size.height.value();
         if !tw.is_finite() || tw <= 1.0 || !th.is_finite() || th <= 1.0 {
@@ -1695,7 +1753,6 @@ impl WatchlistView {
         let down_w = clamp_f32(tw * down_r, 0.0, tw);
         let down_x = track_rect.origin.x.value() + (tw - down_w);
         let y = track_rect.origin.y.value();
-        let reduce_motion = theme.config.reduce_motion || window.reduce_motion();
 
         window.set_motion_scalar(
             self.breadth_up_bar,
@@ -2052,6 +2109,7 @@ impl WatchlistView {
             slot.last_health_kind = u8::MAX;
         }
         self.last_chart_sig = None;
+        self.last_footer_stats = None;
         self.sync_headers(
             ui.window,
             &theme,
@@ -2072,14 +2130,14 @@ impl WatchlistView {
         &mut self,
         window: &mut Window,
         theme: &Theme,
-        engine: &WatchlistEngine,
-        slice: &[UniverseId],
+        engine: &mut WatchlistEngine,
         slot_rect: LogicalRect,
         eff_row_h: f32,
         has_rect: bool,
         force: bool,
     ) {
-        if self.width_tier != WidthTier::UltraWide || !has_rect || slice.is_empty() {
+        let visible_len = self.visible_keys_scratch.len();
+        if self.width_tier != WidthTier::UltraWide || !has_rect || visible_len == 0 {
             self.last_spark_col_x = 0.0;
             self.last_spark_col_w = 0.0;
             self.last_range_col_x = 0.0;
@@ -2122,10 +2180,9 @@ impl WatchlistView {
         sig = hash_color(sig, p.text_primary);
         sig = hash_color(sig, p.divider);
 
-        for (slot_idx, &id) in slice.iter().enumerate() {
-            let Some(entry) = engine.entry(id) else {
-                continue;
-            };
+        self.row_spans_scratch.clear();
+        for slot_idx in 0..visible_len {
+            let id = UniverseId(self.visible_keys_scratch[slot_idx]);
             let (row_y, row_h) = row_vertical_span(
                 window,
                 self.rows.get(slot_idx).map(|r| r.row_node),
@@ -2134,6 +2191,10 @@ impl WatchlistView {
                 slot_idx,
             );
             let local_y = row_y - slot_rect.origin.y.value();
+            self.row_spans_scratch.push((local_y, row_h));
+            let Some(entry) = engine.entry(id) else {
+                continue;
+            };
             sig = hash_u64(sig, id.0 as u64);
             sig = hash_u64(sig, u64::from(entry.route_loaded));
             sig = hash_u64(sig, (local_y * 4.0).round() as i64 as u64);
@@ -2159,29 +2220,23 @@ impl WatchlistView {
         self.last_chart_sig = Some(sig);
 
         let mut mesh = ColoredMesh::default();
-        let mut polylines: Vec<PolylineLayer> = Vec::with_capacity(slice.len());
-        let mut discs: Vec<DiscInstance> = Vec::with_capacity(slice.len() * 2);
+        let mut polylines: Vec<PolylineLayer> = Vec::with_capacity(visible_len);
+        let mut discs: Vec<DiscInstance> = Vec::with_capacity(visible_len * 2);
 
         let spark_x0 = spark_col_x + ((spark_col_w - SPARKLINE_W_PX) * 0.5).max(0.0);
         let spark_w = SPARKLINE_W_PX.min(spark_col_w);
         let range_x0 = range_col_x + ((range_col_w - RANGE_TRACK_W_PX) * 0.5).max(0.0);
         let range_w = RANGE_TRACK_W_PX.min(range_col_w);
 
-        for (slot_idx, &id) in slice.iter().enumerate() {
-            let Some(entry) = engine.entry(id) else {
+        for slot_idx in 0..visible_len {
+            let id = UniverseId(self.visible_keys_scratch[slot_idx]);
+            let Some(entry) = engine.entry_mut(id) else {
                 continue;
             };
             if !entry.route_loaded {
                 continue;
             }
-            let (row_y, row_h) = row_vertical_span(
-                window,
-                self.rows.get(slot_idx).map(|r| r.row_node),
-                slot_rect,
-                eff_row_h,
-                slot_idx,
-            );
-            let local_y = row_y - slot_rect.origin.y.value();
+            let (local_y, row_h) = self.row_spans_scratch[slot_idx];
             let dir = entry
                 .metrics
                 .as_ref()
@@ -2194,13 +2249,16 @@ impl WatchlistView {
                     PriceDirection::Flat => p.text_muted,
                 };
                 let sy = local_y + ((row_h - SPARKLINE_H_PX) * 0.5).max(0.0);
-                push_sparkline_into_batch(
+                push_cached_sparkline_into_batch(
+                    SparklineDrawSpec {
+                        origin_x: spark_x0,
+                        origin_y: sy,
+                        width: spark_w,
+                        height: SPARKLINE_H_PX,
+                        color: spark_color,
+                    },
                     &entry.sparkline,
-                    spark_x0,
-                    sy,
-                    spark_w,
-                    SPARKLINE_H_PX,
-                    spark_color,
+                    &mut entry.spark_cache,
                     &mut mesh,
                     &mut polylines,
                     &mut discs,
@@ -3112,6 +3170,9 @@ fn mount_row_slot(
         unloaded_notice,
         active: false,
         bound_id: None,
+        last_data_version: 0,
+        last_tier: None,
+        numeric_cleared: true,
         last_pinned: false,
         last_loaded: true,
         last_icon: None,
@@ -3133,6 +3194,20 @@ fn mount_row_slot(
     }
 }
 
+const fn width_tier_format_mask(tier: WidthTier) -> u8 {
+    let mut mask = FORMAT_COL_PRICE_PCT;
+    if tier.shows_column(WatchColumn::Change) {
+        mask |= FORMAT_COL_CHANGE;
+    }
+    if tier.shows_column(WatchColumn::Volume) {
+        mask |= FORMAT_COL_VOLUME;
+    }
+    if tier.shows_column(WatchColumn::Notional) {
+        mask |= FORMAT_COL_NOTIONAL;
+    }
+    mask
+}
+
 fn mount_row_cell(
     ui: &mut UiContext<'_>,
     parent: NodeId,
@@ -3150,7 +3225,7 @@ fn sync_row_slot(
     theme: &Theme,
     slot: &mut RowSlotDom,
     slot_idx: usize,
-    entry: &UniverseEntry,
+    entry: &mut UniverseEntry,
     is_pinned: bool,
     tier: WidthTier,
     slot_rect: LogicalRect,
@@ -3253,6 +3328,7 @@ fn sync_row_slot(
         }
     }
 
+    let was_loaded = slot.last_loaded;
     slot.last_loaded = entry.route_loaded;
 
     if !entry.route_loaded {
@@ -3267,7 +3343,9 @@ fn sync_row_slot(
             );
             window.set_a11y_hidden(slot.unloaded_notice, false);
         }
-        clear_numeric_cells(window, slot);
+        if rebind || was_loaded || force || !slot.numeric_cleared {
+            clear_numeric_cells(window, slot);
+        }
         apply_slot_flash(window, theme, slot, SlotFlashAction::EnsureOff, force);
         return;
     }
@@ -3278,34 +3356,64 @@ fn sync_row_slot(
         window.set_a11y_hidden(slot.unloaded_notice, true);
     }
 
-    let (dir, price_span, change_span, pct_text, range_ratio, vol_text, not_text) =
-        match &entry.metrics {
-            Some(m) => (
-                m.direction,
-                &m.price,
-                &m.change,
-                m.change_percent.as_str(),
-                m.range_ratio,
-                &m.volume,
-                &m.notional,
-            ),
-            None => {
-                let empty = FormattedSpanText::empty_placeholder();
-                sync_placeholder_cells(window, theme, slot, &empty, tier, force);
-                sync_flash_geometry_and_action(
-                    window,
-                    theme,
-                    slot,
-                    slot_idx,
-                    slot_rect,
-                    eff_row_h,
-                    has_rect,
-                    flash_action,
-                    force,
-                );
-                return;
-            }
-        };
+    if !rebind
+        && !force
+        && was_loaded
+        && slot.last_data_version == entry.data_version
+        && slot.last_tier == Some(tier)
+    {
+        sync_flash_geometry_and_action(
+            window,
+            theme,
+            slot,
+            slot_idx,
+            slot_rect,
+            eff_row_h,
+            has_rect,
+            flash_action,
+            force,
+        );
+        return;
+    }
+    slot.last_data_version = entry.data_version;
+    slot.last_tier = Some(tier);
+    slot.numeric_cleared = false;
+
+    let (dir, range_is_none) = match entry.metrics {
+        Some(m) => (m.direction, m.range_ratio.is_none()),
+        None => {
+            let empty = FormattedSpanText::empty_placeholder();
+            sync_placeholder_cells(window, theme, slot, &empty, tier, force);
+            sync_flash_geometry_and_action(
+                window,
+                theme,
+                slot,
+                slot_idx,
+                slot_rect,
+                eff_row_h,
+                has_rect,
+                flash_action,
+                force,
+            );
+            return;
+        }
+    };
+    let Some(cached) = entry.ensure_formatted(width_tier_format_mask(tier)) else {
+        let empty = FormattedSpanText::empty_placeholder();
+        sync_placeholder_cells(window, theme, slot, &empty, tier, force);
+        sync_flash_geometry_and_action(
+            window,
+            theme,
+            slot,
+            slot_idx,
+            slot_rect,
+            eff_row_h,
+            has_rect,
+            flash_action,
+            force,
+        );
+        return;
+    };
 
     let dir_changed = rebind || force || slot.last_price_dir != Some(dir);
     slot.last_price_dir = Some(dir);
@@ -3322,15 +3430,15 @@ fn sync_row_slot(
     };
 
     if dir_changed
-        || slot.last_price != price_span.text
-        || slot.last_price_dim != price_span.dim_start
+        || slot.last_price != cached.price.text
+        || slot.last_price_dim != cached.price.dim_start
     {
-        slot.last_price = price_span.text.clone();
-        slot.last_price_dim = price_span.dim_start;
+        slot.last_price = cached.price.text.clone();
+        slot.last_price_dim = cached.price.dim_start;
         window.set_text_content_paint_only(
             slot.price_node,
             build_dimmed_text(
-                price_span,
+                &cached.price,
                 numeric_cell_style(theme, price_color),
                 p.text_dim,
             ),
@@ -3339,63 +3447,61 @@ fn sync_row_slot(
 
     if tier.shows_column(WatchColumn::Change)
         && (dir_changed
-            || slot.last_change != change_span.text
-            || slot.last_change_dim != change_span.dim_start)
+            || slot.last_change != cached.change.text
+            || slot.last_change_dim != cached.change.dim_start)
     {
-        slot.last_change = change_span.text.clone();
-        slot.last_change_dim = change_span.dim_start;
+        slot.last_change = cached.change.text.clone();
+        slot.last_change_dim = cached.change.dim_start;
         window.set_text_content_paint_only(
             slot.change_node,
             build_dimmed_text(
-                change_span,
+                &cached.change,
                 numeric_cell_style(theme, delta_color),
                 p.text_dim,
             ),
         );
     }
 
-    if dir_changed || slot.last_pct.as_str() != pct_text {
-        slot.last_pct = SmolStr::new(pct_text);
+    if dir_changed || slot.last_pct != cached.pct {
+        slot.last_pct = cached.pct.clone();
         window.set_text_content_paint_only(
             slot.pct_text,
-            TextContent::styled(
-                slot.last_pct.clone(),
-                numeric_cell_style(theme, delta_color),
-            ),
+            TextContent::styled(cached.pct.clone(), numeric_cell_style(theme, delta_color)),
         );
     }
 
-    if tier.shows_column(WatchColumn::Volume) && (rebind || force || &slot.last_volume != vol_text)
+    if tier.shows_column(WatchColumn::Volume)
+        && (rebind || force || slot.last_volume != cached.volume)
     {
-        slot.last_volume = vol_text.clone();
-        let col = if vol_text == "--" {
+        let col = if cached.volume == "--" {
             p.text_muted
         } else {
             p.text_primary
         };
+        slot.last_volume = cached.volume.clone();
         window.set_text_content_paint_only(
             slot.volume_node,
-            TextContent::styled(vol_text.clone(), numeric_cell_style(theme, col)),
+            TextContent::styled(cached.volume.clone(), numeric_cell_style(theme, col)),
         );
     }
 
     if tier.shows_column(WatchColumn::Notional)
-        && (rebind || force || &slot.last_notional != not_text)
+        && (rebind || force || slot.last_notional != cached.notional)
     {
-        slot.last_notional = not_text.clone();
-        let col = if not_text == "--" {
+        let col = if cached.notional == "--" {
             p.text_muted
         } else {
             p.text_primary
         };
+        slot.last_notional = cached.notional.clone();
         window.set_text_content_paint_only(
             slot.notional_node,
-            TextContent::styled(not_text.clone(), numeric_cell_style(theme, col)),
+            TextContent::styled(cached.notional.clone(), numeric_cell_style(theme, col)),
         );
     }
 
     if tier.shows_column(WatchColumn::RangeBar) {
-        let show_na = range_ratio.is_none();
+        let show_na = range_is_none;
         if rebind || force || slot.last_range_na != show_na {
             slot.last_range_na = show_na;
             if show_na {
@@ -3425,14 +3531,18 @@ fn sync_row_slot(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_sparkline_into_batch(
-    ring: &SparklineRing,
+struct SparklineDrawSpec {
     origin_x: f32,
     origin_y: f32,
     width: f32,
     height: f32,
     color: Color,
+}
+
+fn push_cached_sparkline_into_batch(
+    spec: SparklineDrawSpec,
+    ring: &SparklineRing,
+    cache: &mut CachedSparkGeom,
     mesh: &mut ColoredMesh,
     polylines: &mut Vec<PolylineLayer>,
     discs: &mut Vec<DiscInstance>,
@@ -3441,58 +3551,67 @@ fn push_sparkline_into_batch(
     if n < 2 {
         return;
     }
-    let lo = ring.min();
-    let hi = ring.max();
-    let span = hi - lo;
-    let pad_y = 2.0;
-    let inner_h = (height - pad_y * 2.0).max(2.0);
-    let step_x = width / ((n - 1) as f32);
-    let mut pts = Vec::with_capacity(n);
-    for i in 0..n {
-        let v = ring.get(i);
-        let norm = if span > 1e-6 {
-            ((v - lo) / span).clamp(0.0, 1.0)
-        } else {
-            0.5
-        };
-        let x = origin_x + (i as f32) * step_x;
-        let y = origin_y + pad_y + (1.0 - norm) * inner_h;
-        pts.push(LogicalPoint::new(px(x), px(y)));
-    }
-    let last_pt = *pts.last().expect("at least 2 points");
-    push_area_strip(
-        mesh,
-        &pts,
-        origin_y + height - 1.0,
-        color.with_opacity(0.22),
-        color.with_opacity(0.0),
-    );
-    polylines.push(PolylineLayer::new(pts, px(1.25), color));
-    discs.push(DiscInstance::new(last_pt, 1.8, color));
-}
+    let spark_ver = ring.version();
+    let x0_q = (spec.origin_x * 4.0).round() as i32;
+    let w_q = (spec.width * 4.0).round() as i32;
 
-fn push_area_strip(
-    mesh: &mut ColoredMesh,
-    top: &[LogicalPoint],
-    base_y: f32,
-    top_col: Color,
-    bot_col: Color,
-) {
-    if top.len() < 2 {
-        return;
+    let shape_dirty = cache.spark_ver != spark_ver
+        || cache.x0_q != x0_q
+        || cache.w_q != w_q
+        || cache.pts.len() != n;
+
+    if shape_dirty {
+        cache.spark_ver = spark_ver;
+        cache.x0_q = x0_q;
+        cache.w_q = w_q;
+        cache.origin_y = spec.origin_y;
+        cache.pts.clear();
+        cache.pts.reserve(n);
+        let lo = ring.min();
+        let hi = ring.max();
+        let span = hi - lo;
+        let pad_y = 2.0;
+        let inner_h = (spec.height - pad_y * 2.0).max(2.0);
+        let step_x = spec.width / ((n - 1) as f32);
+        for i in 0..n {
+            let v = ring.get(i);
+            let norm = if span > 1e-6 {
+                ((v - lo) / span).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let x = spec.origin_x + (i as f32) * step_x;
+            let y = spec.origin_y + pad_y + (1.0 - norm) * inner_h;
+            cache.pts.push(LogicalPoint::new(px(x), px(y)));
+        }
+    } else if (cache.origin_y - spec.origin_y).abs() > 0.01 {
+        let dy = spec.origin_y - cache.origin_y;
+        cache.origin_y = spec.origin_y;
+        for pt in &mut cache.pts {
+            pt.y = px(pt.y.0 + dy);
+        }
     }
+
     let base = mesh.vertices.len() as u32;
-    for p in top {
+    let base_y = spec.origin_y + spec.height - 1.0;
+    let top_col = spec.color.with_opacity(0.22);
+    let bot_col = spec.color.with_opacity(0.0);
+    mesh.vertices.reserve(n * 2);
+    mesh.indices.reserve((n - 1) * 6);
+    for pt in &cache.pts {
         mesh.vertices
-            .push(ColoredVertex::new(p.x.0, p.y.0, top_col));
+            .push(ColoredVertex::new(pt.x.0, pt.y.0, top_col));
         mesh.vertices
-            .push(ColoredVertex::new(p.x.0, base_y, bot_col));
+            .push(ColoredVertex::new(pt.x.0, base_y, bot_col));
     }
-    for i in 0..top.len() - 1 {
+    for i in 0..n - 1 {
         let b = base + (i * 2) as u32;
         mesh.indices
             .extend_from_slice(&[b, b + 1, b + 2, b + 2, b + 1, b + 3]);
     }
+    let last_pt = *cache.pts.last().expect("at least 2 points");
+    polylines.push(PolylineLayer::new(cache.pts.clone(), px(1.25), spec.color));
+    discs.push(DiscInstance::new(last_pt, 1.8, spec.color));
 }
 
 fn push_mesh_rect(mesh: &mut ColoredMesh, x: f32, y: f32, w: f32, h: f32, color: Color) {
@@ -3582,6 +3701,8 @@ fn sync_placeholder_cells(
 }
 
 fn clear_numeric_cells(window: &mut Window, slot: &mut RowSlotDom) {
+    slot.numeric_cleared = true;
+    slot.last_data_version = 0;
     slot.last_price = SmolStr::new_static("");
     slot.last_change = SmolStr::new_static("");
     slot.last_pct = SmolStr::new_static("");

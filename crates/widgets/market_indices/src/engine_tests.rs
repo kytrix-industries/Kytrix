@@ -217,6 +217,7 @@ fn sort_throttle_defers_resorting_until_500ms_and_compare_normalizes_bond_yield(
         }],
     }]);
     engine.project_if_needed(&cfg, &filter, Locale::En, ts(2_000), true);
+    engine.resolve_compare(&cfg);
     assert!(engine.compare().has_bond_yield);
     assert!((engine.compare().series[1].last_norm_value - 10.0).abs() < 1e-6);
 }

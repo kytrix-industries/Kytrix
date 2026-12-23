@@ -58,10 +58,23 @@ pub struct InfoBarView {
     liquidity_node: NodeId,
     countdown_node: NodeId,
     overround_badge: BadgeHandle,
+    overround_label_node: Option<NodeId>,
     rules_btn: ButtonHandle,
     rules_popover: Option<PopoverHandle>,
     actions: Rc<RefCell<Vec<ViewAction>>>,
     last_narrow: bool,
+    locale_gen: u32,
+    has_event: bool,
+    last_title: SmolStr,
+    last_status_key: Option<(u8, u32)>,
+    last_vol_total: Option<(u64, u32)>,
+    last_vol_24h: Option<(u64, u32)>,
+    last_liquidity: Option<(u64, u32)>,
+    last_countdown_key: Option<(i64, u32)>,
+    last_overround_key: Option<(i32, i32, OverroundClass)>,
+    last_overround_none: bool,
+    last_overround_tone: BadgeTone,
+    last_overround_len: usize,
 }
 
 impl InfoBarView {
@@ -163,6 +176,7 @@ impl InfoBarView {
             .tone(BadgeTone::Neutral)
             .tabular(true)
             .mount(ctx, meta_group);
+        let overround_label_node = ctx.window.children(overround_badge.root()).last().copied();
         ctx.window.set_tooltip(
             overround_badge.root(),
             Some(lang.text("widget.prediction_market.overround_tooltip")),
@@ -187,10 +201,23 @@ impl InfoBarView {
             liquidity_node,
             countdown_node,
             overround_badge,
+            overround_label_node,
             rules_btn,
             rules_popover: None,
             actions,
             last_narrow: false,
+            locale_gen: 0,
+            has_event: false,
+            last_title: SmolStr::new_static(""),
+            last_status_key: None,
+            last_vol_total: None,
+            last_vol_24h: None,
+            last_liquidity: None,
+            last_countdown_key: None,
+            last_overround_key: None,
+            last_overround_none: true,
+            last_overround_tone: BadgeTone::Neutral,
+            last_overround_len: "Σ --".len(),
         }
     }
 
@@ -239,20 +266,33 @@ impl InfoBarView {
         }
 
         let Some(ev) = event else {
-            window.set_text_paint_only(self.title_node, "");
-            window.set_text_paint_only(self.volume_total_node, "");
-            window.set_text_paint_only(self.volume_24h_node, "");
-            window.set_text_paint_only(self.liquidity_node, "");
-            window.set_text_paint_only(self.countdown_node, "");
+            if self.has_event {
+                self.has_event = false;
+                self.last_title = SmolStr::new_static("");
+                self.last_status_key = None;
+                self.last_vol_total = None;
+                self.last_vol_24h = None;
+                self.last_liquidity = None;
+                self.last_countdown_key = None;
+                window.set_text_paint_only(self.title_node, "");
+                window.set_text_paint_only(self.volume_total_node, "");
+                window.set_text_paint_only(self.volume_24h_node, "");
+                window.set_text_paint_only(self.liquidity_node, "");
+                window.set_text_paint_only(self.countdown_node, "");
+            }
             return;
         };
+        self.has_event = true;
 
         let title_str = if ai_translated && let Some(t) = translation.title.as_deref() {
             t
         } else {
             ev.title.as_str()
         };
-        window.set_text_paint_only(self.title_node, title_str);
+        if self.last_title.as_str() != title_str {
+            self.last_title = SmolStr::new(title_str);
+            window.set_text_paint_only(self.title_node, title_str);
+        }
 
         let all_resolved = !ev.markets.is_empty()
             && ev
@@ -263,91 +303,149 @@ impl InfoBarView {
             .markets
             .iter()
             .any(|m| m.open && m.status == PredictionMarketStatus::Open);
-        let (st_label, st_tone) = if all_resolved {
-            (
-                lang.text("widget.prediction_market.status_resolved"),
-                BadgeTone::Info,
-            )
+        let status_code = if all_resolved {
+            2u8
         } else if any_open {
-            (
-                lang.text("widget.prediction_market.status_open"),
-                BadgeTone::Success,
-            )
+            0u8
         } else {
-            (
-                lang.text("widget.prediction_market.status_closed"),
-                BadgeTone::Warning,
-            )
+            1u8
         };
-        self.status_badge
-            .set_content(window, st_label, st_tone, theme);
+        let status_key = (status_code, self.locale_gen);
+        if self.last_status_key != Some(status_key) {
+            self.last_status_key = Some(status_key);
+            let (st_label, st_tone) = match status_code {
+                2 => (
+                    lang.text("widget.prediction_market.status_resolved"),
+                    BadgeTone::Info,
+                ),
+                0 => (
+                    lang.text("widget.prediction_market.status_open"),
+                    BadgeTone::Success,
+                ),
+                _ => (
+                    lang.text("widget.prediction_market.status_closed"),
+                    BadgeTone::Warning,
+                ),
+            };
+            self.status_badge
+                .set_content(window, st_label, st_tone, theme);
+        }
 
-        let vol_total_text = ev
+        let vol_total_key = ev
             .volume
-            .map(|v| {
-                SmolStr::from(format!(
-                    "{} {}",
-                    lang.text("widget.prediction_market.volume"),
-                    format_compact_usdc(decimal_to_f64(v))
-                ))
-            })
-            .unwrap_or_default();
-        window.set_text_paint_only(self.volume_total_node, vol_total_text);
+            .map(|v| (decimal_to_f64(v).to_bits(), self.locale_gen));
+        if self.last_vol_total != vol_total_key {
+            self.last_vol_total = vol_total_key;
+            let vol_total_text = ev
+                .volume
+                .map(|v| {
+                    SmolStr::from(format!(
+                        "{} {}",
+                        lang.text("widget.prediction_market.volume"),
+                        format_compact_usdc(decimal_to_f64(v))
+                    ))
+                })
+                .unwrap_or_default();
+            window.set_text_paint_only(self.volume_total_node, vol_total_text);
+        }
 
-        let vol_24h_text = ev
+        let vol_24h_key = ev
             .volume_24h
-            .map(|v| {
-                SmolStr::from(format!(
-                    "{} {}",
-                    lang.text("widget.prediction_market.volume_24h"),
-                    format_compact_usdc(decimal_to_f64(v))
-                ))
-            })
-            .unwrap_or_default();
-        window.set_text_paint_only(self.volume_24h_node, vol_24h_text);
+            .map(|v| (decimal_to_f64(v).to_bits(), self.locale_gen));
+        if self.last_vol_24h != vol_24h_key {
+            self.last_vol_24h = vol_24h_key;
+            let vol_24h_text = ev
+                .volume_24h
+                .map(|v| {
+                    SmolStr::from(format!(
+                        "{} {}",
+                        lang.text("widget.prediction_market.volume_24h"),
+                        format_compact_usdc(decimal_to_f64(v))
+                    ))
+                })
+                .unwrap_or_default();
+            window.set_text_paint_only(self.volume_24h_node, vol_24h_text);
+        }
 
-        let liq_text = ev
+        let liq_key = ev
             .liquidity
-            .map(|v| {
-                SmolStr::from(format!(
-                    "{} {}",
-                    lang.text("widget.prediction_market.liquidity"),
-                    format_compact_usdc(decimal_to_f64(v))
-                ))
-            })
-            .unwrap_or_default();
-        window.set_text_paint_only(self.liquidity_node, liq_text);
+            .map(|v| (decimal_to_f64(v).to_bits(), self.locale_gen));
+        if self.last_liquidity != liq_key {
+            self.last_liquidity = liq_key;
+            let liq_text = ev
+                .liquidity
+                .map(|v| {
+                    SmolStr::from(format!(
+                        "{} {}",
+                        lang.text("widget.prediction_market.liquidity"),
+                        format_compact_usdc(decimal_to_f64(v))
+                    ))
+                })
+                .unwrap_or_default();
+            window.set_text_paint_only(self.liquidity_node, liq_text);
+        }
 
-        let cd_text = ev
-            .end_time
-            .map(|t| Self::format_countdown(t.as_i64(), now_ms, lang))
-            .unwrap_or_default();
-        window.set_text_paint_only(self.countdown_node, cd_text);
+        let countdown_key = ev.end_time.map(|t| {
+            let diff = t.as_i64() - now_ms;
+            let bucket = if diff <= 0 { -1 } else { diff / 60_000 };
+            (bucket, self.locale_gen)
+        });
+        if self.last_countdown_key != countdown_key {
+            self.last_countdown_key = countdown_key;
+            let cd_text = ev
+                .end_time
+                .map(|t| Self::format_countdown(t.as_i64(), now_ms, lang))
+                .unwrap_or_default();
+            window.set_text_paint_only(self.countdown_node, cd_text);
+        }
 
         if let Some(ov) = overround {
-            let tone = match ov.class {
-                OverroundClass::Thin => BadgeTone::Success,
-                OverroundClass::Normal => BadgeTone::Neutral,
-                OverroundClass::Wide => BadgeTone::Warning,
-            };
-            let delta_pp = ov.vig_delta * 100.0;
-            let sign = if delta_pp >= 0.0 { "+" } else { "" };
-            let label = SmolStr::from(format!(
-                "Σ {} ({sign}{delta_pp:.1}%)",
-                format_odds(ov.sum_prob, crate::config::OddsDisplayUnit::Percent)
-            ));
-            self.overround_badge.set_content(window, label, tone, theme);
-        } else {
-            self.overround_badge.set_content(
-                window,
-                SmolStr::new_static("Σ --"),
-                BadgeTone::Neutral,
-                theme,
-            );
+            let sum_q = (ov.sum_prob * 1_000.0).round() as i32;
+            let delta_q = (ov.vig_delta * 1_000.0).round() as i32;
+            let ov_key = (sum_q, delta_q, ov.class);
+            if self.last_overround_none || self.last_overround_key != Some(ov_key) {
+                self.last_overround_none = false;
+                self.last_overround_key = Some(ov_key);
+                let tone = match ov.class {
+                    OverroundClass::Thin => BadgeTone::Success,
+                    OverroundClass::Normal => BadgeTone::Neutral,
+                    OverroundClass::Wide => BadgeTone::Warning,
+                };
+                let delta_pp = ov.vig_delta * 100.0;
+                let sign = if delta_pp >= 0.0 { "+" } else { "" };
+                let label = SmolStr::from(format!(
+                    "Σ {} ({sign}{delta_pp:.1}%)",
+                    format_odds(ov.sum_prob, crate::config::OddsDisplayUnit::Percent)
+                ));
+                if tone == self.last_overround_tone
+                    && label.len() == self.last_overround_len
+                    && let Some(lbl_node) = self.overround_label_node
+                {
+                    window.set_text_paint_only(lbl_node, label);
+                } else {
+                    self.last_overround_tone = tone;
+                    self.last_overround_len = label.len();
+                    self.overround_badge.set_content(window, label, tone, theme);
+                }
+            }
+        } else if !self.last_overround_none {
+            self.last_overround_none = true;
+            self.last_overround_key = None;
+            let label = SmolStr::new_static("Σ --");
+            self.last_overround_tone = BadgeTone::Neutral;
+            self.last_overround_len = label.len();
+            self.overround_badge
+                .set_content(window, label, BadgeTone::Neutral, theme);
         }
     }
 
     pub fn refresh_locale(&mut self, window: &mut Window, lang: &LanguageState) {
+        self.locale_gen = self.locale_gen.wrapping_add(1);
+        self.last_status_key = None;
+        self.last_vol_total = None;
+        self.last_vol_24h = None;
+        self.last_liquidity = None;
+        self.last_countdown_key = None;
         let _ = self
             .rules_btn
             .set_label(window, lang.text("widget.prediction_market.rules_button"));

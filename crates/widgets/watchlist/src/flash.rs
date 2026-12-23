@@ -136,8 +136,25 @@ impl WatchlistFlashTracker {
             return;
         }
 
-        if allow_trigger && !candidates.is_empty() {
+        if allow_trigger && !candidates.is_empty() && !visible_keys.is_empty() {
+            let mut vis_mask = 0u128;
+            let mut has_high = false;
+            for &k in visible_keys {
+                if (k as usize) < 128 {
+                    vis_mask |= 1u128 << (k as u32);
+                } else {
+                    has_high = true;
+                }
+            }
             for cand in candidates {
+                let is_visible = if (cand.key as usize) < 128 {
+                    (vis_mask & (1u128 << (cand.key as u32))) != 0
+                } else {
+                    has_high && visible_keys.contains(&cand.key)
+                };
+                if !is_visible {
+                    continue;
+                }
                 let (op_scale, dur_scale, attenuated) = self.burst_scales(now_s);
                 let peak_opacity = NORMAL_FLASH_PEAK_OPACITY * op_scale;
                 let duration_s = NORMAL_FLASH_DURATION_S * dur_scale;
