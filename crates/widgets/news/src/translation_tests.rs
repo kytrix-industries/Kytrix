@@ -165,3 +165,95 @@ fn retain_auto_queue_prunes_off_viewport_without_touching_manual_or_pending() {
         vec![SmolStr::new_static("m_keep"), SmolStr::new_static("a_vis")]
     );
 }
+
+#[test]
+fn cancel_in_flight_preserves_failed_entries_and_prevents_auto_retry_loop() {
+    let mut ctrl = NewsTranslationController::new();
+    ctrl.enqueue_auto(SmolStr::new_static("f1"), true, Locale::ZhCn);
+    let batch1 = ctrl
+        .take_next_batch(Locale::ZhCn, |w| Some((None, SmolStr::new(w))))
+        .expect("batch1");
+    assert!(ctrl.apply_batch_result(
+        batch1.generation,
+        Locale::ZhCn,
+        &batch1.wire_ids,
+        Err(SmolStr::new_static("oom")),
+    ));
+    assert_eq!(
+        ctrl.peek_state("f1", Locale::ZhCn),
+        TranslationEntryRef::Failed("oom")
+    );
+
+    ctrl.enqueue_auto(SmolStr::new_static("p2"), true, Locale::ZhCn);
+    let _batch2 = ctrl
+        .take_next_batch(Locale::ZhCn, |w| Some((None, SmolStr::new(w))))
+        .expect("batch2");
+    assert_eq!(ctrl.pending_len(), 1);
+
+    ctrl.cancel_in_flight();
+    assert_eq!(ctrl.pending_len(), 0);
+    assert_eq!(
+        ctrl.peek_state("f1", Locale::ZhCn),
+        TranslationEntryRef::Failed("oom")
+    );
+
+    ctrl.enqueue_auto(SmolStr::new_static("f1"), true, Locale::ZhCn);
+    assert_eq!(ctrl.auto_queue_len(), 0);
+}
+
+#[test]
+fn prune_evicted_retain_live_and_aux_caps_bound_memory_and_cache_folded_haystack() {
+    let mut ctrl = NewsTranslationController::new();
+    ctrl.enqueue_manual(SmolStr::new_static("tr_hay"), Locale::ZhCn);
+    let b = ctrl
+        .take_next_batch(Locale::ZhCn, |_| {
+            Some((
+                Some(SmolStr::new_static("Orig")),
+                SmolStr::new_static("Body"),
+            ))
+        })
+        .expect("batch");
+    assert!(ctrl.apply_batch_result(
+        b.generation,
+        Locale::ZhCn,
+        &b.wire_ids,
+        Ok(vec![
+            (SmolStr::new_static("tr_hay:t"), "İSTANBUL 标题".to_owned()),
+            (SmolStr::new_static("tr_hay:c"), "BTC 资金流入".to_owned()),
+        ]),
+    ));
+    let hay = ctrl
+        .peek_search_haystack("tr_hay", Locale::ZhCn)
+        .expect("haystack");
+    assert!(hay.contains("istanbul"));
+    assert!(hay.contains("btc"));
+
+    ctrl.set_show_original("ev1", true);
+    ctrl.enqueue_auto(SmolStr::new_static("ev2"), true, Locale::En);
+    ctrl.prune_evicted(&[SmolStr::new_static("ev1"), SmolStr::new_static("ev2")]);
+    assert!(!ctrl.is_showing_original("ev1"));
+    assert_eq!(ctrl.auto_queue_len(), 0);
+
+    ctrl.set_show_original("keep_me", true);
+    ctrl.set_show_original("drop_me", true);
+    ctrl.retain_live(|id| id == "keep_me");
+    assert!(ctrl.is_showing_original("keep_me"));
+    assert!(!ctrl.is_showing_original("drop_me"));
+
+    for i in 0..(MAX_TRACKED_AUX_ENTRIES + 50) {
+        ctrl.set_show_original(&format!("cap_{i}"), true);
+    }
+    assert!(ctrl.show_original_len() <= MAX_TRACKED_AUX_ENTRIES);
+
+    for i in 0..(MAX_TRACKED_AUX_ENTRIES + 50) {
+        let id = SmolStr::new(format!("fail_{i}"));
+        let generation = ctrl.generation();
+        assert!(ctrl.apply_batch_result(
+            generation,
+            Locale::En,
+            &[id],
+            Err(SmolStr::new_static("err")),
+        ));
+    }
+    assert!(ctrl.failed_len() <= MAX_TRACKED_AUX_ENTRIES);
+}

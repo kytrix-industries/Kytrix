@@ -61,9 +61,8 @@ use crate::{
         BADGE_HEIGHT_PX, DAY_HEADER_HEIGHT_PX, HEADLINE_GAP_PX, HEADLINES_ITEM_HEIGHT_PX,
         META_ROW_HEIGHT_PX, MIN_TEXT_AVAIL_WIDTH_PX, OVERSCAN_ROWS, ROW_DIVIDER_PX, ROW_PAD_X_PX,
         ROW_PAD_Y_PX, ROW_V_GAP_PX, RowShapeKey, build_search_highlight_spans, feed_row_metrics,
-        normalize_search_lower,
     },
-    translation::{NewsTranslationController, TranslatedNews, TranslationEntryState},
+    translation::{NewsTranslationController, TranslatedNews, TranslationEntryRef},
 };
 
 const MAX_SLOT_POOL: usize = 40;
@@ -1233,11 +1232,11 @@ fn category_label_text(kind: NewsKind, tr: &Translate) -> SmolStr {
 
 pub fn displayed_texts<'a>(
     item: &'a IndexedNewsItem,
-    tr_state: &'a TranslationEntryState,
+    tr_state: TranslationEntryRef<'a>,
     show_translated: bool,
 ) -> (Option<&'a str>, &'a str) {
     if show_translated
-        && let TranslationEntryState::Ready(TranslatedNews { title, content }) = tr_state
+        && let TranslationEntryRef::Ready(TranslatedNews { title, content }) = tr_state
     {
         let t = title
             .as_deref()
@@ -1248,6 +1247,26 @@ pub fn displayed_texts<'a>(
     (
         item.raw.title.as_deref().filter(|s| !s.trim().is_empty()),
         item.raw.content.as_str(),
+    )
+}
+
+fn displayed_smol_texts<'a>(
+    item: &'a IndexedNewsItem,
+    tr_state: TranslationEntryRef<'a>,
+    show_translated: bool,
+) -> (Option<&'a SmolStr>, &'a SmolStr) {
+    if show_translated
+        && let TranslationEntryRef::Ready(TranslatedNews { title, content }) = tr_state
+    {
+        let t = title
+            .as_ref()
+            .or(item.raw.title.as_ref())
+            .filter(|s| !s.trim().is_empty());
+        return (t, content);
+    }
+    (
+        item.raw.title.as_ref().filter(|s| !s.trim().is_empty()),
+        &item.raw.content,
     )
 }
 
@@ -1839,20 +1858,20 @@ impl NewsViewDom {
         tr: &Translate,
         wire_id: SmolStr,
         pos: LogicalPoint,
-        tr_state: &TranslationEntryState,
+        tr_state: TranslationEntryRef<'_>,
         show_translated: bool,
     ) {
         self.close_context_menu(window);
         let translate_label = match tr_state {
-            TranslationEntryState::Ready(_) => {
+            TranslationEntryRef::Ready(_) => {
                 if show_translated {
                     tr.text("widget.news.translate_show_original")
                 } else {
                     tr.text("widget.news.translate_show_translated")
                 }
             }
-            TranslationEntryState::Pending => tr.text("widget.news.translate_pending"),
-            TranslationEntryState::Idle | TranslationEntryState::Failed(_) => {
+            TranslationEntryRef::Pending => tr.text("widget.news.translate_pending"),
+            TranslationEntryRef::Idle | TranslationEntryRef::Failed(_) => {
                 tr.text("widget.news.translate_action")
             }
         };
@@ -2047,7 +2066,7 @@ impl NewsViewDom {
                 .max(MIN_TEXT_AVAIL_WIDTH_PX);
         let avail_body_w = (feed_w - 2.0 * ROW_PAD_X_PX - dpi_slack).max(MIN_TEXT_AVAIL_WIDTH_PX);
 
-        let has_any_tr = translation.cache_len() > 0 || translation.pending_len() > 0;
+        let has_any_tr = translation.has_any_state_for_locale(locale);
         let width_px = quantize_width_px(feed_w);
         let loc_hash = locale_hash(locale);
         let ts_title = theme
@@ -2072,16 +2091,16 @@ impl NewsViewDom {
                 continue;
             };
             let (tr_state, show_tr, tr_rev) = if has_any_tr {
-                let st = translation.state_for(wire_id, locale);
+                let st = translation.peek_state(wire_id, locale);
                 let show = !translation.is_showing_original(wire_id);
-                let rev = if show && matches!(st, TranslationEntryState::Ready(_)) {
+                let rev = if show && matches!(st, TranslationEntryRef::Ready(_)) {
                     1
                 } else {
                     0
                 };
                 (st, show, rev)
             } else {
-                (TranslationEntryState::Idle, true, 0)
+                (TranslationEntryRef::Idle, true, 0)
             };
             if let Some(metrics) =
                 engine.lookup_exact_height_quantized(item, width_px, tr_rev, loc_hash)
@@ -2093,7 +2112,7 @@ impl NewsViewDom {
                 continue;
             }
             cache_misses += 1;
-            let (title_opt, content_str) = displayed_texts(item, &tr_state, show_tr);
+            let (title_opt, content_str) = displayed_texts(item, tr_state, show_tr);
             let has_title = title_opt.is_some_and(|t| !t.trim().is_empty());
             let metrics = if has_title {
                 let title_s = title_opt.unwrap_or("");
@@ -2153,6 +2172,32 @@ impl NewsViewDom {
         *scroll_y = clamp_f32(*scroll_y, 0.0, max_scroll);
     }
 
+    pub fn needs_window_recompute(
+        &self,
+        engine: &NewsEngine,
+        view_mode: NewsViewMode,
+        selected_wire_id: Option<&str>,
+        search_needle_lower: &str,
+        scroll_y: f32,
+        vp_h: f32,
+        locale: Locale,
+    ) -> bool {
+        let scroll_gt_zero = scroll_y > 0.5;
+        self.window_dirty
+            || (engine.rows.is_empty() != self.rendered_range.is_empty())
+            || self.rendered_range.end > engine.rows.len()
+            || self.last_rendered_mode != Some(view_mode)
+            || (self.last_rendered_vp_h - vp_h).abs() > 0.5
+            || self.last_rendered_theme_rev != self.theme_rev
+            || self.last_rendered_locale != locale
+            || self.last_rendered_selected.as_deref() != selected_wire_id
+            || self.last_rendered_search.as_str() != search_needle_lower
+            || (!self.last_rendered_scroll_gt_zero && scroll_gt_zero)
+            || (self.rendered_range.start > 0 && scroll_y < self.rendered_start_y)
+            || (self.rendered_range.end < engine.rows.len()
+                && scroll_y + vp_h > self.rendered_end_y)
+    }
+
     pub fn sync_feed_view(
         &mut self,
         window: &mut Window,
@@ -2164,7 +2209,7 @@ impl NewsViewDom {
         translation: &NewsTranslationController,
         flashes: &mut NewsFlashTracker,
         selected_wire_id: Option<&str>,
-        search_query: &str,
+        search_needle_lower: &str,
         scroll_y: f32,
         vp_h: f32,
         now_ms: UnixMillis,
@@ -2206,19 +2251,15 @@ impl NewsViewDom {
         }
 
         let scroll_gt_zero = scroll_y > 0.5;
-        let need_recompute_window = self.window_dirty
-            || (engine.rows.is_empty() != self.rendered_range.is_empty())
-            || self.rendered_range.end > engine.rows.len()
-            || self.last_rendered_mode != Some(config.view_mode)
-            || (self.last_rendered_vp_h - vp_h).abs() > 0.5
-            || self.last_rendered_theme_rev != self.theme_rev
-            || self.last_rendered_locale != locale
-            || self.last_rendered_selected.as_deref() != selected_wire_id
-            || self.last_rendered_search.as_str() != search_query
-            || (!self.last_rendered_scroll_gt_zero && scroll_gt_zero)
-            || (self.rendered_range.start > 0 && scroll_y < self.rendered_start_y)
-            || (self.rendered_range.end < engine.rows.len()
-                && scroll_y + vp_h > self.rendered_end_y);
+        let need_recompute_window = self.needs_window_recompute(
+            engine,
+            config.view_mode,
+            selected_wire_id,
+            search_needle_lower,
+            scroll_y,
+            vp_h,
+            locale,
+        );
 
         if !need_recompute_window {
             let time_changed = now_ms.as_i64() != self.last_rendered_now_ms;
@@ -2263,12 +2304,8 @@ impl NewsViewDom {
             return;
         }
 
-        let search_needle_lower = if search_query.is_empty() {
-            SmolStr::new_static("")
-        } else {
-            normalize_search_lower(search_query)
-        };
-        let has_any_tr = translation.cache_len() > 0 || translation.pending_len() > 0;
+        let time_changed = now_ms.as_i64() != self.last_rendered_now_ms;
+        let has_any_tr = translation.has_any_state_for_locale(locale);
         let prev_counters = news_render_counters();
 
         self.window_dirty = false;
@@ -2278,8 +2315,8 @@ impl NewsViewDom {
         if self.last_rendered_selected.as_deref() != selected_wire_id {
             self.last_rendered_selected = selected_wire_id.map(SmolStr::new);
         }
-        if self.last_rendered_search.as_str() != search_query {
-            self.last_rendered_search = SmolStr::new(search_query);
+        if self.last_rendered_search.as_str() != search_needle_lower {
+            self.last_rendered_search = SmolStr::new(search_needle_lower);
         }
         self.last_rendered_theme_rev = self.theme_rev;
         self.last_rendered_locale = locale;
@@ -2307,12 +2344,13 @@ impl NewsViewDom {
         let mut slot_taken: [bool; MAX_SLOT_POOL] = [false; MAX_SLOT_POOL];
 
         for (rel_idx, row_idx) in vis_range.clone().take(vis_len).enumerate() {
-            let key = engine.rows[row_idx].slot_key();
-            if let Some((slot_idx, _)) =
-                self.slots.iter().enumerate().find(|(s_idx, s)| {
-                    !slot_taken[*s_idx] && s.active_row_key.as_ref() == Some(&key)
-                })
-            {
+            let row = &engine.rows[row_idx];
+            if let Some((slot_idx, _)) = self.slots.iter().enumerate().find(|(s_idx, s)| {
+                !slot_taken[*s_idx]
+                    && s.active_row_key
+                        .as_ref()
+                        .is_some_and(|key| display_row_matches_key(row, key))
+            }) {
                 row_to_slot[rel_idx] = Some(slot_idx);
                 slot_taken[slot_idx] = true;
             }
@@ -2361,14 +2399,20 @@ impl NewsViewDom {
 
         for &(row_idx, slot_idx) in &active_pairs {
             let top_y = engine.row_offsets[row_idx] - scroll_y;
-            let row_key = engine.rows[row_idx].slot_key();
+            let row = &engine.rows[row_idx];
             let shape = engine.row_shapes[row_idx];
             let total_h = engine.row_heights[row_idx];
 
             let slot = &mut self.slots[slot_idx];
             let was_parked = slot.parked;
             slot.parked = false;
-            slot.active_row_key = Some(row_key);
+            if !slot
+                .active_row_key
+                .as_ref()
+                .is_some_and(|key| display_row_matches_key(row, key))
+            {
+                slot.active_row_key = Some(row.slot_key());
+            }
             slot.set_top_y(window, top_y);
             slot.apply_shape(window, shape, total_h, theme);
 
@@ -2443,28 +2487,28 @@ impl NewsViewDom {
                     };
                     let selected = selected_wire_id == Some(wire_id.as_str());
                     let (tr_state, show_tr, tr_rev) = if has_any_tr {
-                        let st = translation.state_for(wire_id, locale);
+                        let st = translation.peek_state(wire_id, locale);
                         let show = !translation.is_showing_original(wire_id);
-                        let rev = if show && matches!(st, TranslationEntryState::Ready(_)) {
+                        let rev = if show && matches!(st, TranslationEntryRef::Ready(_)) {
                             1
                         } else {
                             0
                         };
                         (st, show, rev)
                     } else {
-                        (TranslationEntryState::Idle, true, 0)
+                        (TranslationEntryRef::Idle, true, 0)
                     };
-                    let tr_btn_state = match &tr_state {
-                        TranslationEntryState::Ready(_) => {
+                    let tr_btn_state = match tr_state {
+                        TranslationEntryRef::Ready(_) => {
                             if show_tr {
                                 1u8
                             } else {
                                 2u8
                             }
                         }
-                        TranslationEntryState::Pending => 3u8,
-                        TranslationEntryState::Failed(_) => 4u8,
-                        TranslationEntryState::Idle => 0u8,
+                        TranslationEntryRef::Pending => 3u8,
+                        TranslationEntryRef::Failed(_) => 4u8,
+                        TranslationEntryRef::Idle => 0u8,
                     };
 
                     if !was_parked
@@ -2475,19 +2519,21 @@ impl NewsViewDom {
                         && b.selected == selected
                         && b.tr_rev == tr_rev
                         && b.tr_btn_state == tr_btn_state
-                        && b.search_needle == search_needle_lower
+                        && b.search_needle.as_str() == search_needle_lower
                     {
-                        let next_time = format_smart_time_cached(
-                            item.local_date,
-                            item.hms,
-                            item.raw.published_at_ms,
-                            now_ms,
-                            today,
-                            tr,
-                        );
-                        if b.time_text != next_time {
-                            window.set_text_paint_only(slot.time_label, next_time.clone());
-                            b.time_text = next_time;
+                        if time_changed {
+                            let next_time = format_smart_time_cached(
+                                item.local_date,
+                                item.hms,
+                                item.raw.published_at_ms,
+                                now_ms,
+                                today,
+                                tr,
+                            );
+                            if b.time_text != next_time {
+                                window.set_text_paint_only(slot.time_label, next_time.clone());
+                                b.time_text = next_time;
+                            }
                         }
                         continue;
                     }
@@ -2512,15 +2558,14 @@ impl NewsViewDom {
                         _ => (SmolStr::new_static(""), false, p.text_muted),
                     };
 
-                    let (title_opt, content_str) = displayed_texts(item, &tr_state, show_tr);
-                    let has_title = title_opt.is_some_and(|t| !t.trim().is_empty());
-                    let next_primary = if has_title {
-                        SmolStr::new(title_opt.unwrap_or(""))
-                    } else {
-                        SmolStr::new(content_str)
+                    let (title_opt, content_smol) = displayed_smol_texts(item, tr_state, show_tr);
+                    let has_title = title_opt.is_some();
+                    let next_primary = match title_opt {
+                        Some(t) => t.clone(),
+                        None => content_smol.clone(),
                     };
                     let next_body = if config.view_mode == NewsViewMode::Feed && has_title {
-                        SmolStr::new(content_str)
+                        content_smol.clone()
                     } else {
                         SmolStr::new_static("")
                     };
@@ -2599,7 +2644,7 @@ impl NewsViewDom {
                     }
 
                     let search_changed =
-                        prev.is_none_or(|b| b.search_needle != search_needle_lower);
+                        prev.is_none_or(|b| b.search_needle.as_str() != search_needle_lower);
                     let primary_changed = prev.is_none_or(|b| b.primary_text != next_primary);
                     let body_changed = prev.is_none_or(|b| b.body_text != next_body);
 
@@ -2609,7 +2654,7 @@ impl NewsViewDom {
                             window,
                             slot.primary_text,
                             next_primary.clone(),
-                            &search_needle_lower,
+                            search_needle_lower,
                             p.accent,
                         );
                     }
@@ -2620,7 +2665,7 @@ impl NewsViewDom {
                             window,
                             slot.body_label,
                             next_body.clone(),
-                            &search_needle_lower,
+                            search_needle_lower,
                             p.accent,
                         );
                     }
@@ -2683,7 +2728,7 @@ impl NewsViewDom {
                         selected,
                         tr_rev,
                         tr_btn_state,
-                        search_needle: search_needle_lower.clone(),
+                        search_needle: SmolStr::new(search_needle_lower),
                         primary_text: next_primary,
                         body_text: next_body,
                         time_text: next_time,
@@ -2711,8 +2756,11 @@ impl NewsViewDom {
 
         let now_s = window.clock_s();
         let reduce_motion = theme.config.reduce_motion || window.reduce_motion();
-        self.had_active_flashes = flashes.has_active(now_s, reduce_motion);
-        self.sync_flashes(window, theme, flashes);
+        let flash_active = flashes.has_active(now_s, reduce_motion);
+        if self.had_active_flashes || flash_active {
+            self.had_active_flashes = flash_active;
+            self.sync_flashes(window, theme, flashes);
+        }
     }
 
     fn sync_flashes(&mut self, window: &mut Window, theme: &Theme, flashes: &mut NewsFlashTracker) {
@@ -2942,6 +2990,14 @@ impl NewsViewDom {
 
     pub fn format_inspector_timestamp(ts: UnixMillis, tz: UtcOffset) -> SmolStr {
         format_full_timestamp(ts, tz)
+    }
+}
+
+fn display_row_matches_key(row: &DisplayRow, key: &RowSlotKey) -> bool {
+    match (row, key) {
+        (DisplayRow::DayHeader { date: a, .. }, RowSlotKey::DayHeader(b)) => a == b,
+        (DisplayRow::Item { wire_id: a }, RowSlotKey::Item(b)) => a == b,
+        _ => false,
     }
 }
 

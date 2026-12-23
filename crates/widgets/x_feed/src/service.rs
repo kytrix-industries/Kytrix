@@ -16,7 +16,6 @@ use tokio::{
     runtime::Handle,
     sync::{mpsc, watch},
     task::{Id as TaskId, JoinSet},
-    time::MissedTickBehavior,
 };
 use tokio_util::sync::CancellationToken;
 use ui::{
@@ -146,6 +145,10 @@ pub enum TranslationUpdate {
         target_lang: SmolStr,
         reason: SmolStr,
     },
+    Dropped {
+        tweet_id: u64,
+        target_lang: SmolStr,
+    },
 }
 
 pub struct XService {
@@ -163,7 +166,9 @@ pub struct XService {
     clock_channel: WidgetChannel<(), (), ()>,
     media_tx: Option<mpsc::UnboundedSender<MediaCommand>>,
     translation_tx: Option<mpsc::UnboundedSender<TranslationRequest>>,
+    clock_tx: Option<watch::Sender<Option<tokio::time::Instant>>>,
     relative_clock_active: bool,
+    scheduled_clock_target_ms: Option<i64>,
 }
 
 impl XService {
@@ -194,7 +199,9 @@ impl XService {
             clock_channel: WidgetChannel::new(CLOCK_EVENT_CAPACITY, dispatcher),
             media_tx: None,
             translation_tx: None,
+            clock_tx: None,
             relative_clock_active: false,
+            scheduled_clock_target_ms: None,
         }
     }
 
@@ -366,32 +373,56 @@ impl XService {
     }
 
     pub fn set_relative_clock_active(&mut self, active: bool) {
-        if active == self.relative_clock_active {
-            if active && !self.streams.is_active(&StreamSlot::RelativeClock) {
-                self.start_relative_clock();
+        if active {
+            self.schedule_relative_clock(Some((0, RELATIVE_CLOCK_STEP)));
+        } else {
+            self.schedule_relative_clock(None);
+        }
+    }
+
+    pub fn schedule_relative_clock(&mut self, target: Option<(i64, Duration)>) {
+        let Some((target_ms, delay)) = target else {
+            if self.relative_clock_active
+                || self.scheduled_clock_target_ms.is_some()
+                || self.clock_tx.is_some()
+            {
+                self.relative_clock_active = false;
+                self.scheduled_clock_target_ms = None;
+                self.clock_tx = None;
+                self.streams.stop(&StreamSlot::RelativeClock);
+                let _ = self.clock_channel.advance_epoch();
             }
             return;
-        }
-        self.relative_clock_active = active;
-        if active {
-            self.start_relative_clock();
-        } else {
-            self.streams.stop(&StreamSlot::RelativeClock);
-            let _ = self.clock_channel.advance_epoch();
-        }
-    }
+        };
 
-    pub fn is_relative_clock_active(&mut self) -> bool {
-        self.relative_clock_active && self.streams.is_active(&StreamSlot::RelativeClock)
-    }
-
-    fn start_relative_clock(&mut self) {
+        if self.relative_clock_active
+            && self.scheduled_clock_target_ms == Some(target_ms)
+            && self.streams.is_active(&StreamSlot::RelativeClock)
+        {
+            return;
+        }
+        self.relative_clock_active = true;
+        self.scheduled_clock_target_ms = Some(target_ms);
+        let sleep_dur = delay.max(Duration::from_millis(50));
+        let deadline = tokio::time::Instant::now() + sleep_dur;
+        if self.streams.is_active(&StreamSlot::RelativeClock)
+            && let Some(tx) = self.clock_tx.as_ref()
+        {
+            let _ = tx.send_replace(Some(deadline));
+            return;
+        }
+        let (tx, rx) = watch::channel(Some(deadline));
+        self.clock_tx = Some(tx);
         let epoch = self.clock_channel.advance_epoch();
         let sender = self.clock_channel.sender_for_epoch(epoch);
         self.streams
             .start_or_replace(StreamSlot::RelativeClock, move |_epoch, token| async move {
-                run_relative_clock_timer(sender, token).await;
+                run_relative_clock_loop(rx, sender, token).await;
             });
+    }
+
+    pub fn is_relative_clock_active(&mut self) -> bool {
+        self.relative_clock_active && self.streams.is_active(&StreamSlot::RelativeClock)
     }
 
     pub fn fetch_selections(&mut self) {
@@ -474,6 +505,8 @@ impl XService {
 
     pub fn stop_all(&mut self) {
         self.relative_clock_active = false;
+        self.scheduled_clock_target_ms = None;
+        self.clock_tx = None;
         self.rpc.cancel_all();
         self.streams.stop_all();
         self.media_tx = None;
@@ -635,19 +668,46 @@ async fn run_availability_watch(
     }
 }
 
-async fn run_relative_clock_timer(sender: ChannelSender<(), (), ()>, token: CancellationToken) {
-    let mut interval = tokio::time::interval(RELATIVE_CLOCK_STEP);
-    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    interval.tick().await;
+async fn run_relative_clock_loop(
+    mut rx: watch::Receiver<Option<tokio::time::Instant>>,
+    sender: ChannelSender<(), (), ()>,
+    token: CancellationToken,
+) {
     loop {
-        tokio::select! {
-            biased;
-            () = token.cancelled() => return,
-            _ = interval.tick() => {
-                if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) =
-                    sender.try_send_event(())
-                {
-                    return;
+        let deadline = *rx.borrow_and_update();
+        match deadline {
+            Some(when) => {
+                tokio::select! {
+                    biased;
+                    () = token.cancelled() => return,
+                    changed = rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    () = tokio::time::sleep_until(when) => {
+                        let _ = sender.try_send_event(());
+                        tokio::select! {
+                            biased;
+                            () = token.cancelled() => return,
+                            changed = rx.changed() => {
+                                if changed.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    () = token.cancelled() => return,
+                    changed = rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
                 }
             }
         }
@@ -1108,6 +1168,7 @@ async fn run_translation_worker(
     let mut manual_queue: VecDeque<TranslationRequest> = VecDeque::new();
     let mut auto_queue: VecDeque<TranslationRequest> =
         VecDeque::with_capacity(TRANSLATION_AUTO_QUEUE_CAP);
+    let mut dropped: Vec<(u64, SmolStr)> = Vec::new();
 
     loop {
         if manual_queue.is_empty() && auto_queue.is_empty() {
@@ -1119,9 +1180,21 @@ async fn run_translation_worker(
             let Some(req) = first else {
                 return;
             };
-            enqueue_translation_request(&mut manual_queue, &mut auto_queue, req);
+            enqueue_translation_request(&mut manual_queue, &mut auto_queue, req, &mut dropped);
             while let Ok(more) = rx.try_recv() {
-                enqueue_translation_request(&mut manual_queue, &mut auto_queue, more);
+                enqueue_translation_request(&mut manual_queue, &mut auto_queue, more, &mut dropped);
+            }
+            for (tweet_id, target_lang) in dropped.drain(..) {
+                if sender
+                    .send_event(TranslationUpdate::Dropped {
+                        tweet_id,
+                        target_lang,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
             }
         }
 
@@ -1178,7 +1251,19 @@ async fn run_translation_worker(
         };
 
         while let Ok(more) = rx.try_recv() {
-            enqueue_translation_request(&mut manual_queue, &mut auto_queue, more);
+            enqueue_translation_request(&mut manual_queue, &mut auto_queue, more, &mut dropped);
+        }
+        for (tweet_id, target_lang) in dropped.drain(..) {
+            if sender
+                .send_event(TranslationUpdate::Dropped {
+                    tweet_id,
+                    target_lang,
+                })
+                .await
+                .is_err()
+            {
+                return;
+            }
         }
 
         match result {
@@ -1257,6 +1342,7 @@ fn enqueue_translation_request(
     manual_queue: &mut VecDeque<TranslationRequest>,
     auto_queue: &mut VecDeque<TranslationRequest>,
     req: TranslationRequest,
+    dropped: &mut Vec<(u64, SmolStr)>,
 ) {
     if req.manual {
         auto_queue
@@ -1281,7 +1367,9 @@ fn enqueue_translation_request(
         return;
     }
     while auto_queue.len() >= TRANSLATION_AUTO_QUEUE_CAP {
-        auto_queue.pop_front();
+        if let Some(evicted) = auto_queue.pop_front() {
+            dropped.push((evicted.tweet_id, evicted.target_lang));
+        }
     }
     auto_queue.push_back(req);
 }

@@ -467,16 +467,57 @@ fn fold_char_into(
     }
 }
 
-fn fold_needle(raw: &str) -> String {
-    fold_lowercase(raw.trim())
+fn fold_needle(raw: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = raw.trim();
+    let needs_fold = trimmed
+        .chars()
+        .any(|ch| ch.is_uppercase() || ch == '\u{0130}' || ch == '\u{0307}');
+    if needs_fold {
+        std::borrow::Cow::Owned(fold_lowercase(trimmed))
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    }
 }
 
 pub fn compute_search_highlight_ranges(
     text: &str,
     search_needle_lower: &str,
 ) -> Vec<(usize, usize)> {
-    let search_clean = fold_needle(search_needle_lower);
-    if text.is_empty() || search_clean.is_empty() {
+    let trimmed = search_needle_lower.trim();
+    if text.is_empty() || trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    if text.is_ascii() && trimmed.is_ascii() {
+        let h = text.as_bytes();
+        let n = trimmed.as_bytes();
+        if h.len() < n.len() {
+            return Vec::new();
+        }
+        let first = n[0].to_ascii_lowercase();
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut cursor = 0usize;
+        let limit = h.len() - n.len();
+        while cursor <= limit {
+            if h[cursor].to_ascii_lowercase() == first
+                && h[cursor..cursor + n.len()].eq_ignore_ascii_case(n)
+            {
+                let end = cursor + n.len();
+                if let Some(last) = ranges.last_mut()
+                    && cursor <= last.1
+                {
+                    last.1 = last.1.max(end);
+                } else {
+                    ranges.push((cursor, end));
+                }
+            }
+            cursor += 1;
+        }
+        return ranges;
+    }
+
+    let search_clean = fold_needle(trimmed);
+    if search_clean.is_empty() {
         return Vec::new();
     }
 
@@ -500,7 +541,7 @@ pub fn compute_search_highlight_ranges(
         &folded,
         &orig_starts,
         &orig_ends,
-        search_clean.as_str(),
+        search_clean.as_ref(),
         &mut ranges,
     );
     merge_intervals(&mut ranges);

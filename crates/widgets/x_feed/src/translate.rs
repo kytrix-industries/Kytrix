@@ -267,6 +267,19 @@ impl TranslationCache {
         request_lang == self.current_target_lang.as_str()
     }
 
+    pub fn clear_loading(&mut self, tweet_id: u64, request_lang: &str) -> bool {
+        let key = (tweet_id, SmolStr::new(request_lang));
+        let is_loading = self
+            .entries
+            .get(&key)
+            .is_some_and(|slot| matches!(slot.entry.status, TranslationStatus::Loading));
+        if !is_loading {
+            return false;
+        }
+        self.entries.remove(&key);
+        request_lang == self.current_target_lang.as_str()
+    }
+
     pub fn toggle_collapsed(&mut self, tweet_id: u64) -> bool {
         let key = (tweet_id, self.current_target_lang.clone());
         let is_ready = self

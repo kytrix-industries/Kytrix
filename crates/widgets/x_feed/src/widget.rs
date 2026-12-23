@@ -1,10 +1,10 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use ahash::AHashMap;
 use data_core::download::{LocalTranslationService, LocalTranslationStatus};
 use i18n::locale::Locale;
 use kytrix_model::{
-    domains::XSelectionStatus,
+    domains::{XFeedEvent, XSelectionStatus},
     error::{KytrixError, MutationOutcome},
     ports::{KytrixDataSource, MediaStore},
 };
@@ -31,9 +31,9 @@ use crate::{
     config::{ContentFilterMask, FeedLayoutMode, MediaDisplayMode, TimeDisplayMode, XFeedConfig},
     dialog::{DialogAction, ManageAccountsDialog},
     engine::{
-        CompiledFilter, DialogError, DialogNotice, DialogPage, SelectionData, XFeedEngine,
-        XFeedError, XFeedWarm, is_safe_http_url, measure_row_height, retain_unnamed_hints,
-        tweet_url,
+        CompiledFilter, DialogError, DialogNotice, DialogPage, SelectionData, VisibleMeasureArgs,
+        XFeedEngine, XFeedError, XFeedWarm, is_safe_http_url, measure_row_height,
+        retain_unnamed_hints, tweet_url,
     },
     flash::XFeedFlashTracker,
     lightbox::{LightboxAction, MediaLightbox},
@@ -73,6 +73,7 @@ pub struct XFeedWidget {
     account_id: Option<SmolStr>,
     last_account_gen: u64,
     selections: Option<SelectionData>,
+    selections_rev: u64,
     username_hints: AHashMap<u64, SmolStr>,
     entitlements: Option<EntitlementSnapshot>,
     session_quota: Option<u32>,
@@ -83,10 +84,14 @@ pub struct XFeedWidget {
     last_language: Locale,
     last_time_zone: UtcOffset,
     last_measure_width: f32,
-    last_1hz_sec: i64,
+    last_vp_w: f32,
+    last_vp_h: f32,
+    last_body_w: f32,
+    next_rel_tick_ms: Option<i64>,
     heights_dirty: bool,
     list_rebind_dirty: bool,
     status_dirty: bool,
+    ui_dirty: bool,
 }
 
 impl XFeedWidget {
@@ -165,12 +170,31 @@ impl XFeedWidget {
     }
 
     fn selection_status_for_user(&self, x_user_id: u64) -> Option<XSelectionStatus> {
-        self.selections
-            .as_ref()?
-            .selections()
-            .iter()
-            .find(|s| s.x_user_id == x_user_id)
-            .map(|s| s.status)
+        self.selections.as_ref()?.status_for_user(x_user_id)
+    }
+
+    fn bump_selections_rev(&mut self) {
+        self.selections_rev = self.selections_rev.wrapping_add(1).max(1);
+        self.ui_dirty = true;
+    }
+
+    fn sync_relative_clock_schedule(&mut self, now_ms: i64) {
+        if self.config.time_display != TimeDisplayMode::Relative || self.engine.visible_is_empty() {
+            self.next_rel_tick_ms = None;
+            if let Some(svc) = self.service.as_mut() {
+                svc.schedule_relative_clock(None);
+            }
+            return;
+        }
+        let next_ms = self.view.next_relative_tick_ms(&self.engine, now_ms);
+        self.next_rel_tick_ms = next_ms;
+        if let Some(svc) = self.service.as_mut() {
+            let target = next_ms.map(|due_ms| {
+                let wait_ms = due_ms.saturating_sub(now_ms).max(50) as u64;
+                (due_ms, Duration::from_millis(wait_ms))
+            });
+            svc.schedule_relative_clock(target);
+        }
     }
 
     fn close_transient_ui(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -247,11 +271,14 @@ impl XFeedWidget {
         self.username_hints.clear();
         self.entitlements = None;
         self.session_quota = None;
+        self.bump_selections_rev();
         self.subscribed = false;
+        self.next_rel_tick_ms = None;
         self.view.set_scroll_y(0.0);
         self.view.set_selected_row_idx(None);
         self.heights_dirty = true;
         self.list_rebind_dirty = true;
+        self.ui_dirty = true;
     }
 
     fn start_for_current_account(&mut self, ctx: &mut WidgetContext<'_>, keep_existing: bool) {
@@ -316,11 +343,14 @@ impl XFeedWidget {
         self.alerts.reset_all();
         self.flash.clear();
         self.selections = None;
+        self.bump_selections_rev();
         self.subscribed = false;
+        self.next_rel_tick_ms = None;
         self.error = Some(XFeedError::Service(KytrixError::EntitlementRequired));
         self.heights_dirty = true;
         self.list_rebind_dirty = true;
         self.status_dirty = true;
+        self.ui_dirty = true;
     }
 
     fn recompute_heights(&mut self, ctx: &WidgetContext<'_>) {
@@ -339,6 +369,49 @@ impl XFeedWidget {
         );
         self.heights_dirty = false;
         self.list_rebind_dirty = true;
+    }
+
+    fn measure_visible_heights(&mut self, ctx: &WidgetContext<'_>) -> bool {
+        if self.engine.visible_rows.is_empty() {
+            return false;
+        }
+        let (vp_w, vp_h) = self.view.viewport_size(ctx.ui.window);
+        let width = if vp_w > 0.0 {
+            vp_w
+        } else if self.last_measure_width > 0.0 {
+            self.last_measure_width
+        } else {
+            420.0
+        };
+        let eff_vp_h = if vp_h > 0.0 { vp_h } else { 600.0 };
+        let scroll_y = self.view.scroll_y();
+        let first_visible = self
+            .engine
+            .height_table
+            .visible_range(scroll_y, eff_vp_h, 0)
+            .start;
+        let range = self
+            .engine
+            .height_table
+            .visible_range(scroll_y, eff_vp_h, 4);
+        let (scroll_delta, changed) = self.engine.height_table.measure_visible_range(
+            VisibleMeasureArgs {
+                rows: &self.engine.visible_rows,
+                posts: &self.engine.posts_by_id,
+                range,
+                first_visible_row_idx: first_visible,
+                width,
+                layout_mode: self.config.layout_mode,
+                media_display: self.config.media_display,
+                translations: &self.translations,
+                theme: &ctx.ui.theme,
+            },
+            self.view.shaper_mut(),
+        );
+        if scroll_delta.abs() > 0.01 && scroll_y > 0.0 {
+            self.view.set_scroll_y((scroll_y + scroll_delta).max(0.0));
+        }
+        changed
     }
 
     fn request_active_media(&mut self) {
@@ -393,34 +466,46 @@ impl XFeedWidget {
     fn queue_auto_translations(&mut self) {
         if !self.config.auto_translate
             || self.translator_availability != LocalTranslationStatus::Ready
+            || self.engine.visible_rows.is_empty()
         {
             return;
         }
         let target_lang = target_language_for_locale(self.last_language);
-        let rows_count = self.engine.visible_rows.len().min(32);
-        for idx in 0..rows_count {
+        let mut range = self.view.visible_range();
+        if range.is_empty() {
+            let eff_vp_h = if self.last_vp_h > 0.0 {
+                self.last_vp_h
+            } else {
+                600.0
+            };
+            range = self
+                .engine
+                .height_table
+                .visible_range(self.view.scroll_y(), eff_vp_h, 2);
+            if range.is_empty() {
+                range = 0..self.engine.visible_rows.len().min(16);
+            }
+        }
+        let end = range.end.min(self.engine.visible_rows.len());
+        let start = range.start.min(end);
+        for idx in start..end {
             let tid = self.engine.visible_rows[idx].tweet_id;
-            let Some(tweet) = self.engine.post(tid).cloned() else {
+            let Some(tweet) = self.engine.post(tid) else {
                 continue;
             };
             if !tweet.needs_translation_for(target_lang) {
                 continue;
             }
-            let (displayed, _) = tweet.raw.displayed();
-            let main_txt = displayed.text.text.as_str();
-            let quote_txt = displayed.quoted().map(|q| q.text.text.as_str());
-            if self
-                .translations
-                .peek_current(tweet.primary_post_id)
-                .is_some()
-            {
+            let primary_post_id = tweet.primary_post_id;
+            if self.translations.peek_current(primary_post_id).is_some() {
                 continue;
             }
+            let (displayed, _) = tweet.raw.displayed();
             let req = TranslationRequest {
-                tweet_id: tweet.primary_post_id,
+                tweet_id: primary_post_id,
                 target_lang: SmolStr::new_static(target_lang),
-                main_text: main_txt.to_string(),
-                quote_text: quote_txt.map(str::to_string),
+                main_text: displayed.text.text.to_string(),
+                quote_text: displayed.quoted().map(|q| q.text.text.to_string()),
                 manual: false,
             };
             if self
@@ -428,8 +513,7 @@ impl XFeedWidget {
                 .as_mut()
                 .is_some_and(|svc| svc.request_translation(req))
             {
-                self.translations
-                    .mark_loading(tweet.primary_post_id, target_lang);
+                self.translations.mark_loading(primary_post_id, target_lang);
             }
         }
     }
@@ -546,6 +630,14 @@ impl XFeedWidget {
                 self.translations
                     .finish_failed(tweet_id, target_lang.as_str(), reason),
             ),
+            TranslationUpdate::Dropped {
+                tweet_id,
+                target_lang,
+            } => (
+                tweet_id,
+                self.translations
+                    .clear_loading(tweet_id, target_lang.as_str()),
+            ),
         };
         if !changed {
             return;
@@ -601,6 +693,7 @@ impl XFeedWidget {
             }
         }
         self.list_rebind_dirty = true;
+        self.ui_dirty = true;
     }
 
     fn process_live_alerts(
@@ -621,14 +714,12 @@ impl XFeedWidget {
                     .get(&tweet.primary_user_id)
                     .map(|a| a.username.clone())
                     .or_else(|| {
-                        self.selections.as_ref().and_then(|sel| {
-                            sel.selections()
-                                .iter()
-                                .find(|s| s.x_user_id == tweet.primary_user_id)
-                                .and_then(|s| s.profile.as_ref().map(|p| p.username.clone()))
-                        })
+                        self.selections
+                            .as_ref()
+                            .and_then(|sel| sel.get_by_user_id(tweet.primary_user_id))
+                            .and_then(|s| s.profile.as_ref().map(|p| p.username.clone()))
                     })
-                    .unwrap_or_else(|| self.engine.author(tweet.primary_user_id).username);
+                    .unwrap_or_else(|| self.engine.author(tweet.primary_user_id).username.clone());
                 candidates.push(AlertCandidate {
                     post_id: tweet.outer_post_id,
                     author_handle,
@@ -675,6 +766,7 @@ impl XFeedWidget {
         for maybe_ent in got_entitlements {
             let prev_quota = self.entitlements.map(|e| e.quota);
             self.entitlements = maybe_ent;
+            self.bump_selections_rev();
             if let Some(ent) = maybe_ent {
                 if ent.quota == 0 {
                     self.handle_entitlement_lost(ctx);
@@ -692,81 +784,119 @@ impl XFeedWidget {
         let mut live_alert_batch = Vec::new();
         let mut need_auto_translate = false;
         let mut need_media_refresh = false;
+        let mut pending_live_events: Vec<XFeedEvent> = Vec::new();
+
+        let flush_pending_live =
+            |widget: &mut Self,
+             pending: &mut Vec<XFeedEvent>,
+             live_alert_batch: &mut Vec<(u64, crate::engine::TweetMatchInfo)>,
+             need_media_refresh: &mut bool,
+             need_auto_translate: &mut bool| {
+                if pending.is_empty() {
+                    return;
+                }
+                let batch = std::mem::take(pending);
+                let outcome = widget
+                    .engine
+                    .accept_live_events(batch, &widget.filter, is_frozen);
+                if !outcome.inserted_ids.is_empty() {
+                    if let Some(sel) = widget.selections.as_ref() {
+                        for &(tid, _) in &outcome.inserted_ids {
+                            if let Some(uid) = widget.engine.post(tid).map(|t| t.primary_user_id)
+                                && !widget.engine.profiles.contains_key(&uid)
+                                && let Some(p) =
+                                    sel.get_by_user_id(uid).and_then(|s| s.profile.clone())
+                            {
+                                widget.engine.upsert_profile(p);
+                            }
+                        }
+                    }
+                    if !is_frozen {
+                        for &(tid, info) in &outcome.inserted_ids {
+                            widget
+                                .flash
+                                .trigger(tid, info.flash_tier(), now_s, reduce_motion);
+                        }
+                    }
+                    live_alert_batch.extend_from_slice(&outcome.inserted_ids);
+                    *need_media_refresh = true;
+                    widget.ui_dirty = true;
+                }
+                if outcome.visible_changed || outcome.profiles_changed {
+                    widget.heights_dirty = true;
+                    widget.ui_dirty = true;
+                    *need_auto_translate = true;
+                }
+            };
 
         for ev in got_timeline {
             match ev {
-                TimelineEvent::Connecting => {
-                    self.status_dirty = true;
-                }
-                TimelineEvent::Subscribed => {
-                    self.subscribed = true;
-                    self.error = None;
-                    self.status_dirty = true;
-                }
-                TimelineEvent::History(batch) => {
-                    let outcome = self
-                        .engine
-                        .accept_batch(batch, &self.filter, is_frozen, false);
-                    let mut baseline = Vec::with_capacity(self.engine.all_posts.len());
-                    for t in &self.engine.all_posts {
-                        baseline.push(t.outer_post_id);
-                    }
-                    self.alerts.seed_baseline(baseline);
-                    if outcome.visible_changed || outcome.profiles_changed {
-                        self.heights_dirty = true;
-                        need_media_refresh = true;
-                        need_auto_translate = true;
-                    }
-                    self.status_dirty = true;
-                }
-                TimelineEvent::Active => {
-                    self.subscribed = true;
-                    self.error = None;
-                    self.status_dirty = true;
-                }
                 TimelineEvent::Event(feed_ev) => {
-                    let outcome = self
-                        .engine
-                        .accept_live_event(feed_ev, &self.filter, is_frozen);
-                    if !outcome.inserted_ids.is_empty() {
-                        if let Some(sel) = self.selections.as_ref() {
-                            for &(tid, _) in &outcome.inserted_ids {
-                                if let Some(uid) = self.engine.post(tid).map(|t| t.primary_user_id)
-                                    && !self.engine.profiles.contains_key(&uid)
-                                    && let Some(p) = sel
-                                        .selections()
-                                        .iter()
-                                        .find(|s| s.x_user_id == uid)
-                                        .and_then(|s| s.profile.clone())
-                                {
-                                    self.engine.upsert_profile(p);
-                                }
-                            }
-                        }
-                        if !is_frozen {
-                            for &(tid, info) in &outcome.inserted_ids {
-                                self.flash
-                                    .trigger(tid, info.flash_tier(), now_s, reduce_motion);
-                            }
-                        }
-                        live_alert_batch.extend_from_slice(&outcome.inserted_ids);
-                        need_media_refresh = true;
-                    }
-                    if outcome.visible_changed || outcome.profiles_changed {
-                        self.heights_dirty = true;
-                        need_auto_translate = true;
-                    }
+                    pending_live_events.push(feed_ev);
                 }
-                TimelineEvent::Failed(err) => {
-                    if err.is_entitlement_required() {
-                        self.handle_entitlement_lost(ctx);
-                    } else {
-                        self.error = Some(err);
-                        self.status_dirty = true;
+                other => {
+                    flush_pending_live(
+                        self,
+                        &mut pending_live_events,
+                        &mut live_alert_batch,
+                        &mut need_media_refresh,
+                        &mut need_auto_translate,
+                    );
+                    match other {
+                        TimelineEvent::Connecting => {
+                            self.status_dirty = true;
+                            self.ui_dirty = true;
+                        }
+                        TimelineEvent::Subscribed => {
+                            self.subscribed = true;
+                            self.error = None;
+                            self.status_dirty = true;
+                            self.ui_dirty = true;
+                        }
+                        TimelineEvent::History(batch) => {
+                            let outcome =
+                                self.engine
+                                    .accept_batch(batch, &self.filter, is_frozen, false);
+                            let mut baseline = Vec::with_capacity(self.engine.all_posts.len());
+                            for t in &self.engine.all_posts {
+                                baseline.push(t.outer_post_id);
+                            }
+                            self.alerts.seed_baseline(baseline);
+                            if outcome.visible_changed || outcome.profiles_changed {
+                                self.heights_dirty = true;
+                                need_media_refresh = true;
+                                need_auto_translate = true;
+                            }
+                            self.status_dirty = true;
+                            self.ui_dirty = true;
+                        }
+                        TimelineEvent::Active => {
+                            self.subscribed = true;
+                            self.error = None;
+                            self.status_dirty = true;
+                            self.ui_dirty = true;
+                        }
+                        TimelineEvent::Failed(err) => {
+                            if err.is_entitlement_required() {
+                                self.handle_entitlement_lost(ctx);
+                            } else {
+                                self.error = Some(err);
+                                self.status_dirty = true;
+                                self.ui_dirty = true;
+                            }
+                        }
+                        TimelineEvent::Event(_) => {}
                     }
                 }
             }
         }
+        flush_pending_live(
+            self,
+            &mut pending_live_events,
+            &mut live_alert_batch,
+            &mut need_media_refresh,
+            &mut need_auto_translate,
+        );
 
         if need_media_refresh {
             self.request_active_media();
@@ -803,6 +933,7 @@ impl XFeedWidget {
                                 ctx.mark_config_dirty();
                             }
                             self.selections = Some(data);
+                            self.bump_selections_rev();
                             self.request_active_media();
                         }
                         Err(err) => {
@@ -810,6 +941,7 @@ impl XFeedWidget {
                                 self.handle_entitlement_lost(ctx);
                             } else if let Some(d) = self.manage_dialog.as_mut() {
                                 d.set_error(Some(DialogError::Service(err)));
+                                self.ui_dirty = true;
                             }
                         }
                     }
@@ -849,6 +981,7 @@ impl XFeedWidget {
                     };
                     if let Some(d) = self.manage_dialog.as_mut() {
                         d.apply_search_result(search_seq, mapped);
+                        self.ui_dirty = true;
                     }
                 }
                 XRpcOutput::Added {
@@ -868,6 +1001,7 @@ impl XFeedWidget {
                             self.username_hints =
                                 retain_unnamed_hints(&self.username_hints, data.selections());
                             self.selections = Some(data);
+                            self.bump_selections_rev();
                             if let Some(d) = self.manage_dialog.as_mut() {
                                 d.set_notice(Some(DialogNotice::Added));
                             }
@@ -881,11 +1015,13 @@ impl XFeedWidget {
                                 self.handle_entitlement_lost(ctx);
                             } else if let Some(d) = self.manage_dialog.as_mut() {
                                 d.set_error(Some(DialogError::Service(err)));
+                                self.ui_dirty = true;
                             }
                         }
                         MutationOutcome::Unknown(unknown) => {
                             if let Some(d) = self.manage_dialog.as_mut() {
                                 d.set_error(Some(DialogError::Unknown(unknown)));
+                                self.ui_dirty = true;
                             }
                             if let Some(svc) = self.service.as_mut() {
                                 svc.fetch_selections();
@@ -911,6 +1047,7 @@ impl XFeedWidget {
                                 ctx.mark_config_dirty();
                             }
                             self.selections = Some(data);
+                            self.bump_selections_rev();
                             self.request_active_media();
                         }
                         MutationOutcome::Rejected(err) => {
@@ -918,11 +1055,13 @@ impl XFeedWidget {
                                 self.handle_entitlement_lost(ctx);
                             } else if let Some(d) = self.manage_dialog.as_mut() {
                                 d.set_error(Some(DialogError::Service(err)));
+                                self.ui_dirty = true;
                             }
                         }
                         MutationOutcome::Unknown(unknown) => {
                             if let Some(d) = self.manage_dialog.as_mut() {
                                 d.set_error(Some(DialogError::Unknown(unknown)));
+                                self.ui_dirty = true;
                             }
                             if let Some(svc) = self.service.as_mut() {
                                 svc.fetch_selections();
@@ -937,6 +1076,7 @@ impl XFeedWidget {
                                 .accept_batch(batch, &self.filter, is_frozen, false);
                         if outcome.visible_changed || outcome.profiles_changed {
                             self.heights_dirty = true;
+                            self.ui_dirty = true;
                             self.request_active_media();
                             self.queue_auto_translations();
                         }
@@ -1023,10 +1163,9 @@ impl XFeedWidget {
         }
 
         let now_ms = self.clock.now_ms().as_i64();
-        let now_sec = now_ms.div_euclid(1_000);
-        let tick_due = got_clock_ticks > 0 || now_sec != self.last_1hz_sec;
-        self.last_1hz_sec = now_sec;
-        if tick_due && self.config.time_display == TimeDisplayMode::Relative {
+        let tick_due = self.config.time_display == TimeDisplayMode::Relative
+            && (got_clock_ticks > 0 || self.next_rel_tick_ms.is_some_and(|due| now_ms >= due));
+        if tick_due && !self.heights_dirty && !self.list_rebind_dirty {
             let tz = ctx.host.current_time_zone(ctx.reactive);
             self.view.sync_relative_times(
                 ctx.ui.window,
@@ -1035,13 +1174,17 @@ impl XFeedWidget {
                 tz,
                 &ctx.host.language,
             );
+            if !self.ui_dirty {
+                self.sync_relative_clock_schedule(now_ms);
+            }
         }
     }
 
-    fn process_ui_actions(&mut self, ctx: &mut WidgetContext<'_>) {
+    fn process_ui_actions(&mut self, ctx: &mut WidgetContext<'_>) -> bool {
         let pointer_actions = self.view.drain_pointer_events(ctx.ui.window, &self.engine);
         let mut actions = self.view.drain_actions();
         actions.extend(pointer_actions);
+        let mut any_acted = !actions.is_empty();
 
         for act in actions {
             self.handle_view_action(act, ctx);
@@ -1050,6 +1193,9 @@ impl XFeedWidget {
         if let Some(mut dialog) = self.manage_dialog.take() {
             let alive = ctx.ui.window.is_alive(dialog.panel());
             let d_actions = dialog.drain_actions();
+            if !alive || !d_actions.is_empty() {
+                any_acted = true;
+            }
             let mut keep = alive;
             for act in d_actions {
                 match act {
@@ -1113,6 +1259,9 @@ impl XFeedWidget {
         if let Some(mut lb) = self.lightbox.take() {
             let alive = ctx.ui.window.is_alive(lb.panel());
             let lb_actions = lb.drain_actions();
+            if !alive || !lb_actions.is_empty() {
+                any_acted = true;
+            }
             let mut keep = alive;
             for act in lb_actions {
                 match act {
@@ -1222,14 +1371,17 @@ impl XFeedWidget {
 
         self.view
             .set_modal_open(self.manage_dialog.is_some() || self.lightbox.is_some());
+        any_acted
     }
 
     fn handle_view_action(&mut self, action: ViewAction, ctx: &mut WidgetContext<'_>) {
         match action {
             ViewAction::Toolbar(ta) => match ta {
                 ToolbarAction::SearchChanged(q) => {
-                    self.search_query = q;
-                    self.apply_filter_change(ctx);
+                    if self.search_query != q {
+                        self.search_query = q;
+                        self.apply_search_change();
+                    }
                 }
                 ToolbarAction::ToggleNarrowSearch => {
                     self.view
@@ -1426,8 +1578,8 @@ impl XFeedWidget {
             }
             ViewAction::HoverAuthor(uid, anchor) => {
                 let profile = self.engine.author(uid);
-                let is_vip = self.config.vip_accounts.contains(&uid);
-                let is_muted = self.config.muted_accounts.contains(&uid);
+                let is_vip = self.filter.vip_accounts.contains(&uid);
+                let is_muted = self.filter.muted_accounts.contains(&uid);
                 let selection_status = self.selection_status_for_user(uid);
                 let lang = &ctx.host.language;
                 let mc = &self.media_cache;
@@ -1435,7 +1587,7 @@ impl XFeedWidget {
                 self.view.hover_card_mut().show_for_author(
                     ctx.ui.window,
                     HoverCardTarget {
-                        profile: &profile,
+                        profile: profile.as_ref(),
                         is_vip,
                         is_muted,
                         selection_status,
@@ -1521,7 +1673,7 @@ impl XFeedWidget {
                             .hide(ctx.ui.window, &ctx.ui.theme);
                     } else if !self.search_query.is_empty() {
                         self.search_query = SmolStr::new_static("");
-                        self.apply_filter_change(ctx);
+                        self.apply_search_change();
                     }
                 }
             }
@@ -1633,14 +1785,14 @@ impl XFeedWidget {
                 self.config.toggle_vip(uid);
                 self.apply_filter_change(ctx);
                 let profile = self.engine.author(uid);
-                let is_vip = self.config.vip_accounts.contains(&uid);
-                let is_muted = self.config.muted_accounts.contains(&uid);
+                let is_vip = self.filter.vip_accounts.contains(&uid);
+                let is_muted = self.filter.muted_accounts.contains(&uid);
                 let selection_status = self.selection_status_for_user(uid);
                 if self.view.hover_card().is_visible() {
                     self.view.hover_card_mut().show_for_author(
                         ctx.ui.window,
                         HoverCardTarget {
-                            profile: &profile,
+                            profile: profile.as_ref(),
                             is_vip,
                             is_muted,
                             selection_status,
@@ -1742,12 +1894,22 @@ impl XFeedWidget {
         }
     }
 
+    fn apply_search_change(&mut self) {
+        self.filter.set_search_query(self.search_query.as_str());
+        self.engine.rebuild_visible(&self.filter);
+        self.view.set_scroll_y(0.0);
+        self.heights_dirty = true;
+        self.ui_dirty = true;
+        self.queue_auto_translations();
+    }
+
     fn apply_filter_change(&mut self, ctx: &mut WidgetContext<'_>) {
         self.config.normalize();
         self.filter = CompiledFilter::from_config(&self.config, self.search_query.as_str());
         self.engine.rebuild_visible(&self.filter);
         self.view.set_scroll_y(0.0);
         self.heights_dirty = true;
+        self.ui_dirty = true;
         ctx.mark_config_dirty();
         self.queue_auto_translations();
     }
@@ -1843,6 +2005,7 @@ impl XFeedWidget {
         dialog.sync(
             ctx.ui.window,
             self.selections.as_ref(),
+            self.selections_rev,
             &self.username_hints,
             (self.entitlements.as_ref(), self.session_quota),
             &self.media_cache,
@@ -1851,6 +2014,7 @@ impl XFeedWidget {
         );
         self.manage_dialog = Some(dialog);
         self.view.set_modal_open(true);
+        self.ui_dirty = true;
         self.request_active_media();
     }
 
@@ -1913,12 +2077,21 @@ impl XFeedWidget {
     }
 
     pub fn flush_ui(&mut self, ctx: &mut WidgetContext<'_>) {
-        let (vp_w, _) = self.view.viewport_size(ctx.ui.window);
+        self.ui_dirty = false;
+        let (vp_w, vp_h) = self.view.viewport_size(ctx.ui.window);
+        let body_w = self.view.body_width(ctx.ui.window);
+        self.last_vp_w = vp_w;
+        self.last_vp_h = vp_h;
+        self.last_body_w = body_w;
+
         if vp_w > 0.0 && (vp_w - self.last_measure_width).abs() > 1.0 {
             self.heights_dirty = true;
         }
         if self.heights_dirty {
             self.recompute_heights(ctx);
+        }
+        if self.measure_visible_heights(ctx) {
+            self.list_rebind_dirty = true;
         }
 
         let sel_count = self.selections.as_ref().map_or(0, SelectionData::len);
@@ -1956,11 +2129,12 @@ impl XFeedWidget {
         );
         if self.view.visible_range() != prev_vis_range {
             self.request_active_media();
+            self.queue_auto_translations();
         }
 
         self.view.sync_jump_pill(
             ctx.ui.window,
-            self.engine.pending_unread.clone(),
+            &self.engine.pending_unread,
             &ctx.host.language,
             &ctx.ui.theme,
         );
@@ -1969,7 +2143,7 @@ impl XFeedWidget {
         self.view
             .sync_empty_notice(ctx.ui.window, notice, &ctx.host.language, &ctx.ui.theme);
 
-        self.view.sync_popovers_alive(ctx.ui.window, &ctx.ui.theme);
+        let _ = self.view.sync_popovers_alive(ctx.ui.window, &ctx.ui.theme);
 
         let mut dialog_range_changed = false;
         if let Some(d) = self.manage_dialog.as_mut() {
@@ -1977,6 +2151,7 @@ impl XFeedWidget {
             d.sync(
                 ctx.ui.window,
                 self.selections.as_ref(),
+                self.selections_rev,
                 &self.username_hints,
                 (self.entitlements.as_ref(), self.session_quota),
                 &self.media_cache,
@@ -1989,11 +2164,7 @@ impl XFeedWidget {
             self.request_active_media();
         }
 
-        let need_clock = self.config.time_display == TimeDisplayMode::Relative
-            && !self.engine.visible_is_empty();
-        if let Some(svc) = self.service.as_mut() {
-            svc.set_relative_clock_active(need_clock);
-        }
+        self.sync_relative_clock_schedule(now_ms);
 
         if self.status_dirty {
             self.status_dirty = false;
@@ -2072,7 +2243,6 @@ impl Widget for XFeedWidget {
         let mut view = XFeedView::mount(&mut ctx.ui, init.body_slot, &ctx.host.language);
         view.set_scroll_y(scroll_y);
 
-        let last_1hz_sec = clock.now_ms().as_i64().div_euclid(1_000);
         let mut widget = Self {
             config,
             search_query,
@@ -2091,6 +2261,7 @@ impl Widget for XFeedWidget {
             account_id,
             last_account_gen,
             selections,
+            selections_rev: 1,
             username_hints: AHashMap::new(),
             entitlements: None,
             session_quota,
@@ -2101,10 +2272,14 @@ impl Widget for XFeedWidget {
             last_language,
             last_time_zone,
             last_measure_width: 0.0,
-            last_1hz_sec,
+            last_vp_w: 0.0,
+            last_vp_h: 0.0,
+            last_body_w: 0.0,
+            next_rel_tick_ms: None,
             heights_dirty: true,
             list_rebind_dirty: true,
             status_dirty: true,
+            ui_dirty: true,
         };
 
         let keep_existing = !widget.engine.is_empty();
@@ -2119,6 +2294,7 @@ impl Widget for XFeedWidget {
             self.last_account_gen = cur_gen;
             self.account_id = ctx.host.account.current();
             self.start_for_current_account(ctx, false);
+            self.ui_dirty = true;
         }
 
         let cur_lang = ctx.host.language.current();
@@ -2135,10 +2311,44 @@ impl Widget for XFeedWidget {
             self.heights_dirty = true;
             self.list_rebind_dirty = true;
             self.status_dirty = true;
+            self.ui_dirty = true;
         }
 
         self.drain_async_inputs(ctx);
-        self.process_ui_actions(ctx);
+        let acted_ui = self.process_ui_actions(ctx);
+        if acted_ui {
+            self.ui_dirty = true;
+        }
+
+        if self.view.has_open_popovers()
+            && self.view.sync_popovers_alive(ctx.ui.window, &ctx.ui.theme)
+        {
+            self.ui_dirty = true;
+        }
+
+        let (vp_w, vp_h) = self.view.viewport_size(ctx.ui.window);
+        let body_w = self.view.body_width(ctx.ui.window);
+        if (vp_w - self.last_vp_w).abs() > 0.5
+            || (vp_h - self.last_vp_h).abs() > 0.5
+            || (body_w - self.last_body_w).abs() > 0.5
+        {
+            self.ui_dirty = true;
+        }
+
+        let dialog_dirty = self
+            .manage_dialog
+            .as_ref()
+            .is_some_and(|d| d.needs_sync(ctx.ui.window, self.selections_rev, self.last_language));
+
+        if !self.ui_dirty
+            && !self.heights_dirty
+            && !self.list_rebind_dirty
+            && !self.status_dirty
+            && !dialog_dirty
+        {
+            return;
+        }
+
         self.flush_ui(ctx);
     }
 

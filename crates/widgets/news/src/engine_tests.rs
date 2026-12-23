@@ -532,6 +532,93 @@ fn sticky_day_header_handles_negative_and_nan_row_heights() {
     }
 }
 
+#[test]
+fn exact_heights_overflow_preserves_active_width_and_targeted_translation_update_works() {
+    let mut engine = NewsEngine::new();
+    let theme = Theme::dark();
+    let mut tr = NewsTranslationController::new();
+    let cfg = NewsConfig::default();
+    let base = 1_750_000_000_000_i64;
+    let items: Vec<NewsItem> = (0..10)
+        .map(|i| {
+            make_news(
+                &format!("t_{i}"),
+                base + (i as i64) * 1_000,
+                NewsKind::General,
+                None,
+                Some(&format!("Distinct headline alpha_{i}")),
+                &format!("Unique payload number {i} for translation row update check"),
+            )
+        })
+        .collect();
+    let _ = engine.ingest_snapshot(items, UtcOffset::UTC);
+    let _ = engine.rebuild_projection(&cfg, "", 600.0, 48.0, &tr, &theme, None, Locale::ZhCn);
+
+    let keep_metrics = feed_row_metrics(true, 26.0, 32.0);
+    engine.cache_exact_height(
+        exact_height_key(SmolStr::new_static("t_9"), 600.0, 0, Locale::ZhCn),
+        keep_metrics,
+    );
+    for w in 0..(MAX_EXACT_HEIGHT_CACHE + 16) {
+        let width = 300.0 + (w % 40) as f32 * 4.0;
+        let id = format!("t_{}", w % 10);
+        engine.cache_exact_height(
+            exact_height_key(SmolStr::new(id), width, (w / 40) as u64 + 2, Locale::ZhCn),
+            keep_metrics,
+        );
+    }
+    engine.cache_exact_height(
+        exact_height_key(SmolStr::new_static("t_8"), 600.0, 0, Locale::ZhCn),
+        keep_metrics,
+    );
+    assert!(engine.exact_heights.len() <= MAX_EXACT_HEIGHT_CACHE);
+    assert_eq!(
+        engine.lookup_exact_height(
+            engine.get_by_id("t_8").expect("t_8"),
+            600.0,
+            0,
+            Locale::ZhCn
+        ),
+        Some(keep_metrics)
+    );
+
+    let prev_total = engine.total_height;
+    let prev_row3_y = engine.row_offsets[3];
+    tr.enqueue_manual(SmolStr::new_static("t_9"), Locale::ZhCn);
+    let batch = tr
+        .take_next_batch(Locale::ZhCn, |id| {
+            engine
+                .get_by_id(id)
+                .map(|it| (it.raw.title.clone(), it.raw.content.clone()))
+        })
+        .expect("batch");
+    let long_tr = "这是一个非常长的中文翻译正文内容，用于在窄宽视口中产生多行换行，从而显著改变行高和前缀和偏移量。".repeat(3);
+    assert!(tr.apply_batch_result(
+        batch.generation,
+        Locale::ZhCn,
+        &batch.wire_ids,
+        Ok(vec![
+            (
+                SmolStr::new_static("t_9:t"),
+                "翻译后的长标题内容".to_owned()
+            ),
+            (SmolStr::new_static("t_9:c"), long_tr),
+        ]),
+    ));
+    let delta = engine.update_rows_for_translations(
+        &[SmolStr::new_static("t_9")],
+        600.0,
+        48.0,
+        &tr,
+        &theme,
+        Locale::ZhCn,
+        3,
+    );
+    assert!(delta > 0.0);
+    assert!((engine.total_height - (prev_total + delta)).abs() < 0.01);
+    assert!((engine.row_offsets[3] - (prev_row3_y + delta)).abs() < 0.01);
+}
+
 proptest! {
     #[test]
     fn prop_ring_cap_1000_keeps_sorted_newest_first_and_consistent_indices(
@@ -555,11 +642,14 @@ proptest! {
         let _ = engine.ingest_live(items, UtcOffset::UTC);
         prop_assert!(engine.items.len() <= MAX_SESSION_ITEMS);
         prop_assert_eq!(engine.id_index.len(), engine.items.len());
-        for w in engine.items.windows(2) {
-            prop_assert!(w[0].raw.published_at_ms >= w[1].raw.published_at_ms);
+        for idx in 0..engine.items.len().saturating_sub(1) {
+            prop_assert!(
+                engine.items[idx].raw.published_at_ms
+                    >= engine.items[idx + 1].raw.published_at_ms
+            );
         }
         for (idx, it) in engine.items.iter().enumerate() {
-            prop_assert_eq!(engine.id_index.get(it.wire_id.as_str()), Some(&idx));
+            prop_assert_eq!(engine.index_of(it.wire_id.as_str()), Some(idx));
         }
     }
 

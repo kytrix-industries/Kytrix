@@ -123,3 +123,24 @@ fn revision_remains_monotonic_across_lru_eviction_and_clear() {
     let rev_after_clear = cache.peek_current(1).expect("after clear").revision;
     assert!(rev_after_clear > rev_reloaded);
 }
+
+#[test]
+fn clear_loading_removes_only_loading_entries_for_matching_language() {
+    let mut cache = TranslationCache::new(8, "zh");
+    assert!(cache.mark_loading(10, "zh"));
+    assert!(!cache.mark_loading(11, "en"));
+    assert!(cache.finish_ready(12, "zh", SmolStr::new_static("就绪"), None));
+    assert!(cache.finish_failed(13, "zh", SmolStr::new_static("err")));
+
+    assert!(cache.clear_loading(10, "zh"));
+    assert!(cache.peek(10, "zh").is_none());
+    assert!(!cache.clear_loading(10, "zh"));
+
+    assert!(!cache.clear_loading(11, "en"));
+    assert!(cache.peek(11, "en").is_none());
+
+    assert!(!cache.clear_loading(12, "zh"));
+    assert!(cache.peek_current(12).is_some());
+    assert!(!cache.clear_loading(13, "zh"));
+    assert!(cache.peek_current(13).is_some());
+}

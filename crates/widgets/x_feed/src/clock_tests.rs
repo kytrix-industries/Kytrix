@@ -111,3 +111,32 @@ fn absolute_time_and_count_formatting_handle_boundaries() {
     assert_eq!(format_count(1_000), "1,000");
     assert_eq!(format_count(1_234_567), "1,234,567");
 }
+
+#[test]
+fn next_relative_bucket_boundary_handles_all_age_buckets_and_future_timestamps() {
+    let ts = 1_750_000_000_000_i64;
+    assert_eq!(
+        next_relative_bucket_boundary_ms(ts, ts - 5_000),
+        Some(ts + MILLIS_PER_SECOND)
+    );
+    assert_eq!(
+        next_relative_bucket_boundary_ms(ts, ts + 500),
+        Some(ts + MILLIS_PER_SECOND)
+    );
+    assert_eq!(
+        next_relative_bucket_boundary_ms(ts, ts + 59_500),
+        Some(ts + MILLIS_PER_MINUTE)
+    );
+    assert_eq!(
+        next_relative_bucket_boundary_ms(ts, ts + 65_000),
+        Some(ts + 2 * MILLIS_PER_MINUTE)
+    );
+    assert_eq!(
+        next_relative_bucket_boundary_ms(ts, ts + 3_605_000),
+        Some(ts + 2 * MILLIS_PER_HOUR)
+    );
+    assert_eq!(
+        next_relative_bucket_boundary_ms(ts, ts + MILLIS_PER_DAY),
+        None
+    );
+}

@@ -1,4 +1,4 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
 
 use ahash::AHashSet;
 use data_core::{
@@ -26,8 +26,8 @@ use widget::{
 use crate::{
     alerts::{NewsAlertBatch, NewsAlertEngine},
     clock::{NewsClock, SystemNewsClock, format_full_timestamp, next_relative_bucket_boundary_ms},
-    config::{NewsConfig, NewsWarm},
-    engine::{DisplayRow, IndexedNewsItem, NewsEngine},
+    config::{NewsConfig, NewsViewMode, NewsWarm},
+    engine::{DisplayRow, IndexedNewsItem, NewsEngine, quantize_width_px},
     flash::NewsFlashTracker,
     inspector::{
         INSPECTOR_DOCK_BREAKPOINT_PX, InspectorAction, InspectorPresentation, InspectorRenderData,
@@ -36,7 +36,7 @@ use crate::{
     service::{NewsError, NewsService, NewsStreamMessage},
     sound::{CUE_NEWS_ALERT, NEWS_SOUND_CUES, NewsSoundThrottle},
     text::normalize_search_lower,
-    translation::{NewsTranslationController, TranslationEntryState},
+    translation::{NewsTranslationController, TranslationEntryRef},
     view::{EmptyViewKind, NewsUiAction, NewsViewDom},
 };
 
@@ -67,6 +67,10 @@ pub struct NewsWidget {
     manual_translation_ids: AHashSet<SmolStr>,
     deferred_manual_ids: AHashSet<SmolStr>,
     active_auto_batch_ids: Vec<SmolStr>,
+    pending_live_unseen: Option<(Vec<SmolStr>, Option<SmolStr>)>,
+    last_auto_tr_range: Option<Range<usize>>,
+    auto_tr_dirty: bool,
+    scratch_visible_set: AHashSet<SmolStr>,
     had_active_flash: bool,
     pending_warm_dock_open: bool,
     next_rel_tick_ms: Option<i64>,
@@ -103,6 +107,9 @@ impl NewsWidget {
         self.manual_translation_ids.clear();
         self.deferred_manual_ids.clear();
         self.active_auto_batch_ids.clear();
+        self.pending_live_unseen = None;
+        self.last_auto_tr_range = None;
+        self.auto_tr_dirty = true;
         self.pending_warm_dock_open = false;
         self.selected_wire_id = None;
         self.presentation = InspectorPresentation::Closed;
@@ -240,33 +247,57 @@ impl NewsWidget {
     }
 
     fn step_selection(&mut self, delta: isize, window: &ui::app::Window) {
-        let items: Vec<SmolStr> = self
-            .engine
-            .rows
-            .iter()
-            .filter_map(|r| match r {
-                DisplayRow::Item { wire_id } => Some(wire_id.clone()),
-                DisplayRow::DayHeader { .. } => None,
-            })
-            .collect();
-        if items.is_empty() {
+        if self.engine.rows.is_empty() {
             return;
         }
-        let next_idx = match self
-            .selected_wire_id
-            .as_deref()
-            .and_then(|cur| items.iter().position(|id| id.as_str() == cur))
-        {
-            Some(cur_idx) => {
-                if delta >= 0 {
-                    (cur_idx + delta as usize).min(items.len() - 1)
-                } else {
-                    cur_idx.saturating_sub((-delta) as usize)
+        let next_id: Option<SmolStr> = match self.selected_wire_id.as_deref() {
+            Some(cur) => {
+                let cur_row_idx = self
+                    .engine
+                    .rows
+                    .iter()
+                    .position(|r| matches!(r, DisplayRow::Item { wire_id } if wire_id == cur));
+                match cur_row_idx {
+                    Some(mut row_idx) => {
+                        let steps = delta.unsigned_abs();
+                        if delta >= 0 {
+                            let mut rem = steps;
+                            let mut found = cur;
+                            while rem > 0 && row_idx + 1 < self.engine.rows.len() {
+                                row_idx += 1;
+                                if let DisplayRow::Item { wire_id } = &self.engine.rows[row_idx] {
+                                    found = wire_id.as_str();
+                                    rem -= 1;
+                                }
+                            }
+                            Some(SmolStr::new(found))
+                        } else {
+                            let mut rem = steps;
+                            let mut found = cur;
+                            while rem > 0 && row_idx > 0 {
+                                row_idx -= 1;
+                                if let DisplayRow::Item { wire_id } = &self.engine.rows[row_idx] {
+                                    found = wire_id.as_str();
+                                    rem -= 1;
+                                }
+                            }
+                            Some(SmolStr::new(found))
+                        }
+                    }
+                    None => self.engine.rows.iter().find_map(|r| match r {
+                        DisplayRow::Item { wire_id } => Some(wire_id.clone()),
+                        DisplayRow::DayHeader { .. } => None,
+                    }),
                 }
             }
-            None => 0,
+            None => self.engine.rows.iter().find_map(|r| match r {
+                DisplayRow::Item { wire_id } => Some(wire_id.clone()),
+                DisplayRow::DayHeader { .. } => None,
+            }),
         };
-        let next_id = items[next_idx].clone();
+        let Some(next_id) = next_id else {
+            return;
+        };
         self.selected_wire_id = Some(next_id.clone());
         self.ensure_row_visible(next_id.as_str(), window);
         self.feed_dirty = true;
@@ -293,28 +324,38 @@ impl NewsWidget {
     }
 
     fn handle_translate_or_toggle(&mut self, wire_id: SmolStr) {
-        match self.translations.state_for(wire_id.as_str(), self.locale) {
-            TranslationEntryState::Ready(_) => {
+        match self.translations.peek_state(wire_id.as_str(), self.locale) {
+            TranslationEntryRef::Ready(_) => {
                 self.translations.toggle_show_original(wire_id.as_str());
                 self.projection_dirty = true;
                 self.feed_dirty = true;
-                self.inspector_dirty = true;
+                if self.presentation != InspectorPresentation::Closed
+                    && self.selected_wire_id.as_deref() == Some(wire_id.as_str())
+                {
+                    self.inspector_dirty = true;
+                }
                 if let Some(view) = &mut self.view {
-                    view.invalidate_slot_bindings();
+                    view.mark_window_dirty();
                 }
             }
-            TranslationEntryState::Pending => {}
-            TranslationEntryState::Idle | TranslationEntryState::Failed(_) => {
+            TranslationEntryRef::Pending => {}
+            TranslationEntryRef::Idle | TranslationEntryRef::Failed(_) => {
                 self.manual_translation_ids.insert(wire_id.clone());
                 if self.translation_status.is_ready() {
-                    self.translations.enqueue_manual(wire_id, self.locale);
+                    self.translations
+                        .enqueue_manual(wire_id.clone(), self.locale);
                 } else if matches!(self.translation_status, LocalTranslationStatus::Loading) {
-                    self.deferred_manual_ids.insert(wire_id);
+                    self.deferred_manual_ids.insert(wire_id.clone());
                 }
+                self.auto_tr_dirty = true;
                 self.feed_dirty = true;
-                self.inspector_dirty = true;
+                if self.presentation != InspectorPresentation::Closed
+                    && self.selected_wire_id.as_deref() == Some(wire_id.as_str())
+                {
+                    self.inspector_dirty = true;
+                }
                 if let Some(view) = &mut self.view {
-                    view.invalidate_slot_bindings();
+                    view.mark_window_dirty();
                 }
             }
         }
@@ -410,6 +451,7 @@ impl NewsWidget {
                 }
                 NewsUiAction::ToggleAutoTranslate => {
                     self.config.auto_translate = !self.config.auto_translate;
+                    self.auto_tr_dirty = true;
                     self.popover_dirty = true;
                     self.feed_dirty = true;
                     ctx.mark_config_dirty();
@@ -490,7 +532,7 @@ impl NewsWidget {
                 NewsUiAction::ContextMenu { wire_id, pos } => {
                     self.selected_wire_id = Some(wire_id.clone());
                     self.feed_dirty = true;
-                    let tr_state = self.translations.state_for(wire_id.as_str(), self.locale);
+                    let tr_state = self.translations.peek_state(wire_id.as_str(), self.locale);
                     let show_tr = !self.translations.is_showing_original(wire_id.as_str());
                     if let Some(view) = &mut self.view {
                         view.open_context_menu(
@@ -499,7 +541,7 @@ impl NewsWidget {
                             tr,
                             wire_id,
                             pos,
-                            &tr_state,
+                            tr_state,
                             show_tr,
                         );
                     }
@@ -562,6 +604,7 @@ impl NewsWidget {
         }
 
         let messages = self.service.drain_news();
+        let mut pending_live: Vec<NewsItem> = Vec::new();
         for msg in messages {
             any = true;
             match msg {
@@ -573,7 +616,16 @@ impl NewsWidget {
                     self.status_dirty = true;
                 }
                 NewsStreamMessage::Snapshot(items) => {
+                    pending_live.clear();
+                    self.pending_live_unseen = None;
                     self.engine.ingest_snapshot(items, self.zone);
+                    let engine_ids = &self.engine.id_index;
+                    self.translations
+                        .retain_live(|id| engine_ids.contains_key(id));
+                    self.manual_translation_ids
+                        .retain(|id| engine_ids.contains_key(id.as_str()));
+                    self.deferred_manual_ids
+                        .retain(|id| engine_ids.contains_key(id.as_str()));
                     let baseline: Vec<&str> = self
                         .engine
                         .items
@@ -585,16 +637,20 @@ impl NewsWidget {
                     self.last_error = None;
                     self.projection_dirty = true;
                     self.feed_dirty = true;
+                    self.auto_tr_dirty = true;
                     self.status_dirty = true;
                 }
                 NewsStreamMessage::LiveBatch(items) => {
-                    self.handle_live_batch(ctx, items, now_ms);
+                    pending_live.extend(items);
                 }
                 NewsStreamMessage::Failed(err) => {
                     self.last_error = Some(err);
                     self.status_dirty = true;
                 }
             }
+        }
+        if !pending_live.is_empty() {
+            self.handle_live_batch(ctx, pending_live, now_ms);
         }
 
         for status in self.service.drain_translation_status() {
@@ -607,19 +663,18 @@ impl NewsWidget {
                     for wire_id in pending_manual {
                         self.translations.enqueue_manual(wire_id, self.locale);
                     }
+                    self.auto_tr_dirty = true;
                 } else if was_ready && !status.is_ready() {
-                    let had_pending = self.translations.pending_len() > 0;
                     self.service.cancel_translation_batch();
                     self.active_auto_batch_ids.clear();
                     self.translations.invalidate_generation();
-                    if had_pending {
-                        self.projection_dirty = true;
-                    }
                     if let Some(view) = &mut self.view {
-                        view.invalidate_slot_bindings();
+                        view.mark_window_dirty();
                     }
                 }
-                self.inspector_dirty = true;
+                if self.presentation != InspectorPresentation::Closed {
+                    self.inspector_dirty = true;
+                }
                 self.feed_dirty = true;
             }
         }
@@ -635,11 +690,43 @@ impl NewsWidget {
                 &done.wire_ids,
                 done.result,
             ) {
-                self.projection_dirty = true;
+                self.auto_tr_dirty = true;
                 self.feed_dirty = true;
-                self.inspector_dirty = true;
+                if self.presentation != InspectorPresentation::Closed
+                    && self
+                        .selected_wire_id
+                        .as_ref()
+                        .is_some_and(|sel| done.wire_ids.iter().any(|w| w == sel))
+                {
+                    self.inspector_dirty = true;
+                }
                 if let Some(view) = &mut self.view {
-                    view.invalidate_slot_bindings();
+                    view.mark_window_dirty();
+                }
+                if !self.search_needle_lower.is_empty() {
+                    self.projection_dirty = true;
+                } else if self.config.view_mode == NewsViewMode::Feed {
+                    let feed_w = self.effective_feed_w(ctx.ui.window, false);
+                    let vp_h = self.effective_vp_h(ctx.ui.window);
+                    let badge_w = self.view.as_ref().map_or(48.0, |v| v.badge_width_px());
+                    let first_vis = self
+                        .engine
+                        .visible_window(self.scroll_y, vp_h, 0)
+                        .start
+                        .min(self.engine.rows.len());
+                    let delta = self.engine.update_rows_for_translations(
+                        &done.wire_ids,
+                        feed_w,
+                        badge_w,
+                        &self.translations,
+                        &ctx.ui.theme,
+                        self.locale,
+                        first_vis,
+                    );
+                    if delta.abs() > 0.001 && self.scroll_y > 0.0 {
+                        let max_scroll = (self.engine.total_height - vp_h).max(0.0);
+                        self.scroll_y = clamp_f32(self.scroll_y + delta, 0.0, max_scroll);
+                    }
                 }
             }
         }
@@ -656,16 +743,23 @@ impl NewsWidget {
         self.last_synced_ms = Some(now_ms.as_i64());
         let tr = ctx.host.language.translate();
         let was_scrolled = self.scroll_y > 1.0;
-        let anchor = self.current_scroll_anchor();
+        let anchor = was_scrolled
+            .then(|| self.current_scroll_anchor().map(|(id, _)| id))
+            .flatten();
         let outcome = self.engine.ingest_live(items, self.zone);
-        if !outcome.inserted_wire_ids.is_empty() {
-            self.apply_projection_rebuild(ctx, false);
-            if was_scrolled {
-                self.engine.update_unseen_above_for_arrivals(
-                    &outcome.inserted_wire_ids,
-                    anchor.as_ref().map(|(id, _)| id.as_str()),
-                );
+        if !outcome.evicted_wire_ids.is_empty() {
+            self.translations.prune_evicted(&outcome.evicted_wire_ids);
+            for evicted in &outcome.evicted_wire_ids {
+                self.manual_translation_ids.remove(evicted.as_str());
+                self.deferred_manual_ids.remove(evicted.as_str());
             }
+        }
+        if !outcome.inserted_wire_ids.is_empty() {
+            if was_scrolled {
+                self.pending_live_unseen = Some((outcome.inserted_wire_ids.clone(), anchor));
+            }
+            self.projection_dirty = true;
+            self.auto_tr_dirty = true;
             self.feed_dirty = true;
             self.status_dirty = true;
         } else {
@@ -702,6 +796,12 @@ impl NewsWidget {
         if !self.translation_status.is_ready() {
             return;
         }
+        let has_pending_work = self.config.auto_translate
+            || self.translations.manual_queue_len() > 0
+            || self.translations.auto_queue_len() > 0;
+        if !has_pending_work {
+            return;
+        }
         let Some(tr_svc) = ctx.host.service::<dyn LocalTranslationService>() else {
             return;
         };
@@ -710,44 +810,50 @@ impl NewsWidget {
         if self.config.auto_translate {
             let vp_h = self.effective_vp_h(ctx.ui.window);
             let visible = self.engine.visible_window(self.scroll_y, vp_h, 0);
-            let locale = self.locale;
-            let mut visible_set = AHashSet::new();
-            let visible_ids: Vec<(SmolStr, bool)> = visible
-                .filter_map(|idx| match self.engine.rows.get(idx) {
-                    Some(DisplayRow::Item { wire_id }) => {
-                        visible_set.insert(wire_id.clone());
-                        let item = self.engine.get_by_id(wire_id.as_str())?;
-                        let needs = match locale {
-                            Locale::En => item.needs_tr_en,
-                            Locale::ZhCn => item.needs_tr_zh,
-                        };
-                        Some((wire_id.clone(), needs))
+            if self.auto_tr_dirty || self.last_auto_tr_range.as_ref() != Some(&visible) {
+                self.last_auto_tr_range = Some(visible.clone());
+                self.auto_tr_dirty = false;
+                let locale = self.locale;
+                self.scratch_visible_set.clear();
+                let mut visible_ids: Vec<(SmolStr, bool)> = Vec::with_capacity(visible.len());
+                for idx in visible {
+                    if let Some(DisplayRow::Item { wire_id }) = self.engine.rows.get(idx) {
+                        self.scratch_visible_set.insert(wire_id.clone());
+                        if let Some(item) = self.engine.get_by_id(wire_id.as_str()) {
+                            let needs = match locale {
+                                Locale::En => item.needs_tr_en,
+                                Locale::ZhCn => item.needs_tr_zh,
+                            };
+                            visible_ids.push((wire_id.clone(), needs));
+                        }
                     }
-                    _ => None,
-                })
-                .collect();
-            self.translations.retain_auto_queue(&visible_set);
-            if self.service.is_translation_batch_in_flight()
-                && !self.active_auto_batch_ids.is_empty()
-                && !self
-                    .active_auto_batch_ids
-                    .iter()
-                    .any(|id| visible_set.contains(id))
-            {
-                self.service.cancel_translation_batch();
-                self.active_auto_batch_ids.clear();
-                self.translations.invalidate_generation();
-                for wire_id in self.manual_translation_ids.iter().cloned() {
-                    self.translations.enqueue_manual(wire_id, locale);
                 }
-                if let Some(view) = &mut self.view {
-                    view.invalidate_slot_bindings();
+                self.translations
+                    .retain_auto_queue(&self.scratch_visible_set);
+                if self.service.is_translation_batch_in_flight()
+                    && !self.active_auto_batch_ids.is_empty()
+                    && !self
+                        .active_auto_batch_ids
+                        .iter()
+                        .any(|id| self.scratch_visible_set.contains(id))
+                {
+                    self.service.cancel_translation_batch();
+                    self.active_auto_batch_ids.clear();
+                    self.translations.cancel_in_flight();
+                    for wire_id in self.manual_translation_ids.iter().cloned() {
+                        self.translations.enqueue_manual(wire_id, locale);
+                    }
+                    if let Some(view) = &mut self.view {
+                        view.mark_window_dirty();
+                    }
+                    self.feed_dirty = true;
                 }
-                self.projection_dirty = true;
+                for (wire_id, needs) in visible_ids {
+                    self.translations.enqueue_auto(wire_id, needs, locale);
+                }
             }
-            for (wire_id, needs) in visible_ids {
-                self.translations.enqueue_auto(wire_id, needs, locale);
-            }
+        } else {
+            self.auto_tr_dirty = false;
         }
 
         if !self.service.is_translation_batch_in_flight()
@@ -768,11 +874,17 @@ impl NewsWidget {
             }
             self.service.start_translation_batch(translator, req);
             if let Some(view) = &mut self.view {
-                view.invalidate_slot_bindings();
+                view.mark_window_dirty();
             }
-            self.apply_projection_rebuild(ctx, false);
-        } else if self.projection_dirty {
-            self.apply_projection_rebuild(ctx, false);
+            self.feed_dirty = true;
+            if self.presentation != InspectorPresentation::Closed
+                && self.selected_wire_id.as_ref().is_some_and(|sel| {
+                    self.translations.peek_state(sel.as_str(), self.locale)
+                        == TranslationEntryRef::Pending
+                })
+            {
+                self.inspector_dirty = true;
+            }
         }
     }
 
@@ -794,6 +906,10 @@ impl NewsWidget {
         );
         if let Some(next_y) = adjusted {
             self.scroll_y = next_y;
+        }
+        if let Some((inserted_ids, unseen_anchor)) = self.pending_live_unseen.take() {
+            self.engine
+                .update_unseen_above_for_arrivals(&inserted_ids, unseen_anchor.as_deref());
         }
 
         if let Some(selected_id) = self.selected_wire_id.as_deref()
@@ -1005,6 +1121,10 @@ impl Widget for NewsWidget {
             manual_translation_ids: AHashSet::new(),
             deferred_manual_ids: AHashSet::new(),
             active_auto_batch_ids: Vec::new(),
+            pending_live_unseen: None,
+            last_auto_tr_range: None,
+            auto_tr_dirty: true,
+            scratch_visible_set: AHashSet::new(),
             had_active_flash: false,
             pending_warm_dock_open: false,
             next_rel_tick_ms: None,
@@ -1139,15 +1259,17 @@ impl Widget for NewsWidget {
         }
 
         let presentation_changed = self.presentation != prev_presentation;
-        if panel_w > 1.0 && (panel_w - self.last_panel_width).abs() > 0.5 {
+        if panel_w > 1.0 && quantize_width_px(panel_w) != quantize_width_px(self.last_panel_width) {
             self.last_panel_width = panel_w;
             self.header_dirty = true;
             self.projection_dirty = true;
-            self.inspector_dirty = true;
+            if self.presentation != InspectorPresentation::Closed {
+                self.inspector_dirty = true;
+            }
         }
         if !presentation_changed
             && actual_feed_w > 1.0
-            && (actual_feed_w - self.last_feed_width).abs() > 0.5
+            && quantize_width_px(actual_feed_w) != quantize_width_px(self.last_feed_width)
         {
             self.last_feed_width = actual_feed_w;
             self.projection_dirty = true;
@@ -1187,6 +1309,7 @@ impl Widget for NewsWidget {
             self.next_rel_tick_ms = None;
         }
 
+        let mut time_only_dirty = false;
         if !drained_streams
             && !processed_ui
             && !presentation_changed
@@ -1198,6 +1321,7 @@ impl Widget for NewsWidget {
             && !self.status_dirty
         {
             if rel_tick_due {
+                time_only_dirty = true;
                 self.feed_dirty = true;
             } else {
                 return;
@@ -1212,11 +1336,15 @@ impl Widget for NewsWidget {
 
         let tr = ctx.host.language.translate();
 
+        let mut shaped_this_frame = false;
         if self.projection_dirty {
             self.apply_projection_rebuild(ctx, presentation_changed);
+            shaped_this_frame = true;
         }
 
-        self.schedule_translations(ctx);
+        if !time_only_dirty {
+            self.schedule_translations(ctx);
+        }
 
         if self.header_dirty
             && let Some(view) = &mut self.view
@@ -1254,13 +1382,13 @@ impl Widget for NewsWidget {
             if let Some(item) = selected_item {
                 let tr_state = self
                     .translations
-                    .state_for(item.wire_id.as_str(), self.locale);
+                    .peek_state(item.wire_id.as_str(), self.locale);
                 let show_translated = !self.translations.is_showing_original(item.wire_id.as_str());
                 let time_label = format_full_timestamp(item.raw.published_at_ms, self.zone);
                 let model_missing = !self.translation_status.is_ready()
                     && !matches!(self.translation_status, LocalTranslationStatus::Loading)
                     && (self.manual_translation_ids.contains(&item.wire_id)
-                        || !matches!(tr_state, TranslationEntryState::Idle));
+                        || !matches!(tr_state, TranslationEntryRef::Idle));
                 let data = InspectorRenderData {
                     item,
                     time_label,
@@ -1269,6 +1397,7 @@ impl Widget for NewsWidget {
                     is_modal: pres == InspectorPresentation::Modal,
                     search_needle_lower: self.search_needle_lower.as_str(),
                     model_missing,
+                    locale: self.locale,
                 };
                 if let Some(view) = &mut self.view {
                     view.sync_presentation_and_inspector(
@@ -1299,18 +1428,32 @@ impl Widget for NewsWidget {
             let empty_kind = self.current_empty_kind();
             let feed_w = self.effective_feed_w(ctx.ui.window, presentation_changed);
             let vp_h = self.effective_vp_h(ctx.ui.window);
+            let mut window_recomputed = false;
             if let Some(view) = &mut self.view {
-                view.shape_visible_and_reconcile(
-                    &mut self.engine,
-                    &self.config,
-                    &self.translations,
-                    &ctx.ui.theme,
-                    self.locale,
-                    feed_w,
-                    vp_h,
-                    ctx.ui.window.scale().value(),
-                    &mut self.scroll_y,
-                );
+                if !time_only_dirty {
+                    window_recomputed = view.needs_window_recompute(
+                        &self.engine,
+                        self.config.view_mode,
+                        self.selected_wire_id.as_deref(),
+                        self.search_needle_lower.as_str(),
+                        self.scroll_y,
+                        vp_h,
+                        self.locale,
+                    );
+                    if !shaped_this_frame && window_recomputed {
+                        view.shape_visible_and_reconcile(
+                            &mut self.engine,
+                            &self.config,
+                            &self.translations,
+                            &ctx.ui.theme,
+                            self.locale,
+                            feed_w,
+                            vp_h,
+                            ctx.ui.window.scale().value(),
+                            &mut self.scroll_y,
+                        );
+                    }
+                }
                 view.sync_feed_view(
                     ctx.ui.window,
                     &ctx.ui.theme,
@@ -1321,7 +1464,7 @@ impl Widget for NewsWidget {
                     &self.translations,
                     &mut self.flash_tracker,
                     self.selected_wire_id.as_deref(),
-                    self.search_query.as_str(),
+                    self.search_needle_lower.as_str(),
                     self.scroll_y,
                     vp_h,
                     now_ms,
@@ -1330,7 +1473,9 @@ impl Widget for NewsWidget {
                     self.engine.unseen_above_count,
                 );
             }
-            self.recompute_relative_tick(now_ms, ctx.ui.window);
+            if time_only_dirty || rel_tick_due || shaped_this_frame || window_recomputed {
+                self.recompute_relative_tick(now_ms, ctx.ui.window);
+            }
             self.feed_dirty = false;
         }
     }
@@ -1367,6 +1512,7 @@ impl Widget for NewsWidget {
             self.service.cancel_translation_batch();
             self.active_auto_batch_ids.clear();
             self.translations.invalidate_generation();
+            self.auto_tr_dirty = true;
             self.projection_dirty = true;
         }
         let tr = ctx.host.language.translate();

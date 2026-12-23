@@ -571,6 +571,49 @@ fn translation_worker_preempts_auto_queue_with_manual_and_caps_auto_at_16() {
 }
 
 #[test]
+fn translation_auto_queue_overflow_emits_dropped_updates() {
+    let rt = test_runtime();
+    let handle = rt.handle().clone();
+    rt.block_on(async move {
+        let hub = Arc::new(InMemoryKytrixHub::new());
+        let tr = Arc::new(StubTranslatorDefaultAvail {
+            calls: Mutex::new(Vec::new()),
+            fail: false,
+            delay: Duration::from_millis(60),
+        });
+        let mut service = XService::new(hub, None, handle, Dispatcher::new());
+        service.set_translator(Some(tr));
+        assert!(service.ensure_translation_worker());
+
+        for id in 1..=26_u64 {
+            assert!(service.request_translation(TranslationRequest {
+                tweet_id: id,
+                target_lang: SmolStr::new_static("zh"),
+                main_text: format!("auto overflow {id}"),
+                quote_text: None,
+                manual: false,
+            }));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut dropped_ids = Vec::new();
+        while Instant::now() < deadline {
+            for ev in service.drain_translation_updates() {
+                if let TranslationUpdate::Dropped { tweet_id, .. } = ev {
+                    dropped_ids.push(tweet_id);
+                }
+            }
+            if !dropped_ids.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!dropped_ids.is_empty());
+        service.shutdown();
+    });
+}
+
+#[test]
 fn adaptive_relative_clock_toggles_cleanly() {
     let rt = test_runtime();
     let handle = rt.handle().clone();
@@ -585,6 +628,11 @@ fn adaptive_relative_clock_toggles_cleanly() {
         service.set_relative_clock_active(false);
         assert!(!service.is_relative_clock_active());
         assert_eq!(service.drain_relative_clock_ticks(), 0);
+
+        service.schedule_relative_clock(Some((1_000, Duration::from_secs(60))));
+        assert!(service.is_relative_clock_active());
+        service.schedule_relative_clock(None);
+        assert!(!service.is_relative_clock_active());
         service.shutdown();
     });
 }

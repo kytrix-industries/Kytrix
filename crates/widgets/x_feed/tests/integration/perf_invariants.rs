@@ -802,3 +802,47 @@ fn x_feed_lightbox_image_switch_zero_modal_rebuild() {
     assert_eq!(widget_ref(&h).lightbox().expect("lb").panel(), panel_id);
     assert_eq!(x_feed_render_counters().lightbox_rebuilds, 0);
 }
+
+#[test]
+fn x_feed_same_author_pointer_move_dedups_hover_card_updates() {
+    let (mut h, _, _, _) = build_500_harness((1080.0, 720.0), XFeedConfig::default());
+    let av0 = widget_ref(&h).view().slot_pool().slots()[0].avatar_wrap();
+    hover_list_node_visual(&mut h, av0);
+    assert!(widget_ref(&h).view().hover_card().is_visible());
+
+    let (x, y, w, ht) = crate::fixtures::visual_rect_in_list(&h, av0);
+    reset_x_feed_render_counters();
+    for step in 0..8 {
+        let px_x = x + (w * 0.25) + (step as f32) * 1.0;
+        let px_y = y + (ht * 0.5);
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(px_x), px(px_y)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let _ = h.pump_frame(16.6);
+    }
+    assert_eq!(x_feed_render_counters().hover_card_updates, 0);
+}
+
+#[test]
+fn x_feed_manage_dialog_open_idle_frames_zero_layout_zero_paint() {
+    let (mut h, _, _, _) = build_500_harness((1080.0, 720.0), XFeedConfig::default());
+    let manage_btn = widget_ref(&h).view().toolbar().manage_button_node();
+    h.click_node(manage_btn);
+    h.pump_until_idle(60);
+    assert!(widget_ref(&h).manage_dialog().is_some());
+
+    for idx in 0..10 {
+        let out = h.pump_frame(16.6);
+        assert!(
+            out.idle && !out.did_layout && !out.did_paint,
+            "open dialog idle frame {idx}: idle={} did_layout={} did_paint={}",
+            out.idle,
+            out.did_layout,
+            out.did_paint
+        );
+    }
+}

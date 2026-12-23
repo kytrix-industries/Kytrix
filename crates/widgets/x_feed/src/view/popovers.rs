@@ -4,10 +4,10 @@ use std::{
     sync::Arc,
 };
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use bytes::Bytes;
 use data_core::download::LocalTranslationStatus;
-use i18n::t;
+use i18n::{locale::Locale, t};
 use kytrix_model::domains::XSelectionStatus;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
@@ -56,6 +56,21 @@ use crate::{
 };
 
 const HOVER_PLACEHOLDER_ID: ResourceId = ResourceId { 0: 0xFEFF_FFFD };
+const MAX_VISIBLE_ACCOUNT_CHIPS: usize = 24;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HoverCardRenderSig {
+    user_id: u64,
+    revision: u64,
+    is_fallback: bool,
+    is_vip: bool,
+    is_muted: bool,
+    selection_status: Option<XSelectionStatus>,
+    anchor_x: i32,
+    anchor_y: i32,
+    locale: Locale,
+    avatar_rid: Option<ResourceId>,
+}
 
 fn hover_placeholder_image() -> ImageContent {
     static IMG: std::sync::OnceLock<Arc<DecodedImage>> = std::sync::OnceLock::new();
@@ -128,6 +143,7 @@ pub struct AuthorHoverCard {
     filter_btn: ButtonHandle,
     current_user_id: Rc<Cell<Option<u64>>>,
     last_anchor_point: Option<LogicalPoint>,
+    last_render_sig: Option<HoverCardRenderSig>,
     current_avatar_url: Option<SmolStr>,
     current_avatar_ready: Option<ResourceId>,
 }
@@ -345,6 +361,7 @@ impl AuthorHoverCard {
             filter_btn: filter_btn_opt.expect("hover filter button"),
             current_user_id,
             last_anchor_point: None,
+            last_render_sig: None,
             current_avatar_url: None,
             current_avatar_ready: None,
         }
@@ -360,6 +377,15 @@ impl AuthorHoverCard {
 
     pub fn current_user_id(&self) -> Option<u64> {
         self.current_user_id.get()
+    }
+
+    pub fn matches_pointer_target(&self, x_user_id: u64, anchor: LogicalPoint) -> bool {
+        self.handle.is_visible()
+            && self.last_render_sig.is_some_and(|sig| {
+                sig.user_id == x_user_id
+                    && sig.anchor_x == anchor.x.0.round() as i32
+                    && sig.anchor_y == anchor.y.0.round() as i32
+            })
     }
 
     pub fn show_for_author(
@@ -378,7 +404,32 @@ impl AuthorHoverCard {
             anchor_point,
         } = target;
         let anchor_point = anchor_point.or(self.last_anchor_point).unwrap_or_default();
+        let av_url = (!profile.avatar_url.is_empty()).then(|| profile.avatar_url.clone());
+        let av_ready = av_url
+            .as_deref()
+            .and_then(|u| media_cache.get(u))
+            .and_then(|e| match e {
+                MediaEntry::Ready { resource_id, image } => Some((*resource_id, Arc::clone(image))),
+                _ => None,
+            });
+        let next_rid = av_ready.as_ref().map(|(r, _)| *r);
+        let sig = HoverCardRenderSig {
+            user_id: profile.x_user_id,
+            revision: profile.revision,
+            is_fallback: profile.is_fallback,
+            is_vip,
+            is_muted,
+            selection_status,
+            anchor_x: anchor_point.x.0.round() as i32,
+            anchor_y: anchor_point.y.0.round() as i32,
+            locale: lang.current(),
+            avatar_rid: next_rid,
+        };
+        if self.handle.is_visible() && self.last_render_sig == Some(sig) {
+            return;
+        }
         self.last_anchor_point = Some(anchor_point);
+        self.last_render_sig = Some(sig);
         self.current_user_id.set(Some(profile.x_user_id));
 
         let dname = author_label(profile);
@@ -489,15 +540,6 @@ impl AuthorHoverCard {
             .filter_btn
             .set_label(window, lang.text("widget.x_feed.ctx_filter_author"));
 
-        let av_url = (!profile.avatar_url.is_empty()).then(|| profile.avatar_url.clone());
-        let av_ready = av_url
-            .as_deref()
-            .and_then(|u| media_cache.get(u))
-            .and_then(|e| match e {
-                MediaEntry::Ready { resource_id, image } => Some((*resource_id, Arc::clone(image))),
-                _ => None,
-            });
-        let next_rid = av_ready.as_ref().map(|(r, _)| *r);
         if self.current_avatar_url != av_url || self.current_avatar_ready != next_rid {
             self.current_avatar_url = av_url;
             self.current_avatar_ready = next_rid;
@@ -539,6 +581,7 @@ impl AuthorHoverCard {
     pub fn hide(&mut self, window: &mut Window, theme: &Theme) {
         self.current_user_id.set(None);
         self.last_anchor_point = None;
+        self.last_render_sig = None;
         self.handle.hide(window, theme);
         window.set_pointer_transparent(self.handle.root(), true);
         let _ = window.set_layout_style(self.handle.root(), hover_panel_layout(theme, false));
@@ -547,6 +590,7 @@ impl AuthorHoverCard {
     pub fn unmount(&mut self, window: &mut Window) {
         self.current_user_id.set(None);
         self.last_anchor_point = None;
+        self.last_render_sig = None;
         self.handle.unmount(window);
     }
 
@@ -564,6 +608,9 @@ impl AuthorHoverCard {
             && self.current_avatar_ready != Some(*resource_id)
         {
             self.current_avatar_ready = Some(*resource_id);
+            if let Some(sig) = self.last_render_sig.as_mut() {
+                sig.avatar_rid = Some(*resource_id);
+            }
             window.set_image(
                 self.avatar_img,
                 ImageContent::new(*resource_id, Arc::clone(image)).with_fit(ImageFit::Cover),
@@ -766,6 +813,7 @@ pub fn open_filter_popover(
                     AccountScope::All => Vec::new(),
                     AccountScope::Selected(ids) => ids.clone(),
                 };
+                let sel_ids_set: AHashSet<u64> = sel_ids_initial.iter().copied().collect();
                 let mut options = Vec::with_capacity(sel_slice.len());
                 let mut selected_indices = Vec::new();
                 for (idx, sel) in sel_slice.iter().enumerate() {
@@ -777,7 +825,7 @@ pub fn open_filter_popover(
                         format_smolstr!("{}", sel.x_user_id),
                         label,
                     ));
-                    if sel_ids_initial.contains(&sel.x_user_id) {
+                    if sel_ids_set.contains(&sel.x_user_id) {
                         selected_indices.push(idx);
                     }
                 }
@@ -951,7 +999,7 @@ pub fn open_filter_popover(
                             AccountChipSpec {
                                 title: lang.text("widget.x_feed.vip_accounts"),
                                 ids: &config.vip_accounts,
-                                selections: sel_slice,
+                                selections,
                                 hints,
                                 tone: BadgeTone::Warning,
                                 is_vip: true,
@@ -966,7 +1014,7 @@ pub fn open_filter_popover(
                             AccountChipSpec {
                                 title: lang.text("widget.x_feed.muted_accounts"),
                                 ids: &config.muted_accounts,
-                                selections: sel_slice,
+                                selections,
                                 hints,
                                 tone: BadgeTone::Neutral,
                                 is_vip: false,
@@ -1111,7 +1159,7 @@ fn mount_keyword_section(
 struct AccountChipSpec<'a> {
     title: SmolStr,
     ids: &'a [u64],
-    selections: &'a [kytrix_model::domains::XSelection],
+    selections: Option<&'a SelectionData>,
     hints: &'a AHashMap<u64, SmolStr>,
     tone: BadgeTone,
     is_vip: bool,
@@ -1135,10 +1183,9 @@ fn mount_account_chip_list(
     let sp = ctx.theme.spacing;
     mount_text_plain(ctx, parent, title, TextRole::Meta, p.text_secondary);
     let chips = mount_box_plain(ctx, parent, row_w(sp.xs.0).width_percent(1.0));
-    for &uid in ids {
+    for &uid in ids.iter().take(MAX_VISIBLE_ACCOUNT_CHIPS) {
         let uname = selections
-            .iter()
-            .find(|s| s.x_user_id == uid)
+            .and_then(|s| s.get_by_user_id(uid))
             .and_then(|s| selection_username(s, hints))
             .filter(|u| !u.is_empty());
         let label = match uname {
@@ -1165,6 +1212,13 @@ fn mount_account_chip_list(
                 };
                 act_rm.borrow_mut().push(ev);
             });
+    }
+    if ids.len() > MAX_VISIBLE_ACCOUNT_CHIPS {
+        let overflow = ids.len() - MAX_VISIBLE_ACCOUNT_CHIPS;
+        Badge::new(format_smolstr!("+{overflow}"))
+            .tone(BadgeTone::Neutral)
+            .tabular(true)
+            .mount(ctx, chips);
     }
 }
 

@@ -97,6 +97,26 @@ fn search_highlight_spans_handle_unicode_case_folding() {
 }
 
 #[test]
+fn ascii_highlight_fast_path_handles_overlapping_and_case_insensitive_matches() {
+    let theme = Theme::dark();
+    let c = theme.palette.accent;
+    let overlap = build_search_highlight_spans("AAA baaAA", "aa", c);
+    assert_eq!(overlap.len(), 2);
+    assert_eq!((overlap[0].start, overlap[0].end), (0, 3));
+    assert_eq!((overlap[1].start, overlap[1].end), (5, 9));
+
+    let too_long = build_search_highlight_spans("btc", "bitcoin", c);
+    assert!(too_long.is_empty());
+
+    let mixed = build_search_highlight_spans("Fed cuts CPI rate by 25bps", "cPi", c);
+    assert_eq!(mixed.len(), 1);
+    assert_eq!(
+        &"Fed cuts CPI rate by 25bps"[mixed[0].start..mixed[0].end],
+        "CPI"
+    );
+}
+
+#[test]
 fn geometry_constants_and_row_shape_estimator_match_contract() {
     let theme = Theme::dark();
 

@@ -532,6 +532,165 @@ fn unicode_case_folding_expansion_and_max_keyword_bytes_truncation_do_not_panic(
     assert!(merged.iter().any(|s| s.kind == SpanKind::LinkAndHighlight));
 }
 
+#[test]
+fn selection_data_indexes_by_user_id_and_matches_lower_needle() {
+    let mut hints = ahash::AHashMap::new();
+    hints.insert(202, SmolStr::new_static("GhostHandle"));
+    let s1 = kytrix_model::domains::XSelection {
+        x_user_id: 101,
+        status: kytrix_model::domains::XSelectionStatus::Active,
+        created_at_ms: UnixMillis::ZERO,
+        updated_at_ms: UnixMillis::ZERO,
+        profile: Some(profile(101, "MacroDesk", "Global Macro")),
+    };
+    let s2 = kytrix_model::domains::XSelection {
+        x_user_id: 202,
+        status: kytrix_model::domains::XSelectionStatus::Paused,
+        created_at_ms: UnixMillis::ZERO,
+        updated_at_ms: UnixMillis::ZERO,
+        profile: None,
+    };
+    let data = SelectionData::from_vec(vec![s1.clone(), s2.clone()]);
+    assert!(data.contains_user_id(101));
+    assert!(data.contains_user_id(202));
+    assert!(!data.contains_user_id(999));
+    assert_eq!(
+        data.status_for_user(101),
+        Some(kytrix_model::domains::XSelectionStatus::Active)
+    );
+    assert_eq!(
+        data.status_for_user(202),
+        Some(kytrix_model::domains::XSelectionStatus::Paused)
+    );
+    assert_eq!(
+        data.get_by_user_id(101)
+            .and_then(|s| s.profile.as_ref())
+            .map(|p| p.username.as_str()),
+        Some("MacroDesk")
+    );
+    assert!(selection_matches_lower_needle(&s1, &hints, "101"));
+    assert!(selection_matches_lower_needle(&s1, &hints, "macrodesk"));
+    assert!(selection_matches_lower_needle(&s1, &hints, "global"));
+    assert!(!selection_matches_lower_needle(&s1, &hints, "crypto"));
+    assert!(selection_matches_lower_needle(&s2, &hints, "ghosthandle"));
+}
+
+#[test]
+fn compiled_filter_set_search_query_matches_pre_lowercased_link_urls() {
+    let mut engine = XFeedEngine::new();
+    let mut post_content = content(1, 10_000, 10, "Read full report");
+    post_content.text_segments.push(XTextSegment {
+        text: SmolStr::new_static(" report"),
+        url: Some(SmolStr::new_static(
+            "https://Research.Example.COM/FOMC-Report",
+        )),
+    });
+    let mut filter = CompiledFilter::from_config(&XFeedConfig::default(), "");
+    engine.accept_batch(
+        XPostsBatch {
+            posts: vec![XPost {
+                content: post_content,
+                reference: None,
+            }],
+            profiles: vec![profile(10, "alice", "Alice")],
+        },
+        &filter,
+        false,
+        false,
+    );
+    filter.set_search_query("FOMC-REPORT");
+    engine.rebuild_visible(&filter);
+    assert_eq!(engine.visible_len(), 1);
+
+    filter.set_search_query("nonexistent-url-token");
+    engine.rebuild_visible(&filter);
+    assert_eq!(engine.visible_len(), 0);
+}
+
+#[test]
+fn row_height_table_lazy_visible_measurement_and_live_batch_coalescing() {
+    let mut engine = XFeedEngine::new();
+    let filter = CompiledFilter::from_config(&XFeedConfig::default(), "");
+    let events = vec![
+        XFeedEvent::Post {
+            post: XPost {
+                content: content(
+                    1,
+                    1_750_000_001_000,
+                    10,
+                    "Long wrapped text across multiple lines to trigger exact vs estimated delta on narrow viewports",
+                ),
+                reference: None,
+            },
+            profiles: vec![
+                profile(10, "alice", "Alice"),
+                profile(999, "orphan", "Orphan"),
+            ],
+        },
+        XFeedEvent::Post {
+            post: XPost {
+                content: content(2, 1_750_000_002_000, 11, "Second live post"),
+                reference: None,
+            },
+            profiles: vec![profile(11, "bob", "Bob")],
+        },
+    ];
+    let outcome = engine.accept_live_events(events, &filter, false);
+    assert_eq!(outcome.inserted_ids.len(), 2);
+    assert!(engine.author_ref(10).is_some());
+    assert!(engine.author_ref(11).is_some());
+    assert!(engine.author_ref(999).is_none());
+
+    let mut shaper = TextShaper::new();
+    let theme = Theme::dark();
+    let translations = TranslationCache::default();
+    engine.height_table.rebuild_heights(
+        &engine.visible_rows,
+        &engine.posts_by_id,
+        320.0,
+        FeedLayoutMode::Card,
+        MediaDisplayMode::Show,
+        &translations,
+        &mut shaper,
+        &theme,
+    );
+    let ver_before = engine.height_table.version();
+    let (_delta, changed) = engine.height_table.measure_visible_range(
+        VisibleMeasureArgs {
+            rows: &engine.visible_rows,
+            posts: &engine.posts_by_id,
+            range: 0..2,
+            first_visible_row_idx: 0,
+            width: 320.0,
+            layout_mode: FeedLayoutMode::Card,
+            media_display: MediaDisplayMode::Show,
+            translations: &translations,
+            theme: &theme,
+        },
+        &mut shaper,
+    );
+    if changed {
+        assert!(engine.height_table.version() > ver_before);
+    }
+    let (_, changed_again) = engine.height_table.measure_visible_range(
+        VisibleMeasureArgs {
+            rows: &engine.visible_rows,
+            posts: &engine.posts_by_id,
+            range: 0..2,
+            first_visible_row_idx: 0,
+            width: 320.0,
+            layout_mode: FeedLayoutMode::Card,
+            media_display: MediaDisplayMode::Show,
+            translations: &translations,
+            theme: &theme,
+        },
+        &mut shaper,
+    );
+    assert!(!changed_again);
+    assert_eq!(RowHeightTable::width_px(320.4), 320);
+    assert_eq!(RowHeightTable::width_px(320.6), 321);
+}
+
 proptest! {
     #[test]
     fn prop_merge_links_and_highlights_never_splits_utf8_or_overlaps(

@@ -91,12 +91,14 @@ impl DedupCluster {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CachedEstShape {
-    feed_w_bits: u32,
+    width_px: u16,
     badge_w_bits: u32,
     title_fs_bits: u32,
     title_lh_bits: u32,
     body_fs_bits: u32,
     body_lh_bits: u32,
+    tr_rev: u64,
+    locale_hash: u64,
     metrics: ExactRowMetrics,
 }
 
@@ -104,19 +106,23 @@ impl CachedEstShape {
     #[inline(always)]
     const fn matches(
         self,
-        feed_w_bits: u32,
+        width_px: u16,
         badge_w_bits: u32,
         title_fs_bits: u32,
         title_lh_bits: u32,
         body_fs_bits: u32,
         body_lh_bits: u32,
+        tr_rev: u64,
+        locale_hash: u64,
     ) -> bool {
-        self.feed_w_bits == feed_w_bits
+        self.width_px == width_px
             && self.badge_w_bits == badge_w_bits
             && self.title_fs_bits == title_fs_bits
             && self.title_lh_bits == title_lh_bits
             && self.body_fs_bits == body_fs_bits
             && self.body_lh_bits == body_lh_bits
+            && self.tr_rev == tr_rev
+            && self.locale_hash == locale_hash
     }
 }
 
@@ -231,8 +237,9 @@ fn compare_items_newest_first(a: &IndexedNewsItem, b: &IndexedNewsItem) -> Order
 }
 
 pub struct NewsEngine {
-    pub items: Vec<IndexedNewsItem>,
-    pub id_index: AHashMap<SmolStr, usize>,
+    pub items: VecDeque<IndexedNewsItem>,
+    pub id_index: AHashMap<SmolStr, i64>,
+    head_offset: i64,
     pub unseen_above_count: usize,
     clusters: AHashMap<u64, DedupCluster>,
     recent_cluster_ids: VecDeque<u64>,
@@ -244,11 +251,14 @@ pub struct NewsEngine {
     pub row_shapes: Vec<RowShapeKey>,
     pub day_headers: Vec<(usize, LocalDate)>,
     pub exact_heights: AHashMap<ExactHeightKey, ExactRowMetrics>,
+    cached_exact_widths: AHashSet<u16>,
     pub total_height: f32,
     pub matched_count: usize,
     next_seq: u64,
     scratch_matches: Vec<bool>,
     scratch_visible: Vec<usize>,
+    scratch_matched_cluster_heads: AHashSet<u64>,
+    scratch_emitted_clusters: AHashSet<u64>,
 }
 
 impl Default for NewsEngine {
@@ -260,8 +270,9 @@ impl Default for NewsEngine {
 impl NewsEngine {
     pub fn new() -> Self {
         Self {
-            items: Vec::new(),
+            items: VecDeque::new(),
             id_index: AHashMap::new(),
+            head_offset: 0,
             unseen_above_count: 0,
             clusters: AHashMap::new(),
             recent_cluster_ids: VecDeque::new(),
@@ -273,17 +284,21 @@ impl NewsEngine {
             row_shapes: Vec::new(),
             day_headers: Vec::new(),
             exact_heights: AHashMap::new(),
+            cached_exact_widths: AHashSet::new(),
             total_height: 0.0,
             matched_count: 0,
             next_seq: 0,
             scratch_matches: Vec::new(),
             scratch_visible: Vec::new(),
+            scratch_matched_cluster_heads: AHashSet::new(),
+            scratch_emitted_clusters: AHashSet::new(),
         }
     }
 
     pub fn clear(&mut self) {
         self.items.clear();
         self.id_index.clear();
+        self.head_offset = 0;
         self.unseen_above_count = 0;
         self.clusters.clear();
         self.recent_cluster_ids.clear();
@@ -295,17 +310,24 @@ impl NewsEngine {
         self.row_shapes.clear();
         self.day_headers.clear();
         self.exact_heights.clear();
+        self.cached_exact_widths.clear();
         self.total_height = 0.0;
         self.matched_count = 0;
         self.next_seq = 0;
         self.scratch_matches.clear();
         self.scratch_visible.clear();
+        self.scratch_matched_cluster_heads.clear();
+        self.scratch_emitted_clusters.clear();
+    }
+
+    #[inline(always)]
+    pub fn index_of(&self, wire_id: &str) -> Option<usize> {
+        let &slot = self.id_index.get(wire_id)?;
+        usize::try_from(slot - self.head_offset).ok()
     }
 
     pub fn get_by_id(&self, wire_id: &str) -> Option<&IndexedNewsItem> {
-        self.id_index
-            .get(wire_id)
-            .and_then(|&idx| self.items.get(idx))
+        self.index_of(wire_id).and_then(|idx| self.items.get(idx))
     }
 
     pub fn clear_unseen_above(&mut self) {
@@ -358,15 +380,46 @@ impl NewsEngine {
     ) -> IngestOutcome {
         self.clear();
 
-        raw_items.sort_by(|a, b| {
+        raw_items.sort_unstable_by(|a, b| {
             b.published_at_ms
                 .cmp(&a.published_at_ms)
                 .then_with(|| b.id.cmp(&a.id))
         });
-        raw_items.truncate(MAX_SESSION_ITEMS);
-        raw_items.reverse();
 
-        self.insert_raw_batch(raw_items, zone)
+        let mut deduped: Vec<NewsItem> = Vec::with_capacity(raw_items.len().min(MAX_SESSION_ITEMS));
+        let mut seen: AHashSet<SmolStr> =
+            AHashSet::with_capacity(raw_items.len().min(MAX_SESSION_ITEMS));
+        for raw in raw_items {
+            if raw.id.is_empty() || !seen.insert(raw.id.clone()) {
+                continue;
+            }
+            deduped.push(raw);
+            if deduped.len() >= MAX_SESSION_ITEMS {
+                break;
+            }
+        }
+
+        let count = deduped.len();
+        self.items.reserve(count);
+        self.id_index.reserve(count);
+        let mut inserted_wire_ids = Vec::with_capacity(count);
+
+        for raw in deduped.into_iter().rev() {
+            self.next_seq = self.next_seq.wrapping_add(1).max(1);
+            let mut indexed = IndexedNewsItem::index_item(raw, self.next_seq, zone);
+            indexed.cluster_id = self.assign_to_cluster(&indexed);
+            let wire_id = indexed.wire_id.clone();
+            self.items.push_front(indexed);
+            self.head_offset -= 1;
+            self.id_index.insert(wire_id.clone(), self.head_offset);
+            inserted_wire_ids.push(wire_id);
+        }
+
+        IngestOutcome {
+            inserted_wire_ids,
+            evicted_wire_ids: Vec::new(),
+            total_items: self.items.len(),
+        }
     }
 
     pub fn ingest_live(&mut self, raw_items: Vec<NewsItem>, zone: UtcOffset) -> IngestOutcome {
@@ -377,7 +430,7 @@ impl NewsEngine {
         if !(metrics.total_h.is_finite() && metrics.total_h > 0.0) {
             return;
         }
-        if let Some(&idx) = self.id_index.get(key.wire_id.as_str())
+        if let Some(idx) = self.index_of(key.wire_id.as_str())
             && let Some(item) = self.items.get_mut(idx)
         {
             item.cached_exact = Some((key.width_px, key.tr_rev, key.locale_hash, metrics));
@@ -388,9 +441,19 @@ impl NewsEngine {
             self.exact_heights
                 .retain(|k, _| self.id_index.contains_key(k.wire_id.as_str()));
             if self.exact_heights.len() >= MAX_EXACT_HEIGHT_CACHE {
-                self.exact_heights.clear();
+                let keep_w = key.width_px;
+                self.exact_heights.retain(|k, _| k.width_px == keep_w);
+                self.cached_exact_widths.clear();
+                if !self.exact_heights.is_empty() {
+                    self.cached_exact_widths.insert(keep_w);
+                }
+                if self.exact_heights.len() >= MAX_EXACT_HEIGHT_CACHE {
+                    self.exact_heights.clear();
+                    self.cached_exact_widths.clear();
+                }
             }
         }
+        self.cached_exact_widths.insert(key.width_px);
         self.exact_heights.insert(key, metrics);
     }
 
@@ -408,7 +471,7 @@ impl NewsEngine {
         {
             return Some(metrics);
         }
-        if !self.exact_heights.is_empty() {
+        if self.cached_exact_widths.contains(&width_px) {
             let key = ExactHeightKey {
                 wire_id: item.wire_id.clone(),
                 width_px,
@@ -437,6 +500,7 @@ impl NewsEngine {
 
     pub fn clear_exact_heights(&mut self) {
         self.exact_heights.clear();
+        self.cached_exact_widths.clear();
         for item in &mut self.items {
             item.cached_exact = None;
             item.cached_est = None;
@@ -481,7 +545,7 @@ impl NewsEngine {
             locale,
         };
 
-        let mut matched_cluster_heads: AHashSet<u64> = AHashSet::new();
+        self.scratch_matched_cluster_heads.clear();
         self.scratch_matches.reserve(self.items.len());
 
         for item in &self.items {
@@ -493,12 +557,12 @@ impl NewsEngine {
                 && cluster.members.len() > 1
                 && cluster.head_wire_id == item.wire_id
             {
-                matched_cluster_heads.insert(item.cluster_id);
+                self.scratch_matched_cluster_heads.insert(item.cluster_id);
             }
             self.scratch_matches.push(matches);
         }
 
-        let mut emitted_clusters: AHashSet<u64> = AHashSet::new();
+        self.scratch_emitted_clusters.clear();
         self.scratch_visible.reserve(self.items.len());
         for (idx, item) in self.items.iter().enumerate() {
             if !self.scratch_matches[idx] {
@@ -509,12 +573,14 @@ impl NewsEngine {
                 && let Some(cluster) = self.clusters.get(&item.cluster_id)
                 && cluster.members.len() > 1
             {
-                if matched_cluster_heads.contains(&item.cluster_id)
+                if self
+                    .scratch_matched_cluster_heads
+                    .contains(&item.cluster_id)
                     && cluster.head_wire_id != item.wire_id
                 {
                     continue;
                 }
-                if !emitted_clusters.insert(item.cluster_id) {
+                if !self.scratch_emitted_clusters.insert(item.cluster_id) {
                     continue;
                 }
             }
@@ -529,13 +595,12 @@ impl NewsEngine {
         let body_ts = theme.text_style(TextRole::Body, theme.palette.text_primary);
         let (title_fs, title_lh) = (title_ts.font_size.0, title_ts.line_height);
         let (body_fs, body_lh) = (body_ts.font_size.0, body_ts.line_height);
-        let feed_w_bits = feed_w.to_bits();
         let badge_w_bits = badge_width_px.to_bits();
         let title_fs_bits = title_fs.to_bits();
         let title_lh_bits = title_lh.to_bits();
         let body_fs_bits = body_fs.to_bits();
         let body_lh_bits = body_lh.to_bits();
-        let has_exact_map = !self.exact_heights.is_empty();
+        let has_exact_for_width = self.cached_exact_widths.contains(&width_px);
 
         let mut cursor_y = 0.0_f32;
         let mut i = 0usize;
@@ -579,7 +644,7 @@ impl NewsEngine {
                             && lh == loc_hash
                         {
                             cached
-                        } else if has_exact_map
+                        } else if has_exact_for_width
                             && let Some(&cached) = self.exact_heights.get(&ExactHeightKey {
                                 wire_id: item.wire_id.clone(),
                                 width_px,
@@ -589,48 +654,47 @@ impl NewsEngine {
                         {
                             item.cached_exact = Some((width_px, tr_rev, loc_hash, cached));
                             cached
-                        } else if let Some(tr) = tr_opt {
-                            estimate_row_shape_with_metrics(
-                                NewsViewMode::Feed,
-                                feed_w,
-                                badge_width_px,
-                                tr.title.as_deref().or(item.raw.title.as_deref()),
-                                tr.content.as_str(),
-                                title_fs,
-                                title_lh,
-                                body_fs,
-                                body_lh,
-                            )
                         } else if let Some(est) = item.cached_est
                             && est.matches(
-                                feed_w_bits,
+                                width_px,
                                 badge_w_bits,
                                 title_fs_bits,
                                 title_lh_bits,
                                 body_fs_bits,
                                 body_lh_bits,
+                                tr_rev,
+                                loc_hash,
                             )
                         {
                             est.metrics
                         } else {
+                            let (title_slice, content_slice) = match tr_opt {
+                                Some(tr) => (
+                                    tr.title.as_deref().or(item.raw.title.as_deref()),
+                                    tr.content.as_str(),
+                                ),
+                                None => (item.raw.title.as_deref(), item.raw.content.as_str()),
+                            };
                             let computed = estimate_row_shape_with_metrics(
                                 NewsViewMode::Feed,
                                 feed_w,
                                 badge_width_px,
-                                item.raw.title.as_deref(),
-                                item.raw.content.as_str(),
+                                title_slice,
+                                content_slice,
                                 title_fs,
                                 title_lh,
                                 body_fs,
                                 body_lh,
                             );
                             item.cached_est = Some(CachedEstShape {
-                                feed_w_bits,
+                                width_px,
                                 badge_w_bits,
                                 title_fs_bits,
                                 title_lh_bits,
                                 body_fs_bits,
                                 body_lh_bits,
+                                tr_rev,
+                                locale_hash: loc_hash,
                                 metrics: computed,
                             });
                             computed
@@ -655,6 +719,119 @@ impl NewsEngine {
                 .position(|row| matches!(row, DisplayRow::Item { wire_id } if wire_id == anchor_id))
                 .map(|row_idx| self.row_offsets[row_idx] - prev_offset_y)
         })
+    }
+
+    pub fn update_rows_for_translations(
+        &mut self,
+        wire_ids: &[SmolStr],
+        feed_w: f32,
+        badge_width_px: f32,
+        translations: &NewsTranslationController,
+        theme: &Theme,
+        locale: Locale,
+        first_visible_row_idx: usize,
+    ) -> f32 {
+        if wire_ids.is_empty() || self.rows.is_empty() {
+            return 0.0;
+        }
+        let width_px = quantize_width_px(feed_w);
+        let loc_hash = locale_hash(locale);
+        let title_ts = theme.text_style(TextRole::PanelTitle, theme.palette.text_primary);
+        let body_ts = theme.text_style(TextRole::Body, theme.palette.text_primary);
+        let (title_fs, title_lh) = (title_ts.font_size.0, title_ts.line_height);
+        let (body_fs, body_lh) = (body_ts.font_size.0, body_ts.line_height);
+        let badge_w_bits = badge_width_px.to_bits();
+        let title_fs_bits = title_fs.to_bits();
+        let title_lh_bits = title_lh.to_bits();
+        let body_fs_bits = body_fs.to_bits();
+        let body_lh_bits = body_lh.to_bits();
+        let has_exact_for_width = self.cached_exact_widths.contains(&width_px);
+
+        let mut updates: Vec<(usize, ExactRowMetrics)> = Vec::with_capacity(wire_ids.len());
+        for (row_idx, row) in self.rows.iter().enumerate() {
+            let DisplayRow::Item { wire_id } = row else {
+                continue;
+            };
+            if !wire_ids.iter().any(|w| w == wire_id) {
+                continue;
+            }
+            let Some(item_idx) = self.index_of(wire_id.as_str()) else {
+                continue;
+            };
+            let Some(item) = self.items.get_mut(item_idx) else {
+                continue;
+            };
+            let tr_opt = if !translations.is_showing_original(item.wire_id.as_str()) {
+                translations.peek_translated(item.wire_id.as_str(), locale)
+            } else {
+                None
+            };
+            let tr_rev = u64::from(tr_opt.is_some());
+            let metrics = if let Some((w, rev, lh, cached)) = item.cached_exact
+                && w == width_px
+                && rev == tr_rev
+                && lh == loc_hash
+            {
+                cached
+            } else if has_exact_for_width
+                && let Some(&cached) = self.exact_heights.get(&ExactHeightKey {
+                    wire_id: item.wire_id.clone(),
+                    width_px,
+                    tr_rev,
+                    locale_hash: loc_hash,
+                })
+            {
+                item.cached_exact = Some((width_px, tr_rev, loc_hash, cached));
+                cached
+            } else if let Some(est) = item.cached_est
+                && est.matches(
+                    width_px,
+                    badge_w_bits,
+                    title_fs_bits,
+                    title_lh_bits,
+                    body_fs_bits,
+                    body_lh_bits,
+                    tr_rev,
+                    loc_hash,
+                )
+            {
+                est.metrics
+            } else {
+                let (title_slice, content_slice) = match tr_opt {
+                    Some(tr) => (
+                        tr.title.as_deref().or(item.raw.title.as_deref()),
+                        tr.content.as_str(),
+                    ),
+                    None => (item.raw.title.as_deref(), item.raw.content.as_str()),
+                };
+                let computed = estimate_row_shape_with_metrics(
+                    NewsViewMode::Feed,
+                    feed_w,
+                    badge_width_px,
+                    title_slice,
+                    content_slice,
+                    title_fs,
+                    title_lh,
+                    body_fs,
+                    body_lh,
+                );
+                item.cached_est = Some(CachedEstShape {
+                    width_px,
+                    badge_w_bits,
+                    title_fs_bits,
+                    title_lh_bits,
+                    body_fs_bits,
+                    body_lh_bits,
+                    tr_rev,
+                    locale_hash: loc_hash,
+                    metrics: computed,
+                });
+                computed
+            };
+            updates.push((row_idx, metrics));
+        }
+
+        self.reconcile_visible_heights(&updates, first_visible_row_idx)
     }
 
     pub fn reconcile_visible_heights(
@@ -851,7 +1028,7 @@ impl NewsEngine {
 
     fn insert_raw_batch(&mut self, mut raw_items: Vec<NewsItem>, zone: UtcOffset) -> IngestOutcome {
         let oldest_ts = (self.items.len() >= MAX_SESSION_ITEMS)
-            .then(|| self.items.last().map(|oldest| oldest.raw.published_at_ms))
+            .then(|| self.items.back().map(|oldest| oldest.raw.published_at_ms))
             .flatten();
 
         if raw_items.len() == 1 {
@@ -873,22 +1050,20 @@ impl NewsEngine {
 
             let is_newest_front = self
                 .items
-                .first()
+                .front()
                 .is_none_or(|head| compare_items_newest_first(&indexed, head).is_lt());
             if is_newest_front {
                 let mut evicted_wire_ids = Vec::new();
                 if self.items.len() >= MAX_SESSION_ITEMS
-                    && let Some(evicted) = self.items.pop()
+                    && let Some(evicted) = self.items.pop_back()
                 {
                     self.retire_from_cluster(&evicted.wire_id);
                     self.id_index.remove(evicted.wire_id.as_str());
                     evicted_wire_ids.push(evicted.wire_id);
                 }
-                self.items.insert(0, indexed);
-                for idx in self.id_index.values_mut() {
-                    *idx += 1;
-                }
-                self.id_index.insert(wire_id.clone(), 0);
+                self.items.push_front(indexed);
+                self.head_offset -= 1;
+                self.id_index.insert(wire_id.clone(), self.head_offset);
                 return IngestOutcome {
                     inserted_wire_ids: vec![wire_id],
                     evicted_wire_ids,
@@ -898,10 +1073,12 @@ impl NewsEngine {
 
             let mut inserted_wire_ids = vec![wire_id];
             let mut evicted_wire_ids = Vec::new();
-            self.items.push(indexed);
-            self.items.sort_by(compare_items_newest_first);
+            self.items.push_back(indexed);
+            self.items
+                .make_contiguous()
+                .sort_by(compare_items_newest_first);
             while self.items.len() > MAX_SESSION_ITEMS {
-                if let Some(evicted) = self.items.pop() {
+                if let Some(evicted) = self.items.pop_back() {
                     self.retire_from_cluster(&evicted.wire_id);
                     evicted_wire_ids.push(evicted.wire_id);
                 }
@@ -920,6 +1097,9 @@ impl NewsEngine {
         let mut inserted_wire_ids = Vec::new();
         let mut evicted_wire_ids = Vec::new();
         let mut seen_in_batch: AHashSet<SmolStr> = AHashSet::with_capacity(raw_items.len());
+        let mut filtered: Vec<NewsItem> = Vec::with_capacity(raw_items.len());
+        let current_front_ts = self.items.front().map(|head| head.raw.published_at_ms);
+        let mut all_strictly_newer = true;
 
         for raw in raw_items {
             if raw.id.is_empty()
@@ -931,17 +1111,60 @@ impl NewsEngine {
             if oldest_ts.is_some_and(|oldest| raw.published_at_ms < oldest) {
                 continue;
             }
+            if current_front_ts.is_some_and(|front| raw.published_at_ms < front) {
+                all_strictly_newer = false;
+            }
+            filtered.push(raw);
+        }
+
+        if filtered.is_empty() {
+            return IngestOutcome {
+                inserted_wire_ids,
+                evicted_wire_ids,
+                total_items: self.items.len(),
+            };
+        }
+
+        if all_strictly_newer && filtered.len() <= 64 {
+            filtered.sort_by_key(|a| a.published_at_ms);
+            for raw in filtered {
+                self.next_seq = self.next_seq.wrapping_add(1).max(1);
+                let mut indexed = IndexedNewsItem::index_item(raw, self.next_seq, zone);
+                indexed.cluster_id = self.assign_to_cluster(&indexed);
+                let wire_id = indexed.wire_id.clone();
+                if self.items.len() >= MAX_SESSION_ITEMS
+                    && let Some(evicted) = self.items.pop_back()
+                {
+                    self.retire_from_cluster(&evicted.wire_id);
+                    self.id_index.remove(evicted.wire_id.as_str());
+                    evicted_wire_ids.push(evicted.wire_id);
+                }
+                self.items.push_front(indexed);
+                self.head_offset -= 1;
+                self.id_index.insert(wire_id.clone(), self.head_offset);
+                inserted_wire_ids.push(wire_id);
+            }
+            return IngestOutcome {
+                inserted_wire_ids,
+                evicted_wire_ids,
+                total_items: self.items.len(),
+            };
+        }
+
+        for raw in filtered {
             self.next_seq = self.next_seq.wrapping_add(1).max(1);
             let mut indexed = IndexedNewsItem::index_item(raw, self.next_seq, zone);
             indexed.cluster_id = self.assign_to_cluster(&indexed);
             inserted_wire_ids.push(indexed.wire_id.clone());
-            self.items.push(indexed);
+            self.items.push_back(indexed);
         }
 
         if !inserted_wire_ids.is_empty() {
-            self.items.sort_by(compare_items_newest_first);
+            self.items
+                .make_contiguous()
+                .sort_by(compare_items_newest_first);
             while self.items.len() > MAX_SESSION_ITEMS {
-                if let Some(evicted) = self.items.pop() {
+                if let Some(evicted) = self.items.pop_back() {
                     self.retire_from_cluster(&evicted.wire_id);
                     evicted_wire_ids.push(evicted.wire_id);
                 }
@@ -963,12 +1186,13 @@ impl NewsEngine {
 
     fn rebuild_id_index(&mut self) {
         self.id_index.clear();
+        self.head_offset = 0;
         let cap = self.id_index.capacity();
         if cap < self.items.len() {
             self.id_index.reserve(self.items.len() - cap);
         }
         for (idx, item) in self.items.iter().enumerate() {
-            self.id_index.insert(item.wire_id.clone(), idx);
+            self.id_index.insert(item.wire_id.clone(), idx as i64);
         }
     }
 
@@ -1001,10 +1225,14 @@ impl NewsEngine {
             self.clusters.remove(&cid);
         } else if let Some(head_id) = new_head_id {
             let head_fp = self
-                .items
-                .iter()
-                .find(|it| it.wire_id == head_id)
-                .map(|it| it.fingerprint);
+                .get_by_id(head_id.as_str())
+                .map(|it| it.fingerprint)
+                .or_else(|| {
+                    self.items
+                        .iter()
+                        .find(|it| it.wire_id == head_id)
+                        .map(|it| it.fingerprint)
+                });
             if let Some(fp) = head_fp
                 && let Some(cluster) = self.clusters.get_mut(&cid)
             {
@@ -1033,14 +1261,8 @@ impl FilterMatchCtx<'_> {
                 && self.has_any_tr
                 && self
                     .translations
-                    .peek_translated(item.wire_id.as_str(), self.locale)
-                    .is_some_and(|tr| {
-                        fold_lowercase(tr.content.as_str()).contains(self.search_lower)
-                            || tr
-                                .title
-                                .as_deref()
-                                .is_some_and(|t| fold_lowercase(t).contains(self.search_lower))
-                    });
+                    .peek_search_haystack(item.wire_id.as_str(), self.locale)
+                    .is_some_and(|hay| hay.contains(self.search_lower));
             if !in_orig && !in_tr {
                 return false;
             }

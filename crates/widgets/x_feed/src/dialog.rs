@@ -7,7 +7,7 @@ use std::{
 
 use ahash::AHashMap;
 use bytes::Bytes;
-use i18n::t;
+use i18n::{locale::Locale, t};
 use kytrix_model::domains::XUserProfile;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
@@ -27,7 +27,7 @@ use ui::{
     },
     interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{context::UiContext, icon::IconName, surface::Separator},
-    math::{LogicalEdges, px},
+    math::{LogicalEdges, clamp_f32, px},
     resources::{DecodedImage, ImageContent, ImageFit, ResourceId},
     style::VisualStyle,
     text::shaper::{TextOverflow, TextWrap},
@@ -39,7 +39,8 @@ use widget::services::LanguageState;
 use crate::{
     engine::{
         DialogError, DialogNotice, DialogPage, SelectionData, format_followers_following,
-        selection_matches_filter, selection_status_label, selection_username, valid_search_query,
+        format_followers_following_counts, selection_matches_lower_needle, selection_status_label,
+        selection_username, valid_search_query,
     },
     media::{MediaCache, MediaEntry},
     service::EntitlementSnapshot,
@@ -88,16 +89,14 @@ enum DialogRowModel {
         username: SmolStr,
         avatar_url: Option<SmolStr>,
         verified: bool,
-        status_label: SmolStr,
-        status_tone: BadgeTone,
+        status: kytrix_model::domains::XSelectionStatus,
         description: SmolStr,
-        stats: SmolStr,
+        stats_counts: Option<(u64, u64)>,
     },
     SearchResult {
         item: XUserProfile,
         already_monitored: bool,
         quota_full: bool,
-        stats: SmolStr,
     },
 }
 
@@ -118,6 +117,7 @@ struct DialogRowSlotDom {
     del_btn_slot: NodeId,
     del_btn: ButtonHandle,
     bound_key: Option<(u64, bool)>,
+    bound_sig: Option<(u64, bool, u64, bool, Locale)>,
     avatar_url: Option<SmolStr>,
     avatar_rid: Option<ResourceId>,
 }
@@ -301,6 +301,7 @@ impl DialogRowSlotDom {
             del_btn_slot,
             del_btn,
             bound_key: None,
+            bound_sig: None,
             avatar_url: None,
             avatar_rid: None,
         }
@@ -309,6 +310,7 @@ impl DialogRowSlotDom {
     fn hide(&mut self, window: &mut Window) {
         if self.bound_key.is_some() {
             self.bound_key = None;
+            self.bound_sig = None;
             let _ = window.set_layout_style(self.root, ls().display_none());
         }
     }
@@ -318,11 +320,23 @@ impl DialogRowSlotDom {
         window: &mut Window,
         model: &DialogRowModel,
         media_cache: &MediaCache,
-        mutating: bool,
+        bind_state: (u64, bool),
         lang: &LanguageState,
         theme: &Theme,
     ) {
+        let (models_rev, mutating) = bind_state;
+        let locale = lang.current();
         let rad = theme.radius;
+        let (uid, is_search) = match model {
+            DialogRowModel::Monitored { x_user_id, .. } => (*x_user_id, false),
+            DialogRowModel::SearchResult { item, .. } => (item.x_user_id, true),
+        };
+        let next_sig = (uid, is_search, models_rev, mutating, locale);
+        if self.bound_sig == Some(next_sig) {
+            return;
+        }
+        self.bound_sig = Some(next_sig);
+
         let _ = window.set_layout_style(
             self.root,
             ls().column()
@@ -337,10 +351,9 @@ impl DialogRowSlotDom {
                 username,
                 avatar_url,
                 verified,
-                status_label,
-                status_tone,
+                status,
                 description,
-                stats,
+                stats_counts,
             } => {
                 self.bound_key = Some((*x_user_id, false));
                 let title = if display_name.is_empty() {
@@ -374,8 +387,14 @@ impl DialogRowSlotDom {
                 );
                 let _ = window.set_layout_style(self.protected_slot, ls().display_none());
                 let _ = window.set_layout_style(self.status_badge_slot, ls().flex_shrink(0.0));
+                let status_label = selection_status_label(*status, lang);
+                let status_tone = match status {
+                    kytrix_model::domains::XSelectionStatus::Active => BadgeTone::Success,
+                    kytrix_model::domains::XSelectionStatus::Pending => BadgeTone::Warning,
+                    kytrix_model::domains::XSelectionStatus::Paused => BadgeTone::Neutral,
+                };
                 self.status_badge
-                    .set_content(window, status_label.clone(), *status_tone, theme);
+                    .set_content(window, status_label, status_tone, theme);
 
                 let desc = if description.trim().is_empty() {
                     lang.text("widget.x_feed.bio_empty")
@@ -383,7 +402,12 @@ impl DialogRowSlotDom {
                     description.clone()
                 };
                 let _ = window.set_text(self.desc_node, desc);
-                let _ = window.set_text(self.stats_node, stats.clone());
+                let stats = stats_counts
+                    .map(|(followers, following)| {
+                        format_followers_following_counts(followers, following, lang)
+                    })
+                    .unwrap_or_default();
+                let _ = window.set_text(self.stats_node, stats);
 
                 let _ = window.set_layout_style(self.add_btn_slot, ls().display_none());
                 let _ = window.set_layout_style(self.del_btn_slot, ls().flex_shrink(0.0));
@@ -395,7 +419,6 @@ impl DialogRowSlotDom {
                 item,
                 already_monitored,
                 quota_full,
-                stats,
             } => {
                 self.bound_key = Some((item.x_user_id, true));
                 let title = if item.display_name.is_empty() {
@@ -449,7 +472,8 @@ impl DialogRowSlotDom {
                     item.description.clone()
                 };
                 let _ = window.set_text(self.desc_node, desc);
-                let _ = window.set_text(self.stats_node, stats.clone());
+                let stats = format_followers_following(item, lang);
+                let _ = window.set_text(self.stats_node, stats);
 
                 let _ = window.set_layout_style(self.del_btn_slot, ls().display_none());
                 let _ = window.set_layout_style(self.add_btn_slot, ls().flex_shrink(0.0));
@@ -569,6 +593,14 @@ pub struct ManageAccountsDialog {
     total_rows_len: Rc<Cell<usize>>,
     last_range: Range<usize>,
     last_frac: f32,
+    last_viewport_h: f32,
+    last_selections_rev: u64,
+    last_locale: Locale,
+    last_mutating: bool,
+    models_rev: u64,
+    chrome_dirty: bool,
+    models_dirty: bool,
+    viewport_dirty: bool,
     row_models: Vec<DialogRowModel>,
     row_action_target: Rc<RefCell<Vec<Option<DialogRowModel>>>>,
     actions: Rc<RefCell<Vec<DialogAction>>>,
@@ -756,7 +788,7 @@ impl ManageAccountsDialog {
                 {
                     let total_h = tr_wheel.get() as f32 * DIALOG_ROW_HEIGHT_PX;
                     let max_s = (total_h - ev.current_rect.size.height.0).max(0.0);
-                    let next = (sy_wheel.get() + delta_y).clamp(0.0, max_s);
+                    let next = clamp_f32(sy_wheel.get() + delta_y, 0.0, max_s);
                     act_wheel.borrow_mut().push(DialogAction::ScrollTo(next));
                     return Propagation::Stop;
                 }
@@ -814,8 +846,16 @@ impl ManageAccountsDialog {
             notice: None,
             scroll_y,
             total_rows_len,
-            last_range: 0..0,
-            last_frac: 0.0,
+            last_range: usize::MAX..usize::MAX,
+            last_frac: f32::NAN,
+            last_viewport_h: 0.0,
+            last_selections_rev: u64::MAX,
+            last_locale: lang.current(),
+            last_mutating: false,
+            models_rev: 1,
+            chrome_dirty: true,
+            models_dirty: true,
+            viewport_dirty: true,
             row_models: Vec::new(),
             row_action_target,
             actions,
@@ -867,17 +907,29 @@ impl ManageAccountsDialog {
     }
 
     pub fn set_loading_selections(&mut self, loading: bool) {
-        self.loading_selections = loading;
+        if self.loading_selections != loading {
+            self.loading_selections = loading;
+            self.chrome_dirty = true;
+            if self.row_models.is_empty() {
+                self.viewport_dirty = true;
+            }
+        }
     }
 
     pub fn set_mutating(&mut self, mutating: bool) {
-        self.mutating = mutating;
+        if self.mutating != mutating {
+            self.mutating = mutating;
+            self.viewport_dirty = true;
+        }
     }
 
     pub fn set_error(&mut self, err: Option<DialogError>) {
-        self.error = err;
-        if self.error.is_some() {
-            self.notice = None;
+        if self.error != err || (err.is_some() && self.notice.is_some()) {
+            self.error = err;
+            if self.error.is_some() {
+                self.notice = None;
+            }
+            self.chrome_dirty = true;
         }
     }
 
@@ -886,11 +938,15 @@ impl ManageAccountsDialog {
             Some(DialogNotice::Error(err)) => {
                 self.error = Some(err);
                 self.notice = None;
+                self.chrome_dirty = true;
             }
             other => {
-                self.notice = other;
-                if self.notice.is_some() {
-                    self.error = None;
+                if self.notice != other || (other.is_some() && self.error.is_some()) {
+                    self.notice = other;
+                    if self.notice.is_some() {
+                        self.error = None;
+                    }
+                    self.chrome_dirty = true;
                 }
             }
         }
@@ -903,7 +959,10 @@ impl ManageAccountsDialog {
         self.page = page;
         self.cur_page_cell.set(page);
         self.scroll_y.set(0.0);
-        self.last_range = 0..0;
+        self.last_range = usize::MAX..usize::MAX;
+        self.chrome_dirty = true;
+        self.models_dirty = true;
+        self.viewport_dirty = true;
         let tab_idx = match page {
             DialogPage::Monitored => 0,
             DialogPage::Add => 1,
@@ -917,8 +976,12 @@ impl ManageAccountsDialog {
     }
 
     pub fn set_monitored_filter(&mut self, q: SmolStr) {
-        self.monitored_filter = q;
-        self.scroll_y.set(0.0);
+        if self.monitored_filter != q {
+            self.monitored_filter = q;
+            self.scroll_y.set(0.0);
+            self.models_dirty = true;
+            self.viewport_dirty = true;
+        }
     }
 
     pub fn begin_search(&mut self, query: SmolStr, seq: u64) -> Option<SmolStr> {
@@ -929,6 +992,9 @@ impl ManageAccountsDialog {
         self.seq_cell.set(seq);
         self.add_query = query.clone();
         self.scroll_y.set(0.0);
+        self.chrome_dirty = true;
+        self.models_dirty = true;
+        self.viewport_dirty = true;
         let trimmed = query.trim();
         if trimmed.is_empty() {
             self.searching = false;
@@ -956,6 +1022,9 @@ impl ManageAccountsDialog {
             return;
         }
         self.searching = false;
+        self.chrome_dirty = true;
+        self.models_dirty = true;
+        self.viewport_dirty = true;
         match result {
             Ok(items) => {
                 self.search_results = items;
@@ -969,7 +1038,35 @@ impl ManageAccountsDialog {
     }
 
     pub fn set_scroll_y(&mut self, y: f32) {
-        self.scroll_y.set(y.max(0.0));
+        let next = if y.is_finite() { y.max(0.0) } else { 0.0 };
+        if (next - self.scroll_y.get()).abs() > 0.01 {
+            self.scroll_y.set(next);
+            self.viewport_dirty = true;
+        }
+    }
+
+    pub fn needs_sync(&self, window: &Window, selections_rev: u64, locale: Locale) -> bool {
+        if self.chrome_dirty
+            || self.models_dirty
+            || self.viewport_dirty
+            || self.last_selections_rev != selections_rev
+            || self.last_locale != locale
+            || self.last_mutating != self.mutating
+        {
+            return true;
+        }
+        if let Some(cm) = self.confirm_modal
+            && !window.is_alive(cm.panel())
+        {
+            return true;
+        }
+        let stage_h = window
+            .node_screen_rect(self.list_stage)
+            .size
+            .height
+            .0
+            .max(200.0);
+        (stage_h - self.last_viewport_h).abs() > 0.5
     }
 
     pub fn open_confirm_remove(
@@ -1016,136 +1113,190 @@ impl ManageAccountsDialog {
         &mut self,
         window: &mut Window,
         selections: Option<&SelectionData>,
+        selections_rev: u64,
         hints: &AHashMap<u64, SmolStr>,
         entitlement_and_quota: (Option<&EntitlementSnapshot>, Option<u32>),
         media_cache: &MediaCache,
         lang: &LanguageState,
         theme: &Theme,
     ) {
-        let (entitlements, session_quota) = entitlement_and_quota;
         if let Some(cm) = self.confirm_modal
             && !window.is_alive(cm.panel())
         {
             self.confirm_modal = None;
         }
+        let locale = lang.current();
+        let stage_rect = window.node_screen_rect(self.list_stage);
+        let viewport_h = stage_rect.size.height.0.max(200.0);
+
+        let data_changed = self.last_selections_rev != selections_rev;
+        let locale_changed = self.last_locale != locale;
+        let viewport_resized = (viewport_h - self.last_viewport_h).abs() > 0.5;
+        let mutating_changed = self.last_mutating != self.mutating;
+
+        if data_changed || locale_changed {
+            self.chrome_dirty = true;
+            self.models_dirty = true;
+            self.viewport_dirty = true;
+        }
+        if viewport_resized || mutating_changed {
+            self.viewport_dirty = true;
+        }
+        if !self.chrome_dirty && !self.models_dirty && !self.viewport_dirty {
+            return;
+        }
+
+        let (entitlements, session_quota) = entitlement_and_quota;
         let sel_slice = selections.map(SelectionData::selections).unwrap_or(&[]);
         let (limit, is_entitled) = resolve_quota_and_entitlement(entitlements, session_quota);
         let cur = sel_slice.len();
         let quota_full = limit > 0 && cur >= limit as usize;
 
-        let quota_lbl = t!(
-            lang.translate(),
-            "widget.x_feed.monitored_accounts",
-            current = cur,
-            limit = limit
-        );
-        let q_tone = if !is_entitled || quota_full {
-            BadgeTone::Warning
-        } else {
-            BadgeTone::Neutral
-        };
-        self.quota_badge
-            .set_content(window, quota_lbl, q_tone, theme);
-        let frac = if limit == 0 {
-            0.0
-        } else {
-            (cur as f32 / limit as f32).clamp(0.0, 1.0)
-        };
-        let _ = self.quota_bar.set_value(window, frac);
-        let _ = self
-            .refresh_btn
-            .set_loading(window, self.loading_selections, theme);
-
-        self.sync_banner(window, is_entitled, quota_full, lang, theme);
-
-        let search_locked = !is_entitled;
-        let _ = self.search_input.set_disabled(window, search_locked, theme);
-        let _ = self.search_input.set_loading(window, self.searching, theme);
-
-        self.rebuild_row_models(sel_slice, hints, quota_full, lang);
-        let n_rows = self.row_models.len();
-        self.total_rows_len.set(n_rows);
-
-        let stage_rect = window.node_screen_rect(self.list_stage);
-        let viewport_h = stage_rect.size.height.0.max(200.0);
-        let total_h = n_rows as f32 * DIALOG_ROW_HEIGHT_PX;
-        let max_scroll = (total_h - viewport_h).max(0.0);
-        let scroll_y = self.scroll_y.get().clamp(0.0, max_scroll);
-        self.scroll_y.set(scroll_y);
-
-        let first = (scroll_y / DIALOG_ROW_HEIGHT_PX).floor() as usize;
-        let vis_count = ((viewport_h / DIALOG_ROW_HEIGHT_PX).ceil() as usize + 2)
-            .min(DIALOG_POOL_CAPACITY)
-            .min(n_rows.saturating_sub(first));
-        let range: Range<usize> = first..(first + vis_count);
-        let frac_y = (scroll_y - (first as f32 * DIALOG_ROW_HEIGHT_PX)).max(0.0);
-
-        self.last_range = range.clone();
-        self.last_frac = frac_y;
-
-        {
-            let mut tgt = self.row_action_target.borrow_mut();
-            for item in tgt.iter_mut() {
-                *item = None;
-            }
-            for (slot_idx, row_idx) in range.enumerate() {
-                let model = &self.row_models[row_idx];
-                tgt[slot_idx] = Some(model.clone());
-                self.slots[slot_idx].bind(window, model, media_cache, self.mutating, lang, theme);
-            }
-        }
-        for idx in vis_count..self.slots.len() {
-            self.slots[idx].hide(window);
-        }
-
-        window.set_motion_scalar(self.rows_layer, PropertyKind::TranslateY, -frac_y);
-        self.scrollbar.sync(window, viewport_h, total_h, scroll_y);
-
-        if n_rows == 0 {
-            let empty_txt = match self.page {
-                DialogPage::Monitored => {
-                    if self.loading_selections {
-                        lang.text("widget.x_feed.loading_accounts")
-                    } else if !self.monitored_filter.trim().is_empty() {
-                        lang.text("common.no_matches")
-                    } else {
-                        lang.text("widget.x_feed.empty_accounts")
-                    }
-                }
-                DialogPage::Add => {
-                    if self.searching {
-                        lang.text("widget.x_feed.searching_users")
-                    } else if !self.add_query.trim().is_empty() {
-                        lang.text("widget.x_feed.no_search_results")
-                    } else {
-                        SmolStr::new_static("")
-                    }
-                }
-            };
-            if empty_txt.is_empty() {
-                let _ = window.set_layout_style(self.empty_label, ls().display_none());
+        if self.chrome_dirty {
+            let quota_lbl = t!(
+                lang.translate(),
+                "widget.x_feed.monitored_accounts",
+                current = cur,
+                limit = limit
+            );
+            let q_tone = if !is_entitled || quota_full {
+                BadgeTone::Warning
             } else {
-                let _ = window.set_layout_style(
-                    self.empty_label,
-                    ls().absolute()
-                        .inset_all(px(0.0))
-                        .padding(LogicalEdges::all(theme.spacing.lg)),
-                );
-                let _ = window.set_text(self.empty_label, empty_txt);
-            }
-        } else {
-            let _ = window.set_layout_style(self.empty_label, ls().display_none());
+                BadgeTone::Neutral
+            };
+            self.quota_badge
+                .set_content(window, quota_lbl, q_tone, theme);
+            let frac = if limit == 0 {
+                0.0
+            } else {
+                clamp_f32(cur as f32 / limit as f32, 0.0, 1.0)
+            };
+            let _ = self.quota_bar.set_value(window, frac);
+            let _ = self
+                .refresh_btn
+                .set_loading(window, self.loading_selections, theme);
+
+            self.sync_banner(window, is_entitled, quota_full, lang, theme);
+
+            let search_locked = !is_entitled;
+            let _ = self.search_input.set_disabled(window, search_locked, theme);
+            let _ = self.search_input.set_loading(window, self.searching, theme);
+            self.chrome_dirty = false;
         }
+
+        let rebuilt_models = self.models_dirty;
+        if self.models_dirty {
+            self.rebuild_row_models(selections, hints, quota_full);
+            self.models_rev = self.models_rev.wrapping_add(1).max(1);
+            self.models_dirty = false;
+            self.viewport_dirty = true;
+        }
+
+        if self.viewport_dirty {
+            let n_rows = self.row_models.len();
+            self.total_rows_len.set(n_rows);
+
+            let total_h = n_rows as f32 * DIALOG_ROW_HEIGHT_PX;
+            let max_scroll = (total_h - viewport_h).max(0.0);
+            let scroll_y = clamp_f32(self.scroll_y.get(), 0.0, max_scroll);
+            self.scroll_y.set(scroll_y);
+
+            let first = (scroll_y / DIALOG_ROW_HEIGHT_PX).floor() as usize;
+            let vis_count = ((viewport_h / DIALOG_ROW_HEIGHT_PX).ceil() as usize + 2)
+                .min(DIALOG_POOL_CAPACITY)
+                .min(n_rows.saturating_sub(first));
+            let range: Range<usize> = first..(first + vis_count);
+            let frac_y = (scroll_y - (first as f32 * DIALOG_ROW_HEIGHT_PX)).max(0.0);
+
+            let need_rebind =
+                rebuilt_models || range != self.last_range || mutating_changed || locale_changed;
+
+            self.last_range = range.clone();
+            self.last_frac = frac_y;
+            self.last_viewport_h = viewport_h;
+
+            if need_rebind {
+                {
+                    let mut tgt = self.row_action_target.borrow_mut();
+                    for item in tgt.iter_mut() {
+                        *item = None;
+                    }
+                    for (slot_idx, row_idx) in range.enumerate() {
+                        let model = &self.row_models[row_idx];
+                        tgt[slot_idx] = Some(model.clone());
+                        self.slots[slot_idx].bind(
+                            window,
+                            model,
+                            media_cache,
+                            (self.models_rev, self.mutating),
+                            lang,
+                            theme,
+                        );
+                    }
+                }
+                for idx in vis_count..self.slots.len() {
+                    self.slots[idx].hide(window);
+                }
+            }
+
+            window.set_motion_scalar(self.rows_layer, PropertyKind::TranslateY, -frac_y);
+            self.scrollbar.sync(window, viewport_h, total_h, scroll_y);
+
+            if n_rows == 0 {
+                let empty_txt = match self.page {
+                    DialogPage::Monitored => {
+                        if self.loading_selections {
+                            lang.text("widget.x_feed.loading_accounts")
+                        } else if !self.monitored_filter.trim().is_empty() {
+                            lang.text("common.no_matches")
+                        } else {
+                            lang.text("widget.x_feed.empty_accounts")
+                        }
+                    }
+                    DialogPage::Add => {
+                        if self.searching {
+                            lang.text("widget.x_feed.searching_users")
+                        } else if !self.add_query.trim().is_empty() {
+                            lang.text("widget.x_feed.no_search_results")
+                        } else {
+                            SmolStr::new_static("")
+                        }
+                    }
+                };
+                if empty_txt.is_empty() {
+                    let _ = window.set_layout_style(self.empty_label, ls().display_none());
+                } else {
+                    let _ = window.set_layout_style(
+                        self.empty_label,
+                        ls().absolute()
+                            .inset_all(px(0.0))
+                            .padding(LogicalEdges::all(theme.spacing.lg)),
+                    );
+                    let _ = window.set_text(self.empty_label, empty_txt);
+                }
+            } else {
+                let _ = window.set_layout_style(self.empty_label, ls().display_none());
+            }
+            self.viewport_dirty = false;
+        }
+
+        self.last_selections_rev = selections_rev;
+        self.last_locale = locale;
+        self.last_mutating = self.mutating;
     }
 
     pub fn visible_range(&self) -> Range<usize> {
-        self.last_range.clone()
+        if self.last_range.start == usize::MAX {
+            0..0
+        } else {
+            self.last_range.clone()
+        }
     }
 
     pub fn visible_avatar_urls(&self, overscan: usize) -> Vec<SmolStr> {
-        let start = self.last_range.start.saturating_sub(overscan);
-        let end = self
-            .last_range
+        let range = self.visible_range();
+        let start = range.start.saturating_sub(overscan);
+        let end = range
             .end
             .saturating_add(overscan)
             .min(self.row_models.len());
@@ -1279,17 +1430,19 @@ impl ManageAccountsDialog {
 
     fn rebuild_row_models(
         &mut self,
-        selections: &[kytrix_model::domains::XSelection],
+        selections: Option<&SelectionData>,
         hints: &AHashMap<u64, SmolStr>,
         quota_full: bool,
-        lang: &LanguageState,
     ) {
         self.row_models.clear();
+        let sel_slice = selections.map(SelectionData::selections).unwrap_or(&[]);
         match self.page {
             DialogPage::Monitored => {
-                let filter = self.monitored_filter.as_str();
-                for sel in selections {
-                    if !selection_matches_filter(sel, hints, filter) {
+                let needle_lower = self.monitored_filter.trim().to_lowercase();
+                for sel in sel_slice {
+                    if !needle_lower.is_empty()
+                        && !selection_matches_lower_needle(sel, hints, needle_lower.as_str())
+                    {
                         continue;
                     }
                     let uname: SmolStr = selection_username(sel, hints).unwrap_or("").into();
@@ -1309,40 +1462,30 @@ impl ManageAccountsDialog {
                         .as_ref()
                         .map(|p| p.description.clone())
                         .unwrap_or_default();
-                    let stats = sel
+                    let stats_counts = sel
                         .profile
                         .as_ref()
-                        .map(|p| format_followers_following(p, lang))
-                        .unwrap_or_default();
-                    let status_label = selection_status_label(sel.status, lang);
-                    let status_tone = match sel.status {
-                        kytrix_model::domains::XSelectionStatus::Active => BadgeTone::Success,
-                        kytrix_model::domains::XSelectionStatus::Pending => BadgeTone::Warning,
-                        kytrix_model::domains::XSelectionStatus::Paused => BadgeTone::Neutral,
-                    };
+                        .map(|p| (p.followers_count, p.following_count));
                     self.row_models.push(DialogRowModel::Monitored {
                         x_user_id: sel.x_user_id,
                         display_name: dname,
                         username: uname,
                         avatar_url,
                         verified,
-                        status_label,
-                        status_tone,
+                        status: sel.status,
                         description,
-                        stats,
+                        stats_counts,
                     });
                 }
             }
             DialogPage::Add => {
                 for item in &self.search_results {
                     let already_monitored =
-                        selections.iter().any(|s| s.x_user_id == item.x_user_id);
-                    let stats = format_followers_following(item, lang);
+                        selections.is_some_and(|s| s.contains_user_id(item.x_user_id));
                     self.row_models.push(DialogRowModel::SearchResult {
                         item: item.clone(),
                         already_monitored,
                         quota_full,
-                        stats,
                     });
                 }
             }

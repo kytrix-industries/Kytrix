@@ -60,6 +60,9 @@ pub struct XFeedToolbar {
     manage_btn: ButtonHandle,
     narrow_search_expanded: bool,
     last_state: ToolbarRenderState,
+    last_search_query: SmolStr,
+    last_inline_ed_version: u64,
+    last_narrow_ed_version: u64,
     actions: Rc<RefCell<Vec<ToolbarAction>>>,
 }
 
@@ -224,6 +227,15 @@ impl XFeedToolbar {
             .set_layout_style(narrow_search.root(), ls().flex_grow(1.0).min_width(px(0.0)));
         Separator::horizontal().mount(ctx, narrow_drawer);
 
+        let last_inline_ed_version = ctx
+            .window
+            .editor(inline_search.text_node())
+            .map_or(0, |ed| ed.version);
+        let last_narrow_ed_version = ctx
+            .window
+            .editor(narrow_search.text_node())
+            .map_or(0, |ed| ed.version);
+
         Self {
             root,
             inline_search_slot,
@@ -249,6 +261,9 @@ impl XFeedToolbar {
                 quota_limit: 0,
                 locale,
             },
+            last_search_query: SmolStr::new_static(""),
+            last_inline_ed_version,
+            last_narrow_ed_version,
             actions,
         }
     }
@@ -319,11 +334,29 @@ impl XFeedToolbar {
     }
 
     pub fn sync_search_text(&mut self, window: &mut Window, query: &str) {
-        if self.inline_search.value(window) != query {
-            self.inline_search.set_value(window, query, false);
+        let query_same = self.last_search_query.as_str() == query;
+        let inline_node = self.inline_search.text_node();
+        let inline_ed = window.editor(inline_node);
+        let inline_ver = inline_ed.map_or(0, |ed| ed.version);
+        if !(query_same && inline_ver == self.last_inline_ed_version) {
+            if inline_ed.is_none_or(|ed| ed.buffer.as_str() != query) {
+                self.inline_search.set_value(window, query, false);
+            }
+            self.last_inline_ed_version = window.editor(inline_node).map_or(0, |ed| ed.version);
         }
-        if self.narrow_search.value(window) != query {
-            self.narrow_search.set_value(window, query, false);
+
+        let narrow_node = self.narrow_search.text_node();
+        let narrow_ed = window.editor(narrow_node);
+        let narrow_ver = narrow_ed.map_or(0, |ed| ed.version);
+        if !(query_same && narrow_ver == self.last_narrow_ed_version) {
+            if narrow_ed.is_none_or(|ed| ed.buffer.as_str() != query) {
+                self.narrow_search.set_value(window, query, false);
+            }
+            self.last_narrow_ed_version = window.editor(narrow_node).map_or(0, |ed| ed.version);
+        }
+
+        if !query_same {
+            self.last_search_query = SmolStr::new(query);
         }
     }
 

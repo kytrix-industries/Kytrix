@@ -612,7 +612,7 @@ fn main() {
             if widget_ref(&harness, &pane_id)
                 .engine()
                 .items
-                .first()
+                .front()
                 .is_some_and(|it| it.raw.id == live_id)
             {
                 break;
@@ -623,7 +623,7 @@ fn main() {
             widget_ref(&harness, &pane_id)
                 .engine()
                 .items
-                .first()
+                .front()
                 .is_some_and(|it| it.raw.id == live_id)
         );
         clock.set_ms(ts(anchor_ts + 12_000));

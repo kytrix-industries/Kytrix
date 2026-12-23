@@ -29,6 +29,7 @@ use ui::{
 use widget::services::LanguageState;
 
 use crate::{
+    clock::next_relative_bucket_boundary_ms,
     config::XFeedConfig,
     engine::{CompiledFilter, PendingUnread, SelectionData, XFeedEngine},
     flash::XFeedFlashTracker,
@@ -122,6 +123,7 @@ pub struct XFeedView {
     last_frac: f32,
     last_total_height: f32,
     last_viewport_h: f32,
+    last_heights_version: u64,
     last_paused: bool,
     last_locale: Locale,
     last_empty_notice_locale: Locale,
@@ -449,6 +451,7 @@ impl XFeedView {
             last_frac: 0.0,
             last_total_height: 0.0,
             last_viewport_h: 0.0,
+            last_heights_version: 0,
             last_paused: false,
             last_locale: locale,
             last_empty_notice_locale: locale,
@@ -588,6 +591,34 @@ impl XFeedView {
         (r.size.width.0, r.size.height.0)
     }
 
+    pub fn body_width(&self, window: &Window) -> f32 {
+        window.node_screen_rect(self.body_root).size.width.0
+    }
+
+    pub fn has_open_popovers(&self) -> bool {
+        self.filter_popover.is_some() || self.view_popover.is_some() || self.context_menu.is_some()
+    }
+
+    pub fn next_relative_tick_ms(&self, engine: &XFeedEngine, now_ms: i64) -> Option<i64> {
+        let mut earliest: Option<i64> = None;
+        for slot in self.slot_pool.slots() {
+            if slot.is_parked() {
+                continue;
+            }
+            let Some(tid) = slot.bound_tweet_id() else {
+                continue;
+            };
+            let Some(tweet) = engine.post(tid) else {
+                continue;
+            };
+            let (displayed, _) = tweet.raw.displayed();
+            if let Some(boundary) = next_relative_bucket_boundary_ms(displayed.timestamp, now_ms) {
+                earliest = Some(earliest.map_or(boundary, |cur| cur.min(boundary)));
+            }
+        }
+        earliest
+    }
+
     pub fn toggle_filter_popover(
         &mut self,
         window: &mut Window,
@@ -703,24 +734,29 @@ impl XFeedView {
         self.context_menu = Some(menu);
     }
 
-    pub fn sync_popovers_alive(&mut self, window: &mut Window, theme: &Theme) {
+    pub fn sync_popovers_alive(&mut self, window: &mut Window, theme: &Theme) -> bool {
+        let mut closed_any = false;
         if let Some(fp) = &self.filter_popover
             && !window.is_alive(fp.panel())
         {
             self.filter_popover = None;
             self.toolbar.set_filter_popover_active(window, false, theme);
+            closed_any = true;
         }
         if let Some(vp) = &self.view_popover
             && !window.is_alive(vp.panel())
         {
             self.view_popover = None;
             self.toolbar.set_view_popover_active(window, false, theme);
+            closed_any = true;
         }
         if let Some(cm) = &self.context_menu
             && !window.is_alive(cm.panel())
         {
             self.context_menu = None;
+            closed_any = true;
         }
+        closed_any
     }
 
     pub fn sync_toolbar(
@@ -809,8 +845,12 @@ impl XFeedView {
             self.last_range = effective_range.clone();
             self.last_viewport_h = viewport_h;
             self.last_total_height = total_h;
-            *self.row_offsets_snapshot.borrow_mut() = engine.height_table.row_offsets.clone();
-            *self.row_heights_snapshot.borrow_mut() = engine.height_table.row_heights.clone();
+            let heights_ver = engine.height_table.version();
+            if heights_ver != self.last_heights_version {
+                self.last_heights_version = heights_ver;
+                *self.row_offsets_snapshot.borrow_mut() = engine.height_table.row_offsets.clone();
+                *self.row_heights_snapshot.borrow_mut() = engine.height_table.row_heights.clone();
+            }
 
             self.slot_pool.snapshot_prev_ids();
 
@@ -917,9 +957,9 @@ impl XFeedView {
                     top_y,
                     SlotBindArgs {
                         tweet,
-                        author: &author,
-                        reposter: reposter.as_ref(),
-                        quote_author: quote_author.as_ref(),
+                        author: author.as_ref(),
+                        reposter: reposter.as_deref(),
+                        quote_author: quote_author.as_deref(),
                         row_height: row_h,
                         avail_width: avail_w,
                         layout_mode: config.layout_mode,
@@ -987,17 +1027,17 @@ impl XFeedView {
         lang: &LanguageState,
     ) -> usize {
         let mut updated = 0;
-        let bound_ids: Vec<Option<u64>> = self.slot_pool.bound_tweet_ids().to_vec();
-        for (slot_idx, maybe_id) in bound_ids.into_iter().enumerate() {
-            let Some(tid) = maybe_id else {
+        for slot in self.slot_pool.slots_mut() {
+            if slot.is_parked() {
+                continue;
+            }
+            let Some(tid) = slot.bound_tweet_id() else {
                 continue;
             };
             let Some(tweet) = engine.post(tid) else {
                 continue;
             };
-            if self.slot_pool.slots_mut()[slot_idx]
-                .update_relative_time_paint_only(window, now_ms, tweet, zone, lang)
-            {
+            if slot.update_relative_time_paint_only(window, now_ms, tweet, zone, lang) {
                 updated += 1;
             }
         }
@@ -1007,7 +1047,7 @@ impl XFeedView {
     pub fn sync_jump_pill(
         &mut self,
         window: &mut Window,
-        pending: PendingUnread,
+        pending: &PendingUnread,
         lang: &LanguageState,
         theme: &Theme,
     ) {
@@ -1228,6 +1268,9 @@ impl XFeedView {
                                 px(rect.origin.x.0 + rect.size.width.0),
                                 rect.origin.y,
                             );
+                            if self.hover_card.matches_pointer_target(uid, anchor) {
+                                return None;
+                            }
                             return Some(ViewAction::HoverAuthor(uid, anchor));
                         }
                     }

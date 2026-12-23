@@ -166,7 +166,6 @@ struct SlotRenderCache {
     handle: SmolStr,
     card_time_text: SmolStr,
     wire_time_text: SmolStr,
-    time_tooltip: SmolStr,
     card_avatar_url: Option<SmolStr>,
     card_avatar_ready: Option<ResourceId>,
     wire_avatar_url: Option<SmolStr>,
@@ -219,7 +218,6 @@ impl Default for SlotRenderCache {
             handle: SmolStr::new_static(""),
             card_time_text: SmolStr::new_static(""),
             wire_time_text: SmolStr::new_static(""),
-            time_tooltip: SmolStr::new_static(""),
             card_avatar_url: None,
             card_avatar_ready: None,
             wire_avatar_url: None,
@@ -1191,26 +1189,32 @@ impl TweetSlotDom {
                     window.set_a11y_label(self.star_btn.root(), tip);
                 }
 
-                let handle_txt = format_smolstr!("@{}", author.username);
-                if card_dirty || self.cache.handle != handle_txt {
+                if card_dirty
+                    || self.cache.handle.strip_prefix('@') != Some(author.username.as_str())
+                {
+                    let handle_txt = format_smolstr!("@{}", author.username);
                     self.cache.handle = handle_txt.clone();
                     let _ = window.set_text(self.handle_node, handle_txt);
                 }
 
-                let (time_txt, time_tip) =
-                    format_post_time(displayed.timestamp, now_ms, time_display, zone, lang);
-                if card_dirty
-                    || self.cache.time_display != time_display
-                    || self.cache.card_locale != locale
-                    || self.cache.time_tooltip != time_tip
-                {
-                    self.cache.time_display = time_display;
-                    self.cache.time_tooltip = time_tip.clone();
-                    window.set_tooltip(self.time_node, Some(time_tip));
-                }
+                let time_txt = match time_display {
+                    TimeDisplayMode::Relative => {
+                        format_relative_time(displayed.timestamp, now_ms, zone, lang.translate())
+                    }
+                    TimeDisplayMode::Absolute => format_absolute_time(displayed.timestamp, zone),
+                };
+                let prev_time_display = self.cache.time_display;
+                self.cache.time_display = time_display;
                 if card_dirty || self.cache.card_time_text != time_txt {
                     self.cache.card_time_text = time_txt.clone();
-                    let _ = window.set_text(self.time_node, time_txt);
+                    if !card_dirty
+                        && prev_time_display == TimeDisplayMode::Relative
+                        && time_display == TimeDisplayMode::Relative
+                    {
+                        let _ = window.set_text_paint_only(self.time_node, time_txt);
+                    } else {
+                        let _ = window.set_text(self.time_node, time_txt);
+                    }
                 }
 
                 self.sync_card_avatar_image(window, avatar_url, media_cache, rad.pill);
@@ -1313,10 +1317,18 @@ impl TweetSlotDom {
                     }
                     TimeDisplayMode::Absolute => format_absolute_time(displayed.timestamp, zone),
                 };
+                let prev_time_display = self.cache.time_display;
                 self.cache.time_display = time_display;
                 if wire_dirty || self.cache.wire_time_text != time_txt {
                     self.cache.wire_time_text = time_txt.clone();
-                    let _ = window.set_text(self.wire_time, time_txt);
+                    if !wire_dirty
+                        && prev_time_display == TimeDisplayMode::Relative
+                        && time_display == TimeDisplayMode::Relative
+                    {
+                        let _ = window.set_text_paint_only(self.wire_time, time_txt);
+                    } else {
+                        let _ = window.set_text(self.wire_time, time_txt);
+                    }
                 }
 
                 self.sync_wire_avatar_image(window, avatar_url, media_cache, rad.pill);
@@ -2253,23 +2265,6 @@ fn author_initials(name: &str) -> SmolStr {
     } else {
         out.into()
     }
-}
-
-fn format_post_time(
-    timestamp_ms: i64,
-    now_ms: i64,
-    time_display: TimeDisplayMode,
-    zone: UtcOffset,
-    lang: &LanguageState,
-) -> (SmolStr, SmolStr) {
-    let abs = format_absolute_time(timestamp_ms, zone);
-    let primary = match time_display {
-        TimeDisplayMode::Relative => {
-            format_relative_time(timestamp_ms, now_ms, zone, lang.translate())
-        }
-        TimeDisplayMode::Absolute => abs.clone(),
-    };
-    (primary, abs)
 }
 
 fn collapsed_media_label(media: &[TweetMediaItem], lang: &LanguageState) -> SmolStr {

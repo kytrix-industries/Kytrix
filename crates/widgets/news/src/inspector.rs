@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use i18n::translate::Translate;
+use i18n::{locale::Locale, translate::Translate};
 use kytrix_model::domains::NewsKind;
 use smol_str::SmolStr;
 use ui::{
@@ -29,7 +29,7 @@ use ui::{
 use crate::{
     engine::IndexedNewsItem,
     text::build_search_highlight_spans,
-    translation::{TranslatedNews, TranslationEntryState},
+    translation::{TranslatedNews, TranslationEntryRef, TranslationEntryState},
 };
 
 pub const INSPECTOR_DOCK_BREAKPOINT_PX: f32 = 560.0;
@@ -70,11 +70,12 @@ pub enum InspectorAction {
 pub struct InspectorRenderData<'a> {
     pub item: &'a IndexedNewsItem,
     pub time_label: SmolStr,
-    pub tr_state: TranslationEntryState,
+    pub tr_state: TranslationEntryRef<'a>,
     pub show_translated: bool,
     pub is_modal: bool,
     pub search_needle_lower: &'a str,
     pub model_missing: bool,
+    pub locale: Locale,
 }
 
 pub fn format_copy_payload(title: Option<&str>, content: &str) -> String {
@@ -176,6 +177,25 @@ fn tr_banner_layout() -> LayoutStyle {
         .padding(LogicalEdges::xy(px(12.0), px(8.0)))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InspectorBodySig {
+    wire_id: SmolStr,
+    time_label: SmolStr,
+    search_needle_lower: SmolStr,
+    locale: Locale,
+    accent_rgba: [u8; 4],
+    is_modal: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InspectorTrSig {
+    wire_id: SmolStr,
+    tr_state: TranslationEntryState,
+    show_translated: bool,
+    model_missing: bool,
+    locale: Locale,
+}
+
 pub struct NewsInspectorBodyDom {
     root: NodeId,
     scroll_area: ScrollAreaHandle,
@@ -196,6 +216,8 @@ pub struct NewsInspectorBodyDom {
     tr_orig_text: NodeId,
     model_banner: AlertBannerHandle,
     rendered_wire_id: Option<SmolStr>,
+    last_body_sig: Option<InspectorBodySig>,
+    last_tr_sig: Option<InspectorTrSig>,
     active_wire_id: Rc<std::cell::RefCell<SmolStr>>,
 }
 
@@ -403,6 +425,8 @@ impl NewsInspectorBodyDom {
             tr_orig_text,
             model_banner,
             rendered_wire_id: None,
+            last_body_sig: None,
+            last_tr_sig: None,
             active_wire_id,
         }
     }
@@ -431,40 +455,85 @@ impl NewsInspectorBodyDom {
 
         let p = theme.palette;
         let sp = theme.spacing;
+        let accent_rgba = p.accent.to_srgb_u8();
 
-        let title_str = data.item.raw.title.as_deref().unwrap_or("");
-        set_highlighted_text(
-            window,
-            self.title_text,
-            title_str,
-            data.search_needle_lower,
-            p.accent,
-        );
+        let body_unchanged = self.last_body_sig.as_ref().is_some_and(|sig| {
+            sig.wire_id == *wid
+                && sig.time_label == data.time_label
+                && sig.search_needle_lower.as_str() == data.search_needle_lower
+                && sig.locale == data.locale
+                && sig.accent_rgba == accent_rgba
+                && sig.is_modal == data.is_modal
+        });
 
-        let (cat_label, cat_tone) = kind_badge_spec(data.item.raw.kind, tr);
-        self.category_badge
-            .set_content(window, cat_label, cat_tone, theme);
-        let _ = window.set_text(self.time_text, data.time_label.clone());
+        let tr_unchanged = self.last_tr_sig.as_ref().is_some_and(|sig| {
+            sig.wire_id == *wid
+                && sig.show_translated == data.show_translated
+                && sig.model_missing == data.model_missing
+                && sig.locale == data.locale
+                && tr_state_matches_ref(&sig.tr_state, data.tr_state)
+        });
 
-        set_highlighted_text(
-            window,
-            self.body_text,
-            &data.item.raw.content,
-            data.search_needle_lower,
-            p.accent,
-        );
-
-        let copy_lbl = tr.text("widget.news.copy_content");
-        window.set_a11y_label(self.copy_btn.root(), copy_lbl.clone());
-        window.set_tooltip(self.copy_btn.root(), Some(copy_lbl));
-        if !data.is_modal {
-            let close_lbl = tr.text("widget.news.close");
-            window.set_a11y_label(self.close_btn.root(), close_lbl.clone());
-            window.set_tooltip(self.close_btn.root(), Some(close_lbl));
+        if body_unchanged && tr_unchanged {
+            return;
         }
 
-        match &data.tr_state {
-            TranslationEntryState::Ready(_) => {
+        if !body_unchanged {
+            let title_str = data.item.raw.title.as_deref().unwrap_or("");
+            set_highlighted_text(
+                window,
+                self.title_text,
+                title_str,
+                data.search_needle_lower,
+                p.accent,
+            );
+
+            let (cat_label, cat_tone) = kind_badge_spec(data.item.raw.kind, tr);
+            self.category_badge
+                .set_content(window, cat_label, cat_tone, theme);
+            let _ = window.set_text(self.time_text, data.time_label.clone());
+
+            set_highlighted_text(
+                window,
+                self.body_text,
+                &data.item.raw.content,
+                data.search_needle_lower,
+                p.accent,
+            );
+
+            let copy_lbl = tr.text("widget.news.copy_content");
+            window.set_a11y_label(self.copy_btn.root(), copy_lbl.clone());
+            window.set_tooltip(self.copy_btn.root(), Some(copy_lbl));
+            if !data.is_modal {
+                let close_lbl = tr.text("widget.news.close");
+                window.set_a11y_label(self.close_btn.root(), close_lbl.clone());
+                window.set_tooltip(self.close_btn.root(), Some(close_lbl));
+            }
+
+            self.last_body_sig = Some(InspectorBodySig {
+                wire_id: wid.clone(),
+                time_label: data.time_label.clone(),
+                search_needle_lower: SmolStr::new(data.search_needle_lower),
+                locale: data.locale,
+                accent_rgba,
+                is_modal: data.is_modal,
+            });
+        }
+
+        if tr_unchanged {
+            return;
+        }
+
+        self.last_tr_sig = Some(InspectorTrSig {
+            wire_id: wid.clone(),
+            tr_state: data.tr_state.to_owned_state(),
+            show_translated: data.show_translated,
+            model_missing: data.model_missing,
+            locale: data.locale,
+        });
+
+        match data.tr_state {
+            TranslationEntryRef::Ready(_) => {
                 self.translate_btn.set_loading(window, false, theme);
                 self.translate_btn
                     .set_active(window, data.show_translated, theme);
@@ -476,14 +545,14 @@ impl NewsInspectorBodyDom {
                 window.set_a11y_label(self.translate_btn.root(), lbl.clone());
                 window.set_tooltip(self.translate_btn.root(), Some(lbl));
             }
-            TranslationEntryState::Pending => {
+            TranslationEntryRef::Pending => {
                 self.translate_btn.set_active(window, false, theme);
                 self.translate_btn.set_loading(window, true, theme);
                 let lbl = tr.text("widget.news.translate_pending");
                 window.set_a11y_label(self.translate_btn.root(), lbl.clone());
                 window.set_tooltip(self.translate_btn.root(), Some(lbl));
             }
-            TranslationEntryState::Idle | TranslationEntryState::Failed(_) => {
+            TranslationEntryRef::Idle | TranslationEntryRef::Failed(_) => {
                 self.translate_btn.set_loading(window, false, theme);
                 self.translate_btn.set_active(window, false, theme);
                 let lbl = tr.text("widget.news.translate_action");
@@ -493,7 +562,7 @@ impl NewsInspectorBodyDom {
         }
 
         let show_tr_card =
-            !matches!(data.tr_state, TranslationEntryState::Idle) || data.model_missing;
+            !matches!(data.tr_state, TranslationEntryRef::Idle) || data.model_missing;
         if !show_tr_card {
             let _ = window.set_layout_style(self.translation_card, ls().display_none());
             return;
@@ -504,8 +573,8 @@ impl NewsInspectorBodyDom {
             col_w(sp.xs.0).padding(LogicalEdges::all(sp.sm)),
         );
 
-        match &data.tr_state {
-            TranslationEntryState::Ready(TranslatedNews { title, content }) => {
+        match data.tr_state {
+            TranslationEntryRef::Ready(TranslatedNews { title, content }) => {
                 set_node_visible(window, self.tr_header_row, true, tr_header_layout);
                 set_node_visible(window, self.tr_spinner_slot, false, tr_spinner_layout);
                 let _ = window.set_text(
@@ -528,7 +597,7 @@ impl NewsInspectorBodyDom {
                 set_node_visible(window, self.tr_orig_text, true, tr_body_layout);
                 let _ = window.set_text(self.tr_orig_text, orig_full);
             }
-            TranslationEntryState::Pending => {
+            TranslationEntryRef::Pending => {
                 set_node_visible(window, self.tr_header_row, true, tr_header_layout);
                 set_node_visible(window, self.tr_spinner_slot, true, tr_spinner_layout);
                 let _ = window.set_text(
@@ -540,7 +609,7 @@ impl NewsInspectorBodyDom {
                 set_node_visible(window, self.tr_orig_label, false, tr_meta_layout);
                 set_node_visible(window, self.tr_orig_text, false, tr_body_layout);
             }
-            TranslationEntryState::Failed(_) => {
+            TranslationEntryRef::Failed(_) => {
                 set_node_visible(window, self.tr_header_row, true, tr_header_layout);
                 set_node_visible(window, self.tr_spinner_slot, false, tr_spinner_layout);
                 let _ = window.set_text(
@@ -552,7 +621,7 @@ impl NewsInspectorBodyDom {
                 set_node_visible(window, self.tr_orig_label, false, tr_meta_layout);
                 set_node_visible(window, self.tr_orig_text, false, tr_body_layout);
             }
-            TranslationEntryState::Idle => {
+            TranslationEntryRef::Idle => {
                 set_node_visible(window, self.tr_header_row, false, tr_header_layout);
                 set_node_visible(window, self.tr_spinner_slot, false, tr_spinner_layout);
                 set_node_visible(window, self.tr_text, false, tr_body_layout);
@@ -574,6 +643,16 @@ impl NewsInspectorBodyDom {
         } else {
             set_node_visible(window, self.model_banner.root(), false, tr_banner_layout);
         }
+    }
+}
+
+fn tr_state_matches_ref(owned: &TranslationEntryState, borrowed: TranslationEntryRef<'_>) -> bool {
+    match (owned, borrowed) {
+        (TranslationEntryState::Idle, TranslationEntryRef::Idle) => true,
+        (TranslationEntryState::Pending, TranslationEntryRef::Pending) => true,
+        (TranslationEntryState::Ready(a), TranslationEntryRef::Ready(b)) => a == b,
+        (TranslationEntryState::Failed(a), TranslationEntryRef::Failed(b)) => a.as_str() == b,
+        _ => false,
     }
 }
 

@@ -4,8 +4,18 @@ use ahash::{AHashMap, AHashSet};
 use i18n::locale::Locale;
 use smol_str::{SmolStr, format_smolstr};
 
+use crate::text::push_folded_lowercase;
+
 pub const MAX_TRANSLATION_CACHE: usize = 512;
+pub const MAX_TRACKED_AUX_ENTRIES: usize = 2_000;
 pub const TRANSLATION_BATCH_SIZE: usize = 4;
+
+const fn locale_index(locale: Locale) -> usize {
+    match locale {
+        Locale::En => 0,
+        Locale::ZhCn => 1,
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TranslatedNews {
@@ -22,6 +32,25 @@ pub enum TranslationEntryState {
     Failed(SmolStr),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TranslationEntryRef<'a> {
+    Idle,
+    Pending,
+    Ready(&'a TranslatedNews),
+    Failed(&'a str),
+}
+
+impl TranslationEntryRef<'_> {
+    pub fn to_owned_state(self) -> TranslationEntryState {
+        match self {
+            Self::Idle => TranslationEntryState::Idle,
+            Self::Pending => TranslationEntryState::Pending,
+            Self::Ready(tr) => TranslationEntryState::Ready(tr.clone()),
+            Self::Failed(err) => TranslationEntryState::Failed(SmolStr::new(err)),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TranslationBatchRequest {
     pub generation: u64,
@@ -33,14 +62,26 @@ pub struct TranslationBatchRequest {
 #[derive(Clone, Debug)]
 struct CacheSlot {
     value: TranslatedNews,
+    search_haystack_lower: SmolStr,
     last_used_seq: u64,
 }
 
+fn build_translated_haystack(value: &TranslatedNews) -> SmolStr {
+    let cap = value.title.as_ref().map_or(0, |t| t.len() + 1) + value.content.len();
+    let mut hay = String::with_capacity(cap);
+    if let Some(title) = &value.title {
+        push_folded_lowercase(&mut hay, title.as_str());
+        hay.push(' ');
+    }
+    push_folded_lowercase(&mut hay, value.content.as_str());
+    SmolStr::new(hay)
+}
+
 pub struct NewsTranslationController {
-    cache: AHashMap<(SmolStr, Locale), CacheSlot>,
+    cache: [AHashMap<SmolStr, CacheSlot>; 2],
     use_seq: u64,
-    pending: AHashSet<(SmolStr, Locale)>,
-    failed: AHashMap<(SmolStr, Locale), SmolStr>,
+    pending: [AHashSet<SmolStr>; 2],
+    failed: [AHashMap<SmolStr, SmolStr>; 2],
     show_original: AHashSet<SmolStr>,
     manual_queue: VecDeque<SmolStr>,
     auto_queue: VecDeque<SmolStr>,
@@ -56,10 +97,10 @@ impl Default for NewsTranslationController {
 impl NewsTranslationController {
     pub fn new() -> Self {
         Self {
-            cache: AHashMap::new(),
+            cache: [AHashMap::new(), AHashMap::new()],
             use_seq: 0,
-            pending: AHashSet::new(),
-            failed: AHashMap::new(),
+            pending: [AHashSet::new(), AHashSet::new()],
+            failed: [AHashMap::new(), AHashMap::new()],
             show_original: AHashSet::new(),
             manual_queue: VecDeque::new(),
             auto_queue: VecDeque::new(),
@@ -72,11 +113,19 @@ impl NewsTranslationController {
     }
 
     pub fn cache_len(&self) -> usize {
-        self.cache.len()
+        self.cache[0].len() + self.cache[1].len()
     }
 
     pub fn pending_len(&self) -> usize {
-        self.pending.len()
+        self.pending[0].len() + self.pending[1].len()
+    }
+
+    pub fn failed_len(&self) -> usize {
+        self.failed[0].len() + self.failed[1].len()
+    }
+
+    pub fn show_original_len(&self) -> usize {
+        self.show_original.len()
     }
 
     pub fn manual_queue_len(&self) -> usize {
@@ -87,30 +136,46 @@ impl NewsTranslationController {
         self.auto_queue.len()
     }
 
+    pub fn has_any_state_for_locale(&self, locale: Locale) -> bool {
+        let li = locale_index(locale);
+        !self.cache[li].is_empty() || !self.pending[li].is_empty() || !self.failed[li].is_empty()
+    }
+
+    pub fn peek_state(&self, wire_id: &str, locale: Locale) -> TranslationEntryRef<'_> {
+        let li = locale_index(locale);
+        if let Some(slot) = self.cache[li].get(wire_id) {
+            return TranslationEntryRef::Ready(&slot.value);
+        }
+        if self.pending[li].contains(wire_id) {
+            return TranslationEntryRef::Pending;
+        }
+        if let Some(err) = self.failed[li].get(wire_id) {
+            return TranslationEntryRef::Failed(err.as_str());
+        }
+        TranslationEntryRef::Idle
+    }
+
     pub fn state_for(&self, wire_id: &str, locale: Locale) -> TranslationEntryState {
-        let key = (SmolStr::new(wire_id), locale);
-        if let Some(slot) = self.cache.get(&key) {
-            return TranslationEntryState::Ready(slot.value.clone());
-        }
-        if self.pending.contains(&key) {
-            return TranslationEntryState::Pending;
-        }
-        if let Some(err) = self.failed.get(&key) {
-            return TranslationEntryState::Failed(err.clone());
-        }
-        TranslationEntryState::Idle
+        self.peek_state(wire_id, locale).to_owned_state()
     }
 
     pub fn peek_translated(&self, wire_id: &str, locale: Locale) -> Option<&TranslatedNews> {
-        let key = (SmolStr::new(wire_id), locale);
-        self.cache.get(&key).map(|slot| &slot.value)
+        let li = locale_index(locale);
+        self.cache[li].get(wire_id).map(|slot| &slot.value)
+    }
+
+    pub fn peek_search_haystack(&self, wire_id: &str, locale: Locale) -> Option<&str> {
+        let li = locale_index(locale);
+        self.cache[li]
+            .get(wire_id)
+            .map(|slot| slot.search_haystack_lower.as_str())
     }
 
     pub fn translated_for(&mut self, wire_id: &str, locale: Locale) -> Option<&TranslatedNews> {
-        let key = (SmolStr::new(wire_id), locale);
+        let li = locale_index(locale);
         self.use_seq = self.use_seq.wrapping_add(1);
         let seq = self.use_seq;
-        let slot = self.cache.get_mut(&key)?;
+        let slot = self.cache[li].get_mut(wire_id)?;
         slot.last_used_seq = seq;
         Some(&slot.value)
     }
@@ -123,24 +188,84 @@ impl NewsTranslationController {
         if self.show_original.remove(wire_id) {
             false
         } else {
-            self.show_original.insert(SmolStr::new(wire_id));
+            self.insert_show_original(SmolStr::new(wire_id));
             true
         }
     }
 
     pub fn set_show_original(&mut self, wire_id: &str, show_original: bool) {
         if show_original {
-            self.show_original.insert(SmolStr::new(wire_id));
+            self.insert_show_original(SmolStr::new(wire_id));
         } else {
             self.show_original.remove(wire_id);
         }
     }
 
+    fn insert_show_original(&mut self, wire_id: SmolStr) {
+        if self.show_original.len() >= MAX_TRACKED_AUX_ENTRIES
+            && !self.show_original.contains(wire_id.as_str())
+            && let Some(drop_key) = self.show_original.iter().next().cloned()
+        {
+            self.show_original.remove(&drop_key);
+        }
+        self.show_original.insert(wire_id);
+    }
+
+    fn insert_failed(&mut self, li: usize, wire_id: SmolStr, reason: SmolStr) {
+        if self.failed_len() >= MAX_TRACKED_AUX_ENTRIES
+            && !self.failed[li].contains_key(wire_id.as_str())
+        {
+            if let Some(drop_key) = self.failed[li].keys().next().cloned() {
+                self.failed[li].remove(&drop_key);
+            } else {
+                let other = 1 - li;
+                if let Some(drop_key) = self.failed[other].keys().next().cloned() {
+                    self.failed[other].remove(&drop_key);
+                }
+            }
+        }
+        self.failed[li].insert(wire_id, reason);
+    }
+
+    pub fn prune_evicted(&mut self, evicted_wire_ids: &[SmolStr]) {
+        if evicted_wire_ids.is_empty() {
+            return;
+        }
+        for wire_id in evicted_wire_ids {
+            let id = wire_id.as_str();
+            self.show_original.remove(id);
+            for li in 0..2 {
+                self.failed[li].remove(id);
+                self.pending[li].remove(id);
+            }
+        }
+        if !self.manual_queue.is_empty() || !self.auto_queue.is_empty() {
+            let evicted_set: AHashSet<&str> =
+                evicted_wire_ids.iter().map(SmolStr::as_str).collect();
+            self.manual_queue
+                .retain(|id| !evicted_set.contains(id.as_str()));
+            self.auto_queue
+                .retain(|id| !evicted_set.contains(id.as_str()));
+        }
+    }
+
+    pub fn retain_live(&mut self, mut is_live: impl FnMut(&str) -> bool) {
+        self.show_original.retain(|id| is_live(id.as_str()));
+        for li in 0..2 {
+            self.failed[li].retain(|id, _| is_live(id.as_str()));
+            self.pending[li].retain(|id| is_live(id.as_str()));
+        }
+        self.manual_queue.retain(|id| is_live(id.as_str()));
+        self.auto_queue.retain(|id| is_live(id.as_str()));
+    }
+
     pub fn enqueue_manual(&mut self, wire_id: SmolStr, locale: Locale) {
-        let key = (wire_id.clone(), locale);
-        self.failed.remove(&key);
+        let li = locale_index(locale);
+        self.failed[li].remove(wire_id.as_str());
         self.show_original.remove(wire_id.as_str());
-        if self.cache.contains_key(&key) || self.pending.contains(&key) {
+        if self.cache[li].contains_key(wire_id.as_str())
+            || self.pending[li].contains(wire_id.as_str())
+        {
             return;
         }
         if !self.manual_queue.iter().any(|id| id == &wire_id) {
@@ -152,10 +277,10 @@ impl NewsTranslationController {
         if !needs_translation {
             return;
         }
-        let key = (wire_id.clone(), locale);
-        if self.cache.contains_key(&key)
-            || self.pending.contains(&key)
-            || self.failed.contains_key(&key)
+        let li = locale_index(locale);
+        if self.cache[li].contains_key(wire_id.as_str())
+            || self.pending[li].contains(wire_id.as_str())
+            || self.failed[li].contains_key(wire_id.as_str())
         {
             return;
         }
@@ -176,6 +301,7 @@ impl NewsTranslationController {
         locale: Locale,
         lookup: impl Fn(&str) -> Option<(Option<SmolStr>, SmolStr)>,
     ) -> Option<TranslationBatchRequest> {
+        let li = locale_index(locale);
         let mut wire_ids = Vec::with_capacity(TRANSLATION_BATCH_SIZE);
         let mut payload = Vec::with_capacity(TRANSLATION_BATCH_SIZE * 2);
 
@@ -187,14 +313,15 @@ impl NewsTranslationController {
             let Some(wire_id) = next_id else {
                 break;
             };
-            let key = (wire_id.clone(), locale);
-            if self.cache.contains_key(&key) || self.pending.contains(&key) {
+            if self.cache[li].contains_key(wire_id.as_str())
+                || self.pending[li].contains(wire_id.as_str())
+            {
                 continue;
             }
             let Some((title, content)) = lookup(wire_id.as_str()) else {
                 continue;
             };
-            self.pending.insert(key);
+            self.pending[li].insert(wire_id.clone());
             if let Some(title_text) = title
                 && !title_text.trim().is_empty()
             {
@@ -229,8 +356,9 @@ impl NewsTranslationController {
         if generation != self.generation {
             return false;
         }
+        let li = locale_index(locale);
         for wire_id in wire_ids {
-            self.pending.remove(&(wire_id.clone(), locale));
+            self.pending[li].remove(wire_id.as_str());
         }
 
         match result {
@@ -250,60 +378,79 @@ impl NewsTranslationController {
                     }
                 }
                 for wire_id in wire_ids {
-                    let key = (wire_id.clone(), locale);
                     if let Some((title, Some(content))) = grouped.remove(wire_id) {
-                        self.failed.remove(&key);
-                        self.insert_lru(key, TranslatedNews { title, content });
+                        self.failed[li].remove(wire_id.as_str());
+                        self.insert_lru(li, wire_id.clone(), TranslatedNews { title, content });
                     } else {
-                        self.failed
-                            .insert(key, SmolStr::new_static("missing translation output"));
+                        self.insert_failed(
+                            li,
+                            wire_id.clone(),
+                            SmolStr::new_static("missing translation output"),
+                        );
                     }
                 }
             }
             Err(err) => {
                 for wire_id in wire_ids {
-                    self.failed.insert((wire_id.clone(), locale), err.clone());
+                    self.insert_failed(li, wire_id.clone(), err.clone());
                 }
             }
         }
         true
     }
 
-    pub fn invalidate_generation(&mut self) {
+    pub fn cancel_in_flight(&mut self) {
         self.generation = self.generation.wrapping_add(1).max(1);
-        self.pending.clear();
-        self.failed.clear();
+        self.pending[0].clear();
+        self.pending[1].clear();
         self.manual_queue.clear();
         self.auto_queue.clear();
     }
 
+    pub fn invalidate_generation(&mut self) {
+        self.cancel_in_flight();
+        self.failed[0].clear();
+        self.failed[1].clear();
+    }
+
     pub fn clear(&mut self) {
         self.invalidate_generation();
-        self.cache.clear();
+        self.cache[0].clear();
+        self.cache[1].clear();
         self.show_original.clear();
     }
 
-    fn insert_lru(&mut self, key: (SmolStr, Locale), value: TranslatedNews) {
+    fn insert_lru(&mut self, li: usize, wire_id: SmolStr, value: TranslatedNews) {
         self.use_seq = self.use_seq.wrapping_add(1);
         let seq = self.use_seq;
-        if let Some(existing) = self.cache.get_mut(&key) {
+        let search_haystack_lower = build_translated_haystack(&value);
+        if let Some(existing) = self.cache[li].get_mut(wire_id.as_str()) {
             existing.value = value;
+            existing.search_haystack_lower = search_haystack_lower;
             existing.last_used_seq = seq;
             return;
         }
-        if self.cache.len() >= MAX_TRANSLATION_CACHE
-            && let Some(evict_key) = self
-                .cache
-                .iter()
-                .min_by_key(|(_, slot)| slot.last_used_seq)
-                .map(|(k, _)| k.clone())
-        {
-            self.cache.remove(&evict_key);
+        if self.cache_len() >= MAX_TRANSLATION_CACHE {
+            let mut evict: Option<(usize, SmolStr, u64)> = None;
+            for (bucket, bucket_map) in self.cache.iter().enumerate() {
+                for (k, slot) in bucket_map {
+                    if evict
+                        .as_ref()
+                        .is_none_or(|(_, _, best_seq)| slot.last_used_seq < *best_seq)
+                    {
+                        evict = Some((bucket, k.clone(), slot.last_used_seq));
+                    }
+                }
+            }
+            if let Some((bucket, evict_key, _)) = evict {
+                self.cache[bucket].remove(&evict_key);
+            }
         }
-        self.cache.insert(
-            key,
+        self.cache[li].insert(
+            wire_id,
             CacheSlot {
                 value,
+                search_haystack_lower,
                 last_used_seq: seq,
             },
         );

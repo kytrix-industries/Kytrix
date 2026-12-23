@@ -133,20 +133,51 @@ pub fn format_absolute_time(timestamp_ms: i64, zone: UtcOffset) -> SmolStr {
     )
 }
 
-pub fn format_count(value: u64) -> SmolStr {
-    let digits = value.to_string();
-    if digits.len() <= 3 {
-        return SmolStr::new(digits);
+pub const MILLIS_PER_SECOND: i64 = 1_000;
+pub const MILLIS_PER_MINUTE: i64 = 60_000;
+pub const MILLIS_PER_HOUR: i64 = 3_600_000;
+pub const MILLIS_PER_DAY: i64 = 86_400_000;
+
+pub fn next_relative_bucket_boundary_ms(timestamp_ms: i64, now_ms: i64) -> Option<i64> {
+    let elapsed_ms = now_ms.saturating_sub(timestamp_ms);
+    if elapsed_ms < 0 {
+        return timestamp_ms.checked_add(MILLIS_PER_SECOND);
     }
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (idx, ch) in digits.chars().enumerate() {
-        let remaining = digits.len() - idx;
-        if idx > 0 && remaining.is_multiple_of(3) {
-            out.push(',');
+    if elapsed_ms < MILLIS_PER_MINUTE {
+        let next_sec = (elapsed_ms / MILLIS_PER_SECOND) + 1;
+        return timestamp_ms.checked_add(next_sec * MILLIS_PER_SECOND);
+    }
+    if elapsed_ms < MILLIS_PER_HOUR {
+        let next_min = (elapsed_ms / MILLIS_PER_MINUTE) + 1;
+        return timestamp_ms.checked_add(next_min * MILLIS_PER_MINUTE);
+    }
+    if elapsed_ms < MILLIS_PER_DAY {
+        let next_hour = (elapsed_ms / MILLIS_PER_HOUR) + 1;
+        return timestamp_ms.checked_add(next_hour * MILLIS_PER_HOUR);
+    }
+    None
+}
+
+pub fn format_count(mut value: u64) -> SmolStr {
+    if value == 0 {
+        return SmolStr::new_static("0");
+    }
+    let mut buf = [0u8; 26];
+    let mut pos = buf.len();
+    let mut group_digits = 0usize;
+    while value > 0 {
+        if group_digits == 3 {
+            pos -= 1;
+            buf[pos] = b',';
+            group_digits = 0;
         }
-        out.push(ch);
+        pos -= 1;
+        buf[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+        group_digits += 1;
     }
-    SmolStr::new(out)
+    let s = std::str::from_utf8(&buf[pos..]).unwrap_or("0");
+    SmolStr::new(s)
 }
 
 fn offset_datetime(timestamp_ms: i64, zone: UtcOffset) -> Option<OffsetDateTime> {
