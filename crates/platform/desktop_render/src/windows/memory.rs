@@ -927,20 +927,19 @@ impl DefaultBuffer {
         })
     }
 
-    pub(crate) fn upload_bytes(
+    pub(crate) fn stage_upload(
         &mut self,
         device: &ID3D12Device,
         tracker: &Arc<GpuMemoryTracker>,
         descriptors: &mut DescriptorTable,
-        cmd: &ID3D12GraphicsCommandList,
         arena: &mut FrameUploadArena,
         retired: &mut Vec<TrackedResource>,
         pending_fence: u64,
         completed_fence: u64,
         bytes: &[u8],
-    ) -> Result<(), RenderError> {
+    ) -> Result<Option<(ID3D12Resource, u64, u64)>, RenderError> {
         if bytes.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let len = bytes.len() as u64;
         if len > self.cap_bytes {
@@ -971,6 +970,34 @@ impl DefaultBuffer {
             self.state = D3D12_RESOURCE_STATE_COMMON;
         }
         let (src, src_off) = arena.write_bytes(device, tracker, retired, 16, bytes)?;
+        Ok(Some((src, src_off, len)))
+    }
+
+    pub(crate) fn upload_bytes(
+        &mut self,
+        device: &ID3D12Device,
+        tracker: &Arc<GpuMemoryTracker>,
+        descriptors: &mut DescriptorTable,
+        cmd: &ID3D12GraphicsCommandList,
+        arena: &mut FrameUploadArena,
+        retired: &mut Vec<TrackedResource>,
+        pending_fence: u64,
+        completed_fence: u64,
+        bytes: &[u8],
+    ) -> Result<(), RenderError> {
+        let Some((src, src_off, len)) = self.stage_upload(
+            device,
+            tracker,
+            descriptors,
+            arena,
+            retired,
+            pending_fence,
+            completed_fence,
+            bytes,
+        )?
+        else {
+            return Ok(());
+        };
         transition_resource(
             cmd,
             &self.buf.resource,
@@ -989,6 +1016,13 @@ impl DefaultBuffer {
         self.state = self.read_state;
         Ok(())
     }
+}
+
+pub(crate) struct SceneUploadSlices<'a> {
+    pub clips: &'a [u8],
+    pub quads: &'a [u8],
+    pub tex_quads: &'a [u8],
+    pub brand_loaders: &'a [u8],
 }
 
 pub(crate) struct SceneGpuBuffers {
@@ -1075,11 +1109,112 @@ impl SceneGpuBuffers {
             brand_loaders: next(),
         })
     }
+
+    pub(crate) fn upload_scene_batch(
+        &mut self,
+        device: &ID3D12Device,
+        tracker: &Arc<GpuMemoryTracker>,
+        descriptors: &mut DescriptorTable,
+        cmd: &ID3D12GraphicsCommandList,
+        frame_slot: &mut FrameSlot,
+        fences: (u64, u64),
+        slices: SceneUploadSlices<'_>,
+    ) -> Result<(), RenderError> {
+        let (pending_fence, completed_fence) = fences;
+        let mut staged: SmallVec<[(usize, ID3D12Resource, u64, u64); 4]> = SmallVec::new();
+        for (i, (buf, bytes)) in [
+            (&mut self.clips, slices.clips),
+            (&mut self.quads, slices.quads),
+            (&mut self.tex_quads, slices.tex_quads),
+            (&mut self.brand_loaders, slices.brand_loaders),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some((src, off, len)) = buf.stage_upload(
+                device,
+                tracker,
+                descriptors,
+                &mut frame_slot.upload,
+                &mut frame_slot.retired,
+                pending_fence,
+                completed_fence,
+                bytes,
+            )? {
+                staged.push((i, src, off, len));
+            }
+        }
+        if staged.is_empty() {
+            return Ok(());
+        }
+        {
+            let bufs_ref = [
+                &self.clips,
+                &self.quads,
+                &self.tex_quads,
+                &self.brand_loaders,
+            ];
+            let mut to_copy: SmallVec<
+                [(
+                    &ID3D12Resource,
+                    D3D12_RESOURCE_STATES,
+                    D3D12_RESOURCE_STATES,
+                ); 4],
+            > = SmallVec::new();
+            for &(i, _, _, _) in &staged {
+                to_copy.push((
+                    &bufs_ref[i].buf.resource,
+                    bufs_ref[i].state,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                ));
+            }
+            transition_resources(cmd, &to_copy);
+            for &(i, ref src, off, len) in &staged {
+                unsafe {
+                    cmd.CopyBufferRegion(&bufs_ref[i].buf.resource, 0, src, off, len);
+                }
+            }
+            let mut to_read: SmallVec<
+                [(
+                    &ID3D12Resource,
+                    D3D12_RESOURCE_STATES,
+                    D3D12_RESOURCE_STATES,
+                ); 4],
+            > = SmallVec::new();
+            for &(i, _, _, _) in &staged {
+                to_read.push((
+                    &bufs_ref[i].buf.resource,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    bufs_ref[i].read_state,
+                ));
+            }
+            transition_resources(cmd, &to_read);
+        }
+        let bufs_mut = [
+            &mut self.clips,
+            &mut self.quads,
+            &mut self.tex_quads,
+            &mut self.brand_loaders,
+        ];
+        for &(i, _, _, _) in &staged {
+            bufs_mut[i].state = bufs_mut[i].read_state;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn compute_gpu_time_us(t0: u64, t1: u64, timestamp_freq: u64) -> Option<f64> {
+    if timestamp_freq == 0 {
+        return None;
+    }
+    let dt = t1.checked_sub(t0)?;
+    Some((dt as f64) * 1_000_000.0 / (timestamp_freq as f64))
 }
 
 pub(crate) struct FrameSlot {
     allocator: ID3D12CommandAllocator,
     fence_value: u64,
+    has_timestamps: bool,
     pub upload: FrameUploadArena,
     pub retired: Vec<TrackedResource>,
 }
@@ -1121,7 +1256,7 @@ pub(crate) struct FrameRing {
     query_heap: ID3D12QueryHeap,
     query_readback: TrackedResource,
     query_ptr: *const u64,
-    last_gpu_time_us: f64,
+    last_gpu_time_us: Option<f64>,
     fail_begin: bool,
     fail_submit: bool,
 }
@@ -1209,6 +1344,7 @@ impl FrameRing {
             slot_vec.push(FrameSlot {
                 allocator,
                 fence_value: 0,
+                has_timestamps: false,
                 upload,
                 retired: Vec::new(),
             });
@@ -1248,7 +1384,7 @@ impl FrameRing {
             query_heap,
             query_readback,
             query_ptr: query_ptr.cast_const(),
-            last_gpu_time_us: 0.0,
+            last_gpu_time_us: None,
             fail_begin: false,
             fail_submit: false,
         })
@@ -1269,6 +1405,10 @@ impl FrameRing {
     }
 
     pub(crate) fn last_gpu_time_us(&self) -> f64 {
+        self.last_gpu_time_us.unwrap_or(0.0)
+    }
+
+    pub(crate) fn last_gpu_time_us_opt(&self) -> Option<f64> {
         self.last_gpu_time_us
     }
 
@@ -1301,21 +1441,26 @@ impl FrameRing {
     }
 
     fn read_slot_gpu_time(&mut self, slot: usize, timestamp_freq: u64) {
-        if self.slots[slot].fence_value == 0 || timestamp_freq == 0 {
+        if !self.slots[slot].has_timestamps || self.slots[slot].fence_value == 0 {
             return;
         }
-        unsafe {
-            let t0 = *self.query_ptr.add(slot * 2);
-            let t1 = *self.query_ptr.add(slot * 2 + 1);
-            let dt = t1.saturating_sub(t0);
-            self.last_gpu_time_us = (dt as f64 / timestamp_freq as f64) * 1_000_000.0;
+        self.slots[slot].has_timestamps = false;
+        let (t0, t1) = unsafe {
+            (
+                std::ptr::read_volatile(self.query_ptr.add(slot * 2)),
+                std::ptr::read_volatile(self.query_ptr.add(slot * 2 + 1)),
+            )
+        };
+        if let Some(us) = compute_gpu_time_us(t0, t1, timestamp_freq) {
+            self.last_gpu_time_us = Some(us);
         }
     }
 
-    pub(crate) fn begin_frame(
+    fn begin_frame_inner(
         &mut self,
         descriptors: &mut DescriptorTable,
         timestamp_freq: u64,
+        record_timestamps: bool,
     ) -> Result<usize, RenderError> {
         let slot = self.current_slot;
         let fv = self.slots[slot].fence_value;
@@ -1324,6 +1469,7 @@ impl FrameRing {
         descriptors.recycle_retired_srvs(self.completed_fence());
         self.slots[slot].retired.clear();
         self.slots[slot].upload.reset();
+        self.slots[slot].has_timestamps = false;
         let alloc = &self.slots[slot].allocator;
         let cmd_list = &self.cmd_list;
         let fail_begin = self.fail_begin;
@@ -1336,14 +1482,33 @@ impl FrameRing {
             },
             &mut || unsafe { cmd_list.Reset(alloc, None) }.map_err(surface_err),
         )?;
-        unsafe {
-            self.cmd_list.EndQuery(
-                &self.query_heap,
-                D3D12_QUERY_TYPE_TIMESTAMP,
-                (slot * 2) as u32,
-            );
+        if record_timestamps {
+            unsafe {
+                self.cmd_list.EndQuery(
+                    &self.query_heap,
+                    D3D12_QUERY_TYPE_TIMESTAMP,
+                    (slot * 2) as u32,
+                );
+            }
+            self.slots[slot].has_timestamps = true;
         }
         Ok(slot)
+    }
+
+    pub(crate) fn begin_frame(
+        &mut self,
+        descriptors: &mut DescriptorTable,
+        timestamp_freq: u64,
+    ) -> Result<usize, RenderError> {
+        self.begin_frame_inner(descriptors, timestamp_freq, true)
+    }
+
+    pub(crate) fn begin_untimed_frame(
+        &mut self,
+        descriptors: &mut DescriptorTable,
+        timestamp_freq: u64,
+    ) -> Result<usize, RenderError> {
+        self.begin_frame_inner(descriptors, timestamp_freq, false)
     }
 
     pub(crate) fn end_and_submit(
@@ -1351,18 +1516,20 @@ impl FrameRing {
         queue: &ID3D12CommandQueue,
     ) -> Result<u64, RenderError> {
         let slot = self.current_slot;
-        let base_q = (slot * 2) as u32;
-        unsafe {
-            self.cmd_list
-                .EndQuery(&self.query_heap, D3D12_QUERY_TYPE_TIMESTAMP, base_q + 1);
-            self.cmd_list.ResolveQueryData(
-                &self.query_heap,
-                D3D12_QUERY_TYPE_TIMESTAMP,
-                base_q,
-                2,
-                &self.query_readback.resource,
-                (slot * 16) as u64,
-            );
+        if self.slots[slot].has_timestamps {
+            let base_q = (slot * 2) as u32;
+            unsafe {
+                self.cmd_list
+                    .EndQuery(&self.query_heap, D3D12_QUERY_TYPE_TIMESTAMP, base_q + 1);
+                self.cmd_list.ResolveQueryData(
+                    &self.query_heap,
+                    D3D12_QUERY_TYPE_TIMESTAMP,
+                    base_q,
+                    2,
+                    &self.query_readback.resource,
+                    (slot * 16) as u64,
+                );
+            }
         }
         let fv = self.next_fence;
         let cmd_list = &self.cmd_list;
@@ -1397,9 +1564,18 @@ impl FrameRing {
     fn drain_internal(&mut self, timestamp_freq: u64) {
         let max_fv = self.slots.iter().map(|s| s.fence_value).max().unwrap_or(0);
         self.wait_for_fence(max_fv);
-        let last_slot = (self.current_slot + FRAME_RING_SLOTS - 1) % FRAME_RING_SLOTS;
-        self.read_slot_gpu_time(last_slot, timestamp_freq);
+        let latest_timed = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.has_timestamps && s.fence_value > 0)
+            .max_by_key(|(_, s)| s.fence_value)
+            .map(|(i, _)| i);
+        if let Some(idx) = latest_timed {
+            self.read_slot_gpu_time(idx, timestamp_freq);
+        }
         for slot in &mut self.slots {
+            slot.has_timestamps = false;
             slot.retired.clear();
         }
     }

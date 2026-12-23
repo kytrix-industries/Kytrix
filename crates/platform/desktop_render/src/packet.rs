@@ -225,6 +225,13 @@ impl GpuMotionSlot {
             && m[5].abs() < 1e-6
     }
 
+    pub fn is_affine_translation_only_raw(m: [f32; 6]) -> bool {
+        (m[0] - 1.0).abs() < 1e-6
+            && m[1].abs() < 1e-6
+            && m[3].abs() < 1e-6
+            && (m[4] - 1.0).abs() < 1e-6
+    }
+
     pub fn transform_rect_with_raw(rect: [f32; 4], m: [f32; 6]) -> [f32; 4] {
         let (x, y, w, h) = (rect[0], rect[1], rect[2], rect[3]);
         let corners = [(x, y), (x + w, y), (x, y + h), (x + w, y + h)];
@@ -501,7 +508,76 @@ pub struct BatchPlan {
     pub tex_quads: Vec<TexQuad>,
     pub batches: Vec<RenderBatch>,
     pub draw_call_count: usize,
+    solid_quads: usize,
+    glyph_quads: usize,
     scratch: BatchScratch,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchMotion {
+    Unset,
+    Static,
+    TranslateOnly,
+    Affine(u32),
+    Mixed,
+}
+
+#[inline(always)]
+fn motion_info(packet: &FramePacket<'_>, mid: u32) -> (BatchMotion, [f32; 2], Option<[f32; 6]>) {
+    if mid == 0 {
+        return (BatchMotion::Static, [0.0, 0.0], None);
+    }
+    let grp = packet.motion_affine_group(mid);
+    let Some(slot) = packet.motion_slots.get(mid as usize) else {
+        let mode = if grp == 0 {
+            BatchMotion::Static
+        } else {
+            BatchMotion::TranslateOnly
+        };
+        return (mode, [0.0, 0.0], None);
+    };
+    let m = slot.affine_raw();
+    let is_trans = GpuMotionSlot::is_affine_translation_only_raw(m);
+    let mode = if grp == 0 {
+        BatchMotion::Static
+    } else if !slot.has_rect_override() && is_trans {
+        BatchMotion::TranslateOnly
+    } else {
+        BatchMotion::Affine(grp)
+    };
+    if is_trans {
+        (mode, [m[2], m[5]], None)
+    } else {
+        (mode, [0.0, 0.0], Some(m))
+    }
+}
+
+#[inline(always)]
+fn apply_motion_rect(r: [f32; 4], tx: [f32; 2], affine: Option<[f32; 6]>) -> [f32; 4] {
+    match affine {
+        Some(m) => GpuMotionSlot::transform_rect_with_raw(r, m),
+        None => [r[0] + tx[0], r[1] + tx[1], r[2], r[3]],
+    }
+}
+
+#[inline(always)]
+fn push_tex_slice(sc: &mut BatchScratch, source: TexSource, start: u32, count: u32) {
+    if let Some((_, _, tail, total)) = sc.tex_groups.iter_mut().find(|(s, _, _, _)| *s == source) {
+        let tail_slice = &mut sc.tex_slices[*tail as usize];
+        if tail_slice.0 + tail_slice.1 == start {
+            tail_slice.1 += count;
+        } else {
+            let slice_idx = sc.tex_slices.len() as u32;
+            sc.tex_slices.push((start, count, u32::MAX));
+            sc.tex_slices[*tail as usize].2 = slice_idx;
+            *tail = slice_idx;
+        }
+        *total += count;
+    } else {
+        let slice_idx = sc.tex_slices.len() as u32;
+        sc.tex_slices.push((start, count, u32::MAX));
+        sc.tex_groups.push((source, slice_idx, slice_idx, count));
+    }
 }
 
 impl BatchPlan {
@@ -510,18 +586,17 @@ impl BatchPlan {
         self.tex_quads.clear();
         self.batches.clear();
         self.draw_call_count = 0;
+        self.solid_quads = 0;
+        self.glyph_quads = 0;
         self.quads.reserve(packet.quads.len());
         self.tex_quads.reserve(packet.tex_quads.len());
         let (inv_w, inv_h) = (
             8.0 / packet.viewport_px[0].max(1) as f32,
             8.0 / packet.viewport_px[1].max(1) as f32,
         );
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum BatchMotion {
-            Unset,
-            Static,
-            Affine(u32),
-        }
+        let has_motion = packet.motion_slots.len() > 1
+            || !packet.motion_affine_animated.is_empty()
+            || !packet.motion_affine_groups.is_empty();
         let mut sc = std::mem::take(&mut self.scratch);
         let mut runs_buf = std::mem::take(&mut sc.runs);
         let mut tex_mode = BatchMotion::Unset;
@@ -530,8 +605,9 @@ impl BatchPlan {
             if sc.quad_count > 0 {
                 let out_start = p.quads.len() as u32;
                 for &(s, c) in &sc.quad_ranges {
-                    p.quads
-                        .extend_from_slice(&packet.quads[s as usize..(s + c) as usize]);
+                    let qsl = &packet.quads[s as usize..(s + c) as usize];
+                    p.solid_quads += qsl.iter().filter(|q| q.flags() == 0).count();
+                    p.quads.extend_from_slice(qsl);
                 }
                 p.batches.push(RenderBatch::Quads {
                     start: out_start,
@@ -567,6 +643,10 @@ impl BatchPlan {
                 RenderBatch::Quads { start, count } => {
                     let mut cur = start;
                     let end = start + count;
+                    let mut cached_mid = u32::MAX;
+                    let mut cached_mode = BatchMotion::Static;
+                    let mut cached_tx = [0.0f32; 2];
+                    let mut cached_affine: Option<[f32; 6]> = None;
                     while cur < end {
                         if sc.grid.mask == 0 {
                             let rem = end - cur;
@@ -581,12 +661,15 @@ impl BatchPlan {
                             break;
                         }
                         let q = &packet.quads[cur as usize];
-                        let mid = q.meta[2];
-                        let grp = packet.motion_affine_group(mid);
-                        let next_mode = if grp != 0 {
-                            BatchMotion::Affine(grp)
+                        let (next_mode, tx, affine) = if has_motion {
+                            let mid = q.meta[2];
+                            if mid != cached_mid {
+                                cached_mid = mid;
+                                (cached_mode, cached_tx, cached_affine) = motion_info(packet, mid);
+                            }
+                            (cached_mode, cached_tx, cached_affine)
                         } else {
-                            BatchMotion::Static
+                            (BatchMotion::Static, [0.0, 0.0], None)
                         };
                         if tex_mode != next_mode {
                             flush(self, &mut sc, &mut tex_mode);
@@ -603,16 +686,17 @@ impl BatchPlan {
                                 + 2.0)
                                 .max(2.0)
                         };
-                        let r = xf_rect(
-                            [
-                                q.rect[0] - pad,
-                                q.rect[1] - pad,
-                                q.rect[2] + pad * 2.0,
-                                q.rect[3] + pad * 2.0,
-                            ],
-                            mid,
-                            packet,
-                        );
+                        let base_r = [
+                            q.rect[0] - pad,
+                            q.rect[1] - pad,
+                            q.rect[2] + pad * 2.0,
+                            q.rect[3] + pad * 2.0,
+                        ];
+                        let r = if has_motion {
+                            apply_motion_rect(base_r, tx, affine)
+                        } else {
+                            base_r
+                        };
                         if sc
                             .grid
                             .any(tile_mask(r, inv_w, inv_h), |(g, _)| overlaps(g, r))
@@ -637,32 +721,48 @@ impl BatchPlan {
                     source,
                 } => {
                     let sl = &packet.tex_quads[start as usize..(start + count) as usize];
-                    let mut affine_mid: Option<u32> = None;
-                    let mut has_static = false;
-                    let mut mixed_motion = false;
+                    if sl.is_empty() {
+                        continue;
+                    }
+                    let mut slice_mode: Option<BatchMotion> = None;
                     let mut single_run: Option<[f32; 4]> = None;
                     let mut multi_runs = false;
+                    let mut sl_glyphs = 0usize;
+                    let mut cached_mid = u32::MAX;
+                    let mut cached_mode = BatchMotion::Static;
+                    let mut cached_tx = [0.0f32; 2];
+                    let mut cached_affine: Option<[f32; 6]> = None;
                     for g in sl {
-                        let mid = g.meta[1];
-                        let grp = packet.motion_affine_group(mid);
-                        if grp != 0 {
-                            if has_static || matches!(affine_mid, Some(m) if m != grp) {
-                                mixed_motion = true;
-                                break;
+                        sl_glyphs += usize::from(g.meta[2] < TexQuad::MODE_IMAGE);
+                        let (g_mode, tx, affine) = if has_motion {
+                            let mid = g.meta[1];
+                            if mid != cached_mid {
+                                cached_mid = mid;
+                                (cached_mode, cached_tx, cached_affine) = motion_info(packet, mid);
                             }
-                            affine_mid = Some(grp);
-                        } else if affine_mid.is_some() {
-                            mixed_motion = true;
-                            break;
+                            (cached_mode, cached_tx, cached_affine)
                         } else {
-                            has_static = true;
+                            (BatchMotion::Static, [0.0, 0.0], None)
+                        };
+                        match slice_mode {
+                            None => slice_mode = Some(g_mode),
+                            Some(m) if m == g_mode => {}
+                            Some(_) => slice_mode = Some(BatchMotion::Mixed),
                         }
-                        let tr = xf_rect(g.rect, mid, packet);
-                        if !tr.iter().all(|v| v.is_finite()) || tr[2] <= 0.0 || tr[3] <= 0.0 {
+                        if slice_mode == Some(BatchMotion::Mixed) {
                             continue;
                         }
-                        let (x0, y0, x1, y1) = (tr[0], tr[1], tr[0] + tr[2], tr[1] + tr[3]);
-                        if !x1.is_finite() || !y1.is_finite() {
+                        let tr = if has_motion {
+                            apply_motion_rect(g.rect, tx, affine)
+                        } else {
+                            g.rect
+                        };
+                        let (x0, y0, w, h) = (tr[0], tr[1], tr[2], tr[3]);
+                        if !(w > 0.0 && h > 0.0) {
+                            continue;
+                        }
+                        let (x1, y1) = (x0 + w, y0 + h);
+                        if !(x1.is_finite() && y1.is_finite()) {
                             continue;
                         }
                         if let Some(c) = &mut single_run {
@@ -686,25 +786,24 @@ impl BatchPlan {
                         }
                         single_run = Some([x0, y0, x1, y1]);
                     }
-                    if mixed_motion {
-                        flush(self, &mut sc, &mut tex_mode);
-                        let s0 = self.tex_quads.len() as u32;
-                        self.tex_quads.extend_from_slice(sl);
-                        self.batches.push(RenderBatch::TexQuads {
-                            start: s0,
-                            count: sl.len() as u32,
-                            source,
-                        });
-                        self.draw_call_count += 1;
+                    if slice_mode == Some(BatchMotion::Mixed) {
+                        let can_append_in_order = sc.tex_groups.is_empty()
+                            || (sc.tex_groups.len() == 1
+                                && sc.tex_groups[0].0 == source
+                                && !matches!(tex_mode, BatchMotion::Affine(_)));
+                        if !can_append_in_order {
+                            flush(self, &mut sc, &mut tex_mode);
+                        }
+                        tex_mode = BatchMotion::Mixed;
+                        sc.grid.mask |= 1;
+                        push_tex_slice(&mut sc, source, start, count);
+                        self.glyph_quads += sl_glyphs;
                         continue;
                     }
                     let Some(last) = single_run else {
                         continue;
                     };
-                    let next_mode = match affine_mid {
-                        Some(mid) => BatchMotion::Affine(mid),
-                        None => BatchMotion::Static,
-                    };
+                    let next_mode = slice_mode.unwrap_or(BatchMotion::Static);
                     let last_rect = [
                         last[0],
                         last[1],
@@ -718,6 +817,25 @@ impl BatchPlan {
                         std::slice::from_ref(&last_rect)
                     };
                     if tex_mode != BatchMotion::Unset && tex_mode != next_mode {
+                        let can_tail_merge = sc.tex_groups.len() == 1
+                            && sc.tex_groups[0].0 == source
+                            && matches!(
+                                tex_mode,
+                                BatchMotion::Static
+                                    | BatchMotion::TranslateOnly
+                                    | BatchMotion::Mixed
+                            )
+                            && matches!(
+                                next_mode,
+                                BatchMotion::Static | BatchMotion::TranslateOnly
+                            );
+                        if can_tail_merge {
+                            tex_mode = BatchMotion::Mixed;
+                            sc.grid.mask |= 1;
+                            push_tex_slice(&mut sc, source, start, count);
+                            self.glyph_quads += sl_glyphs;
+                            continue;
+                        }
                         flush(self, &mut sc, &mut tex_mode);
                     }
                     if (sc.tex_groups.len() > 1
@@ -734,17 +852,8 @@ impl BatchPlan {
                     for &r in runs {
                         sc.grid.push(tile_mask(r, inv_w, inv_h), (r, source));
                     }
-                    let slice_idx = sc.tex_slices.len() as u32;
-                    sc.tex_slices.push((start, count, u32::MAX));
-                    if let Some((_, _, tail, total)) =
-                        sc.tex_groups.iter_mut().find(|(s, _, _, _)| *s == source)
-                    {
-                        sc.tex_slices[*tail as usize].2 = slice_idx;
-                        *tail = slice_idx;
-                        *total += count;
-                    } else {
-                        sc.tex_groups.push((source, slice_idx, slice_idx, count));
-                    }
+                    push_tex_slice(&mut sc, source, start, count);
+                    self.glyph_quads += sl_glyphs;
                 }
                 other => {
                     flush(self, &mut sc, &mut tex_mode);
@@ -766,17 +875,11 @@ impl BatchPlan {
         frame_time_us: u64,
         backend_name: &'static str,
     ) -> RenderStats {
-        let solid_quads = self.quads.iter().filter(|q| q.flags() == 0).count();
-        let glyph_quads = self
-            .tex_quads
-            .iter()
-            .filter(|q| q.meta[2] < TexQuad::MODE_IMAGE)
-            .count();
         RenderStats {
             draw_calls: self.draw_call_count,
-            solid_quads,
-            effect_quads: self.quads.len() - solid_quads,
-            glyph_quads,
+            solid_quads: self.solid_quads,
+            effect_quads: self.quads.len() - self.solid_quads,
+            glyph_quads: self.glyph_quads,
             chart_triangles,
             atlas_upload_bytes,
             frame_time_us,
@@ -799,18 +902,6 @@ fn nn_f32(v: f32) -> f32 {
 #[inline(always)]
 fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
     a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1]
-}
-
-#[inline(always)]
-fn xf_rect(rect: [f32; 4], mid: u32, packet: &FramePacket<'_>) -> [f32; 4] {
-    if mid == 0 || packet.motion_slots.is_empty() {
-        return rect;
-    }
-    let m = packet.motion_slot(mid).affine_raw();
-    if GpuMotionSlot::is_affine_identity_raw(m) {
-        return rect;
-    }
-    GpuMotionSlot::transform_rect_with_raw(rect, m)
 }
 
 #[inline(always)]

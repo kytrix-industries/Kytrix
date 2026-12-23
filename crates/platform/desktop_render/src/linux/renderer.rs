@@ -1470,6 +1470,16 @@ impl VulkanRenderer {
         self.ring.last_gpu_time_us()
     }
 
+    pub fn last_gpu_time_us_opt(&self) -> Option<f64> {
+        self.ring.last_gpu_time_us_opt()
+    }
+
+    pub fn flush_gpu_and_read_time_us(&mut self) -> Option<f64> {
+        self.ring.drain(Some(&self.persistent_pools));
+        self.scene_bufs.clear_all_bound();
+        self.ring.last_gpu_time_us_opt()
+    }
+
     pub fn readback(&mut self) -> Result<RgbaImage, RenderError> {
         if self.presenter.is_some() {
             return Err(RenderError::Readback(

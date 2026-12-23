@@ -234,6 +234,16 @@ impl HeadlessApp {
     pub fn gpu_telemetry(&self, id: WindowId) -> Option<GpuTelemetry> {
         self.renderers.get(&id).map(HeadlessRenderer::gpu_telemetry)
     }
+    pub fn last_gpu_time_us(&self, id: WindowId) -> Option<f64> {
+        self.renderers
+            .get(&id)
+            .and_then(RendererBackend::last_gpu_time_us_opt)
+    }
+    pub fn flush_gpu_and_read_time_us(&mut self, id: WindowId) -> Option<f64> {
+        self.renderers
+            .get_mut(&id)
+            .and_then(RendererBackend::flush_gpu_and_read_time_us)
+    }
     pub fn trim_idle_resources(&mut self, id: WindowId) -> Result<(), RenderError> {
         self.renderers
             .get_mut(&id)

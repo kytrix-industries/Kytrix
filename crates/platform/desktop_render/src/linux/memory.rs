@@ -1171,7 +1171,7 @@ pub(crate) struct FrameRing {
     completed_fence: u64,
     current_slot: usize,
     max_observed_in_flight: usize,
-    last_gpu_time_us: f64,
+    last_gpu_time_us: Option<f64>,
     fail_begin: bool,
     fail_submit: bool,
 }
@@ -1279,7 +1279,7 @@ impl FrameRing {
             completed_fence: 0,
             current_slot: 0,
             max_observed_in_flight: 0,
-            last_gpu_time_us: 0.0,
+            last_gpu_time_us: None,
             fail_begin: false,
             fail_submit: false,
         })
@@ -1299,8 +1299,44 @@ impl FrameRing {
         self.max_observed_in_flight
     }
 
-    pub(crate) fn last_gpu_time_us(&self) -> f64 {
+    pub(crate) fn last_gpu_time_us_opt(&self) -> Option<f64> {
         self.last_gpu_time_us
+    }
+
+    pub(crate) fn last_gpu_time_us(&self) -> f64 {
+        self.last_gpu_time_us.unwrap_or(0.0)
+    }
+
+    fn read_slot_timestamps(&mut self, slot_idx: usize) {
+        let slot = &mut self.slots[slot_idx];
+        if !slot.has_timestamps {
+            return;
+        }
+        slot.has_timestamps = false;
+        let Some(qp) = slot.query_pool else {
+            return;
+        };
+        let period_ns = f64::from(self.ctx.timestamp_period_ns);
+        if !(period_ns.is_finite() && period_ns > 0.0) {
+            return;
+        }
+        let mut results = [0u64; 2];
+        if unsafe {
+            self.ctx.device.get_query_pool_results(
+                qp,
+                0,
+                &mut results,
+                vk::QueryResultFlags::TYPE_64,
+            )
+        }
+        .is_ok()
+            && let Some(delta) = results[1].checked_sub(results[0])
+        {
+            let us = (delta as f64) * period_ns / 1000.0;
+            if us.is_finite() {
+                self.last_gpu_time_us = Some(us);
+            }
+        }
     }
 
     pub(crate) fn upload_arena_realloc_count(&self) -> u64 {
@@ -1338,28 +1374,10 @@ impl FrameRing {
                 .wait_for_fences(&[fence], true, FENCE_WAIT_TIMEOUT_NS)
         }
         .map_err(surface_err)?;
+        let fv = self.slots[slot_idx].fence_value;
+        self.completed_fence = self.completed_fence.max(fv);
+        self.read_slot_timestamps(slot_idx);
         let slot = &mut self.slots[slot_idx];
-        self.completed_fence = self.completed_fence.max(slot.fence_value);
-        if slot.has_timestamps
-            && let Some(qp) = slot.query_pool
-        {
-            let mut results = [0u64; 2];
-            if unsafe {
-                self.ctx.device.get_query_pool_results(
-                    qp,
-                    0,
-                    &mut results,
-                    vk::QueryResultFlags::TYPE_64,
-                )
-            }
-            .is_ok()
-                && results[1] >= results[0]
-            {
-                let delta = (results[1] - results[0]) as f64;
-                self.last_gpu_time_us = delta * f64::from(self.ctx.timestamp_period_ns) / 1000.0;
-            }
-            slot.has_timestamps = false;
-        }
         slot.retired_buffers.clear();
         slot.retired_images.clear();
         if let Some(pools) = persistent_pools {
@@ -1482,7 +1500,18 @@ impl FrameRing {
                 .device
                 .wait_for_fences(&fences, true, FENCE_WAIT_TIMEOUT_NS)
         };
+        let latest_timed = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.has_timestamps && s.fence_value > 0)
+            .max_by_key(|(_, s)| s.fence_value)
+            .map(|(i, _)| i);
+        if let Some(idx) = latest_timed {
+            self.read_slot_timestamps(idx);
+        }
         for slot in &mut self.slots {
+            slot.has_timestamps = false;
             self.completed_fence = self.completed_fence.max(slot.fence_value);
             slot.retired_buffers.clear();
             slot.retired_images.clear();

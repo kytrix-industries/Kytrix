@@ -1007,6 +1007,9 @@ fn vulkan_memory_tracker_arena_scene_buffers_pools_and_ring() {
     ring.drain(Some(&pchain));
     assert!(ring.completed_fence() >= 4);
     assert!(ring.last_gpu_time_us() >= 0.0);
+    if let Some(us) = ring.last_gpu_time_us_opt() {
+        assert!(us.is_finite() && us >= 0.0);
+    }
     assert_eq!(ring.upload_arena_realloc_count(), 0);
     drop(ring);
     drop(pchain);
@@ -1571,6 +1574,8 @@ fn vulkan_renderer_all_9_pipelines_readback_caches_damage_and_faults() {
     assert!(renderer.surface_capacity_dimensions().is_none());
     let tel0 = renderer.gpu_telemetry();
     assert_eq!(tel0.command_allocators, 3);
+    assert_eq!(renderer.last_gpu_time_us_opt(), None);
+    assert_eq!(renderer.flush_gpu_and_read_time_us(), None);
 
     let mut atlas = TestAtlas::new(32, 2);
     let mask_pixels = vec![255u8; 8 * 8];
@@ -1849,6 +1854,11 @@ fn vulkan_renderer_all_9_pipelines_readback_caches_damage_and_faults() {
         .expect("first frame");
     assert!(!stats1.skipped);
     assert!(renderer.completed_fence() >= 1);
+    let flushed = renderer.flush_gpu_and_read_time_us();
+    assert_eq!(renderer.last_gpu_time_us_opt(), flushed);
+    if let Some(us) = flushed {
+        assert!(us.is_finite() && us >= 0.0);
+    }
     assert!(renderer.batch_rebuilds() == 1);
     assert!(renderer.kawase_pass_count() >= 3);
     assert!(renderer.backdrop_copy_count() >= 2);

@@ -46,9 +46,9 @@ use crate::{
         device::{SharedD3d12Context, acquire_shared_context, evict_shared_context},
         memory::{
             DescriptorTable, FrameRing, GpuMemoryTracker, MAX_SURFACE_DIM, SceneGpuBuffers,
-            TrackedResource, copy_texture_region, copy_texture_to_readback, copy_upload_to_texture,
-            create_committed_buffer, create_committed_texture2d, fallback_rgba8_format,
-            map_write_only_with, transition_resource, transition_resources,
+            SceneUploadSlices, TrackedResource, copy_texture_region, copy_texture_to_readback,
+            copy_upload_to_texture, create_committed_buffer, create_committed_texture2d,
+            fallback_rgba8_format, map_write_only_with, transition_resource, transition_resources,
         },
         pipeline::{
             P_BD_COMP, P_BRAND_LOADER, P_CHART, P_CHART_GLOW, P_KAWASE_DOWN, P_LAYER, P_QUAD,
@@ -959,6 +959,16 @@ impl D3d12Renderer {
         self.ring.last_gpu_time_us()
     }
 
+    pub fn last_gpu_time_us_opt(&self) -> Option<f64> {
+        self.ring.last_gpu_time_us_opt()
+    }
+
+    pub fn flush_gpu_and_read_time_us(&mut self) -> Option<f64> {
+        self.ring
+            .drain(&mut self.descriptors, self.ctx.timestamp_freq);
+        self.ring.last_gpu_time_us_opt()
+    }
+
     pub fn partial_scissor_frames(&self) -> u64 {
         self.partial_scissor_frames
     }
@@ -1210,7 +1220,7 @@ impl D3d12Renderer {
         };
         let _slot = self
             .ring
-            .begin_frame(&mut self.descriptors, self.ctx.timestamp_freq)?;
+            .begin_untimed_frame(&mut self.descriptors, self.ctx.timestamp_freq)?;
         let cmd = self.ring.cmd_list.clone();
         transition_resource(
             &cmd,
@@ -1264,7 +1274,7 @@ impl D3d12Renderer {
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 )
             },
-            &mut |ring, desc, freq| ring.begin_frame(desc, freq),
+            &mut |ring, desc, freq| ring.begin_untimed_frame(desc, freq),
             &mut |ring, queue| ring.end_and_submit(queue),
             &mut |res| {
                 map_write_only_with(&mut |p| {
@@ -1785,12 +1795,18 @@ impl D3d12Renderer {
     }
 
     fn upload_images(&mut self, slot: usize, packet: &FramePacket<'_>) -> Result<(), RenderError> {
+        self.image_keys.clear();
+        if packet.images.is_empty()
+            && self.image_cache.is_empty()
+            && self.retired_image_allocs.is_empty()
+        {
+            return Ok(());
+        }
         let cmd = self.ring.cmd_list.clone();
         let pending_fence = self.ring.pending_submit_fence();
         let completed_fence = self.ring.completed_fence();
         let frame_seq = self.frame_seq;
         self.recycle_retired_image_allocs(completed_fence);
-        self.image_keys.clear();
         for (rid, img) in packet.images {
             if img.width == 0 || img.height == 0 {
                 self.image_keys.push(None);
@@ -2311,7 +2327,9 @@ impl D3d12Renderer {
 
         if !(can_reuse && self.uploaded_gen == packet.generation && packet.generation != 0) {
             self.upload_images(slot, packet)?;
-            self.remap_plan_image_atlas_uvs();
+            if !self.image_keys.is_empty() {
+                self.remap_plan_image_atlas_uvs();
+            }
             let pending_fence = self.ring.pending_submit_fence();
             let completed_fence = self.ring.completed_fence();
             {
@@ -2334,27 +2352,20 @@ impl D3d12Renderer {
                 } else {
                     &self.plan.tex_quads[..]
                 });
-                for (buf, bytes) in [
-                    (&mut self.scene_bufs.clips, clip_bytes),
-                    (&mut self.scene_bufs.quads, quad_bytes),
-                    (&mut self.scene_bufs.tex_quads, tq_bytes),
-                    (
-                        &mut self.scene_bufs.brand_loaders,
-                        bytemuck::cast_slice(packet.brand_loaders),
-                    ),
-                ] {
-                    buf.upload_bytes(
-                        &self.ctx.device,
-                        &self.tracker,
-                        &mut self.descriptors,
-                        &cmd,
-                        &mut frame_slot.upload,
-                        &mut frame_slot.retired,
-                        pending_fence,
-                        completed_fence,
-                        bytes,
-                    )?;
-                }
+                self.scene_bufs.upload_scene_batch(
+                    &self.ctx.device,
+                    &self.tracker,
+                    &mut self.descriptors,
+                    &cmd,
+                    frame_slot,
+                    (pending_fence, completed_fence),
+                    SceneUploadSlices {
+                        clips: clip_bytes,
+                        quads: quad_bytes,
+                        tex_quads: tq_bytes,
+                        brand_loaders: bytemuck::cast_slice(packet.brand_loaders),
+                    },
+                )?;
             }
             self.upload_charts(slot, packet)?;
             self.plan_dl_gen = packet.generation;

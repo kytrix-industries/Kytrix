@@ -861,8 +861,10 @@ fn batch_plan_same_affine_motion_id_batches_rows_and_respects_overlap() {
 #[test]
 fn batch_plan_flushes_on_affine_motion_transitions_and_mixed_tex_quads() {
     let mut slot1 = GpuMotionSlot::IDENTITY;
+    slot1.affine_row0[0] = 1.1;
     slot1.affine_row1[2] = 10.0;
     let mut slot2 = GpuMotionSlot::IDENTITY;
+    slot2.affine_row0[0] = 1.2;
     slot2.affine_row1[2] = 20.0;
     let motion_slots = [GpuMotionSlot::IDENTITY, slot1, slot2];
     let motion_affine_animated = [false, true, true];
@@ -960,17 +962,12 @@ fn batch_plan_flushes_on_affine_motion_transitions_and_mixed_tex_quads() {
             RenderBatch::Quads { start: 3, count: 2 },
             RenderBatch::TexQuads {
                 start: 4,
-                count: 2,
-                source: TexSource::Atlas(0),
-            },
-            RenderBatch::TexQuads {
-                start: 6,
-                count: 2,
+                count: 4,
                 source: TexSource::Atlas(0),
             },
         ]
     );
-    assert_eq!(plan.draw_call_count, 10);
+    assert_eq!(plan.draw_call_count, 9);
 }
 
 #[test]
@@ -1149,8 +1146,10 @@ fn batch_plan_coalesces_mixed_motion_quads_when_tex_queue_empty() {
 #[test]
 fn batch_plan_coalesces_distinct_motion_ids_sharing_affine_group_and_flushes_on_group_change() {
     let mut anim_slot = GpuMotionSlot::IDENTITY;
+    anim_slot.affine_row0[0] = 1.05;
     anim_slot.affine_row1[2] = -24.0;
     let mut other_anim = GpuMotionSlot::IDENTITY;
+    other_anim.affine_row0[0] = 1.15;
     other_anim.affine_row1[2] = 16.0;
     let motion_slots = [
         GpuMotionSlot::IDENTITY,

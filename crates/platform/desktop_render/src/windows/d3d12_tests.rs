@@ -82,10 +82,10 @@ use crate::{
             DefaultBuffer, DescriptorTable, FrameRing, FrameUploadArena, GpuMemoryTracker,
             PERSISTENT_SRV_CAPACITY, RTV_CAPACITY, SceneGpuBuffers, TRANSIENT_SRV_PER_FRAME,
             TrackedResource, alloc_mapped_upload, begin_frame_reset_with,
-            checked_tex_upload_layout, create_committed_buffer, create_committed_texture2d,
-            create_direct_cmd_list_with, create_query_heap_with, create_query_readback_with,
-            fallback_rgba8_format, map_write_only_with, require_com, submit_cmd_list_with,
-            transition_resource, transition_resources,
+            checked_tex_upload_layout, compute_gpu_time_us, create_committed_buffer,
+            create_committed_texture2d, create_direct_cmd_list_with, create_query_heap_with,
+            create_query_readback_with, fallback_rgba8_format, map_write_only_with, require_com,
+            submit_cmd_list_with, transition_resource, transition_resources,
         },
         perf::{
             bench_pso_library_load_all_us, bench_win32_frosted_resize_within_cap_us,
@@ -5031,4 +5031,73 @@ fn d3d12_chart_upload_guard_and_batched_atlas_barriers() {
     );
     let _ = ring.end_and_submit(&ctx.queue).expect("submit");
     ring.drain(&mut desc, 0);
+}
+
+#[test]
+fn d3d12_gpu_timestamp_query_measures_real_frame_and_readback_preserves_it() {
+    assert_eq!(compute_gpu_time_us(0, 100, 0), None);
+    assert_eq!(compute_gpu_time_us(200, 100, 1_000_000), None);
+    assert_eq!(compute_gpu_time_us(100, 100, 1_000_000), Some(0.0));
+    let expected = compute_gpu_time_us(1_000, 2_500, 10_000_000).expect("valid gpu time");
+    assert!((expected - 150.0).abs() < 1e-6);
+
+    let _auto_guard = GLOBAL_AUTO_CTX_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut hr = D3d12Renderer::new_headless(256, 256, BackendMode::Auto).expect("d3d12 auto");
+    assert_eq!(hr.last_gpu_time_us_opt(), None);
+    assert_eq!(hr.last_gpu_time_us(), 0.0);
+    assert_eq!(hr.flush_gpu_and_read_time_us(), None);
+
+    let atlas = TestAtlas::new(64, 4);
+    let mut dl = TestScene::default();
+    dl.reset([256, 256], hex_linear(CANVAS_BG_HEX));
+    dl.generation = 1;
+    for i in 0..16u32 {
+        let x = (i % 4) as f32 * 56.0 + 8.0;
+        let y = (i / 4) as f32 * 56.0 + 8.0;
+        dl.emit_quad(EffectQuad::solid(
+            [x, y, 48.0, 48.0],
+            [6.0; 4],
+            hex_linear(0x3B82F6),
+            0,
+            0,
+        ));
+    }
+    dl.emit_backdrop_blur(BackdropBlurItem {
+        rect: [16.0, 16.0, 180.0, 180.0],
+        radii: [8.0; 4],
+        blur_px: 10.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+
+    let _ = hr
+        .render_frame(&dl.packet(), &atlas)
+        .expect("render gpu frame");
+    let gpu_us = hr
+        .flush_gpu_and_read_time_us()
+        .expect("completed d3d12 frame must report timestamp");
+    assert!(
+        gpu_us.is_finite() && gpu_us > 0.0,
+        "expected finite positive GPU execution time, got {gpu_us} (backend={})",
+        hr.backend_name()
+    );
+    assert_eq!(hr.last_gpu_time_us_opt(), Some(gpu_us));
+    assert_eq!(hr.last_gpu_time_us(), gpu_us);
+
+    let img = hr.readback().expect("readback after timed frame");
+    assert_eq!((img.width, img.height), (256, 256));
+    assert_eq!(hr.last_gpu_time_us_opt(), Some(gpu_us));
+
+    dl.generation = 2;
+    let _ = hr
+        .render_frame(&dl.packet(), &atlas)
+        .expect("render second gpu frame");
+    let _ = hr.readback().expect("readback harvests render timestamp");
+    let after_rb_us = hr
+        .last_gpu_time_us_opt()
+        .expect("readback drain must harvest prior render timestamp");
+    assert!(after_rb_us.is_finite() && after_rb_us > 0.0);
 }

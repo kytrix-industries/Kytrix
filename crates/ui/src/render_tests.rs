@@ -132,6 +132,8 @@ fn renderer_backend_trait_defaults_native_bridge_and_atlas_source() {
     assert!(mb.resize_surface(10, 10).is_ok());
     assert!(mb.trim_idle_resources().is_ok());
     assert_eq!(mb.last_gpu_time_us(), 0.0);
+    assert_eq!(mb.last_gpu_time_us_opt(), None);
+    assert_eq!(mb.flush_gpu_and_read_time_us(), None);
     assert!(mb.render_first_frame(&dl, &mot, &mut atl).is_ok());
     assert!(mb.render_motion_only(&dl, &mot, &mut atl).is_ok());
     assert_eq!(mb.completed_fence(), 2);
@@ -147,6 +149,9 @@ fn renderer_backend_trait_defaults_native_bridge_and_atlas_source() {
     assert!(native.render_first_frame(&dl, &mot, &mut atl).is_ok());
     assert!(native.render_motion_only(&dl, &mot, &mut atl).is_ok());
     assert!(native.completed_fence() > 0);
+    let flushed = native.flush_gpu_and_read_time_us();
+    assert!(flushed.is_none_or(|us| us.is_finite() && us >= 0.0));
+    assert_eq!(native.last_gpu_time_us_opt(), flushed);
     assert!(native.last_gpu_time_us() >= 0.0);
     let _ = native.batch_rebuilds();
     let _ = native.kawase_pass_count();
@@ -791,4 +796,41 @@ fn motion_table_affine_group_inherits_for_non_affine_children_and_resets_cleanly
 
     mt.clear();
     assert_eq!(mt.affine_group_ids(), &[0]);
+}
+
+#[test]
+fn headless_app_exposes_gpu_timestamp_readback() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "gpu-time",
+            LogicalSize::new(px(256.0), px(256.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("headless win");
+    assert_eq!(headless.last_gpu_time_us(win), None);
+    assert_eq!(headless.flush_gpu_and_read_time_us(win), None);
+    {
+        let w = headless.window_mut(win).expect("w");
+        let root = w.root();
+        let _ = w.create_box(
+            root,
+            LayoutStyle::default().size(px(180.0), px(180.0)),
+            VisualStyle::default()
+                .with_background(Color::hex(0x2563EB))
+                .with_backdrop_blur(px(8.0)),
+        );
+    }
+    let out = headless.step_window(win, 16.0).expect("step");
+    assert!(out.did_render);
+    let flushed = headless.flush_gpu_and_read_time_us(win);
+    assert_eq!(headless.last_gpu_time_us(win), flushed);
+    #[cfg(target_os = "windows")]
+    {
+        let us = flushed.expect("windows d3d12 timestamp");
+        assert!(
+            us.is_finite() && us > 0.0,
+            "expected positive GPU time, got {us}"
+        );
+    }
 }

@@ -51,5 +51,12 @@ pub trait RendererBackend {
     fn last_gpu_time_us(&self) -> f64 {
         0.0
     }
+    fn last_gpu_time_us_opt(&self) -> Option<f64> {
+        let us = self.last_gpu_time_us();
+        (us.is_finite() && us > 0.0).then_some(us)
+    }
+    fn flush_gpu_and_read_time_us(&mut self) -> Option<f64> {
+        self.last_gpu_time_us_opt()
+    }
     fn readback(&mut self) -> Result<RgbaImage, RenderError>;
 }

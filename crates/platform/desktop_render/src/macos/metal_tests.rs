@@ -983,6 +983,7 @@ fn metal_memory_arena_buffers_textures_and_frame_ring() {
     let mut ring = FrameRing::new(&ctx.device, &tr).expect("ring");
     assert_eq!(ring.allocator_count(), 3);
     assert_eq!(ring.completed_fence(), 0);
+    assert_eq!(ring.last_gpu_time_us_opt(), None);
     assert!(ring.begin_frame_with(&mut || None).is_err());
     ring.set_test_faults(true, false);
     assert!(ring.begin_frame(&ctx.queue).is_err());
@@ -3066,6 +3067,11 @@ fn metal_telemetry_partial_damage_world_aabb_and_trim() {
     assert!(r.full_render_frames() >= 2);
     assert!(r.completed_fence() >= 3);
     assert!(r.last_gpu_time_us() >= 0.0);
+    let flushed = r.flush_gpu_and_read_time_us();
+    assert_eq!(r.last_gpu_time_us_opt(), flushed);
+    if let Some(us) = flushed {
+        assert!(us.is_finite() && us >= 0.0);
+    }
 }
 
 #[test]

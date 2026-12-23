@@ -35,6 +35,8 @@ pub(crate) trait PlatformRenderer: Sized {
     fn resize_native(&mut self, width: u32, height: u32) -> Result<(), RenderError>;
     fn trim_idle_resources_native(&mut self) -> Result<(), RenderError>;
     fn last_gpu_time_us_native(&self) -> f64;
+    fn last_gpu_time_us_opt_native(&self) -> Option<f64>;
+    fn flush_gpu_and_read_time_us_native(&mut self) -> Option<f64>;
     fn readback_native(&mut self) -> Result<RgbaImage, RenderError>;
     fn batch_rebuilds_native(&self) -> u64;
     fn kawase_pass_count_native(&self) -> u64;
@@ -94,6 +96,12 @@ macro_rules! impl_platform_renderer {
             }
             fn last_gpu_time_us_native(&self) -> f64 {
                 self.last_gpu_time_us()
+            }
+            fn last_gpu_time_us_opt_native(&self) -> Option<f64> {
+                self.last_gpu_time_us_opt()
+            }
+            fn flush_gpu_and_read_time_us_native(&mut self) -> Option<f64> {
+                self.flush_gpu_and_read_time_us()
             }
             fn readback_native(&mut self) -> Result<RgbaImage, RenderError> {
                 self.readback()
@@ -214,6 +222,14 @@ impl<R: PlatformRenderer> RendererBackend for NativeRenderer<R> {
 
     fn last_gpu_time_us(&self) -> f64 {
         self.0.last_gpu_time_us_native()
+    }
+
+    fn last_gpu_time_us_opt(&self) -> Option<f64> {
+        self.0.last_gpu_time_us_opt_native()
+    }
+
+    fn flush_gpu_and_read_time_us(&mut self) -> Option<f64> {
+        self.0.flush_gpu_and_read_time_us_native()
     }
 
     fn readback(&mut self) -> Result<RgbaImage, RenderError> {

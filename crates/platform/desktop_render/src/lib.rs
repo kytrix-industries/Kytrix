@@ -7,6 +7,8 @@ pub mod linux;
 pub mod macos;
 pub mod packet;
 #[cfg(test)]
+mod packet_tests;
+#[cfg(test)]
 mod render_tests;
 #[cfg(target_os = "windows")]
 pub mod windows;

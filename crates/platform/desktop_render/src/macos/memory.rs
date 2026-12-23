@@ -699,8 +699,13 @@ impl FrameRing {
         self.max_observed_in_flight
     }
 
+    pub(crate) fn last_gpu_time_us_opt(&self) -> Option<f64> {
+        let ns = self.last_gpu_time_ns.load(Ordering::Relaxed);
+        (ns > 0).then(|| ns as f64 / 1000.0)
+    }
+
     pub(crate) fn last_gpu_time_us(&self) -> f64 {
-        self.last_gpu_time_ns.load(Ordering::Relaxed) as f64 / 1000.0
+        self.last_gpu_time_us_opt().unwrap_or(0.0)
     }
 
     pub(crate) fn upload_arena_realloc_count(&self) -> u64 {

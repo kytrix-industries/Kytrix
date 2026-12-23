@@ -47,6 +47,7 @@ pub struct DisplayList {
     pub items: Vec<RenderBatch>,
     clip_stack: Vec<u32>,
     image_index: AHashMap<(ResourceId, u32, u32), u32>,
+    kids_scratch: Vec<NodeId>,
 }
 
 impl DisplayList {
@@ -308,11 +309,13 @@ pub(crate) fn paint_scene(
     w.hitboxes_mut().clear();
     w.motion_mut().clear();
     w.clear_culled_clip_roots();
-    Painter {
+    let mut kids_buf = std::mem::take(&mut w.display_list_mut().kids_scratch);
+    kids_buf.clear();
+    let mut painter = Painter {
         w,
         shaper,
         atlas,
-        kids_buf: Vec::with_capacity(256),
+        kids_buf,
         focused_node,
         focus_visible,
         caret_visible,
@@ -320,8 +323,8 @@ pub(crate) fn paint_scene(
         gpu_fence,
         parent_row_cy: f32::NAN,
         parent_row_center: false,
-    }
-    .paint_node(
+    };
+    painter.paint_node(
         root,
         PaintWalk {
             scroll: Vec2::ZERO,
@@ -332,6 +335,9 @@ pub(crate) fn paint_scene(
             clip_aabb: [0.0, 0.0, vp[0] as f32, vp[1] as f32],
         },
     );
+    let mut kids_buf = painter.kids_buf;
+    kids_buf.clear();
+    painter.w.display_list_mut().kids_scratch = kids_buf;
 }
 
 impl Painter<'_> {
@@ -346,10 +352,17 @@ impl Painter<'_> {
         if w.op <= 0.0 {
             return;
         }
+        let dpr = self.dpr;
         let (
             clip,
             geom,
-            vis,
+            node_op,
+            vis_transform,
+            has_bd,
+            has_vis_out,
+            vis_focus_ring,
+            radii,
+            vis_opt,
             kind,
             child_cnt,
             editor_descendants,
@@ -361,10 +374,11 @@ impl Painter<'_> {
             align_self,
         ) = {
             let c = self.w.tree().slot(node).expect("live node");
+            let node_op = c.visual_style.opacity.clamp(0.0, 1.0);
             if c.layout_style.taffy.display == taffy::style::Display::None
                 || c.geometry.overflow_hidden
                 || !c.inherited_style.visible
-                || c.visual_style.opacity.clamp(0.0, 1.0) <= 0.0
+                || node_op <= 0.0
             {
                 return;
             }
@@ -384,10 +398,25 @@ impl Painter<'_> {
             } else {
                 None
             };
+            let vs = &*c.visual_style;
+            let has_bd = vs.backdrop_blur.0 > 0.0;
+            let has_vis_out = vs.shadow.is_some() || vs.focus_ring.is_some();
+            let has_box_paint = has_bd
+                || !vs.background.is_transparent()
+                || vs.gradient.is_some()
+                || (vs.border.width.0 > 0.0 && !vs.border.color.is_transparent())
+                || vs.shadow.is_some();
+            let vis_opt = has_box_paint.then(|| Arc::clone(&c.visual_style));
             (
                 c.layout_style.clip,
                 c.geometry,
-                Arc::clone(&c.visual_style),
+                node_op,
+                vs.transform,
+                has_bd,
+                has_vis_out,
+                vs.focus_ring,
+                vs.corner_radius,
+                vis_opt,
                 c.kind,
                 c.children.len(),
                 c.editor_descendants,
@@ -400,7 +429,6 @@ impl Painter<'_> {
                 align_self,
             )
         };
-        let (dpr, node_op) = (self.dpr, vis.opacity.clamp(0.0, 1.0));
         let dr = [
             geom.physical_rect[0] - (w.scroll.x * dpr).round(),
             geom.physical_rect[1] - (w.scroll.y * dpr).round(),
@@ -416,15 +444,14 @@ impl Painter<'_> {
                 .get(&node)
                 .map_or_else(PaintStateMeta::default, PaintStateMeta::from_style)
         };
-        let static_tf = vis.transform.to_affine(lr);
+        let static_tf = vis_transform.to_affine(lr);
         let has_static_tf = !static_tf.is_identity();
-        let has_bd = vis.backdrop_blur.0 > 0.0;
         let (snap, has_binding, active_opacity, affine_anim) =
             self.w.timeline().node_paint_motion(node);
         if has_binding && snap.opacity.is_some_and(|o| o <= 0.0) && !active_opacity {
             return;
         }
-        let has_out = vis.shadow.is_some() || vis.focus_ring.is_some() || st.has_out;
+        let has_out = has_vis_out || st.has_out;
         if clip != Clip::None
             && editor_descendants == 0
             && !has_out
@@ -481,7 +508,6 @@ impl Painter<'_> {
                 .display_list_mut()
                 .push_layer(dr, node_op * w.op, layer_slot);
         }
-        let radii = vis.corner_radius;
         let min_half = dr[2].min(dr[3]) * 0.5;
         let dev_r = radii.to_array().map(|r| {
             if r <= 0.0 {
@@ -522,12 +548,23 @@ impl Painter<'_> {
             );
         }
         let is_fg_tinted = matches!(kind, NodeKind::Image(_) | NodeKind::Text(_));
-        if on_screen || has_out || has_bd {
+        let needs_box_visual = vis_opt.is_some()
+            || (!is_fg_tinted
+                && (st.present || snap.fill.is_some() || snap.border_color.is_some()));
+        if needs_box_visual && (on_screen || has_out || has_bd) {
             let active_shadow = (!is_fg_tinted)
                 .then(|| self.w.resolved_state_shadow(node))
                 .flatten();
+            let default_vis;
+            let vis_ref = match vis_opt.as_deref() {
+                Some(v) => v,
+                None => {
+                    default_vis = VisualStyle::default();
+                    &default_vis
+                }
+            };
             self.emit_box_visual(
-                &vis,
+                vis_ref,
                 if is_fg_tinted {
                     PaintStateMeta::default()
                 } else {
@@ -707,7 +744,7 @@ impl Painter<'_> {
         if clip_pushed {
             self.w.display_list_mut().pop_clip();
         }
-        let ring = vis.focus_ring.or_else(|| {
+        let ring = vis_focus_ring.or_else(|| {
             self.focus_visible
                 .then_some(st.focus_ring)
                 .flatten()
@@ -935,14 +972,13 @@ impl Painter<'_> {
             0.0
         };
         let max_w = (lw > 0.0).then_some((lw - res).max(1.0) + 0.01);
-        let shaped = match c_opt {
-            Some(c) => self.shaper.shape(&c.text, &c.spans, style, max_w),
-            None => self.shaper.shape("", &[], style, max_w),
-        };
-        let ed_style = ed_opt.map(|_| style.clone());
         let dpr = self.dpr;
         if let Some(ed_id) = ed_opt {
-            let ed_style = ed_style.expect("editor style");
+            let ed_style = style.clone();
+            let shaped = match c_opt {
+                Some(c) => self.shaper.shape(&c.text, &c.spans, style, max_w),
+                None => self.shaper.shape("", &[], style, max_w),
+            };
             let (focused, d_lo, d_hi, soff, aff, c_byte, c_col, s_col, ph_col, ph_shaped) = {
                 let ed = self.w.editors_mut().get_mut(&ed_id).expect("mapped editor");
                 let focused = self.focused_node == Some(ed_id);
@@ -1000,9 +1036,33 @@ impl Painter<'_> {
                 }
             }
             if let Some(ref ps) = ph_shaped {
-                self.emit_glyphs(ps, tdr, op, text_mid, Some(ph_col));
+                emit_glyphs_into(
+                    self.w,
+                    self.atlas,
+                    ps,
+                    GlyphEmit {
+                        dpr,
+                        gpu_fence: self.gpu_fence,
+                        dr: tdr,
+                        op,
+                        mid: text_mid,
+                        color_override: Some(ph_col),
+                    },
+                );
             } else if text_len > 0 {
-                self.emit_glyphs(&shaped, tdr, op, inherit_mid, base_color);
+                emit_glyphs_into(
+                    self.w,
+                    self.atlas,
+                    &shaped,
+                    GlyphEmit {
+                        dpr,
+                        gpu_fence: self.gpu_fence,
+                        dr: tdr,
+                        op,
+                        mid: inherit_mid,
+                        color_override: base_color,
+                    },
+                );
             }
             if focused {
                 let cr = if shaped.lines.is_empty() {
@@ -1036,6 +1096,11 @@ impl Painter<'_> {
                 self.emit_solid(caret_rect, [0.5 * dpr; 4], premul_opt(c_col, op), caret_mid);
             }
         } else {
+            let gpu_fence = self.gpu_fence;
+            let shaped = match c_opt {
+                Some(c) => self.shaper.shape(&c.text, &c.spans, style, max_w),
+                None => self.shaper.shape("", &[], style, max_w),
+            };
             let mut tr = dr;
             let mut cjk_row_center_y = None;
             if let [l] = shaped.lines.as_slice()
@@ -1058,7 +1123,7 @@ impl Painter<'_> {
                         run.embolden,
                         dpr < 2.0,
                         &run.normalized_coords,
-                        self.gpu_fence,
+                        gpu_fence,
                     )
                 {
                     tr[1] = (cy + actual_mid).round() - run.baseline * dpr;
@@ -1067,206 +1132,227 @@ impl Painter<'_> {
                     tr[1] = target_center_y - opt_center(l, style_fs) * dpr;
                 }
             }
+            let emit = GlyphEmit {
+                dpr,
+                gpu_fence,
+                dr: tr,
+                op,
+                mid: text_mid,
+                color_override: base_color,
+            };
             if let Some(cy) = cjk_row_center_y {
-                self.emit_glyphs_cjk_centered(&shaped, tr, op, text_mid, cy, base_color);
+                emit_glyphs_cjk_centered_into(self.w, self.atlas, &shaped, emit, cy);
             } else {
-                self.emit_glyphs(&shaped, tr, op, text_mid, base_color);
+                emit_glyphs_into(self.w, self.atlas, &shaped, emit);
             }
         }
     }
+}
 
-    #[inline(never)]
-    fn emit_glyphs_cjk_centered(
-        &mut self,
-        shaped: &ShapedParagraph,
-        dr: [f32; 4],
-        op: f32,
-        mid: u32,
-        cy: f32,
-        color_override: Option<Color>,
-    ) {
-        let (dpr, atlas_sz) = (self.dpr, self.atlas.page_size() as f32);
-        let hint_grid = dpr < 2.0;
-        let cid = self.w.display_list().current_clip();
-        let runs = shaped.lines.first().map_or(&[][..], |l| l.runs.as_slice());
-        let mut entries: SmallVec<[(usize, f32, f32, crate::text::atlas::AtlasEntry); 16]> =
-            SmallVec::new();
-        let (mut min_top_rel, mut max_bot_rel) = (i32::MAX, i32::MIN);
-        for (run_idx, run) in runs.iter().enumerate() {
-            let dev_fs = run.font_size * dpr;
-            for g in &run.glyphs {
-                let gx = dr[0] + g.x * dpr;
-                let subpx = if hint_grid {
-                    0
-                } else {
-                    ((gx.fract().rem_euclid(1.0) * 4.0).floor() as u8).min(3)
-                };
-                let key = GlyphKey::new(
-                    run.font_key,
-                    g.glyph_id,
-                    dev_fs,
-                    subpx,
-                    run.skew_deg,
-                    run.embolden,
-                    hint_grid,
-                    &run.normalized_coords,
-                );
-                if let Some(e) = self.atlas.get_or_rasterize(
-                    &run.font_data,
-                    key,
-                    &run.normalized_coords,
-                    self.gpu_fence,
-                ) {
-                    if run.has_cjk && e.width > 0 && e.height > 0 {
-                        let (top_rel, bot_rel) = self.atlas.ink_y_bounds(e);
-                        min_top_rel = min_top_rel.min(top_rel);
-                        max_bot_rel = max_bot_rel.max(bot_rel);
-                    }
-                    entries.push((run_idx, gx, g.y, e));
-                }
-            }
-        }
-        let gy_snapped = (min_top_rel <= max_bot_rel).then(|| {
-            let actual_mid = -((min_top_rel + max_bot_rel) as f32 * 0.5);
-            (cy + actual_mid).round()
-        });
-        for (run_idx, gx, g_y, e) in entries {
-            let run = &runs[run_idx];
-            let col = premul_opt(color_override.unwrap_or(run.color), op);
-            let gy = gy_snapped.map_or(dr[1] + (run.baseline + g_y) * dpr, |b| b + g_y * dpr);
-            let q = TexQuad::glyph(
-                [
-                    gx.floor() + e.bearing_x as f32,
-                    gy.round() - e.bearing_y as f32,
-                ],
-                [e.x, e.y, e.width, e.height],
-                atlas_sz,
-                col,
-                cid,
-                mid,
-                e.kind == AtlasKind::Color,
-            );
-            self.w
-                .display_list_mut()
-                .emit_tex_quad(q, TexSource::Atlas(e.page));
-        }
-        for run in runs {
-            if run.advance > 0.0 && run.underline {
-                let base = gy_snapped.unwrap_or(dr[1] + run.baseline * dpr);
-                let r = [
-                    (dr[0] + run.x_start * dpr).round(),
-                    (base + run.descent * 0.35 * dpr).round(),
-                    (run.advance * dpr).round().max(1.0),
-                    snap_hairline_px(1.0, dpr),
-                ];
-                self.emit_solid(
-                    r,
-                    [0.0; 4],
-                    premul_opt(color_override.unwrap_or(run.color), op),
-                    mid,
-                );
-            }
-        }
-    }
+#[derive(Clone, Copy)]
+struct GlyphEmit {
+    dpr: f32,
+    gpu_fence: u64,
+    dr: [f32; 4],
+    op: f32,
+    mid: u32,
+    color_override: Option<Color>,
+}
 
-    #[inline]
-    fn emit_glyphs(
-        &mut self,
-        shaped: &ShapedParagraph,
-        dr: [f32; 4],
-        op: f32,
-        mid: u32,
-        color_override: Option<Color>,
-    ) {
-        let dpr = self.dpr;
-        let inv = 1.0 / (self.atlas.page_size() as f32).max(1.0);
-        let hint_grid = dpr < 2.0;
-        let cid = self.w.display_list().current_clip();
-        for run in shaped.lines.iter().flat_map(|l| &l.runs) {
-            let col = premul_opt(color_override.unwrap_or(run.color), op);
-            let dev_fs = run.font_size * dpr;
-            let base_key = GlyphKey::new(
+#[inline(never)]
+fn emit_glyphs_cjk_centered_into(
+    w: &mut Window,
+    atlas: &mut GlyphAtlas,
+    shaped: &ShapedParagraph,
+    emit: GlyphEmit,
+    cy: f32,
+) {
+    let GlyphEmit {
+        dpr,
+        gpu_fence,
+        dr,
+        op,
+        mid,
+        color_override,
+    } = emit;
+    let atlas_sz = atlas.page_size() as f32;
+    let hint_grid = dpr < 2.0;
+    let cid = w.display_list().current_clip();
+    let runs = shaped.lines.first().map_or(&[][..], |l| l.runs.as_slice());
+    let mut entries: SmallVec<[(usize, f32, f32, crate::text::atlas::AtlasEntry); 16]> =
+        SmallVec::new();
+    let (mut min_top_rel, mut max_bot_rel) = (i32::MAX, i32::MIN);
+    for (run_idx, run) in runs.iter().enumerate() {
+        let dev_fs = run.font_size * dpr;
+        for g in &run.glyphs {
+            let gx = dr[0] + g.x * dpr;
+            let subpx = if hint_grid {
+                0
+            } else {
+                ((gx.fract().rem_euclid(1.0) * 4.0).floor() as u8).min(3)
+            };
+            let key = GlyphKey::new(
                 run.font_key,
-                0,
+                g.glyph_id,
                 dev_fs,
-                0,
+                subpx,
                 run.skew_deg,
                 run.embolden,
                 hint_grid,
                 &run.normalized_coords,
             );
-            let run_base_y = dr[1] + run.baseline * dpr;
-            let dl = self.w.display_list_mut();
-            dl.tex_quads.reserve(run.glyphs.len());
-            let mut batch_page: Option<u16> = None;
-            let mut batch_start = dl.tex_quads.len() as u32;
-            let mut batch_count = 0u32;
-            for g in &run.glyphs {
-                let (gx, gy) = (dr[0] + g.x * dpr, run_base_y + g.y * dpr);
-                let gxf = gx.floor();
-                let mut key = base_key;
-                key.glyph_id = g.glyph_id;
-                if !hint_grid {
-                    key.subpx_x = (((gx - gxf) * 4.0) as u8).min(3);
+            if let Some(e) =
+                atlas.get_or_rasterize(&run.font_data, key, &run.normalized_coords, gpu_fence)
+            {
+                if run.has_cjk && e.width > 0 && e.height > 0 {
+                    let (top_rel, bot_rel) = atlas.ink_y_bounds(e);
+                    min_top_rel = min_top_rel.min(top_rel);
+                    max_bot_rel = max_bot_rel.max(bot_rel);
                 }
-                if let Some(e) = self.atlas.get_or_rasterize(
-                    &run.font_data,
-                    key,
-                    &run.normalized_coords,
-                    self.gpu_fence,
-                ) {
-                    if batch_page != Some(e.page) {
-                        if let Some(prev_page) = batch_page {
-                            dl.push_tex_quad_batch(
-                                batch_start,
-                                batch_count,
-                                TexSource::Atlas(prev_page),
-                            );
-                        }
-                        batch_page = Some(e.page);
-                        batch_start = dl.tex_quads.len() as u32;
-                        batch_count = 0;
+                entries.push((run_idx, gx, g.y, e));
+            }
+        }
+    }
+    let gy_snapped = (min_top_rel <= max_bot_rel).then(|| {
+        let actual_mid = -((min_top_rel + max_bot_rel) as f32 * 0.5);
+        (cy + actual_mid).round()
+    });
+    for (run_idx, gx, g_y, e) in entries {
+        let run = &runs[run_idx];
+        let col = premul_opt(color_override.unwrap_or(run.color), op);
+        let gy = gy_snapped.map_or(dr[1] + (run.baseline + g_y) * dpr, |b| b + g_y * dpr);
+        let q = TexQuad::glyph(
+            [
+                gx.floor() + e.bearing_x as f32,
+                gy.round() - e.bearing_y as f32,
+            ],
+            [e.x, e.y, e.width, e.height],
+            atlas_sz,
+            col,
+            cid,
+            mid,
+            e.kind == AtlasKind::Color,
+        );
+        w.display_list_mut()
+            .emit_tex_quad(q, TexSource::Atlas(e.page));
+    }
+    for run in runs {
+        if run.advance > 0.0 && run.underline {
+            let base = gy_snapped.unwrap_or(dr[1] + run.baseline * dpr);
+            let r = [
+                (dr[0] + run.x_start * dpr).round(),
+                (base + run.descent * 0.35 * dpr).round(),
+                (run.advance * dpr).round().max(1.0),
+                snap_hairline_px(1.0, dpr),
+            ];
+            let col = premul_opt(color_override.unwrap_or(run.color), op);
+            w.display_list_mut()
+                .emit_quad(EffectQuad::solid(r, [0.0; 4], col, cid, mid));
+        }
+    }
+}
+
+#[inline]
+fn emit_glyphs_into(
+    w: &mut Window,
+    atlas: &mut GlyphAtlas,
+    shaped: &ShapedParagraph,
+    emit: GlyphEmit,
+) {
+    let GlyphEmit {
+        dpr,
+        gpu_fence,
+        dr,
+        op,
+        mid,
+        color_override,
+    } = emit;
+    let inv = 1.0 / (atlas.page_size() as f32).max(1.0);
+    let hint_grid = dpr < 2.0;
+    let cid = w.display_list().current_clip();
+    for run in shaped.lines.iter().flat_map(|l| &l.runs) {
+        let col = premul_opt(color_override.unwrap_or(run.color), op);
+        let dev_fs = run.font_size * dpr;
+        let base_key = GlyphKey::new(
+            run.font_key,
+            0,
+            dev_fs,
+            0,
+            run.skew_deg,
+            run.embolden,
+            hint_grid,
+            &run.normalized_coords,
+        );
+        let run_base_y = dr[1] + run.baseline * dpr;
+        let run_base_y_round = run_base_y.round();
+        let dl = w.display_list_mut();
+        dl.tex_quads.reserve(run.glyphs.len());
+        let mut batch_page: Option<u16> = None;
+        let mut batch_start = dl.tex_quads.len() as u32;
+        let mut batch_count = 0u32;
+        for g in &run.glyphs {
+            let gx = dr[0] + g.x * dpr;
+            let gxf = gx.floor();
+            let gyr = if g.y == 0.0 {
+                run_base_y_round
+            } else {
+                (run_base_y + g.y * dpr).round()
+            };
+            let mut key = base_key;
+            key.glyph_id = g.glyph_id;
+            if !hint_grid {
+                key.subpx_x = (((gx - gxf) * 4.0) as u8).min(3);
+            }
+            if let Some(e) =
+                atlas.get_or_rasterize(&run.font_data, key, &run.normalized_coords, gpu_fence)
+            {
+                if batch_page != Some(e.page) {
+                    if let Some(prev_page) = batch_page {
+                        dl.push_tex_quad_batch(
+                            batch_start,
+                            batch_count,
+                            TexSource::Atlas(prev_page),
+                        );
                     }
-                    let ax = f32::from(e.x);
-                    let ay = f32::from(e.y);
-                    let aw = f32::from(e.width);
-                    let ah = f32::from(e.height);
-                    dl.tex_quads.push(TexQuad {
-                        rect: [
-                            gxf + e.bearing_x as f32,
-                            gy.round() - e.bearing_y as f32,
-                            aw,
-                            ah,
-                        ],
-                        uv: [ax * inv, ay * inv, (ax + aw) * inv, (ay + ah) * inv],
-                        color: col,
-                        radii: [0.0; 4],
-                        meta: [
-                            cid,
-                            mid,
-                            if e.kind == AtlasKind::Color {
-                                TexQuad::MODE_COLOR
-                            } else {
-                                TexQuad::MODE_MASK
-                            },
-                            0,
-                        ],
-                    });
-                    batch_count += 1;
+                    batch_page = Some(e.page);
+                    batch_start = dl.tex_quads.len() as u32;
+                    batch_count = 0;
                 }
+                let ax = f32::from(e.x);
+                let ay = f32::from(e.y);
+                let aw = f32::from(e.width);
+                let ah = f32::from(e.height);
+                dl.tex_quads.push(TexQuad {
+                    rect: [gxf + e.bearing_x as f32, gyr - e.bearing_y as f32, aw, ah],
+                    uv: [ax * inv, ay * inv, (ax + aw) * inv, (ay + ah) * inv],
+                    color: col,
+                    radii: [0.0; 4],
+                    meta: [
+                        cid,
+                        mid,
+                        if e.kind == AtlasKind::Color {
+                            TexQuad::MODE_COLOR
+                        } else {
+                            TexQuad::MODE_MASK
+                        },
+                        0,
+                    ],
+                });
+                batch_count += 1;
             }
-            if let Some(last_page) = batch_page {
-                dl.push_tex_quad_batch(batch_start, batch_count, TexSource::Atlas(last_page));
-            }
-            if run.advance > 0.0 && run.underline {
-                let r = [
-                    (dr[0] + run.x_start * dpr).round(),
-                    (dr[1] + (run.baseline + run.descent * 0.35) * dpr).round(),
-                    (run.advance * dpr).round().max(1.0),
-                    snap_hairline_px(1.0, dpr),
-                ];
-                self.emit_solid(r, [0.0; 4], col, mid);
-            }
+        }
+        if let Some(last_page) = batch_page {
+            dl.push_tex_quad_batch(batch_start, batch_count, TexSource::Atlas(last_page));
+        }
+        if run.advance > 0.0 && run.underline {
+            let r = [
+                (dr[0] + run.x_start * dpr).round(),
+                (dr[1] + (run.baseline + run.descent * 0.35) * dpr).round(),
+                (run.advance * dpr).round().max(1.0),
+                snap_hairline_px(1.0, dpr),
+            ];
+            w.display_list_mut()
+                .emit_quad(EffectQuad::solid(r, [0.0; 4], col, cid, mid));
         }
     }
 }
