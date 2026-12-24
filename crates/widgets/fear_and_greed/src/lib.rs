@@ -14,6 +14,8 @@ mod config_tests;
 #[cfg(test)]
 mod model_tests;
 #[cfg(test)]
+mod scene_tests;
+#[cfg(test)]
 mod service_tests;
 #[cfg(test)]
 mod viewport_tests;

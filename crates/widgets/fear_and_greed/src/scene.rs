@@ -5,27 +5,29 @@ use ui::{
         PolylineLayer,
     },
     color::Color,
-    finance::plot_frame::{
-        NiceScale, PlotRect, compute_nice_scale, push_horizontal_grid, push_vertical_crosshair,
-    },
-    math::{LogicalPoint, px},
+    finance::plot_frame::{NiceScale, PlotRect, compute_nice_scale, push_horizontal_grid},
+    math::{LogicalPoint, clamp_f64, px},
     theme::Theme,
 };
+use widget::services::LanguageState;
 
 use crate::{
     analytics::{AlignedPriceSeries, CnnFactorStore, DualMarketAnalytics, MarketSeriesStore},
     config::SentimentMarket,
     model::{
-        SentimentLevel, format_indicator_value, format_point_date, format_score_hover,
-        format_short_date, score_bps_to_f64,
+        SentimentLevel, cnn_indicator_name_key, cnn_indicator_ref_label_key,
+        format_indicator_value, format_point_date, format_score_hover, format_short_date,
+        score_bps_to_f64,
     },
     viewport::{SentimentViewport, SentimentXProjection},
 };
 
+pub const HUD_TOP_CLEARANCE_PX: f32 = 24.0;
 pub const PLOT_PAD_LEFT: f32 = 8.0;
 pub const PLOT_PAD_RIGHT: f32 = 8.0;
-pub const PLOT_PAD_TOP: f32 = 12.0;
-pub const PLOT_PAD_BOTTOM: f32 = 10.0;
+pub const PLOT_PAD_BOTTOM: f32 = 8.0;
+pub const MAX_OVERVIEW_LEGEND_ITEMS: usize = 5;
+pub const MAX_FACTOR_LEGEND_ITEMS: usize = 2;
 
 #[derive(Clone, Debug, Default)]
 pub struct SentimentSceneScratch {
@@ -70,14 +72,63 @@ pub struct YAxisGeometry {
     pub accent_color: Color,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct LegendItem {
+    pub swatch: Color,
+    pub dashed: bool,
+    pub label: SmolStr,
+}
+
+impl Default for LegendItem {
+    fn default() -> Self {
+        Self {
+            swatch: Color::TRANSPARENT,
+            dashed: false,
+            label: SmolStr::new_static(""),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChartLegend<const N: usize> {
+    pub items: [LegendItem; N],
+    pub len: usize,
+}
+
+impl<const N: usize> Default for ChartLegend<N> {
+    fn default() -> Self {
+        Self {
+            items: std::array::from_fn(|_| LegendItem::default()),
+            len: 0,
+        }
+    }
+}
+
+impl<const N: usize> ChartLegend<N> {
+    pub fn as_slice(&self) -> &[LegendItem] {
+        &self.items[..self.len.min(N)]
+    }
+
+    fn push(&mut self, item: LegendItem) {
+        if self.len < N {
+            self.items[self.len] = item;
+            self.len += 1;
+        }
+    }
+}
+
+pub type OverviewLegend = ChartLegend<MAX_OVERVIEW_LEGEND_ITEMS>;
+pub type FactorLegend = ChartLegend<MAX_FACTOR_LEGEND_ITEMS>;
+
 #[derive(Clone, Debug)]
 pub struct OverviewBaseScene {
     pub content: ChartContent,
-    pub left_axis: YAxisGeometry,
-    pub right_axis: Option<YAxisGeometry>,
+    pub right_axis: YAxisGeometry,
+    pub left_axis: Option<YAxisGeometry>,
     pub x_ticks: Vec<XTick>,
-    pub latest_left_badge: Option<(f32, SmolStr, Color)>,
     pub latest_right_badge: Option<(f32, SmolStr, Color)>,
+    pub latest_left_badge: Option<(f32, SmolStr, Color)>,
+    pub legend: OverviewLegend,
     pub proj: SentimentXProjection,
     pub visible: (usize, usize),
     pub plot: PlotRect,
@@ -85,6 +136,10 @@ pub struct OverviewBaseScene {
     pub max_idx: Option<usize>,
     pub price_bounds: Option<(f64, f64, bool)>,
     pub price_scale: Option<NiceScale>,
+    pub show_ma7: bool,
+    pub show_ma30: bool,
+    pub show_cross_market: bool,
+    pub show_price_overlay: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -110,8 +165,8 @@ pub struct OverviewHoverFrame {
     pub snapped_x: f32,
     pub crosshair_y: f32,
     pub hover_content: ChartContent,
-    pub left_pill: (f32, SmolStr, Color),
-    pub right_pill: Option<(f32, SmolStr, Color)>,
+    pub right_pill: (f32, SmolStr, Color),
+    pub left_pill: Option<(f32, SmolStr, Color)>,
     pub x_pill: (f32, SmolStr),
     pub payload: OverviewHoverPayload,
 }
@@ -119,9 +174,10 @@ pub struct OverviewHoverFrame {
 #[derive(Clone, Debug)]
 pub struct FactorBaseScene {
     pub content: ChartContent,
-    pub left_axis: YAxisGeometry,
+    pub right_axis: YAxisGeometry,
     pub x_ticks: Vec<XTick>,
-    pub latest_badge: Option<(f32, SmolStr, Color)>,
+    pub latest_right_badge: Option<(f32, SmolStr, Color)>,
+    pub legend: FactorLegend,
     pub proj: SentimentXProjection,
     pub plot: PlotRect,
     pub scale: NiceScale,
@@ -142,15 +198,15 @@ pub struct FactorHoverFrame {
     pub snapped_x: f32,
     pub crosshair_y: f32,
     pub hover_content: ChartContent,
-    pub left_pill: (f32, SmolStr, Color),
+    pub right_pill: (f32, SmolStr, Color),
     pub x_pill: (f32, SmolStr),
     pub payload: FactorHoverPayload,
 }
 
 pub fn make_plot_rect(canvas_w: f32, canvas_h: f32) -> PlotRect {
     let w = (canvas_w - PLOT_PAD_LEFT - PLOT_PAD_RIGHT).max(24.0);
-    let h = (canvas_h - PLOT_PAD_TOP - PLOT_PAD_BOTTOM).max(24.0);
-    PlotRect::new(PLOT_PAD_LEFT, PLOT_PAD_TOP, w, h)
+    let h = (canvas_h - HUD_TOP_CLEARANCE_PX - PLOT_PAD_BOTTOM).max(24.0);
+    PlotRect::new(PLOT_PAD_LEFT, HUD_TOP_CLEARANCE_PX, w, h)
 }
 
 pub fn level_color(level: SentimentLevel, theme: &Theme) -> Color {
@@ -158,15 +214,26 @@ pub fn level_color(level: SentimentLevel, theme: &Theme) -> Color {
 }
 
 pub fn score_to_y(score: f64, plot: PlotRect) -> f32 {
-    plot.value_to_y(score.clamp(0.0, 100.0), 0.0, 100.0)
+    plot.value_to_y(clamp_f64(score, 0.0, 100.0), 0.0, 100.0)
 }
 
 pub fn y_to_score(y: f32, plot: PlotRect) -> f64 {
-    if plot.height <= 0.0 {
+    if !(plot.height.is_finite() && plot.height > 0.0) {
         return 50.0;
     }
-    let norm = (1.0 - f64::from(y - plot.y) / f64::from(plot.height)).clamp(0.0, 1.0);
+    let norm = clamp_f64(
+        1.0 - f64::from(y - plot.y) / f64::from(plot.height),
+        0.0,
+        1.0,
+    );
     norm * 100.0
+}
+
+fn market_legend_key(market: SentimentMarket) -> &'static str {
+    match market {
+        SentimentMarket::Crypto => "widget.fear_and_greed.legend.crypto",
+        SentimentMarket::UsStocks => "widget.fear_and_greed.legend.us_stocks",
+    }
 }
 
 pub fn build_overview_base_scene(
@@ -183,6 +250,7 @@ pub fn build_overview_base_scene(
     show_price_overlay: bool,
     price_log_scale: bool,
     theme: &Theme,
+    lang: &LanguageState,
     scratch: &mut SentimentSceneScratch,
 ) -> OverviewBaseScene {
     scratch.clear();
@@ -248,13 +316,13 @@ pub fn build_overview_base_scene(
         true,
     );
 
-    let left_ticks = [
-        0,
-        thresholds[0],
-        thresholds[1],
-        thresholds[2],
-        thresholds[3],
+    let right_ticks = [
         100,
+        thresholds[3],
+        thresholds[2],
+        thresholds[1],
+        thresholds[0],
+        0,
     ]
     .into_iter()
     .map(|v| AxisTick {
@@ -262,8 +330,8 @@ pub fn build_overview_base_scene(
         label: format_smolstr!("{v}"),
     })
     .collect();
-    let left_axis = YAxisGeometry {
-        ticks: left_ticks,
+    let right_axis = YAxisGeometry {
+        ticks: right_ticks,
         accent_color: palette.text_secondary,
     };
 
@@ -278,10 +346,11 @@ pub fn build_overview_base_scene(
     };
 
     let price_color = theme.series_color(4);
-    let right_axis = price_scale.as_ref().map(|scale| {
+    let left_axis = price_scale.as_ref().map(|scale| {
         let ticks = scale
             .ticks
             .iter()
+            .rev()
             .map(|&v| AxisTick {
                 y: plot.value_to_y(v, scale.min, scale.max),
                 label: if price_log_scale {
@@ -329,7 +398,10 @@ pub fn build_overview_base_scene(
         }
     }
 
-    if show_cross_market && let Some(comp_store) = analytics.comparison_store(store.market) {
+    let comp_store = show_cross_market
+        .then(|| analytics.comparison_store(store.market))
+        .flatten();
+    if let Some(comp_store) = comp_store {
         let alignment = analytics.comparison_alignment(store.market);
         let comp_color = theme.series_color(2).with_opacity(0.82);
         if vis_end > vis_start {
@@ -406,28 +478,6 @@ pub fn build_overview_base_scene(
         &mut content,
     );
 
-    if let Some(min_i) = min_idx
-        && let Some(&bps) = store.scores_bps.get(min_i)
-    {
-        let x = proj.index_to_x(min_i as f64);
-        let y = score_to_y(score_bps_to_f64(bps), plot);
-        let col = level_color(SentimentLevel::from_score_bps(bps, store.market), theme);
-        scratch
-            .discs
-            .push(DiscInstance::new(LogicalPoint::new(px(x), px(y)), 3.2, col));
-    }
-    if let Some(max_i) = max_idx
-        && max_idx != min_idx
-        && let Some(&bps) = store.scores_bps.get(max_i)
-    {
-        let x = proj.index_to_x(max_i as f64);
-        let y = score_to_y(score_bps_to_f64(bps), plot);
-        let col = level_color(SentimentLevel::from_score_bps(bps, store.market), theme);
-        scratch
-            .discs
-            .push(DiscInstance::new(LogicalPoint::new(px(x), px(y)), 3.2, col));
-    }
-
     if let Some(focused_i) = viewport.focused_idx
         && focused_i >= vis_start
         && focused_i < vis_end
@@ -476,7 +526,7 @@ pub fn build_overview_base_scene(
         content.push_discs(scratch.discs.clone());
     }
 
-    let latest_left_badge = store.scores_bps.last().map(|&bps| {
+    let latest_right_badge = store.scores_bps.last().map(|&bps| {
         let y = score_to_y(score_bps_to_f64(bps), plot);
         let lvl = SentimentLevel::from_score_bps(bps, store.market);
         (
@@ -486,7 +536,7 @@ pub fn build_overview_base_scene(
         )
     });
 
-    let latest_right_badge =
+    let latest_left_badge =
         match (price_series, price_scale.as_ref()) {
             (Some(series), Some(scale)) => series
                 .closes
@@ -503,6 +553,50 @@ pub fn build_overview_base_scene(
             _ => None,
         };
 
+    let mut legend = OverviewLegend::default();
+    if !store.is_empty() {
+        let primary_col = store.levels.last().copied().map_or_else(
+            || level_color(store.current_level(), theme),
+            |lvl| level_color(lvl, theme),
+        );
+        legend.push(LegendItem {
+            swatch: primary_col,
+            dashed: false,
+            label: lang.text(market_legend_key(store.market)),
+        });
+        if show_ma7 {
+            legend.push(LegendItem {
+                swatch: theme.series_color(1),
+                dashed: false,
+                label: lang.text("widget.fear_and_greed.legend.ma7"),
+            });
+        }
+        if show_ma30 {
+            legend.push(LegendItem {
+                swatch: theme.series_color(3),
+                dashed: false,
+                label: lang.text("widget.fear_and_greed.legend.ma30"),
+            });
+        }
+        if comp_store.is_some() {
+            legend.push(LegendItem {
+                swatch: theme.series_color(2),
+                dashed: true,
+                label: lang.text(market_legend_key(store.market.other())),
+            });
+        }
+        if show_price_overlay
+            && price_scale.is_some()
+            && let Some(series) = price_series
+        {
+            legend.push(LegendItem {
+                swatch: price_color,
+                dashed: false,
+                label: series.symbol.clone(),
+            });
+        }
+    }
+
     let price_bounds = price_scale
         .as_ref()
         .map(|scale| (scale.min, scale.max, price_log_scale));
@@ -510,11 +604,12 @@ pub fn build_overview_base_scene(
 
     OverviewBaseScene {
         content,
-        left_axis,
         right_axis,
+        left_axis,
         x_ticks,
-        latest_left_badge,
         latest_right_badge,
+        latest_left_badge,
+        legend,
         proj,
         visible: (vis_start, vis_end),
         plot,
@@ -522,6 +617,10 @@ pub fn build_overview_base_scene(
         max_idx,
         price_bounds,
         price_scale,
+        show_ma7,
+        show_ma30,
+        show_cross_market,
+        show_price_overlay,
     }
 }
 
@@ -535,6 +634,8 @@ pub fn evaluate_overview_hover(
     theme: &Theme,
 ) -> Option<OverviewHoverFrame> {
     if store.is_empty()
+        || !local_x.is_finite()
+        || !local_y.is_finite()
         || local_x < base.plot.x
         || local_x > base.plot.x + base.plot.width
         || local_y < base.plot.y
@@ -549,23 +650,8 @@ pub fn evaluate_overview_hover(
     let level = SentimentLevel::from_score_bps(bps, store.market);
     let snapped_x = base.proj.index_to_x(idx as f64);
     let score_y = score_to_y(score_bps_to_f64(bps), base.plot);
-    let palette = theme.palette;
 
     let mut hover_content = ChartContent::new();
-    push_vertical_crosshair(
-        &mut hover_content,
-        base.plot,
-        snapped_x,
-        palette.text_muted.with_opacity(0.65),
-    );
-    push_horizontal_grid(
-        &mut hover_content,
-        base.plot,
-        &[score_y],
-        palette.text_muted.with_opacity(0.45),
-        true,
-    );
-
     let active_col = level_color(level, theme);
     let mut discs = vec![
         DiscInstance::new(
@@ -577,31 +663,32 @@ pub fn evaluate_overview_hover(
     ];
 
     let comparison_market = store.market.other();
-    let (comparison_score_bps, comparison_level) =
-        if let Some(comp_store) = analytics.comparison_store(store.market) {
-            let aligned = analytics
-                .comparison_alignment(store.market)
-                .get(idx)
-                .and_then(|v| *v);
-            if let Some(ci) = aligned
-                && let Some(&comp_bps) = comp_store.scores_bps.get(ci)
-            {
-                let comp_lvl = SentimentLevel::from_score_bps(comp_bps, comparison_market);
-                let comp_y = score_to_y(score_bps_to_f64(comp_bps), base.plot);
-                discs.push(DiscInstance::new(
-                    LogicalPoint::new(px(snapped_x), px(comp_y)),
-                    3.2,
-                    theme.series_color(2),
-                ));
-                (Some(comp_bps), Some(comp_lvl))
-            } else {
-                (None, None)
-            }
+    let (comparison_score_bps, comparison_level) = if base.show_cross_market
+        && let Some(comp_store) = analytics.comparison_store(store.market)
+    {
+        let aligned = analytics
+            .comparison_alignment(store.market)
+            .get(idx)
+            .and_then(|v| *v);
+        if let Some(ci) = aligned
+            && let Some(&comp_bps) = comp_store.scores_bps.get(ci)
+        {
+            let comp_lvl = SentimentLevel::from_score_bps(comp_bps, comparison_market);
+            let comp_y = score_to_y(score_bps_to_f64(comp_bps), base.plot);
+            discs.push(DiscInstance::new(
+                LogicalPoint::new(px(snapped_x), px(comp_y)),
+                3.2,
+                theme.series_color(2),
+            ));
+            (Some(comp_bps), Some(comp_lvl))
         } else {
             (None, None)
-        };
+        }
+    } else {
+        (None, None)
+    };
 
-    let (price_symbol, price_value, price_return_pct, right_pill) =
+    let (price_symbol, price_value, price_return_pct, left_pill) = if base.show_price_overlay {
         match (price_series, base.price_scale.as_ref(), base.price_bounds) {
             (Some(series), Some(scale), Some((_, _, log_scale))) => {
                 let close_opt = series.closes.get(idx).and_then(|v| *v);
@@ -625,7 +712,10 @@ pub fn evaluate_overview_hover(
                 }
             }
             _ => (None, None, None, None),
-        };
+        }
+    } else {
+        (None, None, None, None)
+    };
 
     hover_content.push_discs(discs);
 
@@ -635,8 +725,16 @@ pub fn evaluate_overview_hover(
         score_bps: bps,
         score_label: format_score_hover(bps, store.market),
         level,
-        ma7_bps: store.ma7_bps.get(idx).and_then(|v| *v),
-        ma30_bps: store.ma30_bps.get(idx).and_then(|v| *v),
+        ma7_bps: if base.show_ma7 {
+            store.ma7_bps.get(idx).and_then(|v| *v)
+        } else {
+            None
+        },
+        ma30_bps: if base.show_ma30 {
+            store.ma30_bps.get(idx).and_then(|v| *v)
+        } else {
+            None
+        },
         comparison_market,
         comparison_score_bps,
         comparison_level,
@@ -645,7 +743,7 @@ pub fn evaluate_overview_hover(
         price_return_pct,
     };
 
-    let left_pill = (score_y, format_score_hover(bps, store.market), active_col);
+    let right_pill = (score_y, format_score_hover(bps, store.market), active_col);
     let x_pill = (snapped_x, format_point_date(date));
 
     Some(OverviewHoverFrame {
@@ -653,8 +751,8 @@ pub fn evaluate_overview_hover(
         snapped_x,
         crosshair_y: score_y,
         hover_content,
-        left_pill,
         right_pill,
+        left_pill,
         x_pill,
         payload,
     })
@@ -665,6 +763,7 @@ pub fn build_factor_base_scene(
     canvas_w: f32,
     canvas_h: f32,
     theme: &Theme,
+    lang: &LanguageState,
     scratch: &mut SentimentSceneScratch,
 ) -> FactorBaseScene {
     scratch.clear();
@@ -697,8 +796,10 @@ pub fn build_factor_base_scene(
     );
 
     let ref_color = theme.series_color(1).with_opacity(0.85);
+    let mut has_ref = false;
     for (idx, ref_opt) in factor.references.iter().enumerate() {
         if let Some(ref_v) = ref_opt {
+            has_ref = true;
             let x = proj.index_to_x(idx as f64);
             let y = plot.value_to_y(*ref_v, scale.min, scale.max);
             scratch.points_b.push(LogicalPoint::new(px(x), px(y)));
@@ -745,33 +846,52 @@ pub fn build_factor_base_scene(
         content.push_discs(vec![DiscInstance::new(tip, 3.5, main_color)]);
     }
 
-    let left_ticks = scale
+    let right_ticks = scale
         .ticks
         .iter()
+        .rev()
         .map(|&v| AxisTick {
             y: plot.value_to_y(v, scale.min, scale.max),
             label: format_indicator_value(factor.kind, v),
         })
         .collect();
-    let left_axis = YAxisGeometry {
-        ticks: left_ticks,
+    let right_axis = YAxisGeometry {
+        ticks: right_ticks,
         accent_color: palette.text_secondary,
     };
 
-    let latest_badge = factor.values.last().map(|&val| {
+    let latest_right_badge = factor.values.last().map(|&val| {
         (
             plot.value_to_y(val, scale.min, scale.max),
             format_indicator_value(factor.kind, val),
             main_color,
         )
     });
+
+    let mut legend = FactorLegend::default();
+    if !factor.is_empty() {
+        legend.push(LegendItem {
+            swatch: main_color,
+            dashed: false,
+            label: lang.text(cnn_indicator_name_key(factor.kind)),
+        });
+        if has_ref && let Some(ref_key) = cnn_indicator_ref_label_key(factor.kind) {
+            legend.push(LegendItem {
+                swatch: theme.series_color(1),
+                dashed: true,
+                label: lang.text(ref_key),
+            });
+        }
+    }
+
     let x_ticks = build_date_x_ticks(&factor.dates, &proj, 0, len);
 
     FactorBaseScene {
         content,
-        left_axis,
+        right_axis,
         x_ticks,
-        latest_badge,
+        latest_right_badge,
+        legend,
         proj,
         plot,
         scale,
@@ -786,6 +906,8 @@ pub fn evaluate_factor_hover(
     theme: &Theme,
 ) -> Option<FactorHoverFrame> {
     if factor.is_empty()
+        || !local_x.is_finite()
+        || !local_y.is_finite()
         || local_x < base.plot.x
         || local_x > base.plot.x + base.plot.width
         || local_y < base.plot.y
@@ -799,24 +921,9 @@ pub fn evaluate_factor_hover(
     let date = *factor.dates.get(idx)?;
     let snapped_x = base.proj.index_to_x(idx as f64);
     let y = base.plot.value_to_y(value, base.scale.min, base.scale.max);
-    let palette = theme.palette;
     let active_col = level_color(factor.level(), theme);
 
     let mut hover_content = ChartContent::new();
-    push_vertical_crosshair(
-        &mut hover_content,
-        base.plot,
-        snapped_x,
-        palette.text_muted.with_opacity(0.65),
-    );
-    push_horizontal_grid(
-        &mut hover_content,
-        base.plot,
-        &[y],
-        palette.text_muted.with_opacity(0.45),
-        true,
-    );
-
     let mut discs = vec![
         DiscInstance::new(LogicalPoint::new(px(snapped_x), px(y)), 4.0, active_col)
             .with_glow(4.0, 0.35),
@@ -856,7 +963,7 @@ pub fn evaluate_factor_hover(
         snapped_x,
         crosshair_y: y,
         hover_content,
-        left_pill: (y, value_label, active_col),
+        right_pill: (y, value_label, active_col),
         x_pill: (snapped_x, format_point_date(date)),
         payload,
     })
@@ -870,7 +977,7 @@ pub fn build_factor_sparkline(
 ) -> ChartContent {
     let mut content = ChartContent::new();
     let len = factor.len();
-    if len == 0 || width <= 4.0 || height <= 4.0 {
+    if len == 0 || !(width.is_finite() && width > 4.0) || !(height.is_finite() && height > 4.0) {
         return content;
     }
     let (min_v, max_v) = factor.value_bounds().unwrap_or((0.0, 1.0));
@@ -892,7 +999,7 @@ pub fn build_factor_sparkline(
         } else {
             idx as f32 / (len - 1) as f32
         };
-        let ty = ((val - min_v) / span).clamp(0.0, 1.0) as f32;
+        let ty = clamp_f64((val - min_v) / span, 0.0, 1.0) as f32;
         points.push(LogicalPoint::new(
             px(pad_x + tx * w),
             px(pad_y + (1.0 - ty) * h),
@@ -1062,7 +1169,7 @@ fn push_threshold_colored_curve(
                 f64::from(thresholds[next_band])
             };
             let t = if ds.abs() > 1e-9 {
-                ((threshold_val - s0) / ds).clamp(0.0, 1.0) as f32
+                clamp_f64((threshold_val - s0) / ds, 0.0, 1.0) as f32
             } else {
                 0.5
             };
@@ -1184,7 +1291,7 @@ fn build_date_x_ticks(
     vis_start: usize,
     vis_end: usize,
 ) -> Vec<XTick> {
-    if vis_end <= vis_start || proj.plot_w <= 20.0 {
+    if vis_end <= vis_start || !(proj.plot_w.is_finite() && proj.plot_w > 20.0) {
         return Vec::new();
     }
     let max_labels = ((proj.plot_w / 76.0).floor() as usize).clamp(2, 7);

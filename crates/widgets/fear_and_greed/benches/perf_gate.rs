@@ -1,6 +1,7 @@
 use std::{hint::black_box, sync::Arc, time::Duration};
 
 use data_core::time::UnixMillis;
+use i18n::{locale::Locale, translate::Translate};
 use kytrix_model::{
     domains::{
         CalendarDate, CnnIndicatorKind, CnnIndicatorPoint, CnnIndicatorSeries,
@@ -26,6 +27,7 @@ use ui::{
     headless::HeadlessBackend,
     math::{LogicalPoint, LogicalSize, px},
     perf::PerfSuite,
+    reactive::ReactiveRuntime,
     theme::Theme,
 };
 use widget::{
@@ -36,6 +38,7 @@ use widget::{
         WorkspaceEntry, WorkspaceId, WorkspaceLayout, WorkspacesDocument,
     },
     registry::WidgetRegistry,
+    services::LanguageState,
 };
 use widget_fear_and_greed::{
     analytics::{
@@ -187,6 +190,7 @@ fn spawn_harness(
         HeadlessBackend::Auto,
         move |_, services, host| {
             host.account.set(Some(SmolStr::new_static("perf_acct")));
+            host.venue_states.sync_from_directory(mh.as_ref());
             services.insert::<dyn KytrixDataSource>(kh as Arc<dyn KytrixDataSource>);
             services.insert::<dyn MarketDataSource>(Arc::clone(&mh) as Arc<dyn MarketDataSource>);
             services.insert::<dyn CatalogReader>(Arc::clone(&mh) as Arc<dyn CatalogReader>);
@@ -263,6 +267,11 @@ fn main() {
     let mut vp_1y = SentimentViewport::default();
     vp_1y.apply_range_preset(SentimentRangePreset::Y1, &store_2y.epoch_days);
     let theme = Theme::dark();
+    let mut rt = ReactiveRuntime::new();
+    let lang = LanguageState::new(
+        &mut rt,
+        Translate::new(i18n_locales::catalog::embedded(), Locale::En),
+    );
     let mut scratch = SentimentSceneScratch::default();
 
     let kytrix = Arc::new(InMemoryKytrixHub::new());
@@ -281,7 +290,7 @@ fn main() {
     let binance = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
     let lb_us = VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US);
     let btc = spot_listing(binance, "BTC", "USDT", "BTCUSDT");
-    let spy = spot_listing(lb_us, "SPY", "USD", "SPY.US");
+    let spy = spot_listing(lb_us, "SPY", "USD", "SPY/USD");
     market.set_catalog(Vec::new(), vec![btc.clone(), spy.clone()]);
     market.set_venue_state(VenueId::Binance, VenueLoadState::Loaded);
     market.set_venue_state(VenueId::Longbridge, VenueLoadState::Loaded);
@@ -364,6 +373,7 @@ fn main() {
             true,
             false,
             &theme,
+            &lang,
             &mut scratch,
         );
         black_box(scene.content.layers.len());
@@ -399,7 +409,13 @@ fn main() {
     });
     harness.pump_until_idle(60);
 
-    let plot_rect = harness.rect_of(widget_ref(&harness).overview_view().expect("ov").plot_host);
+    let plot_rect = harness.rect_of(
+        widget_ref(&harness)
+            .overview_view()
+            .expect("ov")
+            .chart
+            .plot_host(),
+    );
     let mut scrub_step = 0usize;
     suite.measure_us("fng_hover_scrub_zero_churn_us", 5, 25, 800.0, || {
         scrub_step += 1;
@@ -416,8 +432,48 @@ fn main() {
         let out = harness.pump_frame(16.6);
         black_box(out.did_paint);
     });
+
+    let fixed_x = plot_rect.origin.x.value() + plot_rect.size.width.value() * 0.5;
+    harness.hover(
+        fixed_x,
+        plot_rect.origin.y.value() + plot_rect.size.height.value() * 0.3,
+    );
+    harness.pump_until_idle(20);
+    let mut same_step = 0usize;
+    suite.measure_us("fng_hover_same_index_noop_us", 5, 25, 200.0, || {
+        same_step += 1;
+        let frac_y = if same_step % 2 == 0 { 0.35 } else { 0.65 };
+        let y = plot_rect.origin.y.value() + plot_rect.size.height.value() * frac_y;
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(fixed_x), px(y)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        black_box(out.did_paint);
+    });
     harness.hover(4.0, 4.0);
     harness.pump_until_idle(60);
+
+    harness.click_node(widget_ref(&harness).toolbar().layers_btn.root());
+    harness.pump_frames(2, 16.6);
+    let ma7_sw = widget_ref(&harness)
+        .layers_popover()
+        .expect("layers popover")
+        .with_ui(|ui| ui.ma7_switch.root())
+        .expect("ui");
+    let ma7_rect = harness.rect_of(ma7_sw);
+    let ma7_cx = ma7_rect.origin.x.value() + ma7_rect.size.width.value() * 0.5;
+    let ma7_cy = ma7_rect.origin.y.value() + ma7_rect.size.height.value() * 0.5;
+    suite.measure_us("fng_layers_popover_toggle_frame_us", 3, 15, 1_200.0, || {
+        harness.headless.click(harness.win, ma7_cx, ma7_cy);
+        let out = harness.pump_frame(16.6);
+        black_box(out.did_paint);
+    });
+    widget_ref(&harness).push_action(ViewAction::ToggleLayersPopover);
+    harness.pump_frames(2, 16.6);
 
     let mut tab_idx = 0usize;
     suite.measure_us("fng_market_tab_switch_us", 3, 15, 3_000.0, || {

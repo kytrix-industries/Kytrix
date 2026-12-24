@@ -294,6 +294,15 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         "widget.volume_heatmap.choose_venue",
         "widget.volume_heatmap.refresh_now",
         "widget.volume_heatmap.select_markets_prompt",
+        "widget.fear_and_greed.freshness_days",
+        "widget.fear_and_greed.freshness_hours",
+        "widget.fear_and_greed.freshness_live",
+        "widget.fear_and_greed.freshness_minutes",
+        "widget.fear_and_greed.info_history",
+        "widget.fear_and_greed.overlay.symbol_empty",
+        "widget.fear_and_greed.overlay.symbol_search",
+        "widget.fear_and_greed.toolbar.more",
+        "widget.fear_and_greed.yearly_extremes",
     ] {
         assert!(
             catalog.try_text(Locale::En, removed_key).is_none(),
@@ -591,6 +600,12 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         "widget.market_heatmap.group.financials",
         "widget.market_heatmap.group.broad_market",
         "error.market_heatmap.timeout",
+        "widget.fear_and_greed.legend.crypto",
+        "widget.fear_and_greed.legend.ma30",
+        "widget.fear_and_greed.legend.ma7",
+        "widget.fear_and_greed.legend.us_stocks",
+        "widget.fear_and_greed.overlay.choose_symbol",
+        "widget.fear_and_greed.overlay.symbol_label",
     ] {
         for locale in Locale::ALL {
             let text = catalog
@@ -694,6 +709,21 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         ("widget.common.venue_disconnected_title", "venue", "Binance"),
         ("widget.common.venue_disconnected_desc", "venue", "Binance"),
         ("widget.common.connect_venue", "venue", "Binance"),
+        (
+            "widget.fear_and_greed.overlay.configure_credentials",
+            "venue",
+            "Longbridge",
+        ),
+        (
+            "widget.fear_and_greed.overlay.connect_venue",
+            "venue",
+            "Binance",
+        ),
+        (
+            "widget.fear_and_greed.overlay.connecting_venue",
+            "venue",
+            "Binance",
+        ),
         ("shell.market_hours.next_pre", "time", "12m"),
         ("shell.market_hours.next_open", "time", "12m"),
         ("shell.market_hours.next_lunch", "time", "12m"),
@@ -892,6 +922,50 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
             .try_text(Locale::ZhCn, "widget.liquidations.audio_tooltip")
             .as_deref(),
         Some("大额强平声音提醒")
+    );
+    assert_eq!(
+        catalog
+            .try_format(
+                Locale::En,
+                "widget.fear_and_greed.updated_at",
+                &[("time", &"2026-12-24 10:00:00"), ("tz", &"UTC")],
+            )
+            .as_deref(),
+        Some("Updated 2026-12-24 10:00:00 (UTC)")
+    );
+    assert_eq!(
+        catalog
+            .try_format(
+                Locale::ZhCn,
+                "widget.fear_and_greed.updated_at",
+                &[("time", &"2026-12-24 10:00:00"), ("tz", &"UTC")],
+            )
+            .as_deref(),
+        Some("更新于 2026-12-24 10:00:00 (UTC)")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::En, "widget.fear_and_greed.legend.crypto")
+            .as_deref(),
+        Some("Crypto FGI")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::ZhCn, "widget.fear_and_greed.legend.crypto")
+            .as_deref(),
+        Some("加密恐惧贪婪")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::En, "widget.fear_and_greed.legend.us_stocks")
+            .as_deref(),
+        Some("US Stocks FGI")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::ZhCn, "widget.fear_and_greed.legend.us_stocks")
+            .as_deref(),
+        Some("美股恐惧贪婪")
     );
 }
 

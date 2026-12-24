@@ -835,6 +835,169 @@ fn arc_gauge_extreme_inputs_tiny_resize_and_reduce_motion_toggle() {
 }
 
 #[test]
+fn arc_gauge_analytical_aa_zero_mesh_hollow_ring_and_palette_diff() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "gauge-aa",
+            LogicalSize::new(px(360.0), px(260.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+
+    let mut gauge = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, theme.clone());
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        ArcGauge::new(48.0, "Neutral", px(116.0), px(76.0))
+            .yesterday_score(Some(42.0))
+            .mount(&mut ctx, root)
+    };
+    let _ = app.step_window(wid, 16.0).expect("init 116x76");
+
+    {
+        let w = app.window(wid).expect("w");
+        let arc = w.chart_content(gauge.arc_node()).expect("arc chart");
+        assert!(
+            !arc.layers.iter().any(|l| matches!(l, ChartLayer::Mesh(_))),
+            "arc_node must contain zero ChartLayer::Mesh"
+        );
+        let arc_polylines: Vec<&PolylineLayer> = arc
+            .layers
+            .iter()
+            .filter_map(|l| match l {
+                ChartLayer::Polyline(pl) => Some(pl),
+                _ => None,
+            })
+            .collect();
+        assert!(arc_polylines.len() >= 12);
+        assert_eq!(
+            arc_polylines.iter().filter(|pl| pl.glow.is_some()).count(),
+            1
+        );
+        assert!(
+            !arc_polylines.iter().any(|pl| pl.color.with_opacity(1.0)
+                == theme.palette.canvas.with_opacity(1.0)
+                && (pl.stroke_width.0 - 3.5).abs() < 1e-3),
+            "arc_node yesterday marker must not emit palette.canvas mask line"
+        );
+
+        let needle = w.chart_content(gauge.needle_node()).expect("needle chart");
+        assert!(
+            !needle
+                .layers
+                .iter()
+                .any(|l| matches!(l, ChartLayer::Mesh(_))),
+            "needle_node must contain zero ChartLayer::Mesh"
+        );
+        assert!(
+            needle
+                .layers
+                .iter()
+                .any(|l| matches!(l, ChartLayer::Polyline(_))),
+            "needle_node must emit pointer tip PolylineLayer"
+        );
+        let needle_discs: Vec<&DiscInstance> = needle
+            .layers
+            .iter()
+            .filter_map(|l| match l {
+                ChartLayer::Discs(ds) => Some(ds.iter()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(needle_discs.len(), 2);
+        assert!(!needle_discs.iter().any(|d| d.color == theme.palette.canvas));
+        assert_eq!(needle_discs[0].color, theme.palette.text_primary);
+        assert!(needle_discs[0].glow.is_some());
+        assert_eq!(needle_discs[1].color, theme.palette.chart_contrast_ink);
+    }
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        let arc_v0 = w.chart_content(gauge.arc_node()).expect("arc").version;
+        let needle_v0 = w
+            .chart_content(gauge.needle_node())
+            .expect("needle")
+            .version;
+
+        assert!(gauge.set_state(
+            w,
+            ArcGaugeState::new(55.0, "Neutral").yesterday_score(Some(42.0)),
+            &theme
+        ));
+        assert_eq!(
+            w.chart_content(gauge.arc_node()).expect("arc").version,
+            arc_v0
+        );
+        assert_eq!(
+            w.chart_content(gauge.needle_node())
+                .expect("needle")
+                .version,
+            needle_v0
+        );
+
+        assert!(gauge.set_state(
+            w,
+            ArcGaugeState::new(72.0, "Greed").yesterday_score(Some(42.0)),
+            &theme
+        ));
+        let arc_v1 = w.chart_content(gauge.arc_node()).expect("arc").version;
+        assert!(arc_v1 > arc_v0);
+        assert_eq!(
+            w.chart_content(gauge.needle_node())
+                .expect("needle")
+                .version,
+            needle_v0
+        );
+
+        let mut alt_arc = theme.clone();
+        let alt_arc_mut = std::sync::Arc::make_mut(&mut alt_arc);
+        alt_arc_mut.palette.control = Color::hex(0x2A2D35);
+        alt_arc_mut.palette.text_dim = Color::hex(0x555860);
+        alt_arc_mut.palette.glow.line_width = 5.5;
+        alt_arc_mut.palette.glow.line_alpha = 0.35;
+        assert!(gauge.set_state(
+            w,
+            ArcGaugeState::new(72.0, "Greed").yesterday_score(Some(42.0)),
+            &alt_arc
+        ));
+        let arc_v2 = w.chart_content(gauge.arc_node()).expect("arc").version;
+        assert!(arc_v2 > arc_v1);
+        assert_eq!(
+            w.chart_content(gauge.needle_node())
+                .expect("needle")
+                .version,
+            needle_v0
+        );
+
+        let mut alt_needle = alt_arc.clone();
+        let alt_needle_mut = std::sync::Arc::make_mut(&mut alt_needle);
+        alt_needle_mut.palette.chart_contrast_ink = Color::hex(0x181A20);
+        alt_needle_mut.palette.glow.beacon_width = 8.0;
+        alt_needle_mut.palette.glow.beacon_alpha = 0.45;
+        assert!(gauge.set_state(
+            w,
+            ArcGaugeState::new(72.0, "Greed").yesterday_score(Some(42.0)),
+            &alt_needle
+        ));
+        assert_eq!(
+            w.chart_content(gauge.arc_node()).expect("arc").version,
+            arc_v2
+        );
+        assert!(
+            w.chart_content(gauge.needle_node())
+                .expect("needle")
+                .version
+                > needle_v0
+        );
+
+        assert!(gauge.set_size(w, px(160.0), px(104.0), &alt_needle));
+    }
+}
+
+#[test]
 fn treemap_uniform_2px_spacing_and_scaled_typography_step() {
     assert_eq!(TREEMAP_GUTTER, 2.0);
     assert_eq!(TREEMAP_GROUP_GUTTER, 2.0);

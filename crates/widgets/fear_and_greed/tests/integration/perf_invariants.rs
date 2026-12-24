@@ -16,7 +16,9 @@ use kytrix_model::{
 };
 use market_model::{
     error::VenueLoadState,
-    instrument::{Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind},
+    instrument::{
+        Instrument, InstrumentSelection, ListingInfo, ListingKey, ListingStatus, QuantityKind,
+    },
     market::Candle,
     memory::InMemoryMarketHub,
     ports::{CatalogReader, MarketDataSource, VenueDirectory},
@@ -154,6 +156,7 @@ struct PerfRig {
     kytrix: Arc<InMemoryKytrixHub>,
     btc_key: ListingKey,
     eth_key: ListingKey,
+    crypto_keys: Vec<ListingKey>,
 }
 
 fn spawn_perf_harness() -> (WidgetHarness, PerfRig) {
@@ -179,17 +182,27 @@ fn spawn_perf_harness() -> (WidgetHarness, PerfRig) {
             let binance = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
             let lb_us = VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US);
             let btc = spot_listing(binance.clone(), "BTC", "USDT", "BTCUSDT");
-            let eth = spot_listing(binance, "ETH", "USDT", "ETHUSDT");
-            let spy = spot_listing(lb_us, "SPY", "USD", "SPY.US");
-            market.set_catalog(Vec::new(), vec![eth.clone(), btc.clone(), spy.clone()]);
+            let eth = spot_listing(binance.clone(), "ETH", "USDT", "ETHUSDT");
+            let spy = spot_listing(lb_us, "SPY", "USD", "SPY/USD");
+            let mut listings = vec![eth.clone(), btc.clone(), spy.clone()];
+            let mut crypto_keys = vec![btc.key.clone(), eth.key.clone()];
+            for i in 2..10 {
+                let sym = format!("SYM{i}USDT");
+                let info = spot_listing(binance.clone(), &format!("SYM{i}"), "USDT", &sym);
+                crypto_keys.push(info.key.clone());
+                listings.push(info);
+            }
+            market.set_catalog(Vec::new(), listings);
             market.set_venue_state(VenueId::Binance, VenueLoadState::Loaded);
             market.set_venue_state(VenueId::Longbridge, VenueLoadState::Loaded);
             {
                 let mut st = market.state.write();
-                st.candles
-                    .insert(btc.key.clone(), Ok(make_daily_candles(500, 50_000)));
-                st.candles
-                    .insert(eth.key.clone(), Ok(make_daily_candles(500, 2_500)));
+                for (i, key) in crypto_keys.iter().enumerate() {
+                    st.candles.insert(
+                        key.clone(),
+                        Ok(make_daily_candles(500, 2_500 + (i as i64) * 500)),
+                    );
+                }
                 st.candles.insert(spy.key, Ok(make_daily_candles(500, 500)));
             }
 
@@ -199,12 +212,14 @@ fn spawn_perf_harness() -> (WidgetHarness, PerfRig) {
                 .insert::<dyn MarketDataSource>(Arc::clone(&market) as Arc<dyn MarketDataSource>);
             services.insert::<dyn CatalogReader>(Arc::clone(&market) as Arc<dyn CatalogReader>);
             services.insert::<dyn VenueDirectory>(Arc::clone(&market) as Arc<dyn VenueDirectory>);
+            host.venue_states.sync_from_directory(market.as_ref());
             host.account.set(Some(SmolStr::new_static("perf-acct")));
 
             *slot_init.lock().expect("rig") = Some(PerfRig {
                 kytrix,
                 btc_key: btc.key,
                 eth_key: eth.key,
+                crypto_keys,
             });
         },
     );
@@ -262,14 +277,20 @@ fn snapshot_counters(w: &FearAndGreedWidget) -> Counters {
 }
 
 #[test]
-fn fourteen_zero_churn_structural_invariants() {
+fn eighteen_zero_churn_structural_invariants() {
     let (mut harness, rig) = spawn_perf_harness();
     harness.pump_until(Duration::from_secs(2), |h| {
         widget_ref(h).snapshot().is_some() && widget_ref(h).overview_view().is_some()
     });
     harness.pump_until_idle(60);
 
-    let plot_rect = harness.rect_of(widget_ref(&harness).overview_view().expect("ov").plot_host);
+    let plot_rect = harness.rect_of(
+        widget_ref(&harness)
+            .overview_view()
+            .expect("ov")
+            .chart
+            .plot_host(),
+    );
 
     let dom_len_steady = harness.dom_nodes().len();
     let c_steady = snapshot_counters(widget_ref(&harness));
@@ -290,17 +311,51 @@ fn fourteen_zero_churn_structural_invariants() {
     assert_eq!(c_steady_after.overview_mounts, c_steady.overview_mounts);
     assert_eq!(c_steady_after.churn, c_steady.churn);
 
-    let ov_gauge_ids = {
+    let (ov_gauge_ids, arc_ver_before, needle_ver_before) = {
         let g = &widget_ref(&harness).overview_view().expect("ov").gauge;
+        let w = harness.window();
         (
-            g.root(),
-            g.arc_node(),
-            g.needle_node(),
-            g.score_node(),
-            g.label_node(),
+            (
+                g.root(),
+                g.arc_node(),
+                g.needle_node(),
+                g.score_node(),
+                g.label_node(),
+            ),
+            w.chart_content(g.arc_node()).map(|c| c.version),
+            w.chart_content(g.needle_node()).map(|c| c.version),
         )
     };
     harness.set_reduce_motion(true);
+    let snap_same_band = make_full_snapshot(500, 7200);
+    {
+        let mut st = rig.kytrix.state.write();
+        st.fear_and_greed = Ok(Some(snap_same_band.clone()));
+        for prod in &st.fear_and_greed_producers {
+            let _ = prod.try_push(snap_same_band.clone());
+        }
+    }
+    harness.pump_until(Duration::from_secs(2), |h| {
+        widget_ref(h).gauge_state_updates() > c_steady_after.gauge
+    });
+    {
+        let g = &widget_ref(&harness).overview_view().expect("ov").gauge;
+        let w = harness.window();
+        assert_eq!(
+            w.chart_content(g.arc_node()).map(|c| c.version),
+            arc_ver_before
+        );
+        assert_eq!(
+            w.chart_content(g.needle_node()).map(|c| c.version),
+            needle_ver_before
+        );
+        assert_eq!(
+            widget_ref(&harness).node_churn_count(),
+            c_steady_after.churn
+        );
+    }
+
+    let c_before_cross_band = snapshot_counters(widget_ref(&harness));
     let snap_gauge = make_full_snapshot(500, 8100);
     {
         let mut st = rig.kytrix.state.write();
@@ -310,25 +365,43 @@ fn fourteen_zero_churn_structural_invariants() {
         }
     }
     harness.pump_until(Duration::from_secs(2), |h| {
-        widget_ref(h).gauge_state_updates() > c_steady_after.gauge
+        widget_ref(h).gauge_state_updates() > c_before_cross_band.gauge
     });
     assert!(!harness.window().has_active_animations());
-    let ov_gauge_ids_after = {
+    {
         let g = &widget_ref(&harness).overview_view().expect("ov").gauge;
-        (
-            g.root(),
-            g.arc_node(),
-            g.needle_node(),
-            g.score_node(),
-            g.label_node(),
-        )
-    };
-    assert_eq!(ov_gauge_ids_after, ov_gauge_ids);
+        let w = harness.window();
+        assert_eq!(
+            (
+                g.root(),
+                g.arc_node(),
+                g.needle_node(),
+                g.score_node(),
+                g.label_node(),
+            ),
+            ov_gauge_ids
+        );
+        assert_ne!(
+            w.chart_content(g.arc_node()).map(|c| c.version),
+            arc_ver_before
+        );
+        assert_eq!(
+            w.chart_content(g.needle_node()).map(|c| c.version),
+            needle_ver_before
+        );
+        assert_eq!(
+            widget_ref(&harness).node_churn_count(),
+            c_before_cross_band.churn
+        );
+    }
+
+    widget_ref(&harness).push_action(ViewAction::SelectRange(SentimentRangePreset::All));
+    harness.pump_frames(2, 16.6);
 
     let dom_len_hover = harness.dom_nodes().len();
     let c0 = snapshot_counters(widget_ref(&harness));
     for step in 0..60 {
-        let frac = 0.1 + 0.8 * (step as f32 / 59.0);
+        let frac = 0.02 + 0.9 * (step as f32 / 59.0);
         let out = hover_frame(
             &mut harness,
             plot_rect.origin.x.value() + plot_rect.size.width.value() * frac,
@@ -346,13 +419,34 @@ fn fourteen_zero_churn_structural_invariants() {
     assert_eq!(c1.churn, c0.churn);
     assert_eq!(harness.dom_nodes().len(), dom_len_hover);
 
+    let same_x = plot_rect.origin.x.value() + plot_rect.size.width.value() * 0.5;
+    let _ = hover_frame(
+        &mut harness,
+        same_x,
+        plot_rect.origin.y.value() + plot_rect.size.height.value() * 0.3,
+    );
+    harness.pump_until_idle(20);
+    let c_same_before = snapshot_counters(widget_ref(&harness));
+    for y_frac in [0.4, 0.55, 0.7, 0.45] {
+        let out = hover_frame(
+            &mut harness,
+            same_x,
+            plot_rect.origin.y.value() + plot_rect.size.height.value() * y_frac,
+        );
+        assert!(!out.did_layout);
+        assert!(!out.did_paint);
+    }
+    let c_same_after = snapshot_counters(widget_ref(&harness));
+    assert_eq!(c_same_after.hover_chart, c_same_before.hover_chart);
+    assert_eq!(c_same_after.churn, c_same_before.churn);
+
     let exit_out = hover_frame(&mut harness, 4.0, 4.0);
     assert!(!exit_out.did_layout);
     let c2 = snapshot_counters(widget_ref(&harness));
-    assert!(c2.hover_chart > c1.hover_chart);
-    assert_eq!(c2.base_chart, c1.base_chart);
-    assert_eq!(c2.analytics, c1.analytics);
-    assert_eq!(c2.churn, c1.churn);
+    assert!(c2.hover_chart > c_same_after.hover_chart);
+    assert_eq!(c2.base_chart, c_same_after.base_chart);
+    assert_eq!(c2.analytics, c_same_after.analytics);
+    assert_eq!(c2.churn, c_same_after.churn);
     assert_eq!(harness.dom_nodes().len(), dom_len_hover);
 
     harness.wheel_px(
@@ -393,19 +487,33 @@ fn fourteen_zero_churn_structural_invariants() {
     assert_eq!(c4.analytics, c_ov_ready.analytics);
     assert_eq!(c4.churn, c_ov_ready.churn);
 
-    widget_ref(&harness).push_action(ViewAction::ToggleZoneBands);
+    harness.click_node(widget_ref(&harness).toolbar().layers_btn.root());
     harness.pump_frames(2, 16.6);
-    widget_ref(&harness).push_action(ViewAction::ToggleMa7);
-    harness.pump_frames(2, 16.6);
-    widget_ref(&harness).push_action(ViewAction::ToggleMa30);
-    harness.pump_frames(2, 16.6);
-    widget_ref(&harness).push_action(ViewAction::ToggleCrossMarket);
+    let c4_pop_open = snapshot_counters(widget_ref(&harness));
+    let (zone_sw, ma7_sw, ma30_sw, cross_sw) = widget_ref(&harness)
+        .layers_popover()
+        .expect("layers popover")
+        .with_ui(|ui| {
+            (
+                ui.zone_switch.root(),
+                ui.ma7_switch.root(),
+                ui.ma30_switch.root(),
+                ui.cross_switch.root(),
+            )
+        })
+        .expect("ui");
+    for sw in [zone_sw, ma7_sw, ma30_sw, cross_sw] {
+        harness.click_node(sw);
+    }
     harness.pump_frames(2, 16.6);
     let c5 = snapshot_counters(widget_ref(&harness));
-    assert!(c5.base_chart > c4.base_chart);
-    assert_eq!(c5.price_fetches, c4.price_fetches);
-    assert_eq!(c5.analytics, c4.analytics);
-    assert_eq!(c5.churn, c4.churn);
+    assert!(c5.base_chart > c4_pop_open.base_chart);
+    assert_eq!(c5.price_fetches, c4_pop_open.price_fetches);
+    assert_eq!(c5.analytics, c4_pop_open.analytics);
+    assert_eq!(c5.churn, c4_pop_open.churn);
+    assert!(widget_ref(&harness).layers_popover().is_some());
+    widget_ref(&harness).push_action(ViewAction::ToggleLayersPopover);
+    harness.pump_frames(2, 16.6);
 
     widget_ref(&harness).push_action(ViewAction::SelectRange(SentimentRangePreset::D30));
     harness.pump_frames(2, 16.6);
@@ -422,22 +530,18 @@ fn fourteen_zero_churn_structural_invariants() {
     assert_eq!(c7.analytics, c6.analytics);
     assert_eq!(c7.churn, c6.churn);
 
-    let eth_idx = widget_ref(&harness)
-        .overlay_candidates()
-        .iter()
-        .position(|c| c.listing == rig.eth_key)
-        .expect("eth");
-    let btc_idx = widget_ref(&harness)
-        .overlay_candidates()
-        .iter()
-        .position(|c| c.listing == rig.btc_key)
-        .expect("btc");
-    widget_ref(&harness).push_action(ViewAction::SelectOverlayCandidate(Some(eth_idx)));
+    harness
+        .spy
+        .queue_picker_selection(InstrumentSelection::new(rig.eth_key.clone()));
+    widget_ref(&harness).push_action(ViewAction::OpenOverlayPicker);
     harness.pump_until(Duration::from_secs(2), |h| {
         widget_ref(h).price_status() == &PriceOverlayStatus::Ready(rig.eth_key.clone())
     });
     let c8_before = snapshot_counters(widget_ref(&harness));
-    widget_ref(&harness).push_action(ViewAction::SelectOverlayCandidate(Some(btc_idx)));
+    harness
+        .spy
+        .queue_picker_selection(InstrumentSelection::new(rig.btc_key.clone()));
+    widget_ref(&harness).push_action(ViewAction::OpenOverlayPicker);
     harness.pump_frames(2, 16.6);
     let c8 = snapshot_counters(widget_ref(&harness));
     assert_eq!(c8.price_fetches, c8_before.price_fetches);
@@ -445,7 +549,10 @@ fn fourteen_zero_churn_structural_invariants() {
 
     widget_ref(&harness).push_action(ViewAction::SetPriceLogScale(true));
     harness.pump_frames(2, 16.6);
-    widget_ref(&harness).push_action(ViewAction::SelectOverlayCandidate(Some(btc_idx)));
+    harness
+        .spy
+        .queue_picker_selection(InstrumentSelection::new(rig.btc_key.clone()));
+    widget_ref(&harness).push_action(ViewAction::OpenOverlayPicker);
     harness.pump_frames(2, 16.6);
     let c7_repeat = snapshot_counters(widget_ref(&harness));
     assert_eq!(c7_repeat.base_chart, c8.base_chart);
@@ -468,12 +575,17 @@ fn fourteen_zero_churn_structural_invariants() {
     assert_eq!(c8_bumped.price_fetches, c8.price_fetches + 1);
     assert_eq!(widget_ref(&harness).price_cache().len(), 1);
 
-    widget_ref(&harness).push_action(ViewAction::SelectOverlayCandidate(Some(eth_idx)));
-    harness.pump_until(Duration::from_secs(2), |h| {
-        widget_ref(h).price_status() == &PriceOverlayStatus::Ready(rig.eth_key.clone())
-    });
-    let c8_evicted = snapshot_counters(widget_ref(&harness));
-    assert_eq!(c8_evicted.price_fetches, c8_bumped.price_fetches + 1);
+    for key in &rig.crypto_keys {
+        harness
+            .spy
+            .queue_picker_selection(InstrumentSelection::new(key.clone()));
+        widget_ref(&harness).push_action(ViewAction::OpenOverlayPicker);
+        harness.pump_until(Duration::from_secs(2), |h| {
+            widget_ref(h).price_status() == &PriceOverlayStatus::Ready(key.clone())
+        });
+    }
+    assert!(widget_ref(&harness).price_cache().len() <= 8);
+    assert_eq!(widget_ref(&harness).price_cache().len(), 8);
 
     widget_ref(&harness).push_action(ViewAction::TogglePriceOverlay);
     harness.pump_frames(2, 16.6);
@@ -532,19 +644,30 @@ fn fourteen_zero_churn_structural_invariants() {
         widget_ref(&harness)
             .factors_view()
             .expect("factors")
-            .plot_host,
+            .chart
+            .plot_host(),
     );
     let c12_before = snapshot_counters(widget_ref(&harness));
-    for step in 0..30 {
-        let frac = 0.1 + 0.8 * (step as f32 / 29.0);
-        harness.hover(
-            factor_rect.origin.x.value() + factor_rect.size.width.value() * frac,
-            factor_rect.origin.y.value() + factor_rect.size.height.value() * 0.5,
-        );
+    for kind in [
+        CnnIndicatorKind::MarketMomentumSp500,
+        CnnIndicatorKind::PutCallOptions,
+    ] {
+        widget_ref(&harness).push_action(ViewAction::SelectCnnIndicator(kind));
+        harness.pump_frames(2, 16.6);
+        let c_fbase = widget_ref(&harness).factor_base_builds();
+        for step in 0..15 {
+            let frac = 0.1 + 0.8 * (step as f32 / 14.0);
+            let out = hover_frame(
+                &mut harness,
+                factor_rect.origin.x.value() + factor_rect.size.width.value() * frac,
+                factor_rect.origin.y.value() + factor_rect.size.height.value() * 0.5,
+            );
+            assert!(!out.did_layout);
+        }
+        assert_eq!(widget_ref(&harness).factor_base_builds(), c_fbase);
     }
     let c12 = snapshot_counters(widget_ref(&harness));
     assert!(c12.factor_hover > c12_before.factor_hover);
-    assert_eq!(c12.factor_base, c12_before.factor_base);
     assert_eq!(c12.churn, c12_before.churn);
 
     widget_ref(&harness).push_action(ViewAction::SelectUsView(

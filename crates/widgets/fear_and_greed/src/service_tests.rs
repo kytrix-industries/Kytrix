@@ -19,7 +19,8 @@ use market_model::{
     memory::InMemoryMarketHub,
     ports::{CatalogReader, VenueDirectory},
     venue::{
-        BINANCE_SPOT, CapabilityId, CapabilitySet, LONGBRIDGE_US, OKX_SPOT, VenueId, VenueRoute,
+        BINANCE_SPOT, CapabilityId, CapabilitySet, LONGBRIDGE_US, OKX_SPOT, VenueId, VenueMask,
+        VenueRoute,
     },
 };
 use rust_decimal::Decimal;
@@ -28,7 +29,7 @@ use ui::runtime::types::Dispatcher;
 
 use crate::{
     analytics::{AlignedPriceSeries, MS_PER_DAY},
-    config::SentimentMarket,
+    config::{FearAndGreedConfig, SentimentMarket},
     model::FearAndGreedError,
     service::*,
 };
@@ -120,80 +121,206 @@ fn aligned_price_cache_lru_and_generation_invalidation() {
 }
 
 #[test]
-fn overlay_listing_resolution_and_serialization() {
+fn overlay_listing_resolution_covers_all_states_and_cross_market() {
     let hub = Arc::new(InMemoryMarketHub::new());
     let binance_spot = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
     let okx_spot = VenueRoute::new_static(VenueId::Okx, OKX_SPOT);
     let lb_us = VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US);
 
-    let btc_usdc = spot_listing(binance_spot.clone(), "BTC", "USDC", "BTCUSDC");
-    let btc_usdt = spot_listing(binance_spot.clone(), "BTC", "USDT", "BTCUSDT");
-    let eth_usdt = spot_listing(binance_spot, "ETH", "USDT", "ETHUSDT");
-    let okx_btc = spot_listing(okx_spot, "BTC", "USDT", "BTC-USDT");
-    let qqq = spot_listing(lb_us.clone(), "QQQ", "USD", "QQQ.US");
-    let spy = spot_listing(lb_us, "SPY", "USD", "SPY.US");
+    let btc_usdc = spot_listing(binance_spot.clone(), "BTC", "USDC", "BTC/USDC");
+    let btc_usdt = spot_listing(binance_spot.clone(), "BTC", "USDT", "BTC/USDT");
+    let eth_usdt = spot_listing(binance_spot.clone(), "ETH", "USDT", "ETH/USDT");
+    let okx_btc = spot_listing(okx_spot, "BTC", "USDT", "BTC/USDT");
+    let spy = spot_listing(lb_us.clone(), "SPY", "USD", "SPY/USD");
+    let spy_alt = spot_listing(lb_us.clone(), "SPY", "USD", "SPY/USD#ALT");
+    let mut no_candles = spot_listing(binance_spot, "SOL", "USDT", "SOL/USDT");
+    no_candles.capabilities = CapabilitySet::EMPTY;
+    let mut expired = spot_listing(lb_us, "QQQ", "USD", "QQQ/USD");
+    expired.status = ListingStatus::Expired;
 
     let catalog_gen = hub.set_catalog(
         Vec::new(),
         vec![
             eth_usdt.clone(),
-            btc_usdc.clone(),
+            btc_usdc,
             btc_usdt.clone(),
-            okx_btc,
-            qqq.clone(),
+            okx_btc.clone(),
             spy.clone(),
+            no_candles.clone(),
+            expired.clone(),
         ],
     );
-    hub.set_venue_state(VenueId::Binance, VenueLoadState::Loaded);
-    hub.set_venue_state(VenueId::Longbridge, VenueLoadState::Loaded);
-
-    let catalog = hub.snapshot();
-    let venues: &dyn VenueDirectory = hub.as_ref();
     let reader: Arc<dyn CatalogReader> = hub.clone();
     assert_eq!(catalog_generation_of(Some(&reader)), catalog_gen);
     assert_eq!(catalog_generation_of(None), 0);
 
-    let auto_crypto =
-        resolve_overlay_listing(SentimentMarket::Crypto, None, &catalog, Some(venues));
-    assert_eq!(auto_crypto.as_ref(), Some(&btc_usdt.key));
+    let lookup = |v: VenueId| (hub.venue_state(v), hub.needs_credentials(v));
 
-    let auto_us = resolve_overlay_listing(SentimentMarket::UsStocks, None, &catalog, Some(venues));
-    assert_eq!(auto_us.as_ref(), Some(&spy.key));
-
-    let custom_crypto = resolve_overlay_listing(
-        SentimentMarket::Crypto,
-        Some(&eth_usdt.key),
-        &catalog,
-        Some(venues),
-    );
-    assert_eq!(custom_crypto.as_ref(), Some(&eth_usdt.key));
-
-    hub.set_venue_state(VenueId::Binance, VenueLoadState::Unloaded);
+    hub.state
+        .write()
+        .credentials_needed
+        .insert(VenueId::Longbridge, true);
     assert_eq!(
-        resolve_overlay_listing(SentimentMarket::Crypto, None, &catalog, Some(venues)),
-        None
+        resolve_overlay_listing(SentimentMarket::Crypto, None, None, lookup),
+        OverlayResolution::NeedsConnect(VenueId::Binance)
+    );
+    assert_eq!(
+        resolve_overlay_listing(SentimentMarket::UsStocks, None, None, lookup),
+        OverlayResolution::NeedsCredentials(VenueId::Longbridge)
+    );
+
+    hub.state
+        .write()
+        .credentials_needed
+        .insert(VenueId::Longbridge, false);
+    assert_eq!(
+        resolve_overlay_listing(SentimentMarket::UsStocks, None, None, lookup),
+        OverlayResolution::NeedsConnect(VenueId::Longbridge)
+    );
+
+    hub.set_venue_state(VenueId::Okx, VenueLoadState::Loading);
+    assert_eq!(
+        resolve_overlay_listing(SentimentMarket::Crypto, None, None, lookup),
+        OverlayResolution::Connecting(VenueId::Okx)
+    );
+
+    hub.set_venue_state(VenueId::Longbridge, VenueLoadState::Loading);
+    assert_eq!(
+        resolve_overlay_listing(SentimentMarket::UsStocks, None, None, lookup),
+        OverlayResolution::Connecting(VenueId::Longbridge)
     );
 
     hub.set_venue_state(VenueId::Binance, VenueLoadState::Loaded);
-    let crypto_candidates =
-        collect_overlay_candidates(SentimentMarket::Crypto, &catalog, Some(venues));
-    assert!(crypto_candidates.len() >= 3);
-    assert_eq!(crypto_candidates[0].listing, btc_usdc.key);
-    assert!(is_same_listing_candidate_order(
-        &crypto_candidates,
-        &crypto_candidates
-    ));
+    hub.set_venue_state(VenueId::Longbridge, VenueLoadState::Loaded);
+    let catalog = hub.snapshot();
 
-    let us_candidates =
-        collect_overlay_candidates(SentimentMarket::UsStocks, &catalog, Some(venues));
-    assert_eq!(us_candidates.len(), 2);
-    assert_eq!(us_candidates[0].listing, spy.key);
-    assert_eq!(us_candidates[1].listing, qqq.key);
+    assert_eq!(
+        resolve_overlay_listing(SentimentMarket::Crypto, None, Some(&catalog), lookup),
+        OverlayResolution::Ready(btc_usdt.key.clone())
+    );
+    assert_eq!(
+        resolve_overlay_listing(SentimentMarket::UsStocks, None, Some(&catalog), lookup),
+        OverlayResolution::Ready(spy.key.clone())
+    );
 
-    let serialized = serialize_listing_key(&btc_usdt.key);
-    assert_eq!(parse_listing_key(&serialized), Some(btc_usdt.key.clone()));
-    assert_eq!(parse_listing_key("unknown:spot:BTC"), None);
+    assert_eq!(
+        resolve_overlay_listing(
+            SentimentMarket::Crypto,
+            Some(&spy.key),
+            Some(&catalog),
+            lookup
+        ),
+        OverlayResolution::Ready(spy.key.clone())
+    );
+    assert_eq!(
+        resolve_overlay_listing(
+            SentimentMarket::UsStocks,
+            Some(&eth_usdt.key),
+            Some(&catalog),
+            lookup
+        ),
+        OverlayResolution::Ready(eth_usdt.key.clone())
+    );
+
+    assert_eq!(
+        resolve_overlay_listing(
+            SentimentMarket::Crypto,
+            Some(&no_candles.key),
+            Some(&catalog),
+            lookup
+        ),
+        OverlayResolution::Unavailable
+    );
+    assert_eq!(
+        resolve_overlay_listing(
+            SentimentMarket::UsStocks,
+            Some(&expired.key),
+            Some(&catalog),
+            lookup
+        ),
+        OverlayResolution::Unavailable
+    );
+
+    hub.set_venue_state(VenueId::Okx, VenueLoadState::Unloaded);
+    assert_eq!(
+        resolve_overlay_listing(
+            SentimentMarket::Crypto,
+            Some(&okx_btc.key),
+            Some(&catalog),
+            lookup
+        ),
+        OverlayResolution::NeedsConnect(VenueId::Okx)
+    );
+    hub.set_venue_state(VenueId::Okx, VenueLoadState::Loading);
+    assert_eq!(
+        resolve_overlay_listing(
+            SentimentMarket::Crypto,
+            Some(&okx_btc.key),
+            Some(&catalog),
+            lookup
+        ),
+        OverlayResolution::Connecting(VenueId::Okx)
+    );
+
+    hub.set_venue_state(
+        VenueId::Longbridge,
+        VenueLoadState::Failed(MarketError::Timeout),
+    );
+    hub.state
+        .write()
+        .credentials_needed
+        .insert(VenueId::Longbridge, true);
+    assert_eq!(
+        resolve_overlay_listing(
+            SentimentMarket::UsStocks,
+            Some(&spy.key),
+            Some(&catalog),
+            lookup
+        ),
+        OverlayResolution::NeedsCredentials(VenueId::Longbridge)
+    );
+
+    hub.set_venue_state(VenueId::Longbridge, VenueLoadState::Loaded);
+    hub.set_catalog(Vec::new(), vec![spy_alt.clone()]);
+    let alt_catalog = hub.snapshot();
+    assert_eq!(
+        resolve_overlay_listing(SentimentMarket::UsStocks, None, Some(&alt_catalog), lookup),
+        OverlayResolution::Ready(spy_alt.key)
+    );
+    assert_eq!(
+        resolve_overlay_listing(SentimentMarket::UsStocks, None, None, lookup),
+        OverlayResolution::Unavailable
+    );
+
+    hub.set_venue_state(VenueId::Okx, VenueLoadState::Loaded);
+    hub.set_venue_state(VenueId::Hyperliquid, VenueLoadState::Loaded);
+    assert_eq!(
+        resolve_overlay_listing(SentimentMarket::Crypto, None, Some(&alt_catalog), lookup),
+        OverlayResolution::Unavailable
+    );
+
     assert!(!format_listing_key(&btc_usdt.key).is_empty());
+
+    let mut cfg = FearAndGreedConfig::default();
+    assert_eq!(referenced_overlay_venues(&cfg), VenueMask::EMPTY);
+
+    cfg.show_price_overlay = true;
+    assert_eq!(
+        referenced_overlay_venues(&cfg),
+        VenueMask::single(VenueId::Binance)
+    );
+
+    cfg.active_market = SentimentMarket::UsStocks;
+    assert_eq!(
+        referenced_overlay_venues(&cfg),
+        VenueMask::single(VenueId::Longbridge)
+    );
+
+    cfg.set_overlay_symbol(SentimentMarket::UsStocks, Some(okx_btc.key));
+    assert_eq!(
+        referenced_overlay_venues(&cfg),
+        VenueMask::single(VenueId::Okx)
+    );
 }
 
 #[test]

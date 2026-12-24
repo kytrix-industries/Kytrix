@@ -1,24 +1,27 @@
 use std::{cell::RefCell, rc::Rc};
 
+use i18n::{locale::Locale, t};
 use smol_str::{SmolStr, format_smolstr};
+use time::UtcOffset;
 use ui::{
-    animation::PropertyKind,
-    app::{LocalLayer, Window},
-    chart::ChartContent,
+    app::Window,
     color::Color,
     controls::{
         feedback::{Badge, BadgeHandle, BadgeTone},
+        forms::SectionCard,
         navigation::{ScrollArea, ScrollAreaHandle},
         overlay::{HoverCard, PersistentHoverCardHandle},
+        tooltip::Tooltip,
     },
     event::{KeyCode, PointerButton},
     finance::gauge::{ArcGauge, ArcGaugeHandle, ArcGaugeState},
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
-    kit::context::UiContext,
-    math::{LogicalEdges, LogicalPoint, px},
+    kit::{context::UiContext, interactive::attach_row_motion},
+    math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalSize, px},
     style::{Cursor, LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextOverflow},
-    theme::{SurfaceRole, TextRole, Theme},
+    text::shaper::{TextAlign, TextOverflow, TextWrap},
+    theme::{TextRole, Theme},
+    tooltip::TooltipContent,
     tree::{FocusPolicy, NodeId, ScrollAxes},
 };
 use widget::services::LanguageState;
@@ -27,164 +30,137 @@ use crate::{
     analytics::{HistoryReference, MarketSeriesStore, WindowSummary},
     config::SentimentMarket,
     model::{
-        MISSING_VALUE, format_score_delta_int, format_score_hover, format_score_int,
-        format_short_date, score_bps_to_f32,
+        MISSING_VALUE, format_observed_timestamp, format_score_delta_int, format_score_hover,
+        format_score_int, format_short_date, format_utc_offset, score_bps_to_f32,
     },
-    scene::{OverviewBaseScene, OverviewHoverFrame},
-    view::shell::{ActionSink, ResponsiveTier, ViewAction, emit_action},
+    scene::{OverviewBaseScene, OverviewHoverFrame, format_price_tick, level_color},
+    view::{
+        chart_surface::{ChartHoverSync, ChartSurface, ChartSurfaceMode},
+        shell::{ActionSink, ViewAction, emit_action},
+    },
 };
 
-const MAX_Y_TICKS: usize = 6;
-const MAX_X_TICKS: usize = 7;
-const LEFT_AXIS_WIDTH_PX: f32 = 34.0;
-const RIGHT_AXIS_WIDTH_PX: f32 = 54.0;
-const X_AXIS_HEIGHT_PX: f32 = 20.0;
-const RAIL_WIDTH_PX: f32 = 252.0;
+const GAUGE_CARD_WIDTH_PX: f32 = 184.0;
+const HOVER_CARD_WIDTH_PX: f32 = 256.0;
+const HOVER_ROW_HEIGHT_PX: f32 = 16.0;
 
-struct ReferenceRowUi {
-    label: NodeId,
-    date: NodeId,
-    delta_node: NodeId,
-    score_badge: BadgeHandle,
+pub struct KpiCardUi {
+    pub root: NodeId,
+    pub label: NodeId,
+    pub date: NodeId,
+    pub score_node: NodeId,
+    pub level_node: NodeId,
+    pub delta_node: NodeId,
 }
 
-struct HoverCardUi {
-    handle: PersistentHoverCardHandle,
-    date_node: NodeId,
-    primary_score_node: NodeId,
-    primary_badge_box: NodeId,
-    primary_badge_text: NodeId,
-    ma7_row: NodeId,
-    ma7_val: NodeId,
-    ma30_row: NodeId,
-    ma30_val: NodeId,
-    comp_row: NodeId,
-    comp_label: NodeId,
-    comp_val: NodeId,
-    price_row: NodeId,
-    price_label: NodeId,
-    price_val: NodeId,
-    price_ret: NodeId,
+pub struct OverviewHoverCardUi {
+    pub handle: PersistentHoverCardHandle,
+    pub date_node: NodeId,
+    pub primary_score_node: NodeId,
+    pub primary_badge_box: NodeId,
+    pub primary_badge_text: NodeId,
+    pub ma7_row: NodeId,
+    pub ma7_label: NodeId,
+    pub ma7_val: NodeId,
+    pub ma30_row: NodeId,
+    pub ma30_label: NodeId,
+    pub ma30_val: NodeId,
+    pub comp_row: NodeId,
+    pub comp_label: NodeId,
+    pub comp_val: NodeId,
+    pub price_row: NodeId,
+    pub price_label: NodeId,
+    pub price_val: NodeId,
+    pub price_ret: NodeId,
+    schema: Option<(bool, bool, bool, bool)>,
+    est_h: f32,
+    last_locale: Locale,
+    last_comp_market: Option<SentimentMarket>,
+    last_price_symbol: SmolStr,
 }
 
 pub struct OverviewView {
     pub scroll: ScrollAreaHandle,
     pub root: NodeId,
-    pub tier: ResponsiveTier,
-    pub split_host: NodeId,
-    pub rail_col: NodeId,
-    pub main_col: NodeId,
-    pub hero_card: NodeId,
+    pub root_col: NodeId,
+    pub wide_top: bool,
+    pub top_section: NodeId,
+    pub gauge_card: NodeId,
     pub gauge: ArcGaugeHandle,
     pub delta_label: NodeId,
     pub delta_badge: BadgeHandle,
-    pub matrix_card: NodeId,
-    pub history_title: NodeId,
-    pub yearly_title: NodeId,
-    ref_rows: [ReferenceRowUi; 6],
-    ref_indices: Rc<RefCell<[Option<usize>; 6]>>,
-    pub range_track: NodeId,
-    pub range_fill: NodeId,
-    pub range_thumb: NodeId,
-    pub chart_card: NodeId,
-    pub plot_row: NodeId,
-    pub left_axis_col: NodeId,
-    pub left_y_ticks: [NodeId; MAX_Y_TICKS],
-    pub latest_left_badge: NodeId,
-    pub latest_left_text: NodeId,
-    pub hover_left_pill: NodeId,
-    pub hover_left_text: NodeId,
-    pub left_divider: NodeId,
-    pub plot_host: NodeId,
-    pub base_chart_node: NodeId,
-    pub hover_chart_node: NodeId,
-    pub right_divider: NodeId,
-    pub right_axis_col: NodeId,
-    pub right_y_ticks: [NodeId; MAX_Y_TICKS],
-    pub latest_right_badge: NodeId,
-    pub latest_right_text: NodeId,
-    pub hover_right_pill: NodeId,
-    pub hover_right_text: NodeId,
-    pub x_divider: NodeId,
-    pub x_axis_row: NodeId,
-    pub x_left_spacer: NodeId,
-    pub x_ticks_host: NodeId,
-    pub x_ticks: [NodeId; MAX_X_TICKS],
-    pub hover_x_pill: NodeId,
-    pub hover_x_text: NodeId,
-    pub x_right_spacer: NodeId,
-    pub dist_card: NodeId,
+    pub updated_at_node: NodeId,
+    updated_tooltip_text: Rc<RefCell<SmolStr>>,
+    pub kpi_grid: NodeId,
+    pub kpi_cards: [KpiCardUi; 6],
+    kpi_indices: Rc<RefCell<[Option<usize>; 6]>>,
+    pub chart: ChartSurface,
+    pub dist_strip: NodeId,
+    pub dist_divider: NodeId,
     pub dist_bar: NodeId,
     pub dist_segments: [NodeId; 5],
     pub streak_label: NodeId,
     pub percentile_label: NodeId,
     pub mean_label: NodeId,
-    hover_card: HoverCardUi,
+    pub hover_card: OverviewHoverCardUi,
     visible: bool,
-    hover_chart_non_empty: bool,
-    last_right_axis_visible: Option<bool>,
-    left_y_tick_pos: [f32; MAX_Y_TICKS],
-    left_y_tick_labels: [SmolStr; MAX_Y_TICKS],
-    right_y_tick_pos: [f32; MAX_Y_TICKS],
-    right_y_tick_labels: [SmolStr; MAX_Y_TICKS],
-    x_tick_pos: [f32; MAX_X_TICKS],
-    x_tick_labels: [SmolStr; MAX_X_TICKS],
-    last_left_badge_y: f32,
-    last_left_badge_bg: Option<Color>,
-    last_left_badge_text: SmolStr,
-    last_right_badge_y: f32,
-    last_right_badge_bg: Option<Color>,
-    last_right_badge_text: SmolStr,
     last_zone_counts: Option<[u32; 5]>,
     last_streak_text: SmolStr,
     last_percentile_text: SmolStr,
     last_mean_text: SmolStr,
-    dist_labels_initialized: bool,
-    last_hover_left_bg: Option<Color>,
-    last_hover_right_bg: Option<Color>,
     last_hover_badge_tone: Option<BadgeTone>,
-    last_price_ret_positive: Option<bool>,
+    last_price_ret_positive: Option<Option<bool>>,
+    last_locale: Locale,
 }
 
 impl OverviewView {
     pub fn mount(
         ctx: &mut UiContext<'_>,
         parent: NodeId,
-        tier: ResponsiveTier,
+        wide_top: bool,
         market: SentimentMarket,
         lang: &LanguageState,
         on_action: &ActionSink,
     ) -> Self {
         let sp = ctx.theme.spacing;
+        let p = ctx.theme.palette;
         let scroll = ScrollArea::new()
             .layout(LayoutStyle::default().column().fill())
             .axes(ScrollAxes::Vertical)
             .mount(ctx, parent);
 
         let root = scroll.viewport();
-        let split_host = ctx.mount_box(root, split_layout(tier, sp.sm), VisualStyle::default());
-        let rail_col = ctx.mount_box(split_host, rail_layout(tier, sp.sm), VisualStyle::default());
-        let main_col = ctx.mount_box(split_host, main_layout(tier, sp.sm), VisualStyle::default());
-
-        let hero_card = ctx.mount_box(
-            rail_col,
+        let root_col = ctx.mount_box(
+            root,
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
-                .align_center()
+                .flex_grow(1.0)
+                .min_height(px(0.0))
                 .padding(LogicalEdges::all(sp.sm))
-                .gap(px(0.0), sp.xs)
-                .flex_shrink(0.0),
-            ctx.theme.surface_visual(SurfaceRole::SectionCard),
+                .gap(px(0.0), sp.sm),
+            VisualStyle::default(),
         );
 
-        let (gw, gh) = gauge_dims(tier);
+        let top_section = ctx.mount_box(
+            root_col,
+            top_section_layout(wide_top, sp.sm),
+            VisualStyle::default(),
+        );
+
+        let gauge_card = SectionCard::new()
+            .padding(LogicalEdges::all(sp.sm))
+            .gap(sp.xxs)
+            .mount(ctx, top_section);
+        ctx.set_layout_style(gauge_card, gauge_card_layout(wide_top, &ctx.theme));
+
+        let (gw, gh) = gauge_dims(wide_top);
         let gauge = ArcGauge::new(50.0, MISSING_VALUE, gw, gh)
             .band_thresholds(market.thresholds())
-            .mount(ctx, hero_card);
+            .mount(ctx, gauge_card);
 
         let delta_row = ctx.mount_box(
-            hero_card,
+            gauge_card,
             LayoutStyle::default()
                 .row()
                 .align_center()
@@ -195,8 +171,7 @@ impl OverviewView {
         let delta_label = ctx.mount_text_styled(
             delta_row,
             lang.text("widget.fear_and_greed.vs_yesterday"),
-            ctx.theme
-                .text_style(TextRole::Meta, ctx.theme.palette.text_secondary),
+            ctx.theme.text_style(TextRole::Meta, p.text_secondary),
             LayoutStyle::default(),
         );
         let delta_badge = Badge::new(MISSING_VALUE)
@@ -204,27 +179,35 @@ impl OverviewView {
             .tabular(true)
             .mount(ctx, delta_row);
 
-        let matrix_card = ctx.mount_box(
-            rail_col,
-            LayoutStyle::default()
-                .column()
-                .width_percent(1.0)
-                .padding(LogicalEdges::all(sp.sm))
-                .gap(px(0.0), sp.xs)
-                .flex_shrink(0.0),
-            ctx.theme.surface_visual(SurfaceRole::SectionCard),
+        let mut ts_style = ctx
+            .theme
+            .text_style(TextRole::NumericCompact, p.text_muted)
+            .tabular();
+        ts_style.align = TextAlign::Center;
+        ts_style.wrap = TextWrap::NoWrap;
+        ts_style.overflow = TextOverflow::Ellipsis;
+        ts_style.max_lines = Some(1);
+        let updated_at_node = ctx.mount_text_styled(
+            gauge_card,
+            MISSING_VALUE,
+            ts_style,
+            LayoutStyle::default().width_percent(1.0).min_width(px(0.0)),
+        );
+        let updated_tooltip_text = Rc::new(RefCell::new(SmolStr::new_static("")));
+        let tip_ref = Rc::clone(&updated_tooltip_text);
+        Tooltip::attach_dynamic(ctx, updated_at_node, move || {
+            let txt = tip_ref.borrow().clone();
+            (!txt.is_empty()).then(|| TooltipContent::plain(txt).with_tabular_nums(true))
+        });
+
+        let kpi_grid = ctx.mount_box(
+            top_section,
+            kpi_grid_layout(wide_top, sp.sm),
+            VisualStyle::default(),
         );
 
-        let history_title = ctx.mount_text_styled(
-            matrix_card,
-            lang.text("widget.fear_and_greed.info_history"),
-            ctx.theme
-                .text_style(TextRole::CompactLabel, ctx.theme.palette.text_secondary),
-            LayoutStyle::default(),
-        );
-
-        let ref_indices = Rc::new(RefCell::new([None; 6]));
-        let row_keys = [
+        let kpi_indices = Rc::new(RefCell::new([None; 6]));
+        let keys = [
             "widget.fear_and_greed.yesterday",
             "widget.fear_and_greed.last_week",
             "widget.fear_and_greed.last_month",
@@ -232,382 +215,44 @@ impl OverviewView {
             "widget.fear_and_greed.yearly_high",
             "widget.fear_and_greed.yearly_low",
         ];
-
-        let r0 = mount_reference_row(
-            ctx,
-            matrix_card,
-            0,
-            row_keys[0],
-            &ref_indices,
-            lang,
-            on_action,
-        );
-        let r1 = mount_reference_row(
-            ctx,
-            matrix_card,
-            1,
-            row_keys[1],
-            &ref_indices,
-            lang,
-            on_action,
-        );
-        let r2 = mount_reference_row(
-            ctx,
-            matrix_card,
-            2,
-            row_keys[2],
-            &ref_indices,
-            lang,
-            on_action,
-        );
-        let r3 = mount_reference_row(
-            ctx,
-            matrix_card,
-            3,
-            row_keys[3],
-            &ref_indices,
-            lang,
-            on_action,
-        );
-
-        ctx.mount_box(
-            matrix_card,
-            LayoutStyle::default()
-                .width_percent(1.0)
-                .height(px(1.0))
-                .margin(LogicalEdges::xy(px(0.0), px(2.0))),
-            VisualStyle::default().with_background(ctx.theme.palette.divider),
-        );
-
-        let yearly_title = ctx.mount_text_styled(
-            matrix_card,
-            lang.text("widget.fear_and_greed.yearly_extremes"),
-            ctx.theme
-                .text_style(TextRole::CompactLabel, ctx.theme.palette.text_secondary),
-            LayoutStyle::default(),
-        );
-
-        let r4 = mount_reference_row(
-            ctx,
-            matrix_card,
-            4,
-            row_keys[4],
-            &ref_indices,
-            lang,
-            on_action,
-        );
-        let r5 = mount_reference_row(
-            ctx,
-            matrix_card,
-            5,
-            row_keys[5],
-            &ref_indices,
-            lang,
-            on_action,
-        );
-
-        let range_track = ctx.mount_box(
-            matrix_card,
-            LayoutStyle::default()
-                .relative()
-                .width_percent(1.0)
-                .height(px(6.0))
-                .overflow_hidden(),
-            VisualStyle::default()
-                .with_background(ctx.theme.palette.control)
-                .with_radius(ctx.theme.radius.pill),
-        );
-        let range_fill = ctx.mount_box(
-            range_track,
-            LayoutStyle::default()
-                .absolute()
-                .inset_xy(px(0.0), px(0.0))
-                .width_percent(0.5)
-                .height(px(6.0)),
-            VisualStyle::default()
-                .with_background(ctx.theme.palette.accent)
-                .with_radius(ctx.theme.radius.pill),
-        );
-        let range_thumb = ctx.mount_box(
-            range_track,
-            LayoutStyle::default()
-                .absolute()
-                .inset_xy(px(0.0), px(0.0))
-                .size(px(6.0), px(6.0)),
-            VisualStyle::default()
-                .with_background(ctx.theme.palette.text_primary)
-                .with_radius(ctx.theme.radius.pill),
-        );
-
-        let chart_card = ctx.mount_box(
-            main_col,
-            chart_card_layout(tier),
-            ctx.theme.surface_visual(SurfaceRole::SectionCard),
-        );
-
-        let plot_row = ctx.mount_box(
-            chart_card,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .flex_grow(1.0)
-                .min_height(px(120.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-
-        let left_axis_col = ctx.mount_box(
-            plot_row,
-            LayoutStyle::default()
-                .relative()
-                .width(px(LEFT_AXIS_WIDTH_PX))
-                .height_percent(1.0)
-                .flex_shrink(0.0)
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        let tick_ts = axis_tick_style(&ctx.theme, ctx.theme.palette.text_secondary, TextAlign::End);
-        let left_y_ticks = std::array::from_fn(|_| {
-            let n = ctx.mount_text_styled(
-                left_axis_col,
-                "",
-                tick_ts.clone(),
-                LayoutStyle::default().display_none(),
-            );
-            ctx.window.set_pointer_transparent(n, true);
-            n
+        let kpi_cards = std::array::from_fn(|slot| {
+            mount_kpi_card(
+                ctx,
+                KpiCardMountSpec {
+                    kpi_grid,
+                    slot_idx: slot,
+                    key: keys[slot],
+                    wide_top,
+                    kpi_indices: &kpi_indices,
+                },
+                lang,
+                on_action,
+            )
         });
 
-        let pill_vis = ctx
-            .theme
-            .surface_visual(SurfaceRole::Control)
-            .with_radius(ctx.theme.radius.base);
-        let latest_left_badge = ctx.mount_box(
-            left_axis_col,
-            LayoutStyle::default().display_none(),
-            VisualStyle::default().with_radius(ctx.theme.radius.base),
-        );
-        ctx.set_local_layer(latest_left_badge, LocalLayer::Raised);
-        ctx.window.set_pointer_transparent(latest_left_badge, true);
-        let latest_left_text = ctx.mount_text_styled(
-            latest_left_badge,
-            "",
-            axis_tick_style(&ctx.theme, ctx.theme.palette.on_accent, TextAlign::End),
-            LayoutStyle::default().width_percent(1.0),
-        );
-        ctx.window.set_pointer_transparent(latest_left_text, true);
+        let chart = ChartSurface::mount(ctx, root_col, ChartSurfaceMode::Overview, lang, on_action);
 
-        let hover_left_pill = ctx.mount_box(
-            left_axis_col,
-            hover_y_pill_layout(LEFT_AXIS_WIDTH_PX),
-            pill_vis.clone(),
-        );
-        ctx.set_local_layer(hover_left_pill, LocalLayer::Overlay);
-        ctx.window.set_pointer_transparent(hover_left_pill, true);
-        ctx.window
-            .set_motion_scalar(hover_left_pill, PropertyKind::Opacity, 0.0);
-        let hover_left_text = ctx.mount_text_styled(
-            hover_left_pill,
-            "",
-            axis_tick_style(&ctx.theme, ctx.theme.palette.text_primary, TextAlign::End),
-            LayoutStyle::default().width_percent(1.0),
-        );
-        ctx.window.set_pointer_transparent(hover_left_text, true);
-
-        let left_divider = ctx.mount_box(
-            plot_row,
-            LayoutStyle::default()
-                .width(px(1.0))
-                .height_percent(1.0)
-                .flex_shrink(0.0),
-            VisualStyle::default().with_background(ctx.theme.palette.divider),
-        );
-
-        let plot_host = ctx.mount_box(
-            plot_row,
-            LayoutStyle::default()
-                .relative()
-                .flex_grow(1.0)
-                .min_width(px(40.0))
-                .height_percent(1.0)
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        ctx.set_cursor(plot_host, Cursor::Crosshair);
-        ctx.set_focusable(plot_host, FocusPolicy::None);
-
-        let base_chart_node = ctx.mount_chart(
-            plot_host,
-            ChartContent::new(),
-            LayoutStyle::default().absolute().fill(),
-        );
-        ctx.window.set_pointer_transparent(base_chart_node, true);
-
-        let hover_chart_node = ctx.mount_chart(
-            plot_host,
-            ChartContent::new(),
-            LayoutStyle::default().absolute().fill(),
-        );
-        ctx.set_local_layer(hover_chart_node, LocalLayer::Overlay);
-        ctx.window.set_pointer_transparent(hover_chart_node, true);
-
-        let pointer_panning = Rc::new(RefCell::new(false));
-        wire_plot_events(ctx, plot_host, &pointer_panning, on_action);
-
-        let right_divider = ctx.mount_box(
-            plot_row,
-            LayoutStyle::default().display_none(),
-            VisualStyle::default().with_background(ctx.theme.palette.divider),
-        );
-
-        let right_axis_col = ctx.mount_box(
-            plot_row,
-            LayoutStyle::default().display_none(),
-            VisualStyle::default(),
-        );
-        let r_tick_ts = axis_tick_style(
-            &ctx.theme,
-            ctx.theme.palette.text_secondary,
-            TextAlign::Start,
-        );
-        let right_y_ticks = std::array::from_fn(|_| {
-            let n = ctx.mount_text_styled(
-                right_axis_col,
-                "",
-                r_tick_ts.clone(),
-                LayoutStyle::default().display_none(),
-            );
-            ctx.window.set_pointer_transparent(n, true);
-            n
-        });
-
-        let latest_right_badge = ctx.mount_box(
-            right_axis_col,
-            LayoutStyle::default().display_none(),
-            VisualStyle::default().with_radius(ctx.theme.radius.base),
-        );
-        ctx.set_local_layer(latest_right_badge, LocalLayer::Raised);
-        ctx.window.set_pointer_transparent(latest_right_badge, true);
-        let latest_right_text = ctx.mount_text_styled(
-            latest_right_badge,
-            "",
-            axis_tick_style(&ctx.theme, ctx.theme.palette.on_accent, TextAlign::Start),
-            LayoutStyle::default().width_percent(1.0),
-        );
-        ctx.window.set_pointer_transparent(latest_right_text, true);
-
-        let hover_right_pill = ctx.mount_box(
-            right_axis_col,
-            hover_y_pill_layout(RIGHT_AXIS_WIDTH_PX),
-            pill_vis.clone(),
-        );
-        ctx.set_local_layer(hover_right_pill, LocalLayer::Overlay);
-        ctx.window.set_pointer_transparent(hover_right_pill, true);
-        ctx.window
-            .set_motion_scalar(hover_right_pill, PropertyKind::Opacity, 0.0);
-        let hover_right_text = ctx.mount_text_styled(
-            hover_right_pill,
-            "",
-            axis_tick_style(&ctx.theme, ctx.theme.palette.text_primary, TextAlign::Start),
-            LayoutStyle::default().width_percent(1.0),
-        );
-        ctx.window.set_pointer_transparent(hover_right_text, true);
-
-        let x_divider = ctx.mount_box(
-            chart_card,
-            LayoutStyle::default()
-                .width_percent(1.0)
-                .height(px(1.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_background(ctx.theme.palette.divider),
-        );
-
-        let x_axis_row = ctx.mount_box(
-            chart_card,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(X_AXIS_HEIGHT_PX))
-                .flex_shrink(0.0)
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-
-        let x_left_spacer = ctx.mount_box(
-            x_axis_row,
-            LayoutStyle::default()
-                .width(px(LEFT_AXIS_WIDTH_PX + 1.0))
-                .height_percent(1.0)
-                .flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-
-        let x_ticks_host = ctx.mount_box(
-            x_axis_row,
-            LayoutStyle::default()
-                .relative()
-                .flex_grow(1.0)
-                .min_width(px(40.0))
-                .height_percent(1.0)
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        ctx.set_cursor(x_ticks_host, Cursor::ResizeEw);
-        let xaxis_dragging = Rc::new(RefCell::new(false));
-        wire_xaxis_events(ctx, x_ticks_host, &xaxis_dragging, on_action);
-
-        let x_tick_ts = axis_tick_style(
-            &ctx.theme,
-            ctx.theme.palette.text_secondary,
-            TextAlign::Center,
-        );
-        let x_ticks = std::array::from_fn(|_| {
-            let n = ctx.mount_text_styled(
-                x_ticks_host,
-                "",
-                x_tick_ts.clone(),
-                LayoutStyle::default().display_none(),
-            );
-            ctx.window.set_pointer_transparent(n, true);
-            n
-        });
-
-        let hover_x_pill = ctx.mount_box(x_ticks_host, hover_x_pill_layout(), pill_vis);
-        ctx.set_local_layer(hover_x_pill, LocalLayer::Overlay);
-        ctx.window.set_pointer_transparent(hover_x_pill, true);
-        ctx.window
-            .set_motion_scalar(hover_x_pill, PropertyKind::Opacity, 0.0);
-        let hover_x_text = ctx.mount_text_styled(
-            hover_x_pill,
-            "",
-            axis_tick_style(
-                &ctx.theme,
-                ctx.theme.palette.text_primary,
-                TextAlign::Center,
-            ),
-            LayoutStyle::default().width_percent(1.0),
-        );
-        ctx.window.set_pointer_transparent(hover_x_text, true);
-
-        let x_right_spacer = ctx.mount_box(
-            x_axis_row,
-            LayoutStyle::default().display_none(),
-            VisualStyle::default(),
-        );
-
-        let dist_card = ctx.mount_box(
-            main_col,
+        let dist_strip = ctx.mount_box(
+            root_col,
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
-                .padding(LogicalEdges::xy(sp.sm, sp.xs))
                 .gap(px(0.0), sp.xs)
                 .flex_shrink(0.0),
-            ctx.theme.surface_visual(SurfaceRole::SectionCard),
+            VisualStyle::default(),
+        );
+
+        let dist_divider = ctx.mount_box(
+            dist_strip,
+            LayoutStyle::default()
+                .width_percent(1.0)
+                .height(px(1.0))
+                .flex_shrink(0.0),
+            VisualStyle::default().with_background(p.divider),
         );
 
         let dist_bar = ctx.mount_box(
-            dist_card,
+            dist_strip,
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
@@ -615,19 +260,19 @@ impl OverviewView {
                 .gap(px(1.0), px(0.0))
                 .overflow_hidden(),
             VisualStyle::default()
-                .with_background(ctx.theme.palette.control)
+                .with_background(p.control)
                 .with_radius(ctx.theme.radius.pill),
         );
         let dist_segments = std::array::from_fn(|idx| {
             ctx.mount_box(
                 dist_bar,
                 LayoutStyle::default().height_percent(1.0).flex_grow(1.0),
-                VisualStyle::default().with_background(ctx.theme.palette.sentiment_scale[idx]),
+                VisualStyle::default().with_background(p.sentiment_scale[idx]),
             )
         });
 
         let dist_meta = ctx.mount_box(
-            dist_card,
+            dist_strip,
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
@@ -637,74 +282,37 @@ impl OverviewView {
                 .gap(sp.md, sp.xxs),
             VisualStyle::default(),
         );
-        let meta_ts = ctx
+        let mut meta_ts = ctx
             .theme
-            .text_style(TextRole::CompactLabel, ctx.theme.palette.text_secondary)
+            .text_style(TextRole::CompactLabel, p.text_secondary)
             .tabular();
+        meta_ts.wrap = TextWrap::NoWrap;
         let streak_label =
             ctx.mount_text_styled(dist_meta, "", meta_ts.clone(), LayoutStyle::default());
-        let percentile_label = ctx.mount_text_styled(
-            dist_meta,
-            "",
-            meta_ts.clone(),
-            LayoutStyle::default().min_width(px(84.0)),
-        );
-        let mean_label = ctx.mount_text_styled(
-            dist_meta,
-            "",
-            meta_ts,
-            LayoutStyle::default().min_width(px(64.0)),
-        );
+        let percentile_label =
+            ctx.mount_text_styled(dist_meta, "", meta_ts.clone(), LayoutStyle::default());
+        let mean_label = ctx.mount_text_styled(dist_meta, "", meta_ts, LayoutStyle::default());
 
-        let hover_card = build_hover_card(ctx);
+        let hover_card = build_hover_card(ctx, lang);
 
         Self {
             scroll,
             root,
-            tier,
-            split_host,
-            rail_col,
-            main_col,
-            hero_card,
+            root_col,
+            wide_top,
+            top_section,
+            gauge_card,
             gauge,
             delta_label,
             delta_badge,
-            matrix_card,
-            history_title,
-            yearly_title,
-            ref_rows: [r0, r1, r2, r3, r4, r5],
-            ref_indices,
-            range_track,
-            range_fill,
-            range_thumb,
-            chart_card,
-            plot_row,
-            left_axis_col,
-            left_y_ticks,
-            latest_left_badge,
-            latest_left_text,
-            hover_left_pill,
-            hover_left_text,
-            left_divider,
-            plot_host,
-            base_chart_node,
-            hover_chart_node,
-            right_divider,
-            right_axis_col,
-            right_y_ticks,
-            latest_right_badge,
-            latest_right_text,
-            hover_right_pill,
-            hover_right_text,
-            x_divider,
-            x_axis_row,
-            x_left_spacer,
-            x_ticks_host,
-            x_ticks,
-            hover_x_pill,
-            hover_x_text,
-            x_right_spacer,
-            dist_card,
+            updated_at_node,
+            updated_tooltip_text,
+            kpi_grid,
+            kpi_cards,
+            kpi_indices,
+            chart,
+            dist_strip,
+            dist_divider,
             dist_bar,
             dist_segments,
             streak_label,
@@ -712,29 +320,13 @@ impl OverviewView {
             mean_label,
             hover_card,
             visible: true,
-            hover_chart_non_empty: false,
-            last_right_axis_visible: None,
-            left_y_tick_pos: [f32::NAN; MAX_Y_TICKS],
-            left_y_tick_labels: std::array::from_fn(|_| SmolStr::new_static("")),
-            right_y_tick_pos: [f32::NAN; MAX_Y_TICKS],
-            right_y_tick_labels: std::array::from_fn(|_| SmolStr::new_static("")),
-            x_tick_pos: [f32::NAN; MAX_X_TICKS],
-            x_tick_labels: std::array::from_fn(|_| SmolStr::new_static("")),
-            last_left_badge_y: f32::NAN,
-            last_left_badge_bg: None,
-            last_left_badge_text: SmolStr::new_static(""),
-            last_right_badge_y: f32::NAN,
-            last_right_badge_bg: None,
-            last_right_badge_text: SmolStr::new_static(""),
             last_zone_counts: None,
             last_streak_text: SmolStr::new_static(""),
             last_percentile_text: SmolStr::new_static(""),
             last_mean_text: SmolStr::new_static(""),
-            dist_labels_initialized: false,
-            last_hover_left_bg: None,
-            last_hover_right_bg: None,
             last_hover_badge_tone: None,
             last_price_ret_positive: None,
+            last_locale: lang.current(),
         }
     }
 
@@ -753,68 +345,75 @@ impl OverviewView {
     }
 
     pub fn plot_size(&self, window: &Window) -> (f32, f32) {
-        window
-            .node_geometry(self.plot_host)
-            .map_or((0.0, 0.0), |g| {
-                (
-                    g.local_rect.size.width.0.max(0.0),
-                    g.local_rect.size.height.0.max(0.0),
-                )
-            })
+        self.chart.plot_size(window)
     }
 
-    pub fn apply_tier(&mut self, window: &mut Window, tier: ResponsiveTier, theme: &Theme) -> bool {
-        if self.tier == tier {
+    pub fn apply_wide_top(&mut self, window: &mut Window, wide_top: bool, theme: &Theme) -> bool {
+        if self.wide_top == wide_top {
             return false;
         }
-        self.tier = tier;
+        self.wide_top = wide_top;
         let sp = theme.spacing;
-        let _ = window.set_layout_style(self.split_host, split_layout(tier, sp.sm));
-        let _ = window.set_layout_style(self.rail_col, rail_layout(tier, sp.sm));
-        let _ = window.set_layout_style(self.main_col, main_layout(tier, sp.sm));
-        let _ = window.set_layout_style(self.chart_card, chart_card_layout(tier));
-        let (gw, gh) = gauge_dims(tier);
+        let _ = window.set_layout_style(self.top_section, top_section_layout(wide_top, sp.sm));
+        let _ = window.set_layout_style(self.gauge_card, gauge_card_layout(wide_top, theme));
+        let _ = window.set_layout_style(self.kpi_grid, kpi_grid_layout(wide_top, sp.sm));
+        for card in &self.kpi_cards {
+            let _ = window.set_layout_style(card.root, kpi_card_layout(wide_top, theme));
+        }
+        let (gw, gh) = gauge_dims(wide_top);
         let _ = self.gauge.set_size(window, gw, gh, theme);
         true
     }
 
-    pub fn sync_theme(&self, window: &mut Window, theme: &Theme) {
+    pub fn apply_theme_or_locale(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        lang: &LanguageState,
+    ) {
         let p = theme.palette;
+        let cur_locale = lang.current();
+        let locale_changed = self.last_locale != cur_locale;
+        self.last_locale = cur_locale;
+
         self.scroll.sync_theme(window, theme);
-        let card_vis = theme.surface_visual(SurfaceRole::SectionCard);
-        let _ = window.set_visual_style(self.hero_card, card_vis.clone());
-        let _ = window.set_visual_style(self.matrix_card, card_vis.clone());
-        let _ = window.set_visual_style(self.chart_card, card_vis.clone());
-        let _ = window.set_visual_style(self.dist_card, card_vis);
         let _ = window.set_visual_style(
-            self.left_divider,
+            self.gauge_card,
+            theme.surface_visual(ui::theme::SurfaceRole::SectionCard),
+        );
+        for card in &self.kpi_cards {
+            let _ = window.set_visual_style(
+                card.root,
+                theme.surface_visual(ui::theme::SurfaceRole::SectionCard),
+            );
+            let m = theme.motion;
+            window.set_state_style(
+                card.root,
+                ui::style::NodeStateStyle::default()
+                    .with_rest(ui::style::StateStyleTarget {
+                        fill: Some(p.section_card),
+                        ..Default::default()
+                    })
+                    .with_hover(ui::style::StateStyleTarget {
+                        fill: Some(p.hover_veil),
+                        ..Default::default()
+                    })
+                    .with_pressed(ui::style::StateStyleTarget {
+                        fill: Some(p.active_veil),
+                        ..Default::default()
+                    })
+                    .with_focus_ring(theme.focus_ring())
+                    .with_durations(m.hover_duration_s, m.press_duration_s),
+            );
+            window.set_text_color(card.label, p.text_muted);
+            window.set_text_color(card.date, p.text_muted);
+            window.set_text_color(card.level_node, p.text_secondary);
+        }
+        window.set_text_color(self.delta_label, p.text_secondary);
+        window.set_text_color(self.updated_at_node, p.text_muted);
+        let _ = window.set_visual_style(
+            self.dist_divider,
             VisualStyle::default().with_background(p.divider),
-        );
-        let _ = window.set_visual_style(
-            self.right_divider,
-            VisualStyle::default().with_background(p.divider),
-        );
-        let _ = window.set_visual_style(
-            self.x_divider,
-            VisualStyle::default().with_background(p.divider),
-        );
-        let _ = window.set_visual_style(
-            self.range_track,
-            VisualStyle::default()
-                .with_background(p.control)
-                .with_radius(theme.radius.pill),
-        );
-        let _ = window.set_visual_style(
-            self.range_fill,
-            VisualStyle::default()
-                .with_background(p.accent)
-                .with_radius(theme.radius.pill),
-        );
-        let _ = window.set_visual_style(
-            self.range_thumb,
-            VisualStyle::default()
-                .with_background(p.text_primary)
-                .with_radius(theme.radius.pill),
         );
         let _ = window.set_visual_style(
             self.dist_bar,
@@ -828,7 +427,20 @@ impl OverviewView {
                 VisualStyle::default().with_background(p.sentiment_scale[idx]),
             );
         }
+        window.set_text_color(self.streak_label, p.text_secondary);
+        window.set_text_color(self.percentile_label, p.text_secondary);
+        window.set_text_color(self.mean_label, p.text_secondary);
+
+        self.chart
+            .apply_theme_or_locale(window, theme, lang, locale_changed);
         self.hover_card.handle.apply_theme(window, theme);
+        let comp_market = self
+            .hover_card
+            .last_comp_market
+            .unwrap_or(SentimentMarket::UsStocks);
+        self.sync_hover_card_static_labels(window, lang, comp_market, None);
+        self.last_hover_badge_tone = None;
+        self.last_price_ret_positive = None;
     }
 
     pub fn sync_summary(
@@ -836,6 +448,7 @@ impl OverviewView {
         window: &mut Window,
         store: &MarketSeriesStore,
         window_summary: &WindowSummary,
+        time_zone: UtcOffset,
         lang: &LanguageState,
         theme: &Theme,
     ) -> bool {
@@ -854,14 +467,6 @@ impl OverviewView {
             self.delta_label,
             lang.text("widget.fear_and_greed.vs_yesterday"),
         );
-        window.set_text(
-            self.history_title,
-            lang.text("widget.fear_and_greed.info_history"),
-        );
-        window.set_text(
-            self.yearly_title,
-            lang.text("widget.fear_and_greed.yearly_extremes"),
-        );
 
         let (delta_text, delta_tone) = match store.reference.yesterday {
             Some(y) => {
@@ -879,6 +484,25 @@ impl OverviewView {
         };
         self.delta_badge
             .set_content(window, delta_text, delta_tone, theme);
+
+        let ts_str = if store.updated_at_ms > 0 {
+            format_observed_timestamp(store.updated_at_ms, time_zone)
+        } else {
+            SmolStr::new_static(MISSING_VALUE)
+        };
+        window.set_text(self.updated_at_node, ts_str.clone());
+        let tip_str = if store.updated_at_ms > 0 {
+            let tz_str = format_utc_offset(time_zone);
+            t!(
+                lang.translate(),
+                "widget.fear_and_greed.updated_at",
+                time = ts_str,
+                tz = tz_str
+            )
+        } else {
+            SmolStr::new_static("")
+        };
+        *self.updated_tooltip_text.borrow_mut() = tip_str;
 
         let refs: [(Option<HistoryReference>, &str); 6] = [
             (store.reference.yesterday, "widget.fear_and_greed.yesterday"),
@@ -899,13 +523,19 @@ impl OverviewView {
         ];
 
         {
-            let mut indices = self.ref_indices.borrow_mut();
+            let mut indices = self.kpi_indices.borrow_mut();
             for (slot, (ref_opt, key)) in refs.iter().enumerate() {
-                let ui = &mut self.ref_rows[slot];
-                window.set_text(ui.label, lang.text(key));
+                let ui = &self.kpi_cards[slot];
+                let lbl_text = lang.text(key);
+                window.set_text(ui.label, lbl_text.clone());
+                window.set_a11y_label(ui.root, lbl_text);
                 if let Some(item) = ref_opt {
                     indices[slot] = Some(item.history_idx);
                     window.set_text(ui.date, format_short_date(item.date));
+                    window.set_text(ui.score_node, format_score_int(item.score_bps));
+                    window.set_text_color(ui.score_node, level_color(item.level, theme));
+                    window.set_text(ui.level_node, item.level.localized_label(lang));
+
                     let (delta_str, diff) =
                         format_score_delta_int(store.current_score_bps, item.score_bps);
                     let delta_col = if diff > 0 {
@@ -917,46 +547,18 @@ impl OverviewView {
                     };
                     window.set_text(ui.delta_node, delta_str);
                     window.set_text_color(ui.delta_node, delta_col);
-                    ui.score_badge.set_content(
-                        window,
-                        format_score_int(item.score_bps),
-                        item.level.badge_tone(),
-                        theme,
-                    );
                 } else {
                     indices[slot] = None;
-                    window.set_text(ui.date, "");
+                    window.set_text(ui.date, MISSING_VALUE);
+                    window.set_text(ui.score_node, MISSING_VALUE);
+                    window.set_text_color(ui.score_node, theme.palette.text_muted);
+                    window.set_text(ui.level_node, "");
                     window.set_text(ui.delta_node, "");
-                    ui.score_badge
-                        .set_content(window, MISSING_VALUE, BadgeTone::Neutral, theme);
                 }
             }
         }
 
-        let ratio =
-            ui::math::clamp_f32(store.reference.yearly_range_ratio.unwrap_or(0.5), 0.0, 1.0);
-        let _ = window.set_layout_style(
-            self.range_fill,
-            LayoutStyle::default()
-                .absolute()
-                .inset_xy(px(0.0), px(0.0))
-                .width_percent(ratio)
-                .height(px(6.0)),
-        );
-        let track_w = window
-            .node_geometry(self.range_track)
-            .map_or(24.0, |g| g.local_rect.size.width.0.max(24.0));
-        let max_thumb_x = (track_w - 6.0).max(0.0);
-        let thumb_x = ui::math::clamp_f32(ratio * max_thumb_x, 0.0, max_thumb_x);
-        let _ = window.set_layout_style(
-            self.range_thumb,
-            LayoutStyle::default()
-                .absolute()
-                .inset_xy(px(thumb_x), px(0.0))
-                .size(px(6.0), px(6.0)),
-        );
-
-        self.sync_distribution_strip(window, store, window_summary, lang, false);
+        self.sync_distribution(window, store, window_summary, lang);
         gauge_changed
     }
 
@@ -966,18 +568,6 @@ impl OverviewView {
         store: &MarketSeriesStore,
         summary: &WindowSummary,
         lang: &LanguageState,
-    ) {
-        let paint_only = self.dist_labels_initialized;
-        self.sync_distribution_strip(window, store, summary, lang, paint_only);
-    }
-
-    fn sync_distribution_strip(
-        &mut self,
-        window: &mut Window,
-        store: &MarketSeriesStore,
-        summary: &WindowSummary,
-        lang: &LanguageState,
-        paint_only: bool,
     ) {
         let total = summary.stats.count;
         let counts = if total == 0 {
@@ -1032,129 +622,50 @@ impl OverviewView {
 
         if self.last_streak_text != streak_text {
             self.last_streak_text = streak_text.clone();
-            if paint_only {
-                window.set_text_paint_only(self.streak_label, streak_text);
-            } else {
-                window.set_text(self.streak_label, streak_text);
-            }
+            window.set_text(self.streak_label, streak_text);
         }
         if self.last_percentile_text != pct_text {
             self.last_percentile_text = pct_text.clone();
-            if paint_only {
-                window.set_text_paint_only(self.percentile_label, pct_text);
-            } else {
-                window.set_text(self.percentile_label, pct_text);
-            }
+            window.set_text(self.percentile_label, pct_text);
         }
         if self.last_mean_text != mean_text {
             self.last_mean_text = mean_text.clone();
-            if paint_only {
-                window.set_text_paint_only(self.mean_label, mean_text);
-            } else {
-                window.set_text(self.mean_label, mean_text);
-            }
+            window.set_text(self.mean_label, mean_text);
         }
-        self.dist_labels_initialized = true;
     }
 
     pub fn apply_base_scene(
         &mut self,
         window: &mut Window,
         scene: &mut OverviewBaseScene,
+        args: OverviewBaseSyncArgs<'_>,
+        lang: &LanguageState,
         theme: &Theme,
     ) {
-        let content = std::mem::take(&mut scene.content);
-        window.set_chart(self.base_chart_node, content);
-
-        apply_y_ticks(
+        self.chart.sync_overview_base(
             window,
-            &self.left_y_ticks,
-            &mut self.left_y_tick_pos,
-            &mut self.left_y_tick_labels,
-            &scene.left_axis.ticks,
-            LEFT_AXIS_WIDTH_PX,
-            true,
-        );
-        apply_axis_badge(
-            window,
-            self.latest_left_badge,
-            self.latest_left_text,
-            &mut self.last_left_badge_y,
-            &mut self.last_left_badge_bg,
-            &mut self.last_left_badge_text,
-            scene.latest_left_badge.as_ref(),
-            LEFT_AXIS_WIDTH_PX,
             theme,
+            scene,
+            args.canvas_w,
+            args.canvas_h,
+            args.show_jump_latest,
         );
-
-        let right_visible = scene.right_axis.is_some();
-        if self.last_right_axis_visible != Some(right_visible) {
-            self.last_right_axis_visible = Some(right_visible);
-            if right_visible {
-                let _ = window.set_layout_style(
-                    self.right_divider,
-                    LayoutStyle::default()
-                        .width(px(1.0))
-                        .height_percent(1.0)
-                        .flex_shrink(0.0),
-                );
-                let _ = window.set_layout_style(
-                    self.right_axis_col,
-                    LayoutStyle::default()
-                        .relative()
-                        .width(px(RIGHT_AXIS_WIDTH_PX))
-                        .height_percent(1.0)
-                        .flex_shrink(0.0)
-                        .overflow_hidden(),
-                );
-                let _ = window.set_layout_style(
-                    self.x_right_spacer,
-                    LayoutStyle::default()
-                        .width(px(RIGHT_AXIS_WIDTH_PX + 1.0))
-                        .height_percent(1.0)
-                        .flex_shrink(0.0),
-                );
-            } else {
-                let _ = window
-                    .set_layout_style(self.right_divider, LayoutStyle::default().display_none());
-                let _ = window
-                    .set_layout_style(self.right_axis_col, LayoutStyle::default().display_none());
-                let _ = window
-                    .set_layout_style(self.x_right_spacer, LayoutStyle::default().display_none());
-                window.set_motion_scalar(self.hover_right_pill, PropertyKind::Opacity, 0.0);
-            }
-        }
-
-        if let Some(right_axis) = &scene.right_axis {
-            apply_y_ticks(
-                window,
-                &self.right_y_ticks,
-                &mut self.right_y_tick_pos,
-                &mut self.right_y_tick_labels,
-                &right_axis.ticks,
-                RIGHT_AXIS_WIDTH_PX,
-                false,
-            );
-            apply_axis_badge(
-                window,
-                self.latest_right_badge,
-                self.latest_right_text,
-                &mut self.last_right_badge_y,
-                &mut self.last_right_badge_bg,
-                &mut self.last_right_badge_text,
-                scene.latest_right_badge.as_ref(),
-                RIGHT_AXIS_WIDTH_PX,
-                theme,
-            );
-        }
-
-        apply_x_ticks(
+        self.sync_hover_card_static_labels(window, lang, args.market.other(), args.price_symbol);
+        let show_cross = scene.show_cross_market && args.has_comparison;
+        let show_price =
+            scene.show_price_overlay && scene.price_scale.is_some() && args.price_symbol.is_some();
+        self.sync_hover_card_schema(
             window,
-            &self.x_ticks,
-            &mut self.x_tick_pos,
-            &mut self.x_tick_labels,
-            &scene.x_ticks,
+            theme,
+            scene.show_ma7,
+            scene.show_ma30,
+            show_cross,
+            show_price,
         );
+    }
+
+    pub fn set_jump_latest_visible(&mut self, window: &mut Window, visible: bool) {
+        self.chart.set_jump_latest_visible(window, visible);
     }
 
     pub fn apply_hover_frame(
@@ -1162,53 +673,42 @@ impl OverviewView {
         window: &mut Window,
         frame: Option<OverviewHoverFrame>,
         market: SentimentMarket,
+        canvas_size: (f32, f32),
         lang: &LanguageState,
         theme: &Theme,
     ) {
+        let (canvas_w, canvas_h) = canvas_size;
         let Some(frame) = frame else {
-            if self.hover_chart_non_empty {
-                self.hover_chart_non_empty = false;
-                window.set_chart(self.hover_chart_node, ChartContent::new());
-            }
-            window.set_motion_scalar(self.hover_left_pill, PropertyKind::Opacity, 0.0);
-            window.set_motion_scalar(self.hover_right_pill, PropertyKind::Opacity, 0.0);
-            window.set_motion_scalar(self.hover_x_pill, PropertyKind::Opacity, 0.0);
+            self.chart.sync_hover(window, None, canvas_w, canvas_h);
             self.hover_card.handle.hide(window, theme);
             return;
         };
 
-        self.hover_chart_non_empty = true;
-        window.set_chart(self.hover_chart_node, frame.hover_content);
-
-        apply_hover_axis_pill(
+        let snapped_x = frame.snapped_x;
+        let crosshair_y = frame.crosshair_y;
+        let payload = frame.payload;
+        self.chart.sync_hover(
             window,
-            self.hover_left_pill,
-            self.hover_left_text,
-            Some(&frame.left_pill),
-            &mut self.last_hover_left_bg,
-            theme,
-        );
-        apply_hover_axis_pill(
-            window,
-            self.hover_right_pill,
-            self.hover_right_text,
-            frame.right_pill.as_ref(),
-            &mut self.last_hover_right_bg,
-            theme,
+            Some(ChartHoverSync {
+                snapped_x,
+                crosshair_y,
+                hover_content: frame.hover_content,
+                right_pill: frame.right_pill,
+                left_pill: frame.left_pill,
+                x_pill: frame.x_pill,
+            }),
+            canvas_w,
+            canvas_h,
         );
 
-        let pill_w = 72.0_f32;
-        let x_left = (frame.x_pill.0 - pill_w * 0.5).max(0.0);
-        window.set_motion_scalar(self.hover_x_pill, PropertyKind::TranslateX, x_left);
-        window.set_motion_scalar(self.hover_x_pill, PropertyKind::Opacity, 1.0);
-        window.set_text_paint_only(self.hover_x_text, frame.x_pill.1.clone());
+        let (show_ma7, show_ma30, show_cross, show_price) = self
+            .hover_card
+            .schema
+            .unwrap_or((false, false, false, false));
 
-        let payload = &frame.payload;
-        window.set_text_paint_only(self.hover_card.date_node, payload.date_label.clone());
-        window.set_text_paint_only(
-            self.hover_card.primary_score_node,
-            payload.score_label.clone(),
-        );
+        window.set_text_paint_only(self.hover_card.date_node, payload.date_label);
+        window.set_text_paint_only(self.hover_card.primary_score_node, payload.score_label);
+
         let tone = payload.level.badge_tone();
         if self.last_hover_badge_tone != Some(tone) {
             let (fg, bg) = hover_badge_colors(theme, tone);
@@ -1226,56 +726,40 @@ impl OverviewView {
             payload.level.localized_label(lang),
         );
 
-        if let Some(ma7) = payload.ma7_bps {
-            window.set_motion_scalar(self.hover_card.ma7_row, PropertyKind::Opacity, 1.0);
-            window.set_text_paint_only(self.hover_card.ma7_val, format_score_hover(ma7, market));
-        } else {
-            window.set_motion_scalar(self.hover_card.ma7_row, PropertyKind::Opacity, 0.0);
-            window.set_text_paint_only(self.hover_card.ma7_val, "");
+        if show_ma7 {
+            let txt = payload.ma7_bps.map_or_else(
+                || SmolStr::new_static(MISSING_VALUE),
+                |v| format_score_hover(v, market),
+            );
+            window.set_text_paint_only(self.hover_card.ma7_val, txt);
         }
-
-        if let Some(ma30) = payload.ma30_bps {
-            window.set_motion_scalar(self.hover_card.ma30_row, PropertyKind::Opacity, 1.0);
-            window.set_text_paint_only(self.hover_card.ma30_val, format_score_hover(ma30, market));
-        } else {
-            window.set_motion_scalar(self.hover_card.ma30_row, PropertyKind::Opacity, 0.0);
-            window.set_text_paint_only(self.hover_card.ma30_val, "");
+        if show_ma30 {
+            let txt = payload.ma30_bps.map_or_else(
+                || SmolStr::new_static(MISSING_VALUE),
+                |v| format_score_hover(v, market),
+            );
+            window.set_text_paint_only(self.hover_card.ma30_val, txt);
         }
-
-        if let (Some(comp_bps), Some(comp_lvl)) =
-            (payload.comparison_score_bps, payload.comparison_level)
-        {
-            window.set_motion_scalar(self.hover_card.comp_row, PropertyKind::Opacity, 1.0);
-            let market_key = match payload.comparison_market {
-                SentimentMarket::Crypto => "widget.fear_and_greed.tab.crypto",
-                SentimentMarket::UsStocks => "widget.fear_and_greed.tab.us_stocks",
-            };
-            window.set_text_paint_only(self.hover_card.comp_label, lang.text(market_key));
-            window.set_text_paint_only(
-                self.hover_card.comp_val,
-                format_smolstr!(
+        if show_cross {
+            let comp_txt = match (payload.comparison_score_bps, payload.comparison_level) {
+                (Some(comp_bps), Some(comp_lvl)) => format_smolstr!(
                     "{} · {}",
                     format_score_hover(comp_bps, payload.comparison_market),
                     comp_lvl.localized_label(lang)
                 ),
-            );
-        } else {
-            window.set_motion_scalar(self.hover_card.comp_row, PropertyKind::Opacity, 0.0);
-            window.set_text_paint_only(self.hover_card.comp_label, "");
-            window.set_text_paint_only(self.hover_card.comp_val, "");
+                _ => SmolStr::new_static(MISSING_VALUE),
+            };
+            window.set_text_paint_only(self.hover_card.comp_val, comp_txt);
         }
-
-        if let (Some(sym), Some(price)) = (&payload.price_symbol, payload.price_value) {
-            window.set_motion_scalar(self.hover_card.price_row, PropertyKind::Opacity, 1.0);
-            window.set_text_paint_only(self.hover_card.price_label, sym.clone());
-            window.set_text_paint_only(
-                self.hover_card.price_val,
-                crate::scene::format_price_tick(price),
-            );
+        if show_price {
+            let val_txt = payload
+                .price_value
+                .map_or_else(|| SmolStr::new_static(MISSING_VALUE), format_price_tick);
+            window.set_text_paint_only(self.hover_card.price_val, val_txt);
             if let Some(ret) = payload.price_return_pct {
-                let pos = ret >= 0.0;
+                let pos = Some(ret >= 0.0);
                 if self.last_price_ret_positive != Some(pos) {
-                    let col = if pos {
+                    let col = if ret >= 0.0 {
                         theme.palette.market_up
                     } else {
                         theme.palette.market_down
@@ -1285,26 +769,125 @@ impl OverviewView {
                 }
                 window.set_text_paint_only(
                     self.hover_card.price_ret,
-                    format_smolstr!(" ({ret:+.2}%)"),
+                    format_smolstr!("({ret:+.2}%)"),
                 );
             } else {
-                window.set_text_paint_only(self.hover_card.price_ret, "");
+                if self.last_price_ret_positive != Some(None) {
+                    window.set_text_color(self.hover_card.price_ret, theme.palette.text_muted);
+                    self.last_price_ret_positive = Some(None);
+                }
+                window.set_text_paint_only(self.hover_card.price_ret, MISSING_VALUE);
             }
-        } else {
-            window.set_motion_scalar(self.hover_card.price_row, PropertyKind::Opacity, 0.0);
-            window.set_text_paint_only(self.hover_card.price_label, "");
-            window.set_text_paint_only(self.hover_card.price_val, "");
-            window.set_text_paint_only(self.hover_card.price_ret, "");
         }
 
-        let plot_screen = window.node_screen_rect(self.plot_host);
+        let plot_screen = window.node_screen_rect(self.chart.plot_host());
         let target_pt = LogicalPoint::new(
-            px(plot_screen.origin.x.0 + frame.snapped_x + 12.0),
-            px(plot_screen.origin.y.0 + frame.crosshair_y.max(16.0)),
+            px(plot_screen.origin.x.0 + snapped_x),
+            px(plot_screen.origin.y.0 + crosshair_y),
         );
-        self.hover_card
-            .handle
-            .show_at_point(window, target_pt, None, theme);
+        self.hover_card.handle.show_at_point(
+            window,
+            target_pt,
+            Some(LogicalSize::new(
+                px(HOVER_CARD_WIDTH_PX),
+                px(self.hover_card.est_h),
+            )),
+            theme,
+        );
+    }
+
+    fn sync_hover_card_static_labels(
+        &mut self,
+        window: &mut Window,
+        lang: &LanguageState,
+        comp_market: SentimentMarket,
+        price_symbol: Option<&str>,
+    ) {
+        let cur_locale = lang.current();
+        if self.hover_card.last_locale != cur_locale {
+            self.hover_card.last_locale = cur_locale;
+            self.hover_card.last_comp_market = None;
+            window.set_text(
+                self.hover_card.ma7_label,
+                lang.text("widget.fear_and_greed.overlay.ma7"),
+            );
+            window.set_text(
+                self.hover_card.ma30_label,
+                lang.text("widget.fear_and_greed.overlay.ma30"),
+            );
+        }
+        if self.hover_card.last_comp_market != Some(comp_market) {
+            self.hover_card.last_comp_market = Some(comp_market);
+            let market_key = match comp_market {
+                SentimentMarket::Crypto => "widget.fear_and_greed.tab.crypto",
+                SentimentMarket::UsStocks => "widget.fear_and_greed.tab.us_stocks",
+            };
+            window.set_text(self.hover_card.comp_label, lang.text(market_key));
+        }
+        if let Some(sym) = price_symbol
+            && self.hover_card.last_price_symbol.as_str() != sym
+        {
+            self.hover_card.last_price_symbol = SmolStr::from(sym);
+            window.set_text(self.hover_card.price_label, sym);
+        }
+    }
+
+    fn sync_hover_card_schema(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        show_ma7: bool,
+        show_ma30: bool,
+        show_cross: bool,
+        show_price: bool,
+    ) {
+        let next = (show_ma7, show_ma30, show_cross, show_price);
+        if self.hover_card.schema == Some(next) {
+            return;
+        }
+        self.hover_card.schema = Some(next);
+        let _ = window.set_layout_style(
+            self.hover_card.ma7_row,
+            if show_ma7 {
+                hover_row_layout()
+            } else {
+                LayoutStyle::default().display_none()
+            },
+        );
+        let _ = window.set_layout_style(
+            self.hover_card.ma30_row,
+            if show_ma30 {
+                hover_row_layout()
+            } else {
+                LayoutStyle::default().display_none()
+            },
+        );
+        let _ = window.set_layout_style(
+            self.hover_card.comp_row,
+            if show_cross {
+                hover_row_layout()
+            } else {
+                LayoutStyle::default().display_none()
+            },
+        );
+        let _ = window.set_layout_style(
+            self.hover_card.price_row,
+            if show_price {
+                hover_row_layout()
+            } else {
+                LayoutStyle::default().display_none()
+            },
+        );
+
+        let extra_rows = usize::from(show_ma7)
+            + usize::from(show_ma30)
+            + usize::from(show_cross)
+            + usize::from(show_price);
+        let items = 2 + extra_rows;
+        let sp = theme.spacing;
+        let rows_h = 15.0 + 20.0 + (extra_rows as f32) * HOVER_ROW_HEIGHT_PX;
+        let gaps_h = (items.saturating_sub(1) as f32) * sp.xs.value();
+        self.hover_card.est_h = 2.0 * sp.sm.value() + rows_h + gaps_h;
     }
 
     pub fn unmount_overlays(&mut self, window: &mut Window) {
@@ -1312,36 +895,45 @@ impl OverviewView {
     }
 }
 
-fn mount_reference_row(
-    ctx: &mut UiContext<'_>,
-    matrix_card: NodeId,
+struct KpiCardMountSpec<'a> {
+    kpi_grid: NodeId,
     slot_idx: usize,
-    key: &str,
-    ref_indices: &Rc<RefCell<[Option<usize>; 6]>>,
+    key: &'a str,
+    wide_top: bool,
+    kpi_indices: &'a Rc<RefCell<[Option<usize>; 6]>>,
+}
+
+pub struct OverviewBaseSyncArgs<'a> {
+    pub market: SentimentMarket,
+    pub has_comparison: bool,
+    pub price_symbol: Option<&'a str>,
+    pub canvas_w: f32,
+    pub canvas_h: f32,
+    pub show_jump_latest: bool,
+}
+
+fn mount_kpi_card(
+    ctx: &mut UiContext<'_>,
+    spec: KpiCardMountSpec<'_>,
     lang: &LanguageState,
     on_action: &ActionSink,
-) -> ReferenceRowUi {
+) -> KpiCardUi {
     let sp = ctx.theme.spacing;
-    let r_vis = VisualStyle::default()
-        .with_background(Color::TRANSPARENT)
-        .with_radius(ctx.theme.radius.base);
-    let row = ctx.mount_box(
-        matrix_card,
-        LayoutStyle::default()
-            .row()
-            .width_percent(1.0)
-            .align_center()
-            .justify_between()
-            .padding(LogicalEdges::xy(sp.xs, px(3.0)))
-            .gap(sp.xs, px(0.0)),
-        r_vis,
-    );
-    ctx.set_a11y(row, accesskit::Role::Button, lang.text(key), None);
-    ctx.set_focusable(row, FocusPolicy::TabStop);
-    ctx.set_cursor(row, Cursor::Pointer);
-    let indices = Rc::clone(ref_indices);
+    let p = ctx.theme.palette;
+    let root = SectionCard::new()
+        .padding(LogicalEdges::xy(sp.sm, sp.xs))
+        .gap(sp.xxs)
+        .mount(ctx, spec.kpi_grid);
+    ctx.set_layout_style(root, kpi_card_layout(spec.wide_top, &ctx.theme));
+    ctx.set_a11y(root, accesskit::Role::Button, lang.text(spec.key), None);
+    ctx.set_focusable(root, FocusPolicy::TabStop);
+    ctx.set_cursor(root, Cursor::Pointer);
+    attach_row_motion(ctx, root, p.section_card, false);
+
+    let indices = Rc::clone(spec.kpi_indices);
+    let slot_idx = spec.slot_idx;
     let sink = Rc::clone(on_action);
-    ctx.window.on_event(row, EventPhase::Target, move |ev, _| {
+    ctx.window.on_event(root, EventPhase::Target, move |ev, _| {
         if is_routed_activate(&ev.event)
             && let Some(hist_idx) = indices.borrow()[slot_idx]
         {
@@ -1351,60 +943,101 @@ fn mount_reference_row(
         Propagation::Continue
     });
 
-    let mut lbl_ts = ctx
-        .theme
-        .text_style(TextRole::CompactLabel, ctx.theme.palette.text_primary);
+    let top_row = ctx.mount_box(
+        root,
+        LayoutStyle::default()
+            .row()
+            .width_percent(1.0)
+            .align_center()
+            .justify_between()
+            .gap(sp.xs, px(0.0)),
+        VisualStyle::default(),
+    );
+    ctx.window.set_pointer_transparent(top_row, true);
+
+    let mut lbl_ts = ctx.theme.text_style(TextRole::Meta, p.text_muted);
+    lbl_ts.wrap = TextWrap::NoWrap;
     lbl_ts.overflow = TextOverflow::Ellipsis;
+    lbl_ts.max_lines = Some(1);
     let label = ctx.mount_text_styled(
-        row,
-        lang.text(key),
+        top_row,
+        lang.text(spec.key),
         lbl_ts,
         LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
     );
     ctx.window.set_pointer_transparent(label, true);
 
-    let right = ctx.mount_box(
-        row,
-        LayoutStyle::default()
-            .row()
-            .align_center()
-            .gap(sp.xs, px(0.0))
-            .flex_shrink(0.0),
-        VisualStyle::default(),
-    );
-    ctx.window.set_pointer_transparent(right, true);
-
+    let mut date_ts = ctx
+        .theme
+        .text_style(TextRole::NumericCompact, p.text_muted)
+        .tabular();
+    date_ts.wrap = TextWrap::NoWrap;
     let date = ctx.mount_text_styled(
-        right,
-        "",
-        ctx.theme
-            .text_style(TextRole::Meta, ctx.theme.palette.text_muted)
-            .tabular(),
-        LayoutStyle::default(),
+        top_row,
+        MISSING_VALUE,
+        date_ts,
+        LayoutStyle::default().flex_shrink(0.0),
     );
     ctx.window.set_pointer_transparent(date, true);
 
-    let delta_node = ctx.mount_text_styled(
-        right,
+    let bot_row = ctx.mount_box(
+        root,
+        LayoutStyle::default()
+            .row()
+            .width_percent(1.0)
+            .align_center()
+            .justify_between()
+            .gap(sp.xs, px(0.0)),
+        VisualStyle::default(),
+    );
+    ctx.window.set_pointer_transparent(bot_row, true);
+
+    let mut score_ts = ctx
+        .theme
+        .text_style(TextRole::Numeric, p.text_muted)
+        .tabular();
+    score_ts.font_weight = 600;
+    score_ts.wrap = TextWrap::NoWrap;
+    let score_node = ctx.mount_text_styled(
+        bot_row,
+        MISSING_VALUE,
+        score_ts,
+        LayoutStyle::default().flex_shrink(0.0),
+    );
+    ctx.window.set_pointer_transparent(score_node, true);
+
+    let mut level_ts = ctx.theme.text_style(TextRole::Meta, p.text_secondary);
+    level_ts.wrap = TextWrap::NoWrap;
+    level_ts.overflow = TextOverflow::Ellipsis;
+    level_ts.max_lines = Some(1);
+    let level_node = ctx.mount_text_styled(
+        bot_row,
         "",
-        ctx.theme
-            .text_style(TextRole::NumericCompact, ctx.theme.palette.text_muted)
-            .tabular(),
-        LayoutStyle::default(),
+        level_ts,
+        LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
+    );
+    ctx.window.set_pointer_transparent(level_node, true);
+
+    let mut delta_ts = ctx
+        .theme
+        .text_style(TextRole::NumericCompact, p.text_muted)
+        .tabular();
+    delta_ts.wrap = TextWrap::NoWrap;
+    let delta_node = ctx.mount_text_styled(
+        bot_row,
+        "",
+        delta_ts,
+        LayoutStyle::default().flex_shrink(0.0),
     );
     ctx.window.set_pointer_transparent(delta_node, true);
 
-    let score_badge = Badge::new(MISSING_VALUE)
-        .tone(BadgeTone::Neutral)
-        .tabular(true)
-        .mount(ctx, right);
-    ctx.window.set_pointer_transparent(score_badge.root(), true);
-
-    ReferenceRowUi {
+    KpiCardUi {
+        root,
         label,
         date,
+        score_node,
+        level_node,
         delta_node,
-        score_badge,
     }
 }
 
@@ -1421,151 +1054,18 @@ fn is_routed_activate(ev: &RoutedEvent) -> bool {
     )
 }
 
-fn wire_plot_events(
-    ctx: &mut UiContext<'_>,
-    plot_host: NodeId,
-    panning: &Rc<RefCell<bool>>,
-    on_action: &ActionSink,
-) {
-    let sink_move = Rc::clone(on_action);
-    let pan = Rc::clone(panning);
-    ctx.window
-        .on_event(plot_host, EventPhase::Target, move |ev, window| {
-            match ev.event {
-                RoutedEvent::PointerMove { position, .. }
-                | RoutedEvent::PointerEnter { position } => {
-                    let origin = window.node_screen_rect(plot_host).origin;
-                    let local = LogicalPoint::new(
-                        px(position.x.0 - origin.x.0),
-                        px(position.y.0 - origin.y.0),
-                    );
-                    emit_action(&sink_move, ViewAction::OverviewPlotPointerMove(local));
-                    Propagation::Continue
-                }
-                RoutedEvent::PointerLeave => {
-                    emit_action(&sink_move, ViewAction::OverviewPlotPointerLeave);
-                    Propagation::Continue
-                }
-                RoutedEvent::PointerDown {
-                    button: PointerButton::Primary,
-                    position,
-                    ..
-                } => {
-                    let origin = window.node_screen_rect(plot_host).origin;
-                    let local = LogicalPoint::new(
-                        px(position.x.0 - origin.x.0),
-                        px(position.y.0 - origin.y.0),
-                    );
-                    window.capture_pointer_with_cursor(plot_host, Cursor::Grabbing);
-                    *pan.borrow_mut() = true;
-                    emit_action(&sink_move, ViewAction::OverviewPlotPointerDown(local));
-                    Propagation::Stop
-                }
-                RoutedEvent::PointerUp {
-                    button: PointerButton::Primary,
-                    ..
-                }
-                | RoutedEvent::PointerCancel => {
-                    if *pan.borrow() {
-                        *pan.borrow_mut() = false;
-                        window.release_pointer(plot_host);
-                        emit_action(&sink_move, ViewAction::OverviewPlotPointerUp);
-                        return Propagation::Stop;
-                    }
-                    Propagation::Continue
-                }
-                RoutedEvent::Scroll {
-                    position, delta_y, ..
-                } if delta_y != 0.0 => {
-                    let origin = window.node_screen_rect(plot_host).origin;
-                    let local = LogicalPoint::new(
-                        px(position.x.0 - origin.x.0),
-                        px(position.y.0 - origin.y.0),
-                    );
-                    emit_action(
-                        &sink_move,
-                        ViewAction::OverviewPlotWheel {
-                            position: local,
-                            delta_y,
-                        },
-                    );
-                    Propagation::Stop
-                }
-                _ => Propagation::Continue,
-            }
-        });
-}
-
-fn wire_xaxis_events(
-    ctx: &mut UiContext<'_>,
-    x_ticks_host: NodeId,
-    dragging: &Rc<RefCell<bool>>,
-    on_action: &ActionSink,
-) {
-    let sink = Rc::clone(on_action);
-    let drag = Rc::clone(dragging);
-    ctx.window.on_event(
-        x_ticks_host,
-        EventPhase::Target,
-        move |ev, window| match ev.event {
-            RoutedEvent::PointerDown {
-                button: PointerButton::Primary,
-                position,
-                click_count,
-                ..
-            } => {
-                let origin = window.node_screen_rect(x_ticks_host).origin;
-                let local =
-                    LogicalPoint::new(px(position.x.0 - origin.x.0), px(position.y.0 - origin.y.0));
-                window.capture_pointer_with_cursor(x_ticks_host, Cursor::ResizeEw);
-                *drag.borrow_mut() = true;
-                emit_action(
-                    &sink,
-                    ViewAction::OverviewXAxisPointerDown {
-                        position: local,
-                        click_count,
-                    },
-                );
-                Propagation::Stop
-            }
-            RoutedEvent::PointerMove { position, .. } => {
-                if *drag.borrow() {
-                    let origin = window.node_screen_rect(x_ticks_host).origin;
-                    let local = LogicalPoint::new(
-                        px(position.x.0 - origin.x.0),
-                        px(position.y.0 - origin.y.0),
-                    );
-                    emit_action(&sink, ViewAction::OverviewXAxisPointerMove(local));
-                }
-                Propagation::Continue
-            }
-            RoutedEvent::PointerUp {
-                button: PointerButton::Primary,
-                ..
-            }
-            | RoutedEvent::PointerCancel => {
-                if *drag.borrow() {
-                    *drag.borrow_mut() = false;
-                    window.release_pointer(x_ticks_host);
-                    emit_action(&sink, ViewAction::OverviewXAxisPointerUp);
-                    return Propagation::Stop;
-                }
-                Propagation::Continue
-            }
-            _ => Propagation::Continue,
-        },
-    );
-}
-
-fn build_hover_card(ctx: &mut UiContext<'_>) -> HoverCardUi {
+fn build_hover_card(ctx: &mut UiContext<'_>, lang: &LanguageState) -> OverviewHoverCardUi {
     let p = ctx.theme.palette;
+    let sp = ctx.theme.spacing;
     let mut date_node = None;
     let mut primary_score_node = None;
     let mut primary_badge_box = None;
     let mut primary_badge_text = None;
     let mut ma7_row = None;
+    let mut ma7_label = None;
     let mut ma7_val = None;
     let mut ma30_row = None;
+    let mut ma30_label = None;
     let mut ma30_val = None;
     let mut comp_row = None;
     let mut comp_label = None;
@@ -1575,22 +1075,30 @@ fn build_hover_card(ctx: &mut UiContext<'_>) -> HoverCardUi {
     let mut price_val = None;
     let mut price_ret = None;
 
+    let ma7_text = lang.text("widget.fear_and_greed.overlay.ma7");
+    let ma30_text = lang.text("widget.fear_and_greed.overlay.ma30");
+
     let handle = HoverCard::new()
         .side(PopupSide::Right)
         .align(PopupAlign::Start)
-        .width(px(236.0))
+        .offset(12.0)
+        .margin(8.0)
+        .width(px(HOVER_CARD_WIDTH_PX))
+        .padding(LogicalEdges::all(sp.sm))
         .animate_enter(false)
         .mount_persistent(ctx, |c, root| {
-            date_node = Some(
-                c.mount_text_styled(
-                    root,
-                    "",
-                    c.theme
-                        .text_style(TextRole::Meta, p.text_secondary)
-                        .tabular(),
-                    LayoutStyle::default().width_percent(1.0).height(px(15.0)),
-                ),
-            );
+            let mut date_ts = c
+                .theme
+                .text_style(TextRole::Meta, p.text_secondary)
+                .tabular();
+            date_ts.wrap = TextWrap::NoWrap;
+            date_node = Some(c.mount_text_styled(
+                root,
+                "",
+                date_ts,
+                LayoutStyle::default().width_percent(1.0).height(px(15.0)),
+            ));
+
             let head_row = c.mount_box(
                 root,
                 LayoutStyle::default()
@@ -1599,24 +1107,26 @@ fn build_hover_card(ctx: &mut UiContext<'_>) -> HoverCardUi {
                     .height(px(20.0))
                     .align_center()
                     .justify_between()
-                    .gap(c.theme.spacing.xs, px(0.0)),
+                    .gap(sp.xs, px(0.0)),
                 VisualStyle::default(),
             );
-            primary_score_node = Some(
-                c.mount_text_styled(
-                    head_row,
-                    "",
-                    c.theme
-                        .text_style(TextRole::SectionTitle, p.text_primary)
-                        .tabular(),
-                    LayoutStyle::default().width(px(72.0)),
-                ),
-            );
+            let mut score_ts = c
+                .theme
+                .text_style(TextRole::SectionTitle, p.text_primary)
+                .tabular();
+            score_ts.wrap = TextWrap::NoWrap;
+            primary_score_node = Some(c.mount_text_styled(
+                head_row,
+                "",
+                score_ts,
+                LayoutStyle::default().width(px(56.0)).flex_shrink(0.0),
+            ));
             let badge_box = c.mount_box(
                 head_row,
                 LayoutStyle::default()
                     .row()
-                    .width(px(112.0))
+                    .flex_grow(1.0)
+                    .min_width(px(0.0))
                     .height(px(18.0))
                     .align_center()
                     .justify_center()
@@ -1630,77 +1140,107 @@ fn build_hover_card(ctx: &mut UiContext<'_>) -> HoverCardUi {
                 .text_style(TextRole::CompactLabel, p.text_secondary)
                 .tabular();
             badge_ts.align = TextAlign::Center;
-            badge_ts.overflow = TextOverflow::Clip;
+            badge_ts.wrap = TextWrap::NoWrap;
+            badge_ts.overflow = TextOverflow::Ellipsis;
+            badge_ts.max_lines = Some(1);
             let badge_text = c.mount_text_styled(
                 badge_box,
-                "—",
+                MISSING_VALUE,
                 badge_ts,
-                LayoutStyle::default().width_percent(1.0),
+                LayoutStyle::default().width_percent(1.0).min_width(px(0.0)),
             );
             primary_badge_box = Some(badge_box);
             primary_badge_text = Some(badge_text);
 
-            let m7r = c.mount_box(root, hover_row_layout(), VisualStyle::default());
-            c.mount_text_styled(
-                m7r,
-                "7D MA",
-                c.theme.text_style(TextRole::Meta, p.text_muted),
-                LayoutStyle::default(),
-            );
+            let mut lbl_ts = c.theme.text_style(TextRole::Meta, p.text_muted);
+            lbl_ts.wrap = TextWrap::NoWrap;
+            lbl_ts.overflow = TextOverflow::Ellipsis;
+            lbl_ts.max_lines = Some(1);
+
             let mut val_ts = c
                 .theme
                 .text_style(TextRole::NumericCompact, p.text_primary)
                 .tabular();
             val_ts.align = TextAlign::End;
+            val_ts.wrap = TextWrap::NoWrap;
+
+            let m7r = c.mount_box(
+                root,
+                LayoutStyle::default().display_none(),
+                VisualStyle::default(),
+            );
+            ma7_label = Some(c.mount_text_styled(
+                m7r,
+                ma7_text,
+                lbl_ts.clone(),
+                LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
+            ));
             ma7_val = Some(c.mount_text_styled(
                 m7r,
                 "",
                 val_ts.clone(),
-                LayoutStyle::default().width(px(90.0)),
+                LayoutStyle::default().width(px(80.0)).flex_shrink(0.0),
             ));
             ma7_row = Some(m7r);
 
-            let m30r = c.mount_box(root, hover_row_layout(), VisualStyle::default());
-            c.mount_text_styled(
-                m30r,
-                "30D MA",
-                c.theme.text_style(TextRole::Meta, p.text_muted),
-                LayoutStyle::default(),
+            let m30r = c.mount_box(
+                root,
+                LayoutStyle::default().display_none(),
+                VisualStyle::default(),
             );
+            ma30_label = Some(c.mount_text_styled(
+                m30r,
+                ma30_text,
+                lbl_ts.clone(),
+                LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
+            ));
             ma30_val = Some(c.mount_text_styled(
                 m30r,
                 "",
                 val_ts.clone(),
-                LayoutStyle::default().width(px(90.0)),
+                LayoutStyle::default().width(px(80.0)).flex_shrink(0.0),
             ));
             ma30_row = Some(m30r);
 
-            let cr = c.mount_box(root, hover_row_layout(), VisualStyle::default());
+            let cr = c.mount_box(
+                root,
+                LayoutStyle::default().display_none(),
+                VisualStyle::default(),
+            );
             comp_label = Some(c.mount_text_styled(
                 cr,
                 "",
-                c.theme.text_style(TextRole::Meta, p.text_muted),
-                LayoutStyle::default().width(px(88.0)),
+                lbl_ts.clone(),
+                LayoutStyle::default().width(px(96.0)).flex_shrink(0.0),
             ));
+            let mut comp_val_ts = val_ts.clone();
+            comp_val_ts.overflow = TextOverflow::Ellipsis;
+            comp_val_ts.max_lines = Some(1);
             comp_val = Some(c.mount_text_styled(
                 cr,
                 "",
-                val_ts.clone(),
-                LayoutStyle::default().width(px(128.0)),
+                comp_val_ts,
+                LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
             ));
             comp_row = Some(cr);
 
-            let pr = c.mount_box(root, hover_row_layout(), VisualStyle::default());
+            let pr = c.mount_box(
+                root,
+                LayoutStyle::default().display_none(),
+                VisualStyle::default(),
+            );
             price_label = Some(c.mount_text_styled(
                 pr,
                 "",
-                c.theme.text_style(TextRole::Meta, p.text_muted),
-                LayoutStyle::default().width(px(76.0)),
+                lbl_ts,
+                LayoutStyle::default().width(px(82.0)).flex_shrink(0.0),
             ));
             let price_right = c.mount_box(
                 pr,
                 LayoutStyle::default()
                     .row()
+                    .flex_grow(1.0)
+                    .min_width(px(0.0))
                     .align_center()
                     .justify_end()
                     .gap(px(2.0), px(0.0)),
@@ -1710,27 +1250,29 @@ fn build_hover_card(ctx: &mut UiContext<'_>) -> HoverCardUi {
                 price_right,
                 "",
                 val_ts.clone(),
-                LayoutStyle::default().width(px(72.0)),
+                LayoutStyle::default().width(px(72.0)).flex_shrink(0.0),
             ));
             price_ret = Some(c.mount_text_styled(
                 price_right,
                 "",
                 val_ts,
-                LayoutStyle::default().width(px(64.0)),
+                LayoutStyle::default().width(px(66.0)).flex_shrink(0.0),
             ));
             price_row = Some(pr);
         });
     mark_subtree_pointer_transparent(ctx.window, handle.root());
 
-    HoverCardUi {
+    OverviewHoverCardUi {
         handle,
         date_node: date_node.expect("hover card date node"),
         primary_score_node: primary_score_node.expect("hover card primary score node"),
         primary_badge_box: primary_badge_box.expect("hover card badge box"),
         primary_badge_text: primary_badge_text.expect("hover card badge text"),
         ma7_row: ma7_row.expect("hover card ma7 row"),
+        ma7_label: ma7_label.expect("hover card ma7 label"),
         ma7_val: ma7_val.expect("hover card ma7 val"),
         ma30_row: ma30_row.expect("hover card ma30 row"),
+        ma30_label: ma30_label.expect("hover card ma30 label"),
         ma30_val: ma30_val.expect("hover card ma30 val"),
         comp_row: comp_row.expect("hover card comp row"),
         comp_label: comp_label.expect("hover card comp label"),
@@ -1739,6 +1281,11 @@ fn build_hover_card(ctx: &mut UiContext<'_>) -> HoverCardUi {
         price_label: price_label.expect("hover card price label"),
         price_val: price_val.expect("hover card price val"),
         price_ret: price_ret.expect("hover card price ret"),
+        schema: None,
+        est_h: 64.0,
+        last_locale: lang.current(),
+        last_comp_market: None,
+        last_price_symbol: SmolStr::new_static(""),
     }
 }
 
@@ -1769,268 +1316,84 @@ fn hover_badge_colors(theme: &Theme, tone: BadgeTone) -> (Color, Color) {
     }
 }
 
-fn hover_y_pill_layout(col_w: f32) -> LayoutStyle {
-    LayoutStyle::default()
-        .absolute()
-        .inset_xy(px(2.0), px(0.0))
-        .width(px((col_w - 4.0).max(16.0)))
-        .height(px(18.0))
-        .padding(LogicalEdges::xy(px(3.0), px(1.0)))
-}
-
-fn hover_x_pill_layout() -> LayoutStyle {
-    LayoutStyle::default()
-        .absolute()
-        .inset_xy(px(0.0), px(2.0))
-        .width(px(72.0))
-        .height(px(16.0))
-        .padding(LogicalEdges::xy(px(4.0), px(1.0)))
-}
-
-fn apply_hover_axis_pill(
-    window: &mut Window,
-    box_node: NodeId,
-    text_node: NodeId,
-    data: Option<&(f32, SmolStr, Color)>,
-    last_bg: &mut Option<Color>,
-    theme: &Theme,
-) {
-    if let Some((y, text, bg)) = data {
-        window.set_motion_scalar(box_node, PropertyKind::TranslateY, (y - 9.0).max(1.0));
-        window.set_motion_scalar(box_node, PropertyKind::Opacity, 1.0);
-        if *last_bg != Some(*bg) {
-            let _ = window.set_visual_style(
-                box_node,
-                VisualStyle::default()
-                    .with_background(*bg)
-                    .with_radius(theme.radius.base),
-            );
-            *last_bg = Some(*bg);
-        }
-        window.set_text_paint_only(text_node, text.clone());
-    } else {
-        window.set_motion_scalar(box_node, PropertyKind::Opacity, 0.0);
-    }
-}
-
 fn hover_row_layout() -> LayoutStyle {
     LayoutStyle::default()
         .row()
         .width_percent(1.0)
-        .height(px(16.0))
+        .height(px(HOVER_ROW_HEIGHT_PX))
         .align_center()
         .justify_between()
+        .gap(px(6.0), px(0.0))
 }
 
-fn split_layout(tier: ResponsiveTier, gap: ui::math::LogicalPx) -> LayoutStyle {
-    match tier {
-        ResponsiveTier::Wide => LayoutStyle::default()
+fn top_section_layout(wide_top: bool, gap: LogicalPx) -> LayoutStyle {
+    if wide_top {
+        LayoutStyle::default()
             .row()
             .width_percent(1.0)
-            .flex_grow(1.0)
-            .min_height(px(0.0))
-            .padding(LogicalEdges::all(gap))
-            .gap(gap, gap),
-        ResponsiveTier::Medium => LayoutStyle::default()
+            .gap(gap, gap)
+            .flex_shrink(0.0)
+    } else {
+        LayoutStyle::default()
             .column()
             .width_percent(1.0)
-            .flex_grow(1.0)
-            .min_height(px(0.0))
-            .padding(LogicalEdges::all(gap))
-            .gap(gap, gap),
-        ResponsiveTier::Narrow => LayoutStyle::default()
-            .column()
-            .width_percent(1.0)
-            .padding(LogicalEdges::all(gap))
-            .gap(gap, gap),
+            .gap(gap, gap)
+            .flex_shrink(0.0)
     }
 }
 
-fn rail_layout(tier: ResponsiveTier, gap: ui::math::LogicalPx) -> LayoutStyle {
-    match tier {
-        ResponsiveTier::Wide => LayoutStyle::default()
-            .column()
-            .width(px(RAIL_WIDTH_PX))
-            .flex_shrink(0.0)
-            .gap(px(0.0), gap),
-        ResponsiveTier::Medium => LayoutStyle::default()
-            .row()
-            .width_percent(1.0)
-            .flex_shrink(0.0)
-            .gap(gap, px(0.0)),
-        ResponsiveTier::Narrow => LayoutStyle::default()
-            .column()
-            .width_percent(1.0)
-            .flex_shrink(0.0)
-            .gap(px(0.0), gap),
+fn gauge_card_layout(wide_top: bool, theme: &Theme) -> LayoutStyle {
+    let sp = theme.spacing;
+    let base = LayoutStyle::default()
+        .column()
+        .align_center()
+        .justify_between()
+        .padding(LogicalEdges::all(sp.sm))
+        .gap(px(0.0), sp.xxs)
+        .flex_shrink(0.0);
+    if wide_top {
+        base.width(px(GAUGE_CARD_WIDTH_PX))
+    } else {
+        base.width_percent(1.0)
     }
 }
 
-fn main_layout(tier: ResponsiveTier, gap: ui::math::LogicalPx) -> LayoutStyle {
-    match tier {
-        ResponsiveTier::Wide | ResponsiveTier::Medium => LayoutStyle::default()
-            .column()
+fn kpi_grid_layout(wide_top: bool, gap: LogicalPx) -> LayoutStyle {
+    if wide_top {
+        LayoutStyle::default()
+            .row()
+            .wrap()
             .flex_grow(1.0)
             .min_width(px(0.0))
-            .min_height(px(160.0))
-            .gap(px(0.0), gap),
-        ResponsiveTier::Narrow => LayoutStyle::default()
-            .column()
+            .gap(gap, gap)
+    } else {
+        LayoutStyle::default()
+            .row()
+            .wrap()
             .width_percent(1.0)
-            .flex_shrink(0.0)
-            .gap(px(0.0), gap),
+            .gap(gap, gap)
     }
 }
 
-fn chart_card_layout(tier: ResponsiveTier) -> LayoutStyle {
-    match tier {
-        ResponsiveTier::Wide | ResponsiveTier::Medium => LayoutStyle::default()
-            .column()
-            .width_percent(1.0)
-            .flex_grow(1.0)
-            .min_height(px(150.0))
-            .overflow_hidden(),
-        ResponsiveTier::Narrow => LayoutStyle::default()
-            .column()
-            .width_percent(1.0)
-            .height(px(210.0))
-            .flex_shrink(0.0)
-            .overflow_hidden(),
+fn kpi_card_layout(wide_top: bool, theme: &Theme) -> LayoutStyle {
+    let sp = theme.spacing;
+    let base = LayoutStyle::default()
+        .column()
+        .flex_grow(1.0)
+        .padding(LogicalEdges::xy(sp.sm, sp.xs))
+        .gap(px(0.0), sp.xxs)
+        .justify_between();
+    if wide_top {
+        base.width_percent(0.315).min_width(px(120.0))
+    } else {
+        base.width_percent(0.47).min_width(px(90.0))
     }
 }
 
-fn gauge_dims(tier: ResponsiveTier) -> (ui::math::LogicalPx, ui::math::LogicalPx) {
-    match tier {
-        ResponsiveTier::Wide => (px(176.0), px(116.0)),
-        ResponsiveTier::Medium => (px(138.0), px(92.0)),
-        ResponsiveTier::Narrow => (px(128.0), px(86.0)),
-    }
-}
-
-fn axis_tick_style(theme: &Theme, color: Color, align: TextAlign) -> ui::text::shaper::TextStyle {
-    let mut ts = theme.text_style(TextRole::NumericCompact, color).tabular();
-    ts.align = align;
-    ts.overflow = TextOverflow::Clip;
-    ts
-}
-
-fn apply_y_ticks(
-    window: &mut Window,
-    nodes: &[NodeId; MAX_Y_TICKS],
-    last_pos: &mut [f32; MAX_Y_TICKS],
-    last_labels: &mut [SmolStr; MAX_Y_TICKS],
-    ticks: &[crate::scene::AxisTick],
-    col_w: f32,
-    is_left: bool,
-) {
-    let x = if is_left { 0.0 } else { 4.0 };
-    let w = (col_w - 4.0).max(12.0);
-    for (idx, &node) in nodes.iter().enumerate() {
-        if let Some(tick) = ticks.get(idx) {
-            let ty = (tick.y - 7.0).max(0.0).round();
-            if last_pos[idx] != ty {
-                last_pos[idx] = ty;
-                let _ = window.set_layout_style(
-                    node,
-                    LayoutStyle::default()
-                        .absolute()
-                        .inset_xy(px(x), px(ty))
-                        .width(px(w)),
-                );
-            }
-            if last_labels[idx] != tick.label {
-                last_labels[idx] = tick.label.clone();
-                window.set_text_paint_only(node, tick.label.clone());
-            }
-        } else if last_pos[idx].is_finite() {
-            last_pos[idx] = f32::NAN;
-            last_labels[idx] = SmolStr::new_static("");
-            let _ = window.set_layout_style(node, LayoutStyle::default().display_none());
-            window.set_text_paint_only(node, "");
-        }
-    }
-}
-
-fn apply_axis_badge(
-    window: &mut Window,
-    box_node: NodeId,
-    text_node: NodeId,
-    last_y: &mut f32,
-    last_bg: &mut Option<Color>,
-    last_text: &mut SmolStr,
-    data: Option<&(f32, SmolStr, Color)>,
-    col_w: f32,
-    theme: &Theme,
-) {
-    if let Some((y, text, bg)) = data {
-        let w = (col_w - 4.0).max(16.0);
-        let ty = (*y - 9.0).max(1.0).round();
-        if !last_y.is_finite() {
-            let _ = window.set_layout_style(
-                box_node,
-                LayoutStyle::default()
-                    .absolute()
-                    .inset_xy(px(2.0), px(0.0))
-                    .width(px(w))
-                    .padding(LogicalEdges::xy(px(3.0), px(1.0))),
-            );
-            window.set_motion_scalar(box_node, PropertyKind::Opacity, 1.0);
-        }
-        if *last_y != ty {
-            *last_y = ty;
-            window.set_motion_scalar(box_node, PropertyKind::TranslateY, ty);
-        }
-        if *last_bg != Some(*bg) {
-            *last_bg = Some(*bg);
-            let _ = window.set_visual_style(
-                box_node,
-                VisualStyle::default()
-                    .with_background(*bg)
-                    .with_radius(theme.radius.base),
-            );
-        }
-        if *last_text != *text {
-            *last_text = text.clone();
-            window.set_text_paint_only(text_node, text.clone());
-        }
-    } else if last_y.is_finite() {
-        *last_y = f32::NAN;
-        *last_bg = None;
-        *last_text = SmolStr::new_static("");
-        let _ = window.set_layout_style(box_node, LayoutStyle::default().display_none());
-        window.set_text_paint_only(text_node, "");
-    }
-}
-
-fn apply_x_ticks(
-    window: &mut Window,
-    nodes: &[NodeId; MAX_X_TICKS],
-    last_pos: &mut [f32; MAX_X_TICKS],
-    last_labels: &mut [SmolStr; MAX_X_TICKS],
-    ticks: &[crate::scene::XTick],
-) {
-    for (idx, &node) in nodes.iter().enumerate() {
-        if let Some(tick) = ticks.get(idx) {
-            let tx = (tick.x - 28.0).max(0.0).round();
-            if last_pos[idx] != tx {
-                last_pos[idx] = tx;
-                let _ = window.set_layout_style(
-                    node,
-                    LayoutStyle::default()
-                        .absolute()
-                        .inset_xy(px(tx), px(3.0))
-                        .width(px(56.0)),
-                );
-            }
-            if last_labels[idx] != tick.label {
-                last_labels[idx] = tick.label.clone();
-                window.set_text_paint_only(node, tick.label.clone());
-            }
-        } else if last_pos[idx].is_finite() {
-            last_pos[idx] = f32::NAN;
-            last_labels[idx] = SmolStr::new_static("");
-            let _ = window.set_layout_style(node, LayoutStyle::default().display_none());
-            window.set_text_paint_only(node, "");
-        }
+fn gauge_dims(wide_top: bool) -> (LogicalPx, LogicalPx) {
+    if wide_top {
+        (px(160.0), px(104.0))
+    } else {
+        (px(148.0), px(96.0))
     }
 }

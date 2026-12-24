@@ -1,6 +1,6 @@
 use std::{cell::RefCell, rc::Rc};
 
-use i18n::locale::Locale;
+use i18n::{locale::Locale, t};
 use kytrix_model::domains::CnnIndicatorKind;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
@@ -10,51 +10,34 @@ use ui::{
             Button, ButtonHandle, ButtonStyle, ButtonTone, SegmentedControl,
             SegmentedControlHandle, SegmentedOption,
         },
-        feedback::{Badge, BadgeHandle, BadgeTone},
+        forms::SettingRow,
         overlay::PopoverHandle,
         pane::PaneToolbar,
-        select::{Combobox, ComboboxHandle, SelectOption},
+        select::{Select, SelectHandle, SelectOption},
         tabs::{TabBar, TabBarHandle, TabItem},
-        toggle::{Switch, SwitchHandle},
+        toggle::{RadioGroup, RadioGroupHandle, RadioOption, Switch, SwitchHandle},
     },
     interaction::{PopupAlign, PopupDismissHandler, PopupSide},
-    kit::{context::UiContext, icon::IconName},
+    kit::{context::UiContext, icon::IconName, surface::Separator},
     math::{LogicalEdges, LogicalPoint, px},
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
     theme::{ControlSize, MarketColorScheme, SurfaceRole, TextRole, Theme},
     tree::NodeId,
 };
-use widget::{header::mount_leading_header, services::LanguageState};
+use widget::{
+    header::mount_leading_header,
+    services::{LanguageState, VenueHostRequest},
+};
 
 use crate::{
     config::{FearAndGreedConfig, SentimentMarket, SentimentRangePreset, UsStocksViewMode},
     model::{CMC_BAND_THRESHOLDS, CNN_BAND_THRESHOLDS, SentimentLevel},
-    service::{OverlayListingCandidate, PriceOverlayStatus, format_listing_key},
+    service::{PriceOverlayStatus, format_listing_key},
 };
 
-pub const WIDE_BREAKPOINT_PX: f32 = 760.0;
-pub const MEDIUM_BREAKPOINT_PX: f32 = 460.0;
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ResponsiveTier {
-    #[default]
-    Wide,
-    Medium,
-    Narrow,
-}
-
-impl ResponsiveTier {
-    pub fn from_width(width: f32) -> Self {
-        if width >= WIDE_BREAKPOINT_PX {
-            Self::Wide
-        } else if width >= MEDIUM_BREAKPOINT_PX {
-            Self::Medium
-        } else {
-            Self::Narrow
-        }
-    }
-}
+pub const WIDE_TOP_BREAKPOINT_PX: f32 = 640.0;
+pub const RANGE_SELECT_BREAKPOINT_W_PX: f32 = 440.0;
 
 #[derive(Clone, Debug)]
 pub enum ViewAction {
@@ -68,13 +51,13 @@ pub enum ViewAction {
     ToggleCrossMarket,
     TogglePriceOverlay,
     SetPriceLogScale(bool),
-    SelectOverlayCandidate(Option<usize>),
+    OpenOverlayPicker,
+    ResetOverlaySymbol,
+    RequestOverlayVenueAction(VenueHostRequest),
     ToggleLayersPopover,
     LayersPopoverDismissed,
     ToggleMethodologyPopover,
     MethodologyPopoverDismissed,
-    ToggleOverflowPopover,
-    OverflowPopoverDismissed,
     JumpToLatest,
     LocateHistoryIdx(usize),
     OverviewPlotPointerMove(LogicalPoint),
@@ -193,27 +176,22 @@ pub struct ShellToolbarHandle {
     pub us_view_seg: SegmentedControlHandle,
     pub range_slot: NodeId,
     pub range_seg: SegmentedControlHandle,
+    pub range_select_slot: NodeId,
+    pub range_select: SelectHandle,
     pub layers_slot: NodeId,
     pub layers_btn: ButtonHandle,
-    pub jump_slot: NodeId,
-    pub jump_btn: ButtonHandle,
     pub methodology_slot: NodeId,
     pub methodology_btn: ButtonHandle,
-    pub overflow_slot: NodeId,
-    pub overflow_btn: ButtonHandle,
-    pub spacer: NodeId,
-    pub freshness_badge: BadgeHandle,
-    last_tier: ResponsiveTier,
+    last_compact_toolbar: bool,
     last_market: SentimentMarket,
     last_us_view: UsStocksViewMode,
+    last_us_slot_vis: bool,
+    last_range_seg_vis: bool,
+    last_range_select_vis: bool,
+    last_layers_vis: bool,
     last_range: SentimentRangePreset,
-    last_at_latest: bool,
-    last_freshness_label: SmolStr,
-    last_freshness_tone: BadgeTone,
-    last_freshness_tooltip: SmolStr,
     last_layers_active: bool,
     last_locale: Locale,
-    last_toolbar_labels: [SmolStr; 4],
 }
 
 impl ShellToolbarHandle {
@@ -221,30 +199,36 @@ impl ShellToolbarHandle {
         ctx: &mut UiContext<'_>,
         parent: NodeId,
         config: &FearAndGreedConfig,
-        tier: ResponsiveTier,
-        initial_freshness_label: SmolStr,
+        compact_toolbar: bool,
         lang: &LanguageState,
         on_action: &ActionSink,
     ) -> Self {
         let sp = ctx.theme.spacing;
-        let (root, row) = PaneToolbar::new().mount(ctx, parent);
+        let (root, row) = PaneToolbar::new().justify_between(true).mount(ctx, parent);
 
         let is_us = config.active_market == SentimentMarket::UsStocks;
         let is_factors = config.is_factors_view();
-        let is_narrow = tier == ResponsiveTier::Narrow;
+
+        let left_group = ctx.mount_box(
+            row,
+            LayoutStyle::default()
+                .row()
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .min_width(px(0.0))
+                .align_center()
+                .gap(sp.xs, px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
 
         let overview_label = lang.text(UsStocksViewMode::Overview.label_key());
         let factors_label = lang.text(UsStocksViewMode::Factors.label_key());
-        let layers_label = lang.text("widget.fear_and_greed.toolbar.layers");
-        let jump_label = lang.text("widget.fear_and_greed.toolbar.jump_latest");
-        let methodology_label = lang.text("widget.fear_and_greed.toolbar.methodology");
-        let more_label = lang.text("widget.fear_and_greed.toolbar.more");
-
-        let us_view_slot = ctx.mount_box(row, slot_layout(is_us), VisualStyle::default());
+        let us_view_slot = ctx.mount_box(left_group, slot_layout(is_us), VisualStyle::default());
         let sink_us = Rc::clone(on_action);
         let us_options = vec![
-            SegmentedOption::new("overview", overview_label.clone()),
-            SegmentedOption::new("factors", factors_label.clone()),
+            SegmentedOption::new("overview", overview_label),
+            SegmentedOption::new("factors", factors_label),
         ];
         let us_view_seg = SegmentedControl::new(us_options, config.us_view.index())
             .size(ControlSize::Xs)
@@ -257,15 +241,25 @@ impl ShellToolbarHandle {
                 emit_action(&sink_us, ViewAction::SelectUsView(mode));
             });
 
-        let range_slot = ctx.mount_box(
+        let right_group = ctx.mount_box(
             row,
-            slot_layout(!is_factors && !is_narrow),
+            LayoutStyle::default()
+                .row()
+                .flex_shrink(0.0)
+                .align_center()
+                .gap(sp.xs, px(0.0)),
+            VisualStyle::default(),
+        );
+
+        let range_slot = ctx.mount_box(
+            right_group,
+            slot_layout(!is_factors && !compact_toolbar),
             VisualStyle::default(),
         );
         let sink_range = Rc::clone(on_action);
         let range_options: Vec<SegmentedOption> = SentimentRangePreset::ALL
             .iter()
-            .map(|r| SegmentedOption::new(r.id(), r.short_label()))
+            .map(|r| SegmentedOption::new(r.id(), r.localized_label(lang)))
             .collect();
         let range_seg = SegmentedControl::new(range_options, config.range_preset.index())
             .size(ControlSize::Xs)
@@ -276,31 +270,45 @@ impl ShellToolbarHandle {
                 }
             });
 
+        let range_select_slot = ctx.mount_box(
+            right_group,
+            slot_layout(!is_factors && compact_toolbar),
+            VisualStyle::default(),
+        );
+        let sink_range_sel = Rc::clone(on_action);
+        let range_select = Select::new(
+            range_select_options(lang),
+            Some(config.range_preset.index()),
+        )
+        .size(ControlSize::Xs)
+        .width(px(62.0))
+        .popup_min_width(px(96.0))
+        .popup_side(PopupSide::Bottom)
+        .popup_align(PopupAlign::End)
+        .mount_with(ctx, range_select_slot, move |idx| {
+            if let Some(&preset) = SentimentRangePreset::ALL.get(idx) {
+                emit_action(&sink_range_sel, ViewAction::SelectRange(preset));
+            }
+        });
+
+        let layers_label = lang.text("widget.fear_and_greed.toolbar.layers");
         let layers_slot = ctx.mount_box(
-            row,
-            slot_layout(!is_factors && !is_narrow),
+            right_group,
+            slot_layout(!is_factors),
             VisualStyle::default(),
         );
         let sink_layers = Rc::clone(on_action);
-        let layers_btn = Button::new(layers_label.clone())
+        let layers_btn = Button::icon(IconName::Sliders, layers_label.clone())
             .size(ControlSize::Xs)
             .tone(ButtonTone::Default)
-            .leading_icon(IconName::Sliders)
+            .tooltip(layers_label)
             .mount_with(ctx, layers_slot, move || {
                 emit_action(&sink_layers, ViewAction::ToggleLayersPopover);
             });
 
-        let jump_slot = ctx.mount_box(row, slot_layout(false), VisualStyle::default());
-        let sink_jump = Rc::clone(on_action);
-        let jump_btn = Button::new(jump_label.clone())
-            .size(ControlSize::Xs)
-            .tone(ButtonTone::Default)
-            .leading_icon(IconName::CaretLineRight)
-            .mount_with(ctx, jump_slot, move || {
-                emit_action(&sink_jump, ViewAction::JumpToLatest);
-            });
-
-        let methodology_slot = ctx.mount_box(row, slot_layout(!is_narrow), VisualStyle::default());
+        let methodology_label = lang.text("widget.fear_and_greed.toolbar.methodology");
+        let methodology_slot =
+            ctx.mount_box(right_group, slot_layout(true), VisualStyle::default());
         let sink_meth = Rc::clone(on_action);
         let methodology_btn = Button::icon(IconName::Info, methodology_label.clone())
             .size(ControlSize::Xs)
@@ -310,30 +318,6 @@ impl ShellToolbarHandle {
                 emit_action(&sink_meth, ViewAction::ToggleMethodologyPopover);
             });
 
-        let overflow_slot = ctx.mount_box(row, slot_layout(is_narrow), VisualStyle::default());
-        let sink_over = Rc::clone(on_action);
-        let overflow_btn = Button::icon(IconName::CirclesThreePlus, more_label.clone())
-            .size(ControlSize::Xs)
-            .style(ButtonStyle::Surface)
-            .tooltip(more_label)
-            .mount_with(ctx, overflow_slot, move || {
-                emit_action(&sink_over, ViewAction::ToggleOverflowPopover);
-            });
-
-        let spacer = ctx.mount_box(
-            row,
-            LayoutStyle::default()
-                .flex_grow(1.0)
-                .min_width(sp.xxs)
-                .height(px(1.0)),
-            VisualStyle::default(),
-        );
-
-        let freshness_badge = Badge::new(initial_freshness_label.clone())
-            .tone(BadgeTone::Neutral)
-            .tabular(true)
-            .mount(ctx, row);
-
         Self {
             root,
             row,
@@ -341,27 +325,22 @@ impl ShellToolbarHandle {
             us_view_seg,
             range_slot,
             range_seg,
+            range_select_slot,
+            range_select,
             layers_slot,
             layers_btn,
-            jump_slot,
-            jump_btn,
             methodology_slot,
             methodology_btn,
-            overflow_slot,
-            overflow_btn,
-            spacer,
-            freshness_badge,
-            last_tier: tier,
+            last_compact_toolbar: compact_toolbar,
             last_market: config.active_market,
             last_us_view: config.us_view,
+            last_us_slot_vis: is_us,
+            last_range_seg_vis: !is_factors && !compact_toolbar,
+            last_range_select_vis: !is_factors && compact_toolbar,
+            last_layers_vis: !is_factors,
             last_range: config.range_preset,
-            last_at_latest: true,
-            last_freshness_label: initial_freshness_label,
-            last_freshness_tone: BadgeTone::Neutral,
-            last_freshness_tooltip: SmolStr::new_static(""),
             last_layers_active: false,
             last_locale: lang.current(),
-            last_toolbar_labels: [overview_label, factors_label, layers_label, jump_label],
         }
     }
 
@@ -369,12 +348,8 @@ impl ShellToolbarHandle {
         &mut self,
         window: &mut Window,
         config: &FearAndGreedConfig,
-        tier: ResponsiveTier,
-        is_at_latest: bool,
+        compact_toolbar: bool,
         layers_open: bool,
-        freshness_label: &str,
-        freshness_tone: BadgeTone,
-        freshness_tooltip: &str,
         lang: &LanguageState,
         theme: &Theme,
     ) {
@@ -389,6 +364,9 @@ impl ShellToolbarHandle {
             let _ = self
                 .range_seg
                 .set_selected(window, config.range_preset.index(), theme);
+            let _ =
+                self.range_select
+                    .set_selected(window, Some(config.range_preset.index()), theme);
             self.last_range = config.range_preset;
         }
         if self.last_layers_active != layers_open {
@@ -396,31 +374,11 @@ impl ShellToolbarHandle {
             self.last_layers_active = layers_open;
         }
 
-        if self.last_tier != tier
+        if self.last_compact_toolbar != compact_toolbar
             || self.last_market != config.active_market
             || us_view_changed
-            || self.last_at_latest != is_at_latest
         {
-            self.apply_visibility(window, config, tier, is_at_latest, true);
-        }
-
-        if self.last_freshness_label.as_str() != freshness_label
-            || self.last_freshness_tone != freshness_tone
-        {
-            self.freshness_badge
-                .set_content(window, freshness_label, freshness_tone, theme);
-            self.last_freshness_label = SmolStr::from(freshness_label);
-            self.last_freshness_tone = freshness_tone;
-        }
-
-        if self.last_freshness_tooltip.as_str() != freshness_tooltip {
-            let tip = if freshness_tooltip.is_empty() {
-                None
-            } else {
-                Some(SmolStr::from(freshness_tooltip))
-            };
-            window.set_tooltip(self.freshness_badge.root(), tip);
-            self.last_freshness_tooltip = SmolStr::from(freshness_tooltip);
+            self.apply_visibility(window, config, compact_toolbar);
         }
 
         let cur_locale = lang.current();
@@ -429,92 +387,87 @@ impl ShellToolbarHandle {
         }
         self.last_locale = cur_locale;
 
-        let next_overview = lang.text(UsStocksViewMode::Overview.label_key());
-        let next_factors = lang.text(UsStocksViewMode::Factors.label_key());
-        let next_layers = lang.text("widget.fear_and_greed.toolbar.layers");
-        let next_jump = lang.text("widget.fear_and_greed.toolbar.jump_latest");
+        let us_labels = [
+            lang.text(UsStocksViewMode::Overview.label_key()),
+            lang.text(UsStocksViewMode::Factors.label_key()),
+        ];
+        let _ = self.us_view_seg.set_labels(window, &us_labels);
 
-        let us_btns = self.us_view_seg.buttons();
-        if self.last_toolbar_labels[0] != next_overview
-            && let Some(&b) = us_btns.first()
-            && let Some(&lbl) = window.children(b).first()
-        {
-            window.set_text(lbl, next_overview.clone());
-            self.last_toolbar_labels[0] = next_overview;
-        }
-        if self.last_toolbar_labels[1] != next_factors
-            && let Some(&b) = us_btns.get(1)
-            && let Some(&lbl) = window.children(b).first()
-        {
-            window.set_text(lbl, next_factors.clone());
-            self.last_toolbar_labels[1] = next_factors;
-        }
-        if self.last_toolbar_labels[2] != next_layers {
-            let _ = self.layers_btn.set_label(window, next_layers.clone());
-            self.last_toolbar_labels[2] = next_layers;
-        }
-        if self.last_toolbar_labels[3] != next_jump {
-            let _ = self.jump_btn.set_label(window, next_jump.clone());
-            self.last_toolbar_labels[3] = next_jump;
-        }
+        let range_labels: [SmolStr; 4] =
+            std::array::from_fn(|i| SentimentRangePreset::ALL[i].localized_label(lang));
+        let _ = self.range_seg.set_labels(window, &range_labels);
+
+        self.range_select.set_options(
+            window,
+            range_select_options(lang),
+            Some(config.range_preset.index()),
+            theme,
+        );
+
+        let layers_label = lang.text("widget.fear_and_greed.toolbar.layers");
+        window.set_a11y_label(self.layers_btn.root(), layers_label.clone());
+        window.set_tooltip(self.layers_btn.root(), Some(layers_label));
+
+        let methodology_label = lang.text("widget.fear_and_greed.toolbar.methodology");
+        window.set_a11y_label(self.methodology_btn.root(), methodology_label.clone());
+        window.set_tooltip(self.methodology_btn.root(), Some(methodology_label));
     }
 
-    pub fn layers_anchor(&self) -> NodeId {
-        if self.last_tier == ResponsiveTier::Narrow {
-            self.overflow_btn.root()
-        } else {
-            self.layers_btn.root()
-        }
+    pub fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
+        self.us_view_seg.sync_theme(window, theme);
+        self.range_seg.sync_theme(window, theme);
+        self.layers_btn.sync_theme(window, theme);
+        self.methodology_btn.sync_theme(window, theme);
     }
 
-    pub fn methodology_anchor(&self) -> NodeId {
-        if self.last_tier == ResponsiveTier::Narrow {
-            self.overflow_btn.root()
-        } else {
-            self.methodology_btn.root()
-        }
+    pub const fn layers_anchor(&self) -> NodeId {
+        self.layers_btn.root()
     }
 
-    pub fn overflow_anchor(&self) -> NodeId {
-        self.overflow_btn.root()
+    pub const fn methodology_anchor(&self) -> NodeId {
+        self.methodology_btn.root()
     }
 
     fn apply_visibility(
         &mut self,
         window: &mut Window,
         config: &FearAndGreedConfig,
-        tier: ResponsiveTier,
-        is_at_latest: bool,
-        force: bool,
+        compact_toolbar: bool,
     ) {
-        if !force
-            && self.last_tier == tier
-            && self.last_market == config.active_market
-            && self.last_us_view == config.us_view
-            && self.last_at_latest == is_at_latest
-        {
-            return;
-        }
-        self.last_tier = tier;
+        self.last_compact_toolbar = compact_toolbar;
         self.last_market = config.active_market;
         self.last_us_view = config.us_view;
-        self.last_at_latest = is_at_latest;
 
         let is_us = config.active_market == SentimentMarket::UsStocks;
         let is_factors = config.is_factors_view();
-        let is_narrow = tier == ResponsiveTier::Narrow;
+        let show_range_seg = !is_factors && !compact_toolbar;
+        let show_range_select = !is_factors && compact_toolbar;
+        let show_layers = !is_factors;
 
-        set_slot_visible(window, self.us_view_slot, is_us);
-        set_slot_visible(window, self.range_slot, !is_factors && !is_narrow);
-        set_slot_visible(window, self.layers_slot, !is_factors && !is_narrow);
-        set_slot_visible(
-            window,
-            self.jump_slot,
-            !is_factors && !is_at_latest && !is_narrow,
-        );
-        set_slot_visible(window, self.methodology_slot, !is_narrow);
-        set_slot_visible(window, self.overflow_slot, is_narrow);
+        if self.last_us_slot_vis != is_us {
+            self.last_us_slot_vis = is_us;
+            set_slot_visible(window, self.us_view_slot, is_us);
+        }
+        if self.last_range_seg_vis != show_range_seg {
+            self.last_range_seg_vis = show_range_seg;
+            set_slot_visible(window, self.range_slot, show_range_seg);
+        }
+        if self.last_range_select_vis != show_range_select {
+            self.last_range_select_vis = show_range_select;
+            set_slot_visible(window, self.range_select_slot, show_range_select);
+        }
+        if self.last_layers_vis != show_layers {
+            self.last_layers_vis = show_layers;
+            set_slot_visible(window, self.layers_slot, show_layers);
+        }
     }
+}
+
+fn range_select_options(lang: &LanguageState) -> Vec<SelectOption> {
+    SentimentRangePreset::ALL
+        .iter()
+        .map(|r| SelectOption::new(r.id(), r.localized_label(lang)))
+        .collect()
 }
 
 fn slot_layout(visible: bool) -> LayoutStyle {
@@ -533,14 +486,20 @@ fn set_slot_visible(window: &mut Window, node: NodeId, visible: bool) {
 }
 
 pub struct LayersPopoverUi {
-    cross_row: NodeId,
-    cross_switch: SwitchHandle,
-    price_row: NodeId,
-    price_switch: SwitchHandle,
-    combo: ComboboxHandle,
-    auto_btn: ButtonHandle,
-    scale_seg: SegmentedControlHandle,
-    status_node: NodeId,
+    pub zone_switch: SwitchHandle,
+    pub ma7_switch: SwitchHandle,
+    pub ma30_switch: SwitchHandle,
+    pub cross_row: NodeId,
+    pub cross_switch: SwitchHandle,
+    pub price_row: NodeId,
+    pub price_switch: SwitchHandle,
+    pub symbol_btn: ButtonHandle,
+    pub auto_btn: ButtonHandle,
+    pub scale_radio: RadioGroupHandle,
+    pub status_row: NodeId,
+    pub status_text: NodeId,
+    pub venue_action_btn: ButtonHandle,
+    pub pending_venue_action: Rc<RefCell<Option<VenueHostRequest>>>,
 }
 
 pub struct LayersPopoverHandle {
@@ -553,13 +512,16 @@ impl LayersPopoverHandle {
         self.popover.dismiss(window)
     }
 
+    pub fn with_ui<R>(&self, f: impl FnOnce(&LayersPopoverUi) -> R) -> Option<R> {
+        let guard = self.ui.borrow();
+        guard.as_ref().map(f)
+    }
+
     pub fn sync(
         &self,
         window: &mut Window,
         config: &FearAndGreedConfig,
         has_comparison: bool,
-        has_candidates: bool,
-        selected_idx: Option<usize>,
         price_status: &PriceOverlayStatus,
         lang: &LanguageState,
         theme: &Theme,
@@ -568,6 +530,13 @@ impl LayersPopoverHandle {
         let Some(ui) = guard.as_mut() else {
             return;
         };
+
+        let _ = ui
+            .zone_switch
+            .set_checked(window, config.show_zone_bands, theme);
+        let _ = ui.ma7_switch.set_checked(window, config.show_ma7, theme);
+        let _ = ui.ma30_switch.set_checked(window, config.show_ma30, theme);
+
         let _ =
             ui.cross_switch
                 .set_checked(window, config.show_cross_market && has_comparison, theme);
@@ -577,32 +546,41 @@ impl LayersPopoverHandle {
         window.set_tooltip(ui.cross_row, cross_tip.clone());
         window.set_tooltip(ui.cross_switch.root(), cross_tip);
 
-        let _ =
-            ui.price_switch
-                .set_checked(window, config.show_price_overlay && has_candidates, theme);
-        let _ = ui.price_switch.set_disabled(window, !has_candidates, theme);
-        let price_tip =
-            (!has_candidates).then(|| lang.text("widget.fear_and_greed.overlay.price_unavailable"));
-        window.set_tooltip(ui.price_row, price_tip.clone());
-        window.set_tooltip(ui.price_switch.root(), price_tip);
+        let _ = ui
+            .price_switch
+            .set_checked(window, config.show_price_overlay, theme);
+        let _ = ui.price_switch.set_disabled(window, false, theme);
 
-        let _ = ui.combo.set_selected(window, selected_idx, theme);
+        let (sym_label, sym_tip) = symbol_button_label(config, price_status, lang);
+        let _ = ui.symbol_btn.set_label(window, sym_label);
+        clamp_symbol_button(window, &ui.symbol_btn, theme);
+        window.set_tooltip(ui.symbol_btn.root(), sym_tip);
+
         let _ = ui.auto_btn.set_disabled(
             window,
-            config.overlay_symbol(config.active_market).is_none() || !has_candidates,
+            config.overlay_symbol(config.active_market).is_none(),
             theme,
         );
-        let _ = ui
-            .scale_seg
-            .set_selected(window, usize::from(config.price_log_scale), theme);
-        let _ =
-            ui.scale_seg
-                .set_disabled(window, !config.show_price_overlay || !has_candidates, theme);
 
-        let note = price_status_note(price_status, lang).unwrap_or_default();
-        if window.is_alive(ui.status_node) {
-            window.set_text(ui.status_node, note);
-        }
+        let _ =
+            ui.scale_radio
+                .set_selected(window, Some(usize::from(config.price_log_scale)), theme);
+        let _ = ui
+            .scale_radio
+            .set_disabled(window, !config.show_price_overlay, theme);
+
+        sync_venue_status_row(
+            window,
+            VenueStatusRowRef {
+                status_row: ui.status_row,
+                status_text: ui.status_text,
+                venue_action_btn: &mut ui.venue_action_btn,
+                pending_venue_action: &ui.pending_venue_action,
+            },
+            price_status,
+            lang,
+            theme,
+        );
     }
 }
 
@@ -611,14 +589,11 @@ pub fn open_layers_popover(
     anchor: NodeId,
     config: &FearAndGreedConfig,
     has_comparison: bool,
-    candidates: &[OverlayListingCandidate],
-    selected_idx: Option<usize>,
     price_status: &PriceOverlayStatus,
     lang: &LanguageState,
     on_action: &ActionSink,
 ) -> LayersPopoverHandle {
     let config = config.clone();
-    let candidates = candidates.to_vec();
     let price_status = price_status.clone();
     let lang = lang.clone();
     let sink = Rc::clone(on_action);
@@ -631,7 +606,7 @@ pub fn open_layers_popover(
 
     let popover = ui::controls::overlay::Popover::new()
         .side(PopupSide::Bottom)
-        .align(PopupAlign::Start)
+        .align(PopupAlign::End)
         .width(px(292.0))
         .a11y_label(lang.text("widget.fear_and_greed.toolbar.layers"))
         .open_anchored(
@@ -643,8 +618,6 @@ pub fn open_layers_popover(
                     panel,
                     &config,
                     has_comparison,
-                    &candidates,
-                    selected_idx,
                     &price_status,
                     &lang,
                     &sink,
@@ -667,20 +640,56 @@ fn comparison_unavailable_tooltip(market: SentimentMarket, lang: &LanguageState)
     }
 }
 
-fn price_status_note(price_status: &PriceOverlayStatus, lang: &LanguageState) -> Option<SmolStr> {
-    match price_status {
-        PriceOverlayStatus::Unavailable => {
-            Some(lang.text("widget.fear_and_greed.overlay.price_unavailable"))
+fn symbol_button_label(
+    config: &FearAndGreedConfig,
+    price_status: &PriceOverlayStatus,
+    lang: &LanguageState,
+) -> (SmolStr, Option<SmolStr>) {
+    if let Some(key) = config.overlay_symbol(config.active_market) {
+        return (key.symbol.clone(), Some(format_listing_key(key)));
+    }
+    if let PriceOverlayStatus::Ready(key) | PriceOverlayStatus::Loading(key) = price_status {
+        return (key.symbol.clone(), Some(format_listing_key(key)));
+    }
+    (
+        lang.text("widget.fear_and_greed.overlay.choose_symbol"),
+        None,
+    )
+}
+
+fn clamp_symbol_button(window: &mut Window, btn: &ButtonHandle, theme: &Theme) {
+    let root = btn.root();
+    if window.is_alive(root) {
+        let lay = LayoutStyle::default()
+            .row()
+            .align_center()
+            .justify_center()
+            .gap(theme.spacing.xs, px(0.0))
+            .height(ControlSize::Xs.height())
+            .max_size(px(120.0), ControlSize::Xs.height())
+            .padding(LogicalEdges::xy(ControlSize::Xs.pad_x(), px(0.0)))
+            .flex_shrink(1.0)
+            .overflow_hidden();
+        let _ = window.set_layout_style(root, lay);
+    }
+    if let Some(lbl) = btn.label_node()
+        && window.is_alive(lbl)
+    {
+        let _ = window.set_layout_style(
+            lbl,
+            LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
+        );
+        if let Some(mut content) = window.text_content(lbl).cloned() {
+            let mut style = content.style_override.unwrap_or_else(|| {
+                theme.text_style(ControlSize::Xs.text_role(), theme.palette.text_primary)
+            });
+            style.wrap = TextWrap::NoWrap;
+            style.overflow = TextOverflow::Ellipsis;
+            style.max_lines = Some(1);
+            content.style_override = Some(style);
+            content.version = content.version.wrapping_add(1);
+            window.set_text_content(lbl, content);
         }
-        PriceOverlayStatus::Failed(_) => {
-            Some(lang.text("widget.fear_and_greed.overlay.price_failed"))
-        }
-        PriceOverlayStatus::Loading(key) => Some(format_smolstr!(
-            "{} · {}",
-            lang.text("widget.fear_and_greed.overlay.price_loading"),
-            format_listing_key(key)
-        )),
-        PriceOverlayStatus::Ready(_) | PriceOverlayStatus::Disabled => None,
     }
 }
 
@@ -689,8 +698,6 @@ fn build_layers_popover_content(
     panel: NodeId,
     config: &FearAndGreedConfig,
     has_comparison: bool,
-    candidates: &[OverlayListingCandidate],
-    selected_idx: Option<usize>,
     price_status: &PriceOverlayStatus,
     lang: &LanguageState,
     sink: &ActionSink,
@@ -698,220 +705,309 @@ fn build_layers_popover_content(
     let sp = ctx.theme.spacing;
     let p = ctx.theme.palette;
 
-    let _ = mount_switch_row(
-        ctx,
-        panel,
-        lang.text("widget.fear_and_greed.overlay.zone_bands"),
-        config.show_zone_bands,
-        false,
-        None,
-        {
-            let sink = Rc::clone(sink);
-            move || emit_action(&sink, ViewAction::ToggleZoneBands)
-        },
-    );
-    let _ = mount_switch_row(
-        ctx,
-        panel,
-        lang.text("widget.fear_and_greed.overlay.ma7"),
-        config.show_ma7,
-        false,
-        None,
-        {
-            let sink = Rc::clone(sink);
-            move || emit_action(&sink, ViewAction::ToggleMa7)
-        },
-    );
-    let _ = mount_switch_row(
-        ctx,
-        panel,
-        lang.text("widget.fear_and_greed.overlay.ma30"),
-        config.show_ma30,
-        false,
-        None,
-        {
-            let sink = Rc::clone(sink);
-            move || emit_action(&sink, ViewAction::ToggleMa30)
-        },
-    );
+    let (_, zone_switch) = SettingRow::new(lang.text("widget.fear_and_greed.overlay.zone_bands"))
+        .mount_with(ctx, panel, |c, slot| {
+            let s = Rc::clone(sink);
+            Switch::new(config.show_zone_bands)
+                .size(ControlSize::Xs)
+                .mount_with(c, slot, move || {
+                    emit_action(&s, ViewAction::ToggleZoneBands);
+                })
+        });
+
+    let (_, ma7_switch) = SettingRow::new(lang.text("widget.fear_and_greed.overlay.ma7"))
+        .mount_with(ctx, panel, |c, slot| {
+            let s = Rc::clone(sink);
+            Switch::new(config.show_ma7)
+                .size(ControlSize::Xs)
+                .mount_with(c, slot, move || {
+                    emit_action(&s, ViewAction::ToggleMa7);
+                })
+        });
+
+    let (_, ma30_switch) = SettingRow::new(lang.text("widget.fear_and_greed.overlay.ma30"))
+        .mount_with(ctx, panel, |c, slot| {
+            let s = Rc::clone(sink);
+            Switch::new(config.show_ma30)
+                .size(ControlSize::Xs)
+                .mount_with(c, slot, move || {
+                    emit_action(&s, ViewAction::ToggleMa30);
+                })
+        });
 
     let cross_tip =
         (!has_comparison).then(|| comparison_unavailable_tooltip(config.active_market, lang));
-    let (cross_row, cross_switch) = mount_switch_row(
-        ctx,
-        panel,
+    let (cross_row, cross_switch) = SettingRow::new(
         lang.text("widget.fear_and_greed.overlay.cross_market"),
-        config.show_cross_market && has_comparison,
-        !has_comparison,
-        cross_tip,
-        {
-            let sink = Rc::clone(sink);
-            move || emit_action(&sink, ViewAction::ToggleCrossMarket)
-        },
-    );
+    )
+    .mount_with(ctx, panel, |c, slot| {
+        let s = Rc::clone(sink);
+        Switch::new(config.show_cross_market && has_comparison)
+            .size(ControlSize::Xs)
+            .disabled(!has_comparison)
+            .mount_with(c, slot, move || {
+                emit_action(&s, ViewAction::ToggleCrossMarket);
+            })
+    });
+    if cross_tip.is_some() {
+        ctx.window.set_tooltip(cross_row, cross_tip.clone());
+        ctx.window.set_tooltip(cross_switch.root(), cross_tip);
+    }
 
-    let has_candidates = !candidates.is_empty();
-    let price_tip =
-        (!has_candidates).then(|| lang.text("widget.fear_and_greed.overlay.price_unavailable"));
-    let (price_row, price_switch) = mount_switch_row(
-        ctx,
-        panel,
+    Separator::horizontal().mount(ctx, panel);
+
+    let (price_row, price_switch) = SettingRow::new(
         lang.text("widget.fear_and_greed.overlay.price"),
-        config.show_price_overlay && has_candidates,
-        !has_candidates,
-        price_tip,
-        {
-            let sink = Rc::clone(sink);
-            move || emit_action(&sink, ViewAction::TogglePriceOverlay)
-        },
-    );
+    )
+    .mount_with(ctx, panel, |c, slot| {
+        let s = Rc::clone(sink);
+        Switch::new(config.show_price_overlay)
+            .size(ControlSize::Xs)
+            .mount_with(c, slot, move || {
+                emit_action(&s, ViewAction::TogglePriceOverlay);
+            })
+    });
 
-    let price_section = ctx.mount_box(
+    let (sym_label, sym_tip) = symbol_button_label(config, price_status, lang);
+    let (_, (symbol_btn, auto_btn)) = SettingRow::new(
+        lang.text("widget.fear_and_greed.overlay.symbol_label"),
+    )
+    .mount_with(ctx, panel, |c, slot| {
+        let sym_sink = Rc::clone(sink);
+        let symbol_btn = Button::new(sym_label)
+            .size(ControlSize::Xs)
+            .tone(ButtonTone::Default)
+            .mount_with(c, slot, move || {
+                emit_action(&sym_sink, ViewAction::OpenOverlayPicker);
+            });
+        clamp_symbol_button(c.window, &symbol_btn, &c.theme);
+        c.window.set_tooltip(symbol_btn.root(), sym_tip);
+
+        let auto_sink = Rc::clone(sink);
+        let auto_btn = Button::new(lang.text("widget.fear_and_greed.overlay.auto_default"))
+            .size(ControlSize::Xs)
+            .tone(ButtonTone::Default)
+            .disabled(config.overlay_symbol(config.active_market).is_none())
+            .mount_with(c, slot, move || {
+                emit_action(&auto_sink, ViewAction::ResetOverlaySymbol);
+            });
+        (symbol_btn, auto_btn)
+    });
+
+    let (_, scale_radio) = SettingRow::new(lang.text("widget.fear_and_greed.overlay.price_scale"))
+        .mount_with(ctx, panel, |c, slot| {
+            let scale_sink = Rc::clone(sink);
+            let opts = vec![
+                RadioOption::new("linear", lang.text("widget.fear_and_greed.scale.linear")),
+                RadioOption::new("log", lang.text("widget.fear_and_greed.scale.log")),
+            ];
+            RadioGroup::new(opts, Some(usize::from(config.price_log_scale)))
+                .size(ControlSize::Xs)
+                .horizontal(true)
+                .disabled(!config.show_price_overlay)
+                .mount_with(c, slot, move |idx| {
+                    emit_action(&scale_sink, ViewAction::SetPriceLogScale(idx == 1));
+                })
+        });
+
+    let status_row = ctx.mount_box(
         panel,
-        LayoutStyle::default()
-            .column()
-            .width_percent(1.0)
-            .padding(LogicalEdges::new(sp.xs, px(0.0), px(0.0), px(0.0)))
-            .gap(px(0.0), sp.xs),
+        LayoutStyle::default().display_none(),
         VisualStyle::default(),
     );
-
-    let combo_options: Vec<SelectOption> = candidates
-        .iter()
-        .map(|cand| {
-            SelectOption::new(
-                format_smolstr!(
-                    "{}:{}:{}",
-                    cand.listing.route.venue.as_str(),
-                    cand.listing.route.scope.as_str(),
-                    cand.listing.symbol
-                ),
-                cand.label.clone(),
-            )
-            .meta(cand.detail.clone())
-        })
-        .collect();
-
-    let symbol_row = ctx.mount_box(
-        price_section,
-        LayoutStyle::default()
-            .row()
-            .width_percent(1.0)
-            .align_center()
-            .gap(sp.xs, px(0.0)),
-        VisualStyle::default(),
-    );
-
-    let combo_sink = Rc::clone(sink);
-    let combo = Combobox::new(combo_options, selected_idx)
-        .size(ControlSize::Xs)
-        .width(px(184.0))
-        .placeholder(lang.text("widget.fear_and_greed.overlay.symbol_placeholder"))
-        .search_placeholder(lang.text("widget.fear_and_greed.overlay.symbol_search"))
-        .empty_label(lang.text("widget.fear_and_greed.overlay.symbol_empty"))
-        .disabled(!has_candidates)
-        .mount_with(ctx, symbol_row, move |idx| {
-            emit_action(&combo_sink, ViewAction::SelectOverlayCandidate(Some(idx)));
-        });
-
-    let auto_sink = Rc::clone(sink);
-    let auto_btn = Button::new(lang.text("widget.fear_and_greed.overlay.auto_default"))
-        .size(ControlSize::Xs)
-        .tone(ButtonTone::Default)
-        .disabled(config.overlay_symbol(config.active_market).is_none() || !has_candidates)
-        .mount_with(ctx, symbol_row, move || {
-            emit_action(&auto_sink, ViewAction::SelectOverlayCandidate(None));
-        });
-
-    let scale_row = ctx.mount_box(
-        price_section,
-        LayoutStyle::default()
-            .row()
-            .width_percent(1.0)
-            .align_center()
-            .justify_between()
-            .gap(sp.xs, px(0.0)),
-        VisualStyle::default(),
-    );
-    ctx.mount_text_styled(
-        scale_row,
-        lang.text("widget.fear_and_greed.overlay.price_scale"),
-        ctx.theme
-            .text_style(TextRole::CompactLabel, p.text_secondary),
-        LayoutStyle::default().flex_shrink(0.0),
-    );
-    let scale_sink = Rc::clone(sink);
-    let scale_opts = vec![
-        SegmentedOption::new("linear", lang.text("widget.fear_and_greed.scale.linear")),
-        SegmentedOption::new("log", lang.text("widget.fear_and_greed.scale.log")),
-    ];
-    let scale_seg = SegmentedControl::new(scale_opts, usize::from(config.price_log_scale))
-        .size(ControlSize::Xs)
-        .disabled(!config.show_price_overlay || !has_candidates)
-        .mount_with(ctx, scale_row, move |idx| {
-            emit_action(&scale_sink, ViewAction::SetPriceLogScale(idx == 1));
-        });
-
-    let note = price_status_note(price_status, lang).unwrap_or_default();
     let mut ts = ctx.theme.text_style(TextRole::Meta, p.text_muted);
     ts.wrap = TextWrap::Word;
-    let status_node = ctx.mount_text_styled(
-        price_section,
-        note,
+    let status_text = ctx.mount_text_styled(
+        status_row,
+        "",
         ts,
-        LayoutStyle::default().width_percent(1.0),
+        LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
     );
 
+    let pending_venue_action: Rc<RefCell<Option<VenueHostRequest>>> = Rc::new(RefCell::new(None));
+    let pending_click = Rc::clone(&pending_venue_action);
+    let action_sink = Rc::clone(sink);
+    let mut venue_action_btn = Button::new("")
+        .size(ControlSize::Xs)
+        .tone(ButtonTone::Primary)
+        .mount_with(ctx, status_row, move || {
+            if let Some(req) = pending_click.borrow().clone() {
+                emit_action(&action_sink, ViewAction::RequestOverlayVenueAction(req));
+            }
+        });
+    let theme = ctx.theme.clone();
+    sync_venue_status_row(
+        ctx.window,
+        VenueStatusRowRef {
+            status_row,
+            status_text,
+            venue_action_btn: &mut venue_action_btn,
+            pending_venue_action: &pending_venue_action,
+        },
+        price_status,
+        lang,
+        &theme,
+    );
+    let _ = sp;
+
     LayersPopoverUi {
+        zone_switch,
+        ma7_switch,
+        ma30_switch,
         cross_row,
         cross_switch,
         price_row,
         price_switch,
-        combo,
+        symbol_btn,
         auto_btn,
-        scale_seg,
-        status_node,
+        scale_radio,
+        status_row,
+        status_text,
+        venue_action_btn,
+        pending_venue_action,
     }
 }
 
-fn mount_switch_row(
-    ctx: &mut UiContext<'_>,
-    parent: NodeId,
-    label: SmolStr,
-    checked: bool,
-    disabled: bool,
-    tooltip: Option<SmolStr>,
-    on_toggle: impl FnMut() + 'static,
-) -> (NodeId, SwitchHandle) {
-    let p = ctx.theme.palette;
-    let sp = ctx.theme.spacing;
-    let row = ctx.mount_box(
-        parent,
-        LayoutStyle::default()
-            .row()
-            .width_percent(1.0)
-            .align_center()
-            .justify_between()
-            .gap(sp.sm, px(0.0)),
-        VisualStyle::default(),
-    );
-    let mut ts = ctx.theme.text_style(TextRole::CompactLabel, p.text_primary);
-    ts.overflow = TextOverflow::Ellipsis;
-    ctx.mount_text_styled(
-        row,
-        label,
-        ts,
-        LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
-    );
-    let sw = Switch::new(checked)
-        .size(ControlSize::Xs)
-        .disabled(disabled)
-        .mount_with(ctx, row, on_toggle);
-    if tooltip.is_some() {
-        ctx.window.set_tooltip(row, tooltip.clone());
-        ctx.window.set_tooltip(sw.root(), tooltip);
+struct VenueStatusRowRef<'a> {
+    status_row: NodeId,
+    status_text: NodeId,
+    venue_action_btn: &'a mut ButtonHandle,
+    pending_venue_action: &'a Rc<RefCell<Option<VenueHostRequest>>>,
+}
+
+fn sync_venue_status_row(
+    window: &mut Window,
+    row: VenueStatusRowRef<'_>,
+    price_status: &PriceOverlayStatus,
+    lang: &LanguageState,
+    theme: &Theme,
+) {
+    if !window.is_alive(row.status_row) {
+        return;
     }
-    (row, sw)
+    let sp = theme.spacing;
+    let visible_row_layout = LayoutStyle::default()
+        .row()
+        .width_percent(1.0)
+        .align_center()
+        .justify_between()
+        .gap(sp.xs, px(0.0));
+    match price_status {
+        PriceOverlayStatus::Disabled | PriceOverlayStatus::Ready(_) => {
+            *row.pending_venue_action.borrow_mut() = None;
+            let _ = window.set_layout_style(row.status_row, LayoutStyle::default().display_none());
+        }
+        PriceOverlayStatus::NeedsConnect(venue) => {
+            let venue_name = lang.text(venue.display_name_key());
+            let label = t!(
+                lang.translate(),
+                "widget.fear_and_greed.overlay.connect_venue",
+                venue = venue_name
+            );
+            *row.pending_venue_action.borrow_mut() = Some(VenueHostRequest::Connect(*venue));
+            let _ = window.set_layout_style(row.status_row, visible_row_layout);
+            let _ = window.set_layout_style(row.status_text, LayoutStyle::default().display_none());
+            let _ = window.set_layout_style(
+                row.venue_action_btn.root(),
+                LayoutStyle::default()
+                    .row()
+                    .height(ControlSize::Xs.height())
+                    .padding(LogicalEdges::xy(ControlSize::Xs.pad_x(), px(0.0)))
+                    .align_center()
+                    .justify_center()
+                    .width_percent(1.0),
+            );
+            let _ = row.venue_action_btn.set_label(window, label);
+        }
+        PriceOverlayStatus::NeedsCredentials(venue) => {
+            let venue_name = lang.text(venue.display_name_key());
+            let label = t!(
+                lang.translate(),
+                "widget.fear_and_greed.overlay.configure_credentials",
+                venue = venue_name
+            );
+            *row.pending_venue_action.borrow_mut() =
+                Some(VenueHostRequest::ConfigureCredentials(*venue));
+            let _ = window.set_layout_style(row.status_row, visible_row_layout);
+            let _ = window.set_layout_style(row.status_text, LayoutStyle::default().display_none());
+            let _ = window.set_layout_style(
+                row.venue_action_btn.root(),
+                LayoutStyle::default()
+                    .row()
+                    .height(ControlSize::Xs.height())
+                    .padding(LogicalEdges::xy(ControlSize::Xs.pad_x(), px(0.0)))
+                    .align_center()
+                    .justify_center()
+                    .width_percent(1.0),
+            );
+            let _ = row.venue_action_btn.set_label(window, label);
+        }
+        PriceOverlayStatus::Connecting(venue) => {
+            let venue_name = lang.text(venue.display_name_key());
+            let text = t!(
+                lang.translate(),
+                "widget.fear_and_greed.overlay.connecting_venue",
+                venue = venue_name
+            );
+            *row.pending_venue_action.borrow_mut() = None;
+            let _ = window.set_layout_style(row.status_row, visible_row_layout);
+            let _ = window.set_layout_style(
+                row.status_text,
+                LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
+            );
+            let _ = window.set_layout_style(
+                row.venue_action_btn.root(),
+                LayoutStyle::default().display_none(),
+            );
+            window.set_text(row.status_text, text);
+        }
+        PriceOverlayStatus::Loading(key) => {
+            let text = format_smolstr!(
+                "{} · {}",
+                lang.text("widget.fear_and_greed.overlay.price_loading"),
+                format_listing_key(key)
+            );
+            *row.pending_venue_action.borrow_mut() = None;
+            let _ = window.set_layout_style(row.status_row, visible_row_layout);
+            let _ = window.set_layout_style(
+                row.status_text,
+                LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
+            );
+            let _ = window.set_layout_style(
+                row.venue_action_btn.root(),
+                LayoutStyle::default().display_none(),
+            );
+            window.set_text(row.status_text, text);
+        }
+        PriceOverlayStatus::Failed(_) => {
+            let text = lang.text("widget.fear_and_greed.overlay.price_failed");
+            *row.pending_venue_action.borrow_mut() = None;
+            let _ = window.set_layout_style(row.status_row, visible_row_layout);
+            let _ = window.set_layout_style(
+                row.status_text,
+                LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
+            );
+            let _ = window.set_layout_style(
+                row.venue_action_btn.root(),
+                LayoutStyle::default().display_none(),
+            );
+            window.set_text(row.status_text, text);
+        }
+        PriceOverlayStatus::Unavailable => {
+            let text = lang.text("widget.fear_and_greed.overlay.price_unavailable");
+            *row.pending_venue_action.borrow_mut() = None;
+            let _ = window.set_layout_style(row.status_row, visible_row_layout);
+            let _ = window.set_layout_style(
+                row.status_text,
+                LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
+            );
+            let _ = window.set_layout_style(
+                row.venue_action_btn.root(),
+                LayoutStyle::default().display_none(),
+            );
+            window.set_text(row.status_text, text);
+        }
+    }
 }
 
 pub fn open_methodology_popover(
@@ -920,7 +1016,7 @@ pub fn open_methodology_popover(
     market: SentimentMarket,
     lang: &LanguageState,
     on_action: &ActionSink,
-) -> ui::controls::overlay::PopoverHandle {
+) -> PopoverHandle {
     let lang = lang.clone();
     let dismiss_sink = Rc::clone(on_action);
     let on_dismiss: PopupDismissHandler = Box::new(move |_, _| {
@@ -929,7 +1025,7 @@ pub fn open_methodology_popover(
 
     ui::controls::overlay::Popover::new()
         .side(PopupSide::Bottom)
-        .align(PopupAlign::Start)
+        .align(PopupAlign::End)
         .width(px(290.0))
         .a11y_label(lang.text("widget.fear_and_greed.toolbar.methodology"))
         .open_anchored(
@@ -1046,167 +1142,5 @@ fn build_methodology_content(
                 .tabular(),
             LayoutStyle::default(),
         );
-    }
-}
-
-pub struct OverflowPopoverHandle {
-    pub popover: PopoverHandle,
-    layers_ui: Rc<RefCell<Option<LayersPopoverUi>>>,
-}
-
-impl OverflowPopoverHandle {
-    pub fn dismiss(self, window: &mut Window) -> bool {
-        self.popover.dismiss(window)
-    }
-
-    pub fn sync_layers(
-        &self,
-        window: &mut Window,
-        config: &FearAndGreedConfig,
-        has_comparison: bool,
-        has_candidates: bool,
-        selected_idx: Option<usize>,
-        price_status: &PriceOverlayStatus,
-        lang: &LanguageState,
-        theme: &Theme,
-    ) {
-        let mut guard = self.layers_ui.borrow_mut();
-        let Some(ui) = guard.as_mut() else {
-            return;
-        };
-        let _ =
-            ui.cross_switch
-                .set_checked(window, config.show_cross_market && has_comparison, theme);
-        let _ = ui.cross_switch.set_disabled(window, !has_comparison, theme);
-        let cross_tip =
-            (!has_comparison).then(|| comparison_unavailable_tooltip(config.active_market, lang));
-        window.set_tooltip(ui.cross_row, cross_tip.clone());
-        window.set_tooltip(ui.cross_switch.root(), cross_tip);
-
-        let _ =
-            ui.price_switch
-                .set_checked(window, config.show_price_overlay && has_candidates, theme);
-        let _ = ui.price_switch.set_disabled(window, !has_candidates, theme);
-        let price_tip =
-            (!has_candidates).then(|| lang.text("widget.fear_and_greed.overlay.price_unavailable"));
-        window.set_tooltip(ui.price_row, price_tip.clone());
-        window.set_tooltip(ui.price_switch.root(), price_tip);
-
-        let _ = ui.combo.set_selected(window, selected_idx, theme);
-        let _ = ui.auto_btn.set_disabled(
-            window,
-            config.overlay_symbol(config.active_market).is_none() || !has_candidates,
-            theme,
-        );
-        let _ = ui
-            .scale_seg
-            .set_selected(window, usize::from(config.price_log_scale), theme);
-        let _ =
-            ui.scale_seg
-                .set_disabled(window, !config.show_price_overlay || !has_candidates, theme);
-
-        let note = price_status_note(price_status, lang).unwrap_or_default();
-        if window.is_alive(ui.status_node) {
-            window.set_text(ui.status_node, note);
-        }
-    }
-}
-
-pub fn open_overflow_popover(
-    ctx: &mut UiContext<'_>,
-    anchor: NodeId,
-    config: &FearAndGreedConfig,
-    has_comparison: bool,
-    is_at_latest: bool,
-    candidates: &[OverlayListingCandidate],
-    selected_idx: Option<usize>,
-    price_status: &PriceOverlayStatus,
-    lang: &LanguageState,
-    on_action: &ActionSink,
-) -> OverflowPopoverHandle {
-    let config = config.clone();
-    let candidates = candidates.to_vec();
-    let price_status = price_status.clone();
-    let lang = lang.clone();
-    let sink = Rc::clone(on_action);
-    let dismiss_sink = Rc::clone(on_action);
-    let on_dismiss: PopupDismissHandler = Box::new(move |_, _| {
-        emit_action(&dismiss_sink, ViewAction::OverflowPopoverDismissed);
-    });
-    let ui_slot: Rc<RefCell<Option<LayersPopoverUi>>> = Rc::new(RefCell::new(None));
-    let ui_slot_build = Rc::clone(&ui_slot);
-
-    let popover = ui::controls::overlay::Popover::new()
-        .side(PopupSide::Bottom)
-        .align(PopupAlign::End)
-        .width(px(292.0))
-        .a11y_label(lang.text("widget.fear_and_greed.toolbar.more"))
-        .open_anchored(
-            ctx,
-            anchor,
-            move |c, panel| {
-                let is_factors = config.is_factors_view();
-                if !is_factors {
-                    let sp = c.theme.spacing;
-                    let range_opts: Vec<SegmentedOption> = SentimentRangePreset::ALL
-                        .iter()
-                        .map(|r| SegmentedOption::new(r.id(), r.short_label()))
-                        .collect();
-                    let range_sink = Rc::clone(&sink);
-                    let _range = SegmentedControl::new(range_opts, config.range_preset.index())
-                        .size(ControlSize::Xs)
-                        .tabular(true)
-                        .mount_with(c, panel, move |idx| {
-                            if let Some(&preset) = SentimentRangePreset::ALL.get(idx) {
-                                emit_action(&range_sink, ViewAction::SelectRange(preset));
-                            }
-                        });
-
-                    if !is_at_latest {
-                        let jump_sink = Rc::clone(&sink);
-                        let _jump =
-                            Button::new(lang.text("widget.fear_and_greed.toolbar.jump_latest"))
-                                .size(ControlSize::Xs)
-                                .tone(ButtonTone::Default)
-                                .leading_icon(IconName::CaretLineRight)
-                                .mount_with(c, panel, move || {
-                                    emit_action(&jump_sink, ViewAction::JumpToLatest);
-                                });
-                    }
-
-                    c.mount_box(
-                        panel,
-                        LayoutStyle::default().width_percent(1.0).height(px(1.0)),
-                        VisualStyle::default().with_background(c.theme.palette.divider),
-                    );
-                    let ui = build_layers_popover_content(
-                        c,
-                        panel,
-                        &config,
-                        has_comparison,
-                        &candidates,
-                        selected_idx,
-                        &price_status,
-                        &lang,
-                        &sink,
-                    );
-                    *ui_slot_build.borrow_mut() = Some(ui);
-                    c.mount_box(
-                        panel,
-                        LayoutStyle::default()
-                            .width_percent(1.0)
-                            .height(px(1.0))
-                            .margin(LogicalEdges::xy(px(0.0), sp.xxs)),
-                        VisualStyle::default().with_background(c.theme.palette.divider),
-                    );
-                }
-                build_methodology_content(c, panel, config.active_market, &lang);
-            },
-            Some(on_dismiss),
-        );
-
-    OverflowPopoverHandle {
-        popover,
-        layers_ui: ui_slot,
     }
 }

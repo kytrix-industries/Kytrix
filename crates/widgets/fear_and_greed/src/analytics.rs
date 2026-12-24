@@ -40,7 +40,6 @@ pub struct MarketReferencePoints {
     pub last_year: Option<HistoryReference>,
     pub yearly_high: Option<HistoryReference>,
     pub yearly_low: Option<HistoryReference>,
-    pub yearly_range_ratio: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -383,18 +382,6 @@ impl MarketSeriesStore {
 
         let yearly_high = self.ref_at(high_idx);
         let yearly_low = self.ref_at(low_idx);
-        let yearly_range_ratio = match (yearly_low, yearly_high) {
-            (Some(low), Some(high)) => {
-                if high.score_bps > low.score_bps {
-                    let span = f64::from(high.score_bps - low.score_bps);
-                    let pos = f64::from(self.current_score_bps) - f64::from(low.score_bps);
-                    Some((pos / span).clamp(0.0, 1.0) as f32)
-                } else {
-                    Some(0.5)
-                }
-            }
-            _ => None,
-        };
 
         MarketReferencePoints {
             latest,
@@ -404,7 +391,6 @@ impl MarketSeriesStore {
             last_year,
             yearly_high,
             yearly_low,
-            yearly_range_ratio,
         }
     }
 }

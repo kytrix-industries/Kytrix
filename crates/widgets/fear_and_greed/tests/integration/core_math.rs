@@ -1,4 +1,5 @@
 use data_core::time::UnixMillis;
+use i18n::{locale::Locale, translate::Translate};
 use kytrix_model::domains::{CalendarDate, CnnIndicatorKind};
 use market_model::{
     instrument::ListingKey,
@@ -7,7 +8,8 @@ use market_model::{
 };
 use rust_decimal::Decimal;
 use smol_str::SmolStr;
-use ui::{math::px, theme::Theme};
+use ui::{math::px, reactive::ReactiveRuntime, theme::Theme};
+use widget::services::LanguageState;
 use widget_fear_and_greed::{
     analytics::{
         AlignedPriceSeries, CnnFactorStore, DualMarketAnalytics, MS_PER_DAY, MarketSeriesStore,
@@ -21,6 +23,15 @@ use widget_fear_and_greed::{
     },
     viewport::SentimentViewport,
 };
+
+fn test_lang(locale: Locale) -> (ReactiveRuntime, LanguageState) {
+    let mut rt = ReactiveRuntime::new();
+    let lang = LanguageState::new(
+        &mut rt,
+        Translate::new(i18n_locales::catalog::embedded(), locale),
+    );
+    (rt, lang)
+}
 
 fn date_from_day(day: i32) -> CalendarDate {
     let base = time::Date::from_ordinal_date(1970, 1).expect("epoch");
@@ -108,6 +119,7 @@ fn decimation_preserves_extremes_and_dual_axis_scenes_build_cleanly() {
     assert_eq!(aligned.valid_count, 2000);
 
     let theme = Theme::dark();
+    let (_rt, lang) = test_lang(Locale::En);
     let mut scratch = SentimentSceneScratch::default();
 
     let linear_scene = build_overview_base_scene(
@@ -124,10 +136,12 @@ fn decimation_preserves_extremes_and_dual_axis_scenes_build_cleanly() {
         true,
         false,
         &theme,
+        &lang,
         &mut scratch,
     );
     assert!(!linear_scene.content.layers.is_empty());
-    assert!(linear_scene.right_axis.is_some());
+    assert!(!linear_scene.right_axis.ticks.is_empty());
+    assert!(linear_scene.left_axis.is_some());
     assert!(linear_scene.latest_left_badge.is_some());
     assert!(linear_scene.latest_right_badge.is_some());
     assert!(
@@ -150,10 +164,12 @@ fn decimation_preserves_extremes_and_dual_axis_scenes_build_cleanly() {
         true,
         true,
         &theme,
+        &lang,
         &mut scratch,
     );
     assert!(log_scene.price_bounds.is_some_and(|(_, _, is_log)| is_log));
-    assert!(log_scene.right_axis.is_some());
+    assert!(!log_scene.right_axis.ticks.is_empty());
+    assert!(log_scene.left_axis.is_some());
 
     let mid_x = linear_scene.plot.x + linear_scene.plot.width * 0.5;
     let mid_y = linear_scene.plot.y + linear_scene.plot.height * 0.5;
@@ -167,7 +183,8 @@ fn decimation_preserves_extremes_and_dual_axis_scenes_build_cleanly() {
         &theme,
     )
     .expect("hover inside plot");
-    assert!(hover.right_pill.is_some());
+    assert!(hover.left_pill.is_some());
+    assert!(!hover.right_pill.1.is_empty());
     assert!(hover.payload.comparison_score_bps.is_some());
     assert!(hover.payload.price_value.is_some());
 
@@ -188,6 +205,7 @@ fn decimation_preserves_extremes_and_dual_axis_scenes_build_cleanly() {
 #[test]
 fn factor_detail_scene_hover_and_sparkline_include_reference_ma() {
     let theme = Theme::dark();
+    let (_rt, lang) = test_lang(Locale::En);
     let mut scratch = SentimentSceneScratch::default();
 
     for (kind, has_ref) in [
@@ -210,10 +228,10 @@ fn factor_detail_scene_hover_and_sparkline_include_reference_ma() {
             updated_at_ms: 1_790_000_000_000,
         });
 
-        let scene = build_factor_base_scene(&store, 560.0, 320.0, &theme, &mut scratch);
+        let scene = build_factor_base_scene(&store, 560.0, 320.0, &theme, &lang, &mut scratch);
         assert!(!scene.content.layers.is_empty());
-        assert!(!scene.left_axis.ticks.is_empty());
-        assert!(scene.latest_badge.is_some());
+        assert!(!scene.right_axis.ticks.is_empty());
+        assert!(scene.latest_right_badge.is_some());
 
         let hover = evaluate_factor_hover(
             &store,

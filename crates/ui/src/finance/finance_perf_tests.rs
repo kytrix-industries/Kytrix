@@ -5,6 +5,7 @@ use std::{
 };
 
 use crate::{
+    chart::ChartLayer,
     event::{InputKind, Modifiers, PointerButton},
     finance::{
         data_grid::{DataGrid, DataGridModel, DataGridRowKind, GridColumn},
@@ -1359,4 +1360,95 @@ fn arc_gauge_paint_only_same_digits_and_sub_integer_skip() {
         assert_eq!(w.text(gauge.score_node()), Some("100"));
     }
     let _ = app.step_window(wid, 16.0).expect("1 to 3 digits");
+}
+
+#[test]
+fn arc_gauge_same_band_skips_arc_rebuild_and_needle_never_rebuilds() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "gauge-band-rebuild",
+            LogicalSize::new(px(300.0), px(220.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::from_config(ThemeConfig {
+        market_scheme: MarketColorScheme::International,
+        reduce_motion: true,
+    });
+    let mut gauge = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        ArcGauge::new(68.0, "Greed", px(160.0), px(104.0))
+            .yesterday_score(Some(64.0))
+            .mount(&mut ctx, root)
+    };
+    let _ = app.step_window(wid, 16.0).expect("init");
+
+    let (arc_v0, needle_v0) = {
+        let w = app.window(wid).expect("w");
+        let arc = w.chart_content(gauge.arc_node()).expect("arc");
+        let needle = w.chart_content(gauge.needle_node()).expect("needle");
+        assert!(!arc.layers.iter().any(|l| matches!(l, ChartLayer::Mesh(_))));
+        assert!(
+            !needle
+                .layers
+                .iter()
+                .any(|l| matches!(l, ChartLayer::Mesh(_)))
+        );
+        assert!(
+            !needle
+                .layers
+                .iter()
+                .filter_map(|l| match l {
+                    ChartLayer::Discs(ds) => Some(ds.iter()),
+                    _ => None,
+                })
+                .flatten()
+                .any(|d| d.color == theme.palette.canvas)
+        );
+        (arc.version, needle.version)
+    };
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(gauge.set_state(
+            w,
+            ArcGaugeState::new(72.0, "Greed").yesterday_score(Some(64.0)),
+            &theme
+        ));
+        assert_eq!(
+            w.chart_content(gauge.arc_node()).expect("arc").version,
+            arc_v0
+        );
+        assert_eq!(
+            w.chart_content(gauge.needle_node())
+                .expect("needle")
+                .version,
+            needle_v0
+        );
+    }
+    let same_band_out = app.step_window(wid, 16.0).expect("same band");
+    assert!(!same_band_out.did_layout);
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(gauge.set_state(
+            w,
+            ArcGaugeState::new(81.0, "Extreme Greed").yesterday_score(Some(64.0)),
+            &theme
+        ));
+        assert!(
+            w.chart_content(gauge.arc_node()).expect("arc").version > arc_v0,
+            "cross-band update must rebuild arc_node"
+        );
+        assert_eq!(
+            w.chart_content(gauge.needle_node())
+                .expect("needle")
+                .version,
+            needle_v0
+        );
+    }
+    let _ = app.step_window(wid, 16.0).expect("cross band");
 }

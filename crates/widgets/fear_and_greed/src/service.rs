@@ -6,13 +6,13 @@ use data_core::{
 };
 use kytrix_model::{ports::KytrixDataSource, session::SessionEntitlements};
 use market_model::{
-    error::MarketError,
+    error::{MarketError, VenueLoadState},
     instrument::{CatalogSnapshot, InstrumentKind, ListingInfo, ListingKey},
     market::{Adjustment, Candle, CandleQuery, TimeFrame},
-    ports::{CatalogReader, MarketDataSource, VenueDirectory},
+    ports::{CatalogReader, MarketDataSource},
     venue::{
         BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, HYPERLIQUID_CORE_PERP,
-        HYPERLIQUID_CORE_SPOT, LONGBRIDGE_US, OKX_SPOT, OKX_SWAP, VenueId, VenueRoute,
+        HYPERLIQUID_CORE_SPOT, LONGBRIDGE_US, OKX_SPOT, OKX_SWAP, VenueId, VenueMask, VenueRoute,
     },
 };
 use smol_str::{SmolStr, format_smolstr};
@@ -23,7 +23,7 @@ use widget::async_bridge::{ChannelSender, StreamScope, WidgetChannel};
 
 use crate::{
     analytics::{AlignedPriceSeries, MS_PER_DAY},
-    config::SentimentMarket,
+    config::{FearAndGreedConfig, SentimentMarket},
     model::{FearAndGreedError, FearAndGreedSnapshot},
 };
 
@@ -255,19 +255,24 @@ async fn handle_stream_state(
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OverlayListingCandidate {
-    pub listing: ListingKey,
-    pub label: SmolStr,
-    pub detail: SmolStr,
+pub enum OverlayResolution {
+    Ready(ListingKey),
+    Connecting(VenueId),
+    NeedsConnect(VenueId),
+    NeedsCredentials(VenueId),
+    Unavailable,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PriceOverlayStatus {
     Disabled,
-    Unavailable,
+    Connecting(VenueId),
+    NeedsConnect(VenueId),
+    NeedsCredentials(VenueId),
     Loading(ListingKey),
     Ready(ListingKey),
     Failed(ListingKey),
+    Unavailable,
 }
 
 #[derive(Clone, Debug)]
@@ -490,10 +495,6 @@ fn build_candle_window(epoch_days: &[i32]) -> (Option<UnixMillis>, Option<UnixMi
     )
 }
 
-fn is_venue_available(venue: VenueId, venues: Option<&dyn VenueDirectory>) -> bool {
-    venues.is_none_or(|dir| dir.is_loaded(venue))
-}
-
 fn is_usable_candlestick_listing(info: &ListingInfo) -> bool {
     !info.status.is_terminal() && info.capabilities.contains(CapabilityId::Candlesticks)
 }
@@ -528,184 +529,124 @@ fn is_btc_listing(info: &ListingInfo) -> bool {
 pub fn resolve_overlay_listing(
     market: SentimentMarket,
     configured: Option<&ListingKey>,
-    catalog: &CatalogSnapshot,
-    venues: Option<&dyn VenueDirectory>,
-) -> Option<ListingKey> {
+    catalog: Option<&CatalogSnapshot>,
+    venue_lookup: impl Fn(VenueId) -> (VenueLoadState, bool),
+) -> OverlayResolution {
     if let Some(key) = configured {
-        if !is_venue_available(key.route.venue, venues) {
-            return None;
-        }
-        let info = catalog.get(key)?;
-        if !is_usable_candlestick_listing(info) {
-            return None;
-        }
-        return Some(key.clone());
+        let (state, needs_creds) = venue_lookup(key.route.venue);
+        return match state {
+            VenueLoadState::Loading => OverlayResolution::Connecting(key.route.venue),
+            VenueLoadState::Unloaded | VenueLoadState::Failed { .. } => {
+                if needs_creds {
+                    OverlayResolution::NeedsCredentials(key.route.venue)
+                } else {
+                    OverlayResolution::NeedsConnect(key.route.venue)
+                }
+            }
+            VenueLoadState::Loaded => catalog
+                .and_then(|c| c.get(key))
+                .filter(|info| is_usable_candlestick_listing(info))
+                .map_or(OverlayResolution::Unavailable, |_| {
+                    OverlayResolution::Ready(key.clone())
+                }),
+        };
     }
 
     match market {
         SentimentMarket::Crypto => {
-            for route in crypto_priority_routes() {
-                if !is_venue_available(route.venue, venues) {
-                    continue;
-                }
-                let mut matches: Vec<&ListingInfo> = catalog
-                    .listings_for_route(&route)
-                    .filter(|info| is_usable_candlestick_listing(info) && is_btc_listing(info))
-                    .collect();
-                matches.sort_by(|a, b| {
-                    quote_priority(a.quote())
-                        .cmp(&quote_priority(b.quote()))
-                        .then_with(|| a.key.symbol.cmp(&b.key.symbol))
-                });
-                if let Some(best) = matches.first() {
-                    return Some(best.key.clone());
+            if let Some(cat) = catalog {
+                for route in crypto_priority_routes() {
+                    if !matches!(venue_lookup(route.venue).0, VenueLoadState::Loaded) {
+                        continue;
+                    }
+                    let mut matches: Vec<&ListingInfo> = cat
+                        .listings_for_route(&route)
+                        .filter(|info| is_usable_candlestick_listing(info) && is_btc_listing(info))
+                        .collect();
+                    matches.sort_by(|a, b| {
+                        quote_priority(a.quote())
+                            .cmp(&quote_priority(b.quote()))
+                            .then_with(|| a.key.symbol.cmp(&b.key.symbol))
+                    });
+                    if let Some(best) = matches.first() {
+                        return OverlayResolution::Ready(best.key.clone());
+                    }
                 }
             }
-            None
+
+            let crypto_venues = [VenueId::Binance, VenueId::Okx, VenueId::Hyperliquid];
+            if let Some(&loading_venue) = crypto_venues
+                .iter()
+                .find(|&&v| matches!(venue_lookup(v).0, VenueLoadState::Loading))
+            {
+                return OverlayResolution::Connecting(loading_venue);
+            }
+            for venue in crypto_venues {
+                let (state, needs_creds) = venue_lookup(venue);
+                if matches!(
+                    state,
+                    VenueLoadState::Unloaded | VenueLoadState::Failed { .. }
+                ) {
+                    return if needs_creds {
+                        OverlayResolution::NeedsCredentials(venue)
+                    } else {
+                        OverlayResolution::NeedsConnect(venue)
+                    };
+                }
+            }
+            OverlayResolution::Unavailable
         }
         SentimentMarket::UsStocks => {
-            let route = VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US);
-            if !is_venue_available(VenueId::Longbridge, venues) {
-                return None;
+            let (state, needs_creds) = venue_lookup(VenueId::Longbridge);
+            match state {
+                VenueLoadState::Loading => OverlayResolution::Connecting(VenueId::Longbridge),
+                VenueLoadState::Unloaded | VenueLoadState::Failed { .. } => {
+                    if needs_creds {
+                        OverlayResolution::NeedsCredentials(VenueId::Longbridge)
+                    } else {
+                        OverlayResolution::NeedsConnect(VenueId::Longbridge)
+                    }
+                }
+                VenueLoadState::Loaded => {
+                    let Some(cat) = catalog else {
+                        return OverlayResolution::Unavailable;
+                    };
+                    let route = VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US);
+                    let exact = ListingKey::new(route.clone(), "SPY/USD");
+                    if let Some(info) = cat.get(&exact)
+                        && is_usable_candlestick_listing(info)
+                    {
+                        return OverlayResolution::Ready(exact);
+                    }
+                    cat.listings_for_route(&route)
+                        .find(|info| {
+                            is_usable_candlestick_listing(info)
+                                && info.base().eq_ignore_ascii_case("SPY")
+                        })
+                        .map_or(OverlayResolution::Unavailable, |info| {
+                            OverlayResolution::Ready(info.key.clone())
+                        })
+                }
             }
-            let exact = ListingKey::new(route.clone(), "SPY.US");
-            if let Some(info) = catalog.get(&exact)
-                && is_usable_candlestick_listing(info)
-            {
-                return Some(exact);
-            }
-            catalog
-                .listings_for_route(&route)
-                .find(|info| {
-                    is_usable_candlestick_listing(info)
-                        && (info.key.symbol.eq_ignore_ascii_case("SPY.US")
-                            || info.base().eq_ignore_ascii_case("SPY"))
-                })
-                .map(|info| info.key.clone())
         }
     }
 }
 
-pub fn collect_overlay_candidates(
-    market: SentimentMarket,
-    catalog: &CatalogSnapshot,
-    venues: Option<&dyn VenueDirectory>,
-) -> Vec<OverlayListingCandidate> {
-    let mut items: Vec<(u8, u8, OverlayListingCandidate)> = Vec::new();
-    match market {
-        SentimentMarket::Crypto => {
-            let routes = crypto_priority_routes();
-            for (route_rank, route) in routes.iter().enumerate() {
-                if !is_venue_available(route.venue, venues) {
-                    continue;
-                }
-                for info in catalog.listings_for_route(route) {
-                    if !is_usable_candlestick_listing(info)
-                        || !matches!(
-                            info.kind(),
-                            InstrumentKind::Spot | InstrumentKind::Perpetual
-                        )
-                    {
-                        continue;
-                    }
-                    let base_rank = match info.base().to_ascii_uppercase().as_str() {
-                        "BTC" => 0,
-                        "ETH" => 1,
-                        "SOL" => 2,
-                        _ => 3,
-                    };
-                    let detail =
-                        format_smolstr!("{} · {}", route.venue.as_str(), route.scope.as_str());
-                    items.push((
-                        base_rank,
-                        route_rank as u8,
-                        OverlayListingCandidate {
-                            listing: info.key.clone(),
-                            label: info.key.symbol.clone(),
-                            detail,
-                        },
-                    ));
-                }
-            }
-        }
-        SentimentMarket::UsStocks => {
-            let route = VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US);
-            if is_venue_available(VenueId::Longbridge, venues) {
-                for info in catalog.listings_for_route(&route) {
-                    if !is_usable_candlestick_listing(info) {
-                        continue;
-                    }
-                    let sym_upper = info.key.symbol.to_ascii_uppercase();
-                    let sym_rank =
-                        if sym_upper == "SPY.US" || info.base().eq_ignore_ascii_case("SPY") {
-                            0
-                        } else if sym_upper == "QQQ.US" || info.base().eq_ignore_ascii_case("QQQ") {
-                            1
-                        } else if sym_upper == "DIA.US" || info.base().eq_ignore_ascii_case("DIA") {
-                            2
-                        } else {
-                            3
-                        };
-                    let detail = info
-                        .description
-                        .clone()
-                        .unwrap_or_else(|| SmolStr::new_static("Longbridge US"));
-                    items.push((
-                        sym_rank,
-                        0,
-                        OverlayListingCandidate {
-                            listing: info.key.clone(),
-                            label: info.key.symbol.clone(),
-                            detail,
-                        },
-                    ));
-                }
-            }
-        }
+pub fn referenced_overlay_venues(config: &FearAndGreedConfig) -> VenueMask {
+    if !config.show_price_overlay {
+        return VenueMask::EMPTY;
     }
-
-    items.sort_by(|(a0, a1, ac), (b0, b1, bc)| {
-        a0.cmp(b0)
-            .then_with(|| a1.cmp(b1))
-            .then_with(|| ac.label.cmp(&bc.label))
-            .then_with(|| ac.listing.cmp(&bc.listing))
-    });
-    items.into_iter().map(|(_, _, c)| c).collect()
+    if let Some(key) = config.overlay_symbol(config.active_market) {
+        return VenueMask::single(key.route.venue);
+    }
+    match config.active_market {
+        SentimentMarket::Crypto => VenueMask::single(VenueId::Binance),
+        SentimentMarket::UsStocks => VenueMask::single(VenueId::Longbridge),
+    }
 }
 
 pub fn format_listing_key(listing: &ListingKey) -> SmolStr {
     format_smolstr!("{} ({})", listing.symbol, listing.route.venue.as_str())
-}
-
-pub fn serialize_listing_key(listing: &ListingKey) -> SmolStr {
-    format_smolstr!(
-        "{}:{}:{}",
-        listing.route.venue.as_str(),
-        listing.route.scope.as_str(),
-        listing.symbol
-    )
-}
-
-pub fn parse_listing_key(raw: &str) -> Option<ListingKey> {
-    let mut parts = raw.splitn(3, ':');
-    let venue_str = parts.next()?;
-    let scope = parts.next()?;
-    let symbol = parts.next()?;
-    let venue = VenueId::ALL
-        .iter()
-        .copied()
-        .find(|v| v.as_str() == venue_str)?;
-    Some(ListingKey::new(VenueRoute::new(venue, scope), symbol))
-}
-
-pub fn is_same_listing_candidate_order(
-    a: &[OverlayListingCandidate],
-    b: &[OverlayListingCandidate],
-) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b.iter())
-            .all(|(x, y)| x.listing == y.listing && x.label == y.label)
 }
 
 pub fn catalog_generation_of(reader: Option<&Arc<dyn CatalogReader>>) -> u64 {

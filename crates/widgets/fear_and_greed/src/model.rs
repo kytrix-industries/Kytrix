@@ -599,12 +599,13 @@ pub fn format_observed_timestamp(unix_millis: i64, offset: UtcOffset) -> SmolStr
             || SmolStr::new_static(MISSING_VALUE),
             |dt| {
                 format_smolstr!(
-                    "{:04}-{:02}-{:02} {:02}:{:02}",
+                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
                     dt.year(),
                     u8::from(dt.month()),
                     dt.day(),
                     dt.hour(),
-                    dt.minute()
+                    dt.minute(),
+                    dt.second()
                 )
             },
         )
@@ -622,24 +623,4 @@ pub fn format_utc_offset(offset: UtcOffset) -> SmolStr {
         hours.unsigned_abs(),
         minutes.unsigned_abs()
     )
-}
-
-pub fn format_relative_age(updated_ms: i64, now_ms: i64, lang: &LanguageState) -> SmolStr {
-    if updated_ms <= 0 || now_ms <= 0 {
-        return SmolStr::new_static(MISSING_VALUE);
-    }
-    let secs = (now_ms - updated_ms).max(0) / 1_000;
-    let tr = lang.translate();
-    if secs < 60 {
-        lang.text("widget.fear_and_greed.freshness_live")
-    } else if secs < 3_600 {
-        let mins = secs / 60;
-        t!(tr, "widget.fear_and_greed.freshness_minutes", value = mins)
-    } else if secs < 86_400 {
-        let hrs = secs / 3_600;
-        t!(tr, "widget.fear_and_greed.freshness_hours", value = hrs)
-    } else {
-        let days = secs / 86_400;
-        t!(tr, "widget.fear_and_greed.freshness_days", value = days)
-    }
 }

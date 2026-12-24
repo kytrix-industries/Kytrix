@@ -206,8 +206,6 @@ fn reference_points_cnn_factor_and_aligned_price_series() {
     assert_eq!(store.reference.last_year.map(|r| r.history_idx), Some(34));
     assert_eq!(store.reference.yearly_high.map(|r| r.score_bps), Some(9500));
     assert_eq!(store.reference.yearly_low.map(|r| r.score_bps), Some(1200));
-    let ratio = store.reference.yearly_range_ratio.expect("ratio");
-    assert!((ratio - (6000.0 / 8300.0)).abs() < 1e-4);
 
     let (win_start, win_end) = store.index_range_for_last_days(30);
     assert_eq!(win_end, 400);

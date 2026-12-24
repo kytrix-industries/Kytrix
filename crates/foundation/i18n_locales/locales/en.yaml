@@ -651,14 +651,14 @@ widget:
     factor_vix_name: Market Volatility
     factors:
       score: Score
-    freshness_days: "%{value}d ago"
-    freshness_hours: "%{value}h ago"
-    freshness_live: Live
-    freshness_minutes: "%{value}m ago"
-    info_history: Historical Values
     last_month: Last Month
     last_week: Last Week
     last_year: Last Year
+    legend:
+      crypto: Crypto FGI
+      ma30: MA30
+      ma7: MA7
+      us_stocks: US Stocks FGI
     level:
       extreme_fear: Extreme Fear
       extreme_greed: Extreme Greed
@@ -675,6 +675,10 @@ widget:
       us_title: US Stocks Fear & Greed (CNN)
     overlay:
       auto_default: Auto Default
+      choose_symbol: Select Symbol
+      configure_credentials: "Configure %{venue}"
+      connect_venue: "Connect %{venue}"
+      connecting_venue: "Connecting %{venue}..."
       cross_market: Cross-Market Compare
       ma7: 7D Moving Avg
       ma30: 30D Moving Avg
@@ -683,9 +687,8 @@ widget:
       price_loading: Loading price
       price_scale: Price Scale
       price_unavailable: Connect Binance, OKX, Hyperliquid, or Longbridge to load price data.
-      symbol_empty: No matching symbols
+      symbol_label: Symbol
       symbol_placeholder: Select symbol...
-      symbol_search: Search symbols...
       zone_bands: Sentiment Zones
     range_1y: 1Y
     range_30d: 30D
@@ -707,11 +710,10 @@ widget:
       jump_latest: Latest
       layers: Layers
       methodology: Methodology
-      more: More
+    updated_at: "Updated %{time} (%{tz})"
     view_factors: 7 Factors
     view_overview: Overview
     vs_yesterday: vs Yesterday
-    yearly_extremes: Yearly High and Low
     yearly_high: Yearly High
     yearly_low: Yearly Low
     yesterday: Yesterday

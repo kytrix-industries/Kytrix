@@ -403,11 +403,15 @@ fn errors_and_formatting_helpers_cover_all_variants() {
     );
     assert_eq!(
         format_observed_timestamp(0, UtcOffset::UTC).as_str(),
-        "1970-01-01 00:00"
+        "1970-01-01 00:00:00"
     );
-    assert_eq!(format_relative_age(0, 1000, &lang).as_str(), MISSING_VALUE);
-    assert!(!format_relative_age(1_000_000, 1_010_000, &lang).is_empty());
-    assert!(!format_relative_age(1_000_000, 1_600_000, &lang).is_empty());
-    assert!(!format_relative_age(1_000_000, 10_000_000, &lang).is_empty());
-    assert!(!format_relative_age(1_000_000, 200_000_000, &lang).is_empty());
+    assert_eq!(
+        format_observed_timestamp(45_678_000, UtcOffset::from_hms(2, 30, 0).expect("offset"))
+            .as_str(),
+        "1970-01-01 15:11:18"
+    );
+    assert_eq!(
+        format_observed_timestamp(i64::MAX, UtcOffset::UTC).as_str(),
+        MISSING_VALUE
+    );
 }

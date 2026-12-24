@@ -17,7 +17,9 @@ use kytrix_model::{
 };
 use market_model::{
     error::VenueLoadState,
-    instrument::{Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind},
+    instrument::{
+        Instrument, InstrumentSelection, ListingInfo, ListingKey, ListingStatus, QuantityKind,
+    },
     market::Candle,
     memory::InMemoryMarketHub,
     ports::{CatalogReader, MarketDataSource, VenueDirectory},
@@ -29,9 +31,10 @@ use ui::{
     app::FrameOutcome,
     event::{InputKind, Modifiers},
     math::{LogicalPoint, px},
+    reactive::ReactiveRuntime,
     theme::Theme,
 };
-use widget::headless::harness::WidgetHarness;
+use widget::{headless::harness::WidgetHarness, services::LanguageState};
 use widget_fear_and_greed::{
     analytics::{
         AlignedPriceSeries, CROSS_MARKET_MAX_ALIGN_DAYS, DualMarketAnalytics, MS_PER_DAY,
@@ -41,10 +44,22 @@ use widget_fear_and_greed::{
     model::HistoryPoint,
     scene::{SentimentSceneScratch, build_overview_base_scene, evaluate_overview_hover},
     service::PriceOverlayStatus,
-    view::shell::{ResponsiveTier, ViewAction},
+    view::shell::{RANGE_SELECT_BREAKPOINT_W_PX, ViewAction, WIDE_TOP_BREAKPOINT_PX},
     viewport::SentimentViewport,
     widget::FearAndGreedWidget,
 };
+
+fn test_lang() -> (ReactiveRuntime, LanguageState) {
+    let mut rt = ReactiveRuntime::new();
+    let lang = LanguageState::new(
+        &mut rt,
+        i18n::translate::Translate::new(
+            i18n_locales::catalog::embedded(),
+            i18n::locale::Locale::En,
+        ),
+    );
+    (rt, lang)
+}
 
 const END_DAY: i32 = 20_550;
 
@@ -152,6 +167,7 @@ fn make_series_snap(
 
 struct ProbeRig {
     kytrix: Arc<InMemoryKytrixHub>,
+    crypto_keys: Vec<ListingKey>,
 }
 
 fn spawn_probe_harness(
@@ -185,7 +201,7 @@ fn spawn_probe_harness(
                 crypto_keys.push(info.key.clone());
                 listings.push(info);
             }
-            let spy = spot_listing(lb_us, "SPY", "USD", "SPY.US");
+            let spy = spot_listing(lb_us, "SPY", "USD", "SPY/USD");
             listings.push(spy.clone());
 
             market.set_catalog(Vec::new(), listings);
@@ -224,9 +240,13 @@ fn spawn_probe_harness(
                 .insert::<dyn MarketDataSource>(Arc::clone(&market) as Arc<dyn MarketDataSource>);
             services.insert::<dyn CatalogReader>(Arc::clone(&market) as Arc<dyn CatalogReader>);
             services.insert::<dyn VenueDirectory>(Arc::clone(&market) as Arc<dyn VenueDirectory>);
+            host.venue_states.sync_from_directory(market.as_ref());
             host.account.set(Some(SmolStr::new_static("probe-acct")));
 
-            *slot_init.lock().expect("rig") = Some(ProbeRig { kytrix });
+            *slot_init.lock().expect("rig") = Some(ProbeRig {
+                kytrix,
+                crypto_keys,
+            });
         },
     );
     let rig = slot.lock().expect("rig").take().expect("init");
@@ -256,7 +276,6 @@ fn probe_analytics_single_point_all_zero_all_10000_and_holiday_gaps() {
     assert_eq!(single.reference.last_week, None);
     assert_eq!(single.reference.last_month, None);
     assert_eq!(single.reference.last_year, None);
-    assert_eq!(single.reference.yearly_range_ratio, Some(0.5));
     assert_eq!(single.index_range_for_last_days(30), (0, 1));
     let sum_single = single.window_summary(0, 1, 5000);
     assert_eq!(sum_single.stats.count, 1);
@@ -274,6 +293,7 @@ fn probe_analytics_single_point_all_zero_all_10000_and_holiday_gaps() {
     vp.jump_to_latest(SentimentRangePreset::D30, &single.epoch_days);
 
     let theme = Theme::dark();
+    let (_rt, lang) = test_lang();
     let mut scratch = SentimentSceneScratch::default();
     let dual_single =
         DualMarketAnalytics::from_stores(Some(single.clone()), None, Default::default());
@@ -291,6 +311,7 @@ fn probe_analytics_single_point_all_zero_all_10000_and_holiday_gaps() {
         false,
         false,
         &theme,
+        &lang,
         &mut scratch,
     );
     let hover_single = evaluate_overview_hover(
@@ -313,7 +334,6 @@ fn probe_analytics_single_point_all_zero_all_10000_and_holiday_gaps() {
             .collect();
         let store =
             MarketSeriesStore::build(SentimentMarket::UsStocks, score, 1_780_000_000_000, &hist);
-        assert_eq!(store.reference.yearly_range_ratio, Some(0.5));
         let ws = store.window_summary(0, 40, score);
         assert_eq!(ws.stats.mean_bps, Some(score));
         assert_eq!(ws.percentile_rank, Some(50));
@@ -455,6 +475,7 @@ fn probe_aligned_price_non_positive_log_empty_and_lru_over_8() {
     let mut vp = SentimentViewport::default();
     vp.apply_range_preset(SentimentRangePreset::All, &store.epoch_days);
     let theme = Theme::dark();
+    let (_rt, lang) = test_lang();
     let mut scratch = SentimentSceneScratch::default();
     let scene = build_overview_base_scene(
         &store,
@@ -470,14 +491,15 @@ fn probe_aligned_price_non_positive_log_empty_and_lru_over_8() {
         true,
         true,
         &theme,
+        &lang,
         &mut scratch,
     );
-    assert!(scene.right_axis.is_none());
+    assert!(scene.left_axis.is_none());
 
     let pts: Vec<(i32, u16)> = (0..60)
         .map(|i| (END_DAY - 59 + i, 5000 + i as u16))
         .collect();
-    let (mut harness, _rig) = spawn_probe_harness(
+    let (mut harness, rig) = spawn_probe_harness(
         Ok(make_series_snap(Some(&pts), Some((&pts, true)))),
         FearAndGreedConfig {
             show_price_overlay: true,
@@ -489,13 +511,13 @@ fn probe_aligned_price_non_positive_log_empty_and_lru_over_8() {
     harness.pump_until(Duration::from_secs(2), |h| {
         widget_ref(h).active_price_series().is_some()
     });
-    assert!(widget_ref(&harness).overlay_candidates().len() >= 12);
+    assert!(rig.crypto_keys.len() >= 12);
 
-    for idx in 1..12 {
-        let cand_key = widget_ref(&harness).overlay_candidates()[idx]
-            .listing
-            .clone();
-        widget_ref(&harness).push_action(ViewAction::SelectOverlayCandidate(Some(idx)));
+    for cand_key in rig.crypto_keys.iter().take(12).skip(1) {
+        harness
+            .spy
+            .queue_picker_selection(InstrumentSelection::new(cand_key.clone()));
+        widget_ref(&harness).push_action(ViewAction::OpenOverlayPicker);
         harness.pump_until(Duration::from_secs(2), |h| {
             widget_ref(h).price_status() == &PriceOverlayStatus::Ready(cand_key.clone())
         });
@@ -503,10 +525,11 @@ fn probe_aligned_price_non_positive_log_empty_and_lru_over_8() {
     assert_eq!(widget_ref(&harness).price_cache().len(), 8);
 
     let fetches_before_hit = widget_ref(&harness).price_fetches();
-    let cached_key = widget_ref(&harness).overlay_candidates()[10]
-        .listing
-        .clone();
-    widget_ref(&harness).push_action(ViewAction::SelectOverlayCandidate(Some(10)));
+    let cached_key = rig.crypto_keys[10].clone();
+    harness
+        .spy
+        .queue_picker_selection(InstrumentSelection::new(cached_key.clone()));
+    widget_ref(&harness).push_action(ViewAction::OpenOverlayPicker);
     harness.pump_frames(2, 16.6);
     assert_eq!(
         widget_ref(&harness).price_status(),
@@ -514,8 +537,11 @@ fn probe_aligned_price_non_positive_log_empty_and_lru_over_8() {
     );
     assert_eq!(widget_ref(&harness).price_fetches(), fetches_before_hit);
 
-    let evicted_key = widget_ref(&harness).overlay_candidates()[0].listing.clone();
-    widget_ref(&harness).push_action(ViewAction::SelectOverlayCandidate(Some(0)));
+    let evicted_key = rig.crypto_keys[0].clone();
+    harness
+        .spy
+        .queue_picker_selection(InstrumentSelection::new(evicted_key.clone()));
+    widget_ref(&harness).push_action(ViewAction::OpenOverlayPicker);
     harness.pump_until(Duration::from_secs(2), |h| {
         widget_ref(h).price_status() == &PriceOverlayStatus::Ready(evicted_key.clone())
     });
@@ -609,11 +635,10 @@ fn probe_us_view_roundtrip_and_missing_factor_clears_stale_scene() {
 
 #[test]
 fn probe_exact_breakpoint_resizes_zero_churn_in_overview_and_factors() {
-    assert_eq!(ResponsiveTier::from_width(220.0), ResponsiveTier::Narrow);
-    assert_eq!(ResponsiveTier::from_width(459.0), ResponsiveTier::Narrow);
-    assert_eq!(ResponsiveTier::from_width(460.0), ResponsiveTier::Medium);
-    assert_eq!(ResponsiveTier::from_width(759.0), ResponsiveTier::Medium);
-    assert_eq!(ResponsiveTier::from_width(760.0), ResponsiveTier::Wide);
+    const {
+        assert!(WIDE_TOP_BREAKPOINT_PX == 640.0);
+        assert!(RANGE_SELECT_BREAKPOINT_W_PX == 440.0);
+    }
 
     let pts: Vec<(i32, u16)> = (0..60).map(|i| (END_DAY - 59 + i, 5400)).collect();
     let (mut harness, _rig) = spawn_probe_harness(
@@ -630,18 +655,22 @@ fn probe_exact_breakpoint_resizes_zero_churn_in_overview_and_factors() {
     });
 
     let churn_ov = widget_ref(&harness).node_churn_count();
-    for w in [760.0, 759.0, 460.0, 459.0, 220.0, 760.0, 220.0, 760.0] {
+    let dom_ov = harness.dom_nodes().len();
+    for w in [1280.0, 640.0, 639.0, 440.0, 439.0, 220.0, 640.0, 1280.0] {
         harness.resize(w, 720.0);
         harness.pump_frames(2, 16.6);
+        assert_eq!(harness.dom_nodes().len(), dom_ov);
     }
     assert_eq!(widget_ref(&harness).node_churn_count(), churn_ov);
 
     widget_ref(&harness).push_action(ViewAction::SelectUsView(UsStocksViewMode::Factors));
     harness.pump_frames(4, 16.6);
     let churn_fac = widget_ref(&harness).node_churn_count();
-    for w in [760.0, 759.0, 460.0, 459.0, 220.0, 760.0, 220.0, 760.0] {
+    let dom_fac = harness.dom_nodes().len();
+    for w in [1280.0, 640.0, 639.0, 440.0, 439.0, 220.0, 640.0, 1280.0] {
         harness.resize(w, 720.0);
         harness.pump_frames(2, 16.6);
+        assert_eq!(harness.dom_nodes().len(), dom_fac);
     }
     assert_eq!(widget_ref(&harness).node_churn_count(), churn_fac);
 }
@@ -676,11 +705,16 @@ fn probe_initial_toolbar_slot_visibility_matches_market_and_tier() {
 
     let tb = widget_ref(&harness).toolbar();
     assert!(!is_node_visible(&harness, tb.us_view_slot));
-    assert!(!is_node_visible(&harness, tb.jump_slot));
-    assert!(!is_node_visible(&harness, tb.overflow_slot));
     assert!(is_node_visible(&harness, tb.range_slot));
+    assert!(!is_node_visible(&harness, tb.range_select_slot));
     assert!(is_node_visible(&harness, tb.layers_slot));
     assert!(is_node_visible(&harness, tb.methodology_slot));
+
+    harness.resize(400.0, 720.0);
+    harness.pump_frames(2, 16.6);
+    let tb = widget_ref(&harness).toolbar();
+    assert!(!is_node_visible(&harness, tb.range_slot));
+    assert!(is_node_visible(&harness, tb.range_select_slot));
 }
 
 #[test]
@@ -712,15 +746,16 @@ fn probe_toolbar_visibility_auto_default_and_hover_zero_layout() {
     let tb = widget_ref(&harness).toolbar();
     assert!(is_node_visible(&harness, tb.us_view_slot));
     assert!(!is_node_visible(&harness, tb.range_slot));
+    assert!(!is_node_visible(&harness, tb.range_select_slot));
     assert!(!is_node_visible(&harness, tb.layers_slot));
-    assert!(!is_node_visible(&harness, tb.jump_slot));
     assert!(is_node_visible(&harness, tb.methodology_slot));
 
     let factor_rect = harness.rect_of(
         widget_ref(&harness)
             .factors_view()
             .expect("factors")
-            .plot_host,
+            .chart
+            .plot_host(),
     );
     for step in 0..10 {
         let frac = 0.15 + 0.7 * (step as f32 / 9.0);
@@ -751,7 +786,13 @@ fn probe_toolbar_visibility_auto_default_and_hover_zero_layout() {
     });
     harness.pump_frames(2, 16.6);
 
-    let ov_rect = harness.rect_of(widget_ref(&harness).overview_view().expect("ov").plot_host);
+    let ov_rect = harness.rect_of(
+        widget_ref(&harness)
+            .overview_view()
+            .expect("ov")
+            .chart
+            .plot_host(),
+    );
     for step in 0..10 {
         let frac = 0.15 + 0.7 * (step as f32 / 9.0);
         let out = hover_frame(
@@ -767,9 +808,12 @@ fn probe_toolbar_visibility_auto_default_and_hover_zero_layout() {
     let out_ov_leave = hover_frame(&mut harness, 4.0, 4.0);
     assert!(!out_ov_leave.did_layout);
 
-    let default_btc = widget_ref(&harness).overlay_candidates()[0].listing.clone();
-    let alt_key = widget_ref(&harness).overlay_candidates()[1].listing.clone();
-    widget_ref(&harness).push_action(ViewAction::SelectOverlayCandidate(Some(1)));
+    let default_btc = rig.crypto_keys[0].clone();
+    let alt_key = rig.crypto_keys[1].clone();
+    harness
+        .spy
+        .queue_picker_selection(InstrumentSelection::new(alt_key.clone()));
+    widget_ref(&harness).push_action(ViewAction::OpenOverlayPicker);
     harness.pump_until(Duration::from_secs(2), |h| {
         widget_ref(h).price_status() == &PriceOverlayStatus::Ready(alt_key.clone())
     });
@@ -782,7 +826,7 @@ fn probe_toolbar_visibility_auto_default_and_hover_zero_layout() {
 
     widget_ref(&harness).push_action(ViewAction::ToggleLayersPopover);
     harness.pump_frames(2, 16.6);
-    widget_ref(&harness).push_action(ViewAction::SelectOverlayCandidate(None));
+    widget_ref(&harness).push_action(ViewAction::ResetOverlaySymbol);
     harness.pump_frames(3, 16.6);
     assert_eq!(
         widget_ref(&harness)
@@ -795,7 +839,7 @@ fn probe_toolbar_visibility_auto_default_and_hover_zero_layout() {
         &PriceOverlayStatus::Ready(default_btc)
     );
     let fetches_after_reset = widget_ref(&harness).price_fetches();
-    widget_ref(&harness).push_action(ViewAction::SelectOverlayCandidate(None));
+    widget_ref(&harness).push_action(ViewAction::ResetOverlaySymbol);
     harness.pump_frames(2, 16.6);
     assert_eq!(widget_ref(&harness).price_fetches(), fetches_after_reset);
     let _ = &rig.kytrix;

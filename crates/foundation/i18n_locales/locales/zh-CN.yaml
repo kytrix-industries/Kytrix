@@ -651,14 +651,14 @@ widget:
     factor_vix_name: 市场波动率
     factors:
       score: 评分
-    freshness_days: "%{value} 天前"
-    freshness_hours: "%{value} 小时前"
-    freshness_live: 实时
-    freshness_minutes: "%{value} 分钟前"
-    info_history: 历史数据
     last_month: 上月
     last_week: 上周
     last_year: 去年
+    legend:
+      crypto: 加密恐惧贪婪
+      ma30: MA30
+      ma7: MA7
+      us_stocks: 美股恐惧贪婪
     level:
       extreme_fear: 极度恐惧
       extreme_greed: 极度贪婪
@@ -675,6 +675,10 @@ widget:
       us_title: 美股恐惧与贪婪指数 (CNN)
     overlay:
       auto_default: 自动默认
+      choose_symbol: 选择标的
+      configure_credentials: "配置 %{venue} 凭证"
+      connect_venue: "连接 %{venue}"
+      connecting_venue: "正在连接 %{venue}..."
       cross_market: 跨市场对比
       ma7: 7日均线
       ma30: 30日均线
@@ -683,9 +687,8 @@ widget:
       price_loading: 加载价格中
       price_scale: 价格刻度
       price_unavailable: 连接 Binance、OKX、Hyperliquid 或长桥后可加载价格数据。
-      symbol_empty: 无匹配标的
+      symbol_label: 叠加标的
       symbol_placeholder: 选择标的...
-      symbol_search: 搜索标的...
       zone_bands: 情绪分区
     range_1y: 1年
     range_30d: 30天
@@ -707,11 +710,10 @@ widget:
       jump_latest: 最新
       layers: 图层
       methodology: 方法论
-      more: 更多
+    updated_at: "更新于 %{time} (%{tz})"
     view_factors: 7 大因子
     view_overview: 概览
     vs_yesterday: 较昨日
-    yearly_extremes: 年度最高与最低值
     yearly_high: 年度最高值
     yearly_low: 年度最低值
     yesterday: 昨天
