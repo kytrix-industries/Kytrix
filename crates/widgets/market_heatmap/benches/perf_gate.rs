@@ -64,7 +64,7 @@ use widget_market_heatmap::{
         SpotBuildOptions, build_equity_scene, combine_perp_snapshots, combine_spot_snapshots,
         format_countdown, parse_venue_perp_snapshot, parse_venue_spot_snapshot,
     },
-    render::{BodySyncState, mount_body, sync_body, sync_search_visuals},
+    render::{BodySyncState, mount_body, sync_body, sync_search_visuals, update_countdown_text},
     us_universe::{SP500_CONSTITUENTS, UsUniverseKind, us_equity_route},
     widget::MarketHeatmapWidget,
 };
@@ -613,7 +613,7 @@ fn main() {
                 Arc::clone(&rig_setup) as Arc<dyn MarketDataSource>,
             );
             services.insert(Arc::new(HeatmapTiming {
-                refresh_interval_override: Some(Duration::from_secs(10)),
+                refresh_interval_override: Some(Duration::from_secs(60)),
                 attempt_timeout: Duration::from_secs(5),
             }));
         },
@@ -886,22 +886,138 @@ fn main() {
         .inject_input(harness.win, InputKind::PointerLeave);
     harness.pump_until_idle(40);
 
-    let cd_box =
-        find_node_by_a11y(harness.window(), accesskit::Role::Status, "").expect("countdown box");
-    let cd_text = harness.window().children(cd_box.id)[0];
+    let cd_win = harness
+        .headless
+        .create_window(
+            "mhm-countdown-bench",
+            LogicalSize::new(px(1280.0), px(800.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("cd win");
+    let cd_theme = {
+        let reactive = harness.headless.reactive_mut();
+        ThemeSignal::new(reactive, ThemeConfig::default())
+    };
+    let cd_lang = {
+        let reactive = harness.headless.reactive_mut();
+        LanguageState::new(
+            reactive,
+            Translate::new(i18n_locales::catalog::embedded(), Locale::En),
+        )
+    };
+    let cd_cfg = MarketHeatmapConfig {
+        active_tab: MarketHeatmapTab::Spot,
+        tile_limit: TileLimit::Top30,
+        spot: SpotTabConfig {
+            venues: vec![VenueId::Binance, VenueId::Okx],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let cd_actions = Rc::new(RefCell::new(Vec::new()));
+    let cd_disp = Dispatcher::new();
+    let mut cd_handles = {
+        let (window, reactive) = harness
+            .headless
+            .window_and_reactive_mut(cd_win)
+            .expect("cd window");
+        let theme = cd_theme.get_untracked(reactive);
+        let mut ui = UiContext::new(window, theme);
+        let root = CanvasRoot::mount(&mut ui, LayoutStyle::default().column().fill());
+        mount_body(
+            &mut ui,
+            root,
+            &cd_cfg,
+            &[VenueId::Binance, VenueId::Okx],
+            &[],
+            &cd_actions,
+            &cd_disp,
+            &cd_lang,
+        )
+    };
+    let _ = harness
+        .headless
+        .step_window(cd_win, 16.6)
+        .expect("step cd init");
+    let initial_cd = SmolStr::new_static("59s");
+    {
+        let (window, reactive) = harness
+            .headless
+            .window_and_reactive_mut(cd_win)
+            .expect("cd window");
+        let theme = cd_theme.get_untracked(reactive);
+        let mut ui = UiContext::new(window, theme);
+        let state = BodySyncState {
+            config: &cd_cfg,
+            spot_venues: &[VenueId::Binance, VenueId::Okx],
+            effective_spot_venues: &[VenueId::Binance, VenueId::Okx],
+            perp_venues: &[],
+            effective_perp_venues: &[],
+            active_sector: None,
+            search_query: "",
+            scene: &combined_scene,
+            scene_version: 1,
+            us_session: MarketSessionKind::Open,
+            awaiting_market: false,
+            selected_empty: false,
+            has_loaded_snapshot: true,
+            refresh_disabled: false,
+            refresh_paused: false,
+            countdown_text: Some(&initial_cd),
+            hovered: None,
+            stage_size: Some(LogicalSize::new(px(1200.0), px(700.0))),
+            body_width: 1280.0,
+            lang: &cd_lang,
+        };
+        sync_body(&mut ui, &mut cd_handles, &state);
+    }
+    for _ in 0..40 {
+        let out = harness
+            .headless
+            .step_window(cd_win, 16.6)
+            .expect("settle cd");
+        let anim = harness
+            .headless
+            .window(cd_win)
+            .expect("cd win")
+            .has_active_animations();
+        if out.idle && !anim {
+            break;
+        }
+    }
+    let _ = harness.headless.readback(cd_win).expect("cd readback");
+    for _ in 0..3 {
+        let _ = harness
+            .headless
+            .step_window(cd_win, 16.6)
+            .expect("settle cd post readback");
+    }
+
     let mut cd_seq = 0u64;
     suite.measure_us("mhm_countdown_tick_step_us", 3, 21, 600.0, || {
         cd_seq += 1;
-        let ms = ((59 - (cd_seq % 50)) * 1_000) as i64;
-        let label = format_countdown(ms);
+        let secs = 10 + (49 - (cd_seq % 50));
+        let label = format_countdown((secs * 1_000) as i64);
         {
-            let win = harness.headless.window_mut(harness.win).expect("window");
-            win.set_text_paint_only(cd_text, label.clone());
-            win.set_a11y_label(cd_box.id, label.clone());
-            win.set_a11y_value(cd_box.id, Some(label));
+            let (window, reactive) = harness
+                .headless
+                .window_and_reactive_mut(cd_win)
+                .expect("cd window");
+            let theme = cd_theme.get_untracked(reactive);
+            assert!(update_countdown_text(
+                window,
+                &theme,
+                &mut cd_handles,
+                &label,
+                &cd_lang,
+            ));
         }
-        let out = harness.pump_frame(16.6);
-        black_box(out.did_layout);
+        let out = harness
+            .headless
+            .step_window(cd_win, 16.6)
+            .expect("countdown tick frame");
+        assert!(!out.did_layout && out.did_paint);
+        black_box(out.did_paint);
     });
 
     let search_win = harness
@@ -989,6 +1105,9 @@ fn main() {
             awaiting_market: false,
             selected_empty: false,
             has_loaded_snapshot: true,
+            refresh_disabled: false,
+            refresh_paused: false,
+            countdown_text: None,
             hovered: None,
             stage_size: Some(LogicalSize::new(px(1200.0), px(700.0))),
             body_width: 1280.0,

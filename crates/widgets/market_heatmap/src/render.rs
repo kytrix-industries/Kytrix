@@ -34,17 +34,17 @@ use ui::{
     },
     kit::{
         context::UiContext,
-        icon::IconName,
+        icon::{Icon, IconName},
         surface::{EmptyState, Separator},
     },
-    math::{LogicalPoint, LogicalRect, LogicalSize, px},
+    math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextOverflow, TextWrap},
-    theme::{ControlSize, TextRole, Theme},
+    text::shaper::{TextOverflow, TextWrap},
+    theme::{ControlSize, IconSize, TextRole, Theme},
     tree::NodeId,
 };
-use widget::{header::PaneHeaderSlots, services::LanguageState};
+use widget::services::LanguageState;
 
 use crate::{
     config::{
@@ -72,7 +72,6 @@ const US_UNIVERSE_SELECT_W_PX: f32 = 124.0;
 const WIDE_SEARCH_W_PX: f32 = 136.0;
 const NARROW_SEARCH_W_PX: f32 = 96.0;
 const SELECT_POPUP_MIN_WIDTH_PX: f32 = 164.0;
-const COUNTDOWN_BOX_WIDTH_PX: f32 = 44.0;
 const OPTIONS_POPOVER_WIDTH_PX: f32 = 284.0;
 const POPOVER_SELECT_WIDTH_PX: f32 = 116.0;
 const POPOVER_SELECT_POPUP_MIN_WIDTH_PX: f32 = 152.0;
@@ -125,11 +124,6 @@ pub type UiActionQueue = Rc<RefCell<Vec<UiAction>>>;
 
 pub struct HeaderHandles {
     pub tab_bar: TabBarHandle,
-    pub countdown_box: NodeId,
-    pub countdown_node: NodeId,
-    pub refresh_btn: ButtonHandle,
-    pub countdown_visible: bool,
-    pub last_countdown_text: SmolStr,
     pub cached_locale: Locale,
 }
 
@@ -170,9 +164,11 @@ pub struct BodyHandles {
     pub us_layout_seg: SegmentedControlHandle,
     pub search_input: SearchInputHandle,
     pub options_btn: ButtonHandle,
+    pub refresh_btn: ButtonHandle,
     pub options_popover: Option<OptionsPopoverState>,
     pub context_menu: Option<MenuHandle>,
     pub stage: NodeId,
+    pub stage_inner: NodeId,
     pub treemap_pool: TreemapPool,
     pub empty_wrap: NodeId,
     pub empty_title_node: NodeId,
@@ -187,6 +183,9 @@ pub struct BodyHandles {
     pub last_venue_w: f32,
     pub last_search_w: f32,
     pub last_active_sector: Option<UsGroupId>,
+    pub up_icon: NodeId,
+    pub flat_icon: NodeId,
+    pub down_icon: NodeId,
     pub up_lbl: NodeId,
     pub flat_lbl: NodeId,
     pub down_lbl: NodeId,
@@ -212,8 +211,6 @@ pub struct BodyHandles {
 
 pub struct HeaderSyncState<'a> {
     pub active_tab: MarketHeatmapTab,
-    pub refresh_disabled: bool,
-    pub countdown_text: Option<&'a SmolStr>,
     pub actions: &'a UiActionQueue,
     pub dispatcher: &'a Dispatcher,
     pub lang: &'a LanguageState,
@@ -233,6 +230,9 @@ pub struct BodySyncState<'a> {
     pub awaiting_market: bool,
     pub selected_empty: bool,
     pub has_loaded_snapshot: bool,
+    pub refresh_disabled: bool,
+    pub refresh_paused: bool,
+    pub countdown_text: Option<&'a SmolStr>,
     pub hovered: Option<usize>,
     pub stage_size: Option<LogicalSize>,
     pub body_width: f32,
@@ -276,27 +276,55 @@ fn selected_indices_for(venues: &[VenueId], selected: &[VenueId]) -> Vec<usize> 
     out
 }
 
-fn countdown_box_layout(visible: bool) -> LayoutStyle {
+fn footer_slot_layout(visible: bool) -> LayoutStyle {
     if visible {
         LayoutStyle::default()
             .row()
-            .width(px(COUNTDOWN_BOX_WIDTH_PX))
-            .flex_shrink(0.0)
+            .height_percent(1.0)
             .align_center()
-            .justify_end()
-            .overflow_hidden()
+            .flex_shrink(0.0)
     } else {
         LayoutStyle::default().display_none()
     }
 }
 
+fn legend_wrap_layout(visible: bool, gap_x: LogicalPx) -> LayoutStyle {
+    if visible {
+        LayoutStyle::default()
+            .row()
+            .height_percent(1.0)
+            .align_center()
+            .gap(gap_x, px(0.0))
+            .flex_shrink(0.0)
+    } else {
+        LayoutStyle::default().display_none()
+    }
+}
+
+fn refresh_tooltip_text(
+    countdown: Option<&SmolStr>,
+    refresh_paused: bool,
+    lang: &LanguageState,
+) -> SmolStr {
+    if let Some(cd) = countdown.filter(|t| !t.is_empty()) {
+        t!(
+            lang.translate(),
+            "widget.market_heatmap.refresh_tooltip_countdown",
+            countdown = cd.as_str(),
+        )
+    } else if refresh_paused {
+        lang.text("widget.market_heatmap.refresh_tooltip_paused")
+    } else {
+        lang.text("widget.market_heatmap.refresh_tooltip")
+    }
+}
+
 pub fn mount_header(
     ctx: &mut UiContext<'_>,
-    header_slots: PaneHeaderSlots,
+    header_container: NodeId,
     state: &HeaderSyncState<'_>,
 ) -> HeaderHandles {
-    clear_children_and_layout_cache(ctx, header_slots.leading);
-    clear_children_and_layout_cache(ctx, header_slots.trailing);
+    clear_children_and_layout_cache(ctx, header_container);
 
     let tab_items: Vec<TabItem> = MarketHeatmapTab::ALL
         .iter()
@@ -307,63 +335,15 @@ pub fn mount_header(
     let tab_bar = TabBar::new(tab_items, state.active_tab.index())
         .size(ControlSize::Xs)
         .flush_bottom(true)
-        .mount_with(ctx, header_slots.leading, move |idx| {
+        .mount_with(ctx, header_container, move |idx| {
             q_tab
                 .borrow_mut()
                 .push(UiAction::SwitchTab(MarketHeatmapTab::from_index(idx)));
             d_tab.wake();
         });
 
-    let countdown_visible = state.countdown_text.is_some_and(|t| !t.is_empty());
-    let initial_countdown = state
-        .countdown_text
-        .cloned()
-        .unwrap_or_else(|| SmolStr::new_static(""));
-    let countdown_box = ctx.mount_box(
-        header_slots.trailing,
-        countdown_box_layout(countdown_visible),
-        VisualStyle::default(),
-    );
-    let mut countdown_ts = ctx
-        .theme
-        .text_style(TextRole::Numeric, ctx.theme.palette.text_muted);
-    countdown_ts.align = TextAlign::End;
-    countdown_ts.wrap = TextWrap::NoWrap;
-    countdown_ts.max_lines = Some(1);
-    let countdown_node = ctx.mount_text_styled(
-        countdown_box,
-        initial_countdown.clone(),
-        countdown_ts,
-        LayoutStyle::default().width_percent(1.0),
-    );
-    ctx.set_a11y(
-        countdown_box,
-        accesskit::Role::Status,
-        initial_countdown.clone(),
-        (!initial_countdown.is_empty()).then_some(initial_countdown.clone()),
-    );
-
-    let q_refresh = Rc::clone(state.actions);
-    let d_refresh = state.dispatcher.clone();
-    let refresh_btn = Button::icon(
-        IconName::Refresh,
-        state.lang.text("widget.market_heatmap.refresh_now"),
-    )
-    .tone(ButtonTone::Default)
-    .size(ControlSize::Xs)
-    .disabled(state.refresh_disabled)
-    .mount_with(ctx, header_slots.trailing, move || {
-        q_refresh.borrow_mut().push(UiAction::ManualRefresh);
-        d_refresh.wake();
-    });
-
     HeaderHandles {
         tab_bar,
-        countdown_box,
-        countdown_node,
-        refresh_btn,
-        countdown_visible,
-        last_countdown_text: initial_countdown,
         cached_locale: state.lang.current(),
     }
 }
@@ -376,49 +356,26 @@ pub fn sync_header(
     handles
         .tab_bar
         .set_active(ctx.window, state.active_tab.index(), &ctx.theme);
-    handles
-        .refresh_btn
-        .set_disabled(ctx.window, state.refresh_disabled, &ctx.theme);
-    sync_countdown(ctx.window, handles, state.countdown_text);
 }
 
 pub fn update_countdown_text(
     window: &mut Window,
-    handles: &mut HeaderHandles,
+    theme: &Theme,
+    handles: &mut BodyHandles,
     text: &SmolStr,
+    lang: &LanguageState,
 ) -> bool {
-    if !window.is_alive(handles.countdown_box) || !window.is_alive(handles.countdown_node) {
+    if !window.is_alive(handles.refresh_btn.root()) {
         return false;
     }
-    sync_countdown(window, handles, Some(text));
+    let next = (!text.is_empty()).then(|| text.clone());
+    handles
+        .refresh_btn
+        .set_inline_label(window, next.clone(), theme);
+    let tip = refresh_tooltip_text(next.as_ref(), false, lang);
+    window.set_tooltip(handles.refresh_btn.root(), Some(tip));
+    window.set_a11y_value(handles.refresh_btn.root(), next);
     true
-}
-
-fn sync_countdown(window: &mut Window, handles: &mut HeaderHandles, text: Option<&SmolStr>) {
-    let want_visible = text.is_some_and(|t| !t.is_empty());
-    if !want_visible {
-        if handles.countdown_visible {
-            handles.countdown_visible = false;
-            let _ = window.set_layout_style(handles.countdown_box, countdown_box_layout(false));
-            window.set_text_paint_only(handles.countdown_node, "");
-            window.set_a11y_label(handles.countdown_box, "");
-            window.set_a11y_value(handles.countdown_box, None);
-            handles.last_countdown_text = SmolStr::new_static("");
-        }
-        return;
-    }
-
-    let next = text.expect("non-empty countdown");
-    if !handles.countdown_visible {
-        handles.countdown_visible = true;
-        let _ = window.set_layout_style(handles.countdown_box, countdown_box_layout(true));
-    }
-    if &handles.last_countdown_text != next {
-        handles.last_countdown_text = next.clone();
-        window.set_text_paint_only(handles.countdown_node, next.clone());
-        window.set_a11y_label(handles.countdown_box, next.clone());
-        window.set_a11y_value(handles.countdown_box, Some(next.clone()));
-    }
 }
 
 fn mount_empty_state_content(
@@ -826,12 +783,40 @@ pub fn mount_body(
     ctx.window
         .set_a11y_expanded(options_btn.root(), Some(false));
 
+    let q_refresh = Rc::clone(actions);
+    let d_refresh = dispatcher.clone();
+    let refresh_btn = Button::icon(
+        IconName::Refresh,
+        lang.text("widget.market_heatmap.refresh_now"),
+    )
+    .inline_label(None)
+    .tone(ButtonTone::Default)
+    .size(ControlSize::Xs)
+    .tabular(true)
+    .tooltip(lang.text("widget.market_heatmap.refresh_tooltip"))
+    .disabled(true)
+    .mount_with(ctx, toolbar_right, move || {
+        q_refresh.borrow_mut().push(UiAction::ManualRefresh);
+        d_refresh.wake();
+    });
+
     let stage = ctx.mount_box(
         body_root,
         LayoutStyle::default()
             .column()
             .width_percent(1.0)
             .flex_grow(1.0)
+            .min_size(px(0.0), px(0.0))
+            .padding(LogicalEdges::all(px(1.0)))
+            .overflow_hidden(),
+        VisualStyle::default(),
+    );
+
+    let stage_inner = ctx.mount_box(
+        stage,
+        LayoutStyle::default()
+            .column()
+            .fill()
             .min_size(px(0.0), px(0.0))
             .relative()
             .overflow_hidden(),
@@ -840,7 +825,7 @@ pub fn mount_body(
 
     let q_stage = Rc::clone(actions);
     let d_stage = dispatcher.clone();
-    ctx.window.on_layout_change(stage, move |geom, _| {
+    ctx.window.on_layout_change(stage_inner, move |geom, _| {
         q_stage
             .borrow_mut()
             .push(UiAction::StageGeometryChanged(geom.world_rect));
@@ -889,7 +874,7 @@ pub fn mount_body(
 
     let mut treemap_pool = TreemapPool::mount(
         ctx,
-        stage,
+        stage_inner,
         TreemapCallbacks {
             on_hover: Some(on_hover),
             on_click: Some(on_click),
@@ -922,7 +907,7 @@ pub fn mount_body(
     let h_move = Rc::clone(&hovered_tile_cell);
     let p_move = Rc::clone(&last_pointer_pos_cell);
     ctx.window
-        .on_event(stage, EventPhase::Capture, move |ev, _| {
+        .on_event(stage_inner, EventPhase::Capture, move |ev, _| {
             if let RoutedEvent::PointerMove { position, .. } = ev.event
                 && h_move.get().is_some()
             {
@@ -940,7 +925,7 @@ pub fn mount_body(
         });
 
     let empty_wrap = ctx.mount_box(
-        stage,
+        stage_inner,
         LayoutStyle::default().display_none(),
         VisualStyle::default(),
     );
@@ -951,22 +936,80 @@ pub fn mount_body(
     );
 
     let (_footer_root, footer_left, footer_right) = PaneFooter::new().mount(ctx, body_root);
-
-    let up_lbl = ctx.mount_text_styled(
+    ctx.set_layout_style(
         footer_left,
-        SmolStr::new_static("↑ 0"),
+        LayoutStyle::default()
+            .row()
+            .height_percent(1.0)
+            .flex_grow(1.0)
+            .min_width(px(0.0))
+            .align_center()
+            .gap(sp.sm, px(0.0))
+            .overflow_hidden(),
+    );
+    ctx.set_layout_style(
+        footer_right,
+        LayoutStyle::default()
+            .row()
+            .height_percent(1.0)
+            .align_center()
+            .gap(sp.sm, px(0.0))
+            .flex_shrink(0.0),
+    );
+
+    let breadth_group_layout = LayoutStyle::default()
+        .row()
+        .height_percent(1.0)
+        .align_center()
+        .gap(sp.xxs, px(0.0))
+        .flex_shrink(0.0);
+
+    let up_group = ctx.mount_box(
+        footer_left,
+        breadth_group_layout.clone(),
+        VisualStyle::default(),
+    );
+    let up_icon = Icon::new(IconName::ArrowUp)
+        .icon_size(IconSize::Xs)
+        .color(p.market_up)
+        .mount(ctx, up_group);
+    ctx.window.set_pointer_transparent(up_icon, true);
+    ctx.set_a11y_hidden(up_icon, true);
+    let up_lbl = ctx.mount_text_styled(
+        up_group,
+        SmolStr::new_static("0"),
         footer_meta_style(&ctx.theme, p.market_up),
         LayoutStyle::default().flex_shrink(0.0),
     );
-    let flat_lbl = ctx.mount_text_styled(
+
+    let flat_group = ctx.mount_box(
         footer_left,
-        SmolStr::new_static("— 0"),
+        breadth_group_layout.clone(),
+        VisualStyle::default(),
+    );
+    let flat_icon = Icon::new(IconName::Minus)
+        .icon_size(IconSize::Xs)
+        .color(p.text_muted)
+        .mount(ctx, flat_group);
+    ctx.window.set_pointer_transparent(flat_icon, true);
+    ctx.set_a11y_hidden(flat_icon, true);
+    let flat_lbl = ctx.mount_text_styled(
+        flat_group,
+        SmolStr::new_static("0"),
         footer_meta_style(&ctx.theme, p.text_muted),
         LayoutStyle::default().flex_shrink(0.0),
     );
+
+    let down_group = ctx.mount_box(footer_left, breadth_group_layout, VisualStyle::default());
+    let down_icon = Icon::new(IconName::ArrowDown)
+        .icon_size(IconSize::Xs)
+        .color(p.market_down)
+        .mount(ctx, down_group);
+    ctx.window.set_pointer_transparent(down_icon, true);
+    ctx.set_a11y_hidden(down_icon, true);
     let down_lbl = ctx.mount_text_styled(
-        footer_left,
-        SmolStr::new_static("↓ 0"),
+        down_group,
+        SmolStr::new_static("0"),
         footer_meta_style(&ctx.theme, p.market_down),
         LayoutStyle::default().flex_shrink(0.0),
     );
@@ -976,6 +1019,7 @@ pub fn mount_body(
         LayoutStyle::default()
             .row()
             .width(px(RATIO_BAR_WIDTH_PX))
+            .height_percent(1.0)
             .align_center()
             .flex_shrink(0.0),
         VisualStyle::default(),
@@ -984,11 +1028,7 @@ pub fn mount_body(
 
     let legend_wrap = ctx.mount_box(
         footer_right,
-        LayoutStyle::default()
-            .row()
-            .align_center()
-            .gap(sp.xs, px(0.0))
-            .flex_shrink(0.0),
+        legend_wrap_layout(true, sp.xs),
         VisualStyle::default(),
     );
     let legend_min_lbl = ctx.mount_text_styled(
@@ -1026,8 +1066,11 @@ pub fn mount_body(
         LayoutStyle::default().flex_shrink(0.0),
     );
 
-    let session_badge_slot =
-        ctx.mount_box(footer_right, slot_row_layout(false), VisualStyle::default());
+    let session_badge_slot = ctx.mount_box(
+        footer_right,
+        footer_slot_layout(false),
+        VisualStyle::default(),
+    );
     let session_badge = Badge::new("")
         .tone(BadgeTone::Neutral)
         .tabular(true)
@@ -1056,9 +1099,11 @@ pub fn mount_body(
         us_layout_seg,
         search_input,
         options_btn,
+        refresh_btn,
         options_popover: None,
         context_menu: None,
         stage,
+        stage_inner,
         treemap_pool,
         empty_wrap,
         empty_title_node,
@@ -1073,6 +1118,9 @@ pub fn mount_body(
         last_venue_w: WIDE_VENUE_SELECT_W_PX,
         last_search_w: WIDE_SEARCH_W_PX,
         last_active_sector: None,
+        up_icon,
+        flat_icon,
+        down_icon,
         up_lbl,
         flat_lbl,
         down_lbl,
@@ -1083,9 +1131,9 @@ pub fn mount_body(
         legend_swatches,
         session_badge_slot,
         session_badge,
-        last_up_txt: SmolStr::new_static("↑ 0"),
-        last_flat_txt: SmolStr::new_static("— 0"),
-        last_down_txt: SmolStr::new_static("↓ 0"),
+        last_up_txt: SmolStr::new_static("0"),
+        last_flat_txt: SmolStr::new_static("0"),
+        last_down_txt: SmolStr::new_static("0"),
         last_legend_min: SmolStr::new_static("-10%"),
         last_legend_max: SmolStr::new_static("+10%"),
         last_legend_scale: Some(TreemapColorScale::MarketDelta),
@@ -1714,6 +1762,13 @@ pub fn refresh_body_theme_or_locale(
     handles.us_layout_seg.sync_theme(ctx.window, theme);
     handles.us_back_btn.sync_theme(ctx.window, theme);
     handles.options_btn.sync_theme(ctx.window, theme);
+    let refresh_a11y = state.lang.text("widget.market_heatmap.refresh_now");
+    ctx.window
+        .set_a11y_label(handles.refresh_btn.root(), refresh_a11y);
+    handles.refresh_btn.sync_theme(ctx.window, theme);
+    let refresh_tip = refresh_tooltip_text(state.countdown_text, state.refresh_paused, state.lang);
+    ctx.window
+        .set_tooltip(handles.refresh_btn.root(), Some(refresh_tip));
 
     let search_ph = state.lang.text("widget.market_heatmap.search_placeholder");
     handles
@@ -1769,35 +1824,48 @@ pub fn refresh_body_theme_or_locale(
         );
     }
 
-    ctx.window.set_text_content_paint_only(
+    Icon::new(IconName::ArrowUp)
+        .icon_size(IconSize::Xs)
+        .color(p.market_up)
+        .update_node(ctx.window, handles.up_icon, p.market_up);
+    Icon::new(IconName::Minus)
+        .icon_size(IconSize::Xs)
+        .color(p.text_muted)
+        .update_node(ctx.window, handles.flat_icon, p.text_muted);
+    Icon::new(IconName::ArrowDown)
+        .icon_size(IconSize::Xs)
+        .color(p.market_down)
+        .update_node(ctx.window, handles.down_icon, p.market_down);
+
+    ctx.window.set_text_content(
         handles.up_lbl,
         ui::text::shaper::TextContent::styled(
             handles.last_up_txt.clone(),
             footer_meta_style(theme, p.market_up),
         ),
     );
-    ctx.window.set_text_content_paint_only(
+    ctx.window.set_text_content(
         handles.flat_lbl,
         ui::text::shaper::TextContent::styled(
             handles.last_flat_txt.clone(),
             footer_meta_style(theme, p.text_muted),
         ),
     );
-    ctx.window.set_text_content_paint_only(
+    ctx.window.set_text_content(
         handles.down_lbl,
         ui::text::shaper::TextContent::styled(
             handles.last_down_txt.clone(),
             footer_meta_style(theme, p.market_down),
         ),
     );
-    ctx.window.set_text_content_paint_only(
+    ctx.window.set_text_content(
         handles.legend_min_lbl,
         ui::text::shaper::TextContent::styled(
             handles.last_legend_min.clone(),
             footer_compact_num_style(theme, p.text_muted),
         ),
     );
-    ctx.window.set_text_content_paint_only(
+    ctx.window.set_text_content(
         handles.legend_max_lbl,
         ui::text::shaper::TextContent::styled(
             handles.last_legend_max.clone(),
@@ -1992,6 +2060,19 @@ pub fn sync_body(ctx: &mut UiContext<'_>, handles: &mut BodyHandles, state: &Bod
     handles
         .options_btn
         .set_active(ctx.window, opt_active, &ctx.theme);
+
+    handles
+        .refresh_btn
+        .set_disabled(ctx.window, state.refresh_disabled, &ctx.theme);
+    let refresh_cd = state.countdown_text.filter(|t| !t.is_empty()).cloned();
+    handles
+        .refresh_btn
+        .set_inline_label(ctx.window, refresh_cd.clone(), &ctx.theme);
+    let refresh_tip = refresh_tooltip_text(refresh_cd.as_ref(), state.refresh_paused, state.lang);
+    ctx.window
+        .set_tooltip(handles.refresh_btn.root(), Some(refresh_tip));
+    ctx.window
+        .set_a11y_value(handles.refresh_btn.root(), refresh_cd);
     if let Some(pop) = handles.options_popover.as_mut() {
         let (ex_stable, ex_majors) = match tab {
             MarketHeatmapTab::Spot => (
@@ -2137,22 +2218,19 @@ pub fn sync_body(ctx: &mut UiContext<'_>, handles: &mut BodyHandles, state: &Bod
 
 fn sync_footer(ctx: &mut UiContext<'_>, handles: &mut BodyHandles, state: &BodySyncState<'_>) {
     let breadth = state.scene.breadth;
-    let up_txt = format_smolstr!("↑ {}", breadth.up);
+    let up_txt = format_smolstr!("{}", breadth.up);
     if handles.last_up_txt != up_txt {
-        ctx.window
-            .set_text_paint_only(handles.up_lbl, up_txt.clone());
+        ctx.set_text(handles.up_lbl, up_txt.clone());
         handles.last_up_txt = up_txt;
     }
-    let flat_txt = format_smolstr!("— {}", breadth.flat);
+    let flat_txt = format_smolstr!("{}", breadth.flat);
     if handles.last_flat_txt != flat_txt {
-        ctx.window
-            .set_text_paint_only(handles.flat_lbl, flat_txt.clone());
+        ctx.set_text(handles.flat_lbl, flat_txt.clone());
         handles.last_flat_txt = flat_txt;
     }
-    let down_txt = format_smolstr!("↓ {}", breadth.down);
+    let down_txt = format_smolstr!("{}", breadth.down);
     if handles.last_down_txt != down_txt {
-        ctx.window
-            .set_text_paint_only(handles.down_lbl, down_txt.clone());
+        ctx.set_text(handles.down_lbl, down_txt.clone());
         handles.last_down_txt = down_txt;
     }
     handles.ratio_bar.set_ratio(ctx.window, breadth.up_ratio());
@@ -2160,16 +2238,10 @@ fn sync_footer(ctx: &mut UiContext<'_>, handles: &mut BodyHandles, state: &BodyS
     let want_legend = state.body_width <= 1.0 || state.body_width >= LEGEND_HIDE_BREAKPOINT_PX;
     if handles.last_legend_visible != want_legend {
         handles.last_legend_visible = want_legend;
-        let lay = if want_legend {
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .gap(ctx.theme.spacing.xs, px(0.0))
-                .flex_shrink(0.0)
-        } else {
-            LayoutStyle::default().display_none()
-        };
-        let _ = ctx.window.set_layout_style(handles.legend_wrap, lay);
+        let _ = ctx.window.set_layout_style(
+            handles.legend_wrap,
+            legend_wrap_layout(want_legend, ctx.theme.spacing.xs),
+        );
     }
 
     if handles.last_legend_scale != Some(state.scene.color_scale) {
@@ -2182,13 +2254,11 @@ fn sync_footer(ctx: &mut UiContext<'_>, handles: &mut BodyHandles, state: &BodyS
         }
     }
     if handles.last_legend_min != state.scene.legend_min_label {
-        ctx.window
-            .set_text_paint_only(handles.legend_min_lbl, state.scene.legend_min_label.clone());
+        ctx.set_text(handles.legend_min_lbl, state.scene.legend_min_label.clone());
         handles.last_legend_min = state.scene.legend_min_label.clone();
     }
     if handles.last_legend_max != state.scene.legend_max_label {
-        ctx.window
-            .set_text_paint_only(handles.legend_max_lbl, state.scene.legend_max_label.clone());
+        ctx.set_text(handles.legend_max_lbl, state.scene.legend_max_label.clone());
         handles.last_legend_max = state.scene.legend_max_label.clone();
     }
 
@@ -2197,7 +2267,7 @@ fn sync_footer(ctx: &mut UiContext<'_>, handles: &mut BodyHandles, state: &BodyS
         handles.last_session_visible = want_session;
         let _ = ctx
             .window
-            .set_layout_style(handles.session_badge_slot, slot_row_layout(want_session));
+            .set_layout_style(handles.session_badge_slot, footer_slot_layout(want_session));
     }
     if want_session
         && (handles.last_session_kind != Some(state.us_session)

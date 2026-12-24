@@ -2081,6 +2081,9 @@ widget:
     options: 热力图选项
     refresh_interval: 刷新频率
     refresh_now: 立即刷新市场热力图
+    refresh_tooltip: 点击立即刷新
+    refresh_tooltip_countdown: "点击立即刷新\n自动刷新倒计时：%{countdown}"
+    refresh_tooltip_paused: "点击立即刷新\n休市期间已暂停自动刷新"
     scale_balanced: 均衡
     scale_equal: 等面积
     scale_linear: 线性

@@ -49,8 +49,8 @@ enum ValueTone {
     Secondary,
     Up,
     Down,
-    Info,
-    Warning,
+    FundingPos,
+    FundingNeg,
 }
 
 impl ValueTone {
@@ -61,8 +61,8 @@ impl ValueTone {
             Self::Secondary => p.text_secondary,
             Self::Up => p.market_up,
             Self::Down => p.market_down,
-            Self::Info => p.info,
-            Self::Warning => p.warning,
+            Self::FundingPos => p.chart_series[0],
+            Self::FundingNeg => p.chart_series[3],
         }
     }
 }
@@ -77,8 +77,8 @@ fn delta_tone(delta: Option<f64>) -> ValueTone {
 
 fn funding_tone(apr: Option<f64>) -> ValueTone {
     match apr {
-        Some(v) if v.is_finite() && v > 1e-4 => ValueTone::Warning,
-        Some(v) if v.is_finite() && v < -1e-4 => ValueTone::Info,
+        Some(v) if v.is_finite() && v > 1e-4 => ValueTone::FundingPos,
+        Some(v) if v.is_finite() && v < -1e-4 => ValueTone::FundingNeg,
         _ => ValueTone::Secondary,
     }
 }

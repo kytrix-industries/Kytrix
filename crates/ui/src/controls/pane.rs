@@ -154,7 +154,7 @@ impl PaneFooter {
                 .min_width(px(0.0))
                 .overflow_hidden(),
         );
-        let right = ctx.mount_box_plain(row, row_c(sp.xs.0).flex_shrink(0.0));
+        let right = ctx.mount_box_plain(row, row_c(sp.xs.0).height_percent(1.0).flex_shrink(0.0));
         (root, left, right)
     }
 }

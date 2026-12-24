@@ -22,7 +22,7 @@ use ui::{
 use widget::{
     contract::{Widget, WidgetContext, WidgetInit},
     descriptor::{InstrumentCapabilitySpec, InstrumentRole, WidgetCategory, WidgetDescriptor},
-    header::{PaneHeaderSlots, mount_split_header},
+    header::mount_leading_header,
     identity::WidgetId,
     persistence::WidgetConfig,
     services::VenueHostRequest,
@@ -62,7 +62,6 @@ const GEOMETRY_EPSILON_PX: f32 = 0.5;
 pub struct MarketHeatmapWidget {
     body_slot: NodeId,
     header_slot: NodeId,
-    header_slots: PaneHeaderSlots,
     config: MarketHeatmapConfig,
     catalog: Option<Arc<dyn CatalogReader>>,
     market: Option<Arc<dyn MarketDataSource>>,
@@ -278,7 +277,7 @@ impl MarketHeatmapWidget {
                     Ok(scene) => scene,
                     Err(err) => {
                         self.last_error = Some(err);
-                        self.header_dirty = true;
+                        self.body_dirty = true;
                         self.sync_surface_status(ctx);
                         return false;
                     }
@@ -310,7 +309,7 @@ impl MarketHeatmapWidget {
                     Ok(scene) => scene,
                     Err(err) => {
                         self.last_error = Some(err);
-                        self.header_dirty = true;
+                        self.body_dirty = true;
                         self.sync_surface_status(ctx);
                         return false;
                     }
@@ -671,7 +670,7 @@ impl MarketHeatmapWidget {
                     self.is_loading = true;
                     self.last_error = None;
                     self.countdown_text = None;
-                    self.header_dirty = true;
+                    self.body_dirty = true;
                     self.sync_surface_status(ctx);
                 }
                 MarketHeatmapEvent::SpotData {
@@ -754,14 +753,16 @@ impl MarketHeatmapWidget {
                     let next_label = format_countdown(remaining_ms);
                     if self.countdown_text.as_ref() != Some(&next_label) {
                         self.countdown_text = Some(next_label.clone());
-                        if !self.header_dirty
+                        if !self.body_dirty
                             && !update_countdown_text(
                                 ctx.ui.window,
-                                &mut self.header_handles,
+                                &ctx.ui.theme,
+                                &mut self.body_handles,
                                 &next_label,
+                                &ctx.host.language,
                             )
                         {
-                            self.header_dirty = true;
+                            self.body_dirty = true;
                         }
                     }
                 }
@@ -776,7 +777,7 @@ impl MarketHeatmapWidget {
                     self.is_loading = false;
                     self.countdown_text = None;
                     self.last_error = Some(error);
-                    self.header_dirty = true;
+                    self.body_dirty = true;
                     self.sync_surface_status(ctx);
                 }
             }
@@ -905,7 +906,7 @@ impl MarketHeatmapWidget {
         if queued {
             self.is_loading = true;
             self.countdown_text = None;
-            self.header_dirty = true;
+            self.body_dirty = true;
             self.sync_surface_status(ctx);
         } else {
             self.start_active_poll(ctx, false);
@@ -981,13 +982,19 @@ impl MarketHeatmapWidget {
         }
     }
 
-    fn flush_header(&mut self, ctx: &mut WidgetContext<'_>) {
+    fn refresh_flags(&self) -> (bool, bool) {
         let refresh_disabled =
             self.awaiting_market || self.is_selected_empty_for_active_tab() || self.is_loading;
+        let refresh_paused = !refresh_disabled
+            && self.last_error.is_none()
+            && self.config.active_tab == MarketHeatmapTab::UsStocks
+            && self.us_session == MarketSessionKind::Closed;
+        (refresh_disabled, refresh_paused)
+    }
+
+    fn flush_header(&mut self, ctx: &mut WidgetContext<'_>) {
         let state = HeaderSyncState {
             active_tab: self.config.active_tab,
-            refresh_disabled,
-            countdown_text: self.countdown_text.as_ref(),
             actions: &self.actions,
             dispatcher: &ctx.host.dispatcher,
             lang: &ctx.host.language,
@@ -999,6 +1006,7 @@ impl MarketHeatmapWidget {
     fn flush_body(&mut self, ctx: &mut WidgetContext<'_>) {
         let eff_spot = self.effective_spot_venues();
         let eff_perp = self.effective_perp_venues();
+        let (refresh_disabled, refresh_paused) = self.refresh_flags();
         let state = BodySyncState {
             config: &self.config,
             spot_venues: &self.spot_venues,
@@ -1013,6 +1021,9 @@ impl MarketHeatmapWidget {
             awaiting_market: self.awaiting_market,
             selected_empty: self.is_selected_empty_for_active_tab(),
             has_loaded_snapshot: self.has_loaded_snapshot,
+            refresh_disabled,
+            refresh_paused,
+            countdown_text: self.countdown_text.as_ref(),
             hovered: self.hovered,
             stage_size: self.last_stage_rect.map(|r| r.size),
             body_width: self.last_body_width.unwrap_or(0.0),
@@ -1110,16 +1121,14 @@ impl Widget for MarketHeatmapWidget {
         let (us_session, _) = eval_us_session(calendar.as_ref());
         let actions: UiActionQueue = Rc::new(RefCell::new(Vec::new()));
 
-        let header_slots = mount_split_header(&mut ctx.ui, init.header_slot);
+        let header_container = mount_leading_header(&mut ctx.ui, init.header_slot);
         let init_header_state = HeaderSyncState {
             active_tab: config.active_tab,
-            refresh_disabled: true,
-            countdown_text: countdown_text.as_ref(),
             actions: &actions,
             dispatcher: &ctx.host.dispatcher,
             lang: &ctx.host.language,
         };
-        let header_handles = mount_header(&mut ctx.ui, header_slots, &init_header_state);
+        let header_handles = mount_header(&mut ctx.ui, header_container, &init_header_state);
         let body_handles = mount_body(
             &mut ctx.ui,
             init.body_slot,
@@ -1135,7 +1144,7 @@ impl Widget for MarketHeatmapWidget {
         let last_stage_rect = ctx
             .ui
             .window
-            .node_geometry(body_handles.stage)
+            .node_geometry(body_handles.stage_inner)
             .map(|g| g.world_rect)
             .filter(|r| r.is_finite() && r.size.width.0 > 1.0 && r.size.height.0 > 1.0);
         let last_body_width = ctx
@@ -1148,7 +1157,6 @@ impl Widget for MarketHeatmapWidget {
         let mut widget = Self {
             body_slot: init.body_slot,
             header_slot: init.header_slot,
-            header_slots,
             config,
             catalog,
             market,
@@ -1467,7 +1475,7 @@ impl Widget for MarketHeatmapWidget {
             }
         }
 
-        if let Some(geom) = ctx.ui.window.node_geometry(self.body_handles.stage)
+        if let Some(geom) = ctx.ui.window.node_geometry(self.body_handles.stage_inner)
             && self.apply_stage_geometry(geom.world_rect, ctx)
         {
             hover_dirty = false;
@@ -1530,21 +1538,19 @@ impl Widget for MarketHeatmapWidget {
         self.sync_surface_status(ctx);
         ctx.surface
             .refresh_presentation(&mut ctx.ui, &ctx.host.language);
-        let refresh_disabled =
-            self.awaiting_market || self.is_selected_empty_for_active_tab() || self.is_loading;
+        let header_container = mount_leading_header(&mut ctx.ui, self.header_slot);
         let header_state = HeaderSyncState {
             active_tab: self.config.active_tab,
-            refresh_disabled,
-            countdown_text: self.countdown_text.as_ref(),
             actions: &self.actions,
             dispatcher: &ctx.host.dispatcher,
             lang: &ctx.host.language,
         };
-        self.header_handles = mount_header(&mut ctx.ui, self.header_slots, &header_state);
+        self.header_handles = mount_header(&mut ctx.ui, header_container, &header_state);
         self.header_dirty = false;
 
         let eff_spot = self.effective_spot_venues();
         let eff_perp = self.effective_perp_venues();
+        let (refresh_disabled, refresh_paused) = self.refresh_flags();
         let body_state = BodySyncState {
             config: &self.config,
             spot_venues: &self.spot_venues,
@@ -1559,6 +1565,9 @@ impl Widget for MarketHeatmapWidget {
             awaiting_market: self.awaiting_market,
             selected_empty: self.is_selected_empty_for_active_tab(),
             has_loaded_snapshot: self.has_loaded_snapshot,
+            refresh_disabled,
+            refresh_paused,
+            countdown_text: self.countdown_text.as_ref(),
             hovered: self.hovered,
             stage_size: self.last_stage_rect.map(|r| r.size),
             body_width: self.last_body_width.unwrap_or(0.0),

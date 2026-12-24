@@ -582,6 +582,8 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         "widget.market_heatmap.area_scale",
         "widget.market_heatmap.tile_limit",
         "widget.market_heatmap.refresh_interval",
+        "widget.market_heatmap.refresh_tooltip",
+        "widget.market_heatmap.refresh_tooltip_paused",
         "widget.market_heatmap.universe.sp500",
         "widget.market_heatmap.universe.nasdaq100",
         "widget.market_heatmap.universe.top_etfs",
@@ -840,6 +842,50 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
             .try_text(Locale::En, "widget.liquidations.audio_tooltip")
             .as_deref(),
         Some("Large liquidation sound alerts")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::En, "widget.market_heatmap.refresh_tooltip")
+            .as_deref(),
+        Some("Click to refresh now")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::ZhCn, "widget.market_heatmap.refresh_tooltip")
+            .as_deref(),
+        Some("点击立即刷新")
+    );
+    assert_eq!(
+        catalog
+            .try_format(
+                Locale::En,
+                "widget.market_heatmap.refresh_tooltip_countdown",
+                &[("countdown", &"59s")],
+            )
+            .as_deref(),
+        Some("Click to refresh now\nAuto-refresh in: 59s")
+    );
+    assert_eq!(
+        catalog
+            .try_format(
+                Locale::ZhCn,
+                "widget.market_heatmap.refresh_tooltip_countdown",
+                &[("countdown", &"59s")],
+            )
+            .as_deref(),
+        Some("点击立即刷新\n自动刷新倒计时：59s")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::En, "widget.market_heatmap.refresh_tooltip_paused")
+            .as_deref(),
+        Some("Click to refresh now\nAuto-refresh paused while market is closed")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::ZhCn, "widget.market_heatmap.refresh_tooltip_paused")
+            .as_deref(),
+        Some("点击立即刷新\n休市期间已暂停自动刷新")
     );
     assert_eq!(
         catalog

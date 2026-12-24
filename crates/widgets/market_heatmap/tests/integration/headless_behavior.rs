@@ -12,12 +12,12 @@ use ui::{
     app::Window,
     event::{InputKind, KeyCode, KeyState, Modifiers},
     headless::{HeadlessApp, HeadlessBackend},
-    kit::{context::UiContext, surface::CanvasRoot},
+    kit::{context::UiContext, icon::IconName, surface::CanvasRoot},
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     runtime::types::Dispatcher,
     style::LayoutStyle,
     text::shaper::TextShaper,
-    theme::{MarketColorScheme, ThemeConfig, ThemeSignal},
+    theme::{MarketColorScheme, Theme, ThemeConfig, ThemeSignal},
 };
 use widget::{
     contract::Widget as _,
@@ -34,8 +34,8 @@ use widget_market_heatmap::{
         MarketHeatmapTab, PerpColorMetric, PerpSizeMetric, PerpsTabConfig, RefreshCadence,
         SpotTabConfig, TileLimit, UsStocksTabConfig,
     },
-    model::{EquityBuildOptions, HeatmapTiming, build_equity_scene},
-    render::{BodySyncState, mount_body, sync_body},
+    model::{EquityBuildOptions, HeatmapTiming, build_equity_scene, format_countdown},
+    render::{BodySyncState, mount_body, sync_body, update_countdown_text},
     us_universe::UsUniverseKind,
     widget::MarketHeatmapWidget,
 };
@@ -452,7 +452,23 @@ fn us_stocks_closed_market_freeze_and_manual_refresh() {
     });
     assert_eq!(rig.equity_fetches(), 1);
     assert_contains_text(harness.window(), "Closed");
-    assert!(find_node_by_a11y(harness.window(), accesskit::Role::Status, "").is_none());
+    let refresh_btn = find_node_by_a11y(
+        harness.window(),
+        accesskit::Role::Button,
+        "Refresh market heatmap",
+    )
+    .expect("refresh button");
+    assert_eq!(refresh_btn.a11y_value, None);
+    assert!(
+        (refresh_btn.width - refresh_btn.height).abs() <= 0.5,
+        "closed-market refresh button must collapse to icon-only square: {}x{}",
+        refresh_btn.width,
+        refresh_btn.height
+    );
+    assert_eq!(
+        harness.window().tooltip(refresh_btn.id),
+        Some("Click to refresh now\nAuto-refresh paused while market is closed")
+    );
 
     for _ in 0..15 {
         std::thread::sleep(Duration::from_millis(20));
@@ -1352,6 +1368,9 @@ fn us_stocks_sp500_rvol_sector_mode_all_fitted_tiles_have_unclipped_titles() {
                 awaiting_market: false,
                 selected_empty: false,
                 has_loaded_snapshot: true,
+                refresh_disabled: false,
+                refresh_paused: false,
+                countdown_text: None,
                 hovered: None,
                 stage_size: Some(LogicalSize::new(px(stage_w), px(stage_h))),
                 body_width: stage_w,
@@ -1500,4 +1519,848 @@ fn us_universe_select_fixed_width_and_popup_min_width_zh_cn() {
     harness.pump_frames(2, 16.6);
     harness.key_tap(KeyCode::Escape, Modifiers::empty());
     harness.pump_frames(2, 16.6);
+}
+
+fn assert_footer_geometry(
+    window: &Window,
+    expected_min: &str,
+    expected_max: &str,
+    expect_badge: Option<&str>,
+    shaper: &mut TextShaper,
+) {
+    assert_no_visible_text_overlap(window);
+
+    let treemap_root = find_node_by_a11y(window, accesskit::Role::Group, "treemap")
+        .expect("treemap group")
+        .id;
+    let stage_inner = window.parent(treemap_root).expect("stage_inner");
+    let stage = window.parent(stage_inner).expect("stage");
+    let body_root = window.parent(stage).expect("body_root");
+    let body_children = window.children(body_root);
+    assert_eq!(body_children.len(), 3);
+    let footer_root = body_children[2];
+    let footer_root_children = window.children(footer_root);
+    let footer_row = *footer_root_children.last().expect("footer_row");
+
+    let row_rect = window
+        .node_geometry(footer_row)
+        .expect("footer_row geom")
+        .world_rect;
+    assert!(
+        (row_rect.size.height.0 - 32.0).abs() <= 0.5,
+        "footer_row height must be 32px, got {}",
+        row_rect.size.height.0
+    );
+    let row_cy = row_rect.origin.y.0 + row_rect.size.height.0 * 0.5;
+
+    let row_children = window.children(footer_row);
+    assert_eq!(row_children.len(), 2);
+    let footer_left = row_children[0];
+    let footer_right = row_children[1];
+
+    for (name, side_id) in [("footer_left", footer_left), ("footer_right", footer_right)] {
+        let r = window
+            .node_geometry(side_id)
+            .expect("footer side geom")
+            .world_rect;
+        assert!(
+            (r.size.height.0 - 32.0).abs() <= 0.5,
+            "{name} height must be 32px, got {}",
+            r.size.height.0
+        );
+        let cy = r.origin.y.0 + r.size.height.0 * 0.5;
+        assert!(
+            (cy - row_cy).abs() <= 0.5,
+            "{name} center_y {cy} must match row center_y {row_cy}"
+        );
+    }
+
+    let right_children = window.children(footer_right);
+    assert_eq!(right_children.len(), 2);
+    let legend_wrap = right_children[0];
+    let legend_children = window.children(legend_wrap);
+    assert_eq!(legend_children.len(), 3);
+    let min_id = legend_children[0];
+    let legend_bar = legend_children[1];
+    let max_id = legend_children[2];
+    assert_eq!(
+        window
+            .text_content(min_id)
+            .expect("legend_min text")
+            .text
+            .as_str(),
+        expected_min
+    );
+    assert_eq!(
+        window
+            .text_content(max_id)
+            .expect("legend_max text")
+            .text
+            .as_str(),
+        expected_max
+    );
+
+    for (label_name, node_id) in [("legend_min", min_id), ("legend_max", max_id)] {
+        let content = window.text_content(node_id).expect("legend text content");
+        let style = content.style_override.as_ref().expect("legend text style");
+        let shaped = shaper.shape(&content.text, &[], style, None);
+        let rect = window
+            .node_geometry(node_id)
+            .expect("legend label geom")
+            .world_rect;
+        assert!(
+            rect.size.width.0 + 0.5 >= shaped.width,
+            "{label_name} `{}` width {} < shaped width {}",
+            content.text,
+            rect.size.width.0,
+            shaped.width
+        );
+    }
+
+    let min_r = window.node_geometry(min_id).expect("min r").world_rect;
+    let bar_r = window.node_geometry(legend_bar).expect("bar r").world_rect;
+    let max_r = window.node_geometry(max_id).expect("max r").world_rect;
+    assert!(
+        min_r.origin.x.0 + min_r.size.width.0 <= bar_r.origin.x.0 - 3.5,
+        "legend_min {min_r:?} overlaps or crowds swatches {bar_r:?}"
+    );
+    assert!(
+        bar_r.origin.x.0 + bar_r.size.width.0 <= max_r.origin.x.0 - 3.5,
+        "swatches {bar_r:?} overlap or crowd legend_max {max_r:?}"
+    );
+    for (name, r) in [
+        ("legend_min", min_r),
+        ("legend_bar", bar_r),
+        ("legend_max", max_r),
+    ] {
+        let cy = r.origin.y.0 + r.size.height.0 * 0.5;
+        assert!(
+            (cy - row_cy).abs() <= 1.5,
+            "{name} center_y {cy} misaligned vs footer row {row_cy}"
+        );
+    }
+
+    let legend_wrap_r = window
+        .node_geometry(legend_wrap)
+        .expect("legend_wrap r")
+        .world_rect;
+    if let Some(badge_txt) = expect_badge {
+        let badge_slot = right_children[1];
+        let badge_root = window.children(badge_slot)[0];
+        let badge_lbl = window
+            .children(badge_root)
+            .into_iter()
+            .find(|&n| window.text_content(n).is_some())
+            .expect("session badge label");
+        assert_eq!(
+            window
+                .text_content(badge_lbl)
+                .expect("badge text")
+                .text
+                .as_str(),
+            badge_txt
+        );
+        let badge_slot_r = window
+            .node_geometry(badge_slot)
+            .expect("badge slot r")
+            .world_rect;
+        let badge_r = window
+            .node_geometry(badge_root)
+            .expect("badge r")
+            .world_rect;
+        assert!(
+            legend_wrap_r.origin.x.0 + legend_wrap_r.size.width.0 <= badge_slot_r.origin.x.0 - 7.5,
+            "legend_wrap {legend_wrap_r:?} collides with session badge {badge_slot_r:?}"
+        );
+        let badge_cy = badge_r.origin.y.0 + badge_r.size.height.0 * 0.5;
+        assert!(
+            (badge_cy - row_cy).abs() <= 1.5,
+            "session badge center_y {badge_cy} misaligned vs footer row {row_cy}"
+        );
+    }
+
+    let left_children = window.children(footer_left);
+    assert_eq!(left_children.len(), 4);
+    let mut prev_right = f32::NEG_INFINITY;
+    for (idx, &ch) in left_children.iter().enumerate() {
+        let r = window.node_geometry(ch).expect("left item r").world_rect;
+        if idx > 0 {
+            assert!(
+                prev_right <= r.origin.x.0 - 7.5,
+                "footer_left child {idx} crowds previous item: prev_right={prev_right} cur={r:?}"
+            );
+        }
+        prev_right = r.origin.x.0 + r.size.width.0;
+        let cy = r.origin.y.0 + r.size.height.0 * 0.5;
+        assert!(
+            (cy - row_cy).abs() <= 1.5,
+            "footer_left child {idx} center_y {cy} misaligned vs footer row {row_cy}"
+        );
+        for sub in window.children(ch) {
+            let sr = window.node_geometry(sub).expect("sub r").world_rect;
+            let scy = sr.origin.y.0 + sr.size.height.0 * 0.5;
+            assert!(
+                (scy - row_cy).abs() <= 1.5,
+                "footer_left sub-child center_y {scy} misaligned vs footer row {row_cy}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pane_footer_no_overlap_and_vertical_centering_across_tab_and_metric_transitions() {
+    let rig = build_multi_market_rig(true, true);
+    let cal = FakeMarketCalendar::with_session(MarketSessionKind::Pre);
+    let cfg = MarketHeatmapConfig {
+        active_tab: MarketHeatmapTab::Spot,
+        spot: SpotTabConfig {
+            venues: vec![VenueId::Binance, VenueId::Okx],
+            ..Default::default()
+        },
+        perps: PerpsTabConfig {
+            venues: vec![VenueId::Binance, VenueId::Okx],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut harness = make_heatmap_harness(
+        Arc::clone(&rig),
+        Some(cal),
+        cfg,
+        (1280.0, 800.0),
+        None,
+        default_test_timing(),
+    );
+    harness.set_language(Locale::ZhCn);
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t == "BTC")
+    });
+
+    let mut shaper = TextShaper::new();
+    assert_footer_geometry(harness.window(), "-10%", "+10%", None, &mut shaper);
+
+    harness.click_a11y(accesskit::Role::Tab, "美股");
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t == "AAPL")
+            && h.visible_texts().iter().any(|t| t == "盘前")
+    });
+    assert_footer_geometry(harness.window(), "-3%", "+3%", Some("盘前"), &mut shaper);
+
+    harness.click_a11y(accesskit::Role::Tab, "永续");
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t == "BTC")
+    });
+    harness.click_a11y(accesskit::Role::RadioButton, "资金费率");
+    harness.pump_frames(4, 16.6);
+    assert_footer_geometry(harness.window(), "-50%", "+50%", None, &mut shaper);
+
+    let tiles = treemap_tile_nodes(&harness);
+    let btc_tile = tiles
+        .iter()
+        .find(|n| {
+            n.a11y_label
+                .as_deref()
+                .is_some_and(|l| l.starts_with("BTC "))
+        })
+        .expect("perp btc tile")
+        .clone();
+    let eth_tile = tiles
+        .iter()
+        .find(|n| {
+            n.a11y_label
+                .as_deref()
+                .is_some_and(|l| l.starts_with("ETH "))
+        })
+        .expect("perp eth tile")
+        .clone();
+    let expected_palette = Theme::from_config(ThemeConfig::default()).palette;
+
+    harness.hover(
+        btc_tile.x + btc_tile.width * 0.5,
+        btc_tile.y + btc_tile.height * 0.5,
+    );
+    harness.pump_until_idle(40);
+    let pos_lbl = find_node_by_text(harness.window(), "年化资金费率").expect("funding apr lbl");
+    let pos_row = harness.window().parent(pos_lbl.id).expect("funding row");
+    let pos_val_node = harness.window().children(pos_row)[1];
+    let pos_color = harness
+        .window()
+        .text_content(pos_val_node)
+        .expect("pos funding content")
+        .style_override
+        .as_ref()
+        .expect("pos funding style")
+        .color;
+    assert_eq!(pos_color, expected_palette.chart_series[0]);
+
+    harness.hover(
+        eth_tile.x + eth_tile.width * 0.5,
+        eth_tile.y + eth_tile.height * 0.5,
+    );
+    harness.pump_until_idle(40);
+    let neg_val_node = harness.window().children(pos_row)[1];
+    let neg_color = harness
+        .window()
+        .text_content(neg_val_node)
+        .expect("neg funding content")
+        .style_override
+        .as_ref()
+        .expect("neg funding style")
+        .color;
+    assert_eq!(neg_color, expected_palette.chart_series[3]);
+
+    harness
+        .headless
+        .inject_input(harness.win, InputKind::PointerLeave);
+    harness.pump_until_idle(20);
+
+    harness.click_a11y(accesskit::Role::Tab, "美股");
+    harness.pump_frames(4, 16.6);
+    harness.click_a11y(accesskit::Role::RadioButton, "量比");
+    harness.pump_frames(4, 16.6);
+    assert_footer_geometry(harness.window(), "0x", "3x+", Some("盘前"), &mut shaper);
+
+    harness.click_a11y(accesskit::Role::RadioButton, "日涨跌");
+    harness.pump_frames(4, 16.6);
+    assert_footer_geometry(harness.window(), "-3%", "+3%", Some("盘前"), &mut shaper);
+
+    harness.set_language(Locale::En);
+    harness.pump_frames(4, 16.6);
+    assert_footer_geometry(harness.window(), "-3%", "+3%", Some("Pre"), &mut shaper);
+}
+
+#[test]
+fn pane_footer_breadth_icons_and_market_color_scheme_tints() {
+    let rig = build_multi_market_rig(false, false);
+    let cfg = MarketHeatmapConfig {
+        active_tab: MarketHeatmapTab::Spot,
+        spot: SpotTabConfig {
+            venues: vec![VenueId::Binance, VenueId::Okx],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut harness = make_heatmap_harness(
+        Arc::clone(&rig),
+        None,
+        cfg,
+        (1280.0, 800.0),
+        None,
+        default_test_timing(),
+    );
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t == "BTC")
+    });
+
+    for text in harness.visible_texts() {
+        assert!(
+            !text.contains('↑') && !text.contains('↓') && !text.contains('—'),
+            "unicode breadth prefix must not appear in footer: {text:?}"
+        );
+    }
+
+    let min_node = find_node_by_text(harness.window(), "-10%").expect("legend min");
+    let legend_wrap = harness.window().parent(min_node.id).expect("legend_wrap");
+    let footer_right = harness.window().parent(legend_wrap).expect("footer_right");
+    let footer_row = harness.window().parent(footer_right).expect("footer_row");
+    let footer_left = harness.window().children(footer_row)[0];
+    let left_groups = harness.window().children(footer_left);
+    assert_eq!(left_groups.len(), 4);
+
+    let up_icon = harness.window().children(left_groups[0])[0];
+    let up_lbl = harness.window().children(left_groups[0])[1];
+    let flat_icon = harness.window().children(left_groups[1])[0];
+    let flat_lbl = harness.window().children(left_groups[1])[1];
+    let down_icon = harness.window().children(left_groups[2])[0];
+    let down_lbl = harness.window().children(left_groups[2])[1];
+
+    let check_scheme = |w: &Window, scheme: MarketColorScheme| {
+        let pal = Theme::from_config(ThemeConfig {
+            market_scheme: scheme,
+            ..Default::default()
+        })
+        .palette;
+        let up_img = w.image_content(up_icon).expect("up icon image");
+        let flat_img = w.image_content(flat_icon).expect("flat icon image");
+        let down_img = w.image_content(down_icon).expect("down icon image");
+        assert_eq!(up_img.resource_id, IconName::ArrowUp.resource_id());
+        assert_eq!(flat_img.resource_id, IconName::Minus.resource_id());
+        assert_eq!(down_img.resource_id, IconName::ArrowDown.resource_id());
+        assert_eq!(up_img.tint, pal.market_up);
+        assert_eq!(flat_img.tint, pal.text_muted);
+        assert_eq!(down_img.tint, pal.market_down);
+
+        let up_tc = w.text_content(up_lbl).expect("up lbl");
+        let flat_tc = w.text_content(flat_lbl).expect("flat lbl");
+        let down_tc = w.text_content(down_lbl).expect("down lbl");
+        assert_eq!(
+            up_tc.style_override.as_ref().expect("s").color,
+            pal.market_up
+        );
+        assert_eq!(
+            flat_tc.style_override.as_ref().expect("s").color,
+            pal.text_muted
+        );
+        assert_eq!(
+            down_tc.style_override.as_ref().expect("s").color,
+            pal.market_down
+        );
+        assert_eq!(up_tc.text.as_str(), "3");
+        assert_eq!(flat_tc.text.as_str(), "0");
+        assert_eq!(down_tc.text.as_str(), "2");
+    };
+
+    check_scheme(harness.window(), MarketColorScheme::International);
+
+    harness.set_market_scheme(MarketColorScheme::Asia);
+    harness.pump_frames(3, 16.6);
+    check_scheme(harness.window(), MarketColorScheme::Asia);
+
+    harness.set_market_scheme(MarketColorScheme::International);
+    harness.pump_frames(3, 16.6);
+    check_scheme(harness.window(), MarketColorScheme::International);
+}
+
+#[test]
+fn treemap_outer_margin_is_exact_2px_in_flat_and_grouped_modes() {
+    let rig = build_multi_market_rig(false, true);
+    let cal = FakeMarketCalendar::always_open();
+    let cfg = MarketHeatmapConfig {
+        active_tab: MarketHeatmapTab::Spot,
+        spot: SpotTabConfig {
+            venues: vec![VenueId::Binance, VenueId::Okx],
+            ..Default::default()
+        },
+        us_stocks: UsStocksTabConfig {
+            universe: UsUniverseKind::Sp500,
+            layout_mode: EquityLayoutMode::Sector,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut harness = make_heatmap_harness(
+        Arc::clone(&rig),
+        Some(cal),
+        cfg,
+        (1280.0, 800.0),
+        None,
+        default_test_timing(),
+    );
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t == "BTC")
+    });
+
+    let assert_outer_margin_2px = |h: &widget::headless::harness::WidgetHarness, grouped: bool| {
+        let w = h.window();
+        let treemap_root = find_node_by_a11y(w, accesskit::Role::Group, "treemap")
+            .expect("treemap group")
+            .id;
+        let stage_inner = w.parent(treemap_root).expect("stage_inner");
+        let stage = w.parent(stage_inner).expect("stage");
+        let stage_r = w.node_geometry(stage).expect("stage geom").world_rect;
+        let inner_r = w
+            .node_geometry(stage_inner)
+            .expect("stage_inner geom")
+            .world_rect;
+
+        assert!(
+            ((inner_r.origin.x.0 - stage_r.origin.x.0) - 1.0).abs() <= 0.5,
+            "stage_inner left inset must be 1px: stage={stage_r:?} inner={inner_r:?}"
+        );
+        assert!(
+            ((inner_r.origin.y.0 - stage_r.origin.y.0) - 1.0).abs() <= 0.5,
+            "stage_inner top inset must be 1px: stage={stage_r:?} inner={inner_r:?}"
+        );
+        assert!(
+            (((stage_r.origin.x.0 + stage_r.size.width.0)
+                - (inner_r.origin.x.0 + inner_r.size.width.0))
+                - 1.0)
+                .abs()
+                <= 0.5,
+            "stage_inner right inset must be 1px: stage={stage_r:?} inner={inner_r:?}"
+        );
+        assert!(
+            (((stage_r.origin.y.0 + stage_r.size.height.0)
+                - (inner_r.origin.y.0 + inner_r.size.height.0))
+                - 1.0)
+                .abs()
+                <= 0.5,
+            "stage_inner bottom inset must be 1px: stage={stage_r:?} inner={inner_r:?}"
+        );
+
+        let rects: Vec<(f32, f32, f32, f32)> = if grouped {
+            let groups_layer = w.children(treemap_root)[0];
+            w.children(groups_layer)
+                .iter()
+                .filter_map(|&gid| {
+                    let r = w.node_geometry(gid)?.world_rect;
+                    (r.size.width.0 > 0.5 && r.size.height.0 > 0.5).then_some((
+                        r.origin.x.0,
+                        r.origin.y.0,
+                        r.origin.x.0 + r.size.width.0,
+                        r.origin.y.0 + r.size.height.0,
+                    ))
+                })
+                .collect()
+        } else {
+            treemap_tile_nodes(h)
+                .into_iter()
+                .map(|n| (n.x, n.y, n.x + n.width, n.y + n.height))
+                .collect()
+        };
+        assert!(!rects.is_empty(), "expected visible treemap items");
+
+        let min_x = rects.iter().map(|r| r.0).fold(f32::INFINITY, f32::min);
+        let min_y = rects.iter().map(|r| r.1).fold(f32::INFINITY, f32::min);
+        let max_r = rects.iter().map(|r| r.2).fold(f32::NEG_INFINITY, f32::max);
+        let max_b = rects.iter().map(|r| r.3).fold(f32::NEG_INFINITY, f32::max);
+
+        let left_gap = min_x - stage_r.origin.x.0;
+        let top_gap = min_y - stage_r.origin.y.0;
+        let right_gap = (stage_r.origin.x.0 + stage_r.size.width.0) - max_r;
+        let bottom_gap = (stage_r.origin.y.0 + stage_r.size.height.0) - max_b;
+
+        assert!(
+            (left_gap - 2.0).abs() <= 0.5,
+            "expected 2px left outer margin (grouped={grouped}), got {left_gap}"
+        );
+        assert!(
+            (top_gap - 2.0).abs() <= 0.5,
+            "expected 2px top outer margin (grouped={grouped}), got {top_gap}"
+        );
+        assert!(
+            (right_gap - 2.0).abs() <= 0.5,
+            "expected 2px right outer margin (grouped={grouped}), got {right_gap}"
+        );
+        assert!(
+            (bottom_gap - 2.0).abs() <= 0.5,
+            "expected 2px bottom outer margin (grouped={grouped}), got {bottom_gap}"
+        );
+    };
+
+    assert_outer_margin_2px(&harness, false);
+    harness.resize(800.0, 520.0);
+    harness.pump_frames(4, 16.6);
+    assert_outer_margin_2px(&harness, false);
+
+    harness.resize(1280.0, 800.0);
+    harness.pump_frames(4, 16.6);
+    harness.click_a11y(accesskit::Role::Tab, "US Stocks");
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t == "Technology")
+    });
+    harness.pump_frames(3, 16.6);
+    assert_outer_margin_2px(&harness, true);
+
+    harness.resize(800.0, 520.0);
+    harness.pump_frames(4, 16.6);
+    assert_outer_margin_2px(&harness, true);
+}
+
+#[test]
+fn merged_toolbar_refresh_countdown_button_position_states_tooltips_and_zero_layout_ticks() {
+    let rig = build_multi_market_rig(false, true);
+    let cal_open = FakeMarketCalendar::always_open();
+    let cfg = MarketHeatmapConfig {
+        active_tab: MarketHeatmapTab::Spot,
+        spot: SpotTabConfig {
+            venues: vec![VenueId::Binance, VenueId::Okx],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut harness = make_heatmap_harness(
+        Arc::clone(&rig),
+        Some(cal_open),
+        cfg.clone(),
+        (1280.0, 800.0),
+        None,
+        default_test_timing(),
+    );
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t == "BTC")
+    });
+    harness.pump_frames(3, 16.6);
+
+    let chrome = harness
+        .manager
+        .stage()
+        .pane_chrome_nodes(&harness.primary_pane)
+        .expect("chrome");
+    let header_slot_children = harness.window().children(chrome.header_slot);
+    assert_eq!(
+        header_slot_children.len(),
+        1,
+        "leading header_slot must host ONLY TabBar"
+    );
+    assert!(find_node_by_a11y(harness.window(), accesskit::Role::Status, "").is_none());
+
+    let options_btn =
+        find_node_by_a11y(harness.window(), accesskit::Role::Button, "Heatmap options")
+            .expect("options button");
+    let refresh_btn = find_node_by_a11y(
+        harness.window(),
+        accesskit::Role::Button,
+        "Refresh market heatmap",
+    )
+    .expect("refresh button");
+
+    let mut ancestor = harness.window().parent(refresh_btn.id);
+    while let Some(anc) = ancestor {
+        assert_ne!(
+            anc, chrome.header_row,
+            "refresh button must NOT be mounted in PaneHeader"
+        );
+        ancestor = harness.window().parent(anc);
+    }
+
+    let toolbar_right = harness
+        .window()
+        .parent(refresh_btn.id)
+        .expect("toolbar_right");
+    assert_eq!(harness.window().parent(options_btn.id), Some(toolbar_right));
+    let right_children = harness.window().children(toolbar_right);
+    assert_eq!(right_children.len(), 3);
+    assert_eq!(right_children[1], options_btn.id);
+    assert_eq!(right_children[2], refresh_btn.id);
+    let search_r = harness
+        .window()
+        .node_geometry(right_children[0])
+        .expect("search geom")
+        .world_rect;
+    assert!(search_r.origin.x.0 + search_r.size.width.0 < options_btn.x);
+    assert!(options_btn.x + options_btn.width < refresh_btn.x);
+    assert!(
+        (options_btn.y - refresh_btn.y).abs() <= 0.5,
+        "options and refresh buttons must share toolbar row Y"
+    );
+
+    let cd_val = refresh_btn
+        .a11y_value
+        .clone()
+        .expect("active countdown value");
+    assert!(!cd_val.is_empty());
+    assert!(
+        refresh_btn.width > refresh_btn.height + 4.0,
+        "active countdown button must render icon + countdown label, got {}x{}",
+        refresh_btn.width,
+        refresh_btn.height
+    );
+    let expected_en_tip = format!("Click to refresh now\nAuto-refresh in: {cd_val}");
+    assert_eq!(
+        harness.window().tooltip(refresh_btn.id),
+        Some(expected_en_tip.as_str())
+    );
+
+    harness.set_language(Locale::ZhCn);
+    harness.pump_frames(4, 16.6);
+    let refresh_zh = find_node_by_a11y(
+        harness.window(),
+        accesskit::Role::Button,
+        "立即刷新市场热力图",
+    )
+    .expect("zh refresh button");
+    let cd_zh = refresh_zh
+        .a11y_value
+        .clone()
+        .expect("zh active countdown value");
+    let expected_zh_tip = format!("点击立即刷新\n自动刷新倒计时：{cd_zh}");
+    assert_eq!(
+        harness.window().tooltip(refresh_zh.id),
+        Some(expected_zh_tip.as_str())
+    );
+
+    let cal_closed = FakeMarketCalendar::always_closed();
+    let us_cfg = MarketHeatmapConfig {
+        active_tab: MarketHeatmapTab::UsStocks,
+        ..Default::default()
+    };
+    let mut closed_harness = make_heatmap_harness(
+        Arc::clone(&rig),
+        Some(cal_closed),
+        us_cfg,
+        (1280.0, 800.0),
+        None,
+        default_test_timing(),
+    );
+    closed_harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t == "AAPL")
+    });
+    let closed_refresh = find_node_by_a11y(
+        closed_harness.window(),
+        accesskit::Role::Button,
+        "Refresh market heatmap",
+    )
+    .expect("closed refresh button");
+    assert_eq!(closed_refresh.a11y_value, None);
+    assert!(
+        (closed_refresh.width - closed_refresh.height).abs() <= 0.5,
+        "closed US stocks refresh button must be icon-only square: {}x{}",
+        closed_refresh.width,
+        closed_refresh.height
+    );
+    assert_eq!(
+        closed_harness.window().tooltip(closed_refresh.id),
+        Some("Click to refresh now\nAuto-refresh paused while market is closed")
+    );
+
+    closed_harness.set_language(Locale::ZhCn);
+    closed_harness.pump_frames(4, 16.6);
+    let closed_refresh_zh = find_node_by_a11y(
+        closed_harness.window(),
+        accesskit::Role::Button,
+        "立即刷新市场热力图",
+    )
+    .expect("closed zh refresh button");
+    assert!((closed_refresh_zh.width - closed_refresh_zh.height).abs() <= 0.5);
+    assert_eq!(
+        closed_harness.window().tooltip(closed_refresh_zh.id),
+        Some("点击立即刷新\n休市期间已暂停自动刷新")
+    );
+
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "mhm-cd-zero-layout",
+            LogicalSize::new(px(1280.0), px(800.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme_sig = {
+        let reactive = headless.reactive_mut();
+        ThemeSignal::new(reactive, ThemeConfig::default())
+    };
+    let lang = {
+        let reactive = headless.reactive_mut();
+        LanguageState::new(
+            reactive,
+            Translate::new(i18n_locales::catalog::embedded(), Locale::En),
+        )
+    };
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let dispatcher = Dispatcher::new();
+    let mut handles = {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("window");
+        let theme = theme_sig.get_untracked(reactive);
+        let mut ui = UiContext::new(window, theme);
+        let root = CanvasRoot::mount(&mut ui, LayoutStyle::default().column().fill());
+        mount_body(
+            &mut ui,
+            root,
+            &cfg,
+            &[VenueId::Binance, VenueId::Okx],
+            &[],
+            &actions,
+            &dispatcher,
+            &lang,
+        )
+    };
+    let _ = headless.step_window(win, 16.6).expect("step 1");
+    let init_cd = SmolStr::new_static("59s");
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("window");
+        let theme = theme_sig.get_untracked(reactive);
+        let mut ui = UiContext::new(window, theme);
+        let scene = widget_market_heatmap::model::HeatmapSceneData::default();
+        let state = BodySyncState {
+            config: &cfg,
+            spot_venues: &[VenueId::Binance, VenueId::Okx],
+            effective_spot_venues: &[VenueId::Binance, VenueId::Okx],
+            perp_venues: &[],
+            effective_perp_venues: &[],
+            active_sector: None,
+            search_query: "",
+            scene: &scene,
+            scene_version: 1,
+            us_session: MarketSessionKind::Open,
+            awaiting_market: false,
+            selected_empty: false,
+            has_loaded_snapshot: true,
+            refresh_disabled: false,
+            refresh_paused: false,
+            countdown_text: Some(&init_cd),
+            hovered: None,
+            stage_size: Some(LogicalSize::new(px(1200.0), px(700.0))),
+            body_width: 1280.0,
+            lang: &lang,
+        };
+        sync_body(&mut ui, &mut handles, &state);
+    }
+    for _ in 0..5 {
+        let _ = headless.step_window(win, 16.6).expect("settle");
+    }
+
+    let baseline_nodes = headless.window(win).expect("w").live_node_count();
+    let mut layout_passes = 0u64;
+    for sec in (10..=58).rev() {
+        let lbl = format_countdown(sec * 1_000);
+        {
+            let (window, reactive) = headless.window_and_reactive_mut(win).expect("window");
+            let theme = theme_sig.get_untracked(reactive);
+            assert!(update_countdown_text(
+                window,
+                &theme,
+                &mut handles,
+                &lbl,
+                &lang,
+            ));
+            let expected_tip = format!("Click to refresh now\nAuto-refresh in: {lbl}");
+            assert_eq!(
+                window.tooltip(handles.refresh_btn.root()),
+                Some(expected_tip.as_str())
+            );
+        }
+        let out = headless.step_window(win, 16.6).expect("tick");
+        layout_passes += u64::from(out.did_layout);
+        assert!(out.did_paint);
+        assert_eq!(
+            headless.window(win).expect("w").live_node_count(),
+            baseline_nodes
+        );
+    }
+    assert_eq!(
+        layout_passes, 0,
+        "mhm_countdown_tick_layout_passes must be 0"
+    );
+
+    let lbl_9s = format_countdown(9_000);
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("window");
+        let theme = theme_sig.get_untracked(reactive);
+        assert!(update_countdown_text(
+            window,
+            &theme,
+            &mut handles,
+            &lbl_9s,
+            &lang,
+        ));
+    }
+    let out_9s = headless.step_window(win, 16.6).expect("9s tick");
+    assert!(out_9s.did_layout, "10s -> 9s width shrink must relayout");
+
+    let empty = SmolStr::new_static("");
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("window");
+        let theme = theme_sig.get_untracked(reactive);
+        assert!(update_countdown_text(
+            window,
+            &theme,
+            &mut handles,
+            &empty,
+            &lang,
+        ));
+    }
+    let out_none = headless.step_window(win, 16.6).expect("clear cd");
+    assert!(out_none.did_layout, "Some -> None must relayout to square");
+    let sq_r = headless
+        .window(win)
+        .expect("w")
+        .node_geometry(handles.refresh_btn.root())
+        .expect("sq geom")
+        .world_rect;
+    assert!((sq_r.size.width.0 - sq_r.size.height.0).abs() <= 0.5);
 }

@@ -16,9 +16,11 @@ use ui::{
             mount_clamped_tooltip, push_horizontal_grid, push_vertical_crosshair,
         },
         treemap::{
-            COMPACT_TILE_PAD_X, MIN_TITLE_FS, TILE_PAD_X, TILE_PAD_Y, TREEMAP_GUTTER,
-            TreemapCallbacks, TreemapColor, TreemapFitMode, TreemapGroup, TreemapItem, TreemapPool,
-            TreemapView, compute_treemap_layout, compute_treemap_layout_into, fit_grouped_treemap,
+            COMPACT_TILE_PAD_X, MAX_DETAIL_FS, MAX_SUBTITLE_FS, MAX_TITLE_FS, MIN_TITLE_FS,
+            TILE_PAD_X, TILE_PAD_Y, TREEMAP_GROUP_GUTTER, TREEMAP_GROUP_HEADER_H,
+            TREEMAP_GROUP_PAD_BOTTOM, TREEMAP_GROUP_PAD_X, TREEMAP_GUTTER, TreemapCallbacks,
+            TreemapColor, TreemapFitMode, TreemapGroup, TreemapItem, TreemapPool, TreemapView,
+            compute_treemap_layout, compute_treemap_layout_into, fit_grouped_treemap,
             fit_grouped_treemap_with_mode, fit_treemap_top_k, tile_pad_x,
         },
     },
@@ -830,4 +832,118 @@ fn arc_gauge_extreme_inputs_tiny_resize_and_reduce_motion_toggle() {
         assert!(custom_gauge.set_state(w, ArcGaugeState::new(88.0, "High Risk"), &theme));
         assert_eq!(w.text(custom_gauge.score_node()), Some("88"));
     }
+}
+
+#[test]
+fn treemap_uniform_2px_spacing_and_scaled_typography_step() {
+    assert_eq!(TREEMAP_GUTTER, 2.0);
+    assert_eq!(TREEMAP_GROUP_GUTTER, 2.0);
+    assert_eq!(TREEMAP_GROUP_PAD_X, 1.0);
+    assert_eq!(TREEMAP_GROUP_PAD_BOTTOM, 1.0);
+    assert_eq!(MAX_TITLE_FS, 30.0);
+    assert_eq!(MAX_SUBTITLE_FS, 18.0);
+    assert_eq!(MAX_DETAIL_FS, 15.0);
+
+    let items = vec![
+        TreemapItem {
+            id: "NVDA".into(),
+            title: "NVDA".into(),
+            subtitle: "+4.2%".into(),
+            detail: "$28B".into(),
+            weight: 500.0,
+            color: TreemapColor::up(0.9),
+            highlighted: false,
+            dimmed: false,
+        },
+        TreemapItem {
+            id: "MSFT".into(),
+            title: "MSFT".into(),
+            subtitle: "+1.1%".into(),
+            detail: "$14B".into(),
+            weight: 500.0,
+            color: TreemapColor::up(0.5),
+            highlighted: false,
+            dimmed: false,
+        },
+        TreemapItem {
+            id: "JPM".into(),
+            title: "JPM".into(),
+            subtitle: "-0.8%".into(),
+            detail: "$5B".into(),
+            weight: 1000.0,
+            color: TreemapColor::down(0.4),
+            highlighted: false,
+            dimmed: false,
+        },
+    ];
+    let groups = vec![
+        TreemapGroup {
+            id: "tech".into(),
+            title: "Tech".into(),
+            meta: "+2.6%".into(),
+            color: TreemapColor::up(0.6),
+            weight: 1000.0,
+            items_range: 0..2,
+        },
+        TreemapGroup {
+            id: "fin".into(),
+            title: "Fin".into(),
+            meta: "-0.8%".into(),
+            color: TreemapColor::down(0.4),
+            weight: 1000.0,
+            items_range: 2..3,
+        },
+    ];
+
+    let mut fg = Vec::new();
+    let mut ft = Vec::new();
+    let bounds = LogicalRect::new(px(0.0), px(0.0), px(800.0), px(400.0));
+    fit_grouped_treemap(&items, &groups, bounds, 10, &mut fg, &mut ft);
+    assert_eq!(fg.len(), 2);
+    assert_eq!(ft.len(), 3);
+
+    let g0 = fg[0].rect;
+    let g1 = fg[1].rect;
+    assert!((g0.origin.x.0 - 1.0).abs() < 1e-4);
+    assert!((g0.origin.y.0 - 1.0).abs() < 1e-4);
+    assert!(((g1.origin.x.0 - g0.right().0) - 2.0).abs() < 1e-4);
+
+    let g0_tiles: Vec<_> = ft.iter().filter(|t| t.index < 2).collect();
+    assert_eq!(g0_tiles.len(), 2);
+    let min_x = g0_tiles
+        .iter()
+        .map(|t| t.rect.origin.x.0)
+        .fold(f32::INFINITY, f32::min);
+    let max_r = g0_tiles
+        .iter()
+        .map(|t| t.rect.right().0)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let max_b = g0_tiles
+        .iter()
+        .map(|t| t.rect.bottom().0)
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(((min_x - g0.origin.x.0) - 2.0).abs() < 1e-4);
+    assert!(((g0.right().0 - max_r) - 2.0).abs() < 1e-4);
+    assert!(((g0.bottom().0 - max_b) - 2.0).abs() < 1e-4);
+    let t_top = g0_tiles[0].rect;
+    let t_bot = g0_tiles[1].rect;
+    let tile_gap = if (t_top.origin.y.0 - t_bot.origin.y.0).abs() > 1.0 {
+        (t_bot.origin.y.0 - t_top.bottom().0).abs()
+    } else {
+        (t_bot.origin.x.0 - t_top.right().0).abs()
+    };
+    assert!((tile_gap - 2.0).abs() < 1e-4);
+    let min_y = g0_tiles
+        .iter()
+        .map(|t| t.rect.origin.y.0)
+        .fold(f32::INFINITY, f32::min);
+    assert!(((min_y - (g0.origin.y.0 + TREEMAP_GROUP_HEADER_H)) - 1.0).abs() < 1e-4);
+
+    let hero = ft.iter().find(|t| t.index == 2).expect("hero JPM");
+    let title_fs = hero.title_font_size.expect("hero title");
+    let sub_fs = hero.subtitle_font_size.expect("hero subtitle");
+    let det_fs = hero.detail_font_size.expect("hero detail");
+    assert!(title_fs > 26.0 && title_fs <= MAX_TITLE_FS);
+    assert!(sub_fs > 16.0 && sub_fs <= MAX_SUBTITLE_FS);
+    assert!(det_fs > 13.0 && det_fs <= MAX_DETAIL_FS);
 }

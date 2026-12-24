@@ -14,7 +14,7 @@ use ui::{
     text::shaper::TextShaper,
     theme::{ThemeConfig, ThemeSignal},
 };
-use widget::{headless::assertions::find_node_by_a11y, services::LanguageState};
+use widget::services::LanguageState;
 use widget_market_heatmap::{
     config::{
         AreaScaleMode, EquityLayoutMode, MarketHeatmapConfig, MarketHeatmapTab, PerpsTabConfig,
@@ -24,7 +24,7 @@ use widget_market_heatmap::{
         RouteTickerAnswer, SpotBuildOptions, combine_spot_snapshots, format_countdown,
         parse_venue_spot_snapshot,
     },
-    render::{BodySyncState, mount_body, sync_body, sync_search_visuals},
+    render::{BodySyncState, mount_body, sync_body, sync_search_visuals, update_countdown_text},
     us_universe::{SP500_CONSTITUENTS, UsUniverseKind},
 };
 
@@ -289,6 +289,9 @@ fn measure_search_dim_invariants() -> (u64, u64) {
             awaiting_market: false,
             selected_empty: false,
             has_loaded_snapshot: true,
+            refresh_disabled: false,
+            refresh_paused: false,
+            countdown_text: None,
             hovered: None,
             stage_size: Some(LogicalSize::new(px(1200.0), px(700.0))),
             body_width: 1280.0,
@@ -315,6 +318,152 @@ fn measure_search_dim_invariants() -> (u64, u64) {
         }
         let out = headless.step_window(win, 16.6).expect("search step");
         assert!(out.did_paint, "search step {step} must paint");
+        layout_passes += u64::from(out.did_layout);
+        let cur = headless.window(win).expect("w").live_node_count();
+        dom_delta = dom_delta.max(cur.abs_diff(baseline_nodes) as u64);
+    }
+
+    (layout_passes, dom_delta)
+}
+
+fn measure_countdown_tick_invariants() -> (u64, u64) {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "mhm-cd-inv",
+            LogicalSize::new(px(1280.0), px(800.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme_sig = {
+        let reactive = headless.reactive_mut();
+        ThemeSignal::new(reactive, ThemeConfig::default())
+    };
+    let lang = {
+        let reactive = headless.reactive_mut();
+        LanguageState::new(
+            reactive,
+            Translate::new(i18n_locales::catalog::embedded(), Locale::En),
+        )
+    };
+    let route = market_model::venue::VenueRoute::new_static(
+        VenueId::Binance,
+        market_model::venue::BINANCE_SPOT,
+    );
+    let mut listings = Vec::with_capacity(30);
+    let mut tickers = Vec::with_capacity(30);
+    for i in 0..30usize {
+        let base = format!("C{i:02}");
+        let info = spot_entry(&route, &base, "USDT", &format!("{base}USDT"));
+        tickers.push(make_ticker_dec(
+            info.key.clone(),
+            Some(1),
+            Decimal::from(100),
+            Decimal::from(105),
+            Some(Decimal::from((30 - i) as u64 * 1_000_000)),
+        ));
+        listings.push(info);
+    }
+    let snap = Arc::new(
+        parse_venue_spot_snapshot(
+            VenueId::Binance,
+            vec![RouteTickerAnswer { listings, tickers }],
+        )
+        .expect("parse"),
+    );
+    let scene = combine_spot_snapshots(
+        &[VenueId::Binance],
+        &[snap],
+        SpotBuildOptions {
+            tile_limit: 30,
+            area_scale: AreaScaleMode::Linear,
+            exclude_stablecoins: true,
+            exclude_majors: false,
+        },
+    )
+    .expect("combine");
+
+    let cfg = MarketHeatmapConfig {
+        active_tab: MarketHeatmapTab::Spot,
+        tile_limit: TileLimit::Top30,
+        spot: SpotTabConfig {
+            venues: vec![VenueId::Binance],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let dispatcher = Dispatcher::new();
+
+    let mut handles = {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("window");
+        let theme = theme_sig.get_untracked(reactive);
+        let mut ui = UiContext::new(window, theme);
+        let root = CanvasRoot::mount(&mut ui, LayoutStyle::default().column().fill());
+        mount_body(
+            &mut ui,
+            root,
+            &cfg,
+            &[VenueId::Binance],
+            &[],
+            &actions,
+            &dispatcher,
+            &lang,
+        )
+    };
+    let _ = headless.step_window(win, 16.6).expect("step 1");
+    let init_cd = SmolStr::new_static("59s");
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("window");
+        let theme = theme_sig.get_untracked(reactive);
+        let mut ui = UiContext::new(window, theme);
+        let state = BodySyncState {
+            config: &cfg,
+            spot_venues: &[VenueId::Binance],
+            effective_spot_venues: &[VenueId::Binance],
+            perp_venues: &[],
+            effective_perp_venues: &[],
+            active_sector: None,
+            search_query: "",
+            scene: &scene,
+            scene_version: 1,
+            us_session: kytrix_model::calendar::MarketSessionKind::Open,
+            awaiting_market: false,
+            selected_empty: false,
+            has_loaded_snapshot: true,
+            refresh_disabled: false,
+            refresh_paused: false,
+            countdown_text: Some(&init_cd),
+            hovered: None,
+            stage_size: Some(LogicalSize::new(px(1200.0), px(700.0))),
+            body_width: 1280.0,
+            lang: &lang,
+        };
+        sync_body(&mut ui, &mut handles, &state);
+    }
+    for _ in 0..5 {
+        let _ = headless.step_window(win, 16.6).expect("settle");
+    }
+
+    let baseline_nodes = headless.window(win).expect("w").live_node_count();
+    let mut layout_passes = 0u64;
+    let mut dom_delta = 0u64;
+    for cd_seq in 1..=21u64 {
+        let secs = 10 + (49 - (cd_seq % 50));
+        let label = format_countdown((secs * 1_000) as i64);
+        {
+            let (window, reactive) = headless.window_and_reactive_mut(win).expect("window");
+            let theme = theme_sig.get_untracked(reactive);
+            assert!(update_countdown_text(
+                window,
+                &theme,
+                &mut handles,
+                &label,
+                &lang,
+            ));
+        }
+        let out = headless.step_window(win, 16.6).expect("cd step");
+        assert!(out.did_paint, "cd step {cd_seq} must paint");
         layout_passes += u64::from(out.did_layout);
         let cur = headless.window(win).expect("w").live_node_count();
         dom_delta = dom_delta.max(cur.abs_diff(baseline_nodes) as u64);
@@ -465,26 +614,7 @@ fn market_heatmap_structural_invariants() {
         .inject_input(harness.win, InputKind::PointerLeave);
     harness.pump_until_idle(40);
 
-    let cd_box =
-        find_node_by_a11y(harness.window(), accesskit::Role::Status, "").expect("countdown box");
-    let cd_text = harness.window().children(cd_box.id)[0];
-    let baseline_nodes_cd = harness.window().live_node_count();
-    let mut cd_layout_passes = 0u64;
-    let mut cd_dom_delta = 0u64;
-    for cd_seq in 1..=21u64 {
-        let ms = ((59 - (cd_seq % 50)) * 1_000) as i64;
-        let label = format_countdown(ms);
-        {
-            let win = harness.headless.window_mut(harness.win).expect("window");
-            win.set_text_paint_only(cd_text, label.clone());
-            win.set_a11y_label(cd_box.id, label.clone());
-            win.set_a11y_value(cd_box.id, Some(label));
-        }
-        let out = harness.pump_frame(16.6);
-        cd_layout_passes += u64::from(out.did_layout);
-        let cur = harness.window().live_node_count();
-        cd_dom_delta = cd_dom_delta.max(cur.abs_diff(baseline_nodes_cd) as u64);
-    }
+    let (cd_layout_passes, cd_dom_delta) = measure_countdown_tick_invariants();
 
     let (search_dim_layout_passes, search_dim_dom_delta) = measure_search_dim_invariants();
 

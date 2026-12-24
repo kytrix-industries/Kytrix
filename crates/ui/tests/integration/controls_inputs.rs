@@ -2296,3 +2296,167 @@ fn button_icon_inline_label_empty_320px_multidigit_and_folded_style_theme_transi
         assert_eq!(lbl_col, Some(theme.palette.text_primary));
     }
 }
+
+#[test]
+fn button_inline_label_tabular_zero_layout_fast_path_and_pane_footer_centering() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "button-inline-tabular-fastpath",
+            LogicalSize::new(px(480.0), px(160.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let (mut tab_btn, mut nontab_btn, footer_left, footer_right, footer_l_child, footer_r_child) = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default()
+                .column()
+                .width(px(480.0))
+                .gap(px(0.0), px(8.0)),
+        );
+        let row = ctx.mount_box(
+            root,
+            LayoutStyle::default().row().gap(px(8.0), px(0.0)),
+            Default::default(),
+        );
+        let tab_btn = Button::icon(IconName::Refresh, "Refresh")
+            .inline_label(Some("59s".into()))
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Xs)
+            .tabular(true)
+            .mount(&mut ctx, row);
+        let nontab_btn = Button::icon(IconName::Refresh, "RefreshPlain")
+            .inline_label(Some("59s".into()))
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Xs)
+            .tabular(false)
+            .mount(&mut ctx, row);
+        let (_froot, footer_left, footer_right) = PaneFooter::new().mount(&mut ctx, root);
+        let footer_l_child = ctx.mount_box(
+            footer_left,
+            LayoutStyle::default().size(px(24.0), px(12.0)),
+            Default::default(),
+        );
+        let footer_r_child = ctx.mount_box(
+            footer_right,
+            LayoutStyle::default().size(px(24.0), px(12.0)),
+            Default::default(),
+        );
+        (
+            tab_btn,
+            nontab_btn,
+            footer_left,
+            footer_right,
+            footer_l_child,
+            footer_r_child,
+        )
+    };
+    let _ = app.step_window(wid, 16.0).expect("init");
+
+    {
+        let w = app.window(wid).expect("w");
+        let lr = w.node_rect(footer_left).expect("footer_left");
+        let rr = w.node_rect(footer_right).expect("footer_right");
+        assert_eq!(lr.size.height, theme.chrome.pane_footer);
+        assert_eq!(rr.size.height, theme.chrome.pane_footer);
+        assert_eq!(lr.origin.y, rr.origin.y);
+        let lcr = w.node_rect(footer_l_child).expect("footer_l_child");
+        let rcr = w.node_rect(footer_r_child).expect("footer_r_child");
+        assert!((lcr.center().y.0 - rcr.center().y.0).abs() < 0.01);
+        assert!((lcr.center().y.0 - lr.center().y.0).abs() < 0.01);
+    }
+
+    let tab_lbl = tab_btn.label_node().expect("tab lbl");
+    let nontab_lbl = nontab_btn.label_node().expect("nontab lbl");
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(tab_btn.set_inline_label(w, Some("58s".into()), &theme));
+        assert_eq!(w.text(tab_lbl), Some("58s"));
+    }
+    let tick_s = app.step_window(wid, 16.0).expect("59s -> 58s");
+    assert!(!tick_s.did_layout);
+    assert!(tick_s.did_paint);
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(tab_btn.set_inline_label(w, Some("10m".into()), &theme));
+        assert_eq!(w.text(tab_lbl), Some("10m"));
+    }
+    let unit_chg = app.step_window(wid, 16.0).expect("58s -> 10m");
+    assert!(unit_chg.did_layout);
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(tab_btn.set_inline_label(w, Some("09m".into()), &theme));
+        assert_eq!(w.text(tab_lbl), Some("09m"));
+    }
+    let tick_m = app.step_window(wid, 16.0).expect("10m -> 09m");
+    assert!(!tick_m.did_layout);
+    assert!(tick_m.did_paint);
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(tab_btn.set_inline_label(w, Some("10s".into()), &theme));
+    }
+    let _ = app.step_window(wid, 16.0).expect("09m -> 10s");
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(tab_btn.set_inline_label(w, Some("9s".into()), &theme));
+        assert_eq!(w.text(tab_lbl), Some("9s"));
+    }
+    let shrink_s = app.step_window(wid, 16.0).expect("10s -> 9s");
+    assert!(shrink_s.did_layout);
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(tab_btn.set_inline_label(w, Some("1m".into()), &theme));
+    }
+    let _ = app.step_window(wid, 16.0).expect("9s -> 1m");
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(tab_btn.set_inline_label(w, Some("59s".into()), &theme));
+    }
+    let grow_s = app.step_window(wid, 16.0).expect("1m -> 59s");
+    assert!(grow_s.did_layout);
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(tab_btn.set_inline_label(w, Some("5秒".into()), &theme));
+    }
+    let _ = app.step_window(wid, 16.0).expect("ascii -> non-ascii");
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(tab_btn.set_inline_label(w, Some("4秒".into()), &theme));
+    }
+    let non_ascii_step = app.step_window(wid, 16.0).expect("non-ascii -> non-ascii");
+    assert!(non_ascii_step.did_layout);
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(tab_btn.set_inline_label(w, None, &theme));
+    }
+    let collapse = app.step_window(wid, 16.0).expect("Some -> None");
+    assert!(collapse.did_layout);
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(tab_btn.set_inline_label(w, Some("59s".into()), &theme));
+    }
+    let expand = app.step_window(wid, 16.0).expect("None -> Some");
+    assert!(expand.did_layout);
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(nontab_btn.set_inline_label(w, Some("58s".into()), &theme));
+        assert_eq!(w.text(nontab_lbl), Some("58s"));
+    }
+    let nontab_tick = app.step_window(wid, 16.0).expect("nontab 59s -> 58s");
+    assert!(nontab_tick.did_layout);
+}

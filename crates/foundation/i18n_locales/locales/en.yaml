@@ -2081,6 +2081,9 @@ widget:
     options: Heatmap options
     refresh_interval: Refresh
     refresh_now: Refresh market heatmap
+    refresh_tooltip: Click to refresh now
+    refresh_tooltip_countdown: "Click to refresh now\nAuto-refresh in: %{countdown}"
+    refresh_tooltip_paused: "Click to refresh now\nAuto-refresh paused while market is closed"
     scale_balanced: Balanced
     scale_equal: Equal
     scale_linear: Linear

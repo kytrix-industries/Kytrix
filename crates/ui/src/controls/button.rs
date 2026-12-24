@@ -199,6 +199,15 @@ fn button_root_layout(
     layout
 }
 
+fn same_tabular_width_shape(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.is_ascii()
+        && b.is_ascii()
+        && a.bytes()
+            .zip(b.bytes())
+            .all(|(x, y)| (x.is_ascii_digit() && y.is_ascii_digit()) || x == y)
+}
+
 fn rest_border_of(vis: &VisualStyle) -> Option<Color> {
     (vis.border.width.0 > 0.0 && !vis.border.color.is_transparent()).then_some(vis.border.color)
 }
@@ -564,6 +573,11 @@ impl ButtonHandle {
         if self.inline_label == next {
             return false;
         }
+        let paint_only = self.tabular
+            && matches!(
+                (&self.inline_label, &next),
+                (Some(prev), Some(curr)) if same_tabular_width_shape(prev, curr)
+            );
         self.inline_label = next.clone();
         let now_icon_only = next.is_none();
         let was_icon_only = self.icon_only;
@@ -583,7 +597,11 @@ impl ButtonHandle {
         }
         if let Some(lbl) = self.label_node {
             if let Some(txt) = next {
-                let _ = window.set_text(lbl, txt);
+                if paint_only {
+                    let _ = window.set_text_paint_only(lbl, txt);
+                } else {
+                    let _ = window.set_text(lbl, txt);
+                }
             } else if let Some(mut c) = window.text_content(lbl).cloned() {
                 c.text = SmolStr::new_static("");
                 c.spans.clear();

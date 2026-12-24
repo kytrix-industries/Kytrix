@@ -11,10 +11,12 @@ use crate::{
         gauge::{ArcGauge, ArcGaugeState},
         mode_glyph::{MarketModeGlyph, MarketModeGlyphKind},
         treemap::{
-            COMPACT_TILE_PAD_X, MIN_TITLE_FS, TILE_PAD_X, TILE_PAD_Y, TREEMAP_GUTTER,
-            TreemapCallbacks, TreemapColor, TreemapColorScale, TreemapFitMode, TreemapGroup,
-            TreemapItem, TreemapPool, fit_grouped_treemap, fit_grouped_treemap_with_mode,
-            fit_treemap_top_k, resolve_treemap_tile_colors, tile_pad_x, treemap_legend_stops,
+            COMPACT_TILE_PAD_X, MAX_DETAIL_FS, MAX_SUBTITLE_FS, MAX_TITLE_FS, MIN_DETAIL_FS,
+            MIN_SUBTITLE_FS, MIN_TITLE_FS, TILE_PAD_X, TILE_PAD_Y, TREEMAP_GROUP_GUTTER,
+            TREEMAP_GROUP_PAD_BOTTOM, TREEMAP_GROUP_PAD_X, TREEMAP_GUTTER, TreemapCallbacks,
+            TreemapColor, TreemapColorScale, TreemapFitMode, TreemapGroup, TreemapItem,
+            TreemapPool, fit_grouped_treemap, fit_grouped_treemap_with_mode, fit_treemap_top_k,
+            resolve_treemap_tile_colors, tile_pad_x, treemap_legend_stops,
         },
     },
     headless::{HeadlessApp, HeadlessBackend},
@@ -244,21 +246,86 @@ fn treemap_color_scales_wcag_contrast_and_legend_stops() {
 
     let dark = Theme::dark();
     let backdrop = blend_over(dark.palette.glass_panel, dark.palette.canvas);
-    for nan_col in [
-        TreemapColor::MarketDelta {
-            normalized: f32::NAN,
-        },
-        TreemapColor::FundingApr {
-            normalized: f32::INFINITY,
-        },
-        TreemapColor::RelativeVolume {
-            normalized: f32::NAN,
-        },
+    for (nan_col, expected_bg) in [
+        (
+            TreemapColor::MarketDelta {
+                normalized: f32::NAN,
+            },
+            dark.palette.control,
+        ),
+        (
+            TreemapColor::FundingApr {
+                normalized: f32::INFINITY,
+            },
+            dark.palette.section_card,
+        ),
+        (
+            TreemapColor::RelativeVolume {
+                normalized: f32::NAN,
+            },
+            dark.palette.section_card,
+        ),
     ] {
         let (bg, fg) = resolve_treemap_tile_colors(&dark, nan_col, false, false);
-        assert_eq!(bg, dark.palette.control);
+        assert_eq!(bg, expected_bg);
         assert!(wcag_contrast_ratio(fg, blend_over(bg, backdrop)) >= 4.5);
+        let (hov_bg, hov_fg) = resolve_treemap_tile_colors(&dark, nan_col, true, false);
+        assert_eq!(hov_bg, dark.palette.control_hover);
+        assert!(wcag_contrast_ratio(hov_fg, blend_over(hov_bg, backdrop)) >= 4.5);
     }
+
+    let (rvol_low, _) = resolve_treemap_tile_colors(
+        &dark,
+        TreemapColor::RelativeVolume { normalized: 0.11 },
+        false,
+        false,
+    );
+    assert_eq!(rvol_low, dark.palette.section_card);
+    let (rvol_low_hov, _) = resolve_treemap_tile_colors(
+        &dark,
+        TreemapColor::RelativeVolume { normalized: 0.11 },
+        true,
+        false,
+    );
+    assert_eq!(rvol_low_hov, dark.palette.control_hover);
+    let (rvol_high, _) = resolve_treemap_tile_colors(
+        &dark,
+        TreemapColor::RelativeVolume { normalized: 1.0 },
+        false,
+        false,
+    );
+    assert!(rvol_high.alpha() >= 0.50 && rvol_high.alpha() <= 0.84);
+    let (rvol_high_hov, _) = resolve_treemap_tile_colors(
+        &dark,
+        TreemapColor::RelativeVolume { normalized: 1.0 },
+        true,
+        false,
+    );
+    assert!(rvol_high_hov.alpha() <= 0.84);
+
+    let (fund_neg, _) = resolve_treemap_tile_colors(
+        &dark,
+        TreemapColor::FundingApr { normalized: -1.0 },
+        false,
+        false,
+    );
+    let (fund_pos, _) = resolve_treemap_tile_colors(
+        &dark,
+        TreemapColor::FundingApr { normalized: 1.0 },
+        false,
+        false,
+    );
+    let [neg_r, _, neg_b, _] = fund_neg.linear_rgba();
+    let [pos_r, _, pos_b, _] = fund_pos.linear_rgba();
+    assert!(neg_b > neg_r);
+    assert!(pos_r > pos_b);
+    let (fund_pos_hov, _) = resolve_treemap_tile_colors(
+        &dark,
+        TreemapColor::FundingApr { normalized: 1.0 },
+        true,
+        false,
+    );
+    assert!(fund_pos_hov.alpha() <= 0.84);
 }
 
 #[test]
@@ -546,6 +613,7 @@ fn treemap_grouped_3line_callbacks_and_zero_layout_hover_search_dim() {
     groups[0].color = TreemapColor::funding_apr(40.0, 50.0);
     groups[1].title = "Fin".into();
     groups[1].meta = "-1.2%".into();
+    groups[1].color = TreemapColor::FundingApr { normalized: 0.0 };
     groups[2].color = TreemapColor::relative_volume(2.5, 3.0);
     items[0].detail = "$29.1B".into();
     {
@@ -569,6 +637,39 @@ fn treemap_grouped_3line_callbacks_and_zero_layout_hover_search_dim() {
         .rect;
     assert_ne!(prev_xom_rect, next_xom_rect);
     let _ = app.step_window(wid, 16.0).expect("grouped update");
+
+    groups[0].color = TreemapColor::RelativeVolume { normalized: 0.40 };
+    groups[1].color = TreemapColor::RelativeVolume { normalized: 0.10 };
+    groups[2].color = TreemapColor::MarketDelta { normalized: 0.0 };
+    {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let _ = pool.sync_with_mode(
+            &mut ctx,
+            &items,
+            &groups,
+            LogicalSize::new(px(640.0), px(420.0)),
+            50,
+            TreemapFitMode::KeepAllHideOverflowLabels,
+            Some(0),
+        );
+        let p = theme.palette;
+        for (g_idx, expected_col) in [
+            (0usize, p.accent),
+            (1usize, p.text_muted),
+            (2usize, p.text_muted),
+        ] {
+            let hdr = pool.group_header_node(g_idx).expect("hdr");
+            let meta_node = ctx.window.children(hdr)[1];
+            let meta_col = ctx
+                .window
+                .text_content(meta_node)
+                .and_then(|c| c.style_override.as_ref())
+                .map(|s| s.color);
+            assert_eq!(meta_col, Some(expected_col));
+        }
+    }
+    let _ = app.step_window(wid, 16.0).expect("group meta colors");
 
     {
         let w = app.window_mut(wid).expect("w");
@@ -600,6 +701,16 @@ fn treemap_grouped_3line_callbacks_and_zero_layout_hover_search_dim() {
 
 #[test]
 fn treemap_wday_narrow_tile_adaptive_padding_and_grouped_prune() {
+    assert_eq!(TREEMAP_GUTTER, 2.0);
+    assert_eq!(TREEMAP_GROUP_GUTTER, 2.0);
+    assert_eq!(TREEMAP_GROUP_PAD_X, 1.0);
+    assert_eq!(TREEMAP_GROUP_PAD_BOTTOM, 1.0);
+    assert_eq!(MIN_TITLE_FS, 8.0);
+    assert_eq!(MAX_TITLE_FS, 30.0);
+    assert_eq!(MIN_SUBTITLE_FS, 8.0);
+    assert_eq!(MAX_SUBTITLE_FS, 18.0);
+    assert_eq!(MIN_DETAIL_FS, 9.0);
+    assert_eq!(MAX_DETAIL_FS, 15.0);
     assert_eq!(tile_pad_x(34.0), COMPACT_TILE_PAD_X);
     assert_eq!(tile_pad_x(55.9), COMPACT_TILE_PAD_X);
     assert_eq!(tile_pad_x(56.0), TILE_PAD_X);

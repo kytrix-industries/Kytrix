@@ -333,7 +333,7 @@ fn all_20_widgets_mount_render_switch_theme_and_locale_and_settle_idle_headlessl
 #[test]
 fn plain_widgets_omit_default_chrome_title_and_split_headers_preserve_left_right_geometry() {
     let i18n = i18n_locales::catalog::embedded();
-    let split_header_ids = ["kytrix.market_indices", "kytrix.market_heatmap"];
+    let split_header_ids = ["kytrix.market_indices"];
     let plain_entries: Vec<(WidgetId, &'static str)> = build_registry()
         .expect("catalogue")
         .iter()

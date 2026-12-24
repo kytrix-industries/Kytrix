@@ -23,18 +23,18 @@ use crate::{
 };
 
 pub const TREEMAP_GUTTER: f32 = 2.0;
-pub const TREEMAP_GROUP_GUTTER: f32 = 4.0;
+pub const TREEMAP_GROUP_GUTTER: f32 = 2.0;
 pub const TREEMAP_GROUP_HEADER_H: f32 = 20.0;
-pub const TREEMAP_GROUP_PAD_X: f32 = 2.0;
-pub const TREEMAP_GROUP_PAD_BOTTOM: f32 = 2.0;
+pub const TREEMAP_GROUP_PAD_X: f32 = 1.0;
+pub const TREEMAP_GROUP_PAD_BOTTOM: f32 = 1.0;
 pub const MIN_GROUP_HEADER_W: f32 = 40.0;
 pub const MIN_GROUP_BODY_H: f32 = 16.0;
 pub const MIN_TITLE_FS: f32 = 8.0;
-pub const MAX_TITLE_FS: f32 = 26.0;
+pub const MAX_TITLE_FS: f32 = 30.0;
 pub const MIN_SUBTITLE_FS: f32 = 8.0;
-pub const MAX_SUBTITLE_FS: f32 = 16.0;
+pub const MAX_SUBTITLE_FS: f32 = 18.0;
 pub const MIN_DETAIL_FS: f32 = 9.0;
-pub const MAX_DETAIL_FS: f32 = 13.0;
+pub const MAX_DETAIL_FS: f32 = 15.0;
 pub const TILE_PAD_X: f32 = 4.0;
 pub const COMPACT_TILE_PAD_X: f32 = 2.0;
 pub const COMPACT_TILE_WIDTH_THRESHOLD: f32 = 56.0;
@@ -268,39 +268,43 @@ pub fn resolve_treemap_tile_colors(
         TreemapColor::FundingApr { normalized } => {
             let t = finite_clamp_f32(normalized, -1.0, 1.0, 0.0);
             if t.abs() <= 1e-4 {
-                if hovered { p.control_hover } else { p.control }
+                if hovered {
+                    p.control_hover
+                } else {
+                    p.section_card
+                }
             } else {
-                let hue = if t < 0.0 {
-                    p.info
-                } else {
-                    lerp_color(p.warning, p.danger, clamp_f32((t - 0.25) / 0.75, 0.0, 1.0))
-                };
                 let mag = t.abs().powf(0.75);
-                let alpha = if hovered {
-                    clamp_f32(0.32 + mag * 0.60, 0.32, 0.92)
+                let hue = if t < 0.0 {
+                    lerp_color(p.chart_series[1], p.chart_series[3], 0.45)
                 } else {
-                    0.18 + mag * 0.60
+                    lerp_color(p.chart_series[0], p.warning, 0.35 * mag)
+                };
+                let base_alpha = 0.16 + mag * 0.50;
+                let alpha = if hovered {
+                    clamp_f32(base_alpha + 0.14, 0.30, 0.84)
+                } else {
+                    base_alpha
                 };
                 hue.with_opacity(alpha)
             }
         }
         TreemapColor::RelativeVolume { normalized } => {
             let t = finite_clamp_f32(normalized, 0.0, 1.0, 0.0);
-            if t < 0.15 {
-                if hovered { p.control_hover } else { p.control }
+            if t < 0.12 {
+                if hovered {
+                    p.control_hover
+                } else {
+                    p.section_card
+                }
             } else {
-                let u = clamp_f32((t - 0.15) / 0.85, 0.0, 1.0);
-                let hue = if u < 0.4 {
-                    lerp_color(p.info, p.warning, u / 0.4)
-                } else if u < 0.75 {
-                    lerp_color(p.warning, p.severity_scale[2], (u - 0.4) / 0.35)
-                } else {
-                    lerp_color(p.severity_scale[2], p.severity_scale[3], (u - 0.75) / 0.25)
-                };
+                let u = clamp_f32((t - 0.12) / 0.88, 0.0, 1.0);
+                let hue = lerp_color(p.accent, p.chart_series[0], u);
+                let base_alpha = 0.14 + u * 0.54;
                 let alpha = if hovered {
-                    clamp_f32(0.32 + u * 0.58, 0.32, 0.90)
+                    clamp_f32(base_alpha + 0.14, 0.28, 0.84)
                 } else {
-                    0.20 + u * 0.56
+                    base_alpha
                 };
                 hue.with_opacity(alpha)
             }
@@ -364,23 +368,19 @@ fn group_meta_color(theme: &Theme, color: TreemapColor) -> Color {
         TreemapColor::FundingApr { normalized } => {
             let t = finite_clamp_f32(normalized, -1.0, 1.0, 0.0);
             if t < -1e-4 {
-                p.info
-            } else if t > 0.5 {
-                p.danger
+                p.chart_series[3]
             } else if t > 1e-4 {
-                p.warning
+                p.chart_series[0]
             } else {
                 p.text_muted
             }
         }
         TreemapColor::RelativeVolume { normalized } => {
             let t = finite_clamp_f32(normalized, 0.0, 1.0, 0.0);
-            if t >= 0.75 {
-                p.severity_scale[2]
-            } else if t >= 0.45 {
-                p.warning
-            } else if t >= 0.15 {
-                p.info
+            if t >= 0.60 {
+                p.chart_series[0]
+            } else if t >= 0.25 {
+                p.accent
             } else {
                 p.text_muted
             }
@@ -698,7 +698,7 @@ fn fit_tile_typography(
     };
     let title_lh = t_metrics.line_height_per_px();
     let area_fs = clamp_f32(
-        (rect.size.width.0 * rect.size.height.0 / total_area).sqrt() * 44.0,
+        (rect.size.width.0 * rect.size.height.0 / total_area).sqrt() * 56.0,
         MIN_TITLE_FS,
         MAX_TITLE_FS,
     );
@@ -708,7 +708,7 @@ fn fit_tile_typography(
     let mut title_h = 0.0f32;
     let mut sub_h = 0.0f32;
     let subtitle_font_size = if !item.subtitle.is_empty() {
-        let sub_cand = clamp_f32((title_fs * 0.72).floor(), MIN_SUBTITLE_FS, MAX_SUBTITLE_FS);
+        let sub_cand = clamp_f32((title_fs * 0.76).floor(), MIN_SUBTITLE_FS, MAX_SUBTITLE_FS);
         let unit_sub_w = s_metrics.measure_unit_width(&item.subtitle);
         let (sw, sh) = s_metrics.measure_size(unit_sub_w, sub_cand);
         let (_, th) = t_metrics.measure_size(unit_title_w, title_fs);
@@ -724,7 +724,7 @@ fn fit_tile_typography(
         && !item.detail.is_empty()
     {
         let d_metrics = detail_metrics();
-        let det_cand = clamp_f32((sub_fs * 0.85).floor(), MIN_DETAIL_FS, MAX_DETAIL_FS);
+        let det_cand = clamp_f32((sub_fs * 0.88).floor(), MIN_DETAIL_FS, MAX_DETAIL_FS);
         let unit_det_w = d_metrics.measure_unit_width(&item.detail);
         let (dw, dh) = d_metrics.measure_size(unit_det_w, det_cand);
         (avail_w >= dw && avail_h >= title_h + sub_h + dh + 2.0 * TILE_LINE_GAP).then_some(det_cand)
