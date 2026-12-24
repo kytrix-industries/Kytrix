@@ -22,7 +22,8 @@ use crate::{
     viewport::{EtfViewport, EtfXProjection, VisibleRange},
 };
 
-pub const MAX_HUD_TOKENS: usize = 6;
+pub const MAX_FLOW_LEGEND_ITEMS: usize = 3;
+pub const MAX_ISSUERS_LEGEND_ITEMS: usize = 5;
 pub const HUD_TOP_CLEARANCE_PX: f32 = 24.0;
 pub const PLOT_PAD_X: f32 = 8.0;
 pub const PLOT_PAD_BOTTOM: f32 = 8.0;
@@ -59,50 +60,52 @@ pub struct XTick {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct HudToken {
-    pub swatch: Option<Color>,
+pub struct LegendItem {
+    pub swatch: Color,
     pub label: SmolStr,
-    pub value: SmolStr,
-    pub color: Color,
 }
 
-impl Default for HudToken {
+impl Default for LegendItem {
     fn default() -> Self {
         Self {
-            swatch: None,
+            swatch: Color::TRANSPARENT,
             label: SmolStr::new_static(""),
-            value: SmolStr::new_static(""),
-            color: Color::TRANSPARENT,
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct HudSnapshot {
-    pub tokens: [HudToken; MAX_HUD_TOKENS],
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FlowLegend {
+    pub items: [LegendItem; MAX_FLOW_LEGEND_ITEMS],
     pub len: usize,
-    pub time_label: SmolStr,
-    pub has_time: bool,
 }
 
-impl Default for HudSnapshot {
-    fn default() -> Self {
-        Self {
-            tokens: std::array::from_fn(|_| HudToken::default()),
-            len: 0,
-            time_label: SmolStr::new_static(""),
-            has_time: false,
-        }
-    }
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct IssuersLegend {
+    pub items: [LegendItem; MAX_ISSUERS_LEGEND_ITEMS],
+    pub len: usize,
 }
 
-impl HudSnapshot {
-    pub fn push(&mut self, token: HudToken) {
-        if self.len < MAX_HUD_TOKENS {
-            self.tokens[self.len] = token;
-            self.len += 1;
-        }
-    }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlowHoverCardData {
+    pub net_flow: Option<f64>,
+    pub cum_flow: Option<f64>,
+    pub ma_value: Option<(EtfMaPeriod, f64)>,
+    pub breakdown: Option<BarIssuerBreakdown>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct IssuersHoverEntry {
+    pub ticker_idx: u8,
+    pub color_slot: u8,
+    pub daily_flow: Option<f64>,
+    pub cum_flow: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct IssuersHoverCardData {
+    pub entries: [IssuersHoverEntry; MAX_ISSUERS_LEGEND_ITEMS],
+    pub len: u8,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -119,7 +122,7 @@ pub struct FlowBaseScene {
     pub right_axis: Option<YAxisGeometry>,
     pub x_ticks: Vec<XTick>,
     pub latest_right_badge: Option<(f32, SmolStr, Color)>,
-    pub rest_hud: HudSnapshot,
+    pub legend: FlowLegend,
     pub proj: EtfXProjection,
     pub visible: VisibleRange,
     pub plot: PlotRect,
@@ -139,8 +142,7 @@ pub struct FlowHoverFrame {
     pub left_pill: Option<(f32, SmolStr, Color)>,
     pub right_pill: Option<(f32, SmolStr, Color)>,
     pub x_pill: (f32, SmolStr),
-    pub hud: HudSnapshot,
-    pub breakdown: Option<BarIssuerBreakdown>,
+    pub card: Option<FlowHoverCardData>,
 }
 
 #[derive(Clone, Debug)]
@@ -149,7 +151,7 @@ pub struct IssuersBaseScene {
     pub right_axis: YAxisGeometry,
     pub x_ticks: Vec<XTick>,
     pub latest_right_badge: Option<(f32, SmolStr, Color)>,
-    pub rest_hud: HudSnapshot,
+    pub legend: IssuersLegend,
     pub proj: EtfXProjection,
     pub day_start: usize,
     pub day_end: usize,
@@ -161,10 +163,11 @@ pub struct IssuersHoverFrame {
     pub day_index: usize,
     pub snapped_x: f32,
     pub crosshair_y: f32,
+    pub anchor_y: f32,
     pub hover_content: ChartContent,
     pub right_pill: (f32, SmolStr, Color),
     pub x_pill: (f32, SmolStr),
-    pub hud: HudSnapshot,
+    pub card: IssuersHoverCardData,
 }
 
 pub fn make_plot_rect(canvas_w: f32, canvas_h: f32) -> PlotRect {
@@ -290,7 +293,7 @@ pub fn build_flow_base_scene(
             right_axis: None,
             x_ticks: Vec::new(),
             latest_right_badge: None,
-            rest_hud: HudSnapshot::default(),
+            legend: FlowLegend::default(),
             proj: x_proj,
             visible,
             plot,
@@ -664,13 +667,11 @@ pub fn build_flow_base_scene(
     });
 
     let x_ticks = compute_bar_x_ticks(&input.proj.bars, input.proj.granularity, &x_proj, visible);
-    let rest_idx = visible.end.saturating_sub(1);
-    let rest_hud = build_flow_hud(
-        input.proj,
-        rest_idx,
+    let legend = build_flow_legend(
+        input.bar_mode,
         input.show_cumulative,
+        input.proj.granularity,
         input.ma_period,
-        false,
         theme,
         input.lang,
     );
@@ -681,7 +682,7 @@ pub fn build_flow_base_scene(
         right_axis,
         x_ticks,
         latest_right_badge,
-        rest_hud,
+        legend,
         proj: x_proj,
         visible,
         plot,
@@ -929,15 +930,6 @@ pub fn evaluate_flow_hover_with_cached_breakdown(
     });
 
     let x_label = format_bar_period_label(input.proj.granularity, bar.start_date, bar.end_date);
-    let hud = build_flow_hud(
-        input.proj,
-        bar_index,
-        base.show_cumulative,
-        base.ma_period,
-        true,
-        theme,
-        input.lang,
-    );
     let breakdown = (is_pointer_hover && input.proj.selected_count > 1).then(|| {
         if let Some((cached_idx, cached)) = cached_breakdown
             && cached_idx == bar_index
@@ -945,6 +937,29 @@ pub fn evaluate_flow_hover_with_cached_breakdown(
             cached
         } else {
             input.proj.bar_breakdown(bar_index, input.matrix)
+        }
+    });
+    let card = is_pointer_hover.then(|| {
+        let ma_value = if input.proj.granularity == EtfGranularity::Daily {
+            match base.ma_period {
+                EtfMaPeriod::Off => None,
+                EtfMaPeriod::Days7 => bar.ma7.is_finite().then_some((EtfMaPeriod::Days7, bar.ma7)),
+                EtfMaPeriod::Days30 => bar
+                    .ma30
+                    .is_finite()
+                    .then_some((EtfMaPeriod::Days30, bar.ma30)),
+            }
+        } else {
+            None
+        };
+        FlowHoverCardData {
+            net_flow: bar.has_any_present.then_some(bar.net_flow),
+            cum_flow: base
+                .show_cumulative
+                .then_some(bar.cum_flow)
+                .filter(|v| v.is_finite()),
+            ma_value,
+            breakdown,
         }
     });
 
@@ -958,8 +973,7 @@ pub fn evaluate_flow_hover_with_cached_breakdown(
         left_pill,
         right_pill,
         x_pill: (snapped_x, x_label),
-        hud,
-        breakdown,
+        card,
     })
 }
 
@@ -1079,7 +1093,7 @@ pub fn build_issuers_base_scene(
             },
             x_ticks: Vec::new(),
             latest_right_badge: None,
-            rest_hud: HudSnapshot::default(),
+            legend: IssuersLegend::default(),
             proj: x_proj,
             day_start,
             day_end,
@@ -1190,14 +1204,14 @@ pub fn build_issuers_base_scene(
     });
 
     let x_ticks = compute_day_x_ticks(&input.matrix.dates[day_start..day_end], &x_proj);
-    let rest_hud = build_issuers_hud(input.matrix, input.proj, latest_day, false, theme);
+    let legend = build_issuers_legend(input.matrix, input.proj, theme);
 
     IssuersBaseScene {
         content,
         right_axis,
         x_ticks,
         latest_right_badge,
-        rest_hud,
+        legend,
         proj: x_proj,
         day_start,
         day_end,
@@ -1237,13 +1251,20 @@ pub fn evaluate_issuers_hover(input: IssuersHoverInput<'_>) -> Option<IssuersHov
 
     let mut hover_content = ChartContent::new();
     let mut beacons = Vec::with_capacity(5);
+    let mut card = IssuersHoverCardData::default();
+    let mut anchor_y = crosshair_y;
     for (slot, entry) in input.proj.top5.iter().enumerate() {
         let Some(ti) = entry else {
             continue;
         };
-        let val = input.matrix.ticker_cum_slice(usize::from(*ti))[day_index];
-        if val.is_finite() {
-            let y = value_to_y_band(val, scale.min, scale.max, draw_top, draw_bottom);
+        let t_idx = usize::from(*ti);
+        let cum_flow = input.matrix.ticker_cum_slice(t_idx)[day_index];
+        let daily_flow = input.matrix.flow(day_index, t_idx);
+        if cum_flow.is_finite() {
+            let y = value_to_y_band(cum_flow, scale.min, scale.max, draw_top, draw_bottom);
+            if slot == 0 {
+                anchor_y = clamp_f32(y, draw_top, draw_bottom);
+            }
             beacons.push(
                 DiscInstance::new(
                     LogicalPoint::new(px(snapped_x), px(y)),
@@ -1252,6 +1273,16 @@ pub fn evaluate_issuers_hover(input: IssuersHoverInput<'_>) -> Option<IssuersHov
                 )
                 .with_glow(glow.beacon_width * 0.75, glow.beacon_alpha * 0.8),
             );
+        }
+        let len_idx = usize::from(card.len);
+        if len_idx < MAX_ISSUERS_LEGEND_ITEMS {
+            card.entries[len_idx] = IssuersHoverEntry {
+                ticker_idx: *ti,
+                color_slot: slot as u8,
+                daily_flow,
+                cum_flow,
+            };
+            card.len += 1;
         }
     }
     if !beacons.is_empty() {
@@ -1265,114 +1296,89 @@ pub fn evaluate_issuers_hover(input: IssuersHoverInput<'_>) -> Option<IssuersHov
         base.right_axis.accent_color,
     );
     let x_pill = (snapped_x, format_header_date(input.matrix.dates[day_index]));
-    let hud = build_issuers_hud(input.matrix, input.proj, day_index, true, theme);
 
     Some(IssuersHoverFrame {
         day_index,
         snapped_x,
         crosshair_y,
+        anchor_y,
         hover_content,
         right_pill,
         x_pill,
-        hud,
+        card,
     })
 }
 
-fn build_flow_hud(
-    proj: &EtfProjection,
-    bar_idx: usize,
+pub fn build_flow_legend(
+    bar_mode: EtfBarMode,
     show_cumulative: bool,
+    granularity: EtfGranularity,
     ma_period: EtfMaPeriod,
-    has_time: bool,
     theme: &Theme,
     lang: &LanguageState,
-) -> HudSnapshot {
-    let mut hud = HudSnapshot::default();
-    let Some(bar) = proj.bars.get(bar_idx) else {
-        return hud;
+) -> FlowLegend {
+    let mut legend = FlowLegend::default();
+    let (mode_swatch, mode_label) = match bar_mode {
+        EtfBarMode::Net => (
+            theme.market_color(true),
+            lang.text("widget.crypto_etf.mode_net"),
+        ),
+        EtfBarMode::Stacked => (
+            theme.palette.accent,
+            lang.text("widget.crypto_etf.mode_stacked"),
+        ),
     };
-    hud.has_time = has_time;
-    if has_time {
-        hud.time_label = format_bar_period_label(proj.granularity, bar.start_date, bar.end_date);
-    }
-
-    let net_label = lang.text("widget.crypto_etf.mode_net");
-    let (net_val, net_col) = if bar.has_any_present {
-        (
-            format_signed_money(bar.net_flow),
-            flow_value_color(bar.net_flow, theme),
-        )
-    } else {
-        (SmolStr::new_static("--"), theme.palette.text_muted)
+    legend.items[0] = LegendItem {
+        swatch: mode_swatch,
+        label: mode_label,
     };
-    hud.push(HudToken {
-        swatch: None,
-        label: net_label,
-        value: net_val,
-        color: net_col,
-    });
+    legend.len = 1;
 
-    if show_cumulative {
-        let cum_col = theme.series_color(0);
-        hud.push(HudToken {
-            swatch: Some(cum_col),
+    if show_cumulative && legend.len < MAX_FLOW_LEGEND_ITEMS {
+        legend.items[legend.len] = LegendItem {
+            swatch: theme.series_color(0),
             label: lang.text("widget.crypto_etf.col_cumulative"),
-            value: format_signed_money(bar.cum_flow),
-            color: theme.palette.text_primary,
-        });
-    }
-
-    if proj.granularity == EtfGranularity::Daily && ma_period != EtfMaPeriod::Off {
-        let ma_val = match ma_period {
-            EtfMaPeriod::Off => f64::NAN,
-            EtfMaPeriod::Days7 => bar.ma7,
-            EtfMaPeriod::Days30 => bar.ma30,
         };
-        if ma_val.is_finite() {
-            let ma_col = theme.series_color(1);
-            hud.push(HudToken {
-                swatch: Some(ma_col),
-                label: ma_period.localized_label(lang),
-                value: format_signed_money(ma_val),
-                color: theme.palette.text_primary,
-            });
-        }
+        legend.len += 1;
     }
 
-    hud
+    if granularity == EtfGranularity::Daily
+        && ma_period != EtfMaPeriod::Off
+        && legend.len < MAX_FLOW_LEGEND_ITEMS
+    {
+        legend.items[legend.len] = LegendItem {
+            swatch: theme.series_color(1),
+            label: ma_period.localized_label(lang),
+        };
+        legend.len += 1;
+    }
+
+    legend
 }
 
-fn build_issuers_hud(
+pub fn build_issuers_legend(
     matrix: &EtfAssetMatrix,
     proj: &EtfProjection,
-    day_index: usize,
-    has_time: bool,
     theme: &Theme,
-) -> HudSnapshot {
-    let mut hud = HudSnapshot::default();
-    let Some(&date) = matrix.dates.get(day_index) else {
-        return hud;
-    };
-    hud.has_time = has_time;
-    if has_time {
-        hud.time_label = format_header_date(date);
-    }
+) -> IssuersLegend {
+    let mut legend = IssuersLegend::default();
     for (slot, entry) in proj.top5.iter().enumerate() {
         let Some(ti) = entry else {
             continue;
         };
         let t_idx = usize::from(*ti);
-        let ticker = matrix.tickers[t_idx].clone();
-        let val = matrix.ticker_cum_slice(t_idx)[day_index];
-        let col = theme.series_color(slot);
-        hud.push(HudToken {
-            swatch: Some(col),
-            label: ticker,
-            value: format_signed_money(val),
-            color: flow_value_color(val, theme),
-        });
+        let Some(ticker) = matrix.tickers.get(t_idx) else {
+            continue;
+        };
+        if legend.len < MAX_ISSUERS_LEGEND_ITEMS {
+            legend.items[legend.len] = LegendItem {
+                swatch: theme.series_color(slot),
+                label: ticker.clone(),
+            };
+            legend.len += 1;
+        }
     }
-    hud
+    legend
 }
 
 fn clamp_bar_span(val_y: f32, zero_y: f32, flow: f64) -> (f32, f32) {

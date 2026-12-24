@@ -324,13 +324,14 @@ fn crypto_etf_filter_granularity_toggle_zero_node_churn() {
         churn = churn.max(harness.dom_nodes().len().abs_diff(baseline) as u64);
     }
 
-    harness.click_a11y(accesskit::Role::Tab, "Issuers");
+    harness.click_a11y(accesskit::Role::ComboBox, "All");
+    harness.pump_until_idle(20);
+    harness.click_a11y(accesskit::Role::ListBoxOption, "ETF00");
+    harness.pump_until_idle(20);
+    harness.key_tap(KeyCode::Escape, Modifiers::empty());
     harness.pump_until_idle(20);
     churn = churn.max(harness.dom_nodes().len().abs_diff(baseline) as u64);
-    harness.click_a11y(accesskit::Role::CheckBox, "ETF00");
-    harness.pump_until_idle(20);
-    churn = churn.max(harness.dom_nodes().len().abs_diff(baseline) as u64);
-    harness.click_a11y(accesskit::Role::CheckBox, "ETF00");
+    harness.click_a11y(accesskit::Role::Button, "Clear selection");
     harness.pump_until_idle(20);
     churn = churn.max(harness.dom_nodes().len().abs_diff(baseline) as u64);
 
@@ -469,8 +470,26 @@ fn crypto_etf_live_snapshot_push_zero_node_churn() {
 #[test]
 fn crypto_etf_unmount_zero_portal_leaks() {
     let (mut harness, _hub, pane_id, _ws_a, ws_b) = spawn_stress_harness();
-    let hover_card_root = etf_widget(&harness, &pane_id).flow_hover_card_root();
+    let flow_hover_card_root = etf_widget(&harness, &pane_id).flow_hover_card_root();
+    let issuers_hover_card_root = etf_widget(&harness, &pane_id).issuers_hover_card_root();
 
+    harness.click_a11y(accesskit::Role::Tab, "Issuers");
+    harness.pump_until_idle(20);
+    let issuers_chart = find_node_by_a11y(
+        harness.window(),
+        accesskit::Role::Canvas,
+        "Cumulative comparison",
+    )
+    .expect("issuers chart");
+    harness.hover(
+        issuers_chart.x + issuers_chart.width * 0.5,
+        issuers_chart.y + issuers_chart.height * 0.5,
+    );
+    harness.pump_until_idle(20);
+    assert!(etf_widget(&harness, &pane_id).is_issuers_hover_card_visible());
+
+    harness.click_a11y(accesskit::Role::Tab, "Flow");
+    harness.pump_until_idle(20);
     let canvas =
         find_node_by_a11y(harness.window(), accesskit::Role::Canvas, "ETF chart").expect("canvas");
     harness.hover(
@@ -504,11 +523,14 @@ fn crypto_etf_unmount_zero_portal_leaks() {
     }
     harness.pump_until_idle(30);
 
-    assert!(!harness.window().is_alive(hover_card_root));
-    assert!(
-        !harness.dom_nodes().iter().any(|n| n.id == hover_card_root
-            || is_descendant_of(harness.window(), n.id, hover_card_root))
-    );
+    assert!(!harness.window().is_alive(flow_hover_card_root));
+    assert!(!harness.window().is_alive(issuers_hover_card_root));
+    assert!(!harness.dom_nodes().iter().any(|n| {
+        n.id == flow_hover_card_root
+            || n.id == issuers_hover_card_root
+            || is_descendant_of(harness.window(), n.id, flow_hover_card_root)
+            || is_descendant_of(harness.window(), n.id, issuers_hover_card_root)
+    }));
     assert!(
         !harness
             .dom_nodes()
@@ -516,4 +538,190 @@ fn crypto_etf_unmount_zero_portal_leaks() {
             .any(|n| n.text.as_deref() == Some("Bar mode"))
     );
     let _ = KeyCode::Escape;
+}
+
+#[test]
+fn crypto_etf_flow_hover_steady_state_zero_layout() {
+    let (mut harness, _hub, pane_id, _ws_a, _ws_b) = spawn_stress_harness();
+    let canvas =
+        find_node_by_a11y(harness.window(), accesskit::Role::Canvas, "ETF chart").expect("canvas");
+    harness.hover(
+        canvas.x + canvas.width * 0.45,
+        canvas.y + canvas.height * 0.5,
+    );
+    harness.pump_until_idle(30);
+    assert!(etf_widget(&harness, &pane_id).is_flow_hover_card_visible());
+
+    let baseline = harness.dom_nodes().len();
+    let base_before = etf_widget(&harness, &pane_id).flow_base_builds();
+    for step in 1..=20usize {
+        let x = canvas.x + canvas.width * (0.45 + 0.02 * (step as f32));
+        let y = canvas.y + canvas.height * 0.48;
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(x), px(y)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        assert!(
+            !out.did_layout,
+            "steady-state flow hover caused layout at step {step}"
+        );
+        assert_eq!(
+            etf_widget(&harness, &pane_id).flow_base_builds(),
+            base_before
+        );
+        assert_eq!(harness.dom_nodes().len(), baseline);
+    }
+}
+
+#[test]
+fn crypto_etf_issuers_hover_zero_base_rebuilds_and_zero_layout() {
+    let (mut harness, _hub, pane_id, _ws_a, _ws_b) = spawn_stress_harness();
+    harness.click_a11y(accesskit::Role::Tab, "Issuers");
+    harness.pump_until_idle(30);
+
+    let chart = find_node_by_a11y(
+        harness.window(),
+        accesskit::Role::Canvas,
+        "Cumulative comparison",
+    )
+    .expect("issuers chart");
+    harness.hover(chart.x + chart.width * 0.30, chart.y + chart.height * 0.5);
+    harness.pump_until_idle(30);
+    assert!(etf_widget(&harness, &pane_id).is_issuers_hover_card_visible());
+
+    let baseline = harness.dom_nodes().len();
+    let base_before = etf_widget(&harness, &pane_id).issuers_base_builds();
+    for step in 1..=20usize {
+        let x = chart.x + chart.width * (0.30 + 0.025 * (step as f32));
+        let y = chart.y + chart.height * 0.5;
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(x), px(y)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        assert!(
+            !out.did_layout,
+            "steady-state issuers hover caused layout at step {step}"
+        );
+        assert_eq!(
+            etf_widget(&harness, &pane_id).issuers_base_builds(),
+            base_before
+        );
+        assert_eq!(harness.dom_nodes().len(), baseline);
+    }
+}
+
+#[test]
+fn crypto_etf_tall_4k_ledger_scroll_zero_node_churn() {
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.state.write().etf = Ok(Some(build_stress_snapshot(120, 26, false)));
+    hub.set_entitlements(Some(SessionEntitlements {
+        revision: 1,
+        plan: PlanCode::Pro,
+        features: PlanFeatures {
+            crypto_etf: true,
+            ..PlanFeatures::default()
+        },
+        next_change_at: None,
+    }));
+
+    let mut registry = WidgetRegistry::new();
+    registry
+        .register_widget::<CryptoEtfWidget>()
+        .expect("register crypto_etf");
+    let pane_id = PaneId::generate();
+    let ws_id = WorkspaceId::generate();
+    let doc = WorkspacesDocument {
+        schema_version: WORKSPACES_SCHEMA_VERSION,
+        active: Some(ws_id.clone()),
+        entries: vec![WorkspaceEntry {
+            id: ws_id,
+            name: SmolStr::new_static("Tall4KPerf"),
+            layout: WorkspaceLayout::Pane {
+                pane: PaneSpec {
+                    id: pane_id.clone(),
+                    content: PaneContentSpec::Widget {
+                        widget_id: SmolStr::new_static("kytrix.crypto_etf"),
+                        config: Some(
+                            VersionedWidgetConfig::encode(&CryptoEtfConfig::default())
+                                .expect("encode"),
+                        ),
+                    },
+                    follow_group: None,
+                },
+            },
+        }],
+        widget_defaults: Default::default(),
+    };
+
+    let hub_setup = Arc::clone(&hub);
+    let mut harness = WidgetHarness::for_workspace(
+        i18n_locales::catalog::embedded(),
+        registry,
+        doc,
+        LogicalSize::new(px(1600.0), px(1800.0)),
+        HeadlessBackend::Auto,
+        move |_rt, services, host| {
+            services
+                .insert::<dyn KytrixDataSource>(Arc::clone(&hub_setup) as Arc<dyn KytrixDataSource>);
+            host.account.set(Some(SmolStr::new_static("tall-perf")));
+        },
+    );
+
+    harness.pump_until(Duration::from_secs(5), |h| {
+        etf_widget(h, &pane_id)
+            .projection()
+            .is_some_and(|p| p.bars.len() == 120)
+    });
+    harness.pump_until_idle(60);
+
+    harness.click_a11y(accesskit::Role::Tab, "Ledger");
+    harness.pump_until_idle(60);
+
+    let ledger_vp = etf_widget(&harness, &pane_id).ledger_rows_viewport();
+    let visible_rows = harness
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| {
+            n.visible
+                && n.a11y_role == Some(accesskit::Role::Row)
+                && is_descendant_of(harness.window(), n.id, ledger_vp)
+        })
+        .count();
+    assert!(
+        visible_rows >= 60,
+        "expected >= 60 visible rows at 1600x1800, got {visible_rows}"
+    );
+
+    let mut non_idle = 0u64;
+    for _ in 0..10 {
+        let out = harness.pump_frame(16.6);
+        if !out.idle {
+            non_idle += 1;
+        }
+    }
+    assert_eq!(non_idle, 0);
+
+    let baseline = harness.dom_nodes().len();
+    let rect = harness.rect_of(ledger_vp);
+    let cx = rect.origin.x.value() + rect.size.width.value() * 0.5;
+    let cy = rect.origin.y.value() + rect.size.height.value() * 0.5;
+
+    let mut churn = 0u64;
+    for _ in 0..12 {
+        harness.wheel_px(cx, cy, 0.0, 140.0, Modifiers::empty());
+        churn = churn.max(harness.dom_nodes().len().abs_diff(baseline) as u64);
+        harness.wheel_px(cx, cy, 0.0, 140.0, Modifiers::SHIFT);
+        churn = churn.max(harness.dom_nodes().len().abs_diff(baseline) as u64);
+    }
+    harness.pump_until_idle(180);
+    churn = churn.max(harness.dom_nodes().len().abs_diff(baseline) as u64);
+    assert_eq!(churn, 0);
 }

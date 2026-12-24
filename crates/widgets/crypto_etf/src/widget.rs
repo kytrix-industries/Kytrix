@@ -137,6 +137,8 @@ pub struct CryptoEtfWidget {
     last_pane_size: (f32, f32),
     last_flow_plot_size: LogicalSize,
     last_issuers_plot_size: LogicalSize,
+    last_ledger_viewport_size: (f32, f32),
+    last_issuers_table_vp_h: f32,
 
     config: CryptoEtfConfig,
     snapshot: Option<Arc<EtfSnapshot>>,
@@ -230,6 +232,18 @@ impl CryptoEtfWidget {
 
     pub fn issuers_hover_chart_node(&self) -> NodeId {
         self.view.issuers().hover_chart_node()
+    }
+
+    pub fn issuers_hover_card_root(&self) -> NodeId {
+        self.view.issuers().hover_card_root()
+    }
+
+    pub fn is_issuers_hover_card_visible(&self) -> bool {
+        self.view.issuers().is_hover_card_visible()
+    }
+
+    pub fn issuers_rows_viewport(&self) -> NodeId {
+        self.view.issuers().rows_viewport()
     }
 
     pub fn ledger_rows_viewport(&self) -> NodeId {
@@ -521,7 +535,18 @@ impl CryptoEtfWidget {
             match action {
                 ViewAction::SelectView(next_view) => {
                     if self.config.view != next_view {
+                        let prev_view = self.config.view;
                         self.release_active_drag(ctx);
+                        if prev_view == EtfView::Flow {
+                            self.flow_hover_local = None;
+                            self.last_flow_hover_state = None;
+                            self.last_flow_hover_bar = None;
+                        }
+                        if prev_view == EtfView::Issuers {
+                            self.issuers_hover_local = None;
+                            self.last_issuers_hover_state = None;
+                            self.last_issuers_hover_day = None;
+                        }
                         self.config.view = next_view;
                         ctx.mark_config_dirty();
                         self.pending_dirty.insert(DirtyFlags::CONTROLS);
@@ -862,6 +887,9 @@ impl CryptoEtfWidget {
                         self.pending_dirty.insert(DirtyFlags::ISSUERS_BASE);
                         self.pending_dirty.insert(DirtyFlags::ISSUERS_HOVER);
                     } else {
+                        self.issuers_hover_local = None;
+                        self.last_issuers_hover_state = None;
+                        self.last_issuers_hover_day = None;
                         self.pending_dirty.insert(DirtyFlags::ISSUERS_TABLE);
                     }
                 }
@@ -876,36 +904,6 @@ impl CryptoEtfWidget {
                     ctx.mark_config_dirty();
                     self.pending_dirty.insert(DirtyFlags::ISSUERS_TABLE);
                 }
-                ViewAction::IssuersToggleTicker(ticker_idx) => {
-                    if let Some(matrix) = self.current_matrix()
-                        && ticker_idx < matrix.ticker_count()
-                        && matrix.ticker_count() > 1
-                    {
-                        let mut mask = self.config.selected_mask(&matrix);
-                        let bit = 1u64 << ticker_idx;
-                        if (mask & bit) != 0 {
-                            let next_mask = mask & !bit;
-                            if next_mask == 0 {
-                                continue;
-                            }
-                            mask = next_mask;
-                        } else {
-                            mask |= bit;
-                        }
-                        self.config.selected_funds.clear();
-                        let all_mask = matrix.all_tickers_mask();
-                        if mask != all_mask {
-                            for ti in 0..matrix.ticker_count() {
-                                if (mask & (1u64 << ti)) != 0 {
-                                    self.config.selected_funds.push(matrix.tickers[ti].clone());
-                                }
-                            }
-                        }
-                        ctx.mark_config_dirty();
-                        self.pending_dirty.insert(DirtyFlags::PROJECTION);
-                        self.pending_dirty.insert(DirtyFlags::CONTROLS);
-                    }
-                }
                 ViewAction::FocusIssuerInFlow(ticker_idx) => {
                     if let Some(matrix) = self.current_matrix()
                         && let Some(ticker) = matrix.tickers.get(ticker_idx)
@@ -919,19 +917,43 @@ impl CryptoEtfWidget {
                         self.config.view = EtfView::Flow;
                         self.pinned_highlight_bar = None;
                         self.flow_hover_local = None;
+                        self.last_flow_hover_state = None;
+                        self.last_flow_hover_bar = None;
+                        self.issuers_hover_local = None;
+                        self.last_issuers_hover_state = None;
+                        self.last_issuers_hover_day = None;
                         ctx.mark_config_dirty();
                         self.pending_dirty.insert(DirtyFlags::PROJECTION);
                         self.pending_dirty.insert(DirtyFlags::CONTROLS);
                     }
                 }
                 ViewAction::IssuersScrollDelta(delta_y) => {
-                    if self.view.issuers_mut().scroll_by(ctx.ui.window, delta_y) {
+                    if self.view.issuers_mut().scroll_by(
+                        ctx.ui.window,
+                        delta_y,
+                        self.last_pane_size.1,
+                    ) {
                         self.pending_dirty.insert(DirtyFlags::ISSUERS_SCROLL);
                     }
                 }
                 ViewAction::IssuersScrollTo(next_y) => {
-                    if self.view.issuers_mut().set_scroll_y(ctx.ui.window, next_y) {
+                    if self.view.issuers_mut().set_scroll_y(
+                        ctx.ui.window,
+                        next_y,
+                        self.last_pane_size.1,
+                    ) {
                         self.pending_dirty.insert(DirtyFlags::ISSUERS_SCROLL);
+                    }
+                }
+                ViewAction::IssuersTableViewportResized { height } => {
+                    if height.is_finite()
+                        && height > 1.0
+                        && (height - self.last_issuers_table_vp_h).abs() > 0.5
+                    {
+                        self.last_issuers_table_vp_h = height;
+                        if self.config.view == EtfView::Issuers {
+                            self.pending_dirty.insert(DirtyFlags::ISSUERS_SCROLL);
+                        }
                     }
                 }
                 ViewAction::IssuersPlotPointerMove(screen_pos) => {
@@ -960,8 +982,10 @@ impl CryptoEtfWidget {
                     delta_y,
                     shift,
                 } => {
+                    let pane_size = self.last_pane_size;
                     if let Some(ledger) = self.view.ledger_mut() {
-                        let (xc, yc) = ledger.scroll_by(ctx.ui.window, delta_x, delta_y, shift);
+                        let (xc, yc) =
+                            ledger.scroll_by(ctx.ui.window, delta_x, delta_y, shift, pane_size);
                         if xc {
                             self.pending_dirty.insert(DirtyFlags::LEDGER_HEADER_SUMMARY);
                             self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
@@ -971,18 +995,35 @@ impl CryptoEtfWidget {
                     }
                 }
                 ViewAction::LedgerScrollYTo(next_y) => {
+                    let pane_size = self.last_pane_size;
                     if let Some(ledger) = self.view.ledger_mut()
-                        && ledger.set_scroll_y(ctx.ui.window, next_y)
+                        && ledger.set_scroll_y(ctx.ui.window, next_y, pane_size)
                     {
                         self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
                     }
                 }
                 ViewAction::LedgerScrollXTo(next_x) => {
+                    let pane_size = self.last_pane_size;
                     if let Some(ledger) = self.view.ledger_mut()
-                        && ledger.set_scroll_x(ctx.ui.window, next_x)
+                        && ledger.set_scroll_x(ctx.ui.window, next_x, pane_size)
                     {
                         self.pending_dirty.insert(DirtyFlags::LEDGER_HEADER_SUMMARY);
                         self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
+                    }
+                }
+                ViewAction::LedgerViewportResized { width, height } => {
+                    if width.is_finite()
+                        && height.is_finite()
+                        && width > 1.0
+                        && height > 1.0
+                        && ((width - self.last_ledger_viewport_size.0).abs() > 0.5
+                            || (height - self.last_ledger_viewport_size.1).abs() > 0.5)
+                    {
+                        self.last_ledger_viewport_size = (width, height);
+                        if self.config.view == EtfView::Ledger {
+                            self.pending_dirty.insert(DirtyFlags::LEDGER_HEADER_SUMMARY);
+                            self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
+                        }
                     }
                 }
                 ViewAction::JumpToLedgerBar(bar_idx) => {
@@ -993,6 +1034,8 @@ impl CryptoEtfWidget {
                         self.viewport.center_on_bar(bar_idx, len);
                         self.pinned_highlight_bar = Some(bar_idx.min(len - 1));
                         self.flow_hover_local = None;
+                        self.last_flow_hover_state = None;
+                        self.last_flow_hover_bar = None;
                         ctx.mark_config_dirty();
                         self.pending_dirty.insert(DirtyFlags::CONTROLS);
                         self.pending_dirty.insert(DirtyFlags::KPI);
@@ -1158,7 +1201,7 @@ impl CryptoEtfWidget {
                 if active_view == EtfView::Issuers {
                     self.view
                         .issuers_mut()
-                        .sync_responsive(ctx.ui.window, pane_h);
+                        .sync_responsive(ctx.ui.window, &ctx.ui.theme, pane_h);
                 }
             } else {
                 self.view.hide_all_content(ctx.ui.window, &ctx.ui.theme);
@@ -1177,7 +1220,9 @@ impl CryptoEtfWidget {
                 self.view
                     .flow_mut()
                     .clear_surface(ctx.ui.window, &ctx.ui.theme);
-                self.view.issuers_mut().clear_chart_surface(ctx.ui.window);
+                self.view
+                    .issuers_mut()
+                    .clear_chart_surface(ctx.ui.window, &ctx.ui.theme);
             }
             self.pending_dirty.remove(DirtyFlags::KPI);
             self.pending_dirty.remove(DirtyFlags::KPI_WINDOW);
@@ -1345,7 +1390,7 @@ impl CryptoEtfWidget {
                                 cached_bd,
                             );
                             if let Some(frame) = &hover {
-                                if let Some(bd) = frame.breakdown {
+                                if let Some(bd) = frame.card.and_then(|c| c.breakdown) {
                                     self.cached_bar_breakdown =
                                         Some(Box::new((self.projection_rev, frame.bar_index, bd)));
                                 }
@@ -1367,7 +1412,6 @@ impl CryptoEtfWidget {
                                     granularity: self.config.granularity,
                                     bars: &proj.bars,
                                     hover,
-                                    rest_hud: Some(&base.rest_hud),
                                     canvas_w,
                                     canvas_h,
                                 },
@@ -1382,7 +1426,7 @@ impl CryptoEtfWidget {
             EtfView::Issuers => {
                 self.view
                     .issuers_mut()
-                    .sync_responsive(ctx.ui.window, pane_h);
+                    .sync_responsive(ctx.ui.window, &ctx.ui.theme, pane_h);
                 let (day_start, day_end) = self.active_day_range(proj);
                 let chart_visible = pane_h >= ISSUERS_SUBTAB_BREAKPOINT_H_PX
                     || self.view.issuers().active_subtab() == 1;
@@ -1476,8 +1520,8 @@ impl CryptoEtfWidget {
                             self.view.issuers_mut().sync_hover_frame(
                                 ctx.ui.window,
                                 &ctx.ui.theme,
+                                Some(&matrix),
                                 hover,
-                                Some(&base.rest_hud),
                                 canvas_w,
                                 canvas_h,
                             );
@@ -1497,23 +1541,23 @@ impl CryptoEtfWidget {
                     );
                     self.issuers_rows_epoch = self.issuers_rows_epoch.wrapping_add(1).max(1);
                     self.view.issuers_mut().sync_table(
-                        ctx.ui.window,
-                        &ctx.ui.theme,
+                        &mut ctx.ui,
                         &matrix,
                         &self.issuer_rows_scratch,
                         self.config.issuer_sort,
                         pane_w,
+                        pane_h,
                         self.issuers_rows_epoch,
                     );
                     self.pending_dirty.remove(DirtyFlags::ISSUERS_TABLE);
                     self.pending_dirty.remove(DirtyFlags::ISSUERS_SCROLL);
                 } else if table_visible && self.pending_dirty.contains(DirtyFlags::ISSUERS_SCROLL) {
                     self.view.issuers_mut().sync_table_rows(
-                        ctx.ui.window,
-                        &ctx.ui.theme,
+                        &mut ctx.ui,
                         &matrix,
                         &self.issuer_rows_scratch,
                         pane_w,
+                        pane_h,
                         self.issuers_rows_epoch,
                     );
                     self.pending_dirty.remove(DirtyFlags::ISSUERS_SCROLL);
@@ -1553,13 +1597,13 @@ impl CryptoEtfWidget {
                         self.view
                             .ensure_ledger(&mut ctx.ui, &ctx.host.language)
                             .sync_header_and_summary(
-                                ctx.ui.window,
-                                &ctx.ui.theme,
+                                &mut ctx.ui,
                                 &ctx.host.language,
                                 LedgerHeaderSyncArgs {
                                     matrix: &matrix,
                                     proj,
                                     summary: &self.ledger_summary_scratch,
+                                    pane_w,
                                     pane_h,
                                     data_epoch,
                                 },
@@ -1570,12 +1614,13 @@ impl CryptoEtfWidget {
                         self.view
                             .ensure_ledger(&mut ctx.ui, &ctx.host.language)
                             .sync_rows(
-                                ctx.ui.window,
-                                &ctx.ui.theme,
+                                &mut ctx.ui,
                                 LedgerRowsSyncArgs {
                                     matrix: &matrix,
                                     proj,
                                     summary: &self.ledger_summary_scratch,
+                                    pane_w,
+                                    pane_h,
                                     data_epoch,
                                 },
                             );
@@ -1617,6 +1662,7 @@ impl Widget for CryptoEtfWidget {
             &mut ctx.ui,
             &ctx.host.language,
             actions,
+            ctx.host.dispatcher.clone(),
         );
         let last_pane_size = view.measure_pane_size(ctx.ui.window);
         let matching_warm = init
@@ -1649,6 +1695,8 @@ impl Widget for CryptoEtfWidget {
             last_pane_size,
             last_flow_plot_size,
             last_issuers_plot_size,
+            last_ledger_viewport_size: (0.0, 0.0),
+            last_issuers_table_vp_h: 0.0,
             config,
             snapshot: warm_snapshot,
             projection: None,
@@ -1756,9 +1804,11 @@ impl Widget for CryptoEtfWidget {
                     != (pane_size.1 < ISSUERS_SUBTAB_BREAKPOINT_H_PX)
                     && self.config.view == EtfView::Issuers
                 {
-                    self.view
-                        .issuers_mut()
-                        .sync_responsive(ctx.ui.window, pane_size.1);
+                    self.view.issuers_mut().sync_responsive(
+                        ctx.ui.window,
+                        &ctx.ui.theme,
+                        pane_size.1,
+                    );
                 }
             }
         }
@@ -1791,8 +1841,27 @@ impl Widget for CryptoEtfWidget {
                             self.pending_dirty.insert(DirtyFlags::ISSUERS_HOVER);
                         }
                     }
+                    if let Some(vp_h) = self
+                        .view
+                        .issuers()
+                        .measure_table_viewport_height(ctx.ui.window)
+                        && (vp_h - self.last_issuers_table_vp_h).abs() > 0.5
+                    {
+                        self.last_issuers_table_vp_h = vp_h;
+                        self.pending_dirty.insert(DirtyFlags::ISSUERS_SCROLL);
+                    }
                 }
-                EtfView::Ledger => {}
+                EtfView::Ledger => {
+                    if let Some(ledger) = self.view.ledger()
+                        && let Some((vp_w, vp_h)) = ledger.measure_viewport_size(ctx.ui.window)
+                        && ((vp_w - self.last_ledger_viewport_size.0).abs() > 0.5
+                            || (vp_h - self.last_ledger_viewport_size.1).abs() > 0.5)
+                    {
+                        self.last_ledger_viewport_size = (vp_w, vp_h);
+                        self.pending_dirty.insert(DirtyFlags::LEDGER_HEADER_SUMMARY);
+                        self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
+                    }
+                }
             }
         }
 

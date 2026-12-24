@@ -318,7 +318,7 @@ fn run_perf_gate() {
     });
 
     harness.hover(4.0, 4.0);
-    harness.pump_until_idle(30);
+    harness.pump_until_idle(120);
 
     let mut zp_step = 0usize;
     suite.measure_us("crypto_etf_flow_zoom_pan_frame_us", 3, 15, 2_000.0, || {
@@ -373,7 +373,7 @@ fn run_perf_gate() {
     });
 
     harness.hover(4.0, 4.0);
-    harness.pump_until_idle(30);
+    harness.pump_until_idle(120);
 
     let flow_tab =
         find_node_by_a11y(harness.window(), accesskit::Role::Tab, "Flow").expect("Flow tab");
@@ -424,6 +424,39 @@ fn run_perf_gate() {
         click_rect_center(&mut harness, r);
     });
 
+    let issuers_canvas = find_node_by_a11y(
+        harness.window(),
+        accesskit::Role::Canvas,
+        "Cumulative comparison",
+    )
+    .expect("issuers canvas");
+    harness.hover(
+        issuers_canvas.x + issuers_canvas.width * 0.5,
+        issuers_canvas.y + issuers_canvas.height * 0.5,
+    );
+    harness.pump_until_idle(60);
+
+    let mut ih_step = 0usize;
+    suite.measure_us("crypto_etf_issuers_hover_frame_us", 5, 25, 4_000.0, || {
+        ih_step += 1;
+        let x = issuers_canvas.x
+            + 20.0
+            + ((ih_step * 29) as f32 % (issuers_canvas.width - 40.0).max(20.0));
+        let y = issuers_canvas.y + issuers_canvas.height * 0.5;
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(x), px(y)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        black_box(out.did_layout);
+    });
+
+    harness.hover(4.0, 4.0);
+    harness.pump_until_idle(120);
+
     harness.click_a11y(accesskit::Role::Tab, "Ledger");
     harness.pump_until_idle(30);
 
@@ -462,6 +495,82 @@ fn run_perf_gate() {
         let out = harness.pump_frame(16.6);
         black_box(out.did_layout);
     });
+
+    let wide_tickers: Vec<SmolStr> = (0..26)
+        .map(|i| SmolStr::new(format!("FND{i:02}")))
+        .collect();
+    let mut wide_snapshot = raw_snapshot.clone();
+    wide_snapshot.assets[0].tickers = wide_tickers;
+    for (d, row) in wide_snapshot.assets[0].rows.iter_mut().enumerate() {
+        let mut vals = Vec::with_capacity(26);
+        let mut tot = 0.0f64;
+        for f in 0..26usize {
+            let v = ((d as f64) * 0.11 + (f as f64) * 0.53).sin() * 60.0 + ((26 - f) as f64);
+            tot += v;
+            vals.push(Some(v));
+        }
+        row.values = vals;
+        row.total = Some(tot);
+    }
+    {
+        let mut st = hub.state.write();
+        st.etf = Ok(Some(wide_snapshot.clone()));
+        for prod in &st.etf_producers {
+            if !prod.is_closed() {
+                let _ = prod.try_push(wide_snapshot.clone());
+            }
+        }
+    }
+    harness.resize(1600.0, 1600.0);
+    harness.pump_until(Duration::from_secs(5), |h| {
+        h.manager
+            .stage()
+            .pane_widget_ref::<CryptoEtfWidget>(&pane_id)
+            .is_some_and(|w| w.current_matrix().is_some_and(|m| m.ticker_count() == 26))
+    });
+    harness.pump_until_idle(120);
+
+    let tall_ledger_table = find_node_by_a11y(harness.window(), accesskit::Role::Table, "Ledger")
+        .expect("Tall Ledger table");
+    let tall_scroll_pos = LogicalPoint::new(
+        px(tall_ledger_table.x + tall_ledger_table.width * 0.5),
+        px(tall_ledger_table.y + tall_ledger_table.height * 0.5),
+    );
+    let mut tall_scroll_step = 0usize;
+    suite.measure_us(
+        "crypto_etf_ledger_tall_4k_scroll_frame_us",
+        3,
+        20,
+        5_000.0,
+        || {
+            tall_scroll_step += 1;
+            let dy = if (tall_scroll_step / 4).is_multiple_of(2) {
+                120.0
+            } else {
+                -120.0
+            };
+            let dx = if tall_scroll_step.is_multiple_of(3) {
+                if (tall_scroll_step / 6).is_multiple_of(2) {
+                    78.0
+                } else {
+                    -78.0
+                }
+            } else {
+                0.0
+            };
+            harness.headless.inject_input(
+                harness.win,
+                InputKind::Scroll {
+                    position: tall_scroll_pos,
+                    delta: ScrollDelta::Pixels(LogicalPoint::new(px(dx), px(dy))),
+                    phase: ScrollPhase::Update,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let out = harness.pump_frame(16.6);
+            black_box(out.did_layout);
+        },
+    );
 
     suite.finish();
 }

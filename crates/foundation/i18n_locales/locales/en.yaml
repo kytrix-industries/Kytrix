@@ -721,6 +721,7 @@ widget:
     bar_mode: Bar mode
     chart: ETF chart
     col_cumulative: Cumulative
+    col_daily: Daily
     col_fund: Fund
     col_latest: Latest
     col_total: Total

@@ -26,6 +26,7 @@ use ui::{
     interaction::{PopupAlign, PopupSide},
     kit::{context::UiContext, icon::IconName, surface::EmptyState},
     math::{LogicalEdges, px},
+    runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
     theme::{ControlSize, SurfaceRole, TextRole, Theme},
@@ -88,10 +89,12 @@ pub enum ViewAction {
     FlowXAxisPointerUp,
     IssuersSubtab(usize),
     IssuersSort(IssuerSortColumn),
-    IssuersToggleTicker(usize),
     FocusIssuerInFlow(usize),
     IssuersScrollDelta(f32),
     IssuersScrollTo(f32),
+    IssuersTableViewportResized {
+        height: f32,
+    },
     IssuersPlotPointerMove(ui::math::LogicalPoint),
     IssuersPlotPointerLeave,
     LedgerScrollDelta {
@@ -101,6 +104,10 @@ pub enum ViewAction {
     },
     LedgerScrollYTo(f32),
     LedgerScrollXTo(f32),
+    LedgerViewportResized {
+        width: f32,
+        height: f32,
+    },
     JumpToLedgerBar(usize),
 }
 
@@ -196,9 +203,11 @@ pub struct EtfShellView {
     last_kpi_short: Option<bool>,
     last_kpi_visible: bool,
     last_empty_visible: bool,
+    last_kpi1_date: SmolStr,
     last_kpi3_value: SmolStr,
     last_kpi3_sub: SmolStr,
     actions: Rc<RefCell<Vec<ViewAction>>>,
+    dispatcher: Dispatcher,
 }
 
 impl EtfShellView {
@@ -208,6 +217,7 @@ impl EtfShellView {
         ctx: &mut UiContext<'_>,
         lang: &LanguageState,
         actions: Rc<RefCell<Vec<ViewAction>>>,
+        dispatcher: Dispatcher,
     ) -> Self {
         let theme = ctx.theme.clone();
         let p = theme.palette;
@@ -404,7 +414,10 @@ impl EtfShellView {
             kpi1_val_row,
             "--",
             kpi_val_ts.clone(),
-            LayoutStyle::default().min_width(px(0.0)).flex_shrink(1.0),
+            LayoutStyle::default()
+                .flex_grow(1.0)
+                .min_width(px(0.0))
+                .flex_shrink(1.0),
         );
         let kpi1_badge_slot = ctx.mount_box(
             kpi1_val_row,
@@ -497,7 +510,13 @@ impl EtfShellView {
             .mount(ctx, empty_asset_slot);
 
         let flow_view = Box::new(FlowView::mount(body_root, ctx, lang, &actions));
-        let issuers_view = Box::new(IssuersView::mount(body_root, ctx, lang, &actions));
+        let issuers_view = Box::new(IssuersView::mount(
+            body_root,
+            ctx,
+            lang,
+            &actions,
+            dispatcher.clone(),
+        ));
 
         Self {
             header_leading,
@@ -552,9 +571,11 @@ impl EtfShellView {
             last_kpi_short: None,
             last_kpi_visible: false,
             last_empty_visible: false,
+            last_kpi1_date: SmolStr::new_static(""),
             last_kpi3_value: SmolStr::new_static(""),
             last_kpi3_sub: SmolStr::new_static(""),
             actions,
+            dispatcher,
         }
     }
 
@@ -613,6 +634,7 @@ impl EtfShellView {
                 ctx,
                 lang,
                 &self.actions,
+                self.dispatcher.clone(),
             )));
         }
         self.ledger_view.as_deref_mut().expect("ledger mounted")
@@ -651,6 +673,7 @@ impl EtfShellView {
             self.flow_view.set_visible(window, false);
             self.flow_view.hide_hover_card(window, theme);
             self.issuers_view.set_visible(window, false);
+            self.issuers_view.hide_hover_card(window, theme);
             if let Some(ledger) = &self.ledger_view {
                 ledger.set_visible(window, false);
             }
@@ -666,6 +689,9 @@ impl EtfShellView {
         }
         self.issuers_view
             .set_visible(window, view == EtfView::Issuers);
+        if view != EtfView::Issuers {
+            self.issuers_view.hide_hover_card(window, theme);
+        }
         if let Some(ledger) = &self.ledger_view {
             ledger.set_visible(window, view == EtfView::Ledger);
         }
@@ -677,6 +703,7 @@ impl EtfShellView {
         self.flow_view.set_visible(window, false);
         self.flow_view.hide_hover_card(window, theme);
         self.issuers_view.set_visible(window, false);
+        self.issuers_view.hide_hover_card(window, theme);
         if let Some(ledger) = &self.ledger_view {
             ledger.set_visible(window, false);
         }
@@ -879,7 +906,10 @@ impl EtfShellView {
         let date_str = proj
             .latest_date
             .map_or_else(|| SmolStr::new_static("--"), format_header_date);
-        window.set_text_paint_only(self.kpi1_date, date_str);
+        if self.last_kpi1_date != date_str {
+            self.last_kpi1_date = date_str.clone();
+            window.set_text(self.kpi1_date, date_str);
+        }
 
         match proj.latest_flow {
             Some(v) => {
@@ -1238,6 +1268,7 @@ impl EtfShellView {
     pub fn unmount(&mut self, window: &mut Window) {
         self.dismiss_layers_popover(window);
         self.flow_view.unmount(window);
+        self.issuers_view.unmount(window);
         self.clear_actions();
     }
 

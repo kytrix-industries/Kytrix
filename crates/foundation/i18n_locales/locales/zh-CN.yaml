@@ -721,6 +721,7 @@ widget:
     bar_mode: 柱图模式
     chart: ETF 图表
     col_cumulative: 累计
+    col_daily: 当日
     col_fund: 基金
     col_latest: 最新
     col_total: 合计

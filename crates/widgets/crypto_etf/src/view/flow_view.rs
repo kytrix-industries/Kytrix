@@ -22,12 +22,11 @@ use ui::{
 use widget::services::LanguageState;
 
 use crate::{
-    analytics::BarIssuerBreakdown,
-    config::EtfGranularity,
+    config::{EtfGranularity, EtfMaPeriod},
     model::{EtfAssetMatrix, format_signed_money},
     scene::{
-        FlowBaseScene, FlowHoverFrame, HudSnapshot, MAX_HUD_TOKENS, XTick, YAxisGeometry,
-        flow_value_color, format_bar_period_label,
+        FlowBaseScene, FlowHoverCardData, FlowHoverFrame, FlowLegend, MAX_FLOW_LEGEND_ITEMS, XTick,
+        YAxisGeometry, flow_value_color,
     },
     view::shell::ViewAction,
 };
@@ -43,16 +42,27 @@ const HOVER_X_PILL_WIDTH_PX: f32 = 96.0;
 const PILL_HEIGHT_PX: f32 = 20.0;
 const BADGE_HEIGHT_PX: f32 = 20.0;
 const Y_TICK_HEIGHT_PX: f32 = 15.0;
-const HOVER_CARD_WIDTH_PX: f32 = 204.0;
+const HOVER_CARD_WIDTH_PX: f32 = 224.0;
+const HOVER_CARD_VALUE_COL_W_PX: f32 = 84.0;
 const HOVER_CARD_ROWS: usize = 6;
 
-struct HudSlotDom {
+struct LegendSlotDom {
     container: NodeId,
+    swatch: NodeId,
+    label: NodeId,
+    active: bool,
+    swatch_color: Option<Color>,
+    last_label: SmolStr,
+}
+
+struct FlowSummaryCardRowDom {
+    row: NodeId,
     swatch: NodeId,
     label: NodeId,
     value: NodeId,
     active: bool,
     swatch_color: Option<Color>,
+    label_color: Option<Color>,
     value_color: Option<Color>,
     last_label: SmolStr,
     last_value: SmolStr,
@@ -75,7 +85,6 @@ pub struct FlowHoverSyncArgs<'a> {
     pub granularity: EtfGranularity,
     pub bars: &'a [crate::analytics::ResampledBar],
     pub hover: Option<FlowHoverFrame>,
-    pub rest_hud: Option<&'a HudSnapshot>,
     pub canvas_w: f32,
     pub canvas_h: f32,
 }
@@ -83,7 +92,7 @@ pub struct FlowHoverSyncArgs<'a> {
 struct HoverCardSyncArgs<'a> {
     matrix: &'a EtfAssetMatrix,
     title: &'a SmolStr,
-    breakdown: &'a BarIssuerBreakdown,
+    card: &'a FlowHoverCardData,
     local_x: f32,
     local_y: f32,
 }
@@ -110,12 +119,9 @@ pub struct FlowView {
     crosshair_h: NodeId,
     crosshair_shown: bool,
 
-    hud_bar: NodeId,
-    hud_bar_visible: bool,
-    hud_time_text: NodeId,
-    hud_time_visible: bool,
-    last_hud_time: SmolStr,
-    hud_slots: [HudSlotDom; MAX_HUD_TOKENS],
+    legend_bar: NodeId,
+    legend_bar_visible: bool,
+    legend_slots: [LegendSlotDom; MAX_FLOW_LEGEND_ITEMS],
 
     jump_latest_wrap: NodeId,
     jump_latest_panel: NodeId,
@@ -153,11 +159,19 @@ pub struct FlowView {
 
     hover_card: PersistentHoverCardHandle,
     hover_card_title: NodeId,
+    card_net_row: FlowSummaryCardRowDom,
+    card_cum_row: FlowSummaryCardRowDom,
+    card_ma_row: FlowSummaryCardRowDom,
+    card_breakdown_divider: NodeId,
+    card_divider_shown: bool,
     hover_card_rows: [HoverCardRowDom; HOVER_CARD_ROWS],
     hover_card_unreported: NodeId,
     hover_card_unreported_shown: bool,
     last_card_title: SmolStr,
+    last_card_ma_period: Option<EtfMaPeriod>,
+    last_card_unreported_count: u32,
     last_card_unreported: SmolStr,
+    cached_others_label: SmolStr,
 }
 
 impl FlowView {
@@ -300,16 +314,16 @@ impl FlowView {
         ctx.window
             .set_motion_scalar(crosshair_h, PropertyKind::Opacity, 0.0);
 
-        let hud_bar = ctx.mount_box(
+        let legend_bar = ctx.mount_box(
             plot_canvas_box,
             LayoutStyle::default().display_none(),
             VisualStyle::default(),
         );
-        ctx.set_local_layer(hud_bar, LocalLayer::Hud);
-        ctx.window.set_pointer_transparent(hud_bar, true);
+        ctx.set_local_layer(legend_bar, LocalLayer::Hud);
+        ctx.window.set_pointer_transparent(legend_bar, true);
 
-        let hud_row = ctx.mount_box(
-            hud_bar,
+        let legend_row = ctx.mount_box(
+            legend_bar,
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
@@ -318,21 +332,12 @@ impl FlowView {
                 .gap(px(8.0), px(2.0)),
             VisualStyle::default(),
         );
-        ctx.window.set_pointer_transparent(hud_row, true);
+        ctx.window.set_pointer_transparent(legend_row, true);
 
-        let hud_time_text = ctx.mount_text_styled(
-            hud_row,
-            "",
-            compact_numeric_style(&theme, p.text_muted, TextAlign::Start),
-            LayoutStyle::default().display_none(),
-        );
-        ctx.window.set_pointer_transparent(hud_time_text, true);
-
-        let hud_label_ts = hud_label_style(&theme, p.text_muted);
-        let hud_val_ts = compact_numeric_style(&theme, p.text_primary, TextAlign::Start);
-        let hud_slots = std::array::from_fn(|_| {
+        let legend_label_ts = legend_label_style(&theme, p.text_secondary);
+        let legend_slots = std::array::from_fn(|_| {
             let container = ctx.mount_box(
-                hud_row,
+                legend_row,
                 LayoutStyle::default().display_none(),
                 VisualStyle::default(),
             );
@@ -346,27 +351,17 @@ impl FlowView {
             let label = ctx.mount_text_styled(
                 container,
                 "",
-                hud_label_ts.clone(),
+                legend_label_ts.clone(),
                 LayoutStyle::default().flex_shrink(0.0),
             );
             ctx.window.set_pointer_transparent(label, true);
-            let value = ctx.mount_text_styled(
-                container,
-                "",
-                hud_val_ts.clone(),
-                LayoutStyle::default().flex_shrink(0.0),
-            );
-            ctx.window.set_pointer_transparent(value, true);
-            HudSlotDom {
+            LegendSlotDom {
                 container,
                 swatch,
                 label,
-                value,
                 active: false,
                 swatch_color: None,
-                value_color: None,
                 last_label: SmolStr::new_static(""),
-                last_value: SmolStr::new_static(""),
             }
         });
 
@@ -534,11 +529,17 @@ impl FlowView {
         );
 
         let mut hover_card_title: Option<NodeId> = None;
+        let mut card_net_row: Option<FlowSummaryCardRowDom> = None;
+        let mut card_cum_row: Option<FlowSummaryCardRowDom> = None;
+        let mut card_ma_row: Option<FlowSummaryCardRowDom> = None;
+        let mut card_breakdown_divider: Option<NodeId> = None;
         let mut card_rows_opt: [Option<HoverCardRowDom>; HOVER_CARD_ROWS] =
             [const { None }; HOVER_CARD_ROWS];
         let mut hover_card_unreported: Option<NodeId> = None;
 
         let sp = theme.spacing;
+        let net_default_lbl = lang.text("widget.crypto_etf.mode_net");
+        let cum_default_lbl = lang.text("widget.crypto_etf.col_cumulative");
         let hover_card = HoverCard::new()
             .side(PopupSide::Right)
             .align(PopupAlign::Start)
@@ -558,6 +559,36 @@ impl FlowView {
                 );
                 c.window.set_pointer_transparent(title_node, true);
                 hover_card_title = Some(title_node);
+
+                card_net_row = Some(mount_flow_summary_row(
+                    c,
+                    card_root,
+                    &theme,
+                    net_default_lbl.clone(),
+                    theme.market_color(true),
+                ));
+                card_cum_row = Some(mount_flow_summary_row(
+                    c,
+                    card_root,
+                    &theme,
+                    cum_default_lbl.clone(),
+                    theme.series_color(0),
+                ));
+                card_ma_row = Some(mount_flow_summary_row(
+                    c,
+                    card_root,
+                    &theme,
+                    SmolStr::new_static(""),
+                    theme.series_color(1),
+                ));
+
+                let div = c.mount_box(
+                    card_root,
+                    LayoutStyle::default().display_none(),
+                    VisualStyle::default().with_background(p.divider),
+                );
+                c.window.set_pointer_transparent(div, true);
+                card_breakdown_divider = Some(div);
 
                 let mut ticker_ts = theme.text_style(TextRole::CompactLabel, p.text_primary);
                 ticker_ts.wrap = TextWrap::NoWrap;
@@ -605,7 +636,9 @@ impl FlowView {
                         row,
                         "",
                         val_ts.clone(),
-                        LayoutStyle::default().width(px(76.0)).flex_shrink(0.0),
+                        LayoutStyle::default()
+                            .width(px(HOVER_CARD_VALUE_COL_W_PX))
+                            .flex_shrink(0.0),
                     );
                     c.window.set_pointer_transparent(value, true);
                     *slot = Some(HoverCardRowDom {
@@ -634,6 +667,11 @@ impl FlowView {
             });
 
         let hover_card_title = hover_card_title.expect("hover card title initialized");
+        let card_net_row = card_net_row.expect("card net row initialized");
+        let card_cum_row = card_cum_row.expect("card cum row initialized");
+        let card_ma_row = card_ma_row.expect("card ma row initialized");
+        let card_breakdown_divider =
+            card_breakdown_divider.expect("card breakdown divider initialized");
         let hover_card_rows = card_rows_opt.map(|o| o.expect("hover card row initialized"));
         let hover_card_unreported =
             hover_card_unreported.expect("hover card unreported initialized");
@@ -661,12 +699,9 @@ impl FlowView {
             crosshair_v,
             crosshair_h,
             crosshair_shown: false,
-            hud_bar,
-            hud_bar_visible: false,
-            hud_time_text,
-            hud_time_visible: false,
-            last_hud_time: SmolStr::new_static(""),
-            hud_slots,
+            legend_bar,
+            legend_bar_visible: false,
+            legend_slots,
             jump_latest_wrap,
             jump_latest_panel,
             jump_latest_btn,
@@ -700,11 +735,19 @@ impl FlowView {
             last_hover_x: SmolStr::new_static(""),
             hover_card,
             hover_card_title,
+            card_net_row,
+            card_cum_row,
+            card_ma_row,
+            card_breakdown_divider,
+            card_divider_shown: false,
             hover_card_rows,
             hover_card_unreported,
             hover_card_unreported_shown: false,
             last_card_title: SmolStr::new_static(""),
+            last_card_ma_period: None,
+            last_card_unreported_count: 0,
             last_card_unreported: SmolStr::new_static(""),
+            cached_others_label: lang.text("widget.crypto_etf.others"),
         }
     }
 
@@ -833,17 +876,29 @@ impl FlowView {
             window.set_text_color(n, p.text_muted);
         }
 
-        window.set_text_color(self.hud_time_text, p.text_muted);
-        for slot in &mut self.hud_slots {
+        for slot in &mut self.legend_slots {
             slot.swatch_color = None;
-            slot.value_color = None;
-            window.set_text_color(slot.label, p.text_muted);
+            window.set_text_color(slot.label, p.text_secondary);
         }
 
         let _ = window.set_visual_style(self.jump_latest_panel, jump_panel_visual(theme));
         self.hover_card.apply_theme(window, theme);
         window.set_text_color(self.hover_card_title, p.text_secondary);
         window.set_text_color(self.hover_card_unreported, p.text_muted);
+        let _ = window.set_visual_style(
+            self.card_breakdown_divider,
+            VisualStyle::default().with_background(p.divider),
+        );
+        for summary_row in [
+            &mut self.card_net_row,
+            &mut self.card_cum_row,
+            &mut self.card_ma_row,
+        ] {
+            summary_row.swatch_color = None;
+            summary_row.label_color = None;
+            summary_row.value_color = None;
+            window.set_text_color(summary_row.label, p.text_secondary);
+        }
         for row in &mut self.hover_card_rows {
             row.swatch_color = None;
             row.value_color = None;
@@ -851,6 +906,17 @@ impl FlowView {
         }
 
         if locale_changed {
+            let net_lbl = lang.text("widget.crypto_etf.mode_net");
+            self.card_net_row.last_label = net_lbl.clone();
+            window.set_text(self.card_net_row.label, net_lbl);
+            let cum_lbl = lang.text("widget.crypto_etf.col_cumulative");
+            self.card_cum_row.last_label = cum_lbl.clone();
+            window.set_text(self.card_cum_row.label, cum_lbl);
+            self.card_ma_row.last_label = SmolStr::new_static("");
+            self.last_card_ma_period = None;
+            self.last_card_unreported_count = 0;
+            self.last_card_unreported = SmolStr::new_static("");
+            self.cached_others_label = lang.text("widget.crypto_etf.others");
             let jump_label = lang.text("widget.crypto_etf.jump_to_latest");
             self.jump_latest_btn.set_label(window, jump_label.clone());
             window.set_tooltip(self.jump_latest_btn.root(), Some(jump_label));
@@ -876,7 +942,7 @@ impl FlowView {
         self.set_left_axis_visible(window, false);
         self.set_right_axis_visible(window, false);
         self.hide_crosshair_and_pills(window);
-        self.hide_hud(window);
+        self.hide_legend(window);
         self.set_jump_latest_visible(window, false);
         self.hide_latest_right_badge(window);
         self.hide_all_ticks(window);
@@ -919,7 +985,7 @@ impl FlowView {
         }
 
         self.sync_x_ticks(window, &scene.x_ticks, canvas_w);
-        self.sync_hud(window, theme, &scene.rest_hud);
+        self.sync_legend(window, theme, &scene.legend);
         self.set_jump_latest_visible(window, show_jump_latest);
     }
 
@@ -937,11 +1003,27 @@ impl FlowView {
             }
             self.hide_crosshair_and_pills(window);
             self.hover_card.hide(window, theme);
-            if let Some(hud) = args.rest_hud {
-                self.sync_hud(window, theme, hud);
-            }
             return;
         };
+
+        if let (Some(card), Some(mat)) = (&frame.card, args.matrix)
+            && frame.bar_index < args.bars.len()
+        {
+            self.sync_hover_card(
+                window,
+                theme,
+                lang,
+                HoverCardSyncArgs {
+                    matrix: mat,
+                    title: &frame.x_pill.1,
+                    card,
+                    local_x: frame.snapped_x,
+                    local_y: frame.flow_y,
+                },
+            );
+        } else {
+            self.hover_card.hide(window, theme);
+        }
 
         self.hover_chart_non_empty = true;
         window.set_chart(self.hover_chart_node, frame.hover_content);
@@ -987,30 +1069,6 @@ impl FlowView {
         }
         window.set_motion_scalar(self.hover_x_pill, PropertyKind::TranslateX, hx);
         window.set_motion_scalar(self.hover_x_pill, PropertyKind::Opacity, 1.0);
-
-        self.sync_hud(window, theme, &frame.hud);
-
-        if let (Some(bd), Some(mat), Some(bar)) = (
-            &frame.breakdown,
-            args.matrix,
-            args.bars.get(frame.bar_index),
-        ) {
-            let title = format_bar_period_label(args.granularity, bar.start_date, bar.end_date);
-            self.sync_hover_card(
-                window,
-                theme,
-                lang,
-                HoverCardSyncArgs {
-                    matrix: mat,
-                    title: &title,
-                    breakdown: bd,
-                    local_x: frame.snapped_x,
-                    local_y: frame.flow_y,
-                },
-            );
-        } else {
-            self.hover_card.hide(window, theme);
-        }
     }
 
     pub fn sync_hover_y_only(
@@ -1117,15 +1175,101 @@ impl FlowView {
         lang: &LanguageState,
         args: HoverCardSyncArgs<'_>,
     ) {
+        let p = theme.palette;
         if self.last_card_title != *args.title {
             self.last_card_title = args.title.clone();
             window.set_text_paint_only(self.hover_card_title, args.title.clone());
         }
 
-        let entries = args.breakdown.entries();
-        let others_label = lang.text("widget.crypto_etf.others");
+        let net_swatch = match args.card.net_flow {
+            Some(v) if v < 0.0 => theme.market_color(false),
+            _ => theme.market_color(true),
+        };
+        let (net_val_txt, net_val_col) = format_card_flow_value(args.card.net_flow, theme);
+        sync_flow_summary_row(
+            window,
+            theme,
+            &mut self.card_net_row,
+            SummaryRowUpdate {
+                visible: true,
+                swatch_col: net_swatch,
+                label_opt: None,
+                label_col: p.text_secondary,
+                value_txt: &net_val_txt,
+                value_col: net_val_col,
+            },
+        );
+
+        let show_cum = args.card.cum_flow.is_some();
+        let (cum_val_txt, cum_val_col) = format_card_flow_value(args.card.cum_flow, theme);
+        sync_flow_summary_row(
+            window,
+            theme,
+            &mut self.card_cum_row,
+            SummaryRowUpdate {
+                visible: show_cum,
+                swatch_col: theme.series_color(0),
+                label_opt: None,
+                label_col: p.text_secondary,
+                value_txt: &cum_val_txt,
+                value_col: cum_val_col,
+            },
+        );
+
+        let show_ma = args.card.ma_value.is_some();
+        let (ma_lbl, ma_val_txt, ma_val_col) = match args.card.ma_value {
+            Some((ma_period, ma_val)) => {
+                let (txt, col) = format_card_flow_value(Some(ma_val), theme);
+                let lbl = if self.last_card_ma_period != Some(ma_period) {
+                    self.last_card_ma_period = Some(ma_period);
+                    Some(ma_period.localized_label(lang))
+                } else {
+                    None
+                };
+                (lbl, txt, col)
+            }
+            None => (None, SmolStr::new_static(""), p.text_muted),
+        };
+        sync_flow_summary_row(
+            window,
+            theme,
+            &mut self.card_ma_row,
+            SummaryRowUpdate {
+                visible: show_ma,
+                swatch_col: theme.series_color(1),
+                label_opt: ma_lbl.as_ref(),
+                label_col: p.text_secondary,
+                value_txt: &ma_val_txt,
+                value_col: ma_val_col,
+            },
+        );
+
+        let bd_entries = args
+            .card
+            .breakdown
+            .as_ref()
+            .map_or(&[][..], |b| b.entries());
+        let unreported_count = args
+            .card
+            .breakdown
+            .as_ref()
+            .map_or(0, |b| b.unreported_count);
+        let show_divider = !bd_entries.is_empty() || unreported_count > 0;
+        if self.card_divider_shown != show_divider {
+            self.card_divider_shown = show_divider;
+            let lay = if show_divider {
+                LayoutStyle::default()
+                    .width_percent(1.0)
+                    .height(px(1.0))
+                    .flex_shrink(0.0)
+            } else {
+                LayoutStyle::default().display_none()
+            };
+            let _ = window.set_layout_style(self.card_breakdown_divider, lay);
+        }
+
         for (i, row_dom) in self.hover_card_rows.iter_mut().enumerate() {
-            if let Some(entry) = entries.get(i) {
+            if let Some(entry) = bd_entries.get(i) {
                 if !row_dom.active {
                     row_dom.active = true;
                     let _ = window.set_layout_style(
@@ -1150,7 +1294,7 @@ impl FlowView {
                 }
                 let name = match entry.ticker_idx {
                     Some(ti) => args.matrix.tickers[usize::from(ti)].clone(),
-                    None => others_label.clone(),
+                    None => self.cached_others_label.clone(),
                 };
                 if row_dom.last_ticker != name {
                     row_dom.last_ticker = name.clone();
@@ -1178,13 +1322,7 @@ impl FlowView {
             }
         }
 
-        if args.breakdown.unreported_count > 0 {
-            let tr = lang.translate();
-            let txt = i18n::t!(
-                tr,
-                "widget.crypto_etf.unreported_count",
-                count = args.breakdown.unreported_count
-            );
+        if unreported_count > 0 {
             if !self.hover_card_unreported_shown {
                 self.hover_card_unreported_shown = true;
                 let _ = window.set_layout_style(
@@ -1192,12 +1330,22 @@ impl FlowView {
                     LayoutStyle::default().width_percent(1.0),
                 );
             }
-            if self.last_card_unreported != txt {
-                self.last_card_unreported = txt.clone();
-                window.set_text_paint_only(self.hover_card_unreported, txt);
+            if self.last_card_unreported_count != unreported_count {
+                self.last_card_unreported_count = unreported_count;
+                let tr = lang.translate();
+                let txt = i18n::t!(
+                    tr,
+                    "widget.crypto_etf.unreported_count",
+                    count = unreported_count
+                );
+                if self.last_card_unreported != txt {
+                    self.last_card_unreported = txt.clone();
+                    window.set_text_paint_only(self.hover_card_unreported, txt);
+                }
             }
         } else if self.hover_card_unreported_shown {
             self.hover_card_unreported_shown = false;
+            self.last_card_unreported_count = 0;
             self.last_card_unreported = SmolStr::new_static("");
             let _ = window.set_layout_style(
                 self.hover_card_unreported,
@@ -1211,13 +1359,31 @@ impl FlowView {
             px(rect.origin.x.value() + args.local_x),
             px(rect.origin.y.value() + args.local_y),
         );
-        let est_h = 34.0
-            + (entries.len() as f32) * 18.0
-            + if args.breakdown.unreported_count > 0 {
-                18.0
-            } else {
-                0.0
-            };
+        let mut active_items = 2usize;
+        let mut rows_h = 16.0 + 16.0;
+        if show_cum {
+            active_items += 1;
+            rows_h += 16.0;
+        }
+        if show_ma {
+            active_items += 1;
+            rows_h += 16.0;
+        }
+        if show_divider {
+            active_items += 1;
+            rows_h += 1.0;
+        }
+        if !bd_entries.is_empty() {
+            active_items += bd_entries.len();
+            rows_h += (bd_entries.len() as f32) * 16.0;
+        }
+        if unreported_count > 0 {
+            active_items += 1;
+            rows_h += 15.0;
+        }
+        let sp = theme.spacing;
+        let gaps_h = (active_items.saturating_sub(1) as f32) * sp.xs.value();
+        let est_h = 2.0 * sp.sm.value() + rows_h + gaps_h;
         self.hover_card.show_at_point(
             window,
             screen_pt,
@@ -1524,11 +1690,11 @@ impl FlowView {
         }
     }
 
-    fn sync_hud(&mut self, window: &mut Window, theme: &Theme, hud: &HudSnapshot) {
-        if !self.hud_bar_visible {
-            self.hud_bar_visible = true;
+    fn sync_legend(&mut self, window: &mut Window, theme: &Theme, legend: &FlowLegend) {
+        if !self.legend_bar_visible {
+            self.legend_bar_visible = true;
             let _ = window.set_layout_style(
-                self.hud_bar,
+                self.legend_bar,
                 LayoutStyle::default()
                     .column()
                     .absolute()
@@ -1538,27 +1704,9 @@ impl FlowView {
             );
         }
 
-        if hud.has_time {
-            if !self.hud_time_visible {
-                self.hud_time_visible = true;
-                let _ = window
-                    .set_layout_style(self.hud_time_text, LayoutStyle::default().flex_shrink(0.0));
-            }
-            if self.last_hud_time != hud.time_label {
-                self.last_hud_time = hud.time_label.clone();
-                window.set_text_paint_only(self.hud_time_text, hud.time_label.clone());
-            }
-        } else if self.hud_time_visible {
-            self.hud_time_visible = false;
-            self.last_hud_time = SmolStr::new_static("");
-            let _ =
-                window.set_layout_style(self.hud_time_text, LayoutStyle::default().display_none());
-            window.set_text_paint_only(self.hud_time_text, "");
-        }
-
-        let used = hud.len.min(MAX_HUD_TOKENS);
-        for (i, token) in hud.tokens.iter().enumerate().take(used) {
-            let slot = &mut self.hud_slots[i];
+        let used = legend.len.min(MAX_FLOW_LEGEND_ITEMS);
+        for (i, item) in legend.items.iter().enumerate().take(used) {
+            let slot = &mut self.legend_slots[i];
             if !slot.active {
                 slot.active = true;
                 let _ = window.set_layout_style(
@@ -1570,88 +1718,57 @@ impl FlowView {
                         .flex_shrink(0.0),
                 );
             }
-            match token.swatch {
-                Some(col) => {
-                    if slot.swatch_color != Some(col) {
-                        let was_none = slot.swatch_color.is_none();
-                        slot.swatch_color = Some(col);
-                        if was_none {
-                            let _ = window.set_layout_style(
-                                slot.swatch,
-                                LayoutStyle::default()
-                                    .size(px(8.0), px(8.0))
-                                    .flex_shrink(0.0),
-                            );
-                        }
-                        let _ = window.set_visual_style(
-                            slot.swatch,
-                            VisualStyle::default()
-                                .with_background(col)
-                                .with_radius(theme.radius.base),
-                        );
-                    }
+            if slot.swatch_color != Some(item.swatch) {
+                let was_none = slot.swatch_color.is_none();
+                slot.swatch_color = Some(item.swatch);
+                if was_none {
+                    let _ = window.set_layout_style(
+                        slot.swatch,
+                        LayoutStyle::default()
+                            .size(px(8.0), px(8.0))
+                            .flex_shrink(0.0),
+                    );
                 }
-                None => {
-                    if slot.swatch_color.take().is_some() {
-                        let _ = window
-                            .set_layout_style(slot.swatch, LayoutStyle::default().display_none());
-                    }
-                }
+                let _ = window.set_visual_style(
+                    slot.swatch,
+                    VisualStyle::default()
+                        .with_background(item.swatch)
+                        .with_radius(theme.radius.base),
+                );
             }
-            if slot.last_label != token.label {
-                slot.last_label = token.label.clone();
-                window.set_text_paint_only(slot.label, token.label.clone());
-            }
-            if slot.last_value != token.value {
-                slot.last_value = token.value.clone();
-                window.set_text_paint_only(slot.value, token.value.clone());
-            }
-            if slot.value_color != Some(token.color) {
-                slot.value_color = Some(token.color);
-                window.set_text_color(slot.value, token.color);
+            if slot.last_label != item.label {
+                slot.last_label = item.label.clone();
+                window.set_text(slot.label, item.label.clone());
             }
         }
 
-        for slot in self.hud_slots.iter_mut().skip(used) {
+        for slot in self.legend_slots.iter_mut().skip(used) {
             if slot.active {
                 slot.active = false;
                 slot.swatch_color = None;
-                slot.value_color = None;
                 slot.last_label = SmolStr::new_static("");
-                slot.last_value = SmolStr::new_static("");
                 let _ =
                     window.set_layout_style(slot.container, LayoutStyle::default().display_none());
                 let _ = window.set_layout_style(slot.swatch, LayoutStyle::default().display_none());
-                window.set_text_paint_only(slot.label, "");
-                window.set_text_paint_only(slot.value, "");
+                window.set_text(slot.label, "");
             }
         }
     }
 
-    fn hide_hud(&mut self, window: &mut Window) {
-        if self.hud_bar_visible {
-            self.hud_bar_visible = false;
-            let _ = window.set_layout_style(self.hud_bar, LayoutStyle::default().display_none());
+    fn hide_legend(&mut self, window: &mut Window) {
+        if self.legend_bar_visible {
+            self.legend_bar_visible = false;
+            let _ = window.set_layout_style(self.legend_bar, LayoutStyle::default().display_none());
         }
-        if self.hud_time_visible {
-            self.hud_time_visible = false;
-            self.last_hud_time = SmolStr::new_static("");
-            let _ =
-                window.set_layout_style(self.hud_time_text, LayoutStyle::default().display_none());
-            window.set_text_paint_only(self.hud_time_text, "");
-        }
-        for slot in &mut self.hud_slots {
+        for slot in &mut self.legend_slots {
             if slot.active {
                 slot.active = false;
                 slot.swatch_color = None;
-                slot.value_color = None;
                 slot.last_label = SmolStr::new_static("");
-                slot.last_value = SmolStr::new_static("");
                 let _ =
                     window.set_layout_style(slot.container, LayoutStyle::default().display_none());
                 let _ = window.set_layout_style(slot.swatch, LayoutStyle::default().display_none());
-                window.set_text_paint_only(slot.label, "");
-                window.set_text_paint_only(slot.value, "");
+                window.set_text(slot.label, "");
             }
         }
     }
@@ -1842,6 +1959,156 @@ fn wire_xaxis_events(
     }
 }
 
+fn mount_flow_summary_row(
+    ctx: &mut UiContext<'_>,
+    parent: NodeId,
+    theme: &Theme,
+    initial_label: SmolStr,
+    initial_swatch: Color,
+) -> FlowSummaryCardRowDom {
+    let p = theme.palette;
+    let row = ctx.mount_box(
+        parent,
+        LayoutStyle::default().display_none(),
+        VisualStyle::default(),
+    );
+    ctx.window.set_pointer_transparent(row, true);
+
+    let left = ctx.mount_box(
+        row,
+        LayoutStyle::default()
+            .row()
+            .align_center()
+            .gap(px(5.0), px(0.0))
+            .flex_grow(1.0)
+            .min_width(px(0.0))
+            .overflow_hidden(),
+        VisualStyle::default(),
+    );
+    ctx.window.set_pointer_transparent(left, true);
+
+    let swatch = ctx.mount_box(
+        left,
+        LayoutStyle::default()
+            .size(px(6.0), px(6.0))
+            .flex_shrink(0.0),
+        VisualStyle::default()
+            .with_background(initial_swatch)
+            .with_radius(theme.radius.base),
+    );
+    ctx.window.set_pointer_transparent(swatch, true);
+
+    let mut label_ts = theme.text_style(TextRole::CompactLabel, p.text_secondary);
+    label_ts.wrap = TextWrap::NoWrap;
+    label_ts.overflow = TextOverflow::Ellipsis;
+    label_ts.max_lines = Some(1);
+    let label = ctx.mount_text_styled(
+        left,
+        initial_label.clone(),
+        label_ts,
+        LayoutStyle::default().width_percent(1.0).min_width(px(0.0)),
+    );
+    ctx.window.set_pointer_transparent(label, true);
+
+    let val_ts = compact_numeric_style(theme, p.text_primary, TextAlign::End);
+    let value = ctx.mount_text_styled(
+        row,
+        "",
+        val_ts,
+        LayoutStyle::default()
+            .width(px(HOVER_CARD_VALUE_COL_W_PX))
+            .flex_shrink(0.0),
+    );
+    ctx.window.set_pointer_transparent(value, true);
+
+    FlowSummaryCardRowDom {
+        row,
+        swatch,
+        label,
+        value,
+        active: false,
+        swatch_color: Some(initial_swatch),
+        label_color: Some(p.text_secondary),
+        value_color: None,
+        last_label: initial_label,
+        last_value: SmolStr::new_static(""),
+    }
+}
+
+struct SummaryRowUpdate<'a> {
+    visible: bool,
+    swatch_col: Color,
+    label_opt: Option<&'a SmolStr>,
+    label_col: Color,
+    value_txt: &'a SmolStr,
+    value_col: Color,
+}
+
+fn sync_flow_summary_row(
+    window: &mut Window,
+    theme: &Theme,
+    row_dom: &mut FlowSummaryCardRowDom,
+    upd: SummaryRowUpdate<'_>,
+) {
+    if !upd.visible {
+        if row_dom.active {
+            row_dom.active = false;
+            row_dom.value_color = None;
+            row_dom.last_value = SmolStr::new_static("");
+            let _ = window.set_layout_style(row_dom.row, LayoutStyle::default().display_none());
+            window.set_text_paint_only(row_dom.value, "");
+        }
+        return;
+    }
+    if !row_dom.active {
+        row_dom.active = true;
+        let _ = window.set_layout_style(
+            row_dom.row,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .align_center()
+                .justify_between()
+                .gap(px(6.0), px(0.0)),
+        );
+    }
+    if row_dom.swatch_color != Some(upd.swatch_col) {
+        row_dom.swatch_color = Some(upd.swatch_col);
+        let _ = window.set_visual_style(
+            row_dom.swatch,
+            VisualStyle::default()
+                .with_background(upd.swatch_col)
+                .with_radius(theme.radius.base),
+        );
+    }
+    if let Some(lbl) = upd.label_opt
+        && row_dom.last_label != *lbl
+    {
+        row_dom.last_label = lbl.clone();
+        window.set_text_paint_only(row_dom.label, lbl.clone());
+    }
+    if row_dom.label_color != Some(upd.label_col) {
+        row_dom.label_color = Some(upd.label_col);
+        window.set_text_color(row_dom.label, upd.label_col);
+    }
+    if row_dom.last_value != *upd.value_txt {
+        row_dom.last_value = upd.value_txt.clone();
+        window.set_text_paint_only(row_dom.value, upd.value_txt.clone());
+    }
+    if row_dom.value_color != Some(upd.value_col) {
+        row_dom.value_color = Some(upd.value_col);
+        window.set_text_color(row_dom.value, upd.value_col);
+    }
+}
+
+fn format_card_flow_value(val: Option<f64>, theme: &Theme) -> (SmolStr, Color) {
+    match val {
+        Some(0.0) => (SmolStr::new_static("$0.00M"), theme.palette.text_secondary),
+        Some(v) => (format_signed_money(v), flow_value_color(v, theme)),
+        None => (SmolStr::new_static("--"), theme.palette.text_muted),
+    }
+}
+
 fn compact_numeric_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {
     let mut ts = theme.text_style(TextRole::NumericCompact, color);
     ts.align = align;
@@ -1850,7 +2117,7 @@ fn compact_numeric_style(theme: &Theme, color: Color, align: TextAlign) -> TextS
     ts
 }
 
-fn hud_label_style(theme: &Theme, color: Color) -> TextStyle {
+fn legend_label_style(theme: &Theme, color: Color) -> TextStyle {
     let mut ts = theme.text_style(TextRole::Meta, color);
     ts.wrap = TextWrap::NoWrap;
     ts

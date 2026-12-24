@@ -38,8 +38,10 @@ use widget_crypto_etf::{
         format_week_range, format_win_rate, strip_paragraph_markup,
     },
     scene::{
-        EtfSceneScratch, FlowBaseSceneInput, FlowHoverInput, IssuersBaseSceneInput,
-        IssuersHoverInput, build_flow_base_scene, build_issuers_base_scene, evaluate_flow_hover,
+        EtfSceneScratch, FlowBaseSceneInput, FlowHoverCardData, FlowHoverInput, FlowLegend,
+        IssuersBaseSceneInput, IssuersHoverCardData, IssuersHoverInput, IssuersLegend,
+        MAX_FLOW_LEGEND_ITEMS, MAX_ISSUERS_LEGEND_ITEMS, build_flow_base_scene, build_flow_legend,
+        build_issuers_base_scene, build_issuers_legend, evaluate_flow_hover,
         evaluate_issuers_hover,
     },
     viewport::{DEFAULT_VISIBLE_BARS, EtfViewport, MIN_VISIBLE_BARS, VisibleRange},
@@ -1476,7 +1478,15 @@ fn single_day_total_only_and_negative_zero_scene_edge_cases() {
         lang: &lang,
     })
     .expect("hover on total-only row");
-    assert_eq!(hover.breakdown.expect("breakdown").unreported_count, 2);
+    assert_eq!(
+        hover
+            .card
+            .expect("card")
+            .breakdown
+            .expect("breakdown")
+            .unreported_count,
+        2
+    );
 }
 
 #[test]
@@ -1549,5 +1559,227 @@ fn regression_hover_handles_negative_and_nan_plot_rect() {
         })
         .expect("issuers hover");
         assert!(ih.crosshair_y.is_finite());
+        assert!(ih.anchor_y.is_finite());
     }
+}
+
+#[test]
+fn static_legends_and_hover_card_data_invariants() {
+    let parsed = EtfSnapshot::from_model(build_sample_snapshot()).expect("sample snapshot");
+    let btc = parsed.matrix(EtfAsset::Btc);
+    let theme = Theme::dark();
+    let lang = make_lang();
+    let mut scratch = EtfSceneScratch::default();
+
+    let leg_full: FlowLegend = build_flow_legend(
+        EtfBarMode::Net,
+        true,
+        EtfGranularity::Daily,
+        EtfMaPeriod::Days7,
+        &theme,
+        &lang,
+    );
+    assert_eq!(leg_full.len, MAX_FLOW_LEGEND_ITEMS);
+    for item in &leg_full.items[..leg_full.len] {
+        assert!(!item.label.is_empty());
+        assert!(!item.label.contains('$'));
+        assert!(!item.label.contains("2026"));
+    }
+
+    let leg_stacked_no_cum = build_flow_legend(
+        EtfBarMode::Stacked,
+        false,
+        EtfGranularity::Daily,
+        EtfMaPeriod::Days30,
+        &theme,
+        &lang,
+    );
+    assert_eq!(leg_stacked_no_cum.len, 2);
+    assert_eq!(
+        leg_stacked_no_cum.items[0].label,
+        lang.text("widget.crypto_etf.mode_stacked")
+    );
+    assert_eq!(
+        leg_stacked_no_cum.items[1].label,
+        EtfMaPeriod::Days30.localized_label(&lang)
+    );
+
+    let leg_weekly = build_flow_legend(
+        EtfBarMode::Net,
+        true,
+        EtfGranularity::Weekly,
+        EtfMaPeriod::Days7,
+        &theme,
+        &lang,
+    );
+    assert_eq!(leg_weekly.len, 2);
+
+    let leg_minimal = build_flow_legend(
+        EtfBarMode::Net,
+        false,
+        EtfGranularity::Monthly,
+        EtfMaPeriod::Off,
+        &theme,
+        &lang,
+    );
+    assert_eq!(leg_minimal.len, 1);
+
+    let proj_multi = EtfProjection::build(&btc, btc.all_tickers_mask(), EtfGranularity::Daily);
+    let mut vp = EtfViewport::default();
+    vp.apply_window_preset(EtfWindow::Days90, &proj_multi.bars);
+
+    let flow_base_multi = build_flow_base_scene(
+        FlowBaseSceneInput {
+            matrix: &btc,
+            proj: &proj_multi,
+            viewport: &vp,
+            bar_mode: EtfBarMode::Net,
+            show_cumulative: true,
+            ma_period: EtfMaPeriod::Days7,
+            canvas_w: 800.0,
+            canvas_h: 400.0,
+            theme: &theme,
+            lang: &lang,
+        },
+        &mut scratch,
+    );
+    assert_eq!(flow_base_multi.legend, leg_full);
+
+    let bar_idx = 39usize;
+    let fx_multi = flow_base_multi.proj.index_to_x(bar_idx);
+    let fh_multi = evaluate_flow_hover(FlowHoverInput {
+        matrix: &btc,
+        proj: &proj_multi,
+        base: &flow_base_multi,
+        local_pos: Some((fx_multi, 180.0)),
+        pinned_bar: None,
+        theme: &theme,
+        lang: &lang,
+    })
+    .expect("multi-fund pointer hover");
+    let card_multi: FlowHoverCardData = fh_multi.card.expect("multi-fund hover card");
+    assert_eq!(card_multi.net_flow, Some(75.3));
+    assert!(card_multi.cum_flow.is_some());
+    assert!(matches!(card_multi.ma_value, Some((EtfMaPeriod::Days7, v)) if v.is_finite()));
+    assert!(card_multi.breakdown.is_some());
+
+    let fh_pinned = evaluate_flow_hover(FlowHoverInput {
+        matrix: &btc,
+        proj: &proj_multi,
+        base: &flow_base_multi,
+        local_pos: None,
+        pinned_bar: Some(bar_idx),
+        theme: &theme,
+        lang: &lang,
+    })
+    .expect("pinned bar frame");
+    assert!(!fh_pinned.show_crosshair);
+    assert!(fh_pinned.left_pill.is_some());
+    assert_eq!(fh_pinned.card, None);
+
+    let proj_single = EtfProjection::build(&btc, 1u64, EtfGranularity::Daily);
+    let flow_base_single = build_flow_base_scene(
+        FlowBaseSceneInput {
+            matrix: &btc,
+            proj: &proj_single,
+            viewport: &vp,
+            bar_mode: EtfBarMode::Net,
+            show_cumulative: false,
+            ma_period: EtfMaPeriod::Days7,
+            canvas_w: 800.0,
+            canvas_h: 400.0,
+            theme: &theme,
+            lang: &lang,
+        },
+        &mut scratch,
+    );
+    let fx_single = flow_base_single.proj.index_to_x(bar_idx);
+    let fh_single = evaluate_flow_hover(FlowHoverInput {
+        matrix: &btc,
+        proj: &proj_single,
+        base: &flow_base_single,
+        local_pos: Some((fx_single, 180.0)),
+        pinned_bar: None,
+        theme: &theme,
+        lang: &lang,
+    })
+    .expect("single-fund pointer hover");
+    let card_single = fh_single.card.expect("single-fund hover card");
+    assert_eq!(card_single.net_flow, Some(120.5));
+    assert_eq!(card_single.cum_flow, None);
+    assert!(matches!(card_single.ma_value, Some((EtfMaPeriod::Days7, v)) if v.is_finite()));
+    assert_eq!(card_single.breakdown, None);
+
+    let issuers_leg: IssuersLegend = build_issuers_legend(&btc, &proj_multi, &theme);
+    assert_eq!(issuers_leg.len, 2);
+    for item in &issuers_leg.items[..issuers_leg.len] {
+        assert!(!item.label.contains('$'));
+        assert!(!item.label.chars().any(|c| c.is_ascii_digit()));
+    }
+
+    let tickers_8: Vec<SmolStr> = (0..8).map(|i| SmolStr::new(format!("FND{i}"))).collect();
+    let snap_8 = CryptoEtfSnapshot {
+        assets: vec![EtfAssetTable {
+            asset: ModelEtfAsset::Btc,
+            tickers: tickers_8,
+            rows: vec![
+                EtfFlowRow {
+                    date: cal(2026, 3, 14),
+                    values: (0..8).map(|i| Some((8 - i) as f64 * 10.0)).collect(),
+                    total: Some(360.0),
+                },
+                EtfFlowRow {
+                    date: cal(2026, 3, 15),
+                    values: vec![
+                        Some(50.0),
+                        None,
+                        Some(-10.0),
+                        Some(20.0),
+                        Some(5.0),
+                        Some(1.0),
+                        Some(1.0),
+                        Some(1.0),
+                    ],
+                    total: Some(68.0),
+                },
+            ],
+        }],
+        updated_at_ms: UnixMillis::ZERO,
+    };
+    let parsed_8 = EtfSnapshot::from_model(snap_8).expect("8-fund snapshot");
+    let mat_8 = parsed_8.matrix(EtfAsset::Btc);
+    let proj_8 = EtfProjection::build(&mat_8, mat_8.all_tickers_mask(), EtfGranularity::Daily);
+    let issuers_base = build_issuers_base_scene(
+        IssuersBaseSceneInput {
+            matrix: &mat_8,
+            proj: &proj_8,
+            day_start: 0,
+            day_end: mat_8.day_count(),
+            canvas_w: 800.0,
+            canvas_h: 320.0,
+            theme: &theme,
+            lang: &lang,
+        },
+        &mut scratch,
+    );
+    assert_eq!(issuers_base.legend.len, MAX_ISSUERS_LEGEND_ITEMS);
+    let ix1 = issuers_base.proj.index_to_x(1);
+    let ih1 = evaluate_issuers_hover(IssuersHoverInput {
+        matrix: &mat_8,
+        proj: &proj_8,
+        base: &issuers_base,
+        local_x: ix1,
+        local_y: 160.0,
+        theme: &theme,
+    })
+    .expect("issuers hover day 1");
+    let ih_card: IssuersHoverCardData = ih1.card;
+    assert_eq!(usize::from(ih_card.len), MAX_ISSUERS_LEGEND_ITEMS);
+    assert!(ih1.anchor_y.is_finite());
+    assert!(ih1.anchor_y >= issuers_base.plot.y);
+    assert!(ih1.anchor_y <= issuers_base.plot.y + issuers_base.plot.height);
+    assert_eq!(ih_card.entries[0].daily_flow, Some(50.0));
+    assert!((ih_card.entries[0].cum_flow - 130.0).abs() < 1e-12);
+    assert_eq!(ih_card.entries[1].daily_flow, None);
+    assert!((ih_card.entries[1].cum_flow - 70.0).abs() < 1e-12);
 }

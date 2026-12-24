@@ -60,7 +60,6 @@ impl BarIssuerBreakdown {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct IssuerLeaderboardRow {
     pub ticker_idx: usize,
-    pub selected: bool,
     pub top5_slot: Option<u8>,
     pub latest_flow: Option<f64>,
     pub window_flow: f64,
@@ -534,7 +533,6 @@ pub fn build_issuer_rows(
 
     out.reserve(f);
     for ti in 0..f {
-        let selected = (proj.selected_mask & (1u64 << ti)) != 0;
         let top5_slot = proj.top5_slot(ti);
         let latest_flow = last_day.and_then(|ld| matrix.flow(ld, ti));
         let window_flow = matrix.ticker_window_flow(ti, day_start, day_end);
@@ -546,7 +544,6 @@ pub fn build_issuer_rows(
             (present_days > 0).then(|| f64::from(positive_days) / f64::from(present_days));
         out.push(IssuerLeaderboardRow {
             ticker_idx: ti,
-            selected,
             top5_slot,
             latest_flow,
             window_flow,
