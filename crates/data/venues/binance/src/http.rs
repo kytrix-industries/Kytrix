@@ -1,7 +1,9 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use data_core::decimal::{Decimal, parse_non_negative_decimal, parse_positive_decimal};
+use data_core::decimal::{
+    Decimal, parse_decimal, parse_non_negative_decimal, parse_positive_decimal,
+};
 use http::StatusCode;
 use market_model::{error::MarketError, market::OrderBookLevel};
 use market_runtime::adapter::VenueContext;
@@ -116,6 +118,30 @@ pub(crate) fn parse_opt_non_negative(
 ) -> Result<Option<Decimal>, MarketError> {
     match raw {
         Some(text) => parse_req_non_negative(text, field).map(Some),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn parse_opt_non_negative_or_empty(
+    raw: Option<&str>,
+    field: &'static str,
+) -> Result<Option<Decimal>, MarketError> {
+    match raw.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) => parse_req_non_negative(text, field).map(Some),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn parse_opt_decimal_or_empty(
+    raw: Option<&str>,
+    field: &'static str,
+) -> Result<Option<Decimal>, MarketError> {
+    match raw.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) => parse_decimal(text)
+            .map(Some)
+            .ok_or_else(|| MarketError::Protocol {
+                reason: format_smolstr!("invalid binance decimal for {field}"),
+            }),
         None => Ok(None),
     }
 }

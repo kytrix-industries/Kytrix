@@ -17,16 +17,16 @@ use market_model::{
     },
     instrument::{ListingInfo, ListingKey},
     market::{
-        Adjustment, Candle, CandleQuery, ForceOrder, LongShortRatioPoint, MarketTrade,
-        OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, StatsQuery, TakerVolumePoint,
-        Ticker, TimeFrame,
+        Adjustment, Candle, CandleQuery, EquitySnapshot, ForceOrder, LongShortRatioPoint,
+        MarketTrade, OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, PerpMarketSnapshot,
+        StatsQuery, TakerVolumePoint, Ticker, TimeFrame,
     },
     prediction::{
         PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
         PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
         PredictionSeries, PredictionTrade,
     },
-    venue::{ScopeDescriptor, VenueId, VenueRoute},
+    venue::{CapabilityId, LONGBRIDGE_US, ScopeDescriptor, VenueId, VenueRoute},
 };
 use smol_str::SmolStr;
 use tokio::{runtime::Handle, sync::watch};
@@ -149,6 +149,36 @@ pub trait MarketFeedAdapter: Send + Sync {
         ctx: &'a VenueContext,
         route: VenueRoute,
     ) -> BoxFuture<'a, Result<Vec<Ticker>, MarketError>>;
+
+    fn all_perp_snapshots<'a>(
+        &'a self,
+        _ctx: &'a VenueContext,
+        route: VenueRoute,
+    ) -> BoxFuture<'a, Result<Vec<PerpMarketSnapshot>, MarketError>> {
+        Box::pin(async move {
+            Err(MarketError::UnsupportedCapability {
+                route,
+                capability: CapabilityId::PerpSnapshots,
+            })
+        })
+    }
+
+    fn batch_equity_snapshots<'a>(
+        &'a self,
+        _ctx: &'a VenueContext,
+        listings: Vec<ListingKey>,
+    ) -> BoxFuture<'a, Result<Vec<EquitySnapshot>, MarketError>> {
+        Box::pin(async move {
+            let route = listings
+                .first()
+                .map(|key| key.route.clone())
+                .unwrap_or_else(|| VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US));
+            Err(MarketError::UnsupportedCapability {
+                route,
+                capability: CapabilityId::BatchEquitySnapshots,
+            })
+        })
+    }
 
     fn subscribe_ticker<'a>(
         &'a self,

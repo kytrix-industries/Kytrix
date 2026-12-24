@@ -1,4 +1,4 @@
-use std::{hint::black_box, sync::Arc, time::Duration};
+use std::{cell::RefCell, hint::black_box, rc::Rc, sync::Arc, time::Duration};
 
 use ahash::AHashMap;
 use data_core::{
@@ -7,15 +7,17 @@ use data_core::{
     stream::DataStream,
     time::UnixMillis,
 };
+use i18n::{locale::Locale, translate::Translate};
+use kytrix_model::calendar::MarketSessionKind;
 use market_model::{
     error::MarketError,
     instrument::{
         CatalogSnapshot, Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind,
     },
     market::{
-        Adjustment, Candle, CandleQuery, ForceOrder, LongShortRatioPoint, MarketTrade,
-        OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, StatsQuery, TakerVolumePoint,
-        Ticker, TimeFrame,
+        Adjustment, Candle, CandleQuery, EquitySnapshot, EquityTradeStatus, ForceOrder,
+        LongShortRatioPoint, MarketTrade, OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate,
+        PerpMarketSnapshot, StatsQuery, TakerVolumePoint, Ticker, TimeFrame,
     },
     memory::InMemoryMarketHub,
     ports::{CatalogReader, MarketDataSource},
@@ -36,8 +38,12 @@ use ui::{
     event::{InputKind, Modifiers},
     finance::treemap::{TREEMAP_GUTTER, TreemapItem, TreemapLayoutRect, fit_treemap_top_k},
     headless::HeadlessBackend,
-    math::{LogicalPoint, LogicalRect, LogicalSize, px},
+    kit::{context::UiContext, surface::CanvasRoot},
+    math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     perf::PerfSuite,
+    runtime::types::Dispatcher,
+    style::LayoutStyle,
+    theme::{ThemeConfig, ThemeSignal},
 };
 use widget::{
     headless::{assertions::find_node_by_a11y, harness::WidgetHarness},
@@ -46,19 +52,30 @@ use widget::{
         WorkspaceEntry, WorkspaceId, WorkspaceLayout, WorkspacesDocument,
     },
     registry::WidgetRegistry,
+    services::LanguageState,
 };
-use widget_volume_heatmap::{
-    config::VolumeHeatmapConfig,
-    model::{
-        HeatmapTiming, MAX_TILE_LIMIT, RouteTickerAnswer, combine_venue_snapshots,
-        format_countdown, parse_venue_spot_snapshot,
+use widget_market_heatmap::{
+    config::{
+        AreaScaleMode, EquityColorMetric, EquityLayoutMode, EquitySizeMetric, MarketHeatmapConfig,
+        MarketHeatmapTab, PerpColorMetric, PerpSizeMetric, SpotTabConfig, TileLimit,
     },
-    widget::VolumeHeatmapWidget,
+    model::{
+        EquityBuildOptions, HeatmapTiming, PerpBuildOptions, RoutePerpAnswer, RouteTickerAnswer,
+        SpotBuildOptions, build_equity_scene, combine_perp_snapshots, combine_spot_snapshots,
+        format_countdown, parse_venue_perp_snapshot, parse_venue_spot_snapshot,
+    },
+    render::{BodySyncState, mount_body, sync_body, sync_search_visuals},
+    us_universe::{SP500_CONSTITUENTS, UsUniverseKind, us_equity_route},
+    widget::MarketHeatmapWidget,
 };
 
 const ALL_TICKERS_CAPS: CapabilitySet = CapabilitySet::EMPTY
     .with(CapabilityId::Tickers)
     .with(CapabilityId::AllTickers);
+
+const PERP_SNAP_CAPS: CapabilitySet = CapabilitySet::EMPTY
+    .with(CapabilityId::Tickers)
+    .with(CapabilityId::PerpSnapshots);
 
 fn spot_entry(route: &VenueRoute, base: &str, quote: &str, symbol: &str) -> ListingInfo {
     let instrument = Instrument::Spot {
@@ -96,7 +113,7 @@ fn perp_entry(route: &VenueRoute, base: &str, symbol: &str) -> ListingInfo {
         qty_step: parse_decimal("0.001").expect("qty step"),
         contract_size: None,
         quantity_kind: QuantityKind::BaseUnits,
-        capabilities: ALL_TICKERS_CAPS,
+        capabilities: PERP_SNAP_CAPS,
     }
 }
 
@@ -153,6 +170,88 @@ fn make_route_answer(
         }
     }
     RouteTickerAnswer { listings, tickers }
+}
+
+fn make_perp_route_answer(
+    route: &VenueRoute,
+    base_count: usize,
+    scale: u64,
+    interval_hours: u8,
+) -> RoutePerpAnswer {
+    let mut listings = Vec::with_capacity(base_count);
+    let mut snapshots = Vec::with_capacity(base_count);
+    for i in 0..base_count {
+        let base = format!("P{i:03}");
+        let info = perp_entry(route, &base, &format!("{base}USDT"));
+        let open = Decimal::from(100 + (i % 40) as u64);
+        let last = if i % 2 == 0 {
+            open + Decimal::from(4)
+        } else {
+            open - Decimal::from(3)
+        };
+        let qvol = Decimal::from(((base_count - i) as u64) * scale * 2);
+        let oi = Decimal::from(((base_count - i) as u64) * scale);
+        let rate_bps = ((i as i64) % 15) - 5;
+        snapshots.push(PerpMarketSnapshot {
+            listing: info.key.clone(),
+            timestamp: UnixMillis::ZERO,
+            open,
+            high: None,
+            low: None,
+            last,
+            volume: Decimal::from(1_000),
+            quote_volume: Some(qvol),
+            mark_price: Some(last),
+            index_price: Some(last),
+            funding_rate: Some(Decimal::new(rate_bps, 5)),
+            funding_interval_hours: Some(interval_hours),
+            next_funding_time: None,
+            open_interest: None,
+            open_interest_notional: Some(oi),
+        });
+        listings.push(info);
+    }
+    RoutePerpAnswer {
+        listings,
+        snapshots,
+    }
+}
+
+fn make_sp500_snapshots() -> Vec<EquitySnapshot> {
+    let route = us_equity_route();
+    let mut out = Vec::with_capacity(SP500_CONSTITUENTS.len());
+    for (i, c) in SP500_CONSTITUENTS.iter().enumerate() {
+        let instrument = Instrument::Spot {
+            base: SmolStr::new_static(c.symbol),
+            quote: SmolStr::new_static("USD"),
+            disambiguator: None,
+        };
+        let key = instrument.listing_key(route.clone());
+        let prev = Decimal::from(100 + (i % 200) as u64);
+        let delta = ((i as i64) % 11) - 5;
+        let last = (prev + Decimal::from(delta)).max(Decimal::ONE);
+        let rank = (SP500_CONSTITUENTS.len() - i) as u64;
+        out.push(EquitySnapshot {
+            listing: key,
+            timestamp: UnixMillis::new(1_735_689_600_000).expect("ts"),
+            last,
+            prev_close: Some(prev),
+            open: Some(prev),
+            high: None,
+            low: None,
+            volume: Decimal::from(rank * 50_000),
+            turnover: Some(Decimal::from(rank * 15_000_000)),
+            change_pct: None,
+            market_cap: Some(Decimal::from(rank * 6_000_000_000)),
+            volume_ratio: Some(Decimal::new(80 + ((i % 200) as i64), 2)),
+            turnover_rate: None,
+            trade_status: EquityTradeStatus::Normal,
+            pre_market: None,
+            post_market: None,
+            overnight: None,
+        });
+    }
+    out
 }
 
 struct PerfRig {
@@ -238,7 +337,7 @@ impl PerfRig {
             },
             ScopeDescriptor {
                 route: binance_perp,
-                capabilities: ALL_TICKERS_CAPS,
+                capabilities: PERP_SNAP_CAPS,
                 has_catalog: true,
             },
             ScopeDescriptor {
@@ -248,7 +347,7 @@ impl PerfRig {
             },
             ScopeDescriptor {
                 route: okx_swap,
-                capabilities: ALL_TICKERS_CAPS,
+                capabilities: PERP_SNAP_CAPS,
                 has_catalog: true,
             },
             ScopeDescriptor {
@@ -258,7 +357,7 @@ impl PerfRig {
             },
             ScopeDescriptor {
                 route: hl_perp,
-                capabilities: ALL_TICKERS_CAPS,
+                capabilities: PERP_SNAP_CAPS,
                 has_catalog: true,
             },
         ];
@@ -447,11 +546,19 @@ impl MarketDataSource for PerfRig {
 fn treemap_tiles(harness: &WidgetHarness) -> Vec<ui::headless::DomDumpNode> {
     let group = find_node_by_a11y(harness.window(), accesskit::Role::Group, "treemap")
         .expect("treemap group");
+    let tiles_layer = harness
+        .window()
+        .children(group.id)
+        .into_iter()
+        .last()
+        .expect("tiles layer");
     harness
         .dom_nodes()
         .into_iter()
         .filter(|n| {
-            n.visible && n.parent == Some(group.id) && n.a11y_role == Some(accesskit::Role::Button)
+            n.visible
+                && n.parent == Some(tiles_layer)
+                && n.a11y_role == Some(accesskit::Role::Button)
         })
         .collect()
 }
@@ -462,16 +569,21 @@ fn main() {
     let rig = PerfRig::new(60);
     let mut registry = WidgetRegistry::new();
     registry
-        .register_widget::<VolumeHeatmapWidget>()
-        .expect("register volume_heatmap");
+        .register_widget::<MarketHeatmapWidget>()
+        .expect("register market_heatmap");
     let pane_id = PaneId::generate();
-    let cfg = VolumeHeatmapConfig {
-        venues: vec![VenueId::Binance, VenueId::Okx],
+    let cfg = MarketHeatmapConfig {
+        tile_limit: TileLimit::Top30,
+        spot: SpotTabConfig {
+            venues: vec![VenueId::Binance, VenueId::Okx],
+            ..Default::default()
+        },
+        ..Default::default()
     };
     let pane = PaneSpec {
         id: pane_id,
         content: PaneContentSpec::Widget {
-            widget_id: SmolStr::new_static("kytrix.volume_heatmap"),
+            widget_id: SmolStr::new_static("kytrix.market_heatmap"),
             config: Some(VersionedWidgetConfig::encode(&cfg).expect("encode")),
         },
         follow_group: None,
@@ -482,7 +594,7 @@ fn main() {
         active: Some(ws_id.clone()),
         entries: vec![WorkspaceEntry {
             id: ws_id,
-            name: SmolStr::new_static("PerfVhm"),
+            name: SmolStr::new_static("PerfMhm"),
             layout: WorkspaceLayout::Pane { pane },
         }],
         widget_defaults: Default::default(),
@@ -501,7 +613,7 @@ fn main() {
                 Arc::clone(&rig_setup) as Arc<dyn MarketDataSource>,
             );
             services.insert(Arc::new(HeatmapTiming {
-                refresh_interval: Duration::from_secs(10),
+                refresh_interval_override: Some(Duration::from_secs(10)),
                 attempt_timeout: Duration::from_secs(5),
             }));
         },
@@ -519,7 +631,7 @@ fn main() {
     let parse_route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
     let parse_answer = make_route_answer(&parse_route, 1000, 1000, true);
     let parse_answers = vec![parse_answer];
-    suite.measure_batched_us("vhm_parse_venue_2000_tickers_us", 5, 31, 1500.0, || {
+    suite.measure_batched_us("mhm_parse_venue_2000_tickers_us", 5, 31, 1500.0, || {
         let snap =
             parse_venue_spot_snapshot(VenueId::Binance, parse_answers.clone()).expect("parse");
         black_box(snap.entries.len());
@@ -567,20 +679,96 @@ fn main() {
         Arc::clone(&snap_o),
         Arc::clone(&snap_h),
     ];
-    suite.measure_batched_us("vhm_combine_3venues_1500_bases_us", 5, 31, 500.0, || {
-        let tiles = combine_venue_snapshots(&selected, &snaps).expect("combine");
-        black_box(tiles.len());
+    let opts = SpotBuildOptions {
+        tile_limit: 30,
+        area_scale: AreaScaleMode::Linear,
+        exclude_stablecoins: true,
+        exclude_majors: false,
+    };
+    suite.measure_batched_us("mhm_combine_3venues_1500_bases_us", 5, 31, 500.0, || {
+        let scene = combine_spot_snapshots(&selected, &snaps, opts).expect("combine");
+        black_box(scene.tiles.len());
     });
 
-    let combined_tiles = combine_venue_snapshots(&selected, &snaps).expect("combined");
-    let treemap_items: Vec<TreemapItem> = combined_tiles
+    let perp_b = Arc::new(
+        parse_venue_perp_snapshot(
+            VenueId::Binance,
+            vec![make_perp_route_answer(
+                &VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP),
+                600,
+                1000,
+                8,
+            )],
+        )
+        .expect("perp b"),
+    );
+    let perp_o = Arc::new(
+        parse_venue_perp_snapshot(
+            VenueId::Okx,
+            vec![make_perp_route_answer(
+                &VenueRoute::new_static(VenueId::Okx, OKX_SWAP),
+                600,
+                700,
+                8,
+            )],
+        )
+        .expect("perp o"),
+    );
+    let perp_h = Arc::new(
+        parse_venue_perp_snapshot(
+            VenueId::Hyperliquid,
+            vec![make_perp_route_answer(
+                &VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP),
+                600,
+                500,
+                1,
+            )],
+        )
+        .expect("perp h"),
+    );
+    let perp_snaps = [perp_b, perp_o, perp_h];
+    let perp_opts = PerpBuildOptions {
+        size_metric: PerpSizeMetric::OpenInterest,
+        color_metric: PerpColorMetric::FundingApr,
+        tile_limit: 50,
+        area_scale: AreaScaleMode::Balanced,
+        exclude_stablecoins: true,
+        exclude_majors: false,
+    };
+    suite.measure_batched_us("mhm_combine_perps_3venues_us", 5, 31, 600.0, || {
+        let scene = combine_perp_snapshots(&selected, &perp_snaps, perp_opts).expect("perps");
+        black_box(scene.tiles.len());
+    });
+
+    let sp500_snaps = make_sp500_snapshots();
+    let eq_opts = EquityBuildOptions {
+        universe: UsUniverseKind::Sp500,
+        size_metric: EquitySizeMetric::MarketCap,
+        color_metric: EquityColorMetric::Change1d,
+        layout_mode: EquityLayoutMode::Sector,
+        active_sector: None,
+        tile_limit: 100,
+        area_scale: AreaScaleMode::Balanced,
+        session: MarketSessionKind::Open,
+    };
+    suite.measure_batched_us("mhm_build_us_sp500_sectors_us", 5, 31, 400.0, || {
+        let scene = build_equity_scene(&sp500_snaps, eq_opts);
+        black_box((scene.tiles.len(), scene.groups.len()));
+    });
+
+    let combined_scene = combine_spot_snapshots(&selected, &snaps, opts).expect("combined");
+    let treemap_items: Vec<TreemapItem> = combined_scene
+        .tiles
         .iter()
         .map(|tile| TreemapItem {
-            id: tile.base_label.clone(),
-            title: tile.base_label.clone(),
-            subtitle: tile.notional_label.clone(),
-            weight: tile.notional_weight,
-            tone: tile.direction.to_treemap_tone(),
+            id: tile.id.clone(),
+            title: tile.title.clone(),
+            subtitle: tile.subtitle.clone(),
+            detail: tile.detail.clone(),
+            weight: tile.weight,
+            color: tile.color,
+            highlighted: false,
+            dimmed: false,
         })
         .collect();
     let fit_bounds = LogicalRect::new(px(0.0), px(0.0), px(960.0), px(640.0));
@@ -590,16 +778,16 @@ fn main() {
         &treemap_items,
         fit_bounds,
         TREEMAP_GUTTER,
-        MAX_TILE_LIMIT,
+        30,
         &mut fit_scratch,
         &mut fitted_out,
     );
-    suite.measure_batched_us("vhm_squarified_top30_fit_us", 5, 31, 10.0, || {
+    suite.measure_batched_us("mhm_squarified_top30_fit_us", 5, 31, 10.0, || {
         fit_treemap_top_k(
             &treemap_items,
             fit_bounds,
             TREEMAP_GUTTER,
-            MAX_TILE_LIMIT,
+            30,
             &mut fit_scratch,
             &mut fitted_out,
         );
@@ -607,7 +795,7 @@ fn main() {
     });
 
     let mut toggle_resize = false;
-    suite.measure_us("vhm_resize_recompute_and_sync_us", 3, 15, 1_800.0, || {
+    suite.measure_us("mhm_resize_recompute_and_sync_us", 3, 15, 1_800.0, || {
         toggle_resize = !toggle_resize;
         let (w, h) = if toggle_resize {
             (960.0, 620.0)
@@ -651,7 +839,7 @@ fn main() {
     harness.pump_until_idle(40);
 
     let mut move_step = 0usize;
-    suite.measure_us("vhm_hover_move_step_us", 5, 25, 500.0, || {
+    suite.measure_us("mhm_hover_move_step_us", 5, 25, 500.0, || {
         move_step += 1;
         let dx = if move_step.is_multiple_of(2) {
             12.0
@@ -675,7 +863,7 @@ fn main() {
     });
 
     let mut switch_step = 0usize;
-    suite.measure_us("vhm_hover_tile_switch_step_us", 5, 25, 500.0, || {
+    suite.measure_us("mhm_hover_tile_switch_step_us", 5, 25, 500.0, || {
         switch_step += 1;
         let (tx, ty) = if switch_step.is_multiple_of(2) {
             (btc_cx, btc_cy)
@@ -702,7 +890,7 @@ fn main() {
         find_node_by_a11y(harness.window(), accesskit::Role::Status, "").expect("countdown box");
     let cd_text = harness.window().children(cd_box.id)[0];
     let mut cd_seq = 0u64;
-    suite.measure_us("vhm_countdown_tick_step_us", 3, 21, 600.0, || {
+    suite.measure_us("mhm_countdown_tick_step_us", 3, 21, 600.0, || {
         cd_seq += 1;
         let ms = ((59 - (cd_seq % 50)) * 1_000) as i64;
         let label = format_countdown(ms);
@@ -714,6 +902,127 @@ fn main() {
         }
         let out = harness.pump_frame(16.6);
         black_box(out.did_layout);
+    });
+
+    let search_win = harness
+        .headless
+        .create_window(
+            "mhm-search-bench",
+            LogicalSize::new(px(1280.0), px(800.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("search win");
+    let search_theme = {
+        let reactive = harness.headless.reactive_mut();
+        ThemeSignal::new(reactive, ThemeConfig::default())
+    };
+    let search_lang = {
+        let reactive = harness.headless.reactive_mut();
+        LanguageState::new(
+            reactive,
+            Translate::new(i18n_locales::catalog::embedded(), Locale::En),
+        )
+    };
+    let search_scene = combine_spot_snapshots(
+        &selected,
+        &snaps,
+        SpotBuildOptions {
+            tile_limit: 50,
+            area_scale: AreaScaleMode::Linear,
+            exclude_stablecoins: true,
+            exclude_majors: false,
+        },
+    )
+    .expect("search scene");
+    let search_cfg = MarketHeatmapConfig {
+        active_tab: MarketHeatmapTab::Spot,
+        tile_limit: TileLimit::Top50,
+        spot: SpotTabConfig {
+            venues: vec![VenueId::Binance],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let search_actions = Rc::new(RefCell::new(Vec::new()));
+    let search_disp = Dispatcher::new();
+    let mut search_handles = {
+        let (window, reactive) = harness
+            .headless
+            .window_and_reactive_mut(search_win)
+            .expect("search window");
+        let theme = search_theme.get_untracked(reactive);
+        let mut ui = UiContext::new(window, theme);
+        let root = CanvasRoot::mount(&mut ui, LayoutStyle::default().column().fill());
+        mount_body(
+            &mut ui,
+            root,
+            &search_cfg,
+            &[VenueId::Binance],
+            &[],
+            &search_actions,
+            &search_disp,
+            &search_lang,
+        )
+    };
+    let _ = harness
+        .headless
+        .step_window(search_win, 16.6)
+        .expect("step search init");
+    {
+        let (window, reactive) = harness
+            .headless
+            .window_and_reactive_mut(search_win)
+            .expect("search window");
+        let theme = search_theme.get_untracked(reactive);
+        let mut ui = UiContext::new(window, theme);
+        let state = BodySyncState {
+            config: &search_cfg,
+            spot_venues: &[VenueId::Binance],
+            effective_spot_venues: &[VenueId::Binance],
+            perp_venues: &[],
+            effective_perp_venues: &[],
+            active_sector: None,
+            search_query: "",
+            scene: &search_scene,
+            scene_version: 1,
+            us_session: MarketSessionKind::Open,
+            awaiting_market: false,
+            selected_empty: false,
+            has_loaded_snapshot: true,
+            hovered: None,
+            stage_size: Some(LogicalSize::new(px(1200.0), px(700.0))),
+            body_width: 1280.0,
+            lang: &search_lang,
+        };
+        sync_body(&mut ui, &mut search_handles, &state);
+    }
+    for _ in 0..5 {
+        let _ = harness
+            .headless
+            .step_window(search_win, 16.6)
+            .expect("settle search");
+    }
+
+    let search_queries = ["a00", "a01", "a02", ""];
+    let mut search_seq = 0usize;
+    suite.measure_us("mhm_search_dim_step_us", 5, 25, 500.0, || {
+        let q = search_queries[search_seq % search_queries.len()];
+        search_seq += 1;
+        {
+            let (window, reactive) = harness
+                .headless
+                .window_and_reactive_mut(search_win)
+                .expect("search window");
+            let theme = search_theme.get_untracked(reactive);
+            let mut ui = UiContext::new(window, theme);
+            sync_search_visuals(&mut ui, &mut search_handles, &search_scene, q, None);
+        }
+        let out = harness
+            .headless
+            .step_window(search_win, 16.6)
+            .expect("search dim frame");
+        assert!(!out.did_layout && out.did_paint);
+        black_box(out.did_paint);
     });
 
     suite.finish();

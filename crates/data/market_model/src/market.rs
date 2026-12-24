@@ -282,6 +282,68 @@ pub struct Ticker {
     pub index_price: Option<Decimal>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PerpMarketSnapshot {
+    pub listing: ListingKey,
+    pub timestamp: UnixMillis,
+    pub open: Decimal,
+    pub high: Option<Decimal>,
+    pub low: Option<Decimal>,
+    pub last: Decimal,
+    pub volume: Decimal,
+    pub quote_volume: Option<Decimal>,
+    pub mark_price: Option<Decimal>,
+    pub index_price: Option<Decimal>,
+    pub funding_rate: Option<Decimal>,
+    pub funding_interval_hours: Option<u8>,
+    pub next_funding_time: Option<UnixMillis>,
+    pub open_interest: Option<Decimal>,
+    pub open_interest_notional: Option<Decimal>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum EquityTradeStatus {
+    #[default]
+    Normal,
+    Halted,
+    Suspended,
+    Delisted,
+    ToBeOpened,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExtendedHoursQuote {
+    pub timestamp: UnixMillis,
+    pub last: Decimal,
+    pub prev_close: Option<Decimal>,
+    pub high: Option<Decimal>,
+    pub low: Option<Decimal>,
+    pub volume: Decimal,
+    pub turnover: Option<Decimal>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EquitySnapshot {
+    pub listing: ListingKey,
+    pub timestamp: UnixMillis,
+    pub last: Decimal,
+    pub prev_close: Option<Decimal>,
+    pub open: Option<Decimal>,
+    pub high: Option<Decimal>,
+    pub low: Option<Decimal>,
+    pub volume: Decimal,
+    pub turnover: Option<Decimal>,
+    pub change_pct: Option<Decimal>,
+    pub market_cap: Option<Decimal>,
+    pub volume_ratio: Option<Decimal>,
+    pub turnover_rate: Option<Decimal>,
+    pub trade_status: EquityTradeStatus,
+    pub pre_market: Option<ExtendedHoursQuote>,
+    pub post_market: Option<ExtendedHoursQuote>,
+    pub overnight: Option<ExtendedHoursQuote>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OpenInterestPoint {
     pub timestamp: UnixMillis,

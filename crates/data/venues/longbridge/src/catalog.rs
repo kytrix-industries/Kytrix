@@ -27,6 +27,7 @@ pub struct SymDirEntry {
     pub code: SmolStr,
     pub name: SmolStr,
     pub mic: &'static str,
+    pub is_etf: bool,
 }
 
 pub(crate) const fn us_capabilities() -> CapabilitySet {
@@ -35,6 +36,7 @@ pub(crate) const fn us_capabilities() -> CapabilitySet {
         .with(CapabilityId::OrderBook)
         .with(CapabilityId::MarketTrade)
         .with(CapabilityId::Tickers)
+        .with(CapabilityId::BatchEquitySnapshots)
 }
 
 pub fn parse_nasdaq_listed(text: &str) -> Vec<SymDirEntry> {
@@ -50,17 +52,19 @@ pub fn parse_nasdaq_listed(text: &str) -> Vec<SymDirEntry> {
         if cols.len() < 7 {
             continue;
         }
-        if cols[3].trim() == "Y" || cols[6].trim() == "Y" {
+        if cols[3].trim() == "Y" {
             continue;
         }
         let Some(code) = normalize_ticker_code(cols[0]) else {
             continue;
         };
         let name = SmolStr::new(cols[1].trim());
+        let is_etf = cols[6].trim() == "Y";
         entries.push(SymDirEntry {
             code,
             name,
             mic: "XNAS",
+            is_etf,
         });
     }
     entries
@@ -79,7 +83,7 @@ pub fn parse_other_listed(text: &str) -> Vec<SymDirEntry> {
         if cols.len() < 7 {
             continue;
         }
-        if cols[4].trim() == "Y" || cols[6].trim() == "Y" {
+        if cols[6].trim() == "Y" {
             continue;
         }
         let Some(mic) = other_exchange_mic(cols[2].trim()) else {
@@ -89,7 +93,13 @@ pub fn parse_other_listed(text: &str) -> Vec<SymDirEntry> {
             continue;
         };
         let name = SmolStr::new(cols[1].trim());
-        entries.push(SymDirEntry { code, name, mic });
+        let is_etf = cols[4].trim() == "Y";
+        entries.push(SymDirEntry {
+            code,
+            name,
+            mic,
+            is_etf,
+        });
     }
     entries
 }

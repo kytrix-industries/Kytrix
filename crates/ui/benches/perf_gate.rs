@@ -22,7 +22,7 @@ use ui::{
         data_grid::{DataGrid, DataGridModel, DataGridRowKind, GridColumn},
         numeric::NumericText,
         treemap::{
-            TREEMAP_GUTTER, TreemapItem, TreemapTone, compute_treemap_layout, fit_treemap_top_k,
+            TREEMAP_GUTTER, TreemapColor, TreemapItem, compute_treemap_layout, fit_treemap_top_k,
         },
     },
     headless::{HeadlessApp, HeadlessBackend},
@@ -269,12 +269,15 @@ fn main() {
                 id: SmolStr::from(format!("sym-{i}")),
                 title: SmolStr::from(format!("ASSET{i:02}")),
                 subtitle: SmolStr::from(if i % 2 == 0 { "+2.45%" } else { "-1.18%" }),
+                detail: SmolStr::new_static(""),
                 weight: 1_000_000.0 / ((i as f64) + 1.0).powf(1.35),
-                tone: match i % 3 {
-                    0 => TreemapTone::Up,
-                    1 => TreemapTone::Down,
-                    _ => TreemapTone::Flat,
+                color: match i % 3 {
+                    0 => TreemapColor::up(1.0),
+                    1 => TreemapColor::down(1.0),
+                    _ => TreemapColor::Neutral,
                 },
+                highlighted: false,
+                dimmed: false,
             })
             .collect();
         let bounds = LogicalRect::new(px(0.0), px(0.0), px(640.0), px(420.0));

@@ -472,12 +472,12 @@ error:
     registration: The market list of %{market} could not be registered
     revision_changed: 'The %{scope} catalog of %{market} changed while it was loading. Try again'
     unsupported_venue: This build serves no market for %{market}
-  volume_heatmap:
-    asset_not_named: "The volume heatmap cannot name a market: the published display catalog gives no code for that market's base asset, although the same generation's asset registry carries it"
-    notional_overflow: The combined notional of a volume heatmap market is outside the supported range
-    stream_unavailable: The volume heatmap stream is not available
-    timeout: The volume heatmap did not answer within %{seconds} seconds
-    too_many_tickers: 'The %{route} ticker answer contains %{count} entries, which is more than the %{limit} a heatmap is built from'
+  market_heatmap:
+    asset_not_named: "The market heatmap cannot name an instrument: the published display catalog gives no code for that instrument's base asset"
+    notional_overflow: The combined notional of a market heatmap entry is outside the supported range
+    stream_unavailable: The market heatmap stream is not available
+    timeout: The market heatmap did not answer within %{seconds} seconds
+    too_many_tickers: 'The %{route} response contains %{count} entries, which exceeds the %{limit} heatmap limit'
   crypto_wallets:
     account_changed: The wallet API account session changed
     authentication_failed: Your login has expired. Please log in again
@@ -1739,6 +1739,7 @@ widget:
     hyperliquid_wallet: Monitor Hyperliquid wallet activity
     liquidations: Live liquidation orders across Binance and OKX
     long_short_account_ratio: Perpetual long and short account ratio
+    market_heatmap: Multi-market heatmap across Crypto Spot, Perpetuals, and US Stocks
     market_indices: Key indices across the world's major markets
     market_trades: Live market trade data
     news: Live news updates
@@ -1748,7 +1749,6 @@ widget:
     taker_volume: Perpetual taker buy and sell volume
     top_trader_account_ratio: Top traders' long and short account ratio
     top_trader_position_ratio: Top traders' long and short position ratio
-    volume_heatmap: Multi-market spot trading volume heatmap
     watchlist: Pick and track the instruments you care about most
     x_feed: Monitor posts from X (Twitter) accounts in real time
   names:
@@ -1761,6 +1761,7 @@ widget:
     hyperliquid_wallet: Hyperliquid Wallet
     liquidations: Liquidations
     long_short_account_ratio: Long/Short Account Ratio
+    market_heatmap: Market Heatmap
     market_indices: Market Indices
     market_trades: Market Trades
     news: News
@@ -1770,7 +1771,6 @@ widget:
     taker_volume: Taker Buy/Sell Volume
     top_trader_account_ratio: Top Trader Account Ratio
     top_trader_position_ratio: Top Trader Position Ratio
-    volume_heatmap: Volume Heatmap
     watchlist: Watchlist
     x_feed: X Feed
   news:
@@ -2016,10 +2016,88 @@ widget:
     vip_accounts: VIP accounts
     vip_badge: VIP
     vip_only: VIP only
-  volume_heatmap:
+  market_heatmap:
+    all_sectors: All Sectors
+    area_scale: Area Scale
+    cadence_10m: 10m
+    cadence_1m: 1m
+    cadence_5m: 5m
+    card_change_1d: 1D Change
+    card_change_24h: 24h Change
+    card_extended: Extended
+    card_funding: Funding
+    card_funding_apr: Funding APR
+    card_last_price: Last Price
+    card_mark_price: Mark Price
+    card_market_cap: Market Cap
+    card_open_interest: Open Interest
+    card_rvol: Rel. Volume
+    card_turnover: Turnover
+    card_vol_oi: Vol / OI
+    card_volume_24h: 24h Volume
     choose_venue: Select markets
-    refresh_now: Refresh the volume heatmap now
+    color_metric: Tile Color
+    copied_toast: 'Copied %{symbol}'
+    ctx_copy_symbol: 'Copy %{symbol}'
+    ctx_focus_sector: 'Focus %{sector}'
+    ctx_link_pair: 'Open %{venue} %{pair}'
+    ctx_link_symbol: 'Open %{symbol}'
+    ctx_show_all_sectors: Show all sectors
+    exclude_majors: Exclude BTC & ETH
+    exclude_stablecoins: Exclude stablecoins
+    group:
+      broad_market: Broad Market
+      commodities: Commodities
+      communication_services: Communication Services
+      consumer_discretionary: Consumer Discretionary
+      consumer_staples: Consumer Staples
+      energy: Energy
+      financials: Financials
+      fixed_income: Fixed Income
+      health_care: Health Care
+      industrials: Industrials
+      international: International
+      materials: Materials
+      real_estate: Real Estate
+      sector_etf: Sector ETFs
+      technology: Technology
+      thematic_leveraged: Thematic & Leveraged
+      utilities: Utilities
+    layout_flat: Flat
+    layout_mode: Layout
+    layout_sector: Sectors
+    limit_100: Top 100
+    limit_30: Top 30
+    limit_50: Top 50
+    metric_change_1d: 1D %
+    metric_change_24h: 24h %
+    metric_extended_hours: Extended
+    metric_funding_apr: Funding
+    metric_market_cap: Mkt Cap
+    metric_open_interest: OI
+    metric_rvol: RVOL
+    metric_turnover: Turnover
+    metric_volume_24h: 24h Vol
+    options: Heatmap options
+    refresh_interval: Refresh
+    refresh_now: Refresh market heatmap
+    scale_balanced: Balanced
+    scale_equal: Equal
+    scale_linear: Linear
+    search_placeholder: Search ticker...
+    section_display: Display
+    section_filters: Crypto Filters
+    section_metrics: Metrics
     select_markets_prompt: Select at least one market
+    size_metric: Tile Size
+    tab_perps: Perps
+    tab_spot: Spot
+    tab_us_stocks: US Stocks
+    tile_limit: Tile Limit
+    universe:
+      nasdaq100: NASDAQ-100
+      sp500: S&P 500
+      top_etfs: Top ETFs
   crypto_wallets:
     active_filters_badge: 'Filters (%{count})'
     add_addresses: Add Wallets

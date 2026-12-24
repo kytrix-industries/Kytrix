@@ -31,20 +31,21 @@ use hyper_util::rt::TokioIo;
 use longbridge_proto::{
     control::{AuthRequest, AuthResponse, Command as ControlCommand, Heartbeat},
     quote::{
-        AdjustType, Candlestick, Command as QuoteCommand, Depth, Direction,
+        AdjustType, CalcIndex, Candlestick, Command as QuoteCommand, Depth, Direction,
         HistoryCandlestickQueryType, MarketTradeDayRequest, MarketTradeDayResponse,
         MultiSecurityRequest, Period, PrePostQuote, PushDepth, PushQuote, PushTrade, RateLimit,
+        SecurityCalcIndex, SecurityCalcQuoteRequest, SecurityCalcQuoteResponse,
         SecurityCandlestickRequest, SecurityCandlestickResponse, SecurityDepthResponse,
         SecurityHistoryCandlestickRequest, SecurityQuote, SecurityQuoteResponse, SecurityRequest,
-        SecurityTradeRequest, SecurityTradeResponse, SubType, Trade, UserQuoteLevelDetail,
-        UserQuoteProfileRequest, UserQuoteProfileResponse,
+        SecurityTradeRequest, SecurityTradeResponse, SubType, Trade, TradeStatus,
+        UserQuoteLevelDetail, UserQuoteProfileRequest, UserQuoteProfileResponse,
         user_quote_level_detail::{MarketPackageDetail, PackageDetail},
     },
 };
 use market_model::{
     error::{MarketError, VenueLoadState},
     instrument::{InstrumentKind, ListingKey},
-    market::{Adjustment, CandleQuery, TimeFrame, TradeSide},
+    market::{Adjustment, CandleQuery, EquityTradeStatus, TimeFrame, TradeSide},
     ports::{MarketDataSource, VenueDirectory},
     venue::{CapabilityId, LONGBRIDGE_US, VenueId, VenueRoute},
 };
@@ -79,7 +80,8 @@ use zeroize::Zeroizing;
 
 use crate::{
     adapter::{
-        LongbridgeAdapter, parse_candlestick, parse_push_quote, parse_security_quote, parse_trade,
+        LongbridgeAdapter, map_trade_status, parse_candlestick, parse_equity_snapshot,
+        parse_extended_hours_quote, parse_push_quote, parse_security_quote, parse_trade,
     },
     auth::{fetch_socket_token, sign_request},
     candle_synth::{
@@ -624,6 +626,7 @@ enum WsServerMode {
     ErrorOnRpc,
     SlowRateLimitProfile,
     CorruptRpcResponses,
+    CorruptCalcIndex,
     CorruptCalendar,
     LimitOneSub,
     ZeroHistoryLimit,
@@ -635,6 +638,8 @@ struct WsServerLog {
     trade_day_calls: AtomicU32,
     subscribes: Mutex<Vec<(Vec<String>, Vec<i32>)>>,
     unsubscribes: Mutex<Vec<(Vec<String>, Vec<i32>)>>,
+    batch_quote_sizes: Mutex<Vec<usize>>,
+    batch_calc_sizes: Mutex<Vec<usize>>,
     last_history_req: Mutex<Option<SecurityHistoryCandlestickRequest>>,
     last_candlestick_req: Mutex<Option<SecurityCandlestickRequest>>,
 }
@@ -647,6 +652,8 @@ impl Default for WsServerLog {
             trade_day_calls: AtomicU32::new(0),
             subscribes: Mutex::new(Vec::new()),
             unsubscribes: Mutex::new(Vec::new()),
+            batch_quote_sizes: Mutex::new(Vec::new()),
+            batch_calc_sizes: Mutex::new(Vec::new()),
             last_history_req: Mutex::new(None),
             last_candlestick_req: Mutex::new(None),
         }
@@ -1109,69 +1116,145 @@ async fn handle_data_rpc(
         }
         x if x == QuoteCommand::QuerySecurityQuote as u8 => {
             let req = MultiSecurityRequest::decode(body).unwrap();
-            let sym = req.symbol.first().cloned().unwrap_or_default();
+            log.batch_quote_sizes.lock().push(req.symbol.len());
             let ts = ny_ts(2026, 7, 2, 10, 0);
-            let quotes = match sym.as_str() {
-                "MISSING.US" => Vec::new(),
-                "BADQUOTE.US" => vec![SecurityQuote {
-                    symbol: sym,
-                    last_done: "not-a-number".to_owned(),
-                    timestamp: ts,
-                    ..SecurityQuote::default()
-                }],
-                "EXT.US" => vec![SecurityQuote {
-                    symbol: sym,
-                    last_done: "150.00".to_owned(),
-                    prev_close: "148.00".to_owned(),
-                    open: String::new(),
-                    high: "151.00".to_owned(),
-                    low: "149.00".to_owned(),
-                    timestamp: ts,
-                    volume: 1000,
-                    turnover: "150000".to_owned(),
-                    trade_status: 0,
-                    pre_market_quote: Some(PrePostQuote {
-                        last_done: "149.50".to_owned(),
-                        timestamp: ts - 100,
-                        volume: 10,
-                        turnover: "1495".to_owned(),
-                        high: "149.50".to_owned(),
-                        low: "149.00".to_owned(),
-                        prev_close: "148.00".to_owned(),
+            let mut quotes = Vec::with_capacity(req.symbol.len());
+            for sym in req.symbol {
+                match sym.as_str() {
+                    "MISSING.US" => {}
+                    "BADQUOTE.US" => quotes.push(SecurityQuote {
+                        symbol: sym,
+                        last_done: "not-a-number".to_owned(),
+                        timestamp: ts,
+                        ..SecurityQuote::default()
                     }),
-                    post_market_quote: Some(PrePostQuote {
-                        last_done: "152.00".to_owned(),
-                        timestamp: ts + 200,
-                        volume: 200,
-                        turnover: "30400".to_owned(),
-                        high: "152.50".to_owned(),
-                        low: "151.00".to_owned(),
-                        prev_close: "150.00".to_owned(),
+                    "NOPREV.US" => quotes.push(SecurityQuote {
+                        symbol: sym,
+                        last_done: "50.00".to_owned(),
+                        prev_close: String::new(),
+                        open: "49.50".to_owned(),
+                        high: "51.00".to_owned(),
+                        low: "49.00".to_owned(),
+                        timestamp: ts,
+                        volume: 1200,
+                        turnover: String::new(),
+                        trade_status: TradeStatus::Normal as i32,
+                        ..SecurityQuote::default()
                     }),
-                    over_night_quote: Some(PrePostQuote {
-                        last_done: "153.00".to_owned(),
-                        timestamp: ts + 400,
-                        volume: 50,
-                        turnover: "7650".to_owned(),
-                        high: "153.20".to_owned(),
-                        low: "152.00".to_owned(),
-                        prev_close: "150.00".to_owned(),
+                    "HALTED.US" => quotes.push(SecurityQuote {
+                        symbol: sym,
+                        last_done: "12.00".to_owned(),
+                        prev_close: "10.00".to_owned(),
+                        open: "11.00".to_owned(),
+                        high: "12.00".to_owned(),
+                        low: "11.00".to_owned(),
+                        timestamp: ts,
+                        volume: 300,
+                        turnover: "3600".to_owned(),
+                        trade_status: TradeStatus::Halted as i32,
+                        ..SecurityQuote::default()
                     }),
-                }],
-                _ => vec![SecurityQuote {
+                    "EXT.US" => {
+                        quotes.push(SecurityQuote {
+                            symbol: sym,
+                            last_done: "150.00".to_owned(),
+                            prev_close: "148.00".to_owned(),
+                            open: String::new(),
+                            high: "151.00".to_owned(),
+                            low: "149.00".to_owned(),
+                            timestamp: ts,
+                            volume: 1000,
+                            turnover: "150000".to_owned(),
+                            trade_status: 0,
+                            pre_market_quote: Some(PrePostQuote {
+                                last_done: "149.50".to_owned(),
+                                timestamp: ts - 100,
+                                volume: 10,
+                                turnover: "1495".to_owned(),
+                                high: "149.50".to_owned(),
+                                low: "149.00".to_owned(),
+                                prev_close: "148.00".to_owned(),
+                            }),
+                            post_market_quote: Some(PrePostQuote {
+                                last_done: "152.00".to_owned(),
+                                timestamp: ts + 200,
+                                volume: 200,
+                                turnover: "30400".to_owned(),
+                                high: "152.50".to_owned(),
+                                low: "151.00".to_owned(),
+                                prev_close: "150.00".to_owned(),
+                            }),
+                            over_night_quote: Some(PrePostQuote {
+                                last_done: "153.00".to_owned(),
+                                timestamp: ts + 400,
+                                volume: 50,
+                                turnover: "7650".to_owned(),
+                                high: "153.20".to_owned(),
+                                low: "152.00".to_owned(),
+                                prev_close: "150.00".to_owned(),
+                            }),
+                        });
+                        quotes.push(SecurityQuote {
+                            symbol: "UNREQUESTED.US".to_owned(),
+                            last_done: "99.00".to_owned(),
+                            timestamp: ts,
+                            ..SecurityQuote::default()
+                        });
+                    }
+                    _ => quotes.push(SecurityQuote {
+                        symbol: sym,
+                        last_done: "150.50".to_owned(),
+                        prev_close: "149.00".to_owned(),
+                        open: "150.00".to_owned(),
+                        high: "151.00".to_owned(),
+                        low: "149.50".to_owned(),
+                        timestamp: ts,
+                        volume: 5000,
+                        turnover: "752500".to_owned(),
+                        ..SecurityQuote::default()
+                    }),
+                }
+            }
+            let out = SecurityQuoteResponse { secu_quote: quotes };
+            let resp = encode_response_frame(0, cmd, req_id, 0, &out.encode_to_vec());
+            let _ = ws.send(Frame::binary(resp)).await;
+        }
+        x if x == QuoteCommand::QuerySecurityCalcIndex as u8 => {
+            let req = SecurityCalcQuoteRequest::decode(body).unwrap();
+            log.batch_calc_sizes.lock().push(req.symbols.len());
+            if matches!(cur_mode, WsServerMode::CorruptCalcIndex) {
+                let resp = encode_response_frame(0, cmd, req_id, 0, &[0xFF, 0xFF, 0xFF]);
+                let _ = ws.send(Frame::binary(resp)).await;
+                return;
+            }
+            assert!(
+                req.calc_index
+                    .contains(&(CalcIndex::CalcindexTotalMarketValue as i32))
+            );
+            assert!(
+                req.calc_index
+                    .contains(&(CalcIndex::CalcindexVolumeRatio as i32))
+            );
+            let mut items = Vec::with_capacity(req.symbols.len());
+            for sym in req.symbols {
+                if sym == "NOCALC.US" {
+                    continue;
+                }
+                items.push(SecurityCalcIndex {
                     symbol: sym,
                     last_done: "150.50".to_owned(),
-                    prev_close: "149.00".to_owned(),
-                    open: "150.00".to_owned(),
-                    high: "151.00".to_owned(),
-                    low: "149.50".to_owned(),
-                    timestamp: ts,
+                    change_rate: "3.25".to_owned(),
                     volume: 5000,
-                    turnover: "752500".to_owned(),
-                    ..SecurityQuote::default()
-                }],
+                    turnover: "900000".to_owned(),
+                    turnover_rate: "0.012".to_owned(),
+                    total_market_value: "3400000000000".to_owned(),
+                    volume_ratio: "1.45".to_owned(),
+                    ..SecurityCalcIndex::default()
+                });
+            }
+            let out = SecurityCalcQuoteResponse {
+                security_calc_index: items,
             };
-            let out = SecurityQuoteResponse { secu_quote: quotes };
             let resp = encode_response_frame(0, cmd, req_id, 0, &out.encode_to_vec());
             let _ = ws.send(Frame::binary(resp)).await;
         }
@@ -2141,11 +2224,19 @@ File Creation Time: 070220261800|||||||
                 code: SmolStr::new_static("AAPL"),
                 name: SmolStr::new_static("Apple Inc. - Common Stock"),
                 mic: "XNAS",
+                is_etf: false,
             },
             SymDirEntry {
                 code: SmolStr::new_static("NONAME"),
                 name: SmolStr::new_static(""),
                 mic: "XNAS",
+                is_etf: false,
+            },
+            SymDirEntry {
+                code: SmolStr::new_static("QQQ"),
+                name: SmolStr::new_static("Invesco QQQ Trust"),
+                mic: "XNAS",
+                is_etf: true,
             },
         ]
     );
@@ -2167,14 +2258,18 @@ SHORT|ROW
 File Creation Time: 070220261800|||||||
 ";
     let other = parse_other_listed(other_raw);
-    assert_eq!(other.len(), 6);
+    assert_eq!(other.len(), 7);
     assert_eq!(other[0].code, "BRK.B");
     assert_eq!(other[0].mic, "XNYS");
+    assert!(!other[0].is_etf);
     assert_eq!(other[1].mic, "XASE");
     assert_eq!(other[2].mic, "ARCX");
     assert_eq!(other[3].mic, "BATS");
     assert_eq!(other[4].mic, "IEXG");
     assert_eq!(other[5].mic, "TXSE");
+    assert_eq!(other[6].code, "SPY");
+    assert_eq!(other[6].mic, "ARCX");
+    assert!(other[6].is_etf);
 }
 
 #[tokio::test]
@@ -2206,6 +2301,11 @@ async fn catalog_http_load_dedup_and_fault_matrix() {
     let catalog = adapter.load_catalog(&ctx, &cancel).await.unwrap();
     assert!(!http_state.lock().saw_symdir_auth);
     assert_eq!(catalog.scopes.len(), 1);
+    assert!(
+        catalog.scopes[0]
+            .capabilities
+            .contains(CapabilityId::BatchEquitySnapshots)
+    );
     assert_eq!(catalog.listings.len(), 3);
     assert_eq!(catalog.listings[0].kind(), InstrumentKind::Spot);
     assert_eq!(catalog.listings[0].settle(), None);
@@ -5606,4 +5706,296 @@ async fn session_metric_gate_prevents_leak_on_immediate_external_close() {
             .iter()
             .any(|m| m.id.as_str() == LONGBRIDGE_METRIC_ID)
     );
+}
+
+#[test]
+fn equity_snapshot_parsers_and_trade_status_mapping() {
+    assert_eq!(
+        map_trade_status(TradeStatus::Normal as i32),
+        EquityTradeStatus::Normal
+    );
+    assert_eq!(
+        map_trade_status(TradeStatus::Halted as i32),
+        EquityTradeStatus::Halted
+    );
+    assert_eq!(
+        map_trade_status(TradeStatus::SplitStockHalts as i32),
+        EquityTradeStatus::Halted
+    );
+    assert_eq!(
+        map_trade_status(TradeStatus::Fuse as i32),
+        EquityTradeStatus::Halted
+    );
+    assert_eq!(
+        map_trade_status(TradeStatus::SuspendTrade as i32),
+        EquityTradeStatus::Suspended
+    );
+    assert_eq!(
+        map_trade_status(TradeStatus::Delisted as i32),
+        EquityTradeStatus::Delisted
+    );
+    assert_eq!(
+        map_trade_status(TradeStatus::Expired as i32),
+        EquityTradeStatus::Delisted
+    );
+    assert_eq!(
+        map_trade_status(TradeStatus::ToBeOpened as i32),
+        EquityTradeStatus::ToBeOpened
+    );
+    assert_eq!(
+        map_trade_status(TradeStatus::PrepareList as i32),
+        EquityTradeStatus::ToBeOpened
+    );
+    assert_eq!(
+        map_trade_status(TradeStatus::WarrantPrepareList as i32),
+        EquityTradeStatus::ToBeOpened
+    );
+    assert_eq!(
+        map_trade_status(TradeStatus::CodeMoved as i32),
+        EquityTradeStatus::Other
+    );
+    assert_eq!(map_trade_status(999), EquityTradeStatus::Other);
+
+    let ts = ny_ts(2026, 7, 2, 10, 0);
+    assert!(
+        parse_extended_hours_quote(&PrePostQuote {
+            last_done: "0".to_owned(),
+            timestamp: ts,
+            ..PrePostQuote::default()
+        })
+        .is_none()
+    );
+    assert!(
+        parse_extended_hours_quote(&PrePostQuote {
+            last_done: "100".to_owned(),
+            timestamp: -1,
+            ..PrePostQuote::default()
+        })
+        .is_none()
+    );
+    let ext = parse_extended_hours_quote(&PrePostQuote {
+        last_done: "101.25".to_owned(),
+        timestamp: ts,
+        volume: -5,
+        turnover: "5000".to_owned(),
+        high: "102.00".to_owned(),
+        low: "100.50".to_owned(),
+        prev_close: "100.00".to_owned(),
+    })
+    .unwrap();
+    assert_eq!(ext.last, Decimal::new(10125, 2));
+    assert_eq!(ext.volume, Decimal::ZERO);
+    assert_eq!(ext.turnover, Some(Decimal::new(5000, 0)));
+
+    let key = ListingKey::new(us_route(), "AAPL/USD");
+    assert!(
+        parse_equity_snapshot(
+            key.clone(),
+            &SecurityQuote {
+                timestamp: -1,
+                last_done: "100".to_owned(),
+                ..SecurityQuote::default()
+            },
+            None,
+        )
+        .is_none()
+    );
+    assert!(
+        parse_equity_snapshot(
+            key.clone(),
+            &SecurityQuote {
+                timestamp: ts,
+                last_done: "bad".to_owned(),
+                ..SecurityQuote::default()
+            },
+            None,
+        )
+        .is_none()
+    );
+
+    let zero_last_quote = SecurityQuote {
+        symbol: "AAPL.US".to_owned(),
+        last_done: "0".to_owned(),
+        prev_close: "100.00".to_owned(),
+        timestamp: ts,
+        volume: -10,
+        turnover: String::new(),
+        trade_status: TradeStatus::ToBeOpened as i32,
+        ..SecurityQuote::default()
+    };
+    let calc = SecurityCalcIndex {
+        symbol: "AAPL.US".to_owned(),
+        change_rate: "-2.50".to_owned(),
+        turnover: "12345".to_owned(),
+        total_market_value: "2500000000000".to_owned(),
+        volume_ratio: "1.80".to_owned(),
+        turnover_rate: "0.025".to_owned(),
+        ..SecurityCalcIndex::default()
+    };
+    let snap = parse_equity_snapshot(key, &zero_last_quote, Some(&calc)).unwrap();
+    assert_eq!(snap.volume, Decimal::ZERO);
+    assert_eq!(snap.turnover, Some(Decimal::new(12345, 0)));
+    assert_eq!(snap.change_pct, Some(Decimal::new(-250, 4)));
+    assert_eq!(snap.market_cap, Some(Decimal::new(2_500_000_000_000, 0)));
+    assert_eq!(snap.volume_ratio, Some(Decimal::new(180, 2)));
+    assert_eq!(snap.turnover_rate, Some(Decimal::new(25, 3)));
+    assert_eq!(snap.trade_status, EquityTradeStatus::ToBeOpened);
+}
+
+#[tokio::test]
+async fn batch_equity_snapshots_merges_quotes_calc_index_chunks_over_500_and_errors() {
+    let http_state = Arc::new(Mutex::new(MockHttpState::default()));
+    let http_addr = spawn_http_server(Arc::clone(&http_state)).await;
+    let ws_mode = Arc::new(Mutex::new(WsServerMode::Normal));
+    let ws_log = Arc::new(WsServerLog::default());
+    let ws_addr = spawn_longbridge_ws_server(Arc::clone(&ws_mode), Arc::clone(&ws_log)).await;
+
+    let secrets = populated_secrets("").await;
+    let (ctx, _) = build_context(secrets, LongbridgeRegion::Global);
+    let endpoints = LongbridgeEndpoints {
+        http_origin: SmolStr::new(format!("http://{http_addr}")),
+        ws_origin: SmolStr::new(format!("ws://{ws_addr}/v2")),
+        nasdaq_listed_url: SmolStr::new(format!("http://{http_addr}/nasdaqlisted.txt")),
+        other_listed_url: SmolStr::new(format!("http://{http_addr}/otherlisted.txt")),
+        heartbeat_interval: Duration::from_secs(30),
+        liveness_timeout: Duration::from_secs(5),
+        rpc_timeout: Duration::from_secs(5),
+    };
+    let adapter = LongbridgeAdapter::with_endpoints(endpoints);
+
+    assert_eq!(
+        adapter.batch_equity_snapshots(&ctx, Vec::new()).await,
+        Ok(Vec::new())
+    );
+    assert_eq!(ws_log.connect_count.load(Ordering::SeqCst), 0);
+
+    let wrong_route = VenueRoute::new_static(VenueId::Binance, "spot");
+    assert_eq!(
+        adapter
+            .batch_equity_snapshots(&ctx, vec![ListingKey::new(wrong_route.clone(), "BTC/USDT")])
+            .await,
+        Err(MarketError::UnsupportedCapability {
+            route: wrong_route,
+            capability: CapabilityId::BatchEquitySnapshots,
+        })
+    );
+
+    assert!(matches!(
+        adapter
+            .batch_equity_snapshots(&ctx, vec![ListingKey::new(us_route(), "INVALID")])
+            .await,
+        Err(MarketError::InvalidRequest { .. })
+    ));
+
+    let aapl = ListingKey::new(us_route(), "AAPL/USD");
+    let ext = ListingKey::new(us_route(), "EXT/USD");
+    let noprev = ListingKey::new(us_route(), "NOPREV/USD");
+    let nocalc = ListingKey::new(us_route(), "NOCALC/USD");
+    let halted = ListingKey::new(us_route(), "HALTED/USD");
+    let bad = ListingKey::new(us_route(), "BADQUOTE/USD");
+    let missing = ListingKey::new(us_route(), "MISSING/USD");
+
+    let snaps = adapter
+        .batch_equity_snapshots(
+            &ctx,
+            vec![
+                aapl.clone(),
+                aapl.clone(),
+                ext.clone(),
+                noprev.clone(),
+                nocalc.clone(),
+                halted.clone(),
+                bad,
+                missing,
+            ],
+        )
+        .await
+        .unwrap();
+
+    assert!(ws_log.subscribes.lock().is_empty());
+    assert_eq!(ws_log.batch_quote_sizes.lock().as_slice(), &[7]);
+    assert_eq!(ws_log.batch_calc_sizes.lock().as_slice(), &[7]);
+    assert_eq!(snaps.len(), 5);
+
+    let aapl_snap = snaps.iter().find(|s| s.listing == aapl).unwrap();
+    assert_eq!(aapl_snap.last, Decimal::new(15050, 2));
+    assert_eq!(aapl_snap.prev_close, Some(Decimal::new(14900, 2)));
+    assert_eq!(aapl_snap.open, Some(Decimal::new(15000, 2)));
+    assert_eq!(aapl_snap.turnover, Some(Decimal::new(752500, 0)));
+    assert_eq!(
+        aapl_snap.change_pct,
+        (Decimal::new(15050, 2) - Decimal::new(14900, 2)).checked_div(Decimal::new(14900, 2))
+    );
+    assert_eq!(
+        aapl_snap.market_cap,
+        Some(Decimal::new(3_400_000_000_000, 0))
+    );
+    assert_eq!(aapl_snap.volume_ratio, Some(Decimal::new(145, 2)));
+    assert_eq!(aapl_snap.turnover_rate, Some(Decimal::new(12, 3)));
+    assert_eq!(aapl_snap.trade_status, EquityTradeStatus::Normal);
+
+    let ext_snap = snaps.iter().find(|s| s.listing == ext).unwrap();
+    assert_eq!(ext_snap.last, Decimal::new(15000, 2));
+    assert_eq!(ext_snap.volume, Decimal::new(1000, 0));
+    assert_eq!(ext_snap.turnover, Some(Decimal::new(150000, 0)));
+    assert_eq!(ext_snap.pre_market.unwrap().last, Decimal::new(14950, 2));
+    assert_eq!(ext_snap.post_market.unwrap().last, Decimal::new(15200, 2));
+    assert_eq!(ext_snap.overnight.unwrap().last, Decimal::new(15300, 2));
+
+    let noprev_snap = snaps.iter().find(|s| s.listing == noprev).unwrap();
+    assert_eq!(noprev_snap.prev_close, None);
+    assert_eq!(noprev_snap.turnover, Some(Decimal::new(900000, 0)));
+    assert_eq!(noprev_snap.change_pct, Some(Decimal::new(325, 4)));
+
+    let nocalc_snap = snaps.iter().find(|s| s.listing == nocalc).unwrap();
+    assert_eq!(nocalc_snap.market_cap, None);
+    assert_eq!(nocalc_snap.volume_ratio, None);
+    assert_eq!(nocalc_snap.turnover_rate, None);
+
+    let halted_snap = snaps.iter().find(|s| s.listing == halted).unwrap();
+    assert_eq!(halted_snap.trade_status, EquityTradeStatus::Halted);
+
+    ws_log.batch_quote_sizes.lock().clear();
+    ws_log.batch_calc_sizes.lock().clear();
+    let many: Vec<ListingKey> = (0..502)
+        .map(|idx| ListingKey::new(us_route(), format!("S{idx}/USD")))
+        .collect();
+    let many_snaps = adapter.batch_equity_snapshots(&ctx, many).await.unwrap();
+    assert_eq!(many_snaps.len(), 502);
+    assert_eq!(ws_log.batch_quote_sizes.lock().as_slice(), &[500, 2]);
+    assert_eq!(ws_log.batch_calc_sizes.lock().as_slice(), &[500, 2]);
+    assert!(ws_log.subscribes.lock().is_empty());
+
+    *ws_mode.lock() = WsServerMode::CorruptCalcIndex;
+    assert!(matches!(
+        adapter
+            .batch_equity_snapshots(&ctx, vec![aapl.clone()])
+            .await,
+        Err(MarketError::Protocol { .. })
+    ));
+
+    *ws_mode.lock() = WsServerMode::CorruptRpcResponses;
+    assert!(matches!(
+        adapter
+            .batch_equity_snapshots(&ctx, vec![aapl.clone()])
+            .await,
+        Err(MarketError::Protocol { .. })
+    ));
+
+    *ws_mode.lock() = WsServerMode::ErrorOnRpc;
+    assert!(matches!(
+        adapter
+            .batch_equity_snapshots(&ctx, vec![aapl.clone()])
+            .await,
+        Err(MarketError::Protocol { .. })
+    ));
+
+    *ws_mode.lock() = WsServerMode::Normal;
+    ctx.transport.lifecycle().cancel();
+    assert_eq!(
+        adapter.batch_equity_snapshots(&ctx, vec![aapl]).await,
+        Err(MarketError::Cancelled)
+    );
+
+    adapter.disconnect();
 }

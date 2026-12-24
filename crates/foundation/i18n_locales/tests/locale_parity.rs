@@ -284,6 +284,16 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         "widget.economic_calendar.prev_period",
         "widget.liquidations.audio_disable",
         "widget.liquidations.audio_enable",
+        "error.volume_heatmap.asset_not_named",
+        "error.volume_heatmap.notional_overflow",
+        "error.volume_heatmap.stream_unavailable",
+        "error.volume_heatmap.timeout",
+        "error.volume_heatmap.too_many_tickers",
+        "widget.names.volume_heatmap",
+        "widget.descriptions.volume_heatmap",
+        "widget.volume_heatmap.choose_venue",
+        "widget.volume_heatmap.refresh_now",
+        "widget.volume_heatmap.select_markets_prompt",
     ] {
         assert!(
             catalog.try_text(Locale::En, removed_key).is_none(),
@@ -564,6 +574,21 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         "settings_ui.sound.title",
         "settings_ui.sound.widget_sounds_description",
         "settings_ui.sound.widget_sounds_title",
+        "widget.names.market_heatmap",
+        "widget.descriptions.market_heatmap",
+        "widget.market_heatmap.tab_spot",
+        "widget.market_heatmap.tab_perps",
+        "widget.market_heatmap.tab_us_stocks",
+        "widget.market_heatmap.area_scale",
+        "widget.market_heatmap.tile_limit",
+        "widget.market_heatmap.refresh_interval",
+        "widget.market_heatmap.universe.sp500",
+        "widget.market_heatmap.universe.nasdaq100",
+        "widget.market_heatmap.universe.top_etfs",
+        "widget.market_heatmap.group.technology",
+        "widget.market_heatmap.group.financials",
+        "widget.market_heatmap.group.broad_market",
+        "error.market_heatmap.timeout",
     ] {
         for locale in Locale::ALL {
             let text = catalog

@@ -54,17 +54,21 @@ use yawc::frame::{Frame, OpCode};
 
 use crate::{
     adapter::BinanceAdapter,
-    dto::{KlineRowDto, RestTickerDto},
+    dto::{CurrentOpenInterestDto, FundingInfoDto, KlineRowDto, PremiumIndexDto, RestTickerDto},
     endpoints::{
         BINANCE_ROUTE_KEY, BinanceEndpoints, BinanceScope, CatalogIndex, WsChannelKind,
         binance_interval, depth_request_limit, lowercase_symbol, normalize_cold_start_symbol,
         resolve_http_origin, resolve_listing, resolve_ws_endpoint,
     },
     http::{
-        map_http_error, map_transport_error, parse_levels, parse_opt_non_negative,
-        parse_req_non_negative, parse_req_positive, sort_levels,
+        map_http_error, map_transport_error, parse_levels, parse_opt_decimal_or_empty,
+        parse_opt_non_negative, parse_opt_non_negative_or_empty, parse_req_non_negative,
+        parse_req_positive, sort_levels,
     },
-    rest::{map_listing_status, parse_candle_row, parse_ticker},
+    rest::{
+        DEFAULT_FUNDING_INTERVAL_HOURS, PERP_OI_TOP_LIMIT, build_perp_snapshot, map_listing_status,
+        parse_candle_row, parse_ticker,
+    },
     ws::{
         DepthAction, DepthSyncEngine, build_ws_command, parse_ws_depth, parse_ws_force_order,
         parse_ws_kline, parse_ws_ticker, parse_ws_trade,
@@ -572,8 +576,10 @@ fn symbol_normalization_and_catalog_index() {
     );
     {
         let mut idx = catalog.write();
-        idx.insert(spot_btc(), "btcusdt");
-        idx.insert(perp_btc(), "btcusdt");
+        let halted_perp = ListingKey::new(perp_route(), "OLD/USDT:USDT");
+        idx.insert(spot_btc(), "btcusdt", true);
+        idx.insert(perp_btc(), "btcusdt", true);
+        idx.insert(halted_perp.clone(), "oldusdt", false);
         assert_eq!(
             idx.resolve_native(&spot_route(), "btcusdt"),
             Some(spot_btc())
@@ -582,7 +588,17 @@ fn symbol_normalization_and_catalog_index() {
             idx.resolve_native(&perp_route(), "BTCUSDT"),
             Some(perp_btc())
         );
+        assert_eq!(
+            idx.resolve_active_native(&perp_route(), "BTCUSDT"),
+            Some(perp_btc())
+        );
+        assert_eq!(
+            idx.resolve_native(&perp_route(), "OLDUSDT"),
+            Some(halted_perp)
+        );
+        assert_eq!(idx.resolve_active_native(&perp_route(), "OLDUSDT"), None);
         assert_eq!(idx.resolve_native(&spot_route(), "UNKNOWN"), None);
+        assert_eq!(idx.resolve_active_native(&perp_route(), "UNKNOWN"), None);
     }
     assert!(
         resolve_listing(&spot_btc(), &catalog)
@@ -767,6 +783,43 @@ fn rest_dto_and_decimal_parsing() {
         Some(Decimal::new(25, 1))
     );
     assert!(parse_opt_non_negative(Some("bad"), "o").is_err());
+
+    assert_eq!(parse_opt_non_negative_or_empty(None, "m").unwrap(), None);
+    assert_eq!(
+        parse_opt_non_negative_or_empty(Some(""), "m").unwrap(),
+        None
+    );
+    assert_eq!(
+        parse_opt_non_negative_or_empty(Some("   "), "m").unwrap(),
+        None
+    );
+    assert_eq!(
+        parse_opt_non_negative_or_empty(Some("0"), "m").unwrap(),
+        Some(Decimal::ZERO)
+    );
+    assert_eq!(
+        parse_opt_non_negative_or_empty(Some("12.5"), "m").unwrap(),
+        Some(Decimal::new(125, 1))
+    );
+    assert!(parse_opt_non_negative_or_empty(Some("-1"), "m").is_err());
+    assert!(parse_opt_non_negative_or_empty(Some("bad"), "m").is_err());
+
+    assert_eq!(parse_opt_decimal_or_empty(None, "f").unwrap(), None);
+    assert_eq!(parse_opt_decimal_or_empty(Some(""), "f").unwrap(), None);
+    assert_eq!(parse_opt_decimal_or_empty(Some("  "), "f").unwrap(), None);
+    assert_eq!(
+        parse_opt_decimal_or_empty(Some("-0.00038246"), "f").unwrap(),
+        Some(Decimal::new(-38246, 8))
+    );
+    assert_eq!(
+        parse_opt_decimal_or_empty(Some("0.0001"), "f").unwrap(),
+        Some(Decimal::new(1, 4))
+    );
+    assert_eq!(
+        parse_opt_decimal_or_empty(Some("0"), "f").unwrap(),
+        Some(Decimal::ZERO)
+    );
+    assert!(parse_opt_decimal_or_empty(Some("bad"), "f").is_err());
 
     let raw_levels = vec![
         [SmolStr::new_static("100"), SmolStr::new_static("0")],
@@ -974,8 +1027,8 @@ fn ws_payload_decoding_and_malformed_frames() {
     let p_route = perp_route();
     let eth_perp = ListingKey::new(p_route.clone(), "ETH/USDT:USDT");
     let mut fo_index = CatalogIndex::default();
-    fo_index.insert(perp_btc(), "BTCUSDT");
-    fo_index.insert(eth_perp.clone(), "ETHUSDT");
+    fo_index.insert(perp_btc(), "BTCUSDT", true);
+    fo_index.insert(eth_perp.clone(), "ETHUSDT", true);
     let fo_sell = r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1700000000000,"o":{"s":"BTCUSDT","S":"SELL","p":"49500","q":"1.2","T":1700000000000}}}"#;
     let fo_buy = r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1700000000000,"o":{"s":"ETHUSDT","S":"BUY","p":"3000","q":"2","T":1700000000001}}}"#;
     let fo_unindexed = r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1700000000000,"o":{"s":"SOLUSDT","S":"BUY","p":"150","q":"3","T":1700000000002}}}"#;
@@ -1131,7 +1184,7 @@ proptest! {
 
         let mut idx = CatalogIndex::default();
         let key = ListingKey::new(spot_route(), spot_sym);
-        idx.insert(key.clone(), &expected.to_ascii_lowercase());
+        idx.insert(key.clone(), &expected.to_ascii_lowercase(), true);
         prop_assert_eq!(idx.resolve_native(&spot_route(), &expected), Some(key));
     }
 
@@ -2793,4 +2846,618 @@ async fn probe_target_resolves_configured_and_override_endpoints() {
         ..BinanceEndpoints::default()
     });
     assert_eq!(bad_adapter.probe_target(&ctx_9443), None);
+}
+
+#[test]
+fn perp_snapshot_dto_deserialization_and_builder() {
+    let full_premium: PremiumIndexDto = serde_json::from_str(
+        r#"{
+            "symbol":"BTCUSDT",
+            "markPrice":"50100.25",
+            "indexPrice":"50095.50",
+            "estimatedSettlePrice":"50090.00",
+            "lastFundingRate":"-0.00038246",
+            "interestRate":"0.00010000",
+            "nextFundingTime":1700006400000,
+            "time":1700000000000
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(full_premium.symbol.as_str(), "BTCUSDT");
+    assert_eq!(full_premium.mark_price.as_deref(), Some("50100.25"));
+    assert_eq!(full_premium.index_price.as_deref(), Some("50095.50"));
+    assert_eq!(
+        full_premium.last_funding_rate.as_deref(),
+        Some("-0.00038246")
+    );
+    assert_eq!(
+        full_premium.next_funding_time,
+        Some(UnixMillis::new(1_700_006_400_000).unwrap())
+    );
+
+    let minimal_premium: PremiumIndexDto = serde_json::from_str(r#"{"symbol":"ETHUSDT"}"#).unwrap();
+    assert_eq!(minimal_premium.symbol.as_str(), "ETHUSDT");
+    assert!(minimal_premium.mark_price.is_none());
+    assert!(minimal_premium.index_price.is_none());
+    assert!(minimal_premium.last_funding_rate.is_none());
+    assert!(minimal_premium.next_funding_time.is_none());
+
+    let empty_premium: PremiumIndexDto = serde_json::from_str(
+        r#"{"symbol":"SOLUSDT","markPrice":"","indexPrice":" ","lastFundingRate":"","nextFundingTime":0}"#,
+    )
+    .unwrap();
+
+    let fi_4h: FundingInfoDto =
+        serde_json::from_str(r#"{"symbol":"ETHUSDT","fundingIntervalHours":4,"disclaimer":false}"#)
+            .unwrap();
+    assert_eq!(fi_4h.symbol.as_str(), "ETHUSDT");
+    assert_eq!(fi_4h.funding_interval_hours, Some(4));
+
+    let fi_missing: FundingInfoDto = serde_json::from_str(r#"{"symbol":"BTCUSDT"}"#).unwrap();
+    assert_eq!(fi_missing.funding_interval_hours, None);
+
+    let oi_dto: CurrentOpenInterestDto = serde_json::from_str(
+        r#"{"openInterest":"10659.509","symbol":"BTCUSDT","time":1589437530011}"#,
+    )
+    .unwrap();
+    assert_eq!(oi_dto.open_interest.as_str(), "10659.509");
+
+    let ticker_json = r#"{"symbol":"BTCUSDT","openPrice":"49000","highPrice":"51000","lowPrice":"48500","lastPrice":"50200","volume":"1234.5","quoteVolume":"61725000","closeTime":1700000009000}"#;
+    let ticker_dto: RestTickerDto = serde_json::from_str(ticker_json).unwrap();
+    let snap = build_perp_snapshot(perp_btc(), ticker_dto, Some(&full_premium), Some(4)).unwrap();
+    assert_eq!(snap.listing, perp_btc());
+    assert_eq!(snap.timestamp.as_i64(), 1_700_000_009_000);
+    assert_eq!(snap.open, Decimal::new(49000, 0));
+    assert_eq!(snap.high, Some(Decimal::new(51000, 0)));
+    assert_eq!(snap.low, Some(Decimal::new(48500, 0)));
+    assert_eq!(snap.last, Decimal::new(50200, 0));
+    assert_eq!(snap.volume, Decimal::new(12345, 1));
+    assert_eq!(snap.quote_volume, Some(Decimal::new(61725000, 0)));
+    assert_eq!(snap.mark_price, Some(Decimal::new(5010025, 2)));
+    assert_eq!(snap.index_price, Some(Decimal::new(5009550, 2)));
+    assert_eq!(snap.funding_rate, Some(Decimal::new(-38246, 8)));
+    assert_eq!(snap.funding_interval_hours, Some(4));
+    assert_eq!(
+        snap.next_funding_time,
+        Some(UnixMillis::new(1_700_006_400_000).unwrap())
+    );
+    assert!(snap.open_interest.is_none());
+    assert!(snap.open_interest_notional.is_none());
+
+    let ticker_no_premium: RestTickerDto = serde_json::from_str(ticker_json).unwrap();
+    let snap_default = build_perp_snapshot(perp_btc(), ticker_no_premium, None, None).unwrap();
+    assert!(snap_default.mark_price.is_none());
+    assert!(snap_default.index_price.is_none());
+    assert!(snap_default.funding_rate.is_none());
+    assert!(snap_default.next_funding_time.is_none());
+    assert_eq!(
+        snap_default.funding_interval_hours,
+        Some(DEFAULT_FUNDING_INTERVAL_HOURS)
+    );
+
+    let ticker_empty_premium: RestTickerDto = serde_json::from_str(ticker_json).unwrap();
+    let snap_empty =
+        build_perp_snapshot(perp_btc(), ticker_empty_premium, Some(&empty_premium), None).unwrap();
+    assert!(snap_empty.mark_price.is_none());
+    assert!(snap_empty.index_price.is_none());
+    assert!(snap_empty.funding_rate.is_none());
+    assert!(snap_empty.next_funding_time.is_none());
+    assert_eq!(snap_empty.funding_interval_hours, Some(8));
+
+    let bad_ticker: RestTickerDto = serde_json::from_str(
+        r#"{"symbol":"BTCUSDT","openPrice":"bad","lastPrice":"1","volume":"1"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        build_perp_snapshot(perp_btc(), bad_ticker, None, None),
+        Err(MarketError::Protocol { .. })
+    ));
+
+    for bad_premium_json in [
+        r#"{"symbol":"BTCUSDT","markPrice":"-1","indexPrice":"1","lastFundingRate":"0"}"#,
+        r#"{"symbol":"BTCUSDT","markPrice":"1","indexPrice":"bad","lastFundingRate":"0"}"#,
+        r#"{"symbol":"BTCUSDT","markPrice":"1","indexPrice":"1","lastFundingRate":"bad"}"#,
+    ] {
+        let dto: RestTickerDto = serde_json::from_str(ticker_json).unwrap();
+        let bad_premium: PremiumIndexDto = serde_json::from_str(bad_premium_json).unwrap();
+        assert!(matches!(
+            build_perp_snapshot(perp_btc(), dto, Some(&bad_premium), None),
+            Err(MarketError::Protocol { .. })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn rest_all_perp_snapshots_merge_faults_and_spot_rejection() {
+    let funding_info_mode = Arc::new(AtomicU32::new(0));
+    let fault_mode = Arc::new(AtomicU32::new(0));
+    let oi_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let fi_mode = Arc::clone(&funding_info_mode);
+    let flt_mode = Arc::clone(&fault_mode);
+    let oi_log = Arc::clone(&oi_queries);
+
+    let addr = spawn_http_server(move |path, query| {
+        let fault = flt_mode.load(Ordering::SeqCst);
+        match path {
+            "/api/v3/exchangeInfo" => (StatusCode::OK, r#"{"symbols":[]}"#.to_owned()),
+            "/fapi/v1/exchangeInfo" => (
+                StatusCode::OK,
+                r#"{
+                    "symbols":[
+                        {"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","marginAsset":"USDT","contractType":"PERPETUAL","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"0.001"}]},
+                        {"symbol":"ETHUSDT","status":"TRADING","baseAsset":"ETH","quoteAsset":"USDT","marginAsset":"USDT","contractType":"PERPETUAL","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.01"},{"filterType":"LOT_SIZE","stepSize":"0.001"}]},
+                        {"symbol":"SOLUSDT","status":"TRADING","baseAsset":"SOL","quoteAsset":"USDT","marginAsset":"USDT","contractType":"PERPETUAL","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.01"},{"filterType":"LOT_SIZE","stepSize":"0.01"}]},
+                        {"symbol":"DOGEUSDT","status":"TRADING","baseAsset":"DOGE","quoteAsset":"USDT","marginAsset":"USDT","contractType":"PERPETUAL","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.0001"},{"filterType":"LOT_SIZE","stepSize":"1"}]},
+                        {"symbol":"XAUUSDT","status":"SETTLING","baseAsset":"XAU","quoteAsset":"USDT","marginAsset":"USDT","contractType":"TRADIFI_PERPETUAL","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.01"},{"filterType":"LOT_SIZE","stepSize":"0.01"}]},
+                        {"symbol":"BTCUSDT_260626","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","contractType":"CURRENT_QUARTER","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"0.001"}]}
+                    ]
+                }"#
+                .to_owned(),
+            ),
+            "/fapi/v1/ticker/24hr" => match fault {
+                1 => (StatusCode::TOO_MANY_REQUESTS, String::new()),
+                3 => (
+                    StatusCode::OK,
+                    r#"[{"symbol":"BTCUSDT","openPrice":"bad","lastPrice":"1","volume":"1"}]"#
+                        .to_owned(),
+                ),
+                _ => (
+                    StatusCode::OK,
+                    r#"[
+                        {"symbol":"DOGEUSDT","openPrice":"0.10","lastPrice":"0.12","volume":"1000000","closeTime":1700000001000},
+                        {"symbol":"SOLUSDT","openPrice":"95","highPrice":"105","lowPrice":"90","lastPrice":"100","volume":"2000000","quoteVolume":"200000000","closeTime":1700000002000},
+                        {"symbol":"ETHUSDT","openPrice":"2900","highPrice":"3100","lowPrice":"2850","lastPrice":"3000","volume":"100000","quoteVolume":"300000000","closeTime":1700000003000},
+                        {"symbol":"BTCUSDT","openPrice":"49000","highPrice":"51000","lowPrice":"48500","lastPrice":"50000","volume":"10000","quoteVolume":"500000000","closeTime":1700000004000},
+                        {"symbol":"XAUUSDT","openPrice":"2000","lastPrice":"2010","volume":"999999","quoteVolume":"9999999999"},
+                        {"symbol":"UNINDEXEDUSDT","openPrice":"1","lastPrice":"2","volume":"100","quoteVolume":"999999999"}
+                    ]"#
+                    .to_owned(),
+                ),
+            },
+            "/fapi/v1/premiumIndex" => match fault {
+                2 => (StatusCode::SERVICE_UNAVAILABLE, "down".to_owned()),
+                4 => (
+                    StatusCode::OK,
+                    r#"[{"symbol":"BTCUSDT","markPrice":"bad","indexPrice":"50000","lastFundingRate":"0.0001"}]"#
+                        .to_owned(),
+                ),
+                _ => (
+                    StatusCode::OK,
+                    r#"[
+                        {"symbol":"BTCUSDT","markPrice":"50100.5","indexPrice":"50090.0","lastFundingRate":"0.00010000","nextFundingTime":1700006400000},
+                        {"symbol":"ETHUSDT","markPrice":"3010.0","indexPrice":"3005.0","lastFundingRate":"-0.00025000","nextFundingTime":1700006400000},
+                        {"symbol":"SOLUSDT","markPrice":"","indexPrice":"","lastFundingRate":"","nextFundingTime":0},
+                        {"symbol":"BTCUSDT_260626","markPrice":"50500","indexPrice":"50090","lastFundingRate":"","nextFundingTime":0}
+                    ]"#
+                    .to_owned(),
+                ),
+            },
+            "/fapi/v1/fundingInfo" => match fi_mode.load(Ordering::SeqCst) {
+                1 => (StatusCode::INTERNAL_SERVER_ERROR, "err".to_owned()),
+                2 => (StatusCode::OK, "not-json".to_owned()),
+                _ => (
+                    StatusCode::OK,
+                    r#"[
+                        {"symbol":"ETHUSDT","fundingIntervalHours":4},
+                        {"symbol":"SOLUSDT","fundingIntervalHours":1},
+                        {"symbol":"DOGEUSDT","fundingIntervalHours":0}
+                    ]"#
+                    .to_owned(),
+                ),
+            },
+            "/fapi/v1/openInterest" => {
+                oi_log.lock().unwrap().push(query.to_owned());
+                match query {
+                    "symbol=BTCUSDT" => (
+                        StatusCode::OK,
+                        r#"{"symbol":"BTCUSDT","openInterest":"1000.5","time":1700000004000}"#
+                            .to_owned(),
+                    ),
+                    "symbol=ETHUSDT" => (
+                        StatusCode::OK,
+                        r#"{"symbol":"ETHUSDT","openInterest":"2000","time":1700000004000}"#
+                            .to_owned(),
+                    ),
+                    "symbol=SOLUSDT" => (
+                        StatusCode::OK,
+                        r#"{"symbol":"SOLUSDT","openInterest":"500","time":1700000004000}"#
+                            .to_owned(),
+                    ),
+                    "symbol=DOGEUSDT" => (
+                        StatusCode::OK,
+                        r#"{"symbol":"DOGEUSDT","openInterest":"10000","time":1700000004000}"#
+                            .to_owned(),
+                    ),
+                    _ => (StatusCode::NOT_FOUND, String::new()),
+                }
+            }
+            _ => (StatusCode::NOT_FOUND, String::new()),
+        }
+    })
+    .await;
+
+    let base = format!("http://{addr}");
+    let adapter = BinanceAdapter::with_endpoints(BinanceEndpoints {
+        spot_http: SmolStr::new(&base),
+        perp_http: SmolStr::new(&base),
+        spot_ws: SmolStr::new(format!("ws://{addr}")),
+        perp_ws: SmolStr::new(format!("ws://{addr}")),
+    });
+    let ctx = make_ctx(VenueSettings::default(), fast_reconnect());
+    let cancel = CancellationToken::new();
+
+    assert_eq!(
+        adapter
+            .all_perp_snapshots(&ctx, spot_route())
+            .await
+            .unwrap_err(),
+        MarketError::UnsupportedCapability {
+            route: spot_route(),
+            capability: CapabilityId::PerpSnapshots,
+        }
+    );
+    assert!(matches!(
+        adapter
+            .all_perp_snapshots(
+                &ctx,
+                VenueRoute::new_static(VenueId::Okx, BINANCE_USD_M_PERP)
+            )
+            .await,
+        Err(MarketError::InvalidRequest { .. })
+    ));
+    assert!(matches!(
+        adapter
+            .all_perp_snapshots(&ctx, VenueRoute::new_static(VenueId::Binance, "coin-m"))
+            .await,
+        Err(MarketError::InvalidRequest { .. })
+    ));
+
+    let bad_url_adapter = BinanceAdapter::with_endpoints(BinanceEndpoints {
+        perp_http: SmolStr::new_static("not a url"),
+        ..BinanceEndpoints::default()
+    });
+    assert!(matches!(
+        bad_url_adapter.all_perp_snapshots(&ctx, perp_route()).await,
+        Err(MarketError::InvalidRequest { .. })
+    ));
+
+    assert!(
+        adapter
+            .all_perp_snapshots(&ctx, perp_route())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(oi_queries.lock().unwrap().is_empty());
+
+    let loaded = adapter.load_catalog(&ctx, &cancel).await.unwrap();
+    assert_eq!(loaded.listings.len(), 5);
+
+    let snapshots = adapter
+        .all_perp_snapshots(&ctx, perp_route())
+        .await
+        .unwrap();
+    assert_eq!(snapshots.len(), 4);
+
+    assert_eq!(snapshots[0].listing, perp_btc());
+    assert_eq!(snapshots[0].mark_price, Some(Decimal::new(501005, 1)));
+    assert_eq!(snapshots[0].index_price, Some(Decimal::new(500900, 1)));
+    assert_eq!(snapshots[0].funding_rate, Some(Decimal::new(1, 4)));
+    assert_eq!(snapshots[0].funding_interval_hours, Some(8));
+    assert_eq!(
+        snapshots[0].next_funding_time,
+        Some(UnixMillis::new(1_700_006_400_000).unwrap())
+    );
+    assert_eq!(snapshots[0].open_interest, Some(Decimal::new(10005, 1)));
+    assert_eq!(
+        snapshots[0].open_interest_notional,
+        Some(Decimal::new(10005, 1) * Decimal::new(501005, 1))
+    );
+
+    assert_eq!(
+        snapshots[1].listing,
+        ListingKey::new(perp_route(), "ETH/USDT:USDT")
+    );
+    assert_eq!(snapshots[1].funding_rate, Some(Decimal::new(-25, 5)));
+    assert_eq!(snapshots[1].funding_interval_hours, Some(4));
+    assert_eq!(snapshots[1].open_interest, Some(Decimal::new(2000, 0)));
+    assert_eq!(
+        snapshots[1].open_interest_notional,
+        Some(Decimal::new(6_020_000, 0))
+    );
+
+    assert_eq!(
+        snapshots[2].listing,
+        ListingKey::new(perp_route(), "SOL/USDT:USDT")
+    );
+    assert!(snapshots[2].mark_price.is_none());
+    assert!(snapshots[2].index_price.is_none());
+    assert!(snapshots[2].funding_rate.is_none());
+    assert!(snapshots[2].next_funding_time.is_none());
+    assert_eq!(snapshots[2].funding_interval_hours, Some(1));
+    assert_eq!(snapshots[2].open_interest, Some(Decimal::new(500, 0)));
+    assert_eq!(
+        snapshots[2].open_interest_notional,
+        Some(Decimal::new(50_000, 0))
+    );
+
+    assert_eq!(
+        snapshots[3].listing,
+        ListingKey::new(perp_route(), "DOGE/USDT:USDT")
+    );
+    assert!(snapshots[3].quote_volume.is_none());
+    assert!(snapshots[3].mark_price.is_none());
+    assert_eq!(snapshots[3].funding_interval_hours, Some(8));
+    assert_eq!(snapshots[3].open_interest, Some(Decimal::new(10_000, 0)));
+    assert_eq!(
+        snapshots[3].open_interest_notional,
+        Some(Decimal::new(1200, 0))
+    );
+
+    {
+        let queries = oi_queries.lock().unwrap();
+        assert_eq!(queries.len(), 4);
+        assert!(!queries.iter().any(|q| q.contains("XAUUSDT")));
+        assert!(!queries.iter().any(|q| q.contains("UNINDEXEDUSDT")));
+    }
+
+    funding_info_mode.store(1, Ordering::SeqCst);
+    let fi_err_snaps = adapter
+        .all_perp_snapshots(&ctx, perp_route())
+        .await
+        .unwrap();
+    assert_eq!(fi_err_snaps.len(), 4);
+    assert!(
+        fi_err_snaps
+            .iter()
+            .all(|s| s.funding_interval_hours == Some(8))
+    );
+
+    funding_info_mode.store(2, Ordering::SeqCst);
+    let fi_bad_json_snaps = adapter
+        .all_perp_snapshots(&ctx, perp_route())
+        .await
+        .unwrap();
+    assert_eq!(fi_bad_json_snaps.len(), 4);
+    assert!(
+        fi_bad_json_snaps
+            .iter()
+            .all(|s| s.funding_interval_hours == Some(8))
+    );
+    funding_info_mode.store(0, Ordering::SeqCst);
+
+    fault_mode.store(1, Ordering::SeqCst);
+    assert_eq!(
+        adapter
+            .all_perp_snapshots(&ctx, perp_route())
+            .await
+            .unwrap_err(),
+        MarketError::RateLimited
+    );
+
+    fault_mode.store(2, Ordering::SeqCst);
+    assert!(matches!(
+        adapter.all_perp_snapshots(&ctx, perp_route()).await,
+        Err(MarketError::Network {
+            retryable: true,
+            ..
+        })
+    ));
+
+    fault_mode.store(3, Ordering::SeqCst);
+    assert!(matches!(
+        adapter.all_perp_snapshots(&ctx, perp_route()).await,
+        Err(MarketError::Protocol { .. })
+    ));
+
+    fault_mode.store(4, Ordering::SeqCst);
+    assert!(matches!(
+        adapter.all_perp_snapshots(&ctx, perp_route()).await,
+        Err(MarketError::Protocol { .. })
+    ));
+}
+
+#[tokio::test]
+async fn rest_all_perp_snapshots_top_50_cap_bounded_concurrency_and_partial_oi_failures() {
+    let total_active = 60usize;
+    let mut exchange_symbols = Vec::with_capacity(total_active + 1);
+    let mut ticker_rows = Vec::with_capacity(total_active + 1);
+    let mut premium_rows = Vec::with_capacity(total_active);
+    let mut funding_rows = Vec::new();
+
+    exchange_symbols.push(
+        r#"{"symbol":"HUGESETTLEDUSDT","status":"SETTLING","baseAsset":"HUGESETTLED","quoteAsset":"USDT","marginAsset":"USDT","contractType":"PERPETUAL","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.01"},{"filterType":"LOT_SIZE","stepSize":"0.01"}]}"#
+            .to_owned(),
+    );
+    ticker_rows.push(
+        r#"{"symbol":"HUGESETTLEDUSDT","openPrice":"100","lastPrice":"101","volume":"99999999","quoteVolume":"999999999999","closeTime":1700000000000}"#
+            .to_owned(),
+    );
+
+    for i in 0..total_active {
+        let base = format!("SYM{i:02}");
+        let sym = format!("{base}USDT");
+        let quote_vol = if i == 10 || i == 11 {
+            11_000_000usize
+        } else {
+            (i + 1) * 1_000_000
+        };
+        exchange_symbols.push(format!(
+            r#"{{"symbol":"{sym}","status":"TRADING","baseAsset":"{base}","quoteAsset":"USDT","marginAsset":"USDT","contractType":"PERPETUAL","filters":[{{"filterType":"PRICE_FILTER","tickSize":"0.01"}},{{"filterType":"LOT_SIZE","stepSize":"0.01"}}]}}"#
+        ));
+        ticker_rows.push(format!(
+            r#"{{"symbol":"{sym}","openPrice":"10","lastPrice":"11","volume":"1000","quoteVolume":"{quote_vol}","closeTime":1700000000000}}"#
+        ));
+        premium_rows.push(format!(
+            r#"{{"symbol":"{sym}","markPrice":"12","indexPrice":"11.5","lastFundingRate":"0.0001","nextFundingTime":1700006400000}}"#
+        ));
+        if i % 10 == 0 {
+            funding_rows.push(format!(r#"{{"symbol":"{sym}","fundingIntervalHours":4}}"#));
+        }
+    }
+
+    let exchange_body = Arc::new(format!(r#"{{"symbols":[{}]}}"#, exchange_symbols.join(",")));
+    let ticker_body = Arc::new(format!("[{}]", ticker_rows.join(",")));
+    let premium_body = Arc::new(format!("[{}]", premium_rows.join(",")));
+    let funding_body = Arc::new(format!("[{}]", funding_rows.join(",")));
+
+    let in_flight_oi = Arc::new(AtomicU32::new(0));
+    let max_in_flight_oi = Arc::new(AtomicU32::new(0));
+    let oi_symbols: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let ex_clone = Arc::clone(&exchange_body);
+    let tk_clone = Arc::clone(&ticker_body);
+    let pr_clone = Arc::clone(&premium_body);
+    let fn_clone = Arc::clone(&funding_body);
+    let cur_clone = Arc::clone(&in_flight_oi);
+    let max_clone = Arc::clone(&max_in_flight_oi);
+    let syms_clone = Arc::clone(&oi_symbols);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let ex = Arc::clone(&ex_clone);
+            let tk = Arc::clone(&tk_clone);
+            let pr = Arc::clone(&pr_clone);
+            let fi = Arc::clone(&fn_clone);
+            let cur = Arc::clone(&cur_clone);
+            let max = Arc::clone(&max_clone);
+            let syms = Arc::clone(&syms_clone);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |req: Request<Incoming>| {
+                            let ex = Arc::clone(&ex);
+                            let tk = Arc::clone(&tk);
+                            let pr = Arc::clone(&pr);
+                            let fi = Arc::clone(&fi);
+                            let cur = Arc::clone(&cur);
+                            let max = Arc::clone(&max);
+                            let syms = Arc::clone(&syms);
+                            async move {
+                                let path = req.uri().path().to_owned();
+                                let query = req.uri().query().unwrap_or("").to_owned();
+                                let (status, body) = match path.as_str() {
+                                    "/api/v3/exchangeInfo" => {
+                                        (StatusCode::OK, r#"{"symbols":[]}"#.to_owned())
+                                    }
+                                    "/fapi/v1/exchangeInfo" => (StatusCode::OK, (*ex).clone()),
+                                    "/fapi/v1/ticker/24hr" => (StatusCode::OK, (*tk).clone()),
+                                    "/fapi/v1/premiumIndex" => (StatusCode::OK, (*pr).clone()),
+                                    "/fapi/v1/fundingInfo" => (StatusCode::OK, (*fi).clone()),
+                                    "/fapi/v1/openInterest" => {
+                                        let active = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                                        max.fetch_max(active, Ordering::SeqCst);
+                                        let sym =
+                                            query.strip_prefix("symbol=").unwrap_or("").to_owned();
+                                        syms.lock().unwrap().push(sym.clone());
+                                        tokio::time::sleep(Duration::from_millis(8)).await;
+                                        cur.fetch_sub(1, Ordering::SeqCst);
+                                        match sym.as_str() {
+                                            "SYM59USDT" => (
+                                                StatusCode::INTERNAL_SERVER_ERROR,
+                                                "oi error".to_owned(),
+                                            ),
+                                            "SYM58USDT" => (StatusCode::OK, "not-json".to_owned()),
+                                            "SYM57USDT" => (
+                                                StatusCode::OK,
+                                                r#"{"symbol":"SYM57USDT","openInterest":"-5"}"#
+                                                    .to_owned(),
+                                            ),
+                                            _ => (
+                                                StatusCode::OK,
+                                                format!(
+                                                    r#"{{"symbol":"{sym}","openInterest":"250"}}"#
+                                                ),
+                                            ),
+                                        }
+                                    }
+                                    _ => (StatusCode::NOT_FOUND, String::new()),
+                                };
+                                Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(status)
+                                        .header("content-type", "application/json")
+                                        .body(body)
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let base = format!("http://{addr}");
+    let adapter = BinanceAdapter::with_endpoints(BinanceEndpoints {
+        spot_http: SmolStr::new(&base),
+        perp_http: SmolStr::new(&base),
+        spot_ws: SmolStr::new(format!("ws://{addr}")),
+        perp_ws: SmolStr::new(format!("ws://{addr}")),
+    });
+    let ctx = make_ctx(VenueSettings::default(), fast_reconnect());
+    let _ = adapter
+        .load_catalog(&ctx, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    let snapshots = adapter
+        .all_perp_snapshots(&ctx, perp_route())
+        .await
+        .unwrap();
+    assert_eq!(snapshots.len(), total_active);
+    assert!(
+        !snapshots
+            .iter()
+            .any(|s| s.listing.symbol.as_str().starts_with("HUGESETTLED"))
+    );
+
+    for pair in snapshots.windows(2) {
+        assert!(pair[0].quote_volume >= pair[1].quote_volume);
+    }
+
+    let queried = oi_symbols.lock().unwrap().clone();
+    assert_eq!(queried.len(), PERP_OI_TOP_LIMIT);
+    let peak = max_in_flight_oi.load(Ordering::SeqCst);
+    assert!(peak >= 2, "expected concurrent OI fan-out, got peak={peak}");
+    assert!(peak <= 8, "expected OI concurrency <= 8, got peak={peak}");
+
+    for snapshot in &snapshots[..3] {
+        assert!(snapshot.open_interest.is_none());
+        assert!(snapshot.open_interest_notional.is_none());
+        assert_eq!(snapshot.mark_price, Some(Decimal::new(12, 0)));
+    }
+    for snapshot in &snapshots[3..PERP_OI_TOP_LIMIT] {
+        assert_eq!(snapshot.open_interest, Some(Decimal::new(250, 0)));
+        assert_eq!(snapshot.open_interest_notional, Some(Decimal::new(3000, 0)));
+    }
+    for snapshot in &snapshots[PERP_OI_TOP_LIMIT..] {
+        assert!(snapshot.open_interest.is_none());
+        assert!(snapshot.open_interest_notional.is_none());
+        assert_eq!(snapshot.mark_price, Some(Decimal::new(12, 0)));
+        let base = snapshot.listing.symbol.split('/').next().unwrap();
+        let native = format!("{base}USDT");
+        assert!(!queried.contains(&native));
+    }
+
+    let sym10_idx = snapshots
+        .iter()
+        .position(|s| s.listing.symbol.as_str() == "SYM10/USDT:USDT")
+        .unwrap();
+    let sym11_idx = snapshots
+        .iter()
+        .position(|s| s.listing.symbol.as_str() == "SYM11/USDT:USDT")
+        .unwrap();
+    assert!(sym10_idx < sym11_idx);
+    assert_eq!(snapshots[sym10_idx].funding_interval_hours, Some(4));
+    assert_eq!(snapshots[sym11_idx].funding_interval_hours, Some(8));
 }

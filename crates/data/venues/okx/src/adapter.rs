@@ -3,14 +3,15 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+use ahash::AHashMap;
 use data_core::{download::BoxFuture, stream::DataStream, time::UnixMillis};
 use market_model::{
     error::MarketError,
     instrument::ListingKey,
     market::{
         Adjustment, Candle, CandleQuery, ForceOrder, LongShortRatioPoint, MarketTrade,
-        OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, StatsQuery, TakerVolumePoint,
-        Ticker, TimeFrame,
+        OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, PerpMarketSnapshot, StatsQuery,
+        TakerVolumePoint, Ticker, TimeFrame,
     },
     venue::{CapabilityId, OKX_SPOT, OKX_SWAP, ScopeDescriptor, VenueId, VenueRoute},
 };
@@ -25,8 +26,9 @@ use url::Url;
 
 use crate::{
     dto::{
-        OkxCandleRow, OkxInstrumentDto, OkxLiquidationDto, OkxOpenInterestRow, OkxRatioRow,
-        OkxRestBookDto, OkxTakerVolumeRow, OkxTickerDto, OkxTradeDto, OkxWsPush,
+        OkxCandleRow, OkxFundingRateDto, OkxInstrumentDto, OkxLiquidationDto, OkxMarkPriceDto,
+        OkxOpenInterestRow, OkxPublicOpenInterestDto, OkxRatioRow, OkxRestBookDto,
+        OkxTakerVolumeRow, OkxTickerDto, OkxTradeDto, OkxWsPush,
     },
     endpoints::{
         CatalogIndex, OKX_CANDLES_MAX_LIMIT, OKX_HISTORY_CANDLES_MAX_LIMIT,
@@ -37,8 +39,9 @@ use crate::{
     },
     http::get_okx_data,
     parse::{
-        parse_candle, parse_instrument, parse_liquidation, parse_open_interest_row,
-        parse_ratio_row, parse_rest_book, parse_taker_volume_row, parse_ticker, parse_trade,
+        parse_candle, parse_funding_rate, parse_instrument, parse_liquidation, parse_mark_price,
+        parse_open_interest_row, parse_perp_snapshot, parse_public_open_interest, parse_ratio_row,
+        parse_rest_book, parse_taker_volume_row, parse_ticker, parse_trade,
     },
     ws::{
         BookPumpConfig, OkxBookTracker, OkxWsFilter, OkxWsTarget, open_ws_subscription,
@@ -525,6 +528,69 @@ impl MarketFeedAdapter for OkxAdapter {
                 .filter_map(|row| {
                     let listing = catalog.resolve_listing(&route, &row.inst_id)?;
                     parse_ticker(scope, listing, row).ok()
+                })
+                .collect())
+        })
+    }
+
+    fn all_perp_snapshots<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        route: VenueRoute,
+    ) -> BoxFuture<'a, Result<Vec<PerpMarketSnapshot>, MarketError>> {
+        Box::pin(async move {
+            require_swap_scope(&route, CapabilityId::PerpSnapshots)?;
+            let base = self.resolve_endpoints(ctx).http_base_url()?;
+            let cancel = ctx.transport.lifecycle().token();
+            let tickers_url =
+                build_http_url(&base, "/api/v5/market/tickers", &[("instType", "SWAP")]);
+            let oi_url = build_http_url(
+                &base,
+                "/api/v5/public/open-interest",
+                &[("instType", "SWAP")],
+            );
+            let funding_url =
+                build_http_url(&base, "/api/v5/public/funding-rate", &[("instId", "ANY")]);
+            let mark_url =
+                build_http_url(&base, "/api/v5/public/mark-price", &[("instType", "SWAP")]);
+            let (tickers, open_interests, funding_rates, mark_prices): (
+                Vec<OkxTickerDto>,
+                Vec<OkxPublicOpenInterestDto>,
+                Vec<OkxFundingRateDto>,
+                Vec<OkxMarkPriceDto>,
+            ) = tokio::try_join!(
+                get_okx_data(ctx, tickers_url, &cancel),
+                get_okx_data(ctx, oi_url, &cancel),
+                get_okx_data(ctx, funding_url, &cancel),
+                get_okx_data(ctx, mark_url, &cancel),
+            )?;
+
+            let mut oi_map = AHashMap::with_capacity(open_interests.len());
+            for row in open_interests {
+                let parsed = parse_public_open_interest(&row);
+                oi_map.insert(row.inst_id, parsed);
+            }
+            let mut funding_map = AHashMap::with_capacity(funding_rates.len());
+            for row in funding_rates {
+                let parsed = parse_funding_rate(&row);
+                funding_map.insert(row.inst_id, parsed);
+            }
+            let mut mark_map = AHashMap::with_capacity(mark_prices.len());
+            for row in mark_prices {
+                if let Some(px) = parse_mark_price(&row) {
+                    mark_map.insert(row.inst_id, px);
+                }
+            }
+
+            let catalog = self.catalog.read();
+            Ok(tickers
+                .iter()
+                .filter_map(|row| {
+                    let listing = catalog.resolve_linear_perp_listing(&route, &row.inst_id)?;
+                    let oi = oi_map.get(&row.inst_id);
+                    let funding = funding_map.get(&row.inst_id);
+                    let mark_price = mark_map.get(&row.inst_id).copied();
+                    parse_perp_snapshot(listing, row, oi, funding, mark_price).ok()
                 })
                 .collect())
         })

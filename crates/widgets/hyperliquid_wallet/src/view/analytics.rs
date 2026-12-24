@@ -22,7 +22,7 @@ use ui::{
     finance::{
         gauge::{ArcGauge, ArcGaugeHandle, ArcGaugeState},
         plot_frame::PlotTooltipLine,
-        treemap::{TreemapItem, TreemapPool},
+        treemap::{TreemapCallbacks, TreemapItem, TreemapPool},
     },
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
     kit::context::UiContext,
@@ -621,10 +621,13 @@ impl AnalyticsView {
         let treemap = TreemapPool::mount(
             ctx,
             treemap_host,
-            Some(Rc::new(RefCell::new(move |opt_idx| {
-                q_tm.borrow_mut().push(ViewAction::TreemapHover(opt_idx));
-                d_tm.wake();
-            }))),
+            TreemapCallbacks {
+                on_hover: Some(Rc::new(RefCell::new(move |opt_idx| {
+                    q_tm.borrow_mut().push(ViewAction::TreemapHover(opt_idx));
+                    d_tm.wake();
+                }))),
+                ..Default::default()
+            },
         );
 
         let gauge_col = ctx.mount_box(
@@ -2216,7 +2219,14 @@ fn treemap_items_effectively_equal(prev: &[TreemapItem], next: &[TreemapItem]) -
         return false;
     }
     for (a, b) in prev[..prev_n].iter().zip(&next[..next_n]) {
-        if a.id != b.id || a.title != b.title || a.subtitle != b.subtitle || a.tone != b.tone {
+        if a.id != b.id
+            || a.title != b.title
+            || a.subtitle != b.subtitle
+            || a.detail != b.detail
+            || a.color != b.color
+            || a.highlighted != b.highlighted
+            || a.dimmed != b.dimmed
+        {
             return false;
         }
         let na = a.weight / prev_total;

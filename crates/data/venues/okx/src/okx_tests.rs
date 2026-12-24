@@ -29,7 +29,7 @@ use market_model::{
         Adjustment, CandleQuery, PositionSide, StatisticsTimeFrame, StatsQuery, TimeFrame,
         TradeSide,
     },
-    ports::{CatalogReader, VenueDirectory},
+    ports::{CatalogReader, MarketDataSource, VenueDirectory},
     venue::{CapabilityId, OKX_SPOT, OKX_SWAP, VenueId, VenueRoute, venue_descriptor},
 };
 use market_runtime::{
@@ -57,8 +57,9 @@ use yawc::frame::{Frame, OpCode};
 use crate::{
     adapter::OkxAdapter,
     dto::{
-        OkxInstrumentDto, OkxLiquidationDetailDto, OkxLiquidationDto, OkxRestBookDto, OkxTickerDto,
-        OkxTradeDto, OkxWsBookDto,
+        OkxFundingRateDto, OkxInstrumentDto, OkxLiquidationDetailDto, OkxLiquidationDto,
+        OkxMarkPriceDto, OkxPublicOpenInterestDto, OkxRestBookDto, OkxTickerDto, OkxTradeDto,
+        OkxWsBookDto,
     },
     endpoints::{
         CatalogIndex, OKX_EU_HTTP, OKX_EU_WS, OKX_GLOBAL_HTTP, OKX_GLOBAL_WS,
@@ -71,9 +72,10 @@ use crate::{
         decode_okx_envelope, fetch_okx_body, map_okx_code, map_transport_error, validate_okx_http,
     },
     parse::{
-        parse_book_levels, parse_candle, parse_instrument, parse_liquidation,
-        parse_open_interest_row, parse_ratio_row, parse_rest_book, parse_taker_volume_row,
-        parse_ticker, parse_trade, parse_ws_book,
+        compute_funding_interval_hours, parse_book_levels, parse_candle, parse_funding_rate,
+        parse_instrument, parse_liquidation, parse_mark_price, parse_open_interest_row,
+        parse_perp_snapshot, parse_public_open_interest, parse_ratio_row, parse_rest_book,
+        parse_taker_volume_row, parse_ticker, parse_trade, parse_ws_book,
     },
     ws::{
         BookPumpConfig, BookStep, OkxBookTracker, OkxTextAction, OkxWsFilter, OkxWsTarget,
@@ -3183,4 +3185,523 @@ async fn probe_target_tracks_region_and_endpoint_override() {
 
     let bad_adapter = OkxAdapter::with_endpoints(OkxEndpoints::new("http://127.0.0.1", "://bad"));
     assert_eq!(bad_adapter.probe_target(&ctx), None);
+}
+
+#[test]
+fn perp_snapshot_dto_parsing_funding_intervals_and_linear_filtering() {
+    assert!(!scope_capabilities(OkxScope::Spot).contains(CapabilityId::PerpSnapshots));
+    assert!(scope_capabilities(OkxScope::Swap).contains(CapabilityId::PerpSnapshots));
+
+    let spot = spot_route();
+    let swap = swap_route();
+    let spot_info = parse_instrument(OkxScope::Spot, &spot, base_spot_instrument()).unwrap();
+    let usdt_swap_info = parse_instrument(OkxScope::Swap, &swap, base_swap_instrument()).unwrap();
+
+    let mut usdc_swap_dto = base_swap_instrument();
+    usdc_swap_dto.inst_id = s("ETH-USDC-SWAP");
+    usdc_swap_dto.settle_ccy = s("USDC");
+    usdc_swap_dto.uly = s("ETH-USDC");
+    usdc_swap_dto.inst_family = s("ETH-USDC");
+    let usdc_swap_info = parse_instrument(OkxScope::Swap, &swap, usdc_swap_dto).unwrap();
+
+    let mut inv_swap_dto = base_swap_instrument();
+    inv_swap_dto.inst_id = s("BTC-USD-SWAP");
+    inv_swap_dto.settle_ccy = s("BTC");
+    inv_swap_dto.ct_type = s("inverse");
+    inv_swap_dto.uly = s("BTC-USD");
+    inv_swap_dto.inst_family = s("");
+    let inv_swap_info = parse_instrument(OkxScope::Swap, &swap, inv_swap_dto).unwrap();
+
+    let catalog =
+        CatalogIndex::from_listings(&[spot_info, usdt_swap_info, usdc_swap_info, inv_swap_info]);
+    assert_eq!(
+        catalog.resolve_linear_perp_listing(&swap, "BTC-USDT-SWAP"),
+        Some(swap_listing("BTC/USDT:USDT"))
+    );
+    assert_eq!(
+        catalog.resolve_linear_perp_listing(&swap, "ETH-USDC-SWAP"),
+        Some(swap_listing("ETH/USDC:USDC"))
+    );
+    assert_eq!(
+        catalog.resolve_listing(&swap, "BTC-USD-SWAP"),
+        Some(swap_listing("BTC/USD:BTC"))
+    );
+    assert_eq!(
+        catalog.resolve_linear_perp_listing(&swap, "BTC-USD-SWAP"),
+        None
+    );
+    assert_eq!(catalog.resolve_linear_perp_listing(&spot, "BTC-USDT"), None);
+    assert_eq!(catalog.resolve_linear_perp_listing(&swap, "UNKNOWN"), None);
+
+    let oi_dto: OkxPublicOpenInterestDto = serde_json::from_str(
+        r#"{"instType":"SWAP","instId":"BTC-USDT-SWAP","oi":"5000","oiCcy":"50.25","oiUsd":"2562750.5","ts":"1700000000000"}"#,
+    )
+    .unwrap();
+    let oi_parsed = parse_public_open_interest(&oi_dto);
+    assert_eq!(oi_parsed.quantity, Some(d("50.25")));
+    assert_eq!(oi_parsed.notional, Some(d("2562750.5")));
+
+    let oi_partial: OkxPublicOpenInterestDto =
+        serde_json::from_str(r#"{"instId":"SOL-USDT-SWAP","oiCcy":"0","oiUsd":""}"#).unwrap();
+    let oi_partial_parsed = parse_public_open_interest(&oi_partial);
+    assert_eq!(oi_partial_parsed.quantity, Some(d("0")));
+    assert_eq!(oi_partial_parsed.notional, None);
+
+    let oi_invalid: OkxPublicOpenInterestDto =
+        serde_json::from_str(r#"{"instId":"BAD-USDT-SWAP","oiCcy":"-1","oiUsd":"bad"}"#).unwrap();
+    let oi_invalid_parsed = parse_public_open_interest(&oi_invalid);
+    assert_eq!(oi_invalid_parsed.quantity, None);
+    assert_eq!(oi_invalid_parsed.notional, None);
+
+    let t0 = UnixMillis::new(1_700_000_000_000).unwrap();
+    let t_1h = UnixMillis::new(1_700_003_600_000).unwrap();
+    let t_4h = UnixMillis::new(1_700_014_400_000).unwrap();
+    let t_8h = UnixMillis::new(1_700_028_800_000).unwrap();
+    let t_24h = UnixMillis::new(1_700_086_400_000).unwrap();
+    let t_25h = UnixMillis::new(1_700_090_000_000).unwrap();
+    let t_sub_1h = UnixMillis::new(1_700_003_599_999).unwrap();
+
+    assert_eq!(compute_funding_interval_hours(Some(t0), Some(t_1h)), 1);
+    assert_eq!(compute_funding_interval_hours(Some(t0), Some(t_4h)), 4);
+    assert_eq!(compute_funding_interval_hours(Some(t0), Some(t_8h)), 8);
+    assert_eq!(compute_funding_interval_hours(Some(t0), Some(t_24h)), 24);
+    assert_eq!(compute_funding_interval_hours(Some(t0), Some(t_25h)), 8);
+    assert_eq!(compute_funding_interval_hours(Some(t0), Some(t_sub_1h)), 8);
+    assert_eq!(compute_funding_interval_hours(Some(t_4h), Some(t0)), 8);
+    assert_eq!(compute_funding_interval_hours(Some(t0), Some(t0)), 8);
+    assert_eq!(compute_funding_interval_hours(None, Some(t_8h)), 8);
+    assert_eq!(compute_funding_interval_hours(Some(t0), None), 8);
+    assert_eq!(compute_funding_interval_hours(None, None), 8);
+
+    let fr_pos: OkxFundingRateDto = serde_json::from_str(
+        r#"{"instType":"SWAP","instId":"BTC-USDT-SWAP","fundingRate":"0.0001","fundingTime":"1700000000000","nextFundingTime":"1700028800000"}"#,
+    )
+    .unwrap();
+    let fr_pos_parsed = parse_funding_rate(&fr_pos);
+    assert_eq!(fr_pos_parsed.rate, Some(d("0.0001")));
+    assert_eq!(fr_pos_parsed.interval_hours, 8);
+    assert_eq!(fr_pos_parsed.next_funding_time, Some(t0));
+
+    let fr_neg_sci: OkxFundingRateDto = serde_json::from_str(
+        r#"{"instId":"ETH-USDC-SWAP","fundingRate":"-1.5e-4","fundingTime":"1700000000000","nextFundingTime":"1700014400000"}"#,
+    )
+    .unwrap();
+    let fr_neg_parsed = parse_funding_rate(&fr_neg_sci);
+    assert_eq!(fr_neg_parsed.rate, Some(d("-0.00015")));
+    assert_eq!(fr_neg_parsed.interval_hours, 4);
+    assert_eq!(fr_neg_parsed.next_funding_time, Some(t0));
+
+    let fr_only_next: OkxFundingRateDto = serde_json::from_str(
+        r#"{"instId":"SOL-USDT-SWAP","fundingRate":"","fundingTime":"","nextFundingTime":"1700028800000"}"#,
+    )
+    .unwrap();
+    let fr_only_next_parsed = parse_funding_rate(&fr_only_next);
+    assert_eq!(fr_only_next_parsed.rate, None);
+    assert_eq!(fr_only_next_parsed.interval_hours, 8);
+    assert_eq!(fr_only_next_parsed.next_funding_time, Some(t_8h));
+
+    let fr_empty: OkxFundingRateDto =
+        serde_json::from_str(r#"{"instId":"DOGE-USDT-SWAP"}"#).unwrap();
+    let fr_empty_parsed = parse_funding_rate(&fr_empty);
+    assert_eq!(fr_empty_parsed.rate, None);
+    assert_eq!(fr_empty_parsed.interval_hours, 8);
+    assert_eq!(fr_empty_parsed.next_funding_time, None);
+
+    let mp_ok: OkxMarkPriceDto = serde_json::from_str(
+        r#"{"instType":"SWAP","instId":"BTC-USDT-SWAP","markPx":"51250.5","ts":"1700000000000"}"#,
+    )
+    .unwrap();
+    assert_eq!(parse_mark_price(&mp_ok), Some(d("51250.5")));
+
+    for bad_mp in ["", "0", "-10", "bad"] {
+        let dto = OkxMarkPriceDto {
+            inst_id: s("BTC-USDT-SWAP"),
+            mark_px: s(bad_mp),
+        };
+        assert_eq!(parse_mark_price(&dto), None);
+    }
+
+    let ticker_dto = OkxTickerDto {
+        inst_id: s("BTC-USDT-SWAP"),
+        ts: s("1700000000000"),
+        open_24h: s("50000"),
+        high_24h: s("52000"),
+        low_24h: s("49000"),
+        last: s("51000"),
+        vol_24h: s("1000"),
+        vol_ccy_24h: s("10"),
+    };
+    let full = parse_perp_snapshot(
+        swap_listing("BTC/USDT:USDT"),
+        &ticker_dto,
+        Some(&oi_parsed),
+        Some(&fr_pos_parsed),
+        Some(d("51250.5")),
+    )
+    .unwrap();
+    assert_eq!(full.listing, swap_listing("BTC/USDT:USDT"));
+    assert_eq!(full.timestamp, t0);
+    assert_eq!(full.open, d("50000"));
+    assert_eq!(full.high, Some(d("52000")));
+    assert_eq!(full.low, Some(d("49000")));
+    assert_eq!(full.last, d("51000"));
+    assert_eq!(full.volume, d("1000"));
+    assert_eq!(full.quote_volume, Some(d("512505.0")));
+    assert_eq!(full.mark_price, Some(d("51250.5")));
+    assert_eq!(full.index_price, None);
+    assert_eq!(full.funding_rate, Some(d("0.0001")));
+    assert_eq!(full.funding_interval_hours, Some(8));
+    assert_eq!(full.next_funding_time, Some(t0));
+    assert_eq!(full.open_interest, Some(d("50.25")));
+    assert_eq!(full.open_interest_notional, Some(d("2562750.5")));
+
+    let sparse =
+        parse_perp_snapshot(swap_listing("BTC/USDT:USDT"), &ticker_dto, None, None, None).unwrap();
+    assert_eq!(sparse.quote_volume, Some(d("510000")));
+    assert_eq!(sparse.mark_price, None);
+    assert_eq!(sparse.index_price, None);
+    assert_eq!(sparse.funding_rate, None);
+    assert_eq!(sparse.funding_interval_hours, Some(8));
+    assert_eq!(sparse.next_funding_time, None);
+    assert_eq!(sparse.open_interest, None);
+    assert_eq!(sparse.open_interest_notional, None);
+
+    let mut broken_ticker = ticker_dto;
+    broken_ticker.ts = s("invalid");
+    assert!(
+        parse_perp_snapshot(
+            swap_listing("BTC/USDT:USDT"),
+            &broken_ticker,
+            None,
+            None,
+            None,
+        )
+        .is_err()
+    );
+}
+
+proptest! {
+    #[test]
+    fn proptest_funding_interval_hours_bounds(
+        base_ms in 0i64..=4_000_000_000_000i64,
+        valid_hours in 1u8..=24u8,
+        invalid_hours in 25i64..=200i64,
+    ) {
+        let current = UnixMillis::new(base_ms).unwrap();
+        let next_valid = UnixMillis::new(base_ms + i64::from(valid_hours) * 3_600_000).unwrap();
+        prop_assert_eq!(
+            compute_funding_interval_hours(Some(current), Some(next_valid)),
+            valid_hours
+        );
+
+        let next_invalid = UnixMillis::new(base_ms + invalid_hours * 3_600_000).unwrap();
+        prop_assert_eq!(
+            compute_funding_interval_hours(Some(current), Some(next_invalid)),
+            8
+        );
+    }
+}
+
+async fn spawn_okx_perp_snapshots_server(
+    captured_queries: Arc<Mutex<Vec<String>>>,
+    fail_mode: Arc<AtomicUsize>,
+) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let queries = Arc::clone(&captured_queries);
+            let mode = Arc::clone(&fail_mode);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |req: Request<Incoming>| {
+                            let queries = Arc::clone(&queries);
+                            let mode = Arc::clone(&mode);
+                            async move {
+                                let path = req.uri().path().to_owned();
+                                let query = req.uri().query().unwrap_or("").to_owned();
+                                if req.method() != http::Method::HEAD {
+                                    queries.lock().await.push(format!("{path}?{query}"));
+                                }
+                                let active_fail = mode.load(Ordering::SeqCst);
+                                let (status, body) = match path.as_str() {
+                                    "/api/v5/public/instruments" if query == "instType=SPOT" => (
+                                        StatusCode::OK,
+                                        r#"{"code":"0","msg":"","data":[
+                                            {"instId":"BTC-USDT","baseCcy":"BTC","quoteCcy":"USDT","tickSz":"0.1","lotSz":"0.0001","state":"live"}
+                                        ]}"#,
+                                    ),
+                                    "/api/v5/public/instruments" if query == "instType=SWAP" => (
+                                        StatusCode::OK,
+                                        r#"{"code":"0","msg":"","data":[
+                                            {"instId":"BTC-USDT-SWAP","settleCcy":"USDT","tickSz":"0.1","lotSz":"0.01","ctVal":"0.01","ctMult":"1","ctType":"linear","uly":"BTC-USDT","instFamily":"BTC-USDT","state":"live"},
+                                            {"instId":"ETH-USDC-SWAP","settleCcy":"USDC","tickSz":"0.01","lotSz":"0.01","ctVal":"0.1","ctMult":"1","ctType":"linear","uly":"ETH-USDC","instFamily":"ETH-USDC","state":"live"},
+                                            {"instId":"SOL-USDT-SWAP","settleCcy":"USDT","tickSz":"0.01","lotSz":"1","ctVal":"1","ctMult":"1","ctType":"linear","uly":"SOL-USDT","instFamily":"SOL-USDT","state":"live"},
+                                            {"instId":"DOGE-USDT-SWAP","settleCcy":"USDT","tickSz":"0.0001","lotSz":"1","ctVal":"1000","ctMult":"1","ctType":"linear","uly":"DOGE-USDT","instFamily":"DOGE-USDT","state":"live"},
+                                            {"instId":"XRP-USDT-SWAP","settleCcy":"USDT","tickSz":"0.0001","lotSz":"1","ctVal":"100","ctMult":"1","ctType":"linear","uly":"XRP-USDT","instFamily":"XRP-USDT","state":"live"},
+                                            {"instId":"BROKEN-USDT-SWAP","settleCcy":"USDT","tickSz":"0.01","lotSz":"1","ctVal":"1","ctMult":"1","ctType":"linear","uly":"BROKEN-USDT","instFamily":"BROKEN-USDT","state":"live"},
+                                            {"instId":"BTC-USD-SWAP","settleCcy":"BTC","tickSz":"0.1","lotSz":"1","ctVal":"100","ctMult":"1","ctType":"inverse","uly":"BTC-USD","instFamily":"","state":"live"}
+                                        ]}"#,
+                                    ),
+                                    "/api/v5/market/tickers" if query == "instType=SWAP" => {
+                                        if active_fail == 1 {
+                                            (StatusCode::SERVICE_UNAVAILABLE, "tickers down")
+                                        } else {
+                                            (
+                                                StatusCode::OK,
+                                                r#"{"code":"0","msg":"","data":[
+                                                    {"instId":"BTC-USDT-SWAP","ts":"1700000000000","open24h":"50000","high24h":"52000","low24h":"49000","last":"51000","vol24h":"1000","volCcy24h":"10"},
+                                                    {"instId":"ETH-USDC-SWAP","ts":"1700000000000","open24h":"3000","high24h":"3150","low24h":"2950","last":"3050","vol24h":"2000","volCcy24h":"200"},
+                                                    {"instId":"SOL-USDT-SWAP","ts":"1700000000000","open24h":"100","high24h":"","low24h":"","last":"105","vol24h":"500","volCcy24h":"500"},
+                                                    {"instId":"DOGE-USDT-SWAP","ts":"1700000000000","open24h":"0.1","high24h":"0.12","low24h":"0.09","last":"0.11","vol24h":"100","volCcy24h":"100000"},
+                                                    {"instId":"XRP-USDT-SWAP","ts":"1700000000000","open24h":"0.5","high24h":"0.55","low24h":"0.48","last":"0.52","vol24h":"0","volCcy24h":"0"},
+                                                    {"instId":"BROKEN-USDT-SWAP","ts":"bad","open24h":"10","last":"11","vol24h":"1","volCcy24h":"1"},
+                                                    {"instId":"BTC-USD-SWAP","ts":"1700000000000","open24h":"50000","high24h":"52000","low24h":"49000","last":"51000","vol24h":"800","volCcy24h":"8"},
+                                                    {"instId":"UNINDEXED-USDT-SWAP","ts":"1700000000000","open24h":"1","last":"1.1","vol24h":"10","volCcy24h":"10"}
+                                                ]}"#,
+                                            )
+                                        }
+                                    }
+                                    "/api/v5/public/open-interest" if query == "instType=SWAP" => {
+                                        if active_fail == 2 {
+                                            (StatusCode::TOO_MANY_REQUESTS, r#"{"code":"50011","msg":"rate"}"#)
+                                        } else {
+                                            (
+                                                StatusCode::OK,
+                                                r#"{"code":"0","msg":"","data":[
+                                                    {"instType":"SWAP","instId":"BTC-USDT-SWAP","oi":"5000","oiCcy":"50","oiUsd":"2560000","ts":"1700000000000"},
+                                                    {"instType":"SWAP","instId":"ETH-USDC-SWAP","oi":"10000","oiCcy":"1000","oiUsd":"3100000","ts":"1700000000000"},
+                                                    {"instType":"SWAP","instId":"SOL-USDT-SWAP","oi":"1200","oiCcy":"1200","oiUsd":"","ts":"1700000000000"},
+                                                    {"instType":"SWAP","instId":"XRP-USDT-SWAP","oi":"0","oiCcy":"0","oiUsd":"0","ts":"1700000000000"},
+                                                    {"instType":"SWAP","instId":"BTC-USD-SWAP","oi":"9000","oiCcy":"18","oiUsd":"900000","ts":"1700000000000"}
+                                                ]}"#,
+                                            )
+                                        }
+                                    }
+                                    "/api/v5/public/funding-rate" if query == "instId=ANY" => {
+                                        if active_fail == 3 {
+                                            (StatusCode::INTERNAL_SERVER_ERROR, "funding down")
+                                        } else {
+                                            (
+                                                StatusCode::OK,
+                                                r#"{"code":"0","msg":"","data":[
+                                                    {"instType":"SWAP","instId":"BTC-USDT-SWAP","fundingRate":"0.0001","fundingTime":"1700000000000","nextFundingTime":"1700028800000"},
+                                                    {"instType":"SWAP","instId":"ETH-USDC-SWAP","fundingRate":"-0.00025","fundingTime":"1700000000000","nextFundingTime":"1700014400000"},
+                                                    {"instType":"SWAP","instId":"SOL-USDT-SWAP","fundingRate":"0.00005","fundingTime":"1700000000000","nextFundingTime":"1700003600000"},
+                                                    {"instType":"SWAP","instId":"XRP-USDT-SWAP","fundingRate":"","fundingTime":"1700000000000","nextFundingTime":"1700090000000"},
+                                                    {"instType":"SWAP","instId":"BTC-USD-SWAP","fundingRate":"0.0002","fundingTime":"1700000000000","nextFundingTime":"1700028800000"}
+                                                ]}"#,
+                                            )
+                                        }
+                                    }
+                                    "/api/v5/public/mark-price" if query == "instType=SWAP" => {
+                                        if active_fail == 4 {
+                                            (StatusCode::BAD_GATEWAY, "mark down")
+                                        } else {
+                                            (
+                                                StatusCode::OK,
+                                                r#"{"code":"0","msg":"","data":[
+                                                    {"instType":"SWAP","instId":"BTC-USDT-SWAP","markPx":"51200","ts":"1700000000000"},
+                                                    {"instType":"SWAP","instId":"ETH-USDC-SWAP","markPx":"3100","ts":"1700000000000"},
+                                                    {"instType":"SWAP","instId":"SOL-USDT-SWAP","markPx":"","ts":"1700000000000"},
+                                                    {"instType":"SWAP","instId":"XRP-USDT-SWAP","markPx":"0","ts":"1700000000000"},
+                                                    {"instType":"SWAP","instId":"BTC-USD-SWAP","markPx":"51200","ts":"1700000000000"}
+                                                ]}"#,
+                                            )
+                                        }
+                                    }
+                                    _ => (StatusCode::NOT_FOUND, "not found"),
+                                };
+                                let resp = Response::builder()
+                                    .status(status)
+                                    .body(body.to_owned())
+                                    .unwrap();
+                                Ok::<_, hyper::Error>(resp)
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn all_perp_snapshots_end_to_end_filtering_joins_and_errors() {
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let fail_mode = Arc::new(AtomicUsize::new(0));
+    let addr = spawn_okx_perp_snapshots_server(Arc::clone(&queries), Arc::clone(&fail_mode)).await;
+    let endpoints = OkxEndpoints::new(format!("http://{addr}"), format!("ws://{addr}"));
+    let adapter = OkxAdapter::with_endpoints(endpoints.clone());
+    let bad_adapter = OkxAdapter::with_endpoints(OkxEndpoints::new("://bad", "://bad"));
+    let (ctx, _tx, transport) = test_context(OkxRegion::Global);
+    let cancel = CancellationToken::new();
+
+    assert_eq!(
+        adapter
+            .all_perp_snapshots(&ctx, spot_route())
+            .await
+            .unwrap_err(),
+        MarketError::UnsupportedCapability {
+            route: spot_route(),
+            capability: CapabilityId::PerpSnapshots,
+        }
+    );
+    assert!(
+        adapter
+            .all_perp_snapshots(&ctx, VenueRoute::new_static(VenueId::Binance, OKX_SWAP))
+            .await
+            .is_err()
+    );
+    assert!(
+        adapter
+            .all_perp_snapshots(&ctx, VenueRoute::new_static(VenueId::Okx, "margin"))
+            .await
+            .is_err()
+    );
+    assert!(
+        bad_adapter
+            .all_perp_snapshots(&ctx, swap_route())
+            .await
+            .is_err()
+    );
+
+    assert!(
+        adapter
+            .all_perp_snapshots(&ctx, swap_route())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let loaded = adapter.load_catalog(&ctx, &cancel).await.unwrap();
+    assert_eq!(loaded.listings.len(), 8);
+
+    queries.lock().await.clear();
+    let snapshots = adapter
+        .all_perp_snapshots(&ctx, swap_route())
+        .await
+        .unwrap();
+
+    let recorded = queries.lock().await.clone();
+    assert_eq!(recorded.len(), 4);
+    assert!(recorded.contains(&"/api/v5/market/tickers?instType=SWAP".to_owned()));
+    assert!(recorded.contains(&"/api/v5/public/open-interest?instType=SWAP".to_owned()));
+    assert!(recorded.contains(&"/api/v5/public/funding-rate?instId=ANY".to_owned()));
+    assert!(recorded.contains(&"/api/v5/public/mark-price?instType=SWAP".to_owned()));
+
+    assert_eq!(snapshots.len(), 5);
+    assert!(
+        snapshots
+            .iter()
+            .all(|s| s.listing != swap_listing("BTC/USD:BTC"))
+    );
+
+    let t0 = UnixMillis::new(1_700_000_000_000).unwrap();
+
+    let btc = snapshots
+        .iter()
+        .find(|s| s.listing == swap_listing("BTC/USDT:USDT"))
+        .unwrap();
+    assert_eq!(btc.timestamp, t0);
+    assert_eq!(btc.open, d("50000"));
+    assert_eq!(btc.high, Some(d("52000")));
+    assert_eq!(btc.low, Some(d("49000")));
+    assert_eq!(btc.last, d("51000"));
+    assert_eq!(btc.volume, d("1000"));
+    assert_eq!(btc.mark_price, Some(d("51200")));
+    assert_eq!(btc.quote_volume, Some(d("512000")));
+    assert_eq!(btc.index_price, None);
+    assert_eq!(btc.funding_rate, Some(d("0.0001")));
+    assert_eq!(btc.funding_interval_hours, Some(8));
+    assert_eq!(btc.next_funding_time, Some(t0));
+    assert_eq!(btc.open_interest, Some(d("50")));
+    assert_eq!(btc.open_interest_notional, Some(d("2560000")));
+
+    let eth = snapshots
+        .iter()
+        .find(|s| s.listing == swap_listing("ETH/USDC:USDC"))
+        .unwrap();
+    assert_eq!(eth.mark_price, Some(d("3100")));
+    assert_eq!(eth.quote_volume, Some(d("620000")));
+    assert_eq!(eth.funding_rate, Some(d("-0.00025")));
+    assert_eq!(eth.funding_interval_hours, Some(4));
+    assert_eq!(eth.next_funding_time, Some(t0));
+    assert_eq!(eth.open_interest, Some(d("1000")));
+    assert_eq!(eth.open_interest_notional, Some(d("3100000")));
+
+    let sol = snapshots
+        .iter()
+        .find(|s| s.listing == swap_listing("SOL/USDT:USDT"))
+        .unwrap();
+    assert_eq!(sol.high, None);
+    assert_eq!(sol.low, None);
+    assert_eq!(sol.mark_price, None);
+    assert_eq!(sol.quote_volume, Some(d("52500")));
+    assert_eq!(sol.funding_rate, Some(d("0.00005")));
+    assert_eq!(sol.funding_interval_hours, Some(1));
+    assert_eq!(sol.open_interest, Some(d("1200")));
+    assert_eq!(sol.open_interest_notional, None);
+
+    let doge = snapshots
+        .iter()
+        .find(|s| s.listing == swap_listing("DOGE/USDT:USDT"))
+        .unwrap();
+    assert_eq!(doge.mark_price, None);
+    assert_eq!(doge.quote_volume, Some(d("11000.00")));
+    assert_eq!(doge.funding_rate, None);
+    assert_eq!(doge.funding_interval_hours, Some(8));
+    assert_eq!(doge.next_funding_time, None);
+    assert_eq!(doge.open_interest, None);
+    assert_eq!(doge.open_interest_notional, None);
+
+    let xrp = snapshots
+        .iter()
+        .find(|s| s.listing == swap_listing("XRP/USDT:USDT"))
+        .unwrap();
+    assert_eq!(xrp.volume, d("0"));
+    assert_eq!(xrp.quote_volume, Some(d("0.00")));
+    assert_eq!(xrp.mark_price, None);
+    assert_eq!(xrp.funding_rate, None);
+    assert_eq!(xrp.funding_interval_hours, Some(8));
+    assert_eq!(xrp.next_funding_time, Some(t0));
+    assert_eq!(xrp.open_interest, Some(d("0")));
+    assert_eq!(xrp.open_interest_notional, Some(d("0")));
+
+    for mode in 1..=4 {
+        fail_mode.store(mode, Ordering::SeqCst);
+        assert!(
+            adapter
+                .all_perp_snapshots(&ctx, swap_route())
+                .await
+                .is_err()
+        );
+    }
+    fail_mode.store(0, Ordering::SeqCst);
+
+    let hub = MarketHub::new(
+        ctx.runtime.clone(),
+        Arc::clone(&transport),
+        ctx.venues_config.clone(),
+        Arc::clone(&ctx.secrets),
+        vec![Arc::new(OkxAdapter::with_endpoints(endpoints))],
+        ReconnectPolicy::default(),
+    );
+    hub.load(VenueId::Okx).await.unwrap();
+    let hub_snaps = hub.all_perp_snapshots(swap_route()).await.unwrap();
+    assert_eq!(hub_snaps, snapshots);
+    assert_eq!(
+        hub.all_perp_snapshots(spot_route()).await.unwrap_err(),
+        MarketError::UnsupportedCapability {
+            route: spot_route(),
+            capability: CapabilityId::PerpSnapshots,
+        }
+    );
 }

@@ -139,6 +139,32 @@ pub(crate) struct RestTickerDto {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct PremiumIndexDto {
+    pub symbol: SmolStr,
+    #[serde(default, rename = "markPrice")]
+    pub mark_price: Option<SmolStr>,
+    #[serde(default, rename = "indexPrice")]
+    pub index_price: Option<SmolStr>,
+    #[serde(default, rename = "lastFundingRate")]
+    pub last_funding_rate: Option<SmolStr>,
+    #[serde(default, rename = "nextFundingTime")]
+    pub next_funding_time: Option<UnixMillis>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct FundingInfoDto {
+    pub symbol: SmolStr,
+    #[serde(default, rename = "fundingIntervalHours")]
+    pub funding_interval_hours: Option<u8>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CurrentOpenInterestDto {
+    #[serde(rename = "openInterest")]
+    pub open_interest: SmolStr,
+}
+
+#[derive(Deserialize)]
 #[serde(untagged)]
 pub(crate) enum OneOrMany<T> {
     Many(Vec<T>),

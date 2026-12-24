@@ -264,6 +264,10 @@ pub(crate) struct WireAssetCtx {
     pub day_base_vlm: Option<WireDecimal>,
     #[serde(default, rename = "dayNtlVlm")]
     pub day_ntl_vlm: Option<WireDecimal>,
+    #[serde(default, rename = "funding")]
+    pub funding: Option<WireDecimal>,
+    #[serde(default, rename = "openInterest")]
+    pub open_interest: Option<WireDecimal>,
 }
 
 #[derive(Deserialize)]

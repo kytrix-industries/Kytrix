@@ -13,16 +13,16 @@ use crate::{
     },
     instrument::{CatalogSnapshot, ListingKey},
     market::{
-        Adjustment, Candle, CandleQuery, ForceOrder, LongShortRatioPoint, MarketTrade,
-        OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, StatsQuery, TakerVolumePoint,
-        Ticker, TimeFrame,
+        Adjustment, Candle, CandleQuery, EquitySnapshot, ForceOrder, LongShortRatioPoint,
+        MarketTrade, OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, PerpMarketSnapshot,
+        StatsQuery, TakerVolumePoint, Ticker, TimeFrame,
     },
     prediction::{
         PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
         PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
         PredictionSeries, PredictionTrade,
     },
-    venue::{VenueId, VenueRoute},
+    venue::{CapabilityId, LONGBRIDGE_US, VenueId, VenueRoute},
 };
 
 pub trait VenueDirectory: Send + Sync {
@@ -84,6 +84,32 @@ pub trait MarketDataSource: Send + Sync {
 
     fn ticker(&self, listing: ListingKey) -> BoxFuture<'_, Result<Ticker, MarketError>>;
     fn all_tickers(&self, route: VenueRoute) -> BoxFuture<'_, Result<Vec<Ticker>, MarketError>>;
+    fn all_perp_snapshots(
+        &self,
+        route: VenueRoute,
+    ) -> BoxFuture<'_, Result<Vec<PerpMarketSnapshot>, MarketError>> {
+        Box::pin(async move {
+            Err(MarketError::UnsupportedCapability {
+                route,
+                capability: CapabilityId::PerpSnapshots,
+            })
+        })
+    }
+    fn batch_equity_snapshots(
+        &self,
+        listings: Vec<ListingKey>,
+    ) -> BoxFuture<'_, Result<Vec<EquitySnapshot>, MarketError>> {
+        Box::pin(async move {
+            let route = listings
+                .first()
+                .map(|key| key.route.clone())
+                .unwrap_or_else(|| VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US));
+            Err(MarketError::UnsupportedCapability {
+                route,
+                capability: CapabilityId::BatchEquitySnapshots,
+            })
+        })
+    }
     fn subscribe_ticker(
         &self,
         listing: ListingKey,

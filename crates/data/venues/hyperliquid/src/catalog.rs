@@ -5,7 +5,7 @@ use data_core::{decimal::Decimal, time::UnixMillis};
 use market_model::{
     error::MarketError,
     instrument::{Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind},
-    market::{Candle, MarketTrade, OrderBookLevel, Ticker},
+    market::{Candle, MarketTrade, OrderBookLevel, PerpMarketSnapshot, Ticker},
     prediction::PredictionCategory,
     venue::{HYPERLIQUID_CORE_PERP, HYPERLIQUID_CORE_SPOT, ScopeDescriptor, VenueId, VenueRoute},
 };
@@ -642,6 +642,13 @@ pub(crate) fn convert_trade(raw: &WireTrade) -> MarketTrade {
     }
 }
 
+pub(crate) fn next_utc_hour_boundary(now: UnixMillis) -> Option<UnixMillis> {
+    const HOUR_MS: i64 = 3_600_000;
+    (now.as_i64() / HOUR_MS + 1)
+        .checked_mul(HOUR_MS)
+        .and_then(UnixMillis::new)
+}
+
 pub(crate) fn convert_ticker(
     listing: ListingKey,
     ctx: &WireAssetCtx,
@@ -660,5 +667,35 @@ pub(crate) fn convert_ticker(
         quote_volume: ctx.day_ntl_vlm.map(|v| v.0),
         mark_price: Some(mark),
         index_price: ctx.oracle_px.map(|v| v.0),
+    }
+}
+
+pub(crate) fn convert_perp_snapshot(
+    listing: ListingKey,
+    ctx: &WireAssetCtx,
+    timestamp: UnixMillis,
+    next_funding_time: Option<UnixMillis>,
+) -> PerpMarketSnapshot {
+    let mark = ctx.mark_px.0;
+    let last = ctx.mid_px.map(|m| m.0).unwrap_or(mark);
+    let open_interest = ctx.open_interest.map(|v| v.0);
+    let ref_price = if mark > Decimal::ZERO { mark } else { last };
+    let open_interest_notional = open_interest.and_then(|oi| oi.checked_mul(ref_price));
+    PerpMarketSnapshot {
+        listing,
+        timestamp,
+        open: ctx.prev_day_px.0,
+        high: None,
+        low: None,
+        last,
+        volume: ctx.day_base_vlm.map(|v| v.0).unwrap_or(Decimal::ZERO),
+        quote_volume: ctx.day_ntl_vlm.map(|v| v.0),
+        mark_price: Some(mark),
+        index_price: ctx.oracle_px.map(|v| v.0),
+        funding_rate: ctx.funding.map(|v| v.0),
+        funding_interval_hours: Some(1),
+        next_funding_time,
+        open_interest,
+        open_interest_notional,
     }
 }

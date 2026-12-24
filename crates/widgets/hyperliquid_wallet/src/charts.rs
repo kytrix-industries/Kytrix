@@ -9,7 +9,7 @@ use ui::{
             NiceScale, PlotRect, PlotTooltipLine, compute_nice_scale, push_horizontal_grid,
             push_vertical_crosshair,
         },
-        treemap::{TreemapItem, TreemapTone},
+        treemap::{TreemapColor, TreemapItem},
     },
     math::{LogicalPoint, clamp_f32, px},
     theme::Theme,
@@ -890,12 +890,12 @@ pub fn build_exposure_treemap_items(
         if !weight.is_finite() || weight <= 0.0 {
             continue;
         }
-        let tone = if row.live_upnl.is_zero() {
-            TreemapTone::Flat
+        let color = if row.live_upnl.is_zero() {
+            TreemapColor::Neutral
         } else if row.live_upnl.is_sign_positive() {
-            TreemapTone::Up
+            TreemapColor::up(1.0)
         } else {
-            TreemapTone::Down
+            TreemapColor::down(1.0)
         };
         let subtitle = match row.live_roe_pct {
             Some(roe) => format_signed_pct(roe),
@@ -906,8 +906,11 @@ pub fn build_exposure_treemap_items(
             id: format_smolstr!("perp:{}", pos.listing.symbol),
             title: pos.listing.symbol.clone(),
             subtitle,
+            detail: SmolStr::new_static(""),
             weight,
-            tone,
+            color,
+            highlighted: false,
+            dimmed: false,
         });
     }
 
@@ -922,15 +925,15 @@ pub fn build_exposure_treemap_items(
         if !weight.is_finite() || weight < 1.0 {
             continue;
         }
-        let tone = match row.spot_upnl {
+        let color = match row.spot_upnl {
             Some(u) if !u.is_zero() => {
                 if u.is_sign_positive() {
-                    TreemapTone::Up
+                    TreemapColor::up(1.0)
                 } else {
-                    TreemapTone::Down
+                    TreemapColor::down(1.0)
                 }
             }
-            _ => TreemapTone::Flat,
+            _ => TreemapColor::Neutral,
         };
         let subtitle = match row.spot_roe_pct {
             Some(roe) => format_signed_pct(roe),
@@ -942,8 +945,11 @@ pub fn build_exposure_treemap_items(
             id: format_smolstr!("spot:{}", bal.asset),
             title: bal.asset.clone(),
             subtitle,
+            detail: SmolStr::new_static(""),
             weight,
-            tone,
+            color,
+            highlighted: false,
+            dimmed: false,
         });
     }
 

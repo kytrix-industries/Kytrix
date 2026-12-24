@@ -34,11 +34,14 @@ pub const HL_SPOT_CAPS: CapabilitySet = HL_BASE_CAPS.with(CapabilityId::Wallet);
 
 pub const HL_PERP_CAPS: CapabilitySet = HL_BASE_CAPS
     .with(CapabilityId::Wallet)
+    .with(CapabilityId::PerpSnapshots)
     .with(CapabilityId::PredictionEvents)
     .with(CapabilityId::PredictionOrderBook)
     .with(CapabilityId::PredictionTrades);
 
-pub const HL_PERP_DEX_CAPS: CapabilitySet = HL_BASE_CAPS.with(CapabilityId::Wallet);
+pub const HL_PERP_DEX_CAPS: CapabilitySet = HL_BASE_CAPS
+    .with(CapabilityId::Wallet)
+    .with(CapabilityId::PerpSnapshots);
 
 pub const HL_OUTCOME_CAPS: CapabilitySet = HL_BASE_CAPS
     .with(CapabilityId::PredictionEvents)

@@ -25,9 +25,9 @@ use market_model::{
     },
     instrument::{CatalogSnapshot, ListingKey},
     market::{
-        Adjustment, Candle, CandleQuery, ForceOrder, LongShortRatioPoint, MarketTrade,
-        OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, StatsQuery, TakerVolumePoint,
-        Ticker, TimeFrame,
+        Adjustment, Candle, CandleQuery, EquitySnapshot, ForceOrder, LongShortRatioPoint,
+        MarketTrade, OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, PerpMarketSnapshot,
+        StatsQuery, TakerVolumePoint, Ticker, TimeFrame,
     },
     ports::{CatalogReader, HyperliquidWalletSource, MarketDataSource, VenueDirectory},
     prediction::{
@@ -835,6 +835,38 @@ impl MarketDataSource for MarketHub {
         Box::pin(async move {
             let feed = self.market_feed_for(&route, CapabilityId::AllTickers)?;
             feed.all_tickers(&self.shared.ctx, route).await
+        })
+    }
+
+    fn all_perp_snapshots(
+        &self,
+        route: VenueRoute,
+    ) -> BoxFuture<'_, Result<Vec<PerpMarketSnapshot>, MarketError>> {
+        Box::pin(async move {
+            let feed = self.market_feed_for(&route, CapabilityId::PerpSnapshots)?;
+            feed.all_perp_snapshots(&self.shared.ctx, route).await
+        })
+    }
+
+    fn batch_equity_snapshots(
+        &self,
+        listings: Vec<ListingKey>,
+    ) -> BoxFuture<'_, Result<Vec<EquitySnapshot>, MarketError>> {
+        Box::pin(async move {
+            let Some(first) = listings.first() else {
+                return Ok(Vec::new());
+            };
+            let route = first.route.clone();
+            if listings.iter().skip(1).any(|key| key.route != route) {
+                return Err(MarketError::InvalidRequest {
+                    reason: SmolStr::new_static(
+                        "batch equity snapshots require listings from a single route",
+                    ),
+                });
+            }
+            let feed = self.market_feed_for(&route, CapabilityId::BatchEquitySnapshots)?;
+            feed.batch_equity_snapshots(&self.shared.ctx, listings)
+                .await
         })
     }
 

@@ -472,12 +472,12 @@ error:
     registration: 无法注册 %{market} 的作用域
     revision_changed: 加载过程中 %{market} 的 %{scope} 发生了变化，请重试
     unsupported_venue: 本版本不提供 %{market} 市场
-  volume_heatmap:
-    asset_not_named: 成交量热力图无法为某个市场命名：展示目录没有为该市场的基础资产发布代码，而同一代的资产注册表载有这个资产
-    notional_overflow: 成交量热力图中某个市场的合计成交额超出范围
-    stream_unavailable: 成交量热力图数据流不可用
-    timeout: 成交量热力图请求在 %{seconds} 秒后超时
-    too_many_tickers: '%{route} 返回了 %{count} 条 ticker，超过热力图可用的 %{limit} 条上限'
+  market_heatmap:
+    asset_not_named: 市场热力图无法为某个标的命名：展示目录没有为该标的基础资产发布代码
+    notional_overflow: 市场热力图中某个标的的合计成交额超出支持范围
+    stream_unavailable: 市场热力图数据流不可用
+    timeout: 市场热力图请求在 %{seconds} 秒后超时
+    too_many_tickers: '%{route} 返回了 %{count} 条记录，超过热力图可用的 %{limit} 条上限'
   crypto_wallets:
     account_changed: 钱包 API 账户会话已变更
     authentication_failed: 登录状态已失效，请重新登录
@@ -1739,6 +1739,7 @@ widget:
     hyperliquid_wallet: 监控 Hyperliquid 钱包活动
     liquidations: Binance 与 OKX 的实时强平订单
     long_short_account_ratio: 永续合约多空账户比
+    market_heatmap: 覆盖加密货币现货、永续合约与美股的多市场热力图
     market_indices: 全球主要经济市场指数指标
     market_trades: 实时市场成交数据
     news: 实时新闻快讯
@@ -1748,7 +1749,6 @@ widget:
     taker_volume: 永续合约主动买入与卖出量
     top_trader_account_ratio: 大户账户的多空比
     top_trader_position_ratio: 大户持仓的多空比
-    volume_heatmap: 多市场的现货成交量热力图
     watchlist: 挑选并追踪你最在意的标的
     x_feed: 实时监控 X（Twitter）账号的帖子
   names:
@@ -1761,6 +1761,7 @@ widget:
     hyperliquid_wallet: Hyperliquid 钱包
     liquidations: 强平订单
     long_short_account_ratio: 多空账户比
+    market_heatmap: 市场热力图
     market_indices: 市场指数
     market_trades: 市场成交
     news: 新闻
@@ -1770,7 +1771,6 @@ widget:
     taker_volume: 主动买卖量
     top_trader_account_ratio: 大户账户多空比
     top_trader_position_ratio: 大户持仓多空比
-    volume_heatmap: 成交量热力图
     watchlist: 自选列表
     x_feed: X（Twitter）动态
   news:
@@ -2016,10 +2016,88 @@ widget:
     vip_accounts: VIP 账号
     vip_badge: VIP
     vip_only: 仅看 VIP
-  volume_heatmap:
+  market_heatmap:
+    all_sectors: 全部板块
+    area_scale: 面积缩放
+    cadence_10m: 10 分钟
+    cadence_1m: 1 分钟
+    cadence_5m: 5 分钟
+    card_change_1d: 日涨跌幅
+    card_change_24h: 24h 涨跌幅
+    card_extended: 盘前/盘后
+    card_funding: 资金费率
+    card_funding_apr: 年化资金费率
+    card_last_price: 最新价
+    card_mark_price: 标记价格
+    card_market_cap: 总市值
+    card_open_interest: 未平仓合约
+    card_rvol: 相对量比
+    card_turnover: 成交额
+    card_vol_oi: 成交 / 持仓
+    card_volume_24h: 24h 成交额
     choose_venue: 选择市场
-    refresh_now: 立即刷新成交量热力图
+    color_metric: 颜色指标
+    copied_toast: '已复制 %{symbol}'
+    ctx_copy_symbol: '复制 %{symbol}'
+    ctx_focus_sector: '聚焦 %{sector}'
+    ctx_link_pair: '联动打开 %{venue} %{pair}'
+    ctx_link_symbol: '联动打开 %{symbol}'
+    ctx_show_all_sectors: 显示全部板块
+    exclude_majors: 排除 BTC 和 ETH
+    exclude_stablecoins: 排除稳定币
+    group:
+      broad_market: 宽基指数
+      commodities: 大宗商品
+      communication_services: 通信服务
+      consumer_discretionary: 可选消费
+      consumer_staples: 必需消费
+      energy: 能源
+      financials: 金融
+      fixed_income: 固定收益
+      health_care: 医疗保健
+      industrials: 工业
+      international: 国际市场
+      materials: 原材料
+      real_estate: 房地产
+      sector_etf: 行业 ETF
+      technology: 信息技术
+      thematic_leveraged: 主题与杠杆
+      utilities: 公用事业
+    layout_flat: 平铺
+    layout_mode: 布局
+    layout_sector: 按板块
+    limit_100: 前 100
+    limit_30: 前 30
+    limit_50: 前 50
+    metric_change_1d: 日涨跌
+    metric_change_24h: 24h 涨跌
+    metric_extended_hours: 盘前盘后
+    metric_funding_apr: 资金费率
+    metric_market_cap: 市值
+    metric_open_interest: 持仓量
+    metric_rvol: 量比
+    metric_turnover: 成交额
+    metric_volume_24h: 24h 成交额
+    options: 热力图选项
+    refresh_interval: 刷新频率
+    refresh_now: 立即刷新市场热力图
+    scale_balanced: 均衡
+    scale_equal: 等面积
+    scale_linear: 线性
+    search_placeholder: 搜索标的...
+    section_display: 显示
+    section_filters: 加密筛选
+    section_metrics: 指标
     select_markets_prompt: 请至少选择一个市场
+    size_metric: 面积指标
+    tab_perps: 永续
+    tab_spot: 现货
+    tab_us_stocks: 美股
+    tile_limit: 显示数量
+    universe:
+      nasdaq100: 纳斯达克 100
+      sp500: 标普 500
+      top_etfs: 热门 ETF
   crypto_wallets:
     active_filters_badge: '筛选 (%{count})'
     add_addresses: 添加钱包

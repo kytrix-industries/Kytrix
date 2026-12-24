@@ -12,7 +12,7 @@ use ui::{
         data_grid::DataGridModel,
         plot_frame::{PlotRect, compute_nice_scale},
         treemap::{
-            TREEMAP_GUTTER, TreemapItem, TreemapTone, compute_treemap_layout, fit_treemap_top_k,
+            TREEMAP_GUTTER, TreemapColor, TreemapItem, compute_treemap_layout, fit_treemap_top_k,
         },
     },
     headless::{HeadlessApp, HeadlessBackend},
@@ -253,8 +253,11 @@ proptest! {
                 id: format!("i-{i}").into(),
                 title: format!("T{i}").into(),
                 subtitle: "+0.1%".into(),
+                detail: "".into(),
                 weight: *w,
-                tone: TreemapTone::Up,
+                color: TreemapColor::up(1.0),
+                highlighted: false,
+                dimmed: false,
             })
             .collect();
         let mut scratch = Vec::new();

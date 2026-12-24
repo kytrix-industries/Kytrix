@@ -27,9 +27,10 @@ use crate::{
         ListingInfo, ListingKey, ListingStatus, OptionKind, QuantityKind,
     },
     market::{
-        Adjustment, Candle, CandleQuery, ForceOrder, LongShortRatioPoint, MarketTrade,
-        OpenInterestPoint, OrderBookLevel, OrderBookSnapshot, OrderBookUpdate, PositionSide,
-        StatisticsTimeFrame, StatsQuery, TakerVolumePoint, Ticker, TimeFrame, TradeSide,
+        Adjustment, Candle, CandleQuery, EquitySnapshot, EquityTradeStatus, ExtendedHoursQuote,
+        ForceOrder, LongShortRatioPoint, MarketTrade, OpenInterestPoint, OrderBookLevel,
+        OrderBookSnapshot, OrderBookUpdate, PerpMarketSnapshot, PositionSide, StatisticsTimeFrame,
+        StatsQuery, TakerVolumePoint, Ticker, TimeFrame, TradeSide,
     },
     memory::{InMemoryMarketHub, InMemoryMarketState},
     ports::{CatalogReader, HyperliquidWalletSource, MarketDataSource, VenueDirectory},
@@ -48,7 +49,7 @@ use crate::{
     },
 };
 
-const ALL_CAPABILITIES: [CapabilityId; 15] = [
+const ALL_CAPABILITIES: [CapabilityId; 17] = [
     CapabilityId::Candlesticks,
     CapabilityId::OrderBook,
     CapabilityId::MarketTrade,
@@ -64,6 +65,8 @@ const ALL_CAPABILITIES: [CapabilityId; 15] = [
     CapabilityId::PredictionOrderBook,
     CapabilityId::Wallet,
     CapabilityId::PredictionTrades,
+    CapabilityId::PerpSnapshots,
+    CapabilityId::BatchEquitySnapshots,
 ];
 
 fn block_on<F: Future>(fut: F) -> F::Output {
@@ -74,10 +77,10 @@ fn block_on<F: Future>(fut: F) -> F::Output {
         .block_on(fut)
 }
 
-fn cap_set_from_mask(mask: u16) -> CapabilitySet {
+fn cap_set_from_mask(mask: u32) -> CapabilitySet {
     let mut set = CapabilitySet::EMPTY;
     for (idx, &cap) in ALL_CAPABILITIES.iter().enumerate() {
-        if (mask & (1u16 << idx)) != 0 {
+        if (mask & (1u32 << idx)) != 0 {
             set = set.with(cap);
         }
     }
@@ -176,6 +179,14 @@ fn venue_descriptors_routes_and_capabilities() {
         venues_supporting(CapabilityId::Wallet),
         vec![VenueId::Hyperliquid]
     );
+    assert_eq!(
+        venues_supporting(CapabilityId::PerpSnapshots),
+        vec![VenueId::Binance, VenueId::Okx, VenueId::Hyperliquid]
+    );
+    assert_eq!(
+        venues_supporting(CapabilityId::BatchEquitySnapshots),
+        vec![VenueId::Longbridge]
+    );
 
     let mut cap_hashes = HashSet::new();
     for cap in ALL_CAPABILITIES {
@@ -187,7 +198,7 @@ fn venue_descriptors_routes_and_capabilities() {
         assert_eq!(serde_json::from_str::<CapabilityId>(&json).unwrap(), cap);
         assert!(cap_hashes.insert(cap));
     }
-    assert_eq!(cap_hashes.len(), 15);
+    assert_eq!(cap_hashes.len(), 17);
     assert!(CapabilityId::Candlesticks < CapabilityId::OrderBook);
     assert!(CapabilityId::OrderBook < CapabilityId::Wallet);
 
@@ -227,11 +238,11 @@ fn venue_descriptors_routes_and_capabilities() {
 proptest! {
     #[test]
     fn capability_set_bitmap_algebraic_laws(
-        mask_a in 0u16..(1u16 << 15),
-        mask_b in 0u16..(1u16 << 15),
-        mask_c in 0u16..(1u16 << 15),
-        cap_idx_1 in 0usize..15,
-        cap_idx_2 in 0usize..15,
+        mask_a in 0u32..(1u32 << 17),
+        mask_b in 0u32..(1u32 << 17),
+        mask_c in 0u32..(1u32 << 17),
+        cap_idx_1 in 0usize..17,
+        cap_idx_2 in 0usize..17,
     ) {
         let a = cap_set_from_mask(mask_a);
         let b = cap_set_from_mask(mask_b);
@@ -2509,4 +2520,373 @@ fn venue_directory_probe_idle_venues_default_and_in_memory_counter() {
     assert_eq!(hub.probe_idle_request_count(), 1);
     hub.probe_idle_venues();
     assert_eq!(hub.probe_idle_request_count(), 2);
+}
+
+#[test]
+fn perp_and_equity_snapshot_types_defaults_and_in_memory_hub() {
+    let perp_route = VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP);
+    let perp_key = ListingKey::new(perp_route.clone(), "BTC/USDT:USDT");
+    let perp = PerpMarketSnapshot {
+        listing: perp_key.clone(),
+        timestamp: UnixMillis::new(1_700_000_000_000).unwrap(),
+        open: Decimal::new(90000, 0),
+        high: Some(Decimal::new(95000, 0)),
+        low: Some(Decimal::new(89000, 0)),
+        last: Decimal::new(94000, 0),
+        volume: Decimal::new(1200, 0),
+        quote_volume: Some(Decimal::new(110_000_000, 0)),
+        mark_price: Some(Decimal::new(94010, 0)),
+        index_price: Some(Decimal::new(94005, 0)),
+        funding_rate: Some(Decimal::new(1, 4)),
+        funding_interval_hours: Some(8),
+        next_funding_time: UnixMillis::new(1_700_028_800_000),
+        open_interest: Some(Decimal::new(50000, 0)),
+        open_interest_notional: Some(Decimal::new(4_700_500_000, 0)),
+    };
+    assert_eq!(perp.clone(), perp);
+
+    let mut statuses = HashSet::new();
+    assert_eq!(EquityTradeStatus::default(), EquityTradeStatus::Normal);
+    for status in [
+        EquityTradeStatus::Normal,
+        EquityTradeStatus::Halted,
+        EquityTradeStatus::Suspended,
+        EquityTradeStatus::Delisted,
+        EquityTradeStatus::ToBeOpened,
+        EquityTradeStatus::Other,
+    ] {
+        let copied = status;
+        assert_eq!(copied, status);
+        assert!(statuses.insert(status));
+    }
+    assert_eq!(statuses.len(), 6);
+
+    let us_route = VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US);
+    let aapl = ListingKey::new(us_route.clone(), "AAPL/USD");
+    let nvda = ListingKey::new(us_route.clone(), "NVDA/USD");
+    let ext = ExtendedHoursQuote {
+        timestamp: UnixMillis::new(1_700_000_100_000).unwrap(),
+        last: Decimal::new(22650, 2),
+        prev_close: Some(Decimal::new(22500, 2)),
+        high: Some(Decimal::new(22700, 2)),
+        low: Some(Decimal::new(22550, 2)),
+        volume: Decimal::new(150_000, 0),
+        turnover: Some(Decimal::new(33_975_000, 0)),
+    };
+    let ext_copy = ext;
+    assert_eq!(ext_copy, ext);
+
+    let eq_aapl = EquitySnapshot {
+        listing: aapl.clone(),
+        timestamp: UnixMillis::new(1_700_000_000_000).unwrap(),
+        last: Decimal::new(22500, 2),
+        prev_close: Some(Decimal::new(22000, 2)),
+        open: Some(Decimal::new(22100, 2)),
+        high: Some(Decimal::new(22600, 2)),
+        low: Some(Decimal::new(22050, 2)),
+        volume: Decimal::new(45_000_000, 0),
+        turnover: Some(Decimal::new(10_125_000_000, 0)),
+        change_pct: Some(Decimal::new(227, 4)),
+        market_cap: Some(Decimal::new(3_400_000_000_000, 0)),
+        volume_ratio: Some(Decimal::new(135, 2)),
+        turnover_rate: Some(Decimal::new(29, 4)),
+        trade_status: EquityTradeStatus::Normal,
+        pre_market: Some(ext),
+        post_market: Some(ext),
+        overnight: Some(ext),
+    };
+    let eq_nvda = EquitySnapshot {
+        listing: nvda,
+        ..eq_aapl
+    };
+    assert_eq!(eq_aapl.clone(), eq_aapl);
+    assert_ne!(eq_aapl, eq_nvda);
+
+    struct DefaultMarketSourceStub;
+
+    impl MarketDataSource for DefaultMarketSourceStub {
+        fn candles(
+            &self,
+            _query: CandleQuery,
+        ) -> data_core::download::BoxFuture<'_, Result<Vec<Candle>, MarketError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn subscribe_candles(
+            &self,
+            _listing: ListingKey,
+            _timeframe: TimeFrame,
+            _adjustment: Adjustment,
+        ) -> data_core::download::BoxFuture<
+            '_,
+            Result<data_core::stream::DataStream<Candle>, MarketError>,
+        > {
+            Box::pin(async { Err(MarketError::ServiceClosed) })
+        }
+
+        fn order_book(
+            &self,
+            _listing: ListingKey,
+            _depth: u16,
+        ) -> data_core::download::BoxFuture<'_, Result<OrderBookSnapshot, MarketError>> {
+            Box::pin(async { Err(MarketError::NoOrderBook) })
+        }
+
+        fn subscribe_order_book(
+            &self,
+            _listing: ListingKey,
+            _depth: u16,
+        ) -> data_core::download::BoxFuture<
+            '_,
+            Result<data_core::stream::DataStream<OrderBookUpdate>, MarketError>,
+        > {
+            Box::pin(async { Err(MarketError::ServiceClosed) })
+        }
+
+        fn trades(
+            &self,
+            _listing: ListingKey,
+            _limit: usize,
+        ) -> data_core::download::BoxFuture<'_, Result<Vec<MarketTrade>, MarketError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn subscribe_trades(
+            &self,
+            _listing: ListingKey,
+        ) -> data_core::download::BoxFuture<
+            '_,
+            Result<data_core::stream::DataStream<MarketTrade>, MarketError>,
+        > {
+            Box::pin(async { Err(MarketError::ServiceClosed) })
+        }
+
+        fn subscribe_force_orders(
+            &self,
+            _route: VenueRoute,
+        ) -> data_core::download::BoxFuture<
+            '_,
+            Result<data_core::stream::DataStream<ForceOrder>, MarketError>,
+        > {
+            Box::pin(async { Err(MarketError::ServiceClosed) })
+        }
+
+        fn ticker(
+            &self,
+            listing: ListingKey,
+        ) -> data_core::download::BoxFuture<'_, Result<Ticker, MarketError>> {
+            Box::pin(async move { Err(MarketError::ListingNotFound(listing)) })
+        }
+
+        fn all_tickers(
+            &self,
+            _route: VenueRoute,
+        ) -> data_core::download::BoxFuture<'_, Result<Vec<Ticker>, MarketError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn subscribe_ticker(
+            &self,
+            _listing: ListingKey,
+        ) -> data_core::download::BoxFuture<
+            '_,
+            Result<data_core::stream::DataStream<Ticker>, MarketError>,
+        > {
+            Box::pin(async { Err(MarketError::ServiceClosed) })
+        }
+
+        fn open_interest(
+            &self,
+            _query: StatsQuery,
+        ) -> data_core::download::BoxFuture<'_, Result<Vec<OpenInterestPoint>, MarketError>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn top_trader_account_ratio(
+            &self,
+            _query: StatsQuery,
+        ) -> data_core::download::BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn top_trader_position_ratio(
+            &self,
+            _query: StatsQuery,
+        ) -> data_core::download::BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn long_short_account_ratio(
+            &self,
+            _query: StatsQuery,
+        ) -> data_core::download::BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn taker_volume(
+            &self,
+            _query: StatsQuery,
+        ) -> data_core::download::BoxFuture<'_, Result<Vec<TakerVolumePoint>, MarketError>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn prediction_events(
+            &self,
+            _query: PredictionEventsQuery,
+        ) -> data_core::download::BoxFuture<'_, Result<PredictionEventsPage, MarketError>> {
+            Box::pin(async { Err(MarketError::ServiceClosed) })
+        }
+
+        fn prediction_event(
+            &self,
+            _event: PredictionEventRef,
+        ) -> data_core::download::BoxFuture<'_, Result<PredictionEventDetail, MarketError>>
+        {
+            Box::pin(async { Err(MarketError::ServiceClosed) })
+        }
+
+        fn prediction_series(
+            &self,
+            _event: PredictionEventRef,
+            _legs: Vec<PredictionLegRef>,
+            _range: PredictionRange,
+        ) -> data_core::download::BoxFuture<'_, Result<Vec<PredictionSeries>, MarketError>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn subscribe_prediction_series(
+            &self,
+            _event: PredictionEventRef,
+            _legs: Vec<PredictionLegRef>,
+        ) -> data_core::download::BoxFuture<
+            '_,
+            Result<data_core::stream::DataStream<Vec<PredictionSeries>>, MarketError>,
+        > {
+            Box::pin(async { Err(MarketError::ServiceClosed) })
+        }
+
+        fn prediction_order_book(
+            &self,
+            _event: PredictionEventRef,
+            _legs: Vec<PredictionLegRef>,
+            _leg: PredictionLegRef,
+        ) -> data_core::download::BoxFuture<'_, Result<PredictionOrderBook, MarketError>> {
+            Box::pin(async { Err(MarketError::NoOrderBook) })
+        }
+
+        fn subscribe_prediction_order_book(
+            &self,
+            _event: PredictionEventRef,
+            _legs: Vec<PredictionLegRef>,
+            _leg: PredictionLegRef,
+        ) -> data_core::download::BoxFuture<
+            '_,
+            Result<data_core::stream::DataStream<Vec<PredictionOrderBookUpdate>>, MarketError>,
+        > {
+            Box::pin(async { Err(MarketError::ServiceClosed) })
+        }
+
+        fn prediction_trades(
+            &self,
+            _event: PredictionEventRef,
+            _legs: Vec<PredictionLegRef>,
+            _leg: PredictionLegRef,
+            _limit: usize,
+        ) -> data_core::download::BoxFuture<'_, Result<Vec<PredictionTrade>, MarketError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn subscribe_prediction_trades(
+            &self,
+            _event: PredictionEventRef,
+            _legs: Vec<PredictionLegRef>,
+            _leg: PredictionLegRef,
+        ) -> data_core::download::BoxFuture<
+            '_,
+            Result<data_core::stream::DataStream<Vec<PredictionTrade>>, MarketError>,
+        > {
+            Box::pin(async { Err(MarketError::ServiceClosed) })
+        }
+    }
+
+    let default_src = DefaultMarketSourceStub;
+    assert_eq!(
+        block_on(default_src.all_perp_snapshots(perp_route.clone())),
+        Err(MarketError::UnsupportedCapability {
+            route: perp_route.clone(),
+            capability: CapabilityId::PerpSnapshots,
+        })
+    );
+    assert_eq!(
+        block_on(default_src.batch_equity_snapshots(vec![aapl.clone()])),
+        Err(MarketError::UnsupportedCapability {
+            route: us_route.clone(),
+            capability: CapabilityId::BatchEquitySnapshots,
+        })
+    );
+    assert_eq!(
+        block_on(default_src.batch_equity_snapshots(Vec::new())),
+        Err(MarketError::UnsupportedCapability {
+            route: us_route.clone(),
+            capability: CapabilityId::BatchEquitySnapshots,
+        })
+    );
+
+    let hub = InMemoryMarketHub::new();
+    assert_eq!(
+        block_on(hub.all_perp_snapshots(perp_route.clone())),
+        Ok(Vec::new())
+    );
+    assert_eq!(
+        block_on(hub.batch_equity_snapshots(Vec::new())),
+        Ok(Vec::new())
+    );
+    assert_eq!(
+        block_on(hub.batch_equity_snapshots(vec![aapl.clone()])),
+        Ok(Vec::new())
+    );
+    assert!(matches!(
+        block_on(hub.batch_equity_snapshots(vec![aapl.clone(), perp_key])),
+        Err(MarketError::InvalidRequest { .. })
+    ));
+
+    hub.state
+        .write()
+        .all_perp_snapshots
+        .insert(perp_route.clone(), Ok(vec![perp.clone()]));
+    assert_eq!(
+        block_on(hub.all_perp_snapshots(perp_route.clone())),
+        Ok(vec![perp])
+    );
+    hub.state
+        .write()
+        .all_perp_snapshots
+        .insert(perp_route.clone(), Err(MarketError::RateLimited));
+    assert_eq!(
+        block_on(hub.all_perp_snapshots(perp_route)),
+        Err(MarketError::RateLimited)
+    );
+
+    hub.state
+        .write()
+        .equity_snapshots
+        .insert(us_route.clone(), Ok(vec![eq_aapl.clone(), eq_nvda]));
+    assert_eq!(
+        block_on(hub.batch_equity_snapshots(vec![aapl.clone()])),
+        Ok(vec![eq_aapl])
+    );
+    hub.state.write().equity_snapshots.insert(
+        us_route,
+        Err(MarketError::CredentialsRequired(VenueId::Longbridge)),
+    );
+    assert_eq!(
+        block_on(hub.batch_equity_snapshots(vec![aapl])),
+        Err(MarketError::CredentialsRequired(VenueId::Longbridge))
+    );
 }

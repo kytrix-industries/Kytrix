@@ -96,7 +96,14 @@ fn catalogue_registers_all_20_active_widgets_and_matches_crates_on_disk() {
             }
             InstrumentRole::PublishOnly(_) => {
                 publish_only_count += 1;
-                assert_eq!(desc.id.as_str(), "kytrix.watchlist");
+                assert!(
+                    matches!(
+                        desc.id.as_str(),
+                        "kytrix.watchlist" | "kytrix.market_heatmap"
+                    ),
+                    "unexpected publish-only widget: {}",
+                    desc.id
+                );
             }
             InstrumentRole::None => {
                 none_count += 1;
@@ -115,8 +122,8 @@ fn catalogue_registers_all_20_active_widgets_and_matches_crates_on_disk() {
     }
 
     assert_eq!(tabbed_count, 9);
-    assert_eq!(publish_only_count, 1);
-    assert_eq!(none_count, 10);
+    assert_eq!(publish_only_count, 2);
+    assert_eq!(none_count, 9);
     assert_eq!(registered_crates.len(), 16);
 
     assert_eq!(registry.by_category(WidgetCategory::Market).len(), 6);
@@ -326,7 +333,7 @@ fn all_20_widgets_mount_render_switch_theme_and_locale_and_settle_idle_headlessl
 #[test]
 fn plain_widgets_omit_default_chrome_title_and_split_headers_preserve_left_right_geometry() {
     let i18n = i18n_locales::catalog::embedded();
-    let split_header_ids = ["kytrix.market_indices", "kytrix.volume_heatmap"];
+    let split_header_ids = ["kytrix.market_indices", "kytrix.market_heatmap"];
     let plain_entries: Vec<(WidgetId, &'static str)> = build_registry()
         .expect("catalogue")
         .iter()
@@ -336,7 +343,16 @@ fn plain_widgets_omit_default_chrome_title_and_split_headers_preserve_left_right
             (desc.id.clone(), desc.display_name_key)
         })
         .collect();
-    assert_eq!(plain_entries.len(), 10);
+    assert_eq!(plain_entries.len(), 9);
+
+    let mut checked_entries = plain_entries;
+    if let Some(reg) = build_registry()
+        .expect("catalogue")
+        .get_by_str("kytrix.market_heatmap")
+    {
+        let desc = reg.descriptor();
+        checked_entries.push((desc.id.clone(), desc.display_name_key));
+    }
 
     let collect_subtree_texts = |w: &ui::app::Window, root: ui::tree::NodeId| -> Vec<String> {
         let mut out = Vec::new();
@@ -352,7 +368,7 @@ fn plain_widgets_omit_default_chrome_title_and_split_headers_preserve_left_right
         out
     };
 
-    for (id, name_key) in plain_entries {
+    for (id, name_key) in checked_entries {
         let registry = build_registry().expect("catalogue");
         let reg = registry.get(&id).expect("registered");
         let pane_id = PaneId::generate();

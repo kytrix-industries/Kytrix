@@ -5,17 +5,22 @@ use std::{
 };
 
 use crate::{
+    event::{InputKind, Modifiers, PointerButton},
     finance::{
         data_grid::{DataGrid, DataGridModel, DataGridRowKind, GridColumn},
         gauge::{ArcGauge, ArcGaugeState},
         mode_glyph::{MarketModeGlyph, MarketModeGlyphKind},
-        treemap::{TreemapItem, TreemapPool, TreemapTone},
+        treemap::{
+            TreemapCallbacks, TreemapColor, TreemapColorScale, TreemapFitMode, TreemapGroup,
+            TreemapItem, TreemapPool, fit_grouped_treemap, resolve_treemap_tile_colors,
+            treemap_legend_stops,
+        },
     },
     headless::{HeadlessApp, HeadlessBackend},
     kit::{context::UiContext, surface::CanvasRoot},
-    math::{LogicalSize, ScaleFactor, px},
+    math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     style::LayoutStyle,
-    theme::{MarketColorScheme, TextRole, Theme, ThemeConfig},
+    theme::{MarketColorScheme, TextRole, Theme, ThemeConfig, blend_over, wcag_contrast_ratio},
 };
 
 #[test]
@@ -34,12 +39,15 @@ fn treemap_pool_cache_epsilon_paint_only_subtitle_and_a11y_gate() {
             id: format!("id-{i}").into(),
             title: format!("BTC{i}").into(),
             subtitle: format!("+2.{i}0%").into(),
+            detail: "".into(),
             weight: 1000.0 / (i as f64 + 1.0),
-            tone: if i % 2 == 0 {
-                TreemapTone::Up
+            color: if i % 2 == 0 {
+                TreemapColor::up(1.0)
             } else {
-                TreemapTone::Down
+                TreemapColor::down(1.0)
             },
+            highlighted: false,
+            dimmed: false,
         })
         .collect();
 
@@ -47,7 +55,7 @@ fn treemap_pool_cache_epsilon_paint_only_subtitle_and_a11y_gate() {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
         let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
-        let mut pool = TreemapPool::mount(&mut ctx, root, None);
+        let mut pool = TreemapPool::mount(&mut ctx, root, TreemapCallbacks::default());
         let fitted = pool.sync(
             &mut ctx,
             &items,
@@ -75,7 +83,11 @@ fn treemap_pool_cache_epsilon_paint_only_subtitle_and_a11y_gate() {
     }
     let tick_out = app.step_window(wid, 16.0).expect("tiny tick");
     assert!(!tick_out.did_layout);
-    let tile0 = app.window(wid).expect("w").children(pool.root())[0];
+    assert_eq!(
+        app.window(wid).expect("w").children(pool.root()),
+        vec![pool.groups_layer(), pool.tiles_layer()]
+    );
+    let tile0 = app.window(wid).expect("w").children(pool.tiles_layer())[0];
     assert_eq!(
         app.window(wid).expect("w").a11y_label(tile0),
         Some("BTC0 +2.00%")
@@ -149,6 +161,423 @@ fn treemap_pool_cache_epsilon_paint_only_subtitle_and_a11y_gate() {
         pool.set_visible(ctx.window, false);
         pool.set_visible(ctx.window, true);
     }
+}
+
+#[test]
+fn treemap_color_scales_wcag_contrast_and_legend_stops() {
+    for scheme in [MarketColorScheme::International, MarketColorScheme::Asia] {
+        let theme = Theme::from_config(ThemeConfig {
+            market_scheme: scheme,
+            reduce_motion: true,
+        });
+        let backdrop = blend_over(theme.palette.glass_panel, theme.palette.canvas);
+
+        for step in -50..=50 {
+            let norm = step as f32 / 50.0;
+            for hovered in [false, true] {
+                for color in [
+                    TreemapColor::MarketDelta { normalized: norm },
+                    TreemapColor::FundingApr { normalized: norm },
+                    TreemapColor::RelativeVolume {
+                        normalized: (norm + 1.0) * 0.5,
+                    },
+                    TreemapColor::Neutral,
+                ] {
+                    let (bg, fg) = resolve_treemap_tile_colors(&theme, color, hovered, false);
+                    let eff = blend_over(bg, backdrop);
+                    let ratio = wcag_contrast_ratio(fg, eff);
+                    assert!(
+                        ratio >= 4.5,
+                        "wcag ratio {ratio} < 4.5 for {color:?} hovered={hovered} scheme={scheme:?}"
+                    );
+                }
+            }
+        }
+
+        let (dim_bg, dim_fg) =
+            resolve_treemap_tile_colors(&theme, TreemapColor::up(0.8), false, true);
+        assert!(dim_bg.alpha() <= 0.26);
+        assert_eq!(dim_fg, theme.palette.text_dim);
+
+        for scale in [
+            TreemapColorScale::MarketDelta,
+            TreemapColorScale::FundingApr,
+            TreemapColorScale::RelativeVolume,
+        ] {
+            let stops = treemap_legend_stops(&theme, scale);
+            assert_ne!(stops[0], stops[4]);
+        }
+    }
+
+    assert_eq!(
+        TreemapColor::market_delta(f64::NAN, 10.0),
+        TreemapColor::Neutral
+    );
+    assert_eq!(TreemapColor::market_delta(0.0, 10.0), TreemapColor::Neutral);
+    assert_eq!(
+        TreemapColor::market_delta(5.0, 10.0),
+        TreemapColor::MarketDelta { normalized: 0.5 }
+    );
+    assert_eq!(
+        TreemapColor::funding_apr(f64::INFINITY, 50.0),
+        TreemapColor::Neutral
+    );
+    assert_eq!(TreemapColor::funding_apr(0.0, 50.0), TreemapColor::Neutral);
+    assert_eq!(
+        TreemapColor::funding_apr(-25.0, 50.0),
+        TreemapColor::FundingApr { normalized: -0.5 }
+    );
+    assert_eq!(
+        TreemapColor::relative_volume(-1.0, 3.0),
+        TreemapColor::Neutral
+    );
+    assert_eq!(
+        TreemapColor::relative_volume(1.5, 3.0),
+        TreemapColor::RelativeVolume { normalized: 0.5 }
+    );
+    assert_eq!(TreemapColor::up(0.0), TreemapColor::Neutral);
+    assert_eq!(TreemapColor::down(0.0), TreemapColor::Neutral);
+    assert_eq!(TreemapColor::up(f32::NAN), TreemapColor::Neutral);
+    assert_eq!(TreemapColor::down(f32::INFINITY), TreemapColor::Neutral);
+
+    let dark = Theme::dark();
+    let backdrop = blend_over(dark.palette.glass_panel, dark.palette.canvas);
+    for nan_col in [
+        TreemapColor::MarketDelta {
+            normalized: f32::NAN,
+        },
+        TreemapColor::FundingApr {
+            normalized: f32::INFINITY,
+        },
+        TreemapColor::RelativeVolume {
+            normalized: f32::NAN,
+        },
+    ] {
+        let (bg, fg) = resolve_treemap_tile_colors(&dark, nan_col, false, false);
+        assert_eq!(bg, dark.palette.control);
+        assert!(wcag_contrast_ratio(fg, blend_over(bg, backdrop)) >= 4.5);
+    }
+}
+
+#[test]
+fn treemap_grouped_3line_callbacks_and_zero_layout_hover_search_dim() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "treemap-grouped",
+            LogicalSize::new(px(640.0), px(420.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::from_config(ThemeConfig {
+        market_scheme: MarketColorScheme::International,
+        reduce_motion: true,
+    });
+
+    let hovered_log = Rc::new(Cell::new(None));
+    let clicked_log = Rc::new(Cell::new(None));
+    let ctx_log = Rc::new(Cell::new(None));
+    let group_log = Rc::new(Cell::new(None));
+
+    let mut items = vec![
+        TreemapItem {
+            id: "NVDA".into(),
+            title: "NVDA".into(),
+            subtitle: "+4.20%".into(),
+            detail: "$28.4B".into(),
+            weight: 400.0,
+            color: TreemapColor::market_delta(4.2, 3.0),
+            highlighted: false,
+            dimmed: false,
+        },
+        TreemapItem {
+            id: "AAPL".into(),
+            title: "AAPL".into(),
+            subtitle: "+1.10%".into(),
+            detail: "$14.2B".into(),
+            weight: 300.0,
+            color: TreemapColor::market_delta(1.1, 3.0),
+            highlighted: false,
+            dimmed: false,
+        },
+        TreemapItem {
+            id: "JPM".into(),
+            title: "JPM".into(),
+            subtitle: "-0.85%".into(),
+            detail: "$5.1B".into(),
+            weight: 180.0,
+            color: TreemapColor::market_delta(-0.85, 3.0),
+            highlighted: false,
+            dimmed: false,
+        },
+        TreemapItem {
+            id: "XOM".into(),
+            title: "XOM".into(),
+            subtitle: "+0.00%".into(),
+            detail: "$2.0B".into(),
+            weight: 80.0,
+            color: TreemapColor::Neutral,
+            highlighted: false,
+            dimmed: false,
+        },
+        TreemapItem {
+            id: "TINY".into(),
+            title: "VERYLONGTICKERNAME".into(),
+            subtitle: "-2.50%".into(),
+            detail: "$0.1B".into(),
+            weight: 2.0,
+            color: TreemapColor::funding_apr(40.0, 50.0),
+            highlighted: false,
+            dimmed: false,
+        },
+    ];
+    let mut groups = vec![
+        TreemapGroup {
+            id: "tech".into(),
+            title: "Technology".into(),
+            meta: "+2.85%".into(),
+            color: TreemapColor::market_delta(2.85, 3.0),
+            weight: 700.0,
+            items_range: 0..2,
+        },
+        TreemapGroup {
+            id: "fin".into(),
+            title: "Financials".into(),
+            meta: "-0.85%".into(),
+            color: TreemapColor::market_delta(-0.85, 3.0),
+            weight: 180.0,
+            items_range: 2..3,
+        },
+        TreemapGroup {
+            id: "energy".into(),
+            title: "Energy".into(),
+            meta: "+0.10%".into(),
+            color: TreemapColor::funding_apr(-15.0, 50.0),
+            weight: 82.0,
+            items_range: 3..5,
+        },
+    ];
+
+    let mut out_g = Vec::new();
+    let mut out_t = Vec::new();
+    fit_grouped_treemap(
+        &items,
+        &groups,
+        LogicalRect::new(px(0.0), px(0.0), px(640.0), px(420.0)),
+        50,
+        &mut out_g,
+        &mut out_t,
+    );
+    assert_eq!(out_g.len(), 3);
+    assert_eq!(out_t.len(), 5);
+    assert!(out_t.iter().any(|t| t.detail_font_size.is_some()));
+
+    fit_grouped_treemap(
+        &items,
+        &groups,
+        LogicalRect::new(px(0.0), px(0.0), px(640.0), px(420.0)),
+        4,
+        &mut out_g,
+        &mut out_t,
+    );
+    assert_eq!(out_g.len(), 3);
+    assert_eq!(out_t.len(), 4);
+
+    fit_grouped_treemap(
+        &items,
+        &groups,
+        LogicalRect::new(px(0.0), px(0.0), px(640.0), px(420.0)),
+        2,
+        &mut out_g,
+        &mut out_t,
+    );
+    assert_eq!(out_g.len(), 2);
+    assert_eq!(out_t.len(), 2);
+
+    let empty_weight_groups = [TreemapGroup {
+        id: "empty".into(),
+        title: "Empty".into(),
+        meta: "".into(),
+        color: TreemapColor::Neutral,
+        weight: 10.0,
+        items_range: 0..0,
+    }];
+    fit_grouped_treemap(
+        &items,
+        &empty_weight_groups,
+        LogicalRect::new(px(0.0), px(0.0), px(640.0), px(420.0)),
+        10,
+        &mut out_g,
+        &mut out_t,
+    );
+    assert!(out_g.is_empty() && out_t.is_empty());
+
+    let mut pool = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column().fill());
+        let h_log = Rc::clone(&hovered_log);
+        let c_log = Rc::clone(&clicked_log);
+        let m_log = Rc::clone(&ctx_log);
+        let g_log = Rc::clone(&group_log);
+        let mut pool = TreemapPool::mount(
+            &mut ctx,
+            root,
+            TreemapCallbacks {
+                on_hover: Some(Rc::new(RefCell::new(move |idx| h_log.set(idx)))),
+                on_click: Some(Rc::new(RefCell::new(move |idx| c_log.set(Some(idx))))),
+                on_context_menu: Some(Rc::new(RefCell::new(move |idx, pos| {
+                    m_log.set(Some((idx, pos)))
+                }))),
+                on_group_click: Some(Rc::new(RefCell::new(move |idx| g_log.set(Some(idx))))),
+            },
+        );
+        let fitted = pool.sync_with_mode(
+            &mut ctx,
+            &items,
+            &groups,
+            LogicalSize::new(px(640.0), px(420.0)),
+            50,
+            TreemapFitMode::KeepAllHideOverflowLabels,
+            None,
+        );
+        assert_eq!(fitted.len(), 5);
+        assert_eq!(pool.fitted_groups().len(), 3);
+        pool
+    };
+    let _ = app.step_window(wid, 16.0).expect("init grouped");
+
+    let g0_hdr = pool.group_header_node(0).expect("tech header");
+    let g0_rect = app.window(wid).expect("w").node_screen_rect(g0_hdr);
+    app.click(wid, g0_rect.center().x.0, g0_rect.center().y.0);
+    let _ = app.step_window(wid, 16.0).expect("click group header");
+    assert_eq!(group_log.get(), Some(0));
+
+    let tile0_rect = pool
+        .fitted()
+        .iter()
+        .find(|t| t.index == 0)
+        .expect("nvda")
+        .rect;
+    let cx = tile0_rect.origin.x.0 + tile0_rect.size.width.0 * 0.5;
+    let cy = tile0_rect.origin.y.0 + tile0_rect.size.height.0 * 0.5;
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(cx), px(cy)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 16.0).expect("hover nvda");
+    assert_eq!(hovered_log.get(), Some(0));
+
+    app.click(wid, cx, cy);
+    let _ = app.step_window(wid, 16.0).expect("click nvda");
+    assert_eq!(clicked_log.get(), Some(0));
+
+    app.inject_input(
+        wid,
+        InputKind::PointerDown {
+            position: LogicalPoint::new(px(cx), px(cy)),
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.inject_input(
+        wid,
+        InputKind::PointerUp {
+            position: LogicalPoint::new(px(cx), px(cy)),
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 16.0).expect("ctx menu nvda");
+    assert_eq!(ctx_log.get().map(|(idx, _)| idx), Some(0));
+
+    let base_nodes = app.window(wid).expect("w").live_node_count();
+    {
+        let w = app.window_mut(wid).expect("w");
+        pool.set_hovered(w, &theme, &items, Some(0));
+        pool.set_hovered(w, &theme, &items, Some(0));
+    }
+    let hov_out = app.step_window(wid, 16.0).expect("set_hovered");
+    assert!(!hov_out.did_layout);
+    assert_eq!(app.window(wid).expect("w").live_node_count(), base_nodes);
+
+    items[0].highlighted = true;
+    for item in &mut items[1..] {
+        item.dimmed = true;
+    }
+    {
+        let w = app.window_mut(wid).expect("w");
+        pool.sync_visual_states(w, &theme, &items, Some(0));
+    }
+    let dim_out = app.step_window(wid, 16.0).expect("sync_visual_states");
+    assert!(!dim_out.did_layout);
+    assert_eq!(app.window(wid).expect("w").live_node_count(), base_nodes);
+
+    let prev_xom_rect = pool
+        .fitted()
+        .iter()
+        .find(|t| t.index == 3)
+        .expect("xom")
+        .rect;
+    items[3].weight = 10.0;
+    items[4].weight = 72.0;
+    groups[0].meta = "+3.10%".into();
+    groups[0].color = TreemapColor::funding_apr(40.0, 50.0);
+    groups[1].title = "Fin".into();
+    groups[1].meta = "-1.2%".into();
+    groups[2].color = TreemapColor::relative_volume(2.5, 3.0);
+    items[0].detail = "$29.1B".into();
+    {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let _ = pool.sync_with_mode(
+            &mut ctx,
+            &items,
+            &groups,
+            LogicalSize::new(px(640.0), px(420.0)),
+            50,
+            TreemapFitMode::KeepAllHideOverflowLabels,
+            Some(0),
+        );
+    }
+    let next_xom_rect = pool
+        .fitted()
+        .iter()
+        .find(|t| t.index == 3)
+        .expect("xom")
+        .rect;
+    assert_ne!(prev_xom_rect, next_xom_rect);
+    let _ = app.step_window(wid, 16.0).expect("grouped update");
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let _ = pool.sync_with_mode(
+            &mut ctx,
+            &items,
+            &groups,
+            LogicalSize::new(px(90.0), px(60.0)),
+            50,
+            TreemapFitMode::KeepAllHideOverflowLabels,
+            None,
+        );
+        assert!(pool.fitted().iter().any(|t| t.title_font_size.is_none()));
+        let _ = pool.sync_with_mode(
+            &mut ctx,
+            &items,
+            &[],
+            LogicalSize::new(px(320.0), px(200.0)),
+            5,
+            TreemapFitMode::KeepAllHideOverflowLabels,
+            None,
+        );
+        assert!(pool.fitted_groups().is_empty());
+        assert!(pool.group_header_node(0).is_none());
+    }
+    let _ = app.step_window(wid, 16.0).expect("switch grouped to flat");
 }
 
 #[test]

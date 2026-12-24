@@ -16,19 +16,21 @@ use data_core::{
 };
 use jiff::Span;
 use longbridge_proto::quote::{
-    Candlestick, Command as QuoteCommand, Depth, Direction, HistoryCandlestickQueryType,
-    MarketTradeDayRequest, MarketTradeDayResponse, MultiSecurityRequest, PushDepth, PushQuote,
-    PushTrade, SecurityCandlestickRequest, SecurityCandlestickResponse, SecurityDepthResponse,
+    CalcIndex, Candlestick, Command as QuoteCommand, Depth, Direction, HistoryCandlestickQueryType,
+    MarketTradeDayRequest, MarketTradeDayResponse, MultiSecurityRequest, PrePostQuote, PushDepth,
+    PushQuote, PushTrade, SecurityCalcIndex, SecurityCalcQuoteRequest, SecurityCalcQuoteResponse,
+    SecurityCandlestickRequest, SecurityCandlestickResponse, SecurityDepthResponse,
     SecurityHistoryCandlestickRequest, SecurityQuote, SecurityQuoteResponse, SecurityRequest,
-    SecurityTradeRequest, SecurityTradeResponse, SubType, Trade,
+    SecurityTradeRequest, SecurityTradeResponse, SubType, Trade, TradeStatus,
     security_history_candlestick_request::OffsetQuery,
 };
 use market_model::{
     error::MarketError,
     instrument::ListingKey,
     market::{
-        Adjustment, Candle, CandleQuery, ForceOrder, MarketTrade, OrderBookLevel,
-        OrderBookSnapshot, OrderBookUpdate, Ticker, TimeFrame, TradeSide,
+        Adjustment, Candle, CandleQuery, EquitySnapshot, EquityTradeStatus, ExtendedHoursQuote,
+        ForceOrder, MarketTrade, OrderBookLevel, OrderBookSnapshot, OrderBookUpdate, Ticker,
+        TimeFrame, TradeSide,
     },
     venue::{CapabilityId, VenueId, VenueRoute},
 };
@@ -64,8 +66,19 @@ const TRADE_SESSION_ALL: i32 = 100;
 const CALENDAR_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_CANDLESTICK_COUNT: usize = 1000;
 const MAX_TRADE_COUNT: usize = 1000;
+const MAX_BATCH_EQUITY_SYMBOLS: usize = 500;
 const DEFAULT_ORDER_BOOK_DEPTH: u16 = 10;
 const STREAM_CAPACITY: usize = 128;
+
+const BATCH_CALC_INDEXES: [i32; 7] = [
+    CalcIndex::CalcindexLastDone as i32,
+    CalcIndex::CalcindexChangeRate as i32,
+    CalcIndex::CalcindexVolume as i32,
+    CalcIndex::CalcindexTurnover as i32,
+    CalcIndex::CalcindexTurnoverRate as i32,
+    CalcIndex::CalcindexTotalMarketValue as i32,
+    CalcIndex::CalcindexVolumeRatio as i32,
+];
 
 struct CachedCalendar {
     calendar: MarketCalendar,
@@ -851,6 +864,101 @@ impl MarketFeedAdapter for LongbridgeAdapter {
         })
     }
 
+    fn batch_equity_snapshots<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        listings: Vec<ListingKey>,
+    ) -> BoxFuture<'a, Result<Vec<EquitySnapshot>, MarketError>> {
+        Box::pin(async move {
+            if listings.is_empty() {
+                return Ok(Vec::new());
+            }
+            for listing in &listings {
+                validate_us_route(&listing.route, CapabilityId::BatchEquitySnapshots)?;
+            }
+
+            let cancel = ctx.transport.lifecycle().token().child_token();
+            let (epoch, adapter_cancel) = self.current_epoch_and_token();
+            if cancel.is_cancelled() || adapter_cancel.is_cancelled() {
+                return Err(MarketError::Cancelled);
+            }
+
+            let mut ordered_natives: Vec<SmolStr> = Vec::with_capacity(listings.len());
+            let mut native_to_listing: AHashMap<SmolStr, ListingKey> =
+                AHashMap::with_capacity(listings.len());
+            for listing in listings {
+                let native = self.resolve_native_symbol(&listing)?;
+                let key_upper = SmolStr::new(native.to_ascii_uppercase());
+                if native_to_listing
+                    .insert(key_upper.clone(), listing)
+                    .is_none()
+                {
+                    ordered_natives.push(key_upper);
+                }
+            }
+
+            let session = self
+                .ensure_session(ctx, epoch, &adapter_cancel, &cancel)
+                .await?;
+
+            let mut out = Vec::with_capacity(ordered_natives.len());
+            for chunk in ordered_natives.chunks(MAX_BATCH_EQUITY_SYMBOLS) {
+                let symbols: Vec<String> = chunk.iter().map(ToString::to_string).collect();
+                let quote_req = MultiSecurityRequest {
+                    symbol: symbols.clone(),
+                };
+                let calc_req = SecurityCalcQuoteRequest {
+                    symbols,
+                    calc_index: BATCH_CALC_INDEXES.to_vec(),
+                };
+                let quote_bytes = quote_req.encode_to_vec();
+                let calc_bytes = calc_req.encode_to_vec();
+                let (quote_raw, calc_raw) = tokio::try_join!(
+                    session.rpc(
+                        QuoteCommand::QuerySecurityQuote as u8,
+                        &quote_bytes,
+                        &cancel,
+                    ),
+                    session.rpc(
+                        QuoteCommand::QuerySecurityCalcIndex as u8,
+                        &calc_bytes,
+                        &cancel,
+                    ),
+                )?;
+
+                let quote_resp = SecurityQuoteResponse::decode(quote_raw).map_err(|_| {
+                    MarketError::Protocol {
+                        reason: SmolStr::new_static("invalid security quote response"),
+                    }
+                })?;
+                let calc_resp = SecurityCalcQuoteResponse::decode(calc_raw).map_err(|_| {
+                    MarketError::Protocol {
+                        reason: SmolStr::new_static("invalid security calc index response"),
+                    }
+                })?;
+
+                let mut calc_by_sym: AHashMap<SmolStr, &SecurityCalcIndex> =
+                    AHashMap::with_capacity(calc_resp.security_calc_index.len());
+                for item in &calc_resp.security_calc_index {
+                    calc_by_sym.insert(SmolStr::new(item.symbol.to_ascii_uppercase()), item);
+                }
+
+                for quote in &quote_resp.secu_quote {
+                    let sym_upper = SmolStr::new(quote.symbol.to_ascii_uppercase());
+                    let Some(listing) = native_to_listing.get(&sym_upper) else {
+                        continue;
+                    };
+                    let calc = calc_by_sym.get(&sym_upper).copied();
+                    if let Some(snapshot) = parse_equity_snapshot(listing.clone(), quote, calc) {
+                        out.push(snapshot);
+                    }
+                }
+            }
+
+            Ok(out)
+        })
+    }
+
     fn subscribe_ticker<'a>(
         &'a self,
         ctx: &'a VenueContext,
@@ -1177,6 +1285,88 @@ pub(crate) fn parse_push_quote(listing: ListingKey, q: &PushQuote) -> Option<Tic
         quote_volume: parse_non_negative_decimal(&q.turnover),
         mark_price: None,
         index_price: None,
+    })
+}
+
+pub(crate) fn map_trade_status(raw: i32) -> EquityTradeStatus {
+    match TradeStatus::try_from(raw) {
+        Ok(TradeStatus::Normal) => EquityTradeStatus::Normal,
+        Ok(TradeStatus::Halted | TradeStatus::SplitStockHalts | TradeStatus::Fuse) => {
+            EquityTradeStatus::Halted
+        }
+        Ok(TradeStatus::SuspendTrade) => EquityTradeStatus::Suspended,
+        Ok(TradeStatus::Delisted | TradeStatus::Expired) => EquityTradeStatus::Delisted,
+        Ok(
+            TradeStatus::ToBeOpened | TradeStatus::PrepareList | TradeStatus::WarrantPrepareList,
+        ) => EquityTradeStatus::ToBeOpened,
+        Ok(TradeStatus::CodeMoved) | Err(_) => EquityTradeStatus::Other,
+    }
+}
+
+pub(crate) fn parse_extended_hours_quote(raw: &PrePostQuote) -> Option<ExtendedHoursQuote> {
+    let timestamp = UnixMillis::from_secs(raw.timestamp)?;
+    let last = parse_positive_decimal(&raw.last_done)?;
+    Some(ExtendedHoursQuote {
+        timestamp,
+        last,
+        prev_close: parse_positive_decimal(&raw.prev_close),
+        high: parse_positive_decimal(&raw.high),
+        low: parse_positive_decimal(&raw.low),
+        volume: Decimal::from(raw.volume.max(0)),
+        turnover: parse_non_negative_decimal(&raw.turnover),
+    })
+}
+
+pub(crate) fn parse_equity_snapshot(
+    listing: ListingKey,
+    quote: &SecurityQuote,
+    calc: Option<&SecurityCalcIndex>,
+) -> Option<EquitySnapshot> {
+    let timestamp = UnixMillis::from_secs(quote.timestamp)?;
+    let last = parse_non_negative_decimal(&quote.last_done)?;
+    let prev_close = parse_positive_decimal(&quote.prev_close);
+    let open = parse_positive_decimal(&quote.open);
+    let high = parse_positive_decimal(&quote.high);
+    let low = parse_positive_decimal(&quote.low);
+    let volume = Decimal::from(quote.volume.max(0));
+    let turnover = parse_non_negative_decimal(&quote.turnover)
+        .or_else(|| calc.and_then(|c| parse_non_negative_decimal(&c.turnover)));
+    let change_pct = match prev_close {
+        Some(pc) if last > Decimal::ZERO => (last - pc).checked_div(pc),
+        _ => calc
+            .and_then(|c| parse_decimal(&c.change_rate))
+            .and_then(|pct| pct.checked_div(Decimal::from(100))),
+    };
+    let market_cap = calc.and_then(|c| parse_positive_decimal(&c.total_market_value));
+    let volume_ratio = calc.and_then(|c| parse_non_negative_decimal(&c.volume_ratio));
+    let turnover_rate = calc.and_then(|c| parse_non_negative_decimal(&c.turnover_rate));
+    Some(EquitySnapshot {
+        listing,
+        timestamp,
+        last,
+        prev_close,
+        open,
+        high,
+        low,
+        volume,
+        turnover,
+        change_pct,
+        market_cap,
+        volume_ratio,
+        turnover_rate,
+        trade_status: map_trade_status(quote.trade_status),
+        pre_market: quote
+            .pre_market_quote
+            .as_ref()
+            .and_then(parse_extended_hours_quote),
+        post_market: quote
+            .post_market_quote
+            .as_ref()
+            .and_then(parse_extended_hours_quote),
+        overnight: quote
+            .over_night_quote
+            .as_ref()
+            .and_then(parse_extended_hours_quote),
     })
 }
 

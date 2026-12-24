@@ -8,7 +8,7 @@ pub fn build_registry() -> Result<WidgetRegistry, WidgetRegistryError> {
     registry.register_widget::<widget_market_trades::widget::MarketTradesWidget>()?;
     registry.register_widget::<widget_watchlist::widget::WatchlistWidget>()?;
     registry.register_widget::<widget_liquidations::widget::LiquidationsWidget>()?;
-    registry.register_widget::<widget_volume_heatmap::widget::VolumeHeatmapWidget>()?;
+    registry.register_widget::<widget_market_heatmap::widget::MarketHeatmapWidget>()?;
 
     registry.register_widget::<widget_perpetual_metrics::widget::OpenInterestWidget>()?;
     registry.register_widget::<widget_perpetual_metrics::widget::TopTraderAccountRatioWidget>()?;

@@ -111,6 +111,36 @@ pub(crate) struct OkxTickerDto {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct OkxPublicOpenInterestDto {
+    #[serde(rename = "instId")]
+    pub inst_id: SmolStr,
+    #[serde(default, rename = "oiCcy")]
+    pub oi_ccy: SmolStr,
+    #[serde(default, rename = "oiUsd")]
+    pub oi_usd: SmolStr,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct OkxFundingRateDto {
+    #[serde(rename = "instId")]
+    pub inst_id: SmolStr,
+    #[serde(default, rename = "fundingRate")]
+    pub funding_rate: SmolStr,
+    #[serde(default, rename = "fundingTime")]
+    pub funding_time: SmolStr,
+    #[serde(default, rename = "nextFundingTime")]
+    pub next_funding_time: SmolStr,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct OkxMarkPriceDto {
+    #[serde(rename = "instId")]
+    pub inst_id: SmolStr,
+    #[serde(default, rename = "markPx")]
+    pub mark_px: SmolStr,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct OkxLiquidationDto {
     #[serde(rename = "instId")]
     pub inst_id: SmolStr,

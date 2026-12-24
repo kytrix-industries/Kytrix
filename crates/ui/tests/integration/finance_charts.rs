@@ -16,8 +16,9 @@ use ui::{
             mount_clamped_tooltip, push_horizontal_grid, push_vertical_crosshair,
         },
         treemap::{
-            TREEMAP_GUTTER, TreemapItem, TreemapPool, TreemapTone, TreemapView,
-            compute_treemap_layout, compute_treemap_layout_into, fit_treemap_top_k,
+            TREEMAP_GUTTER, TreemapCallbacks, TreemapColor, TreemapFitMode, TreemapGroup,
+            TreemapItem, TreemapPool, TreemapView, compute_treemap_layout,
+            compute_treemap_layout_into, fit_grouped_treemap, fit_treemap_top_k,
         },
     },
     headless::{HeadlessApp, HeadlessBackend},
@@ -70,18 +71,45 @@ fn nice_scale_plot_rect_treemap_layout_and_top_k_fit() {
             id: format!("id-{i}").into(),
             title: format!("SYM{i}").into(),
             subtitle: if i == 0 { "".into() } else { "+1.5%".into() },
+            detail: if i == 1 { "$1.2B".into() } else { "".into() },
             weight: 100.0 / (i as f64 + 1.0),
-            tone: match i % 3 {
-                0 => TreemapTone::Up,
-                1 => TreemapTone::Down,
-                _ => TreemapTone::Flat,
+            color: match i % 3 {
+                0 => TreemapColor::up(1.0),
+                1 => TreemapColor::down(1.0),
+                _ => TreemapColor::Neutral,
             },
+            highlighted: i == 1,
+            dimmed: false,
         })
         .collect();
     let mut scratch = Vec::new();
     let mut fitted = Vec::new();
     fit_treemap_top_k(&items, bounds, TREEMAP_GUTTER, 8, &mut scratch, &mut fitted);
     assert!(fitted.len() <= 8);
+
+    let groups = vec![
+        TreemapGroup {
+            id: "g0".into(),
+            title: "Group 0".into(),
+            meta: "+1.2%".into(),
+            color: TreemapColor::up(0.6),
+            weight: 200.0,
+            items_range: 0..6,
+        },
+        TreemapGroup {
+            id: "g1".into(),
+            title: "Group 1".into(),
+            meta: "-0.5%".into(),
+            color: TreemapColor::down(0.4),
+            weight: 100.0,
+            items_range: 6..12,
+        },
+    ];
+    let mut fg = Vec::new();
+    let mut ft = Vec::new();
+    fit_grouped_treemap(&items, &groups, bounds, 12, &mut fg, &mut ft);
+    assert_eq!(fg.len(), 2);
+    assert_eq!(ft.len(), 12);
 }
 
 #[test]
@@ -104,12 +132,15 @@ fn data_grid_50k_arc_gauge_depth_row_numeric_text_and_treemap_pool() {
             } else {
                 "-1.4%".into()
             },
+            detail: if i == 0 { "$5.0B".into() } else { "".into() },
             weight: 100.0 / (i as f64 + 1.0),
-            tone: if i % 2 == 0 {
-                TreemapTone::Up
+            color: if i % 2 == 0 {
+                TreemapColor::up(0.8)
             } else {
-                TreemapTone::Down
+                TreemapColor::down(0.6)
             },
+            highlighted: false,
+            dimmed: false,
         })
         .collect();
     let (grid, mut gauge, depth_bid, mut pool) = {
@@ -175,7 +206,14 @@ fn data_grid_50k_arc_gauge_depth_row_numeric_text_and_treemap_pool() {
                 .hovered(Some(0))
                 .mount(&mut ctx, root, Some(Rc::new(RefCell::new(|_| {}))));
 
-        let mut pool = TreemapPool::mount(&mut ctx, root, Some(Rc::new(RefCell::new(|_| {}))));
+        let mut pool = TreemapPool::mount(
+            &mut ctx,
+            root,
+            TreemapCallbacks {
+                on_hover: Some(Rc::new(RefCell::new(|_| {}))),
+                ..Default::default()
+            },
+        );
         let _ = pool.sync(
             &mut ctx,
             &tm_items,
@@ -183,14 +221,17 @@ fn data_grid_50k_arc_gauge_depth_row_numeric_text_and_treemap_pool() {
             6,
             Some(0),
         );
-        let _ = pool.sync(
+        let _ = pool.sync_with_mode(
             &mut ctx,
             &tm_items[..3],
+            &[],
             LogicalSize::new(px(280.0), px(120.0)),
             3,
+            TreemapFitMode::KeepAllHideOverflowLabels,
             None,
         );
         pool.set_hovered(ctx.window, &theme, &tm_items, Some(1));
+        pool.sync_visual_states(ctx.window, &theme, &tm_items, Some(1));
         assert!(!pool.fitted().is_empty());
 
         let tp_col = ctx.theme.palette.text_primary;

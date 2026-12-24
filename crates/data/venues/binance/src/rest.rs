@@ -1,5 +1,8 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use ahash::AHashMap;
 use data_core::{
-    decimal::{Decimal, parse_positive_decimal},
+    decimal::{Decimal, parse_non_negative_decimal, parse_positive_decimal},
     time::UnixMillis,
 };
 use market_model::{
@@ -7,7 +10,7 @@ use market_model::{
     instrument::{Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind},
     market::{
         Adjustment, Candle, CandleQuery, LongShortRatioPoint, MarketTrade, OpenInterestPoint,
-        OrderBookSnapshot, StatsQuery, TakerVolumePoint, Ticker, TradeSide,
+        OrderBookSnapshot, PerpMarketSnapshot, StatsQuery, TakerVolumePoint, Ticker, TradeSide,
     },
     venue::{
         BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, ScopeDescriptor, VenueId,
@@ -22,18 +25,22 @@ use url::Url;
 
 use crate::{
     dto::{
-        DepthSnapshotDto, ExchangeFilterDto, ExchangeInfoResponse, ExchangeSymbolDto, KlineRowDto,
-        OneOrMany, OpenInterestDto, RatioDto, RestTickerDto, RestTradeDto, TakerVolumeDto,
+        CurrentOpenInterestDto, DepthSnapshotDto, ExchangeFilterDto, ExchangeInfoResponse,
+        ExchangeSymbolDto, FundingInfoDto, KlineRowDto, OneOrMany, OpenInterestDto,
+        PremiumIndexDto, RatioDto, RestTickerDto, RestTradeDto, TakerVolumeDto,
     },
     endpoints::{
-        BinanceEndpoints, BinanceScope, CatalogIndex, binance_interval, depth_request_limit,
-        resolve_http_origin, resolve_listing, url_with_path,
+        BinanceEndpoints, BinanceScope, CatalogIndex, binance_interval, clone_url_with_path,
+        depth_request_limit, resolve_http_origin, resolve_listing, to_ascii_upper, url_with_path,
     },
     http::{
-        get_json, now_millis, parse_levels, parse_opt_non_negative, parse_req_non_negative,
-        parse_req_positive, sort_levels,
+        get_json, now_millis, parse_levels, parse_opt_decimal_or_empty, parse_opt_non_negative,
+        parse_opt_non_negative_or_empty, parse_req_non_negative, parse_req_positive, sort_levels,
     },
 };
+
+pub(crate) const PERP_OI_TOP_LIMIT: usize = 50;
+pub(crate) const DEFAULT_FUNDING_INTERVAL_HOURS: u8 = 8;
 
 pub(crate) async fn load_catalog(
     endpoints: Option<&BinanceEndpoints>,
@@ -132,11 +139,16 @@ fn append_exchange_listings(
             }
         };
         let key = instrument.listing_key(route.clone());
-        index.insert(key.clone(), sym.symbol.as_str());
+        let status = map_listing_status(sym.status.as_str());
+        index.insert(
+            key.clone(),
+            sym.symbol.as_str(),
+            status == ListingStatus::Trading,
+        );
         out.push(ListingInfo {
             key,
             instrument,
-            status: map_listing_status(sym.status.as_str()),
+            status,
             description: None,
             native_symbol: sym.symbol,
             price_tick,
@@ -401,6 +413,161 @@ pub(crate) fn parse_ticker(listing: ListingKey, dto: RestTickerDto) -> Result<Ti
         mark_price: None,
         index_price: None,
     })
+}
+
+struct PerpSnapshotEntry {
+    native_symbol: SmolStr,
+    snapshot: PerpMarketSnapshot,
+}
+
+pub(crate) fn build_perp_snapshot(
+    listing: ListingKey,
+    ticker_dto: RestTickerDto,
+    premium: Option<&PremiumIndexDto>,
+    funding_interval_hours: Option<u8>,
+) -> Result<PerpMarketSnapshot, MarketError> {
+    let ticker = parse_ticker(listing, ticker_dto)?;
+    let (mark_price, index_price, funding_rate, next_funding_time) = match premium {
+        Some(dto) => (
+            parse_opt_non_negative_or_empty(dto.mark_price.as_deref(), "markPrice")?,
+            parse_opt_non_negative_or_empty(dto.index_price.as_deref(), "indexPrice")?,
+            parse_opt_decimal_or_empty(dto.last_funding_rate.as_deref(), "lastFundingRate")?,
+            dto.next_funding_time.filter(|ts| ts.as_i64() > 0),
+        ),
+        None => (None, None, None, None),
+    };
+    Ok(PerpMarketSnapshot {
+        listing: ticker.listing,
+        timestamp: ticker.timestamp,
+        open: ticker.open,
+        high: ticker.high,
+        low: ticker.low,
+        last: ticker.last,
+        volume: ticker.volume,
+        quote_volume: ticker.quote_volume,
+        mark_price,
+        index_price,
+        funding_rate,
+        funding_interval_hours: Some(
+            funding_interval_hours.unwrap_or(DEFAULT_FUNDING_INTERVAL_HOURS),
+        ),
+        next_funding_time,
+        open_interest: None,
+        open_interest_notional: None,
+    })
+}
+
+async fn run_oi_worker(
+    ctx: &VenueContext,
+    oi_base_url: &Url,
+    cancel: &CancellationToken,
+    entries: &[PerpSnapshotEntry],
+    oi_limit: usize,
+    cursor: &AtomicUsize,
+) -> Vec<(usize, Decimal)> {
+    let mut results = Vec::new();
+    loop {
+        let idx = cursor.fetch_add(1, Ordering::Relaxed);
+        if idx >= oi_limit {
+            break;
+        }
+        let mut url = oi_base_url.clone();
+        url.query_pairs_mut()
+            .append_pair("symbol", entries[idx].native_symbol.as_str());
+        if let Ok(dto) = get_json::<CurrentOpenInterestDto>(ctx, url, cancel).await
+            && let Some(oi) = parse_non_negative_decimal(dto.open_interest.as_str())
+        {
+            results.push((idx, oi));
+        }
+    }
+    results
+}
+
+pub(crate) async fn fetch_all_perp_snapshots(
+    endpoints: Option<&BinanceEndpoints>,
+    ctx: &VenueContext,
+    route: VenueRoute,
+    catalog: &RwLock<CatalogIndex>,
+) -> Result<Vec<PerpMarketSnapshot>, MarketError> {
+    BinanceScope::require_perp(&route, CapabilityId::PerpSnapshots)?;
+    let origin = resolve_http_origin(endpoints, ctx, BinanceScope::UsdMPerp);
+    let ticker_url = url_with_path(origin.as_str(), "/fapi/v1/ticker/24hr")?;
+    let premium_url = clone_url_with_path(&ticker_url, "/fapi/v1/premiumIndex");
+    let funding_info_url = clone_url_with_path(&ticker_url, "/fapi/v1/fundingInfo");
+    let oi_base_url = clone_url_with_path(&ticker_url, "/fapi/v1/openInterest");
+
+    let cancel = ctx.transport.lifecycle().token();
+    let funding_info_fut = async {
+        Ok::<Vec<FundingInfoDto>, MarketError>(
+            get_json::<Vec<FundingInfoDto>>(ctx, funding_info_url, &cancel)
+                .await
+                .unwrap_or_default(),
+        )
+    };
+    let (ticker_dtos, premium_dtos, funding_info_dtos) = tokio::try_join!(
+        get_json::<Vec<RestTickerDto>>(ctx, ticker_url, &cancel),
+        get_json::<Vec<PremiumIndexDto>>(ctx, premium_url, &cancel),
+        funding_info_fut,
+    )?;
+
+    let mut premium_by_symbol = AHashMap::with_capacity(premium_dtos.len());
+    for dto in premium_dtos {
+        premium_by_symbol.insert(to_ascii_upper(dto.symbol.as_str()), dto);
+    }
+
+    let mut funding_intervals = AHashMap::with_capacity(funding_info_dtos.len());
+    for dto in funding_info_dtos {
+        if let Some(hours) = dto.funding_interval_hours.filter(|&h| h > 0) {
+            funding_intervals.insert(to_ascii_upper(dto.symbol.as_str()), hours);
+        }
+    }
+
+    let mut entries = Vec::with_capacity(ticker_dtos.len());
+    {
+        let index = catalog.read();
+        for dto in ticker_dtos {
+            let Some(listing) = index.resolve_active_native(&route, dto.symbol.as_str()) else {
+                continue;
+            };
+            let native_symbol = to_ascii_upper(dto.symbol.as_str());
+            let premium = premium_by_symbol.get(&native_symbol);
+            let interval = funding_intervals.get(&native_symbol).copied();
+            let snapshot = build_perp_snapshot(listing, dto, premium, interval)?;
+            entries.push(PerpSnapshotEntry {
+                native_symbol,
+                snapshot,
+            });
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        let qa = a.snapshot.quote_volume.unwrap_or(Decimal::ZERO);
+        let qb = b.snapshot.quote_volume.unwrap_or(Decimal::ZERO);
+        qb.cmp(&qa)
+            .then_with(|| a.native_symbol.cmp(&b.native_symbol))
+    });
+
+    let oi_limit = entries.len().min(PERP_OI_TOP_LIMIT);
+    let cursor = AtomicUsize::new(0);
+    let worker = || run_oi_worker(ctx, &oi_base_url, &cancel, &entries, oi_limit, &cursor);
+    let (r0, r1, r2, r3, r4, r5, r6, r7) = tokio::join!(
+        worker(),
+        worker(),
+        worker(),
+        worker(),
+        worker(),
+        worker(),
+        worker(),
+        worker(),
+    );
+    for (idx, oi) in [r0, r1, r2, r3, r4, r5, r6, r7].into_iter().flatten() {
+        let snapshot = &mut entries[idx].snapshot;
+        snapshot.open_interest = Some(oi);
+        snapshot.open_interest_notional =
+            oi.checked_mul(snapshot.mark_price.unwrap_or(snapshot.last));
+    }
+
+    Ok(entries.into_iter().map(|entry| entry.snapshot).collect())
 }
 
 fn build_stats_url(

@@ -4,7 +4,7 @@ use ahash::AHashMap;
 use config::schema::OkxRegion;
 use market_model::{
     error::MarketError,
-    instrument::{ListingInfo, ListingKey},
+    instrument::{Instrument, ListingInfo, ListingKey},
     market::{Adjustment, StatisticsTimeFrame, TimeFrame},
     venue::{
         CapabilityId, CapabilitySet, OKX_SPOT, OKX_SWAP, VenueId, VenueRoute, venue_descriptor,
@@ -176,7 +176,7 @@ pub(crate) fn require_swap_scope(
 #[derive(Default)]
 pub(crate) struct CatalogIndex {
     listing_to_native: AHashMap<ListingKey, SmolStr>,
-    native_to_listing: AHashMap<(VenueRoute, SmolStr), ListingKey>,
+    native_to_listing: AHashMap<(VenueRoute, SmolStr), (ListingKey, bool)>,
 }
 
 impl CatalogIndex {
@@ -184,10 +184,15 @@ impl CatalogIndex {
         let mut listing_to_native = AHashMap::with_capacity(listings.len());
         let mut native_to_listing = AHashMap::with_capacity(listings.len());
         for item in listings {
+            let is_linear_stable_perp = matches!(
+                &item.instrument,
+                Instrument::Perpetual { quote, .. }
+                    if matches!(quote.as_str(), "USDT" | "USDC")
+            );
             listing_to_native.insert(item.key.clone(), item.native_symbol.clone());
             native_to_listing.insert(
                 (item.key.route.clone(), item.native_symbol.clone()),
-                item.key.clone(),
+                (item.key.clone(), is_linear_stable_perp),
             );
         }
         Self {
@@ -203,7 +208,18 @@ impl CatalogIndex {
     pub(crate) fn resolve_listing(&self, route: &VenueRoute, inst_id: &str) -> Option<ListingKey> {
         self.native_to_listing
             .get(&(route.clone(), SmolStr::new(inst_id)))
-            .cloned()
+            .map(|(listing, _)| listing.clone())
+    }
+
+    pub(crate) fn resolve_linear_perp_listing(
+        &self,
+        route: &VenueRoute,
+        inst_id: &str,
+    ) -> Option<ListingKey> {
+        self.native_to_listing
+            .get(&(route.clone(), SmolStr::new(inst_id)))
+            .filter(|(_, is_linear)| *is_linear)
+            .map(|(listing, _)| listing.clone())
     }
 }
 

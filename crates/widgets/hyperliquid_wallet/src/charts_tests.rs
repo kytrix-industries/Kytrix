@@ -15,7 +15,10 @@ use market_model::{
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    chart::ChartLayer, finance::plot_frame::PlotRect, reactive::ReactiveRuntime, theme::Theme,
+    chart::ChartLayer,
+    finance::{plot_frame::PlotRect, treemap::TreemapColor},
+    reactive::ReactiveRuntime,
+    theme::Theme,
 };
 use widget::services::LanguageState;
 
@@ -352,6 +355,9 @@ fn daily_coin_timeline_and_treemap_charts_build_and_mask() {
     assert_eq!(tree.len(), 2);
     assert_eq!(tree[0].title, "BTC/USDC:USDC");
     assert_eq!(tree[0].subtitle, "+40.00%");
+    assert_eq!(tree[0].color, TreemapColor::up(1.0));
+    assert!(tree[0].detail.is_empty() && !tree[0].highlighted && !tree[0].dimmed);
+    assert_eq!(tree[1].color, TreemapColor::Neutral);
 }
 
 #[test]

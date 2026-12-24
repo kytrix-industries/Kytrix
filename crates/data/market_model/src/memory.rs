@@ -3,7 +3,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use data_core::{
     address::EvmAddress,
     download::BoxFuture,
@@ -11,6 +11,7 @@ use data_core::{
     time::UnixMillis,
 };
 use parking_lot::RwLock;
+use smol_str::SmolStr;
 use tokio::sync::watch;
 
 use crate::{
@@ -23,9 +24,9 @@ use crate::{
     },
     instrument::{CatalogSnapshot, ListingInfo, ListingKey},
     market::{
-        Adjustment, Candle, CandleQuery, ForceOrder, LongShortRatioPoint, MarketTrade,
-        OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, StatsQuery, TakerVolumePoint,
-        Ticker, TimeFrame,
+        Adjustment, Candle, CandleQuery, EquitySnapshot, ForceOrder, LongShortRatioPoint,
+        MarketTrade, OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, PerpMarketSnapshot,
+        StatsQuery, TakerVolumePoint, Ticker, TimeFrame,
     },
     ports::{CatalogReader, HyperliquidWalletSource, MarketDataSource, VenueDirectory},
     prediction::{
@@ -78,6 +79,8 @@ pub struct InMemoryMarketState {
     pub trades: AHashMap<ListingKey, Result<Vec<MarketTrade>, MarketError>>,
     pub tickers: AHashMap<ListingKey, Result<Ticker, MarketError>>,
     pub all_tickers: AHashMap<VenueRoute, Result<Vec<Ticker>, MarketError>>,
+    pub all_perp_snapshots: AHashMap<VenueRoute, Result<Vec<PerpMarketSnapshot>, MarketError>>,
+    pub equity_snapshots: AHashMap<VenueRoute, Result<Vec<EquitySnapshot>, MarketError>>,
     pub open_interest: AHashMap<ListingKey, Result<Vec<OpenInterestPoint>, MarketError>>,
     pub top_trader_account_ratio:
         AHashMap<ListingKey, Result<Vec<LongShortRatioPoint>, MarketError>>,
@@ -156,6 +159,8 @@ impl Default for InMemoryMarketState {
             trades: AHashMap::new(),
             tickers: AHashMap::new(),
             all_tickers: AHashMap::new(),
+            all_perp_snapshots: AHashMap::new(),
+            equity_snapshots: AHashMap::new(),
             open_interest: AHashMap::new(),
             top_trader_account_ratio: AHashMap::new(),
             top_trader_position_ratio: AHashMap::new(),
@@ -545,6 +550,53 @@ impl MarketDataSource for InMemoryMarketHub {
             .cloned()
             .unwrap_or_else(|| Ok(Vec::new()));
         Box::pin(async move { res })
+    }
+
+    fn all_perp_snapshots(
+        &self,
+        route: VenueRoute,
+    ) -> BoxFuture<'_, Result<Vec<PerpMarketSnapshot>, MarketError>> {
+        let res = self
+            .state
+            .read()
+            .all_perp_snapshots
+            .get(&route)
+            .cloned()
+            .unwrap_or_else(|| Ok(Vec::new()));
+        Box::pin(async move { res })
+    }
+
+    fn batch_equity_snapshots(
+        &self,
+        listings: Vec<ListingKey>,
+    ) -> BoxFuture<'_, Result<Vec<EquitySnapshot>, MarketError>> {
+        let Some(first) = listings.first() else {
+            return Box::pin(async { Ok(Vec::new()) });
+        };
+        let route = first.route.clone();
+        if listings.iter().skip(1).any(|key| key.route != route) {
+            return Box::pin(async {
+                Err(MarketError::InvalidRequest {
+                    reason: SmolStr::new_static(
+                        "batch equity snapshots require listings from a single route",
+                    ),
+                })
+            });
+        }
+        let stored = self.state.read().equity_snapshots.get(&route).cloned();
+        Box::pin(async move {
+            match stored {
+                Some(Ok(items)) => {
+                    let wanted: AHashSet<ListingKey> = listings.into_iter().collect();
+                    Ok(items
+                        .into_iter()
+                        .filter(|item| wanted.contains(&item.listing))
+                        .collect())
+                }
+                Some(Err(err)) => Err(err),
+                None => Ok(Vec::new()),
+            }
+        })
     }
 
     fn subscribe_ticker(

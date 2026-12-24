@@ -1,5 +1,5 @@
 [package]
-name = "widget_volume_heatmap"
+name = "widget_market_heatmap"
 version.workspace = true
 publish.workspace = true
 edition.workspace = true
@@ -10,6 +10,8 @@ ahash.workspace = true
 data_core.workspace = true
 futures.workspace = true
 i18n.workspace = true
+jiff.workspace = true
+kytrix_model.workspace = true
 market_model.workspace = true
 rust_decimal = { workspace = true }
 serde.workspace = true
@@ -31,7 +33,7 @@ time.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [[bench]]
-name = "volume_heatmap_benchmarks"
+name = "market_heatmap_benchmarks"
 harness = false
 
 [[bench]]

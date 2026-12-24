@@ -6284,6 +6284,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "widget_market_heatmap"
+version = "0.0.3"
+dependencies = [
+ "accesskit",
+ "ahash",
+ "criterion",
+ "data_core",
+ "futures",
+ "i18n",
+ "i18n_locales",
+ "jiff 0.2.42",
+ "kytrix_model",
+ "market_model",
+ "parking_lot 0.13.0",
+ "proptest",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "smol_str",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-util",
+ "ui",
+ "widget",
+]
+
+[[package]]
 name = "widget_market_indices"
 version = "0.0.3"
 dependencies = [
@@ -6460,42 +6489,15 @@ dependencies = [
  "widget_fear_and_greed",
  "widget_hyperliquid_wallet",
  "widget_liquidations",
+ "widget_market_heatmap",
  "widget_market_indices",
  "widget_market_trades",
  "widget_news",
  "widget_order_book",
  "widget_perpetual_metrics",
  "widget_prediction_market",
- "widget_volume_heatmap",
  "widget_watchlist",
  "widget_x_feed",
-]
-
-[[package]]
-name = "widget_volume_heatmap"
-version = "0.0.3"
-dependencies = [
- "accesskit",
- "ahash",
- "criterion",
- "data_core",
- "futures",
- "i18n",
- "i18n_locales",
- "market_model",
- "parking_lot 0.13.0",
- "proptest",
- "rust_decimal",
- "serde",
- "serde_json",
- "smallvec",
- "smol_str",
- "thiserror",
- "time",
- "tokio",
- "tokio-util",
- "ui",
- "widget",
 ]
 
 [[package]]

@@ -13,7 +13,7 @@ use ui::{
     color::Color,
     finance::{
         plot_frame::{PlotRect, compute_nice_scale, push_horizontal_grid, push_vertical_crosshair},
-        treemap::{TreemapLayoutRect, TreemapTone, compute_treemap_layout_into},
+        treemap::{TreemapColor, TreemapLayoutRect, compute_treemap_layout_into},
     },
     math::{LogicalPoint, LogicalRect, px},
     theme::{MarketColorScheme, Theme, blend_over},
@@ -32,7 +32,7 @@ pub const TREEMAP_MIN_WEIGHT: f64 = 0.15;
 pub struct HeatmapTileGeom {
     pub id: UniverseId,
     pub rect: LogicalRect,
-    pub tone: TreemapTone,
+    pub color: TreemapColor,
     pub norm_move: f64,
 }
 
@@ -90,11 +90,11 @@ pub fn heatmap_tile_colors(
     (bg, fg)
 }
 
-pub fn treemap_tone(direction: MarketIndexDirection) -> TreemapTone {
+pub fn treemap_color(direction: MarketIndexDirection) -> TreemapColor {
     match direction {
-        MarketIndexDirection::Up => TreemapTone::Up,
-        MarketIndexDirection::Down => TreemapTone::Down,
-        MarketIndexDirection::Flat => TreemapTone::Flat,
+        MarketIndexDirection::Up => TreemapColor::up(1.0),
+        MarketIndexDirection::Down => TreemapColor::down(1.0),
+        MarketIndexDirection::Flat => TreemapColor::Neutral,
     }
 }
 
@@ -318,7 +318,7 @@ pub fn compute_heatmap_layout_into(
             scratch.heatmap_tiles.push(HeatmapTileGeom {
                 id,
                 rect: LogicalRect::new(px(x), px(y), px(cell_w), px(cell_h)),
-                tone: treemap_tone(dir),
+                color: treemap_color(dir),
                 norm_move: norm,
             });
         }
@@ -349,7 +349,7 @@ pub fn compute_heatmap_layout_into(
         scratch.heatmap_tiles.push(HeatmapTileGeom {
             id,
             rect: lr.rect,
-            tone: treemap_tone(dir),
+            color: treemap_color(dir),
             norm_move: norm,
         });
     }

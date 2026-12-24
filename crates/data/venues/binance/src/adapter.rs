@@ -9,8 +9,8 @@ use market_model::{
     instrument::ListingKey,
     market::{
         Adjustment, Candle, CandleQuery, ForceOrder, LongShortRatioPoint, MarketTrade,
-        OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, StatsQuery, TakerVolumePoint,
-        Ticker, TimeFrame,
+        OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, PerpMarketSnapshot, StatsQuery,
+        TakerVolumePoint, Ticker, TimeFrame,
     },
     venue::{CapabilityId, VenueId, VenueRoute},
 };
@@ -259,6 +259,19 @@ impl MarketFeedAdapter for BinanceAdapter {
         route: VenueRoute,
     ) -> BoxFuture<'a, Result<Vec<Ticker>, MarketError>> {
         Box::pin(rest::fetch_all_tickers(
+            self.endpoints.as_ref(),
+            ctx,
+            route,
+            &self.catalog,
+        ))
+    }
+
+    fn all_perp_snapshots<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        route: VenueRoute,
+    ) -> BoxFuture<'a, Result<Vec<PerpMarketSnapshot>, MarketError>> {
+        Box::pin(rest::fetch_all_perp_snapshots(
             self.endpoints.as_ref(),
             ctx,
             route,

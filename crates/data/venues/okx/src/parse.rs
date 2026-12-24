@@ -1,5 +1,5 @@
 use data_core::{
-    decimal::{Decimal, parse_non_negative_decimal, parse_positive_decimal},
+    decimal::{Decimal, parse_decimal, parse_non_negative_decimal, parse_positive_decimal},
     time::UnixMillis,
 };
 use market_model::{
@@ -7,7 +7,8 @@ use market_model::{
     instrument::{Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind},
     market::{
         Candle, ForceOrder, LongShortRatioPoint, MarketTrade, OpenInterestPoint, OrderBookLevel,
-        OrderBookSnapshot, OrderBookUpdate, PositionSide, TakerVolumePoint, Ticker, TradeSide,
+        OrderBookSnapshot, OrderBookUpdate, PerpMarketSnapshot, PositionSide, TakerVolumePoint,
+        Ticker, TradeSide,
     },
     venue::VenueRoute,
 };
@@ -15,19 +16,21 @@ use smol_str::SmolStr;
 
 use crate::{
     dto::{
-        OkxBookLevelRow, OkxCandleRow, OkxInstrumentDto, OkxLiquidationDto, OkxOpenInterestRow,
-        OkxRatioRow, OkxRestBookDto, OkxTakerVolumeRow, OkxTickerDto, OkxTradeDto, OkxWsBookDto,
+        OkxBookLevelRow, OkxCandleRow, OkxFundingRateDto, OkxInstrumentDto, OkxLiquidationDto,
+        OkxMarkPriceDto, OkxOpenInterestRow, OkxPublicOpenInterestDto, OkxRatioRow, OkxRestBookDto,
+        OkxTakerVolumeRow, OkxTickerDto, OkxTradeDto, OkxWsBookDto,
     },
     endpoints::{OkxScope, scope_capabilities},
 };
 
+pub(crate) fn parse_opt_unix_millis(raw: &str) -> Option<UnixMillis> {
+    raw.trim().parse::<i64>().ok().and_then(UnixMillis::new)
+}
+
 pub(crate) fn parse_unix_millis(raw: &str) -> Result<UnixMillis, MarketError> {
-    let Some(ts) = raw.trim().parse::<i64>().ok().and_then(UnixMillis::new) else {
-        return Err(MarketError::Protocol {
-            reason: SmolStr::new_static("invalid okx timestamp"),
-        });
-    };
-    Ok(ts)
+    parse_opt_unix_millis(raw).ok_or(MarketError::Protocol {
+        reason: SmolStr::new_static("invalid okx timestamp"),
+    })
 }
 
 pub(crate) fn parse_pos_dec(raw: &str) -> Result<Decimal, MarketError> {
@@ -239,39 +242,131 @@ pub(crate) fn parse_trade(dto: &OkxTradeDto) -> Result<MarketTrade, MarketError>
     })
 }
 
-pub(crate) fn parse_ticker(
-    scope: OkxScope,
-    listing: ListingKey,
-    dto: OkxTickerDto,
-) -> Result<Ticker, MarketError> {
+struct ParsedTickerFields {
+    timestamp: UnixMillis,
+    open: Decimal,
+    high: Option<Decimal>,
+    low: Option<Decimal>,
+    last: Decimal,
+    vol_24h: Decimal,
+    vol_ccy_24h: Decimal,
+}
+
+fn parse_ticker_fields(dto: &OkxTickerDto) -> Result<ParsedTickerFields, MarketError> {
     if dto.inst_id.is_empty() {
         return Err(MarketError::Protocol {
             reason: SmolStr::new_static("missing okx ticker instId"),
         });
     }
-    let timestamp = parse_unix_millis(&dto.ts)?;
-    let open = parse_pos_dec(&dto.open_24h)?;
-    let high = parse_opt_pos_dec(&dto.high_24h)?;
-    let low = parse_opt_pos_dec(&dto.low_24h)?;
-    let last = parse_pos_dec(&dto.last)?;
-    let vol_24h = parse_non_neg_dec(&dto.vol_24h)?;
-    let vol_ccy_24h = parse_non_neg_dec(&dto.vol_ccy_24h)?;
+    Ok(ParsedTickerFields {
+        timestamp: parse_unix_millis(&dto.ts)?,
+        open: parse_pos_dec(&dto.open_24h)?,
+        high: parse_opt_pos_dec(&dto.high_24h)?,
+        low: parse_opt_pos_dec(&dto.low_24h)?,
+        last: parse_pos_dec(&dto.last)?,
+        vol_24h: parse_non_neg_dec(&dto.vol_24h)?,
+        vol_ccy_24h: parse_non_neg_dec(&dto.vol_ccy_24h)?,
+    })
+}
+
+pub(crate) fn parse_ticker(
+    scope: OkxScope,
+    listing: ListingKey,
+    dto: OkxTickerDto,
+) -> Result<Ticker, MarketError> {
+    let fields = parse_ticker_fields(&dto)?;
     let quote_volume = match scope {
-        OkxScope::Spot => Some(vol_ccy_24h),
-        OkxScope::Swap => last.checked_mul(vol_ccy_24h),
+        OkxScope::Spot => Some(fields.vol_ccy_24h),
+        OkxScope::Swap => fields.last.checked_mul(fields.vol_ccy_24h),
     };
     Ok(Ticker {
         listing,
-        timestamp,
+        timestamp: fields.timestamp,
         monotonic_id: None,
-        open,
-        high,
-        low,
-        last,
-        volume: vol_24h,
+        open: fields.open,
+        high: fields.high,
+        low: fields.low,
+        last: fields.last,
+        volume: fields.vol_24h,
         quote_volume,
         mark_price: None,
         index_price: None,
+    })
+}
+
+pub(crate) struct ParsedOpenInterest {
+    pub quantity: Option<Decimal>,
+    pub notional: Option<Decimal>,
+}
+
+pub(crate) struct ParsedFundingRate {
+    pub rate: Option<Decimal>,
+    pub interval_hours: u8,
+    pub next_funding_time: Option<UnixMillis>,
+}
+
+pub(crate) fn parse_public_open_interest(dto: &OkxPublicOpenInterestDto) -> ParsedOpenInterest {
+    ParsedOpenInterest {
+        quantity: parse_non_negative_decimal(&dto.oi_ccy),
+        notional: parse_non_negative_decimal(&dto.oi_usd),
+    }
+}
+
+pub(crate) fn compute_funding_interval_hours(
+    funding_time: Option<UnixMillis>,
+    next_funding_time: Option<UnixMillis>,
+) -> u8 {
+    const MILLIS_PER_HOUR: i64 = 3_600_000;
+    if let (Some(current), Some(next)) = (funding_time, next_funding_time) {
+        let hours = (next.as_i64() - current.as_i64()) / MILLIS_PER_HOUR;
+        if (1..=24).contains(&hours) {
+            return hours as u8;
+        }
+    }
+    8
+}
+
+pub(crate) fn parse_funding_rate(dto: &OkxFundingRateDto) -> ParsedFundingRate {
+    let funding_time = parse_opt_unix_millis(&dto.funding_time);
+    let next_funding_time = parse_opt_unix_millis(&dto.next_funding_time);
+    ParsedFundingRate {
+        rate: parse_decimal(&dto.funding_rate),
+        interval_hours: compute_funding_interval_hours(funding_time, next_funding_time),
+        next_funding_time: funding_time.or(next_funding_time),
+    }
+}
+
+pub(crate) fn parse_mark_price(dto: &OkxMarkPriceDto) -> Option<Decimal> {
+    parse_positive_decimal(&dto.mark_px)
+}
+
+pub(crate) fn parse_perp_snapshot(
+    listing: ListingKey,
+    dto: &OkxTickerDto,
+    open_interest: Option<&ParsedOpenInterest>,
+    funding: Option<&ParsedFundingRate>,
+    mark_price: Option<Decimal>,
+) -> Result<PerpMarketSnapshot, MarketError> {
+    let fields = parse_ticker_fields(dto)?;
+    let quote_volume = mark_price
+        .unwrap_or(fields.last)
+        .checked_mul(fields.vol_ccy_24h);
+    Ok(PerpMarketSnapshot {
+        listing,
+        timestamp: fields.timestamp,
+        open: fields.open,
+        high: fields.high,
+        low: fields.low,
+        last: fields.last,
+        volume: fields.vol_24h,
+        quote_volume,
+        mark_price,
+        index_price: None,
+        funding_rate: funding.and_then(|f| f.rate),
+        funding_interval_hours: Some(funding.map_or(8, |f| f.interval_hours)),
+        next_funding_time: funding.and_then(|f| f.next_funding_time),
+        open_interest: open_interest.and_then(|oi| oi.quantity),
+        open_interest_notional: open_interest.and_then(|oi| oi.notional),
     })
 }
 
@@ -289,13 +384,7 @@ pub(crate) fn parse_liquidation(listing: &ListingKey, dto: &OkxLiquidationDto) -
         let Some(quantity) = parse_positive_decimal(&detail.sz) else {
             continue;
         };
-        let Some(timestamp) = detail
-            .ts
-            .trim()
-            .parse::<i64>()
-            .ok()
-            .and_then(UnixMillis::new)
-        else {
+        let Some(timestamp) = parse_opt_unix_millis(&detail.ts) else {
             continue;
         };
         out.push(ForceOrder {

@@ -68,13 +68,14 @@ use yawc::frame::{Frame, OpCode};
 use crate::{
     adapter::HyperliquidAdapter,
     catalog::{
-        CatalogIndex, derive_outcome_category, normalize_perp_coin, parse_compact_utc,
-        parse_kv_description, resolve_outcome_title, resolve_side_label, substitute_template,
+        CatalogIndex, derive_outcome_category, next_utc_hour_boundary, normalize_perp_coin,
+        parse_compact_utc, parse_kv_description, resolve_outcome_title, resolve_side_label,
+        substitute_template,
     },
     client::{map_transport_error, register_ws_sub},
     config::{
-        DEFAULT_HTTP_URL, DEFAULT_WS_URL, HL_OUTCOME_CAPS, HL_PERP_CAPS,
-        HYPERLIQUID_MAX_FILLS_WINDOW_MS, HYPERLIQUID_MAX_ORDER_BOOK_DEPTH,
+        DEFAULT_HTTP_URL, DEFAULT_WS_URL, HL_OUTCOME_CAPS, HL_PERP_CAPS, HL_PERP_DEX_CAPS,
+        HL_SPOT_CAPS, HYPERLIQUID_MAX_FILLS_WINDOW_MS, HYPERLIQUID_MAX_ORDER_BOOK_DEPTH,
         HYPERLIQUID_OUTCOME_CORE, HyperliquidEndpoints, RateLimitConfig,
         is_valid_outcome_venue_name, is_valid_perp_dex_name, parse_route, timeframe_step_ms,
         timeframe_to_hl,
@@ -463,9 +464,13 @@ fn config_and_route_capabilities() {
     let bad_venue = VenueRoute::new_static(VenueId::Binance, "spot");
     let bad_scope = VenueRoute::new_static(VenueId::Hyperliquid, "perp-dex/INVALID");
 
+    assert!(HL_PERP_CAPS.contains(CapabilityId::PerpSnapshots));
     assert!(HL_PERP_CAPS.contains(CapabilityId::PredictionEvents));
     assert!(HL_PERP_CAPS.contains(CapabilityId::PredictionOrderBook));
     assert!(HL_PERP_CAPS.contains(CapabilityId::PredictionTrades));
+    assert!(HL_PERP_DEX_CAPS.contains(CapabilityId::PerpSnapshots));
+    assert!(!HL_SPOT_CAPS.contains(CapabilityId::PerpSnapshots));
+    assert!(!HL_OUTCOME_CAPS.contains(CapabilityId::PerpSnapshots));
     assert!(HL_OUTCOME_CAPS.contains(CapabilityId::PredictionEvents));
     assert!(HL_OUTCOME_CAPS.contains(CapabilityId::PredictionOrderBook));
     assert!(HL_OUTCOME_CAPS.contains(CapabilityId::PredictionTrades));
@@ -1507,6 +1512,18 @@ async fn catalog_stage_and_endpoint_error_propagation() {
     assert!(adapter.all_tickers(&ctx, out_route.clone()).await.is_err());
     assert!(
         adapter
+            .all_perp_snapshots(&ctx, perp_route.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        adapter
+            .all_perp_snapshots(&ctx, dex_route.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        adapter
             .prediction_series(
                 &ctx,
                 ok_event.clone(),
@@ -1716,6 +1733,11 @@ async fn catalog_market_feed_and_prediction_rest_end_to_end() {
     assert!(
         perp_scope
             .capabilities
+            .contains(CapabilityId::PerpSnapshots)
+    );
+    assert!(
+        perp_scope
+            .capabilities
             .contains(CapabilityId::PredictionOrderBook)
     );
     assert!(
@@ -1723,11 +1745,32 @@ async fn catalog_market_feed_and_prediction_rest_end_to_end() {
             .capabilities
             .contains(CapabilityId::PredictionTrades)
     );
+    let dex_scope = loaded
+        .scopes
+        .iter()
+        .find(|s| s.route.scope.as_str() == "perp-dex/xyz")
+        .unwrap();
+    assert!(dex_scope.capabilities.contains(CapabilityId::PerpSnapshots));
+    let spot_scope = loaded
+        .scopes
+        .iter()
+        .find(|s| s.route.scope.as_str() == HYPERLIQUID_CORE_SPOT)
+        .unwrap();
+    assert!(
+        !spot_scope
+            .capabilities
+            .contains(CapabilityId::PerpSnapshots)
+    );
     let outcome_scope = loaded
         .scopes
         .iter()
         .find(|s| s.route.scope.as_str() == HYPERLIQUID_OUTCOME_CORE)
         .unwrap();
+    assert!(
+        !outcome_scope
+            .capabilities
+            .contains(CapabilityId::PerpSnapshots)
+    );
     assert!(
         outcome_scope
             .capabilities
@@ -1737,6 +1780,16 @@ async fn catalog_market_feed_and_prediction_rest_end_to_end() {
         outcome_scope
             .capabilities
             .contains(CapabilityId::PredictionTrades)
+    );
+    let outcome_venue_scope = loaded
+        .scopes
+        .iter()
+        .find(|s| s.route.scope.as_str() == "outcome-venue/out")
+        .unwrap();
+    assert!(
+        !outcome_venue_scope
+            .capabilities
+            .contains(CapabilityId::PerpSnapshots)
     );
     assert!(loaded.listings.iter().any(|l| {
         l.key.route.scope.as_str() == HYPERLIQUID_CORE_SPOT
@@ -4238,6 +4291,297 @@ proptest! {
         let header_delay = limiter.retry_delay(attempt, Some(&header));
         prop_assert_eq!(header_delay, Duration::from_secs(retry_after_secs).min(max_delay));
     }
+
+    #[test]
+    fn prop_next_utc_hour_boundary_invariants(ts_ms in 0i64..=4_102_444_800_000i64) {
+        let now = UnixMillis::new(ts_ms).unwrap();
+        let next = next_utc_hour_boundary(now).unwrap();
+        prop_assert!(next.as_i64() > ts_ms);
+        prop_assert_eq!(next.as_i64() % 3_600_000, 0);
+        prop_assert!(next.as_i64() - ts_ms <= 3_600_000);
+    }
+}
+
+#[test]
+fn next_utc_hour_boundary_edge_cases() {
+    assert_eq!(
+        next_utc_hour_boundary(UnixMillis::ZERO),
+        UnixMillis::new(3_600_000)
+    );
+    assert_eq!(
+        next_utc_hour_boundary(UnixMillis::new(3_599_999).unwrap()),
+        UnixMillis::new(3_600_000)
+    );
+    assert_eq!(
+        next_utc_hour_boundary(UnixMillis::new(3_600_000).unwrap()),
+        UnixMillis::new(7_200_000)
+    );
+    assert_eq!(
+        next_utc_hour_boundary(UnixMillis::new(3_600_001).unwrap()),
+        UnixMillis::new(7_200_000)
+    );
+    assert_eq!(
+        next_utc_hour_boundary(UnixMillis::new(1_700_000_000_000).unwrap()),
+        UnixMillis::new(1_700_002_800_000)
+    );
+    assert_eq!(
+        next_utc_hour_boundary(UnixMillis::new(i64::MAX).unwrap()),
+        None
+    );
+}
+
+#[tokio::test]
+async fn all_perp_snapshots_core_perp_dex_delisted_and_rejections() {
+    let request_count = Arc::new(AtomicU32::new(0));
+    let count_srv = Arc::clone(&request_count);
+    let addr = spawn_http_server(move |req| {
+        count_srv.fetch_add(1, Ordering::SeqCst);
+        let kind = req.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let dex = req.get("dex").and_then(|v| v.as_str());
+        match (kind, dex) {
+            ("metaAndAssetCtxs", None) => (
+                StatusCode::OK,
+                None,
+                serde_json::json!([
+                    {
+                        "universe": [
+                            { "name": "BTC", "szDecimals": 5, "isDelisted": false },
+                            { "name": "OLD", "szDecimals": 2, "isDelisted": true },
+                            { "name": "ETH", "szDecimals": 4, "isDelisted": false },
+                            { "name": "ZERO", "szDecimals": 2, "isDelisted": false },
+                            { "name": "HUGE", "szDecimals": 2, "isDelisted": false }
+                        ]
+                    },
+                    [
+                        {
+                            "prevDayPx": "65000.0",
+                            "markPx": "68000.5",
+                            "midPx": "68001.0",
+                            "oraclePx": "68000.0",
+                            "dayBaseVlm": "1200",
+                            "dayNtlVlm": "81600000",
+                            "funding": "0.0000125",
+                            "openInterest": "1500.5"
+                        },
+                        {
+                            "prevDayPx": "1.0",
+                            "markPx": "1.0",
+                            "midPx": "1.0",
+                            "oraclePx": "1.0",
+                            "dayBaseVlm": "10",
+                            "dayNtlVlm": "10",
+                            "funding": "0.0001",
+                            "openInterest": "100"
+                        },
+                        {
+                            "prevDayPx": "3100.0",
+                            "markPx": "3200.25",
+                            "midPx": null,
+                            "funding": "-0.00005"
+                        },
+                        {
+                            "prevDayPx": "12.0",
+                            "markPx": "0",
+                            "midPx": "12.5",
+                            "funding": null,
+                            "openInterest": "200"
+                        },
+                        {
+                            "prevDayPx": "1.0",
+                            "markPx": "79228162514264337593543950335",
+                            "openInterest": "10"
+                        }
+                    ]
+                ])
+                .to_string(),
+            ),
+            ("metaAndAssetCtxs", Some("xyz")) => (
+                StatusCode::OK,
+                None,
+                serde_json::json!([
+                    {
+                        "universe": [
+                            { "name": "xyz:NVDA", "szDecimals": 2, "isDelisted": false },
+                            { "name": "xyz:DEAD", "szDecimals": 2, "isDelisted": true },
+                            { "name": "TSLA", "szDecimals": 3, "isDelisted": false }
+                        ]
+                    },
+                    [
+                        {
+                            "prevDayPx": "140.0",
+                            "markPx": "145.0",
+                            "midPx": "145.1",
+                            "oraclePx": "144.9",
+                            "dayBaseVlm": "500",
+                            "dayNtlVlm": "72500",
+                            "funding": "0.00002",
+                            "openInterest": "300"
+                        },
+                        {
+                            "prevDayPx": "10.0",
+                            "markPx": "10.0",
+                            "funding": "0.0",
+                            "openInterest": "1"
+                        },
+                        {
+                            "prevDayPx": "250.0",
+                            "markPx": "255.0",
+                            "dayBaseVlm": "100",
+                            "dayNtlVlm": "25500",
+                            "funding": "-0.00001",
+                            "openInterest": "40"
+                        }
+                    ]
+                ])
+                .to_string(),
+            ),
+            _ => (StatusCode::BAD_REQUEST, None, String::new()),
+        }
+    })
+    .await;
+
+    let ctx = build_venue_ctx(ReconnectPolicy::default());
+    let adapter = HyperliquidAdapter::with_config(
+        HyperliquidEndpoints {
+            info_url: SmolStr::new(format!("http://{addr}/info")),
+            ws_url: SmolStr::new_static("ws://127.0.0.1:1/ws"),
+            heartbeat_interval: Duration::from_secs(20),
+        },
+        fast_rate_limit(),
+    );
+
+    let core_perp = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
+    let snaps = adapter
+        .all_perp_snapshots(&ctx, core_perp.clone())
+        .await
+        .unwrap();
+    assert_eq!(request_count.load(Ordering::SeqCst), 1);
+    assert_eq!(snaps.len(), 4);
+    assert!(
+        snaps
+            .iter()
+            .all(|s| s.listing.symbol.as_str() != "OLD/USDC:USDC")
+    );
+
+    let btc = &snaps[0];
+    assert_eq!(
+        btc.listing,
+        ListingKey::new(core_perp.clone(), "BTC/USDC:USDC")
+    );
+    assert_eq!(btc.open, Decimal::new(650000, 1));
+    assert_eq!(btc.high, None);
+    assert_eq!(btc.low, None);
+    assert_eq!(btc.last, Decimal::new(680010, 1));
+    assert_eq!(btc.volume, Decimal::new(1200, 0));
+    assert_eq!(btc.quote_volume, Some(Decimal::new(81600000, 0)));
+    assert_eq!(btc.mark_price, Some(Decimal::new(680005, 1)));
+    assert_eq!(btc.index_price, Some(Decimal::new(680000, 1)));
+    assert_eq!(btc.funding_rate, Some(Decimal::new(125, 7)));
+    assert_eq!(btc.funding_interval_hours, Some(1));
+    assert_eq!(btc.next_funding_time, next_utc_hour_boundary(btc.timestamp));
+    assert_eq!(btc.open_interest, Some(Decimal::new(15005, 1)));
+    assert_eq!(
+        btc.open_interest_notional,
+        Some(Decimal::new(15005, 1) * Decimal::new(680005, 1))
+    );
+
+    let eth = &snaps[1];
+    assert_eq!(
+        eth.listing,
+        ListingKey::new(core_perp.clone(), "ETH/USDC:USDC")
+    );
+    assert_eq!(eth.open, Decimal::new(31000, 1));
+    assert_eq!(eth.last, Decimal::new(320025, 2));
+    assert_eq!(eth.volume, Decimal::ZERO);
+    assert_eq!(eth.quote_volume, None);
+    assert_eq!(eth.mark_price, Some(Decimal::new(320025, 2)));
+    assert_eq!(eth.index_price, None);
+    assert_eq!(eth.funding_rate, Some(Decimal::new(-5, 5)));
+    assert_eq!(eth.funding_interval_hours, Some(1));
+    assert_eq!(eth.next_funding_time, btc.next_funding_time);
+    assert_eq!(eth.open_interest, None);
+    assert_eq!(eth.open_interest_notional, None);
+
+    let zero = &snaps[2];
+    assert_eq!(
+        zero.listing,
+        ListingKey::new(core_perp.clone(), "ZERO/USDC:USDC")
+    );
+    assert_eq!(zero.last, Decimal::new(125, 1));
+    assert_eq!(zero.mark_price, Some(Decimal::ZERO));
+    assert_eq!(zero.funding_rate, None);
+    assert_eq!(zero.open_interest, Some(Decimal::new(200, 0)));
+    assert_eq!(zero.open_interest_notional, Some(Decimal::new(25000, 1)));
+
+    let huge = &snaps[3];
+    assert_eq!(huge.listing, ListingKey::new(core_perp, "HUGE/USDC:USDC"));
+    assert_eq!(huge.open_interest, Some(Decimal::new(10, 0)));
+    assert_eq!(huge.open_interest_notional, None);
+
+    let perp_dex = VenueRoute::new_static(VenueId::Hyperliquid, "perp-dex/xyz");
+    let dex_snaps = adapter
+        .all_perp_snapshots(&ctx, perp_dex.clone())
+        .await
+        .unwrap();
+    assert_eq!(request_count.load(Ordering::SeqCst), 2);
+    assert_eq!(dex_snaps.len(), 2);
+    assert_eq!(
+        dex_snaps[0].listing,
+        ListingKey::new(perp_dex.clone(), "NVDA/USDC:USDC")
+    );
+    assert_eq!(dex_snaps[0].funding_rate, Some(Decimal::new(2, 5)));
+    assert_eq!(dex_snaps[0].funding_interval_hours, Some(1));
+    assert_eq!(dex_snaps[0].open_interest, Some(Decimal::new(300, 0)));
+    assert_eq!(
+        dex_snaps[0].open_interest_notional,
+        Some(Decimal::new(435000, 1))
+    );
+    assert_eq!(
+        dex_snaps[1].listing,
+        ListingKey::new(perp_dex, "TSLA/USDC:USDC")
+    );
+    assert_eq!(dex_snaps[1].last, Decimal::new(2550, 1));
+    assert_eq!(dex_snaps[1].funding_rate, Some(Decimal::new(-1, 5)));
+    assert_eq!(dex_snaps[1].open_interest, Some(Decimal::new(40, 0)));
+    assert_eq!(
+        dex_snaps[1].open_interest_notional,
+        Some(Decimal::new(102000, 1))
+    );
+
+    let spot_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT);
+    let outcome_core = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_OUTCOME_CORE);
+    let outcome_venue = VenueRoute::new_static(VenueId::Hyperliquid, "outcome-venue/out");
+    for rejected in [spot_route, outcome_core, outcome_venue] {
+        let err = adapter
+            .all_perp_snapshots(&ctx, rejected.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            MarketError::UnsupportedCapability {
+                route: rejected,
+                capability: CapabilityId::PerpSnapshots,
+            }
+        );
+    }
+
+    let bad_venue = VenueRoute::new_static(VenueId::Binance, "usd-m-perp");
+    let bad_scope = VenueRoute::new_static(VenueId::Hyperliquid, "perp-dex/INVALID");
+    assert!(matches!(
+        adapter
+            .all_perp_snapshots(&ctx, bad_venue)
+            .await
+            .unwrap_err(),
+        MarketError::InvalidRequest { .. }
+    ));
+    assert!(matches!(
+        adapter
+            .all_perp_snapshots(&ctx, bad_scope)
+            .await
+            .unwrap_err(),
+        MarketError::InvalidRequest { .. }
+    ));
+    assert_eq!(request_count.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

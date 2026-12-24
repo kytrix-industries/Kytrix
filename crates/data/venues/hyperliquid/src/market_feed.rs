@@ -5,7 +5,7 @@ use market_model::{
     instrument::ListingKey,
     market::{
         Adjustment, Candle, CandleQuery, ForceOrder, MarketTrade, OrderBookSnapshot,
-        OrderBookUpdate, Ticker, TimeFrame,
+        OrderBookUpdate, PerpMarketSnapshot, Ticker, TimeFrame,
     },
     venue::{CapabilityId, VenueRoute},
 };
@@ -15,8 +15,9 @@ use smol_str::{SmolStr, format_smolstr};
 use crate::{
     adapter::HyperliquidAdapter,
     catalog::{
-        convert_book_parts, convert_candle, convert_ticker, convert_trade, normalize_perp_coin,
-        now_millis, perp_listing_key, spot_pair_instrument,
+        convert_book_parts, convert_candle, convert_perp_snapshot, convert_ticker, convert_trade,
+        next_utc_hour_boundary, normalize_perp_coin, now_millis, perp_listing_key,
+        spot_pair_instrument,
     },
     client::noop_gap,
     config::{
@@ -366,6 +367,40 @@ impl MarketFeedAdapter for HyperliquidAdapter {
         })
     }
 
+    fn all_perp_snapshots<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        route: VenueRoute,
+    ) -> BoxFuture<'a, Result<Vec<PerpMarketSnapshot>, MarketError>> {
+        Box::pin(async move {
+            let dex = match parse_route(&route)? {
+                ScopeKind::CorePerp => None,
+                ScopeKind::PerpDex(dex) => Some(dex),
+                ScopeKind::CoreSpot | ScopeKind::OutcomeCore | ScopeKind::OutcomeVenue => {
+                    return Err(MarketError::UnsupportedCapability {
+                        route,
+                        capability: CapabilityId::PerpSnapshots,
+                    });
+                }
+            };
+            let cancel = ctx.transport.lifecycle().token();
+            let (meta, ctxs): (WirePerpMeta, Vec<WireAssetCtx>) = self
+                .client()
+                .post_info(
+                    ctx,
+                    &InfoDexReq {
+                        kind: "metaAndAssetCtxs",
+                        dex,
+                    },
+                    WEIGHT_HEAVY,
+                    &cancel,
+                )
+                .await?;
+            let ts = now_millis();
+            Ok(build_perp_snapshots(&route, dex, &meta, &ctxs, ts))
+        })
+    }
+
     fn subscribe_ticker<'a>(
         &'a self,
         ctx: &'a VenueContext,
@@ -418,6 +453,32 @@ fn build_perp_tickers(
         let (base, _) = normalize_perp_coin(asset.name.as_str(), dex);
         let listing = perp_listing_key(route, base);
         out.push(convert_ticker(listing, ctx_item, ts));
+    }
+    out
+}
+
+fn build_perp_snapshots(
+    route: &VenueRoute,
+    dex: Option<&str>,
+    meta: &WirePerpMeta,
+    ctxs: &[WireAssetCtx],
+    ts: UnixMillis,
+) -> Vec<PerpMarketSnapshot> {
+    let count = meta.universe.len().min(ctxs.len());
+    let next_funding_time = next_utc_hour_boundary(ts);
+    let mut out = Vec::with_capacity(count);
+    for (asset, ctx_item) in meta.universe.iter().zip(ctxs.iter()) {
+        if asset.is_delisted {
+            continue;
+        }
+        let (base, _) = normalize_perp_coin(asset.name.as_str(), dex);
+        let listing = perp_listing_key(route, base);
+        out.push(convert_perp_snapshot(
+            listing,
+            ctx_item,
+            ts,
+            next_funding_time,
+        ));
     }
     out
 }

@@ -132,6 +132,12 @@ pub(crate) fn url_with_path(origin: &str, path: &str) -> Result<Url, MarketError
     Ok(url)
 }
 
+pub(crate) fn clone_url_with_path(base: &Url, path: &str) -> Url {
+    let mut url = base.clone();
+    url.set_path(path);
+    url
+}
+
 pub(crate) fn supported_timeframes(scope: BinanceScope) -> Vec<TimeFrame> {
     const COMMON: [TimeFrame; 15] = [
         TimeFrame::Minute1,
@@ -214,19 +220,26 @@ pub(crate) fn depth_request_limit(scope: BinanceScope, depth: u16) -> Result<u16
     }
 }
 
+struct CatalogEntry {
+    listing: ListingKey,
+    is_active: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct CatalogIndex {
     listing_to_native: AHashMap<ListingKey, SmolStr>,
-    native_to_listing: AHashMap<(VenueRoute, SmolStr), ListingKey>,
+    native_to_listing: AHashMap<(VenueRoute, SmolStr), CatalogEntry>,
 }
 
 impl CatalogIndex {
-    pub(crate) fn insert(&mut self, listing: ListingKey, native_symbol: &str) {
+    pub(crate) fn insert(&mut self, listing: ListingKey, native_symbol: &str, is_active: bool) {
         let upper = to_ascii_upper(native_symbol);
         self.listing_to_native
             .insert(listing.clone(), upper.clone());
-        self.native_to_listing
-            .insert((listing.route.clone(), upper), listing);
+        self.native_to_listing.insert(
+            (listing.route.clone(), upper),
+            CatalogEntry { listing, is_active },
+        );
     }
 
     pub(crate) fn resolve_native(
@@ -235,11 +248,25 @@ impl CatalogIndex {
         native_symbol: &str,
     ) -> Option<ListingKey> {
         let upper = to_ascii_upper(native_symbol);
-        self.native_to_listing.get(&(route.clone(), upper)).cloned()
+        self.native_to_listing
+            .get(&(route.clone(), upper))
+            .map(|entry| entry.listing.clone())
+    }
+
+    pub(crate) fn resolve_active_native(
+        &self,
+        route: &VenueRoute,
+        native_symbol: &str,
+    ) -> Option<ListingKey> {
+        let upper = to_ascii_upper(native_symbol);
+        self.native_to_listing
+            .get(&(route.clone(), upper))
+            .filter(|entry| entry.is_active)
+            .map(|entry| entry.listing.clone())
     }
 }
 
-fn to_ascii_upper(raw: &str) -> SmolStr {
+pub(crate) fn to_ascii_upper(raw: &str) -> SmolStr {
     raw.chars().map(|c| c.to_ascii_uppercase()).collect()
 }
 

@@ -27,7 +27,7 @@ pub(crate) const PERF_GATE_PACKAGES: [&str; 21] = [
     "widget_watchlist",
     "widget_liquidations",
     "widget_perpetual_metrics",
-    "widget_volume_heatmap",
+    "widget_market_heatmap",
     "widget_crypto_etf",
     "widget_crypto_wallets",
     "widget_economic_calendar",

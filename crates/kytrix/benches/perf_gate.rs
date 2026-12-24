@@ -744,7 +744,7 @@ fn make_12pane_workspace() -> WorkspacesDocument {
     panes.push(PaneSpec {
         id: PaneId::new_static("p12-10"),
         content: PaneContentSpec::Widget {
-            widget_id: SmolStr::new_static("kytrix.volume_heatmap"),
+            widget_id: SmolStr::new_static("kytrix.market_heatmap"),
             config: None,
         },
         follow_group: None,

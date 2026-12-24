@@ -276,6 +276,10 @@ pub enum CapabilityId {
     Wallet = 13,
     #[serde(rename = "prediction_trades")]
     PredictionTrades = 14,
+    #[serde(rename = "perp_snapshots")]
+    PerpSnapshots = 15,
+    #[serde(rename = "batch_equity_snapshots")]
+    BatchEquitySnapshots = 16,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -339,18 +343,21 @@ const PERP_FULL_CAPS: CapabilitySet = SPOT_CORE_CAPS
     .with(CapabilityId::TopTraderAccountRatio)
     .with(CapabilityId::TopTraderPositionRatio)
     .with(CapabilityId::LongShortAccountRatio)
-    .with(CapabilityId::TakerVolume);
+    .with(CapabilityId::TakerVolume)
+    .with(CapabilityId::PerpSnapshots);
 
 const HL_SPOT_CAPS: CapabilitySet = SPOT_CORE_CAPS.with(CapabilityId::Wallet);
 const HL_PERP_CAPS: CapabilitySet = SPOT_CORE_CAPS
     .with(CapabilityId::Wallet)
+    .with(CapabilityId::PerpSnapshots)
     .with(CapabilityId::PredictionEvents)
     .with(CapabilityId::PredictionOrderBook)
     .with(CapabilityId::PredictionTrades);
 
 const LB_US_CAPS: CapabilitySet = CapabilitySet::EMPTY
     .with(CapabilityId::Candlesticks)
-    .with(CapabilityId::Tickers);
+    .with(CapabilityId::Tickers)
+    .with(CapabilityId::BatchEquitySnapshots);
 
 const POLY_CAPS: CapabilitySet = CapabilitySet::EMPTY
     .with(CapabilityId::PredictionEvents)

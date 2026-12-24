@@ -58,8 +58,8 @@ use widget::{
     registry::WidgetRegistry,
 };
 use widget_candlestick::config::{CandlestickIndicatorConfig, CandlestickTabConfig};
+use widget_market_heatmap::config::{MarketHeatmapConfig, SpotTabConfig};
 use widget_registry::catalogue::build_registry;
-use widget_volume_heatmap::config::VolumeHeatmapConfig;
 use widget_watchlist::config::WatchlistConfig;
 
 fn build_showcase_audio_hub(registry: &WidgetRegistry) -> Arc<AudioHub> {
@@ -357,11 +357,15 @@ fn render_market_page(out_dir: &Path) {
         },
         follow_group: fg1,
     };
-    let heatmap_cfg = VolumeHeatmapConfig {
-        venues: vec![VenueId::Binance],
+    let heatmap_cfg = MarketHeatmapConfig {
+        spot: SpotTabConfig {
+            venues: vec![VenueId::Binance],
+            ..Default::default()
+        },
+        ..Default::default()
     };
     let heatmap_pane = PaneSpec::widget(
-        "kytrix.volume_heatmap",
+        "kytrix.market_heatmap",
         Some(VersionedWidgetConfig::encode(&heatmap_cfg).expect("heatmap cfg")),
     );
     let ob_pane = PaneSpec {

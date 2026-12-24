@@ -53,7 +53,7 @@ fn perf_gate_packages_includes_all_twenty_one_crates() {
             "widget_watchlist",
             "widget_liquidations",
             "widget_perpetual_metrics",
-            "widget_volume_heatmap",
+            "widget_market_heatmap",
             "widget_crypto_etf",
             "widget_crypto_wallets",
             "widget_economic_calendar",
