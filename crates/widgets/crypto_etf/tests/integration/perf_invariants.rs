@@ -310,12 +310,14 @@ fn crypto_etf_filter_granularity_toggle_zero_node_churn() {
     let baseline = harness.dom_nodes().len();
     let mut churn = 0u64;
 
-    harness.click_a11y(accesskit::Role::Button, "Stacked");
+    harness.click_a11y(accesskit::Role::Button, "Chart layers");
     harness.pump_until_idle(20);
-    churn = churn.max(harness.dom_nodes().len().abs_diff(baseline) as u64);
-
-    harness.click_a11y(accesskit::Role::Button, "Stacked");
+    harness.click_a11y(accesskit::Role::RadioButton, "Stacked");
     harness.pump_until_idle(20);
+    harness.click_a11y(accesskit::Role::RadioButton, "Net");
+    harness.pump_until_idle(20);
+    harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    harness.pump_until_idle(180);
     churn = churn.max(harness.dom_nodes().len().abs_diff(baseline) as u64);
 
     for gran in ["1W", "1M", "1D"] {
@@ -423,7 +425,12 @@ fn crypto_etf_toolbar_zero_runtime_rebuilds() {
     let (mut harness, _hub, pane_id, _ws_a, _ws_b) = spawn_stress_harness();
     let start_rebuilds = etf_widget(&harness, &pane_id).toolbar_rebuilds();
 
-    harness.click_a11y(accesskit::Role::Button, "Stacked");
+    harness.click_a11y(accesskit::Role::Button, "Chart layers");
+    harness.pump_until_idle(20);
+    harness.click_a11y(accesskit::Role::RadioButton, "Stacked");
+    harness.click_a11y(accesskit::Role::RadioButton, "Net");
+    harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    harness.pump_until_idle(60);
     harness.click_a11y(accesskit::Role::RadioButton, "1W");
     harness.click_a11y(accesskit::Role::RadioButton, "1D");
     harness.click_a11y(accesskit::Role::Tab, "Issuers");

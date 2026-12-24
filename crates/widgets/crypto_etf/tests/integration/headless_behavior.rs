@@ -990,17 +990,22 @@ fn decisions_4_5_7_12_flow_layers_granularity_viewport_and_hover_card() {
     let chart_rect = harness.rect_of(canvas.id);
     assert_region_non_uniform(&harness.readback(), chart_rect);
 
-    let img_net = harness.readback();
-    harness.click_a11y(accesskit::Role::Button, "Stacked");
-    harness.pump_until_idle(30);
-    assert_eq!(etf_widget(&harness).config().bar_mode, EtfBarMode::Stacked);
-    let img_stacked = harness.readback();
-    assert_region_changed(&img_net, &img_stacked, chart_rect, 0.002);
+    assert!(
+        find_node_by_a11y(harness.window(), accesskit::Role::Button, "Stacked").is_none(),
+        "standalone stacked toolbar button should be removed"
+    );
 
+    let img_net = harness.readback();
     harness.click_a11y(accesskit::Role::Button, "Chart layers");
     harness.pump_until_idle(60);
     assert_contains_text(harness.window(), "Bar mode");
     assert_contains_text(harness.window(), "Moving average");
+
+    harness.click_a11y(accesskit::Role::RadioButton, "Stacked");
+    harness.pump_until_idle(60);
+    assert_eq!(etf_widget(&harness).config().bar_mode, EtfBarMode::Stacked);
+    let img_stacked = harness.readback();
+    assert_region_changed(&img_net, &img_stacked, chart_rect, 0.002);
 
     harness.click_a11y(accesskit::Role::RadioButton, "7D MA");
     harness.pump_until_idle(60);
@@ -1269,6 +1274,10 @@ fn decisions_8_9_issuers_ledger_and_locale_scheme() {
     harness.pump_until_idle(60);
     assert_contains_text(harness.window(), "累计净流入");
     assert_not_contains_text(harness.window(), "总净资产");
+    assert!(
+        find_node_by_a11y(harness.window(), accesskit::Role::Button, "堆叠").is_none(),
+        "standalone stacked toolbar button should be absent in zh-CN"
+    );
     assert_no_visible_text_overlap(harness.window());
     harness.set_language(Locale::En);
     harness.pump_until_idle(60);

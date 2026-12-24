@@ -46,7 +46,6 @@ use crate::{
 pub const ASSET_SELECT_BREAKPOINT_W_PX: f32 = 460.0;
 pub const GRANULARITY_SELECT_BREAKPOINT_W_PX: f32 = 520.0;
 pub const KPI_WRAP_BREAKPOINT_W_PX: f32 = 520.0;
-pub const STACK_BTN_BREAKPOINT_W_PX: f32 = 600.0;
 pub const SHORT_KPI_BREAKPOINT_H_PX: f32 = 260.0;
 
 const ASSET_SELECT_WIDTH_PX: f32 = 64.0;
@@ -65,7 +64,6 @@ pub enum ViewAction {
     SelectSelectedFunds(Vec<SmolStr>),
     SelectGranularity(EtfGranularity),
     SelectWindow(EtfWindow),
-    ToggleBarMode,
     SetBarMode(EtfBarMode),
     ToggleShowCumulative,
     SetMaPeriod(EtfMaPeriod),
@@ -164,7 +162,6 @@ pub struct EtfShellView {
     gran_select_slot: NodeId,
     gran_select: SelectHandle,
     window_select: SelectHandle,
-    stack_btn: ButtonHandle,
     layers_btn: ButtonHandle,
     layers_popover: Option<LayersPopoverDom>,
 
@@ -197,7 +194,6 @@ pub struct EtfShellView {
     last_tickers: Arc<[SmolStr]>,
     last_asset_narrow: Option<bool>,
     last_gran_narrow: Option<bool>,
-    last_stack_shown: Option<bool>,
     last_layers_shown: Option<bool>,
     last_kpi_wrap: Option<bool>,
     last_kpi_short: Option<bool>,
@@ -325,17 +321,6 @@ impl EtfShellView {
 
         let window_select =
             mount_window_select(ctx, toolbar_right, lang, EtfWindow::Days90, true, &actions);
-
-        let stack_label = lang.text("widget.crypto_etf.mode_stacked");
-        let q_stack = Rc::clone(&actions);
-        let stack_btn = Button::icon(IconName::Layers, stack_label.clone())
-            .tone(ButtonTone::Default)
-            .size(ControlSize::Xs)
-            .tooltip(stack_label)
-            .disabled(true)
-            .mount_with(ctx, toolbar_right, move || {
-                q_stack.borrow_mut().push(ViewAction::ToggleBarMode);
-            });
 
         let layers_label = lang.text("widget.crypto_etf.layers");
         let q_layers = Rc::clone(&actions);
@@ -535,7 +520,6 @@ impl EtfShellView {
             gran_select_slot,
             gran_select,
             window_select,
-            stack_btn,
             layers_btn,
             layers_popover: None,
             kpi_strip,
@@ -565,7 +549,6 @@ impl EtfShellView {
             last_tickers: Arc::from([]),
             last_asset_narrow: None,
             last_gran_narrow: None,
-            last_stack_shown: None,
             last_layers_shown: None,
             last_kpi_wrap: None,
             last_kpi_short: None,
@@ -806,25 +789,6 @@ impl EtfShellView {
             format_smolstr!("{}: {win_lbl}", lang.text("widget.crypto_etf.time_window")),
         );
         window.set_a11y_value(self.window_select.root(), Some(win_lbl));
-
-        let show_stack = state.view == EtfView::Flow && state.pane_w >= STACK_BTN_BREAKPOINT_W_PX;
-        if self.last_stack_shown != Some(show_stack) {
-            self.last_stack_shown = Some(show_stack);
-            let _ = window.set_layout_style(
-                self.stack_btn.root(),
-                if show_stack {
-                    Button::square_layout(theme.chrome.control_xs)
-                } else {
-                    LayoutStyle::default().display_none()
-                },
-            );
-        }
-        self.stack_btn.set_disabled(window, state.disabled, theme);
-        self.stack_btn.set_active(
-            window,
-            !state.disabled && state.bar_mode == EtfBarMode::Stacked,
-            theme,
-        );
 
         let show_layers = state.view == EtfView::Flow;
         if self.last_layers_shown != Some(show_layers) {
@@ -1215,11 +1179,6 @@ impl EtfShellView {
                 &theme,
             );
 
-            let stack_lbl = lang.text("widget.crypto_etf.mode_stacked");
-            ctx.window
-                .set_tooltip(self.stack_btn.root(), Some(stack_lbl.clone()));
-            ctx.window.set_a11y_label(self.stack_btn.root(), stack_lbl);
-
             let layers_lbl = lang.text("widget.crypto_etf.layers");
             ctx.window
                 .set_tooltip(self.layers_btn.root(), Some(layers_lbl.clone()));
@@ -1242,10 +1201,6 @@ impl EtfShellView {
                 .icon(Some(IconName::Info))
                 .mount(ctx, self.empty_asset_slot);
         } else {
-            self.stack_btn
-                .set_tone(ctx.window, ButtonTone::Ghost, &theme);
-            self.stack_btn
-                .set_tone(ctx.window, ButtonTone::Default, &theme);
             self.layers_btn
                 .set_tone(ctx.window, ButtonTone::Ghost, &theme);
             self.layers_btn

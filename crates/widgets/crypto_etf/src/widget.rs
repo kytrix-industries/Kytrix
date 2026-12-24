@@ -38,8 +38,8 @@ use crate::{
         ledger_view::{LEDGER_SUMMARY_COLLAPSE_H_PX, LedgerHeaderSyncArgs, LedgerRowsSyncArgs},
         shell::{
             ASSET_SELECT_BREAKPOINT_W_PX, EtfShellView, GRANULARITY_SELECT_BREAKPOINT_W_PX,
-            KPI_WRAP_BREAKPOINT_W_PX, KpiSyncState, SHORT_KPI_BREAKPOINT_H_PX,
-            STACK_BTN_BREAKPOINT_W_PX, ToolbarSyncState, ViewAction,
+            KPI_WRAP_BREAKPOINT_W_PX, KpiSyncState, SHORT_KPI_BREAKPOINT_H_PX, ToolbarSyncState,
+            ViewAction,
         },
     },
     viewport::{EtfViewport, VisibleRange, window_preset_bar_range},
@@ -650,16 +650,6 @@ impl CryptoEtfWidget {
                     self.ledger_data_epoch = self.ledger_data_epoch.wrapping_add(1).max(1);
                     self.pending_dirty.insert(DirtyFlags::LEDGER_HEADER_SUMMARY);
                     self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
-                }
-                ViewAction::ToggleBarMode => {
-                    self.config.bar_mode = match self.config.bar_mode {
-                        crate::config::EtfBarMode::Net => crate::config::EtfBarMode::Stacked,
-                        crate::config::EtfBarMode::Stacked => crate::config::EtfBarMode::Net,
-                    };
-                    ctx.mark_config_dirty();
-                    self.pending_dirty.insert(DirtyFlags::CONTROLS);
-                    self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
-                    self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
                 }
                 ViewAction::SetBarMode(mode) => {
                     if self.config.bar_mode != mode {
@@ -1776,9 +1766,7 @@ impl Widget for CryptoEtfWidget {
             let crossed_toolbar = (prev.0 < ASSET_SELECT_BREAKPOINT_W_PX)
                 != (pane_size.0 < ASSET_SELECT_BREAKPOINT_W_PX)
                 || (prev.0 < GRANULARITY_SELECT_BREAKPOINT_W_PX)
-                    != (pane_size.0 < GRANULARITY_SELECT_BREAKPOINT_W_PX)
-                || (prev.0 < STACK_BTN_BREAKPOINT_W_PX)
-                    != (pane_size.0 < STACK_BTN_BREAKPOINT_W_PX);
+                    != (pane_size.0 < GRANULARITY_SELECT_BREAKPOINT_W_PX);
             let crossed_kpi = (prev.0 < KPI_WRAP_BREAKPOINT_W_PX)
                 != (pane_size.0 < KPI_WRAP_BREAKPOINT_W_PX)
                 || (prev.1 < SHORT_KPI_BREAKPOINT_H_PX)
