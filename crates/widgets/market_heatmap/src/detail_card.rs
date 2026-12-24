@@ -23,14 +23,15 @@ use crate::model::{
     venue_display_name,
 };
 
-const CARD_WIDTH_PX: f32 = 256.0;
+const CARD_WIDTH_PX: f32 = 264.0;
 const HEADER_HEIGHT_PX: f32 = 20.0;
 const SUBTITLE_HEIGHT_PX: f32 = 16.0;
 const HEADER_BADGE_WIDTH_PX: f32 = 84.0;
 const SUMMARY_ROW_HEIGHT_PX: f32 = 16.0;
+const SUMMARY_LABEL_WIDTH_PX: f32 = 108.0;
 const VENUE_HEADER_HEIGHT_PX: f32 = 18.0;
 const QUOTE_ROW_HEIGHT_PX: f32 = 16.0;
-const QUOTE_LABEL_WIDTH_PX: f32 = 58.0;
+const QUOTE_LABEL_WIDTH_PX: f32 = 64.0;
 const SECTION_GAP_PX: f32 = 2.0;
 const SECTION_HEIGHT_PX: f32 = 1.0
     + SECTION_GAP_PX
@@ -201,8 +202,8 @@ fn mount_summary_row(ctx: &mut UiContext<'_>, parent: NodeId) -> SummaryRowNodes
         SmolStr::new_static(""),
         card_text_style(&ctx.theme, TextRole::Meta, p.text_muted, TextAlign::Start),
         LayoutStyle::default()
+            .width(px(SUMMARY_LABEL_WIDTH_PX))
             .flex_shrink(0.0)
-            .min_width(px(0.0))
             .overflow_hidden(),
     );
     ctx.window.set_pointer_transparent(label_node, true);

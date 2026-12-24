@@ -29,15 +29,26 @@ pub const TREEMAP_GROUP_PAD_X: f32 = 2.0;
 pub const TREEMAP_GROUP_PAD_BOTTOM: f32 = 2.0;
 pub const MIN_GROUP_HEADER_W: f32 = 40.0;
 pub const MIN_GROUP_BODY_H: f32 = 16.0;
-pub const MIN_TITLE_FS: f32 = 10.0;
+pub const MIN_TITLE_FS: f32 = 8.0;
 pub const MAX_TITLE_FS: f32 = 26.0;
-pub const MIN_SUBTITLE_FS: f32 = 9.0;
+pub const MIN_SUBTITLE_FS: f32 = 8.0;
 pub const MAX_SUBTITLE_FS: f32 = 16.0;
 pub const MIN_DETAIL_FS: f32 = 9.0;
 pub const MAX_DETAIL_FS: f32 = 13.0;
 pub const TILE_PAD_X: f32 = 4.0;
+pub const COMPACT_TILE_PAD_X: f32 = 2.0;
+pub const COMPACT_TILE_WIDTH_THRESHOLD: f32 = 56.0;
 pub const TILE_PAD_Y: f32 = 3.0;
 pub const TILE_LINE_GAP: f32 = 1.0;
+
+#[inline(always)]
+pub fn tile_pad_x(rect_width: f32) -> f32 {
+    if rect_width.is_finite() && rect_width < COMPACT_TILE_WIDTH_THRESHOLD {
+        COMPACT_TILE_PAD_X
+    } else {
+        TILE_PAD_X
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum TreemapColor {
@@ -638,6 +649,33 @@ fn detail_metrics() -> &'static UnitGlyphMetrics {
 }
 
 #[inline(always)]
+fn tile_avail_space(rect: LogicalRect) -> (f32, f32) {
+    let pad_x = tile_pad_x(rect.size.width.0);
+    (
+        rect.size.width.0 - 2.0 * (pad_x + 1.5),
+        rect.size.height.0 - 2.0 * (TILE_PAD_Y + 1.5),
+    )
+}
+
+#[inline(always)]
+fn tile_avail_if_title_fits(
+    rect: LogicalRect,
+    title: &str,
+    unit_title_w: f32,
+    t_metrics: &UnitGlyphMetrics,
+) -> Option<(f32, f32)> {
+    if title.is_empty() {
+        return None;
+    }
+    let (avail_w, avail_h) = tile_avail_space(rect);
+    if !(avail_w.is_finite() && avail_h.is_finite() && avail_w > 0.0 && avail_h > 0.0) {
+        return None;
+    }
+    let (req_w, req_h) = t_metrics.measure_size(unit_title_w, MIN_TITLE_FS);
+    (avail_w >= req_w && avail_h >= req_h).then_some((avail_w, avail_h))
+}
+
+#[inline(always)]
 fn fit_tile_typography(
     index: usize,
     rect: LogicalRect,
@@ -647,9 +685,9 @@ fn fit_tile_typography(
     t_metrics: &UnitGlyphMetrics,
     s_metrics: &UnitGlyphMetrics,
 ) -> TreemapFittedTile {
-    let avail_w = rect.size.width.0 - 2.0 * (TILE_PAD_X + 1.5);
-    let avail_h = rect.size.height.0 - 2.0 * (TILE_PAD_Y + 1.5);
-    if !(avail_w > 0.0 && avail_h > 0.0) || item.title.is_empty() {
+    let Some((avail_w, avail_h)) =
+        tile_avail_if_title_fits(rect, &item.title, unit_title_w, t_metrics)
+    else {
         return TreemapFittedTile {
             index,
             rect,
@@ -657,17 +695,7 @@ fn fit_tile_typography(
             subtitle_font_size: None,
             detail_font_size: None,
         };
-    }
-    let (req_w, req_h) = t_metrics.measure_size(unit_title_w, MIN_TITLE_FS);
-    if avail_w < req_w || avail_h < req_h {
-        return TreemapFittedTile {
-            index,
-            rect,
-            title_font_size: None,
-            subtitle_font_size: None,
-            detail_font_size: None,
-        };
-    }
+    };
     let title_lh = t_metrics.line_height_per_px();
     let area_fs = clamp_f32(
         (rect.size.width.0 * rect.size.height.0 / total_area).sqrt() * 44.0,
@@ -692,6 +720,7 @@ fn fit_tile_typography(
     };
 
     let detail_font_size = if let Some(sub_fs) = subtitle_font_size
+        && sub_fs >= MIN_DETAIL_FS
         && !item.detail.is_empty()
     {
         let d_metrics = detail_metrics();
@@ -779,16 +808,16 @@ fn fit_treemap_flat_with_scratch(
                     &mut fit_scratch.norm_items,
                     scratch,
                 );
-                let all_fit = scratch.iter().all(|lr| {
-                    let avail_w = lr.rect.size.width.0 - 2.0 * (TILE_PAD_X + 1.5);
-                    let avail_h = lr.rect.size.height.0 - 2.0 * (TILE_PAD_Y + 1.5);
-                    if !(avail_w > 0.0 && avail_h > 0.0) {
-                        return false;
-                    }
-                    let (req_w, req_h) =
-                        t_metrics.measure_size(fit_scratch.unit_title_w[lr.index], MIN_TITLE_FS);
-                    avail_w >= req_w && avail_h >= req_h
-                });
+                let all_fit = !scratch.is_empty()
+                    && scratch.iter().all(|lr| {
+                        tile_avail_if_title_fits(
+                            lr.rect,
+                            &items[lr.index].title,
+                            fit_scratch.unit_title_w[lr.index],
+                            t_metrics,
+                        )
+                        .is_some()
+                    });
                 if !all_fit {
                     continue;
                 }
@@ -836,6 +865,7 @@ fn fit_grouped_treemap_with_scratch(
     groups: &[TreemapGroup],
     bounds: LogicalRect,
     max_tiles: usize,
+    fit_mode: TreemapFitMode,
     fit_scratch: &mut TreemapGroupedScratch,
     scratch: &mut Vec<TreemapLayoutRect>,
     out_groups: &mut Vec<TreemapFittedGroup>,
@@ -974,11 +1004,6 @@ fn fit_grouped_treemap_with_scratch(
         }
         let show_header = r.size.width.0 >= MIN_GROUP_HEADER_W
             && r.size.height.0 >= TREEMAP_GROUP_HEADER_H + MIN_GROUP_BODY_H;
-        out_groups.push(TreemapFittedGroup {
-            group_index: g_idx,
-            rect: r,
-            show_header,
-        });
 
         let child_bounds = if show_header {
             let cw = (r.size.width.0 - 2.0 * TREEMAP_GROUP_PAD_X).max(0.0);
@@ -1000,10 +1025,36 @@ fn fit_grouped_treemap_with_scratch(
         fit_scratch.flat.weights.clear();
         fit_scratch.child_indices.clear();
         if valid_count <= budget {
+            let mut prev_w = f64::INFINITY;
+            let mut sorted_desc = true;
             for (offset, item) in items[start..end].iter().enumerate() {
                 if item.weight.is_finite() && item.weight > 0.0 {
+                    if item.weight > prev_w {
+                        sorted_desc = false;
+                    }
+                    prev_w = item.weight;
                     fit_scratch.flat.weights.push(item.weight);
                     fit_scratch.child_indices.push(start + offset);
+                }
+            }
+            if !sorted_desc && fit_mode == TreemapFitMode::PruneToFitTitle {
+                fit_scratch.child_sort_buf.clear();
+                for (&w, &idx) in fit_scratch
+                    .flat
+                    .weights
+                    .iter()
+                    .zip(fit_scratch.child_indices.iter())
+                {
+                    fit_scratch.child_sort_buf.push((w, idx));
+                }
+                fit_scratch
+                    .child_sort_buf
+                    .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                fit_scratch.flat.weights.clear();
+                fit_scratch.child_indices.clear();
+                for &(w, idx) in &fit_scratch.child_sort_buf {
+                    fit_scratch.flat.weights.push(w);
+                    fit_scratch.child_indices.push(idx);
                 }
             }
         } else {
@@ -1024,20 +1075,82 @@ fn fit_grouped_treemap_with_scratch(
             }
         }
 
-        compute_treemap_layout_with_scratch(
-            &fit_scratch.flat.weights,
-            child_bounds,
-            TREEMAP_GUTTER,
-            &mut fit_scratch.flat.norm_items,
-            scratch,
-        );
-        for lr in scratch.iter() {
-            let global_idx = fit_scratch.child_indices[lr.index];
-            let item = &items[global_idx];
-            let unit_tw = t_metrics.measure_unit_width(&item.title);
-            out_tiles.push(fit_tile_typography(
-                global_idx, lr.rect, item, unit_tw, total_area, t_metrics, s_metrics,
-            ));
+        match fit_mode {
+            TreemapFitMode::KeepAllHideOverflowLabels => {
+                out_groups.push(TreemapFittedGroup {
+                    group_index: g_idx,
+                    rect: r,
+                    show_header,
+                });
+                compute_treemap_layout_with_scratch(
+                    &fit_scratch.flat.weights,
+                    child_bounds,
+                    TREEMAP_GUTTER,
+                    &mut fit_scratch.flat.norm_items,
+                    scratch,
+                );
+                for lr in scratch.iter() {
+                    let global_idx = fit_scratch.child_indices[lr.index];
+                    let item = &items[global_idx];
+                    let unit_tw = t_metrics.measure_unit_width(&item.title);
+                    out_tiles.push(fit_tile_typography(
+                        global_idx, lr.rect, item, unit_tw, total_area, t_metrics, s_metrics,
+                    ));
+                }
+            }
+            TreemapFitMode::PruneToFitTitle => {
+                let group_limit = fit_scratch.flat.weights.len();
+                fit_scratch.flat.unit_title_w.clear();
+                fit_scratch.flat.unit_title_w.reserve(group_limit);
+                for &global_idx in &fit_scratch.child_indices {
+                    fit_scratch
+                        .flat
+                        .unit_title_w
+                        .push(t_metrics.measure_unit_width(&items[global_idx].title));
+                }
+                for k in (1..=group_limit).rev() {
+                    compute_treemap_layout_with_scratch(
+                        &fit_scratch.flat.weights[..k],
+                        child_bounds,
+                        TREEMAP_GUTTER,
+                        &mut fit_scratch.flat.norm_items,
+                        scratch,
+                    );
+                    let all_fit = !scratch.is_empty()
+                        && scratch.iter().all(|lr| {
+                            let global_idx = fit_scratch.child_indices[lr.index];
+                            tile_avail_if_title_fits(
+                                lr.rect,
+                                &items[global_idx].title,
+                                fit_scratch.flat.unit_title_w[lr.index],
+                                t_metrics,
+                            )
+                            .is_some()
+                        });
+                    if !all_fit {
+                        continue;
+                    }
+                    out_groups.push(TreemapFittedGroup {
+                        group_index: g_idx,
+                        rect: r,
+                        show_header,
+                    });
+                    out_tiles.reserve(scratch.len());
+                    for lr in scratch.iter() {
+                        let global_idx = fit_scratch.child_indices[lr.index];
+                        out_tiles.push(fit_tile_typography(
+                            global_idx,
+                            lr.rect,
+                            &items[global_idx],
+                            fit_scratch.flat.unit_title_w[lr.index],
+                            total_area,
+                            t_metrics,
+                            s_metrics,
+                        ));
+                    }
+                    break;
+                }
+            }
         }
     }
 }
@@ -1050,6 +1163,26 @@ pub fn fit_grouped_treemap(
     out_groups: &mut Vec<TreemapFittedGroup>,
     out_tiles: &mut Vec<TreemapFittedTile>,
 ) {
+    fit_grouped_treemap_with_mode(
+        items,
+        groups,
+        bounds,
+        max_tiles,
+        TreemapFitMode::PruneToFitTitle,
+        out_groups,
+        out_tiles,
+    );
+}
+
+pub fn fit_grouped_treemap_with_mode(
+    items: &[TreemapItem],
+    groups: &[TreemapGroup],
+    bounds: LogicalRect,
+    max_tiles: usize,
+    fit_mode: TreemapFitMode,
+    out_groups: &mut Vec<TreemapFittedGroup>,
+    out_tiles: &mut Vec<TreemapFittedTile>,
+) {
     let mut fit_scratch = TreemapGroupedScratch::default();
     let mut scratch = Vec::new();
     fit_grouped_treemap_with_scratch(
@@ -1057,6 +1190,7 @@ pub fn fit_grouped_treemap(
         groups,
         bounds,
         max_tiles,
+        fit_mode,
         &mut fit_scratch,
         &mut scratch,
         out_groups,
@@ -1135,7 +1269,10 @@ fn tile_layout(rect: LogicalRect) -> LayoutStyle {
         .absolute()
         .inset_xy(rect.origin.x, rect.origin.y)
         .size(rect.size.width, rect.size.height)
-        .padding(LogicalEdges::xy(px(TILE_PAD_X), px(TILE_PAD_Y)))
+        .padding(LogicalEdges::xy(
+            px(tile_pad_x(rect.size.width.0)),
+            px(TILE_PAD_Y),
+        ))
         .gap(px(0.0), px(TILE_LINE_GAP))
         .align_center()
         .justify_center()
@@ -1574,12 +1711,7 @@ impl TreemapPool {
         fit_mode: TreemapFitMode,
         hovered: Option<usize>,
     ) -> &[TreemapFittedTile] {
-        let eff_mode = if groups.is_empty() {
-            fit_mode
-        } else {
-            TreemapFitMode::KeepAllHideOverflowLabels
-        };
-        if !self.can_reuse_fitted(items, groups, size, max_tiles, eff_mode) {
+        if !self.can_reuse_fitted(items, groups, size, max_tiles, fit_mode) {
             let bounds = LogicalRect::new(px(0.0), px(0.0), size.width, size.height);
             if groups.is_empty() {
                 self.fitted_groups.clear();
@@ -1588,7 +1720,7 @@ impl TreemapPool {
                     bounds,
                     TREEMAP_GUTTER,
                     max_tiles,
-                    eff_mode,
+                    fit_mode,
                     &mut self.fit_scratch.flat,
                     &mut self.layout_scratch,
                     &mut self.fitted,
@@ -1599,13 +1731,14 @@ impl TreemapPool {
                     groups,
                     bounds,
                     max_tiles,
+                    fit_mode,
                     &mut self.fit_scratch,
                     &mut self.layout_scratch,
                     &mut self.fitted_groups,
                     &mut self.fitted,
                 );
             }
-            self.store_fit_cache(items, groups, size, max_tiles, eff_mode);
+            self.store_fit_cache(items, groups, size, max_tiles, fit_mode);
         }
 
         self.sync_group_slots(ctx, groups);
@@ -1825,7 +1958,11 @@ impl TreemapPool {
             if slot_idx < self.slots.len() {
                 let slot = &mut self.slots[slot_idx];
                 slot.bound_index.set(Some(ft.index));
-                if slot.hidden || !rect_close(slot.rect, ft.rect) {
+                if slot.hidden
+                    || !rect_close(slot.rect, ft.rect)
+                    || (tile_pad_x(slot.rect.size.width.0) - tile_pad_x(ft.rect.size.width.0)).abs()
+                        > 1e-4
+                {
                     ctx.set_layout_style(slot.tile_node, tile_layout(ft.rect));
                     slot.rect = ft.rect;
                     slot.hidden = false;

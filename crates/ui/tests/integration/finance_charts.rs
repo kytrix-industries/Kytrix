@@ -16,15 +16,17 @@ use ui::{
             mount_clamped_tooltip, push_horizontal_grid, push_vertical_crosshair,
         },
         treemap::{
-            TREEMAP_GUTTER, TreemapCallbacks, TreemapColor, TreemapFitMode, TreemapGroup,
-            TreemapItem, TreemapPool, TreemapView, compute_treemap_layout,
-            compute_treemap_layout_into, fit_grouped_treemap, fit_treemap_top_k,
+            COMPACT_TILE_PAD_X, MIN_TITLE_FS, TILE_PAD_X, TILE_PAD_Y, TREEMAP_GUTTER,
+            TreemapCallbacks, TreemapColor, TreemapFitMode, TreemapGroup, TreemapItem, TreemapPool,
+            TreemapView, compute_treemap_layout, compute_treemap_layout_into, fit_grouped_treemap,
+            fit_grouped_treemap_with_mode, fit_treemap_top_k, tile_pad_x,
         },
     },
     headless::{HeadlessApp, HeadlessBackend},
     kit::{context::UiContext, surface::CanvasRoot},
-    math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
+    math::{LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     style::LayoutStyle,
+    text::shaper::TextShaper,
     theme::{TextRole, Theme},
 };
 
@@ -109,7 +111,182 @@ fn nice_scale_plot_rect_treemap_layout_and_top_k_fit() {
     let mut ft = Vec::new();
     fit_grouped_treemap(&items, &groups, bounds, 12, &mut fg, &mut ft);
     assert_eq!(fg.len(), 2);
+    assert!(!ft.is_empty());
+    assert!(ft.iter().all(|t| t.title_font_size.is_some()));
+
+    fit_grouped_treemap_with_mode(
+        &items,
+        &groups,
+        bounds,
+        12,
+        TreemapFitMode::KeepAllHideOverflowLabels,
+        &mut fg,
+        &mut ft,
+    );
+    assert_eq!(fg.len(), 2);
     assert_eq!(ft.len(), 12);
+}
+
+#[test]
+fn treemap_narrow_wday_and_grouped_prune_fit_modes() {
+    assert_eq!(MIN_TITLE_FS, 8.0);
+    assert_eq!(tile_pad_x(34.0), COMPACT_TILE_PAD_X);
+    assert_eq!(tile_pad_x(56.0), TILE_PAD_X);
+
+    let items = vec![
+        TreemapItem {
+            id: "NVDA".into(),
+            title: "NVDA".into(),
+            subtitle: "+4.20%".into(),
+            detail: "$28.4B".into(),
+            weight: 300.0,
+            color: TreemapColor::up(0.9),
+            highlighted: false,
+            dimmed: false,
+        },
+        TreemapItem {
+            id: "WDAY".into(),
+            title: "WDAY".into(),
+            subtitle: "2.1x".into(),
+            detail: "".into(),
+            weight: 35.0,
+            color: TreemapColor::relative_volume(2.1, 3.0),
+            highlighted: false,
+            dimmed: false,
+        },
+        TreemapItem {
+            id: "TAIL".into(),
+            title: "VERYLONGUNFITTABLETAIL".into(),
+            subtitle: "-1.50%".into(),
+            detail: "".into(),
+            weight: 0.5,
+            color: TreemapColor::down(0.6),
+            highlighted: false,
+            dimmed: false,
+        },
+        TreemapItem {
+            id: "TINYGRP".into(),
+            title: "EXTREMELYLONGTICKER".into(),
+            subtitle: "+0.20%".into(),
+            detail: "".into(),
+            weight: 6.0,
+            color: TreemapColor::Neutral,
+            highlighted: false,
+            dimmed: false,
+        },
+    ];
+    let groups = vec![
+        TreemapGroup {
+            id: "tech".into(),
+            title: "Technology".into(),
+            meta: "+2.8%".into(),
+            color: TreemapColor::up(0.7),
+            weight: 335.5,
+            items_range: 0..3,
+        },
+        TreemapGroup {
+            id: "micro".into(),
+            title: "Micro".into(),
+            meta: "+0.2%".into(),
+            color: TreemapColor::Neutral,
+            weight: 6.0,
+            items_range: 3..4,
+        },
+    ];
+
+    let mut scratch = Vec::new();
+    let mut fitted = Vec::new();
+    fit_treemap_top_k(
+        &items[1..2],
+        LogicalRect::new(px(0.0), px(0.0), px(36.0), px(112.0)),
+        TREEMAP_GUTTER,
+        1,
+        &mut scratch,
+        &mut fitted,
+    );
+    assert_eq!(fitted.len(), 1);
+    let wday_fs = fitted[0].title_font_size.expect("WDAY 34x110 fits");
+    assert!(wday_fs >= MIN_TITLE_FS);
+
+    let mut fg = Vec::new();
+    let mut ft = Vec::new();
+    let bounds = LogicalRect::new(px(0.0), px(0.0), px(420.0), px(260.0));
+    fit_grouped_treemap(&items, &groups, bounds, 20, &mut fg, &mut ft);
+    assert_eq!(fg.len(), 1);
+    assert_eq!(fg[0].group_index, 0);
+    assert_eq!(ft.len(), 2);
+    assert!(ft.iter().all(|t| t.title_font_size.is_some()));
+
+    fit_grouped_treemap_with_mode(
+        &items,
+        &groups,
+        bounds,
+        20,
+        TreemapFitMode::KeepAllHideOverflowLabels,
+        &mut fg,
+        &mut ft,
+    );
+    assert_eq!(fg.len(), 2);
+    assert_eq!(ft.len(), 4);
+
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "treemap-int-wday",
+            LogicalSize::new(px(460.0), px(300.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let mut pool = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column().fill());
+        let mut pool = TreemapPool::mount(&mut ctx, root, TreemapCallbacks::default());
+        let f = pool.sync_with_mode(
+            &mut ctx,
+            &items,
+            &groups,
+            LogicalSize::new(px(420.0), px(260.0)),
+            20,
+            TreemapFitMode::PruneToFitTitle,
+            None,
+        );
+        assert!(f.iter().all(|t| t.title_font_size.is_some()));
+        assert_eq!(pool.fitted_groups().len(), 1);
+        pool
+    };
+    let _ = app.step_window(wid, 16.0).expect("step");
+
+    let mut shaper = TextShaper::new();
+    {
+        let w = app.window(wid).expect("w");
+        let tile_nodes = w.children(pool.tiles_layer());
+        for (idx, ft) in pool.fitted().iter().enumerate() {
+            let pad = tile_pad_x(ft.rect.size.width.0);
+            assert_eq!(
+                w.layout_style(tile_nodes[idx]).expect("ls").taffy.padding,
+                LayoutStyle::default()
+                    .padding(LogicalEdges::xy(px(pad), px(TILE_PAD_Y)))
+                    .taffy
+                    .padding
+            );
+            let title_node = w.children(tile_nodes[idx])[0];
+            let content = w.text_content(title_node).expect("txt");
+            let style = content.style_override.as_ref().expect("st");
+            let shaped = shaper.shape(&content.text, &[], style, None);
+            assert!(shaped.width <= ft.rect.size.width.0 - 2.0 * pad);
+            assert!(shaped.height <= ft.rect.size.height.0 - 2.0 * TILE_PAD_Y);
+        }
+    }
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        pool.set_hovered(w, &theme, &items, Some(1));
+        pool.sync_visual_states(w, &theme, &items, Some(1));
+    }
+    let hov = app.step_window(wid, 16.0).expect("hover");
+    assert!(!hov.did_layout);
 }
 
 #[test]

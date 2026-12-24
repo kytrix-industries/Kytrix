@@ -68,12 +68,14 @@ const US_LAYOUT_SEG_BREAKPOINT_PX: f32 = 860.0;
 const LEGEND_HIDE_BREAKPOINT_PX: f32 = 380.0;
 const WIDE_VENUE_SELECT_W_PX: f32 = 124.0;
 const NARROW_VENUE_SELECT_W_PX: f32 = 92.0;
+const US_UNIVERSE_SELECT_W_PX: f32 = 124.0;
 const WIDE_SEARCH_W_PX: f32 = 136.0;
 const NARROW_SEARCH_W_PX: f32 = 96.0;
 const SELECT_POPUP_MIN_WIDTH_PX: f32 = 164.0;
 const COUNTDOWN_BOX_WIDTH_PX: f32 = 44.0;
 const OPTIONS_POPOVER_WIDTH_PX: f32 = 284.0;
 const POPOVER_SELECT_WIDTH_PX: f32 = 116.0;
+const POPOVER_SELECT_POPUP_MIN_WIDTH_PX: f32 = 152.0;
 const RATIO_BAR_WIDTH_PX: f32 = 48.0;
 const LEGEND_SWATCH_W_PX: f32 = 10.0;
 const LEGEND_SWATCH_H_PX: f32 = 8.0;
@@ -719,7 +721,8 @@ pub fn mount_body(
         }),
     )
     .size(ControlSize::Xs)
-    .fit_content(true)
+    .width(px(US_UNIVERSE_SELECT_W_PX))
+    .popup_min_width(px(SELECT_POPUP_MIN_WIDTH_PX))
     .mount_with(ctx, us_universe_slot, move |idx| {
         let u = UsUniverseKind::ALL
             .get(idx)
@@ -1209,6 +1212,7 @@ pub fn toggle_options_popover(
                                     Select::new(opts, Some(config.perps.size_metric.index()))
                                         .size(ControlSize::Xs)
                                         .width(px(POPOVER_SELECT_WIDTH_PX))
+                                        .popup_min_width(px(POPOVER_SELECT_POPUP_MIN_WIDTH_PX))
                                         .mount_with(c2, slot, move |idx| {
                                             q.borrow_mut().push(UiAction::SetPerpSizeMetric(
                                                 PerpSizeMetric::from_index(idx),
@@ -1232,6 +1236,7 @@ pub fn toggle_options_popover(
                                     Select::new(opts, Some(config.perps.color_metric.index()))
                                         .size(ControlSize::Xs)
                                         .width(px(POPOVER_SELECT_WIDTH_PX))
+                                        .popup_min_width(px(POPOVER_SELECT_POPUP_MIN_WIDTH_PX))
                                         .mount_with(c2, slot, move |idx| {
                                             q.borrow_mut().push(UiAction::SetPerpColorMetric(
                                                 PerpColorMetric::from_index(idx),
@@ -1255,6 +1260,7 @@ pub fn toggle_options_popover(
                                     Select::new(opts, Some(config.us_stocks.size_metric.index()))
                                         .size(ControlSize::Xs)
                                         .width(px(POPOVER_SELECT_WIDTH_PX))
+                                        .popup_min_width(px(POPOVER_SELECT_POPUP_MIN_WIDTH_PX))
                                         .mount_with(c2, slot, move |idx| {
                                             q.borrow_mut().push(UiAction::SetEquitySizeMetric(
                                                 EquitySizeMetric::from_index(idx),
@@ -1278,6 +1284,7 @@ pub fn toggle_options_popover(
                                     Select::new(opts, Some(config.us_stocks.color_metric.index()))
                                         .size(ControlSize::Xs)
                                         .width(px(POPOVER_SELECT_WIDTH_PX))
+                                        .popup_min_width(px(POPOVER_SELECT_POPUP_MIN_WIDTH_PX))
                                         .mount_with(c2, slot, move |idx| {
                                             q.borrow_mut().push(UiAction::SetEquityColorMetric(
                                                 EquityColorMetric::from_index(idx),
@@ -1301,6 +1308,7 @@ pub fn toggle_options_popover(
                                     Select::new(opts, Some(config.us_stocks.layout_mode.index()))
                                         .size(ControlSize::Xs)
                                         .width(px(POPOVER_SELECT_WIDTH_PX))
+                                        .popup_min_width(px(POPOVER_SELECT_POPUP_MIN_WIDTH_PX))
                                         .mount_with(c2, slot, move |idx| {
                                             q.borrow_mut().push(UiAction::SetEquityLayoutMode(
                                                 EquityLayoutMode::from_index(idx),
@@ -1333,6 +1341,7 @@ pub fn toggle_options_popover(
                         Select::new(scale_opts, Some(config.area_scale.index()))
                             .size(ControlSize::Xs)
                             .width(px(POPOVER_SELECT_WIDTH_PX))
+                            .popup_min_width(px(POPOVER_SELECT_POPUP_MIN_WIDTH_PX))
                             .mount_with(c2, slot, move |idx| {
                                 q_sc.borrow_mut()
                                     .push(UiAction::SetAreaScale(AreaScaleMode::from_index(idx)));
@@ -1353,6 +1362,7 @@ pub fn toggle_options_popover(
                         Select::new(limit_opts, Some(config.tile_limit.index()))
                             .size(ControlSize::Xs)
                             .width(px(POPOVER_SELECT_WIDTH_PX))
+                            .popup_min_width(px(POPOVER_SELECT_POPUP_MIN_WIDTH_PX))
                             .mount_with(c2, slot, move |idx| {
                                 q_lim
                                     .borrow_mut()
@@ -1375,6 +1385,7 @@ pub fn toggle_options_popover(
                             Select::new(cad_opts, Some(config.refresh_cadence.index()))
                                 .size(ControlSize::Xs)
                                 .width(px(POPOVER_SELECT_WIDTH_PX))
+                                .popup_min_width(px(POPOVER_SELECT_POPUP_MIN_WIDTH_PX))
                                 .mount_with(c2, slot, move |idx| {
                                     q_cad.borrow_mut().push(UiAction::SetRefreshCadence(
                                         RefreshCadence::from_index(idx),
@@ -2098,19 +2109,13 @@ pub fn sync_body(ctx: &mut UiContext<'_>, handles: &mut BodyHandles, state: &Bod
                 }));
             handles.cached_scene_version = state.scene_version;
         }
-        let fit_mode =
-            if !handles.treemap_groups.is_empty() || state.config.tile_limit != TileLimit::Top30 {
-                TreemapFitMode::KeepAllHideOverflowLabels
-            } else {
-                TreemapFitMode::PruneToFitTitle
-            };
         handles.treemap_pool.sync_with_mode(
             ctx,
             &handles.treemap_items,
             &handles.treemap_groups,
             stage_size,
             state.config.tile_limit.count(),
-            fit_mode,
+            TreemapFitMode::PruneToFitTitle,
             state.hovered,
         );
     } else if !handles.treemap_items.is_empty() {

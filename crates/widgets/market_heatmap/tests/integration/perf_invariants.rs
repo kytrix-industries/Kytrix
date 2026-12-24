@@ -510,11 +510,11 @@ fn market_heatmap_structural_invariants() {
     harness.pump_frames(3, 16.6);
 
     let mut grouped_trunc_violations =
-        count_title_truncation_violations(&harness, &mut shaper, false);
+        count_title_truncation_violations(&harness, &mut shaper, true);
     for (w, h) in [(960.0f32, 640.0f32), (640.0, 420.0), (1280.0, 800.0)] {
         harness.resize(w, h);
         harness.pump_frames(3, 16.6);
-        grouped_trunc_violations += count_title_truncation_violations(&harness, &mut shaper, false);
+        grouped_trunc_violations += count_title_truncation_violations(&harness, &mut shaper, true);
     }
 
     let fetches_before_tab_switches = rig.total_all_fetches();
