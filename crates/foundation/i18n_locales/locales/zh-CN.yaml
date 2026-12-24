@@ -674,7 +674,6 @@ widget:
       us_body: 由 7 项美股情绪因子在交易日合成（0–100），涵盖标普500动量、市场广度、看跌/看涨期权比、VIX、避险需求与垃圾债利差。
       us_title: 美股恐惧与贪婪指数 (CNN)
     overlay:
-      auto_default: 自动默认
       choose_symbol: 选择标的
       configure_credentials: "配置 %{venue} 凭证"
       connect_venue: "连接 %{venue}"
@@ -687,6 +686,7 @@ widget:
       price_loading: 加载价格中
       price_scale: 价格刻度
       price_unavailable: 连接 Binance、OKX、Hyperliquid 或长桥后可加载价格数据。
+      reset: 重置
       symbol_label: 叠加标的
       symbol_placeholder: 选择标的...
       zone_bands: 情绪分区

@@ -305,12 +305,13 @@ fn reference_points_cnn_factor_and_aligned_price_series() {
 
     let aligned = AlignedPriceSeries::align_candles(
         SentimentMarket::Crypto,
-        btc,
+        btc.clone(),
         SmolStr::new_static("BTC"),
         &s_days,
         &candles,
     );
     assert_eq!(aligned.valid_count, 3);
+    assert_eq!(aligned.earliest_candle_day, Some(20_500));
     assert_eq!(aligned.closes[0], Some(110.0));
     assert_eq!(aligned.closes[1], Some(121.0));
     assert_eq!(aligned.closes[2], Some(121.0));
@@ -327,4 +328,52 @@ fn reference_points_cnn_factor_and_aligned_price_series() {
         Some((110.0_f64.ln(), 121.0_f64.ln()))
     );
     assert_eq!(aligned.price_range_for_window(3, 4, false), None);
+
+    let empty_aligned = AlignedPriceSeries::align_candles(
+        SentimentMarket::Crypto,
+        btc,
+        SmolStr::new_static("BTC"),
+        &s_days,
+        &[],
+    );
+    assert_eq!(empty_aligned.earliest_candle_day, None);
+    assert_eq!(empty_aligned.valid_count, 0);
+}
+
+fn make_candle_day(day: i32, close: i64) -> Candle {
+    Candle {
+        open_time: UnixMillis::new(i64::from(day) * MS_PER_DAY).expect("ts"),
+        open: Decimal::new(close, 0),
+        high: Decimal::new(close, 0),
+        low: Decimal::new(close, 0),
+        close: Decimal::new(close, 0),
+        volume: Decimal::ONE,
+        quote_volume: Decimal::ZERO,
+        is_closed: true,
+    }
+}
+
+#[test]
+fn merge_sorted_candles_sorts_dedups_keeping_latest_and_counts_delta() {
+    let mut existing = vec![make_candle_day(20_010, 100), make_candle_day(20_020, 200)];
+    assert_eq!(merge_sorted_candles(&mut existing, &[]), 0);
+
+    let older_and_overlap = vec![
+        make_candle_day(20_005, 50),
+        make_candle_day(20_010, 105),
+        make_candle_day(20_002, 20),
+    ];
+    let added = merge_sorted_candles(&mut existing, &older_and_overlap);
+    assert_eq!(added, 2);
+    assert_eq!(existing.len(), 4);
+    assert_eq!(existing[0].open_time.as_i64(), 20_002 * MS_PER_DAY);
+    assert_eq!(existing[1].open_time.as_i64(), 20_005 * MS_PER_DAY);
+    assert_eq!(existing[2].open_time.as_i64(), 20_010 * MS_PER_DAY);
+    assert_eq!(existing[2].close, Decimal::new(105, 0));
+    assert_eq!(existing[3].open_time.as_i64(), 20_020 * MS_PER_DAY);
+
+    let duplicate_only = vec![make_candle_day(20_020, 220)];
+    assert_eq!(merge_sorted_candles(&mut existing, &duplicate_only), 0);
+    assert_eq!(existing.len(), 4);
+    assert_eq!(existing[3].close, Decimal::new(220, 0));
 }

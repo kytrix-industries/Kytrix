@@ -57,8 +57,11 @@ fn viewport_presets_zoom_pan_reconcile_and_locate_expand() {
     assert_eq!(e30, 500);
     assert_eq!(s30, 500 - 31);
 
-    assert!(vp.zoom_at(0.5, 180.0));
-    assert!(vp.end_idx - vp.start_idx < 30.0);
+    assert!(vp.zoom_at(0.5, -180.0));
+    let zoomed_in_span = vp.end_idx - vp.start_idx;
+    assert!(zoomed_in_span < 30.0);
+    assert!(vp.zoom_at(0.5, 90.0));
+    assert!(vp.end_idx - vp.start_idx > zoomed_in_span);
     assert!(!vp.zoom_at(0.5, 0.0));
     assert!(!vp.zoom_at(0.5, f64::NAN));
 
@@ -67,7 +70,11 @@ fn viewport_presets_zoom_pan_reconcile_and_locate_expand() {
     assert!(!vp.is_at_latest());
 
     let (init_s, init_e) = (vp.start_idx, vp.end_idx);
+    let init_span = init_e - init_s;
     assert!(vp.zoom_from_xaxis_drag(init_s, init_e, -80.0, 0.5));
+    assert!(vp.end_idx - vp.start_idx < init_span);
+    assert!(vp.zoom_from_xaxis_drag(init_s, init_e, 80.0, 0.5));
+    assert!(vp.end_idx - vp.start_idx > init_span);
 
     let expanded = vp.locate_history_index(100, &days, SentimentRangePreset::D30);
     assert_eq!(expanded, Some(SentimentRangePreset::All));

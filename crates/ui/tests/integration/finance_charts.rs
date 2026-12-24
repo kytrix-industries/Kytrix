@@ -2,8 +2,8 @@ use std::{cell::RefCell, rc::Rc};
 
 use ui::{
     chart::{
-        ActiveBarGlow, ActiveBarGlowShape, BarInstance, ChartContent, ChartLayer, ColoredMesh,
-        ColoredVertex, DiscInstance, PolylineLayer, TessellatedChart,
+        ActiveBarGlow, ActiveBarGlowShape, ArcLayer, BarInstance, ChartContent, ChartLayer,
+        ColoredMesh, ColoredVertex, DiscInstance, PolylineLayer, TessellatedChart,
     },
     color::Color,
     finance::{
@@ -26,9 +26,9 @@ use ui::{
     },
     headless::{HeadlessApp, HeadlessBackend},
     kit::{context::UiContext, surface::CanvasRoot},
-    math::{LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
+    math::{LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, clamp_f32, px},
     style::LayoutStyle,
-    text::shaper::TextShaper,
+    text::shaper::{TextAlign, TextOverflow, TextShaper, TextWrap},
     theme::{TextRole, Theme},
 };
 
@@ -863,6 +863,19 @@ fn arc_gauge_analytical_aa_zero_mesh_hollow_ring_and_palette_diff() {
             !arc.layers.iter().any(|l| matches!(l, ChartLayer::Mesh(_))),
             "arc_node must contain zero ChartLayer::Mesh"
         );
+        let arc_layers: Vec<&ArcLayer> = arc
+            .layers
+            .iter()
+            .filter_map(|l| match l {
+                ChartLayer::Arc(a) => Some(a),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(arc_layers.len(), 6);
+        assert!(arc_layers[0].round_start && arc_layers[0].round_end);
+        assert!(arc_layers[1].round_start && !arc_layers[1].round_end);
+        assert!(arc_layers[5].round_end && !arc_layers[5].round_start);
+        assert_eq!(arc_layers.iter().filter(|a| a.glow.is_some()).count(), 1);
         let arc_polylines: Vec<&PolylineLayer> = arc
             .layers
             .iter()
@@ -871,10 +884,10 @@ fn arc_gauge_analytical_aa_zero_mesh_hollow_ring_and_palette_diff() {
                 _ => None,
             })
             .collect();
-        assert!(arc_polylines.len() >= 12);
-        assert_eq!(
-            arc_polylines.iter().filter(|pl| pl.glow.is_some()).count(),
-            1
+        assert!(
+            arc_polylines
+                .iter()
+                .all(|pl| pl.points.len() == 2 && pl.glow.is_none())
         );
         assert!(
             !arc_polylines.iter().any(|pl| pl.color.with_opacity(1.0)
@@ -882,6 +895,17 @@ fn arc_gauge_analytical_aa_zero_mesh_hollow_ring_and_palette_diff() {
                 && (pl.stroke_width.0 - 3.5).abs() < 1e-3),
             "arc_node yesterday marker must not emit palette.canvas mask line"
         );
+        let arc_discs: Vec<&DiscInstance> = arc
+            .layers
+            .iter()
+            .filter_map(|l| match l {
+                ChartLayer::Discs(ds) => Some(ds.iter()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(arc_discs.len(), 1);
+        assert!((arc_discs[0].radius - 1.8).abs() < 1e-4);
 
         let needle = w.chart_content(gauge.needle_node()).expect("needle chart");
         assert!(
@@ -998,6 +1022,189 @@ fn arc_gauge_analytical_aa_zero_mesh_hollow_ring_and_palette_diff() {
 }
 
 #[test]
+fn arc_gauge_strict_horizontal_centering_and_zero_overdraw_pixels() {
+    use std::f32::consts::PI;
+
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "gauge-center",
+            LogicalSize::new(px(320.0), px(220.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+
+    let gauge = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, theme.clone());
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        ArcGauge::new(10.0, "Extreme Fear", px(280.0), px(180.0)).mount(&mut ctx, root)
+    };
+    let _ = app.step_window(wid, 16.0).expect("gauge render");
+
+    {
+        let w = app.window(wid).expect("w");
+        let root_r = w.node_screen_rect(gauge.root());
+        let score_r = w.node_screen_rect(gauge.score_node());
+        let label_r = w.node_screen_rect(gauge.label_node());
+        let readout = w.parent(gauge.score_node()).expect("readout parent");
+        let readout_style = w.layout_style(readout).expect("readout style");
+        let expected_pad_bottom = clamp_f32(180.0 * 0.14, 6.0, 15.0);
+        assert_eq!(
+            readout_style.taffy.padding,
+            LayoutStyle::default()
+                .padding(LogicalEdges::new(
+                    px(4.0),
+                    px(0.0),
+                    px(4.0),
+                    px(expected_pad_bottom)
+                ))
+                .taffy
+                .padding
+        );
+        assert!((score_r.size.width.0 - (root_r.size.width.0 - 8.0)).abs() <= 1.0);
+        assert!((label_r.size.width.0 - (root_r.size.width.0 - 8.0)).abs() <= 1.0);
+        assert!((score_r.center().x.0 - root_r.center().x.0).abs() <= 0.5);
+        assert!((label_r.center().x.0 - root_r.center().x.0).abs() <= 0.5);
+        assert!(label_r.bottom().0 <= root_r.bottom().0 - expected_pad_bottom + 1.0);
+
+        let score_st = w
+            .text_content(gauge.score_node())
+            .and_then(|c| c.style_override.as_ref())
+            .expect("score style");
+        assert_eq!(score_st.align, TextAlign::Center);
+        assert_eq!(score_st.wrap, TextWrap::NoWrap);
+
+        let label_st = w
+            .text_content(gauge.label_node())
+            .and_then(|c| c.style_override.as_ref())
+            .expect("label style");
+        assert_eq!(label_st.align, TextAlign::Center);
+        assert_eq!(label_st.wrap, TextWrap::NoWrap);
+        assert_eq!(label_st.overflow, TextOverflow::Ellipsis);
+        assert_eq!(label_st.max_lines, Some(1));
+
+        let arc = w.chart_content(gauge.arc_node()).expect("arc");
+        let groove = match &arc.layers[0] {
+            ChartLayer::Arc(a) => a,
+            _ => panic!("expected ArcLayer"),
+        };
+        assert!((groove.center.x.0 - 140.0).abs() < 1e-4);
+        assert!((groove.center.y.0 - 180.0 * 0.85).abs() < 1e-4);
+    }
+
+    let luma = |px_rgba: [u8; 4]| {
+        (0.2126 * f32::from(px_rgba[0])
+            + 0.7152 * f32::from(px_rgba[1])
+            + 0.0722 * f32::from(px_rgba[2]))
+            / 255.0
+    };
+
+    let rb_gauge = app.readback(wid).expect("gauge readback");
+    let root_r = app.window(wid).expect("w").node_screen_rect(gauge.root());
+    let g_cx = root_r.origin.x.0 + 140.0;
+    let g_cy = root_r.origin.y.0 + 180.0 * 0.85;
+    let g_outer_r = clamp_f32(280.0 * 0.43, 24.0, 180.0 * 0.72);
+    let g_thick = clamp_f32(g_outer_r * 0.145, 5.5, 10.5);
+    let g_mid_r = g_outer_r - g_thick * 0.5;
+    let g_bg = rb_gauge.pixel_at(4, 4);
+    let gauge_pts = [
+        (
+            (g_cx + g_mid_r * (1.92 * PI).cos()).round() as u32,
+            (g_cy + g_mid_r * (1.92 * PI).sin()).round() as u32,
+        ),
+        (
+            (g_cx + (g_mid_r - 2.0) * (1.995 * PI).cos()).round() as u32,
+            (g_cy + (g_mid_r - 2.0) * (1.995 * PI).sin()).round() as u32,
+        ),
+        ((g_cx + g_mid_r + 2.0).round() as u32, g_cy.round() as u32),
+    ];
+    let gauge_lumas: Vec<f32> = gauge_pts
+        .iter()
+        .map(|&(x, y)| luma(rb_gauge.pixel_at(x, y)))
+        .collect();
+    let bg_luma = luma(g_bg);
+    for &l in &gauge_lumas {
+        assert!((l - bg_luma).abs() > 10.0 / 255.0);
+    }
+    for i in 0..gauge_lumas.len() {
+        for j in (i + 1)..gauge_lumas.len() {
+            assert!(
+                (gauge_lumas[i] - gauge_lumas[j]).abs() <= 3.0 / 255.0,
+                "gauge overdraw luminance delta exceeded 3/255: {:?} -> {}",
+                gauge_lumas,
+                (gauge_lumas[i] - gauge_lumas[j]).abs()
+            );
+        }
+    }
+
+    let wid_arc = app
+        .create_window(
+            "arc-overdraw",
+            LogicalSize::new(px(320.0), px(220.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("arc win");
+    {
+        let w = app.window_mut(wid_arc).expect("w");
+        let mut ctx = UiContext::new(w, theme);
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let mut content = ChartContent::new();
+        content.push_arc(
+            ArcLayer::new(
+                LogicalPoint::new(px(160.0), px(120.0)),
+                60.0,
+                14.0,
+                PI,
+                PI * 1.75,
+                Color::srgb(0.9, 0.3, 0.2, 0.5),
+            )
+            .round_caps(true, true),
+        );
+        ctx.mount_chart(
+            root,
+            content,
+            LayoutStyle::default().size(px(320.0), px(220.0)),
+        );
+    }
+    let _ = app.step_window(wid_arc, 16.0).expect("arc render");
+    let rb_arc = app.readback(wid_arc).expect("arc readback");
+    let arc_bg_luma = luma(rb_arc.pixel_at(10, 10));
+    let arc_pts = [
+        (
+            (160.0 + 60.0 * (1.25 * PI).cos()).round() as u32,
+            (120.0 + 60.0 * (1.25 * PI).sin()).round() as u32,
+        ),
+        (
+            (160.0 + 56.5 * (1.01 * PI).cos()).round() as u32,
+            (120.0 + 56.5 * (1.01 * PI).sin()).round() as u32,
+        ),
+        (100, 123),
+        (
+            (160.0 + 60.0 * (1.75 * PI).cos() + 3.0 * (-(1.75 * PI).sin())).round() as u32,
+            (120.0 + 60.0 * (1.75 * PI).sin() + 3.0 * (1.75 * PI).cos()).round() as u32,
+        ),
+    ];
+    let arc_lumas: Vec<f32> = arc_pts
+        .iter()
+        .map(|&(x, y)| luma(rb_arc.pixel_at(x, y)))
+        .collect();
+    for &l in &arc_lumas {
+        assert!((l - arc_bg_luma).abs() > 15.0 / 255.0);
+    }
+    for i in 0..arc_lumas.len() {
+        for j in (i + 1)..arc_lumas.len() {
+            assert!(
+                (arc_lumas[i] - arc_lumas[j]).abs() <= 3.0 / 255.0,
+                "standalone arc overdraw luminance delta exceeded 3/255: {:?}",
+                arc_lumas
+            );
+        }
+    }
+}
+
+#[test]
 fn treemap_uniform_2px_spacing_and_scaled_typography_step() {
     assert_eq!(TREEMAP_GUTTER, 2.0);
     assert_eq!(TREEMAP_GROUP_GUTTER, 2.0);
@@ -1109,4 +1316,120 @@ fn treemap_uniform_2px_spacing_and_scaled_typography_step() {
     assert!(title_fs > 26.0 && title_fs <= MAX_TITLE_FS);
     assert!(sub_fs > 16.0 && sub_fs <= MAX_SUBTITLE_FS);
     assert!(det_fs > 13.0 && det_fs <= MAX_DETAIL_FS);
+}
+
+#[test]
+fn arc_gauge_boundary_thresholds_dpr_and_semi_transparent_readback() {
+    use std::f32::consts::PI;
+
+    let luma = |px_rgba: [u8; 4]| {
+        (0.2126 * f32::from(px_rgba[0])
+            + 0.7152 * f32::from(px_rgba[1])
+            + 0.0722 * f32::from(px_rgba[2]))
+            / 255.0
+    };
+
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let theme = Theme::dark();
+    let semi_bands = [
+        Color::srgb(0.92, 0.28, 0.28, 0.45),
+        Color::srgb(0.94, 0.62, 0.24, 0.45),
+        Color::srgb(0.88, 0.80, 0.30, 0.45),
+        Color::srgb(0.36, 0.82, 0.56, 0.45),
+        Color::srgb(0.18, 0.84, 0.64, 0.45),
+    ];
+
+    for dpr in [1.0_f32, 1.5, 2.0] {
+        for thresholds in [[100, 100, 100, 100], [0, 0, 0, 0]] {
+            for score in [0.0_f32, 100.0, f32::NAN] {
+                let wid = app
+                    .create_window(
+                        "gauge-boundary-dpr",
+                        LogicalSize::new(px(280.0), px(180.0)),
+                        ScaleFactor::new(dpr),
+                    )
+                    .expect("win");
+                let gauge = {
+                    let w = app.window_mut(wid).expect("w");
+                    let mut ctx = UiContext::new(w, theme.clone());
+                    let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+                    ArcGauge::new(score, "Boundary", px(240.0), px(150.0))
+                        .band_thresholds(thresholds)
+                        .band_colors(semi_bands)
+                        .mount(&mut ctx, root)
+                };
+                let _ = app.step_window(wid, 16.0).expect("render");
+                let arc = app
+                    .window(wid)
+                    .expect("w")
+                    .chart_content(gauge.arc_node())
+                    .expect("arc");
+                let arc_count = arc
+                    .layers
+                    .iter()
+                    .filter(|l| matches!(l, ChartLayer::Arc(_)))
+                    .count();
+                assert_eq!(arc_count, 2);
+                if let ChartLayer::Arc(band) = &arc.layers[1] {
+                    assert!(band.round_start && band.round_end);
+                } else {
+                    panic!("expected band ArcLayer");
+                }
+            }
+        }
+    }
+
+    for (score, sample_fracs) in [
+        (0.0_f32, [0.44_f32, 0.50, 0.56]),
+        (50.0, [0.003, 0.05, 0.12]),
+        (50.0, [0.88, 0.95, 0.997]),
+        (100.0, [0.44, 0.50, 0.56]),
+    ] {
+        let wid = app
+            .create_window(
+                "gauge-semi-readback",
+                LogicalSize::new(px(320.0), px(220.0)),
+                ScaleFactor::new(1.5),
+            )
+            .expect("win");
+        let gauge = {
+            let w = app.window_mut(wid).expect("w");
+            let mut ctx = UiContext::new(w, theme.clone());
+            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            ArcGauge::new(score, "Readback", px(280.0), px(180.0))
+                .band_colors(semi_bands)
+                .mount(&mut ctx, root)
+        };
+        let _ = app.step_window(wid, 16.0).expect("render");
+        let rb = app.readback(wid).expect("readback");
+        let root_r = app.window(wid).expect("w").node_screen_rect(gauge.root());
+        let g_cx = root_r.origin.x.0 + 140.0;
+        let g_cy = root_r.origin.y.0 + 180.0 * 0.85;
+        let g_outer_r = clamp_f32(280.0 * 0.43, 24.0, 180.0 * 0.72);
+        let g_thick = clamp_f32(g_outer_r * 0.145, 5.5, 10.5);
+        let g_mid_r = g_outer_r - g_thick * 0.5;
+        let bg_luma = luma(rb.pixel_at(4, 4));
+
+        let band_lumas: Vec<f32> = sample_fracs
+            .into_iter()
+            .map(|frac| {
+                let a = PI + PI * frac;
+                let px_x = ((g_cx + g_mid_r * a.cos()) * 1.5).round() as u32;
+                let px_y = ((g_cy + g_mid_r * a.sin()) * 1.5).round() as u32;
+                luma(rb.pixel_at(px_x, px_y))
+            })
+            .collect();
+        for &l in &band_lumas {
+            assert!((l - bg_luma).abs() > 8.0 / 255.0);
+        }
+        for i in 0..band_lumas.len() {
+            for j in (i + 1)..band_lumas.len() {
+                assert!(
+                    (band_lumas[i] - band_lumas[j]).abs() <= 4.0 / 255.0,
+                    "semi-transparent ArcGauge score={score} seam luminance delta {:?} exceeded 4/255",
+                    band_lumas
+                );
+            }
+        }
+    }
 }

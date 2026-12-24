@@ -5,11 +5,12 @@ use smol_str::{SmolStr, format_smolstr};
 use crate::{
     animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
     app::Window,
-    chart::{ChartContent, DiscInstance, PolylineLayer},
+    chart::{ArcLayer, ChartContent, DiscInstance, PolylineLayer},
     color::Color,
     kit::context::{UiContext, col_g, ls},
-    math::{LogicalEdges, LogicalPoint, LogicalPx, px},
+    math::{LogicalEdges, LogicalPoint, LogicalPx, clamp_f32, px},
     style::LayoutStyle,
+    text::shaper::{TextAlign, TextOverflow, TextWrap},
     theme::{TextRole, Theme},
     tree::NodeId,
 };
@@ -98,7 +99,6 @@ struct GaugeGeom {
     inner_r: f32,
     mid_r: f32,
     thick: f32,
-    cap_r: f32,
     dot_r: f32,
     needle_half: f32,
 }
@@ -108,13 +108,12 @@ fn compute_geom(width: LogicalPx, height: LogicalPx) -> Option<GaugeGeom> {
     if !(w.is_finite() && h.is_finite() && w >= MIN_GAUGE_WIDTH && h >= MIN_GAUGE_HEIGHT) {
         return None;
     }
-    let (cx, cy) = (w * 0.5, h * 0.84);
+    let (cx, cy) = (w * 0.5, h * 0.85);
     let outer_r = (w * 0.43).min(h * 0.72).max(24.0);
-    let thick = (outer_r * 0.145).clamp(5.5, 10.5);
+    let thick = clamp_f32(outer_r * 0.145, 5.5, 10.5);
     let inner_r = (outer_r - thick).max(8.0);
     let mid_r = outer_r - thick * 0.5;
-    let cap_r = thick * 0.5;
-    let dot_r = (thick * 0.55).clamp(3.2, 6.2);
+    let dot_r = clamp_f32(thick * 0.55, 3.2, 6.2);
     let needle_half = outer_r + dot_r + 16.0;
     Some(GaugeGeom {
         cx,
@@ -122,7 +121,6 @@ fn compute_geom(width: LogicalPx, height: LogicalPx) -> Option<GaugeGeom> {
         inner_r,
         mid_r,
         thick,
-        cap_r,
         dot_r,
         needle_half,
     })
@@ -137,11 +135,23 @@ fn host_layout(width: LogicalPx, height: LogicalPx) -> LayoutStyle {
         .overflow_hidden()
 }
 
-fn readout_layout(height: LogicalPx) -> LayoutStyle {
-    let pad_bottom = (height.value() * 0.08).clamp(4.0, 12.0);
-    col_g(2.0)
+fn readout_layout(width: LogicalPx, height: LogicalPx) -> LayoutStyle {
+    let pad_x = clamp_f32(width.value() * 0.5, 0.0, 4.0);
+    let pad_bottom = clamp_f32(height.value() * 0.14, 6.0, 15.0);
+    let base = col_g(2.0)
+        .width_percent(1.0)
         .align_center()
-        .padding(LogicalEdges::new(px(0.0), px(4.0), px(pad_bottom), px(4.0)))
+        .padding(LogicalEdges::new(
+            px(pad_x),
+            px(0.0),
+            px(pad_x),
+            px(pad_bottom),
+        ));
+    if width.value() > 0.0 && height.value() > 0.0 {
+        base
+    } else {
+        base.display_none()
+    }
 }
 
 fn arc_layout(width: LogicalPx, height: LogicalPx) -> LayoutStyle {
@@ -181,34 +191,18 @@ fn build_arc_chart(
         return content;
     };
     let p = &theme.palette;
+    let center = LogicalPoint::new(px(g.cx), px(g.cy));
 
     let groove_col = p.control.with_opacity(0.65);
-    let groove_w = g.thick + 2.5;
-    let groove_pts: Vec<LogicalPoint> = (0..=48)
-        .map(|s| {
-            let a = PI + PI * (s as f32 / 48.0);
-            let (sa, ca) = a.sin_cos();
-            LogicalPoint::new(px(g.cx + g.mid_r * ca), px(g.cy + g.mid_r * sa))
-        })
-        .collect();
-    content.push_polyline(PolylineLayer::new(groove_pts, px(groove_w), groove_col));
-    content.push_discs(vec![
-        DiscInstance::new(
-            LogicalPoint::new(px(g.cx - g.mid_r), px(g.cy)),
-            groove_w * 0.5,
-            groove_col,
-        ),
-        DiscInstance::new(
-            LogicalPoint::new(px(g.cx + g.mid_r), px(g.cy)),
-            groove_w * 0.5,
-            groove_col,
-        ),
-    ]);
+    content.push_arc(
+        ArcLayer::new(center, g.mid_r, g.thick + 2.5, PI, PI * 2.0, groove_col)
+            .round_caps(true, true),
+    );
 
     let [t0, t1, t2, t3] = sanitize_thresholds(thresholds);
     let spans = [(0, t0), (t0, t1), (t1, t2), (t2, t3), (t3, 100)];
-    let mut first_cap: Option<(f32, Color)> = None;
-    let mut last_cap: Option<(f32, Color)> = None;
+    let first_non_empty = spans.iter().position(|&(b0, b1)| b1 > b0);
+    let last_non_empty = spans.iter().rposition(|&(b0, b1)| b1 > b0);
 
     for (i, &(b0, b1)) in spans.iter().enumerate() {
         if b1 <= b0 {
@@ -218,43 +212,23 @@ fn build_arc_chart(
         let raw_a1 = PI + PI * (f32::from(b1) / 100.0);
         let span_rad = raw_a1 - raw_a0;
         let inset = BAND_GAP_RAD.min(span_rad * 0.39);
-        let (a0, a1) = (raw_a0 + inset, raw_a1 - inset);
-        let pts_count = (((a1 - a0) / PI) * 48.0).round().clamp(12.0, 36.0) as usize;
-        let pts: Vec<LogicalPoint> = (0..pts_count)
-            .map(|s| {
-                let a = a0 + (a1 - a0) * (s as f32 / (pts_count - 1) as f32);
-                let (sa, ca) = a.sin_cos();
-                LogicalPoint::new(px(g.cx + g.mid_r * ca), px(g.cy + g.mid_r * sa))
-            })
-            .collect();
+        let is_first = Some(i) == first_non_empty;
+        let is_last = Some(i) == last_non_empty;
+        let a0 = if is_first { raw_a0 } else { raw_a0 + inset };
+        let a1 = if is_last { raw_a1 } else { raw_a1 - inset };
         let is_active = i == active_band;
         let col = if is_active {
             band_colors[i]
         } else {
             band_colors[i].with_opacity(0.62)
         };
-        first_cap.get_or_insert((a0, col));
-        last_cap = Some((a1, col));
-        let mut line = PolylineLayer::new(pts, px(g.thick), col);
+        let mut arc =
+            ArcLayer::new(center, g.mid_r, g.thick, a0, a1, col).round_caps(is_first, is_last);
         if is_active {
-            line = line.with_glow(p.glow.line_width * 0.85, p.glow.line_alpha * 0.55);
+            arc = arc.with_glow(p.glow.line_width * 0.85, p.glow.line_alpha * 0.55);
         }
-        content.push_polyline(line);
+        content.push_arc(arc);
     }
-
-    let caps: Vec<DiscInstance> = [first_cap, last_cap]
-        .into_iter()
-        .flatten()
-        .map(|(a, col)| {
-            let (sa, ca) = a.sin_cos();
-            DiscInstance::new(
-                LogicalPoint::new(px(g.cx + g.mid_r * ca), px(g.cy + g.mid_r * sa)),
-                g.cap_r,
-                col,
-            )
-        })
-        .collect();
-    content.push_discs(caps);
 
     let tick_col = p.text_dim.with_opacity(0.65);
     let tick_r0 = (g.inner_r - 5.5).max(2.0);
@@ -592,7 +566,7 @@ impl ArcGaugeHandle {
             if window.is_alive(self.needle_node) {
                 let _ = window.set_layout_style(self.needle_node, needle_layout(next_w, next_h));
             }
-            let _ = window.set_layout_style(self.readout_node, readout_layout(next_h));
+            let _ = window.set_layout_style(self.readout_node, readout_layout(next_w, next_h));
         }
 
         if (size_changed || self.palette.arc_differs(&pal)) && window.is_alive(self.arc_node) {
@@ -725,18 +699,30 @@ impl ArcGauge {
             score_to_angle_rad(state.score),
         );
 
-        let readout_node = ctx.mount_box_plain(host, readout_layout(height));
-        let score_node = ctx.text(
+        let readout_node = ctx.mount_box_plain(host, readout_layout(width, height));
+        let mut score_style = ctx
+            .theme
+            .text_style(TextRole::DisplayKpi, ctx.theme.palette.text_primary);
+        score_style.align = TextAlign::Center;
+        score_style.wrap = TextWrap::NoWrap;
+        let score_node = ctx.mount_text_styled(
             readout_node,
             format_smolstr!("{}", rounded_score_u8(state.score)),
-            TextRole::DisplayKpi,
-            ctx.theme.palette.text_primary,
+            score_style,
+            ls().width_percent(1.0),
         );
-        let label_node = ctx.text(
+        let mut label_style = ctx
+            .theme
+            .text_style(TextRole::ControlLabel, palette.sentiment_scale[band_idx]);
+        label_style.align = TextAlign::Center;
+        label_style.wrap = TextWrap::NoWrap;
+        label_style.overflow = TextOverflow::Ellipsis;
+        label_style.max_lines = Some(1);
+        let label_node = ctx.mount_text_styled(
             readout_node,
             state.label.clone(),
-            TextRole::ControlLabel,
-            palette.sentiment_scale[band_idx],
+            label_style,
+            ls().width_percent(1.0),
         );
 
         ArcGaugeHandle {

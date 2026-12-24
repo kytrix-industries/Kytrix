@@ -22,13 +22,16 @@ use ui::runtime::types::Dispatcher;
 use widget::async_bridge::{ChannelSender, StreamScope, WidgetChannel};
 
 use crate::{
-    analytics::{AlignedPriceSeries, MS_PER_DAY},
+    analytics::{AlignedPriceSeries, MS_PER_DAY, merge_sorted_candles},
     config::{FearAndGreedConfig, SentimentMarket},
     model::{FearAndGreedError, FearAndGreedSnapshot},
 };
 
 const STREAM_EVENT_CAPACITY: usize = 32;
-const PRICE_EVENT_CAPACITY: usize = 16;
+const PRICE_EVENT_CAPACITY: usize = 64;
+pub const PRICE_PAGE_LIMIT: usize = 1000;
+pub const PRICE_BACKFILL_BUFFER_DAYS: i32 = 5;
+pub const MAX_BACKFILL_PAGES: usize = 32;
 const PRICE_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 pub const PRICE_CACHE_CAPACITY: usize = 8;
 
@@ -277,12 +280,15 @@ pub enum PriceOverlayStatus {
 
 #[derive(Clone, Debug)]
 pub enum PriceOverlayEvent {
-    Loaded {
+    Page {
         request_gen: u64,
         market: SentimentMarket,
         listing: ListingKey,
         catalog_generation: u64,
         candles: Arc<Vec<Candle>>,
+        target_start_day: i32,
+        done: bool,
+        exhausted: bool,
     },
     Failed {
         request_gen: u64,
@@ -300,6 +306,20 @@ struct PriceCacheEntry {
     series_len: usize,
     last_epoch_day: i32,
     aligned: Arc<AlignedPriceSeries>,
+    raw_candles: Vec<Candle>,
+    covered_from_day: i32,
+    earliest_open_time_ms: Option<i64>,
+    exhausted: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum PriceCacheLookup {
+    FullHit(Arc<AlignedPriceSeries>),
+    PartialHit {
+        aligned: Arc<AlignedPriceSeries>,
+        earliest_open_time_ms: Option<i64>,
+    },
+    Miss,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -308,48 +328,102 @@ pub struct AlignedPriceCache {
 }
 
 impl AlignedPriceCache {
-    pub fn get(
+    pub fn lookup(
         &mut self,
         market: SentimentMarket,
         listing: &ListingKey,
         catalog_generation: u64,
         series_len: usize,
         last_epoch_day: i32,
-    ) -> Option<Arc<AlignedPriceSeries>> {
-        let pos = self.entries.iter().position(|e| {
+        needed_start_day: i32,
+    ) -> PriceCacheLookup {
+        let Some(pos) = self.entries.iter().position(|e| {
             e.market == market
                 && &e.listing == listing
                 && e.catalog_generation == catalog_generation
                 && e.series_len == series_len
                 && e.last_epoch_day == last_epoch_day
-        })?;
-        let entry = self.entries.remove(pos)?;
+        }) else {
+            return PriceCacheLookup::Miss;
+        };
+        let Some(entry) = self.entries.remove(pos) else {
+            return PriceCacheLookup::Miss;
+        };
         let aligned = Arc::clone(&entry.aligned);
+        let full_hit = entry.exhausted || entry.covered_from_day <= needed_start_day;
+        let earliest_open_time_ms = entry.earliest_open_time_ms;
         self.entries.push_back(entry);
-        Some(aligned)
+        if full_hit {
+            PriceCacheLookup::FullHit(aligned)
+        } else {
+            PriceCacheLookup::PartialHit {
+                aligned,
+                earliest_open_time_ms,
+            }
+        }
     }
 
-    pub fn insert(
+    pub fn merge_page(
         &mut self,
         market: SentimentMarket,
+        listing: &ListingKey,
         catalog_generation: u64,
-        series_len: usize,
-        last_epoch_day: i32,
-        aligned: Arc<AlignedPriceSeries>,
-    ) {
-        self.entries
-            .retain(|e| !(e.market == market && e.listing == aligned.listing));
-        if self.entries.len() >= PRICE_CACHE_CAPACITY {
-            self.entries.pop_front();
-        }
-        self.entries.push_back(PriceCacheEntry {
+        epoch_days: &[i32],
+        page_candles: &[Candle],
+        exhausted: bool,
+    ) -> Arc<AlignedPriceSeries> {
+        let series_len = epoch_days.len();
+        let last_epoch_day = epoch_days.last().copied().unwrap_or(0);
+        let mut entry = if let Some(pos) = self.entries.iter().position(|e| {
+            e.market == market
+                && &e.listing == listing
+                && e.catalog_generation == catalog_generation
+                && e.series_len == series_len
+                && e.last_epoch_day == last_epoch_day
+        }) {
+            self.entries.remove(pos).expect("valid index")
+        } else {
+            self.entries
+                .retain(|e| !(e.market == market && &e.listing == listing));
+            if self.entries.len() >= PRICE_CACHE_CAPACITY {
+                self.entries.pop_front();
+            }
+            PriceCacheEntry {
+                market,
+                listing: listing.clone(),
+                catalog_generation,
+                series_len,
+                last_epoch_day,
+                aligned: Arc::new(AlignedPriceSeries::align_candles(
+                    market,
+                    listing.clone(),
+                    listing.symbol.clone(),
+                    epoch_days,
+                    &[],
+                )),
+                raw_candles: Vec::new(),
+                covered_from_day: i32::MAX,
+                earliest_open_time_ms: None,
+                exhausted: false,
+            }
+        };
+
+        merge_sorted_candles(&mut entry.raw_candles, page_candles);
+        let aligned = Arc::new(AlignedPriceSeries::align_candles(
             market,
-            listing: aligned.listing.clone(),
-            catalog_generation,
-            series_len,
-            last_epoch_day,
-            aligned,
-        });
+            listing.clone(),
+            listing.symbol.clone(),
+            epoch_days,
+            &entry.raw_candles,
+        ));
+        entry.aligned = Arc::clone(&aligned);
+        entry.earliest_open_time_ms = entry.raw_candles.first().map(|c| c.open_time.as_i64());
+        entry.covered_from_day = entry
+            .earliest_open_time_ms
+            .map_or(i32::MAX, |ms| ms.div_euclid(MS_PER_DAY) as i32);
+        entry.exhausted |= exhausted;
+        self.entries.push_back(entry);
+        aligned
     }
 
     pub fn retain_catalog_generation(&mut self, catalog_generation: u64) {
@@ -395,12 +469,13 @@ impl PriceOverlayService {
         self.next_request_gen
     }
 
-    pub fn fetch_candles(
+    pub fn fetch_candles_range(
         &mut self,
         market: SentimentMarket,
         listing: ListingKey,
         catalog_generation: u64,
-        epoch_days: &[i32],
+        target_start_day: i32,
+        initial_end_ms: i64,
     ) -> u64 {
         self.cancel();
         self.next_request_gen = self.next_request_gen.saturating_add(1);
@@ -408,55 +483,184 @@ impl PriceOverlayService {
         let epoch = self.channel.advance_epoch();
         let sender = self.channel.sender_for_epoch(epoch);
         let market_data = Arc::clone(&self.market_data);
-
-        let (start, end, limit) = build_candle_window(epoch_days);
-        let query = CandleQuery {
-            listing: listing.clone(),
-            timeframe: TimeFrame::Day1,
-            adjustment: Adjustment::None,
-            start,
-            end,
-            limit,
-        };
+        let buffered_start_ms =
+            i64::from(target_start_day - PRICE_BACKFILL_BUFFER_DAYS) * MS_PER_DAY;
 
         self.scope
             .start_or_replace((), move |_epoch, token| async move {
-                let outcome = tokio::select! {
-                    biased;
-                    () = token.cancelled() => return,
-                    res = timeout(PRICE_FETCH_TIMEOUT, market_data.candles(query)) => res,
-                };
-                match outcome {
-                    Ok(Ok(candles)) => {
+                let mut cursor_end_ms = initial_end_ms;
+                for page_idx in 0..MAX_BACKFILL_PAGES {
+                    let Some(end_ts) = UnixMillis::new(cursor_end_ms)
+                        .filter(|_| page_idx == 0 || cursor_end_ms > 0)
+                    else {
                         let _ = sender
-                            .send_event(PriceOverlayEvent::Loaded {
+                            .send_event(PriceOverlayEvent::Page {
                                 request_gen,
                                 market,
                                 listing,
                                 catalog_generation,
-                                candles: Arc::new(candles),
+                                candles: Arc::new(Vec::new()),
+                                target_start_day,
+                                done: true,
+                                exhausted: true,
                             })
                             .await;
-                    }
-                    Ok(Err(error)) => {
-                        let _ = sender
-                            .send_event(PriceOverlayEvent::Failed {
-                                request_gen,
-                                market,
-                                listing,
-                                error,
-                            })
-                            .await;
-                    }
-                    Err(_) => {
-                        let _ = sender
-                            .send_event(PriceOverlayEvent::Failed {
-                                request_gen,
-                                market,
-                                listing,
-                                error: MarketError::Timeout,
-                            })
-                            .await;
+                        break;
+                    };
+
+                    let query = CandleQuery {
+                        listing: listing.clone(),
+                        timeframe: TimeFrame::Day1,
+                        adjustment: Adjustment::None,
+                        start: None,
+                        end: Some(end_ts),
+                        limit: PRICE_PAGE_LIMIT,
+                    };
+
+                    let outcome = tokio::select! {
+                        biased;
+                        () = token.cancelled() => return,
+                        res = timeout(PRICE_FETCH_TIMEOUT, market_data.candles(query)) => res,
+                    };
+
+                    match outcome {
+                        Ok(Ok(page)) => {
+                            let Some(earliest_ms) = page.iter().map(|c| c.open_time.as_i64()).min()
+                            else {
+                                let _ = sender
+                                    .send_event(PriceOverlayEvent::Page {
+                                        request_gen,
+                                        market,
+                                        listing,
+                                        catalog_generation,
+                                        candles: Arc::new(Vec::new()),
+                                        target_start_day,
+                                        done: true,
+                                        exhausted: true,
+                                    })
+                                    .await;
+                                break;
+                            };
+
+                            if earliest_ms >= cursor_end_ms {
+                                let out_candles = if page_idx == 0 { page } else { Vec::new() };
+                                let _ = sender
+                                    .send_event(PriceOverlayEvent::Page {
+                                        request_gen,
+                                        market,
+                                        listing,
+                                        catalog_generation,
+                                        candles: Arc::new(out_candles),
+                                        target_start_day,
+                                        done: true,
+                                        exhausted: true,
+                                    })
+                                    .await;
+                                break;
+                            }
+
+                            if earliest_ms <= buffered_start_ms {
+                                let _ = sender
+                                    .send_event(PriceOverlayEvent::Page {
+                                        request_gen,
+                                        market,
+                                        listing,
+                                        catalog_generation,
+                                        candles: Arc::new(page),
+                                        target_start_day,
+                                        done: true,
+                                        exhausted: false,
+                                    })
+                                    .await;
+                                break;
+                            }
+
+                            if page_idx + 1 == MAX_BACKFILL_PAGES {
+                                let _ = sender
+                                    .send_event(PriceOverlayEvent::Page {
+                                        request_gen,
+                                        market,
+                                        listing,
+                                        catalog_generation,
+                                        candles: Arc::new(page),
+                                        target_start_day,
+                                        done: true,
+                                        exhausted: true,
+                                    })
+                                    .await;
+                                break;
+                            }
+
+                            if sender
+                                .send_event(PriceOverlayEvent::Page {
+                                    request_gen,
+                                    market,
+                                    listing: listing.clone(),
+                                    catalog_generation,
+                                    candles: Arc::new(page),
+                                    target_start_day,
+                                    done: false,
+                                    exhausted: false,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            cursor_end_ms = earliest_ms.saturating_sub(1);
+                        }
+                        Ok(Err(error)) => {
+                            if page_idx == 0 {
+                                let _ = sender
+                                    .send_event(PriceOverlayEvent::Failed {
+                                        request_gen,
+                                        market,
+                                        listing,
+                                        error,
+                                    })
+                                    .await;
+                            } else {
+                                let _ = sender
+                                    .send_event(PriceOverlayEvent::Page {
+                                        request_gen,
+                                        market,
+                                        listing,
+                                        catalog_generation,
+                                        candles: Arc::new(Vec::new()),
+                                        target_start_day,
+                                        done: true,
+                                        exhausted: false,
+                                    })
+                                    .await;
+                            }
+                            break;
+                        }
+                        Err(_) => {
+                            if page_idx == 0 {
+                                let _ = sender
+                                    .send_event(PriceOverlayEvent::Failed {
+                                        request_gen,
+                                        market,
+                                        listing,
+                                        error: MarketError::Timeout,
+                                    })
+                                    .await;
+                            } else {
+                                let _ = sender
+                                    .send_event(PriceOverlayEvent::Page {
+                                        request_gen,
+                                        market,
+                                        listing,
+                                        catalog_generation,
+                                        candles: Arc::new(Vec::new()),
+                                        target_start_day,
+                                        done: true,
+                                        exhausted: false,
+                                    })
+                                    .await;
+                            }
+                            break;
+                        }
                     }
                 }
             });
@@ -476,23 +680,6 @@ impl PriceOverlayService {
     pub fn shutdown(&mut self) {
         self.cancel();
     }
-}
-
-fn build_candle_window(epoch_days: &[i32]) -> (Option<UnixMillis>, Option<UnixMillis>, usize) {
-    let Some(&first_day) = epoch_days.first() else {
-        return (None, None, 365);
-    };
-    let Some(&last_day) = epoch_days.last() else {
-        return (None, None, 365);
-    };
-    let start_ms = i64::from(first_day - 4) * MS_PER_DAY;
-    let end_ms = i64::from(last_day + 2) * MS_PER_DAY;
-    let span_days = (last_day - first_day).max(1) as usize + 16;
-    (
-        UnixMillis::new(start_ms),
-        UnixMillis::new(end_ms),
-        span_days.clamp(64, 5000),
-    )
 }
 
 fn is_usable_candlestick_listing(info: &ListingInfo) -> bool {

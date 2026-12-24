@@ -7,8 +7,8 @@ use ui::{
     app::Window,
     controls::{
         button::{
-            Button, ButtonHandle, ButtonStyle, ButtonTone, SegmentedControl,
-            SegmentedControlHandle, SegmentedOption,
+            Button, ButtonHandle, ButtonTone, SegmentedControl, SegmentedControlHandle,
+            SegmentedOption,
         },
         forms::SettingRow,
         overlay::PopoverHandle,
@@ -66,6 +66,7 @@ pub enum ViewAction {
     OverviewPlotPointerUp,
     OverviewPlotWheel {
         position: LogicalPoint,
+        delta_x: f32,
         delta_y: f32,
     },
     OverviewXAxisPointerDown {
@@ -180,8 +181,6 @@ pub struct ShellToolbarHandle {
     pub range_select: SelectHandle,
     pub layers_slot: NodeId,
     pub layers_btn: ButtonHandle,
-    pub methodology_slot: NodeId,
-    pub methodology_btn: ButtonHandle,
     last_compact_toolbar: bool,
     last_market: SentimentMarket,
     last_us_view: UsStocksViewMode,
@@ -306,18 +305,6 @@ impl ShellToolbarHandle {
                 emit_action(&sink_layers, ViewAction::ToggleLayersPopover);
             });
 
-        let methodology_label = lang.text("widget.fear_and_greed.toolbar.methodology");
-        let methodology_slot =
-            ctx.mount_box(right_group, slot_layout(true), VisualStyle::default());
-        let sink_meth = Rc::clone(on_action);
-        let methodology_btn = Button::icon(IconName::Info, methodology_label.clone())
-            .size(ControlSize::Xs)
-            .style(ButtonStyle::TintOnly)
-            .tooltip(methodology_label)
-            .mount_with(ctx, methodology_slot, move || {
-                emit_action(&sink_meth, ViewAction::ToggleMethodologyPopover);
-            });
-
         Self {
             root,
             row,
@@ -329,8 +316,6 @@ impl ShellToolbarHandle {
             range_select,
             layers_slot,
             layers_btn,
-            methodology_slot,
-            methodology_btn,
             last_compact_toolbar: compact_toolbar,
             last_market: config.active_market,
             last_us_view: config.us_view,
@@ -407,25 +392,16 @@ impl ShellToolbarHandle {
         let layers_label = lang.text("widget.fear_and_greed.toolbar.layers");
         window.set_a11y_label(self.layers_btn.root(), layers_label.clone());
         window.set_tooltip(self.layers_btn.root(), Some(layers_label));
-
-        let methodology_label = lang.text("widget.fear_and_greed.toolbar.methodology");
-        window.set_a11y_label(self.methodology_btn.root(), methodology_label.clone());
-        window.set_tooltip(self.methodology_btn.root(), Some(methodology_label));
     }
 
     pub fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
         self.us_view_seg.sync_theme(window, theme);
         self.range_seg.sync_theme(window, theme);
         self.layers_btn.sync_theme(window, theme);
-        self.methodology_btn.sync_theme(window, theme);
     }
 
     pub const fn layers_anchor(&self) -> NodeId {
         self.layers_btn.root()
-    }
-
-    pub const fn methodology_anchor(&self) -> NodeId {
-        self.methodology_btn.root()
     }
 
     fn apply_visibility(
@@ -494,7 +470,7 @@ pub struct LayersPopoverUi {
     pub price_row: NodeId,
     pub price_switch: SwitchHandle,
     pub symbol_btn: ButtonHandle,
-    pub auto_btn: ButtonHandle,
+    pub reset_btn: ButtonHandle,
     pub scale_radio: RadioGroupHandle,
     pub status_row: NodeId,
     pub status_text: NodeId,
@@ -554,11 +530,14 @@ impl LayersPopoverHandle {
         let (sym_label, sym_tip) = symbol_button_label(config, price_status, lang);
         let _ = ui.symbol_btn.set_label(window, sym_label);
         clamp_symbol_button(window, &ui.symbol_btn, theme);
+        let _ = ui
+            .symbol_btn
+            .set_disabled(window, !config.show_price_overlay, theme);
         window.set_tooltip(ui.symbol_btn.root(), sym_tip);
 
-        let _ = ui.auto_btn.set_disabled(
+        let _ = ui.reset_btn.set_disabled(
             window,
-            config.overlay_symbol(config.active_market).is_none(),
+            !config.show_price_overlay || config.overlay_symbol(config.active_market).is_none(),
             theme,
         );
 
@@ -769,7 +748,7 @@ fn build_layers_popover_content(
     });
 
     let (sym_label, sym_tip) = symbol_button_label(config, price_status, lang);
-    let (_, (symbol_btn, auto_btn)) = SettingRow::new(
+    let (_, (symbol_btn, reset_btn)) = SettingRow::new(
         lang.text("widget.fear_and_greed.overlay.symbol_label"),
     )
     .mount_with(ctx, panel, |c, slot| {
@@ -777,21 +756,24 @@ fn build_layers_popover_content(
         let symbol_btn = Button::new(sym_label)
             .size(ControlSize::Xs)
             .tone(ButtonTone::Default)
+            .disabled(!config.show_price_overlay)
             .mount_with(c, slot, move || {
                 emit_action(&sym_sink, ViewAction::OpenOverlayPicker);
             });
         clamp_symbol_button(c.window, &symbol_btn, &c.theme);
         c.window.set_tooltip(symbol_btn.root(), sym_tip);
 
-        let auto_sink = Rc::clone(sink);
-        let auto_btn = Button::new(lang.text("widget.fear_and_greed.overlay.auto_default"))
+        let reset_sink = Rc::clone(sink);
+        let reset_btn = Button::new(lang.text("widget.fear_and_greed.overlay.reset"))
             .size(ControlSize::Xs)
             .tone(ButtonTone::Default)
-            .disabled(config.overlay_symbol(config.active_market).is_none())
+            .disabled(
+                !config.show_price_overlay || config.overlay_symbol(config.active_market).is_none(),
+            )
             .mount_with(c, slot, move || {
-                emit_action(&auto_sink, ViewAction::ResetOverlaySymbol);
+                emit_action(&reset_sink, ViewAction::ResetOverlaySymbol);
             });
-        (symbol_btn, auto_btn)
+        (symbol_btn, reset_btn)
     });
 
     let (_, scale_radio) = SettingRow::new(lang.text("widget.fear_and_greed.overlay.price_scale"))
@@ -859,7 +841,7 @@ fn build_layers_popover_content(
         price_row,
         price_switch,
         symbol_btn,
-        auto_btn,
+        reset_btn,
         scale_radio,
         status_row,
         status_text,
@@ -1025,7 +1007,7 @@ pub fn open_methodology_popover(
 
     ui::controls::overlay::Popover::new()
         .side(PopupSide::Bottom)
-        .align(PopupAlign::End)
+        .align(PopupAlign::Start)
         .width(px(290.0))
         .a11y_label(lang.text("widget.fear_and_greed.toolbar.methodology"))
         .open_anchored(

@@ -178,6 +178,48 @@ impl PolylineLayer {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ArcLayer {
+    pub center: LogicalPoint,
+    pub radius: f32,
+    pub thickness: f32,
+    pub start_angle: f32,
+    pub end_angle: f32,
+    pub color: Color,
+    pub round_start: bool,
+    pub round_end: bool,
+    pub glow: Option<(f32, f32)>,
+}
+
+impl ArcLayer {
+    with_glow!();
+    pub const fn new(
+        center: LogicalPoint,
+        radius: f32,
+        thickness: f32,
+        start_angle: f32,
+        end_angle: f32,
+        color: Color,
+    ) -> Self {
+        Self {
+            center,
+            radius,
+            thickness,
+            start_angle,
+            end_angle,
+            color,
+            round_start: false,
+            round_end: false,
+            glow: None,
+        }
+    }
+    pub const fn round_caps(mut self, start: bool, end: bool) -> Self {
+        self.round_start = start;
+        self.round_end = end;
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DiscInstance {
     pub center: LogicalPoint,
     pub radius: f32,
@@ -292,6 +334,7 @@ pub struct ActiveBarGlow {
 pub enum ChartLayer {
     Bars(Vec<BarInstance>),
     Polyline(PolylineLayer),
+    Arc(ArcLayer),
     Mesh(ColoredMesh),
     Discs(Vec<DiscInstance>),
     ActiveGlow(ActiveBarGlow),
@@ -319,6 +362,9 @@ impl ChartContent {
     }
     pub fn push_polyline(&mut self, v: PolylineLayer) {
         self.push(ChartLayer::Polyline(v));
+    }
+    pub fn push_arc(&mut self, v: ArcLayer) {
+        self.push(ChartLayer::Arc(v));
     }
     pub fn push_mesh(&mut self, v: ColoredMesh) {
         self.push(ChartLayer::Mesh(v));
@@ -364,6 +410,11 @@ fn reserve_estimated_capacity(tess: &mut TessellatedChart, content: &ChartConten
                 verts += line.points.len().saturating_mul(4);
                 inds += line.points.len().saturating_mul(6);
             }
+            ChartLayer::Arc(arc) => {
+                let mul = if arc.glow.is_some() { 2 } else { 1 };
+                verts += 288 * mul;
+                inds += 900 * mul;
+            }
             ChartLayer::Mesh(mesh) => {
                 verts += mesh.vertices.len();
                 inds += mesh.indices.len();
@@ -406,6 +457,32 @@ fn build_tessellated_chart_with_scratch(
     ChartTessellator { out: tess, scratch }.build_from_content(content, origin, scale);
 }
 
+struct ArcBandSpec {
+    cx: f32,
+    cy: f32,
+    r: f32,
+    band_hw: f32,
+    a0: f32,
+    a1: f32,
+    color: [f32; 4],
+    feather: f32,
+    round_start: bool,
+    round_end: bool,
+}
+
+struct HalfCapSpec {
+    c_pos: [f32; 2],
+    band_hw: f32,
+    start_angle: f32,
+    sweep: f32,
+    center_idx: u32,
+    outer_idx: u32,
+    inner_idx: u32,
+    inner_cap_aa: f32,
+    color: [f32; 4],
+    feather: f32,
+}
+
 struct ChartTessellator<'a> {
     out: &'a mut TessellatedChart,
     scratch: &'a mut ChartScratch,
@@ -427,6 +504,7 @@ impl ChartTessellator<'_> {
             match layer {
                 ChartLayer::Bars(bars) => bars.iter().for_each(|b| self.push_bar(b, ox, oy, dpr)),
                 ChartLayer::Polyline(line) => self.push_polyline(line, ox, oy, dpr),
+                ChartLayer::Arc(arc) => self.push_arc(arc, ox, oy, dpr),
                 ChartLayer::Mesh(mesh) => self.push_mesh(mesh, ox, oy, dpr),
                 ChartLayer::Discs(discs) => {
                     discs.iter().for_each(|d| self.push_disc(d, ox, oy, dpr))
@@ -951,6 +1029,225 @@ impl ChartTessellator<'_> {
         for k in 0..(((hi - lo).max(0.0) / step).ceil() as usize).min(MAX_DASH_SEGMENTS) {
             let s = lo + k as f32 * step;
             emit(s, (s + d).min(hi));
+        }
+    }
+
+    fn push_arc(&mut self, arc: &ArcLayer, ox: f32, oy: f32, dpr: f32) {
+        if !(arc.center.is_finite()
+            && arc.radius.is_finite()
+            && arc.radius > 0.0
+            && arc.thickness.is_finite()
+            && arc.thickness > 0.0
+            && arc.start_angle.is_finite()
+            && arc.end_angle.is_finite()
+            && arc.color.alpha().is_finite()
+            && arc.color.alpha() > 0.0)
+        {
+            return;
+        }
+        let (a0, mut a1, mut round_start, mut round_end) = if arc.end_angle < arc.start_angle {
+            (
+                arc.end_angle,
+                arc.start_angle,
+                arc.round_end,
+                arc.round_start,
+            )
+        } else {
+            (
+                arc.start_angle,
+                arc.end_angle,
+                arc.round_start,
+                arc.round_end,
+            )
+        };
+        let span = a1 - a0;
+        if !(span.is_finite() && span > 1e-5) {
+            return;
+        }
+        if span >= std::f32::consts::TAU - 1e-4 {
+            a1 = a0 + std::f32::consts::TAU;
+            round_start = false;
+            round_end = false;
+        }
+        let cx = (ox + arc.center.x.0) * dpr;
+        let cy = (oy + arc.center.y.0) * dpr;
+        let r = arc.radius * dpr;
+        let hw = (arc.thickness * dpr * 0.5).max(0.5);
+        let outer_hw = hw + 0.75;
+        let feather = 0.75 / outer_hw;
+        if let Some((gw, gc)) = glow_color(arc.glow, arc.color, dpr) {
+            self.push_arc_band(ArcBandSpec {
+                cx,
+                cy,
+                r,
+                band_hw: hw + gw,
+                a0,
+                a1,
+                color: gc,
+                feather: -3.0,
+                round_start,
+                round_end,
+            });
+        }
+        self.push_arc_band(ArcBandSpec {
+            cx,
+            cy,
+            r,
+            band_hw: outer_hw,
+            a0,
+            a1,
+            color: arc.color.to_premul_linear(),
+            feather,
+            round_start,
+            round_end,
+        });
+    }
+
+    fn push_arc_band(&mut self, spec: ArcBandSpec) {
+        let span = spec.a1 - spec.a0;
+        let r_out = spec.r + spec.band_hw;
+        let r_in = (spec.r - spec.band_hw).max(0.0);
+        let inner_aa = -(spec.r / spec.band_hw).min(1.0);
+        let segs = (((r_out * span) / 3.0).ceil() as u32).clamp(8, 128);
+        let base = self.out.vertices.len() as u32;
+        for k in 0..=segs {
+            let angle = spec.a0 + span * (k as f32 / segs as f32);
+            let (sa, ca) = angle.sin_cos();
+            self.out.vertices.push(vtx(
+                [spec.cx + r_out * ca, spec.cy + r_out * sa],
+                spec.color,
+                1.0,
+                spec.feather,
+            ));
+            self.out.vertices.push(vtx(
+                [spec.cx + r_in * ca, spec.cy + r_in * sa],
+                spec.color,
+                inner_aa,
+                spec.feather,
+            ));
+        }
+
+        let (sa0, ca0) = spec.a0.sin_cos();
+        let c0_pos = [spec.cx + spec.r * ca0, spec.cy + spec.r * sa0];
+        let c0_idx = if spec.round_start {
+            let idx = self.out.vertices.len() as u32;
+            self.out
+                .vertices
+                .push(vtx(c0_pos, spec.color, 0.0, spec.feather));
+            Some(idx)
+        } else {
+            None
+        };
+
+        let (san, can) = spec.a1.sin_cos();
+        let cn_pos = [spec.cx + spec.r * can, spec.cy + spec.r * san];
+        let cn_idx = if spec.round_end {
+            let idx = self.out.vertices.len() as u32;
+            self.out
+                .vertices
+                .push(vtx(cn_pos, spec.color, 0.0, spec.feather));
+            Some(idx)
+        } else {
+            None
+        };
+
+        for k in 0..segs {
+            let o0 = base + k * 2;
+            let i0 = o0 + 1;
+            let o1 = o0 + 2;
+            let i1 = o0 + 3;
+            if k == 0
+                && let Some(c0) = c0_idx
+            {
+                self.out
+                    .indices
+                    .extend_from_slice(&[o0, c0, o1, c0, i1, o1, c0, i0, i1]);
+            } else if k + 1 == segs
+                && let Some(cn) = cn_idx
+            {
+                self.out
+                    .indices
+                    .extend_from_slice(&[o0, cn, o1, o0, i0, cn, cn, i0, i1]);
+            } else {
+                self.out
+                    .indices
+                    .extend_from_slice(&[o0, i0, o1, i0, i1, o1]);
+            }
+        }
+
+        let inner_cap_aa = (spec.r / spec.band_hw).min(1.0);
+        if let Some(c0) = c0_idx {
+            self.push_half_cap_fan(HalfCapSpec {
+                c_pos: c0_pos,
+                band_hw: spec.band_hw,
+                start_angle: spec.a0,
+                sweep: -std::f32::consts::PI,
+                center_idx: c0,
+                outer_idx: base,
+                inner_idx: base + 1,
+                inner_cap_aa,
+                color: spec.color,
+                feather: spec.feather,
+            });
+        }
+        if let Some(cn) = cn_idx {
+            let on = base + segs * 2;
+            self.push_half_cap_fan(HalfCapSpec {
+                c_pos: cn_pos,
+                band_hw: spec.band_hw,
+                start_angle: spec.a1,
+                sweep: std::f32::consts::PI,
+                center_idx: cn,
+                outer_idx: on,
+                inner_idx: on + 1,
+                inner_cap_aa,
+                color: spec.color,
+                feather: spec.feather,
+            });
+        }
+    }
+
+    fn push_half_cap_fan(&mut self, spec: HalfCapSpec) {
+        const CAP_SEGS: u32 = 12;
+        let first_ext = self.out.vertices.len() as u32;
+        for s in 1..CAP_SEGS {
+            let theta = spec.start_angle + spec.sweep * (s as f32 / CAP_SEGS as f32);
+            let (st, ct) = theta.sin_cos();
+            self.out.vertices.push(vtx(
+                [
+                    spec.c_pos[0] + spec.band_hw * ct,
+                    spec.c_pos[1] + spec.band_hw * st,
+                ],
+                spec.color,
+                1.0,
+                spec.feather,
+            ));
+        }
+        let i_pos = self.out.vertices[spec.inner_idx as usize].pos;
+        let i_cap_idx = self.out.vertices.len() as u32;
+        self.out
+            .vertices
+            .push(vtx(i_pos, spec.color, spec.inner_cap_aa, spec.feather));
+        for s in 0..CAP_SEGS {
+            let p0 = if s == 0 {
+                spec.outer_idx
+            } else {
+                first_ext + s - 1
+            };
+            let p1 = if s + 1 == CAP_SEGS {
+                i_cap_idx
+            } else {
+                first_ext + s
+            };
+            if spec.sweep < 0.0 {
+                self.out
+                    .indices
+                    .extend_from_slice(&[spec.center_idx, p0, p1]);
+            } else {
+                self.out
+                    .indices
+                    .extend_from_slice(&[spec.center_idx, p1, p0]);
+            }
         }
     }
 

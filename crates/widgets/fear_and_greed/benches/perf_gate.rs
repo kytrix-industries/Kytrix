@@ -47,7 +47,7 @@ use widget_fear_and_greed::{
     config::{FearAndGreedConfig, SentimentMarket, SentimentRangePreset, UsStocksViewMode},
     model::HistoryPoint,
     scene::{SentimentSceneScratch, build_overview_base_scene},
-    service::AlignedPriceCache,
+    service::{AlignedPriceCache, PriceCacheLookup},
     view::shell::ViewAction,
     viewport::SentimentViewport,
     widget::FearAndGreedWidget,
@@ -256,12 +256,13 @@ fn main() {
     ));
 
     let mut price_cache = AlignedPriceCache::default();
-    price_cache.insert(
+    price_cache.merge_page(
         SentimentMarket::Crypto,
+        &btc_key,
         1,
-        store_2y.len(),
-        *store_2y.epoch_days.last().unwrap_or(&0),
-        Arc::clone(&aligned_btc),
+        &store_2y.epoch_days,
+        &candles_2y,
+        false,
     );
 
     let mut vp_1y = SentimentViewport::default();
@@ -297,7 +298,7 @@ fn main() {
     {
         let mut st = market.state.write();
         st.candles.insert(btc.key, Ok(candles_2y.clone()));
-        st.candles.insert(spy.key, Ok(candles_2y));
+        st.candles.insert(spy.key, Ok(candles_2y.clone()));
     }
 
     let mut harness = spawn_harness(&kytrix, &market);
@@ -352,11 +353,49 @@ fn main() {
     });
 
     let last_day = *store_2y.epoch_days.last().unwrap_or(&0);
+    let needed_day = *store_2y.epoch_days.first().unwrap_or(&0);
     let cache_len = store_2y.len();
     suite.measure_batched_us("fng_price_align_lru_hit_us", 20, 101, 5.0, || {
-        let hit = price_cache.get(SentimentMarket::Crypto, &btc_key, 1, cache_len, last_day);
-        black_box(hit.is_some());
+        let hit = price_cache.lookup(
+            SentimentMarket::Crypto,
+            &btc_key,
+            1,
+            cache_len,
+            last_day,
+            needed_day,
+        );
+        black_box(matches!(hit, PriceCacheLookup::FullHit(_)));
     });
+
+    let half = candles_2y.len() / 2;
+    let (older_candles, newer_candles) = candles_2y.split_at(half);
+    let mut merge_cache = AlignedPriceCache::default();
+    suite.measure_batched_us(
+        "fng_price_paginated_merge_align_2y_us",
+        5,
+        25,
+        120.0,
+        || {
+            merge_cache.clear();
+            let p1 = merge_cache.merge_page(
+                SentimentMarket::Crypto,
+                &btc_key,
+                1,
+                &store_2y.epoch_days,
+                newer_candles,
+                false,
+            );
+            let p2 = merge_cache.merge_page(
+                SentimentMarket::Crypto,
+                &btc_key,
+                1,
+                &store_2y.epoch_days,
+                older_candles,
+                false,
+            );
+            black_box((p1.valid_count, p2.valid_count));
+        },
+    );
 
     suite.measure_batched_us("fng_scene_decimate_and_mesh_1y_us", 10, 41, 150.0, || {
         let scene = build_overview_base_scene(
@@ -434,15 +473,28 @@ fn main() {
     });
 
     let fixed_x = plot_rect.origin.x.value() + plot_rect.size.width.value() * 0.5;
-    harness.hover(
-        fixed_x,
-        plot_rect.origin.y.value() + plot_rect.size.height.value() * 0.3,
-    );
+    let base_y = plot_rect.origin.y.value() + plot_rect.size.height.value() * 0.5;
+    harness.hover(fixed_x, base_y);
     harness.pump_until_idle(20);
     let mut same_step = 0usize;
     suite.measure_us("fng_hover_same_index_noop_us", 5, 25, 200.0, || {
         same_step += 1;
-        let frac_y = if same_step % 2 == 0 { 0.35 } else { 0.65 };
+        let dy = if same_step % 2 == 0 { 0.15 } else { -0.15 };
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(fixed_x), px(base_y + dy)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        assert!(!out.did_layout && !out.did_paint);
+        black_box(out.did_paint);
+    });
+    let mut y_step = 0usize;
+    suite.measure_us("fng_hover_same_index_y_follow_us", 5, 25, 300.0, || {
+        y_step += 1;
+        let frac_y = if y_step % 2 == 0 { 0.35 } else { 0.65 };
         let y = plot_rect.origin.y.value() + plot_rect.size.height.value() * frac_y;
         harness.headless.inject_input(
             harness.win,
@@ -452,6 +504,7 @@ fn main() {
             },
         );
         let out = harness.pump_frame(16.6);
+        assert!(out.did_paint && !out.did_layout);
         black_box(out.did_paint);
     });
     harness.hover(4.0, 4.0);

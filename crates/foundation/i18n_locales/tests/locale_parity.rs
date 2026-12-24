@@ -299,6 +299,7 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         "widget.fear_and_greed.freshness_live",
         "widget.fear_and_greed.freshness_minutes",
         "widget.fear_and_greed.info_history",
+        "widget.fear_and_greed.overlay.auto_default",
         "widget.fear_and_greed.overlay.symbol_empty",
         "widget.fear_and_greed.overlay.symbol_search",
         "widget.fear_and_greed.toolbar.more",
@@ -954,6 +955,26 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
             .try_text(Locale::ZhCn, "widget.fear_and_greed.legend.crypto")
             .as_deref(),
         Some("加密恐惧贪婪")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::En, "widget.fear_and_greed.overlay.reset")
+            .as_deref(),
+        Some("Reset")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::ZhCn, "widget.fear_and_greed.overlay.reset")
+            .as_deref(),
+        Some("重置")
+    );
+    assert_eq!(
+        catalog.try_text(Locale::En, "widget.fear_and_greed.overlay.auto_default"),
+        None
+    );
+    assert_eq!(
+        catalog.try_text(Locale::ZhCn, "widget.fear_and_greed.overlay.auto_default"),
+        None
     );
     assert_eq!(
         catalog

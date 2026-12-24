@@ -4,7 +4,10 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
     app::{App, Window},
-    chart::{BarInstance, ChartContent, ChartLayer, PolylineLayer},
+    chart::{
+        BarInstance, ChartContent, ChartLayer, PolylineLayer, TessellatedChart,
+        build_tessellated_chart,
+    },
     color::Color,
     controls::{
         feedback::BrandLoader,
@@ -20,6 +23,7 @@ use ui::{
     },
     finance::{
         data_grid::{DataGrid, DataGridModel, DataGridRowKind, GridColumn},
+        gauge::ArcGauge,
         numeric::NumericText,
         treemap::{
             TREEMAP_GUTTER, TreemapColor, TreemapItem, compute_treemap_layout, fit_treemap_top_k,
@@ -1729,6 +1733,44 @@ fn main() {
         headless
             .trim_idle_resources(wake_win)
             .expect("trim wake win");
+    }
+
+    {
+        let gwin = headless
+            .create_window(
+                "perf-arc-gauge-tess",
+                LogicalSize::new(px(320.0), px(220.0)),
+                ScaleFactor::new(2.0),
+            )
+            .expect("gauge perf win");
+        let arc_content = {
+            let w = headless.window_mut(gwin).expect("w");
+            let mut ctx = UiContext::new(w, Theme::dark());
+            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let gauge = ArcGauge::new(72.0, "Greed", px(240.0), px(160.0))
+                .yesterday_score(Some(64.0))
+                .mount(&mut ctx, root);
+            ctx.window
+                .chart_content(gauge.arc_node())
+                .expect("arc content")
+                .clone()
+        };
+        let mut tess = TessellatedChart::default();
+        build_tessellated_chart(
+            &mut tess,
+            &arc_content,
+            LogicalPoint::ZERO,
+            ScaleFactor::new(2.0),
+        );
+        suite.measure_batched_us("ui_arc_gauge_annular_tessellate_us", 5, 40, 150.0, || {
+            build_tessellated_chart(
+                &mut tess,
+                &arc_content,
+                LogicalPoint::ZERO,
+                ScaleFactor::new(2.0),
+            );
+            black_box(tess.indices.len());
+        });
     }
 
     suite.finish();

@@ -22,5 +22,5 @@
 * 图标一律使用 `ui::kit::icon::IconName`（来自 Phosphor Regular / chart / branding），禁止在 Widget crate 中直接引入 `.svg`。
 * 测试与性能门禁规范：
   * 全部 Widget 测试使用 `widget::headless::WidgetHarness` 与 `kytrix_model::memory::InMemoryKytrixHub` / `market_model::memory::InMemoryMarketHub`（禁止引入任何测试专用 feature）；每 crate 最多 1 个集成测试入口（全部 16 个性能门禁 Widget 均为 `tests/integration/main.rs`），白盒单测置入外置 `src/*_tests.rs`。
-  * 16 个热路径 Widget（`candlestick`、`order_book`、`market_trades`、`watchlist`、`liquidations`、`perpetual_metrics`、`market_heatmap`、`crypto_etf`、`crypto_wallets`、`economic_calendar`、`fear_and_greed`、`hyperliquid_wallet`、`market_indices`、`news`、`prediction_market`、`x_feed`）的 287 项零抖动结构不变量随 `cargo test` 运行（渲染计数使用 `thread_local! { Cell<u64> }` 避免并发竞争），182 项延迟红线由 `benches/perf_gate.rs`（基于 `ui::perf::PerfSuite`）与 `cargo xtask perf-gate` 校验。
+  * 16 个热路径 Widget（`candlestick`、`order_book`、`market_trades`、`watchlist`、`liquidations`、`perpetual_metrics`、`market_heatmap`、`crypto_etf`、`crypto_wallets`、`economic_calendar`、`fear_and_greed`、`hyperliquid_wallet`、`market_indices`、`news`、`prediction_market`、`x_feed`）的 290 项零抖动结构不变量随 `cargo test` 运行（渲染计数使用 `thread_local! { Cell<u64> }` 避免并发竞争），184 项延迟红线由 `benches/perf_gate.rs`（基于 `ui::perf::PerfSuite`）与 `cargo xtask perf-gate` 校验。
 * 除根目录 `AGENTS.md` 全局验收标准外，变更须通过 `cargo xtask audit` 与对应 crate 的 `cargo test` / `cargo xtask perf-gate`。

@@ -674,7 +674,6 @@ widget:
       us_body: Composite of 7 US equity sentiment indicators updated on US trading days (0–100), including S&P 500 momentum, breadth, put/call, VIX, safe haven, and junk bonds.
       us_title: US Stocks Fear & Greed (CNN)
     overlay:
-      auto_default: Auto Default
       choose_symbol: Select Symbol
       configure_credentials: "Configure %{venue}"
       connect_venue: "Connect %{venue}"
@@ -687,6 +686,7 @@ widget:
       price_loading: Loading price
       price_scale: Price Scale
       price_unavailable: Connect Binance, OKX, Hyperliquid, or Longbridge to load price data.
+      reset: Reset
       symbol_label: Symbol
       symbol_placeholder: Select symbol...
       zone_bands: Sentiment Zones

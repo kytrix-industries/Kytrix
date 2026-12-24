@@ -12,9 +12,9 @@ use crate::{
     },
     app::Window,
     chart::{
-        ActiveBarGlow, ActiveBarGlowShape, BarInstance, BarStyle, ChartContent, ChartLayer,
-        ChartStore, ColoredMesh, DiscInstance, GpuChartGlow, PolylineLayer, TessellatedChart,
-        build_tessellated_chart,
+        ActiveBarGlow, ActiveBarGlowShape, ArcLayer, BarInstance, BarStyle, ChartContent,
+        ChartLayer, ChartStore, ColoredMesh, DiscInstance, GpuChartGlow, PolylineLayer,
+        TessellatedChart, build_tessellated_chart,
     },
     color::{Color, nth_root, pow_u32},
     event::{
@@ -627,6 +627,240 @@ fn chart_store_tessellation_and_degenerate_inputs() {
         tess: Arc::new(tess),
     };
     assert!(draw.tess.is_empty());
+}
+
+#[test]
+fn arc_layer_tessellation_zero_overlap_watertight_and_degenerate_inputs() {
+    use std::f32::consts::{PI, TAU};
+
+    let mut tess = TessellatedChart::default();
+    let c = LogicalPoint::new(px(100.0), px(100.0));
+    let degenerate_cases = [
+        ArcLayer::new(
+            LogicalPoint::new(px(f32::NAN), px(10.0)),
+            40.0,
+            8.0,
+            0.0,
+            PI,
+            Color::WHITE,
+        ),
+        ArcLayer::new(c, 0.0, 8.0, 0.0, PI, Color::WHITE),
+        ArcLayer::new(c, f32::NAN, 8.0, 0.0, PI, Color::WHITE),
+        ArcLayer::new(c, 40.0, 0.0, 0.0, PI, Color::WHITE),
+        ArcLayer::new(c, 40.0, f32::INFINITY, 0.0, PI, Color::WHITE),
+        ArcLayer::new(c, 40.0, 8.0, f32::NAN, PI, Color::WHITE),
+        ArcLayer::new(c, 40.0, 8.0, 0.0, f32::NAN, Color::WHITE),
+        ArcLayer::new(c, 40.0, 8.0, 0.0, PI, Color::TRANSPARENT),
+        ArcLayer::new(c, 40.0, 8.0, 1.0, 1.0 + 1e-6, Color::WHITE),
+    ];
+    for arc in degenerate_cases {
+        let mut content = ChartContent::new();
+        content.push_arc(arc);
+        build_tessellated_chart(&mut tess, &content, LogicalPoint::ZERO, ScaleFactor::ONE);
+        assert!(
+            tess.vertices.is_empty() && tess.indices.is_empty(),
+            "degenerate arc {arc:?} must emit zero geometry"
+        );
+    }
+
+    let check_mesh_watertight_and_area =
+        |tess: &TessellatedChart,
+         r: f32,
+         band_hw: f32,
+         span: f32,
+         round_start: bool,
+         round_end: bool| {
+            let r_out = r + band_hw;
+            let r_in = (r - band_hw).max(0.0);
+            let segs = (((r_out * span) / 3.0).ceil() as u32).clamp(8, 128);
+            let cap_count = u32::from(round_start) + u32::from(round_end);
+            let expected_verts = (segs + 1) * 2 + cap_count * (1 + 12);
+            let expected_tris = segs * 2 + cap_count * (1 + 12);
+            assert_eq!(tess.vertices.len(), expected_verts as usize);
+            assert_eq!(tess.indices.len(), (expected_tris * 3) as usize);
+
+            let mut total_area = 0.0f64;
+            let mut directed_edges: ahash::AHashMap<([u32; 2], [u32; 2]), usize> =
+                ahash::AHashMap::default();
+            for tri in tess.indices.as_chunks::<3>().0 {
+                let p0 = tess.vertices[tri[0] as usize].pos;
+                let p1 = tess.vertices[tri[1] as usize].pos;
+                let p2 = tess.vertices[tri[2] as usize].pos;
+                let cross = f64::from(p1[0] - p0[0]) * f64::from(p2[1] - p0[1])
+                    - f64::from(p1[1] - p0[1]) * f64::from(p2[0] - p0[0]);
+                assert!(
+                    cross <= 1e-6,
+                    "triangle winding inverted or overlapping: cross={cross}"
+                );
+                total_area += 0.5 * cross.abs();
+                let k = [
+                    [p0[0].to_bits(), p0[1].to_bits()],
+                    [p1[0].to_bits(), p1[1].to_bits()],
+                    [p2[0].to_bits(), p2[1].to_bits()],
+                ];
+                if k[0] != k[1] && k[1] != k[2] && k[2] != k[0] {
+                    for e in 0..3 {
+                        let a = k[e];
+                        let b = k[(e + 1) % 3];
+                        *directed_edges.entry((a, b)).or_insert(0) += 1;
+                    }
+                }
+            }
+
+            let d_theta = f64::from(span) / f64::from(segs);
+            let expected_band_area = f64::from(segs)
+                * 0.5
+                * (f64::from(r_out).powi(2) - f64::from(r_in).powi(2))
+                * d_theta.sin();
+            let cap_tri_area = if r >= band_hw {
+                12.0 * 0.5 * f64::from(band_hw).powi(2) * (std::f64::consts::PI / 12.0).sin()
+            } else {
+                let cap_d = std::f64::consts::PI / 12.0;
+                11.0 * 0.5 * f64::from(band_hw).powi(2) * cap_d.sin()
+                    + 0.5 * f64::from(r) * f64::from(band_hw) * cap_d.sin()
+            };
+            let expected_area = expected_band_area + f64::from(cap_count) * cap_tri_area;
+            assert!(
+                (total_area - expected_area).abs() < 0.05,
+                "area mismatch: got {total_area}, expected {expected_area}"
+            );
+
+            let mut boundary_edges = 0usize;
+            for (&(a, b), &count) in &directed_edges {
+                assert_eq!(count, 1, "duplicate directed edge indicates overlap");
+                if !directed_edges.contains_key(&(b, a)) {
+                    boundary_edges += 1;
+                }
+            }
+            let expected_boundary = (segs as usize) * 2
+                + if round_start { 12 } else { 1 }
+                + if round_end { 12 } else { 1 };
+            let expected_boundary = if r_in == 0.0 {
+                (segs as usize) + if round_start { 12 } else { 1 } + if round_end { 12 } else { 1 }
+            } else {
+                expected_boundary
+            };
+            assert_eq!(boundary_edges, expected_boundary);
+        };
+
+    for (rs, re) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut content = ChartContent::new();
+        content
+            .push_arc(ArcLayer::new(c, 60.0, 8.0, PI, PI * 1.65, Color::WHITE).round_caps(rs, re));
+        build_tessellated_chart(&mut tess, &content, LogicalPoint::ZERO, ScaleFactor::ONE);
+        assert!(tess.vertices.capacity() <= 288 || tess.vertices.len() <= 288);
+        assert!(tess.indices.capacity() <= 900 || tess.indices.len() <= 900);
+        check_mesh_watertight_and_area(&tess, 60.0, 4.75, PI * 0.65, rs, re);
+    }
+
+    let mut rev_content = ChartContent::new();
+    rev_content
+        .push_arc(ArcLayer::new(c, 50.0, 8.0, PI, 0.0, Color::WHITE).round_caps(true, false));
+    let mut rev_tess = TessellatedChart::default();
+    build_tessellated_chart(
+        &mut rev_tess,
+        &rev_content,
+        LogicalPoint::ZERO,
+        ScaleFactor::ONE,
+    );
+    let mut fwd_content = ChartContent::new();
+    fwd_content
+        .push_arc(ArcLayer::new(c, 50.0, 8.0, 0.0, PI, Color::WHITE).round_caps(false, true));
+    let mut fwd_tess = TessellatedChart::default();
+    build_tessellated_chart(
+        &mut fwd_tess,
+        &fwd_content,
+        LogicalPoint::ZERO,
+        ScaleFactor::ONE,
+    );
+    assert_eq!(rev_tess.vertices.len(), fwd_tess.vertices.len());
+    assert_eq!(rev_tess.indices.len(), fwd_tess.indices.len());
+    check_mesh_watertight_and_area(&rev_tess, 50.0, 4.75, PI, false, true);
+
+    let mut full_content = ChartContent::new();
+    full_content.push_arc(
+        ArcLayer::new(c, 40.0, 8.0, 0.2, 0.2 + TAU + 0.5, Color::WHITE).round_caps(true, true),
+    );
+    build_tessellated_chart(
+        &mut tess,
+        &full_content,
+        LogicalPoint::ZERO,
+        ScaleFactor::ONE,
+    );
+    let segs_full = (((44.75 * TAU) / 3.0).ceil() as usize).clamp(8, 128);
+    assert_eq!(tess.vertices.len(), (segs_full + 1) * 2);
+    assert_eq!(tess.indices.len(), segs_full * 6);
+
+    let mut small_r = ChartContent::new();
+    small_r.push_arc(ArcLayer::new(c, 2.0, 10.0, 0.0, PI, Color::WHITE).round_caps(true, true));
+    build_tessellated_chart(&mut tess, &small_r, LogicalPoint::ZERO, ScaleFactor::ONE);
+    let expected_inner_aa = -(2.0f32 / 5.75).min(1.0);
+    assert!((tess.vertices[1].aa_coord - expected_inner_aa).abs() < 1e-6);
+    let i0_pos = tess.vertices[1].pos;
+    let segs_small = (((7.75 * PI) / 3.0).ceil() as usize).clamp(8, 128);
+    let start_cap_base = (segs_small + 1) * 2 + 2;
+    let i0_cap = tess.vertices[start_cap_base + 11];
+    assert_eq!(i0_cap.pos[0].to_bits(), i0_pos[0].to_bits());
+    assert_eq!(i0_cap.pos[1].to_bits(), i0_pos[1].to_bits());
+    assert!((i0_cap.aa_coord - expected_inner_aa.abs()).abs() < 1e-6);
+    for v in &tess.vertices[start_cap_base..start_cap_base + 12] {
+        assert!(v.aa_coord > 0.0);
+    }
+    check_mesh_watertight_and_area(&tess, 2.0, 5.75, PI, true, true);
+
+    let mut glow_content = ChartContent::new();
+    glow_content.push_arc(
+        ArcLayer::new(c, 60.0, 8.0, PI, PI * 1.5, Color::WHITE)
+            .round_caps(true, true)
+            .with_glow(4.0, 0.5),
+    );
+    let mut glow_tess = TessellatedChart::default();
+    build_tessellated_chart(
+        &mut glow_tess,
+        &glow_content,
+        LogicalPoint::ZERO,
+        ScaleFactor::ONE,
+    );
+    assert!(glow_tess.vertices.capacity() >= 576);
+    assert!(glow_tess.indices.capacity() >= 1800);
+    assert!(glow_tess.vertices.iter().any(|v| v.aa_feather < 0.0));
+    assert!(glow_tess.vertices.iter().any(|v| v.aa_feather > 0.0));
+
+    for dpr in [1.0_f32, 1.5, 2.0] {
+        let scale = ScaleFactor::new(dpr);
+        for (r, thick, start, end, rs, re) in [
+            (2.0_f32, 16.0_f32, 0.0_f32, PI, true, true),
+            (30.0, 1e-4, 0.2, 0.2 + 2e-5, false, false),
+            (30.0, 1e-4, 0.2, 0.2 + 2e-5, true, true),
+            (30.0, 200.0, PI, PI * 1.6, true, true),
+            (48.0, 8.0, 0.1, 0.1 + TAU - 2e-4, false, false),
+            (48.0, 8.0, 0.1, 0.1 + TAU - 5e-5, true, true),
+        ] {
+            let mut probe = ChartContent::new();
+            probe.push_arc(ArcLayer::new(c, r, thick, start, end, Color::WHITE).round_caps(rs, re));
+            build_tessellated_chart(&mut tess, &probe, LogicalPoint::ZERO, scale);
+            let phys_r = r * dpr;
+            let phys_hw = (thick * dpr * 0.5).max(0.5) + 0.75;
+            let span = end - start;
+            let (eff_rs, eff_re) = if span >= TAU - 1e-4 {
+                (false, false)
+            } else {
+                (rs, re)
+            };
+            let eff_span = if span >= TAU - 1e-4 { TAU } else { span };
+            check_mesh_watertight_and_area(&tess, phys_r, phys_hw, eff_span, eff_rs, eff_re);
+            assert!(
+                tess.vertices.iter().all(|v| v.pos[0].is_finite()
+                    && v.pos[1].is_finite()
+                    && v.aa_coord.is_finite())
+            );
+        }
+
+        let mut tiny_span = ChartContent::new();
+        tiny_span.push_arc(ArcLayer::new(c, 40.0, 8.0, 1.0, 1.0 + 5e-6, Color::WHITE));
+        build_tessellated_chart(&mut tess, &tiny_span, LogicalPoint::ZERO, scale);
+        assert!(tess.vertices.is_empty() && tess.indices.is_empty());
+    }
 }
 
 #[test]

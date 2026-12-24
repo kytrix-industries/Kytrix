@@ -6,6 +6,7 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
     chart::ChartContent,
+    color::Color,
     controls::{
         feedback::{Badge, BadgeHandle, BadgeTone},
         forms::SectionCard,
@@ -72,12 +73,6 @@ pub struct FactorsView {
     pub root_col: NodeId,
     pub cards_grid: NodeId,
     pub cards: [FactorCardUi; 7],
-    pub detail_area: NodeId,
-    pub detail_title: NodeId,
-    pub detail_badge: BadgeHandle,
-    pub detail_value: NodeId,
-    pub detail_desc: NodeId,
-    pub detail_divider: NodeId,
     pub chart: ChartSurface,
     pub hover_card: FactorHoverCardUi,
     visible: bool,
@@ -94,7 +89,6 @@ impl FactorsView {
         on_action: &ActionSink,
     ) -> Self {
         let sp = ctx.theme.spacing;
-        let p = ctx.theme.palette;
         let scroll = ScrollArea::new()
             .layout(LayoutStyle::default().column().fill())
             .axes(ScrollAxes::Vertical)
@@ -129,89 +123,18 @@ impl FactorsView {
             mount_factor_card(ctx, cards_grid, kind, kind == selected, lang, on_action)
         });
 
-        let detail_area = ctx.mount_box(
-            root_col,
+        let chart = ChartSurface::mount(ctx, root_col, ChartSurfaceMode::Factors, lang, on_action);
+        ctx.set_layout_style(
+            chart.root(),
             LayoutStyle::default()
                 .column()
-                .width_percent(1.0)
                 .flex_grow(1.0)
+                .width_percent(1.0)
                 .min_width(px(0.0))
-                .min_height(px(230.0)),
-            VisualStyle::default(),
+                .min_height(px(230.0))
+                .relative()
+                .overflow_hidden(),
         );
-
-        let header = ctx.mount_box(
-            detail_area,
-            LayoutStyle::default()
-                .column()
-                .width_percent(1.0)
-                .padding(LogicalEdges::new(px(0.0), px(0.0), sp.xs, px(0.0)))
-                .gap(px(0.0), sp.xxs)
-                .flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-        let header_top = ctx.mount_box(
-            header,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .align_center()
-                .justify_between()
-                .gap(sp.xs, px(0.0)),
-            VisualStyle::default(),
-        );
-        let mut title_ts = ctx.theme.text_style(TextRole::SectionTitle, p.text_primary);
-        title_ts.wrap = TextWrap::NoWrap;
-        title_ts.overflow = TextOverflow::Ellipsis;
-        title_ts.max_lines = Some(1);
-        let detail_title = ctx.mount_text_styled(
-            header_top,
-            lang.text(cnn_indicator_name_key(selected)),
-            title_ts,
-            LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
-        );
-        let header_right = ctx.mount_box(
-            header_top,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .gap(sp.xs, px(0.0))
-                .flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-        let detail_value = ctx.mount_text_styled(
-            header_right,
-            MISSING_VALUE,
-            ctx.theme
-                .text_style(TextRole::Numeric, p.text_primary)
-                .tabular(),
-            LayoutStyle::default(),
-        );
-        let detail_badge = Badge::new(MISSING_VALUE)
-            .tone(BadgeTone::Neutral)
-            .tabular(true)
-            .mount(ctx, header_right);
-
-        let mut desc_ts = ctx.theme.text_style(TextRole::Meta, p.text_secondary);
-        desc_ts.wrap = TextWrap::Word;
-        let detail_desc = ctx.mount_text_styled(
-            header,
-            lang.text(cnn_indicator_desc_key(selected)),
-            desc_ts,
-            LayoutStyle::default().width_percent(1.0),
-        );
-
-        let detail_divider = ctx.mount_box(
-            detail_area,
-            LayoutStyle::default()
-                .width_percent(1.0)
-                .height(px(1.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_background(p.divider),
-        );
-
-        let chart =
-            ChartSurface::mount(ctx, detail_area, ChartSurfaceMode::Factors, lang, on_action);
 
         let hover_card = build_factor_hover_card(ctx, lang);
 
@@ -221,12 +144,6 @@ impl FactorsView {
             root_col,
             cards_grid,
             cards,
-            detail_area,
-            detail_title,
-            detail_badge,
-            detail_value,
-            detail_desc,
-            detail_divider,
             chart,
             hover_card,
             visible: true,
@@ -272,13 +189,6 @@ impl FactorsView {
             window.set_text_color(card.value_node, p.text_primary);
             window.set_text_color(card.score_node, p.text_muted);
         }
-        window.set_text_color(self.detail_title, p.text_primary);
-        window.set_text_color(self.detail_value, p.text_primary);
-        window.set_text_color(self.detail_desc, p.text_secondary);
-        let _ = window.set_visual_style(
-            self.detail_divider,
-            VisualStyle::default().with_background(p.divider),
-        );
         self.chart
             .apply_theme_or_locale(window, theme, lang, locale_changed);
         self.hover_card.handle.apply_theme(window, theme);
@@ -333,13 +243,13 @@ impl FactorsView {
             }
         }
 
-        self.sync_detail_header(window, analytics, selected, lang, theme);
+        self.sync_hover_card_ref_schema(window, theme, selected, lang);
     }
 
     pub fn sync_card_selection(
         &mut self,
         window: &mut Window,
-        analytics: &DualMarketAnalytics,
+        _analytics: &DualMarketAnalytics,
         selected: CnnIndicatorKind,
         lang: &LanguageState,
         theme: &Theme,
@@ -349,43 +259,6 @@ impl FactorsView {
             self.selected_kind = selected;
             apply_factor_card_visual(window, self.cards[prev.index()].root, false, theme);
             apply_factor_card_visual(window, self.cards[selected.index()].root, true, theme);
-        }
-        self.sync_detail_header(window, analytics, selected, lang, theme);
-    }
-
-    fn sync_detail_header(
-        &mut self,
-        window: &mut Window,
-        analytics: &DualMarketAnalytics,
-        selected: CnnIndicatorKind,
-        lang: &LanguageState,
-        theme: &Theme,
-    ) {
-        window.set_text(
-            self.detail_title,
-            lang.text(cnn_indicator_name_key(selected)),
-        );
-        window.set_text(
-            self.detail_desc,
-            lang.text(cnn_indicator_desc_key(selected)),
-        );
-        if let Some(factor) = analytics.cnn_factor(selected) {
-            let lvl = factor.level();
-            self.detail_badge.set_content(
-                window,
-                lvl.localized_label(lang),
-                lvl.badge_tone(),
-                theme,
-            );
-            let val_str = factor.latest_value.map_or_else(
-                || SmolStr::new_static(MISSING_VALUE),
-                |v| format_indicator_value(selected, v),
-            );
-            window.set_text(self.detail_value, val_str);
-        } else {
-            self.detail_badge
-                .set_content(window, MISSING_VALUE, BadgeTone::Neutral, theme);
-            window.set_text(self.detail_value, MISSING_VALUE);
         }
         self.sync_hover_card_ref_schema(window, theme, selected, lang);
     }
@@ -456,7 +329,34 @@ impl FactorsView {
 
         let plot_screen = window.node_screen_rect(self.chart.plot_host());
         let target_pt = LogicalPoint::new(
-            px(plot_screen.origin.x.0 + snapped_x),
+            px(plot_screen.origin.x.0 + frame.cursor_x),
+            px(plot_screen.origin.y.0 + frame.cursor_y),
+        );
+        self.hover_card.handle.show_at_point(
+            window,
+            target_pt,
+            Some(LogicalSize::new(
+                px(HOVER_CARD_WIDTH_PX),
+                px(self.hover_card.est_h),
+            )),
+            theme,
+        );
+    }
+
+    pub fn move_hover_cursor(
+        &mut self,
+        window: &mut Window,
+        cursor_x: f32,
+        crosshair_y: f32,
+        right_pill: &(f32, SmolStr, Color),
+        canvas_h: f32,
+        theme: &Theme,
+    ) {
+        self.chart
+            .sync_hover_cursor_y(window, crosshair_y, None, right_pill, canvas_h);
+        let plot_screen = window.node_screen_rect(self.chart.plot_host());
+        let target_pt = LogicalPoint::new(
+            px(plot_screen.origin.x.0 + cursor_x),
             px(plot_screen.origin.y.0 + crosshair_y),
         );
         self.hover_card.handle.show_at_point(

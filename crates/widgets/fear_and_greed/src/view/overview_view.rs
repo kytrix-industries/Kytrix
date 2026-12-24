@@ -4,9 +4,10 @@ use i18n::{locale::Locale, t};
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
-    app::Window,
+    app::{LocalLayer, Window},
     color::Color,
     controls::{
+        button::{Button, ButtonHandle, ButtonStyle},
         feedback::{Badge, BadgeHandle, BadgeTone},
         forms::SectionCard,
         navigation::{ScrollArea, ScrollAreaHandle},
@@ -16,11 +17,11 @@ use ui::{
     event::{KeyCode, PointerButton},
     finance::gauge::{ArcGauge, ArcGaugeHandle, ArcGaugeState},
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
-    kit::{context::UiContext, interactive::attach_row_motion},
+    kit::{context::UiContext, icon::IconName, interactive::attach_row_motion},
     math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalSize, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextWrap},
-    theme::{TextRole, Theme},
+    theme::{ControlSize, TextRole, Theme},
     tooltip::TooltipContent,
     tree::{FocusPolicy, NodeId, ScrollAxes},
 };
@@ -86,6 +87,7 @@ pub struct OverviewView {
     pub wide_top: bool,
     pub top_section: NodeId,
     pub gauge_card: NodeId,
+    pub methodology_btn: ButtonHandle,
     pub gauge: ArcGaugeHandle,
     pub delta_label: NodeId,
     pub delta_badge: BadgeHandle,
@@ -154,6 +156,28 @@ impl OverviewView {
             .mount(ctx, top_section);
         ctx.set_layout_style(gauge_card, gauge_card_layout(wide_top, &ctx.theme));
 
+        let methodology_wrap = ctx.mount_box(
+            gauge_card,
+            LayoutStyle::default()
+                .row()
+                .absolute()
+                .inset_all(px(0.0))
+                .justify_end()
+                .padding(LogicalEdges::all(sp.xs)),
+            VisualStyle::default(),
+        );
+        ctx.set_local_layer(methodology_wrap, LocalLayer::Hud);
+        ctx.window.set_pointer_transparent(methodology_wrap, true);
+        let methodology_label = lang.text("widget.fear_and_greed.toolbar.methodology");
+        let sink_meth = Rc::clone(on_action);
+        let methodology_btn = Button::icon(IconName::Info, methodology_label.clone())
+            .size(ControlSize::Xs)
+            .style(ButtonStyle::TintOnly)
+            .tooltip(methodology_label)
+            .mount_with(ctx, methodology_wrap, move || {
+                emit_action(&sink_meth, ViewAction::ToggleMethodologyPopover);
+            });
+
         let (gw, gh) = gauge_dims(wide_top);
         let gauge = ArcGauge::new(50.0, MISSING_VALUE, gw, gh)
             .band_thresholds(market.thresholds())
@@ -163,6 +187,7 @@ impl OverviewView {
             gauge_card,
             LayoutStyle::default()
                 .row()
+                .width_percent(1.0)
                 .align_center()
                 .justify_center()
                 .gap(sp.xs, px(0.0)),
@@ -302,6 +327,7 @@ impl OverviewView {
             wide_top,
             top_section,
             gauge_card,
+            methodology_btn,
             gauge,
             delta_label,
             delta_badge,
@@ -346,6 +372,10 @@ impl OverviewView {
 
     pub fn plot_size(&self, window: &Window) -> (f32, f32) {
         self.chart.plot_size(window)
+    }
+
+    pub const fn methodology_anchor(&self) -> NodeId {
+        self.methodology_btn.root()
     }
 
     pub fn apply_wide_top(&mut self, window: &mut Window, wide_top: bool, theme: &Theme) -> bool {
@@ -406,11 +436,17 @@ impl OverviewView {
                     .with_durations(m.hover_duration_s, m.press_duration_s),
             );
             window.set_text_color(card.label, p.text_muted);
-            window.set_text_color(card.date, p.text_muted);
+            window.set_text_color(card.date, p.text_dim);
             window.set_text_color(card.level_node, p.text_secondary);
         }
         window.set_text_color(self.delta_label, p.text_secondary);
         window.set_text_color(self.updated_at_node, p.text_muted);
+        self.methodology_btn.sync_theme(window, theme);
+        if locale_changed {
+            let methodology_label = lang.text("widget.fear_and_greed.toolbar.methodology");
+            window.set_a11y_label(self.methodology_btn.root(), methodology_label.clone());
+            window.set_tooltip(self.methodology_btn.root(), Some(methodology_label));
+        }
         let _ = window.set_visual_style(
             self.dist_divider,
             VisualStyle::default().with_background(p.divider),
@@ -782,7 +818,35 @@ impl OverviewView {
 
         let plot_screen = window.node_screen_rect(self.chart.plot_host());
         let target_pt = LogicalPoint::new(
-            px(plot_screen.origin.x.0 + snapped_x),
+            px(plot_screen.origin.x.0 + frame.cursor_x),
+            px(plot_screen.origin.y.0 + frame.cursor_y),
+        );
+        self.hover_card.handle.show_at_point(
+            window,
+            target_pt,
+            Some(LogicalSize::new(
+                px(HOVER_CARD_WIDTH_PX),
+                px(self.hover_card.est_h),
+            )),
+            theme,
+        );
+    }
+
+    pub fn move_hover_cursor(
+        &mut self,
+        window: &mut Window,
+        cursor_x: f32,
+        crosshair_y: f32,
+        left_pill: Option<&(f32, SmolStr, Color)>,
+        right_pill: &(f32, SmolStr, Color),
+        canvas_h: f32,
+        theme: &Theme,
+    ) {
+        self.chart
+            .sync_hover_cursor_y(window, crosshair_y, left_pill, right_pill, canvas_h);
+        let plot_screen = window.node_screen_rect(self.chart.plot_host());
+        let target_pt = LogicalPoint::new(
+            px(plot_screen.origin.x.0 + cursor_x),
             px(plot_screen.origin.y.0 + crosshair_y),
         );
         self.hover_card.handle.show_at_point(
@@ -921,8 +985,8 @@ fn mount_kpi_card(
     let sp = ctx.theme.spacing;
     let p = ctx.theme.palette;
     let root = SectionCard::new()
-        .padding(LogicalEdges::xy(sp.sm, sp.xs))
-        .gap(sp.xxs)
+        .padding(LogicalEdges::all(sp.sm))
+        .gap(sp.xs)
         .mount(ctx, spec.kpi_grid);
     ctx.set_layout_style(root, kpi_card_layout(spec.wide_top, &ctx.theme));
     ctx.set_a11y(root, accesskit::Role::Button, lang.text(spec.key), None);
@@ -969,7 +1033,7 @@ fn mount_kpi_card(
 
     let mut date_ts = ctx
         .theme
-        .text_style(TextRole::NumericCompact, p.text_muted)
+        .text_style(TextRole::NumericCompact, p.text_dim)
         .tabular();
     date_ts.wrap = TextWrap::NoWrap;
     let date = ctx.mount_text_styled(
@@ -979,6 +1043,19 @@ fn mount_kpi_card(
         LayoutStyle::default().flex_shrink(0.0),
     );
     ctx.window.set_pointer_transparent(date, true);
+
+    let mut score_ts = ctx
+        .theme
+        .text_style(TextRole::DisplayKpi, p.text_muted)
+        .tabular();
+    score_ts.wrap = TextWrap::NoWrap;
+    let score_node = ctx.mount_text_styled(
+        root,
+        MISSING_VALUE,
+        score_ts,
+        LayoutStyle::default().width_percent(1.0),
+    );
+    ctx.window.set_pointer_transparent(score_node, true);
 
     let bot_row = ctx.mount_box(
         root,
@@ -991,20 +1068,6 @@ fn mount_kpi_card(
         VisualStyle::default(),
     );
     ctx.window.set_pointer_transparent(bot_row, true);
-
-    let mut score_ts = ctx
-        .theme
-        .text_style(TextRole::Numeric, p.text_muted)
-        .tabular();
-    score_ts.font_weight = 600;
-    score_ts.wrap = TextWrap::NoWrap;
-    let score_node = ctx.mount_text_styled(
-        bot_row,
-        MISSING_VALUE,
-        score_ts,
-        LayoutStyle::default().flex_shrink(0.0),
-    );
-    ctx.window.set_pointer_transparent(score_node, true);
 
     let mut level_ts = ctx.theme.text_style(TextRole::Meta, p.text_secondary);
     level_ts.wrap = TextWrap::NoWrap;
@@ -1022,6 +1085,7 @@ fn mount_kpi_card(
         .theme
         .text_style(TextRole::NumericCompact, p.text_muted)
         .tabular();
+    delta_ts.font_weight = 500;
     delta_ts.wrap = TextWrap::NoWrap;
     let delta_node = ctx.mount_text_styled(
         bot_row,
@@ -1350,7 +1414,8 @@ fn gauge_card_layout(wide_top: bool, theme: &Theme) -> LayoutStyle {
         .justify_between()
         .padding(LogicalEdges::all(sp.sm))
         .gap(px(0.0), sp.xxs)
-        .flex_shrink(0.0);
+        .flex_shrink(0.0)
+        .relative();
     if wide_top {
         base.width(px(GAUGE_CARD_WIDTH_PX))
     } else {
@@ -1380,8 +1445,8 @@ fn kpi_card_layout(wide_top: bool, theme: &Theme) -> LayoutStyle {
     let base = LayoutStyle::default()
         .column()
         .flex_grow(1.0)
-        .padding(LogicalEdges::xy(sp.sm, sp.xs))
-        .gap(px(0.0), sp.xxs)
+        .padding(LogicalEdges::all(sp.sm))
+        .gap(px(0.0), sp.xs)
         .justify_between();
     if wide_top {
         base.width_percent(0.315).min_width(px(120.0))

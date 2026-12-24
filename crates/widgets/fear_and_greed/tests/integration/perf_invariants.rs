@@ -277,7 +277,7 @@ fn snapshot_counters(w: &FearAndGreedWidget) -> Counters {
 }
 
 #[test]
-fn eighteen_zero_churn_structural_invariants() {
+fn twenty_one_zero_churn_structural_invariants() {
     let (mut harness, rig) = spawn_perf_harness();
     harness.pump_until(Duration::from_secs(2), |h| {
         widget_ref(h).snapshot().is_some() && widget_ref(h).overview_view().is_some()
@@ -419,25 +419,53 @@ fn eighteen_zero_churn_structural_invariants() {
     assert_eq!(c1.churn, c0.churn);
     assert_eq!(harness.dom_nodes().len(), dom_len_hover);
 
-    let same_x = plot_rect.origin.x.value() + plot_rect.size.width.value() * 0.5;
-    let _ = hover_frame(
-        &mut harness,
-        same_x,
-        plot_rect.origin.y.value() + plot_rect.size.height.value() * 0.3,
-    );
+    let same_x = {
+        let base = widget_ref(&harness).last_overview_base().expect("base");
+        let mid_idx = (base.visible.0 + base.visible.1) / 2;
+        plot_rect.origin.x.value() + base.proj.index_to_x(mid_idx as f64)
+    };
+    let base_y = plot_rect.origin.y.value() + plot_rect.size.height.value() * 0.3;
+    let _ = hover_frame(&mut harness, same_x, base_y);
     harness.pump_until_idle(20);
     let c_same_before = snapshot_counters(widget_ref(&harness));
-    for y_frac in [0.4, 0.55, 0.7, 0.45] {
+    for (dx, dy) in [(0.15_f32, 0.15_f32), (-0.15, -0.15), (0.1, -0.1)] {
+        let out = hover_frame(&mut harness, same_x + dx, base_y + dy);
+        assert!(!out.did_layout);
+        assert!(!out.did_paint);
+    }
+    let c_subpixel_after = snapshot_counters(widget_ref(&harness));
+    assert_eq!(c_subpixel_after.hover_chart, c_same_before.hover_chart);
+    assert_eq!(c_subpixel_after.churn, c_same_before.churn);
+
+    for y_frac in [0.4_f32, 0.55, 0.7, 0.45] {
+        let ch_before = {
+            let ov = widget_ref(&harness).overview_view().expect("ov");
+            harness
+                .window()
+                .node_motion(ov.chart.crosshair_h())
+                .translate
+                .y
+        };
         let out = hover_frame(
             &mut harness,
             same_x,
             plot_rect.origin.y.value() + plot_rect.size.height.value() * y_frac,
         );
         assert!(!out.did_layout);
-        assert!(!out.did_paint);
+        assert!(out.did_paint);
+        let ch_after = {
+            let ov = widget_ref(&harness).overview_view().expect("ov");
+            harness
+                .window()
+                .node_motion(ov.chart.crosshair_h())
+                .translate
+                .y
+        };
+        assert_ne!(ch_after, ch_before);
     }
     let c_same_after = snapshot_counters(widget_ref(&harness));
     assert_eq!(c_same_after.hover_chart, c_same_before.hover_chart);
+    assert_eq!(c_same_after.base_chart, c_same_before.base_chart);
     assert_eq!(c_same_after.churn, c_same_before.churn);
 
     let exit_out = hover_frame(&mut harness, 4.0, 4.0);
@@ -453,7 +481,7 @@ fn eighteen_zero_churn_structural_invariants() {
         plot_rect.origin.x.value() + plot_rect.size.width.value() * 0.5,
         plot_rect.origin.y.value() + plot_rect.size.height.value() * 0.5,
         0.0,
-        120.0,
+        -120.0,
         Default::default(),
     );
     harness.drag(
@@ -486,6 +514,29 @@ fn eighteen_zero_churn_structural_invariants() {
     assert_eq!(c4.price_fetches, c_ov_ready.price_fetches);
     assert_eq!(c4.analytics, c_ov_ready.analytics);
     assert_eq!(c4.churn, c_ov_ready.churn);
+
+    harness.wheel_px(
+        plot_rect.origin.x.value() + plot_rect.size.width.value() * 0.5,
+        plot_rect.origin.y.value() + plot_rect.size.height.value() * 0.5,
+        0.0,
+        -120.0,
+        Default::default(),
+    );
+    harness.drag(
+        (
+            plot_rect.origin.x.value() + plot_rect.size.width.value() * 0.5,
+            plot_rect.origin.y.value() + plot_rect.size.height.value() * 0.5,
+        ),
+        (
+            plot_rect.origin.x.value() + plot_rect.size.width.value() * 0.65,
+            plot_rect.origin.y.value() + plot_rect.size.height.value() * 0.5,
+        ),
+        3,
+    );
+    let c_local_pan_zoom = snapshot_counters(widget_ref(&harness));
+    assert!(c_local_pan_zoom.base_chart > c4.base_chart);
+    assert_eq!(c_local_pan_zoom.price_fetches, c4.price_fetches);
+    assert_eq!(c_local_pan_zoom.churn, c4.churn);
 
     harness.click_node(widget_ref(&harness).toolbar().layers_btn.root());
     harness.pump_frames(2, 16.6);
@@ -669,6 +720,51 @@ fn eighteen_zero_churn_structural_invariants() {
     let c12 = snapshot_counters(widget_ref(&harness));
     assert!(c12.factor_hover > c12_before.factor_hover);
     assert_eq!(c12.churn, c12_before.churn);
+
+    let f_same_x = {
+        let base = widget_ref(&harness).last_factor_base().expect("f_base");
+        let mid_idx = base.proj.total_len / 2;
+        factor_rect.origin.x.value() + base.proj.index_to_x(mid_idx as f64)
+    };
+    let f_base_y = factor_rect.origin.y.value() + factor_rect.size.height.value() * 0.35;
+    let _ = hover_frame(&mut harness, f_same_x, f_base_y);
+    harness.pump_until_idle(20);
+    let c_f_same_before = snapshot_counters(widget_ref(&harness));
+    for (dx, dy) in [(0.15_f32, 0.15_f32), (-0.15, -0.15), (0.1, -0.1)] {
+        let out = hover_frame(&mut harness, f_same_x + dx, f_base_y + dy);
+        assert!(!out.did_layout);
+        assert!(!out.did_paint);
+    }
+    for y_frac in [0.45_f32, 0.65, 0.3] {
+        let ch_before = {
+            let fv = widget_ref(&harness).factors_view().expect("factors");
+            harness
+                .window()
+                .node_motion(fv.chart.crosshair_h())
+                .translate
+                .y
+        };
+        let out = hover_frame(
+            &mut harness,
+            f_same_x,
+            factor_rect.origin.y.value() + factor_rect.size.height.value() * y_frac,
+        );
+        assert!(!out.did_layout);
+        assert!(out.did_paint);
+        let ch_after = {
+            let fv = widget_ref(&harness).factors_view().expect("factors");
+            harness
+                .window()
+                .node_motion(fv.chart.crosshair_h())
+                .translate
+                .y
+        };
+        assert_ne!(ch_after, ch_before);
+    }
+    let c_f_same_after = snapshot_counters(widget_ref(&harness));
+    assert_eq!(c_f_same_after.factor_hover, c_f_same_before.factor_hover);
+    assert_eq!(c_f_same_after.factor_base, c_f_same_before.factor_base);
+    assert_eq!(c_f_same_after.churn, c_f_same_before.churn);
 
     widget_ref(&harness).push_action(ViewAction::SelectUsView(
         widget_fear_and_greed::config::UsStocksViewMode::Overview,

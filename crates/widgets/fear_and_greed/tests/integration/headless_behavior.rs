@@ -20,13 +20,23 @@ use kytrix_model::{
     session::{PlanCode, PlanFeatures, SessionEntitlements},
 };
 use market_model::{
-    error::VenueLoadState,
+    error::{MarketError, VenueLoadState},
     instrument::{
-        Instrument, InstrumentSelection, ListingInfo, ListingKey, ListingStatus, QuantityKind,
+        CatalogSnapshot, Instrument, InstrumentSelection, ListingInfo, ListingKey, ListingStatus,
+        QuantityKind,
     },
-    market::Candle,
+    market::{
+        Adjustment, Candle, CandleQuery, ForceOrder, LongShortRatioPoint, MarketTrade,
+        OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, StatsQuery, TakerVolumePoint,
+        Ticker, TimeFrame,
+    },
     memory::InMemoryMarketHub,
     ports::{CatalogReader, MarketDataSource, VenueDirectory},
+    prediction::{
+        PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
+        PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
+        PredictionSeries, PredictionTrade,
+    },
     venue::{
         BINANCE_SPOT, CapabilityId, CapabilitySet, LONGBRIDGE_US, VenueId, VenueMask, VenueRoute,
     },
@@ -610,12 +620,21 @@ fn presets_zoom_pan_locate_row_price_overlay_and_disconnect() {
     let mid_x = plot_rect.origin.x.value() + plot_rect.size.width.value() * 0.5;
     let mid_y = plot_rect.origin.y.value() + plot_rect.size.height.value() * 0.5;
 
-    harness.wheel_px(mid_x, mid_y, 0.0, 120.0, Default::default());
+    harness.wheel_px(mid_x, mid_y, 0.0, -120.0, Default::default());
     let span_after_zoom = {
         let vp = widget_ref(&harness).active_viewport();
         vp.end_idx - vp.start_idx
     };
-    assert!(span_after_zoom < 31.0);
+    assert!(span_after_zoom < 30.0);
+
+    harness.wheel_px(mid_x, mid_y, 0.0, 120.0, Default::default());
+    let span_after_zoom_out = {
+        let vp = widget_ref(&harness).active_viewport();
+        vp.end_idx - vp.start_idx
+    };
+    assert!(span_after_zoom_out > span_after_zoom);
+
+    harness.wheel_px(mid_x, mid_y, 0.0, -120.0, Default::default());
 
     harness.drag((mid_x, mid_y), (mid_x + 90.0, mid_y), 3);
     assert!(!widget_ref(&harness).active_viewport().is_following_latest);
@@ -1337,12 +1356,12 @@ fn lock_6_and_7_layers_popover_real_clicks_venue_requests_picker_and_referenced_
 
     harness.click_node(widget_ref(&harness).toolbar().layers_btn.root());
     harness.pump_frames(2, 16.6);
-    let auto_btn = widget_ref(&harness)
+    let reset_btn = widget_ref(&harness)
         .layers_popover()
         .expect("pop")
-        .with_ui(|ui| ui.auto_btn.root())
+        .with_ui(|ui| ui.reset_btn.root())
         .expect("ui");
-    harness.click_node(auto_btn);
+    harness.click_node(reset_btn);
     harness.pump_until(Duration::from_secs(2), |h| {
         widget_ref(h).price_status() == &PriceOverlayStatus::Ready(rig.spy_key.clone())
     });
@@ -1446,7 +1465,13 @@ fn lock_8_and_9_flipped_axes_occlusion_floating_jump_and_cnn_7_factors() {
     let tb_rects_before = (
         harness.rect_of(widget_ref(&harness).toolbar().range_seg.root()),
         harness.rect_of(widget_ref(&harness).toolbar().layers_btn.root()),
-        harness.rect_of(widget_ref(&harness).toolbar().methodology_btn.root()),
+        harness.rect_of(
+            widget_ref(&harness)
+                .overview_view()
+                .expect("ov")
+                .methodology_btn
+                .root(),
+        ),
     );
     let jump_btn = widget_ref(&harness)
         .overview_view()
@@ -1481,7 +1506,13 @@ fn lock_8_and_9_flipped_axes_occlusion_floating_jump_and_cnn_7_factors() {
     let tb_rects_after = (
         harness.rect_of(widget_ref(&harness).toolbar().range_seg.root()),
         harness.rect_of(widget_ref(&harness).toolbar().layers_btn.root()),
-        harness.rect_of(widget_ref(&harness).toolbar().methodology_btn.root()),
+        harness.rect_of(
+            widget_ref(&harness)
+                .overview_view()
+                .expect("ov")
+                .methodology_btn
+                .root(),
+        ),
     );
     assert_eq!(tb_rects_after, tb_rects_before);
 
@@ -1496,8 +1527,8 @@ fn lock_8_and_9_flipped_axes_occlusion_floating_jump_and_cnn_7_factors() {
 
     let fv = widget_ref(&harness).factors_view().expect("factors");
     let grid_r = harness.rect_of(fv.cards_grid);
-    let detail_r = harness.rect_of(fv.detail_area);
-    assert!(grid_r.origin.y.0 + grid_r.size.height.0 <= detail_r.origin.y.0 + 1.0);
+    let chart_r = harness.rect_of(fv.chart.root());
+    assert!(grid_r.origin.y.0 + grid_r.size.height.0 <= chart_r.origin.y.0 + 1.0);
 
     let theme = Theme::dark();
     let sel_idx = widget_ref(&harness).config().selected_cnn_indicator.index();
@@ -1571,4 +1602,779 @@ fn lock_8_and_9_flipped_axes_occlusion_floating_jump_and_cnn_7_factors() {
             .root(),
     );
     assert!((f_hc_r.size.width.0 - 244.0).abs() < 1.0);
+}
+
+fn assert_gauge_five_layer_centering(h: &WidgetHarness) {
+    let ov = widget_ref(h).overview_view().expect("ov");
+    let card_r = h.rect_of(ov.gauge_card);
+    let card_cx = card_r.origin.x.0 + card_r.size.width.0 * 0.5;
+    let readout_node = h.window().parent(ov.gauge.score_node()).expect("readout");
+    let layers = [
+        ("gauge.root", ov.gauge.root()),
+        ("gauge.arc_node", ov.gauge.arc_node()),
+        ("gauge.needle_node", ov.gauge.needle_node()),
+        ("gauge.readout_node", readout_node),
+        ("gauge.score_node", ov.gauge.score_node()),
+        ("gauge.label_node", ov.gauge.label_node()),
+    ];
+    for (name, node) in layers {
+        let r = h.rect_of(node);
+        assert!(r.size.width.0 > 0.0, "{name} must have non-zero width");
+        let cx = r.origin.x.0 + r.size.width.0 * 0.5;
+        assert!(
+            (cx - card_cx).abs() <= 1.0,
+            "{name} center {cx} deviated from gauge_card center {card_cx} by > 1.0px"
+        );
+    }
+
+    let meth_r = h.rect_of(ov.methodology_btn.root());
+    assert!(meth_r.size.width.0 > 0.0 && meth_r.size.height.0 > 0.0);
+    assert!(meth_r.origin.x.0 >= card_r.origin.x.0 + card_r.size.width.0 * 0.5);
+    assert!(meth_r.origin.y.0 <= card_r.origin.y.0 + card_r.size.height.0 * 0.5);
+}
+
+#[test]
+fn arc_gauge_centering_kpi_three_tier_and_factors_no_header_with_tooltips() {
+    let (mut harness, rig) = spawn_rig(
+        Ok(build_snapshot(true, 450, 7200)),
+        true,
+        true,
+        FearAndGreedConfig::default(),
+    );
+    rig.kytrix.hub.set_entitlements(Some(entitled(true)));
+    harness.pump_until(Duration::from_secs(2), |h| {
+        widget_ref(h).snapshot().is_some() && widget_ref(h).last_overview_base().is_some()
+    });
+    harness.pump_until_idle(60);
+
+    assert_gauge_five_layer_centering(&harness);
+
+    harness.resize(520.0, 800.0);
+    harness.pump_frames(3, 16.6);
+    assert!(!widget_ref(&harness).overview_view().expect("ov").wide_top);
+    assert_gauge_five_layer_centering(&harness);
+
+    harness.resize(1280.0, 800.0);
+    harness.pump_frames(3, 16.6);
+    assert!(widget_ref(&harness).overview_view().expect("ov").wide_top);
+
+    for locale in [Locale::En, Locale::ZhCn] {
+        harness.set_language(locale);
+        harness.pump_frames(2, 16.6);
+        let ov = widget_ref(&harness).overview_view().expect("ov");
+        let win = harness.window();
+        for card in &ov.kpi_cards {
+            let children = win.children(card.root);
+            assert_eq!(children.len(), 3);
+            let top_row = children[0];
+            assert_eq!(children[1], card.score_node);
+            let bot_row = children[2];
+
+            assert!(win.is_same_or_ancestor(top_row, card.label));
+            assert!(win.is_same_or_ancestor(top_row, card.date));
+            assert!(win.is_same_or_ancestor(bot_row, card.level_node));
+            assert!(win.is_same_or_ancestor(bot_row, card.delta_node));
+
+            let top_r = harness.rect_of(top_row);
+            let score_r = harness.rect_of(card.score_node);
+            let bot_r = harness.rect_of(bot_row);
+            assert!(top_r.size.height.0 > 0.0 && score_r.size.height.0 > 0.0);
+            assert!(top_r.origin.y.0 + top_r.size.height.0 <= score_r.origin.y.0 + 0.5);
+            assert!(score_r.origin.y.0 + score_r.size.height.0 <= bot_r.origin.y.0 + 0.5);
+        }
+        assert_no_visible_text_overlap(harness.window());
+    }
+
+    harness.click_node(widget_ref(&harness).header_tabs()[1]);
+    harness.pump_frames(2, 16.6);
+    widget_ref(&harness).push_action(ViewAction::SelectUsView(UsStocksViewMode::Factors));
+    harness.pump_frames(4, 16.6);
+
+    let fv = widget_ref(&harness).factors_view().expect("factors");
+    let root_children = harness.window().children(fv.root_col);
+    assert_eq!(root_children, vec![fv.cards_grid, fv.chart.root()]);
+    let grid_r = harness.rect_of(fv.cards_grid);
+    let chart_r = harness.rect_of(fv.chart.root());
+    assert!(grid_r.origin.y.0 + grid_r.size.height.0 <= chart_r.origin.y.0 + 1.0);
+    assert!(chart_r.size.height.0 >= 230.0);
+
+    for card in &fv.cards {
+        let tip = harness
+            .window()
+            .resolve_tooltip(card.root)
+            .expect("factor card must retain tooltip");
+        assert!(!tip.text.is_empty());
+    }
+}
+
+#[test]
+fn cursor_y_tracking_wheel_and_xaxis_zoom_methodology_and_disabled_controls() {
+    let (mut harness, rig) = spawn_rig(
+        Ok(build_snapshot(true, 450, 7200)),
+        true,
+        true,
+        FearAndGreedConfig {
+            range_preset: SentimentRangePreset::D90,
+            show_price_overlay: false,
+            ..FearAndGreedConfig::default()
+        },
+    );
+    rig.kytrix.hub.set_entitlements(Some(entitled(true)));
+    harness.pump_until(Duration::from_secs(2), |h| {
+        widget_ref(h).snapshot().is_some() && widget_ref(h).last_overview_base().is_some()
+    });
+    harness.pump_until_idle(60);
+
+    let meth_btn = widget_ref(&harness)
+        .overview_view()
+        .expect("ov")
+        .methodology_btn
+        .root();
+    let method_title = harness
+        .host
+        .language
+        .text("widget.fear_and_greed.method.crypto_title");
+    assert_not_contains_text(harness.window(), method_title.as_str());
+    harness.click_node(meth_btn);
+    harness.pump_frames(2, 16.6);
+    assert_contains_text(harness.window(), method_title.as_str());
+    harness.click_node(meth_btn);
+    harness.pump_until_idle(30);
+    assert_not_contains_text(harness.window(), method_title.as_str());
+
+    harness.click_node(widget_ref(&harness).toolbar().layers_btn.root());
+    harness.pump_frames(2, 16.6);
+    let (sym_disabled, reset_disabled, scale_disabled, reset_label_en, price_sw) =
+        widget_ref(&harness)
+            .layers_popover()
+            .expect("layers")
+            .with_ui(|ui| {
+                let lbl = ui
+                    .reset_btn
+                    .label_node()
+                    .and_then(|n| harness.window().text(n))
+                    .unwrap_or("")
+                    .to_owned();
+                (
+                    ui.symbol_btn.disabled(),
+                    ui.reset_btn.disabled(),
+                    ui.scale_radio.disabled(),
+                    lbl,
+                    ui.price_switch.root(),
+                )
+            })
+            .expect("ui");
+    assert!(sym_disabled);
+    assert!(reset_disabled);
+    assert!(scale_disabled);
+    assert_eq!(reset_label_en, "Reset");
+
+    let picker_before = harness.spy.picker_requests().len();
+    harness
+        .spy
+        .queue_picker_selection(InstrumentSelection::new(rig.eth_key.clone()));
+    widget_ref(&harness).push_action(ViewAction::OpenOverlayPicker);
+    widget_ref(&harness).push_action(ViewAction::ResetOverlaySymbol);
+    harness.pump_frames(2, 16.6);
+    assert_eq!(harness.spy.picker_requests().len(), picker_before);
+    assert!(!widget_ref(&harness).config().show_price_overlay);
+
+    harness.click_node(price_sw);
+    harness.pump_until(Duration::from_secs(2), |h| {
+        widget_ref(h).active_price_series().is_some()
+    });
+    let (sym_dis_on, reset_dis_on, scale_dis_on) = widget_ref(&harness)
+        .layers_popover()
+        .expect("layers")
+        .with_ui(|ui| {
+            (
+                ui.symbol_btn.disabled(),
+                ui.reset_btn.disabled(),
+                ui.scale_radio.disabled(),
+            )
+        })
+        .expect("ui");
+    assert!(!sym_dis_on);
+    assert!(reset_dis_on);
+    assert!(!scale_dis_on);
+
+    harness
+        .spy
+        .queue_picker_selection(InstrumentSelection::new(rig.eth_key.clone()));
+    let sym_btn = widget_ref(&harness)
+        .layers_popover()
+        .expect("layers")
+        .with_ui(|ui| ui.symbol_btn.root())
+        .expect("ui");
+    harness.click_node(sym_btn);
+    harness.pump_until(Duration::from_secs(2), |h| {
+        widget_ref(h).price_status() == &PriceOverlayStatus::Ready(rig.eth_key.clone())
+    });
+
+    harness.set_language(Locale::ZhCn);
+    harness.pump_frames(2, 16.6);
+    harness.click_node(widget_ref(&harness).toolbar().layers_btn.root());
+    harness.pump_frames(2, 16.6);
+    let (reset_dis_custom, reset_label_zh, reset_btn_node) = widget_ref(&harness)
+        .layers_popover()
+        .expect("layers")
+        .with_ui(|ui| {
+            let lbl = ui
+                .reset_btn
+                .label_node()
+                .and_then(|n| harness.window().text(n))
+                .unwrap_or("")
+                .to_owned();
+            (ui.reset_btn.disabled(), lbl, ui.reset_btn.root())
+        })
+        .expect("ui");
+    assert!(!reset_dis_custom);
+    assert_eq!(reset_label_zh, "重置");
+
+    harness.click_node(reset_btn_node);
+    harness.pump_until(Duration::from_secs(2), |h| {
+        widget_ref(h).price_status() == &PriceOverlayStatus::Ready(rig.btc_key.clone())
+    });
+    assert!(
+        widget_ref(&harness)
+            .layers_popover()
+            .expect("layers")
+            .with_ui(|ui| ui.reset_btn.disabled())
+            .expect("ui")
+    );
+    widget_ref(&harness).push_action(ViewAction::ToggleLayersPopover);
+    harness.pump_frames(2, 16.6);
+    harness.set_language(Locale::En);
+    harness.pump_frames(2, 16.6);
+
+    let (plot_r, snapped_x) = {
+        let ov = widget_ref(&harness).overview_view().expect("ov");
+        let r = harness.rect_of(ov.chart.plot_host());
+        let base = widget_ref(&harness).last_overview_base().expect("base");
+        let mid_idx = (base.visible.0 + base.visible.1) / 2;
+        (r, r.origin.x.0 + base.proj.index_to_x(mid_idx as f64))
+    };
+
+    let y_top = plot_r.origin.y.0 + plot_r.size.height.0 * 0.25;
+    let y_bot = plot_r.origin.y.0 + plot_r.size.height.0 * 0.75;
+    harness.hover(snapped_x, y_top);
+    let (ch1, rp1, lp1, hc1, r_txt1, l_txt1) = {
+        let ov = widget_ref(&harness).overview_view().expect("ov");
+        let win = harness.window();
+        (
+            win.node_motion(ov.chart.crosshair_h()).translate.y,
+            win.node_motion(ov.chart.hover_right_pill()).translate.y,
+            win.node_motion(ov.chart.hover_left_pill()).translate.y,
+            harness.rect_of(ov.hover_card.handle.root()).origin.y.0,
+            win.text(win.children(ov.chart.hover_right_pill())[0])
+                .unwrap_or("")
+                .to_owned(),
+            win.text(win.children(ov.chart.hover_left_pill())[0])
+                .unwrap_or("")
+                .to_owned(),
+        )
+    };
+    harness.hover(snapped_x, y_bot);
+    let (ch2, rp2, lp2, hc2, r_txt2, l_txt2) = {
+        let ov = widget_ref(&harness).overview_view().expect("ov");
+        let win = harness.window();
+        (
+            win.node_motion(ov.chart.crosshair_h()).translate.y,
+            win.node_motion(ov.chart.hover_right_pill()).translate.y,
+            win.node_motion(ov.chart.hover_left_pill()).translate.y,
+            harness.rect_of(ov.hover_card.handle.root()).origin.y.0,
+            win.text(win.children(ov.chart.hover_right_pill())[0])
+                .unwrap_or("")
+                .to_owned(),
+            win.text(win.children(ov.chart.hover_left_pill())[0])
+                .unwrap_or("")
+                .to_owned(),
+        )
+    };
+    assert!(ch2 > ch1 + 20.0);
+    assert!(rp2 > rp1 + 20.0);
+    assert!(lp2 > lp1 + 20.0);
+    assert!(hc2 > hc1 + 10.0);
+    assert_ne!(r_txt1, r_txt2);
+    assert_ne!(l_txt1, l_txt2);
+    harness.hover(4.0, 4.0);
+
+    let mid_x = plot_r.origin.x.0 + plot_r.size.width.0 * 0.5;
+    let mid_y = plot_r.origin.y.0 + plot_r.size.height.0 * 0.5;
+    let span0 = {
+        let vp = widget_ref(&harness).active_viewport();
+        vp.end_idx - vp.start_idx
+    };
+    harness.wheel_px(mid_x, mid_y, -120.0, 0.0, Default::default());
+    let span_hx_in = {
+        let vp = widget_ref(&harness).active_viewport();
+        vp.end_idx - vp.start_idx
+    };
+    assert!(span_hx_in < span0);
+
+    harness.wheel_px(mid_x, mid_y, 120.0, 0.0, Default::default());
+    let span_hx_out = {
+        let vp = widget_ref(&harness).active_viewport();
+        vp.end_idx - vp.start_idx
+    };
+    assert!(span_hx_out > span_hx_in);
+
+    let x_row_r = harness.rect_of(
+        widget_ref(&harness)
+            .overview_view()
+            .expect("ov")
+            .chart
+            .x_axis_row(),
+    );
+    let x_mid = x_row_r.origin.x.0 + x_row_r.size.width.0 * 0.5;
+    let x_y = x_row_r.origin.y.0 + x_row_r.size.height.0 * 0.5;
+    let span_before_drag = {
+        let vp = widget_ref(&harness).active_viewport();
+        vp.end_idx - vp.start_idx
+    };
+    harness.drag((x_mid, x_y), (x_mid - 60.0, x_y), 3);
+    let span_after_drag_in = {
+        let vp = widget_ref(&harness).active_viewport();
+        vp.end_idx - vp.start_idx
+    };
+    assert!(span_after_drag_in < span_before_drag);
+
+    harness.drag((x_mid, x_y), (x_mid + 60.0, x_y), 3);
+    let span_after_drag_out = {
+        let vp = widget_ref(&harness).active_viewport();
+        vp.end_idx - vp.start_idx
+    };
+    assert!(span_after_drag_out > span_after_drag_in);
+
+    harness.click_node(widget_ref(&harness).header_tabs()[1]);
+    harness.pump_frames(2, 16.6);
+    widget_ref(&harness).push_action(ViewAction::SelectUsView(UsStocksViewMode::Factors));
+    harness.pump_frames(4, 16.6);
+
+    let us_method_title = harness
+        .host
+        .language
+        .text("widget.fear_and_greed.method.us_title");
+    widget_ref(&harness).push_action(ViewAction::ToggleMethodologyPopover);
+    harness.pump_frames(2, 16.6);
+    assert_not_contains_text(harness.window(), us_method_title.as_str());
+
+    let (f_plot_r, f_snapped_x) = {
+        let fv = widget_ref(&harness).factors_view().expect("factors");
+        let r = harness.rect_of(fv.chart.plot_host());
+        let base = widget_ref(&harness).last_factor_base().expect("f_base");
+        let mid_idx = base.proj.total_len / 2;
+        (r, r.origin.x.0 + base.proj.index_to_x(mid_idx as f64))
+    };
+    let fy1 = f_plot_r.origin.y.0 + f_plot_r.size.height.0 * 0.25;
+    let fy2 = f_plot_r.origin.y.0 + f_plot_r.size.height.0 * 0.75;
+    harness.hover(f_snapped_x, fy1);
+    let (f_ch1, f_rp1, f_hc1, f_txt1) = {
+        let fv = widget_ref(&harness).factors_view().expect("factors");
+        let win = harness.window();
+        (
+            win.node_motion(fv.chart.crosshair_h()).translate.y,
+            win.node_motion(fv.chart.hover_right_pill()).translate.y,
+            harness.rect_of(fv.hover_card.handle.root()).origin.y.0,
+            win.text(win.children(fv.chart.hover_right_pill())[0])
+                .unwrap_or("")
+                .to_owned(),
+        )
+    };
+    harness.hover(f_snapped_x, fy2);
+    let (f_ch2, f_rp2, f_hc2, f_txt2) = {
+        let fv = widget_ref(&harness).factors_view().expect("factors");
+        let win = harness.window();
+        (
+            win.node_motion(fv.chart.crosshair_h()).translate.y,
+            win.node_motion(fv.chart.hover_right_pill()).translate.y,
+            harness.rect_of(fv.hover_card.handle.root()).origin.y.0,
+            win.text(win.children(fv.chart.hover_right_pill())[0])
+                .unwrap_or("")
+                .to_owned(),
+        )
+    };
+    assert!(f_ch2 > f_ch1 + 20.0);
+    assert!(f_rp2 > f_rp1 + 20.0);
+    assert!(f_hc2 > f_hc1 + 10.0);
+    assert_ne!(f_txt1, f_txt2);
+}
+
+struct PaginatedMarketHub {
+    inner: Arc<InMemoryMarketHub>,
+    page_size: usize,
+    candle_queries: Mutex<Vec<CandleQuery>>,
+}
+
+impl PaginatedMarketHub {
+    fn new(inner: Arc<InMemoryMarketHub>, page_size: usize) -> Self {
+        Self {
+            inner,
+            page_size,
+            candle_queries: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn queries(&self) -> Vec<CandleQuery> {
+        self.candle_queries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl VenueDirectory for PaginatedMarketHub {
+    fn venues(&self) -> Vec<VenueId> {
+        self.inner.venues()
+    }
+
+    fn venue_state(&self, venue: VenueId) -> VenueLoadState {
+        self.inner.venue_state(venue)
+    }
+
+    fn subscribe_states(&self) -> watch::Receiver<Arc<[(VenueId, VenueLoadState)]>> {
+        self.inner.subscribe_states()
+    }
+
+    fn needs_credentials(&self, venue: VenueId) -> bool {
+        self.inner.needs_credentials(venue)
+    }
+
+    fn load(&self, venue: VenueId) -> BoxFuture<'_, Result<(), MarketError>> {
+        self.inner.load(venue)
+    }
+
+    fn cancel_load(&self, venue: VenueId) {
+        self.inner.cancel_load(venue);
+    }
+
+    fn disconnect(&self, venue: VenueId) -> BoxFuture<'_, ()> {
+        self.inner.disconnect(venue)
+    }
+}
+
+impl CatalogReader for PaginatedMarketHub {
+    fn snapshot(&self) -> Arc<CatalogSnapshot> {
+        self.inner.snapshot()
+    }
+
+    fn subscribe_generation(&self) -> watch::Receiver<u64> {
+        self.inner.subscribe_generation()
+    }
+
+    fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
+        self.inner.supported_timeframes(route)
+    }
+
+    fn supported_adjustments(&self, route: &VenueRoute) -> Result<Vec<Adjustment>, MarketError> {
+        self.inner.supported_adjustments(route)
+    }
+
+    fn order_book_depth(&self, route: &VenueRoute) -> Result<u16, MarketError> {
+        self.inner.order_book_depth(route)
+    }
+}
+
+impl MarketDataSource for PaginatedMarketHub {
+    fn candles(&self, query: CandleQuery) -> BoxFuture<'_, Result<Vec<Candle>, MarketError>> {
+        self.candle_queries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(query.clone());
+        let all = self
+            .inner
+            .state
+            .read()
+            .candles
+            .get(&query.listing)
+            .cloned()
+            .unwrap_or(Ok(Vec::new()));
+        let limit = query.limit.min(self.page_size);
+        Box::pin(async move {
+            let mut rows = all?;
+            if let Some(end) = query.end {
+                rows.retain(|c| c.open_time <= end);
+            }
+            if let Some(start) = query.start {
+                rows.retain(|c| c.open_time >= start);
+            }
+            rows.sort_by_key(|c| c.open_time);
+            if rows.len() > limit {
+                let split = rows.len() - limit;
+                rows = rows.split_off(split);
+            }
+            Ok(rows)
+        })
+    }
+
+    fn subscribe_candles(
+        &self,
+        listing: ListingKey,
+        timeframe: TimeFrame,
+        adjustment: Adjustment,
+    ) -> BoxFuture<'_, Result<DataStream<Candle>, MarketError>> {
+        self.inner.subscribe_candles(listing, timeframe, adjustment)
+    }
+
+    fn order_book(
+        &self,
+        listing: ListingKey,
+        depth: u16,
+    ) -> BoxFuture<'_, Result<OrderBookSnapshot, MarketError>> {
+        self.inner.order_book(listing, depth)
+    }
+
+    fn subscribe_order_book(
+        &self,
+        listing: ListingKey,
+        depth: u16,
+    ) -> BoxFuture<'_, Result<DataStream<OrderBookUpdate>, MarketError>> {
+        self.inner.subscribe_order_book(listing, depth)
+    }
+
+    fn trades(
+        &self,
+        listing: ListingKey,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<MarketTrade>, MarketError>> {
+        self.inner.trades(listing, limit)
+    }
+
+    fn subscribe_trades(
+        &self,
+        listing: ListingKey,
+    ) -> BoxFuture<'_, Result<DataStream<MarketTrade>, MarketError>> {
+        self.inner.subscribe_trades(listing)
+    }
+
+    fn subscribe_force_orders(
+        &self,
+        route: VenueRoute,
+    ) -> BoxFuture<'_, Result<DataStream<ForceOrder>, MarketError>> {
+        self.inner.subscribe_force_orders(route)
+    }
+
+    fn ticker(&self, listing: ListingKey) -> BoxFuture<'_, Result<Ticker, MarketError>> {
+        self.inner.ticker(listing)
+    }
+
+    fn all_tickers(&self, route: VenueRoute) -> BoxFuture<'_, Result<Vec<Ticker>, MarketError>> {
+        self.inner.all_tickers(route)
+    }
+
+    fn subscribe_ticker(
+        &self,
+        listing: ListingKey,
+    ) -> BoxFuture<'_, Result<DataStream<Ticker>, MarketError>> {
+        self.inner.subscribe_ticker(listing)
+    }
+
+    fn open_interest(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<OpenInterestPoint>, MarketError>> {
+        self.inner.open_interest(query)
+    }
+
+    fn top_trader_account_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.top_trader_account_ratio(query)
+    }
+
+    fn top_trader_position_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.top_trader_position_ratio(query)
+    }
+
+    fn long_short_account_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.long_short_account_ratio(query)
+    }
+
+    fn taker_volume(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<TakerVolumePoint>, MarketError>> {
+        self.inner.taker_volume(query)
+    }
+
+    fn prediction_events(
+        &self,
+        query: PredictionEventsQuery,
+    ) -> BoxFuture<'_, Result<PredictionEventsPage, MarketError>> {
+        self.inner.prediction_events(query)
+    }
+
+    fn prediction_event(
+        &self,
+        event: PredictionEventRef,
+    ) -> BoxFuture<'_, Result<PredictionEventDetail, MarketError>> {
+        self.inner.prediction_event(event)
+    }
+
+    fn prediction_series(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        range: PredictionRange,
+    ) -> BoxFuture<'_, Result<Vec<PredictionSeries>, MarketError>> {
+        self.inner.prediction_series(event, legs, range)
+    }
+
+    fn subscribe_prediction_series(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionSeries>>, MarketError>> {
+        self.inner.subscribe_prediction_series(event, legs)
+    }
+
+    fn prediction_order_book(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<PredictionOrderBook, MarketError>> {
+        self.inner.prediction_order_book(event, legs, leg)
+    }
+
+    fn subscribe_prediction_order_book(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionOrderBookUpdate>>, MarketError>> {
+        self.inner.subscribe_prediction_order_book(event, legs, leg)
+    }
+
+    fn prediction_trades(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<PredictionTrade>, MarketError>> {
+        self.inner.prediction_trades(event, legs, leg, limit)
+    }
+
+    fn subscribe_prediction_trades(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionTrade>>, MarketError>> {
+        self.inner.subscribe_prediction_trades(event, legs, leg)
+    }
+}
+
+#[test]
+fn paginated_backfill_90d_to_1y_to_all_and_zero_extra_fetches_in_range() {
+    let paginated_slot: Arc<Mutex<Option<Arc<PaginatedMarketHub>>>> = Arc::new(Mutex::new(None));
+    let slot_init = Arc::clone(&paginated_slot);
+    let btc_slot: Arc<Mutex<Option<ListingKey>>> = Arc::new(Mutex::new(None));
+    let btc_init = Arc::clone(&btc_slot);
+
+    let mut harness = WidgetHarness::for_widget::<FearAndGreedWidget>(
+        i18n_locales::catalog::embedded(),
+        FearAndGreedConfig {
+            range_preset: SentimentRangePreset::D90,
+            show_price_overlay: true,
+            ..FearAndGreedConfig::default()
+        },
+        move |_rt, services, host| {
+            let kytrix = Arc::new(InMemoryKytrixHub::new());
+            kytrix.set_entitlements(Some(entitled(true)));
+            kytrix.state.write().fear_and_greed = Ok(Some(build_snapshot(true, 500, 7100)));
+
+            let inner = Arc::new(InMemoryMarketHub::new());
+            let binance = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+            let btc = spot_listing(binance, "BTC", "USDT", "BTCUSDT");
+            inner.set_catalog(Vec::new(), vec![btc.clone()]);
+            inner.set_venue_state(VenueId::Binance, VenueLoadState::Loaded);
+            inner
+                .state
+                .write()
+                .candles
+                .insert(btc.key.clone(), Ok(make_daily_candles(500, 40_000)));
+
+            let paginated = Arc::new(PaginatedMarketHub::new(Arc::clone(&inner), 120));
+            services
+                .insert::<dyn KytrixDataSource>(Arc::clone(&kytrix) as Arc<dyn KytrixDataSource>);
+            services.insert::<dyn MarketDataSource>(
+                Arc::clone(&paginated) as Arc<dyn MarketDataSource>
+            );
+            services.insert::<dyn CatalogReader>(Arc::clone(&paginated) as Arc<dyn CatalogReader>);
+            services
+                .insert::<dyn VenueDirectory>(Arc::clone(&paginated) as Arc<dyn VenueDirectory>);
+            host.venue_states.sync_from_directory(paginated.as_ref());
+            host.account.set(Some(SmolStr::new_static("page-acct")));
+
+            *slot_init.lock().expect("paginated") = Some(paginated);
+            *btc_init.lock().expect("btc") = Some(btc.key);
+        },
+    );
+    let paginated = paginated_slot
+        .lock()
+        .expect("paginated")
+        .take()
+        .expect("init");
+    let btc_key = btc_slot.lock().expect("btc").take().expect("btc");
+
+    harness.pump_until(Duration::from_secs(2), |h| {
+        widget_ref(h).price_status() == &PriceOverlayStatus::Ready(btc_key.clone())
+            && widget_ref(h).active_price_series().is_some()
+    });
+    let q_90d = paginated.queries();
+    assert_eq!(q_90d.len(), 1);
+    assert!(q_90d[0].end.is_some());
+    let series_90d = widget_ref(&harness).active_price_series().expect("90d");
+    assert_eq!(series_90d.earliest_candle_day, Some(END_EPOCH_DAY - 119));
+    assert!(series_90d.valid_count >= 120 && series_90d.valid_count <= 124);
+
+    widget_ref(&harness).push_action(ViewAction::SelectRange(SentimentRangePreset::Y1));
+    harness.pump_until(Duration::from_secs(2), |h| {
+        widget_ref(h).price_status() == &PriceOverlayStatus::Ready(btc_key.clone())
+            && widget_ref(h)
+                .active_price_series()
+                .is_some_and(|s| s.valid_count >= 480)
+    });
+    let q_1y = paginated.queries();
+    assert!(q_1y.len() >= 4);
+    for w in q_1y.windows(2) {
+        assert!(w[1].end.expect("end") < w[0].end.expect("end"));
+    }
+
+    widget_ref(&harness).push_action(ViewAction::SelectRange(SentimentRangePreset::All));
+    harness.pump_until(Duration::from_secs(2), |h| {
+        widget_ref(h).price_status() == &PriceOverlayStatus::Ready(btc_key.clone())
+            && widget_ref(h)
+                .active_price_series()
+                .is_some_and(|s| s.valid_count == 500)
+    });
+    let series_all = widget_ref(&harness).active_price_series().expect("all");
+    assert_eq!(series_all.earliest_candle_day, Some(END_EPOCH_DAY - 499));
+    let queries_after_all = paginated.queries().len();
+
+    let plot_r = harness.rect_of(
+        widget_ref(&harness)
+            .overview_view()
+            .expect("ov")
+            .chart
+            .plot_host(),
+    );
+    let mid_x = plot_r.origin.x.0 + plot_r.size.width.0 * 0.5;
+    let mid_y = plot_r.origin.y.0 + plot_r.size.height.0 * 0.5;
+    harness.wheel_px(mid_x, mid_y, 0.0, -120.0, Default::default());
+    harness.drag((mid_x, mid_y), (mid_x + 80.0, mid_y), 3);
+    widget_ref(&harness).push_action(ViewAction::SelectRange(SentimentRangePreset::D90));
+    harness.pump_frames(3, 16.6);
+    widget_ref(&harness).push_action(ViewAction::SelectRange(SentimentRangePreset::Y1));
+    harness.pump_frames(3, 16.6);
+    assert_eq!(paginated.queries().len(), queries_after_all);
 }

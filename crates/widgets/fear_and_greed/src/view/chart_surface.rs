@@ -923,6 +923,52 @@ impl ChartSurface {
         }
     }
 
+    pub fn sync_hover_cursor_y(
+        &mut self,
+        window: &mut Window,
+        crosshair_y: f32,
+        left_pill: Option<&(f32, SmolStr, Color)>,
+        right_pill: &(f32, SmolStr, Color),
+        canvas_h: f32,
+    ) {
+        if !self.crosshair_shown {
+            return;
+        }
+        let dpr = window.scale().value().max(1.0);
+        let cy = snap_physical(crosshair_y, dpr);
+        window.set_motion_scalar(self.crosshair_h, PropertyKind::TranslateY, cy);
+
+        if self.hover_left_shown
+            && self.left_axis_visible
+            && let Some((ly, llabel, _)) = left_pill
+        {
+            let hy = snap_clamped_physical(
+                *ly - PILL_HEIGHT_PX * 0.5,
+                (canvas_h - PILL_HEIGHT_PX).max(0.0),
+                dpr,
+            );
+            if self.last_hover_left != *llabel {
+                self.last_hover_left = llabel.clone();
+                window.set_text_paint_only(self.hover_left_text, llabel.clone());
+            }
+            window.set_motion_scalar(self.hover_left_pill, PropertyKind::TranslateY, hy);
+        }
+
+        if self.hover_right_shown {
+            let (ry, rlabel, _) = right_pill;
+            let hy = snap_clamped_physical(
+                *ry - PILL_HEIGHT_PX * 0.5,
+                (canvas_h - PILL_HEIGHT_PX).max(0.0),
+                dpr,
+            );
+            if self.last_hover_right != *rlabel {
+                self.last_hover_right = rlabel.clone();
+                window.set_text_paint_only(self.hover_right_text, rlabel.clone());
+            }
+            window.set_motion_scalar(self.hover_right_pill, PropertyKind::TranslateY, hy);
+        }
+    }
+
     pub fn clear(&mut self, window: &mut Window) {
         window.set_chart(self.base_chart_node, ChartContent::default());
         if self.hover_chart_non_empty {
@@ -1568,8 +1614,11 @@ fn wire_overview_plot_events(ctx: &mut UiContext<'_>, plot_host: NodeId, on_acti
                     Propagation::Continue
                 }
                 RoutedEvent::Scroll {
-                    position, delta_y, ..
-                } if delta_y != 0.0 => {
+                    position,
+                    delta_x,
+                    delta_y,
+                    ..
+                } if delta_x != 0.0 || delta_y != 0.0 => {
                     let origin = window.node_screen_rect(plot_host).origin;
                     let local = LogicalPoint::new(
                         px(position.x.0 - origin.x.0),
@@ -1579,6 +1628,7 @@ fn wire_overview_plot_events(ctx: &mut UiContext<'_>, plot_host: NodeId, on_acti
                         &sink,
                         ViewAction::OverviewPlotWheel {
                             position: local,
+                            delta_x,
                             delta_y,
                         },
                     );
@@ -1590,9 +1640,12 @@ fn wire_overview_plot_events(ctx: &mut UiContext<'_>, plot_host: NodeId, on_acti
     ctx.window
         .on_event(plot_host, EventPhase::Bubble, move |ev, window| {
             if let RoutedEvent::Scroll {
-                position, delta_y, ..
+                position,
+                delta_x,
+                delta_y,
+                ..
             } = ev.event
-                && delta_y != 0.0
+                && (delta_x != 0.0 || delta_y != 0.0)
             {
                 let origin = window.node_screen_rect(plot_host).origin;
                 let local =
@@ -1601,6 +1654,7 @@ fn wire_overview_plot_events(ctx: &mut UiContext<'_>, plot_host: NodeId, on_acti
                     &sink_scroll,
                     ViewAction::OverviewPlotWheel {
                         position: local,
+                        delta_x,
                         delta_y,
                     },
                 );

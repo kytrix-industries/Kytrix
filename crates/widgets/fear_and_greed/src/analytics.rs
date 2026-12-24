@@ -602,6 +602,30 @@ pub fn align_epoch_days(
     out
 }
 
+pub fn merge_sorted_candles(existing: &mut Vec<Candle>, incoming: &[Candle]) -> usize {
+    if incoming.is_empty() {
+        return 0;
+    }
+    let before = existing.len();
+    existing.extend_from_slice(incoming);
+    existing.sort_by_key(|c| c.open_time);
+    if existing.len() > 1 {
+        let mut write = 0_usize;
+        for read in 1..existing.len() {
+            if existing[read].open_time == existing[write].open_time {
+                existing.swap(write, read);
+            } else {
+                write += 1;
+                if write != read {
+                    existing.swap(write, read);
+                }
+            }
+        }
+        existing.truncate(write + 1);
+    }
+    existing.len().saturating_sub(before)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AlignedPriceSeries {
     pub listing: ListingKey,
@@ -615,6 +639,7 @@ pub struct AlignedPriceSeries {
     pub min_log: Option<f64>,
     pub max_log: Option<f64>,
     pub valid_count: usize,
+    pub earliest_candle_day: Option<i32>,
 }
 
 impl AlignedPriceSeries {
@@ -639,6 +664,7 @@ impl AlignedPriceSeries {
                 min_log: None,
                 max_log: None,
                 valid_count: 0,
+                earliest_candle_day: None,
             };
         }
 
@@ -723,10 +749,16 @@ impl AlignedPriceSeries {
             }
         }
 
-        let (min_close, max_close, min_log, max_log) = if valid_count > 0 {
-            (Some(min_c), Some(max_c), Some(min_l), Some(max_l))
+        let (min_close, max_close, min_log, max_log, earliest_candle_day) = if valid_count > 0 {
+            (
+                Some(min_c),
+                Some(max_c),
+                Some(min_l),
+                Some(max_l),
+                candle_days.first().copied(),
+            )
         } else {
-            (None, None, None, None)
+            (None, None, None, None, None)
         };
 
         Self {
@@ -741,6 +773,7 @@ impl AlignedPriceSeries {
             min_log,
             max_log,
             valid_count,
+            earliest_candle_day,
         }
     }
 

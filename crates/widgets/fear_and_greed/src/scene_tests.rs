@@ -269,6 +269,11 @@ fn overview_hover_gates_cross_market_ma_and_price_with_zero_crosshair_polylines(
 
         assert_eq!(count_polylines(&hover.hover_content), 0);
         assert_eq!(count_discs(&hover.hover_content), 1);
+        assert!((hover.cursor_x - hx).abs() < 1e-4);
+        assert!((hover.cursor_y - hy).abs() < 1e-4);
+        assert!((hover.crosshair_y - hy).abs() < 1e-4);
+        assert!((hover.right_pill.0 - hy).abs() < 1e-4);
+        assert_eq!(hover.right_pill.2, theme.palette.text_primary);
         assert_eq!(hover.payload.ma7_bps.is_some(), show_ma7);
         assert_eq!(hover.payload.ma30_bps.is_some(), show_ma30);
         assert_eq!(hover.payload.comparison_score_bps, None);
@@ -304,11 +309,18 @@ fn overview_hover_gates_cross_market_ma_and_price_with_zero_crosshair_polylines(
 
     assert_eq!(count_polylines(&hover_full.hover_content), 0);
     assert_eq!(count_discs(&hover_full.hover_content), 3);
+    assert!((hover_full.cursor_x - hx).abs() < 1e-4);
+    assert!((hover_full.cursor_y - hy).abs() < 1e-4);
+    assert!((hover_full.crosshair_y - hy).abs() < 1e-4);
+    assert!((hover_full.right_pill.0 - hy).abs() < 1e-4);
+    assert_eq!(hover_full.right_pill.2, theme.palette.text_primary);
     assert!(hover_full.payload.ma7_bps.is_some());
     assert!(hover_full.payload.ma30_bps.is_some());
     assert!(hover_full.payload.comparison_score_bps.is_some());
     assert!(hover_full.payload.comparison_level.is_some());
-    assert!(hover_full.left_pill.is_some());
+    let lp = hover_full.left_pill.expect("left pill");
+    assert!((lp.0 - hy).abs() < 1e-4);
+    assert_eq!(lp.2, theme.palette.text_primary);
     assert_eq!(hover_full.payload.price_symbol.as_deref(), Some("BTC/USDT"));
     assert!(hover_full.payload.price_value.is_some());
 
@@ -384,9 +396,115 @@ fn factor_scene_flips_axis_populates_legend_and_omits_crosshair_polylines() {
             count_discs(&hover.hover_content),
             if has_ref { 2 } else { 1 }
         );
+        assert!((hover.cursor_x - hx).abs() < 1e-4);
+        assert!((hover.cursor_y - hy).abs() < 1e-4);
+        assert!((hover.crosshair_y - hy).abs() < 1e-4);
+        assert!((hover.right_pill.0 - hy).abs() < 1e-4);
+        assert_eq!(hover.right_pill.2, theme.palette.text_primary);
         assert_eq!(hover.payload.reference_label.is_some(), has_ref);
         assert_eq!(hover.payload.delta_label.is_some(), has_ref);
 
+        let (cy_top, rp_top) = evaluate_factor_cursor_y(&base, kind, base.plot.y - 50.0, &theme);
+        assert!((cy_top - base.plot.y).abs() < 1e-4);
+        assert_eq!(rp_top.2, theme.palette.text_primary);
+
+        let (cy_bot, rp_bot) =
+            evaluate_factor_cursor_y(&base, kind, base.plot.y + base.plot.height + 50.0, &theme);
+        assert!((cy_bot - (base.plot.y + base.plot.height)).abs() < 1e-4);
+        assert_eq!(rp_bot.2, theme.palette.text_primary);
+
+        let (cy_nan, _) = evaluate_factor_cursor_y(&base, kind, f32::NAN, &theme);
+        assert!((cy_nan - base.plot.y).abs() < 1e-4);
+
         assert!(evaluate_factor_hover(&store, &base, f32::NAN, hy, &theme).is_none());
     }
+}
+
+#[test]
+fn overview_cursor_y_tracks_clamped_position_and_missing_price_days() {
+    let crypto = make_store(SentimentMarket::Crypto, 30, 20_400);
+    let dual = DualMarketAnalytics::from_stores(Some(crypto.clone()), None, Default::default());
+    let btc = ListingKey::new(
+        VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
+        "BTC/USDT",
+    );
+    let partial_candles = vec![Candle {
+        open_time: UnixMillis::new(i64::from(crypto.epoch_days[25]) * MS_PER_DAY).expect("ts"),
+        open: Decimal::new(60_000, 0),
+        high: Decimal::new(61_000, 0),
+        low: Decimal::new(59_000, 0),
+        close: Decimal::new(60_000, 0),
+        volume: Decimal::ONE,
+        quote_volume: Decimal::ZERO,
+        is_closed: true,
+    }];
+    let partial_price = AlignedPriceSeries::align_candles(
+        SentimentMarket::Crypto,
+        btc,
+        SmolStr::new_static("BTC/USDT"),
+        &crypto.epoch_days,
+        &partial_candles,
+    );
+
+    let mut vp = SentimentViewport::default();
+    vp.apply_range_preset(SentimentRangePreset::All, &crypto.epoch_days);
+    let theme = Theme::dark();
+    let (_rt, lang) = test_lang(Locale::En);
+    let mut scratch = SentimentSceneScratch::default();
+
+    let base_log = build_overview_base_scene(
+        &crypto,
+        &dual,
+        Some(&partial_price),
+        &vp,
+        600.0,
+        320.0,
+        true,
+        false,
+        false,
+        false,
+        true,
+        true,
+        &theme,
+        &lang,
+        &mut scratch,
+    );
+
+    let (cy_top, rp_top, lp_top) = evaluate_overview_cursor_y(
+        &base_log,
+        SentimentMarket::Crypto,
+        base_log.plot.y - 20.0,
+        &theme,
+    );
+    assert!((cy_top - base_log.plot.y).abs() < 1e-4);
+    assert_eq!(rp_top.1, "100");
+    assert_eq!(rp_top.2, theme.palette.text_primary);
+    let lp_top = lp_top.expect("left pill on log price");
+    assert!((lp_top.0 - cy_top).abs() < 1e-4);
+    assert_eq!(lp_top.2, theme.palette.text_primary);
+
+    let (cy_bot, rp_bot, _) = evaluate_overview_cursor_y(
+        &base_log,
+        SentimentMarket::UsStocks,
+        base_log.plot.y + base_log.plot.height + 20.0,
+        &theme,
+    );
+    assert!((cy_bot - (base_log.plot.y + base_log.plot.height)).abs() < 1e-4);
+    assert_eq!(rp_bot.1, "0.0");
+
+    let hx_no_price = base_log.proj.index_to_x(2.0);
+    let hy = base_log.plot.y + base_log.plot.height * 0.4;
+    let hover_missing_price = evaluate_overview_hover(
+        &crypto,
+        &dual,
+        Some(&partial_price),
+        &base_log,
+        hx_no_price,
+        hy,
+        &theme,
+    )
+    .expect("hover on day without price");
+    assert_eq!(hover_missing_price.left_pill, None);
+    assert_eq!(hover_missing_price.payload.price_value, None);
+    assert!((hover_missing_price.crosshair_y - hy).abs() < 1e-4);
 }

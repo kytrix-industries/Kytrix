@@ -1,3 +1,4 @@
+use kytrix_model::domains::CnnIndicatorKind;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     chart::{
@@ -6,7 +7,7 @@ use ui::{
     },
     color::Color,
     finance::plot_frame::{NiceScale, PlotRect, compute_nice_scale, push_horizontal_grid},
-    math::{LogicalPoint, clamp_f64, px},
+    math::{LogicalPoint, clamp_f32, clamp_f64, px},
     theme::Theme,
 };
 use widget::services::LanguageState;
@@ -163,6 +164,8 @@ pub struct OverviewHoverPayload {
 pub struct OverviewHoverFrame {
     pub history_idx: usize,
     pub snapped_x: f32,
+    pub cursor_x: f32,
+    pub cursor_y: f32,
     pub crosshair_y: f32,
     pub hover_content: ChartContent,
     pub right_pill: (f32, SmolStr, Color),
@@ -196,6 +199,8 @@ pub struct FactorHoverPayload {
 pub struct FactorHoverFrame {
     pub point_idx: usize,
     pub snapped_x: f32,
+    pub cursor_x: f32,
+    pub cursor_y: f32,
     pub crosshair_y: f32,
     pub hover_content: ChartContent,
     pub right_pill: (f32, SmolStr, Color),
@@ -227,6 +232,19 @@ pub fn y_to_score(y: f32, plot: PlotRect) -> f64 {
         1.0,
     );
     norm * 100.0
+}
+
+fn y_to_value(y: f32, min: f64, max: f64, plot: PlotRect) -> f64 {
+    if !(plot.height.is_finite() && plot.height > 0.0 && min.is_finite() && max.is_finite()) {
+        return min;
+    }
+    let (lo, hi) = (min.min(max), min.max(max));
+    let norm = clamp_f64(
+        1.0 - f64::from(y - plot.y) / f64::from(plot.height),
+        0.0,
+        1.0,
+    );
+    lo + norm * (hi - lo)
 }
 
 fn market_legend_key(market: SentimentMarket) -> &'static str {
@@ -624,6 +642,50 @@ pub fn build_overview_base_scene(
     }
 }
 
+pub fn evaluate_overview_cursor_y(
+    base: &OverviewBaseScene,
+    market: SentimentMarket,
+    local_y: f32,
+    theme: &Theme,
+) -> (f32, (f32, SmolStr, Color), Option<(f32, SmolStr, Color)>) {
+    let plot_top = if base.plot.y.is_finite() {
+        base.plot.y
+    } else {
+        0.0
+    };
+    let plot_bottom = if base.plot.height.is_finite() {
+        (plot_top + base.plot.height.max(0.0)).max(plot_top)
+    } else {
+        plot_top
+    };
+    let cursor_y = if local_y.is_finite() {
+        clamp_f32(local_y, plot_top, plot_bottom)
+    } else {
+        plot_top
+    };
+    let score = y_to_score(cursor_y, base.plot);
+    let score_bps = clamp_f64(score * 100.0, 0.0, 10_000.0).round() as u16;
+    let right_pill = (
+        cursor_y,
+        format_score_hover(score_bps, market),
+        theme.palette.text_primary,
+    );
+    let left_pill = if base.show_price_overlay
+        && let Some((min_v, max_v, log_scale)) = base.price_bounds
+    {
+        let raw_val = y_to_value(cursor_y, min_v, max_v, base.plot);
+        let price = if log_scale { raw_val.exp() } else { raw_val };
+        Some((
+            cursor_y,
+            format_price_tick(price),
+            theme.palette.text_primary,
+        ))
+    } else {
+        None
+    };
+    (cursor_y, right_pill, left_pill)
+}
+
 pub fn evaluate_overview_hover(
     store: &MarketSeriesStore,
     analytics: &DualMarketAnalytics,
@@ -649,6 +711,13 @@ pub fn evaluate_overview_hover(
     let date = *store.dates.get(idx)?;
     let level = SentimentLevel::from_score_bps(bps, store.market);
     let snapped_x = base.proj.index_to_x(idx as f64);
+    let cursor_x = clamp_f32(
+        local_x,
+        base.plot.x,
+        (base.plot.x + base.plot.width.max(0.0)).max(base.plot.x),
+    );
+    let (cursor_y, right_pill, cursor_left_pill) =
+        evaluate_overview_cursor_y(base, store.market, local_y, theme);
     let score_y = score_to_y(score_bps_to_f64(bps), base.plot);
 
     let mut hover_content = ChartContent::new();
@@ -705,7 +774,7 @@ pub fn evaluate_overview_hover(
                         Some(series.symbol.clone()),
                         Some(close),
                         ret_opt,
-                        Some((py, format_price_tick(close), theme.series_color(4))),
+                        cursor_left_pill,
                     )
                 } else {
                     (Some(series.symbol.clone()), None, None, None)
@@ -743,13 +812,14 @@ pub fn evaluate_overview_hover(
         price_return_pct,
     };
 
-    let right_pill = (score_y, format_score_hover(bps, store.market), active_col);
     let x_pill = (snapped_x, format_point_date(date));
 
     Some(OverviewHoverFrame {
         history_idx: idx,
         snapped_x,
-        crosshair_y: score_y,
+        cursor_x,
+        cursor_y,
+        crosshair_y: cursor_y,
         hover_content,
         right_pill,
         left_pill,
@@ -898,6 +968,36 @@ pub fn build_factor_base_scene(
     }
 }
 
+pub fn evaluate_factor_cursor_y(
+    base: &FactorBaseScene,
+    kind: CnnIndicatorKind,
+    local_y: f32,
+    theme: &Theme,
+) -> (f32, (f32, SmolStr, Color)) {
+    let plot_top = if base.plot.y.is_finite() {
+        base.plot.y
+    } else {
+        0.0
+    };
+    let plot_bottom = if base.plot.height.is_finite() {
+        (plot_top + base.plot.height.max(0.0)).max(plot_top)
+    } else {
+        plot_top
+    };
+    let cursor_y = if local_y.is_finite() {
+        clamp_f32(local_y, plot_top, plot_bottom)
+    } else {
+        plot_top
+    };
+    let value = y_to_value(cursor_y, base.scale.min, base.scale.max, base.plot);
+    let right_pill = (
+        cursor_y,
+        format_indicator_value(kind, value),
+        theme.palette.text_primary,
+    );
+    (cursor_y, right_pill)
+}
+
 pub fn evaluate_factor_hover(
     factor: &CnnFactorStore,
     base: &FactorBaseScene,
@@ -920,6 +1020,12 @@ pub fn evaluate_factor_hover(
     let value = *factor.values.get(idx)?;
     let date = *factor.dates.get(idx)?;
     let snapped_x = base.proj.index_to_x(idx as f64);
+    let cursor_x = clamp_f32(
+        local_x,
+        base.plot.x,
+        (base.plot.x + base.plot.width.max(0.0)).max(base.plot.x),
+    );
+    let (cursor_y, right_pill) = evaluate_factor_cursor_y(base, factor.kind, local_y, theme);
     let y = base.plot.value_to_y(value, base.scale.min, base.scale.max);
     let active_col = level_color(factor.level(), theme);
 
@@ -953,7 +1059,7 @@ pub fn evaluate_factor_hover(
     let payload = FactorHoverPayload {
         point_idx: idx,
         date_label: format_point_date(date),
-        value_label: value_label.clone(),
+        value_label,
         reference_label,
         delta_label,
     };
@@ -961,9 +1067,11 @@ pub fn evaluate_factor_hover(
     Some(FactorHoverFrame {
         point_idx: idx,
         snapped_x,
-        crosshair_y: y,
+        cursor_x,
+        cursor_y,
+        crosshair_y: cursor_y,
         hover_content,
-        right_pill: (y, value_label, active_col),
+        right_pill,
         x_pill: (snapped_x, format_point_date(date)),
         payload,
     })

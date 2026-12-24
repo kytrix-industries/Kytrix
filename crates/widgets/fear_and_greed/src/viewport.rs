@@ -171,7 +171,7 @@ impl SentimentViewport {
         let max_idx = (self.total_len - 1) as f64;
         let min_span = self.min_span(self.total_len).min(max_idx);
         let cur_span = ui::math::clamp_f64(self.end_idx - self.start_idx, min_span, max_idx);
-        let scale = (-wheel_delta_y * WHEEL_ZOOM_SENSITIVITY).exp();
+        let scale = (wheel_delta_y * WHEEL_ZOOM_SENSITIVITY).exp();
         let next_span = ui::math::clamp_f64(cur_span * scale, min_span, max_idx);
         if (next_span - cur_span).abs() <= 1e-5 {
             return false;
@@ -214,7 +214,7 @@ impl SentimentViewport {
         let max_idx = (self.total_len - 1) as f64;
         let min_span = self.min_span(self.total_len).min(max_idx);
         let init_span = ui::math::clamp_f64(initial_end - initial_start, min_span, max_idx);
-        let scale = (-drag_dx_px * XAXIS_DRAG_SENSITIVITY).exp();
+        let scale = (drag_dx_px * XAXIS_DRAG_SENSITIVITY).exp();
         let next_span = ui::math::clamp_f64(init_span * scale, min_span, max_idx);
         let norm = ui::math::clamp_f64(anchor_norm, 0.0, 1.0);
         let anchor_data = initial_start + norm * init_span;
