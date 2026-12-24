@@ -14,7 +14,7 @@ use ui::{
     chart::ChartLayer,
     event::{InputKind, KeyCode, Modifiers, PointerButton},
     kit::icon::IconName,
-    math::{CornerRadii, LogicalPoint, LogicalSize, px},
+    math::{CornerRadii, LogicalPoint, LogicalSize, ScaleFactor, px},
     text::shaper::{TextAlign, TextOverflow},
     theme::MarketColorScheme,
     tree::NodeId,
@@ -33,7 +33,10 @@ use widget::{
     status::ACTION_OPEN_CONNECTION_CENTER,
 };
 use widget_liquidations::{
-    config::{LiquidationsConfig, LiquidationsDisplayMode, MinNotionalFilter, StatsTimeWindow},
+    config::{
+        AudioMinNotional, LiquidationsConfig, LiquidationsDisplayMode, MinNotionalFilter,
+        StatsTimeWindow,
+    },
     engine::StreamLane,
     format::format_time_sec,
     sound::{CUE_LONG_WHALE, CUE_SHORT_LIQ, CUE_SHORT_WHALE},
@@ -430,18 +433,26 @@ fn toolbar_funnel_button_and_narrow_320_always_visible() {
         let seg_node = w.mode_segmented_node();
         let filter_btn = w.filter_btn_node();
         let count_node = w.filter_count_node();
+        let audio_btn = w.audio_btn_node();
+        let audio_icon = w.audio_icon_node();
 
-        assert_eq!(h.window().children(header_slot), vec![w.audio_btn_node()]);
+        assert!(h.window().children(header_slot).is_empty());
         assert_eq!(h.window().children(filter_bar).len(), 2);
         assert!(is_descendant(h.window(), seg_node, filter_bar));
         assert!(is_descendant(h.window(), filter_btn, filter_bar));
+        assert!(is_descendant(h.window(), audio_btn, filter_bar));
         assert!(!is_descendant(h.window(), seg_node, header_slot));
+        assert!(!is_descendant(h.window(), audio_btn, header_slot));
         assert_eq!(
             h.window().a11y_role(seg_node),
             Some(accesskit::Role::RadioGroup)
         );
         assert_eq!(
             h.window().a11y_role(filter_btn),
+            Some(accesskit::Role::Button)
+        );
+        assert_eq!(
+            h.window().a11y_role(audio_btn),
             Some(accesskit::Role::Button)
         );
 
@@ -454,6 +465,14 @@ fn toolbar_funnel_button_and_narrow_320_always_visible() {
         let vis0 = h.window().visual_style(filter_btn).expect("filter btn vis");
         assert_eq!(vis0.background, theme.palette.control);
         assert_eq!(vis0.border.width.value(), 0.0);
+        let filter_icon = h.window().children(filter_btn)[0];
+        assert_eq!(
+            h.window()
+                .image_content(filter_icon)
+                .expect("filter icon")
+                .tint,
+            theme.palette.text_primary
+        );
         assert!(
             h.window()
                 .layout_style(count_node)
@@ -461,15 +480,27 @@ fn toolbar_funnel_button_and_narrow_320_always_visible() {
                 .is_display_none()
         );
 
+        let audio_vis0 = h.window().visual_style(audio_btn).expect("audio btn vis");
+        assert_eq!(audio_vis0.background, theme.palette.control);
+        assert_eq!(audio_vis0.border.width.value(), 0.0);
+        let audio_img0 = h.window().image_content(audio_icon).expect("audio icon");
+        assert_eq!(audio_img0.resource_id, IconName::BellSlash.resource_id());
+        assert_eq!(audio_img0.tint, theme.palette.text_primary);
+
         let bar_r = h.rect_of(filter_bar);
         let seg_r = h.rect_of(seg_node);
         let btn_r = h.rect_of(filter_btn);
+        let audio_r = h.rect_of(audio_btn);
         let base_h = filter_control_height(&theme);
         assert!((seg_r.size.height.value() - base_h).abs() <= 1.0);
-        assert!((btn_r.size.height.value() - base_h).abs() <= 1.0);
+        assert!((btn_r.size.width.value() - base_h).abs() <= 0.5);
+        assert!((btn_r.size.height.value() - base_h).abs() <= 0.5);
+        assert!((audio_r.size.width.value() - base_h).abs() <= 0.5);
+        assert!((audio_r.size.height.value() - base_h).abs() <= 0.5);
         assert!(seg_r.origin.x.value() + seg_r.size.width.value() < btn_r.origin.x.value());
+        assert!(btn_r.origin.x.value() + btn_r.size.width.value() < audio_r.origin.x.value());
         assert!(
-            btn_r.origin.x.value() + btn_r.size.width.value()
+            audio_r.origin.x.value() + audio_r.size.width.value()
                 <= bar_r.origin.x.value() + bar_r.size.width.value() + 0.5
         );
         assert_no_visible_text_overlap(h.window());
@@ -480,10 +511,13 @@ fn toolbar_funnel_button_and_narrow_320_always_visible() {
         let bar_n = h.rect_of(w_narrow.filter_bar_node());
         let seg_n = h.rect_of(w_narrow.mode_segmented_node());
         let btn_n = h.rect_of(w_narrow.filter_btn_node());
-        assert!(btn_n.size.width.value() >= 20.0);
+        let audio_n = h.rect_of(w_narrow.audio_btn_node());
+        assert!(btn_n.size.width.value() >= 24.0);
+        assert!(audio_n.size.width.value() >= 24.0);
         assert!(seg_n.origin.x.value() + seg_n.size.width.value() < btn_n.origin.x.value());
+        assert!(btn_n.origin.x.value() + btn_n.size.width.value() < audio_n.origin.x.value());
         assert!(
-            btn_n.origin.x.value() + btn_n.size.width.value()
+            audio_n.origin.x.value() + audio_n.size.width.value()
                 <= bar_n.origin.x.value() + bar_n.size.width.value() + 0.5
         );
         assert_no_visible_text_overlap(h.window());
@@ -538,6 +572,19 @@ fn toolbar_funnel_button_and_narrow_320_always_visible() {
     h.pump_until_idle(40);
     assert_eq!(h.window().text_content(f_cnt).unwrap().text.as_str(), "2");
     assert_eq!(h.window().tooltip(f_btn), Some("Filters (2)"));
+    assert!(h.rect_of(f_btn).size.width.value() > 24.0);
+    let reset_btn = widget_ref(&h)
+        .filter_popover_reset_btn()
+        .expect("reset btn");
+    h.click_node(reset_btn);
+    h.pump_until_idle(40);
+    assert!((h.rect_of(f_btn).size.width.value() - 24.0).abs() <= 0.5);
+    assert!(
+        h.window()
+            .layout_style(f_cnt)
+            .expect("count lay")
+            .is_display_none()
+    );
     h.key_tap(KeyCode::Escape, Modifiers::empty());
     h.pump_until_idle(40);
 
@@ -1579,10 +1626,18 @@ fn audio_alerts_respect_toggle_threshold_filters_and_side_tones() {
     h.pump_until_idle(80);
     assert!(audio.recorded_cues().is_empty());
 
-    let header_children = h.window().children(widget_ref(&h).header_slot_node());
     let audio_btn = widget_ref(&h).audio_btn_node();
     let audio_icon = widget_ref(&h).audio_icon_node();
-    assert_eq!(header_children, vec![audio_btn]);
+    assert!(
+        h.window()
+            .children(widget_ref(&h).header_slot_node())
+            .is_empty()
+    );
+    assert!(is_descendant(
+        h.window(),
+        audio_btn,
+        widget_ref(&h).filter_bar_node()
+    ));
     let dark_theme = {
         let (_, reactive) = h.headless.window_and_reactive_mut(h.win).unwrap();
         h.host.current_theme(reactive)
@@ -1593,22 +1648,22 @@ fn audio_alerts_respect_toggle_threshold_filters_and_side_tones() {
     let disabled_icon_img = h.window().image_content(audio_icon).expect("audio icon");
     assert_eq!(
         disabled_icon_img.resource_id,
-        IconName::VolumeOff.resource_id()
+        IconName::BellSlash.resource_id()
     );
     assert_eq!(disabled_icon_img.tint, dark_theme.palette.text_primary);
 
     h.click_node(audio_btn);
     h.pump_until_idle(40);
-    h.click_text("Sound off");
-    h.pump_until_idle(40);
+    let sound_switch = widget_ref(&h)
+        .audio_popover_sound_switch()
+        .expect("sound switch");
+    h.click_node(sound_switch);
+    h.pump_until_idle(80);
     assert!(widget_ref(&h).config().audio_enabled);
     let enabled_btn_vis = h.window().visual_style(audio_btn).expect("audio btn vis");
     assert_eq!(enabled_btn_vis, disabled_btn_vis);
     let enabled_icon_img = h.window().image_content(audio_icon).expect("audio icon");
-    assert_eq!(
-        enabled_icon_img.resource_id,
-        IconName::VolumeOn.resource_id()
-    );
+    assert_eq!(enabled_icon_img.resource_id, IconName::Bell.resource_id());
     assert_eq!(enabled_icon_img.tint, dark_theme.palette.text_primary);
     h.key_tap(KeyCode::Escape, Modifiers::empty());
     h.pump_until_idle(40);
@@ -1625,7 +1680,7 @@ fn audio_alerts_respect_toggle_threshold_filters_and_side_tones() {
     assert_eq!(refreshed_vis.background, refreshed_theme.palette.control);
     assert_eq!(refreshed_vis.border.width.value(), 0.0);
     let refreshed_img = h.window().image_content(refreshed_audio_icon).unwrap();
-    assert_eq!(refreshed_img.resource_id, IconName::VolumeOn.resource_id());
+    assert_eq!(refreshed_img.resource_id, IconName::Bell.resource_id());
     assert_eq!(refreshed_img.tint, refreshed_theme.palette.text_primary);
 
     h.set_market_scheme(MarketColorScheme::International);
@@ -1685,11 +1740,16 @@ fn audio_alerts_respect_toggle_threshold_filters_and_side_tones() {
     let audio_btn2 = widget_ref(&h).audio_btn_node();
     h.click_node(audio_btn2);
     h.pump_until_idle(40);
-    h.click_text("≥$500K");
+    let thresh_sel = widget_ref(&h)
+        .audio_popover_threshold_select()
+        .expect("threshold select");
+    h.click_node(thresh_sel.root());
+    h.pump_until_idle(40);
+    h.click_a11y(accesskit::Role::ListBoxOption, "≥$500K");
     h.pump_until_idle(40);
     assert_eq!(
         widget_ref(&h).config().audio_min_notional,
-        widget_liquidations::config::AudioMinNotional::N500K
+        AudioMinNotional::N500K
     );
     h.key_tap(KeyCode::Escape, Modifiers::empty());
     h.pump_until_idle(40);
@@ -2880,4 +2940,575 @@ fn hover_card_layout_long_symbol_badges_venue_row_and_locale_parity() {
     h.set_language(Locale::En);
     h.set_market_scheme(MarketColorScheme::International);
     h.pump_until_idle(20);
+}
+
+#[test]
+fn alert_popover_layout_and_disable_coupling_en_zh() {
+    let rig = Arc::new(FakeLiquidationsRig::new());
+    let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    rig.load_binance(vec![bin_btc.clone()]);
+
+    let mut h = make_harness(
+        Arc::clone(&rig),
+        None,
+        LiquidationsConfig::default(),
+        (560.0, 480.0),
+    );
+    h.pump_until(Duration::from_secs(3), |_| {
+        rig.has_channel(&rig.binance_perp_route)
+    });
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_btc.key,
+        PositionSide::Short,
+        "68000.0",
+        "1.000",
+        1_700_000_001_000,
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("68000.0"))
+    });
+    h.pump_until_idle(60);
+
+    let a11y_expanded_of = |harness: &WidgetHarness, node: NodeId| {
+        harness
+            .dom_nodes()
+            .into_iter()
+            .find(|n| n.id == node)
+            .and_then(|n| n.a11y_expanded)
+    };
+
+    for (locale, expected_title, expected_sound, expected_threshold) in [
+        (Locale::En, "Alerts", "Sound alerts", "Alert threshold"),
+        (Locale::ZhCn, "提醒", "声音提醒", "提醒阈值"),
+    ] {
+        h.set_language(locale);
+        h.pump_until_idle(40);
+
+        let audio_btn = widget_ref(&h).audio_btn_node();
+        assert_eq!(a11y_expanded_of(&h, audio_btn), Some(false));
+        h.click_node(audio_btn);
+        h.pump_until_idle(40);
+        assert!(widget_ref(&h).is_audio_popup_open());
+        assert_eq!(a11y_expanded_of(&h, audio_btn), Some(true));
+
+        let pop_root = widget_ref(&h)
+            .audio_popover_root_node()
+            .expect("audio popover root");
+        assert!((h.rect_of(pop_root).size.width.value() - 240.0).abs() <= 1.0);
+        assert_contains_text(h.window(), expected_title);
+        assert_contains_text(h.window(), expected_sound);
+        assert_contains_text(h.window(), expected_threshold);
+        assert_no_visible_text_overlap(h.window());
+
+        let sound_switch = widget_ref(&h)
+            .audio_popover_sound_switch()
+            .expect("sound switch");
+        let a11y_sw = find_node_by_a11y(h.window(), accesskit::Role::Switch, expected_sound)
+            .expect("switch by a11y label");
+        assert_eq!(a11y_sw.id, sound_switch);
+
+        let threshold_sel = widget_ref(&h)
+            .audio_popover_threshold_select()
+            .expect("threshold select");
+        assert!((h.rect_of(threshold_sel.root()).size.width.value() - 120.0).abs() <= 1.0);
+
+        assert!(!widget_ref(&h).config().audio_enabled);
+        h.click_node(threshold_sel.root());
+        h.pump_until_idle(20);
+        assert!(!threshold_sel.is_open());
+
+        h.click_node(sound_switch);
+        h.pump_until_idle(80);
+        assert!(widget_ref(&h).config().audio_enabled);
+        assert_eq!(
+            h.window()
+                .image_content(widget_ref(&h).audio_icon_node())
+                .unwrap()
+                .resource_id,
+            IconName::Bell.resource_id()
+        );
+
+        h.click_node(threshold_sel.root());
+        h.pump_until_idle(40);
+        assert!(threshold_sel.is_open());
+        h.click_a11y(accesskit::Role::ListBoxOption, "≥$500K");
+        h.pump_until_idle(40);
+        assert!(!threshold_sel.is_open());
+        assert_eq!(
+            widget_ref(&h).config().audio_min_notional,
+            AudioMinNotional::N500K
+        );
+
+        h.click_node(threshold_sel.root());
+        h.pump_until_idle(40);
+        assert!(threshold_sel.is_open());
+        h.key_tap(KeyCode::Escape, Modifiers::empty());
+        h.pump_until_idle(40);
+        assert!(!threshold_sel.is_open());
+        assert!(widget_ref(&h).is_audio_popup_open());
+
+        h.click_node(sound_switch);
+        h.pump_until_idle(80);
+        assert!(!widget_ref(&h).config().audio_enabled);
+        assert_eq!(
+            h.window()
+                .image_content(widget_ref(&h).audio_icon_node())
+                .unwrap()
+                .resource_id,
+            IconName::BellSlash.resource_id()
+        );
+        h.click_node(threshold_sel.root());
+        h.pump_until_idle(20);
+        assert!(!threshold_sel.is_open());
+
+        h.click_node(sound_switch);
+        h.pump_until_idle(80);
+        h.click_node(threshold_sel.root());
+        h.pump_until_idle(40);
+        assert!(threshold_sel.is_open());
+        h.click(4.0, 4.0);
+        h.pump_until_idle(40);
+        assert!(!threshold_sel.is_open());
+        assert!(!widget_ref(&h).is_audio_popup_open());
+        assert!(!h.window().has_open_popups());
+        assert_eq!(a11y_expanded_of(&h, audio_btn), Some(false));
+
+        h.click_node(audio_btn);
+        h.pump_until_idle(40);
+        let sound_switch2 = widget_ref(&h)
+            .audio_popover_sound_switch()
+            .expect("sound switch");
+        h.click_node(sound_switch2);
+        h.pump_until_idle(80);
+        assert!(!widget_ref(&h).config().audio_enabled);
+        h.key_tap(KeyCode::Escape, Modifiers::empty());
+        h.pump_until_idle(40);
+        assert!(!widget_ref(&h).is_audio_popup_open());
+        assert_eq!(a11y_expanded_of(&h, audio_btn), Some(false));
+    }
+}
+
+#[test]
+fn first_hover_full_row_damage_and_pixel_readback_1x_and_1_5x() {
+    for scale in [1.0_f32, 1.5_f32] {
+        let rig = Arc::new(FakeLiquidationsRig::new());
+        let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+        rig.load_binance(vec![bin_btc.clone()]);
+
+        let mut h = make_harness(
+            Arc::clone(&rig),
+            None,
+            LiquidationsConfig::default(),
+            (720.0, 520.0),
+        );
+        if (scale - 1.0).abs() > 0.01 {
+            h.headless.resize_window(
+                h.win,
+                LogicalSize::new(px(720.0), px(520.0)),
+                ScaleFactor::new(scale),
+            );
+            h.pump_until_idle(60);
+        }
+        h.pump_until(Duration::from_secs(3), |_| {
+            rig.has_channel(&rig.binance_perp_route)
+        });
+        for i in 0..8_i64 {
+            rig.push_force_order(
+                &rig.binance_perp_route,
+                &bin_btc.key,
+                if i % 2 == 0 {
+                    PositionSide::Short
+                } else {
+                    PositionSide::Long
+                },
+                &format!("{:.1}", 65000.0 + i as f64),
+                "1.000",
+                1_700_000_000_000 + i * 100,
+            );
+        }
+        h.pump_until(Duration::from_secs(3), |harness| {
+            harness
+                .visible_texts()
+                .iter()
+                .any(|t| t.contains("65007.0"))
+        });
+        h.hover(4.0, 4.0);
+        h.pump_until_idle(60);
+
+        rig.push_force_order(
+            &rig.binance_perp_route,
+            &bin_btc.key,
+            PositionSide::Short,
+            "65100.0",
+            "1.000",
+            1_700_000_010_000,
+        );
+        h.pump_until(Duration::from_secs(3), |harness| {
+            harness
+                .visible_texts()
+                .iter()
+                .any(|t| t.contains("65100.0"))
+        });
+        h.pump_until_idle(60);
+
+        let (veil_node, edge_node) = widget_ref(&h).lane_hover_overlay_nodes(StreamLane::Primary);
+        assert!(
+            widget_ref(&h)
+                .lane_hover_slot(StreamLane::Primary)
+                .is_none()
+        );
+        assert_eq!(
+            h.window().node_motion(veil_node).opacity.unwrap_or(0.0),
+            0.0
+        );
+        assert_eq!(
+            h.window().node_motion(edge_node).opacity.unwrap_or(0.0),
+            0.0
+        );
+
+        let slot_r = h.rect_of(widget_ref(&h).lane_slot_node(StreamLane::Primary));
+        let row3_r = h.rect_of(
+            widget_ref(&h)
+                .lane_row_node(StreamLane::Primary, 3)
+                .expect("row 3"),
+        );
+        let dpr = h.window().scale().value();
+        let slot_phys_left = slot_r.origin.x.value() * dpr;
+        let slot_phys_right = (slot_r.origin.x.value() + slot_r.size.width.value()) * dpr;
+        let far_x0 = ((slot_r.origin.x.value() + (slot_r.size.width.value() * 0.55).max(96.0))
+            * dpr)
+            .round() as u32;
+        let far_x1 =
+            ((slot_r.origin.x.value() + slot_r.size.width.value() - 4.0) * dpr).round() as u32;
+        let row3_py0 = (row3_r.origin.y.value() * dpr).floor().max(0.0) as u32;
+        let row3_py1 = ((row3_r.origin.y.value() + row3_r.size.height.value()) * dpr).ceil() as u32;
+        let tx = slot_r.origin.x.value() + slot_r.size.width.value() * 0.5;
+        let ty = row3_r.origin.y.value() + row3_r.size.height.value() * 0.5;
+
+        let baseline1 = h.readback();
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(tx), px(ty)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out1 = h.pump_frame(16.6);
+        assert!(widget_ref(&h).hover_card_visible());
+        let dmg1 = out1.damage_rect.expect("first hover damage_rect");
+        assert!(
+            dmg1[0] <= slot_phys_left + 1.0 && dmg1[0] + dmg1[2] >= slot_phys_right - 1.0,
+            "scale={scale} first hover damage_rect={dmg1:?} must cover full row [{slot_phys_left}..{slot_phys_right}]"
+        );
+        let after1 = h.readback();
+        let mut far_diff1 = 0usize;
+        for py in row3_py0..row3_py1.min(after1.height) {
+            for px_i in far_x0..far_x1.min(after1.width) {
+                if after1.pixel_at(px_i, py) != baseline1.pixel_at(px_i, py) {
+                    far_diff1 += 1;
+                }
+            }
+        }
+        assert!(
+            far_diff1 > 0,
+            "scale={scale} first hover must paint far-right row pixels (got {far_diff1})"
+        );
+
+        h.hover(4.0, 4.0);
+        h.pump_until_idle(60);
+        rig.push_force_order(
+            &rig.binance_perp_route,
+            &bin_btc.key,
+            PositionSide::Long,
+            "65200.0",
+            "1.000",
+            1_700_000_020_000,
+        );
+        h.pump_until(Duration::from_secs(3), |harness| {
+            harness
+                .visible_texts()
+                .iter()
+                .any(|t| t.contains("65200.0"))
+        });
+        h.pump_until_idle(60);
+        assert!(
+            widget_ref(&h)
+                .lane_hover_slot(StreamLane::Primary)
+                .is_none()
+        );
+        assert_eq!(
+            h.window().node_motion(veil_node).opacity.unwrap_or(0.0),
+            0.0
+        );
+        assert_eq!(
+            h.window().node_motion(edge_node).opacity.unwrap_or(0.0),
+            0.0
+        );
+
+        let baseline2 = h.readback();
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(tx), px(ty)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out2 = h.pump_frame(16.6);
+        assert!(widget_ref(&h).hover_card_visible());
+        let dmg2 = out2.damage_rect.expect("second hover damage_rect");
+        assert!(
+            dmg2[0] <= slot_phys_left + 1.0 && dmg2[0] + dmg2[2] >= slot_phys_right - 1.0,
+            "scale={scale} second hover damage_rect={dmg2:?} must cover full row [{slot_phys_left}..{slot_phys_right}]"
+        );
+        let after2 = h.readback();
+        let mut far_diff2 = 0usize;
+        for py in row3_py0..row3_py1.min(after2.height) {
+            for px_i in far_x0..far_x1.min(after2.width) {
+                if after2.pixel_at(px_i, py) != baseline2.pixel_at(px_i, py) {
+                    far_diff2 += 1;
+                }
+            }
+        }
+        assert!(
+            far_diff2 > 0,
+            "scale={scale} second hover must paint far-right row pixels (got {far_diff2})"
+        );
+    }
+}
+
+#[test]
+fn alert_popover_select_open_switch_toggle_and_theme_locale_cleanup() {
+    let rig = Arc::new(FakeLiquidationsRig::new());
+    let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    rig.load_binance(vec![bin_btc]);
+
+    let mut h = make_harness(
+        Arc::clone(&rig),
+        None,
+        LiquidationsConfig {
+            audio_enabled: true,
+            ..LiquidationsConfig::default()
+        },
+        (560.0, 480.0),
+    );
+    h.pump_until(Duration::from_secs(3), |_| {
+        rig.has_channel(&rig.binance_perp_route)
+    });
+    h.pump_until_idle(60);
+    let base_nodes = h.dom_nodes().len();
+    let base_portal_children = h.window().children(h.window().portal_root()).len();
+
+    let a11y_expanded_of = |harness: &WidgetHarness, node: NodeId| {
+        harness
+            .dom_nodes()
+            .into_iter()
+            .find(|n| n.id == node)
+            .and_then(|n| n.a11y_expanded)
+    };
+
+    let audio_btn = widget_ref(&h).audio_btn_node();
+    h.click_node(audio_btn);
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h).is_audio_popup_open());
+
+    let sound_switch = widget_ref(&h)
+        .audio_popover_sound_switch()
+        .expect("sound switch");
+    let thresh_sel = widget_ref(&h)
+        .audio_popover_threshold_select()
+        .expect("threshold select");
+    h.click_node(thresh_sel.root());
+    h.pump_until_idle(40);
+    assert!(thresh_sel.is_open());
+
+    h.click_node(sound_switch);
+    h.pump_until_idle(60);
+    assert!(!thresh_sel.is_open());
+    assert!(widget_ref(&h).is_audio_popup_open());
+    assert!(widget_ref(&h).config().audio_enabled);
+
+    h.click_node(thresh_sel.root());
+    h.pump_until_idle(40);
+    assert!(thresh_sel.is_open());
+    h.set_market_scheme(MarketColorScheme::Asia);
+    h.pump_until_idle(40);
+    assert!(!h.window().has_open_popups());
+    assert!(!widget_ref(&h).is_audio_popup_open());
+    assert!(widget_ref(&h).audio_popover_threshold_select().is_none());
+    assert_eq!(
+        a11y_expanded_of(&h, widget_ref(&h).audio_btn_node()),
+        Some(false)
+    );
+    assert_eq!(
+        h.window().children(h.window().portal_root()).len(),
+        base_portal_children
+    );
+    assert_eq!(h.dom_nodes().len(), base_nodes);
+
+    h.click_node(widget_ref(&h).audio_btn_node());
+    h.pump_until_idle(40);
+    let thresh_sel2 = widget_ref(&h)
+        .audio_popover_threshold_select()
+        .expect("threshold select");
+    h.click_node(thresh_sel2.root());
+    h.pump_until_idle(40);
+    assert!(thresh_sel2.is_open());
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(40);
+    assert!(!h.window().has_open_popups());
+    assert!(!widget_ref(&h).is_audio_popup_open());
+    assert!(widget_ref(&h).audio_popover_threshold_select().is_none());
+    assert_eq!(
+        a11y_expanded_of(&h, widget_ref(&h).audio_btn_node()),
+        Some(false)
+    );
+    assert_eq!(
+        h.window().children(h.window().portal_root()).len(),
+        base_portal_children
+    );
+    assert_eq!(h.dom_nodes().len(), base_nodes);
+}
+
+#[test]
+fn hover_between_rows_then_leave_push_and_reenter_1_25x() {
+    let rig = Arc::new(FakeLiquidationsRig::new());
+    let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    rig.load_binance(vec![bin_btc.clone()]);
+
+    let mut h = make_harness(
+        Arc::clone(&rig),
+        None,
+        LiquidationsConfig::default(),
+        (720.0, 520.0),
+    );
+    h.headless.resize_window(
+        h.win,
+        LogicalSize::new(px(720.0), px(520.0)),
+        ScaleFactor::new(1.25),
+    );
+    h.pump_until_idle(60);
+    h.pump_until(Duration::from_secs(3), |_| {
+        rig.has_channel(&rig.binance_perp_route)
+    });
+    for i in 0..8_i64 {
+        rig.push_force_order(
+            &rig.binance_perp_route,
+            &bin_btc.key,
+            if i % 2 == 0 {
+                PositionSide::Short
+            } else {
+                PositionSide::Long
+            },
+            &format!("{:.1}", 65000.0 + i as f64),
+            "1.000",
+            1_700_000_000_000 + i * 100,
+        );
+    }
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("65007.0"))
+    });
+    h.hover(4.0, 4.0);
+    h.pump_until_idle(60);
+
+    let slot_r = h.rect_of(widget_ref(&h).lane_slot_node(StreamLane::Primary));
+    let row_center = |harness: &WidgetHarness, slot_idx: usize| -> LogicalPoint {
+        let rr = harness.rect_of(
+            widget_ref(harness)
+                .lane_row_node(StreamLane::Primary, slot_idx)
+                .expect("row"),
+        );
+        LogicalPoint::new(
+            px(slot_r.origin.x.value() + slot_r.size.width.value() * 0.5),
+            px(rr.origin.y.value() + rr.size.height.value() * 0.5),
+        )
+    };
+
+    for expected_slot in [3usize, 4, 2] {
+        let pt = row_center(&h, expected_slot);
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: pt,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let _ = h.pump_frame(16.6);
+        assert_eq!(
+            widget_ref(&h).lane_hover_slot(StreamLane::Primary),
+            Some(expected_slot)
+        );
+    }
+
+    h.hover(4.0, 4.0);
+    h.pump_until_idle(60);
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_btc.key,
+        PositionSide::Short,
+        "65150.0",
+        "1.000",
+        1_700_000_010_000,
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("65150.0"))
+    });
+    h.pump_until_idle(60);
+    assert!(
+        widget_ref(&h)
+            .lane_hover_slot(StreamLane::Primary)
+            .is_none()
+    );
+
+    let dpr = h.window().scale().value();
+    let row3_r = h.rect_of(
+        widget_ref(&h)
+            .lane_row_node(StreamLane::Primary, 3)
+            .expect("row 3"),
+    );
+    let slot_phys_left = slot_r.origin.x.value() * dpr;
+    let slot_phys_right = (slot_r.origin.x.value() + slot_r.size.width.value()) * dpr;
+    let far_x0 = ((slot_r.origin.x.value() + (slot_r.size.width.value() * 0.55).max(96.0)) * dpr)
+        .round() as u32;
+    let far_x1 = ((slot_r.origin.x.value() + slot_r.size.width.value() - 4.0) * dpr).round() as u32;
+    let row3_py0 = (row3_r.origin.y.value() * dpr).floor().max(0.0) as u32;
+    let row3_py1 = ((row3_r.origin.y.value() + row3_r.size.height.value()) * dpr).ceil() as u32;
+
+    let baseline = h.readback();
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: row_center(&h, 3),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let out = h.pump_frame(16.6);
+    assert_eq!(widget_ref(&h).lane_hover_slot(StreamLane::Primary), Some(3));
+    let dmg = out.damage_rect.expect("1.25x reentry damage_rect");
+    assert!(
+        dmg[0] <= slot_phys_left + 1.0 && dmg[0] + dmg[2] >= slot_phys_right - 1.0,
+        "1.25x reentry dmg={dmg:?} expected=[{slot_phys_left}..{slot_phys_right}]"
+    );
+    let after = h.readback();
+    let mut far_diff = 0usize;
+    for py in row3_py0..row3_py1.min(after.height) {
+        for px_i in far_x0..far_x1.min(after.width) {
+            if after.pixel_at(px_i, py) != baseline.pixel_at(px_i, py) {
+                far_diff += 1;
+            }
+        }
+    }
+    assert!(
+        far_diff > 0,
+        "1.25x reentry must paint far-right row pixels"
+    );
 }

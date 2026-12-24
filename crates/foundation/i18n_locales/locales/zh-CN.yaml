@@ -974,9 +974,9 @@ widget:
       wednesday: 星期三
     yesterday: 昨日
   liquidations:
-    audio_disable: 声音关闭
-    audio_enable: 声音开启
-    audio_threshold: 触发阈值
+    audio_sound_label: 声音提醒
+    audio_threshold: 提醒阈值
+    audio_title: 提醒
     audio_tooltip: 大额强平声音提醒
     badge_large: 大额
     badge_long: 多

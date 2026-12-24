@@ -974,9 +974,9 @@ widget:
       wednesday: Wednesday
     yesterday: Yesterday
   liquidations:
-    audio_disable: Sound off
-    audio_enable: Sound on
+    audio_sound_label: Sound alerts
     audio_threshold: Alert threshold
+    audio_title: Alerts
     audio_tooltip: Large liquidation sound alerts
     badge_large: Large
     badge_long: L

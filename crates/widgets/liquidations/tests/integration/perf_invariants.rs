@@ -977,11 +977,20 @@ fn stream_and_interaction_structural_invariants() {
         audio_btn_rect.origin.y.value() + audio_btn_rect.size.height.value() * 0.5,
     );
     harness.pump_until_idle(40);
-    let sound_row = widget::headless::assertions::find_node_by_text(harness.window(), "Sound off")
-        .expect("sound toggle row");
+    let sound_switch_rect = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<LiquidationsWidget>(&pane_id)
+            .expect("force_order");
+        harness.rect_of(
+            w.audio_popover_sound_switch()
+                .expect("audio popover sound switch"),
+        )
+    };
     let sound_pt = LogicalPoint::new(
-        px(sound_row.x + sound_row.width * 0.5),
-        px(sound_row.y + sound_row.height * 0.5),
+        px(sound_switch_rect.origin.x.value() + sound_switch_rect.size.width.value() * 0.5),
+        px(sound_switch_rect.origin.y.value() + sound_switch_rect.size.height.value() * 0.5),
     );
     let nodes_with_audio_popup = harness.dom_nodes().len();
     let mut audio_layouts = 0u64;
@@ -1017,6 +1026,122 @@ fn stream_and_interaction_structural_invariants() {
         0,
         "liquidations_audio_toggle_zero_layout_zero_churn: layouts={audio_layouts} churn={audio_churn}"
     );
+
+    let nodes_before_audio_select = harness.dom_nodes().len();
+    harness.click(
+        audio_btn_rect.origin.x.value() + audio_btn_rect.size.width.value() * 0.5,
+        audio_btn_rect.origin.y.value() + audio_btn_rect.size.height.value() * 0.5,
+    );
+    harness.pump_until_idle(40);
+    let sw_node = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<LiquidationsWidget>(&pane_id)
+        .expect("force_order")
+        .audio_popover_sound_switch()
+        .expect("sound switch");
+    harness.click_node(sw_node);
+    harness.pump_until_idle(80);
+    let thresh_root = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<LiquidationsWidget>(&pane_id)
+        .expect("force_order")
+        .audio_popover_threshold_select()
+        .expect("threshold select")
+        .root();
+    harness.click_node(thresh_root);
+    harness.pump_until_idle(40);
+    harness.click_a11y(accesskit::Role::ListBoxOption, "≥$500K");
+    harness.pump_until_idle(40);
+    harness.click_node(sw_node);
+    harness.pump_until_idle(80);
+    harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    harness.pump_until_idle(60);
+    let audio_select_leak = harness
+        .dom_nodes()
+        .len()
+        .abs_diff(nodes_before_audio_select) as u64;
+    let mut audio_select_idle_redraw = 0u64;
+    for _ in 0..10 {
+        if !harness.pump_frame(16.6).idle {
+            audio_select_idle_redraw += 1;
+        }
+    }
+    assert_eq!(
+        audio_select_leak + audio_select_idle_redraw,
+        0,
+        "liquidations_audio_popover_select_zero_leak_zero_idle_redraw: leak={audio_select_leak} idle_redraw={audio_select_idle_redraw}"
+    );
+
+    harness.hover(4.0, 4.0);
+    harness.pump_until_idle(60);
+    live_ts += 20;
+    hub.push(
+        false,
+        ForceOrder {
+            listing: hub.bin_keys[0].clone(),
+            position_side: PositionSide::Short,
+            price: dec("68450.00"),
+            quantity: dec("1.000"),
+            timestamp: ts(live_ts),
+        },
+    );
+    harness.pump_until_idle(60);
+    let (first_hover_slot_r, first_hover_row3_r) = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<LiquidationsWidget>(&pane_id)
+            .expect("force_order");
+        let (veil, edge) = w.lane_hover_overlay_nodes(StreamLane::Primary);
+        assert!(w.lane_hover_slot(StreamLane::Primary).is_none());
+        assert_eq!(
+            harness.window().node_motion(veil).opacity.unwrap_or(0.0),
+            0.0
+        );
+        assert_eq!(
+            harness.window().node_motion(edge).opacity.unwrap_or(0.0),
+            0.0
+        );
+        (
+            harness.rect_of(w.lane_slot_node(StreamLane::Primary)),
+            harness.rect_of(w.lane_row_node(StreamLane::Primary, 3).expect("row 3")),
+        )
+    };
+    let nodes_before_first_hover = harness.dom_nodes().len();
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(
+                px(first_hover_slot_r.origin.x.value()
+                    + first_hover_slot_r.size.width.value() * 0.5),
+                px(first_hover_row3_r.origin.y.value()
+                    + first_hover_row3_r.size.height.value() * 0.5),
+            ),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let first_hover_out = harness.pump_frame(16.6);
+    let first_hover_churn = harness.dom_nodes().len().abs_diff(nodes_before_first_hover) as u64;
+    let first_hover_dmg = first_hover_out
+        .damage_rect
+        .expect("first hover damage_rect");
+    let dpr = harness.window().scale().value();
+    let slot_left_px = first_hover_slot_r.origin.x.value() * dpr;
+    let slot_right_px =
+        (first_hover_slot_r.origin.x.value() + first_hover_slot_r.size.width.value()) * dpr;
+    assert!(
+        !first_hover_out.did_layout
+            && first_hover_churn == 0
+            && first_hover_dmg[0] <= slot_left_px + 1.0
+            && first_hover_dmg[0] + first_hover_dmg[2] >= slot_right_px - 1.0,
+        "liquidations_first_hover_full_row_damage_zero_layout: did_layout={} churn={} dmg={first_hover_dmg:?} expected=[{slot_left_px}..{slot_right_px}]",
+        first_hover_out.did_layout,
+        first_hover_churn
+    );
+    harness.hover(4.0, 4.0);
+    harness.pump_until_idle(60);
 
     let nodes_before_win_select = harness.dom_nodes().len();
     let win_btn_rect = {
@@ -1225,6 +1350,33 @@ fn picker_and_popover_2k_structural_invariants() {
     harness_2k.pump_until_idle(80);
     popover_ops_churn =
         popover_ops_churn.max(harness_2k.dom_nodes().len().abs_diff(nodes_with_popover_2k) as u64);
+    let filter_rect_zero = harness_2k.rect_of(filter_btn_2k);
+    assert!(
+        (filter_rect_zero.size.width.value() - 24.0).abs() <= 0.5
+            && (filter_rect_zero.size.height.value() - 24.0).abs() <= 0.5,
+        "filter_btn must restore 24x24px square on 0 filters, got {:?}",
+        filter_rect_zero.size
+    );
+
+    harness_2k.click_node(notional_sel_2k);
+    harness_2k.pump_until_idle(60);
+    harness_2k.click_a11y(accesskit::Role::ListBoxOption, "≥$10K");
+    harness_2k.pump_until_idle(80);
+    popover_ops_churn =
+        popover_ops_churn.max(harness_2k.dom_nodes().len().abs_diff(nodes_with_popover_2k) as u64);
+    assert!(harness_2k.rect_of(filter_btn_2k).size.width.value() > 24.0);
+
+    harness_2k.click_node(reset_btn_2k);
+    harness_2k.pump_until_idle(80);
+    popover_ops_churn =
+        popover_ops_churn.max(harness_2k.dom_nodes().len().abs_diff(nodes_with_popover_2k) as u64);
+    let filter_rect_restored = harness_2k.rect_of(filter_btn_2k);
+    assert!(
+        (filter_rect_restored.size.width.value() - 24.0).abs() <= 0.5
+            && (filter_rect_restored.size.height.value() - 24.0).abs() <= 0.5,
+        "filter_btn must restore 24x24px square on 0 filters, got {:?}",
+        filter_rect_restored.size
+    );
 
     harness_2k.key_tap(KeyCode::Escape, Modifiers::empty());
     harness_2k.pump_until_idle(60);

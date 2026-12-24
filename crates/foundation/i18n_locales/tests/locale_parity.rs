@@ -282,6 +282,8 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         "widget.economic_calendar.next_up",
         "widget.economic_calendar.no_history",
         "widget.economic_calendar.prev_period",
+        "widget.liquidations.audio_disable",
+        "widget.liquidations.audio_enable",
     ] {
         assert!(
             catalog.try_text(Locale::En, removed_key).is_none(),
@@ -772,6 +774,54 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         assert!(desc.contains("Kalshi"));
         assert!(desc.contains("Hyperliquid"));
     }
+    assert_eq!(
+        catalog
+            .try_text(Locale::En, "widget.liquidations.audio_title")
+            .as_deref(),
+        Some("Alerts")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::ZhCn, "widget.liquidations.audio_title")
+            .as_deref(),
+        Some("提醒")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::En, "widget.liquidations.audio_sound_label")
+            .as_deref(),
+        Some("Sound alerts")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::ZhCn, "widget.liquidations.audio_sound_label")
+            .as_deref(),
+        Some("声音提醒")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::En, "widget.liquidations.audio_threshold")
+            .as_deref(),
+        Some("Alert threshold")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::ZhCn, "widget.liquidations.audio_threshold")
+            .as_deref(),
+        Some("提醒阈值")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::En, "widget.liquidations.audio_tooltip")
+            .as_deref(),
+        Some("Large liquidation sound alerts")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::ZhCn, "widget.liquidations.audio_tooltip")
+            .as_deref(),
+        Some("大额强平声音提醒")
+    );
 }
 
 #[test]

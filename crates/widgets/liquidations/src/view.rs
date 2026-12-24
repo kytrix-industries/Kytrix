@@ -23,6 +23,7 @@ use ui::{
         pane::{PaneFooter, PaneToolbar},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
         select::{MultiSelect, MultiSelectHandle, Select, SelectHandle, SelectOption},
+        toggle::{Switch, SwitchHandle},
         virtual_list::KeyedSlotPool,
     },
     event::{KeyCode, PointerButton},
@@ -35,10 +36,7 @@ use ui::{
         surface::Separator,
     },
     math::{LogicalEdges, LogicalPoint, LogicalRect, px, scale_logical_length, snap_hairline_px},
-    style::{
-        Cursor, GradientKind, GradientStyle, LayoutStyle, NodeStateStyle, StateStyleTarget,
-        VisualStyle,
-    },
+    style::{Cursor, GradientKind, GradientStyle, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextContent, TextOverflow, TextSpan, TextStyle, TextWrap},
     theme::{ControlSize, IconSize, TextRole, Theme, blend_over},
     tree::{FocusPolicy, NodeId},
@@ -81,6 +79,8 @@ const HOVER_EDGE_LINE_OPACITY: f32 = 0.45;
 const FILTER_POPOVER_WIDTH_PX: f32 = 320.0;
 const FILTER_LABEL_WIDTH_PX: f32 = 68.0;
 const FILTER_CONTROL_WIDTH_PX: f32 = 228.0;
+const ALERT_POPOVER_WIDTH_PX: f32 = 240.0;
+const ALERT_CONTROL_WIDTH_PX: f32 = 120.0;
 const CHIP_MAX_WIDTH_PX: f32 = 126.0;
 
 pub fn filter_control_height(theme: &Theme) -> f32 {
@@ -314,14 +314,14 @@ struct FilterPanelDom {
     last_empty_visible: bool,
 }
 
+struct AudioPanelDom {
+    sound_switch: SwitchHandle,
+    threshold_select: SelectHandle,
+}
+
 enum ActivePopoverKind {
     FilterPanel(Box<FilterPanelDom>),
-    AudioMenu {
-        toggle_icon: NodeId,
-        toggle_label: NodeId,
-        toggle_check: NodeId,
-        thresholds: [(AudioMinNotional, NodeId); 4],
-    },
+    AudioPanel(Box<AudioPanelDom>),
 }
 
 enum ActivePopupDom {
@@ -342,10 +342,7 @@ pub struct LiquidationsView {
     mode_seg_slot: NodeId,
     mode_seg: SegmentedControlHandle,
     mode_glyphs: [MarketModeGlyphHandle; 4],
-    filter_right: NodeId,
-    filter_btn: NodeId,
-    filter_icon: NodeId,
-    filter_count_label: NodeId,
+    filter_btn: ButtonHandle,
     single_header_row: NodeId,
     single_header_instrument: NodeId,
     single_header_price: NodeId,
@@ -410,14 +407,6 @@ impl LiquidationsView {
         let divider_color = p.divider;
         let actions = Rc::new(RefCell::new(Vec::with_capacity(24)));
 
-        let audio_btn = mount_pane_toolbar(
-            ui,
-            header_slot,
-            lang,
-            config.audio_enabled,
-            Rc::clone(&actions),
-        );
-
         let body_root = ui.mount_box(
             body_slot,
             LayoutStyle::default()
@@ -464,11 +453,26 @@ impl LiquidationsView {
         );
 
         let init_filter_count = config.active_filter_count();
-        let (filter_btn, filter_icon, filter_count_label) = mount_filter_button(
+        let count_label = (init_filter_count > 0).then(|| format_smolstr!("{init_filter_count}"));
+        let filter_tip = filter_button_a11y_text(lang, init_filter_count);
+        let q_filter = Rc::clone(&actions);
+        let filter_btn = Button::icon(IconName::Filter, filter_tip.clone())
+            .inline_label(count_label)
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Xs)
+            .tabular(true)
+            .active(init_filter_count > 0)
+            .tooltip(filter_tip)
+            .mount_with(ui, filter_right, move || {
+                q_filter.borrow_mut().push(ViewAction::ToggleFilterPopover);
+            });
+        ui.set_a11y_expanded(filter_btn.root(), Some(false));
+
+        let audio_btn = mount_audio_button(
             ui,
             filter_right,
             lang,
-            init_filter_count,
+            config.audio_enabled,
             Rc::clone(&actions),
         );
 
@@ -801,10 +805,7 @@ impl LiquidationsView {
             mode_seg_slot,
             mode_seg,
             mode_glyphs,
-            filter_right,
             filter_btn,
-            filter_icon,
-            filter_count_label,
             single_header_row,
             single_header_instrument,
             single_header_price,
@@ -882,11 +883,11 @@ impl LiquidationsView {
     }
 
     pub const fn filter_btn_node(&self) -> NodeId {
-        self.filter_btn
+        self.filter_btn.root()
     }
 
-    pub const fn filter_count_node(&self) -> NodeId {
-        self.filter_count_label
+    pub fn filter_count_node(&self) -> NodeId {
+        self.filter_btn.label_node().expect("filter count label")
     }
 
     pub fn filter_popover_root_node(&self) -> Option<NodeId> {
@@ -904,7 +905,7 @@ impl LiquidationsView {
         match &self.active_popup {
             Some(ActivePopupDom::Popover { kind, .. }) => match kind.as_ref() {
                 ActivePopoverKind::FilterPanel(panel) => Some(panel.venue_select.clone()),
-                ActivePopoverKind::AudioMenu { .. } => None,
+                ActivePopoverKind::AudioPanel(_) => None,
             },
             _ => None,
         }
@@ -914,7 +915,7 @@ impl LiquidationsView {
         match &self.active_popup {
             Some(ActivePopupDom::Popover { kind, .. }) => match kind.as_ref() {
                 ActivePopoverKind::FilterPanel(panel) => Some(panel.notional_select.clone()),
-                ActivePopoverKind::AudioMenu { .. } => None,
+                ActivePopoverKind::AudioPanel(_) => None,
             },
             _ => None,
         }
@@ -924,7 +925,7 @@ impl LiquidationsView {
         match &self.active_popup {
             Some(ActivePopupDom::Popover { kind, .. }) => match kind.as_ref() {
                 ActivePopoverKind::FilterPanel(panel) => Some(panel.reset_btn.root()),
-                ActivePopoverKind::AudioMenu { .. } => None,
+                ActivePopoverKind::AudioPanel(_) => None,
             },
             _ => None,
         }
@@ -934,7 +935,7 @@ impl LiquidationsView {
         match &self.active_popup {
             Some(ActivePopupDom::Popover { kind, .. }) => match kind.as_ref() {
                 ActivePopoverKind::FilterPanel(panel) => Some(panel.select_symbols_btn.root()),
-                ActivePopoverKind::AudioMenu { .. } => None,
+                ActivePopoverKind::AudioPanel(_) => None,
             },
             _ => None,
         }
@@ -944,7 +945,7 @@ impl LiquidationsView {
         match &self.active_popup {
             Some(ActivePopupDom::Popover { kind, .. }) => match kind.as_ref() {
                 ActivePopoverKind::FilterPanel(panel) => Some(panel.symbol_empty_label),
-                ActivePopoverKind::AudioMenu { .. } => None,
+                ActivePopoverKind::AudioPanel(_) => None,
             },
             _ => None,
         }
@@ -956,7 +957,7 @@ impl LiquidationsView {
                 ActivePopoverKind::FilterPanel(panel) => {
                     Some([panel.chip_slots[0].root, panel.chip_slots[1].root])
                 }
-                ActivePopoverKind::AudioMenu { .. } => None,
+                ActivePopoverKind::AudioPanel(_) => None,
             },
             _ => None,
         }
@@ -969,7 +970,7 @@ impl LiquidationsView {
                     panel.chip_slots[0].remove_btn,
                     panel.chip_slots[1].remove_btn,
                 ]),
-                ActivePopoverKind::AudioMenu { .. } => None,
+                ActivePopoverKind::AudioPanel(_) => None,
             },
             _ => None,
         }
@@ -979,7 +980,38 @@ impl LiquidationsView {
         match &self.active_popup {
             Some(ActivePopupDom::Popover { kind, .. }) => match kind.as_ref() {
                 ActivePopoverKind::FilterPanel(panel) => Some(panel.overflow_badge.root),
-                ActivePopoverKind::AudioMenu { .. } => None,
+                ActivePopoverKind::AudioPanel(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn audio_popover_root_node(&self) -> Option<NodeId> {
+        match &self.active_popup {
+            Some(ActivePopupDom::Popover { handle, kind })
+                if matches!(kind.as_ref(), ActivePopoverKind::AudioPanel(_)) =>
+            {
+                Some(handle.panel())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn audio_popover_sound_switch(&self) -> Option<NodeId> {
+        match &self.active_popup {
+            Some(ActivePopupDom::Popover { kind, .. }) => match kind.as_ref() {
+                ActivePopoverKind::AudioPanel(panel) => Some(panel.sound_switch.root()),
+                ActivePopoverKind::FilterPanel(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn audio_popover_threshold_select(&self) -> Option<SelectHandle> {
+        match &self.active_popup {
+            Some(ActivePopupDom::Popover { kind, .. }) => match kind.as_ref() {
+                ActivePopoverKind::AudioPanel(panel) => Some(panel.threshold_select.clone()),
+                ActivePopoverKind::FilterPanel(_) => None,
             },
             _ => None,
         }
@@ -1194,9 +1226,9 @@ impl LiquidationsView {
         self.audio_btn.set_icon(
             window,
             if enabled {
-                IconName::VolumeOn
+                IconName::Bell
             } else {
-                IconName::VolumeOff
+                IconName::BellSlash
             },
             theme,
         );
@@ -1288,39 +1320,16 @@ impl LiquidationsView {
         if !force && self.last_filter_count == count {
             return;
         }
-        let was_active = self.last_filter_count > 0;
-        let is_active = count > 0;
         self.last_filter_count = count;
-        if force || was_active != is_active {
-            apply_filter_button_style(window, theme, self.filter_btn, is_active);
-            let icon_fg = if is_active {
-                theme.palette.accent
-            } else {
-                theme.palette.text_secondary
-            };
-            Icon::new(IconName::Filter)
-                .size(IconSize::Xs.px())
-                .color(icon_fg)
-                .update_node(window, self.filter_icon, icon_fg);
-            let lay = if is_active {
-                LayoutStyle::default().flex_shrink(0.0)
-            } else {
-                LayoutStyle::default().display_none()
-            };
-            let _ = window.set_layout_style(self.filter_count_label, lay);
+        let count_label = (count > 0).then(|| format_smolstr!("{count}"));
+        let _ = self.filter_btn.set_inline_label(window, count_label, theme);
+        let _ = self.filter_btn.set_active(window, count > 0, theme);
+        if force {
+            self.filter_btn.sync_theme(window, theme);
         }
-        let count_txt = if is_active {
-            format_smolstr!("{count}")
-        } else {
-            SmolStr::new_static("")
-        };
-        window.set_text_content_paint_only(
-            self.filter_count_label,
-            TextContent::styled(count_txt, filter_count_text_style(theme)),
-        );
         let tip = filter_button_a11y_text(lang, count);
-        window.set_a11y(self.filter_btn, accesskit::Role::Button, tip.clone(), None);
-        window.set_tooltip(self.filter_btn, Some(tip));
+        window.set_a11y_label(self.filter_btn.root(), tip.clone());
+        window.set_tooltip(self.filter_btn.root(), Some(tip));
     }
 
     pub fn sync_empty_notice(
@@ -1733,7 +1742,7 @@ impl LiquidationsView {
         matches!(
             &self.active_popup,
             Some(ActivePopupDom::Popover { kind, .. })
-                if matches!(kind.as_ref(), ActivePopoverKind::AudioMenu { .. })
+                if matches!(kind.as_ref(), ActivePopoverKind::AudioPanel(_))
         )
     }
 
@@ -1824,7 +1833,7 @@ impl LiquidationsView {
             .a11y_label(a11y_label)
             .open_anchored(
                 ui,
-                self.filter_btn,
+                self.filter_btn.root(),
                 move |c, root| {
                     let theme = c.theme.clone();
                     let p = theme.palette;
@@ -2049,7 +2058,8 @@ impl LiquidationsView {
             overflow_badge,
         )) = captured.borrow_mut().take()
         {
-            ui.window.set_a11y_expanded(self.filter_btn, Some(true));
+            ui.window
+                .set_a11y_expanded(self.filter_btn.root(), Some(true));
             self.active_popup = Some(ActivePopupDom::Popover {
                 handle,
                 kind: Box::new(ActivePopoverKind::FilterPanel(Box::new(FilterPanelDom {
@@ -2157,234 +2167,166 @@ impl LiquidationsView {
         self.close_popup(ui.window);
         let actions = Rc::clone(&self.actions);
         let q_dismiss = Rc::clone(&self.actions);
-        let captured = Rc::new(Cell::new(None));
+        let child_select_for_dismiss: Rc<RefCell<Option<SelectHandle>>> =
+            Rc::new(RefCell::new(None));
+        let child_select_for_build = Rc::clone(&child_select_for_dismiss);
+        let captured = Rc::new(RefCell::new(None));
         let captured_out = Rc::clone(&captured);
-        let toggle_text = if enabled {
-            lang.text("widget.liquidations.audio_enable")
-        } else {
-            lang.text("widget.liquidations.audio_disable")
-        };
-        let threshold_hdr = lang.text("widget.liquidations.audio_threshold");
-        let a11y_label = lang.text("widget.liquidations.audio_tooltip");
+
+        let title_text = lang.text("widget.liquidations.audio_title");
+        let sound_label = lang.text("widget.liquidations.audio_sound_label");
+        let threshold_label = lang.text("widget.liquidations.audio_threshold");
+        let threshold_options: Vec<SelectOption> = AudioMinNotional::ALL
+            .iter()
+            .map(|&opt| {
+                let lbl = SmolStr::new_static(opt.compact_label());
+                SelectOption::new(lbl.clone(), lbl)
+            })
+            .collect();
+        let selected_idx = AudioMinNotional::ALL
+            .iter()
+            .position(|&opt| opt == threshold);
+        let sp_sm = ui.theme.spacing.sm;
 
         let handle = Popover::new()
             .side(PopupSide::Bottom)
             .align(PopupAlign::End)
-            .offset(2.0)
+            .offset(4.0)
             .margin(6.0)
-            .width(px(172.0))
-            .padding(LogicalEdges::all(px(4.0)))
-            .a11y_label(a11y_label)
+            .width(px(ALERT_POPOVER_WIDTH_PX))
+            .padding(LogicalEdges::all(sp_sm))
+            .a11y_label(title_text.clone())
             .open_anchored(
                 ui,
                 self.audio_btn.root(),
                 move |c, root| {
                     let theme = c.theme.clone();
-                    let col = c.mount_box(
-                        root,
-                        LayoutStyle::default()
-                            .column()
-                            .width_percent(1.0)
-                            .gap(px(0.0), px(1.0)),
-                        VisualStyle::default(),
-                    );
+                    let p = theme.palette;
+                    let sp = theme.spacing;
 
-                    let toggle_row = mount_popup_item_box(c, col, 24.0, toggle_text.clone());
-                    let toggle_icon = Icon::new(if enabled {
-                        IconName::VolumeOn
-                    } else {
-                        IconName::VolumeOff
-                    })
-                    .size(IconSize::Xs.px())
-                    .color(if enabled {
-                        theme.palette.accent
-                    } else {
-                        theme.palette.text_secondary
-                    })
-                    .mount(c, toggle_row);
-                    c.window.set_pointer_transparent(toggle_icon, true);
-                    let toggle_label = c.mount_text_styled(
-                        toggle_row,
-                        toggle_text,
-                        popup_item_text_style(
-                            &theme,
-                            if enabled {
-                                theme.palette.accent
-                            } else {
-                                theme.palette.text_primary
-                            },
-                        ),
+                    let mut hdr_ts = theme.text_style(TextRole::SectionTitle, p.text_primary);
+                    (hdr_ts.wrap, hdr_ts.overflow, hdr_ts.max_lines) =
+                        (TextWrap::NoWrap, TextOverflow::Ellipsis, Some(1));
+                    let _ = c.mount_text_styled(
+                        root,
+                        title_text,
+                        hdr_ts,
                         LayoutStyle::default()
-                            .flex_grow(1.0)
-                            .flex_basis(px(0.0))
+                            .width_percent(1.0)
                             .min_width(px(0.0))
                             .overflow_hidden(),
                     );
-                    c.window.set_pointer_transparent(toggle_label, true);
-                    let toggle_check = Icon::new(IconName::Check)
-                        .size(IconSize::Xs.px())
-                        .color(if enabled {
-                            theme.palette.accent
-                        } else {
-                            Color::TRANSPARENT
-                        })
-                        .mount(c, toggle_row);
-                    c.window.set_pointer_transparent(toggle_check, true);
-                    let q_toggle = Rc::clone(&actions);
-                    wire_click_handler(c, toggle_row, false, move || {
-                        q_toggle.borrow_mut().push(ViewAction::ToggleAudioEnabled);
-                    });
 
-                    let _ = mount_divider(c, col, theme.palette.divider);
-
-                    let hdr = c.mount_box(
-                        col,
+                    let sound_row = c.mount_box(
+                        root,
                         LayoutStyle::default()
                             .row()
                             .width_percent(1.0)
-                            .height(px(18.0))
-                            .padding(LogicalEdges::xy(px(8.0), px(0.0)))
                             .align_center()
-                            .overflow_hidden(),
+                            .justify_between()
+                            .gap(sp.sm, px(0.0)),
                         VisualStyle::default(),
                     );
-                    let hdr_txt = c.mount_text_styled(
-                        hdr,
-                        threshold_hdr,
-                        micro_text_style(&theme, theme.palette.text_muted, TextAlign::Start),
-                        LayoutStyle::default().width_percent(1.0).min_width(px(0.0)),
+                    let mut lbl_ts = theme.text_style(TextRole::ControlLabel, p.text_secondary);
+                    (lbl_ts.wrap, lbl_ts.overflow, lbl_ts.max_lines) =
+                        (TextWrap::NoWrap, TextOverflow::Ellipsis, Some(1));
+                    let _ = c.mount_text_styled(
+                        sound_row,
+                        sound_label.clone(),
+                        lbl_ts.clone(),
+                        LayoutStyle::default()
+                            .flex_grow(1.0)
+                            .flex_shrink(1.0)
+                            .min_width(px(0.0))
+                            .overflow_hidden(),
                     );
-                    c.window.set_pointer_transparent(hdr_txt, true);
+                    let q_toggle = Rc::clone(&actions);
+                    let sound_switch = Switch::new(enabled).size(ControlSize::Sm).mount_with(
+                        c,
+                        sound_row,
+                        move || {
+                            q_toggle.borrow_mut().push(ViewAction::ToggleAudioEnabled);
+                        },
+                    );
+                    c.window.set_a11y_label(sound_switch.root(), sound_label);
 
-                    let mut threshold_nodes = [(AudioMinNotional::N50K, col); 4];
-                    for (idx, &opt) in AudioMinNotional::ALL.iter().enumerate() {
-                        let active = opt == threshold;
-                        let lbl = SmolStr::new_static(opt.compact_label());
-                        let row = mount_popup_item_box(c, col, 24.0, lbl.clone());
-                        let check = Icon::new(IconName::Check)
-                            .size(IconSize::Xs.px())
-                            .color(if active {
-                                theme.palette.accent
-                            } else {
-                                Color::TRANSPARENT
-                            })
-                            .mount(c, row);
-                        c.window.set_pointer_transparent(check, true);
-                        let txt = c.mount_text_styled(
-                            row,
-                            lbl,
-                            popup_item_text_style(&theme, theme.palette.text_primary),
-                            LayoutStyle::default()
-                                .flex_grow(1.0)
-                                .flex_basis(px(0.0))
-                                .min_width(px(0.0))
-                                .overflow_hidden(),
-                        );
-                        c.window.set_pointer_transparent(txt, true);
-                        let q = Rc::clone(&actions);
-                        wire_click_handler(c, row, false, move || {
-                            q.borrow_mut().push(ViewAction::SelectAudioThreshold(opt));
+                    let threshold_row = c.mount_box(
+                        root,
+                        LayoutStyle::default()
+                            .row()
+                            .width_percent(1.0)
+                            .align_center()
+                            .justify_between()
+                            .gap(sp.sm, px(0.0)),
+                        VisualStyle::default(),
+                    );
+                    let _ = c.mount_text_styled(
+                        threshold_row,
+                        threshold_label,
+                        lbl_ts,
+                        LayoutStyle::default()
+                            .flex_grow(1.0)
+                            .flex_shrink(1.0)
+                            .min_width(px(0.0))
+                            .overflow_hidden(),
+                    );
+                    let q_thresh = Rc::clone(&actions);
+                    let threshold_select = Select::new(threshold_options, selected_idx)
+                        .size(ControlSize::Sm)
+                        .width(px(ALERT_CONTROL_WIDTH_PX))
+                        .disabled(!enabled)
+                        .mount_with(c, threshold_row, move |idx| {
+                            if let Some(&opt) = AudioMinNotional::ALL.get(idx) {
+                                q_thresh
+                                    .borrow_mut()
+                                    .push(ViewAction::SelectAudioThreshold(opt));
+                            }
                         });
-                        threshold_nodes[idx] = (opt, check);
-                    }
 
-                    captured_out.set(Some((
-                        toggle_icon,
-                        toggle_label,
-                        toggle_check,
-                        threshold_nodes,
-                    )));
+                    *child_select_for_build.borrow_mut() = Some(threshold_select.clone());
+                    *captured_out.borrow_mut() = Some((sound_switch, threshold_select));
                 },
-                Some(Box::new(move |pid, _win| {
+                Some(Box::new(move |pid, win| {
+                    if let Some(mut sel) = child_select_for_dismiss.borrow_mut().take() {
+                        let _ = sel.close(win);
+                    }
                     q_dismiss.borrow_mut().push(ViewAction::PopupDismissed(pid));
                 })),
             );
-        if let Some((toggle_icon, toggle_label, toggle_check, thresholds)) = captured.get() {
+        if let Some((sound_switch, threshold_select)) = captured.borrow_mut().take() {
+            ui.window
+                .set_a11y_expanded(self.audio_btn.root(), Some(true));
             self.active_popup = Some(ActivePopupDom::Popover {
                 handle,
-                kind: Box::new(ActivePopoverKind::AudioMenu {
-                    toggle_icon,
-                    toggle_label,
-                    toggle_check,
-                    thresholds,
-                }),
+                kind: Box::new(ActivePopoverKind::AudioPanel(Box::new(AudioPanelDom {
+                    sound_switch,
+                    threshold_select,
+                }))),
             });
         }
     }
 
     pub fn sync_open_audio_popup(
-        &self,
+        &mut self,
         window: &mut Window,
         theme: &Theme,
-        lang: &LanguageState,
         enabled: bool,
         threshold: AudioMinNotional,
     ) {
-        let Some(ActivePopupDom::Popover { kind, .. }) = &self.active_popup else {
+        let Some(ActivePopupDom::Popover { kind, .. }) = &mut self.active_popup else {
             return;
         };
-        let ActivePopoverKind::AudioMenu {
-            toggle_icon,
-            toggle_label,
-            toggle_check,
-            thresholds,
-        } = kind.as_ref()
-        else {
+        let ActivePopoverKind::AudioPanel(panel) = kind.as_mut() else {
             return;
         };
-        let ic_col = if enabled {
-            theme.palette.accent
-        } else {
-            theme.palette.text_secondary
-        };
-        Icon::new(if enabled {
-            IconName::VolumeOn
-        } else {
-            IconName::VolumeOff
-        })
-        .size(IconSize::Xs.px())
-        .color(ic_col)
-        .update_node(window, *toggle_icon, ic_col);
-        let toggle_text = if enabled {
-            lang.text("widget.liquidations.audio_enable")
-        } else {
-            lang.text("widget.liquidations.audio_disable")
-        };
-        window.set_text_content_paint_only(
-            *toggle_label,
-            TextContent::styled(
-                toggle_text,
-                popup_item_text_style(
-                    theme,
-                    if enabled {
-                        theme.palette.accent
-                    } else {
-                        theme.palette.text_primary
-                    },
-                ),
-            ),
-        );
-        let check_col = if enabled {
-            theme.palette.accent
-        } else {
-            Color::TRANSPARENT
-        };
-        Icon::new(IconName::Check)
-            .size(IconSize::Xs.px())
-            .color(check_col)
-            .update_node(window, *toggle_check, check_col);
-
-        for &(opt, node) in thresholds {
-            let col = if opt == threshold {
-                theme.palette.accent
-            } else {
-                Color::TRANSPARENT
-            };
-            Icon::new(IconName::Check)
-                .size(IconSize::Xs.px())
-                .color(col)
-                .update_node(window, node, col);
-        }
+        let _ = panel.sound_switch.set_checked(window, enabled, theme);
+        let _ = panel.threshold_select.set_disabled(window, !enabled, theme);
+        let selected_idx = AudioMinNotional::ALL
+            .iter()
+            .position(|&opt| opt == threshold);
+        let _ = panel
+            .threshold_select
+            .set_selected(window, selected_idx, theme);
     }
 
     pub fn open_row_context_menu(
@@ -2462,10 +2404,16 @@ impl LiquidationsView {
         if let Some(pop) = self.active_popup.take() {
             match pop {
                 ActivePopupDom::Popover { handle, kind } => {
-                    if let ActivePopoverKind::FilterPanel(mut panel) = *kind {
-                        window.set_a11y_expanded(self.filter_btn, Some(false));
-                        let _ = panel.venue_select.close(window);
-                        let _ = panel.notional_select.close(window);
+                    match *kind {
+                        ActivePopoverKind::FilterPanel(mut panel) => {
+                            window.set_a11y_expanded(self.filter_btn.root(), Some(false));
+                            let _ = panel.venue_select.close(window);
+                            let _ = panel.notional_select.close(window);
+                        }
+                        ActivePopoverKind::AudioPanel(mut panel) => {
+                            window.set_a11y_expanded(self.audio_btn.root(), Some(false));
+                            let _ = panel.threshold_select.close(window);
+                        }
                     }
                     let _ = handle.dismiss(window);
                 }
@@ -2480,8 +2428,13 @@ impl LiquidationsView {
         if let Some(pop) = self.active_popup.take() {
             match pop {
                 ActivePopupDom::Popover { handle, kind } => {
-                    if matches!(kind.as_ref(), ActivePopoverKind::FilterPanel(_)) {
-                        window.set_a11y_expanded(self.filter_btn, Some(false));
+                    match kind.as_ref() {
+                        ActivePopoverKind::FilterPanel(_) => {
+                            window.set_a11y_expanded(self.filter_btn.root(), Some(false));
+                        }
+                        ActivePopoverKind::AudioPanel(_) => {
+                            window.set_a11y_expanded(self.audio_btn.root(), Some(false));
+                        }
                     }
                     let _ = window.close_overlay_immediately(handle.id());
                 }
@@ -2493,18 +2446,20 @@ impl LiquidationsView {
     }
 
     pub fn handle_popup_dismissed(&mut self, window: &mut Window, pid: PopupId) {
-        let is_filter = matches!(
-            &self.active_popup,
-            Some(ActivePopupDom::Popover { handle, kind })
-                if handle.id() == pid && matches!(kind.as_ref(), ActivePopoverKind::FilterPanel(_))
-        );
         let matches_active = matches!(
             &self.active_popup,
             Some(ActivePopupDom::Popover { handle, .. }) if handle.id() == pid
         );
         if matches_active {
-            if is_filter {
-                window.set_a11y_expanded(self.filter_btn, Some(false));
+            if let Some(ActivePopupDom::Popover { kind, .. }) = &self.active_popup {
+                match kind.as_ref() {
+                    ActivePopoverKind::FilterPanel(_) => {
+                        window.set_a11y_expanded(self.filter_btn.root(), Some(false));
+                    }
+                    ActivePopoverKind::AudioPanel(_) => {
+                        window.set_a11y_expanded(self.audio_btn.root(), Some(false));
+                    }
+                }
             }
             self.active_popup = None;
         }
@@ -2532,16 +2487,32 @@ impl LiquidationsView {
         let muted = theme.palette.text_muted;
 
         ui.clear_children(self.header_slot);
-        let audio_btn = mount_pane_toolbar(
-            ui,
-            self.header_slot,
-            lang,
-            config.audio_enabled,
-            Rc::clone(&self.actions),
-        );
-        self.audio_btn = audio_btn;
         self.active_mode = config.display_mode;
         self.audio_enabled = config.audio_enabled;
+        let _ = self.audio_btn.set_icon(
+            ui.window,
+            if config.audio_enabled {
+                IconName::Bell
+            } else {
+                IconName::BellSlash
+            },
+            &theme,
+        );
+        self.audio_btn.sync_theme(ui.window, &theme);
+        let audio_tip = lang.text("widget.liquidations.audio_tooltip");
+        ui.window
+            .set_a11y_label(self.audio_btn.root(), audio_tip.clone());
+        ui.window
+            .set_tooltip(self.audio_btn.root(), Some(audio_tip));
+        ui.set_a11y_toggled(
+            self.audio_btn.root(),
+            Some(if config.audio_enabled {
+                accesskit::Toggled::True
+            } else {
+                accesskit::Toggled::False
+            }),
+        );
+        ui.set_a11y_expanded(self.audio_btn.root(), Some(false));
 
         ui.set_a11y(
             self.body_root,
@@ -2560,15 +2531,6 @@ impl LiquidationsView {
         );
         self.mode_seg = mode_seg;
         self.mode_glyphs = mode_glyphs;
-
-        ui.clear_children(self.filter_right);
-        let count = config.active_filter_count();
-        let (filter_btn, filter_icon, filter_count_label) =
-            mount_filter_button(ui, self.filter_right, lang, count, Rc::clone(&self.actions));
-        self.filter_btn = filter_btn;
-        self.filter_icon = filter_icon;
-        self.filter_count_label = filter_count_label;
-        self.last_filter_count = count;
 
         ui.clear_children(self.window_select_slot);
         self.window_btn = mount_window_select(
@@ -2732,9 +2694,9 @@ const fn mode_glyph_kind(mode: LiquidationsDisplayMode) -> MarketModeGlyphKind {
 
 fn make_audio_button_spec(lang: &LanguageState, enabled: bool) -> Button {
     let icon = if enabled {
-        IconName::VolumeOn
+        IconName::Bell
     } else {
-        IconName::VolumeOff
+        IconName::BellSlash
     };
     let tip = lang.text("widget.liquidations.audio_tooltip");
     Button::icon(icon, tip.clone())
@@ -2744,17 +2706,16 @@ fn make_audio_button_spec(lang: &LanguageState, enabled: bool) -> Button {
         .tooltip(tip)
 }
 
-fn mount_pane_toolbar(
+fn mount_audio_button(
     ui: &mut UiContext<'_>,
-    header_slot: NodeId,
+    parent: NodeId,
     lang: &LanguageState,
     audio_enabled: bool,
     actions: Rc<RefCell<Vec<ViewAction>>>,
 ) -> ButtonHandle {
-    let handle =
-        make_audio_button_spec(lang, audio_enabled).mount_with(ui, header_slot, move || {
-            actions.borrow_mut().push(ViewAction::ToggleAudioMenu);
-        });
+    let handle = make_audio_button_spec(lang, audio_enabled).mount_with(ui, parent, move || {
+        actions.borrow_mut().push(ViewAction::ToggleAudioMenu);
+    });
     ui.set_a11y_toggled(
         handle.root(),
         Some(if audio_enabled {
@@ -2763,6 +2724,7 @@ fn mount_pane_toolbar(
             accesskit::Toggled::False
         }),
     );
+    ui.set_a11y_expanded(handle.root(), Some(false));
     handle
 }
 
@@ -2836,111 +2798,6 @@ fn filter_button_a11y_text(lang: &LanguageState, count: usize) -> SmolStr {
     } else {
         lang.text("widget.liquidations.filter_button")
     }
-}
-
-fn filter_count_text_style(theme: &Theme) -> TextStyle {
-    let mut ts = theme
-        .text_style(TextRole::CompactLabel, theme.palette.accent)
-        .tabular();
-    ts.wrap = TextWrap::NoWrap;
-    ts.max_lines = Some(1);
-    ts
-}
-
-fn apply_filter_button_style(window: &mut Window, theme: &Theme, btn: NodeId, active: bool) {
-    let p = theme.palette;
-    let m = theme.motion;
-    let (bg, hover_bg, press_bg) = if active {
-        (p.accent_soft, p.accent_soft_hover, p.accent_soft_press)
-    } else {
-        (p.control, p.control_hover, p.control_press)
-    };
-    let vis = VisualStyle::default()
-        .with_background(bg)
-        .with_radius(theme.radius.base);
-    let _ = window.set_visual_style(btn, vis);
-    let st = NodeStateStyle::default()
-        .with_rest(StateStyleTarget {
-            fill: Some(bg),
-            ..Default::default()
-        })
-        .with_hover(StateStyleTarget {
-            fill: Some(hover_bg),
-            ..Default::default()
-        })
-        .with_pressed(StateStyleTarget {
-            fill: Some(press_bg),
-            ..Default::default()
-        })
-        .with_focus_ring(theme.focus_ring())
-        .with_durations(m.hover_duration_s, m.press_duration_s);
-    window.set_state_style(btn, st);
-}
-
-fn mount_filter_button(
-    ui: &mut UiContext<'_>,
-    parent: NodeId,
-    lang: &LanguageState,
-    count: usize,
-    actions: Rc<RefCell<Vec<ViewAction>>>,
-) -> (NodeId, NodeId, NodeId) {
-    let theme = ui.theme.clone();
-    let p = theme.palette;
-    let control_h = filter_control_height(&theme);
-    let active = count > 0;
-    let tip = filter_button_a11y_text(lang, count);
-
-    let btn = ui.mount_box(
-        parent,
-        LayoutStyle::default()
-            .row()
-            .height(px(control_h))
-            .flex_shrink(0.0)
-            .padding(LogicalEdges::xy(theme.spacing.sm, px(0.0)))
-            .align_center()
-            .justify_center()
-            .gap(theme.spacing.xs, px(0.0))
-            .overflow_hidden(),
-        VisualStyle::default().with_radius(theme.radius.base),
-    );
-    apply_filter_button_style(ui.window, &theme, btn, active);
-    ui.set_a11y(btn, accesskit::Role::Button, tip.clone(), None);
-    ui.set_a11y_expanded(btn, Some(false));
-    ui.set_tooltip(btn, tip);
-    ui.set_focusable(btn, FocusPolicy::TabStop);
-    ui.set_cursor(btn, Cursor::Pointer);
-    wire_click_handler(ui, btn, false, move || {
-        actions.borrow_mut().push(ViewAction::ToggleFilterPopover);
-    });
-
-    let icon_fg = if active { p.accent } else { p.text_secondary };
-    let icon = Icon::new(IconName::Filter)
-        .size(IconSize::Xs.px())
-        .color(icon_fg)
-        .mount(ui, btn);
-    ui.window.set_pointer_transparent(icon, true);
-    ui.set_a11y_hidden(icon, true);
-
-    let count_text = if active {
-        format_smolstr!("{count}")
-    } else {
-        SmolStr::new_static("")
-    };
-    let count_layout = if active {
-        LayoutStyle::default().flex_shrink(0.0)
-    } else {
-        LayoutStyle::default().display_none()
-    };
-    let count_label = ui.mount_text_styled(
-        btn,
-        count_text,
-        filter_count_text_style(&theme),
-        count_layout,
-    );
-    ui.window.set_pointer_transparent(count_label, true);
-    ui.set_a11y_hidden(count_label, true);
-
-    (btn, icon, count_label)
 }
 
 fn symbol_section_title(lang: &LanguageState, count: usize) -> SmolStr {
@@ -3244,31 +3101,6 @@ fn mount_window_select(
         Some(cur_label),
     );
     trigger_node
-}
-
-fn mount_popup_item_box(
-    ui: &mut UiContext<'_>,
-    parent: NodeId,
-    height: f32,
-    label: SmolStr,
-) -> NodeId {
-    let item_btn = ui.mount_box(
-        parent,
-        LayoutStyle::default()
-            .row()
-            .width_percent(1.0)
-            .height(px(height))
-            .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-            .align_center()
-            .gap(px(6.0), px(0.0))
-            .overflow_hidden(),
-        VisualStyle::default().with_radius(ui.theme.radius.base),
-    );
-    ui.set_a11y(item_btn, accesskit::Role::MenuItem, label, None);
-    ui.set_focusable(item_btn, FocusPolicy::TabStop);
-    ui.set_cursor(item_btn, Cursor::Pointer);
-    attach_button_motion(ui, item_btn, Color::TRANSPARENT, None, false);
-    item_btn
 }
 
 fn mount_divider(ui: &mut UiContext<'_>, parent: NodeId, color: Color) -> NodeId {
@@ -4703,15 +4535,6 @@ fn header_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle
 fn micro_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {
     let mut ts = theme.text_style(TextRole::Meta, color);
     ts.align = align;
-    ts.wrap = TextWrap::NoWrap;
-    ts.overflow = TextOverflow::Ellipsis;
-    ts.max_lines = Some(1);
-    ts
-}
-
-fn popup_item_text_style(theme: &Theme, color: Color) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::CompactLabel, color);
-    ts.align = TextAlign::Start;
     ts.wrap = TextWrap::NoWrap;
     ts.overflow = TextOverflow::Ellipsis;
     ts.max_lines = Some(1);

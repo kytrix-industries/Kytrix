@@ -1952,3 +1952,347 @@ fn chrome_well_text_and_search_inputs_subtractive_hover_and_focus() {
         assert!((w.visual_style(search_cw.root()).expect("dis").opacity - 0.45).abs() < 1e-4);
     }
 }
+
+#[test]
+fn button_icon_inline_label_toggles_layout_and_preserves_state() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "button-inline-label",
+            LogicalSize::new(px(320.0), px(160.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let (mut filter_btn, mut tint_btn, plain_btn) = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default().column().gap(px(0.0), px(8.0)),
+        );
+        let narrow_row = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .row()
+                .width(px(110.0))
+                .gap(px(4.0), px(0.0)),
+            Default::default(),
+        );
+        ctx.mount_box(
+            narrow_row,
+            LayoutStyle::default().width(px(72.0)).height(px(24.0)),
+            Default::default(),
+        );
+        let filter_btn = Button::icon(IconName::Filter, "Filters")
+            .inline_label(None)
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Xs)
+            .tabular(true)
+            .mount(&mut ctx, narrow_row);
+        let tint_btn = Button::icon(IconName::Filter, "TintFilters")
+            .inline_label(Some("3".into()))
+            .style(ButtonStyle::TintOnly)
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Xs)
+            .tabular(true)
+            .mount(&mut ctx, root);
+        let plain_btn = Button::icon(IconName::BellSlash, "Muted")
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Xs)
+            .mount(&mut ctx, root);
+        (filter_btn, tint_btn, plain_btn)
+    };
+    let _ = app.step_window(wid, 16.0).expect("init");
+
+    let bell_slash_img = Icon::new(IconName::BellSlash).rasterize(ScaleFactor::ONE);
+    assert!(bell_slash_img.width > 0 && bell_slash_img.height > 0);
+    assert!(!bell_slash_img.pixels.is_empty());
+
+    assert!(plain_btn.is_icon_only());
+    assert_eq!(plain_btn.label_node(), None);
+
+    let root_id = filter_btn.root();
+    let lbl_node = filter_btn.label_node().expect("inline label node");
+    let base_live = app.window(wid).expect("w").live_node_count();
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(filter_btn.is_icon_only());
+        let r0 = w.node_rect(root_id).expect("r0");
+        assert_eq!(r0.size.width.0, 24.0);
+        assert_eq!(r0.size.height.0, 24.0);
+        assert_eq!(
+            w.layout_style(lbl_node).expect("lbl style").taffy.display,
+            taffy::style::Display::None
+        );
+        assert_eq!(w.a11y_label(root_id), Some("Filters"));
+        assert!(w.focus_node(root_id, true));
+    }
+    let _ = app.step_window(wid, 16.0).expect("focused");
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(filter_btn.set_inline_label(w, Some("2".into()), &theme));
+        assert!(filter_btn.set_active(w, true, &theme));
+    }
+    let _ = app.step_window(wid, 16.0).expect("expand 2");
+
+    let w_2 = {
+        let w = app.window(wid).expect("w");
+        assert!(!filter_btn.is_icon_only());
+        assert_eq!(filter_btn.root(), root_id);
+        assert_eq!(w.live_node_count(), base_live);
+        assert_eq!(w.focused_node(), Some(root_id));
+        assert_eq!(w.a11y_label(root_id), Some("Filters"));
+        let r2 = w.node_rect(root_id).expect("r2");
+        assert!(r2.size.width.0 > 24.0);
+        assert_eq!(r2.size.height.0, 24.0);
+        let lr = w.node_rect(lbl_node).expect("lr");
+        assert!(lr.size.width.0 > 0.0);
+        r2.size.width.0
+    };
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(!filter_btn.set_inline_label(w, Some("2".into()), &theme));
+        assert!(filter_btn.set_inline_label(w, Some("10".into()), &theme));
+    }
+    let _ = app.step_window(wid, 16.0).expect("expand 10");
+
+    {
+        let w = app.window(wid).expect("w");
+        let r10 = w.node_rect(root_id).expect("r10");
+        assert!(r10.size.width.0 > w_2);
+        assert_eq!(r10.size.height.0, 24.0);
+        assert_eq!(w.text(lbl_node), Some("10"));
+        assert_eq!(w.live_node_count(), base_live);
+    }
+
+    let asia_theme = Theme::from_config(ThemeConfig {
+        market_scheme: MarketColorScheme::Asia,
+        reduce_motion: false,
+    });
+    {
+        let w = app.window_mut(wid).expect("w");
+        filter_btn.sync_theme(w, &asia_theme);
+        assert!(filter_btn.set_style(w, ButtonStyle::TintOnly, &asia_theme));
+        assert!(filter_btn.set_style(w, ButtonStyle::Surface, &asia_theme));
+        assert!(tint_btn.set_inline_label(w, None, &asia_theme));
+        tint_btn.sync_theme(w, &asia_theme);
+        assert!(tint_btn.set_inline_label(w, Some("12".into()), &asia_theme));
+    }
+    let _ = app.step_window(wid, 16.0).expect("theme sync");
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(filter_btn.set_inline_label(w, None, &theme));
+        assert!(filter_btn.set_active(w, false, &theme));
+    }
+    let _ = app.step_window(wid, 16.0).expect("fold back");
+
+    {
+        let w = app.window(wid).expect("w");
+        assert!(filter_btn.is_icon_only());
+        let r_back = w.node_rect(root_id).expect("r_back");
+        assert_eq!(r_back.size.width.0, 24.0);
+        assert_eq!(r_back.size.height.0, 24.0);
+        assert_eq!(w.live_node_count(), base_live);
+        assert_eq!(w.focused_node(), Some(root_id));
+        assert_eq!(w.a11y_label(root_id), Some("Filters"));
+        assert_eq!(
+            w.layout_style(lbl_node).expect("lbl hidden").taffy.display,
+            taffy::style::Display::None
+        );
+    }
+}
+
+#[test]
+fn button_icon_inline_label_empty_320px_multidigit_and_folded_style_theme_transitions() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "button-inline-boundaries",
+            LogicalSize::new(px(320.0), px(120.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let asia_theme = Theme::from_config(ThemeConfig {
+        market_scheme: MarketColorScheme::Asia,
+        reduce_motion: false,
+    });
+    let (mut empty_btn, mut style_btn) = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default()
+                .column()
+                .width(px(320.0))
+                .gap(px(0.0), px(8.0)),
+        );
+        let narrow_row = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .row()
+                .width(px(320.0))
+                .gap(px(4.0), px(0.0)),
+            Default::default(),
+        );
+        ctx.mount_box(
+            narrow_row,
+            LayoutStyle::default()
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .min_width(px(0.0))
+                .height(px(24.0)),
+            Default::default(),
+        );
+        let empty_btn = Button::icon(IconName::Filter, "Filters")
+            .inline_label(Some(smol_str::SmolStr::new_inline("")))
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Xs)
+            .tabular(true)
+            .mount(&mut ctx, narrow_row);
+        let style_btn = Button::icon(IconName::Filter, "StyledFilters")
+            .inline_label(None)
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Xs)
+            .tabular(true)
+            .mount(&mut ctx, narrow_row);
+        (empty_btn, style_btn)
+    };
+    let _ = app.step_window(wid, 16.0).expect("init");
+
+    let empty_lbl = empty_btn.label_node().expect("empty lbl");
+    {
+        let w = app.window(wid).expect("w");
+        assert!(empty_btn.is_icon_only());
+        let r = w.node_rect(empty_btn.root()).expect("empty r");
+        assert_eq!(r.size.width.0, 24.0);
+        assert_eq!(r.size.height.0, 24.0);
+        assert_eq!(
+            w.layout_style(empty_lbl).expect("lbl hidden").taffy.display,
+            taffy::style::Display::None
+        );
+    }
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(empty_btn.set_inline_label(w, Some("9".into()), &theme));
+    }
+    let _ = app.step_window(wid, 16.0).expect("9");
+    let (w9, lbl_w9) = {
+        let w = app.window(wid).expect("w");
+        let r = w.node_rect(empty_btn.root()).expect("r9");
+        let lr = w.node_rect(empty_lbl).expect("lr9");
+        assert!(r.size.width.0 > 24.0);
+        assert_eq!(r.size.height.0, 24.0);
+        assert!(lr.size.width.0 > 0.0);
+        (r.size.width.0, lr.size.width.0)
+    };
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(empty_btn.set_inline_label(w, Some("10".into()), &theme));
+    }
+    let _ = app.step_window(wid, 16.0).expect("10");
+    let (w10, lbl_w10) = {
+        let w = app.window(wid).expect("w");
+        let r = w.node_rect(empty_btn.root()).expect("r10");
+        let lr = w.node_rect(empty_lbl).expect("lr10");
+        assert!(r.size.width.0 > w9);
+        assert!(lr.size.width.0 > lbl_w9);
+        assert_eq!(r.size.height.0, 24.0);
+        (r.size.width.0, lr.size.width.0)
+    };
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(empty_btn.set_inline_label(w, Some("99".into()), &theme));
+    }
+    let _ = app.step_window(wid, 16.0).expect("99");
+    {
+        let w = app.window(wid).expect("w");
+        let r = w.node_rect(empty_btn.root()).expect("r99");
+        let lr = w.node_rect(empty_lbl).expect("lr99");
+        assert!(r.size.width.0 >= w10);
+        assert!(lr.size.width.0 >= lbl_w10);
+        assert_eq!(r.size.height.0, 24.0);
+        assert_eq!(w.text(empty_lbl), Some("99"));
+        let sr = w.node_rect(style_btn.root()).expect("style r");
+        assert!(sr.right().0 <= 320.0 + 0.5);
+    }
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(empty_btn.set_inline_label(w, Some(smol_str::SmolStr::new_inline("")), &theme));
+    }
+    let _ = app.step_window(wid, 16.0).expect("empty fold");
+    {
+        let w = app.window(wid).expect("w");
+        assert!(empty_btn.is_icon_only());
+        let r = w.node_rect(empty_btn.root()).expect("r_empty");
+        assert_eq!(r.size.width.0, 24.0);
+        assert_eq!(r.size.height.0, 24.0);
+    }
+
+    let style_lbl = style_btn.label_node().expect("style lbl");
+    {
+        let w = app.window_mut(wid).expect("w");
+        style_btn.sync_theme(w, &asia_theme);
+        assert!(style_btn.set_style(w, ButtonStyle::TintOnly, &asia_theme));
+        assert!(style_btn.is_icon_only());
+        assert_eq!(
+            w.visual_style(style_btn.root())
+                .expect("tint vis")
+                .background,
+            Color::TRANSPARENT
+        );
+        assert!(style_btn.set_inline_label(w, Some("15".into()), &asia_theme));
+    }
+    let _ = app
+        .step_window(wid, 16.0)
+        .expect("folded style then expand");
+    {
+        let w = app.window(wid).expect("w");
+        assert!(!style_btn.is_icon_only());
+        assert_eq!(w.text(style_lbl), Some("15"));
+        let lbl_col = w
+            .text_content(style_lbl)
+            .and_then(|c| c.style_override.as_ref())
+            .map(|s| s.color);
+        assert_eq!(lbl_col, Some(asia_theme.palette.text_secondary));
+        assert_eq!(
+            w.node_rect(style_btn.root())
+                .expect("exp tint")
+                .size
+                .height
+                .0,
+            24.0
+        );
+    }
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(style_btn.set_style(w, ButtonStyle::Surface, &asia_theme));
+        style_btn.sync_theme(w, &theme);
+    }
+    let _ = app
+        .step_window(wid, 16.0)
+        .expect("expanded style then theme");
+    {
+        let w = app.window(wid).expect("w");
+        assert_eq!(
+            w.visual_style(style_btn.root())
+                .expect("surf vis")
+                .background,
+            theme.palette.control
+        );
+        let lbl_col = w
+            .text_content(style_lbl)
+            .and_then(|c| c.style_override.as_ref())
+            .map(|s| s.color);
+        assert_eq!(lbl_col, Some(theme.palette.text_primary));
+    }
+}

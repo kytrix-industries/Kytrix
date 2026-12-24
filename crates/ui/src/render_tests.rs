@@ -834,3 +834,301 @@ fn headless_app_exposes_gpu_timestamp_readback() {
         );
     }
 }
+
+#[test]
+fn unslotted_rect_override_first_wake_covers_full_damage_and_readback() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "unslotted-rect-ov-wake",
+            LogicalSize::new(px(480.0), px(200.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let ov_node = {
+        let w = headless.window_mut(win).expect("w");
+        w.set_clear_color(Color::hex(0x0B0F17));
+        let r = w.root();
+        let n = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(0.0), px(0.0))
+                    .size(px(1.0), px(1.0)),
+                VisualStyle::default().with_background(Color::hex(0x38BDF8)),
+            )
+            .expect("ov_node");
+        w.set_motion_scalar(n, PropertyKind::Opacity, 0.0);
+        w.set_motion_rect(n, [120.0, 80.0, 260.0, 24.0]);
+        n
+    };
+    let _ = headless.step_window(win, 16.0).expect("init");
+    assert!(!headless.window(win).expect("w").motion().has_slot(ov_node));
+    let before = headless.readback(win).expect("rb before");
+    let bg_px = before.pixel_at(365, 92);
+
+    {
+        let w = headless.window_mut(win).expect("w");
+        w.set_motion_scalar(ov_node, PropertyKind::Opacity, 1.0);
+        w.set_motion_rect(ov_node, [120.0, 80.0, 260.0, 24.0]);
+    }
+    let wake_out = headless.step_window(win, 16.0).expect("wake");
+    assert!(!wake_out.did_layout);
+    assert!(wake_out.did_paint);
+    let dmg = wake_out.damage_rect.expect("wake damage");
+    assert!(dmg[0] <= 120.0, "dmg[0]={}", dmg[0]);
+    assert!(dmg[0] + dmg[2] >= 380.0, "dmg_right={}", dmg[0] + dmg[2]);
+    assert!(dmg[1] <= 80.0, "dmg[1]={}", dmg[1]);
+    assert!(dmg[1] + dmg[3] >= 104.0, "dmg_bottom={}", dmg[1] + dmg[3]);
+
+    let after = headless.readback(win).expect("rb after");
+    assert_ne!(after.pixel_at(365, 92), bg_px);
+    assert_eq!(after.pixel_at(10, 10), before.pixel_at(10, 10));
+}
+
+#[test]
+fn slotted_rect_override_color_only_visual_style_change_full_width_damage() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "slotted-rect-ov-color",
+            LogicalSize::new(px(480.0), px(200.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let ov_node = {
+        let w = headless.window_mut(win).expect("w");
+        w.set_clear_color(Color::hex(0x0B0F17));
+        let r = w.root();
+        let n = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(0.0), px(0.0))
+                    .size(px(1.0), px(1.0)),
+                VisualStyle::default().with_background(Color::hex(0x2563EB)),
+            )
+            .expect("ov_node");
+        w.set_motion_rect(n, [120.0, 80.0, 260.0, 24.0]);
+        n
+    };
+    let _ = headless.step_window(win, 16.0).expect("init");
+    assert!(headless.window(win).expect("w").motion().has_slot(ov_node));
+    let before = headless.readback(win).expect("rb before");
+    let blue_px = before.pixel_at(365, 92);
+
+    {
+        let w = headless.window_mut(win).expect("w");
+        let _ = w.set_visual_style(
+            ov_node,
+            VisualStyle::default().with_background(Color::hex(0xEF4444)),
+        );
+    }
+    let out = headless.step_window(win, 16.0).expect("color change");
+    assert!(!out.did_layout);
+    let dmg = out.damage_rect.expect("color damage");
+    assert!(dmg[0] <= 120.0);
+    assert!(dmg[0] + dmg[2] >= 380.0);
+    let after = headless.readback(win).expect("rb after");
+    assert_ne!(after.pixel_at(365, 92), blue_px);
+}
+
+#[test]
+fn child_paint_only_under_translate_y_ancestor_lands_damage_at_translated_y() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "child-under-translate-y",
+            LogicalSize::new(px(400.0), px(300.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let child = {
+        let w = headless.window_mut(win).expect("w");
+        w.set_clear_color(Color::hex(0x0B0F17));
+        let r = w.root();
+        let parent = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(20.0), px(20.0))
+                    .size(px(200.0), px(40.0)),
+                VisualStyle::default(),
+            )
+            .expect("parent");
+        w.set_motion_scalar(parent, PropertyKind::TranslateY, 120.0);
+        w.create_box(
+            parent,
+            LayoutStyle::default().size(px(160.0), px(24.0)),
+            VisualStyle::default().with_background(Color::hex(0x22C55E)),
+        )
+        .expect("child")
+    };
+    let _ = headless.step_window(win, 16.0).expect("init");
+    let before = headless.readback(win).expect("rb before");
+    let old_px = before.pixel_at(100, 152);
+
+    {
+        let w = headless.window_mut(win).expect("w");
+        let _ = w.set_visual_style(
+            child,
+            VisualStyle::default().with_background(Color::hex(0xF97316)),
+        );
+    }
+    let out = headless.step_window(win, 16.0).expect("paint only");
+    assert!(!out.did_layout);
+    let dmg = out.damage_rect.expect("translated damage");
+    assert!(dmg[1] >= 130.0 && dmg[1] <= 145.0, "dmg[1]={}", dmg[1]);
+    assert!(dmg[1] + dmg[3] >= 164.0);
+    let after = headless.readback(win).expect("rb after");
+    assert_ne!(after.pixel_at(100, 152), old_px);
+}
+
+#[test]
+fn layout_observer_waking_unslotted_rect_override_covers_full_width() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "layout-obs-wake-rect-ov",
+            LogicalSize::new(px(480.0), px(200.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let (host, overlay) = {
+        let w = headless.window_mut(win).expect("w");
+        w.set_clear_color(Color::hex(0x0B0F17));
+        let r = w.root();
+        let host = w
+            .create_box(
+                r,
+                LayoutStyle::default().size(px(40.0), px(20.0)),
+                VisualStyle::default(),
+            )
+            .expect("host");
+        let overlay = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(0.0), px(0.0))
+                    .size(px(1.0), px(1.0)),
+                VisualStyle::default().with_background(Color::hex(0xA855F7)),
+            )
+            .expect("overlay");
+        w.set_motion_scalar(overlay, PropertyKind::Opacity, 0.0);
+        w.on_layout_change(host, move |geom, win| {
+            if geom.local_rect.size.width.0 > 50.0 {
+                win.set_motion_scalar(overlay, PropertyKind::Opacity, 1.0);
+                win.set_motion_rect(overlay, [120.0, 80.0, 260.0, 24.0]);
+            }
+        });
+        (host, overlay)
+    };
+    let _ = headless.step_window(win, 16.0).expect("init");
+    assert!(!headless.window(win).expect("w").motion().has_slot(overlay));
+    let before = headless.readback(win).expect("rb before");
+    let bg_px = before.pixel_at(365, 92);
+
+    {
+        let w = headless.window_mut(win).expect("w");
+        let _ = w.set_layout_style(host, LayoutStyle::default().size(px(80.0), px(20.0)));
+    }
+    let out = headless.step_window(win, 16.0).expect("resize wake");
+    assert!(out.did_layout);
+    let dmg = out.damage_rect.expect("obs wake damage");
+    assert!(dmg[0] <= 120.0, "dmg[0]={}", dmg[0]);
+    assert!(dmg[0] + dmg[2] >= 380.0, "dmg_right={}", dmg[0] + dmg[2]);
+    let after = headless.readback(win).expect("rb after");
+    assert_ne!(after.pixel_at(365, 92), bg_px);
+}
+
+#[test]
+fn remove_node_and_unclipped_clear_children_purge_rect_override_and_transformed_nodes() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "remove-clear-rect-ov",
+            LogicalSize::new(px(480.0), px(240.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let (single_ov, unclipped_parent) = {
+        let w = headless.window_mut(win).expect("w");
+        w.set_clear_color(Color::hex(0x0B0F17));
+        let r = w.root();
+        let single_ov = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(0.0), px(0.0))
+                    .size(px(1.0), px(1.0)),
+                VisualStyle::default().with_background(Color::hex(0x38BDF8)),
+            )
+            .expect("single_ov");
+        w.set_motion_rect(single_ov, [120.0, 20.0, 260.0, 24.0]);
+
+        let unclipped_parent = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(10.0), px(70.0))
+                    .size(px(100.0), px(30.0)),
+                VisualStyle::default(),
+            )
+            .expect("unclipped_parent");
+        let tf_child = w
+            .create_box(
+                unclipped_parent,
+                LayoutStyle::default().size(px(80.0), px(24.0)),
+                VisualStyle::default().with_background(Color::hex(0x22C55E)),
+            )
+            .expect("tf_child");
+        w.set_motion_scalar(tf_child, PropertyKind::TranslateX, 220.0);
+        w.set_motion_scalar(tf_child, PropertyKind::TranslateY, 60.0);
+        let ov_child = w
+            .create_box(
+                unclipped_parent,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(0.0), px(0.0))
+                    .size(px(1.0), px(1.0)),
+                VisualStyle::default().with_background(Color::hex(0xF59E0B)),
+            )
+            .expect("ov_child");
+        w.set_motion_rect(ov_child, [140.0, 170.0, 240.0, 24.0]);
+        (single_ov, unclipped_parent)
+    };
+    let _ = headless.step_window(win, 16.0).expect("init");
+    let painted = headless.readback(win).expect("rb painted");
+    let clear_px = painted.pixel_at(5, 5);
+    assert_ne!(painted.pixel_at(365, 32), clear_px);
+    assert_ne!(painted.pixel_at(270, 142), clear_px);
+    assert_ne!(painted.pixel_at(365, 182), clear_px);
+
+    {
+        let w = headless.window_mut(win).expect("w");
+        w.remove_node(single_ov);
+    }
+    let rm_out = headless.step_window(win, 16.0).expect("remove_node");
+    let rm_dmg = rm_out.damage_rect.expect("remove damage");
+    assert!(rm_dmg[0] <= 120.0 && rm_dmg[0] + rm_dmg[2] >= 380.0);
+    let after_rm = headless.readback(win).expect("rb after rm");
+    assert_eq!(after_rm.pixel_at(365, 32), clear_px);
+
+    {
+        let w = headless.window_mut(win).expect("w");
+        w.clear_children(unclipped_parent);
+    }
+    let clr_out = headless.step_window(win, 16.0).expect("clear_children");
+    let clr_dmg = clr_out.damage_rect.expect("clear damage");
+    assert!(clr_dmg[0] <= 140.0 && clr_dmg[0] + clr_dmg[2] >= 380.0);
+    assert!(clr_dmg[1] <= 130.0 && clr_dmg[1] + clr_dmg[3] >= 194.0);
+    let after_clr = headless.readback(win).expect("rb after clear");
+    assert_eq!(after_clr.pixel_at(270, 142), clear_px);
+    assert_eq!(after_clr.pixel_at(365, 182), clear_px);
+}

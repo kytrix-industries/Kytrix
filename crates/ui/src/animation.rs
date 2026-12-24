@@ -404,11 +404,23 @@ impl NodeMotionSnapshot {
 const MAX_DIRTY_LOG_LEN: usize = 2048;
 const MAX_FINISHED_UNBOUND: usize = 64;
 
+const fn is_affine_property(prop: PropertyKind) -> bool {
+    matches!(
+        prop,
+        PropertyKind::TranslateX
+            | PropertyKind::TranslateY
+            | PropertyKind::ScaleX
+            | PropertyKind::ScaleY
+            | PropertyKind::Rotate
+    )
+}
+
 pub struct AnimationTimeline {
     tracks: GenSlab<TrackEntry>,
     active_running: Vec<u32>,
     finished_unbound: Vec<AnimationHandle>,
     node_bindings: AHashMap<NodeId, SmallVec<[(PropertyKind, AnimationHandle); 4]>>,
+    affine_binding_count: usize,
     dirty_log: Vec<(u64, NodeId)>,
     revision: u64,
     min_log_rev: u64,
@@ -423,6 +435,7 @@ impl Default for AnimationTimeline {
             active_running: Vec::new(),
             finished_unbound: Vec::new(),
             node_bindings: AHashMap::new(),
+            affine_binding_count: 0,
             dirty_log: Vec::new(),
             revision: 1,
             min_log_rev: 1,
@@ -465,14 +478,31 @@ impl AnimationTimeline {
         }
         self.dirty_log.push((self.revision, node));
     }
+    pub(crate) fn has_bindings(&self) -> bool {
+        !self.node_bindings.is_empty()
+    }
+    pub(crate) const fn has_affine_bindings(&self) -> bool {
+        self.affine_binding_count > 0
+    }
+    fn insert_binding(&mut self, node: NodeId, prop: PropertyKind, h: AnimationHandle) {
+        self.node_bindings.entry(node).or_default().push((prop, h));
+        if is_affine_property(prop) {
+            self.affine_binding_count += 1;
+        }
+    }
     fn remove_binding(&mut self, node: NodeId, prop: PropertyKind, h: AnimationHandle) {
+        let mut removed = false;
         if self.node_bindings.get_mut(&node).is_some_and(|l| {
             if let Some(p) = l.iter().position(|&(pr, x)| pr == prop && x == h) {
                 l.swap_remove(p);
+                removed = true;
             }
             l.is_empty()
         }) {
             self.node_bindings.remove(&node);
+        }
+        if removed && is_affine_property(prop) {
+            self.affine_binding_count = self.affine_binding_count.saturating_sub(1);
         }
     }
     pub(crate) fn set_prune_on_finish(&mut self, h: AnimationHandle) {
@@ -655,7 +685,7 @@ impl AnimationTimeline {
             state,
         });
         let h = AnimationHandle { index, generation };
-        self.node_bindings.entry(node).or_default().push((prop, h));
+        self.insert_binding(node, prop, h);
         self.record_node_dirty(node);
         true
     }
@@ -666,52 +696,58 @@ impl AnimationTimeline {
             (PropertyKind::RectW, fin_f32(rect[2], 0.0).max(0.0)),
             (PropertyKind::RectH, fin_f32(rect[3], 0.0).max(0.0)),
         ];
-        let list = self.node_bindings.entry(node).or_default();
+        let mut to_insert: SmallVec<[(PropertyKind, AnimationHandle); 4]> = SmallVec::new();
         let mut changed = false;
-        for (prop, v) in vals {
-            let state = TrackState::Timed(
-                0.0,
-                Easing::Linear,
-                RepeatMode::Once,
-                TimedKind::Scalar(v, v),
-            );
-            if let Some(h) = list.iter().find_map(|&(p, h)| (p == prop).then_some(h)) {
-                let e = self
-                    .tracks
-                    .get_mut(h.index, h.generation)
-                    .expect("bound animation track");
-                if e.finished && (e.current.as_scalar() - v).abs() <= 1e-5 {
-                    continue;
+        {
+            let list = self.node_bindings.entry(node).or_default();
+            for (prop, v) in vals {
+                let state = TrackState::Timed(
+                    0.0,
+                    Easing::Linear,
+                    RepeatMode::Once,
+                    TimedKind::Scalar(v, v),
+                );
+                if let Some(h) = list.iter().find_map(|&(p, h)| (p == prop).then_some(h)) {
+                    let e = self
+                        .tracks
+                        .get_mut(h.index, h.generation)
+                        .expect("bound animation track");
+                    if e.finished && (e.current.as_scalar() - v).abs() <= 1e-5 {
+                        continue;
+                    }
+                    let was_running = !e.finished;
+                    e.start_s = self.now_s;
+                    e.delay_s = 0.0;
+                    e.current = AnimationValue::Scalar(v);
+                    e.velocity = 0.0;
+                    e.finished = true;
+                    e.prune_on_finish = false;
+                    e.state = state;
+                    if was_running
+                        && let Some(pos) = self.active_running.iter().position(|&i| i == h.index)
+                    {
+                        self.active_running.swap_remove(pos);
+                    }
+                    changed = true;
+                } else {
+                    let (index, generation) = self.tracks.insert(TrackEntry {
+                        node: Some(node),
+                        property: prop,
+                        start_s: self.now_s,
+                        delay_s: 0.0,
+                        current: AnimationValue::Scalar(v),
+                        velocity: 0.0,
+                        finished: true,
+                        prune_on_finish: false,
+                        state,
+                    });
+                    to_insert.push((prop, AnimationHandle { index, generation }));
+                    changed = true;
                 }
-                let was_running = !e.finished;
-                e.start_s = self.now_s;
-                e.delay_s = 0.0;
-                e.current = AnimationValue::Scalar(v);
-                e.velocity = 0.0;
-                e.finished = true;
-                e.prune_on_finish = false;
-                e.state = state;
-                if was_running
-                    && let Some(pos) = self.active_running.iter().position(|&i| i == h.index)
-                {
-                    self.active_running.swap_remove(pos);
-                }
-                changed = true;
-            } else {
-                let (index, generation) = self.tracks.insert(TrackEntry {
-                    node: Some(node),
-                    property: prop,
-                    start_s: self.now_s,
-                    delay_s: 0.0,
-                    current: AnimationValue::Scalar(v),
-                    velocity: 0.0,
-                    finished: true,
-                    prune_on_finish: false,
-                    state,
-                });
-                list.push((prop, AnimationHandle { index, generation }));
-                changed = true;
             }
+        }
+        for (prop, h) in to_insert {
+            self.insert_binding(node, prop, h);
         }
         if changed {
             self.record_node_dirty(node);
@@ -839,7 +875,7 @@ impl AnimationTimeline {
         });
         let h = AnimationHandle { index, generation };
         if let Some(n) = node {
-            self.node_bindings.entry(n).or_default().push((prop, h));
+            self.insert_binding(n, prop, h);
             self.record_node_dirty(n);
         } else if done {
             self.push_finished_unbound(h);
@@ -917,7 +953,7 @@ impl AnimationTimeline {
         });
         let h = AnimationHandle { index, generation };
         if let Some(n) = node {
-            self.node_bindings.entry(n).or_default().push((prop, h));
+            self.insert_binding(n, prop, h);
             self.record_node_dirty(n);
         } else if done {
             self.push_finished_unbound(h);
@@ -945,6 +981,11 @@ impl AnimationTimeline {
 
     pub fn cancel_node(&mut self, node: NodeId) {
         if let Some(list) = self.node_bindings.remove(&node) {
+            for &(prop, _) in &list {
+                if is_affine_property(prop) {
+                    self.affine_binding_count = self.affine_binding_count.saturating_sub(1);
+                }
+            }
             list.into_iter().for_each(|(_, h)| self.cancel(h));
             self.record_node_dirty(node);
         }
@@ -1663,6 +1704,9 @@ impl MotionTable {
     pub fn has_slot(&self, n: NodeId) -> bool {
         self.node_slots.contains_key(&n)
     }
+    pub(crate) fn has_slots(&self) -> bool {
+        self.slots.len() > 1
+    }
     pub fn is_layer_slot(&self, n: NodeId) -> bool {
         self.node_slots.get(&n).is_some_and(|&(_, _, l)| l != 0)
     }
@@ -1670,6 +1714,27 @@ impl MotionTable {
         self.node_slots
             .get(&n)
             .map_or(0, |&(o, _, l)| if l != 0 { l } else { o })
+    }
+    pub(crate) fn own_slot_of(&self, n: NodeId) -> u32 {
+        self.node_slots
+            .get(&n)
+            .map_or(0, |&(o, _, l)| if l != 0 { l } else { o })
+    }
+    pub(crate) fn slot_damage_rect(&self, slot_id: u32, extra_pad: f32) -> Option<[f32; 4]> {
+        let slot = self.slots.get(slot_id as usize)?;
+        let m = self.meta.get(slot_id as usize)?;
+        let base = if slot.has_rect_override() {
+            slot.rect_override
+        } else {
+            m.base_rect
+        };
+        let extra = fin_f32(extra_pad, 0.0).max(0.0);
+        let pad = m.outset.map(|o| o.max(extra));
+        let local = union_phys_rect(m.extra_rect, outset_rect_raw(base, pad))?;
+        Some(outset_rect_raw(
+            transform_phys_rect(local, slot_affine(*slot)),
+            [2.0; 4],
+        ))
     }
     pub fn inherit_slot_of(&self, n: NodeId) -> u32 {
         self.node_slots.get(&n).map_or(0, |&(_, i, _)| i)
@@ -2050,7 +2115,7 @@ fn sanitize_dpr(dpr: f32) -> f32 {
     }
 }
 
-fn outset_rect_raw(r: [f32; 4], outset: [f32; 4]) -> [f32; 4] {
+pub(crate) fn outset_rect_raw(r: [f32; 4], outset: [f32; 4]) -> [f32; 4] {
     if r[2] <= 0.0 || r[3] <= 0.0 {
         return [0.0; 4];
     }
@@ -2062,7 +2127,7 @@ fn outset_rect_raw(r: [f32; 4], outset: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-fn transform_phys_rect(r: [f32; 4], aff: Affine2D) -> [f32; 4] {
+pub(crate) fn transform_phys_rect(r: [f32; 4], aff: Affine2D) -> [f32; 4] {
     if aff.is_identity() {
         return r;
     }

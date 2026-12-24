@@ -11,6 +11,7 @@ use crate::{
     animation::{
         AnimationHandle, AnimationTimeline, AnimationValue, Easing, GpuMotionSlot, MotionRefresh,
         MotionTable, NodeMotionSnapshot, PropertyKind, RepeatMode, TransitionCurve,
+        outset_rect_raw, slot_affine, slot_from_snapshot_scaled, transform_phys_rect,
         union_phys_rect,
     },
     chart::{ChartContent, ChartStore},
@@ -25,7 +26,9 @@ use crate::{
         sync_hover_from_hitboxes,
     },
     layout::LayoutStore,
-    math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, nn_f32, px},
+    math::{
+        Affine2D, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, Vec2, fin_f32, nn_f32, px,
+    },
     platform::types::Clipboard,
     reactive::{GenSlab, ReactiveRuntime, ScopeId},
     render::types::{RenderDamage, RendererBackend},
@@ -33,7 +36,7 @@ use crate::{
     scene::{DisplayList, paint_scene},
     style::{
         Cursor, InheritedPatch, LayoutStyle, NodeStateStyle, ShadowStyle, StateStyleTarget,
-        VisualStyle, resolve_dirty_subtrees,
+        TransformStyle, VisualStyle, resolve_dirty_subtrees,
     },
     text::{
         atlas::GlyphAtlas,
@@ -526,29 +529,12 @@ impl Window {
             let r = self.node_screen_phys_rect(parent, dpr);
             self.tree.dirty.removed_rects.push(r);
         } else {
-            let (sx, sy) = self.ancestor_scroll(parent);
-            let (psx, psy) = self
-                .scroll
-                .get(parent)
-                .map_or((0.0, 0.0), |st| (st.offset.x.0, st.offset.y.0));
-            let (tx, ty) = (((sx + psx) * dpr).round(), ((sy + psy) * dpr).round());
             let mut batch_rect: Option<[f32; 4]> = None;
             for &c in self.tree.children_slice(parent) {
                 if c == self.portal_root {
                     continue;
                 }
-                if let Some(g) = self.tree.geometry(c) {
-                    let pad = self.node_visual_pad(c, dpr);
-                    batch_rect = union_phys_rect(
-                        batch_rect,
-                        [
-                            g.physical_rect[0] - tx - pad,
-                            g.physical_rect[1] - ty - pad,
-                            g.physical_rect[2] + pad * 2.0,
-                            g.physical_rect[3] + pad * 2.0,
-                        ],
-                    );
-                }
+                batch_rect = union_phys_rect(batch_rect, self.node_screen_phys_rect(c, dpr));
             }
             if let Some(r) = batch_rect {
                 self.tree.dirty.removed_rects.push(r);
@@ -3013,14 +2999,23 @@ impl Window {
 
     fn node_visual_pad(&self, node: NodeId, dpr: f32) -> f32 {
         let shadow_ext = |s: ShadowStyle| {
-            s.blur.0.max(0.0) * 2.5 + s.spread.0.abs() + s.offset.x.0.abs().max(s.offset.y.0.abs())
+            nn_f32(s.blur.0) * 2.5
+                + fin_f32(s.spread.0, 0.0).abs()
+                + fin_f32(s.offset.x.0, 0.0)
+                    .abs()
+                    .max(fin_f32(s.offset.y.0, 0.0).abs())
         };
         let vis_pad = self.tree.visual_style(node).map_or(0.0, |v| {
-            let sh = v.shadow.map_or(0.0, shadow_ext);
+            let sh = v.shadow.map_or(0.0, shadow_ext) * dpr;
             let fr = v
                 .focus_ring
-                .map_or(0.0, |r| r.offset.0.max(0.0) + r.width.0.max(0.0));
-            sh.max(fr) * dpr
+                .map_or(0.0, |r| (nn_f32(r.offset.0) + nn_f32(r.width.0)) * dpr);
+            let bd = if v.backdrop_blur.0.is_finite() && v.backdrop_blur.0 > 0.0 {
+                (v.backdrop_blur.0 * dpr * 2.5).ceil().max(16.0)
+            } else {
+                0.0
+            };
+            sh.max(fr).max(bd)
         });
         let state_pad = if self.state_styles.is_empty() {
             0.0
@@ -3028,7 +3023,7 @@ impl Window {
             self.state_styles.get(&node).map_or(0.0, |s| {
                 let fr = s
                     .focus_ring
-                    .map_or(0.0, |r| (r.offset.0.max(0.0) + r.width.0.max(0.0)) * dpr);
+                    .map_or(0.0, |r| (nn_f32(r.offset.0) + nn_f32(r.width.0)) * dpr);
                 let sh = s
                     .targets()
                     .filter_map(|t| t.shadow)
@@ -3041,18 +3036,192 @@ impl Window {
         vis_pad.max(state_pad) + 2.0 * dpr
     }
 
+    fn static_phys_affine(transform: TransformStyle, dr: [f32; 4], dpr: f32) -> Affine2D {
+        if transform.scale == Vec2::ONE && transform.rotate_rad == 0.0 {
+            let tx = fin_f32(transform.translate.x.0, 0.0) * dpr;
+            let ty = fin_f32(transform.translate.y.0, 0.0) * dpr;
+            if tx != 0.0 || ty != 0.0 {
+                Affine2D::translate(tx, ty)
+            } else {
+                Affine2D::IDENTITY
+            }
+        } else {
+            let lr = LogicalRect::new(
+                px(dr[0] / dpr),
+                px(dr[1] / dpr),
+                px(dr[2] / dpr),
+                px(dr[3] / dpr),
+            );
+            let static_tf = transform.to_affine(lr);
+            Affine2D {
+                tx: static_tf.tx * dpr,
+                ty: static_tf.ty * dpr,
+                ..static_tf
+            }
+        }
+    }
+
+    fn local_phys_affine(
+        &self,
+        node: NodeId,
+        dr: [f32; 4],
+        snap: NodeMotionSnapshot,
+        has_binding: bool,
+        dpr: f32,
+    ) -> Affine2D {
+        let mut eff = if has_binding {
+            let sx = fin_f32(snap.scale.x, 1.0).max(0.0);
+            let sy = fin_f32(snap.scale.y, 1.0).max(0.0);
+            let rot = fin_f32(snap.rotate_rad, 0.0);
+            if rot != 0.0 || (sx - 1.0).abs() > 1e-6 || (sy - 1.0).abs() > 1e-6 {
+                let pivot = Vec2::new(dr[0] + dr[2] * 0.5, dr[1] + dr[3] * 0.5);
+                slot_affine(slot_from_snapshot_scaled(snap, pivot, dpr))
+            } else {
+                let tx = fin_f32(snap.translate.x, 0.0);
+                let ty = fin_f32(snap.translate.y, 0.0);
+                if tx != 0.0 || ty != 0.0 {
+                    Affine2D::translate(tx * dpr, ty * dpr)
+                } else {
+                    Affine2D::IDENTITY
+                }
+            }
+        } else {
+            Affine2D::IDENTITY
+        };
+        if let Some(vis) = self.tree.visual_style(node)
+            && !vis.transform.is_identity()
+        {
+            let static_phys = Self::static_phys_affine(vis.transform, dr, dpr);
+            eff = static_phys.then(eff);
+        }
+        eff
+    }
+
+    fn ancestor_phys_affine(&self, node: NodeId, dpr: f32) -> Affine2D {
+        let mut eff = Affine2D::IDENTITY;
+        let mut cur = self.tree.parent(node);
+        while let Some(anc) = cur {
+            let (snap, has_binding, _, _) = self.timeline.node_paint_motion(anc);
+            let vis_tf = self
+                .tree
+                .visual_style(anc)
+                .map(|v| v.transform)
+                .filter(|t| !t.is_identity());
+            if has_binding || vis_tf.is_some() {
+                let anim_needs_dr = has_binding
+                    && (fin_f32(snap.rotate_rad, 0.0) != 0.0
+                        || (fin_f32(snap.scale.x, 1.0).max(0.0) - 1.0).abs() > 1e-6
+                        || (fin_f32(snap.scale.y, 1.0).max(0.0) - 1.0).abs() > 1e-6);
+                let static_needs_dr =
+                    vis_tf.is_some_and(|t| t.scale != Vec2::ONE || t.rotate_rad != 0.0);
+                let anc_aff = if anim_needs_dr || static_needs_dr {
+                    let dr = self.tree.geometry(anc).map_or([0.0; 4], |ag| {
+                        let (asx, asy) = self.ancestor_scroll(anc);
+                        [
+                            ag.physical_rect[0] - (asx * dpr).round(),
+                            ag.physical_rect[1] - (asy * dpr).round(),
+                            ag.physical_rect[2],
+                            ag.physical_rect[3],
+                        ]
+                    });
+                    self.local_phys_affine(anc, dr, snap, has_binding, dpr)
+                } else {
+                    let anim_aff = if has_binding {
+                        let tx = fin_f32(snap.translate.x, 0.0);
+                        let ty = fin_f32(snap.translate.y, 0.0);
+                        if tx != 0.0 || ty != 0.0 {
+                            Affine2D::translate(tx * dpr, ty * dpr)
+                        } else {
+                            Affine2D::IDENTITY
+                        }
+                    } else {
+                        Affine2D::IDENTITY
+                    };
+                    if let Some(t) = vis_tf {
+                        let static_phys = Self::static_phys_affine(t, [0.0; 4], dpr);
+                        static_phys.then(anim_aff)
+                    } else {
+                        anim_aff
+                    }
+                };
+                if !anc_aff.is_identity() {
+                    eff = eff.then(anc_aff);
+                }
+            }
+            cur = self.tree.parent(anc);
+        }
+        eff
+    }
+
+    #[inline(always)]
     fn node_screen_phys_rect(&self, node: NodeId, dpr: f32) -> [f32; 4] {
+        if !self.timeline.has_bindings()
+            && !self.motion.has_slots()
+            && !self.tree.has_static_transforms()
+        {
+            let Some(g) = self.tree.geometry(node) else {
+                return [0.0; 4];
+            };
+            let (sx, sy) = self.ancestor_scroll(node);
+            let pad = self.node_visual_pad(node, dpr);
+            return [
+                g.physical_rect[0] - (sx * dpr).round() - pad,
+                g.physical_rect[1] - (sy * dpr).round() - pad,
+                g.physical_rect[2] + pad * 2.0,
+                g.physical_rect[3] + pad * 2.0,
+            ];
+        }
+        self.node_screen_phys_rect_motion(node, dpr)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn node_screen_phys_rect_motion(&self, node: NodeId, dpr: f32) -> [f32; 4] {
         let Some(g) = self.tree.geometry(node) else {
             return [0.0; 4];
         };
         let (sx, sy) = self.ancestor_scroll(node);
+        let layout_r = [
+            g.physical_rect[0] - (sx * dpr).round(),
+            g.physical_rect[1] - (sy * dpr).round(),
+            g.physical_rect[2],
+            g.physical_rect[3],
+        ];
         let pad = self.node_visual_pad(node, dpr);
-        [
-            g.physical_rect[0] - (sx * dpr).round() - pad,
-            g.physical_rect[1] - (sy * dpr).round() - pad,
-            g.physical_rect[2] + pad * 2.0,
-            g.physical_rect[3] + pad * 2.0,
-        ]
+        let (snap, has_binding, _, _) = self.timeline.node_paint_motion(node);
+        let cur_base = if has_binding && let Some([x, y, w, h]) = snap.rect_override() {
+            [x * dpr, y * dpr, w * dpr, h * dpr]
+        } else {
+            layout_r
+        };
+        let mut eff_aff = self.local_phys_affine(node, layout_r, snap, has_binding, dpr);
+        if self.timeline.has_affine_bindings() || self.tree.has_static_transforms() {
+            let anc_aff = self.ancestor_phys_affine(node, dpr);
+            if !anc_aff.is_identity() {
+                eff_aff = eff_aff.then(anc_aff);
+            }
+        }
+        let cur_r =
+            if eff_aff.m00 != 1.0 || eff_aff.m01 != 0.0 || eff_aff.m10 != 0.0 || eff_aff.m11 != 1.0
+            {
+                outset_rect_raw(
+                    transform_phys_rect(outset_rect_raw(cur_base, [pad; 4]), eff_aff),
+                    [2.0; 4],
+                )
+            } else {
+                outset_rect_raw(transform_phys_rect(cur_base, eff_aff), [pad; 4])
+            };
+        if self.motion.has_slots() {
+            let prev_slot = self.motion.own_slot_of(node);
+            if prev_slot != 0 {
+                let mut acc = union_phys_rect(None, cur_r);
+                if let Some(prev_r) = self.motion.slot_damage_rect(prev_slot, pad) {
+                    acc = union_phys_rect(acc, prev_r);
+                }
+                return acc.unwrap_or([0.0; 4]);
+            }
+        }
+        cur_r
     }
 
     fn node_needs_layer_slot(&self, node: NodeId) -> bool {
@@ -3295,6 +3464,8 @@ impl Window {
             }
             if has_changed_layout {
                 let (vp_w, vp_h) = (vp[0] as f32, vp[1] as f32);
+                let has_anc_tf =
+                    self.timeline.has_affine_bindings() || self.tree.has_static_transforms();
                 for &(n, prev_phys, new_phys) in self.layout.changed_nodes() {
                     if let Some(d) = damage
                         && d[0] <= 0.0
@@ -3305,27 +3476,32 @@ impl Window {
                         break;
                     }
                     let pad = self.node_visual_pad(n, dpr);
+                    let anc_aff = if has_anc_tf {
+                        self.ancestor_phys_affine(n, dpr)
+                    } else {
+                        Affine2D::IDENTITY
+                    };
+                    let transform_changed = |r: [f32; 4]| {
+                        if anc_aff.is_identity() {
+                            [r[0] - pad, r[1] - pad, r[2] + pad * 2.0, r[3] + pad * 2.0]
+                        } else if anc_aff.m00 != 1.0
+                            || anc_aff.m01 != 0.0
+                            || anc_aff.m10 != 0.0
+                            || anc_aff.m11 != 1.0
+                        {
+                            outset_rect_raw(
+                                transform_phys_rect(outset_rect_raw(r, [pad; 4]), anc_aff),
+                                [2.0; 4],
+                            )
+                        } else {
+                            outset_rect_raw(transform_phys_rect(r, anc_aff), [pad; 4])
+                        }
+                    };
                     if prev_phys[2] > 0.0 && prev_phys[3] > 0.0 {
-                        damage = union_phys_rect(
-                            damage,
-                            [
-                                prev_phys[0] - pad,
-                                prev_phys[1] - pad,
-                                prev_phys[2] + pad * 2.0,
-                                prev_phys[3] + pad * 2.0,
-                            ],
-                        );
+                        damage = union_phys_rect(damage, transform_changed(prev_phys));
                     }
                     if new_phys[2] > 0.0 && new_phys[3] > 0.0 {
-                        damage = union_phys_rect(
-                            damage,
-                            [
-                                new_phys[0] - pad,
-                                new_phys[1] - pad,
-                                new_phys[2] + pad * 2.0,
-                                new_phys[3] + pad * 2.0,
-                            ],
-                        );
+                        damage = union_phys_rect(damage, transform_changed(new_phys));
                     }
                 }
             }
@@ -3344,6 +3520,15 @@ impl Window {
                 }
             }
             if self.motion_dirty {
+                let mut unslotted: SmallVec<[NodeId; 16]> = SmallVec::new();
+                self.timeline.collect_dirty_or_active_nodes(
+                    self.motion.synced_rev(),
+                    &mut unslotted,
+                    |n| !self.motion.has_slot(n) && self.is_anim_paintable(n),
+                );
+                for n in unslotted {
+                    damage = union_phys_rect(damage, self.node_screen_phys_rect(n, dpr));
+                }
                 let mref = self.motion.refresh_from_timeline_damage(&self.timeline);
                 if let Some(md) = mref.damage {
                     damage = union_phys_rect(damage, md);

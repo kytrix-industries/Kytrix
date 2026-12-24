@@ -592,6 +592,7 @@ pub struct DomTree {
     nodes: GenSlab<NodeCore>,
     root: NodeId,
     live_count: usize,
+    static_transform_nodes: u32,
     style_clock: u64,
     pub dirty: DirtyQueues,
 }
@@ -616,6 +617,7 @@ impl DomTree {
             nodes,
             root,
             live_count: 1,
+            static_transform_nodes: 0,
             style_clock: 1,
             dirty: DirtyQueues {
                 style_cascade: vec![root],
@@ -637,6 +639,9 @@ impl DomTree {
     }
     pub const fn live_count(&self) -> usize {
         self.live_count
+    }
+    pub(crate) const fn has_static_transforms(&self) -> bool {
+        self.static_transform_nodes > 0
     }
     pub fn slots_len(&self) -> usize {
         self.nodes.len()
@@ -737,6 +742,7 @@ impl DomTree {
         }
         let parent_inh = Arc::clone(&p.inherited_style);
         self.style_clock = self.style_clock.wrapping_add(1).max(1);
+        let has_tf = !visual_style.transform.is_identity();
         let (index, generation) = self.nodes.insert(NodeCore {
             kind,
             layout_style,
@@ -747,6 +753,9 @@ impl DomTree {
         });
         let id = NodeId::new(index, generation, self.window_tag);
         self.live_count += 1;
+        if has_tf {
+            self.static_transform_nodes += 1;
+        }
         self.attach_child(parent, id);
         self.mark_dirty(parent, DirtyFlags::A11Y);
         self.mark_dirty(
@@ -851,6 +860,9 @@ impl DomTree {
                 .nodes
                 .remove(cur.index, cur.generation)
                 .expect("live subtree node");
+            if !core.visual_style.transform.is_identity() {
+                self.static_transform_nodes = self.static_transform_nodes.saturating_sub(1);
+            }
             stack.extend(core.children);
             self.live_count -= 1;
             nodes.push(cur);
@@ -897,6 +909,9 @@ impl DomTree {
                 .nodes
                 .remove(cur.index, cur.generation)
                 .expect("live child node");
+            if !core.visual_style.transform.is_identity() {
+                self.static_transform_nodes = self.static_transform_nodes.saturating_sub(1);
+            }
             stack.extend(core.children);
             self.live_count -= 1;
             nodes.push(cur);
@@ -1007,7 +1022,16 @@ impl DomTree {
         if Arc::ptr_eq(&c.visual_style, &style) || *c.visual_style == *style {
             return Ok(false);
         }
+        let was_tf = !c.visual_style.transform.is_identity();
+        let is_tf = !style.transform.is_identity();
         c.visual_style = style;
+        match (was_tf, is_tf) {
+            (false, true) => self.static_transform_nodes += 1,
+            (true, false) => {
+                self.static_transform_nodes = self.static_transform_nodes.saturating_sub(1);
+            }
+            _ => {}
+        }
         self.mark_dirty(id, DirtyFlags::PAINT);
         Ok(true)
     }

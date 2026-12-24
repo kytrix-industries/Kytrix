@@ -1240,26 +1240,19 @@ impl EconomicCalendarView {
                 .overflow_hidden(),
         );
 
-        let filter_digits = if init_filter_count > 0 {
-            format_smolstr!("{init_filter_count}")
-        } else {
-            SmolStr::new_static("")
-        };
+        let count_label = (init_filter_count > 0).then(|| format_smolstr!("{init_filter_count}"));
         let filter_tip = format_filter_btn_label(lang, init_filter_count);
         let q_flt = Rc::clone(&actions);
-        let filter_btn = Button::new(filter_digits)
+        let filter_btn = Button::icon(IconName::Filter, filter_tip.clone())
+            .inline_label(count_label)
             .tone(ButtonTone::Ghost)
             .size(ControlSize::Xs)
-            .leading_icon(IconName::Filter)
             .tabular(true)
             .active(init_filter_count > 0)
+            .tooltip(filter_tip)
             .mount_with(ui, header_slots.trailing, move || {
                 q_flt.borrow_mut().push(ViewAction::ToggleFilterPopover);
             });
-        ui.window
-            .set_tooltip(filter_btn.root(), Some(filter_tip.clone()));
-        ui.window.set_a11y_label(filter_btn.root(), filter_tip);
-        apply_filter_btn_layout(ui.window, &theme, &filter_btn, init_filter_count);
 
         let q_alert = Rc::clone(&actions);
         let alert_tip = lang.text("widget.economic_calendar.alerts");
@@ -2150,17 +2143,12 @@ impl EconomicCalendarView {
         let f_count = config.active_filter_count();
         if f_count != self.last_filter_count {
             self.last_filter_count = f_count;
-            let digits = if f_count > 0 {
-                format_smolstr!("{f_count}")
-            } else {
-                SmolStr::new_static("")
-            };
+            let count_label = (f_count > 0).then(|| format_smolstr!("{f_count}"));
             let tip = format_filter_btn_label(lang, f_count);
-            let _ = self.filter_btn.set_label(window, digits);
+            let _ = self.filter_btn.set_inline_label(window, count_label, theme);
+            let _ = self.filter_btn.set_active(window, f_count > 0, theme);
             window.set_tooltip(self.filter_btn.root(), Some(tip.clone()));
             window.set_a11y_label(self.filter_btn.root(), tip);
-            let _ = self.filter_btn.set_active(window, f_count > 0, theme);
-            apply_filter_btn_layout(window, theme, &self.filter_btn, f_count);
         }
     }
 
@@ -3748,6 +3736,7 @@ impl EconomicCalendarView {
             lang.text("widget.economic_calendar.back_to_this_week"),
         );
 
+        self.filter_btn.sync_theme(ctx.window, &theme);
         self.last_date_btn_label = SmolStr::new_static("");
         self.last_filter_count = usize::MAX;
         self.sync_header(ctx.window, &theme, lang, config, custom_range);
@@ -4889,38 +4878,6 @@ fn search_slot_layout(shown: bool) -> LayoutStyle {
             .overflow_hidden()
     } else {
         ls().display_none()
-    }
-}
-
-fn apply_filter_btn_layout(
-    window: &mut Window,
-    theme: &Theme,
-    filter_btn: &ButtonHandle,
-    count: usize,
-) {
-    if count > 0 {
-        let _ = window.set_layout_style(
-            filter_btn.root(),
-            row_c(theme.spacing.xs.0)
-                .height(ControlSize::Xs.height())
-                .padding(LogicalEdges::xy(ControlSize::Xs.pad_x(), px(0.0)))
-                .justify_center()
-                .flex_shrink(0.0),
-        );
-        if let Some(lbl) = filter_btn.label_node() {
-            let _ = window.set_layout_style(lbl, ls());
-        }
-    } else {
-        let _ = window.set_layout_style(
-            filter_btn.root(),
-            row_c(0.0)
-                .size(ControlSize::Xs.height(), ControlSize::Xs.height())
-                .justify_center()
-                .flex_shrink(0.0),
-        );
-        if let Some(lbl) = filter_btn.label_node() {
-            let _ = window.set_layout_style(lbl, ls().display_none());
-        }
     }
 }
 

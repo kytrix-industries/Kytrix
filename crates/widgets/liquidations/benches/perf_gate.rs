@@ -35,7 +35,7 @@ use market_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
-    event::{InputKind, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
+    event::{InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     headless::HeadlessBackend,
     math::{LogicalPoint, LogicalSize, px},
     perf::PerfSuite,
@@ -1033,6 +1033,121 @@ fn main() {
 
     harness_2k.click_node(cancel_btn);
     harness_2k.pump_until_idle(60);
+
+    let first_hover_iters = if cfg!(debug_assertions) {
+        3usize
+    } else {
+        7usize
+    };
+    let (fh_slot_r, fh_row3_r) = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<LiquidationsWidget>(&pane_id)
+            .expect("force_order");
+        (
+            harness.rect_of(w.lane_slot_node(StreamLane::Primary)),
+            harness.rect_of(w.lane_row_node(StreamLane::Primary, 3).expect("row 3")),
+        )
+    };
+    let fh_pt = LogicalPoint::new(
+        px(fh_slot_r.origin.x.value() + fh_slot_r.size.width.value() * 0.5),
+        px(fh_row3_r.origin.y.value() + fh_row3_r.size.height.value() * 0.5),
+    );
+    let fh_dpr = harness.window().scale().value();
+    let fh_left_px = fh_slot_r.origin.x.value() * fh_dpr;
+    let fh_right_px = (fh_slot_r.origin.x.value() + fh_slot_r.size.width.value()) * fh_dpr;
+    suite.measure_probe_us("liquidations_first_hover_entry_frame_us", 2_500.0, || {
+        let mut samples = Vec::with_capacity(first_hover_iters);
+        for _ in 0..first_hover_iters {
+            harness.hover(4.0, 4.0);
+            harness.pump_until_idle(60);
+            live_ts += 20;
+            live_seq += 1;
+            hub.push(
+                false,
+                make_order(&hub.bin_keys[0], live_seq, live_ts, false),
+            );
+            harness.pump_until_idle(60);
+
+            let t0 = Instant::now();
+            harness.headless.inject_input(
+                harness.win,
+                InputKind::PointerMove {
+                    position: fh_pt,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let out = harness.pump_frame(16.6);
+            samples.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+            assert!(!out.did_layout);
+            let dmg = out.damage_rect.expect("first hover damage_rect");
+            assert!(
+                dmg[0] <= fh_left_px + 1.0 && dmg[0] + dmg[2] >= fh_right_px - 1.0,
+                "first hover damage_rect={dmg:?} must cover [{fh_left_px}..{fh_right_px}]"
+            );
+            black_box(dmg);
+        }
+        harness.hover(4.0, 4.0);
+        harness.pump_until_idle(60);
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    });
+
+    let audio_btn_rect = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<LiquidationsWidget>(&pane_id)
+            .expect("force_order");
+        harness.rect_of(w.audio_btn_node())
+    };
+    harness.click(
+        audio_btn_rect.origin.x.value() + audio_btn_rect.size.width.value() * 0.5,
+        audio_btn_rect.origin.y.value() + audio_btn_rect.size.height.value() * 0.5,
+    );
+    harness.pump_until_idle(40);
+    let sw_rect = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<LiquidationsWidget>(&pane_id)
+            .expect("force_order");
+        harness.rect_of(w.audio_popover_sound_switch().expect("sound switch"))
+    };
+    let sw_pt = LogicalPoint::new(
+        px(sw_rect.origin.x.value() + sw_rect.size.width.value() * 0.5),
+        px(sw_rect.origin.y.value() + sw_rect.size.height.value() * 0.5),
+    );
+    suite.measure_us(
+        "liquidations_alert_popover_toggle_frame_us",
+        3,
+        21,
+        1_500.0,
+        || {
+            harness.headless.inject_input(
+                harness.win,
+                InputKind::PointerDown {
+                    position: sw_pt,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            harness.headless.inject_input(
+                harness.win,
+                InputKind::PointerUp {
+                    position: sw_pt,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let out = harness.pump_frame(16.6);
+            assert!(!out.did_layout);
+            black_box(out.did_paint);
+        },
+    );
+    harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    harness.pump_until_idle(40);
 
     suite.finish();
 }

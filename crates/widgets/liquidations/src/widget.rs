@@ -134,7 +134,7 @@ impl LiquidationsWidget {
         self.view.filter_btn_node()
     }
 
-    pub const fn filter_count_node(&self) -> NodeId {
+    pub fn filter_count_node(&self) -> NodeId {
         self.view.filter_count_node()
     }
 
@@ -196,6 +196,22 @@ impl LiquidationsWidget {
 
     pub fn audio_icon_node(&self) -> NodeId {
         self.view.audio_icon_node()
+    }
+
+    pub fn is_audio_popup_open(&self) -> bool {
+        self.view.is_audio_popup_open()
+    }
+
+    pub fn audio_popover_root_node(&self) -> Option<NodeId> {
+        self.view.audio_popover_root_node()
+    }
+
+    pub fn audio_popover_sound_switch(&self) -> Option<NodeId> {
+        self.view.audio_popover_sound_switch()
+    }
+
+    pub fn audio_popover_threshold_select(&self) -> Option<SelectHandle> {
+        self.view.audio_popover_threshold_select()
     }
 
     pub fn hover_card_node(&self) -> Option<NodeId> {
@@ -1306,7 +1322,6 @@ impl Widget for LiquidationsWidget {
                     self.view.sync_open_audio_popup(
                         ctx.ui.window,
                         &ctx.ui.theme,
-                        &ctx.host.language,
                         self.config.audio_enabled,
                         self.config.audio_min_notional,
                     );
@@ -1320,7 +1335,6 @@ impl Widget for LiquidationsWidget {
                     self.view.sync_open_audio_popup(
                         ctx.ui.window,
                         &ctx.ui.theme,
-                        &ctx.host.language,
                         self.config.audio_enabled,
                         self.config.audio_min_notional,
                     );

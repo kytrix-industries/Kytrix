@@ -1323,3 +1323,112 @@ fn dual_chain_out_of_order_burst_preserves_scroll_anchor_and_missed_count() {
         anchored_id
     );
 }
+
+#[test]
+fn filter_button_square_when_zero_expands_with_count_and_restores() {
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.set_entitlements(Some(make_entitlements(5, 5)));
+    {
+        let mut st = hub.state.write();
+        st.eth_selections
+            .as_mut()
+            .expect("eth_selections")
+            .push(WalletSelection {
+                address: SmolStr::new_static(ETH_WATCHED),
+                created_at_ms: ts(NOW_MS - 10_000),
+            });
+    }
+    let (audio, _) = make_audio();
+    let (mut h, _) = make_harness(
+        Arc::clone(&hub),
+        audio,
+        CryptoWalletsConfig::default(),
+        Some("acct_filter_btn"),
+        (960.0, 640.0),
+    );
+    h.pump_until_idle(60);
+    push_live(
+        &hub,
+        make_transfer(
+            WalletChain::Ethereum,
+            "fb_tx_1",
+            Some(ETH_OTHER),
+            Some(ETH_WATCHED),
+            "100",
+            "USDC",
+            Some(5_000.0),
+            NOW_MS,
+        ),
+    );
+    wait_ready(&mut h, 1);
+
+    let filter_btn = widget_ref(&h).view().filter_btn_node();
+    let filter_count = widget_ref(&h).view().filter_count_node();
+    assert!(h.window().is_alive(filter_count));
+    let r0 = h.rect_of(filter_btn);
+    assert!((r0.size.width.value() - 24.0).abs() < 0.5);
+    assert!((r0.size.height.value() - 24.0).abs() < 0.5);
+
+    h.click_node(filter_btn);
+    h.pump_until_idle(80);
+    assert!(widget_ref(&h).view().is_filter_popup_open());
+
+    let dust_sw = widget_ref(&h)
+        .view()
+        .filter_popover_dust_switch()
+        .expect("dust switch");
+    h.click_node(dust_sw);
+    h.pump_until_idle(80);
+    assert_eq!(widget_ref(&h).config_ref().active_filter_count(), 1);
+    assert_contains_text(h.window(), "1");
+    let r1 = h.rect_of(filter_btn);
+    assert!(r1.size.width.value() > 24.0);
+    assert!((r1.size.height.value() - 24.0).abs() < 0.5);
+
+    let min_usd_root = widget_ref(&h)
+        .view()
+        .filter_popover_min_usd_select()
+        .expect("min usd")
+        .root();
+    h.click_node(min_usd_root);
+    h.pump_until_idle(80);
+    let tr = Translate::new(i18n_locales::catalog::embedded(), Locale::En);
+    let u100k = tr.text(MinUsdFilter::U100K.label_key());
+    h.click_text(&u100k);
+    h.pump_until_idle(80);
+    assert_eq!(widget_ref(&h).config_ref().active_filter_count(), 2);
+    assert_contains_text(h.window(), "2");
+    let r2 = h.rect_of(filter_btn);
+    assert!(r2.size.width.value() >= r1.size.width.value());
+    assert!((r2.size.height.value() - 24.0).abs() < 0.5);
+
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(80);
+    assert!(!widget_ref(&h).view().is_filter_popup_open());
+    h.resize(320.0, 220.0);
+    h.pump_until_idle(80);
+    assert_no_visible_text_overlap(h.window());
+    let r_narrow = h.rect_of(filter_btn);
+    assert!(r_narrow.size.width.value() > 24.0);
+    assert!((r_narrow.size.height.value() - 24.0).abs() < 0.5);
+
+    h.resize(960.0, 640.0);
+    h.pump_until_idle(80);
+    h.click_node(filter_btn);
+    h.pump_until_idle(80);
+    let reset_btn = widget_ref(&h)
+        .view()
+        .filter_popover_reset_btn()
+        .expect("reset btn");
+    h.click_node(reset_btn);
+    h.pump_until_idle(80);
+    assert_eq!(widget_ref(&h).config_ref().active_filter_count(), 0);
+    let r_restored = h.rect_of(filter_btn);
+    assert!((r_restored.size.width.value() - 24.0).abs() < 0.5);
+    assert!((r_restored.size.height.value() - 24.0).abs() < 0.5);
+
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(80);
+    assert_eq!(widget_ref(&h).view().filter_btn_node(), filter_btn);
+    assert_eq!(widget_ref(&h).view().filter_count_node(), filter_count);
+}

@@ -10,7 +10,7 @@ use smol_str::SmolStr;
 
 use crate::{
     a11y::to_a11y_id,
-    animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
+    animation::{AnimationTimeline, Easing, PropertyKind, RepeatMode, TransitionCurve},
     app::{
         App, DamageState, FramePacer, LocalLayer, PORTAL_LAYER_STRIDE, Window, clamp_damage,
         measure_leaf, quantize_damage_px,
@@ -43,12 +43,14 @@ use crate::{
         Propagation, RoutedEvent, emit_focus_diff, lca, reveal_node, route_scroll,
     },
     kit::{context::UiContext, icon::IconName},
-    math::{LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
+    math::{LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, Vec2, px},
     reactive::{ReactiveRuntime, ScopeId},
     render::types::{BackendMode, RenderDamage, RendererBackend},
     resources::{DecodedImage, ImageContent, ResourceId},
     scene::DisplayList,
-    style::{InheritValue, InheritedPatch, LayoutStyle, NodeStateStyle, VisualStyle},
+    style::{
+        InheritValue, InheritedPatch, LayoutStyle, NodeStateStyle, TransformStyle, VisualStyle,
+    },
     text::{
         atlas::GlyphAtlas,
         edit::TextEditor,
@@ -57,8 +59,8 @@ use crate::{
     theme::{ControlSize, Theme, ThemeConfig},
     tooltip::{TooltipContent, mount_tooltip_nodes},
     tree::{
-        ChartNodeId, FocusPolicy, ImageNodeId, LayoutGeometry, NodeId, NodeKind, ScrollAxes,
-        ScrollState, WindowId,
+        ChartNodeId, DomTree, FocusPolicy, ImageNodeId, LayoutGeometry, NodeId, NodeKind,
+        ScrollAxes, ScrollState, WindowId,
     },
 };
 
@@ -4373,4 +4375,548 @@ fn phase1_motion_only_hover_sync_skip_retry_and_tooltip_dynamic() {
         .expect("motion retry");
     assert!(retry.did_render);
     let _ = tip_node;
+}
+
+#[test]
+fn dom_tree_static_transform_and_timeline_affine_binding_counters_zero_drift() {
+    let mut tree = DomTree::new(WindowId::new(1, 1));
+    let root = tree.root();
+    assert!(!tree.has_static_transforms());
+
+    let tf_style = Arc::new(VisualStyle::default().with_transform(TransformStyle {
+        translate: LogicalPoint::new(px(12.0), px(8.0)),
+        scale: Vec2::ONE,
+        rotate_rad: 0.0,
+        pivot_norm: Vec2::new(0.5, 0.5),
+    }));
+    let n1 = tree
+        .create_node(
+            root,
+            NodeKind::Box,
+            LayoutStyle::default_rc(),
+            Arc::clone(&tf_style),
+        )
+        .expect("n1");
+    assert!(tree.has_static_transforms());
+
+    let n2 = tree
+        .create_node(
+            n1,
+            NodeKind::Box,
+            LayoutStyle::default_rc(),
+            VisualStyle::default_arc(),
+        )
+        .expect("n2");
+    assert!(
+        tree.set_visual_style(n2, Arc::clone(&tf_style))
+            .expect("set tf")
+    );
+    assert!(
+        !tree
+            .set_visual_style(n2, Arc::clone(&tf_style))
+            .expect("noop tf")
+    );
+    assert!(tree.has_static_transforms());
+    assert!(
+        tree.set_visual_style(n2, VisualStyle::default_arc())
+            .expect("clear tf")
+    );
+    assert!(tree.has_static_transforms());
+
+    let n3 = tree
+        .create_node(
+            n1,
+            NodeKind::Box,
+            LayoutStyle::default_rc(),
+            Arc::clone(&tf_style),
+        )
+        .expect("n3");
+    let _ = tree.remove_subtree(n1).expect("rm n1");
+    assert!(!tree.has_static_transforms());
+    let _ = n3;
+
+    let parent = tree
+        .create_node(
+            root,
+            NodeKind::Box,
+            LayoutStyle::default_rc(),
+            VisualStyle::default_arc(),
+        )
+        .expect("parent");
+    let keep = tree
+        .create_node(
+            parent,
+            NodeKind::Box,
+            LayoutStyle::default_rc(),
+            Arc::clone(&tf_style),
+        )
+        .expect("keep");
+    let drop_a = tree
+        .create_node(
+            parent,
+            NodeKind::Box,
+            LayoutStyle::default_rc(),
+            Arc::clone(&tf_style),
+        )
+        .expect("drop_a");
+    let _ = tree
+        .create_node(
+            drop_a,
+            NodeKind::Box,
+            LayoutStyle::default_rc(),
+            Arc::clone(&tf_style),
+        )
+        .expect("drop_b");
+    let _ = tree
+        .remove_children_except(parent, Some(keep))
+        .expect("remove except keep");
+    assert!(tree.has_static_transforms());
+    let _ = tree
+        .remove_children_except(parent, None)
+        .expect("remove all");
+    assert!(!tree.has_static_transforms());
+
+    let mut tl = AnimationTimeline::new();
+    assert!(!tl.has_bindings());
+    assert!(!tl.has_affine_bindings());
+
+    let node_a = keep;
+    let node_b = parent;
+    assert!(tl.set_scalar(node_a, PropertyKind::Opacity, 0.5));
+    assert!(tl.has_bindings());
+    assert!(!tl.has_affine_bindings());
+
+    assert!(tl.set_scalar(node_a, PropertyKind::TranslateX, 10.0));
+    assert!(tl.set_scalar(node_a, PropertyKind::ScaleY, 1.5));
+    assert!(tl.has_affine_bindings());
+    assert!(tl.clear_property(node_a, PropertyKind::TranslateX));
+    assert!(tl.has_affine_bindings());
+
+    let curve = TransitionCurve::Timed {
+        duration_s: 0.1,
+        easing: Easing::Linear,
+        repeat: RepeatMode::Once,
+    };
+    let h_rot = tl.start_scalar(Some(node_b), PropertyKind::Rotate, 0.0, 1.0, curve, 0.0);
+    tl.set_prune_on_finish(h_rot);
+    assert!(tl.has_affine_bindings());
+    let _ = tl.advance(0.2);
+    assert!(tl.has_affine_bindings());
+
+    tl.cancel_node(node_a);
+    assert!(!tl.has_bindings());
+    assert!(!tl.has_affine_bindings());
+
+    let _ = tl.start_scalar(Some(node_a), PropertyKind::ScaleX, 1.0, 2.0, curve, 0.0);
+    let h_ty = tl.start_scalar(
+        Some(node_b),
+        PropertyKind::TranslateY,
+        0.0,
+        20.0,
+        curve,
+        0.0,
+    );
+    tl.set_prune_on_finish(h_ty);
+    assert!(tl.has_affine_bindings());
+    tl.set_reduce_motion(true);
+    assert!(tl.has_affine_bindings());
+    tl.cancel_node(node_a);
+    assert!(!tl.has_bindings());
+    assert!(!tl.has_affine_bindings());
+}
+
+#[test]
+fn backdrop_blur_pad_scale_rotate_static_transform_and_changed_nodes_under_affine_ancestor() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Software);
+    let win = headless
+        .create_window(
+            "affine-and-backdrop",
+            LogicalSize::new(px(640.0), px(480.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let (bd_box, static_anc, anim_anc, child_resize, child_paint, shrunk_ov) = {
+        let w = headless.window_mut(win).expect("w");
+        let r = w.root();
+        let bd_box = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(40.0), px(40.0))
+                    .size(px(80.0), px(40.0)),
+                VisualStyle::default()
+                    .with_background(Color::hex(0x18181C))
+                    .with_backdrop_blur(px(12.0)),
+            )
+            .expect("bd_box");
+
+        let static_anc = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(100.0), px(120.0))
+                    .size(px(180.0), px(120.0)),
+                VisualStyle::default().with_transform(TransformStyle {
+                    translate: LogicalPoint::new(px(60.0), px(30.0)),
+                    scale: Vec2::new(1.5, 1.5),
+                    rotate_rad: 0.25,
+                    pivot_norm: Vec2::new(0.5, 0.5),
+                }),
+            )
+            .expect("static_anc");
+        let anim_anc = w
+            .create_box(
+                static_anc,
+                LayoutStyle::default().size(px(160.0), px(100.0)),
+                VisualStyle::default(),
+            )
+            .expect("anim_anc");
+        w.set_motion_scalar(anim_anc, PropertyKind::ScaleX, 1.25);
+        w.set_motion_scalar(anim_anc, PropertyKind::ScaleY, 1.25);
+        w.set_motion_scalar(anim_anc, PropertyKind::Rotate, 0.15);
+
+        let child_resize = w
+            .create_box(
+                anim_anc,
+                LayoutStyle::default().size(px(60.0), px(24.0)),
+                VisualStyle::default().with_background(Color::hex(0x38BDF8)),
+            )
+            .expect("child_resize");
+        let child_paint = w
+            .create_box(
+                static_anc,
+                LayoutStyle::default().size(px(50.0), px(20.0)),
+                VisualStyle::default().with_background(Color::hex(0x22C55E)),
+            )
+            .expect("child_paint");
+        w.set_motion_scalar(child_paint, PropertyKind::TranslateX, 15.0);
+
+        let shrunk_ov = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(0.0), px(0.0))
+                    .size(px(1.0), px(1.0)),
+                VisualStyle::default().with_background(Color::hex(0xF43F5E)),
+            )
+            .expect("shrunk_ov");
+        w.set_motion_rect(shrunk_ov, [360.0, 40.0, 200.0, 24.0]);
+
+        (
+            bd_box,
+            static_anc,
+            anim_anc,
+            child_resize,
+            child_paint,
+            shrunk_ov,
+        )
+    };
+    let _ = headless.step_window(win, 16.0).expect("init");
+
+    {
+        let w = headless.window_mut(win).expect("w");
+        w.mark_paint_dirty(bd_box);
+    }
+    let bd_out = headless.step_window(win, 16.0).expect("bd paint");
+    let bd_dmg = bd_out.damage_rect.expect("bd dmg");
+    assert!(bd_dmg[0] <= 10.0 && bd_dmg[0] + bd_dmg[2] >= 150.0);
+    assert!(bd_dmg[1] <= 10.0 && bd_dmg[1] + bd_dmg[3] >= 110.0);
+
+    {
+        let w = headless.window_mut(win).expect("w");
+        let _ = w.set_visual_style(
+            child_paint,
+            VisualStyle::default().with_background(Color::hex(0xEAB308)),
+        );
+    }
+    let cp_out = headless.step_window(win, 16.0).expect("child paint");
+    let cp_dmg = cp_out.damage_rect.expect("cp dmg");
+    assert!(
+        cp_dmg[0] > 100.0 && cp_dmg[1] > 230.0 && cp_dmg[2] > 80.0,
+        "cp_dmg={cp_dmg:?}"
+    );
+
+    {
+        let w = headless.window_mut(win).expect("w");
+        let _ = w.set_layout_style(
+            child_resize,
+            LayoutStyle::default().size(px(110.0), px(36.0)),
+        );
+    }
+    let lr_out = headless.step_window(win, 16.0).expect("child resize");
+    assert!(lr_out.did_layout);
+    let lr_dmg = lr_out.damage_rect.expect("lr dmg");
+    assert!(
+        lr_dmg[0] > 40.0 && lr_dmg[1] > 40.0 && lr_dmg[2] > 150.0,
+        "lr_dmg={lr_dmg:?}"
+    );
+
+    {
+        let w = headless.window_mut(win).expect("w");
+        w.set_motion_rect(shrunk_ov, [0.0, 0.0, 0.0, 0.0]);
+        w.mark_paint_dirty(shrunk_ov);
+    }
+    let sh_out = headless.step_window(win, 16.0).expect("shrunk ov");
+    let sh_dmg = sh_out.damage_rect.expect("shrunk old dmg");
+    assert!(sh_dmg[0] <= 360.0 && sh_dmg[0] + sh_dmg[2] >= 560.0);
+    let _ = (static_anc, anim_anc);
+}
+
+#[test]
+fn node_screen_phys_rect_motion_nan_overflow_consecutive_transitions_and_blur_shadow_bounds() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Software);
+    let win = headless
+        .create_window(
+            "motion-boundary-probes",
+            LogicalSize::new(px(640.0), px(360.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let (n_nan, ov_wake, spam, blur_only, blur_big_shadow, blur_nan) = {
+        let w = headless.window_mut(win).expect("w");
+        w.set_clear_color(Color::hex(0x0B0F17));
+        let r = w.root();
+
+        let n_nan = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(10.0), px(10.0))
+                    .size(px(20.0), px(20.0)),
+                VisualStyle::default()
+                    .with_background(Color::hex(0x38BDF8))
+                    .with_backdrop_blur(px(f32::NAN))
+                    .with_transform(TransformStyle {
+                        translate: LogicalPoint::new(px(f32::NAN), px(f32::INFINITY)),
+                        scale: Vec2::new(f32::NAN, -2.0),
+                        rotate_rad: f32::INFINITY,
+                        pivot_norm: Vec2::new(f32::NAN, f32::NEG_INFINITY),
+                    }),
+            )
+            .expect("n_nan");
+        w.set_motion_rect(n_nan, [f32::NAN, f32::INFINITY, -20.0, f32::NAN]);
+        w.set_motion_scalar(n_nan, PropertyKind::Opacity, f32::NAN);
+        w.set_motion_scalar(n_nan, PropertyKind::TranslateX, f32::INFINITY);
+        w.set_motion_scalar(n_nan, PropertyKind::ScaleX, -1.5);
+        let _ = w.animate_scalar(
+            Some(n_nan),
+            PropertyKind::RectW,
+            f32::NAN,
+            -5.0,
+            TransitionCurve::Timed {
+                duration_s: 0.1,
+                easing: Easing::Linear,
+                repeat: RepeatMode::Once,
+            },
+            0.0,
+        );
+
+        let ov_wake = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(0.0), px(0.0))
+                    .size(px(1.0), px(1.0)),
+                VisualStyle::default().with_background(Color::hex(0x22C55E)),
+            )
+            .expect("ov_wake");
+        w.set_motion_scalar(ov_wake, PropertyKind::Opacity, 0.0);
+        w.set_motion_rect(ov_wake, [120.0, 80.0, 260.0, 24.0]);
+
+        let spam = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(0.0), px(0.0))
+                    .size(px(4.0), px(4.0)),
+                VisualStyle::default(),
+            )
+            .expect("spam");
+
+        let blur_only = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(100.0), px(180.0))
+                    .size(px(40.0), px(20.0)),
+                VisualStyle::default()
+                    .with_background(Color::hex(0x18181C))
+                    .with_backdrop_blur(px(10.0)),
+            )
+            .expect("blur_only");
+        let blur_big_shadow = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(260.0), px(180.0))
+                    .size(px(40.0), px(20.0)),
+                VisualStyle::default()
+                    .with_background(Color::hex(0x18181C))
+                    .with_backdrop_blur(px(4.0))
+                    .with_shadow(crate::style::ShadowStyle {
+                        offset: LogicalPoint::new(px(6.0), px(4.0)),
+                        blur: px(20.0),
+                        spread: px(2.0),
+                        color: Color::hex(0x000000),
+                    }),
+            )
+            .expect("blur_big_shadow");
+        let blur_nan = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(420.0), px(180.0))
+                    .size(px(40.0), px(20.0)),
+                VisualStyle::default()
+                    .with_background(Color::hex(0x18181C))
+                    .with_backdrop_blur(px(f32::NAN)),
+            )
+            .expect("blur_nan");
+
+        (n_nan, ov_wake, spam, blur_only, blur_big_shadow, blur_nan)
+    };
+    let init_out = headless.step_window(win, 16.0).expect("init");
+    if let Some(d) = init_out.damage_rect {
+        assert!(d.into_iter().all(f32::is_finite));
+        assert!(d[2] >= 0.0 && d[3] >= 0.0);
+    }
+    assert!(!headless.window(win).expect("w").motion().has_slot(ov_wake));
+    let bg_px = headless.readback(win).expect("rb init").pixel_at(365, 92);
+
+    {
+        let w = headless.window_mut(win).expect("w");
+        for i in 0..2100 {
+            w.set_motion_scalar(spam, PropertyKind::TranslateX, i as f32 * 0.01);
+        }
+        w.set_motion_scalar(ov_wake, PropertyKind::Opacity, 1.0);
+    }
+    let wake_out = headless.step_window(win, 16.0).expect("overflow wake");
+    let wake_dmg = wake_out.damage_rect.expect("overflow wake dmg");
+    assert!(wake_dmg.into_iter().all(f32::is_finite));
+    assert!(
+        wake_dmg[0] <= 120.0 && wake_dmg[0] + wake_dmg[2] >= 380.0,
+        "overflow wake dmg={wake_dmg:?}"
+    );
+    let after_wake = headless.readback(win).expect("rb wake");
+    assert_ne!(after_wake.pixel_at(365, 92), bg_px);
+
+    {
+        let w = headless.window_mut(win).expect("w");
+        w.set_motion_rect(ov_wake, [120.0, 80.0, 60.0, 24.0]);
+        let _ = w.set_visual_style(
+            ov_wake,
+            VisualStyle::default().with_background(Color::hex(0x3B82F6)),
+        );
+    }
+    let shrink_out = headless.step_window(win, 16.0).expect("shrink");
+    let shrink_dmg = shrink_out.damage_rect.expect("shrink dmg");
+    assert!(
+        shrink_dmg[0] <= 120.0 && shrink_dmg[0] + shrink_dmg[2] >= 380.0,
+        "shrink dmg={shrink_dmg:?}"
+    );
+    assert_eq!(
+        headless.readback(win).expect("rb shrink").pixel_at(365, 92),
+        bg_px
+    );
+
+    {
+        let w = headless.window_mut(win).expect("w");
+        w.set_motion_rect(ov_wake, [120.0, 80.0, 260.0, 24.0]);
+    }
+    let _ = headless.step_window(win, 16.0).expect("re-expand");
+    assert_ne!(
+        headless
+            .readback(win)
+            .expect("rb re-expand")
+            .pixel_at(365, 92),
+        bg_px
+    );
+
+    {
+        let w = headless.window_mut(win).expect("w");
+        assert!(w.clear_motion_property(ov_wake, PropertyKind::RectW));
+        w.mark_paint_dirty(ov_wake);
+    }
+    let clear_ov_out = headless.step_window(win, 16.0).expect("clear RectW");
+    let clear_ov_dmg = clear_ov_out.damage_rect.expect("clear RectW dmg");
+    assert!(
+        clear_ov_dmg[0] <= 120.0 && clear_ov_dmg[0] + clear_ov_dmg[2] >= 380.0,
+        "clear_ov_dmg={clear_ov_dmg:?}"
+    );
+    assert_eq!(
+        headless
+            .readback(win)
+            .expect("rb clear RectW")
+            .pixel_at(365, 92),
+        bg_px
+    );
+
+    {
+        let w = headless.window_mut(win).expect("w");
+        w.set_motion_rect(ov_wake, [120.0, 80.0, 260.0, 24.0]);
+    }
+    let _ = headless.step_window(win, 16.0).expect("re-set");
+    assert_ne!(
+        headless.readback(win).expect("rb re-set").pixel_at(365, 92),
+        bg_px
+    );
+    {
+        let w = headless.window_mut(win).expect("w");
+        w.remove_node(ov_wake);
+    }
+    let rm_out = headless.step_window(win, 16.0).expect("remove_node ov");
+    let rm_dmg = rm_out.damage_rect.expect("remove ov dmg");
+    assert!(
+        rm_dmg[0] <= 120.0 && rm_dmg[0] + rm_dmg[2] >= 380.0,
+        "rm_dmg={rm_dmg:?}"
+    );
+    assert_eq!(
+        headless.readback(win).expect("rb remove").pixel_at(365, 92),
+        bg_px
+    );
+
+    {
+        let w = headless.window_mut(win).expect("w");
+        w.mark_paint_dirty(blur_only);
+    }
+    let bo_dmg = headless
+        .step_window(win, 16.0)
+        .expect("blur_only")
+        .damage_rect
+        .expect("bo dmg");
+    assert!(bo_dmg[0] <= 73.0 && bo_dmg[0] + bo_dmg[2] >= 167.0);
+
+    {
+        let w = headless.window_mut(win).expect("w");
+        w.mark_paint_dirty(blur_big_shadow);
+    }
+    let bs_dmg = headless
+        .step_window(win, 16.0)
+        .expect("blur_big_shadow")
+        .damage_rect
+        .expect("bs dmg");
+    assert!(bs_dmg[0] <= 200.0 && bs_dmg[0] + bs_dmg[2] >= 360.0);
+
+    {
+        let w = headless.window_mut(win).expect("w");
+        w.mark_paint_dirty(blur_nan);
+    }
+    let bn_dmg = headless
+        .step_window(win, 16.0)
+        .expect("blur_nan")
+        .damage_rect
+        .expect("bn dmg");
+    assert!(bn_dmg.into_iter().all(f32::is_finite));
+    assert!((bn_dmg[0] - 418.0).abs() <= 0.1);
+    assert!((bn_dmg[2] - 44.0).abs() <= 0.1);
+    let _ = n_nan;
 }

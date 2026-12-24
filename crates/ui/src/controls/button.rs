@@ -382,10 +382,12 @@ pub struct ButtonHandle {
     overrides: Option<Box<ButtonOverrides>>,
     leading_icon: Option<IconName>,
     trailing_icon: Option<IconName>,
+    inline_label: Option<SmolStr>,
     size: ControlSize,
     tone: ButtonTone,
     style: ButtonStyle,
     icon_only: bool,
+    dynamic_inline_label: bool,
     full_width: bool,
     active: bool,
     disabled: bool,
@@ -432,6 +434,40 @@ impl ButtonHandle {
 
     pub const fn loading(&self) -> bool {
         self.loading
+    }
+
+    pub const fn is_icon_only(&self) -> bool {
+        self.icon_only
+    }
+
+    fn root_layout(&self, theme: &Theme) -> LayoutStyle {
+        let mut layout = button_root_layout(
+            theme,
+            self.size,
+            self.style,
+            self.icon_only,
+            self.full_width,
+        );
+        if self.dynamic_inline_label && !self.full_width {
+            layout = layout.flex_shrink(0.0);
+        }
+        layout
+    }
+
+    fn label_fg_color(&self, theme: &Theme) -> Color {
+        match self.style {
+            ButtonStyle::Surface => resolve_visual(theme, self.tone, self.active).1,
+            ButtonStyle::TintOnly => {
+                resolve_tint_colors(
+                    theme,
+                    self.tone,
+                    self.active,
+                    self.tint_colors(),
+                    self.icon_color(),
+                )
+                .rest
+            }
+        }
     }
 
     fn icon_size(&self) -> Option<LogicalPx> {
@@ -515,6 +551,63 @@ impl ButtonHandle {
         }
     }
 
+    pub fn set_inline_label(
+        &mut self,
+        window: &mut Window,
+        label: Option<SmolStr>,
+        theme: &Theme,
+    ) -> bool {
+        if !self.dynamic_inline_label || !window.is_alive(self.root) {
+            return false;
+        }
+        let next = label.filter(|s| !s.is_empty());
+        if self.inline_label == next {
+            return false;
+        }
+        self.inline_label = next.clone();
+        let now_icon_only = next.is_none();
+        let was_icon_only = self.icon_only;
+        self.icon_only = now_icon_only;
+        if was_icon_only != now_icon_only {
+            let _ = window.set_layout_style(self.root, self.root_layout(theme));
+            if let Some(lbl) = self.label_node {
+                let _ = window.set_layout_style(
+                    lbl,
+                    if now_icon_only {
+                        ls().display_none()
+                    } else {
+                        ls().flex_shrink(0.0)
+                    },
+                );
+            }
+        }
+        if let Some(lbl) = self.label_node {
+            if let Some(txt) = next {
+                let _ = window.set_text(lbl, txt);
+            } else if let Some(mut c) = window.text_content(lbl).cloned() {
+                c.text = SmolStr::new_static("");
+                c.spans.clear();
+                c.style_override = Some(button_text_style(
+                    theme,
+                    self.size,
+                    self.tone,
+                    self.label_fg_color(theme),
+                    self.tabular,
+                ));
+                window.set_text_content_paint_only(lbl, c);
+            }
+        }
+        true
+    }
+
+    pub fn sync_theme(&self, window: &mut Window, theme: &Theme) {
+        if !window.is_alive(self.root) {
+            return;
+        }
+        let _ = window.set_layout_style(self.root, self.root_layout(theme));
+        self.sync_visuals(window, theme);
+    }
+
     pub fn set_tone(&mut self, window: &mut Window, tone: ButtonTone, theme: &Theme) -> bool {
         if self.tone == tone || !window.is_alive(self.root) {
             return false;
@@ -530,10 +623,7 @@ impl ButtonHandle {
         }
         self.style = style;
         if !self.icon_only {
-            let _ = window.set_layout_style(
-                self.root,
-                button_root_layout(theme, self.size, self.style, false, self.full_width),
-            );
+            let _ = window.set_layout_style(self.root, self.root_layout(theme));
         }
         self.sync_visuals(window, theme);
         true
@@ -685,6 +775,8 @@ widget_struct! {
         leading_icon: Option<IconName> = None,
         trailing_icon: Option<IconName> = None,
         icon_only: bool = false,
+        inline_label_slot: bool = false,
+        inline_label_text: Option<SmolStr> = None,
         icon_size: Option<LogicalPx> = None,
         icon_color: Option<Color> = None,
         tint_colors: Option<ButtonTintColors> = None,
@@ -725,6 +817,12 @@ impl Button {
         btn
     }
 
+    pub fn inline_label(mut self, label: Option<SmolStr>) -> Self {
+        self.inline_label_slot = true;
+        self.inline_label_text = label.filter(|s| !s.is_empty());
+        self
+    }
+
     pub fn square_layout(dim: LogicalPx) -> LayoutStyle {
         row_c(0.0).size(dim, dim).justify_center().flex_shrink(0.0)
     }
@@ -739,13 +837,17 @@ impl Button {
         parent: NodeId,
         on_click: Option<Box<dyn FnMut()>>,
     ) -> ButtonHandle {
-        let layout = button_root_layout(
+        let effective_icon_only = self.icon_only && self.inline_label_text.is_none();
+        let mut layout = button_root_layout(
             &ctx.theme,
             self.size,
             self.style,
-            self.icon_only,
+            effective_icon_only,
             self.full_width,
         );
+        if self.inline_label_slot && !self.full_width {
+            layout = layout.flex_shrink(0.0);
+        }
         let is_blocked = self.disabled || self.loading;
         let blocked = Rc::new(Cell::new(is_blocked));
         let icon_sz = self.resolved_icon_px();
@@ -815,7 +917,7 @@ impl Button {
             ButtonStyle::Surface => self.icon_color.unwrap_or(fg),
             ButtonStyle::TintOnly => fg,
         };
-        let spinner_color = if self.icon_only { lead_color } else { fg };
+        let spinner_color = if effective_icon_only { lead_color } else { fg };
         let leading_icon_node = self.leading_icon.map(|ic| {
             let ic_node = ctx.icon(node, ic, icon_sz.0, lead_color);
             ctx.set_pointer_transparent(ic_node);
@@ -837,7 +939,27 @@ impl Button {
             ctx.set_pointer_transparent(sp_node);
             slot
         });
-        let label_node = (!self.icon_only).then(|| {
+        let dynamic_inline_label = self.icon_only && self.inline_label_slot;
+        let label_node = if self.icon_only {
+            dynamic_inline_label.then(|| {
+                let lbl = ctx.mount_text_styled(
+                    node,
+                    self.inline_label_text.clone().unwrap_or_default(),
+                    button_text_style(&ctx.theme, self.size, self.tone, fg, self.tabular),
+                    if effective_icon_only {
+                        ls().display_none()
+                    } else {
+                        ls().flex_shrink(0.0)
+                    },
+                );
+                ctx.set_pointer_transparent(lbl);
+                ctx.set_a11y_hidden(lbl, true);
+                if let Some(ref st) = fg_state {
+                    ctx.window.set_state_style(lbl, st.clone());
+                }
+                lbl
+            })
+        } else {
             let lbl = ctx.text_plain(
                 node,
                 self.label.clone(),
@@ -847,8 +969,8 @@ impl Button {
             if let Some(ref st) = fg_state {
                 ctx.window.set_state_style(lbl, st.clone());
             }
-            lbl
-        });
+            Some(lbl)
+        };
         let trailing_icon_node = self.trailing_icon.map(|ic| {
             let ic_node = ctx.icon(node, ic, icon_sz.0, fg);
             ctx.set_pointer_transparent(ic_node);
@@ -874,10 +996,16 @@ impl Button {
             ),
             leading_icon: self.leading_icon,
             trailing_icon: self.trailing_icon,
+            inline_label: if dynamic_inline_label {
+                self.inline_label_text.clone()
+            } else {
+                None
+            },
             size: self.size,
             tone: self.tone,
             style: self.style,
-            icon_only: self.icon_only,
+            icon_only: effective_icon_only,
+            dynamic_inline_label,
             full_width: self.full_width,
             active: self.active,
             disabled: self.disabled,

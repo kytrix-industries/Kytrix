@@ -1619,5 +1619,114 @@ fn main() {
         });
     }
 
+    {
+        let wake_win = headless
+            .create_window(
+                "perf-rect-override-wake",
+                LogicalSize::new(px(1280.0), px(720.0)),
+                ScaleFactor::ONE,
+            )
+            .expect("wake win");
+        let ov_node = {
+            let w = headless.window_mut(wake_win).expect("w");
+            let mut ctx = UiContext::new(w, Theme::dark());
+            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            for _r in 0..80 {
+                let row = ctx.mount_box(
+                    root,
+                    LayoutStyle::default()
+                        .row()
+                        .width(px(1200.0))
+                        .height(px(18.0))
+                        .clip(Clip::Bounds),
+                    VisualStyle::default().with_background(Color::hex(0x141923)),
+                );
+                for _ in 0..10 {
+                    let _ = ctx.mount_box(
+                        row,
+                        LayoutStyle::default().width(px(110.0)).height(px(16.0)),
+                        VisualStyle::default().with_background(Color::hex(0x1C2331)),
+                    );
+                }
+            }
+            let ov = ctx.mount_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(0.0), px(0.0))
+                    .size(px(1.0), px(1.0)),
+                VisualStyle::default().with_background(Color::hex(0x38BDF8)),
+            );
+            ctx.window.set_motion_scalar(ov, PropertyKind::Opacity, 0.0);
+            ctx.window.set_motion_rect(ov, [120.0, 80.0, 260.0, 24.0]);
+            ov
+        };
+        let _ = headless.step_window(wake_win, 16.0).expect("wake init");
+        let (warm_cnt, sample_cnt) = if cfg!(debug_assertions) {
+            (1usize, 3usize)
+        } else {
+            (3usize, 25usize)
+        };
+        suite.measure_probe_us("ui_rect_override_wake_damage_frame_us", 500.0, || {
+            for _ in 0..warm_cnt {
+                {
+                    let w = headless.window_mut(wake_win).expect("w");
+                    w.set_motion_scalar(ov_node, PropertyKind::Opacity, 1.0);
+                    w.set_motion_rect(ov_node, [120.0, 80.0, 260.0, 24.0]);
+                }
+                let o = headless.step_window(wake_win, 16.0).expect("wake warm");
+                assert!(o.did_paint && !o.did_layout);
+                {
+                    let w = headless.window_mut(wake_win).expect("w");
+                    w.set_motion_scalar(ov_node, PropertyKind::Opacity, 0.0);
+                    w.mark_paint_dirty(ov_node);
+                }
+                let cull = headless.step_window(wake_win, 16.0).expect("cull warm");
+                assert!(cull.did_paint && !cull.did_layout);
+                assert_eq!(
+                    headless
+                        .window(wake_win)
+                        .expect("w")
+                        .gpu_motion_slot(ov_node),
+                    ui::animation::GpuMotionSlot::IDENTITY
+                );
+            }
+            let mut samples = Vec::with_capacity(sample_cnt);
+            for _ in 0..sample_cnt {
+                let t0 = Instant::now();
+                {
+                    let w = headless.window_mut(wake_win).expect("w");
+                    w.set_motion_scalar(ov_node, PropertyKind::Opacity, 1.0);
+                    w.set_motion_rect(ov_node, [120.0, 80.0, 260.0, 24.0]);
+                }
+                let o = headless.step_window(wake_win, 16.0).expect("wake bench");
+                samples.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+                assert!(o.did_paint && !o.did_layout);
+                let dmg = o.damage_rect.expect("wake damage");
+                assert!(dmg[0] <= 120.0 && dmg[0] + dmg[2] >= 380.0);
+                black_box(o.render_stats.draw_calls);
+                {
+                    let w = headless.window_mut(wake_win).expect("w");
+                    w.set_motion_scalar(ov_node, PropertyKind::Opacity, 0.0);
+                    w.mark_paint_dirty(ov_node);
+                }
+                let cull = headless.step_window(wake_win, 16.0).expect("cull bench");
+                assert!(cull.did_paint && !cull.did_layout);
+                assert_eq!(
+                    headless
+                        .window(wake_win)
+                        .expect("w")
+                        .gpu_motion_slot(ov_node),
+                    ui::animation::GpuMotionSlot::IDENTITY
+                );
+            }
+            samples.sort_by(f64::total_cmp);
+            samples[samples.len() / 2]
+        });
+        headless
+            .trim_idle_resources(wake_win)
+            .expect("trim wake win");
+    }
+
     suite.finish();
 }

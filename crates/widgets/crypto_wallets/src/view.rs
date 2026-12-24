@@ -37,12 +37,9 @@ use ui::{
         LogicalEdges, LogicalPoint, LogicalRect, clamp_f32, px, scale_logical_length,
         snap_hairline_px,
     },
-    style::{
-        Cursor, GradientKind, GradientStyle, LayoutStyle, NodeStateStyle, StateStyleTarget,
-        VisualStyle,
-    },
+    style::{Cursor, GradientKind, GradientStyle, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextContent, TextOverflow, TextSpan, TextStyle, TextWrap},
-    theme::{ControlSize, IconSize, TextRole, Theme, blend_over},
+    theme::{ControlSize, TextRole, Theme, blend_over},
     tree::{FocusPolicy, NodeId},
 };
 use widget::services::LanguageState;
@@ -313,9 +310,7 @@ pub struct CryptoWalletsView {
     chain_select_slot: NodeId,
     chain_select: SelectHandle,
     search_input: SearchInputHandle,
-    filter_btn: NodeId,
-    filter_icon: NodeId,
-    filter_count_label: NodeId,
+    filter_btn: ButtonHandle,
     partial_banner_wrap: NodeId,
     partial_banner: Option<ui::controls::feedback::AlertBannerHandle>,
     pool: StreamPool,
@@ -439,13 +434,21 @@ impl CryptoWalletsView {
             );
 
         let init_filter_count = config.active_filter_count();
-        let (filter_btn, filter_icon, filter_count_label) = mount_filter_button(
-            ui,
-            toolbar_root,
-            lang,
-            init_filter_count,
-            Rc::clone(&actions),
-        );
+        let filter_tip = filter_button_a11y_text(lang, init_filter_count);
+        let filter_count_label =
+            (init_filter_count > 0).then(|| format_smolstr!("{init_filter_count}"));
+        let q_filter = Rc::clone(&actions);
+        let filter_btn = Button::icon(IconName::Filter, filter_tip.clone())
+            .inline_label(filter_count_label)
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Xs)
+            .tabular(true)
+            .active(init_filter_count > 0)
+            .tooltip(filter_tip)
+            .mount_with(ui, toolbar_root, move || {
+                q_filter.borrow_mut().push(ViewAction::ToggleFilterPopover);
+            });
+        ui.set_a11y_expanded(filter_btn.root(), Some(false));
 
         let partial_banner_wrap = ui.mount_box(
             body_root,
@@ -604,8 +607,6 @@ impl CryptoWalletsView {
             chain_select,
             search_input,
             filter_btn,
-            filter_icon,
-            filter_count_label,
             partial_banner_wrap,
             partial_banner: None,
             pool,
@@ -694,11 +695,11 @@ impl CryptoWalletsView {
     }
 
     pub fn filter_btn_node(&self) -> NodeId {
-        self.filter_btn
+        self.filter_btn.root()
     }
 
     pub const fn filter_count_node(&self) -> NodeId {
-        self.filter_count_label
+        self.filter_btn.label_node().expect("filter count label")
     }
 
     pub const fn stream_slot_node(&self) -> NodeId {
@@ -908,40 +909,17 @@ impl CryptoWalletsView {
         }
 
         let count = config.active_filter_count();
+        if force {
+            self.filter_btn.sync_theme(window, theme);
+        }
         if force || self.last_filter_count != count {
-            let was_active = self.last_filter_count > 0;
-            let is_active = count > 0;
             self.last_filter_count = count;
-            if force || was_active != is_active {
-                apply_filter_button_style(window, theme, self.filter_btn, is_active);
-                let fg = if is_active {
-                    theme.palette.accent
-                } else {
-                    theme.palette.text_secondary
-                };
-                Icon::new(IconName::Filter)
-                    .size(IconSize::Xs.px())
-                    .color(fg)
-                    .update_node(window, self.filter_icon, fg);
-                let lay = if is_active {
-                    LayoutStyle::default().flex_shrink(0.0)
-                } else {
-                    LayoutStyle::default().display_none()
-                };
-                let _ = window.set_layout_style(self.filter_count_label, lay);
-            }
-            let count_txt = if is_active {
-                format_smolstr!("{count}")
-            } else {
-                SmolStr::new_static("")
-            };
-            window.set_text_content_paint_only(
-                self.filter_count_label,
-                TextContent::styled(count_txt, filter_count_text_style(theme)),
-            );
+            let count_label = (count > 0).then(|| format_smolstr!("{count}"));
+            let _ = self.filter_btn.set_inline_label(window, count_label, theme);
+            let _ = self.filter_btn.set_active(window, count > 0, theme);
             let tip = filter_button_a11y_text(lang, count);
-            window.set_a11y(self.filter_btn, accesskit::Role::Button, tip.clone(), None);
-            window.set_tooltip(self.filter_btn, Some(tip));
+            window.set_a11y_label(self.filter_btn.root(), tip.clone());
+            window.set_tooltip(self.filter_btn.root(), Some(tip));
         }
     }
 
@@ -1946,7 +1924,7 @@ impl CryptoWalletsView {
             .a11y_label(title_text.clone())
             .open_anchored(
                 ui,
-                self.filter_btn,
+                self.filter_btn.root(),
                 move |c, root| {
                     let theme = c.theme.clone();
                     let p = theme.palette;
@@ -2250,7 +2228,8 @@ impl CryptoWalletsView {
             );
 
         if let Some(dom) = captured.borrow_mut().take() {
-            ui.window.set_a11y_expanded(self.filter_btn, Some(true));
+            ui.window
+                .set_a11y_expanded(self.filter_btn.root(), Some(true));
             self.active_popup = Some(ActivePopup::FilterPopover {
                 handle,
                 dom: Box::new(dom),
@@ -2636,7 +2615,7 @@ impl CryptoWalletsView {
         if let Some(pop) = self.active_popup.take() {
             match pop {
                 ActivePopup::FilterPopover { handle, mut dom } => {
-                    window.set_a11y_expanded(self.filter_btn, Some(false));
+                    window.set_a11y_expanded(self.filter_btn.root(), Some(false));
                     let _ = dom.wallet_select.close(window);
                     let _ = dom.token_select.close(window);
                     let _ = dom.asset_select.close(window);
@@ -2657,7 +2636,7 @@ impl CryptoWalletsView {
         if let Some(pop) = self.active_popup.take() {
             match pop {
                 ActivePopup::FilterPopover { handle, .. } => {
-                    window.set_a11y_expanded(self.filter_btn, Some(false));
+                    window.set_a11y_expanded(self.filter_btn.root(), Some(false));
                     let _ = window.close_overlay_immediately(handle.id());
                 }
                 ActivePopup::ContextMenu { handle } => {
@@ -2673,7 +2652,7 @@ impl CryptoWalletsView {
             Some(ActivePopup::FilterPopover { handle, .. }) if handle.id() == pid
         );
         if is_filter {
-            window.set_a11y_expanded(self.filter_btn, Some(false));
+            window.set_a11y_expanded(self.filter_btn.root(), Some(false));
             self.active_popup = None;
         }
     }
@@ -3175,71 +3154,6 @@ fn mount_window_select(
                     .push(ViewAction::SelectSummaryWindow(w));
             }
         })
-}
-
-fn mount_filter_button(
-    ui: &mut UiContext<'_>,
-    parent: NodeId,
-    lang: &LanguageState,
-    count: usize,
-    actions: Rc<RefCell<Vec<ViewAction>>>,
-) -> (NodeId, NodeId, NodeId) {
-    let theme = ui.theme.clone();
-    let p = theme.palette;
-    let active = count > 0;
-    let tip = filter_button_a11y_text(lang, count);
-
-    let btn = ui.mount_box(
-        parent,
-        LayoutStyle::default()
-            .row()
-            .height(ControlSize::Xs.height())
-            .flex_shrink(0.0)
-            .padding(LogicalEdges::xy(theme.spacing.sm, px(0.0)))
-            .align_center()
-            .justify_center()
-            .gap(theme.spacing.xs, px(0.0))
-            .overflow_hidden(),
-        VisualStyle::default().with_radius(theme.radius.base),
-    );
-    apply_filter_button_style(ui.window, &theme, btn, active);
-    ui.set_a11y(btn, accesskit::Role::Button, tip.clone(), None);
-    ui.set_a11y_expanded(btn, Some(false));
-    ui.set_tooltip(btn, tip);
-    ui.set_focusable(btn, FocusPolicy::TabStop);
-    ui.set_cursor(btn, Cursor::Pointer);
-    wire_click_handler(ui, btn, false, move || {
-        actions.borrow_mut().push(ViewAction::ToggleFilterPopover);
-    });
-
-    let icon_fg = if active { p.accent } else { p.text_secondary };
-    let icon = Icon::new(IconName::Filter)
-        .size(IconSize::Xs.px())
-        .color(icon_fg)
-        .mount(ui, btn);
-    ui.window.set_pointer_transparent(icon, true);
-    ui.set_a11y_hidden(icon, true);
-
-    let count_text = if active {
-        format_smolstr!("{count}")
-    } else {
-        SmolStr::new_static("")
-    };
-    let count_layout = if active {
-        LayoutStyle::default().flex_shrink(0.0)
-    } else {
-        LayoutStyle::default().display_none()
-    };
-    let count_label = ui.mount_text_styled(
-        btn,
-        count_text,
-        filter_count_text_style(&theme),
-        count_layout,
-    );
-    ui.window.set_pointer_transparent(count_label, true);
-    ui.set_a11y_hidden(count_label, true);
-
-    (btn, icon, count_label)
 }
 
 fn mount_stream_pool(
@@ -4083,36 +3997,6 @@ fn direction_badge_colors(theme: &Theme, dir: TransferDirection) -> (Color, Colo
     }
 }
 
-fn apply_filter_button_style(window: &mut Window, theme: &Theme, btn: NodeId, active: bool) {
-    let p = theme.palette;
-    let m = theme.motion;
-    let (bg, hover_bg, press_bg) = if active {
-        (p.accent_soft, p.accent_soft_hover, p.accent_soft_press)
-    } else {
-        (p.control, p.control_hover, p.control_press)
-    };
-    let vis = VisualStyle::default()
-        .with_background(bg)
-        .with_radius(theme.radius.base);
-    let _ = window.set_visual_style(btn, vis);
-    let st = NodeStateStyle::default()
-        .with_rest(StateStyleTarget {
-            fill: Some(bg),
-            ..Default::default()
-        })
-        .with_hover(StateStyleTarget {
-            fill: Some(hover_bg),
-            ..Default::default()
-        })
-        .with_pressed(StateStyleTarget {
-            fill: Some(press_bg),
-            ..Default::default()
-        })
-        .with_focus_ring(theme.focus_ring())
-        .with_durations(m.hover_duration_s, m.press_duration_s);
-    window.set_state_style(btn, st);
-}
-
 fn filter_button_a11y_text(lang: &LanguageState, count: usize) -> SmolStr {
     if count > 0 {
         t!(
@@ -4123,15 +4007,6 @@ fn filter_button_a11y_text(lang: &LanguageState, count: usize) -> SmolStr {
     } else {
         lang.text("widget.crypto_wallets.filter_button")
     }
-}
-
-fn filter_count_text_style(theme: &Theme) -> TextStyle {
-    let mut ts = theme
-        .text_style(TextRole::CompactLabel, theme.palette.accent)
-        .tabular();
-    ts.wrap = TextWrap::NoWrap;
-    ts.max_lines = Some(1);
-    ts
 }
 
 fn badge_text_style(theme: &Theme, color: Color) -> TextStyle {

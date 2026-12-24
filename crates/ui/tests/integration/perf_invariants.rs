@@ -1441,3 +1441,59 @@ fn chrome_well_hover_stays_motion_only_and_subtractive() {
         Some(theme.palette.chrome_well_hover)
     );
 }
+
+#[test]
+fn rect_override_first_wake_full_damage_zero_layout() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "inv-rect-ov-wake",
+            LogicalSize::new(px(640.0), px(320.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let ov_node = {
+        let w = headless.window_mut(win).expect("w");
+        let mut ctx = UiContext::new(w, Theme::dark());
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let n = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(0.0), px(0.0))
+                .size(px(1.0), px(1.0)),
+            VisualStyle::default().with_background(Color::hex(0x38BDF8)),
+        );
+        ctx.window
+            .set_motion_scalar(n, ui::animation::PropertyKind::Opacity, 0.0);
+        ctx.window.set_motion_rect(n, [120.0, 80.0, 260.0, 24.0]);
+        n
+    };
+    let _ = headless.step_window(win, 16.0).expect("init");
+    assert_eq!(
+        headless.window(win).expect("w").gpu_motion_slot(ov_node),
+        ui::animation::GpuMotionSlot::IDENTITY
+    );
+
+    {
+        let w = headless.window_mut(win).expect("w");
+        w.set_motion_scalar(ov_node, ui::animation::PropertyKind::Opacity, 1.0);
+        w.set_motion_rect(ov_node, [120.0, 80.0, 260.0, 24.0]);
+    }
+    let o1 = headless.step_window(win, 16.0).expect("wake");
+    assert!(!o1.did_layout);
+    assert!(o1.did_paint);
+    let dmg = o1.damage_rect.expect("wake damage");
+    assert!(dmg[0] <= 120.0 && dmg[0] + dmg[2] >= 380.0);
+
+    let rebuilds_before = headless.batch_rebuilds(win);
+    {
+        let w = headless.window_mut(win).expect("w");
+        w.set_motion_rect(ov_node, [120.0, 108.0, 260.0, 24.0]);
+    }
+    let o2 = headless.step_window(win, 16.0).expect("motion move");
+    assert!(o2.motion_only_update);
+    assert!(!o2.did_layout);
+    assert!(!o2.did_paint);
+    assert_eq!(headless.batch_rebuilds(win) - rebuilds_before, 0);
+}
