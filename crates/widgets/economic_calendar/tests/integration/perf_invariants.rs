@@ -1,20 +1,53 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use audio::hub::AudioHub;
-use kytrix_model::domains::{CalendarCategory, CalendarImportance, EconomicCalendarSnapshot};
+use data_core::{download::BoxFuture, stream::DataStream};
+use i18n::locale::Locale;
+use kytrix_model::{
+    domains::{
+        CalendarCategory, CalendarDate, CalendarImportance, CryptoEtfSnapshot,
+        EconomicCalendarDetail, EconomicCalendarRange, EconomicCalendarSnapshot,
+        FearAndGreedSnapshot, MarketIndexEvent, MarketIndicesCatalog, NewsEvent, WalletChain,
+        WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch, XSelection, XUserProfile,
+    },
+    error::{KytrixError, MutationOutcome},
+    memory::InMemoryKytrixHub,
+    ports::KytrixDataSource,
+    session::SessionEntitlements,
+};
+use smol_str::SmolStr;
+use tokio::sync::watch;
 use ui::{
     event::{InputKind, KeyCode, Modifiers},
-    math::{LogicalPoint, px},
+    headless::HeadlessBackend,
+    math::{LogicalPoint, LogicalSize, px},
+    theme::MarketColorScheme,
+    tree::NodeId,
 };
-use widget::headless::{
-    assertions::{assert_has_a11y_role, assert_no_visible_text_overlap},
-    harness::WidgetHarness,
+use widget::{
+    contract::Widget,
+    headless::{
+        assertions::{assert_has_a11y_role, assert_no_visible_text_overlap},
+        harness::WidgetHarness,
+    },
+    persistence::{
+        PaneContentSpec, PaneId, PaneSpec, SplitOrientation, SplitRatio, VersionedWidgetConfig,
+        WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceId, WorkspaceLayout,
+        WorkspacesDocument,
+    },
+    registry::WidgetRegistry,
 };
 use widget_economic_calendar::{
-    clock::{ManualCalendarClock, add_days_clamped},
-    config::EconomicCalendarConfig,
+    clock::{CalendarClock, ManualCalendarClock, add_days_clamped},
+    config::{
+        AlertScope, CategoryMask, EconomicCalendarConfig, ImportanceMask, PreReleaseLeadTime,
+    },
     sound::CUE_CALENDAR_LIVE_RELEASE,
-    view::{HeaderLayoutTier, ListWidthTier},
+    view::{ListWidthTier, ToolbarLayoutTier},
     widget::EconomicCalendarWidget,
 };
 
@@ -104,6 +137,52 @@ fn find_slot_for_event(h: &WidgetHarness, event_id: &str) -> Option<usize> {
     (0..w.view().row_slot_count()).find(|&idx| w.view().row_slot_event_id(idx) == Some(event_id))
 }
 
+fn is_descendant(window: &ui::app::Window, mut node: NodeId, ancestor: NodeId) -> bool {
+    loop {
+        if node == ancestor {
+            return true;
+        }
+        let Some(parent) = window.parent(node) else {
+            return false;
+        };
+        node = parent;
+    }
+}
+
+fn open_listbox_popup(h: &WidgetHarness) -> NodeId {
+    let portal = h.window().portal_root();
+    h.dom_nodes()
+        .into_iter()
+        .rev()
+        .find(|n| {
+            n.visible && n.parent == Some(portal) && n.a11y_role == Some(accesskit::Role::ListBox)
+        })
+        .expect("open listbox popup")
+        .id
+}
+
+fn click_exact_text_in_subtree(h: &mut WidgetHarness, root: NodeId, exact: &str) {
+    let node = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible && is_descendant(h.window(), n.id, root) && n.text.as_deref() == Some(exact)
+        })
+        .unwrap_or_else(|| panic!("no text node == {exact:?} inside {root:?}"))
+        .id;
+    let r = h.rect_of(node);
+    h.click(
+        r.origin.x.value() + r.size.width.value() * 0.5,
+        r.origin.y.value() + r.size.height.value() * 0.5,
+    );
+    h.pump_until_idle(80);
+}
+
+fn click_listbox_option(h: &mut WidgetHarness, exact: &str) {
+    let lb = open_listbox_popup(h);
+    click_exact_text_in_subtree(h, lb, exact);
+}
+
 #[test]
 fn cal_idle_frame_zero_layout_zero_paint() {
     let (mut h, _, _, _) = build_4k_harness((1000.0, 700.0));
@@ -156,7 +235,7 @@ fn cal_1hz_countdown_zero_node_churn() {
     }
     let counters = EconomicCalendarWidget::render_counters();
     assert_eq!(max_delta, 0);
-    assert_eq!(counters.header_rebuilds, 0);
+    assert_eq!(counters.toolbar_rebuilds, 0);
     assert_eq!(counters.slot_pool_rebuilds, 0);
 }
 
@@ -540,11 +619,17 @@ fn cal_hover_card_row_sweep_zero_churn() {
 }
 
 #[test]
-fn cal_filter_toggle_zero_header_rebuild() {
+fn cal_filter_toggle_zero_toolbar_rebuild() {
     let (mut h, _, _, _) = build_4k_harness((1000.0, 700.0));
-    EconomicCalendarWidget::reset_render_counters();
     let header_slot_id = widget_ref(&h).view().header_slot_node();
+    let toolbar_root_id = widget_ref(&h).view().toolbar_root_node();
     let search_text_node = widget_ref(&h).view().search_input().text_node();
+    let filter_btn = widget_ref(&h).view().filter_btn_node();
+    assert!(h.window().children(header_slot_id).is_empty());
+    let init_r = h.rect_of(filter_btn);
+    assert!((init_r.size.width.value() - 24.0).abs() <= 0.5);
+    assert!((init_r.size.height.value() - 24.0).abs() <= 0.5);
+
     h.click_node(search_text_node);
     h.pump_frames(4, 16.6);
     assert_eq!(h.window().focused_node(), Some(search_text_node));
@@ -552,28 +637,42 @@ fn cal_filter_toggle_zero_header_rebuild() {
     h.type_text("cpi");
     h.pump_frames(6, 16.6);
     assert_eq!(h.window().focused_node(), Some(search_text_node));
-    assert_eq!(widget_ref(&h).view().header_slot_node(), header_slot_id);
 
-    let filter_btn = widget_ref(&h).view().filter_btn_node();
+    EconomicCalendarWidget::reset_render_counters();
+    let base_nodes = h.dom_nodes().len();
+
     h.click_node(filter_btn);
     h.pump_until_idle(40);
-    let switches = widget_ref(&h)
+    let upcoming_sw = widget_ref(&h)
         .view()
-        .filter_importance_switches()
-        .expect("switches");
-    h.click_node(switches[1].1);
+        .filter_upcoming_switch()
+        .expect("upcoming switch");
+    let pinned_sw = widget_ref(&h)
+        .view()
+        .filter_pinned_switch()
+        .expect("pinned switch");
+    h.click_node(upcoming_sw);
     h.pump_frames(4, 16.6);
-    h.click_node(switches[2].1);
+    assert!(h.rect_of(filter_btn).size.width.value() > 28.0);
+    h.click_node(pinned_sw);
     h.pump_frames(4, 16.6);
-    h.click_node(switches[2].1);
+    h.click_node(pinned_sw);
     h.pump_frames(4, 16.6);
-    h.click_node(switches[1].1);
+    h.click_node(upcoming_sw);
     h.pump_frames(4, 16.6);
     h.key_tap(KeyCode::Escape, Modifiers::empty());
-    h.pump_until_idle(20);
+    h.pump_until_idle(40);
 
-    assert_eq!(EconomicCalendarWidget::render_counters().header_rebuilds, 0);
-    assert_eq!(widget_ref(&h).view().header_slot_node(), header_slot_id);
+    let restored_r = h.rect_of(filter_btn);
+    assert!((restored_r.size.width.value() - 24.0).abs() <= 0.5);
+    assert!((restored_r.size.height.value() - 24.0).abs() <= 0.5);
+    assert_eq!(
+        EconomicCalendarWidget::render_counters().toolbar_rebuilds,
+        0
+    );
+    assert_eq!(widget_ref(&h).view().toolbar_root_node(), toolbar_root_id);
+    assert!(h.window().children(header_slot_id).is_empty());
+    assert_eq!(h.dom_nodes().len(), base_nodes);
 }
 
 #[test]
@@ -1219,7 +1318,7 @@ fn cal_standard_ui_gates() {
 
 #[test]
 fn cal_subrow_scroll_and_sticky_pushup_motion_only() {
-    let (mut h, _, _, _) = build_4k_harness((1000.0, 700.0));
+    let (mut h, _, _, _) = build_4k_harness((1000.0, 708.0));
     let cur_y = widget_ref(&h).scroll_y();
     let next_header_y = widget_ref(&h)
         .engine()
@@ -1462,39 +1561,84 @@ fn cal_hover_card_wrap_sweep_zero_node_churn_and_zero_overlap() {
 }
 
 #[test]
-fn cal_header_staged_collapse_zero_node_churn_and_zero_overlap() {
-    let (mut h, _, _, _) = build_4k_harness((1080.0, 700.0));
+fn cal_toolbar_two_tier_collapse_zero_node_churn_and_zero_overlap() {
+    let (mut h, hub, _, _) = build_4k_harness((1080.0, 700.0));
+    let today = default_today();
+    let now = default_now_ms(today);
+    let custom_from = add_days_clamped(today, -30);
+    let custom_to = add_days_clamped(today, -24);
+    seed_range(
+        &hub,
+        custom_from,
+        custom_to,
+        vec![EventBuilder::new("ev_hist_col", custom_from, Some(13 * 3_600), "April CPI").build()],
+        now,
+    );
+
+    let date_btn = widget_ref(&h).view().date_btn_node();
+    h.click_node(date_btn);
+    h.pump_until_idle(40);
+    let pop = widget_ref(&h).active_popup_root().expect("date pop");
+    let inputs: Vec<_> = h
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| h.window().editor_text(n.id).is_some() && n.visible)
+        .filter(|n| {
+            let mut cur = Some(n.id);
+            while let Some(c) = cur {
+                if c == pop {
+                    return true;
+                }
+                cur = h.window().parent(c);
+            }
+            false
+        })
+        .map(|n| n.id)
+        .collect();
+    {
+        let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        win.set_editor_text_undoable(inputs[0], "2026-04-13", true);
+        win.set_editor_text_undoable(inputs[1], "2026-04-19", true);
+    }
+    h.pump_until_idle(20);
+    h.click_text("Apply");
+    h.pump_until(Duration::from_secs(3), |harness| {
+        !widget_ref(harness).engine().active_is_live
+    });
+    h.pump_until_idle(40);
+
     EconomicCalendarWidget::reset_render_counters();
     let base_nodes = h.dom_nodes().len();
     let header_slot_id = widget_ref(&h).view().header_slot_node();
 
-    let mut seen = [false; 4];
+    let mut seen = [false; 2];
     for &(w, expected_tier) in &[
-        (1080.0, HeaderLayoutTier::FullDateAndSearch),
-        (320.0, HeaderLayoutTier::IconDateAndSearch),
-        (240.0, HeaderLayoutTier::IconDateOnly),
-        (170.0, HeaderLayoutTier::RightClusterOnly),
-        (240.0, HeaderLayoutTier::IconDateOnly),
-        (320.0, HeaderLayoutTier::IconDateAndSearch),
-        (1080.0, HeaderLayoutTier::FullDateAndSearch),
+        (1080.0, ToolbarLayoutTier::FullDate),
+        (360.0, ToolbarLayoutTier::FullDate),
+        (320.0, ToolbarLayoutTier::IconDate),
+        (240.0, ToolbarLayoutTier::IconDate),
+        (320.0, ToolbarLayoutTier::IconDate),
+        (360.0, ToolbarLayoutTier::FullDate),
+        (1080.0, ToolbarLayoutTier::FullDate),
     ] {
         h.resize(w, 700.0);
         h.pump_until_idle(40);
-        let tier = widget_ref(&h).view().header_tier();
+        let tier = widget_ref(&h).view().toolbar_tier();
         assert_eq!(tier, expected_tier, "width={w}");
         match tier {
-            HeaderLayoutTier::FullDateAndSearch => seen[0] = true,
-            HeaderLayoutTier::IconDateAndSearch => seen[1] = true,
-            HeaderLayoutTier::IconDateOnly => seen[2] = true,
-            HeaderLayoutTier::RightClusterOnly => seen[3] = true,
+            ToolbarLayoutTier::FullDate => seen[0] = true,
+            ToolbarLayoutTier::IconDate => seen[1] = true,
         }
         assert_no_visible_text_overlap(h.window());
-        assert_eq!(widget_ref(&h).view().header_slot_node(), header_slot_id);
+        assert!(h.window().children(header_slot_id).is_empty());
         assert!(h.dom_nodes().len() <= base_nodes + 64);
     }
-    assert_eq!(seen, [true, true, true, true]);
+    assert_eq!(seen, [true, true]);
     assert_eq!(h.dom_nodes().len(), base_nodes);
-    assert_eq!(EconomicCalendarWidget::render_counters().header_rebuilds, 0);
+    assert_eq!(
+        EconomicCalendarWidget::render_counters().toolbar_rebuilds,
+        0
+    );
 }
 
 #[test]
@@ -1924,4 +2068,689 @@ fn econ_cal_row_hover_same_row_cursor_follow_motion_only_zero_churn() {
         EconomicCalendarWidget::render_counters().hover_card_rebuilds,
         0
     );
+}
+
+#[test]
+fn cal_toolbar_date_change_while_collapsed_zero_layout_and_zero_churn() {
+    let (mut h, hub, clock, _) = build_4k_harness((1080.0, 700.0));
+    let today = default_today();
+    let now = default_now_ms(today);
+    let custom_from = add_days_clamped(today, -30);
+    let custom_to = add_days_clamped(today, -24);
+    seed_range(
+        &hub,
+        custom_from,
+        custom_to,
+        vec![EventBuilder::new("ev_hist_d", custom_from, Some(13 * 3_600), "April CPI").build()],
+        now,
+    );
+
+    let date_btn = widget_ref(&h).view().date_btn_node();
+    h.click_node(date_btn);
+    h.pump_until_idle(40);
+    let pop = widget_ref(&h).active_popup_root().expect("date pop");
+    let inputs: Vec<_> = h
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| h.window().editor_text(n.id).is_some() && n.visible)
+        .filter(|n| {
+            let mut cur = Some(n.id);
+            while let Some(c) = cur {
+                if c == pop {
+                    return true;
+                }
+                cur = h.window().parent(c);
+            }
+            false
+        })
+        .map(|n| n.id)
+        .collect();
+    {
+        let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        win.set_editor_text_undoable(inputs[0], "2026-04-13", true);
+        win.set_editor_text_undoable(inputs[1], "2026-04-19", true);
+    }
+    h.pump_until_idle(20);
+    h.click_text("Apply");
+    h.pump_until(Duration::from_secs(3), |harness| {
+        !widget_ref(harness).engine().active_is_live
+    });
+    h.pump_until_idle(40);
+
+    h.resize(320.0, 700.0);
+    h.pump_until_idle(40);
+    assert_eq!(
+        widget_ref(&h).view().toolbar_tier(),
+        ToolbarLayoutTier::IconDate
+    );
+
+    EconomicCalendarWidget::reset_render_counters();
+    let base_nodes = h.dom_nodes().len();
+
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(40);
+    let dr = h.rect_of(date_btn);
+    assert!((dr.size.width.value() - 24.0).abs() <= 0.5);
+    assert!((dr.size.height.value() - 24.0).abs() <= 0.5);
+    assert_eq!(
+        h.window().tooltip(date_btn),
+        Some("2026-04-13 至 2026-04-19")
+    );
+    assert_eq!(h.dom_nodes().len(), base_nodes);
+    assert_eq!(
+        EconomicCalendarWidget::render_counters().toolbar_rebuilds,
+        0
+    );
+
+    for tick in 0..10 {
+        clock.advance_ms(1_000);
+        let out = h.pump_frame(16.6);
+        assert!(
+            !out.did_layout,
+            "steady tick {tick} after collapsed locale switch triggered layout"
+        );
+    }
+    assert_eq!(h.dom_nodes().len(), base_nodes);
+    assert_eq!(
+        EconomicCalendarWidget::render_counters().toolbar_rebuilds,
+        0
+    );
+}
+
+#[test]
+fn cal_toolbar_search_typing_zero_toolbar_rebuild_and_zero_node_churn() {
+    let (mut h, _, _, _) = build_4k_harness((1080.0, 700.0));
+    let search_root = widget_ref(&h).view().search_input().root();
+    let search_txt = widget_ref(&h).view().search_input().text_node();
+    h.click_node(search_txt);
+    h.pump_until_idle(20);
+    assert_eq!(h.window().focused_node(), Some(search_txt));
+
+    EconomicCalendarWidget::reset_render_counters();
+    let base_nodes = h.dom_nodes().len();
+    let base_rect = h.rect_of(search_root);
+
+    for ch in ['c', 'p', 'i'] {
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        h.type_text(s);
+        h.pump_frame(16.6);
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+        let r = h.rect_of(search_root);
+        assert!((r.origin.x.value() - base_rect.origin.x.value()).abs() <= 0.5);
+        assert!((r.size.width.value() - base_rect.size.width.value()).abs() <= 0.5);
+    }
+    for _ in 0..3 {
+        h.key_tap(KeyCode::Backspace, Modifiers::empty());
+        h.pump_frame(16.6);
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+        let r = h.rect_of(search_root);
+        assert!((r.origin.x.value() - base_rect.origin.x.value()).abs() <= 0.5);
+        assert!((r.size.width.value() - base_rect.size.width.value()).abs() <= 0.5);
+    }
+    assert_eq!(
+        EconomicCalendarWidget::render_counters().toolbar_rebuilds,
+        0
+    );
+
+    h.pump_until_idle(40);
+    for frame_idx in 0..10 {
+        let out = h.pump_frame(16.6);
+        assert!(
+            out.idle && !out.did_layout && !out.did_paint,
+            "post-search idle frame {frame_idx}: idle={} did_layout={} did_paint={}",
+            out.idle,
+            out.did_layout,
+            out.did_paint
+        );
+    }
+}
+
+#[test]
+fn cal_toolbar_cross_splitter_pixel_alignment_zero_idle_redraw() {
+    struct SplitCalendarSource {
+        hub: Arc<InMemoryKytrixHub>,
+        snapshots: Mutex<VecDeque<EconomicCalendarSnapshot>>,
+    }
+
+    impl KytrixDataSource for SplitCalendarSource {
+        fn account_portal_url(&self) -> &str {
+            self.hub.account_portal_url()
+        }
+        fn subscribe_entitlements(&self) -> watch::Receiver<Option<SessionEntitlements>> {
+            self.hub.subscribe_entitlements()
+        }
+        fn subscribe_crypto_etf(
+            &self,
+        ) -> BoxFuture<'_, Result<DataStream<CryptoEtfSnapshot>, KytrixError>> {
+            self.hub.subscribe_crypto_etf()
+        }
+        fn subscribe_market_indices_catalog(
+            &self,
+        ) -> BoxFuture<'_, Result<DataStream<MarketIndicesCatalog>, KytrixError>> {
+            self.hub.subscribe_market_indices_catalog()
+        }
+        fn subscribe_economic_calendar(
+            &self,
+        ) -> BoxFuture<'_, Result<DataStream<EconomicCalendarSnapshot>, KytrixError>> {
+            let next = self.snapshots.lock().expect("lock").pop_front();
+            if let Some(snap) = next {
+                self.hub.state.write().calendar = Ok(Some(snap));
+            }
+            self.hub.subscribe_economic_calendar()
+        }
+        fn fetch_economic_calendar_range(
+            &self,
+            from: CalendarDate,
+            to: CalendarDate,
+        ) -> BoxFuture<'_, Result<EconomicCalendarRange, KytrixError>> {
+            self.hub.fetch_economic_calendar_range(from, to)
+        }
+        fn fetch_economic_calendar_detail(
+            &self,
+            event_id: SmolStr,
+            series_id: Option<SmolStr>,
+            history_limit: Option<u16>,
+        ) -> BoxFuture<'_, Result<EconomicCalendarDetail, KytrixError>> {
+            self.hub
+                .fetch_economic_calendar_detail(event_id, series_id, history_limit)
+        }
+        fn subscribe_fear_and_greed(
+            &self,
+        ) -> BoxFuture<'_, Result<DataStream<FearAndGreedSnapshot>, KytrixError>> {
+            self.hub.subscribe_fear_and_greed()
+        }
+        fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsEvent>, KytrixError>> {
+            self.hub.subscribe_news()
+        }
+        fn subscribe_market_indices(
+            &self,
+            codes: Vec<SmolStr>,
+        ) -> BoxFuture<'_, Result<DataStream<MarketIndexEvent>, KytrixError>> {
+            self.hub.subscribe_market_indices(codes)
+        }
+        fn subscribe_wallet_transfers(
+            &self,
+            chain: WalletChain,
+        ) -> BoxFuture<'_, Result<DataStream<WalletTransfer>, KytrixError>> {
+            self.hub.subscribe_wallet_transfers(chain)
+        }
+        fn wallet_selections(
+            &self,
+            chain: WalletChain,
+        ) -> BoxFuture<'_, Result<Vec<WalletSelection>, KytrixError>> {
+            self.hub.wallet_selections(chain)
+        }
+        fn add_wallet_selection(
+            &self,
+            chain: WalletChain,
+            address: SmolStr,
+        ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
+            self.hub.add_wallet_selection(chain, address)
+        }
+        fn remove_wallet_selection(
+            &self,
+            chain: WalletChain,
+            address: SmolStr,
+        ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
+            self.hub.remove_wallet_selection(chain, address)
+        }
+        fn resolve_x_handle(
+            &self,
+            handle: SmolStr,
+        ) -> BoxFuture<'_, Result<XUserProfile, KytrixError>> {
+            self.hub.resolve_x_handle(handle)
+        }
+        fn x_selections(&self) -> BoxFuture<'_, Result<Vec<XSelection>, KytrixError>> {
+            self.hub.x_selections()
+        }
+        fn add_x_selection(&self, user_id: u64) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
+            self.hub.add_x_selection(user_id)
+        }
+        fn remove_x_selection(
+            &self,
+            user_id: u64,
+        ) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
+            self.hub.remove_x_selection(user_id)
+        }
+        fn fetch_x_posts(
+            &self,
+            before_id: Option<u64>,
+            limit: Option<u16>,
+        ) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
+            self.hub.fetch_x_posts(before_id, limit)
+        }
+        fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XFeedEvent>, KytrixError>> {
+            self.hub.subscribe_x()
+        }
+    }
+
+    EconomicCalendarWidget::reset_render_counters();
+    let today = default_today();
+    let now = default_now_ms(today);
+    let (ws, we) = week_bounds(today);
+    let snap_with_next_up = EconomicCalendarSnapshot {
+        window_start: ws,
+        window_end: we,
+        events: vec![
+            EventBuilder::new("ev_up_split", today, Some(12 * 3_600 + 600), "US CPI")
+                .importance(CalendarImportance::High)
+                .build(),
+            EventBuilder::new(
+                "ev_low_split",
+                today,
+                Some(12 * 3_600 + 900),
+                "Minor Speech",
+            )
+            .importance(CalendarImportance::Low)
+            .build(),
+        ],
+        updated_at_ms: now,
+    };
+    let snap_without_next_up = EconomicCalendarSnapshot {
+        window_start: ws,
+        window_end: we,
+        events: vec![
+            EventBuilder::new("ev_up_split", today, Some(12 * 3_600 + 600), "US CPI")
+                .importance(CalendarImportance::High)
+                .actual(Some(metric("3.2%", Some(3.2), Some("%"))))
+                .build(),
+            EventBuilder::new(
+                "ev_low_split",
+                today,
+                Some(12 * 3_600 + 900),
+                "Minor Speech",
+            )
+            .importance(CalendarImportance::Low)
+            .build(),
+        ],
+        updated_at_ms: ts(now.as_i64() + 1_000),
+    };
+    let hub = setup_hub(Some(snap_with_next_up.clone()));
+    let split_src = Arc::new(SplitCalendarSource {
+        hub,
+        snapshots: Mutex::new(VecDeque::from([snap_with_next_up, snap_without_next_up])),
+    });
+    let clock = Arc::new(ManualCalendarClock::new(now));
+    let sound = make_test_audio_hub();
+    let mut registry = WidgetRegistry::new();
+    registry
+        .register_widget::<EconomicCalendarWidget>()
+        .expect("register");
+
+    let cfg = EconomicCalendarConfig::default();
+    let left_id = PaneId::generate();
+    let right_id = PaneId::generate();
+    let ws_id = WorkspaceId::generate();
+    let doc = WorkspacesDocument {
+        schema_version: WORKSPACES_SCHEMA_VERSION,
+        active: Some(ws_id.clone()),
+        entries: vec![WorkspaceEntry {
+            id: ws_id,
+            name: SmolStr::new_static("CrossSplitterInvariant"),
+            layout: WorkspaceLayout::Split {
+                orientation: SplitOrientation::Horizontal,
+                ratio: SplitRatio::HALF,
+                head: Box::new(WorkspaceLayout::Pane {
+                    pane: PaneSpec {
+                        id: left_id.clone(),
+                        content: PaneContentSpec::Widget {
+                            widget_id: SmolStr::new(EconomicCalendarWidget::DESCRIPTOR.id.as_str()),
+                            config: Some(VersionedWidgetConfig::encode(&cfg).expect("enc")),
+                        },
+                        follow_group: None,
+                    },
+                }),
+                tail: Box::new(WorkspaceLayout::Pane {
+                    pane: PaneSpec {
+                        id: right_id.clone(),
+                        content: PaneContentSpec::Widget {
+                            widget_id: SmolStr::new(EconomicCalendarWidget::DESCRIPTOR.id.as_str()),
+                            config: Some(VersionedWidgetConfig::encode(&cfg).expect("enc")),
+                        },
+                        follow_group: None,
+                    },
+                }),
+            },
+        }],
+        widget_defaults: Default::default(),
+    };
+    let mut h = WidgetHarness::for_workspace(
+        i18n_locales::catalog::embedded(),
+        registry,
+        doc,
+        LogicalSize::new(px(1080.0), px(700.0)),
+        HeadlessBackend::Auto,
+        move |_, services, host| {
+            host.account.set(Some(SmolStr::new_static("acct_1")));
+            services.insert::<dyn KytrixDataSource>(split_src as Arc<dyn KytrixDataSource>);
+            services.insert::<dyn CalendarClock>(clock as Arc<dyn CalendarClock>);
+            services.insert(sound);
+        },
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        let lw = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<EconomicCalendarWidget>(&left_id);
+        let rw = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<EconomicCalendarWidget>(&right_id);
+        lw.is_some_and(|w| w.engine().live_initialized)
+            && rw.is_some_and(|w| w.engine().live_initialized)
+    });
+    h.pump_until_idle(60);
+
+    let left_w = h
+        .manager
+        .stage()
+        .pane_widget_ref::<EconomicCalendarWidget>(&left_id)
+        .expect("left");
+    let right_w = h
+        .manager
+        .stage()
+        .pane_widget_ref::<EconomicCalendarWidget>(&right_id)
+        .expect("right");
+    assert!(
+        h.rect_of(left_w.view().next_up_strip_node())
+            .size
+            .height
+            .value()
+            > 20.0
+    );
+    assert_eq!(
+        h.rect_of(right_w.view().next_up_strip_node())
+            .size
+            .height
+            .value(),
+        0.0
+    );
+    assert!(
+        h.window()
+            .children(left_w.view().header_slot_node())
+            .is_empty()
+    );
+    assert!(
+        h.window()
+            .children(right_w.view().header_slot_node())
+            .is_empty()
+    );
+
+    let l_tb_r = h.rect_of(left_w.view().toolbar_root_node());
+    let r_tb_r = h.rect_of(right_w.view().toolbar_root_node());
+    assert!((l_tb_r.origin.y.value() - r_tb_r.origin.y.value()).abs() <= 0.5);
+    assert!((l_tb_r.size.height.value() - 33.0).abs() <= 0.5);
+    assert!((r_tb_r.size.height.value() - 33.0).abs() <= 0.5);
+
+    let left_chrome = h
+        .manager
+        .stage()
+        .pane_chrome_nodes(&left_id)
+        .expect("left chrome");
+    let right_chrome = h
+        .manager
+        .stage()
+        .pane_chrome_nodes(&right_id)
+        .expect("right chrome");
+    let l_hdr_r = h.rect_of(left_chrome.header_row);
+    let r_hdr_r = h.rect_of(right_chrome.header_row);
+    assert!((l_hdr_r.origin.y.value() - r_hdr_r.origin.y.value()).abs() <= 0.5);
+
+    for frame_idx in 0..10 {
+        let out = h.pump_frame(16.6);
+        assert!(
+            out.idle && !out.did_layout && !out.did_paint,
+            "split idle frame {frame_idx}: idle={} did_layout={} did_paint={}",
+            out.idle,
+            out.did_layout,
+            out.did_paint
+        );
+    }
+}
+
+#[test]
+fn cal_filter_popover_setting_row_in_place_sync_zero_rebuild_and_zero_orphan_popups() {
+    let (mut h, _, _, _) = build_4k_harness((1080.0, 720.0));
+    h.pump_until_idle(40);
+    EconomicCalendarWidget::reset_render_counters();
+    let base_nodes = h.dom_nodes().len();
+
+    let filter_btn = widget_ref(&h).view().filter_btn_node();
+    h.click_node(filter_btn);
+    h.pump_until_idle(40);
+    let pop = widget_ref(&h).active_popup_root().expect("filter popover");
+
+    let imp_select = widget_ref(&h)
+        .view()
+        .filter_importance_select()
+        .expect("imp_select");
+    h.click_node(imp_select.root());
+    h.pump_until_idle(40);
+    click_listbox_option(&mut h, "High");
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+    assert!(!imp_select.is_open());
+
+    let country_combo = widget_ref(&h)
+        .view()
+        .filter_country_combo()
+        .expect("country_combo");
+    h.click_node(country_combo.root());
+    h.pump_frames(8, 16.6);
+    assert!(country_combo.is_open());
+    h.type_text("japan");
+    h.pump_frames(4, 16.6);
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+    assert!(!country_combo.is_open());
+
+    click_exact_text_in_subtree(&mut h, pop, "US only");
+    assert_eq!(
+        widget_ref(&h).config_ref().countries,
+        vec![SmolStr::new_static("US")]
+    );
+
+    let cat_select = widget_ref(&h)
+        .view()
+        .filter_category_select()
+        .expect("cat_select");
+    h.click_node(cat_select.root());
+    h.pump_until_idle(40);
+    click_listbox_option(&mut h, "Inflation");
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+    assert!(!cat_select.is_open());
+
+    let upcoming_sw = widget_ref(&h)
+        .view()
+        .filter_upcoming_switch()
+        .expect("upcoming_sw");
+    h.click_node(upcoming_sw);
+    h.pump_until_idle(80);
+
+    let pinned_sw = widget_ref(&h)
+        .view()
+        .filter_pinned_switch()
+        .expect("pinned_sw");
+    h.click_node(pinned_sw);
+    h.pump_until_idle(80);
+    assert_eq!(widget_ref(&h).config_ref().active_filter_count(), 5);
+
+    click_exact_text_in_subtree(&mut h, pop, "Reset all");
+    h.pump_until_idle(80);
+    assert_eq!(widget_ref(&h).config_ref().importances, ImportanceMask::ALL);
+    assert_eq!(widget_ref(&h).config_ref().categories, CategoryMask::ALL);
+    assert!(widget_ref(&h).config_ref().countries.is_empty());
+    assert!(!widget_ref(&h).config_ref().upcoming_only);
+    assert!(!widget_ref(&h).config_ref().pinned_only);
+    assert_eq!(widget_ref(&h).config_ref().active_filter_count(), 0);
+
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+
+    let counters = EconomicCalendarWidget::render_counters();
+    assert_eq!(counters.filter_popover_opens, 1);
+    assert_eq!(counters.toolbar_rebuilds, 0);
+    assert!(!h.window().has_open_popups());
+    assert_eq!(h.window().open_overlay_count(), 0);
+    assert_eq!(h.dom_nodes().len(), base_nodes);
+
+    for frame_idx in 0..10 {
+        let out = h.pump_frame(16.6);
+        assert!(
+            out.idle && !out.did_layout && !out.did_paint,
+            "post-filter idle frame {frame_idx}: idle={} did_layout={} did_paint={}",
+            out.idle,
+            out.did_layout,
+            out.did_paint
+        );
+    }
+}
+
+#[test]
+fn cal_alert_popover_setting_row_in_place_sync_zero_rebuild_and_zero_orphan_popups() {
+    let (mut h, _, _, _) = build_4k_harness((1080.0, 720.0));
+    h.pump_until_idle(40);
+    EconomicCalendarWidget::reset_render_counters();
+    let base_nodes = h.dom_nodes().len();
+
+    let alert_btn = widget_ref(&h).view().alert_btn_node();
+    h.click_node(alert_btn);
+    h.pump_until_idle(40);
+    let pop_open_nodes = h.dom_nodes().len();
+
+    let switches = widget_ref(&h)
+        .view()
+        .alert_switches()
+        .expect("alert switches");
+    for sw in switches {
+        h.click_node(sw);
+        h.pump_until_idle(80);
+        assert_eq!(h.dom_nodes().len(), pop_open_nodes);
+        h.click_node(sw);
+        h.pump_until_idle(80);
+        assert_eq!(h.dom_nodes().len(), pop_open_nodes);
+    }
+
+    let scope_sel = widget_ref(&h)
+        .view()
+        .alert_scope_select()
+        .expect("alert scope select");
+    h.click_node(scope_sel.root());
+    h.pump_until_idle(40);
+    click_listbox_option(&mut h, "Pinned only");
+    assert_eq!(
+        widget_ref(&h).config_ref().alerts.scope,
+        AlertScope::PinnedOnly
+    );
+
+    let lead_sel = widget_ref(&h)
+        .view()
+        .alert_lead_select()
+        .expect("alert lead select");
+    h.click_node(lead_sel.root());
+    h.pump_until_idle(40);
+    click_listbox_option(&mut h, "15 min");
+    assert_eq!(
+        widget_ref(&h).config_ref().alerts.lead_time,
+        PreReleaseLeadTime::Min15
+    );
+
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+
+    let counters = EconomicCalendarWidget::render_counters();
+    assert_eq!(counters.alert_popover_opens, 1);
+    assert_eq!(counters.toolbar_rebuilds, 0);
+    assert!(!h.window().has_open_popups());
+    assert_eq!(h.window().open_overlay_count(), 0);
+    assert_eq!(h.dom_nodes().len(), base_nodes);
+
+    for frame_idx in 0..10 {
+        let out = h.pump_frame(16.6);
+        assert!(
+            out.idle && !out.did_layout && !out.did_paint,
+            "post-alert idle frame {frame_idx}: idle={} did_layout={} did_paint={}",
+            out.idle,
+            out.did_layout,
+            out.did_paint
+        );
+    }
+}
+
+#[test]
+fn cal_popover_locale_theme_switch_clean_teardown_zero_node_leak() {
+    let (mut h, _, _, _) = build_4k_harness((1080.0, 720.0));
+    h.pump_until_idle(40);
+    let base_nodes = h.dom_nodes().len();
+    let portal_children_before = h.window().children(h.window().portal_root()).len();
+
+    h.click_node(widget_ref(&h).view().filter_btn_node());
+    h.pump_until_idle(40);
+    let imp_select = widget_ref(&h)
+        .view()
+        .filter_importance_select()
+        .expect("imp_select");
+    h.click_node(imp_select.root());
+    h.pump_until_idle(40);
+    assert!(imp_select.is_open());
+    assert!(h.window().has_open_popups());
+    assert!(h.window().open_overlay_count() >= 2);
+
+    h.set_language(Locale::ZhCn);
+    assert!(!h.window().has_open_popups());
+    assert!(widget_ref(&h).active_popup_root().is_none());
+    h.pump_until_idle(40);
+    assert_eq!(h.window().open_overlay_count(), 0);
+    assert_eq!(
+        h.window().children(h.window().portal_root()).len(),
+        portal_children_before
+    );
+    assert_eq!(h.dom_nodes().len(), base_nodes);
+
+    for frame_idx in 0..10 {
+        let out = h.pump_frame(16.6);
+        assert!(
+            out.idle && !out.did_layout && !out.did_paint,
+            "post-filter-locale idle frame {frame_idx}: idle={} did_layout={} did_paint={}",
+            out.idle,
+            out.did_layout,
+            out.did_paint
+        );
+    }
+
+    h.click_node(widget_ref(&h).view().alert_btn_node());
+    h.pump_until_idle(40);
+    let scope_sel = widget_ref(&h)
+        .view()
+        .alert_scope_select()
+        .expect("alert scope select");
+    h.click_node(scope_sel.root());
+    h.pump_until_idle(40);
+    assert!(scope_sel.is_open());
+    assert!(h.window().open_overlay_count() >= 2);
+
+    h.set_market_scheme(MarketColorScheme::Asia);
+    h.set_language(Locale::En);
+    assert!(!h.window().has_open_popups());
+    assert!(widget_ref(&h).active_popup_root().is_none());
+    h.pump_until_idle(40);
+    assert_eq!(h.window().open_overlay_count(), 0);
+    assert_eq!(
+        h.window().children(h.window().portal_root()).len(),
+        portal_children_before
+    );
+    assert_eq!(h.dom_nodes().len(), base_nodes);
+
+    for frame_idx in 0..10 {
+        let out = h.pump_frame(16.6);
+        assert!(
+            out.idle && !out.did_layout && !out.did_paint,
+            "post-alert-locale-theme idle frame {frame_idx}: idle={} did_layout={} did_paint={}",
+            out.idle,
+            out.did_layout,
+            out.did_paint
+        );
+    }
 }

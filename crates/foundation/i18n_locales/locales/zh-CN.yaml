@@ -787,13 +787,13 @@ widget:
     title: 空白面板
   economic_calendar:
     actual: 实际
-    alert_methods: 方式
     alert_scope: 提醒范围
     alerts: 提醒
     all: 全部
     all_categories: 全部分类
     all_countries: 全部国家或地区
     all_day: 全天
+    all_importances: 全部重要度
     americas: 美洲
     apply: 应用
     asia_pacific: 亚太

@@ -277,6 +277,7 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         "widget.descriptions.solana_wallet",
         "widget.ethereum_wallet.dialog_title",
         "widget.solana_wallet.dialog_title",
+        "widget.economic_calendar.alert_methods",
         "widget.economic_calendar.high_importance",
         "widget.economic_calendar.next_period",
         "widget.economic_calendar.next_up",
@@ -361,8 +362,8 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         "widget.crypto_wallets.dialog_title",
         "widget.crypto_wallets.manage_wallets",
         "widget.economic_calendar.actual",
-        "widget.economic_calendar.alert_methods",
         "widget.economic_calendar.alerts",
+        "widget.economic_calendar.all_importances",
         "widget.economic_calendar.forecast",
         "widget.economic_calendar.next_month",
         "widget.economic_calendar.next_up_major",
@@ -775,15 +776,15 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
     );
     assert_eq!(
         catalog
-            .try_text(Locale::En, "widget.economic_calendar.alert_methods")
+            .try_text(Locale::En, "widget.economic_calendar.all_importances")
             .as_deref(),
-        Some("Methods")
+        Some("All importances")
     );
     assert_eq!(
         catalog
-            .try_text(Locale::ZhCn, "widget.economic_calendar.alert_methods")
+            .try_text(Locale::ZhCn, "widget.economic_calendar.all_importances")
             .as_deref(),
-        Some("方式")
+        Some("全部重要度")
     );
     assert_eq!(
         catalog

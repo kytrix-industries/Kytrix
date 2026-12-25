@@ -191,6 +191,70 @@ fn warm_normalizes_splitter_scroll_and_invalid_ranges() {
     assert!((clamp_splitter_ratio(0.1) - MIN_SPLITTER_RATIO).abs() < 1e-6);
 }
 
+#[test]
+fn importance_mask_display_indices_roundtrip_and_all_normalization() {
+    assert_eq!(
+        ImportanceMask::from_display_indices(&[]),
+        ImportanceMask::ALL
+    );
+    assert_eq!(
+        ImportanceMask::from_display_indices(&[0, 1, 2, 3]),
+        ImportanceMask::ALL
+    );
+    assert_eq!(
+        ImportanceMask::from_display_indices(&[3, 1, 0, 2, 2, 99]),
+        ImportanceMask::ALL
+    );
+    assert_eq!(
+        ImportanceMask::from_display_indices(&[99, 100]),
+        ImportanceMask::ALL
+    );
+    assert!(ImportanceMask::ALL.to_display_indices().is_empty());
+    assert!(ImportanceMask::EMPTY.to_display_indices().is_empty());
+
+    for bits in 1u8..0x0F {
+        let mask = ImportanceMask::from_bits(bits);
+        let indices = mask.to_display_indices();
+        assert!(!indices.is_empty());
+        assert!(indices.len() < ImportanceMask::DISPLAY_ORDER.len());
+        assert!(indices.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(ImportanceMask::from_display_indices(&indices), mask);
+
+        let mut dup_and_oob = indices.clone();
+        dup_and_oob.reverse();
+        dup_and_oob.extend_from_slice(&indices);
+        dup_and_oob.push(ImportanceMask::DISPLAY_ORDER.len());
+        assert_eq!(ImportanceMask::from_display_indices(&dup_and_oob), mask);
+    }
+}
+
+#[test]
+fn category_mask_indices_roundtrip_and_all_normalization() {
+    assert_eq!(CategoryMask::from_indices(&[]), CategoryMask::ALL);
+    let all_indices: Vec<usize> = (0..CalendarCategory::ALL.len()).collect();
+    assert_eq!(CategoryMask::from_indices(&all_indices), CategoryMask::ALL);
+    assert_eq!(CategoryMask::from_indices(&[99, 200]), CategoryMask::ALL);
+    assert!(CategoryMask::ALL.to_indices().is_empty());
+    assert!(CategoryMask::EMPTY.to_indices().is_empty());
+
+    for idx in 0..CalendarCategory::ALL.len() {
+        let mask = CategoryMask::EMPTY.with(CalendarCategory::ALL[idx]);
+        assert_eq!(mask.to_indices(), vec![idx]);
+        assert_eq!(CategoryMask::from_indices(&[idx]), mask);
+        assert_eq!(
+            CategoryMask::from_indices(&[idx, idx, CalendarCategory::ALL.len()]),
+            mask
+        );
+    }
+
+    let subset = [1usize, 3, 7, 13];
+    let mask = CategoryMask::from_indices(&subset);
+    assert!(!mask.is_all());
+    assert!(!mask.is_empty());
+    assert_eq!(mask.to_indices(), subset);
+    assert_eq!(CategoryMask::from_indices(&[13, 3, 7, 1, 7, 50]), mask);
+}
+
 proptest! {
     #[test]
     fn prop_splitter_ratio_always_bounded(raw in prop::num::f32::ANY) {
@@ -214,6 +278,42 @@ proptest! {
         for code in &cfg.countries {
             prop_assert!(!code.is_empty());
             prop_assert_eq!(code.as_str(), code.to_ascii_uppercase());
+        }
+    }
+
+    #[test]
+    fn prop_importance_mask_indices_canonical(
+        indices in prop::collection::vec(0usize..10, 0..16)
+    ) {
+        let mask = ImportanceMask::from_display_indices(&indices);
+        prop_assert!(!mask.is_empty());
+        let roundtrip = mask.to_display_indices();
+        if mask.is_all() {
+            prop_assert!(roundtrip.is_empty());
+        } else {
+            prop_assert!(!roundtrip.is_empty());
+            prop_assert!(roundtrip.len() < ImportanceMask::DISPLAY_ORDER.len());
+            prop_assert!(roundtrip.windows(2).all(|w| w[0] < w[1]));
+            prop_assert!(roundtrip.iter().all(|&i| i < ImportanceMask::DISPLAY_ORDER.len()));
+            prop_assert_eq!(ImportanceMask::from_display_indices(&roundtrip), mask);
+        }
+    }
+
+    #[test]
+    fn prop_category_mask_indices_canonical(
+        indices in prop::collection::vec(0usize..24, 0..32)
+    ) {
+        let mask = CategoryMask::from_indices(&indices);
+        prop_assert!(!mask.is_empty());
+        let roundtrip = mask.to_indices();
+        if mask.is_all() {
+            prop_assert!(roundtrip.is_empty());
+        } else {
+            prop_assert!(!roundtrip.is_empty());
+            prop_assert!(roundtrip.len() < CalendarCategory::ALL.len());
+            prop_assert!(roundtrip.windows(2).all(|w| w[0] < w[1]));
+            prop_assert!(roundtrip.iter().all(|&i| i < CalendarCategory::ALL.len()));
+            prop_assert_eq!(CategoryMask::from_indices(&roundtrip), mask);
         }
     }
 }

@@ -24,7 +24,7 @@ use platform_audio::api::NullAudioBackend;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
-    event::{InputKind, KeyCode, Modifiers, ScrollDelta, ScrollPhase},
+    event::{InputKind, KeyCode, KeyState, Modifiers, ScrollDelta, ScrollPhase},
     headless::HeadlessBackend,
     math::{LogicalPoint, LogicalSize, px},
     perf::PerfSuite,
@@ -1125,10 +1125,11 @@ fn main() {
         });
         hdr_harness.pump_until_idle(40);
 
-        let widths = [1080.0_f32, 380.0, 240.0, 170.0];
+        let widths = [1080.0_f32, 360.0, 320.0, 240.0];
         let mut w_idx = 0usize;
+        EconomicCalendarWidget::reset_render_counters();
         suite.measure_us(
-            "econ_cal_header_staged_resize_frame_us",
+            "econ_cal_toolbar_staged_resize_frame_us",
             2,
             13,
             2_200.0,
@@ -1141,9 +1142,239 @@ fn main() {
                     ui::math::ScaleFactor::ONE,
                 );
                 let out = hdr_harness.pump_frame(16.6);
+                assert_eq!(
+                    EconomicCalendarWidget::render_counters().toolbar_rebuilds,
+                    0
+                );
                 black_box(out.did_layout);
             },
         );
+    }
+
+    harness.resize(1080.0, 720.0);
+    harness.pump_until_idle(60);
+
+    {
+        let filter_btn = widget_ref(&harness, &pane_id).view().filter_btn_node();
+        harness.click_node(filter_btn);
+        harness.pump_until_idle(60);
+        let upcoming_sw = widget_ref(&harness, &pane_id)
+            .view()
+            .filter_upcoming_switch()
+            .expect("filter upcoming switch");
+        let sw_rect = harness.rect_of(upcoming_sw);
+        let sw_x = sw_rect.origin.x.value() + sw_rect.size.width.value() * 0.5;
+        let sw_y = sw_rect.origin.y.value() + sw_rect.size.height.value() * 0.5;
+        EconomicCalendarWidget::reset_render_counters();
+        suite.measure_us(
+            "econ_cal_toolbar_filter_count_toggle_frame_us",
+            2,
+            13,
+            1_500.0,
+            || {
+                harness.headless.click(harness.win, sw_x, sw_y);
+                let out = harness.pump_frame(16.6);
+                assert!(out.did_paint);
+                assert_eq!(
+                    EconomicCalendarWidget::render_counters().toolbar_rebuilds,
+                    0
+                );
+                black_box(out.did_paint);
+            },
+        );
+        if widget_ref(&harness, &pane_id)
+            .config_ref()
+            .active_filter_count()
+            != 0
+        {
+            harness.click(sw_x, sw_y);
+            harness.pump_until_idle(60);
+        }
+        harness.key_tap(KeyCode::Escape, Modifiers::empty());
+        harness.pump_until_idle(60);
+    }
+
+    {
+        let filter_btn = widget_ref(&harness, &pane_id).view().filter_btn_node();
+        let fb_rect = harness.rect_of(filter_btn);
+        let fb_x = fb_rect.origin.x.value() + fb_rect.size.width.value() * 0.5;
+        let fb_y = fb_rect.origin.y.value() + fb_rect.size.height.value() * 0.5;
+        suite.measure_probe_us(
+            "econ_cal_filter_popover_open_close_frame_us",
+            2_500.0,
+            || {
+                let iters = if cfg!(debug_assertions) { 3 } else { 15 };
+                let mut samples = Vec::with_capacity(iters);
+                for round in 0..(2 + iters) {
+                    EconomicCalendarWidget::reset_render_counters();
+                    let t0 = Instant::now();
+                    harness.headless.click(harness.win, fb_x, fb_y);
+                    let out_open = harness.pump_frame(16.6);
+                    assert!(out_open.did_paint);
+                    assert!(harness.window().has_open_popups());
+                    harness
+                        .headless
+                        .key_tap(harness.win, KeyCode::Escape, Modifiers::empty());
+                    let out_close = harness.pump_frame(16.6);
+                    let elapsed = t0.elapsed();
+                    assert!(!harness.window().has_open_popups());
+                    assert_eq!(
+                        EconomicCalendarWidget::render_counters().toolbar_rebuilds,
+                        0
+                    );
+                    black_box((out_open.did_paint, out_close.did_paint));
+                    if round >= 2 {
+                        samples.push(elapsed.as_secs_f64() * 1_000_000.0);
+                    }
+                    harness.pump_until_idle(40);
+                }
+                samples.sort_by(f64::total_cmp);
+                samples[samples.len() / 2]
+            },
+        );
+    }
+
+    {
+        let alert_btn = widget_ref(&harness, &pane_id).view().alert_btn_node();
+        let ab_rect = harness.rect_of(alert_btn);
+        let ab_x = ab_rect.origin.x.value() + ab_rect.size.width.value() * 0.5;
+        let ab_y = ab_rect.origin.y.value() + ab_rect.size.height.value() * 0.5;
+        suite.measure_probe_us(
+            "econ_cal_alert_popover_open_close_frame_us",
+            1_800.0,
+            || {
+                let iters = if cfg!(debug_assertions) { 3 } else { 15 };
+                let mut samples = Vec::with_capacity(iters);
+                for round in 0..(2 + iters) {
+                    EconomicCalendarWidget::reset_render_counters();
+                    let t0 = Instant::now();
+                    harness.headless.click(harness.win, ab_x, ab_y);
+                    let out_open = harness.pump_frame(16.6);
+                    assert!(out_open.did_paint);
+                    assert!(harness.window().has_open_popups());
+                    harness
+                        .headless
+                        .key_tap(harness.win, KeyCode::Escape, Modifiers::empty());
+                    let out_close = harness.pump_frame(16.6);
+                    let elapsed = t0.elapsed();
+                    assert!(!harness.window().has_open_popups());
+                    assert_eq!(
+                        EconomicCalendarWidget::render_counters().toolbar_rebuilds,
+                        0
+                    );
+                    black_box((out_open.did_paint, out_close.did_paint));
+                    if round >= 2 {
+                        samples.push(elapsed.as_secs_f64() * 1_000_000.0);
+                    }
+                    harness.pump_until_idle(40);
+                }
+                samples.sort_by(f64::total_cmp);
+                samples[samples.len() / 2]
+            },
+        );
+    }
+
+    {
+        let alert_btn = widget_ref(&harness, &pane_id).view().alert_btn_node();
+        harness.click_node(alert_btn);
+        harness.pump_until_idle(60);
+        let sound_sw = widget_ref(&harness, &pane_id)
+            .view()
+            .alert_switches()
+            .expect("alert switches")[0];
+        let sw_rect = harness.rect_of(sound_sw);
+        let sw_x = sw_rect.origin.x.value() + sw_rect.size.width.value() * 0.5;
+        let sw_y = sw_rect.origin.y.value() + sw_rect.size.height.value() * 0.5;
+        let init_sound = widget_ref(&harness, &pane_id)
+            .config_ref()
+            .alerts
+            .sound_enabled;
+        EconomicCalendarWidget::reset_render_counters();
+        suite.measure_us(
+            "econ_cal_alert_popover_toggle_sync_frame_us",
+            2,
+            13,
+            1_200.0,
+            || {
+                harness.headless.click(harness.win, sw_x, sw_y);
+                let out = harness.pump_frame(16.6);
+                assert!(out.did_paint);
+                assert_eq!(
+                    EconomicCalendarWidget::render_counters().alert_popover_opens,
+                    0
+                );
+                assert_eq!(
+                    EconomicCalendarWidget::render_counters().toolbar_rebuilds,
+                    0
+                );
+                black_box(out.did_paint);
+            },
+        );
+        if widget_ref(&harness, &pane_id)
+            .config_ref()
+            .alerts
+            .sound_enabled
+            != init_sound
+        {
+            harness.click(sw_x, sw_y);
+            harness.pump_until_idle(60);
+        }
+        harness.key_tap(KeyCode::Escape, Modifiers::empty());
+        harness.pump_until_idle(60);
+    }
+
+    {
+        let search_root = widget_ref(&harness, &pane_id).view().search_input().root();
+        harness.click_node(search_root);
+        harness.pump_until_idle(40);
+        let mut search_toggle = false;
+        EconomicCalendarWidget::reset_render_counters();
+        suite.measure_us(
+            "econ_cal_toolbar_search_typing_frame_us",
+            3,
+            21,
+            1_500.0,
+            || {
+                search_toggle = !search_toggle;
+                if search_toggle {
+                    harness.headless.inject_input(
+                        harness.win,
+                        InputKind::Key {
+                            code: KeyCode::KeyC,
+                            state: KeyState::Down,
+                            modifiers: Modifiers::empty(),
+                            repeat: false,
+                            text: Some(SmolStr::new_static("c")),
+                        },
+                    );
+                    harness.headless.inject_input(
+                        harness.win,
+                        InputKind::Key {
+                            code: KeyCode::KeyC,
+                            state: KeyState::Up,
+                            modifiers: Modifiers::empty(),
+                            repeat: false,
+                            text: None,
+                        },
+                    );
+                } else {
+                    harness
+                        .headless
+                        .key_tap(harness.win, KeyCode::Backspace, Modifiers::empty());
+                }
+                let out = harness.pump_frame(16.6);
+                assert!(out.did_paint);
+                assert_eq!(
+                    EconomicCalendarWidget::render_counters().toolbar_rebuilds,
+                    0
+                );
+                black_box(out.did_paint);
+            },
+        );
+        if search_toggle {
+            harness.key_tap(KeyCode::Backspace, Modifiers::empty());
+            harness.pump_until_idle(40);
+        }
     }
 
     suite.finish();

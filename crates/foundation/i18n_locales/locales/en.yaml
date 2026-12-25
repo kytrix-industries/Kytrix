@@ -787,13 +787,13 @@ widget:
     title: Empty Pane
   economic_calendar:
     actual: Actual
-    alert_methods: Methods
     alert_scope: Alert scope
     alerts: Alerts
     all: ALL
     all_categories: All categories
     all_countries: All Countries/Regions
     all_day: All day
+    all_importances: All importances
     americas: Americas
     apply: Apply
     asia_pacific: Asia-Pacific

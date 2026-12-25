@@ -1,160 +1,135 @@
-use crate::view::HeaderLayoutTier;
+use crate::view::ToolbarLayoutTier;
 
 #[test]
-fn header_layout_tier_helpers_match_contract() {
-    assert!(HeaderLayoutTier::FullDateAndSearch.shows_date());
-    assert!(HeaderLayoutTier::FullDateAndSearch.shows_date_label());
-    assert!(HeaderLayoutTier::FullDateAndSearch.shows_search());
-
-    assert!(HeaderLayoutTier::IconDateAndSearch.shows_date());
-    assert!(!HeaderLayoutTier::IconDateAndSearch.shows_date_label());
-    assert!(HeaderLayoutTier::IconDateAndSearch.shows_search());
-
-    assert!(HeaderLayoutTier::IconDateOnly.shows_date());
-    assert!(!HeaderLayoutTier::IconDateOnly.shows_date_label());
-    assert!(!HeaderLayoutTier::IconDateOnly.shows_search());
-
-    assert!(!HeaderLayoutTier::RightClusterOnly.shows_date());
-    assert!(!HeaderLayoutTier::RightClusterOnly.shows_date_label());
-    assert!(!HeaderLayoutTier::RightClusterOnly.shows_search());
+fn toolbar_layout_tier_helpers_match_contract() {
+    assert!(ToolbarLayoutTier::FullDate.shows_date_label());
+    assert!(!ToolbarLayoutTier::IconDate.shows_date_label());
 }
 
 #[test]
-fn header_layout_tier_exact_thresholds_and_budgets() {
+fn toolbar_layout_tier_exact_thresholds_and_budgets() {
     assert_eq!(
-        HeaderLayoutTier::resolve(248.0, HeaderLayoutTier::FullDateAndSearch, false, 0),
-        HeaderLayoutTier::FullDateAndSearch
+        ToolbarLayoutTier::resolve(256.0, ToolbarLayoutTier::FullDate, false, 0),
+        ToolbarLayoutTier::FullDate
     );
     assert_eq!(
-        HeaderLayoutTier::resolve(247.9, HeaderLayoutTier::FullDateAndSearch, false, 0),
-        HeaderLayoutTier::IconDateAndSearch
-    );
-    assert_eq!(
-        HeaderLayoutTier::resolve(152.0, HeaderLayoutTier::IconDateAndSearch, false, 0),
-        HeaderLayoutTier::IconDateAndSearch
-    );
-    assert_eq!(
-        HeaderLayoutTier::resolve(151.9, HeaderLayoutTier::IconDateAndSearch, false, 0),
-        HeaderLayoutTier::IconDateOnly
-    );
-    assert_eq!(
-        HeaderLayoutTier::resolve(84.0, HeaderLayoutTier::IconDateOnly, false, 0),
-        HeaderLayoutTier::IconDateOnly
-    );
-    assert_eq!(
-        HeaderLayoutTier::resolve(83.9, HeaderLayoutTier::IconDateOnly, false, 0),
-        HeaderLayoutTier::RightClusterOnly
+        ToolbarLayoutTier::resolve(255.9, ToolbarLayoutTier::FullDate, false, 0),
+        ToolbarLayoutTier::IconDate
     );
 
     assert_eq!(
-        HeaderLayoutTier::resolve(336.0, HeaderLayoutTier::FullDateAndSearch, true, 0),
-        HeaderLayoutTier::FullDateAndSearch
+        ToolbarLayoutTier::resolve(272.0, ToolbarLayoutTier::FullDate, false, 1),
+        ToolbarLayoutTier::FullDate
     );
     assert_eq!(
-        HeaderLayoutTier::resolve(335.9, HeaderLayoutTier::FullDateAndSearch, true, 0),
-        HeaderLayoutTier::IconDateAndSearch
-    );
-
-    assert_eq!(
-        HeaderLayoutTier::resolve(264.0, HeaderLayoutTier::FullDateAndSearch, false, 2),
-        HeaderLayoutTier::FullDateAndSearch
+        ToolbarLayoutTier::resolve(271.9, ToolbarLayoutTier::FullDate, false, 1),
+        ToolbarLayoutTier::IconDate
     );
     assert_eq!(
-        HeaderLayoutTier::resolve(263.9, HeaderLayoutTier::FullDateAndSearch, false, 2),
-        HeaderLayoutTier::IconDateAndSearch
-    );
-    assert_eq!(
-        HeaderLayoutTier::resolve(168.0, HeaderLayoutTier::IconDateAndSearch, false, 2),
-        HeaderLayoutTier::IconDateAndSearch
-    );
-    assert_eq!(
-        HeaderLayoutTier::resolve(167.9, HeaderLayoutTier::IconDateAndSearch, false, 2),
-        HeaderLayoutTier::IconDateOnly
-    );
-    assert_eq!(
-        HeaderLayoutTier::resolve(100.0, HeaderLayoutTier::IconDateOnly, false, 2),
-        HeaderLayoutTier::IconDateOnly
-    );
-    assert_eq!(
-        HeaderLayoutTier::resolve(99.9, HeaderLayoutTier::IconDateOnly, false, 2),
-        HeaderLayoutTier::RightClusterOnly
+        ToolbarLayoutTier::resolve(272.0, ToolbarLayoutTier::FullDate, false, 3),
+        ToolbarLayoutTier::FullDate
     );
 
     assert_eq!(
-        HeaderLayoutTier::resolve(352.0, HeaderLayoutTier::FullDateAndSearch, true, 1),
-        HeaderLayoutTier::FullDateAndSearch
+        ToolbarLayoutTier::resolve(344.0, ToolbarLayoutTier::FullDate, true, 0),
+        ToolbarLayoutTier::FullDate
     );
     assert_eq!(
-        HeaderLayoutTier::resolve(351.9, HeaderLayoutTier::FullDateAndSearch, true, 1),
-        HeaderLayoutTier::IconDateAndSearch
+        ToolbarLayoutTier::resolve(343.9, ToolbarLayoutTier::FullDate, true, 0),
+        ToolbarLayoutTier::IconDate
+    );
+
+    assert_eq!(
+        ToolbarLayoutTier::resolve(360.0, ToolbarLayoutTier::FullDate, true, 1),
+        ToolbarLayoutTier::FullDate
+    );
+    assert_eq!(
+        ToolbarLayoutTier::resolve(359.9, ToolbarLayoutTier::FullDate, true, 1),
+        ToolbarLayoutTier::IconDate
+    );
+
+    assert_eq!(
+        ToolbarLayoutTier::resolve(320.0, ToolbarLayoutTier::FullDate, false, 0),
+        ToolbarLayoutTier::FullDate
+    );
+    assert_eq!(
+        ToolbarLayoutTier::resolve(320.0, ToolbarLayoutTier::FullDate, false, 2),
+        ToolbarLayoutTier::FullDate
+    );
+    assert_eq!(
+        ToolbarLayoutTier::resolve(320.0, ToolbarLayoutTier::FullDate, true, 0),
+        ToolbarLayoutTier::IconDate
+    );
+    assert_eq!(
+        ToolbarLayoutTier::resolve(320.0, ToolbarLayoutTier::FullDate, true, 2),
+        ToolbarLayoutTier::IconDate
     );
 }
 
 #[test]
-fn header_layout_tier_hysteresis_prevents_oscillation() {
+fn toolbar_layout_tier_hysteresis_and_non_finite_guards() {
     assert_eq!(
-        HeaderLayoutTier::resolve(255.9, HeaderLayoutTier::IconDateAndSearch, false, 0),
-        HeaderLayoutTier::IconDateAndSearch
+        ToolbarLayoutTier::resolve(263.9, ToolbarLayoutTier::IconDate, false, 0),
+        ToolbarLayoutTier::IconDate
     );
     assert_eq!(
-        HeaderLayoutTier::resolve(256.0, HeaderLayoutTier::IconDateAndSearch, false, 0),
-        HeaderLayoutTier::FullDateAndSearch
+        ToolbarLayoutTier::resolve(264.0, ToolbarLayoutTier::IconDate, false, 0),
+        ToolbarLayoutTier::FullDate
     );
     assert_eq!(
-        HeaderLayoutTier::resolve(252.0, HeaderLayoutTier::FullDateAndSearch, false, 0),
-        HeaderLayoutTier::FullDateAndSearch
-    );
-
-    assert_eq!(
-        HeaderLayoutTier::resolve(159.9, HeaderLayoutTier::IconDateOnly, false, 0),
-        HeaderLayoutTier::IconDateOnly
-    );
-    assert_eq!(
-        HeaderLayoutTier::resolve(160.0, HeaderLayoutTier::IconDateOnly, false, 0),
-        HeaderLayoutTier::IconDateAndSearch
-    );
-    assert_eq!(
-        HeaderLayoutTier::resolve(156.0, HeaderLayoutTier::IconDateAndSearch, false, 0),
-        HeaderLayoutTier::IconDateAndSearch
+        ToolbarLayoutTier::resolve(260.0, ToolbarLayoutTier::FullDate, false, 0),
+        ToolbarLayoutTier::FullDate
     );
 
     assert_eq!(
-        HeaderLayoutTier::resolve(91.9, HeaderLayoutTier::RightClusterOnly, false, 0),
-        HeaderLayoutTier::RightClusterOnly
+        ToolbarLayoutTier::resolve(279.9, ToolbarLayoutTier::IconDate, false, 1),
+        ToolbarLayoutTier::IconDate
     );
     assert_eq!(
-        HeaderLayoutTier::resolve(92.0, HeaderLayoutTier::RightClusterOnly, false, 0),
-        HeaderLayoutTier::IconDateOnly
+        ToolbarLayoutTier::resolve(280.0, ToolbarLayoutTier::IconDate, false, 1),
+        ToolbarLayoutTier::FullDate
     );
     assert_eq!(
-        HeaderLayoutTier::resolve(88.0, HeaderLayoutTier::IconDateOnly, false, 0),
-        HeaderLayoutTier::IconDateOnly
-    );
-
-    assert_eq!(
-        HeaderLayoutTier::resolve(175.9, HeaderLayoutTier::IconDateOnly, false, 1),
-        HeaderLayoutTier::IconDateOnly
-    );
-    assert_eq!(
-        HeaderLayoutTier::resolve(176.0, HeaderLayoutTier::IconDateOnly, false, 1),
-        HeaderLayoutTier::IconDateAndSearch
+        ToolbarLayoutTier::resolve(276.0, ToolbarLayoutTier::FullDate, false, 1),
+        ToolbarLayoutTier::FullDate
     );
 
     assert_eq!(
-        HeaderLayoutTier::resolve(f32::NAN, HeaderLayoutTier::FullDateAndSearch, false, 0),
-        HeaderLayoutTier::RightClusterOnly
+        ToolbarLayoutTier::resolve(351.9, ToolbarLayoutTier::IconDate, true, 0),
+        ToolbarLayoutTier::IconDate
     );
     assert_eq!(
-        HeaderLayoutTier::resolve(f32::INFINITY, HeaderLayoutTier::FullDateAndSearch, false, 0),
-        HeaderLayoutTier::RightClusterOnly
+        ToolbarLayoutTier::resolve(352.0, ToolbarLayoutTier::IconDate, true, 0),
+        ToolbarLayoutTier::FullDate
     );
     assert_eq!(
-        HeaderLayoutTier::resolve(
-            f32::NEG_INFINITY,
-            HeaderLayoutTier::FullDateAndSearch,
-            false,
-            0
-        ),
-        HeaderLayoutTier::RightClusterOnly
+        ToolbarLayoutTier::resolve(348.0, ToolbarLayoutTier::FullDate, true, 0),
+        ToolbarLayoutTier::FullDate
+    );
+
+    assert_eq!(
+        ToolbarLayoutTier::resolve(367.9, ToolbarLayoutTier::IconDate, true, 2),
+        ToolbarLayoutTier::IconDate
+    );
+    assert_eq!(
+        ToolbarLayoutTier::resolve(368.0, ToolbarLayoutTier::IconDate, true, 2),
+        ToolbarLayoutTier::FullDate
+    );
+    assert_eq!(
+        ToolbarLayoutTier::resolve(364.0, ToolbarLayoutTier::FullDate, true, 2),
+        ToolbarLayoutTier::FullDate
+    );
+
+    assert_eq!(
+        ToolbarLayoutTier::resolve(f32::NAN, ToolbarLayoutTier::FullDate, false, 0),
+        ToolbarLayoutTier::IconDate
+    );
+    assert_eq!(
+        ToolbarLayoutTier::resolve(f32::INFINITY, ToolbarLayoutTier::FullDate, false, 0),
+        ToolbarLayoutTier::IconDate
+    );
+    assert_eq!(
+        ToolbarLayoutTier::resolve(f32::NEG_INFINITY, ToolbarLayoutTier::FullDate, false, 0),
+        ToolbarLayoutTier::IconDate
     );
 }

@@ -61,9 +61,43 @@ impl Default for ImportanceMask {
 impl ImportanceMask {
     pub const EMPTY: Self = Self(0);
     pub const ALL: Self = Self(0x0F);
+    pub const DISPLAY_ORDER: [CalendarImportance; 4] = [
+        CalendarImportance::High,
+        CalendarImportance::Medium,
+        CalendarImportance::Low,
+        CalendarImportance::Unspecified,
+    ];
 
     pub const fn from_bits(bits: u8) -> Self {
         Self(bits & 0x0F)
+    }
+
+    pub fn from_display_indices(indices: &[usize]) -> Self {
+        if indices.is_empty() {
+            return Self::ALL;
+        }
+        let mut mask = Self::EMPTY;
+        for &idx in indices {
+            if let Some(&imp) = Self::DISPLAY_ORDER.get(idx) {
+                mask = mask.with(imp);
+            }
+        }
+        if mask.is_empty() || mask.is_all() {
+            Self::ALL
+        } else {
+            mask
+        }
+    }
+
+    pub fn to_display_indices(self) -> Vec<usize> {
+        if self.is_all() || self.is_empty() {
+            return Vec::new();
+        }
+        Self::DISPLAY_ORDER
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &imp)| self.contains(imp).then_some(idx))
+            .collect()
     }
 
     pub const fn bits(self) -> u8 {
@@ -125,6 +159,34 @@ impl CategoryMask {
 
     pub const fn from_bits(bits: u16) -> Self {
         Self(bits & Self::ALL_BITS)
+    }
+
+    pub fn from_indices(indices: &[usize]) -> Self {
+        if indices.is_empty() {
+            return Self::ALL;
+        }
+        let mut mask = Self::EMPTY;
+        for &idx in indices {
+            if let Some(&cat) = CalendarCategory::ALL.get(idx) {
+                mask = mask.with(cat);
+            }
+        }
+        if mask.is_empty() || mask.is_all() {
+            Self::ALL
+        } else {
+            mask
+        }
+    }
+
+    pub fn to_indices(self) -> Vec<usize> {
+        if self.is_all() || self.is_empty() {
+            return Vec::new();
+        }
+        CalendarCategory::ALL
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &cat)| self.contains(cat).then_some(idx))
+            .collect()
     }
 
     pub const fn bits(self) -> u16 {

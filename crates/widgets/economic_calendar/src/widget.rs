@@ -52,7 +52,6 @@ const DEFAULT_HISTORY_LIMIT: u16 = 36;
 
 pub struct EconomicCalendarWidget {
     body_slot: NodeId,
-    header_slot: NodeId,
     view: EconomicCalendarView,
     view_actions: Vec<ViewAction>,
     inspector_actions: Vec<InspectorAction>,
@@ -94,7 +93,7 @@ pub struct EconomicCalendarWidget {
     model_dirty: bool,
     scroll_dirty: bool,
     styles_dirty: bool,
-    header_dirty: bool,
+    toolbar_dirty: bool,
     inspector_dirty: bool,
     status_dirty: bool,
     last_hover_pos: Option<LogicalPoint>,
@@ -230,7 +229,7 @@ impl EconomicCalendarWidget {
         self.scroll_y = 0.0;
         self.model_dirty = true;
         self.styles_dirty = true;
-        self.header_dirty = true;
+        self.toolbar_dirty = true;
         self.inspector_dirty = true;
         self.status_dirty = true;
         self.wake_schedule_dirty = true;
@@ -836,7 +835,7 @@ impl EconomicCalendarWidget {
                 self.user_scrolled = false;
                 self.view.close_popup(ctx.ui.window);
                 ctx.mark_config_dirty();
-                self.header_dirty = true;
+                self.toolbar_dirty = true;
                 self.activate_current_range(now_ms, true);
             }
             ViewAction::ToggleDatePopover => {
@@ -858,7 +857,7 @@ impl EconomicCalendarWidget {
                 self.active_from = from;
                 self.active_to = to;
                 self.view.close_popup(ctx.ui.window);
-                self.header_dirty = true;
+                self.toolbar_dirty = true;
                 self.activate_current_range(now_ms, true);
             }
             ViewAction::BackToThisWeek => {
@@ -870,7 +869,7 @@ impl EconomicCalendarWidget {
                 self.auto_now_applied = false;
                 self.user_scrolled = false;
                 ctx.mark_config_dirty();
-                self.header_dirty = true;
+                self.toolbar_dirty = true;
                 self.activate_current_range(now_ms, true);
             }
             ViewAction::TogglePinnedOnly => {
@@ -900,32 +899,46 @@ impl EconomicCalendarWidget {
                     );
                 }
             }
-            ViewAction::ToggleImportanceFilter(imp) => {
-                let next = if self.config.importances.contains(imp) {
-                    self.config.importances.without(imp)
+            ViewAction::SetImportanceFilter(mask) => {
+                if self.config.importances != mask {
+                    self.config.importances = mask;
+                    self.sync_filters_changed(ctx);
                 } else {
-                    self.config.importances.with(imp)
-                };
-                if !next.is_empty() {
-                    self.config.importances = next;
+                    let theme = ctx.ui.theme.clone();
+                    self.view
+                        .sync_open_filter_popover(ctx.ui.window, &theme, &self.config);
                 }
-                self.sync_filters_changed(ctx);
             }
             ViewAction::SetCountryFilter(countries) => {
-                self.config.countries = countries;
-                self.sync_filters_changed(ctx);
+                if self.config.countries != countries {
+                    self.config.countries = countries;
+                    self.sync_filters_changed(ctx);
+                } else {
+                    let theme = ctx.ui.theme.clone();
+                    self.view
+                        .sync_open_filter_popover(ctx.ui.window, &theme, &self.config);
+                }
             }
             ViewAction::ApplyRegionPreset(region) => {
-                self.config.countries = region
+                let next: Vec<SmolStr> = region
                     .codes()
                     .iter()
                     .map(|c| SmolStr::new_static(c))
                     .collect();
-                self.sync_filters_changed(ctx);
+                if self.config.countries != next {
+                    self.config.countries = next;
+                    self.sync_filters_changed(ctx);
+                }
             }
             ViewAction::SetCategoryFilter(mask) => {
-                self.config.categories = mask;
-                self.sync_filters_changed(ctx);
+                if self.config.categories != mask {
+                    self.config.categories = mask;
+                    self.sync_filters_changed(ctx);
+                } else {
+                    let theme = ctx.ui.theme.clone();
+                    self.view
+                        .sync_open_filter_popover(ctx.ui.window, &theme, &self.config);
+                }
             }
             ViewAction::ResetAllFilters => {
                 self.config.reset_filters();
@@ -978,20 +991,24 @@ impl EconomicCalendarWidget {
                     .sync_open_alert_popover(ctx.ui.window, &theme, &self.config);
             }
             ViewAction::SetAlertScope(scope) => {
-                self.config.alerts.scope = scope;
-                self.wake_schedule_dirty = true;
-                ctx.mark_config_dirty();
-                let theme = ctx.ui.theme.clone();
-                self.view
-                    .sync_open_alert_popover(ctx.ui.window, &theme, &self.config);
+                if self.config.alerts.scope != scope {
+                    self.config.alerts.scope = scope;
+                    self.wake_schedule_dirty = true;
+                    ctx.mark_config_dirty();
+                    let theme = ctx.ui.theme.clone();
+                    self.view
+                        .sync_open_alert_popover(ctx.ui.window, &theme, &self.config);
+                }
             }
             ViewAction::SetPreReleaseLead(lead) => {
-                self.config.alerts.lead_time = lead;
-                self.wake_schedule_dirty = true;
-                ctx.mark_config_dirty();
-                let theme = ctx.ui.theme.clone();
-                self.view
-                    .sync_open_alert_popover(ctx.ui.window, &theme, &self.config);
+                if self.config.alerts.lead_time != lead {
+                    self.config.alerts.lead_time = lead;
+                    self.wake_schedule_dirty = true;
+                    ctx.mark_config_dirty();
+                    let theme = ctx.ui.theme.clone();
+                    self.view
+                        .sync_open_alert_popover(ctx.ui.window, &theme, &self.config);
+                }
             }
             ViewAction::JumpToNow => {
                 let (_, vp_h, _) = self.view.measure_list_viewport(ctx.ui.window);
@@ -1248,7 +1265,7 @@ impl EconomicCalendarWidget {
     fn sync_filters_changed(&mut self, ctx: &mut WidgetContext<'_>) {
         ctx.mark_config_dirty();
         self.scroll_y = 0.0;
-        self.header_dirty = true;
+        self.toolbar_dirty = true;
         self.model_dirty = true;
         let theme = ctx.ui.theme.clone();
         self.view
@@ -1280,7 +1297,7 @@ impl EconomicCalendarWidget {
         let theme = ctx.ui.theme.clone();
         self.view
             .sync_open_filter_popover(ctx.ui.window, &theme, &self.config);
-        self.header_dirty = true;
+        self.toolbar_dirty = true;
         self.model_dirty = true;
         self.inspector_dirty = true;
     }
@@ -1399,7 +1416,7 @@ impl EconomicCalendarWidget {
         let now_ms = self.clock.now_ms();
         let theme = ctx.ui.theme.clone();
 
-        let (vp_w, vp_h, _) = self.view.measure_list_viewport(ctx.ui.window);
+        let (vp_w, mut vp_h, _) = self.view.measure_list_viewport(ctx.ui.window);
         if (vp_w - self.last_list_width).abs() > 0.5 || (vp_h - self.last_list_height).abs() > 0.5 {
             self.last_list_width = vp_w;
             self.last_list_height = vp_h;
@@ -1433,7 +1450,7 @@ impl EconomicCalendarWidget {
             modal.sync_viewport(ctx.ui.window);
         }
 
-        let (tier_changed, search_hidden_now) = self.view.sync_responsive(
+        let (tier_changed, toolbar_tier_changed) = self.view.sync_responsive(
             ctx.ui.window,
             &theme,
             self.docked_inspector_open,
@@ -1441,19 +1458,16 @@ impl EconomicCalendarWidget {
             self.custom_range.is_some(),
             self.config.active_filter_count(),
         );
-        if search_hidden_now
-            && ctx.ui.window.focused_node() == Some(self.view.search_input().text_node())
-        {
-            ctx.ui.window.blur_focus();
-        }
         if tier_changed {
+            vp_h = self.view.measure_list_viewport(ctx.ui.window).1;
+            self.last_list_height = vp_h;
             self.model_dirty = true;
             self.styles_dirty = true;
         }
 
-        if self.header_dirty {
-            self.header_dirty = false;
-            self.view.sync_header(
+        if self.toolbar_dirty || toolbar_tier_changed {
+            self.toolbar_dirty = false;
+            self.view.sync_toolbar(
                 ctx.ui.window,
                 &theme,
                 &ctx.host.language,
@@ -1593,7 +1607,7 @@ impl EconomicCalendarWidget {
                     );
                 } else {
                     self.docked_inspector_open = false;
-                    let (_, search_hidden_now) = self.view.sync_responsive(
+                    let (tier_changed, toolbar_tier_changed) = self.view.sync_responsive(
                         ctx.ui.window,
                         &theme,
                         false,
@@ -1601,11 +1615,17 @@ impl EconomicCalendarWidget {
                         self.custom_range.is_some(),
                         self.config.active_filter_count(),
                     );
-                    if search_hidden_now
-                        && ctx.ui.window.focused_node()
-                            == Some(self.view.search_input().text_node())
-                    {
-                        ctx.ui.window.blur_focus();
+                    if toolbar_tier_changed {
+                        self.view.sync_toolbar(
+                            ctx.ui.window,
+                            &theme,
+                            &ctx.host.language,
+                            &self.config,
+                            self.custom_range,
+                        );
+                    }
+                    if tier_changed {
+                        self.styles_dirty = true;
                     }
                     self.model_dirty = true;
                 }
@@ -1752,6 +1772,7 @@ impl Widget for EconomicCalendarWidget {
             &mut ctx.ui,
             &ctx.host.language,
             &config,
+            custom_range,
             inspector_period,
             search_query.as_str(),
             dispatcher.clone(),
@@ -1762,7 +1783,6 @@ impl Widget for EconomicCalendarWidget {
 
         let mut widget = Self {
             body_slot: init.body_slot,
-            header_slot: init.header_slot,
             view,
             view_actions: Vec::with_capacity(8),
             inspector_actions: Vec::with_capacity(8),
@@ -1804,7 +1824,7 @@ impl Widget for EconomicCalendarWidget {
             model_dirty: true,
             scroll_dirty: false,
             styles_dirty: true,
-            header_dirty: true,
+            toolbar_dirty: false,
             inspector_dirty: true,
             status_dirty: true,
             last_hover_pos: None,
@@ -1855,7 +1875,7 @@ impl Widget for EconomicCalendarWidget {
                     .apply_theme_and_locale(ctx.ui.window, &theme, &ctx.host.language);
             }
             self.styles_dirty = true;
-            self.header_dirty = true;
+            self.toolbar_dirty = true;
             self.inspector_dirty = true;
             self.status_dirty = true;
             self.model_dirty = true;
@@ -1873,7 +1893,7 @@ impl Widget for EconomicCalendarWidget {
                 self.activate_current_range(now_ms, false);
             }
             self.styles_dirty = true;
-            self.header_dirty = true;
+            self.toolbar_dirty = true;
             self.inspector_dirty = true;
             self.model_dirty = true;
             self.view.invalidate_row_hover_cache();
@@ -1920,7 +1940,7 @@ impl Widget for EconomicCalendarWidget {
         ctx.surface
             .refresh_presentation(&mut ctx.ui, &ctx.host.language);
         self.styles_dirty = true;
-        self.header_dirty = true;
+        self.toolbar_dirty = true;
         self.inspector_dirty = true;
         self.status_dirty = true;
         self.model_dirty = true;
@@ -1953,7 +1973,6 @@ impl Widget for EconomicCalendarWidget {
         }
         self.modal_event_id = None;
         self.view.unmount(ctx.ui.window);
-        ctx.ui.clear_children(self.header_slot);
         ctx.ui.clear_children(self.body_slot);
     }
 }
