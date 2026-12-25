@@ -527,7 +527,7 @@ fn manage_dialog_batch_add_alias_filters_and_explorer_urls() {
     h.pump_until_idle(40);
     assert!(widget_ref(&h).hover_card().is_visible());
     let hc_root = widget_ref(&h).hover_card().root().expect("hover card root");
-    let hc_rect = h.rect_of(hc_root);
+    let hc_rect = h.visual_rect_of(hc_root);
     assert!(hc_rect.origin.x.value() >= 0.0);
     assert!(hc_rect.origin.y.value() >= 0.0);
     assert!(hc_rect.origin.x.value() + hc_rect.size.width.value() <= 1280.0);

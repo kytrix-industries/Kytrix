@@ -7,6 +7,7 @@ use ui::{
         feedback::BrandLoader,
         input::SearchInput,
         navigation::ScrollArea,
+        overlay::HoverCard,
         scrollbar::OverlayScrollbar,
         select::{Combobox, MultiCombobox, MultiSelect, SelectOption},
         slider::Slider,
@@ -15,6 +16,7 @@ use ui::{
         CanvasBackdropMode, InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase,
     },
     headless::{HeadlessApp, HeadlessBackend},
+    interaction::{PopupAlign, PopupSide},
     kit::{
         context::UiContext,
         icon::{Icon, IconName},
@@ -1496,4 +1498,106 @@ fn rect_override_first_wake_full_damage_zero_layout() {
     assert!(!o2.did_layout);
     assert!(!o2.did_paint);
     assert_eq!(headless.batch_rebuilds(win) - rebuilds_before, 0);
+}
+
+#[test]
+fn persistent_hover_card_cursor_follow_motion_only_zero_batch_rebuild() {
+    let theme = Theme::dark();
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "inv-persistent-hover-card-follow",
+            LogicalSize::new(px(1280.0), px(720.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let mut handle = {
+        let w = headless.window_mut(win).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let panel = GlassPanel::new()
+            .layout(
+                LayoutStyle::default()
+                    .column()
+                    .width(px(640.0))
+                    .height(px(480.0))
+                    .padding(ui::math::LogicalEdges::all(px(16.0))),
+            )
+            .mount(&mut ctx, root);
+        let _ = ctx.mount_text(
+            panel,
+            "Chart Surface",
+            TextRole::ControlLabel,
+            ctx.theme.palette.text_primary,
+            LayoutStyle::default(),
+        );
+        HoverCard::new()
+            .side(PopupSide::Right)
+            .align(PopupAlign::Start)
+            .offset(12.0)
+            .margin(8.0)
+            .width(px(180.0))
+            .animate_enter(false)
+            .mount_persistent(&mut ctx, |c, p| {
+                let _ = c.mount_box(
+                    p,
+                    LayoutStyle::default().size(px(164.0), px(64.0)),
+                    VisualStyle::default().with_background(Color::hex(0x1E293B)),
+                );
+            })
+    };
+    let _ = headless.step_window(win, 16.0).expect("init");
+
+    {
+        let w = headless.window_mut(win).expect("w");
+        handle.show_at_point(w, LogicalPoint::new(px(120.0), px(120.0)), None, &theme);
+    }
+    let show_out = headless.step_window(win, 16.0).expect("show");
+    assert!(show_out.did_paint && !show_out.did_layout);
+    assert!(handle.is_visible());
+    {
+        let w = headless.window(win).expect("w");
+        let sr = handle.screen_rect(w);
+        assert!((sr.origin.x.0 - 132.0).abs() < 1e-4);
+        assert!((sr.origin.y.0 - 120.0).abs() < 1e-4);
+    }
+
+    let rebuilds_before = headless.batch_rebuilds(win);
+    let full_vp_area = 1280.0_f32 * 720.0_f32;
+    for i in 1..=20 {
+        let cx = 120.0 + i as f32 * 14.0;
+        let cy = 120.0 + i as f32 * 9.0;
+        {
+            let w = headless.window_mut(win).expect("w");
+            handle.show_at_point(w, LogicalPoint::new(px(cx), px(cy)), None, &theme);
+        }
+        let out = headless.step_window(win, 16.0).expect("follow step");
+        assert!(out.motion_only_update, "step {i} motion_only_update");
+        assert!(!out.did_layout, "step {i} did_layout");
+        assert!(!out.did_paint, "step {i} did_paint");
+        assert_eq!(
+            headless.batch_rebuilds(win) - rebuilds_before,
+            0,
+            "step {i} batch_rebuilds"
+        );
+        let dmg = out.damage_rect.expect("partial damage rect");
+        let dmg_area = dmg[2] * dmg[3];
+        assert!(
+            dmg_area > 0.0 && dmg_area < full_vp_area,
+            "step {i} dmg={dmg:?} full_vp_area={full_vp_area}"
+        );
+        let w = headless.window(win).expect("w");
+        let sr = handle.screen_rect(w);
+        assert!(
+            (sr.origin.x.0 - (cx + 12.0)).abs() < 1e-4,
+            "step {i} x={} expected={}",
+            sr.origin.x.0,
+            cx + 12.0
+        );
+        assert!(
+            (sr.origin.y.0 - cy).abs() < 1e-4,
+            "step {i} y={} expected={cy}",
+            sr.origin.y.0
+        );
+    }
 }

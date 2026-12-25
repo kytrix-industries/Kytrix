@@ -526,16 +526,10 @@ pub fn click_text_in_subtree(h: &mut WidgetHarness, root: NodeId, needle: &str) 
                 && n.text.as_deref().is_some_and(|t| t.contains(needle))
         })
         .unwrap_or_else(|| panic!("no visible text {needle:?} in subtree {root:?}"));
-    let slot_ty = widget_ref(h)
-        .view()
-        .slot_pool()
-        .slots()
-        .iter()
-        .find(|s| is_descendant(h.window(), node.id, s.root()))
-        .map_or(0.0, |s| s.translate_y());
+    let r = h.visual_rect_of(node.id);
     h.click(
-        node.x + node.width * 0.5,
-        node.y + slot_ty + node.height * 0.5,
+        r.origin.x.value() + r.size.width.value() * 0.5,
+        r.origin.y.value() + r.size.height.value() * 0.5,
     );
     h.pump_frames(6, 16.6);
 }

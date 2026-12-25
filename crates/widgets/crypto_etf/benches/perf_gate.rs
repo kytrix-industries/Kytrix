@@ -35,10 +35,10 @@ use widget_crypto_etf::{
     config::{CryptoEtfConfig, EtfBarMode, EtfGranularity, EtfMaPeriod, EtfWindow},
     model::{EtfAsset, EtfSnapshot},
     scene::{
-        EtfSceneScratch, FlowBaseSceneInput, IssuersBaseSceneInput, build_flow_base_scene,
-        build_issuers_base_scene,
+        EtfSceneScratch, FlowBaseSceneInput, HUD_TOP_CLEARANCE_PX, IssuersBaseSceneInput,
+        build_flow_base_scene, build_issuers_base_scene, make_plot_rect,
     },
-    viewport::EtfViewport,
+    viewport::{EtfViewport, window_preset_bar_range},
     widget::CryptoEtfWidget,
 };
 
@@ -317,6 +317,84 @@ fn run_perf_gate() {
         black_box(out.did_layout);
     });
 
+    let (flow_bar_cx, flow_bar_step) = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<CryptoEtfWidget>(&pane_id)
+            .expect("crypto_etf");
+        let len = w.projection().expect("proj").bars.len();
+        let plot = make_plot_rect(flow_canvas.width, flow_canvas.height);
+        let x_proj = w.viewport().x_projection(len, plot.x, plot.width);
+        let vis = x_proj.visible_range(len);
+        let mid = (vis.start + vis.end) / 2;
+        (
+            flow_canvas.x + x_proj.index_to_x(mid),
+            x_proj.step_px as f32,
+        )
+    };
+    let flow_dx = (flow_bar_step * 0.25).clamp(1.0, 4.0);
+    let flow_cy = flow_canvas.y + HUD_TOP_CLEARANCE_PX + 80.0;
+    harness.hover(flow_bar_cx - flow_dx, flow_cy);
+    harness.pump_until_idle(20);
+
+    let mut fx_step = 0usize;
+    suite.measure_us(
+        "crypto_etf_flow_hover_same_bar_x_motion_only_us",
+        5,
+        25,
+        1_000.0,
+        || {
+            fx_step += 1;
+            let x = if !fx_step.is_multiple_of(2) {
+                flow_bar_cx + flow_dx
+            } else {
+                flow_bar_cx - flow_dx
+            };
+            harness.headless.inject_input(
+                harness.win,
+                InputKind::PointerMove {
+                    position: LogicalPoint::new(px(x), px(flow_cy)),
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let out = harness.pump_frame(16.6);
+            assert!(out.motion_only_update && !out.did_layout && !out.did_paint);
+            black_box(out.render_stats.draw_calls);
+        },
+    );
+
+    let mut fxy_step = 0usize;
+    suite.measure_us(
+        "crypto_etf_flow_hover_same_bar_cursor_follow_us",
+        5,
+        25,
+        2_000.0,
+        || {
+            fxy_step += 1;
+            let x = if fxy_step.is_multiple_of(2) {
+                flow_bar_cx + flow_dx
+            } else {
+                flow_bar_cx - flow_dx
+            };
+            let y = flow_canvas.y
+                + HUD_TOP_CLEARANCE_PX
+                + 20.0
+                + ((fxy_step * 17) as f32
+                    % (flow_canvas.height - HUD_TOP_CLEARANCE_PX - 40.0).max(20.0));
+            harness.headless.inject_input(
+                harness.win,
+                InputKind::PointerMove {
+                    position: LogicalPoint::new(px(x), px(y)),
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let out = harness.pump_frame(16.6);
+            assert!(!out.did_layout);
+            black_box(out.render_stats.draw_calls);
+        },
+    );
+
     harness.hover(4.0, 4.0);
     harness.pump_until_idle(120);
 
@@ -453,6 +531,63 @@ fn run_perf_gate() {
         let out = harness.pump_frame(16.6);
         black_box(out.did_layout);
     });
+
+    let (issuers_day_cx, issuers_day_step) = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<CryptoEtfWidget>(&pane_id)
+            .expect("crypto_etf");
+        let proj = w.projection().expect("proj");
+        let range = if w.viewport().custom_zoom {
+            w.visible_range()
+        } else {
+            window_preset_bar_range(w.config().window, &proj.bars)
+        };
+        let day_count = proj.bars[range.end - 1].end_day - proj.bars[range.start].start_day;
+        let plot = make_plot_rect(issuers_canvas.width, issuers_canvas.height);
+        let x_proj = EtfViewport {
+            visible_bars: day_count.max(1) as f64,
+            right_offset: 0.0,
+            custom_zoom: false,
+        }
+        .x_projection(day_count, plot.x, plot.width);
+        let mid_rel = day_count / 2;
+        (
+            issuers_canvas.x + x_proj.index_to_x(mid_rel),
+            x_proj.step_px as f32,
+        )
+    };
+    let issuers_dx = (issuers_day_step * 0.25).clamp(1.0, 4.0);
+    let issuers_cy = issuers_canvas.y + HUD_TOP_CLEARANCE_PX + 60.0;
+    harness.hover(issuers_day_cx - issuers_dx, issuers_cy);
+    harness.pump_until_idle(20);
+
+    let mut ix_step = 0usize;
+    suite.measure_us(
+        "crypto_etf_issuers_hover_same_day_x_motion_only_us",
+        5,
+        25,
+        1_000.0,
+        || {
+            ix_step += 1;
+            let x = if !ix_step.is_multiple_of(2) {
+                issuers_day_cx + issuers_dx
+            } else {
+                issuers_day_cx - issuers_dx
+            };
+            harness.headless.inject_input(
+                harness.win,
+                InputKind::PointerMove {
+                    position: LogicalPoint::new(px(x), px(issuers_cy)),
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let out = harness.pump_frame(16.6);
+            assert!(out.motion_only_update && !out.did_layout && !out.did_paint);
+            black_box(out.render_stats.draw_calls);
+        },
+    );
 
     harness.hover(4.0, 4.0);
     harness.pump_until_idle(120);

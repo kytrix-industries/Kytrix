@@ -1818,7 +1818,7 @@ fn author_hover_card_status_badges_anchor_stability_and_unmount_cleanup() {
         "expected Paused status badge, got {t_paused:?}"
     );
 
-    let rect_before = h.rect_of(hover_root);
+    let rect_before = h.visual_rect_of(hover_root);
     click_text_in_subtree(&mut h, hover_root, "Mark as VIP");
     h.pump_until_idle(40);
     assert!(widget_ref(&h).view().hover_card().is_visible());
@@ -1832,7 +1832,7 @@ fn author_hover_card_status_badges_anchor_stability_and_unmount_cleanup() {
         !t_vip.iter().any(|t| t == "Mark as VIP"),
         "expected Mark as VIP label to toggle after HoverToggleVip, got {t_vip:?}"
     );
-    let rect_after = h.rect_of(hover_root);
+    let rect_after = h.visual_rect_of(hover_root);
     assert!(
         (rect_after.origin.x.value() - rect_before.origin.x.value()).abs() <= 1.0
             && (rect_after.origin.y.value() - rect_before.origin.y.value()).abs() <= 1.0,

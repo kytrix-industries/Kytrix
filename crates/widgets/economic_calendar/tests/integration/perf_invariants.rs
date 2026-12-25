@@ -1643,3 +1643,285 @@ fn cal_scroll_skips_engine_rebuild_and_footer_sync() {
     assert_eq!(counters.footer_syncs, 0);
     assert_eq!(counters.slot_pool_rebuilds, 0);
 }
+
+#[test]
+fn econ_cal_chart_same_point_cursor_follow_motion_only_zero_paint_zero_layout() {
+    EconomicCalendarWidget::reset_render_counters();
+    let today = default_today();
+    let now = default_now_ms(today);
+    let (ws, we) = week_bounds(today);
+    let events = vec![
+        EventBuilder::new("ev_chart_m", today, Some(13 * 3_600), "US Core CPI")
+            .series(Some("ser_cpi_m"))
+            .actual(Some(metric("3.2%", Some(3.2), Some("%"))))
+            .build(),
+    ];
+    let hub = setup_hub(Some(EconomicCalendarSnapshot {
+        window_start: ws,
+        window_end: we,
+        events,
+        updated_at_ms: now,
+    }));
+    seed_detail(
+        &hub,
+        "ser_cpi_m",
+        make_detail("ev_chart_m", Some("ser_cpi_m"), today, 60),
+    );
+    let clock = Arc::new(ManualCalendarClock::new(now));
+    let sound = make_test_audio_hub();
+    let mut h = make_calendar_harness(
+        hub,
+        clock,
+        sound,
+        EconomicCalendarConfig::default(),
+        (1100.0, 760.0),
+        Some("acct_1"),
+    );
+    wait_until_loaded(&mut h);
+
+    let slot = find_slot_for_event(&h, "ev_chart_m").expect("ev_chart_m slot");
+    click_slot_visual(&mut h, slot);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness)
+            .view()
+            .dock_inspector()
+            .chart_points_len()
+            > 0
+    });
+    h.pump_until_idle(40);
+
+    let (plot_box, pt_x, builds_before) = {
+        let insp = widget_ref(&h).view().dock_inspector();
+        (
+            insp.plot_box_node(),
+            insp.chart_point_x(2).expect("pt 2"),
+            insp.chart_build_count(),
+        )
+    };
+    let plot_rect = h.rect_of(plot_box);
+    let base_x = plot_rect.origin.x.value() + pt_x;
+    let base_y = plot_rect.origin.y.value() + 30.0;
+    h.hover(base_x, base_y);
+    h.pump_until_idle(20);
+
+    let card_root = widget_ref(&h)
+        .view()
+        .dock_inspector()
+        .chart_hover_card_root()
+        .expect("chart hover card");
+    EconomicCalendarWidget::reset_render_counters();
+    let base_nodes = h.dom_nodes().len();
+    let rebuilds_before = h.headless.batch_rebuilds(h.win);
+    let mut prev_rect = h.visual_rect_of(card_root);
+
+    for step in 1..=10usize {
+        let cy = base_y + (step as f32) * 8.0;
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(base_x), px(cy)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = h.pump_frame(16.6);
+        assert!(
+            !out.did_layout && !out.did_paint && out.motion_only_update,
+            "step {step} expected motion_only_update: did_layout={} did_paint={} motion_only={}",
+            out.did_layout,
+            out.did_paint,
+            out.motion_only_update
+        );
+        assert_eq!(h.headless.batch_rebuilds(h.win) - rebuilds_before, 0);
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+        let next_rect = h.visual_rect_of(card_root);
+        assert!((next_rect.origin.y.value() - cy).abs() <= 1.0);
+        assert_ne!(next_rect.origin.y, prev_rect.origin.y);
+        prev_rect = next_rect;
+    }
+
+    assert_eq!(
+        widget_ref(&h).view().dock_inspector().chart_build_count(),
+        builds_before
+    );
+    assert_eq!(
+        EconomicCalendarWidget::render_counters().chart_base_rebuilds,
+        0
+    );
+}
+
+#[test]
+fn econ_cal_modal_chart_same_point_cursor_follow_motion_only() {
+    EconomicCalendarWidget::reset_render_counters();
+    let today = default_today();
+    let now = default_now_ms(today);
+    let (ws, we) = week_bounds(today);
+    let events = vec![
+        EventBuilder::new("ev_modal_m", today, Some(13 * 3_600), "US Core CPI")
+            .series(Some("ser_modal_m"))
+            .actual(Some(metric("3.2%", Some(3.2), Some("%"))))
+            .build(),
+    ];
+    let hub = setup_hub(Some(EconomicCalendarSnapshot {
+        window_start: ws,
+        window_end: we,
+        events,
+        updated_at_ms: now,
+    }));
+    seed_detail(
+        &hub,
+        "ser_modal_m",
+        make_detail("ev_modal_m", Some("ser_modal_m"), today, 60),
+    );
+    let clock = Arc::new(ManualCalendarClock::new(now));
+    let sound = make_test_audio_hub();
+    let mut h = make_calendar_harness(
+        hub,
+        clock,
+        sound,
+        EconomicCalendarConfig::default(),
+        (680.0, 760.0),
+        Some("acct_1"),
+    );
+    wait_until_loaded(&mut h);
+
+    let slot = find_slot_for_event(&h, "ev_modal_m").expect("ev_modal_m slot");
+    click_slot_visual(&mut h, slot);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).is_modal_inspector_open() && widget_ref(harness).detail_cache_len() == 1
+    });
+    h.pump_until_idle(40);
+
+    let modal_panel = widget_ref(&h).modal_root_node().expect("modal panel");
+    let plot_box = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible && n.kind == "Chart" && {
+                let mut cur = Some(n.id);
+                let mut inside = false;
+                while let Some(c) = cur {
+                    if c == modal_panel {
+                        inside = true;
+                        break;
+                    }
+                    cur = h.window().parent(c);
+                }
+                inside
+            }
+        })
+        .and_then(|n| h.window().parent(n.id))
+        .expect("modal plot_box");
+    let plot_rect = h.rect_of(plot_box);
+    let base_x = plot_rect.origin.x.value() + plot_rect.size.width.value() * 0.25;
+    let base_y = plot_rect.origin.y.value() + 30.0;
+    h.hover(base_x, base_y);
+    h.pump_until_idle(20);
+
+    let modal_card = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && n.parent == Some(h.window().portal_root())
+                && h.window().node_motion(n.id).opacity.unwrap_or(1.0) > 0.01
+                && n.id != h.window().parent(modal_panel).unwrap()
+        })
+        .expect("modal chart hover card")
+        .id;
+
+    EconomicCalendarWidget::reset_render_counters();
+    let base_nodes = h.dom_nodes().len();
+    let rebuilds_before = h.headless.batch_rebuilds(h.win);
+    let mut prev_rect = h.visual_rect_of(modal_card);
+
+    for step in 1..=10usize {
+        let cy = base_y + (step as f32) * 8.0;
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(base_x), px(cy)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = h.pump_frame(16.6);
+        assert!(
+            !out.did_layout && !out.did_paint && out.motion_only_update,
+            "modal step {step} expected motion_only_update: did_layout={} did_paint={} motion_only={}",
+            out.did_layout,
+            out.did_paint,
+            out.motion_only_update
+        );
+        assert_eq!(h.headless.batch_rebuilds(h.win) - rebuilds_before, 0);
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+        let next_rect = h.visual_rect_of(modal_card);
+        assert!((next_rect.origin.y.value() - cy).abs() <= 1.0);
+        assert_ne!(next_rect.origin.y, prev_rect.origin.y);
+        prev_rect = next_rect;
+    }
+
+    assert_eq!(
+        EconomicCalendarWidget::render_counters().chart_base_rebuilds,
+        0
+    );
+}
+
+#[test]
+fn econ_cal_row_hover_same_row_cursor_follow_motion_only_zero_churn() {
+    let (mut h, _, _, _) = build_4k_harness((1000.0, 700.0));
+    let ev_slot = first_visible_event_slot(&h);
+    let root = widget_ref(&h)
+        .view()
+        .row_slot_root(ev_slot)
+        .expect("ev root");
+    let r = h.rect_of(root);
+    let (_, cy) = slot_visual_center(&h, ev_slot);
+    let start_x = r.origin.x.value() + 100.0;
+
+    h.hover(start_x, cy - 4.0);
+    h.pump_until_idle(40);
+    let card_root = widget_ref(&h)
+        .view()
+        .row_hover_card_root()
+        .expect("row hover card");
+
+    EconomicCalendarWidget::reset_render_counters();
+    let base_nodes = h.dom_nodes().len();
+    let rebuilds_before = h.headless.batch_rebuilds(h.win);
+    let mut prev_rect = h.visual_rect_of(card_root);
+
+    for step in 1..=10usize {
+        let px_x = start_x + (step as f32) * 20.0;
+        let px_y = cy - 4.0 + ((step % 3) as f32) * 3.0;
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(px_x), px(px_y)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = h.pump_frame(16.6);
+        assert!(
+            !out.did_layout && !out.did_paint && out.motion_only_update,
+            "row follow step {step} expected motion_only_update: did_layout={} did_paint={} motion_only={}",
+            out.did_layout,
+            out.did_paint,
+            out.motion_only_update
+        );
+        assert_eq!(h.headless.batch_rebuilds(h.win) - rebuilds_before, 0);
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+        let next_rect = h.visual_rect_of(card_root);
+        assert!((next_rect.origin.x.value() - (px_x + 12.0)).abs() <= 1.0);
+        assert!((next_rect.origin.y.value() - px_y).abs() <= 1.0);
+        assert_ne!(next_rect.origin.x, prev_rect.origin.x);
+        prev_rect = next_rect;
+    }
+
+    assert_eq!(
+        EconomicCalendarWidget::render_counters().slot_pool_rebuilds,
+        0
+    );
+    assert_eq!(
+        EconomicCalendarWidget::render_counters().hover_card_rebuilds,
+        0
+    );
+}

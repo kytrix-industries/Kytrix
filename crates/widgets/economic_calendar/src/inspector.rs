@@ -136,7 +136,6 @@ struct PastRowDom {
 #[derive(Clone, Copy)]
 struct ChartHoverCardDom {
     handle: PersistentHoverCardHandle,
-    surface_painted: bool,
     title: NodeId,
     lbl_actual: NodeId,
     lbl_forecast: NodeId,
@@ -159,8 +158,8 @@ impl ChartHoverCardDom {
         let surprise_lbl = lang.text("widget.economic_calendar.surprise");
 
         let handle = HoverCard::new()
-            .side(PopupSide::Bottom)
-            .align(PopupAlign::Center)
+            .side(PopupSide::Right)
+            .align(PopupAlign::Start)
             .offset(12.0)
             .margin(8.0)
             .width(px(HOVER_CARD_WIDTH_PX))
@@ -220,9 +219,6 @@ impl ChartHoverCardDom {
                 nodes = Some([title, la, lf, lp, ls_node, va, vf, vp, vs]);
             });
 
-        let _ = ui
-            .window
-            .set_visual_style(handle.root(), VisualStyle::default().with_opacity(0.0));
         let [
             title,
             lbl_actual,
@@ -237,7 +233,6 @@ impl ChartHoverCardDom {
 
         Self {
             handle,
-            surface_painted: false,
             title,
             lbl_actual,
             lbl_forecast,
@@ -257,10 +252,6 @@ impl ChartHoverCardDom {
         point: &crate::chart::ChartPointGeom,
         screen_pos: LogicalPoint,
     ) {
-        if !self.surface_painted {
-            self.surface_painted = true;
-            self.handle.apply_theme(window, theme);
-        }
         let title_str = match &point.reference {
             Some(r) if !r.trim().is_empty() => {
                 format_smolstr!("{} ({})", point.date_label, r.trim())
@@ -282,6 +273,10 @@ impl ChartHoverCardDom {
         self.handle.show_at_point(window, screen_pos, None, theme);
     }
 
+    fn move_to(&mut self, window: &mut Window, theme: &Theme, screen_pos: LogicalPoint) {
+        self.handle.show_at_point(window, screen_pos, None, theme);
+    }
+
     fn hide(&mut self, window: &mut Window, theme: &Theme) {
         self.handle.hide(window, theme);
     }
@@ -292,9 +287,7 @@ impl ChartHoverCardDom {
         theme: &Theme,
         lang: &LanguageState,
     ) {
-        if self.surface_painted {
-            self.handle.apply_theme(window, theme);
-        }
+        self.handle.apply_theme(window, theme);
         let p = theme.palette;
         window.set_text_color(self.title, p.text_primary);
         window.set_text_color(self.lbl_actual, p.text_muted);
@@ -323,7 +316,6 @@ impl ChartHoverCardDom {
 
     fn unmount(&mut self, window: &mut Window) {
         self.handle.unmount(window);
-        self.surface_painted = false;
     }
 }
 
@@ -377,6 +369,7 @@ pub struct InspectorBodyDom {
     chart_hover: ChartHoverCardDom,
     chart_geom: CachedChartGeometry,
     hovered_point_idx: Option<usize>,
+    last_hover_cursor: Option<LogicalPoint>,
     last_detail_arc: Option<Arc<EconomicCalendarDetail>>,
     last_detail_hash: u64,
     last_past_table_arc: Option<Arc<EconomicCalendarDetail>>,
@@ -851,6 +844,7 @@ impl InspectorBodyDom {
 
         let last_reported_size = Rc::new(Cell::new((0.0_f32, 0.0_f32)));
         let q_layout = Rc::clone(&actions);
+        let disp_layout = dispatcher.clone();
         ui.window.on_layout_change(plot_box, move |geom, _| {
             let w = geom.world_rect.size.width.value();
             let h = geom.world_rect.size.height.value();
@@ -863,9 +857,23 @@ impl InspectorBodyDom {
                 q_layout
                     .borrow_mut()
                     .push(InspectorAction::PlotLayoutChanged);
-                dispatcher.wake();
+                disp_layout.wake();
             }
         });
+
+        let last_scroll_y = Cell::new(0.0_f32);
+        let q_scroll_hide = Rc::clone(&actions);
+        ui.window
+            .on_scroll_change_owned(scroll_area.viewport(), plot_box, move |st, _| {
+                let y = st.offset.y.0;
+                if y.is_finite() && (y - last_scroll_y.get()).abs() > 0.25 {
+                    last_scroll_y.set(y);
+                    q_scroll_hide
+                        .borrow_mut()
+                        .push(InspectorAction::ChartHoverLeave);
+                    dispatcher.wake();
+                }
+            });
 
         let q_hover = Rc::clone(&actions);
         let q_leave = Rc::clone(&actions);
@@ -1144,6 +1152,7 @@ impl InspectorBodyDom {
             chart_hover,
             chart_geom: CachedChartGeometry::new(),
             hovered_point_idx: None,
+            last_hover_cursor: None,
             last_detail_arc: None,
             last_detail_hash: 0,
             last_past_table_arc: None,
@@ -1388,6 +1397,7 @@ impl InspectorBodyDom {
             if rebuilt {
                 crate::view::bump_chart_base_rebuild();
                 self.hovered_point_idx = None;
+                self.last_hover_cursor = None;
                 window.set_chart(self.base_chart_node, self.chart_geom.take_base_content());
                 window.set_chart(self.crosshair_chart_node, ChartContent::default());
                 self.chart_hover.hide(window, theme);
@@ -1413,6 +1423,7 @@ impl InspectorBodyDom {
                 let _ = window.set_layout_style(self.past_card, ls().display_none());
                 self.chart_geom.clear();
                 self.hovered_point_idx = None;
+                self.last_hover_cursor = None;
                 self.last_detail_arc = None;
                 self.last_detail_hash = 0;
                 self.last_past_table_arc = None;
@@ -1547,6 +1558,10 @@ impl InspectorBodyDom {
         theme: &Theme,
         screen_pos: LogicalPoint,
     ) {
+        if !(screen_pos.x.0.is_finite() && screen_pos.y.0.is_finite()) {
+            self.clear_chart_hover(window, theme);
+            return;
+        }
         let r = window.node_screen_rect(self.plot_box);
         let rw = r.size.width.value();
         let rh = r.size.height.value();
@@ -1560,30 +1575,31 @@ impl InspectorBodyDom {
             self.clear_chart_hover(window, theme);
             return;
         };
-        if self.hovered_point_idx == Some(idx) {
+        if self.hovered_point_idx == Some(idx) && self.chart_hover.handle.is_visible() {
+            if let Some(prev) = self.last_hover_cursor
+                && (screen_pos.x.0 - prev.x.0).abs() < 0.5
+                && (screen_pos.y.0 - prev.y.0).abs() < 0.5
+            {
+                return;
+            }
+            self.last_hover_cursor = Some(screen_pos);
+            self.chart_hover.move_to(window, theme, screen_pos);
             return;
         }
+        let Some(point) = self.chart_geom.points.get(idx) else {
+            self.clear_chart_hover(window, theme);
+            return;
+        };
         self.hovered_point_idx = Some(idx);
+        self.last_hover_cursor = Some(screen_pos);
         let overlay = self.chart_geom.build_crosshair_overlay(idx, theme);
         window.set_chart(self.crosshair_chart_node, overlay);
-        if let Some(point) = self.chart_geom.points.get(idx) {
-            let anchor_y = point
-                .actual_y
-                .or(point.forecast_y)
-                .or(point.surprise_y)
-                .unwrap_or(self.chart_geom.main_plot.y + self.chart_geom.main_plot.height * 0.5);
-            let anchor_pos = LogicalPoint::new(
-                px(r.origin.x.value() + point.x),
-                px(r.origin.y.value() + anchor_y),
-            );
-            self.chart_hover
-                .show_point(window, theme, point, anchor_pos);
-        } else {
-            self.clear_chart_hover(window, theme);
-        }
+        self.chart_hover
+            .show_point(window, theme, point, screen_pos);
     }
 
     pub fn clear_chart_hover(&mut self, window: &mut Window, theme: &Theme) {
+        self.last_hover_cursor = None;
         if self.hovered_point_idx.take().is_some() {
             window.set_chart(self.crosshair_chart_node, ChartContent::default());
         }

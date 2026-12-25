@@ -597,6 +597,37 @@ fn main() {
     harness.hover(4.0, 4.0);
     harness.pump_until_idle(180);
 
+    let same_row_base = slot_center(&harness);
+    harness.hover(same_row_base.x.value(), same_row_base.y.value());
+    harness.pump_until_idle(40);
+    let mut same_row_step = 0usize;
+    suite.measure_us(
+        "econ_cal_row_hover_same_row_follow_motion_only_us",
+        3,
+        21,
+        250.0,
+        || {
+            same_row_step += 1;
+            let dx = ((same_row_step % 10) as f32 - 4.5) * 8.0;
+            let dy = ((same_row_step % 3) as f32 - 1.0) * 3.0;
+            harness.headless.inject_input(
+                harness.win,
+                InputKind::PointerMove {
+                    position: LogicalPoint::new(
+                        px(same_row_base.x.value() + dx),
+                        px(same_row_base.y.value() + dy),
+                    ),
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let out = harness.pump_frame(16.6);
+            assert!(out.motion_only_update && !out.did_layout && !out.did_paint);
+            black_box(out.motion_only_update);
+        },
+    );
+    harness.hover(4.0, 4.0);
+    harness.pump_until_idle(180);
+
     let mut toggle_w = false;
     suite.measure_us(
         "econ_cal_width_tier_resize_frame_us",
@@ -750,6 +781,38 @@ fn main() {
             black_box(out.did_paint);
         },
     );
+
+    let same_pt_x = plot_rect.origin.x.value()
+        + widget_ref(&harness, &pane_id)
+            .view()
+            .dock_inspector()
+            .chart_point_x(2)
+            .expect("pt 2");
+    let same_pt_base_y = plot_rect.origin.y.value() + 30.0;
+    harness.hover(same_pt_x, same_pt_base_y);
+    harness.pump_until_idle(40);
+    let mut same_pt_step = 0usize;
+    suite.measure_us(
+        "econ_cal_chart_same_point_follow_motion_only_us",
+        3,
+        21,
+        250.0,
+        || {
+            same_pt_step += 1;
+            let cy = same_pt_base_y + ((same_pt_step % 16) as f32) * 5.0;
+            harness.headless.inject_input(
+                harness.win,
+                InputKind::PointerMove {
+                    position: LogicalPoint::new(px(same_pt_x), px(cy)),
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let out = harness.pump_frame(16.6);
+            assert!(out.motion_only_update && !out.did_layout && !out.did_paint);
+            black_box(out.motion_only_update);
+        },
+    );
+
     harness.hover(4.0, 4.0);
     harness.pump_until_idle(180);
 
@@ -827,19 +890,14 @@ fn main() {
     harness.pump_until_idle(180);
     let modal_click_pos = slot_center(&harness);
     harness.click(modal_click_pos.x.value(), modal_click_pos.y.value());
-    harness.pump_until(Duration::from_secs(3), |h| {
-        widget_ref(h, &pane_id).is_modal_inspector_open()
-            && widget_ref(h, &pane_id).detail_cache_len() > 0
-    });
-    harness.pump_until_idle(180);
-
-    let modal_panel = widget_ref(&harness, &pane_id)
-        .modal_root_node()
-        .expect("modal panel");
-    let modal_plot_box = {
-        let win = harness.window();
-        let chart_node = harness
-            .dom_nodes()
+    let find_modal_chart_node = |h: &WidgetHarness| {
+        let w = widget_ref(h, &pane_id);
+        if !w.is_modal_inspector_open() {
+            return None;
+        }
+        let modal_panel = w.modal_root_node()?;
+        let win = h.window();
+        h.dom_nodes()
             .into_iter()
             .find(|n| {
                 n.visible && n.kind == "Chart" && {
@@ -855,9 +913,16 @@ fn main() {
                     inside
                 }
             })
-            .expect("modal chart node")
-            .id;
-        win.parent(chart_node).expect("modal plot_box")
+            .map(|n| n.id)
+    };
+    harness.pump_until(Duration::from_secs(3), |h| {
+        find_modal_chart_node(h).is_some()
+    });
+    harness.pump_until_idle(180);
+
+    let modal_plot_box = {
+        let chart_node = find_modal_chart_node(&harness).expect("modal chart node");
+        harness.window().parent(chart_node).expect("modal plot_box")
     };
     let modal_plot_rect = harness.rect_of(modal_plot_box);
     let mut modal_scrub_step = 0usize;

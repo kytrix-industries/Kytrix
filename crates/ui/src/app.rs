@@ -618,9 +618,12 @@ impl Window {
         self.set_z_index(node, layer as i32);
     }
     pub(crate) fn set_z_index(&mut self, node: NodeId, z: i32) {
-        if let Ok(r) = self.tree.rare_mut(node) {
+        if let Ok(r) = self.tree.rare_mut(node)
+            && r.z_index != z
+        {
             r.z_index = z;
             self.tree.mark_dirty(node, DirtyFlags::PAINT);
+            self.pacer.request_redraw();
         }
     }
     pub(crate) fn node_z_index(&self, node: NodeId) -> i32 {
@@ -1846,6 +1849,19 @@ impl Window {
             .map_or(LogicalRect::ZERO, |g| g.world_rect);
         let (sx, sy) = self.ancestor_scroll(node);
         r.origin = LogicalPoint::new(px(r.origin.x.0 - sx), px(r.origin.y.0 - sy));
+        r
+    }
+    pub fn node_visual_rect(&self, node: NodeId) -> LogicalRect {
+        let mut r = self.node_screen_rect(node);
+        let (mut tx, mut ty) = (0.0f32, 0.0f32);
+        let mut cur = Some(node);
+        while let Some(n) = cur {
+            let m = self.timeline.node_motion(n);
+            tx += fin_f32(m.translate.x, 0.0);
+            ty += fin_f32(m.translate.y, 0.0);
+            cur = self.tree.parent(n);
+        }
+        r.origin = LogicalPoint::new(px(r.origin.x.0 + tx), px(r.origin.y.0 + ty));
         r
     }
     pub fn capture_pointer(&mut self, node: NodeId) {
@@ -3425,7 +3441,8 @@ impl Window {
             || (self.scene_dirty
                 && self.tree.dirty.paint_nodes.is_empty()
                 && self.tree.dirty.removed_rects.is_empty()
-                && self.tree.dirty.layout_roots.is_empty());
+                && self.tree.dirty.layout_roots.is_empty()
+                && self.pending_popup_damage.is_none());
         let mut tracked_dirty: SmallVec<[NodeId; 16]> = SmallVec::new();
         let mut damage: Option<[f32; 4]> = None;
         let pre_paint_len = self.tree.dirty.paint_nodes.len();
@@ -3476,25 +3493,36 @@ impl Window {
                         break;
                     }
                     let pad = self.node_visual_pad(n, dpr);
+                    let (snap, has_binding, _, _) = if has_anc_tf {
+                        self.timeline.node_paint_motion(n)
+                    } else {
+                        (NodeMotionSnapshot::IDENTITY, false, false, false)
+                    };
                     let anc_aff = if has_anc_tf {
                         self.ancestor_phys_affine(n, dpr)
                     } else {
                         Affine2D::IDENTITY
                     };
                     let transform_changed = |r: [f32; 4]| {
-                        if anc_aff.is_identity() {
+                        let eff_aff = if has_anc_tf {
+                            self.local_phys_affine(n, r, snap, has_binding, dpr)
+                                .then(anc_aff)
+                        } else {
+                            Affine2D::IDENTITY
+                        };
+                        if eff_aff.is_identity() {
                             [r[0] - pad, r[1] - pad, r[2] + pad * 2.0, r[3] + pad * 2.0]
-                        } else if anc_aff.m00 != 1.0
-                            || anc_aff.m01 != 0.0
-                            || anc_aff.m10 != 0.0
-                            || anc_aff.m11 != 1.0
+                        } else if eff_aff.m00 != 1.0
+                            || eff_aff.m01 != 0.0
+                            || eff_aff.m10 != 0.0
+                            || eff_aff.m11 != 1.0
                         {
                             outset_rect_raw(
-                                transform_phys_rect(outset_rect_raw(r, [pad; 4]), anc_aff),
+                                transform_phys_rect(outset_rect_raw(r, [pad; 4]), eff_aff),
                                 [2.0; 4],
                             )
                         } else {
-                            outset_rect_raw(transform_phys_rect(r, anc_aff), [pad; 4])
+                            outset_rect_raw(transform_phys_rect(r, eff_aff), [pad; 4])
                         }
                     };
                     if prev_phys[2] > 0.0 && prev_phys[3] > 0.0 {

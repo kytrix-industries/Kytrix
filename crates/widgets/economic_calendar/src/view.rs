@@ -508,8 +508,7 @@ struct StickyHeaderDom {
 }
 
 struct RowHoverCardDom {
-    handle: PersistentHoverCardHandle,
-    surface_painted: bool,
+    handle: Rc<Cell<PersistentHoverCardHandle>>,
     title: NodeId,
     meta_row: NodeId,
     imp_wrap: NodeId,
@@ -553,7 +552,7 @@ impl RowHoverCardDom {
         let handle = HoverCard::new()
             .side(PopupSide::Right)
             .align(PopupAlign::Start)
-            .offset(8.0)
+            .offset(12.0)
             .margin(8.0)
             .width(px(HOVER_CARD_WIDTH_PX))
             .padding(LogicalEdges::all(sp.sm))
@@ -719,10 +718,6 @@ impl RowHoverCardDom {
                 ));
             });
 
-        let _ = ui
-            .window
-            .set_visual_style(handle.root(), VisualStyle::default().with_opacity(0.0));
-
         let (
             [
                 title,
@@ -747,6 +742,8 @@ impl RowHoverCardDom {
             imp_bars,
         ) = captured.expect("row hover card nodes");
 
+        let root_id = handle.root();
+        let handle = Rc::new(Cell::new(handle));
         let is_visible = Rc::new(Cell::new(false));
         let last_anchor_pos = Rc::new(Cell::new(None));
         let last_laid_out_h = Cell::new(0.0_f32);
@@ -755,8 +752,8 @@ impl RowHoverCardDom {
         let vis_cb = Rc::clone(&is_visible);
         let anchor_cb = Rc::clone(&last_anchor_pos);
         let th_cb = Rc::clone(&theme_ref);
-        let mut handle_cb = handle;
-        ui.window.on_layout_change(handle.root(), move |geom, win| {
+        let handle_cb = Rc::clone(&handle);
+        ui.window.on_layout_change(root_id, move |geom, win| {
             let h = geom.local_rect.size.height.value();
             if !h.is_finite() {
                 return;
@@ -767,14 +764,15 @@ impl RowHoverCardDom {
                     && let Some(pos) = anchor_cb.get()
                 {
                     let th = th_cb.borrow();
-                    handle_cb.show_at_point(win, pos, Some(geom.local_rect.size), &th);
+                    let mut cur = handle_cb.get();
+                    cur.show_at_point(win, pos, Some(geom.local_rect.size), &th);
+                    handle_cb.set(cur);
                 }
             }
         });
 
         Self {
             handle,
-            surface_painted: false,
             title,
             meta_row,
             imp_wrap,
@@ -820,9 +818,9 @@ impl RowHoverCardDom {
         now_ms: UnixMillis,
         screen_pos: LogicalPoint,
     ) {
-        if !self.surface_painted {
-            self.surface_painted = true;
-            self.handle.apply_theme(window, theme);
+        if !(screen_pos.x.0.is_finite() && screen_pos.y.0.is_finite()) {
+            self.hide(window, theme);
+            return;
         }
         {
             let mut tr_ref = self.theme_ref.borrow_mut();
@@ -844,6 +842,15 @@ impl RowHoverCardDom {
                     self.last_countdown = cd_str.clone();
                     window.set_text_paint_only(self.countdown, cd_str);
                 }
+            }
+            let moved = self.last_anchor_pos.get().is_none_or(|prev| {
+                (screen_pos.x.0 - prev.x.0).abs() >= 0.5 || (screen_pos.y.0 - prev.y.0).abs() >= 0.5
+            });
+            if moved {
+                self.last_anchor_pos.set(Some(screen_pos));
+                let mut h = self.handle.get();
+                h.show_at_point(window, screen_pos, None, theme);
+                self.handle.set(h);
             }
             return;
         }
@@ -990,13 +997,18 @@ impl RowHoverCardDom {
             }
         }
 
-        self.handle.show_at_point(window, screen_pos, None, theme);
+        let mut h = self.handle.get();
+        h.show_at_point(window, screen_pos, None, theme);
+        self.handle.set(h);
     }
 
     fn hide(&mut self, window: &mut Window, theme: &Theme) {
         self.is_visible.set(false);
         self.last_hovered_row = None;
-        self.handle.hide(window, theme);
+        self.last_anchor_pos.set(None);
+        let mut h = self.handle.get();
+        h.hide(window, theme);
+        self.handle.set(h);
     }
 
     fn apply_theme_and_locale(
@@ -1005,9 +1017,7 @@ impl RowHoverCardDom {
         theme: &Arc<Theme>,
         lang: &LanguageState,
     ) {
-        if self.surface_painted {
-            self.handle.apply_theme(window, theme);
-        }
+        self.handle.get().apply_theme(window, theme);
         let p = theme.palette;
         window.set_text_color(self.title, p.text_primary);
         window.set_text_color(self.meta_text, p.text_muted);
@@ -1062,8 +1072,10 @@ impl RowHoverCardDom {
 
     fn unmount(&mut self, window: &mut Window) {
         self.is_visible.set(false);
-        self.handle.unmount(window);
-        self.surface_painted = false;
+        self.last_anchor_pos.set(None);
+        let mut h = self.handle.get();
+        h.unmount(window);
+        self.handle.set(h);
     }
 }
 
@@ -1920,13 +1932,11 @@ impl EconomicCalendarView {
     }
 
     pub fn row_hover_card_root(&self) -> Option<NodeId> {
-        self.row_hover
-            .handle
-            .is_visible()
-            .then_some(self.row_hover.handle.root())
+        let h = self.row_hover.handle.get();
+        h.is_visible().then_some(h.root())
     }
 
-    pub const fn row_hover_card_nodes(
+    pub fn row_hover_card_nodes(
         &self,
     ) -> (
         NodeId,
@@ -1939,7 +1949,7 @@ impl EconomicCalendarView {
         NodeId,
     ) {
         (
-            self.row_hover.handle.root(),
+            self.row_hover.handle.get().root(),
             self.row_hover.title,
             self.row_hover.meta_row,
             self.row_hover.imp_wrap,
@@ -2688,7 +2698,7 @@ impl EconomicCalendarView {
             }
         }
 
-        if self.row_hover.handle.is_visible()
+        if self.row_hover.handle.get().is_visible()
             && let Some(eid) = self.row_hover.last_event_id.as_deref()
             && let Some(ev) = engine.active_dataset().and_then(|ds| ds.get_by_id(eid))
         {
@@ -2740,7 +2750,7 @@ impl EconomicCalendarView {
                 }
             }
 
-            if self.row_hover.handle.is_visible()
+            if self.row_hover.handle.get().is_visible()
                 && let Some(eid) = self.row_hover.last_event_id.as_deref()
                 && let Some(ev) = ds.get_by_id(eid)
                 && let Some(at) = ev.at_ms

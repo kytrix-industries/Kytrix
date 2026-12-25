@@ -19,6 +19,7 @@ use ui::{
     tree::NodeId,
 };
 use widget::{
+    contract::Widget,
     headless::{assertions::find_node_by_a11y, harness::WidgetHarness},
     persistence::{
         PaneContentSpec, PaneId, PaneSpec, VersionedWidgetConfig, WORKSPACES_SCHEMA_VERSION,
@@ -26,7 +27,12 @@ use widget::{
     },
     registry::WidgetRegistry,
 };
-use widget_crypto_etf::{config::CryptoEtfConfig, widget::CryptoEtfWidget};
+use widget_crypto_etf::{
+    config::CryptoEtfConfig,
+    scene::{HUD_TOP_CLEARANCE_PX, make_plot_rect},
+    viewport::{EtfViewport, window_preset_bar_range},
+    widget::CryptoEtfWidget,
+};
 
 fn build_stress_snapshot(days: usize, issuers: usize, extra_day: bool) -> CryptoEtfSnapshot {
     let tickers: Vec<SmolStr> = (0..issuers)
@@ -731,4 +737,173 @@ fn crypto_etf_tall_4k_ledger_scroll_zero_node_churn() {
     harness.pump_until_idle(180);
     churn = churn.max(harness.dom_nodes().len().abs_diff(baseline) as u64);
     assert_eq!(churn, 0);
+}
+
+#[test]
+fn crypto_etf_flow_same_bar_x_follow_motion_only_zero_paint_zero_layout() {
+    let (mut harness, _hub, pane_id, _ws_a, _ws_b) = spawn_stress_harness();
+    let canvas =
+        find_node_by_a11y(harness.window(), accesskit::Role::Canvas, "ETF chart").expect("canvas");
+    let (bar_cx, bar_step) = {
+        let w = etf_widget(&harness, &pane_id);
+        let len = w.projection().expect("proj").bars.len();
+        let plot = make_plot_rect(canvas.width, canvas.height);
+        let x_proj = w.viewport().x_projection(len, plot.x, plot.width);
+        let vis = x_proj.visible_range(len);
+        let mid = (vis.start + vis.end) / 2;
+        (canvas.x + x_proj.index_to_x(mid), x_proj.step_px as f32)
+    };
+    let dx = (bar_step * 0.25).clamp(1.0, 4.0);
+    let cy = canvas.y + HUD_TOP_CLEARANCE_PX + 80.0;
+    harness.hover(bar_cx - dx, cy);
+    harness.pump_until_idle(30);
+    assert!(etf_widget(&harness, &pane_id).is_flow_hover_card_visible());
+
+    let baseline = harness.dom_nodes().len();
+    let base_before = etf_widget(&harness, &pane_id).flow_base_builds();
+    let hover_updates_before = etf_widget(&harness, &pane_id).flow_hover_updates();
+    let card_root = etf_widget(&harness, &pane_id).flow_hover_card_root();
+
+    for step in 0..16usize {
+        let x = if step.is_multiple_of(2) {
+            bar_cx + dx
+        } else {
+            bar_cx - dx
+        };
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(x), px(cy)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        assert!(out.motion_only_update);
+        assert!(!out.did_paint);
+        assert!(!out.did_layout);
+        assert_eq!(harness.dom_nodes().len(), baseline);
+        let card_rect = harness.visual_rect_of(card_root);
+        assert!((card_rect.origin.x.value() - (x + 12.0)).abs() <= 1.5);
+    }
+    assert_eq!(
+        etf_widget(&harness, &pane_id).flow_base_builds(),
+        base_before
+    );
+    assert_eq!(
+        etf_widget(&harness, &pane_id).flow_hover_updates(),
+        hover_updates_before
+    );
+}
+
+#[test]
+fn crypto_etf_flow_same_bar_y_follow_zero_layout_zero_churn() {
+    let (mut harness, _hub, pane_id, _ws_a, _ws_b) = spawn_stress_harness();
+    let canvas =
+        find_node_by_a11y(harness.window(), accesskit::Role::Canvas, "ETF chart").expect("canvas");
+    let bar_cx = {
+        let w = etf_widget(&harness, &pane_id);
+        let len = w.projection().expect("proj").bars.len();
+        let plot = make_plot_rect(canvas.width, canvas.height);
+        let x_proj = w.viewport().x_projection(len, plot.x, plot.width);
+        let vis = x_proj.visible_range(len);
+        let mid = (vis.start + vis.end) / 2;
+        canvas.x + x_proj.index_to_x(mid)
+    };
+    let y_base = canvas.y + HUD_TOP_CLEARANCE_PX + 40.0;
+    harness.hover(bar_cx, y_base);
+    harness.pump_until_idle(30);
+    assert!(etf_widget(&harness, &pane_id).is_flow_hover_card_visible());
+
+    let baseline = harness.dom_nodes().len();
+    let base_before = etf_widget(&harness, &pane_id).flow_base_builds();
+    let hover_updates_before = etf_widget(&harness, &pane_id).flow_hover_updates();
+    let card_root = etf_widget(&harness, &pane_id).flow_hover_card_root();
+
+    for step in 1..=16usize {
+        let y = y_base + (step as f32) * 8.0;
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(bar_cx), px(y)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        assert!(!out.did_layout);
+        assert_eq!(harness.dom_nodes().len(), baseline);
+        let card_rect = harness.visual_rect_of(card_root);
+        assert!((card_rect.origin.y.value() - y).abs() <= 1.5);
+    }
+    assert_eq!(
+        etf_widget(&harness, &pane_id).flow_base_builds(),
+        base_before
+    );
+    assert_eq!(
+        etf_widget(&harness, &pane_id).flow_hover_updates(),
+        hover_updates_before
+    );
+}
+
+#[test]
+fn crypto_etf_issuers_same_day_x_follow_motion_only_zero_paint_zero_layout() {
+    let (mut harness, _hub, pane_id, _ws_a, _ws_b) = spawn_stress_harness();
+    harness.click_a11y(accesskit::Role::Tab, "Issuers");
+    harness.pump_until_idle(30);
+
+    let chart = find_node_by_a11y(
+        harness.window(),
+        accesskit::Role::Canvas,
+        "Cumulative comparison",
+    )
+    .expect("issuers chart");
+    let (day_cx, day_step) = {
+        let w = etf_widget(&harness, &pane_id);
+        let proj = w.projection().expect("proj");
+        let range = window_preset_bar_range(w.config().window, &proj.bars);
+        let day_count = proj.bars[range.end - 1].end_day - proj.bars[range.start].start_day;
+        let plot = make_plot_rect(chart.width, chart.height);
+        let x_proj = EtfViewport {
+            visible_bars: day_count.max(1) as f64,
+            right_offset: 0.0,
+            custom_zoom: false,
+        }
+        .x_projection(day_count, plot.x, plot.width);
+        let mid_rel = day_count / 2;
+        (chart.x + x_proj.index_to_x(mid_rel), x_proj.step_px as f32)
+    };
+    let dx = (day_step * 0.25).clamp(1.0, 4.0);
+    let cy = chart.y + HUD_TOP_CLEARANCE_PX + 60.0;
+    harness.hover(day_cx - dx, cy);
+    harness.pump_until_idle(30);
+    assert!(etf_widget(&harness, &pane_id).is_issuers_hover_card_visible());
+
+    let baseline = harness.dom_nodes().len();
+    let base_before = etf_widget(&harness, &pane_id).issuers_base_builds();
+    let card_root = etf_widget(&harness, &pane_id).issuers_hover_card_root();
+
+    for step in 0..16usize {
+        let x = if step.is_multiple_of(2) {
+            day_cx + dx
+        } else {
+            day_cx - dx
+        };
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(x), px(cy)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        assert!(out.motion_only_update);
+        assert!(!out.did_paint);
+        assert!(!out.did_layout);
+        assert_eq!(harness.dom_nodes().len(), baseline);
+        let card_rect = harness.visual_rect_of(card_root);
+        assert!((card_rect.origin.x.value() - (x + 12.0)).abs() <= 1.5);
+    }
+    assert_eq!(
+        etf_widget(&harness, &pane_id).issuers_base_builds(),
+        base_before
+    );
 }

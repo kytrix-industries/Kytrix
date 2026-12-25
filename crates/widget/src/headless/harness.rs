@@ -249,6 +249,10 @@ impl WidgetHarness {
             .world_rect
     }
 
+    pub fn visual_rect_of(&self, node: NodeId) -> LogicalRect {
+        self.window().node_visual_rect(node)
+    }
+
     pub fn click(&mut self, x: f32, y: f32) {
         self.headless.click(self.win, x, y);
         self.pump_frame(16.6);

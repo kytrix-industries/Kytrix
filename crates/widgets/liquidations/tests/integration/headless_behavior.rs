@@ -1394,7 +1394,7 @@ fn scroll_anchor_jump_pill_hover_card_context_menu_and_clipboard() {
     h.hover(cx, cy);
     h.pump_until_idle(30);
     assert!(widget_ref(&h).hover_card_visible());
-    let card_rect = h.rect_of(widget_ref(&h).hover_card_node().expect("hover card node"));
+    let card_rect = h.visual_rect_of(widget_ref(&h).hover_card_node().expect("hover card node"));
     let vp = h.window().viewport();
     assert!(card_rect.origin.x.value() >= 0.0);
     assert!(card_rect.origin.y.value() >= 0.0);

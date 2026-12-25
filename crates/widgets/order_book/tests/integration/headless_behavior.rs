@@ -1530,7 +1530,7 @@ fn range_mirror_hover_stability_under_live_deltas_scroll_rank_and_floating_card(
 
     assert!(harness.window().visual_style(card_root).unwrap().opacity > 0.99);
     assert!(harness.window().is_pointer_transparent(card_root));
-    let card_rect = harness.rect_of(card_root);
+    let card_rect = harness.visual_rect_of(card_root);
     assert!(
         card_rect.origin.x.value() + card_rect.size.width.value() <= bids_list.x + 1.0,
         "hover summary card must dock cleanly to left outside right-hand pane: card={card_rect:?} pane_x={}",

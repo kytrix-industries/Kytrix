@@ -56,7 +56,7 @@ use crate::{
         edit::TextEditor,
         shaper::{TextAlign, TextContent, TextShaper, TextSpan, TextStore, TextStyle},
     },
-    theme::{ControlSize, Theme, ThemeConfig},
+    theme::{ControlSize, OverlaySurfaceRole, Theme, ThemeConfig},
     tooltip::{TooltipContent, mount_tooltip_nodes},
     tree::{
         ChartNodeId, DomTree, FocusPolicy, ImageNodeId, LayoutGeometry, NodeId, NodeKind,
@@ -4919,4 +4919,436 @@ fn node_screen_phys_rect_motion_nan_overflow_consecutive_transitions_and_blur_sh
     assert!((bn_dmg[0] - 418.0).abs() <= 0.1);
     assert!((bn_dmg[2] - 44.0).abs() <= 0.1);
     let _ = n_nan;
+}
+
+#[test]
+fn persistent_hover_card_cursor_follow_motion_only_and_dpi_snapping() {
+    let theme = Theme::dark();
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid1 = headless
+        .create_window(
+            "hc-follow-1x",
+            LogicalSize::new(px(800.0), px(600.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win 1x");
+    let (mut card1, mut pop1) = {
+        let w = headless.window_mut(wid1).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let card = HoverCard::new()
+            .side(PopupSide::Right)
+            .align(PopupAlign::Start)
+            .offset(12.0)
+            .margin(8.0)
+            .width(px(140.0))
+            .animate_enter(false)
+            .mount_persistent(&mut ctx, |c, p| {
+                let _ = c.mount_box_plain(p, LayoutStyle::default().size(px(124.0), px(48.0)));
+            });
+        let pop = Popover::new()
+            .side(PopupSide::Right)
+            .align(PopupAlign::Start)
+            .offset(12.0)
+            .margin(8.0)
+            .width(px(120.0))
+            .animate_enter(false)
+            .mount_persistent(&mut ctx, |c, p| {
+                let _ = c.mount_box_plain(p, LayoutStyle::default().size(px(100.0), px(40.0)));
+            });
+        (card, pop)
+    };
+    let _ = headless.step_window(wid1, 16.0).expect("init 1x");
+    {
+        let w = headless.window_mut(wid1).expect("w");
+        assert_eq!(w.node_motion(card1.root()).translate.x, 0.0);
+        assert_eq!(w.node_motion(card1.root()).translate.y, 0.0);
+        assert_eq!(w.node_motion(pop1.root()).translate.x, 0.0);
+        assert_eq!(w.node_motion(pop1.root()).translate.y, 0.0);
+        card1.show_at_point(w, LogicalPoint::new(px(100.3), px(120.7)), None, &theme);
+    }
+    let show1 = headless.step_window(wid1, 16.0).expect("show 1x");
+    assert!(show1.did_paint && !show1.did_layout);
+    {
+        let w = headless.window(wid1).expect("w");
+        assert!(card1.is_visible());
+        assert_eq!(w.node_screen_rect(card1.root()).origin, LogicalPoint::ZERO);
+        let sr = card1.screen_rect(w);
+        assert_eq!(sr, w.node_visual_rect(card1.root()));
+        assert!((sr.origin.x.0 - 112.0).abs() < 1e-4);
+        assert!((sr.origin.y.0 - 121.0).abs() < 1e-4);
+    }
+    {
+        let w = headless.window_mut(wid1).expect("w");
+        card1.show_at_point(w, LogicalPoint::new(px(100.302), px(120.702)), None, &theme);
+    }
+    let noop1 = headless.step_window(wid1, 16.0).expect("noop 1x");
+    assert!(noop1.idle);
+    {
+        let w = headless.window_mut(wid1).expect("w");
+        card1.show_at_point(w, LogicalPoint::new(px(180.4), px(210.2)), None, &theme);
+    }
+    let follow1 = headless.step_window(wid1, 16.0).expect("follow 1x");
+    assert!(follow1.motion_only_update);
+    assert!(!follow1.did_layout && !follow1.did_paint);
+    let fdmg = follow1.damage_rect.expect("follow dmg");
+    assert!(fdmg[2] < 800.0 && fdmg[3] < 600.0);
+    {
+        let w = headless.window(wid1).expect("w");
+        let sr = card1.screen_rect(w);
+        assert!((sr.origin.x.0 - 192.0).abs() < 1e-4);
+        assert!((sr.origin.y.0 - 210.0).abs() < 1e-4);
+    }
+    {
+        let w = headless.window_mut(wid1).expect("w");
+        pop1.show_at_point(w, LogicalPoint::new(px(50.0), px(60.0)), None, &theme);
+    }
+    let _ = headless.step_window(wid1, 16.0).expect("pop show");
+    {
+        let w = headless.window_mut(wid1).expect("w");
+        pop1.hide(w, &theme);
+        assert!(!pop1.is_visible());
+    }
+    let hide_out = headless.step_window(wid1, 16.0).expect("pop hide");
+    assert!(hide_out.did_paint && !hide_out.did_layout);
+    let hdmg = hide_out.damage_rect.expect("hide dmg");
+    assert!(hdmg[2] < 800.0 && hdmg[3] < 600.0);
+    assert!(
+        headless
+            .window(wid1)
+            .expect("w")
+            .display_list()
+            .backdrop_blurs
+            .len()
+            == 1
+    );
+    {
+        let w = headless.window_mut(wid1).expect("w");
+        card1.hide(w, &theme);
+    }
+    let _ = headless.step_window(wid1, 16.0).expect("card hide");
+    assert!(
+        headless
+            .window(wid1)
+            .expect("w")
+            .display_list()
+            .backdrop_blurs
+            .is_empty()
+    );
+
+    let wid15 = headless
+        .create_window(
+            "hc-follow-1.5x",
+            LogicalSize::new(px(800.0), px(600.0)),
+            ScaleFactor::new(1.5),
+        )
+        .expect("win 1.5x");
+    let mut card15 = {
+        let w = headless.window_mut(wid15).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        HoverCard::new()
+            .side(PopupSide::Right)
+            .align(PopupAlign::Start)
+            .offset(12.0)
+            .margin(8.0)
+            .width(px(140.0))
+            .animate_enter(false)
+            .mount_persistent(&mut ctx, |c, p| {
+                let _ = c.mount_box_plain(p, LayoutStyle::default().size(px(124.0), px(48.0)));
+            })
+    };
+    let _ = headless.step_window(wid15, 16.0).expect("init 1.5x");
+    {
+        let w = headless.window_mut(wid15).expect("w");
+        card15.show_at_point(w, LogicalPoint::new(px(100.2), px(80.1)), None, &theme);
+    }
+    let _ = headless.step_window(wid15, 16.0).expect("show 1.5x");
+    {
+        let w = headless.window_mut(wid15).expect("w");
+        card15.show_at_point(w, LogicalPoint::new(px(101.2), px(80.4)), None, &theme);
+    }
+    let follow15 = headless.step_window(wid15, 16.0).expect("follow 1.5x");
+    assert!(follow15.motion_only_update);
+    assert!(!follow15.did_layout && !follow15.did_paint);
+    let fdmg15 = follow15.damage_rect.expect("dmg 1.5x");
+    assert!(fdmg15[2] < 1200.0 && fdmg15[3] < 900.0);
+    {
+        let w = headless.window(wid15).expect("w");
+        let sr = card15.screen_rect(w);
+        assert!((sr.origin.x.0 * 1.5 - (sr.origin.x.0 * 1.5).round()).abs() < 1e-4);
+        assert!((sr.origin.y.0 * 1.5 - (sr.origin.y.0 * 1.5).round()).abs() < 1e-4);
+    }
+}
+
+#[test]
+fn persistent_hover_card_shrink_at_unchanged_origin_covers_old_translated_damage() {
+    let theme = Theme::dark();
+    let mut headless = HeadlessApp::new(HeadlessBackend::Software);
+    let wid = headless
+        .create_window(
+            "hc-shrink-damage",
+            LogicalSize::new(px(640.0), px(400.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let (mut card, inner_box, scaled_box) = {
+        let w = headless.window_mut(wid).expect("w");
+        w.set_clear_color(Color::hex(0x0B0F17));
+        let root = w.root();
+        let scaled_box = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(400.0), px(220.0))
+                    .size(px(80.0), px(40.0)),
+                VisualStyle::default().with_background(Color::hex(0x22C55E)),
+            )
+            .expect("scaled_box");
+        w.set_motion_scalar(scaled_box, PropertyKind::ScaleX, 1.5);
+        w.set_motion_scalar(scaled_box, PropertyKind::ScaleY, 1.5);
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let mut inner = NodeId::new(0, 0, 0);
+        let card = HoverCard::new()
+            .side(PopupSide::Right)
+            .align(PopupAlign::Start)
+            .offset(12.0)
+            .margin(8.0)
+            .animate_enter(false)
+            .mount_persistent(&mut ctx, |c, p| {
+                inner = c.mount_box(
+                    p,
+                    LayoutStyle::default().size(px(200.0), px(100.0)),
+                    VisualStyle::default().with_background(Color::hex(0x38BDF8)),
+                );
+            });
+        (card, inner, scaled_box)
+    };
+    let _ = headless.step_window(wid, 16.0).expect("init");
+    let bg_px = headless.readback(wid).expect("rb init").pixel_at(290, 150);
+    {
+        let w = headless.window_mut(wid).expect("w");
+        card.show_at_point(w, LogicalPoint::new(px(100.0), px(100.0)), None, &theme);
+    }
+    let _ = headless.step_window(wid, 16.0).expect("show");
+    assert_ne!(
+        headless.readback(wid).expect("rb shown").pixel_at(290, 150),
+        bg_px
+    );
+    {
+        let w = headless.window_mut(wid).expect("w");
+        let _ = w.set_layout_style(inner_box, LayoutStyle::default().size(px(60.0), px(30.0)));
+        card.show_at_point(w, LogicalPoint::new(px(100.0), px(100.0)), None, &theme);
+        let _ = w.set_layout_style(
+            scaled_box,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(400.0), px(220.0))
+                .size(px(40.0), px(20.0)),
+        );
+    }
+    let shrink_out = headless.step_window(wid, 16.0).expect("shrink");
+    assert!(shrink_out.did_layout);
+    let sdmg = shrink_out.damage_rect.expect("shrink dmg");
+    assert!(
+        sdmg[0] <= 112.0 && sdmg[0] + sdmg[2] >= 320.0,
+        "sdmg={sdmg:?}"
+    );
+    assert!(
+        sdmg[1] <= 100.0 && sdmg[1] + sdmg[3] >= 210.0,
+        "sdmg={sdmg:?}"
+    );
+    assert_eq!(
+        headless
+            .readback(wid)
+            .expect("rb shrunk")
+            .pixel_at(290, 150),
+        bg_px
+    );
+}
+
+#[test]
+fn set_z_index_schedules_redraw_and_modal_promotion_updates_visible_card() {
+    let theme = Theme::dark();
+    let mut headless = HeadlessApp::new(HeadlessBackend::Software);
+    let wid = headless
+        .create_window(
+            "z-index-redraw",
+            LogicalSize::new(px(400.0), px(300.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let (box_a, mut card) = {
+        let w = headless.window_mut(wid).expect("w");
+        let root = w.root();
+        let box_a = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(40.0), px(40.0))
+                    .size(px(80.0), px(80.0)),
+                VisualStyle::default().with_background(Color::hex(0xEF4444)),
+            )
+            .expect("box_a");
+        let _ = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(40.0), px(40.0))
+                    .size(px(80.0), px(80.0)),
+                VisualStyle::default().with_background(Color::hex(0x3B82F6)),
+            )
+            .expect("box_b");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let card = HoverCard::new()
+            .side(PopupSide::Right)
+            .align(PopupAlign::Start)
+            .offset(12.0)
+            .margin(8.0)
+            .width(px(100.0))
+            .animate_enter(false)
+            .mount_persistent(&mut ctx, |c, p| {
+                let _ = c.mount_box_plain(p, LayoutStyle::default().size(px(84.0), px(36.0)));
+            });
+        (box_a, card)
+    };
+    let _ = headless.step_window(wid, 16.0).expect("init");
+    let px_before = headless.readback(wid).expect("rb before").pixel_at(80, 80);
+    {
+        let w = headless.window_mut(wid).expect("w");
+        w.set_z_index(box_a, 0);
+        w.set_z_index(NodeId::new(9999, 1, 0), 5);
+        assert!(!w.needs_work());
+    }
+    let noop_out = headless.step_window(wid, 16.0).expect("noop z");
+    assert!(noop_out.idle);
+    {
+        let w = headless.window_mut(wid).expect("w");
+        w.set_z_index(box_a, 10);
+        assert!(w.needs_work());
+    }
+    let z_out = headless.step_window(wid, 16.0).expect("changed z");
+    assert!(z_out.did_paint && z_out.did_render && !z_out.did_layout);
+    let px_after = headless.readback(wid).expect("rb after").pixel_at(80, 80);
+    assert_ne!(px_after, px_before);
+
+    {
+        let w = headless.window_mut(wid).expect("w");
+        card.show_at_point(w, LogicalPoint::new(px(120.0), px(120.0)), None, &theme);
+    }
+    let _ = headless.step_window(wid, 16.0).expect("card show");
+    let pre_z = headless.window(wid).expect("w").node_z_index(card.root());
+    {
+        let w = headless.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let _ = ModalShell::new("Promote")
+            .animate_enter(false)
+            .mount(&mut ctx, None);
+    }
+    let _ = headless.step_window(wid, 16.0).expect("modal open");
+    {
+        let w = headless.window_mut(wid).expect("w");
+        card.show_at_point(w, LogicalPoint::new(px(120.0), px(120.0)), None, &theme);
+    }
+    let promo_out = headless.step_window(wid, 16.0).expect("card promoted");
+    assert!(promo_out.did_paint);
+    assert!(headless.window(wid).expect("w").node_z_index(card.root()) > pre_z);
+}
+
+#[test]
+fn pending_popup_damage_via_shift_positioned_subtree_produces_partial_damage() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = headless
+        .create_window(
+            "popup-partial-damage",
+            LogicalSize::new(px(1280.0), px(720.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let pop_node = {
+        let w = headless.window_mut(wid).expect("w");
+        let root = w.root();
+        w.create_box(
+            root,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(80.0), px(80.0))
+                .size(px(120.0), px(60.0)),
+            VisualStyle::default().with_background(Color::hex(0x22C55E)),
+        )
+        .expect("pop_node")
+    };
+    let _ = headless.step_window(wid, 16.0).expect("init");
+    {
+        let w = headless.window_mut(wid).expect("w");
+        assert!(w.shift_positioned_subtree(pop_node, LogicalPoint::new(px(220.0), px(180.0))));
+        w.mark_scene_dirty();
+    }
+    let out = headless.step_window(wid, 16.0).expect("shifted popup");
+    assert!(out.did_paint && out.did_render && !out.did_layout);
+    let dmg = out.damage_rect.expect("partial popup dmg");
+    assert!(dmg[2] < 1280.0 && dmg[3] < 720.0, "dmg={dmg:?}");
+    assert!(dmg[0] <= 80.0 && dmg[0] + dmg[2] >= 340.0);
+    assert!(dmg[1] <= 80.0 && dmg[1] + dmg[3] >= 240.0);
+}
+
+#[test]
+fn node_visual_rect_sums_nested_translates_sanitizes_nan_and_dead_node() {
+    let (mut app, wid) = make_test_window();
+    let mut shaper = TextShaper::new();
+    let w = app.window_mut(wid).expect("win");
+    let root = w.root();
+    let parent = w
+        .create_box(
+            root,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(10.0), px(20.0))
+                .size(px(100.0), px(80.0)),
+            VisualStyle::default(),
+        )
+        .expect("parent");
+    let child = w
+        .create_box(
+            parent,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(5.0), px(8.0))
+                .size(px(40.0), px(24.0)),
+            VisualStyle::default(),
+        )
+        .expect("child");
+    let grandchild = w
+        .create_box(
+            child,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(2.0), px(4.0))
+                .size(px(16.0), px(12.0)),
+            VisualStyle::default(),
+        )
+        .expect("grandchild");
+    w.flush_layout(&mut shaper);
+    w.set_motion_scalar(parent, PropertyKind::TranslateX, 15.0);
+    w.set_motion_scalar(parent, PropertyKind::TranslateY, 25.0);
+    w.set_motion_scalar(child, PropertyKind::TranslateX, 7.0);
+    w.set_motion_scalar(child, PropertyKind::TranslateY, -3.0);
+    w.set_motion_scalar(grandchild, PropertyKind::TranslateX, f32::NAN);
+    w.set_motion_scalar(grandchild, PropertyKind::TranslateY, f32::INFINITY);
+
+    let p_vis = w.node_visual_rect(parent);
+    assert!((p_vis.origin.x.0 - 25.0).abs() < 1e-4);
+    assert!((p_vis.origin.y.0 - 45.0).abs() < 1e-4);
+    let c_vis = w.node_visual_rect(child);
+    assert!((c_vis.origin.x.0 - 37.0).abs() < 1e-4);
+    assert!((c_vis.origin.y.0 - 50.0).abs() < 1e-4);
+    let g_vis = w.node_visual_rect(grandchild);
+    assert!(g_vis.is_finite());
+    assert!((g_vis.origin.x.0 - 39.0).abs() < 1e-4);
+    assert!((g_vis.origin.y.0 - 54.0).abs() < 1e-4);
+
+    let dead = NodeId::new(9999, 1, 0);
+    assert_eq!(w.node_visual_rect(dead), LogicalRect::ZERO);
+    let _ = OverlaySurfaceRole::GlassFloating;
 }

@@ -2906,11 +2906,21 @@ fn inspector_layout_tintonly_below_cursor_and_dual_y_axes() {
         .dock_inspector()
         .chart_hover_card_root()
         .expect("hover card visible");
-    let card_r = h.rect_of(hover_root);
+    let card_r = h.visual_rect_of(hover_root);
+    if cursor_x + 12.0 + card_r.size.width.value() <= 1100.0 - 8.0 {
+        assert!(
+            (card_r.origin.x.value() - (cursor_x + 12.0)).abs() <= 1.0,
+            "expected hover card 12px right of cursor ({cursor_x}): card_r={card_r:?}"
+        );
+    } else {
+        assert!(
+            (card_r.origin.x.value() + card_r.size.width.value() - (cursor_x - 12.0)).abs() <= 1.0,
+            "expected hover card flipped 12px left of cursor ({cursor_x}): card_r={card_r:?}"
+        );
+    }
     assert!(
-        card_r.origin.y.value() >= cursor_y + 8.0,
-        "expected hover card below cursor: card_y={} cursor_y={cursor_y}",
-        card_r.origin.y.value()
+        (card_r.origin.y.value() - cursor_y).abs() <= 1.0,
+        "expected hover card aligned to cursor_y ({cursor_y}): card_r={card_r:?}"
     );
 
     h.wheel_px(
@@ -3829,7 +3839,7 @@ fn row_hover_card_wrap_no_overlap_no_blank_gap_and_unified_meta_row() {
     assert!((-1.0..=12.0).contains(&gap_short));
 
     hover_slot(&mut h, "ev_bottom");
-    let card_bot = h.rect_of(card_root);
+    let card_bot = h.visual_rect_of(card_root);
     assert!(card_bot.origin.y.value() + card_bot.size.height.value() <= 320.0 - 8.0 + 0.5);
 }
 
@@ -4575,4 +4585,326 @@ fn inspector_hides_chart_and_table_on_empty_history_with_lightweight_loading_err
     assert!(!h.dom_nodes().into_iter().any(|n| {
         n.visible && is_descendant(h.window(), n.id, modal_err_panel) && n.kind == "Chart"
     }));
+}
+
+#[test]
+fn inspector_chart_hover_card_follows_cursor_xy_right_flip_modal_and_scroll_clears() {
+    let today = default_today();
+    let now = default_now_ms(today);
+    let (ws, we) = week_bounds(today);
+    let hub = setup_hub(Some(EconomicCalendarSnapshot {
+        window_start: ws,
+        window_end: we,
+        events: vec![
+            EventBuilder::new("ev_follow", today, Some(13 * 3_600), "US Core CPI")
+                .series(Some("ser_follow"))
+                .actual(Some(metric("3.2%", Some(3.2), Some("%"))))
+                .build(),
+        ],
+        updated_at_ms: now,
+    }));
+    seed_detail(
+        &hub,
+        "ser_follow",
+        make_detail("ev_follow", Some("ser_follow"), today, 24),
+    );
+    let clock = Arc::new(ManualCalendarClock::new(now));
+    let sound = make_test_audio_hub();
+    let mut h = make_calendar_harness(
+        hub,
+        clock,
+        sound,
+        EconomicCalendarConfig::default(),
+        (1100.0, 620.0),
+        Some("acct_1"),
+    );
+    wait_until_loaded(&mut h);
+
+    let slot = find_slot_for_event(&h, "ev_follow");
+    let sr = widget_ref(&h).view().row_slot_root(slot).expect("slot");
+    click_slot_child_visual(&mut h, slot, sr);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).docked_inspector_open()
+            && widget_ref(harness)
+                .view()
+                .dock_inspector()
+                .chart_points_len()
+                > 0
+    });
+    h.pump_until_idle(60);
+
+    let (plot_box, crosshair_node, pt0_x, pt_last_x) = {
+        let insp = widget_ref(&h).view().dock_inspector();
+        let len = insp.chart_points_len();
+        (
+            insp.plot_box_node(),
+            insp.crosshair_chart_node(),
+            insp.chart_point_x(0).expect("pt0"),
+            insp.chart_point_x(len - 1).expect("pt_last"),
+        )
+    };
+    let plot_r = h.rect_of(plot_box);
+    let x1 = plot_r.origin.x.value() + pt0_x;
+    let y1 = plot_r.origin.y.value() + 36.0;
+    h.hover(x1, y1);
+    h.pump_until_idle(20);
+
+    let card_root = widget_ref(&h)
+        .view()
+        .dock_inspector()
+        .chart_hover_card_root()
+        .expect("chart hover card visible");
+    let r1 = h.visual_rect_of(card_root);
+    assert!((r1.origin.y.value() - y1).abs() <= 1.0);
+    if x1 + 12.0 + r1.size.width.value() <= 1100.0 - 8.0 {
+        assert!((r1.origin.x.value() - (x1 + 12.0)).abs() <= 1.0);
+    } else {
+        assert!((r1.origin.x.value() + r1.size.width.value() - (x1 - 12.0)).abs() <= 1.0);
+    }
+
+    let crosshair_1 = h
+        .window()
+        .chart_content(crosshair_node)
+        .expect("crosshair 1");
+    assert!(
+        crosshair_1
+            .layers
+            .iter()
+            .any(|l| matches!(l, ChartLayer::ActiveGlow(_)))
+    );
+
+    let x2 = x1 + 1.5;
+    let y2 = y1 + 42.0;
+    h.hover(x2, y2);
+    h.pump_until_idle(20);
+    let r2 = h.visual_rect_of(card_root);
+    assert!(
+        (r2.origin.y.value() - y2).abs() <= 1.0,
+        "expected card Y to follow cursor ({y2}), got {:?}",
+        r2
+    );
+    assert!(
+        (r2.origin.x.value() - r1.origin.x.value() - 1.5).abs() <= 1.0,
+        "expected card X to follow cursor delta +1.5: r1={r1:?} r2={r2:?}"
+    );
+
+    h.hover(x2 + 0.3, y2 + 0.3);
+    let dead_out = h.pump_frame(16.6);
+    assert!(dead_out.idle && !dead_out.did_layout && !dead_out.did_paint);
+    let r_dead = h.visual_rect_of(card_root);
+    assert_eq!(r_dead, r2);
+
+    h.hover(plot_r.origin.x.value() + pt_last_x, y2);
+    h.pump_until_idle(20);
+    let r_right = h.visual_rect_of(card_root);
+    assert!(
+        r_right.origin.x.value() + r_right.size.width.value()
+            <= (plot_r.origin.x.value() + pt_last_x - 12.0) + 1.0
+    );
+    assert!(r_right.origin.x.value() + r_right.size.width.value() <= 1100.0 - 8.0 + 0.5);
+
+    h.wheel_px(x2, y2, 0.0, 80.0, Modifiers::empty());
+    let _ = h.pump_frame(16.6);
+    assert!(
+        widget_ref(&h)
+            .view()
+            .dock_inspector()
+            .chart_hover_card_root()
+            .is_none(),
+        "D4: scroll must hide chart hover card in the same frame"
+    );
+    h.pump_until_idle(80);
+    let cleared_crosshair = h
+        .window()
+        .chart_content(crosshair_node)
+        .expect("cleared crosshair");
+    assert!(cleared_crosshair.layers.is_empty());
+
+    let scrolled_plot_r = h.window().node_screen_rect(plot_box);
+    h.hover(
+        scrolled_plot_r.origin.x.value() + pt0_x,
+        scrolled_plot_r.origin.y.value() + 36.0,
+    );
+    h.pump_until_idle(20);
+    assert!(
+        widget_ref(&h)
+            .view()
+            .dock_inspector()
+            .chart_hover_card_root()
+            .is_some()
+    );
+
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+    assert!(!widget_ref(&h).docked_inspector_open());
+    assert!(
+        widget_ref(&h)
+            .view()
+            .dock_inspector()
+            .chart_hover_card_root()
+            .is_none()
+    );
+    assert_eq!(
+        h.window().node_motion(card_root).opacity.unwrap_or(1.0),
+        0.0
+    );
+
+    let slot2 = find_slot_for_event(&h, "ev_follow");
+    let sr2 = widget_ref(&h).view().row_slot_root(slot2).expect("slot2");
+    click_slot_child_visual(&mut h, slot2, sr2);
+    h.pump_until_idle(40);
+    let plot_r2 = h.rect_of(plot_box);
+    h.hover(
+        plot_r2.origin.x.value() + pt0_x,
+        plot_r2.origin.y.value() + 36.0,
+    );
+    h.pump_until_idle(20);
+    assert!(
+        widget_ref(&h)
+            .view()
+            .dock_inspector()
+            .chart_hover_card_root()
+            .is_some()
+    );
+    h.resize(780.0, 620.0);
+    h.pump_until_idle(40);
+    assert!(!widget_ref(&h).docked_inspector_open());
+    assert!(
+        widget_ref(&h)
+            .view()
+            .dock_inspector()
+            .chart_hover_card_root()
+            .is_none()
+    );
+
+    h.resize(640.0, 560.0);
+    h.pump_until_idle(40);
+    let modal_slot = find_slot_for_event(&h, "ev_follow");
+    let modal_sr = widget_ref(&h)
+        .view()
+        .row_slot_root(modal_slot)
+        .expect("modal slot");
+    click_slot_child_visual(&mut h, modal_slot, modal_sr);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).is_modal_inspector_open()
+    });
+    h.pump_until_idle(40);
+
+    let modal_panel = widget_ref(&h).modal_root_node().expect("modal panel");
+    let modal_plot = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| n.visible && n.kind == "Chart" && is_descendant(h.window(), n.id, modal_panel))
+        .and_then(|n| h.window().parent(n.id))
+        .expect("modal plot_box");
+    let modal_crosshair = h.window().children(modal_plot)[1];
+    let mpr = h.window().node_screen_rect(modal_plot);
+    let mx1 = mpr.origin.x.value() + widget_economic_calendar::chart::PLOT_PAD_LEFT_PX + 2.0;
+    let my1 = mpr.origin.y.value() + 30.0;
+    h.hover(mx1, my1);
+    h.pump_until_idle(20);
+    let modal_card = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && n.parent == Some(h.window().portal_root())
+                && h.window().node_motion(n.id).opacity.unwrap_or(1.0) > 0.01
+                && n.id != h.window().parent(modal_panel).unwrap()
+        })
+        .expect("modal chart hover card")
+        .id;
+    let mr1 = h.visual_rect_of(modal_card);
+    assert!((mr1.origin.x.value() - (mx1 + 12.0)).abs() <= 1.0);
+    assert!((mr1.origin.y.value() - my1).abs() <= 1.0);
+
+    let my2 = my1 + 36.0;
+    h.hover(mx1 + 2.0, my2);
+    h.pump_until_idle(20);
+    let mr2 = h.visual_rect_of(modal_card);
+    assert!((mr2.origin.x.value() - (mx1 + 14.0)).abs() <= 1.0);
+    assert!((mr2.origin.y.value() - my2).abs() <= 1.0);
+
+    let mx_right = mpr.origin.x.value() + mpr.size.width.value()
+        - widget_economic_calendar::chart::PLOT_PAD_RIGHT_PX
+        - 2.0;
+    h.hover(mx_right, my2);
+    h.pump_until_idle(20);
+    let mr_flip = h.visual_rect_of(modal_card);
+    assert!(mr_flip.origin.x.value() + mr_flip.size.width.value() <= mx_right - 12.0 + 1.0);
+    assert!(mr_flip.origin.x.value() + mr_flip.size.width.value() <= 640.0 - 8.0 + 0.5);
+
+    h.wheel_px(mx1, my2, 0.0, 60.0, Modifiers::empty());
+    let _ = h.pump_frame(16.6);
+    assert_eq!(
+        h.window().node_motion(modal_card).opacity.unwrap_or(1.0),
+        0.0
+    );
+    assert!(
+        h.window()
+            .chart_content(modal_crosshair)
+            .expect("modal crosshair")
+            .layers
+            .is_empty()
+    );
+    h.pump_until_idle(80);
+}
+
+#[test]
+fn row_hover_card_follows_cursor_xy_within_same_row_with_12px_offset() {
+    let today = default_today();
+    let now = default_now_ms(today);
+    let (ws, we) = week_bounds(today);
+    let hub = setup_hub(Some(EconomicCalendarSnapshot {
+        window_start: ws,
+        window_end: we,
+        events: vec![
+            EventBuilder::new("ev_row_follow", today, Some(13 * 3_600), "US Core CPI")
+                .country("US", Some("USD"))
+                .category(CalendarCategory::Inflation)
+                .importance(CalendarImportance::High)
+                .build(),
+        ],
+        updated_at_ms: now,
+    }));
+    let clock = Arc::new(ManualCalendarClock::new(now));
+    let sound = make_test_audio_hub();
+    let mut h = make_calendar_harness(
+        hub,
+        clock,
+        sound,
+        EconomicCalendarConfig::default(),
+        (1000.0, 680.0),
+        Some("acct_1"),
+    );
+    wait_until_loaded(&mut h);
+
+    let slot = find_slot_for_event(&h, "ev_row_follow");
+    let sr = widget_ref(&h).view().row_slot_root(slot).expect("slot");
+    let (rx, ry, rw, rh) = visual_rect_in_slot(&h, slot, sr);
+    let x1 = rx + rw * 0.25;
+    let y1 = ry + rh * 0.35;
+    h.hover(x1, y1);
+    h.pump_until_idle(20);
+
+    let card_root = widget_ref(&h)
+        .view()
+        .row_hover_card_root()
+        .expect("row hover card visible");
+    let r1 = h.visual_rect_of(card_root);
+    assert!((r1.origin.x.value() - (x1 + 12.0)).abs() <= 1.0);
+    assert!((r1.origin.y.value() - y1).abs() <= 1.0);
+
+    let x2 = x1 + 48.0;
+    let y2 = y1 + 5.0;
+    h.hover(x2, y2);
+    h.pump_until_idle(20);
+    let r2 = h.visual_rect_of(card_root);
+    assert!((r2.origin.x.value() - (x2 + 12.0)).abs() <= 1.0);
+    assert!((r2.origin.y.value() - y2).abs() <= 1.0);
+
+    h.hover(x2 + 0.3, y2 + 0.3);
+    let dead_out = h.pump_frame(16.6);
+    assert!(dead_out.idle && !dead_out.did_layout && !dead_out.did_paint);
+    assert_eq!(h.visual_rect_of(card_root), r2);
 }

@@ -174,6 +174,7 @@ pub struct IssuersView {
     hover_card_divider: NodeId,
     hover_card_rows: [IssuersHoverCardRowDom; MAX_ISSUERS_LEGEND_ITEMS],
     last_card_date: SmolStr,
+    last_hover_card_est_h: f32,
 
     section_divider: NodeId,
     table_section: NodeId,
@@ -795,6 +796,7 @@ impl IssuersView {
             hover_card_divider,
             hover_card_rows,
             last_card_date: SmolStr::new_static(""),
+            last_hover_card_est_h: 120.0,
             section_divider,
             table_section,
             header_divider,
@@ -1245,19 +1247,40 @@ impl IssuersView {
         window.set_motion_scalar(self.hover_x_pill, PropertyKind::Opacity, 1.0);
     }
 
-    pub fn sync_hover_y_only(
+    pub fn move_hover_cursor(
         &mut self,
         window: &mut Window,
+        theme: &Theme,
+        cursor_x: f32,
         crosshair_y: f32,
-        right_pill: &(f32, SmolStr, Color),
+        y_changed: bool,
+        right_pill: Option<&(f32, SmolStr, Color)>,
         canvas_h: f32,
     ) {
-        let dpr = window.scale().value().max(1.0);
-        let cy = snap_physical(crosshair_y, dpr);
-        if self.crosshair_shown {
-            window.set_motion_scalar(self.crosshair_h, PropertyKind::TranslateY, cy);
+        let rect = window.node_screen_rect(self.plot_canvas_box);
+        let screen_pt = LogicalPoint::new(
+            px(rect.origin.x.value() + cursor_x),
+            px(rect.origin.y.value() + crosshair_y),
+        );
+        self.hover_card.show_at_point(
+            window,
+            screen_pt,
+            Some(LogicalSize::new(
+                px(ISSUERS_HOVER_CARD_WIDTH_PX),
+                px(self.last_hover_card_est_h),
+            )),
+            theme,
+        );
+        if y_changed {
+            let dpr = window.scale().value().max(1.0);
+            let cy = snap_physical(crosshair_y, dpr);
+            if self.crosshair_shown {
+                window.set_motion_scalar(self.crosshair_h, PropertyKind::TranslateY, cy);
+            }
+            if let Some(pill) = right_pill {
+                self.sync_hover_right_pill(window, pill, canvas_h, dpr);
+            }
         }
-        self.sync_hover_right_pill(window, right_pill, canvas_h, dpr);
     }
 
     fn sync_hover_right_pill(
@@ -1827,14 +1850,15 @@ impl IssuersView {
 
         let rect = window.node_screen_rect(self.plot_canvas_box);
         let screen_pt = LogicalPoint::new(
-            px(rect.origin.x.value() + frame.snapped_x),
-            px(rect.origin.y.value() + frame.anchor_y),
+            px(rect.origin.x.value() + frame.cursor_x),
+            px(rect.origin.y.value() + frame.cursor_y),
         );
         let sp = theme.spacing;
         let active_items = 2 + row_count;
         let gaps_h = (active_items.saturating_sub(1) as f32) * sp.xs.value();
         let rows_h = 16.0 + 1.0 + (row_count as f32) * 16.0;
         let est_h = 2.0 * sp.sm.value() + rows_h + gaps_h;
+        self.last_hover_card_est_h = est_h;
         self.hover_card.show_at_point(
             window,
             screen_pt,

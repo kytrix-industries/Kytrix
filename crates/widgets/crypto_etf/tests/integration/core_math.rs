@@ -41,7 +41,7 @@ use widget_crypto_etf::{
         EtfSceneScratch, FlowBaseSceneInput, FlowHoverCardData, FlowHoverInput, FlowLegend,
         IssuersBaseSceneInput, IssuersHoverCardData, IssuersHoverInput, IssuersLegend,
         MAX_FLOW_LEGEND_ITEMS, MAX_ISSUERS_LEGEND_ITEMS, build_flow_base_scene, build_flow_legend,
-        build_issuers_base_scene, build_issuers_legend, evaluate_flow_hover,
+        build_issuers_base_scene, build_issuers_legend, clamp_plot_cursor, evaluate_flow_hover,
         evaluate_issuers_hover,
     },
     viewport::{DEFAULT_VISIBLE_BARS, EtfViewport, MIN_VISIBLE_BARS, VisibleRange},
@@ -1547,6 +1547,8 @@ fn regression_hover_handles_negative_and_nan_plot_rect() {
         })
         .expect("flow hover");
         assert!(fh.crosshair_y.is_finite());
+        assert!(fh.cursor_x.is_finite());
+        assert!(fh.cursor_y.is_finite());
 
         issuers_base.plot = bad_plot;
         let ih = evaluate_issuers_hover(IssuersHoverInput {
@@ -1559,7 +1561,8 @@ fn regression_hover_handles_negative_and_nan_plot_rect() {
         })
         .expect("issuers hover");
         assert!(ih.crosshair_y.is_finite());
-        assert!(ih.anchor_y.is_finite());
+        assert!(ih.cursor_x.is_finite());
+        assert!(ih.cursor_y.is_finite());
     }
 }
 
@@ -1662,6 +1665,8 @@ fn static_legends_and_hover_card_data_invariants() {
     assert!(card_multi.cum_flow.is_some());
     assert!(matches!(card_multi.ma_value, Some((EtfMaPeriod::Days7, v)) if v.is_finite()));
     assert!(card_multi.breakdown.is_some());
+    assert!((fh_multi.cursor_x - fx_multi).abs() < 1e-4);
+    assert!((fh_multi.cursor_y - 180.0).abs() < 1e-4);
 
     let fh_pinned = evaluate_flow_hover(FlowHoverInput {
         matrix: &btc,
@@ -1676,6 +1681,8 @@ fn static_legends_and_hover_card_data_invariants() {
     assert!(!fh_pinned.show_crosshair);
     assert!(fh_pinned.left_pill.is_some());
     assert_eq!(fh_pinned.card, None);
+    assert!((fh_pinned.cursor_x - fh_pinned.snapped_x).abs() < 1e-6);
+    assert!(fh_pinned.cursor_y.is_finite());
 
     let proj_single = EtfProjection::build(&btc, 1u64, EtfGranularity::Daily);
     let flow_base_single = build_flow_base_scene(
@@ -1775,11 +1782,50 @@ fn static_legends_and_hover_card_data_invariants() {
     .expect("issuers hover day 1");
     let ih_card: IssuersHoverCardData = ih1.card;
     assert_eq!(usize::from(ih_card.len), MAX_ISSUERS_LEGEND_ITEMS);
-    assert!(ih1.anchor_y.is_finite());
-    assert!(ih1.anchor_y >= issuers_base.plot.y);
-    assert!(ih1.anchor_y <= issuers_base.plot.y + issuers_base.plot.height);
+    assert!(ih1.cursor_x.is_finite());
+    assert!(ih1.cursor_y.is_finite());
+    assert!((ih1.cursor_x - ix1).abs() < 1e-4);
+    assert!((ih1.cursor_y - 160.0).abs() < 1e-4);
+    assert!(ih1.cursor_x >= issuers_base.plot.x);
+    assert!(ih1.cursor_x <= issuers_base.plot.x + issuers_base.plot.width);
+    assert!(ih1.cursor_y >= issuers_base.plot.y);
+    assert!(ih1.cursor_y <= issuers_base.plot.y + issuers_base.plot.height);
     assert_eq!(ih_card.entries[0].daily_flow, Some(50.0));
     assert!((ih_card.entries[0].cum_flow - 130.0).abs() < 1e-12);
     assert_eq!(ih_card.entries[1].daily_flow, None);
     assert!((ih_card.entries[1].cum_flow - 70.0).abs() < 1e-12);
+}
+
+#[test]
+fn clamp_plot_cursor_bounds_and_non_finite_invariants() {
+    let plot = PlotRect::new(8.0, 24.0, 600.0, 320.0);
+    let (cx, cy) = clamp_plot_cursor(plot, 150.0, 180.0);
+    assert_eq!((cx, cy), (150.0, 180.0));
+
+    let (cx_lo, cy_lo) = clamp_plot_cursor(plot, -50.0, 4.0);
+    assert_eq!((cx_lo, cy_lo), (8.0, 24.0));
+
+    let (cx_hi, cy_hi) = clamp_plot_cursor(plot, 999.0, 999.0);
+    assert_eq!((cx_hi, cy_hi), (608.0, 344.0));
+
+    let neg_plot = PlotRect::new(10.0, 20.0, -40.0, -10.0);
+    assert_eq!(clamp_plot_cursor(neg_plot, 50.0, 50.0), (10.0, 20.0));
+
+    for bad_plot in [
+        PlotRect::new(f32::NAN, 24.0, 600.0, 320.0),
+        PlotRect::new(8.0, f32::INFINITY, 600.0, 320.0),
+        PlotRect::new(8.0, 24.0, f32::NAN, f32::NEG_INFINITY),
+    ] {
+        for (lx, ly) in [
+            (100.0, 100.0),
+            (f32::NAN, f32::NAN),
+            (f32::INFINITY, f32::NEG_INFINITY),
+        ] {
+            let (rx, ry) = clamp_plot_cursor(bad_plot, lx, ly);
+            assert!(rx.is_finite() && ry.is_finite());
+        }
+    }
+
+    let (nx, ny) = clamp_plot_cursor(plot, f32::NAN, f32::INFINITY);
+    assert_eq!((nx, ny), (8.0, 24.0));
 }

@@ -1865,7 +1865,11 @@ fn cursor_y_tracking_wheel_and_xaxis_zoom_methodology_and_disabled_controls() {
             win.node_motion(ov.chart.crosshair_h()).translate.y,
             win.node_motion(ov.chart.hover_right_pill()).translate.y,
             win.node_motion(ov.chart.hover_left_pill()).translate.y,
-            harness.rect_of(ov.hover_card.handle.root()).origin.y.0,
+            harness
+                .visual_rect_of(ov.hover_card.handle.root())
+                .origin
+                .y
+                .0,
             win.text(win.children(ov.chart.hover_right_pill())[0])
                 .unwrap_or("")
                 .to_owned(),
@@ -1882,7 +1886,11 @@ fn cursor_y_tracking_wheel_and_xaxis_zoom_methodology_and_disabled_controls() {
             win.node_motion(ov.chart.crosshair_h()).translate.y,
             win.node_motion(ov.chart.hover_right_pill()).translate.y,
             win.node_motion(ov.chart.hover_left_pill()).translate.y,
-            harness.rect_of(ov.hover_card.handle.root()).origin.y.0,
+            harness
+                .visual_rect_of(ov.hover_card.handle.root())
+                .origin
+                .y
+                .0,
             win.text(win.children(ov.chart.hover_right_pill())[0])
                 .unwrap_or("")
                 .to_owned(),
@@ -1975,7 +1983,11 @@ fn cursor_y_tracking_wheel_and_xaxis_zoom_methodology_and_disabled_controls() {
         (
             win.node_motion(fv.chart.crosshair_h()).translate.y,
             win.node_motion(fv.chart.hover_right_pill()).translate.y,
-            harness.rect_of(fv.hover_card.handle.root()).origin.y.0,
+            harness
+                .visual_rect_of(fv.hover_card.handle.root())
+                .origin
+                .y
+                .0,
             win.text(win.children(fv.chart.hover_right_pill())[0])
                 .unwrap_or("")
                 .to_owned(),
@@ -1988,7 +2000,11 @@ fn cursor_y_tracking_wheel_and_xaxis_zoom_methodology_and_disabled_controls() {
         (
             win.node_motion(fv.chart.crosshair_h()).translate.y,
             win.node_motion(fv.chart.hover_right_pill()).translate.y,
-            harness.rect_of(fv.hover_card.handle.root()).origin.y.0,
+            harness
+                .visual_rect_of(fv.hover_card.handle.root())
+                .origin
+                .y
+                .0,
             win.text(win.children(fv.chart.hover_right_pill())[0])
                 .unwrap_or("")
                 .to_owned(),

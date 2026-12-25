@@ -20,7 +20,7 @@ use crate::{
         interactive::{OverlayDirection, OverlayTransition},
         surface::Separator,
     },
-    math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
+    math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, fin_f32, px},
     style::LayoutStyle,
     theme::{ControlSize, OverlaySurfaceRole, TextRole, Theme},
     tree::NodeId,
@@ -108,6 +108,10 @@ impl Popover {
         ctx.set_a11y_hidden(root, true);
         ctx.window
             .set_motion_scalar(root, PropertyKind::Opacity, 0.0);
+        ctx.window
+            .set_motion_scalar(root, PropertyKind::TranslateX, 0.0);
+        ctx.window
+            .set_motion_scalar(root, PropertyKind::TranslateY, 0.0);
         build_content(ctx, root);
         PersistentHoverCardHandle {
             root,
@@ -257,6 +261,10 @@ impl PersistentHoverCardHandle {
         self.visible
     }
 
+    pub fn screen_rect(&self, window: &Window) -> LogicalRect {
+        window.node_visual_rect(self.root)
+    }
+
     fn default_card_size(&self, window: &Window) -> LogicalSize {
         window
             .node_geometry(self.root)
@@ -301,14 +309,21 @@ impl PersistentHoverCardHandle {
             margin: self.margin,
         }
         .compute_origin(card_size, window.viewport());
+        let dpr = window.scale().value().max(1.0);
+        let sx = fin_f32((origin.x.0 * dpr).round() / dpr, 0.0);
+        let sy = fin_f32((origin.y.0 * dpr).round() / dpr, 0.0);
+        let snapped = LogicalPoint::new(px(sx), px(sy));
         let origin_changed = self.last_origin.is_none_or(|prev| {
-            (prev.x.0 - origin.x.0).abs() > 0.01 || (prev.y.0 - origin.y.0).abs() > 0.01
+            (prev.x.0 - snapped.x.0).abs() > 0.01 || (prev.y.0 - snapped.y.0).abs() > 0.01
         });
         if self.visible && !z_changed && !origin_changed {
             return;
         }
-        window.shift_positioned_subtree(self.root, origin);
-        self.last_origin = Some(origin);
+        if origin_changed || !self.visible {
+            window.set_motion_scalar(self.root, PropertyKind::TranslateX, sx);
+            window.set_motion_scalar(self.root, PropertyKind::TranslateY, sy);
+            self.last_origin = Some(snapped);
+        }
         if !self.visible {
             let _ = window.set_visual_style(
                 self.root,
@@ -329,7 +344,6 @@ impl PersistentHoverCardHandle {
             }
             self.visible = true;
         }
-        window.mark_scene_dirty();
     }
 
     pub fn show_anchored(&mut self, window: &mut Window, anchor: NodeId, theme: &Theme) {
@@ -389,7 +403,6 @@ impl PersistentHoverCardHandle {
                     .with_opacity(0.0),
             );
         }
-        window.mark_scene_dirty();
     }
 
     pub fn apply_theme(&self, window: &mut Window, theme: &Theme) {
@@ -467,6 +480,10 @@ impl HoverCard {
         ctx.set_a11y_hidden(root, true);
         ctx.window
             .set_motion_scalar(root, PropertyKind::Opacity, 0.0);
+        ctx.window
+            .set_motion_scalar(root, PropertyKind::TranslateX, 0.0);
+        ctx.window
+            .set_motion_scalar(root, PropertyKind::TranslateY, 0.0);
         build_content(ctx, root);
         PersistentHoverCardHandle {
             root,

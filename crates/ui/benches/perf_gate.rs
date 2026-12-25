@@ -13,7 +13,7 @@ use ui::{
         feedback::BrandLoader,
         input::SearchInput,
         navigation::ScrollArea,
-        overlay::Popover,
+        overlay::{HoverCard, Popover},
         scrollbar::OverlayScrollbar,
         select::{MultiCombobox, SelectOption},
         slider::Slider,
@@ -30,6 +30,7 @@ use ui::{
         },
     },
     headless::{HeadlessApp, HeadlessBackend},
+    interaction::{PopupAlign, PopupSide},
     kit::{
         context::UiContext,
         format::format_price,
@@ -1733,6 +1734,105 @@ fn main() {
         headless
             .trim_idle_resources(wake_win)
             .expect("trim wake win");
+    }
+
+    {
+        let hwin = headless
+            .create_window(
+                "perf-persistent-hover-follow",
+                LogicalSize::new(px(1280.0), px(720.0)),
+                ScaleFactor::ONE,
+            )
+            .expect("hover follow win");
+        let theme = Theme::dark();
+        let mut hover_card = {
+            let w = headless.window_mut(hwin).expect("w");
+            w.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
+            let mut ctx = UiContext::new(w, Arc::clone(&theme));
+            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let panel = GlassPanel::new()
+                .layout(
+                    LayoutStyle::default()
+                        .column()
+                        .width(px(1200.0))
+                        .height(px(640.0)),
+                )
+                .mount(&mut ctx, root);
+            for idx in 0..8 {
+                ctx.mount_text(
+                    panel,
+                    format!("Glass Panel Row #{idx} 98,432.50"),
+                    TextRole::Numeric,
+                    theme.palette.text_primary,
+                    LayoutStyle::default().width(px(320.0)).height(px(22.0)),
+                );
+            }
+            HoverCard::new()
+                .side(PopupSide::Right)
+                .align(PopupAlign::Start)
+                .offset(12.0)
+                .margin(8.0)
+                .width(px(220.0))
+                .animate_enter(false)
+                .mount_persistent(&mut ctx, |c, body| {
+                    for row in 0..3 {
+                        c.mount_text(
+                            body,
+                            format!("Hover Metric #{row}"),
+                            TextRole::Body,
+                            c.theme.palette.text_primary,
+                            LayoutStyle::default().width(px(180.0)).height(px(18.0)),
+                        );
+                    }
+                })
+        };
+        let _ = headless.step_window(hwin, 16.0).expect("hover init");
+        let card_size = LogicalSize::new(px(220.0), px(80.0));
+        {
+            let w = headless.window_mut(hwin).expect("w");
+            hover_card.show_at_point(
+                w,
+                LogicalPoint::new(px(200.0), px(200.0)),
+                Some(card_size),
+                &theme,
+            );
+        }
+        let show_out = headless.step_window(hwin, 16.0).expect("hover show");
+        assert!(show_out.did_paint);
+        assert!(
+            headless
+                .inspect_scene(hwin)
+                .expect("hover scene")
+                .backdrop_blur_count
+                >= 1
+        );
+        let mut h_seq = 0usize;
+        suite.measure_us(
+            "ui_persistent_hover_card_cursor_follow_motion_only_us",
+            3,
+            25,
+            600.0,
+            || {
+                h_seq = h_seq.wrapping_add(1);
+                let cx = 200.0 + ((h_seq % 40) as f32) * 6.0;
+                let cy = 160.0 + ((h_seq % 20) as f32) * 4.0;
+                {
+                    let w = headless.window_mut(hwin).expect("w");
+                    hover_card.show_at_point(
+                        w,
+                        LogicalPoint::new(px(cx), px(cy)),
+                        Some(card_size),
+                        &theme,
+                    );
+                }
+                let o = headless.step_window(hwin, 16.0).expect("hover follow");
+                assert!(o.motion_only_update && !o.did_layout && !o.did_paint);
+                black_box(o.render_stats.draw_calls);
+            },
+        );
+        headless
+            .trim_idle_resources(hwin)
+            .expect("trim hover follow win");
     }
 
     {

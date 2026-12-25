@@ -8,23 +8,24 @@ use kytrix_model::domains::{
 use smol_str::SmolStr;
 use ui::{
     controls::overlay::{ModalPreset, ModalShell},
-    event::{InputKind, Modifiers},
+    event::{InputKind, KeyCode, Modifiers, PointerButton},
     kit::context::UiContext,
     math::{LogicalPoint, px},
     theme::Theme,
     tree::NodeId,
 };
-use widget::headless::harness::WidgetHarness;
+use widget::headless::{assertions::assert_no_visible_text_overlap, harness::WidgetHarness};
 use widget_economic_calendar::{
     chart::CachedChartGeometry,
     clock::{ManualCalendarClock, add_days_clamped},
     config::{EconomicCalendarConfig, HistoryPeriod},
+    widget::EconomicCalendarWidget,
 };
 
 use crate::fixtures::{
     EventBuilder, default_now_ms, default_today, make_4k_events, make_calendar_harness,
-    make_detail, make_test_audio_hub, metric, seed_detail, setup_hub, wait_until_loaded,
-    week_bounds, widget_ref,
+    make_detail, make_test_audio_hub, metric, push_live_snapshot, seed_detail, setup_hub, ts,
+    wait_until_loaded, week_bounds, widget_ref,
 };
 
 fn is_descendant(window: &ui::app::Window, mut node: NodeId, ancestor: NodeId) -> bool {
@@ -242,6 +243,7 @@ fn probe_modal_hover_card_scrolling_edge_clamp_and_nested_modal_z_demotion() {
         assert!(widget_ref(&h).is_modal_inspector_open());
         let modal_panel = widget_ref(&h).modal_root_node().expect("modal panel");
         let (_, plot_box) = find_modal_chart_and_plot(&h, modal_panel);
+        let modal_crosshair = h.window().children(plot_box)[1];
         let pr = h.window().node_screen_rect(plot_box);
         assert!(pr.size.width.value() > 200.0);
 
@@ -262,7 +264,7 @@ fn probe_modal_hover_card_scrolling_edge_clamp_and_nested_modal_z_demotion() {
             })
             .unwrap_or_else(|| panic!("no modal chart hover card at w={w_px} pr={pr:?} hover=({right_edge_x},{mid_y}) modal_r={:?}", h.rect_of(modal_panel)))
             .id;
-        let card_r = h.rect_of(card_id);
+        let card_r = h.visual_rect_of(card_id);
         assert!(
             card_r.origin.x.value() + card_r.size.width.value() <= w_px + 0.5,
             "chart hover card overflowed viewport width {w_px}: {card_r:?}"
@@ -277,12 +279,24 @@ fn probe_modal_hover_card_scrolling_edge_clamp_and_nested_modal_z_demotion() {
             Modifiers::empty(),
         );
         h.pump_until_idle(80);
+        assert_eq!(h.window().node_motion(card_id).opacity.unwrap_or(1.0), 0.0);
+        assert!(
+            h.window()
+                .chart_content(modal_crosshair)
+                .expect("cleared modal crosshair")
+                .layers
+                .is_empty()
+        );
         let scrolled_pr = h.window().node_screen_rect(plot_box);
         h.hover(
             scrolled_pr.origin.x.value() + scrolled_pr.size.width.value() * 0.5,
             scrolled_pr.origin.y.value() + 20.0,
         );
         h.pump_until_idle(40);
+        assert!(
+            h.window().node_motion(card_id).opacity.unwrap_or(0.0) > 0.5,
+            "re-hover after scroll should restore modal chart hover card"
+        );
     }
 
     let nested_id = {
@@ -1635,4 +1649,815 @@ fn probe_next_up_exact_boundaries_and_flash_scroll_click_coherence() {
     h.pump_until_idle(140);
     assert_eq!(widget_ref(&h).selected_event_id(), Some("ev_high_target"));
     assert!(widget_ref(&h).docked_inspector_open());
+}
+
+fn find_scroll_viewport_ancestor(window: &ui::app::Window, mut node: NodeId) -> NodeId {
+    while let Some(parent) = window.parent(node) {
+        if window.scroll_max_offset(parent).y.0 > 0.0 {
+            return parent;
+        }
+        node = parent;
+    }
+    panic!("no scroll viewport ancestor found");
+}
+
+fn find_modal_chart_hover_card(h: &WidgetHarness, modal_panel: NodeId) -> Option<NodeId> {
+    let modal_container = h.window().parent(modal_panel)?;
+    h.dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && n.parent == Some(h.window().portal_root())
+                && h.window().node_motion(n.id).opacity.unwrap_or(1.0) > 0.01
+                && n.id != modal_container
+        })
+        .map(|n| n.id)
+}
+
+#[test]
+fn probe_chart_hover_burst_cross_point_nan_oob_docked_and_modal() {
+    let today = default_today();
+    let now = default_now_ms(today);
+    let (ws, we) = week_bounds(today);
+    let hub = setup_hub(Some(EconomicCalendarSnapshot {
+        window_start: ws,
+        window_end: we,
+        events: vec![
+            EventBuilder::new("ev_burst", today, Some(13 * 3_600), "US Core CPI")
+                .series(Some("ser_burst"))
+                .actual(Some(metric("3.2%", Some(3.2), Some("%"))))
+                .build(),
+        ],
+        updated_at_ms: now,
+    }));
+    seed_detail(
+        &hub,
+        "ser_burst",
+        make_detail("ev_burst", Some("ser_burst"), today, 24),
+    );
+    let clock = Arc::new(ManualCalendarClock::new(now));
+    let sound = make_test_audio_hub();
+    let mut h = make_calendar_harness(
+        hub,
+        clock,
+        sound,
+        EconomicCalendarConfig::default(),
+        (1100.0, 760.0),
+        Some("acct_1"),
+    );
+    wait_until_loaded(&mut h);
+
+    let slot = find_slot_for_event(&h, "ev_burst");
+    let sr = widget_ref(&h).view().row_slot_root(slot).expect("slot");
+    let (sx, sy, sw, sh) = visual_rect_in_slot(&h, slot, sr);
+    h.click(sx + sw * 0.5, sy + sh * 0.5);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).docked_inspector_open()
+            && widget_ref(harness)
+                .view()
+                .dock_inspector()
+                .chart_points_len()
+                > 0
+    });
+    let all_btn = widget_ref(&h).view().dock_inspector().period_buttons()[2];
+    h.click_node(all_btn);
+    h.pump_until_idle(40);
+    assert_eq!(
+        widget_ref(&h).view().dock_inspector().chart_points_len(),
+        24
+    );
+
+    let (plot_box, crosshair_node, pt0_x, pt1_x, pt_mid_x, pt_last_x) = {
+        let insp = widget_ref(&h).view().dock_inspector();
+        (
+            insp.plot_box_node(),
+            insp.crosshair_chart_node(),
+            insp.chart_point_x(0).expect("pt0"),
+            insp.chart_point_x(1).expect("pt1"),
+            insp.chart_point_x(12).expect("pt12"),
+            insp.chart_point_x(23).expect("pt23"),
+        )
+    };
+    let pr = h.rect_of(plot_box);
+    let burst_x = pr.origin.x.value() + pt1_x;
+    let base_y = pr.origin.y.value() + 24.0;
+    h.hover(burst_x, base_y);
+    h.pump_until_idle(20);
+
+    let card_root = widget_ref(&h)
+        .view()
+        .dock_inspector()
+        .chart_hover_card_root()
+        .expect("chart hover card");
+    let builds_before = widget_ref(&h).view().dock_inspector().chart_build_count();
+    let base_nodes = h.dom_nodes().len();
+    let batch_rebuilds_before = h.headless.batch_rebuilds(h.win);
+    EconomicCalendarWidget::reset_render_counters();
+
+    for step in 1..=50usize {
+        let dx = ((step % 5) as f32 - 2.0) * 0.7;
+        let dy = ((step % 15) as f32) * 7.5;
+        let px_x = burst_x + dx;
+        let px_y = base_y + dy;
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(px_x), px(px_y)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = h.pump_frame(16.6);
+        assert!(
+            !out.did_layout && !out.did_paint && out.motion_only_update,
+            "docked burst step {step} expected pure motion_only_update: layout={} paint={} motion={}",
+            out.did_layout,
+            out.did_paint,
+            out.motion_only_update
+        );
+        let vr = h.visual_rect_of(card_root);
+        assert!((vr.origin.y.value() - px_y).abs() <= 1.0);
+    }
+    assert_eq!(h.headless.batch_rebuilds(h.win) - batch_rebuilds_before, 0);
+    assert_eq!(h.dom_nodes().len(), base_nodes);
+    assert_eq!(
+        widget_ref(&h).view().dock_inspector().chart_build_count(),
+        builds_before
+    );
+
+    for (idx, pt_x, cy_off) in [
+        (0usize, pt0_x, 40.0_f32),
+        (23, pt_last_x, 80.0),
+        (12, pt_mid_x, 55.0),
+        (23, pt_last_x, 95.0),
+        (0, pt0_x, 30.0),
+    ] {
+        let cx = pr.origin.x.value() + pt_x;
+        let cy = pr.origin.y.value() + cy_off;
+        h.hover(cx, cy);
+        h.pump_until_idle(20);
+        assert!(
+            widget_ref(&h)
+                .view()
+                .dock_inspector()
+                .chart_hover_card_root()
+                .is_some(),
+            "cross-point jump idx={idx} hid card"
+        );
+        let ch = h.window().chart_content(crosshair_node).expect("crosshair");
+        assert!(!ch.layers.is_empty());
+        let vr = h.visual_rect_of(card_root);
+        assert!((vr.origin.y.value() - cy).abs() <= 1.0);
+        if idx == 23 {
+            assert!(vr.origin.x.value() + vr.size.width.value() <= cx - 12.0 + 1.0);
+        }
+    }
+
+    for invalid_pos in [
+        LogicalPoint::new(px(f32::NAN), px(base_y)),
+        LogicalPoint::new(px(burst_x), px(f32::NAN)),
+        LogicalPoint::new(px(f32::INFINITY), px(f32::NEG_INFINITY)),
+        LogicalPoint::new(px(-500.0), px(-500.0)),
+        LogicalPoint::new(px(9000.0), px(9000.0)),
+        LogicalPoint::new(px(burst_x), px(pr.origin.y.value() - 12.0)),
+        LogicalPoint::new(
+            px(burst_x),
+            px(pr.origin.y.value() + pr.size.height.value() + 12.0),
+        ),
+    ] {
+        h.hover(burst_x, base_y + 20.0);
+        h.pump_until_idle(20);
+        assert!(
+            widget_ref(&h)
+                .view()
+                .dock_inspector()
+                .chart_hover_card_root()
+                .is_some()
+        );
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: invalid_pos,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        h.pump_until_idle(20);
+        assert!(
+            widget_ref(&h)
+                .view()
+                .dock_inspector()
+                .chart_hover_card_root()
+                .is_none(),
+            "invalid/OOB pointer {invalid_pos:?} did not clear chart hover card"
+        );
+        assert!(
+            h.window()
+                .chart_content(crosshair_node)
+                .expect("crosshair")
+                .layers
+                .is_empty(),
+            "invalid/OOB pointer {invalid_pos:?} did not clear crosshair"
+        );
+    }
+
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(20);
+    h.resize(700.0, 620.0);
+    h.pump_until_idle(40);
+    let m_slot = find_slot_for_event(&h, "ev_burst");
+    let m_sr = widget_ref(&h).view().row_slot_root(m_slot).expect("m_slot");
+    let (mx, my, mw, mh) = visual_rect_in_slot(&h, m_slot, m_sr);
+    h.click(mx + mw * 0.5, my + mh * 0.5);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).is_modal_inspector_open()
+    });
+    h.pump_until_idle(40);
+
+    let modal_panel = widget_ref(&h).modal_root_node().expect("modal panel");
+    let (_, modal_plot) = find_modal_chart_and_plot(&h, modal_panel);
+    let modal_crosshair = h.window().children(modal_plot)[1];
+    let mpr = h.window().node_screen_rect(modal_plot);
+    let m_burst_x = mpr.origin.x.value() + mpr.size.width.value() * 0.2;
+    let m_base_y = mpr.origin.y.value() + 24.0;
+    h.hover(m_burst_x, m_base_y);
+    h.pump_until_idle(20);
+    let modal_card = find_modal_chart_hover_card(&h, modal_panel).expect("modal card");
+    let m_rebuilds_before = h.headless.batch_rebuilds(h.win);
+    for step in 1..=30usize {
+        let cy = m_base_y + ((step % 12) as f32) * 8.0;
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(m_burst_x), px(cy)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = h.pump_frame(16.6);
+        assert!(!out.did_layout && !out.did_paint && out.motion_only_update);
+        assert!((h.visual_rect_of(modal_card).origin.y.value() - cy).abs() <= 1.0);
+    }
+    assert_eq!(h.headless.batch_rebuilds(h.win) - m_rebuilds_before, 0);
+
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(f32::NAN), px(f32::INFINITY)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_until_idle(20);
+    assert!(find_modal_chart_hover_card(&h, modal_panel).is_none());
+    assert!(
+        h.window()
+            .chart_content(modal_crosshair)
+            .expect("modal crosshair")
+            .layers
+            .is_empty()
+    );
+}
+
+#[test]
+fn probe_inspector_scroll_drag_set_offset_wheel_and_modal_reopen_no_leak() {
+    let today = default_today();
+    let now = default_now_ms(today);
+    let (ws, we) = week_bounds(today);
+    let hub = setup_hub(Some(EconomicCalendarSnapshot {
+        window_start: ws,
+        window_end: we,
+        events: vec![
+            EventBuilder::new("ev_scr", today, Some(13 * 3_600), "US Core CPI")
+                .series(Some("ser_scr"))
+                .actual(Some(metric("3.2%", Some(3.2), Some("%"))))
+                .build(),
+        ],
+        updated_at_ms: now,
+    }));
+    seed_detail(
+        &hub,
+        "ser_scr",
+        make_detail("ev_scr", Some("ser_scr"), today, 36),
+    );
+    let clock = Arc::new(ManualCalendarClock::new(now));
+    let sound = make_test_audio_hub();
+    let mut h = make_calendar_harness(
+        hub,
+        clock,
+        sound,
+        EconomicCalendarConfig::default(),
+        (1100.0, 480.0),
+        Some("acct_1"),
+    );
+    wait_until_loaded(&mut h);
+
+    let slot = find_slot_for_event(&h, "ev_scr");
+    let sr = widget_ref(&h).view().row_slot_root(slot).expect("slot");
+    let (sx, sy, sw, sh) = visual_rect_in_slot(&h, slot, sr);
+    h.click(sx + sw * 0.5, sy + sh * 0.5);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).docked_inspector_open()
+            && widget_ref(harness)
+                .view()
+                .dock_inspector()
+                .chart_points_len()
+                > 0
+    });
+    h.pump_until_idle(40);
+
+    let (plot_box, crosshair_node, pt0_x) = {
+        let insp = widget_ref(&h).view().dock_inspector();
+        (
+            insp.plot_box_node(),
+            insp.crosshair_chart_node(),
+            insp.chart_point_x(0).expect("pt0"),
+        )
+    };
+    let dock_vp = find_scroll_viewport_ancestor(h.window(), plot_box);
+    let dock_sa_outer = h.window().parent(dock_vp).expect("dock scroll outer");
+    let dock_hit_target = h.window().children(dock_sa_outer)[2];
+    assert!(h.window().scroll_max_offset(dock_vp).y.0 > 20.0);
+
+    let pr = h.window().node_screen_rect(plot_box);
+    let hx = pr.origin.x.value() + pt0_x;
+    let hy = pr.origin.y.value() + 36.0;
+    h.hover(hx, hy);
+    h.pump_until_idle(20);
+    assert!(
+        widget_ref(&h)
+            .view()
+            .dock_inspector()
+            .chart_hover_card_root()
+            .is_some()
+    );
+
+    h.wheel_px(hx, hy, 0.0, 60.0, Modifiers::empty());
+    assert!(
+        widget_ref(&h)
+            .view()
+            .dock_inspector()
+            .chart_hover_card_root()
+            .is_none()
+    );
+    assert!(
+        h.window()
+            .chart_content(crosshair_node)
+            .expect("dock crosshair after wheel")
+            .layers
+            .is_empty()
+    );
+    h.pump_until_idle(80);
+
+    let pr_after_wheel = h.window().node_screen_rect(plot_box);
+    h.hover(
+        pr_after_wheel.origin.x.value() + pt0_x,
+        pr_after_wheel.origin.y.value() + 36.0,
+    );
+    h.pump_until_idle(20);
+    assert!(
+        widget_ref(&h)
+            .view()
+            .dock_inspector()
+            .chart_hover_card_root()
+            .is_some()
+    );
+
+    let hit_m = h.window().node_motion(dock_hit_target);
+    let sb_x = hit_m.rect_x.expect("hit rect_x") + hit_m.rect_w.expect("hit rect_w") * 0.5;
+    let sb_y =
+        hit_m.rect_y.expect("hit rect_y") + (hit_m.rect_h.expect("hit rect_h") * 0.5).max(8.0);
+    let scroll_before_drag = h.window().scroll_offset(dock_vp).y.0;
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: LogicalPoint::new(px(sb_x), px(sb_y)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_frame(16.6);
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(sb_x), px(sb_y + 40.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_frame(16.6);
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerUp {
+            position: LogicalPoint::new(px(sb_x), px(sb_y + 40.0)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_frame(16.6);
+    let scroll_after_drag = h.window().scroll_offset(dock_vp).y.0;
+    assert!(scroll_after_drag > scroll_before_drag + 1.0);
+    assert!(
+        widget_ref(&h)
+            .view()
+            .dock_inspector()
+            .chart_hover_card_root()
+            .is_none(),
+        "docked scrollbar drag did not clear chart hover card"
+    );
+    assert!(
+        h.window()
+            .chart_content(crosshair_node)
+            .expect("dock crosshair after drag")
+            .layers
+            .is_empty()
+    );
+    h.pump_until_idle(80);
+
+    let pr_after_drag = h.window().node_screen_rect(plot_box);
+    h.hover(
+        pr_after_drag.origin.x.value() + pt0_x,
+        pr_after_drag.origin.y.value() + 36.0,
+    );
+    h.pump_until_idle(20);
+    assert!(
+        widget_ref(&h)
+            .view()
+            .dock_inspector()
+            .chart_hover_card_root()
+            .is_some()
+    );
+    {
+        let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        assert!(win.set_scroll_offset(dock_vp, LogicalPoint::new(px(0.0), px(0.0))));
+    }
+    h.pump_frame(16.6);
+    assert!(
+        widget_ref(&h)
+            .view()
+            .dock_inspector()
+            .chart_hover_card_root()
+            .is_none(),
+        "docked programmatic set_scroll_offset did not clear chart hover card"
+    );
+    assert!(
+        h.window()
+            .chart_content(crosshair_node)
+            .expect("dock crosshair after set_scroll_offset")
+            .layers
+            .is_empty()
+    );
+    h.pump_until_idle(80);
+
+    let pr_reset = h.window().node_screen_rect(plot_box);
+    h.hover(
+        pr_reset.origin.x.value() + pt0_x,
+        pr_reset.origin.y.value() + 36.0,
+    );
+    h.pump_until_idle(20);
+    assert!(
+        widget_ref(&h)
+            .view()
+            .dock_inspector()
+            .chart_hover_card_root()
+            .is_some()
+    );
+    {
+        let list_stage = widget_ref(&h).view().list_stage_node();
+        let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        assert!(win.focus_node(list_stage, false));
+    }
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+    assert!(!widget_ref(&h).docked_inspector_open());
+    assert!(
+        widget_ref(&h)
+            .view()
+            .dock_inspector()
+            .chart_hover_card_root()
+            .is_none()
+    );
+
+    let slot_reopen = find_slot_for_event(&h, "ev_scr");
+    let sr_reopen = widget_ref(&h)
+        .view()
+        .row_slot_root(slot_reopen)
+        .expect("slot");
+    let (rx, ry, rw, rh) = visual_rect_in_slot(&h, slot_reopen, sr_reopen);
+    h.click(rx + rw * 0.5, ry + rh * 0.5);
+    h.pump_until_idle(40);
+    let pr_reopen = h.window().node_screen_rect(plot_box);
+    h.hover(
+        pr_reopen.origin.x.value() + pt0_x,
+        pr_reopen.origin.y.value() + 36.0,
+    );
+    h.pump_until_idle(20);
+    let dock_card = widget_ref(&h)
+        .view()
+        .dock_inspector()
+        .chart_hover_card_root()
+        .expect("dock card");
+    h.resize(790.0, 480.0);
+    h.pump_until_idle(40);
+    assert!(!widget_ref(&h).docked_inspector_open());
+    assert!(
+        widget_ref(&h)
+            .view()
+            .dock_inspector()
+            .chart_hover_card_root()
+            .is_none()
+    );
+    assert_eq!(
+        h.window().node_motion(dock_card).opacity.unwrap_or(1.0),
+        0.0
+    );
+
+    h.resize(700.0, 460.0);
+    h.pump_until_idle(40);
+    let baseline_nodes = h.dom_nodes().len();
+
+    for cycle in 0..15usize {
+        let m_slot = find_slot_for_event(&h, "ev_scr");
+        let m_sr = widget_ref(&h).view().row_slot_root(m_slot).expect("m_slot");
+        let (mx, my, mw, mh) = visual_rect_in_slot(&h, m_slot, m_sr);
+        h.click(mx + mw * 0.5, my + mh * 0.5);
+        h.pump_until(Duration::from_secs(3), |harness| {
+            widget_ref(harness).is_modal_inspector_open()
+        });
+        h.pump_until_idle(40);
+
+        let modal_panel = widget_ref(&h).modal_root_node().expect("modal panel");
+        let (_, modal_plot) = find_modal_chart_and_plot(&h, modal_panel);
+        let modal_crosshair = h.window().children(modal_plot)[1];
+        let modal_vp = find_scroll_viewport_ancestor(h.window(), modal_plot);
+        let modal_sa_outer = h.window().parent(modal_vp).expect("modal scroll outer");
+        let modal_hit_target = h.window().children(modal_sa_outer)[2];
+
+        let mpr = h.window().node_screen_rect(modal_plot);
+        let mhx = mpr.origin.x.value() + mpr.size.width.value() * 0.25;
+        let mhy = mpr.origin.y.value() + 30.0;
+        h.hover(mhx, mhy);
+        h.pump_until_idle(20);
+        assert!(find_modal_chart_hover_card(&h, modal_panel).is_some());
+
+        match cycle % 3 {
+            0 => {
+                h.wheel_px(mhx, mhy, 0.0, 50.0, Modifiers::empty());
+            }
+            1 => {
+                let m_hit_m = h.window().node_motion(modal_hit_target);
+                let msb_x = m_hit_m.rect_x.expect("m hit rect_x")
+                    + m_hit_m.rect_w.expect("m hit rect_w") * 0.5;
+                let msb_y = m_hit_m.rect_y.expect("m hit rect_y")
+                    + (m_hit_m.rect_h.expect("m hit rect_h") * 0.5).max(8.0);
+                h.headless.inject_input(
+                    h.win,
+                    InputKind::PointerDown {
+                        position: LogicalPoint::new(px(msb_x), px(msb_y)),
+                        button: PointerButton::Primary,
+                        modifiers: Modifiers::empty(),
+                    },
+                );
+                h.pump_frame(16.6);
+                h.headless.inject_input(
+                    h.win,
+                    InputKind::PointerMove {
+                        position: LogicalPoint::new(px(msb_x), px(msb_y + 36.0)),
+                        modifiers: Modifiers::empty(),
+                    },
+                );
+                h.pump_frame(16.6);
+                h.headless.inject_input(
+                    h.win,
+                    InputKind::PointerUp {
+                        position: LogicalPoint::new(px(msb_x), px(msb_y + 36.0)),
+                        button: PointerButton::Primary,
+                        modifiers: Modifiers::empty(),
+                    },
+                );
+                h.pump_frame(16.6);
+            }
+            _ => {
+                let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
+                assert!(win.set_scroll_offset(modal_vp, LogicalPoint::new(px(0.0), px(48.0))));
+                let _ = win;
+                h.pump_frame(16.6);
+            }
+        }
+
+        assert!(
+            find_modal_chart_hover_card(&h, modal_panel).is_none(),
+            "cycle {cycle} did not hide modal chart hover card on scroll"
+        );
+        assert!(
+            h.window()
+                .chart_content(modal_crosshair)
+                .expect("modal crosshair")
+                .layers
+                .is_empty(),
+            "cycle {cycle} did not clear modal crosshair on scroll"
+        );
+        h.pump_until_idle(80);
+
+        h.key_tap(KeyCode::Escape, Modifiers::empty());
+        h.pump_until_idle(80);
+        assert!(!widget_ref(&h).is_modal_inspector_open());
+        assert_eq!(h.window().open_overlay_count(), 0);
+        assert_eq!(
+            h.dom_nodes().len(),
+            baseline_nodes,
+            "node leak after modal cycle {cycle}"
+        );
+    }
+}
+
+#[test]
+fn probe_row_hover_rc_cell_sync_countdown_tall_short_same_xy_scroll_rehover() {
+    let today = default_today();
+    let now = default_now_ms(today);
+    let (ws, we) = week_bounds(today);
+    let long_name = "Very Long Wrapped Economic Indicator Title That Forces Multiple Lines Inside The Row Hover Card";
+    let mut initial_events = vec![
+        EventBuilder::new("ev_short_1", today, Some(12 * 3_600 + 180), "US Core CPI")
+            .country("US", Some("USD"))
+            .category(CalendarCategory::Inflation)
+            .importance(CalendarImportance::High)
+            .build(),
+        EventBuilder::new("ev_tall", today, Some(12 * 3_600 + 300), long_name)
+            .country("EU", Some("EUR"))
+            .category(CalendarCategory::Unspecified)
+            .importance(CalendarImportance::Medium)
+            .build(),
+        EventBuilder::new("ev_short_2", today, Some(12 * 3_600 + 420), "US Payrolls")
+            .country("US", Some("USD"))
+            .category(CalendarCategory::Employment)
+            .importance(CalendarImportance::High)
+            .build(),
+    ];
+    for extra in 0..12usize {
+        initial_events.push(
+            EventBuilder::new(
+                &format!("ev_extra_{extra}"),
+                today,
+                Some(12 * 3_600 + 600 + (extra as u32) * 60),
+                &format!("Filler Event {extra}"),
+            )
+            .build(),
+        );
+    }
+    let hub = setup_hub(Some(EconomicCalendarSnapshot {
+        window_start: ws,
+        window_end: we,
+        events: initial_events,
+        updated_at_ms: now,
+    }));
+    let clock = Arc::new(ManualCalendarClock::new(now));
+    let sound = make_test_audio_hub();
+    let mut h = make_calendar_harness(
+        Arc::clone(&hub),
+        Arc::clone(&clock),
+        sound,
+        EconomicCalendarConfig::default(),
+        (960.0, 320.0),
+        Some("acct_1"),
+    );
+    wait_until_loaded(&mut h);
+
+    let slot1 = find_slot_for_event(&h, "ev_short_1");
+    let sr1 = widget_ref(&h).view().row_slot_root(slot1).expect("sr1");
+    let (x1, y1, w1, h1) = visual_rect_in_slot(&h, slot1, sr1);
+    let cursor_x1 = x1 + w1 * 0.25;
+    let cursor_y1 = y1 + h1 * 0.5;
+    h.hover(cursor_x1, cursor_y1);
+    h.pump_until_idle(20);
+
+    let (card_root, title_node, _, _, _, _, _, _) = widget_ref(&h).view().row_hover_card_nodes();
+    assert_eq!(widget_ref(&h).view().row_hover_card_root(), Some(card_root));
+    let r_short_1 = h.visual_rect_of(card_root);
+    assert!((r_short_1.origin.x.value() - (cursor_x1 + 12.0)).abs() <= 1.0);
+    let short_h = r_short_1.size.height.value();
+
+    let follow_x = cursor_x1 + 44.0;
+    let follow_y = cursor_y1 + 2.0;
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(follow_x), px(follow_y)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let follow_out = h.pump_frame(16.6);
+    assert!(!follow_out.did_layout && !follow_out.did_paint && follow_out.motion_only_update);
+    let r_follow = h.visual_rect_of(card_root);
+    assert!((r_follow.origin.x.value() - (follow_x + 12.0)).abs() <= 1.0);
+    let expected_follow_y = follow_y.min(320.0 - 8.0 - short_h);
+    assert!((r_follow.origin.y.value() - expected_follow_y).abs() <= 1.0);
+
+    clock.advance_ms(1_000);
+    h.pump_frame(16.6);
+    assert!(h.dom_nodes().into_iter().any(|n| n.visible
+        && is_descendant(h.window(), n.id, card_root)
+        && n.text.as_deref() == Some("In 00:02:59")));
+    let follow_after_tick_x = follow_x + 28.0;
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(follow_after_tick_x), px(follow_y)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let tick_follow_out = h.pump_frame(16.6);
+    assert!(
+        !tick_follow_out.did_layout
+            && !tick_follow_out.did_paint
+            && tick_follow_out.motion_only_update
+    );
+    assert!(
+        (h.visual_rect_of(card_root).origin.x.value() - (follow_after_tick_x + 12.0)).abs() <= 1.0
+    );
+
+    let slot_tall = find_slot_for_event(&h, "ev_tall");
+    let sr_tall = widget_ref(&h)
+        .view()
+        .row_slot_root(slot_tall)
+        .expect("sr_tall");
+    let (xt, yt, wt, ht) = visual_rect_in_slot(&h, slot_tall, sr_tall);
+    let tall_cursor_x = xt + wt * 0.25;
+    let tall_cursor_y = yt + ht * 0.5;
+    h.hover(tall_cursor_x, tall_cursor_y);
+    h.pump_until_idle(40);
+    assert_no_visible_text_overlap(h.window());
+    let r_tall = h.visual_rect_of(card_root);
+    assert!(r_tall.size.height.value() > short_h + 12.0);
+    assert!(r_tall.origin.y.value() + r_tall.size.height.value() <= 320.0 - 8.0 + 0.5);
+
+    let mut updated_events = vec![
+        EventBuilder::new("ev_short_1", today, Some(12 * 3_600 + 180), "US Core CPI")
+            .country("US", Some("USD"))
+            .category(CalendarCategory::Inflation)
+            .importance(CalendarImportance::High)
+            .build(),
+        EventBuilder::new("ev_short_2", today, Some(12 * 3_600 + 300), "US Payrolls")
+            .country("US", Some("USD"))
+            .category(CalendarCategory::Employment)
+            .importance(CalendarImportance::High)
+            .build(),
+    ];
+    for extra in 0..12usize {
+        updated_events.push(
+            EventBuilder::new(
+                &format!("ev_extra_{extra}"),
+                today,
+                Some(12 * 3_600 + 600 + (extra as u32) * 60),
+                &format!("Filler Event {extra}"),
+            )
+            .build(),
+        );
+    }
+    push_live_snapshot(
+        &hub,
+        EconomicCalendarSnapshot {
+            window_start: ws,
+            window_end: we,
+            events: updated_events,
+            updated_at_ms: ts(now.as_i64() + 2_000),
+        },
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.window().text(title_node) == Some("US Payrolls (May)")
+    });
+    h.pump_until_idle(40);
+    assert_no_visible_text_overlap(h.window());
+    let r_shrunk_same_xy = h.visual_rect_of(card_root);
+    assert!((r_shrunk_same_xy.size.height.value() - short_h).abs() <= 2.0);
+    assert!(r_shrunk_same_xy.origin.y.value() > r_tall.origin.y.value() + 10.0);
+    assert!((r_shrunk_same_xy.origin.x.value() - (tall_cursor_x + 12.0)).abs() <= 1.0);
+    assert!(
+        r_shrunk_same_xy.origin.y.value() + r_shrunk_same_xy.size.height.value()
+            <= 320.0 - 8.0 + 0.5
+    );
+
+    let re_follow_x = tall_cursor_x + 36.0;
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(re_follow_x), px(tall_cursor_y)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let post_shrink_follow = h.pump_frame(16.6);
+    assert!(
+        !post_shrink_follow.did_layout
+            && !post_shrink_follow.did_paint
+            && post_shrink_follow.motion_only_update
+    );
+    assert!((h.visual_rect_of(card_root).origin.x.value() - (re_follow_x + 12.0)).abs() <= 1.0);
+
+    h.wheel_px(re_follow_x, tall_cursor_y, 0.0, 20.0, Modifiers::empty());
+    assert!(widget_ref(&h).view().row_hover_card_root().is_none());
+    assert_eq!(
+        h.window().node_motion(card_root).opacity.unwrap_or(1.0),
+        0.0
+    );
+
+    h.hover(re_follow_x + 16.0, tall_cursor_y);
+    h.pump_until_idle(80);
+    assert_eq!(widget_ref(&h).view().row_hover_card_root(), Some(card_root));
+    let r_rehover = h.visual_rect_of(card_root);
+    assert!((r_rehover.origin.x.value() - (re_follow_x + 28.0)).abs() <= 1.0);
 }

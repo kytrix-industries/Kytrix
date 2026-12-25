@@ -171,6 +171,7 @@ pub struct FlowView {
     last_card_ma_period: Option<EtfMaPeriod>,
     last_card_unreported_count: u32,
     last_card_unreported: SmolStr,
+    last_hover_card_est_h: f32,
     cached_others_label: SmolStr,
 }
 
@@ -747,6 +748,7 @@ impl FlowView {
             last_card_ma_period: None,
             last_card_unreported_count: 0,
             last_card_unreported: SmolStr::new_static(""),
+            last_hover_card_est_h: 120.0,
             cached_others_label: lang.text("widget.crypto_etf.others"),
         }
     }
@@ -1017,8 +1019,8 @@ impl FlowView {
                     matrix: mat,
                     title: &frame.x_pill.1,
                     card,
-                    local_x: frame.snapped_x,
-                    local_y: frame.flow_y,
+                    local_x: frame.cursor_x,
+                    local_y: frame.cursor_y,
                 },
             );
         } else {
@@ -1071,20 +1073,39 @@ impl FlowView {
         window.set_motion_scalar(self.hover_x_pill, PropertyKind::Opacity, 1.0);
     }
 
-    pub fn sync_hover_y_only(
+    pub fn move_hover_cursor(
         &mut self,
         window: &mut Window,
+        theme: &Theme,
+        cursor_x: f32,
         crosshair_y: f32,
+        y_changed: bool,
         left_pill: Option<&(f32, SmolStr, Color)>,
         right_pill: Option<&(f32, SmolStr, Color)>,
         canvas_h: f32,
     ) {
-        let dpr = window.scale().value().max(1.0);
-        let cy = snap_physical(crosshair_y, dpr);
-        if self.crosshair_shown {
-            window.set_motion_scalar(self.crosshair_h, PropertyKind::TranslateY, cy);
+        let rect = window.node_screen_rect(self.plot_canvas_box);
+        let screen_pt = LogicalPoint::new(
+            px(rect.origin.x.value() + cursor_x),
+            px(rect.origin.y.value() + crosshair_y),
+        );
+        self.hover_card.show_at_point(
+            window,
+            screen_pt,
+            Some(LogicalSize::new(
+                px(HOVER_CARD_WIDTH_PX),
+                px(self.last_hover_card_est_h),
+            )),
+            theme,
+        );
+        if y_changed {
+            let dpr = window.scale().value().max(1.0);
+            let cy = snap_physical(crosshair_y, dpr);
+            if self.crosshair_shown {
+                window.set_motion_scalar(self.crosshair_h, PropertyKind::TranslateY, cy);
+            }
+            self.sync_hover_y_pills(window, left_pill, right_pill, canvas_h, dpr);
         }
-        self.sync_hover_y_pills(window, left_pill, right_pill, canvas_h, dpr);
     }
 
     fn sync_hover_y_pills(
@@ -1384,6 +1405,7 @@ impl FlowView {
         let sp = theme.spacing;
         let gaps_h = (active_items.saturating_sub(1) as f32) * sp.xs.value();
         let est_h = 2.0 * sp.sm.value() + rows_h + gaps_h;
+        self.last_hover_card_est_h = est_h;
         self.hover_card.show_at_point(
             window,
             screen_pt,

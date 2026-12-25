@@ -135,8 +135,9 @@ pub struct FlowBaseScene {
 pub struct FlowHoverFrame {
     pub bar_index: usize,
     pub snapped_x: f32,
-    pub flow_y: f32,
     pub crosshair_y: f32,
+    pub cursor_x: f32,
+    pub cursor_y: f32,
     pub show_crosshair: bool,
     pub hover_content: ChartContent,
     pub left_pill: Option<(f32, SmolStr, Color)>,
@@ -163,11 +164,40 @@ pub struct IssuersHoverFrame {
     pub day_index: usize,
     pub snapped_x: f32,
     pub crosshair_y: f32,
-    pub anchor_y: f32,
+    pub cursor_x: f32,
+    pub cursor_y: f32,
     pub hover_content: ChartContent,
     pub right_pill: (f32, SmolStr, Color),
     pub x_pill: (f32, SmolStr),
     pub card: IssuersHoverCardData,
+}
+
+pub fn clamp_plot_cursor(plot: PlotRect, local_x: f32, local_y: f32) -> (f32, f32) {
+    let min_x = if plot.x.is_finite() { plot.x } else { 0.0 };
+    let min_y = if plot.y.is_finite() { plot.y } else { 0.0 };
+    let span_w = if plot.width.is_finite() {
+        plot.width.max(0.0)
+    } else {
+        0.0
+    };
+    let span_h = if plot.height.is_finite() {
+        plot.height.max(0.0)
+    } else {
+        0.0
+    };
+    let max_x = (min_x + span_w).max(min_x);
+    let max_y = (min_y + span_h).max(min_y);
+    let cx = if local_x.is_finite() {
+        clamp_f32(local_x, min_x, max_x)
+    } else {
+        min_x
+    };
+    let cy = if local_y.is_finite() {
+        clamp_f32(local_y, min_y, max_y)
+    } else {
+        min_y
+    };
+    (cx, cy)
 }
 
 pub fn make_plot_rect(canvas_w: f32, canvas_h: f32) -> PlotRect {
@@ -963,11 +993,17 @@ pub fn evaluate_flow_hover_with_cached_breakdown(
         }
     });
 
+    let (cursor_x, cursor_y) = match input.local_pos {
+        Some((lx, ly)) if ly.is_finite() => clamp_plot_cursor(plot, lx, ly),
+        _ => (snapped_x, flow_y),
+    };
+
     Some(FlowHoverFrame {
         bar_index,
         snapped_x,
-        flow_y,
         crosshair_y,
+        cursor_x,
+        cursor_y,
         show_crosshair: is_pointer_hover,
         hover_content,
         left_pill,
@@ -1249,10 +1285,10 @@ pub fn evaluate_issuers_hover(input: IssuersHoverInput<'_>) -> Option<IssuersHov
     let glow = theme.palette.glow;
     let scale = &base.right_axis.scale;
 
+    let (cursor_x, cursor_y) = clamp_plot_cursor(plot, input.local_x, input.local_y);
     let mut hover_content = ChartContent::new();
     let mut beacons = Vec::with_capacity(5);
     let mut card = IssuersHoverCardData::default();
-    let mut anchor_y = crosshair_y;
     for (slot, entry) in input.proj.top5.iter().enumerate() {
         let Some(ti) = entry else {
             continue;
@@ -1262,9 +1298,6 @@ pub fn evaluate_issuers_hover(input: IssuersHoverInput<'_>) -> Option<IssuersHov
         let daily_flow = input.matrix.flow(day_index, t_idx);
         if cum_flow.is_finite() {
             let y = value_to_y_band(cum_flow, scale.min, scale.max, draw_top, draw_bottom);
-            if slot == 0 {
-                anchor_y = clamp_f32(y, draw_top, draw_bottom);
-            }
             beacons.push(
                 DiscInstance::new(
                     LogicalPoint::new(px(snapped_x), px(y)),
@@ -1301,7 +1334,8 @@ pub fn evaluate_issuers_hover(input: IssuersHoverInput<'_>) -> Option<IssuersHov
         day_index,
         snapped_x,
         crosshair_y,
-        anchor_y,
+        cursor_x,
+        cursor_y,
         hover_content,
         right_pill,
         x_pill,
