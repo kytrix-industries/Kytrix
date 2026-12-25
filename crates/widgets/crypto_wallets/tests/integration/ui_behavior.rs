@@ -20,7 +20,10 @@ use ui::{
     controls::feedback::ToastItem,
     event::{InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     headless::HeadlessBackend,
-    math::{LogicalPoint, LogicalSize, px},
+    kit::icon::IconName,
+    math::{LogicalPoint, LogicalSize, ScaleFactor, px},
+    theme::MarketColorScheme,
+    tree::FocusPolicy,
 };
 use widget::{
     contract::Widget as _,
@@ -40,9 +43,14 @@ use widget::{
 use widget_crypto_wallets::{
     address::WalletKey,
     config::{
-        CryptoWalletsConfig, DirectionFilter, EthExplorer, MinUsdFilter, SolExplorer, SummaryWindow,
+        ChainFilter, CryptoWalletsConfig, DirectionFilter, EthExplorer, MinUsdFilter, SolExplorer,
+        SummaryWindow,
     },
     sound::CRYPTO_WALLETS_SOUND_CUES,
+    view::{
+        TOOLBAR_GAP_PX, TOOLBAR_HYSTERESIS_PX, TOOLBAR_PAD_X_PX, TOOLBAR_SEARCH_MIN_WIDTH_PX,
+        ToolbarOverflowStage, ToolbarWidthMetrics,
+    },
     widget::CryptoWalletsWidget,
 };
 
@@ -663,12 +671,8 @@ fn manage_dialog_batch_add_alias_filters_and_explorer_urls() {
     h.pump_until_idle(60);
     assert_eq!(widget_ref(&h).engine().filtered_len(), 2);
 
-    let primary_mod = if cfg!(target_os = "macos") {
-        Modifiers::META
-    } else {
-        Modifiers::CTRL
-    };
-    h.key_tap(KeyCode::KeyF, primary_mod);
+    let search_node = widget_ref(&h).view().search_input_node();
+    h.click_node(search_node);
     h.pump_until_idle(40);
     h.type_text("TreasuryETH");
     h.pump_until_idle(60);
@@ -707,21 +711,27 @@ fn manage_dialog_batch_add_alias_filters_and_explorer_urls() {
         .view()
         .filter_popover_dust_switch()
         .expect("dust switch");
-    let sound_sw = widget_ref(&h)
-        .view()
-        .filter_popover_sound_switch()
-        .expect("sound switch");
-    let toast_sw = widget_ref(&h)
-        .view()
-        .filter_popover_toast_switch()
-        .expect("toast switch");
+    assert!(
+        widget_ref(&h)
+            .view()
+            .reminder_popover_sound_switch()
+            .is_none()
+    );
+    assert!(
+        widget_ref(&h)
+            .view()
+            .reminder_popover_toast_switch()
+            .is_none()
+    );
+    assert_not_contains_text(h.window(), "Sound alerts");
+    assert_not_contains_text(h.window(), "Min sound");
+    assert_not_contains_text(h.window(), "Toast notifications");
+    assert_not_contains_text(h.window(), "Min toast");
     h.click_node(dust_sw);
-    h.click_node(sound_sw);
-    h.click_node(toast_sw);
     h.pump_until_idle(60);
     assert!(widget_ref(&h).config_ref().hide_dust_spam);
-    assert!(widget_ref(&h).config_ref().sound_enabled);
-    assert!(widget_ref(&h).config_ref().toast_enabled);
+    assert!(!widget_ref(&h).config_ref().sound_enabled);
+    assert!(!widget_ref(&h).config_ref().toast_enabled);
 
     h.hover_node(dust_sw);
     h.pump_until_idle(40);
@@ -1029,18 +1039,13 @@ fn headless_stress_500_burst_scroll_filter_search_resize_dialog_esc_unmount() {
     let all_btn = widget_ref(&h).view().dir_button_node(DirectionFilter::All);
     h.click_node(all_btn);
     h.pump_until_idle(20);
-    let primary_mod = if cfg!(target_os = "macos") {
-        Modifiers::META
-    } else {
-        Modifiers::CTRL
-    };
-    h.key_tap(KeyCode::KeyF, primary_mod);
+    let search_node = widget_ref(&h).view().search_input_node();
+    h.click_node(search_node);
     h.pump_until_idle(30);
     h.type_text("SOL");
     h.pump_until_idle(40);
     assert_eq!(widget_ref(&h).engine().filtered_len(), 250);
 
-    let search_node = widget_ref(&h).view().search_input_node();
     h.click_node(search_node);
     for _ in 0..3 {
         h.key_tap(KeyCode::Backspace, Modifiers::empty());
@@ -1143,7 +1148,16 @@ fn min_size_320x220_and_ctrl_f_after_popover_escape() {
     );
     wait_ready(&mut h, 1);
     assert_no_visible_text_overlap(h.window());
+    assert!(
+        !widget_ref(&h)
+            .view()
+            .toolbar_overflow_stage()
+            .shows_search()
+    );
+    assert!(!dom_node_of(&h, widget_ref(&h).view().search_wrap_node()).visible);
     h.run_standard_ui_gates();
+    h.resize(320.0, 220.0);
+    h.pump_until_idle(60);
 
     let filter_btn = widget_ref(&h).view().filter_btn_node();
     h.click_node(filter_btn);
@@ -1152,6 +1166,16 @@ fn min_size_320x220_and_ctrl_f_after_popover_escape() {
     h.key_tap(KeyCode::Escape, Modifiers::empty());
     h.pump_until_idle(40);
     assert!(!widget_ref(&h).view().is_filter_popup_open());
+
+    let search_wrap = widget_ref(&h).view().search_wrap_node();
+    let search_input = widget_ref(&h).view().search_input_node();
+    assert!(
+        !widget_ref(&h)
+            .view()
+            .toolbar_overflow_stage()
+            .shows_search()
+    );
+    assert!(!dom_node_of(&h, search_wrap).visible);
 
     let primary_mod = if cfg!(target_os = "macos") {
         Modifiers::META
@@ -1162,7 +1186,9 @@ fn min_size_320x220_and_ctrl_f_after_popover_escape() {
     h.pump_until_idle(30);
     h.type_text("NOMATCH");
     h.pump_until_idle(40);
-    assert_eq!(widget_ref(&h).engine().filtered_len(), 0);
+    assert_ne!(h.window().focused_node(), Some(search_input));
+    assert_eq!(h.window().editor_text(search_input).as_deref(), Some(""));
+    assert_eq!(widget_ref(&h).engine().filtered_len(), 1);
 }
 
 #[test]
@@ -1431,4 +1457,1090 @@ fn filter_button_square_when_zero_expands_with_count_and_restores() {
     h.pump_until_idle(80);
     assert_eq!(widget_ref(&h).view().filter_btn_node(), filter_btn);
     assert_eq!(widget_ref(&h).view().filter_count_node(), filter_count);
+}
+
+fn dom_node_of(h: &WidgetHarness, id: ui::tree::NodeId) -> ui::headless::DomDumpNode {
+    h.dom_nodes()
+        .into_iter()
+        .find(|n| n.id == id)
+        .expect("dom node")
+}
+
+fn button_icon_name(h: &WidgetHarness, btn_root: ui::tree::NodeId) -> Option<IconName> {
+    let win = h.window();
+    win.children(btn_root).into_iter().find_map(|child| {
+        win.image_content(child)
+            .and_then(|ic| IconName::from_resource_id(ic.resource_id))
+    })
+}
+
+fn measure_toolbar_metrics(h: &WidgetHarness) -> (ToolbarWidthMetrics, f32) {
+    let view = widget_ref(h).view();
+    let row_w = h.rect_of(view.toolbar_row_node()).size.width.value();
+    let avail_w = (row_w - 2.0 * TOOLBAR_PAD_X_PX).max(0.0);
+    let win_w = h.window().viewport().width.value();
+    let chrome_delta = (win_w - avail_w).max(0.0);
+    let metrics = ToolbarWidthMetrics {
+        manage_w: h.rect_of(view.manage_btn_node()).size.width.value(),
+        dir_seg_w: h.rect_of(view.dir_seg_slot_node()).size.width.value(),
+        chain_w: h.rect_of(view.chain_select_slot_node()).size.width.value(),
+        filter_w: h.rect_of(view.filter_btn_node()).size.width.value(),
+        reminder_w: h.rect_of(view.reminder_btn_node()).size.width.value(),
+    };
+    (metrics, chrome_delta)
+}
+
+fn toolbar_thresholds(m: ToolbarWidthMetrics) -> (f32, f32, f32) {
+    let t_no_dir = m.manage_w + m.chain_w + m.filter_w + m.reminder_w + 3.0 * TOOLBAR_GAP_PX;
+    let t_no_search =
+        m.manage_w + m.dir_seg_w + m.chain_w + m.filter_w + m.reminder_w + 4.0 * TOOLBAR_GAP_PX;
+    let t_full = t_no_search + TOOLBAR_SEARCH_MIN_WIDTH_PX + TOOLBAR_GAP_PX;
+    (t_full, t_no_search, t_no_dir)
+}
+
+#[test]
+fn toolbar_structure_header_empty_manage_leftmost_reminder_rightmost() {
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.set_entitlements(Some(make_entitlements(5, 5)));
+    let (audio, _) = make_audio();
+    let (mut h, _) = make_harness(
+        Arc::clone(&hub),
+        audio,
+        CryptoWalletsConfig::default(),
+        None,
+        (1000.0, 640.0),
+    );
+    h.pump_until_idle(60);
+
+    let header_slot = widget_ref(&h).view().header_slot_node();
+    assert!(h.window().children(header_slot).is_empty());
+
+    let manage_btn = widget_ref(&h).view().manage_btn_node();
+    let reminder_btn = widget_ref(&h).view().reminder_btn_node();
+    assert_eq!(h.window().focus_policy(manage_btn), FocusPolicy::None);
+    h.click_node(manage_btn);
+    h.pump_until_idle(30);
+    assert!(!widget_ref(&h).dialog().is_open());
+
+    assert_eq!(
+        button_icon_name(&h, reminder_btn),
+        Some(IconName::BellSlash)
+    );
+    assert_eq!(
+        dom_node_of(&h, reminder_btn).a11y_toggled,
+        Some(accesskit::Toggled::False)
+    );
+    assert_eq!(h.window().tooltip(reminder_btn), Some("Alerts"));
+    assert_eq!(h.window().a11y_label(reminder_btn), Some("Alerts"));
+    assert_eq!(h.window().tooltip(manage_btn), Some("Manage"));
+
+    let search_input = widget_ref(&h).view().search_input_node();
+    let placeholder = h
+        .window()
+        .editor(search_input)
+        .expect("search editor")
+        .placeholder
+        .clone();
+    assert!(!placeholder.contains("Ctrl+F"));
+
+    h.set_account(Some("acct_toolbar_struct"));
+    h.pump_until_idle(60);
+    assert_eq!(h.window().focus_policy(manage_btn), FocusPolicy::TabStop);
+
+    let view = widget_ref(&h).view();
+    let toolbar_row = view.toolbar_row_node();
+    let dir_slot = view.dir_seg_slot_node();
+    let chain_slot = view.chain_select_slot_node();
+    let search_wrap = view.search_wrap_node();
+    let filter_btn = view.filter_btn_node();
+
+    let manage_r = h.rect_of(manage_btn);
+    let dir_r = h.rect_of(dir_slot);
+    let chain_r = h.rect_of(chain_slot);
+    let search_r = h.rect_of(search_wrap);
+    let filter_r = h.rect_of(filter_btn);
+    let reminder_r = h.rect_of(reminder_btn);
+    let row_r = h.rect_of(toolbar_row);
+
+    assert!((manage_r.size.width.value() - 24.0).abs() < 0.5);
+    assert!((manage_r.size.height.value() - 24.0).abs() < 0.5);
+    assert!((reminder_r.size.width.value() - 24.0).abs() < 0.5);
+    assert!((reminder_r.size.height.value() - 24.0).abs() < 0.5);
+
+    assert!(manage_r.origin.x.value() < dir_r.origin.x.value());
+    assert!(dir_r.origin.x.value() < chain_r.origin.x.value());
+    assert!(chain_r.origin.x.value() < search_r.origin.x.value());
+    assert!(search_r.origin.x.value() < filter_r.origin.x.value());
+    assert!(filter_r.origin.x.value() < reminder_r.origin.x.value());
+    assert!((manage_r.origin.y.value() - reminder_r.origin.y.value()).abs() < 1.0);
+    assert!(manage_r.origin.x.value() >= row_r.origin.x.value());
+    assert!(
+        reminder_r.origin.x.value() + reminder_r.size.width.value()
+            <= row_r.origin.x.value() + row_r.size.width.value() + 0.5
+    );
+
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(40);
+    assert!(h.window().children(header_slot).is_empty());
+    assert_eq!(h.window().tooltip(reminder_btn), Some("提醒"));
+    assert_eq!(h.window().a11y_label(reminder_btn), Some("提醒"));
+
+    h.set_market_scheme(MarketColorScheme::Asia);
+    h.pump_until_idle(40);
+    assert!(h.window().children(header_slot).is_empty());
+
+    h.set_language(Locale::En);
+    h.pump_until_idle(40);
+    assert!(h.window().children(header_slot).is_empty());
+}
+
+#[test]
+fn reminder_popover_dual_switches_icon_state_disabled_coupling_and_mutual_exclusion() {
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.set_entitlements(Some(make_entitlements(5, 5)));
+    {
+        let mut st = hub.state.write();
+        st.eth_selections
+            .as_mut()
+            .expect("eth_selections")
+            .push(WalletSelection {
+                address: SmolStr::new_static(ETH_WATCHED),
+                created_at_ms: ts(NOW_MS - 10_000),
+            });
+    }
+    let (audio, _) = make_audio();
+    let (mut h, _) = make_harness(
+        Arc::clone(&hub),
+        audio,
+        CryptoWalletsConfig::default(),
+        Some("acct_reminder"),
+        (1000.0, 640.0),
+    );
+    h.pump_until_idle(40);
+    push_live(
+        &hub,
+        make_transfer(
+            WalletChain::Ethereum,
+            "rem_tx_1",
+            Some(ETH_OTHER),
+            Some(ETH_WATCHED),
+            "500",
+            "USDC",
+            Some(5_000.0),
+            NOW_MS,
+        ),
+    );
+    wait_ready(&mut h, 1);
+
+    let manage_btn = widget_ref(&h).view().manage_btn_node();
+    let filter_btn = widget_ref(&h).view().filter_btn_node();
+    let reminder_btn = widget_ref(&h).view().reminder_btn_node();
+    let neutral_bg = h
+        .window()
+        .visual_style(manage_btn)
+        .expect("manage style")
+        .background;
+
+    h.click_node(reminder_btn);
+    h.pump_until_idle(60);
+    assert!(widget_ref(&h).view().is_reminder_popup_open());
+    assert_eq!(dom_node_of(&h, reminder_btn).a11y_expanded, Some(true));
+
+    let pop_root = widget_ref(&h)
+        .view()
+        .active_popup_root()
+        .expect("reminder popover root");
+    assert_eq!(h.window().children(pop_root).len(), 5);
+    assert_contains_text(h.window(), "Alerts");
+    assert_contains_text(h.window(), "Sound alerts");
+    assert_contains_text(h.window(), "Min sound (USD)");
+    assert_contains_text(h.window(), "Toast notifications");
+    assert_contains_text(h.window(), "Min toast (USD)");
+    assert_not_contains_text(h.window(), "Reset all");
+    assert_no_visible_text_overlap(h.window());
+
+    let sound_sw = widget_ref(&h)
+        .view()
+        .reminder_popover_sound_switch()
+        .expect("sound switch");
+    let toast_sw = widget_ref(&h)
+        .view()
+        .reminder_popover_toast_switch()
+        .expect("toast switch");
+    let sound_in = widget_ref(&h)
+        .view()
+        .reminder_popover_sound_min_input()
+        .expect("sound min input");
+    let toast_in = widget_ref(&h)
+        .view()
+        .reminder_popover_toast_min_input()
+        .expect("toast min input");
+
+    assert!(sound_in.disabled());
+    assert!(toast_in.disabled());
+    assert_eq!(
+        button_icon_name(&h, reminder_btn),
+        Some(IconName::BellSlash)
+    );
+    assert_eq!(
+        dom_node_of(&h, reminder_btn).a11y_toggled,
+        Some(accesskit::Toggled::False)
+    );
+
+    let init_min_audio = widget_ref(&h).config_ref().min_audio_usd;
+    h.click_node(sound_in.text_node());
+    h.key_tap(KeyCode::ArrowUp, Modifiers::empty());
+    h.pump_until_idle(30);
+    assert_ne!(h.window().focused_node(), Some(sound_in.text_node()));
+    assert!((widget_ref(&h).config_ref().min_audio_usd - init_min_audio).abs() < 1e-6);
+
+    h.click_node(sound_sw);
+    h.pump_until_idle(60);
+    assert!(widget_ref(&h).config_ref().sound_enabled);
+    assert!(!widget_ref(&h).config_ref().toast_enabled);
+    assert_eq!(button_icon_name(&h, reminder_btn), Some(IconName::Bell));
+    assert_eq!(
+        dom_node_of(&h, reminder_btn).a11y_toggled,
+        Some(accesskit::Toggled::True)
+    );
+    assert_eq!(
+        h.window()
+            .visual_style(reminder_btn)
+            .expect("reminder style")
+            .background,
+        neutral_bg
+    );
+
+    let sound_in = widget_ref(&h)
+        .view()
+        .reminder_popover_sound_min_input()
+        .expect("sound min input");
+    let toast_in = widget_ref(&h)
+        .view()
+        .reminder_popover_toast_min_input()
+        .expect("toast min input");
+    assert!(!sound_in.disabled());
+    assert!(toast_in.disabled());
+
+    h.click_node(sound_in.text_node());
+    h.pump_until_idle(20);
+    assert_eq!(h.window().focused_node(), Some(sound_in.text_node()));
+    h.key_tap(KeyCode::ArrowUp, Modifiers::empty());
+    h.pump_until_idle(30);
+    assert!((widget_ref(&h).config_ref().min_audio_usd - (init_min_audio + 1_000.0)).abs() < 1e-6);
+
+    h.click_node(sound_sw);
+    h.pump_until_idle(60);
+    assert!(!widget_ref(&h).config_ref().sound_enabled);
+    let sound_in = widget_ref(&h)
+        .view()
+        .reminder_popover_sound_min_input()
+        .expect("sound min input");
+    assert!(sound_in.disabled());
+    assert_ne!(h.window().focused_node(), Some(sound_in.text_node()));
+    assert_eq!(
+        button_icon_name(&h, reminder_btn),
+        Some(IconName::BellSlash)
+    );
+    assert_eq!(
+        dom_node_of(&h, reminder_btn).a11y_toggled,
+        Some(accesskit::Toggled::False)
+    );
+
+    let init_min_toast = widget_ref(&h).config_ref().min_toast_usd;
+    h.click_node(toast_sw);
+    h.pump_until_idle(60);
+    assert!(widget_ref(&h).config_ref().toast_enabled);
+    assert_eq!(button_icon_name(&h, reminder_btn), Some(IconName::Bell));
+    let toast_in = widget_ref(&h)
+        .view()
+        .reminder_popover_toast_min_input()
+        .expect("toast min input");
+    assert!(!toast_in.disabled());
+    h.click_node(toast_in.text_node());
+    h.key_tap(KeyCode::ArrowUp, Modifiers::empty());
+    h.pump_until_idle(30);
+    assert!((widget_ref(&h).config_ref().min_toast_usd - (init_min_toast + 10_000.0)).abs() < 1e-6);
+
+    h.click_node(sound_sw);
+    h.pump_until_idle(80);
+    assert_eq!(button_icon_name(&h, reminder_btn), Some(IconName::Bell));
+    h.click_node(toast_sw);
+    h.pump_until_idle(80);
+    assert!(widget_ref(&h).config_ref().sound_enabled);
+    assert!(!widget_ref(&h).config_ref().toast_enabled);
+    assert_eq!(button_icon_name(&h, reminder_btn), Some(IconName::Bell));
+    h.click_node(sound_sw);
+    h.pump_until_idle(80);
+    assert_eq!(
+        button_icon_name(&h, reminder_btn),
+        Some(IconName::BellSlash)
+    );
+
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(60);
+    h.click_node(reminder_btn);
+    h.pump_until_idle(60);
+    assert!(widget_ref(&h).view().is_reminder_popup_open());
+    assert_contains_text(h.window(), "声音提醒");
+    assert_contains_text(h.window(), "弹窗通知");
+    assert_no_visible_text_overlap(h.window());
+
+    h.set_language(Locale::En);
+    h.pump_until_idle(60);
+    h.click_node(reminder_btn);
+    h.pump_until_idle(60);
+    assert!(widget_ref(&h).view().is_reminder_popup_open());
+
+    h.click_node(filter_btn);
+    h.pump_until_idle(60);
+    assert!(!widget_ref(&h).view().is_reminder_popup_open());
+    assert_eq!(dom_node_of(&h, reminder_btn).a11y_expanded, Some(false));
+    h.click_node(filter_btn);
+    h.pump_until_idle(60);
+    assert!(widget_ref(&h).view().is_filter_popup_open());
+
+    h.click_node(reminder_btn);
+    h.pump_until_idle(60);
+    assert!(!widget_ref(&h).view().is_filter_popup_open());
+    h.click_node(reminder_btn);
+    h.pump_until_idle(60);
+    assert!(widget_ref(&h).view().is_reminder_popup_open());
+
+    let r0 = h.rect_of(widget_ref(&h).view().row_node(0).expect("row0"));
+    let r0_pos = LogicalPoint::new(
+        px(r0.origin.x.value() + r0.size.width.value() * 0.5),
+        px(r0.origin.y.value() + r0.size.height.value() * 0.5),
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: r0_pos,
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_until_idle(60);
+    assert!(!widget_ref(&h).view().is_reminder_popup_open());
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: r0_pos,
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_until_idle(60);
+    assert!(widget_ref(&h).view().is_context_menu_open());
+
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(60);
+    assert!(!widget_ref(&h).view().is_context_menu_open());
+    assert_eq!(dom_node_of(&h, reminder_btn).a11y_expanded, Some(false));
+}
+
+#[test]
+fn toolbar_progressive_overflow_hiding_priority_hysteresis_and_state_preservation() {
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.set_entitlements(Some(make_entitlements(5, 5)));
+    {
+        let mut st = hub.state.write();
+        st.eth_selections
+            .as_mut()
+            .expect("eth_selections")
+            .push(WalletSelection {
+                address: SmolStr::new_static(ETH_WATCHED),
+                created_at_ms: ts(NOW_MS - 10_000),
+            });
+        st.sol_selections
+            .as_mut()
+            .expect("sol_selections")
+            .push(WalletSelection {
+                address: SmolStr::new_static(SOL_WATCHED),
+                created_at_ms: ts(NOW_MS - 10_000),
+            });
+    }
+    let (audio, _) = make_audio();
+    let (mut h, _) = make_harness(
+        Arc::clone(&hub),
+        audio,
+        CryptoWalletsConfig::default(),
+        Some("acct_overflow"),
+        (960.0, 640.0),
+    );
+    h.pump_until(Duration::from_secs(3), |_| {
+        let st = hub.state.read();
+        !st.eth_producers.is_empty() && !st.sol_producers.is_empty()
+    });
+    h.pump_until_idle(40);
+    push_live(
+        &hub,
+        make_transfer(
+            WalletChain::Ethereum,
+            "ov_eth",
+            Some(ETH_OTHER),
+            Some(ETH_WATCHED),
+            "500",
+            "USDC",
+            Some(5_000.0),
+            NOW_MS,
+        ),
+    );
+    push_live(
+        &hub,
+        make_transfer(
+            WalletChain::Solana,
+            "ov_sol",
+            Some(SOL_WATCHED),
+            Some(SOL_OTHER),
+            "10",
+            "SOL",
+            Some(2_000.0),
+            NOW_MS - 1_000,
+        ),
+    );
+    wait_ready(&mut h, 2);
+
+    let in_btn = widget_ref(&h)
+        .view()
+        .dir_button_node(DirectionFilter::Incoming);
+    h.click_node(in_btn);
+    h.pump_until_idle(40);
+    let chain_root = widget_ref(&h).view().chain_select_node();
+    h.click_node(chain_root);
+    h.pump_until_idle(40);
+    h.click_text("ETH");
+    h.pump_until_idle(40);
+
+    let search_input = widget_ref(&h).view().search_input_node();
+    h.click_node(search_input);
+    h.type_text("USDC");
+    h.pump_until_idle(40);
+    assert_eq!(widget_ref(&h).engine().filtered_len(), 1);
+    assert_eq!(
+        widget_ref(&h).config_ref().direction_filter,
+        DirectionFilter::Incoming
+    );
+    assert_eq!(
+        widget_ref(&h).config_ref().chain_filter,
+        ChainFilter::Ethereum
+    );
+
+    for locale in [Locale::En, Locale::ZhCn] {
+        h.set_language(locale);
+        h.resize(960.0, 640.0);
+        h.pump_until_idle(60);
+
+        let view = widget_ref(&h).view();
+        let manage_btn = view.manage_btn_node();
+        let dir_slot = view.dir_seg_slot_node();
+        let chain_slot = view.chain_select_slot_node();
+        let search_wrap = view.search_wrap_node();
+        let filter_btn = view.filter_btn_node();
+        let reminder_btn = view.reminder_btn_node();
+
+        assert_eq!(view.toolbar_overflow_stage(), ToolbarOverflowStage::Full);
+        assert!(dom_node_of(&h, search_wrap).visible);
+        assert!(dom_node_of(&h, dir_slot).visible);
+        assert!(dom_node_of(&h, chain_slot).visible);
+
+        let (metrics, chrome_delta) = measure_toolbar_metrics(&h);
+        let (_t_full, t_no_search, t_no_dir) = toolbar_thresholds(metrics);
+
+        let hide_search_w = ((t_no_search + t_full_gap_mid(metrics)) * 0.5 + chrome_delta).round();
+        let hide_dir_w = ((t_no_dir + t_no_search) * 0.5 + chrome_delta).round();
+        let compact_w = ((t_no_dir - 24.0).max(110.0) + chrome_delta).round();
+
+        h.click_node(search_input);
+        h.pump_until_idle(20);
+        assert_eq!(h.window().focused_node(), Some(search_input));
+
+        h.resize(hide_search_w, 640.0);
+        h.pump_until_idle(60);
+        assert_eq!(
+            widget_ref(&h).view().toolbar_overflow_stage(),
+            ToolbarOverflowStage::HideSearch
+        );
+        assert!(!dom_node_of(&h, search_wrap).visible);
+        assert!(dom_node_of(&h, dir_slot).visible);
+        assert!(dom_node_of(&h, chain_slot).visible);
+        assert!(dom_node_of(&h, manage_btn).visible);
+        assert!(dom_node_of(&h, filter_btn).visible);
+        assert!(dom_node_of(&h, reminder_btn).visible);
+        assert_ne!(h.window().focused_node(), Some(search_input));
+        assert_eq!(
+            h.window().editor_text(search_input).as_deref(),
+            Some("USDC")
+        );
+        assert_eq!(widget_ref(&h).engine().filtered_len(), 1);
+        assert_no_visible_text_overlap(h.window());
+
+        h.resize(hide_dir_w, 640.0);
+        h.pump_until_idle(60);
+        assert_eq!(
+            widget_ref(&h).view().toolbar_overflow_stage(),
+            ToolbarOverflowStage::HideSearchAndDir
+        );
+        assert!(!dom_node_of(&h, search_wrap).visible);
+        assert!(!dom_node_of(&h, dir_slot).visible);
+        assert!(dom_node_of(&h, chain_slot).visible);
+        assert!(dom_node_of(&h, manage_btn).visible);
+        assert!(dom_node_of(&h, filter_btn).visible);
+        assert!(dom_node_of(&h, reminder_btn).visible);
+        assert_eq!(
+            widget_ref(&h).config_ref().direction_filter,
+            DirectionFilter::Incoming
+        );
+        assert_no_visible_text_overlap(h.window());
+
+        h.resize(compact_w, 640.0);
+        h.pump_until_idle(60);
+        assert_eq!(
+            widget_ref(&h).view().toolbar_overflow_stage(),
+            ToolbarOverflowStage::CompactIconsOnly
+        );
+        assert!(!dom_node_of(&h, search_wrap).visible);
+        assert!(!dom_node_of(&h, dir_slot).visible);
+        assert!(!dom_node_of(&h, chain_slot).visible);
+        assert!(dom_node_of(&h, manage_btn).visible);
+        assert!(dom_node_of(&h, filter_btn).visible);
+        assert!(dom_node_of(&h, reminder_btn).visible);
+        assert_eq!(
+            widget_ref(&h).config_ref().chain_filter,
+            ChainFilter::Ethereum
+        );
+        assert_no_visible_text_overlap(h.window());
+
+        let hyst_w = t_no_dir + TOOLBAR_HYSTERESIS_PX * 0.5 + chrome_delta;
+        h.resize(hyst_w, 640.0);
+        h.pump_until_idle(60);
+        assert_eq!(
+            widget_ref(&h).view().toolbar_overflow_stage(),
+            ToolbarOverflowStage::CompactIconsOnly
+        );
+
+        h.resize(hide_dir_w, 640.0);
+        h.pump_until_idle(60);
+        assert_eq!(
+            widget_ref(&h).view().toolbar_overflow_stage(),
+            ToolbarOverflowStage::HideSearchAndDir
+        );
+
+        h.resize(hide_search_w, 640.0);
+        h.pump_until_idle(60);
+        assert_eq!(
+            widget_ref(&h).view().toolbar_overflow_stage(),
+            ToolbarOverflowStage::HideSearch
+        );
+
+        h.resize(960.0, 640.0);
+        h.pump_until_idle(60);
+        assert_eq!(
+            widget_ref(&h).view().toolbar_overflow_stage(),
+            ToolbarOverflowStage::Full
+        );
+        assert!(dom_node_of(&h, search_wrap).visible);
+        assert_eq!(
+            h.window().editor_text(search_input).as_deref(),
+            Some("USDC")
+        );
+        assert_eq!(widget_ref(&h).engine().filtered_len(), 1);
+        assert_no_visible_text_overlap(h.window());
+    }
+}
+
+fn t_full_gap_mid(m: ToolbarWidthMetrics) -> f32 {
+    let (t_full, _, _) = toolbar_thresholds(m);
+    t_full
+}
+
+#[test]
+fn reminder_popover_focus_blur_on_switch_off_and_numeric_edge_inputs() {
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.set_entitlements(Some(make_entitlements(5, 5)));
+    let (audio, _) = make_audio();
+    let cfg = CryptoWalletsConfig {
+        sound_enabled: true,
+        min_audio_usd: 5_000.0,
+        toast_enabled: true,
+        min_toast_usd: 50_000.0,
+        ..CryptoWalletsConfig::default()
+    };
+    let (mut h, _) = make_harness(
+        Arc::clone(&hub),
+        audio,
+        cfg,
+        Some("acct_rem_focus"),
+        (960.0, 640.0),
+    );
+    h.pump_until_idle(40);
+
+    let reminder_btn = widget_ref(&h).view().reminder_btn_node();
+    h.click_node(reminder_btn);
+    h.pump_until_idle(60);
+    assert!(widget_ref(&h).view().is_reminder_popup_open());
+
+    let sound_sw = widget_ref(&h)
+        .view()
+        .reminder_popover_sound_switch()
+        .expect("sound switch");
+    let toast_sw = widget_ref(&h)
+        .view()
+        .reminder_popover_toast_switch()
+        .expect("toast switch");
+    let sound_in = widget_ref(&h)
+        .view()
+        .reminder_popover_sound_min_input()
+        .expect("sound min input");
+    assert!(!sound_in.disabled());
+    assert!(
+        !widget_ref(&h)
+            .view()
+            .reminder_popover_toast_min_input()
+            .expect("toast min input")
+            .disabled()
+    );
+
+    h.click_node(sound_in.text_node());
+    h.pump_until_idle(20);
+    assert_eq!(h.window().focused_node(), Some(sound_in.text_node()));
+
+    h.click_node(toast_sw);
+    h.pump_until_idle(60);
+    assert!(!widget_ref(&h).config_ref().toast_enabled);
+    assert_eq!(h.window().focused_node(), Some(toast_sw));
+    assert!(
+        widget_ref(&h)
+            .view()
+            .reminder_popover_toast_min_input()
+            .expect("toast min input")
+            .disabled()
+    );
+
+    h.click_node(sound_in.text_node());
+    h.pump_until_idle(20);
+    assert_eq!(h.window().focused_node(), Some(sound_in.text_node()));
+    h.key_tap(KeyCode::ArrowUp, Modifiers::empty());
+    h.pump_until_idle(30);
+    assert!((widget_ref(&h).config_ref().min_audio_usd - 6_000.0).abs() < 1e-6);
+
+    h.click_node(sound_sw);
+    h.pump_until_idle(60);
+    assert!(!widget_ref(&h).config_ref().sound_enabled);
+    let sound_in = widget_ref(&h)
+        .view()
+        .reminder_popover_sound_min_input()
+        .expect("sound min input");
+    assert!(sound_in.disabled());
+    assert_ne!(h.window().focused_node(), Some(sound_in.text_node()));
+    assert_eq!(
+        button_icon_name(&h, reminder_btn),
+        Some(IconName::BellSlash)
+    );
+
+    h.click_node(sound_in.text_node());
+    h.pump_until_idle(20);
+    assert_ne!(h.window().focused_node(), Some(sound_in.text_node()));
+
+    h.click_node(toast_sw);
+    h.pump_until_idle(60);
+    assert!(widget_ref(&h).config_ref().toast_enabled);
+    let toast_in = widget_ref(&h)
+        .view()
+        .reminder_popover_toast_min_input()
+        .expect("toast min input");
+    assert!(!toast_in.disabled());
+    assert_eq!(button_icon_name(&h, reminder_btn), Some(IconName::Bell));
+
+    h.click_node(toast_in.text_node());
+    h.pump_until_idle(20);
+    assert_eq!(h.window().focused_node(), Some(toast_in.text_node()));
+    h.key_tap(KeyCode::End, Modifiers::empty());
+    for _ in 0..8 {
+        h.key_tap(KeyCode::Backspace, Modifiers::empty());
+    }
+    h.pump_until_idle(20);
+    let before_invalid = widget_ref(&h).config_ref().min_toast_usd;
+    h.type_text("-100");
+    h.pump_until_idle(40);
+    assert!((widget_ref(&h).config_ref().min_toast_usd - before_invalid).abs() < 1e-6);
+
+    h.key_tap(KeyCode::End, Modifiers::empty());
+    for _ in 0..8 {
+        h.key_tap(KeyCode::Backspace, Modifiers::empty());
+    }
+    h.type_text("abc");
+    h.pump_until_idle(40);
+    assert!((widget_ref(&h).config_ref().min_toast_usd - before_invalid).abs() < 1e-6);
+
+    h.key_tap(KeyCode::End, Modifiers::empty());
+    for _ in 0..8 {
+        h.key_tap(KeyCode::Backspace, Modifiers::empty());
+    }
+    h.type_text("25000");
+    h.pump_until_idle(40);
+    assert!((widget_ref(&h).config_ref().min_toast_usd - 25_000.0).abs() < 1e-6);
+    assert_eq!(h.window().focused_node(), Some(toast_in.text_node()));
+
+    h.key_tap(KeyCode::End, Modifiers::empty());
+    for _ in 0..8 {
+        h.key_tap(KeyCode::Backspace, Modifiers::empty());
+    }
+    h.type_text("0");
+    h.pump_until_idle(40);
+    assert!((widget_ref(&h).config_ref().min_toast_usd - 0.0).abs() < 1e-6);
+
+    h.click_node(toast_sw);
+    h.pump_until_idle(60);
+    assert!(!widget_ref(&h).config_ref().toast_enabled);
+    assert_ne!(h.window().focused_node(), Some(toast_in.text_node()));
+    assert!(
+        widget_ref(&h)
+            .view()
+            .reminder_popover_toast_min_input()
+            .expect("toast min input")
+            .disabled()
+    );
+}
+
+#[test]
+fn chain_select_open_closes_cleanly_on_resize_to_compact_icons_only() {
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.set_entitlements(Some(make_entitlements(5, 5)));
+    let (audio, _) = make_audio();
+    let (mut h, _) = make_harness(
+        Arc::clone(&hub),
+        audio,
+        CryptoWalletsConfig::default(),
+        Some("acct_chain_close"),
+        (960.0, 640.0),
+    );
+    h.pump_until_idle(60);
+
+    let (metrics, chrome_delta) = measure_toolbar_metrics(&h);
+    let (_t_full, _t_no_search, t_no_dir) = toolbar_thresholds(metrics);
+    let compact_w = ((t_no_dir - 24.0).max(110.0) + chrome_delta).round();
+
+    h.resize(compact_w, 640.0);
+    h.pump_until_idle(60);
+    assert_eq!(
+        widget_ref(&h).view().toolbar_overflow_stage(),
+        ToolbarOverflowStage::CompactIconsOnly
+    );
+    let compact_baseline_dom = h.dom_nodes().len();
+
+    h.resize(960.0, 640.0);
+    h.pump_until_idle(60);
+    assert_eq!(
+        widget_ref(&h).view().toolbar_overflow_stage(),
+        ToolbarOverflowStage::Full
+    );
+
+    let chain_root = widget_ref(&h).view().chain_select_node();
+    h.click_node(chain_root);
+    h.pump_until_idle(60);
+    assert!(widget_ref(&h).view().chain_select_handle().is_open());
+    assert!(h.window().has_open_popups());
+
+    h.resize(compact_w, 640.0);
+    h.pump_until_idle(80);
+    assert_eq!(
+        widget_ref(&h).view().toolbar_overflow_stage(),
+        ToolbarOverflowStage::CompactIconsOnly
+    );
+    assert!(!widget_ref(&h).view().chain_select_handle().is_open());
+    assert!(!h.window().has_open_popups());
+    assert_eq!(h.window().focused_node(), None);
+    assert_eq!(h.dom_nodes().len(), compact_baseline_dom);
+
+    h.resize(960.0, 640.0);
+    h.pump_until_idle(60);
+    assert_eq!(
+        widget_ref(&h).view().toolbar_overflow_stage(),
+        ToolbarOverflowStage::Full
+    );
+    h.click_node(widget_ref(&h).view().chain_select_node());
+    h.pump_until_idle(60);
+    assert!(widget_ref(&h).view().chain_select_handle().is_open());
+    h.click_text("ETH");
+    h.pump_until_idle(60);
+    assert_eq!(
+        widget_ref(&h).config_ref().chain_filter,
+        ChainFilter::Ethereum
+    );
+}
+
+#[test]
+fn reminder_popover_theme_locale_switch_and_filter_reset_preserve_buttons_and_alert_state() {
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.set_entitlements(Some(make_entitlements(5, 5)));
+    let (audio, _) = make_audio();
+    let cfg = CryptoWalletsConfig {
+        sound_enabled: true,
+        min_audio_usd: 25_000.0,
+        toast_enabled: true,
+        min_toast_usd: 150_000.0,
+        hide_dust_spam: true,
+        ..CryptoWalletsConfig::default()
+    };
+    let (mut h, _) = make_harness(
+        Arc::clone(&hub),
+        audio,
+        cfg,
+        Some("acct_theme_reset"),
+        (960.0, 640.0),
+    );
+    h.pump_until_idle(60);
+
+    let manage_id = widget_ref(&h).view().manage_btn_node();
+    let filter_id = widget_ref(&h).view().filter_btn_node();
+    let reminder_id = widget_ref(&h).view().reminder_btn_node();
+
+    h.click_node(reminder_id);
+    h.pump_until_idle(60);
+    assert!(widget_ref(&h).view().is_reminder_popup_open());
+
+    h.set_market_scheme(MarketColorScheme::Asia);
+    h.pump_until_idle(60);
+    assert!(!widget_ref(&h).view().is_reminder_popup_open());
+    assert!(!h.window().has_open_popups());
+    assert_eq!(dom_node_of(&h, reminder_id).a11y_expanded, Some(false));
+    assert_eq!(button_icon_name(&h, reminder_id), Some(IconName::Bell));
+
+    h.click_node(reminder_id);
+    h.pump_until_idle(60);
+    assert!(widget_ref(&h).view().is_reminder_popup_open());
+
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(60);
+    assert!(!widget_ref(&h).view().is_reminder_popup_open());
+    assert!(!h.window().has_open_popups());
+    assert_eq!(dom_node_of(&h, reminder_id).a11y_expanded, Some(false));
+    assert_eq!(button_icon_name(&h, reminder_id), Some(IconName::Bell));
+    assert_eq!(h.window().tooltip(reminder_id), Some("提醒"));
+
+    h.set_language(Locale::En);
+    h.set_market_scheme(MarketColorScheme::International);
+    h.pump_until_idle(60);
+
+    assert_eq!(widget_ref(&h).view().manage_btn_node(), manage_id);
+    assert_eq!(widget_ref(&h).view().filter_btn_node(), filter_id);
+    assert_eq!(widget_ref(&h).view().reminder_btn_node(), reminder_id);
+
+    h.click_node(filter_id);
+    h.pump_until_idle(60);
+    assert!(widget_ref(&h).view().is_filter_popup_open());
+    let reset_btn = widget_ref(&h)
+        .view()
+        .filter_popover_reset_btn()
+        .expect("reset btn");
+    h.click_node(reset_btn);
+    h.pump_until_idle(60);
+
+    assert_eq!(widget_ref(&h).config_ref().active_filter_count(), 0);
+    assert!(widget_ref(&h).config_ref().sound_enabled);
+    assert!(widget_ref(&h).config_ref().toast_enabled);
+    assert!((widget_ref(&h).config_ref().min_audio_usd - 25_000.0).abs() < 1e-6);
+    assert!((widget_ref(&h).config_ref().min_toast_usd - 150_000.0).abs() < 1e-6);
+    assert_eq!(button_icon_name(&h, reminder_id), Some(IconName::Bell));
+    assert_eq!(
+        dom_node_of(&h, reminder_id).a11y_toggled,
+        Some(accesskit::Toggled::True)
+    );
+
+    for btn in [manage_id, filter_id, reminder_id] {
+        let r = h.rect_of(btn);
+        assert!((r.size.width.value() - 24.0).abs() < 0.5);
+        assert!((r.size.height.value() - 24.0).abs() < 0.5);
+    }
+
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(60);
+    h.click_node(reminder_id);
+    h.pump_until_idle(60);
+    let sound_in = widget_ref(&h)
+        .view()
+        .reminder_popover_sound_min_input()
+        .expect("sound min input");
+    let toast_in = widget_ref(&h)
+        .view()
+        .reminder_popover_toast_min_input()
+        .expect("toast min input");
+    assert_eq!(sound_in.value(h.window()), "25000");
+    assert_eq!(toast_in.value(h.window()), "150000");
+}
+
+#[test]
+fn toolbar_overflow_dpi_scaling_and_rapid_focus_blur_restore() {
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.set_entitlements(Some(make_entitlements(5, 5)));
+    {
+        let mut st = hub.state.write();
+        st.eth_selections
+            .as_mut()
+            .expect("eth_selections")
+            .push(WalletSelection {
+                address: SmolStr::new_static(ETH_WATCHED),
+                created_at_ms: ts(NOW_MS - 10_000),
+            });
+        st.sol_selections
+            .as_mut()
+            .expect("sol_selections")
+            .push(WalletSelection {
+                address: SmolStr::new_static(SOL_WATCHED),
+                created_at_ms: ts(NOW_MS - 10_000),
+            });
+    }
+    let (audio, _) = make_audio();
+    let (mut h, _) = make_harness(
+        Arc::clone(&hub),
+        audio,
+        CryptoWalletsConfig::default(),
+        Some("acct_dpi_rapid"),
+        (1280.0, 760.0),
+    );
+    h.pump_until_idle(60);
+    push_live(
+        &hub,
+        make_transfer(
+            WalletChain::Ethereum,
+            "dpi_eth",
+            Some(ETH_OTHER),
+            Some(ETH_WATCHED),
+            "500",
+            "USDC",
+            Some(5_000.0),
+            NOW_MS,
+        ),
+    );
+    push_live(
+        &hub,
+        make_transfer(
+            WalletChain::Solana,
+            "dpi_sol",
+            Some(SOL_WATCHED),
+            Some(SOL_OTHER),
+            "10",
+            "SOL",
+            Some(2_000.0),
+            NOW_MS - 1_000,
+        ),
+    );
+    wait_ready(&mut h, 2);
+
+    let search_input = widget_ref(&h).view().search_input_node();
+    let primary_mod = if cfg!(target_os = "macos") {
+        Modifiers::META
+    } else {
+        Modifiers::CTRL
+    };
+    h.key_tap(KeyCode::KeyF, primary_mod);
+    h.pump_until_idle(30);
+    assert_ne!(h.window().focused_node(), Some(search_input));
+
+    let in_btn = widget_ref(&h)
+        .view()
+        .dir_button_node(DirectionFilter::Incoming);
+    h.click_node(in_btn);
+    h.pump_until_idle(40);
+    h.click_node(search_input);
+    h.type_text("USDC");
+    h.pump_until_idle(40);
+    assert_eq!(h.window().focused_node(), Some(search_input));
+    assert_eq!(widget_ref(&h).engine().filtered_len(), 1);
+
+    let (metrics, chrome_delta) = measure_toolbar_metrics(&h);
+    let (t_full, _t_no_search, t_no_dir) = toolbar_thresholds(metrics);
+    let compact_w = ((t_no_dir - 24.0).max(110.0) + chrome_delta).round();
+
+    h.headless.resize_window(
+        h.win,
+        LogicalSize::new(px(compact_w), px(640.0)),
+        ScaleFactor::ONE,
+    );
+    h.pump_frame(16.6);
+    assert_eq!(
+        widget_ref(&h).view().toolbar_overflow_stage(),
+        ToolbarOverflowStage::CompactIconsOnly
+    );
+    assert_eq!(h.window().focused_node(), None);
+    assert_eq!(
+        h.window().editor_text(search_input).as_deref(),
+        Some("USDC")
+    );
+    assert_eq!(widget_ref(&h).engine().filtered_len(), 1);
+
+    h.headless.resize_window(
+        h.win,
+        LogicalSize::new(px(1280.0), px(760.0)),
+        ScaleFactor::ONE,
+    );
+    h.pump_until_idle(60);
+    assert_eq!(
+        widget_ref(&h).view().toolbar_overflow_stage(),
+        ToolbarOverflowStage::Full
+    );
+    assert!(dom_node_of(&h, widget_ref(&h).view().search_wrap_node()).visible);
+    assert_eq!(
+        h.window().editor_text(search_input).as_deref(),
+        Some("USDC")
+    );
+    assert_eq!(widget_ref(&h).engine().filtered_len(), 1);
+
+    let dir_btn = widget_ref(&h)
+        .view()
+        .dir_button_node(DirectionFilter::Incoming);
+    h.click_node(dir_btn);
+    h.pump_until_idle(30);
+    assert_eq!(h.window().focused_node(), Some(dir_btn));
+
+    h.resize(compact_w, 640.0);
+    h.pump_until_idle(60);
+    assert_eq!(
+        widget_ref(&h).view().toolbar_overflow_stage(),
+        ToolbarOverflowStage::CompactIconsOnly
+    );
+    assert_eq!(h.window().focused_node(), None);
+    assert_eq!(
+        widget_ref(&h).config_ref().direction_filter,
+        DirectionFilter::Incoming
+    );
+
+    h.resize(1280.0, 760.0);
+    h.pump_until_idle(60);
+    assert_eq!(
+        widget_ref(&h).view().toolbar_overflow_stage(),
+        ToolbarOverflowStage::Full
+    );
+
+    for dpr in [1.25_f32, 1.5_f32, 2.0_f32] {
+        let scale = ScaleFactor::new(dpr);
+        for w in [
+            t_full + chrome_delta + 0.3,
+            t_full + chrome_delta - 0.3,
+            t_no_dir + chrome_delta + 0.3,
+            t_no_dir + chrome_delta - 0.3,
+            compact_w,
+            1280.0,
+        ] {
+            h.headless
+                .resize_window(h.win, LogicalSize::new(px(w), px(640.0)), scale);
+            h.pump_until_idle(40);
+            let settled_stage = widget_ref(&h).view().toolbar_overflow_stage();
+            for _ in 0..4 {
+                h.pump_frame(16.6);
+                assert_eq!(
+                    widget_ref(&h).view().toolbar_overflow_stage(),
+                    settled_stage
+                );
+            }
+            assert_no_visible_text_overlap(h.window());
+        }
+    }
+    h.headless.resize_window(
+        h.win,
+        LogicalSize::new(px(1280.0), px(760.0)),
+        ScaleFactor::ONE,
+    );
+    h.pump_until_idle(60);
 }

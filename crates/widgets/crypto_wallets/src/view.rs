@@ -67,9 +67,17 @@ pub const COMPACT_ROW_HEIGHT_PX: f32 = 48.0;
 pub const SUMMARY_BAR_HEIGHT_PX: f32 = 32.0;
 pub const TOOLBAR_HEIGHT_PX: f32 = 32.0;
 pub const HOVER_CARD_WIDTH_PX: f32 = 360.0;
+pub const TOOLBAR_HYSTERESIS_PX: f32 = 8.0;
+pub const TOOLBAR_SEARCH_MIN_WIDTH_PX: f32 = 40.0;
+pub const TOOLBAR_GAP_PX: f32 = 4.0;
+pub const TOOLBAR_PAD_X_PX: f32 = 4.0;
+pub const DEFAULT_DIR_SEG_FALLBACK_W: f32 = 172.0;
+pub const DEFAULT_CHAIN_FALLBACK_W: f32 = 64.0;
 
 const FILTER_POPOVER_WIDTH_PX: f32 = 360.0;
 const FILTER_CONTROL_WIDTH_PX: f32 = 176.0;
+const REMINDER_POPOVER_WIDTH_PX: f32 = 360.0;
+const REMINDER_INPUT_WIDTH_PX: f32 = 140.0;
 const LARGE_ACCENT_WIDTH_PX: f32 = 2.0;
 const WHALE_ACCENT_WIDTH_PX: f32 = 3.0;
 const DOMINANCE_BAR_HEIGHT_PX: f32 = 6.0;
@@ -78,6 +86,107 @@ const DOMINANCE_SPRING_STIFFNESS: f64 = 300.0;
 const HOVER_ROW_OPACITY: f32 = 0.036;
 const HOVER_EDGE_LINE_OPACITY: f32 = 0.45;
 const BANNER_ALLOWANCE_PX: f32 = 40.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ToolbarOverflowStage {
+    #[default]
+    Full,
+    HideSearch,
+    HideSearchAndDir,
+    CompactIconsOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToolbarWidthMetrics {
+    pub manage_w: f32,
+    pub dir_seg_w: f32,
+    pub chain_w: f32,
+    pub filter_w: f32,
+    pub reminder_w: f32,
+}
+
+impl ToolbarOverflowStage {
+    pub const fn shows_search(self) -> bool {
+        matches!(self, Self::Full)
+    }
+
+    pub const fn shows_dir(self) -> bool {
+        matches!(self, Self::Full | Self::HideSearch)
+    }
+
+    pub const fn shows_chain(self) -> bool {
+        matches!(self, Self::Full | Self::HideSearch | Self::HideSearchAndDir)
+    }
+
+    pub fn resolve(prev: Self, avail_w: f32, metrics: ToolbarWidthMetrics) -> Self {
+        let avail = if avail_w.is_finite() && avail_w > 0.0 {
+            avail_w
+        } else {
+            0.0
+        };
+        let manage_w = if metrics.manage_w.is_finite() && metrics.manage_w > 0.0 {
+            metrics.manage_w
+        } else {
+            24.0
+        };
+        let dir_w = if metrics.dir_seg_w.is_finite() && metrics.dir_seg_w > 0.0 {
+            metrics.dir_seg_w
+        } else {
+            DEFAULT_DIR_SEG_FALLBACK_W
+        };
+        let chain_w = if metrics.chain_w.is_finite() && metrics.chain_w > 0.0 {
+            metrics.chain_w
+        } else {
+            DEFAULT_CHAIN_FALLBACK_W
+        };
+        let filter_w = if metrics.filter_w.is_finite() && metrics.filter_w > 0.0 {
+            metrics.filter_w
+        } else {
+            24.0
+        };
+        let reminder_w = if metrics.reminder_w.is_finite() && metrics.reminder_w > 0.0 {
+            metrics.reminder_w
+        } else {
+            24.0
+        };
+
+        let t_full = manage_w
+            + dir_w
+            + chain_w
+            + TOOLBAR_SEARCH_MIN_WIDTH_PX
+            + filter_w
+            + reminder_w
+            + 5.0 * TOOLBAR_GAP_PX;
+        let t_no_search = manage_w + dir_w + chain_w + filter_w + reminder_w + 4.0 * TOOLBAR_GAP_PX;
+        let t_no_dir = manage_w + chain_w + filter_w + reminder_w + 3.0 * TOOLBAR_GAP_PX;
+
+        let min_full = if prev == Self::Full {
+            t_full
+        } else {
+            t_full + TOOLBAR_HYSTERESIS_PX
+        };
+        let min_no_search = if matches!(prev, Self::Full | Self::HideSearch) {
+            t_no_search
+        } else {
+            t_no_search + TOOLBAR_HYSTERESIS_PX
+        };
+        let min_no_dir = if prev == Self::CompactIconsOnly {
+            t_no_dir + TOOLBAR_HYSTERESIS_PX
+        } else {
+            t_no_dir
+        };
+
+        if avail >= min_full {
+            Self::Full
+        } else if avail >= min_no_search {
+            Self::HideSearch
+        } else if avail >= min_no_dir {
+            Self::HideSearchAndDir
+        } else {
+            Self::CompactIconsOnly
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ResponsiveTier {
@@ -126,12 +235,12 @@ pub struct RowContextMenuParams {
 
 #[derive(Clone, Debug)]
 pub enum ViewAction {
-    ToggleAudio,
     OpenManageDialog,
     SelectDirection(DirectionFilter),
     SelectChain(ChainFilter),
     SearchChanged(SmolStr),
     ToggleFilterPopover,
+    ToggleReminderPopover,
     SetSelectedWallets(Vec<WalletKey>),
     SelectToken(Option<SmolStr>),
     SetAssetKindMask(AssetKindMask),
@@ -161,7 +270,6 @@ pub enum ViewAction {
     ContextClearFilters,
     ContextAddCounterparty(WalletKey),
     ContextSetAlias(WalletKey),
-    FocusSearch,
     EscapePressed,
     PopupDismissed(PopupId),
 }
@@ -282,6 +390,9 @@ struct FilterPopoverDom {
     dust_state: Rc<Cell<bool>>,
     eth_exp_select: SelectHandle,
     sol_exp_select: SelectHandle,
+}
+
+struct ReminderPopoverDom {
     sound_switch: SwitchHandle,
     sound_state: Rc<Cell<bool>>,
     sound_min_input: NumberInputHandle,
@@ -295,22 +406,177 @@ enum ActivePopup {
         handle: PopoverHandle,
         dom: Box<FilterPopoverDom>,
     },
+    ReminderPopover {
+        handle: PopoverHandle,
+        dom: Box<ReminderPopoverDom>,
+    },
     ContextMenu {
         handle: MenuHandle,
     },
 }
 
+struct ToolbarOverflowState {
+    stage: ToolbarOverflowStage,
+    toolbar_row: NodeId,
+    manage_btn: NodeId,
+    dir_seg_slot: NodeId,
+    chain_select_slot: NodeId,
+    search_wrap: NodeId,
+    filter_btn: NodeId,
+    reminder_btn: NodeId,
+    search_text_node: NodeId,
+    dir_seg: SegmentedControlHandle,
+    chain_select: SelectHandle,
+    dir_seg_w: f32,
+    chain_w: f32,
+    last_avail_w: f32,
+    last_filter_w: f32,
+}
+
+impl ToolbarOverflowState {
+    fn reconcile(&mut self, win: &mut Window) -> bool {
+        let row_w = node_width(win, self.toolbar_row);
+        if !(row_w.is_finite() && row_w > 1.0) {
+            return false;
+        }
+        let avail_w = (row_w - 2.0 * TOOLBAR_PAD_X_PX).max(0.0);
+        let manage_w = node_width(win, self.manage_btn);
+        let filter_w = node_width(win, self.filter_btn);
+        let reminder_w = node_width(win, self.reminder_btn);
+        if self.stage.shows_dir() {
+            let dir_w_now = node_width(win, self.dir_seg_slot);
+            if dir_w_now.is_finite() && dir_w_now > 0.5 {
+                self.dir_seg_w = dir_w_now;
+            }
+        }
+        if self.stage.shows_chain() {
+            let chain_w_now = node_width(win, self.chain_select_slot);
+            if chain_w_now.is_finite() && chain_w_now > 0.5 {
+                self.chain_w = chain_w_now;
+            }
+        }
+
+        let metrics = ToolbarWidthMetrics {
+            manage_w,
+            dir_seg_w: self.dir_seg_w,
+            chain_w: self.chain_w,
+            filter_w,
+            reminder_w,
+        };
+        let next_stage = ToolbarOverflowStage::resolve(self.stage, avail_w, metrics);
+        self.last_avail_w = avail_w;
+        self.last_filter_w = filter_w;
+        if next_stage == self.stage {
+            return false;
+        }
+
+        let prev_stage = self.stage;
+        self.stage = next_stage;
+
+        if prev_stage.shows_search() != next_stage.shows_search() {
+            if !next_stage.shows_search()
+                && (win.focused_node() == Some(self.search_text_node)
+                    || win
+                        .focused_node()
+                        .is_some_and(|f| win.is_same_or_ancestor(self.search_wrap, f)))
+            {
+                win.blur_focus();
+            }
+            apply_stage_visibility(
+                win,
+                self.search_wrap,
+                next_stage.shows_search(),
+                search_wrap_layout(),
+            );
+        }
+
+        if prev_stage.shows_dir() != next_stage.shows_dir() {
+            if !next_stage.shows_dir()
+                && win.focused_node().is_some_and(|f| {
+                    win.is_same_or_ancestor(self.dir_seg_slot, f)
+                        || win.is_same_or_ancestor(self.dir_seg.root(), f)
+                })
+            {
+                win.blur_focus();
+            }
+            apply_stage_visibility(
+                win,
+                self.dir_seg_slot,
+                next_stage.shows_dir(),
+                toolbar_slot_layout(),
+            );
+        }
+
+        if prev_stage.shows_chain() != next_stage.shows_chain() {
+            if !next_stage.shows_chain() {
+                let _ = self.chain_select.close(win);
+                if win
+                    .focused_node()
+                    .is_some_and(|f| win.is_same_or_ancestor(self.chain_select_slot, f))
+                {
+                    win.blur_focus();
+                }
+            }
+            apply_stage_visibility(
+                win,
+                self.chain_select_slot,
+                next_stage.shows_chain(),
+                toolbar_slot_layout(),
+            );
+        }
+
+        true
+    }
+
+    fn reset_after_rebuild(
+        &mut self,
+        win: &mut Window,
+        dir_seg: SegmentedControlHandle,
+        chain_select: SelectHandle,
+    ) {
+        self.dir_seg = dir_seg;
+        self.chain_select = chain_select;
+        self.dir_seg_w = 0.0;
+        self.chain_w = 0.0;
+        self.last_avail_w = f32::NAN;
+        self.last_filter_w = f32::NAN;
+        apply_stage_visibility(
+            win,
+            self.search_wrap,
+            self.stage.shows_search(),
+            search_wrap_layout(),
+        );
+        apply_stage_visibility(
+            win,
+            self.dir_seg_slot,
+            self.stage.shows_dir(),
+            toolbar_slot_layout(),
+        );
+        apply_stage_visibility(
+            win,
+            self.chain_select_slot,
+            self.stage.shows_chain(),
+            toolbar_slot_layout(),
+        );
+    }
+}
+
+type ToolbarOverflowController = Rc<RefCell<ToolbarOverflowState>>;
+
 pub struct CryptoWalletsView {
     header_slot: NodeId,
     body_root: NodeId,
-    audio_btn: ButtonHandle,
+    toolbar_row: NodeId,
     manage_btn: ButtonHandle,
     dir_seg_slot: NodeId,
     dir_seg: SegmentedControlHandle,
     chain_select_slot: NodeId,
     chain_select: SelectHandle,
+    search_wrap: NodeId,
     search_input: SearchInputHandle,
     filter_btn: ButtonHandle,
+    reminder_btn: ButtonHandle,
+    overflow: ToolbarOverflowController,
     partial_banner_wrap: NodeId,
     partial_banner: Option<ui::controls::feedback::AlertBannerHandle>,
     pool: StreamPool,
@@ -329,7 +595,7 @@ pub struct CryptoWalletsView {
     net_metric_node: NodeId,
     counts_metric_node: NodeId,
     responsive_tier: ResponsiveTier,
-    audio_enabled: bool,
+    alerts_active: bool,
     last_filter_count: usize,
     last_in_text: SmolStr,
     last_out_text: SmolStr,
@@ -357,14 +623,6 @@ impl CryptoWalletsView {
         let sp = theme.spacing;
         let actions = Rc::new(RefCell::new(Vec::with_capacity(24)));
 
-        let (audio_btn, manage_btn) = mount_header_controls(
-            ui,
-            header_slot,
-            lang,
-            config.sound_enabled,
-            Rc::clone(&actions),
-        );
-
         let body_root = ui.mount_box(
             body_slot,
             LayoutStyle::default()
@@ -381,13 +639,32 @@ impl CryptoWalletsView {
             None,
         );
 
-        let (_, toolbar_root) = PaneToolbar::new().mount(ui, body_root);
+        let (_, toolbar_row) = PaneToolbar::new()
+            .justify_between(true)
+            .mount(ui, body_root);
 
-        let dir_seg_slot = ui.mount_box(
-            toolbar_root,
-            LayoutStyle::default().row().align_center().flex_shrink(0.0),
+        let toolbar_left = ui.mount_box(
+            toolbar_row,
+            LayoutStyle::default()
+                .row()
+                .align_center()
+                .gap(sp.xs, px(0.0))
+                .flex_shrink(0.0),
             VisualStyle::default(),
         );
+        let manage_tip = lang.text("widget.crypto_wallets.manage_wallets");
+        let q_manage = Rc::clone(&actions);
+        let manage_btn = Button::icon(IconName::Wallet, manage_tip.clone())
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Xs)
+            .disabled(true)
+            .tooltip(manage_tip)
+            .mount_with(ui, toolbar_left, move || {
+                q_manage.borrow_mut().push(ViewAction::OpenManageDialog);
+            });
+
+        let dir_seg_slot =
+            ui.mount_box(toolbar_left, toolbar_slot_layout(), VisualStyle::default());
         let dir_seg = mount_direction_segmented(
             ui,
             dir_seg_slot,
@@ -396,11 +673,8 @@ impl CryptoWalletsView {
             Rc::clone(&actions),
         );
 
-        let chain_select_slot = ui.mount_box(
-            toolbar_root,
-            LayoutStyle::default().row().align_center().flex_shrink(0.0),
-            VisualStyle::default(),
-        );
+        let chain_select_slot =
+            ui.mount_box(toolbar_left, toolbar_slot_layout(), VisualStyle::default());
         let chain_select = mount_chain_select(
             ui,
             chain_select_slot,
@@ -409,16 +683,7 @@ impl CryptoWalletsView {
             Rc::clone(&actions),
         );
 
-        let search_wrap = ui.mount_box(
-            toolbar_root,
-            LayoutStyle::default()
-                .row()
-                .flex_grow(1.0)
-                .flex_basis(px(40.0))
-                .min_width(px(40.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
+        let search_wrap = ui.mount_box(toolbar_row, search_wrap_layout(), VisualStyle::default());
         let q_search = Rc::clone(&actions);
         let search_input = SearchInput::new("")
             .placeholder(lang.text("widget.crypto_wallets.search_placeholder"))
@@ -433,6 +698,16 @@ impl CryptoWalletsView {
                 |_| {},
             );
 
+        let toolbar_right = ui.mount_box(
+            toolbar_row,
+            LayoutStyle::default()
+                .row()
+                .align_center()
+                .gap(sp.xs, px(0.0))
+                .flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+
         let init_filter_count = config.active_filter_count();
         let filter_tip = filter_button_a11y_text(lang, init_filter_count);
         let filter_count_label =
@@ -445,10 +720,64 @@ impl CryptoWalletsView {
             .tabular(true)
             .active(init_filter_count > 0)
             .tooltip(filter_tip)
-            .mount_with(ui, toolbar_root, move || {
+            .mount_with(ui, toolbar_right, move || {
                 q_filter.borrow_mut().push(ViewAction::ToggleFilterPopover);
             });
         ui.set_a11y_expanded(filter_btn.root(), Some(false));
+
+        let alerts_active = config.sound_enabled || config.toast_enabled;
+        let alert_tip = lang.text("widget.crypto_wallets.alerts_button");
+        let q_reminder = Rc::clone(&actions);
+        let reminder_btn = Button::icon(reminder_icon(alerts_active), alert_tip.clone())
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Xs)
+            .active(false)
+            .tooltip(alert_tip)
+            .mount_with(ui, toolbar_right, move || {
+                q_reminder
+                    .borrow_mut()
+                    .push(ViewAction::ToggleReminderPopover);
+            });
+        ui.set_a11y_expanded(reminder_btn.root(), Some(false));
+        ui.set_a11y_toggled(
+            reminder_btn.root(),
+            Some(if alerts_active {
+                accesskit::Toggled::True
+            } else {
+                accesskit::Toggled::False
+            }),
+        );
+
+        let overflow = Rc::new(RefCell::new(ToolbarOverflowState {
+            stage: ToolbarOverflowStage::Full,
+            toolbar_row,
+            manage_btn: manage_btn.root(),
+            dir_seg_slot,
+            chain_select_slot,
+            search_wrap,
+            filter_btn: filter_btn.root(),
+            reminder_btn: reminder_btn.root(),
+            search_text_node: search_input.text_node(),
+            dir_seg: dir_seg.clone(),
+            chain_select: chain_select.clone(),
+            dir_seg_w: 0.0,
+            chain_w: 0.0,
+            last_avail_w: f32::NAN,
+            last_filter_w: f32::NAN,
+        }));
+        for observed in [
+            toolbar_row,
+            dir_seg_slot,
+            chain_select_slot,
+            filter_btn.root(),
+        ] {
+            let obs_ctrl = Rc::clone(&overflow);
+            ui.window.on_layout_change(observed, move |_, win| {
+                if let Ok(mut ctrl) = obs_ctrl.try_borrow_mut() {
+                    ctrl.reconcile(win);
+                }
+            });
+        }
 
         let partial_banner_wrap = ui.mount_box(
             body_root,
@@ -576,22 +905,15 @@ impl CryptoWalletsView {
             summary_counts_layout(responsive_tier),
         );
 
-        let search_tn = search_input.text_node();
         let q_key = Rc::clone(&actions);
         ui.window
-            .on_event(body_root, EventPhase::Bubble, move |ev, win| {
-                if let RoutedEvent::KeyDown { key, modifiers, .. } = ev.event {
-                    if key == KeyCode::Escape {
-                        q_key.borrow_mut().push(ViewAction::EscapePressed);
-                        return Propagation::Continue;
-                    }
-                    if key == KeyCode::KeyF
-                        && modifiers.primary_command()
-                        && !modifiers.contains(ui::event::Modifiers::ALT)
-                    {
-                        let _ = win.focus_node(search_tn, true);
-                        return Propagation::Stop;
-                    }
+            .on_event(body_root, EventPhase::Bubble, move |ev, _| {
+                if let RoutedEvent::KeyDown {
+                    key: KeyCode::Escape,
+                    ..
+                } = ev.event
+                {
+                    q_key.borrow_mut().push(ViewAction::EscapePressed);
                 }
                 Propagation::Continue
             });
@@ -599,14 +921,17 @@ impl CryptoWalletsView {
         Self {
             header_slot,
             body_root,
-            audio_btn,
+            toolbar_row,
             manage_btn,
             dir_seg_slot,
             dir_seg,
             chain_select_slot,
             chain_select,
+            search_wrap,
             search_input,
             filter_btn,
+            reminder_btn,
+            overflow,
             partial_banner_wrap,
             partial_banner: None,
             pool,
@@ -625,7 +950,7 @@ impl CryptoWalletsView {
             net_metric_node,
             counts_metric_node,
             responsive_tier,
-            audio_enabled: config.sound_enabled,
+            alerts_active,
             last_filter_count: init_filter_count,
             last_in_text: SmolStr::new_static("IN $0"),
             last_out_text: SmolStr::new_static("OUT $0"),
@@ -653,8 +978,24 @@ impl CryptoWalletsView {
         self.header_slot
     }
 
-    pub fn audio_btn_node(&self) -> NodeId {
-        self.audio_btn.root()
+    pub const fn toolbar_row_node(&self) -> NodeId {
+        self.toolbar_row
+    }
+
+    pub fn toolbar_overflow_stage(&self) -> ToolbarOverflowStage {
+        self.overflow.borrow().stage
+    }
+
+    pub const fn search_wrap_node(&self) -> NodeId {
+        self.search_wrap
+    }
+
+    pub const fn dir_seg_slot_node(&self) -> NodeId {
+        self.dir_seg_slot
+    }
+
+    pub const fn chain_select_slot_node(&self) -> NodeId {
+        self.chain_select_slot
     }
 
     pub fn manage_btn_node(&self) -> NodeId {
@@ -678,10 +1019,6 @@ impl CryptoWalletsView {
         self.search_input.text_node()
     }
 
-    pub fn focus_search(&mut self, window: &mut Window) {
-        self.search_input.focus(window);
-    }
-
     pub fn clear_search_input(&mut self, window: &mut Window) {
         self.search_input.set_value(window, "", false);
     }
@@ -696,6 +1033,10 @@ impl CryptoWalletsView {
 
     pub fn filter_btn_node(&self) -> NodeId {
         self.filter_btn.root()
+    }
+
+    pub fn reminder_btn_node(&self) -> NodeId {
+        self.reminder_btn.root()
     }
 
     pub const fn filter_count_node(&self) -> NodeId {
@@ -748,13 +1089,18 @@ impl CryptoWalletsView {
 
     pub fn active_popup_root(&self) -> Option<NodeId> {
         self.active_popup.as_ref().map(|p| match p {
-            ActivePopup::FilterPopover { handle, .. } => handle.panel(),
+            ActivePopup::FilterPopover { handle, .. }
+            | ActivePopup::ReminderPopover { handle, .. } => handle.panel(),
             ActivePopup::ContextMenu { handle } => handle.panel(),
         })
     }
 
     pub fn is_filter_popup_open(&self) -> bool {
         matches!(self.active_popup, Some(ActivePopup::FilterPopover { .. }))
+    }
+
+    pub fn is_reminder_popup_open(&self) -> bool {
+        matches!(self.active_popup, Some(ActivePopup::ReminderPopover { .. }))
     }
 
     pub fn is_context_menu_open(&self) -> bool {
@@ -782,16 +1128,30 @@ impl CryptoWalletsView {
         }
     }
 
-    pub fn filter_popover_sound_switch(&self) -> Option<NodeId> {
+    pub fn reminder_popover_sound_switch(&self) -> Option<NodeId> {
         match &self.active_popup {
-            Some(ActivePopup::FilterPopover { dom, .. }) => Some(dom.sound_switch.root()),
+            Some(ActivePopup::ReminderPopover { dom, .. }) => Some(dom.sound_switch.root()),
             _ => None,
         }
     }
 
-    pub fn filter_popover_toast_switch(&self) -> Option<NodeId> {
+    pub fn reminder_popover_sound_min_input(&self) -> Option<NumberInputHandle> {
         match &self.active_popup {
-            Some(ActivePopup::FilterPopover { dom, .. }) => Some(dom.toast_switch.root()),
+            Some(ActivePopup::ReminderPopover { dom, .. }) => Some(dom.sound_min_input.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn reminder_popover_toast_switch(&self) -> Option<NodeId> {
+        match &self.active_popup {
+            Some(ActivePopup::ReminderPopover { dom, .. }) => Some(dom.toast_switch.root()),
+            _ => None,
+        }
+    }
+
+    pub fn reminder_popover_toast_min_input(&self) -> Option<NumberInputHandle> {
+        match &self.active_popup {
+            Some(ActivePopup::ReminderPopover { dom, .. }) => Some(dom.toast_min_input.clone()),
             _ => None,
         }
     }
@@ -871,6 +1231,31 @@ impl CryptoWalletsView {
         }
     }
 
+    pub fn sync_toolbar_overflow(&mut self, window: &mut Window) -> bool {
+        let mut ctrl = self.overflow.borrow_mut();
+        let row_w = node_width(window, ctrl.toolbar_row);
+        if !(row_w.is_finite() && row_w > 1.0) {
+            return false;
+        }
+        let avail_w = (row_w - 2.0 * TOOLBAR_PAD_X_PX).max(0.0);
+        let cur_filter_w = node_width(window, ctrl.filter_btn);
+        let need_dir_measure =
+            ctrl.stage.shows_dir() && !(ctrl.dir_seg_w.is_finite() && ctrl.dir_seg_w > 0.5);
+        let need_chain_measure =
+            ctrl.stage.shows_chain() && !(ctrl.chain_w.is_finite() && ctrl.chain_w > 0.5);
+        if ctrl.last_avail_w.is_finite()
+            && (avail_w - ctrl.last_avail_w).abs() <= 0.25
+            && ctrl.last_filter_w.is_finite()
+            && cur_filter_w.is_finite()
+            && (cur_filter_w - ctrl.last_filter_w).abs() <= 0.25
+            && !need_dir_measure
+            && !need_chain_measure
+        {
+            return false;
+        }
+        ctrl.reconcile(window)
+    }
+
     pub fn sync_toolbar_controls(
         &mut self,
         window: &mut Window,
@@ -880,6 +1265,12 @@ impl CryptoWalletsView {
         signed_in: bool,
         force: bool,
     ) {
+        if force {
+            self.manage_btn.sync_theme(window, theme);
+            let manage_tip = lang.text("widget.crypto_wallets.manage_wallets");
+            window.set_tooltip(self.manage_btn.root(), Some(manage_tip.clone()));
+            window.set_a11y_label(self.manage_btn.root(), manage_tip);
+        }
         let _ = self.manage_btn.set_disabled(window, !signed_in, theme);
 
         let dir_idx = direction_index(config.direction_filter);
@@ -895,19 +1286,6 @@ impl CryptoWalletsView {
             .window_select
             .set_selected(window, Some(win_idx), theme);
 
-        if force || self.audio_enabled != config.sound_enabled {
-            self.audio_enabled = config.sound_enabled;
-            self.audio_btn.set_icon(
-                window,
-                if config.sound_enabled {
-                    IconName::VolumeOn
-                } else {
-                    IconName::VolumeOff
-                },
-                theme,
-            );
-        }
-
         let count = config.active_filter_count();
         if force {
             self.filter_btn.sync_theme(window, theme);
@@ -920,6 +1298,32 @@ impl CryptoWalletsView {
             let tip = filter_button_a11y_text(lang, count);
             window.set_a11y_label(self.filter_btn.root(), tip.clone());
             window.set_tooltip(self.filter_btn.root(), Some(tip));
+        }
+
+        let alerts_active = config.sound_enabled || config.toast_enabled;
+        if force {
+            self.reminder_btn.sync_theme(window, theme);
+            let alert_tip = lang.text("widget.crypto_wallets.alerts_button");
+            window.set_tooltip(self.reminder_btn.root(), Some(alert_tip.clone()));
+            window.set_a11y_label(self.reminder_btn.root(), alert_tip);
+            window.set_a11y_expanded(
+                self.reminder_btn.root(),
+                Some(self.is_reminder_popup_open()),
+            );
+        }
+        if force || self.alerts_active != alerts_active {
+            self.alerts_active = alerts_active;
+            let _ = self
+                .reminder_btn
+                .set_icon(window, reminder_icon(alerts_active), theme);
+            window.set_a11y_toggled(
+                self.reminder_btn.root(),
+                Some(if alerts_active {
+                    accesskit::Toggled::True
+                } else {
+                    accesskit::Toggled::False
+                }),
+            );
         }
     }
 
@@ -1899,17 +2303,9 @@ impl CryptoWalletsView {
         let lbl_dust = lang.text("widget.crypto_wallets.hide_dust_spam");
         let lbl_eth_exp = lang.text("widget.crypto_wallets.eth_explorer");
         let lbl_sol_exp = lang.text("widget.crypto_wallets.sol_explorer");
-        let lbl_sound = lang.text("widget.crypto_wallets.sound_alerts");
-        let lbl_min_audio = lang.text("widget.crypto_wallets.min_audio_usd");
-        let lbl_toast = lang.text("widget.crypto_wallets.toast_alerts");
-        let lbl_min_toast = lang.text("widget.crypto_wallets.min_toast_usd");
         let all_placeholder = lang.text("widget.crypto_wallets.min_usd_all");
         let active_count = config.active_filter_count();
         let hide_dust = config.hide_dust_spam;
-        let sound_on = config.sound_enabled;
-        let min_audio = config.min_audio_usd;
-        let toast_on = config.toast_enabled;
-        let min_toast = config.min_toast_usd;
         let wallets_cb = Rc::clone(&wallets_shared);
         let tokens_cb = Rc::clone(&tokens_shared);
         let sm_gap = ui.theme.spacing.sm;
@@ -2079,7 +2475,7 @@ impl CryptoWalletsView {
                                 })
                         });
 
-                    let q_sexp = Rc::clone(&actions);
+                    let q_sexp = actions;
                     let (_, sol_exp_select) = SettingRow::new(lbl_sol_exp)
                         .control_width(px(FILTER_CONTROL_WIDTH_PX))
                         .mount_with(c, root, move |cc, slot| {
@@ -2093,88 +2489,6 @@ impl CryptoWalletsView {
                                             .push(ViewAction::SelectSolExplorer(opt));
                                     }
                                 })
-                        });
-
-                    let q_snd = Rc::clone(&actions);
-                    let sound_state = Rc::new(Cell::new(sound_on));
-                    let snd_cb_state = Rc::clone(&sound_state);
-                    let (_, sound_switch) =
-                        SettingRow::new(lbl_sound).mount_with(c, root, move |cc, slot| {
-                            Switch::new(sound_on).size(ControlSize::Xs).mount_with(
-                                cc,
-                                slot,
-                                move || {
-                                    let next = !snd_cb_state.get();
-                                    snd_cb_state.set(next);
-                                    q_snd
-                                        .borrow_mut()
-                                        .push(ViewAction::ToggleSoundEnabled(next));
-                                },
-                            )
-                        });
-
-                    let q_ma = Rc::clone(&actions);
-                    let (_, sound_min_input) = SettingRow::new(lbl_min_audio)
-                        .control_width(px(140.0))
-                        .mount_with(c, root, move |cc, slot| {
-                            NumberInput::new(min_audio)
-                                .min(0.0)
-                                .step(1_000.0)
-                                .precision(0)
-                                .unit("USD")
-                                .size(ControlSize::Xs)
-                                .width(px(140.0))
-                                .mount_with(
-                                    cc,
-                                    slot,
-                                    move |val| {
-                                        if let Some(v) = val {
-                                            q_ma.borrow_mut().push(ViewAction::SetMinAudioUsd(v));
-                                        }
-                                    },
-                                    |_| {},
-                                )
-                        });
-
-                    let q_tst = Rc::clone(&actions);
-                    let toast_state = Rc::new(Cell::new(toast_on));
-                    let tst_cb_state = Rc::clone(&toast_state);
-                    let (_, toast_switch) =
-                        SettingRow::new(lbl_toast).mount_with(c, root, move |cc, slot| {
-                            Switch::new(toast_on).size(ControlSize::Xs).mount_with(
-                                cc,
-                                slot,
-                                move || {
-                                    let next = !tst_cb_state.get();
-                                    tst_cb_state.set(next);
-                                    q_tst
-                                        .borrow_mut()
-                                        .push(ViewAction::ToggleToastEnabled(next));
-                                },
-                            )
-                        });
-
-                    let q_mt = actions;
-                    let (_, toast_min_input) = SettingRow::new(lbl_min_toast)
-                        .control_width(px(140.0))
-                        .mount_with(c, root, move |cc, slot| {
-                            NumberInput::new(min_toast)
-                                .min(0.0)
-                                .step(10_000.0)
-                                .precision(0)
-                                .unit("USD")
-                                .size(ControlSize::Xs)
-                                .width(px(140.0))
-                                .mount_with(
-                                    cc,
-                                    slot,
-                                    move |val| {
-                                        if let Some(v) = val {
-                                            q_mt.borrow_mut().push(ViewAction::SetMinToastUsd(v));
-                                        }
-                                    },
-                                    |_| {},
-                                )
                         });
 
                     *children_build.borrow_mut() = Some((
@@ -2203,12 +2517,6 @@ impl CryptoWalletsView {
                         dust_state,
                         eth_exp_select,
                         sol_exp_select,
-                        sound_switch,
-                        sound_state,
-                        sound_min_input,
-                        toast_switch,
-                        toast_state,
-                        toast_min_input,
                     });
                 },
                 Some(Box::new(move |pid, win| {
@@ -2427,15 +2735,212 @@ impl CryptoWalletsView {
         let _ = dom
             .sol_exp_select
             .set_selected(window, Some(sol_idx), theme);
+    }
+
+    pub fn open_reminder_popover(
+        &mut self,
+        ui: &mut UiContext<'_>,
+        lang: &LanguageState,
+        config: &CryptoWalletsConfig,
+    ) {
+        self.close_popup(ui.window);
+        let title_text = lang.text("widget.crypto_wallets.alerts_button");
+        let lbl_sound = lang.text("widget.crypto_wallets.sound_alerts");
+        let lbl_min_audio = lang.text("widget.crypto_wallets.min_audio_usd");
+        let lbl_toast = lang.text("widget.crypto_wallets.toast_alerts");
+        let lbl_min_toast = lang.text("widget.crypto_wallets.min_toast_usd");
+        let sound_on = config.sound_enabled;
+        let min_audio = config.min_audio_usd;
+        let toast_on = config.toast_enabled;
+        let min_toast = config.min_toast_usd;
+        let sm_gap = ui.theme.spacing.sm;
+        let actions = Rc::clone(&self.actions);
+        let q_dismiss = Rc::clone(&self.actions);
+        let captured: Rc<RefCell<Option<ReminderPopoverDom>>> = Rc::new(RefCell::new(None));
+        let captured_out = Rc::clone(&captured);
+
+        let handle = Popover::new()
+            .side(PopupSide::Bottom)
+            .align(PopupAlign::End)
+            .offset(4.0)
+            .margin(6.0)
+            .width(px(REMINDER_POPOVER_WIDTH_PX))
+            .padding(LogicalEdges::all(sm_gap))
+            .a11y_label(title_text.clone())
+            .open_anchored(
+                ui,
+                self.reminder_btn.root(),
+                move |c, root| {
+                    let theme = c.theme.clone();
+                    let p = theme.palette;
+
+                    let mut hdr_ts = theme.text_style(TextRole::SectionTitle, p.text_primary);
+                    hdr_ts.wrap = TextWrap::NoWrap;
+                    hdr_ts.overflow = TextOverflow::Ellipsis;
+                    hdr_ts.max_lines = Some(1);
+                    c.mount_text_styled(
+                        root,
+                        title_text,
+                        hdr_ts,
+                        LayoutStyle::default().width_percent(1.0).min_width(px(0.0)),
+                    );
+
+                    let q_snd = Rc::clone(&actions);
+                    let sound_state = Rc::new(Cell::new(sound_on));
+                    let snd_cb_state = Rc::clone(&sound_state);
+                    let lbl_sound_a11y = lbl_sound.clone();
+                    let (_, sound_switch) =
+                        SettingRow::new(lbl_sound).mount_with(c, root, move |cc, slot| {
+                            let sw = Switch::new(sound_on).size(ControlSize::Xs).mount_with(
+                                cc,
+                                slot,
+                                move || {
+                                    let next = !snd_cb_state.get();
+                                    snd_cb_state.set(next);
+                                    q_snd
+                                        .borrow_mut()
+                                        .push(ViewAction::ToggleSoundEnabled(next));
+                                },
+                            );
+                            cc.window.set_a11y_label(sw.root(), lbl_sound_a11y);
+                            sw
+                        });
+
+                    let q_ma = Rc::clone(&actions);
+                    let lbl_min_audio_a11y = lbl_min_audio.clone();
+                    let (_, sound_min_input) = SettingRow::new(lbl_min_audio)
+                        .control_width(px(REMINDER_INPUT_WIDTH_PX))
+                        .mount_with(c, root, move |cc, slot| {
+                            NumberInput::new(min_audio)
+                                .min(0.0)
+                                .step(1_000.0)
+                                .precision(0)
+                                .unit("USD")
+                                .size(ControlSize::Xs)
+                                .width(px(REMINDER_INPUT_WIDTH_PX))
+                                .disabled(!sound_on)
+                                .a11y_label(lbl_min_audio_a11y)
+                                .mount_with(
+                                    cc,
+                                    slot,
+                                    move |val| {
+                                        if let Some(v) = val {
+                                            q_ma.borrow_mut().push(ViewAction::SetMinAudioUsd(v));
+                                        }
+                                    },
+                                    |_| {},
+                                )
+                        });
+
+                    let q_tst = Rc::clone(&actions);
+                    let toast_state = Rc::new(Cell::new(toast_on));
+                    let tst_cb_state = Rc::clone(&toast_state);
+                    let lbl_toast_a11y = lbl_toast.clone();
+                    let (_, toast_switch) =
+                        SettingRow::new(lbl_toast).mount_with(c, root, move |cc, slot| {
+                            let sw = Switch::new(toast_on).size(ControlSize::Xs).mount_with(
+                                cc,
+                                slot,
+                                move || {
+                                    let next = !tst_cb_state.get();
+                                    tst_cb_state.set(next);
+                                    q_tst
+                                        .borrow_mut()
+                                        .push(ViewAction::ToggleToastEnabled(next));
+                                },
+                            );
+                            cc.window.set_a11y_label(sw.root(), lbl_toast_a11y);
+                            sw
+                        });
+
+                    let q_mt = actions;
+                    let lbl_min_toast_a11y = lbl_min_toast.clone();
+                    let (_, toast_min_input) = SettingRow::new(lbl_min_toast)
+                        .control_width(px(REMINDER_INPUT_WIDTH_PX))
+                        .mount_with(c, root, move |cc, slot| {
+                            NumberInput::new(min_toast)
+                                .min(0.0)
+                                .step(10_000.0)
+                                .precision(0)
+                                .unit("USD")
+                                .size(ControlSize::Xs)
+                                .width(px(REMINDER_INPUT_WIDTH_PX))
+                                .disabled(!toast_on)
+                                .a11y_label(lbl_min_toast_a11y)
+                                .mount_with(
+                                    cc,
+                                    slot,
+                                    move |val| {
+                                        if let Some(v) = val {
+                                            q_mt.borrow_mut().push(ViewAction::SetMinToastUsd(v));
+                                        }
+                                    },
+                                    |_| {},
+                                )
+                        });
+
+                    *captured_out.borrow_mut() = Some(ReminderPopoverDom {
+                        sound_switch,
+                        sound_state,
+                        sound_min_input,
+                        toast_switch,
+                        toast_state,
+                        toast_min_input,
+                    });
+                },
+                Some(Box::new(move |pid, _| {
+                    q_dismiss.borrow_mut().push(ViewAction::PopupDismissed(pid));
+                })),
+            );
+
+        if let Some(dom) = captured.borrow_mut().take() {
+            ui.window
+                .set_a11y_expanded(self.reminder_btn.root(), Some(true));
+            self.active_popup = Some(ActivePopup::ReminderPopover {
+                handle,
+                dom: Box::new(dom),
+            });
+        }
+    }
+
+    pub fn sync_open_reminder_popover(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        config: &CryptoWalletsConfig,
+    ) {
+        let Some(ActivePopup::ReminderPopover { dom, .. }) = &mut self.active_popup else {
+            return;
+        };
         dom.sound_state.set(config.sound_enabled);
         let _ = dom
             .sound_switch
             .set_checked(window, config.sound_enabled, theme);
+        if !config.sound_enabled
+            && window
+                .focused_node()
+                .is_some_and(|f| window.is_same_or_ancestor(dom.sound_min_input.root(), f))
+        {
+            window.blur_focus();
+        }
+        let _ = dom
+            .sound_min_input
+            .set_disabled(window, !config.sound_enabled, theme);
+
         dom.toast_state.set(config.toast_enabled);
         let _ = dom
             .toast_switch
             .set_checked(window, config.toast_enabled, theme);
-        let _ = (&dom.sound_min_input, &dom.toast_min_input);
+        if !config.toast_enabled
+            && window
+                .focused_node()
+                .is_some_and(|f| window.is_same_or_ancestor(dom.toast_min_input.root(), f))
+        {
+            window.blur_focus();
+        }
+        let _ = dom
+            .toast_min_input
+            .set_disabled(window, !config.toast_enabled, theme);
     }
 
     pub fn open_row_context_menu(
@@ -2625,6 +3130,10 @@ impl CryptoWalletsView {
                     let _ = dom.sol_exp_select.close(window);
                     let _ = handle.dismiss(window);
                 }
+                ActivePopup::ReminderPopover { handle, .. } => {
+                    window.set_a11y_expanded(self.reminder_btn.root(), Some(false));
+                    let _ = handle.dismiss(window);
+                }
                 ActivePopup::ContextMenu { handle } => {
                     let _ = handle.close(window);
                 }
@@ -2639,6 +3148,10 @@ impl CryptoWalletsView {
                     window.set_a11y_expanded(self.filter_btn.root(), Some(false));
                     let _ = window.close_overlay_immediately(handle.id());
                 }
+                ActivePopup::ReminderPopover { handle, .. } => {
+                    window.set_a11y_expanded(self.reminder_btn.root(), Some(false));
+                    let _ = window.close_overlay_immediately(handle.id());
+                }
                 ActivePopup::ContextMenu { handle } => {
                     let _ = window.close_overlay_immediately(handle.id());
                 }
@@ -2647,13 +3160,16 @@ impl CryptoWalletsView {
     }
 
     pub fn handle_popup_dismissed(&mut self, window: &mut Window, pid: PopupId) {
-        let is_filter = matches!(
-            &self.active_popup,
-            Some(ActivePopup::FilterPopover { handle, .. }) if handle.id() == pid
-        );
-        if is_filter {
-            window.set_a11y_expanded(self.filter_btn.root(), Some(false));
-            self.active_popup = None;
+        match &self.active_popup {
+            Some(ActivePopup::FilterPopover { handle, .. }) if handle.id() == pid => {
+                window.set_a11y_expanded(self.filter_btn.root(), Some(false));
+                self.active_popup = None;
+            }
+            Some(ActivePopup::ReminderPopover { handle, .. }) if handle.id() == pid => {
+                window.set_a11y_expanded(self.reminder_btn.root(), Some(false));
+                self.active_popup = None;
+            }
+            _ => {}
         }
     }
 
@@ -2678,23 +3194,15 @@ impl CryptoWalletsView {
         let theme = ui.theme.clone();
         let div = theme.palette.divider;
 
-        ui.clear_children(self.header_slot);
-        let (audio_btn, manage_btn) = mount_header_controls(
-            ui,
-            self.header_slot,
-            lang,
-            config.sound_enabled,
-            Rc::clone(&self.actions),
-        );
-        self.audio_btn = audio_btn;
-        self.manage_btn = manage_btn;
-
         ui.set_a11y(
             self.body_root,
             accesskit::Role::Grid,
             lang.text("widget.names.crypto_wallets"),
             None,
         );
+
+        let _ = self.chain_select.close(ui.window);
+        let _ = self.window_select.close(ui.window);
 
         ui.clear_children(self.dir_seg_slot);
         self.dir_seg = mount_direction_segmented(
@@ -2721,6 +3229,18 @@ impl CryptoWalletsView {
             lang,
             config.summary_window,
             Rc::clone(&self.actions),
+        );
+
+        let _ = self.search_input.set_placeholder(
+            ui.window,
+            lang.text("widget.crypto_wallets.search_placeholder"),
+            &theme,
+        );
+
+        self.overflow.borrow_mut().reset_after_rebuild(
+            ui.window,
+            self.dir_seg.clone(),
+            self.chain_select.clone(),
         );
 
         ui.set_visual_style(
@@ -3043,39 +3563,45 @@ impl WalletHoverCard {
     }
 }
 
-fn mount_header_controls(
-    ui: &mut UiContext<'_>,
-    header_slot: NodeId,
-    lang: &LanguageState,
-    sound_enabled: bool,
-    actions: Rc<RefCell<Vec<ViewAction>>>,
-) -> (ButtonHandle, ButtonHandle) {
-    let q_audio = Rc::clone(&actions);
-    let audio_btn = Button::icon(
-        if sound_enabled {
-            IconName::VolumeOn
-        } else {
-            IconName::VolumeOff
-        },
-        lang.text("widget.crypto_wallets.sound_alerts"),
-    )
-    .tone(ButtonTone::Default)
-    .size(ControlSize::Xs)
-    .tooltip(lang.text("widget.crypto_wallets.sound_alerts"))
-    .mount_with(ui, header_slot, move || {
-        q_audio.borrow_mut().push(ViewAction::ToggleAudio);
-    });
+const fn reminder_icon(active: bool) -> IconName {
+    if active {
+        IconName::Bell
+    } else {
+        IconName::BellSlash
+    }
+}
 
-    let q_manage = actions;
-    let manage_btn = Button::new(lang.text("widget.crypto_wallets.manage_wallets"))
-        .tone(ButtonTone::Default)
-        .size(ControlSize::Xs)
-        .leading_icon(IconName::Wallet)
-        .mount_with(ui, header_slot, move || {
-            q_manage.borrow_mut().push(ViewAction::OpenManageDialog);
-        });
+fn node_width(win: &Window, node: NodeId) -> f32 {
+    win.node_geometry(node)
+        .map_or(0.0, |g| g.local_rect.size.width.value())
+}
 
-    (audio_btn, manage_btn)
+fn toolbar_slot_layout() -> LayoutStyle {
+    LayoutStyle::default().row().align_center().flex_shrink(0.0)
+}
+
+fn search_wrap_layout() -> LayoutStyle {
+    LayoutStyle::default()
+        .row()
+        .flex_grow(1.0)
+        .flex_basis(px(TOOLBAR_SEARCH_MIN_WIDTH_PX))
+        .min_width(px(TOOLBAR_SEARCH_MIN_WIDTH_PX))
+        .overflow_hidden()
+}
+
+fn apply_stage_visibility(
+    win: &mut Window,
+    node: NodeId,
+    visible: bool,
+    visible_layout: LayoutStyle,
+) {
+    let lay = if visible {
+        visible_layout
+    } else {
+        LayoutStyle::default().display_none()
+    };
+    let _ = win.set_layout_style(node, lay);
+    win.set_a11y_hidden(node, !visible);
 }
 
 fn mount_direction_segmented(

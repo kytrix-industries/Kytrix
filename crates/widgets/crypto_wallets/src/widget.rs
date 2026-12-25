@@ -136,8 +136,6 @@ impl Widget for CryptoWalletsWidget {
         );
         let hover_card = WalletHoverCard::mount(&mut ctx.ui, &ctx.host.language);
 
-        let body_root = view.body_root();
-        let search_node = view.search_input_node();
         let mut widget = Self {
             config,
             engine: WalletEngine::new(),
@@ -183,8 +181,6 @@ impl Widget for CryptoWalletsWidget {
             last_status_key: None,
         };
 
-        let _ = (body_root, search_node);
-        widget.bind_keyboard_shortcuts(ctx);
         widget.start_for_account(ctx, init.warm);
         widget.reconcile_frame(ctx, false);
         widget
@@ -256,6 +252,7 @@ impl Widget for CryptoWalletsWidget {
             }
         }
 
+        self.view.sync_toolbar_overflow(ctx.ui.window);
         if self
             .view
             .sync_responsive_layout(ctx.ui.window, &ctx.ui.theme)
@@ -401,8 +398,6 @@ impl CryptoWalletsWidget {
     pub const fn is_signed_in(&self) -> bool {
         self.signed_in
     }
-
-    fn bind_keyboard_shortcuts(&self, _ctx: &mut WidgetContext<'_>) {}
 
     fn ensure_service(&mut self, ctx: &WidgetContext<'_>) -> bool {
         if self.source.is_none() {
@@ -827,11 +822,6 @@ impl CryptoWalletsWidget {
 
         for action in actions {
             match action {
-                ViewAction::ToggleAudio => {
-                    self.config.sound_enabled = !self.config.sound_enabled;
-                    config_changed = true;
-                    self.toolbar_dirty = true;
-                }
                 ViewAction::OpenManageDialog => {
                     if self.signed_in {
                         self.view.close_popup_immediately(ctx.ui.window);
@@ -883,6 +873,19 @@ impl CryptoWalletsWidget {
                             eth,
                             sol,
                             self.engine.tokens(),
+                        );
+                    }
+                }
+                ViewAction::ToggleReminderPopover => {
+                    if self.view.is_reminder_popup_open() {
+                        self.view.close_popup(ctx.ui.window);
+                    } else {
+                        self.hovered_target = None;
+                        self.hide_hover_card(ctx);
+                        self.view.open_reminder_popover(
+                            &mut ctx.ui,
+                            &ctx.host.language,
+                            &self.config,
                         );
                     }
                 }
@@ -962,6 +965,7 @@ impl CryptoWalletsWidget {
                     if self.config.toast_enabled != enabled {
                         self.config.toast_enabled = enabled;
                         config_changed = true;
+                        self.toolbar_dirty = true;
                     }
                 }
                 ViewAction::SetMinToastUsd(val) => {
@@ -1028,6 +1032,7 @@ impl CryptoWalletsWidget {
                 }
                 ViewAction::HoverMove(pos) => {
                     if self.view.is_filter_popup_open()
+                        || self.view.is_reminder_popup_open()
                         || self.view.is_context_menu_open()
                         || self.dialog.is_open()
                     {
@@ -1162,9 +1167,6 @@ impl CryptoWalletsWidget {
                         self.sync_dialog(ctx);
                     }
                 }
-                ViewAction::FocusSearch => {
-                    self.view.focus_search(ctx.ui.window);
-                }
                 ViewAction::EscapePressed => {
                     self.view.close_popup(ctx.ui.window);
                     self.hovered_target = None;
@@ -1200,6 +1202,10 @@ impl CryptoWalletsWidget {
                 sol,
                 self.engine.tokens(),
             );
+        }
+        if config_changed && self.view.is_reminder_popup_open() {
+            self.view
+                .sync_open_reminder_popover(ctx.ui.window, &ctx.ui.theme, &self.config);
         }
     }
 

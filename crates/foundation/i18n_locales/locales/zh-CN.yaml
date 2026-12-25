@@ -2119,6 +2119,7 @@ widget:
     add_success: 钱包地址添加成功
     alias_placeholder: 可选别名
     alias_save: 保存
+    alerts_button: 提醒
     all_chains: 全部
     asset_erc20: ERC-20
     asset_internal: 内部转账
@@ -2186,7 +2187,7 @@ widget:
     quota_sol: 'SOL：%{current}/%{limit}'
     reset_filters: 重置全部
     scroll_transfers: 垂直滚动钱包转账
-    search_placeholder: 搜索哈希、地址、代币… (Ctrl+F)
+    search_placeholder: 搜索哈希、地址、代币…
     sol_explorer: Solana 浏览器
     sound_alerts: 声音提醒
     stream_unavailable: 钱包转账推送未连接

@@ -2119,6 +2119,7 @@ widget:
     add_success: Wallet address added successfully
     alias_placeholder: Optional alias
     alias_save: Save
+    alerts_button: Alerts
     all_chains: All
     asset_erc20: ERC-20
     asset_internal: Internal
@@ -2186,7 +2187,7 @@ widget:
     quota_sol: 'SOL: %{current}/%{limit}'
     reset_filters: Reset all
     scroll_transfers: Scroll wallet transfers
-    search_placeholder: Search tx, address, token... (Ctrl+F)
+    search_placeholder: Search tx, address, token...
     sol_explorer: Solana Explorer
     sound_alerts: Sound alerts
     stream_unavailable: The wallet transfer stream is not connected

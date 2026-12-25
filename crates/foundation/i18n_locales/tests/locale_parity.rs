@@ -359,6 +359,7 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         "audio.cue.wallet_out_whale",
         "error.crypto_wallets.invalid_address",
         "error.crypto_wallets.quota_exceeded",
+        "widget.crypto_wallets.alerts_button",
         "widget.crypto_wallets.dialog_title",
         "widget.crypto_wallets.manage_wallets",
         "widget.economic_calendar.actual",
@@ -1010,6 +1011,15 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
             .as_deref(),
         Some("美股恐惧贪婪")
     );
+    for locale in Locale::ALL {
+        let placeholder = catalog
+            .try_text(locale, "widget.crypto_wallets.search_placeholder")
+            .expect("widget.crypto_wallets.search_placeholder");
+        assert!(
+            !placeholder.contains("Ctrl+F"),
+            "unexpected Ctrl+F hint in widget.crypto_wallets.search_placeholder for {locale:?}: {placeholder}"
+        );
+    }
 }
 
 #[test]

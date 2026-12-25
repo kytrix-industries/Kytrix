@@ -21,9 +21,9 @@ use platform_audio::api::NullAudioBackend;
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    event::{InputKind, KeyCode, KeyState, Modifiers, ScrollDelta, ScrollPhase},
+    event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     headless::HeadlessBackend,
-    math::{LogicalPoint, LogicalSize, px},
+    math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     perf::PerfSuite,
 };
 use widget::{
@@ -556,6 +556,73 @@ fn main() {
         let out = harness.pump_frame(16.6);
         black_box(out.did_layout);
     });
+    harness.resize(1280.0, 800.0);
+    harness.pump_until_idle(80);
+
+    let reminder_btn = widget_ref(&harness).view().reminder_btn_node();
+    harness.click_node(reminder_btn);
+    harness.pump_until_idle(40);
+    let sw_rect = harness.rect_of(
+        widget_ref(&harness)
+            .view()
+            .reminder_popover_sound_switch()
+            .expect("sound switch"),
+    );
+    let sw_pt = LogicalPoint::new(
+        px(sw_rect.origin.x.value() + sw_rect.size.width.value() * 0.5),
+        px(sw_rect.origin.y.value() + sw_rect.size.height.value() * 0.5),
+    );
+    suite.measure_us(
+        "wallet_frame_reminder_popover_toggle_us",
+        3,
+        21,
+        1_500.0,
+        || {
+            harness.headless.inject_input(
+                harness.win,
+                InputKind::PointerDown {
+                    position: sw_pt,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            harness.headless.inject_input(
+                harness.win,
+                InputKind::PointerUp {
+                    position: sw_pt,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let out = harness.pump_frame(16.6);
+            assert!(!out.did_layout && out.did_paint);
+            black_box(out.did_paint);
+        },
+    );
+    harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    harness.pump_until_idle(60);
+
+    harness.resize(440.0, 800.0);
+    harness.pump_until_idle(60);
+    let mut wide_toolbar = true;
+    suite.measure_us(
+        "wallet_frame_toolbar_overflow_sweep_us",
+        3,
+        15,
+        2_500.0,
+        || {
+            wide_toolbar = !wide_toolbar;
+            let w = if wide_toolbar { 440.0 } else { 320.0 };
+            harness.headless.resize_window(
+                harness.win,
+                LogicalSize::new(px(w), px(800.0)),
+                ScaleFactor::ONE,
+            );
+            let out = harness.pump_frame(16.6);
+            assert!(out.did_layout && out.did_paint);
+            black_box(out.did_layout);
+        },
+    );
     harness.resize(1280.0, 800.0);
     harness.pump_until_idle(80);
 

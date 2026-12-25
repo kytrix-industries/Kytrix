@@ -27,3 +27,5 @@ mod flash_tests;
 mod format_tests;
 #[cfg(test)]
 mod sound_tests;
+#[cfg(test)]
+mod view_tests;
