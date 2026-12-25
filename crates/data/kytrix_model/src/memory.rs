@@ -23,7 +23,7 @@ use crate::{
         MAX_CALENDAR_HISTORY_LIMIT, MAX_CALENDAR_RANGE_DAYS, MarketIndexEvent,
         MarketIndexIntradaySeries, MarketIndexQuote, MarketIndicesCatalog, NewsEvent, WalletChain,
         WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch, XSelection, XSelectionStatus,
-        XUserProfile, compare_calendar_events, compare_wallet_selections,
+        XUserProfile, compare_calendar_events, compare_wallet_selections, parse_x_handle_or_url,
     },
     error::{KytrixError, MutationOutcome},
     ports::{
@@ -49,7 +49,10 @@ pub struct InMemoryKytrixState {
     pub eth_selections: Result<Vec<WalletSelection>, KytrixError>,
     pub sol_selections: Result<Vec<WalletSelection>, KytrixError>,
     pub x_selections: Result<Vec<XSelection>, KytrixError>,
-    pub x_search: Result<Vec<XUserProfile>, KytrixError>,
+    pub x_resolved_profiles: AHashMap<SmolStr, Result<XUserProfile, KytrixError>>,
+    pub x_resolve_default: Option<Result<XUserProfile, KytrixError>>,
+    pub x_resolve_requests: Vec<SmolStr>,
+    pub x_selections_fetches: usize,
     pub x_posts: Result<XPostsBatch, KytrixError>,
     pub media: AHashMap<SmolStr, Bytes>,
     pub index_intraday: AHashMap<SmolStr, MarketIndexIntradaySeries>,
@@ -80,7 +83,10 @@ impl Default for InMemoryKytrixState {
             eth_selections: Ok(Vec::new()),
             sol_selections: Ok(Vec::new()),
             x_selections: Ok(Vec::new()),
-            x_search: Ok(Vec::new()),
+            x_resolved_profiles: AHashMap::new(),
+            x_resolve_default: None,
+            x_resolve_requests: Vec::new(),
+            x_selections_fetches: 0,
             x_posts: Ok(XPostsBatch::default()),
             media: AHashMap::new(),
             index_intraday: AHashMap::new(),
@@ -538,16 +544,29 @@ impl KytrixDataSource for InMemoryKytrixHub {
         Box::pin(async move { Ok(stream) })
     }
 
-    fn search_x_users(
+    fn resolve_x_handle(
         &self,
-        _query: SmolStr,
-    ) -> BoxFuture<'_, Result<Vec<XUserProfile>, KytrixError>> {
-        let res = self.state.read().x_search.clone();
+        handle_or_url: SmolStr,
+    ) -> BoxFuture<'_, Result<XUserProfile, KytrixError>> {
+        let res = match parse_x_handle_or_url(handle_or_url.as_str()) {
+            Ok(canonical) => {
+                let mut st = self.state.write();
+                st.x_resolve_requests.push(canonical.clone());
+                st.x_resolved_profiles
+                    .get(&canonical)
+                    .cloned()
+                    .or_else(|| st.x_resolve_default.clone())
+                    .unwrap_or(Err(KytrixError::NotFound))
+            }
+            Err(err) => Err(err),
+        };
         Box::pin(async move { res })
     }
 
     fn x_selections(&self) -> BoxFuture<'_, Result<Vec<XSelection>, KytrixError>> {
-        let res = self.state.read().x_selections.clone();
+        let mut st = self.state.write();
+        st.x_selections_fetches += 1;
+        let res = st.x_selections.clone();
         Box::pin(async move { res })
     }
 
@@ -555,7 +574,9 @@ impl KytrixDataSource for InMemoryKytrixHub {
         let now = UnixMillis::new(1_700_000_000_000).unwrap_or(UnixMillis::ZERO);
         let item = XSelection {
             x_user_id,
-            status: XSelectionStatus::Pending,
+            status: XSelectionStatus::Active,
+            swaps_used_30d: 0,
+            swaps_limit_30d: 30,
             created_at_ms: now,
             updated_at_ms: now,
             profile: None,

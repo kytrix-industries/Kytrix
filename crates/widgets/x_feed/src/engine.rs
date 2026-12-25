@@ -29,7 +29,6 @@ use crate::{
 pub const MAX_TWEETS: usize = 500;
 pub const HISTORY_FETCH_LIMIT: u16 = 100;
 pub const MAX_TWEET_AUTHORS: usize = 3;
-pub const MAX_SEARCH_QUERY_BYTES: usize = 100;
 pub const AVATAR_SIZE_PX: f32 = 36.0;
 pub const COMPACT_AVATAR_SIZE_PX: f32 = 28.0;
 pub const QUOTE_AVATAR_SIZE_PX: f32 = 22.0;
@@ -155,7 +154,7 @@ impl TweetMediaItem {
         if self.width == 0 || self.height == 0 {
             16.0 / 9.0
         } else {
-            (self.width as f32 / self.height as f32).clamp(0.5, 2.5)
+            clamp_f32(self.width as f32 / self.height as f32, 0.5, 2.5)
         }
     }
 }
@@ -268,8 +267,13 @@ pub enum TweetReferenceItem {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TweetItem {
     pub tweet_id: u64,
+    pub edit_root_id: u64,
     pub timestamp: i64,
     pub x_user_id: u64,
+    pub is_self_thread: bool,
+    pub is_backfill: bool,
+    pub stage: u8,
+    pub is_edited: bool,
     pub text: TweetText,
     pub reference: Option<TweetReferenceItem>,
     pub media: Arc<[TweetMediaItem]>,
@@ -295,8 +299,13 @@ impl From<XPostContent> for TweetItem {
     fn from(content: XPostContent) -> Self {
         Self {
             tweet_id: content.post_id,
+            edit_root_id: content.post_id,
             timestamp: content.timestamp_ms.as_i64(),
             x_user_id: content.x_user_id,
+            is_self_thread: false,
+            is_backfill: false,
+            stage: 1,
+            is_edited: false,
             text: TweetText::from_segments(content.text_segments),
             media: content
                 .media
@@ -311,7 +320,17 @@ impl From<XPostContent> for TweetItem {
 
 impl From<XPost> for TweetItem {
     fn from(post: XPost) -> Self {
+        let edit_root_id = post.canonical_root_id();
+        let is_edited = post.is_edited();
+        let is_self_thread = post.is_self_thread;
+        let is_backfill = post.is_backfill;
+        let stage = post.stage.max(1);
         let mut item = Self::from(post.content);
+        item.edit_root_id = edit_root_id;
+        item.is_self_thread = is_self_thread;
+        item.is_backfill = is_backfill;
+        item.stage = stage;
+        item.is_edited = is_edited;
         item.reference = post.reference.map(|reference| match reference {
             XPostReference::Repost(XRepostedPost { content, quote }) => {
                 let mut inner = Self::from(content);
@@ -330,11 +349,17 @@ impl From<XPost> for TweetItem {
 pub struct IndexedTweet {
     pub raw: Arc<TweetItem>,
     pub outer_post_id: u64,
+    pub edit_root_id: u64,
     pub primary_post_id: u64,
     pub outer_user_id: u64,
     pub primary_user_id: u64,
     pub quote_post_id: Option<u64>,
     pub quote_user_id: Option<u64>,
+    pub stage: u8,
+    pub content_rev: u32,
+    pub is_self_thread: bool,
+    pub is_backfill: bool,
+    pub is_edited: bool,
     pub is_repost: bool,
     pub has_quote: bool,
     pub has_media: bool,
@@ -370,7 +395,13 @@ fn to_lowercase_smol_reuse(s: &SmolStr) -> SmolStr {
 
 impl IndexedTweet {
     pub fn from_post(post: XPost) -> Self {
-        Self::from_item(Arc::new(TweetItem::from(post)))
+        Self::from_post_with_rev(post, 1)
+    }
+
+    pub fn from_post_with_rev(post: XPost, content_rev: u32) -> Self {
+        let mut indexed = Self::from_item(Arc::new(TweetItem::from(post)));
+        indexed.content_rev = content_rev;
+        indexed
     }
 
     pub fn from_item(raw: Arc<TweetItem>) -> Self {
@@ -408,13 +439,29 @@ impl IndexedTweet {
             needs_tr_en |= q_en;
             needs_tr_zh |= q_zh;
         }
+        let edit_root_id = if raw.edit_root_id != 0 {
+            raw.edit_root_id
+        } else {
+            raw.tweet_id
+        };
+        let stage = raw.stage.max(1);
+        let is_self_thread = raw.is_self_thread;
+        let is_backfill = raw.is_backfill;
+        let is_edited =
+            raw.is_edited || (raw.edit_root_id != 0 && raw.tweet_id != raw.edit_root_id);
         Self {
             outer_post_id: raw.tweet_id,
+            edit_root_id,
             primary_post_id: displayed.tweet_id,
             outer_user_id: raw.x_user_id,
             primary_user_id: displayed.x_user_id,
             quote_post_id: quoted.map(|q| q.tweet_id),
             quote_user_id: quoted.map(|q| q.x_user_id),
+            stage,
+            content_rev: 1,
+            is_self_thread,
+            is_backfill,
+            is_edited,
             is_repost,
             has_quote,
             has_media,
@@ -746,6 +793,16 @@ impl CompiledFilter {
             return None;
         }
 
+        if self.discard_needles.is_empty()
+            && self.highlight_needles.is_empty()
+            && self.search_needle.is_empty()
+        {
+            return Some(TweetMatchInfo {
+                is_vip,
+                has_keyword_hit: false,
+            });
+        }
+
         let primary_profile = profiles.get(&tweet.primary_user_id).map(Arc::as_ref);
         let outer_profile = (tweet.outer_user_id != tweet.primary_user_id)
             .then(|| profiles.get(&tweet.outer_user_id).map(Arc::as_ref))
@@ -857,6 +914,16 @@ impl PendingUnread {
         }
     }
 
+    pub fn replace_id_if_present(&mut self, prev_id: u64, next_id: u64) {
+        if prev_id == next_id || !self.seen_ids.remove(&prev_id) {
+            return;
+        }
+        self.seen_ids.insert(next_id);
+        if let Some(slot) = self.pending_ids.iter_mut().find(|id| **id == prev_id) {
+            *slot = next_id;
+        }
+    }
+
     pub fn clear(&mut self) {
         self.pending_ids.clear();
         self.seen_ids.clear();
@@ -882,6 +949,7 @@ pub struct RowHeightKey {
     pub layout_mode: FeedLayoutMode,
     pub media_display: MediaDisplayMode,
     pub trans_rev: u32,
+    pub content_rev: u32,
     pub is_priority: bool,
 }
 
@@ -1015,6 +1083,7 @@ impl RowHeightTable {
                 layout_mode,
                 media_display,
                 trans_rev,
+                content_rev: tweet.content_rev,
                 is_priority,
             };
             if self.cache.get(&key).is_some_and(|c| c.exact) {
@@ -1078,12 +1147,19 @@ impl RowHeightTable {
             };
             let trans_rev = translation.map_or(0, |entry| entry.revision);
             let is_priority = row.match_info.is_priority();
+            let content_rev = tweet_opt
+                .or_else(|| posts.get(&row.tweet_id))
+                .map_or(1, |t| {
+                    tweet_opt = Some(t);
+                    t.content_rev
+                });
             let key = RowHeightKey {
                 tweet_id: row.tweet_id,
                 width_px,
                 layout_mode,
                 media_display,
                 trans_rev,
+                content_rev,
                 is_priority,
             };
             let (h, exact) = if probe_cache && let Some(&cached) = self.cache.get(&key) {
@@ -1171,6 +1247,7 @@ impl RowHeightTable {
                 layout_mode,
                 media_display,
                 trans_rev,
+                content_rev: tweet.content_rev,
                 is_priority,
             };
             let exact_h = if let Some(&cached) = self.cache.get(&key)
@@ -1289,6 +1366,47 @@ impl RowHeightTable {
         self.total_height = (self.total_height + delta_h).max(0.0);
         self.bump_version();
         delta_h
+    }
+
+    pub fn update_single_row_height_for_key(
+        &mut self,
+        row_idx: usize,
+        new_h: f32,
+        key: RowHeightKey,
+        prev_tweet_id: Option<u64>,
+    ) -> f32 {
+        if let Some(prev_id) = prev_tweet_id
+            && prev_id != key.tweet_id
+        {
+            self.cache.retain(|k, _| k.tweet_id != prev_id);
+        }
+        self.cache
+            .retain(|k, _| !(k.tweet_id == key.tweet_id && k.content_rev != key.content_rev));
+
+        let Some(old_h) = self.row_heights.get(row_idx).copied() else {
+            return 0.0;
+        };
+        let sanitized = if new_h.is_finite() {
+            new_h.max(24.0)
+        } else {
+            old_h
+        };
+        if self.cache.len() >= MAX_HEIGHT_CACHE_ENTRIES && !self.cache.contains_key(&key) {
+            self.cache.retain(|k, _| k.width_px == key.width_px);
+            self.cached_widths.clear();
+            if self.cache.len() >= MAX_HEIGHT_CACHE_ENTRIES {
+                self.cache.clear();
+            }
+        }
+        self.cached_widths.insert(key.width_px);
+        self.cache.insert(
+            key,
+            CachedRowHeight {
+                height: sanitized,
+                exact: true,
+            },
+        );
+        self.update_single_row_height(row_idx, sanitized)
     }
 }
 
@@ -1640,23 +1758,70 @@ fn measure_media_block_height(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PostIngestOutcome {
+    IgnoredDuplicateOrStale,
+    UpdatedInPlace {
+        prev_outer_post_id: u64,
+        next_outer_post_id: u64,
+        prev_primary_post_id: u64,
+        next_primary_post_id: u64,
+        edit_root_id: u64,
+        content_rev: u32,
+        visible_row_index: Option<usize>,
+        filter_membership_changed: bool,
+    },
+    InsertedNew {
+        outer_post_id: u64,
+        edit_root_id: u64,
+        is_backfill: bool,
+        matches_filter: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UpdatedInPlaceInfo {
+    pub prev_outer_post_id: u64,
+    pub next_outer_post_id: u64,
+    pub prev_primary_post_id: u64,
+    pub next_primary_post_id: u64,
+    pub edit_root_id: u64,
+    pub content_rev: u32,
+    pub visible_row_index: Option<usize>,
+    pub filter_membership_changed: bool,
+    pub text_changed: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BatchIngestOutcome {
     pub inserted_ids: Vec<(u64, TweetMatchInfo)>,
+    pub inserted_backfill_ids: Vec<(u64, u64, TweetMatchInfo)>,
+    pub silent_backfill_roots: Vec<u64>,
+    pub updated_in_place: Vec<UpdatedInPlaceInfo>,
     pub visible_changed: bool,
     pub profiles_changed: bool,
+}
+
+struct UpsertRingResult {
+    outcome: PostIngestOutcome,
+    evicted_from_visible: bool,
+    text_changed: bool,
+    match_info: Option<TweetMatchInfo>,
+    indexed: Option<Arc<IndexedTweet>>,
+    authors_changed: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct XFeedEngine {
     pub all_posts: VecDeque<Arc<IndexedTweet>>,
-    pub post_ids: AHashSet<u64>,
+    pub edit_root_to_post: AHashMap<u64, u64>,
     pub posts_by_id: AHashMap<u64, Arc<IndexedTweet>>,
     pub profiles: AHashMap<u64, Arc<AuthorProfile>>,
     author_post_counts: AHashMap<u64, u32>,
     pending_profiles: VecDeque<u64>,
     pub visible_rows: Vec<VisibleRow>,
     pub pending_unread: PendingUnread,
+    deferred_backfill: bool,
     pub height_table: RowHeightTable,
 }
 
@@ -1670,13 +1835,14 @@ impl XFeedEngine {
     pub fn new() -> Self {
         Self {
             all_posts: VecDeque::with_capacity(MAX_TWEETS),
-            post_ids: AHashSet::with_capacity(MAX_TWEETS),
+            edit_root_to_post: AHashMap::with_capacity(MAX_TWEETS),
             posts_by_id: AHashMap::with_capacity(MAX_TWEETS),
             profiles: AHashMap::with_capacity(MAX_TWEETS * MAX_TWEET_AUTHORS),
             author_post_counts: AHashMap::with_capacity(MAX_TWEETS * MAX_TWEET_AUTHORS),
             pending_profiles: VecDeque::with_capacity(MAX_TWEET_AUTHORS),
             visible_rows: Vec::with_capacity(MAX_TWEETS),
             pending_unread: PendingUnread::default(),
+            deferred_backfill: false,
             height_table: RowHeightTable::new(),
         }
     }
@@ -1699,13 +1865,14 @@ impl XFeedEngine {
 
     pub fn clear(&mut self) {
         self.all_posts.clear();
-        self.post_ids.clear();
+        self.edit_root_to_post.clear();
         self.posts_by_id.clear();
         self.profiles.clear();
         self.author_post_counts.clear();
         self.pending_profiles.clear();
         self.visible_rows.clear();
         self.pending_unread.clear();
+        self.deferred_backfill = false;
         self.height_table.clear();
     }
 
@@ -1717,7 +1884,7 @@ impl XFeedEngine {
         let mut engine = Self::new();
         engine.profiles = profiles;
         for item in tweets.into_iter().take(MAX_TWEETS) {
-            let _ = engine.push_item_ring(Arc::new(IndexedTweet::from_item(item)));
+            let _ = engine.push_item_ring_cold(Arc::new(IndexedTweet::from_item(item)));
         }
         let _ = engine.prune_profiles();
         engine.rebuild_visible(filter);
@@ -1786,9 +1953,9 @@ impl XFeedEngine {
                 visible_changed = true;
             }
             return BatchIngestOutcome {
-                inserted_ids: Vec::new(),
                 visible_changed,
                 profiles_changed,
+                ..BatchIngestOutcome::default()
             };
         }
         self.accept_batch(XPostsBatch { posts, profiles }, filter, is_frozen, true)
@@ -1802,67 +1969,184 @@ impl XFeedEngine {
         live: bool,
     ) -> BatchIngestOutcome {
         let mut outcome = BatchIngestOutcome::default();
+        let mut existing_profile_changed = false;
+        let had_batch_profiles = !batch.profiles.is_empty();
 
         for profile in batch.profiles {
+            let had_author = self.author_post_counts.contains_key(&profile.x_user_id);
             if self.upsert_profile(profile) {
                 outcome.profiles_changed = true;
+                if had_author {
+                    existing_profile_changed = true;
+                }
             }
         }
 
-        let mut inserted_tweets = Vec::with_capacity(batch.posts.len());
+        if live && existing_profile_changed && !is_frozen {
+            self.rebuild_visible(filter);
+            outcome.visible_changed = true;
+        }
+
+        let mut any_inserted = false;
+        let mut any_updated = false;
         let mut evicted_visible = false;
+        let mut authors_changed = had_batch_profiles || !self.pending_profiles.is_empty();
+        let mut inserted_for_batch: Vec<Arc<IndexedTweet>> = if !live {
+            Vec::with_capacity(batch.posts.len())
+        } else {
+            Vec::new()
+        };
+
         for post in batch.posts {
-            let indexed = Arc::new(IndexedTweet::from_post(post));
-            let (inserted, evicted_row) = self.push_item_ring(Arc::clone(&indexed));
-            if inserted {
-                inserted_tweets.push(indexed);
-            }
-            if evicted_row {
+            let res = self.upsert_post_ring(post, filter, is_frozen, live);
+            if res.evicted_from_visible {
                 evicted_visible = true;
             }
+            if res.authors_changed {
+                authors_changed = true;
+            }
+            let text_changed = res.text_changed;
+            let match_info_opt = res.match_info;
+            let item_opt = res.indexed;
+            match res.outcome {
+                PostIngestOutcome::IgnoredDuplicateOrStale => {}
+                PostIngestOutcome::UpdatedInPlace {
+                    prev_outer_post_id,
+                    next_outer_post_id,
+                    prev_primary_post_id,
+                    next_primary_post_id,
+                    edit_root_id,
+                    content_rev,
+                    visible_row_index,
+                    filter_membership_changed,
+                } => {
+                    any_updated = true;
+                    if live {
+                        if prev_outer_post_id != next_outer_post_id {
+                            for item in &mut outcome.inserted_ids {
+                                if item.0 == prev_outer_post_id {
+                                    item.0 = next_outer_post_id;
+                                    if let Some(info) = match_info_opt {
+                                        item.1 = info;
+                                    }
+                                }
+                            }
+                            for item in &mut outcome.inserted_backfill_ids {
+                                if item.0 == prev_outer_post_id {
+                                    item.0 = next_outer_post_id;
+                                    if let Some(info) = match_info_opt {
+                                        item.2 = info;
+                                    }
+                                }
+                            }
+                        }
+                        if filter_membership_changed {
+                            outcome.visible_changed = true;
+                        }
+                        outcome.updated_in_place.push(UpdatedInPlaceInfo {
+                            prev_outer_post_id,
+                            next_outer_post_id,
+                            prev_primary_post_id,
+                            next_primary_post_id,
+                            edit_root_id,
+                            content_rev,
+                            visible_row_index,
+                            filter_membership_changed,
+                            text_changed,
+                        });
+                    } else {
+                        if prev_outer_post_id != next_outer_post_id
+                            && let Some(next_indexed) = item_opt
+                        {
+                            for item in &mut inserted_for_batch {
+                                if item.outer_post_id == prev_outer_post_id {
+                                    *item = Arc::clone(&next_indexed);
+                                }
+                            }
+                        }
+                        outcome.updated_in_place.push(UpdatedInPlaceInfo {
+                            prev_outer_post_id,
+                            next_outer_post_id,
+                            prev_primary_post_id,
+                            next_primary_post_id,
+                            edit_root_id,
+                            content_rev,
+                            visible_row_index,
+                            filter_membership_changed,
+                            text_changed,
+                        });
+                    }
+                }
+                PostIngestOutcome::InsertedNew {
+                    outer_post_id,
+                    edit_root_id,
+                    is_backfill,
+                    matches_filter,
+                } => {
+                    any_inserted = true;
+                    if !live {
+                        if let Some(indexed) = item_opt {
+                            inserted_for_batch.push(indexed);
+                        }
+                    } else if is_backfill {
+                        outcome.silent_backfill_roots.push(edit_root_id);
+                        if matches_filter && let Some(match_info) = match_info_opt {
+                            outcome.inserted_backfill_ids.push((
+                                outer_post_id,
+                                edit_root_id,
+                                match_info,
+                            ));
+                            if is_frozen {
+                                self.deferred_backfill = true;
+                            } else if let Some(indexed) = item_opt {
+                                self.insert_visible_sorted(&indexed, match_info);
+                                outcome.visible_changed = true;
+                            }
+                        }
+                    } else if matches_filter && let Some(match_info) = match_info_opt {
+                        outcome.inserted_ids.push((outer_post_id, match_info));
+                        if is_frozen {
+                            self.pending_unread
+                                .push(outer_post_id, match_info.is_priority());
+                        } else if let Some(indexed) = item_opt {
+                            self.insert_visible_sorted(&indexed, match_info);
+                            outcome.visible_changed = true;
+                        }
+                    }
+                }
+            }
         }
 
-        if self.prune_profiles() {
+        if authors_changed && self.prune_profiles() {
             outcome.profiles_changed = true;
         }
 
         if !live {
-            if !inserted_tweets.is_empty() || outcome.profiles_changed || evicted_visible {
+            if any_inserted || any_updated || outcome.profiles_changed || evicted_visible {
                 self.rebuild_visible(filter);
                 outcome.visible_changed = true;
             }
-            if !evicted_visible && inserted_tweets.len() == self.all_posts.len() {
+            if !evicted_visible && !any_updated && inserted_for_batch.len() == self.all_posts.len()
+            {
                 outcome.inserted_ids.reserve(self.visible_rows.len());
                 for row in &self.visible_rows {
                     outcome.inserted_ids.push((row.tweet_id, row.match_info));
                 }
             } else {
-                for tweet in inserted_tweets {
-                    if let Some(match_info) = filter.evaluate_tweet(&tweet, &self.profiles) {
-                        outcome.inserted_ids.push((tweet.outer_post_id, match_info));
+                for tweet in inserted_for_batch {
+                    if let Some(current) = self
+                        .edit_root_to_post
+                        .get(&tweet.edit_root_id)
+                        .and_then(|id| self.posts_by_id.get(id))
+                        && let Some(match_info) = filter.evaluate_tweet(current, &self.profiles)
+                    {
+                        outcome
+                            .inserted_ids
+                            .push((current.outer_post_id, match_info));
                     }
                 }
             }
             return outcome;
-        }
-
-        if outcome.profiles_changed && !is_frozen {
-            self.rebuild_visible(filter);
-            outcome.visible_changed = true;
-        }
-
-        for tweet in inserted_tweets {
-            let Some(match_info) = filter.evaluate_tweet(&tweet, &self.profiles) else {
-                continue;
-            };
-            outcome.inserted_ids.push((tweet.outer_post_id, match_info));
-            if is_frozen {
-                self.pending_unread
-                    .push(tweet.outer_post_id, match_info.is_priority());
-            } else {
-                self.insert_visible_sorted(&tweet, match_info);
-                outcome.visible_changed = true;
-            }
         }
 
         if evicted_visible {
@@ -1882,14 +2166,18 @@ impl XFeedEngine {
             XFeedEvent::Profile(profile) => {
                 let profiles_changed = self.upsert_profile(profile);
                 let mut visible_changed = false;
-                if profiles_changed && !is_frozen {
-                    self.rebuild_visible(filter);
-                    visible_changed = true;
+                if profiles_changed {
+                    if is_frozen {
+                        self.deferred_backfill = true;
+                    } else {
+                        self.rebuild_visible(filter);
+                        visible_changed = true;
+                    }
                 }
                 BatchIngestOutcome {
-                    inserted_ids: Vec::new(),
                     visible_changed,
                     profiles_changed,
+                    ..BatchIngestOutcome::default()
                 }
             }
             XFeedEvent::Post { post, profiles } => self.accept_batch(
@@ -1907,6 +2195,7 @@ impl XFeedEngine {
     pub fn rebuild_visible(&mut self, filter: &CompiledFilter) {
         self.visible_rows.clear();
         self.pending_unread.clear();
+        self.deferred_backfill = false;
         for tweet in &self.all_posts {
             if let Some(match_info) = filter.evaluate_tweet(tweet, &self.profiles) {
                 self.visible_rows.push(VisibleRow {
@@ -1919,6 +2208,9 @@ impl XFeedEngine {
 
     pub fn flush_pending(&mut self, filter: &CompiledFilter) -> Vec<(u64, FlashTier)> {
         if self.pending_unread.is_empty() {
+            if self.deferred_backfill {
+                self.rebuild_visible(filter);
+            }
             return Vec::new();
         }
         let mut flushed = Vec::with_capacity(self.pending_unread.total);
@@ -1939,22 +2231,244 @@ impl XFeedEngine {
         flushed
     }
 
-    fn push_item_ring(&mut self, item: Arc<IndexedTweet>) -> (bool, bool) {
-        if self.post_ids.contains(&item.outer_post_id) {
-            return (false, false);
+    fn push_item_ring_cold(&mut self, item: Arc<IndexedTweet>) -> bool {
+        if self.edit_root_to_post.contains_key(&item.edit_root_id) {
+            return false;
         }
         let insertion = self
             .all_posts
-            .iter()
-            .position(|current| compare_tweet_desc(&item.raw, &current.raw) == Ordering::Less);
-        if self.all_posts.len() == MAX_TWEETS && insertion.is_none() {
-            return (false, false);
+            .binary_search_by(|current| compare_tweet_desc(&current.raw, &item.raw))
+            .unwrap_or_else(|idx| idx);
+        if self.all_posts.len() == MAX_TWEETS && insertion >= MAX_TWEETS {
+            return false;
         }
+        if self.all_posts.len() == MAX_TWEETS
+            && let Some(evicted) = self.all_posts.pop_back()
+        {
+            self.edit_root_to_post.remove(&evicted.edit_root_id);
+            self.posts_by_id.remove(&evicted.outer_post_id);
+            decrement_author_counts(&mut self.author_post_counts, &evicted);
+        }
+        self.edit_root_to_post
+            .insert(item.edit_root_id, item.outer_post_id);
+        self.posts_by_id
+            .insert(item.outer_post_id, Arc::clone(&item));
+        increment_author_counts(&mut self.author_post_counts, &item);
+        if insertion >= self.all_posts.len() {
+            self.all_posts.push_back(item);
+        } else {
+            self.all_posts.insert(insertion, item);
+        }
+        true
+    }
+
+    fn upsert_post_ring(
+        &mut self,
+        post: XPost,
+        filter: &CompiledFilter,
+        is_frozen: bool,
+        update_visible: bool,
+    ) -> UpsertRingResult {
+        let incoming_outer_id = post.content.post_id;
+        let incoming_root_id = post.canonical_root_id();
+        let incoming_stage = post.stage.max(1);
+
+        if let Some(&existing_outer_id) = self.edit_root_to_post.get(&incoming_root_id)
+            && let Some(existing_ref) = self.posts_by_id.get(&existing_outer_id)
+        {
+            if incoming_outer_id < existing_ref.outer_post_id
+                || (incoming_outer_id == existing_ref.outer_post_id
+                    && incoming_stage <= existing_ref.stage)
+            {
+                return UpsertRingResult {
+                    outcome: PostIngestOutcome::IgnoredDuplicateOrStale,
+                    evicted_from_visible: false,
+                    text_changed: false,
+                    match_info: None,
+                    indexed: None,
+                    authors_changed: false,
+                };
+            }
+            let existing = Arc::clone(existing_ref);
+            let prev_outer_post_id = existing.outer_post_id;
+            let prev_primary_post_id = existing.primary_post_id;
+            let next_rev = existing.content_rev.saturating_add(1).max(2);
+            let next_arc = Arc::new(IndexedTweet::from_post_with_rev(post, next_rev));
+            let next_outer_post_id = next_arc.outer_post_id;
+            let next_primary_post_id = next_arc.primary_post_id;
+            let (old_disp, _) = existing.raw.displayed();
+            let (new_disp, _) = next_arc.raw.displayed();
+            let text_changed = old_disp.text.text != new_disp.text.text
+                || old_disp.quoted().map(|q| &q.text.text)
+                    != new_disp.quoted().map(|q| &q.text.text);
+
+            let old_idx = self
+                .all_posts
+                .binary_search_by(|current| compare_tweet_desc(&current.raw, &existing.raw))
+                .ok()
+                .or_else(|| {
+                    self.all_posts
+                        .iter()
+                        .position(|current| current.outer_post_id == prev_outer_post_id)
+                });
+            let vis_idx = if update_visible {
+                if let Some(i) = old_idx
+                    && self
+                        .visible_rows
+                        .get(i)
+                        .is_some_and(|r| r.tweet_id == prev_outer_post_id)
+                {
+                    Some(i)
+                } else {
+                    self.visible_rows
+                        .binary_search_by(|r| match self.posts_by_id.get(&r.tweet_id) {
+                            Some(other) => compare_tweet_desc(&other.raw, &existing.raw),
+                            None => Ordering::Less,
+                        })
+                        .ok()
+                        .filter(|&i| self.visible_rows[i].tweet_id == prev_outer_post_id)
+                        .or_else(|| {
+                            self.visible_rows
+                                .iter()
+                                .position(|r| r.tweet_id == prev_outer_post_id)
+                        })
+                }
+            } else {
+                None
+            };
+
+            if let Some(idx) = old_idx {
+                let left_ok = idx == 0
+                    || compare_tweet_desc(&self.all_posts[idx - 1].raw, &next_arc.raw)
+                        != Ordering::Greater;
+                let right_ok = idx + 1 >= self.all_posts.len()
+                    || compare_tweet_desc(&next_arc.raw, &self.all_posts[idx + 1].raw)
+                        != Ordering::Greater;
+                if left_ok && right_ok {
+                    self.all_posts[idx] = Arc::clone(&next_arc);
+                } else {
+                    self.all_posts.remove(idx);
+                    let new_idx = self
+                        .all_posts
+                        .binary_search_by(|current| compare_tweet_desc(&current.raw, &next_arc.raw))
+                        .unwrap_or_else(|pos| pos);
+                    if new_idx >= self.all_posts.len() {
+                        self.all_posts.push_back(Arc::clone(&next_arc));
+                    } else {
+                        self.all_posts.insert(new_idx, Arc::clone(&next_arc));
+                    }
+                }
+            }
+
+            let authors_changed = tweet_author_ids(&existing) != tweet_author_ids(&next_arc);
+            if authors_changed {
+                decrement_author_counts(&mut self.author_post_counts, &existing);
+                increment_author_counts(&mut self.author_post_counts, &next_arc);
+            }
+            if prev_outer_post_id != next_outer_post_id {
+                self.posts_by_id.remove(&prev_outer_post_id);
+            }
+            self.posts_by_id
+                .insert(next_outer_post_id, Arc::clone(&next_arc));
+            self.edit_root_to_post
+                .insert(next_arc.edit_root_id, next_outer_post_id);
+            if !self.pending_unread.is_empty() {
+                self.pending_unread
+                    .replace_id_if_present(prev_outer_post_id, next_outer_post_id);
+            }
+
+            let next_match = filter.evaluate_tweet(&next_arc, &self.profiles);
+            let (visible_row_index, filter_membership_changed) = if update_visible {
+                match (vis_idx, next_match) {
+                    (Some(row_idx), Some(match_info)) => {
+                        self.visible_rows[row_idx] = VisibleRow {
+                            tweet_id: next_outer_post_id,
+                            match_info,
+                        };
+                        (Some(row_idx), false)
+                    }
+                    (Some(row_idx), None) => {
+                        self.visible_rows.remove(row_idx);
+                        (None, true)
+                    }
+                    (None, Some(match_info)) => {
+                        if !is_frozen {
+                            self.insert_visible_sorted(&next_arc, match_info);
+                            let idx = self
+                                .visible_rows
+                                .iter()
+                                .position(|r| r.tweet_id == next_outer_post_id);
+                            (idx, true)
+                        } else {
+                            self.deferred_backfill = true;
+                            (None, false)
+                        }
+                    }
+                    (None, None) => (None, false),
+                }
+            } else {
+                (None, false)
+            };
+
+            return UpsertRingResult {
+                outcome: PostIngestOutcome::UpdatedInPlace {
+                    prev_outer_post_id,
+                    next_outer_post_id,
+                    prev_primary_post_id,
+                    next_primary_post_id,
+                    edit_root_id: next_arc.edit_root_id,
+                    content_rev: next_rev,
+                    visible_row_index,
+                    filter_membership_changed,
+                },
+                evicted_from_visible: false,
+                text_changed,
+                match_info: next_match,
+                indexed: Some(next_arc),
+                authors_changed,
+            };
+        }
+
+        if self.all_posts.len() == MAX_TWEETS
+            && let Some(oldest) = self.all_posts.back()
+            && oldest
+                .raw
+                .timestamp
+                .cmp(&post.content.timestamp_ms.as_i64())
+                .then_with(|| oldest.outer_post_id.cmp(&incoming_outer_id))
+                != Ordering::Less
+        {
+            return UpsertRingResult {
+                outcome: PostIngestOutcome::IgnoredDuplicateOrStale,
+                evicted_from_visible: false,
+                text_changed: false,
+                match_info: None,
+                indexed: None,
+                authors_changed: false,
+            };
+        }
+
+        let item = Arc::new(IndexedTweet::from_post(post));
+        let insertion = self
+            .all_posts
+            .binary_search_by(|current| compare_tweet_desc(&current.raw, &item.raw))
+            .unwrap_or_else(|idx| idx);
+        if self.all_posts.len() == MAX_TWEETS && insertion >= MAX_TWEETS {
+            return UpsertRingResult {
+                outcome: PostIngestOutcome::IgnoredDuplicateOrStale,
+                evicted_from_visible: false,
+                text_changed: false,
+                match_info: None,
+                indexed: None,
+                authors_changed: false,
+            };
+        }
+
         let mut evicted_from_visible = false;
         if self.all_posts.len() == MAX_TWEETS
             && let Some(evicted) = self.all_posts.pop_back()
         {
-            self.post_ids.remove(&evicted.outer_post_id);
+            self.edit_root_to_post.remove(&evicted.edit_root_id);
             self.posts_by_id.remove(&evicted.outer_post_id);
             decrement_author_counts(&mut self.author_post_counts, &evicted);
             if self
@@ -1971,15 +2485,36 @@ impl XFeedEngine {
                 evicted_from_visible = self.visible_rows.len() != before_len;
             }
         }
-        self.post_ids.insert(item.outer_post_id);
+
+        self.edit_root_to_post
+            .insert(item.edit_root_id, item.outer_post_id);
         self.posts_by_id
             .insert(item.outer_post_id, Arc::clone(&item));
         increment_author_counts(&mut self.author_post_counts, &item);
-        match insertion {
-            Some(index) => self.all_posts.insert(index, item),
-            None => self.all_posts.push_back(item),
+        if insertion >= self.all_posts.len() {
+            self.all_posts.push_back(Arc::clone(&item));
+        } else {
+            self.all_posts.insert(insertion, Arc::clone(&item));
         }
-        (true, evicted_from_visible)
+
+        let match_info = if update_visible {
+            filter.evaluate_tweet(&item, &self.profiles)
+        } else {
+            None
+        };
+        UpsertRingResult {
+            outcome: PostIngestOutcome::InsertedNew {
+                outer_post_id: item.outer_post_id,
+                edit_root_id: item.edit_root_id,
+                is_backfill: item.is_backfill,
+                matches_filter: match_info.is_some(),
+            },
+            evicted_from_visible,
+            text_changed: false,
+            match_info,
+            indexed: Some(item),
+            authors_changed: true,
+        }
     }
 
     fn insert_visible_sorted(&mut self, tweet: &IndexedTweet, match_info: TweetMatchInfo) {
@@ -2267,13 +2802,6 @@ fn collect_media_urls(
     }
 }
 
-pub fn valid_search_query(query: &str) -> bool {
-    let trimmed = query.trim();
-    !trimmed.is_empty()
-        && trimmed.len() <= MAX_SEARCH_QUERY_BYTES
-        && !trimmed.chars().any(char::is_control)
-}
-
 pub const fn extract_entitlement_quota(entitlements: &SessionEntitlements) -> u32 {
     entitlements.features.x_feed
 }
@@ -2309,8 +2837,7 @@ pub fn format_followers_following_counts(
 pub fn selection_status_label(status: XSelectionStatus, lang: &LanguageState) -> SmolStr {
     match status {
         XSelectionStatus::Active => lang.text("widget.x_feed.active"),
-        XSelectionStatus::Pending => lang.text("widget.x_feed.pending"),
-        XSelectionStatus::Paused => lang.text("widget.x_feed.paused"),
+        XSelectionStatus::PausedByQuota => lang.text("widget.x_feed.paused_by_quota"),
     }
 }
 
@@ -2420,6 +2947,10 @@ pub fn retain_unnamed_hints(
 pub struct SelectionData {
     selections: Arc<[XSelection]>,
     by_user_id: Arc<AHashMap<u64, usize>>,
+    active_count: usize,
+    paused_count: usize,
+    swaps_used_30d: u32,
+    swaps_limit_30d: u32,
 }
 
 impl PartialEq for SelectionData {
@@ -2433,12 +2964,26 @@ impl Eq for SelectionData {}
 impl SelectionData {
     pub fn from_vec(selections: Vec<XSelection>) -> Self {
         let mut by_user_id = AHashMap::with_capacity(selections.len());
+        let mut active_count = 0usize;
+        let mut paused_count = 0usize;
+        let mut swaps_used_30d = 0u32;
+        let mut swaps_limit_30d = 0u32;
         for (idx, sel) in selections.iter().enumerate() {
             by_user_id.entry(sel.x_user_id).or_insert(idx);
+            match sel.status {
+                XSelectionStatus::Active => active_count += 1,
+                XSelectionStatus::PausedByQuota => paused_count += 1,
+            }
+            swaps_used_30d = swaps_used_30d.max(sel.swaps_used_30d);
+            swaps_limit_30d = swaps_limit_30d.max(sel.swaps_limit_30d);
         }
         Self {
             selections: selections.into(),
             by_user_id: Arc::new(by_user_id),
+            active_count,
+            paused_count,
+            swaps_used_30d,
+            swaps_limit_30d,
         }
     }
 
@@ -2452,6 +2997,35 @@ impl SelectionData {
 
     pub fn is_empty(&self) -> bool {
         self.selections.is_empty()
+    }
+
+    pub const fn active_count(&self) -> usize {
+        self.active_count
+    }
+
+    pub const fn paused_count(&self) -> usize {
+        self.paused_count
+    }
+
+    pub const fn swaps_used_30d(&self) -> u32 {
+        self.swaps_used_30d
+    }
+
+    pub const fn swaps_limit_30d(&self) -> u32 {
+        self.swaps_limit_30d
+    }
+
+    pub const fn effective_swaps_limit(&self, session_quota: u32) -> u32 {
+        if self.swaps_limit_30d > 0 {
+            self.swaps_limit_30d
+        } else {
+            session_quota.saturating_mul(3)
+        }
+    }
+
+    pub const fn swaps_exhausted(&self, session_quota: u32) -> bool {
+        let limit = self.effective_swaps_limit(session_quota);
+        limit > 0 && self.swaps_used_30d >= limit
     }
 
     pub fn get_by_user_id(&self, x_user_id: u64) -> Option<&XSelection> {
@@ -2540,10 +3114,12 @@ impl XFeedError {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DialogError {
-    InvalidSearchQuery,
+    InvalidHandleOrUrl,
+    HandleNotFound,
     AlreadyMonitored,
     ProtectedAccount,
     QuotaFull { current: usize, limit: usize },
+    SwapsExceeded { used: u32, limit: u32 },
     StreamUnavailable,
     Service(KytrixError),
     Unknown(MutationUnknown),
@@ -2552,10 +3128,17 @@ pub enum DialogError {
 impl DialogError {
     pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
         match self {
-            Self::InvalidSearchQuery => lang.text("widget.x_feed.invalid_search_query"),
+            Self::InvalidHandleOrUrl => lang.text("widget.x_feed.invalid_handle_or_url"),
+            Self::HandleNotFound => lang.text("widget.x_feed.handle_not_found"),
             Self::AlreadyMonitored => lang.text("widget.x_feed.already_monitored"),
             Self::ProtectedAccount => lang.text("widget.x_feed.protected_account"),
             Self::QuotaFull { .. } => lang.text("widget.x_feed.quota_exceeded"),
+            Self::SwapsExceeded { used, limit } => t!(
+                lang.translate(),
+                "widget.x_feed.swaps_exceeded",
+                used = *used,
+                limit = *limit
+            ),
             Self::StreamUnavailable => lang.text("widget.x_feed.stream_unavailable"),
             Self::Service(error) => lang.text(data_core::error::LocalizedError::i18n_key(error)),
             Self::Unknown(error) => lang.text(data_core::error::LocalizedError::i18n_key(error)),

@@ -61,17 +61,18 @@ pub enum StreamSlot {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum XRpcSlot {
     FetchSelections,
-    SearchUsers,
+    ResolveHandle,
     MutateSelection,
     FetchUserPosts,
+    ResyncAllPosts,
 }
 
 pub enum XRpcOutput {
     Selections(Result<SelectionData, KytrixError>),
-    SearchUsers {
-        query: SmolStr,
-        search_seq: u64,
-        result: Result<Arc<[XUserProfile]>, KytrixError>,
+    ResolvedProfile {
+        handle_or_url: SmolStr,
+        resolve_seq: u64,
+        result: Result<XUserProfile, KytrixError>,
     },
     Added {
         x_user_id: u64,
@@ -86,6 +87,7 @@ pub enum XRpcOutput {
         x_user_id: u64,
         result: Result<XPostsBatch, KytrixError>,
     },
+    ResyncPosts(Result<XPostsBatch, KytrixError>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -451,23 +453,36 @@ impl XService {
             });
     }
 
+    pub fn resync_posts(&mut self) {
+        let source = Arc::clone(&self.source);
+        self.rpc
+            .call(XRpcSlot::ResyncAllPosts, move |token| async move {
+                let result = tokio::select! {
+                    biased;
+                    () = token.cancelled() => Err(KytrixError::Cancelled),
+                    result = source.fetch_x_posts(None, Some(HISTORY_FETCH_LIMIT)) => result,
+                };
+                XRpcOutput::ResyncPosts(result)
+            });
+    }
+
     pub fn cancel_selections_fetch(&mut self) {
         self.rpc.cancel_slot(&XRpcSlot::FetchSelections);
     }
 
-    pub fn search_users(&mut self, query: SmolStr, search_seq: u64) {
+    pub fn resolve_handle(&mut self, handle_or_url: SmolStr, resolve_seq: u64) {
         let source = Arc::clone(&self.source);
         self.rpc
-            .call(XRpcSlot::SearchUsers, move |token| async move {
-                let search_query = query.clone();
+            .call(XRpcSlot::ResolveHandle, move |token| async move {
+                let query = handle_or_url.clone();
                 let result = tokio::select! {
                     biased;
                     () = token.cancelled() => Err(KytrixError::Cancelled),
-                    result = source.search_x_users(search_query) => result.map(Arc::from),
+                    result = source.resolve_x_handle(query) => result,
                 };
-                XRpcOutput::SearchUsers {
-                    query,
-                    search_seq,
+                XRpcOutput::ResolvedProfile {
+                    handle_or_url,
+                    resolve_seq,
                     result,
                 }
             });

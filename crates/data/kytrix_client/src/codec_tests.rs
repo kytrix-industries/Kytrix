@@ -33,8 +33,8 @@ use crate::{
             decode_x_user_profile, decode_x_user_profiles, encode_topic,
             is_canonical_solana_address, normalize_wallet_address, validate_calendar_detail_args,
             validate_calendar_range, validate_decimal_uint_bound, validate_http_or_https_url,
-            validate_https_url, validate_index_code, validate_media_dims, validate_x_posts_limit,
-            validate_x_search_query, validate_x_user_id_num,
+            validate_https_url, validate_index_code, validate_media_dims, validate_x_handle_or_url,
+            validate_x_posts_limit, validate_x_user_id_num,
         },
         protocol::{
             DEFAULT_MAX_PENDING_RPCS, DEFAULT_STREAM_CAPACITY, ExternalRpc, KytrixClientConfig,
@@ -1430,12 +1430,21 @@ fn wallet_and_x_decoders() {
                 },
             ],
         },
+        edit_root_id: 195,
+        is_self_thread: true,
+        is_backfill: false,
+        stage: 2,
         reference: Some(wire::XPostReference::Repost(wire::XRepostedPost {
             content: sample_wire_content(199, 20),
             quote: Some(sample_wire_content(198, 30)),
         })),
     };
     let decoded_post = decode_x_post(x_post).unwrap();
+    assert_eq!(decoded_post.edit_root_id, 195);
+    assert!(decoded_post.is_self_thread);
+    assert!(!decoded_post.is_backfill);
+    assert_eq!(decoded_post.stage, 2);
+    assert!(decoded_post.is_edited());
     assert!(matches!(
         decoded_post.reference,
         Some(XPostReference::Repost(_))
@@ -1448,17 +1457,50 @@ fn wallet_and_x_decoders() {
 
     let quote_post = decode_x_post(wire::XPost {
         content: sample_wire_content(201, 10),
+        edit_root_id: 201,
+        is_self_thread: false,
+        is_backfill: true,
+        stage: 1,
         reference: Some(wire::XPostReference::Quote(sample_wire_content(200, 20))),
     })
     .unwrap();
+    assert!(!quote_post.is_edited());
+    assert!(quote_post.is_backfill);
     assert!(matches!(
         quote_post.reference,
         Some(XPostReference::Quote(_))
     ));
 
+    assert!(
+        decode_x_post(wire::XPost {
+            content: sample_wire_content(201, 10),
+            edit_root_id: 0,
+            is_self_thread: false,
+            is_backfill: false,
+            stage: 1,
+            reference: None,
+        })
+        .is_err()
+    );
+    assert!(
+        decode_x_post(wire::XPost {
+            content: sample_wire_content(201, 10),
+            edit_root_id: 201,
+            is_self_thread: false,
+            is_backfill: false,
+            stage: 0,
+            reference: None,
+        })
+        .is_err()
+    );
+
     let batch = decode_x_posts_batch(wire::XPostsBatch {
         posts: vec![wire::XPost {
             content: sample_wire_content(202, 10),
+            edit_root_id: 202,
+            is_self_thread: false,
+            is_backfill: false,
+            stage: 1,
             reference: None,
         }],
         profiles: vec![sample_wire_profile(10, "alice")],
@@ -1470,6 +1512,10 @@ fn wallet_and_x_decoders() {
     let x_feed_post = decode_push_event(wire::PushEvent::XFeed(wire::XFeedEvent::Post {
         post: wire::XPost {
             content: sample_wire_content(203, 10),
+            edit_root_id: 203,
+            is_self_thread: false,
+            is_backfill: false,
+            stage: 1,
             reference: None,
         },
         profiles: vec![sample_wire_profile(10, "alice")],
@@ -1486,22 +1532,30 @@ fn wallet_and_x_decoders() {
     let sels = decode_x_selections(vec![
         wire::XSelection {
             x_user_id: 10,
-            status: wire::XSelectionStatus::Pending,
+            status: wire::XSelectionStatus::Active,
+            swaps_used_30d: 1,
+            swaps_limit_30d: 9,
             created_at_ms: 1000,
             updated_at_ms: 2000,
             profile: None,
         },
         wire::XSelection {
             x_user_id: 11,
-            status: wire::XSelectionStatus::Paused,
+            status: wire::XSelectionStatus::PausedByQuota,
+            swaps_used_30d: 3,
+            swaps_limit_30d: 3,
             created_at_ms: 1000,
             updated_at_ms: 2000,
             profile: Some(sample_wire_profile(11, "bob")),
         },
     ])
     .unwrap();
-    assert_eq!(sels[0].status, XSelectionStatus::Pending);
-    assert_eq!(sels[1].status, XSelectionStatus::Paused);
+    assert_eq!(sels[0].status, XSelectionStatus::Active);
+    assert_eq!(sels[0].swaps_used_30d, 1);
+    assert_eq!(sels[0].swaps_limit_30d, 9);
+    assert_eq!(sels[1].status, XSelectionStatus::PausedByQuota);
+    assert_eq!(sels[1].swaps_used_30d, 3);
+    assert_eq!(sels[1].swaps_limit_30d, 3);
 
     let mut bad_prof = sample_wire_profile(10, "alice");
     bad_prof.avatar_url = "ftp://bad".to_owned();
@@ -1517,6 +1571,10 @@ fn wallet_and_x_decoders() {
     assert!(
         decode_x_post(wire::XPost {
             content: bad_media,
+            edit_root_id: 1,
+            is_self_thread: false,
+            is_backfill: false,
+            stage: 1,
             reference: None,
         })
         .is_err()
@@ -1527,6 +1585,10 @@ fn wallet_and_x_decoders() {
     assert!(
         decode_x_post(wire::XPost {
             content: bad_seg,
+            edit_root_id: 1,
+            is_self_thread: false,
+            is_backfill: false,
+            stage: 1,
             reference: None,
         })
         .is_err()
@@ -1538,9 +1600,18 @@ fn validators_and_rpc_waiter_paths() {
     assert_eq!(validate_index_code("SPX").unwrap(), "SPX");
     assert!(validate_index_code("").is_err());
     assert!(validate_index_code("bad code").is_err());
-    assert_eq!(validate_x_search_query("  alice  ").unwrap(), "alice");
-    assert!(validate_x_search_query("   ").is_err());
-    assert!(validate_x_search_query("bad\nquery").is_err());
+    assert_eq!(
+        validate_x_handle_or_url("https://x.com/@Alice").unwrap(),
+        "alice"
+    );
+    assert_eq!(
+        validate_x_handle_or_url("   "),
+        Err(KytrixError::InvalidXHandleOrUrl)
+    );
+    assert_eq!(
+        validate_x_handle_or_url("https://evil.com/alice"),
+        Err(KytrixError::InvalidXHandleOrUrl)
+    );
     assert_eq!(validate_x_user_id_num(1).unwrap(), 1);
     assert!(validate_x_user_id_num(0).is_err());
     assert!(validate_x_user_id_num(u64::MAX).is_err());
@@ -1680,9 +1751,35 @@ fn validators_and_rpc_waiter_paths() {
     );
 
     let (tx, rx) = oneshot::channel();
-    ExternalRpc::SearchXUsers(SmolStr::new_static("alice"), tx)
+    ExternalRpc::ResolveXHandle(SmolStr::new_static("alice"), tx)
         .fail(RpcFailure::Rejected(KytrixError::RateLimited));
     assert_eq!(rx.blocking_recv().unwrap(), Err(KytrixError::RateLimited));
+
+    let (tx, rx) = oneshot::channel();
+    let (_, w) = ExternalRpc::ResolveXHandle(SmolStr::new_static("alice"), tx)
+        .into_wire_and_waiter(5, &mut buf)
+        .unwrap();
+    w.resolve(Ok(wire::ResponsePayload::XResolvedProfile(
+        sample_wire_profile(10, "alice"),
+    )));
+    assert_eq!(rx.blocking_recv().unwrap().unwrap().username, "alice");
+
+    let (tx, rx) = oneshot::channel();
+    let (_, w) = ExternalRpc::ResolveXHandle(SmolStr::new_static("missing"), tx)
+        .into_wire_and_waiter(6, &mut buf)
+        .unwrap();
+    w.resolve(Err(wire::ErrorCode::NotFound));
+    assert_eq!(rx.blocking_recv().unwrap(), Err(KytrixError::NotFound));
+
+    let (tx, rx) = oneshot::channel();
+    let (_, w) = ExternalRpc::ResolveXHandle(SmolStr::new_static("down"), tx)
+        .into_wire_and_waiter(7, &mut buf)
+        .unwrap();
+    w.resolve(Err(wire::ErrorCode::UpstreamUnavailable));
+    assert_eq!(
+        rx.blocking_recv().unwrap(),
+        Err(KytrixError::UpstreamUnavailable)
+    );
 
     let (tx, rx) = oneshot::channel();
     ExternalRpc::GetXSelections(tx).fail(RpcFailure::Rejected(KytrixError::Authentication));

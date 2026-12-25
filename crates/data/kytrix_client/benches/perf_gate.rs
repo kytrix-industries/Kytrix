@@ -16,7 +16,7 @@ use kytrix_client::{
     },
     ws::codec::{
         decode_economic_calendar, decode_economic_calendar_detail, decode_fear_and_greed,
-        decode_session_state, decode_wallet_transfer,
+        decode_session_state, decode_wallet_transfer, decode_x_selections, decode_x_user_profile,
     },
 };
 use kytrix_model::calendar::{CompiledMarketCalendar, MarketCalendarDocument, PinnedMarketEvalVec};
@@ -299,7 +299,14 @@ fn make_wire_x_posts_batch_50() -> wire::XPostsBatch {
             } else {
                 None
             };
-            wire::XPost { content, reference }
+            wire::XPost {
+                content,
+                edit_root_id: 1_900_000_000_000 + i,
+                is_self_thread: i % 4 == 0,
+                is_backfill: i % 7 == 0,
+                stage: if i % 2 == 0 { 2 } else { 1 },
+                reference,
+            }
         })
         .collect();
 
@@ -984,6 +991,112 @@ fn main() {
                 panic!("expected session state");
             };
             let model = decode_session_state(ss).unwrap();
+            black_box(model);
+        },
+    );
+
+    let resolve_frame = wire::ClientFrame {
+        id: 77,
+        request: wire::ClientRequest::ResolveXHandle {
+            handle_or_url: "vitalikbuterin".to_owned(),
+        },
+    };
+    suite.measure_batched_us(
+        "kytrix_wire_encode_resolve_x_handle_us",
+        128,
+        64,
+        20.0,
+        || {
+            let bytes = encode_client_frame_into(black_box(&resolve_frame), &mut enc_buf).unwrap();
+            black_box(bytes);
+        },
+    );
+
+    let resolved_profile_frame = wire::ServerFrame::Response {
+        id: 78,
+        result: Ok(wire::ResponsePayload::XResolvedProfile(
+            wire::XUserProfile {
+                x_user_id: 295_218_901,
+                username: "vitalikbuterin".to_owned(),
+                display_name: "vitalik.eth".to_owned(),
+                avatar_url: "https://pbs.twimg.com/profile_images/295218901/avatar.jpg".to_owned(),
+                verified: true,
+                revision: 5,
+                description: "Ethereum & cryptography".to_owned(),
+                followers_count: 5_400_000,
+                following_count: 350,
+                protected: false,
+            },
+        )),
+    };
+    let resolved_profile_bytes = encode_server_frame_into(&resolved_profile_frame, &mut prep_buf);
+    suite.measure_batched_us(
+        "kytrix_wire_decode_x_resolved_profile_us",
+        64,
+        48,
+        25.0,
+        || {
+            let decoded =
+                decode_server_frame_with(black_box(&resolved_profile_bytes), &mut dec_buf).unwrap();
+            let wire::ServerFrame::Response {
+                result: Ok(wire::ResponsePayload::XResolvedProfile(profile)),
+                ..
+            } = decoded
+            else {
+                panic!("expected resolved x profile");
+            };
+            let model = decode_x_user_profile(profile).unwrap();
+            black_box(model);
+        },
+    );
+
+    let x_selections_200: Vec<wire::XSelection> = (1u64..=200)
+        .map(|i| wire::XSelection {
+            x_user_id: 1_000_000 + i,
+            status: if i % 5 == 0 {
+                wire::XSelectionStatus::PausedByQuota
+            } else {
+                wire::XSelectionStatus::Active
+            },
+            swaps_used_30d: (i % 4) as u32,
+            swaps_limit_30d: 9,
+            created_at_ms: 1_750_000_000_000 + (i as i64) * 1_000,
+            updated_at_ms: 1_750_000_100_000 + (i as i64) * 1_000,
+            profile: Some(wire::XUserProfile {
+                x_user_id: 1_000_000 + i,
+                username: format!("account_{i}"),
+                display_name: format!("Account {i}"),
+                avatar_url: format!("https://pbs.twimg.com/profile_images/{i}/avatar.jpg"),
+                verified: i % 2 == 0,
+                revision: 2,
+                description: "Macro & crypto commentary".to_owned(),
+                followers_count: 1_000 * i,
+                following_count: 100,
+                protected: false,
+            }),
+        })
+        .collect();
+    let x_selections_200_frame = wire::ServerFrame::Response {
+        id: 79,
+        result: Ok(wire::ResponsePayload::XSelections(x_selections_200)),
+    };
+    let x_selections_200_bytes = encode_server_frame_into(&x_selections_200_frame, &mut prep_buf);
+    suite.measure_batched_us(
+        "kytrix_wire_decode_x_selections_200_us",
+        32,
+        32,
+        250.0,
+        || {
+            let decoded =
+                decode_server_frame_with(black_box(&x_selections_200_bytes), &mut dec_buf).unwrap();
+            let wire::ServerFrame::Response {
+                result: Ok(wire::ResponsePayload::XSelections(sels)),
+                ..
+            } = decoded
+            else {
+                panic!("expected x selections");
+            };
+            let model = decode_x_selections(sels).unwrap();
             black_box(model);
         },
     );

@@ -19,13 +19,14 @@ use crate::{
         EconomicCalendarSnapshot, EtfAsset, EtfAssetTable, EtfFlowRow, FearAndGreedHistoryPoint,
         FearAndGreedSnapshot, LocalizedLabel, MAX_CALENDAR_HISTORY_LIMIT, MAX_CALENDAR_RANGE_DAYS,
         MAX_INDEX_CURRENCY_LEN, MAX_INDEX_INTRADAY_POINTS, MAX_INDEX_MARKET_ID_LEN,
-        MAX_INDEX_PRICE_DECIMALS, MAX_X_SEARCH_PROFILES, MAX_X_SELECTIONS, MarketIndexAssetClass,
-        MarketIndexCategory, MarketIndexDefinition, MarketIndexEvent, MarketIndexIntradayPoint,
-        MarketIndexIntradaySeries, MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem,
-        NewsKind, UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain, WalletSelection,
-        WalletTransfer, WalletTxKind, XFeedEvent, XMedia, XPost, XPostContent, XPostReference,
-        XPostsBatch, XRepostedPost, XSelection, XSelectionStatus, XTextSegment, XUserProfile,
-        compare_calendar_events, compare_wallet_selections,
+        MAX_INDEX_PRICE_DECIMALS, MAX_X_HANDLE_OR_URL_LEN, MAX_X_SELECTIONS, MAX_X_USERNAME_LEN,
+        MarketIndexAssetClass, MarketIndexCategory, MarketIndexDefinition, MarketIndexEvent,
+        MarketIndexIntradayPoint, MarketIndexIntradaySeries, MarketIndexQuote,
+        MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, UsStocksFearAndGreedSeries,
+        WalletAssetKind, WalletChain, WalletSelection, WalletTransfer, WalletTxKind, XFeedEvent,
+        XMedia, XPost, XPostContent, XPostReference, XPostsBatch, XRepostedPost, XSelection,
+        XSelectionStatus, XTextSegment, XUserProfile, compare_calendar_events,
+        compare_wallet_selections, parse_x_handle_or_url,
     },
     error::{KytrixError, MutationOutcome, MutationUnknown},
     memory::{InMemoryKytrixHub, InMemoryKytrixState},
@@ -60,6 +61,10 @@ fn kytrix_error_and_mutation_outcome_contracts() {
             "error.kytrix.protected_account",
         ),
         (KytrixError::NotFound, "error.kytrix.not_found"),
+        (
+            KytrixError::InvalidXHandleOrUrl,
+            "error.kytrix.invalid_x_handle_or_url",
+        ),
         (
             KytrixError::InvalidArgument {
                 reason: SmolStr::new_static("bad"),
@@ -326,7 +331,8 @@ proptest! {
 
 #[test]
 fn domain_models_news_indices_etf_and_calendar() {
-    assert_eq!(MAX_X_SEARCH_PROFILES, 10);
+    assert_eq!(MAX_X_HANDLE_OR_URL_LEN, 256);
+    assert_eq!(MAX_X_USERNAME_LEN, 15);
     assert_eq!(MAX_X_SELECTIONS, 5_000);
 
     let mut nk_set = HashSet::new();
@@ -836,14 +842,19 @@ fn wallet_ordering_and_x_curated_feed_models() {
     different_transfer.usd_value = None;
     assert_ne!(transfer, different_transfer);
 
-    let x_statuses: HashSet<XSelectionStatus> = [
-        XSelectionStatus::Pending,
-        XSelectionStatus::Active,
-        XSelectionStatus::Paused,
-    ]
-    .into_iter()
-    .collect();
-    assert_eq!(x_statuses.len(), 3);
+    let x_statuses: HashSet<XSelectionStatus> =
+        [XSelectionStatus::Active, XSelectionStatus::PausedByQuota]
+            .into_iter()
+            .collect();
+    assert_eq!(x_statuses.len(), 2);
+    assert_eq!(
+        serde_json::to_string(&XSelectionStatus::Active).unwrap(),
+        "\"active\""
+    );
+    assert_eq!(
+        serde_json::to_string(&XSelectionStatus::PausedByQuota).unwrap(),
+        "\"paused_by_quota\""
+    );
 
     let profile = XUserProfile {
         x_user_id: 1,
@@ -860,11 +871,15 @@ fn wallet_ordering_and_x_curated_feed_models() {
     let xsel = XSelection {
         x_user_id: 1,
         status: XSelectionStatus::Active,
+        swaps_used_30d: 1,
+        swaps_limit_30d: 9,
         created_at_ms: UnixMillis::ZERO,
         updated_at_ms: UnixMillis::ZERO,
         profile: Some(profile.clone()),
     };
     assert_eq!(xsel.x_user_id, 1);
+    assert_eq!(xsel.swaps_used_30d, 1);
+    assert_eq!(xsel.swaps_limit_30d, 9);
 
     let seg = XTextSegment {
         text: SmolStr::new_static("hi"),
@@ -904,23 +919,44 @@ fn wallet_ordering_and_x_curated_feed_models() {
             text_segments: Vec::new(),
             media: Vec::new(),
         },
+        edit_root_id: 3,
+        is_self_thread: true,
+        is_backfill: false,
+        stage: 1,
         reference: Some(XPostReference::Repost(XRepostedPost {
             content: inner_content.clone(),
             quote: Some(inner_content.clone()),
         })),
     };
-    let post_quote = XPost {
+    assert_eq!(post_repost.canonical_root_id(), 3);
+    assert!(!post_repost.is_edited());
+
+    let post_edited = XPost {
         content: XPostContent {
-            post_id: 4,
+            post_id: 10,
             timestamp_ms: UnixMillis::ZERO,
             x_user_id: 1,
             text_segments: Vec::new(),
             media: Vec::new(),
         },
+        edit_root_id: 4,
+        is_self_thread: false,
+        is_backfill: true,
+        stage: 2,
         reference: Some(XPostReference::Quote(inner_content)),
     };
+    assert_eq!(post_edited.canonical_root_id(), 4);
+    assert!(post_edited.is_edited());
+
+    let post_zero_root = XPost {
+        edit_root_id: 0,
+        ..post_edited.clone()
+    };
+    assert_eq!(post_zero_root.canonical_root_id(), 10);
+    assert!(!post_zero_root.is_edited());
+
     let batch = XPostsBatch {
-        posts: vec![post_repost.clone(), post_quote],
+        posts: vec![post_repost.clone(), post_edited],
         profiles: vec![profile.clone()],
     };
     assert!(XPostsBatch::default().posts.is_empty());
@@ -931,6 +967,119 @@ fn wallet_ordering_and_x_curated_feed_models() {
             post: post_repost,
             profiles: vec![profile],
         }
+    );
+
+    assert_eq!(parse_x_handle_or_url("a").unwrap().as_str(), "a");
+    assert_eq!(
+        parse_x_handle_or_url("  @VitalikButerin  ")
+            .unwrap()
+            .as_str(),
+        "vitalikbuterin"
+    );
+    assert_eq!(
+        parse_x_handle_or_url("123456789012345").unwrap().as_str(),
+        "123456789012345"
+    );
+    assert!(!parse_x_handle_or_url("alice").unwrap().is_heap_allocated());
+    for url in [
+        "https://x.com/Alice_1",
+        "http://x.com/Alice_1",
+        "HTTPS://WWW.X.COM/@Alice_1/status/123?s=20#frag",
+        "https://mobile.x.com/Alice_1/",
+        "https://twitter.com/Alice_1",
+        "https://www.twitter.com/@Alice_1?ref=1",
+        "https://mobile.twitter.com/Alice_1#top",
+        "x.com/Alice_1",
+        "www.x.com/@Alice_1/status/99",
+        "mobile.x.com/Alice_1",
+        "twitter.com/Alice_1",
+        "www.twitter.com/Alice_1",
+        "mobile.twitter.com/Alice_1?x=1",
+        "X.COM/Alice_1",
+    ] {
+        assert_eq!(
+            parse_x_handle_or_url(url).unwrap().as_str(),
+            "alice_1",
+            "expected valid handle for {url}"
+        );
+    }
+    for reserved in [
+        "home",
+        "explore",
+        "notifications",
+        "messages",
+        "i",
+        "settings",
+        "search",
+        "compose",
+        "intent",
+        "login",
+        "logout",
+        "signup",
+        "tos",
+        "privacy",
+    ] {
+        assert_eq!(
+            parse_x_handle_or_url(reserved),
+            Err(KytrixError::InvalidXHandleOrUrl)
+        );
+        assert_eq!(
+            parse_x_handle_or_url(&format!("https://x.com/{reserved}")),
+            Err(KytrixError::InvalidXHandleOrUrl)
+        );
+    }
+    let max_url = format!("https://x.com/{}", "a".repeat(15))
+        + &"b".repeat(MAX_X_HANDLE_OR_URL_LEN - "https://x.com/".len() - 15);
+    assert_eq!(max_url.len(), MAX_X_HANDLE_OR_URL_LEN);
+    assert_eq!(
+        parse_x_handle_or_url(&max_url),
+        Err(KytrixError::InvalidXHandleOrUrl)
+    );
+    let max_url_with_query = format!(
+        "https://x.com/alice?{}",
+        "q".repeat(MAX_X_HANDLE_OR_URL_LEN - "https://x.com/alice?".len())
+    );
+    assert_eq!(max_url_with_query.len(), MAX_X_HANDLE_OR_URL_LEN);
+    assert_eq!(
+        parse_x_handle_or_url(&max_url_with_query).unwrap().as_str(),
+        "alice"
+    );
+    let over_max_url = format!("{max_url_with_query}q");
+    assert_eq!(
+        parse_x_handle_or_url(&over_max_url),
+        Err(KytrixError::InvalidXHandleOrUrl)
+    );
+    for invalid in [
+        "",
+        "   ",
+        "@",
+        "alice\n",
+        "alice\t",
+        "sixteen_char_id1",
+        "bad-char",
+        "bad.char",
+        "ftp://x.com/alice",
+        "https://evil.com/alice",
+        "https://user@x.com/alice",
+        "https://x.com",
+        "https://x.com/",
+        "https://x.com/?s=1",
+        "https://x.com/#frag",
+        "https://x.com?s=1",
+        "x.com/",
+        "x.com/home/123",
+        "https://x.com/@",
+        "alice/status/123",
+    ] {
+        assert_eq!(
+            parse_x_handle_or_url(invalid),
+            Err(KytrixError::InvalidXHandleOrUrl),
+            "expected invalid for {invalid:?}"
+        );
+    }
+    assert_eq!(
+        parse_x_handle_or_url("x.com/status/123").unwrap().as_str(),
+        "status"
     );
 }
 
@@ -1121,10 +1270,19 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
         Ok(Vec::new())
     );
     assert_eq!(
-        block_on(hub.search_x_users(SmolStr::new_static("alice"))),
-        Ok(Vec::new())
+        block_on(hub.resolve_x_handle(SmolStr::new_static("https://x.com/@Alice"))),
+        Err(KytrixError::NotFound)
+    );
+    assert_eq!(
+        hub.state.read().x_resolve_requests,
+        vec![SmolStr::new_static("alice")]
+    );
+    assert_eq!(
+        block_on(hub.resolve_x_handle(SmolStr::new_static("https://evil.com/alice"))),
+        Err(KytrixError::InvalidXHandleOrUrl)
     );
     assert_eq!(block_on(hub.x_selections()), Ok(Vec::new()));
+    assert_eq!(hub.state.read().x_selections_fetches, 1);
     assert_eq!(
         block_on(hub.fetch_x_posts(None, None)),
         Ok(XPostsBatch::default())
@@ -1166,13 +1324,16 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
         MutationOutcome::Confirmed(list) => {
             assert_eq!(list.len(), 1);
             assert_eq!(list[0].x_user_id, 42);
-            assert_eq!(list[0].status, XSelectionStatus::Pending);
+            assert_eq!(list[0].status, XSelectionStatus::Active);
+            assert_eq!(list[0].swaps_used_30d, 0);
+            assert_eq!(list[0].swaps_limit_30d, 30);
         }
         other => panic!("unexpected outcome: {other:?}"),
     }
     let x_dup = block_on(hub.add_x_selection(42));
     assert!(matches!(x_dup, MutationOutcome::Confirmed(ref list) if list.len() == 1));
     assert_eq!(block_on(hub.x_selections()).unwrap().len(), 1);
+    assert_eq!(hub.state.read().x_selections_fetches, 2);
     assert_eq!(
         block_on(hub.remove_x_selection(42)),
         MutationOutcome::Confirmed(Vec::new())
@@ -1191,6 +1352,10 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
                         text_segments: Vec::new(),
                         media: Vec::new(),
                     },
+                    edit_root_id: 10,
+                    is_self_thread: false,
+                    is_backfill: false,
+                    stage: 1,
                     reference: None,
                 },
                 XPost {
@@ -1201,6 +1366,10 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
                         text_segments: Vec::new(),
                         media: Vec::new(),
                     },
+                    edit_root_id: 11,
+                    is_self_thread: false,
+                    is_backfill: false,
+                    stage: 1,
                     reference: None,
                 },
                 XPost {
@@ -1211,6 +1380,10 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
                         text_segments: Vec::new(),
                         media: Vec::new(),
                     },
+                    edit_root_id: 12,
+                    is_self_thread: false,
+                    is_backfill: false,
+                    stage: 1,
                     reference: None,
                 },
             ],
@@ -1221,6 +1394,18 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
     assert_eq!(filtered.posts.len(), 1);
     assert_eq!(filtered.posts[0].content.post_id, 10);
 
+    let alice_profile = XUserProfile {
+        x_user_id: 77,
+        username: SmolStr::new_static("alice"),
+        display_name: SmolStr::new_static("Alice"),
+        avatar_url: SmolStr::new_static(""),
+        verified: true,
+        revision: 1,
+        description: SmolStr::new_static("bio"),
+        followers_count: 10,
+        following_count: 5,
+        protected: false,
+    };
     {
         let mut st = hub.state.write();
         st.etf = Err(KytrixError::UpstreamUnavailable);
@@ -1230,7 +1415,9 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
         st.eth_selections = Err(KytrixError::NotSignedIn);
         st.sol_selections = Err(KytrixError::NotSignedIn);
         st.x_selections = Err(KytrixError::NotSignedIn);
-        st.x_search = Err(KytrixError::ProtectedAccount);
+        st.x_resolved_profiles
+            .insert(SmolStr::new_static("alice"), Ok(alice_profile.clone()));
+        st.x_resolve_default = Some(Err(KytrixError::ProtectedAccount));
         st.x_posts = Err(KytrixError::QuotaExceeded);
         st.media.insert(
             SmolStr::new_static("https://cdn.example.com/a.png"),
@@ -1280,7 +1467,11 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
         MutationOutcome::Confirmed(Vec::new())
     );
     assert_eq!(
-        block_on(hub.search_x_users(SmolStr::new_static("bob"))),
+        block_on(hub.resolve_x_handle(SmolStr::new_static("@alice"))),
+        Ok(alice_profile)
+    );
+    assert_eq!(
+        block_on(hub.resolve_x_handle(SmolStr::new_static("bob"))),
         Err(KytrixError::ProtectedAccount)
     );
     assert_eq!(
@@ -1354,6 +1545,10 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
                 text_segments: Vec::new(),
                 media: Vec::new(),
             },
+            edit_root_id: 1,
+            is_self_thread: false,
+            is_backfill: false,
+            stage: 1,
             reference: None,
         },
         profiles: Vec::new(),

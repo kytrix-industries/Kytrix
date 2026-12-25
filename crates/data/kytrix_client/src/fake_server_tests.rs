@@ -663,10 +663,10 @@ pub fn default_ws_action(req: wire::ClientFrame) -> WsAction {
         wire::ClientRequest::RemoveWalletSelection { .. } => {
             Ok(wire::ResponsePayload::WalletSelections(Vec::new()))
         }
-        wire::ClientRequest::SearchXUsers { query } => {
-            Ok(wire::ResponsePayload::XUsers(vec![wire::XUserProfile {
+        wire::ClientRequest::ResolveXHandle { handle_or_url } => Ok(
+            wire::ResponsePayload::XResolvedProfile(wire::XUserProfile {
                 x_user_id: 1001,
-                username: query,
+                username: handle_or_url,
                 display_name: "Alice".to_owned(),
                 avatar_url: "https://pbs.twimg.com/profile_images/1.jpg".to_owned(),
                 verified: true,
@@ -675,12 +675,14 @@ pub fn default_ws_action(req: wire::ClientFrame) -> WsAction {
                 followers_count: 100,
                 following_count: 10,
                 protected: false,
-            }]))
-        }
+            }),
+        ),
         wire::ClientRequest::ListXSelections => {
             Ok(wire::ResponsePayload::XSelections(vec![wire::XSelection {
                 x_user_id: 1001,
                 status: wire::XSelectionStatus::Active,
+                swaps_used_30d: 1,
+                swaps_limit_30d: 9,
                 created_at_ms: 1_700_000_000_000,
                 updated_at_ms: 1_700_000_001_000,
                 profile: Some(wire::XUserProfile {
@@ -701,6 +703,8 @@ pub fn default_ws_action(req: wire::ClientFrame) -> WsAction {
             Ok(wire::ResponsePayload::XSelections(vec![wire::XSelection {
                 x_user_id,
                 status: wire::XSelectionStatus::Active,
+                swaps_used_30d: 1,
+                swaps_limit_30d: 9,
                 created_at_ms: 1_700_000_000_000,
                 updated_at_ms: 1_700_000_000_000,
                 profile: Some(wire::XUserProfile {
@@ -733,6 +737,10 @@ pub fn default_ws_action(req: wire::ClientFrame) -> WsAction {
                         }],
                         media: Vec::new(),
                     },
+                    edit_root_id: 9001,
+                    is_self_thread: false,
+                    is_backfill: false,
+                    stage: 1,
                     reference: None,
                 }],
                 profiles: vec![wire::XUserProfile {

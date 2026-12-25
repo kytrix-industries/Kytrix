@@ -18,6 +18,8 @@ pub enum KytrixError {
     ProtectedAccount,
     #[error("resource not found")]
     NotFound,
+    #[error("invalid X handle or URL")]
+    InvalidXHandleOrUrl,
     #[error("invalid argument: {reason}")]
     InvalidArgument { reason: SmolStr },
     #[error("upstream service unavailable")]
@@ -48,6 +50,7 @@ impl LocalizedError for KytrixError {
             Self::QuotaExceeded => "error.kytrix.quota_exceeded",
             Self::ProtectedAccount => "error.kytrix.protected_account",
             Self::NotFound => "error.kytrix.not_found",
+            Self::InvalidXHandleOrUrl => "error.kytrix.invalid_x_handle_or_url",
             Self::InvalidArgument { .. } => "error.kytrix.invalid_argument",
             Self::UpstreamUnavailable => "error.kytrix.upstream_unavailable",
             Self::Timeout => "error.kytrix.timeout",

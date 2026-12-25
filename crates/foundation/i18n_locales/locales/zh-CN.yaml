@@ -190,6 +190,7 @@ error:
     internal: Kytrix 服务发生内部错误
     invalid_argument: 请求参数无效
     invalid_url: Kytrix 服务地址无效：%{detail}
+    invalid_x_handle_or_url: X 用户名或主页链接无效
     mutation_unknown: 变更操作结果未知
     not_found: 请求的资源不存在
     protected_account: 不支持受保护账户
@@ -1908,7 +1909,7 @@ widget:
     active_filters_count: '筛选 (%{count})'
     add_account: 增加新账号
     add_keyword: 添加
-    add_search_result: '添加 X 账号 @%{username}'
+    add_resolved_profile: '添加 X 账号 @%{username}'
     add_success: 账号添加成功
     age_date: '%{month}月%{day}日'
     age_full_date: '%{year}年%{month}月%{day}日'
@@ -1924,7 +1925,8 @@ widget:
     back: 回退
     bio_empty: 暂无简介
     confirm_delete_action: 移除
-    confirm_delete_desc: '确定将 %{account} 从监控列表中移除吗？'
+    confirm_delete_desc_active: '确定将 %{account} 从监控列表中移除吗？此操作将消耗 1 次账号替换额度（近 30 天已用 %{used}/%{limit}）。'
+    confirm_delete_desc_paused: '确定将已暂停账号 %{account} 从监控列表中移除吗？移除已暂停账号不会消耗替换额度。'
     confirm_delete_title: 移除监控账号
     content_types: 内容类型
     copied_toast: 已复制到剪贴板
@@ -1940,6 +1942,7 @@ widget:
     delete_account: '删除监控账号 %{account}'
     dialog_title: 监控的 X 账号
     discard_keywords: 屏蔽关键词
+    edited_label: 已编辑
     empty_accounts: 暂无监控账号
     entitlement_required: 当前订阅方案不包含 X 动态权限
     error_title: 错误
@@ -1947,8 +1950,9 @@ widget:
     filters: 筛选
     followers_following: '%{followers} 位关注者 · 正在关注 %{following} 人'
     followers_following_one_follower: '%{followers} 位关注者 · 正在关注 %{following} 人'
+    handle_not_found: 未找到该 X 账号
     highlight_keywords: 高亮关键词
-    invalid_search_query: 搜索内容无效
+    invalid_handle_or_url: 请输入有效的 X @用户名或 x.com 主页链接
     keyword_placeholder: 输入关键词…
     layout_card: 标准卡片
     layout_wire: 紧凑快讯
@@ -1972,13 +1976,14 @@ widget:
     media_show: 展示媒体
     media_video_badge: 视频
     monitored_accounts: '已监控账号：%{current}/%{limit}'
+    monitored_active_paused: '%{active} 个激活 · %{paused} 个已暂停'
     muted_accounts: 静音账号
     no_filtered_posts: 暂无符合当前筛选条件的推文
-    no_search_results: 未找到匹配的 X 账号
+    no_matching_accounts: 没有匹配的监控账号
     pause_stream: 暂停实时流
-    paused: 已暂停
+    paused_accounts_banner: '当前订阅额度不足，已有 %{count} 个监控账号处于暂停状态。'
     paused_banner: 实时流已暂停
-    pending: 等待激活
+    paused_by_quota: 已暂停（超出额度）
     protected: 受保护
     protected_account: 无法添加受保护的 X 账号
     quota_exceeded: 当前订阅等级的 X 账号额度已满
@@ -1987,20 +1992,25 @@ widget:
     repost_badge: 转贴
     reposted: '%{name} 已转贴'
     reset_filters: 重置筛选
+    resolve_action: 查询
+    resolve_hint: 输入 @用户名或 x.com 主页链接，然后点击查询
+    resolve_placeholder: '@用户名或 https://x.com/username'
+    resolve_title: 查询 X 账号
+    resolving_handle: 正在查询 X 账号…
     resume_stream: 恢复实时流
     scope_all: 全部匹配动态
     scope_off: 关闭
     scope_vip_keyword: 仅 VIP 与高亮关键词
-    search_placeholder: 用户名
     search_placeholder_feed: 搜索推文内容、@用户名…
-    search_users: 搜索 X 账号
-    searching_users: 正在搜索 X 账号
     show_original: 查看原文
     show_quotes: 显示引用
     show_reposts: 显示转贴
     show_translation: 查看译文
     stream_unavailable: X 推文流尚未连接
     success_title: 成功
+    swaps_exceeded: '已达 30 天账号替换上限（%{used}/%{limit}）'
+    swaps_quota: '30天替换：%{used}/%{limit}'
+    thread_badge: 串推
     time_absolute: 绝对时间
     time_relative: 相对时间
     toast_batch_posts: '%{author} 及另外 %{count} 条新动态'

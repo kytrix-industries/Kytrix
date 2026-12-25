@@ -34,8 +34,8 @@ use crate::{
     ws::{
         codec::{
             invalid_arg, normalize_wallet_address, validate_calendar_detail_args,
-            validate_calendar_range, validate_index_code, validate_x_posts_limit,
-            validate_x_search_query, validate_x_user_id_num,
+            validate_calendar_range, validate_index_code, validate_x_handle_or_url,
+            validate_x_posts_limit, validate_x_user_id_num,
         },
         protocol::{ExternalRpc, KytrixClientConfig},
         session::{
@@ -371,13 +371,13 @@ impl KytrixDataSource for KytrixClient {
         })
     }
 
-    fn search_x_users(
+    fn resolve_x_handle(
         &self,
-        query: SmolStr,
-    ) -> BoxFuture<'_, Result<Vec<XUserProfile>, KytrixError>> {
+        handle_or_url: SmolStr,
+    ) -> BoxFuture<'_, Result<XUserProfile, KytrixError>> {
         Box::pin(async move {
-            let validated = validate_x_search_query(query.as_str())?;
-            self.send_read(move |tx| ExternalRpc::SearchXUsers(validated, tx))
+            let canonical = validate_x_handle_or_url(handle_or_url.as_str())?;
+            self.send_read(move |tx| ExternalRpc::ResolveXHandle(canonical, tx))
                 .await
         })
     }

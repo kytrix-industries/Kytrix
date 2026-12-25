@@ -1,12 +1,24 @@
 use std::{sync::Arc, time::Duration};
 
-use data_core::download::LocalTranslationStatus;
+use data_core::{
+    download::{BoxFuture, LocalTranslationStatus},
+    stream::DataStream,
+};
 use i18n::locale::Locale;
 use kytrix_model::{
-    domains::{XMedia, XPostsBatch, XSelectionStatus},
+    domains::{
+        CalendarDate, CryptoEtfSnapshot, EconomicCalendarDetail, EconomicCalendarRange,
+        EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexEvent, MarketIndicesCatalog,
+        NewsEvent, WalletChain, WalletSelection, WalletTransfer, XFeedEvent, XMedia, XPostsBatch,
+        XSelection, XSelectionStatus, XUserProfile,
+    },
+    error::{KytrixError, MutationOutcome},
+    memory::InMemoryKytrixHub,
     ports::{KytrixDataSource, MediaStore},
+    session::SessionEntitlements,
 };
 use smol_str::SmolStr;
+use tokio::sync::{Notify, watch};
 use ui::{
     controls::feedback::ToastTone,
     event::{KeyCode, Modifiers},
@@ -936,7 +948,7 @@ fn local_ai_translation_availability_bilingual_cache_and_retry() {
 }
 
 #[test]
-fn manage_accounts_dialog_search_seq_quota_and_confirm_delete() {
+fn manage_accounts_dialog_resolve_seq_quota_and_confirm_delete() {
     let now = default_now_ms();
     let p1 = sample_profile(1, "acct_one", "Account One");
     let p2 = sample_profile(2, "acct_two", "Account Two");
@@ -948,7 +960,13 @@ fn manage_accounts_dialog_search_seq_quota_and_confirm_delete() {
         vec![sample_selection(p1, XSelectionStatus::Active)],
     );
     hub.set_entitlements(Some(entitled_session(2)));
-    hub.state.write().x_search = Ok(vec![p2, p3]);
+    {
+        let mut st = hub.state.write();
+        st.x_resolved_profiles
+            .insert(SmolStr::new_static("acct_two"), Ok(p2));
+        st.x_resolved_profiles
+            .insert(SmolStr::new_static("acct_three"), Ok(p3));
+    }
 
     let clock = Arc::new(ManualXFeedClock::new(now));
     let audio = make_test_audio_hub();
@@ -1003,13 +1021,25 @@ fn manage_accounts_dialog_search_seq_quota_and_confirm_delete() {
         .text_node();
     h.click_node(add_search_txt);
     h.pump_frames(2, 16.6);
-    h.type_text("acct");
+    h.type_text("https://x.com/acct_two");
+    h.pump_frames(4, 16.6);
+    assert!(hub.state.read().x_resolve_requests.is_empty());
+
+    let resolve_btn = widget_ref(&h)
+        .manage_dialog()
+        .expect("dlg")
+        .resolve_button_node();
+    h.click_node(resolve_btn);
     h.pump_until(Duration::from_secs(3), |harness| {
         harness
             .visible_texts()
             .iter()
             .any(|t| t.contains("Account Two"))
     });
+    assert_eq!(
+        hub.state.read().x_resolve_requests.as_slice(),
+        &[SmolStr::new_static("acct_two")]
+    );
     assert_contains_text(h.window(), "Researcher and macro analyst #2");
     assert_contains_text(h.window(), "12,700 followers · 252 following");
 
@@ -1020,9 +1050,9 @@ fn manage_accounts_dialog_search_seq_quota_and_confirm_delete() {
             .pane_widget_mut::<XFeedWidget>(&h.primary_pane)
             .expect("mut widget");
         let dlg = ctx_w.manage_dialog_mut().expect("dlg");
-        let cur_seq = dlg.search_seq();
+        let cur_seq = dlg.resolve_seq();
         assert!(cur_seq >= 1);
-        dlg.apply_search_result(cur_seq - 1, Err(DialogError::StreamUnavailable));
+        dlg.apply_resolve_result(cur_seq - 1, Err(DialogError::StreamUnavailable));
     }
     assert_contains_text(h.window(), "Account Two");
 
@@ -1076,6 +1106,7 @@ fn manage_accounts_dialog_search_seq_quota_and_confirm_delete() {
         .expect("del btn");
     h.click_node(del_btn);
     h.pump_frames(6, 16.6);
+    assert_contains_text(h.window(), "This will use 1 account swap");
     let confirm_panel = widget_ref(&h)
         .manage_dialog()
         .expect("dlg")
@@ -1467,6 +1498,10 @@ fn repost_wrapping_quote_missing_profiles_and_unsafe_urls_stay_safe() {
             text_segments: Vec::new(),
             media: Vec::new(),
         },
+        edit_root_id: 7001,
+        is_self_thread: false,
+        is_backfill: false,
+        stage: 1,
         reference: Some(kytrix_model::domains::XPostReference::Repost(
             kytrix_model::domains::XRepostedPost {
                 content: kytrix_model::domains::XPostContent {
@@ -1571,6 +1606,10 @@ fn translation_resolving_for_two_rows_above_scroll_accumulates_delta_and_guards_
             text_segments: Vec::new(),
             media: Vec::new(),
         },
+        edit_root_id: 8002,
+        is_self_thread: false,
+        is_backfill: false,
+        stage: 1,
         reference: Some(kytrix_model::domains::XPostReference::Repost(
             kytrix_model::domains::XRepostedPost {
                 content: kytrix_model::domains::XPostContent {
@@ -1746,20 +1785,17 @@ fn repost_translation_updates_row_height_and_renders_without_text_overlap() {
 fn author_hover_card_status_badges_anchor_stability_and_unmount_cleanup() {
     let now = default_now_ms();
     let p_active = sample_profile(1, "active_u", "Active User");
-    let p_pending = sample_profile(2, "pending_u", "Pending User");
-    let p_paused = sample_profile(3, "paused_u", "Paused User");
+    let p_paused = sample_profile(2, "paused_u", "Paused User");
     let posts = vec![
-        sample_post(303, now.as_i64() - 1_000, 3, "Paused author post"),
-        sample_post(302, now.as_i64() - 2_000, 2, "Pending author post"),
-        sample_post(301, now.as_i64() - 3_000, 1, "Active author post"),
+        sample_post(302, now.as_i64() - 1_000, 2, "Paused author post"),
+        sample_post(301, now.as_i64() - 2_000, 1, "Active author post"),
     ];
     let hub = setup_hub(
         posts,
-        vec![p_active.clone(), p_pending.clone(), p_paused.clone()],
+        vec![p_active.clone(), p_paused.clone()],
         vec![
             sample_selection(p_active, XSelectionStatus::Active),
-            sample_selection(p_pending, XSelectionStatus::Pending),
-            sample_selection(p_paused, XSelectionStatus::Paused),
+            sample_selection(p_paused, XSelectionStatus::PausedByQuota),
         ],
     );
     let clock = Arc::new(ManualXFeedClock::new(now));
@@ -1814,15 +1850,15 @@ fn author_hover_card_status_badges_anchor_stability_and_unmount_cleanup() {
     });
     let t_paused = subtree_texts(&h);
     assert!(
-        t_paused.iter().any(|t| t == "Paused"),
-        "expected Paused status badge, got {t_paused:?}"
+        t_paused.iter().any(|t| t == "Paused (quota)"),
+        "expected Paused (quota) status badge, got {t_paused:?}"
     );
 
     let rect_before = h.visual_rect_of(hover_root);
     click_text_in_subtree(&mut h, hover_root, "Mark as VIP");
     h.pump_until_idle(40);
     assert!(widget_ref(&h).view().hover_card().is_visible());
-    assert!(widget_ref(&h).config().vip_accounts.contains(&3));
+    assert!(widget_ref(&h).config().vip_accounts.contains(&2));
     let t_vip = subtree_texts(&h);
     assert!(
         t_vip.iter().any(|t| t == "VIP"),
@@ -1845,21 +1881,6 @@ fn author_hover_card_status_badges_anchor_stability_and_unmount_cleanup() {
     });
     let s1_av = widget_ref(&h).view().slot_pool().slots()[1].avatar_wrap();
     hover_list_node_visual(&mut h, s1_av);
-    h.pump_until(Duration::from_secs(2), |harness| {
-        widget_ref(harness).view().hover_card().is_visible()
-    });
-    let t_pending = subtree_texts(&h);
-    assert!(
-        t_pending.iter().any(|t| t == "Pending activation"),
-        "expected Pending activation status badge, got {t_pending:?}"
-    );
-
-    h.hover(950.0, 20.0);
-    h.pump_until(Duration::from_secs(2), |harness| {
-        !widget_ref(harness).view().hover_card().is_visible()
-    });
-    let s2_av = widget_ref(&h).view().slot_pool().slots()[2].avatar_wrap();
-    hover_list_node_visual(&mut h, s2_av);
     h.pump_until(Duration::from_secs(2), |harness| {
         widget_ref(harness).view().hover_card().is_visible()
     });
@@ -1887,4 +1908,558 @@ fn author_hover_card_status_badges_anchor_stability_and_unmount_cleanup() {
         "HoverCard portal node still had geometry after unmount"
     );
     assert_eq!(h.dom_nodes().len(), empty_nodes);
+}
+
+struct DelayedResolveDataSource {
+    inner: Arc<InMemoryKytrixHub>,
+    gate: Arc<Notify>,
+}
+
+impl KytrixDataSource for DelayedResolveDataSource {
+    fn account_portal_url(&self) -> &str {
+        self.inner.account_portal_url()
+    }
+
+    fn subscribe_entitlements(&self) -> watch::Receiver<Option<SessionEntitlements>> {
+        self.inner.subscribe_entitlements()
+    }
+
+    fn subscribe_crypto_etf(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<CryptoEtfSnapshot>, KytrixError>> {
+        self.inner.subscribe_crypto_etf()
+    }
+
+    fn subscribe_market_indices_catalog(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndicesCatalog>, KytrixError>> {
+        self.inner.subscribe_market_indices_catalog()
+    }
+
+    fn subscribe_economic_calendar(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<EconomicCalendarSnapshot>, KytrixError>> {
+        self.inner.subscribe_economic_calendar()
+    }
+
+    fn fetch_economic_calendar_range(
+        &self,
+        from: CalendarDate,
+        to: CalendarDate,
+    ) -> BoxFuture<'_, Result<EconomicCalendarRange, KytrixError>> {
+        self.inner.fetch_economic_calendar_range(from, to)
+    }
+
+    fn fetch_economic_calendar_detail(
+        &self,
+        event_id: SmolStr,
+        series_id: Option<SmolStr>,
+        history_limit: Option<u16>,
+    ) -> BoxFuture<'_, Result<EconomicCalendarDetail, KytrixError>> {
+        self.inner
+            .fetch_economic_calendar_detail(event_id, series_id, history_limit)
+    }
+
+    fn subscribe_fear_and_greed(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<FearAndGreedSnapshot>, KytrixError>> {
+        self.inner.subscribe_fear_and_greed()
+    }
+
+    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsEvent>, KytrixError>> {
+        self.inner.subscribe_news()
+    }
+
+    fn subscribe_market_indices(
+        &self,
+        codes: Vec<SmolStr>,
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndexEvent>, KytrixError>> {
+        self.inner.subscribe_market_indices(codes)
+    }
+
+    fn wallet_selections(
+        &self,
+        chain: WalletChain,
+    ) -> BoxFuture<'_, Result<Vec<WalletSelection>, KytrixError>> {
+        self.inner.wallet_selections(chain)
+    }
+
+    fn add_wallet_selection(
+        &self,
+        chain: WalletChain,
+        address: SmolStr,
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
+        self.inner.add_wallet_selection(chain, address)
+    }
+
+    fn remove_wallet_selection(
+        &self,
+        chain: WalletChain,
+        address: SmolStr,
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
+        self.inner.remove_wallet_selection(chain, address)
+    }
+
+    fn subscribe_wallet_transfers(
+        &self,
+        chain: WalletChain,
+    ) -> BoxFuture<'_, Result<DataStream<WalletTransfer>, KytrixError>> {
+        self.inner.subscribe_wallet_transfers(chain)
+    }
+
+    fn resolve_x_handle(
+        &self,
+        handle_or_url: SmolStr,
+    ) -> BoxFuture<'_, Result<XUserProfile, KytrixError>> {
+        let inner = Arc::clone(&self.inner);
+        let gate = Arc::clone(&self.gate);
+        Box::pin(async move {
+            gate.notified().await;
+            inner.resolve_x_handle(handle_or_url).await
+        })
+    }
+
+    fn x_selections(&self) -> BoxFuture<'_, Result<Vec<XSelection>, KytrixError>> {
+        self.inner.x_selections()
+    }
+
+    fn add_x_selection(&self, x_user_id: u64) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
+        self.inner.add_x_selection(x_user_id)
+    }
+
+    fn remove_x_selection(
+        &self,
+        x_user_id: u64,
+    ) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
+        self.inner.remove_x_selection(x_user_id)
+    }
+
+    fn fetch_x_posts(
+        &self,
+        x_user_id: Option<u64>,
+        limit: Option<u16>,
+    ) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
+        self.inner.fetch_x_posts(x_user_id, limit)
+    }
+
+    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XFeedEvent>, KytrixError>> {
+        self.inner.subscribe_x()
+    }
+}
+
+fn build_delayed_harness(
+    hub: Arc<InMemoryKytrixHub>,
+    gate: Arc<Notify>,
+    clock: Arc<ManualXFeedClock>,
+) -> WidgetHarness {
+    let mut registry = WidgetRegistry::new();
+    registry
+        .register_widget::<XFeedWidget>()
+        .expect("register x_feed");
+    let pane_id = PaneId::generate();
+    let pane = PaneSpec {
+        id: pane_id,
+        content: PaneContentSpec::Widget {
+            widget_id: SmolStr::new(XFeedWidget::DESCRIPTOR.id.as_str()),
+            config: Some(
+                VersionedWidgetConfig::encode(&XFeedConfig::default()).expect("encode config"),
+            ),
+        },
+        follow_group: None,
+    };
+    let ws_id = WorkspaceId::generate();
+    let doc = WorkspacesDocument {
+        schema_version: WORKSPACES_SCHEMA_VERSION,
+        active: Some(ws_id.clone()),
+        entries: vec![WorkspaceEntry {
+            id: ws_id,
+            name: SmolStr::new_static("XFeedRaceTest"),
+            layout: WorkspaceLayout::Pane { pane },
+        }],
+        widget_defaults: Default::default(),
+    };
+    let ds = Arc::new(DelayedResolveDataSource {
+        inner: Arc::clone(&hub),
+        gate,
+    });
+    let audio = make_test_audio_hub();
+    WidgetHarness::for_workspace(
+        i18n_locales::catalog::embedded(),
+        registry,
+        doc,
+        LogicalSize::new(px(1000.0), px(720.0)),
+        HeadlessBackend::Auto,
+        move |_, services, host| {
+            host.account.set(Some(SmolStr::new_static("acct_1")));
+            services.insert::<dyn KytrixDataSource>(ds);
+            services.insert::<dyn MediaStore>(hub);
+            services.insert::<dyn XFeedClock>(clock);
+            services.insert(audio);
+        },
+    )
+}
+
+#[test]
+fn updated_in_place_text_changed_evicts_ready_and_failed_translations_for_post_and_repost() {
+    let now = default_now_ms();
+    let p1 = sample_profile(1, "tr_post", "Post Author");
+    let p2 = sample_profile(2, "tr_reposter", "Reposter");
+    let p3 = sample_profile(3, "tr_orig", "Orig Author");
+
+    let post_ready = sample_post(9201, now.as_i64() - 1_000, 1, "日本語の初期テキストです");
+    let post_failed = sample_post(9202, now.as_i64() - 2_000, 1, "二番目の初期投稿です");
+    let repost_ready = sample_repost(
+        9203,
+        now.as_i64() - 3_000,
+        2,
+        9204,
+        3,
+        "リポストされた初期元投稿です",
+    );
+
+    let hub = setup_hub(
+        vec![post_ready, post_failed, repost_ready],
+        vec![p1.clone(), p2.clone(), p3.clone()],
+        vec![
+            sample_selection(p1, XSelectionStatus::Active),
+            sample_selection(p2, XSelectionStatus::Active),
+            sample_selection(p3, XSelectionStatus::Active),
+        ],
+    );
+    let clock = Arc::new(ManualXFeedClock::new(now));
+    let audio = make_test_audio_hub();
+    let translator = Arc::new(MockLocalTranslator::new(LocalTranslationStatus::Ready));
+
+    let cfg = XFeedConfig {
+        auto_translate: false,
+        ..XFeedConfig::default()
+    };
+
+    let mut h = make_x_feed_harness(
+        Arc::clone(&hub),
+        Arc::clone(&clock),
+        audio,
+        Some(Arc::clone(&translator) as Arc<dyn data_core::download::LocalTranslationService>),
+        cfg,
+        (1000.0, 760.0),
+        Some("acct_1"),
+    );
+    wait_until_loaded(&mut h);
+
+    for tid in [9201_u64, 9203_u64] {
+        let slot_idx = find_slot_for_tweet(&h, tid).expect("slot");
+        let slot_root = widget_ref(&h).view().slot_pool().slots()[slot_idx].root();
+        let tr_btn = h
+            .dom_nodes()
+            .into_iter()
+            .find(|n| {
+                n.visible
+                    && is_descendant(h.window(), n.id, slot_root)
+                    && n.a11y_label.as_deref() == Some("Translate")
+            })
+            .expect("translate btn");
+        click_list_node_visual(&mut h, tr_btn.id);
+    }
+    h.pump_until(Duration::from_secs(3), |harness| {
+        matches!(
+            widget_ref(harness)
+                .translations()
+                .peek_current(9201)
+                .map(|e| &e.status),
+            Some(widget_x_feed::translate::TranslationStatus::Ready { .. })
+        ) && matches!(
+            widget_ref(harness)
+                .translations()
+                .peek_current(9204)
+                .map(|e| &e.status),
+            Some(widget_x_feed::translate::TranslationStatus::Ready { .. })
+        )
+    });
+
+    translator
+        .fail_next
+        .store(true, std::sync::atomic::Ordering::Release);
+    let slot_9202 = find_slot_for_tweet(&h, 9202).expect("slot 9202");
+    let slot_9202_root = widget_ref(&h).view().slot_pool().slots()[slot_9202].root();
+    let tr_btn_9202 = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, slot_9202_root)
+                && n.a11y_label.as_deref() == Some("Translate")
+        })
+        .expect("translate btn 9202");
+    click_list_node_visual(&mut h, tr_btn_9202.id);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        matches!(
+            widget_ref(harness)
+                .translations()
+                .peek_current(9202)
+                .map(|e| &e.status),
+            Some(widget_x_feed::translate::TranslationStatus::Failed(_))
+        )
+    });
+    translator
+        .fail_next
+        .store(false, std::sync::atomic::Ordering::Release);
+
+    let mut stage2_ready = sample_post(9201, now.as_i64() - 1_000, 1, "日本語の更新後テキストです");
+    stage2_ready.stage = 2;
+    let mut stage2_failed = sample_post(9202, now.as_i64() - 2_000, 1, "二番目の更新後投稿です");
+    stage2_failed.stage = 2;
+    let mut stage2_repost = sample_repost(
+        9203,
+        now.as_i64() - 3_000,
+        2,
+        9204,
+        3,
+        "リポストされた更新後元投稿です",
+    );
+    stage2_repost.stage = 2;
+
+    push_live_post(&hub, stage2_ready, Vec::new());
+    push_live_post(&hub, stage2_failed, Vec::new());
+    push_live_post(&hub, stage2_repost, Vec::new());
+
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness)
+            .engine()
+            .post(9201)
+            .is_some_and(|t| t.stage == 2)
+            && widget_ref(harness)
+                .engine()
+                .post(9202)
+                .is_some_and(|t| t.stage == 2)
+            && widget_ref(harness)
+                .engine()
+                .post(9203)
+                .is_some_and(|t| t.stage == 2)
+    });
+    h.pump_frames(6, 16.6);
+
+    assert!(
+        widget_ref(&h).translations().peek_current(9201).is_none(),
+        "stale Ready translation must be evicted on text_changed stage 2 update, got {:?}",
+        widget_ref(&h).translations().peek_current(9201)
+    );
+    assert!(
+        widget_ref(&h).translations().peek_current(9202).is_none(),
+        "stale Failed translation must be evicted on text_changed stage 2 update, got {:?}",
+        widget_ref(&h).translations().peek_current(9202)
+    );
+    assert!(
+        widget_ref(&h).translations().peek_current(9204).is_none(),
+        "stale Ready translation on repost primary_post_id must be evicted on text_changed stage 2 update, got {:?}",
+        widget_ref(&h).translations().peek_current(9204)
+    );
+}
+
+#[test]
+fn manage_accounts_dialog_ignores_stale_resolve_after_query_changed() {
+    let now = default_now_ms();
+    let p1 = sample_profile(1, "acct_one", "Account One");
+    let p2 = sample_profile(2, "acct_two", "Account Two");
+    let hub = setup_hub(
+        vec![sample_post(801, now.as_i64() - 1_000, 1, "Initial post")],
+        vec![p1.clone()],
+        vec![sample_selection(p1, XSelectionStatus::Active)],
+    );
+    hub.state
+        .write()
+        .x_resolved_profiles
+        .insert(SmolStr::new_static("acct_two"), Ok(p2));
+
+    let gate = Arc::new(Notify::new());
+    let clock = Arc::new(ManualXFeedClock::new(now));
+    let mut h = build_delayed_harness(Arc::clone(&hub), Arc::clone(&gate), clock);
+    wait_until_loaded(&mut h);
+
+    let manage_btn = widget_ref(&h).view().toolbar().manage_button_node();
+    h.click_node(manage_btn);
+    h.pump_frames(6, 16.6);
+    let dlg_panel = widget_ref(&h).manage_dialog().expect("dlg").panel();
+    click_text_in_subtree(&mut h, dlg_panel, "Add new account");
+
+    let input_node = widget_ref(&h)
+        .manage_dialog()
+        .expect("dlg")
+        .search_input()
+        .text_node();
+    h.click_node(input_node);
+    h.pump_frames(2, 16.6);
+    h.type_text("acct_two");
+    h.key_tap(KeyCode::Enter, Modifiers::empty());
+    h.pump_frames(4, 16.6);
+    assert_eq!(hub.state.read().x_resolve_requests.len(), 0);
+
+    h.type_text("_edited");
+    h.pump_frames(4, 16.6);
+
+    gate.notify_waiters();
+    h.pump_until(Duration::from_secs(3), |_harness| {
+        !hub.state.read().x_resolve_requests.is_empty()
+    });
+    h.pump_frames(6, 16.6);
+
+    assert_not_contains_text(h.window(), "Account Two");
+}
+
+#[test]
+fn manage_accounts_dialog_ignores_stale_resolve_after_tab_switched() {
+    let now = default_now_ms();
+    let p1 = sample_profile(1, "acct_one", "Account One");
+    let hub = setup_hub(
+        vec![sample_post(801, now.as_i64() - 1_000, 1, "Initial post")],
+        vec![p1.clone()],
+        vec![sample_selection(p1, XSelectionStatus::Active)],
+    );
+
+    let gate = Arc::new(Notify::new());
+    let clock = Arc::new(ManualXFeedClock::new(now));
+    let mut h = build_delayed_harness(Arc::clone(&hub), Arc::clone(&gate), clock);
+    wait_until_loaded(&mut h);
+
+    let manage_btn = widget_ref(&h).view().toolbar().manage_button_node();
+    h.click_node(manage_btn);
+    h.pump_frames(6, 16.6);
+    let dlg_panel = widget_ref(&h).manage_dialog().expect("dlg").panel();
+    click_text_in_subtree(&mut h, dlg_panel, "Add new account");
+
+    let input_node = widget_ref(&h)
+        .manage_dialog()
+        .expect("dlg")
+        .search_input()
+        .text_node();
+    h.click_node(input_node);
+    h.pump_frames(2, 16.6);
+    h.type_text("missing_user");
+    h.key_tap(KeyCode::Enter, Modifiers::empty());
+    h.pump_frames(4, 16.6);
+
+    let monitored_tab = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, dlg_panel)
+                && n.a11y_role == Some(accesskit::Role::Tab)
+                && n.a11y_label
+                    .as_deref()
+                    .is_some_and(|l| l.contains("Monitored X accounts"))
+        })
+        .expect("monitored tab");
+    h.click(
+        monitored_tab.x + monitored_tab.width * 0.5,
+        monitored_tab.y + monitored_tab.height * 0.5,
+    );
+    h.pump_frames(6, 16.6);
+    assert_eq!(
+        widget_ref(&h).manage_dialog().expect("dlg").page(),
+        DialogPage::Monitored
+    );
+
+    gate.notify_waiters();
+    h.pump_until(Duration::from_secs(3), |_harness| {
+        !hub.state.read().x_resolve_requests.is_empty()
+    });
+    h.pump_frames(6, 16.6);
+
+    assert_not_contains_text(h.window(), "X account not found");
+}
+
+#[test]
+fn manage_accounts_dialog_swaps_guards_and_paused_remove_confirm_when_exhausted() {
+    let now = default_now_ms();
+    let p1 = sample_profile(1, "active_u", "Active User");
+    let p2 = sample_profile(2, "paused_u", "Paused User");
+    let p3 = sample_profile(3, "candidate_u", "Candidate User");
+
+    let mut s1 = sample_selection(p1.clone(), XSelectionStatus::Active);
+    s1.swaps_used_30d = 3;
+    s1.swaps_limit_30d = 3;
+    let mut s2 = sample_selection(p2.clone(), XSelectionStatus::PausedByQuota);
+    s2.swaps_used_30d = 3;
+    s2.swaps_limit_30d = 3;
+
+    let hub = setup_hub(
+        vec![sample_post(801, now.as_i64() - 1_000, 1, "Post")],
+        vec![p1, p2],
+        vec![s1, s2],
+    );
+    hub.set_entitlements(Some(entitled_session(5)));
+    hub.state
+        .write()
+        .x_resolved_profiles
+        .insert(SmolStr::new_static("candidate_u"), Ok(p3));
+
+    let clock = Arc::new(ManualXFeedClock::new(now));
+    let audio = make_test_audio_hub();
+    let mut h = make_x_feed_harness(
+        Arc::clone(&hub),
+        clock,
+        audio,
+        None,
+        XFeedConfig::default(),
+        (1000.0, 720.0),
+        Some("acct_1"),
+    );
+    wait_until_loaded(&mut h);
+
+    let manage_btn = widget_ref(&h).view().toolbar().manage_button_node();
+    h.click_node(manage_btn);
+    h.pump_frames(6, 16.6);
+    let dlg_panel = widget_ref(&h).manage_dialog().expect("dlg").panel();
+
+    let del_btns: Vec<_> = h
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, dlg_panel)
+                && n.a11y_role == Some(accesskit::Role::Button)
+                && n.a11y_label.as_deref() == Some("Remove")
+        })
+        .collect();
+    assert_eq!(del_btns.len(), 2);
+    let paused_del = &del_btns[1];
+    h.click(
+        paused_del.x + paused_del.width * 0.5,
+        paused_del.y + paused_del.height * 0.5,
+    );
+    h.pump_frames(6, 16.6);
+    assert_contains_text(h.window(), "Removing a paused account does not use a swap");
+    let confirm_panel = widget_ref(&h)
+        .manage_dialog()
+        .expect("dlg")
+        .confirm_modal()
+        .expect("confirm")
+        .panel();
+    click_text_in_subtree(&mut h, confirm_panel, "Cancel");
+
+    click_text_in_subtree(&mut h, dlg_panel, "Add new account");
+    assert_contains_text(h.window(), "30-day account swap limit reached (3/3)");
+    let input_node = widget_ref(&h)
+        .manage_dialog()
+        .expect("dlg")
+        .search_input()
+        .text_node();
+    h.click_node(input_node);
+    h.pump_frames(2, 16.6);
+    h.type_text("candidate_u");
+    h.key_tap(KeyCode::Enter, Modifiers::empty());
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("Candidate User"))
+    });
+    let add_btn = widget_ref(&h)
+        .manage_dialog()
+        .expect("dlg")
+        .first_row_add_button_node()
+        .expect("add btn");
+    h.click_node(add_btn);
+    h.pump_frames(6, 16.6);
+    assert_eq!(widget_ref(&h).selections().expect("sel").len(), 2);
 }

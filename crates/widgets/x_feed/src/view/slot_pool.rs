@@ -57,6 +57,7 @@ struct RichSpanCacheKey {
     tweet_id: u64,
     is_quote: bool,
     highlight_sig: u64,
+    content_rev: u32,
     translation_rev: u32,
     accent_rgba: [u8; 4],
     warning_rgba: [u8; 4],
@@ -78,6 +79,7 @@ impl RichSpanCache {
         &mut self,
         tweet_id: u64,
         is_quote: bool,
+        content_rev: u32,
         translation_rev: u32,
         text: &str,
         links: &[TweetTextLink],
@@ -93,6 +95,7 @@ impl RichSpanCache {
             tweet_id,
             is_quote,
             highlight_sig,
+            content_rev,
             translation_rev,
             accent_rgba: p.accent.to_srgb_u8(),
             warning_rgba: p.warning.to_srgb_u8(),
@@ -146,8 +149,11 @@ enum MediaTileState {
 #[derive(Clone, Debug, PartialEq)]
 struct SlotRenderCache {
     bound_tweet_id: Option<u64>,
+    bound_content_rev: u32,
     card_bound_tweet_id: Option<u64>,
+    card_content_rev: u32,
     wire_bound_tweet_id: Option<u64>,
+    wire_content_rev: u32,
     card_initialized: bool,
     wire_initialized: bool,
     card_body_visible: bool,
@@ -161,6 +167,8 @@ struct SlotRenderCache {
     narrow_avatar: bool,
     is_priority: bool,
     is_vip: bool,
+    is_self_thread: bool,
+    is_edited: bool,
     repost_name: SmolStr,
     card_display_name: SmolStr,
     wire_display_name: SmolStr,
@@ -203,8 +211,11 @@ impl Default for SlotRenderCache {
     fn default() -> Self {
         Self {
             bound_tweet_id: None,
+            bound_content_rev: 0,
             card_bound_tweet_id: None,
+            card_content_rev: 0,
             wire_bound_tweet_id: None,
+            wire_content_rev: 0,
             card_initialized: false,
             wire_initialized: false,
             card_body_visible: false,
@@ -218,6 +229,8 @@ impl Default for SlotRenderCache {
             narrow_avatar: false,
             is_priority: false,
             is_vip: false,
+            is_self_thread: false,
+            is_edited: false,
             repost_name: SmolStr::new_static(""),
             card_display_name: SmolStr::new_static(""),
             wire_display_name: SmolStr::new_static(""),
@@ -282,8 +295,12 @@ pub struct TweetSlotDom {
     verified_slot: NodeId,
     protected_slot: NodeId,
     vip_badge_slot: NodeId,
+    thread_badge_slot: NodeId,
+    thread_badge: BadgeHandle,
     handle_node: NodeId,
     time_node: NodeId,
+    edited_sep: NodeId,
+    edited_node: NodeId,
     translate_btn_slot: NodeId,
     star_btn: ButtonHandle,
     body_node: NodeId,
@@ -517,6 +534,12 @@ impl TweetSlotDom {
             .tone(BadgeTone::Warning)
             .mount(ctx, vip_badge_slot);
 
+        let thread_badge_slot =
+            mount_box_plain(ctx, name_line, ls().flex_shrink(0.0).display_none());
+        let thread_badge = Badge::new(lang.text("widget.x_feed.thread_badge"))
+            .tone(BadgeTone::Info)
+            .mount(ctx, thread_badge_slot);
+
         let meta_line = mount_box_plain(
             ctx,
             author_hit_row,
@@ -535,6 +558,23 @@ impl TweetSlotDom {
         let mut time_style = ctx.theme.text_style(TextRole::Meta, p.text_muted).tabular();
         time_style.wrap = TextWrap::NoWrap;
         let time_node = ctx.mount_text_styled(meta_line, "", time_style, ls().flex_shrink(0.0));
+        let edited_sep = ctx.mount_text(
+            meta_line,
+            "·",
+            TextRole::Meta,
+            p.text_muted,
+            ls().flex_shrink(0.0).display_none(),
+        );
+        set_pointer_transparent(ctx, edited_sep);
+        let mut edited_style = ctx.theme.text_style(TextRole::Meta, p.text_muted);
+        edited_style.wrap = TextWrap::NoWrap;
+        let edited_node = ctx.mount_text_styled(
+            meta_line,
+            lang.text("widget.x_feed.edited_label"),
+            edited_style,
+            ls().flex_shrink(0.0).display_none(),
+        );
+        set_pointer_transparent(ctx, edited_node);
 
         let header_actions = mount_box_plain(ctx, header_row, row_c(sp.xxs.0).flex_shrink(0.0));
         let translate_btn_slot =
@@ -837,8 +877,12 @@ impl TweetSlotDom {
             verified_slot,
             protected_slot,
             vip_badge_slot,
+            thread_badge_slot,
+            thread_badge,
             handle_node,
             time_node,
+            edited_sep,
+            edited_node,
             translate_btn_slot,
             star_btn,
             body_node,
@@ -978,12 +1022,25 @@ impl TweetSlotDom {
         }
     }
 
+    pub fn rekey_bound_tweet_id(&mut self, prev_id: u64, next_id: u64) {
+        if self.cache.bound_tweet_id == Some(prev_id) {
+            self.cache.bound_tweet_id = Some(next_id);
+        }
+        if self.cache.card_bound_tweet_id == Some(prev_id) {
+            self.cache.card_bound_tweet_id = Some(next_id);
+        }
+        if self.cache.wire_bound_tweet_id == Some(prev_id) {
+            self.cache.wire_bound_tweet_id = Some(next_id);
+        }
+    }
+
     pub fn park(&mut self, window: &mut Window) {
         if self.parked {
             return;
         }
         self.parked = true;
         self.cache.bound_tweet_id = None;
+        self.cache.bound_content_rev = 0;
         self.last_top_y = PARK_OFFSCREEN_Y;
         let ty = PARK_OFFSCREEN_Y - self.base_y;
         self.last_translate_y = ty;
@@ -1048,7 +1105,8 @@ impl TweetSlotDom {
             window.set_pointer_transparent(self.root, false);
         }
 
-        let tweet_changed = self.cache.bound_tweet_id != Some(tweet.outer_post_id);
+        let tweet_changed = self.cache.bound_tweet_id != Some(tweet.outer_post_id)
+            || self.cache.bound_content_rev != tweet.content_rev;
         let height_changed = (self.cache.bound_row_height - row_height).abs() > 0.25;
         let layout_changed =
             !self.cache.layout_initialized || self.cache.layout_mode != layout_mode;
@@ -1065,6 +1123,7 @@ impl TweetSlotDom {
             self.cache.bound_row_height = row_height;
         }
         self.cache.bound_tweet_id = Some(tweet.outer_post_id);
+        self.cache.bound_content_rev = tweet.content_rev;
 
         if layout_changed {
             self.cache.layout_initialized = true;
@@ -1136,7 +1195,8 @@ impl TweetSlotDom {
         match layout_mode {
             FeedLayoutMode::Card => {
                 let card_init = !self.cache.card_initialized;
-                let card_changed = self.cache.card_bound_tweet_id != Some(tweet.outer_post_id);
+                let card_changed = self.cache.card_bound_tweet_id != Some(tweet.outer_post_id)
+                    || self.cache.card_content_rev != tweet.content_rev;
                 let narrow_avatar = avail_width > 0.0 && avail_width < NARROW_CARD_BREAKPOINT_PX;
                 if card_init || self.cache.narrow_avatar != narrow_avatar {
                     self.cache.narrow_avatar = narrow_avatar;
@@ -1238,6 +1298,27 @@ impl TweetSlotDom {
                 }
 
                 if card_init
+                    || self.cache.is_self_thread != tweet.is_self_thread
+                    || (tweet.is_self_thread && self.cache.card_locale != locale)
+                {
+                    self.cache.is_self_thread = tweet.is_self_thread;
+                    let thread_lay = if tweet.is_self_thread {
+                        ls().flex_shrink(0.0)
+                    } else {
+                        ls().flex_shrink(0.0).display_none()
+                    };
+                    let _ = window.set_layout_style(self.thread_badge_slot, thread_lay);
+                    if tweet.is_self_thread {
+                        self.thread_badge.set_content(
+                            window,
+                            lang.text("widget.x_feed.thread_badge"),
+                            BadgeTone::Info,
+                            theme,
+                        );
+                    }
+                }
+
+                if card_init
                     || self.cache.handle.strip_prefix('@') != Some(author.username.as_str())
                 {
                     let handle_txt = format_smolstr!("@{}", author.username);
@@ -1267,10 +1348,29 @@ impl TweetSlotDom {
                     }
                 }
 
+                if card_init
+                    || self.cache.is_edited != tweet.is_edited
+                    || (tweet.is_edited && self.cache.card_locale != locale)
+                {
+                    self.cache.is_edited = tweet.is_edited;
+                    let edited_lay = if tweet.is_edited {
+                        ls().flex_shrink(0.0)
+                    } else {
+                        ls().flex_shrink(0.0).display_none()
+                    };
+                    let _ = window.set_layout_style(self.edited_sep, edited_lay.clone());
+                    let _ = window.set_layout_style(self.edited_node, edited_lay);
+                    if tweet.is_edited {
+                        let _ = window
+                            .set_text(self.edited_node, lang.text("widget.x_feed.edited_label"));
+                    }
+                }
+
                 self.sync_card_avatar_image(window, avatar_url, media_cache, rad.pill);
 
                 let has_body = !body_str.is_empty();
                 if card_init
+                    || card_changed
                     || self.cache.card_body_visible != has_body
                     || self.cache.card_body_text != displayed.text.text
                     || self.cache.card_body_highlight_sig != highlight_sig
@@ -1294,6 +1394,7 @@ impl TweetSlotDom {
                         let spans = span_cache.get_or_build(
                             tweet.primary_post_id,
                             false,
+                            tweet.content_rev,
                             translation_rev,
                             body_str,
                             &displayed.text.links,
@@ -1335,7 +1436,7 @@ impl TweetSlotDom {
                 self.sync_card_media(
                     window,
                     &displayed.media,
-                    (media_display, card_init),
+                    (media_display, card_init || card_changed),
                     media_cache,
                     lang,
                     theme,
@@ -1343,22 +1444,28 @@ impl TweetSlotDom {
 
                 self.sync_quote(
                     window,
-                    (displayed.quoted().map(Arc::as_ref), quote_author, card_init),
+                    (
+                        displayed.quoted().map(Arc::as_ref),
+                        quote_author,
+                        card_init || card_changed,
+                    ),
                     filter,
                     highlight_sig,
                     media_cache,
                     theme,
-                    translation_rev,
+                    (tweet.content_rev, translation_rev),
                     span_cache,
                 );
 
                 self.cache.card_initialized = true;
                 self.cache.card_bound_tweet_id = Some(tweet.outer_post_id);
+                self.cache.card_content_rev = tweet.content_rev;
                 self.cache.card_locale = locale;
             }
             FeedLayoutMode::CompactWire => {
                 let wire_init = !self.cache.wire_initialized;
-                let wire_changed = self.cache.wire_bound_tweet_id != Some(tweet.outer_post_id);
+                let wire_changed = self.cache.wire_bound_tweet_id != Some(tweet.outer_post_id)
+                    || self.cache.wire_content_rev != tweet.content_rev;
 
                 if wire_init || self.cache.wire_display_name.as_str() != dname {
                     let initials = author_initials(dname);
@@ -1396,6 +1503,7 @@ impl TweetSlotDom {
 
                 let has_body = !body_str.is_empty();
                 if wire_init
+                    || wire_changed
                     || self.cache.wire_body_visible != has_body
                     || self.cache.wire_body_text != displayed.text.text
                     || self.cache.wire_body_highlight_sig != highlight_sig
@@ -1422,6 +1530,7 @@ impl TweetSlotDom {
                         let spans = span_cache.get_or_build(
                             tweet.primary_post_id,
                             false,
+                            tweet.content_rev,
                             translation_rev,
                             body_str,
                             &displayed.text.links,
@@ -1465,6 +1574,7 @@ impl TweetSlotDom {
 
                 self.cache.wire_initialized = true;
                 self.cache.wire_bound_tweet_id = Some(tweet.outer_post_id);
+                self.cache.wire_content_rev = tweet.content_rev;
                 self.cache.wire_locale = locale;
             }
         }
@@ -2011,9 +2121,10 @@ impl TweetSlotDom {
         quote_highlight_sig: u64,
         media_cache: &MediaCache,
         theme: &Theme,
-        translation_rev: u32,
+        revs: (u32, u32),
         span_cache: &mut RichSpanCache,
     ) {
+        let (content_rev, translation_rev) = revs;
         let (quoted, quote_author, tweet_changed) = quote;
         let p = theme.palette;
         let sp = theme.spacing;
@@ -2117,6 +2228,7 @@ impl TweetSlotDom {
             content.spans = span_cache.get_or_build(
                 q.tweet_id,
                 true,
+                content_rev,
                 translation_rev,
                 q.text.text.as_str(),
                 &q.text.links,
@@ -2203,6 +2315,20 @@ impl SlotPool {
     pub fn set_bound_id(&mut self, slot_idx: usize, tweet_id: Option<u64>) {
         if let Some(slot) = self.bound_ids.get_mut(slot_idx) {
             *slot = tweet_id;
+        }
+    }
+
+    pub fn rekey_bound_tweet_id(&mut self, prev_id: u64, next_id: u64) {
+        if prev_id == next_id {
+            return;
+        }
+        for (idx, slot_id) in self.bound_ids.iter_mut().enumerate() {
+            if *slot_id == Some(prev_id) {
+                *slot_id = Some(next_id);
+                if let Some(slot) = self.slots.get_mut(idx) {
+                    slot.rekey_bound_tweet_id(prev_id, next_id);
+                }
+            }
         }
     }
 

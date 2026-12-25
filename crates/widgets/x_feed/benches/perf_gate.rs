@@ -61,7 +61,7 @@ use widget_x_feed::{
     },
     sound::X_FEED_SOUND_CUES,
     translate::TranslationCache,
-    view::counters::x_feed_render_counters,
+    view::counters::{reset_x_feed_render_counters, x_feed_render_counters},
     widget::XFeedWidget,
 };
 
@@ -115,6 +115,8 @@ fn make_500_posts(now_ms: i64) -> (Vec<XPost>, Vec<XUserProfile>, Vec<XSelection
         selections.push(XSelection {
             x_user_id: uid,
             status: XSelectionStatus::Active,
+            swaps_used_30d: 0,
+            swaps_limit_30d: 30,
             created_at_ms: now,
             updated_at_ms: now,
             profile: Some(p.clone()),
@@ -145,6 +147,10 @@ fn make_500_posts(now_ms: i64) -> (Vec<XPost>, Vec<XUserProfile>, Vec<XSelection
                 }],
                 media: Vec::new(),
             },
+            edit_root_id: post_id,
+            is_self_thread: false,
+            is_backfill: false,
+            stage: 1,
             reference: None,
         };
         if i % 10 == 0 {
@@ -381,7 +387,36 @@ fn main() {
         });
 
         let mut filter_engine = XFeedEngine::new();
-        filter_engine.accept_batch(batch_500, &default_filter, false, false);
+        filter_engine.accept_batch(batch_500.clone(), &default_filter, false, false);
+
+        let mut edit_round = 0_u64;
+        let mut edit_eng = XFeedEngine::new();
+        edit_eng.accept_batch(batch_500, &default_filter, false, false);
+        let mut edit_template = XPostsBatch {
+            posts: posts_500
+                .iter()
+                .map(|p| {
+                    let mut c = p.clone();
+                    c.edit_root_id = p.content.post_id;
+                    c
+                })
+                .collect(),
+            profiles: Vec::new(),
+        };
+        suite.measure_batched_us("x_feed_engine_edit_upsert_500_us", 2, 15, 400.0, || {
+            edit_round += 1;
+            let offset = edit_round * 1_000;
+            for (idx, p) in edit_template.posts.iter_mut().enumerate() {
+                p.content.post_id = 10_000 + offset + idx as u64;
+            }
+            edit_eng.accept_batch(
+                black_box(edit_template.clone()),
+                &default_filter,
+                false,
+                true,
+            );
+            black_box(edit_eng.visible_len());
+        });
         let vip_kw_cfg = XFeedConfig {
             vip_accounts: vec![1, 2, 3],
             highlight_keywords: vec![
@@ -550,6 +585,10 @@ fn main() {
                     }],
                     media: Vec::new(),
                 },
+                edit_root_id: live_id,
+                is_self_thread: false,
+                is_backfill: false,
+                stage: 1,
                 reference: None,
             };
             {
@@ -597,6 +636,10 @@ fn main() {
                     }],
                     media: Vec::new(),
                 },
+                edit_root_id: live_id,
+                is_self_thread: false,
+                is_backfill: false,
+                stage: 1,
                 reference: None,
             };
             {
@@ -639,6 +682,10 @@ fn main() {
                 }],
                 media: Vec::new(),
             },
+            edit_root_id: rel_tick_seq,
+            is_self_thread: false,
+            is_backfill: false,
+            stage: 1,
             reference: None,
         };
         {
@@ -722,6 +769,10 @@ fn main() {
                         height: 600,
                     }],
                 },
+                edit_root_id: media_seq,
+                is_self_thread: false,
+                is_backfill: false,
+                stage: 1,
                 reference: None,
             };
             {
@@ -862,6 +913,10 @@ fn main() {
                     }],
                     media: Vec::new(),
                 },
+                edit_root_id: tr_seq,
+                is_self_thread: false,
+                is_backfill: false,
+                stage: 1,
                 reference: None,
             };
             {
@@ -926,6 +981,7 @@ fn main() {
                 burst_id += 1;
                 batch.push(AlertCandidate {
                     post_id: burst_id,
+                    edit_root_id: burst_id,
                     author_handle: SmolStr::new_static("trader_1"),
                     is_vip: i == 3,
                     has_keyword_hit: i == 5,
@@ -938,6 +994,124 @@ fn main() {
                 &tr_i18n,
             );
             black_box(out.triggered_count);
+        });
+    }
+
+    {
+        let (target_root, target_ts, target_uid) = {
+            let w = widget_ref(&harness, &pane_id);
+            let row0_id = w.engine().visible_rows[0].tweet_id;
+            let row0 = &w.engine().posts_by_id[&row0_id];
+            (
+                row0.edit_root_id,
+                ts(row0.raw.timestamp),
+                row0.outer_user_id,
+            )
+        };
+        let mut edit_seq = 200_000_u64;
+        suite.measure_probe_us("x_feed_edit_in_place_frame_us", 1_500.0, || {
+            let mut samples = Vec::with_capacity(live_iters);
+            for round in 0..(2 + live_iters) {
+                edit_seq += 1;
+                let post = XPost {
+                    content: XPostContent {
+                        post_id: edit_seq,
+                        timestamp_ms: target_ts,
+                        x_user_id: target_uid,
+                        text_segments: vec![XTextSegment {
+                            text: format_smolstr!("Edited live pulse #{edit_seq}"),
+                            url: None,
+                        }],
+                        media: Vec::new(),
+                    },
+                    edit_root_id: target_root,
+                    is_self_thread: false,
+                    is_backfill: false,
+                    stage: 1,
+                    reference: None,
+                };
+                {
+                    let st = hub.state.read();
+                    for prod in &st.x_producers {
+                        let _ = prod.try_push(XFeedEvent::Post {
+                            post: post.clone(),
+                            profiles: Vec::new(),
+                        });
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+                reset_x_feed_render_counters();
+                let t0 = Instant::now();
+                let out = harness.pump_frame(16.6);
+                let us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+                assert!(out.did_paint);
+                assert_eq!(x_feed_render_counters().slot_pool_rebuilds, 0);
+                if round >= 2 {
+                    samples.push(us);
+                }
+                harness.pump_until_idle(180);
+            }
+            samples.sort_by(f64::total_cmp);
+            samples[samples.len() / 2]
+        });
+    }
+
+    {
+        let mut bf_seq = 300_000_u64;
+        suite.measure_probe_us("x_feed_backfill_20_silent_frame_us", 2_000.0, || {
+            let mut samples = Vec::with_capacity(live_iters);
+            for round in 0..(2 + live_iters) {
+                let flash_before = widget_ref(&harness, &pane_id).flash().triggers_total();
+                let base_ts = clock.advance_ms(1_000).as_i64() - 500;
+                for i in 0..20_u64 {
+                    bf_seq += 1;
+                    let post = XPost {
+                        content: XPostContent {
+                            post_id: bf_seq,
+                            timestamp_ms: ts(base_ts + i as i64),
+                            x_user_id: 1,
+                            text_segments: vec![XTextSegment {
+                                text: format_smolstr!("VIP CPI backfill #{bf_seq}"),
+                                url: None,
+                            }],
+                            media: Vec::new(),
+                        },
+                        edit_root_id: bf_seq,
+                        is_self_thread: false,
+                        is_backfill: true,
+                        stage: 1,
+                        reference: None,
+                    };
+                    let st = hub.state.read();
+                    for prod in &st.x_producers {
+                        let _ = prod.try_push(XFeedEvent::Post {
+                            post: post.clone(),
+                            profiles: Vec::new(),
+                        });
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+                let t0 = Instant::now();
+                let out = harness.pump_frame(16.6);
+                let us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+                assert!(out.did_paint);
+                assert!(
+                    widget_ref(&harness, &pane_id)
+                        .engine()
+                        .pending_unread
+                        .is_empty()
+                );
+                assert_eq!(
+                    widget_ref(&harness, &pane_id).flash().triggers_total(),
+                    flash_before
+                );
+                if round >= 2 {
+                    samples.push(us);
+                }
+                harness.pump_until_idle(180);
+            }
+            samples.sort_by(f64::total_cmp);
+            samples[samples.len() / 2]
         });
     }
 

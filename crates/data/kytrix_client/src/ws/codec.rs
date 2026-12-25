@@ -14,7 +14,7 @@ use kytrix_model::{
         NewsKind, UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain, WalletSelection,
         WalletTransfer, WalletTxKind, XFeedEvent, XMedia, XPost, XPostContent, XPostReference,
         XPostsBatch, XRepostedPost, XSelection, XSelectionStatus, XTextSegment, XUserProfile,
-        compare_wallet_selections,
+        compare_wallet_selections, parse_x_handle_or_url,
     },
     error::{KytrixError, MutationUnknown},
     session::{
@@ -35,8 +35,8 @@ use crate::{
             MAX_CALENDAR_REF_LEN, MAX_CALENDAR_SOURCE_LEN, MAX_CALENDAR_UNIT_LEN, MAX_EVENT_ID_LEN,
             MAX_INDEX_CURRENCY_LEN, MAX_INDEX_INTRADAY_POINTS, MAX_INDEX_MARKET_ID_LEN,
             MAX_INDEX_PRICE_DECIMALS, MAX_NONCE_LEN, MAX_TOKEN_SYMBOL_LEN, MAX_TOPIC_CODE_LEN,
-            MAX_TX_HASH_LEN, MAX_WALLET_TOKEN_DECIMALS, MAX_X_POSTS_LIMIT, MAX_X_SEARCH_QUERY_LEN,
-            WireError, calendar_days_between, is_valid_calendar_date,
+            MAX_TX_HASH_LEN, MAX_WALLET_TOKEN_DECIMALS, MAX_X_POSTS_LIMIT, WireError,
+            calendar_days_between, is_valid_calendar_date,
         },
     },
     ws::protocol::{RpcFailure, SubscriptionTopic},
@@ -1058,10 +1058,11 @@ pub fn decode_x_selections(
         decoded.push(XSelection {
             x_user_id: sel.x_user_id,
             status: match sel.status {
-                wire::XSelectionStatus::Pending => XSelectionStatus::Pending,
                 wire::XSelectionStatus::Active => XSelectionStatus::Active,
-                wire::XSelectionStatus::Paused => XSelectionStatus::Paused,
+                wire::XSelectionStatus::PausedByQuota => XSelectionStatus::PausedByQuota,
             },
+            swaps_used_30d: sel.swaps_used_30d,
+            swaps_limit_30d: sel.swaps_limit_30d,
             created_at_ms: decode_timestamp(sel.created_at_ms)?,
             updated_at_ms: decode_timestamp(sel.updated_at_ms)?,
             profile,
@@ -1155,6 +1156,10 @@ fn decode_x_post_content(content: wire::XPostContent) -> Result<XPostContent, Ky
 
 pub fn decode_x_post(post: wire::XPost) -> Result<XPost, KytrixError> {
     let content = decode_x_post_content(post.content)?;
+    let edit_root_id = validate_x_user_id_num(post.edit_root_id)?;
+    if post.stage == 0 {
+        return Err(protocol_err("invalid x post stage"));
+    }
     let reference = match post.reference {
         Some(wire::XPostReference::Repost(reposted)) => {
             let inner = decode_x_post_content(reposted.content)?;
@@ -1172,7 +1177,14 @@ pub fn decode_x_post(post: wire::XPost) -> Result<XPost, KytrixError> {
         }
         None => None,
     };
-    Ok(XPost { content, reference })
+    Ok(XPost {
+        content,
+        edit_root_id,
+        is_self_thread: post.is_self_thread,
+        is_backfill: post.is_backfill,
+        stage: post.stage,
+        reference,
+    })
 }
 
 pub fn decode_x_posts_batch(batch: wire::XPostsBatch) -> Result<XPostsBatch, KytrixError> {
@@ -1204,15 +1216,8 @@ pub fn validate_index_code(raw: &str) -> Result<SmolStr, KytrixError> {
     Ok(SmolStr::new(raw))
 }
 
-pub fn validate_x_search_query(raw: &str) -> Result<SmolStr, KytrixError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_X_SEARCH_QUERY_LEN
-        || trimmed.chars().any(char::is_control)
-    {
-        return Err(invalid_arg("invalid x search query"));
-    }
-    Ok(SmolStr::new(trimmed))
+pub fn validate_x_handle_or_url(raw: &str) -> Result<SmolStr, KytrixError> {
+    parse_x_handle_or_url(raw)
 }
 
 pub fn validate_x_user_id_num(x_user_id: u64) -> Result<u64, KytrixError> {

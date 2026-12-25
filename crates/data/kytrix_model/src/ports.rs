@@ -86,10 +86,10 @@ pub trait KytrixDataSource: Send + Sync {
         chain: WalletChain,
     ) -> BoxFuture<'_, Result<DataStream<WalletTransfer>, KytrixError>>;
 
-    fn search_x_users(
+    fn resolve_x_handle(
         &self,
-        query: SmolStr,
-    ) -> BoxFuture<'_, Result<Vec<XUserProfile>, KytrixError>>;
+        handle_or_url: SmolStr,
+    ) -> BoxFuture<'_, Result<XUserProfile, KytrixError>>;
     fn x_selections(&self) -> BoxFuture<'_, Result<Vec<XSelection>, KytrixError>>;
     fn add_x_selection(&self, x_user_id: u64) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>>;
     fn remove_x_selection(&self, x_user_id: u64)

@@ -1026,6 +1026,84 @@ fn kytrix_protocol_alignment_rejects_legacy_crates_symbols_endpoints_and_polling
 }
 
 #[test]
+fn kytrix_protocol_alignment_rejects_legacy_v1_x_search_symbols_and_skips_tests() {
+    let dir = minimal_clean_workspace();
+    write_file(
+        dir.path(),
+        "crates/data/kytrix_model/Cargo.toml",
+        "[package]\nname = \"kytrix_model\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/data/kytrix_model/src/lib.rs",
+        concat!(
+            "#[cfg(test)]\n",
+            "mod kytrix_model_tests;\n",
+            "#[cfg(test)]\n",
+            "fn test_only_legacy_x_search() {\n",
+            "    let _ = (\n",
+            "        SearchXUsers,\n",
+            "        search_x_users,\n",
+            "        XUsers,\n",
+            "        MAX_X_SEARCH_QUERY_LEN,\n",
+            "        MAX_X_SEARCH_PROFILES,\n",
+            "        validate_x_search_query,\n",
+            "        InvalidSearchQuery,\n",
+            "        valid_search_query,\n",
+            "    );\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/data/kytrix_model/src/kytrix_model_tests.rs",
+        concat!(
+            "pub fn legacy_x_search_in_tests() {\n",
+            "    let _ = (SearchXUsers, search_x_users, XUsers, MAX_X_SEARCH_QUERY_LEN);\n",
+            "    let _ = (MAX_X_SEARCH_PROFILES, validate_x_search_query, InvalidSearchQuery, valid_search_query);\n",
+            "}\n",
+        ),
+    );
+    audit::run(dir.path())
+        .expect("legacy v1 X search symbols inside cfg(test) and *_tests.rs pass");
+
+    write_file(
+        dir.path(),
+        "crates/data/kytrix_client/Cargo.toml",
+        "[package]\nname = \"kytrix_client\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/data/kytrix_client/src/wire.rs",
+        concat!(
+            "pub const A: usize = MAX_X_SEARCH_QUERY_LEN;\n",
+            "pub const B: usize = MAX_X_SEARCH_PROFILES;\n",
+            "pub enum Req { SearchXUsers }\n",
+            "pub enum Resp { XUsers }\n",
+            "pub fn validate_x_search_query() {}\n",
+            "pub fn search_x_users() {}\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/widgets/x_feed/Cargo.toml",
+        "[package]\nname = \"widget_x_feed\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/widgets/x_feed/src/dialog.rs",
+        concat!(
+            "pub enum DialogErr { InvalidSearchQuery }\n",
+            "pub fn valid_search_query() -> bool { false }\n",
+        ),
+    );
+
+    let err = audit::run(dir.path())
+        .expect_err("all 8 legacy v1 X search symbols in non-test production source must fail");
+    assert!(matches!(err, AuditError::Violations { violations: 8 }));
+}
+
+#[test]
 fn audio_pipeline_invariants_allows_valid_catalog_and_test_only_legacy_symbols() {
     let dir = minimal_clean_workspace();
     write_file(

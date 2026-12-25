@@ -280,6 +280,14 @@ impl TranslationCache {
         request_lang == self.current_target_lang.as_str()
     }
 
+    pub fn invalidate_post(&mut self, tweet_id: u64) -> bool {
+        let cur_hit = self
+            .entries
+            .contains_key(&(tweet_id, self.current_target_lang.clone()));
+        self.entries.retain(|(id, _), _| *id != tweet_id);
+        cur_hit
+    }
+
     pub fn toggle_collapsed(&mut self, tweet_id: u64) -> bool {
         let key = (tweet_id, self.current_target_lang.clone());
         let is_ready = self

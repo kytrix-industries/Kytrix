@@ -17,7 +17,7 @@ use crate::{
     ws::codec::{
         decode_economic_calendar_detail, decode_economic_calendar_range, decode_error_code,
         decode_topic, decode_topic_error, decode_wallet_selections, decode_x_posts_batch,
-        decode_x_selections, decode_x_user_profiles, encode_calendar_date, encode_topic,
+        decode_x_selections, decode_x_user_profile, encode_calendar_date, encode_topic,
         encode_wallet_chain, protocol_err,
     },
 };
@@ -158,10 +158,7 @@ pub(crate) enum ExternalRpc {
         SmolStr,
         oneshot::Sender<MutationOutcome<Vec<WalletSelection>>>,
     ),
-    SearchXUsers(
-        SmolStr,
-        oneshot::Sender<Result<Vec<XUserProfile>, KytrixError>>,
-    ),
+    ResolveXHandle(SmolStr, oneshot::Sender<Result<XUserProfile, KytrixError>>),
     GetXSelections(oneshot::Sender<Result<Vec<XSelection>, KytrixError>>),
     AddXSelection(u64, oneshot::Sender<MutationOutcome<Vec<XSelection>>>),
     RemoveXSelection(u64, oneshot::Sender<MutationOutcome<Vec<XSelection>>>),
@@ -210,11 +207,11 @@ impl ExternalRpc {
                 },
                 ExternalWaiter::RemoveWalletSelection(chain, tx),
             ),
-            Self::SearchXUsers(query, tx) => (
-                wire::ClientRequest::SearchXUsers {
-                    query: query.to_string(),
+            Self::ResolveXHandle(handle_or_url, tx) => (
+                wire::ClientRequest::ResolveXHandle {
+                    handle_or_url: handle_or_url.to_string(),
                 },
-                ExternalWaiter::SearchXUsers(tx),
+                ExternalWaiter::ResolveXHandle(tx),
             ),
             Self::GetXSelections(tx) => (
                 wire::ClientRequest::ListXSelections,
@@ -264,7 +261,7 @@ impl ExternalRpc {
             Self::RemoveWalletSelection(chain, _, tx) => {
                 ExternalWaiter::RemoveWalletSelection(chain, tx)
             }
-            Self::SearchXUsers(_, tx) => ExternalWaiter::SearchXUsers(tx),
+            Self::ResolveXHandle(_, tx) => ExternalWaiter::ResolveXHandle(tx),
             Self::GetXSelections(tx) => ExternalWaiter::GetXSelections(tx),
             Self::AddXSelection(_, tx) => ExternalWaiter::AddXSelection(tx),
             Self::RemoveXSelection(_, tx) => ExternalWaiter::RemoveXSelection(tx),
@@ -293,7 +290,7 @@ pub(crate) enum ExternalWaiter {
         WalletChain,
         oneshot::Sender<MutationOutcome<Vec<WalletSelection>>>,
     ),
-    SearchXUsers(oneshot::Sender<Result<Vec<XUserProfile>, KytrixError>>),
+    ResolveXHandle(oneshot::Sender<Result<XUserProfile, KytrixError>>),
     GetXSelections(oneshot::Sender<Result<Vec<XSelection>, KytrixError>>),
     AddXSelection(oneshot::Sender<MutationOutcome<Vec<XSelection>>>),
     RemoveXSelection(oneshot::Sender<MutationOutcome<Vec<XSelection>>>),
@@ -314,7 +311,7 @@ impl ExternalWaiter {
             Self::RemoveWalletSelection(_, tx) => {
                 let _ = tx.send(failure.into_mutation_outcome());
             }
-            Self::SearchXUsers(tx) => {
+            Self::ResolveXHandle(tx) => {
                 let _ = tx.send(Err(failure.into_kytrix_error()));
             }
             Self::GetXSelections(tx) => {
@@ -373,8 +370,8 @@ impl ExternalWaiter {
                 };
                 let _ = tx.send(out);
             }
-            (Self::SearchXUsers(tx), wire::ResponsePayload::XUsers(profiles)) => {
-                let _ = tx.send(decode_x_user_profiles(profiles));
+            (Self::ResolveXHandle(tx), wire::ResponsePayload::XResolvedProfile(profile)) => {
+                let _ = tx.send(decode_x_user_profile(profile));
             }
             (Self::GetXSelections(tx), wire::ResponsePayload::XSelections(selections)) => {
                 let _ = tx.send(decode_x_selections(selections));

@@ -759,11 +759,11 @@ impl XFeedView {
         window: &mut Window,
         config: &XFeedConfig,
         search_query: &str,
-        stream_stats: (bool, usize, u32),
+        stream_stats: (bool, usize, usize, u32),
         lang: &LanguageState,
         theme: &Theme,
     ) {
-        let (paused, current_count, quota_limit) = stream_stats;
+        let (paused, active_count, paused_count, quota_limit) = stream_stats;
         let locale = lang.current();
         let width = window.node_screen_rect(self.body_root).size.width.0;
         let active_filters =
@@ -773,7 +773,7 @@ impl XFeedView {
             width,
             search_query,
             active_filters,
-            (paused, current_count, quota_limit),
+            (paused, active_count, paused_count, quota_limit),
             lang,
             theme,
         );

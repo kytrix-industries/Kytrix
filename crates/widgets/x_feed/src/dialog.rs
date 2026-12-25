@@ -8,7 +8,7 @@ use std::{
 use ahash::AHashMap;
 use bytes::Bytes;
 use i18n::{locale::Locale, t};
-use kytrix_model::domains::XUserProfile;
+use kytrix_model::domains::{XSelectionStatus, XUserProfile, parse_x_handle_or_url};
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     animation::PropertyKind,
@@ -40,7 +40,7 @@ use crate::{
     engine::{
         DialogError, DialogNotice, DialogPage, SelectionData, format_followers_following,
         format_followers_following_counts, selection_matches_lower_needle, selection_status_label,
-        selection_username, valid_search_query,
+        selection_username,
     },
     media::{MediaCache, MediaEntry},
     service::EntitlementSnapshot,
@@ -71,9 +71,10 @@ fn dialog_placeholder() -> ImageContent {
 pub enum DialogAction {
     SwitchPage(DialogPage),
     FilterChanged(SmolStr),
-    SearchSubmitted(SmolStr, u64),
+    DraftHandleChanged(SmolStr),
+    ResolveSubmitted(SmolStr, u64),
     Refresh,
-    RequestRemove(u64, SmolStr),
+    RequestRemove(u64, SmolStr, XSelectionStatus),
     ConfirmRemove(u64),
     AddUser(XUserProfile),
     OpenViewPlans,
@@ -89,14 +90,15 @@ enum DialogRowModel {
         username: SmolStr,
         avatar_url: Option<SmolStr>,
         verified: bool,
-        status: kytrix_model::domains::XSelectionStatus,
+        status: XSelectionStatus,
         description: SmolStr,
         stats_counts: Option<(u64, u64)>,
     },
-    SearchResult {
+    ResolvedProfile {
         item: XUserProfile,
         already_monitored: bool,
         quota_full: bool,
+        swaps_exhausted: bool,
     },
 }
 
@@ -251,7 +253,7 @@ impl DialogRowSlotDom {
             .tone(ButtonTone::Primary)
             .leading_icon(IconName::Plus)
             .mount_with(ctx, add_btn_slot, move || {
-                if let Some(Some(DialogRowModel::SearchResult { item, .. })) =
+                if let Some(Some(DialogRowModel::ResolvedProfile { item, .. })) =
                     tgt_add.borrow().get(slot_idx)
                 {
                     act_add
@@ -273,12 +275,15 @@ impl DialogRowSlotDom {
             if let Some(Some(DialogRowModel::Monitored {
                 x_user_id,
                 username,
+                status,
                 ..
             })) = tgt_del.borrow().get(slot_idx)
             {
-                act_del
-                    .borrow_mut()
-                    .push(DialogAction::RequestRemove(*x_user_id, username.clone()));
+                act_del.borrow_mut().push(DialogAction::RequestRemove(
+                    *x_user_id,
+                    username.clone(),
+                    *status,
+                ));
             }
         });
 
@@ -327,11 +332,11 @@ impl DialogRowSlotDom {
         let (models_rev, mutating) = bind_state;
         let locale = lang.current();
         let rad = theme.radius;
-        let (uid, is_search) = match model {
+        let (uid, is_resolve) = match model {
             DialogRowModel::Monitored { x_user_id, .. } => (*x_user_id, false),
-            DialogRowModel::SearchResult { item, .. } => (item.x_user_id, true),
+            DialogRowModel::ResolvedProfile { item, .. } => (item.x_user_id, true),
         };
-        let next_sig = (uid, is_search, models_rev, mutating, locale);
+        let next_sig = (uid, is_resolve, models_rev, mutating, locale);
         if self.bound_sig == Some(next_sig) {
             return;
         }
@@ -366,6 +371,11 @@ impl DialogRowSlotDom {
                     display_name.clone()
                 };
                 let _ = window.set_text(self.name_node, title.clone());
+                let name_color = match status {
+                    XSelectionStatus::Active => theme.palette.text_primary,
+                    XSelectionStatus::PausedByQuota => theme.palette.text_muted,
+                };
+                window.set_text_color(self.name_node, name_color);
                 let _ = window.set_text(self.avatar_initials, initials_of(title.as_str()));
                 let handle_str = if username.is_empty() {
                     t!(
@@ -389,9 +399,8 @@ impl DialogRowSlotDom {
                 let _ = window.set_layout_style(self.status_badge_slot, ls().flex_shrink(0.0));
                 let status_label = selection_status_label(*status, lang);
                 let status_tone = match status {
-                    kytrix_model::domains::XSelectionStatus::Active => BadgeTone::Success,
-                    kytrix_model::domains::XSelectionStatus::Pending => BadgeTone::Warning,
-                    kytrix_model::domains::XSelectionStatus::Paused => BadgeTone::Neutral,
+                    XSelectionStatus::Active => BadgeTone::Success,
+                    XSelectionStatus::PausedByQuota => BadgeTone::Warning,
                 };
                 self.status_badge
                     .set_content(window, status_label, status_tone, theme);
@@ -415,10 +424,11 @@ impl DialogRowSlotDom {
 
                 self.sync_avatar(window, avatar_url.clone(), media_cache, rad.pill);
             }
-            DialogRowModel::SearchResult {
+            DialogRowModel::ResolvedProfile {
                 item,
                 already_monitored,
                 quota_full,
+                swaps_exhausted,
             } => {
                 self.bound_key = Some((item.x_user_id, true));
                 let title = if item.display_name.is_empty() {
@@ -426,6 +436,7 @@ impl DialogRowSlotDom {
                 } else {
                     item.display_name.clone()
                 };
+                window.set_text_color(self.name_node, theme.palette.text_primary);
                 let _ = window.set_text(self.name_node, title.clone());
                 let _ = window.set_text(self.avatar_initials, initials_of(title.as_str()));
                 let _ = window.set_text(self.handle_node, format_smolstr!("@{}", item.username));
@@ -477,7 +488,22 @@ impl DialogRowSlotDom {
 
                 let _ = window.set_layout_style(self.del_btn_slot, ls().display_none());
                 let _ = window.set_layout_style(self.add_btn_slot, ls().flex_shrink(0.0));
-                let add_disabled = mutating || *already_monitored || item.protected || *quota_full;
+                let _ = self
+                    .add_btn
+                    .set_label(window, lang.text("widget.x_feed.add_keyword"));
+                window.set_a11y_label(
+                    self.add_btn.root(),
+                    t!(
+                        lang.translate(),
+                        "widget.x_feed.add_resolved_profile",
+                        username = item.username
+                    ),
+                );
+                let add_disabled = mutating
+                    || *already_monitored
+                    || item.protected
+                    || *quota_full
+                    || *swaps_exhausted;
                 let _ = self.add_btn.set_disabled(window, add_disabled, theme);
 
                 let av_url = (!item.avatar_url.is_empty()).then(|| item.avatar_url.clone());
@@ -564,13 +590,19 @@ pub struct ManageAccountsDialog {
     prev_focus: Option<NodeId>,
     quota_bar: ProgressBarHandle,
     quota_badge: BadgeHandle,
+    swaps_badge: BadgeHandle,
     refresh_btn: ButtonHandle,
+    paused_banner_slot: NodeId,
+    paused_banner: AlertBannerHandle,
+    paused_view_plans_btn: ButtonHandle,
     alert_wrap: NodeId,
     alert_banner: AlertBannerHandle,
     view_plans_slot: NodeId,
     view_plans_btn: ButtonHandle,
     tab_bar: TabBarHandle,
     search_input: SearchInputHandle,
+    resolve_btn_slot: NodeId,
+    resolve_btn: ButtonHandle,
     list_stage: NodeId,
     rows_layer: NodeId,
     slots: Vec<DialogRowSlotDom>,
@@ -580,11 +612,12 @@ pub struct ManageAccountsDialog {
     page: DialogPage,
     cur_page_cell: Rc<Cell<DialogPage>>,
     seq_cell: Rc<Cell<u64>>,
+    add_query_cell: Rc<RefCell<SmolStr>>,
     monitored_filter: SmolStr,
     add_query: SmolStr,
-    search_seq: u64,
-    search_results: Vec<XUserProfile>,
-    searching: bool,
+    resolve_seq: u64,
+    resolved_profile: Option<XUserProfile>,
+    resolving: bool,
     loading_selections: bool,
     mutating: bool,
     error: Option<DialogError>,
@@ -645,10 +678,19 @@ impl ManageAccountsDialog {
             quota_row,
             col_g(sp.xxs.0).flex_grow(1.0).min_width(px(0.0)),
         );
+        let quota_badges_row = mount_box_plain(
+            &mut ctx,
+            quota_left,
+            row_c(sp.xs.0).width_percent(1.0).justify_between(),
+        );
         let quota_badge = Badge::new("0/0")
             .tone(BadgeTone::Neutral)
             .tabular(true)
-            .mount(&mut ctx, quota_left);
+            .mount(&mut ctx, quota_badges_row);
+        let swaps_badge = Badge::new("")
+            .tone(BadgeTone::Neutral)
+            .tabular(true)
+            .mount(&mut ctx, quota_badges_row);
         let quota_bar = ProgressBar::new(0.0)
             .tone(BadgeTone::Accent)
             .mount(&mut ctx, quota_left);
@@ -662,6 +704,23 @@ impl ManageAccountsDialog {
                 act_ref.borrow_mut().push(DialogAction::Refresh);
             });
         Tooltip::plain(ref_tip).attach(&mut ctx, refresh_btn.root());
+
+        let paused_banner_slot = mount_box_plain(
+            &mut ctx,
+            body,
+            col_g(sp.xs.0).width_percent(1.0).display_none(),
+        );
+        let paused_banner =
+            AlertBanner::new("", AlertTone::Warning).mount(&mut ctx, paused_banner_slot);
+        let act_paused_plans = Rc::clone(&actions);
+        let paused_view_plans_btn = Button::new(lang.text("widget.x_feed.view_plans"))
+            .size(ControlSize::Xs)
+            .tone(ButtonTone::Primary)
+            .mount_with(&mut ctx, paused_banner_slot, move || {
+                act_paused_plans
+                    .borrow_mut()
+                    .push(DialogAction::OpenViewPlans);
+            });
 
         let alert_wrap = mount_box_plain(
             &mut ctx,
@@ -699,11 +758,15 @@ impl ManageAccountsDialog {
 
         let cur_page_cell = Rc::new(Cell::new(DialogPage::Monitored));
         let seq_cell = Rc::new(Cell::new(0u64));
+        let add_query_cell: Rc<RefCell<SmolStr>> = Rc::new(RefCell::new(SmolStr::new_static("")));
+
+        let search_row = mount_box_plain(&mut ctx, body, row_c(sp.xs.0).width_percent(1.0));
         let page_edit = Rc::clone(&cur_page_cell);
-        let seq_edit = Rc::clone(&seq_cell);
+        let draft_edit = Rc::clone(&add_query_cell);
         let act_edit = Rc::clone(&actions);
         let page_sub = Rc::clone(&cur_page_cell);
         let seq_sub = Rc::clone(&seq_cell);
+        let draft_sub = Rc::clone(&add_query_cell);
         let act_sub = Rc::clone(&actions);
 
         let search_input = SearchInput::new("")
@@ -712,32 +775,52 @@ impl ManageAccountsDialog {
             .a11y_label(lang.text("widget.x_feed.filter_placeholder"))
             .mount_with(
                 &mut ctx,
-                body,
+                search_row,
                 move |txt| match page_edit.get() {
                     DialogPage::Monitored => {
                         act_edit.borrow_mut().push(DialogAction::FilterChanged(txt));
                     }
                     DialogPage::Add => {
-                        let next_seq = seq_edit.get().wrapping_add(1);
-                        seq_edit.set(next_seq);
+                        *draft_edit.borrow_mut() = txt.clone();
                         act_edit
                             .borrow_mut()
-                            .push(DialogAction::SearchSubmitted(txt, next_seq));
+                            .push(DialogAction::DraftHandleChanged(txt));
                     }
                 },
                 move |txt| {
                     if page_sub.get() == DialogPage::Add {
+                        *draft_sub.borrow_mut() = txt.clone();
                         let next_seq = seq_sub.get().wrapping_add(1);
                         seq_sub.set(next_seq);
                         act_sub
                             .borrow_mut()
-                            .push(DialogAction::SearchSubmitted(txt, next_seq));
+                            .push(DialogAction::ResolveSubmitted(txt, next_seq));
                     }
                 },
             );
         let _ = ctx
             .window
-            .set_layout_style(search_input.root(), ls().width_percent(1.0));
+            .set_layout_style(search_input.root(), ls().flex_grow(1.0).min_width(px(0.0)));
+
+        let resolve_btn_slot =
+            mount_box_plain(&mut ctx, search_row, ls().flex_shrink(0.0).display_none());
+        let page_btn = Rc::clone(&cur_page_cell);
+        let seq_btn = Rc::clone(&seq_cell);
+        let draft_btn = Rc::clone(&add_query_cell);
+        let act_btn = Rc::clone(&actions);
+        let resolve_btn = Button::new(lang.text("widget.x_feed.resolve_action"))
+            .size(ControlSize::Sm)
+            .tone(ButtonTone::Primary)
+            .mount_with(&mut ctx, resolve_btn_slot, move || {
+                if page_btn.get() == DialogPage::Add {
+                    let txt = draft_btn.borrow().clone();
+                    let next_seq = seq_btn.get().wrapping_add(1);
+                    seq_btn.set(next_seq);
+                    act_btn
+                        .borrow_mut()
+                        .push(DialogAction::ResolveSubmitted(txt, next_seq));
+                }
+            });
 
         let list_stage = mount_box_plain(
             &mut ctx,
@@ -819,13 +902,19 @@ impl ManageAccountsDialog {
             prev_focus,
             quota_bar,
             quota_badge,
+            swaps_badge,
             refresh_btn,
+            paused_banner_slot,
+            paused_banner,
+            paused_view_plans_btn,
             alert_wrap,
             alert_banner,
             view_plans_slot,
             view_plans_btn,
             tab_bar,
             search_input,
+            resolve_btn_slot,
+            resolve_btn,
             list_stage,
             rows_layer,
             slots,
@@ -835,11 +924,12 @@ impl ManageAccountsDialog {
             page: DialogPage::Monitored,
             cur_page_cell,
             seq_cell,
+            add_query_cell,
             monitored_filter: SmolStr::new_static(""),
             add_query: SmolStr::new_static(""),
-            search_seq: 0,
-            search_results: Vec::new(),
-            searching: false,
+            resolve_seq: 0,
+            resolved_profile: None,
+            resolving: false,
             loading_selections: false,
             mutating: false,
             error: None,
@@ -874,8 +964,20 @@ impl ManageAccountsDialog {
         self.page
     }
 
-    pub const fn search_seq(&self) -> u64 {
-        self.search_seq
+    pub const fn resolve_seq(&self) -> u64 {
+        self.resolve_seq
+    }
+
+    pub const fn resolve_button_node(&self) -> NodeId {
+        self.resolve_btn.root()
+    }
+
+    pub const fn swaps_badge_node(&self) -> NodeId {
+        self.swaps_badge.root()
+    }
+
+    pub const fn paused_banner_slot_node(&self) -> NodeId {
+        self.paused_banner_slot
     }
 
     pub const fn view_plans_button_node(&self) -> NodeId {
@@ -952,12 +1054,28 @@ impl ManageAccountsDialog {
         }
     }
 
-    pub fn set_page(&mut self, window: &mut Window, page: DialogPage, theme: &Theme) {
+    pub fn set_page(
+        &mut self,
+        window: &mut Window,
+        page: DialogPage,
+        lang: &LanguageState,
+        theme: &Theme,
+    ) {
         if self.page == page {
             return;
         }
         self.page = page;
         self.cur_page_cell.set(page);
+        self.resolve_seq = self.resolve_seq.wrapping_add(1);
+        self.seq_cell.set(self.resolve_seq);
+        self.resolving = false;
+        self.resolved_profile = None;
+        if matches!(
+            self.error,
+            Some(DialogError::InvalidHandleOrUrl | DialogError::HandleNotFound)
+        ) {
+            self.error = None;
+        }
         self.scroll_y.set(0.0);
         self.last_range = usize::MAX..usize::MAX;
         self.chrome_dirty = true;
@@ -968,9 +1086,22 @@ impl ManageAccountsDialog {
             DialogPage::Add => 1,
         };
         let _ = self.tab_bar.set_active(window, tab_idx, theme);
+        let resolve_lay = match page {
+            DialogPage::Monitored => ls().flex_shrink(0.0).display_none(),
+            DialogPage::Add => ls().flex_shrink(0.0),
+        };
+        let _ = window.set_layout_style(self.resolve_btn_slot, resolve_lay);
+        let ph = match page {
+            DialogPage::Monitored => lang.text("widget.x_feed.filter_placeholder"),
+            DialogPage::Add => lang.text("widget.x_feed.resolve_placeholder"),
+        };
+        self.search_input.set_placeholder(window, ph, theme);
         let text = match page {
             DialogPage::Monitored => self.monitored_filter.as_str(),
-            DialogPage::Add => self.add_query.as_str(),
+            DialogPage::Add => {
+                *self.add_query_cell.borrow_mut() = self.add_query.clone();
+                self.add_query.as_str()
+            }
         };
         self.search_input.set_value(window, text, false);
     }
@@ -984,54 +1115,88 @@ impl ManageAccountsDialog {
         }
     }
 
-    pub fn begin_search(&mut self, query: SmolStr, seq: u64) -> Option<SmolStr> {
-        if seq < self.search_seq {
+    pub fn set_draft_handle(&mut self, q: SmolStr) {
+        let changed = self.add_query != q;
+        self.add_query = q.clone();
+        *self.add_query_cell.borrow_mut() = q;
+        if changed {
+            let had_resolve_state = self.resolving || self.resolved_profile.is_some();
+            self.resolve_seq = self.resolve_seq.wrapping_add(1);
+            self.seq_cell.set(self.resolve_seq);
+            self.resolving = false;
+            self.resolved_profile = None;
+            let cleared_err = matches!(
+                self.error,
+                Some(DialogError::InvalidHandleOrUrl | DialogError::HandleNotFound)
+            );
+            if cleared_err {
+                self.error = None;
+            }
+            if had_resolve_state || cleared_err {
+                self.chrome_dirty = true;
+                self.models_dirty = true;
+                self.viewport_dirty = true;
+            } else if self.row_models.is_empty() {
+                self.viewport_dirty = true;
+            }
+        } else if matches!(self.error, Some(DialogError::InvalidHandleOrUrl)) {
+            self.error = None;
+            self.chrome_dirty = true;
+            self.viewport_dirty = true;
+        }
+    }
+
+    pub fn begin_resolve(&mut self, query: SmolStr, seq: u64) -> Option<SmolStr> {
+        if seq < self.resolve_seq {
             return None;
         }
-        self.search_seq = seq;
+        self.resolve_seq = seq;
         self.seq_cell.set(seq);
         self.add_query = query.clone();
+        *self.add_query_cell.borrow_mut() = query.clone();
         self.scroll_y.set(0.0);
         self.chrome_dirty = true;
         self.models_dirty = true;
         self.viewport_dirty = true;
         let trimmed = query.trim();
         if trimmed.is_empty() {
-            self.searching = false;
-            self.search_results.clear();
+            self.resolving = false;
+            self.resolved_profile = None;
             self.error = None;
             return None;
         }
-        if !valid_search_query(trimmed) {
-            self.searching = false;
-            self.search_results.clear();
-            self.error = Some(DialogError::InvalidSearchQuery);
-            return None;
+        match parse_x_handle_or_url(trimmed) {
+            Ok(canonical) => {
+                self.error = None;
+                self.notice = None;
+                self.resolving = true;
+                self.resolved_profile = None;
+                Some(canonical)
+            }
+            Err(_) => {
+                self.resolving = false;
+                self.resolved_profile = None;
+                self.error = Some(DialogError::InvalidHandleOrUrl);
+                None
+            }
         }
-        self.error = None;
-        self.searching = true;
-        Some(trimmed.into())
     }
 
-    pub fn apply_search_result(
-        &mut self,
-        seq: u64,
-        result: Result<Vec<XUserProfile>, DialogError>,
-    ) {
-        if seq < self.search_seq {
+    pub fn apply_resolve_result(&mut self, seq: u64, result: Result<XUserProfile, DialogError>) {
+        if seq < self.resolve_seq || self.page != DialogPage::Add {
             return;
         }
-        self.searching = false;
+        self.resolving = false;
         self.chrome_dirty = true;
         self.models_dirty = true;
         self.viewport_dirty = true;
         match result {
-            Ok(items) => {
-                self.search_results = items;
+            Ok(profile) => {
+                self.resolved_profile = Some(profile);
                 self.error = None;
             }
             Err(err) => {
-                self.search_results.clear();
+                self.resolved_profile = None;
                 self.error = Some(err);
             }
         }
@@ -1074,6 +1239,9 @@ impl ManageAccountsDialog {
         window: &mut Window,
         x_user_id: u64,
         username: &str,
+        status: XSelectionStatus,
+        swaps_used_30d: u32,
+        swaps_limit_30d: u32,
         lang: &LanguageState,
         theme: &Arc<Theme>,
     ) {
@@ -1082,11 +1250,20 @@ impl ManageAccountsDialog {
         } else {
             format_smolstr!("@{username}")
         };
-        let desc = t!(
-            lang.translate(),
-            "widget.x_feed.confirm_delete_desc",
-            account = account_label
-        );
+        let desc = match status {
+            XSelectionStatus::Active => t!(
+                lang.translate(),
+                "widget.x_feed.confirm_delete_desc_active",
+                account = account_label,
+                used = swaps_used_30d.saturating_add(1),
+                limit = swaps_limit_30d
+            ),
+            XSelectionStatus::PausedByQuota => t!(
+                lang.translate(),
+                "widget.x_feed.confirm_delete_desc_paused",
+                account = account_label
+            ),
+        };
         let act_confirm = Rc::clone(&self.actions);
         let mut ctx = UiContext::new(window, Arc::clone(theme));
         let handle = ConfirmDialog::new(lang.text("widget.x_feed.confirm_delete_title"))
@@ -1147,46 +1324,117 @@ impl ManageAccountsDialog {
         }
 
         let (entitlements, session_quota) = entitlement_and_quota;
-        let sel_slice = selections.map(SelectionData::selections).unwrap_or(&[]);
         let (limit, is_entitled) = resolve_quota_and_entitlement(entitlements, session_quota);
-        let cur = sel_slice.len();
-        let quota_full = limit > 0 && cur >= limit as usize;
+        let active_count = selections.map_or(0, SelectionData::active_count);
+        let paused_count = selections.map_or(0, SelectionData::paused_count);
+        let quota_full = limit > 0 && active_count >= limit as usize;
+        let swaps_used = selections.map_or(0, SelectionData::swaps_used_30d);
+        let swaps_limit = selections.map_or_else(
+            || limit.saturating_mul(3),
+            |s| s.effective_swaps_limit(limit),
+        );
+        let swaps_exhausted = selections.is_some_and(|s| s.swaps_exhausted(limit));
 
         if self.chrome_dirty {
             let quota_lbl = t!(
                 lang.translate(),
                 "widget.x_feed.monitored_accounts",
-                current = cur,
+                current = active_count,
                 limit = limit
             );
-            let q_tone = if !is_entitled || quota_full {
+            let q_tone = if !is_entitled || quota_full || paused_count > 0 {
                 BadgeTone::Warning
             } else {
                 BadgeTone::Neutral
             };
             self.quota_badge
                 .set_content(window, quota_lbl, q_tone, theme);
+            let swaps_lbl = t!(
+                lang.translate(),
+                "widget.x_feed.swaps_quota",
+                used = swaps_used,
+                limit = swaps_limit
+            );
+            let swaps_tone = if swaps_limit > 0 && swaps_used >= swaps_limit {
+                BadgeTone::Danger
+            } else if swaps_limit > 0 && swaps_limit.saturating_sub(swaps_used) <= 1 {
+                BadgeTone::Warning
+            } else {
+                BadgeTone::Neutral
+            };
+            self.swaps_badge
+                .set_content(window, swaps_lbl, swaps_tone, theme);
             let frac = if limit == 0 {
                 0.0
             } else {
-                clamp_f32(cur as f32 / limit as f32, 0.0, 1.0)
+                clamp_f32(active_count as f32 / limit as f32, 0.0, 1.0)
             };
             let _ = self.quota_bar.set_value(window, frac);
             let _ = self
                 .refresh_btn
                 .set_loading(window, self.loading_selections, theme);
 
-            self.sync_banner(window, is_entitled, quota_full, lang, theme);
+            if paused_count > 0 {
+                let _ = window.set_layout_style(
+                    self.paused_banner_slot,
+                    col_g(theme.spacing.xs.0).width_percent(1.0),
+                );
+                let msg = t!(
+                    lang.translate(),
+                    "widget.x_feed.paused_accounts_banner",
+                    count = paused_count
+                );
+                self.paused_banner
+                    .set_content(window, AlertTone::Warning, msg, None, theme);
+                let _ = self
+                    .paused_view_plans_btn
+                    .set_label(window, lang.text("widget.x_feed.view_plans"));
+            } else {
+                let _ = window.set_layout_style(self.paused_banner_slot, ls().display_none());
+            }
 
-            let search_locked = !is_entitled;
-            let _ = self.search_input.set_disabled(window, search_locked, theme);
-            let _ = self.search_input.set_loading(window, self.searching, theme);
+            self.sync_banner(
+                window,
+                is_entitled,
+                quota_full,
+                (swaps_exhausted, swaps_used, swaps_limit),
+                lang,
+                theme,
+            );
+
+            let input_locked = !is_entitled;
+            let _ = self.search_input.set_disabled(window, input_locked, theme);
+            let _ = self.search_input.set_loading(window, false, theme);
+            let _ = self.search_input.set_invalid(
+                window,
+                self.page == DialogPage::Add
+                    && matches!(self.error, Some(DialogError::InvalidHandleOrUrl)),
+                theme,
+            );
+            let _ = self
+                .resolve_btn
+                .set_disabled(window, !is_entitled || self.resolving, theme);
+            let _ = self.resolve_btn.set_loading(window, self.resolving, theme);
+            if locale_changed {
+                let ph = match self.page {
+                    DialogPage::Monitored => lang.text("widget.x_feed.filter_placeholder"),
+                    DialogPage::Add => lang.text("widget.x_feed.resolve_placeholder"),
+                };
+                self.search_input.set_placeholder(window, ph, theme);
+                let _ = self
+                    .resolve_btn
+                    .set_label(window, lang.text("widget.x_feed.resolve_action"));
+                let _ = self
+                    .view_plans_btn
+                    .set_label(window, lang.text("widget.x_feed.view_plans"));
+                let _ = self.close_btn.set_label(window, lang.text("common.close"));
+            }
             self.chrome_dirty = false;
         }
 
         let rebuilt_models = self.models_dirty;
         if self.models_dirty {
-            self.rebuild_row_models(selections, hints, quota_full);
+            self.rebuild_row_models(selections, hints, quota_full, swaps_exhausted);
             self.models_rev = self.models_rev.wrapping_add(1).max(1);
             self.models_dirty = false;
             self.viewport_dirty = true;
@@ -1254,10 +1502,10 @@ impl ManageAccountsDialog {
                         }
                     }
                     DialogPage::Add => {
-                        if self.searching {
-                            lang.text("widget.x_feed.searching_users")
-                        } else if !self.add_query.trim().is_empty() {
-                            lang.text("widget.x_feed.no_search_results")
+                        if self.resolving {
+                            lang.text("widget.x_feed.resolving_handle")
+                        } else if self.error.is_none() {
+                            lang.text("widget.x_feed.resolve_hint")
                         } else {
                             SmolStr::new_static("")
                         }
@@ -1304,7 +1552,7 @@ impl ManageAccountsDialog {
         for model in &self.row_models[start..end] {
             let maybe = match model {
                 DialogRowModel::Monitored { avatar_url, .. } => avatar_url.as_deref(),
-                DialogRowModel::SearchResult { item, .. } => {
+                DialogRowModel::ResolvedProfile { item, .. } => {
                     (!item.avatar_url.is_empty()).then_some(item.avatar_url.as_str())
                 }
             };
@@ -1360,9 +1608,11 @@ impl ManageAccountsDialog {
         window: &mut Window,
         is_entitled: bool,
         quota_full: bool,
+        swaps: (bool, u32, u32),
         lang: &LanguageState,
         theme: &Theme,
     ) {
+        let (swaps_exhausted, swaps_used, swaps_limit) = swaps;
         let mut show_cta = false;
         let banner_spec: Option<(AlertTone, SmolStr, Option<SmolStr>)> = if let Some(err) =
             &self.error
@@ -1370,6 +1620,7 @@ impl ManageAccountsDialog {
             show_cta = matches!(
                 err,
                 DialogError::QuotaFull { .. }
+                    | DialogError::SwapsExceeded { .. }
                     | DialogError::Service(kytrix_model::error::KytrixError::EntitlementRequired)
             );
             Some((AlertTone::Danger, err.localized_message(lang), err.detail()))
@@ -1387,6 +1638,18 @@ impl ManageAccountsDialog {
                 lang.text("widget.x_feed.quota_exceeded"),
                 None,
             ))
+        } else if self.page == DialogPage::Add && swaps_exhausted {
+            show_cta = true;
+            Some((
+                AlertTone::Warning,
+                t!(
+                    lang.translate(),
+                    "widget.x_feed.swaps_exceeded",
+                    used = swaps_used,
+                    limit = swaps_limit
+                ),
+                None,
+            ))
         } else if let Some(notice) = &self.notice {
             match notice {
                 DialogNotice::Added => Some((
@@ -1398,6 +1661,7 @@ impl ManageAccountsDialog {
                     show_cta = matches!(
                         err,
                         DialogError::QuotaFull { .. }
+                            | DialogError::SwapsExceeded { .. }
                             | DialogError::Service(
                                 kytrix_model::error::KytrixError::EntitlementRequired
                             )
@@ -1433,6 +1697,7 @@ impl ManageAccountsDialog {
         selections: Option<&SelectionData>,
         hints: &AHashMap<u64, SmolStr>,
         quota_full: bool,
+        swaps_exhausted: bool,
     ) {
         self.row_models.clear();
         let sel_slice = selections.map(SelectionData::selections).unwrap_or(&[]);
@@ -1477,15 +1742,23 @@ impl ManageAccountsDialog {
                         stats_counts,
                     });
                 }
+                self.row_models.sort_by_key(|row| match row {
+                    DialogRowModel::Monitored { status, .. } => match status {
+                        XSelectionStatus::Active => 0u8,
+                        XSelectionStatus::PausedByQuota => 1u8,
+                    },
+                    DialogRowModel::ResolvedProfile { .. } => 2u8,
+                });
             }
             DialogPage::Add => {
-                for item in &self.search_results {
+                if let Some(item) = &self.resolved_profile {
                     let already_monitored =
                         selections.is_some_and(|s| s.contains_user_id(item.x_user_id));
-                    self.row_models.push(DialogRowModel::SearchResult {
+                    self.row_models.push(DialogRowModel::ResolvedProfile {
                         item: item.clone(),
                         already_monitored,
                         quota_full,
+                        swaps_exhausted,
                     });
                 }
             }

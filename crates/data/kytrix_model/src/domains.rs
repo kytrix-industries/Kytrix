@@ -7,7 +7,8 @@ use smol_str::SmolStr;
 pub const MAX_CALENDAR_RANGE_DAYS: i64 = 93;
 pub const MAX_CALENDAR_HISTORY_LIMIT: u16 = 60;
 pub const DEFAULT_CALENDAR_HISTORY_LIMIT: u16 = 36;
-pub const MAX_X_SEARCH_PROFILES: usize = 10;
+pub const MAX_X_HANDLE_OR_URL_LEN: usize = 256;
+pub const MAX_X_USERNAME_LEN: usize = 15;
 pub const MAX_X_SELECTIONS: usize = 5_000;
 pub const MAX_INDEX_INTRADAY_POINTS: usize = 240;
 pub const MAX_INDEX_PRICE_DECIMALS: u8 = 6;
@@ -586,20 +587,125 @@ pub struct XUserProfile {
     pub protected: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum XSelectionStatus {
-    Pending,
     Active,
-    Paused,
+    PausedByQuota,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct XSelection {
     pub x_user_id: u64,
     pub status: XSelectionStatus,
+    pub swaps_used_30d: u32,
+    pub swaps_limit_30d: u32,
     pub created_at_ms: UnixMillis,
     pub updated_at_ms: UnixMillis,
     pub profile: Option<XUserProfile>,
+}
+
+const RESERVED_X_PATHS: [&str; 14] = [
+    "home",
+    "explore",
+    "notifications",
+    "messages",
+    "i",
+    "settings",
+    "search",
+    "compose",
+    "intent",
+    "login",
+    "logout",
+    "signup",
+    "tos",
+    "privacy",
+];
+
+const X_HOST_PREFIXES: [&str; 6] = [
+    "x.com/",
+    "www.x.com/",
+    "mobile.x.com/",
+    "twitter.com/",
+    "www.twitter.com/",
+    "mobile.twitter.com/",
+];
+
+const X_HOSTS: [&str; 6] = [
+    "x.com",
+    "www.x.com",
+    "mobile.x.com",
+    "twitter.com",
+    "www.twitter.com",
+    "mobile.twitter.com",
+];
+
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() < prefix.len() || !s.is_char_boundary(prefix.len()) {
+        return None;
+    }
+    let (head, tail) = s.split_at(prefix.len());
+    head.eq_ignore_ascii_case(prefix).then_some(tail)
+}
+
+pub fn parse_x_handle_or_url(raw: &str) -> Result<SmolStr, crate::error::KytrixError> {
+    if raw.len() > MAX_X_HANDLE_OR_URL_LEN || raw.chars().any(char::is_control) {
+        return Err(crate::error::KytrixError::InvalidXHandleOrUrl);
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(crate::error::KytrixError::InvalidXHandleOrUrl);
+    }
+
+    let segment = if trimmed.contains("://") {
+        let after_scheme = strip_ascii_prefix_ignore_case(trimmed, "https://")
+            .or_else(|| strip_ascii_prefix_ignore_case(trimmed, "http://"))
+            .ok_or(crate::error::KytrixError::InvalidXHandleOrUrl)?;
+        let sep_idx = after_scheme
+            .find(['/', '?', '#'])
+            .ok_or(crate::error::KytrixError::InvalidXHandleOrUrl)?;
+        let (authority, rest) = after_scheme.split_at(sep_idx);
+        if !rest.starts_with('/') || authority.contains('@') {
+            return Err(crate::error::KytrixError::InvalidXHandleOrUrl);
+        }
+        if !X_HOSTS.iter().any(|h| authority.eq_ignore_ascii_case(h)) {
+            return Err(crate::error::KytrixError::InvalidXHandleOrUrl);
+        }
+        let path_only = rest[1..].split(['?', '#']).next().unwrap_or("");
+        path_only
+            .split('/')
+            .find(|s| !s.is_empty())
+            .ok_or(crate::error::KytrixError::InvalidXHandleOrUrl)?
+    } else if let Some(rest) = X_HOST_PREFIXES
+        .iter()
+        .find_map(|prefix| strip_ascii_prefix_ignore_case(trimmed, prefix))
+    {
+        let path_only = rest.split(['?', '#']).next().unwrap_or("");
+        path_only
+            .split('/')
+            .find(|s| !s.is_empty())
+            .ok_or(crate::error::KytrixError::InvalidXHandleOrUrl)?
+    } else {
+        trimmed
+    };
+
+    let handle = segment.trim().trim_start_matches('@');
+    if handle.is_empty() || handle.len() > MAX_X_USERNAME_LEN {
+        return Err(crate::error::KytrixError::InvalidXHandleOrUrl);
+    }
+    let mut buf = [0u8; MAX_X_USERNAME_LEN];
+    for (idx, &byte) in handle.as_bytes().iter().enumerate() {
+        if !(byte.is_ascii_alphanumeric() || byte == b'_') {
+            return Err(crate::error::KytrixError::InvalidXHandleOrUrl);
+        }
+        buf[idx] = byte.to_ascii_lowercase();
+    }
+    let lower_str = std::str::from_utf8(&buf[..handle.len()])
+        .map_err(|_| crate::error::KytrixError::InvalidXHandleOrUrl)?;
+    if RESERVED_X_PATHS.contains(&lower_str) {
+        return Err(crate::error::KytrixError::InvalidXHandleOrUrl);
+    }
+    Ok(SmolStr::new_inline(lower_str))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -653,7 +759,25 @@ pub enum XPostReference {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct XPost {
     pub content: XPostContent,
+    pub edit_root_id: u64,
+    pub is_self_thread: bool,
+    pub is_backfill: bool,
+    pub stage: u8,
     pub reference: Option<XPostReference>,
+}
+
+impl XPost {
+    pub const fn canonical_root_id(&self) -> u64 {
+        if self.edit_root_id != 0 {
+            self.edit_root_id
+        } else {
+            self.content.post_id
+        }
+    }
+
+    pub const fn is_edited(&self) -> bool {
+        self.edit_root_id != 0 && self.content.post_id != self.edit_root_id
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

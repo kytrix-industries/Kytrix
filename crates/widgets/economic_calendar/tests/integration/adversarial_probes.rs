@@ -1116,11 +1116,11 @@ fn probe_docked_inflight_rpc_cancel_on_shrink_and_exact_800px_boundary() {
             self.hub
                 .remove_wallet_selection(WalletChain::Ethereum, SmolStr::default())
         }
-        fn search_x_users(
+        fn resolve_x_handle(
             &self,
             _: SmolStr,
-        ) -> data_core::download::BoxFuture<'_, Result<Vec<XUserProfile>, KytrixError>> {
-            self.hub.search_x_users(SmolStr::default())
+        ) -> data_core::download::BoxFuture<'_, Result<XUserProfile, KytrixError>> {
+            self.hub.resolve_x_handle(SmolStr::default())
         }
         fn x_selections(
             &self,

@@ -471,21 +471,12 @@ impl AuthorHoverCard {
                     theme,
                 );
             }
-            Some(XSelectionStatus::Pending) => {
+            Some(XSelectionStatus::PausedByQuota) => {
                 let _ = window.set_layout_style(self.status_badge_slot, ls().flex_shrink(0.0));
                 self.status_badge.set_content(
                     window,
-                    lang.text("widget.x_feed.pending"),
+                    lang.text("widget.x_feed.paused_by_quota"),
                     BadgeTone::Warning,
-                    theme,
-                );
-            }
-            Some(XSelectionStatus::Paused) => {
-                let _ = window.set_layout_style(self.status_badge_slot, ls().flex_shrink(0.0));
-                self.status_badge.set_content(
-                    window,
-                    lang.text("widget.x_feed.paused"),
-                    BadgeTone::Neutral,
                     theme,
                 );
             }
@@ -817,9 +808,17 @@ pub fn open_filter_popover(
                 let mut options = Vec::with_capacity(sel_slice.len());
                 let mut selected_indices = Vec::new();
                 for (idx, sel) in sel_slice.iter().enumerate() {
-                    let label = match selection_username(sel, hints) {
+                    let base_label = match selection_username(sel, hints) {
                         Some(uname) if !uname.is_empty() => format_smolstr!("@{uname}"),
                         _ => format_smolstr!("ID {}", sel.x_user_id),
+                    };
+                    let label = if sel.status == XSelectionStatus::PausedByQuota {
+                        format_smolstr!(
+                            "{base_label} ({})",
+                            lang.text("widget.x_feed.paused_by_quota")
+                        )
+                    } else {
+                        base_label
                     };
                     options.push(SelectOption::new(
                         format_smolstr!("{}", sel.x_user_id),
@@ -865,7 +864,7 @@ pub fn open_filter_popover(
                         .width(px(316.0))
                         .placeholder(lang.text("widget.x_feed.all_accounts"))
                         .search_placeholder(lang.text("widget.x_feed.filter_placeholder"))
-                        .empty_label(lang.text("widget.x_feed.no_search_results"))
+                        .empty_label(lang.text("widget.x_feed.no_matching_accounts"))
                         .clearable(true)
                         .mount_with(cx, panel, move |indices| {
                             let chosen: Vec<u64> = indices

@@ -59,6 +59,10 @@ fn sample_post(id: u64, user_id: u64) -> XPost {
             }],
             media: Vec::new(),
         },
+        edit_root_id: id,
+        is_self_thread: false,
+        is_backfill: false,
+        stage: 1,
         reference: None,
     }
 }
@@ -186,11 +190,11 @@ impl KytrixDataSource for MockDataSource {
         Box::pin(async { Err(KytrixError::Closed) })
     }
 
-    fn search_x_users(
+    fn resolve_x_handle(
         &self,
-        _query: SmolStr,
-    ) -> BoxFuture<'_, Result<Vec<XUserProfile>, KytrixError>> {
-        Box::pin(async { Ok(Vec::new()) })
+        _handle_or_url: SmolStr,
+    ) -> BoxFuture<'_, Result<XUserProfile, KytrixError>> {
+        Box::pin(async { Err(KytrixError::NotFound) })
     }
 
     fn x_selections(&self) -> BoxFuture<'_, Result<Vec<XSelection>, KytrixError>> {
@@ -318,6 +322,8 @@ fn timeline_fetches_100_on_initial_and_gap_and_handles_add_selection_fetch() {
             st.x_selections = Ok(vec![XSelection {
                 x_user_id: 10,
                 status: XSelectionStatus::Active,
+                swaps_used_30d: 0,
+                swaps_limit_30d: 30,
                 created_at_ms: UnixMillis::ZERO,
                 updated_at_ms: UnixMillis::ZERO,
                 profile: None,
@@ -693,6 +699,81 @@ fn media_worker_refetches_evicted_url_and_stop_media_clears_epoch() {
         assert!(service.request_media(url));
         service.stop_media();
         assert!(service.drain_media_updates().is_empty());
+        service.shutdown();
+    });
+}
+
+#[test]
+fn resolve_handle_and_concurrent_resync_posts_use_disjoint_rpc_slots() {
+    let rt = test_runtime();
+    let handle = rt.handle().clone();
+    rt.block_on(async move {
+        let hub = Arc::new(InMemoryKytrixHub::new());
+        hub.set_entitlements(Some(entitled_session(5)));
+        {
+            let mut st = hub.state.write();
+            st.x_resolved_profiles.insert(
+                SmolStr::new_static("alice"),
+                Ok(XUserProfile {
+                    x_user_id: 42,
+                    username: SmolStr::new_static("alice"),
+                    display_name: SmolStr::new_static("Alice"),
+                    avatar_url: SmolStr::new_static("https://pbs.twimg.com/profile/42.png"),
+                    verified: true,
+                    revision: 1,
+                    description: SmolStr::new_static("Bio"),
+                    followers_count: 100,
+                    following_count: 10,
+                    protected: false,
+                }),
+            );
+            st.x_posts = Ok(XPostsBatch {
+                posts: vec![sample_post(1, 42), sample_post(2, 99)],
+                profiles: Vec::new(),
+            });
+        }
+
+        let mut service = XService::new(hub, None, handle, Dispatcher::new());
+        service.resolve_handle(SmolStr::new_static("https://x.com/Alice"), 7);
+        service.fetch_posts_for_user(42);
+        service.resync_posts();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut got_resolve = false;
+        let mut got_user_posts = false;
+        let mut got_resync = false;
+        while Instant::now() < deadline {
+            for done in service.drain_rpc_results() {
+                match done.result {
+                    XRpcOutput::ResolvedProfile {
+                        resolve_seq,
+                        result,
+                        ..
+                    } => {
+                        assert_eq!(resolve_seq, 7);
+                        assert_eq!(result.expect("profile").x_user_id, 42);
+                        got_resolve = true;
+                    }
+                    XRpcOutput::UserPosts { x_user_id, result } => {
+                        assert_eq!(x_user_id, 42);
+                        assert_eq!(result.expect("user posts").posts.len(), 1);
+                        got_user_posts = true;
+                    }
+                    XRpcOutput::ResyncPosts(result) => {
+                        assert_eq!(result.expect("resync posts").posts.len(), 2);
+                        got_resync = true;
+                    }
+                    _ => {}
+                }
+            }
+            if got_resolve && got_user_posts && got_resync {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(got_resolve);
+        assert!(got_user_posts);
+        assert!(got_resync);
         service.shutdown();
     });
 }

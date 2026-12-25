@@ -16,6 +16,7 @@ fn test_translate() -> Translate {
 fn candidate(id: u64, handle: &str, vip: bool, kw: bool) -> AlertCandidate {
     AlertCandidate {
         post_id: id,
+        edit_root_id: id,
         author_handle: SmolStr::new(handle),
         is_vip: vip,
         has_keyword_hit: kw,
@@ -156,4 +157,44 @@ fn dedup_set_remains_bounded_at_max_dedup() {
     engine.reset_all();
     assert!(!engine.is_initialized());
     assert_eq!(engine.dedup_len(), 0);
+}
+
+#[test]
+fn edit_root_id_dedup_suppresses_edits_and_record_silent_backfills() {
+    let tr = test_translate();
+    let cfg = AlertConfig {
+        sound_enabled: true,
+        toast_enabled: true,
+        scope: AlertScope::AllMatched,
+    };
+    let mut engine = AlertEngine::new();
+    engine.seed_baseline(std::iter::empty());
+
+    let first = engine.evaluate_live(&[candidate(100, "@alice", true, false)], &cfg, 1_000, &tr);
+    assert_eq!(first.triggered_count, 1);
+
+    let edit = AlertCandidate {
+        post_id: 101,
+        edit_root_id: 100,
+        author_handle: SmolStr::new_static("@alice"),
+        is_vip: true,
+        has_keyword_hit: true,
+    };
+    let out_edit = engine.evaluate_live(&[edit], &cfg, 2_000, &tr);
+    assert_eq!(out_edit.triggered_count, 0);
+    assert!(out_edit.toast.is_none());
+    assert!(out_edit.chime.is_none());
+
+    engine.record_silent(300);
+    let backfill_edit = AlertCandidate {
+        post_id: 301,
+        edit_root_id: 300,
+        author_handle: SmolStr::new_static("@bob"),
+        is_vip: true,
+        has_keyword_hit: false,
+    };
+    let out_bf = engine.evaluate_live(&[backfill_edit], &cfg, 3_000, &tr);
+    assert_eq!(out_bf.triggered_count, 0);
+    assert!(out_bf.toast.is_none());
+    assert!(out_bf.chime.is_none());
 }

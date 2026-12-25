@@ -1,6 +1,6 @@
 use std::{cell::RefCell, rc::Rc};
 
-use i18n::locale::Locale;
+use i18n::{locale::Locale, t};
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
@@ -38,7 +38,8 @@ struct ToolbarRenderState {
     narrow_search_expanded: bool,
     active_filter_count: usize,
     paused: bool,
-    current_count: usize,
+    active_count: usize,
+    paused_count: usize,
     quota_limit: u32,
     locale: Locale,
 }
@@ -257,7 +258,8 @@ impl XFeedToolbar {
                 narrow_search_expanded: false,
                 active_filter_count: 0,
                 paused: false,
-                current_count: 0,
+                active_count: 0,
+                paused_count: 0,
                 quota_limit: 0,
                 locale,
             },
@@ -374,11 +376,11 @@ impl XFeedToolbar {
         width: f32,
         search_query: &str,
         active_filter_count: usize,
-        stream_stats: (bool, usize, u32),
+        stream_stats: (bool, usize, usize, u32),
         lang: &LanguageState,
         theme: &Theme,
     ) {
-        let (paused, current_count, quota_limit) = stream_stats;
+        let (paused, active_count, paused_count, quota_limit) = stream_stats;
         let locale = lang.current();
         let wide = width <= 0.0 || width >= WIDE_TOOLBAR_BREAKPOINT_PX;
         self.sync_search_text(window, search_query);
@@ -388,7 +390,8 @@ impl XFeedToolbar {
             narrow_search_expanded: self.narrow_search_expanded,
             active_filter_count,
             paused,
-            current_count,
+            active_count,
+            paused_count,
             quota_limit,
             locale,
         };
@@ -449,20 +452,32 @@ impl XFeedToolbar {
             window.set_a11y_label(self.pause_btn.root(), tip);
         }
 
-        if next.current_count != self.last_state.current_count
+        if next.active_count != self.last_state.active_count
+            || next.paused_count != self.last_state.paused_count
             || next.quota_limit != self.last_state.quota_limit
+            || next.locale != self.last_state.locale
         {
-            let tone = if quota_limit > 0 && current_count >= quota_limit as usize {
-                BadgeTone::Warning
-            } else {
-                BadgeTone::Neutral
-            };
+            let tone =
+                if paused_count > 0 || (quota_limit > 0 && active_count >= quota_limit as usize) {
+                    BadgeTone::Warning
+                } else {
+                    BadgeTone::Neutral
+                };
             self.quota_badge.set_content(
                 window,
-                format_smolstr!("{current_count}/{quota_limit}"),
+                format_smolstr!("{active_count}/{quota_limit}"),
                 tone,
                 theme,
             );
+            let tip = (paused_count > 0).then(|| {
+                t!(
+                    lang.translate(),
+                    "widget.x_feed.monitored_active_paused",
+                    active = active_count,
+                    paused = paused_count
+                )
+            });
+            window.set_tooltip(self.quota_badge.root(), tip);
         }
 
         self.last_state = next;

@@ -26,17 +26,16 @@ use crate::wire::{
         MAX_NONCE_LEN, MAX_SERVER_WS_FRAME_BYTES, MAX_SUBSCRIPTION_TOPICS, MAX_TOKEN_SYMBOL_LEN,
         MAX_TOPIC_CODE_LEN, MAX_TX_HASH_LEN, MAX_URL_LEN, MAX_USER_ID_LEN, MAX_WALLET_ADDRESS_LEN,
         MAX_WALLET_SELECTIONS, MAX_WALLET_TOKEN_DECIMALS, MAX_X_DESCRIPTION_LEN,
-        MAX_X_MEDIA_DIMENSION, MAX_X_MEDIA_ITEMS, MAX_X_MEDIA_PIXELS, MAX_X_POSTS,
-        MAX_X_POSTS_LIMIT, MAX_X_PROFILES, MAX_X_SEARCH_QUERY_LEN, MAX_X_SELECTIONS,
-        MAX_X_TEXT_SEGMENTS, MAX_X_USERNAME_LEN, MarketIndexAssetClass, MarketIndexCategory,
-        MarketIndexDefinition, MarketIndexIntradayPoint, MarketIndexIntradaySeries,
-        MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, OAuthProvider,
-        PlanCode, PlanFeatures, PushEvent, RejectedTopic, ResponsePayload, ServerFrame,
-        SessionState, Topic, UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain,
-        WalletSelection, WalletTransfer, WalletTxKind, WireError, XFeedEvent, XMedia, XPost,
-        XPostContent, XPostReference, XPostsBatch, XRepostedPost, XSelection, XSelectionStatus,
-        XTextSegment, XUserProfile, is_valid_calendar_date, validate_fear_and_greed_snapshot,
-        validate_server_frame_bounds,
+        MAX_X_HANDLE_OR_URL_LEN, MAX_X_MEDIA_DIMENSION, MAX_X_MEDIA_ITEMS, MAX_X_MEDIA_PIXELS,
+        MAX_X_POSTS, MAX_X_POSTS_LIMIT, MAX_X_PROFILES, MAX_X_SELECTIONS, MAX_X_TEXT_SEGMENTS,
+        MAX_X_USERNAME_LEN, MarketIndexAssetClass, MarketIndexCategory, MarketIndexDefinition,
+        MarketIndexIntradayPoint, MarketIndexIntradaySeries, MarketIndexQuote,
+        MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, OAuthProvider, PlanCode, PlanFeatures,
+        PushEvent, RejectedTopic, ResponsePayload, ServerFrame, SessionState, Topic,
+        UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain, WalletSelection, WalletTransfer,
+        WalletTxKind, WireError, XFeedEvent, XMedia, XPost, XPostContent, XPostReference,
+        XPostsBatch, XRepostedPost, XSelection, XSelectionStatus, XTextSegment, XUserProfile,
+        is_valid_calendar_date, validate_fear_and_greed_snapshot, validate_server_frame_bounds,
     },
 };
 
@@ -349,22 +348,22 @@ fn client_and_server_codec_validation_dedup_and_size_checks() {
     assert_eq!(
         ClientFrame {
             id: 1,
-            request: ClientRequest::SearchXUsers {
-                query: "   ".to_owned(),
+            request: ClientRequest::ResolveXHandle {
+                handle_or_url: "   ".to_owned(),
             },
         }
         .validate_bounds(),
-        Err(WireError::InvalidField("query"))
+        Err(WireError::InvalidField("handle_or_url"))
     );
     assert_eq!(
         ClientFrame {
             id: 1,
-            request: ClientRequest::SearchXUsers {
-                query: "q".repeat(MAX_X_SEARCH_QUERY_LEN + 1),
+            request: ClientRequest::ResolveXHandle {
+                handle_or_url: "q".repeat(MAX_X_HANDLE_OR_URL_LEN + 1),
             },
         }
         .validate_bounds(),
-        Err(WireError::LimitExceeded("query"))
+        Err(WireError::LimitExceeded("handle_or_url"))
     );
 
     assert_eq!(
@@ -725,15 +724,12 @@ fn server_frame_bounds_validate_session_response_and_challenge() {
         Err(WireError::LimitExceeded("rejected"))
     );
 
-    assert_eq!(
+    assert!(
         validate_server_frame_bounds(&ServerFrame::Response {
             id: 4,
-            result: Ok(ResponsePayload::XUsers(vec![
-                valid_profile();
-                MAX_X_PROFILES + 1
-            ])),
-        }),
-        Err(WireError::LimitExceeded("profiles"))
+            result: Ok(ResponsePayload::XResolvedProfile(valid_profile())),
+        })
+        .is_ok()
     );
     assert_eq!(
         validate_server_frame_bounds(&ServerFrame::Response {
@@ -742,6 +738,10 @@ fn server_frame_bounds_validate_session_response_and_challenge() {
                 posts: vec![
                     XPost {
                         content: valid_post_content(),
+                        edit_root_id: 9001,
+                        is_self_thread: false,
+                        is_backfill: false,
+                        stage: 1,
                         reference: None,
                     };
                     MAX_X_POSTS + 1
@@ -767,6 +767,8 @@ fn server_frame_bounds_validate_session_response_and_challenge() {
             result: Ok(ResponsePayload::XSelections(vec![XSelection {
                 x_user_id: 42,
                 status: XSelectionStatus::Active,
+                swaps_used_30d: 1,
+                swaps_limit_30d: 9,
                 created_at_ms: 1,
                 updated_at_ms: 2,
                 profile: Some(valid_profile()),
@@ -780,7 +782,9 @@ fn server_frame_bounds_validate_session_response_and_challenge() {
             result: Ok(ResponsePayload::XSelections(vec![
                 XSelection {
                     x_user_id: 42,
-                    status: XSelectionStatus::Pending,
+                    status: XSelectionStatus::PausedByQuota,
+                    swaps_used_30d: 3,
+                    swaps_limit_30d: 3,
                     created_at_ms: 1,
                     updated_at_ms: 2,
                     profile: None,
@@ -1927,6 +1931,10 @@ fn push_event_bounds_cover_all_eight_domains() {
         validate_server_frame_bounds(&ServerFrame::Push(PushEvent::XFeed(XFeedEvent::Post {
             post: XPost {
                 content: bad_content,
+                edit_root_id: 9001,
+                is_self_thread: false,
+                is_backfill: false,
+                stage: 1,
                 reference: None,
             },
             profiles: vec![],
@@ -1948,6 +1956,10 @@ fn push_event_bounds_cover_all_eight_domains() {
         validate_server_frame_bounds(&ServerFrame::Push(PushEvent::XFeed(XFeedEvent::Post {
             post: XPost {
                 content: bad_content,
+                edit_root_id: 9001,
+                is_self_thread: false,
+                is_backfill: false,
+                stage: 1,
                 reference: None,
             },
             profiles: vec![],
@@ -1967,6 +1979,10 @@ fn push_event_bounds_cover_all_eight_domains() {
         validate_server_frame_bounds(&ServerFrame::Push(PushEvent::XFeed(XFeedEvent::Post {
             post: XPost {
                 content: bad_content,
+                edit_root_id: 9001,
+                is_self_thread: false,
+                is_backfill: false,
+                stage: 1,
                 reference: None,
             },
             profiles: vec![],
@@ -1987,6 +2003,10 @@ fn push_event_bounds_cover_all_eight_domains() {
         validate_server_frame_bounds(&ServerFrame::Push(PushEvent::XFeed(XFeedEvent::Post {
             post: XPost {
                 content: bad_content,
+                edit_root_id: 9001,
+                is_self_thread: false,
+                is_backfill: false,
+                stage: 1,
                 reference: None,
             },
             profiles: vec![],
@@ -1994,11 +2014,44 @@ fn push_event_bounds_cover_all_eight_domains() {
         Err(WireError::LimitExceeded("media"))
     );
 
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::XFeed(XFeedEvent::Post {
+            post: XPost {
+                content: valid_post_content(),
+                edit_root_id: 0,
+                is_self_thread: false,
+                is_backfill: false,
+                stage: 1,
+                reference: None,
+            },
+            profiles: vec![],
+        }))),
+        Err(WireError::InvalidField("edit_root_id"))
+    );
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::XFeed(XFeedEvent::Post {
+            post: XPost {
+                content: valid_post_content(),
+                edit_root_id: 9001,
+                is_self_thread: false,
+                is_backfill: false,
+                stage: 0,
+                reference: None,
+            },
+            profiles: vec![],
+        }))),
+        Err(WireError::InvalidField("stage"))
+    );
+
     let mut bad_quote = valid_post_content();
     bad_quote.post_id = 0;
     let repost_invalid_quote = ServerFrame::Push(PushEvent::XFeed(XFeedEvent::Post {
         post: XPost {
             content: valid_post_content(),
+            edit_root_id: 9001,
+            is_self_thread: false,
+            is_backfill: false,
+            stage: 1,
             reference: Some(XPostReference::Repost(XRepostedPost {
                 content: valid_post_content(),
                 quote: Some(bad_quote.clone()),
@@ -2013,6 +2066,10 @@ fn push_event_bounds_cover_all_eight_domains() {
     let direct_invalid_quote = ServerFrame::Push(PushEvent::XFeed(XFeedEvent::Post {
         post: XPost {
             content: valid_post_content(),
+            edit_root_id: 9001,
+            is_self_thread: false,
+            is_backfill: false,
+            stage: 1,
             reference: Some(XPostReference::Quote(bad_quote)),
         },
         profiles: vec![],
@@ -2072,7 +2129,7 @@ fn push_event_bounds_cover_all_eight_domains() {
     assert_eq!(
         validate_server_frame_bounds(&ServerFrame::Response {
             id: 11,
-            result: Ok(ResponsePayload::XUsers(vec![bad_p.clone()])),
+            result: Ok(ResponsePayload::XResolvedProfile(bad_p.clone())),
         }),
         Err(WireError::InvalidField("x_user_id"))
     );
@@ -2084,6 +2141,10 @@ fn push_event_bounds_cover_all_eight_domains() {
             result: Ok(ResponsePayload::XPosts(XPostsBatch {
                 posts: vec![XPost {
                     content: bad_post_c,
+                    edit_root_id: 9001,
+                    is_self_thread: false,
+                    is_backfill: false,
+                    stage: 1,
                     reference: None,
                 }],
                 profiles: vec![],
@@ -2106,7 +2167,9 @@ fn push_event_bounds_cover_all_eight_domains() {
             id: 13,
             result: Ok(ResponsePayload::XSelections(vec![XSelection {
                 x_user_id: 0,
-                status: XSelectionStatus::Pending,
+                status: XSelectionStatus::PausedByQuota,
+                swaps_used_30d: 3,
+                swaps_limit_30d: 3,
                 created_at_ms: 1,
                 updated_at_ms: 1,
                 profile: None,
@@ -2120,6 +2183,8 @@ fn push_event_bounds_cover_all_eight_domains() {
             result: Ok(ResponsePayload::XSelections(vec![XSelection {
                 x_user_id: 42,
                 status: XSelectionStatus::Active,
+                swaps_used_30d: 0,
+                swaps_limit_30d: 3,
                 created_at_ms: 1,
                 updated_at_ms: 1,
                 profile: Some(bad_p.clone()),
@@ -2621,6 +2686,10 @@ fn push_event_bounds_cover_all_eight_domains() {
         validate_server_frame_bounds(&ServerFrame::Push(PushEvent::XFeed(XFeedEvent::Post {
             post: XPost {
                 content: bad_seg_url,
+                edit_root_id: 9001,
+                is_self_thread: false,
+                is_backfill: false,
+                stage: 1,
                 reference: None,
             },
             profiles: vec![],
@@ -2637,6 +2706,10 @@ fn push_event_bounds_cover_all_eight_domains() {
         validate_server_frame_bounds(&ServerFrame::Push(PushEvent::XFeed(XFeedEvent::Post {
             post: XPost {
                 content: bad_img_url,
+                edit_root_id: 9001,
+                is_self_thread: false,
+                is_backfill: false,
+                stage: 1,
                 reference: None,
             },
             profiles: vec![],
@@ -2654,6 +2727,10 @@ fn push_event_bounds_cover_all_eight_domains() {
         validate_server_frame_bounds(&ServerFrame::Push(PushEvent::XFeed(XFeedEvent::Post {
             post: XPost {
                 content: bad_vid_url,
+                edit_root_id: 9001,
+                is_self_thread: false,
+                is_backfill: false,
+                stage: 1,
                 reference: None,
             },
             profiles: vec![],
@@ -2671,6 +2748,10 @@ fn push_event_bounds_cover_all_eight_domains() {
         validate_server_frame_bounds(&ServerFrame::Push(PushEvent::XFeed(XFeedEvent::Post {
             post: XPost {
                 content: bad_vid_thumb,
+                edit_root_id: 9001,
+                is_self_thread: false,
+                is_backfill: false,
+                stage: 1,
                 reference: None,
             },
             profiles: vec![],
@@ -2688,6 +2769,10 @@ fn push_event_bounds_cover_all_eight_domains() {
         validate_server_frame_bounds(&ServerFrame::Push(PushEvent::XFeed(XFeedEvent::Post {
             post: XPost {
                 content: bad_gif_anim,
+                edit_root_id: 9001,
+                is_self_thread: false,
+                is_backfill: false,
+                stage: 1,
                 reference: None,
             },
             profiles: vec![],
@@ -2705,6 +2790,10 @@ fn push_event_bounds_cover_all_eight_domains() {
         validate_server_frame_bounds(&ServerFrame::Push(PushEvent::XFeed(XFeedEvent::Post {
             post: XPost {
                 content: bad_gif_img,
+                edit_root_id: 9001,
+                is_self_thread: false,
+                is_backfill: false,
+                stage: 1,
                 reference: None,
             },
             profiles: vec![],
@@ -2715,6 +2804,10 @@ fn push_event_bounds_cover_all_eight_domains() {
         validate_server_frame_bounds(&ServerFrame::Push(PushEvent::XFeed(XFeedEvent::Post {
             post: XPost {
                 content: valid_post_content(),
+                edit_root_id: 9001,
+                is_self_thread: false,
+                is_backfill: false,
+                stage: 1,
                 reference: None,
             },
             profiles: vec![valid_profile(); MAX_X_PROFILES + 1],
@@ -2725,6 +2818,10 @@ fn push_event_bounds_cover_all_eight_domains() {
         validate_server_frame_bounds(&ServerFrame::Push(PushEvent::XFeed(XFeedEvent::Post {
             post: XPost {
                 content: valid_post_content(),
+                edit_root_id: 9001,
+                is_self_thread: false,
+                is_backfill: false,
+                stage: 1,
                 reference: None,
             },
             profiles: vec![bad_p],
@@ -2949,6 +3046,8 @@ fn push_event_bounds_cover_all_eight_domains() {
     assert_truncated_prefixes(&XSelection {
         x_user_id: 1,
         status: XSelectionStatus::Active,
+        swaps_used_30d: 1,
+        swaps_limit_30d: 9,
         created_at_ms: 1,
         updated_at_ms: 2,
         profile: Some(valid_profile()),
@@ -2971,6 +3070,10 @@ fn push_event_bounds_cover_all_eight_domains() {
     assert_truncated_prefixes(&XPostReference::Quote(valid_post_content()));
     assert_truncated_prefixes(&XPost {
         content: valid_post_content(),
+        edit_root_id: 9001,
+        is_self_thread: true,
+        is_backfill: false,
+        stage: 2,
         reference: None,
     });
     assert_truncated_prefixes(&XPostsBatch {

@@ -131,6 +131,8 @@ pub fn sample_selection(profile: XUserProfile, status: XSelectionStatus) -> XSel
     XSelection {
         x_user_id: profile.x_user_id,
         status,
+        swaps_used_30d: 0,
+        swaps_limit_30d: 30,
         created_at_ms: now,
         updated_at_ms: now,
         profile: Some(profile),
@@ -153,6 +155,10 @@ pub fn sample_post(post_id: u64, timestamp_ms: i64, user_id: u64, text: &str) ->
             text_segments: plain_segments(text),
             media: Vec::new(),
         },
+        edit_root_id: post_id,
+        is_self_thread: false,
+        is_backfill: false,
+        stage: 1,
         reference: None,
     }
 }
@@ -182,6 +188,10 @@ pub fn sample_post_with_link(
             ],
             media: Vec::new(),
         },
+        edit_root_id: post_id,
+        is_self_thread: false,
+        is_backfill: false,
+        stage: 1,
         reference: None,
     }
 }
@@ -202,6 +212,10 @@ pub fn sample_repost(
             text_segments: Vec::new(),
             media: Vec::new(),
         },
+        edit_root_id: outer_id,
+        is_self_thread: false,
+        is_backfill: false,
+        stage: 1,
         reference: Some(XPostReference::Repost(XRepostedPost {
             content: XPostContent {
                 post_id: inner_post_id,
@@ -232,6 +246,10 @@ pub fn sample_quote_post(
             text_segments: plain_segments(text),
             media: Vec::new(),
         },
+        edit_root_id: post_id,
+        is_self_thread: false,
+        is_backfill: false,
+        stage: 1,
         reference: Some(XPostReference::Quote(XPostContent {
             post_id: quote_id,
             timestamp_ms: ts(timestamp_ms - 10_000),

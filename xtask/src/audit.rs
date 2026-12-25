@@ -3794,6 +3794,14 @@ const BANNED_LEGACY_PROTOCOL_SYMBOLS: &[&str] = &[
     "coin_market_cap_fear_and_greed_index",
     "evaluate_global_sessions",
     "EquityRegion",
+    "SearchXUsers",
+    "search_x_users",
+    "XUsers",
+    "MAX_X_SEARCH_QUERY_LEN",
+    "MAX_X_SEARCH_PROFILES",
+    "validate_x_search_query",
+    "InvalidSearchQuery",
+    "valid_search_query",
 ];
 
 const PUSH_UPGRADED_WIDGET_SRC_DIRS: &[&str] = &[

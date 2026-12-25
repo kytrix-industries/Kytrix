@@ -4,25 +4,30 @@ use std::{
 };
 
 use data_core::download::LocalTranslationStatus;
-use kytrix_model::domains::{XMedia, XSelectionStatus};
+use kytrix_model::domains::{XMedia, XPost, XPostContent, XSelectionStatus, XTextSegment};
 use smol_str::SmolStr;
 use ui::{
     event::{InputKind, KeyCode, Modifiers},
     math::{LogicalPoint, px},
 };
-use widget::headless::{assertions::assert_no_visible_text_overlap, harness::WidgetHarness};
+use widget::headless::{
+    assertions::{assert_contains_text, assert_no_visible_text_overlap},
+    harness::WidgetHarness,
+};
 use widget_x_feed::{
     clock::ManualXFeedClock,
-    config::{FeedLayoutMode, TimeDisplayMode, XFeedConfig},
+    config::{AlertConfig, AlertScope, FeedLayoutMode, TimeDisplayMode, XFeedConfig},
+    engine::DialogPage,
     media::MediaEntry,
     view::counters::{reset_x_feed_render_counters, x_feed_render_counters},
 };
 
 use crate::fixtures::{
     MockLocalTranslator, click_list_node_visual, click_text_in_subtree, default_now_ms,
-    encode_png_bytes, find_slot_for_tweet, hover_list_node_visual, make_500_posts,
-    make_test_audio_hub, make_x_feed_harness, push_live_post, sample_post, sample_profile,
-    sample_selection, setup_hub, slot_visual_center, wait_until_loaded, widget_ref,
+    encode_png_bytes, entitled_session, find_slot_for_tweet, hover_list_node_visual,
+    make_500_posts, make_test_audio_hub, make_x_feed_harness, push_live_post, sample_post,
+    sample_profile, sample_selection, setup_hub, slot_visual_center, ts, wait_until_loaded,
+    widget_ref,
 };
 
 fn build_500_harness(
@@ -419,7 +424,7 @@ fn x_feed_translation_ready_zero_node_churn_and_preserves_viewport() {
     tr.delay_ms.store(40, std::sync::atomic::Ordering::Release);
 
     let mut h = make_x_feed_harness(
-        hub,
+        Arc::clone(&hub),
         clock,
         audio,
         Some(Arc::clone(&tr) as Arc<dyn data_core::download::LocalTranslationService>),
@@ -644,7 +649,7 @@ fn x_feed_manage_dialog_filter_and_scroll_zero_input_rebuild_preserves_focus() {
     let clock = Arc::new(ManualXFeedClock::new(now));
     let audio = make_test_audio_hub();
     let mut h = make_x_feed_harness(
-        hub,
+        Arc::clone(&hub),
         clock,
         audio,
         None,
@@ -760,7 +765,7 @@ fn x_feed_lightbox_image_switch_zero_modal_rebuild() {
     let clock = Arc::new(ManualXFeedClock::new(now));
     let audio = make_test_audio_hub();
     let mut h = make_x_feed_harness(
-        hub,
+        Arc::clone(&hub),
         clock,
         audio,
         None,
@@ -845,4 +850,318 @@ fn x_feed_manage_dialog_open_idle_frames_zero_layout_zero_paint() {
             out.did_paint
         );
     }
+}
+
+#[test]
+fn x_feed_edit_upsert_in_place_zero_node_churn_zero_duplicate_row() {
+    let (mut h, hub, clock, audio) = build_500_harness((1080.0, 720.0), XFeedConfig::default());
+    let orig_id = widget_ref(&h).engine().visible_rows[0].tweet_id;
+    let orig_ts = ts(widget_ref(&h).engine().posts_by_id[&orig_id].raw.timestamp);
+    let orig_uid = widget_ref(&h).engine().posts_by_id[&orig_id].outer_user_id;
+    let slot_before = find_slot_for_tweet(&h, orig_id).expect("visible slot before edit");
+    let base_nodes = h.dom_nodes().len();
+    let flash_before = widget_ref(&h).flash().triggers_total();
+    let cues_before = audio.recorded_cues().len();
+    let row_count_before = widget_ref(&h).engine().visible_rows.len();
+    reset_x_feed_render_counters();
+
+    let edited_id = 990_001_u64;
+    let edited = XPost {
+        content: XPostContent {
+            post_id: edited_id,
+            timestamp_ms: orig_ts,
+            x_user_id: orig_uid,
+            text_segments: vec![XTextSegment {
+                text: SmolStr::new_static("Updated in-place edit text without duplicate row"),
+                url: None,
+            }],
+            media: Vec::new(),
+        },
+        edit_root_id: orig_id,
+        is_self_thread: false,
+        is_backfill: false,
+        stage: 1,
+        reference: None,
+    };
+    clock.advance_ms(1_000);
+    push_live_post(&hub, edited, Vec::new());
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness)
+            .engine()
+            .posts_by_id
+            .contains_key(&edited_id)
+    });
+
+    assert_eq!(h.dom_nodes().len(), base_nodes);
+    assert_eq!(x_feed_render_counters().slot_pool_rebuilds, 0);
+    assert_eq!(widget_ref(&h).engine().visible_rows.len(), row_count_before);
+    assert!(!widget_ref(&h).engine().posts_by_id.contains_key(&orig_id));
+    assert_eq!(
+        find_slot_for_tweet(&h, edited_id),
+        Some(slot_before),
+        "edited post should remain bound to the same slot"
+    );
+    assert_eq!(widget_ref(&h).flash().triggers_total(), flash_before);
+    assert_eq!(audio.recorded_cues().len(), cues_before);
+    assert_contains_text(
+        h.window(),
+        "Updated in-place edit text without duplicate row",
+    );
+}
+
+#[test]
+fn x_feed_stage_enrichment_in_place_zero_alert_zero_flash() {
+    let now = default_now_ms();
+    let p1 = sample_profile(1, "stage_user", "Stage User");
+    let mut s1 = sample_post(501, now.as_i64() - 1_000, 1, "Initial stage 1 text");
+    s1.stage = 1;
+    let hub = setup_hub(
+        vec![s1],
+        vec![p1.clone()],
+        vec![sample_selection(p1, XSelectionStatus::Active)],
+    );
+    let clock = Arc::new(ManualXFeedClock::new(now));
+    let audio = make_test_audio_hub();
+    let cfg = XFeedConfig {
+        alerts: AlertConfig {
+            scope: AlertScope::AllMatched,
+            ..AlertConfig::default()
+        },
+        ..XFeedConfig::default()
+    };
+    let mut h = make_x_feed_harness(
+        Arc::clone(&hub),
+        clock,
+        Arc::clone(&audio),
+        None,
+        cfg,
+        (1080.0, 720.0),
+        Some("acct_1"),
+    );
+    wait_until_loaded(&mut h);
+    let cues_before = audio.recorded_cues().len();
+    let flash_before = widget_ref(&h).flash().triggers_total();
+    let unread_before = widget_ref(&h).engine().pending_unread.pending_ids.len();
+    let base_nodes = h.dom_nodes().len();
+    reset_x_feed_render_counters();
+
+    let s2 = XPost {
+        content: XPostContent {
+            post_id: 501,
+            timestamp_ms: ts(now.as_i64() - 1_000),
+            x_user_id: 1,
+            text_segments: vec![XTextSegment {
+                text: SmolStr::new_static("Stage 2 enriched text with full thread context"),
+                url: None,
+            }],
+            media: Vec::new(),
+        },
+        edit_root_id: 501,
+        is_self_thread: true,
+        is_backfill: false,
+        stage: 2,
+        reference: None,
+    };
+    push_live_post(&hub, s2, Vec::new());
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness)
+            .engine()
+            .posts_by_id
+            .get(&501)
+            .is_some_and(|t| t.stage == 2)
+    });
+
+    assert_eq!(audio.recorded_cues().len(), cues_before);
+    assert_eq!(widget_ref(&h).flash().triggers_total(), flash_before);
+    assert_eq!(
+        widget_ref(&h).engine().pending_unread.pending_ids.len(),
+        unread_before
+    );
+    assert_eq!(h.dom_nodes().len(), base_nodes);
+    assert_eq!(x_feed_render_counters().slot_pool_rebuilds, 0);
+    assert_contains_text(h.window(), "Stage 2 enriched text with full thread context");
+}
+
+#[test]
+fn x_feed_backfill_live_push_zero_alert_zero_flash_zero_unread_storm() {
+    let now = default_now_ms();
+    let p1 = sample_profile(1, "bf_user", "Backfill User");
+    let seed = sample_post(100, now.as_i64() - 60_000, 1, "Seed post");
+    let hub = setup_hub(
+        vec![seed],
+        vec![p1.clone()],
+        vec![sample_selection(p1, XSelectionStatus::Active)],
+    );
+    let clock = Arc::new(ManualXFeedClock::new(now));
+    let audio = make_test_audio_hub();
+    let cfg = XFeedConfig {
+        alerts: AlertConfig {
+            scope: AlertScope::AllMatched,
+            ..AlertConfig::default()
+        },
+        ..XFeedConfig::default()
+    };
+    let mut h = make_x_feed_harness(
+        Arc::clone(&hub),
+        clock,
+        Arc::clone(&audio),
+        None,
+        cfg,
+        (1080.0, 720.0),
+        Some("acct_1"),
+    );
+    wait_until_loaded(&mut h);
+    let cues_before = audio.recorded_cues().len();
+    let flash_before = widget_ref(&h).flash().triggers_total();
+
+    for idx in 1..=20_u64 {
+        let mut bf = sample_post(
+            10_000 + idx,
+            now.as_i64() - (30_000 - idx as i64 * 100),
+            1,
+            &format!("Backfill post #{idx}"),
+        );
+        bf.is_backfill = true;
+        push_live_post(&hub, bf, Vec::new());
+    }
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).engine().posts_by_id.len() == 21
+    });
+
+    assert_eq!(audio.recorded_cues().len(), cues_before);
+    assert_eq!(widget_ref(&h).flash().triggers_total(), flash_before);
+    assert!(widget_ref(&h).engine().pending_unread.is_empty());
+    assert!(!widget_ref(&h).view().jump_pill_visible());
+}
+
+#[test]
+fn x_feed_resolve_handle_zero_rpc_on_keystroke_single_rpc_on_submit() {
+    let (mut h, hub, _, _) = build_500_harness((1080.0, 720.0), XFeedConfig::default());
+    {
+        let mut st = hub.state.write();
+        st.x_resolved_profiles.insert(
+            SmolStr::new_static("macro_desk"),
+            Ok(sample_profile(99, "macro_desk", "Macro Desk")),
+        );
+    }
+
+    let manage_btn = widget_ref(&h).view().toolbar().manage_button_node();
+    h.click_node(manage_btn);
+    h.pump_until_idle(60);
+    let dlg_panel = widget_ref(&h).manage_dialog().expect("dlg").panel();
+    click_text_in_subtree(&mut h, dlg_panel, "Add new account");
+    h.pump_until_idle(40);
+    assert_eq!(
+        widget_ref(&h).manage_dialog().expect("dlg").page(),
+        DialogPage::Add
+    );
+
+    reset_x_feed_render_counters();
+    let input_node = widget_ref(&h)
+        .manage_dialog()
+        .expect("dlg")
+        .search_input()
+        .text_node();
+    h.click_node(input_node);
+    h.pump_frames(2, 16.6);
+    h.type_text("https://x.com/macro_desk");
+    h.pump_frames(6, 16.6);
+    assert!(
+        hub.state.read().x_resolve_requests.is_empty(),
+        "keystrokes must not dispatch ResolveXHandle RPCs"
+    );
+
+    h.key_tap(KeyCode::Enter, Modifiers::empty());
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("Macro Desk"))
+    });
+    assert_eq!(
+        hub.state.read().x_resolve_requests.as_slice(),
+        &[SmolStr::new_static("macro_desk")]
+    );
+    assert_eq!(x_feed_render_counters().dialog_input_rebuilds, 0);
+}
+
+#[test]
+fn x_feed_thread_edited_paused_draw_calls_and_zero_churn() {
+    let now = default_now_ms();
+    let p_active = sample_profile(1, "active_one", "Active One");
+    let p_paused = sample_profile(2, "paused_two", "Paused Two");
+    let mut posts = Vec::new();
+    for i in 0..8_u64 {
+        let mut p = sample_post(
+            1_000 + i,
+            now.as_i64() - (10 - i as i64) * 1_000,
+            if i.is_multiple_of(2) { 1 } else { 2 },
+            &format!("Thread & edited badge check #{i}"),
+        );
+        p.edit_root_id = 500 + i;
+        p.is_self_thread = true;
+        posts.push(p);
+    }
+    let hub = setup_hub(
+        posts,
+        vec![p_active.clone(), p_paused.clone()],
+        vec![
+            sample_selection(p_active, XSelectionStatus::Active),
+            sample_selection(p_paused, XSelectionStatus::PausedByQuota),
+        ],
+    );
+    let clock = Arc::new(ManualXFeedClock::new(now));
+    let audio = make_test_audio_hub();
+    let mut h = make_x_feed_harness(
+        Arc::clone(&hub),
+        clock,
+        audio,
+        None,
+        XFeedConfig::default(),
+        (1080.0, 720.0),
+        Some("acct_1"),
+    );
+    wait_until_loaded(&mut h);
+    reset_x_feed_render_counters();
+    let mut live_edit = sample_post(1_999, now.as_i64(), 1, "Thread & edited live badge check");
+    live_edit.edit_root_id = 599;
+    live_edit.is_self_thread = true;
+    push_live_post(&hub, live_edit, Vec::new());
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness)
+            .engine()
+            .posts_by_id
+            .contains_key(&1_999)
+    });
+    h.pump_until_idle(180);
+
+    let draw_calls = h.window().last_render_stats().draw_calls;
+    assert!(
+        draw_calls > 0 && draw_calls <= 96,
+        "thread/edited/paused draw_calls={draw_calls} limit=96"
+    );
+    assert_eq!(x_feed_render_counters().slot_pool_rebuilds, 0);
+    assert_contains_text(h.window(), "Thread");
+    assert_contains_text(h.window(), "Edited");
+    assert_contains_text(h.window(), "1/10");
+}
+
+#[test]
+fn x_feed_entitlement_quota_change_reconciles_selections_zero_stream_rebuild() {
+    let (mut h, hub, _, _) = build_500_harness((1080.0, 720.0), XFeedConfig::default());
+    let fetches_before = hub.state.read().x_selections_fetches;
+    let base_nodes = h.dom_nodes().len();
+    reset_x_feed_render_counters();
+
+    hub.set_entitlements(Some(entitled_session(25)));
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness)
+            .entitlements()
+            .is_some_and(|e| e.quota == 25)
+            && hub.state.read().x_selections_fetches > fetches_before
+    });
+
+    assert_eq!(x_feed_render_counters().slot_pool_rebuilds, 0);
+    assert_eq!(h.dom_nodes().len(), base_nodes);
+    assert_contains_text(h.window(), "12/25");
 }

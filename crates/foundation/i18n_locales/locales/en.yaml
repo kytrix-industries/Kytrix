@@ -190,6 +190,7 @@ error:
     internal: Kytrix service encountered an internal error
     invalid_argument: A request argument is invalid
     invalid_url: 'The Kytrix service URL is invalid: %{detail}'
+    invalid_x_handle_or_url: The X handle or profile URL is invalid
     mutation_unknown: The mutation outcome is unknown
     not_found: The requested resource was not found
     protected_account: Protected accounts are not supported
@@ -1908,7 +1909,7 @@ widget:
     active_filters_count: 'Filters (%{count})'
     add_account: Add new account
     add_keyword: Add
-    add_search_result: 'Add X account @%{username}'
+    add_resolved_profile: 'Add X account @%{username}'
     add_success: Account added successfully
     age_date: '%{month}/%{day}'
     age_full_date: '%{year}/%{month}/%{day}'
@@ -1924,7 +1925,8 @@ widget:
     back: Back
     bio_empty: No bio
     confirm_delete_action: Remove
-    confirm_delete_desc: 'Remove %{account} from monitored X accounts?'
+    confirm_delete_desc_active: 'Remove %{account} from monitored X accounts? This will use 1 account swap (%{used}/%{limit} used in the last 30 days).'
+    confirm_delete_desc_paused: 'Remove paused account %{account} from monitored X accounts? Removing a paused account does not use a swap.'
     confirm_delete_title: Remove monitored account
     content_types: Content types
     copied_toast: Copied to clipboard
@@ -1940,6 +1942,7 @@ widget:
     delete_account: 'Delete monitored account %{account}'
     dialog_title: Monitored X accounts
     discard_keywords: Muted keywords
+    edited_label: Edited
     empty_accounts: No monitored accounts
     entitlement_required: X Feed access requires an active subscription
     error_title: Error
@@ -1947,8 +1950,9 @@ widget:
     filters: Filters
     followers_following: '%{followers} followers · %{following} following'
     followers_following_one_follower: '%{followers} follower · %{following} following'
+    handle_not_found: X account not found
     highlight_keywords: Highlight keywords
-    invalid_search_query: The search query is invalid
+    invalid_handle_or_url: Enter a valid X @handle or x.com profile URL
     keyword_placeholder: Add keyword...
     layout_card: Cards
     layout_wire: Wire
@@ -1972,13 +1976,14 @@ widget:
     media_show: Show
     media_video_badge: Video
     monitored_accounts: 'Monitored accounts: %{current}/%{limit}'
+    monitored_active_paused: '%{active} active · %{paused} paused'
     muted_accounts: Muted accounts
     no_filtered_posts: No posts match current filters
-    no_search_results: No matching X accounts
+    no_matching_accounts: No matching monitored accounts
     pause_stream: Pause live stream
-    paused: Paused
+    paused_accounts_banner: '%{count} monitored account(s) paused because your current plan quota is exceeded.'
     paused_banner: Stream paused
-    pending: Pending activation
+    paused_by_quota: Paused (quota)
     protected: Protected
     protected_account: Protected X accounts cannot be added
     quota_exceeded: Your current tier's X account quota is full
@@ -1987,20 +1992,25 @@ widget:
     repost_badge: Repost
     reposted: '%{name} reposted'
     reset_filters: Reset filters
+    resolve_action: Lookup
+    resolve_hint: Enter an @handle or x.com profile URL and click Lookup
+    resolve_placeholder: '@handle or https://x.com/username'
+    resolve_title: Look up X account
+    resolving_handle: Looking up X account...
     resume_stream: Resume live stream
     scope_all: All matching posts
     scope_off: 'Off'
     scope_vip_keyword: VIP & keywords only
-    search_placeholder: username
     search_placeholder_feed: Search posts, @handle...
-    search_users: Search X accounts
-    searching_users: Searching X accounts
     show_original: Show original
     show_quotes: Show quote posts
     show_reposts: Show reposts
     show_translation: Show translation
     stream_unavailable: The X timeline stream is not connected
     success_title: Success
+    swaps_exceeded: '30-day account swap limit reached (%{used}/%{limit})'
+    swaps_quota: '30d swaps: %{used}/%{limit}'
+    thread_badge: Thread
     time_absolute: Absolute
     time_relative: Relative
     toast_batch_posts: '%{author} and %{count} more posts'

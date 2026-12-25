@@ -316,16 +316,17 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
 
         assert_eq!(
             client
-                .search_x_users(SmolStr::new_static("alice"))
+                .resolve_x_handle(SmolStr::new_static("https://x.com/@Alice"))
                 .await
                 .unwrap()
-                .len(),
-            1
+                .username
+                .as_str(),
+            "alice"
         );
-        assert!(matches!(
-            client.search_x_users(SmolStr::new_static("   ")).await,
-            Err(KytrixError::InvalidArgument { .. })
-        ));
+        assert_eq!(
+            client.resolve_x_handle(SmolStr::new_static("   ")).await,
+            Err(KytrixError::InvalidXHandleOrUrl)
+        );
         assert_eq!(client.x_selections().await.unwrap().len(), 1);
         assert!(matches!(
             client.add_x_selection(1001).await,
@@ -577,6 +578,28 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
         server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::XFeed(
             wire::XFeedEvent::Profile(sample_x_profile(1001, "alice")),
         )));
+        server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::XFeed(
+            wire::XFeedEvent::Post {
+                post: wire::XPost {
+                    content: wire::XPostContent {
+                        post_id: 9002,
+                        timestamp_ms: 1_700_000_001_000,
+                        x_user_id: 1001,
+                        text_segments: vec![wire::XTextSegment {
+                            text: "edited".to_owned(),
+                            url: None,
+                        }],
+                        media: Vec::new(),
+                    },
+                    edit_root_id: 9001,
+                    is_self_thread: true,
+                    is_backfill: false,
+                    stage: 2,
+                    reference: None,
+                },
+                profiles: vec![sample_x_profile(1001, "alice")],
+            },
+        )));
 
         assert_eq!(
             next_item(&mut etf_stream).await.updated_at_ms.as_i64(),
@@ -621,6 +644,16 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
         assert!(matches!(
             next_item(&mut x_stream).await,
             XFeedEvent::Profile(_)
+        ));
+        let pushed_x_post = next_item(&mut x_stream).await;
+        assert!(matches!(
+            pushed_x_post,
+            XFeedEvent::Post { ref post, .. }
+                if post.edit_root_id == 9001
+                    && post.is_self_thread
+                    && !post.is_backfill
+                    && post.stage == 2
+                    && post.is_edited()
         ));
 
         let mut etf_replay = client.subscribe_crypto_etf().await.expect("etf replay");

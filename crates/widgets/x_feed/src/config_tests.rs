@@ -12,6 +12,8 @@ fn make_selection(id: u64) -> XSelection {
     XSelection {
         x_user_id: id,
         status: XSelectionStatus::Active,
+        swaps_used_30d: 0,
+        swaps_limit_30d: 30,
         created_at_ms: UnixMillis::ZERO,
         updated_at_ms: UnixMillis::ZERO,
         profile: None,

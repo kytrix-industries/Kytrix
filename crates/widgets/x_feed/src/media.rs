@@ -5,11 +5,7 @@ use std::sync::{
 
 use ahash::{AHashMap, AHashSet};
 use bytes::Bytes;
-use kytrix_model::{
-    domains::{MAX_X_SEARCH_PROFILES, MAX_X_SELECTIONS},
-    error::KytrixError,
-    ports::MediaStore,
-};
+use kytrix_model::{domains::MAX_X_SELECTIONS, error::KytrixError, ports::MediaStore};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use tokio::runtime::Handle;
@@ -21,7 +17,7 @@ pub const DEFAULT_MEDIA_BUDGET_BYTES: usize = 64 * 1_024 * 1_024;
 pub const AVATAR_MAX_EDGE_PX: u32 = 128;
 pub const FEED_TILE_MAX_EDGE_PX: u32 = 1_024;
 pub const MEDIA_URL_MAX_BYTES: usize = 2_048;
-pub const MAX_MEDIA_URLS: usize = 500 * 3 * 5 + MAX_X_SELECTIONS + MAX_X_SEARCH_PROFILES;
+pub const MAX_MEDIA_URLS: usize = 500 * 3 * 5 + MAX_X_SELECTIONS;
 
 static NEXT_MEDIA_RESOURCE_ID: AtomicU32 = AtomicU32::new(100_000);
 

@@ -158,10 +158,10 @@ impl KytrixDataSource for MockKytrixSource {
         Box::pin(async { Err(KytrixError::UpstreamUnavailable) })
     }
 
-    fn search_x_users(
+    fn resolve_x_handle(
         &self,
-        _query: SmolStr,
-    ) -> BoxFuture<'_, Result<Vec<XUserProfile>, KytrixError>> {
+        _handle_or_url: SmolStr,
+    ) -> BoxFuture<'_, Result<XUserProfile, KytrixError>> {
         Box::pin(async { Err(KytrixError::UpstreamUnavailable) })
     }
 

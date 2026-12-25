@@ -31,9 +31,9 @@ use crate::{
     config::{ContentFilterMask, FeedLayoutMode, MediaDisplayMode, TimeDisplayMode, XFeedConfig},
     dialog::{DialogAction, ManageAccountsDialog},
     engine::{
-        CompiledFilter, DialogError, DialogNotice, DialogPage, SelectionData, VisibleMeasureArgs,
-        XFeedEngine, XFeedError, XFeedWarm, is_safe_http_url, measure_row_height,
-        retain_unnamed_hints, tweet_url,
+        CompiledFilter, DialogError, DialogNotice, DialogPage, RowHeightKey, RowHeightTable,
+        SelectionData, VisibleMeasureArgs, XFeedEngine, XFeedError, XFeedWarm, is_safe_http_url,
+        measure_row_height, retain_unnamed_hints, tweet_url,
     },
     flash::XFeedFlashTracker,
     lightbox::{LightboxAction, MediaLightbox},
@@ -614,10 +614,19 @@ impl XFeedWidget {
             self.view.shaper_mut(),
             theme,
         );
+        let key = RowHeightKey {
+            tweet_id: tweet.outer_post_id,
+            width_px: RowHeightTable::width_px(width),
+            layout_mode: self.config.layout_mode,
+            media_display: self.config.media_display,
+            trans_rev: translation.map_or(0, |e| e.revision),
+            content_rev: tweet.content_rev,
+            is_priority,
+        };
         let delta = self
             .engine
             .height_table
-            .update_single_row_height(row_idx, new_h);
+            .update_single_row_height_for_key(row_idx, new_h, key, None);
         if delta.abs() > 0.01 {
             let cur_scroll = self.view.scroll_y();
             let row_top = self
@@ -717,10 +726,19 @@ impl XFeedWidget {
                 .get(row_idx)
                 .copied()
                 .unwrap_or(0.0);
+            let key = RowHeightKey {
+                tweet_id: tweet.outer_post_id,
+                width_px: RowHeightTable::width_px(width),
+                layout_mode: self.config.layout_mode,
+                media_display: self.config.media_display,
+                trans_rev: translation.map_or(0, |e| e.revision),
+                content_rev: tweet.content_rev,
+                is_priority,
+            };
             let delta = self
                 .engine
                 .height_table
-                .update_single_row_height(row_idx, new_h);
+                .update_single_row_height_for_key(row_idx, new_h, key, None);
             if delta.abs() > 0.01 && row_top < cur_scroll && cur_scroll > 0.0 {
                 self.view.set_scroll_y((cur_scroll + delta).max(0.0));
             }
@@ -755,6 +773,7 @@ impl XFeedWidget {
                     .unwrap_or_else(|| self.engine.author(tweet.primary_user_id).username.clone());
                 candidates.push(AlertCandidate {
                     post_id: tweet.outer_post_id,
+                    edit_root_id: tweet.edit_root_id,
                     author_handle,
                     is_vip: info.is_vip,
                     has_keyword_hit: info.has_keyword_hit,
@@ -794,6 +813,14 @@ impl XFeedWidget {
                     || matches!(self.error, Some(ref e) if e.is_entitlement_required())
                 {
                     self.start_for_current_account(ctx, false);
+                } else if prev_quota.is_some_and(|prev| prev > 0 && prev != ent.quota)
+                    && ent.quota > 0
+                    && let Some(svc) = self.service.as_mut()
+                {
+                    svc.fetch_selections();
+                    if prev_quota.is_some_and(|p| ent.quota > p) {
+                        svc.resync_posts();
+                    }
                 }
             }
         }
@@ -826,48 +853,172 @@ impl XFeedWidget {
         let mut need_media_refresh = false;
         let mut pending_live_events: Vec<XFeedEvent> = Vec::new();
 
-        let flush_pending_live =
-            |widget: &mut Self,
-             pending: &mut Vec<XFeedEvent>,
-             live_alert_batch: &mut Vec<(u64, crate::engine::TweetMatchInfo)>,
-             need_media_refresh: &mut bool,
-             need_auto_translate: &mut bool| {
-                if pending.is_empty() {
-                    return;
+        let (vp_w_fallback, _) = self.view.viewport_size(ctx.ui.window);
+        let flush_pending_live = |widget: &mut Self,
+                                  vp_w_fallback: f32,
+                                  theme: &Theme,
+                                  pending: &mut Vec<XFeedEvent>,
+                                  live_alert_batch: &mut Vec<(
+            u64,
+            crate::engine::TweetMatchInfo,
+        )>,
+                                  need_media_refresh: &mut bool,
+                                  need_auto_translate: &mut bool| {
+            if pending.is_empty() {
+                return;
+            }
+            let batch = std::mem::take(pending);
+            let outcome = widget
+                .engine
+                .accept_live_events(batch, &widget.filter, is_frozen);
+            for root_id in outcome.silent_backfill_roots {
+                widget.alerts.record_silent(root_id);
+            }
+            if !outcome.inserted_backfill_ids.is_empty() {
+                if let Some(sel) = widget.selections.as_ref() {
+                    for &(tid, _, _) in &outcome.inserted_backfill_ids {
+                        if let Some(uid) = widget.engine.post(tid).map(|t| t.primary_user_id)
+                            && !widget.engine.profiles.contains_key(&uid)
+                            && let Some(p) = sel.get_by_user_id(uid).and_then(|s| s.profile.clone())
+                        {
+                            widget.engine.upsert_profile(p);
+                        }
+                    }
                 }
-                let batch = std::mem::take(pending);
-                let outcome = widget
-                    .engine
-                    .accept_live_events(batch, &widget.filter, is_frozen);
-                if !outcome.inserted_ids.is_empty() {
-                    if let Some(sel) = widget.selections.as_ref() {
-                        for &(tid, _) in &outcome.inserted_ids {
-                            if let Some(uid) = widget.engine.post(tid).map(|t| t.primary_user_id)
-                                && !widget.engine.profiles.contains_key(&uid)
+                *need_media_refresh = true;
+                widget.ui_dirty = true;
+            }
+            if !outcome.updated_in_place.is_empty() {
+                let width = if widget.last_measure_width > 0.0 {
+                    widget.last_measure_width
+                } else if vp_w_fallback > 0.0 {
+                    vp_w_fallback
+                } else {
+                    420.0
+                };
+                for upd in &outcome.updated_in_place {
+                    if upd.prev_outer_post_id != upd.next_outer_post_id {
+                        widget
+                            .view
+                            .slot_pool_mut()
+                            .rekey_bound_tweet_id(upd.prev_outer_post_id, upd.next_outer_post_id);
+                    }
+                    if upd.text_changed {
+                        let _ = widget
+                            .translations
+                            .invalidate_post(upd.prev_primary_post_id);
+                        if upd.next_primary_post_id != upd.prev_primary_post_id {
+                            let _ = widget
+                                .translations
+                                .invalidate_post(upd.next_primary_post_id);
+                        }
+                        if upd.prev_outer_post_id != upd.prev_primary_post_id
+                            && upd.prev_outer_post_id != upd.next_primary_post_id
+                        {
+                            let _ = widget.translations.invalidate_post(upd.prev_outer_post_id);
+                        }
+                        if upd.next_outer_post_id != upd.prev_primary_post_id
+                            && upd.next_outer_post_id != upd.next_primary_post_id
+                            && upd.next_outer_post_id != upd.prev_outer_post_id
+                        {
+                            let _ = widget.translations.invalidate_post(upd.next_outer_post_id);
+                        }
+                    }
+                    if !upd.filter_membership_changed
+                        && let Some(row_idx) = upd.visible_row_index
+                        && let Some(tweet) = widget.engine.post(upd.next_outer_post_id)
+                    {
+                        if let Some(sel) = widget.selections.as_ref() {
+                            let uid = tweet.primary_user_id;
+                            if !widget.engine.profiles.contains_key(&uid)
                                 && let Some(p) =
                                     sel.get_by_user_id(uid).and_then(|s| s.profile.clone())
                             {
                                 widget.engine.upsert_profile(p);
                             }
                         }
+                        let is_priority = widget
+                            .engine
+                            .visible_rows
+                            .get(row_idx)
+                            .is_some_and(|r| r.match_info.is_priority());
+                        if let Some(tweet) = widget.engine.post(upd.next_outer_post_id) {
+                            let translation =
+                                widget.translations.peek_current(tweet.primary_post_id);
+                            let new_h = measure_row_height(
+                                tweet,
+                                width,
+                                is_priority,
+                                widget.config.layout_mode,
+                                widget.config.media_display,
+                                translation,
+                                widget.view.shaper_mut(),
+                                theme,
+                            );
+                            let key = RowHeightKey {
+                                tweet_id: tweet.outer_post_id,
+                                width_px: RowHeightTable::width_px(width),
+                                layout_mode: widget.config.layout_mode,
+                                media_display: widget.config.media_display,
+                                trans_rev: translation.map_or(0, |e| e.revision),
+                                content_rev: tweet.content_rev,
+                                is_priority,
+                            };
+                            let cur_scroll = widget.view.scroll_y();
+                            let row_top = widget
+                                .engine
+                                .height_table
+                                .row_offsets
+                                .get(row_idx)
+                                .copied()
+                                .unwrap_or(0.0);
+                            let prev_opt = (upd.prev_outer_post_id != upd.next_outer_post_id)
+                                .then_some(upd.prev_outer_post_id);
+                            let delta = widget
+                                .engine
+                                .height_table
+                                .update_single_row_height_for_key(row_idx, new_h, key, prev_opt);
+                            if delta.abs() > 0.01 && row_top < cur_scroll && cur_scroll > 0.0 {
+                                widget.view.set_scroll_y((cur_scroll + delta).max(0.0));
+                            }
+                        }
+                        widget.list_rebind_dirty = true;
+                    } else if upd.filter_membership_changed {
+                        widget.heights_dirty = true;
                     }
-                    if !is_frozen {
-                        for &(tid, info) in &outcome.inserted_ids {
-                            widget
-                                .flash
-                                .trigger(tid, info.flash_tier(), now_s, reduce_motion);
+                }
+                *need_media_refresh = true;
+                *need_auto_translate = true;
+                widget.ui_dirty = true;
+            }
+            if !outcome.inserted_ids.is_empty() {
+                if let Some(sel) = widget.selections.as_ref() {
+                    for &(tid, _) in &outcome.inserted_ids {
+                        if let Some(uid) = widget.engine.post(tid).map(|t| t.primary_user_id)
+                            && !widget.engine.profiles.contains_key(&uid)
+                            && let Some(p) = sel.get_by_user_id(uid).and_then(|s| s.profile.clone())
+                        {
+                            widget.engine.upsert_profile(p);
                         }
                     }
-                    live_alert_batch.extend_from_slice(&outcome.inserted_ids);
-                    *need_media_refresh = true;
-                    widget.ui_dirty = true;
                 }
-                if outcome.visible_changed || outcome.profiles_changed {
-                    widget.heights_dirty = true;
-                    widget.ui_dirty = true;
-                    *need_auto_translate = true;
+                if !is_frozen {
+                    for &(tid, info) in &outcome.inserted_ids {
+                        widget
+                            .flash
+                            .trigger(tid, info.flash_tier(), now_s, reduce_motion);
+                    }
                 }
-            };
+                live_alert_batch.extend_from_slice(&outcome.inserted_ids);
+                *need_media_refresh = true;
+                widget.ui_dirty = true;
+            }
+            if outcome.visible_changed || outcome.profiles_changed {
+                widget.heights_dirty = true;
+                widget.ui_dirty = true;
+                *need_auto_translate = true;
+            }
+        };
 
         for ev in got_timeline {
             match ev {
@@ -877,6 +1028,8 @@ impl XFeedWidget {
                 other => {
                     flush_pending_live(
                         self,
+                        vp_w_fallback,
+                        &ctx.ui.theme,
                         &mut pending_live_events,
                         &mut live_alert_batch,
                         &mut need_media_refresh,
@@ -897,9 +1050,28 @@ impl XFeedWidget {
                             let outcome =
                                 self.engine
                                     .accept_batch(batch, &self.filter, is_frozen, false);
+                            for upd in &outcome.updated_in_place {
+                                if upd.prev_outer_post_id != upd.next_outer_post_id {
+                                    self.view.slot_pool_mut().rekey_bound_tweet_id(
+                                        upd.prev_outer_post_id,
+                                        upd.next_outer_post_id,
+                                    );
+                                }
+                                if upd.text_changed {
+                                    let _ =
+                                        self.translations.invalidate_post(upd.prev_primary_post_id);
+                                    let _ =
+                                        self.translations.invalidate_post(upd.next_primary_post_id);
+                                    let _ =
+                                        self.translations.invalidate_post(upd.prev_outer_post_id);
+                                    let _ =
+                                        self.translations.invalidate_post(upd.next_outer_post_id);
+                                    self.list_rebind_dirty = true;
+                                }
+                            }
                             let mut baseline = Vec::with_capacity(self.engine.all_posts.len());
                             for t in &self.engine.all_posts {
-                                baseline.push(t.outer_post_id);
+                                baseline.push(t.edit_root_id);
                             }
                             self.alerts.seed_baseline(baseline);
                             if outcome.visible_changed || outcome.profiles_changed {
@@ -932,6 +1104,8 @@ impl XFeedWidget {
         }
         flush_pending_live(
             self,
+            vp_w_fallback,
+            &ctx.ui.theme,
             &mut pending_live_events,
             &mut live_alert_batch,
             &mut need_media_refresh,
@@ -986,41 +1160,43 @@ impl XFeedWidget {
                         }
                     }
                 }
-                XRpcOutput::SearchUsers {
-                    search_seq, result, ..
+                XRpcOutput::ResolvedProfile {
+                    resolve_seq,
+                    result,
+                    ..
                 } => {
                     let mapped = match result {
-                        Ok(profiles) => {
+                        Ok(profile) => {
                             if self.manage_dialog.is_some()
                                 && let Some(svc) = self.service.as_mut()
+                                && !profile.avatar_url.is_empty()
+                                && plausible_media_url(profile.avatar_url.as_str())
+                                && self.media_cache.get(profile.avatar_url.as_str()).is_none()
+                                && svc.request_media_with_tier(
+                                    profile.avatar_url.clone(),
+                                    MediaTier::Avatar,
+                                )
                             {
-                                for p in profiles.iter().take(20) {
-                                    if !p.avatar_url.is_empty()
-                                        && plausible_media_url(p.avatar_url.as_str())
-                                        && self.media_cache.get(p.avatar_url.as_str()).is_none()
-                                        && svc.request_media_with_tier(
-                                            p.avatar_url.clone(),
-                                            MediaTier::Avatar,
-                                        )
-                                    {
-                                        self.media_cache.insert_with_tier(
-                                            p.avatar_url.clone(),
-                                            MediaEntry::Loading,
-                                            MediaTier::Avatar,
-                                        );
-                                    }
-                                }
+                                self.media_cache.insert_with_tier(
+                                    profile.avatar_url.clone(),
+                                    MediaEntry::Loading,
+                                    MediaTier::Avatar,
+                                );
                             }
-                            Ok(profiles.to_vec())
+                            Ok(profile)
                         }
                         Err(KytrixError::EntitlementRequired) => {
                             self.handle_entitlement_lost(ctx);
                             Err(DialogError::Service(KytrixError::EntitlementRequired))
                         }
+                        Err(KytrixError::NotFound) => Err(DialogError::HandleNotFound),
+                        Err(
+                            KytrixError::InvalidXHandleOrUrl | KytrixError::InvalidArgument { .. },
+                        ) => Err(DialogError::InvalidHandleOrUrl),
                         Err(err) => Err(DialogError::Service(err)),
                     };
                     if let Some(d) = self.manage_dialog.as_mut() {
-                        d.apply_search_result(search_seq, mapped);
+                        d.apply_resolve_result(resolve_seq, mapped);
                         self.ui_dirty = true;
                     }
                 }
@@ -1053,9 +1229,46 @@ impl XFeedWidget {
                         MutationOutcome::Rejected(err) => {
                             if matches!(err, KytrixError::EntitlementRequired) {
                                 self.handle_entitlement_lost(ctx);
-                            } else if let Some(d) = self.manage_dialog.as_mut() {
-                                d.set_error(Some(DialogError::Service(err)));
-                                self.ui_dirty = true;
+                            } else if self.manage_dialog.is_some() {
+                                let limit = self.current_quota_limit();
+                                let mapped = match err {
+                                    KytrixError::QuotaExceeded => {
+                                        let active_count = self
+                                            .selections
+                                            .as_ref()
+                                            .map_or(0, SelectionData::active_count);
+                                        let swaps_exhausted = self
+                                            .selections
+                                            .as_ref()
+                                            .is_some_and(|s| s.swaps_exhausted(limit));
+                                        if swaps_exhausted
+                                            || (limit > 0 && active_count < limit as usize)
+                                        {
+                                            let used = self
+                                                .selections
+                                                .as_ref()
+                                                .map_or(0, SelectionData::swaps_used_30d);
+                                            let eff_limit = self.selections.as_ref().map_or_else(
+                                                || limit.saturating_mul(3),
+                                                |s| s.effective_swaps_limit(limit),
+                                            );
+                                            DialogError::SwapsExceeded {
+                                                used,
+                                                limit: eff_limit,
+                                            }
+                                        } else {
+                                            DialogError::QuotaFull {
+                                                current: active_count,
+                                                limit: limit as usize,
+                                            }
+                                        }
+                                    }
+                                    other => DialogError::Service(other),
+                                };
+                                if let Some(d) = self.manage_dialog.as_mut() {
+                                    d.set_error(Some(mapped));
+                                    self.ui_dirty = true;
+                                }
                             }
                         }
                         MutationOutcome::Unknown(unknown) => {
@@ -1114,6 +1327,54 @@ impl XFeedWidget {
                         let outcome =
                             self.engine
                                 .accept_batch(batch, &self.filter, is_frozen, false);
+                        for upd in &outcome.updated_in_place {
+                            if upd.prev_outer_post_id != upd.next_outer_post_id {
+                                self.view.slot_pool_mut().rekey_bound_tweet_id(
+                                    upd.prev_outer_post_id,
+                                    upd.next_outer_post_id,
+                                );
+                            }
+                            if upd.text_changed {
+                                let _ = self.translations.invalidate_post(upd.prev_primary_post_id);
+                                let _ = self.translations.invalidate_post(upd.next_primary_post_id);
+                                let _ = self.translations.invalidate_post(upd.prev_outer_post_id);
+                                let _ = self.translations.invalidate_post(upd.next_outer_post_id);
+                                self.list_rebind_dirty = true;
+                            }
+                        }
+                        if outcome.visible_changed || outcome.profiles_changed {
+                            self.heights_dirty = true;
+                            self.ui_dirty = true;
+                            self.request_active_media();
+                            self.queue_auto_translations();
+                        }
+                    }
+                }
+                XRpcOutput::ResyncPosts(result) => {
+                    if let Ok(batch) = result {
+                        let outcome =
+                            self.engine
+                                .accept_batch(batch, &self.filter, is_frozen, false);
+                        for upd in &outcome.updated_in_place {
+                            if upd.prev_outer_post_id != upd.next_outer_post_id {
+                                self.view.slot_pool_mut().rekey_bound_tweet_id(
+                                    upd.prev_outer_post_id,
+                                    upd.next_outer_post_id,
+                                );
+                            }
+                            if upd.text_changed {
+                                let _ = self.translations.invalidate_post(upd.prev_primary_post_id);
+                                let _ = self.translations.invalidate_post(upd.next_primary_post_id);
+                                let _ = self.translations.invalidate_post(upd.prev_outer_post_id);
+                                let _ = self.translations.invalidate_post(upd.next_outer_post_id);
+                                self.list_rebind_dirty = true;
+                            }
+                        }
+                        let mut baseline = Vec::with_capacity(self.engine.all_posts.len());
+                        for t in &self.engine.all_posts {
+                            baseline.push(t.edit_root_id);
+                        }
+                        self.alerts.seed_baseline(baseline);
                         if outcome.visible_changed || outcome.profiles_changed {
                             self.heights_dirty = true;
                             self.ui_dirty = true;
@@ -1244,16 +1505,19 @@ impl XFeedWidget {
                         keep = false;
                     }
                     DialogAction::SwitchPage(page) => {
-                        dialog.set_page(ctx.ui.window, page, &ctx.ui.theme);
+                        dialog.set_page(ctx.ui.window, page, &ctx.host.language, &ctx.ui.theme);
                     }
                     DialogAction::FilterChanged(q) => {
                         dialog.set_monitored_filter(q);
                     }
-                    DialogAction::SearchSubmitted(q, seq) => {
-                        if let Some(trimmed) = dialog.begin_search(q, seq)
+                    DialogAction::DraftHandleChanged(q) => {
+                        dialog.set_draft_handle(q);
+                    }
+                    DialogAction::ResolveSubmitted(q, seq) => {
+                        if let Some(canonical) = dialog.begin_resolve(q, seq)
                             && let Some(svc) = self.service.as_mut()
                         {
-                            svc.search_users(trimmed, seq);
+                            svc.resolve_handle(canonical, seq);
                         }
                     }
                     DialogAction::Refresh => {
@@ -1262,11 +1526,23 @@ impl XFeedWidget {
                             svc.fetch_selections();
                         }
                     }
-                    DialogAction::RequestRemove(uid, uname) => {
+                    DialogAction::RequestRemove(uid, uname, status) => {
+                        let (swaps_used, swaps_limit) = self.selections.as_ref().map_or_else(
+                            || (0, self.current_quota_limit().saturating_mul(3)),
+                            |s| {
+                                (
+                                    s.swaps_used_30d(),
+                                    s.effective_swaps_limit(self.current_quota_limit()),
+                                )
+                            },
+                        );
                         dialog.open_confirm_remove(
                             ctx.ui.window,
                             uid,
                             uname.as_str(),
+                            status,
+                            swaps_used,
+                            swaps_limit,
                             &ctx.host.language,
                             &ctx.ui.theme,
                         );
@@ -1965,6 +2241,7 @@ impl XFeedWidget {
     }
 
     fn flush_pending_to_top(&mut self, ctx: &WidgetContext<'_>) {
+        let before_len = self.engine.visible_len();
         let flushed = self.engine.flush_pending(&self.filter);
         if !flushed.is_empty() {
             let now_s = ctx.ui.window.clock_s();
@@ -1972,6 +2249,9 @@ impl XFeedWidget {
             for (tid, tier) in flushed {
                 self.flash.trigger(tid, tier, now_s, reduce_motion);
             }
+            self.heights_dirty = true;
+            self.queue_auto_translations();
+        } else if self.engine.visible_len() != before_len {
             self.heights_dirty = true;
             self.queue_auto_translations();
         }
@@ -2036,7 +2316,7 @@ impl XFeedWidget {
         let mut dialog =
             ManageAccountsDialog::open(ctx.ui.window, &ctx.host.language, &ctx.ui.theme);
         if page != DialogPage::Monitored {
-            dialog.set_page(ctx.ui.window, page, &ctx.ui.theme);
+            dialog.set_page(ctx.ui.window, page, &ctx.host.language, &ctx.ui.theme);
         }
         if let Some(svc) = self.service.as_mut() {
             dialog.set_loading_selections(true);
@@ -2134,13 +2414,16 @@ impl XFeedWidget {
             self.list_rebind_dirty = true;
         }
 
-        let sel_count = self.selections.as_ref().map_or(0, SelectionData::len);
+        let (active_count, paused_count) = self
+            .selections
+            .as_ref()
+            .map_or((0, 0), |s| (s.active_count(), s.paused_count()));
         let quota_limit = self.current_quota_limit();
         self.view.sync_toolbar(
             ctx.ui.window,
             &self.config,
             self.search_query.as_str(),
-            (self.paused, sel_count, quota_limit),
+            (self.paused, active_count, paused_count, quota_limit),
             &ctx.host.language,
             &ctx.ui.theme,
         );

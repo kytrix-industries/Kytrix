@@ -2046,8 +2046,19 @@ impl LoopbackKytrixServer {
                                                                                     rejected: Vec::new(),
                                                                                 }
                                                                             }
-                                                                            ClientRequest::SearchXUsers { .. } => {
-                                                                                ResponsePayload::XUsers(Vec::new())
+                                                                            ClientRequest::ResolveXHandle { handle_or_url } => {
+                                                                                ResponsePayload::XResolvedProfile(kytrix_client::wire::schema::XUserProfile {
+                                                                                    x_user_id: 1,
+                                                                                    username: handle_or_url,
+                                                                                    display_name: "User".to_owned(),
+                                                                                    avatar_url: String::new(),
+                                                                                    verified: false,
+                                                                                    revision: 1,
+                                                                                    description: String::new(),
+                                                                                    followers_count: 0,
+                                                                                    following_count: 0,
+                                                                                    protected: false,
+                                                                                })
                                                                             }
                                                                             ClientRequest::GetXPosts { .. } => {
                                                                                 ResponsePayload::XPosts(XPostsBatch {

@@ -10,7 +10,7 @@ pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 pub const MAX_SUBSCRIPTION_TOPICS: usize = 256;
 pub const MAX_TOPIC_CODE_LEN: usize = 64;
-pub const MAX_X_SEARCH_QUERY_LEN: usize = 64;
+pub const MAX_X_HANDLE_OR_URL_LEN: usize = 256;
 pub const MAX_WALLET_ADDRESS_LEN: usize = 128;
 pub const MAX_AUTH_TOKEN_LEN: usize = 4_096;
 pub const MAX_USER_ID_LEN: usize = 64;
@@ -288,9 +288,11 @@ impl ClientFrame {
                 validate_bounded_no_ctrl(access_token, 1, MAX_AUTH_TOKEN_LEN, "access_token")?;
                 validate_bounded_no_ctrl(dpop_proof, 1, MAX_AUTH_TOKEN_LEN, "dpop_proof")
             }
-            ClientRequest::SearchXUsers { query } => {
-                validate_trimmed_non_empty_no_ctrl(query, MAX_X_SEARCH_QUERY_LEN, "query")
-            }
+            ClientRequest::ResolveXHandle { handle_or_url } => validate_trimmed_non_empty_no_ctrl(
+                handle_or_url,
+                MAX_X_HANDLE_OR_URL_LEN,
+                "handle_or_url",
+            ),
             ClientRequest::GetXPosts { x_user_id, limit } => {
                 if let Some(id) = x_user_id {
                     validate_snowflake_id(*id, "x_user_id")?;
@@ -359,8 +361,8 @@ pub enum ClientRequest {
         access_token: String,
         dpop_proof: String,
     },
-    SearchXUsers {
-        query: String,
+    ResolveXHandle {
+        handle_or_url: String,
     },
     GetXPosts {
         x_user_id: Option<u64>,
@@ -402,7 +404,7 @@ pub enum ResponsePayload {
         accepted: Vec<Topic>,
         rejected: Vec<RejectedTopic>,
     },
-    XUsers(Vec<XUserProfile>),
+    XResolvedProfile(XUserProfile),
     XPosts(XPostsBatch),
     XSelections(Vec<XSelection>),
     WalletSelections(Vec<WalletSelection>),
@@ -938,15 +940,16 @@ pub struct XUserProfile {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum XSelectionStatus {
-    Pending,
     Active,
-    Paused,
+    PausedByQuota,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, bitcode::Encode, bitcode::Decode)]
 pub struct XSelection {
     pub x_user_id: u64,
     pub status: XSelectionStatus,
+    pub swaps_used_30d: u32,
+    pub swaps_limit_30d: u32,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub profile: Option<XUserProfile>,
@@ -1003,6 +1006,10 @@ pub enum XPostReference {
 #[derive(Clone, Debug, PartialEq, Eq, bitcode::Encode, bitcode::Decode)]
 pub struct XPost {
     pub content: XPostContent,
+    pub edit_root_id: u64,
+    pub is_self_thread: bool,
+    pub is_backfill: bool,
+    pub stage: u8,
     pub reference: Option<XPostReference>,
 }
 
@@ -1073,15 +1080,7 @@ pub fn validate_server_frame_bounds(frame: &ServerFrame) -> Result<(), WireError
                     }
                     Ok(())
                 }
-                ResponsePayload::XUsers(profiles) => {
-                    if profiles.len() > MAX_X_PROFILES {
-                        return Err(WireError::LimitExceeded("profiles"));
-                    }
-                    for profile in profiles {
-                        validate_x_user_profile(profile)?;
-                    }
-                    Ok(())
-                }
+                ResponsePayload::XResolvedProfile(profile) => validate_x_user_profile(profile),
                 ResponsePayload::XPosts(batch) => {
                     if batch.posts.len() > MAX_X_POSTS {
                         return Err(WireError::LimitExceeded("posts"));
@@ -1584,6 +1583,10 @@ fn validate_x_post_content(content: &XPostContent) -> Result<(), WireError> {
 
 fn validate_x_post(post: &XPost) -> Result<(), WireError> {
     validate_x_post_content(&post.content)?;
+    validate_snowflake_id(post.edit_root_id, "edit_root_id")?;
+    if post.stage == 0 {
+        return Err(WireError::InvalidField("stage"));
+    }
     if let Some(reference) = &post.reference {
         match reference {
             XPostReference::Repost(reposted) => {

@@ -3397,11 +3397,11 @@ impl KytrixDataSource for ControlledDetailSource {
         self.hub.subscribe_wallet_transfers(chain)
     }
 
-    fn search_x_users(
+    fn resolve_x_handle(
         &self,
-        query: SmolStr,
-    ) -> BoxFuture<'_, Result<Vec<XUserProfile>, KytrixError>> {
-        self.hub.search_x_users(query)
+        handle_or_url: SmolStr,
+    ) -> BoxFuture<'_, Result<XUserProfile, KytrixError>> {
+        self.hub.resolve_x_handle(handle_or_url)
     }
 
     fn x_selections(&self) -> BoxFuture<'_, Result<Vec<XSelection>, KytrixError>> {
