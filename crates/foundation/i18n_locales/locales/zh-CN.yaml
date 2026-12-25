@@ -1777,9 +1777,9 @@ widget:
     watchlist: 自选列表
     x_feed: X（Twitter）动态
   news:
+    ai: AI
     alerts_label: 提醒
-    auto_translate: 自动翻译
-    categories_label: 新闻分类
+    auto_translate: AI 翻译
     close: 关闭
     copied_toast: 已复制到剪贴板
     copy_content: 复制内容
@@ -1788,6 +1788,7 @@ widget:
     day_label: '%{year}年%{month}%{day}日 %{weekday}'
     empty_feed: 等待实时快讯...
     empty_filtered: 暂无匹配的快讯
+    filter: 筛选
     general: 综合
     inspector_title: 快讯详情
     jump_new_items: '%{count} 条新消息'
@@ -1812,11 +1813,11 @@ widget:
     rel_just_now: 刚刚
     rel_minutes: '%{n}分前'
     rel_seconds: '%{n}秒前'
+    reset: 重置
     scroll_vertical: 垂直滚动新闻列表
     search_placeholder: 搜索快讯... (/)
-    settings: 设置
     sound_enabled: 声音提醒
-    toast_enabled: 弹窗通知
+    toast_enabled: 弹窗提醒
     toast_standard_batch: '%{count} 条新快讯'
     toast_standard_single: '快讯：%{title}'
     today: 今天
@@ -1831,7 +1832,6 @@ widget:
     translate_show_original: 查看原文
     translate_show_translated: 查看译文
     translate_unavailable: 本地 AI 翻译不可用
-    translation_label: 翻译
     view_feed: 标题与内容
     view_headlines: 仅标题
     view_mode_label: 视图模式

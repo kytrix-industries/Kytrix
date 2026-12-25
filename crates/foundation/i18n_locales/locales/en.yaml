@@ -1777,9 +1777,9 @@ widget:
     watchlist: Watchlist
     x_feed: X Feed
   news:
+    ai: AI
     alerts_label: Alerts
-    auto_translate: Auto-translate
-    categories_label: Categories
+    auto_translate: AI translation
     close: Close
     copied_toast: Copied to clipboard
     copy_content: Copy content
@@ -1788,6 +1788,7 @@ widget:
     day_label: '%{weekday}, %{month} %{day}, %{year}'
     empty_feed: Waiting for live news...
     empty_filtered: No matching news items
+    filter: Filter
     general: General
     inspector_title: News Detail
     jump_new_items: '%{count} new'
@@ -1812,11 +1813,11 @@ widget:
     rel_just_now: just now
     rel_minutes: '%{n}m ago'
     rel_seconds: '%{n}s ago'
+    reset: Reset
     scroll_vertical: Scroll the news feed vertically
     search_placeholder: Search news... (/)
-    settings: Settings
     sound_enabled: Sound alerts
-    toast_enabled: Toast notifications
+    toast_enabled: Popup alerts
     toast_standard_batch: '%{count} new items'
     toast_standard_single: 'News: %{title}'
     today: Today
@@ -1831,7 +1832,6 @@ widget:
     translate_show_original: Show original
     translate_show_translated: Show translation
     translate_unavailable: Local AI translation is unavailable
-    translation_label: Translation
     view_feed: Title & content
     view_headlines: Headlines only
     view_mode_label: View mode

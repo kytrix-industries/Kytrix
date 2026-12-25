@@ -25,6 +25,7 @@ use ui::{
     color::Color,
     event::{InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     headless::HeadlessBackend,
+    kit::icon::IconName,
     math::{LogicalPoint, LogicalSize, px},
     perf::PerfSuite,
     theme::Theme,
@@ -46,6 +47,7 @@ use widget_news::{
     engine::NewsEngine,
     sound::NEWS_SOUND_CUES,
     text::build_search_highlight_spans,
+    toolbar::ToolbarPopoverKind,
     translation::NewsTranslationController,
     widget::NewsWidget,
 };
@@ -209,31 +211,50 @@ fn is_descendant(window: &Window, mut node: NodeId, ancestor: NodeId) -> bool {
     }
 }
 
-fn select_view_mode_via_popover(h: &mut WidgetHarness, pane_id: &PaneId, option_label: &str) {
-    let settings_btn = widget_ref(h, pane_id)
+fn node_center(h: &WidgetHarness, node: NodeId) -> LogicalPoint {
+    let r = h.rect_of(node);
+    LogicalPoint::new(
+        px(r.origin.x.value() + r.size.width.value() * 0.5),
+        px(r.origin.y.value() + r.size.height.value() * 0.5),
+    )
+}
+
+fn inject_primary_click(h: &mut WidgetHarness, pos: LogicalPoint) {
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: pos,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: pos,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerUp {
+            position: pos,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+}
+
+fn select_view_mode(h: &mut WidgetHarness, pane_id: &PaneId, mode: NewsViewMode) {
+    let idx = match mode {
+        NewsViewMode::Feed => 0,
+        NewsViewMode::Headlines => 1,
+    };
+    let btn = widget_ref(h, pane_id)
         .view()
         .expect("view")
-        .settings_trigger_node();
-    h.click_node(settings_btn);
-    h.pump_until_idle(160);
-    let pop = widget_ref(h, pane_id)
-        .view()
-        .expect("view")
-        .settings_popover_panel()
-        .expect("settings popover");
-    let target = h
-        .dom_nodes()
-        .into_iter()
-        .find(|n| {
-            n.visible
-                && is_descendant(h.window(), n.id, pop)
-                && n.text.as_deref() == Some(option_label)
-        })
-        .unwrap_or_else(|| panic!("missing popover option {option_label:?}"))
-        .id;
-    h.click_node(target);
-    h.pump_until_idle(160);
-    h.key_tap(KeyCode::Escape, Modifiers::empty());
+        .view_mode_buttons()[idx];
+    h.click_node(btn);
     h.pump_until_idle(160);
 }
 
@@ -425,7 +446,7 @@ fn main() {
         });
     }
 
-    select_view_mode_via_popover(&mut harness, &pane_id, "Headlines only");
+    select_view_mode(&mut harness, &pane_id, NewsViewMode::Headlines);
     assert_eq!(
         widget_ref(&harness, &pane_id).config_ref().view_mode,
         NewsViewMode::Headlines
@@ -458,7 +479,7 @@ fn main() {
         black_box(out.did_layout);
     });
 
-    select_view_mode_via_popover(&mut harness, &pane_id, "Title & content");
+    select_view_mode(&mut harness, &pane_id, NewsViewMode::Feed);
     assert_eq!(
         widget_ref(&harness, &pane_id).config_ref().view_mode,
         NewsViewMode::Feed
@@ -754,56 +775,286 @@ fn main() {
     });
     harness.pump_until_idle(60);
 
-    let settings_btn = widget_ref(&harness, &pane_id)
+    let filter_btn = widget_ref(&harness, &pane_id)
         .view()
         .expect("view")
-        .settings_trigger_node();
-    let s_rect = harness.rect_of(settings_btn);
-    let s_pos = LogicalPoint::new(
-        px(s_rect.origin.x.value() + s_rect.size.width.value() * 0.5),
-        px(s_rect.origin.y.value() + s_rect.size.height.value() * 0.5),
+        .filter_trigger_node();
+    let f_pos = node_center(&harness, filter_btn);
+    suite.measure_probe_us(
+        "news_toolbar_filter_popover_toggle_frame_us",
+        1_200.0,
+        || {
+            let iters = if cfg!(debug_assertions) { 3 } else { 15 };
+            let mut samples = Vec::with_capacity(iters);
+            for round in 0..(2 + iters) {
+                inject_primary_click(&mut harness, f_pos);
+                let t0 = Instant::now();
+                let out = harness.pump_frame(16.6);
+                let elapsed = t0.elapsed();
+                assert!(out.did_paint);
+                assert_eq!(
+                    widget_ref(&harness, &pane_id)
+                        .view()
+                        .expect("view")
+                        .active_toolbar_popover_kind(),
+                    Some(ToolbarPopoverKind::Filter)
+                );
+                if round >= 2 {
+                    samples.push(elapsed.as_secs_f64() * 1_000_000.0);
+                }
+                harness.pump_until_idle(120);
+                harness.key_tap(KeyCode::Escape, Modifiers::empty());
+                harness.pump_until_idle(120);
+                assert_eq!(
+                    widget_ref(&harness, &pane_id)
+                        .view()
+                        .expect("view")
+                        .active_toolbar_popover_kind(),
+                    None
+                );
+            }
+            samples.sort_by(f64::total_cmp);
+            samples[samples.len() / 2]
+        },
     );
-    suite.measure_probe_us("news_settings_popover_toggle_frame_us", 1_200.0, || {
+
+    let seg_btns = widget_ref(&harness, &pane_id)
+        .view()
+        .expect("view")
+        .view_mode_buttons()
+        .to_vec();
+    let seg_feed_pos = node_center(&harness, seg_btns[0]);
+    let seg_head_pos = node_center(&harness, seg_btns[1]);
+    suite.measure_probe_us(
+        "news_toolbar_view_mode_segment_switch_frame_us",
+        1_800.0,
+        || {
+            let iters = if cfg!(debug_assertions) { 3 } else { 15 };
+            let mut samples = Vec::with_capacity(iters);
+            for round in 0..(2 + iters) {
+                let to_headlines = round % 2 == 0;
+                let (pos, target_mode) = if to_headlines {
+                    (seg_head_pos, NewsViewMode::Headlines)
+                } else {
+                    (seg_feed_pos, NewsViewMode::Feed)
+                };
+                inject_primary_click(&mut harness, pos);
+                let t0 = Instant::now();
+                let out = harness.pump_frame(16.6);
+                let elapsed = t0.elapsed();
+                assert!(out.did_paint);
+                assert_eq!(
+                    widget_ref(&harness, &pane_id).config_ref().view_mode,
+                    target_mode
+                );
+                if round >= 2 {
+                    samples.push(elapsed.as_secs_f64() * 1_000_000.0);
+                }
+                harness.pump_until_idle(160);
+            }
+            samples.sort_by(f64::total_cmp);
+            samples[samples.len() / 2]
+        },
+    );
+    if widget_ref(&harness, &pane_id).config_ref().view_mode != NewsViewMode::Feed {
+        select_view_mode(&mut harness, &pane_id, NewsViewMode::Feed);
+    }
+
+    let alerts_btn = widget_ref(&harness, &pane_id)
+        .view()
+        .expect("view")
+        .alerts_trigger_node();
+    let ai_btn = widget_ref(&harness, &pane_id)
+        .view()
+        .expect("view")
+        .ai_trigger_node();
+    let alerts_pos = node_center(&harness, alerts_btn);
+    let ai_pos = node_center(&harness, ai_btn);
+    suite.measure_probe_us("news_toolbar_popover_switch_frame_us", 1_200.0, || {
         let iters = if cfg!(debug_assertions) { 3 } else { 15 };
         let mut samples = Vec::with_capacity(iters);
         for round in 0..(2 + iters) {
-            harness.headless.inject_input(
-                harness.win,
-                InputKind::PointerMove {
-                    position: s_pos,
-                    modifiers: Modifiers::empty(),
-                },
-            );
-            harness.headless.inject_input(
-                harness.win,
-                InputKind::PointerDown {
-                    position: s_pos,
-                    button: PointerButton::Primary,
-                    modifiers: Modifiers::empty(),
-                },
-            );
-            harness.headless.inject_input(
-                harness.win,
-                InputKind::PointerUp {
-                    position: s_pos,
-                    button: PointerButton::Primary,
-                    modifiers: Modifiers::empty(),
-                },
-            );
+            let (pos, expected_kind) = if round % 2 == 0 {
+                (alerts_pos, ToolbarPopoverKind::Alerts)
+            } else {
+                (ai_pos, ToolbarPopoverKind::Ai)
+            };
+            inject_primary_click(&mut harness, pos);
             let t0 = Instant::now();
             let out = harness.pump_frame(16.6);
             let elapsed = t0.elapsed();
-            black_box(out.did_layout);
+            assert!(out.did_paint);
+            assert_eq!(
+                widget_ref(&harness, &pane_id)
+                    .view()
+                    .expect("view")
+                    .active_toolbar_popover_kind(),
+                Some(expected_kind)
+            );
             if round >= 2 {
                 samples.push(elapsed.as_secs_f64() * 1_000_000.0);
             }
-            harness.pump_until_idle(30);
+            harness.pump_until_idle(120);
             harness.key_tap(KeyCode::Escape, Modifiers::empty());
-            harness.pump_until_idle(30);
+            harness.pump_until_idle(120);
         }
         samples.sort_by(f64::total_cmp);
         samples[samples.len() / 2]
     });
+
+    harness.click_node(filter_btn);
+    harness.pump_until_idle(60);
+    let filter_pop = widget_ref(&harness, &pane_id)
+        .view()
+        .expect("view")
+        .active_toolbar_popover_panel()
+        .expect("filter popover open");
+    let crypto_sw = harness
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && is_descendant(harness.window(), n.id, filter_pop)
+                && n.a11y_role == Some(accesskit::Role::Switch)
+                && n.a11y_label.as_deref() == Some("Crypto")
+        })
+        .expect("Crypto switch")
+        .id;
+    let reset_btn = harness
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && is_descendant(harness.window(), n.id, filter_pop)
+                && n.a11y_role == Some(accesskit::Role::Button)
+                && n.a11y_label.as_deref() == Some("Reset")
+        })
+        .expect("Reset button")
+        .id;
+    let crypto_pos = node_center(&harness, crypto_sw);
+    let reset_pos = node_center(&harness, reset_btn);
+    suite.measure_probe_us(
+        "news_toolbar_filter_inline_label_and_reset_frame_us",
+        1_200.0,
+        || {
+            let iters = if cfg!(debug_assertions) { 4 } else { 16 };
+            let mut samples = Vec::with_capacity(iters);
+            for round in 0..(2 + iters) {
+                let is_all = widget_ref(&harness, &pane_id)
+                    .config_ref()
+                    .categories
+                    .is_all();
+                let pos = if is_all { crypto_pos } else { reset_pos };
+                inject_primary_click(&mut harness, pos);
+                let t0 = Instant::now();
+                let out = harness.pump_frame(16.6);
+                let elapsed = t0.elapsed();
+                assert!(out.did_paint);
+                if is_all {
+                    assert_eq!(
+                        widget_ref(&harness, &pane_id).config_ref().categories,
+                        CategoryMask::ALL.without(NewsKind::Crypto)
+                    );
+                    assert_eq!(
+                        widget_ref(&harness, &pane_id)
+                            .view()
+                            .expect("view")
+                            .filter_inline_label_text(harness.window())
+                            .as_deref(),
+                        Some("1")
+                    );
+                } else {
+                    assert_eq!(
+                        widget_ref(&harness, &pane_id).config_ref().categories,
+                        CategoryMask::ALL
+                    );
+                    assert_eq!(
+                        widget_ref(&harness, &pane_id)
+                            .view()
+                            .expect("view")
+                            .filter_inline_label_text(harness.window()),
+                        None
+                    );
+                }
+                if round >= 2 {
+                    samples.push(elapsed.as_secs_f64() * 1_000_000.0);
+                }
+                harness.pump_until_idle(120);
+            }
+            samples.sort_by(f64::total_cmp);
+            samples[samples.len() / 2]
+        },
+    );
+    harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    harness.pump_until_idle(60);
+
+    harness.click_node(alerts_btn);
+    harness.pump_until_idle(60);
+    let alerts_pop = widget_ref(&harness, &pane_id)
+        .view()
+        .expect("view")
+        .active_toolbar_popover_panel()
+        .expect("alerts popover open");
+    let sound_sw = harness
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && is_descendant(harness.window(), n.id, alerts_pop)
+                && n.a11y_role == Some(accesskit::Role::Switch)
+                && n.a11y_label.as_deref() == Some("Sound alerts")
+        })
+        .expect("Sound switch")
+        .id;
+    let popup_sw = harness
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && is_descendant(harness.window(), n.id, alerts_pop)
+                && n.a11y_role == Some(accesskit::Role::Switch)
+                && n.a11y_label.as_deref() == Some("Popup alerts")
+        })
+        .expect("Popup switch")
+        .id;
+    harness.click_node(sound_sw);
+    harness.pump_until_idle(120);
+    let popup_pos = node_center(&harness, popup_sw);
+    suite.measure_probe_us("news_toolbar_alerts_bell_icon_swap_frame_us", 800.0, || {
+        let iters = if cfg!(debug_assertions) { 4 } else { 16 };
+        let mut samples = Vec::with_capacity(iters);
+        for round in 0..(2 + iters) {
+            let was_toast = widget_ref(&harness, &pane_id)
+                .config_ref()
+                .alerts
+                .toast_enabled;
+            inject_primary_click(&mut harness, popup_pos);
+            let t0 = Instant::now();
+            let out = harness.pump_frame(16.6);
+            let elapsed = t0.elapsed();
+            assert!(out.did_paint);
+            let expected_icon = if was_toast {
+                IconName::BellSlash
+            } else {
+                IconName::Bell
+            };
+            assert_eq!(
+                widget_ref(&harness, &pane_id)
+                    .view()
+                    .expect("view")
+                    .alerts_button_icon(),
+                Some(expected_icon)
+            );
+            if round >= 2 {
+                samples.push(elapsed.as_secs_f64() * 1_000_000.0);
+            }
+            harness.pump_until_idle(120);
+        }
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    });
+    harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    harness.pump_until_idle(60);
 
     suite.finish();
 }

@@ -1,10 +1,10 @@
 use std::{
     cell::{Cell, RefCell},
-    rc::{Rc, Weak},
+    rc::Rc,
     sync::Arc,
 };
 
-use data_core::time::UnixMillis;
+use data_core::{download::LocalTranslationStatus, time::UnixMillis};
 use i18n::{locale::Locale, t, translate::Translate};
 use kytrix_model::domains::NewsKind;
 use smol_str::SmolStr;
@@ -14,24 +14,13 @@ use ui::{
     app::{LocalLayer, Window},
     color::Color,
     controls::{
-        button::{Button, ButtonHandle, ButtonStyle, ButtonTone},
-        input::{SearchInput, SearchInputHandle},
+        button::{Button, ButtonHandle, ButtonTone},
         menu::{ContextMenu, MenuEntry, MenuHandle, MenuItem},
-        navigation::ScrollArea,
-        overlay::{Popover, PopoverHandle},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
-        toggle::{
-            CheckState, Checkbox, CheckboxHandle, RadioGroup, RadioGroupHandle, RadioOption,
-            Switch, SwitchHandle,
-        },
     },
     event::{KeyCode, PointerButton},
-    interaction::{EventPhase, PopupAlign, PopupId, PopupSide, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        icon::IconName,
-        surface::{EmptyState, Separator},
-    },
+    interaction::{EventPhase, PopupId, Propagation, RoutedEvent},
+    kit::{context::UiContext, icon::IconName, surface::EmptyState},
     math::{LogicalEdges, LogicalPoint, LogicalPx, clamp_f32, px},
     style::{
         Cursor, InheritValue, InheritedPatch, LayoutStyle, NodeStateStyle, StateStyleTarget,
@@ -39,9 +28,8 @@ use ui::{
     },
     text::shaper::{TextAlign, TextContent, TextOverflow, TextShaper, TextStyle, TextWrap},
     theme::{ControlSize, TextRole, Theme, blend_over},
-    tree::{FocusPolicy, NodeId, ScrollAxes},
+    tree::{FocusPolicy, NodeId},
 };
-use widget::header::mount_trailing_header;
 
 use crate::{
     clock::{
@@ -62,17 +50,17 @@ use crate::{
         META_ROW_HEIGHT_PX, MIN_TEXT_AVAIL_WIDTH_PX, OVERSCAN_ROWS, ROW_DIVIDER_PX, ROW_PAD_X_PX,
         ROW_PAD_Y_PX, ROW_V_GAP_PX, RowShapeKey, build_search_highlight_spans, feed_row_metrics,
     },
+    toolbar::{NewsToolbarDom, ToolbarPopoverKind},
     translation::{NewsTranslationController, TranslatedNews, TranslationEntryRef},
 };
 
 const MAX_SLOT_POOL: usize = 40;
 const PARK_OFFSCREEN_Y: f32 = -10_000.0;
 const HEADLINES_V_GAP_PX: f32 = 5.0;
-const SHORT_VIEWPORT_POPOVER_THRESHOLD_PX: f32 = 340.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NewsRenderCounters {
-    pub header_rebuilds: u64,
+    pub toolbar_rebuilds: u64,
     pub slot_pool_rebuilds: u64,
     pub slot_layout_mutations: u64,
     pub slot_content_updates: u64,
@@ -87,7 +75,7 @@ pub struct NewsRenderCounters {
 thread_local! {
     static NEWS_COUNTERS: Cell<NewsRenderCounters> = const {
         Cell::new(NewsRenderCounters {
-            header_rebuilds: 0,
+            toolbar_rebuilds: 0,
             slot_pool_rebuilds: 0,
             slot_layout_mutations: 0,
             slot_content_updates: 0,
@@ -101,7 +89,7 @@ thread_local! {
     };
 }
 
-fn bump_counter(f: impl FnOnce(&mut NewsRenderCounters)) {
+pub(crate) fn bump_counter(f: impl FnOnce(&mut NewsRenderCounters)) {
     NEWS_COUNTERS.with(|cell| {
         let mut c = cell.get();
         f(&mut c);
@@ -120,10 +108,11 @@ pub fn reset_news_render_counters() {
 #[derive(Clone, Debug)]
 pub enum NewsUiAction {
     SearchChanged(SmolStr),
-    ToggleSettingsPopover,
-    SettingsPopoverDismissed(PopupId),
+    ToggleToolbarPopover(ToolbarPopoverKind),
+    ToolbarPopoverDismissed(PopupId),
     ViewModeChanged(NewsViewMode),
     ToggleCategoryFlag(NewsKind),
+    ResetCategories,
     ToggleSoundEnabled,
     ToggleToastEnabled,
     ToggleAutoTranslate,
@@ -200,360 +189,6 @@ fn is_activate(ev: &RoutedEvent) -> bool {
             ..
         }
     )
-}
-
-struct HeaderControlsDom {
-    search_wrap: NodeId,
-    search_input: SearchInputHandle,
-    settings_btn: ButtonHandle,
-}
-
-impl HeaderControlsDom {
-    fn mount(
-        ui: &mut UiContext<'_>,
-        header_slot: NodeId,
-        tr: &Translate,
-        emit: &Rc<dyn Fn(NewsUiAction)>,
-    ) -> Self {
-        bump_counter(|c| c.header_rebuilds += 1);
-        let slot = mount_trailing_header(ui, header_slot);
-        let search_wrap = mount_box_plain(
-            ui,
-            slot,
-            ls().row()
-                .align_center()
-                .flex_grow(1.0)
-                .flex_shrink(1.0)
-                .min_width(px(48.0))
-                .max_size(px(260.0), ControlSize::Xs.height())
-                .overflow_hidden(),
-        );
-        let emit_search = Rc::clone(emit);
-        let search_input = SearchInput::new("")
-            .size(ControlSize::Xs)
-            .placeholder(tr.text("widget.news.search_placeholder"))
-            .a11y_label(tr.text("widget.news.search_placeholder"))
-            .mount_with(
-                ui,
-                search_wrap,
-                move |next| emit_search(NewsUiAction::SearchChanged(next)),
-                |_| {},
-            );
-
-        let emit_esc = Rc::clone(emit);
-        let esc_handler = Rc::new(move |ev: &RoutedEvent| -> Propagation {
-            if let RoutedEvent::KeyDown {
-                key: KeyCode::Escape,
-                modifiers,
-                ..
-            } = ev
-                && modifiers.is_empty()
-            {
-                emit_esc(NewsUiAction::KeyEscape);
-                return Propagation::Stop;
-            }
-            Propagation::Continue
-        });
-        let esc_t = Rc::clone(&esc_handler);
-        ui.window
-            .on_event(search_input.root(), EventPhase::Target, move |ev, _| {
-                esc_t(&ev.event)
-            });
-        ui.window
-            .on_event(search_input.root(), EventPhase::Bubble, move |ev, _| {
-                esc_handler(&ev.event)
-            });
-
-        let emit_cfg = Rc::clone(emit);
-        let settings_btn = Button::icon(IconName::Faders, tr.text("widget.news.settings"))
-            .size(ControlSize::Xs)
-            .style(ButtonStyle::Surface)
-            .tone(ButtonTone::Default)
-            .tooltip(tr.text("widget.news.settings"))
-            .mount_with(ui, slot, move || {
-                emit_cfg(NewsUiAction::ToggleSettingsPopover);
-            });
-        ui.window
-            .set_a11y_expanded(settings_btn.root(), Some(false));
-
-        Self {
-            search_wrap,
-            search_input,
-            settings_btn,
-        }
-    }
-
-    fn sync_header(
-        &mut self,
-        window: &mut Window,
-        theme: &Theme,
-        tr: &Translate,
-        search_query: &str,
-        settings_open: bool,
-        has_custom_filter: bool,
-        locale_changed: bool,
-    ) {
-        if self.search_input.value(window) != search_query {
-            self.search_input.set_value(window, search_query, false);
-        }
-        let active = settings_open || has_custom_filter;
-        self.settings_btn.set_active(window, active, theme);
-        window.set_a11y_expanded(self.settings_btn.root(), Some(settings_open));
-        if locale_changed {
-            let lbl = tr.text("widget.news.settings");
-            window.set_a11y_label(self.settings_btn.root(), lbl.clone());
-            window.set_tooltip(self.settings_btn.root(), Some(lbl));
-            window.set_a11y_label(
-                self.search_input.text_node(),
-                tr.text("widget.news.search_placeholder"),
-            );
-        }
-        let _ = self.search_wrap;
-    }
-}
-
-struct SettingsPopoverDom {
-    handle: PopoverHandle,
-    view_mode_radio: RadioGroupHandle,
-    cat_general: CheckboxHandle,
-    cat_crypto: CheckboxHandle,
-    cat_political: CheckboxHandle,
-    sound_switch: SwitchHandle,
-    toast_switch: SwitchHandle,
-    auto_translate_switch: SwitchHandle,
-    dismissed: Rc<Cell<bool>>,
-}
-
-impl SettingsPopoverDom {
-    fn open(
-        ui: &mut UiContext<'_>,
-        anchor: NodeId,
-        tr: &Translate,
-        config: &NewsConfig,
-        emit: &Rc<dyn Fn(NewsUiAction)>,
-    ) -> Self {
-        bump_counter(|c| c.popover_rebuilds += 1);
-        let dismissed = Rc::new(Cell::new(false));
-        let dismissed_cb = Rc::clone(&dismissed);
-        let emit_weak: Weak<dyn Fn(NewsUiAction)> = Rc::downgrade(emit);
-        let vp_h = ui.window.viewport().height.0;
-        let max_h = (vp_h - 16.0).max(160.0);
-
-        let mut view_mode_radio_slot: Option<RadioGroupHandle> = None;
-        let mut cat_general_slot: Option<CheckboxHandle> = None;
-        let mut cat_crypto_slot: Option<CheckboxHandle> = None;
-        let mut cat_political_slot: Option<CheckboxHandle> = None;
-        let mut sound_switch_slot: Option<SwitchHandle> = None;
-        let mut toast_switch_slot: Option<SwitchHandle> = None;
-        let mut auto_translate_slot: Option<SwitchHandle> = None;
-
-        let handle = Popover::new()
-            .side(PopupSide::Bottom)
-            .align(PopupAlign::End)
-            .width(px(248.0))
-            .max_height(px(max_h))
-            .a11y_label(tr.text("widget.news.settings"))
-            .open_anchored(
-                ui,
-                anchor,
-                |ctx, panel| {
-                    let p = ctx.theme.palette;
-                    let sp = ctx.theme.spacing;
-                    let body_parent = if vp_h < SHORT_VIEWPORT_POPOVER_THRESHOLD_PX {
-                        let sa = ScrollArea::new()
-                            .axes(ScrollAxes::Vertical)
-                            .layout(
-                                ls().width_percent(1.0)
-                                    .max_size(px(248.0), px(max_h - 16.0)),
-                            )
-                            .mount(ctx, panel);
-                        mount_box_plain(ctx, sa.viewport(), col_w(sp.sm.0))
-                    } else {
-                        panel
-                    };
-
-                    ctx.mount_text(
-                        body_parent,
-                        tr.text("widget.news.view_mode_label"),
-                        TextRole::Meta,
-                        p.text_muted,
-                        ls(),
-                    );
-                    let selected_mode = match config.view_mode {
-                        NewsViewMode::Headlines => 0,
-                        NewsViewMode::Feed => 1,
-                    };
-                    let emit_vm = Rc::clone(emit);
-                    let radio = RadioGroup::new(
-                        vec![
-                            RadioOption::new("headlines", tr.text("widget.news.view_headlines")),
-                            RadioOption::new("feed", tr.text("widget.news.view_feed")),
-                        ],
-                        Some(selected_mode),
-                    )
-                    .size(ControlSize::Xs)
-                    .a11y_label(tr.text("widget.news.view_mode_label"))
-                    .mount_with(ctx, body_parent, move |idx| {
-                        let mode = if idx == 0 {
-                            NewsViewMode::Headlines
-                        } else {
-                            NewsViewMode::Feed
-                        };
-                        emit_vm(NewsUiAction::ViewModeChanged(mode));
-                    });
-                    view_mode_radio_slot = Some(radio);
-
-                    Separator::horizontal().mount(ctx, body_parent);
-
-                    ctx.mount_text(
-                        body_parent,
-                        tr.text("widget.news.categories_label"),
-                        TextRole::Meta,
-                        p.text_muted,
-                        ls(),
-                    );
-                    let emit_g = Rc::clone(emit);
-                    let cg = Checkbox::new(
-                        tr.text("widget.news.general"),
-                        check_state(config.categories.contains(NewsKind::General)),
-                    )
-                    .size(ControlSize::Xs)
-                    .mount_with(ctx, body_parent, move || {
-                        emit_g(NewsUiAction::ToggleCategoryFlag(NewsKind::General));
-                    });
-                    cat_general_slot = Some(cg);
-
-                    let emit_c = Rc::clone(emit);
-                    let cc = Checkbox::new(
-                        tr.text("widget.news.crypto"),
-                        check_state(config.categories.contains(NewsKind::Crypto)),
-                    )
-                    .size(ControlSize::Xs)
-                    .mount_with(ctx, body_parent, move || {
-                        emit_c(NewsUiAction::ToggleCategoryFlag(NewsKind::Crypto));
-                    });
-                    cat_crypto_slot = Some(cc);
-
-                    let emit_p = Rc::clone(emit);
-                    let cp = Checkbox::new(
-                        tr.text("widget.news.political"),
-                        check_state(config.categories.contains(NewsKind::Political)),
-                    )
-                    .size(ControlSize::Xs)
-                    .mount_with(ctx, body_parent, move || {
-                        emit_p(NewsUiAction::ToggleCategoryFlag(NewsKind::Political));
-                    });
-                    cat_political_slot = Some(cp);
-
-                    Separator::horizontal().mount(ctx, body_parent);
-
-                    ctx.mount_text(
-                        body_parent,
-                        tr.text("widget.news.alerts_label"),
-                        TextRole::Meta,
-                        p.text_muted,
-                        ls(),
-                    );
-                    let emit_snd = Rc::clone(emit);
-                    let snd = Switch::new(config.alerts.sound_enabled)
-                        .label(tr.text("widget.news.sound_enabled"))
-                        .size(ControlSize::Xs)
-                        .mount_with(ctx, body_parent, move || {
-                            emit_snd(NewsUiAction::ToggleSoundEnabled);
-                        });
-                    sound_switch_slot = Some(snd);
-
-                    let emit_tst = Rc::clone(emit);
-                    let tst = Switch::new(config.alerts.toast_enabled)
-                        .label(tr.text("widget.news.toast_enabled"))
-                        .size(ControlSize::Xs)
-                        .mount_with(ctx, body_parent, move || {
-                            emit_tst(NewsUiAction::ToggleToastEnabled);
-                        });
-                    toast_switch_slot = Some(tst);
-
-                    Separator::horizontal().mount(ctx, body_parent);
-
-                    ctx.mount_text(
-                        body_parent,
-                        tr.text("widget.news.translation_label"),
-                        TextRole::Meta,
-                        p.text_muted,
-                        ls(),
-                    );
-                    let emit_tr = Rc::clone(emit);
-                    let atr = Switch::new(config.auto_translate)
-                        .label(tr.text("widget.news.auto_translate"))
-                        .size(ControlSize::Xs)
-                        .mount_with(ctx, body_parent, move || {
-                            emit_tr(NewsUiAction::ToggleAutoTranslate);
-                        });
-                    auto_translate_slot = Some(atr);
-                },
-                Some(Box::new(move |pid, _win| {
-                    dismissed_cb.set(true);
-                    if let Some(cb) = emit_weak.upgrade() {
-                        cb(NewsUiAction::SettingsPopoverDismissed(pid));
-                    }
-                })),
-            );
-
-        Self {
-            handle,
-            view_mode_radio: view_mode_radio_slot.expect("view mode radio"),
-            cat_general: cat_general_slot.expect("general checkbox"),
-            cat_crypto: cat_crypto_slot.expect("crypto checkbox"),
-            cat_political: cat_political_slot.expect("political checkbox"),
-            sound_switch: sound_switch_slot.expect("sound switch"),
-            toast_switch: toast_switch_slot.expect("toast switch"),
-            auto_translate_switch: auto_translate_slot.expect("auto translate switch"),
-            dismissed,
-        }
-    }
-
-    fn sync(&mut self, window: &mut Window, theme: &Theme, config: &NewsConfig) {
-        let mode_idx = match config.view_mode {
-            NewsViewMode::Headlines => 0,
-            NewsViewMode::Feed => 1,
-        };
-        self.view_mode_radio
-            .set_selected(window, Some(mode_idx), theme);
-        self.cat_general.set_state(
-            window,
-            check_state(config.categories.contains(NewsKind::General)),
-            theme,
-        );
-        self.cat_crypto.set_state(
-            window,
-            check_state(config.categories.contains(NewsKind::Crypto)),
-            theme,
-        );
-        self.cat_political.set_state(
-            window,
-            check_state(config.categories.contains(NewsKind::Political)),
-            theme,
-        );
-        self.sound_switch
-            .set_checked(window, config.alerts.sound_enabled, theme);
-        self.toast_switch
-            .set_checked(window, config.alerts.toast_enabled, theme);
-        self.auto_translate_switch
-            .set_checked(window, config.auto_translate, theme);
-    }
-
-    fn close(self, window: &mut Window) {
-        if !self.dismissed.get() {
-            window.dismiss_overlay(self.handle.id());
-        }
-    }
-}
-
-fn check_state(checked: bool) -> CheckState {
-    if checked {
-        CheckState::Checked
-    } else {
-        CheckState::Unchecked
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1271,8 +906,10 @@ fn displayed_smol_texts<'a>(
 }
 
 pub struct NewsViewDom {
-    header: HeaderControlsDom,
+    header_slot: NodeId,
+    toolbar: NewsToolbarDom,
     body_root: NodeId,
+    content_row: NodeId,
     feed_pane: NodeId,
     rows_viewport: NodeId,
     rows_layer: NodeId,
@@ -1287,7 +924,6 @@ pub struct NewsViewDom {
     inspector_slot: NodeId,
     docked_inspector: Option<NewsInspectorBodyDom>,
     modal_inspector: Option<NewsModalInspectorDom>,
-    settings_popover: Option<SettingsPopoverDom>,
     context_menu: Option<MenuHandle>,
     slots: Vec<FeedRowSlot>,
     slot_wire_ids: Vec<Option<SmolStr>>,
@@ -1329,6 +965,7 @@ impl NewsViewDom {
         ui: &mut UiContext<'_>,
         header_slot: NodeId,
         body_host: NodeId,
+        config: &NewsConfig,
         locale: Locale,
         tr: &Translate,
         emit: impl Fn(NewsUiAction) + 'static,
@@ -1336,18 +973,28 @@ impl NewsViewDom {
         let emit: Rc<dyn Fn(NewsUiAction)> = Rc::new(emit);
         let p = ui.theme.palette;
         let sp = ui.theme.spacing;
-        let header = HeaderControlsDom::mount(ui, header_slot, tr, &emit);
 
         let body_root = mount_box_plain(
             ui,
             body_host,
-            ls().row().width_percent(1.0).height_percent(1.0),
+            ls().column().width_percent(1.0).height_percent(1.0),
         );
         ui.window.set_focus_policy(body_root, FocusPolicy::TabStop);
 
-        let feed_pane = mount_box_plain(
+        let toolbar = NewsToolbarDom::mount(ui, body_root, config, locale, tr, &emit);
+        let content_row = mount_box_plain(
             ui,
             body_root,
+            ls().row()
+                .width_percent(1.0)
+                .flex_grow(1.0)
+                .min_height(px(0.0))
+                .overflow_hidden(),
+        );
+
+        let feed_pane = mount_box_plain(
+            ui,
+            content_row,
             col_w(0.0)
                 .flex_grow(1.0)
                 .flex_shrink(1.0)
@@ -1450,11 +1097,11 @@ impl NewsViewDom {
         );
 
         let dock_divider = ui.mount_box(
-            body_root,
+            content_row,
             ls().display_none(),
             VisualStyle::default().with_background(p.divider),
         );
-        let inspector_slot = mount_box_plain(ui, body_root, ls().display_none());
+        let inspector_slot = mount_box_plain(ui, content_row, ls().display_none());
 
         let emit_scroll = Rc::clone(&emit);
         ui.window
@@ -1510,8 +1157,10 @@ impl NewsViewDom {
         let tr_pill_width_px = measure_tr_pill_width(&mut shaper, &ui.theme, tr);
 
         Self {
-            header,
+            header_slot,
+            toolbar,
             body_root,
+            content_row,
             feed_pane,
             rows_viewport,
             rows_layer,
@@ -1526,7 +1175,6 @@ impl NewsViewDom {
             inspector_slot,
             docked_inspector: None,
             modal_inspector: None,
-            settings_popover: None,
             context_menu: None,
             slots: Vec::new(),
             slot_wire_ids: Vec::new(),
@@ -1596,20 +1244,60 @@ impl NewsViewDom {
         self.inspector_slot
     }
 
-    pub fn header_search_node(&self) -> NodeId {
-        self.header.search_input.text_node()
+    pub const fn header_slot_node(&self) -> NodeId {
+        self.header_slot
     }
 
-    pub fn header_search_root(&self) -> NodeId {
-        self.header.search_input.root()
+    pub const fn toolbar_root(&self) -> NodeId {
+        self.toolbar.toolbar_root()
     }
 
-    pub fn settings_trigger_node(&self) -> NodeId {
-        self.header.settings_btn.root()
+    pub const fn toolbar_row(&self) -> NodeId {
+        self.toolbar.toolbar_row()
     }
 
-    pub fn settings_popover_panel(&self) -> Option<NodeId> {
-        self.settings_popover.as_ref().map(|p| p.handle.panel())
+    pub const fn content_row_node(&self) -> NodeId {
+        self.content_row
+    }
+
+    pub fn view_mode_buttons(&self) -> &[NodeId] {
+        self.toolbar.view_mode_buttons()
+    }
+
+    pub const fn search_input_node(&self) -> NodeId {
+        self.toolbar.search_input_node()
+    }
+
+    pub const fn search_input_root(&self) -> NodeId {
+        self.toolbar.search_input_root()
+    }
+
+    pub const fn filter_trigger_node(&self) -> NodeId {
+        self.toolbar.filter_trigger_node()
+    }
+
+    pub const fn alerts_trigger_node(&self) -> NodeId {
+        self.toolbar.alerts_trigger_node()
+    }
+
+    pub const fn ai_trigger_node(&self) -> NodeId {
+        self.toolbar.ai_trigger_node()
+    }
+
+    pub fn active_toolbar_popover_kind(&self) -> Option<ToolbarPopoverKind> {
+        self.toolbar.active_popover_kind()
+    }
+
+    pub fn active_toolbar_popover_panel(&self) -> Option<NodeId> {
+        self.toolbar.active_popover_panel()
+    }
+
+    pub const fn alerts_button_icon(&self) -> Option<IconName> {
+        self.toolbar.alerts_button_icon()
+    }
+
+    pub fn filter_inline_label_text(&self, window: &Window) -> Option<SmolStr> {
+        self.toolbar.filter_inline_label_text(window)
     }
 
     pub fn docked_inspector_open(&self) -> bool {
@@ -1679,7 +1367,7 @@ impl NewsViewDom {
     }
 
     pub fn close_all_overlays(&mut self, window: &mut Window) {
-        self.close_settings_popover(window);
+        self.toolbar.close_popover_immediately(window);
         self.close_context_menu(window);
         if let Some(modal) = self.modal_inspector.take() {
             modal.close(window);
@@ -1704,7 +1392,7 @@ impl NewsViewDom {
     }
 
     pub fn focus_search(&self, window: &mut Window) -> bool {
-        self.header.search_input.focus(window)
+        self.toolbar.focus_search(window)
     }
 
     pub fn focus_body(&self, window: &mut Window) -> bool {
@@ -1712,7 +1400,7 @@ impl NewsViewDom {
     }
 
     pub fn is_search_focused(&self, window: &Window) -> bool {
-        window.focused_node() == Some(self.header.search_input.text_node())
+        self.toolbar.is_search_focused(window)
     }
 
     pub fn refresh_theme_and_locale(
@@ -1777,78 +1465,61 @@ impl NewsViewDom {
         locale_changed || (self.badge_width_px - prev_badge_w).abs() > 0.1
     }
 
-    pub fn sync_header(
+    pub fn sync_toolbar(
         &mut self,
         window: &mut Window,
         theme: &Theme,
         tr: &Translate,
+        config: &NewsConfig,
         search_query: &str,
-        has_custom_filter: bool,
-        locale_changed: bool,
+        locale: Locale,
     ) {
-        let settings_open = self.settings_popover.is_some();
-        self.header.sync_header(
+        self.toolbar.sync(
             window,
             theme,
             tr,
+            config,
             search_query,
-            settings_open,
-            has_custom_filter,
-            locale_changed,
+            locale,
+            self.theme_rev,
         );
     }
 
-    pub fn toggle_settings_popover(
+    pub fn toggle_toolbar_popover(
         &mut self,
         window: &mut Window,
         theme: &Arc<Theme>,
         tr: &Translate,
+        kind: ToolbarPopoverKind,
         config: &NewsConfig,
+        translation_status: LocalTranslationStatus,
     ) {
-        if let Some(pop) = self.settings_popover.take() {
-            pop.close(window);
-            return;
-        }
-        let mut ui = UiContext::new(window, Arc::clone(theme));
-        let pop = SettingsPopoverDom::open(
-            &mut ui,
-            self.header.settings_btn.root(),
-            tr,
-            config,
-            &self.emit,
-        );
-        self.settings_popover = Some(pop);
+        self.toolbar
+            .toggle_popover(window, theme, tr, kind, config, translation_status);
     }
 
-    pub fn close_settings_popover(&mut self, window: &mut Window) {
-        if let Some(pop) = self.settings_popover.take() {
-            pop.close(window);
-        }
+    pub fn close_toolbar_popover(&mut self, window: &mut Window) {
+        self.toolbar.close_popover(window);
     }
 
-    pub fn on_settings_popover_dismissed(&mut self, pid: PopupId) {
-        if self
-            .settings_popover
-            .as_ref()
-            .is_some_and(|p| p.handle.id() == pid)
-        {
-            self.settings_popover = None;
-        }
+    pub fn close_toolbar_popover_immediately(&mut self, window: &mut Window) {
+        self.toolbar.close_popover_immediately(window);
     }
 
-    pub fn sync_settings_popover(
+    pub fn on_toolbar_popover_dismissed(&mut self, pid: PopupId) {
+        self.toolbar.on_popover_dismissed(pid);
+    }
+
+    pub fn sync_toolbar_popover(
         &mut self,
         window: &mut Window,
         theme: &Theme,
+        tr: &Translate,
         config: &NewsConfig,
+        translation_status: LocalTranslationStatus,
     ) {
-        if let Some(pop) = &mut self.settings_popover {
-            if pop.dismissed.get() || !window.is_alive(pop.handle.panel()) {
-                self.settings_popover = None;
-                return;
-            }
-            pop.sync(window, theme, config);
-        }
+        self.toolbar
+            .sync_popover(window, theme, tr, config, translation_status);
     }
 
     pub fn open_context_menu(

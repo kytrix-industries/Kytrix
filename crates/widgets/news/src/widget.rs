@@ -26,7 +26,7 @@ use widget::{
 use crate::{
     alerts::{NewsAlertBatch, NewsAlertEngine},
     clock::{NewsClock, SystemNewsClock, format_full_timestamp, next_relative_bucket_boundary_ms},
-    config::{NewsConfig, NewsViewMode, NewsWarm},
+    config::{CategoryMask, NewsConfig, NewsViewMode, NewsWarm},
     engine::{DisplayRow, IndexedNewsItem, NewsEngine, quantize_width_px},
     flash::NewsFlashTracker,
     inspector::{
@@ -79,7 +79,7 @@ pub struct NewsWidget {
     last_viewport_height: f32,
     last_scale_milli: u32,
     projection_dirty: bool,
-    header_dirty: bool,
+    toolbar_dirty: bool,
     feed_dirty: bool,
     inspector_dirty: bool,
     force_inspector_rebuild: bool,
@@ -121,7 +121,7 @@ impl NewsWidget {
         self.entitled = None;
         self.next_rel_tick_ms = None;
         self.projection_dirty = true;
-        self.header_dirty = true;
+        self.toolbar_dirty = true;
         self.feed_dirty = true;
         self.inspector_dirty = true;
         self.popover_dirty = true;
@@ -399,53 +399,67 @@ impl NewsWidget {
                         self.search_query = next.clone();
                         self.search_needle_lower = normalize_search_lower(next.as_str());
                         self.projection_dirty = true;
-                        self.header_dirty = true;
+                        self.toolbar_dirty = true;
                         self.feed_dirty = true;
                         self.inspector_dirty = true;
                     }
                 }
-                NewsUiAction::ToggleSettingsPopover => {
+                NewsUiAction::ToggleToolbarPopover(kind) => {
                     if let Some(view) = &mut self.view {
-                        view.toggle_settings_popover(
+                        view.toggle_toolbar_popover(
                             ctx.ui.window,
                             &ctx.ui.theme,
                             tr,
+                            kind,
                             &self.config,
+                            self.translation_status,
                         );
                     }
-                    self.header_dirty = true;
+                    self.toolbar_dirty = true;
                 }
-                NewsUiAction::SettingsPopoverDismissed(pid) => {
+                NewsUiAction::ToolbarPopoverDismissed(pid) => {
                     if let Some(view) = &mut self.view {
-                        view.on_settings_popover_dismissed(pid);
+                        view.on_toolbar_popover_dismissed(pid);
                     }
-                    self.header_dirty = true;
+                    self.toolbar_dirty = true;
                 }
                 NewsUiAction::ViewModeChanged(mode) => {
                     if self.config.view_mode != mode {
                         self.config.view_mode = mode;
                         self.engine.clear_exact_heights();
                         self.projection_dirty = true;
+                        self.toolbar_dirty = true;
                         self.feed_dirty = true;
-                        self.popover_dirty = true;
                         ctx.mark_config_dirty();
                     }
                 }
                 NewsUiAction::ToggleCategoryFlag(kind) => {
                     self.config.categories = self.config.categories.toggle(kind);
                     self.projection_dirty = true;
-                    self.header_dirty = true;
+                    self.toolbar_dirty = true;
                     self.feed_dirty = true;
                     self.popover_dirty = true;
                     ctx.mark_config_dirty();
                 }
+                NewsUiAction::ResetCategories => {
+                    if !self.config.categories.is_all() {
+                        self.config.categories = CategoryMask::ALL;
+                        self.projection_dirty = true;
+                        self.toolbar_dirty = true;
+                        self.feed_dirty = true;
+                        self.popover_dirty = true;
+                        ctx.mark_config_dirty();
+                    }
+                }
                 NewsUiAction::ToggleSoundEnabled => {
                     self.config.alerts.sound_enabled = !self.config.alerts.sound_enabled;
+                    self.toolbar_dirty = true;
                     self.popover_dirty = true;
                     ctx.mark_config_dirty();
                 }
                 NewsUiAction::ToggleToastEnabled => {
                     self.config.alerts.toast_enabled = !self.config.alerts.toast_enabled;
+                    self.toolbar_dirty = true;
                     self.popover_dirty = true;
                     ctx.mark_config_dirty();
                 }
@@ -504,7 +518,7 @@ impl NewsWidget {
                             self.search_query = SmolStr::default();
                             self.search_needle_lower = SmolStr::default();
                             self.projection_dirty = true;
-                            self.header_dirty = true;
+                            self.toolbar_dirty = true;
                             self.feed_dirty = true;
                             self.inspector_dirty = true;
                         } else if let Some(view) = &self.view {
@@ -519,7 +533,7 @@ impl NewsWidget {
                         self.search_query = SmolStr::default();
                         self.search_needle_lower = SmolStr::default();
                         self.projection_dirty = true;
-                        self.header_dirty = true;
+                        self.toolbar_dirty = true;
                         self.feed_dirty = true;
                         self.inspector_dirty = true;
                     }
@@ -675,6 +689,7 @@ impl NewsWidget {
                 if self.presentation != InspectorPresentation::Closed {
                     self.inspector_dirty = true;
                 }
+                self.popover_dirty = true;
                 self.feed_dirty = true;
             }
         }
@@ -1133,7 +1148,7 @@ impl Widget for NewsWidget {
             last_viewport_height: 0.0,
             last_scale_milli,
             projection_dirty: true,
-            header_dirty: true,
+            toolbar_dirty: true,
             feed_dirty: true,
             inspector_dirty: true,
             force_inspector_rebuild: false,
@@ -1182,6 +1197,7 @@ impl Widget for NewsWidget {
             &mut ctx.ui,
             init.header_slot,
             init.body_slot,
+            &widget.config,
             locale,
             tr,
             on_action,
@@ -1261,7 +1277,6 @@ impl Widget for NewsWidget {
         let presentation_changed = self.presentation != prev_presentation;
         if panel_w > 1.0 && quantize_width_px(panel_w) != quantize_width_px(self.last_panel_width) {
             self.last_panel_width = panel_w;
-            self.header_dirty = true;
             self.projection_dirty = true;
             if self.presentation != InspectorPresentation::Closed {
                 self.inspector_dirty = true;
@@ -1314,7 +1329,7 @@ impl Widget for NewsWidget {
             && !processed_ui
             && !presentation_changed
             && !self.projection_dirty
-            && !self.header_dirty
+            && !self.toolbar_dirty
             && !self.feed_dirty
             && !self.inspector_dirty
             && !self.popover_dirty
@@ -1346,24 +1361,30 @@ impl Widget for NewsWidget {
             self.schedule_translations(ctx);
         }
 
-        if self.header_dirty
+        if self.toolbar_dirty
             && let Some(view) = &mut self.view
         {
-            view.sync_header(
+            view.sync_toolbar(
                 ctx.ui.window,
                 &ctx.ui.theme,
                 tr,
+                &self.config,
                 self.search_query.as_str(),
-                !self.config.categories.is_all(),
-                false,
+                self.locale,
             );
-            self.header_dirty = false;
+            self.toolbar_dirty = false;
         }
 
         if self.popover_dirty
             && let Some(view) = &mut self.view
         {
-            view.sync_settings_popover(ctx.ui.window, &ctx.ui.theme, &self.config);
+            view.sync_toolbar_popover(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                tr,
+                &self.config,
+                self.translation_status,
+            );
             self.popover_dirty = false;
         }
 
@@ -1523,19 +1544,17 @@ impl Widget for NewsWidget {
                 self.projection_dirty = true;
             }
             view.invalidate_slot_bindings();
-            if view.settings_popover_panel().is_some() {
-                view.close_settings_popover(ctx.ui.window);
-            }
-            view.sync_header(
+            view.close_toolbar_popover_immediately(ctx.ui.window);
+            view.sync_toolbar(
                 ctx.ui.window,
                 &ctx.ui.theme,
                 tr,
+                &self.config,
                 self.search_query.as_str(),
-                !self.config.categories.is_all(),
-                locale_changed,
+                self.locale,
             );
         }
-        self.header_dirty = true;
+        self.toolbar_dirty = true;
         self.feed_dirty = true;
         self.inspector_dirty = true;
         self.force_inspector_rebuild = true;

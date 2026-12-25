@@ -314,6 +314,9 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         "widget.x_feed.no_search_results",
         "widget.x_feed.add_search_result",
         "widget.x_feed.confirm_delete_desc",
+        "widget.news.settings",
+        "widget.news.categories_label",
+        "widget.news.translation_label",
     ] {
         assert!(
             catalog.try_text(Locale::En, removed_key).is_none(),
@@ -630,6 +633,9 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         "widget.fear_and_greed.legend.us_stocks",
         "widget.fear_and_greed.overlay.choose_symbol",
         "widget.fear_and_greed.overlay.symbol_label",
+        "widget.news.ai",
+        "widget.news.filter",
+        "widget.news.reset",
     ] {
         for locale in Locale::ALL {
             let text = catalog
@@ -1019,6 +1025,19 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
             !placeholder.contains("Ctrl+F"),
             "unexpected Ctrl+F hint in widget.crypto_wallets.search_placeholder for {locale:?}: {placeholder}"
         );
+    }
+
+    for (key, en_val, zh_val) in [
+        ("widget.news.ai", "AI", "AI"),
+        ("widget.news.filter", "Filter", "筛选"),
+        ("widget.news.reset", "Reset", "重置"),
+        ("widget.news.alerts_label", "Alerts", "提醒"),
+        ("widget.news.sound_enabled", "Sound alerts", "声音提醒"),
+        ("widget.news.toast_enabled", "Popup alerts", "弹窗提醒"),
+        ("widget.news.auto_translate", "AI translation", "AI 翻译"),
+    ] {
+        assert_eq!(catalog.try_text(Locale::En, key).as_deref(), Some(en_val));
+        assert_eq!(catalog.try_text(Locale::ZhCn, key).as_deref(), Some(zh_val));
     }
 }
 

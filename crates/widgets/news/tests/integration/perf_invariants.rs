@@ -4,25 +4,31 @@ use audio::hub::AudioHub;
 use data_core::download::LocalTranslationStatus;
 use i18n::locale::Locale;
 use kytrix_model::memory::InMemoryKytrixHub;
+use smol_str::SmolStr;
 use ui::{
     event::{InputKind, KeyCode, Modifiers, ScrollDelta, ScrollPhase},
+    kit::icon::IconName,
     math::{LogicalPoint, px},
 };
-use widget::headless::harness::WidgetHarness;
+use widget::headless::{
+    assertions::{assert_contains_text, assert_not_contains_text},
+    harness::WidgetHarness,
+};
 use widget_news::{
     clock::{ManualNewsClock, NewsClock},
-    config::{NewsConfig, NewsViewMode},
+    config::{CategoryMask, NewsConfig, NewsViewMode},
     engine::MAX_SESSION_ITEMS,
+    toolbar::ToolbarPopoverKind,
     view::{news_render_counters, reset_news_render_counters},
 };
 
 use crate::fixtures::{
     MockLocalTranslationService, NewsItemBuilder, assert_no_painted_text_overflow_or_overlap,
-    click_slot_visual, click_text_in_subtree, close_settings_popover, default_now_ms,
-    find_slot_for_wire, first_visible_item_slot, make_1k_news, make_news_harness,
-    make_test_audio_hub, open_settings_popover, push_news_item, push_news_snapshot,
-    right_click_slot, setup_hub, slot_visual_center, slot_visual_rect, wait_for_items,
-    wait_for_subscription, wheel_feed_down, widget_ref,
+    click_slot_visual, click_switch_in_popover, click_text_in_subtree, close_toolbar_popover,
+    default_now_ms, find_slot_for_wire, first_visible_item_slot, make_1k_news, make_news_harness,
+    make_test_audio_hub, open_toolbar_popover, push_news_item, push_news_snapshot,
+    right_click_slot, select_view_mode, setup_hub, slot_visual_center, slot_visual_rect,
+    wait_for_items, wait_for_subscription, wheel_feed_down, widget_ref,
 };
 
 fn build_1k_harness(
@@ -254,7 +260,7 @@ fn row_hover_sweep_zero_layout_zero_paint() {
         assert_eq!(h.dom_nodes().len(), base_nodes);
     }
     let counters = news_render_counters();
-    assert_eq!(counters.header_rebuilds, 0);
+    assert_eq!(counters.toolbar_rebuilds, 0);
     assert_eq!(counters.slot_pool_rebuilds, 0);
     assert_eq!(counters.slot_layout_mutations, 0);
 }
@@ -339,11 +345,11 @@ fn relative_clock_1hz_tick_zero_layout_and_parked_paint() {
 }
 
 #[test]
-fn search_and_category_filter_zero_header_zero_pool_rebuild() {
+fn search_and_category_filter_zero_toolbar_zero_pool_rebuild() {
     let (mut h, _, _, _) = build_1k_harness((960.0, 700.0), NewsViewMode::Feed, None);
     reset_news_render_counters();
 
-    let search_input = widget_ref(&h).view().expect("view").header_search_node();
+    let search_input = widget_ref(&h).view().expect("view").search_input_node();
     h.click_node(search_input);
     h.pump_frames(2, 16.6);
     for ch in ["b", "i", "t", "c", "o", "i", "n"] {
@@ -357,15 +363,15 @@ fn search_and_category_filter_zero_header_zero_pool_rebuild() {
     }
     h.pump_until_idle(20);
 
-    let pop = open_settings_popover(&mut h);
-    click_text_in_subtree(&mut h, pop, "Crypto");
-    click_text_in_subtree(&mut h, pop, "Political");
-    click_text_in_subtree(&mut h, pop, "Crypto");
-    click_text_in_subtree(&mut h, pop, "Political");
-    close_settings_popover(&mut h);
+    let pop = open_toolbar_popover(&mut h, ToolbarPopoverKind::Filter);
+    click_switch_in_popover(&mut h, pop, "Crypto");
+    click_switch_in_popover(&mut h, pop, "Political");
+    click_switch_in_popover(&mut h, pop, "Crypto");
+    click_switch_in_popover(&mut h, pop, "Political");
+    close_toolbar_popover(&mut h);
 
     let counters = news_render_counters();
-    assert_eq!(counters.header_rebuilds, 0);
+    assert_eq!(counters.toolbar_rebuilds, 0);
     assert_eq!(counters.slot_pool_rebuilds, 0);
 }
 
@@ -444,20 +450,27 @@ fn overlays_open_close_5x_zero_node_leak() {
     let base_nodes = h.dom_nodes().len();
     assert_eq!(h.window().open_overlay_count(), 0);
 
-    let settings_btn = widget_ref(&h).view().expect("view").settings_trigger_node();
+    let view = widget_ref(&h).view().expect("view");
+    let triggers = [
+        view.filter_trigger_node(),
+        view.alerts_trigger_node(),
+        view.ai_trigger_node(),
+    ];
 
     for iter in 0..5 {
-        h.click_node(settings_btn);
-        h.pump_until_idle(30);
-        assert!(h.window().open_overlay_count() >= 1);
-        h.key_tap(KeyCode::Escape, Modifiers::empty());
-        h.pump_until_idle(30);
-        assert_eq!(h.window().open_overlay_count(), 0);
-        assert_eq!(
-            h.dom_nodes().len(),
-            base_nodes,
-            "settings popover leaked nodes at iter {iter}"
-        );
+        for btn in triggers {
+            h.click_node(btn);
+            h.pump_until_idle(30);
+            assert!(h.window().open_overlay_count() >= 1);
+            h.key_tap(KeyCode::Escape, Modifiers::empty());
+            h.pump_until_idle(30);
+            assert_eq!(h.window().open_overlay_count(), 0);
+            assert_eq!(
+                h.dom_nodes().len(),
+                base_nodes,
+                "toolbar popover leaked nodes at iter {iter}"
+            );
+        }
 
         let slot = first_visible_item_slot(&h);
         right_click_slot(&mut h, slot);
@@ -503,15 +516,15 @@ fn async_translation_and_stale_generation_drop() {
     h.pump_until_idle(20);
 
     reset_news_render_counters();
-    let pop = open_settings_popover(&mut h);
-    click_text_in_subtree(&mut h, pop, "自动翻译");
-    close_settings_popover(&mut h);
+    let pop = open_toolbar_popover(&mut h, ToolbarPopoverKind::Ai);
+    click_switch_in_popover(&mut h, pop, "AI 翻译");
+    close_toolbar_popover(&mut h);
     h.pump_until(Duration::from_secs(3), |_| translator.calls() > 0);
     h.pump_until_idle(40);
 
     let counters = news_render_counters();
     assert_eq!(counters.slot_pool_rebuilds, 0);
-    assert_eq!(counters.header_rebuilds, 0);
+    assert_eq!(counters.toolbar_rebuilds, 0);
 
     translator.reset_calls();
     translator.set_delay(Some(Duration::from_millis(200)));
@@ -564,7 +577,7 @@ fn burst_20_live_alerts_coalesce_to_single_toast_and_unmount_cancels() {
         h.spy.toasts().len()
     );
 
-    let _ = open_settings_popover(&mut h);
+    let _ = open_toolbar_popover(&mut h, ToolbarPopoverKind::Alerts);
     let empty_ws = {
         let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
         h.manager
@@ -575,4 +588,282 @@ fn burst_20_live_alerts_coalesce_to_single_toast_and_unmount_cancels() {
     assert_eq!(h.window().open_overlay_count(), 0);
     assert!(h.window().children(h.window().portal_root()).is_empty());
     let _ = empty_ws;
+}
+
+#[test]
+fn toolbar_view_mode_segmented_switch_zero_toolbar_zero_pool_rebuild() {
+    let (mut h, _, _, _) = build_1k_harness((960.0, 700.0), NewsViewMode::Feed, None);
+    h.pump_until_idle(60);
+    let base_nodes = h.dom_nodes().len();
+    reset_news_render_counters();
+
+    for step in 0..6 {
+        let target = if step % 2 == 0 {
+            NewsViewMode::Headlines
+        } else {
+            NewsViewMode::Feed
+        };
+        select_view_mode(&mut h, target);
+        assert_eq!(widget_ref(&h).config_ref().view_mode, target);
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+        assert_no_painted_text_overflow_or_overlap(&h);
+    }
+
+    let counters = news_render_counters();
+    assert_eq!(counters.toolbar_rebuilds, 0);
+    assert_eq!(counters.slot_pool_rebuilds, 0);
+    assert_eq!(counters.popover_rebuilds, 0);
+}
+
+#[test]
+fn toolbar_filter_inline_label_tabular_paint_only_and_reset_zero_rebuild() {
+    let (mut h, _, _, _) = build_1k_harness((960.0, 700.0), NewsViewMode::Feed, None);
+    h.pump_until_idle(60);
+    let filter_btn = widget_ref(&h).view().expect("view").filter_trigger_node();
+    reset_news_render_counters();
+
+    let pop = open_toolbar_popover(&mut h, ToolbarPopoverKind::Filter);
+    click_switch_in_popover(&mut h, pop, "General");
+    assert_eq!(
+        widget_ref(&h)
+            .view()
+            .expect("view")
+            .filter_inline_label_text(h.window())
+            .as_deref(),
+        Some("1")
+    );
+    let w1 = h.rect_of(filter_btn).size.width.value();
+
+    click_switch_in_popover(&mut h, pop, "Crypto");
+    assert_eq!(
+        widget_ref(&h)
+            .view()
+            .expect("view")
+            .filter_inline_label_text(h.window())
+            .as_deref(),
+        Some("2")
+    );
+    let w2 = h.rect_of(filter_btn).size.width.value();
+
+    click_switch_in_popover(&mut h, pop, "Political");
+    assert_eq!(
+        widget_ref(&h)
+            .view()
+            .expect("view")
+            .filter_inline_label_text(h.window())
+            .as_deref(),
+        Some("3")
+    );
+    let w3 = h.rect_of(filter_btn).size.width.value();
+
+    assert!(
+        (w1 - w2).abs() < 0.05 && (w2 - w3).abs() < 0.05,
+        "tabular inline_label width changed across 1/2/3: w1={w1} w2={w2} w3={w3}"
+    );
+
+    click_text_in_subtree(&mut h, pop, "Reset");
+    assert_eq!(widget_ref(&h).config_ref().categories, CategoryMask::ALL);
+    assert_eq!(
+        widget_ref(&h)
+            .view()
+            .expect("view")
+            .filter_inline_label_text(h.window()),
+        None
+    );
+    close_toolbar_popover(&mut h);
+
+    let counters = news_render_counters();
+    assert_eq!(counters.toolbar_rebuilds, 0);
+    assert_eq!(counters.popover_rebuilds, 1);
+    assert_eq!(counters.slot_pool_rebuilds, 0);
+}
+
+#[test]
+fn toolbar_alerts_bell_icon_swap_zero_layout_zero_rebuild() {
+    let (mut h, _, _, _) = build_1k_harness((960.0, 700.0), NewsViewMode::Feed, None);
+    h.pump_until_idle(60);
+    let alerts_btn = widget_ref(&h).view().expect("view").alerts_trigger_node();
+    let base_rect = h.rect_of(alerts_btn);
+    assert!((base_rect.size.width.value() - 24.0).abs() <= 0.5);
+    assert!((base_rect.size.height.value() - 24.0).abs() <= 0.5);
+
+    let pop = open_toolbar_popover(&mut h, ToolbarPopoverKind::Alerts);
+    reset_news_render_counters();
+
+    click_switch_in_popover(&mut h, pop, "Sound alerts");
+    assert_eq!(
+        widget_ref(&h).view().expect("view").alerts_button_icon(),
+        Some(IconName::Bell)
+    );
+    click_switch_in_popover(&mut h, pop, "Popup alerts");
+    assert_eq!(
+        widget_ref(&h).view().expect("view").alerts_button_icon(),
+        Some(IconName::BellSlash)
+    );
+    let r_slash = h.rect_of(alerts_btn);
+    assert!((r_slash.size.width.value() - 24.0).abs() <= 0.5);
+    assert!((r_slash.size.height.value() - 24.0).abs() <= 0.5);
+
+    click_switch_in_popover(&mut h, pop, "Sound alerts");
+    assert_eq!(
+        widget_ref(&h).view().expect("view").alerts_button_icon(),
+        Some(IconName::Bell)
+    );
+    let r_bell = h.rect_of(alerts_btn);
+    assert!((r_bell.size.width.value() - 24.0).abs() <= 0.5);
+    assert!((r_bell.size.height.value() - 24.0).abs() <= 0.5);
+
+    close_toolbar_popover(&mut h);
+    let counters = news_render_counters();
+    assert_eq!(counters.toolbar_rebuilds, 0);
+    assert_eq!(counters.popover_rebuilds, 0);
+    assert_eq!(counters.slot_pool_rebuilds, 0);
+}
+
+#[test]
+fn toolbar_all_popovers_cycle_zero_node_leak_and_clean_unmount() {
+    let (mut h, _, _, _) = build_1k_harness((960.0, 700.0), NewsViewMode::Feed, None);
+    h.pump_until_idle(60);
+    let base_nodes = h.dom_nodes().len();
+
+    for iter in 0..5 {
+        for kind in [
+            ToolbarPopoverKind::Filter,
+            ToolbarPopoverKind::Alerts,
+            ToolbarPopoverKind::Ai,
+        ] {
+            let pop = open_toolbar_popover(&mut h, kind);
+            assert!(h.window().is_alive(pop));
+            close_toolbar_popover(&mut h);
+            assert_eq!(h.window().open_overlay_count(), 0);
+            assert!(h.window().children(h.window().portal_root()).is_empty());
+            assert_eq!(
+                h.dom_nodes().len(),
+                base_nodes,
+                "popover {kind:?} leaked nodes at iter {iter}"
+            );
+        }
+    }
+
+    let news_ws = h.manager.entries()[0].id.clone();
+    let empty_ws = {
+        let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        h.manager
+            .add_workspace("EmptyClean", window, reactive, &h.registry, &h.host)
+            .expect("empty ws")
+    };
+    h.pump_until_idle(40);
+
+    for kind in [
+        ToolbarPopoverKind::Filter,
+        ToolbarPopoverKind::Alerts,
+        ToolbarPopoverKind::Ai,
+    ] {
+        {
+            let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
+            assert!(
+                h.manager
+                    .switch_workspace(&news_ws, window, reactive, &h.registry, &h.host)
+            );
+        }
+        h.primary_pane = h.manager.stage().pane_ids()[0].clone();
+        h.pump_until_idle(40);
+        let _ = open_toolbar_popover(&mut h, kind);
+        assert!(h.window().open_overlay_count() >= 1);
+
+        {
+            let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
+            assert!(
+                h.manager
+                    .switch_workspace(&empty_ws, window, reactive, &h.registry, &h.host)
+            );
+        }
+        h.pump_until_idle(40);
+        assert_eq!(h.window().open_overlay_count(), 0);
+        assert!(h.window().children(h.window().portal_root()).is_empty());
+        assert!(!h.window().has_active_animations());
+    }
+}
+
+#[test]
+fn toolbar_locale_switch_and_live_ai_status_sync_zero_rebuild() {
+    let translator = Arc::new(MockLocalTranslationService::new(
+        LocalTranslationStatus::ModelNotLoaded,
+    ));
+    let (mut h, _, _, _) = build_1k_harness(
+        (960.0, 700.0),
+        NewsViewMode::Feed,
+        Some(Arc::clone(&translator)),
+    );
+    h.pump_until_idle(40);
+    reset_news_render_counters();
+
+    let view = widget_ref(&h).view().expect("view");
+    let seg_btns = view.view_mode_buttons().to_vec();
+    let search_node = view.search_input_node();
+    let filter_btn = view.filter_trigger_node();
+    let alerts_btn = view.alerts_trigger_node();
+    let ai_btn = view.ai_trigger_node();
+
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(20);
+    assert_eq!(h.window().tooltip(seg_btns[0]), Some("标题与内容"));
+    assert_eq!(h.window().tooltip(seg_btns[1]), Some("仅标题"));
+    assert_eq!(h.window().tooltip(filter_btn), Some("筛选"));
+    assert_eq!(h.window().tooltip(alerts_btn), Some("提醒"));
+    assert_eq!(h.window().tooltip(ai_btn), Some("AI"));
+    assert_eq!(h.window().a11y_label(search_node), Some("搜索快讯... (/)"));
+
+    h.set_language(Locale::En);
+    h.pump_until_idle(20);
+    assert_eq!(h.window().tooltip(seg_btns[0]), Some("Title & content"));
+    assert_eq!(h.window().tooltip(seg_btns[1]), Some("Headlines only"));
+    assert_eq!(h.window().tooltip(filter_btn), Some("Filter"));
+    assert_eq!(h.window().tooltip(alerts_btn), Some("Alerts"));
+    assert_eq!(h.window().tooltip(ai_btn), Some("AI"));
+    assert_eq!(
+        h.window().a11y_label(search_node),
+        Some("Search news... (/)")
+    );
+    assert_eq!(news_render_counters().toolbar_rebuilds, 0);
+
+    let _ = open_toolbar_popover(&mut h, ToolbarPopoverKind::Ai);
+    assert_contains_text(
+        h.window(),
+        "Download and select a translation model in Settings → AI → Translation.",
+    );
+    reset_news_render_counters();
+
+    translator.set_status(LocalTranslationStatus::Ready);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).translation_status() == LocalTranslationStatus::Ready
+    });
+    h.pump_until_idle(20);
+    assert_not_contains_text(
+        h.window(),
+        "Download and select a translation model in Settings → AI → Translation.",
+    );
+
+    translator.set_status(LocalTranslationStatus::Unavailable);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).translation_status() == LocalTranslationStatus::Unavailable
+    });
+    h.pump_until_idle(20);
+    assert_contains_text(h.window(), "Local AI translation is unavailable");
+
+    translator.set_status(LocalTranslationStatus::Loading);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).translation_status() == LocalTranslationStatus::Loading
+    });
+    h.pump_until_idle(20);
+    assert_contains_text(
+        h.window(),
+        "Download and select a translation model in Settings → AI → Translation.",
+    );
+
+    let counters = news_render_counters();
+    assert_eq!(counters.popover_rebuilds, 0);
+    assert_eq!(counters.toolbar_rebuilds, 0);
+    close_toolbar_popover(&mut h);
+    let _ = SmolStr::new_static("");
 }

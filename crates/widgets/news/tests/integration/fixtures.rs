@@ -45,8 +45,9 @@ use widget::{
 };
 use widget_news::{
     clock::{ManualNewsClock, NewsClock},
-    config::NewsConfig,
+    config::{NewsConfig, NewsViewMode},
     sound::NEWS_SOUND_CUES,
+    toolbar::ToolbarPopoverKind,
     widget::NewsWidget,
 };
 
@@ -435,30 +436,92 @@ pub fn node_by_a11y_label(h: &WidgetHarness, label_needle: &str) -> NodeId {
         .id
 }
 
-pub fn open_settings_popover(h: &mut WidgetHarness) -> NodeId {
+pub fn open_toolbar_popover(h: &mut WidgetHarness, kind: ToolbarPopoverKind) -> NodeId {
     let view = widget_ref(h).view().expect("view");
-    if let Some(panel) = view.settings_popover_panel() {
+    if view.active_toolbar_popover_kind() == Some(kind)
+        && let Some(panel) = view.active_toolbar_popover_panel()
+    {
         return panel;
     }
-    let btn = view.settings_trigger_node();
+    if view.active_toolbar_popover_panel().is_some() {
+        close_toolbar_popover(h);
+    }
+    let view = widget_ref(h).view().expect("view");
+    let btn = match kind {
+        ToolbarPopoverKind::Filter => view.filter_trigger_node(),
+        ToolbarPopoverKind::Alerts => view.alerts_trigger_node(),
+        ToolbarPopoverKind::Ai => view.ai_trigger_node(),
+    };
     h.click_node(btn);
     h.pump_until_idle(60);
-    widget_ref(h)
-        .view()
-        .expect("view")
-        .settings_popover_panel()
-        .expect("settings popover open")
+    let view = widget_ref(h).view().expect("view");
+    assert_eq!(view.active_toolbar_popover_kind(), Some(kind));
+    view.active_toolbar_popover_panel()
+        .expect("toolbar popover open")
 }
 
-pub fn close_settings_popover(h: &mut WidgetHarness) {
+pub fn close_toolbar_popover(h: &mut WidgetHarness) {
     if widget_ref(h)
         .view()
-        .and_then(|v| v.settings_popover_panel())
+        .and_then(|v| v.active_toolbar_popover_panel())
         .is_some()
     {
         h.key_tap(KeyCode::Escape, Modifiers::empty());
         h.pump_until_idle(60);
     }
+}
+
+pub fn select_view_mode(h: &mut WidgetHarness, mode: NewsViewMode) {
+    let idx = match mode {
+        NewsViewMode::Feed => 0,
+        NewsViewMode::Headlines => 1,
+    };
+    let btn = widget_ref(h).view().expect("view").view_mode_buttons()[idx];
+    h.click_node(btn);
+    h.pump_until_idle(60);
+}
+
+pub fn click_switch_in_popover(h: &mut WidgetHarness, popover_panel: NodeId, a11y_label: &str) {
+    let nodes = h.dom_nodes();
+    let label_node = nodes
+        .iter()
+        .find(|n| {
+            n.visible
+                && n.kind == "Text"
+                && is_descendant(h.window(), n.id, popover_panel)
+                && n.text.as_deref() == Some(a11y_label)
+        })
+        .unwrap_or_else(|| {
+            panic!("no visible SettingRow label {a11y_label:?} inside {popover_panel:?}")
+        })
+        .id;
+    let switch_node = nodes
+        .iter()
+        .find(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, popover_panel)
+                && n.a11y_role == Some(accesskit::Role::Switch)
+                && n.a11y_label.as_deref() == Some(a11y_label)
+        })
+        .unwrap_or_else(|| {
+            panic!("no visible Switch with a11y_label {a11y_label:?} inside {popover_panel:?}")
+        })
+        .id;
+    let lr = h.rect_of(label_node);
+    let sr = h.rect_of(switch_node);
+    assert!(
+        lr.origin.x.value() + lr.size.width.value() <= sr.origin.x.value() + 1.0,
+        "SettingRow label {a11y_label:?} overlaps switch: label={lr:?} switch={sr:?}"
+    );
+    let l_cy = lr.origin.y.value() + lr.size.height.value() * 0.5;
+    let s_cy = sr.origin.y.value() + sr.size.height.value() * 0.5;
+    assert!(
+        (l_cy - s_cy).abs() < 8.0,
+        "SettingRow label {a11y_label:?} misaligned with switch: l_cy={l_cy:.1} s_cy={s_cy:.1}"
+    );
+    let (cx, cy) = node_visual_center(h, switch_node);
+    h.click(cx, cy);
+    h.pump_frames(6, 16.6);
 }
 
 pub fn find_slot_for_wire(h: &WidgetHarness, wire_id: &str) -> Option<usize> {

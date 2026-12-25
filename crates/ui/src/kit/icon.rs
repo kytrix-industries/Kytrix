@@ -99,6 +99,7 @@ define_icons! {
         Pause => "pause", Star => "star", Translate => "translate", Prohibit => "prohibit",
         Image => "image", Quotes => "quotes", Rows => "rows", Cards => "cards",
         Faders => "faders", GearSix => "gear-six",
+        List => "list", Article => "article", Sparkle => "sparkle",
     }
     phosphor_fill {
         StarFill => "star-fill",

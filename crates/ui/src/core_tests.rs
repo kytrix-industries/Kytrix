@@ -2484,6 +2484,9 @@ fn resource_manager_image_decoding_icc_exif_svg_and_lru_eviction() {
         IconName::Translate,
         IconName::Prohibit,
         IconName::Faders,
+        IconName::List,
+        IconName::Article,
+        IconName::Sparkle,
     ] {
         assert_eq!(IconName::from_resource_id(icon.resource_id()), Some(icon));
         assert!(icon.svg_source().contains("<svg"));

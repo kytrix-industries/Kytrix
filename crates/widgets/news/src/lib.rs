@@ -7,6 +7,7 @@ pub mod inspector;
 pub mod service;
 pub mod sound;
 pub mod text;
+pub mod toolbar;
 pub mod translation;
 pub mod view;
 pub mod widget;
@@ -27,5 +28,7 @@ mod service_tests;
 mod sound_tests;
 #[cfg(test)]
 mod text_tests;
+#[cfg(test)]
+mod toolbar_tests;
 #[cfg(test)]
 mod translation_tests;

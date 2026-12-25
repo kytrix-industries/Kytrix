@@ -17,7 +17,10 @@ use ui::{
 use widget::{
     contract::Widget,
     descriptor::InstrumentRole,
-    headless::assertions::{assert_contains_text, assert_not_contains_text},
+    headless::{
+        assertions::{assert_contains_text, assert_not_contains_text},
+        harness::WidgetHarness,
+    },
     persistence::{
         VersionedWidgetConfig, WidgetConfig, WidgetConfigSchemaVersion, decode_or_default,
     },
@@ -29,18 +32,19 @@ use widget_news::{
     inspector::{InspectorPresentation, compute_dock_width, format_copy_payload},
     sound::{CUE_NEWS_ALERT, STANDARD_COOLDOWN_MS},
     text::{DAY_HEADER_HEIGHT_PX, estimate_row_shape_with_metrics},
+    toolbar::ToolbarPopoverKind,
     translation::TranslationEntryState,
     widget::NewsWidget,
 };
 
 use crate::fixtures::{
     MockLocalTranslationService, NewsItemBuilder, assert_no_painted_text_overflow_or_overlap,
-    click_slot_visual, click_text_in_subtree, close_settings_popover, default_now_ms,
-    entitled_session, find_scroll_viewport, find_slot_for_wire, first_visible_item_slot,
-    is_descendant, make_1k_news, make_news_harness, make_test_audio_hub, node_by_a11y_label,
-    node_visual_center, open_settings_popover, push_news_item, push_news_snapshot,
-    right_click_slot, setup_hub, slot_visual_center, slot_visual_rect, wait_for_items,
-    wait_for_subscription, wheel_feed_down, widget_ref,
+    click_slot_visual, click_switch_in_popover, click_text_in_subtree, close_toolbar_popover,
+    default_now_ms, entitled_session, find_scroll_viewport, find_slot_for_wire,
+    first_visible_item_slot, is_descendant, make_1k_news, make_news_harness, make_test_audio_hub,
+    node_by_a11y_label, node_visual_center, open_toolbar_popover, push_news_item,
+    push_news_snapshot, right_click_slot, select_view_mode, setup_hub, slot_visual_center,
+    slot_visual_rect, wait_for_items, wait_for_subscription, wheel_feed_down, widget_ref,
 };
 
 #[test]
@@ -425,9 +429,9 @@ fn local_ai_translation_ui_locale_skip_bilingual_cancel_and_passive_no_model() {
     h.pump_until_idle(20);
     translator.reset_calls();
 
-    let pop = open_settings_popover(&mut h);
-    click_text_in_subtree(&mut h, pop, "自动翻译");
-    close_settings_popover(&mut h);
+    let pop = open_toolbar_popover(&mut h, ToolbarPopoverKind::Ai);
+    click_switch_in_popover(&mut h, pop, "AI 翻译");
+    close_toolbar_popover(&mut h);
 
     h.pump_until(Duration::from_secs(3), |harness| {
         matches!(
@@ -709,17 +713,17 @@ fn gate2_regressions_long_body_clamp_warm_and_account_bleed() {
     h.key_tap(KeyCode::Escape, Modifiers::empty());
     h.pump_until_idle(40);
 
-    let pop = open_settings_popover(&mut h);
-    click_text_in_subtree(&mut h, pop, "Crypto");
+    let pop = open_toolbar_popover(&mut h, ToolbarPopoverKind::Filter);
+    click_switch_in_popover(&mut h, pop, "Crypto");
     assert_eq!(
         widget_ref(&h).config_ref().categories,
         CategoryMask::ALL.without(NewsKind::Crypto)
     );
     assert_not_contains_text(h.window(), "emergency facility");
-    click_text_in_subtree(&mut h, pop, "Crypto");
+    click_switch_in_popover(&mut h, pop, "Crypto");
     assert_eq!(widget_ref(&h).config_ref().categories, CategoryMask::ALL);
     assert_contains_text(h.window(), "emergency facility");
-    close_settings_popover(&mut h);
+    close_toolbar_popover(&mut h);
 
     let mut deep_snap = make_1k_news(now);
     deep_snap[999] = NewsItemBuilder::new(
@@ -734,7 +738,7 @@ fn gate2_regressions_long_body_clamp_warm_and_account_bleed() {
     h.pump_until_idle(60);
     assert!(widget_ref(&h).scroll_y() > 500.0);
 
-    let search_node = widget_ref(&h).view().expect("view").header_search_node();
+    let search_node = widget_ref(&h).view().expect("view").search_input_node();
     {
         let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
         win.set_editor_text_undoable(search_node, "needle_xyz_999", true);
@@ -752,9 +756,7 @@ fn gate2_regressions_long_body_clamp_warm_and_account_bleed() {
     wheel_feed_down(&mut h, 14, 240.0);
     h.pump_until_idle(60);
 
-    let pop_vm = open_settings_popover(&mut h);
-    click_text_in_subtree(&mut h, pop_vm, "Headlines only");
-    close_settings_popover(&mut h);
+    select_view_mode(&mut h, NewsViewMode::Headlines);
     assert_eq!(
         widget_ref(&h).config_ref().view_mode,
         NewsViewMode::Headlines
@@ -789,8 +791,39 @@ fn gate2_regressions_long_body_clamp_warm_and_account_bleed() {
     assert!(widget_ref(&h).engine().items.is_empty());
 }
 
+fn icon_in_subtree(h: &WidgetHarness, root: ui::tree::NodeId) -> Option<IconName> {
+    h.dom_nodes().into_iter().find_map(|n| {
+        (n.visible && n.kind == "Image" && is_descendant(h.window(), n.id, root))
+            .then(|| {
+                h.window()
+                    .image_content(n.id)
+                    .and_then(|ic| IconName::from_resource_id(ic.resource_id))
+            })
+            .flatten()
+    })
+}
+
+fn assert_no_horizontal_separators(h: &WidgetHarness, root: ui::tree::NodeId) {
+    let divider_col = Theme::dark().palette.divider;
+    for dn in h.dom_nodes() {
+        if !dn.visible || dn.kind != "Box" || !is_descendant(h.window(), dn.id, root) {
+            continue;
+        }
+        let is_sep = dn.height <= 1.5
+            && dn.width > 20.0
+            && h.window()
+                .visual_style(dn.id)
+                .is_some_and(|v| v.background == divider_col);
+        assert!(
+            !is_sep,
+            "unexpected Separator inside popover {root:?}: node={:?} w={:.1} h={:.1}",
+            dn.id, dn.width, dn.height
+        );
+    }
+}
+
 #[test]
-fn pane_header_layout_no_toolbar_and_faders_popover() {
+fn pane_header_empty_and_full_width_toolbar_geometry() {
     let now = default_now_ms();
     let hub = setup_hub();
     let clock = Arc::new(ManualNewsClock::new(now));
@@ -808,74 +841,151 @@ fn pane_header_layout_no_toolbar_and_faders_popover() {
     wait_for_subscription(&mut h, &hub, 1);
     push_news_snapshot(
         &hub,
-        vec![NewsItemBuilder::new("hdr_1", now.as_i64() - 5_000, "Header layout check").build()],
+        vec![
+            NewsItemBuilder::new("hdr_1", now.as_i64() - 5_000, "Toolbar layout check")
+                .title(Some("Toolbar Title"))
+                .build(),
+        ],
     );
     wait_for_items(&mut h, 1);
 
     let view = widget_ref(&h).view().expect("view");
-    let body_root = view.body_root();
-    let search_root = view.header_search_root();
-    let settings_btn = view.settings_trigger_node();
+    let header_slot = view.header_slot_node();
+    assert!(
+        h.window().children(header_slot).is_empty(),
+        "PaneHeader header_slot must remain empty"
+    );
 
-    assert!(!is_descendant(h.window(), search_root, body_root));
-    assert!(!is_descendant(h.window(), settings_btn, body_root));
-
-    let search_parent = h.window().parent(search_root).expect("search wrap");
-    let slot = h.window().parent(search_parent).expect("trailing slot");
-    assert_eq!(h.window().children(slot), vec![search_parent, settings_btn]);
-
-    let sr = h.rect_of(search_root);
-    let br = h.rect_of(settings_btn);
-    assert!(sr.origin.x.value() + sr.size.width.value() <= br.origin.x.value() + 1.0);
-    let s_cy = sr.origin.y.value() + sr.size.height.value() * 0.5;
-    let b_cy = br.origin.y.value() + br.size.height.value() * 0.5;
-    assert!((s_cy - b_cy).abs() < 2.0);
-
-    let body_texts: Vec<String> = h
-        .dom_nodes()
-        .into_iter()
-        .filter(|n| n.visible && is_descendant(h.window(), n.id, body_root))
-        .filter_map(|n| n.text)
-        .collect();
-    for removed in ["All", "Filter", "Alerts", "Pause", "Headlines", "Feed"] {
-        assert!(
-            !body_texts.iter().any(|t| t == removed),
-            "unexpected toolbar label {removed:?} inside body: {body_texts:?}"
-        );
+    assert_not_contains_text(h.window(), "Settings");
+    assert_not_contains_text(h.window(), "设置");
+    for dn in h.dom_nodes() {
+        if dn.kind == "Image"
+            && let Some(ic) = h.window().image_content(dn.id)
+        {
+            assert_ne!(
+                IconName::from_resource_id(ic.resource_id),
+                Some(IconName::Faders),
+                "IconName::Faders must not exist anywhere in DOM"
+            );
+        }
     }
 
+    let body_root = view.body_root();
+    let toolbar_root = view.toolbar_root();
+    let toolbar_row = view.toolbar_row();
+    let content_row = view.content_row_node();
     assert_eq!(
-        h.dom_nodes()
-            .into_iter()
-            .find(|n| n.id == settings_btn)
-            .and_then(|n| n.a11y_expanded),
-        Some(false)
+        h.window().children(body_root),
+        vec![toolbar_root, content_row]
     );
-    assert_no_painted_text_overflow_or_overlap(&h);
-
-    let pop = open_settings_popover(&mut h);
-    assert!(h.window().is_alive(pop));
     assert_eq!(
-        h.dom_nodes()
-            .into_iter()
-            .find(|n| n.id == settings_btn)
-            .and_then(|n| n.a11y_expanded),
-        Some(true)
+        h.window().a11y_role(toolbar_row),
+        Some(accesskit::Role::Toolbar)
     );
-    assert_no_painted_text_overflow_or_overlap(&h);
 
-    close_settings_popover(&mut h);
+    let tb_rect = h.rect_of(toolbar_root);
+    let body_rect = h.rect_of(body_root);
+    let cr_rect = h.rect_of(content_row);
     assert!(
-        widget_ref(&h)
-            .view()
-            .expect("view")
-            .settings_popover_panel()
-            .is_none()
+        (tb_rect.size.height.value() - 33.0).abs() <= 0.5,
+        "PaneToolbar height must be 33px, got {}",
+        tb_rect.size.height.value()
     );
+    assert!(
+        (tb_rect.size.width.value() - body_rect.size.width.value()).abs() <= 0.5,
+        "PaneToolbar must span full body width"
+    );
+    assert!(
+        tb_rect.origin.y.value() + tb_rect.size.height.value() <= cr_rect.origin.y.value() + 0.5
+    );
+
+    let seg_btn0 = view.view_mode_buttons()[0];
+    let seg_root = h.window().parent(seg_btn0).expect("seg root");
+    let search_root = view.search_input_root();
+    let search_wrap = h.window().parent(search_root).expect("search wrap");
+    let filter_btn = view.filter_trigger_node();
+    let alerts_btn = view.alerts_trigger_node();
+    let ai_btn = view.ai_trigger_node();
+    assert_eq!(
+        h.window().children(toolbar_row),
+        vec![seg_root, search_wrap, filter_btn, alerts_btn, ai_btn]
+    );
+
+    let ordered = [seg_root, search_root, filter_btn, alerts_btn, ai_btn];
+    let mut prev_right = f32::NEG_INFINITY;
+    let first_cy = {
+        let r = h.rect_of(seg_root);
+        r.origin.y.value() + r.size.height.value() * 0.5
+    };
+    for node in ordered {
+        let r = h.rect_of(node);
+        assert!(
+            (r.size.height.value() - 24.0).abs() <= 0.5,
+            "toolbar control {:?} height must be 24px, got {}",
+            node,
+            r.size.height.value()
+        );
+        assert!(
+            r.origin.x.value() >= prev_right - 0.5,
+            "toolbar control {node:?} overlapped or out of order"
+        );
+        let cy = r.origin.y.value() + r.size.height.value() * 0.5;
+        assert!(
+            (cy - first_cy).abs() <= 1.0,
+            "toolbar control {node:?} not vertically centered"
+        );
+        prev_right = r.origin.x.value() + r.size.width.value();
+    }
+
+    let wide_search_w = h.rect_of(search_root).size.width.value();
+    assert!(
+        wide_search_w > 260.0,
+        "wide SearchInput must expand beyond 260px cap, got {wide_search_w:.1}"
+    );
+
+    let slot = find_slot_for_wire(&h, "hdr_1").expect("hdr_1 slot");
+    click_slot_visual(&mut h, slot);
+    let view = widget_ref(&h).view().expect("view");
+    assert!(view.docked_inspector_open());
+    let feed_rect = h.rect_of(view.feed_pane_node());
+    let insp_rect = h.rect_of(view.inspector_slot_node());
+    let tb_dock_rect = h.rect_of(view.toolbar_root());
+    assert!(
+        tb_dock_rect.size.width.value()
+            >= feed_rect.size.width.value() + insp_rect.size.width.value() - 1.0
+    );
+    assert!(
+        tb_dock_rect.origin.y.value() + tb_dock_rect.size.height.value()
+            <= insp_rect.origin.y.value() + 0.5
+    );
+    assert_no_painted_text_overflow_or_overlap(&h);
+
+    let pop = open_toolbar_popover(&mut h, ToolbarPopoverKind::Filter);
+    click_switch_in_popover(&mut h, pop, "General");
+    click_switch_in_popover(&mut h, pop, "Crypto");
+    click_switch_in_popover(&mut h, pop, "Political");
+    close_toolbar_popover(&mut h);
+
+    h.resize(260.0, 560.0);
+    h.pump_until_idle(60);
+    let view_narrow = widget_ref(&h).view().expect("view");
+    let narrow_tb = h.rect_of(view_narrow.toolbar_root());
+    let narrow_body = h.rect_of(view_narrow.body_root());
+    assert!((narrow_tb.size.width.value() - narrow_body.size.width.value()).abs() <= 0.5);
+    let narrow_search_w = h
+        .rect_of(view_narrow.search_input_root())
+        .size
+        .width
+        .value();
+    assert!(
+        narrow_search_w >= 90.0,
+        "at 260px with inline_label='3', SearchInput width must stay >= 90px, got {narrow_search_w:.1}"
+    );
+    assert_no_painted_text_overflow_or_overlap(&h);
 }
 
 #[test]
-fn settings_popover_controls_order_and_persistence() {
+fn toolbar_view_mode_segmented_control_order_icons_tooltips_and_persistence() {
     let now = default_now_ms();
     let hub = setup_hub();
     let clock = Arc::new(ManualNewsClock::new(now));
@@ -883,8 +993,8 @@ fn settings_popover_controls_order_and_persistence() {
 
     let mut h = make_news_harness(
         Arc::clone(&hub),
-        Arc::clone(&clock),
-        Arc::clone(&audio),
+        clock,
+        audio,
         None,
         NewsConfig::default(),
         (960.0, 680.0),
@@ -894,33 +1004,124 @@ fn settings_popover_controls_order_and_persistence() {
     push_news_snapshot(
         &hub,
         vec![
-            NewsItemBuilder::new("cfg_g", now.as_i64() - 10_000, "General item")
-                .kind(NewsKind::General)
-                .build(),
-            NewsItemBuilder::new("cfg_c", now.as_i64() - 5_000, "Crypto item")
-                .kind(NewsKind::Crypto)
+            NewsItemBuilder::new("vm_1", now.as_i64() - 5_000, "View mode body text")
+                .title(Some("View Mode Title"))
                 .build(),
         ],
     );
-    wait_for_items(&mut h, 2);
+    wait_for_items(&mut h, 1);
 
-    let pop = open_settings_popover(&mut h);
-    let ordered_labels = [
-        "View mode",
-        "Headlines only",
-        "Title & content",
-        "Categories",
-        "General",
-        "Crypto",
-        "Political",
-        "Alerts",
-        "Sound alerts",
-        "Toast notifications",
-        "Translation",
-        "Auto-translate",
-    ];
+    let view = widget_ref(&h).view().expect("view");
+    let btns = view.view_mode_buttons().to_vec();
+    assert_eq!(btns.len(), 2);
+    assert!(h.rect_of(btns[0]).origin.x.value() < h.rect_of(btns[1]).origin.x.value());
+    assert_eq!(icon_in_subtree(&h, btns[0]), Some(IconName::Article));
+    assert_eq!(icon_in_subtree(&h, btns[1]), Some(IconName::List));
+    assert_eq!(h.window().tooltip(btns[0]), Some("Title & content"));
+    assert_eq!(h.window().tooltip(btns[1]), Some("Headlines only"));
+
+    let dn0 = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| n.id == btns[0])
+        .expect("btn0");
+    let dn1 = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| n.id == btns[1])
+        .expect("btn1");
+    assert_eq!(dn0.a11y_toggled, Some(accesskit::Toggled::True));
+    assert_eq!(dn1.a11y_toggled, Some(accesskit::Toggled::False));
+    assert_eq!(widget_ref(&h).config_ref().view_mode, NewsViewMode::Feed);
+
+    select_view_mode(&mut h, NewsViewMode::Headlines);
+    assert_eq!(
+        widget_ref(&h).config_ref().view_mode,
+        NewsViewMode::Headlines
+    );
+    let dn0_after = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| n.id == btns[0])
+        .expect("btn0");
+    let dn1_after = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| n.id == btns[1])
+        .expect("btn1");
+    assert_eq!(dn0_after.a11y_toggled, Some(accesskit::Toggled::False));
+    assert_eq!(dn1_after.a11y_toggled, Some(accesskit::Toggled::True));
+
+    let encoded = VersionedWidgetConfig::encode(&widget_ref(&h).config()).expect("encode v3");
+    assert_eq!(encoded.schema_version, WidgetConfigSchemaVersion::new(3));
+    let decoded = decode_or_default::<NewsConfig>(Some(encoded));
+    assert_eq!(decoded.view_mode, NewsViewMode::Headlines);
+
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(20);
+    assert_eq!(h.window().tooltip(btns[0]), Some("标题与内容"));
+    assert_eq!(h.window().tooltip(btns[1]), Some("仅标题"));
+
+    select_view_mode(&mut h, NewsViewMode::Feed);
+    assert_eq!(widget_ref(&h).config_ref().view_mode, NewsViewMode::Feed);
+    assert_no_painted_text_overflow_or_overlap(&h);
+}
+
+#[test]
+fn filter_popover_setting_rows_inline_label_count_reset_and_neutral_button() {
+    let now = default_now_ms();
+    let hub = setup_hub();
+    let clock = Arc::new(ManualNewsClock::new(now));
+    let audio = make_test_audio_hub();
+
+    let mut h = make_news_harness(
+        Arc::clone(&hub),
+        clock,
+        audio,
+        None,
+        NewsConfig::default(),
+        (960.0, 680.0),
+        Some("acct_1"),
+    );
+    wait_for_subscription(&mut h, &hub, 1);
+    push_news_snapshot(
+        &hub,
+        vec![
+            NewsItemBuilder::new("fg_1", now.as_i64() - 1_000, "General dispatch")
+                .kind(NewsKind::General)
+                .build(),
+            NewsItemBuilder::new("fc_1", now.as_i64() - 2_000, "Crypto dispatch")
+                .kind(NewsKind::Crypto)
+                .build(),
+            NewsItemBuilder::new("fp_1", now.as_i64() - 3_000, "Political dispatch")
+                .kind(NewsKind::Political)
+                .build(),
+        ],
+    );
+    wait_for_items(&mut h, 3);
+
+    let p = Theme::dark().palette;
+    let view = widget_ref(&h).view().expect("view");
+    let filter_btn = view.filter_trigger_node();
+    assert_eq!(icon_in_subtree(&h, filter_btn), Some(IconName::Filter));
+    assert_eq!(view.filter_inline_label_text(h.window()), None);
+    let init_r = h.rect_of(filter_btn);
+    assert!((init_r.size.width.value() - 24.0).abs() <= 0.5);
+    assert!((init_r.size.height.value() - 24.0).abs() <= 0.5);
+    assert_eq!(
+        h.window().state_style(filter_btn).unwrap().rest.fill,
+        Some(p.control)
+    );
+
+    let pop = open_toolbar_popover(&mut h, ToolbarPopoverKind::Filter);
+    assert_no_horizontal_separators(&h, pop);
+    assert_eq!(
+        h.window().state_style(filter_btn).unwrap().rest.fill,
+        Some(p.accent_soft)
+    );
+
     let mut prev_y = f32::NEG_INFINITY;
-    for label in ordered_labels {
+    for label in ["Filter", "General", "Crypto", "Political"] {
         let node = h
             .dom_nodes()
             .into_iter()
@@ -929,59 +1130,559 @@ fn settings_popover_controls_order_and_persistence() {
                     && is_descendant(h.window(), n.id, pop)
                     && n.text.as_deref() == Some(label)
             })
-            .unwrap_or_else(|| panic!("missing popover label {label:?}"));
+            .unwrap_or_else(|| panic!("missing filter popover label {label:?}"));
         let (_, cy) = node_visual_center(&h, node.id);
-        assert!(
-            cy >= prev_y,
-            "control {label:?} out of vertical order: cy={cy:.1} < prev_y={prev_y:.1}"
-        );
+        assert!(cy > prev_y, "label {label:?} out of order");
         prev_y = cy;
     }
 
-    click_text_in_subtree(&mut h, pop, "Headlines only");
-    click_text_in_subtree(&mut h, pop, "Crypto");
-    click_text_in_subtree(&mut h, pop, "Sound alerts");
-    click_text_in_subtree(&mut h, pop, "Toast notifications");
-    click_text_in_subtree(&mut h, pop, "Auto-translate");
+    let reset_btn = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, pop)
+                && n.a11y_role == Some(accesskit::Role::Button)
+                && n.a11y_label.as_deref() == Some("Reset")
+        })
+        .expect("Reset button")
+        .id;
+    let disabled_before = h
+        .window()
+        .visual_style(reset_btn)
+        .is_some_and(|v| v.opacity < 0.9);
+    assert!(disabled_before, "Reset must be disabled when all enabled");
+
+    for (cat_label, expected_count) in [("General", "1"), ("Crypto", "2"), ("Political", "3")] {
+        click_switch_in_popover(&mut h, pop, cat_label);
+        assert_eq!(
+            widget_ref(&h)
+                .view()
+                .expect("view")
+                .filter_inline_label_text(h.window())
+                .as_deref(),
+            Some(expected_count)
+        );
+    }
+    let enabled_after = h
+        .window()
+        .visual_style(reset_btn)
+        .is_some_and(|v| v.opacity > 0.99);
+    assert!(enabled_after, "Reset must be enabled when filtered");
     assert_no_painted_text_overflow_or_overlap(&h);
 
-    let expected_cfg = NewsConfig {
-        view_mode: NewsViewMode::Headlines,
-        categories: CategoryMask::ALL.without(NewsKind::Crypto),
-        auto_translate: true,
-        alerts: NewsAlertConfig {
+    close_toolbar_popover(&mut h);
+    assert_eq!(
+        h.window().state_style(filter_btn).unwrap().rest.fill,
+        Some(p.control)
+    );
+    assert_eq!(
+        widget_ref(&h)
+            .view()
+            .expect("view")
+            .filter_inline_label_text(h.window())
+            .as_deref(),
+        Some("3")
+    );
+
+    let pop2 = open_toolbar_popover(&mut h, ToolbarPopoverKind::Filter);
+    click_text_in_subtree(&mut h, pop2, "Reset");
+    assert_eq!(widget_ref(&h).config_ref().categories, CategoryMask::ALL);
+    assert_eq!(
+        widget_ref(&h)
+            .view()
+            .expect("view")
+            .filter_inline_label_text(h.window()),
+        None
+    );
+    let restored_r = h.rect_of(filter_btn);
+    assert!((restored_r.size.width.value() - 24.0).abs() <= 0.5);
+    assert_contains_text(h.window(), "General dispatch");
+    assert_contains_text(h.window(), "Crypto dispatch");
+    assert_contains_text(h.window(), "Political dispatch");
+    close_toolbar_popover(&mut h);
+    assert_eq!(
+        h.window().state_style(filter_btn).unwrap().rest.fill,
+        Some(p.control)
+    );
+
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(20);
+    let pop_zh = open_toolbar_popover(&mut h, ToolbarPopoverKind::Filter);
+    assert_contains_text(h.window(), "筛选");
+    assert_contains_text(h.window(), "重置");
+    click_switch_in_popover(&mut h, pop_zh, "加密货币");
+    assert_eq!(
+        widget_ref(&h)
+            .view()
+            .expect("view")
+            .filter_inline_label_text(h.window())
+            .as_deref(),
+        Some("1")
+    );
+    close_toolbar_popover(&mut h);
+}
+
+#[test]
+fn alerts_popover_setting_rows_bell_slash_threshold_and_neutral_button() {
+    let now = default_now_ms();
+    let hub = setup_hub();
+    let clock = Arc::new(ManualNewsClock::new(now));
+    let audio = make_test_audio_hub();
+
+    let mut h = make_news_harness(
+        Arc::clone(&hub),
+        clock,
+        Arc::clone(&audio),
+        None,
+        NewsConfig::default(),
+        (960.0, 680.0),
+        Some("acct_1"),
+    );
+    wait_for_subscription(&mut h, &hub, 1);
+    push_news_snapshot(
+        &hub,
+        vec![NewsItemBuilder::new("al_1", now.as_i64() - 5_000, "Initial item").build()],
+    );
+    wait_for_items(&mut h, 1);
+
+    let p = Theme::dark().palette;
+    let view = widget_ref(&h).view().expect("view");
+    let alerts_btn = view.alerts_trigger_node();
+    assert_eq!(view.alerts_button_icon(), Some(IconName::Bell));
+    assert_eq!(icon_in_subtree(&h, alerts_btn), Some(IconName::Bell));
+    assert_eq!(
+        h.window().state_style(alerts_btn).unwrap().rest.fill,
+        Some(p.control)
+    );
+
+    let pop = open_toolbar_popover(&mut h, ToolbarPopoverKind::Alerts);
+    assert_no_horizontal_separators(&h, pop);
+    assert_eq!(
+        h.window().state_style(alerts_btn).unwrap().rest.fill,
+        Some(p.accent_soft)
+    );
+    let mut prev_y = f32::NEG_INFINITY;
+    for label in ["Alerts", "Sound alerts", "Popup alerts"] {
+        let node = h
+            .dom_nodes()
+            .into_iter()
+            .find(|n| {
+                n.visible
+                    && is_descendant(h.window(), n.id, pop)
+                    && n.text.as_deref() == Some(label)
+            })
+            .unwrap_or_else(|| panic!("missing alerts popover label {label:?}"));
+        let (_, cy) = node_visual_center(&h, node.id);
+        assert!(cy > prev_y, "label {label:?} out of order");
+        prev_y = cy;
+    }
+
+    click_switch_in_popover(&mut h, pop, "Sound alerts");
+    assert_eq!(
+        widget_ref(&h).view().expect("view").alerts_button_icon(),
+        Some(IconName::Bell)
+    );
+    assert_eq!(icon_in_subtree(&h, alerts_btn), Some(IconName::Bell));
+
+    click_switch_in_popover(&mut h, pop, "Popup alerts");
+    assert_eq!(
+        widget_ref(&h).view().expect("view").alerts_button_icon(),
+        Some(IconName::BellSlash)
+    );
+    assert_eq!(icon_in_subtree(&h, alerts_btn), Some(IconName::BellSlash));
+
+    click_switch_in_popover(&mut h, pop, "Sound alerts");
+    assert_eq!(
+        widget_ref(&h).view().expect("view").alerts_button_icon(),
+        Some(IconName::Bell)
+    );
+
+    click_switch_in_popover(&mut h, pop, "Sound alerts");
+    assert_eq!(
+        widget_ref(&h).view().expect("view").alerts_button_icon(),
+        Some(IconName::BellSlash)
+    );
+    assert_eq!(
+        widget_ref(&h).config_ref().alerts,
+        NewsAlertConfig {
             sound_enabled: false,
             toast_enabled: false,
-        },
-    };
-    assert_eq!(widget_ref(&h).config_ref(), &expected_cfg);
-    assert_not_contains_text(h.window(), "Crypto item");
+        }
+    );
 
-    let encoded = VersionedWidgetConfig::encode(&widget_ref(&h).config()).expect("encode v3");
-    assert_eq!(encoded.schema_version, WidgetConfigSchemaVersion::new(3));
-    let decoded = decode_or_default::<NewsConfig>(Some(encoded));
-    assert_eq!(decoded, expected_cfg);
-
-    close_settings_popover(&mut h);
+    close_toolbar_popover(&mut h);
+    assert_eq!(
+        h.window().state_style(alerts_btn).unwrap().rest.fill,
+        Some(p.control)
+    );
 
     audio.clear_recorded_cues();
     h.spy.clear_toasts();
     push_news_item(
         &hub,
-        NewsItemBuilder::new("cfg_live", now.as_i64() + 5_000, "Silent live general item")
-            .kind(NewsKind::General)
-            .build(),
+        NewsItemBuilder::new(
+            "al_live",
+            now.as_i64() + 5_000,
+            "[BREAKING] Silent muted item",
+        )
+        .build(),
     );
-    wait_for_items(&mut h, 3);
+    wait_for_items(&mut h, 2);
+    h.pump_until_idle(140);
     assert!(audio.recorded_cues().is_empty());
     assert!(h.spy.toasts().is_empty());
 
-    h.resize(420.0, 280.0);
-    h.pump_until_idle(30);
-    let short_pop = open_settings_popover(&mut h);
-    assert!(find_scroll_viewport(h.window(), short_pop).is_some());
+    let encoded = VersionedWidgetConfig::encode(&widget_ref(&h).config()).expect("encode v3");
+    let decoded = decode_or_default::<NewsConfig>(Some(encoded));
+    assert_eq!(
+        decoded.alerts,
+        NewsAlertConfig {
+            sound_enabled: false,
+            toast_enabled: false,
+        }
+    );
+
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(120);
+    let pop_zh = open_toolbar_popover(&mut h, ToolbarPopoverKind::Alerts);
+    assert_contains_text(h.window(), "提醒");
+    click_switch_in_popover(&mut h, pop_zh, "声音提醒");
+    click_switch_in_popover(&mut h, pop_zh, "弹窗提醒");
+    assert!(widget_ref(&h).config_ref().alerts.sound_enabled);
+    assert!(widget_ref(&h).config_ref().alerts.toast_enabled);
+    close_toolbar_popover(&mut h);
+}
+
+#[test]
+fn ai_popover_setting_row_sparkle_live_model_status_and_neutral_button() {
+    let now = default_now_ms();
+    let hub = setup_hub();
+    let clock = Arc::new(ManualNewsClock::new(now));
+    let audio = make_test_audio_hub();
+    let translator = Arc::new(MockLocalTranslationService::new(
+        LocalTranslationStatus::ModelNotLoaded,
+    ));
+
+    let mut h = make_news_harness(
+        Arc::clone(&hub),
+        clock,
+        audio,
+        Some(Arc::clone(&translator)),
+        NewsConfig::default(),
+        (960.0, 680.0),
+        Some("acct_1"),
+    );
+    wait_for_subscription(&mut h, &hub, 1);
+    push_news_snapshot(
+        &hub,
+        vec![NewsItemBuilder::new("ai_1", now.as_i64() - 5_000, "AI popover test").build()],
+    );
+    wait_for_items(&mut h, 1);
+
+    let p = Theme::dark().palette;
+    let ai_btn = widget_ref(&h).view().expect("view").ai_trigger_node();
+    assert_eq!(icon_in_subtree(&h, ai_btn), Some(IconName::Sparkle));
+    assert_eq!(
+        h.window().state_style(ai_btn).unwrap().rest.fill,
+        Some(p.control)
+    );
+
+    let pop = open_toolbar_popover(&mut h, ToolbarPopoverKind::Ai);
+    assert_no_horizontal_separators(&h, pop);
+    assert_eq!(
+        h.window().state_style(ai_btn).unwrap().rest.fill,
+        Some(p.accent_soft)
+    );
+    assert_contains_text(h.window(), "AI");
+    assert_contains_text(h.window(), "AI translation");
+    assert_contains_text(
+        h.window(),
+        "Download and select a translation model in Settings → AI → Translation.",
+    );
+
+    translator.set_status(LocalTranslationStatus::Loading);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).translation_status() == LocalTranslationStatus::Loading
+    });
+    h.pump_until_idle(20);
+    assert_contains_text(
+        h.window(),
+        "Download and select a translation model in Settings → AI → Translation.",
+    );
+
+    translator.set_status(LocalTranslationStatus::Unavailable);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).translation_status() == LocalTranslationStatus::Unavailable
+    });
+    h.pump_until_idle(20);
+    assert_contains_text(h.window(), "Local AI translation is unavailable");
+
+    translator.set_status(LocalTranslationStatus::Ready);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).translation_status() == LocalTranslationStatus::Ready
+    });
+    h.pump_until_idle(20);
+    assert_not_contains_text(
+        h.window(),
+        "Download and select a translation model in Settings → AI → Translation.",
+    );
+    assert_not_contains_text(h.window(), "Local AI translation is unavailable");
+
+    translator.set_status(LocalTranslationStatus::ModelNotLoaded);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).translation_status() == LocalTranslationStatus::ModelNotLoaded
+    });
+    h.pump_until_idle(20);
+    assert_contains_text(
+        h.window(),
+        "Download and select a translation model in Settings → AI → Translation.",
+    );
+
+    click_switch_in_popover(&mut h, pop, "AI translation");
+    assert!(widget_ref(&h).config_ref().auto_translate);
     assert_no_painted_text_overflow_or_overlap(&h);
-    close_settings_popover(&mut h);
+
+    let encoded = VersionedWidgetConfig::encode(&widget_ref(&h).config()).expect("encode v3");
+    let decoded = decode_or_default::<NewsConfig>(Some(encoded));
+    assert!(decoded.auto_translate);
+
+    close_toolbar_popover(&mut h);
+    assert_eq!(
+        h.window().state_style(ai_btn).unwrap().rest.fill,
+        Some(p.control)
+    );
+}
+
+#[test]
+fn toolbar_popovers_mutual_exclusion_outside_click_and_short_viewport_scroll() {
+    let now = default_now_ms();
+    let hub = setup_hub();
+    let clock = Arc::new(ManualNewsClock::new(now));
+    let audio = make_test_audio_hub();
+    let translator = Arc::new(MockLocalTranslationService::new(
+        LocalTranslationStatus::ModelNotLoaded,
+    ));
+
+    let mut h = make_news_harness(
+        Arc::clone(&hub),
+        clock,
+        audio,
+        Some(translator),
+        NewsConfig::default(),
+        (960.0, 680.0),
+        Some("acct_1"),
+    );
+    wait_for_subscription(&mut h, &hub, 1);
+    push_news_snapshot(
+        &hub,
+        vec![NewsItemBuilder::new("mut_1", now.as_i64() - 5_000, "Mutual exclusion").build()],
+    );
+    wait_for_items(&mut h, 1);
+
+    let view = widget_ref(&h).view().expect("view");
+    let filter_btn = view.filter_trigger_node();
+    let alerts_btn = view.alerts_trigger_node();
+    let ai_btn = view.ai_trigger_node();
+
+    let expanded_of = |harness: &WidgetHarness, node: ui::tree::NodeId| {
+        harness
+            .dom_nodes()
+            .into_iter()
+            .find(|n| n.id == node)
+            .and_then(|n| n.a11y_expanded)
+    };
+
+    let _ = open_toolbar_popover(&mut h, ToolbarPopoverKind::Filter);
+    assert_eq!(expanded_of(&h, filter_btn), Some(true));
+    assert_eq!(expanded_of(&h, alerts_btn), Some(false));
+    assert_eq!(expanded_of(&h, ai_btn), Some(false));
+
+    let slot = first_visible_item_slot(&h);
+    let (sx, sy) = slot_visual_center(&h, slot);
+    h.click(sx, sy);
+    h.pump_until_idle(40);
+    assert_eq!(
+        widget_ref(&h)
+            .view()
+            .expect("view")
+            .active_toolbar_popover_kind(),
+        None
+    );
+    assert_eq!(expanded_of(&h, filter_btn), Some(false));
+    assert!(!widget_ref(&h).inspector_open());
+
+    let _ = open_toolbar_popover(&mut h, ToolbarPopoverKind::Filter);
+    h.click_node(alerts_btn);
+    h.pump_until_idle(40);
+    assert_eq!(
+        widget_ref(&h)
+            .view()
+            .expect("view")
+            .active_toolbar_popover_kind(),
+        None
+    );
+    assert_eq!(expanded_of(&h, filter_btn), Some(false));
+
+    h.click_node(alerts_btn);
+    h.pump_until_idle(40);
+    assert_eq!(
+        widget_ref(&h)
+            .view()
+            .expect("view")
+            .active_toolbar_popover_kind(),
+        Some(ToolbarPopoverKind::Alerts)
+    );
+    assert_eq!(expanded_of(&h, alerts_btn), Some(true));
+    assert_eq!(h.window().open_overlay_count(), 1);
+    close_toolbar_popover(&mut h);
+
+    for dpi in [1.0_f32, 1.25, 1.5, 2.0] {
+        h.headless.resize_window(
+            h.win,
+            LogicalSize::new(px(420.0), px(280.0)),
+            ScaleFactor::new(dpi),
+        );
+        h.pump_until_idle(40);
+        for kind in [
+            ToolbarPopoverKind::Filter,
+            ToolbarPopoverKind::Alerts,
+            ToolbarPopoverKind::Ai,
+        ] {
+            let pop = open_toolbar_popover(&mut h, kind);
+            assert!(
+                find_scroll_viewport(h.window(), pop).is_some(),
+                "expected ScrollArea for {kind:?} at 420x280 dpi={dpi}"
+            );
+            assert_no_painted_text_overflow_or_overlap(&h);
+            close_toolbar_popover(&mut h);
+        }
+    }
+}
+
+#[test]
+fn toolbar_keyboard_bubble_isolation() {
+    let now = default_now_ms();
+    let hub = setup_hub();
+    let clock = Arc::new(ManualNewsClock::new(now));
+    let audio = make_test_audio_hub();
+
+    let mut h = make_news_harness(
+        Arc::clone(&hub),
+        clock,
+        audio,
+        None,
+        NewsConfig::default(),
+        (960.0, 680.0),
+        Some("acct_1"),
+    );
+    wait_for_subscription(&mut h, &hub, 1);
+    push_news_snapshot(
+        &hub,
+        vec![
+            NewsItemBuilder::new("kb_1", now.as_i64() - 1_000, "First keyboard test item").build(),
+            NewsItemBuilder::new("kb_2", now.as_i64() - 2_000, "Second keyboard test item").build(),
+        ],
+    );
+    wait_for_items(&mut h, 2);
+
+    let slot1 = find_slot_for_wire(&h, "kb_1").expect("kb_1 slot");
+    click_slot_visual(&mut h, slot1);
+    assert_eq!(widget_ref(&h).selected_wire_id(), Some("kb_1"));
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Docked);
+
+    let body_root = widget_ref(&h).view().expect("view").body_root();
+    {
+        let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        let _ = win.focus_node(body_root, false);
+    }
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(20);
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Closed);
+
+    let search_node = widget_ref(&h).view().expect("view").search_input_node();
+    h.click_node(search_node);
+    h.pump_until_idle(10);
+    for key in [KeyCode::ArrowDown, KeyCode::ArrowUp, KeyCode::Enter] {
+        h.key_tap(key, Modifiers::empty());
+        h.pump_until_idle(10);
+        assert_eq!(widget_ref(&h).selected_wire_id(), Some("kb_1"));
+        assert!(!widget_ref(&h).inspector_open());
+    }
+
+    let filter_btn = widget_ref(&h).view().expect("view").filter_trigger_node();
+    {
+        let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        let _ = win.focus_node(filter_btn, true);
+    }
+    for key in [KeyCode::ArrowDown, KeyCode::ArrowUp] {
+        h.key_tap(key, Modifiers::empty());
+        h.pump_until_idle(10);
+        assert_eq!(widget_ref(&h).selected_wire_id(), Some("kb_1"));
+        assert!(!widget_ref(&h).inspector_open());
+        assert_eq!(
+            widget_ref(&h)
+                .view()
+                .expect("view")
+                .active_toolbar_popover_kind(),
+            None
+        );
+    }
+    h.key_tap(KeyCode::Enter, Modifiers::empty());
+    h.pump_until_idle(20);
+    assert_eq!(
+        widget_ref(&h)
+            .view()
+            .expect("view")
+            .active_toolbar_popover_kind(),
+        Some(ToolbarPopoverKind::Filter)
+    );
+    assert!(!widget_ref(&h).inspector_open());
+    close_toolbar_popover(&mut h);
+
+    let slot1_again = find_slot_for_wire(&h, "kb_1").expect("kb_1 slot");
+    click_slot_visual(&mut h, slot1_again);
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Docked);
+
+    h.click_node(search_node);
+    h.pump_until_idle(10);
+    h.type_text("First");
+    h.pump_until_idle(20);
+    assert_eq!(
+        h.window().editor_text(search_node).as_deref(),
+        Some("First")
+    );
+
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(20);
+    assert_eq!(h.window().editor_text(search_node).as_deref(), Some(""));
+    assert_eq!(h.window().focused_node(), Some(search_node));
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Docked);
+
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(20);
+    assert_eq!(h.window().focused_node(), Some(body_root));
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Docked);
+
+    {
+        let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        let _ = win.focus_node(filter_btn, true);
+    }
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(20);
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Closed);
+
+    {
+        let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        let _ = win.focus_node(filter_btn, true);
+    }
+    h.key_tap(KeyCode::Slash, Modifiers::empty());
+    h.pump_until_idle(10);
+    assert_eq!(h.window().focused_node(), Some(search_node));
+
+    h.type_text("/");
+    h.pump_until_idle(10);
+    assert_eq!(h.window().editor_text(search_node).as_deref(), Some("/"));
 }
 
 #[test]
@@ -1028,7 +1729,7 @@ fn removed_concepts_absent_from_dom_search_context_menu_and_copy() {
         assert_not_contains_text(h.window(), forbidden);
     }
 
-    let search_node = widget_ref(&h).view().expect("view").header_search_node();
+    let search_node = widget_ref(&h).view().expect("view").search_input_node();
     {
         let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
         win.set_editor_text_undoable(search_node, "SecretAlphaChannel", true);
@@ -1197,9 +1898,7 @@ fn list_item_variants_badge_always_visible_and_bottom_left_time() {
     }
     assert_no_painted_text_overflow_or_overlap(&h);
 
-    let pop = open_settings_popover(&mut h);
-    click_text_in_subtree(&mut h, pop, "Headlines only");
-    close_settings_popover(&mut h);
+    select_view_mode(&mut h, NewsViewMode::Headlines);
     assert_no_painted_text_overflow_or_overlap(&h);
 
     for (wid, expected_badge) in [
@@ -1678,13 +2377,13 @@ fn inspector_presentation_resize_shrink_to_close_and_narrow_modal() {
     click_slot_visual(&mut h, wide_slot);
     assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Docked);
 
-    let search_node = widget_ref(&h).view().expect("view").header_search_node();
+    let search_node = widget_ref(&h).view().expect("view").search_input_node();
     h.click_node(search_node);
     h.pump_until_idle(10);
     h.type_text("Presentation");
     h.pump_until_idle(20);
     assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Docked);
-    let _ = open_settings_popover(&mut h);
+    let _ = open_toolbar_popover(&mut h, ToolbarPopoverKind::Filter);
 
     h.key_tap(KeyCode::Escape, Modifiers::empty());
     h.pump_until_idle(20);
@@ -1692,7 +2391,7 @@ fn inspector_presentation_resize_shrink_to_close_and_narrow_modal() {
         widget_ref(&h)
             .view()
             .expect("view")
-            .settings_popover_panel()
+            .active_toolbar_popover_panel()
             .is_none()
     );
     assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Docked);
@@ -1802,15 +2501,8 @@ fn cjk_latin_mixed_stress_scroll_zero_overlap() {
         h.set_language(locale);
         h.pump_until_idle(60);
 
-        for mode_label in ["Title & content", "Headlines only"] {
-            let target_lbl = match (locale, mode_label) {
-                (Locale::ZhCn, "Title & content") => "标题与内容",
-                (Locale::ZhCn, "Headlines only") => "仅标题",
-                (_, other) => other,
-            };
-            let pop = open_settings_popover(&mut h);
-            click_text_in_subtree(&mut h, pop, target_lbl);
-            close_settings_popover(&mut h);
+        for mode in [NewsViewMode::Feed, NewsViewMode::Headlines] {
+            select_view_mode(&mut h, mode);
 
             for &(w, ht) in &[(980.0, 700.0), (560.0, 680.0), (320.0, 600.0)] {
                 h.resize(w, ht);
@@ -1886,11 +2578,11 @@ fn gate2_probe_empty_categories_and_v2_legacy_reset() {
     click_slot_visual(&mut h, top_slot);
     assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Docked);
 
-    let pop = open_settings_popover(&mut h);
-    click_text_in_subtree(&mut h, pop, "General");
-    click_text_in_subtree(&mut h, pop, "Crypto");
-    click_text_in_subtree(&mut h, pop, "Political");
-    close_settings_popover(&mut h);
+    let pop = open_toolbar_popover(&mut h, ToolbarPopoverKind::Filter);
+    click_switch_in_popover(&mut h, pop, "General");
+    click_switch_in_popover(&mut h, pop, "Crypto");
+    click_switch_in_popover(&mut h, pop, "Political");
+    close_toolbar_popover(&mut h);
 
     assert_eq!(widget_ref(&h).config_ref().categories, CategoryMask::EMPTY);
     assert_eq!(widget_ref(&h).engine().matched_count, 0);
@@ -1899,10 +2591,18 @@ fn gate2_probe_empty_categories_and_v2_legacy_reset() {
     assert_contains_text(h.window(), "No matching news items");
     assert_no_painted_text_overflow_or_overlap(&h);
 
-    let faders_btn = widget_ref(&h).view().expect("view").settings_trigger_node();
+    let filter_btn = widget_ref(&h).view().expect("view").filter_trigger_node();
     let p = Theme::dark().palette;
-    let faders_st = h.window().state_style(faders_btn).expect("faders style");
-    assert_eq!(faders_st.rest.fill, Some(p.accent_soft));
+    let filter_st = h.window().state_style(filter_btn).expect("filter style");
+    assert_eq!(filter_st.rest.fill, Some(p.control));
+    assert_eq!(
+        widget_ref(&h)
+            .view()
+            .expect("view")
+            .filter_inline_label_text(h.window())
+            .as_deref(),
+        Some("3")
+    );
 
     let body_root = widget_ref(&h).view().expect("view").body_root();
     {
@@ -1916,9 +2616,9 @@ fn gate2_probe_empty_categories_and_v2_legacy_reset() {
     assert_eq!(widget_ref(&h).selected_wire_id(), None);
     assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Closed);
 
-    let pop2 = open_settings_popover(&mut h);
-    click_text_in_subtree(&mut h, pop2, "Crypto");
-    close_settings_popover(&mut h);
+    let pop2 = open_toolbar_popover(&mut h, ToolbarPopoverKind::Filter);
+    click_switch_in_popover(&mut h, pop2, "Crypto");
+    close_toolbar_popover(&mut h);
     assert_eq!(widget_ref(&h).config_ref().categories, CategoryMask::CRYPTO);
     assert_eq!(widget_ref(&h).engine().matched_count, 1);
     assert_contains_text(h.window(), "Crypto headline");
@@ -1985,7 +2685,7 @@ fn gate2_probe_dpi_extreme_viewports_and_popover_thresholds() {
             h.pump_until_idle(60);
             assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Closed);
 
-            let pop = open_settings_popover(&mut h);
+            let pop = open_toolbar_popover(&mut h, ToolbarPopoverKind::Filter);
             if ht < 340.0 {
                 assert!(
                     find_scroll_viewport(h.window(), pop).is_some(),
@@ -1993,7 +2693,7 @@ fn gate2_probe_dpi_extreme_viewports_and_popover_thresholds() {
                 );
             }
             assert_no_painted_text_overflow_or_overlap(&h);
-            close_settings_popover(&mut h);
+            close_toolbar_popover(&mut h);
         }
     }
 }
@@ -2197,7 +2897,7 @@ fn gate2_probe_degenerate_inputs_long_unspaced_tokens_and_unmount_leaks() {
     h.pump_until_idle(60);
     assert_no_painted_text_overflow_or_overlap(&h);
 
-    let _ = open_settings_popover(&mut h);
+    let _ = open_toolbar_popover(&mut h, ToolbarPopoverKind::Filter);
     let empty_ws = {
         let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
         h.manager
