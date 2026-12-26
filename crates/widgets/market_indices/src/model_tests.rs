@@ -1,202 +1,165 @@
 use data_core::time::UnixMillis;
 use kytrix_model::{
-    calendar::{MarketSessionKind, test_default_calendar},
+    calendar::{CalendarSourceTier, MarketCalendarState, MarketSessionKind, test_default_calendar},
     domains::{
-        LocalizedLabel, MAX_INDEX_INTRADAY_POINTS, MarketIndexAssetClass, MarketIndexCategory,
-        MarketIndexDefinition, MarketIndexIntradayPoint, MarketIndexIntradaySeries,
-        MarketIndicesCatalog as WireCatalog,
+        MAX_INDEX_INTRADAY_POINTS, MarketIndexAssetClass, MarketIndexIntradayPoint,
+        MarketIndexIntradaySeries, MarketIndexQuote,
     },
 };
 use smol_str::SmolStr;
+use ui::controls::feedback::BadgeTone;
 
 use crate::model::{
-    IntradayBuffer, MarketIndexDirection, MarketIndexQuote, MarketIndexTopic,
-    MarketIndicesDataError, MarketIndicesInvalidReason, intraday_bucket_duration_ms,
-    prepare_catalog, resolve_session_state,
+    CalendarSessionCache, ComputedQuote, IntradayBuffer, MoveDirection, session_badge_tone,
 };
 
-fn ts(ms: i64) -> UnixMillis {
-    UnixMillis::new(ms).expect("ts")
-}
-
 #[test]
-fn topic_validation_matches_wire_ascii_graphic_rule() {
-    assert!(MarketIndexTopic::from_code(".SPX").is_some());
-    assert!(MarketIndexTopic::from_code("XAU=").is_some());
-    assert!(MarketIndexTopic::from_code("US10Y").is_some());
-    assert!(MarketIndexTopic::from_code("").is_none());
-    assert!(MarketIndexTopic::from_code("SPX 500").is_none());
-    assert!(MarketIndexTopic::from_code(" SPX").is_none());
-    assert!(MarketIndexTopic::from_code("SPX\t").is_none());
-    assert!(MarketIndexTopic::from_code(&"A".repeat(65)).is_none());
-}
-
-#[test]
-fn prepare_catalog_validates_metadata_and_maps_fields() {
-    let wire = WireCatalog {
-        revision: 4,
-        categories: vec![MarketIndexCategory {
-            code: SmolStr::new_static("rates"),
-            name: LocalizedLabel {
-                en: SmolStr::new_static("Rates"),
-                zh: SmolStr::new_static("利率"),
-            },
-        }],
-        indices: vec![MarketIndexDefinition {
-            code: SmolStr::new_static("US10Y"),
-            category: SmolStr::new_static("rates"),
-            name: LocalizedLabel {
-                en: SmolStr::new_static("US 10Y Treasury"),
-                zh: SmolStr::new_static("美10年期国债"),
-            },
-            asset_class: MarketIndexAssetClass::BondYield,
-            price_decimals: 3,
-            market_id: Some(SmolStr::new_static("XNYS")),
-            currency: Some(SmolStr::new_static("USD")),
-            featured: true,
-        }],
-    };
-    let catalog = prepare_catalog(wire).expect("valid catalog");
-    assert_eq!(catalog.indices.len(), 1);
-    let desc = &catalog.indices[0];
-    assert_eq!(desc.asset_class, MarketIndexAssetClass::BondYield);
-    assert_eq!(desc.price_decimals, 3);
-    assert_eq!(desc.market_id.as_deref(), Some("XNYS"));
-    assert_eq!(desc.currency.as_deref(), Some("USD"));
-    assert!(desc.featured);
-
-    let bad_decimals = WireCatalog {
-        revision: 1,
-        categories: vec![MarketIndexCategory {
-            code: SmolStr::new_static("rates"),
-            name: LocalizedLabel {
-                en: SmolStr::new_static("Rates"),
-                zh: SmolStr::new_static("利率"),
-            },
-        }],
-        indices: vec![MarketIndexDefinition {
-            code: SmolStr::new_static("US10Y"),
-            category: SmolStr::new_static("rates"),
-            name: LocalizedLabel {
-                en: SmolStr::new_static("US 10Y"),
-                zh: SmolStr::new_static("美10年"),
-            },
-            asset_class: MarketIndexAssetClass::BondYield,
-            price_decimals: 7,
-            market_id: None,
-            currency: None,
-            featured: false,
-        }],
-    };
-    assert!(matches!(
-        prepare_catalog(bad_decimals),
-        Err(MarketIndicesDataError::Invalid(
-            MarketIndicesInvalidReason::InvalidMetadata { .. }
-        ))
-    ));
-}
-
-#[test]
-fn intraday_buffer_buckets_rolls_over_and_preserves_closed_curve() {
-    assert_eq!(
-        intraday_bucket_duration_ms(MarketIndexAssetClass::EquityIndex),
-        120_000
-    );
-    assert_eq!(
-        intraday_bucket_duration_ms(MarketIndexAssetClass::Forex),
-        300_000
-    );
-
-    let mut buf = IntradayBuffer::new(MarketIndexAssetClass::EquityIndex);
-    let base_ms = 1_700_000_040_000i64;
-    let q1 = MarketIndexQuote {
-        last_price: 5000.0,
-        open_price: 4990.0,
-        high_price: 5005.0,
-        low_price: 4985.0,
-        prev_close_price: 4980.0,
-        change_pct: 0.40,
-        is_trading: true,
-        timestamp: ts(base_ms),
-    };
-    assert!(buf.ingest_quote(&q1, MarketIndexAssetClass::EquityIndex));
-    assert_eq!(buf.len(), 1);
-    assert!(!buf.is_previous_session);
-
-    let mut q2 = q1;
-    q2.last_price = 5012.0;
-    q2.timestamp = ts(base_ms + 30_000);
-    assert!(buf.ingest_quote(&q2, MarketIndexAssetClass::EquityIndex));
-    assert_eq!(buf.len(), 1);
-    assert_eq!(buf.min_max(), Some((5012.0, 5012.0)));
-
-    for step in 1..=250i64 {
-        let mut qn = q2;
-        qn.last_price = 5000.0 + step as f64;
-        qn.timestamp = ts(base_ms + step * 120_000);
-        buf.ingest_quote(&qn, MarketIndexAssetClass::EquityIndex);
-    }
-    assert_eq!(buf.len(), MAX_INDEX_INTRADAY_POINTS);
-
-    let mut closed = q2;
-    closed.is_trading = false;
-    closed.timestamp = ts(base_ms + 260 * 120_000);
-    assert!(buf.ingest_quote(&closed, MarketIndexAssetClass::EquityIndex));
-    assert_eq!(buf.len(), MAX_INDEX_INTRADAY_POINTS);
-    assert!(buf.is_previous_session);
-
-    let mut rollover = q1;
-    rollover.prev_close_price = 5250.0;
-    rollover.last_price = 5260.0;
-    rollover.timestamp = ts(base_ms + 300 * 120_000);
-    assert!(buf.ingest_quote(&rollover, MarketIndexAssetClass::EquityIndex));
-    assert_eq!(buf.len(), 1);
-    assert!(!buf.is_previous_session);
-    assert_eq!(buf.prev_close_price, 5250.0);
-}
-
-#[test]
-fn bond_yield_negative_rate_and_calendar_none_fallback_work() {
+fn computed_quote_handles_finite_clamping_and_yield_move() {
     let q = MarketIndexQuote {
-        last_price: -0.15,
-        open_price: -0.20,
-        high_price: -0.10,
-        low_price: -0.25,
-        prev_close_price: -0.20,
-        change_pct: 25.0,
+        code: SmolStr::new_static("US10Y"),
+        last_price: 4.25,
+        open_price: 4.20,
+        high_price: 4.30,
+        low_price: 4.10,
+        prev_close_price: 4.20,
+        change_pct: 1.19,
         is_trading: true,
-        timestamp: ts(1_700_000_000_000),
+        timestamp_ms: UnixMillis::new(1_700_000_000_000).expect("ts"),
     };
-    assert!((q.change(MarketIndexAssetClass::BondYield) - 0.05).abs() < 1e-12);
-    assert!((q.bond_yield_bps().expect("bps") - 5.0).abs() < 1e-9);
+    let cq = ComputedQuote::from_quote(&q, MarketIndexAssetClass::BondYield, 1).expect("valid");
+    assert_eq!(cq.direction, MoveDirection::Up);
+    assert!((cq.delta - 0.05).abs() < 1e-9);
+    assert!((cq.normalized_move - 5.0).abs() < 1e-6);
+    assert!((cq.range_pos.expect("range_pos") - 0.75).abs() < 1e-9);
+
+    let nan_q = MarketIndexQuote {
+        last_price: f64::NAN,
+        ..q
+    };
+    assert!(ComputedQuote::from_quote(&nan_q, MarketIndexAssetClass::EquityIndex, 1).is_none());
+}
+
+#[test]
+fn computed_quote_supports_negative_and_zero_bond_yields() {
+    let neg_q = MarketIndexQuote {
+        code: SmolStr::new_static("DE10Y"),
+        last_price: -0.150,
+        open_price: -0.190,
+        high_price: -0.140,
+        low_price: -0.220,
+        prev_close_price: -0.200,
+        change_pct: f64::NAN,
+        is_trading: true,
+        timestamp_ms: UnixMillis::new(1_700_000_000_000).expect("ts"),
+    };
+    let cq = ComputedQuote::from_quote(&neg_q, MarketIndexAssetClass::BondYield, 1).expect("valid");
+    assert_eq!(cq.prev_close_price, -0.200);
+    assert_eq!(cq.open_price, -0.190);
+    assert_eq!(cq.high_price, -0.140);
+    assert_eq!(cq.low_price, -0.220);
+    assert!((cq.delta - 0.050).abs() < 1e-9);
+    assert!((cq.normalized_move - 5.0).abs() < 1e-6);
+    assert_eq!(cq.direction, MoveDirection::Up);
+    assert!(cq.change_pct.is_finite());
+    assert!((cq.open_gap - 1.0).abs() < 1e-6);
+    assert!((cq.amplitude - 8.0).abs() < 1e-6);
+    assert!((cq.range_pos.expect("range_pos") - 0.875).abs() < 1e-9);
+
+    let zero_prev = MarketIndexQuote {
+        prev_close_price: 0.0,
+        last_price: 0.050,
+        open_price: 0.0,
+        high_price: 0.050,
+        low_price: 0.0,
+        change_pct: 0.0,
+        ..neg_q
+    };
+    let zq = ComputedQuote::from_quote(&zero_prev, MarketIndexAssetClass::BondYield, 2)
+        .expect("valid zero prev");
+    assert_eq!(zq.prev_close_price, 0.0);
+    assert_eq!(zq.open_price, 0.0);
+    assert_eq!(zq.low_price, 0.0);
+    assert!((zq.delta - 0.050).abs() < 1e-9);
+    assert!((zq.normalized_move - 5.0).abs() < 1e-6);
+    assert_eq!(zq.direction, MoveDirection::Up);
+    assert_eq!(zq.change_pct, 0.0);
+    assert_eq!(zq.open_gap, 0.0);
+    assert!((zq.amplitude - 5.0).abs() < 1e-6);
+}
+
+#[test]
+fn intraday_buffer_caps_points_and_rolls_over_sessions() {
+    let mut buf = IntradayBuffer::default();
+    let points: Vec<_> = (0..300)
+        .map(|i| MarketIndexIntradayPoint {
+            timestamp_ms: UnixMillis::new(1_700_000_000_000 + i * 60_000).expect("ts"),
+            price: 100.0 + i as f64 * 0.1,
+        })
+        .collect();
+    buf.apply_series(&MarketIndexIntradaySeries {
+        code: SmolStr::new_static("SPX"),
+        prev_close_price: 99.0,
+        is_previous_session: false,
+        points,
+    });
+    assert_eq!(buf.points.len(), MAX_INDEX_INTRADAY_POINTS);
+    assert_eq!(buf.prev_close_price, 99.0);
+    assert!((buf.min_price - 100.0).abs() < 1e-9);
+
+    let q1 = ComputedQuote {
+        last_price: 130.0,
+        open_price: 100.0,
+        high_price: 130.0,
+        low_price: 100.0,
+        prev_close_price: 105.0,
+        delta: 25.0,
+        change_pct: 23.8,
+        open_gap: 0.0,
+        amplitude: 28.5,
+        range_pos: Some(1.0),
+        normalized_move: 23.8,
+        direction: MoveDirection::Up,
+        timestamp_ms: 1_700_050_000_000,
+        is_trading: true,
+        version: 2,
+    };
+    buf.push_quote(&q1, MarketIndexAssetClass::EquityIndex);
+    assert_eq!(buf.points.len(), 1);
+    assert_eq!(buf.prev_close_price, 105.0);
+    assert!(!buf.is_previous_session);
+}
+
+#[test]
+fn calendar_cache_is_authoritative_over_stale_quote_is_trading() {
+    let cal_state = MarketCalendarState {
+        calendar: test_default_calendar(),
+        generation: 1,
+        source_tier: CalendarSourceTier::RemoteFresh,
+        syncing: false,
+        last_synced_at_ms: None,
+        last_error: None,
+    };
+    let mut cache = CalendarSessionCache::new();
+    let saturday_ts = 1_735_992_000;
+    assert!(cache.refresh_if_needed(&cal_state, saturday_ts));
+    assert!(!cache.refresh_if_needed(&cal_state, saturday_ts + 10));
+
+    let resolved = cache.resolve(Some("XNYS"), Some(true));
+    assert!(resolved.has_calendar);
+    assert_eq!(resolved.status, MarketSessionKind::Closed);
+    assert_eq!(resolved.badge_tone(), BadgeTone::Neutral);
+    assert!(resolved.countdown_seconds(saturday_ts).is_some());
+
+    let fallback = cache.resolve(None, Some(true));
+    assert!(!fallback.has_calendar);
+    assert_eq!(fallback.status, MarketSessionKind::Open);
     assert_eq!(
-        q.direction(MarketIndexAssetClass::BondYield),
-        MarketIndexDirection::Up
+        session_badge_tone(MarketSessionKind::Lunch),
+        BadgeTone::Warning
     );
-
-    let no_cal = resolve_session_state(None, Some("XNYS"), Some(true), ts(1_700_000_000_000));
-    assert!(!no_cal.has_calendar);
-    assert_eq!(no_cal.session_kind, MarketSessionKind::Open);
-    assert!(no_cal.is_open_like);
-
-    let cal = test_default_calendar();
-    let with_cal =
-        resolve_session_state(Some(&cal), Some("XNYS"), Some(false), ts(1_760_000_000_000));
-    assert!(with_cal.has_calendar);
-
-    let mut buf = IntradayBuffer::new(MarketIndexAssetClass::Forex);
-    buf.apply_series(
-        &MarketIndexIntradaySeries {
-            code: SmolStr::new_static("EURUSD"),
-            prev_close_price: 1.08,
-            is_previous_session: false,
-            points: vec![MarketIndexIntradayPoint {
-                timestamp_ms: ts(1_700_000_000_000),
-                price: 1.085,
-            }],
-        },
-        MarketIndexAssetClass::Forex,
+    assert_eq!(session_badge_tone(MarketSessionKind::Pre), BadgeTone::Info);
+    assert_eq!(
+        session_badge_tone(MarketSessionKind::Open),
+        BadgeTone::Success
     );
-    assert_eq!(buf.len(), 1);
-    assert_eq!(buf.min_max(), Some((1.085, 1.085)));
 }

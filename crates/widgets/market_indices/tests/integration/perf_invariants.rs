@@ -1,923 +1,1126 @@
 use std::{sync::Arc, time::Duration};
 
-use kytrix_model::calendar::{CalendarSourceTier, MarketCalendarState, test_default_calendar};
+use kytrix_model::{domains::MarketIndexQuote, memory::InMemoryKytrixHub};
+use smol_str::SmolStr;
 use ui::{
-    event::{InputKind, KeyCode, Modifiers},
+    event::{InputKind, KeyCode, Modifiers, PointerButton},
     math::{LogicalPoint, px},
 };
-use widget::headless::{assertions::assert_no_visible_text_overlap, harness::WidgetHarness};
+use widget::headless::harness::WidgetHarness;
 use widget_market_indices::{
-    clock::{ManualIndicesClock, MarketIndicesClock},
-    config::{
-        MarketIndicesConfig, MarketIndicesSort, MarketIndicesSortColumn, MarketIndicesView,
-        SortDirection,
-    },
-    engine::{MarketIndicesEngine, MarketIndicesFilter, UniverseId},
-    flash::IndexFlashTracker,
-    format::format_countdown_hms,
-    model::{MarketIndexDirection, MarketIndexQuote, MarketIndexTopic, prepare_catalog},
-    service::MarketIndicesService,
-    view::{
-        common::{TableWidthTier, ViewAction},
-        inspector::InspectorPresentation,
-    },
-    widget::MarketIndicesWidget,
+    clock::ManualMarketIndicesClock,
+    config::{HeatmapSizing, MarketIndicesConfig, MarketIndicesView},
 };
 
 use crate::fixtures::{
-    default_now_ms, make_catalog, make_indices_harness, make_intraday_series, make_quote,
-    make_selection_from_catalog, seed_hub, ts, wait_until_loaded, widget_mut, widget_ref,
+    DEFAULT_NOW_MS, build_custom_calendar_state, entitled_session, large_catalog, make_harness,
+    make_intraday, make_quote, sample_catalog, seed_sample_quotes, selection_from_catalog,
+    switch_view, wait_catalog_ready, wait_quote_ready, widget_ref,
 };
+
+fn build_64_harness(
+    view: MarketIndicesView,
+    size: (f32, f32),
+) -> (
+    WidgetHarness,
+    widget::persistence::PaneId,
+    Arc<InMemoryKytrixHub>,
+    Arc<ManualMarketIndicesClock>,
+) {
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.set_entitlements(Some(entitled_session(256)));
+    hub.set_market_calendar(build_custom_calendar_state(2, false));
+    let cat = large_catalog(64);
+    hub.state.write().market_indices_catalog = Ok(Some(cat.clone()));
+
+    for (i, d) in cat.indices.iter().enumerate() {
+        let base = 1000.0 + i as f64 * 10.0;
+        let pct = match i {
+            0 => 6.0,
+            1 => -6.0,
+            _ => {
+                if i % 2 == 0 {
+                    1.2
+                } else {
+                    -1.2
+                }
+            }
+        };
+        let last = base * (1.0 + pct * 0.01);
+        hub.publish_market_index_quote(make_quote(&d.code, last, base, true, DEFAULT_NOW_MS));
+        hub.publish_market_index_intraday(make_intraday(
+            &d.code,
+            base,
+            DEFAULT_NOW_MS - 40 * 120_000,
+            40,
+            pct,
+            false,
+        ));
+    }
+
+    let cfg = MarketIndicesConfig {
+        selection: selection_from_catalog(&cat, 64),
+        pinned: vec![
+            SmolStr::new_static("IDX0000"),
+            SmolStr::new_static("IDX0001"),
+        ],
+        compare_topics: vec![
+            SmolStr::new_static("IDX0000"),
+            SmolStr::new_static("IDX0002"),
+            SmolStr::new_static("IDX0004"),
+        ],
+        view,
+        group_by_category: true,
+        heatmap_sizing: HeatmapSizing::Equal,
+        ..MarketIndicesConfig::default()
+    };
+    let clock = Arc::new(ManualMarketIndicesClock::from_i64(DEFAULT_NOW_MS));
+    let (mut h, pane_id) = make_harness(
+        Arc::clone(&hub),
+        Arc::clone(&clock),
+        cfg,
+        size,
+        Some("acct_1"),
+    );
+    wait_catalog_ready(&mut h, &pane_id);
+    wait_quote_ready(&mut h, &pane_id, "IDX0000");
+    (h, pane_id, hub, clock)
+}
 
 fn build_256_harness(
     view: MarketIndicesView,
-    size: (f32, f32),
-    with_calendar: bool,
 ) -> (
     WidgetHarness,
-    Arc<kytrix_model::memory::InMemoryKytrixHub>,
-    Arc<ManualIndicesClock>,
+    widget::persistence::PaneId,
+    Arc<InMemoryKytrixHub>,
+    Arc<ManualMarketIndicesClock>,
 ) {
-    MarketIndicesWidget::reset_render_counters();
-    let now_ms = default_now_ms();
-    let catalog = make_catalog(4_096);
-    let sel = make_selection_from_catalog(&catalog, 256);
-    let mut config = MarketIndicesConfig {
-        view,
-        compare_topics: sel.iter().take(6).map(|s| s.topic.clone()).collect(),
-        ..MarketIndicesConfig::default()
-    };
-    config.set_selection(sel);
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.set_entitlements(Some(entitled_session(256)));
+    hub.set_market_calendar(build_custom_calendar_state(2, false));
+    let cat = large_catalog(256);
+    hub.state.write().market_indices_catalog = Ok(Some(cat.clone()));
 
-    let hub = seed_hub(catalog, 256, 256, 48, now_ms);
-    if with_calendar {
-        hub.set_market_calendar(MarketCalendarState {
-            calendar: test_default_calendar(),
-            generation: 1,
-            source_tier: CalendarSourceTier::EmbeddedBaseline,
-            syncing: false,
-            last_synced_at_ms: None,
-            last_error: None,
-        });
-    }
-    let clock = Arc::new(ManualIndicesClock::new(now_ms));
-    let mut h = make_indices_harness(
-        Arc::clone(&hub),
-        Arc::clone(&clock),
-        config,
-        size,
-        Some("acct_1"),
-        with_calendar,
-    );
-    wait_until_loaded(&mut h, 256);
-    (h, hub, clock)
-}
-
-#[test]
-fn inv_01_initial_mount_has_two_header_children_and_four_tabs() {
-    let (h, _, _) = build_256_harness(MarketIndicesView::Grid, (1040.0, 720.0), false);
-    let header_slot = h
-        .manager
-        .stage()
-        .pane_chrome_nodes(&h.primary_pane)
-        .expect("chrome")
-        .header_slot;
-    assert_eq!(h.window().children(header_slot).len(), 2);
-    assert_eq!(widget_ref(&h).view().header_tabs().tabs().len(), 4);
-}
-
-#[test]
-fn inv_02_steady_state_idle_frames_zero_layout_zero_paint() {
-    let (mut h, _, _) = build_256_harness(MarketIndicesView::Table, (1040.0, 720.0), false);
-    h.pump_until_idle(60);
-    for _ in 0..5 {
-        let out = h.pump_frame(16.6);
-        assert!(out.idle);
-        assert!(!out.did_layout);
-        assert!(!out.did_paint);
-    }
-}
-
-#[test]
-fn inv_03_grid_live_quote_burst_updates_slots_without_pool_rebuild_or_layout_churn() {
-    let (mut h, hub, clock) = build_256_harness(MarketIndicesView::Grid, (1040.0, 720.0), false);
-    let base_counters = MarketIndicesWidget::render_counters();
-    let now_ms = MarketIndicesClock::now_ms(&*clock);
-    for i in 0..16usize {
-        let code = format!("IDX_{i:04}");
-        hub.publish_market_index_quote(make_quote(&code, i, 5, now_ms));
-    }
-    let mut layout_frames = 0usize;
-    let mut settled = false;
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while std::time::Instant::now() < deadline {
-        let out = h.pump_frame(16.6);
-        layout_frames += usize::from(out.did_layout);
-        if MarketIndicesWidget::render_counters().slot_updates > base_counters.slot_updates
-            && out.idle
-        {
-            settled = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(settled);
-    let after = MarketIndicesWidget::render_counters();
-    assert_eq!(after.slot_pool_rebuilds, base_counters.slot_pool_rebuilds);
-    assert!(after.slot_updates > base_counters.slot_updates);
-    assert_eq!(layout_frames, 0);
-}
-
-#[test]
-fn inv_04_table_live_quote_burst_never_rebuilds_slot_pool_and_zero_layout() {
-    let (mut h, hub, clock) = build_256_harness(MarketIndicesView::Table, (1040.0, 720.0), false);
-    let base_counters = MarketIndicesWidget::render_counters();
-    let now_ms = MarketIndicesClock::now_ms(&*clock);
-    for i in 0..24usize {
-        let code = format!("IDX_{i:04}");
-        hub.publish_market_index_quote(make_quote(&code, i, 7, now_ms));
-    }
-    let mut layout_frames = 0usize;
-    let mut settled = false;
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while std::time::Instant::now() < deadline {
-        let out = h.pump_frame(16.6);
-        layout_frames += usize::from(out.did_layout);
-        if MarketIndicesWidget::render_counters().slot_updates > base_counters.slot_updates
-            && out.idle
-        {
-            settled = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(settled);
-    let after = MarketIndicesWidget::render_counters();
-    assert_eq!(after.slot_pool_rebuilds, base_counters.slot_pool_rebuilds);
-    assert!(after.slot_updates > base_counters.slot_updates);
-    assert_eq!(layout_frames, 0);
-}
-
-#[test]
-fn inv_05_heatmap_equal_live_quote_updates_zero_layout_rebuild() {
-    let (mut h, hub, clock) = build_256_harness(MarketIndicesView::Heatmap, (1040.0, 720.0), false);
-    let base_counters = MarketIndicesWidget::render_counters();
-    let now_ms = MarketIndicesClock::now_ms(&*clock);
-    for i in 0..16usize {
-        let code = format!("IDX_{i:04}");
-        hub.publish_market_index_quote(make_quote(&code, i, 9, now_ms));
-    }
-    let mut layout_frames = 0usize;
-    let mut updated = false;
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while std::time::Instant::now() < deadline {
-        let out = h.pump_frame(16.6);
-        layout_frames += usize::from(out.did_layout);
-        if MarketIndicesWidget::render_counters().slot_updates > base_counters.slot_updates
-            && out.idle
-        {
-            updated = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(updated);
-    let after = MarketIndicesWidget::render_counters();
-    assert_eq!(
-        after.heatmap_layout_rebuilds,
-        base_counters.heatmap_layout_rebuilds
-    );
-    assert_eq!(layout_frames, 0);
-}
-
-#[test]
-fn inv_06_compare_live_quote_updates_zero_slot_pool_rebuild() {
-    let (mut h, hub, clock) = build_256_harness(MarketIndicesView::Compare, (1040.0, 720.0), false);
-    let base_counters = MarketIndicesWidget::render_counters();
-    let prev_ts = widget_ref(&h)
-        .engine()
-        .quote(UniverseId(0))
-        .expect("initial quote")
-        .timestamp
-        .as_i64();
-    let now_ms = MarketIndicesClock::now_ms(&*clock);
-    for i in 0..10usize {
-        let code = format!("IDX_{i:04}");
-        hub.publish_market_index_quote(make_quote(&code, i, 11, ts(now_ms.as_i64() + 5_000)));
-    }
-    let mut layout_frames = 0usize;
-    let mut ingested = false;
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while std::time::Instant::now() < deadline {
-        let out = h.pump_frame(16.6);
-        layout_frames += usize::from(out.did_layout);
-        let curr_ts = widget_ref(&h)
-            .engine()
-            .quote(UniverseId(0))
-            .map_or(0, |q| q.timestamp.as_i64());
-        if curr_ts > prev_ts && out.idle {
-            ingested = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(ingested);
-    let after = MarketIndicesWidget::render_counters();
-    assert_eq!(after.slot_pool_rebuilds, base_counters.slot_pool_rebuilds);
-    assert_eq!(layout_frames, 0);
-}
-
-#[test]
-fn inv_07_grid_scroll_256_items_uses_gpu_translate_with_zero_pool_rebuild() {
-    let (mut h, _, _) = build_256_harness(MarketIndicesView::Grid, (1040.0, 720.0), false);
-    let base_counters = MarketIndicesWidget::render_counters();
-    h.wheel_px(500.0, 360.0, 0.0, -240.0, Modifiers::empty());
-    let mut layout_frames = 0usize;
-    for _ in 0..100 {
-        let out = h.pump_frame(16.6);
-        layout_frames += usize::from(out.did_layout);
-        if out.idle {
-            break;
-        }
-    }
-    assert!(widget_ref(&h).view().grid().scroll_offset() > 0.0);
-    let after = MarketIndicesWidget::render_counters();
-    assert_eq!(after.slot_pool_rebuilds, base_counters.slot_pool_rebuilds);
-    assert_eq!(layout_frames, 0);
-}
-
-#[test]
-fn inv_08_table_scroll_256_items_uses_gpu_translate_with_zero_pool_rebuild_and_zero_layout() {
-    let (mut h, _, _) = build_256_harness(MarketIndicesView::Table, (1040.0, 720.0), false);
-    let base_counters = MarketIndicesWidget::render_counters();
-    h.wheel_px(500.0, 360.0, 0.0, -300.0, Modifiers::empty());
-    let mut layout_frames = 0usize;
-    for _ in 0..100 {
-        let out = h.pump_frame(16.6);
-        layout_frames += usize::from(out.did_layout);
-        if out.idle {
-            break;
-        }
-    }
-    assert!(widget_ref(&h).view().table().scroll_offset() > 0.0);
-    let after = MarketIndicesWidget::render_counters();
-    assert_eq!(after.slot_pool_rebuilds, base_counters.slot_pool_rebuilds);
-    assert_eq!(layout_frames, 0);
-}
-
-#[test]
-fn inv_09_selector_scroll_4096_items_zero_pool_rebuild_and_zero_layout() {
-    let (mut h, _, _) = build_256_harness(MarketIndicesView::Grid, (1040.0, 720.0), false);
-    let add_btn = widget_ref(&h).view().add_btn_node();
-    h.click_node(add_btn);
-    h.pump_until_idle(40);
-    assert!(widget_ref(&h).view().selector().is_open());
-    assert_eq!(widget_ref(&h).view().selector().filtered_count(), 4_096);
-
-    let before = MarketIndicesWidget::render_counters();
-    for step in 1..=5usize {
-        widget_mut(&mut h)
-            .view_mut()
-            .selector_mut()
-            .set_scroll_for_test((step as f32) * 340.0);
-        let out = h.pump_frame(16.6);
-        assert!(!out.did_layout);
-    }
-    let after = MarketIndicesWidget::render_counters();
-    assert_eq!(after.selector_pool_rebuilds, before.selector_pool_rebuilds);
-}
-
-#[test]
-fn inv_10_selector_search_4096_items_zero_pool_rebuild() {
-    let (mut h, _, _) = build_256_harness(MarketIndicesView::Grid, (1040.0, 720.0), false);
-    let add_btn = widget_ref(&h).view().add_btn_node();
-    h.click_node(add_btn);
-    h.pump_until_idle(40);
-    let before = MarketIndicesWidget::render_counters();
-    widget_mut(&mut h)
-        .view_mut()
-        .selector_mut()
-        .set_query_for_test("IDX_40");
-    h.pump_until_idle(40);
-    assert!(widget_ref(&h).view().selector().filtered_count() < 4_096);
-    let after = MarketIndicesWidget::render_counters();
-    assert_eq!(after.selector_pool_rebuilds, before.selector_pool_rebuilds);
-}
-
-#[test]
-fn inv_11_compare_crosshair_scrub_zero_base_chart_rebuild() {
-    let (mut h, _, _) = build_256_harness(MarketIndicesView::Compare, (1040.0, 720.0), false);
-    let base_before = widget_ref(&h).view().compare().compare_base_build_count();
-    let counters_before = MarketIndicesWidget::render_counters().compare_base_rebuilds;
-    for step in 1..=10usize {
-        widget_mut(&mut h)
-            .view_mut()
-            .compare_mut()
-            .set_crosshair_frac_for_test(Some((step as f32) * 0.08));
-        h.pump_frame(16.6);
-    }
-    assert_eq!(
-        widget_ref(&h).view().compare().compare_base_build_count(),
-        base_before
-    );
-    assert_eq!(
-        MarketIndicesWidget::render_counters().compare_base_rebuilds,
-        counters_before
-    );
-}
-
-#[test]
-fn inv_12_inspector_crosshair_scrub_zero_base_chart_rebuild() {
-    let (mut h, _, _) = build_256_harness(MarketIndicesView::Grid, (1040.0, 720.0), false);
-    let first = widget_ref(&h).engine().topic(UniverseId(0)).clone();
-    widget_mut(&mut h)
-        .view()
-        .actions_queue()
-        .borrow_mut()
-        .push(ViewAction::InspectTopic(first));
-    h.pump_until_idle(40);
-    let base_before = widget_ref(&h).view().inspector().base_chart_build_count();
-    let counters_before = MarketIndicesWidget::render_counters().inspector_base_rebuilds;
-    let pt_len = widget_ref(&h).view().inspector().chart_point_count().max(2);
-    for step in 0..8usize {
-        widget_mut(&mut h)
-            .view_mut()
-            .inspector_mut()
-            .set_crosshair_index_for_test(Some((step * 3) % pt_len));
-        h.pump_frame(16.6);
-    }
-    assert_eq!(
-        widget_ref(&h).view().inspector().base_chart_build_count(),
-        base_before
-    );
-    assert_eq!(
-        MarketIndicesWidget::render_counters().inspector_base_rebuilds,
-        counters_before
-    );
-}
-
-#[test]
-fn inv_13_flash_tracker_reconcile_transfers_without_spurious_fresh_triggers() {
-    let mut tracker = IndexFlashTracker::new();
-    let t0 = MarketIndexTopic::from_code("IDX_0000").expect("t");
-    let t1 = MarketIndexTopic::from_code("IDX_0001").expect("t");
-    tracker.trigger(&t0, MarketIndexDirection::Up, 1.0, false);
-
-    let empty = [None, None];
-    let init_curr = [Some(t0.code()), Some(t1.code())];
-    let mut actions = Vec::new();
-    tracker.reconcile_slots(&init_curr, &empty, 1.1, false, &mut actions);
-    assert_eq!(actions.len(), 2);
-    assert!(matches!(
-        actions[0],
-        widget_market_indices::flash::IndexSlotFlashAction::TriggerFresh { .. }
-    ));
-
-    let prev = [
-        Some(t0.as_smol_str().clone()),
-        Some(t1.as_smol_str().clone()),
-    ];
-    let curr = [Some(t1.code()), Some(t0.code())];
-    tracker.reconcile_slots(&curr, &prev, 1.3, false, &mut actions);
-    assert_eq!(actions.len(), 2);
-    assert!(matches!(
-        actions[1],
-        widget_market_indices::flash::IndexSlotFlashAction::TransferRemaining { .. }
-    ));
-}
-
-#[test]
-fn inv_14_reduce_motion_suppresses_all_flash_triggers() {
-    let mut tracker = IndexFlashTracker::new();
-    let t0 = MarketIndexTopic::from_code("IDX_0000").expect("t");
-    tracker.trigger(&t0, MarketIndexDirection::Up, 1.0, true);
-    assert!(!tracker.has_active(1.05, false));
-}
-
-#[test]
-fn inv_15_hover_card_debounces_180ms_and_reuses_persistent_handle_without_rebuild() {
-    let (mut h, _, _) = build_256_harness(MarketIndicesView::Grid, (1040.0, 720.0), false);
-    let base_hc_rebuilds = MarketIndicesWidget::render_counters().hover_card_rebuilds;
-    let first = widget_ref(&h).engine().topic(UniverseId(0)).clone();
-    widget_mut(&mut h)
-        .view()
-        .actions_queue()
-        .borrow_mut()
-        .push(ViewAction::HoverTargetChanged {
-            topic: Some(first),
-            pos: LogicalPoint::new(px(180.0), px(200.0)),
-        });
-    h.pump_frame(50.0);
-    assert!(!widget_ref(&h).view().hover_card_visible());
-    h.pump_frame(200.0);
-    h.pump_frame(16.6);
-    assert!(widget_ref(&h).view().hover_card_visible());
-    assert_eq!(
-        MarketIndicesWidget::render_counters().hover_card_rebuilds,
-        base_hc_rebuilds
-    );
-}
-
-#[test]
-fn inv_16_inspector_open_suppresses_hover_card_immediately() {
-    let (mut h, _, _) = build_256_harness(MarketIndicesView::Grid, (1040.0, 720.0), false);
-    let first = widget_ref(&h).engine().topic(UniverseId(0)).clone();
-    widget_mut(&mut h)
-        .view()
-        .actions_queue()
-        .borrow_mut()
-        .push(ViewAction::HoverTargetChanged {
-            topic: Some(first.clone()),
-            pos: LogicalPoint::new(px(180.0), px(200.0)),
-        });
-    h.pump_frame(220.0);
-    h.pump_frame(16.6);
-    assert!(widget_ref(&h).view().hover_card_visible());
-
-    widget_mut(&mut h)
-        .view()
-        .actions_queue()
-        .borrow_mut()
-        .push(ViewAction::InspectTopic(first));
-    h.pump_until_idle(40);
-    assert!(!widget_ref(&h).view().hover_card_visible());
-}
-
-#[test]
-fn inv_17_countdown_1hz_timer_inactive_in_table_and_heatmap_without_inspector() {
-    let (mut h_tbl, _, _) = build_256_harness(MarketIndicesView::Table, (1040.0, 720.0), true);
-    assert!(!widget_mut(&mut h_tbl).is_countdown_wake_active());
-
-    let (mut h_hm, _, _) = build_256_harness(MarketIndicesView::Heatmap, (1040.0, 720.0), true);
-    assert!(!widget_mut(&mut h_hm).is_countdown_wake_active());
-}
-
-#[test]
-fn inv_18_countdown_1hz_timer_active_only_when_countdown_visible_and_updates_paint_only() {
-    let (mut h, _, clock) = build_256_harness(MarketIndicesView::Grid, (1040.0, 720.0), true);
-    h.pump_until_idle(40);
-    let has_cd = (0..widget_ref(&h).engine().len()).any(|i| {
-        widget_ref(&h)
-            .engine()
-            .session(UniverseId(i as u16))
-            .seconds_until_next
-            .is_some()
-    });
-    assert!(has_cd);
-    assert!(widget_mut(&mut h).is_countdown_wake_active());
-
-    let target_topic = widget_ref(&h)
-        .view()
-        .grid()
-        .card_slot_topic(0)
-        .cloned()
-        .expect("visible card 0");
-    let target_id = widget_ref(&h)
-        .engine()
-        .id_of(&target_topic)
-        .expect("target id");
-    let before_secs = widget_ref(&h)
-        .engine()
-        .session(target_id)
-        .seconds_until_next
-        .expect("target countdown");
-    let before_cd = format_countdown_hms(before_secs);
-    assert!(
-        h.dom_nodes()
-            .iter()
-            .any(|n| n.visible && n.text.as_deref() == Some(before_cd.as_str()))
-    );
-    let before_item_ver = widget_ref(&h).engine().item_version(target_id);
-    let before_proj_ver = widget_ref(&h).engine().projection_version();
-
-    clock.advance_ms(1_000);
-    let mut layout_frames = 0usize;
-    let mut ticked = false;
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while std::time::Instant::now() < deadline {
-        let out = h.pump_frame(16.6);
-        layout_frames += usize::from(out.did_layout);
-        let cur_secs = widget_ref(&h)
-            .engine()
-            .session(target_id)
-            .seconds_until_next;
-        if cur_secs.is_some_and(|s| s < before_secs) && out.idle {
-            ticked = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(ticked);
-    assert_eq!(layout_frames, 0);
-    assert_eq!(
-        widget_ref(&h).engine().item_version(target_id),
-        before_item_ver
-    );
-    assert_eq!(
-        widget_ref(&h).engine().projection_version(),
-        before_proj_ver
-    );
-    let after_secs = widget_ref(&h)
-        .engine()
-        .session(target_id)
-        .seconds_until_next
-        .expect("after countdown");
-    let after_cd = format_countdown_hms(after_secs);
-    assert_ne!(after_cd, before_cd);
-    assert!(
-        h.dom_nodes()
-            .iter()
-            .any(|n| n.visible && n.text.as_deref() == Some(after_cd.as_str()))
-    );
-}
-
-#[test]
-fn inv_19_sort_500ms_throttle_coalesces_mid_burst_and_settles_after_window() {
-    let raw_catalog = make_catalog(8);
-    let catalog = prepare_catalog(raw_catalog.clone()).expect("catalog");
-    let sel = make_selection_from_catalog(&raw_catalog, 4);
-    let mut cfg = MarketIndicesConfig::default();
-    cfg.set_selection(sel.clone());
-    cfg.group_by_category = false;
-    cfg.sort = Some(MarketIndicesSort {
-        column: MarketIndicesSortColumn::Latest,
-        direction: SortDirection::Desc,
-    });
-    let mut engine = MarketIndicesEngine::new();
-    let t0 = default_now_ms();
-    engine.sync_universe(&cfg, Some(&catalog), Some(8), None, t0, None, None);
-    let filter = MarketIndicesFilter::default();
-    engine.project_if_needed(&cfg, &filter, i18n::locale::Locale::En, t0, true);
-
-    let wire = make_quote(sel[3].topic.code(), 3, 1, ts(t0.as_i64() + 100));
-    let mut boosted = MarketIndexQuote::from_wire(&wire).expect("quote");
-    boosted.last_price = 99_999.0;
-    engine.ingest_quotes(
-        &[(sel[3].topic.clone(), boosted)],
-        None,
-        ts(t0.as_i64() + 100),
-    );
-    engine.project_if_needed(
-        &cfg,
-        &filter,
-        i18n::locale::Locale::En,
-        ts(t0.as_i64() + 100),
-        false,
-    );
-    assert!(engine.is_sort_pending_throttle());
-
-    engine.project_if_needed(
-        &cfg,
-        &filter,
-        i18n::locale::Locale::En,
-        ts(t0.as_i64() + 600),
-        false,
-    );
-    assert!(!engine.is_sort_pending_throttle());
-    assert_eq!(engine.ordered_item_ids()[0], UniverseId(3));
-}
-
-#[test]
-fn inv_20_quote_channel_coalesces_rapid_ticks_for_same_topic() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("rt");
-    let now_ms = default_now_ms();
-    let catalog = make_catalog(4);
-    let hub = seed_hub(catalog, 4, 4, 0, now_ms);
-    let mut svc = MarketIndicesService::new(
-        hub.clone(),
-        None,
-        rt.handle().clone(),
-        ui::runtime::types::Dispatcher::new(),
-    );
-    let topics: Arc<[MarketIndexTopic]> =
-        vec![MarketIndexTopic::from_code("IDX_0000").expect("t")].into();
-    let _guard = rt.enter();
-    svc.start_quotes(topics);
-    rt.block_on(tokio::time::sleep(Duration::from_millis(20)));
-    for step in 1..=10i64 {
-        hub.publish_market_index_quote(make_quote("IDX_0000", 0, step, now_ms));
-    }
-    rt.block_on(tokio::time::sleep(Duration::from_millis(30)));
-    let drained = svc.take_latest_quotes();
-    assert_eq!(drained.len(), 1);
-    assert_eq!(drained[0].1.timestamp, ts(now_ms.as_i64() + 10_000));
-    svc.shutdown();
-}
-
-#[test]
-fn inv_21_intraday_channel_preserves_fifo_batch_without_dropping_within_512() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("rt");
-    let now_ms = default_now_ms();
-    let catalog = make_catalog(32);
-    let hub = seed_hub(catalog, 32, 0, 0, now_ms);
-    let mut svc = MarketIndicesService::new(
-        hub.clone(),
-        None,
-        rt.handle().clone(),
-        ui::runtime::types::Dispatcher::new(),
-    );
-    let topics: Arc<[MarketIndexTopic]> = (0..32)
-        .map(|i| MarketIndexTopic::from_code(&format!("IDX_{i:04}")).expect("t"))
-        .collect::<Vec<_>>()
-        .into();
-    let _guard = rt.enter();
-    svc.start_quotes(topics);
-    rt.block_on(tokio::time::sleep(Duration::from_millis(20)));
-    for i in 0..32usize {
-        hub.publish_market_index_intraday(make_intraday_series(
-            &format!("IDX_{i:04}"),
-            i,
-            10,
-            now_ms,
+    for (i, d) in cat.indices.iter().enumerate() {
+        let base = 1000.0 + i as f64 * 10.0;
+        let pct = match i {
+            0 => 8.0,
+            1 => -8.0,
+            _ => {
+                if i % 2 == 0 {
+                    1.0
+                } else {
+                    -1.0
+                }
+            }
+        };
+        let last = base * (1.0 + pct * 0.01);
+        hub.publish_market_index_quote(make_quote(&d.code, last, base, true, DEFAULT_NOW_MS));
+        hub.publish_market_index_intraday(make_intraday(
+            &d.code,
+            base,
+            DEFAULT_NOW_MS - 30 * 120_000,
+            30,
+            pct,
+            false,
         ));
     }
-    rt.block_on(tokio::time::sleep(Duration::from_millis(30)));
-    let drained = svc.drain_intraday_series();
-    assert_eq!(drained.len(), 32);
-    svc.shutdown();
+
+    let cfg = MarketIndicesConfig {
+        selection: selection_from_catalog(&cat, 256),
+        pinned: vec![
+            SmolStr::new_static("IDX0000"),
+            SmolStr::new_static("IDX0001"),
+        ],
+        view,
+        group_by_category: true,
+        ..MarketIndicesConfig::default()
+    };
+    let clock = Arc::new(ManualMarketIndicesClock::from_i64(DEFAULT_NOW_MS));
+    let (mut h, pane_id) = make_harness(
+        Arc::clone(&hub),
+        Arc::clone(&clock),
+        cfg,
+        (1100.0, 720.0),
+        Some("acct_1"),
+    );
+    wait_catalog_ready(&mut h, &pane_id);
+    wait_quote_ready(&mut h, &pane_id, "IDX0000");
+    (h, pane_id, hub, clock)
+}
+
+fn push_small_tick(hub: &InMemoryKytrixHub, code: &str, base: f64, seq: i64) {
+    let pct = 1.1 + ((seq % 5) as f64) * 0.02;
+    let last = base * (1.0 + pct * 0.01);
+    hub.publish_market_index_quote(MarketIndexQuote {
+        code: SmolStr::new(code),
+        last_price: last,
+        open_price: base,
+        high_price: last + 5.0,
+        low_price: base - 5.0,
+        prev_close_price: base,
+        change_pct: pct,
+        is_trading: true,
+        timestamp_ms: crate::fixtures::ts(DEFAULT_NOW_MS + seq * 16),
+    });
+}
+
+fn assert_idle_60_frames(h: &mut WidgetHarness, pane_id: &widget::persistence::PaneId) {
+    h.pump_until_idle(80);
+    let base_nodes = h.dom_nodes().len();
+    for i in 0..60 {
+        let out = h.pump_frame(16.6);
+        assert!(
+            out.idle && !out.did_layout && !out.did_paint,
+            "frame {i}: idle={} did_layout={} did_paint={}",
+            out.idle,
+            out.did_layout,
+            out.did_paint
+        );
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+    }
+    assert!(!widget_ref(h, pane_id).is_countdown_active());
 }
 
 #[test]
-fn inv_22_zero_text_overlap_across_grid_table_heatmap_compare() {
+fn inv_01_grid_idle_60_frames_zero_wakeup_zero_churn() {
+    let (mut h, pane_id, _, _) = build_64_harness(MarketIndicesView::Grid, (1100.0, 720.0));
+    assert_idle_60_frames(&mut h, &pane_id);
+}
+
+#[test]
+fn inv_02_table_idle_60_frames_zero_wakeup_zero_churn() {
+    let (mut h, pane_id, _, _) = build_64_harness(MarketIndicesView::Table, (1100.0, 720.0));
+    assert_idle_60_frames(&mut h, &pane_id);
+}
+
+#[test]
+fn inv_03_heatmap_idle_60_frames_zero_wakeup_zero_churn() {
+    let (mut h, pane_id, _, _) = build_64_harness(MarketIndicesView::Heatmap, (1100.0, 720.0));
+    assert_idle_60_frames(&mut h, &pane_id);
+}
+
+#[test]
+fn inv_04_compare_idle_60_frames_zero_wakeup_zero_churn() {
+    let (mut h, pane_id, _, _) = build_64_harness(MarketIndicesView::Compare, (1100.0, 720.0));
+    assert_idle_60_frames(&mut h, &pane_id);
+}
+
+#[test]
+fn inv_05_idle_countdown_stopped_across_all_4_views() {
+    let (mut h, pane_id, _, _) = build_64_harness(MarketIndicesView::Grid, (1100.0, 720.0));
     for view in [
         MarketIndicesView::Grid,
         MarketIndicesView::Table,
         MarketIndicesView::Heatmap,
         MarketIndicesView::Compare,
     ] {
-        let (mut h, _, _) = build_256_harness(view, (1040.0, 720.0), false);
-        h.pump_until_idle(40);
-        assert_no_visible_text_overlap(h.window());
+        switch_view(&mut h, &pane_id, view);
+        assert!(!widget_ref(&h, &pane_id).is_countdown_active());
     }
 }
 
 #[test]
-fn inv_23_responsive_table_width_tiers_adapt_across_minimal_compact_standard_full() {
-    let (mut h, _, _) = build_256_harness(MarketIndicesView::Table, (960.0, 640.0), false);
-    assert_eq!(widget_ref(&h).view().table().tier(), TableWidthTier::Full);
-    for (w, expected) in [
-        (700.0, TableWidthTier::Standard),
-        (460.0, TableWidthTier::Compact),
-        (340.0, TableWidthTier::Minimal),
+fn inv_06_draw_calls_bounded_across_all_views() {
+    let (mut h, pane_id, _, _) = build_64_harness(MarketIndicesView::Grid, (1100.0, 720.0));
+    for view in [
+        MarketIndicesView::Grid,
+        MarketIndicesView::Table,
+        MarketIndicesView::Heatmap,
+        MarketIndicesView::Compare,
     ] {
-        h.resize(w, 640.0);
-        h.pump_until_idle(40);
-        assert_eq!(widget_ref(&h).view().table().tier(), expected);
-    }
-}
-
-#[test]
-fn inv_24_adaptive_inspector_switches_between_docked_and_modal_at_800px() {
-    let (mut h, _, _) = build_256_harness(MarketIndicesView::Grid, (960.0, 640.0), false);
-    let first = widget_ref(&h).engine().topic(UniverseId(0)).clone();
-    widget_mut(&mut h)
-        .view()
-        .actions_queue()
-        .borrow_mut()
-        .push(ViewAction::InspectTopic(first));
-    h.pump_until_idle(40);
-    assert_eq!(
-        widget_ref(&h).view().inspector().presentation(),
-        InspectorPresentation::Docked
-    );
-    h.resize(700.0, 640.0);
-    h.pump_until_idle(40);
-    assert_eq!(
-        widget_ref(&h).view().inspector().presentation(),
-        InspectorPresentation::Modal
-    );
-    h.resize(960.0, 640.0);
-    h.pump_until_idle(40);
-    assert_eq!(
-        widget_ref(&h).view().inspector().presentation(),
-        InspectorPresentation::Docked
-    );
-}
-
-#[test]
-fn inv_25_quota_overflow_never_drops_pinned_and_trims_cleanly() {
-    let now_ms = default_now_ms();
-    let raw_catalog = make_catalog(12);
-    let catalog = prepare_catalog(raw_catalog.clone()).expect("catalog");
-    let sel = make_selection_from_catalog(&raw_catalog, 8);
-    let mut cfg = MarketIndicesConfig::default();
-    cfg.set_selection(sel.clone());
-    cfg.pinned = vec![sel[6].topic.clone(), sel[7].topic.clone()];
-
-    let mut engine = MarketIndicesEngine::new();
-    engine.sync_universe(&cfg, Some(&catalog), Some(4), None, now_ms, None, None);
-    assert_eq!(engine.overflow_count(), 4);
-    assert_eq!(engine.active_topics().len(), 4);
-    assert!(engine.active_topics().contains(&sel[6].topic));
-    assert!(engine.active_topics().contains(&sel[7].topic));
-
-    let trimmed = engine.trim_selection_to_quota(cfg.selection(), 4);
-    assert_eq!(trimmed.len(), 4);
-    assert!(trimmed.iter().any(|s| s.topic == sel[6].topic));
-    assert!(trimmed.iter().any(|s| s.topic == sel[7].topic));
-}
-
-#[test]
-fn inv_26_graceful_calendar_offline_fallback_and_dehydrate_warm_restore() {
-    let now_ms = default_now_ms();
-    let catalog = make_catalog(8);
-    let sel = make_selection_from_catalog(&catalog, 4);
-    let mut config = MarketIndicesConfig::default();
-    config.set_selection(sel);
-    let hub = seed_hub(catalog, 8, 4, 24, now_ms);
-    let clock = Arc::new(ManualIndicesClock::new(now_ms));
-
-    let mut h = make_indices_harness(
-        Arc::clone(&hub),
-        Arc::clone(&clock),
-        config,
-        (960.0, 640.0),
-        Some("acct_1"),
-        false,
-    );
-    wait_until_loaded(&mut h, 4);
-    assert!(widget_ref(&h).compiled_calendar().is_none());
-
-    let initial_ws = h.manager.entries()[0].id.clone();
-    let other_ws = {
-        let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
-        h.manager
-            .add_workspace("Other", window, reactive, &h.registry, &h.host)
-            .expect("add workspace")
-    };
-    h.pump_until_idle(40);
-    assert_ne!(other_ws, initial_ws);
-
-    {
-        let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        switch_view(&mut h, &pane_id, view);
+        let draw_calls = h.window().last_render_stats().draw_calls;
         assert!(
-            h.manager
-                .switch_workspace(&initial_ws, window, reactive, &h.registry, &h.host)
+            draw_calls > 0 && draw_calls <= 64,
+            "view {view:?} draw_calls={draw_calls}"
         );
     }
-    h.primary_pane = h.manager.stage().pane_ids()[0].clone();
-    h.pump_until_idle(40);
-    assert!(widget_ref(&h).engine().quote(UniverseId(0)).is_some());
-    assert!(!widget_ref(&h).engine().intraday(UniverseId(0)).is_empty());
-    let _ = (
-        InputKind::PointerMove {
-            position: LogicalPoint::ZERO,
-            modifiers: Modifiers::empty(),
-        },
-        KeyCode::Escape,
-    );
 }
 
 #[test]
-fn inv_27_motionless_hover_after_debounce_stabilizes_to_idle_zero_paint() {
-    let (mut h, _, _) = build_256_harness(MarketIndicesView::Grid, (1040.0, 720.0), false);
-    h.pump_until_idle(40);
-    let first = widget_ref(&h).engine().topic(UniverseId(0)).clone();
-    let pos = LogicalPoint::new(px(180.0), px(200.0));
-    widget_mut(&mut h)
-        .view()
-        .actions_queue()
-        .borrow_mut()
-        .push(ViewAction::HoverTargetChanged {
-            topic: Some(first),
-            pos,
-        });
-    h.pump_frame(50.0);
-    assert!(!widget_ref(&h).view().hover_card_visible());
-    h.pump_frame(200.0);
-    h.pump_frame(16.6);
-    assert!(widget_ref(&h).view().hover_card_visible());
-
-    h.pump_until_idle(10);
-    for frame in 0..10usize {
-        let out = h.pump_frame(16.6);
-        assert!(
-            out.idle && !out.did_paint && !out.did_layout,
-            "motionless hover frame {frame} spun: idle={} did_paint={} did_layout={}",
-            out.idle,
-            out.did_paint,
-            out.did_layout
-        );
-        assert!(widget_ref(&h).view().hover_card_visible());
-    }
-
-    widget_mut(&mut h)
-        .view()
-        .actions_queue()
-        .borrow_mut()
-        .push(ViewAction::HoverTargetChanged {
-            topic: None,
-            pos: LogicalPoint::ZERO,
-        });
-    h.pump_until_idle(20);
-    assert!(!widget_ref(&h).view().hover_card_visible());
-    let out = h.pump_frame(16.6);
-    assert!(out.idle && !out.did_paint && !out.did_layout);
-}
-
-#[test]
-fn inv_28_compare_and_inspector_crosshair_scrub_zero_dom_churn_and_subsample_noop() {
-    let (mut h, _, _) = build_256_harness(MarketIndicesView::Compare, (1040.0, 720.0), false);
-    h.pump_until_idle(40);
+fn inv_07_live_quote_tick_grid_zero_layout_zero_churn() {
+    let (mut h, _, hub, _) = build_64_harness(MarketIndicesView::Grid, (1100.0, 720.0));
+    h.pump_until_idle(60);
     let base_nodes = h.dom_nodes().len();
-    for step in 1..=10usize {
-        widget_mut(&mut h)
-            .view_mut()
-            .compare_mut()
-            .set_crosshair_frac_for_test(Some((step as f32) * 0.08));
+    for seq in 1..=10 {
+        push_small_tick(&hub, "IDX0002", 1020.0, seq);
+        std::thread::sleep(Duration::from_millis(2));
         let out = h.pump_frame(16.6);
-        assert_eq!(h.dom_nodes().len(), base_nodes);
         assert!(!out.did_layout);
-    }
-
-    widget_mut(&mut h)
-        .view_mut()
-        .compare_mut()
-        .set_crosshair_frac_for_test(Some(24.0 / 47.0));
-    h.pump_until_idle(20);
-    for jitter in [
-        24.0 / 47.0 + 0.0005,
-        24.0 / 47.0 + 0.001,
-        24.0 / 47.0 - 0.0005,
-    ] {
-        widget_mut(&mut h)
-            .view_mut()
-            .compare_mut()
-            .set_crosshair_frac_for_test(Some(jitter));
-        let out = h.pump_frame(16.6);
         assert_eq!(h.dom_nodes().len(), base_nodes);
-        assert!(out.idle && !out.did_paint && !out.did_layout);
-    }
-
-    let first = widget_ref(&h).engine().topic(UniverseId(0)).clone();
-    widget_mut(&mut h)
-        .view()
-        .actions_queue()
-        .borrow_mut()
-        .push(ViewAction::InspectTopic(first));
-    h.pump_until_idle(40);
-    let insp_nodes = h.dom_nodes().len();
-    let pt_len = widget_ref(&h).view().inspector().chart_point_count().max(2);
-    for step in 0..10usize {
-        widget_mut(&mut h)
-            .view_mut()
-            .inspector_mut()
-            .set_crosshair_index_for_test(Some((step * 3) % pt_len));
-        let out = h.pump_frame(16.6);
-        assert_eq!(h.dom_nodes().len(), insp_nodes);
-        assert!(!out.did_layout);
     }
 }
 
 #[test]
-fn inv_29_selector_ignores_background_quote_ticks_and_maintains_category_counts() {
-    let (mut h, hub, clock) = build_256_harness(MarketIndicesView::Grid, (1040.0, 720.0), false);
-    let add_btn = widget_ref(&h).view().add_btn_node();
-    h.click_node(add_btn);
-    h.pump_until_idle(40);
-    assert!(widget_ref(&h).view().selector().is_open());
-
-    {
-        let w = widget_ref(&h);
-        let cat = w.catalog_ref().expect("catalog loaded");
-        let selected_set: ahash::AHashSet<MarketIndexTopic> = w
-            .config_ref()
-            .selection()
-            .iter()
-            .map(|s| s.topic.clone())
-            .collect();
-        for (cat_idx, c) in cat.categories.iter().enumerate() {
-            let expected = cat.selected_count_in_category(c.code.as_str(), &selected_set);
-            assert_eq!(
-                w.view().selector().category_selected_count(cat_idx),
-                expected
-            );
-        }
-    }
-
-    let syncs_before = widget_ref(&h).view().selector().sync_count();
-    let prev_ver = widget_ref(&h).engine().item_version(UniverseId(0));
-    let now_ms = MarketIndicesClock::now_ms(&*clock);
-    for i in 0..16usize {
-        let code = format!("IDX_{i:04}");
-        hub.publish_market_index_quote(make_quote(&code, i, 21, ts(now_ms.as_i64() + 5_000)));
-    }
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    let mut updated = false;
-    while std::time::Instant::now() < deadline {
+fn inv_08_live_quote_tick_table_zero_layout_zero_churn() {
+    let (mut h, _, hub, _) = build_64_harness(MarketIndicesView::Table, (1100.0, 720.0));
+    h.pump_until_idle(60);
+    let base_nodes = h.dom_nodes().len();
+    for seq in 1..=10 {
+        push_small_tick(&hub, "IDX0002", 1020.0, seq);
+        std::thread::sleep(Duration::from_millis(2));
         let out = h.pump_frame(16.6);
-        if widget_ref(&h).engine().item_version(UniverseId(0)) > prev_ver && out.idle {
-            updated = true;
-            break;
+        assert!(!out.did_layout);
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+    }
+}
+
+#[test]
+fn inv_09_live_quote_tick_heatmap_zero_layout_zero_churn() {
+    let (mut h, _, hub, _) = build_64_harness(MarketIndicesView::Heatmap, (1100.0, 720.0));
+    h.pump_until_idle(60);
+    let base_nodes = h.dom_nodes().len();
+    for seq in 1..=10 {
+        push_small_tick(&hub, "IDX0002", 1020.0, seq);
+        std::thread::sleep(Duration::from_millis(2));
+        let out = h.pump_frame(16.6);
+        assert!(!out.did_layout);
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+    }
+}
+
+#[test]
+fn inv_10_live_quote_tick_compare_zero_layout_zero_churn() {
+    let (mut h, _, hub, _) = build_64_harness(MarketIndicesView::Compare, (1100.0, 720.0));
+    h.pump_until_idle(60);
+    let base_nodes = h.dom_nodes().len();
+    for seq in 1..=10 {
+        push_small_tick(&hub, "IDX0002", 1020.0, seq);
+        std::thread::sleep(Duration::from_millis(2));
+        let out = h.pump_frame(16.6);
+        assert!(!out.did_layout);
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+    }
+}
+
+#[test]
+fn inv_11_live_quote_tick_inspector_zero_layout_zero_churn() {
+    let (mut h, pane_id, hub, _) = build_64_harness(MarketIndicesView::Grid, (1100.0, 720.0));
+    let vp_r = h.rect_of(widget_ref(&h, &pane_id).root_view().grid().viewport());
+    let card_r = widget_ref(&h, &pane_id)
+        .root_view()
+        .grid()
+        .item_rect(2)
+        .expect("card 2");
+    h.click(
+        vp_r.origin.x.value() + card_r.origin.x.value() + card_r.size.width.value() * 0.5,
+        vp_r.origin.y.value() + card_r.origin.y.value() + card_r.size.height.value() * 0.5,
+    );
+    h.pump_until_idle(60);
+    assert!(widget_ref(&h, &pane_id).is_inspector_open());
+
+    let base_nodes = h.dom_nodes().len();
+    for seq in 1..=10 {
+        push_small_tick(&hub, "IDX0002", 1020.0, seq);
+        std::thread::sleep(Duration::from_millis(2));
+        let out = h.pump_frame(16.6);
+        assert!(!out.did_layout);
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+    }
+}
+
+#[test]
+fn inv_12_live_quote_batch_coalesces_zero_node_churn() {
+    let (mut h, _, hub, _) = build_64_harness(MarketIndicesView::Table, (1100.0, 720.0));
+    h.pump_until_idle(60);
+    let base_nodes = h.dom_nodes().len();
+    for seq in 1..=12 {
+        for idx in [2usize, 4, 6, 8, 10] {
+            let code = format!("IDX{idx:04}");
+            push_small_tick(&hub, &code, 1000.0 + idx as f64 * 10.0, seq);
         }
         std::thread::sleep(Duration::from_millis(2));
+        let out = h.pump_frame(16.6);
+        assert!(!out.did_layout);
+        assert_eq!(h.dom_nodes().len(), base_nodes);
     }
-    assert!(updated);
-    assert_eq!(widget_ref(&h).view().selector().sync_count(), syncs_before);
+}
+
+#[test]
+fn inv_13_table_scroll_zero_node_churn() {
+    let (mut h, pane_id, _, _) = build_256_harness(MarketIndicesView::Table);
+    let slot_r = h.rect_of(widget_ref(&h, &pane_id).root_view().table().table_slot());
+    let cx = slot_r.origin.x.value() + slot_r.size.width.value() * 0.5;
+    let cy = slot_r.origin.y.value() + slot_r.size.height.value() * 0.5;
+    h.wheel_px(cx, cy, 0.0, 120.0, Modifiers::empty());
+    h.pump_until_idle(80);
+    let base_nodes = h.dom_nodes().len();
+    let base_slots = widget_ref(&h, &pane_id)
+        .root_view()
+        .table()
+        .mounted_row_slots();
+
+    for i in 0..12 {
+        let dy = if i < 6 { 160.0 } else { -160.0 };
+        h.wheel_px(cx, cy, 0.0, dy, Modifiers::empty());
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+        assert_eq!(
+            widget_ref(&h, &pane_id)
+                .root_view()
+                .table()
+                .mounted_row_slots(),
+            base_slots
+        );
+    }
+}
+
+#[test]
+fn inv_14_table_scroll_zero_sparkline_resamples() {
+    let (mut h, pane_id, _, _) = build_256_harness(MarketIndicesView::Table);
+    let slot_r = h.rect_of(widget_ref(&h, &pane_id).root_view().table().table_slot());
+    let cx = slot_r.origin.x.value() + slot_r.size.width.value() * 0.5;
+    let cy = slot_r.origin.y.value() + slot_r.size.height.value() * 0.5;
+
+    for i in 0..10 {
+        h.wheel_px(cx, cy, 0.0, 200.0, Modifiers::empty());
+        let _ = i;
+    }
+    for _ in 0..10 {
+        h.wheel_px(cx, cy, 0.0, -200.0, Modifiers::empty());
+    }
+    h.pump_until_idle(80);
+
+    let resamples_before = widget_ref(&h, &pane_id).scene().resamples_total();
+    let hits_before = widget_ref(&h, &pane_id).scene().cache_hits_total();
+    for i in 0..8 {
+        let dy = if i < 4 { 140.0 } else { -140.0 };
+        h.wheel_px(cx, cy, 0.0, dy, Modifiers::empty());
+    }
+    let resamples_after = widget_ref(&h, &pane_id).scene().resamples_total();
+    let hits_after = widget_ref(&h, &pane_id).scene().cache_hits_total();
+    assert_eq!(resamples_after, resamples_before);
+    assert!(hits_after > hits_before);
+}
+
+#[test]
+fn inv_15_grid_scroll_zero_node_churn() {
+    let (mut h, pane_id, _, _) = build_256_harness(MarketIndicesView::Grid);
+    let vp_r = h.rect_of(widget_ref(&h, &pane_id).root_view().grid().viewport());
+    let cx = vp_r.origin.x.value() + vp_r.size.width.value() * 0.5;
+    let cy = vp_r.origin.y.value() + vp_r.size.height.value() * 0.5;
+    for _ in 0..8 {
+        h.wheel_px(cx, cy, 0.0, 200.0, Modifiers::empty());
+    }
+    for _ in 0..8 {
+        h.wheel_px(cx, cy, 0.0, -200.0, Modifiers::empty());
+    }
+    h.pump_until_idle(80);
+    let base_nodes = h.dom_nodes().len();
+    let base_slots = widget_ref(&h, &pane_id)
+        .root_view()
+        .grid()
+        .mounted_card_slots();
+
+    for i in 0..12 {
+        let dy = if i < 6 { 180.0 } else { -180.0 };
+        h.wheel_px(cx, cy, 0.0, dy, Modifiers::empty());
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+        assert_eq!(
+            widget_ref(&h, &pane_id)
+                .root_view()
+                .grid()
+                .mounted_card_slots(),
+            base_slots
+        );
+    }
+}
+
+#[test]
+fn inv_16_grid_scroll_zero_sparkline_resamples() {
+    let (mut h, pane_id, _, _) = build_256_harness(MarketIndicesView::Grid);
+    let vp_r = h.rect_of(widget_ref(&h, &pane_id).root_view().grid().viewport());
+    let cx = vp_r.origin.x.value() + vp_r.size.width.value() * 0.5;
+    let cy = vp_r.origin.y.value() + vp_r.size.height.value() * 0.5;
+
+    for _ in 0..8 {
+        h.wheel_px(cx, cy, 0.0, 200.0, Modifiers::empty());
+    }
+    for _ in 0..8 {
+        h.wheel_px(cx, cy, 0.0, -200.0, Modifiers::empty());
+    }
+    h.pump_until_idle(80);
+
+    let resamples_before = widget_ref(&h, &pane_id).scene().resamples_total();
+    let hits_before = widget_ref(&h, &pane_id).scene().cache_hits_total();
+    for i in 0..8 {
+        let dy = if i < 4 { 120.0 } else { -120.0 };
+        h.wheel_px(cx, cy, 0.0, dy, Modifiers::empty());
+    }
+    let resamples_after = widget_ref(&h, &pane_id).scene().resamples_total();
+    let hits_after = widget_ref(&h, &pane_id).scene().cache_hits_total();
+    assert_eq!(resamples_after, resamples_before);
+    assert!(hits_after > hits_before);
+}
+
+#[test]
+fn inv_17_table_drag_move_motion_only_zero_layout() {
+    let (mut h, pane_id, _, _) = build_64_harness(MarketIndicesView::Table, (1100.0, 720.0));
+    let slot_r = h.rect_of(widget_ref(&h, &pane_id).root_view().table().table_slot());
+    let row_y = slot_r.origin.y.value() + 26.0 + 17.0;
+    h.hover(slot_r.origin.x.value() + 140.0, row_y);
+    h.pump_until_idle(40);
+    let handle_r = h.rect_of(
+        widget_ref(&h, &pane_id)
+            .root_view()
+            .table()
+            .hover_drag_handle_node(),
+    );
+    let start = LogicalPoint::new(
+        px(handle_r.origin.x.value() + handle_r.size.width.value() * 0.5),
+        px(row_y),
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: start,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_frame(16.6);
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(start.x, px(row_y + 34.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = h.pump_frame(16.6);
+
+    for step in 0..8 {
+        let pos = LogicalPoint::new(start.x, px(row_y + 34.0 + (step % 2) as f32 * 4.0));
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: pos,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = h.pump_frame(16.6);
+        assert!(!out.did_layout);
+        assert!(out.motion_only_update || out.idle);
+    }
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+}
+
+#[test]
+fn inv_18_table_drag_move_zero_node_churn_zero_batch_rebuilds() {
+    let (mut h, pane_id, _, _) = build_64_harness(MarketIndicesView::Table, (1100.0, 720.0));
+    let slot_r = h.rect_of(widget_ref(&h, &pane_id).root_view().table().table_slot());
+    let row_y = slot_r.origin.y.value() + 26.0 + 17.0;
+    h.hover(slot_r.origin.x.value() + 140.0, row_y);
+    h.pump_until_idle(40);
+    let handle_r = h.rect_of(
+        widget_ref(&h, &pane_id)
+            .root_view()
+            .table()
+            .hover_drag_handle_node(),
+    );
+    let start = LogicalPoint::new(
+        px(handle_r.origin.x.value() + handle_r.size.width.value() * 0.5),
+        px(row_y),
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: start,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_frame(16.6);
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(start.x, px(row_y + 34.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_frame(16.6);
+
+    let base_nodes = h.dom_nodes().len();
+    let rebuilds_before = h.headless.batch_rebuilds(h.win);
+    for step in 0..8 {
+        let pos = LogicalPoint::new(start.x, px(row_y + 34.0 + (step % 2) as f32 * 4.0));
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: pos,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let _ = h.pump_frame(16.6);
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+    }
+    assert_eq!(h.headless.batch_rebuilds(h.win), rebuilds_before);
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+}
+
+#[test]
+fn inv_19_grid_drag_move_motion_only_zero_layout() {
+    let (mut h, pane_id, _, _) = build_64_harness(MarketIndicesView::Grid, (1100.0, 720.0));
+    let vp_r = h.rect_of(widget_ref(&h, &pane_id).root_view().grid().viewport());
+    let r0 = widget_ref(&h, &pane_id)
+        .root_view()
+        .grid()
+        .item_rect(0)
+        .expect("r0");
+    let sx = vp_r.origin.x.value() + r0.origin.x.value() + r0.size.width.value() * 0.5;
+    let sy = vp_r.origin.y.value() + r0.origin.y.value() + r0.size.height.value() * 0.5;
+
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: LogicalPoint::new(px(sx), px(sy)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_frame(16.6);
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(sx + 16.0), px(sy)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_frame(16.6);
+
+    for step in 0..8 {
+        let pos = LogicalPoint::new(px(sx + 180.0 + (step % 2) as f32 * 4.0), px(sy));
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: pos,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = h.pump_frame(16.6);
+        assert!(!out.did_layout);
+        assert!(out.motion_only_update || out.idle);
+    }
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+}
+
+#[test]
+fn inv_20_grid_drag_move_zero_node_churn_zero_batch_rebuilds() {
+    let (mut h, pane_id, _, _) = build_64_harness(MarketIndicesView::Grid, (1100.0, 720.0));
+    let vp_r = h.rect_of(widget_ref(&h, &pane_id).root_view().grid().viewport());
+    let r0 = widget_ref(&h, &pane_id)
+        .root_view()
+        .grid()
+        .item_rect(0)
+        .expect("r0");
+    let sx = vp_r.origin.x.value() + r0.origin.x.value() + r0.size.width.value() * 0.5;
+    let sy = vp_r.origin.y.value() + r0.origin.y.value() + r0.size.height.value() * 0.5;
+
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: LogicalPoint::new(px(sx), px(sy)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_frame(16.6);
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(sx + 16.0), px(sy)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_frame(16.6);
+
+    let base_nodes = h.dom_nodes().len();
+    let rebuilds_before = h.headless.batch_rebuilds(h.win);
+    for step in 0..8 {
+        let pos = LogicalPoint::new(px(sx + 180.0 + (step % 2) as f32 * 4.0), px(sy));
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: pos,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let _ = h.pump_frame(16.6);
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+    }
+    assert_eq!(h.headless.batch_rebuilds(h.win), rebuilds_before);
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+}
+
+#[test]
+fn inv_21_compare_crosshair_sweep_zero_base_rebuild() {
+    let (mut h, pane_id, _, _) = build_64_harness(MarketIndicesView::Compare, (1100.0, 720.0));
+    let plot_r = h.rect_of(
+        widget_ref(&h, &pane_id)
+            .root_view()
+            .compare()
+            .plot_box_node(),
+    );
+    let builds_before = widget_ref(&h, &pane_id)
+        .root_view()
+        .compare()
+        .base_build_count();
+
+    for step in 0..16 {
+        let frac = (step as f32 + 0.5) / 16.0;
+        h.hover(
+            plot_r.origin.x.value() + plot_r.size.width.value() * frac,
+            plot_r.origin.y.value() + plot_r.size.height.value() * 0.5,
+        );
+    }
+    let builds_after = widget_ref(&h, &pane_id)
+        .root_view()
+        .compare()
+        .base_build_count();
+    assert_eq!(builds_after, builds_before);
+}
+
+#[test]
+fn inv_22_compare_crosshair_sweep_zero_layout_zero_churn() {
+    let (mut h, pane_id, _, _) = build_64_harness(MarketIndicesView::Compare, (1100.0, 720.0));
+    let plot_r = h.rect_of(
+        widget_ref(&h, &pane_id)
+            .root_view()
+            .compare()
+            .plot_box_node(),
+    );
+    h.hover(
+        plot_r.origin.x.value() + 20.0,
+        plot_r.origin.y.value() + plot_r.size.height.value() * 0.5,
+    );
+    h.pump_until_idle(40);
+    let base_nodes = h.dom_nodes().len();
+
+    for step in 1..=16 {
+        let frac = (step as f32 + 0.5) / 17.0;
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(
+                    px(plot_r.origin.x.value() + plot_r.size.width.value() * frac),
+                    px(plot_r.origin.y.value() + plot_r.size.height.value() * 0.5),
+                ),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = h.pump_frame(16.6);
+        assert!(!out.did_layout);
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+    }
+}
+
+#[test]
+fn inv_23_inspector_crosshair_sweep_zero_base_rebuild() {
+    let (mut h, pane_id, _, _) = build_64_harness(MarketIndicesView::Grid, (1100.0, 720.0));
+    let vp_r = h.rect_of(widget_ref(&h, &pane_id).root_view().grid().viewport());
+    let r0 = widget_ref(&h, &pane_id)
+        .root_view()
+        .grid()
+        .item_rect(0)
+        .expect("r0");
+    h.click(
+        vp_r.origin.x.value() + r0.origin.x.value() + r0.size.width.value() * 0.5,
+        vp_r.origin.y.value() + r0.origin.y.value() + r0.size.height.value() * 0.5,
+    );
+    h.pump_until_idle(40);
+
+    let (plot_r, builds_before) = {
+        let body = widget_ref(&h, &pane_id)
+            .root_view()
+            .inspector()
+            .active_body()
+            .expect("body");
+        (h.rect_of(body.plot_box_node()), body.base_build_count())
+    };
+    for step in 0..16 {
+        let frac = (step as f32 + 0.5) / 16.0;
+        h.hover(
+            plot_r.origin.x.value() + plot_r.size.width.value() * frac,
+            plot_r.origin.y.value() + plot_r.size.height.value() * 0.5,
+        );
+    }
+    let builds_after = widget_ref(&h, &pane_id)
+        .root_view()
+        .inspector()
+        .active_body()
+        .expect("body")
+        .base_build_count();
+    assert_eq!(builds_after, builds_before);
+}
+
+#[test]
+fn inv_24_inspector_crosshair_sweep_zero_layout_zero_churn() {
+    let (mut h, pane_id, _, _) = build_64_harness(MarketIndicesView::Grid, (1100.0, 720.0));
+    let vp_r = h.rect_of(widget_ref(&h, &pane_id).root_view().grid().viewport());
+    let r0 = widget_ref(&h, &pane_id)
+        .root_view()
+        .grid()
+        .item_rect(0)
+        .expect("r0");
+    h.click(
+        vp_r.origin.x.value() + r0.origin.x.value() + r0.size.width.value() * 0.5,
+        vp_r.origin.y.value() + r0.origin.y.value() + r0.size.height.value() * 0.5,
+    );
+    h.pump_until_idle(40);
+
+    let plot_r = h.rect_of(
+        widget_ref(&h, &pane_id)
+            .root_view()
+            .inspector()
+            .active_body()
+            .expect("body")
+            .plot_box_node(),
+    );
+    h.hover(
+        plot_r.origin.x.value() + 10.0,
+        plot_r.origin.y.value() + plot_r.size.height.value() * 0.5,
+    );
+    h.pump_until_idle(40);
+    let base_nodes = h.dom_nodes().len();
+
+    for step in 1..=16 {
+        let frac = (step as f32 + 0.5) / 17.0;
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(
+                    px(plot_r.origin.x.value() + plot_r.size.width.value() * frac),
+                    px(plot_r.origin.y.value() + plot_r.size.height.value() * 0.5),
+                ),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = h.pump_frame(16.6);
+        assert!(!out.did_layout);
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+    }
+}
+
+#[test]
+fn inv_25_grouped_heatmap_hover_zero_layout() {
+    let (mut h, pane_id, _, _) = build_64_harness(MarketIndicesView::Heatmap, (1100.0, 720.0));
+    let stage_r = h.rect_of(widget_ref(&h, &pane_id).root_view().heatmap().stage_inner());
+    for step in 1..=10 {
+        let frac_x = 0.15 + (step % 4) as f32 * 0.2;
+        let frac_y = 0.25 + (step % 3) as f32 * 0.25;
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(
+                    px(stage_r.origin.x.value() + stage_r.size.width.value() * frac_x),
+                    px(stage_r.origin.y.value() + stage_r.size.height.value() * frac_y),
+                ),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = h.pump_frame(16.6);
+        assert!(!out.did_layout);
+    }
+}
+
+#[test]
+fn inv_26_grouped_heatmap_hover_zero_node_churn() {
+    let (mut h, pane_id, _, _) = build_64_harness(MarketIndicesView::Heatmap, (1100.0, 720.0));
+    let stage_r = h.rect_of(widget_ref(&h, &pane_id).root_view().heatmap().stage_inner());
+    let base_nodes = h.dom_nodes().len();
+    for step in 1..=10 {
+        let frac_x = 0.15 + (step % 4) as f32 * 0.2;
+        let frac_y = 0.25 + (step % 3) as f32 * 0.25;
+        h.hover(
+            stage_r.origin.x.value() + stage_r.size.width.value() * frac_x,
+            stage_r.origin.y.value() + stage_r.size.height.value() * frac_y,
+        );
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+    }
+}
+
+#[test]
+fn inv_27_grouped_heatmap_hover_zero_treemap_relayout() {
+    let (mut h, pane_id, _, _) = build_64_harness(MarketIndicesView::Heatmap, (1100.0, 720.0));
+    let tile_count = widget_ref(&h, &pane_id)
+        .root_view()
+        .heatmap()
+        .treemap_pool()
+        .fitted()
+        .len();
+    assert_eq!(tile_count, 64);
+    let first_tile_rect = widget_ref(&h, &pane_id)
+        .root_view()
+        .heatmap()
+        .treemap_pool()
+        .fitted()[0]
+        .rect;
+    let stage_r = h.rect_of(widget_ref(&h, &pane_id).root_view().heatmap().stage_inner());
+    for step in 1..=8 {
+        let frac_x = 0.2 + (step % 3) as f32 * 0.25;
+        h.hover(
+            stage_r.origin.x.value() + stage_r.size.width.value() * frac_x,
+            stage_r.origin.y.value() + stage_r.size.height.value() * 0.4,
+        );
+        let cur_rect = widget_ref(&h, &pane_id)
+            .root_view()
+            .heatmap()
+            .treemap_pool()
+            .fitted()[0]
+            .rect;
+        assert_eq!(cur_rect, first_tile_rect);
+    }
+}
+
+#[test]
+fn inv_28_grouped_heatmap_hover_exit_clean_zero_churn() {
+    let (mut h, pane_id, _, _) = build_64_harness(MarketIndicesView::Heatmap, (1100.0, 720.0));
+    let base_nodes = h.dom_nodes().len();
+    let stage_r = h.rect_of(widget_ref(&h, &pane_id).root_view().heatmap().stage_inner());
+    h.hover(
+        stage_r.origin.x.value() + stage_r.size.width.value() * 0.3,
+        stage_r.origin.y.value() + stage_r.size.height.value() * 0.3,
+    );
+    h.pump_frames(15, 16.6);
+    h.hover(2.0, 2.0);
+    h.pump_until_idle(60);
+    assert!(
+        !widget_ref(&h, &pane_id)
+            .root_view()
+            .preview_card()
+            .is_visible()
+    );
+    assert_eq!(h.dom_nodes().len(), base_nodes);
+}
+
+#[test]
+fn inv_29_inspector_1hz_countdown_zero_layout_zero_cal_reeval() {
+    let (mut h, pane_id, _, clock) = build_64_harness(MarketIndicesView::Grid, (1100.0, 720.0));
+    let vp_r = h.rect_of(widget_ref(&h, &pane_id).root_view().grid().viewport());
+    let r0 = widget_ref(&h, &pane_id)
+        .root_view()
+        .grid()
+        .item_rect(0)
+        .expect("r0");
+    h.click(
+        vp_r.origin.x.value() + r0.origin.x.value() + r0.size.width.value() * 0.5,
+        vp_r.origin.y.value() + r0.origin.y.value() + r0.size.height.value() * 0.5,
+    );
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h, &pane_id).is_countdown_active());
+    h.pump_until_idle(40);
+
+    let cal_gen_before = widget_ref(&h, &pane_id)
+        .engine()
+        .calendar_cache()
+        .generation();
+    let base_nodes = h.dom_nodes().len();
+    clock.advance_ms(1_000);
+    std::thread::sleep(Duration::from_millis(1_050));
+    let out = h.pump_frame(16.6);
+    assert!(!out.did_layout);
+    assert_eq!(h.dom_nodes().len(), base_nodes);
+    assert_eq!(
+        widget_ref(&h, &pane_id)
+            .engine()
+            .calendar_cache()
+            .generation(),
+        cal_gen_before
+    );
+}
+
+#[test]
+fn inv_30_hover_card_1hz_countdown_zero_layout_zero_cal_reeval() {
+    let (mut h, pane_id, _, clock) = build_64_harness(MarketIndicesView::Table, (1100.0, 720.0));
+    let slot_r = h.rect_of(widget_ref(&h, &pane_id).root_view().table().table_slot());
+    h.hover(
+        slot_r.origin.x.value() + 160.0,
+        slot_r.origin.y.value() + 36.0,
+    );
+    h.pump_frames(15, 16.6);
+    assert!(
+        widget_ref(&h, &pane_id)
+            .root_view()
+            .preview_card()
+            .is_visible()
+    );
+    assert!(widget_ref(&h, &pane_id).is_countdown_active());
+    h.pump_until_idle(40);
+
+    let cal_gen_before = widget_ref(&h, &pane_id)
+        .engine()
+        .calendar_cache()
+        .generation();
+    let base_nodes = h.dom_nodes().len();
+    clock.advance_ms(1_000);
+    std::thread::sleep(Duration::from_millis(1_050));
+    let out = h.pump_frame(16.6);
+    assert!(!out.did_layout);
+    assert_eq!(h.dom_nodes().len(), base_nodes);
+    assert_eq!(
+        widget_ref(&h, &pane_id)
+            .engine()
+            .calendar_cache()
+            .generation(),
+        cal_gen_before
+    );
+}
+
+#[test]
+fn inv_31_countdown_timer_stops_immediately_on_close() {
+    let (mut h, pane_id, _, _) = build_64_harness(MarketIndicesView::Grid, (1100.0, 720.0));
+    let vp_r = h.rect_of(widget_ref(&h, &pane_id).root_view().grid().viewport());
+    let r0 = widget_ref(&h, &pane_id)
+        .root_view()
+        .grid()
+        .item_rect(0)
+        .expect("r0");
+    h.click(
+        vp_r.origin.x.value() + r0.origin.x.value() + r0.size.width.value() * 0.5,
+        vp_r.origin.y.value() + r0.origin.y.value() + r0.size.height.value() * 0.5,
+    );
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h, &pane_id).is_countdown_active());
+
+    h.click_a11y(accesskit::Role::Button, "Close inspector");
+    h.pump_until_idle(40);
+    assert!(!widget_ref(&h, &pane_id).is_countdown_active());
+}
+
+#[test]
+fn inv_32_split_picker_4096_lifecycle_zero_leaked_nodes() {
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.set_entitlements(Some(entitled_session(16)));
+    hub.set_market_calendar(build_custom_calendar_state(2, false));
+    let cat = large_catalog(4096);
+    hub.state.write().market_indices_catalog = Ok(Some(cat.clone()));
+
+    let cfg = MarketIndicesConfig {
+        selection: selection_from_catalog(&cat, 4),
+        ..MarketIndicesConfig::default()
+    };
+    let clock = Arc::new(ManualMarketIndicesClock::from_i64(DEFAULT_NOW_MS));
+    let (mut h, pane_id) = make_harness(hub, clock, cfg, (1100.0, 720.0), Some("acct_1"));
+    wait_catalog_ready(&mut h, &pane_id);
+    h.pump_until_idle(60);
+
+    let baseline_nodes = h.dom_nodes().len();
+    let choose_btn = widget_ref(&h, &pane_id)
+        .root_view()
+        .chrome()
+        .choose_btn_node();
+    h.click_node(choose_btn);
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h, &pane_id).is_selector_open());
+
+    h.type_text("IDX05");
+    h.pump_until_idle(40);
+    h.key_tap(KeyCode::PageDown, Modifiers::empty());
+    h.key_tap(KeyCode::Enter, Modifiers::empty());
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(60);
+
+    assert!(!widget_ref(&h, &pane_id).is_selector_open());
+    assert_eq!(h.dom_nodes().len(), baseline_nodes);
+}
+
+#[test]
+fn inv_33_grid_tick_flash_motion_only_zero_batch_rebuilds() {
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.set_entitlements(Some(entitled_session(10)));
+    hub.set_market_calendar(build_custom_calendar_state(2, false));
+    let cat = sample_catalog();
+    hub.state.write().market_indices_catalog = Ok(Some(cat.clone()));
+    seed_sample_quotes(&hub, DEFAULT_NOW_MS);
+
+    let cfg = MarketIndicesConfig {
+        selection: selection_from_catalog(&cat, 6),
+        view: MarketIndicesView::Grid,
+        ..MarketIndicesConfig::default()
+    };
+    let clock = Arc::new(ManualMarketIndicesClock::from_i64(DEFAULT_NOW_MS));
+    let (mut h, pane_id) = make_harness(
+        Arc::clone(&hub),
+        clock,
+        cfg,
+        (1100.0, 720.0),
+        Some("acct_1"),
+    );
+    wait_catalog_ready(&mut h, &pane_id);
+    wait_quote_ready(&mut h, &pane_id, "SPX");
+
+    hub.publish_market_index_quote(make_quote(
+        "SPX",
+        5580.0,
+        5500.0,
+        true,
+        DEFAULT_NOW_MS + 100,
+    ));
+    std::thread::sleep(Duration::from_millis(2));
+    let _ = h.pump_frame(16.6);
+    let _ = h.pump_frame(16.6);
+
+    let rebuilds_before = h.headless.batch_rebuilds(h.win);
+    let mut anim_frames = 0u64;
+    for _ in 0..6 {
+        let out = h.pump_frame(16.6);
+        if !out.idle {
+            assert!(out.motion_only_update && !out.did_layout && !out.did_paint);
+            anim_frames += 1;
+        }
+    }
+    assert!(anim_frames > 0);
+    assert_eq!(h.headless.batch_rebuilds(h.win), rebuilds_before);
+}
+
+#[test]
+fn inv_34_table_tick_flash_motion_only_zero_batch_rebuilds() {
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.set_entitlements(Some(entitled_session(10)));
+    hub.set_market_calendar(build_custom_calendar_state(2, false));
+    let cat = sample_catalog();
+    hub.state.write().market_indices_catalog = Ok(Some(cat.clone()));
+    seed_sample_quotes(&hub, DEFAULT_NOW_MS);
+
+    let cfg = MarketIndicesConfig {
+        selection: selection_from_catalog(&cat, 6),
+        view: MarketIndicesView::Table,
+        ..MarketIndicesConfig::default()
+    };
+    let clock = Arc::new(ManualMarketIndicesClock::from_i64(DEFAULT_NOW_MS));
+    let (mut h, pane_id) = make_harness(
+        Arc::clone(&hub),
+        clock,
+        cfg,
+        (1100.0, 720.0),
+        Some("acct_1"),
+    );
+    wait_catalog_ready(&mut h, &pane_id);
+    wait_quote_ready(&mut h, &pane_id, "SPX");
+
+    hub.publish_market_index_quote(make_quote(
+        "SPX",
+        5590.0,
+        5500.0,
+        true,
+        DEFAULT_NOW_MS + 100,
+    ));
+    std::thread::sleep(Duration::from_millis(2));
+    let _ = h.pump_frame(16.6);
+    let _ = h.pump_frame(16.6);
+
+    let rebuilds_before = h.headless.batch_rebuilds(h.win);
+    let mut anim_frames = 0u64;
+    for _ in 0..6 {
+        let out = h.pump_frame(16.6);
+        if !out.idle {
+            assert!(out.motion_only_update && !out.did_layout && !out.did_paint);
+            anim_frames += 1;
+        }
+    }
+    assert!(anim_frames > 0);
+    assert_eq!(h.headless.batch_rebuilds(h.win), rebuilds_before);
 }

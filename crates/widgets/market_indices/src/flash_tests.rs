@@ -1,90 +1,97 @@
-use smol_str::SmolStr;
-
 use crate::{
     flash::{
-        INDEX_FLASH_DURATION_S, INDEX_FLASH_PEAK_OPACITY, IndexFlashTracker, IndexSlotFlashAction,
+        SlotFlashAction, TICK_FLASH_DURATION_S, TICK_FLASH_PEAK_OPACITY, TickFlashDirection,
+        TickFlashTracker,
     },
-    model::{MarketIndexDirection, MarketIndexTopic},
+    model::TopicIdx,
 };
 
 #[test]
-fn cubic_decay_burst_clamp_and_reduce_motion() {
-    let mut tracker = IndexFlashTracker::new();
-    let spx = MarketIndexTopic::from_code(".SPX").expect("topic");
-    tracker.trigger(&spx, MarketIndexDirection::Up, 1.0, false);
-    assert!((tracker.intensity(".SPX", 1.0, false) - INDEX_FLASH_PEAK_OPACITY).abs() < 1e-6);
-    let mid = tracker.intensity(".SPX", 1.0 + INDEX_FLASH_DURATION_S * 0.5, false);
-    assert!((mid - INDEX_FLASH_PEAK_OPACITY * 0.125).abs() < 1e-5);
-    assert_eq!(
-        tracker.intensity(".SPX", 1.0 + INDEX_FLASH_DURATION_S, false),
-        0.0
-    );
+fn trigger_and_reconcile_tracks_fresh_keep_transfer_and_expiry() {
+    let mut tracker = TickFlashTracker::new();
+    let t0 = TopicIdx(0);
+    let t1 = TopicIdx(1);
 
-    tracker.trigger(&spx, MarketIndexDirection::Down, 1.05, false);
+    tracker.trigger(t0, true, 10.0, false);
     assert_eq!(tracker.triggers_total(), 1);
-
-    for i in 0..30usize {
-        let code = format!("IDX_{i}");
-        let topic = MarketIndexTopic::from_code(&code).expect("topic");
-        tracker.trigger(&topic, MarketIndexDirection::Up, 2.0, false);
-    }
-    let burst_intensity = tracker.intensity("IDX_28", 2.0, false);
-    assert!(burst_intensity < INDEX_FLASH_PEAK_OPACITY);
-
-    tracker.trigger(&spx, MarketIndexDirection::Up, 3.0, true);
-    assert!(!tracker.has_active(3.0, true));
-    assert_eq!(tracker.intensity(".SPX", 3.0, true), 0.0);
-}
-
-#[test]
-fn reconcile_slots_handles_fresh_keep_transfer_and_off() {
-    let mut tracker = IndexFlashTracker::new();
-    let spx = MarketIndexTopic::from_code(".SPX").expect("topic");
-    tracker.trigger(&spx, MarketIndexDirection::Up, 10.0, false);
+    assert!(tracker.has_active(10.1, false));
+    assert_eq!(
+        tracker.direction(t0, 10.1, false),
+        Some(TickFlashDirection::Up)
+    );
+    assert!((tracker.intensity(t0, 10.0, false) - TICK_FLASH_PEAK_OPACITY).abs() < 1e-5);
 
     let mut actions = Vec::new();
     tracker.reconcile_slots(
-        &[Some(".SPX"), Some(".DJI")],
+        &[Some(t0), Some(t1)],
         &[None, None],
-        10.1,
+        10.05,
         false,
         &mut actions,
     );
-    assert!(matches!(
-        actions[0],
-        IndexSlotFlashAction::TriggerFresh {
-            direction: MarketIndexDirection::Up,
-            ..
-        }
-    ));
-    assert_eq!(actions[1], IndexSlotFlashAction::EnsureOff);
-
-    let prev = [
-        Some(SmolStr::new_static(".SPX")),
-        Some(SmolStr::new_static(".DJI")),
-    ];
-    tracker.reconcile_slots(
-        &[Some(".SPX"), Some(".DJI")],
-        &prev,
-        10.2,
-        false,
-        &mut actions,
+    assert_eq!(
+        actions,
+        vec![
+            SlotFlashAction::TriggerFresh {
+                direction: TickFlashDirection::Up,
+                peak_opacity: TICK_FLASH_PEAK_OPACITY,
+                duration_s: TICK_FLASH_DURATION_S,
+            },
+            SlotFlashAction::EnsureOff,
+        ]
     );
-    assert_eq!(actions[0], IndexSlotFlashAction::KeepRunning);
 
     tracker.reconcile_slots(
-        &[Some(".DJI"), Some(".SPX")],
-        &prev,
-        10.3,
+        &[Some(t0), Some(t1)],
+        &[Some(t0), Some(t1)],
+        10.10,
         false,
         &mut actions,
     );
-    assert_eq!(actions[0], IndexSlotFlashAction::EnsureOff);
+    assert_eq!(
+        actions,
+        vec![SlotFlashAction::KeepRunning, SlotFlashAction::EnsureOff]
+    );
+
+    tracker.reconcile_slots(
+        &[Some(t1), Some(t0)],
+        &[Some(t0), Some(t1)],
+        10.20,
+        false,
+        &mut actions,
+    );
+    assert_eq!(actions[0], SlotFlashAction::EnsureOff);
     assert!(matches!(
         actions[1],
-        IndexSlotFlashAction::TransferRemaining {
-            direction: MarketIndexDirection::Up,
+        SlotFlashAction::TransferRemaining {
+            direction: TickFlashDirection::Up,
             ..
         }
     ));
+
+    tracker.reconcile_slots(
+        &[Some(t0)],
+        &[Some(t0)],
+        10.0 + TICK_FLASH_DURATION_S + 0.1,
+        false,
+        &mut actions,
+    );
+    assert_eq!(actions, vec![SlotFlashAction::EnsureOff]);
+    assert!(!tracker.has_active(11.0, false));
+}
+
+#[test]
+fn reduce_motion_suppresses_all_flashes() {
+    let mut tracker = TickFlashTracker::new();
+    let t0 = TopicIdx(0);
+    tracker.trigger(t0, false, 1.0, true);
+    assert!(tracker.is_empty());
+    assert_eq!(tracker.intensity(t0, 1.0, true), 0.0);
+
+    tracker.trigger(t0, false, 1.0, false);
+    assert!(!tracker.is_empty());
+    let mut actions = Vec::new();
+    tracker.reconcile_slots(&[Some(t0)], &[Some(t0)], 1.1, true, &mut actions);
+    assert_eq!(actions, vec![SlotFlashAction::EnsureOff]);
+    assert!(tracker.is_empty());
 }

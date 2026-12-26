@@ -72,14 +72,14 @@ fn catalogue_registers_all_20_active_widgets_and_matches_crates_on_disk() {
 
     for reg in registry.iter() {
         let desc = reg.descriptor();
-        let expected_schema = if desc.id.as_str() == "kytrix.news" {
+        let expected_schema = if matches!(desc.id.as_str(), "kytrix.news" | "kytrix.market_indices")
+        {
             WidgetConfigSchemaVersion::new(3)
         } else if matches!(
             desc.id.as_str(),
             "kytrix.economic_calendar"
                 | "kytrix.fear_and_greed"
                 | "kytrix.hyperliquid_wallet"
-                | "kytrix.market_indices"
                 | "kytrix.x_feed"
         ) {
             WidgetConfigSchemaVersion::new(2)
@@ -333,7 +333,7 @@ fn all_20_widgets_mount_render_switch_theme_and_locale_and_settle_idle_headlessl
 #[test]
 fn plain_widgets_omit_default_chrome_title_and_split_headers_preserve_left_right_geometry() {
     let i18n = i18n_locales::catalog::embedded();
-    let split_header_ids = ["kytrix.market_indices"];
+    let leading_header_ids = ["kytrix.market_indices", "kytrix.market_heatmap"];
     let plain_entries: Vec<(WidgetId, &'static str)> = build_registry()
         .expect("catalogue")
         .iter()
@@ -414,35 +414,22 @@ fn plain_widgets_omit_default_chrome_title_and_split_headers_preserve_left_right
                 "{id} in {locale:?} must not render default widget title `{widget_title}` in header_row: {header_texts:?}"
             );
 
-            if split_header_ids.contains(&id.as_str()) {
+            if leading_header_ids.contains(&id.as_str()) {
+                let slot_r = harness.rect_of(chrome.header_slot);
                 let slot_children = harness.window().children(chrome.header_slot);
-                assert_eq!(
-                    slot_children.len(),
-                    2,
-                    "{id} split header must mount leading and trailing boxes inside header_slot"
-                );
-                let leading_r = harness.rect_of(slot_children[0]);
-                let trailing_r = harness.rect_of(slot_children[1]);
                 assert!(
-                    leading_r.origin.x.value() + leading_r.size.width.value()
-                        <= trailing_r.origin.x.value() + 0.5,
-                    "{id} in {locale:?} leading slot must sit strictly left of trailing slot: leading={leading_r:?} trailing={trailing_r:?}"
+                    !slot_children.is_empty(),
+                    "{id} leading header must mount controls inside header_slot"
                 );
-                let leading_children = harness.window().children(slot_children[0]);
-                let trailing_children = harness.window().children(slot_children[1]);
-                if let (Some(&first_l), Some(&first_r)) =
-                    (leading_children.first(), trailing_children.first())
-                {
-                    let lr = harness.rect_of(first_l);
-                    let rr = harness.rect_of(first_r);
-                    if lr.size.width.value() > 0.5 && rr.size.width.value() > 0.5 {
-                        assert!(
-                            lr.origin.x.value() + lr.size.width.value()
-                                <= rr.origin.x.value() + 0.5,
-                            "{id} in {locale:?} leading control must sit left of trailing control: l={lr:?} r={rr:?}"
-                        );
-                    }
-                }
+                let first_r = harness.rect_of(slot_children[0]);
+                assert!(
+                    first_r.size.width.value() > 0.5,
+                    "{id} in {locale:?} leading control must have non-zero width: {first_r:?}"
+                );
+                assert!(
+                    (first_r.origin.x.value() - slot_r.origin.x.value()).abs() <= 2.0,
+                    "{id} in {locale:?} leading control must sit flush-left inside header_slot: first={first_r:?} slot={slot_r:?}"
+                );
             }
         }
     }

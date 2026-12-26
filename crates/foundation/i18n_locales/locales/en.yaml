@@ -167,18 +167,6 @@ error:
     listing_route_mismatch: Listing %{listing} does not belong to route %{route}
     protocol: The account protocol returned an invalid response while performing %{operation}
     unknown_asset: The asset with identity %{asset} is absent from the %{route} account catalog
-  market_indices:
-    duplicate_category: 'The index manifest repeats the category %{code}'
-    duplicate_index: 'The index manifest repeats the index %{code}'
-    index_limit: Your current limit is %{limit} indices
-    index_limit_one: Your current limit is %{limit} index
-    index_limit_unknown: The selection exceeds your current index limit
-    invalid_code: The index manifest carries an invalid code
-    manifest_too_large: The index manifest has more entries than the %{limit} it supports
-    missing_name: An index manifest entry has no name
-    name_format: 'An index name must be 1 to %{limit} characters without surrounding whitespace'
-    selection_capacity: You can select at most %{limit} indices
-    unknown_category: 'Index %{index} references the undefined category %{category}'
   kytrix:
     account_changed: The Kytrix account session changed
     authentication: 'Kytrix service authentication failed: %{detail}'
@@ -1381,7 +1369,6 @@ widget:
     withdrawable: Withdrawable
   market_indices:
     add_featured_cta: Add Featured Core Indices
-    asset_class: Asset Class
     asset_classes:
       bond_yield: Bond Yield
       commodity: Commodity
@@ -1390,14 +1377,9 @@ widget:
       forex: Forex
       other: Other
       volatility: Volatility
-    bps_unit: bps
-    bps_value: '%{value} bps'
-    calendar_offline: Offline schedule
     calendar_reason: 'Reason: %{reason}'
     category: Category
     category_all: All categories
-    category_choice: 'Category: %{value}'
-    category_label: Category
     change: Change
     change_percent: Change %
     choose: Choose indices
@@ -1407,11 +1389,13 @@ widget:
     compare_axis_label: Time axis
     compare_axis_progress: Session %
     compare_baseline_zero: 0% Prev Close
-    compare_bond_unit_badge: Yield shown in bps in tooltip
     compare_empty: No intraday series available yet
+    compare_inspect_row: Inspect index
     compare_limit_reached: 'Maximum %{max} compare series active'
     compare_movers_title: Movers (Click to toggle)
     compare_title: Normalized Intraday Performance
+    compare_unit_bps: bps
+    compare_unit_percent: '%'
     context:
       add_compare: Add to compare
       copy_code: Copy code
@@ -1428,36 +1412,27 @@ widget:
       next_overnight: 'Overnight in %{time}'
       next_post: 'Post in %{time}'
       next_pre: 'Pre in %{time}'
-    currency: Currency
     empty_no_matches: No indices match the current filter
     expand_all: Expand all
     filter_all: All
     filter_closed: Closed
     filter_direction: Direction
     filter_down: Down
+    filter_extended: Extended / Lunch
     filter_open: Open
     filter_status: Market status
     filter_up: Up
     filters: Filters
-    filters_count: 'Filters (%{count})'
     footer:
-      active_quota: '%{active}/%{limit} Active'
-      advancing: '%{count} Up'
-      breadth_a11y: 'Market breadth: %{up} advancing, %{flat} flat, %{down} declining'
-      compare_count: '%{count}/%{max} Compare'
-      declining: '%{count} Down'
-      open_markets: '%{open}/%{total} Open'
+      active_quota: '%{active}/%{limit} active'
       top_gainer: 'Top: %{code} %{change}'
       top_loser: 'Low: %{code} %{change}'
-      unchanged: '%{count} Flat'
-      updated_at: 'Updated %{time}'
     grid: Grid
     group_by_category: Group by category
     heatmap: Heatmap
     heatmap_sizing_equal: Equal
     heatmap_sizing_label: Tile size
     heatmap_sizing_move: Move
-    high: High
     high_low: H / L
     hover:
       amplitude: Day Amplitude
@@ -1485,22 +1460,11 @@ widget:
       close: Close inspector
       copied_toast: 'Copied %{code}'
       intraday_chart: Intraday Trend
-      nav_hint: Up / Down to switch
-      next_index: Next index
       no_intraday: Waiting for intraday ticks
-      prev_index: Previous index
       title: Index Inspector
-    intraday_amplitude: Amplitude
+      unsubscribed_notice: Outside active plan quota — unsubscribed
     latest: Latest
-    loading_quote: Loading quote...
     logged_out: Sign in to view global market indices.
-    low: Low
-    market_calendar: Calendar
-    market_closed: Market closed
-    market_open: Open
-    open: Open
-    open_gap: Gap
-    prev_close: Prev Close
     previous_session_badge: Prev Session
     quota_adjust_action: Adjust selection
     quota_banner_desc: Only the top pinned indices are receiving live updates.
@@ -1508,12 +1472,12 @@ widget:
     quota_overflow_badge: Over limit
     quota_trim_action: 'Trim to %{limit}'
     range: Day Range
-    range_position: Range Pos
     reset_filters: Reset filters
     search_placeholder: Filter indices...
     select_at_least_one: Select indices to start monitoring global markets.
     selector:
       cancel: Cancel
+      category_ratio: '%{selected}/%{total}'
       clear_all: Clear all
       clear_category: Clear category
       confirm: Confirm
@@ -1522,10 +1486,9 @@ widget:
       empty_selected: No indices selected
       featured_badge: Featured
       filter_placeholder: Search all indices by code or name...
-      load_failed: Could not load index manifest
-      loading: Loading index manifest...
-      quota_full: Subscription limit reached
-      search_selected_placeholder: Filter selected indices...
+      quota_reached: 'Plan limit reached (%{limit})'
+      reset_defaults: Reset defaults
+      search_all_categories: Search in all categories
       select_category: Select all in category
       selection_count: 'Added/Limit: %{current}/%{limit}'
       title: Select Market Indices
@@ -1545,24 +1508,15 @@ widget:
       post: Post
       pre: Pre
     sort:
-      asc: Asc
       change: Change
       change_percent: Change %
-      click_to_sort: Click to sort
-      current_prefix: 'Sort: '
-      desc: Desc
-      drag_reorder: Drag to reorder
-      label: Sort
       latest: Latest
-      manual: Manual
       name: Name
       status: Status
       updated_at: Updated
     sparkline: Intraday
     table: Table
-    toolbar_overflow: More controls
     updated_at: Updated
-    yield_unit: '%'
   market_trades:
     aggregate_short: Agg
     aggregate_tooltip: Aggregate consecutive same-price trades within 50ms

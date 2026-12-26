@@ -1,1437 +1,1290 @@
-use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
-};
+use std::{cell::Cell, rc::Rc};
 
-use ahash::AHashSet;
-use i18n::{locale::Locale, t, translate::Translate};
+use i18n::locale::Locale;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     animation::PropertyKind,
     app::Window,
+    color::Color,
     controls::{
         button::{Button, ButtonHandle, ButtonTone},
         feedback::{Badge, BadgeHandle, BadgeTone},
         input::{SearchInput, SearchInputHandle},
         overlay::{ModalHandle, ModalPreset, ModalShell},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
+        toggle::{CheckState, Checkbox, CheckboxHandle},
     },
-    event::PointerButton,
-    interaction::{EventPhase, PopupId, Propagation, RoutedEvent},
+    event::{KeyCode, PointerButton},
+    interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
-        icon::{Icon, IconName},
-        surface::Separator,
+        icon::IconName,
+        surface::{EmptyState, Separator},
     },
-    math::{LogicalEdges, clamp_f32, px},
-    style::{Cursor, VisualStyle},
-    text::shaper::TextAlign,
-    theme::{ControlSize, IconSize, TextRole, Theme, blend_over},
-    tree::NodeId,
+    math::{LogicalEdges, LogicalSize, clamp_f32, px},
+    runtime::types::Dispatcher,
+    style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
+    text::shaper::{TextAlign, TextContent, TextOverflow, TextStyle, TextWrap},
+    theme::{ControlSize, SurfaceRole, TextRole, Theme},
+    tree::{FocusPolicy, NodeId},
 };
+use widget::services::LanguageState;
 
 use crate::{
-    config::MarketIndicesConfig,
-    engine::{SelectorScope, filter_catalog_indices_into},
-    model::{MAX_SELECTED_INDICES, MarketIndexTopic, MarketIndicesCatalog, SelectedMarketIndex},
-    view::common::{
-        ActionQueue, ViewAction, bg_vis, bump_selector_pool_rebuild, col_w,
-        configure_interactive_node, ls, mount_box_plain, mount_ellipsis, mount_tabular_text,
-        mount_text_role, row_c, row_w, set_text_if_changed,
-    },
+    engine::{MarketIndicesEngine, SelectorDraft, SelectorRail},
+    model::TopicIdx,
+    view::actions::{ActionSink, ViewAction, push_action},
 };
 
-const MODAL_W: f32 = 860.0;
-const MODAL_MAX_H: f32 = 580.0;
-const RAIL_W: f32 = 216.0;
-const RAIL_POOL: usize = 32;
-const RAIL_ROW_H: f32 = 30.0;
-const LIST_POOL: usize = 28;
-const LIST_ROW_H: f32 = 34.0;
+const RAIL_ROW_H_PX: f32 = 28.0;
+const ITEM_ROW_H_PX: f32 = 28.0;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum OwnedScope {
-    All,
-    Featured,
-    Selected,
-    Category(SmolStr),
-}
-
-struct RailSlot {
+struct RailSlotDom {
     root: NodeId,
-    label: NodeId,
-    count_label: NodeId,
-    bound_scope: Rc<RefCell<Option<OwnedScope>>>,
-    visible: bool,
-    last_active: bool,
+    label_lbl: NodeId,
+    count_lbl: NodeId,
+    bound_rail: Rc<Cell<Option<SelectorRail>>>,
+    hidden: bool,
+    last_active: Option<bool>,
     last_label: SmolStr,
     last_count: SmolStr,
 }
 
-struct SelectorRowSlot {
+struct SelectorRowSlotDom {
     root: NodeId,
-    check_box: NodeId,
-    check_icon: NodeId,
-    name_label: NodeId,
-    code_label: NodeId,
-    cat_label: NodeId,
-    featured_box: NodeId,
-    featured_lbl: NodeId,
-    bound_catalog_idx: Rc<RefCell<Option<usize>>>,
-    visible: bool,
-    last_checked: bool,
-    last_featured: bool,
+    checkbox: CheckboxHandle,
+    name_lbl: NodeId,
+    code_lbl: NodeId,
+    featured_slot: NodeId,
+    featured_badge: BadgeHandle,
+    bound_topic: Rc<Cell<Option<TopicIdx>>>,
+    hidden: bool,
+    last_checked: Option<bool>,
+    last_highlighted: Option<bool>,
     last_name: SmolStr,
     last_code: SmolStr,
-    last_cat: SmolStr,
-    last_featured_txt: SmolStr,
-}
-
-struct DraftState {
-    scope: OwnedScope,
-    query: SmolStr,
-    limit: usize,
-    selected_order: Vec<SelectedMarketIndex>,
-    selected_set: AHashSet<MarketIndexTopic>,
-    selected_count_by_cat: Vec<usize>,
-    counts_catalog_rev: Option<u64>,
-    compare_topics: Vec<MarketIndexTopic>,
-    pinned: Vec<MarketIndexTopic>,
-    rail_scroll_y: f32,
-    list_scroll_y: f32,
-    filtered_indices: Vec<usize>,
-    dirty: bool,
-}
-
-impl DraftState {
-    fn rebuild_category_counts(&mut self, catalog: Option<&MarketIndicesCatalog>) {
-        let Some(cat) = catalog else {
-            self.selected_count_by_cat.clear();
-            self.counts_catalog_rev = None;
-            return;
-        };
-        self.selected_count_by_cat.clear();
-        self.selected_count_by_cat.resize(cat.categories.len(), 0);
-        for topic in &self.selected_set {
-            if let Some(idx) = cat.index_of(topic)
-                && let Some(cidx) = cat.category_idx_for_index(idx)
-            {
-                self.selected_count_by_cat[cidx] += 1;
-            }
-        }
-        self.counts_catalog_rev = Some(cat.revision);
-    }
+    last_featured: Option<bool>,
 }
 
 pub struct SelectorModalDom {
-    modal: Option<ModalHandle>,
-    draft: Rc<RefCell<DraftState>>,
-    shared_catalog: Rc<RefCell<Option<MarketIndicesCatalog>>>,
-    shared_actions: Rc<RefCell<Option<ActionQueue>>>,
-    search_input: Option<SearchInputHandle>,
-    quota_badge: Option<BadgeHandle>,
-    select_cat_btn: Option<ButtonHandle>,
-    clear_cat_btn: Option<ButtonHandle>,
-    clear_all_btn: Option<ButtonHandle>,
-    confirm_btn: Option<ButtonHandle>,
-    cancel_btn: Option<ButtonHandle>,
-    footer_status_label: Option<NodeId>,
-    empty_label: Option<NodeId>,
-    rail_stage: Option<NodeId>,
-    rail_rows_layer: Option<NodeId>,
-    rail_scrollbar: Option<OverlayScrollbarHandle>,
-    rail_slots: Vec<RailSlot>,
-    list_stage: Option<NodeId>,
-    list_rows_layer: Option<NodeId>,
-    list_scrollbar: Option<OverlayScrollbarHandle>,
-    list_slots: Vec<SelectorRowSlot>,
-    rail_scroll_dirty: Rc<Cell<bool>>,
-    list_scroll_dirty: Rc<Cell<bool>>,
-    last_rail_ty: f32,
-    last_list_ty: f32,
-    last_rail_sb: (f32, f32, f32),
-    last_list_sb: (f32, f32, f32),
-    last_quota_txt: SmolStr,
-    last_footer_txt: SmolStr,
-    last_empty_txt: SmolStr,
-    empty_visible: bool,
-    last_catalog_rev: Option<u64>,
-    last_catalog_loading: bool,
-    last_catalog_failed: bool,
-    last_session_limit: Option<u32>,
-    last_query: SmolStr,
-    last_scope: OwnedScope,
-    sync_count: u64,
+    modal: ModalHandle,
+    left_pane: NodeId,
+    rail_viewport: NodeId,
+    rail_rows_layer: NodeId,
+    rail_scrollbar: OverlayScrollbarHandle,
+    rail_slots: Vec<RailSlotDom>,
+    search_input: SearchInputHandle,
+    select_cat_btn: ButtonHandle,
+    clear_cat_btn: ButtonHandle,
+    rows_viewport: NodeId,
+    rows_layer: NodeId,
+    rows_scrollbar: OverlayScrollbarHandle,
+    row_slots: Vec<SelectorRowSlotDom>,
+    empty_wrap: NodeId,
+    empty_title: NodeId,
+    search_all_btn: ButtonHandle,
+    count_lbl: NodeId,
+    quota_warn_lbl: NodeId,
+    clear_all_btn: ButtonHandle,
+    rail_scroll_cell: Rc<Cell<f32>>,
+    rail_max_scroll_cell: Rc<Cell<f32>>,
+    rows_scroll_cell: Rc<Cell<f32>>,
+    rows_max_scroll_cell: Rc<Cell<f32>>,
+    total_rail_h: f32,
+    total_rows_h: f32,
+    last_rail_sub_y: f32,
+    last_rows_sub_y: f32,
+    rail_vp_size: LogicalSize,
+    rows_vp_size: LogicalSize,
+    last_modal_size: (f32, f32),
+    pending_focus_search: bool,
+    last_empty_vis: bool,
+    last_search_all_vis: bool,
+    last_empty_msg: SmolStr,
+    actions: ActionSink,
+    dispatcher: Dispatcher,
 }
 
 impl SelectorModalDom {
-    pub fn new() -> Self {
-        Self {
-            modal: None,
-            draft: Rc::new(RefCell::new(DraftState {
-                scope: OwnedScope::All,
-                query: SmolStr::new_static(""),
-                limit: MAX_SELECTED_INDICES,
-                selected_order: Vec::new(),
-                selected_set: AHashSet::new(),
-                selected_count_by_cat: Vec::new(),
-                counts_catalog_rev: None,
-                compare_topics: Vec::new(),
-                pinned: Vec::new(),
-                rail_scroll_y: 0.0,
-                list_scroll_y: 0.0,
-                filtered_indices: Vec::with_capacity(256),
-                dirty: true,
-            })),
-            shared_catalog: Rc::new(RefCell::new(None)),
-            shared_actions: Rc::new(RefCell::new(None)),
-            search_input: None,
-            quota_badge: None,
-            select_cat_btn: None,
-            clear_cat_btn: None,
-            clear_all_btn: None,
-            confirm_btn: None,
-            cancel_btn: None,
-            footer_status_label: None,
-            empty_label: None,
-            rail_stage: None,
-            rail_rows_layer: None,
-            rail_scrollbar: None,
-            rail_slots: Vec::new(),
-            list_stage: None,
-            list_rows_layer: None,
-            list_scrollbar: None,
-            list_slots: Vec::new(),
-            rail_scroll_dirty: Rc::new(Cell::new(false)),
-            list_scroll_dirty: Rc::new(Cell::new(false)),
-            last_rail_ty: 0.0,
-            last_list_ty: 0.0,
-            last_rail_sb: (-1.0, -1.0, -1.0),
-            last_list_sb: (-1.0, -1.0, -1.0),
-            last_quota_txt: SmolStr::new_static(""),
-            last_footer_txt: SmolStr::new_static(""),
-            last_empty_txt: SmolStr::new_static(""),
-            empty_visible: false,
-            last_catalog_rev: None,
-            last_catalog_loading: false,
-            last_catalog_failed: false,
-            last_session_limit: None,
-            last_query: SmolStr::new_static(""),
-            last_scope: OwnedScope::All,
-            sync_count: 0,
-        }
-    }
-
-    pub fn has_dirty(&self) -> bool {
-        self.is_open()
-            && (self.draft.borrow().dirty
-                || self.rail_scroll_dirty.get()
-                || self.list_scroll_dirty.get())
-    }
-
-    pub const fn sync_count(&self) -> u64 {
-        self.sync_count
-    }
-
-    pub fn category_selected_count(&self, cat_idx: usize) -> usize {
-        self.draft
-            .borrow()
-            .selected_count_by_cat
-            .get(cat_idx)
-            .copied()
-            .unwrap_or(0)
-    }
-
-    pub fn is_open(&self) -> bool {
-        self.modal.is_some()
-    }
-
-    pub fn modal_id(&self) -> Option<PopupId> {
-        self.modal.as_ref().map(|m| m.id())
-    }
-
     pub fn open(
-        &mut self,
-        window: &mut Window,
-        theme: &Theme,
-        tr: &Translate,
-        config: &MarketIndicesConfig,
-        catalog: Option<&MarketIndicesCatalog>,
-        session_limit: Option<u32>,
-        actions: &ActionQueue,
-    ) {
-        if self.modal.is_some() {
-            return;
-        }
-        bump_selector_pool_rebuild();
-        *self.shared_catalog.borrow_mut() = catalog.cloned();
-        *self.shared_actions.borrow_mut() = Some(Rc::clone(actions));
-        let eff_limit = session_limit.map_or(MAX_SELECTED_INDICES, |l| {
-            (l as usize).min(MAX_SELECTED_INDICES)
-        });
-
-        {
-            let mut d = self.draft.borrow_mut();
-            d.scope = OwnedScope::All;
-            d.query = SmolStr::new_static("");
-            d.limit = eff_limit;
-            d.selected_order = config.selection().to_vec();
-            d.selected_set.clear();
-            for item in config.selection() {
-                d.selected_set.insert(item.topic.clone());
-            }
-            d.rebuild_category_counts(catalog);
-            d.compare_topics = config.compare_topics.clone();
-            d.pinned = config.pinned.clone();
-            d.rail_scroll_y = 0.0;
-            d.list_scroll_y = 0.0;
-            d.filtered_indices.clear();
-            d.dirty = true;
-        }
-        self.rail_scroll_dirty.set(false);
-        self.list_scroll_dirty.set(false);
-
-        let mut ctx = UiContext::new(window, std::sync::Arc::new(theme.clone()));
+        ctx: &mut UiContext<'_>,
+        lang: &LanguageState,
+        engine: &MarketIndicesEngine,
+        draft: &SelectorDraft,
+        animate_enter: bool,
+        actions: &ActionSink,
+        dispatcher: &Dispatcher,
+    ) -> Self {
         let p = ctx.theme.palette;
         let sp = ctx.theme.spacing;
+        let (modal_w, modal_h, left_w) = modal_bounds_for_viewport(ctx.window);
 
-        let q_dis = Rc::clone(actions);
-        let mh = ModalShell::new(tr.text("widget.market_indices.selector.title"))
+        let a_dis = Rc::clone(actions);
+        let d_dis = dispatcher.clone();
+        let modal = ModalShell::new(lang.text("widget.market_indices.selector.title"))
             .preset(ModalPreset::SplitPicker)
-            .width(px(MODAL_W))
-            .max_height(px(MODAL_MAX_H))
+            .width(px(modal_w))
+            .max_height(px(modal_h))
             .show_footer(true)
-            .dismissible(true)
-            .animate_enter(false)
+            .animate_enter(animate_enter)
             .mount(
-                &mut ctx,
-                Some(Box::new(move |pid, _| {
-                    q_dis.borrow_mut().push(ViewAction::PopupDismissed(pid));
+                ctx,
+                Some(Box::new(move |_, _| {
+                    push_action(&a_dis, &d_dis, ViewAction::SelectorCancel);
                 })),
             );
 
-        let body_split = mount_box_plain(
-            &mut ctx,
-            mh.body(),
-            row_w(sp.sm.0)
-                .height(px(420.0))
-                .flex_grow(1.0)
-                .min_height(px(260.0))
+        let _ = ctx.window.set_layout_style(
+            modal.panel(),
+            LayoutStyle::default()
+                .column()
+                .size(px(modal_w), px(modal_h))
                 .overflow_hidden(),
         );
+        let _ = ctx.window.set_layout_style(
+            modal.body(),
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .flex_grow(1.0)
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+        );
+        let footer = modal.footer().expect("selector modal has footer");
+        let _ = ctx.window.set_layout_style(
+            footer,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .height(ctx.theme.chrome.modal_footer)
+                .flex_shrink(0.0)
+                .padding(LogicalEdges::xy(sp.md, px(0.0)))
+                .align_center()
+                .justify_between()
+                .gap(sp.sm, px(0.0)),
+        );
 
-        let rail_stage = ctx.mount_box(
-            body_split,
-            ls().relative()
-                .width(px(RAIL_W))
+        let a_kb = Rc::clone(actions);
+        let d_kb = dispatcher.clone();
+        ctx.window
+            .on_event(modal.panel(), EventPhase::Capture, move |ev, _| {
+                if let RoutedEvent::KeyDown { key, .. } = ev.event {
+                    match key {
+                        KeyCode::ArrowDown => {
+                            push_action(&a_kb, &d_kb, ViewAction::SelectorMoveHighlight(1));
+                            return Propagation::Stop;
+                        }
+                        KeyCode::ArrowUp => {
+                            push_action(&a_kb, &d_kb, ViewAction::SelectorMoveHighlight(-1));
+                            return Propagation::Stop;
+                        }
+                        KeyCode::PageDown => {
+                            push_action(&a_kb, &d_kb, ViewAction::SelectorMoveHighlight(10));
+                            return Propagation::Stop;
+                        }
+                        KeyCode::PageUp => {
+                            push_action(&a_kb, &d_kb, ViewAction::SelectorMoveHighlight(-10));
+                            return Propagation::Stop;
+                        }
+                        _ => {}
+                    }
+                }
+                Propagation::Continue
+            });
+
+        let left_pane = ctx.mount_box(
+            modal.body(),
+            LayoutStyle::default()
+                .column()
+                .width(px(left_w))
                 .height_percent(1.0)
                 .flex_shrink(0.0)
+                .padding(LogicalEdges::all(sp.sm))
+                .gap(px(0.0), sp.xs)
                 .overflow_hidden(),
-            bg_vis(p.section_card, ctx.theme.radius.base).with_border(px(1.0), p.divider),
+            VisualStyle::default().with_background(p.section_card),
         );
 
-        let rail_rows_layer = mount_box_plain(
-            &mut ctx,
-            rail_stage,
-            ls().absolute()
-                .inset_xy(px(0.0), px(0.0))
+        let rail_viewport = ctx.mount_box(
+            left_pane,
+            LayoutStyle::default()
+                .relative()
                 .width_percent(1.0)
-                .height(px(1_400.0)),
+                .flex_grow(1.0)
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        let rail_rows_layer = ctx.mount_box(
+            rail_viewport,
+            LayoutStyle::default()
+                .column()
+                .absolute()
+                .inset_xy(px(0.0), px(0.0))
+                .width_percent(1.0),
+            VisualStyle::default(),
         );
         ctx.window.set_pointer_transparent(rail_rows_layer, true);
 
-        let draft_rail_sb = Rc::clone(&self.draft);
-        let dirty_rail_sb = Rc::clone(&self.rail_scroll_dirty);
-        let rail_scrollbar = OverlayScrollbar::vertical().mount(&mut ctx, rail_stage, move |ny| {
-            draft_rail_sb.borrow_mut().rail_scroll_y = ny.max(0.0);
-            dirty_rail_sb.set(true);
-        });
+        let rail_scroll_cell = Rc::new(Cell::new(draft.rail_scroll_px()));
+        let rail_max_scroll_cell = Rc::new(Cell::new(0.0_f32));
+        let a_rsb = Rc::clone(actions);
+        let d_rsb = dispatcher.clone();
+        let rail_scrollbar =
+            OverlayScrollbar::vertical().mount(ctx, rail_viewport, move |next_px| {
+                push_action(&a_rsb, &d_rsb, ViewAction::SelectorScrollRailsPx(next_px));
+            });
+
         for phase in [EventPhase::Target, EventPhase::Bubble] {
-            let draft_rail_wh = Rc::clone(&self.draft);
-            let dirty_rail_wh = Rc::clone(&self.rail_scroll_dirty);
-            ctx.window.on_event(rail_stage, phase, move |ev, _| {
-                if let RoutedEvent::Scroll { delta_y, .. } = ev.event {
-                    let mut d = draft_rail_wh.borrow_mut();
-                    d.rail_scroll_y = (d.rail_scroll_y - delta_y * 30.0).max(0.0);
-                    dirty_rail_wh.set(true);
+            let a = Rc::clone(actions);
+            let d = dispatcher.clone();
+            let sp_c = Rc::clone(&rail_scroll_cell);
+            let ms_c = Rc::clone(&rail_max_scroll_cell);
+            ctx.window.on_event(rail_viewport, phase, move |ev, _| {
+                if let RoutedEvent::Scroll { delta_y, .. } = ev.event
+                    && delta_y.is_finite()
+                    && delta_y.abs() > 0.01
+                {
+                    let next = clamp_f32(sp_c.get() + delta_y, 0.0, ms_c.get());
+                    sp_c.set(next);
+                    push_action(&a, &d, ViewAction::SelectorScrollRailsPx(next));
                     return Propagation::Stop;
                 }
                 Propagation::Continue
             });
         }
 
-        let mut rail_slots = Vec::with_capacity(RAIL_POOL);
-        for slot_idx in 0..RAIL_POOL {
-            rail_slots.push(Self::mount_rail_slot(
-                &mut ctx,
-                rail_rows_layer,
-                slot_idx,
-                Rc::clone(&self.draft),
-            ));
-        }
+        Separator::vertical().mount(ctx, modal.body());
 
-        let right_col = mount_box_plain(
-            &mut ctx,
-            body_split,
-            col_w(sp.xs.0)
+        let right_pane = ctx.mount_box(
+            modal.body(),
+            LayoutStyle::default()
+                .column()
                 .flex_grow(1.0)
                 .height_percent(1.0)
-                .min_width(px(0.0))
+                .min_size(px(0.0), px(0.0))
+                .padding(LogicalEdges::all(sp.sm))
+                .gap(px(0.0), sp.xs)
                 .overflow_hidden(),
+            VisualStyle::default(),
         );
 
-        let top_bar = mount_box_plain(
-            &mut ctx,
-            right_col,
-            row_w(sp.xs.0).align_center().flex_shrink(0.0),
-        );
-        let draft_search = Rc::clone(&self.draft);
-        let draft_submit = Rc::clone(&self.draft);
-        let search_input = SearchInput::new("")
-            .placeholder(tr.text("widget.market_indices.selector.filter_placeholder"))
-            .size(ControlSize::Xs)
-            .a11y_label(tr.text("widget.market_indices.selector.filter_placeholder"))
+        let ph = lang.text("widget.market_indices.selector.filter_placeholder");
+        let a_sq = Rc::clone(actions);
+        let d_sq = dispatcher.clone();
+        let a_sub = Rc::clone(actions);
+        let d_sub = dispatcher.clone();
+        let search_input = SearchInput::new(draft.query())
+            .placeholder(ph.clone())
+            .size(ControlSize::Sm)
+            .focused(true)
+            .a11y_label(ph)
             .mount_with(
-                &mut ctx,
-                top_bar,
-                move |q| {
-                    let mut d = draft_search.borrow_mut();
-                    d.query = q;
-                    d.list_scroll_y = 0.0;
-                    d.dirty = true;
-                },
-                move |q| {
-                    let mut d = draft_submit.borrow_mut();
-                    d.query = q;
-                    d.list_scroll_y = 0.0;
-                    d.dirty = true;
-                },
+                ctx,
+                right_pane,
+                move |q| push_action(&a_sq, &d_sq, ViewAction::SelectorQuery(q)),
+                move |_| push_action(&a_sub, &d_sub, ViewAction::SelectorToggleHighlighted),
             );
-        let _ = ctx.window.set_layout_style(
-            search_input.root(),
-            ls().flex_grow(1.0).min_width(px(140.0)),
-        );
-        let quota_badge = Badge::new("")
-            .tone(BadgeTone::Neutral)
-            .mount(&mut ctx, top_bar);
 
-        let batch_row = mount_box_plain(
-            &mut ctx,
-            right_col,
-            row_w(sp.xs.0).align_center().flex_shrink(0.0),
+        let bulk_row = ctx.mount_box(
+            right_pane,
+            LayoutStyle::default()
+                .row()
+                .wrap()
+                .width_percent(1.0)
+                .align_center()
+                .gap(sp.xs, sp.xs)
+                .flex_shrink(0.0),
+            VisualStyle::default(),
         );
-        let cat_rc_1 = Rc::clone(&self.shared_catalog);
-        let act_sel_cat = Rc::clone(&self.shared_actions);
-        let draft_sel_cat = Rc::clone(&self.draft);
-        let select_cat_btn = Button::new(tr.text("widget.market_indices.selector.select_category"))
+
+        let a_sc = Rc::clone(actions);
+        let d_sc = dispatcher.clone();
+        let select_cat_btn =
+            Button::new(lang.text("widget.market_indices.selector.select_category"))
+                .tone(ButtonTone::Default)
+                .size(ControlSize::Xs)
+                .mount_with(ctx, bulk_row, move || {
+                    push_action(&a_sc, &d_sc, ViewAction::SelectorSelectCategory);
+                });
+
+        let a_cc = Rc::clone(actions);
+        let d_cc = dispatcher.clone();
+        let clear_cat_btn = Button::new(lang.text("widget.market_indices.selector.clear_category"))
             .tone(ButtonTone::Default)
             .size(ControlSize::Xs)
-            .mount_with(&mut ctx, batch_row, move || {
-                let mut d = draft_sel_cat.borrow_mut();
-                let cat = match &d.scope {
-                    OwnedScope::Category(cat) => cat.clone(),
-                    _ => return,
-                };
-                if let Some(ref c) = *cat_rc_1.borrow()
-                    && let Some(cat_idx) = c.category_index_of(cat.as_str())
-                {
-                    let mut capped = false;
-                    let mut added = 0usize;
-                    for &idx in c.category_indices(cat_idx) {
-                        let Some(desc) = c.indices.get(idx) else {
-                            continue;
-                        };
-                        if !d.selected_set.contains(&desc.index.topic) {
-                            if d.selected_order.len() < d.limit {
-                                d.selected_set.insert(desc.index.topic.clone());
-                                d.selected_order.push(desc.index.clone());
-                                added += 1;
-                            } else {
-                                capped = true;
-                            }
-                        }
-                    }
-                    if added > 0
-                        && let Some(cnt) = d.selected_count_by_cat.get_mut(cat_idx)
-                    {
-                        *cnt = cnt.saturating_add(added);
-                    }
-                    if capped && let Some(ref q) = *act_sel_cat.borrow() {
-                        q.borrow_mut().push(ViewAction::SelectorQuotaReached);
-                    }
-                    d.dirty = true;
-                }
+            .mount_with(ctx, bulk_row, move || {
+                push_action(&a_cc, &d_cc, ViewAction::SelectorClearCategory);
             });
 
-        let cat_rc_2 = Rc::clone(&self.shared_catalog);
-        let draft_clr_cat = Rc::clone(&self.draft);
-        let clear_cat_btn = Button::new(tr.text("widget.market_indices.selector.clear_category"))
-            .tone(ButtonTone::Default)
-            .size(ControlSize::Xs)
-            .mount_with(&mut ctx, batch_row, move || {
-                let cat = match &draft_clr_cat.borrow().scope {
-                    OwnedScope::Category(cat) => cat.clone(),
-                    _ => return,
-                };
-                if let Some(ref c) = *cat_rc_2.borrow()
-                    && let Some(cat_idx) = c.category_index_of(cat.as_str())
-                {
-                    let to_remove: AHashSet<MarketIndexTopic> = c
-                        .category_indices(cat_idx)
-                        .iter()
-                        .filter_map(|&idx| c.indices.get(idx).map(|d| d.index.topic.clone()))
-                        .collect();
-                    let mut d = draft_clr_cat.borrow_mut();
-                    d.selected_order
-                        .retain(|item| !to_remove.contains(&item.topic));
-                    d.selected_set.retain(|t| !to_remove.contains(t));
-                    d.compare_topics.retain(|t| !to_remove.contains(t));
-                    d.pinned.retain(|t| !to_remove.contains(t));
-                    if let Some(cnt) = d.selected_count_by_cat.get_mut(cat_idx) {
-                        *cnt = 0;
-                    }
-                    d.dirty = true;
-                }
-            });
-
-        let draft_clr_all = Rc::clone(&self.draft);
-        let clear_all_btn = Button::new(tr.text("widget.market_indices.selector.clear_all"))
+        let a_rd = Rc::clone(actions);
+        let d_rd = dispatcher.clone();
+        Button::new(lang.text("widget.market_indices.selector.reset_defaults"))
             .tone(ButtonTone::Ghost)
             .size(ControlSize::Xs)
-            .mount_with(&mut ctx, batch_row, move || {
-                let mut d = draft_clr_all.borrow_mut();
-                d.selected_order.clear();
-                d.selected_set.clear();
-                d.selected_count_by_cat.fill(0);
-                d.compare_topics.clear();
-                d.pinned.clear();
-                d.dirty = true;
+            .mount_with(ctx, bulk_row, move || {
+                push_action(&a_rd, &d_rd, ViewAction::SelectorResetDefaults);
             });
 
-        let _ = Separator::horizontal().mount(&mut ctx, right_col);
-
-        let list_stage = mount_box_plain(
-            &mut ctx,
-            right_col,
-            ls().relative()
+        let rows_viewport = ctx.mount_box(
+            right_pane,
+            LayoutStyle::default()
+                .relative()
                 .width_percent(1.0)
                 .flex_grow(1.0)
-                .min_height(px(120.0))
+                .flex_basis(px(0.0))
+                .min_size(px(0.0), px(0.0))
                 .overflow_hidden(),
+            VisualStyle::default(),
         );
-        let list_rows_layer = mount_box_plain(
-            &mut ctx,
-            list_stage,
-            ls().absolute()
+        let rows_layer = ctx.mount_box(
+            rows_viewport,
+            LayoutStyle::default()
+                .column()
+                .absolute()
                 .inset_xy(px(0.0), px(0.0))
-                .width_percent(1.0)
-                .height(px(1_400.0)),
+                .width_percent(1.0),
+            VisualStyle::default(),
         );
-        ctx.window.set_pointer_transparent(list_rows_layer, true);
+        ctx.window.set_pointer_transparent(rows_layer, true);
 
-        let draft_list_sb = Rc::clone(&self.draft);
-        let dirty_list_sb = Rc::clone(&self.list_scroll_dirty);
-        let list_scrollbar = OverlayScrollbar::vertical().mount(&mut ctx, list_stage, move |ny| {
-            draft_list_sb.borrow_mut().list_scroll_y = ny.max(0.0);
-            dirty_list_sb.set(true);
-        });
+        let empty_wrap = ctx.mount_box(
+            rows_viewport,
+            LayoutStyle::default().display_none(),
+            VisualStyle::default(),
+        );
+        let empty_msg = lang.text("widget.market_indices.selector.empty_filtered");
+        let empty_root = EmptyState::new(empty_msg.clone())
+            .icon(Some(IconName::Search))
+            .mount(ctx, empty_wrap);
+        let empty_title = ctx
+            .window
+            .children(empty_root)
+            .into_iter()
+            .last()
+            .expect("empty title node");
+        let a_sa = Rc::clone(actions);
+        let d_sa = dispatcher.clone();
+        let search_all_btn =
+            Button::new(lang.text("widget.market_indices.selector.search_all_categories"))
+                .tone(ButtonTone::Default)
+                .size(ControlSize::Xs)
+                .mount_with(ctx, empty_wrap, move || {
+                    push_action(&a_sa, &d_sa, ViewAction::SelectorSearchAllCategories);
+                });
+
+        let rows_scroll_cell = Rc::new(Cell::new(draft.rows_scroll_px()));
+        let rows_max_scroll_cell = Rc::new(Cell::new(0.0_f32));
+        let a_vsb = Rc::clone(actions);
+        let d_vsb = dispatcher.clone();
+        let rows_scrollbar =
+            OverlayScrollbar::vertical().mount(ctx, rows_viewport, move |next_px| {
+                push_action(&a_vsb, &d_vsb, ViewAction::SelectorScrollRowsPx(next_px));
+            });
+
         for phase in [EventPhase::Target, EventPhase::Bubble] {
-            let draft_list_wh = Rc::clone(&self.draft);
-            let dirty_list_wh = Rc::clone(&self.list_scroll_dirty);
-            ctx.window.on_event(list_stage, phase, move |ev, _| {
-                if let RoutedEvent::Scroll { delta_y, .. } = ev.event {
-                    let mut d = draft_list_wh.borrow_mut();
-                    d.list_scroll_y = (d.list_scroll_y - delta_y * 36.0).max(0.0);
-                    dirty_list_wh.set(true);
+            let a = Rc::clone(actions);
+            let d = dispatcher.clone();
+            let sp_c = Rc::clone(&rows_scroll_cell);
+            let ms_c = Rc::clone(&rows_max_scroll_cell);
+            ctx.window.on_event(rows_viewport, phase, move |ev, _| {
+                if let RoutedEvent::Scroll { delta_y, .. } = ev.event
+                    && delta_y.is_finite()
+                    && delta_y.abs() > 0.01
+                {
+                    let next = clamp_f32(sp_c.get() + delta_y, 0.0, ms_c.get());
+                    sp_c.set(next);
+                    push_action(&a, &d, ViewAction::SelectorScrollRowsPx(next));
                     return Propagation::Stop;
                 }
                 Propagation::Continue
             });
         }
 
-        let empty_label = mount_text_role(&mut ctx, list_stage, "", TextRole::Meta, p.text_muted);
-        let _ = ctx
-            .window
-            .set_layout_style(empty_label, ls().display_none());
-
-        let mut list_slots = Vec::with_capacity(LIST_POOL);
-        for slot_idx in 0..LIST_POOL {
-            list_slots.push(Self::mount_list_slot(
-                &mut ctx,
-                list_rows_layer,
-                slot_idx,
-                Rc::clone(&self.draft),
-                Rc::clone(&self.shared_catalog),
-                Rc::clone(&self.shared_actions),
-            ));
-        }
-
-        let footer = mh.footer().expect("split picker footer");
-        let footer_status_label = mount_tabular_text(
-            &mut ctx,
+        let footer_left = ctx.mount_box(
             footer,
-            "",
-            TextRole::Meta,
-            p.text_secondary,
-            TextAlign::Start,
-            ls().flex_grow(1.0).min_width(px(0.0)),
+            LayoutStyle::default()
+                .row()
+                .flex_grow(1.0)
+                .min_width(px(0.0))
+                .align_center()
+                .gap(sp.sm, px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
         );
-        let q_cancel = Rc::clone(actions);
-        let cancel_btn = Button::new(tr.text("widget.market_indices.selector.cancel"))
+        let count_lbl = ctx.mount_text_styled(
+            footer_left,
+            SmolStr::new_static(""),
+            single_line_style(
+                &ctx.theme,
+                TextRole::NumericCompact,
+                p.text_secondary,
+                TextAlign::Start,
+            ),
+            LayoutStyle::default().flex_shrink(0.0),
+        );
+        let quota_warn_lbl = ctx.mount_text_styled(
+            footer_left,
+            SmolStr::new_static(""),
+            single_line_style(&ctx.theme, TextRole::Meta, p.warning, TextAlign::Start),
+            LayoutStyle::default().display_none(),
+        );
+
+        let footer_right = ctx.mount_box(
+            footer,
+            LayoutStyle::default()
+                .row()
+                .align_center()
+                .gap(sp.xs, px(0.0))
+                .flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+        let a_ca = Rc::clone(actions);
+        let d_ca = dispatcher.clone();
+        let clear_all_btn = Button::new(lang.text("widget.market_indices.selector.clear_all"))
+            .tone(ButtonTone::Ghost)
+            .size(ControlSize::Sm)
+            .mount_with(ctx, footer_right, move || {
+                push_action(&a_ca, &d_ca, ViewAction::SelectorClearAll);
+            });
+
+        let a_cn = Rc::clone(actions);
+        let d_cn = dispatcher.clone();
+        Button::new(lang.text("widget.market_indices.selector.cancel"))
             .tone(ButtonTone::Default)
             .size(ControlSize::Sm)
-            .mount_with(&mut ctx, footer, move || {
-                q_cancel.borrow_mut().push(ViewAction::CloseSelector);
+            .mount_with(ctx, footer_right, move || {
+                push_action(&a_cn, &d_cn, ViewAction::SelectorCancel);
             });
-        let q_confirm = Rc::clone(actions);
-        let draft_confirm = Rc::clone(&self.draft);
-        let confirm_btn = Button::new(tr.text("widget.market_indices.selector.confirm"))
+
+        let a_ok = Rc::clone(actions);
+        let d_ok = dispatcher.clone();
+        Button::new(lang.text("widget.market_indices.selector.confirm"))
             .tone(ButtonTone::Primary)
             .size(ControlSize::Sm)
-            .mount_with(&mut ctx, footer, move || {
-                let d = draft_confirm.borrow();
-                if d.selected_order.is_empty() {
-                    return;
-                }
-                q_confirm
-                    .borrow_mut()
-                    .push(ViewAction::ApplySelectorConfirm {
-                        selection: d.selected_order.clone(),
-                        compare_topics: d.compare_topics.clone(),
-                        pinned: d.pinned.clone(),
-                    });
+            .mount_with(ctx, footer_right, move || {
+                push_action(&a_ok, &d_ok, ViewAction::SelectorConfirm);
             });
 
-        self.modal = Some(mh);
-        self.search_input = Some(search_input);
-        self.quota_badge = Some(quota_badge);
-        self.select_cat_btn = Some(select_cat_btn);
-        self.clear_cat_btn = Some(clear_cat_btn);
-        self.clear_all_btn = Some(clear_all_btn);
-        self.confirm_btn = Some(confirm_btn);
-        self.cancel_btn = Some(cancel_btn);
-        self.footer_status_label = Some(footer_status_label);
-        self.empty_label = Some(empty_label);
-        self.rail_stage = Some(rail_stage);
-        self.rail_rows_layer = Some(rail_rows_layer);
-        self.rail_scrollbar = Some(rail_scrollbar);
-        self.rail_slots = rail_slots;
-        self.list_stage = Some(list_stage);
-        self.list_rows_layer = Some(list_rows_layer);
-        self.list_scrollbar = Some(list_scrollbar);
-        self.list_slots = list_slots;
-        self.last_rail_ty = 0.0;
-        self.last_list_ty = 0.0;
-        self.last_rail_sb = (-1.0, -1.0, -1.0);
-        self.last_list_sb = (-1.0, -1.0, -1.0);
-        self.last_quota_txt = SmolStr::new_static("");
-        self.last_footer_txt = SmolStr::new_static("");
-        self.last_empty_txt = SmolStr::new_static("");
-        self.empty_visible = false;
-        self.last_catalog_rev = None;
+        let search_node = search_input.text_node();
+        let pending_focus_search = !ctx.window.focus_node(search_node, false);
+
+        let mut dom = Self {
+            modal,
+            left_pane,
+            rail_viewport,
+            rail_rows_layer,
+            rail_scrollbar,
+            rail_slots: Vec::with_capacity(16),
+            search_input,
+            select_cat_btn,
+            clear_cat_btn,
+            rows_viewport,
+            rows_layer,
+            rows_scrollbar,
+            row_slots: Vec::with_capacity(20),
+            empty_wrap,
+            empty_title,
+            search_all_btn,
+            count_lbl,
+            quota_warn_lbl,
+            clear_all_btn,
+            rail_scroll_cell,
+            rail_max_scroll_cell,
+            rows_scroll_cell,
+            rows_max_scroll_cell,
+            total_rail_h: 0.0,
+            total_rows_h: 0.0,
+            last_rail_sub_y: 0.0,
+            last_rows_sub_y: 0.0,
+            rail_vp_size: LogicalSize::ZERO,
+            rows_vp_size: LogicalSize::ZERO,
+            last_modal_size: (modal_w, modal_h),
+            pending_focus_search,
+            last_empty_vis: false,
+            last_search_all_vis: false,
+            last_empty_msg: empty_msg,
+            actions: Rc::clone(actions),
+            dispatcher: dispatcher.clone(),
+        };
+        dom.sync(ctx, lang, engine, draft);
+        dom
     }
 
-    fn mount_rail_slot(
-        ctx: &mut UiContext<'_>,
-        parent: NodeId,
-        slot_idx: usize,
-        draft: Rc<RefCell<DraftState>>,
-    ) -> RailSlot {
-        let p = ctx.theme.palette;
-        let sp = ctx.theme.spacing;
-        let slot_y = 4.0 + (slot_idx as f32) * RAIL_ROW_H;
-        let root = ctx.mount_box(
-            parent,
-            row_c(sp.xs.0)
-                .absolute()
-                .inset_xy(px(4.0), px(slot_y))
-                .width(px(RAIL_W - 10.0))
-                .height(px(RAIL_ROW_H))
-                .padding(LogicalEdges::xy(sp.xs, px(0.0))),
-            bg_vis(ui::color::Color::TRANSPARENT, ctx.theme.radius.base),
-        );
-        configure_interactive_node(
-            ctx,
-            root,
-            accesskit::Role::Button,
-            SmolStr::new_static(""),
-            Cursor::Pointer,
-        );
-        ctx.window
-            .set_motion_scalar(root, PropertyKind::Opacity, 0.0);
-        ctx.window.set_pointer_transparent(root, true);
-        ctx.set_a11y_hidden(root, true);
+    pub fn modal_panel_node(&self) -> NodeId {
+        self.modal.panel()
+    }
 
-        let label = mount_ellipsis(ctx, root, "", TextRole::ControlLabel, p.text_primary);
-        let count_label = mount_tabular_text(
-            ctx,
-            root,
-            "",
-            TextRole::Meta,
-            p.text_muted,
-            TextAlign::End,
-            ls().flex_shrink(0.0),
-        );
-        let bound_scope: Rc<RefCell<Option<OwnedScope>>> = Rc::new(RefCell::new(None));
-        let bound_ref = Rc::clone(&bound_scope);
-        ctx.window.on_event(root, EventPhase::Target, move |ev, _| {
-            if matches!(
-                ev.event,
-                RoutedEvent::PointerUp {
-                    button: PointerButton::Primary,
-                    ..
-                }
-            ) && let Some(sc) = bound_ref.borrow().clone()
-            {
-                let mut d = draft.borrow_mut();
-                d.scope = sc;
-                d.list_scroll_y = 0.0;
-                d.dirty = true;
-                return Propagation::Stop;
-            }
-            Propagation::Continue
-        });
+    pub fn modal_popup_id(&self) -> ui::interaction::PopupId {
+        self.modal.id()
+    }
 
-        RailSlot {
-            root,
-            label,
-            count_label,
-            bound_scope,
-            visible: false,
-            last_active: false,
-            last_label: SmolStr::new_static(""),
-            last_count: SmolStr::new_static(""),
+    pub fn search_text_node(&self) -> NodeId {
+        self.search_input.text_node()
+    }
+
+    pub fn rail_max_scroll_px(&self) -> f32 {
+        (self.total_rail_h - self.rail_vp_size.height.0).max(0.0)
+    }
+
+    pub fn rows_max_scroll_px(&self) -> f32 {
+        (self.total_rows_h - self.rows_vp_size.height.0).max(0.0)
+    }
+
+    pub fn ensure_highlighted_visible(&self, draft: &mut SelectorDraft) {
+        let vp_h = self.rows_vp_size.height.0;
+        if !(vp_h.is_finite() && vp_h > 1.0) {
+            return;
         }
-    }
-
-    fn mount_list_slot(
-        ctx: &mut UiContext<'_>,
-        parent: NodeId,
-        slot_idx: usize,
-        draft: Rc<RefCell<DraftState>>,
-        catalog: Rc<RefCell<Option<MarketIndicesCatalog>>>,
-        actions: Rc<RefCell<Option<ActionQueue>>>,
-    ) -> SelectorRowSlot {
-        let p = ctx.theme.palette;
-        let sp = ctx.theme.spacing;
-        let slot_y = (slot_idx as f32) * LIST_ROW_H;
-        let root = ctx.mount_box(
-            parent,
-            row_c(sp.xs.0)
-                .absolute()
-                .inset_xy(px(0.0), px(slot_y))
-                .width_percent(1.0)
-                .height(px(LIST_ROW_H))
-                .padding(LogicalEdges::xy(sp.sm, px(0.0))),
-            VisualStyle::default().with_border(px(1.0), p.divider),
-        );
-        configure_interactive_node(
-            ctx,
-            root,
-            accesskit::Role::ListBoxOption,
-            SmolStr::new_static(""),
-            Cursor::Pointer,
-        );
-        ctx.window
-            .set_motion_scalar(root, PropertyKind::Opacity, 0.0);
-        ctx.window.set_pointer_transparent(root, true);
-        ctx.set_a11y_hidden(root, true);
-
-        let check_box = ctx.mount_box(
-            root,
-            row_c(0.0)
-                .size(px(16.0), px(16.0))
-                .justify_center()
-                .flex_shrink(0.0),
-            bg_vis(p.control, ctx.theme.radius.base).with_border(px(1.0), p.divider),
-        );
-        ctx.window.set_pointer_transparent(check_box, true);
-        let check_icon = Icon::new(IconName::Check)
-            .size(IconSize::Xs.px())
-            .color(p.text_primary)
-            .mount(ctx, check_box);
-        ctx.window.set_pointer_transparent(check_icon, true);
-        ctx.window
-            .set_motion_scalar(check_icon, PropertyKind::Opacity, 0.0);
-
-        let code_label = mount_tabular_text(
-            ctx,
-            root,
-            "",
-            TextRole::ControlLabel,
-            p.text_primary,
-            TextAlign::Start,
-            ls().width(px(84.0)).flex_shrink(0.0),
-        );
-        let name_label = mount_ellipsis(ctx, root, "", TextRole::ControlLabel, p.text_primary);
-        let cat_label = mount_tabular_text(
-            ctx,
-            root,
-            "",
-            TextRole::Meta,
-            p.text_muted,
-            TextAlign::End,
-            ls().width(px(96.0)).flex_shrink(0.0),
-        );
-        let featured_box = ctx.mount_box(
-            root,
-            row_c(0.0)
-                .width(px(64.0))
-                .height(px(18.0))
-                .padding(LogicalEdges::xy(px(6.0), px(0.0)))
-                .justify_center()
-                .flex_shrink(0.0),
-            bg_vis(p.accent_soft, ctx.theme.radius.base).with_opacity(0.0),
-        );
-        ctx.window.set_pointer_transparent(featured_box, true);
-        let featured_lbl = mount_tabular_text(
-            ctx,
-            featured_box,
-            "",
-            TextRole::CompactLabel,
-            p.accent,
-            TextAlign::Center,
-            ls().width_percent(1.0),
-        );
-
-        let bound_catalog_idx: Rc<RefCell<Option<usize>>> = Rc::new(RefCell::new(None));
-        let bound_ref = Rc::clone(&bound_catalog_idx);
-        ctx.window.on_event(root, EventPhase::Target, move |ev, _| {
-            if matches!(
-                ev.event,
-                RoutedEvent::PointerUp {
-                    button: PointerButton::Primary,
-                    ..
-                }
-            ) && let Some(cidx) = *bound_ref.borrow()
-                && let Some(ref cat) = *catalog.borrow()
-                && let Some(desc) = cat.indices.get(cidx)
-            {
-                let mut d = draft.borrow_mut();
-                let topic = &desc.index.topic;
-                let cat_idx = cat.category_idx_for_index(cidx);
-                if d.selected_set.contains(topic) {
-                    d.selected_set.remove(topic);
-                    d.selected_order.retain(|i| &i.topic != topic);
-                    d.compare_topics.retain(|t| t != topic);
-                    d.pinned.retain(|t| t != topic);
-                    if let Some(ci) = cat_idx
-                        && let Some(cnt) = d.selected_count_by_cat.get_mut(ci)
-                    {
-                        *cnt = cnt.saturating_sub(1);
-                    }
-                } else if d.selected_order.len() < d.limit {
-                    d.selected_set.insert(topic.clone());
-                    d.selected_order.push(desc.index.clone());
-                    if let Some(ci) = cat_idx
-                        && let Some(cnt) = d.selected_count_by_cat.get_mut(ci)
-                    {
-                        *cnt = cnt.saturating_add(1);
-                    }
-                } else if let Some(ref q) = *actions.borrow() {
-                    q.borrow_mut().push(ViewAction::SelectorQuotaReached);
-                }
-                d.dirty = true;
-                return Propagation::Stop;
-            }
-            Propagation::Continue
-        });
-
-        SelectorRowSlot {
-            root,
-            check_box,
-            check_icon,
-            name_label,
-            code_label,
-            cat_label,
-            featured_box,
-            featured_lbl,
-            bound_catalog_idx,
-            visible: false,
-            last_checked: false,
-            last_featured: false,
-            last_name: SmolStr::new_static(""),
-            last_code: SmolStr::new_static(""),
-            last_cat: SmolStr::new_static(""),
-            last_featured_txt: SmolStr::new_static(""),
+        let idx = draft.highlighted_idx();
+        let top = idx as f32 * ITEM_ROW_H_PX;
+        let bot = top + ITEM_ROW_H_PX;
+        let cur = draft.rows_scroll_px();
+        if top < cur {
+            draft.set_rows_scroll_px(top);
+        } else if bot > cur + vp_h {
+            draft.set_rows_scroll_px((bot - vp_h).max(0.0));
         }
     }
 
     pub fn sync(
         &mut self,
-        window: &mut Window,
-        theme: &Theme,
-        tr: &Translate,
-        locale: Locale,
-        catalog: Option<&MarketIndicesCatalog>,
-        catalog_loading: bool,
-        catalog_failed: bool,
-        session_limit: Option<u32>,
-        force_styles: bool,
+        ctx: &mut UiContext<'_>,
+        lang: &LanguageState,
+        engine: &MarketIndicesEngine,
+        draft: &SelectorDraft,
     ) {
-        if self.modal.is_none() {
+        if !ctx.window.is_alive(self.modal.panel()) {
             return;
         }
-        self.sync_count = self.sync_count.wrapping_add(1);
-        let rail_scrolled = self.rail_scroll_dirty.replace(false);
-        let list_scrolled = self.list_scroll_dirty.replace(false);
-        let p = theme.palette;
-        let eff_limit = session_limit.map_or(MAX_SELECTED_INDICES, |l| {
-            (l as usize).min(MAX_SELECTED_INDICES)
-        });
-        let cat_rev = catalog.map(|c| c.revision);
-        let catalog_changed = self.last_catalog_rev != cat_rev
-            || self.last_catalog_loading != catalog_loading
-            || self.last_catalog_failed != catalog_failed
-            || self.last_session_limit != session_limit;
-        self.last_catalog_loading = catalog_loading;
-        self.last_catalog_failed = catalog_failed;
-        self.last_session_limit = session_limit;
-
+        if self.pending_focus_search && ctx.window.focus_node(self.search_input.text_node(), false)
         {
-            let mut d = self.draft.borrow_mut();
-            d.limit = eff_limit;
-            if d.counts_catalog_rev != cat_rev {
-                d.rebuild_category_counts(catalog);
-            }
+            self.pending_focus_search = false;
         }
-        let limit_val = session_limit.unwrap_or(MAX_SELECTED_INDICES as u32);
-        let featured_lbl = tr.text("widget.market_indices.selector.featured_badge");
 
-        let (scope_snapshot, query_snapshot, sel_count, rail_scroll, list_scroll, dirty) = {
-            let d = self.draft.borrow();
-            (
-                d.scope.clone(),
-                d.query.clone(),
-                d.selected_order.len(),
-                d.rail_scroll_y,
-                d.list_scroll_y,
-                d.dirty,
-            )
+        let (modal_w, modal_h, left_w) = modal_bounds_for_viewport(ctx.window);
+        if (self.last_modal_size.0 - modal_w).abs() > 0.5
+            || (self.last_modal_size.1 - modal_h).abs() > 0.5
+        {
+            self.last_modal_size = (modal_w, modal_h);
+            let _ = ctx.window.set_layout_style(
+                self.modal.panel(),
+                LayoutStyle::default()
+                    .column()
+                    .size(px(modal_w), px(modal_h))
+                    .overflow_hidden(),
+            );
+            let sp = ctx.theme.spacing;
+            let _ = ctx.window.set_layout_style(
+                self.left_pane,
+                LayoutStyle::default()
+                    .column()
+                    .width(px(left_w))
+                    .height_percent(1.0)
+                    .flex_shrink(0.0)
+                    .padding(LogicalEdges::all(sp.sm))
+                    .gap(px(0.0), sp.xs)
+                    .overflow_hidden(),
+            );
+        }
+
+        if self.search_input.value(ctx.window).as_str() != draft.query() {
+            self.search_input
+                .set_value(ctx.window, draft.query(), false);
+        }
+
+        self.sync_rails(ctx, lang, engine, draft, left_w);
+        self.sync_rows(ctx, lang, engine, draft);
+        self.sync_footer(ctx.window, &ctx.theme, lang, engine, draft);
+    }
+
+    fn sync_rails(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        lang: &LanguageState,
+        engine: &MarketIndicesEngine,
+        draft: &SelectorDraft,
+        left_w: f32,
+    ) {
+        let vp_rect = ctx.window.node_screen_rect(self.rail_viewport);
+        let vp_w = if vp_rect.size.width.0 > 1.0 {
+            vp_rect.size.width.0
+        } else {
+            (left_w - 16.0).max(80.0)
         };
+        let vp_h = if vp_rect.size.height.0 > 1.0 {
+            vp_rect.size.height.0
+        } else {
+            360.0
+        };
+        self.rail_vp_size = LogicalSize::new(px(vp_w), px(vp_h));
 
-        if self.last_catalog_rev != cat_rev
-            || (catalog.is_some() && self.shared_catalog.borrow().is_none())
-        {
-            *self.shared_catalog.borrow_mut() = catalog.cloned();
+        let counts = draft.rail_counts();
+        self.total_rail_h = counts.len() as f32 * RAIL_ROW_H_PX;
+        let max_scroll = (self.total_rail_h - vp_h).max(0.0);
+        let scroll_px = clamp_f32(draft.rail_scroll_px(), 0.0, max_scroll);
+        self.rail_scroll_cell.set(scroll_px);
+        self.rail_max_scroll_cell.set(max_scroll);
+
+        let first = ((scroll_px / RAIL_ROW_H_PX).floor() as usize).min(counts.len());
+        let visible_rows = (vp_h / RAIL_ROW_H_PX).ceil() as usize + 1;
+        let last = (first + visible_rows).min(counts.len());
+        let needed = last.saturating_sub(first);
+        let sub_y = -(scroll_px - first as f32 * RAIL_ROW_H_PX);
+        if (self.last_rail_sub_y - sub_y).abs() > 0.05 {
+            self.last_rail_sub_y = sub_y;
+            ctx.window
+                .set_motion_scalar(self.rail_rows_layer, PropertyKind::TranslateY, sub_y);
         }
-        let need_filter = dirty
-            || self.last_catalog_rev != cat_rev
-            || self.last_query != query_snapshot
-            || self.last_scope != scope_snapshot;
 
-        let scroll_only =
-            (rail_scrolled || list_scrolled) && !need_filter && !catalog_changed && !force_styles;
+        while self.rail_slots.len() < needed {
+            let slot = mount_rail_slot(ctx, self.rail_rows_layer, &self.actions, &self.dispatcher);
+            self.rail_slots.push(slot);
+        }
 
-        if !scroll_only {
-            let quota_txt = if sel_count >= MAX_SELECTED_INDICES {
-                tr.text("widget.market_indices.selector.quota_full")
-            } else {
-                format_smolstr!("{sel_count} / {limit_val}")
-            };
-            let quota_tone = if sel_count >= eff_limit {
-                BadgeTone::Warning
-            } else {
-                BadgeTone::Neutral
-            };
-            if force_styles || self.last_quota_txt != quota_txt {
-                self.last_quota_txt = quota_txt.clone();
-                if let Some(ref mut qb) = self.quota_badge {
-                    qb.set_content(window, quota_txt, quota_tone, theme);
+        let is_zh = lang.current() == Locale::ZhCn;
+        for (slot_i, rc) in counts[first..last].iter().enumerate() {
+            let label = match rc.rail {
+                SelectorRail::All => lang.text("widget.market_indices.selector.virtual_all"),
+                SelectorRail::Featured => {
+                    lang.text("widget.market_indices.selector.virtual_featured")
                 }
-            }
-
-            let footer_txt = if sel_count == 0 {
-                tr.text("widget.market_indices.select_at_least_one")
+                SelectorRail::Selected => {
+                    lang.text("widget.market_indices.selector.virtual_selected")
+                }
+                SelectorRail::Category(cat_idx) => engine
+                    .category(cat_idx)
+                    .map(|c| {
+                        if is_zh && !c.name.zh.is_empty() {
+                            c.name.zh.clone()
+                        } else {
+                            c.name.en.clone()
+                        }
+                    })
+                    .unwrap_or_default(),
+            };
+            let count_txt = if rc.rail == SelectorRail::Selected {
+                format_smolstr!("{}", rc.selected)
             } else {
-                t!(
-                    tr,
-                    "widget.market_indices.selector.selection_count",
-                    current = sel_count,
-                    limit = limit_val
+                let sel_s = format_smolstr!("{}", rc.selected);
+                let tot_s = format_smolstr!("{}", rc.total);
+                lang.translate().format(
+                    "widget.market_indices.selector.category_ratio",
+                    &[("selected", &sel_s), ("total", &tot_s)],
                 )
             };
-            if let Some(fnid) = self.footer_status_label {
-                set_text_if_changed(window, fnid, &mut self.last_footer_txt, footer_txt);
-                if force_styles {
-                    window.set_text_color(fnid, p.text_secondary);
-                }
-            }
-
-            let in_cat_scope = matches!(scope_snapshot, OwnedScope::Category(_));
-            if let Some(ref mut btn) = self.select_cat_btn {
-                let _ = btn.set_disabled(window, !in_cat_scope || catalog.is_none(), theme);
-            }
-            if let Some(ref mut btn) = self.clear_cat_btn {
-                let _ = btn.set_disabled(window, !in_cat_scope || catalog.is_none(), theme);
-            }
-            if let Some(ref mut btn) = self.clear_all_btn {
-                let _ = btn.set_disabled(window, sel_count == 0, theme);
-            }
-            if let Some(ref mut btn) = self.confirm_btn {
-                let _ = btn.set_disabled(window, sel_count == 0, theme);
-            }
+            let active = draft.active_rail() == rc.rail;
+            sync_rail_slot(
+                ctx.window,
+                &ctx.theme,
+                &mut self.rail_slots[slot_i],
+                rc.rail,
+                label,
+                count_txt,
+                active,
+            );
         }
+        for slot in &mut self.rail_slots[needed..] {
+            hide_rail_slot(ctx.window, slot);
+        }
+        self.rail_scrollbar
+            .sync(ctx.window, vp_h, self.total_rail_h, scroll_px);
+    }
 
-        if need_filter {
-            self.last_catalog_rev = cat_rev;
-            self.last_query = query_snapshot;
-            self.last_scope = scope_snapshot;
-            let mut d = self.draft.borrow_mut();
-            d.dirty = false;
-            if let Some(cat) = catalog {
-                let scope_copy = d.scope.clone();
-                let effective_scope =
-                    if !d.query.trim().is_empty() && !matches!(scope_copy, OwnedScope::Selected) {
-                        SelectorScope::All
-                    } else {
-                        match &scope_copy {
-                            OwnedScope::All => SelectorScope::All,
-                            OwnedScope::Featured => SelectorScope::Featured,
-                            OwnedScope::Selected => SelectorScope::Selected,
-                            OwnedScope::Category(code) => SelectorScope::Category(code.as_str()),
-                        }
-                    };
-                let set_snap = d.selected_set.clone();
-                let q_snap = d.query.clone();
-                filter_catalog_indices_into(
-                    cat,
-                    effective_scope,
-                    q_snap.as_str(),
-                    &set_snap,
-                    &mut d.filtered_indices,
-                );
+    fn sync_rows(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        lang: &LanguageState,
+        engine: &MarketIndicesEngine,
+        draft: &SelectorDraft,
+    ) {
+        let vp_rect = ctx.window.node_screen_rect(self.rows_viewport);
+        let vp_w = if vp_rect.size.width.0 > 1.0 {
+            vp_rect.size.width.0
+        } else {
+            320.0
+        };
+        let vp_h = if vp_rect.size.height.0 > 1.0 {
+            vp_rect.size.height.0
+        } else {
+            320.0
+        };
+        self.rows_vp_size = LogicalSize::new(px(vp_w), px(vp_h));
+
+        let rows = draft.filtered_rows();
+        self.total_rows_h = rows.len() as f32 * ITEM_ROW_H_PX;
+        let max_scroll = (self.total_rows_h - vp_h).max(0.0);
+        let scroll_px = clamp_f32(draft.rows_scroll_px(), 0.0, max_scroll);
+        self.rows_scroll_cell.set(scroll_px);
+        self.rows_max_scroll_cell.set(max_scroll);
+
+        if rows.is_empty() {
+            let msg = if draft.active_rail() == SelectorRail::Selected
+                && draft.query().trim().is_empty()
+            {
+                lang.text("widget.market_indices.selector.empty_selected")
+            } else if engine.topics().is_empty() {
+                lang.text("widget.market_indices.selector.empty")
             } else {
-                d.filtered_indices.clear();
-            }
-        }
-
-        if !scroll_only || rail_scrolled {
-            self.sync_rail(
-                window,
-                theme,
-                tr,
-                locale,
-                catalog,
-                rail_scroll,
-                force_styles,
-            );
-        }
-        if !scroll_only || list_scrolled {
-            self.sync_list(
-                window,
-                theme,
-                tr,
-                locale,
-                catalog,
-                catalog_loading,
-                catalog_failed,
-                list_scroll,
-                featured_lbl,
-                force_styles,
-            );
-        }
-    }
-
-    fn sync_rail(
-        &mut self,
-        window: &mut Window,
-        theme: &Theme,
-        tr: &Translate,
-        locale: Locale,
-        catalog: Option<&MarketIndicesCatalog>,
-        rail_scroll: f32,
-        force_styles: bool,
-    ) {
-        let Some(rail_stage) = self.rail_stage else {
-            return;
-        };
-        let stage_h = window
-            .node_geometry(rail_stage)
-            .map_or(380.0, |g| g.world_rect.size.height.0)
-            .max(60.0);
-
-        let cat_count = catalog.map_or(0, |c| c.categories.len());
-        let total_entries = 3 + cat_count;
-        let all_count = catalog.map_or(0, |c| c.indices.len());
-        let feat_count = catalog.map_or(0, MarketIndicesCatalog::featured_count);
-
-        let total_h = (total_entries as f32) * RAIL_ROW_H + 8.0;
-        let max_scroll = (total_h - stage_h).max(0.0);
-        let sy = clamp_f32(rail_scroll, 0.0, max_scroll);
-        if (sy - rail_scroll).abs() > 0.2 {
-            self.draft.borrow_mut().rail_scroll_y = sy;
-        }
-
-        if let Some(ref mut sb) = self.rail_scrollbar {
-            let state = (stage_h, total_h, sy);
-            if force_styles
-                || (state.0 - self.last_rail_sb.0).abs() > 0.25
-                || (state.1 - self.last_rail_sb.1).abs() > 0.25
-                || (state.2 - self.last_rail_sb.2).abs() > 0.25
-            {
-                self.last_rail_sb = state;
-                sb.sync(window, stage_h, total_h, sy);
-            }
-            if force_styles {
-                sb.sync_theme(window, theme);
-            }
-        }
-
-        let p = theme.palette;
-        let first_idx = ((sy / RAIL_ROW_H).floor() as usize).min(total_entries);
-        let frac = sy - (first_idx as f32) * RAIL_ROW_H;
-        let next_ty = -frac;
-        if let Some(layer) = self.rail_rows_layer
-            && (force_styles || (self.last_rail_ty - next_ty).abs() > 0.05)
-        {
-            self.last_rail_ty = next_ty;
-            window.set_motion_scalar(layer, PropertyKind::TranslateY, next_ty);
-        }
-
-        let d = self.draft.borrow();
-        let sel_count = d.selected_order.len();
-        let active_scope = &d.scope;
-
-        let mut s_cursor = 0usize;
-        for entry_idx in first_idx..total_entries {
-            if (s_cursor as f32) * RAIL_ROW_H - frac > stage_h + RAIL_ROW_H
-                || s_cursor >= self.rail_slots.len()
-            {
-                break;
-            }
-            let (sc, lbl, cnt) = match entry_idx {
-                0 => (
-                    OwnedScope::All,
-                    tr.text("widget.market_indices.selector.virtual_all"),
-                    all_count,
-                ),
-                1 => (
-                    OwnedScope::Featured,
-                    tr.text("widget.market_indices.selector.virtual_featured"),
-                    feat_count,
-                ),
-                2 => (
-                    OwnedScope::Selected,
-                    tr.text("widget.market_indices.selector.virtual_selected"),
-                    sel_count,
-                ),
-                n => {
-                    let cat_idx = n - 3;
-                    let Some(cat) = catalog else {
-                        break;
-                    };
-                    let c = &cat.categories[cat_idx];
-                    let cnt = d.selected_count_by_cat.get(cat_idx).copied().unwrap_or(0);
-                    (
-                        OwnedScope::Category(c.code.clone()),
-                        SmolStr::new(c.name.get(locale)),
-                        cnt,
-                    )
-                }
+                lang.text("widget.market_indices.selector.empty_filtered")
             };
-            let slot = &mut self.rail_slots[s_cursor];
-            s_cursor += 1;
-            if !slot.visible {
-                slot.visible = true;
-                window.set_motion_scalar(slot.root, PropertyKind::Opacity, 1.0);
-                window.set_pointer_transparent(slot.root, false);
-                window.set_a11y_hidden(slot.root, false);
-            }
-            let is_active = sc == *active_scope;
-            *slot.bound_scope.borrow_mut() = Some(sc);
-            if force_styles || slot.last_active != is_active {
-                slot.last_active = is_active;
-                let bg = if is_active {
-                    p.accent_soft
-                } else {
-                    ui::color::Color::TRANSPARENT
-                };
-                let _ = window.set_visual_style(slot.root, bg_vis(bg, theme.radius.base));
-                window.set_text_color(
-                    slot.label,
-                    if is_active { p.accent } else { p.text_primary },
+            let show_search_all = !matches!(draft.active_rail(), SelectorRail::All)
+                && !draft.query().trim().is_empty();
+            if !self.last_empty_vis
+                || self.last_empty_msg != msg
+                || self.last_search_all_vis != show_search_all
+            {
+                self.last_empty_vis = true;
+                self.last_empty_msg = msg.clone();
+                self.last_search_all_vis = show_search_all;
+                ctx.set_text(self.empty_title, msg);
+                let _ = ctx.window.set_layout_style(
+                    self.empty_wrap,
+                    LayoutStyle::default()
+                        .column()
+                        .fill()
+                        .align_center()
+                        .justify_center()
+                        .gap(px(0.0), ctx.theme.spacing.sm),
                 );
-            }
-            if set_text_if_changed(window, slot.label, &mut slot.last_label, lbl.clone()) {
-                window.set_a11y_label(slot.root, lbl);
-            }
-            let cnt_txt = format_smolstr!("{cnt}");
-            set_text_if_changed(window, slot.count_label, &mut slot.last_count, cnt_txt);
-        }
-        drop(d);
-
-        for slot in self.rail_slots.iter_mut().skip(s_cursor) {
-            if slot.visible {
-                slot.visible = false;
-                *slot.bound_scope.borrow_mut() = None;
-                window.set_motion_scalar(slot.root, PropertyKind::Opacity, 0.0);
-                window.set_pointer_transparent(slot.root, true);
-                window.set_a11y_hidden(slot.root, true);
-            }
-        }
-    }
-
-    fn sync_list(
-        &mut self,
-        window: &mut Window,
-        theme: &Theme,
-        tr: &Translate,
-        locale: Locale,
-        catalog: Option<&MarketIndicesCatalog>,
-        catalog_loading: bool,
-        catalog_failed: bool,
-        list_scroll: f32,
-        featured_lbl: SmolStr,
-        force_styles: bool,
-    ) {
-        let Some(list_stage) = self.list_stage else {
-            return;
-        };
-        let stage_h = window
-            .node_geometry(list_stage)
-            .map_or(340.0, |g| g.world_rect.size.height.0)
-            .max(60.0);
-
-        let d = self.draft.borrow();
-        let count = d.filtered_indices.len();
-        let total_h = (count as f32) * LIST_ROW_H;
-        let max_scroll = (total_h - stage_h).max(0.0);
-        let sy = clamp_f32(list_scroll, 0.0, max_scroll);
-
-        let show_empty = (catalog_loading && catalog.is_none())
-            || (catalog_failed && catalog.is_none())
-            || count == 0;
-        if let Some(empty_nid) = self.empty_label {
-            if self.empty_visible != show_empty {
-                self.empty_visible = show_empty;
-                let _ = window.set_layout_style(
-                    empty_nid,
-                    if show_empty {
-                        ls().absolute().inset_xy(px(16.0), px(40.0))
+                let _ = ctx.window.set_layout_style(
+                    self.search_all_btn.root(),
+                    if show_search_all {
+                        LayoutStyle::default()
+                            .row()
+                            .height(ControlSize::Xs.height())
+                            .padding(LogicalEdges::xy(ControlSize::Xs.pad_x(), px(0.0)))
+                            .align_center()
+                            .justify_center()
+                            .gap(ctx.theme.spacing.xs, px(0.0))
                     } else {
-                        ls().display_none()
+                        LayoutStyle::default().display_none()
                     },
                 );
             }
-            let empty_txt = if catalog_loading && catalog.is_none() {
-                tr.text("widget.market_indices.selector.loading")
-            } else if catalog_failed && catalog.is_none() {
-                tr.text("widget.market_indices.selector.load_failed")
-            } else if count == 0 {
-                if !d.query.trim().is_empty() {
-                    tr.text("widget.market_indices.selector.empty_filtered")
-                } else if matches!(d.scope, OwnedScope::Selected) {
-                    tr.text("widget.market_indices.selector.empty_selected")
-                } else {
-                    tr.text("widget.market_indices.selector.empty")
-                }
-            } else {
-                SmolStr::new_static("")
-            };
-            set_text_if_changed(window, empty_nid, &mut self.last_empty_txt, empty_txt);
-        }
-
-        if let Some(ref mut sb) = self.list_scrollbar {
-            let state = (stage_h, total_h, sy);
-            if force_styles
-                || (state.0 - self.last_list_sb.0).abs() > 0.25
-                || (state.1 - self.last_list_sb.1).abs() > 0.25
-                || (state.2 - self.last_list_sb.2).abs() > 0.25
-            {
-                self.last_list_sb = state;
-                sb.sync(window, stage_h, total_h, sy);
+            for slot in &mut self.row_slots {
+                hide_row_slot(ctx.window, slot);
             }
-            if force_styles {
-                sb.sync_theme(window, theme);
-            }
+            self.rows_scrollbar
+                .sync(ctx.window, vp_h, self.total_rows_h, scroll_px);
+            return;
+        } else if self.last_empty_vis {
+            self.last_empty_vis = false;
+            self.last_search_all_vis = false;
+            let _ = ctx
+                .window
+                .set_layout_style(self.empty_wrap, LayoutStyle::default().display_none());
         }
 
-        let p = theme.palette;
-        let first_idx = ((sy / LIST_ROW_H).floor() as usize).min(count);
-        let frac = sy - (first_idx as f32) * LIST_ROW_H;
-        let next_ty = -frac;
-        if let Some(layer) = self.list_rows_layer
-            && (force_styles || (self.last_list_ty - next_ty).abs() > 0.05)
-        {
-            self.last_list_ty = next_ty;
-            window.set_motion_scalar(layer, PropertyKind::TranslateY, next_ty);
+        let first = ((scroll_px / ITEM_ROW_H_PX).floor() as usize).min(rows.len());
+        let visible_rows = (vp_h / ITEM_ROW_H_PX).ceil() as usize + 1;
+        let last = (first + visible_rows).min(rows.len());
+        let needed = last.saturating_sub(first);
+        let sub_y = -(scroll_px - first as f32 * ITEM_ROW_H_PX);
+        if (self.last_rows_sub_y - sub_y).abs() > 0.05 {
+            self.last_rows_sub_y = sub_y;
+            ctx.window
+                .set_motion_scalar(self.rows_layer, PropertyKind::TranslateY, sub_y);
         }
 
-        let mut s_cursor = 0usize;
-
-        if let Some(cat) = catalog {
-            for pos_idx in first_idx..count {
-                if (s_cursor as f32) * LIST_ROW_H - frac > stage_h + LIST_ROW_H
-                    || s_cursor >= self.list_slots.len()
-                {
-                    break;
-                }
-                let cat_idx = d.filtered_indices[pos_idx];
-                let Some(desc) = cat.indices.get(cat_idx) else {
-                    continue;
-                };
-                let slot = &mut self.list_slots[s_cursor];
-                s_cursor += 1;
-                if !slot.visible {
-                    slot.visible = true;
-                    window.set_motion_scalar(slot.root, PropertyKind::Opacity, 1.0);
-                    window.set_pointer_transparent(slot.root, false);
-                    window.set_a11y_hidden(slot.root, false);
-                }
-                *slot.bound_catalog_idx.borrow_mut() = Some(cat_idx);
-
-                let checked = d.selected_set.contains(&desc.index.topic);
-                if force_styles || slot.last_checked != checked {
-                    slot.last_checked = checked;
-                    let (bg, border) = if checked {
-                        (p.accent, p.accent)
-                    } else {
-                        (p.control, p.divider)
-                    };
-                    let _ = window.set_visual_style(
-                        slot.check_box,
-                        bg_vis(bg, theme.radius.base).with_border(px(1.0), border),
-                    );
-                    window.set_motion_scalar(
-                        slot.check_icon,
-                        PropertyKind::Opacity,
-                        if checked { 1.0 } else { 0.0 },
-                    );
-                    if force_styles {
-                        Icon::new(IconName::Check)
-                            .size(IconSize::Xs.px())
-                            .color(p.text_primary)
-                            .update_node(window, slot.check_icon, p.text_primary);
-                    }
-                    let row_bg = if checked {
-                        blend_over(p.accent_soft, p.canvas)
-                    } else {
-                        ui::color::Color::TRANSPARENT
-                    };
-                    let _ = window.set_visual_style(
-                        slot.root,
-                        VisualStyle::default()
-                            .with_background(row_bg)
-                            .with_border(px(1.0), p.divider),
-                    );
-                }
-
-                let code_txt = SmolStr::new(desc.index.topic.code());
-                let name_txt = SmolStr::new(desc.index.name.get(locale));
-                let cat_txt = SmolStr::new(
-                    cat.category_idx_for_index(cat_idx)
-                        .and_then(|ci| cat.category_name_by_index(ci, locale))
-                        .unwrap_or(desc.category.as_str()),
-                );
-                set_text_if_changed(window, slot.code_label, &mut slot.last_code, code_txt);
-                if set_text_if_changed(
-                    window,
-                    slot.name_label,
-                    &mut slot.last_name,
-                    name_txt.clone(),
-                ) {
-                    window.set_a11y_label(slot.root, name_txt);
-                }
-                set_text_if_changed(window, slot.cat_label, &mut slot.last_cat, cat_txt);
-
-                if force_styles || slot.last_featured != desc.featured {
-                    slot.last_featured = desc.featured;
-                    let _ =
-                        window.set_visual_style(
-                            slot.featured_box,
-                            bg_vis(p.accent_soft, theme.radius.base)
-                                .with_opacity(if desc.featured { 1.0 } else { 0.0 }),
-                        );
-                }
-                if desc.featured {
-                    set_text_if_changed(
-                        window,
-                        slot.featured_lbl,
-                        &mut slot.last_featured_txt,
-                        featured_lbl.clone(),
-                    );
-                    if force_styles {
-                        window.set_text_color(slot.featured_lbl, p.accent);
-                    }
-                }
-            }
-        }
-        drop(d);
-        if (sy - list_scroll).abs() > 0.2 {
-            self.draft.borrow_mut().list_scroll_y = sy;
+        while self.row_slots.len() < needed {
+            let slot = mount_row_slot(ctx, self.rows_layer, &self.actions, &self.dispatcher);
+            self.row_slots.push(slot);
         }
 
-        for slot in self.list_slots.iter_mut().skip(s_cursor) {
-            if slot.visible {
-                slot.visible = false;
-                *slot.bound_catalog_idx.borrow_mut() = None;
-                window.set_motion_scalar(slot.root, PropertyKind::Opacity, 0.0);
-                window.set_pointer_transparent(slot.root, true);
-                window.set_a11y_hidden(slot.root, true);
-            }
+        let is_zh = lang.current() == Locale::ZhCn;
+        let hi_idx = draft.highlighted_idx();
+        let featured_txt = lang.text("widget.market_indices.selector.featured_badge");
+        for (slot_i, &topic) in rows[first..last].iter().enumerate() {
+            let row_idx = first + slot_i;
+            let highlighted = row_idx == hi_idx;
+            sync_row_slot(
+                ctx.window,
+                &ctx.theme,
+                is_zh,
+                engine,
+                draft,
+                &mut self.row_slots[slot_i],
+                topic,
+                highlighted,
+                &featured_txt,
+            );
         }
+        for slot in &mut self.row_slots[needed..] {
+            hide_row_slot(ctx.window, slot);
+        }
+
+        self.rows_scrollbar
+            .sync(ctx.window, vp_h, self.total_rows_h, scroll_px);
     }
 
-    pub fn set_query_for_test(&mut self, query: &str) {
-        let mut d = self.draft.borrow_mut();
-        d.query = SmolStr::new(query);
-        d.list_scroll_y = 0.0;
-        d.dirty = true;
-    }
+    fn sync_footer(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        lang: &LanguageState,
+        engine: &MarketIndicesEngine,
+        draft: &SelectorDraft,
+    ) {
+        let cur_s = format_smolstr!("{}", draft.selected_count());
+        let lim_s = format_smolstr!("{}", engine.session_limit());
+        let cnt_txt = lang.translate().format(
+            "widget.market_indices.selector.selection_count",
+            &[("current", &cur_s), ("limit", &lim_s)],
+        );
+        window.set_text_paint_only(self.count_lbl, cnt_txt);
 
-    pub fn set_scroll_for_test(&mut self, list_scroll_y: f32) {
-        self.draft.borrow_mut().list_scroll_y = list_scroll_y.max(0.0);
-        self.list_scroll_dirty.set(true);
-    }
-
-    pub fn list_slot_count(&self) -> usize {
-        self.list_slots.len()
-    }
-
-    pub fn filtered_count(&self) -> usize {
-        self.draft.borrow().filtered_indices.len()
-    }
-
-    pub fn visible_list_topics(&self, catalog: &MarketIndicesCatalog) -> Vec<MarketIndexTopic> {
-        let mut out = Vec::new();
-        for slot in &self.list_slots {
-            if slot.visible
-                && let Some(idx) = *slot.bound_catalog_idx.borrow()
-                && let Some(desc) = catalog.indices.get(idx)
-            {
-                out.push(desc.index.topic.clone());
-            }
+        if let Some(limit) = draft.quota_feedback() {
+            let l_s = format_smolstr!("{limit}");
+            let warn_txt = lang.translate().format(
+                "widget.market_indices.selector.quota_reached",
+                &[("limit", &l_s)],
+            );
+            let _ = window.set_layout_style(
+                self.quota_warn_lbl,
+                LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
+            );
+            window.set_text_paint_only(self.quota_warn_lbl, warn_txt);
+        } else {
+            let _ =
+                window.set_layout_style(self.quota_warn_lbl, LayoutStyle::default().display_none());
         }
-        out
+
+        let has_rows = !draft.filtered_rows().is_empty();
+        self.select_cat_btn.set_disabled(window, !has_rows, theme);
+        self.clear_cat_btn.set_disabled(window, !has_rows, theme);
+        self.clear_all_btn
+            .set_disabled(window, draft.selected_count() == 0, theme);
     }
 
-    pub fn close(&mut self, window: &mut Window) {
-        if let Some(mh) = self.modal.take() {
-            window.close_overlay_immediately(mh.id());
+    pub fn close_immediately(&self, window: &mut Window) {
+        if window.is_alive(self.modal.panel()) {
+            let _ = window.close_overlay_immediately(self.modal.id());
         }
-        self.search_input = None;
-        self.quota_badge = None;
-        self.select_cat_btn = None;
-        self.clear_cat_btn = None;
-        self.clear_all_btn = None;
-        self.confirm_btn = None;
-        self.cancel_btn = None;
-        self.footer_status_label = None;
-        self.empty_label = None;
-        self.rail_stage = None;
-        self.rail_rows_layer = None;
-        self.rail_scrollbar = None;
-        self.rail_slots.clear();
-        self.list_stage = None;
-        self.list_rows_layer = None;
-        self.list_scrollbar = None;
-        self.list_slots.clear();
     }
 }
 
-impl Default for SelectorModalDom {
-    fn default() -> Self {
-        Self::new()
+fn modal_bounds_for_viewport(window: &Window) -> (f32, f32, f32) {
+    let vp = window.viewport();
+    let vw = vp.width.0;
+    let vh = vp.height.0;
+    let modal_w = if vw >= 792.0 {
+        clamp_f32(vw - 32.0, 760.0, 960.0)
+    } else {
+        clamp_f32(vw - 24.0, 280.0, 760.0)
+    };
+    let modal_h = clamp_f32(vh - 24.0, 176.0, 520.0);
+    let left_w = if modal_w < 540.0 { 120.0 } else { 188.0 };
+    (modal_w, modal_h, left_w)
+}
+
+fn mount_rail_slot(
+    ctx: &mut UiContext<'_>,
+    parent: NodeId,
+    actions: &ActionSink,
+    dispatcher: &Dispatcher,
+) -> RailSlotDom {
+    let p = ctx.theme.palette;
+    let sp = ctx.theme.spacing;
+    let root = ctx.mount_box(
+        parent,
+        rail_row_layout(sp.sm),
+        VisualStyle::default().with_radius(ctx.theme.radius.base),
+    );
+    ctx.set_cursor(root, Cursor::Pointer);
+    ctx.set_focusable(root, FocusPolicy::TabStop);
+    ctx.set_a11y(root, accesskit::Role::Button, "", None);
+
+    let label_lbl = ctx.mount_text_styled(
+        root,
+        SmolStr::new_static(""),
+        single_line_style(&ctx.theme, TextRole::Body, p.text_primary, TextAlign::Start),
+        LayoutStyle::default()
+            .flex_grow(1.0)
+            .flex_shrink(1.0)
+            .min_width(px(0.0)),
+    );
+    ctx.window.set_pointer_transparent(label_lbl, true);
+
+    let count_lbl = ctx.mount_text_styled(
+        root,
+        SmolStr::new_static(""),
+        single_line_style(
+            &ctx.theme,
+            TextRole::NumericCompact,
+            p.text_muted,
+            TextAlign::End,
+        ),
+        LayoutStyle::default().flex_shrink(0.0),
+    );
+    ctx.window.set_pointer_transparent(count_lbl, true);
+
+    let bound_rail: Rc<Cell<Option<SelectorRail>>> = Rc::new(Cell::new(None));
+    let br = Rc::clone(&bound_rail);
+    let a = Rc::clone(actions);
+    let d = dispatcher.clone();
+    ctx.window.on_event(root, EventPhase::Target, move |ev, _| {
+        if matches!(
+            ev.event,
+            RoutedEvent::Click {
+                button: PointerButton::Primary,
+                ..
+            } | RoutedEvent::KeyDown {
+                key: KeyCode::Enter | KeyCode::Space,
+                ..
+            }
+        ) && let Some(rail) = br.get()
+        {
+            push_action(&a, &d, ViewAction::SelectorRail(rail));
+            return Propagation::Stop;
+        }
+        Propagation::Continue
+    });
+
+    RailSlotDom {
+        root,
+        label_lbl,
+        count_lbl,
+        bound_rail,
+        hidden: false,
+        last_active: None,
+        last_label: SmolStr::new_static(""),
+        last_count: SmolStr::new_static(""),
     }
+}
+
+fn sync_rail_slot(
+    window: &mut Window,
+    theme: &Theme,
+    slot: &mut RailSlotDom,
+    rail: SelectorRail,
+    label: SmolStr,
+    count_txt: SmolStr,
+    active: bool,
+) {
+    let p = theme.palette;
+    let sp = theme.spacing;
+    slot.bound_rail.set(Some(rail));
+
+    if slot.hidden {
+        slot.hidden = false;
+        let _ = window.set_layout_style(slot.root, rail_row_layout(sp.sm));
+        window.set_a11y_hidden(slot.root, false);
+    }
+
+    if slot.last_active != Some(active) {
+        slot.last_active = Some(active);
+        let vis = if active {
+            VisualStyle::default()
+                .with_background(p.accent_soft)
+                .with_radius(theme.radius.base)
+        } else {
+            VisualStyle::default().with_radius(theme.radius.base)
+        };
+        let _ = window.set_visual_style(slot.root, vis);
+        window.set_state_style(slot.root, rail_state_style(theme, active));
+        window.set_text_color(
+            slot.label_lbl,
+            if active { p.accent } else { p.text_primary },
+        );
+        window.set_a11y_selected(slot.root, Some(active));
+    }
+
+    if slot.last_label != label || slot.last_count != count_txt {
+        slot.last_label = label.clone();
+        slot.last_count = count_txt.clone();
+        window.set_text_content_paint_only(
+            slot.label_lbl,
+            TextContent::styled(
+                label.clone(),
+                single_line_style(
+                    theme,
+                    TextRole::Body,
+                    if active { p.accent } else { p.text_primary },
+                    TextAlign::Start,
+                ),
+            ),
+        );
+        window.set_text_content_paint_only(
+            slot.count_lbl,
+            TextContent::styled(
+                count_txt.clone(),
+                single_line_style(
+                    theme,
+                    TextRole::NumericCompact,
+                    p.text_muted,
+                    TextAlign::End,
+                ),
+            ),
+        );
+        window.set_a11y_label(slot.root, format_smolstr!("{label} ({count_txt})"));
+    }
+}
+
+fn hide_rail_slot(window: &mut Window, slot: &mut RailSlotDom) {
+    slot.bound_rail.set(None);
+    if !slot.hidden {
+        slot.hidden = true;
+        slot.last_label = SmolStr::new_static("");
+        slot.last_count = SmolStr::new_static("");
+        let _ = window.set_layout_style(slot.root, LayoutStyle::default().display_none());
+        window.set_a11y_hidden(slot.root, true);
+        window.set_text_paint_only(slot.label_lbl, "");
+        window.set_text_paint_only(slot.count_lbl, "");
+    }
+}
+
+fn mount_row_slot(
+    ctx: &mut UiContext<'_>,
+    parent: NodeId,
+    actions: &ActionSink,
+    dispatcher: &Dispatcher,
+) -> SelectorRowSlotDom {
+    let p = ctx.theme.palette;
+    let sp = ctx.theme.spacing;
+    let root = ctx.mount_box(
+        parent,
+        item_row_layout(sp.sm),
+        ctx.theme.surface_visual(SurfaceRole::FlatRow),
+    );
+    ctx.set_cursor(root, Cursor::Pointer);
+
+    let bound_topic: Rc<Cell<Option<TopicIdx>>> = Rc::new(Cell::new(None));
+
+    let bt_cb = Rc::clone(&bound_topic);
+    let a_cb = Rc::clone(actions);
+    let d_cb = dispatcher.clone();
+    let checkbox = Checkbox::new("", CheckState::Unchecked)
+        .size(ControlSize::Sm)
+        .mount_with(ctx, root, move || {
+            if let Some(topic) = bt_cb.get() {
+                push_action(&a_cb, &d_cb, ViewAction::SelectorToggle(topic));
+            }
+        });
+
+    let name_lbl = ctx.mount_text_styled(
+        root,
+        SmolStr::new_static(""),
+        single_line_style(&ctx.theme, TextRole::Body, p.text_primary, TextAlign::Start),
+        LayoutStyle::default()
+            .flex_grow(1.0)
+            .flex_shrink(1.0)
+            .min_width(px(0.0)),
+    );
+    ctx.window.set_pointer_transparent(name_lbl, true);
+
+    let code_lbl = ctx.mount_text_styled(
+        root,
+        SmolStr::new_static(""),
+        single_line_style(
+            &ctx.theme,
+            TextRole::NumericCompact,
+            p.text_muted,
+            TextAlign::End,
+        ),
+        LayoutStyle::default().flex_shrink(0.0),
+    );
+    ctx.window.set_pointer_transparent(code_lbl, true);
+
+    let featured_slot = ctx.mount_box(
+        root,
+        LayoutStyle::default().display_none(),
+        VisualStyle::default(),
+    );
+    ctx.window.set_pointer_transparent(featured_slot, true);
+    let featured_badge = Badge::new("")
+        .tone(BadgeTone::Accent)
+        .mount(ctx, featured_slot);
+    ctx.window
+        .set_pointer_transparent(featured_badge.root(), true);
+
+    let bt_row = Rc::clone(&bound_topic);
+    let a_row = Rc::clone(actions);
+    let d_row = dispatcher.clone();
+    ctx.window.on_event(root, EventPhase::Target, move |ev, _| {
+        if matches!(
+            ev.event,
+            RoutedEvent::Click {
+                button: PointerButton::Primary,
+                ..
+            }
+        ) && let Some(topic) = bt_row.get()
+        {
+            push_action(&a_row, &d_row, ViewAction::SelectorToggle(topic));
+            return Propagation::Stop;
+        }
+        Propagation::Continue
+    });
+
+    SelectorRowSlotDom {
+        root,
+        checkbox,
+        name_lbl,
+        code_lbl,
+        featured_slot,
+        featured_badge,
+        bound_topic,
+        hidden: false,
+        last_checked: None,
+        last_highlighted: None,
+        last_name: SmolStr::new_static(""),
+        last_code: SmolStr::new_static(""),
+        last_featured: None,
+    }
+}
+
+fn sync_row_slot(
+    window: &mut Window,
+    theme: &Theme,
+    is_zh: bool,
+    engine: &MarketIndicesEngine,
+    draft: &SelectorDraft,
+    slot: &mut SelectorRowSlotDom,
+    topic: TopicIdx,
+    highlighted: bool,
+    featured_txt: &SmolStr,
+) {
+    let Some(rec) = engine.topic(topic) else {
+        hide_row_slot(window, slot);
+        return;
+    };
+    let p = theme.palette;
+    let sp = theme.spacing;
+    slot.bound_topic.set(Some(topic));
+
+    if slot.hidden {
+        slot.hidden = false;
+        let _ = window.set_layout_style(slot.root, item_row_layout(sp.sm));
+        window.set_a11y_hidden(slot.root, false);
+    }
+
+    let checked = draft.is_selected(rec.code.as_str());
+    if slot.last_checked != Some(checked) {
+        slot.last_checked = Some(checked);
+        let state = if checked {
+            CheckState::Checked
+        } else {
+            CheckState::Unchecked
+        };
+        slot.checkbox.set_state(window, state, theme);
+    }
+
+    if slot.last_highlighted != Some(highlighted) {
+        slot.last_highlighted = Some(highlighted);
+        let vis = if highlighted {
+            VisualStyle::default()
+                .with_background(p.accent_soft)
+                .with_radius(theme.radius.base)
+        } else {
+            theme.surface_visual(SurfaceRole::FlatRow)
+        };
+        let _ = window.set_visual_style(slot.root, vis);
+    }
+
+    let name = SmolStr::new(rec.localized_name(is_zh));
+    if slot.last_name != name || slot.last_code != rec.code {
+        slot.last_name = name.clone();
+        slot.last_code = rec.code.clone();
+        window.set_text_content_paint_only(
+            slot.name_lbl,
+            TextContent::styled(
+                name.clone(),
+                single_line_style(theme, TextRole::Body, p.text_primary, TextAlign::Start),
+            ),
+        );
+        window.set_text_content_paint_only(
+            slot.code_lbl,
+            TextContent::styled(
+                rec.code.clone(),
+                single_line_style(
+                    theme,
+                    TextRole::NumericCompact,
+                    p.text_muted,
+                    TextAlign::End,
+                ),
+            ),
+        );
+        window.set_a11y_label(
+            slot.checkbox.root(),
+            format_smolstr!("{name} ({})", rec.code),
+        );
+    }
+
+    if slot.last_featured != Some(rec.featured) {
+        slot.last_featured = Some(rec.featured);
+        if rec.featured {
+            let _ = window.set_layout_style(
+                slot.featured_slot,
+                LayoutStyle::default().row().align_center().flex_shrink(0.0),
+            );
+            slot.featured_badge
+                .set_content(window, featured_txt.clone(), BadgeTone::Accent, theme);
+        } else {
+            let _ =
+                window.set_layout_style(slot.featured_slot, LayoutStyle::default().display_none());
+        }
+    }
+}
+
+fn hide_row_slot(window: &mut Window, slot: &mut SelectorRowSlotDom) {
+    slot.bound_topic.set(None);
+    if !slot.hidden {
+        slot.hidden = true;
+        slot.last_name = SmolStr::new_static("");
+        slot.last_code = SmolStr::new_static("");
+        let _ = window.set_layout_style(slot.root, LayoutStyle::default().display_none());
+        window.set_a11y_hidden(slot.root, true);
+        window.set_text_paint_only(slot.name_lbl, "");
+        window.set_text_paint_only(slot.code_lbl, "");
+    }
+}
+
+fn rail_row_layout(pad_x: ui::math::LogicalPx) -> LayoutStyle {
+    LayoutStyle::default()
+        .row()
+        .width_percent(1.0)
+        .height(px(RAIL_ROW_H_PX))
+        .flex_shrink(0.0)
+        .padding(LogicalEdges::xy(pad_x, px(0.0)))
+        .align_center()
+        .justify_between()
+        .gap(px(4.0), px(0.0))
+        .overflow_hidden()
+}
+
+fn rail_state_style(theme: &Theme, active: bool) -> NodeStateStyle {
+    let p = theme.palette;
+    let m = theme.motion;
+    let (rest, hover, press) = if active {
+        (p.accent_soft, p.accent_soft_hover, p.accent_soft_press)
+    } else {
+        (Color::TRANSPARENT, p.hover_veil, p.active_veil)
+    };
+    NodeStateStyle::default()
+        .with_rest(StateStyleTarget::default().with_fill(rest))
+        .with_hover(StateStyleTarget::default().with_fill(hover))
+        .with_pressed(StateStyleTarget::default().with_fill(press))
+        .with_focus_ring(theme.focus_ring())
+        .with_durations(m.hover_duration_s, m.press_duration_s)
+}
+
+fn item_row_layout(pad_x: ui::math::LogicalPx) -> LayoutStyle {
+    LayoutStyle::default()
+        .row()
+        .width_percent(1.0)
+        .height(px(ITEM_ROW_H_PX))
+        .flex_shrink(0.0)
+        .padding(LogicalEdges::xy(pad_x, px(0.0)))
+        .align_center()
+        .gap(px(8.0), px(0.0))
+        .overflow_hidden()
+}
+
+fn single_line_style(theme: &Theme, role: TextRole, color: Color, align: TextAlign) -> TextStyle {
+    let mut ts = theme.text_style(role, color).tabular();
+    ts.align = align;
+    ts.wrap = TextWrap::NoWrap;
+    ts.overflow = TextOverflow::Ellipsis;
+    ts.max_lines = Some(1);
+    ts
 }

@@ -1,90 +1,169 @@
 use std::{sync::Arc, time::Duration};
 
-use data_core::time::UnixMillis;
+use data_core::{stream::StreamCloseReason, time::UnixMillis};
+use i18n::{locale::Locale, translate::Translate};
+use i18n_locales::catalog::embedded;
 use kytrix_model::{
-    domains::{MarketIndexIntradayPoint, MarketIndexIntradaySeries, MarketIndexQuote as WireQuote},
+    domains::{
+        LocalizedLabel, MarketIndexAssetClass, MarketIndexCategory, MarketIndexDefinition,
+        MarketIndexQuote, MarketIndicesCatalog,
+    },
+    error::KytrixError,
     memory::InMemoryKytrixHub,
     ports::{KytrixDataSource, MarketCalendarSource},
 };
 use smol_str::SmolStr;
-use ui::runtime::types::Dispatcher;
+use ui::{reactive::ReactiveRuntime, runtime::types::Dispatcher};
+use widget::services::LanguageState;
 
-use crate::{model::MarketIndexTopic, service::MarketIndicesService};
+use crate::service::{MarketIndicesService, ServiceError, ServiceEvent};
+
+fn sample_catalog() -> MarketIndicesCatalog {
+    MarketIndicesCatalog {
+        revision: 1,
+        categories: vec![MarketIndexCategory {
+            code: SmolStr::new_static("us"),
+            name: LocalizedLabel {
+                en: SmolStr::new_static("US"),
+                zh: SmolStr::new_static("美股"),
+            },
+        }],
+        indices: vec![MarketIndexDefinition {
+            code: SmolStr::new_static("SPX"),
+            category: SmolStr::new_static("us"),
+            name: LocalizedLabel {
+                en: SmolStr::new_static("S&P 500"),
+                zh: SmolStr::new_static("标普500"),
+            },
+            asset_class: MarketIndexAssetClass::EquityIndex,
+            price_decimals: 2,
+            market_id: Some(SmolStr::new_static("XNYS")),
+            currency: Some(SmolStr::new_static("USD")),
+            featured: true,
+        }],
+    }
+}
 
 #[test]
-fn service_handles_optional_calendar_and_streams_intraday_fifo_before_quotes() {
+fn service_error_localizes_via_localized_error_keys() {
+    let mut rt = ReactiveRuntime::new();
+    let tr = Translate::new(embedded(), Locale::En);
+    let lang = LanguageState::new(&mut rt, tr);
+
+    let err = ServiceError::Service(KytrixError::Timeout);
+    let spec = err.to_failure_spec(&lang);
+    assert_eq!(spec.code, "service");
+    assert!(spec.retry_enabled);
+    assert!(!spec.message.resolve(&lang).is_empty());
+
+    let closed = ServiceError::StreamClosed(StreamCloseReason::Disconnected);
+    let spec2 = closed.to_failure_spec(&lang);
+    assert_eq!(spec2.code, "stream_closed");
+    assert!(!spec2.message.resolve(&lang).is_empty());
+}
+
+#[test]
+fn service_streams_catalog_quotes_gap_and_on_demand_countdown() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("rt");
-    let handle = rt.handle().clone();
-    rt.block_on(async move {
-        let hub = Arc::new(InMemoryKytrixHub::new());
-        let ts = UnixMillis::new(1_700_000_000_000).expect("ts");
-        let mut series_list = Vec::new();
-        for i in 0..64usize {
-            let code = SmolStr::new(format!("IDX_{i:03}"));
-            let s = MarketIndexIntradaySeries {
-                code: code.clone(),
-                prev_close_price: 100.0,
-                is_previous_session: false,
-                points: vec![MarketIndexIntradayPoint {
-                    timestamp_ms: ts,
-                    price: 101.0 + i as f64,
-                }],
-            };
-            let q = WireQuote {
-                code: code.clone(),
-                last_price: 101.0 + i as f64,
-                open_price: 100.0,
-                high_price: 102.0 + i as f64,
-                low_price: 99.0,
-                prev_close_price: 100.0,
-                change_pct: 1.0,
-                is_trading: true,
-                timestamp_ms: ts,
-            };
-            {
-                let mut st = hub.state.write();
-                st.index_intraday.insert(code.clone(), s.clone());
-                st.index_quotes.insert(code, q);
-            }
-            series_list.push(s);
-        }
-
-        let dispatcher = Dispatcher::new();
-        let mut svc_no_cal = MarketIndicesService::new(
-            Arc::clone(&hub) as Arc<dyn KytrixDataSource>,
-            None,
-            handle.clone(),
-            dispatcher.clone(),
-        );
-        assert!(svc_no_cal.current_calendar().is_none());
-        svc_no_cal.start_calendar_watch();
-        assert!(svc_no_cal.drain_calendar_updates().is_empty());
-
-        svc_no_cal.set_calendar_source(Some(Arc::clone(&hub) as Arc<dyn MarketCalendarSource>));
-        assert!(svc_no_cal.current_calendar().is_some());
-
-        let topics: Arc<[MarketIndexTopic]> = (0..64usize)
-            .map(|i| MarketIndexTopic::from_code(&format!("IDX_{i:03}")).expect("topic"))
-            .collect::<Vec<_>>()
-            .into();
-        svc_no_cal.start_quotes(topics);
-
-        let mut received_intraday = Vec::new();
-        let mut received_quotes = Vec::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while tokio::time::Instant::now() < deadline
-            && (received_intraday.len() < 64 || received_quotes.len() < 64)
-        {
-            received_intraday.extend(svc_no_cal.drain_intraday_series());
-            received_quotes.extend(svc_no_cal.take_latest_quotes());
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
-        assert_eq!(received_intraday.len(), 64);
-        assert_eq!(received_quotes.len(), 64);
-        svc_no_cal.shutdown();
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.state.write().market_indices_catalog = Ok(Some(sample_catalog()));
+    hub.publish_market_index_quote(MarketIndexQuote {
+        code: SmolStr::new_static("SPX"),
+        last_price: 5500.0,
+        open_price: 5490.0,
+        high_price: 5510.0,
+        low_price: 5480.0,
+        prev_close_price: 5485.0,
+        change_pct: 0.27,
+        is_trading: true,
+        timestamp_ms: UnixMillis::new(1_700_000_000_000).expect("ts"),
     });
+
+    let source: Arc<dyn KytrixDataSource> = Arc::clone(&hub) as Arc<dyn KytrixDataSource>;
+    let cal: Arc<dyn MarketCalendarSource> = Arc::clone(&hub) as Arc<dyn MarketCalendarSource>;
+    let mut service = MarketIndicesService::new(rt.handle().clone(), Dispatcher::new());
+    let mut events = Vec::new();
+
+    rt.block_on(async {
+        service.start_entitlements(Arc::clone(&source));
+        service.start_calendar(Arc::clone(&cal));
+        service.start_catalog(Arc::clone(&source));
+        service.start_quotes(Arc::clone(&source), vec![SmolStr::new_static("SPX")], false);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    });
+
+    service.drain_events(64, &mut events);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ServiceEvent::CatalogSnapshot(_)))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ServiceEvent::QuoteUpdate(q) if q.code == "SPX"))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ServiceEvent::CalendarUpdated(_)))
+    );
+
+    for prod in &hub.state.read().index_producers {
+        prod.mark_gap();
+    }
+    rt.block_on(async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    });
+    service.drain_events(64, &mut events);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ServiceEvent::QuotesGapDetected))
+    );
+
+    service.restart_quotes(Arc::clone(&source));
+    rt.block_on(async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    });
+    hub.publish_market_index_quote(MarketIndexQuote {
+        code: SmolStr::new_static("SPX"),
+        last_price: 5525.0,
+        open_price: 5490.0,
+        high_price: 5525.0,
+        low_price: 5480.0,
+        prev_close_price: 5485.0,
+        change_pct: 0.73,
+        is_trading: true,
+        timestamp_ms: UnixMillis::new(1_700_000_010_000).expect("ts"),
+    });
+    rt.block_on(async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    });
+    service.drain_events(64, &mut events);
+    assert!(events.iter().any(
+        |e| matches!(e, ServiceEvent::QuoteUpdate(q) if (q.last_price - 5525.0).abs() < 1e-6)
+    ));
+
+    assert!(!service.is_countdown_active());
+    service.set_countdown_active(true);
+    assert!(service.is_countdown_active());
+    rt.block_on(async {
+        tokio::time::sleep(Duration::from_millis(1_150)).await;
+    });
+    service.drain_events(64, &mut events);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ServiceEvent::CountdownTick))
+    );
+    service.set_countdown_active(false);
+    assert!(!service.is_countdown_active());
+
+    service.stop_all();
+    assert!(!service.is_quotes_running());
+    assert!(!service.is_catalog_running());
 }

@@ -457,9 +457,7 @@ pub(crate) fn is_cjk_char(c: char) -> bool {
 #[derive(Clone)]
 pub(crate) struct UnitGlyphMetrics {
     ascii_adv_per_px: [f32; 95],
-    tab_digit_adv_per_px: f32,
     line_height_per_px: f32,
-    letter_spacing_per_px: f32,
     style: TextStyle,
 }
 
@@ -484,6 +482,7 @@ impl UnitGlyphMetrics {
         let fref = SkrifaFontRef::from_index(primary.data.as_ref(), primary.index)
             .expect("validated primary font");
         let line_height_per_px = base_lh.max(0.8);
+        let letter_spacing_per_px = ls_px / fs_px;
         let (cm, gm) = (
             fref.charmap(),
             GlyphMetrics::new(&fref, Size::new(1.0), LocationRef::default()),
@@ -499,11 +498,17 @@ impl UnitGlyphMetrics {
             }
             ascii_adv_per_px[(b - 0x20) as usize] = adv;
         }
+        for b in 0x20u8..=0x7Eu8 {
+            let adv = if style.tabular_nums && max_d > 0.0 && b.is_ascii_digit() {
+                max_d
+            } else {
+                ascii_adv_per_px[(b - 0x20) as usize]
+            };
+            ascii_adv_per_px[(b - 0x20) as usize] = (adv + letter_spacing_per_px).max(0.0);
+        }
         Self {
             ascii_adv_per_px,
-            tab_digit_adv_per_px: if style.tabular_nums { max_d } else { 0.0 },
             line_height_per_px,
-            letter_spacing_per_px: ls_px / fs_px,
             style: style.clone(),
         }
     }
@@ -512,19 +517,21 @@ impl UnitGlyphMetrics {
         self.line_height_per_px
     }
 
+    #[inline(always)]
     pub(crate) fn measure_unit_width(&self, text: &str) -> f32 {
-        if text.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
-            let mut sum = 0.0f32;
-            for b in text.bytes() {
-                let adv = if self.tab_digit_adv_per_px > 0.0 && b.is_ascii_digit() {
-                    self.tab_digit_adv_per_px
-                } else {
-                    self.ascii_adv_per_px[(b - 0x20) as usize]
-                };
-                sum += (adv + self.letter_spacing_per_px).max(0.0);
+        let mut sum = 0.0f32;
+        for &b in text.as_bytes() {
+            if !(0x20..=0x7E).contains(&b) {
+                return self.measure_unit_width_unicode(text);
             }
-            return sum;
+            sum += self.ascii_adv_per_px[(b - 0x20) as usize];
         }
+        sum
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn measure_unit_width_unicode(&self, text: &str) -> f32 {
         let mut probe_style = self.style.clone();
         probe_style.font_size = px(16.0);
         PROBE_SHAPER.with(|shaper| {

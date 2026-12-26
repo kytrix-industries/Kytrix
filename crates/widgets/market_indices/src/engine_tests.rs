@@ -1,255 +1,373 @@
-use std::sync::Arc;
-
-use ahash::AHashSet;
 use data_core::time::UnixMillis;
-use i18n::locale::Locale;
-use kytrix_model::domains::{
-    MarketIndexAssetClass, MarketIndexIntradayPoint, MarketIndexIntradaySeries,
+use kytrix_model::{
+    calendar::{CalendarSourceTier, MarketCalendarState, test_default_calendar},
+    domains::{
+        LocalizedLabel, MarketIndexAssetClass, MarketIndexCategory, MarketIndexDefinition,
+        MarketIndexQuote, MarketIndicesCatalog,
+    },
 };
 use smol_str::SmolStr;
 
 use crate::{
-    config::{
-        CompareAxis, HeatmapSizing, MarketIndicesConfig, MarketIndicesSort,
-        MarketIndicesSortColumn, MarketIndicesView, SortDirection,
-    },
+    config::{MarketIndicesConfig, SelectedIndexEntry, SortColumn, SortDirection},
     engine::{
-        MarketIndicesEngine, MarketIndicesFilter, ProjectedRow, QuotaStatus, SORT_THROTTLE_MS,
-        SelectorScope, UniverseId, filter_catalog_indices_into,
+        CompareToggleResult, DirectionFilter, MarketIndicesEngine, ProjectedRow, SelectorDraft,
+        SelectorRail, StatusFilter,
     },
-    model::{
-        LocalizedMarketIndexName, MarketIndexCategory, MarketIndexDescriptor, MarketIndexQuote,
-        MarketIndexTopic, MarketIndicesCatalog, SelectedMarketIndex,
-    },
+    flash::TickFlashTracker,
+    model::QuotaStatus,
 };
 
-fn ts(ms: i64) -> UnixMillis {
-    UnixMillis::new(ms).expect("ts")
-}
-
-fn make_selected(code: &str) -> SelectedMarketIndex {
-    SelectedMarketIndex {
-        topic: MarketIndexTopic::from_code(code).expect("topic"),
-        name: LocalizedMarketIndexName::new(SmolStr::new(code), SmolStr::new(code)).expect("name"),
-    }
-}
-
-fn make_catalog(entries: &[(&str, &str, MarketIndexAssetClass, bool)]) -> MarketIndicesCatalog {
-    let mut categories = Vec::new();
-    let mut seen_cats = AHashSet::new();
-    let mut indices = Vec::new();
-    for &(code, cat, ac, featured) in entries {
-        if seen_cats.insert(cat) {
-            categories.push(MarketIndexCategory {
-                code: SmolStr::new(cat),
-                name: LocalizedMarketIndexName::new(SmolStr::new(cat), SmolStr::new(cat))
-                    .expect("cat name"),
-            });
-        }
-        indices.push(MarketIndexDescriptor {
-            index: make_selected(code),
-            category: SmolStr::new(cat),
-            asset_class: ac,
-            price_decimals: if ac == MarketIndexAssetClass::BondYield {
-                3
-            } else {
-                2
+fn sample_catalog() -> MarketIndicesCatalog {
+    MarketIndicesCatalog {
+        revision: 1,
+        categories: vec![
+            MarketIndexCategory {
+                code: SmolStr::new_static("us"),
+                name: LocalizedLabel {
+                    en: SmolStr::new_static("US Equities"),
+                    zh: SmolStr::new_static("美股指数"),
+                },
             },
-            market_id: Some(SmolStr::new_static("XNYS")),
-            currency: Some(SmolStr::new_static("USD")),
-            featured,
-        });
+            MarketIndexCategory {
+                code: SmolStr::new_static("eu"),
+                name: LocalizedLabel {
+                    en: SmolStr::new_static("Europe"),
+                    zh: SmolStr::new_static("欧洲指数"),
+                },
+            },
+        ],
+        indices: vec![
+            MarketIndexDefinition {
+                code: SmolStr::new_static("SPX"),
+                category: SmolStr::new_static("us"),
+                name: LocalizedLabel {
+                    en: SmolStr::new_static("S&P 500"),
+                    zh: SmolStr::new_static("标普500"),
+                },
+                asset_class: MarketIndexAssetClass::EquityIndex,
+                price_decimals: 2,
+                market_id: Some(SmolStr::new_static("XNYS")),
+                currency: Some(SmolStr::new_static("USD")),
+                featured: true,
+            },
+            MarketIndexDefinition {
+                code: SmolStr::new_static("NDX"),
+                category: SmolStr::new_static("us"),
+                name: LocalizedLabel {
+                    en: SmolStr::new_static("Nasdaq 100"),
+                    zh: SmolStr::new_static("纳斯达克100"),
+                },
+                asset_class: MarketIndexAssetClass::EquityIndex,
+                price_decimals: 2,
+                market_id: Some(SmolStr::new_static("XNAS")),
+                currency: Some(SmolStr::new_static("USD")),
+                featured: true,
+            },
+            MarketIndexDefinition {
+                code: SmolStr::new_static("DJI"),
+                category: SmolStr::new_static("us"),
+                name: LocalizedLabel {
+                    en: SmolStr::new_static("Dow Jones"),
+                    zh: SmolStr::new_static("道琼斯"),
+                },
+                asset_class: MarketIndexAssetClass::EquityIndex,
+                price_decimals: 2,
+                market_id: Some(SmolStr::new_static("XNYS")),
+                currency: Some(SmolStr::new_static("USD")),
+                featured: false,
+            },
+            MarketIndexDefinition {
+                code: SmolStr::new_static("UKX"),
+                category: SmolStr::new_static("eu"),
+                name: LocalizedLabel {
+                    en: SmolStr::new_static("FTSE 100"),
+                    zh: SmolStr::new_static("富时100"),
+                },
+                asset_class: MarketIndexAssetClass::EquityIndex,
+                price_decimals: 2,
+                market_id: Some(SmolStr::new_static("XLON")),
+                currency: Some(SmolStr::new_static("GBP")),
+                featured: true,
+            },
+        ],
     }
-    MarketIndicesCatalog::new(1, categories.into(), indices.into())
+}
+
+fn sel(code: &str) -> SelectedIndexEntry {
+    SelectedIndexEntry {
+        code: SmolStr::new(code),
+        name: LocalizedLabel {
+            en: SmolStr::new(code),
+            zh: SmolStr::new(code),
+        },
+    }
+}
+
+fn quote(code: &str, last: f64, pct: f64, ts_ms: i64) -> MarketIndexQuote {
+    MarketIndexQuote {
+        code: SmolStr::new(code),
+        last_price: last,
+        open_price: last,
+        high_price: last + 5.0,
+        low_price: last - 5.0,
+        prev_close_price: last / (1.0 + pct / 100.0),
+        change_pct: pct,
+        is_trading: true,
+        timestamp_ms: UnixMillis::new(ts_ms).expect("ts"),
+    }
 }
 
 #[test]
-fn pinned_first_quota_partition_and_trim_preserve_pinned() {
-    let selection: Vec<SelectedMarketIndex> = ["A", "B", "C", "D"]
-        .into_iter()
-        .map(make_selected)
+fn quota_partition_prioritizes_pinned_and_excludes_overflow_from_breadth() {
+    let cfg = MarketIndicesConfig {
+        selection: vec![sel("SPX"), sel("NDX"), sel("DJI"), sel("UKX")],
+        pinned: vec![SmolStr::new_static("UKX")],
+        ..Default::default()
+    };
+    let mut engine = MarketIndicesEngine::new(cfg, 2);
+    let _ = engine.set_catalog(sample_catalog());
+    assert_eq!(
+        engine.active_codes(),
+        &[SmolStr::new_static("UKX"), SmolStr::new_static("SPX")]
+    );
+    assert_eq!(
+        engine.topic_by_code("DJI").expect("dji").quota,
+        QuotaStatus::Overflow
+    );
+
+    let mut flash = TickFlashTracker::new();
+    engine.ingest_quote(quote("UKX", 8100.0, 1.5, 1_000), 1.0, false, &mut flash);
+    engine.ingest_quote(quote("SPX", 5500.0, -0.8, 1_000), 1.0, false, &mut flash);
+    engine.ingest_quote(quote("DJI", 40000.0, 3.0, 1_000), 1.0, false, &mut flash);
+    engine.project(false, 1_000, true);
+
+    let b = engine.breadth();
+    assert_eq!(b.up, 1);
+    assert_eq!(b.down, 1);
+    assert_eq!(b.flat, 0);
+    assert_eq!(b.active_count, 2);
+    assert_eq!(b.overflow_count, 2);
+    assert!((b.up_ratio - 0.5).abs() < 1e-6);
+    assert_eq!(
+        b.top_gainer.expect("gainer").0,
+        engine.topic_idx_by_code("UKX").expect("ukx")
+    );
+}
+
+#[test]
+fn grouped_bands_and_within_band_reorder_respect_category_and_pin_boundaries() {
+    let cfg = MarketIndicesConfig {
+        selection: vec![sel("SPX"), sel("UKX"), sel("NDX"), sel("DJI")],
+        pinned: vec![SmolStr::new_static("SPX"), SmolStr::new_static("DJI")],
+        ..Default::default()
+    };
+    let mut engine = MarketIndicesEngine::new(cfg, 10);
+    let _ = engine.set_catalog(sample_catalog());
+    engine.project(false, 1_000, true);
+
+    let bands = &engine.projection().bands;
+    assert_eq!(bands.len(), 3);
+    assert!(bands[0].pinned);
+    assert_eq!(bands[0].end - bands[0].start, 2);
+    assert!(!bands[1].pinned);
+    assert_eq!(bands[1].end - bands[1].start, 1);
+    assert!(!bands[2].pinned);
+
+    assert!(engine.can_drag_reorder(0));
+    assert!(!engine.can_drag_reorder(1));
+    assert!(engine.reorder_within_band(0, 0, 99));
+    engine.project(false, 1_000, true);
+    let first_two: Vec<_> = engine.projection().visible_items[0..2]
+        .iter()
+        .map(|&idx| engine.topic(idx).expect("t").code.clone())
         .collect();
-    let pinned = vec![selection[2].topic.clone(), selection[3].topic.clone()];
-    let cfg = MarketIndicesConfig::new(
-        selection.clone(),
-        pinned,
-        Vec::new(),
-        MarketIndicesView::Grid,
-        false,
-        Vec::new(),
-        None,
-        HeatmapSizing::Equal,
-        CompareAxis::Clock,
-    )
-    .expect("cfg");
-    let catalog = make_catalog(&[
-        ("A", "us", MarketIndexAssetClass::EquityIndex, false),
-        ("B", "us", MarketIndexAssetClass::EquityIndex, false),
-        ("C", "us", MarketIndexAssetClass::EquityIndex, true),
-        ("D", "us", MarketIndexAssetClass::EquityIndex, true),
-    ]);
-
-    let mut engine = MarketIndicesEngine::new();
-    engine.sync_universe(&cfg, Some(&catalog), Some(2), None, ts(1_000), None, None);
-
     assert_eq!(
-        engine.quota_status(UniverseId(0)),
-        QuotaStatus::QuotaOverflow
+        first_two,
+        vec![SmolStr::new_static("DJI"), SmolStr::new_static("SPX")]
     );
     assert_eq!(
-        engine.quota_status(UniverseId(1)),
-        QuotaStatus::QuotaOverflow
+        engine.config.pinned,
+        vec![SmolStr::new_static("DJI"), SmolStr::new_static("SPX")]
     );
-    assert_eq!(engine.quota_status(UniverseId(2)), QuotaStatus::Active);
-    assert_eq!(engine.quota_status(UniverseId(3)), QuotaStatus::Active);
-    assert_eq!(engine.overflow_count(), 2);
-    assert_eq!(engine.active_topics().len(), 2);
-
-    let trimmed = engine.trim_selection_to_quota(&selection, 2);
-    assert_eq!(trimmed.len(), 2);
-    assert_eq!(trimmed[0].topic.code(), "C");
-    assert_eq!(trimmed[1].topic.code(), "D");
 }
 
 #[test]
-fn sort_throttle_defers_resorting_until_500ms_and_compare_normalizes_bond_yield() {
-    let selection = vec![make_selected("SPX"), make_selected("US10Y")];
-    let cfg = MarketIndicesConfig::new(
-        selection,
-        Vec::new(),
-        vec![
-            MarketIndexTopic::from_code("SPX").expect("t"),
-            MarketIndexTopic::from_code("US10Y").expect("t"),
-        ],
-        MarketIndicesView::Table,
-        false,
-        Vec::new(),
-        Some(MarketIndicesSort {
-            column: MarketIndicesSortColumn::ChangePercent,
-            direction: SortDirection::Desc,
-        }),
-        HeatmapSizing::Equal,
-        CompareAxis::Clock,
-    )
-    .expect("cfg");
-    let catalog = make_catalog(&[
-        ("SPX", "us", MarketIndexAssetClass::EquityIndex, true),
-        ("US10Y", "rates", MarketIndexAssetClass::BondYield, true),
-    ]);
+fn live_sort_throttles_and_freezes_on_hover() {
+    let cfg = MarketIndicesConfig {
+        selection: vec![sel("SPX"), sel("NDX")],
+        ..Default::default()
+    };
+    let mut engine = MarketIndicesEngine::new(cfg, 10);
+    let _ = engine.set_catalog(sample_catalog());
+    let mut flash = TickFlashTracker::new();
+    engine.ingest_quote(quote("SPX", 5000.0, 1.0, 1_000), 1.0, false, &mut flash);
+    engine.ingest_quote(quote("NDX", 18000.0, 2.0, 1_000), 1.0, false, &mut flash);
+    engine.cycle_sort(SortColumn::ChangePct);
+    engine.project(false, 1_000, true);
 
-    let mut engine = MarketIndicesEngine::new();
-    engine.sync_universe(&cfg, Some(&catalog), Some(10), None, ts(1_000), None, None);
-    let filter = MarketIndicesFilter::default();
-
-    engine.ingest_quotes(
-        &[
-            (
-                MarketIndexTopic::from_code("SPX").expect("t"),
-                MarketIndexQuote {
-                    last_price: 5100.0,
-                    open_price: 5000.0,
-                    high_price: 5100.0,
-                    low_price: 5000.0,
-                    prev_close_price: 5000.0,
-                    change_pct: 2.0,
-                    is_trading: true,
-                    timestamp: ts(1_000),
-                },
-            ),
-            (
-                MarketIndexTopic::from_code("US10Y").expect("t"),
-                MarketIndexQuote {
-                    last_price: 4.10,
-                    open_price: 4.00,
-                    high_price: 4.10,
-                    low_price: 4.00,
-                    prev_close_price: 4.00,
-                    change_pct: 2.5,
-                    is_trading: true,
-                    timestamp: ts(1_000),
-                },
-            ),
-        ],
-        None,
-        ts(1_000),
+    assert_eq!(
+        engine
+            .topic(engine.projection().visible_items[0])
+            .expect("t")
+            .code,
+        "NDX"
     );
-    assert!(engine.project_if_needed(&cfg, &filter, Locale::En, ts(1_000), false));
-    assert_eq!(engine.projected()[0], ProjectedRow::Item(UniverseId(1)));
 
-    engine.ingest_quotes(
-        &[(
-            MarketIndexTopic::from_code("SPX").expect("t"),
-            MarketIndexQuote {
-                last_price: 5250.0,
-                open_price: 5000.0,
-                high_price: 5250.0,
-                low_price: 5000.0,
-                prev_close_price: 5000.0,
-                change_pct: 5.0,
-                is_trading: true,
-                timestamp: ts(1_200),
-            },
-        )],
-        None,
-        ts(1_200),
+    engine.ingest_quote(quote("SPX", 5100.0, 5.0, 1_200), 1.2, false, &mut flash);
+    engine.set_hover_frozen(true);
+    engine.project(false, 2_000, false);
+    assert_eq!(
+        engine
+            .topic(engine.projection().visible_items[0])
+            .expect("t")
+            .code,
+        "NDX"
     );
-    engine.project_if_needed(&cfg, &filter, Locale::En, ts(1_200), false);
-    assert!(engine.is_sort_pending_throttle());
-    assert_eq!(engine.projected()[0], ProjectedRow::Item(UniverseId(1)));
 
-    assert!(engine.project_if_needed(
-        &cfg,
-        &filter,
-        Locale::En,
-        ts(1_000 + SORT_THROTTLE_MS),
-        false
+    engine.set_hover_frozen(false);
+    engine.project(false, 2_000, false);
+    assert_eq!(
+        engine
+            .topic(engine.projection().visible_items[0])
+            .expect("t")
+            .code,
+        "SPX"
+    );
+    assert_eq!(
+        engine
+            .cycle_sort(SortColumn::ChangePct)
+            .expect("asc")
+            .direction,
+        SortDirection::Asc
+    );
+    assert!(engine.cycle_sort(SortColumn::ChangePct).is_none());
+}
+
+#[test]
+fn selector_draft_handles_quota_uncheck_recheck_and_localized_search() {
+    let cfg = MarketIndicesConfig {
+        selection: vec![sel("SPX"), sel("NDX"), sel("DJI")],
+        pinned: vec![SmolStr::new_static("SPX")],
+        compare_topics: vec![SmolStr::new_static("SPX")],
+        ..Default::default()
+    };
+    let mut engine = MarketIndicesEngine::new(cfg, 2);
+    let _ = engine.set_catalog(sample_catalog());
+
+    let mut draft = SelectorDraft::open(&engine);
+    assert_eq!(draft.selected_count(), 3);
+    assert_eq!(draft.rail_counts()[0].selected, 3);
+    assert_eq!(draft.rail_counts()[0].total, 4);
+
+    let ukx = engine.topic_idx_by_code("UKX").expect("ukx");
+    assert!(!draft.toggle(&engine, ukx));
+    assert_eq!(draft.quota_feedback(), Some(2));
+
+    let spx = engine.topic_idx_by_code("SPX").expect("spx");
+    let ndx = engine.topic_idx_by_code("NDX").expect("ndx");
+    assert!(draft.toggle(&engine, spx));
+    assert!(draft.toggle(&engine, ndx));
+    assert_eq!(draft.selected_count(), 1);
+    assert!(draft.toggle(&engine, spx));
+    assert_eq!(draft.selected_count(), 2);
+
+    let us_cat = engine.category_idx_by_code("us").expect("us");
+    draft.set_rail(&engine, SelectorRail::Category(us_cat));
+    assert_eq!(draft.filtered_rows().len(), 3);
+    draft.set_query(&engine, SmolStr::new_static("FTSE"));
+    assert!(draft.filtered_rows().is_empty());
+    draft.search_all_categories(&engine);
+    assert_eq!(draft.filtered_rows(), &[ukx]);
+
+    assert!(draft.commit(&mut engine));
+    assert!(engine.config.pinned.contains(&SmolStr::new_static("SPX")));
+    assert!(
+        engine
+            .config
+            .compare_topics
+            .contains(&SmolStr::new_static("SPX"))
+    );
+
+    let mut zero_draft = SelectorDraft::open(&engine);
+    zero_draft.clear_all(&engine);
+    assert!(zero_draft.commit(&mut engine));
+    assert!(engine.config.selection.is_empty());
+}
+
+#[test]
+fn filters_and_compare_toggle_and_collapse_behave_cleanly() {
+    let cfg = MarketIndicesConfig {
+        selection: vec![sel("SPX"), sel("NDX"), sel("UKX")],
+        ..Default::default()
+    };
+    let mut engine = MarketIndicesEngine::new(cfg, 10);
+    let _ = engine.set_catalog(sample_catalog());
+    let cal_state = MarketCalendarState {
+        calendar: test_default_calendar(),
+        generation: 1,
+        source_tier: CalendarSourceTier::RemoteFresh,
+        syncing: false,
+        last_synced_at_ms: None,
+        last_error: None,
+    };
+    assert!(engine.refresh_sessions(&cal_state, 1_735_992_000));
+
+    engine.set_search_query(SmolStr::new_static("美股指数"));
+    engine.project(true, 1_000, true);
+    assert_eq!(engine.projection().visible_items.len(), 2);
+
+    engine.reset_filters();
+    engine.set_status_filter(StatusFilter::Open);
+    engine.project(false, 1_000, true);
+    assert!(engine.projection().visible_items.is_empty());
+
+    engine.set_status_filter(StatusFilter::Closed);
+    engine.set_direction_filter(DirectionFilter::All);
+    engine.project(false, 1_000, true);
+    assert_eq!(engine.projection().visible_items.len(), 3);
+
+    assert!(engine.toggle_collapse_all());
+    engine.project(false, 1_000, true);
+    assert!(engine.projection().visible_items.is_empty());
+    assert!(matches!(
+        engine.projection().rows[0],
+        ProjectedRow::CategoryHeader {
+            collapsed: true,
+            ..
+        }
     ));
-    assert!(!engine.is_sort_pending_throttle());
-    assert_eq!(engine.projected()[0], ProjectedRow::Item(UniverseId(0)));
+    assert!(!engine.toggle_collapse_all());
 
-    engine.ingest_intraday_batch(&[MarketIndexIntradaySeries {
-        code: SmolStr::new_static("US10Y"),
-        prev_close_price: 4.00,
-        is_previous_session: false,
-        points: vec![MarketIndexIntradayPoint {
-            timestamp_ms: ts(1_200),
-            price: 4.10,
-        }],
-    }]);
-    engine.project_if_needed(&cfg, &filter, Locale::En, ts(2_000), true);
-    engine.resolve_compare(&cfg);
-    assert!(engine.compare().has_bond_yield);
-    assert!((engine.compare().series[1].last_norm_value - 10.0).abs() < 1e-6);
+    let spx = engine.topic_idx_by_code("SPX").expect("spx");
+    assert_eq!(engine.toggle_compare(spx), CompareToggleResult::Added);
+    assert_eq!(engine.toggle_compare(spx), CompareToggleResult::Removed);
 }
 
 #[test]
-fn global_catalog_search_and_virtual_scopes_work_across_categories() {
-    let catalog = make_catalog(&[
-        ("SPX", "us", MarketIndexAssetClass::EquityIndex, true),
-        ("HSI", "asia", MarketIndexAssetClass::EquityIndex, false),
-        ("US10Y", "rates", MarketIndexAssetClass::BondYield, true),
-    ]);
-    let mut selected = AHashSet::new();
-    selected.insert(MarketIndexTopic::from_code("HSI").expect("t"));
-    let mut out = Vec::new();
+fn can_skip_project_on_quote_and_recompute_breadth_only_fast_path() {
+    let cfg = MarketIndicesConfig {
+        selection: vec![sel("SPX"), sel("NDX")],
+        ..Default::default()
+    };
+    let mut engine = MarketIndicesEngine::new(cfg, 10);
+    let _ = engine.set_catalog(sample_catalog());
+    assert!(engine.can_skip_project_on_quote());
+    assert_eq!(engine.projection_version(), 0);
+    engine.project(false, 1_000, true);
+    assert_eq!(engine.projection_version(), 1);
 
-    filter_catalog_indices_into(&catalog, SelectorScope::All, "10Y", &selected, &mut out);
-    assert_eq!(out, vec![2]);
+    let mut flash = TickFlashTracker::new();
+    engine.ingest_quote(quote("SPX", 5500.0, 1.2, 2_000), 2.0, false, &mut flash);
+    engine.recompute_breadth_only();
+    assert_eq!(engine.projection_version(), 1);
+    assert_eq!(engine.breadth().up, 1);
+    assert_eq!(engine.breadth().down, 0);
 
-    filter_catalog_indices_into(&catalog, SelectorScope::Featured, "", &selected, &mut out);
-    assert_eq!(out, vec![0, 2]);
-
-    filter_catalog_indices_into(&catalog, SelectorScope::Selected, "", &selected, &mut out);
-    assert_eq!(out, vec![1]);
-
-    filter_catalog_indices_into(
-        &catalog,
-        SelectorScope::Category("asia"),
-        "",
-        &selected,
-        &mut out,
-    );
-    assert_eq!(out, vec![1]);
-
-    let _ = Arc::strong_count(&catalog.indices);
+    engine.set_direction_filter(DirectionFilter::Up);
+    assert!(!engine.can_skip_project_on_quote());
+    engine.reset_filters();
+    assert!(engine.can_skip_project_on_quote());
+    engine.cycle_sort(SortColumn::Latest);
+    assert!(!engine.can_skip_project_on_quote());
 }

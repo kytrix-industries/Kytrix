@@ -6318,11 +6318,13 @@ version = "0.0.3"
 dependencies = [
  "accesskit",
  "ahash",
+ "bitflags 2.13.2",
  "data_core",
  "i18n",
  "i18n_locales",
  "jiff 0.2.42",
  "kytrix_model",
+ "nucleo",
  "proptest",
  "serde",
  "serde_json",

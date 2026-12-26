@@ -1,1228 +1,1767 @@
-use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
-};
+use std::{cell::Cell, rc::Rc};
 
-use i18n::{locale::Locale, translate::Translate};
+use i18n::locale::Locale;
 use kytrix_model::domains::MarketIndexAssetClass;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
-    animation::PropertyKind,
     app::{LocalLayer, Window},
     chart::ChartContent,
     color::Color,
     controls::{
-        button::{Button, ButtonHandle, ButtonStyle, ButtonTone},
-        feedback::{Badge, BadgeHandle, BadgeTone},
+        button::{Button, ButtonHandle, ButtonStyle},
+        feedback::{AlertBanner, AlertBannerHandle, AlertTone, Badge, BadgeHandle, BadgeTone},
+        forms::SectionCard,
+        navigation::{ScrollArea, ScrollAreaHandle},
         overlay::{ModalHandle, ModalPreset, ModalShell},
     },
-    event::PointerButton,
+    event::KeyCode,
+    finance::plot_frame::PlotRect,
     interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{context::UiContext, icon::IconName, surface::Separator},
-    math::{LogicalEdges, clamp_f32, px},
-    style::VisualStyle,
-    text::shaper::TextAlign,
-    theme::{ControlSize, MarketColorScheme, SurfaceRole, TextRole, Theme},
-    tree::NodeId,
+    kit::{context::UiContext, icon::IconName},
+    math::{LogicalEdges, LogicalPoint, clamp_f32, px},
+    runtime::types::Dispatcher,
+    style::{Cursor, LayoutStyle, VisualStyle},
+    text::shaper::{TextAlign, TextContent, TextOverflow, TextStyle, TextWrap},
+    theme::{ControlSize, TextRole, Theme, ThemeConfig},
+    tree::{NodeId, ScrollAxes},
 };
+use widget::services::LanguageState;
 
 use crate::{
-    config::{MAX_COMPARE_SERIES, MarketIndicesConfig},
-    engine::{MarketIndicesEngine, QuotaStatus, UniverseId},
+    clock::format_hhmmss,
+    engine::MarketIndicesEngine,
     format::{
-        asset_class_key, format_amplitude, format_clock_hhmmss, format_open_gap, format_percent,
-        format_price, format_range_position, format_session_badge, format_signed_change,
-        session_next_countdown_text, session_override_key,
+        format_asset_class, format_change_pct, format_compare_value, format_countdown_localized,
+        format_override_kind, format_price, format_range_pos, format_session_state,
+        format_signed_change,
     },
-    model::{MarketIndexDirection, MarketIndexTopic},
-    scene::{InspectorChartGeom, direction_color},
-    view::common::{
-        ActionQueue, ViewAction, bg_vis, bump_inspector_base_rebuild, col_g, col_w,
-        direction_text_color, ls, mount_box_plain, mount_ellipsis, mount_tabular_text,
-        mount_text_role, row_w, session_badge_tone, set_text_if_changed,
-    },
+    model::{MoveDirection, QuotaStatus, TopicIdx, session_badge_tone},
+    scene::{InspectorPlotData, build_inspector_base_into, build_inspector_hover},
+    view::actions::{ActionSink, ViewAction, push_action},
 };
 
-const INSPECTOR_DOCK_W: f32 = 340.0;
-const INSPECTOR_MODAL_W: f32 = 560.0;
-const INTRA_CHART_H: f32 = 156.0;
-const Y_AXIS_W: f32 = 54.0;
-const X_AXIS_H: f32 = 18.0;
-const Y_TICK_POOL: usize = 6;
-const X_TICK_POOL: usize = 4;
+pub const DOCK_BREAKPOINT_PX: f32 = 800.0;
+const DOCK_WIDTH_PX: f32 = 340.0;
+const CHART_HEIGHT_PX: f32 = 156.0;
+const Y_AXIS_W_PX: f32 = 54.0;
+const X_AXIS_H_PX: f32 = 18.0;
+const Y_TICK_POOL: usize = 7;
+const X_TICK_POOL: usize = 3;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum InspectorPresentation {
-    Closed,
-    Docked,
-    Modal,
+#[derive(Clone, PartialEq)]
+struct InspectorChartSig {
+    topic: TopicIdx,
+    intraday_ver: u64,
+    quote_ver: u64,
+    offset: UtcOffset,
+    plot_w_q: i32,
+    plot_h_q: i32,
+    theme: ThemeConfig,
 }
 
-struct MetricCell {
-    label: NodeId,
-    value: NodeId,
-    last_label: SmolStr,
-    last_value: SmolStr,
+#[derive(Clone, Copy)]
+struct MetricCellDom {
+    lbl: NodeId,
+    val: NodeId,
 }
 
-pub struct InspectorDom {
-    dock_host: NodeId,
-    modal_handle: Option<ModalHandle>,
-    body: Option<InspectorBodyDom>,
-    presentation: InspectorPresentation,
-    active_topic: Option<MarketIndexTopic>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum InspectorHoverTarget {
-    Index(usize),
-    Frac(f32),
-}
-
-struct InspectorBodyDom {
-    title_label: NodeId,
-    code_badge: BadgeHandle,
+pub struct InspectorBodyDom {
+    scroll_area: ScrollAreaHandle,
+    title_lbl: NodeId,
+    code_lbl: NodeId,
     asset_badge: BadgeHandle,
-    prev_btn: ButtonHandle,
-    next_btn: ButtonHandle,
     pin_btn: ButtonHandle,
     compare_btn: ButtonHandle,
     copy_btn: ButtonHandle,
-    close_btn: ButtonHandle,
+    close_btn: Option<ButtonHandle>,
     session_badge: BadgeHandle,
-    countdown_label: NodeId,
-    calendar_note_label: NodeId,
-    price_label: NodeId,
-    change_label: NodeId,
-    updated_label: NodeId,
-    chart_title: NodeId,
-    y_tick_nodes: Vec<NodeId>,
-    y_tick_labels: Vec<SmolStr>,
-    y_tick_pos: Vec<f32>,
-    x_tick_nodes: Vec<NodeId>,
-    x_tick_labels: Vec<SmolStr>,
-    x_tick_pos: Vec<f32>,
+    countdown_lbl: NodeId,
+    override_slot: NodeId,
+    override_badge: BadgeHandle,
+    override_reason_lbl: NodeId,
+    unsub_slot: NodeId,
+    unsub_banner: AlertBannerHandle,
+    price_lbl: NodeId,
+    delta_lbl: NodeId,
+    pct_lbl: NodeId,
+    updated_lbl: NodeId,
+    prev_session_slot: NodeId,
+    prev_session_badge: BadgeHandle,
+    chart_title_lbl: NodeId,
+    hover_readout_lbl: NodeId,
     plot_box: NodeId,
     base_chart_node: NodeId,
     overlay_chart_node: NodeId,
-    tooltip_card: NodeId,
-    tooltip_title: NodeId,
-    tooltip_value: NodeId,
-    tooltip_visible: bool,
-    last_tooltip_title: SmolStr,
-    last_tooltip_value: SmolStr,
-    last_tooltip_color: Color,
-    last_tooltip_pos: (f32, f32),
-    no_intraday_label: NodeId,
+    no_intraday_lbl: NodeId,
+    y_axis_div: NodeId,
+    y_ticks: [NodeId; Y_TICK_POOL],
+    x_axis_div: NodeId,
+    x_ticks: [NodeId; X_TICK_POOL],
+    metrics: [MetricCellDom; 10],
+    bound_topic: Rc<Cell<Option<TopicIdx>>>,
+    plot_data: InspectorPlotData,
+    has_plot_data: bool,
+    base_chart_content: ChartContent,
+    hover_chart_content: ChartContent,
+    base_chart_version: u64,
+    hover_chart_version: u64,
+    last_chart_sig: Option<InspectorChartSig>,
+    base_build_count: u64,
+    last_hover_x: Option<f32>,
+    last_readout_txt: SmolStr,
+    last_countdown_txt: SmolStr,
+    last_countdown_visible: bool,
     no_intraday_visible: bool,
-    cells: Vec<MetricCell>,
-    chart_geom: InspectorChartGeom,
-    hovered_target: Rc<RefCell<Option<InspectorHoverTarget>>>,
-    hover_dirty: Rc<Cell<bool>>,
-    last_plot_w: f32,
-    topic_slot: Rc<RefCell<Option<MarketIndexTopic>>>,
-    last_rendered_idx: Option<usize>,
-    last_topic: Option<MarketIndexTopic>,
-    last_version: u64,
-    last_scheme: Option<MarketColorScheme>,
-    last_pinned: Option<bool>,
-    last_compared: Option<bool>,
+    positive_for_hover: bool,
+    last_topic: Option<TopicIdx>,
+    last_locale: Option<Locale>,
+    last_theme: Option<ThemeConfig>,
     last_title: SmolStr,
     last_code: SmolStr,
-    last_asset: SmolStr,
-    last_sess: SmolStr,
-    last_sess_tone: Option<BadgeTone>,
-    last_countdown: SmolStr,
-    last_cal_note: SmolStr,
-    last_price: SmolStr,
-    last_change: SmolStr,
-    last_updated: SmolStr,
-    last_chart_title: SmolStr,
-    last_no_intraday: SmolStr,
-    last_compare_lbl: SmolStr,
-}
-
-impl InspectorDom {
-    pub fn mount(ctx: &mut UiContext<'_>, dock_host: NodeId) -> Self {
-        let _ = ctx.window.set_layout_style(dock_host, ls().display_none());
-        Self {
-            dock_host,
-            modal_handle: None,
-            body: None,
-            presentation: InspectorPresentation::Closed,
-            active_topic: None,
-        }
-    }
-
-    pub fn is_open(&self) -> bool {
-        self.presentation != InspectorPresentation::Closed
-    }
-
-    pub fn presentation(&self) -> InspectorPresentation {
-        self.presentation
-    }
-
-    pub fn active_topic(&self) -> Option<&MarketIndexTopic> {
-        self.active_topic.as_ref()
-    }
-
-    pub fn sync(
-        &mut self,
-        window: &mut Window,
-        theme: &Theme,
-        tr: &Translate,
-        locale: Locale,
-        engine: &MarketIndicesEngine,
-        config: &MarketIndicesConfig,
-        selected_topic: Option<&MarketIndexTopic>,
-        use_modal: bool,
-        offset: UtcOffset,
-        actions: &ActionQueue,
-        force_styles: bool,
-    ) {
-        let Some(topic) = selected_topic else {
-            self.close(window);
-            return;
-        };
-        let Some(id) = engine.id_of(topic) else {
-            self.close(window);
-            return;
-        };
-        self.active_topic = Some(topic.clone());
-
-        let desired = if use_modal {
-            InspectorPresentation::Modal
-        } else {
-            InspectorPresentation::Docked
-        };
-
-        if self.presentation != desired || self.body.is_none() {
-            self.teardown_containers(window);
-            self.presentation = desired;
-            let p = theme.palette;
-            let sp = theme.spacing;
-            let mut ctx = UiContext::new(window, std::sync::Arc::new(theme.clone()));
-            match desired {
-                InspectorPresentation::Docked => {
-                    let _ = ctx.window.set_layout_style(
-                        self.dock_host,
-                        col_g(sp.xs.0)
-                            .width(px(INSPECTOR_DOCK_W))
-                            .height_percent(1.0)
-                            .flex_shrink(0.0)
-                            .padding(LogicalEdges::all(sp.sm))
-                            .overflow_hidden(),
-                    );
-                    let _ = ctx.window.set_visual_style(
-                        self.dock_host,
-                        VisualStyle::default()
-                            .with_background(p.glass_panel)
-                            .with_border(px(1.0), p.divider),
-                    );
-                    let body =
-                        InspectorBodyDom::mount(&mut ctx, self.dock_host, Rc::clone(actions));
-                    self.body = Some(body);
-                }
-                InspectorPresentation::Modal => {
-                    let _ = ctx
-                        .window
-                        .set_layout_style(self.dock_host, ls().display_none());
-                    let q_dis = Rc::clone(actions);
-                    let mh = ModalShell::new(tr.text("widget.market_indices.inspector.title"))
-                        .preset(ModalPreset::Form)
-                        .width(px(INSPECTOR_MODAL_W))
-                        .show_footer(false)
-                        .dismissible(true)
-                        .animate_enter(false)
-                        .mount(
-                            &mut ctx,
-                            Some(Box::new(move |pid, _| {
-                                q_dis.borrow_mut().push(ViewAction::PopupDismissed(pid));
-                            })),
-                        );
-                    let body = InspectorBodyDom::mount(&mut ctx, mh.body(), Rc::clone(actions));
-                    self.modal_handle = Some(mh);
-                    self.body = Some(body);
-                }
-                InspectorPresentation::Closed => {}
-            }
-        } else if force_styles && desired == InspectorPresentation::Docked {
-            let p = theme.palette;
-            let _ = window.set_visual_style(
-                self.dock_host,
-                VisualStyle::default()
-                    .with_background(p.glass_panel)
-                    .with_border(px(1.0), p.divider),
-            );
-        }
-
-        if let Some(ref mut body) = self.body {
-            body.sync(
-                window,
-                theme,
-                tr,
-                locale,
-                engine,
-                config,
-                id,
-                offset,
-                force_styles,
-            );
-        }
-    }
-
-    pub fn sync_countdown_paint_only(
-        &mut self,
-        window: &mut Window,
-        tr: &Translate,
-        engine: &MarketIndicesEngine,
-    ) {
-        let Some(ref topic) = self.active_topic else {
-            return;
-        };
-        let Some(id) = engine.id_of(topic) else {
-            return;
-        };
-        if let Some(ref mut body) = self.body {
-            body.sync_countdown_paint_only(window, tr, engine.session(id));
-        }
-    }
-
-    pub fn set_crosshair_index_for_test(&mut self, idx: Option<usize>) {
-        if let Some(ref mut body) = self.body {
-            *body.hovered_target.borrow_mut() = idx.map(InspectorHoverTarget::Index);
-            body.hover_dirty.set(true);
-        }
-    }
-
-    pub fn take_dirty(&self, window: &Window) -> bool {
-        let Some(ref body) = self.body else {
-            return false;
-        };
-        let geom_changed = window
-            .node_geometry(body.plot_box)
-            .is_some_and(|g| (g.world_rect.size.width.0 - body.last_plot_w).abs() > 0.5);
-        body.hover_dirty.replace(false) || geom_changed
-    }
-
-    pub fn base_chart_build_count(&self) -> u64 {
-        self.body.as_ref().map_or(0, |b| b.chart_geom.build_count)
-    }
-
-    pub fn chart_point_count(&self) -> usize {
-        self.body.as_ref().map_or(0, |b| b.chart_geom.points.len())
-    }
-
-    pub fn modal_id(&self) -> Option<ui::interaction::PopupId> {
-        self.modal_handle.as_ref().map(|m| m.id())
-    }
-
-    pub fn close(&mut self, window: &mut Window) {
-        if self.presentation == InspectorPresentation::Closed {
-            return;
-        }
-        self.active_topic = None;
-        self.presentation = InspectorPresentation::Closed;
-        self.teardown_containers(window);
-    }
-
-    fn teardown_containers(&mut self, window: &mut Window) {
-        self.body = None;
-        if let Some(mh) = self.modal_handle.take() {
-            window.close_overlay_immediately(mh.id());
-        }
-        window.clear_children(self.dock_host);
-        let _ = window.set_layout_style(self.dock_host, ls().display_none());
-    }
+    last_asset_txt: SmolStr,
+    last_pinned: Option<bool>,
+    last_in_compare: Option<bool>,
+    last_session_txt: SmolStr,
+    last_session_tone: Option<BadgeTone>,
+    last_override_vis: Option<bool>,
+    last_override_badge_txt: SmolStr,
+    last_override_reason_txt: SmolStr,
+    last_unsub_vis: Option<bool>,
+    last_unsub_txt: SmolStr,
+    last_prev_session_vis: Option<bool>,
+    last_prev_session_txt: SmolStr,
+    last_delta_col: Option<Color>,
+    last_y_tick_pos: [Option<i32>; Y_TICK_POOL],
+    last_y_tick_txt: [SmolStr; Y_TICK_POOL],
+    last_x_tick_pos: [Option<i32>; X_TICK_POOL],
+    last_x_tick_txt: [SmolStr; X_TICK_POOL],
+    last_tick_theme: Option<ThemeConfig>,
 }
 
 impl InspectorBodyDom {
-    fn mount(ctx: &mut UiContext<'_>, parent: NodeId, actions: ActionQueue) -> Self {
+    pub fn mount(
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        lang: &LanguageState,
+        show_close_btn: bool,
+        actions: &ActionSink,
+        dispatcher: &Dispatcher,
+    ) -> Self {
         let p = ctx.theme.palette;
         let sp = ctx.theme.spacing;
-        let r = ctx.theme.radius.base;
+        let bound_topic: Rc<Cell<Option<TopicIdx>>> = Rc::new(Cell::new(None));
 
-        let root = mount_box_plain(
-            ctx,
-            parent,
-            col_w(sp.xs.0).flex_grow(1.0).min_height(px(0.0)),
+        let scroll_area = ScrollArea::new()
+            .axes(ScrollAxes::Vertical)
+            .layout(
+                LayoutStyle::default()
+                    .column()
+                    .fill()
+                    .min_size(px(0.0), px(0.0))
+                    .overflow_hidden(),
+            )
+            .mount(ctx, parent);
+
+        let content = ctx.mount_box(
+            scroll_area.viewport(),
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .padding(LogicalEdges::all(sp.sm))
+                .gap(px(0.0), sp.sm)
+                .min_width(px(0.0)),
+            VisualStyle::default(),
         );
 
-        let action_bar = mount_box_plain(ctx, root, row_w(sp.xs.0).align_center().flex_shrink(0.0));
-        let q_prev = Rc::clone(&actions);
-        let prev_btn = Button::icon(IconName::ArrowUp, "Previous")
-            .tone(ButtonTone::Ghost)
-            .style(ButtonStyle::Surface)
-            .size(ControlSize::Xs)
-            .mount_with(ctx, action_bar, move || {
-                q_prev.borrow_mut().push(ViewAction::StepInspector(-1));
-            });
-        let q_next = Rc::clone(&actions);
-        let next_btn = Button::icon(IconName::ArrowDown, "Next")
-            .tone(ButtonTone::Ghost)
-            .style(ButtonStyle::Surface)
-            .size(ControlSize::Xs)
-            .mount_with(ctx, action_bar, move || {
-                q_next.borrow_mut().push(ViewAction::StepInspector(1));
-            });
+        let hdr_top = ctx.mount_box(
+            content,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .align_center()
+                .justify_between()
+                .gap(sp.xs, px(0.0)),
+            VisualStyle::default(),
+        );
 
-        let spacer = mount_box_plain(ctx, action_bar, ls().flex_grow(1.0));
-        ctx.window.set_pointer_transparent(spacer, true);
+        let mut title_ts = ctx.theme.text_style(TextRole::SectionTitle, p.text_primary);
+        title_ts.wrap = TextWrap::Word;
+        let title_lbl = ctx.mount_text_styled(
+            hdr_top,
+            SmolStr::new_static(""),
+            title_ts,
+            LayoutStyle::default()
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .min_width(px(0.0)),
+        );
 
-        let topic_slot: Rc<RefCell<Option<MarketIndexTopic>>> = Rc::new(RefCell::new(None));
-        let t_pin = Rc::clone(&topic_slot);
-        let q_pin = Rc::clone(&actions);
-        let pin_btn = Button::icon(IconName::Pin, "Pin")
-            .tone(ButtonTone::Ghost)
-            .style(ButtonStyle::Surface)
+        let hdr_btns = ctx.mount_box(
+            hdr_top,
+            LayoutStyle::default()
+                .row()
+                .align_center()
+                .gap(sp.xxs, px(0.0))
+                .flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+
+        let bt_pin = Rc::clone(&bound_topic);
+        let a_pin = Rc::clone(actions);
+        let d_pin = dispatcher.clone();
+        let pin_btn = Button::icon(
+            IconName::Pin,
+            lang.text("widget.market_indices.context.pin"),
+        )
+        .size(ControlSize::Xs)
+        .style(ButtonStyle::TintOnly)
+        .mount_with(ctx, hdr_btns, move || {
+            if let Some(topic) = bt_pin.get() {
+                push_action(&a_pin, &d_pin, ViewAction::TogglePin(topic));
+            }
+        });
+
+        let bt_cmp = Rc::clone(&bound_topic);
+        let a_cmp = Rc::clone(actions);
+        let d_cmp = dispatcher.clone();
+        let compare_btn = Button::icon(
+            IconName::Layers,
+            lang.text("widget.market_indices.context.add_compare"),
+        )
+        .size(ControlSize::Xs)
+        .style(ButtonStyle::TintOnly)
+        .mount_with(ctx, hdr_btns, move || {
+            if let Some(topic) = bt_cmp.get() {
+                push_action(&a_cmp, &d_cmp, ViewAction::ToggleCompare(topic));
+            }
+        });
+
+        let bt_cp = Rc::clone(&bound_topic);
+        let a_cp = Rc::clone(actions);
+        let d_cp = dispatcher.clone();
+        let copy_btn = Button::icon(
+            IconName::Copy,
+            lang.text("widget.market_indices.context.copy_summary"),
+        )
+        .size(ControlSize::Xs)
+        .style(ButtonStyle::TintOnly)
+        .mount_with(ctx, hdr_btns, move || {
+            if let Some(topic) = bt_cp.get() {
+                push_action(&a_cp, &d_cp, ViewAction::CopySummary(topic));
+            }
+        });
+
+        let close_btn = show_close_btn.then(|| {
+            let a_cl = Rc::clone(actions);
+            let d_cl = dispatcher.clone();
+            Button::icon(
+                IconName::Close,
+                lang.text("widget.market_indices.inspector.close"),
+            )
             .size(ControlSize::Xs)
-            .mount_with(ctx, action_bar, move || {
-                if let Some(t) = t_pin.borrow().clone() {
-                    q_pin.borrow_mut().push(ViewAction::TogglePin(t));
-                }
-            });
+            .style(ButtonStyle::TintOnly)
+            .mount_with(ctx, hdr_btns, move || {
+                push_action(&a_cl, &d_cl, ViewAction::CloseInspector);
+            })
+        });
 
-        let t_cmp = Rc::clone(&topic_slot);
-        let q_cmp = Rc::clone(&actions);
-        let compare_btn = Button::new("Compare")
-            .tone(ButtonTone::Default)
-            .size(ControlSize::Xs)
-            .mount_with(ctx, action_bar, move || {
-                if let Some(t) = t_cmp.borrow().clone() {
-                    q_cmp.borrow_mut().push(ViewAction::ToggleCompare(t));
-                }
-            });
+        let meta_row = ctx.mount_box(
+            content,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .align_center()
+                .gap(sp.xs, sp.xs)
+                .wrap(),
+            VisualStyle::default(),
+        );
+        let code_lbl = ctx.mount_text_styled(
+            meta_row,
+            SmolStr::new_static(""),
+            single_line_style(
+                &ctx.theme,
+                TextRole::Code,
+                p.text_secondary,
+                TextAlign::Start,
+            ),
+            LayoutStyle::default().flex_shrink(0.0),
+        );
+        let asset_badge = Badge::new("").tone(BadgeTone::Neutral).mount(ctx, meta_row);
 
-        let t_cpy = Rc::clone(&topic_slot);
-        let q_cpy = Rc::clone(&actions);
-        let copy_btn = Button::icon(IconName::Copy, "Copy")
-            .tone(ButtonTone::Ghost)
-            .style(ButtonStyle::Surface)
-            .size(ControlSize::Xs)
-            .mount_with(ctx, action_bar, move || {
-                if let Some(t) = t_cpy.borrow().clone() {
-                    q_cpy.borrow_mut().push(ViewAction::CopySummary(t));
-                }
-            });
-
-        let q_cls = Rc::clone(&actions);
-        let close_btn = Button::icon(IconName::Close, "Close")
-            .tone(ButtonTone::Ghost)
-            .style(ButtonStyle::Surface)
-            .size(ControlSize::Xs)
-            .mount_with(ctx, action_bar, move || {
-                q_cls.borrow_mut().push(ViewAction::CloseInspector);
-            });
-
-        let title_row = mount_box_plain(ctx, root, row_w(sp.xs.0).align_center().flex_shrink(0.0));
-        let title_label =
-            mount_ellipsis(ctx, title_row, "", TextRole::SectionTitle, p.text_primary);
-        let code_badge = Badge::new("")
+        let session_row = ctx.mount_box(
+            content,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .align_center()
+                .justify_between()
+                .gap(sp.xs, sp.xs)
+                .wrap(),
+            VisualStyle::default(),
+        );
+        let session_badge = Badge::new("")
             .tone(BadgeTone::Neutral)
-            .mount(ctx, title_row);
-        let asset_badge = Badge::new("").tone(BadgeTone::Accent).mount(ctx, title_row);
-
-        let sess_row = mount_box_plain(ctx, root, row_w(sp.xs.0).align_center().flex_shrink(0.0));
-        let session_badge = Badge::new("").tone(BadgeTone::Neutral).mount(ctx, sess_row);
-        let countdown_label = mount_tabular_text(
-            ctx,
-            sess_row,
-            "",
-            TextRole::Meta,
-            p.text_secondary,
-            TextAlign::End,
-            ls().flex_grow(1.0).min_width(px(0.0)),
-        );
-        let calendar_note_label = mount_text_role(ctx, root, "", TextRole::Meta, p.text_muted);
-
-        let hero_row = mount_box_plain(ctx, root, row_w(sp.sm.0).align_center().flex_shrink(0.0));
-        let price_label = mount_tabular_text(
-            ctx,
-            hero_row,
-            "",
-            TextRole::DisplayKpi,
-            p.text_primary,
-            TextAlign::Start,
-            ls().flex_shrink(0.0),
-        );
-        let change_label = mount_tabular_text(
-            ctx,
-            hero_row,
-            "",
-            TextRole::Numeric,
-            p.text_secondary,
-            TextAlign::Start,
-            ls().flex_grow(1.0).min_width(px(0.0)),
-        );
-        let updated_label = mount_tabular_text(
-            ctx,
-            hero_row,
-            "",
-            TextRole::Meta,
-            p.text_muted,
-            TextAlign::End,
-            ls().flex_shrink(0.0),
+            .tabular(true)
+            .mount(ctx, session_row);
+        let countdown_lbl = ctx.mount_text_styled(
+            session_row,
+            SmolStr::new_static(""),
+            single_line_style(
+                &ctx.theme,
+                TextRole::NumericCompact,
+                p.text_secondary,
+                TextAlign::End,
+            ),
+            LayoutStyle::default().display_none(),
         );
 
-        let _ = Separator::horizontal().mount(ctx, root);
+        let override_slot = ctx.mount_box(
+            content,
+            LayoutStyle::default().display_none(),
+            VisualStyle::default(),
+        );
+        let override_badge = Badge::new("")
+            .tone(BadgeTone::Warning)
+            .mount(ctx, override_slot);
+        let mut reason_ts = ctx.theme.text_style(TextRole::Meta, p.text_muted);
+        reason_ts.wrap = TextWrap::Word;
+        let override_reason_lbl = ctx.mount_text_styled(
+            override_slot,
+            SmolStr::new_static(""),
+            reason_ts,
+            LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
+        );
 
-        let chart_title = mount_text_role(ctx, root, "", TextRole::SectionTitle, p.text_secondary);
+        let unsub_slot = ctx.mount_box(
+            content,
+            LayoutStyle::default().display_none(),
+            VisualStyle::default(),
+        );
+        let unsub_banner = AlertBanner::new(
+            lang.text("widget.market_indices.inspector.unsubscribed_notice"),
+            AlertTone::Warning,
+        )
+        .mount(ctx, unsub_slot);
 
-        let chart_area = mount_box_plain(
-            ctx,
-            root,
-            col_w(2.0)
-                .height(px(INTRA_CHART_H + X_AXIS_H))
+        let quote_card = SectionCard::new()
+            .padding(LogicalEdges::all(sp.sm))
+            .gap(sp.xs)
+            .mount(ctx, content);
+        let price_row = ctx.mount_box(
+            quote_card,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .align_center()
+                .justify_between()
+                .gap(sp.sm, px(0.0)),
+            VisualStyle::default(),
+        );
+        let price_lbl = ctx.mount_text_styled(
+            price_row,
+            SmolStr::new_static("--"),
+            single_line_style(
+                &ctx.theme,
+                TextRole::DisplayKpi,
+                p.text_primary,
+                TextAlign::Start,
+            ),
+            LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
+        );
+        let delta_col = ctx.mount_box(
+            price_row,
+            LayoutStyle::default()
+                .row()
+                .align_center()
+                .gap(sp.xs, px(0.0))
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
-        let chart_row = mount_box_plain(
-            ctx,
-            chart_area,
-            row_w(sp.xs.0).height(px(INTRA_CHART_H)).flex_shrink(0.0),
+        let pct_lbl = ctx.mount_text_styled(
+            delta_col,
+            SmolStr::new_static("--"),
+            single_line_style(&ctx.theme, TextRole::Numeric, p.text_muted, TextAlign::End),
+            LayoutStyle::default().flex_shrink(0.0),
         );
-        let y_axis_col = mount_box_plain(
-            ctx,
-            chart_row,
-            ls().relative()
-                .width(px(Y_AXIS_W))
-                .height_percent(1.0)
-                .flex_shrink(0.0),
-        );
-        let mut y_tick_nodes = Vec::with_capacity(Y_TICK_POOL);
-        for _ in 0..Y_TICK_POOL {
-            let lbl = mount_tabular_text(
-                ctx,
-                y_axis_col,
-                "",
-                TextRole::Meta,
+        let delta_lbl = ctx.mount_text_styled(
+            delta_col,
+            SmolStr::new_static("--"),
+            single_line_style(
+                &ctx.theme,
+                TextRole::NumericCompact,
                 p.text_muted,
                 TextAlign::End,
-                ls().display_none(),
-            );
-            y_tick_nodes.push(lbl);
-        }
+            ),
+            LayoutStyle::default().flex_shrink(0.0),
+        );
 
+        let updated_row = ctx.mount_box(
+            quote_card,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .align_center()
+                .justify_between()
+                .gap(sp.xs, px(0.0)),
+            VisualStyle::default(),
+        );
+        let updated_lbl = ctx.mount_text_styled(
+            updated_row,
+            SmolStr::new_static("--:--:--"),
+            single_line_style(
+                &ctx.theme,
+                TextRole::NumericCompact,
+                p.text_muted,
+                TextAlign::Start,
+            ),
+            LayoutStyle::default().flex_shrink(0.0),
+        );
+        let prev_session_slot = ctx.mount_box(
+            updated_row,
+            LayoutStyle::default().display_none(),
+            VisualStyle::default(),
+        );
+        let prev_session_badge =
+            Badge::new(lang.text("widget.market_indices.previous_session_badge"))
+                .tone(BadgeTone::Neutral)
+                .mount(ctx, prev_session_slot);
+
+        let chart_card = SectionCard::new()
+            .padding(LogicalEdges::all(sp.sm))
+            .gap(sp.xs)
+            .mount(ctx, content);
+        let chart_hdr = ctx.mount_box(
+            chart_card,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .align_center()
+                .justify_between()
+                .gap(sp.xs, px(0.0)),
+            VisualStyle::default(),
+        );
+        let chart_title_lbl = ctx.mount_text_styled(
+            chart_hdr,
+            lang.text("widget.market_indices.inspector.intraday_chart"),
+            single_line_style(
+                &ctx.theme,
+                TextRole::ControlLabel,
+                p.text_secondary,
+                TextAlign::Start,
+            ),
+            LayoutStyle::default().flex_shrink(0.0),
+        );
+        let hover_readout_lbl = ctx.mount_text_styled(
+            chart_hdr,
+            SmolStr::new_static(""),
+            single_line_style(
+                &ctx.theme,
+                TextRole::NumericCompact,
+                p.text_secondary,
+                TextAlign::End,
+            ),
+            LayoutStyle::default()
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .min_width(px(0.0)),
+        );
+
+        let plot_row = ctx.mount_box(
+            chart_card,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .height(px(CHART_HEIGHT_PX))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
         let plot_box = ctx.mount_box(
-            chart_row,
-            ls().relative()
+            plot_row,
+            LayoutStyle::default()
                 .flex_grow(1.0)
                 .height_percent(1.0)
-                .min_width(px(60.0))
+                .min_width(px(0.0))
+                .relative()
                 .overflow_hidden(),
-            VisualStyle::default()
-                .with_radius(r)
-                .with_border(px(1.0), p.divider),
+            VisualStyle::default(),
         );
-        let base_chart_node = ctx.mount_chart(
-            plot_box,
-            ChartContent::default(),
-            ls().absolute()
-                .inset_xy(px(0.0), px(0.0))
-                .width_percent(1.0)
-                .height_percent(1.0),
-        );
+        ctx.set_cursor(plot_box, Cursor::Crosshair);
+
+        let base_chart_node =
+            ctx.mount_chart(plot_box, ChartContent::new(), LayoutStyle::default().fill());
+        ctx.set_local_layer(base_chart_node, LocalLayer::Base);
         ctx.window.set_pointer_transparent(base_chart_node, true);
 
         let overlay_chart_node = ctx.mount_chart(
             plot_box,
-            ChartContent::default(),
-            ls().absolute()
-                .inset_xy(px(0.0), px(0.0))
-                .width_percent(1.0)
-                .height_percent(1.0),
+            ChartContent::new(),
+            LayoutStyle::default().absolute().inset_all(px(0.0)),
         );
+        ctx.set_local_layer(overlay_chart_node, LocalLayer::Overlay);
         ctx.window.set_pointer_transparent(overlay_chart_node, true);
 
-        let tooltip_card = ctx.mount_surface(
+        let no_intraday_lbl = ctx.mount_text_styled(
             plot_box,
-            SurfaceRole::GlassPanel,
-            col_g(3.0)
+            lang.text("widget.market_indices.inspector.no_intraday"),
+            single_line_style(&ctx.theme, TextRole::Meta, p.text_muted, TextAlign::Center),
+            LayoutStyle::default()
                 .absolute()
-                .inset_xy(px(0.0), px(0.0))
-                .width(px(186.0))
-                .padding(LogicalEdges::all(sp.sm)),
+                .inset_all(px(0.0))
+                .align_center()
+                .justify_center(),
         );
-        ctx.set_local_layer(tooltip_card, LocalLayer::Hud);
-        ctx.window.set_pointer_transparent(tooltip_card, true);
-        ctx.set_a11y_hidden(tooltip_card, true);
-        ctx.window
-            .set_motion_scalar(tooltip_card, PropertyKind::Opacity, 0.0);
+        ctx.window.set_pointer_transparent(no_intraday_lbl, true);
 
-        let tooltip_title = mount_tabular_text(
-            ctx,
-            tooltip_card,
-            "",
-            TextRole::Meta,
-            p.text_muted,
-            TextAlign::Start,
-            ls().width_percent(1.0).height(px(16.0)),
-        );
-        let tooltip_value = mount_tabular_text(
-            ctx,
-            tooltip_card,
-            "",
-            TextRole::Numeric,
-            p.text_primary,
-            TextAlign::End,
-            ls().width_percent(1.0).height(px(16.0)),
-        );
-
-        let no_intraday_label = mount_text_role(ctx, plot_box, "", TextRole::Meta, p.text_muted);
-        let _ = ctx
-            .window
-            .set_layout_style(no_intraday_label, ls().display_none());
-
-        let x_axis_row = mount_box_plain(
-            ctx,
-            chart_area,
-            row_w(0.0)
-                .height(px(X_AXIS_H))
-                .padding(LogicalEdges::new(
-                    px(0.0),
-                    px(0.0),
-                    px(0.0),
-                    px(Y_AXIS_W + sp.xs.0),
-                ))
+        let y_axis_div = ctx.mount_box(
+            plot_row,
+            LayoutStyle::default()
+                .width(px(1.0))
+                .height_percent(1.0)
                 .flex_shrink(0.0),
+            VisualStyle::default().with_background(p.divider),
         );
-        let x_stage = mount_box_plain(
-            ctx,
-            x_axis_row,
-            ls().relative().flex_grow(1.0).height_percent(1.0),
+        let y_axis_col = ctx.mount_box(
+            plot_row,
+            LayoutStyle::default()
+                .column()
+                .width(px(Y_AXIS_W_PX))
+                .height_percent(1.0)
+                .flex_shrink(0.0)
+                .relative()
+                .overflow_hidden(),
+            VisualStyle::default(),
         );
-        let mut x_tick_nodes = Vec::with_capacity(X_TICK_POOL);
-        for _ in 0..X_TICK_POOL {
-            let lbl = mount_tabular_text(
-                ctx,
-                x_stage,
-                "",
-                TextRole::Meta,
-                p.text_muted,
-                TextAlign::Start,
-                ls().display_none(),
+        let y_ticks = std::array::from_fn(|_| {
+            let n = ctx.mount_text_styled(
+                y_axis_col,
+                SmolStr::new_static(""),
+                single_line_style(
+                    &ctx.theme,
+                    TextRole::NumericCompact,
+                    p.text_muted,
+                    TextAlign::Start,
+                ),
+                LayoutStyle::default().display_none(),
             );
-            x_tick_nodes.push(lbl);
-        }
+            ctx.window.set_pointer_transparent(n, true);
+            n
+        });
 
-        let hovered_target: Rc<RefCell<Option<InspectorHoverTarget>>> = Rc::new(RefCell::new(None));
-        let hover_dirty = Rc::new(Cell::new(false));
-        let hover_rc = Rc::clone(&hovered_target);
-        let dirty_rc = Rc::clone(&hover_dirty);
+        let x_axis_div = ctx.mount_box(
+            chart_card,
+            LayoutStyle::default()
+                .width_percent(1.0)
+                .height(px(1.0))
+                .flex_shrink(0.0),
+            VisualStyle::default().with_background(p.divider),
+        );
+        let x_axis_box = ctx.mount_box(
+            chart_card,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .height(px(X_AXIS_H_PX))
+                .relative()
+                .flex_shrink(0.0)
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        let x_ticks = std::array::from_fn(|_| {
+            let n = ctx.mount_text_styled(
+                x_axis_box,
+                SmolStr::new_static(""),
+                single_line_style(
+                    &ctx.theme,
+                    TextRole::NumericCompact,
+                    p.text_muted,
+                    TextAlign::Start,
+                ),
+                LayoutStyle::default().display_none(),
+            );
+            ctx.window.set_pointer_transparent(n, true);
+            n
+        });
+
+        let a_hov = Rc::clone(actions);
+        let d_hov = dispatcher.clone();
         ctx.window
-            .on_event(plot_box, EventPhase::Target, move |ev, win| {
+            .on_event(plot_box, EventPhase::Target, move |ev, _| {
                 match ev.event {
                     RoutedEvent::PointerMove { position, .. }
                     | RoutedEvent::PointerEnter { position } => {
-                        if let Some(geom) = win.node_geometry(plot_box) {
-                            let wr = geom.world_rect;
-                            let lx = position.x.0 - wr.origin.x.0;
-                            let ly = position.y.0 - wr.origin.y.0;
-                            if ly >= 0.0 && ly <= wr.size.height.0 && wr.size.width.0 > 8.0 {
-                                let frac = (lx / wr.size.width.0).clamp(0.0, 1.0);
-                                let next = Some(InspectorHoverTarget::Frac(frac));
-                                let mut cur = hover_rc.borrow_mut();
-                                if *cur != next {
-                                    *cur = next;
-                                    dirty_rc.set(true);
-                                }
-                            }
-                        }
-                        Propagation::Continue
+                        push_action(&a_hov, &d_hov, ViewAction::InspectorHover(position));
                     }
                     RoutedEvent::PointerLeave => {
-                        let mut cur = hover_rc.borrow_mut();
-                        if cur.is_some() {
-                            *cur = None;
-                            dirty_rc.set(true);
-                        }
-                        Propagation::Continue
+                        push_action(&a_hov, &d_hov, ViewAction::InspectorHoverLeave);
                     }
-                    RoutedEvent::PointerUp {
-                        button: PointerButton::Primary,
-                        ..
-                    } => Propagation::Continue,
-                    _ => Propagation::Continue,
+                    _ => {}
                 }
+                Propagation::Continue
             });
 
-        let metrics_grid = mount_box_plain(ctx, root, col_w(sp.xs.0).flex_shrink(0.0));
-        let mut cells = Vec::with_capacity(10);
-        for _ in 0..5 {
-            let pair_row = mount_box_plain(ctx, metrics_grid, row_w(sp.xs.0));
-            for _ in 0..2 {
-                let cell_box = ctx.mount_box(
-                    pair_row,
-                    col_g(2.0)
+        let last_sz = Rc::new(Cell::new((0.0_f32, 0.0_f32)));
+        let a_sz = Rc::clone(actions);
+        let d_sz = dispatcher.clone();
+        ctx.window.on_layout_change(plot_box, move |geom, _| {
+            let w = geom.world_rect.size.width.0;
+            let h = geom.world_rect.size.height.0;
+            if w.is_finite() && h.is_finite() && w > 4.0 && h > 4.0 {
+                let (pw, ph) = last_sz.get();
+                if (w - pw).abs() > 0.5 || (h - ph).abs() > 0.5 {
+                    last_sz.set((w, h));
+                    push_action(&a_sz, &d_sz, ViewAction::InspectorPlotResized);
+                }
+            }
+        });
+
+        let metrics_card = SectionCard::new()
+            .padding(LogicalEdges::all(sp.sm))
+            .gap(sp.xs)
+            .mount(ctx, content);
+
+        let metric_keys = metric_label_keys();
+        let mut metrics_vec = Vec::with_capacity(10);
+        for row_idx in 0..5 {
+            let row = ctx.mount_box(
+                metrics_card,
+                LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .gap(sp.sm, px(0.0)),
+                VisualStyle::default(),
+            );
+            for col_idx in 0..2 {
+                let idx = row_idx * 2 + col_idx;
+                let cell = ctx.mount_box(
+                    row,
+                    LayoutStyle::default()
+                        .column()
                         .flex_grow(1.0)
-                        .flex_shrink(1.0)
+                        .flex_basis(px(0.0))
                         .min_width(px(0.0))
-                        .padding(LogicalEdges::xy(sp.xs, px(4.0))),
-                    bg_vis(p.section_card, theme_radius(ctx)).with_border(px(1.0), p.divider),
+                        .gap(px(0.0), px(2.0)),
+                    VisualStyle::default(),
                 );
-                let label = mount_text_role(ctx, cell_box, "", TextRole::Meta, p.text_muted);
-                let value = mount_tabular_text(
-                    ctx,
-                    cell_box,
-                    "--",
-                    TextRole::Numeric,
-                    p.text_primary,
-                    TextAlign::Start,
-                    ls().width_percent(1.0),
+                let lbl = ctx.mount_text_styled(
+                    cell,
+                    lang.text(metric_keys[idx]),
+                    single_line_style(&ctx.theme, TextRole::Meta, p.text_muted, TextAlign::Start),
+                    LayoutStyle::default().width_percent(1.0),
                 );
-                cells.push(MetricCell {
-                    label,
-                    value,
-                    last_label: SmolStr::new_static(""),
-                    last_value: SmolStr::new_static("--"),
-                });
+                let val = ctx.mount_text_styled(
+                    cell,
+                    SmolStr::new_static("--"),
+                    single_line_style(
+                        &ctx.theme,
+                        TextRole::NumericCompact,
+                        p.text_primary,
+                        TextAlign::Start,
+                    ),
+                    LayoutStyle::default().width_percent(1.0),
+                );
+                metrics_vec.push(MetricCellDom { lbl, val });
             }
         }
+        let metrics: [MetricCellDom; 10] = metrics_vec
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("10 metric cells"));
 
         Self {
-            title_label,
-            code_badge,
+            scroll_area,
+            title_lbl,
+            code_lbl,
             asset_badge,
-            prev_btn,
-            next_btn,
             pin_btn,
             compare_btn,
             copy_btn,
             close_btn,
             session_badge,
-            countdown_label,
-            calendar_note_label,
-            price_label,
-            change_label,
-            updated_label,
-            chart_title,
-            y_tick_nodes,
-            y_tick_labels: vec![SmolStr::new_static(""); Y_TICK_POOL],
-            y_tick_pos: vec![f32::NAN; Y_TICK_POOL],
-            x_tick_nodes,
-            x_tick_labels: vec![SmolStr::new_static(""); X_TICK_POOL],
-            x_tick_pos: vec![f32::NAN; X_TICK_POOL],
+            countdown_lbl,
+            override_slot,
+            override_badge,
+            override_reason_lbl,
+            unsub_slot,
+            unsub_banner,
+            price_lbl,
+            delta_lbl,
+            pct_lbl,
+            updated_lbl,
+            prev_session_slot,
+            prev_session_badge,
+            chart_title_lbl,
+            hover_readout_lbl,
             plot_box,
             base_chart_node,
             overlay_chart_node,
-            tooltip_card,
-            tooltip_title,
-            tooltip_value,
-            tooltip_visible: false,
-            last_tooltip_title: SmolStr::new_static(""),
-            last_tooltip_value: SmolStr::new_static(""),
-            last_tooltip_color: p.text_primary,
-            last_tooltip_pos: (f32::NAN, f32::NAN),
-            no_intraday_label,
-            no_intraday_visible: false,
-            cells,
-            chart_geom: InspectorChartGeom::new(),
-            hovered_target,
-            hover_dirty,
-            last_plot_w: 0.0,
-            topic_slot,
-            last_rendered_idx: None,
+            no_intraday_lbl,
+            y_axis_div,
+            y_ticks,
+            x_axis_div,
+            x_ticks,
+            metrics,
+            bound_topic,
+            plot_data: InspectorPlotData::default(),
+            has_plot_data: false,
+            base_chart_content: ChartContent::new(),
+            hover_chart_content: ChartContent::new(),
+            base_chart_version: 0,
+            hover_chart_version: 0,
+            last_chart_sig: None,
+            base_build_count: 0,
+            last_hover_x: None,
+            last_readout_txt: SmolStr::new_static(""),
+            last_countdown_txt: SmolStr::new_static(""),
+            last_countdown_visible: false,
+            no_intraday_visible: true,
+            positive_for_hover: true,
             last_topic: None,
-            last_version: 0,
-            last_scheme: None,
-            last_pinned: None,
-            last_compared: None,
+            last_locale: None,
+            last_theme: None,
             last_title: SmolStr::new_static(""),
             last_code: SmolStr::new_static(""),
-            last_asset: SmolStr::new_static(""),
-            last_sess: SmolStr::new_static(""),
-            last_sess_tone: None,
-            last_countdown: SmolStr::new_static(""),
-            last_cal_note: SmolStr::new_static(""),
-            last_price: SmolStr::new_static(""),
-            last_change: SmolStr::new_static(""),
-            last_updated: SmolStr::new_static(""),
-            last_chart_title: SmolStr::new_static(""),
-            last_no_intraday: SmolStr::new_static(""),
-            last_compare_lbl: SmolStr::new_static(""),
+            last_asset_txt: SmolStr::new_static(""),
+            last_pinned: None,
+            last_in_compare: None,
+            last_session_txt: SmolStr::new_static(""),
+            last_session_tone: None,
+            last_override_vis: None,
+            last_override_badge_txt: SmolStr::new_static(""),
+            last_override_reason_txt: SmolStr::new_static(""),
+            last_unsub_vis: None,
+            last_unsub_txt: SmolStr::new_static(""),
+            last_prev_session_vis: None,
+            last_prev_session_txt: SmolStr::new_static(""),
+            last_delta_col: None,
+            last_y_tick_pos: [None; Y_TICK_POOL],
+            last_y_tick_txt: std::array::from_fn(|_| SmolStr::new_static("")),
+            last_x_tick_pos: [None; X_TICK_POOL],
+            last_x_tick_txt: std::array::from_fn(|_| SmolStr::new_static("")),
+            last_tick_theme: None,
         }
     }
 
-    fn sync(
+    pub const fn plot_box_node(&self) -> NodeId {
+        self.plot_box
+    }
+
+    pub const fn base_chart_node(&self) -> NodeId {
+        self.base_chart_node
+    }
+
+    pub const fn overlay_chart_node(&self) -> NodeId {
+        self.overlay_chart_node
+    }
+
+    pub const fn base_build_count(&self) -> u64 {
+        self.base_build_count
+    }
+
+    pub fn sync_topic(
         &mut self,
         window: &mut Window,
         theme: &Theme,
-        tr: &Translate,
-        locale: Locale,
+        lang: &LanguageState,
         engine: &MarketIndicesEngine,
-        config: &MarketIndicesConfig,
-        id: UniverseId,
+        topic: TopicIdx,
         offset: UtcOffset,
-        force_styles: bool,
+        now_sec: i64,
     ) {
-        let topic = engine.topic(id);
-        let ver = engine.item_version(id);
-        let scheme = theme.config.market_scheme;
-        let topic_changed = self.last_topic.as_ref() != Some(topic);
-        let version_changed = self.last_version != ver;
-        let scheme_changed = self.last_scheme != Some(scheme);
-
-        if topic_changed {
-            self.last_topic = Some(topic.clone());
-            *self.topic_slot.borrow_mut() = Some(topic.clone());
-            self.chart_geom.invalidate();
-            self.last_rendered_idx = None;
-            *self.hovered_target.borrow_mut() = None;
-            self.clear_crosshair(window);
-        }
-
-        let p = theme.palette;
-        let ac = engine.asset_class(id);
-        let dec = engine.price_decimals(id);
-        let quote = engine.quote(id);
-        let sess = engine.session(id);
-        let is_overflow = engine.quota_status(id) == QuotaStatus::QuotaOverflow;
-        let is_pinned = engine.is_pinned(id);
-        let is_compared = config.compare_topics.contains(topic);
-        let dir = quote.map_or(MarketIndexDirection::Flat, |q| q.direction(ac));
-
-        if force_styles || self.last_pinned != Some(is_pinned) {
-            self.last_pinned = Some(is_pinned);
-            let _ = self.pin_btn.set_active(window, is_pinned, theme);
-        }
-        let cmp_lbl = if is_compared {
-            tr.text("widget.market_indices.context.remove_compare")
-        } else if config.compare_topics.len() >= MAX_COMPARE_SERIES {
-            let max_s = MAX_COMPARE_SERIES;
-            SmolStr::from(format!(
-                "{} ({max_s}/{max_s})",
-                tr.text("widget.market_indices.compare")
-            ))
-        } else {
-            tr.text("widget.market_indices.context.add_compare")
+        let Some(rec) = engine.topic(topic) else {
+            return;
         };
-        if force_styles
-            || self.last_compared != Some(is_compared)
-            || self.last_compare_lbl != cmp_lbl
-        {
-            self.last_compared = Some(is_compared);
-            self.last_compare_lbl = cmp_lbl.clone();
-            let _ = self.compare_btn.set_label(window, cmp_lbl);
-            let _ = self.compare_btn.set_active(window, is_compared, theme);
-        }
-        if force_styles {
-            window.set_tooltip(
-                self.prev_btn.root(),
-                Some(tr.text("widget.market_indices.inspector.prev_index")),
-            );
-            window.set_tooltip(
-                self.next_btn.root(),
-                Some(tr.text("widget.market_indices.inspector.next_index")),
-            );
-            window.set_tooltip(
-                self.copy_btn.root(),
-                Some(tr.text("widget.market_indices.context.copy_summary")),
-            );
-            window.set_tooltip(
-                self.close_btn.root(),
-                Some(tr.text("widget.market_indices.inspector.close")),
-            );
-        }
+        let p = theme.palette;
+        let locale = lang.current();
+        let is_zh = locale == Locale::ZhCn;
+        let locale_changed = self.last_locale != Some(locale);
+        let theme_changed = self.last_theme != Some(theme.config);
+        self.last_topic = Some(topic);
+        self.last_locale = Some(locale);
+        self.last_theme = Some(theme.config);
+        self.bound_topic.set(Some(topic));
 
-        let title_txt = SmolStr::new(engine.name(id).get(locale));
-        set_text_if_changed(window, self.title_label, &mut self.last_title, title_txt);
-        let code_txt = SmolStr::new(topic.code());
-        if force_styles || self.last_code != code_txt {
-            self.last_code = code_txt.clone();
-            self.code_badge
-                .set_content(window, code_txt, BadgeTone::Neutral, theme);
+        let name = SmolStr::new(rec.localized_name(is_zh));
+        if self.last_title != name {
+            self.last_title = name.clone();
+            let _ = window.set_text(self.title_lbl, name);
         }
-        let asset_txt = tr.text(asset_class_key(ac));
-        if force_styles || self.last_asset != asset_txt {
-            self.last_asset = asset_txt.clone();
+        if self.last_code != rec.code {
+            self.last_code = rec.code.clone();
+            let _ = window.set_text(self.code_lbl, rec.code.clone());
+        }
+        let asset_txt = format_asset_class(lang, rec.asset_class);
+        if theme_changed || self.last_asset_txt != asset_txt {
+            self.last_asset_txt = asset_txt.clone();
             self.asset_badge
-                .set_content(window, asset_txt, BadgeTone::Accent, theme);
+                .set_content(window, asset_txt, BadgeTone::Neutral, theme);
         }
 
-        let sess_txt = format_session_badge(sess, tr);
-        let sess_tone = session_badge_tone(sess);
-        if force_styles || self.last_sess != sess_txt || self.last_sess_tone != Some(sess_tone) {
-            self.last_sess = sess_txt.clone();
-            self.last_sess_tone = Some(sess_tone);
+        if theme_changed || locale_changed || self.last_pinned != Some(rec.pinned) {
+            self.last_pinned = Some(rec.pinned);
+            self.pin_btn.set_icon(
+                window,
+                if rec.pinned {
+                    IconName::PinSlash
+                } else {
+                    IconName::Pin
+                },
+                theme,
+            );
+            self.pin_btn.set_active(window, rec.pinned, theme);
+            let pin_tip = lang.text(if rec.pinned {
+                "widget.market_indices.context.unpin"
+            } else {
+                "widget.market_indices.context.pin"
+            });
+            window.set_tooltip(self.pin_btn.root(), Some(pin_tip.clone()));
+            window.set_a11y_label(self.pin_btn.root(), pin_tip);
+        }
+
+        if theme_changed || locale_changed || self.last_in_compare != Some(rec.in_compare) {
+            self.last_in_compare = Some(rec.in_compare);
+            self.compare_btn.set_active(window, rec.in_compare, theme);
+            let cmp_tip = lang.text(if rec.in_compare {
+                "widget.market_indices.context.remove_compare"
+            } else {
+                "widget.market_indices.context.add_compare"
+            });
+            window.set_tooltip(self.compare_btn.root(), Some(cmp_tip.clone()));
+            window.set_a11y_label(self.compare_btn.root(), cmp_tip);
+        }
+
+        if locale_changed {
+            let copy_tip = lang.text("widget.market_indices.context.copy_summary");
+            window.set_tooltip(self.copy_btn.root(), Some(copy_tip.clone()));
+            window.set_a11y_label(self.copy_btn.root(), copy_tip);
+        }
+
+        let sess_txt = format_session_state(lang, rec.session.status);
+        let sess_tone = session_badge_tone(rec.session.status);
+        if theme_changed
+            || self.last_session_txt != sess_txt
+            || self.last_session_tone != Some(sess_tone)
+        {
+            self.last_session_txt = sess_txt.clone();
+            self.last_session_tone = Some(sess_tone);
             self.session_badge
                 .set_content(window, sess_txt, sess_tone, theme);
         }
 
-        self.sync_countdown_paint_only(window, tr, sess);
+        self.sync_countdown_only(window, lang, engine, topic, now_sec);
 
-        let cal_note = if !sess.has_calendar {
-            tr.text("widget.market_indices.calendar_offline")
-        } else if let Some(ov) = sess.override_kind {
-            tr.text(session_override_key(ov))
-        } else {
-            SmolStr::new_static("")
-        };
-        set_text_if_changed(
-            window,
-            self.calendar_note_label,
-            &mut self.last_cal_note,
-            cal_note,
-        );
-
-        if force_styles || topic_changed || version_changed || scheme_changed {
-            self.last_version = ver;
-            self.last_scheme = Some(scheme);
-
-            let (price_txt, change_txt, upd_txt) = if is_overflow {
-                (
-                    tr.text("widget.market_indices.quota_overflow_badge"),
-                    SmolStr::new_static("--"),
-                    SmolStr::new_static("--"),
-                )
-            } else if let Some(q) = quote {
-                let p_str = format_price(q.last_price, ac, dec);
-                let d_str = format_signed_change(q, ac, dec);
-                let pct_str = format_percent(q.change_percent());
-                (
-                    p_str,
-                    format_smolstr!("{d_str} ({pct_str})"),
-                    format_clock_hhmmss(q.timestamp, offset),
-                )
-            } else {
-                (
-                    tr.text("widget.market_indices.loading_quote"),
-                    SmolStr::new_static("--"),
-                    SmolStr::new_static("--"),
-                )
-            };
-
-            set_text_if_changed(window, self.price_label, &mut self.last_price, price_txt);
-            set_text_if_changed(window, self.change_label, &mut self.last_change, change_txt);
-            set_text_if_changed(window, self.updated_label, &mut self.last_updated, upd_txt);
-            window.set_text_color(self.change_label, direction_text_color(dir, theme));
-
-            let cell_specs: [(&str, SmolStr); 10] = if let Some(q) = quote {
-                [
-                    (
-                        "widget.market_indices.inspector.cell_last",
-                        format_price(q.last_price, ac, dec),
-                    ),
-                    (
-                        "widget.market_indices.inspector.cell_change",
-                        format_signed_change(q, ac, dec),
-                    ),
-                    (
-                        "widget.market_indices.inspector.cell_change_pct",
-                        format_percent(q.change_percent()),
-                    ),
-                    (
-                        "widget.market_indices.inspector.cell_open",
-                        format_price(q.open_price, ac, dec),
-                    ),
-                    (
-                        "widget.market_indices.inspector.cell_prev_close",
-                        format_price(q.prev_close_price, ac, dec),
-                    ),
-                    (
-                        "widget.market_indices.inspector.cell_open_gap",
-                        format_open_gap(q, ac, dec),
-                    ),
-                    (
-                        "widget.market_indices.inspector.cell_high",
-                        format_price(q.high_price, ac, dec),
-                    ),
-                    (
-                        "widget.market_indices.inspector.cell_low",
-                        format_price(q.low_price, ac, dec),
-                    ),
-                    (
-                        "widget.market_indices.inspector.cell_amplitude",
-                        format_amplitude(q, ac),
-                    ),
-                    (
-                        "widget.market_indices.inspector.cell_range_pos",
-                        format_range_position(q),
-                    ),
-                ]
-            } else {
-                [
-                    (
-                        "widget.market_indices.inspector.cell_last",
-                        SmolStr::new_static("--"),
-                    ),
-                    (
-                        "widget.market_indices.inspector.cell_change",
-                        SmolStr::new_static("--"),
-                    ),
-                    (
-                        "widget.market_indices.inspector.cell_change_pct",
-                        SmolStr::new_static("--"),
-                    ),
-                    (
-                        "widget.market_indices.inspector.cell_open",
-                        SmolStr::new_static("--"),
-                    ),
-                    (
-                        "widget.market_indices.inspector.cell_prev_close",
-                        SmolStr::new_static("--"),
-                    ),
-                    (
-                        "widget.market_indices.inspector.cell_open_gap",
-                        SmolStr::new_static("--"),
-                    ),
-                    (
-                        "widget.market_indices.inspector.cell_high",
-                        SmolStr::new_static("--"),
-                    ),
-                    (
-                        "widget.market_indices.inspector.cell_low",
-                        SmolStr::new_static("--"),
-                    ),
-                    (
-                        "widget.market_indices.inspector.cell_amplitude",
-                        SmolStr::new_static("--"),
-                    ),
-                    (
-                        "widget.market_indices.inspector.cell_range_pos",
-                        SmolStr::new_static("--"),
-                    ),
-                ]
-            };
-
-            for (cell, (key, val)) in self.cells.iter_mut().zip(cell_specs) {
-                let lbl = tr.text(key);
-                set_text_if_changed(window, cell.label, &mut cell.last_label, lbl);
-                set_text_if_changed(window, cell.value, &mut cell.last_value, val);
-                if force_styles {
-                    window.set_text_color(cell.label, p.text_muted);
-                    window.set_text_color(cell.value, p.text_primary);
-                }
-            }
-        }
-
-        let ct = tr.text("widget.market_indices.inspector.intraday_chart");
-        set_text_if_changed(window, self.chart_title, &mut self.last_chart_title, ct);
-
-        let plot_geom = window.node_geometry(self.plot_box).map(|g| g.world_rect);
-        let plot_w = plot_geom.map_or(260.0, |r| r.size.width.0).max(60.0);
-        let plot_h = plot_geom
-            .map_or(INTRA_CHART_H, |r| r.size.height.0)
-            .max(60.0);
-        if let Some(wr) = plot_geom {
-            self.last_plot_w = wr.size.width.0;
-        }
-
-        let intraday = engine.intraday(id);
-        let rebuilt = self
-            .chart_geom
-            .rebuild_if_needed(intraday, quote, ac, dec, offset, plot_w, plot_h, theme);
-        if rebuilt {
-            bump_inspector_base_rebuild();
-            if let Some(content) = self.chart_geom.take_base_content() {
-                window.set_chart(self.base_chart_node, content);
-            }
-            self.sync_axes(window, theme);
-            self.last_rendered_idx = None;
-        }
-
-        let show_no_intra = intraday.is_empty();
-        if self.no_intraday_visible != show_no_intra {
-            self.no_intraday_visible = show_no_intra;
+        let show_ov = rec.session.override_kind.is_some();
+        if self.last_override_vis != Some(show_ov) {
+            self.last_override_vis = Some(show_ov);
             let _ = window.set_layout_style(
-                self.no_intraday_label,
-                if show_no_intra {
-                    ls().absolute().inset_xy(px(12.0), px(INTRA_CHART_H * 0.44))
+                self.override_slot,
+                if show_ov {
+                    LayoutStyle::default()
+                        .row()
+                        .width_percent(1.0)
+                        .align_center()
+                        .gap(theme.spacing.xs, px(0.0))
                 } else {
-                    ls().display_none()
+                    LayoutStyle::default().display_none()
                 },
             );
         }
-        let no_intra = if show_no_intra {
-            tr.text("widget.market_indices.inspector.no_intraday")
-        } else {
-            SmolStr::new_static("")
-        };
-        set_text_if_changed(
-            window,
-            self.no_intraday_label,
-            &mut self.last_no_intraday,
-            no_intra,
-        );
-
-        if force_styles {
-            let _ = window.set_visual_style(
-                self.plot_box,
-                VisualStyle::default()
-                    .with_radius(theme.radius.base)
-                    .with_border(px(1.0), p.divider),
-            );
-            let _ = window.set_visual_style(
-                self.tooltip_card,
-                theme.surface_visual(SurfaceRole::GlassPanel),
-            );
-            window.set_text_color(self.tooltip_title, p.text_muted);
-            self.last_rendered_idx = None;
-            window.set_text_color(self.title_label, p.text_primary);
-            window.set_text_color(self.price_label, p.text_primary);
-            window.set_text_color(self.updated_label, p.text_muted);
-            window.set_text_color(self.countdown_label, p.text_secondary);
-            window.set_text_color(self.calendar_note_label, p.text_muted);
-            window.set_text_color(self.chart_title, p.text_secondary);
-            window.set_text_color(self.no_intraday_label, p.text_muted);
+        if let Some(ov_kind) = rec.session.override_kind {
+            let ov_txt = format_override_kind(lang, ov_kind);
+            if theme_changed || self.last_override_badge_txt != ov_txt {
+                self.last_override_badge_txt = ov_txt.clone();
+                self.override_badge
+                    .set_content(window, ov_txt, BadgeTone::Warning, theme);
+            }
+            let reason_txt = rec
+                .session
+                .override_reason
+                .as_ref()
+                .map(|r| r.pick(is_zh))
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    lang.translate()
+                        .format("widget.market_indices.calendar_reason", &[("reason", &s)])
+                })
+                .unwrap_or_default();
+            if self.last_override_reason_txt != reason_txt {
+                self.last_override_reason_txt = reason_txt.clone();
+                let _ = window.set_text(self.override_reason_lbl, reason_txt);
+            }
+        } else if !self.last_override_reason_txt.is_empty() {
+            self.last_override_reason_txt = SmolStr::new_static("");
+            let _ = window.set_text(self.override_reason_lbl, "");
         }
 
-        self.sync_crosshair(window, theme, dir, ac, dec, offset);
+        let show_unsub = rec.quota == QuotaStatus::Overflow;
+        if self.last_unsub_vis != Some(show_unsub) {
+            self.last_unsub_vis = Some(show_unsub);
+            let _ = window.set_layout_style(
+                self.unsub_slot,
+                if show_unsub {
+                    LayoutStyle::default().column().width_percent(1.0)
+                } else {
+                    LayoutStyle::default().display_none()
+                },
+            );
+        }
+        if show_unsub {
+            let unsub_txt = lang.text("widget.market_indices.inspector.unsubscribed_notice");
+            if theme_changed || self.last_unsub_txt != unsub_txt {
+                self.last_unsub_txt = unsub_txt.clone();
+                self.unsub_banner
+                    .set_content(window, AlertTone::Warning, unsub_txt, None, theme);
+            }
+        }
+
+        let dec = rec.clamped_decimals();
+        let (price_txt, delta_txt, pct_txt, updated_txt, price_col, delta_col, positive) =
+            if let Some(q) = rec.quote {
+                let p_col = match q.direction {
+                    MoveDirection::Up => p.market_up,
+                    MoveDirection::Down => p.market_down,
+                    MoveDirection::Flat => p.text_primary,
+                };
+                let d_col = match q.direction {
+                    MoveDirection::Up => p.market_up,
+                    MoveDirection::Down => p.market_down,
+                    MoveDirection::Flat => p.text_secondary,
+                };
+                (
+                    format_price(q.last_price, dec, rec.asset_class),
+                    format_signed_change(q.delta, dec, rec.asset_class),
+                    format_change_pct(q.change_pct),
+                    format_hhmmss(q.timestamp_ms, offset),
+                    p_col,
+                    d_col,
+                    q.change_pct >= 0.0,
+                )
+            } else {
+                (
+                    SmolStr::new_static("--"),
+                    SmolStr::new_static("--"),
+                    SmolStr::new_static("--"),
+                    SmolStr::new_static("--:--:--"),
+                    p.text_muted,
+                    p.text_muted,
+                    true,
+                )
+            };
+        self.positive_for_hover = positive;
+
+        window.set_text_content_paint_only(
+            self.price_lbl,
+            TextContent::styled(
+                price_txt.clone(),
+                single_line_style(theme, TextRole::DisplayKpi, price_col, TextAlign::Start),
+            ),
+        );
+        window.set_text_content_paint_only(
+            self.pct_lbl,
+            TextContent::styled(
+                pct_txt.clone(),
+                single_line_style(theme, TextRole::Numeric, delta_col, TextAlign::End),
+            ),
+        );
+        window.set_text_content_paint_only(
+            self.delta_lbl,
+            TextContent::styled(
+                delta_txt.clone(),
+                single_line_style(theme, TextRole::NumericCompact, delta_col, TextAlign::End),
+            ),
+        );
+        window.set_text_paint_only(self.updated_lbl, updated_txt);
+
+        let show_prev = rec.intraday.is_previous_session;
+        if self.last_prev_session_vis != Some(show_prev) {
+            self.last_prev_session_vis = Some(show_prev);
+            let _ = window.set_layout_style(
+                self.prev_session_slot,
+                if show_prev {
+                    LayoutStyle::default().row().align_center().flex_shrink(0.0)
+                } else {
+                    LayoutStyle::default().display_none()
+                },
+            );
+        }
+        if show_prev {
+            let prev_txt = lang.text("widget.market_indices.previous_session_badge");
+            if theme_changed || self.last_prev_session_txt != prev_txt {
+                self.last_prev_session_txt = prev_txt.clone();
+                self.prev_session_badge
+                    .set_content(window, prev_txt, BadgeTone::Neutral, theme);
+            }
+        }
+
+        let metric_values: [SmolStr; 10] = if let Some(q) = rec.quote {
+            [
+                price_txt,
+                delta_txt,
+                pct_txt,
+                format_price(q.open_price, dec, rec.asset_class),
+                format_price(q.high_price, dec, rec.asset_class),
+                format_price(q.low_price, dec, rec.asset_class),
+                format_price(q.prev_close_price, dec, rec.asset_class),
+                format_compare_value(q.open_gap, rec.asset_class),
+                format_compare_value(q.amplitude, rec.asset_class),
+                format_range_pos(q.range_pos),
+            ]
+        } else {
+            std::array::from_fn(|_| SmolStr::new_static("--"))
+        };
+
+        for (cell, val_txt) in self.metrics.iter().zip(metric_values) {
+            window.set_text_paint_only(cell.val, val_txt);
+        }
+        if theme_changed || self.last_delta_col != Some(delta_col) {
+            self.last_delta_col = Some(delta_col);
+            window.set_text_color(self.metrics[1].val, delta_col);
+            window.set_text_color(self.metrics[2].val, delta_col);
+        }
+
+        let plot_rect_screen = window.node_screen_rect(self.plot_box);
+        let plot_w = if plot_rect_screen.size.width.0 > 4.0 {
+            plot_rect_screen.size.width.0
+        } else {
+            240.0
+        };
+        let plot_h = if plot_rect_screen.size.height.0 > 4.0 {
+            plot_rect_screen.size.height.0
+        } else {
+            CHART_HEIGHT_PX
+        };
+
+        let next_sig = InspectorChartSig {
+            topic,
+            intraday_ver: rec.intraday.version,
+            quote_ver: rec.quote.map_or(0, |q| q.version),
+            offset,
+            plot_w_q: (plot_w * 2.0).round() as i32,
+            plot_h_q: (plot_h * 2.0).round() as i32,
+            theme: theme.config,
+        };
+
+        if self.last_chart_sig.as_ref() != Some(&next_sig) {
+            self.last_chart_sig = Some(next_sig);
+            let has_pts = !rec.intraday.points.is_empty();
+            if self.no_intraday_visible == has_pts {
+                self.no_intraday_visible = !has_pts;
+                let _ = window.set_layout_style(
+                    self.no_intraday_lbl,
+                    if self.no_intraday_visible {
+                        LayoutStyle::default()
+                            .absolute()
+                            .inset_all(px(0.0))
+                            .align_center()
+                            .justify_center()
+                    } else {
+                        LayoutStyle::default().display_none()
+                    },
+                );
+            }
+
+            if has_pts {
+                let allow_non_pos = rec.asset_class == MarketIndexAssetClass::BondYield;
+                let valid_ref = |v: f64| v.is_finite() && (allow_non_pos || v > 0.0);
+                let prev_close = if valid_ref(rec.intraday.prev_close_price) {
+                    rec.intraday.prev_close_price
+                } else {
+                    rec.quote
+                        .map(|q| q.prev_close_price)
+                        .filter(|&v| valid_ref(v))
+                        .unwrap_or(f64::NAN)
+                };
+                let plot = PlotRect::new(0.0, 0.0, plot_w, plot_h);
+                build_inspector_base_into(
+                    &rec.intraday.points,
+                    prev_close,
+                    dec,
+                    rec.asset_class,
+                    positive,
+                    rec.intraday.is_previous_session,
+                    offset,
+                    plot,
+                    &p,
+                    &mut self.plot_data,
+                    &mut self.base_chart_content,
+                );
+                self.has_plot_data = true;
+                self.base_build_count = self.base_build_count.wrapping_add(1);
+                self.base_chart_version = self.base_chart_version.wrapping_add(1).max(1);
+                let mut content = std::mem::take(&mut self.base_chart_content);
+                content.version = self.base_chart_version;
+                window.set_chart(self.base_chart_node, content);
+                self.sync_chart_ticks(window, theme, plot_w, plot_h);
+            } else {
+                self.has_plot_data = false;
+                window.set_chart(self.base_chart_node, ChartContent::new());
+                self.hide_chart_ticks(window);
+            }
+            self.clear_hover(window);
+        }
     }
 
-    fn sync_countdown_paint_only(
+    pub fn sync_countdown_only(
         &mut self,
         window: &mut Window,
-        tr: &Translate,
-        sess: &crate::model::ResolvedSessionState,
+        lang: &LanguageState,
+        engine: &MarketIndicesEngine,
+        topic: TopicIdx,
+        now_sec: i64,
     ) {
-        let cd_txt = match (sess.next_status, sess.seconds_until_next) {
-            (Some(next), Some(secs)) => session_next_countdown_text(next, secs, tr),
-            _ => SmolStr::new_static(""),
-        };
-        set_text_if_changed(
-            window,
-            self.countdown_label,
-            &mut self.last_countdown,
-            cd_txt,
-        );
-    }
+        let next = engine.topic(topic).and_then(|rec| {
+            rec.session
+                .next_status
+                .zip(rec.session.countdown_seconds(now_sec))
+                .map(|(ns, secs)| format_countdown_localized(lang, ns, secs))
+        });
 
-    fn sync_axes(&mut self, window: &mut Window, theme: &Theme) {
-        let p = theme.palette;
-        for (i, &node) in self.y_tick_nodes.iter().enumerate() {
-            if let Some((y, txt)) = self.chart_geom.y_ticks.get(i) {
-                let pos_y = (*y - 7.0).max(0.0);
-                if self.y_tick_pos[i].is_nan() || (self.y_tick_pos[i] - pos_y).abs() > 0.2 {
-                    self.y_tick_pos[i] = pos_y;
+        match next {
+            Some(txt) => {
+                if !self.last_countdown_visible {
+                    self.last_countdown_visible = true;
                     let _ = window.set_layout_style(
-                        node,
-                        ls().absolute()
-                            .inset_xy(px(0.0), px(pos_y))
-                            .width(px(Y_AXIS_W - 4.0)),
+                        self.countdown_lbl,
+                        LayoutStyle::default().flex_shrink(0.0),
                     );
                 }
-                window.set_text_color(node, p.text_muted);
-                set_text_if_changed(window, node, &mut self.y_tick_labels[i], txt.clone());
-            } else if !self.y_tick_pos[i].is_nan() {
-                self.y_tick_pos[i] = f32::NAN;
-                let _ = window.set_layout_style(node, ls().display_none());
-            }
-        }
-        for (i, &node) in self.x_tick_nodes.iter().enumerate() {
-            if let Some((x, txt)) = self.chart_geom.x_ticks.get(i) {
-                let pos_x = (*x - 16.0).max(0.0);
-                if self.x_tick_pos[i].is_nan() || (self.x_tick_pos[i] - pos_x).abs() > 0.2 {
-                    self.x_tick_pos[i] = pos_x;
-                    let _ =
-                        window.set_layout_style(node, ls().absolute().inset_xy(px(pos_x), px(0.0)));
+                if self.last_countdown_txt != txt {
+                    self.last_countdown_txt = txt.clone();
+                    window.set_text_paint_only(self.countdown_lbl, txt);
                 }
-                window.set_text_color(node, p.text_muted);
-                set_text_if_changed(window, node, &mut self.x_tick_labels[i], txt.clone());
-            } else if !self.x_tick_pos[i].is_nan() {
-                self.x_tick_pos[i] = f32::NAN;
-                let _ = window.set_layout_style(node, ls().display_none());
+            }
+            None => {
+                if self.last_countdown_visible {
+                    self.last_countdown_visible = false;
+                    let _ = window.set_layout_style(
+                        self.countdown_lbl,
+                        LayoutStyle::default().display_none(),
+                    );
+                }
+                if !self.last_countdown_txt.is_empty() {
+                    self.last_countdown_txt = SmolStr::new_static("");
+                    window.set_text_paint_only(self.countdown_lbl, "");
+                }
             }
         }
     }
 
-    fn clear_crosshair(&mut self, window: &mut Window) {
-        if self.tooltip_visible {
-            self.tooltip_visible = false;
-            window.set_chart(self.overlay_chart_node, ChartContent::default());
-            window.set_motion_scalar(self.tooltip_card, PropertyKind::Opacity, 0.0);
-        }
-    }
-
-    fn sync_crosshair(
+    pub fn handle_hover(
         &mut self,
         window: &mut Window,
         theme: &Theme,
-        direction: MarketIndexDirection,
-        asset_class: MarketIndexAssetClass,
-        price_decimals: u8,
+        engine: &MarketIndicesEngine,
         offset: UtcOffset,
+        screen_pos: LogicalPoint,
     ) {
-        let target = *self.hovered_target.borrow();
-        let resolved_idx = target.and_then(|t| {
-            if self.chart_geom.points.is_empty() {
-                return None;
-            }
-            match t {
-                InspectorHoverTarget::Index(idx) => {
-                    (idx < self.chart_geom.points.len()).then_some(idx)
-                }
-                InspectorHoverTarget::Frac(frac) => {
-                    let local_x =
-                        self.chart_geom.plot.x + frac.clamp(0.0, 1.0) * self.chart_geom.plot.width;
-                    self.chart_geom
-                        .hit_test(local_x, self.chart_geom.height * 0.5)
-                }
-            }
-        });
-        if resolved_idx == self.last_rendered_idx {
+        if !self.has_plot_data {
+            self.clear_hover(window);
             return;
         }
-        self.last_rendered_idx = resolved_idx;
-        let Some(idx) = resolved_idx else {
-            self.clear_crosshair(window);
+        if !(screen_pos.x.0.is_finite() && screen_pos.y.0.is_finite()) {
+            self.clear_hover(window);
             return;
-        };
-        let Some(pt) = self.chart_geom.points.get(idx).copied() else {
-            self.clear_crosshair(window);
-            return;
-        };
-        let overlay = self
-            .chart_geom
-            .build_crosshair_overlay(idx, direction, theme);
-        window.set_chart(self.overlay_chart_node, overlay);
-
-        let col = direction_color(direction, theme.palette.chart_series[0], theme);
-        let time_label = format_clock_hhmmss(pt.timestamp, offset);
-        let price_label = format_price(pt.price, asset_class, price_decimals);
-        set_text_if_changed(
-            window,
-            self.tooltip_title,
-            &mut self.last_tooltip_title,
-            time_label,
-        );
-        set_text_if_changed(
-            window,
-            self.tooltip_value,
-            &mut self.last_tooltip_value,
-            price_label,
-        );
-        if self.last_tooltip_color != col {
-            self.last_tooltip_color = col;
-            window.set_text_color(self.tooltip_value, col);
         }
-
-        let tip_w = 186.0_f32;
-        let tip_h = 44.0_f32;
-        let container_w = self.chart_geom.width;
-        let container_h = self.chart_geom.height;
-        let x = if pt.x + 12.0 + tip_w <= container_w - 6.0 {
-            pt.x + 12.0
-        } else {
-            (pt.x - 12.0 - tip_w).max(6.0)
-        };
-        let max_y = (container_h - tip_h - 6.0).max(6.0);
-        let y = clamp_f32(pt.y, 6.0, max_y);
-
-        if !self.tooltip_visible
-            || (self.last_tooltip_pos.0 - x).abs() > 0.1
-            || (self.last_tooltip_pos.1 - y).abs() > 0.1
+        let rect = window.node_screen_rect(self.plot_box);
+        if !(rect.size.width.0.is_finite()
+            && rect.size.height.0.is_finite()
+            && rect.size.width.0 > 4.0
+            && rect.size.height.0 > 4.0)
         {
-            self.last_tooltip_pos = (x, y);
-            window.set_motion_scalar(self.tooltip_card, PropertyKind::TranslateX, x);
-            window.set_motion_scalar(self.tooltip_card, PropertyKind::TranslateY, y);
+            return;
         }
-        if !self.tooltip_visible {
-            self.tooltip_visible = true;
-            window.set_motion_scalar(self.tooltip_card, PropertyKind::Opacity, 1.0);
+        let lx = screen_pos.x.0 - rect.origin.x.0;
+        let ly = screen_pos.y.0 - rect.origin.y.0;
+        if lx < 0.0 || lx > rect.size.width.0 || ly < 0.0 || ly > rect.size.height.0 {
+            self.clear_hover(window);
+            return;
+        }
+        if self
+            .last_hover_x
+            .is_some_and(|prev| (prev - lx).abs() < 0.5)
+        {
+            return;
+        }
+        self.last_hover_x = Some(lx);
+
+        if let Some(pt) = build_inspector_hover(
+            &self.plot_data,
+            lx,
+            self.positive_for_hover,
+            &theme.palette,
+            &mut self.hover_chart_content,
+        ) {
+            self.hover_chart_version = self.hover_chart_version.wrapping_add(1).max(1);
+            let mut content = std::mem::take(&mut self.hover_chart_content);
+            content.version = self.hover_chart_version;
+            window.set_chart(self.overlay_chart_node, content);
+            let (dec, ac) = self.bound_topic.get().and_then(|t| engine.topic(t)).map_or(
+                (2, kytrix_model::domains::MarketIndexAssetClass::EquityIndex),
+                |r| (r.clamped_decimals(), r.asset_class),
+            );
+            let txt = format_smolstr!(
+                "{} · {}",
+                format_hhmmss(pt.timestamp_ms, offset),
+                format_price(pt.price, dec, ac)
+            );
+            if self.last_readout_txt != txt {
+                self.last_readout_txt = txt.clone();
+                window.set_text_paint_only(self.hover_readout_lbl, txt);
+            }
+        } else {
+            self.clear_hover(window);
+        }
+    }
+
+    pub fn clear_hover(&mut self, window: &mut Window) {
+        if self.last_hover_x.take().is_some() {
+            window.set_chart(self.overlay_chart_node, ChartContent::new());
+        }
+        if !self.last_readout_txt.is_empty() {
+            self.last_readout_txt = SmolStr::new_static("");
+            window.set_text_paint_only(self.hover_readout_lbl, "");
+        }
+    }
+
+    pub fn on_theme_or_locale(&mut self, window: &mut Window, theme: &Theme, lang: &LanguageState) {
+        let p = theme.palette;
+        self.scroll_area.sync_theme(window, theme);
+        self.pin_btn.sync_theme(window, theme);
+        self.compare_btn.sync_theme(window, theme);
+        self.copy_btn.sync_theme(window, theme);
+        if let Some(close_btn) = &mut self.close_btn {
+            close_btn.sync_theme(window, theme);
+            let close_tip = lang.text("widget.market_indices.inspector.close");
+            close_btn.set_label(window, close_tip.clone());
+            window.set_tooltip(close_btn.root(), Some(close_tip));
+        }
+        let _ = window.set_visual_style(
+            self.y_axis_div,
+            VisualStyle::default().with_background(p.divider),
+        );
+        let _ = window.set_visual_style(
+            self.x_axis_div,
+            VisualStyle::default().with_background(p.divider),
+        );
+        let _ = window.set_text(
+            self.chart_title_lbl,
+            lang.text("widget.market_indices.inspector.intraday_chart"),
+        );
+        let _ = window.set_text(
+            self.no_intraday_lbl,
+            lang.text("widget.market_indices.inspector.no_intraday"),
+        );
+        window.set_text_color(self.title_lbl, p.text_primary);
+        window.set_text_color(self.code_lbl, p.text_secondary);
+        window.set_text_color(self.countdown_lbl, p.text_secondary);
+        window.set_text_color(self.override_reason_lbl, p.text_muted);
+        window.set_text_color(self.updated_lbl, p.text_muted);
+        window.set_text_color(self.chart_title_lbl, p.text_secondary);
+        window.set_text_color(self.hover_readout_lbl, p.text_secondary);
+        window.set_text_color(self.no_intraday_lbl, p.text_muted);
+
+        for (cell, key) in self.metrics.iter().zip(metric_label_keys()) {
+            let _ = window.set_text(cell.lbl, lang.text(key));
+            window.set_text_color(cell.lbl, p.text_muted);
+            window.set_text_color(cell.val, p.text_primary);
+        }
+        self.last_chart_sig = None;
+        self.last_locale = None;
+        self.last_theme = None;
+        self.last_tick_theme = None;
+        self.last_delta_col = None;
+        self.last_asset_txt = SmolStr::new_static("");
+        self.last_session_txt = SmolStr::new_static("");
+        self.last_override_badge_txt = SmolStr::new_static("");
+        self.last_override_reason_txt = SmolStr::new_static("");
+        self.last_unsub_txt = SmolStr::new_static("");
+        self.last_prev_session_txt = SmolStr::new_static("");
+    }
+
+    fn sync_chart_ticks(&mut self, window: &mut Window, theme: &Theme, plot_w: f32, plot_h: f32) {
+        let p = theme.palette;
+        let theme_changed = self.last_tick_theme != Some(theme.config);
+        self.last_tick_theme = Some(theme.config);
+
+        let max_top = (plot_h - 14.0).max(0.0);
+        let mut prev_y: Option<f32> = None;
+        for (idx, &node) in self.y_ticks.iter().enumerate() {
+            if let Some(&(y, ref lbl)) = self.plot_data.y_labels.get(idx)
+                && y.is_finite()
+            {
+                let top = clamp_f32(y - 7.0, 0.0, max_top);
+                if prev_y.is_some_and(|p_top| (top - p_top).abs() < 14.0) {
+                    if self.last_y_tick_pos[idx].is_some() {
+                        self.last_y_tick_pos[idx] = None;
+                        self.last_y_tick_txt[idx] = SmolStr::new_static("");
+                        let _ =
+                            window.set_layout_style(node, LayoutStyle::default().display_none());
+                        window.set_text_paint_only(node, "");
+                    }
+                    continue;
+                }
+                prev_y = Some(top);
+                let top_q = (top * 2.0).round() as i32;
+                if self.last_y_tick_pos[idx] != Some(top_q) {
+                    self.last_y_tick_pos[idx] = Some(top_q);
+                    let _ = window.set_layout_style(
+                        node,
+                        LayoutStyle::default()
+                            .absolute()
+                            .inset_xy(px(4.0), px(top))
+                            .width(px(Y_AXIS_W_PX - 6.0)),
+                    );
+                }
+                if theme_changed || self.last_y_tick_txt[idx] != *lbl {
+                    self.last_y_tick_txt[idx] = lbl.clone();
+                    window.set_text_content_paint_only(
+                        node,
+                        TextContent::styled(
+                            lbl.clone(),
+                            single_line_style(
+                                theme,
+                                TextRole::NumericCompact,
+                                p.text_muted,
+                                TextAlign::Start,
+                            ),
+                        ),
+                    );
+                }
+            } else if self.last_y_tick_pos[idx].is_some() {
+                self.last_y_tick_pos[idx] = None;
+                self.last_y_tick_txt[idx] = SmolStr::new_static("");
+                let _ = window.set_layout_style(node, LayoutStyle::default().display_none());
+                window.set_text_paint_only(node, "");
+            }
+        }
+
+        let max_left = (plot_w - 44.0).max(0.0);
+        let mut prev_x: Option<f32> = None;
+        for (idx, &node) in self.x_ticks.iter().enumerate() {
+            if let Some(&(x, ref lbl)) = self.plot_data.x_labels.get(idx)
+                && x.is_finite()
+            {
+                let left = clamp_f32(x, 0.0, max_left);
+                if prev_x.is_some_and(|p_left| (left - p_left).abs() < 46.0) {
+                    if self.last_x_tick_pos[idx].is_some() {
+                        self.last_x_tick_pos[idx] = None;
+                        self.last_x_tick_txt[idx] = SmolStr::new_static("");
+                        let _ =
+                            window.set_layout_style(node, LayoutStyle::default().display_none());
+                        window.set_text_paint_only(node, "");
+                    }
+                    continue;
+                }
+                prev_x = Some(left);
+                let left_q = (left * 2.0).round() as i32;
+                if self.last_x_tick_pos[idx] != Some(left_q) {
+                    self.last_x_tick_pos[idx] = Some(left_q);
+                    let _ = window.set_layout_style(
+                        node,
+                        LayoutStyle::default()
+                            .absolute()
+                            .inset_xy(px(left), px(2.0))
+                            .width(px(44.0)),
+                    );
+                }
+                if theme_changed || self.last_x_tick_txt[idx] != *lbl {
+                    self.last_x_tick_txt[idx] = lbl.clone();
+                    window.set_text_content_paint_only(
+                        node,
+                        TextContent::styled(
+                            lbl.clone(),
+                            single_line_style(
+                                theme,
+                                TextRole::NumericCompact,
+                                p.text_muted,
+                                TextAlign::Start,
+                            ),
+                        ),
+                    );
+                }
+            } else if self.last_x_tick_pos[idx].is_some() {
+                self.last_x_tick_pos[idx] = None;
+                self.last_x_tick_txt[idx] = SmolStr::new_static("");
+                let _ = window.set_layout_style(node, LayoutStyle::default().display_none());
+                window.set_text_paint_only(node, "");
+            }
+        }
+    }
+
+    fn hide_chart_ticks(&mut self, window: &mut Window) {
+        for (idx, &node) in self.y_ticks.iter().enumerate() {
+            if self.last_y_tick_pos[idx].is_some() {
+                self.last_y_tick_pos[idx] = None;
+                self.last_y_tick_txt[idx] = SmolStr::new_static("");
+                let _ = window.set_layout_style(node, LayoutStyle::default().display_none());
+                window.set_text_paint_only(node, "");
+            }
+        }
+        for (idx, &node) in self.x_ticks.iter().enumerate() {
+            if self.last_x_tick_pos[idx].is_some() {
+                self.last_x_tick_pos[idx] = None;
+                self.last_x_tick_txt[idx] = SmolStr::new_static("");
+                let _ = window.set_layout_style(node, LayoutStyle::default().display_none());
+                window.set_text_paint_only(node, "");
+            }
         }
     }
 }
 
-fn theme_radius(ctx: &UiContext<'_>) -> ui::math::LogicalPx {
-    ctx.theme.radius.base
+pub struct InspectorDom {
+    dock_panel: NodeId,
+    dock_divider: NodeId,
+    dock_body: InspectorBodyDom,
+    dock_visible: bool,
+    dock_open_flag: Rc<Cell<bool>>,
+    modal: Option<ModalHandle>,
+    modal_body: Option<InspectorBodyDom>,
+    last_modal_size: (f32, f32),
+    actions: ActionSink,
+    dispatcher: Dispatcher,
+}
+
+impl InspectorDom {
+    pub fn mount(
+        content_host: NodeId,
+        body_root: NodeId,
+        ctx: &mut UiContext<'_>,
+        lang: &LanguageState,
+        actions: &ActionSink,
+        dispatcher: &Dispatcher,
+    ) -> Self {
+        let p = ctx.theme.palette;
+
+        let dock_panel = ctx.mount_box(
+            content_host,
+            LayoutStyle::default().display_none(),
+            VisualStyle::default(),
+        );
+        let dock_divider = ctx.mount_box(
+            dock_panel,
+            LayoutStyle::default()
+                .width(px(1.0))
+                .height_percent(1.0)
+                .flex_shrink(0.0),
+            VisualStyle::default().with_background(p.divider),
+        );
+        let dock_inner = ctx.mount_box(
+            dock_panel,
+            LayoutStyle::default()
+                .column()
+                .flex_grow(1.0)
+                .height_percent(1.0)
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        let dock_body = InspectorBodyDom::mount(ctx, dock_inner, lang, true, actions, dispatcher);
+
+        let dock_open_flag = Rc::new(Cell::new(false));
+        let flag_esc = Rc::clone(&dock_open_flag);
+        let a_esc = Rc::clone(actions);
+        let d_esc = dispatcher.clone();
+        ctx.window
+            .on_event(body_root, EventPhase::Bubble, move |ev, win| {
+                if let RoutedEvent::KeyDown {
+                    key: KeyCode::Escape,
+                    ..
+                } = ev.event
+                    && flag_esc.get()
+                    && !win.has_open_popups()
+                    && win
+                        .focused_node()
+                        .is_none_or(|n| win.editor_text(n).is_none())
+                {
+                    push_action(&a_esc, &d_esc, ViewAction::CloseInspector);
+                    return Propagation::Stop;
+                }
+                Propagation::Continue
+            });
+
+        Self {
+            dock_panel,
+            dock_divider,
+            dock_body,
+            dock_visible: false,
+            dock_open_flag,
+            modal: None,
+            modal_body: None,
+            last_modal_size: (0.0, 0.0),
+            actions: Rc::clone(actions),
+            dispatcher: dispatcher.clone(),
+        }
+    }
+
+    pub const fn is_dock_visible(&self) -> bool {
+        self.dock_visible
+    }
+
+    pub fn is_modal_open(&self) -> bool {
+        self.modal.is_some()
+    }
+
+    pub fn modal_panel_node(&self) -> Option<NodeId> {
+        self.modal.map(|m| m.panel())
+    }
+
+    pub fn modal_popup_id(&self) -> Option<ui::interaction::PopupId> {
+        self.modal.map(|m| m.id())
+    }
+
+    pub fn active_body(&self) -> Option<&InspectorBodyDom> {
+        if let Some(mb) = &self.modal_body {
+            Some(mb)
+        } else if self.dock_visible {
+            Some(&self.dock_body)
+        } else {
+            None
+        }
+    }
+
+    pub fn active_body_mut(&mut self) -> Option<&mut InspectorBodyDom> {
+        if let Some(mb) = &mut self.modal_body {
+            Some(mb)
+        } else if self.dock_visible {
+            Some(&mut self.dock_body)
+        } else {
+            None
+        }
+    }
+
+    pub fn sync(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        lang: &LanguageState,
+        engine: &MarketIndicesEngine,
+        topic: Option<TopicIdx>,
+        body_w: f32,
+        offset: UtcOffset,
+        now_sec: i64,
+    ) {
+        let Some(topic) = topic.filter(|&t| engine.topic(t).is_some()) else {
+            self.close(ctx.window);
+            return;
+        };
+
+        let want_dock = body_w <= 1.0 || body_w >= DOCK_BREAKPOINT_PX;
+        if want_dock {
+            self.close_modal_only(ctx.window);
+            if !self.dock_visible {
+                self.dock_visible = true;
+                self.dock_open_flag.set(true);
+                let _ = ctx.window.set_layout_style(
+                    self.dock_panel,
+                    LayoutStyle::default()
+                        .row()
+                        .width(px(DOCK_WIDTH_PX))
+                        .height_percent(1.0)
+                        .flex_shrink(0.0)
+                        .overflow_hidden(),
+                );
+            }
+            self.dock_body
+                .sync_topic(ctx.window, &ctx.theme, lang, engine, topic, offset, now_sec);
+        } else {
+            self.hide_dock_only(ctx.window);
+            self.open_or_sync_modal(ctx, lang, engine, topic, offset, now_sec, true);
+        }
+    }
+
+    pub fn sync_countdown_only(
+        &mut self,
+        window: &mut Window,
+        lang: &LanguageState,
+        engine: &MarketIndicesEngine,
+        topic: TopicIdx,
+        now_sec: i64,
+    ) {
+        if let Some(mb) = &mut self.modal_body {
+            mb.sync_countdown_only(window, lang, engine, topic, now_sec);
+        } else if self.dock_visible {
+            self.dock_body
+                .sync_countdown_only(window, lang, engine, topic, now_sec);
+        }
+    }
+
+    pub fn handle_modal_dismissed(&mut self, pid: ui::interaction::PopupId) -> bool {
+        if self.modal.is_some_and(|m| m.id() == pid) {
+            self.modal = None;
+            self.modal_body = None;
+            self.last_modal_size = (0.0, 0.0);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn close(&mut self, window: &mut Window) {
+        self.hide_dock_only(window);
+        self.close_modal_only(window);
+    }
+
+    pub fn on_theme_or_locale(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        lang: &LanguageState,
+        engine: &MarketIndicesEngine,
+        topic: Option<TopicIdx>,
+        offset: UtcOffset,
+        now_sec: i64,
+    ) {
+        let p = ctx.theme.palette;
+        let _ = ctx.window.set_visual_style(
+            self.dock_divider,
+            VisualStyle::default().with_background(p.divider),
+        );
+        self.dock_body
+            .on_theme_or_locale(ctx.window, &ctx.theme, lang);
+
+        if self.modal.is_some() {
+            self.close_modal_only(ctx.window);
+            if let Some(t) = topic.filter(|&x| engine.topic(x).is_some()) {
+                self.open_or_sync_modal(ctx, lang, engine, t, offset, now_sec, false);
+            }
+        }
+    }
+
+    fn hide_dock_only(&mut self, window: &mut Window) {
+        if self.dock_visible {
+            self.dock_visible = false;
+            self.dock_open_flag.set(false);
+            let _ = window.set_layout_style(self.dock_panel, LayoutStyle::default().display_none());
+            self.dock_body.clear_hover(window);
+        }
+    }
+
+    fn close_modal_only(&mut self, window: &mut Window) {
+        self.modal_body = None;
+        self.last_modal_size = (0.0, 0.0);
+        if let Some(modal) = self.modal.take()
+            && window.is_alive(modal.panel())
+        {
+            let _ = window.close_overlay_immediately(modal.id());
+        }
+    }
+
+    fn open_or_sync_modal(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        lang: &LanguageState,
+        engine: &MarketIndicesEngine,
+        topic: TopicIdx,
+        offset: UtcOffset,
+        now_sec: i64,
+        animate_enter: bool,
+    ) {
+        let (modal_w, modal_mh) = modal_bounds_for_viewport(ctx.window);
+
+        let alive =
+            self.modal.is_some_and(|m| ctx.window.is_alive(m.panel())) && self.modal_body.is_some();
+
+        if !alive {
+            self.close_modal_only(ctx.window);
+            let title = lang.text("widget.market_indices.inspector.title");
+            let a_dis = Rc::clone(&self.actions);
+            let d_dis = self.dispatcher.clone();
+            let modal = ModalShell::new(title)
+                .preset(ModalPreset::Form)
+                .width(px(modal_w))
+                .max_height(px(modal_mh))
+                .animate_enter(animate_enter)
+                .mount(
+                    ctx,
+                    Some(Box::new(move |pid, _| {
+                        push_action(&a_dis, &d_dis, ViewAction::InspectorModalDismissed(pid));
+                    })),
+                );
+
+            let _ = ctx.window.set_layout_style(
+                modal.panel(),
+                LayoutStyle::default()
+                    .column()
+                    .width(px(modal_w))
+                    .max_size(px(modal_w), px(modal_mh))
+                    .overflow_hidden(),
+            );
+            let _ = ctx.window.set_layout_style(
+                modal.body(),
+                LayoutStyle::default()
+                    .column()
+                    .flex_grow(1.0)
+                    .min_size(px(0.0), px(0.0))
+                    .overflow_hidden(),
+            );
+
+            let body = InspectorBodyDom::mount(
+                ctx,
+                modal.body(),
+                lang,
+                false,
+                &self.actions,
+                &self.dispatcher,
+            );
+            self.modal = Some(modal);
+            self.modal_body = Some(body);
+            self.last_modal_size = (modal_w, modal_mh);
+        } else if (self.last_modal_size.0 - modal_w).abs() > 0.5
+            || (self.last_modal_size.1 - modal_mh).abs() > 0.5
+        {
+            self.last_modal_size = (modal_w, modal_mh);
+            if let Some(modal) = self.modal {
+                let _ = ctx.window.set_layout_style(
+                    modal.panel(),
+                    LayoutStyle::default()
+                        .column()
+                        .width(px(modal_w))
+                        .max_size(px(modal_w), px(modal_mh))
+                        .overflow_hidden(),
+                );
+            }
+        }
+
+        if let Some(body) = &mut self.modal_body {
+            body.sync_topic(ctx.window, &ctx.theme, lang, engine, topic, offset, now_sec);
+        }
+    }
+}
+
+fn modal_bounds_for_viewport(window: &Window) -> (f32, f32) {
+    let vp = window.viewport();
+    let vw = vp.width.0;
+    let vh = vp.height.0;
+    let modal_w = if vw >= 552.0 {
+        clamp_f32(vw - 32.0, 520.0, 560.0)
+    } else {
+        clamp_f32(vw - 24.0, 280.0, 520.0)
+    };
+    let modal_mh = if vh >= 368.0 {
+        clamp_f32(vh - 48.0, 320.0, 720.0)
+    } else {
+        clamp_f32(vh - 24.0, 176.0, 344.0)
+    };
+    (modal_w, modal_mh)
+}
+
+fn metric_label_keys() -> [&'static str; 10] {
+    [
+        "widget.market_indices.inspector.cell_last",
+        "widget.market_indices.inspector.cell_change",
+        "widget.market_indices.inspector.cell_change_pct",
+        "widget.market_indices.inspector.cell_open",
+        "widget.market_indices.inspector.cell_high",
+        "widget.market_indices.inspector.cell_low",
+        "widget.market_indices.inspector.cell_prev_close",
+        "widget.market_indices.inspector.cell_open_gap",
+        "widget.market_indices.inspector.cell_amplitude",
+        "widget.market_indices.inspector.cell_range_pos",
+    ]
+}
+
+fn single_line_style(theme: &Theme, role: TextRole, color: Color, align: TextAlign) -> TextStyle {
+    let mut ts = theme.text_style(role, color).tabular();
+    ts.align = align;
+    ts.wrap = TextWrap::NoWrap;
+    ts.overflow = TextOverflow::Ellipsis;
+    ts.max_lines = Some(1);
+    ts
 }

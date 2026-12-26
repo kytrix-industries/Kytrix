@@ -1,25 +1,28 @@
 use ahash::AHashMap;
-use smol_str::SmolStr;
+use ui::math::clamp_f64;
 
-use crate::model::{MarketIndexDirection, MarketIndexTopic};
+use crate::model::TopicIdx;
 
-pub const INDEX_FLASH_DURATION_S: f64 = 1.2;
-pub const INDEX_FLASH_PEAK_OPACITY: f32 = 0.28;
+pub const TICK_FLASH_DURATION_S: f64 = 0.42;
+pub const TICK_FLASH_PEAK_OPACITY: f32 = 0.28;
 const MAX_TRACKED_FLASHES: usize = 256;
-const MAX_BURST_TRIGGERS: usize = 24;
-const BURST_WINDOW_S: f64 = 0.016;
-const TOPIC_COOLDOWN_S: f64 = 0.12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TickFlashDirection {
+    Up,
+    Down,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum IndexSlotFlashAction {
+pub enum SlotFlashAction {
     TriggerFresh {
-        direction: MarketIndexDirection,
+        direction: TickFlashDirection,
         peak_opacity: f32,
         duration_s: f64,
     },
     KeepRunning,
     TransferRemaining {
-        direction: MarketIndexDirection,
+        direction: TickFlashDirection,
         from_opacity: f32,
         remaining_s: f64,
     },
@@ -32,89 +35,66 @@ struct FlashGate {
     duration_s: f64,
     active_until_s: f64,
     peak_opacity: f32,
-    direction: MarketIndexDirection,
+    direction: TickFlashDirection,
     trigger_seq: u64,
 }
 
 impl FlashGate {
     fn opacity_at(self, now_s: f64) -> f32 {
-        if !(self.duration_s.is_finite()
-            && self.duration_s > 0.0
-            && now_s.is_finite()
-            && self.start_s.is_finite()
-            && self.active_until_s.is_finite()
-            && now_s < self.active_until_s)
-        {
+        if !(self.duration_s.is_finite() && self.duration_s > 0.0) || now_s >= self.active_until_s {
             return 0.0;
         }
         let elapsed = (now_s - self.start_s).max(0.0);
-        let t = (elapsed / self.duration_s).clamp(0.0, 1.0) as f32;
+        let t = clamp_f64(elapsed / self.duration_s, 0.0, 1.0) as f32;
         let remain = 1.0 - t;
-        self.peak_opacity * remain * remain * remain
+        self.peak_opacity * remain * remain
     }
 }
 
 #[derive(Default)]
-pub struct IndexFlashTracker {
-    gates: AHashMap<SmolStr, FlashGate>,
+pub struct TickFlashTracker {
+    gates: AHashMap<TopicIdx, FlashGate>,
     seq: u64,
     last_reconciled_seq: u64,
     triggers_total: u64,
-    burst_window_start_s: f64,
-    burst_count: usize,
 }
 
-impl IndexFlashTracker {
+impl TickFlashTracker {
     pub fn new() -> Self {
         Self::default()
     }
 
     pub fn clear(&mut self) {
         self.gates.clear();
-        self.burst_count = 0;
     }
 
     pub fn trigger(
         &mut self,
-        topic: &MarketIndexTopic,
-        direction: MarketIndexDirection,
+        topic: TopicIdx,
+        positive: bool,
         now_s: f64,
         reduce_motion: bool,
-    ) {
-        if reduce_motion || !now_s.is_finite() || direction == MarketIndexDirection::Flat {
+    ) -> u64 {
+        if reduce_motion || !now_s.is_finite() {
             if reduce_motion {
                 self.gates.clear();
             }
-            return;
+            return self.seq;
         }
-
-        if (now_s - self.burst_window_start_s).abs() > BURST_WINDOW_S {
-            self.burst_window_start_s = now_s;
-            self.burst_count = 0;
-        }
-
-        if let Some(existing) = self.gates.get(topic.code())
-            && now_s - existing.start_s < TOPIC_COOLDOWN_S
-        {
-            return;
-        }
-
-        self.burst_count += 1;
-        let peak_opacity = if self.burst_count > MAX_BURST_TRIGGERS {
-            INDEX_FLASH_PEAK_OPACITY * 0.45
-        } else {
-            INDEX_FLASH_PEAK_OPACITY
-        };
-
         self.seq = self.seq.wrapping_add(1);
         self.triggers_total = self.triggers_total.wrapping_add(1);
+        let direction = if positive {
+            TickFlashDirection::Up
+        } else {
+            TickFlashDirection::Down
+        };
         self.gates.insert(
-            topic.as_smol_str().clone(),
+            topic,
             FlashGate {
                 start_s: now_s,
-                duration_s: INDEX_FLASH_DURATION_S,
-                active_until_s: now_s + INDEX_FLASH_DURATION_S,
-                peak_opacity,
+                duration_s: TICK_FLASH_DURATION_S,
+                active_until_s: now_s + TICK_FLASH_DURATION_S,
+                peak_opacity: TICK_FLASH_PEAK_OPACITY,
                 direction,
                 trigger_seq: self.seq,
             },
@@ -122,15 +102,31 @@ impl IndexFlashTracker {
         if self.gates.len() > MAX_TRACKED_FLASHES {
             self.prune(now_s);
         }
+        self.seq
     }
 
-    pub fn intensity(&self, code: &str, now_s: f64, reduce_motion: bool) -> f32 {
+    pub fn intensity(&self, topic: TopicIdx, now_s: f64, reduce_motion: bool) -> f32 {
         if reduce_motion || !now_s.is_finite() {
             return 0.0;
         }
         self.gates
-            .get(code)
+            .get(&topic)
             .map_or(0.0, |gate| gate.opacity_at(now_s))
+    }
+
+    pub fn direction(
+        &self,
+        topic: TopicIdx,
+        now_s: f64,
+        reduce_motion: bool,
+    ) -> Option<TickFlashDirection> {
+        if reduce_motion || !now_s.is_finite() {
+            return None;
+        }
+        self.gates
+            .get(&topic)
+            .filter(|gate| now_s < gate.active_until_s)
+            .map(|gate| gate.direction)
     }
 
     pub fn has_active(&self, now_s: f64, reduce_motion: bool) -> bool {
@@ -148,54 +144,63 @@ impl IndexFlashTracker {
         self.triggers_total
     }
 
+    pub fn current_seq(&self) -> u64 {
+        self.seq
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.gates.is_empty()
+    }
+
     pub fn reconcile_slots(
         &mut self,
-        visible_codes: &[Option<&str>],
-        prev_slot_codes: &[Option<SmolStr>],
+        visible_topics: &[Option<TopicIdx>],
+        prev_slot_topics: &[Option<TopicIdx>],
         now_s: f64,
         reduce_motion: bool,
-        out_actions: &mut Vec<IndexSlotFlashAction>,
+        out_actions: &mut Vec<SlotFlashAction>,
     ) {
         out_actions.clear();
 
         if reduce_motion {
             self.gates.clear();
             self.last_reconciled_seq = self.seq;
-            out_actions.resize(visible_codes.len(), IndexSlotFlashAction::EnsureOff);
+            out_actions.resize(visible_topics.len(), SlotFlashAction::EnsureOff);
             return;
         }
 
         let prev_reconciled = self.last_reconciled_seq;
 
-        for (slot_idx, maybe_code) in visible_codes.iter().enumerate() {
-            let Some(code) = *maybe_code else {
-                out_actions.push(IndexSlotFlashAction::EnsureOff);
+        for (slot_idx, &maybe_topic) in visible_topics.iter().enumerate() {
+            let Some(topic) = maybe_topic else {
+                out_actions.push(SlotFlashAction::EnsureOff);
                 continue;
             };
-            let same_slot = prev_slot_codes
+            let same_slot = prev_slot_topics
                 .get(slot_idx)
-                .and_then(|opt| opt.as_deref())
-                .is_some_and(|prev| prev == code);
-            match self.gates.get(code).copied() {
+                .copied()
+                .flatten()
+                .is_some_and(|prev| prev == topic);
+            match self.gates.get(&topic).copied() {
                 Some(gate) if now_s < gate.active_until_s => {
                     if gate.trigger_seq > prev_reconciled {
-                        out_actions.push(IndexSlotFlashAction::TriggerFresh {
+                        out_actions.push(SlotFlashAction::TriggerFresh {
                             direction: gate.direction,
                             peak_opacity: gate.peak_opacity,
                             duration_s: gate.duration_s,
                         });
                     } else if same_slot {
-                        out_actions.push(IndexSlotFlashAction::KeepRunning);
+                        out_actions.push(SlotFlashAction::KeepRunning);
                     } else {
                         let remaining_s = (gate.active_until_s - now_s).max(0.0);
-                        out_actions.push(IndexSlotFlashAction::TransferRemaining {
+                        out_actions.push(SlotFlashAction::TransferRemaining {
                             direction: gate.direction,
                             from_opacity: gate.opacity_at(now_s),
                             remaining_s,
                         });
                     }
                 }
-                _ => out_actions.push(IndexSlotFlashAction::EnsureOff),
+                _ => out_actions.push(SlotFlashAction::EnsureOff),
             }
         }
 

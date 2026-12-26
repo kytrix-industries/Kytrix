@@ -7,10 +7,12 @@ edition.workspace = true
 [dependencies]
 accesskit.workspace = true
 ahash.workspace = true
+bitflags.workspace = true
 data_core.workspace = true
 i18n.workspace = true
 jiff.workspace = true
 kytrix_model.workspace = true
+nucleo.workspace = true
 serde.workspace = true
 smallvec.workspace = true
 smol_str = { workspace = true, features = ["serde"] }

@@ -167,18 +167,6 @@ error:
     listing_route_mismatch: 挂牌 %{listing} 不属于路由 %{route}
     protocol: 执行 %{operation} 时账户协议返回了无效响应
     unknown_asset: 身份为 %{asset} 的资产不在 %{route} 的账户目录中
-  market_indices:
-    duplicate_category: 指数清单包含重复分类 `%{code}`
-    duplicate_index: 指数清单包含重复指数 `%{code}`
-    index_limit: 当前最多可选择 %{limit} 个指数
-    index_limit_one: 当前最多可选择 %{limit} 个指数
-    index_limit_unknown: 所选指数超过当前额度
-    invalid_code: 指数清单包含无效的代码
-    manifest_too_large: 指数清单条目超过 %{limit} 条上限
-    missing_name: 指数清单中有条目缺少名称
-    name_format: 指数名称必须为 1 到 %{limit} 个字符，且首尾不能有空格
-    selection_capacity: 最多可选择 %{limit} 个指数
-    unknown_category: 指数 `%{index}` 引用了未定义的分类 `%{category}`
   kytrix:
     account_changed: Kytrix 账户会话已变更
     authentication: Kytrix 服务认证失败：%{detail}
@@ -1381,7 +1369,6 @@ widget:
     withdrawable: 可提余额
   market_indices:
     add_featured_cta: 一键添加核心宏观指数
-    asset_class: 资产类别
     asset_classes:
       bond_yield: 国债收益率
       commodity: 大宗商品
@@ -1390,14 +1377,9 @@ widget:
       forex: 外汇
       other: 其他
       volatility: 波动率
-    bps_unit: bps
-    bps_value: '%{value} bps'
-    calendar_offline: 离线估算
     calendar_reason: '原因：%{reason}'
     category: 分类
     category_all: 全部分类
-    category_choice: '分类：%{value}'
-    category_label: 分类
     change: 涨跌
     change_percent: 涨跌幅
     choose: 选择指数
@@ -1407,11 +1389,13 @@ widget:
     compare_axis_label: 时间轴
     compare_axis_progress: 交易进度
     compare_baseline_zero: 0% 昨收基准
-    compare_bond_unit_badge: 国债收益率悬浮显示 bps
     compare_empty: 暂无可对比的盘中分时数据
+    compare_inspect_row: 查看详情
     compare_limit_reached: '最多可同时对比 %{max} 条曲线'
     compare_movers_title: 涨跌排行（点击切换叠加）
     compare_title: 盘中归一化走势对比
+    compare_unit_bps: bps
+    compare_unit_percent: '%'
     context:
       add_compare: 加入对比图
       copy_code: 复制代码
@@ -1428,36 +1412,27 @@ widget:
       next_overnight: '距夜盘 %{time}'
       next_post: '距盘后 %{time}'
       next_pre: '距盘前 %{time}'
-    currency: 币种
     empty_no_matches: 当前筛选条件下没有匹配的指数
     expand_all: 全部展开
     filter_all: 全部
     filter_closed: 休市
     filter_direction: 涨跌
     filter_down: 下跌
+    filter_extended: 延盘与午休
     filter_open: 开市
     filter_status: 开休市
     filter_up: 上涨
     filters: 筛选
-    filters_count: '筛选 (%{count})'
     footer:
-      active_quota: '%{active}/%{limit} 活跃'
-      advancing: '%{count} 涨'
-      breadth_a11y: '市场广度：%{up} 涨、%{flat} 平、%{down} 跌'
-      compare_count: '%{count}/%{max} 对比'
-      declining: '%{count} 跌'
-      open_markets: '%{open}/%{total} 开市'
+      active_quota: '已订阅 %{active}/%{limit}'
       top_gainer: '领涨：%{code} %{change}'
       top_loser: '领跌：%{code} %{change}'
-      unchanged: '%{count} 平'
-      updated_at: '更新于 %{time}'
     grid: 网格
     group_by_category: 按分类分组
     heatmap: 热力图
     heatmap_sizing_equal: 等权
     heatmap_sizing_label: 面积模式
     heatmap_sizing_move: 异动加权
-    high: 最高
     high_low: 高 / 低
     hover:
       amplitude: 日内振幅
@@ -1485,22 +1460,11 @@ widget:
       close: 关闭详情
       copied_toast: '已复制 %{code}'
       intraday_chart: 盘中分时走势
-      nav_hint: ↑ / ↓ 切换指数
-      next_index: 下一个指数
       no_intraday: 等待盘中分时数据
-      prev_index: 上一个指数
       title: 指数详情检视
-    intraday_amplitude: 日内振幅
+      unsubscribed_notice: 超出当前套餐配额，未订阅实时行情
     latest: 最新
-    loading_quote: 正在加载行情...
     logged_out: 请登录后查看全球市场指数。
-    low: 最低
-    market_calendar: 交易日历
-    market_closed: 休市
-    market_open: 交易中
-    open: 开盘
-    open_gap: 开盘缺口
-    prev_close: 昨收
     previous_session_badge: 末次交易日
     quota_adjust_action: 调整选择
     quota_banner_desc: 当前仅置顶与靠前的指数接收实时推送。
@@ -1508,12 +1472,12 @@ widget:
     quota_overflow_badge: 超额未订阅
     quota_trim_action: '一键裁剪至 %{limit} 个'
     range: 日内区间
-    range_position: 区间分位
     reset_filters: 重置筛选
     search_placeholder: 筛选指数...
     select_at_least_one: 请选择市场指数以开始追踪全球宏观行情。
     selector:
       cancel: 取消
+      category_ratio: '%{selected}/%{total}'
       clear_all: 清空全部
       clear_category: 清空当前分类
       confirm: 确定
@@ -1522,10 +1486,9 @@ widget:
       empty_selected: 暂未选择任何指数
       featured_badge: 精选
       filter_placeholder: 全局搜索指数代码或名称...
-      load_failed: 无法加载指数清单
-      loading: 正在加载指数清单...
-      quota_full: 已达到订阅限额
-      search_selected_placeholder: 筛选已选指数...
+      quota_reached: '已达套餐上限（%{limit}）'
+      reset_defaults: 恢复默认精选
+      search_all_categories: 在全部分类中搜索
       select_category: 全选当前分类
       selection_count: '已添加/限额：%{current}/%{limit}'
       title: 选择市场指数
@@ -1545,24 +1508,15 @@ widget:
       post: 盘后
       pre: 盘前
     sort:
-      asc: 升序
       change: 涨跌
       change_percent: 涨跌幅
-      click_to_sort: 点击排序
-      current_prefix: '排序：'
-      desc: 降序
-      drag_reorder: 拖拽排序
-      label: 排序
       latest: 最新
-      manual: 手动
       name: 名称
       status: 状态
       updated_at: 更新时间
     sparkline: 分时
     table: 表格
-    toolbar_overflow: 更多操作
     updated_at: 更新时间
-    yield_unit: '%'
   market_trades:
     aggregate_short: 聚合
     aggregate_tooltip: 合并 50ms 内连续同价同向成交

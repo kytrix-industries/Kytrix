@@ -1,181 +1,169 @@
-use data_core::time::UnixMillis;
-use i18n::{t, translate::Translate};
 use kytrix_model::{
     calendar::{DayOverrideKind, MarketSessionKind},
     domains::{MAX_INDEX_PRICE_DECIMALS, MarketIndexAssetClass},
 };
 use smol_str::{SmolStr, format_smolstr};
-use time::{OffsetDateTime, UtcOffset};
+use time::UtcOffset;
+use ui::math::clamp_f64;
+use widget::services::LanguageState;
 
-use crate::model::{MarketIndexQuote, ResolvedSessionState};
+use crate::clock::format_hhmmss;
 
-pub fn format_price(value: f64, asset_class: MarketIndexAssetClass, price_decimals: u8) -> SmolStr {
-    if !value.is_finite() {
-        return SmolStr::new_static("--");
+fn format_grouped_fixed(abs_val: f64, decimals: usize) -> String {
+    let raw = format!("{abs_val:.decimals$}");
+    let (int_part, frac_part) = match raw.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (raw.as_str(), None),
+    };
+    let mut out = String::with_capacity(raw.len() + int_part.len() / 3 + 2);
+    let len = int_part.len();
+    for (idx, ch) in int_part.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
     }
-    let decimals = usize::from(price_decimals.min(MAX_INDEX_PRICE_DECIMALS));
-    let threshold = 0.5 * 10_f64.powi(-(decimals as i32));
-    let normalized = if value.abs() < threshold { 0.0 } else { value };
-    match asset_class {
-        MarketIndexAssetClass::BondYield => format_smolstr!("{normalized:.decimals$}%"),
-        _ => format_smolstr!("{normalized:.decimals$}"),
+    if let Some(frac) = frac_part {
+        out.push('.');
+        out.push_str(frac);
     }
+    out
 }
 
-pub fn format_signed_bps(bps: f64) -> SmolStr {
-    if !bps.is_finite() {
+pub fn format_price_raw(price: f64, decimals: u8) -> SmolStr {
+    if !price.is_finite() {
         return SmolStr::new_static("--");
     }
-    if bps.abs() < 0.05 {
-        return SmolStr::new_static("0.0 bps");
-    }
-    if bps > 0.0 {
-        format_smolstr!("+{bps:.1} bps")
+    let d = usize::from(decimals.min(MAX_INDEX_PRICE_DECIMALS));
+    let rounded = if price.abs() < 0.5 * 10f64.powi(-(d as i32)) {
+        0.0
     } else {
-        format_smolstr!("{bps:.1} bps")
+        price
+    };
+    let sign = if rounded < 0.0 { "-" } else { "" };
+    let grouped = format_grouped_fixed(rounded.abs(), d);
+    format_smolstr!("{sign}{grouped}")
+}
+
+pub fn format_price(price: f64, decimals: u8, asset_class: MarketIndexAssetClass) -> SmolStr {
+    if !price.is_finite() {
+        return SmolStr::new_static("--");
+    }
+    let base = format_price_raw(price, decimals);
+    if asset_class == MarketIndexAssetClass::BondYield {
+        format_smolstr!("{base}%")
+    } else {
+        base
     }
 }
 
 pub fn format_signed_change(
-    quote: MarketIndexQuote,
+    delta: f64,
+    decimals: u8,
     asset_class: MarketIndexAssetClass,
-    price_decimals: u8,
 ) -> SmolStr {
-    if asset_class == MarketIndexAssetClass::BondYield {
-        return quote
-            .bond_yield_bps()
-            .map_or_else(|| SmolStr::new_static("--"), format_signed_bps);
-    }
-    let delta = quote.change(asset_class);
     if !delta.is_finite() {
         return SmolStr::new_static("--");
     }
-    let decimals = usize::from(price_decimals.min(MAX_INDEX_PRICE_DECIMALS));
-    let threshold = 0.5 * 10_f64.powi(-(decimals as i32));
-    if delta.abs() < threshold {
-        return format_smolstr!("{:.decimals$}", 0.0);
-    }
-    if delta > 0.0 {
-        format_smolstr!("+{delta:.decimals$}")
-    } else {
-        format_smolstr!("{delta:.decimals$}")
-    }
-}
-
-pub fn format_percent(percent: Option<f64>) -> SmolStr {
-    match percent {
-        Some(value) if value.is_finite() => {
-            if value.abs() < 0.005 {
-                SmolStr::new_static("0.00%")
-            } else if value > 0.0 {
-                format_smolstr!("+{value:.2}%")
-            } else {
-                format_smolstr!("{value:.2}%")
-            }
-        }
-        _ => SmolStr::new_static("--"),
-    }
-}
-
-pub fn format_open_gap(
-    quote: MarketIndexQuote,
-    asset_class: MarketIndexAssetClass,
-    price_decimals: u8,
-) -> SmolStr {
-    let Some(gap) = quote.open_gap(asset_class) else {
-        return SmolStr::new_static("--");
-    };
     if asset_class == MarketIndexAssetClass::BondYield {
-        return format_signed_bps(gap * 100.0);
+        let bps = delta * 100.0;
+        if bps.abs() < 0.05 {
+            return SmolStr::new_static("0.0 bps");
+        }
+        let sign = if bps > 0.0 { "+" } else { "-" };
+        let val = bps.abs();
+        return format_smolstr!("{sign}{val:.1} bps");
     }
-    let pct_str = format_percent(quote.open_gap_percent(asset_class));
-    let decimals = usize::from(price_decimals.min(MAX_INDEX_PRICE_DECIMALS));
-    let threshold = 0.5 * 10_f64.powi(-(decimals as i32));
-    let gap_str = if gap.abs() < threshold {
-        format_smolstr!("{:.decimals$}", 0.0)
-    } else if gap > 0.0 {
-        format_smolstr!("+{gap:.decimals$}")
+    let d = usize::from(decimals.min(MAX_INDEX_PRICE_DECIMALS));
+    let eps = 0.5 * 10f64.powi(-(d as i32));
+    if delta.abs() < eps {
+        let zero = format_grouped_fixed(0.0, d);
+        return SmolStr::new(zero);
+    }
+    let sign = if delta > 0.0 { "+" } else { "-" };
+    let grouped = format_grouped_fixed(delta.abs(), d);
+    format_smolstr!("{sign}{grouped}")
+}
+
+pub fn format_change_pct(change_pct: f64) -> SmolStr {
+    if !change_pct.is_finite() {
+        return SmolStr::new_static("--");
+    }
+    if change_pct.abs() < 0.005 {
+        return SmolStr::new_static("0.00%");
+    }
+    let sign = if change_pct > 0.0 { "+" } else { "-" };
+    let val = change_pct.abs();
+    format_smolstr!("{sign}{val:.2}%")
+}
+
+pub fn format_compare_value(value: f64, asset_class: MarketIndexAssetClass) -> SmolStr {
+    if !value.is_finite() {
+        return SmolStr::new_static("--");
+    }
+    if asset_class == MarketIndexAssetClass::BondYield {
+        if value.abs() < 0.05 {
+            return SmolStr::new_static("0.0 bps");
+        }
+        let sign = if value > 0.0 { "+" } else { "-" };
+        let abs_v = value.abs();
+        format_smolstr!("{sign}{abs_v:.1} bps")
     } else {
-        format_smolstr!("{gap:.decimals$}")
-    };
-    if pct_str == "--" {
-        gap_str
-    } else {
-        format_smolstr!("{gap_str} ({pct_str})")
+        format_change_pct(value)
     }
 }
 
-pub fn format_amplitude(quote: MarketIndexQuote, asset_class: MarketIndexAssetClass) -> SmolStr {
-    let Some(amp) = quote.intraday_amplitude_pct(asset_class) else {
+pub fn format_range_pos(range_pos: Option<f64>) -> SmolStr {
+    let Some(pos) = range_pos.filter(|v| v.is_finite()) else {
         return SmolStr::new_static("--");
     };
-    match asset_class {
-        MarketIndexAssetClass::BondYield => format_smolstr!("{amp:.1} bps"),
-        _ => format_smolstr!("{amp:.2}%"),
+    let pct = clamp_f64(pos * 100.0, 0.0, 100.0);
+    format_smolstr!("{pct:.0}%")
+}
+
+pub fn format_countdown_duration(seconds: u64) -> SmolStr {
+    if seconds < 60 {
+        return format_smolstr!("{seconds}s");
+    }
+    if seconds < 3_600 {
+        let m = seconds / 60;
+        let s = seconds % 60;
+        return format_smolstr!("{m}m {s:02}s");
+    }
+    if seconds < 86_400 {
+        let h = seconds / 3_600;
+        let m = (seconds % 3_600) / 60;
+        let s = seconds % 60;
+        return format_smolstr!("{h}h {m:02}m {s:02}s");
+    }
+    let d = seconds / 86_400;
+    let h = (seconds % 86_400) / 3_600;
+    format_smolstr!("{d}d {h}h")
+}
+
+pub const fn countdown_i18n_key(next_status: MarketSessionKind) -> &'static str {
+    match next_status {
+        MarketSessionKind::Pre => "widget.market_indices.countdown.next_pre",
+        MarketSessionKind::Open => "widget.market_indices.countdown.next_open",
+        MarketSessionKind::Lunch => "widget.market_indices.countdown.next_lunch",
+        MarketSessionKind::Post => "widget.market_indices.countdown.next_post",
+        MarketSessionKind::Overnight => "widget.market_indices.countdown.next_overnight",
+        MarketSessionKind::Closed => "widget.market_indices.countdown.next_closed",
     }
 }
 
-pub fn format_range_position(quote: MarketIndexQuote) -> SmolStr {
-    match quote.range_position() {
-        Some(pos) if pos.is_finite() => format_smolstr!("{:.0}%", (pos * 100.0).clamp(0.0, 100.0)),
-        _ => SmolStr::new_static("--"),
-    }
+pub fn format_countdown_localized(
+    lang: &LanguageState,
+    next_status: MarketSessionKind,
+    seconds: u64,
+) -> SmolStr {
+    let time_str = format_countdown_duration(seconds);
+    lang.translate()
+        .format(countdown_i18n_key(next_status), &[("time", &time_str)])
 }
 
-pub const fn normalized_move_saturation(asset_class: MarketIndexAssetClass) -> f64 {
-    match asset_class {
-        MarketIndexAssetClass::EquityIndex
-        | MarketIndexAssetClass::Commodity
-        | MarketIndexAssetClass::Other => 3.0,
-        MarketIndexAssetClass::Forex => 1.0,
-        MarketIndexAssetClass::BondYield => 15.0,
-        MarketIndexAssetClass::Volatility => 10.0,
-        MarketIndexAssetClass::Crypto => 6.0,
-    }
-}
-
-pub fn normalized_move(quote: MarketIndexQuote, asset_class: MarketIndexAssetClass) -> f64 {
-    let sat = normalized_move_saturation(asset_class);
-    let raw = match asset_class {
-        MarketIndexAssetClass::BondYield => quote.bond_yield_bps().unwrap_or(0.0),
-        _ => quote.change_percent().unwrap_or(0.0),
-    };
-    if !raw.is_finite() {
-        return 0.0;
-    }
-    (raw / sat).clamp(-1.0, 1.0)
-}
-
-pub fn format_clock_hhmmss(ts: UnixMillis, offset: UtcOffset) -> SmolStr {
-    let ms = ts.as_i64();
-    if ms <= 0 {
-        return SmolStr::new_static("--:--:--");
-    }
-    let Ok(dt) = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000) else {
-        return SmolStr::new_static("--:--:--");
-    };
-    let local = dt.checked_to_offset(offset).unwrap_or(dt);
-    format_smolstr!(
-        "{:02}:{:02}:{:02}",
-        local.hour(),
-        local.minute(),
-        local.second()
-    )
-}
-
-pub fn format_countdown_hms(seconds: u64) -> SmolStr {
-    let hours = seconds / 3_600;
-    let minutes = (seconds % 3_600) / 60;
-    let secs = seconds % 60;
-    if hours < 100 {
-        format_smolstr!("{hours:02}:{minutes:02}:{secs:02}")
-    } else {
-        format_smolstr!("{hours}:{minutes:02}:{secs:02}")
-    }
-}
-
-pub fn session_state_key(kind: MarketSessionKind) -> &'static str {
-    match kind {
+pub const fn session_state_i18n_key(status: MarketSessionKind) -> &'static str {
+    match status {
         MarketSessionKind::Pre => "widget.market_indices.session_state.pre",
         MarketSessionKind::Open => "widget.market_indices.session_state.open",
         MarketSessionKind::Lunch => "widget.market_indices.session_state.lunch",
@@ -185,24 +173,11 @@ pub fn session_state_key(kind: MarketSessionKind) -> &'static str {
     }
 }
 
-pub fn session_next_countdown_text(
-    next_status: MarketSessionKind,
-    seconds_until_next: u64,
-    tr: &Translate,
-) -> SmolStr {
-    let time_str = format_countdown_hms(seconds_until_next);
-    let key = match next_status {
-        MarketSessionKind::Pre => "widget.market_indices.countdown.next_pre",
-        MarketSessionKind::Open => "widget.market_indices.countdown.next_open",
-        MarketSessionKind::Lunch => "widget.market_indices.countdown.next_lunch",
-        MarketSessionKind::Post => "widget.market_indices.countdown.next_post",
-        MarketSessionKind::Overnight => "widget.market_indices.countdown.next_overnight",
-        MarketSessionKind::Closed => "widget.market_indices.countdown.next_closed",
-    };
-    t!(tr, key, time = time_str)
+pub fn format_session_state(lang: &LanguageState, status: MarketSessionKind) -> SmolStr {
+    lang.text(session_state_i18n_key(status))
 }
 
-pub fn session_override_key(kind: DayOverrideKind) -> &'static str {
+pub const fn override_kind_i18n_key(kind: DayOverrideKind) -> &'static str {
     match kind {
         DayOverrideKind::Holiday => "widget.market_indices.session_override.holiday",
         DayOverrideKind::EarlyClose => "widget.market_indices.session_override.early_close",
@@ -211,7 +186,11 @@ pub fn session_override_key(kind: DayOverrideKind) -> &'static str {
     }
 }
 
-pub fn asset_class_key(asset_class: MarketIndexAssetClass) -> &'static str {
+pub fn format_override_kind(lang: &LanguageState, kind: DayOverrideKind) -> SmolStr {
+    lang.text(override_kind_i18n_key(kind))
+}
+
+pub const fn asset_class_i18n_key(asset_class: MarketIndexAssetClass) -> &'static str {
     match asset_class {
         MarketIndexAssetClass::EquityIndex => "widget.market_indices.asset_classes.equity_index",
         MarketIndexAssetClass::Forex => "widget.market_indices.asset_classes.forex",
@@ -223,38 +202,32 @@ pub fn asset_class_key(asset_class: MarketIndexAssetClass) -> &'static str {
     }
 }
 
-pub fn format_session_badge(state: &ResolvedSessionState, tr: &Translate) -> SmolStr {
-    if let Some(ov) = state.override_kind {
-        return tr.text(session_override_key(ov));
-    }
-    tr.text(session_state_key(state.session_kind))
+pub fn format_asset_class(lang: &LanguageState, asset_class: MarketIndexAssetClass) -> SmolStr {
+    lang.text(asset_class_i18n_key(asset_class))
 }
 
-pub fn format_clipboard_summary(
+pub fn format_quote_summary(
     name: &str,
     code: &str,
+    last_price: Option<f64>,
+    delta: Option<f64>,
+    change_pct: Option<f64>,
+    decimals: u8,
     asset_class: MarketIndexAssetClass,
-    price_decimals: u8,
-    currency: Option<&str>,
-    quote: Option<MarketIndexQuote>,
-    session: &ResolvedSessionState,
+    timestamp_ms: Option<i64>,
     offset: UtcOffset,
-    tr: &Translate,
 ) -> SmolStr {
-    let session_lbl = format_session_badge(session, tr);
-    let Some(q) = quote else {
-        return format_smolstr!("{name} ({code}) · {session_lbl} · --");
-    };
-    let price = format_price(q.last_price, asset_class, price_decimals);
-    let delta = format_signed_change(q, asset_class, price_decimals);
-    let pct = format_percent(q.change_percent());
-    let updated = format_clock_hhmmss(q.timestamp, offset);
-    match currency {
-        Some(ccy) => format_smolstr!(
-            "{name} ({code}) · {price} {ccy} · {delta} ({pct}) · {session_lbl} · {updated}"
-        ),
-        None => format_smolstr!(
-            "{name} ({code}) · {price} · {delta} ({pct}) · {session_lbl} · {updated}"
-        ),
-    }
+    let price_str = last_price
+        .map(|p| format_price(p, decimals, asset_class))
+        .unwrap_or_else(|| SmolStr::new_static("--"));
+    let delta_str = delta
+        .map(|d| format_signed_change(d, decimals, asset_class))
+        .unwrap_or_else(|| SmolStr::new_static("--"));
+    let pct_str = change_pct
+        .map(format_change_pct)
+        .unwrap_or_else(|| SmolStr::new_static("--"));
+    let time_str = timestamp_ms
+        .map(|ts| format_hhmmss(ts, offset))
+        .unwrap_or_else(|| SmolStr::new_static("--:--:--"));
+    format_smolstr!("{name} ({code}): {price_str} | {delta_str} ({pct_str}) @ {time_str}")
 }

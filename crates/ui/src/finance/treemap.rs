@@ -18,7 +18,7 @@ use crate::{
     },
     style::{Cursor, FontFamilyRole, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
     text::shaper::{TextAlign, TextContent, TextOverflow, TextStyle, TextWrap, UnitGlyphMetrics},
-    theme::{TextRole, Theme, blend_over, wcag_contrast_ratio},
+    theme::{TextRole, Theme, ThemeConfig, blend_over, wcag_contrast_ratio},
     tree::{FocusPolicy, NodeId},
 };
 
@@ -438,7 +438,7 @@ struct TreemapFlatScratch {
 }
 
 #[derive(Default)]
-struct TreemapGroupedScratch {
+pub struct TreemapGroupedScratch {
     flat: TreemapFlatScratch,
     group_candidates: Vec<(usize, f64, usize)>,
     group_weights: Vec<f64>,
@@ -684,6 +684,7 @@ fn fit_tile_typography(
     total_area: f32,
     t_metrics: &UnitGlyphMetrics,
     s_metrics: &UnitGlyphMetrics,
+    d_metrics: &UnitGlyphMetrics,
 ) -> TreemapFittedTile {
     let Some((avail_w, avail_h)) =
         tile_avail_if_title_fits(rect, &item.title, unit_title_w, t_metrics)
@@ -723,7 +724,6 @@ fn fit_tile_typography(
         && sub_fs >= MIN_DETAIL_FS
         && !item.detail.is_empty()
     {
-        let d_metrics = detail_metrics();
         let det_cand = clamp_f32((sub_fs * 0.88).floor(), MIN_DETAIL_FS, MAX_DETAIL_FS);
         let unit_det_w = d_metrics.measure_unit_width(&item.detail);
         let (dw, dh) = d_metrics.measure_size(unit_det_w, det_cand);
@@ -765,6 +765,7 @@ fn fit_treemap_flat_with_scratch(
     }
     let t_metrics = title_metrics();
     let s_metrics = subtitle_metrics();
+    let d_metrics = detail_metrics();
     fit_scratch.weights.clear();
     fit_scratch.unit_title_w.clear();
     fit_scratch.weights.reserve(limit);
@@ -796,6 +797,7 @@ fn fit_treemap_flat_with_scratch(
                     total_area,
                     t_metrics,
                     s_metrics,
+                    d_metrics,
                 ));
             }
         }
@@ -831,6 +833,7 @@ fn fit_treemap_flat_with_scratch(
                         total_area,
                         t_metrics,
                         s_metrics,
+                        d_metrics,
                     ));
                 }
                 return;
@@ -860,7 +863,7 @@ pub fn fit_treemap_top_k(
     );
 }
 
-fn fit_grouped_treemap_with_scratch(
+pub fn fit_grouped_treemap_with_scratch(
     items: &[TreemapItem],
     groups: &[TreemapGroup],
     bounds: LogicalRect,
@@ -988,6 +991,7 @@ fn fit_grouped_treemap_with_scratch(
 
     let t_metrics = title_metrics();
     let s_metrics = subtitle_metrics();
+    let d_metrics = detail_metrics();
     let total_area = (bounds.size.width.0 * bounds.size.height.0).max(1.0);
 
     out_groups.reserve(n_rects);
@@ -1089,12 +1093,14 @@ fn fit_grouped_treemap_with_scratch(
                     &mut fit_scratch.flat.norm_items,
                     scratch,
                 );
+                out_tiles.reserve(scratch.len());
                 for lr in scratch.iter() {
                     let global_idx = fit_scratch.child_indices[lr.index];
                     let item = &items[global_idx];
                     let unit_tw = t_metrics.measure_unit_width(&item.title);
                     out_tiles.push(fit_tile_typography(
                         global_idx, lr.rect, item, unit_tw, total_area, t_metrics, s_metrics,
+                        d_metrics,
                     ));
                 }
             }
@@ -1146,6 +1152,7 @@ fn fit_grouped_treemap_with_scratch(
                             total_area,
                             t_metrics,
                             s_metrics,
+                            d_metrics,
                         ));
                     }
                     break;
@@ -1344,9 +1351,15 @@ struct TreemapSlot {
     hidden: bool,
     rect: LogicalRect,
     bg: Color,
+    fg: Color,
     border_w: f32,
     border_color: Color,
     radius: f32,
+    color: TreemapColor,
+    hovered: bool,
+    highlighted: bool,
+    dimmed: bool,
+    theme_config: ThemeConfig,
     title: SmolStr,
     title_fs: Option<f32>,
     title_color: Color,
@@ -1944,20 +1957,44 @@ impl TreemapPool {
         for (slot_idx, &ft) in self.fitted.iter().enumerate() {
             let item = &items[ft.index];
             let hov = hovered == Some(ft.index);
-            let (bg, fg, border_w, border_color, radius) = tile_visual_parts(
-                ctx.theme.as_ref(),
-                item.color,
-                hov,
-                item.highlighted,
-                item.dimmed,
-                ft.rect,
-            );
-            let sub_fg = fg.with_opacity(0.86);
-            let det_fg = fg.with_opacity(0.76);
 
             if slot_idx < self.slots.len() {
                 let slot = &mut self.slots[slot_idx];
                 slot.bound_index.set(Some(ft.index));
+                let rect_unchanged = !slot.hidden && rect_close(slot.rect, ft.rect);
+                let (bg, fg, border_w, border_color, radius) = if rect_unchanged
+                    && slot.color == item.color
+                    && slot.hovered == hov
+                    && slot.highlighted == item.highlighted
+                    && slot.dimmed == item.dimmed
+                    && slot.theme_config == ctx.theme.config
+                {
+                    (
+                        slot.bg,
+                        slot.fg,
+                        slot.border_w,
+                        slot.border_color,
+                        slot.radius,
+                    )
+                } else {
+                    let res = tile_visual_parts(
+                        ctx.theme.as_ref(),
+                        item.color,
+                        hov,
+                        item.highlighted,
+                        item.dimmed,
+                        ft.rect,
+                    );
+                    slot.fg = res.1;
+                    slot.color = item.color;
+                    slot.hovered = hov;
+                    slot.highlighted = item.highlighted;
+                    slot.dimmed = item.dimmed;
+                    slot.theme_config = ctx.theme.config;
+                    res
+                };
+                let sub_fg = fg.with_opacity(0.86);
+                let det_fg = fg.with_opacity(0.76);
                 if slot.hidden
                     || !rect_close(slot.rect, ft.rect)
                     || (tile_pad_x(slot.rect.size.width.0) - tile_pad_x(ft.rect.size.width.0)).abs()
@@ -2103,6 +2140,16 @@ impl TreemapPool {
                     }
                 }
             } else {
+                let (bg, fg, border_w, border_color, radius) = tile_visual_parts(
+                    ctx.theme.as_ref(),
+                    item.color,
+                    hov,
+                    item.highlighted,
+                    item.dimmed,
+                    ft.rect,
+                );
+                let sub_fg = fg.with_opacity(0.86);
+                let det_fg = fg.with_opacity(0.76);
                 let a11y_label = format_tile_a11y(item);
                 let tile_node = ctx.mount_box(
                     self.tiles_layer,
@@ -2225,9 +2272,15 @@ impl TreemapPool {
                     hidden: false,
                     rect: ft.rect,
                     bg,
+                    fg,
                     border_w,
                     border_color,
                     radius,
+                    color: item.color,
+                    hovered: hov,
+                    highlighted: item.highlighted,
+                    dimmed: item.dimmed,
+                    theme_config: ctx.theme.config,
                     title: item.title.clone(),
                     title_fs: ft.title_font_size,
                     title_color: fg,
@@ -2259,6 +2312,14 @@ impl TreemapPool {
         item: &TreemapItem,
         hov: bool,
     ) {
+        if slot.color == item.color
+            && slot.hovered == hov
+            && slot.highlighted == item.highlighted
+            && slot.dimmed == item.dimmed
+            && slot.theme_config == theme.config
+        {
+            return;
+        }
         let (bg, fg, border_w, border_color, radius) = tile_visual_parts(
             theme,
             item.color,
@@ -2267,6 +2328,12 @@ impl TreemapPool {
             item.dimmed,
             slot.rect,
         );
+        slot.fg = fg;
+        slot.color = item.color;
+        slot.hovered = hov;
+        slot.highlighted = item.highlighted;
+        slot.dimmed = item.dimmed;
+        slot.theme_config = theme.config;
         if slot.bg != bg
             || (slot.border_w - border_w).abs() > 1e-4
             || slot.border_color != border_color

@@ -1,104 +1,69 @@
-use std::{cmp::Ordering, sync::Arc};
+use std::cmp::Ordering;
 
-use ahash::AHashMap;
-use data_core::time::UnixMillis;
-use i18n::locale::Locale;
+use ahash::{AHashMap, AHashSet};
 use kytrix_model::{
-    calendar::CompiledMarketCalendar,
-    domains::{MarketIndexAssetClass, MarketIndexIntradaySeries},
+    calendar::{MarketCalendarState, MarketSessionKind},
+    domains::{LocalizedLabel, MarketIndexIntradaySeries, MarketIndexQuote, MarketIndicesCatalog},
+};
+use nucleo::{
+    Config as MatcherConfig, Matcher, Utf32Str,
+    pattern::{CaseMatching, Normalization, Pattern},
 };
 use smol_str::SmolStr;
+use ui::math::clamp_f64;
 
 use crate::{
     config::{
-        MAX_COMPARE_SERIES, MarketIndicesConfig, MarketIndicesSort, MarketIndicesSortColumn,
-        MarketIndicesView, SortDirection,
+        MAX_COMPARE_TOPICS, MAX_SELECTION_COUNT, MarketIndicesConfig, MarketIndicesView,
+        SelectedIndexEntry, SortColumn, SortDirection, TableSort,
     },
-    format::normalized_move,
+    flash::TickFlashTracker,
     model::{
-        IntradayBuffer, LocalizedMarketIndexName, MarketIndexDirection, MarketIndexQuote,
-        MarketIndexTopic, MarketIndicesCatalog, ResolvedSessionState, SelectedMarketIndex,
-        resolve_session_state,
+        CalendarSessionCache, CatalogCategoryRecord, CategoryIdx, ComputedQuote, IntradayBuffer,
+        MoveDirection, QuotaStatus, TopicIdx, TopicRecord,
     },
 };
 
-pub const SORT_THROTTLE_MS: i64 = 500;
+const LIVE_RESORT_THROTTLE_MS: i64 = 500;
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct UniverseId(pub u16);
-
-impl UniverseId {
-    pub const fn index(self) -> usize {
-        self.0 as usize
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct DirtyBitset {
-    words: [u64; 4],
-}
-
-impl DirtyBitset {
-    pub const fn empty() -> Self {
-        Self { words: [0; 4] }
-    }
-
-    pub fn clear_all(&mut self) {
-        self.words = [0; 4];
-    }
-
-    pub fn set(&mut self, id: UniverseId) {
-        let idx = id.index();
-        if idx < 256 {
-            self.words[idx >> 6] |= 1u64 << (idx & 63);
-        }
-    }
-
-    pub fn set_all(&mut self, count: usize) {
-        self.clear_all();
-        let capped = count.min(256);
-        for i in 0..capped {
-            self.words[i >> 6] |= 1u64 << (i & 63);
-        }
-    }
-
-    pub fn test(&self, id: UniverseId) -> bool {
-        let idx = id.index();
-        idx < 256 && ((self.words[idx >> 6] >> (idx & 63)) & 1) != 0
-    }
-
-    pub fn any(&self) -> bool {
-        self.words != [0; 4]
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum QuotaStatus {
-    Active,
-    QuotaOverflow,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StatusFilter {
     #[default]
     All,
     Open,
+    ExtendedOrLunch,
     Closed,
 }
 
 impl StatusFilter {
-    pub const ALL: [Self; 3] = [Self::All, Self::Open, Self::Closed];
+    pub const ALL: [Self; 4] = [Self::All, Self::Open, Self::ExtendedOrLunch, Self::Closed];
 
-    pub const fn label_key(self) -> &'static str {
+    pub const fn i18n_key(self) -> &'static str {
         match self {
             Self::All => "widget.market_indices.filter_all",
             Self::Open => "widget.market_indices.filter_open",
+            Self::ExtendedOrLunch => "widget.market_indices.filter_extended",
             Self::Closed => "widget.market_indices.filter_closed",
+        }
+    }
+
+    pub const fn matches(self, status: MarketSessionKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::Open => matches!(status, MarketSessionKind::Open),
+            Self::ExtendedOrLunch => matches!(
+                status,
+                MarketSessionKind::Pre
+                    | MarketSessionKind::Lunch
+                    | MarketSessionKind::Post
+                    | MarketSessionKind::Overnight
+            ),
+            Self::Closed => matches!(status, MarketSessionKind::Closed),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DirectionFilter {
     #[default]
     All,
@@ -109,1259 +74,1660 @@ pub enum DirectionFilter {
 impl DirectionFilter {
     pub const ALL: [Self; 3] = [Self::All, Self::Up, Self::Down];
 
-    pub const fn label_key(self) -> &'static str {
+    pub const fn i18n_key(self) -> &'static str {
         match self {
             Self::All => "widget.market_indices.filter_all",
             Self::Up => "widget.market_indices.filter_up",
             Self::Down => "widget.market_indices.filter_down",
         }
     }
-}
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct MarketIndicesFilter {
-    pub search: SmolStr,
-    pub category: Option<SmolStr>,
-    pub status: StatusFilter,
-    pub direction: DirectionFilter,
-}
-
-impl MarketIndicesFilter {
-    pub fn active_count(&self) -> usize {
-        usize::from(self.category.is_some())
-            + usize::from(self.status != StatusFilter::All)
-            + usize::from(self.direction != DirectionFilter::All)
-    }
-
-    pub fn is_active(&self) -> bool {
-        !self.search.trim().is_empty() || self.active_count() > 0
-    }
-
-    pub fn reset(&mut self) {
-        self.search = SmolStr::new_static("");
-        self.category = None;
-        self.status = StatusFilter::All;
-        self.direction = DirectionFilter::All;
+    pub const fn matches(self, direction: MoveDirection) -> bool {
+        match self {
+            Self::All => true,
+            Self::Up => matches!(direction, MoveDirection::Up),
+            Self::Down => matches!(direction, MoveDirection::Down),
+        }
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompareToggleResult {
+    Added,
+    Removed,
+    LimitReached,
+    NotSelected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BandRange {
+    pub category: Option<CategoryIdx>,
+    pub pinned: bool,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProjectedRow {
     CategoryHeader {
-        code: SmolStr,
-        name: LocalizedMarketIndexName,
+        category: CategoryIdx,
         count: usize,
         collapsed: bool,
     },
-    Item(UniverseId),
+    Item {
+        topic: TopicIdx,
+        band_idx: usize,
+        visible_pos: usize,
+    },
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Default)]
+pub struct ProjectionScratch {
+    pub filtered_topics: Vec<TopicIdx>,
+    pub bands: Vec<BandRange>,
+    pub rows: Vec<ProjectedRow>,
+    pub visible_items: Vec<TopicIdx>,
+    pub item_bands: Vec<usize>,
+    category_buckets: Vec<(Vec<TopicIdx>, Vec<TopicIdx>)>,
+    global_pinned: Vec<TopicIdx>,
+    global_unpinned: Vec<TopicIdx>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct BreadthSummary {
     pub up: usize,
     pub flat: usize,
     pub down: usize,
-    pub total: usize,
-    pub open_markets: usize,
-    pub total_calendar_markets: usize,
-    pub top_gainer: Option<UniverseId>,
-    pub top_loser: Option<UniverseId>,
-    pub latest_ts_ms: Option<UnixMillis>,
+    pub up_ratio: f32,
+    pub top_gainer: Option<(TopicIdx, f64)>,
+    pub top_loser: Option<(TopicIdx, f64)>,
     pub active_count: usize,
     pub overflow_count: usize,
+    pub session_limit: u32,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct SessionRefreshOutcome {
-    pub status_changed: bool,
-    pub countdown_changed: bool,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SelectorRail {
+    #[default]
+    All,
+    Featured,
+    Selected,
+    Category(CategoryIdx),
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct CompareSeries {
-    pub id: UniverseId,
-    pub color_index: usize,
-    pub is_bond_yield: bool,
-    pub version: u64,
-    pub points: Vec<(i64, f64)>,
-    pub last_norm_value: f64,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RailCount {
+    pub rail: SelectorRail,
+    pub selected: usize,
+    pub total: usize,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct CompareResolution {
-    pub revision: u64,
-    pub series: Vec<CompareSeries>,
-    pub has_bond_yield: bool,
-    pub min_norm: f64,
-    pub max_norm: f64,
+pub struct SelectorDraft {
+    draft_selected: Vec<SmolStr>,
+    draft_set: AHashSet<SmolStr>,
+    initial_pinned: Vec<SmolStr>,
+    initial_compare: Vec<SmolStr>,
+    active_rail: SelectorRail,
+    query: SmolStr,
+    highlighted_idx: usize,
+    rail_scroll_px: f32,
+    rows_scroll_px: f32,
+    quota_feedback: Option<u32>,
+    filtered_rows: Vec<TopicIdx>,
+    rail_counts: Vec<RailCount>,
+    matcher: Matcher,
+    utf32_buf: Vec<char>,
+    scored_scratch: Vec<(u32, TopicIdx)>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct CompareSeriesKey {
-    id: UniverseId,
-    intraday_version: u64,
-    quote_ts: Option<i64>,
-    quote_last_bits: u64,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct IngestResult {
-    pub updated_count: usize,
-    pub flashes: Vec<(MarketIndexTopic, MarketIndexDirection)>,
-    pub order_changed: bool,
-}
-
-pub struct MarketIndicesEngine {
-    topics: Vec<MarketIndexTopic>,
-    topic_to_id: AHashMap<MarketIndexTopic, UniverseId>,
-    names: Vec<LocalizedMarketIndexName>,
-    categories: Vec<SmolStr>,
-    category_names: AHashMap<SmolStr, LocalizedMarketIndexName>,
-    asset_classes: Vec<MarketIndexAssetClass>,
-    price_decimals: Vec<u8>,
-    market_ids: Vec<Option<SmolStr>>,
-    currencies: Vec<Option<SmolStr>>,
-    featured: Vec<bool>,
-    quotes: Vec<Option<MarketIndexQuote>>,
-    intradays: Vec<IntradayBuffer>,
-    sessions: Vec<ResolvedSessionState>,
-    pinned: Vec<bool>,
-    quota_status: Vec<QuotaStatus>,
-    item_versions: Vec<u64>,
-    dirty: DirtyBitset,
-    active_topics: Arc<[MarketIndexTopic]>,
-    overflow_count: usize,
-    projected: Vec<ProjectedRow>,
-    prev_projected_scratch: Vec<ProjectedRow>,
-    movers_order: Vec<UniverseId>,
-    movers_dirty: bool,
-    breadth: BreadthSummary,
-    compare: CompareResolution,
-    compare_revision: u64,
-    compare_key: [CompareSeriesKey; MAX_COMPARE_SERIES],
-    compare_key_len: usize,
-    compare_initialized: bool,
-    last_sort_eval_ms: Option<i64>,
-    sort_pending_throttle: bool,
-    projection_dirty: bool,
-    structural_projection_dirty: bool,
-    projection_version: u64,
-    scratch_ids: Vec<UniverseId>,
-    scratch_groups: Vec<(SmolStr, Vec<UniverseId>)>,
-}
-
-impl Default for MarketIndicesEngine {
-    fn default() -> Self {
-        Self::new()
+impl SelectorDraft {
+    pub fn open(engine: &MarketIndicesEngine) -> Self {
+        let mut draft_selected = Vec::with_capacity(engine.config.selection.len());
+        let mut draft_set = AHashSet::with_capacity(engine.config.selection.len());
+        for entry in &engine.config.selection {
+            if draft_set.insert(entry.code.clone()) {
+                draft_selected.push(entry.code.clone());
+            }
+        }
+        let mut draft = Self {
+            draft_selected,
+            draft_set,
+            initial_pinned: engine.config.pinned.clone(),
+            initial_compare: engine.config.compare_topics.clone(),
+            active_rail: SelectorRail::All,
+            query: SmolStr::new_static(""),
+            highlighted_idx: 0,
+            rail_scroll_px: 0.0,
+            rows_scroll_px: 0.0,
+            quota_feedback: None,
+            filtered_rows: Vec::new(),
+            rail_counts: Vec::new(),
+            matcher: Matcher::new(MatcherConfig::DEFAULT),
+            utf32_buf: Vec::with_capacity(128),
+            scored_scratch: Vec::new(),
+        };
+        draft.recompute(engine);
+        draft
     }
-}
 
-impl MarketIndicesEngine {
-    pub fn new() -> Self {
-        Self {
-            topics: Vec::new(),
-            topic_to_id: AHashMap::new(),
-            names: Vec::new(),
-            categories: Vec::new(),
-            category_names: AHashMap::new(),
-            asset_classes: Vec::new(),
-            price_decimals: Vec::new(),
-            market_ids: Vec::new(),
-            currencies: Vec::new(),
-            featured: Vec::new(),
-            quotes: Vec::new(),
-            intradays: Vec::new(),
-            sessions: Vec::new(),
-            pinned: Vec::new(),
-            quota_status: Vec::new(),
-            item_versions: Vec::new(),
-            dirty: DirtyBitset::empty(),
-            active_topics: Arc::from([]),
-            overflow_count: 0,
-            projected: Vec::new(),
-            prev_projected_scratch: Vec::new(),
-            movers_order: Vec::new(),
-            movers_dirty: true,
-            breadth: BreadthSummary::default(),
-            compare: CompareResolution::default(),
-            compare_revision: 0,
-            compare_key: [CompareSeriesKey {
-                id: UniverseId(0),
-                intraday_version: 0,
-                quote_ts: None,
-                quote_last_bits: 0,
-            }; MAX_COMPARE_SERIES],
-            compare_key_len: 0,
-            compare_initialized: false,
-            last_sort_eval_ms: None,
-            sort_pending_throttle: false,
-            projection_dirty: false,
-            structural_projection_dirty: true,
-            projection_version: 0,
-            scratch_ids: Vec::new(),
-            scratch_groups: Vec::new(),
+    pub const fn active_rail(&self) -> SelectorRail {
+        self.active_rail
+    }
+
+    pub fn query(&self) -> &str {
+        self.query.as_str()
+    }
+
+    pub const fn highlighted_idx(&self) -> usize {
+        self.highlighted_idx
+    }
+
+    pub const fn rail_scroll_px(&self) -> f32 {
+        self.rail_scroll_px
+    }
+
+    pub const fn rows_scroll_px(&self) -> f32 {
+        self.rows_scroll_px
+    }
+
+    pub fn set_rail_scroll_px(&mut self, px: f32) {
+        self.rail_scroll_px = if px.is_finite() { px.max(0.0) } else { 0.0 };
+    }
+
+    pub fn set_rows_scroll_px(&mut self, px: f32) {
+        self.rows_scroll_px = if px.is_finite() { px.max(0.0) } else { 0.0 };
+    }
+
+    pub const fn quota_feedback(&self) -> Option<u32> {
+        self.quota_feedback
+    }
+
+    pub fn selected_count(&self) -> usize {
+        self.draft_selected.len()
+    }
+
+    pub fn is_selected(&self, code: &str) -> bool {
+        self.draft_set.contains(code)
+    }
+
+    pub fn filtered_rows(&self) -> &[TopicIdx] {
+        &self.filtered_rows
+    }
+
+    pub fn rail_counts(&self) -> &[RailCount] {
+        &self.rail_counts
+    }
+
+    pub fn set_rail(&mut self, engine: &MarketIndicesEngine, rail: SelectorRail) {
+        if self.active_rail == rail {
+            return;
+        }
+        self.active_rail = rail;
+        self.highlighted_idx = 0;
+        self.rows_scroll_px = 0.0;
+        self.quota_feedback = None;
+        self.recompute(engine);
+    }
+
+    pub fn set_query(&mut self, engine: &MarketIndicesEngine, query: SmolStr) {
+        if self.query == query {
+            return;
+        }
+        self.query = query;
+        self.highlighted_idx = 0;
+        self.rows_scroll_px = 0.0;
+        self.recompute(engine);
+    }
+
+    pub fn search_all_categories(&mut self, engine: &MarketIndicesEngine) {
+        self.active_rail = SelectorRail::All;
+        self.highlighted_idx = 0;
+        self.rows_scroll_px = 0.0;
+        self.recompute(engine);
+    }
+
+    pub fn move_highlight(&mut self, delta: isize) {
+        if self.filtered_rows.is_empty() {
+            self.highlighted_idx = 0;
+            return;
+        }
+        let max_idx = self.filtered_rows.len() - 1;
+        let cur = self.highlighted_idx.min(max_idx) as isize;
+        let next = (cur + delta).clamp(0, max_idx as isize) as usize;
+        self.highlighted_idx = next;
+    }
+
+    pub fn toggle_highlighted(&mut self, engine: &MarketIndicesEngine) -> bool {
+        let Some(&topic) = self.filtered_rows.get(self.highlighted_idx) else {
+            return false;
+        };
+        self.toggle(engine, topic)
+    }
+
+    pub fn toggle(&mut self, engine: &MarketIndicesEngine, topic: TopicIdx) -> bool {
+        let Some(rec) = engine.topic(topic) else {
+            return false;
+        };
+        if self.draft_set.contains(rec.code.as_str()) {
+            self.draft_set.remove(rec.code.as_str());
+            self.draft_selected.retain(|c| c != &rec.code);
+            self.quota_feedback = None;
+            self.recompute_counts_only(engine);
+            if self.active_rail == SelectorRail::Selected {
+                self.recompute(engine);
+            }
+            return true;
+        }
+
+        let limit = engine.session_limit as usize;
+        if self.draft_selected.len() >= limit {
+            self.quota_feedback = Some(engine.session_limit);
+            return false;
+        }
+
+        self.draft_set.insert(rec.code.clone());
+        self.draft_selected.push(rec.code.clone());
+        self.quota_feedback = None;
+        self.recompute_counts_only(engine);
+        true
+    }
+
+    pub fn select_category(&mut self, engine: &MarketIndicesEngine) -> usize {
+        let limit = engine.session_limit as usize;
+        let mut added = 0usize;
+        let mut hit_limit = false;
+        let targets: Vec<TopicIdx> = self.filtered_rows.clone();
+        for topic in targets {
+            let Some(rec) = engine.topic(topic) else {
+                continue;
+            };
+            if self.draft_set.contains(rec.code.as_str()) {
+                continue;
+            }
+            if self.draft_selected.len() >= limit {
+                hit_limit = true;
+                break;
+            }
+            self.draft_set.insert(rec.code.clone());
+            self.draft_selected.push(rec.code.clone());
+            added += 1;
+        }
+        self.quota_feedback = hit_limit.then_some(engine.session_limit);
+        self.recompute_counts_only(engine);
+        added
+    }
+
+    pub fn clear_category(&mut self, engine: &MarketIndicesEngine) -> usize {
+        let mut removed = 0usize;
+        for &topic in &self.filtered_rows {
+            let Some(rec) = engine.topic(topic) else {
+                continue;
+            };
+            if self.draft_set.remove(rec.code.as_str()) {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.draft_selected.retain(|c| self.draft_set.contains(c));
+        }
+        self.quota_feedback = None;
+        if self.active_rail == SelectorRail::Selected {
+            self.recompute(engine);
+        } else {
+            self.recompute_counts_only(engine);
+        }
+        removed
+    }
+
+    pub fn reset_defaults(&mut self, engine: &MarketIndicesEngine) {
+        self.draft_selected.clear();
+        self.draft_set.clear();
+        let limit = (engine.session_limit as usize).min(MAX_SELECTION_COUNT);
+        for rec in &engine.topics {
+            if rec.featured
+                && self.draft_selected.len() < limit
+                && self.draft_set.insert(rec.code.clone())
+            {
+                self.draft_selected.push(rec.code.clone());
+            }
+        }
+        self.quota_feedback = None;
+        self.recompute(engine);
+    }
+
+    pub fn clear_all(&mut self, engine: &MarketIndicesEngine) {
+        self.draft_selected.clear();
+        self.draft_set.clear();
+        self.quota_feedback = None;
+        self.recompute(engine);
+    }
+
+    pub fn recompute(&mut self, engine: &MarketIndicesEngine) {
+        self.recompute_counts_only(engine);
+        self.filtered_rows.clear();
+        self.scored_scratch.clear();
+
+        let trimmed = self.query.trim();
+        let has_query = !trimmed.is_empty();
+        let pat =
+            has_query.then(|| Pattern::parse(trimmed, CaseMatching::Ignore, Normalization::Smart));
+
+        for rec in &engine.topics {
+            let in_rail = match self.active_rail {
+                SelectorRail::All => true,
+                SelectorRail::Featured => rec.featured,
+                SelectorRail::Selected => self.draft_set.contains(rec.code.as_str()),
+                SelectorRail::Category(cat) => rec.category_idx == Some(cat),
+            };
+            if !in_rail {
+                continue;
+            }
+            if let Some(ref pat) = pat {
+                let mut best_score: Option<u32> = None;
+                for field in [
+                    rec.code.as_str(),
+                    rec.name.en.as_str(),
+                    rec.name.zh.as_str(),
+                ] {
+                    if field.is_empty() {
+                        continue;
+                    }
+                    let hay = Utf32Str::new(field, &mut self.utf32_buf);
+                    if let Some(s) = pat.score(hay, &mut self.matcher) {
+                        best_score = Some(best_score.map_or(s, |cur| cur.max(s)));
+                    }
+                }
+                if let Some(cat_idx) = rec.category_idx
+                    && let Some(cat) = engine.category(cat_idx)
+                {
+                    for field in [cat.name.en.as_str(), cat.name.zh.as_str()] {
+                        if field.is_empty() {
+                            continue;
+                        }
+                        let hay = Utf32Str::new(field, &mut self.utf32_buf);
+                        if let Some(s) = pat.score(hay, &mut self.matcher) {
+                            best_score = Some(best_score.map_or(s, |cur| cur.max(s)));
+                        }
+                    }
+                }
+                if let Some(score) = best_score {
+                    self.scored_scratch.push((score, rec.idx));
+                }
+            } else {
+                self.filtered_rows.push(rec.idx);
+            }
+        }
+
+        if has_query {
+            self.scored_scratch
+                .sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
+            self.filtered_rows
+                .extend(self.scored_scratch.iter().map(|&(_, idx)| idx));
+        }
+
+        if self.filtered_rows.is_empty() {
+            self.highlighted_idx = 0;
+        } else if self.highlighted_idx >= self.filtered_rows.len() {
+            self.highlighted_idx = self.filtered_rows.len() - 1;
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.topics.len()
+    fn recompute_counts_only(&mut self, engine: &MarketIndicesEngine) {
+        self.rail_counts.clear();
+        let cat_len = engine.categories.len();
+        let mut cat_totals = vec![0usize; cat_len];
+        let mut cat_selected = vec![0usize; cat_len];
+        let mut featured_total = 0usize;
+        let mut featured_selected = 0usize;
+
+        for rec in &engine.topics {
+            let is_sel = self.draft_set.contains(rec.code.as_str());
+            if rec.featured {
+                featured_total += 1;
+                if is_sel {
+                    featured_selected += 1;
+                }
+            }
+            if let Some(cat_idx) = rec.category_idx
+                && let Some(slot) = cat_totals.get_mut(cat_idx.0 as usize)
+            {
+                *slot += 1;
+                if is_sel {
+                    cat_selected[cat_idx.0 as usize] += 1;
+                }
+            }
+        }
+
+        self.rail_counts.push(RailCount {
+            rail: SelectorRail::All,
+            selected: self.draft_selected.len(),
+            total: engine.topics.len(),
+        });
+        self.rail_counts.push(RailCount {
+            rail: SelectorRail::Featured,
+            selected: featured_selected,
+            total: featured_total,
+        });
+        self.rail_counts.push(RailCount {
+            rail: SelectorRail::Selected,
+            selected: self.draft_selected.len(),
+            total: self.draft_selected.len(),
+        });
+        for cat in &engine.categories {
+            let i = cat.idx.0 as usize;
+            self.rail_counts.push(RailCount {
+                rail: SelectorRail::Category(cat.idx),
+                selected: cat_selected[i],
+                total: cat_totals[i],
+            });
+        }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.topics.is_empty()
-    }
+    pub fn commit(self, engine: &mut MarketIndicesEngine) -> bool {
+        let mut next_selection = Vec::with_capacity(self.draft_selected.len());
+        for code in &self.draft_selected {
+            let label = engine
+                .code_to_topic
+                .get(code.as_str())
+                .and_then(|&idx| engine.topics.get(idx.0 as usize))
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| LocalizedLabel {
+                    en: code.clone(),
+                    zh: code.clone(),
+                });
+            next_selection.push(SelectedIndexEntry {
+                code: code.clone(),
+                name: label,
+            });
+        }
 
-    pub fn id_of(&self, topic: &MarketIndexTopic) -> Option<UniverseId> {
-        self.topic_to_id.get(topic).copied()
-    }
+        let mut next_pinned = Vec::new();
+        for code in &self.initial_pinned {
+            if self.draft_set.contains(code.as_str()) {
+                next_pinned.push(code.clone());
+            }
+        }
 
-    pub fn id_of_code(&self, code: &str) -> Option<UniverseId> {
-        MarketIndexTopic::from_code(code).and_then(|t| self.id_of(&t))
-    }
+        let mut next_compare = Vec::new();
+        for code in &self.initial_compare {
+            if self.draft_set.contains(code.as_str()) {
+                next_compare.push(code.clone());
+            }
+        }
 
-    pub fn topic(&self, id: UniverseId) -> &MarketIndexTopic {
-        &self.topics[id.index()]
-    }
+        let changed = engine.config.selection != next_selection
+            || engine.config.pinned != next_pinned
+            || engine.config.compare_topics != next_compare;
 
-    pub fn name(&self, id: UniverseId) -> &LocalizedMarketIndexName {
-        &self.names[id.index()]
+        engine.config.selection = next_selection;
+        engine.config.pinned = next_pinned;
+        engine.config.compare_topics = next_compare;
+        engine.config.validate();
+        engine.sync_topic_flags_from_config();
+        let _ = engine.recompute_quota();
+        changed
     }
+}
 
-    pub fn category_code(&self, id: UniverseId) -> &SmolStr {
-        &self.categories[id.index()]
-    }
+pub struct MarketIndicesEngine {
+    pub config: MarketIndicesConfig,
+    catalog: Option<MarketIndicesCatalog>,
+    categories: Vec<CatalogCategoryRecord>,
+    topics: Vec<TopicRecord>,
+    code_to_topic: AHashMap<SmolStr, TopicIdx>,
+    cat_to_idx: AHashMap<SmolStr, CategoryIdx>,
+    selection_topics: Vec<TopicIdx>,
+    session_limit: u32,
+    active_codes: Vec<SmolStr>,
+    calendar_cache: CalendarSessionCache,
+    search_query: SmolStr,
+    category_filter: Option<CategoryIdx>,
+    status_filter: StatusFilter,
+    direction_filter: DirectionFilter,
+    scratch: ProjectionScratch,
+    breadth: BreadthSummary,
+    movers_order: Vec<TopicIdx>,
+    last_sort_ms: i64,
+    last_rank_by_topic: Vec<usize>,
+    hover_frozen: bool,
+    sort_dirty: bool,
+    projection_version: u64,
+}
 
-    pub fn category_name(&self, code: &str) -> Option<&LocalizedMarketIndexName> {
-        self.category_names.get(code)
-    }
-
-    pub fn asset_class(&self, id: UniverseId) -> MarketIndexAssetClass {
-        self.asset_classes[id.index()]
-    }
-
-    pub fn price_decimals(&self, id: UniverseId) -> u8 {
-        self.price_decimals[id.index()]
-    }
-
-    pub fn market_id(&self, id: UniverseId) -> Option<&str> {
-        self.market_ids[id.index()].as_deref()
-    }
-
-    pub fn currency(&self, id: UniverseId) -> Option<&str> {
-        self.currencies[id.index()].as_deref()
-    }
-
-    pub fn is_featured(&self, id: UniverseId) -> bool {
-        self.featured[id.index()]
-    }
-
-    pub fn quote(&self, id: UniverseId) -> Option<MarketIndexQuote> {
-        self.quotes[id.index()]
-    }
-
-    pub fn intraday(&self, id: UniverseId) -> &IntradayBuffer {
-        &self.intradays[id.index()]
-    }
-
-    pub fn session(&self, id: UniverseId) -> &ResolvedSessionState {
-        &self.sessions[id.index()]
-    }
-
-    pub fn is_pinned(&self, id: UniverseId) -> bool {
-        self.pinned[id.index()]
-    }
-
-    pub fn quota_status(&self, id: UniverseId) -> QuotaStatus {
-        self.quota_status[id.index()]
-    }
-
-    pub fn item_version(&self, id: UniverseId) -> u64 {
-        self.item_versions[id.index()]
-    }
-
-    pub const fn dirty_bits(&self) -> &DirtyBitset {
-        &self.dirty
-    }
-
-    pub fn clear_dirty_bits(&mut self) {
-        self.dirty.clear_all();
-    }
-
-    pub fn active_topics(&self) -> &Arc<[MarketIndexTopic]> {
-        &self.active_topics
-    }
-
-    pub const fn overflow_count(&self) -> usize {
-        self.overflow_count
-    }
-
-    pub fn projected(&self) -> &[ProjectedRow] {
-        &self.projected
-    }
-
-    pub fn movers_order(&self) -> &[UniverseId] {
-        &self.movers_order
-    }
-
-    pub const fn breadth(&self) -> BreadthSummary {
-        self.breadth
-    }
-
-    pub const fn compare(&self) -> &CompareResolution {
-        &self.compare
+impl MarketIndicesEngine {
+    pub fn new(mut config: MarketIndicesConfig, session_limit: u32) -> Self {
+        config.validate();
+        Self {
+            config,
+            catalog: None,
+            categories: Vec::new(),
+            topics: Vec::new(),
+            code_to_topic: AHashMap::new(),
+            cat_to_idx: AHashMap::new(),
+            selection_topics: Vec::new(),
+            session_limit,
+            active_codes: Vec::new(),
+            calendar_cache: CalendarSessionCache::new(),
+            search_query: SmolStr::new_static(""),
+            category_filter: None,
+            status_filter: StatusFilter::All,
+            direction_filter: DirectionFilter::All,
+            scratch: ProjectionScratch::default(),
+            breadth: BreadthSummary {
+                session_limit,
+                up_ratio: 0.5,
+                ..Default::default()
+            },
+            movers_order: Vec::new(),
+            last_sort_ms: 0,
+            last_rank_by_topic: Vec::new(),
+            hover_frozen: false,
+            sort_dirty: true,
+            projection_version: 0,
+        }
     }
 
     pub const fn projection_version(&self) -> u64 {
         self.projection_version
     }
 
-    pub const fn is_sort_pending_throttle(&self) -> bool {
-        self.sort_pending_throttle
+    pub fn can_skip_project_on_quote(&self) -> bool {
+        self.config.sort.is_none()
+            && self.direction_filter == DirectionFilter::All
+            && self.status_filter == StatusFilter::All
     }
 
-    pub fn sync_universe(
-        &mut self,
-        config: &MarketIndicesConfig,
-        catalog: Option<&MarketIndicesCatalog>,
-        session_limit: Option<u32>,
-        calendar: Option<&CompiledMarketCalendar>,
-        now_ms: UnixMillis,
-        seed_quotes: Option<&AHashMap<MarketIndexTopic, MarketIndexQuote>>,
-        seed_intraday: Option<&AHashMap<MarketIndexTopic, MarketIndexIntradaySeries>>,
-    ) {
-        let mut old_quotes: AHashMap<MarketIndexTopic, MarketIndexQuote> =
-            AHashMap::with_capacity(self.topics.len());
-        let mut old_intradays: AHashMap<MarketIndexTopic, IntradayBuffer> =
-            AHashMap::with_capacity(self.topics.len());
-        for (idx, topic) in self.topics.drain(..).enumerate() {
-            if let Some(q) = self.quotes[idx] {
-                old_quotes.insert(topic.clone(), q);
-            }
-            if !self.intradays[idx].is_empty() || self.intradays[idx].prev_close_price != 0.0 {
-                old_intradays.insert(topic, std::mem::take(&mut self.intradays[idx]));
-            }
-        }
-
-        self.topic_to_id.clear();
-        self.names.clear();
-        self.categories.clear();
-        self.category_names.clear();
-        self.asset_classes.clear();
-        self.price_decimals.clear();
-        self.market_ids.clear();
-        self.currencies.clear();
-        self.featured.clear();
-        self.quotes.clear();
-        self.intradays.clear();
-        self.sessions.clear();
-        self.pinned.clear();
-        self.quota_status.clear();
-        self.item_versions.clear();
-
-        if let Some(cat) = catalog {
-            for c in cat.categories.iter() {
-                self.category_names.insert(c.code.clone(), c.name.clone());
-            }
-        }
-
-        let sel = config.selection();
-        for (idx, item) in sel.iter().enumerate() {
-            let id = UniverseId(idx as u16);
-            self.topics.push(item.topic.clone());
-            self.topic_to_id.insert(item.topic.clone(), id);
-            self.names.push(item.name.clone());
-
-            let desc = catalog.and_then(|c| c.descriptor_of(&item.topic));
-            let cat_code = desc
-                .map(|d| d.category.clone())
-                .unwrap_or_else(|| SmolStr::new_static("other"));
-            let ac = desc.map_or(MarketIndexAssetClass::EquityIndex, |d| d.asset_class);
-            let dec = desc.map_or(2, |d| d.price_decimals);
-            let mic = desc.and_then(|d| d.market_id.clone());
-            let ccy = desc.and_then(|d| d.currency.clone());
-            let feat = desc.is_some_and(|d| d.featured);
-
-            self.categories.push(cat_code);
-            self.asset_classes.push(ac);
-            self.price_decimals.push(dec);
-            self.market_ids.push(mic.clone());
-            self.currencies.push(ccy);
-            self.featured.push(feat);
-
-            let quote = old_quotes
-                .remove(&item.topic)
-                .or_else(|| seed_quotes.and_then(|m| m.get(&item.topic).copied()));
-            let mut intraday = old_intradays
-                .remove(&item.topic)
-                .unwrap_or_else(|| IntradayBuffer::new(ac));
-            if intraday.is_empty()
-                && let Some(wire_series) = seed_intraday.and_then(|m| m.get(&item.topic))
-            {
-                intraday.apply_series(wire_series, ac);
-            }
-            let session = resolve_session_state(
-                calendar,
-                mic.as_deref(),
-                quote.map(|q| q.is_trading),
-                now_ms,
-            );
-            let is_pin = config.is_pinned(&item.topic);
-
-            self.quotes.push(quote);
-            self.intradays.push(intraday);
-            self.sessions.push(session);
-            self.pinned.push(is_pin);
-            self.quota_status.push(QuotaStatus::Active);
-            self.item_versions.push(1);
-        }
-
-        self.recompute_quota_partition(session_limit);
-        self.dirty.set_all(self.topics.len());
-        self.last_sort_eval_ms = None;
-        self.sort_pending_throttle = false;
-        self.projection_dirty = true;
-        self.structural_projection_dirty = true;
-        self.movers_dirty = true;
-        self.compare_initialized = false;
+    pub const fn session_limit(&self) -> u32 {
+        self.session_limit
     }
 
-    pub fn recompute_quota_partition(&mut self, session_limit: Option<u32>) {
-        let count = self.topics.len();
-        let limit = session_limit.map_or(usize::MAX, |l| l as usize);
-
-        self.scratch_ids.clear();
-        for (i, is_pin) in self.pinned.iter().enumerate() {
-            if *is_pin {
-                self.scratch_ids.push(UniverseId(i as u16));
-            }
-        }
-        for (i, is_pin) in self.pinned.iter().enumerate() {
-            if !*is_pin {
-                self.scratch_ids.push(UniverseId(i as u16));
-            }
-        }
-
-        let mut active_list = Vec::with_capacity(count.min(limit));
-        let mut overflow = 0usize;
-        for (rank, &id) in self.scratch_ids.iter().enumerate() {
-            let status = if rank < limit {
-                active_list.push(self.topics[id.index()].clone());
-                QuotaStatus::Active
-            } else {
-                overflow += 1;
-                QuotaStatus::QuotaOverflow
-            };
-            self.quota_status[id.index()] = status;
-        }
-        self.overflow_count = overflow;
-        self.active_topics = active_list.into();
+    pub fn catalog(&self) -> Option<&MarketIndicesCatalog> {
+        self.catalog.as_ref()
     }
 
-    pub fn refresh_sessions(
-        &mut self,
-        calendar: Option<&CompiledMarketCalendar>,
-        now_ms: UnixMillis,
-    ) -> SessionRefreshOutcome {
-        let mut outcome = SessionRefreshOutcome::default();
-        for idx in 0..self.topics.len() {
-            let mic = self.market_ids[idx].as_deref();
-            let q_trading = self.quotes[idx].map(|q| q.is_trading);
-            let next = resolve_session_state(calendar, mic, q_trading, now_ms);
-            let prev = &mut self.sessions[idx];
-            let structural_changed = prev.session_kind != next.session_kind
-                || prev.is_open_like != next.is_open_like
-                || prev.override_kind != next.override_kind
-                || prev.override_reason != next.override_reason
-                || prev.next_status != next.next_status
-                || prev.tz_abbr != next.tz_abbr
-                || prev.has_calendar != next.has_calendar;
-            if structural_changed {
-                *prev = next;
-                self.item_versions[idx] = self.item_versions[idx].wrapping_add(1);
-                self.dirty.set(UniverseId(idx as u16));
-                outcome.status_changed = true;
-            } else if prev.seconds_until_next != next.seconds_until_next
-                || prev.local_hhmm != next.local_hhmm
-            {
-                prev.seconds_until_next = next.seconds_until_next;
-                prev.local_hhmm = next.local_hhmm;
-                outcome.countdown_changed = true;
-            }
-        }
-        if outcome.status_changed {
-            self.projection_dirty = true;
-            self.structural_projection_dirty = true;
-        }
-        outcome
+    pub fn categories(&self) -> &[CatalogCategoryRecord] {
+        &self.categories
     }
 
-    pub fn ingest_intraday_batch(&mut self, batch: &[MarketIndexIntradaySeries]) -> usize {
-        let mut applied = 0usize;
-        for series in batch {
-            let Some(id) = self.id_of_code(series.code.as_str()) else {
-                continue;
-            };
-            let idx = id.index();
-            if self.quota_status[idx] == QuotaStatus::QuotaOverflow {
-                continue;
-            }
-            let ac = self.asset_classes[idx];
-            self.intradays[idx].apply_series(series, ac);
-            self.item_versions[idx] = self.item_versions[idx].wrapping_add(1);
-            self.dirty.set(id);
-            applied += 1;
-        }
-        applied
+    pub fn category(&self, idx: CategoryIdx) -> Option<&CatalogCategoryRecord> {
+        self.categories.get(idx.0 as usize)
     }
 
-    pub fn ingest_quotes(
-        &mut self,
-        incoming: &[(MarketIndexTopic, MarketIndexQuote)],
-        calendar: Option<&CompiledMarketCalendar>,
-        now_ms: UnixMillis,
-    ) -> IngestResult {
-        let mut result = IngestResult::default();
-        for (topic, quote) in incoming {
-            let Some(&id) = self.topic_to_id.get(topic) else {
-                continue;
-            };
-            let idx = id.index();
-            if self.quota_status[idx] == QuotaStatus::QuotaOverflow {
-                continue;
-            }
-            if let Some(prev) = self.quotes[idx] {
-                if prev.timestamp > quote.timestamp || prev == *quote {
-                    continue;
-                }
-                if (quote.last_price - prev.last_price).abs() > 1e-12 {
-                    let dir = if quote.last_price > prev.last_price {
-                        MarketIndexDirection::Up
-                    } else {
-                        MarketIndexDirection::Down
-                    };
-                    result.flashes.push((topic.clone(), dir));
-                }
-            }
-            let ac = self.asset_classes[idx];
-            let prev_open = self.sessions[idx].is_open_like;
-            let prev_cal = self.sessions[idx].has_calendar;
-            self.quotes[idx] = Some(*quote);
-            self.intradays[idx].ingest_quote(quote, ac);
-            let next_sess = resolve_session_state(
-                calendar,
-                self.market_ids[idx].as_deref(),
-                Some(quote.is_trading),
-                now_ms,
-            );
-            if next_sess.is_open_like != prev_open || next_sess.has_calendar != prev_cal {
-                self.structural_projection_dirty = true;
-            }
-            self.sessions[idx] = next_sess;
-            self.item_versions[idx] = self.item_versions[idx].wrapping_add(1);
-            self.dirty.set(id);
-            result.updated_count += 1;
-        }
-        if result.updated_count > 0 {
-            self.projection_dirty = true;
-            self.movers_dirty = true;
-        }
-        result
+    pub fn category_idx_by_code(&self, code: &str) -> Option<CategoryIdx> {
+        self.cat_to_idx.get(code).copied()
     }
 
-    pub fn mark_projection_dirty(&mut self, force_sort_now: bool) {
-        self.projection_dirty = true;
-        self.structural_projection_dirty = true;
-        if force_sort_now {
-            self.last_sort_eval_ms = None;
-            self.sort_pending_throttle = false;
-        }
+    pub fn topics(&self) -> &[TopicRecord] {
+        &self.topics
     }
 
-    pub fn project_if_needed(
-        &mut self,
-        config: &MarketIndicesConfig,
-        filter: &MarketIndicesFilter,
-        locale: Locale,
-        now_ms: UnixMillis,
-        force: bool,
-    ) -> bool {
-        let now_i64 = now_ms.as_i64();
-        let throttle_ready = match (config.sort, self.last_sort_eval_ms) {
-            (Some(_), Some(prev)) => now_i64.saturating_sub(prev) >= SORT_THROTTLE_MS,
-            _ => true,
-        };
-        if !force && !self.projection_dirty && !(self.sort_pending_throttle && throttle_ready) {
+    pub fn topic(&self, idx: TopicIdx) -> Option<&TopicRecord> {
+        self.topics.get(idx.0 as usize)
+    }
+
+    pub fn topic_by_code(&self, code: &str) -> Option<&TopicRecord> {
+        self.code_to_topic
+            .get(code)
+            .and_then(|&idx| self.topics.get(idx.0 as usize))
+    }
+
+    pub fn topic_idx_by_code(&self, code: &str) -> Option<TopicIdx> {
+        self.code_to_topic.get(code).copied()
+    }
+
+    pub fn active_codes(&self) -> &[SmolStr] {
+        &self.active_codes
+    }
+
+    pub fn search_query(&self) -> &str {
+        self.search_query.as_str()
+    }
+
+    pub const fn category_filter(&self) -> Option<CategoryIdx> {
+        self.category_filter
+    }
+
+    pub const fn status_filter(&self) -> StatusFilter {
+        self.status_filter
+    }
+
+    pub const fn direction_filter(&self) -> DirectionFilter {
+        self.direction_filter
+    }
+
+    pub const fn projection(&self) -> &ProjectionScratch {
+        &self.scratch
+    }
+
+    pub const fn breadth(&self) -> &BreadthSummary {
+        &self.breadth
+    }
+
+    pub fn movers_order(&self) -> &[TopicIdx] {
+        &self.movers_order
+    }
+
+    pub const fn calendar_cache(&self) -> &CalendarSessionCache {
+        &self.calendar_cache
+    }
+
+    pub fn has_active_filter(&self) -> bool {
+        !self.search_query.trim().is_empty()
+            || self.category_filter.is_some()
+            || self.status_filter != StatusFilter::All
+            || self.direction_filter != DirectionFilter::All
+    }
+
+    pub fn active_filter_count(&self) -> usize {
+        usize::from(self.category_filter.is_some())
+            + usize::from(self.status_filter != StatusFilter::All)
+            + usize::from(self.direction_filter != DirectionFilter::All)
+    }
+
+    pub fn set_search_query(&mut self, query: SmolStr) -> bool {
+        if self.search_query == query {
             return false;
         }
-
-        let order_invariant_to_quotes = !force
-            && !self.structural_projection_dirty
-            && !self.sort_pending_throttle
-            && filter.direction == DirectionFilter::All
-            && config
-                .sort
-                .is_none_or(|s| s.column == MarketIndicesSortColumn::Name);
-        if order_invariant_to_quotes {
-            self.recompute_breadth_for_filtered();
-            self.projection_dirty = false;
-            if config.view == MarketIndicesView::Compare {
-                self.ensure_movers_sorted();
-            } else {
-                self.movers_dirty = true;
-            }
-            return false;
-        }
-
-        std::mem::swap(&mut self.prev_projected_scratch, &mut self.projected);
-        self.project_now(config, filter, locale, now_ms, throttle_ready || force);
-        self.projection_dirty = false;
-        self.structural_projection_dirty = false;
-        let order_changed = self.projected != self.prev_projected_scratch;
-        if order_changed {
-            self.projection_version = self.projection_version.wrapping_add(1);
-        }
-        force || order_changed
-    }
-
-    fn recompute_breadth_for_filtered(&mut self) {
-        let mut breadth = BreadthSummary {
-            active_count: self.breadth.active_count,
-            overflow_count: self.breadth.overflow_count,
-            ..BreadthSummary::default()
-        };
-        let mut best_gainer: Option<(UniverseId, f64)> = None;
-        let mut best_loser: Option<(UniverseId, f64)> = None;
-        for &id in &self.movers_order {
-            let idx = id.index();
-            let sess = &self.sessions[idx];
-            breadth.total += 1;
-            if sess.has_calendar {
-                breadth.total_calendar_markets += 1;
-                if sess.is_open_like {
-                    breadth.open_markets += 1;
-                }
-            }
-            if let Some(q) = self.quotes[idx] {
-                let ac = self.asset_classes[idx];
-                match q.direction(ac) {
-                    MarketIndexDirection::Up => breadth.up += 1,
-                    MarketIndexDirection::Flat => breadth.flat += 1,
-                    MarketIndexDirection::Down => breadth.down += 1,
-                }
-                if breadth
-                    .latest_ts_ms
-                    .is_none_or(|prev| q.timestamp.as_i64() > prev.as_i64())
-                {
-                    breadth.latest_ts_ms = Some(q.timestamp);
-                }
-                let norm = normalized_move(q, ac);
-                if best_gainer.is_none_or(|(_, best)| norm > best) {
-                    best_gainer = Some((id, norm));
-                }
-                if best_loser.is_none_or(|(_, best)| norm < best) {
-                    best_loser = Some((id, norm));
-                }
-            } else {
-                breadth.flat += 1;
-            }
-        }
-        breadth.top_gainer = best_gainer.map(|(id, _)| id);
-        breadth.top_loser = best_loser.map(|(id, _)| id);
-        self.breadth = breadth;
-    }
-
-    pub fn ensure_movers_sorted(&mut self) {
-        if !self.movers_dirty {
-            return;
-        }
-        self.movers_dirty = false;
-        let quotes = &self.quotes;
-        self.movers_order.sort_by(|&a, &b| {
-            let na = quotes[a.index()].map_or(f64::NEG_INFINITY, |q| {
-                q.change_percent().unwrap_or(f64::NEG_INFINITY)
-            });
-            let nb = quotes[b.index()].map_or(f64::NEG_INFINITY, |q| {
-                q.change_percent().unwrap_or(f64::NEG_INFINITY)
-            });
-            nb.total_cmp(&na).then_with(|| a.0.cmp(&b.0))
-        });
-    }
-
-    fn project_now(
-        &mut self,
-        config: &MarketIndicesConfig,
-        filter: &MarketIndicesFilter,
-        locale: Locale,
-        now_ms: UnixMillis,
-        allow_sort: bool,
-    ) {
-        let trimmed = filter.search.trim();
-        let needle_lower = if trimmed.is_empty() {
-            String::new()
-        } else {
-            trimmed.to_lowercase()
-        };
-        let needle_is_ascii = needle_lower.is_ascii();
-        let mut prev_rank: AHashMap<UniverseId, usize> = if config.sort.is_some() && !allow_sort {
-            AHashMap::with_capacity(self.prev_projected_scratch.len())
-        } else {
-            AHashMap::new()
-        };
-        if config.sort.is_some() && !allow_sort {
-            let mut rank = 0usize;
-            for row in &self.prev_projected_scratch {
-                if let ProjectedRow::Item(id) = row {
-                    prev_rank.insert(*id, rank);
-                    rank += 1;
-                }
-            }
-        }
-
-        self.scratch_ids.clear();
-        self.movers_order.clear();
-
-        let mut breadth = BreadthSummary::default();
-        let mut best_gainer: Option<(UniverseId, f64)> = None;
-        let mut best_loser: Option<(UniverseId, f64)> = None;
-
-        for idx in 0..self.topics.len() {
-            let id = UniverseId(idx as u16);
-            if self.quota_status[idx] == QuotaStatus::Active {
-                breadth.active_count += 1;
-            } else {
-                breadth.overflow_count += 1;
-            }
-
-            if let Some(ref cat_filter) = filter.category
-                && &self.categories[idx] != cat_filter
-            {
-                continue;
-            }
-            let sess = &self.sessions[idx];
-            match filter.status {
-                StatusFilter::All => {}
-                StatusFilter::Open if !sess.is_open_like => continue,
-                StatusFilter::Closed if sess.is_open_like => continue,
-                _ => {}
-            }
-            let q_opt = self.quotes[idx];
-            let ac = self.asset_classes[idx];
-            let dir = q_opt.map_or(MarketIndexDirection::Flat, |q| q.direction(ac));
-            match filter.direction {
-                DirectionFilter::All => {}
-                DirectionFilter::Up if dir != MarketIndexDirection::Up => continue,
-                DirectionFilter::Down if dir != MarketIndexDirection::Down => continue,
-                _ => {}
-            }
-            if !needle_lower.is_empty() {
-                let code_hit = contains_icase(
-                    self.topics[idx].code(),
-                    needle_lower.as_str(),
-                    needle_is_ascii,
-                );
-                let name_en_hit = code_hit
-                    || contains_icase(
-                        self.names[idx].en.as_str(),
-                        needle_lower.as_str(),
-                        needle_is_ascii,
-                    );
-                let name_zh_hit = name_en_hit
-                    || contains_icase(
-                        self.names[idx].zh.as_str(),
-                        needle_lower.as_str(),
-                        needle_is_ascii,
-                    );
-                let cat_hit = name_zh_hit
-                    || contains_icase(
-                        self.categories[idx].as_str(),
-                        needle_lower.as_str(),
-                        needle_is_ascii,
-                    );
-                if !cat_hit {
-                    continue;
-                }
-            }
-
-            self.scratch_ids.push(id);
-            self.movers_order.push(id);
-
-            breadth.total += 1;
-            if sess.has_calendar {
-                breadth.total_calendar_markets += 1;
-                if sess.is_open_like {
-                    breadth.open_markets += 1;
-                }
-            }
-            if let Some(q) = q_opt {
-                match dir {
-                    MarketIndexDirection::Up => breadth.up += 1,
-                    MarketIndexDirection::Flat => breadth.flat += 1,
-                    MarketIndexDirection::Down => breadth.down += 1,
-                }
-                if breadth
-                    .latest_ts_ms
-                    .is_none_or(|prev| q.timestamp.as_i64() > prev.as_i64())
-                {
-                    breadth.latest_ts_ms = Some(q.timestamp);
-                }
-                let norm = normalized_move(q, ac);
-                if best_gainer.is_none_or(|(_, best)| norm > best) {
-                    best_gainer = Some((id, norm));
-                }
-                if best_loser.is_none_or(|(_, best)| norm < best) {
-                    best_loser = Some((id, norm));
-                }
-            } else {
-                breadth.flat += 1;
-            }
-        }
-
-        breadth.top_gainer = best_gainer.map(|(id, _)| id);
-        breadth.top_loser = best_loser.map(|(id, _)| id);
-        self.breadth = breadth;
-
-        self.movers_dirty = true;
-        if config.view == MarketIndicesView::Compare {
-            self.ensure_movers_sorted();
-        }
-
-        let mut pinned_rank: AHashMap<UniverseId, usize> =
-            AHashMap::with_capacity(config.pinned.len());
-        for (rank, topic) in config.pinned.iter().enumerate() {
-            if let Some(id) = self.id_of(topic) {
-                pinned_rank.insert(id, rank);
-            }
-        }
-
-        if let Some(sort) = config.sort {
-            if allow_sort {
-                self.last_sort_eval_ms = Some(now_ms.as_i64());
-                self.sort_pending_throttle = false;
-            } else {
-                self.sort_pending_throttle = true;
-            }
-            if allow_sort {
-                self.sort_ids_in_place(sort, &pinned_rank, locale);
-            } else if !prev_rank.is_empty() {
-                self.scratch_ids.sort_by(|&a, &b| {
-                    let ra = prev_rank.get(&a).copied().unwrap_or(usize::MAX);
-                    let rb = prev_rank.get(&b).copied().unwrap_or(usize::MAX);
-                    ra.cmp(&rb).then_with(|| a.0.cmp(&b.0))
-                });
-            }
-        } else {
-            self.sort_pending_throttle = false;
-            self.scratch_ids.sort_by(|&a, &b| {
-                let pa = pinned_rank.get(&a).copied();
-                let pb = pinned_rank.get(&b).copied();
-                match (pa, pb) {
-                    (Some(ra), Some(rb)) => ra.cmp(&rb),
-                    (Some(_), None) => Ordering::Less,
-                    (None, Some(_)) => Ordering::Greater,
-                    (None, None) => a.0.cmp(&b.0),
-                }
-            });
-        }
-
-        self.projected.clear();
-        if config.group_by_category && filter.category.is_none() {
-            self.scratch_groups.clear();
-            for &id in &self.scratch_ids {
-                let cat = &self.categories[id.index()];
-                if let Some((_, list)) = self.scratch_groups.iter_mut().find(|(c, _)| c == cat) {
-                    list.push(id);
-                } else {
-                    self.scratch_groups.push((cat.clone(), vec![id]));
-                }
-            }
-            for (cat_code, ids) in &self.scratch_groups {
-                let cat_name = self
-                    .category_names
-                    .get(cat_code)
-                    .cloned()
-                    .unwrap_or_else(|| LocalizedMarketIndexName {
-                        en: cat_code.clone(),
-                        zh: cat_code.clone(),
-                    });
-                let collapsed = config.is_category_collapsed(cat_code.as_str());
-                self.projected.push(ProjectedRow::CategoryHeader {
-                    code: cat_code.clone(),
-                    name: cat_name,
-                    count: ids.len(),
-                    collapsed,
-                });
-                if !collapsed {
-                    for &id in ids {
-                        self.projected.push(ProjectedRow::Item(id));
-                    }
-                }
-            }
-        } else {
-            for &id in &self.scratch_ids {
-                self.projected.push(ProjectedRow::Item(id));
-            }
-        }
-    }
-
-    fn sort_ids_in_place(
-        &mut self,
-        sort: MarketIndicesSort,
-        pinned_rank: &AHashMap<UniverseId, usize>,
-        locale: Locale,
-    ) {
-        let quotes = &self.quotes;
-        let names = &self.names;
-        let sessions = &self.sessions;
-        let asset_classes = &self.asset_classes;
-        self.scratch_ids.sort_by(|&a, &b| {
-            let pa = pinned_rank.get(&a).copied();
-            let pb = pinned_rank.get(&b).copied();
-            let pin_cmp = match (pa, pb) {
-                (Some(ra), Some(rb)) => ra.cmp(&rb),
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (None, None) => Ordering::Equal,
-            };
-            if pin_cmp != Ordering::Equal {
-                return pin_cmp;
-            }
-
-            let ord = match sort.column {
-                MarketIndicesSortColumn::Name => names[a.index()]
-                    .get(locale)
-                    .cmp(names[b.index()].get(locale)),
-                MarketIndicesSortColumn::Latest => {
-                    let va = quotes[a.index()].map_or(f64::NAN, |q| q.last_price);
-                    let vb = quotes[b.index()].map_or(f64::NAN, |q| q.last_price);
-                    cmp_opt_f64(va, vb, sort.direction)
-                }
-                MarketIndicesSortColumn::Change => {
-                    let va =
-                        quotes[a.index()].map_or(f64::NAN, |q| q.change(asset_classes[a.index()]));
-                    let vb =
-                        quotes[b.index()].map_or(f64::NAN, |q| q.change(asset_classes[b.index()]));
-                    cmp_opt_f64(va, vb, sort.direction)
-                }
-                MarketIndicesSortColumn::ChangePercent => {
-                    let va = quotes[a.index()]
-                        .and_then(|q| q.change_percent())
-                        .unwrap_or(f64::NAN);
-                    let vb = quotes[b.index()]
-                        .and_then(|q| q.change_percent())
-                        .unwrap_or(f64::NAN);
-                    cmp_opt_f64(va, vb, sort.direction)
-                }
-                MarketIndicesSortColumn::Status => {
-                    let sa = sessions[a.index()].is_open_like as u8;
-                    let sb = sessions[b.index()].is_open_like as u8;
-                    match sort.direction {
-                        SortDirection::Desc => sb.cmp(&sa),
-                        SortDirection::Asc => sa.cmp(&sb),
-                    }
-                }
-                MarketIndicesSortColumn::UpdatedAt => {
-                    let ta = quotes[a.index()].map_or(-1, |q| q.timestamp.as_i64());
-                    let tb = quotes[b.index()].map_or(-1, |q| q.timestamp.as_i64());
-                    match sort.direction {
-                        SortDirection::Desc => tb.cmp(&ta),
-                        SortDirection::Asc => ta.cmp(&tb),
-                    }
-                }
-            };
-            let directed = if matches!(sort.column, MarketIndicesSortColumn::Name) {
-                match sort.direction {
-                    SortDirection::Asc => ord,
-                    SortDirection::Desc => ord.reverse(),
-                }
-            } else {
-                ord
-            };
-            directed.then_with(|| a.0.cmp(&b.0))
-        });
-    }
-
-    pub fn resolve_compare(&mut self, config: &MarketIndicesConfig) {
-        self.resolve_compare_inner(config, true);
-    }
-
-    pub fn resolve_compare_if_needed(&mut self, config: &MarketIndicesConfig) -> bool {
-        self.resolve_compare_inner(config, false)
-    }
-
-    fn resolve_compare_inner(&mut self, config: &MarketIndicesConfig, force: bool) -> bool {
-        let mut chosen = [UniverseId(0); MAX_COMPARE_SERIES];
-        let mut chosen_len = 0usize;
-        for topic in &config.compare_topics {
-            if let Some(id) = self.id_of(topic)
-                && !chosen[..chosen_len].contains(&id)
-            {
-                chosen[chosen_len] = id;
-                chosen_len += 1;
-                if chosen_len >= MAX_COMPARE_SERIES {
-                    break;
-                }
-            }
-        }
-        if chosen_len == 0 {
-            for (idx, is_pin) in self.pinned.iter().enumerate() {
-                if *is_pin && self.quota_status[idx] == QuotaStatus::Active {
-                    let id = UniverseId(idx as u16);
-                    if !chosen[..chosen_len].contains(&id) {
-                        chosen[chosen_len] = id;
-                        chosen_len += 1;
-                    }
-                    if chosen_len >= MAX_COMPARE_SERIES {
-                        break;
-                    }
-                }
-            }
-            for (idx, status) in self.quota_status.iter().enumerate().take(self.topics.len()) {
-                if chosen_len >= MAX_COMPARE_SERIES {
-                    break;
-                }
-                if *status == QuotaStatus::Active {
-                    let id = UniverseId(idx as u16);
-                    if !chosen[..chosen_len].contains(&id) {
-                        chosen[chosen_len] = id;
-                        chosen_len += 1;
-                    }
-                }
-            }
-        }
-
-        let mut next_key = [CompareSeriesKey {
-            id: UniverseId(0),
-            intraday_version: 0,
-            quote_ts: None,
-            quote_last_bits: 0,
-        }; MAX_COMPARE_SERIES];
-        for (slot, &id) in next_key[..chosen_len]
-            .iter_mut()
-            .zip(chosen[..chosen_len].iter())
-        {
-            let idx = id.index();
-            *slot = CompareSeriesKey {
-                id,
-                intraday_version: self.intradays[idx].version(),
-                quote_ts: self.quotes[idx].map(|q| q.timestamp.as_i64()),
-                quote_last_bits: self.quotes[idx].map_or(0, |q| q.last_price.to_bits()),
-            };
-        }
-        if !force
-            && self.compare_initialized
-            && self.compare_key_len == chosen_len
-            && self.compare_key[..chosen_len] == next_key[..chosen_len]
-        {
-            return false;
-        }
-        self.compare_key = next_key;
-        self.compare_key_len = chosen_len;
-        self.compare_initialized = true;
-
-        let mut series = Vec::with_capacity(chosen_len);
-        let mut has_bond_yield = false;
-        let mut min_norm = f64::INFINITY;
-        let mut max_norm = f64::NEG_INFINITY;
-
-        for (color_index, &id) in chosen[..chosen_len].iter().enumerate() {
-            let idx = id.index();
-            let ac = self.asset_classes[idx];
-            let is_bond_yield = ac == MarketIndexAssetClass::BondYield;
-            if is_bond_yield {
-                has_bond_yield = true;
-            }
-            let buf = &self.intradays[idx];
-            let version = buf.version();
-            let mut pts = Vec::with_capacity(buf.len().max(1));
-
-            let fallback_prev = self.quotes[idx].map_or(0.0, |q| q.prev_close_price);
-            let raw_prev = if buf.prev_close_price.is_finite() && buf.prev_close_price != 0.0 {
-                buf.prev_close_price
-            } else {
-                fallback_prev
-            };
-            let first_pt = buf.points().front().map(|p| p.price);
-            let baseline = if is_bond_yield {
-                if raw_prev.is_finite() && raw_prev != 0.0 {
-                    Some(raw_prev)
-                } else {
-                    first_pt.filter(|p| p.is_finite())
-                }
-            } else if raw_prev.is_finite() && raw_prev > 0.0 {
-                Some(raw_prev)
-            } else {
-                first_pt.filter(|p| p.is_finite() && *p > 0.0)
-            };
-
-            if let Some(base) = baseline {
-                for pt in buf.points() {
-                    let norm = if is_bond_yield {
-                        (pt.price - base) * 100.0
-                    } else {
-                        ((pt.price - base) / base) * 100.0
-                    };
-                    if norm.is_finite() {
-                        min_norm = min_norm.min(norm);
-                        max_norm = max_norm.max(norm);
-                        pts.push((pt.timestamp_ms.as_i64(), norm));
-                    }
-                }
-                if pts.is_empty()
-                    && let Some(q) = self.quotes[idx]
-                {
-                    let norm = if is_bond_yield {
-                        (q.last_price - base) * 100.0
-                    } else {
-                        ((q.last_price - base) / base) * 100.0
-                    };
-                    if norm.is_finite() {
-                        min_norm = min_norm.min(norm);
-                        max_norm = max_norm.max(norm);
-                        pts.push((q.timestamp.as_i64(), norm));
-                    }
-                }
-            }
-
-            let last_norm_value = pts.last().map_or(0.0, |(_, v)| *v);
-            series.push(CompareSeries {
-                id,
-                color_index,
-                is_bond_yield,
-                version,
-                points: pts,
-                last_norm_value,
-            });
-        }
-
-        if !min_norm.is_finite() || !max_norm.is_finite() {
-            min_norm = -1.0;
-            max_norm = 1.0;
-        } else {
-            min_norm = min_norm.min(0.0);
-            max_norm = max_norm.max(0.0);
-            if (max_norm - min_norm).abs() < 1e-6 {
-                min_norm -= 0.5;
-                max_norm += 0.5;
-            }
-        }
-
-        self.compare_revision = self.compare_revision.wrapping_add(1);
-        self.compare = CompareResolution {
-            revision: self.compare_revision,
-            series,
-            has_bond_yield,
-            min_norm,
-            max_norm,
-        };
+        self.search_query = query;
+        self.sort_dirty = true;
         true
     }
 
-    pub fn trim_selection_to_quota(
-        &self,
-        selection: &[SelectedMarketIndex],
-        limit: u32,
-    ) -> Vec<SelectedMarketIndex> {
-        let cap = limit as usize;
-        let mut out = Vec::with_capacity(cap.min(selection.len()));
-        for (idx, item) in selection.iter().enumerate() {
-            if out.len() >= cap {
-                break;
-            }
-            if idx < self.pinned.len() && self.pinned[idx] {
-                out.push(item.clone());
-            }
-        }
-        for (idx, item) in selection.iter().enumerate() {
-            if out.len() >= cap {
-                break;
-            }
-            if idx >= self.pinned.len() || !self.pinned[idx] {
-                out.push(item.clone());
-            }
-        }
-        out
-    }
-
-    pub fn ordered_item_ids(&self) -> Vec<UniverseId> {
-        self.projected
-            .iter()
-            .filter_map(|row| match row {
-                ProjectedRow::Item(id) => Some(*id),
-                ProjectedRow::CategoryHeader { .. } => None,
-            })
-            .collect()
-    }
-}
-
-fn contains_icase(haystack: &str, needle_lower: &str, needle_is_ascii: bool) -> bool {
-    if needle_is_ascii && haystack.is_ascii() {
-        let hb = haystack.as_bytes();
-        let nb = needle_lower.as_bytes();
-        if nb.len() > hb.len() {
+    pub fn set_category_filter(&mut self, cat: Option<CategoryIdx>) -> bool {
+        if self.category_filter == cat {
             return false;
         }
-        return hb
-            .windows(nb.len())
-            .any(|w| w.iter().zip(nb).all(|(a, b)| a.to_ascii_lowercase() == *b));
+        self.category_filter = cat;
+        self.sort_dirty = true;
+        true
     }
-    haystack.to_lowercase().contains(needle_lower)
+
+    pub fn set_status_filter(&mut self, filter: StatusFilter) -> bool {
+        if self.status_filter == filter {
+            return false;
+        }
+        self.status_filter = filter;
+        self.sort_dirty = true;
+        true
+    }
+
+    pub fn set_direction_filter(&mut self, filter: DirectionFilter) -> bool {
+        if self.direction_filter == filter {
+            return false;
+        }
+        self.direction_filter = filter;
+        self.sort_dirty = true;
+        true
+    }
+
+    pub fn reset_filters(&mut self) -> bool {
+        let had = self.has_active_filter();
+        self.search_query = SmolStr::new_static("");
+        self.category_filter = None;
+        self.status_filter = StatusFilter::All;
+        self.direction_filter = DirectionFilter::All;
+        self.sort_dirty = true;
+        had
+    }
+
+    pub fn set_hover_frozen(&mut self, frozen: bool) {
+        self.hover_frozen = frozen;
+    }
+
+    pub fn set_session_limit(&mut self, limit: u32) -> bool {
+        self.session_limit = limit;
+        self.recompute_quota()
+    }
+
+    pub fn set_catalog(&mut self, catalog: MarketIndicesCatalog) -> bool {
+        let mut prev_quotes: AHashMap<
+            SmolStr,
+            (
+                Option<ComputedQuote>,
+                Option<MarketIndexQuote>,
+                IntradayBuffer,
+            ),
+        > = AHashMap::with_capacity(self.topics.len());
+        for rec in self.topics.drain(..) {
+            if rec.quote.is_some() || !rec.intraday.points.is_empty() {
+                prev_quotes.insert(rec.code, (rec.quote, rec.raw_quote, rec.intraday));
+            }
+        }
+
+        self.categories.clear();
+        self.cat_to_idx.clear();
+        for (idx, cat) in catalog.categories.iter().enumerate() {
+            let cat_idx = CategoryIdx(idx as u16);
+            self.cat_to_idx.insert(cat.code.clone(), cat_idx);
+            self.categories.push(CatalogCategoryRecord {
+                idx: cat_idx,
+                code: cat.code.clone(),
+                name: cat.name.clone(),
+            });
+        }
+
+        self.code_to_topic.clear();
+        self.topics.reserve(catalog.indices.len());
+        for (idx, def) in catalog.indices.iter().enumerate() {
+            let topic_idx = TopicIdx(idx as u32);
+            let category_idx = self.cat_to_idx.get(def.category.as_str()).copied();
+            let (quote, raw_quote, intraday) = prev_quotes.remove(def.code.as_str()).unwrap_or((
+                None,
+                None,
+                IntradayBuffer::default(),
+            ));
+            let quote_trading = raw_quote.as_ref().map(|q| q.is_trading);
+            let session = self
+                .calendar_cache
+                .resolve(def.market_id.as_deref(), quote_trading);
+            self.code_to_topic.insert(def.code.clone(), topic_idx);
+            self.topics.push(TopicRecord {
+                idx: topic_idx,
+                code: def.code.clone(),
+                category_code: def.category.clone(),
+                category_idx,
+                name: def.name.clone(),
+                asset_class: def.asset_class,
+                price_decimals: def.price_decimals,
+                market_id: def.market_id.clone(),
+                currency: def.currency.clone(),
+                featured: def.featured,
+                selected: false,
+                pinned: false,
+                in_compare: false,
+                quota: QuotaStatus::Active,
+                quote,
+                raw_quote,
+                intraday,
+                session,
+            });
+        }
+
+        self.last_rank_by_topic
+            .resize(self.topics.len(), usize::MAX);
+        self.last_rank_by_topic.fill(usize::MAX);
+        self.catalog = Some(catalog);
+        self.sync_topic_flags_from_config();
+        self.sort_dirty = true;
+        self.recompute_quota()
+    }
+
+    pub fn apply_warm(&mut self, warm: crate::model::MarketIndicesWarm) {
+        self.session_limit = warm.session_limit;
+        if let Some(catalog) = warm.catalog {
+            let _ = self.set_catalog(catalog);
+        }
+        for (code, q) in warm.quotes {
+            if let Some(&idx) = self.code_to_topic.get(code.as_str())
+                && let Some(rec) = self.topics.get_mut(idx.0 as usize)
+            {
+                let next_ver = rec.quote.map_or(1, |c| c.version.wrapping_add(1).max(1));
+                if let Some(cq) = ComputedQuote::from_quote(&q, rec.asset_class, next_ver) {
+                    rec.session = self
+                        .calendar_cache
+                        .resolve(rec.market_id.as_deref(), Some(q.is_trading));
+                    rec.quote = Some(cq);
+                    rec.raw_quote = Some(q);
+                }
+            }
+        }
+        for (code, series) in warm.intraday {
+            if let Some(&idx) = self.code_to_topic.get(code.as_str())
+                && let Some(rec) = self.topics.get_mut(idx.0 as usize)
+            {
+                rec.intraday.apply_series(&series);
+            }
+        }
+        self.sort_dirty = true;
+    }
+
+    pub fn snapshot_warm(&self, account_id: Option<SmolStr>) -> crate::model::MarketIndicesWarm {
+        let mut quotes = AHashMap::new();
+        let mut intraday = AHashMap::new();
+        for rec in &self.topics {
+            if !rec.selected {
+                continue;
+            }
+            if let Some(q) = &rec.raw_quote {
+                quotes.insert(rec.code.clone(), q.clone());
+            }
+            if !rec.intraday.points.is_empty() {
+                intraday.insert(rec.code.clone(), rec.intraday.to_series(rec.code.clone()));
+            }
+        }
+        crate::model::MarketIndicesWarm {
+            account_id,
+            catalog: self.catalog.clone(),
+            session_limit: self.session_limit,
+            quotes,
+            intraday,
+            selection_codes: self
+                .config
+                .selection
+                .iter()
+                .map(|e| e.code.clone())
+                .collect(),
+        }
+    }
+
+    pub fn sync_topic_flags_from_config(&mut self) {
+        self.config.validate();
+        for rec in &mut self.topics {
+            rec.selected = false;
+            rec.pinned = false;
+            rec.in_compare = false;
+        }
+        self.selection_topics.clear();
+        for entry in &self.config.selection {
+            if let Some(&idx) = self.code_to_topic.get(entry.code.as_str())
+                && let Some(rec) = self.topics.get_mut(idx.0 as usize)
+            {
+                rec.selected = true;
+                self.selection_topics.push(idx);
+            }
+        }
+        for code in &self.config.pinned {
+            if let Some(&idx) = self.code_to_topic.get(code.as_str())
+                && let Some(rec) = self.topics.get_mut(idx.0 as usize)
+                && rec.selected
+            {
+                rec.pinned = true;
+            }
+        }
+        for code in &self.config.compare_topics {
+            if let Some(&idx) = self.code_to_topic.get(code.as_str())
+                && let Some(rec) = self.topics.get_mut(idx.0 as usize)
+                && rec.selected
+            {
+                rec.in_compare = true;
+            }
+        }
+    }
+
+    pub fn recompute_quota(&mut self) -> bool {
+        let limit = self.session_limit as usize;
+        let mut next_active = Vec::with_capacity(limit.min(self.selection_topics.len()));
+        let mut remaining = limit;
+
+        for &idx in &self.selection_topics {
+            let rec = &mut self.topics[idx.0 as usize];
+            rec.quota = QuotaStatus::Overflow;
+            if rec.pinned && remaining > 0 {
+                rec.quota = QuotaStatus::Active;
+                next_active.push(rec.code.clone());
+                remaining -= 1;
+            }
+        }
+        for &idx in &self.selection_topics {
+            let rec = &mut self.topics[idx.0 as usize];
+            if !rec.pinned && remaining > 0 {
+                rec.quota = QuotaStatus::Active;
+                next_active.push(rec.code.clone());
+                remaining -= 1;
+            }
+        }
+
+        let changed = self.active_codes != next_active;
+        self.active_codes = next_active;
+        changed
+    }
+
+    pub fn ingest_quote(
+        &mut self,
+        quote: MarketIndexQuote,
+        now_s: f64,
+        reduce_motion: bool,
+        flash: &mut TickFlashTracker,
+    ) -> Option<TopicIdx> {
+        let &idx = self.code_to_topic.get(quote.code.as_str())?;
+        let rec = &mut self.topics[idx.0 as usize];
+        let prev_price = rec.quote.map(|q| q.last_price);
+        let next_ver = rec.quote.map_or(1, |q| q.version.wrapping_add(1).max(1));
+        let computed = ComputedQuote::from_quote(&quote, rec.asset_class, next_ver)?;
+
+        if let Some(prev) = prev_price
+            && (computed.last_price - prev).abs() > 1e-12
+        {
+            flash.trigger(idx, computed.last_price > prev, now_s, reduce_motion);
+        }
+
+        rec.intraday.push_quote(&computed, rec.asset_class);
+        rec.session = self
+            .calendar_cache
+            .resolve(rec.market_id.as_deref(), Some(quote.is_trading));
+        rec.quote = Some(computed);
+        rec.raw_quote = Some(quote);
+        Some(idx)
+    }
+
+    pub fn ingest_intraday(&mut self, series: MarketIndexIntradaySeries) -> Option<TopicIdx> {
+        let &idx = self.code_to_topic.get(series.code.as_str())?;
+        let rec = &mut self.topics[idx.0 as usize];
+        rec.intraday.apply_series(&series);
+        Some(idx)
+    }
+
+    pub fn refresh_sessions(&mut self, cal_state: &MarketCalendarState, now_sec: i64) -> bool {
+        if !self.calendar_cache.refresh_if_needed(cal_state, now_sec) {
+            return false;
+        }
+        for rec in &mut self.topics {
+            let quote_trading = rec.raw_quote.as_ref().map(|q| q.is_trading);
+            rec.session = self
+                .calendar_cache
+                .resolve(rec.market_id.as_deref(), quote_trading);
+        }
+        true
+    }
+
+    pub fn add_featured_defaults(&mut self) -> bool {
+        let limit = (self.session_limit as usize).min(MAX_SELECTION_COUNT);
+        if limit == 0 {
+            return false;
+        }
+        let mut next = Vec::new();
+        for rec in &self.topics {
+            if rec.featured && next.len() < limit {
+                next.push(SelectedIndexEntry {
+                    code: rec.code.clone(),
+                    name: rec.name.clone(),
+                });
+            }
+        }
+        if next.is_empty() {
+            return false;
+        }
+        self.config.selection = next;
+        self.config.validate();
+        self.sync_topic_flags_from_config();
+        let _ = self.recompute_quota();
+        self.sort_dirty = true;
+        true
+    }
+
+    pub fn trim_to_limit(&mut self) -> bool {
+        let limit = self.session_limit as usize;
+        if self.config.selection.len() <= limit {
+            return false;
+        }
+        let active_set: AHashSet<SmolStr> = self.active_codes.iter().cloned().collect();
+        self.config
+            .selection
+            .retain(|entry| active_set.contains(entry.code.as_str()));
+        self.config.validate();
+        self.sync_topic_flags_from_config();
+        let _ = self.recompute_quota();
+        self.sort_dirty = true;
+        true
+    }
+
+    pub fn toggle_pin(&mut self, topic: TopicIdx) -> bool {
+        let Some(rec) = self.topics.get(topic.0 as usize) else {
+            return false;
+        };
+        if !rec.selected {
+            return false;
+        }
+        let code = rec.code.clone();
+        if let Some(pos) = self.config.pinned.iter().position(|c| c == &code) {
+            self.config.pinned.remove(pos);
+        } else {
+            self.config.pinned.push(code);
+        }
+        self.sync_topic_flags_from_config();
+        let _ = self.recompute_quota();
+        self.sort_dirty = true;
+        true
+    }
+
+    pub fn toggle_compare(&mut self, topic: TopicIdx) -> CompareToggleResult {
+        let Some(rec) = self.topics.get(topic.0 as usize) else {
+            return CompareToggleResult::NotSelected;
+        };
+        if !rec.selected {
+            return CompareToggleResult::NotSelected;
+        }
+        let code = rec.code.clone();
+        if let Some(pos) = self.config.compare_topics.iter().position(|c| c == &code) {
+            self.config.compare_topics.remove(pos);
+            self.sync_topic_flags_from_config();
+            return CompareToggleResult::Removed;
+        }
+        if self.config.compare_topics.len() >= MAX_COMPARE_TOPICS {
+            return CompareToggleResult::LimitReached;
+        }
+        self.config.compare_topics.push(code);
+        self.sync_topic_flags_from_config();
+        CompareToggleResult::Added
+    }
+
+    pub fn remove_topic(&mut self, topic: TopicIdx) -> bool {
+        let Some(rec) = self.topics.get(topic.0 as usize) else {
+            return false;
+        };
+        let code = rec.code.clone();
+        let prev_len = self.config.selection.len();
+        self.config.selection.retain(|e| e.code != code);
+        if self.config.selection.len() == prev_len {
+            return false;
+        }
+        self.config.validate();
+        self.sync_topic_flags_from_config();
+        let _ = self.recompute_quota();
+        self.sort_dirty = true;
+        true
+    }
+
+    pub fn toggle_group_by_category(&mut self) -> bool {
+        self.config.group_by_category = !self.config.group_by_category;
+        self.sort_dirty = true;
+        self.config.group_by_category
+    }
+
+    pub fn is_category_collapsed(&self, cat: CategoryIdx) -> bool {
+        self.categories
+            .get(cat.0 as usize)
+            .is_some_and(|c| self.config.collapsed_categories.contains(&c.code))
+    }
+
+    pub fn toggle_category_collapse(&mut self, cat: CategoryIdx) -> bool {
+        let Some(cat_rec) = self.categories.get(cat.0 as usize) else {
+            return false;
+        };
+        let code = cat_rec.code.clone();
+        if let Some(pos) = self
+            .config
+            .collapsed_categories
+            .iter()
+            .position(|c| c == &code)
+        {
+            self.config.collapsed_categories.remove(pos);
+            false
+        } else {
+            self.config.collapsed_categories.push(code);
+            true
+        }
+    }
+
+    pub fn are_all_categories_collapsed(&self) -> bool {
+        if self.categories.is_empty() {
+            return false;
+        }
+        let mut any_used = false;
+        for &idx in &self.selection_topics {
+            if let Some(cat_idx) = self.topics[idx.0 as usize].category_idx {
+                any_used = true;
+                if !self.is_category_collapsed(cat_idx) {
+                    return false;
+                }
+            }
+        }
+        any_used
+    }
+
+    pub fn toggle_collapse_all(&mut self) -> bool {
+        if self.are_all_categories_collapsed() {
+            self.config.collapsed_categories.clear();
+            false
+        } else {
+            self.config.collapsed_categories.clear();
+            let mut used = AHashSet::new();
+            for &idx in &self.selection_topics {
+                if let Some(cat_idx) = self.topics[idx.0 as usize].category_idx
+                    && used.insert(cat_idx)
+                    && let Some(cat) = self.categories.get(cat_idx.0 as usize)
+                {
+                    self.config.collapsed_categories.push(cat.code.clone());
+                }
+            }
+            true
+        }
+    }
+
+    pub fn cycle_sort(&mut self, column: SortColumn) -> Option<TableSort> {
+        let next = match self.config.sort {
+            Some(cur) if cur.column == column => match cur.direction {
+                SortDirection::Desc => Some(TableSort {
+                    column,
+                    direction: SortDirection::Asc,
+                }),
+                SortDirection::Asc => None,
+            },
+            _ => Some(TableSort {
+                column,
+                direction: SortDirection::Desc,
+            }),
+        };
+        self.config.sort = next;
+        self.sort_dirty = true;
+        next
+    }
+
+    pub fn can_drag_reorder(&self, band_idx: usize) -> bool {
+        self.config.sort.is_none()
+            && !self.has_active_filter()
+            && self
+                .scratch
+                .bands
+                .get(band_idx)
+                .is_some_and(|b| b.end.saturating_sub(b.start) >= 2)
+    }
+
+    pub fn reorder_within_band(
+        &mut self,
+        band_idx: usize,
+        from_vis_pos: usize,
+        to_vis_pos: usize,
+    ) -> bool {
+        if !self.can_drag_reorder(band_idx) {
+            return false;
+        }
+        let band = self.scratch.bands[band_idx];
+        let max_pos = band.end - 1;
+        let from = from_vis_pos.clamp(band.start, max_pos);
+        let to = to_vis_pos.clamp(band.start, max_pos);
+        if from == to {
+            return false;
+        }
+
+        let band_topics = &self.scratch.visible_items[band.start..band.end];
+        let rel_from = from - band.start;
+        let rel_to = to - band.start;
+        let moved_topic = band_topics[rel_from];
+
+        let mut band_set = AHashSet::with_capacity(band_topics.len());
+        for &t in band_topics {
+            band_set.insert(self.topics[t.0 as usize].code.clone());
+        }
+        let mut slot_positions = Vec::with_capacity(band_topics.len());
+        for (sel_idx, entry) in self.config.selection.iter().enumerate() {
+            if band_set.contains(entry.code.as_str()) {
+                slot_positions.push(sel_idx);
+            }
+        }
+        if slot_positions.len() != band_topics.len() {
+            return false;
+        }
+
+        let mut reordered_entries: Vec<SelectedIndexEntry> = slot_positions
+            .iter()
+            .map(|&pos| self.config.selection[pos].clone())
+            .collect();
+        let moved_code = self.topics[moved_topic.0 as usize].code.clone();
+        let Some(cur_rel) = reordered_entries.iter().position(|e| e.code == moved_code) else {
+            return false;
+        };
+        let entry = reordered_entries.remove(cur_rel);
+        reordered_entries.insert(rel_to, entry);
+        for (&slot_pos, next_entry) in slot_positions.iter().zip(reordered_entries) {
+            self.config.selection[slot_pos] = next_entry;
+        }
+
+        if band.pinned {
+            let mut pin_slots = Vec::with_capacity(band_topics.len());
+            for (pin_idx, code) in self.config.pinned.iter().enumerate() {
+                if band_set.contains(code.as_str()) {
+                    pin_slots.push(pin_idx);
+                }
+            }
+            if pin_slots.len() == band_topics.len() {
+                let mut reordered_pins: Vec<SmolStr> = pin_slots
+                    .iter()
+                    .map(|&pos| self.config.pinned[pos].clone())
+                    .collect();
+                if let Some(cur_pin_rel) = reordered_pins.iter().position(|c| c == &moved_code) {
+                    let pin_code = reordered_pins.remove(cur_pin_rel);
+                    reordered_pins.insert(rel_to, pin_code);
+                    for (&slot_pos, next_code) in pin_slots.iter().zip(reordered_pins) {
+                        self.config.pinned[slot_pos] = next_code;
+                    }
+                }
+            }
+        }
+
+        self.sync_topic_flags_from_config();
+        let _ = self.recompute_quota();
+        true
+    }
+
+    pub const fn is_countdown_relevant(
+        &self,
+        inspector_open: bool,
+        preview_has_countdown: bool,
+    ) -> bool {
+        inspector_open || preview_has_countdown
+    }
+
+    pub fn recompute_breadth_only(&mut self) {
+        let mut up = 0usize;
+        let mut flat = 0usize;
+        let mut down = 0usize;
+        let mut active_count = 0usize;
+        let mut overflow_count = 0usize;
+        let mut top_gainer: Option<(TopicIdx, f64)> = None;
+        let mut top_loser: Option<(TopicIdx, f64)> = None;
+
+        let update_movers = self.config.view == MarketIndicesView::Compare;
+        if update_movers {
+            self.movers_order.clear();
+        }
+
+        for &idx in &self.selection_topics {
+            let rec = &self.topics[idx.0 as usize];
+            match rec.quota {
+                QuotaStatus::Active => active_count += 1,
+                QuotaStatus::Overflow => overflow_count += 1,
+            }
+            if rec.quota == QuotaStatus::Active {
+                if update_movers {
+                    self.movers_order.push(idx);
+                }
+                if let Some(q) = rec.quote {
+                    match q.direction {
+                        MoveDirection::Up => {
+                            up += 1;
+                            if top_gainer.is_none_or(|(_, best)| q.normalized_move > best) {
+                                top_gainer = Some((idx, q.normalized_move));
+                            }
+                        }
+                        MoveDirection::Flat => flat += 1,
+                        MoveDirection::Down => {
+                            down += 1;
+                            if top_loser.is_none_or(|(_, best)| q.normalized_move < best) {
+                                top_loser = Some((idx, q.normalized_move));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let up_down_total = up + down;
+        let up_ratio = if up_down_total == 0 {
+            0.5
+        } else {
+            clamp_f64(up as f64 / up_down_total as f64, 0.0, 1.0) as f32
+        };
+        self.breadth = BreadthSummary {
+            up,
+            flat,
+            down,
+            up_ratio,
+            top_gainer,
+            top_loser,
+            active_count,
+            overflow_count,
+            session_limit: self.session_limit,
+        };
+
+        if update_movers {
+            self.movers_order.sort_unstable_by(|&a, &b| {
+                let ma = self.topics[a.0 as usize]
+                    .quote
+                    .map_or(f64::NEG_INFINITY, |q| q.normalized_move.abs());
+                let mb = self.topics[b.0 as usize]
+                    .quote
+                    .map_or(f64::NEG_INFINITY, |q| q.normalized_move.abs());
+                mb.total_cmp(&ma).then_with(|| a.0.cmp(&b.0))
+            });
+        }
+    }
+
+    pub fn project(&mut self, is_zh: bool, now_ms: i64, force_resort: bool) {
+        self.scratch.filtered_topics.clear();
+        self.scratch.bands.clear();
+        self.scratch.rows.clear();
+        self.scratch.visible_items.clear();
+        self.scratch.item_bands.clear();
+
+        let query_trimmed = self.search_query.trim();
+        let has_query = !query_trimmed.is_empty();
+
+        let mut up = 0usize;
+        let mut flat = 0usize;
+        let mut down = 0usize;
+        let mut active_count = 0usize;
+        let mut overflow_count = 0usize;
+        let mut top_gainer: Option<(TopicIdx, f64)> = None;
+        let mut top_loser: Option<(TopicIdx, f64)> = None;
+
+        self.movers_order.clear();
+
+        for &idx in &self.selection_topics {
+            let rec = &self.topics[idx.0 as usize];
+            match rec.quota {
+                QuotaStatus::Active => active_count += 1,
+                QuotaStatus::Overflow => overflow_count += 1,
+            }
+            if rec.quota == QuotaStatus::Active
+                && let Some(q) = rec.quote
+            {
+                match q.direction {
+                    MoveDirection::Up => {
+                        up += 1;
+                        if top_gainer.is_none_or(|(_, best)| q.normalized_move > best) {
+                            top_gainer = Some((idx, q.normalized_move));
+                        }
+                    }
+                    MoveDirection::Flat => flat += 1,
+                    MoveDirection::Down => {
+                        down += 1;
+                        if top_loser.is_none_or(|(_, best)| q.normalized_move < best) {
+                            top_loser = Some((idx, q.normalized_move));
+                        }
+                    }
+                }
+                self.movers_order.push(idx);
+            } else if rec.quota == QuotaStatus::Active {
+                self.movers_order.push(idx);
+            }
+
+            if let Some(cat_filter) = self.category_filter
+                && rec.category_idx != Some(cat_filter)
+            {
+                continue;
+            }
+            if !self.status_filter.matches(rec.session.status) {
+                continue;
+            }
+            if self.direction_filter != DirectionFilter::All {
+                let Some(q) = rec.quote else {
+                    continue;
+                };
+                if !self.direction_filter.matches(q.direction) {
+                    continue;
+                }
+            }
+            if has_query && !self.topic_matches_query(rec, query_trimmed, is_zh) {
+                continue;
+            }
+            self.scratch.filtered_topics.push(idx);
+        }
+
+        let up_down_total = up + down;
+        let up_ratio = if up_down_total == 0 {
+            0.5
+        } else {
+            clamp_f64(up as f64 / up_down_total as f64, 0.0, 1.0) as f32
+        };
+        self.breadth = BreadthSummary {
+            up,
+            flat,
+            down,
+            up_ratio,
+            top_gainer,
+            top_loser,
+            active_count,
+            overflow_count,
+            session_limit: self.session_limit,
+        };
+
+        self.movers_order.sort_unstable_by(|&a, &b| {
+            let ma = self.topics[a.0 as usize]
+                .quote
+                .map_or(f64::NEG_INFINITY, |q| q.normalized_move.abs());
+            let mb = self.topics[b.0 as usize]
+                .quote
+                .map_or(f64::NEG_INFINITY, |q| q.normalized_move.abs());
+            mb.total_cmp(&ma).then_with(|| a.0.cmp(&b.0))
+        });
+
+        let should_resort_live = self.config.sort.is_some()
+            && (force_resort
+                || (!self.hover_frozen
+                    && (self.sort_dirty
+                        || now_ms.saturating_sub(self.last_sort_ms) >= LIVE_RESORT_THROTTLE_MS)));
+
+        if self.config.group_by_category && !self.categories.is_empty() {
+            let cat_len = self.categories.len();
+            if self.scratch.category_buckets.len() < cat_len {
+                self.scratch
+                    .category_buckets
+                    .resize_with(cat_len, || (Vec::new(), Vec::new()));
+            }
+            for (pin_b, unpin_b) in &mut self.scratch.category_buckets[..cat_len] {
+                pin_b.clear();
+                unpin_b.clear();
+            }
+            self.scratch.global_unpinned.clear();
+
+            for &idx in &self.scratch.filtered_topics {
+                let rec = &self.topics[idx.0 as usize];
+                if let Some(cat_idx) = rec.category_idx
+                    && (cat_idx.0 as usize) < cat_len
+                {
+                    let (pin_b, unpin_b) = &mut self.scratch.category_buckets[cat_idx.0 as usize];
+                    if rec.pinned {
+                        pin_b.push(idx);
+                    } else {
+                        unpin_b.push(idx);
+                    }
+                } else {
+                    self.scratch.global_unpinned.push(idx);
+                }
+            }
+
+            for cat_i in 0..cat_len {
+                let cat_idx = CategoryIdx(cat_i as u16);
+                let pin_len = self.scratch.category_buckets[cat_i].0.len();
+                let unpin_len = self.scratch.category_buckets[cat_i].1.len();
+                let total_cat = pin_len + unpin_len;
+                if total_cat == 0 {
+                    continue;
+                }
+                let collapsed = self.is_category_collapsed(cat_idx);
+                self.scratch.rows.push(ProjectedRow::CategoryHeader {
+                    category: cat_idx,
+                    count: total_cat,
+                    collapsed,
+                });
+                if collapsed {
+                    continue;
+                }
+
+                let mut pin_b = std::mem::take(&mut self.scratch.category_buckets[cat_i].0);
+                let mut unpin_b = std::mem::take(&mut self.scratch.category_buckets[cat_i].1);
+                if let Some(sort) = self.config.sort {
+                    self.sort_slice(&mut pin_b, sort, is_zh, should_resort_live);
+                    self.sort_slice(&mut unpin_b, sort, is_zh, should_resort_live);
+                }
+                self.emit_band(Some(cat_idx), true, &pin_b);
+                self.emit_band(Some(cat_idx), false, &unpin_b);
+                self.scratch.category_buckets[cat_i].0 = pin_b;
+                self.scratch.category_buckets[cat_i].1 = unpin_b;
+            }
+
+            if !self.scratch.global_unpinned.is_empty() {
+                let mut uncategorized = std::mem::take(&mut self.scratch.global_unpinned);
+                if let Some(sort) = self.config.sort {
+                    self.sort_slice(&mut uncategorized, sort, is_zh, should_resort_live);
+                }
+                self.emit_band(None, false, &uncategorized);
+                self.scratch.global_unpinned = uncategorized;
+            }
+        } else {
+            self.scratch.global_pinned.clear();
+            self.scratch.global_unpinned.clear();
+            for &idx in &self.scratch.filtered_topics {
+                if self.topics[idx.0 as usize].pinned {
+                    self.scratch.global_pinned.push(idx);
+                } else {
+                    self.scratch.global_unpinned.push(idx);
+                }
+            }
+            let mut pinned = std::mem::take(&mut self.scratch.global_pinned);
+            let mut unpinned = std::mem::take(&mut self.scratch.global_unpinned);
+            if let Some(sort) = self.config.sort {
+                self.sort_slice(&mut pinned, sort, is_zh, should_resort_live);
+                self.sort_slice(&mut unpinned, sort, is_zh, should_resort_live);
+            }
+            self.emit_band(None, true, &pinned);
+            self.emit_band(None, false, &unpinned);
+            self.scratch.global_pinned = pinned;
+            self.scratch.global_unpinned = unpinned;
+        }
+
+        if should_resort_live {
+            for (rank, &topic) in self.scratch.visible_items.iter().enumerate() {
+                if let Some(slot) = self.last_rank_by_topic.get_mut(topic.0 as usize) {
+                    *slot = rank;
+                }
+            }
+            self.last_sort_ms = now_ms;
+            self.sort_dirty = false;
+        }
+        self.projection_version = self.projection_version.wrapping_add(1).max(1);
+    }
+
+    fn emit_band(&mut self, category: Option<CategoryIdx>, pinned: bool, items: &[TopicIdx]) {
+        if items.is_empty() {
+            return;
+        }
+        let band_idx = self.scratch.bands.len();
+        let start = self.scratch.visible_items.len();
+        for &topic in items {
+            let visible_pos = self.scratch.visible_items.len();
+            self.scratch.visible_items.push(topic);
+            self.scratch.item_bands.push(band_idx);
+            self.scratch.rows.push(ProjectedRow::Item {
+                topic,
+                band_idx,
+                visible_pos,
+            });
+        }
+        let end = self.scratch.visible_items.len();
+        self.scratch.bands.push(BandRange {
+            category,
+            pinned,
+            start,
+            end,
+        });
+    }
+
+    fn sort_slice(&self, items: &mut [TopicIdx], sort: TableSort, is_zh: bool, resort_live: bool) {
+        if items.len() <= 1 {
+            return;
+        }
+        if !resort_live {
+            items.sort_unstable_by_key(|&idx| {
+                self.last_rank_by_topic
+                    .get(idx.0 as usize)
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            });
+            return;
+        }
+        items.sort_unstable_by(|&a, &b| {
+            let ra = &self.topics[a.0 as usize];
+            let rb = &self.topics[b.0 as usize];
+            compare_topics(ra, rb, sort.column, sort.direction, is_zh).then_with(|| a.0.cmp(&b.0))
+        });
+    }
+
+    fn topic_matches_query(&self, rec: &TopicRecord, query: &str, is_zh: bool) -> bool {
+        if contains_ignore_ascii_case(rec.code.as_str(), query)
+            || contains_ignore_ascii_case(rec.name.en.as_str(), query)
+            || contains_ignore_ascii_case(rec.name.zh.as_str(), query)
+        {
+            return true;
+        }
+        if let Some(cat_idx) = rec.category_idx
+            && let Some(cat) = self.categories.get(cat_idx.0 as usize)
+        {
+            let localized_cat = if is_zh && !cat.name.zh.is_empty() {
+                cat.name.zh.as_str()
+            } else {
+                cat.name.en.as_str()
+            };
+            if contains_ignore_ascii_case(localized_cat, query)
+                || contains_ignore_ascii_case(cat.name.en.as_str(), query)
+                || contains_ignore_ascii_case(cat.name.zh.as_str(), query)
+            {
+                return true;
+            }
+        }
+        false
+    }
 }
 
-fn cmp_opt_f64(a: f64, b: f64, dir: SortDirection) -> Ordering {
-    match (a.is_finite(), b.is_finite()) {
-        (false, false) => Ordering::Equal,
-        (true, false) => Ordering::Less,
-        (false, true) => Ordering::Greater,
-        (true, true) => match dir {
-            SortDirection::Desc => b.total_cmp(&a),
-            SortDirection::Asc => a.total_cmp(&b),
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let n = needle.as_bytes();
+    let h = haystack.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn compare_topics(
+    a: &TopicRecord,
+    b: &TopicRecord,
+    col: SortColumn,
+    dir: SortDirection,
+    is_zh: bool,
+) -> Ordering {
+    let ord = match col {
+        SortColumn::Name => a.localized_name(is_zh).cmp(b.localized_name(is_zh)),
+        SortColumn::Latest => compare_opt_f64(
+            a.quote.map(|q| q.last_price),
+            b.quote.map(|q| q.last_price),
+            dir,
+        ),
+        SortColumn::Change => {
+            compare_opt_f64(a.quote.map(|q| q.delta), b.quote.map(|q| q.delta), dir)
+        }
+        SortColumn::ChangePct => compare_opt_f64(
+            a.quote.map(|q| q.normalized_move),
+            b.quote.map(|q| q.normalized_move),
+            dir,
+        ),
+        SortColumn::Status => (a.session.status as u8).cmp(&(b.session.status as u8)),
+        SortColumn::UpdatedAt => compare_opt_i64(
+            a.quote.map(|q| q.timestamp_ms),
+            b.quote.map(|q| q.timestamp_ms),
+            dir,
+        ),
+    };
+    match col {
+        SortColumn::Latest | SortColumn::Change | SortColumn::ChangePct | SortColumn::UpdatedAt => {
+            ord
+        }
+        SortColumn::Name | SortColumn::Status => match dir {
+            SortDirection::Asc => ord,
+            SortDirection::Desc => ord.reverse(),
         },
     }
 }
 
-pub fn filter_catalog_indices_into(
-    catalog: &MarketIndicesCatalog,
-    scope: SelectorScope<'_>,
-    query: &str,
-    selected: &ahash::AHashSet<MarketIndexTopic>,
-    out: &mut Vec<usize>,
-) {
-    out.clear();
-    let needle = query.trim().to_lowercase();
-    let has_needle = !needle.is_empty();
-    if let SelectorScope::Category(cat) = scope {
-        let Some(cat_idx) = catalog.category_index_of(cat) else {
-            return;
-        };
-        for &idx in catalog.category_indices(cat_idx) {
-            if !has_needle || catalog.index_matches_lower_query(idx, needle.as_str()) {
-                out.push(idx);
+fn compare_opt_f64(a: Option<f64>, b: Option<f64>, dir: SortDirection) -> Ordering {
+    match (a, b) {
+        (Some(va), Some(vb)) => {
+            let ord = va.total_cmp(&vb);
+            match dir {
+                SortDirection::Asc => ord,
+                SortDirection::Desc => ord.reverse(),
             }
         }
-        return;
-    }
-
-    for (idx, desc) in catalog.indices.iter().enumerate() {
-        let in_scope = match scope {
-            SelectorScope::All => true,
-            SelectorScope::Featured => desc.featured,
-            SelectorScope::Selected => selected.contains(&desc.index.topic),
-            SelectorScope::Category(_) => unreachable!(),
-        };
-        if !in_scope {
-            continue;
-        }
-        if has_needle && !catalog.index_matches_lower_query(idx, needle.as_str()) {
-            continue;
-        }
-        out.push(idx);
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SelectorScope<'a> {
-    All,
-    Featured,
-    Selected,
-    Category(&'a str),
+fn compare_opt_i64(a: Option<i64>, b: Option<i64>, dir: SortDirection) -> Ordering {
+    match (a, b) {
+        (Some(va), Some(vb)) => {
+            let ord = va.cmp(&vb);
+            match dir {
+                SortDirection::Asc => ord,
+                SortDirection::Desc => ord.reverse(),
+            }
+        }
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
 }

@@ -1,8 +1,10 @@
-pub mod common;
-pub mod compare_view;
-pub mod grid_view;
-pub mod heatmap_view;
+pub mod actions;
+pub mod chrome;
+pub mod compare;
+pub mod grid;
+pub mod heatmap;
 pub mod inspector;
+pub mod preview_card;
+pub mod root;
 pub mod selector;
-pub mod shell;
-pub mod table_view;
+pub mod table;

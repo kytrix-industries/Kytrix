@@ -1,324 +1,286 @@
 use data_core::time::UnixMillis;
 use kytrix_model::domains::{
-    MarketIndexAssetClass, MarketIndexIntradayPoint, MarketIndexIntradaySeries,
+    LocalizedLabel, MarketIndexAssetClass, MarketIndexIntradayPoint, MarketIndexIntradaySeries,
+    MarketIndexQuote,
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    math::{LogicalRect, px},
-    theme::Theme,
+    chart::ChartContent,
+    finance::plot_frame::PlotRect,
+    math::{LogicalPoint, LogicalSize, px},
+    theme::{MarketColorScheme, Theme},
 };
 
 use crate::{
-    config::{CompareAxis, HeatmapSizing, MarketIndicesConfig, MarketIndicesView},
-    engine::{MarketIndicesEngine, MarketIndicesFilter, UniverseId},
-    model::{
-        IntradayBuffer, LocalizedMarketIndexName, MarketIndexCategory, MarketIndexDescriptor,
-        MarketIndexDirection, MarketIndexQuote, MarketIndexTopic, MarketIndicesCatalog,
-        SelectedMarketIndex,
-    },
+    config::CompareAxis,
+    model::{ComputedQuote, IntradayBuffer, QuotaStatus, ResolvedSession, TopicIdx, TopicRecord},
     scene::{
-        CompareChartGeom, InspectorChartGeom, SceneScratch, TREEMAP_MIN_WEIGHT, build_range_bar,
-        build_sparkline, compute_heatmap_layout_into,
+        ComparePlotData, CompareSeriesInput, CompareYAxisMode, InspectorPlotData, SparklineCache,
+        SparklineSlot, build_compare_base, build_compare_base_into, build_compare_hover,
+        build_inspector_base, build_inspector_base_into, build_inspector_hover,
+        solve_compare_y_axes,
     },
 };
 
-fn ts(ms: i64) -> UnixMillis {
-    UnixMillis::new(ms).expect("ts")
-}
-
-#[test]
-fn sparkline_and_range_bar_produce_valid_chart_layers() {
-    let theme = Theme::dark();
-    let mut scratch = SceneScratch::new();
-    let mut buf = IntradayBuffer::new(MarketIndexAssetClass::EquityIndex);
-    buf.apply_series(
-        &MarketIndexIntradaySeries {
-            code: SmolStr::new_static("SPX"),
-            prev_close_price: 5000.0,
-            is_previous_session: false,
-            points: vec![
-                MarketIndexIntradayPoint {
-                    timestamp_ms: ts(1_700_000_000_000),
-                    price: 5005.0,
-                },
-                MarketIndexIntradayPoint {
-                    timestamp_ms: ts(1_700_000_120_000),
-                    price: 5020.0,
-                },
-            ],
-        },
-        MarketIndexAssetClass::EquityIndex,
-    );
-    let q = MarketIndexQuote {
-        last_price: 5020.0,
-        open_price: 5005.0,
-        high_price: 5030.0,
-        low_price: 4995.0,
-        prev_close_price: 5000.0,
-        change_pct: 0.4,
-        is_trading: true,
-        timestamp: ts(1_700_000_120_000),
-    };
-    let spark = build_sparkline(
-        &mut scratch,
-        &buf,
-        Some(q),
-        MarketIndexAssetClass::EquityIndex,
-        80.0,
-        24.0,
-        &theme,
-    );
-    assert!(spark.layers.len() >= 3);
-
-    let rb = build_range_bar(
-        Some(q),
-        MarketIndexAssetClass::EquityIndex,
-        64.0,
-        12.0,
-        &theme,
-    );
-    assert_eq!(rb.layers.len(), 2);
-    assert!(matches!(
-        &rb.layers[0],
-        ui::chart::ChartLayer::Bars(bars) if bars.len() == 3
-    ));
-}
-
-#[test]
-fn compare_and_inspector_geometries_cache_base_and_rebuild_only_on_change() {
-    let theme = Theme::dark();
-    let sel = vec![SelectedMarketIndex {
-        topic: MarketIndexTopic::from_code("SPX").expect("t"),
-        name: LocalizedMarketIndexName::new(
-            SmolStr::new_static("S&P 500"),
-            SmolStr::new_static("标普500"),
-        )
-        .expect("n"),
-    }];
-    let cat = MarketIndicesCatalog::new(
-        1,
-        vec![MarketIndexCategory {
-            code: SmolStr::new_static("us"),
-            name: LocalizedMarketIndexName::new(
-                SmolStr::new_static("US"),
-                SmolStr::new_static("美股"),
-            )
-            .expect("n"),
-        }]
-        .into(),
-        vec![MarketIndexDescriptor {
-            index: sel[0].clone(),
-            category: SmolStr::new_static("us"),
-            asset_class: MarketIndexAssetClass::EquityIndex,
-            price_decimals: 2,
-            market_id: None,
-            currency: None,
-            featured: true,
-        }]
-        .into(),
-    );
-    let cfg = MarketIndicesConfig::new(
-        sel,
-        Vec::new(),
-        vec![MarketIndexTopic::from_code("SPX").expect("t")],
-        MarketIndicesView::Compare,
-        false,
-        Vec::new(),
-        None,
-        HeatmapSizing::Equal,
-        CompareAxis::Clock,
-    )
-    .expect("cfg");
-    let mut engine = MarketIndicesEngine::new();
-    engine.sync_universe(
-        &cfg,
-        Some(&cat),
-        Some(10),
-        None,
-        ts(1_700_000_000_000),
-        None,
-        None,
-    );
-    engine.ingest_intraday_batch(&[MarketIndexIntradaySeries {
-        code: SmolStr::new_static("SPX"),
-        prev_close_price: 5000.0,
-        is_previous_session: false,
-        points: vec![
-            MarketIndexIntradayPoint {
-                timestamp_ms: ts(1_700_000_000_000),
-                price: 5010.0,
-            },
-            MarketIndexIntradayPoint {
-                timestamp_ms: ts(1_700_000_120_000),
-                price: 5050.0,
-            },
-        ],
-    }]);
-    engine.project_if_needed(
-        &cfg,
-        &MarketIndicesFilter::default(),
-        i18n::locale::Locale::En,
-        ts(1_700_000_120_000),
-        true,
-    );
-    engine.resolve_compare(&cfg);
-
-    let mut cmp = CompareChartGeom::new();
-    assert!(cmp.rebuild_if_needed(
-        engine.compare(),
-        CompareAxis::Clock,
-        UtcOffset::UTC,
-        400.0,
-        200.0,
-        &theme,
-    ));
-    assert!(!cmp.rebuild_if_needed(
-        engine.compare(),
-        CompareAxis::Clock,
-        UtcOffset::UTC,
-        400.0,
-        200.0,
-        &theme,
-    ));
-    assert_eq!(cmp.build_count, 1);
-    let (ov, readout) =
-        cmp.build_crosshair_overlay(0.9, CompareAxis::Clock, UtcOffset::UTC, &theme);
-    assert!(!ov.layers.is_empty());
-    assert_eq!(readout.lines.len(), 1);
-    assert_eq!(cmp.build_count, 1);
-
-    let mut insp = InspectorChartGeom::new();
-    assert!(insp.rebuild_if_needed(
-        engine.intraday(UniverseId(0)),
-        engine.quote(UniverseId(0)),
-        MarketIndexAssetClass::EquityIndex,
-        2,
-        UtcOffset::UTC,
-        320.0,
-        180.0,
-        &theme,
-    ));
-    assert!(!insp.rebuild_if_needed(
-        engine.intraday(UniverseId(0)),
-        engine.quote(UniverseId(0)),
-        MarketIndexAssetClass::EquityIndex,
-        2,
-        UtcOffset::UTC,
-        320.0,
-        180.0,
-        &theme,
-    ));
-    let i_ov = insp.build_crosshair_overlay(1, MarketIndexDirection::Up, &theme);
-    assert!(!i_ov.layers.is_empty());
-
-    let mut scratch = SceneScratch::new();
-    compute_heatmap_layout_into(
-        &engine,
-        &[UniverseId(0)],
-        LogicalRect::new(px(0.0), px(0.0), px(300.0), px(200.0)),
-        true,
-        &mut scratch,
-    );
-    assert_eq!(scratch.heatmap_tiles.len(), 1);
-    assert!(scratch.treemap_weights[0] >= TREEMAP_MIN_WEIGHT);
-}
-
-#[test]
-fn compare_snapped_indices_binary_search_matches_nearest_point() {
-    let theme = Theme::dark();
-    let sel = vec![SelectedMarketIndex {
-        topic: MarketIndexTopic::from_code("SPX").expect("t"),
-        name: LocalizedMarketIndexName::new(
-            SmolStr::new_static("S&P 500"),
-            SmolStr::new_static("标普500"),
-        )
-        .expect("n"),
-    }];
-    let cat = MarketIndicesCatalog::new(
-        1,
-        vec![MarketIndexCategory {
-            code: SmolStr::new_static("us"),
-            name: LocalizedMarketIndexName::new(
-                SmolStr::new_static("US"),
-                SmolStr::new_static("美股"),
-            )
-            .expect("n"),
-        }]
-        .into(),
-        vec![MarketIndexDescriptor {
-            index: sel[0].clone(),
-            category: SmolStr::new_static("us"),
-            asset_class: MarketIndexAssetClass::EquityIndex,
-            price_decimals: 2,
-            market_id: None,
-            currency: None,
-            featured: true,
-        }]
-        .into(),
-    );
-    let cfg = MarketIndicesConfig::new(
-        sel,
-        Vec::new(),
-        vec![MarketIndexTopic::from_code("SPX").expect("t")],
-        MarketIndicesView::Compare,
-        false,
-        Vec::new(),
-        None,
-        HeatmapSizing::Equal,
-        CompareAxis::SessionProgress,
-    )
-    .expect("cfg");
-    let mut engine = MarketIndicesEngine::new();
-    engine.sync_universe(
-        &cfg,
-        Some(&cat),
-        Some(10),
-        None,
-        ts(1_700_000_000_000),
-        None,
-        None,
-    );
-    let points: Vec<MarketIndexIntradayPoint> = (0..11i64)
-        .map(|i| MarketIndexIntradayPoint {
-            timestamp_ms: ts(1_700_000_000_000 + i * 120_000),
-            price: 5000.0 + (i as f64) * 5.0,
+fn make_points(start_ms: i64, prices: &[f64]) -> Vec<MarketIndexIntradayPoint> {
+    prices
+        .iter()
+        .enumerate()
+        .map(|(i, &price)| MarketIndexIntradayPoint {
+            timestamp_ms: UnixMillis::new(start_ms + i as i64 * 60_000).expect("ts"),
+            price,
         })
-        .collect();
-    engine.ingest_intraday_batch(&[MarketIndexIntradaySeries {
+        .collect()
+}
+
+#[test]
+fn sparkline_cache_reuses_geometry_on_scroll_delta_y() {
+    let theme = Theme::dark();
+    let pts = make_points(1_700_000_000_000, &[100.0, 101.0, 100.5, 102.0]);
+    let mut intraday = IntradayBuffer::default();
+    intraday.apply_series(&MarketIndexIntradaySeries {
         code: SmolStr::new_static("SPX"),
-        prev_close_price: 5000.0,
+        prev_close_price: 100.0,
         is_previous_session: false,
-        points,
-    }]);
-    engine.project_if_needed(
-        &cfg,
-        &MarketIndicesFilter::default(),
-        i18n::locale::Locale::En,
-        ts(1_700_001_200_000),
-        true,
+        points: pts,
+    });
+    let q = MarketIndexQuote {
+        code: SmolStr::new_static("SPX"),
+        last_price: 102.0,
+        open_price: 100.0,
+        high_price: 102.0,
+        low_price: 99.5,
+        prev_close_price: 100.0,
+        change_pct: 2.0,
+        is_trading: true,
+        timestamp_ms: UnixMillis::new(1_700_000_180_000).expect("ts"),
+    };
+    let topics = vec![TopicRecord {
+        idx: TopicIdx(0),
+        code: SmolStr::new_static("SPX"),
+        category_code: SmolStr::new_static("us"),
+        category_idx: None,
+        name: LocalizedLabel {
+            en: SmolStr::new_static("S&P 500"),
+            zh: SmolStr::new_static("标普500"),
+        },
+        asset_class: MarketIndexAssetClass::EquityIndex,
+        price_decimals: 2,
+        market_id: None,
+        currency: None,
+        featured: true,
+        selected: true,
+        pinned: false,
+        in_compare: false,
+        quota: QuotaStatus::Active,
+        quote: ComputedQuote::from_quote(&q, MarketIndexAssetClass::EquityIndex, 1),
+        raw_quote: Some(q),
+        intraday,
+        session: ResolvedSession::default(),
+    }];
+
+    let mut cache = SparklineCache::new();
+    let mut content = ChartContent::new();
+    let slot_a = [SparklineSlot {
+        topic: TopicIdx(0),
+        chart_origin: LogicalPoint::new(px(10.0), px(20.0)),
+        chart_size: LogicalSize::new(px(120.0), px(32.0)),
+        range_origin: Some(LogicalPoint::new(px(10.0), px(54.0))),
+        range_size: Some(LogicalSize::new(px(120.0), px(6.0))),
+    }];
+    cache.build_viewport_batch_into(
+        &topics,
+        &slot_a,
+        &theme.palette,
+        MarketColorScheme::International,
+        &mut content,
     );
-    engine.resolve_compare(&cfg);
+    assert_eq!(cache.resamples_total(), 1);
+    assert_eq!(cache.cache_hits_total(), 0);
+    assert!(!content.layers.is_empty());
 
-    let mut cmp = CompareChartGeom::new();
-    assert!(cmp.rebuild_if_needed(
-        engine.compare(),
-        CompareAxis::SessionProgress,
+    let slot_b = [SparklineSlot {
+        topic: TopicIdx(0),
+        chart_origin: LogicalPoint::new(px(10.0), px(64.0)),
+        chart_size: LogicalSize::new(px(120.0), px(32.0)),
+        range_origin: Some(LogicalPoint::new(px(10.0), px(98.0))),
+        range_size: Some(LogicalSize::new(px(120.0), px(6.0))),
+    }];
+    cache.build_viewport_batch_into(
+        &topics,
+        &slot_b,
+        &theme.palette,
+        MarketColorScheme::International,
+        &mut content,
+    );
+    assert_eq!(cache.resamples_total(), 1);
+    assert_eq!(cache.cache_hits_total(), 1);
+}
+
+#[test]
+fn dual_y_compare_solver_aligns_zero_line_for_asymmetric_inputs() {
+    let theme = Theme::dark();
+    let spx_pts = make_points(1_700_000_000_000, &[100.0, 104.0, 99.0]);
+    let us10y_pts = make_points(1_700_000_000_000, &[4.00, 3.92, 4.02]);
+
+    let inputs = [
+        CompareSeriesInput {
+            topic: TopicIdx(0),
+            code: "SPX",
+            asset_class: MarketIndexAssetClass::EquityIndex,
+            color: theme.palette.chart_series[0],
+            points: &spx_pts,
+            prev_close_price: 100.0,
+            session_window_ms: None,
+        },
+        CompareSeriesInput {
+            topic: TopicIdx(1),
+            code: "US10Y",
+            asset_class: MarketIndexAssetClass::BondYield,
+            color: theme.palette.chart_series[1],
+            points: &us10y_pts,
+            prev_close_price: 4.00,
+            session_window_ms: None,
+        },
+    ];
+
+    let mode = solve_compare_y_axes(&inputs);
+    let plot = PlotRect::new(40.0, 10.0, 400.0, 180.0);
+    match mode {
+        CompareYAxisMode::DualPercentAndBps {
+            left_pct,
+            right_bps,
+            ..
+        } => {
+            let y_pct = plot.value_to_y(0.0, left_pct.min, left_pct.max);
+            let y_bps = plot.value_to_y(0.0, right_bps.min, right_bps.max);
+            assert!((y_pct - y_bps).abs() <= 0.01);
+        }
+        other => panic!("expected dual y mode, got {other:?}"),
+    }
+
+    let mut base = ChartContent::new();
+    let data = build_compare_base(
+        &inputs,
+        CompareAxis::Clock,
         UtcOffset::UTC,
-        500.0,
-        200.0,
-        &theme,
-    ));
+        plot,
+        &theme.palette,
+        &mut base,
+    );
+    assert_eq!(data.series.len(), 2);
+    assert!(!data.left_y_labels.is_empty());
+    assert!(!data.right_y_labels.is_empty());
 
-    let mut snapped = [0usize; crate::config::MAX_COMPARE_SERIES];
-    assert_eq!(cmp.snapped_indices(0.0, &mut snapped), 1);
-    assert_eq!(snapped[0], 0);
-    assert_eq!(cmp.snapped_indices(0.04, &mut snapped), 1);
-    assert_eq!(snapped[0], 0);
-    assert_eq!(cmp.snapped_indices(0.06, &mut snapped), 1);
-    assert_eq!(snapped[0], 1);
-    assert_eq!(cmp.snapped_indices(0.5, &mut snapped), 1);
-    assert_eq!(snapped[0], 5);
-    assert_eq!(cmp.snapped_indices(1.0, &mut snapped), 1);
-    assert_eq!(snapped[0], 10);
+    let mut hover = ChartContent::new();
+    let snap = build_compare_hover(&data, 200.0, UtcOffset::UTC, &theme.palette, &mut hover)
+        .expect("hover snap");
+    assert_eq!(snap.items.len(), 2);
+    assert!(
+        build_compare_hover(&data, 999.0, UtcOffset::UTC, &theme.palette, &mut hover).is_none()
+    );
+}
+
+#[test]
+fn inspector_chart_clamps_right_edge_x_labels_and_builds_hover() {
+    let theme = Theme::dark();
+    let pts = make_points(1_700_000_000_000, &[5000.0, 5020.0, 5010.0, 5040.0]);
+    let plot = PlotRect::new(36.0, 8.0, 260.0, 120.0);
+    let mut base = ChartContent::new();
+    let data = build_inspector_base(
+        &pts,
+        5000.0,
+        2,
+        MarketIndexAssetClass::EquityIndex,
+        true,
+        false,
+        UtcOffset::UTC,
+        plot,
+        &theme.palette,
+        &mut base,
+    );
+    assert_eq!(data.x_labels.len(), 3);
+    let last_x = data.x_labels[2].0;
+    assert!(last_x <= plot.x + plot.width - 40.0 + 1e-4);
+
+    let mut hover = ChartContent::new();
+    let pt = build_inspector_hover(&data, 150.0, true, &theme.palette, &mut hover).expect("hover");
+    assert!(pt.price >= 5000.0);
+    let pt2 =
+        build_inspector_hover(&data, 200.0, false, &theme.palette, &mut hover).expect("hover2");
+    assert!(pt2.x >= pt.x);
+}
+
+#[test]
+fn compare_and_inspector_into_reuse_buffers_and_support_negative_yield() {
+    let theme = Theme::dark();
+    let plot = PlotRect::new(40.0, 10.0, 320.0, 140.0);
+    let neg_pts = make_points(1_700_000_000_000, &[-0.200, -0.180, -0.150]);
+    let inputs = [CompareSeriesInput {
+        topic: TopicIdx(0),
+        code: "DE10Y",
+        asset_class: MarketIndexAssetClass::BondYield,
+        color: theme.palette.chart_series[0],
+        points: &neg_pts,
+        prev_close_price: -0.200,
+        session_window_ms: None,
+    }];
+
+    let mut cmp_data = ComparePlotData::default();
+    let mut cmp_chart = ChartContent::new();
+    build_compare_base_into(
+        &inputs,
+        CompareAxis::Clock,
+        UtcOffset::UTC,
+        plot,
+        &theme.palette,
+        &mut cmp_data,
+        &mut cmp_chart,
+    );
+    assert_eq!(cmp_data.series.len(), 1);
+    assert_eq!(cmp_data.series[0].screen_pts.len(), 3);
+    assert!((cmp_data.series[0].values[2] - 5.0).abs() < 1e-6);
+
+    build_compare_base_into(
+        &inputs,
+        CompareAxis::Clock,
+        UtcOffset::UTC,
+        plot,
+        &theme.palette,
+        &mut cmp_data,
+        &mut cmp_chart,
+    );
+    assert_eq!(cmp_data.series[0].screen_pts.len(), 3);
+
+    let mut insp_data = InspectorPlotData::default();
+    let mut insp_chart = ChartContent::new();
+    build_inspector_base_into(
+        &neg_pts,
+        -0.200,
+        3,
+        MarketIndexAssetClass::BondYield,
+        true,
+        false,
+        UtcOffset::UTC,
+        plot,
+        &theme.palette,
+        &mut insp_data,
+        &mut insp_chart,
+    );
+    assert_eq!(insp_data.screen_pts.len(), 3);
+    build_inspector_base_into(
+        &neg_pts,
+        -0.200,
+        3,
+        MarketIndexAssetClass::BondYield,
+        true,
+        false,
+        UtcOffset::UTC,
+        plot,
+        &theme.palette,
+        &mut insp_data,
+        &mut insp_chart,
+    );
+    assert_eq!(insp_data.screen_pts.len(), 3);
 }
