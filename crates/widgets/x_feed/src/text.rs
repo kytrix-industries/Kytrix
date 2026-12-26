@@ -18,7 +18,12 @@ pub const ROW_PAD_Y_PX: f32 = 8.0;
 pub const ROW_V_GAP_PX: f32 = 4.0;
 pub const ROW_H_GAP_PX: f32 = 8.0;
 pub const ROW_DIVIDER_PX: f32 = 1.0;
-pub const TIMESTAMP_GUTTER_W_PX: f32 = 64.0;
+pub const TIMESTAMP_GUTTER_W_PX: f32 = 72.0;
+pub const MAX_GUTTER_KEYWORD_BADGES: usize = 3;
+pub const GUTTER_TIME_BASE_H_PX: f32 = 34.0;
+pub const GUTTER_BADGES_TOP_GAP_PX: f32 = 4.0;
+pub const GUTTER_BADGE_H_PX: f32 = 18.0;
+pub const GUTTER_BADGE_GAP_PX: f32 = 3.0;
 pub const SPARKLINE_RAIL_W_PX: f32 = 112.0;
 pub const SPARKLINE_CHART_W_PX: f32 = 104.0;
 pub const SPARKLINE_CHART_H_PX: f32 = 28.0;
@@ -675,16 +680,23 @@ pub struct RowShapeFlags {
     pub has_chips: bool,
     pub show_sparkline_rail: bool,
     pub compact_gutter: bool,
+    pub gutter_keyword_badges: u8,
 }
 
 impl RowShapeFlags {
     pub const fn pack_bits(self) -> u8 {
+        let badges = if self.gutter_keyword_badges > MAX_GUTTER_KEYWORD_BADGES as u8 {
+            MAX_GUTTER_KEYWORD_BADGES as u8
+        } else {
+            self.gutter_keyword_badges
+        };
         (self.has_repost as u8)
             | ((self.has_quote as u8) << 1)
             | ((self.has_thumbnail as u8) << 2)
             | ((self.has_chips as u8) << 3)
             | ((self.show_sparkline_rail as u8) << 4)
             | ((self.compact_gutter as u8) << 5)
+            | (badges << 6)
     }
 }
 
@@ -698,6 +710,7 @@ pub enum RowShapeKey {
         has_chips: bool,
         show_sparkline_rail: bool,
         compact_gutter: bool,
+        gutter_keyword_badges: u8,
         body_h_px: u16,
         quote_h_px: u16,
     },
@@ -771,7 +784,25 @@ pub fn post_row_metrics(
     } else {
         AUTHOR_ROW_HEIGHT_PX + BODY_MIN_HEIGHT_PX
     };
-    let total_h = 2.0 * ROW_PAD_Y_PX + content_h.max(min_side_h) + ROW_DIVIDER_PX;
+    let gutter_keyword_badges = if flags.compact_gutter {
+        0
+    } else {
+        flags
+            .gutter_keyword_badges
+            .min(MAX_GUTTER_KEYWORD_BADGES as u8)
+    };
+    let gutter_h = if flags.compact_gutter {
+        0.0
+    } else if gutter_keyword_badges == 0 {
+        GUTTER_TIME_BASE_H_PX
+    } else {
+        let count = f32::from(gutter_keyword_badges);
+        GUTTER_TIME_BASE_H_PX
+            + GUTTER_BADGES_TOP_GAP_PX
+            + count * GUTTER_BADGE_H_PX
+            + (count - 1.0) * GUTTER_BADGE_GAP_PX
+    };
+    let total_h = 2.0 * ROW_PAD_Y_PX + content_h.max(min_side_h).max(gutter_h) + ROW_DIVIDER_PX;
 
     let body_h_px = if body_h > 0.0 {
         clamp_f32(body_h, BODY_MIN_HEIGHT_PX, f32::from(u16::MAX)) as u16
@@ -792,6 +823,7 @@ pub fn post_row_metrics(
             has_chips: flags.has_chips,
             show_sparkline_rail: flags.show_sparkline_rail,
             compact_gutter: flags.compact_gutter,
+            gutter_keyword_badges,
             body_h_px,
             quote_h_px,
         },
@@ -830,6 +862,55 @@ fn estimate_wrapped_lines(
     };
     let width_budget = clean_w.max(font_size_px * 4.0);
     let space_w = font_size_px * 0.30;
+    if trimmed.is_ascii() {
+        let char_w = font_size_px * 0.58;
+        if (trimmed.len() as f32) * char_w <= width_budget && !trimmed.as_bytes().contains(&b'\n') {
+            return 1;
+        }
+        let mut lines = 1u32;
+        let mut line_w = 0.0_f32;
+        for (line_idx, raw_line) in trimmed.split('\n').enumerate() {
+            if line_idx > 0 {
+                lines += 1;
+                if lines >= max_lines {
+                    return max_lines;
+                }
+                line_w = 0.0;
+            }
+            let mut first_word = true;
+            for word in raw_line.split_ascii_whitespace() {
+                let word_w = word.len() as f32 * char_w;
+                if !first_word {
+                    if line_w + space_w + word_w <= width_budget {
+                        line_w += space_w + word_w;
+                        continue;
+                    }
+                    lines += 1;
+                    if lines >= max_lines {
+                        return max_lines;
+                    }
+                    line_w = 0.0;
+                }
+                first_word = false;
+                if word_w <= width_budget {
+                    line_w = word_w;
+                } else {
+                    for _ in 0..word.len() {
+                        if line_w + char_w > width_budget && line_w > 0.0 {
+                            lines += 1;
+                            if lines >= max_lines {
+                                return max_lines;
+                            }
+                            line_w = char_w;
+                        } else {
+                            line_w += char_w;
+                        }
+                    }
+                }
+            }
+        }
+        return lines.min(max_lines);
+    }
     let mut lines = 1u32;
     let mut line_w = 0.0_f32;
 

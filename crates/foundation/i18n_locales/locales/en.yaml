@@ -2855,6 +2855,6 @@ audio:
     wallet_in_whale: Whale Inflow
     wallet_out: Wallet Outflow
     wallet_out_whale: Whale Outflow
-    x_feed_keyword: Keyword Match Post
-    x_feed_post: Regular X Post
-    x_feed_starred: Starred Account Post
+    x_feed_keyword: Keyword match post
+    x_feed_post: Regular post
+    x_feed_starred: Starred account post

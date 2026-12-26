@@ -47,7 +47,6 @@ pub const ALERTS_POPOVER_WIDTH_PX: f32 = 248.0;
 pub const AI_POPOVER_WIDTH_PX: f32 = 248.0;
 const SHORT_VIEWPORT_POPOVER_THRESHOLD_PX: f32 = 340.0;
 const SEARCH_WRAP_MIN_WIDTH_PX: f32 = 48.0;
-const STATUS_DOT_SIZE_PX: f32 = 6.0;
 
 pub fn is_toolbar_narrow(pane_width_px: f32) -> bool {
     pane_width_px.is_finite() && pane_width_px > 0.0 && pane_width_px < TOOLBAR_NARROW_BREAKPOINT_PX
@@ -83,8 +82,14 @@ pub fn filter_inline_label(active_count: usize) -> Option<SmolStr> {
     }
 }
 
+const fn are_alerts_muted(alerts: &XFeedAlertConfig) -> bool {
+    !alerts.toast_enabled
+        && !(alerts.sound_enabled
+            && (alerts.normal_sound || alerts.starred_sound || alerts.keyword_sound))
+}
+
 pub const fn alerts_icon_for(alerts: &XFeedAlertConfig) -> IconName {
-    if !alerts.sound_enabled && !alerts.toast_enabled {
+    if are_alerts_muted(alerts) {
         IconName::BellSlash
     } else {
         IconName::Bell
@@ -220,7 +225,7 @@ fn mount_keyword_chips(
             container,
             row_c(sp.xxs.0)
                 .height(px(22.0))
-                .padding(LogicalEdges::new(px(0.0), px(2.0), px(0.0), sp.xs))
+                .padding(LogicalEdges::new(sp.sm, px(0.0), px(2.0), px(0.0)))
                 .flex_shrink(0.0),
             VisualStyle::default()
                 .with_background(chip_bg)
@@ -341,7 +346,7 @@ struct FilterPopoverDom {
     show_reposts: SwitchHandle,
     show_quotes: SwitchHandle,
     media_only: SwitchHandle,
-    priority_only: SwitchHandle,
+    starred_only: SwitchHandle,
     show_thumbnails: SwitchHandle,
     highlight_chips_row: NodeId,
     mute_chips_row: NodeId,
@@ -462,14 +467,14 @@ impl FilterPopoverDom {
             move || emit_med(XFeedUiAction::ToggleMediaOnly),
         );
 
-        let emit_pri = Rc::clone(emit);
-        let priority_only = mount_switch_setting_row(
+        let emit_star = Rc::clone(emit);
+        let starred_only = mount_switch_setting_row(
             ctx,
             body_parent,
-            tr.text("widget.x_feed.priority_only"),
-            config.filter.priority_only,
+            tr.text("widget.x_feed.starred_only"),
+            config.filter.starred_only,
             false,
-            move || emit_pri(XFeedUiAction::TogglePriorityOnly),
+            move || emit_star(XFeedUiAction::ToggleStarredOnly),
         );
 
         let emit_th = Rc::clone(emit);
@@ -529,7 +534,7 @@ impl FilterPopoverDom {
             show_reposts,
             show_quotes,
             media_only,
-            priority_only,
+            starred_only,
             show_thumbnails,
             highlight_chips_row,
             mute_chips_row,
@@ -557,8 +562,8 @@ impl FilterPopoverDom {
             .set_checked(window, config.filter.show_quotes, theme);
         self.media_only
             .set_checked(window, config.filter.media_only, theme);
-        self.priority_only
-            .set_checked(window, config.filter.priority_only, theme);
+        self.starred_only
+            .set_checked(window, config.filter.starred_only, theme);
         self.show_thumbnails
             .set_checked(window, config.filter.show_thumbnails, theme);
 
@@ -612,50 +617,29 @@ impl FilterPopoverDom {
     }
 }
 
+const fn crypto_venue_display(venue: CryptoSpotVenue) -> (&'static str, IconName) {
+    match venue {
+        CryptoSpotVenue::Binance => (VenueId::Binance.display_name_key(), IconName::BrandBinance),
+        CryptoSpotVenue::Okx => (VenueId::Okx.display_name_key(), IconName::BrandOkx),
+        CryptoSpotVenue::Hyperliquid => (
+            VenueId::Hyperliquid.display_name_key(),
+            IconName::BrandHyperliquid,
+        ),
+    }
+}
+
 struct CryptoVenueRowDom {
     bound_venue: Rc<Cell<CryptoSpotVenue>>,
     icon_node: NodeId,
     name_node: NodeId,
-    status_dot: NodeId,
     up_btn: ButtonHandle,
     down_btn: ButtonHandle,
-    last_connected: bool,
-}
-
-fn is_venue_connected(state: &ToolbarRenderState, venue: VenueId) -> bool {
-    if state.us_equities_venue.venue == venue {
-        return state.us_equities_venue.connected;
-    }
-    state
-        .crypto_venues
-        .iter()
-        .find(|v| v.venue == venue)
-        .is_some_and(|v| v.connected)
-}
-
-fn venue_status_color(theme: &Theme, connected: bool) -> ui::color::Color {
-    if connected {
-        theme.palette.success
-    } else {
-        theme.palette.text_dim
-    }
-}
-
-fn venue_status_tooltip(tr: &Translate, connected: bool) -> SmolStr {
-    if connected {
-        tr.text("widget.x_feed.venue_connected")
-    } else {
-        tr.text("widget.x_feed.venue_disconnected")
-    }
 }
 
 struct MarketPopoverDom {
     show_sparklines: SwitchHandle,
     crypto_rows: [CryptoVenueRowDom; 3],
-    equities_dot: NodeId,
-    equities_switch: SwitchHandle,
     asset_class_radio: RadioGroupHandle,
-    last_equities_connected: bool,
 }
 
 impl MarketPopoverDom {
@@ -664,12 +648,10 @@ impl MarketPopoverDom {
         body_parent: NodeId,
         tr: &Translate,
         config: &XFeedConfig,
-        state: &ToolbarRenderState,
         emit: &Rc<dyn Fn(XFeedUiAction)>,
     ) -> Self {
         let p = ctx.theme.palette;
         let sp = ctx.theme.spacing;
-        let r = ctx.theme.radius;
 
         ctx.mount_text(
             body_parent,
@@ -705,7 +687,7 @@ impl MarketPopoverDom {
         let move_down_lbl = tr.text("widget.x_feed.move_down");
         let mut rows_vec = Vec::with_capacity(3);
         for (idx, venue) in ordered.into_iter().enumerate() {
-            let connected = is_venue_connected(state, venue.venue_id());
+            let (display_key, brand_icon) = crypto_venue_display(venue);
             let row = ctx.mount_surface(
                 crypto_sec,
                 SurfaceRole::SectionCard,
@@ -714,13 +696,13 @@ impl MarketPopoverDom {
                     .align_center()
                     .padding(LogicalEdges::xy(sp.sm, px(0.0))),
             );
-            let icon_node = Icon::new(venue.brand_icon())
+            let icon_node = Icon::new(brand_icon)
                 .icon_size(IconSize::Sm)
                 .color(p.text_primary)
                 .mount(ctx, row);
             ctx.window.set_pointer_transparent(icon_node, true);
 
-            let venue_name = tr.text(venue.display_name_key());
+            let venue_name = tr.text(display_key);
             let mut name_tc = TextContent::plain(venue_name.clone());
             name_tc.style_override = Some(
                 ctx.theme
@@ -735,18 +717,6 @@ impl MarketPopoverDom {
                 name_tc,
                 ls().flex_grow(1.0).flex_shrink(1.0).min_width(px(0.0)),
             );
-
-            let status_dot = ctx.mount_box(
-                row,
-                ls().size(px(STATUS_DOT_SIZE_PX), px(STATUS_DOT_SIZE_PX))
-                    .flex_shrink(0.0),
-                VisualStyle::default()
-                    .with_background(venue_status_color(&ctx.theme, connected))
-                    .with_radius(r.pill),
-            );
-            let dot_tip = venue_status_tooltip(tr, connected);
-            ctx.set_tooltip(status_dot, dot_tip.clone());
-            ctx.set_a11y(status_dot, accesskit::Role::Label, dot_tip, None);
 
             let bound_venue = Rc::new(Cell::new(venue));
             let bv_up = Rc::clone(&bound_venue);
@@ -779,10 +749,8 @@ impl MarketPopoverDom {
                 bound_venue,
                 icon_node,
                 name_node,
-                status_dot,
                 up_btn,
                 down_btn,
-                last_connected: connected,
             });
         }
         let crypto_rows: [CryptoVenueRowDom; 3] = rows_vec
@@ -800,7 +768,6 @@ impl MarketPopoverDom {
             p.text_secondary,
             ls().width_percent(1.0),
         );
-        let eq_connected = is_venue_connected(state, VenueId::Longbridge);
         let eq_row = ctx.mount_surface(
             eq_sec,
             SurfaceRole::SectionCard,
@@ -828,26 +795,6 @@ impl MarketPopoverDom {
             eq_name_tc,
             ls().flex_grow(1.0).flex_shrink(1.0).min_width(px(0.0)),
         );
-        let equities_dot = ctx.mount_box(
-            eq_row,
-            ls().size(px(STATUS_DOT_SIZE_PX), px(STATUS_DOT_SIZE_PX))
-                .flex_shrink(0.0),
-            VisualStyle::default()
-                .with_background(venue_status_color(&ctx.theme, eq_connected))
-                .with_radius(r.pill),
-        );
-        let eq_tip = venue_status_tooltip(tr, eq_connected);
-        ctx.set_tooltip(equities_dot, eq_tip.clone());
-        ctx.set_a11y(equities_dot, accesskit::Role::Label, eq_tip, None);
-
-        let eq_a11y = tr.text("widget.x_feed.enable_us_equities");
-        let emit_eq = Rc::clone(emit);
-        let equities_switch = Switch::new(config.market.us_equities_enabled)
-            .size(ControlSize::Xs)
-            .mount_with(ctx, eq_row, move || {
-                emit_eq(XFeedUiAction::ToggleUsEquities);
-            });
-        ctx.window.set_a11y_label(equities_switch.root(), eq_a11y);
 
         Separator::horizontal().mount(ctx, body_parent);
 
@@ -879,21 +826,11 @@ impl MarketPopoverDom {
         Self {
             show_sparklines,
             crypto_rows,
-            equities_dot,
-            equities_switch,
             asset_class_radio,
-            last_equities_connected: eq_connected,
         }
     }
 
-    fn sync(
-        &mut self,
-        window: &mut Window,
-        theme: &Theme,
-        tr: &Translate,
-        config: &XFeedConfig,
-        state: &ToolbarRenderState,
-    ) {
+    fn sync(&mut self, window: &mut Window, theme: &Theme, tr: &Translate, config: &XFeedConfig) {
         self.show_sparklines
             .set_checked(window, config.market.show_sparklines, theme);
 
@@ -901,14 +838,14 @@ impl MarketPopoverDom {
         let move_up_lbl = tr.text("widget.x_feed.move_up");
         let move_down_lbl = tr.text("widget.x_feed.move_down");
         for (idx, (&venue, row)) in ordered.iter().zip(self.crypto_rows.iter_mut()).enumerate() {
-            let connected = is_venue_connected(state, venue.venue_id());
             if row.bound_venue.get() != venue {
                 row.bound_venue.set(venue);
-                Icon::new(venue.brand_icon())
+                let (display_key, brand_icon) = crypto_venue_display(venue);
+                Icon::new(brand_icon)
                     .icon_size(IconSize::Sm)
                     .color(theme.palette.text_primary)
                     .update_node(window, row.icon_node, theme.palette.text_primary);
-                let venue_name = tr.text(venue.display_name_key());
+                let venue_name = tr.text(display_key);
                 let _ = window.set_text(row.name_node, venue_name.clone());
                 window.set_a11y_label(
                     row.up_btn.root(),
@@ -919,37 +856,10 @@ impl MarketPopoverDom {
                     format_smolstr!("{move_down_lbl} {venue_name}"),
                 );
             }
-            if row.last_connected != connected {
-                row.last_connected = connected;
-                let _ = window.set_visual_style(
-                    row.status_dot,
-                    VisualStyle::default()
-                        .with_background(venue_status_color(theme, connected))
-                        .with_radius(theme.radius.pill),
-                );
-                let tip = venue_status_tooltip(tr, connected);
-                window.set_tooltip(row.status_dot, Some(tip.clone()));
-                window.set_a11y_label(row.status_dot, tip);
-            }
             row.up_btn.set_disabled(window, idx == 0, theme);
             row.down_btn.set_disabled(window, idx + 1 >= 3, theme);
         }
 
-        let eq_connected = is_venue_connected(state, VenueId::Longbridge);
-        if self.last_equities_connected != eq_connected {
-            self.last_equities_connected = eq_connected;
-            let _ = window.set_visual_style(
-                self.equities_dot,
-                VisualStyle::default()
-                    .with_background(venue_status_color(theme, eq_connected))
-                    .with_radius(theme.radius.pill),
-            );
-            let tip = venue_status_tooltip(tr, eq_connected);
-            window.set_tooltip(self.equities_dot, Some(tip.clone()));
-            window.set_a11y_label(self.equities_dot, tip);
-        }
-        self.equities_switch
-            .set_checked(window, config.market.us_equities_enabled, theme);
         self.asset_class_radio.set_selected(
             window,
             Some(asset_class_index(config.market.asset_class_preference)),
@@ -960,7 +870,9 @@ impl MarketPopoverDom {
 
 struct AlertsPopoverDom {
     sound_switch: SwitchHandle,
-    priority_sound_switch: SwitchHandle,
+    normal_sound_switch: SwitchHandle,
+    starred_sound_switch: SwitchHandle,
+    keyword_sound_switch: SwitchHandle,
     toast_switch: SwitchHandle,
 }
 
@@ -981,6 +893,8 @@ impl AlertsPopoverDom {
             ls().width_percent(1.0).min_width(px(0.0)),
         );
 
+        let sound_disabled = !config.alerts.sound_enabled;
+
         let emit_snd = Rc::clone(emit);
         let sound_switch = mount_switch_setting_row(
             ctx,
@@ -991,15 +905,37 @@ impl AlertsPopoverDom {
             move || emit_snd(XFeedUiAction::ToggleSoundEnabled),
         );
 
-        let emit_pri = Rc::clone(emit);
-        let priority_sound_switch = mount_switch_setting_row(
+        let emit_norm = Rc::clone(emit);
+        let normal_sound_switch = mount_switch_setting_row(
             ctx,
             body_parent,
-            tr.text("widget.x_feed.priority_sound_only"),
-            config.alerts.priority_sound_only,
-            !config.alerts.sound_enabled,
-            move || emit_pri(XFeedUiAction::TogglePrioritySoundOnly),
+            tr.text("widget.x_feed.normal_post_sound"),
+            config.alerts.normal_sound,
+            sound_disabled,
+            move || emit_norm(XFeedUiAction::ToggleNormalSound),
         );
+
+        let emit_star = Rc::clone(emit);
+        let starred_sound_switch = mount_switch_setting_row(
+            ctx,
+            body_parent,
+            tr.text("widget.x_feed.starred_account_sound"),
+            config.alerts.starred_sound,
+            sound_disabled,
+            move || emit_star(XFeedUiAction::ToggleStarredSound),
+        );
+
+        let emit_kw = Rc::clone(emit);
+        let keyword_sound_switch = mount_switch_setting_row(
+            ctx,
+            body_parent,
+            tr.text("widget.x_feed.keyword_match_sound"),
+            config.alerts.keyword_sound,
+            sound_disabled,
+            move || emit_kw(XFeedUiAction::ToggleKeywordSound),
+        );
+
+        Separator::horizontal().mount(ctx, body_parent);
 
         let emit_tst = Rc::clone(emit);
         let toast_switch = mount_switch_setting_row(
@@ -1013,18 +949,29 @@ impl AlertsPopoverDom {
 
         Self {
             sound_switch,
-            priority_sound_switch,
+            normal_sound_switch,
+            starred_sound_switch,
+            keyword_sound_switch,
             toast_switch,
         }
     }
 
     fn sync(&mut self, window: &mut Window, theme: &Theme, config: &XFeedConfig) {
+        let sound_disabled = !config.alerts.sound_enabled;
         self.sound_switch
             .set_checked(window, config.alerts.sound_enabled, theme);
-        self.priority_sound_switch
-            .set_checked(window, config.alerts.priority_sound_only, theme);
-        self.priority_sound_switch
-            .set_disabled(window, !config.alerts.sound_enabled, theme);
+        self.normal_sound_switch
+            .set_checked(window, config.alerts.normal_sound, theme);
+        self.normal_sound_switch
+            .set_disabled(window, sound_disabled, theme);
+        self.starred_sound_switch
+            .set_checked(window, config.alerts.starred_sound, theme);
+        self.starred_sound_switch
+            .set_disabled(window, sound_disabled, theme);
+        self.keyword_sound_switch
+            .set_checked(window, config.alerts.keyword_sound, theme);
+        self.keyword_sound_switch
+            .set_disabled(window, sound_disabled, theme);
         self.toast_switch
             .set_checked(window, config.alerts.toast_enabled, theme);
     }
@@ -1388,7 +1335,7 @@ impl XFeedToolbarDom {
             monitored_count: ctx.state.monitored_count,
             is_narrow: ctx.state.is_narrow,
             active_filter_count: ctx.state.active_filter_count,
-            alerts_muted: !ctx.config.alerts.sound_enabled && !ctx.config.alerts.toast_enabled,
+            alerts_muted: are_alerts_muted(&ctx.config.alerts),
             open_popover: None,
             locale: ctx.locale,
             theme_rev: ctx.theme_rev,
@@ -1439,7 +1386,7 @@ impl XFeedToolbarDom {
             monitored_count: ctx.state.monitored_count,
             is_narrow: ctx.state.is_narrow,
             active_filter_count: ctx.state.active_filter_count,
-            alerts_muted: !ctx.config.alerts.sound_enabled && !ctx.config.alerts.toast_enabled,
+            alerts_muted: are_alerts_muted(&ctx.config.alerts),
             open_popover: self.active_popover_kind(),
             locale: ctx.locale,
             theme_rev: ctx.theme_rev,
@@ -1576,9 +1523,7 @@ impl XFeedToolbarDom {
                     false,
                     ctx.tr.text("widget.x_feed.market_title"),
                     &emit,
-                    |u, body| {
-                        MarketPopoverDom::mount(u, body, ctx.tr, ctx.config, ctx.state, &emit)
-                    },
+                    |u, body| MarketPopoverDom::mount(u, body, ctx.tr, ctx.config, &emit),
                 );
                 (h, d, ActivePopoverContent::Market(dom))
             }
@@ -1680,9 +1625,7 @@ impl XFeedToolbarDom {
             ActivePopoverContent::Filter(dom) => {
                 dom.sync(window, ctx.theme, ctx.tr, ctx.config, ctx.state)
             }
-            ActivePopoverContent::Market(dom) => {
-                dom.sync(window, ctx.theme, ctx.tr, ctx.config, ctx.state)
-            }
+            ActivePopoverContent::Market(dom) => dom.sync(window, ctx.theme, ctx.tr, ctx.config),
             ActivePopoverContent::Alerts(dom) => dom.sync(window, ctx.theme, ctx.config),
             ActivePopoverContent::Ai(dom) => {
                 dom.sync(

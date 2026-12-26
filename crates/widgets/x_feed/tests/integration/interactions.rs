@@ -5,6 +5,7 @@ use i18n::locale::Locale;
 use kytrix_model::{
     domains::{XPostContent, XPostsBatch, XSelectionStatus, XTextSegment},
     error::{KytrixError, MutationOutcome, MutationUnknown},
+    memory::InMemoryKytrixHub,
 };
 use market_model::venue::{VenueId, VenueMask};
 use smol_str::SmolStr;
@@ -16,31 +17,61 @@ use ui::{
     kit::icon::IconName,
     math::{LogicalSize, ScaleFactor, px},
     theme::MarketColorScheme,
+    tree::{FocusPolicy, NodeId},
 };
 use widget::{
     contract::Widget,
-    headless::assertions::{assert_contains_text, assert_not_contains_text, assert_region_changed},
+    headless::{
+        assertions::{assert_contains_text, assert_not_contains_text, assert_region_changed},
+        harness::WidgetHarness,
+    },
     persistence::FollowGroup,
 };
 use widget_x_feed::{
-    clock::{MILLIS_PER_DAY, ManualXFeedClock, XFeedClock},
+    clock::{
+        MILLIS_PER_DAY, ManualXFeedClock, XFeedClock, format_full_timestamp, format_hms_local,
+        format_iso_date_local,
+    },
     config::{AssetClassPreference, CryptoSpotVenue, XFeedConfig},
     engine::DisplayRow,
     entities::{PostEntity, SpotAssetClass},
-    sound::{CUE_X_FEED_POST, CUE_X_FEED_PRIORITY, SOUND_COOLDOWN_MS},
-    ui_types::{InspectorPresentation, ToolbarPopoverKind},
+    sound::{CUE_X_FEED_KEYWORD, CUE_X_FEED_POST, CUE_X_FEED_STARRED, SOUND_COOLDOWN_MS},
+    text::{DAY_HEADER_HEIGHT_PX, TIMESTAMP_GUTTER_W_PX},
+    ui_types::{EmptyViewKind, InspectorPresentation, ToolbarPopoverKind},
 };
 
 use crate::fixtures::{
-    HarnessOptions, MockLocalTranslationService, ScriptedMutationSource, XPostBuilder,
+    ColdStartKytrixSource, HarnessOptions, MockLocalTranslationService, ScriptedMutationSource,
+    XPostBuilder, assert_no_feed_content_under_sticky_header,
     assert_no_painted_text_overflow_or_overlap, click_a11y_in_subtree, click_node_visual,
     click_slot_body, click_switch_in_popover, click_text_in_subtree, close_toolbar_popover,
-    default_now_ms, find_slot_for_post_id, first_visible_post_slot, icons_in_subtree,
-    is_descendant, make_follow_linked_harness, make_gif, make_photo, make_profile, make_selection,
-    make_test_audio_hub, make_video, make_x_feed_harness, maybe_export_shot, open_toolbar_popover,
-    push_live_post, right_click_slot, setup_kytrix_hub, setup_market_hub, ts, wait_for_posts,
-    wait_for_sparklines, wait_for_x_subscription, widget_ref,
+    default_now_ms, entitled_session, find_slot_for_post_id, first_visible_post_slot,
+    icons_in_subtree, is_descendant, make_follow_linked_harness, make_gif, make_photo,
+    make_profile, make_selection, make_test_audio_hub, make_video, make_x_feed_harness,
+    maybe_export_shot, open_toolbar_popover, painted_unclipped_rect, push_live_post,
+    register_default_media, right_click_slot, setup_kytrix_hub, setup_market_hub, slot_visual_rect,
+    ts, wait_for_posts, wait_for_sparklines, wait_for_x_subscription, wheel_feed_down, widget_ref,
 };
+
+fn first_visible_text_in(h: &WidgetHarness, root: NodeId) -> Option<String> {
+    h.dom_nodes()
+        .into_iter()
+        .find(|n| n.visible && is_descendant(h.window(), n.id, root) && n.kind == "Text")
+        .and_then(|n| n.text)
+}
+
+fn find_visible_switch_in(h: &WidgetHarness, root: NodeId, label: &str) -> NodeId {
+    h.dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, root)
+                && n.a11y_role == Some(accesskit::Role::Switch)
+                && n.a11y_label.as_deref() == Some(label)
+        })
+        .unwrap_or_else(|| panic!("no visible Switch with label {label:?} inside {root:?}"))
+        .id
+}
 
 #[test]
 fn d1_responsive_waterfall_columns_day_headers_timezone_and_shots() {
@@ -235,13 +266,11 @@ fn d1_responsive_waterfall_columns_day_headers_timezone_and_shots() {
     });
     h.pump_until_idle(60);
     assert_no_painted_text_overflow_or_overlap(&h);
-    maybe_export_shot(&mut h, "detail_docked_en.png");
     h.key_tap(KeyCode::Escape, Modifiers::empty());
     h.pump_until_idle(60);
 
     let _ = open_toolbar_popover(&mut h, ToolbarPopoverKind::Market);
     assert_no_painted_text_overflow_or_overlap(&h);
-    maybe_export_shot(&mut h, "market_popover_en.png");
     close_toolbar_popover(&mut h);
 
     let accounts_btn = widget_ref(&h).toolbar().expect("tb").accounts_btn_node();
@@ -249,7 +278,6 @@ fn d1_responsive_waterfall_columns_day_headers_timezone_and_shots() {
     h.pump_until_idle(60);
     assert!(widget_ref(&h).accounts_modal_panel().is_some());
     assert_no_painted_text_overflow_or_overlap(&h);
-    maybe_export_shot(&mut h, "accounts_modal_en.png");
     h.key_tap(KeyCode::Escape, Modifiers::empty());
     h.pump_until_idle(60);
 
@@ -689,35 +717,9 @@ fn d3_single_thumbnail_badges_quote_fallback_lightbox_and_toggle() {
     h.pump_until_idle(40);
     assert_contains_text(h.window(), "2 / 4");
 
-    h.spy.clear_clipboard();
     h.spy.clear_open_urls();
-    let copy_media_btn = widget_ref(&h)
-        .lightbox_dom()
-        .expect("lb")
-        .copy_media_url_btn_node();
-    h.click_node(copy_media_btn);
-    h.pump_until_idle(40);
-    assert_eq!(
-        h.spy.clipboard(),
-        vec![SmolStr::new_static(
-            "https://pbs.twimg.com/media/photo_2.png"
-        )]
-    );
-
-    let open_media_btn = widget_ref(&h)
-        .lightbox_dom()
-        .expect("lb")
-        .open_media_btn_node();
-    h.click_node(open_media_btn);
-    h.pump_until_idle(40);
-    assert_eq!(
-        h.spy.open_urls(),
-        vec![SmolStr::new_static(
-            "https://pbs.twimg.com/media/photo_2.png"
-        )]
-    );
-
-    h.spy.clear_open_urls();
+    assert_not_contains_text(h.window(), "Copy media URL");
+    assert_not_contains_text(h.window(), "Open media");
     let open_x_btn = widget_ref(&h)
         .lightbox_dom()
         .expect("lb")
@@ -1085,22 +1087,7 @@ fn d5_follow_group_publish_linked_unlinked_and_market_popover_priority() {
         Some(&listings.hl_btc)
     );
 
-    click_switch_in_popover(&mut h, market_pop, "Enable US Equities");
-    assert!(!widget_ref(&h).config_ref().market.us_equities_enabled);
-    assert!(
-        !widget_ref(&h)
-            .engine()
-            .get_by_id(5002)
-            .expect("p5002")
-            .entities
-            .chips
-            .iter()
-            .any(|e| matches!(e, PostEntity::SpotTicker(t) if t.symbol == "NVDA")),
-        "disabling US Equities must stop matching NVDA"
-    );
-
-    click_switch_in_popover(&mut h, market_pop, "Enable US Equities");
-    assert!(widget_ref(&h).config_ref().market.us_equities_enabled);
+    assert_not_contains_text(h.window(), "Enable US Equities");
     assert!(
         widget_ref(&h)
             .engine()
@@ -1109,7 +1096,8 @@ fn d5_follow_group_publish_linked_unlinked_and_market_popover_priority() {
             .entities
             .chips
             .iter()
-            .any(|e| matches!(e, PostEntity::SpotTicker(t) if t.listing_key == listings.lb_nvda))
+            .any(|e| matches!(e, PostEntity::SpotTicker(t) if t.listing_key == listings.lb_nvda)),
+        "US Equities via Longbridge must be enabled by default without a toggle"
     );
 
     click_text_in_subtree(&mut h, market_pop, "US Equities first");
@@ -1514,9 +1502,9 @@ fn d7_accounts_modal_resolve_mutations_quota_swaps_priority_and_mute() {
         &mut h,
         modal_panel,
         accesskit::Role::Button,
-        "Mark priority @alpha_active",
+        "Star account @alpha_active",
     );
-    assert!(widget_ref(&h).config_ref().is_priority_user(60));
+    assert!(widget_ref(&h).config_ref().is_starred_user(60));
 
     click_a11y_in_subtree(
         &mut h,
@@ -1534,7 +1522,7 @@ fn d7_accounts_modal_resolve_mutations_quota_swaps_priority_and_mute() {
     h.pump_until_idle(60);
     assert!(widget_ref(&h).accounts_modal_panel().is_none());
 
-    assert_contains_text(h.window(), "Priority");
+    assert_contains_text(h.window(), "Starred");
     assert_contains_text(h.window(), "Active desk $BTC note");
     assert_not_contains_text(h.window(), "Paused desk $ETH note");
 
@@ -1546,7 +1534,7 @@ fn d7_accounts_modal_resolve_mutations_quota_swaps_priority_and_mute() {
             7009,
             60,
             clock.now_ms().as_i64(),
-            "Priority live flash on $BTC",
+            "Starred live flash on $BTC",
         )
         .build(),
         vec![p_active],
@@ -1555,7 +1543,7 @@ fn d7_accounts_modal_resolve_mutations_quota_swaps_priority_and_mute() {
         widget_ref(harness).engine().get_by_id(7009).is_some()
     });
     h.pump_until_idle(60);
-    assert_eq!(audio.count_cue(CUE_X_FEED_PRIORITY.as_str()), 1);
+    assert_eq!(audio.count_cue(CUE_X_FEED_STARRED.as_str()), 1);
 }
 
 #[test]
@@ -1720,9 +1708,10 @@ fn d8_toolbar_no_pause_filters_shortcuts_alerts_ai_context_menu_and_ui_gates() {
         widget_ref(&h).config_ref().filter.highlight_keywords,
         vec![SmolStr::new_static("breaking")]
     );
-    click_switch_in_popover(&mut h, filter_pop, "Priority only");
-    assert_eq!(widget_ref(&h).engine().matched_count, 1);
-    click_switch_in_popover(&mut h, filter_pop, "Priority only");
+    click_switch_in_popover(&mut h, filter_pop, "Starred only");
+    assert_eq!(widget_ref(&h).engine().matched_count, 0);
+    click_switch_in_popover(&mut h, filter_pop, "Starred only");
+    assert_eq!(widget_ref(&h).engine().matched_count, 3);
 
     let mute_input = h
         .dom_nodes()
@@ -1795,7 +1784,7 @@ fn d8_toolbar_no_pause_filters_shortcuts_alerts_ai_context_menu_and_ui_gates() {
     assert_eq!(h.spy.toasts().len(), 1);
 
     let alerts_pop = open_toolbar_popover(&mut h, ToolbarPopoverKind::Alerts);
-    click_switch_in_popover(&mut h, alerts_pop, "Priority posts only");
+    click_switch_in_popover(&mut h, alerts_pop, "Regular posts");
     close_toolbar_popover(&mut h);
 
     audio.clear_recorded_cues();
@@ -1822,7 +1811,7 @@ fn d8_toolbar_no_pause_filters_shortcuts_alerts_ai_context_menu_and_ui_gates() {
             8103,
             70,
             clock.now_ms().as_i64(),
-            "BREAKING priority keyword dispatch",
+            "BREAKING keyword match dispatch",
         )
         .build(),
         vec![p1],
@@ -1831,7 +1820,7 @@ fn d8_toolbar_no_pause_filters_shortcuts_alerts_ai_context_menu_and_ui_gates() {
         widget_ref(harness).engine().get_by_id(8103).is_some()
     });
     h.pump_until_idle(40);
-    assert_eq!(audio.count_cue(CUE_X_FEED_PRIORITY.as_str()), 1);
+    assert_eq!(audio.count_cue(CUE_X_FEED_KEYWORD.as_str()), 1);
     assert_eq!(h.spy.toasts()[0].tone, ToastTone::Warning);
 
     let alerts_pop = open_toolbar_popover(&mut h, ToolbarPopoverKind::Alerts);
@@ -1867,7 +1856,7 @@ fn d8_toolbar_no_pause_filters_shortcuts_alerts_ai_context_menu_and_ui_gates() {
         .expect("view")
         .active_context_menu_node()
         .expect("context menu open");
-    click_text_in_subtree(&mut h, menu_node, "Focus this author");
+    click_text_in_subtree(&mut h, menu_node, "Focus @alt_flow");
     assert_eq!(widget_ref(&h).author_focus(), Some(71));
     assert!(
         widget_ref(&h)
@@ -1878,7 +1867,7 @@ fn d8_toolbar_no_pause_filters_shortcuts_alerts_ai_context_menu_and_ui_gates() {
                 DisplayRow::Post { post_id, .. } => widget_ref(&h).engine().get_by_id(post_id),
                 DisplayRow::DayHeader { .. } => None,
             })
-            .all(|post| post.author_user_id == 71 || post.reposter_user_id == Some(71))
+            .all(|post| post.monitored_owner_id() == 71)
     );
 
     let filter_pop = open_toolbar_popover(&mut h, ToolbarPopoverKind::Filter);
@@ -1894,8 +1883,8 @@ fn d8_toolbar_no_pause_filters_shortcuts_alerts_ai_context_menu_and_ui_gates() {
         .expect("view")
         .active_context_menu_node()
         .expect("menu");
-    click_text_in_subtree(&mut h, menu_node, "Mark priority");
-    assert!(widget_ref(&h).config_ref().is_priority_user(70));
+    click_text_in_subtree(&mut h, menu_node, "Star @macro_desk");
+    assert!(widget_ref(&h).config_ref().is_starred_user(70));
 
     h.spy.clear_clipboard();
     h.spy.clear_open_urls();
@@ -1947,9 +1936,2209 @@ fn d8_toolbar_no_pause_filters_shortcuts_alerts_ai_context_menu_and_ui_gates() {
         .expect("view")
         .active_context_menu_node()
         .expect("menu");
-    click_text_in_subtree(&mut h, menu_node, "Mute account");
+    click_text_in_subtree(&mut h, menu_node, "Mute @alt_flow");
     assert!(widget_ref(&h).config_ref().is_muted_user(71));
     assert!(first_visible_post_slot(&h) < widget_ref(&h).view().expect("v").row_slot_count());
 
     h.run_standard_ui_gates();
+}
+
+#[test]
+fn r1_cold_start_none_entitlements_wakes_ws_without_false_lock() {
+    let now = default_now_ms();
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    register_default_media(&hub);
+    let (market_hub, _) = setup_market_hub(now);
+    let clock = Arc::new(ManualXFeedClock::new(now));
+    let audio = make_test_audio_hub();
+
+    let p1 = make_profile(
+        101,
+        "cold_desk",
+        "Cold Desk",
+        "https://pbs.twimg.com/profile_images/1/avatar.png",
+        true,
+    );
+    {
+        let mut st = hub.state.write();
+        st.x_selections = Ok(vec![make_selection(
+            p1.clone(),
+            XSelectionStatus::Active,
+            1,
+            30,
+        )]);
+        st.x_posts = Ok(XPostsBatch {
+            posts: vec![
+                XPostBuilder::new(
+                    10_101,
+                    101,
+                    now.as_i64() - 10_000,
+                    "Cold start $BTC dispatch",
+                )
+                .build(),
+            ],
+            profiles: vec![p1.clone()],
+        });
+    }
+
+    let cold_src = Arc::new(ColdStartKytrixSource::new(Arc::clone(&hub)));
+    let mut h = make_x_feed_harness(
+        Arc::clone(&hub),
+        Arc::clone(&market_hub),
+        Arc::clone(&clock),
+        audio,
+        HarnessOptions {
+            source_override: Some(
+                Arc::clone(&cold_src) as Arc<dyn kytrix_model::ports::KytrixDataSource>
+            ),
+            size: (960.0, 700.0),
+            ..HarnessOptions::default()
+        },
+    );
+
+    h.pump_until(Duration::from_secs(3), |_| {
+        cold_src.selections_calls() >= 1 && cold_src.subscribe_x_calls() >= 1
+    });
+    h.pump_until_idle(30);
+
+    assert_eq!(
+        widget_ref(&h).view().expect("view").empty_state_kind(),
+        Some(EmptyViewKind::Loading),
+        "initial entitlements=None must stay in Loading, never Unentitled"
+    );
+    assert_contains_text(h.window(), "Loading...");
+    assert_not_contains_text(h.window(), "requires an active subscription");
+    assert_eq!(cold_src.selections_calls(), 1);
+    assert_eq!(cold_src.subscribe_x_calls(), 1);
+
+    cold_src.release_gate();
+    hub.set_entitlements(Some(entitled_session(10)));
+    wait_for_x_subscription(&mut h, &hub);
+    wait_for_posts(&mut h, 1);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).engine().quota_limit == 10
+    });
+    h.pump_until_idle(40);
+
+    assert_eq!(
+        widget_ref(&h).view().expect("view").empty_state_kind(),
+        None
+    );
+    assert_eq!(widget_ref(&h).engine().quota_limit, 10);
+    assert_contains_text(h.window(), "Cold start $BTC dispatch");
+    assert_eq!(
+        cold_src.selections_calls(),
+        1,
+        "None -> Some(10) must not refetch selections"
+    );
+    assert_eq!(
+        cold_src.subscribe_x_calls(),
+        1,
+        "None -> Some(10) must not restart running stream"
+    );
+
+    hub.set_entitlements(Some(entitled_session(0)));
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness)
+            .view()
+            .and_then(|v| v.empty_state_kind())
+            == Some(EmptyViewKind::Unentitled)
+    });
+    h.pump_until_idle(40);
+    assert_contains_text(h.window(), "requires an active subscription");
+
+    hub.set_entitlements(Some(entitled_session(10)));
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness)
+            .view()
+            .and_then(|v| v.empty_state_kind())
+            .is_none()
+            && widget_ref(harness).engine().quota_limit == 10
+            && cold_src.subscribe_x_calls() >= 2
+    });
+    h.pump_until_idle(40);
+    assert_not_contains_text(h.window(), "requires an active subscription");
+    assert_contains_text(h.window(), "Cold start $BTC dispatch");
+
+    hub.set_entitlements(None);
+    std::thread::sleep(Duration::from_millis(30));
+    h.pump_until_idle(60);
+    assert_eq!(
+        widget_ref(&h).view().expect("view").empty_state_kind(),
+        None,
+        "transient None after active session must NOT lock to Unentitled"
+    );
+    assert_not_contains_text(h.window(), "requires an active subscription");
+
+    clock.advance_ms(2_000);
+    push_live_post(
+        &hub,
+        XPostBuilder::new(
+            10_102,
+            101,
+            clock.now_ms().as_i64(),
+            "Transient None stream continuity $ETH check",
+        )
+        .build(),
+        vec![p1],
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).engine().get_by_id(10_102).is_some()
+    });
+    h.pump_until_idle(40);
+    assert_contains_text(h.window(), "Transient None stream continuity");
+}
+
+#[test]
+fn r2_accounts_modal_split_picker_layout_and_narrow_fallback() {
+    let now = default_now_ms();
+    let hub = setup_kytrix_hub(5);
+    let (market_hub, _) = setup_market_hub(now);
+    let clock = Arc::new(ManualXFeedClock::new(now));
+    let audio = make_test_audio_hub();
+
+    let p_active = make_profile(
+        201,
+        "alpha_desk",
+        "Alpha Desk",
+        "https://pbs.twimg.com/profile_images/1/avatar.png",
+        true,
+    );
+    let p_paused = make_profile(
+        202,
+        "beta_paused",
+        "Beta Paused",
+        "https://pbs.twimg.com/profile_images/2/avatar.png",
+        false,
+    );
+    let p_new = make_profile(
+        203,
+        "gamma_new",
+        "Gamma Macro",
+        "https://pbs.twimg.com/profile_images/3/avatar.png",
+        true,
+    );
+    {
+        let mut st = hub.state.write();
+        st.x_selections = Ok(vec![
+            make_selection(p_active.clone(), XSelectionStatus::Active, 2, 30),
+            make_selection(p_paused.clone(), XSelectionStatus::PausedByQuota, 2, 30),
+        ]);
+        st.x_resolved_profiles
+            .insert(SmolStr::new_static("gamma_new"), Ok(p_new));
+        st.x_posts = Ok(XPostsBatch {
+            posts: vec![
+                XPostBuilder::new(10_201, 201, now.as_i64() - 10_000, "Split picker $BTC flow")
+                    .build(),
+            ],
+            profiles: vec![p_active, p_paused],
+        });
+    }
+
+    let mut h = make_x_feed_harness(
+        Arc::clone(&hub),
+        Arc::clone(&market_hub),
+        clock,
+        audio,
+        HarnessOptions {
+            size: (960.0, 700.0),
+            ..HarnessOptions::default()
+        },
+    );
+    wait_for_x_subscription(&mut h, &hub);
+    wait_for_posts(&mut h, 1);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness)
+            .media()
+            .peek(
+                widget_x_feed::media::MediaTier::Avatar,
+                "https://pbs.twimg.com/profile_images/1/avatar.png",
+            )
+            .is_some()
+    });
+    h.pump_until_idle(60);
+
+    let acc_btn = widget_ref(&h).toolbar().expect("tb").accounts_btn_node();
+    h.click_node(acc_btn);
+    h.pump_until_idle(60);
+
+    let dom = widget_ref(&h).accounts_modal_dom().expect("acc dom");
+    let left_r = h.rect_of(dom.left_col_node());
+    let right_r = h.rect_of(dom.right_col_node());
+    assert!(
+        left_r.origin.x.value() + left_r.size.width.value() <= right_r.origin.x.value() + 1.0,
+        "wide modal must render left list strictly left of right add panel: left={left_r:?} right={right_r:?}"
+    );
+    assert!(
+        h.rect_of(dom.split_separator_node()).size.width.value() >= 0.5,
+        "wide split must show vertical separator"
+    );
+    assert!(
+        (h.rect_of(dom.resolve_btn_node()).size.height.value() - 28.0).abs() <= 0.5,
+        "resolve button must use ControlSize::Sm (28px)"
+    );
+    assert!(
+        (h.rect_of(dom.resolve_input_handle().root())
+            .size
+            .height
+            .value()
+            - 28.0)
+            .abs()
+            <= 0.5,
+        "resolve input must use ControlSize::Sm (28px)"
+    );
+    assert!(
+        (h.rect_of(dom.filter_input_handle().root())
+            .size
+            .height
+            .value()
+            - 28.0)
+            .abs()
+            <= 0.5,
+        "filter input must use ControlSize::Sm (28px)"
+    );
+    assert_contains_text(h.window(), "Monitored accounts");
+    assert_contains_text(h.window(), "Add X account");
+    assert_contains_text(h.window(), "Monitored: 2/5");
+    assert_contains_text(h.window(), "30d swaps: 2/30");
+    assert_no_painted_text_overflow_or_overlap(&h);
+    maybe_export_shot(&mut h, "accounts_modal_en.png");
+
+    let resolve_text = widget_ref(&h)
+        .accounts_modal_dom()
+        .expect("acc dom")
+        .resolve_input_handle()
+        .text_node();
+    h.click_node(resolve_text);
+    h.type_text("https://x.com/gamma_new");
+    h.pump_until_idle(40);
+    let resolve_btn = widget_ref(&h)
+        .accounts_modal_dom()
+        .expect("acc dom")
+        .resolve_btn_node();
+    h.click_node(resolve_btn);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness)
+            .accounts_modal_dom()
+            .and_then(|d| d.add_resolved_btn_node())
+            .is_some()
+    });
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness)
+            .media()
+            .peek(
+                widget_x_feed::media::MediaTier::Avatar,
+                "https://pbs.twimg.com/profile_images/3/avatar.png",
+            )
+            .is_some()
+    });
+    h.pump_until_idle(60);
+
+    let add_btn = widget_ref(&h)
+        .accounts_modal_dom()
+        .expect("acc dom")
+        .add_resolved_btn_node()
+        .expect("add resolved btn");
+    assert!(
+        (h.rect_of(add_btn).size.height.value() - 28.0).abs() <= 0.5,
+        "add resolved button must use ControlSize::Sm (28px)"
+    );
+    assert_contains_text(h.window(), "@gamma_new");
+
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(60);
+    assert_contains_text(h.window(), "监控的 X 账号");
+    assert_contains_text(h.window(), "已监控账号");
+    assert_contains_text(h.window(), "添加 X 账号");
+    assert_contains_text(h.window(), "已监控：2/5");
+    assert_contains_text(h.window(), "30天替换：2/30");
+    assert_no_painted_text_overflow_or_overlap(&h);
+    maybe_export_shot(&mut h, "accounts_split_zh.png");
+
+    h.set_language(Locale::En);
+    h.pump_until_idle(60);
+    let add_btn_en = widget_ref(&h)
+        .accounts_modal_dom()
+        .expect("acc dom")
+        .add_resolved_btn_node()
+        .expect("add btn");
+    h.click_node(add_btn_en);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).engine().selections.len() == 3
+    });
+    h.pump_until_idle(40);
+    assert_contains_text(h.window(), "Monitored: 3/5");
+
+    let modal_panel = widget_ref(&h).accounts_modal_panel().expect("panel");
+    click_a11y_in_subtree(
+        &mut h,
+        modal_panel,
+        accesskit::Role::Button,
+        "Star account @gamma_new",
+    );
+    assert!(widget_ref(&h).config_ref().is_starred_user(203));
+
+    click_a11y_in_subtree(
+        &mut h,
+        modal_panel,
+        accesskit::Role::Button,
+        "Mute account @gamma_new",
+    );
+    assert!(widget_ref(&h).config_ref().is_muted_user(203));
+
+    click_a11y_in_subtree(
+        &mut h,
+        modal_panel,
+        accesskit::Role::Button,
+        "Remove @gamma_new",
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).engine().selections.len() == 2
+    });
+    h.pump_until_idle(40);
+    assert!(!widget_ref(&h).config_ref().is_starred_user(203));
+    assert!(!widget_ref(&h).config_ref().is_muted_user(203));
+
+    h.resize(560.0, 700.0);
+    h.pump_until_idle(60);
+    let narrow_dom = widget_ref(&h).accounts_modal_dom().expect("acc dom");
+    let n_left = h.rect_of(narrow_dom.left_col_node());
+    let n_right = h.rect_of(narrow_dom.right_col_node());
+    assert!(
+        n_left.origin.y.value() + n_left.size.height.value() <= n_right.origin.y.value() + 1.0,
+        "narrow < 660px viewport must collapse to single column: left={n_left:?} right={n_right:?}"
+    );
+    assert!(
+        h.rect_of(narrow_dom.split_separator_node())
+            .size
+            .width
+            .value()
+            <= 0.5,
+        "narrow single-column modal must hide vertical separator"
+    );
+    assert_no_painted_text_overflow_or_overlap(&h);
+}
+
+#[test]
+fn r3_r5_monitored_only_starred_mute_and_repost_context_menu() {
+    let now = default_now_ms();
+    let hub = setup_kytrix_hub(10);
+    let (market_hub, _) = setup_market_hub(now);
+    let clock = Arc::new(ManualXFeedClock::new(now));
+    let audio = make_test_audio_hub();
+
+    let elon = make_profile(
+        1001,
+        "elonmusk",
+        "Elon Musk",
+        "https://pbs.twimg.com/profile_images/1/avatar.png",
+        true,
+    );
+    let mike = make_profile(
+        2002,
+        "mikepat711",
+        "Mike Pat",
+        "https://pbs.twimg.com/profile_images/2/avatar.png",
+        false,
+    );
+    let unmon = make_profile(
+        3003,
+        "unfollowed_legacy",
+        "Unfollowed Legacy",
+        "https://pbs.twimg.com/profile_images/3/avatar.png",
+        false,
+    );
+
+    let repost_post = XPostBuilder::new(10_301, 1001, now.as_i64() - 10_000, "")
+        .repost_of(
+            XPostContent {
+                post_id: 10_399,
+                timestamp_ms: ts(now.as_i64() - 20_000),
+                x_user_id: 2002,
+                text_segments: vec![XTextSegment {
+                    text: SmolStr::new("Original engineering thread reposted by monitored account"),
+                    url: None,
+                }],
+                media: Vec::new(),
+            },
+            None,
+        )
+        .build();
+    let unmonitored_post = XPostBuilder::new(
+        10_302,
+        3003,
+        now.as_i64() - 30_000,
+        "Cached post from unmonitored account",
+    )
+    .build();
+
+    {
+        let mut st = hub.state.write();
+        st.x_selections = Ok(vec![make_selection(
+            elon.clone(),
+            XSelectionStatus::Active,
+            0,
+            30,
+        )]);
+        st.x_posts = Ok(XPostsBatch {
+            posts: vec![repost_post, unmonitored_post],
+            profiles: vec![elon, mike, unmon],
+        });
+    }
+
+    let cfg = XFeedConfig {
+        starred_user_ids: vec![2002, 3003],
+        muted_user_ids: vec![2002, 3003],
+        ..XFeedConfig::default()
+    };
+
+    let mut h = make_x_feed_harness(
+        Arc::clone(&hub),
+        Arc::clone(&market_hub),
+        clock,
+        audio,
+        HarnessOptions {
+            config: cfg,
+            size: (960.0, 700.0),
+            ..HarnessOptions::default()
+        },
+    );
+    wait_for_x_subscription(&mut h, &hub);
+    wait_for_posts(&mut h, 2);
+
+    {
+        let eng = widget_ref(&h).engine();
+        let cur_cfg = widget_ref(&h).config_ref();
+        assert_eq!(
+            eng.matched_count, 2,
+            "forced unmonitored muted IDs must never hide posts"
+        );
+        let p_rep = eng.get_by_id(10_301).expect("repost");
+        let p_unmon = eng.get_by_id(10_302).expect("unmon");
+        assert!(!eng.is_post_starred_account(p_rep, cur_cfg));
+        assert!(!eng.is_post_starred_account(p_unmon, cur_cfg));
+        assert!(!eng.is_post_muted(p_rep, cur_cfg));
+        assert!(!eng.is_post_muted(p_unmon, cur_cfg));
+    }
+
+    let slot_rep = find_slot_for_post_id(&h, 10_301).expect("repost slot");
+    right_click_slot(&mut h, slot_rep);
+    let menu_en = widget_ref(&h)
+        .view()
+        .expect("view")
+        .active_context_menu_node()
+        .expect("repost menu");
+    let menu_en_texts: Vec<String> = h
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| n.visible && is_descendant(h.window(), n.id, menu_en))
+        .filter_map(|n| n.text)
+        .collect();
+    assert!(menu_en_texts.iter().any(|t| t == "Star @elonmusk"));
+    assert!(menu_en_texts.iter().any(|t| t == "Mute @elonmusk"));
+    assert!(menu_en_texts.iter().any(|t| t == "Focus @elonmusk"));
+    assert!(
+        menu_en_texts
+            .iter()
+            .all(|t| !t.contains("mikepat711") && !t.contains("Priority")),
+        "repost menu must target monitored reposter @elonmusk only, got {menu_en_texts:?}"
+    );
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(60);
+    let slot_rep_zh = find_slot_for_post_id(&h, 10_301).expect("repost slot zh");
+    right_click_slot(&mut h, slot_rep_zh);
+    let menu_zh = widget_ref(&h)
+        .view()
+        .expect("view")
+        .active_context_menu_node()
+        .expect("repost menu zh");
+    let menu_zh_texts: Vec<String> = h
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| n.visible && is_descendant(h.window(), n.id, menu_zh))
+        .filter_map(|n| n.text)
+        .collect();
+    assert!(menu_zh_texts.iter().any(|t| t == "特别关注 @elonmusk"));
+    assert!(menu_zh_texts.iter().any(|t| t == "静音 @elonmusk"));
+    assert!(menu_zh_texts.iter().any(|t| t == "仅看 @elonmusk"));
+    assert!(
+        menu_zh_texts
+            .iter()
+            .all(|t| !t.contains("mikepat711") && !t.contains("高优")),
+        "ZH repost menu must not mention @mikepat711 or legacy label: {menu_zh_texts:?}"
+    );
+    click_text_in_subtree(&mut h, menu_zh, "特别关注 @elonmusk");
+
+    assert!(widget_ref(&h).config_ref().is_starred_user(1001));
+    assert!(widget_ref(&h).engine().is_post_starred_account(
+        widget_ref(&h).engine().get_by_id(10_301).expect("repost"),
+        widget_ref(&h).config_ref(),
+    ));
+    assert_contains_text(h.window(), "特别关注");
+    assert_not_contains_text(h.window(), "高优");
+
+    h.set_language(Locale::En);
+    h.pump_until_idle(60);
+    assert_contains_text(h.window(), "Starred");
+    assert_not_contains_text(h.window(), "Priority");
+
+    let slot_unmon = find_slot_for_post_id(&h, 10_302).expect("unmonitored slot");
+    right_click_slot(&mut h, slot_unmon);
+    let menu_unmon = widget_ref(&h)
+        .view()
+        .expect("view")
+        .active_context_menu_node()
+        .expect("unmonitored menu");
+    let unmon_texts: Vec<String> = h
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| n.visible && is_descendant(h.window(), n.id, menu_unmon))
+        .filter_map(|n| n.text)
+        .collect();
+    assert!(unmon_texts.iter().any(|t| t == "Copy post text"));
+    assert!(unmon_texts.iter().any(|t| t == "Copy post link"));
+    assert!(unmon_texts.iter().any(|t| t == "Open on X"));
+    assert!(
+        unmon_texts.iter().all(|t| {
+            !t.starts_with("Star ")
+                && !t.starts_with("Unstar ")
+                && !t.starts_with("Mute ")
+                && !t.starts_with("Unmute ")
+                && !t.starts_with("Focus ")
+                && !t.starts_with("Clear @")
+                && !t.contains("unfollowed_legacy")
+        }),
+        "unmonitored owner context menu must hide all 3 account items: {unmon_texts:?}"
+    );
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+}
+
+#[test]
+fn r4_sticky_day_header_clips_rows_and_blocks_clicks() {
+    let now = default_now_ms();
+    let hub = setup_kytrix_hub(10);
+    let (market_hub, _) = setup_market_hub(now);
+    let clock = Arc::new(ManualXFeedClock::new(now));
+    let audio = make_test_audio_hub();
+
+    let p1 = make_profile(
+        401,
+        "sticky_desk",
+        "Sticky Desk",
+        "https://pbs.twimg.com/profile_images/1/avatar.png",
+        true,
+    );
+    let mut posts = Vec::new();
+    for i in 0..14u64 {
+        posts.push(
+            XPostBuilder::new(
+                10_400 + (30 - i),
+                401,
+                now.as_i64() - ((i as i64) * 60_000 + 30_000),
+                &format!(
+                    "Today flow #{i}: $BTC spot bids stay firm while NVDA and TAO lead turnover"
+                ),
+            )
+            .backfill(true)
+            .build(),
+        );
+    }
+    for i in 0..14u64 {
+        posts.push(
+            XPostBuilder::new(
+                10_400 + (14 - i),
+                401,
+                now.as_i64() - MILLIS_PER_DAY - ((i as i64) * 60_000 + 30_000),
+                &format!("Yesterday archive #{i}: $ETH spot liquidity tracks macro yields"),
+            )
+            .backfill(true)
+            .build(),
+        );
+    }
+    {
+        let mut st = hub.state.write();
+        st.x_selections = Ok(vec![make_selection(
+            p1.clone(),
+            XSelectionStatus::Active,
+            0,
+            30,
+        )]);
+        st.x_posts = Ok(XPostsBatch {
+            posts,
+            profiles: vec![p1],
+        });
+    }
+
+    let mut h = make_x_feed_harness(
+        Arc::clone(&hub),
+        Arc::clone(&market_hub),
+        clock,
+        audio,
+        HarnessOptions {
+            size: (960.0, 620.0),
+            ..HarnessOptions::default()
+        },
+    );
+    wait_for_x_subscription(&mut h, &hub);
+    wait_for_posts(&mut h, 28);
+    wait_for_sparklines(&mut h);
+
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(60);
+
+    wheel_feed_down(&mut h, 3, 120.0);
+    h.pump_until_idle(60);
+    let mid_scroll = widget_ref(&h).scroll_y();
+    assert!(mid_scroll > 100.0);
+    let sticky_mid = widget_ref(&h)
+        .engine()
+        .sticky_day_header(mid_scroll)
+        .expect("sticky mid");
+    assert!(sticky_mid.push_y.abs() < 0.5);
+    assert_no_feed_content_under_sticky_header(&h);
+    assert_no_painted_text_overflow_or_overlap(&h);
+    maybe_export_shot(&mut h, "sticky_scroll_mid_zh.png");
+
+    let sticky_node = widget_ref(&h).view().expect("view").sticky_header_node();
+    let sticky_rect = painted_unclipped_rect(h.window(), sticky_node);
+    let sticky_cx = (sticky_rect[0] + sticky_rect[2]) * 0.5;
+    let sticky_cy = (sticky_rect[1] + sticky_rect[3]) * 0.5;
+    h.click(sticky_cx, sticky_cy);
+    h.pump_until_idle(60);
+    assert_eq!(
+        widget_ref(&h).presentation(),
+        InspectorPresentation::Closed,
+        "clicking sticky header must NOT open post detail underneath"
+    );
+    assert_eq!(widget_ref(&h).selected_post_id(), None);
+
+    let y_before_wheel = widget_ref(&h).scroll_y();
+    h.wheel_px(sticky_cx, sticky_cy, 0.0, 64.0, Modifiers::empty());
+    h.pump_until_idle(60);
+    assert!(
+        widget_ref(&h).scroll_y() > y_before_wheel + 10.0,
+        "wheel over sticky header must still scroll feed"
+    );
+    assert_no_feed_content_under_sticky_header(&h);
+
+    let second_header_y = {
+        let eng = widget_ref(&h).engine();
+        assert!(eng.day_headers.len() >= 2);
+        eng.row_offsets[eng.day_headers[1].0]
+    };
+    let delta_to_push = (second_header_y - 14.0) - widget_ref(&h).scroll_y();
+    wheel_feed_down(&mut h, 1, delta_to_push);
+    h.pump_until_idle(60);
+    let sticky_push = widget_ref(&h)
+        .engine()
+        .sticky_day_header(widget_ref(&h).scroll_y())
+        .expect("sticky push");
+    assert!(
+        sticky_push.push_y < -0.5 && sticky_push.push_y > -DAY_HEADER_HEIGHT_PX + 0.5,
+        "expected cross-day push state, got push_y={}",
+        sticky_push.push_y
+    );
+    assert_no_feed_content_under_sticky_header(&h);
+    assert_no_painted_text_overflow_or_overlap(&h);
+}
+
+#[test]
+fn r6_inspector_minimal_top_icon_bar_and_right_aligned_two_line_time() {
+    let now = default_now_ms();
+    let post_ts_ms = now.as_i64() - 120_000;
+    let post_ts = ts(post_ts_ms);
+    let hub = setup_kytrix_hub(10);
+    let (market_hub, _) = setup_market_hub(now);
+    let clock = Arc::new(ManualXFeedClock::new(now));
+    let audio = make_test_audio_hub();
+    let translator = Arc::new(MockLocalTranslationService::new(
+        LocalTranslationStatus::Ready,
+    ));
+
+    let p = make_profile(
+        601,
+        "inspector_desk",
+        "Inspector Desk",
+        "https://pbs.twimg.com/profile_images/1/avatar.png",
+        true,
+    );
+    let long_body = "INSPECTOR_LEAD_LINE: Detailed spot market commentary on $BTC and NVDA institutional flows. \
+        Paragraph one explains orderbook depth expansion across primary venues during overlapping sessions. \
+        Paragraph two tracks options dealer gamma positioning near key strike boundaries and ETF creations. \
+        Paragraph three reviews sovereign reserve rebalancing, treasury auction bid-to-cover ratios, and credit spreads. \
+        Paragraph four details custody inflow velocity, cross-exchange basis compression, and prime brokerage funding. \
+        Paragraph five summarizes semiconductor supply chain channel checks, rack shipment pacing, and AI capex guidance. \
+        Paragraph six concludes with risk management checkpoints, liquidity window timings, and macro event calendars. \
+        INSPECTOR_TAIL_MARKER_44556.";
+
+    let post = XPostBuilder::new(10_601, 601, post_ts_ms, long_body)
+        .media(vec![
+            make_photo("https://pbs.twimg.com/media/photo_1.png", 640, 360),
+            make_photo("https://pbs.twimg.com/media/photo_2.png", 640, 360),
+            make_photo("https://pbs.twimg.com/media/photo_3.png", 640, 360),
+            make_photo("https://pbs.twimg.com/media/photo_4.png", 640, 360),
+        ])
+        .quote(XPostContent {
+            post_id: 10_699,
+            timestamp_ms: ts(post_ts_ms - 60_000),
+            x_user_id: 601,
+            text_segments: vec![XTextSegment {
+                text: SmolStr::new(
+                    "Quoted desk memo: spot execution desks report tight two-way liquidity across sessions.",
+                ),
+                url: None,
+            }],
+            media: Vec::new(),
+        })
+        .build();
+
+    {
+        let mut st = hub.state.write();
+        st.x_selections = Ok(vec![make_selection(
+            p.clone(),
+            XSelectionStatus::Active,
+            0,
+            30,
+        )]);
+        st.x_posts = Ok(XPostsBatch {
+            posts: vec![post],
+            profiles: vec![p],
+        });
+    }
+
+    let mut h = make_x_feed_harness(
+        Arc::clone(&hub),
+        Arc::clone(&market_hub),
+        clock,
+        audio,
+        HarnessOptions {
+            translator: Some(Arc::clone(&translator)),
+            size: (960.0, 560.0),
+            ..HarnessOptions::default()
+        },
+    );
+    wait_for_x_subscription(&mut h, &hub);
+    wait_for_posts(&mut h, 1);
+    wait_for_sparklines(&mut h);
+
+    let slot = find_slot_for_post_id(&h, 10_601).expect("slot");
+    click_slot_body(&mut h, slot);
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Docked);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness)
+            .media()
+            .peek(
+                widget_x_feed::media::MediaTier::Thumbnail,
+                "https://pbs.twimg.com/media/photo_2.png",
+            )
+            .is_some()
+    });
+    h.pump_until_idle(60);
+
+    let docked = widget_ref(&h).docked_inspector().expect("docked");
+    let dock_root = docked.root();
+    let top_bar = docked.top_bar_node();
+    let top_bar_rect = painted_unclipped_rect(h.window(), top_bar);
+    assert!(
+        (top_bar_rect[3] - top_bar_rect[1] - 32.0).abs() <= 0.5,
+        "inspector top bar must be 32px tall, got {:.2}",
+        top_bar_rect[3] - top_bar_rect[1]
+    );
+
+    let top_bar_texts: Vec<String> = h
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, top_bar)
+                && n.kind == "Text"
+                && n.text.as_deref().is_some_and(|t| !t.trim().is_empty())
+        })
+        .filter_map(|n| n.text)
+        .collect();
+    assert!(
+        top_bar_texts.is_empty(),
+        "top bar must have blank left and icon-only right buttons, found text: {top_bar_texts:?}"
+    );
+
+    let top_bar_btns: Vec<NodeId> = h
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, top_bar)
+                && n.a11y_role == Some(accesskit::Role::Button)
+        })
+        .map(|n| n.id)
+        .collect();
+    let expected_btns = [
+        docked.copy_text_btn_node(),
+        docked.copy_link_btn_node(),
+        docked.open_on_x_btn_node(),
+        docked.close_btn_node(),
+    ];
+    assert_eq!(
+        top_bar_btns.len(),
+        4,
+        "docked top bar must have strictly 4 icon-only buttons"
+    );
+    let top_bar_icons = icons_in_subtree(h.window(), top_bar);
+    for icon in [
+        IconName::Copy,
+        IconName::Link,
+        IconName::ExternalLink,
+        IconName::Close,
+    ] {
+        assert!(
+            top_bar_icons.contains(&icon),
+            "top bar missing icon {icon:?}"
+        );
+    }
+    let top_bar_mid_x = (top_bar_rect[0] + top_bar_rect[2]) * 0.5;
+    for btn in expected_btns {
+        assert!(top_bar_btns.contains(&btn));
+        assert!(
+            h.window()
+                .tooltip(btn)
+                .is_some_and(|t| !t.trim().is_empty()),
+            "top bar button {btn:?} must have non-empty tooltip"
+        );
+        let br = painted_unclipped_rect(h.window(), btn);
+        assert!(
+            br[0] > top_bar_mid_x - 20.0,
+            "top bar button must be right-aligned"
+        );
+    }
+
+    for forbidden in [
+        "Focus this author",
+        "Mark priority",
+        "Star account",
+        "Mute account",
+        "Priority",
+    ] {
+        let found = h.dom_nodes().into_iter().any(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, dock_root)
+                && (n.text.as_deref().is_some_and(|t| t.contains(forbidden))
+                    || n.a11y_label
+                        .as_deref()
+                        .is_some_and(|l| l.contains(forbidden)))
+        });
+        assert!(
+            !found,
+            "inspector must not contain removed bottom control {forbidden:?}"
+        );
+    }
+
+    let expected_hms = format_hms_local(post_ts, UtcOffset::UTC);
+    let expected_date = format_iso_date_local(post_ts, UtcOffset::UTC);
+    let expected_full = format_full_timestamp(post_ts, UtcOffset::UTC);
+    let time_col = docked.time_col_node();
+    assert_eq!(h.window().tooltip(time_col), Some(expected_full.as_str()));
+
+    let author_name_node = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, dock_root)
+                && n.text.as_deref() == Some("Inspector Desk")
+        })
+        .expect("inspector author name")
+        .id;
+    let hms_node = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, time_col)
+                && n.text.as_deref() == Some(expected_hms.as_str())
+        })
+        .expect("time hms node")
+        .id;
+    let date_node = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, time_col)
+                && n.text.as_deref() == Some(expected_date.as_str())
+        })
+        .expect("time date node")
+        .id;
+    let author_r = painted_unclipped_rect(h.window(), author_name_node);
+    let hms_r = painted_unclipped_rect(h.window(), hms_node);
+    let date_r = painted_unclipped_rect(h.window(), date_node);
+    assert!(
+        top_bar_rect[3] <= author_r[1] + 2.0,
+        "top bar must sit above scroll body"
+    );
+    assert!(
+        hms_r[1] < date_r[1],
+        "HH:MM:SS must sit above YYYY-MM-DD in 2-line timestamp"
+    );
+    assert!(
+        hms_r[0] > author_r[0] && date_r[0] > author_r[0],
+        "2-line timestamp must be far-right relative to author name"
+    );
+
+    let body_text_node = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, dock_root)
+                && n.text
+                    .as_deref()
+                    .is_some_and(|t| t.contains("INSPECTOR_LEAD_LINE"))
+        })
+        .expect("inspector body text")
+        .id;
+    let body_card = h.window().parent(body_text_node).expect("body card");
+    let tr_btn = docked.translate_btn_node();
+    assert!(is_descendant(h.window(), tr_btn, body_card));
+    let tr_r = painted_unclipped_rect(h.window(), tr_btn);
+    let body_r = painted_unclipped_rect(h.window(), body_text_node);
+    let card_r = painted_unclipped_rect(h.window(), body_card);
+    assert!(
+        tr_r[3] <= body_r[1] + 1.0,
+        "translate button must sit above body_text inside body_card"
+    );
+    assert!(
+        tr_r[0] > card_r[0] + (card_r[2] - card_r[0]) * 0.4 && (card_r[2] - tr_r[2]) <= 16.0,
+        "translate button must be top-right aligned inside body_card: tr={tr_r:?} card={card_r:?}"
+    );
+    assert_eq!(
+        first_visible_text_in(&h, tr_btn).as_deref(),
+        Some("Translate")
+    );
+    assert_no_painted_text_overflow_or_overlap(&h);
+    maybe_export_shot(&mut h, "detail_docked_en.png");
+
+    let top_ys_before: Vec<f32> = expected_btns
+        .iter()
+        .map(|&b| painted_unclipped_rect(h.window(), b)[1])
+        .collect();
+    let body_y_before = painted_unclipped_rect(h.window(), body_text_node)[1];
+    let dock_r = painted_unclipped_rect(h.window(), dock_root);
+    let scroll_x = (dock_r[0] + dock_r[2]) * 0.5;
+    let scroll_y_pos = dock_r[1] + (dock_r[3] - dock_r[1]) * 0.65;
+    for _ in 0..8 {
+        h.wheel_px(scroll_x, scroll_y_pos, 0.0, 90.0, Modifiers::empty());
+    }
+    h.pump_until_idle(60);
+    let body_y_after = painted_unclipped_rect(h.window(), body_text_node)[1];
+    assert!(
+        body_y_after < body_y_before - 10.0,
+        "inspector body must scroll vertically: before={body_y_before} after={body_y_after}"
+    );
+    for (idx, &btn) in expected_btns.iter().enumerate() {
+        let y_after = painted_unclipped_rect(h.window(), btn)[1];
+        assert!(
+            (y_after - top_ys_before[idx]).abs() < 0.5,
+            "top bar button {idx} moved on body scroll: before={} after={y_after}",
+            top_ys_before[idx]
+        );
+    }
+
+    for _ in 0..8 {
+        h.wheel_px(scroll_x, scroll_y_pos, 0.0, -90.0, Modifiers::empty());
+    }
+    h.pump_until_idle(60);
+
+    let tr_calls_before = translator.calls();
+    click_node_visual(&mut h, tr_btn);
+    h.pump_until(Duration::from_secs(3), |_| {
+        translator.calls() > tr_calls_before
+    });
+    h.pump_until_idle(60);
+    assert_eq!(
+        first_visible_text_in(&h, tr_btn).as_deref(),
+        Some("Original")
+    );
+    assert_contains_text(h.window(), "[TR:en]");
+
+    click_node_visual(&mut h, tr_btn);
+    h.pump_until_idle(60);
+    assert_eq!(
+        first_visible_text_in(&h, tr_btn).as_deref(),
+        Some("Translate")
+    );
+    assert_not_contains_text(h.window(), "[TR:en]");
+
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(60);
+    let tr_btn_zh = widget_ref(&h)
+        .docked_inspector()
+        .expect("docked zh")
+        .translate_btn_node();
+    assert_eq!(
+        first_visible_text_in(&h, tr_btn_zh).as_deref(),
+        Some("翻译")
+    );
+    assert_no_painted_text_overflow_or_overlap(&h);
+    maybe_export_shot(&mut h, "detail_docked_zh.png");
+
+    let tr_calls_zh = translator.calls();
+    click_node_visual(&mut h, tr_btn_zh);
+    h.pump_until(Duration::from_secs(3), |_| translator.calls() > tr_calls_zh);
+    h.pump_until_idle(60);
+    assert_eq!(
+        first_visible_text_in(&h, tr_btn_zh).as_deref(),
+        Some("原文")
+    );
+    assert_contains_text(h.window(), "[TR:zh]");
+
+    click_node_visual(&mut h, tr_btn_zh);
+    h.pump_until_idle(60);
+    assert_eq!(
+        first_visible_text_in(&h, tr_btn_zh).as_deref(),
+        Some("翻译")
+    );
+
+    let close_btn_zh = widget_ref(&h)
+        .docked_inspector()
+        .expect("docked zh")
+        .close_btn_node();
+    click_node_visual(&mut h, close_btn_zh);
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Closed);
+
+    h.set_language(Locale::En);
+    h.resize(540.0, 620.0);
+    h.pump_until_idle(60);
+    let slot_modal = find_slot_for_post_id(&h, 10_601).expect("modal slot");
+    click_slot_body(&mut h, slot_modal);
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Modal);
+    let modal_panel = widget_ref(&h)
+        .inspector_modal_panel()
+        .expect("modal inspector");
+    let copy_btn_in_modal = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, modal_panel)
+                && n.a11y_role == Some(accesskit::Role::Button)
+                && n.a11y_label.as_deref() == Some("Copy post text")
+        })
+        .expect("copy button in modal top bar")
+        .id;
+    let modal_top_bar = h.window().parent(copy_btn_in_modal).expect("modal top bar");
+    let modal_top_bar_btns: Vec<String> = h
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, modal_top_bar)
+                && n.a11y_role == Some(accesskit::Role::Button)
+        })
+        .filter_map(|n| n.a11y_label)
+        .collect();
+    assert_eq!(
+        modal_top_bar_btns,
+        vec![
+            "Copy post text".to_string(),
+            "Copy post link".to_string(),
+            "Open on X".to_string(),
+        ],
+        "modal inspector top bar must have strictly 3 buttons without duplicate Close"
+    );
+    assert_no_painted_text_overflow_or_overlap(&h);
+}
+
+#[test]
+fn r7_r8_lightbox_image_and_video_only_open_on_x() {
+    let now = default_now_ms();
+    let hub = setup_kytrix_hub(10);
+    let (market_hub, _) = setup_market_hub(now);
+    let clock = Arc::new(ManualXFeedClock::new(now));
+    let audio = make_test_audio_hub();
+
+    let p = make_profile(
+        701,
+        "visual_desk",
+        "Visual Desk",
+        "https://pbs.twimg.com/profile_images/1/avatar.png",
+        true,
+    );
+    let img_post = XPostBuilder::new(
+        10_701,
+        701,
+        now.as_i64() - 10_000,
+        "Multi-chart $BTC photo lightbox check",
+    )
+    .media(vec![
+        make_photo("https://pbs.twimg.com/media/photo_1.png", 640, 360),
+        make_photo("https://pbs.twimg.com/media/photo_2.png", 640, 360),
+    ])
+    .build();
+    let vid_post = XPostBuilder::new(
+        10_702,
+        701,
+        now.as_i64() - 20_000,
+        "FOMC briefing video lightbox check",
+    )
+    .media(vec![make_video(
+        "https://video.twimg.com/ext_tw_video/7/clip.mp4",
+        "https://pbs.twimg.com/media/photo_3.png",
+    )])
+    .build();
+    let gif_post = XPostBuilder::new(
+        10_703,
+        701,
+        now.as_i64() - 30_000,
+        "Orderflow GIF lightbox check",
+    )
+    .media(vec![make_gif(
+        "https://video.twimg.com/tweet_video/7/anim.mp4",
+        "https://pbs.twimg.com/media/photo_4.png",
+    )])
+    .build();
+
+    {
+        let mut st = hub.state.write();
+        st.x_selections = Ok(vec![make_selection(
+            p.clone(),
+            XSelectionStatus::Active,
+            0,
+            30,
+        )]);
+        st.x_posts = Ok(XPostsBatch {
+            posts: vec![img_post, vid_post, gif_post],
+            profiles: vec![p],
+        });
+    }
+
+    let mut h = make_x_feed_harness(
+        Arc::clone(&hub),
+        Arc::clone(&market_hub),
+        clock,
+        audio,
+        HarnessOptions {
+            size: (960.0, 820.0),
+            ..HarnessOptions::default()
+        },
+    );
+    wait_for_x_subscription(&mut h, &hub);
+    wait_for_posts(&mut h, 3);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        let m = widget_ref(harness).media();
+        m.peek(
+            widget_x_feed::media::MediaTier::Thumbnail,
+            "https://pbs.twimg.com/media/photo_1.png",
+        )
+        .is_some()
+            && m.peek(
+                widget_x_feed::media::MediaTier::Thumbnail,
+                "https://pbs.twimg.com/media/photo_3.png",
+            )
+            .is_some()
+            && m.peek(
+                widget_x_feed::media::MediaTier::Thumbnail,
+                "https://pbs.twimg.com/media/photo_4.png",
+            )
+            .is_some()
+    });
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(60);
+
+    let img_slot = find_slot_for_post_id(&h, 10_701).expect("img slot");
+    let img_thumb = widget_ref(&h)
+        .view()
+        .expect("view")
+        .row_slot_thumbnail_node(img_slot)
+        .expect("img thumb");
+    click_node_visual(&mut h, img_thumb);
+    let img_panel = widget_ref(&h).lightbox_panel().expect("img lightbox");
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness)
+            .media()
+            .peek(
+                widget_x_feed::media::MediaTier::Lightbox,
+                "https://pbs.twimg.com/media/photo_1.png",
+            )
+            .is_some()
+    });
+    h.pump_until_idle(60);
+
+    for forbidden in ["复制媒体链接", "打开媒体", "Copy media URL", "Open media"] {
+        assert_not_contains_text(h.window(), forbidden);
+    }
+    let open_x_btn = widget_ref(&h)
+        .lightbox_dom()
+        .expect("lb")
+        .open_on_x_btn_node();
+    let footer = h.window().parent(open_x_btn).expect("lightbox footer");
+    let footer_btns: Vec<NodeId> = h
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, footer)
+                && n.a11y_role == Some(accesskit::Role::Button)
+        })
+        .map(|n| n.id)
+        .collect();
+    assert_eq!(footer_btns, vec![open_x_btn]);
+    assert_eq!(
+        first_visible_text_in(&h, open_x_btn).as_deref(),
+        Some("在 X 中打开")
+    );
+    h.spy.clear_open_urls();
+    h.click_node(open_x_btn);
+    h.pump_until_idle(40);
+    assert_eq!(
+        h.spy.open_urls(),
+        vec![SmolStr::new_static(
+            "https://x.com/visual_desk/status/10701"
+        )]
+    );
+    let _ = img_panel;
+    assert_no_painted_text_overflow_or_overlap(&h);
+    maybe_export_shot(&mut h, "lightbox_image_zh.png");
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+
+    let vid_slot = find_slot_for_post_id(&h, 10_702).expect("vid slot");
+    let vid_thumb = widget_ref(&h)
+        .view()
+        .expect("view")
+        .row_slot_thumbnail_node(vid_slot)
+        .expect("vid thumb");
+    click_node_visual(&mut h, vid_thumb);
+    let vid_panel = widget_ref(&h).lightbox_panel().expect("vid lightbox");
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness)
+            .media()
+            .peek(
+                widget_x_feed::media::MediaTier::Lightbox,
+                "https://pbs.twimg.com/media/photo_3.png",
+            )
+            .is_some()
+    });
+    h.pump_until_idle(60);
+
+    for forbidden in ["复制媒体链接", "打开媒体", "Copy media URL", "Open media"] {
+        assert_not_contains_text(h.window(), forbidden);
+    }
+    let has_video_badge = h.dom_nodes().into_iter().any(|n| {
+        n.visible && is_descendant(h.window(), n.id, vid_panel) && n.text.as_deref() == Some("视频")
+    });
+    assert!(
+        has_video_badge,
+        "video lightbox must preserve top-left media badge"
+    );
+    let vid_open_x = widget_ref(&h)
+        .lightbox_dom()
+        .expect("lb")
+        .open_on_x_btn_node();
+    let vid_footer = h.window().parent(vid_open_x).expect("vid footer");
+    let vid_footer_btns: Vec<NodeId> = h
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, vid_footer)
+                && n.a11y_role == Some(accesskit::Role::Button)
+        })
+        .map(|n| n.id)
+        .collect();
+    assert_eq!(vid_footer_btns, vec![vid_open_x]);
+    h.spy.clear_open_urls();
+    h.click_node(vid_open_x);
+    h.pump_until_idle(40);
+    assert_eq!(
+        h.spy.open_urls(),
+        vec![SmolStr::new_static(
+            "https://x.com/visual_desk/status/10702"
+        )]
+    );
+    assert_no_painted_text_overflow_or_overlap(&h);
+    maybe_export_shot(&mut h, "lightbox_video_zh.png");
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+
+    h.set_language(Locale::En);
+    h.pump_until_idle(60);
+    let gif_slot = find_slot_for_post_id(&h, 10_703).expect("gif slot");
+    let gif_thumb = widget_ref(&h)
+        .view()
+        .expect("view")
+        .row_slot_thumbnail_node(gif_slot)
+        .expect("gif thumb");
+    click_node_visual(&mut h, gif_thumb);
+    let gif_panel = widget_ref(&h).lightbox_panel().expect("gif lightbox");
+    h.pump_until_idle(60);
+    assert!(h.dom_nodes().into_iter().any(|n| {
+        n.visible && is_descendant(h.window(), n.id, gif_panel) && n.text.as_deref() == Some("GIF")
+    }));
+    assert_not_contains_text(h.window(), "Copy media URL");
+    assert_not_contains_text(h.window(), "Open media");
+    let gif_open_x = widget_ref(&h)
+        .lightbox_dom()
+        .expect("lb")
+        .open_on_x_btn_node();
+    let gif_footer = h.window().parent(gif_open_x).expect("gif footer");
+    let gif_footer_btns: Vec<NodeId> = h
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, gif_footer)
+                && n.a11y_role == Some(accesskit::Role::Button)
+        })
+        .map(|n| n.id)
+        .collect();
+    assert_eq!(gif_footer_btns, vec![gif_open_x]);
+    assert_eq!(
+        first_visible_text_in(&h, gif_open_x).as_deref(),
+        Some("Open on X")
+    );
+}
+
+#[test]
+fn r9_r10_filter_keyword_chip_padding_and_left_gutter_badges() {
+    let now = default_now_ms();
+    let hub = setup_kytrix_hub(10);
+    let (market_hub, _) = setup_market_hub(now);
+    let clock = Arc::new(ManualXFeedClock::new(now));
+    let audio = make_test_audio_hub();
+
+    let p_star = make_profile(
+        801,
+        "star_acct",
+        "Starred Desk",
+        "https://pbs.twimg.com/profile_images/1/avatar.png",
+        true,
+    );
+    let p_norm = make_profile(
+        802,
+        "normal_acct",
+        "Normal Desk",
+        "https://pbs.twimg.com/profile_images/2/avatar.png",
+        false,
+    );
+
+    let post_one = XPostBuilder::new(
+        10_801,
+        802,
+        now.as_i64() - 10_000,
+        "Short alpha note on $BTC spot flow",
+    )
+    .build();
+    let post_three = XPostBuilder::new(
+        10_802,
+        802,
+        now.as_i64() - 20_000,
+        "alpha fed cpi release watch",
+    )
+    .build();
+    let post_five = XPostBuilder::new(
+        10_803,
+        802,
+        now.as_i64() - 30_000,
+        "alpha fed cpi fomc superlongkeywordtoken",
+    )
+    .build();
+    let post_starred = XPostBuilder::new(
+        10_804,
+        801,
+        now.as_i64() - 40_000,
+        "Starred desk macro briefing without keyword hits",
+    )
+    .build();
+
+    {
+        let mut st = hub.state.write();
+        st.x_selections = Ok(vec![
+            make_selection(p_star.clone(), XSelectionStatus::Active, 0, 30),
+            make_selection(p_norm.clone(), XSelectionStatus::Active, 0, 30),
+        ]);
+        st.x_posts = Ok(XPostsBatch {
+            posts: vec![post_one, post_three, post_five, post_starred],
+            profiles: vec![p_star, p_norm.clone()],
+        });
+    }
+
+    let mut cfg = XFeedConfig::default();
+    cfg.starred_user_ids.push(801);
+
+    let mut h = make_x_feed_harness(
+        Arc::clone(&hub),
+        Arc::clone(&market_hub),
+        Arc::clone(&clock),
+        Arc::clone(&audio),
+        HarnessOptions {
+            config: cfg,
+            size: (960.0, 740.0),
+            ..HarnessOptions::default()
+        },
+    );
+    wait_for_x_subscription(&mut h, &hub);
+    wait_for_posts(&mut h, 4);
+    wait_for_sparklines(&mut h);
+
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(60);
+
+    let filter_pop = open_toolbar_popover(&mut h, ToolbarPopoverKind::Filter);
+    let hl_input = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, filter_pop)
+                && n.a11y_label.as_deref() == Some("高亮关键词")
+        })
+        .expect("zh highlight input")
+        .id;
+    for kw in ["alpha", "fed", "cpi", "fomc", "superlongkeywordtoken"] {
+        click_node_visual(&mut h, hl_input);
+        h.type_text(kw);
+        h.key_tap(KeyCode::Enter, Modifiers::empty());
+        h.pump_until_idle(40);
+    }
+
+    let mute_input = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, filter_pop)
+                && n.a11y_label.as_deref() == Some("屏蔽关键词")
+        })
+        .expect("zh mute input")
+        .id;
+    click_node_visual(&mut h, mute_input);
+    h.type_text("spam_noise");
+    h.key_tap(KeyCode::Enter, Modifiers::empty());
+    h.pump_until_idle(60);
+
+    for chip_kw in ["alpha", "spam_noise"] {
+        let kw_text_node = h
+            .dom_nodes()
+            .into_iter()
+            .find(|n| {
+                n.visible
+                    && is_descendant(h.window(), n.id, filter_pop)
+                    && n.text.as_deref() == Some(chip_kw)
+            })
+            .unwrap_or_else(|| panic!("keyword chip text {chip_kw:?} not found"))
+            .id;
+        let chip_node = h.window().parent(kw_text_node).expect("chip container");
+        let text_r = painted_unclipped_rect(h.window(), kw_text_node);
+        let chip_r = painted_unclipped_rect(h.window(), chip_node);
+        assert!(
+            text_r[0] - chip_r[0] >= 7.0,
+            "keyword chip {chip_kw:?} left padding broken: text.x={} chip.x={} diff={}",
+            text_r[0],
+            chip_r[0],
+            text_r[0] - chip_r[0]
+        );
+    }
+    assert_no_painted_text_overflow_or_overlap(&h);
+    maybe_export_shot(&mut h, "filter_popover_zh.png");
+    close_toolbar_popover(&mut h);
+
+    let slot_one = find_slot_for_post_id(&h, 10_801).expect("slot 1-kw");
+    let slot_three = find_slot_for_post_id(&h, 10_802).expect("slot 3-kw");
+    let slot_five = find_slot_for_post_id(&h, 10_803).expect("slot 5-kw");
+    let slot_starred = find_slot_for_post_id(&h, 10_804).expect("slot starred");
+
+    let gutter_node = widget_ref(&h)
+        .view()
+        .expect("view")
+        .row_slot_gutter_node(slot_three)
+        .expect("gutter");
+    assert!(
+        (h.rect_of(gutter_node).size.width.value() - TIMESTAMP_GUTTER_W_PX).abs() <= 0.5,
+        "gutter width must be 72px, got {}",
+        h.rect_of(gutter_node).size.width.value()
+    );
+
+    let badges_one = widget_ref(&h)
+        .view()
+        .expect("view")
+        .row_slot_keyword_badge_nodes(slot_one);
+    assert_eq!(badges_one.len(), 1);
+    assert_eq!(
+        first_visible_text_in(&h, badges_one[0]).as_deref(),
+        Some("alpha")
+    );
+    assert_eq!(h.window().tooltip(badges_one[0]), Some("alpha"));
+
+    let badges_three = widget_ref(&h)
+        .view()
+        .expect("view")
+        .row_slot_keyword_badge_nodes(slot_three);
+    assert_eq!(badges_three.len(), 3);
+    let b3_rects: Vec<[f32; 4]> = badges_three
+        .iter()
+        .map(|&n| painted_unclipped_rect(h.window(), n))
+        .collect();
+    assert!(b3_rects[0][1] < b3_rects[1][1] && b3_rects[1][1] < b3_rects[2][1]);
+    let (_, s3_y, _, s3_h) = slot_visual_rect(&h, slot_three);
+    assert!(
+        b3_rects[2][3] <= s3_y + s3_h - 1.0,
+        "3rd badge must stay inside row bounds"
+    );
+
+    let badges_five = widget_ref(&h)
+        .view()
+        .expect("view")
+        .row_slot_keyword_badge_nodes(slot_five);
+    assert_eq!(badges_five.len(), 3);
+    assert_eq!(
+        first_visible_text_in(&h, badges_five[0]).as_deref(),
+        Some("alpha")
+    );
+    assert_eq!(
+        first_visible_text_in(&h, badges_five[1]).as_deref(),
+        Some("fed")
+    );
+    assert_eq!(
+        first_visible_text_in(&h, badges_five[2]).as_deref(),
+        Some("+3")
+    );
+    let extra_tip = h
+        .window()
+        .tooltip(badges_five[2])
+        .expect("+3 badge tooltip");
+    assert!(extra_tip.contains("cpi"));
+    assert!(extra_tip.contains("fomc"));
+    assert!(extra_tip.contains("superlongkeywordtoken"));
+    let b5_rects: Vec<[f32; 4]> = badges_five
+        .iter()
+        .map(|&n| painted_unclipped_rect(h.window(), n))
+        .collect();
+    assert!(b5_rects[0][1] < b5_rects[1][1] && b5_rects[1][1] < b5_rects[2][1]);
+    let (_, s5_y, _, s5_h) = slot_visual_rect(&h, slot_five);
+    assert!(
+        b5_rects[2][3] <= s5_y + s5_h - 1.0,
+        "5-keyword short 1-line row must not clip 3rd badge: badge_bottom={} row_bottom={}",
+        b5_rects[2][3],
+        s5_y + s5_h
+    );
+
+    for norm_slot in [slot_one, slot_three, slot_five] {
+        let norm_root = widget_ref(&h)
+            .view()
+            .expect("view")
+            .row_slot_root(norm_slot)
+            .expect("slot root");
+        let has_starred_badge = h.dom_nodes().into_iter().any(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, norm_root)
+                && n.text.as_deref() == Some("特别关注")
+        });
+        assert!(
+            !has_starred_badge,
+            "normal account with highlight keyword must NOT show Starred badge"
+        );
+    }
+    let star_root = widget_ref(&h)
+        .view()
+        .expect("view")
+        .row_slot_root(slot_starred)
+        .expect("starred root");
+    assert!(h.dom_nodes().into_iter().any(|n| {
+        n.visible
+            && is_descendant(h.window(), n.id, star_root)
+            && n.text.as_deref() == Some("特别关注")
+    }));
+    assert_no_painted_text_overflow_or_overlap(&h);
+    maybe_export_shot(&mut h, "highlight_badges_zh.png");
+
+    let filter_pop2 = open_toolbar_popover(&mut h, ToolbarPopoverKind::Filter);
+    click_switch_in_popover(&mut h, filter_pop2, "仅看特别关注");
+    assert_eq!(
+        widget_ref(&h).engine().matched_count,
+        1,
+        "starred_only must keep strictly starred accounts"
+    );
+    assert!(find_slot_for_post_id(&h, 10_804).is_some());
+    assert!(find_slot_for_post_id(&h, 10_803).is_none());
+    click_switch_in_popover(&mut h, filter_pop2, "仅看特别关注");
+    close_toolbar_popover(&mut h);
+    assert_eq!(widget_ref(&h).engine().matched_count, 4);
+
+    audio.clear_recorded_cues();
+    clock.advance_ms(SOUND_COOLDOWN_MS + 500);
+    push_live_post(
+        &hub,
+        XPostBuilder::new(
+            10_809,
+            802,
+            clock.now_ms().as_i64(),
+            "Live alpha keyword push from normal account",
+        )
+        .build(),
+        vec![p_norm],
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).engine().get_by_id(10_809).is_some()
+    });
+    assert_eq!(audio.count_cue(CUE_X_FEED_KEYWORD.as_str()), 1);
+    assert_eq!(audio.count_cue(CUE_X_FEED_STARRED.as_str()), 0);
+    assert!(
+        widget_ref(&h)
+            .flash_tracker()
+            .has_active(h.window().clock_s(), false),
+        "live keyword match must trigger row flash"
+    );
+    h.pump_until_idle(140);
+
+    h.resize(340.0, 740.0);
+    h.pump_until_idle(60);
+    let narrow_slot = find_slot_for_post_id(&h, 10_803).expect("narrow 5-kw slot");
+    let narrow_gutter = widget_ref(&h)
+        .view()
+        .expect("view")
+        .row_slot_gutter_node(narrow_slot)
+        .expect("narrow gutter");
+    assert!(
+        h.rect_of(narrow_gutter).size.width.value() <= 0.5,
+        "340px compact mode must hide left gutter"
+    );
+    assert!(
+        widget_ref(&h)
+            .view()
+            .expect("view")
+            .row_slot_keyword_badge_nodes(narrow_slot)
+            .is_empty()
+    );
+    let narrow_root = widget_ref(&h)
+        .view()
+        .expect("view")
+        .row_slot_root(narrow_slot)
+        .expect("narrow root");
+    let narrow_body = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, narrow_root)
+                && n.text
+                    .as_deref()
+                    .is_some_and(|t| t.contains("superlongkeywordtoken"))
+        })
+        .expect("narrow inline highlight body")
+        .id;
+    assert!(
+        h.window()
+            .text_content(narrow_body)
+            .is_some_and(|tc| !tc.spans.is_empty()),
+        "340px compact mode must preserve inline keyword highlight spans"
+    );
+    assert_no_painted_text_overflow_or_overlap(&h);
+}
+
+#[test]
+fn r11_market_popover_no_status_dots_and_longbridge_default_enabled() {
+    let now = default_now_ms();
+    let hub = setup_kytrix_hub(10);
+    let (market_hub, listings) = setup_market_hub(now);
+    let clock = Arc::new(ManualXFeedClock::new(now));
+    let audio = make_test_audio_hub();
+
+    let p = make_profile(
+        851,
+        "mkt_desk",
+        "Market Desk",
+        "https://pbs.twimg.com/profile_images/1/avatar.png",
+        true,
+    );
+    let post = XPostBuilder::new(
+        10_851,
+        851,
+        now.as_i64() - 10_000,
+        "Spot check: NVDA earnings momentum alongside $BTC breakout",
+    )
+    .build();
+    {
+        let mut st = hub.state.write();
+        st.x_selections = Ok(vec![make_selection(
+            p.clone(),
+            XSelectionStatus::Active,
+            0,
+            30,
+        )]);
+        st.x_posts = Ok(XPostsBatch {
+            posts: vec![post],
+            profiles: vec![p],
+        });
+    }
+
+    let mut h = make_x_feed_harness(
+        Arc::clone(&hub),
+        Arc::clone(&market_hub),
+        clock,
+        audio,
+        HarnessOptions {
+            size: (960.0, 700.0),
+            ..HarnessOptions::default()
+        },
+    );
+    wait_for_x_subscription(&mut h, &hub);
+    wait_for_posts(&mut h, 1);
+    wait_for_sparklines(&mut h);
+
+    assert!(
+        widget_ref(&h)
+            .engine()
+            .get_by_id(10_851)
+            .expect("p10851")
+            .entities
+            .chips
+            .iter()
+            .any(|e| matches!(e, PostEntity::SpotTicker(t) if t.listing_key == listings.lb_nvda)),
+        "Longbridge US Equities must match NVDA by default"
+    );
+
+    let market_pop_en = open_toolbar_popover(&mut h, ToolbarPopoverKind::Market);
+    for forbidden in ["Connected", "Disconnected", "Enable US Equities"] {
+        let found = h.dom_nodes().into_iter().any(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, market_pop_en)
+                && (n.text.as_deref().is_some_and(|t| t.contains(forbidden))
+                    || n.a11y_label
+                        .as_deref()
+                        .is_some_and(|l| l.contains(forbidden)))
+        });
+        assert!(!found, "market popover EN must not contain {forbidden:?}");
+    }
+    let switches_en: Vec<String> = h
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, market_pop_en)
+                && n.a11y_role == Some(accesskit::Role::Switch)
+        })
+        .filter_map(|n| n.a11y_label)
+        .collect();
+    assert_eq!(switches_en, vec!["Show 24h sparklines".to_string()]);
+
+    for crypto_name in ["Binance", "OKX", "Hyperliquid"] {
+        let name_node = h
+            .dom_nodes()
+            .into_iter()
+            .find(|n| {
+                n.visible
+                    && is_descendant(h.window(), n.id, market_pop_en)
+                    && n.text.as_deref() == Some(crypto_name)
+            })
+            .unwrap_or_else(|| panic!("crypto venue {crypto_name} not found"))
+            .id;
+        let row = h.window().parent(name_node).expect("crypto row");
+        assert_eq!(
+            h.window().children(row).len(),
+            4,
+            "crypto row {crypto_name} must contain strictly [icon, name, up, down] with zero status dot"
+        );
+    }
+    let lb_node = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, market_pop_en)
+                && n.text.as_deref() == Some("Longbridge")
+        })
+        .expect("Longbridge label")
+        .id;
+    let lb_row = h.window().parent(lb_node).expect("longbridge row");
+    assert_eq!(
+        h.window().children(lb_row).len(),
+        2,
+        "Longbridge row must contain strictly [icon, name] with zero status dot or Switch"
+    );
+    assert_no_painted_text_overflow_or_overlap(&h);
+    maybe_export_shot(&mut h, "market_popover_en.png");
+
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(60);
+    let market_pop_zh = open_toolbar_popover(&mut h, ToolbarPopoverKind::Market);
+    for forbidden in ["已连接", "未连接", "启用美股现货"] {
+        let found = h.dom_nodes().into_iter().any(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, market_pop_zh)
+                && (n.text.as_deref().is_some_and(|t| t.contains(forbidden))
+                    || n.a11y_label
+                        .as_deref()
+                        .is_some_and(|l| l.contains(forbidden)))
+        });
+        assert!(!found, "market popover ZH must not contain {forbidden:?}");
+    }
+    let switches_zh: Vec<String> = h
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, market_pop_zh)
+                && n.a11y_role == Some(accesskit::Role::Switch)
+        })
+        .filter_map(|n| n.a11y_label)
+        .collect();
+    assert_eq!(switches_zh, vec!["显示 24h 走势图".to_string()]);
+    assert_contains_text(h.window(), "长桥");
+    assert_no_painted_text_overflow_or_overlap(&h);
+    maybe_export_shot(&mut h, "market_popover_zh.png");
+    close_toolbar_popover(&mut h);
+}
+
+#[test]
+fn r12_r14_alerts_popover_independent_starred_and_keyword_sounds() {
+    let now = default_now_ms();
+    let hub = setup_kytrix_hub(10);
+    let (market_hub, _) = setup_market_hub(now);
+    let clock = Arc::new(ManualXFeedClock::new(now));
+    let audio = make_test_audio_hub();
+
+    let p_star = make_profile(
+        901,
+        "star_vip",
+        "Star VIP",
+        "https://pbs.twimg.com/profile_images/1/avatar.png",
+        true,
+    );
+    let p_norm = make_profile(
+        902,
+        "norm_desk",
+        "Normal Desk",
+        "https://pbs.twimg.com/profile_images/2/avatar.png",
+        false,
+    );
+    {
+        let mut st = hub.state.write();
+        st.x_selections = Ok(vec![
+            make_selection(p_star.clone(), XSelectionStatus::Active, 0, 30),
+            make_selection(p_norm.clone(), XSelectionStatus::Active, 0, 30),
+        ]);
+        st.x_posts = Ok(XPostsBatch {
+            posts: vec![
+                XPostBuilder::new(10_900, 902, now.as_i64() - 60_000, "Initial seed post").build(),
+            ],
+            profiles: vec![p_star.clone(), p_norm.clone()],
+        });
+    }
+
+    let mut cfg = XFeedConfig::default();
+    cfg.starred_user_ids.push(901);
+    cfg.filter.add_highlight_keyword("fomc");
+
+    let mut h = make_x_feed_harness(
+        Arc::clone(&hub),
+        Arc::clone(&market_hub),
+        Arc::clone(&clock),
+        Arc::clone(&audio),
+        HarnessOptions {
+            config: cfg,
+            size: (960.0, 700.0),
+            ..HarnessOptions::default()
+        },
+    );
+    wait_for_x_subscription(&mut h, &hub);
+    wait_for_posts(&mut h, 1);
+
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(60);
+
+    let alerts_pop = open_toolbar_popover(&mut h, ToolbarPopoverKind::Alerts);
+    let switch_labels: Vec<String> = h
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, alerts_pop)
+                && n.a11y_role == Some(accesskit::Role::Switch)
+        })
+        .filter_map(|n| n.a11y_label)
+        .collect();
+    assert_eq!(
+        switch_labels,
+        vec![
+            "声音提醒".to_string(),
+            "普通动态声音".to_string(),
+            "特别关注声音".to_string(),
+            "关键词命中声音".to_string(),
+            "弹窗提醒".to_string(),
+        ]
+    );
+    assert_no_painted_text_overflow_or_overlap(&h);
+    maybe_export_shot(&mut h, "alerts_popover_zh.png");
+
+    click_switch_in_popover(&mut h, alerts_pop, "普通动态声音");
+    click_switch_in_popover(&mut h, alerts_pop, "关键词命中声音");
+    close_toolbar_popover(&mut h);
+    assert!(!widget_ref(&h).config_ref().alerts.normal_sound);
+    assert!(widget_ref(&h).config_ref().alerts.starred_sound);
+    assert!(!widget_ref(&h).config_ref().alerts.keyword_sound);
+
+    audio.clear_recorded_cues();
+    h.spy.clear_toasts();
+    clock.advance_ms(5_000);
+    push_live_post(
+        &hub,
+        XPostBuilder::new(10_901, 902, clock.now_ms().as_i64(), "Routine update").build(),
+        vec![p_norm.clone()],
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).engine().get_by_id(10_901).is_some()
+    });
+    h.pump_until_idle(30);
+    assert_eq!(audio.recorded_cues().len(), 0);
+
+    clock.advance_ms(1_000);
+    push_live_post(
+        &hub,
+        XPostBuilder::new(10_902, 902, clock.now_ms().as_i64(), "FOMC watch").build(),
+        vec![p_norm.clone()],
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).engine().get_by_id(10_902).is_some()
+    });
+    h.pump_until_idle(30);
+    assert_eq!(audio.recorded_cues().len(), 0);
+
+    clock.advance_ms(1_000);
+    push_live_post(
+        &hub,
+        XPostBuilder::new(10_903, 901, clock.now_ms().as_i64(), "Starred VIP note").build(),
+        vec![p_star.clone()],
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).engine().get_by_id(10_903).is_some()
+    });
+    h.pump_until_idle(30);
+    assert_eq!(audio.count_cue(CUE_X_FEED_STARRED.as_str()), 1);
+    assert_eq!(audio.count_cue(CUE_X_FEED_KEYWORD.as_str()), 0);
+    assert_eq!(audio.count_cue(CUE_X_FEED_POST.as_str()), 0);
+
+    let alerts_pop = open_toolbar_popover(&mut h, ToolbarPopoverKind::Alerts);
+    click_switch_in_popover(&mut h, alerts_pop, "特别关注声音");
+    click_switch_in_popover(&mut h, alerts_pop, "关键词命中声音");
+    close_toolbar_popover(&mut h);
+    assert!(!widget_ref(&h).config_ref().alerts.starred_sound);
+    assert!(widget_ref(&h).config_ref().alerts.keyword_sound);
+
+    audio.clear_recorded_cues();
+    clock.advance_ms(5_000);
+    push_live_post(
+        &hub,
+        XPostBuilder::new(
+            10_904,
+            901,
+            clock.now_ms().as_i64(),
+            "Starred post without keyword",
+        )
+        .build(),
+        vec![p_star.clone()],
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).engine().get_by_id(10_904).is_some()
+    });
+    h.pump_until_idle(30);
+    assert_eq!(audio.recorded_cues().len(), 0);
+
+    clock.advance_ms(1_000);
+    push_live_post(
+        &hub,
+        XPostBuilder::new(
+            10_905,
+            902,
+            clock.now_ms().as_i64(),
+            "FOMC minutes released now",
+        )
+        .build(),
+        vec![p_norm.clone()],
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).engine().get_by_id(10_905).is_some()
+    });
+    h.pump_until_idle(30);
+    assert_eq!(audio.count_cue(CUE_X_FEED_KEYWORD.as_str()), 1);
+    assert_eq!(audio.count_cue(CUE_X_FEED_STARRED.as_str()), 0);
+
+    let alerts_pop = open_toolbar_popover(&mut h, ToolbarPopoverKind::Alerts);
+    click_switch_in_popover(&mut h, alerts_pop, "特别关注声音");
+    close_toolbar_popover(&mut h);
+    assert!(widget_ref(&h).config_ref().alerts.starred_sound);
+    assert!(widget_ref(&h).config_ref().alerts.keyword_sound);
+
+    audio.clear_recorded_cues();
+    h.spy.clear_toasts();
+    clock.advance_ms(5_000);
+    push_live_post(
+        &hub,
+        XPostBuilder::new(
+            10_906,
+            901,
+            clock.now_ms().as_i64(),
+            "FOMC dual-hit starred post 1",
+        )
+        .build(),
+        vec![p_star.clone()],
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).engine().get_by_id(10_906).is_some()
+    });
+    h.pump_until_idle(30);
+    assert_eq!(
+        audio.count_cue(CUE_X_FEED_STARRED.as_str()),
+        1,
+        "R14 dual-hit must fire strictly 1 Starred cue"
+    );
+    assert_eq!(
+        audio.count_cue(CUE_X_FEED_KEYWORD.as_str()),
+        0,
+        "R14 dual-hit must NOT also fire Keyword cue"
+    );
+    assert_eq!(h.spy.toasts().len(), 1);
+    assert!(
+        h.spy.toasts()[0].title.contains("特别关注动态"),
+        "R14 dual-hit toast must be Starred toast, got {:?}",
+        h.spy.toasts()[0].title
+    );
+
+    clock.advance_ms(500);
+    push_live_post(
+        &hub,
+        XPostBuilder::new(
+            10_907,
+            901,
+            clock.now_ms().as_i64(),
+            "FOMC dual-hit starred post 2",
+        )
+        .build(),
+        vec![p_star.clone()],
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).engine().get_by_id(10_907).is_some()
+    });
+    h.pump_until_idle(30);
+    assert_eq!(
+        audio.count_cue(CUE_X_FEED_STARRED.as_str()),
+        2,
+        "Starred cue must have zero cooldown"
+    );
+    assert_eq!(audio.count_cue(CUE_X_FEED_KEYWORD.as_str()), 0);
+
+    audio.clear_recorded_cues();
+    clock.advance_ms(500);
+    push_live_post(
+        &hub,
+        XPostBuilder::new(10_908, 902, clock.now_ms().as_i64(), "FOMC dot plot 1").build(),
+        vec![p_norm.clone()],
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).engine().get_by_id(10_908).is_some()
+    });
+    h.pump_until_idle(30);
+    assert_eq!(audio.count_cue(CUE_X_FEED_KEYWORD.as_str()), 1);
+
+    clock.advance_ms(500);
+    push_live_post(
+        &hub,
+        XPostBuilder::new(10_909, 902, clock.now_ms().as_i64(), "FOMC dot plot 2").build(),
+        vec![p_norm.clone()],
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).engine().get_by_id(10_909).is_some()
+    });
+    h.pump_until_idle(30);
+    assert_eq!(
+        audio.count_cue(CUE_X_FEED_KEYWORD.as_str()),
+        2,
+        "Keyword cue must have zero cooldown"
+    );
+
+    let alerts_pop = open_toolbar_popover(&mut h, ToolbarPopoverKind::Alerts);
+    click_switch_in_popover(&mut h, alerts_pop, "普通动态声音");
+    close_toolbar_popover(&mut h);
+    assert!(widget_ref(&h).config_ref().alerts.normal_sound);
+
+    audio.clear_recorded_cues();
+    clock.advance_ms(SOUND_COOLDOWN_MS + 500);
+    push_live_post(
+        &hub,
+        XPostBuilder::new(10_910, 902, clock.now_ms().as_i64(), "Normal tick 1").build(),
+        vec![p_norm.clone()],
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).engine().get_by_id(10_910).is_some()
+    });
+    h.pump_until_idle(30);
+    assert_eq!(audio.count_cue(CUE_X_FEED_POST.as_str()), 1);
+
+    clock.advance_ms(500);
+    push_live_post(
+        &hub,
+        XPostBuilder::new(10_911, 902, clock.now_ms().as_i64(), "Normal tick 2").build(),
+        vec![p_norm],
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).engine().get_by_id(10_911).is_some()
+    });
+    h.pump_until_idle(30);
+    assert_eq!(
+        audio.count_cue(CUE_X_FEED_POST.as_str()),
+        1,
+        "Normal posts 500ms apart must be throttled to 1 cue by 3s cooldown"
+    );
+
+    let alerts_pop = open_toolbar_popover(&mut h, ToolbarPopoverKind::Alerts);
+    click_switch_in_popover(&mut h, alerts_pop, "声音提醒");
+    for sub_label in ["普通动态声音", "特别关注声音", "关键词命中声音"] {
+        let sw = find_visible_switch_in(&h, alerts_pop, sub_label);
+        assert_eq!(
+            h.window().focus_policy(sw),
+            FocusPolicy::None,
+            "sub-switch {sub_label:?} must be disabled when master sound is off"
+        );
+        assert!(
+            h.window().visual_style(sw).is_some_and(|v| v.opacity < 0.5),
+            "sub-switch {sub_label:?} must dim when disabled"
+        );
+    }
+    close_toolbar_popover(&mut h);
+
+    audio.clear_recorded_cues();
+    clock.advance_ms(SOUND_COOLDOWN_MS + 500);
+    push_live_post(
+        &hub,
+        XPostBuilder::new(
+            10_912,
+            901,
+            clock.now_ms().as_i64(),
+            "FOMC muted master dual-hit post",
+        )
+        .build(),
+        vec![p_star],
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).engine().get_by_id(10_912).is_some()
+    });
+    h.pump_until_idle(30);
+    assert!(
+        audio.recorded_cues().is_empty(),
+        "master sound off must mute all cues"
+    );
+    assert_eq!(
+        widget_ref(&h).toolbar().expect("tb").alerts_button_icon(),
+        Some(IconName::Bell)
+    );
+
+    let alerts_pop = open_toolbar_popover(&mut h, ToolbarPopoverKind::Alerts);
+    click_switch_in_popover(&mut h, alerts_pop, "弹窗提醒");
+    close_toolbar_popover(&mut h);
+    assert_eq!(
+        widget_ref(&h).toolbar().expect("tb").alerts_button_icon(),
+        Some(IconName::BellSlash)
+    );
 }

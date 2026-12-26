@@ -262,8 +262,8 @@ fn spot_catalog_index_rejects_derivatives_halted_and_disconnected_venues() {
     let idx_okx = SpotCatalogIndex::build(&snap, connected, &cfg, 12);
     assert_eq!(idx_okx.resolve("BTC").expect("BTC").venue, VenueId::Okx);
 
-    cfg.us_equities_enabled = false;
-    let idx_no_eq = SpotCatalogIndex::build(&snap, connected, &cfg, 13);
+    let connected_no_lb = VenueMask::from_slice(&[VenueId::Binance, VenueId::Okx]);
+    let idx_no_eq = SpotCatalogIndex::build(&snap, connected_no_lb, &cfg, 13);
     assert!(idx_no_eq.resolve("NVDA").is_none());
 }
 

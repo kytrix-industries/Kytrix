@@ -12,6 +12,7 @@ use data_core::time::UnixMillis;
 use i18n::{locale::Locale, t, translate::Translate};
 use kytrix_model::domains::XMedia;
 use market_model::instrument::ListingKey;
+use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
@@ -38,7 +39,7 @@ use ui::{
         VisualStyle,
     },
     text::shaper::{TextAlign, TextContent, TextOverflow, TextShaper, TextStyle, TextWrap},
-    theme::{ControlSize, MarketColorScheme, TextRole, Theme, blend_over},
+    theme::{ControlSize, MarketColorScheme, TextRole, Theme},
     tree::{FocusPolicy, NodeId},
 };
 
@@ -46,7 +47,8 @@ use crate::{
     clock::{LocalDate, format_day_header, format_day_mon_date, format_hms_parts, local_today},
     config::XFeedConfig,
     engine::{
-        DisplayRow, IndexedPost, RowSlotKey, XFeedEngine, exact_height_key, quantize_width_px,
+        DisplayRow, IndexedPost, RowSlotKey, StickyDayHeaderState, XFeedEngine, exact_height_key,
+        quantize_width_px,
     },
     entities::{MAX_ROW_CHIPS, PostEntity},
     flash::{XFeedFlashTracker, XFeedSlotFlashAction},
@@ -57,7 +59,8 @@ use crate::{
     sparkline::{SparklineCache, SparklineSlot},
     text::{
         AUTHOR_ROW_HEIGHT_PX, CHIPS_ROW_HEIGHT_PX, DAY_HEADER_HEIGHT_PX, DOCK_DIVIDER_PX,
-        MAX_BODY_LINES, MAX_QUOTE_LINES, MIN_CENTER_WIDTH_PX, OVERSCAN_ROWS,
+        GUTTER_BADGE_GAP_PX, GUTTER_BADGE_H_PX, GUTTER_BADGES_TOP_GAP_PX, MAX_BODY_LINES,
+        MAX_GUTTER_KEYWORD_BADGES, MAX_QUOTE_LINES, MIN_CENTER_WIDTH_PX, OVERSCAN_ROWS,
         QUOTE_AUTHOR_HEIGHT_PX, QUOTE_CARD_PAD_X_PX, QUOTE_CARD_PAD_Y_PX, REPOST_BANNER_HEIGHT_PX,
         ROW_DIVIDER_PX, ROW_H_GAP_PX, ROW_PAD_X_PX, ROW_PAD_Y_PX, ROW_V_GAP_PX, RichTextPalette,
         RowMeasureInput, RowShapeFlags, RowShapeKey, SPARKLINE_CHART_H_PX, SPARKLINE_CHART_W_PX,
@@ -147,7 +150,7 @@ pub struct FeedSyncArgs<'a> {
     pub tz_offset: UtcOffset,
     pub empty_kind: Option<EmptyViewKind>,
     pub unseen_above_count: usize,
-    pub unseen_priority_count: usize,
+    pub unseen_starred_count: usize,
 }
 
 pub struct ShapeReconcileArgs<'a> {
@@ -160,13 +163,40 @@ pub struct ShapeReconcileArgs<'a> {
     pub scale: f32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonitoredContextAccount {
+    pub user_id: u64,
+    pub handle: SmolStr,
+    pub is_focused: bool,
+    pub is_starred: bool,
+    pub is_muted: bool,
+}
+
 pub struct ContextMenuArgs {
     pub post_id: u64,
-    pub author_user_id: u64,
-    pub is_author_focused: bool,
-    pub is_priority_author: bool,
-    pub is_muted_author: bool,
+    pub monitored_account: Option<MonitoredContextAccount>,
     pub pos: LogicalPoint,
+}
+
+fn highlight_keywords_signature(keywords: &[SmolStr]) -> u64 {
+    let mut hasher = AHasher::default();
+    keywords.len().hash(&mut hasher);
+    for kw in keywords {
+        kw.as_str().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn join_keywords_tooltip(keywords: &[&str]) -> SmolStr {
+    let cap: usize = keywords.iter().map(|k| k.len() + 2).sum();
+    let mut out = String::with_capacity(cap);
+    for (idx, kw) in keywords.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(kw);
+    }
+    SmolStr::new(out)
 }
 
 fn transparent_placeholder_image() -> ImageContent {
@@ -674,11 +704,123 @@ impl ChipSlot {
     }
 }
 
+struct KeywordBadgeSlot {
+    row_wrap: NodeId,
+    root: NodeId,
+    label: NodeId,
+    visible: bool,
+    last_text: SmolStr,
+    last_tooltip: SmolStr,
+}
+
+impl KeywordBadgeSlot {
+    fn mount(ui: &mut UiContext<'_>, parent: NodeId) -> Self {
+        let p = ui.theme.palette;
+        let row_wrap = mount_box_plain(ui, parent, ls().display_none());
+        set_pointer_transparent(ui.window, row_wrap, true);
+
+        let root = ui.mount_box(
+            row_wrap,
+            row_c(0.0)
+                .height(px(GUTTER_BADGE_H_PX))
+                .min_width(px(0.0))
+                .max_size(px(TIMESTAMP_GUTTER_W_PX), px(GUTTER_BADGE_H_PX))
+                .padding(LogicalEdges::xy(px(4.0), px(0.0)))
+                .flex_shrink(1.0),
+            bg_vis(p.accent_soft, ui.theme.radius.base),
+        );
+        set_pointer_transparent(ui.window, root, true);
+
+        let style = ui
+            .theme
+            .text_style(TextRole::CompactLabel, p.accent)
+            .with_wrap(TextWrap::NoWrap)
+            .with_overflow(TextOverflow::Ellipsis)
+            .with_max_lines(Some(1));
+        let label = ui.mount_text_styled(
+            root,
+            SmolStr::new_static(""),
+            style,
+            ls().min_width(px(0.0)).flex_shrink(1.0),
+        );
+        set_pointer_transparent(ui.window, label, true);
+
+        Self {
+            row_wrap,
+            root,
+            label,
+            visible: false,
+            last_text: SmolStr::new_static(""),
+            last_tooltip: SmolStr::new_static(""),
+        }
+    }
+
+    fn set_visible(&mut self, window: &mut Window, show: bool) {
+        if self.visible == show {
+            return;
+        }
+        self.visible = show;
+        if show {
+            let _ = window.set_layout_style(
+                self.row_wrap,
+                ls().row()
+                    .align_center()
+                    .width_percent(1.0)
+                    .height(px(GUTTER_BADGE_H_PX))
+                    .flex_shrink(0.0),
+            );
+            set_pointer_transparent(window, self.root, false);
+        } else {
+            let _ = window.set_layout_style(self.row_wrap, ls().display_none());
+            set_pointer_transparent(window, self.root, true);
+            if !self.last_tooltip.is_empty() {
+                self.last_tooltip = SmolStr::new_static("");
+                window.set_tooltip(self.root, None);
+            }
+        }
+    }
+
+    fn bind_text_and_tooltip(
+        &mut self,
+        window: &mut Window,
+        text: SmolStr,
+        tooltip: SmolStr,
+    ) -> bool {
+        let mut changed = false;
+        if self.last_text != text {
+            window.set_text(self.label, text.clone());
+            self.last_text = text;
+            changed = true;
+        }
+        if self.last_tooltip != tooltip {
+            let tip = (!tooltip.is_empty()).then(|| tooltip.clone());
+            window.set_tooltip(self.root, tip);
+            self.last_tooltip = tooltip;
+        }
+        changed
+    }
+
+    fn sync_theme(&self, window: &mut Window, theme: &Theme) {
+        let p = theme.palette;
+        let _ = window.set_visual_style(self.root, bg_vis(p.accent_soft, theme.radius.base));
+        let style = theme
+            .text_style(TextRole::CompactLabel, p.accent)
+            .with_wrap(TextWrap::NoWrap)
+            .with_overflow(TextOverflow::Ellipsis)
+            .with_max_lines(Some(1));
+        if let Some(prev) = window.text_content(self.label).map(|c| c.text.clone()) {
+            set_paint_text_style_and_text(window, self.label, prev, style);
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct SlotBinding {
     post_id: Option<u64>,
     selected: bool,
-    is_priority: bool,
+    is_starred: bool,
+    gutter_keyword_badges: u8,
+    highlight_keywords_sig: u64,
     verified: bool,
     is_thread: bool,
     is_edited: bool,
@@ -720,6 +862,8 @@ pub struct FeedRowSlot {
     gutter_col: NodeId,
     gutter_hms: NodeId,
     gutter_date: NodeId,
+    gutter_kw_col: NodeId,
+    gutter_kw_badges: [KeywordBadgeSlot; MAX_GUTTER_KEYWORD_BADGES],
     center_col: NodeId,
     repost_banner: NodeId,
     repost_icon: NodeId,
@@ -731,8 +875,8 @@ pub struct FeedRowSlot {
     author_name: NodeId,
     verified_icon: NodeId,
     author_handle: NodeId,
-    priority_badge: NodeId,
-    priority_badge_label: NodeId,
+    starred_badge: NodeId,
+    starred_badge_label: NodeId,
     thread_badge: NodeId,
     thread_badge_label: NodeId,
     edited_badge: NodeId,
@@ -762,7 +906,7 @@ pub struct FeedRowSlot {
     last_state_selected: Option<bool>,
     last_state_theme_rev: u64,
     last_verified_vis: bool,
-    last_priority_vis: bool,
+    last_starred_vis: bool,
     last_thread_vis: bool,
     last_edited_vis: bool,
     last_overflow_vis: bool,
@@ -866,6 +1010,10 @@ impl FeedRowSlot {
         let gutter_date =
             ui.mount_text_styled(gutter_col, SmolStr::new_static(""), date_style, ls());
         set_pointer_transparent(ui.window, gutter_date, true);
+
+        let gutter_kw_col = mount_box_plain(ui, gutter_col, ls().display_none());
+        set_pointer_transparent(ui.window, gutter_kw_col, true);
+        let gutter_kw_badges = std::array::from_fn(|_| KeywordBadgeSlot::mount(ui, gutter_kw_col));
 
         let center_col = mount_box_plain(
             ui,
@@ -990,21 +1138,21 @@ impl FeedRowSlot {
         );
         set_pointer_transparent(ui.window, author_handle, true);
 
-        let priority_badge = ui.mount_box(
+        let starred_badge = ui.mount_box(
             author_row,
             ls().display_none(),
             bg_vis(p.warning_soft, ui.theme.radius.base),
         );
-        set_pointer_transparent(ui.window, priority_badge, true);
-        let pri_b_style = ui
+        set_pointer_transparent(ui.window, starred_badge, true);
+        let star_b_style = ui
             .theme
             .text_style(TextRole::CompactLabel, p.warning)
             .with_wrap(TextWrap::NoWrap)
             .with_overflow(TextOverflow::Clip)
             .with_max_lines(Some(1));
-        let priority_badge_label =
-            ui.mount_text_styled(priority_badge, SmolStr::new_static(""), pri_b_style, ls());
-        set_pointer_transparent(ui.window, priority_badge_label, true);
+        let starred_badge_label =
+            ui.mount_text_styled(starred_badge, SmolStr::new_static(""), star_b_style, ls());
+        set_pointer_transparent(ui.window, starred_badge_label, true);
 
         let thread_badge = ui.mount_box(
             author_row,
@@ -1347,6 +1495,8 @@ impl FeedRowSlot {
             gutter_col,
             gutter_hms,
             gutter_date,
+            gutter_kw_col,
+            gutter_kw_badges,
             center_col,
             repost_banner,
             repost_icon,
@@ -1358,8 +1508,8 @@ impl FeedRowSlot {
             author_name,
             verified_icon,
             author_handle,
-            priority_badge,
-            priority_badge_label,
+            starred_badge,
+            starred_badge_label,
             thread_badge,
             thread_badge_label,
             edited_badge,
@@ -1389,7 +1539,7 @@ impl FeedRowSlot {
             last_state_selected: None,
             last_state_theme_rev: 0,
             last_verified_vis: false,
-            last_priority_vis: false,
+            last_starred_vis: false,
             last_thread_vis: false,
             last_edited_vis: false,
             last_overflow_vis: false,
@@ -1481,9 +1631,22 @@ impl FeedRowSlot {
                 has_chips,
                 show_sparkline_rail,
                 compact_gutter,
+                gutter_keyword_badges,
                 body_h_px,
                 quote_h_px,
             } => {
+                #[derive(Clone, Copy)]
+                struct PrevPostShape {
+                    has_repost: bool,
+                    has_quote: bool,
+                    has_thumbnail: bool,
+                    has_chips: bool,
+                    show_sparkline_rail: bool,
+                    compact_gutter: bool,
+                    gutter_keyword_badges: u8,
+                    body_h_px: u16,
+                    quote_h_px: u16,
+                }
                 let prev_post = match prev {
                     Some(RowShapeKey::Post {
                         has_repost: pr,
@@ -1492,9 +1655,20 @@ impl FeedRowSlot {
                         has_chips: pc,
                         show_sparkline_rail: ps,
                         compact_gutter: pg,
+                        gutter_keyword_badges: pkb,
                         body_h_px: pb,
                         quote_h_px: pqh,
-                    }) => Some((pr, pq, pt, pc, ps, pg, pb, pqh)),
+                    }) => Some(PrevPostShape {
+                        has_repost: pr,
+                        has_quote: pq,
+                        has_thumbnail: pt,
+                        has_chips: pc,
+                        show_sparkline_rail: ps,
+                        compact_gutter: pg,
+                        gutter_keyword_badges: pkb,
+                        body_h_px: pb,
+                        quote_h_px: pqh,
+                    }),
                     _ => None,
                 };
 
@@ -1517,7 +1691,7 @@ impl FeedRowSlot {
                     );
                 }
 
-                if prev_post.is_none_or(|p| p.5 != compact_gutter) {
+                if prev_post.is_none_or(|p| p.compact_gutter != compact_gutter) {
                     if compact_gutter {
                         let _ = window.set_layout_style(self.gutter_col, ls().display_none());
                         let _ = window.set_layout_style(
@@ -1538,7 +1712,35 @@ impl FeedRowSlot {
                     }
                 }
 
-                if prev_post.is_none_or(|p| p.0 != has_repost) {
+                if prev_post.is_none_or(|p| {
+                    p.compact_gutter != compact_gutter
+                        || p.gutter_keyword_badges != gutter_keyword_badges
+                }) {
+                    let eff_badges = if compact_gutter {
+                        0
+                    } else {
+                        usize::from(gutter_keyword_badges).min(MAX_GUTTER_KEYWORD_BADGES)
+                    };
+                    let kw_col_lay = if eff_badges > 0 {
+                        ls().column()
+                            .width_percent(1.0)
+                            .gap(px(0.0), px(GUTTER_BADGE_GAP_PX))
+                            .margin(LogicalEdges::new(
+                                px(0.0),
+                                px(GUTTER_BADGES_TOP_GAP_PX),
+                                px(0.0),
+                                px(0.0),
+                            ))
+                    } else {
+                        ls().display_none()
+                    };
+                    let _ = window.set_layout_style(self.gutter_kw_col, kw_col_lay);
+                    for (idx, badge) in self.gutter_kw_badges.iter_mut().enumerate() {
+                        badge.set_visible(window, idx < eff_badges);
+                    }
+                }
+
+                if prev_post.is_none_or(|p| p.has_repost != has_repost) {
                     let lay = if has_repost {
                         row_c(4.0)
                             .width_percent(1.0)
@@ -1550,7 +1752,7 @@ impl FeedRowSlot {
                     let _ = window.set_layout_style(self.repost_banner, lay);
                 }
 
-                if prev_post.is_none_or(|p| p.6 != body_h_px) {
+                if prev_post.is_none_or(|p| p.body_h_px != body_h_px) {
                     let lay = if body_h_px > 0 {
                         ls().width_percent(1.0)
                             .min_width(px(0.0))
@@ -1561,7 +1763,8 @@ impl FeedRowSlot {
                     let _ = window.set_layout_style(self.body_label, lay);
                 }
 
-                if prev_post.is_none_or(|p| p.1 != has_quote || p.7 != quote_h_px) {
+                if prev_post.is_none_or(|p| p.has_quote != has_quote || p.quote_h_px != quote_h_px)
+                {
                     if has_quote {
                         let card_h = 2.0 * QUOTE_CARD_PAD_Y_PX
                             + QUOTE_AUTHOR_HEIGHT_PX
@@ -1585,7 +1788,7 @@ impl FeedRowSlot {
                     }
                 }
 
-                if prev_post.is_none_or(|p| p.2 != has_thumbnail) {
+                if prev_post.is_none_or(|p| p.has_thumbnail != has_thumbnail) {
                     if has_thumbnail {
                         let _ = window.set_layout_style(
                             self.thumb_wrap,
@@ -1602,7 +1805,7 @@ impl FeedRowSlot {
                     }
                 }
 
-                if prev_post.is_none_or(|p| p.3 != has_chips) {
+                if prev_post.is_none_or(|p| p.has_chips != has_chips) {
                     let lay = if has_chips {
                         row_c(4.0)
                             .width_percent(1.0)
@@ -1614,7 +1817,7 @@ impl FeedRowSlot {
                     let _ = window.set_layout_style(self.chips_row, lay);
                 }
 
-                if prev_post.is_none_or(|p| p.4 != show_sparkline_rail) {
+                if prev_post.is_none_or(|p| p.show_sparkline_rail != show_sparkline_rail) {
                     if show_sparkline_rail {
                         let _ = window.set_layout_style(
                             self.sparkline_hit,
@@ -1662,12 +1865,15 @@ impl FeedRowSlot {
                 .with_radius(theme.radius.base),
         );
         let _ = window.set_visual_style(
-            self.priority_badge,
+            self.starred_badge,
             bg_vis(p.warning_soft, theme.radius.base),
         );
         let _ = window.set_visual_style(self.thread_badge, bg_vis(p.control, theme.radius.base));
         let _ = window.set_visual_style(self.edited_badge, bg_vis(p.control, theme.radius.base));
         let _ = window.set_visual_style(self.chips_overflow, bg_vis(p.control, theme.radius.base));
+        for badge in &self.gutter_kw_badges {
+            badge.sync_theme(window, theme);
+        }
         Icon::new(IconName::Repeat)
             .size(px(12.0))
             .color(p.text_muted)
@@ -1780,16 +1986,16 @@ impl FeedRowSlot {
             set_paint_text_style_and_text(window, self.repost_label, prev, rep_style);
         }
 
-        let pri_b_style = theme
+        let star_b_style = theme
             .text_style(TextRole::CompactLabel, p.warning)
             .with_wrap(TextWrap::NoWrap)
             .with_overflow(TextOverflow::Clip)
             .with_max_lines(Some(1));
         if let Some(prev) = window
-            .text_content(self.priority_badge_label)
+            .text_content(self.starred_badge_label)
             .map(|c| c.text.clone())
         {
-            set_paint_text_style_and_text(window, self.priority_badge_label, prev, pri_b_style);
+            set_paint_text_style_and_text(window, self.starred_badge_label, prev, star_b_style);
         }
 
         let meta_b_style = theme
@@ -1877,6 +2083,17 @@ impl FeedRowSlot {
             .map(|c| c.root)
             .collect()
     }
+
+    fn active_keyword_badge_nodes(&self) -> Vec<NodeId> {
+        if self.parked || self.last_mode_day == Some(true) {
+            return Vec::new();
+        }
+        self.gutter_kw_badges
+            .iter()
+            .filter(|b| b.visible)
+            .map(|b| b.root)
+            .collect()
+    }
 }
 
 struct DayHeaderBindContext<'a> {
@@ -1901,8 +2118,11 @@ struct PostBindContext<'a> {
     translation: &'a XFeedTranslationController,
     selected_post_id: Option<u64>,
     search_needle_lower: &'a str,
+    highlight_keywords_sig: u64,
     theme_rev: u64,
-    is_priority: bool,
+    is_starred: bool,
+    gutter_keyword_badges: u8,
+    compact_gutter: bool,
     was_parked: bool,
     show_sparkline_rail: bool,
     has_thumbnail_flag: bool,
@@ -1957,7 +2177,9 @@ fn bind_day_header_slot(
     slot.binding = Some(SlotBinding {
         post_id: None,
         selected: false,
-        is_priority: false,
+        is_starred: false,
+        gutter_keyword_badges: 0,
+        highlight_keywords_sig: 0,
         verified: false,
         is_thread: false,
         is_edited: false,
@@ -2028,7 +2250,12 @@ fn bind_post_slot(
     let verified = author_profile.is_some_and(|prof| prof.verified);
     let is_thread = post.raw.is_self_thread;
     let is_edited = post.raw.is_edited();
-    let is_priority = ctx.is_priority;
+    let is_starred = ctx.is_starred;
+    let gutter_keyword_badges = if ctx.compact_gutter {
+        0
+    } else {
+        ctx.gutter_keyword_badges
+    };
     let was_parked = ctx.was_parked;
     let center_w_q = quantize_width_px(ctx.center_width_px);
 
@@ -2039,7 +2266,9 @@ fn bind_post_slot(
         && b.theme_rev == ctx.theme_rev
         && b.locale == ctx.locale
         && b.selected == selected
-        && b.is_priority == is_priority
+        && b.is_starred == is_starred
+        && b.gutter_keyword_badges == gutter_keyword_badges
+        && b.highlight_keywords_sig == ctx.highlight_keywords_sig
         && b.verified == verified
         && b.is_thread == is_thread
         && b.is_edited == is_edited
@@ -2099,6 +2328,34 @@ fn bind_post_slot(
     if mode_changed || locale_changed || prev.is_none_or(|b| b.date_text != date_text) {
         window.set_text(slot.gutter_date, date_text.clone());
         content_updated = true;
+    }
+
+    if gutter_keyword_badges > 0 {
+        let mut matched: SmallVec<[&str; 4]> = SmallVec::new();
+        ctx.engine
+            .collect_matched_highlight_keywords(post, ctx.config, &mut matched);
+        let total_matched = matched.len();
+        let show_count = total_matched.min(MAX_GUTTER_KEYWORD_BADGES);
+        for (idx, badge) in slot.gutter_kw_badges.iter_mut().enumerate() {
+            if idx < show_count {
+                badge.set_visible(window, true);
+                let (text, tooltip) = if total_matched > MAX_GUTTER_KEYWORD_BADGES
+                    && idx + 1 == MAX_GUTTER_KEYWORD_BADGES
+                {
+                    let extra = total_matched - (MAX_GUTTER_KEYWORD_BADGES - 1);
+                    let tip = join_keywords_tooltip(&matched[MAX_GUTTER_KEYWORD_BADGES - 1..]);
+                    (format_smolstr!("+{extra}"), tip)
+                } else {
+                    let kw = SmolStr::new(matched[idx]);
+                    (kw.clone(), kw)
+                };
+                if badge.bind_text_and_tooltip(window, text, tooltip) {
+                    content_updated = true;
+                }
+            } else {
+                badge.set_visible(window, false);
+            }
+        }
     }
 
     let repost_text = if let Some(rep_uid) = post.reposter_user_id {
@@ -2161,9 +2418,9 @@ fn bind_post_slot(
         let _ = window.set_layout_style(slot.verified_icon, lay);
     }
 
-    if slot.last_priority_vis != is_priority {
-        slot.last_priority_vis = is_priority;
-        let lay = if is_priority {
+    if slot.last_starred_vis != is_starred {
+        slot.last_starred_vis = is_starred;
+        let lay = if is_starred {
             row_c(0.0)
                 .justify_center()
                 .height(px(16.0))
@@ -2172,12 +2429,12 @@ fn bind_post_slot(
         } else {
             ls().display_none()
         };
-        let _ = window.set_layout_style(slot.priority_badge, lay);
+        let _ = window.set_layout_style(slot.starred_badge, lay);
     }
-    if is_priority && (mode_changed || locale_changed || prev.is_none_or(|b| !b.is_priority)) {
+    if is_starred && (mode_changed || locale_changed || prev.is_none_or(|b| !b.is_starred)) {
         window.set_text(
-            slot.priority_badge_label,
-            ctx.tr.text("widget.x_feed.priority_badge"),
+            slot.starred_badge_label,
+            ctx.tr.text("widget.x_feed.starred_badge"),
         );
     }
 
@@ -2348,9 +2605,12 @@ fn bind_post_slot(
 
     let rich_palette = RichTextPalette::from_theme(ctx.theme);
     let search_changed = prev.is_none_or(|b| b.search_needle.as_str() != ctx.search_needle_lower);
+    let highlight_changed =
+        prev.is_none_or(|b| b.highlight_keywords_sig != ctx.highlight_keywords_sig);
     if mode_changed
         || theme_changed
         || search_changed
+        || highlight_changed
         || prev.is_none_or(|b| b.body_text != body_text)
     {
         let body_style = ctx
@@ -2376,6 +2636,7 @@ fn bind_post_slot(
         if mode_changed
             || theme_changed
             || search_changed
+            || highlight_changed
             || prev.is_none_or(|b| b.quote_body != quote_body)
         {
             let qb_style = ctx
@@ -2624,7 +2885,9 @@ fn bind_post_slot(
     slot.binding = Some(SlotBinding {
         post_id: Some(post.canonical_id),
         selected,
-        is_priority,
+        is_starred,
+        gutter_keyword_badges,
+        highlight_keywords_sig: ctx.highlight_keywords_sig,
         verified,
         is_thread,
         is_edited,
@@ -2663,6 +2926,7 @@ pub struct XFeedViewDom {
     main_split: NodeId,
     feed_column: NodeId,
     rows_viewport: NodeId,
+    rows_clip_host: NodeId,
     rows_layer: NodeId,
     sparkline_canvas: NodeId,
     sticky_root: NodeId,
@@ -2688,6 +2952,7 @@ pub struct XFeedViewDom {
     rendered_start_y: f32,
     rendered_end_y: f32,
     baked_rows_scroll_y: f32,
+    last_rows_clip_y: f32,
     last_sparkline_sig: u64,
     sparkline_has_content: bool,
     window_dirty: bool,
@@ -2698,6 +2963,7 @@ pub struct XFeedViewDom {
     last_rendered_show_thumbnails: bool,
     last_rendered_selected: Option<u64>,
     last_rendered_search: SmolStr,
+    last_rendered_highlight_sig: u64,
     last_rendered_quotes_ver: u64,
     last_rendered_sparklines_ver: u64,
     last_rendered_media_gen: u64,
@@ -2781,19 +3047,29 @@ impl XFeedViewDom {
                 .overflow_hidden(),
         );
 
-        let rows_layer = mount_box_plain(
+        let rows_clip_host = mount_box_plain(
             ui,
             rows_viewport,
+            ls().absolute().inset_all(px(0.0)).overflow_hidden(),
+        );
+        set_pointer_transparent(ui.window, rows_clip_host, true);
+        ui.window
+            .set_motion_scalar(rows_clip_host, PropertyKind::TranslateY, 0.0);
+
+        let rows_layer = mount_box_plain(
+            ui,
+            rows_clip_host,
             ls().absolute()
                 .inset_xy(px(0.0), px(0.0))
                 .width_percent(1.0)
                 .height(px(0.0)),
         );
+        set_pointer_transparent(ui.window, rows_layer, true);
         ui.window
             .set_motion_scalar(rows_layer, PropertyKind::TranslateY, 0.0);
 
         let sparkline_canvas = ui.mount_chart(
-            rows_viewport,
+            rows_clip_host,
             ChartContent::new(),
             ls().absolute()
                 .inset_xy(px(0.0), px(0.0))
@@ -2804,7 +3080,6 @@ impl XFeedViewDom {
         ui.window
             .set_motion_scalar(sparkline_canvas, PropertyKind::TranslateY, 0.0);
 
-        let sticky_bg = blend_over(p.glass_panel, p.canvas);
         let sticky_root = ui.mount_box(
             rows_viewport,
             ls().absolute()
@@ -2814,14 +3089,40 @@ impl XFeedViewDom {
                 .row()
                 .align_center()
                 .padding(LogicalEdges::xy(px(ROW_PAD_X_PX), px(0.0))),
-            VisualStyle::default()
-                .with_background(sticky_bg)
-                .with_opacity(0.0),
+            VisualStyle::default().with_background(p.section_card),
         );
         ui.window.set_local_layer(sticky_root, LocalLayer::Raised);
-        set_pointer_transparent(ui.window, sticky_root, true);
+        set_pointer_transparent(ui.window, sticky_root, false);
+        set_cursor(ui.window, sticky_root, Cursor::Default);
         ui.window
-            .set_motion_scalar(sticky_root, PropertyKind::TranslateY, PARK_OFFSCREEN_Y);
+            .set_motion_scalar(sticky_root, PropertyKind::TranslateY, -DAY_HEADER_HEIGHT_PX);
+        let swallow_sticky = |ev: &RoutedEvent| -> Propagation {
+            if matches!(
+                ev,
+                RoutedEvent::PointerDown {
+                    button: PointerButton::Primary | PointerButton::Secondary,
+                    ..
+                } | RoutedEvent::PointerUp {
+                    button: PointerButton::Primary | PointerButton::Secondary,
+                    ..
+                } | RoutedEvent::Click {
+                    button: PointerButton::Primary | PointerButton::Secondary,
+                    ..
+                }
+            ) {
+                Propagation::Stop
+            } else {
+                Propagation::Continue
+            }
+        };
+        ui.window
+            .on_event(sticky_root, EventPhase::Target, move |ev, _| {
+                swallow_sticky(&ev.event)
+            });
+        ui.window
+            .on_event(sticky_root, EventPhase::Bubble, move |ev, _| {
+                swallow_sticky(&ev.event)
+            });
 
         let sticky_style = ui
             .theme
@@ -2941,6 +3242,7 @@ impl XFeedViewDom {
             main_split,
             feed_column,
             rows_viewport,
+            rows_clip_host,
             rows_layer,
             sparkline_canvas,
             sticky_root,
@@ -2966,6 +3268,7 @@ impl XFeedViewDom {
             rendered_start_y: 0.0,
             rendered_end_y: 0.0,
             baked_rows_scroll_y: 0.0,
+            last_rows_clip_y: 0.0,
             last_sparkline_sig: 0,
             sparkline_has_content: false,
             window_dirty: true,
@@ -2976,6 +3279,7 @@ impl XFeedViewDom {
             last_rendered_show_thumbnails: true,
             last_rendered_selected: None,
             last_rendered_search: SmolStr::new_static(""),
+            last_rendered_highlight_sig: 0,
             last_rendered_quotes_ver: 0,
             last_rendered_sparklines_ver: 0,
             last_rendered_media_gen: 0,
@@ -2989,7 +3293,7 @@ impl XFeedViewDom {
             last_sticky_visible: false,
             last_sticky_text: None,
             last_sticky_key: None,
-            last_sticky_push_y: PARK_OFFSCREEN_Y,
+            last_sticky_push_y: -DAY_HEADER_HEIGHT_PX,
             last_empty_kind: None,
             empty_state_dirty: false,
             last_jump_counts: (0, 0),
@@ -3019,6 +3323,10 @@ impl XFeedViewDom {
 
     pub const fn rows_viewport(&self) -> NodeId {
         self.rows_viewport
+    }
+
+    pub const fn rows_clip_host(&self) -> NodeId {
+        self.rows_clip_host
     }
 
     pub const fn rows_layer(&self) -> NodeId {
@@ -3087,6 +3395,16 @@ impl XFeedViewDom {
         self.slots
             .get(idx)
             .map_or_else(Vec::new, FeedRowSlot::active_chip_nodes)
+    }
+
+    pub fn row_slot_keyword_badge_nodes(&self, idx: usize) -> Vec<NodeId> {
+        self.slots
+            .get(idx)
+            .map_or_else(Vec::new, FeedRowSlot::active_keyword_badge_nodes)
+    }
+
+    pub fn row_slot_gutter_node(&self, idx: usize) -> Option<NodeId> {
+        self.slots.get(idx).map(|s| s.gutter_col)
     }
 
     pub fn visible_listings(&self) -> &[ListingKey] {
@@ -3196,12 +3514,9 @@ impl XFeedViewDom {
         self.shaper.set_locale(Some(locale.as_str()));
 
         let p = theme.palette;
-        let sticky_bg = blend_over(p.glass_panel, p.canvas);
         let _ = window.set_visual_style(
             self.sticky_root,
-            VisualStyle::default()
-                .with_background(sticky_bg)
-                .with_opacity(if self.last_sticky_visible { 1.0 } else { 0.0 }),
+            VisualStyle::default().with_background(p.section_card),
         );
         let sticky_style = theme
             .text_style(TextRole::CompactLabel, p.text_primary)
@@ -3242,42 +3557,67 @@ impl XFeedViewDom {
         args: ContextMenuArgs,
     ) {
         self.close_context_menu(window);
-        let (focus_label, focus_icon) = if args.is_author_focused {
-            (
-                tr.text("widget.x_feed.clear_author_focus"),
-                IconName::FilterOff,
-            )
-        } else {
-            (tr.text("widget.x_feed.focus_author"), IconName::Filter)
-        };
-        let (priority_label, priority_icon) = if args.is_priority_author {
-            (tr.text("widget.x_feed.unmark_priority"), IconName::StarFill)
-        } else {
-            (tr.text("widget.x_feed.mark_priority"), IconName::Star)
-        };
-        let (mute_label, mute_icon) = if args.is_muted_author {
-            (tr.text("widget.x_feed.unmute_account"), IconName::Eye)
-        } else {
-            (tr.text("widget.x_feed.mute_account"), IconName::EyeOff)
-        };
+        let mut entries = Vec::with_capacity(7);
+        let monitored_action_meta = args.monitored_account.as_ref().map(|acc| {
+            let handle = acc.handle.trim_start_matches('@');
+            let (focus_label, focus_icon) = if acc.is_focused {
+                (
+                    t!(tr, "widget.x_feed.ctx_clear_focus_account", handle = handle),
+                    IconName::FilterOff,
+                )
+            } else {
+                (
+                    t!(tr, "widget.x_feed.ctx_focus_account", handle = handle),
+                    IconName::Filter,
+                )
+            };
+            let (star_label, star_icon) = if acc.is_starred {
+                (
+                    t!(tr, "widget.x_feed.ctx_unstar_account", handle = handle),
+                    IconName::StarFill,
+                )
+            } else {
+                (
+                    t!(tr, "widget.x_feed.ctx_star_account", handle = handle),
+                    IconName::Star,
+                )
+            };
+            let (mute_label, mute_icon) = if acc.is_muted {
+                (
+                    t!(tr, "widget.x_feed.ctx_unmute_account", handle = handle),
+                    IconName::Eye,
+                )
+            } else {
+                (
+                    t!(tr, "widget.x_feed.ctx_mute_account", handle = handle),
+                    IconName::EyeOff,
+                )
+            };
+            entries.push(MenuEntry::Item(
+                MenuItem::new("focus", focus_label).icon(focus_icon),
+            ));
+            entries.push(MenuEntry::Item(
+                MenuItem::new("star", star_label).icon(star_icon),
+            ));
+            entries.push(MenuEntry::Item(
+                MenuItem::new("mute", mute_label).icon(mute_icon),
+            ));
+            entries.push(MenuEntry::Divider);
+            (acc.user_id, acc.is_focused)
+        });
 
-        let entries = vec![
-            MenuEntry::Item(MenuItem::new("focus", focus_label).icon(focus_icon)),
-            MenuEntry::Item(MenuItem::new("priority", priority_label).icon(priority_icon)),
-            MenuEntry::Item(MenuItem::new("mute", mute_label).icon(mute_icon)),
-            MenuEntry::Divider,
-            MenuEntry::Item(
-                MenuItem::new("copy_text", tr.text("widget.x_feed.copy_text")).icon(IconName::Copy),
-            ),
-            MenuEntry::Item(
-                MenuItem::new("copy_link", tr.text("widget.x_feed.copy_link")).icon(IconName::Link),
-            ),
-            MenuEntry::Item(
-                MenuItem::new("open_on_x", tr.text("widget.x_feed.open_on_x"))
-                    .icon(IconName::ExternalLink),
-            ),
-        ];
+        entries.push(MenuEntry::Item(
+            MenuItem::new("copy_text", tr.text("widget.x_feed.copy_text")).icon(IconName::Copy),
+        ));
+        entries.push(MenuEntry::Item(
+            MenuItem::new("copy_link", tr.text("widget.x_feed.copy_link")).icon(IconName::Link),
+        ));
+        entries.push(MenuEntry::Item(
+            MenuItem::new("open_on_x", tr.text("widget.x_feed.open_on_x"))
+                .icon(IconName::ExternalLink),
+        ));
 
+        let post_id = args.post_id;
         let emit = Rc::clone(&self.emit);
         let menu_pid: Rc<Cell<Option<PopupId>>> = Rc::new(Cell::new(None));
         let menu_pid_cb = Rc::clone(&menu_pid);
@@ -3285,17 +3625,27 @@ impl XFeedViewDom {
         let menu = ContextMenu::new(entries).open_at(&mut ui, args.pos, move |id| {
             match id.as_str() {
                 "focus" => {
-                    if args.is_author_focused {
-                        emit(XFeedUiAction::ClearAuthorFocus);
-                    } else {
-                        emit(XFeedUiAction::FocusAuthor(args.author_user_id));
+                    if let Some((user_id, is_focused)) = monitored_action_meta {
+                        if is_focused {
+                            emit(XFeedUiAction::ClearAuthorFocus);
+                        } else {
+                            emit(XFeedUiAction::FocusAuthor(user_id));
+                        }
                     }
                 }
-                "priority" => emit(XFeedUiAction::TogglePriorityAuthor(args.author_user_id)),
-                "mute" => emit(XFeedUiAction::ToggleMuteAuthor(args.author_user_id)),
-                "copy_text" => emit(XFeedUiAction::CopyPostText(args.post_id)),
-                "copy_link" => emit(XFeedUiAction::CopyPostLink(args.post_id)),
-                "open_on_x" => emit(XFeedUiAction::OpenPostOnX(args.post_id)),
+                "star" => {
+                    if let Some((user_id, _)) = monitored_action_meta {
+                        emit(XFeedUiAction::ToggleStarredAuthor(user_id));
+                    }
+                }
+                "mute" => {
+                    if let Some((user_id, _)) = monitored_action_meta {
+                        emit(XFeedUiAction::ToggleMuteAuthor(user_id));
+                    }
+                }
+                "copy_text" => emit(XFeedUiAction::CopyPostText(post_id)),
+                "copy_link" => emit(XFeedUiAction::CopyPostLink(post_id)),
+                "open_on_x" => emit(XFeedUiAction::OpenPostOnX(post_id)),
                 _ => {}
             }
             if let Some(pid) = menu_pid_cb.get() {
@@ -3384,7 +3734,12 @@ impl XFeedViewDom {
         let mut touched_rendered = false;
 
         for row_idx in approx_range {
-            let DisplayRow::Post { post_id, .. } = engine.rows[row_idx] else {
+            let DisplayRow::Post {
+                post_id,
+                gutter_keyword_badges,
+                ..
+            } = engine.rows[row_idx]
+            else {
                 continue;
             };
             let Some(post) = engine.get_by_id(post_id) else {
@@ -3398,6 +3753,11 @@ impl XFeedViewDom {
                 show_sparkline_rail: cols.show_sparkline_rail
                     && post.entities.primary_ticker.is_some(),
                 compact_gutter: cols.compact_gutter,
+                gutter_keyword_badges: if cols.compact_gutter {
+                    0
+                } else {
+                    gutter_keyword_badges
+                },
             };
             let key = exact_height_key(post_id, args.feed_w, tr_rev, args.locale, flags);
             let metrics = if let Some(&cached) = engine.exact_heights.get(&key) {
@@ -3467,6 +3827,7 @@ impl XFeedViewDom {
         let today = local_today(args.now_ms, args.tz_offset);
         let feed_w_px = quantize_width_px(args.feed_w);
         let scheme = args.theme.config.market_scheme;
+        let highlight_sig = highlight_keywords_signature(&args.config.filter.highlight_keywords);
         self.window_dirty
             || (args.engine.rows.is_empty() != self.rendered_range.is_empty())
             || self.rendered_range.end > args.engine.rows.len()
@@ -3479,6 +3840,7 @@ impl XFeedViewDom {
             || self.last_rendered_scheme != scheme
             || self.last_rendered_selected != args.selected_post_id
             || self.last_rendered_search.as_str() != args.search_needle_lower
+            || self.last_rendered_highlight_sig != highlight_sig
             || self.last_rendered_quotes_ver != args.market.quotes_version()
             || self.last_rendered_sparklines_ver != args.market.sparklines_version()
             || self.last_rendered_media_gen != args.media.media_gen()
@@ -3501,7 +3863,7 @@ impl XFeedViewDom {
             window,
             args.tr,
             args.unseen_above_count,
-            args.unseen_priority_count,
+            args.unseen_starred_count,
         );
 
         let today = local_today(args.now_ms, args.tz_offset);
@@ -3518,7 +3880,20 @@ impl XFeedViewDom {
 
         self.scrollbar
             .sync(window, vp_h, args.engine.total_height.max(0.0), scroll_y);
-        self.sync_sticky_header(window, args.tr, args.engine, scroll_y, today);
+        let sticky = if args.empty_kind.is_some() {
+            None
+        } else {
+            args.engine.sticky_day_header(scroll_y)
+        };
+        let sticky_bottom = sticky.map_or(0.0, |s| {
+            let push_y = if s.push_y.is_finite() { s.push_y } else { 0.0 };
+            (DAY_HEADER_HEIGHT_PX + push_y).max(0.0)
+        });
+        self.sync_sticky_header(window, args.tr, sticky, today);
+        if (self.last_rows_clip_y - sticky_bottom).abs() > 0.05 {
+            self.last_rows_clip_y = sticky_bottom;
+            window.set_motion_scalar(self.rows_clip_host, PropertyKind::TranslateY, sticky_bottom);
+        }
 
         if args.empty_kind.is_some() || args.engine.rows.is_empty() {
             for slot in &mut self.slots {
@@ -3527,7 +3902,8 @@ impl XFeedViewDom {
             self.rendered_pairs.clear();
             self.rendered_range = 0..0;
             self.visible_listings_scratch.clear();
-            self.clear_sparkline_canvas(window, sparkline_cache, scroll_y);
+            window.set_motion_scalar(self.rows_layer, PropertyKind::TranslateY, 0.0);
+            self.clear_sparkline_canvas(window, sparkline_cache, scroll_y, 0.0);
             self.window_dirty = false;
             return;
         }
@@ -3544,9 +3920,9 @@ impl XFeedViewDom {
         }
 
         if !self.needs_window_recompute(args) {
-            let rows_dy = -(scroll_y - self.baked_rows_scroll_y);
+            let rows_dy = -(scroll_y - self.baked_rows_scroll_y) - sticky_bottom;
             window.set_motion_scalar(self.rows_layer, PropertyKind::TranslateY, rows_dy);
-            let spark_dy = -(scroll_y - sparkline_cache.baked_scroll_y());
+            let spark_dy = -(scroll_y - sparkline_cache.baked_scroll_y()) - sticky_bottom;
             window.set_motion_scalar(self.sparkline_canvas, PropertyKind::TranslateY, spark_dy);
             if !self.slots.is_empty() {
                 bump_counter(|c| c.motion_only_frames += 1);
@@ -3558,6 +3934,7 @@ impl XFeedViewDom {
         let prev_counters = x_feed_render_counters();
         let feed_w_px = quantize_width_px(args.feed_w);
         let cols = compute_row_columns(args.feed_w, args.config.market.show_sparklines);
+        let highlight_sig = highlight_keywords_signature(&args.config.filter.highlight_keywords);
 
         self.window_dirty = false;
         self.last_rendered_vp_h = vp_h;
@@ -3568,6 +3945,7 @@ impl XFeedViewDom {
         if self.last_rendered_search.as_str() != args.search_needle_lower {
             self.last_rendered_search = SmolStr::new(args.search_needle_lower);
         }
+        self.last_rendered_highlight_sig = highlight_sig;
         self.last_rendered_quotes_ver = args.market.quotes_version();
         self.last_rendered_sparklines_ver = args.market.sparklines_version();
         self.last_rendered_media_gen = args.media.media_gen();
@@ -3651,7 +4029,7 @@ impl XFeedViewDom {
         }
 
         self.baked_rows_scroll_y = scroll_y;
-        window.set_motion_scalar(self.rows_layer, PropertyKind::TranslateY, 0.0);
+        window.set_motion_scalar(self.rows_layer, PropertyKind::TranslateY, -sticky_bottom);
         self.visible_listings_scratch.clear();
         let mut media_requests = std::mem::take(&mut self.media_requests_scratch);
 
@@ -3689,7 +4067,8 @@ impl XFeedViewDom {
                 }
                 DisplayRow::Post {
                     post_id,
-                    is_priority,
+                    is_starred,
+                    gutter_keyword_badges,
                 } => {
                     let Some(post) = args.engine.get_by_id(post_id) else {
                         continue;
@@ -3720,8 +4099,11 @@ impl XFeedViewDom {
                         translation: args.translation,
                         selected_post_id: args.selected_post_id,
                         search_needle_lower: args.search_needle_lower,
+                        highlight_keywords_sig: highlight_sig,
                         theme_rev: self.theme_rev,
-                        is_priority,
+                        is_starred,
+                        gutter_keyword_badges,
+                        compact_gutter: cols.compact_gutter,
                         was_parked,
                         show_sparkline_rail: cols.show_sparkline_rail
                             && post.entities.primary_ticker.is_some(),
@@ -3744,6 +4126,7 @@ impl XFeedViewDom {
             args,
             cols.show_sparkline_rail,
             scroll_y,
+            sticky_bottom,
             sparkline_cache,
         );
 
@@ -3765,10 +4148,15 @@ impl XFeedViewDom {
         window: &mut Window,
         sparkline_cache: &mut SparklineCache,
         scroll_y: f32,
+        sticky_bottom: f32,
     ) {
         self.last_sparkline_sig = 0;
         sparkline_cache.set_baked_scroll_y(scroll_y);
-        window.set_motion_scalar(self.sparkline_canvas, PropertyKind::TranslateY, 0.0);
+        window.set_motion_scalar(
+            self.sparkline_canvas,
+            PropertyKind::TranslateY,
+            -sticky_bottom,
+        );
         if self.sparkline_has_content {
             window.set_chart(self.sparkline_canvas, ChartContent::new());
             self.sparkline_has_content = false;
@@ -3781,10 +4169,11 @@ impl XFeedViewDom {
         args: &FeedSyncArgs<'_>,
         show_sparkline_rail: bool,
         scroll_y: f32,
+        sticky_bottom: f32,
         sparkline_cache: &mut SparklineCache,
     ) {
         if !show_sparkline_rail || !(args.feed_w.is_finite() && args.feed_w > 0.0) {
-            self.clear_sparkline_canvas(window, sparkline_cache, scroll_y);
+            self.clear_sparkline_canvas(window, sparkline_cache, scroll_y, sticky_bottom);
             return;
         }
 
@@ -3830,13 +4219,13 @@ impl XFeedViewDom {
         }
 
         if slot_count == 0 {
-            self.clear_sparkline_canvas(window, sparkline_cache, scroll_y);
+            self.clear_sparkline_canvas(window, sparkline_cache, scroll_y, sticky_bottom);
             return;
         }
 
         let sig = hasher.finish().max(1);
         if sig == self.last_sparkline_sig && self.sparkline_has_content {
-            let spark_dy = -(scroll_y - sparkline_cache.baked_scroll_y());
+            let spark_dy = -(scroll_y - sparkline_cache.baked_scroll_y()) - sticky_bottom;
             window.set_motion_scalar(self.sparkline_canvas, PropertyKind::TranslateY, spark_dy);
             return;
         }
@@ -3877,7 +4266,11 @@ impl XFeedViewDom {
         );
         sparkline_cache.set_baked_scroll_y(scroll_y);
         window.set_chart(self.sparkline_canvas, content);
-        window.set_motion_scalar(self.sparkline_canvas, PropertyKind::TranslateY, 0.0);
+        window.set_motion_scalar(
+            self.sparkline_canvas,
+            PropertyKind::TranslateY,
+            -sticky_bottom,
+        );
         self.last_sparkline_sig = sig;
         self.sparkline_has_content = true;
         bump_counter(|c| c.sparkline_rebuilds += 1);
@@ -3974,40 +4367,36 @@ impl XFeedViewDom {
         &mut self,
         window: &mut Window,
         tr: &Translate,
-        engine: &XFeedEngine,
-        scroll_y: f32,
+        sticky: Option<StickyDayHeaderState>,
         today: LocalDate,
     ) {
-        let Some(sticky) = engine.sticky_day_header(scroll_y) else {
-            if self.last_sticky_visible {
+        let Some(sticky) = sticky else {
+            if self.last_sticky_visible
+                || (self.last_sticky_push_y + DAY_HEADER_HEIGHT_PX).abs() > 0.05
+            {
                 self.last_sticky_visible = false;
                 self.last_sticky_key = None;
-                self.last_sticky_push_y = PARK_OFFSCREEN_Y;
+                self.last_sticky_push_y = -DAY_HEADER_HEIGHT_PX;
                 window.set_motion_scalar(
                     self.sticky_root,
                     PropertyKind::TranslateY,
-                    PARK_OFFSCREEN_Y,
+                    -DAY_HEADER_HEIGHT_PX,
                 );
-                if let Some(mut vis) = window.visual_style(self.sticky_root) {
-                    vis = vis.with_opacity(0.0);
-                    let _ = window.set_visual_style(self.sticky_root, vis);
-                }
             }
             return;
         };
 
+        self.last_sticky_visible = true;
+        let push_y = if sticky.push_y.is_finite() {
+            sticky.push_y
+        } else {
+            0.0
+        };
+        if (self.last_sticky_push_y - push_y).abs() > 0.05 {
+            self.last_sticky_push_y = push_y;
+            window.set_motion_scalar(self.sticky_root, PropertyKind::TranslateY, push_y);
+        }
         let sticky_key = (sticky.date, today, sticky.count, self.last_locale);
-        if !self.last_sticky_visible {
-            self.last_sticky_visible = true;
-            if let Some(mut vis) = window.visual_style(self.sticky_root) {
-                vis = vis.with_opacity(1.0);
-                let _ = window.set_visual_style(self.sticky_root, vis);
-            }
-        }
-        if (self.last_sticky_push_y - sticky.push_y).abs() > 0.05 {
-            self.last_sticky_push_y = sticky.push_y;
-            window.set_motion_scalar(self.sticky_root, PropertyKind::TranslateY, sticky.push_y);
-        }
         if self.last_sticky_key != Some(sticky_key) || self.last_sticky_text.is_none() {
             self.last_sticky_key = Some(sticky_key);
             let text = format_day_header(sticky.date, today, sticky.count as usize, tr);
@@ -4029,9 +4418,9 @@ impl XFeedViewDom {
         window: &mut Window,
         tr: &Translate,
         unseen_above: usize,
-        unseen_priority: usize,
+        unseen_starred: usize,
     ) {
-        let next = (unseen_above, unseen_priority);
+        let next = (unseen_above, unseen_starred);
         if !self.jump_pill_dirty && self.last_jump_counts == next {
             return;
         }
@@ -4050,12 +4439,12 @@ impl XFeedViewDom {
                     .align_center()
                     .padding(LogicalEdges::xy(px(0.0), px(JUMP_PILL_TOP_INSET_PX))),
             );
-            let label = if unseen_priority > 0 {
+            let label = if unseen_starred > 0 {
                 t!(
                     tr,
-                    "widget.x_feed.jump_new_posts_priority",
+                    "widget.x_feed.jump_new_posts_starred",
                     count = unseen_above,
-                    priority = unseen_priority
+                    starred = unseen_starred
                 )
             } else {
                 t!(tr, "widget.x_feed.jump_new_posts", count = unseen_above)

@@ -25,6 +25,7 @@ use ui::{
     kit::{
         context::UiContext,
         icon::{Icon, IconName},
+        surface::Separator,
     },
     math::{LogicalEdges, LogicalPoint, clamp_f32, px},
     resources::{ImageContent, ImageFit, ResourceId},
@@ -32,7 +33,7 @@ use ui::{
         Cursor, InheritValue, InheritedPatch, LayoutStyle, NodeStateStyle, StateStyleTarget,
         VisualStyle,
     },
-    text::shaper::{TextContent, TextOverflow, TextWrap},
+    text::shaper::{TextAlign, TextContent, TextOverflow, TextWrap},
     theme::{ControlSize, IconSize, TextRole, Theme},
     tree::{FocusPolicy, NodeId, ScrollAxes},
 };
@@ -145,7 +146,6 @@ fn tr_state_matches_ref(owned: &TranslationEntryState, borrowed: TranslationEntr
 #[derive(Clone, Debug, Default)]
 struct ActiveInspectorContext {
     post_id: u64,
-    author_uid: u64,
     post_url: SmolStr,
 }
 
@@ -171,9 +171,10 @@ struct ChipSlotDom {
 struct InspectorBodySig {
     post_id: u64,
     author_uid: u64,
-    time_label: SmolStr,
-    is_priority: bool,
-    is_muted: bool,
+    time_hms: SmolStr,
+    time_date: SmolStr,
+    time_full_tooltip: SmolStr,
+    is_starred: bool,
     is_repost: bool,
     has_quote: bool,
     search_needle_lower: SmolStr,
@@ -205,6 +206,8 @@ struct InspectorChipsSig {
 
 pub struct XFeedInspectorBodyDom {
     root: NodeId,
+    top_bar: NodeId,
+    top_bar_sep: NodeId,
     scroll_area: ScrollAreaHandle,
     repost_row: NodeId,
     repost_text: NodeId,
@@ -215,12 +218,13 @@ pub struct XFeedInspectorBodyDom {
     author_name_node: NodeId,
     verified_icon: NodeId,
     author_handle_node: NodeId,
-    close_btn: ButtonHandle,
-    priority_badge: BadgeHandle,
-    muted_badge: BadgeHandle,
+    time_col: NodeId,
+    time_hms_text: NodeId,
+    time_date_text: NodeId,
+    meta_row: NodeId,
+    starred_badge: BadgeHandle,
     thread_badge: BadgeHandle,
     edited_badge: BadgeHandle,
-    time_text: NodeId,
     body_text: NodeId,
     translate_btn: ButtonHandle,
     tr_spinner_slot: NodeId,
@@ -236,9 +240,8 @@ pub struct XFeedInspectorBodyDom {
     copy_text_btn: ButtonHandle,
     copy_link_btn: ButtonHandle,
     open_on_x_btn: ButtonHandle,
-    priority_btn: ButtonHandle,
-    focus_author_btn: ButtonHandle,
-    mute_btn: ButtonHandle,
+    close_btn: ButtonHandle,
+    is_modal: bool,
     active_ctx: Rc<RefCell<ActiveInspectorContext>>,
     rendered_post_id: Option<u64>,
     last_body_sig: Option<InspectorBodySig>,
@@ -268,6 +271,83 @@ impl XFeedInspectorBodyDom {
                 .min_height(px(0.0))
                 .overflow_hidden(),
         );
+
+        let top_bar = mount_box_plain(
+            ui,
+            root,
+            ls().row()
+                .width_percent(1.0)
+                .height(ui.theme.chrome.pane_toolbar)
+                .align_center()
+                .justify_end()
+                .gap(sp.xs, px(0.0))
+                .padding(LogicalEdges::xy(sp.sm, px(0.0)))
+                .flex_shrink(0.0),
+        );
+
+        let ctx_cp = Rc::clone(&active_ctx);
+        let emit_cp = Rc::clone(emit);
+        let copy_txt_lbl = tr.text("widget.x_feed.copy_text");
+        let copy_text_btn = Button::icon(IconName::Copy, copy_txt_lbl.clone())
+            .style(ButtonStyle::TintOnly)
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Xs)
+            .tooltip(copy_txt_lbl)
+            .mount_with(ui, top_bar, move || {
+                let id = ctx_cp.borrow().post_id;
+                if id != 0 {
+                    emit_cp(InspectorAction::CopyText(id));
+                }
+            });
+
+        let ctx_lk = Rc::clone(&active_ctx);
+        let emit_lk = Rc::clone(emit);
+        let copy_lnk_lbl = tr.text("widget.x_feed.copy_link");
+        let copy_link_btn = Button::icon(IconName::Link, copy_lnk_lbl.clone())
+            .style(ButtonStyle::TintOnly)
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Xs)
+            .tooltip(copy_lnk_lbl)
+            .mount_with(ui, top_bar, move || {
+                let url = ctx_lk.borrow().post_url.clone();
+                if !url.is_empty() {
+                    emit_lk(InspectorAction::CopyLink(url));
+                }
+            });
+
+        let ctx_ox = Rc::clone(&active_ctx);
+        let emit_ox = Rc::clone(emit);
+        let open_x_lbl = tr.text("widget.x_feed.open_on_x");
+        let open_on_x_btn = Button::icon(IconName::ExternalLink, open_x_lbl.clone())
+            .style(ButtonStyle::TintOnly)
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Xs)
+            .tooltip(open_x_lbl)
+            .mount_with(ui, top_bar, move || {
+                let url = ctx_ox.borrow().post_url.clone();
+                if !url.is_empty() {
+                    emit_ox(InspectorAction::OpenOnX(url));
+                }
+            });
+
+        let emit_close = Rc::clone(emit);
+        let close_lbl = tr.text("widget.x_feed.close");
+        let close_btn = Button::icon(IconName::Close, close_lbl.clone())
+            .style(ButtonStyle::TintOnly)
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Xs)
+            .tooltip(close_lbl)
+            .mount_with(ui, top_bar, move || {
+                emit_close(InspectorAction::Close);
+            });
+        if is_modal {
+            let _ = ui
+                .window
+                .set_layout_style(close_btn.root(), ls().display_none());
+        }
+
+        let top_bar_sep = Separator::horizontal().mount(ui, root);
+
         let scroll_area = ScrollArea::new()
             .axes(ScrollAxes::Vertical)
             .layout(
@@ -375,39 +455,44 @@ impl XFeedInspectorBodyDom {
             ls().width_percent(1.0).min_width(px(0.0)),
         );
 
-        let emit_close = Rc::clone(emit);
-        let close_lbl = tr.text("widget.x_feed.close");
-        let close_btn = Button::icon(IconName::Close, close_lbl.clone())
-            .style(ButtonStyle::TintOnly)
-            .tone(ButtonTone::Default)
-            .size(ControlSize::Xs)
-            .tooltip(close_lbl)
-            .mount_with(ui, header_row, move || {
-                emit_close(InspectorAction::Close);
-            });
-        if is_modal {
-            let _ = ui
-                .window
-                .set_layout_style(close_btn.root(), ls().display_none());
-        }
-
-        let meta_row = mount_box_plain(
+        let time_col = mount_box_plain(
             ui,
-            content_col,
-            ls().row()
-                .wrap()
-                .align_center()
-                .gap(sp.xs, sp.xs)
-                .width_percent(1.0),
+            header_row,
+            ls().column().gap(px(0.0), sp.xxs).flex_shrink(0.0),
         );
-        let priority_badge = Badge::new(tr.text("widget.x_feed.priority_badge"))
+        let hms_row = mount_box_plain(ui, time_col, ls().row().width_percent(1.0).justify_end());
+        ui.window.set_pointer_transparent(hms_row, true);
+        let mut time_hms_tc = TextContent::plain(SmolStr::new_static(""));
+        time_hms_tc.style_override = Some(
+            ui.theme
+                .text_style(TextRole::NumericCompact, p.text_secondary)
+                .tabular()
+                .with_align(TextAlign::End)
+                .with_wrap(TextWrap::NoWrap)
+                .with_overflow(TextOverflow::Clip),
+        );
+        let time_hms_text = mount_text_content(ui, hms_row, time_hms_tc, ls().flex_shrink(0.0));
+        ui.window.set_pointer_transparent(time_hms_text, true);
+
+        let date_row = mount_box_plain(ui, time_col, ls().row().width_percent(1.0).justify_end());
+        ui.window.set_pointer_transparent(date_row, true);
+        let mut time_date_tc = TextContent::plain(SmolStr::new_static(""));
+        time_date_tc.style_override = Some(
+            ui.theme
+                .text_style(TextRole::NumericCompact, p.text_dim)
+                .tabular()
+                .with_align(TextAlign::End)
+                .with_wrap(TextWrap::NoWrap)
+                .with_overflow(TextOverflow::Clip),
+        );
+        let time_date_text = mount_text_content(ui, date_row, time_date_tc, ls().flex_shrink(0.0));
+        ui.window.set_pointer_transparent(time_date_text, true);
+
+        let meta_row = mount_box_plain(ui, content_col, ls().display_none());
+        let starred_badge = Badge::new(tr.text("widget.x_feed.starred_badge"))
             .tone(BadgeTone::Accent)
             .mount(ui, meta_row);
-        ui.set_layout_style(priority_badge.root(), ls().display_none());
-        let muted_badge = Badge::new(tr.text("widget.x_feed.muted_badge"))
-            .tone(BadgeTone::Warning)
-            .mount(ui, meta_row);
-        ui.set_layout_style(muted_badge.root(), ls().display_none());
+        ui.set_layout_style(starred_badge.root(), ls().display_none());
         let thread_badge = Badge::new(tr.text("widget.x_feed.thread_badge"))
             .tone(BadgeTone::Info)
             .mount(ui, meta_row);
@@ -417,20 +502,43 @@ impl XFeedInspectorBodyDom {
             .mount(ui, meta_row);
         ui.set_layout_style(edited_badge.root(), ls().display_none());
 
-        let mut time_tc = TextContent::plain(SmolStr::new_static(""));
-        time_tc.style_override = Some(
-            ui.theme
-                .text_style(TextRole::NumericCompact, p.text_secondary)
-                .tabular()
-                .with_wrap(TextWrap::NoWrap)
-                .with_overflow(TextOverflow::Ellipsis),
-        );
-        let time_text = mount_text_content(ui, meta_row, time_tc, ls().flex_shrink(0.0));
-
         let body_card = SectionCard::new()
             .padding(LogicalEdges::all(sp.sm))
             .gap(sp.xs)
             .mount(ui, content_col);
+
+        let tr_bar = mount_box_plain(
+            ui,
+            body_card,
+            ls().row()
+                .width_percent(1.0)
+                .align_center()
+                .justify_end()
+                .gap(sp.xs, px(0.0)),
+        );
+        let tr_error_text = ui.mount_text(
+            tr_bar,
+            tr.text("widget.x_feed.translate_failed"),
+            TextRole::Meta,
+            p.danger,
+            ls().display_none(),
+        );
+        let tr_spinner_slot = mount_box_plain(ui, tr_bar, ls().display_none());
+        let _ = Spinner::new(px(12.0)).mount(ui, tr_spinner_slot);
+        let ctx_tr = Rc::clone(&active_ctx);
+        let emit_tr = Rc::clone(emit);
+        let translate_btn = Button::new(tr.text("widget.x_feed.translate_action"))
+            .leading_icon(IconName::Translate)
+            .size(ControlSize::Xs)
+            .style(ButtonStyle::TintOnly)
+            .tone(ButtonTone::Default)
+            .mount_with(ui, tr_bar, move || {
+                let id = ctx_tr.borrow().post_id;
+                if id != 0 {
+                    emit_tr(InspectorAction::TranslateOrToggle(id));
+                }
+            });
+
         let mut body_tc = TextContent::plain(SmolStr::new_static(""));
         body_tc.style_override = Some(
             ui.theme
@@ -445,28 +553,6 @@ impl XFeedInspectorBodyDom {
             ls().width_percent(1.0).min_width(px(0.0)),
         );
 
-        let tr_bar = mount_box_plain(ui, body_card, row_c(sp.xs.0).width_percent(1.0));
-        let ctx_tr = Rc::clone(&active_ctx);
-        let emit_tr = Rc::clone(emit);
-        let translate_btn = Button::new(tr.text("widget.x_feed.translate_action"))
-            .leading_icon(IconName::Translate)
-            .size(ControlSize::Xs)
-            .tone(ButtonTone::Ghost)
-            .mount_with(ui, tr_bar, move || {
-                let id = ctx_tr.borrow().post_id;
-                if id != 0 {
-                    emit_tr(InspectorAction::TranslateOrToggle(id));
-                }
-            });
-        let tr_spinner_slot = mount_box_plain(ui, tr_bar, ls().display_none());
-        let _ = Spinner::new(px(12.0)).mount(ui, tr_spinner_slot);
-        let tr_error_text = ui.mount_text(
-            tr_bar,
-            tr.text("widget.x_feed.translate_failed"),
-            TextRole::Meta,
-            p.danger,
-            ls().display_none(),
-        );
         let model_banner = AlertBanner::new(
             tr.text("widget.x_feed.translate_model_missing_hint"),
             AlertTone::Warning,
@@ -636,96 +722,10 @@ impl XFeedInspectorBodyDom {
             });
         }
 
-        let actions_row = mount_box_plain(
-            ui,
-            content_col,
-            ls().row()
-                .wrap()
-                .align_center()
-                .gap(sp.xs, sp.xs)
-                .width_percent(1.0),
-        );
-
-        let ctx_cp = Rc::clone(&active_ctx);
-        let emit_cp = Rc::clone(emit);
-        let copy_text_btn = Button::new(tr.text("widget.x_feed.copy_text"))
-            .leading_icon(IconName::Copy)
-            .size(ControlSize::Xs)
-            .tone(ButtonTone::Default)
-            .mount_with(ui, actions_row, move || {
-                let id = ctx_cp.borrow().post_id;
-                if id != 0 {
-                    emit_cp(InspectorAction::CopyText(id));
-                }
-            });
-
-        let ctx_lk = Rc::clone(&active_ctx);
-        let emit_lk = Rc::clone(emit);
-        let copy_link_btn = Button::new(tr.text("widget.x_feed.copy_link"))
-            .leading_icon(IconName::Link)
-            .size(ControlSize::Xs)
-            .tone(ButtonTone::Default)
-            .mount_with(ui, actions_row, move || {
-                let url = ctx_lk.borrow().post_url.clone();
-                if !url.is_empty() {
-                    emit_lk(InspectorAction::CopyLink(url));
-                }
-            });
-
-        let ctx_ox = Rc::clone(&active_ctx);
-        let emit_ox = Rc::clone(emit);
-        let open_on_x_btn = Button::new(tr.text("widget.x_feed.open_on_x"))
-            .leading_icon(IconName::ExternalLink)
-            .size(ControlSize::Xs)
-            .tone(ButtonTone::Default)
-            .mount_with(ui, actions_row, move || {
-                let url = ctx_ox.borrow().post_url.clone();
-                if !url.is_empty() {
-                    emit_ox(InspectorAction::OpenOnX(url));
-                }
-            });
-
-        let ctx_pr = Rc::clone(&active_ctx);
-        let emit_pr = Rc::clone(emit);
-        let priority_btn = Button::new(tr.text("widget.x_feed.mark_priority"))
-            .leading_icon(IconName::Star)
-            .size(ControlSize::Xs)
-            .tone(ButtonTone::Default)
-            .mount_with(ui, actions_row, move || {
-                let uid = ctx_pr.borrow().author_uid;
-                if uid != 0 {
-                    emit_pr(InspectorAction::TogglePriorityAuthor(uid));
-                }
-            });
-
-        let ctx_fa = Rc::clone(&active_ctx);
-        let emit_fa = Rc::clone(emit);
-        let focus_author_btn = Button::new(tr.text("widget.x_feed.focus_author"))
-            .leading_icon(IconName::Filter)
-            .size(ControlSize::Xs)
-            .tone(ButtonTone::Default)
-            .mount_with(ui, actions_row, move || {
-                let uid = ctx_fa.borrow().author_uid;
-                if uid != 0 {
-                    emit_fa(InspectorAction::FocusAuthor(uid));
-                }
-            });
-
-        let ctx_mu = Rc::clone(&active_ctx);
-        let emit_mu = Rc::clone(emit);
-        let mute_btn = Button::new(tr.text("widget.x_feed.mute_account"))
-            .leading_icon(IconName::EyeOff)
-            .size(ControlSize::Xs)
-            .tone(ButtonTone::Default)
-            .mount_with(ui, actions_row, move || {
-                let uid = ctx_mu.borrow().author_uid;
-                if uid != 0 {
-                    emit_mu(InspectorAction::ToggleMuteAuthor(uid));
-                }
-            });
-
         Self {
             root,
+            top_bar,
+            top_bar_sep,
             scroll_area,
             repost_row,
             repost_text,
@@ -736,12 +736,13 @@ impl XFeedInspectorBodyDom {
             author_name_node,
             verified_icon,
             author_handle_node,
-            close_btn,
-            priority_badge,
-            muted_badge,
+            time_col,
+            time_hms_text,
+            time_date_text,
+            meta_row,
+            starred_badge,
             thread_badge,
             edited_badge,
-            time_text,
             body_text,
             translate_btn,
             tr_spinner_slot,
@@ -757,9 +758,8 @@ impl XFeedInspectorBodyDom {
             copy_text_btn,
             copy_link_btn,
             open_on_x_btn,
-            priority_btn,
-            focus_author_btn,
-            mute_btn,
+            close_btn,
+            is_modal,
             active_ctx,
             rendered_post_id: None,
             last_body_sig: None,
@@ -782,14 +782,11 @@ impl XFeedInspectorBodyDom {
             self.rendered_post_id = Some(post_id);
             *self.active_ctx.borrow_mut() = ActiveInspectorContext {
                 post_id,
-                author_uid: data.post.author_user_id,
                 post_url: data.post_url.clone(),
             };
             window.set_scroll_offset(self.scroll_area.viewport(), LogicalPoint::ZERO);
         } else {
-            let mut guard = self.active_ctx.borrow_mut();
-            guard.author_uid = data.post.author_user_id;
-            guard.post_url = data.post_url.clone();
+            self.active_ctx.borrow_mut().post_url = data.post_url.clone();
         }
 
         let avatar_cached = data
@@ -803,9 +800,10 @@ impl XFeedInspectorBodyDom {
         let body_unchanged = self.last_body_sig.as_ref().is_some_and(|sig| {
             sig.post_id == post_id
                 && sig.author_uid == data.post.author_user_id
-                && sig.time_label == data.time_label
-                && sig.is_priority == data.is_priority
-                && sig.is_muted == data.is_muted
+                && sig.time_hms == data.time_hms
+                && sig.time_date == data.time_date
+                && sig.time_full_tooltip == data.time_full_tooltip
+                && sig.is_starred == data.is_starred
                 && sig.is_repost == data.post.is_repost
                 && sig.has_quote == data.post.has_quote
                 && sig.search_needle_lower.as_str() == data.search_needle_lower
@@ -824,9 +822,10 @@ impl XFeedInspectorBodyDom {
             self.last_body_sig = Some(InspectorBodySig {
                 post_id,
                 author_uid: data.post.author_user_id,
-                time_label: data.time_label.clone(),
-                is_priority: data.is_priority,
-                is_muted: data.is_muted,
+                time_hms: data.time_hms.clone(),
+                time_date: data.time_date.clone(),
+                time_full_tooltip: data.time_full_tooltip.clone(),
+                is_starred: data.is_starred,
                 is_repost: data.post.is_repost,
                 has_quote: data.post.has_quote,
                 search_needle_lower: SmolStr::new(data.search_needle_lower),
@@ -904,6 +903,10 @@ impl XFeedInspectorBodyDom {
             },
         );
 
+        let _ = window.set_text(self.time_hms_text, data.time_hms.clone());
+        let _ = window.set_text(self.time_date_text, data.time_date.clone());
+        window.set_tooltip(self.time_col, Some(data.time_full_tooltip.clone()));
+
         let palette_idx = avatar_palette_index(
             data.post.author_user_id,
             data.author_profile
@@ -942,6 +945,21 @@ impl XFeedInspectorBodyDom {
             window.set_text_color(self.avatar_monogram_node, fg_group.foreground);
         }
 
+        let is_thread = data.post.raw.is_self_thread;
+        let is_edited = data.post.raw.is_edited();
+        let any_meta = data.is_starred || is_thread || is_edited;
+        if any_meta {
+            let _ = window.set_layout_style(
+                self.meta_row,
+                ls().row()
+                    .wrap()
+                    .align_center()
+                    .gap(sp.xs, sp.xs)
+                    .width_percent(1.0),
+            );
+        } else {
+            let _ = window.set_layout_style(self.meta_row, ls().display_none());
+        }
         let badge_vis = |show: bool| {
             if show {
                 row_c(sp.xs.0)
@@ -952,41 +970,27 @@ impl XFeedInspectorBodyDom {
                 ls().display_none()
             }
         };
-        self.priority_badge.set_content(
+        self.starred_badge.set_content(
             window,
-            tr.text("widget.x_feed.priority_badge"),
+            tr.text("widget.x_feed.starred_badge"),
             BadgeTone::Accent,
             theme,
         );
-        let _ = window.set_layout_style(self.priority_badge.root(), badge_vis(data.is_priority));
-        self.muted_badge.set_content(
-            window,
-            tr.text("widget.x_feed.muted_badge"),
-            BadgeTone::Warning,
-            theme,
-        );
-        let _ = window.set_layout_style(self.muted_badge.root(), badge_vis(data.is_muted));
+        let _ = window.set_layout_style(self.starred_badge.root(), badge_vis(data.is_starred));
         self.thread_badge.set_content(
             window,
             tr.text("widget.x_feed.thread_badge"),
             BadgeTone::Info,
             theme,
         );
-        let _ = window.set_layout_style(
-            self.thread_badge.root(),
-            badge_vis(data.post.raw.is_self_thread),
-        );
+        let _ = window.set_layout_style(self.thread_badge.root(), badge_vis(is_thread));
         self.edited_badge.set_content(
             window,
             tr.text("widget.x_feed.edited_label"),
             BadgeTone::Neutral,
             theme,
         );
-        let _ = window.set_layout_style(
-            self.edited_badge.root(),
-            badge_vis(data.post.raw.is_edited()),
-        );
-        let _ = window.set_text(self.time_text, data.time_label.clone());
+        let _ = window.set_layout_style(self.edited_badge.root(), badge_vis(is_edited));
 
         let tr_ready = match data.tr_state {
             TranslationEntryRef::Ready(t) if data.show_translated => Some(t),
@@ -1013,7 +1017,7 @@ impl XFeedInspectorBodyDom {
                 let lbl = if data.show_translated {
                     tr.text("widget.x_feed.show_original")
                 } else {
-                    tr.text("widget.x_feed.show_translated")
+                    tr.text("widget.x_feed.translate_action")
                 };
                 self.translate_btn.set_label(window, lbl);
                 let _ = window.set_layout_style(self.tr_spinner_slot, ls().display_none());
@@ -1096,52 +1100,21 @@ impl XFeedInspectorBodyDom {
             let _ = window.set_layout_style(self.quote_card, ls().display_none());
         }
 
-        self.copy_text_btn
-            .set_label(window, tr.text("widget.x_feed.copy_text"));
-        self.copy_link_btn
-            .set_label(window, tr.text("widget.x_feed.copy_link"));
-        self.open_on_x_btn
-            .set_label(window, tr.text("widget.x_feed.open_on_x"));
-        self.priority_btn.set_icon(
-            window,
-            if data.is_priority {
-                IconName::StarFill
-            } else {
-                IconName::Star
-            },
-            theme,
-        );
-        self.priority_btn
-            .set_active(window, data.is_priority, theme);
-        self.priority_btn.set_label(
-            window,
-            if data.is_priority {
-                tr.text("widget.x_feed.unmark_priority")
-            } else {
-                tr.text("widget.x_feed.mark_priority")
-            },
-        );
-        self.focus_author_btn
-            .set_label(window, tr.text("widget.x_feed.focus_author"));
-        self.mute_btn.set_icon(
-            window,
-            if data.is_muted {
-                IconName::Eye
-            } else {
-                IconName::EyeOff
-            },
-            theme,
-        );
-        self.mute_btn.set_active(window, data.is_muted, theme);
-        self.mute_btn.set_label(
-            window,
-            if data.is_muted {
-                tr.text("widget.x_feed.unmute_account")
-            } else {
-                tr.text("widget.x_feed.mute_account")
-            },
-        );
-        if !data.is_modal {
+        let copy_txt_lbl = tr.text("widget.x_feed.copy_text");
+        window.set_a11y_label(self.copy_text_btn.root(), copy_txt_lbl.clone());
+        window.set_tooltip(self.copy_text_btn.root(), Some(copy_txt_lbl));
+
+        let copy_lnk_lbl = tr.text("widget.x_feed.copy_link");
+        window.set_a11y_label(self.copy_link_btn.root(), copy_lnk_lbl.clone());
+        window.set_tooltip(self.copy_link_btn.root(), Some(copy_lnk_lbl));
+
+        let open_x_lbl = tr.text("widget.x_feed.open_on_x");
+        window.set_a11y_label(self.open_on_x_btn.root(), open_x_lbl.clone());
+        window.set_tooltip(self.open_on_x_btn.root(), Some(open_x_lbl));
+
+        if data.is_modal {
+            let _ = window.set_layout_style(self.close_btn.root(), ls().display_none());
+        } else {
             let close_lbl = tr.text("widget.x_feed.close");
             window.set_a11y_label(self.close_btn.root(), close_lbl.clone());
             window.set_tooltip(self.close_btn.root(), Some(close_lbl));
@@ -1385,19 +1358,30 @@ impl XFeedInspectorBodyDom {
     }
 
     pub fn sync_theme(&self, window: &mut Window, theme: &Theme) {
+        let _ = window.set_visual_style(
+            self.top_bar_sep,
+            VisualStyle::default().with_background(theme.palette.divider),
+        );
         self.scroll_area.sync_theme(window, theme);
         self.translate_btn.sync_theme(window, theme);
         self.copy_text_btn.sync_theme(window, theme);
         self.copy_link_btn.sync_theme(window, theme);
         self.open_on_x_btn.sync_theme(window, theme);
-        self.priority_btn.sync_theme(window, theme);
-        self.focus_author_btn.sync_theme(window, theme);
-        self.mute_btn.sync_theme(window, theme);
-        self.close_btn.sync_theme(window, theme);
+        if !self.is_modal {
+            self.close_btn.sync_theme(window, theme);
+        }
     }
 
     pub const fn root(&self) -> NodeId {
         self.root
+    }
+
+    pub const fn top_bar_node(&self) -> NodeId {
+        self.top_bar
+    }
+
+    pub const fn time_col_node(&self) -> NodeId {
+        self.time_col
     }
 
     pub const fn close_btn_node(&self) -> NodeId {
@@ -1418,18 +1402,6 @@ impl XFeedInspectorBodyDom {
 
     pub const fn open_on_x_btn_node(&self) -> NodeId {
         self.open_on_x_btn.root()
-    }
-
-    pub const fn priority_btn_node(&self) -> NodeId {
-        self.priority_btn.root()
-    }
-
-    pub const fn focus_author_btn_node(&self) -> NodeId {
-        self.focus_author_btn.root()
-    }
-
-    pub const fn mute_btn_node(&self) -> NodeId {
-        self.mute_btn.root()
     }
 
     pub fn media_slot_node(&self, index: usize) -> Option<NodeId> {

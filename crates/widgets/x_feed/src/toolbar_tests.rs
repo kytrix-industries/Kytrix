@@ -2,17 +2,21 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use data_core::download::LocalTranslationStatus;
 use i18n::{locale::Locale, translate::Translate};
-use market_model::venue::VenueId;
 use smol_str::SmolStr;
 use ui::{
     app::App,
+    headless::dump_dom_nodes,
     kit::{context::UiContext, icon::IconName},
-    math::{LogicalSize, ScaleFactor, px},
+    math::{LogicalEdges, LogicalSize, ScaleFactor, px},
+    style::LayoutStyle,
     theme::{Theme, ThemeConfig},
+    tree::FocusPolicy,
 };
 
 use crate::{
-    config::{AssetClassPreference, XFeedAlertConfig, XFeedConfig, XFeedFilterConfig},
+    config::{
+        AssetClassPreference, CryptoSpotVenue, XFeedAlertConfig, XFeedConfig, XFeedFilterConfig,
+    },
     text::TOOLBAR_NARROW_BREAKPOINT_PX,
     toolbar::{
         AI_POPOVER_WIDTH_PX, ALERTS_POPOVER_WIDTH_PX, FILTER_POPOVER_WIDTH_PX,
@@ -20,7 +24,7 @@ use crate::{
         active_filter_count, ai_status_hint_key, alerts_icon_for, asset_class_index,
         filter_inline_label, index_to_asset_class, is_toolbar_narrow, popover_width_for,
     },
-    ui_types::{ToolbarPopoverKind, ToolbarRenderState, VenueConnectionSummary, XFeedUiAction},
+    ui_types::{ToolbarPopoverKind, ToolbarRenderState, XFeedUiAction},
 };
 
 fn test_translate(locale: Locale) -> Translate {
@@ -37,48 +41,12 @@ fn test_state(is_narrow: bool) -> ToolbarRenderState {
         author_focus_handle: None,
         show_sparklines: true,
         sound_enabled: true,
-        priority_sound_only: false,
+        normal_sound: true,
+        starred_sound: true,
+        keyword_sound: true,
         toast_enabled: true,
         auto_translate: false,
         translation_status: LocalTranslationStatus::Ready,
-        crypto_venues: vec![
-            VenueConnectionSummary {
-                venue: VenueId::Binance,
-                display_name_key: VenueId::Binance.display_name_key(),
-                brand_icon: IconName::BrandBinance,
-                connected: true,
-                enabled: true,
-                can_move_up: false,
-                can_move_down: true,
-            },
-            VenueConnectionSummary {
-                venue: VenueId::Okx,
-                display_name_key: VenueId::Okx.display_name_key(),
-                brand_icon: IconName::BrandOkx,
-                connected: false,
-                enabled: true,
-                can_move_up: true,
-                can_move_down: true,
-            },
-            VenueConnectionSummary {
-                venue: VenueId::Hyperliquid,
-                display_name_key: VenueId::Hyperliquid.display_name_key(),
-                brand_icon: IconName::BrandHyperliquid,
-                connected: true,
-                enabled: true,
-                can_move_up: true,
-                can_move_down: false,
-            },
-        ],
-        us_equities_venue: VenueConnectionSummary {
-            venue: VenueId::Longbridge,
-            display_name_key: VenueId::Longbridge.display_name_key(),
-            brand_icon: IconName::BrandLongbridge,
-            connected: false,
-            enabled: true,
-            can_move_up: false,
-            can_move_down: false,
-        },
         asset_class_preference: AssetClassPreference::CryptoFirst,
         is_narrow,
     }
@@ -122,7 +90,7 @@ fn active_filter_count_and_inline_label_cover_all_flags() {
     cfg.show_reposts = false;
     cfg.show_quotes = false;
     cfg.media_only = true;
-    cfg.priority_only = true;
+    cfg.starred_only = true;
     cfg.show_thumbnails = false;
     cfg.add_mute_keyword("spam");
     assert_eq!(active_filter_count(&cfg, false), 6);
@@ -136,7 +104,9 @@ fn alerts_icon_and_ai_hint_and_asset_class_mapping() {
     assert_eq!(
         alerts_icon_for(&XFeedAlertConfig {
             sound_enabled: true,
-            priority_sound_only: false,
+            normal_sound: true,
+            starred_sound: true,
+            keyword_sound: true,
             toast_enabled: true,
         }),
         IconName::Bell
@@ -144,15 +114,49 @@ fn alerts_icon_and_ai_hint_and_asset_class_mapping() {
     assert_eq!(
         alerts_icon_for(&XFeedAlertConfig {
             sound_enabled: true,
-            priority_sound_only: true,
+            normal_sound: true,
+            starred_sound: false,
+            keyword_sound: false,
             toast_enabled: false,
         }),
         IconName::Bell
     );
     assert_eq!(
         alerts_icon_for(&XFeedAlertConfig {
-            sound_enabled: false,
-            priority_sound_only: false,
+            sound_enabled: true,
+            normal_sound: false,
+            starred_sound: true,
+            keyword_sound: false,
+            toast_enabled: false,
+        }),
+        IconName::Bell
+    );
+    assert_eq!(
+        alerts_icon_for(&XFeedAlertConfig {
+            sound_enabled: true,
+            normal_sound: false,
+            starred_sound: false,
+            keyword_sound: true,
+            toast_enabled: false,
+        }),
+        IconName::Bell
+    );
+    assert_eq!(
+        alerts_icon_for(&XFeedAlertConfig {
+            sound_enabled: true,
+            normal_sound: false,
+            starred_sound: false,
+            keyword_sound: false,
+            toast_enabled: false,
+        }),
+        IconName::BellSlash
+    );
+    assert_eq!(
+        alerts_icon_for(&XFeedAlertConfig {
+            sound_enabled: true,
+            normal_sound: false,
+            starred_sound: false,
+            keyword_sound: false,
             toast_enabled: true,
         }),
         IconName::Bell
@@ -160,7 +164,19 @@ fn alerts_icon_and_ai_hint_and_asset_class_mapping() {
     assert_eq!(
         alerts_icon_for(&XFeedAlertConfig {
             sound_enabled: false,
-            priority_sound_only: false,
+            normal_sound: true,
+            starred_sound: true,
+            keyword_sound: true,
+            toast_enabled: true,
+        }),
+        IconName::Bell
+    );
+    assert_eq!(
+        alerts_icon_for(&XFeedAlertConfig {
+            sound_enabled: false,
+            normal_sound: true,
+            starred_sound: true,
+            keyword_sound: true,
             toast_enabled: false,
         }),
         IconName::BellSlash
@@ -260,7 +276,10 @@ fn toolbar_dom_switches_accounts_label_without_node_rebuild_and_opens_separate_p
 
     state.is_narrow = false;
     state.active_filter_count = 2;
-    cfg.alerts.sound_enabled = false;
+    cfg.alerts.sound_enabled = true;
+    cfg.alerts.normal_sound = false;
+    cfg.alerts.starred_sound = false;
+    cfg.alerts.keyword_sound = false;
     cfg.alerts.toast_enabled = false;
     let wide_ctx = ToolbarSyncCtx {
         theme: &theme,
@@ -278,16 +297,85 @@ fn toolbar_dom_switches_accounts_label_without_node_rebuild_and_opens_separate_p
     );
     assert_eq!(dom.alerts_button_icon(), Some(IconName::BellSlash));
 
-    dom.open_popover(win, ToolbarPopoverKind::Filter, &wide_ctx);
+    cfg.alerts.keyword_sound = true;
+    let kw_ctx = ToolbarSyncCtx {
+        theme: &theme,
+        tr: &tr,
+        config: &cfg,
+        state: &state,
+        locale: Locale::En,
+        theme_rev: 1,
+    };
+    dom.sync(win, &kw_ctx);
+    assert_eq!(dom.alerts_button_icon(), Some(IconName::Bell));
+
+    cfg.filter.add_highlight_keyword("fed");
+    let filter_ctx = ToolbarSyncCtx {
+        theme: &theme,
+        tr: &tr,
+        config: &cfg,
+        state: &state,
+        locale: Locale::En,
+        theme_rev: 1,
+    };
+    dom.open_popover(win, ToolbarPopoverKind::Filter, &filter_ctx);
     assert_eq!(dom.active_popover_kind(), Some(ToolbarPopoverKind::Filter));
-    assert!(dom.active_popover_panel().is_some());
+    let filter_panel = dom.active_popover_panel().expect("filter panel");
+    let filter_nodes = dump_dom_nodes(win);
+    let starred_switch_present = filter_nodes.iter().any(|n| {
+        win.is_same_or_ancestor(filter_panel, n.id)
+            && n.a11y_role == Some(accesskit::Role::Switch)
+            && n.a11y_label.as_deref() == Some("Starred only")
+    });
+    assert!(starred_switch_present);
+    let kw_chip_text = filter_nodes
+        .iter()
+        .find(|n| win.is_same_or_ancestor(filter_panel, n.id) && n.text.as_deref() == Some("fed"))
+        .expect("highlight keyword chip text");
+    let kw_chip_parent = kw_chip_text.parent.expect("keyword chip box");
+    let expected_pad = LayoutStyle::default()
+        .padding(LogicalEdges::new(
+            theme.spacing.sm,
+            px(0.0),
+            px(2.0),
+            px(0.0),
+        ))
+        .taffy
+        .padding;
+    assert_eq!(
+        win.layout_style(kw_chip_parent)
+            .expect("chip layout")
+            .taffy
+            .padding,
+        expected_pad
+    );
 
-    dom.open_popover(win, ToolbarPopoverKind::Market, &wide_ctx);
+    dom.open_popover(win, ToolbarPopoverKind::Market, &filter_ctx);
     assert_eq!(dom.active_popover_kind(), Some(ToolbarPopoverKind::Market));
-    assert!(dom.active_popover_panel().is_some());
+    let market_panel = dom.active_popover_panel().expect("market panel");
+    let market_nodes = dump_dom_nodes(win);
+    let market_switches: Vec<String> = market_nodes
+        .iter()
+        .filter(|n| {
+            win.is_same_or_ancestor(market_panel, n.id)
+                && n.a11y_role == Some(accesskit::Role::Switch)
+        })
+        .filter_map(|n| n.a11y_label.clone())
+        .collect();
+    assert_eq!(market_switches, vec!["Show 24h sparklines".to_string()]);
+    let has_longbridge_text = market_nodes.iter().any(|n| {
+        win.is_same_or_ancestor(market_panel, n.id) && n.text.as_deref() == Some("Longbridge")
+    });
+    assert!(has_longbridge_text);
+    let has_status_dot_label = market_nodes.iter().any(|n| {
+        win.is_same_or_ancestor(market_panel, n.id)
+            && n.a11y_label
+                .as_deref()
+                .is_some_and(|l| l.contains("Connected") || l.contains("Disconnected"))
+    });
+    assert!(!has_status_dot_label);
 
-    cfg.market
-        .move_crypto_venue_down(crate::config::CryptoSpotVenue::Binance);
+    cfg.market.move_crypto_venue_down(CryptoSpotVenue::Binance);
     let reordered_ctx = ToolbarSyncCtx {
         theme: &theme,
         tr: &tr,
@@ -300,10 +388,97 @@ fn toolbar_dom_switches_accounts_label_without_node_rebuild_and_opens_separate_p
     dom.sync_popover(win, &reordered_ctx);
     assert_eq!(win.live_node_count(), market_nodes_before);
 
-    dom.open_popover(win, ToolbarPopoverKind::Alerts, &reordered_ctx);
+    cfg.alerts.sound_enabled = true;
+    cfg.alerts.normal_sound = true;
+    cfg.alerts.starred_sound = false;
+    cfg.alerts.keyword_sound = true;
+    cfg.alerts.toast_enabled = true;
+    let alerts_ctx = ToolbarSyncCtx {
+        theme: &theme,
+        tr: &tr,
+        config: &cfg,
+        state: &state,
+        locale: Locale::En,
+        theme_rev: 1,
+    };
+    dom.open_popover(win, ToolbarPopoverKind::Alerts, &alerts_ctx);
     assert_eq!(dom.active_popover_kind(), Some(ToolbarPopoverKind::Alerts));
+    let alerts_panel = dom.active_popover_panel().expect("alerts panel");
+    let alerts_nodes = dump_dom_nodes(win);
+    let alert_switches: Vec<String> = alerts_nodes
+        .iter()
+        .filter(|n| {
+            win.is_same_or_ancestor(alerts_panel, n.id)
+                && n.a11y_role == Some(accesskit::Role::Switch)
+        })
+        .filter_map(|n| n.a11y_label.clone())
+        .collect();
+    assert_eq!(
+        alert_switches,
+        vec![
+            "Sound alerts".to_string(),
+            "Regular posts".to_string(),
+            "Starred accounts".to_string(),
+            "Keyword matches".to_string(),
+            "Popup alerts".to_string(),
+        ]
+    );
 
-    dom.open_popover(win, ToolbarPopoverKind::Ai, &reordered_ctx);
+    cfg.alerts.sound_enabled = false;
+    let alerts_disabled_ctx = ToolbarSyncCtx {
+        theme: &theme,
+        tr: &tr,
+        config: &cfg,
+        state: &state,
+        locale: Locale::En,
+        theme_rev: 1,
+    };
+    let alerts_nodes_before = win.live_node_count();
+    dom.sync_popover(win, &alerts_disabled_ctx);
+    assert_eq!(win.live_node_count(), alerts_nodes_before);
+    for label in ["Regular posts", "Starred accounts", "Keyword matches"] {
+        let sw_node = dump_dom_nodes(win)
+            .into_iter()
+            .find(|n| {
+                win.is_same_or_ancestor(alerts_panel, n.id)
+                    && n.a11y_role == Some(accesskit::Role::Switch)
+                    && n.a11y_label.as_deref() == Some(label)
+            })
+            .expect("sound sub-switch");
+        assert_eq!(win.focus_policy(sw_node.id), FocusPolicy::None);
+        assert!(
+            win.visual_style(sw_node.id)
+                .is_some_and(|v| v.opacity < 0.5)
+        );
+    }
+
+    cfg.alerts.sound_enabled = true;
+    let alerts_enabled_ctx = ToolbarSyncCtx {
+        theme: &theme,
+        tr: &tr,
+        config: &cfg,
+        state: &state,
+        locale: Locale::En,
+        theme_rev: 1,
+    };
+    dom.sync_popover(win, &alerts_enabled_ctx);
+    for label in ["Regular posts", "Starred accounts", "Keyword matches"] {
+        let sw_node = dump_dom_nodes(win)
+            .into_iter()
+            .find(|n| {
+                win.is_same_or_ancestor(alerts_panel, n.id)
+                    && n.a11y_role == Some(accesskit::Role::Switch)
+                    && n.a11y_label.as_deref() == Some(label)
+            })
+            .expect("sound sub-switch");
+        assert_eq!(win.focus_policy(sw_node.id), FocusPolicy::TabStop);
+        assert!(
+            win.visual_style(sw_node.id)
+                .is_some_and(|v| v.opacity > 0.9)
+        );
+    }
+
+    dom.open_popover(win, ToolbarPopoverKind::Ai, &alerts_enabled_ctx);
     assert_eq!(dom.active_popover_kind(), Some(ToolbarPopoverKind::Ai));
 
     let tr_zh = test_translate(Locale::ZhCn);

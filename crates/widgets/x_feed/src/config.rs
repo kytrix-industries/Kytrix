@@ -149,8 +149,6 @@ pub struct XFeedMarketConfig {
     pub show_sparklines: bool,
     #[serde(default = "default_crypto_spot_priority")]
     pub crypto_spot_priority: [CryptoSpotVenue; 3],
-    #[serde(default = "default_true")]
-    pub us_equities_enabled: bool,
     #[serde(default)]
     pub asset_class_preference: AssetClassPreference,
 }
@@ -160,7 +158,6 @@ impl Default for XFeedMarketConfig {
         Self {
             show_sparklines: true,
             crypto_spot_priority: default_crypto_spot_priority(),
-            us_equities_enabled: true,
             asset_class_preference: AssetClassPreference::CryptoFirst,
         }
     }
@@ -214,7 +211,7 @@ pub struct XFeedFilterConfig {
     #[serde(default)]
     pub media_only: bool,
     #[serde(default)]
-    pub priority_only: bool,
+    pub starred_only: bool,
     #[serde(default = "default_true")]
     pub show_thumbnails: bool,
     #[serde(default)]
@@ -229,7 +226,7 @@ impl Default for XFeedFilterConfig {
             show_reposts: true,
             show_quotes: true,
             media_only: false,
-            priority_only: false,
+            starred_only: false,
             show_thumbnails: true,
             highlight_keywords: Vec::new(),
             mute_keywords: Vec::new(),
@@ -247,7 +244,7 @@ impl XFeedFilterConfig {
         usize::from(!self.show_reposts)
             + usize::from(!self.show_quotes)
             + usize::from(self.media_only)
-            + usize::from(self.priority_only)
+            + usize::from(self.starred_only)
             + usize::from(!self.show_thumbnails)
             + self.mute_keywords.len()
     }
@@ -256,7 +253,7 @@ impl XFeedFilterConfig {
         self.show_reposts
             && self.show_quotes
             && !self.media_only
-            && !self.priority_only
+            && !self.starred_only
             && self.show_thumbnails
             && self.mute_keywords.is_empty()
     }
@@ -265,7 +262,7 @@ impl XFeedFilterConfig {
         self.show_reposts = true;
         self.show_quotes = true;
         self.media_only = false;
-        self.priority_only = false;
+        self.starred_only = false;
         self.show_thumbnails = true;
         self.mute_keywords.clear();
     }
@@ -310,8 +307,12 @@ impl XFeedFilterConfig {
 pub struct XFeedAlertConfig {
     #[serde(default = "default_true")]
     pub sound_enabled: bool,
-    #[serde(default)]
-    pub priority_sound_only: bool,
+    #[serde(default = "default_true")]
+    pub normal_sound: bool,
+    #[serde(default = "default_true")]
+    pub starred_sound: bool,
+    #[serde(default = "default_true")]
+    pub keyword_sound: bool,
     #[serde(default = "default_true")]
     pub toast_enabled: bool,
 }
@@ -320,9 +321,17 @@ impl Default for XFeedAlertConfig {
     fn default() -> Self {
         Self {
             sound_enabled: true,
-            priority_sound_only: false,
+            normal_sound: true,
+            starred_sound: true,
+            keyword_sound: true,
             toast_enabled: true,
         }
+    }
+}
+
+impl XFeedAlertConfig {
+    pub const fn has_any_sound_enabled(&self) -> bool {
+        self.sound_enabled && (self.normal_sound || self.starred_sound || self.keyword_sound)
     }
 }
 
@@ -337,7 +346,7 @@ pub struct XFeedConfig {
     #[serde(default)]
     pub auto_translate: bool,
     #[serde(default)]
-    pub priority_user_ids: Vec<u64>,
+    pub starred_user_ids: Vec<u64>,
     #[serde(default)]
     pub muted_user_ids: Vec<u64>,
 }
@@ -346,30 +355,26 @@ impl XFeedConfig {
     pub fn normalize(&mut self) {
         self.filter.normalize();
         self.market.normalize();
-        normalize_user_ids(&mut self.priority_user_ids);
+        normalize_user_ids(&mut self.starred_user_ids);
         normalize_user_ids(&mut self.muted_user_ids);
     }
 
-    pub fn is_priority_user(&self, x_user_id: u64) -> bool {
-        self.priority_user_ids.contains(&x_user_id)
+    pub fn is_starred_user(&self, x_user_id: u64) -> bool {
+        self.starred_user_ids.contains(&x_user_id)
     }
 
-    pub fn toggle_priority_user(&mut self, x_user_id: u64) -> bool {
+    pub fn toggle_starred_user(&mut self, x_user_id: u64) -> bool {
         if x_user_id == 0 {
             return false;
         }
-        if let Some(pos) = self
-            .priority_user_ids
-            .iter()
-            .position(|&id| id == x_user_id)
-        {
-            self.priority_user_ids.remove(pos);
+        if let Some(pos) = self.starred_user_ids.iter().position(|&id| id == x_user_id) {
+            self.starred_user_ids.remove(pos);
             false
         } else {
-            if self.priority_user_ids.len() >= MAX_USER_PREFS {
-                self.priority_user_ids.remove(0);
+            if self.starred_user_ids.len() >= MAX_USER_PREFS {
+                self.starred_user_ids.remove(0);
             }
-            self.priority_user_ids.push(x_user_id);
+            self.starred_user_ids.push(x_user_id);
             true
         }
     }
@@ -395,7 +400,7 @@ impl XFeedConfig {
     }
 
     pub fn remove_user_prefs(&mut self, x_user_id: u64) {
-        self.priority_user_ids.retain(|&id| id != x_user_id);
+        self.starred_user_ids.retain(|&id| id != x_user_id);
         self.muted_user_ids.retain(|&id| id != x_user_id);
     }
 }

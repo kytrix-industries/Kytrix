@@ -212,6 +212,176 @@ impl LocalTranslationService for MockLocalTranslationService {
     }
 }
 
+pub struct ColdStartKytrixSource {
+    inner: Arc<InMemoryKytrixHub>,
+    gate_tx: watch::Sender<bool>,
+    selections_calls: AtomicUsize,
+    subscribe_x_calls: AtomicUsize,
+}
+
+impl ColdStartKytrixSource {
+    pub fn new(inner: Arc<InMemoryKytrixHub>) -> Self {
+        let (gate_tx, _) = watch::channel(false);
+        Self {
+            inner,
+            gate_tx,
+            selections_calls: AtomicUsize::new(0),
+            subscribe_x_calls: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn release_gate(&self) {
+        let _ = self.gate_tx.send(true);
+    }
+
+    pub fn selections_calls(&self) -> usize {
+        self.selections_calls.load(Ordering::Acquire)
+    }
+
+    pub fn subscribe_x_calls(&self) -> usize {
+        self.subscribe_x_calls.load(Ordering::Acquire)
+    }
+}
+
+impl KytrixDataSource for ColdStartKytrixSource {
+    fn account_portal_url(&self) -> &str {
+        self.inner.account_portal_url()
+    }
+
+    fn subscribe_entitlements(&self) -> watch::Receiver<Option<SessionEntitlements>> {
+        self.inner.subscribe_entitlements()
+    }
+
+    fn subscribe_crypto_etf(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<CryptoEtfSnapshot>, KytrixError>> {
+        self.inner.subscribe_crypto_etf()
+    }
+
+    fn subscribe_market_indices_catalog(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndicesCatalog>, KytrixError>> {
+        self.inner.subscribe_market_indices_catalog()
+    }
+
+    fn subscribe_economic_calendar(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<EconomicCalendarSnapshot>, KytrixError>> {
+        self.inner.subscribe_economic_calendar()
+    }
+
+    fn fetch_economic_calendar_range(
+        &self,
+        from: CalendarDate,
+        to: CalendarDate,
+    ) -> BoxFuture<'_, Result<EconomicCalendarRange, KytrixError>> {
+        self.inner.fetch_economic_calendar_range(from, to)
+    }
+
+    fn fetch_economic_calendar_detail(
+        &self,
+        event_id: SmolStr,
+        series_id: Option<SmolStr>,
+        history_limit: Option<u16>,
+    ) -> BoxFuture<'_, Result<EconomicCalendarDetail, KytrixError>> {
+        self.inner
+            .fetch_economic_calendar_detail(event_id, series_id, history_limit)
+    }
+
+    fn subscribe_fear_and_greed(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<FearAndGreedSnapshot>, KytrixError>> {
+        self.inner.subscribe_fear_and_greed()
+    }
+
+    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsEvent>, KytrixError>> {
+        self.inner.subscribe_news()
+    }
+
+    fn subscribe_market_indices(
+        &self,
+        codes: Vec<SmolStr>,
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndexEvent>, KytrixError>> {
+        self.inner.subscribe_market_indices(codes)
+    }
+
+    fn wallet_selections(
+        &self,
+        chain: WalletChain,
+    ) -> BoxFuture<'_, Result<Vec<WalletSelection>, KytrixError>> {
+        self.inner.wallet_selections(chain)
+    }
+
+    fn add_wallet_selection(
+        &self,
+        chain: WalletChain,
+        address: SmolStr,
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
+        self.inner.add_wallet_selection(chain, address)
+    }
+
+    fn remove_wallet_selection(
+        &self,
+        chain: WalletChain,
+        address: SmolStr,
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
+        self.inner.remove_wallet_selection(chain, address)
+    }
+
+    fn subscribe_wallet_transfers(
+        &self,
+        chain: WalletChain,
+    ) -> BoxFuture<'_, Result<DataStream<WalletTransfer>, KytrixError>> {
+        self.inner.subscribe_wallet_transfers(chain)
+    }
+
+    fn resolve_x_handle(
+        &self,
+        handle_or_url: SmolStr,
+    ) -> BoxFuture<'_, Result<XUserProfile, KytrixError>> {
+        self.inner.resolve_x_handle(handle_or_url)
+    }
+
+    fn x_selections(&self) -> BoxFuture<'_, Result<Vec<XSelection>, KytrixError>> {
+        self.selections_calls.fetch_add(1, Ordering::AcqRel);
+        let inner = Arc::clone(&self.inner);
+        let mut rx = self.gate_tx.subscribe();
+        Box::pin(async move {
+            let _ = rx.wait_for(|&open| open).await;
+            inner.x_selections().await
+        })
+    }
+
+    fn add_x_selection(&self, x_user_id: u64) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
+        self.inner.add_x_selection(x_user_id)
+    }
+
+    fn remove_x_selection(
+        &self,
+        x_user_id: u64,
+    ) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
+        self.inner.remove_x_selection(x_user_id)
+    }
+
+    fn fetch_x_posts(
+        &self,
+        x_user_id: Option<u64>,
+        limit: Option<u16>,
+    ) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
+        self.inner.fetch_x_posts(x_user_id, limit)
+    }
+
+    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XFeedEvent>, KytrixError>> {
+        self.subscribe_x_calls.fetch_add(1, Ordering::AcqRel);
+        let inner = Arc::clone(&self.inner);
+        let mut rx = self.gate_tx.subscribe();
+        Box::pin(async move {
+            let _ = rx.wait_for(|&open| open).await;
+            inner.subscribe_x().await
+        })
+    }
+}
+
 pub struct ScriptedMutationSource {
     inner: Arc<InMemoryKytrixHub>,
     remove_outcomes: Mutex<VecDeque<MutationOutcome<Vec<XSelection>>>>,
@@ -1204,13 +1374,19 @@ pub fn wait_for_sparklines(h: &mut WidgetHarness) {
 
 pub fn push_live_post(hub: &InMemoryKytrixHub, post: XPost, profiles: Vec<XUserProfile>) {
     let st = hub.state.read();
+    let mut delivered = 0usize;
     for prod in &st.x_producers {
+        if prod.is_closed() {
+            continue;
+        }
         let outcome = prod.try_push(XFeedEvent::Post {
             post: post.clone(),
             profiles: profiles.clone(),
         });
         assert_eq!(outcome, PushOutcome::Delivered, "live push channel full");
+        delivered += 1;
     }
+    assert!(delivered > 0, "no active x_producers to receive live post");
 }
 
 pub fn seed_posts_chunked(
@@ -1290,15 +1466,8 @@ pub fn node_visual_center(h: &WidgetHarness, node: NodeId) -> (f32, f32) {
 pub fn slot_visual_rect(h: &WidgetHarness, slot_idx: usize) -> (f32, f32, f32, f32) {
     let view = widget_ref(h).view().expect("view");
     let root = view.row_slot_root(slot_idx).expect("slot root");
-    let layer_ty = h.window().node_motion(view.rows_layer()).translate.y;
-    let slot_ty = h.window().node_motion(root).translate.y;
-    let r = h.rect_of(root);
-    (
-        r.origin.x.value(),
-        r.origin.y.value() + layer_ty + slot_ty,
-        r.size.width.value(),
-        r.size.height.value(),
-    )
+    let r = painted_unclipped_rect(h.window(), root);
+    (r[0], r[1], r[2] - r[0], r[3] - r[1])
 }
 
 pub fn slot_body_click_point(h: &WidgetHarness, slot_idx: usize) -> (f32, f32) {
@@ -1515,7 +1684,7 @@ pub fn maybe_export_shot(h: &mut WidgetHarness, filename: &str) {
     h.save_png(dir_path.join(filename));
 }
 
-fn painted_unclipped_rect(window: &Window, node: NodeId) -> [f32; 4] {
+pub fn painted_unclipped_rect(window: &Window, node: NodeId) -> [f32; 4] {
     let geom = window.node_geometry(node).expect("node geometry");
     let wr = geom.world_rect;
     let mut tx = 0.0f32;
@@ -1546,7 +1715,7 @@ fn painted_unclipped_rect(window: &Window, node: NodeId) -> [f32; 4] {
     ]
 }
 
-fn painted_clipped_rect(window: &Window, node: NodeId) -> Option<[f32; 4]> {
+pub fn painted_clipped_rect(window: &Window, node: NodeId) -> Option<[f32; 4]> {
     let mut r = painted_unclipped_rect(window, node);
     let mut cur = window.parent(node);
     while let Some(anc) = cur {
@@ -1607,6 +1776,79 @@ fn layer_partition(
         }
     }
     (portal_idx, max_z)
+}
+
+pub fn assert_no_feed_content_under_sticky_header(h: &WidgetHarness) {
+    let window = h.window();
+    let view = widget_ref(h).view().expect("view");
+    let clip_host = view.rows_clip_host();
+    let sparkline_canvas = view.sparkline_canvas();
+    let rows_layer = view.rows_layer();
+    let sticky_root = view.sticky_header_node();
+
+    assert!(
+        is_descendant(window, sparkline_canvas, clip_host),
+        "sparkline_canvas must be inside rows_clip_host subtree"
+    );
+    assert!(
+        is_descendant(window, rows_layer, clip_host),
+        "rows_layer must be inside rows_clip_host subtree"
+    );
+    assert!(
+        matches!(
+            window.layout_style(clip_host).map(|ls| ls.clip),
+            Some(Clip::Bounds)
+        ),
+        "rows_clip_host must have Clip::Bounds"
+    );
+
+    let vp_rect = painted_unclipped_rect(window, view.rows_viewport());
+    let sticky_rect = painted_unclipped_rect(window, sticky_root);
+    let sticky_screen_bottom = sticky_rect[3];
+    let sticky_bottom = sticky_screen_bottom - vp_rect[1];
+    if sticky_bottom <= 0.5 {
+        return;
+    }
+
+    let clip_rect = painted_unclipped_rect(window, clip_host);
+    assert!(
+        clip_rect[1] >= sticky_screen_bottom - 0.5,
+        "rows_clip_host top {:.2} bleeds above sticky bottom {:.2}",
+        clip_rect[1],
+        sticky_screen_bottom
+    );
+
+    for dn in dump_dom_nodes(window) {
+        if !dn.visible
+            || !is_descendant(window, dn.id, rows_layer)
+            || !is_motion_visible(window, dn.id)
+        {
+            continue;
+        }
+        let non_empty = match dn.kind {
+            "Text" => window
+                .text_content(dn.id)
+                .is_some_and(|tc| !tc.text.trim().is_empty()),
+            "Image" => window.image_content(dn.id).is_some(),
+            _ => false,
+        };
+        if !non_empty {
+            continue;
+        }
+        let Some(clipped) = painted_clipped_rect(window, dn.id) else {
+            continue;
+        };
+        assert!(
+            clipped[1] >= sticky_screen_bottom - 0.5,
+            "feed {} node {:?} ({:?}) bleeds under sticky header: clipped_top={:.2} < sticky_screen_bottom={:.2} (clipped={:?})",
+            dn.kind,
+            dn.id,
+            dn.text,
+            clipped[1],
+            sticky_screen_bottom,
+            clipped
+        );
+    }
 }
 
 pub fn assert_no_painted_text_overflow_or_overlap(h: &WidgetHarness) {

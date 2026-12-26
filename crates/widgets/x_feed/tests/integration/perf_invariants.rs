@@ -11,22 +11,25 @@ use ui::{
 use widget::headless::harness::WidgetHarness;
 use widget_x_feed::{
     clock::{ManualXFeedClock, XFeedClock},
+    config::XFeedConfig,
     engine::MAX_SESSION_POSTS,
     ui_types::{InspectorPresentation, ToolbarPopoverKind},
     view::{MAX_SLOT_POOL, reset_x_feed_render_counters, x_feed_render_counters},
 };
 
 use crate::fixtures::{
-    HarnessOptions, XPostBuilder, assert_no_painted_text_overflow_or_overlap, click_node_visual,
-    click_slot_body, close_toolbar_popover, default_now_ms, find_slot_for_post_id,
-    first_visible_post_slot, make_1k_posts, make_test_audio_hub, make_x_feed_harness,
-    open_toolbar_popover, push_live_post, right_click_slot, seed_posts_chunked, setup_kytrix_hub,
-    setup_market_hub, slot_body_click_point, slot_visual_rect, wait_for_posts, wait_for_sparklines,
+    HarnessOptions, XPostBuilder, assert_no_feed_content_under_sticky_header,
+    assert_no_painted_text_overflow_or_overlap, click_node_visual, click_slot_body,
+    close_toolbar_popover, default_now_ms, find_slot_for_post_id, first_visible_post_slot,
+    make_1k_posts, make_test_audio_hub, make_x_feed_harness, open_toolbar_popover, push_live_post,
+    right_click_slot, seed_posts_chunked, setup_kytrix_hub, setup_market_hub,
+    slot_body_click_point, slot_visual_rect, wait_for_posts, wait_for_sparklines,
     wait_for_x_subscription, wheel_feed_down, widget_ref,
 };
 
-fn build_1k_harness(
+fn build_1k_harness_with_config(
     size: (f32, f32),
+    config: XFeedConfig,
 ) -> (
     WidgetHarness,
     Arc<InMemoryKytrixHub>,
@@ -58,6 +61,7 @@ fn build_1k_harness(
         Arc::clone(&clock),
         audio,
         HarnessOptions {
+            config,
             size,
             ..HarnessOptions::default()
         },
@@ -69,6 +73,17 @@ fn build_1k_harness(
     wait_for_sparklines(&mut h);
     h.pump_until_idle(80);
     (h, hub, clock, profiles)
+}
+
+fn build_1k_harness(
+    size: (f32, f32),
+) -> (
+    WidgetHarness,
+    Arc<InMemoryKytrixHub>,
+    Arc<ManualXFeedClock>,
+    Vec<XUserProfile>,
+) {
+    build_1k_harness_with_config(size, XFeedConfig::default())
 }
 
 #[test]
@@ -142,6 +157,7 @@ fn sub_row_scroll_100pct_motion_only_with_sparklines() {
     assert_eq!(counters.slot_content_updates, 0);
     assert_eq!(counters.sparkline_rebuilds, 0);
     assert!(counters.motion_only_frames >= 1);
+    assert_no_feed_content_under_sticky_header(&h);
 }
 
 #[test]
@@ -163,6 +179,7 @@ fn full_1k_sweep_zero_node_churn_and_zero_overlap() {
             pool_len
         );
         assert_no_painted_text_overflow_or_overlap(&h);
+        assert_no_feed_content_under_sticky_header(&h);
     }
     assert_eq!(max_delta, 0);
     assert_eq!(x_feed_render_counters().slot_pool_rebuilds, 0);
@@ -219,6 +236,100 @@ fn sticky_day_header_push_zero_layout_zero_paint() {
         .sticky_day_header(widget_ref(&h).scroll_y())
         .expect("sticky state");
     assert!(sticky_state.push_y < 0.0);
+    assert_no_feed_content_under_sticky_header(&h);
+}
+
+#[test]
+fn highlight_keywords_scroll_zero_node_churn_and_budget() {
+    let mut cfg = XFeedConfig::default();
+    for kw in [
+        "breaking",
+        "etf",
+        "liquidity",
+        "orderbooks",
+        "nvda",
+        "tao",
+        "volume",
+        "macro",
+    ] {
+        assert!(cfg.filter.add_highlight_keyword(kw));
+    }
+
+    let (mut h, _, _, _) = build_1k_harness_with_config((960.0, 700.0), cfg);
+    h.pump_until_idle(60);
+
+    let wide_dc = h.window().last_render_stats().draw_calls;
+    assert!(
+        wide_dc > 0 && wide_dc <= 36,
+        "highlight keywords wide draw_calls={wide_dc} limit=36"
+    );
+
+    let has_rendered_badges = {
+        let view = widget_ref(&h).view().expect("view");
+        (0..view.row_slot_count()).any(|idx| !view.row_slot_keyword_badge_nodes(idx).is_empty())
+    };
+    assert!(
+        has_rendered_badges,
+        "1k highlight feed must render left-gutter keyword badges"
+    );
+    assert_no_painted_text_overflow_or_overlap(&h);
+    assert_no_feed_content_under_sticky_header(&h);
+
+    let vp = widget_ref(&h).view().expect("view").rows_viewport();
+    let r = h.rect_of(vp);
+    let pos = LogicalPoint::new(
+        px(r.origin.x.value() + r.size.width.value() * 0.5),
+        px(r.origin.y.value() + r.size.height.value() * 0.5),
+    );
+    h.wheel_px(pos.x.value(), pos.y.value(), 0.0, 24.0, Modifiers::empty());
+    h.pump_until_idle(60);
+    reset_x_feed_render_counters();
+
+    let before_y = widget_ref(&h).scroll_y();
+    h.headless.inject_input(
+        h.win,
+        InputKind::Scroll {
+            position: pos,
+            delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(8.0))),
+            phase: ScrollPhase::Update,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let out = h.pump_frame(16.6);
+    let after_y = widget_ref(&h).scroll_y();
+    let counters = x_feed_render_counters();
+    assert!((after_y - before_y - 8.0).abs() < 0.5);
+    assert!(
+        !out.did_layout && !out.did_paint,
+        "highlight sub-row scroll triggered layout={} paint={}",
+        out.did_layout,
+        out.did_paint
+    );
+    assert_eq!(counters.slot_content_updates, 0);
+    assert_eq!(counters.sparkline_rebuilds, 0);
+    assert!(counters.motion_only_frames >= 1);
+    assert_no_feed_content_under_sticky_header(&h);
+
+    let base_nodes = h.dom_nodes().len();
+    let pool_len = widget_ref(&h).view().expect("view").row_slot_count();
+    assert!(pool_len > 0 && pool_len <= MAX_SLOT_POOL);
+    reset_x_feed_render_counters();
+
+    let mut max_delta = 0usize;
+    for step in 0..16 {
+        let dy = if step < 8 { 340.0 } else { -340.0 };
+        wheel_feed_down(&mut h, 1, dy);
+        h.pump_until_idle(60);
+        max_delta = max_delta.max(h.dom_nodes().len().abs_diff(base_nodes));
+        assert_eq!(
+            widget_ref(&h).view().expect("view").row_slot_count(),
+            pool_len
+        );
+        assert_no_painted_text_overflow_or_overlap(&h);
+        assert_no_feed_content_under_sticky_header(&h);
+    }
+    assert_eq!(max_delta, 0);
+    assert_eq!(x_feed_render_counters().slot_pool_rebuilds, 0);
 }
 
 #[test]

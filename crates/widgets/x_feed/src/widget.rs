@@ -40,7 +40,10 @@ use widget::{
 use crate::{
     accounts_modal::{AccountsModalSyncCtx, XFeedAccountsModalDom, validate_resolve_input},
     alerts::{XFeedAlertBatch, XFeedAlertEngine},
-    clock::{SystemXFeedClock, XFeedClock, format_full_timestamp},
+    clock::{
+        SystemXFeedClock, XFeedClock, format_full_timestamp, format_hms_local,
+        format_iso_date_local,
+    },
     config::{MAX_WARM_POSTS, XFeedConfig, XFeedWarm},
     engine::{DisplayRow, IndexedPost, XFeedEngine, quantize_width_px},
     entities::PostEntity,
@@ -50,7 +53,10 @@ use crate::{
     market::MarketFeedController,
     media::{MediaController, MediaTier, is_blocked_media_url},
     service::{XFeedError, XFeedService, XFeedStreamMessage, XSelectionMutationKind},
-    sound::{CUE_X_FEED_POST, CUE_X_FEED_PRIORITY, X_FEED_SOUND_CUES, XFeedSoundThrottle},
+    sound::{
+        CUE_X_FEED_KEYWORD, CUE_X_FEED_POST, CUE_X_FEED_STARRED, X_FEED_SOUND_CUES,
+        XFeedSoundThrottle,
+    },
     sparkline::SparklineCache,
     text::{INSPECTOR_DOCK_BREAKPOINT_PX, normalize_search_lower, post_display_parts, post_x_url},
     toolbar::{ToolbarSyncCtx, XFeedToolbarDom, active_filter_count, is_toolbar_narrow},
@@ -60,7 +66,10 @@ use crate::{
         EmptyViewKind, InspectorAction, InspectorPresentation, InspectorRenderData, LightboxAction,
         LightboxState, ToolbarRenderState, XFeedUiAction, post_lightbox_media,
     },
-    view::{ContextMenuArgs, FeedSyncArgs, ShapeReconcileArgs, XFeedViewDom, bump_counter},
+    view::{
+        ContextMenuArgs, FeedSyncArgs, MonitoredContextAccount, ShapeReconcileArgs, XFeedViewDom,
+        bump_counter,
+    },
 };
 
 fn format_kytrix_error_text(err: &KytrixError, tr: &Translate) -> SmolStr {
@@ -119,6 +128,7 @@ pub struct XFeedWidget {
     last_account_gen: u64,
     entitled: Option<bool>,
     selections_loaded: bool,
+    selections_in_flight: bool,
     backfill_loaded: bool,
     last_error: Option<XFeedError>,
     translation_status: LocalTranslationStatus,
@@ -246,12 +256,25 @@ impl XFeedWidget {
         }
     }
 
+    fn request_selections(&mut self, source: Arc<dyn KytrixDataSource>) {
+        self.selections_in_flight = true;
+        self.service.fetch_selections(source);
+    }
+
     fn start_backend_streams(&mut self, ctx: &WidgetContext<'_>) {
         if self.active_account_id.is_none() {
             return;
         }
         if let Some(source) = ctx.host.service::<dyn KytrixDataSource>() {
-            self.service.start_entitlements(source);
+            self.service.start_entitlements(Arc::clone(&source));
+            if self.entitled != Some(false) {
+                if !self.selections_loaded && !self.selections_in_flight {
+                    self.request_selections(Arc::clone(&source));
+                }
+                if !self.service.is_x_stream_running() {
+                    self.service.start_x_stream(source);
+                }
+            }
         }
         if let Some(tr_svc) = ctx.host.service::<dyn LocalTranslationService>() {
             self.translation_status = tr_svc.status();
@@ -305,6 +328,7 @@ impl XFeedWidget {
         self.scroll_y = 0.0;
         self.entitled = None;
         self.selections_loaded = false;
+        self.selections_in_flight = false;
         self.backfill_loaded = false;
         self.last_error = None;
         self.accounts_state = AccountsModalState::default();
@@ -374,7 +398,6 @@ impl XFeedWidget {
 
     fn build_toolbar_state(&self, panel_w: f32) -> ToolbarRenderState {
         let summary = self.engine.selections_summary();
-        let (crypto_venues, us_equities_venue) = self.market.venue_summaries(&self.config.market);
         let author_focus_handle = self.author_focus.map(|uid| {
             self.engine
                 .author_handle(uid)
@@ -396,12 +419,12 @@ impl XFeedWidget {
             author_focus_handle,
             show_sparklines: self.config.market.show_sparklines,
             sound_enabled: self.config.alerts.sound_enabled,
-            priority_sound_only: self.config.alerts.priority_sound_only,
+            normal_sound: self.config.alerts.normal_sound,
+            starred_sound: self.config.alerts.starred_sound,
+            keyword_sound: self.config.alerts.keyword_sound,
             toast_enabled: self.config.alerts.toast_enabled,
             auto_translate: self.config.auto_translate,
             translation_status: self.translation_status,
-            crypto_venues,
-            us_equities_venue,
             asset_class_preference: self.config.market.asset_class_preference,
             is_narrow: is_toolbar_narrow(panel_w),
         }
@@ -423,7 +446,7 @@ impl XFeedWidget {
                 AccountsModalRow {
                     selection: sel.clone(),
                     profile,
-                    is_priority: self.config.is_priority_user(uid),
+                    is_starred: self.config.is_starred_user(uid),
                     is_muted: self.config.is_muted_user(uid),
                     is_removing: self.accounts_state.is_removing_user_id == Some(uid),
                 }
@@ -724,33 +747,6 @@ impl XFeedWidget {
             InspectorAction::PublishSpotTicker { listing, symbol } => {
                 self.publish_spot_listing(listing, symbol.as_str(), ctx);
             }
-            InspectorAction::FocusAuthor(uid) => {
-                self.author_focus = if self.author_focus == Some(uid) {
-                    None
-                } else {
-                    Some(uid)
-                };
-                self.projection_dirty = true;
-                self.toolbar_dirty = true;
-                self.popover_dirty = true;
-                self.feed_dirty = true;
-            }
-            InspectorAction::TogglePriorityAuthor(uid) => {
-                self.config.toggle_priority_user(uid);
-                self.projection_dirty = true;
-                self.feed_dirty = true;
-                self.inspector_dirty = true;
-                self.accounts_modal_dirty = true;
-                ctx.mark_config_dirty();
-            }
-            InspectorAction::ToggleMuteAuthor(uid) => {
-                self.config.toggle_muted_user(uid);
-                self.projection_dirty = true;
-                self.feed_dirty = true;
-                self.inspector_dirty = true;
-                self.accounts_modal_dirty = true;
-                ctx.mark_config_dirty();
-            }
             InspectorAction::Close => {
                 let was_docked = self.presentation == InspectorPresentation::Docked;
                 if self.presentation != InspectorPresentation::Closed
@@ -769,7 +765,6 @@ impl XFeedWidget {
     }
 
     fn handle_lightbox_action(&mut self, action: LightboxAction, ctx: &mut WidgetContext<'_>) {
-        let tr = ctx.host.language.translate();
         match action {
             LightboxAction::Prev => {
                 if let Some(st) = &mut self.lightbox_state
@@ -812,14 +807,7 @@ impl XFeedWidget {
                     self.lightbox_dirty = true;
                 }
             }
-            LightboxAction::CopyMediaUrl(url) => {
-                ctx.host.set_clipboard(url.as_str());
-                ctx.push_toast(ToastItem::new(
-                    ToastTone::Success,
-                    tr.text("widget.x_feed.copied_toast"),
-                ));
-            }
-            LightboxAction::OpenMediaUrl(url) | LightboxAction::OpenOnX(url) => {
+            LightboxAction::OpenOnX(url) => {
                 ctx.host.open_url(url.as_str());
             }
             LightboxAction::Close => {
@@ -912,8 +900,11 @@ impl XFeedWidget {
                     self.accounts_modal_dirty = true;
                 }
             }
-            AccountsModalAction::TogglePriority(uid) => {
-                self.config.toggle_priority_user(uid);
+            AccountsModalAction::ToggleStarred(uid) => {
+                if !self.engine.is_user_followed(uid) {
+                    return;
+                }
+                self.config.toggle_starred_user(uid);
                 self.rebuild_accounts_rows();
                 self.projection_dirty = true;
                 self.feed_dirty = true;
@@ -922,6 +913,9 @@ impl XFeedWidget {
                 ctx.mark_config_dirty();
             }
             AccountsModalAction::ToggleMute(uid) => {
+                if !self.engine.is_user_followed(uid) {
+                    return;
+                }
                 self.config.toggle_muted_user(uid);
                 self.rebuild_accounts_rows();
                 self.projection_dirty = true;
@@ -934,7 +928,7 @@ impl XFeedWidget {
                 if let Some(source) = ctx.host.service::<dyn KytrixDataSource>() {
                     self.accounts_state.loading = true;
                     self.accounts_state.error_banner = None;
-                    self.service.fetch_selections(source);
+                    self.request_selections(source);
                     self.accounts_modal_dirty = true;
                 }
             }
@@ -998,11 +992,13 @@ impl XFeedWidget {
                     self.accounts_state.error_banner = None;
                     self.rebuild_accounts_rows();
                     if !self.selections_loaded
+                        && !self.selections_in_flight
                         && self.active_account_id.is_some()
+                        && self.entitled != Some(false)
                         && let Some(source) = ctx.host.service::<dyn KytrixDataSource>()
                     {
                         self.accounts_state.loading = true;
-                        self.service.fetch_selections(source);
+                        self.request_selections(source);
                     }
                     self.accounts_modal_dirty = true;
                 }
@@ -1068,8 +1064,8 @@ impl XFeedWidget {
                     self.feed_dirty = true;
                     ctx.mark_config_dirty();
                 }
-                XFeedUiAction::TogglePriorityOnly => {
-                    self.config.filter.priority_only = !self.config.filter.priority_only;
+                XFeedUiAction::ToggleStarredOnly => {
+                    self.config.filter.starred_only = !self.config.filter.starred_only;
                     self.projection_dirty = true;
                     self.toolbar_dirty = true;
                     self.popover_dirty = true;
@@ -1169,15 +1165,6 @@ impl XFeedWidget {
                         ctx.mark_config_dirty();
                     }
                 }
-                XFeedUiAction::ToggleUsEquities => {
-                    self.config.market.us_equities_enabled =
-                        !self.config.market.us_equities_enabled;
-                    self.popover_dirty = true;
-                    self.market_subs_dirty = true;
-                    self.feed_dirty = true;
-                    self.inspector_dirty = true;
-                    ctx.mark_config_dirty();
-                }
                 XFeedUiAction::SetAssetClassPreference(pref) => {
                     if self.config.market.asset_class_preference != pref {
                         self.config.market.asset_class_preference = pref;
@@ -1194,9 +1181,21 @@ impl XFeedWidget {
                     self.popover_dirty = true;
                     ctx.mark_config_dirty();
                 }
-                XFeedUiAction::TogglePrioritySoundOnly => {
-                    self.config.alerts.priority_sound_only =
-                        !self.config.alerts.priority_sound_only;
+                XFeedUiAction::ToggleNormalSound => {
+                    self.config.alerts.normal_sound = !self.config.alerts.normal_sound;
+                    self.toolbar_dirty = true;
+                    self.popover_dirty = true;
+                    ctx.mark_config_dirty();
+                }
+                XFeedUiAction::ToggleStarredSound => {
+                    self.config.alerts.starred_sound = !self.config.alerts.starred_sound;
+                    self.toolbar_dirty = true;
+                    self.popover_dirty = true;
+                    ctx.mark_config_dirty();
+                }
+                XFeedUiAction::ToggleKeywordSound => {
+                    self.config.alerts.keyword_sound = !self.config.alerts.keyword_sound;
+                    self.toolbar_dirty = true;
                     self.popover_dirty = true;
                     ctx.mark_config_dirty();
                 }
@@ -1239,8 +1238,14 @@ impl XFeedWidget {
                     self.popover_dirty = true;
                     self.feed_dirty = true;
                 }
-                XFeedUiAction::TogglePriorityAuthor(uid) => {
-                    self.config.toggle_priority_user(uid);
+                XFeedUiAction::ToggleStarredAuthor(uid) => {
+                    if !self.engine.is_user_followed(uid) {
+                        continue;
+                    }
+                    self.config.toggle_starred_user(uid);
+                    if self.accounts_state.open {
+                        self.rebuild_accounts_rows();
+                    }
                     self.projection_dirty = true;
                     self.feed_dirty = true;
                     self.inspector_dirty = true;
@@ -1248,7 +1253,13 @@ impl XFeedWidget {
                     ctx.mark_config_dirty();
                 }
                 XFeedUiAction::ToggleMuteAuthor(uid) => {
+                    if !self.engine.is_user_followed(uid) {
+                        continue;
+                    }
                     self.config.toggle_muted_user(uid);
+                    if self.accounts_state.open {
+                        self.rebuild_accounts_rows();
+                    }
                     self.projection_dirty = true;
                     self.feed_dirty = true;
                     self.inspector_dirty = true;
@@ -1316,15 +1327,36 @@ impl XFeedWidget {
                 }
                 XFeedUiAction::ContextMenu { post_id, pos } => {
                     if let Some(post) = self.engine.get_by_id(post_id) {
-                        let author_uid = post.author_user_id;
+                        let owner_uid = post.monitored_owner_id();
+                        let monitored_account =
+                            self.engine.is_user_followed(owner_uid).then(|| {
+                                let handle = self
+                                    .engine
+                                    .author_handle(owner_uid)
+                                    .or_else(|| {
+                                        self.engine
+                                            .selections
+                                            .iter()
+                                            .find(|s| s.x_user_id == owner_uid)
+                                            .and_then(|s| s.profile.as_ref())
+                                            .map(|p| p.username.as_str())
+                                            .filter(|s| !s.is_empty())
+                                    })
+                                    .map(|h| SmolStr::new(h.trim_start_matches('@')))
+                                    .unwrap_or_else(|| format_smolstr!("{owner_uid}"));
+                                MonitoredContextAccount {
+                                    user_id: owner_uid,
+                                    handle,
+                                    is_focused: self.author_focus == Some(owner_uid),
+                                    is_starred: self.config.is_starred_user(owner_uid),
+                                    is_muted: self.config.is_muted_user(owner_uid),
+                                }
+                            });
                         self.selected_post_id = Some(post_id);
                         self.feed_dirty = true;
                         let args = ContextMenuArgs {
                             post_id,
-                            author_user_id: author_uid,
-                            is_author_focused: self.author_focus == Some(author_uid),
-                            is_priority_author: self.config.is_priority_user(author_uid),
-                            is_muted_author: self.config.is_muted_user(author_uid),
+                            monitored_account,
                             pos,
                         };
                         let tr = ctx.host.language.translate();
@@ -1364,21 +1396,29 @@ impl XFeedWidget {
         let mut any = false;
 
         for ent in self.service.drain_entitlements() {
+            let Some(ent) = ent else {
+                continue;
+            };
             any = true;
-            let quota = ent.as_ref().map_or(0, |e| e.features.x_feed);
+            let quota = ent.features.x_feed;
             let allowed = quota > 0;
             self.engine.set_quota_limit(quota);
             if self.entitled != Some(allowed) {
                 self.entitled = Some(allowed);
                 if allowed {
-                    self.last_error = None;
+                    if matches!(self.last_error, Some(XFeedError::EntitlementRequired)) {
+                        self.last_error = None;
+                    }
                     if let Some(source) = ctx.host.service::<dyn KytrixDataSource>() {
-                        self.service.fetch_selections(Arc::clone(&source));
+                        if !self.selections_loaded && !self.selections_in_flight {
+                            self.request_selections(Arc::clone(&source));
+                        }
                         if !self.service.is_x_stream_running() {
                             self.service.start_x_stream(source);
                         }
                     }
                 } else {
+                    self.selections_in_flight = false;
                     self.service.stop_x_stream();
                     self.last_error = Some(XFeedError::EntitlementRequired);
                 }
@@ -1406,25 +1446,33 @@ impl XFeedWidget {
                 }
                 XFeedStreamMessage::SelectionsLoaded(res) => match res {
                     Ok(selections) => {
+                        self.selections_in_flight = false;
                         self.selections_loaded = true;
                         self.accounts_state.loading = false;
                         self.accounts_state.error_banner = None;
                         self.engine.set_selections(selections);
                         self.rebuild_accounts_rows();
+                        self.projection_dirty = true;
                         self.toolbar_dirty = true;
                         self.feed_dirty = true;
                         self.status_dirty = true;
+                        if self.presentation != InspectorPresentation::Closed {
+                            self.inspector_dirty = true;
+                        }
                         if self.accounts_state.open {
                             self.accounts_modal_dirty = true;
                         }
                     }
                     Err(err) => {
+                        self.selections_in_flight = false;
                         self.accounts_state.loading = false;
                         let tr = ctx.host.language.translate();
                         self.accounts_state.error_banner = Some(format_kytrix_error_text(&err, tr));
                         if matches!(err, KytrixError::EntitlementRequired) {
                             self.entitled = Some(false);
                             self.last_error = Some(XFeedError::EntitlementRequired);
+                            self.service.stop_x_stream();
+                            self.feed_dirty = true;
                         }
                         self.status_dirty = true;
                         if self.accounts_state.open {
@@ -1463,6 +1511,7 @@ impl XFeedWidget {
                     Err(err) => {
                         let mapped = if matches!(err, KytrixError::EntitlementRequired) {
                             self.entitled = Some(false);
+                            self.service.stop_x_stream();
                             XFeedError::EntitlementRequired
                         } else {
                             XFeedError::Service(err)
@@ -1490,6 +1539,7 @@ impl XFeedWidget {
                 XFeedStreamMessage::Failed(err) => {
                     if matches!(err, XFeedError::EntitlementRequired) {
                         self.entitled = Some(false);
+                        self.service.stop_x_stream();
                     }
                     self.last_error = Some(err);
                     self.status_dirty = true;
@@ -1694,9 +1744,13 @@ impl XFeedWidget {
             .iter()
             .filter_map(|&id| self.engine.get_by_id(id))
             .collect();
-        let batch = self
-            .alerts
-            .evaluate_live_batch(&refs, &self.engine.profiles, &self.config, tr);
+        let batch = self.alerts.evaluate_live_batch(
+            &refs,
+            &self.engine.profiles,
+            &self.engine.selections,
+            &self.config,
+            tr,
+        );
         self.dispatch_alerts(ctx, batch, now_ms.as_i64());
     }
 
@@ -1712,9 +1766,11 @@ impl XFeedWidget {
             self.flash_tracker.trigger(post_id, now_s, reduce_motion);
         }
         if let Some(audio) = ctx.host.audio() {
-            if batch.play_priority_sound && self.sound_throttle.allow_and_record(true, now_ms) {
-                audio.play_cue(CUE_X_FEED_PRIORITY.as_str());
-            } else if batch.play_normal_sound && self.sound_throttle.allow_and_record(false, now_ms)
+            if batch.play_starred_sound {
+                audio.play_cue(CUE_X_FEED_STARRED.as_str());
+            } else if batch.play_keyword_sound {
+                audio.play_cue(CUE_X_FEED_KEYWORD.as_str());
+            } else if batch.play_normal_sound && self.sound_throttle.allow_and_record_normal(now_ms)
             {
                 audio.play_cue(CUE_X_FEED_POST.as_str());
             }
@@ -1954,7 +2010,10 @@ impl XFeedWidget {
 
         let tr_state = self.translations.peek_state(post.canonical_id, self.locale);
         let show_translated = !self.translations.is_showing_original(post.canonical_id);
-        let time_label = format_full_timestamp(post.raw.content.timestamp_ms, self.zone);
+        let post_ts = post.raw.content.timestamp_ms;
+        let time_hms = format_hms_local(post_ts, self.zone);
+        let time_date = format_iso_date_local(post_ts, self.zone);
+        let time_full_tooltip = format_full_timestamp(post_ts, self.zone);
         let post_url = self
             .post_url_for(post.canonical_id)
             .unwrap_or_else(|| post_x_url("", post.canonical_id));
@@ -1968,10 +2027,11 @@ impl XFeedWidget {
             author_profile,
             reposter_profile,
             quoted_author_profile,
-            time_label,
+            time_hms,
+            time_date,
+            time_full_tooltip,
             post_url,
-            is_priority: self.engine.is_post_priority(post, &self.config),
-            is_muted: self.engine.is_post_muted(post, &self.config),
+            is_starred: self.engine.is_post_starred_account(post, &self.config),
             tr_state,
             show_translated,
             is_modal: pres == InspectorPresentation::Modal,
@@ -2349,6 +2409,7 @@ impl Widget for XFeedWidget {
             last_account_gen,
             entitled: None,
             selections_loaded: false,
+            selections_in_flight: false,
             backfill_loaded: false,
             last_error: None,
             translation_status: LocalTranslationStatus::Unavailable,
@@ -2723,7 +2784,7 @@ impl Widget for XFeedWidget {
                     tz_offset: self.zone,
                     empty_kind,
                     unseen_above_count: self.engine.unseen_above_count,
-                    unseen_priority_count: self.engine.unseen_priority_count,
+                    unseen_starred_count: self.engine.unseen_starred_count,
                 };
                 recomputed = view.needs_window_recompute(&probe_args);
                 if !shaped_this_frame && recomputed {
@@ -2761,7 +2822,7 @@ impl Widget for XFeedWidget {
                     tz_offset: self.zone,
                     empty_kind,
                     unseen_above_count: self.engine.unseen_above_count,
-                    unseen_priority_count: self.engine.unseen_priority_count,
+                    unseen_starred_count: self.engine.unseen_starred_count,
                 };
                 view.sync_feed_view(
                     ctx.ui.window,
@@ -2785,22 +2846,25 @@ impl Widget for XFeedWidget {
     }
 
     fn retry(&mut self, ctx: &mut WidgetContext<'_>) {
-        if matches!(self.last_error, Some(XFeedError::EntitlementRequired))
+        if (self.entitled == Some(false)
+            || matches!(self.last_error, Some(XFeedError::EntitlementRequired)))
             && let Some(source) = ctx.host.service::<dyn KytrixDataSource>()
         {
             ctx.host.open_url(source.account_portal_url());
             return;
         }
         self.last_error = None;
+        self.selections_in_flight = false;
         self.service.stop_x_stream();
         self.status_dirty = true;
         self.feed_dirty = true;
         self.start_backend_streams(ctx);
-        if self.entitled == Some(true)
+        if self.entitled != Some(false)
+            && self.active_account_id.is_some()
+            && !self.selections_in_flight
             && let Some(source) = ctx.host.service::<dyn KytrixDataSource>()
         {
-            self.service.fetch_selections(Arc::clone(&source));
-            self.service.start_x_stream(source);
+            self.request_selections(source);
         }
     }
 
@@ -2855,11 +2919,20 @@ impl Widget for XFeedWidget {
         if let Some(modal) = &self.modal_inspector {
             modal.sync_theme(ctx.ui.window, &ctx.ui.theme);
         }
-        if let Some(lb) = &self.lightbox_dom {
-            lb.sync_theme(ctx.ui.window, &ctx.ui.theme);
-        }
-        if let Some(acc) = &self.accounts_modal_dom {
-            acc.sync_theme(ctx.ui.window, &ctx.ui.theme);
+        if locale_changed {
+            if let Some(lb) = self.lightbox_dom.take() {
+                lb.close(ctx.ui.window);
+            }
+            if let Some(acc) = self.accounts_modal_dom.take() {
+                acc.close(ctx.ui.window);
+            }
+        } else {
+            if let Some(lb) = &self.lightbox_dom {
+                lb.sync_theme(ctx.ui.window, &ctx.ui.theme);
+            }
+            if let Some(acc) = &self.accounts_modal_dom {
+                acc.sync_theme(ctx.ui.window, &ctx.ui.theme);
+            }
         }
 
         self.toolbar_dirty = true;

@@ -11,12 +11,10 @@ use market_model::{
 use rust_decimal::prelude::ToPrimitive;
 use smol_str::{SmolStr, format_smolstr};
 use tokio::{runtime::Handle, sync::mpsc};
-use ui::{kit::icon::IconName, runtime::types::Dispatcher};
+use ui::runtime::types::Dispatcher;
 use widget::{async_bridge::StreamScope, services::VenueStateTracker};
 
-use crate::{
-    config::XFeedMarketConfig, entities::SpotCatalogIndex, ui_types::VenueConnectionSummary,
-};
+use crate::{config::XFeedMarketConfig, entities::SpotCatalogIndex};
 
 pub const MAX_LIVE_TICKER_SUBS: usize = 12;
 pub const MAX_INFLIGHT_CANDLES: usize = 3;
@@ -332,36 +330,6 @@ impl MarketFeedController {
             .iter()
             .filter(|&&t| now_ms.saturating_sub(t) < HL_CANDLE_WINDOW_MS)
             .count()
-    }
-
-    pub fn venue_summaries(
-        &self,
-        market_cfg: &XFeedMarketConfig,
-    ) -> (Vec<VenueConnectionSummary>, VenueConnectionSummary) {
-        let ordered = market_cfg.crypto_spot_priority_deduped();
-        let crypto = ordered
-            .iter()
-            .enumerate()
-            .map(|(idx, &cv)| VenueConnectionSummary {
-                venue: cv.venue_id(),
-                display_name_key: cv.display_name_key(),
-                brand_icon: cv.brand_icon(),
-                connected: self.connected_venues.contains(cv.venue_id()),
-                enabled: true,
-                can_move_up: idx > 0,
-                can_move_down: idx + 1 < ordered.len(),
-            })
-            .collect();
-        let equities = VenueConnectionSummary {
-            venue: VenueId::Longbridge,
-            display_name_key: VenueId::Longbridge.display_name_key(),
-            brand_icon: IconName::BrandLongbridge,
-            connected: self.connected_venues.contains(VenueId::Longbridge),
-            enabled: market_cfg.us_equities_enabled,
-            can_move_up: false,
-            can_move_down: false,
-        };
-        (crypto, equities)
     }
 
     pub fn sync_catalog(

@@ -151,6 +151,11 @@ pub fn format_hms_local(ts: UnixMillis, offset: UtcOffset) -> SmolStr {
     format_hms_parts(h, m, s)
 }
 
+pub fn format_iso_date_local(ts: UnixMillis, offset: UtcOffset) -> SmolStr {
+    let (year, month, day) = local_date_of(ts, offset);
+    format_smolstr!("{year:04}-{month:02}-{day:02}")
+}
+
 pub fn format_day_mon_date(date: LocalDate, tr: &Translate) -> SmolStr {
     let month = tr.text(month_short_key(date.1));
     t!(tr, "widget.x_feed.day_mon", day = date.2, month = month)

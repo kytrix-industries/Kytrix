@@ -525,6 +525,7 @@ fn visible_row_points(h: &WidgetHarness, pane_id: &PaneId) -> Vec<LogicalPoint> 
     let vp = h.rect_of(view.rows_viewport());
     let vp_top = vp.origin.y.value();
     let vp_bottom = vp_top + vp.size.height.value();
+    let clip_ty = h.window().node_motion(view.rows_clip_host()).translate.y;
     let layer_ty = h.window().node_motion(view.rows_layer()).translate.y;
     let mut pts = Vec::new();
     for idx in 0..view.row_slot_count() {
@@ -536,7 +537,7 @@ fn visible_row_points(h: &WidgetHarness, pane_id: &PaneId) -> Vec<LogicalPoint> 
         };
         let slot_ty = h.window().node_motion(root).translate.y;
         let r = h.rect_of(root);
-        let top = r.origin.y.value() + layer_ty + slot_ty;
+        let top = r.origin.y.value() + clip_ty + layer_ty + slot_ty;
         let cy = top + 16.0;
         if top > vp_top + 28.0 && cy < vp_bottom - 8.0 {
             pts.push(LogicalPoint::new(
@@ -640,16 +641,25 @@ fn main() {
 
         let mut proj_engine = XFeedEngine::new();
         proj_engine.ingest_posts(posts_1k.clone(), profiles.clone(), UtcOffset::UTC, &index);
-        let cfg = XFeedConfig::default();
+        let cfg_plain = XFeedConfig::default();
+        let mut cfg_hl = XFeedConfig::default();
+        for kw in ["breaking", "etf", "nvda", "tao", "volume", "macro"] {
+            cfg_hl.filter.add_highlight_keyword(kw);
+        }
         let translations = XFeedTranslationController::new();
         let theme = Theme::dark();
         let queries = ["", "btc", "nvda", ""];
         let mut q_idx = 0usize;
         suite.measure_batched_us("x_feed_projection_rebuild_1k_us", 2, 15, 900.0, || {
             let q = queries[q_idx % queries.len()];
+            let active_cfg = if q_idx.is_multiple_of(2) {
+                &cfg_plain
+            } else {
+                &cfg_hl
+            };
             q_idx += 1;
             proj_engine.rebuild_projection(
-                black_box(&cfg),
+                black_box(active_cfg),
                 black_box(q),
                 None,
                 920.0,

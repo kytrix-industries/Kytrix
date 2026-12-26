@@ -8,6 +8,7 @@ use market_model::{
     instrument::{CatalogSnapshot, Instrument, ListingInfo, ListingStatus, QuantityKind},
     venue::{BINANCE_SPOT, CapabilityId, CapabilitySet, VenueId, VenueMask, VenueRoute},
 };
+use smallvec::SmallVec;
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::theme::Theme;
@@ -16,7 +17,10 @@ use crate::{
     config::{XFeedConfig, XFeedMarketConfig},
     engine::{DisplayRow, MAX_SESSION_POSTS, XFeedEngine, exact_height_key},
     entities::SpotCatalogIndex,
-    text::{DAY_HEADER_HEIGHT_PX, ExactRowMetrics, RowShapeFlags, RowShapeKey},
+    text::{
+        COMPACT_GUTTER_BREAKPOINT_PX, DAY_HEADER_HEIGHT_PX, ExactRowMetrics, RowShapeFlags,
+        RowShapeKey,
+    },
     translation::XFeedTranslationController,
 };
 
@@ -36,6 +40,23 @@ fn make_profile(id: u64, username: &str) -> XUserProfile {
         followers_count: 100,
         following_count: 10,
         protected: false,
+    }
+}
+
+fn make_selection(
+    id: u64,
+    status: XSelectionStatus,
+    profile: Option<XUserProfile>,
+    base_ts: i64,
+) -> XSelection {
+    XSelection {
+        x_user_id: id,
+        status,
+        swaps_used_30d: 3,
+        swaps_limit_30d: 10,
+        created_at_ms: ts(base_ts),
+        updated_at_ms: ts(base_ts),
+        profile,
     }
 }
 
@@ -153,6 +174,28 @@ fn engine_filters_groups_by_day_tracks_sticky_anchor_unseen_and_exact_heights() 
     let day2_ts = 1_766_137_200_000;
     let day1_ts = day2_ts - 86_400_000;
 
+    engine.set_quota_limit(5);
+    engine.set_selections(vec![
+        make_selection(
+            1,
+            XSelectionStatus::Active,
+            Some(make_profile(1, "alice")),
+            day1_ts,
+        ),
+        make_selection(
+            2,
+            XSelectionStatus::PausedByQuota,
+            Some(make_profile(2, "bob")),
+            day1_ts,
+        ),
+        make_selection(
+            4,
+            XSelectionStatus::Active,
+            Some(make_profile(4, "spammer")),
+            day1_ts,
+        ),
+    ]);
+
     let mut media_post = make_post(1, 0, 1, day2_ts + 5_000, "Normal media post $BTC");
     media_post.content.media.push(XMedia::Image {
         image_url: SmolStr::new_static("https://pbs.twimg.com/media/1.jpg"),
@@ -190,18 +233,13 @@ fn engine_filters_groups_by_day_tracks_sticky_anchor_unseen_and_exact_heights() 
 
     engine.ingest_posts(
         vec![media_post, repost, muted_post, older_post],
-        vec![
-            make_profile(1, "alice"),
-            make_profile(2, "bob"),
-            make_profile(3, "carol"),
-            make_profile(4, "spammer"),
-        ],
+        vec![make_profile(3, "carol")],
         UtcOffset::UTC,
         &idx,
     );
 
     let mut cfg = XFeedConfig::default();
-    cfg.toggle_priority_user(1);
+    cfg.toggle_starred_user(1);
     cfg.filter.add_highlight_keyword("etf");
     cfg.toggle_muted_user(4);
 
@@ -216,14 +254,16 @@ fn engine_filters_groups_by_day_tracks_sticky_anchor_unseen_and_exact_heights() 
         engine.rows[1],
         DisplayRow::Post {
             post_id: 1,
-            is_priority: true
+            is_starred: true,
+            gutter_keyword_badges: 0,
         }
     ));
     assert!(matches!(
         engine.rows[2],
         DisplayRow::Post {
             post_id: 2,
-            is_priority: true
+            is_starred: false,
+            gutter_keyword_badges: 1,
         }
     ));
 
@@ -240,21 +280,19 @@ fn engine_filters_groups_by_day_tracks_sticky_anchor_unseen_and_exact_heights() 
     assert_eq!(anchor.post_id, 2);
 
     let out_new = engine.ingest_posts(
-        vec![make_post(
-            50,
-            0,
-            1,
-            day2_ts + 15_000,
-            "Fresh priority update",
-        )],
+        vec![
+            make_post(50, 0, 1, day2_ts + 15_000, "Fresh starred update"),
+            make_post(51, 0, 2, day2_ts + 16_000, "ETF keyword alert"),
+        ],
         vec![],
         UtcOffset::UTC,
         &idx,
     );
     engine.rebuild_projection(&cfg, "", None, 720.0, &tr, &theme, Locale::En);
     engine.record_unseen_above(&out_new.inserted_post_ids, Some(anchor.post_id));
-    assert_eq!(engine.unseen_above_count, 1);
-    assert_eq!(engine.unseen_priority_count, 1);
+    assert_eq!(engine.unseen_above_count, 2);
+    assert_eq!(engine.unseen_starred_count, 2);
+    assert_eq!(engine.unseen_starred_count(), 2);
 
     let restored_y = engine.restore_anchor(anchor, 80.0).expect("restored");
     let post2_row = engine
@@ -271,11 +309,12 @@ fn engine_filters_groups_by_day_tracks_sticky_anchor_unseen_and_exact_heights() 
         has_chips: false,
         show_sparkline_rail: false,
         compact_gutter: false,
+        gutter_keyword_badges: 0,
     };
     let key = exact_height_key(50, 720.0, tr.revision(), Locale::En, flags);
-    let old_h = engine.row_heights[1];
+    let old_h = engine.row_heights[2];
     let delta = engine.reconcile_exact_height(
-        1,
+        2,
         key,
         ExactRowMetrics {
             shape: RowShapeKey::Post {
@@ -285,6 +324,7 @@ fn engine_filters_groups_by_day_tracks_sticky_anchor_unseen_and_exact_heights() 
                 has_chips: false,
                 show_sparkline_rail: false,
                 compact_gutter: false,
+                gutter_keyword_badges: 0,
                 body_h_px: 48,
                 quote_h_px: 0,
             },
@@ -292,7 +332,7 @@ fn engine_filters_groups_by_day_tracks_sticky_anchor_unseen_and_exact_heights() 
             quote_h: 0.0,
             total_h: old_h + 20.0,
         },
-        2,
+        3,
     );
     assert!((delta - 20.0).abs() < 0.01);
 
@@ -301,32 +341,161 @@ fn engine_filters_groups_by_day_tracks_sticky_anchor_unseen_and_exact_heights() 
     engine.rebuild_projection(&cfg, "btc", Some(1), 720.0, &tr, &theme, Locale::En);
     assert_eq!(engine.matched_count, 1);
 
-    engine.set_quota_limit(5);
-    engine.set_selections(vec![
-        XSelection {
-            x_user_id: 1,
-            status: XSelectionStatus::Active,
-            swaps_used_30d: 3,
-            swaps_limit_30d: 10,
-            created_at_ms: ts(day1_ts),
-            updated_at_ms: ts(day2_ts),
-            profile: Some(make_profile(1, "alice")),
-        },
-        XSelection {
-            x_user_id: 2,
-            status: XSelectionStatus::PausedByQuota,
-            swaps_used_30d: 3,
-            swaps_limit_30d: 10,
-            created_at_ms: ts(day1_ts),
-            updated_at_ms: ts(day2_ts),
-            profile: None,
-        },
-    ]);
     let summary = engine.selections_summary();
-    assert_eq!(summary.total, 2);
-    assert_eq!(summary.active, 1);
+    assert_eq!(summary.total, 3);
+    assert_eq!(summary.active, 2);
     assert_eq!(summary.paused_by_quota, 1);
     assert_eq!(summary.quota_limit, 5);
     assert_eq!(summary.swaps_used_30d, 3);
     assert_eq!(summary.swaps_limit_30d, 10);
+}
+
+#[test]
+fn engine_enforces_monitored_only_ownership_and_splits_starred_from_keywords() {
+    let mut engine = XFeedEngine::new();
+    let idx = SpotCatalogIndex::empty(1);
+    let theme = Theme::dark();
+    let tr = XFeedTranslationController::new();
+    let base_ts = 1_766_137_200_000;
+
+    engine.set_selections(vec![
+        make_selection(
+            10,
+            XSelectionStatus::Active,
+            Some(make_profile(10, "elonmusk")),
+            base_ts,
+        ),
+        make_selection(
+            11,
+            XSelectionStatus::Active,
+            Some(make_profile(11, "desk")),
+            base_ts,
+        ),
+    ]);
+
+    let repost_of_unmonitored = XPost {
+        content: XPostContent {
+            post_id: 200,
+            timestamp_ms: ts(base_ts + 5_000),
+            x_user_id: 10,
+            text_segments: vec![],
+            media: vec![],
+        },
+        edit_root_id: 0,
+        is_self_thread: false,
+        is_backfill: false,
+        stage: 0,
+        reference: Some(XPostReference::Repost(XRepostedPost {
+            content: XPostContent {
+                post_id: 900,
+                timestamp_ms: ts(base_ts + 4_000),
+                x_user_id: 99,
+                text_segments: vec![XTextSegment {
+                    text: SmolStr::new_static("Alpha beta gamma delta epsilon"),
+                    url: None,
+                }],
+                media: vec![],
+            },
+            quote: None,
+        })),
+    };
+    let unmonitored_post = make_post(201, 0, 99, base_ts + 3_000, "Unmonitored direct post");
+    let keyword_only_post = make_post(
+        202,
+        0,
+        11,
+        base_ts + 2_000,
+        "Alpha and gamma break with delta and epsilon and beta",
+    );
+
+    engine.ingest_posts(
+        vec![repost_of_unmonitored, unmonitored_post, keyword_only_post],
+        vec![make_profile(99, "mikepat711")],
+        UtcOffset::UTC,
+        &idx,
+    );
+
+    let p200 = engine.get_by_id(200).expect("p200");
+    assert_eq!(p200.author_user_id, 99);
+    assert_eq!(p200.reposter_user_id, Some(10));
+    assert_eq!(p200.monitored_owner_id(), 10);
+
+    let mut cfg = XFeedConfig::default();
+    cfg.toggle_starred_user(99);
+    cfg.toggle_muted_user(99);
+    for kw in ["alpha", "beta", "gamma", "delta", "epsilon"] {
+        cfg.filter.add_highlight_keyword(kw);
+    }
+
+    assert!(!engine.is_post_starred_account(p200, &cfg));
+    assert!(!engine.is_post_muted(p200, &cfg));
+    assert_eq!(
+        engine.count_matched_highlight_keywords_capped(p200, &cfg),
+        3
+    );
+    assert!(engine.is_post_alert_priority(p200, &cfg));
+
+    {
+        let mut matched: SmallVec<[&str; 4]> = SmallVec::new();
+        engine.collect_matched_highlight_keywords(p200, &cfg, &mut matched);
+        assert_eq!(
+            matched.as_slice(),
+            &["alpha", "beta", "gamma", "delta", "epsilon"]
+        );
+    }
+
+    let p201 = engine.get_by_id(201).expect("p201");
+    assert!(!engine.is_post_starred_account(p201, &cfg));
+    assert!(!engine.is_post_muted(p201, &cfg));
+
+    cfg.toggle_starred_user(10);
+    assert!(engine.is_post_starred_account(p200, &cfg));
+
+    engine.rebuild_projection(&cfg, "", Some(99), 720.0, &tr, &theme, Locale::En);
+    assert_eq!(engine.matched_count, 1);
+    assert!(matches!(
+        engine.rows[1],
+        DisplayRow::Post { post_id: 201, .. }
+    ));
+
+    engine.rebuild_projection(&cfg, "", Some(10), 720.0, &tr, &theme, Locale::En);
+    assert_eq!(engine.matched_count, 1);
+    assert!(matches!(
+        engine.rows[1],
+        DisplayRow::Post {
+            post_id: 200,
+            is_starred: true,
+            gutter_keyword_badges: 3,
+        }
+    ));
+
+    cfg.filter.starred_only = true;
+    engine.rebuild_projection(&cfg, "", None, 720.0, &tr, &theme, Locale::En);
+    assert_eq!(engine.matched_count, 1);
+    assert!(matches!(
+        engine.rows[1],
+        DisplayRow::Post {
+            post_id: 200,
+            is_starred: true,
+            gutter_keyword_badges: 3,
+        }
+    ));
+
+    cfg.filter.starred_only = false;
+    engine.rebuild_projection(
+        &cfg,
+        "",
+        None,
+        COMPACT_GUTTER_BREAKPOINT_PX - 20.0,
+        &tr,
+        &theme,
+        Locale::En,
+    );
+    assert!(engine.rows.iter().all(|r| !matches!(
+        r,
+        DisplayRow::Post {
+            gutter_keyword_badges,
+            ..
+        } if *gutter_keyword_badges > 0
+    )));
 }

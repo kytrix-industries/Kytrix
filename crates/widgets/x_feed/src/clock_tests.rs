@@ -4,8 +4,8 @@ use time::UtcOffset;
 
 use crate::clock::{
     MILLIS_PER_DAY, ManualXFeedClock, SystemXFeedClock, XFeedClock, format_day_header,
-    format_day_mon_local, format_full_timestamp, format_hms_local, local_date_of, local_today,
-    yesterday_of,
+    format_day_mon_local, format_full_timestamp, format_hms_local, format_iso_date_local,
+    local_date_of, local_today, yesterday_of,
 };
 
 fn ts(ms: i64) -> UnixMillis {
@@ -54,6 +54,18 @@ fn timezone_date_hms_and_day_mon_format_correctly() {
     assert_eq!(
         format_full_timestamp(dec19_utc, minus5).as_str(),
         "2025-12-19 04:11:07 UTC-5:30"
+    );
+    assert_eq!(format_iso_date_local(dec19_utc, utc).as_str(), "2025-12-19");
+    assert_eq!(
+        format_iso_date_local(dec19_utc, plus8).as_str(),
+        "2025-12-19"
+    );
+
+    let jan5_utc = ts(1_736_035_200_000);
+    assert_eq!(format_iso_date_local(jan5_utc, utc).as_str(), "2025-01-05");
+    assert_eq!(
+        format_iso_date_local(jan5_utc, minus5).as_str(),
+        "2025-01-04"
     );
 }
 

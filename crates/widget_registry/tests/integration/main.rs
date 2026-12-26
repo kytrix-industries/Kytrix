@@ -779,5 +779,5 @@ fn alerting_widgets_expose_expected_sound_cues_with_valid_presets_and_translatio
             }
         }
     }
-    assert_eq!(cue_count, 17);
+    assert_eq!(cue_count, 18);
 }

@@ -1,9 +1,9 @@
 use data_core::download::LocalTranslationStatus;
 use i18n::locale::Locale;
 use kytrix_model::domains::{XMedia, XPost, XSelection, XUserProfile};
-use market_model::{instrument::ListingKey, venue::VenueId};
+use market_model::instrument::ListingKey;
 use smol_str::SmolStr;
-use ui::{kit::icon::IconName, math::LogicalPoint};
+use ui::math::LogicalPoint;
 
 use crate::{
     config::{AssetClassPreference, CryptoSpotVenue},
@@ -21,17 +21,6 @@ pub enum ToolbarPopoverKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VenueConnectionSummary {
-    pub venue: VenueId,
-    pub display_name_key: &'static str,
-    pub brand_icon: IconName,
-    pub connected: bool,
-    pub enabled: bool,
-    pub can_move_up: bool,
-    pub can_move_down: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolbarRenderState {
     pub search_query: SmolStr,
     pub active_popover: Option<ToolbarPopoverKind>,
@@ -41,12 +30,12 @@ pub struct ToolbarRenderState {
     pub author_focus_handle: Option<SmolStr>,
     pub show_sparklines: bool,
     pub sound_enabled: bool,
-    pub priority_sound_only: bool,
+    pub normal_sound: bool,
+    pub starred_sound: bool,
+    pub keyword_sound: bool,
     pub toast_enabled: bool,
     pub auto_translate: bool,
     pub translation_status: LocalTranslationStatus,
-    pub crypto_venues: Vec<VenueConnectionSummary>,
-    pub us_equities_venue: VenueConnectionSummary,
     pub asset_class_preference: AssetClassPreference,
     pub is_narrow: bool,
 }
@@ -118,13 +107,6 @@ impl LightboxMediaItem {
                 height: *height,
             },
         }
-    }
-
-    pub fn copy_target_url(&self) -> &str {
-        self.playback_url
-            .as_deref()
-            .filter(|u| !u.is_empty())
-            .unwrap_or(self.full_url.as_str())
     }
 }
 
@@ -200,8 +182,6 @@ pub enum LightboxAction {
     Prev,
     Next,
     SelectIndex(usize),
-    CopyMediaUrl(SmolStr),
-    OpenMediaUrl(SmolStr),
     OpenOnX(SmolStr),
     Close,
 }
@@ -211,10 +191,11 @@ pub struct InspectorRenderData<'a> {
     pub author_profile: Option<&'a XUserProfile>,
     pub reposter_profile: Option<&'a XUserProfile>,
     pub quoted_author_profile: Option<&'a XUserProfile>,
-    pub time_label: SmolStr,
+    pub time_hms: SmolStr,
+    pub time_date: SmolStr,
+    pub time_full_tooltip: SmolStr,
     pub post_url: SmolStr,
-    pub is_priority: bool,
-    pub is_muted: bool,
+    pub is_starred: bool,
     pub tr_state: TranslationEntryRef<'a>,
     pub show_translated: bool,
     pub is_modal: bool,
@@ -239,9 +220,6 @@ pub enum InspectorAction {
         listing: ListingKey,
         symbol: SmolStr,
     },
-    FocusAuthor(u64),
-    TogglePriorityAuthor(u64),
-    ToggleMuteAuthor(u64),
     Close,
 }
 
@@ -261,7 +239,7 @@ pub enum AccountsResolveState {
 pub struct AccountsModalRow {
     pub selection: XSelection,
     pub profile: Option<XUserProfile>,
-    pub is_priority: bool,
+    pub is_starred: bool,
     pub is_muted: bool,
     pub is_removing: bool,
 }
@@ -288,7 +266,7 @@ pub enum AccountsModalAction {
     AddResolvedAccount(u64),
     FilterQueryChanged(SmolStr),
     RemoveAccount(u64),
-    TogglePriority(u64),
+    ToggleStarred(u64),
     ToggleMute(u64),
     RetryLoad,
     Close,
@@ -314,7 +292,7 @@ pub enum XFeedUiAction {
     ToggleShowReposts,
     ToggleShowQuotes,
     ToggleMediaOnly,
-    TogglePriorityOnly,
+    ToggleStarredOnly,
     ToggleShowThumbnails,
     AddHighlightKeyword(SmolStr),
     RemoveHighlightKeyword(SmolStr),
@@ -325,10 +303,11 @@ pub enum XFeedUiAction {
     ToggleShowSparklines,
     MoveCryptoVenueUp(CryptoSpotVenue),
     MoveCryptoVenueDown(CryptoSpotVenue),
-    ToggleUsEquities,
     SetAssetClassPreference(AssetClassPreference),
     ToggleSoundEnabled,
-    TogglePrioritySoundOnly,
+    ToggleNormalSound,
+    ToggleStarredSound,
+    ToggleKeywordSound,
     ToggleToastEnabled,
     ToggleAutoTranslate,
     SelectPost(u64),
@@ -342,7 +321,7 @@ pub enum XFeedUiAction {
         symbol: SmolStr,
     },
     FocusAuthor(u64),
-    TogglePriorityAuthor(u64),
+    ToggleStarredAuthor(u64),
     ToggleMuteAuthor(u64),
     TogglePostTranslation(u64),
     CopyPostText(u64),

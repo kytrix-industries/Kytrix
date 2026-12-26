@@ -221,7 +221,7 @@ impl SpotCatalogIndex {
                 if replace {
                     crypto_best.insert(symbol, candidate);
                 }
-            } else if venue == VenueId::Longbridge && market_cfg.us_equities_enabled {
+            } else if venue == VenueId::Longbridge {
                 let Some(symbol) = normalize_catalog_symbol(base.as_str(), true) else {
                     continue;
                 };

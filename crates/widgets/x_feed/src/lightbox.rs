@@ -53,12 +53,6 @@ fn mount_box_plain(ui: &mut UiContext<'_>, parent: NodeId, layout: LayoutStyle) 
     ui.mount_box(parent, layout, VisualStyle::default())
 }
 
-#[derive(Clone, Debug, Default)]
-struct ActiveLightboxUrls {
-    media_url: SmolStr,
-    post_url: SmolStr,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LightboxSyncSig {
     post_id: u64,
@@ -69,7 +63,7 @@ struct LightboxSyncSig {
     preview_url: SmolStr,
     res_id: Option<ResourceId>,
     failed: bool,
-    open_media_label: SmolStr,
+    open_on_x_label: SmolStr,
 }
 
 pub struct XFeedLightboxDom {
@@ -83,16 +77,12 @@ pub struct XFeedLightboxDom {
     error_text: NodeId,
     kind_badge: NodeId,
     kind_badge_text: NodeId,
-    open_media_cta_wrap: NodeId,
-    open_media_cta_btn: ButtonHandle,
     nav_row: NodeId,
     prev_btn: ButtonHandle,
     counter_text: NodeId,
     next_btn: ButtonHandle,
-    copy_media_url_btn: ButtonHandle,
-    open_media_btn: ButtonHandle,
     open_on_x_btn: ButtonHandle,
-    active_urls: Rc<RefCell<ActiveLightboxUrls>>,
+    active_post_url: Rc<RefCell<SmolStr>>,
     dismissed: Rc<Cell<bool>>,
     suppress_close: Rc<Cell<bool>>,
     last_sig: Option<LightboxSyncSig>,
@@ -224,27 +214,7 @@ impl XFeedLightboxDom {
         let kind_badge_text =
             ui.mount_text(kind_badge, "", TextRole::CompactLabel, p.text_primary, ls());
 
-        let active_urls = Rc::new(RefCell::new(ActiveLightboxUrls {
-            media_url: state
-                .active_item()
-                .map(|i| SmolStr::new(i.copy_target_url()))
-                .unwrap_or_default(),
-            post_url: state.post_url.clone(),
-        }));
-
-        let open_media_cta_wrap = mount_box_plain(ui, stage_box, ls().display_none());
-        let urls_cta = Rc::clone(&active_urls);
-        let emit_cta = Rc::clone(emit);
-        let open_media_cta_btn = Button::new(tr.text("widget.x_feed.open_media"))
-            .leading_icon(IconName::ExternalLink)
-            .size(ControlSize::Sm)
-            .tone(ButtonTone::Primary)
-            .mount_with(ui, open_media_cta_wrap, move || {
-                let u = urls_cta.borrow().media_url.clone();
-                if !u.is_empty() {
-                    emit_cta(LightboxAction::OpenMediaUrl(u));
-                }
-            });
+        let active_post_url = Rc::new(RefCell::new(state.post_url.clone()));
 
         let nav_row = mount_box_plain(
             ui,
@@ -281,40 +251,14 @@ impl XFeedLightboxDom {
             });
 
         let footer = modal.footer().expect("lightbox modal footer");
-        let urls_cp = Rc::clone(&active_urls);
-        let emit_cp = Rc::clone(emit);
-        let copy_media_url_btn = Button::new(tr.text("widget.x_feed.copy_media_url"))
-            .leading_icon(IconName::Copy)
-            .size(ControlSize::Xs)
-            .tone(ButtonTone::Default)
-            .mount_with(ui, footer, move || {
-                let u = urls_cp.borrow().media_url.clone();
-                if !u.is_empty() {
-                    emit_cp(LightboxAction::CopyMediaUrl(u));
-                }
-            });
-
-        let urls_om = Rc::clone(&active_urls);
-        let emit_om = Rc::clone(emit);
-        let open_media_btn = Button::new(tr.text("widget.x_feed.open_media"))
-            .leading_icon(IconName::ExternalLink)
-            .size(ControlSize::Xs)
-            .tone(ButtonTone::Default)
-            .mount_with(ui, footer, move || {
-                let u = urls_om.borrow().media_url.clone();
-                if !u.is_empty() {
-                    emit_om(LightboxAction::OpenMediaUrl(u));
-                }
-            });
-
-        let urls_ox = Rc::clone(&active_urls);
+        let post_url_ox = Rc::clone(&active_post_url);
         let emit_ox = Rc::clone(emit);
         let open_on_x_btn = Button::new(tr.text("widget.x_feed.open_on_x"))
             .leading_icon(IconName::BrandX)
             .size(ControlSize::Xs)
             .tone(ButtonTone::Default)
             .mount_with(ui, footer, move || {
-                let u = urls_ox.borrow().post_url.clone();
+                let u = post_url_ox.borrow().clone();
                 if !u.is_empty() {
                     emit_ox(LightboxAction::OpenOnX(u));
                 }
@@ -332,16 +276,12 @@ impl XFeedLightboxDom {
             error_text,
             kind_badge,
             kind_badge_text,
-            open_media_cta_wrap,
-            open_media_cta_btn,
             nav_row,
             prev_btn,
             counter_text,
             next_btn,
-            copy_media_url_btn,
-            open_media_btn,
             open_on_x_btn,
-            active_urls,
+            active_post_url,
             dismissed,
             suppress_close,
             last_sig: None,
@@ -405,11 +345,7 @@ impl XFeedLightboxDom {
             return;
         };
 
-        let media_url = SmolStr::new(item.copy_target_url());
-        *self.active_urls.borrow_mut() = ActiveLightboxUrls {
-            media_url,
-            post_url: state.post_url.clone(),
-        };
+        *self.active_post_url.borrow_mut() = state.post_url.clone();
 
         let cached = media
             .peek(MediaTier::Lightbox, item.full_url.as_str())
@@ -419,6 +355,7 @@ impl XFeedLightboxDom {
             && media.is_failed(item.full_url.as_str())
             && media.is_failed(item.preview_url.as_str());
 
+        let open_on_x_label = tr.text("widget.x_feed.open_on_x");
         let sig = LightboxSyncSig {
             post_id: state.post_id,
             active_index: state.active_index,
@@ -428,7 +365,7 @@ impl XFeedLightboxDom {
             preview_url: item.preview_url.clone(),
             res_id,
             failed,
-            open_media_label: tr.text("widget.x_feed.open_media"),
+            open_on_x_label: open_on_x_label.clone(),
         };
         if self.last_sig.as_ref() == Some(&sig) {
             return;
@@ -493,15 +430,8 @@ impl XFeedLightboxDom {
                     .padding(LogicalEdges::xy(sp.sm, px(0.0))),
             );
             let _ = window.set_text(self.kind_badge_text, badge_lbl);
-            let _ = window.set_layout_style(
-                self.open_media_cta_wrap,
-                ls().row().absolute().inset_right_top(sp.sm, sp.sm),
-            );
-            self.open_media_cta_btn
-                .set_label(window, tr.text("widget.x_feed.open_media"));
         } else {
             let _ = window.set_layout_style(self.kind_badge, ls().display_none());
-            let _ = window.set_layout_style(self.open_media_cta_wrap, ls().display_none());
         }
 
         if state.len() > 1 {
@@ -529,20 +459,12 @@ impl XFeedLightboxDom {
             let _ = window.set_layout_style(self.nav_row, ls().display_none());
         }
 
-        self.copy_media_url_btn
-            .set_label(window, tr.text("widget.x_feed.copy_media_url"));
-        self.open_media_btn
-            .set_label(window, tr.text("widget.x_feed.open_media"));
-        self.open_on_x_btn
-            .set_label(window, tr.text("widget.x_feed.open_on_x"));
+        self.open_on_x_btn.set_label(window, open_on_x_label);
     }
 
     pub fn sync_theme(&self, window: &mut Window, theme: &Theme) {
-        self.open_media_cta_btn.sync_theme(window, theme);
         self.prev_btn.sync_theme(window, theme);
         self.next_btn.sync_theme(window, theme);
-        self.copy_media_url_btn.sync_theme(window, theme);
-        self.open_media_btn.sync_theme(window, theme);
         self.open_on_x_btn.sync_theme(window, theme);
     }
 
@@ -556,18 +478,6 @@ impl XFeedLightboxDom {
 
     pub const fn next_btn_node(&self) -> NodeId {
         self.next_btn.root()
-    }
-
-    pub const fn open_media_cta_btn_node(&self) -> NodeId {
-        self.open_media_cta_btn.root()
-    }
-
-    pub const fn copy_media_url_btn_node(&self) -> NodeId {
-        self.copy_media_url_btn.root()
-    }
-
-    pub const fn open_media_btn_node(&self) -> NodeId {
-        self.open_media_btn.root()
     }
 
     pub const fn open_on_x_btn_node(&self) -> NodeId {
